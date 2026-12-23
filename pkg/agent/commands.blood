@@ -1,0 +1,56 @@
+/// Universal CommandBus & HookBus — single dispatch surface for HTTP, CLI, routines, and plugins.
+namespace agent
+
+@derive(std.Json, Eq, Show)
+pub struct CommandInfo {
+    pub id: str
+    pub description: str
+    pub owner: str
+}
+
+@derive(Eq, Show)
+pub struct CommandError {
+    pub id: str
+    pub message: str
+}
+
+pub fn builtin_commands() -> Vec<CommandInfo> {
+    [
+        CommandInfo { id: "core:git.summary", description: "Pure-Blood SIMD git repo summary", owner: "core" },
+        CommandInfo { id: "core:git.branches", description: "Pure-Blood SIMD git branch list", owner: "core" },
+        CommandInfo { id: "core:git.log", description: "Pure-Blood SIMD git commit log", owner: "core" },
+        CommandInfo { id: "core:diff", description: "In-process native Blood unified diff", owner: "core" },
+        CommandInfo { id: "core:harness.list", description: "List configured harnesses and built-in adk-blood", owner: "core" },
+    ]
+}
+
+pub fn exec_builtin_command(id: str, dir: str) -> str needs { std.sys.Fs } fails { CommandError } {
+    if id == "core:git.summary" {
+        let s = try {
+            store.git_summary(dir)?
+        } catch {
+            std.sys.IoError { .. } => fail CommandError { id: id.clone(), message: "io error" }
+            err => fail CommandError { id: id.clone(), message: std.text.show(err) }
+        }
+        return std.json.encode(s)
+    }
+    if id == "core:git.branches" {
+        let bs = try {
+            store.git_branches(dir)?
+        } catch {
+            std.sys.IoError { .. } => fail CommandError { id: id.clone(), message: "io error" }
+            err => fail CommandError { id: id.clone(), message: std.text.show(err) }
+        }
+        return std.json.encode(bs)
+    }
+    if id == "core:git.log" {
+        let commits = try {
+            store.git_log(dir, 10u64)?
+        } catch {
+            std.sys.IoError { .. } => fail CommandError { id: id.clone(), message: "io error" }
+            err => fail CommandError { id: id.clone(), message: std.text.show(err) }
+        }
+        return std.json.encode(commits)
+    }
+    fail CommandError { id: id.clone(), message: "unknown command" }
+}

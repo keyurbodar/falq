@@ -1,5 +1,5 @@
 /// Falq configuration loaded from `config.toml` via Blood's native `pkg/toml`.
-namespace falq
+namespace store
 
 @derive(std.Json, Eq, Show)
 pub struct ServerConfig {

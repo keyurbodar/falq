@@ -1,4 +1,4 @@
-namespace falq
+namespace store
 
 test "parse_toml loads server, models, providers, and multi-profile harnesses" {
     let sample = """
@@ -35,10 +35,10 @@ home = "/tmp/claude-work"
     assert cfg.harnesses.contains("claude-work")
 }
 
-test "bsqlite store converges schema, caches threads in LRU, and formats exact decimal usage" {
+test "bsqlite store uses W-TinyLFU TTL cache, projects, events, and exact decimal usage" {
     provide { std.sys.Host } {
-        let store = Store.open_memory()?
-        defer Store.close(move store)
+        let st = Store.open_memory()?
+        defer Store.close(move st)
 
         let thr = ThreadRow {
             id: "thr-1",
@@ -55,24 +55,51 @@ test "bsqlite store converges schema, caches threads in LRU, and formats exact d
             created_at: 1000i64,
             updated_at: 1000i64,
         }
-        store.create_thread(thr)?
+        st.upsert_thread(thr)?
 
-        let got = store.get_thread("thr-1")?
+        let got = st.get_thread("thr-1")?
         if got is .Some(row) {
             assert row.title == "First Blood Thread" && row.harness == "adk"
         } else {
             assert false
         }
 
-        store.append_event(EventRow {
+        let listed = st.list_threads(10i64)?
+        assert listed.len() == 1u64
+
+        st.upsert_project(ProjectRow {
+            id: "proj-1",
+            name: "kiko-blood",
+            cwd: "/home/ubuntu/.t3/projects/kiko-blood",
+            machine_id: "local",
+            setup_script: "",
+            created_at: 1000i64,
+            updated_at: 1000i64,
+        })?
+        let projs = st.list_projects()?
+        assert projs.len() == 1u64 && projs[0].name == "kiko-blood"
+
+        st.append_event(EventRow {
             id: "ev-1",
             thread_id: "thr-1",
             author: "user",
             text: "hello blood",
             created_at: 1001i64,
         })?
-        store.record_usage("u-1", "thr-1", "opencode-go/kimi-k2.5", 1200i64, 300i64, 800i64, 4250i64, 1002i64)?
-        let summary = store.usage_summary("thr-1")?
+        let evs = st.list_events("thr-1", 10i64)?
+        assert evs.len() == 1u64 && evs[0].text == "hello blood"
+
+        st.record_usage(UsageRecord {
+            id: "u-1",
+            thread_id: "thr-1",
+            model: "opencode-go/kimi-k2.5",
+            input_tokens: 1200i64,
+            output_tokens: 300i64,
+            cache_read_tokens: 800i64,
+            cost_micro_usd: 4250i64,
+            created_at: 1002i64,
+        })?
+        let summary = st.usage_summary("thr-1")?
         assert summary.input_tokens == 1200i64
         assert summary.output_tokens == 300i64
         assert summary.cache_read_tokens == 800i64

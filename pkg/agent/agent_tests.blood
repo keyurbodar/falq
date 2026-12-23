@@ -97,3 +97,30 @@ test "classify_harness_error covers all 7 self-healing classes" {
     let tr = classify_harness_error("connection reset by peer", "")
     assert tr.class == .Transient && tr.retryable
 }
+
+test "claude stream-json parser, lossless provider session map, history compaction, and OpenAI SSE parser" {
+    let delta_line = "{\"type\":\"stream_event\",\"session_id\":\"s-1\",\"event\":{\"delta\":{\"text\":\"Hello Blood\"}}}"
+    if parse_claude_stream_line(delta_line) is .Some(d) {
+        assert d.session_id == "s-1" && d.text_delta == "Hello Blood"
+    } else {
+        assert false
+    }
+
+    let m1 = set_provider_session("{}", "claude", "sess-a")
+    let m2 = set_provider_session(m1, "antigravity", "sess-b")
+    assert get_provider_session(m2, "claude") == .Some("sess-a")
+    assert get_provider_session(m2, "antigravity") == .Some("sess-b")
+
+    let hist: Vec<Message> = [
+        Message { role: "user", content: "old 1" },
+        Message { role: "assistant", content: "old 2" },
+        Message { role: "user", content: "recent" },
+    ]
+    let compacted = compact_history(hist.view_of(), "summary here", 1u64)
+    assert compacted.len() == 2u64
+    assert compacted[0].content.contains("summary here")
+    assert compacted[1].content == "recent"
+
+    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Hi \"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"Blood!\"}}]}\n\ndata: [DONE]\n\n"
+    assert extract_openai_sse_text(sse) == "Hi Blood!"
+}

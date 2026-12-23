@@ -32,7 +32,7 @@ pub fn main() -> u8 {
         if args.len() > 0u64 && args[0] == "status" {
             let dir = if args.len() > 1u64 { args[1].clone() } else { "." }
             let sum_res = try {
-                let s = falq.git_summary(dir)?
+                let s = store.git_summary(dir)?
                 let line = std.json.encode(s)
                 let _ = std.sys.Stdio.write_out("${line}\n")?
                 true
@@ -47,6 +47,26 @@ pub fn main() -> u8 {
                 }
             }
             if sum_res { return 0u8 } else { return 1u8 }
+        }
+
+        if args.len() > 0u64 && (args[0] == "branches" || args[0] == "log") {
+            let dir = if args.len() > 1u64 { args[1].clone() } else { "." }
+            let cmd_id = if args[0] == "branches" { "core:git.branches" } else { "core:git.log" }
+            let ok_cmd = try {
+                let out = agent.exec_builtin_command(cmd_id, dir)?
+                let _ = std.sys.Stdio.write_out("${out}\n")?
+                true
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("io error")
+                    false
+                }
+                agent.CommandError { id: _, message } => {
+                    std.sys.Stdio.eprintln(message)
+                    false
+                }
+            }
+            if ok_cmd { return 0u8 } else { return 1u8 }
         }
 
         let q = durable.TurnQueue.new()

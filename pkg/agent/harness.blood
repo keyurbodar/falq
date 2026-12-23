@@ -1,4 +1,5 @@
-/// Table-driven harness error classification & lossless multi-harness session map.
+/// Table-driven harness error classification, Claude stream-json NDJSON parser,
+/// lossless per-harness session map, and history compaction.
 namespace agent
 
 @derive(Copy, Eq, Show)
@@ -94,4 +95,131 @@ pub fn classify_harness_error(err_msg: str, stderr_tail: str) -> ClassifiedError
         reset_session: false,
         message: err_msg.clone(),
     }
+}
+
+/// Parses one NDJSON line emitted by `claude -p --output-format stream-json --include-partial-messages`.
+@derive(std.Json)
+priv struct ClaudeDeltaWire {
+    pub text: str = ""
+    pub thinking: str = ""
+}
+
+@derive(std.Json)
+priv struct ClaudeInnerEventWire {
+    pub delta: ClaudeDeltaWire = ClaudeDeltaWire {}
+}
+
+@derive(std.Json)
+priv struct ClaudeLineWire {
+    pub r#type: str = ""
+    pub session_id: str = ""
+    pub result: str = ""
+    pub event: ClaudeInnerEventWire = ClaudeInnerEventWire {}
+}
+
+@derive(Eq, Show)
+pub struct ParsedStreamDelta {
+    pub session_id: str
+    pub text_delta: str
+    pub thinking_delta: str
+    pub final_result: str
+}
+
+pub fn parse_claude_stream_line(line: str) -> Option<ParsedStreamDelta> {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let decoded = try {
+        std.json.decode<ClaudeLineWire>(trimmed)?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    .Some(ParsedStreamDelta {
+        session_id: decoded.session_id,
+        text_delta: decoded.event.delta.text,
+        thinking_delta: decoded.event.delta.thinking,
+        final_result: if decoded.r#type == "result" { decoded.result } else { "" },
+    })
+}
+
+/// Lossless per-harness provider session ID map (`{"claude":"s1","antigravity":"s2"}`).
+pub fn get_provider_session(raw_json: str, harness_id: str) -> Option<str> {
+    let map = try {
+        std.json.decode<Map<str, str>>(raw_json)?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    map.get_cloned(harness_id)
+}
+
+pub fn set_provider_session(raw_json: str, harness_id: str, session_id: str) -> str {
+    let map: Map<str, str> = try {
+        std.json.decode<Map<str, str>>(raw_json)?
+    } catch {
+        std.json.Bad { .. } => Map.new()
+    }
+    if session_id.is_empty() {
+        let _ = map.remove(harness_id)
+    } else {
+        map.insert(harness_id.clone(), session_id.clone())
+    }
+    std.json.encode(map)
+}
+
+/// Compacts long histories to a distilled brief message + the most recent `keep_recent` turns.
+pub fn compact_history(history: [Message], brief: str, keep_recent: u64) -> Vec<Message> {
+    let out: Vec<Message> = []
+    if !brief.is_empty() {
+        out.push(Message {
+            role: "system",
+            content: "Conversation brief:\n${brief}",
+        })
+    }
+    let total = history.len()
+    let start: u64 = if total > keep_recent { total - keep_recent } else { 0u64 }
+    for i in start..total {
+        out.push(history[i].clone())
+    }
+    out
+}
+
+/// Parses an OpenAI-compatible SSE payload stream via Blood's native `http.SseParser` (zero 64 KiB cap).
+@derive(std.Json)
+priv struct SseChoiceDelta {
+    pub content: str = ""
+}
+
+@derive(std.Json)
+priv struct SseChoiceItem {
+    pub delta: SseChoiceDelta = SseChoiceDelta {}
+}
+
+@derive(std.Json)
+priv struct SseChunkWire {
+    pub choices: Vec<SseChoiceItem> = []
+}
+
+pub fn extract_openai_sse_text(raw_sse: [u8]) -> str {
+    let parser = http.SseParser.new()
+    let at: u64 = 0u64
+    let out: str = ""
+    while at < raw_sse.len() {
+        let ev_opt = try {
+            parser.step(raw_sse, mut at)?
+        } catch {
+            http.BadReply { .. } => break
+        }
+        let .Some(ev) = ev_opt else { break }
+        let payload = ev.data.trim()
+        if payload == "[DONE]" || payload.is_empty() {
+            continue
+        }
+        if (try std.json.decode<SseChunkWire>(payload)) is .Ok(chunk) {
+            if chunk.choices.len() > 0u64 && !chunk.choices[0].delta.content.is_empty() {
+                out.push(chunk.choices[0].delta.content)
+            }
+        }
+    }
+    out
 }

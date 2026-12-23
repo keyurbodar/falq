@@ -59,7 +59,7 @@ pub fn execute_native_tool(call: ToolCall) -> str needs { std.sys.Fs } fails { T
             std.json.Bad { .. } => GitSummaryArgs {}
         }
         let sum = try {
-            falq.git_summary(args.dir)?
+            store.git_summary(args.dir)?
         } catch {
             std.sys.IoError { .. } => fail ToolError { tool: "git_summary", message: "io error reading git repo" }
             err => fail ToolError { tool: "git_summary", message: std.text.show(err) }
@@ -72,7 +72,7 @@ pub fn execute_native_tool(call: ToolCall) -> str needs { std.sys.Fs } fails { T
         } catch {
             std.json.Bad { .. } => fail ToolError { tool: "unified_diff", message: "invalid json args" }
         }
-        return falq.unified_diff(falq.DiffInput {
+        return store.unified_diff(store.DiffInput {
             a: args.a,
             b: args.b,
             label_a: args.label_a,

@@ -33,6 +33,11 @@ pub struct HarnessesReply {
     pub harnesses: Vec<HarnessItem>
 }
 
+@derive(std.Json, Eq, Show)
+pub struct CommandsReply {
+    pub commands: Vec<agent.CommandInfo>
+}
+
 @derive(http.Api)
 pub service KikoApi {
     @http.get(path: "/api/v1/health")
@@ -40,6 +45,9 @@ pub service KikoApi {
 
     @http.get(path: "/api/v1/harnesses")
     fn harnesses() -> HarnessesReply
+
+    @http.get(path: "/api/v1/commands")
+    fn commands() -> CommandsReply
 
     @http.post(path: "/api/v1/diff")
     fn diff(body: DiffRequest) -> DiffReply
@@ -62,9 +70,15 @@ pub layer KikoApiLive: KikoApi {
         }
     }
 
+    fn commands() -> CommandsReply {
+        CommandsReply {
+            commands: agent.builtin_commands(),
+        }
+    }
+
     fn diff(body: DiffRequest) -> DiffReply {
         DiffReply {
-            patch: falq.unified_diff(falq.DiffInput {
+            patch: store.unified_diff(store.DiffInput {
                 a: body.a.clone(),
                 b: body.b.clone(),
                 label_a: body.label_a.clone(),

@@ -6,6 +6,40 @@ priv layer LocalTools: agent.ToolRunner needs { std.sys.Fs, std.sys.Process } {
     }
 }
 
+priv fn run_routine_tick(
+    shared: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    last_routine_tick: std.sync.Shared<std.sync.Atomic<u64>>,
+    now_ms: u64,
+) needs { std.sys.Fs } {
+    let prev = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(last_routine_tick, |a: std.sync.Atomic<u64>| -> u64 {
+        a.load(std.sync.Ordering.Relaxed)
+    })
+    if now_ms < prev + 60000u64 {
+        return
+    }
+    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(last_routine_tick, |a: std.sync.Atomic<u64>| {
+        a.store(now_ms, std.sync.Ordering.Relaxed)
+    })
+    let due_count = std.sync.Shared.with_mutex<store.Store, u64>(shared, |mut s: store.Store| -> u64 {
+        try {
+            let rs = s.list_routines()?
+            let due: u64 = 0u64
+            for r in rs {
+                if r.enabled && agent.routine_is_due(r.schedule, now_ms) {
+                    due += 1u64
+                }
+            }
+            due
+        } catch {
+            err => {
+                let _ = err
+                0u64
+            }
+        }
+    })
+    let _ = due_count
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
@@ -90,25 +124,7 @@ pub fn main() -> u8 {
                     provide { std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(fetch_cfg), http.Call.FromClient, agent.OpenAiLlm(llm_ep), LocalTools, FalqApiLive(shared, vkey, jsec, hub, terms, subagents), FalqApi.App } {
                         provide { FalqMiddlewareApp(access_key, jsec, limiter, hub) } {
                             http.serve_with(port, http.ServeOptions {}, |now_ms: u64| -> http.TickAction {
-                                let prev = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(last_routine_tick, |a: std.sync.Atomic<u64>| -> u64 {
-                                    a.load(std.sync.Ordering.Relaxed)
-                                })
-                                if now_ms >= prev + 60000u64 {
-                                    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(last_routine_tick, |a: std.sync.Atomic<u64>| {
-                                        a.store(now_ms, std.sync.Ordering.Relaxed)
-                                    })
-                                    let _ = std.sync.Shared.with_mutex<store.Store, u64>(shared, |mut s: store.Store| -> u64 {
-                                        try {
-                                            let rs = s.list_routines()?
-                                            rs.len()
-                                        } catch {
-                                            err => {
-                                                let _ = err
-                                                0u64
-                                            }
-                                        }
-                                    })
-                                }
+                                run_routine_tick(shared, last_routine_tick, now_ms)
                                 http.TickAction.Continue
                             })?
                         }

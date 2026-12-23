@@ -1,0 +1,87 @@
+/// Pure-Blood multiplexed reverse tunnel (`TunnelMux`) replacing `hashicorp/yamux` over WebSocket (`http.ws_*`) or `pkg/quic`.
+namespace realtime
+
+@derive(Copy, Eq, Hash, Show)
+pub enum FrameKind {
+    Open
+    Data
+    Close
+    Ping
+    Pong
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TunnelFrame {
+    pub stream_id: u64
+    pub kind: str
+    pub payload: str = ""
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum StreamStatus {
+    Open
+    Closed
+}
+
+pub struct TunnelMux {
+    pub max_streams: u64
+    pub next_stream_id: u64
+    pub active_count: u64
+    pub streams: std.SecureMap<u64, StreamStatus>
+}
+
+pub fn TunnelMux.new(max_streams: u64) -> TunnelMux needs { std.sys.Random } fails { std.sys.IoError } {
+    let cap = if max_streams == 0u64 { 64u64 } else { max_streams }
+    TunnelMux {
+        max_streams: cap,
+        next_stream_id: 1u64,
+        active_count: 0u64,
+        streams: std.SecureMap.new()?,
+    }
+}
+
+pub fn TunnelMux.open_stream(mut m: TunnelMux) -> Option<u64> {
+    if m.active_count >= m.max_streams {
+        return .None
+    }
+    let id = m.next_stream_id
+    m.next_stream_id += 2u64
+    m.active_count += 1u64
+    m.streams.insert(id, .Open)
+    .Some(id)
+}
+
+pub fn TunnelMux.can_send_data(m: TunnelMux, stream_id: u64) -> bool {
+    if m.streams.get_view(stream_id) is .Some(st) {
+        return st == .Open
+    }
+    false
+}
+
+pub fn TunnelMux.close_stream(mut m: TunnelMux, stream_id: u64) -> bool {
+    if m.streams.remove(stream_id) is .Some(st) {
+        if st == .Open {
+            m.active_count -= 1u64
+            m.streams.insert(stream_id, .Closed)
+            return true
+        }
+        m.streams.insert(stream_id, st)
+    }
+    false
+}
+
+pub fn encode_tunnel_frame(stream_id: u64, kind: str, payload: str) -> str {
+    std.json.encode(TunnelFrame {
+        stream_id: stream_id,
+        kind: kind.clone(),
+        payload: payload.clone(),
+    })
+}
+
+pub fn decode_tunnel_frame(raw: str) -> Option<TunnelFrame> {
+    try {
+        .Some(std.json.decode<TunnelFrame>(raw)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}

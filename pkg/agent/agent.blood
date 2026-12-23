@@ -93,8 +93,24 @@ pub struct TurnOutcome {
     pub messages: Vec<Message>
 }
 
-priv fn is_mutating_tool(name: str) -> bool {
-    name == "write_file" || name == "edit_file" || name == "bash" || name == "bash_write"
+@derive(std.Json)
+priv struct BashPlanCheckArgs {
+    pub command: str = ""
+}
+
+priv fn is_blocked_in_plan_mode(tc: ToolCall) -> bool {
+    if tc.name == "write_file" || tc.name == "edit_file" || tc.name == "bash_write" {
+        return true
+    }
+    if tc.name == "bash" {
+        let parsed = try {
+            std.json.decode<BashPlanCheckArgs>(tc.args_json)?
+        } catch {
+            std.json.Bad { .. } => return true
+        }
+        return classify_bash_command(parsed.command).risk != .ReadOnly
+    }
+    false
 }
 
 priv fn complete_with_retry(
@@ -169,7 +185,7 @@ pub fn run_turn(req: TurnRequest, history: [Message]) -> TurnOutcome needs { Llm
                 name: tc.name.clone(),
                 args_json: tc.args_json.clone(),
             })
-            if plan_mode && is_mutating_tool(tc.name) {
+            if plan_mode && is_blocked_in_plan_mode(tc) {
                 let denied = "blocked: tool '${tc.name}' is disabled in plan (read-only) mode"
                 EventSink.emit(.ToolFinished {
                     call_id: tc.id.clone(),

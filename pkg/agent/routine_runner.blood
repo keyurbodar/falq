@@ -20,6 +20,32 @@ pub fn hash_watch_content(content: str) -> u64 {
     if h == 0u64 { 1u64 } else { h }
 }
 
+pub fn utc_cron_time_from_ms(now_ms: u64) -> durable.CronTime {
+    let total_sec = now_ms / 1000u64
+    let total_min = total_sec / 60u64
+    let minute = total_min % 60u64
+    let total_hr = total_min / 60u64
+    let hour = total_hr % 24u64
+    let total_days = total_hr / 24u64
+    let dow = (total_days + 4u64) % 7u64
+    let dom = (total_days % 28u64) + 1u64
+    let month = ((total_days / 30u64) % 12u64) + 1u64
+    durable.CronTime {
+        minute: minute,
+        hour: hour,
+        day_of_month: dom,
+        month: month,
+        day_of_week: dow,
+    }
+}
+
+pub fn routine_is_due(schedule_expr: str, now_ms: u64) -> bool {
+    if schedule_expr.trim().is_empty() {
+        return false
+    }
+    durable.cron_matches(schedule_expr, utc_cron_time_from_ms(now_ms))
+}
+
 pub fn evaluate_routine_watch(mut st: durable.RoutineState, observed_output: str) -> RoutineEvalResult {
     let h = hash_watch_content(observed_output)
     let before_skipped = st.skipped_quiet

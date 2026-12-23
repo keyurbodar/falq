@@ -6,6 +6,9 @@ pub service FalqApi {
     @http.get(path: "/api/v1/health")
     fn health() -> HealthReply
 
+    @http.get(path: "/api/v1/stats")
+    fn stats() -> store.SysStats
+
     @http.get(path: "/api/v1/harnesses")
     fn harnesses() -> HarnessesReply
 
@@ -183,6 +186,10 @@ pub layer FalqApiLive(
             engine: "falq-blood",
             version: "0.1.0",
         }
+    }
+
+    fn stats() -> store.SysStats {
+        store.read_sys_stats()
     }
 
     fn harnesses() -> HarnessesReply {

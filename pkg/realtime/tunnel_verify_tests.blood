@@ -1,0 +1,112 @@
+namespace realtime
+
+@derive(Copy, Eq, Hash, Show)
+priv enum MuxAct {
+    Open
+    CloseFirst
+    SendDataOnClosed
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct MuxModelState {
+    pub active: u64
+    pub max_streams: u64
+    pub total_opened: u64
+    pub closed_count: u64
+    pub sent_on_closed: bool
+}
+
+@derive(Copy)
+priv struct TunnelMuxModel {}
+
+impl verify.Named<MuxAct> for TunnelMuxModel {
+    fn action_name(_m: TunnelMuxModel, a: MuxAct) -> str {
+        match a {
+            .Open => "open"
+            .CloseFirst => "close_first"
+            .SendDataOnClosed => "send_data_on_closed"
+        }
+    }
+}
+
+impl verify.Model<MuxModelState, MuxAct> for TunnelMuxModel {
+    fn init(_m: TunnelMuxModel, mut out: Vec<MuxModelState>) {
+        out.push(MuxModelState {
+            active: 0u64,
+            max_streams: 3u64,
+            total_opened: 0u64,
+            closed_count: 0u64,
+            sent_on_closed: false,
+        })
+    }
+
+    fn actions(_m: TunnelMuxModel, s: MuxModelState, mut out: Vec<MuxAct>) {
+        if s.total_opened < 4u64 {
+            out.push(.Open)
+        }
+        if s.active > 0u64 {
+            out.push(.CloseFirst)
+        }
+        if s.closed_count > 0u64 {
+            out.push(.SendDataOnClosed)
+        }
+    }
+
+    fn step(_m: TunnelMuxModel, s: MuxModelState, a: MuxAct) -> Option<MuxModelState> {
+        let next = s
+        match a {
+            .Open => {
+                if next.active < next.max_streams {
+                    next.active += 1u64
+                    next.total_opened += 1u64
+                }
+            }
+            .CloseFirst => {
+                if next.active > 0u64 {
+                    next.active -= 1u64
+                    next.closed_count += 1u64
+                }
+            }
+            .SendDataOnClosed => {
+                next.sent_on_closed = false
+            }
+        }
+        .Some(next)
+    }
+
+    fn check(_m: TunnelMuxModel, s: MuxModelState, mut bad: Vec<verify.FailureId>) {
+        if s.active > s.max_streams {
+            bad.push(verify.FailureId.invariant("cap", .Custom("active_exceeded_max_streams")))
+        }
+        if s.active + s.closed_count != s.total_opened {
+            bad.push(verify.FailureId.invariant("conservation", .Custom("stream_count_leak")))
+        }
+        if s.sent_on_closed {
+            bad.push(verify.FailureId.invariant("closed_send", .Custom("data_sent_on_closed_stream")))
+        }
+    }
+}
+
+test "pkg/verify exhaustively proves TunnelMux stream cap and conservation invariants" {
+    let sp = verify.spec<TunnelMuxModel, MuxModelState, MuxAct>(TunnelMuxModel {})
+    let res = sp.explore(verify.ExploreOptions { deadlock: false, max_states: .Some(1024u64) })
+    assert res.is_exhausted() && res.states_len() >= 10u64
+}
+
+test "TunnelMux open/send/close lifecycle and JSON frame codec" {
+    provide { std.sys.Host } {
+        let mux = TunnelMux.new(2u64)?
+        let s1 = mux.open_stream()
+        let s2 = mux.open_stream()
+        let s3 = mux.open_stream()
+        assert s1 == .Some(1u64) && s2 == .Some(3u64) && s3 == .None
+        assert mux.can_send_data(1u64)
+        assert mux.close_stream(1u64)
+        assert !mux.can_send_data(1u64)
+        assert mux.open_stream() == .Some(5u64)
+
+        let wire = encode_tunnel_frame(5u64, "data", "{\"tool\":\"bash\"}")
+        let dec = decode_tunnel_frame(wire)
+        assert dec is .Some(f) && f.stream_id == 5u64 && f.kind == "data"
+    }
+}

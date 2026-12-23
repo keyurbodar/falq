@@ -1,0 +1,83 @@
+/// Built-in native Blood tools for `adk-blood` (`read_file`, `write_file`, `git_summary`, `unified_diff`).
+namespace agent
+
+@derive(std.Json)
+priv struct ReadFileArgs {
+    pub path: str
+}
+
+@derive(std.Json)
+priv struct WriteFileArgs {
+    pub path: str
+    pub content: str
+}
+
+@derive(std.Json)
+priv struct GitSummaryArgs {
+    pub dir: str = "."
+}
+
+@derive(std.Json)
+priv struct DiffArgs {
+    pub a: str
+    pub b: str
+    pub label_a: str = "a"
+    pub label_b: str = "b"
+}
+
+pub fn execute_native_tool(call: ToolCall) -> str needs { std.sys.Fs } fails { ToolError } {
+    if call.name == "read_file" {
+        let args = try {
+            std.json.decode<ReadFileArgs>(call.args_json)?
+        } catch {
+            std.json.Bad { .. } => fail ToolError { tool: "read_file", message: "invalid json args" }
+        }
+        return try {
+            std.sys.Fs.read_text(args.path)?
+        } catch {
+            std.sys.IoError { .. } => fail ToolError { tool: "read_file", message: "failed to read file" }
+            std.Malformed { .. } => fail ToolError { tool: "read_file", message: "file is not valid utf-8" }
+        }
+    }
+    if call.name == "write_file" {
+        let args = try {
+            std.json.decode<WriteFileArgs>(call.args_json)?
+        } catch {
+            std.json.Bad { .. } => fail ToolError { tool: "write_file", message: "invalid json args" }
+        }
+        try {
+            std.sys.write_text(args.path, args.content)?
+        } catch {
+            std.sys.IoError { .. } => fail ToolError { tool: "write_file", message: "failed to write file" }
+        }
+        return "ok"
+    }
+    if call.name == "git_summary" {
+        let args = try {
+            std.json.decode<GitSummaryArgs>(call.args_json)?
+        } catch {
+            std.json.Bad { .. } => GitSummaryArgs {}
+        }
+        let sum = try {
+            falq.git_summary(args.dir)?
+        } catch {
+            std.sys.IoError { .. } => fail ToolError { tool: "git_summary", message: "io error reading git repo" }
+            err => fail ToolError { tool: "git_summary", message: std.text.show(err) }
+        }
+        return std.json.encode(sum)
+    }
+    if call.name == "unified_diff" {
+        let args = try {
+            std.json.decode<DiffArgs>(call.args_json)?
+        } catch {
+            std.json.Bad { .. } => fail ToolError { tool: "unified_diff", message: "invalid json args" }
+        }
+        return falq.unified_diff(falq.DiffInput {
+            a: args.a,
+            b: args.b,
+            label_a: args.label_a,
+            label_b: args.label_b,
+        })
+    }
+    fail ToolError { tool: call.name.clone(), message: "unknown tool" }
+}

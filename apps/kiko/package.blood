@@ -3,5 +3,8 @@ Package {
     entry: "kiko.main"
     deps: [
         Dep { name: "durable" }
+        Dep { name: "falq", caps: [.Clock, .Fs, .Env, .Stdio] }
+        Dep { name: "agent", caps: [.Clock, .Fs, .Net, .Process, .Env, .Random, .Scheduler, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

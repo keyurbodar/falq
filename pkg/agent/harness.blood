@@ -1,0 +1,97 @@
+/// Table-driven harness error classification & lossless multi-harness session map.
+namespace agent
+
+@derive(Copy, Eq, Show)
+pub enum HarnessErrorClass {
+    StorageFull
+    InvalidSession
+    RejectedAttachment
+    QuotaExceeded
+    AuthExpired
+    RateLimited
+    Transient
+    Unknown
+}
+
+@derive(Eq, Show)
+pub struct ClassifiedError {
+    pub class: HarnessErrorClass
+    pub retryable: bool
+    pub reset_session: bool
+    pub message: str
+}
+
+priv fn contains_any(hay: str, needles: [str]) -> bool {
+    for n in needles {
+        if hay.contains(n) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn classify_harness_error(err_msg: str, stderr_tail: str) -> ClassifiedError {
+    let combined = "${err_msg} ${stderr_tail}".lower()
+    if contains_any(combined, ["enospc", "no space left on device", "database or disk is full"]) {
+        return ClassifiedError {
+            class: .StorageFull,
+            retryable: false,
+            reset_session: false,
+            message: "Disk or database storage is full.",
+        }
+    }
+    if contains_any(combined, ["invalid_encrypted_content", "session not found", "no conversation found", "unknown session"]) {
+        return ClassifiedError {
+            class: .InvalidSession,
+            retryable: true,
+            reset_session: true,
+            message: "Provider session expired or corrupt; resetting session cleanly.",
+        }
+    }
+    if contains_any(combined, ["unsupported media type", "invalid_image", "audio input is too long"]) {
+        return ClassifiedError {
+            class: .RejectedAttachment,
+            retryable: true,
+            reset_session: true,
+            message: "Attachment rejected by provider; resetting poisoned session.",
+        }
+    }
+    if contains_any(combined, ["insufficient_quota", "usage_limit_exceeded", "credit balance is too low", "quota exceeded"]) {
+        return ClassifiedError {
+            class: .QuotaExceeded,
+            retryable: false,
+            reset_session: false,
+            message: "Provider quota or credit limit reached.",
+        }
+    }
+    if contains_any(combined, ["401", "unauthorized", "invalid_api_key", "not logged in", "authentication failed"]) {
+        return ClassifiedError {
+            class: .AuthExpired,
+            retryable: false,
+            reset_session: false,
+            message: "Harness authentication missing or expired.",
+        }
+    }
+    if contains_any(combined, ["429", "rate_limit", "too many requests", "overloaded_error", "529"]) {
+        return ClassifiedError {
+            class: .RateLimited,
+            retryable: true,
+            reset_session: false,
+            message: "Provider rate limited; eligible for jittered retry.",
+        }
+    }
+    if contains_any(combined, ["connection reset", "broken pipe", "eof", "502", "503", "504", "timed out"]) {
+        return ClassifiedError {
+            class: .Transient,
+            retryable: true,
+            reset_session: false,
+            message: "Transient network or upstream failure; eligible for retry.",
+        }
+    }
+    ClassifiedError {
+        class: .Unknown,
+        retryable: false,
+        reset_session: false,
+        message: err_msg.clone(),
+    }
+}

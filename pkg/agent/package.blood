@@ -1,0 +1,11 @@
+Package {
+    name: "agent"
+    caps: [.Clock, .Fs, .Net, .Process, .Env, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "durable" }
+        Dep { name: "falq", caps: [.Clock, .Fs, .Env, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "jsonrpc", source: .Blood }
+        Dep { name: "decimal", source: .Blood }
+    ]
+}

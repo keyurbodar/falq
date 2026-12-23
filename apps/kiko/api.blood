@@ -1,0 +1,75 @@
+/// `@derive(http.Api)` service generating both the Blood server router and typed loopback/HTTP client.
+namespace kiko
+
+@derive(std.Json, Eq, Show)
+pub struct HealthReply {
+    pub status: str
+    pub engine: str
+    pub version: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DiffRequest {
+    pub a: str
+    pub b: str
+    pub label_a: str = "a"
+    pub label_b: str = "b"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DiffReply {
+    pub patch: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HarnessItem {
+    pub id: str
+    pub driver: str
+    pub installed: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HarnessesReply {
+    pub harnesses: Vec<HarnessItem>
+}
+
+@derive(http.Api)
+pub service KikoApi {
+    @http.get(path: "/api/v1/health")
+    fn health() -> HealthReply
+
+    @http.get(path: "/api/v1/harnesses")
+    fn harnesses() -> HarnessesReply
+
+    @http.post(path: "/api/v1/diff")
+    fn diff(body: DiffRequest) -> DiffReply
+}
+
+pub layer KikoApiLive: KikoApi {
+    fn health() -> HealthReply {
+        HealthReply {
+            status: "ok",
+            engine: "kiko-blood",
+            version: "0.1.0",
+        }
+    }
+
+    fn harnesses() -> HarnessesReply {
+        HarnessesReply {
+            harnesses: [
+                HarnessItem { id: "adk", driver: "adk-blood", installed: true },
+            ],
+        }
+    }
+
+    fn diff(body: DiffRequest) -> DiffReply {
+        DiffReply {
+            patch: falq.unified_diff(falq.DiffInput {
+                a: body.a.clone(),
+                b: body.b.clone(),
+                label_a: body.label_a.clone(),
+                label_b: body.label_b.clone(),
+            }),
+        }
+    }
+}

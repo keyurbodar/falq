@@ -1,0 +1,200 @@
+/// Compile-time effectful Agent SDK (`adk-blood`) — zero vtables, arena-friendly, deterministic tests.
+namespace agent
+
+@derive(Copy, Eq, Show)
+pub enum Role {
+    System
+    User
+    Assistant
+    Tool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ToolCall {
+    pub id: str
+    pub name: str
+    pub args_json: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Message {
+    pub role: str
+    pub content: str
+    pub tool_call_id: str = ""
+    pub tool_name: str = ""
+    pub tool_calls: Vec<ToolCall> = []
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct TokenUsage {
+    pub input_tokens: i64 = 0i64
+    pub output_tokens: i64 = 0i64
+    pub cache_read_tokens: i64 = 0i64
+    pub cost_micro_usd: i64 = 0i64
+}
+
+@derive(Eq, Show)
+pub struct LlmReply {
+    pub text: str
+    pub thinking: str
+    pub tool_calls: Vec<ToolCall>
+    pub usage: TokenUsage
+}
+
+@derive(Eq, Show)
+pub struct LlmError {
+    pub status: u64
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct ToolError {
+    pub tool: str
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub enum Event {
+    TextDelta { text: str }
+    ThinkingDelta { text: str }
+    ToolStarted { call_id: str, name: str, args_json: str }
+    ToolFinished { call_id: str, name: str, output: str, blocked: bool }
+    TurnFinished { text: str, steps: u64, usage: TokenUsage }
+}
+
+pub service Llm {
+    fn complete(model: str, system_prompt: str, messages: [Message]) -> LlmReply fails { LlmError }
+}
+
+pub service ToolRunner {
+    fn execute(call: ToolCall) -> str fails { ToolError }
+}
+
+pub service EventSink {
+    fn emit(ev: Event)
+}
+
+@derive(Eq, Show)
+pub struct TurnRequest {
+    pub thread_id: str
+    pub model: str
+    pub system_prompt: str
+    pub prompt: str
+    pub interaction_mode: str = "default"
+    pub max_steps: u64 = 16u64
+}
+
+@derive(Eq, Show)
+pub struct TurnOutcome {
+    pub text: str
+    pub steps: u64
+    pub usage: TokenUsage
+    pub messages: Vec<Message>
+}
+
+priv fn is_mutating_tool(name: str) -> bool {
+    name == "write_file" || name == "edit_file" || name == "bash" || name == "bash_write"
+}
+
+pub fn run_turn(req: TurnRequest, history: [Message]) -> TurnOutcome needs { Llm, ToolRunner, EventSink } fails { LlmError } {
+    let msgs: Vec<Message> = Vec.with_capacity(history.len() + 4u64)
+    for m in history {
+        msgs.push(m.clone())
+    }
+    msgs.push(Message { role: "user", content: req.prompt.clone() })
+
+    let max_steps: u64 = if req.max_steps == 0u64 { 16u64 } else { req.max_steps }
+    let plan_mode: bool = req.interaction_mode == "plan"
+    let total_in: i64 = 0i64
+    let total_out: i64 = 0i64
+    let total_cache: i64 = 0i64
+    let total_cost: i64 = 0i64
+    let final_text: str = ""
+    let step: u64 = 0u64
+
+    while step < max_steps {
+        step += 1u64
+        let reply = Llm.complete(req.model, req.system_prompt, msgs.view_of())?
+        total_in += reply.usage.input_tokens
+        total_out += reply.usage.output_tokens
+        total_cache += reply.usage.cache_read_tokens
+        total_cost += reply.usage.cost_micro_usd
+
+        if !reply.thinking.is_empty() {
+            EventSink.emit(.ThinkingDelta { text: reply.thinking.clone() })
+        }
+        if !reply.text.is_empty() {
+            final_text = reply.text.clone()
+            EventSink.emit(.TextDelta { text: reply.text.clone() })
+        }
+
+        msgs.push(Message {
+            role: "assistant",
+            content: reply.text.clone(),
+            tool_calls: reply.tool_calls.clone(),
+        })
+
+        if reply.tool_calls.is_empty() {
+            break
+        }
+
+        for tc in reply.tool_calls {
+            EventSink.emit(.ToolStarted {
+                call_id: tc.id.clone(),
+                name: tc.name.clone(),
+                args_json: tc.args_json.clone(),
+            })
+            if plan_mode && is_mutating_tool(tc.name) {
+                let denied = "blocked: tool '${tc.name}' is disabled in plan (read-only) mode"
+                EventSink.emit(.ToolFinished {
+                    call_id: tc.id.clone(),
+                    name: tc.name.clone(),
+                    output: denied.clone(),
+                    blocked: true,
+                })
+                msgs.push(Message {
+                    role: "tool",
+                    content: denied,
+                    tool_call_id: tc.id.clone(),
+                    tool_name: tc.name.clone(),
+                })
+                continue
+            }
+            let out = try {
+                ToolRunner.execute(tc)?
+            } catch {
+                ToolError { tool: _, message } => "error: ${message}"
+            }
+            EventSink.emit(.ToolFinished {
+                call_id: tc.id.clone(),
+                name: tc.name.clone(),
+                output: out.clone(),
+                blocked: false,
+            })
+            msgs.push(Message {
+                role: "tool",
+                content: out,
+                tool_call_id: tc.id.clone(),
+                tool_name: tc.name.clone(),
+            })
+        }
+    }
+
+    let usage = TokenUsage {
+        input_tokens: total_in,
+        output_tokens: total_out,
+        cache_read_tokens: total_cache,
+        cost_micro_usd: total_cost,
+    }
+    EventSink.emit(.TurnFinished {
+        text: final_text.clone(),
+        steps: step,
+        usage: usage,
+    })
+    TurnOutcome {
+        text: final_text,
+        steps: step,
+        usage: usage,
+        messages: msgs,
+    }
+}

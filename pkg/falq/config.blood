@@ -1,0 +1,157 @@
+/// Falq configuration loaded from `config.toml` via Blood's native `pkg/toml`.
+namespace falq
+
+@derive(std.Json, Eq, Show)
+pub struct ServerConfig {
+    pub bind: str = "127.0.0.1:4242"
+    pub domain: str = ""
+    pub access_key: str = ""
+    pub dev_allow_anon: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ProviderConfig {
+    pub kind: str = "openai"
+    pub base_url: str = ""
+    pub api_key: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HarnessConfig {
+    pub driver: str = "acp"
+    pub command: str = ""
+    pub args: Vec<str> = []
+    pub home: str = ""
+    pub models: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AgentConfig {
+    pub default_cwd: str = ""
+    pub default_model: str = "opencode-go/kimi-k2.5"
+    pub approval_mode: str = "dangerous"
+    pub max_crash_attempts: u64 = 3u64
+    pub max_subagents: u64 = 6u64
+    pub max_tool_steps: u64 = 24u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Config {
+    pub data_dir: str = ".kiko-blood"
+    pub server: ServerConfig = ServerConfig {}
+    pub agent: AgentConfig = AgentConfig {}
+    pub providers: Map<str, ProviderConfig> = Map.new()
+    pub harnesses: Map<str, HarnessConfig> = Map.new()
+}
+
+pub fn Config.default_config() -> Config {
+    Config {}
+}
+
+priv fn tbl_str(tbl: toml.Value, key: str, fallback: str) -> str {
+    if tbl.get_str(key) is .Some(v) { v } else { fallback }
+}
+
+priv fn tbl_bool(tbl: toml.Value, key: str, fallback: bool) -> bool {
+    if tbl.get_bool(key) is .Some(v) { v } else { fallback }
+}
+
+priv fn tbl_u64(tbl: toml.Value, key: str, fallback: u64) -> u64 {
+    if tbl.get_int(key) is .Some(v) {
+        if v >= 0i64 { v.to_u64() } else { fallback }
+    } else {
+        fallback
+    }
+}
+
+priv fn tbl_str_vec(tbl: toml.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if tbl.get_array(key) is .Some(arr) {
+        for item in arr {
+            if item is .Str(s) {
+                out.push(s.clone())
+            }
+        }
+    }
+    out
+}
+
+pub fn Config.parse_toml(src: str) -> Config fails { toml.Error } {
+    let root = toml.parse(src)?
+    let srv = if root.get_table("server") is .Some(st) {
+        ServerConfig {
+            bind: tbl_str(st, "bind", "127.0.0.1:4242"),
+            domain: tbl_str(st, "domain", ""),
+            access_key: tbl_str(st, "access_key", ""),
+            dev_allow_anon: tbl_bool(st, "dev_allow_anon", false),
+        }
+    } else {
+        ServerConfig {}
+    }
+
+    let default_model = if root.get_table("models") is .Some(mt) {
+        tbl_str(mt, "default", "opencode-go/kimi-k2.5")
+    } else {
+        "opencode-go/kimi-k2.5"
+    }
+
+    let ag = if root.get_table("agent") is .Some(at) {
+        AgentConfig {
+            default_cwd: tbl_str(at, "default_cwd", ""),
+            default_model: default_model,
+            approval_mode: tbl_str(at, "approval_mode", "dangerous"),
+            max_crash_attempts: tbl_u64(at, "max_crash_attempts", 3u64),
+            max_subagents: tbl_u64(at, "max_subagents", 6u64),
+            max_tool_steps: tbl_u64(at, "max_tool_steps", 24u64),
+        }
+    } else {
+        AgentConfig { default_model: default_model }
+    }
+
+    let providers: Map<str, ProviderConfig> = Map.new()
+    if root.get_table("models") is .Some(mt) {
+        if mt.get_table("providers") is .Some(pt) {
+            if pt is .Table(entries) {
+                for e in entries {
+                    if e.value is .Table(_) {
+                        providers.insert(e.key.clone(), ProviderConfig {
+                            kind: tbl_str(e.value, "kind", "openai"),
+                            base_url: tbl_str(e.value, "base_url", ""),
+                            api_key: tbl_str(e.value, "api_key", ""),
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    let harnesses: Map<str, HarnessConfig> = Map.new()
+    if root.get_table("harnesses") is .Some(ht) {
+        if ht is .Table(entries) {
+            for e in entries {
+                if e.value is .Table(_) {
+                    harnesses.insert(e.key.clone(), HarnessConfig {
+                        driver: tbl_str(e.value, "driver", "acp"),
+                        command: tbl_str(e.value, "command", ""),
+                        args: tbl_str_vec(e.value, "args"),
+                        home: tbl_str(e.value, "home", ""),
+                        models: tbl_str_vec(e.value, "models"),
+                    })
+                }
+            }
+        }
+    }
+
+    Config {
+        data_dir: tbl_str(root, "data_dir", ".kiko-blood"),
+        server: srv,
+        agent: ag,
+        providers: providers,
+        harnesses: harnesses,
+    }
+}
+
+pub fn Config.load_file(path: str) -> Config needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, toml.Error } {
+    let src = std.sys.Fs.read_text(path)?
+    Config.parse_toml(src)?
+}

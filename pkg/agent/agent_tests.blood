@@ -1,0 +1,99 @@
+namespace agent
+
+priv layer MockLlmOnce: Llm {
+    fn complete(_model: str, _system_prompt: str, messages: [Message]) -> LlmReply fails { LlmError } {
+        if messages.len() == 1u64 {
+            return LlmReply {
+                text: "",
+                thinking: "checking files",
+                tool_calls: [ToolCall { id: "c1", name: "read_file", args_json: "{\"path\":\"README.md\"}" }],
+                usage: TokenUsage { input_tokens: 100i64, output_tokens: 20i64, cache_read_tokens: 0i64, cost_micro_usd: 500i64 },
+            }
+        }
+        LlmReply {
+            text: "All done!",
+            thinking: "",
+            tool_calls: [],
+            usage: TokenUsage { input_tokens: 150i64, output_tokens: 10i64, cache_read_tokens: 80i64, cost_micro_usd: 300i64 },
+        }
+    }
+}
+
+priv layer MockLlmMutate: Llm {
+    fn complete(_model: str, _system_prompt: str, messages: [Message]) -> LlmReply fails { LlmError } {
+        if messages.len() == 1u64 {
+            return LlmReply {
+                text: "",
+                thinking: "",
+                tool_calls: [ToolCall { id: "c-write", name: "write_file", args_json: "{\"path\":\"x.txt\"}" }],
+                usage: TokenUsage { input_tokens: 50i64, output_tokens: 10i64, cache_read_tokens: 0i64, cost_micro_usd: 100i64 },
+            }
+        }
+        LlmReply {
+            text: "Plan complete without edits",
+            thinking: "",
+            tool_calls: [],
+            usage: TokenUsage { input_tokens: 60i64, output_tokens: 10i64, cache_read_tokens: 0i64, cost_micro_usd: 100i64 },
+        }
+    }
+}
+
+priv layer MockTools: ToolRunner {
+    fn execute(call: ToolCall) -> str fails { ToolError } {
+        if call.name == "read_file" {
+            return "README contents"
+        }
+        fail ToolError { tool: call.name.clone(), message: "unknown tool" }
+    }
+}
+
+priv layer NoopSink: EventSink {
+    fn emit(_ev: Event) {}
+}
+
+test "adk-blood multi-step tool loop runs deterministically via compile-time effects" {
+    provide { MockLlmOnce, MockTools, NoopSink } {
+        let out = run_turn(TurnRequest {
+            thread_id: "thr-1",
+            model: "opencode-go/kimi-k2.5",
+            system_prompt: "You are Kiko.",
+            prompt: "Inspect README.md",
+        }, [])?
+        assert out.text == "All done!"
+        assert out.steps == 2u64
+        assert out.usage.input_tokens == 250i64
+        assert out.usage.output_tokens == 30i64
+        assert out.usage.cache_read_tokens == 80i64
+        assert out.usage.cost_micro_usd == 800i64
+    }
+}
+
+test "adk-blood plan interaction_mode blocks mutating tools structurally" {
+    provide { MockLlmMutate, MockTools, NoopSink } {
+        let out = run_turn(TurnRequest {
+            thread_id: "thr-plan",
+            model: "opencode-go/kimi-k2.5",
+            system_prompt: "You are Kiko.",
+            prompt: "Write a file",
+            interaction_mode: "plan",
+        }, [])?
+        assert out.text == "Plan complete without edits"
+        assert out.steps == 2u64
+        assert out.messages.len() >= 3u64
+        assert out.messages[2].content.contains("disabled in plan")
+    }
+}
+
+test "classify_harness_error covers all 7 self-healing classes" {
+    assert classify_harness_error("write", "ENOSPC: no space left on device").class == .StorageFull
+    let inv = classify_harness_error("exit 1", "invalid_encrypted_content")
+    assert inv.class == .InvalidSession && inv.reset_session && inv.retryable
+    let att = classify_harness_error("400", "unsupported media type")
+    assert att.class == .RejectedAttachment && att.reset_session
+    assert classify_harness_error("err", "insufficient_quota").class == .QuotaExceeded
+    assert classify_harness_error("401", "unauthorized").class == .AuthExpired
+    let rl = classify_harness_error("429", "rate_limit_exceeded")
+    assert rl.class == .RateLimited && rl.retryable
+    let tr = classify_harness_error("connection reset by peer", "")
+    assert tr.class == .Transient && tr.retryable
+}

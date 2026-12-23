@@ -1,4 +1,10 @@
 Workspace {
     toolchain: "0.0.19"
     members: ["pkg/*", "apps/*"]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["git", "walk"], caps: [.Env, .Fs], allow_ffi: true }
+    ]
 }

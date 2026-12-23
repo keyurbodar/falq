@@ -2,7 +2,7 @@
 /// Designed for deterministic testing and formal model-checking (`pkg/verify`).
 namespace durable
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Hash, Show)
 pub enum TurnPhase {
     Queued
     Running

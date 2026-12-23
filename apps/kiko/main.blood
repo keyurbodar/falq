@@ -2,6 +2,53 @@ namespace kiko
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() > 0u64 && args[0] == "serve" {
+            let port: u16 = if args.len() > 1u64 {
+                let parsed = std.num.parse_u64(args[1]) ?? 4243u64
+                parsed.to_u16()
+            } else {
+                4243u16
+            }
+            let served = try {
+                let _ = std.sys.Stdio.write_out("kiko-blood serving on 127.0.0.1:${port}\n")?
+                provide { KikoApiLive, KikoApi.App } {
+                    http.serve(port)?
+                }
+                true
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("http serve io error")
+                    false
+                }
+                err => {
+                    std.sys.Stdio.eprintln(std.text.show(err))
+                    false
+                }
+            }
+            if served { return 0u8 } else { return 1u8 }
+        }
+
+        if args.len() > 0u64 && args[0] == "status" {
+            let dir = if args.len() > 1u64 { args[1].clone() } else { "." }
+            let sum_res = try {
+                let s = falq.git_summary(dir)?
+                let line = std.json.encode(s)
+                let _ = std.sys.Stdio.write_out("${line}\n")?
+                true
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("git summary io error")
+                    false
+                }
+                err => {
+                    std.sys.Stdio.eprintln(std.text.show(err))
+                    false
+                }
+            }
+            if sum_res { return 0u8 } else { return 1u8 }
+        }
+
         let q = durable.TurnQueue.new()
         let ok = try {
             let _ = q.enqueue("turn:boot", "thr-main", "op-boot", 3u64)?

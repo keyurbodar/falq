@@ -1,0 +1,20 @@
+namespace kiko
+
+test "KikoApi serves health, harnesses, and native Blood diff over zero-socket loopback" {
+    provide { KikoApiLive, KikoApi.App, http.Call.Loopback } {
+        let client = KikoApi.Client { base: "http://local" }
+        let h = client.health()?
+        assert h.status == "ok" && h.engine == "kiko-blood"
+
+        let hs = client.harnesses()?
+        assert hs.harnesses.len() == 1u64 && hs.harnesses[0].id == "adk"
+
+        let d = client.diff(DiffRequest {
+            a: "line1\nline2\n",
+            b: "line1\nline2-edited\n",
+            label_a: "old",
+            label_b: "new",
+        })?
+        assert d.patch.contains("-line2") && d.patch.contains("+line2-edited")
+    }
+}

@@ -1,0 +1,81 @@
+namespace falq
+
+test "parse_toml loads server, models, providers, and multi-profile harnesses" {
+    let sample = """
+data_dir = "/tmp/kiko-test"
+
+[server]
+bind = "127.0.0.1:9090"
+dev_allow_anon = true
+
+[models]
+default = "opencode-go/kimi-k2.5"
+
+[models.providers.opencode-go]
+kind = "openai"
+base_url = "https://opencode.ai/zen/go/v1"
+
+[harnesses.antigravity]
+driver = "acp"
+command = "antigravity-acp"
+models = ["gemini-4-neon", "krypton-1"]
+
+[harnesses.claude-work]
+driver = "claude-stream"
+command = "claude"
+home = "/tmp/claude-work"
+"""
+    let cfg = Config.parse_toml(sample)?
+    assert cfg.data_dir == "/tmp/kiko-test"
+    assert cfg.server.bind == "127.0.0.1:9090"
+    assert cfg.server.dev_allow_anon
+    assert cfg.agent.default_model == "opencode-go/kimi-k2.5"
+    assert cfg.providers.contains("opencode-go")
+    assert cfg.harnesses.contains("antigravity")
+    assert cfg.harnesses.contains("claude-work")
+}
+
+test "bsqlite store converges schema, caches threads in LRU, and formats exact decimal usage" {
+    provide { std.sys.Host } {
+        let store = Store.open_memory()?
+        defer Store.close(move store)
+
+        let thr = ThreadRow {
+            id: "thr-1",
+            title: "First Blood Thread",
+            cwd: "/workspace",
+            model: "opencode-go/kimi-k2.5",
+            harness: "adk",
+            machine_id: "local",
+            interaction_mode: "default",
+            runtime_mode: "",
+            status: "idle",
+            brief: "",
+            provider_session_ids_json: "{}",
+            created_at: 1000i64,
+            updated_at: 1000i64,
+        }
+        store.create_thread(thr)?
+
+        let got = store.get_thread("thr-1")?
+        if got is .Some(row) {
+            assert row.title == "First Blood Thread" && row.harness == "adk"
+        } else {
+            assert false
+        }
+
+        store.append_event(EventRow {
+            id: "ev-1",
+            thread_id: "thr-1",
+            author: "user",
+            text: "hello blood",
+            created_at: 1001i64,
+        })?
+        store.record_usage("u-1", "thr-1", "opencode-go/kimi-k2.5", 1200i64, 300i64, 800i64, 4250i64, 1002i64)?
+        let summary = store.usage_summary("thr-1")?
+        assert summary.input_tokens == 1200i64
+        assert summary.output_tokens == 300i64
+        assert summary.cache_read_tokens == 800i64
+        assert summary.cost_usd == "0.004250"
+    }
+}

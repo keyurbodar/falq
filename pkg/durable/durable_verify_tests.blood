@@ -1,0 +1,136 @@
+namespace durable
+
+@derive(Copy, Eq, Hash, Show)
+priv enum ModelAct {
+    Enqueue
+    Start
+    PauseConfirm
+    ResumeConfirm
+    Complete
+    Cancel
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct TurnModelState {
+    pub exists: bool
+    pub phase: TurnPhase
+    pub attempts: u64
+    pub max_attempts: u64
+    pub has_active_lock: bool
+    pub has_pending_call: bool
+}
+
+@derive(Copy)
+priv struct TurnLifecycleModel {}
+
+impl verify.Named<ModelAct> for TurnLifecycleModel {
+    fn action_name(_m: TurnLifecycleModel, a: ModelAct) -> str {
+        match a {
+            .Enqueue => "enqueue"
+            .Start => "start"
+            .PauseConfirm => "pause_confirm"
+            .ResumeConfirm => "resume_confirm"
+            .Complete => "complete"
+            .Cancel => "cancel"
+        }
+    }
+}
+
+impl verify.Model<TurnModelState, ModelAct> for TurnLifecycleModel {
+    fn init(_m: TurnLifecycleModel, mut out: Vec<TurnModelState>) {
+        out.push(TurnModelState {
+            exists: false,
+            phase: .Queued,
+            attempts: 0u64,
+            max_attempts: 2u64,
+            has_active_lock: false,
+            has_pending_call: false,
+        })
+    }
+
+    fn actions(_m: TurnLifecycleModel, s: TurnModelState, mut out: Vec<ModelAct>) {
+        if !s.exists {
+            out.push(.Enqueue)
+            return
+        }
+        match s.phase {
+            .Queued => {
+                out.push(.Start)
+                out.push(.Cancel)
+            }
+            .Running => {
+                out.push(.Start)
+                out.push(.PauseConfirm)
+                out.push(.Complete)
+                out.push(.Cancel)
+            }
+            .WaitingConfirm => {
+                out.push(.ResumeConfirm)
+                out.push(.Cancel)
+            }
+            .Completed | .Failed | .Cancelled => {}
+        }
+    }
+
+    fn step(_m: TurnLifecycleModel, s: TurnModelState, a: ModelAct) -> Option<TurnModelState> {
+        let q = TurnQueue.new()
+        if s.exists {
+            let rec = TurnRecord {
+                workflow_id: "wf:1",
+                thread_id: "thr:1",
+                op_id: "op:1",
+                phase: s.phase,
+                attempts: s.attempts,
+                max_attempts: s.max_attempts,
+                pending_call_id: if s.has_pending_call { "call:1" } else { "" },
+                last_error: "",
+            }
+            q.turns.insert("wf:1", rec)
+            q.op_index.insert("op:1", "wf:1")
+            if s.has_active_lock {
+                q.active_by_thread.insert("thr:1", "wf:1")
+            }
+        }
+        let _ = match a {
+            .Enqueue => (try q.enqueue("wf:1", "thr:1", "op:1", s.max_attempts)).is_ok()
+            .Start => (try q.start_turn("wf:1")).is_ok()
+            .PauseConfirm => (try q.pause_for_confirm("wf:1", "call:1")).is_ok()
+            .ResumeConfirm => (try q.resume_confirm("wf:1")).is_ok()
+            .Complete => (try q.complete("wf:1")).is_ok()
+            .Cancel => (try q.cancel("wf:1")).is_ok()
+        }
+        if q.turns.get_cloned("wf:1") is .Some(after) {
+            .Some(TurnModelState {
+                exists: true,
+                phase: after.phase,
+                attempts: after.attempts,
+                max_attempts: after.max_attempts,
+                has_active_lock: q.active_by_thread.contains("thr:1"),
+                has_pending_call: !after.pending_call_id.is_empty(),
+            })
+        } else {
+            .None
+        }
+    }
+
+    fn check(_m: TurnLifecycleModel, s: TurnModelState, mut bad: Vec<verify.FailureId>) {
+        if !s.exists { return }
+        let should_lock: bool = s.phase == .Running || s.phase == .WaitingConfirm
+        if s.has_active_lock != should_lock {
+            bad.push(verify.FailureId.invariant("lock", .Custom("active_lock_mismatch")))
+        }
+        let should_confirm: bool = s.phase == .WaitingConfirm
+        if s.has_pending_call != should_confirm {
+            bad.push(verify.FailureId.invariant("confirm", .Custom("pending_confirm_mismatch")))
+        }
+        if s.attempts > s.max_attempts && s.phase != .Failed {
+            bad.push(verify.FailureId.invariant("attempts", .Custom("unbounded_attempts")))
+        }
+    }
+}
+
+test "formal model check proves durable turn invariants across all reachable states" {
+    let sp = verify.spec<TurnLifecycleModel, TurnModelState, ModelAct>(TurnLifecycleModel {})
+    let res = sp.explore(verify.ExploreOptions { deadlock: false, max_states: .Some(256u64) })
+    assert res.is_exhausted() && res.states_len() >= 8u64
+}

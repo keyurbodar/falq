@@ -1,0 +1,108 @@
+/// OpenAI-compatible HTTP client for OpenCode Go, OpenRouter, OpenAI, and Ollama over Blood's `pkg/http`.
+namespace agent
+
+@derive(std.Json)
+priv struct ChatMsgReq {
+    pub role: str
+    pub content: str
+}
+
+@derive(std.Json)
+priv struct ChatReqBody {
+    pub model: str
+    pub messages: Vec<ChatMsgReq>
+    pub stream: bool = false
+}
+
+@derive(std.Json)
+priv struct ChatChoiceMsg {
+    pub content: str = ""
+}
+
+@derive(std.Json)
+priv struct ChatChoice {
+    pub message: ChatChoiceMsg = ChatChoiceMsg {}
+}
+
+@derive(Copy, std.Json)
+priv struct ChatUsageWire {
+    pub prompt_tokens: i64 = 0i64
+    pub completion_tokens: i64 = 0i64
+}
+
+@derive(std.Json)
+priv struct ChatRespBody {
+    pub choices: Vec<ChatChoice> = []
+    pub usage: ChatUsageWire = ChatUsageWire {}
+}
+
+@derive(Eq, Show)
+pub struct LlmEndpoint {
+    pub base_url: str
+    pub api_key: str
+    pub model: str
+}
+
+pub fn chat_completions_once(
+    endpoint: LlmEndpoint,
+    system_prompt: str,
+    messages: [Message],
+) -> LlmReply needs { http.Call } fails { LlmError } {
+    let req_msgs: Vec<ChatMsgReq> = []
+    if !system_prompt.is_empty() {
+        req_msgs.push(ChatMsgReq { role: "system", content: system_prompt.clone() })
+    }
+    for m in messages {
+        req_msgs.push(ChatMsgReq { role: m.role.clone(), content: m.content.clone() })
+    }
+    let url = if endpoint.base_url.ends_with("/") {
+        "${endpoint.base_url}chat/completions"
+    } else {
+        "${endpoint.base_url}/chat/completions"
+    }
+    let body = ChatReqBody {
+        model: endpoint.model.clone(),
+        messages: req_msgs,
+        stream: false,
+    }
+    let req_base = http.ClientRequest.post(url).with_json(body)
+    let req = if !endpoint.api_key.is_empty() {
+        try {
+            req_base.with_bearer(endpoint.api_key)?
+        } catch {
+            err => fail LlmError { status: 0u64, message: std.text.show(err) }
+        }
+    } else {
+        move req_base
+    }
+    let resp = try {
+        http.Call.execute(req)?
+    } catch {
+        err => fail LlmError { status: 0u64, message: std.text.show(err) }
+    }
+    let body_str = std.text.from_utf8_slice(resp.body.view_of()) ?? ""
+    if resp.status >= 400u16 {
+        fail LlmError { status: resp.status.to_u64(), message: body_str }
+    }
+    let parsed = try {
+        std.json.decode<ChatRespBody>(body_str)?
+    } catch {
+        std.json.Bad { .. } => fail LlmError { status: resp.status.to_u64(), message: "malformed json response" }
+    }
+    let text = if parsed.choices.len() > 0u64 {
+        parsed.choices[0].message.content.clone()
+    } else {
+        ""
+    }
+    LlmReply {
+        text: text,
+        thinking: "",
+        tool_calls: [],
+        usage: TokenUsage {
+            input_tokens: parsed.usage.prompt_tokens,
+            output_tokens: parsed.usage.completion_tokens,
+            cache_read_tokens: 0i64,
+            cost_micro_usd: 0i64,
+        },
+    }
+}

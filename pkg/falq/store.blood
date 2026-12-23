@@ -1,0 +1,274 @@
+/// Pure-Blood SQLite (`bsqlite`) store with declarative schema convergence and W-TinyLFU caching (`pkg/cache`).
+namespace falq
+
+@derive(std.Json, Eq, Show)
+pub struct ThreadRow {
+    pub id: str
+    pub title: str
+    pub cwd: str
+    pub model: str
+    pub harness: str
+    pub machine_id: str
+    pub interaction_mode: str
+    pub runtime_mode: str
+    pub status: str
+    pub brief: str
+    pub provider_session_ids_json: str
+    pub created_at: i64
+    pub updated_at: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ProjectRow {
+    pub id: str
+    pub name: str
+    pub cwd: str
+    pub machine_id: str
+    pub setup_script: str
+    pub created_at: i64
+    pub updated_at: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UsageSummary {
+    pub input_tokens: i64
+    pub output_tokens: i64
+    pub cache_read_tokens: i64
+    pub cost_usd: str
+}
+
+priv const SCHEMA_SQL: str = """
+CREATE TABLE IF NOT EXISTS threads (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL DEFAULT '',
+    cwd TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    harness TEXT NOT NULL DEFAULT 'adk',
+    machine_id TEXT NOT NULL DEFAULT 'local',
+    interaction_mode TEXT NOT NULL DEFAULT 'default',
+    runtime_mode TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'idle',
+    brief TEXT NOT NULL DEFAULT '',
+    provider_session_ids_json TEXT NOT NULL DEFAULT '{}',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS session_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    thread_id TEXT NOT NULL,
+    author TEXT NOT NULL,
+    text TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_events_thread ON session_events(thread_id, seq);
+CREATE TABLE IF NOT EXISTS usage_events (
+    id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL,
+    model TEXT NOT NULL,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    cost_micro_usd INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS projects (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    cwd TEXT NOT NULL,
+    machine_id TEXT NOT NULL DEFAULT 'local',
+    setup_script TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+"""
+
+pub struct Store {
+    pub db: bsqlite.Database
+    pub thread_cache: cache.Lru<str, ThreadRow>
+}
+
+@derive(Eq, Show)
+pub struct EventRow {
+    pub id: str
+    pub thread_id: str
+    pub author: str
+    pub text: str
+    pub created_at: i64
+}
+
+priv fn sql_text(s: str) -> bsqlite.OwnedVal {
+    .Text(std.bytes.of_str(s))
+}
+
+priv fn apply_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS threads (id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', cwd TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '', harness TEXT NOT NULL DEFAULT 'adk', machine_id TEXT NOT NULL DEFAULT 'local', interaction_mode TEXT NOT NULL DEFAULT 'default', runtime_mode TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'idle', brief TEXT NOT NULL DEFAULT '', provider_session_ids_json TEXT NOT NULL DEFAULT '{}', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS session_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, thread_id TEXT NOT NULL, author TEXT NOT NULL, text TEXT NOT NULL, created_at INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_events_thread ON session_events(thread_id, seq)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS usage_events (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, model TEXT NOT NULL, input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, cache_read_tokens INTEGER NOT NULL DEFAULT 0, cost_micro_usd INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, cwd TEXT NOT NULL, machine_id TEXT NOT NULL DEFAULT 'local', setup_script TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)")?
+}
+
+pub fn Store.open(path: str) -> Store needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error, cache.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    errdefer bsqlite.Database.close(move db)
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    apply_schema(mut db)?
+    let lru = cache.Lru.new<str, ThreadRow>(256u64)?
+    Store {
+        db: move db,
+        thread_cache: move lru,
+    }
+}
+
+pub fn Store.open_memory() -> Store needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error, cache.Error } {
+    let db = bsqlite.Database.open_memory_rw()?
+    errdefer bsqlite.Database.close(move db)
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    apply_schema(mut db)?
+    let lru = cache.Lru.new<str, ThreadRow>(256u64)?
+    Store {
+        db: move db,
+        thread_cache: move lru,
+    }
+}
+
+pub fn Store.close(move s: Store) needs { std.sys.Fs } {
+    bsqlite.Database.close(move s.db)
+}
+
+pub fn Store.create_thread(mut s: Store, row: ThreadRow) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    s.db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(row.id),
+        sql_text(row.title),
+        sql_text(row.cwd),
+        sql_text(row.model),
+        sql_text(row.harness),
+        sql_text(row.machine_id),
+        sql_text(row.interaction_mode),
+        sql_text(row.runtime_mode),
+        sql_text(row.status),
+        sql_text(row.brief),
+        sql_text(row.provider_session_ids_json),
+        .Int(row.created_at),
+        .Int(row.updated_at),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT OR REPLACE INTO threads (id, title, cwd, model, harness, machine_id, interaction_mode, runtime_mode, status, brief, provider_session_ids_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+    )?
+    let _ = s.thread_cache.put(row.id.clone(), row.clone())
+}
+
+pub fn Store.get_thread(mut s: Store, id: str) -> Option<ThreadRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if s.thread_cache.get_str(id) is .Some(hit) {
+        return .Some(hit)
+    }
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
+    let rs = s.db.query_params(
+        "SELECT id, title, cwd, model, harness, machine_id, interaction_mode, runtime_mode, status, brief, provider_session_ids_json, created_at, updated_at FROM threads WHERE id = ?",
+        params.view_of(),
+    )?
+    if rs.rows.len() == 0u64 {
+        return .None
+    }
+    let vals = rs.rows[0].vals.view_of()
+    let row = ThreadRow {
+        id: val_text(vals[0]),
+        title: val_text(vals[1]),
+        cwd: val_text(vals[2]),
+        model: val_text(vals[3]),
+        harness: val_text(vals[4]),
+        machine_id: val_text(vals[5]),
+        interaction_mode: val_text(vals[6]),
+        runtime_mode: val_text(vals[7]),
+        status: val_text(vals[8]),
+        brief: val_text(vals[9]),
+        provider_session_ids_json: val_text(vals[10]),
+        created_at: val_int(vals[11]),
+        updated_at: val_int(vals[12]),
+    }
+    let _ = s.thread_cache.put(id.clone(), row.clone())
+    .Some(row)
+}
+
+pub fn Store.append_event(mut s: Store, ev: EventRow) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(ev.id),
+        sql_text(ev.thread_id),
+        sql_text(ev.author),
+        sql_text(ev.text),
+        .Int(ev.created_at),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT INTO session_events (id, thread_id, author, text, created_at) VALUES (?, ?, ?, ?, ?)",
+        params.view_of(),
+    )?
+}
+
+pub fn Store.record_usage(
+    mut s: Store,
+    id: str,
+    thread_id: str,
+    model: str,
+    input_tokens: i64,
+    output_tokens: i64,
+    cache_read_tokens: i64,
+    cost_micro_usd: i64,
+    created_at: i64,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(id),
+        sql_text(thread_id),
+        sql_text(model),
+        .Int(input_tokens),
+        .Int(output_tokens),
+        .Int(cache_read_tokens),
+        .Int(cost_micro_usd),
+        .Int(created_at),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT INTO usage_events (id, thread_id, model, input_tokens, output_tokens, cache_read_tokens, cost_micro_usd, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+    )?
+}
+
+pub fn Store.usage_summary(mut s: Store, thread_id: str) -> UsageSummary needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
+    let rs = s.db.query_params(
+        "SELECT COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(cost_micro_usd), 0) FROM usage_events WHERE thread_id = ?",
+        params.view_of(),
+    )?
+    if rs.rows.len() == 0u64 {
+        return UsageSummary { input_tokens: 0i64, output_tokens: 0i64, cache_read_tokens: 0i64, cost_usd: "0.000000" }
+    }
+    let vals = rs.rows[0].vals.view_of()
+    let micro: i64 = val_int(vals[3])
+    let cost_str = try {
+        let dec = decimal.Decimal.from_i64_scale(micro, 6u8)?
+        std.text.show(dec)
+    } catch {
+        decimal.InvalidScale { .. } => "0.000000"
+    }
+    UsageSummary {
+        input_tokens: val_int(vals[0]),
+        output_tokens: val_int(vals[1]),
+        cache_read_tokens: val_int(vals[2]),
+        cost_usd: cost_str,
+    }
+}
+
+priv fn val_text(v: bsqlite.OwnedVal) -> str {
+    match v {
+        .Text(bs) => std.text.from_utf8_slice(bs.view_of()) ?? ""
+        _ => ""
+    }
+}
+
+priv fn val_int(v: bsqlite.OwnedVal) -> i64 {
+    match v {
+        .Int(n) => n
+        _ => 0i64
+    }
+}

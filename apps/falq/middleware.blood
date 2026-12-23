@@ -1,0 +1,67 @@
+/// Global `http.App` middleware enforcing HS256 JWT / `access_key` auth, GCRA rate limiting, and `text/event-stream` SSE streaming.
+namespace falq
+
+pub layer FalqMiddlewareApp(
+    access_key: str,
+    jwt_secret: str,
+    limiter: std.sync.Shared<std.sync.Mutex<ratelimit.Limiter>>,
+    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
+): http.App needs { http.App, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+        b.add(.Get, "/api/v1/threads/{id}/stream", 9901u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let now_ns_i64 = std.sys.Clock.wall().ns
+        let now_ns = if now_ns_i64 > 0i64 { now_ns_i64.to_u64() } else { 0u64 }
+        let allowed = std.sync.Shared.with_mutex<ratelimit.Limiter, bool>(limiter, |mut lim: ratelimit.Limiter| -> bool {
+            lim.allow(now_ns)
+        })
+        if !allowed {
+            return http.Response.error_json(429u16, "rate_limited", "too many requests")
+        }
+
+        let path = std.text.from_utf8_slice(req.path()) ?? ""
+        if !access_key.is_empty() && path != "/api/v1/health" {
+            let mut_tok = ""
+            if req.header("Authorization") is .Some(auth) {
+                if auth.starts_with("Bearer ") {
+                    mut_tok = auth[7..auth.len()].clone()
+                }
+            }
+            if mut_tok.is_empty() {
+                if req.header("X-Falq-Token") is .Some(xt) {
+                    mut_tok = xt
+                }
+            }
+            let auth_ok = if mut_tok == access_key {
+                true
+            } else if !mut_tok.is_empty() {
+                let now_sec = now_ns_i64 / 1000000000i64
+                let vres: Result<store.FalqTokenClaims, jwt.Error> = try store.verify_falq_jwt(mut_tok, jwt_secret, now_sec)
+                vres.is_ok()
+            } else {
+                false
+            }
+            if !auth_ok {
+                return http.Response.error_json(401u16, "unauthorized", "invalid or missing bearer token")
+            }
+        }
+
+        if req.route_id == 9901u32 {
+            let tid = if req.param_count > 0u8 {
+                let sp = req.params[0]
+                std.text.from_utf8_slice(req.rx.view_range(sp.off.to_u64(), (sp.off + sp.len).to_u64())) ?? ""
+            } else {
+                ""
+            }
+            let sse_body = std.sync.Shared.with_mutex<agent.EventHubState, str>(hub, |mut st: agent.EventHubState| -> str {
+                st.render_sse(tid)
+            })
+            return http.Response.text(200u16, sse_body).with_content_type("text/event-stream")
+        }
+
+        http.App.handle(mut req)
+    }
+}

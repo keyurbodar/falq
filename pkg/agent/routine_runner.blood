@@ -1,0 +1,33 @@
+/// Routine quiet-gate hashing & cooperative tick evaluator backed by `durable.RoutineState` (`pkg/verify`-proved).
+namespace agent
+
+@derive(Copy, Eq, Show)
+pub struct RoutineEvalResult {
+    pub should_fire: bool
+    pub content_hash: u64
+    pub skipped_quiet: bool
+    pub breaker_open: bool
+}
+
+@overflow(wrap)
+pub fn hash_watch_content(content: str) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let i: u64 = 0u64
+    while i < content.len() {
+        h = (h ^ content.byte(i).to_u64()) * 1099511628211u64
+        i += 1u64
+    }
+    if h == 0u64 { 1u64 } else { h }
+}
+
+pub fn evaluate_routine_watch(mut st: durable.RoutineState, observed_output: str) -> RoutineEvalResult {
+    let h = hash_watch_content(observed_output)
+    let before_skipped = st.skipped_quiet
+    let fire = st.evaluate_watch(h)
+    RoutineEvalResult {
+        should_fire: fire,
+        content_hash: h,
+        skipped_quiet: st.skipped_quiet > before_skipped,
+        breaker_open: st.breaker_open,
+    }
+}

@@ -7,5 +7,7 @@ Package {
         Dep { name: "agent", caps: [.Clock, .Fs, .Net, .Process, .Env, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "toml", source: .Blood }
+        Dep { name: "jwt", source: .Blood }
+        Dep { name: "ratelimit", source: .Blood }
     ]
 }

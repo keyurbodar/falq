@@ -31,7 +31,15 @@ test "FalqApi serves threads, durable /send idempotency, machines+JWT, routines,
         }
         let vkey = resolve_vault_key_bytes()
         let jsec = resolve_jwt_secret()
-        provide { MockTurnLlm, MockTurnTools, FalqApiLive(shared, vkey, jsec), FalqApi.App, http.Call.Loopback } {
+        let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new())
+        defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
+        let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new())
+        defer { std.sync.Shared.release_mutex<agent.TerminalHubState>(move terms) }
+        let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(6u64))
+        defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
+        provide { MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}), http.Call.FromClient } {
+            provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents), FalqApi.App } {
+                provide { http.Call.Loopback } {
             let h_resp = http.Call.execute(http.ClientRequest.get("http://local/api/v1/health"))?
             assert h_resp.status == 200u16
             let health = std.json.decode<HealthReply>(std.text.from_utf8_slice(h_resp.body.view_of()) ?? "")?
@@ -146,6 +154,8 @@ test "FalqApi serves threads, durable /send idempotency, machines+JWT, routines,
                 std.text.from_utf8_slice(http.Call.execute(http.ClientRequest.get("http://local/api/v1/usage"))?.body.view_of()) ?? "",
             )?
             assert u.input_tokens == 12i64 && u.cost_usd == "0.001500"
+                }
+            }
         }
     }
 }
@@ -162,7 +172,15 @@ test "FalqApi serves 3-tier memory, lazy MCP gateway, plugins, plugin-scoped vau
         }
         let vkey = resolve_vault_key_bytes()
         let jsec = resolve_jwt_secret()
-        provide { MockTurnLlm, MockTurnTools, FalqApiLive(shared, vkey, jsec), FalqApi.App, http.Call.Loopback } {
+        let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new())
+        defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
+        let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new())
+        defer { std.sync.Shared.release_mutex<agent.TerminalHubState>(move terms) }
+        let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(6u64))
+        defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
+        provide { MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}), http.Call.FromClient } {
+            provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents), FalqApi.App } {
+                provide { http.Call.Loopback } {
             let _ = http.Call.execute(http.ClientRequest.post("http://local/api/v1/memory/core").with_json(store.CoreMemoryBlock {
                 key: "persona",
                 content: "Always prefer Blood-native packages.",
@@ -235,6 +253,101 @@ test "FalqApi serves 3-tier memory, lazy MCP gateway, plugins, plugin-scoped vau
                 ) ?? "",
             )?
             assert hd.matched == 1u64 && hd.deliveries[0].ok && hd.deliveries[0].output == "notified-ok"
+                }
+            }
         }
+    }
+}
+
+
+test "Phase R1-R4: Auth/GCRA middleware (401/200/429), live SSE stream, VT100 terminal hub, subagent delegate, and routine quiet-gate" {
+    provide { std.sys.Host } {
+        let db = store.Store.open_memory()?
+        let shared = std.sync.Shared.new_mutex<store.Store>(move db)
+        defer {
+            std.sync.Shared.release_mutex_with<store.Store>(move shared, |move s: store.Store| {
+                s.close()
+            })
+        }
+        let vkey = resolve_vault_key_bytes()
+        let jsec = resolve_jwt_secret()
+        let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new())
+        defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
+        let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new())
+        defer { std.sync.Shared.release_mutex<agent.TerminalHubState>(move terms) }
+        let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(4u64))
+        defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
+        let lim = std.sync.Shared.new_mutex<ratelimit.Limiter>(store.new_api_limiter(50u64, 50u64))
+        defer { std.sync.Shared.release_mutex<ratelimit.Limiter>(move lim) }
+        let access_key = "falq-secret-key"
+
+        provide { MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}), http.Call.FromClient } {
+            provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents), FalqApi.App } {
+                provide { FalqMiddlewareApp(access_key, jsec, lim, hub) } {
+                    provide { http.Call.Loopback } {
+                    let h_open = http.Call.execute(http.ClientRequest.get("http://local/api/v1/health"))?
+                    assert h_open.status == 200u16
+
+                    let unauth = http.Call.execute(http.ClientRequest.get("http://local/api/v1/threads"))?
+                    assert unauth.status == 401u16
+
+                    let authed_send = http.Call.execute(
+                        http.ClientRequest.post("http://local/api/v1/threads/thr-sse/send")
+                            .with_json(SendRequest { prompt: "hi", op_id: "op-sse-1" })
+                            .with_bearer(access_key)?,
+                    )?
+                    assert authed_send.status == 200u16
+
+                    let sse_resp = http.Call.execute(
+                        http.ClientRequest.get("http://local/api/v1/threads/thr-sse/stream").with_bearer(access_key)?,
+                    )?
+                    assert sse_resp.status == 200u16
+                    let sse_text = std.text.from_utf8_slice(sse_resp.body.view_of()) ?? ""
+                    assert sse_text.contains("event: text_delta")
+                    assert sse_text.contains("mock-turn-reply")
+                    assert sse_text.contains("event: turn_finished")
+
+                    let _ = http.Call.execute(
+                        http.ClientRequest.post("http://local/api/v1/terminals/open")
+                            .with_json(TerminalOpenRequest { id: "term-1", cwd: ".", rows: 12u64, cols: 60u64 })
+                            .with_bearer(access_key)?,
+                    )?
+                    let t_exec = http.Call.execute(
+                        http.ClientRequest.post("http://local/api/v1/terminals/term-1/exec")
+                            .with_json(TerminalExecRequest { command: "printf '\\033[32mVT-TERM-OK\\033[0m'" })
+                            .with_bearer(access_key)?,
+                    )?
+                    let scr = std.json.decode<TerminalScreenReply>(std.text.from_utf8_slice(t_exec.body.view_of()) ?? "")?
+                    assert scr.found && scr.screen.contains("VT-TERM-OK")
+
+                    let sub_resp = http.Call.execute(
+                        http.ClientRequest.post("http://local/api/v1/subagents/delegate")
+                            .with_json(SubagentDelegateRequest {
+                                task_id: "sub-1",
+                                parent_thread_id: "thr-sse",
+                                prompt: "audit module",
+                            })
+                            .with_bearer(access_key)?,
+                    )?
+                    let sub = std.json.decode<SubagentDelegateReply>(std.text.from_utf8_slice(sub_resp.body.view_of()) ?? "")?
+                    assert sub.ok
+                    let subs = std.json.decode<SubagentsReply>(
+                        std.text.from_utf8_slice(
+                            http.Call.execute(http.ClientRequest.get("http://local/api/v1/subagents").with_bearer(access_key)?)?.body.view_of(),
+                        ) ?? "",
+                    )?
+                    assert subs.active == 0u64 && subs.parent_woken && subs.tasks.len() == 1u64
+                    }
+                }
+            }
+        }
+
+        let r_state = durable.RoutineState.new(3u64)
+        let ev1 = agent.evaluate_routine_watch(mut r_state, "build green")
+        assert ev1.should_fire && !ev1.skipped_quiet
+        let ev2 = agent.evaluate_routine_watch(mut r_state, "build green")
+        assert !ev2.should_fire && ev2.skipped_quiet
+        let ev3 = agent.evaluate_routine_watch(mut r_state, "build FAILED")
+        assert ev3.should_fire && !ev3.skipped_quiet
     }
 }

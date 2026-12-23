@@ -10,8 +10,41 @@ pub fn main() -> u8 {
             4244u16
         }
         let ok = try {
-            let _ = std.sys.Stdio.write_out("falq-node listening on 127.0.0.1:${port}\n")?
             let root = std.sys.Env.var("FALQ_NODE_ROOT") ?? ""
+            if args.len() >= 4u64 && args[1] == "--join" {
+                let primary = args[2].clone()
+                let mach_id = args[3].clone()
+                let tok = if args.len() >= 5u64 { args[4].clone() } else { "" }
+                let reg_url = if primary.ends_with("/") {
+                    "${primary}api/v1/machines"
+                } else {
+                    "${primary}/api/v1/machines"
+                }
+                let reg_ok = provide { http.Client.Host, http.Call.FromClient } {
+                    try {
+                        let req0 = http.ClientRequest.post(reg_url).with_json(store.MachineRow {
+                            id: mach_id.clone(),
+                            name: mach_id.clone(),
+                            endpoint: "http://127.0.0.1:${port}",
+                            status: "online",
+                            enabled: true,
+                            updated_at: std.sys.Clock.wall().ns / 1000000i64,
+                        })
+                        let req = if !tok.is_empty() { req0.with_bearer(tok)? } else { move req0 }
+                        let resp = http.Call.execute(req)?
+                        resp.status < 400u16
+                    } catch {
+                        err => {
+                            let _ = err
+                            false
+                        }
+                    }
+                }
+                if reg_ok {
+                    let _ = std.sys.Stdio.write_out("falq-node joined ${primary} as ${mach_id}\n")?
+                }
+            }
+            let _ = std.sys.Stdio.write_out("falq-node listening on 127.0.0.1:${port}\n")?
             provide { NodeApiLive(root), NodeApi.App } {
                 http.serve(port)?
             }

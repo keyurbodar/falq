@@ -1,0 +1,99 @@
+/// Thread-safe SSE EventHub (`EventSink` layer + `text/event-stream` formatter) for real-time turn delta streaming.
+namespace agent
+
+@derive(std.Json)
+priv struct TextDeltaWire {
+    pub text: str
+}
+
+@derive(std.Json)
+priv struct ToolStartWire {
+    pub call_id: str
+    pub name: str
+    pub args_json: str
+}
+
+@derive(std.Json)
+priv struct ToolEndWire {
+    pub call_id: str
+    pub name: str
+    pub blocked: bool
+}
+
+@derive(Copy, std.Json)
+priv struct TurnDoneWire {
+    pub steps: u64
+    pub input_tokens: i64
+    pub output_tokens: i64
+    pub cache_read_tokens: i64
+}
+
+pub struct EventHubState {
+    pub streams: Map<str, Vec<str>>
+}
+
+pub fn EventHubState.new() -> EventHubState {
+    EventHubState { streams: Map.new() }
+}
+
+pub fn EventHubState.push_frame(mut st: EventHubState, thread_id: str, event_name: str, data_json: str) {
+    let frame = "event: ${event_name}\ndata: ${data_json}\n\n"
+    let existing = st.streams.get(thread_id) ?? []
+    let next: Vec<str> = Vec.with_capacity(existing.len() + 1u64)
+    let start: u64 = if existing.len() > 256u64 { existing.len() - 256u64 } else { 0u64 }
+    let i = start
+    while i < existing.len() {
+        next.push(existing[i].clone())
+        i += 1u64
+    }
+    next.push(frame)
+    st.streams.insert(thread_id.clone(), next)
+}
+
+pub fn EventHubState.render_sse(st: EventHubState, thread_id: str) -> str {
+    let frames = st.streams.get(thread_id) ?? []
+    if frames.is_empty() {
+        return ": connected\n\n"
+    }
+    std.text.join(frames, "")
+}
+
+pub layer HubEventSink(
+    thread_id: str,
+    hub: std.sync.Shared<std.sync.Mutex<EventHubState>>,
+): EventSink {
+    fn emit(ev: Event) {
+        let (ev_name, payload) = match ev {
+            .TextDelta { text } => ("text_delta", std.json.encode(TextDeltaWire { text: text.clone() }))
+            .ThinkingDelta { text } => ("thinking_delta", std.json.encode(TextDeltaWire { text: text.clone() }))
+            .ToolStarted { call_id, name, args_json } => (
+                "tool_started",
+                std.json.encode(ToolStartWire {
+                    call_id: call_id.clone(),
+                    name: name.clone(),
+                    args_json: args_json.clone(),
+                }),
+            )
+            .ToolFinished { call_id, name, output: _, blocked } => (
+                "tool_finished",
+                std.json.encode(ToolEndWire {
+                    call_id: call_id.clone(),
+                    name: name.clone(),
+                    blocked: blocked,
+                }),
+            )
+            .TurnFinished { text: _, steps, usage } => (
+                "turn_finished",
+                std.json.encode(TurnDoneWire {
+                    steps: steps,
+                    input_tokens: usage.input_tokens,
+                    output_tokens: usage.output_tokens,
+                    cache_read_tokens: usage.cache_read_tokens,
+                }),
+            )
+        }
+        std.sync.Shared.with_mutex<EventHubState, ()>(hub, |mut st: EventHubState| {
+            st.push_frame(thread_id, ev_name, payload)
+        })
+    }
+}

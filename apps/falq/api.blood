@@ -188,6 +188,69 @@ pub struct HookDispatchRequest {
     pub payload_json: str = "{}"
 }
 
+@derive(std.Json, Eq, Show)
+pub struct TerminalOpenRequest {
+    pub id: str
+    pub cwd: str = "."
+    pub rows: u64 = 24u64
+    pub cols: u64 = 80u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TerminalExecRequest {
+    pub command: str
+    pub timeout_ms: u64 = 15000u64
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct TerminalResizeRequest {
+    pub rows: u64
+    pub cols: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TerminalScreenReply {
+    pub found: bool
+    pub screen: str = ""
+    pub error: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TerminalsReply {
+    pub terminals: Vec<agent.TerminalInfo>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorktreeRequest {
+    pub repo_dir: str
+    pub path: str
+    pub branch: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SubagentDelegateRequest {
+    pub task_id: str
+    pub parent_thread_id: str
+    pub machine_id: str = "local"
+    pub prompt: str
+    pub model: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SubagentDelegateReply {
+    pub ok: bool
+    pub task: Option<agent.SubagentTaskRecord> = .None
+    pub error: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SubagentsReply {
+    pub active: u64
+    pub max_concurrent: u64
+    pub parent_woken: bool
+    pub tasks: Vec<agent.SubagentTaskRecord>
+}
+
 @derive(http.Api)
 pub service FalqApi {
     @http.get(path: "/api/v1/health")
@@ -312,6 +375,39 @@ pub service FalqApi {
 
     @http.post(path: "/api/v1/hooks/dispatch")
     fn dispatch_hook(body: HookDispatchRequest) -> agent.HookDispatchReport
+
+    @http.get(path: "/api/v1/terminals")
+    fn list_terminals() -> TerminalsReply
+
+    @http.post(path: "/api/v1/terminals/open")
+    fn open_terminal(body: TerminalOpenRequest) -> agent.TerminalInfo
+
+    @http.post(path: "/api/v1/terminals/{id}/exec")
+    fn exec_terminal(id: str, body: TerminalExecRequest) -> TerminalScreenReply
+
+    @http.post(path: "/api/v1/terminals/{id}/resize")
+    fn resize_terminal(id: str, body: TerminalResizeRequest) -> OkReply
+
+    @http.get(path: "/api/v1/terminals/{id}/screen")
+    fn screen_terminal(id: str) -> TerminalScreenReply
+
+    @http.delete(path: "/api/v1/terminals/{id}")
+    fn close_terminal(id: str) -> OkReply
+
+    @http.post(path: "/api/v1/git/worktree/create")
+    fn worktree_create(body: WorktreeRequest) -> OkReply
+
+    @http.post(path: "/api/v1/git/worktree/remove")
+    fn worktree_remove(body: WorktreeRequest) -> OkReply
+
+    @http.get(path: "/api/v1/subagents")
+    fn list_subagents() -> SubagentsReply
+
+    @http.post(path: "/api/v1/subagents/delegate")
+    fn delegate_subagent(body: SubagentDelegateRequest) -> SubagentDelegateReply
+
+    @http.post(path: "/api/v1/subagents/{id}/cancel")
+    fn cancel_subagent(id: str) -> OkReply
 }
 
 pub fn resolve_vault_key_bytes() -> Vec<u8> needs { std.sys.Env } {
@@ -327,7 +423,10 @@ pub layer FalqApiLive(
     db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
     vault_key: Vec<u8>,
     jwt_secret: str,
-): FalqApi needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, agent.Llm, agent.ToolRunner } {
+    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
+    terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
+    subagents: std.sync.Shared<std.sync.Mutex<agent.SubagentHubState>>,
+): FalqApi needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.Call, agent.Llm, agent.ToolRunner } {
     fn health() -> HealthReply {
         HealthReply {
             status: "ok",
@@ -525,8 +624,44 @@ pub layer FalqApiLive(
             max_steps: 12u64,
         }
 
-        let run_res: Result<agent.TurnOutcome, agent.LlmError> = provide { agent.SilentEventSink } {
-            try agent.run_turn(req, hist_msgs.view_of())
+        let remote_ep = std.sync.Shared.with_mutex<store.Store, str>(db_ref, |mut s: store.Store| -> str {
+            try {
+                if s.get_thread(id.clone())? is .Some(thr) {
+                    if !thr.machine_id.is_empty() && thr.machine_id != "local" {
+                        let ms = s.list_machines()?
+                        for m in ms {
+                            if m.id == thr.machine_id && m.enabled && !m.endpoint.is_empty() {
+                                return m.endpoint.clone()
+                            }
+                        }
+                    }
+                }
+                ""
+            } catch {
+                err => {
+                    let _ = err
+                    ""
+                }
+            }
+        })
+
+        let run_res: Result<agent.TurnOutcome, agent.LlmError> = if !remote_ep.is_empty() {
+            let now_sec = now_ms / 1000i64
+            let node_tok = try {
+                store.mint_falq_jwt(jwt_secret, "falq-primary", "node", now_sec, 300i64)?
+            } catch {
+                err => {
+                    let _ = err
+                    ""
+                }
+            }
+            provide { agent.RemoteNodeTools(remote_ep, node_tok), agent.HubEventSink(id.clone(), hub) } {
+                try agent.run_turn(req, hist_msgs.view_of())
+            }
+        } else {
+            provide { agent.HubEventSink(id.clone(), hub) } {
+                try agent.run_turn(req, hist_msgs.view_of())
+            }
         }
         let end_ms = std.sys.Clock.wall().ns / 1000000i64
         match run_res {
@@ -1132,5 +1267,133 @@ pub layer FalqApiLive(
             }
         }
         agent.dispatch_hook_event(plugins.view_of(), body.event, body.payload_json)
+    }
+
+    fn list_terminals() -> TerminalsReply {
+        let out = std.sync.Shared.with_mutex<agent.TerminalHubState, Vec<agent.TerminalInfo>>(terms, |mut st: agent.TerminalHubState| -> Vec<agent.TerminalInfo> {
+            st.list()
+        })
+        TerminalsReply { terminals: out }
+    }
+
+    fn open_terminal(body: TerminalOpenRequest) -> agent.TerminalInfo {
+        std.sync.Shared.with_mutex<agent.TerminalHubState, agent.TerminalInfo>(terms, |mut st: agent.TerminalHubState| -> agent.TerminalInfo {
+            st.open(body.id, body.cwd, body.rows, body.cols)
+        })
+    }
+
+    fn exec_terminal(id: str, body: TerminalExecRequest) -> TerminalScreenReply {
+        std.sync.Shared.with_mutex<agent.TerminalHubState, TerminalScreenReply>(terms, |mut st: agent.TerminalHubState| -> TerminalScreenReply {
+            try {
+                let scr = st.exec_in(id, body.command, body.timeout_ms)?
+                TerminalScreenReply { found: true, screen: scr }
+            } catch {
+                agent.ToolError { tool: _, message } => TerminalScreenReply { found: false, error: message }
+            }
+        })
+    }
+
+    fn resize_terminal(id: str, body: TerminalResizeRequest) -> OkReply {
+        let ok = std.sync.Shared.with_mutex<agent.TerminalHubState, bool>(terms, |mut st: agent.TerminalHubState| -> bool {
+            st.resize(id, body.rows, body.cols)
+        })
+        OkReply { ok: ok }
+    }
+
+    fn screen_terminal(id: str) -> TerminalScreenReply {
+        std.sync.Shared.with_mutex<agent.TerminalHubState, TerminalScreenReply>(terms, |mut st: agent.TerminalHubState| -> TerminalScreenReply {
+            if st.screen_plain(id) is .Some(scr) {
+                TerminalScreenReply { found: true, screen: scr }
+            } else {
+                TerminalScreenReply { found: false, error: "terminal not found" }
+            }
+        })
+    }
+
+    fn close_terminal(id: str) -> OkReply {
+        let ok = std.sync.Shared.with_mutex<agent.TerminalHubState, bool>(terms, |mut st: agent.TerminalHubState| -> bool {
+            st.close(id)
+        })
+        OkReply { ok: ok }
+    }
+
+    fn worktree_create(body: WorktreeRequest) -> OkReply {
+        let cmd_str = if body.branch.is_empty() {
+            "git -C '${body.repo_dir}' worktree add --detach '${body.path}'"
+        } else {
+            "git -C '${body.repo_dir}' worktree add -B '${body.branch}' '${body.path}'"
+        }
+        try {
+            let _ = agent.run_bash(cmd_str, "", 15000u64)?
+            OkReply { ok: true }
+        } catch {
+            agent.ToolError { tool: _, message } => OkReply { ok: false, error: message }
+        }
+    }
+
+    fn worktree_remove(body: WorktreeRequest) -> OkReply {
+        let cmd_str = "git -C '${body.repo_dir}' worktree remove --force '${body.path}'"
+        try {
+            let _ = agent.run_bash(cmd_str, "", 15000u64)?
+            OkReply { ok: true }
+        } catch {
+            agent.ToolError { tool: _, message } => OkReply { ok: false, error: message }
+        }
+    }
+
+    fn list_subagents() -> SubagentsReply {
+        std.sync.Shared.with_mutex<agent.SubagentHubState, SubagentsReply>(subagents, |mut st: agent.SubagentHubState| -> SubagentsReply {
+            SubagentsReply {
+                active: st.pool.active,
+                max_concurrent: st.pool.max_concurrent,
+                parent_woken: st.pool.parent_woken,
+                tasks: st.list(),
+            }
+        })
+    }
+
+    fn delegate_subagent(body: SubagentDelegateRequest) -> SubagentDelegateReply {
+        let spawned = std.sync.Shared.with_mutex<agent.SubagentHubState, Option<agent.SubagentTaskRecord>>(subagents, |mut st: agent.SubagentHubState| -> Option<agent.SubagentTaskRecord> {
+            st.delegate(agent.DelegateInput {
+                task_id: body.task_id.clone(),
+                parent_thread_id: body.parent_thread_id.clone(),
+                machine_id: body.machine_id.clone(),
+                prompt: body.prompt.clone(),
+            })
+        })
+        if spawned is .None {
+            return SubagentDelegateReply { ok: false, error: "subagent concurrency limit reached" }
+        }
+        let empty_hist: Vec<agent.Message> = []
+        let req = agent.TurnRequest {
+            thread_id: body.task_id.clone(),
+            model: body.model.clone(),
+            system_prompt: "You are a Falq subagent. Complete the delegated task concisely.",
+            prompt: body.prompt.clone(),
+            interaction_mode: "default",
+            max_steps: 8u64,
+        }
+        let res: Result<agent.TurnOutcome, agent.LlmError> = provide { agent.HubEventSink(body.parent_thread_id.clone(), hub) } {
+            try agent.run_turn(req, empty_hist.view_of())
+        }
+        let final_rec = std.sync.Shared.with_mutex<agent.SubagentHubState, Option<agent.SubagentTaskRecord>>(subagents, |mut st: agent.SubagentHubState| -> Option<agent.SubagentTaskRecord> {
+            match res {
+                .Ok(out) => {
+                    let _ = st.finish(body.task_id, true, out.text)
+                }
+                .Err(err) => {
+                    let _ = st.finish(body.task_id, false, err.message)
+                }
+            }
+            st.tasks.lookup(body.task_id)
+        })
+        SubagentDelegateReply { ok: true, task: final_rec }
+    }
+
+    fn cancel_subagent(id: str) -> OkReply {
+        let ok = std.sync.Shared.with_mutex<agent.SubagentHubState, bool>(subagents, |mut st: agent.SubagentHubState| -> bool {
+            st.cancel(id)
+        })
+        OkReply { ok: ok }
     }
 }

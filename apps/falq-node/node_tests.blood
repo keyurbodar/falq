@@ -25,3 +25,40 @@ test "falq-node serves health, diff, and remote tool execution (bash) over zero-
         assert tr.ok && tr.output.trim() == "remote-vps-ok"
     }
 }
+
+
+test "NodeAuthMiddlewareApp rejects unauthenticated tool/exec (401) and accepts valid HS256 JWT (200)" {
+    provide { std.sys.Host } {
+        let secret = "node-test-hs256-secret-32-bytes!"
+        let now_sec = std.sys.Clock.wall().ns / 1000000000i64
+        let valid_jwt = store.mint_falq_jwt(secret, "falq-primary", "node", now_sec, 300i64)?
+        provide { NodeApiLive(""), NodeApi.App } {
+            provide { NodeAuthMiddlewareApp(secret) } {
+                provide { http.Call.Loopback } {
+                    let h = http.Call.execute(http.ClientRequest.get("http://local/node/v1/health"))?
+                    assert h.status == 200u16
+
+                    let unauth = http.Call.execute(http.ClientRequest.post("http://local/node/v1/tool/exec").with_json(ToolExecReq {
+                        id: "t-unauth",
+                        name: "bash",
+                        args_json: "{\"command\":\"echo nope\"}",
+                    }))?
+                    assert unauth.status == 401u16
+
+                    let authed = http.Call.execute(
+                        http.ClientRequest.post("http://local/node/v1/tool/exec")
+                            .with_json(ToolExecReq {
+                                id: "t-ok",
+                                name: "bash",
+                                args_json: "{\"command\":\"echo jwt-ok\"}",
+                            })
+                            .with_header("X-Falq-Token", valid_jwt)?,
+                    )?
+                    assert authed.status == 200u16
+                    let r = std.json.decode<ToolExecReply>(std.text.from_utf8_slice(authed.body.view_of()) ?? "")?
+                    assert r.ok && r.output.trim() == "jwt-ok"
+                }
+            }
+        }
+    }
+}

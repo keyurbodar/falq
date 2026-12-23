@@ -1,4 +1,4 @@
-/// Thread-safe SSE EventHub (`EventSink` layer + `text/event-stream` formatter) for real-time turn delta streaming.
+/// Thread-safe SSE EventHub with monotonic `seq` IDs, delta coalescing (zero jitter), and `Last-Event-ID` cursor replay.
 namespace agent
 
 @derive(std.Json)
@@ -28,34 +28,57 @@ priv struct TurnDoneWire {
     pub cache_read_tokens: i64
 }
 
+pub struct SequencedFrame {
+    pub seq: u64
+    pub event_name: str
+    pub data_json: str
+}
+
 pub struct EventHubState {
-    pub streams: Map<str, Vec<str>>
+    pub next_seq: u64
+    pub streams: Map<str, Vec<SequencedFrame>>
 }
 
 pub fn EventHubState.new() -> EventHubState {
-    EventHubState { streams: Map.new() }
+    EventHubState { next_seq: 1u64, streams: Map.new() }
 }
 
 pub fn EventHubState.push_frame(mut st: EventHubState, thread_id: str, event_name: str, data_json: str) {
-    let frame = "event: ${event_name}\ndata: ${data_json}\n\n"
     let existing = st.streams.get(thread_id) ?? []
-    let next: Vec<str> = Vec.with_capacity(existing.len() + 1u64)
-    let start: u64 = if existing.len() > 256u64 { existing.len() - 256u64 } else { 0u64 }
+    let n = existing.len()
+    let next: Vec<SequencedFrame> = Vec.with_capacity(n + 1u64)
+    let start: u64 = if n > 256u64 { n - 256u64 } else { 0u64 }
     let i = start
-    while i < existing.len() {
+    while i < n {
         next.push(existing[i].clone())
         i += 1u64
     }
-    next.push(frame)
+    let seq = st.next_seq
+    st.next_seq += 1u64
+    next.push(SequencedFrame {
+        seq: seq,
+        event_name: event_name.clone(),
+        data_json: data_json.clone(),
+    })
     st.streams.insert(thread_id.clone(), next)
 }
 
-pub fn EventHubState.render_sse(st: EventHubState, thread_id: str) -> str {
+pub fn EventHubState.render_sse_since(st: EventHubState, thread_id: str, after_seq: u64) -> str {
     let frames = st.streams.get(thread_id) ?? []
-    if frames.is_empty() {
+    let out: Vec<str> = []
+    for f in frames {
+        if f.seq > after_seq {
+            out.push("id: ${f.seq}\nevent: ${f.event_name}\ndata: ${f.data_json}\n\n")
+        }
+    }
+    if out.is_empty() {
         return ": connected\n\n"
     }
-    std.text.join(frames, "")
+    std.text.join(out, "")
+}
+
+pub fn EventHubState.render_sse(st: EventHubState, thread_id: str) -> str {
+    st.render_sse_since(thread_id, 0u64)
 }
 
 pub layer HubEventSink(

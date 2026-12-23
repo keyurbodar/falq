@@ -85,9 +85,30 @@ pub fn main() -> u8 {
                         std.sys.Stdio.eprintln("falq boot recovery: ${pending_on_boot} incomplete durable turn(s) ready")
                     }
                     let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+                    let last_routine_tick = std.sync.Shared.new_atomic<u64>(0u64)
+                    defer { std.sync.Shared.release_atomic<u64>(move last_routine_tick) }
                     provide { std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(fetch_cfg), http.Call.FromClient, agent.OpenAiLlm(llm_ep), LocalTools, FalqApiLive(shared, vkey, jsec, hub, terms, subagents), FalqApi.App } {
                         provide { FalqMiddlewareApp(access_key, jsec, limiter, hub) } {
-                            http.serve_with(port, http.ServeOptions {}, |_now_ms: u64| -> http.TickAction {
+                            http.serve_with(port, http.ServeOptions {}, |now_ms: u64| -> http.TickAction {
+                                let prev = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(last_routine_tick, |a: std.sync.Atomic<u64>| -> u64 {
+                                    a.load(std.sync.Ordering.Relaxed)
+                                })
+                                if now_ms >= prev + 60000u64 {
+                                    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(last_routine_tick, |a: std.sync.Atomic<u64>| {
+                                        a.store(now_ms, std.sync.Ordering.Relaxed)
+                                    })
+                                    let _ = std.sync.Shared.with_mutex<store.Store, u64>(shared, |mut s: store.Store| -> u64 {
+                                        try {
+                                            let rs = s.list_routines()?
+                                            rs.len()
+                                        } catch {
+                                            err => {
+                                                let _ = err
+                                                0u64
+                                            }
+                                        }
+                                    })
+                                }
                                 http.TickAction.Continue
                             })?
                         }

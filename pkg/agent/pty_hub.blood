@@ -62,9 +62,17 @@ pub fn TerminalHubState.exec_in(mut st: TerminalHubState, id: str, command: str,
         fail ToolError { tool: "terminal", message: "terminal session not found: ${id}" }
     }
     let budget_ms = if timeout_ms == 0u64 { 15000u64 } else { timeout_ms }
+    let trimmed_cmd = command.trim()
+    let next_cwd = entry.cwd.clone()
+    let exec_cmd = if trimmed_cmd.starts_with("cd ") {
+        let target = trimmed_cmd[3..trimmed_cmd.len()].trim()
+        "cd '${target}' && pwd"
+    } else {
+        command.clone()
+    }
     let cmd = std.sys.Command {
         program: "/bin/sh",
-        args: ["-c", command.clone()],
+        args: ["-c", exec_cmd],
         cwd: entry.cwd.clone(),
         stdout: .Capture,
         stderr: .Capture,
@@ -74,6 +82,12 @@ pub fn TerminalHubState.exec_in(mut st: TerminalHubState, id: str, command: str,
         std.sys.Process.run_status(cmd)?
     } catch {
         std.sys.IoError { .. } => fail ToolError { tool: "terminal", message: "terminal exec failed or timed out" }
+    }
+    if trimmed_cmd.starts_with("cd ") {
+        let resolved = out.stdout.trim()
+        if !resolved.is_empty() {
+            next_cwd = resolved
+        }
     }
     let chunk = if out.stderr.is_empty() {
         out.stdout
@@ -90,7 +104,7 @@ pub fn TerminalHubState.exec_in(mut st: TerminalHubState, id: str, command: str,
     let screen = render_vt_screen(trimmed_log, entry.rows, entry.cols)
     st.sessions.insert(id.clone(), TermEntry {
         id: entry.id,
-        cwd: entry.cwd,
+        cwd: next_cwd,
         rows: entry.rows,
         cols: entry.cols,
         raw_log: trimmed_log,

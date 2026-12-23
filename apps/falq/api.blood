@@ -1,256 +1,6 @@
 /// `@derive(http.Api)` persistent service backed by `pkg/store` (`bsqlite`, W-TinyLFU, AES-256-GCM Vault, JWT, `pkg/decimal`) and `pkg/agent`.
 namespace falq
 
-@derive(std.Json, Eq, Show)
-pub struct HealthReply {
-    pub status: str
-    pub engine: str
-    pub version: str
-}
-
-@derive(std.Json, Eq, Show)
-pub struct DiffRequest {
-    pub a: str
-    pub b: str
-    pub label_a: str = "a"
-    pub label_b: str = "b"
-}
-
-@derive(std.Json, Eq, Show)
-pub struct DiffReply {
-    pub patch: str
-}
-
-@derive(std.Json, Eq, Show)
-pub struct HarnessesReply {
-    pub harnesses: Vec<agent.HarnessProbeResult>
-}
-
-@derive(std.Json, Eq, Show)
-pub struct CommandsReply {
-    pub commands: Vec<agent.CommandInfo>
-}
-
-@derive(std.Json, Eq, Show)
-pub struct ThreadsReply {
-    pub threads: Vec<store.ThreadRow>
-}
-
-@derive(std.Json, Eq, Show)
-pub struct ThreadDetailReply {
-    pub found: bool
-    pub thread: Option<store.ThreadRow> = .None
-    pub events: Vec<store.EventRow> = []
-}
-
-@derive(std.Json, Eq, Show)
-pub struct ForkRequest {
-    pub new_id: str
-    pub title: str = ""
-    pub machine_id: str = ""
-    pub cwd: str = ""
-}
-
-@derive(std.Json, Eq, Show)
-pub struct ForkReply {
-    pub ok: bool
-    pub thread: Option<store.ThreadRow> = .None
-}
-
-@derive(std.Json, Eq, Show)
-pub struct SendRequest {
-    pub prompt: str
-    pub op_id: str
-    pub model: str = ""
-    pub interaction_mode: str = "default"
-}
-
-@derive(std.Json, Eq, Show)
-pub struct SendReply {
-    pub ok: bool
-    pub turn_id: str = ""
-    pub deduplicated: bool = false
-    pub text: str = ""
-    pub steps: u64 = 0u64
-    pub error: str = ""
-}
-
-@derive(Copy, std.Json, Eq, Show)
-pub struct ConfirmRequest {
-    pub approved: bool
-}
-
-@derive(std.Json, Eq, Show)
-pub struct PendingTurnsReply {
-    pub turns: Vec<store.DurableTurnRow>
-}
-
-@derive(std.Json, Eq, Show)
-pub struct ProjectsReply {
-    pub projects: Vec<store.ProjectRow>
-}
-
-@derive(std.Json, Eq, Show)
-pub struct MachinesReply {
-    pub machines: Vec<store.MachineRow>
-}
-
-@derive(std.Json, Eq, Show)
-pub struct MintTokenRequest {
-    pub subject: str
-    pub scope: str = "node"
-    pub ttl_sec: i64 = 3600i64
-}
-
-@derive(std.Json, Eq, Show)
-pub struct MintTokenReply {
-    pub ok: bool
-    pub token: str = ""
-    pub error: str = ""
-}
-
-@derive(std.Json, Eq, Show)
-pub struct RoutinesReply {
-    pub routines: Vec<store.RoutineRow>
-}
-
-@derive(std.Json, Eq, Show)
-pub struct UndoReply {
-    pub ok: bool
-    pub restored_files: u64 = 0u64
-    pub error: str = ""
-}
-
-@derive(std.Json, Eq, Show)
-pub struct VaultSetRequest {
-    pub key: str
-    pub value: str
-}
-
-@derive(std.Json, Eq, Show)
-pub struct VaultGetRequest {
-    pub key: str
-}
-
-@derive(std.Json, Eq, Show)
-pub struct VaultGetReply {
-    pub found: bool
-    pub value: str = ""
-    pub error: str = ""
-}
-
-@derive(std.Json, Eq, Show)
-pub struct OkReply {
-    pub ok: bool
-    pub error: str = ""
-}
-
-@derive(std.Json, Eq, Show)
-pub struct CoreMemoryReply {
-    pub blocks: Vec<store.CoreMemoryBlock>
-}
-
-@derive(std.Json, Eq, Show)
-pub struct MemorySearchRequest {
-    pub query: str
-    pub limit: i64 = 20i64
-}
-
-@derive(std.Json, Eq, Show)
-pub struct ArchivalMemoryReply {
-    pub items: Vec<store.ArchivalMemoryRow>
-}
-
-@derive(std.Json, Eq, Show)
-pub struct DailyLogsReply {
-    pub logs: Vec<store.DailyLogRow>
-}
-
-@derive(std.Json, Eq, Show)
-pub struct McpSearchRequest {
-    pub query: str
-    pub limit: u64 = 10u64
-}
-
-@derive(std.Json, Eq, Show)
-pub struct McpSearchReply {
-    pub tools: Vec<agent.McpToolSpec>
-}
-
-@derive(std.Json, Eq, Show)
-pub struct PluginsReply {
-    pub plugins: Vec<agent.PluginManifest>
-}
-
-@derive(std.Json, Eq, Show)
-pub struct HookDispatchRequest {
-    pub event: str
-    pub payload_json: str = "{}"
-}
-
-@derive(std.Json, Eq, Show)
-pub struct TerminalOpenRequest {
-    pub id: str
-    pub cwd: str = "."
-    pub rows: u64 = 24u64
-    pub cols: u64 = 80u64
-}
-
-@derive(std.Json, Eq, Show)
-pub struct TerminalExecRequest {
-    pub command: str
-    pub timeout_ms: u64 = 15000u64
-}
-
-@derive(Copy, std.Json, Eq, Show)
-pub struct TerminalResizeRequest {
-    pub rows: u64
-    pub cols: u64
-}
-
-@derive(std.Json, Eq, Show)
-pub struct TerminalScreenReply {
-    pub found: bool
-    pub screen: str = ""
-    pub error: str = ""
-}
-
-@derive(std.Json, Eq, Show)
-pub struct TerminalsReply {
-    pub terminals: Vec<agent.TerminalInfo>
-}
-
-@derive(std.Json, Eq, Show)
-pub struct WorktreeRequest {
-    pub repo_dir: str
-    pub path: str
-    pub branch: str = ""
-}
-
-@derive(std.Json, Eq, Show)
-pub struct SubagentDelegateRequest {
-    pub task_id: str
-    pub parent_thread_id: str
-    pub machine_id: str = "local"
-    pub prompt: str
-    pub model: str = ""
-}
-
-@derive(std.Json, Eq, Show)
-pub struct SubagentDelegateReply {
-    pub ok: bool
-    pub task: Option<agent.SubagentTaskRecord> = .None
-    pub error: str = ""
-}
-
-@derive(std.Json, Eq, Show)
-pub struct SubagentsReply {
-    pub active: u64
-    pub max_concurrent: u64
-    pub parent_woken: bool
-    pub tasks: Vec<agent.SubagentTaskRecord>
-}
-
 @derive(http.Api)
 pub service FalqApi {
     @http.get(path: "/api/v1/health")
@@ -645,7 +395,74 @@ pub layer FalqApiLive(
             }
         })
 
-        let run_res: Result<agent.TurnOutcome, agent.LlmError> = if !remote_ep.is_empty() {
+        let thr_opt = std.sync.Shared.with_mutex<store.Store, Option<store.ThreadRow>>(db_ref, |mut s: store.Store| -> Option<store.ThreadRow> {
+            try {
+                s.get_thread(id.clone())?
+            } catch {
+                err => {
+                    let _ = err
+                    .None
+                }
+            }
+        })
+        let prev_harness = if thr_opt is .Some(t) { t.harness.clone() } else { "adk" }
+        let target_harness = if !body.harness.is_empty() { body.harness.clone() } else { prev_harness.clone() }
+        let thr_brief = if thr_opt is .Some(t) { t.brief.clone() } else { "" }
+        let thr_cwd = if thr_opt is .Some(t) { t.cwd.clone() } else { "." }
+        let switched_harness = target_harness != prev_harness && !history_events.is_empty()
+        let effective_prompt = if switched_harness {
+            agent.build_handoff_prompt(thr_brief, history_events.view_of(), body.prompt)
+        } else {
+            body.prompt.clone()
+        }
+
+        let run_res: Result<agent.TurnOutcome, agent.LlmError> = if target_harness == "claude" {
+            let sid = if thr_opt is .Some(t) {
+                agent.get_provider_session(t.provider_session_ids_json, "claude") ?? ""
+            } else {
+                ""
+            }
+            let claude_res = try agent.run_claude_cli(agent.ClaudeRunRequest {
+                prompt: effective_prompt,
+                session_id: sid,
+                cwd: thr_cwd,
+                model: body.model.clone(),
+                timeout_ms: 120000u64,
+            })
+            match claude_res {
+                .Ok(cr) => {
+                    if !cr.provider_session_id.is_empty() {
+                        if thr_opt is .Some(t) {
+                            let updated_t = t.clone()
+                            updated_t.harness = "claude"
+                            updated_t.provider_session_ids_json = agent.set_provider_session(
+                                updated_t.provider_session_ids_json,
+                                "claude",
+                                cr.provider_session_id,
+                            )
+                            let _ = std.sync.Shared.with_mutex<store.Store, bool>(db_ref, |mut s: store.Store| -> bool {
+                                try {
+                                    s.upsert_thread(updated_t.clone())?
+                                    true
+                                } catch {
+                                    err => {
+                                        let _ = err
+                                        false
+                                    }
+                                }
+                            })
+                        }
+                    }
+                    .Ok(agent.TurnOutcome {
+                        text: cr.text,
+                        steps: 1u64,
+                        usage: cr.usage,
+                        messages: [],
+                    })
+                }
+                .Err(e) => .Err(e)
+            }
+        } else if !remote_ep.is_empty() {
             let now_sec = now_ms / 1000i64
             let node_tok = try {
                 store.mint_falq_jwt(jwt_secret, "falq-primary", "node", now_sec, 300i64)?

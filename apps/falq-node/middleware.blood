@@ -1,0 +1,36 @@
+/// HS256 JWT enforcement middleware for `falq-node` protecting `/node/v1/tool/exec` and `/node/v1/fs/*`.
+namespace falq_node
+
+pub layer NodeAuthMiddlewareApp(jwt_secret: str): http.App needs { http.App, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let path = std.text.from_utf8_slice(req.path()) ?? ""
+        if !jwt_secret.is_empty() && path != "/node/v1/health" {
+            let tok = ""
+            if req.header("X-Falq-Token") is .Some(xt) {
+                tok = xt
+            }
+            if tok.is_empty() {
+                if req.header("Authorization") is .Some(auth) {
+                    if auth.starts_with("Bearer ") {
+                        tok = auth[7..auth.len()].clone()
+                    }
+                }
+            }
+            let now_sec = std.sys.Clock.wall().ns / 1000000000i64
+            let ok = if !tok.is_empty() {
+                let vres: Result<store.FalqTokenClaims, jwt.Error> = try store.verify_falq_jwt(tok, jwt_secret, now_sec)
+                vres.is_ok()
+            } else {
+                false
+            }
+            if !ok {
+                return http.Response.error_json(401u16, "unauthorized", "invalid or missing node JWT")
+            }
+        }
+        http.App.handle(mut req)
+    }
+}

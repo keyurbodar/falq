@@ -56,8 +56,13 @@ pub layer FalqMiddlewareApp(
             } else {
                 ""
             }
+            let after_seq: u64 = if req.header("Last-Event-ID") is .Some(id_hdr) {
+                std.num.parse_u64(id_hdr.trim()) ?? 0u64
+            } else {
+                0u64
+            }
             let sse_body = std.sync.Shared.with_mutex<agent.EventHubState, str>(hub, |mut st: agent.EventHubState| -> str {
-                st.render_sse(tid)
+                st.render_sse_since(tid, after_seq)
             })
             return http.Response.text(200u16, sse_body).with_content_type("text/event-stream")
         }

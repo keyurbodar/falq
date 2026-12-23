@@ -149,6 +149,18 @@ pub fn encode_chat_request_json(
             "Search files recursively using a PCRE regular expression.",
             "{\"type\":\"object\",\"properties\":{\"dir\":{\"type\":\"string\"},\"pattern\":{\"type\":\"string\"}},\"required\":[\"dir\",\"pattern\"]}",
         )?
+        write_tool_def(
+            mut w,
+            "delegate_task",
+            "Delegate an independent subtask to a Falq subagent (optionally targeting a remote machine_id).",
+            "{\"type\":\"object\",\"properties\":{\"task_id\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"},\"machine_id\":{\"type\":\"string\"}},\"required\":[\"task_id\",\"prompt\"]}",
+        )?
+        write_tool_def(
+            mut w,
+            "mcp_tool_search",
+            "Search deferred MCP tools by keyword to discover exact tool names and JSON schemas.",
+            "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\"]}",
+        )?
         w.end_array()
     }
     w.end_object()

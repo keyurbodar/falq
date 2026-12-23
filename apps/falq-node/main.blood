@@ -66,9 +66,12 @@ pub fn main() -> u8 {
                     let _ = std.sys.Stdio.write_out("falq-node joined ${primary} as ${mach_id}\n")?
                 }
             }
+            let jwt_secret = std.sys.Env.var("FALQ_JWT_SECRET") ?? ""
             let _ = std.sys.Stdio.write_out("falq-node listening on 127.0.0.1:${port}\n")?
             provide { NodeApiLive(root), NodeApi.App } {
-                http.serve(port)?
+                provide { NodeAuthMiddlewareApp(jwt_secret) } {
+                    http.serve(port)?
+                }
             }
             true
         } catch {

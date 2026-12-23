@@ -1,0 +1,198 @@
+/// Pure, capability-free (`caps: []`) durable turn queue and crash-recovery state machine.
+/// Designed for deterministic testing and formal model-checking (`pkg/verify`).
+namespace durable
+
+@derive(Copy, Eq, Show)
+pub enum TurnPhase {
+    Queued
+    Running
+    WaitingConfirm
+    Completed
+    Failed
+    Cancelled
+}
+
+@derive(Eq, Show)
+pub struct TurnRecord {
+    pub workflow_id: str
+    pub thread_id: str
+    pub op_id: str
+    pub phase: TurnPhase
+    pub attempts: u64
+    pub max_attempts: u64
+    pub pending_call_id: str
+    pub last_error: str
+}
+
+@derive(Eq, Show)
+pub enum QueueError {
+    DuplicateOp { workflow_id: str }
+    NotFound { workflow_id: str }
+    InvalidTransition { from: TurnPhase, to: TurnPhase }
+    AttemptLimitExceeded { workflow_id: str, attempts: u64 }
+}
+
+pub struct TurnQueue {
+    pub turns: Map<str, TurnRecord>
+    pub op_index: Map<str, str>
+    pub active_by_thread: Map<str, str>
+}
+
+pub fn TurnQueue.new() -> TurnQueue {
+    TurnQueue {
+        turns: Map.new(),
+        op_index: Map.new(),
+        active_by_thread: Map.new(),
+    }
+}
+
+pub fn TurnQueue.enqueue(
+    mut q: TurnQueue,
+    workflow_id: str,
+    thread_id: str,
+    op_id: str,
+    max_attempts: u64,
+) -> TurnRecord fails { QueueError } {
+    if !op_id.is_empty() {
+        if q.op_index.get_view(op_id) is .Some(existing_wf) {
+            fail QueueError.DuplicateOp { workflow_id: existing_wf.to_owned() }
+        }
+    }
+    let cap: u64 = if max_attempts == 0u64 { 3u64 } else { max_attempts }
+    let rec = TurnRecord {
+        workflow_id: workflow_id.clone(),
+        thread_id: thread_id.clone(),
+        op_id: op_id.clone(),
+        phase: .Queued,
+        attempts: 0u64,
+        max_attempts: cap,
+        pending_call_id: "",
+        last_error: "",
+    }
+    if !op_id.is_empty() {
+        q.op_index.insert(op_id.clone(), workflow_id.clone())
+    }
+    q.turns.insert(workflow_id.clone(), rec.clone())
+    rec
+}
+
+pub fn TurnQueue.start_turn(mut q: TurnQueue, workflow_id: str) -> TurnRecord fails { QueueError } {
+    let .Some(existing) = q.turns.get_cloned(workflow_id) else {
+        fail QueueError.NotFound { workflow_id: workflow_id.clone() }
+    }
+    if existing.phase != .Queued && existing.phase != .Running {
+        fail QueueError.InvalidTransition { from: existing.phase, to: .Running }
+    }
+    let next_attempts: u64 = existing.attempts + 1u64
+    if next_attempts > existing.max_attempts {
+        let failed = TurnRecord {
+            workflow_id: existing.workflow_id.clone(),
+            thread_id: existing.thread_id.clone(),
+            op_id: existing.op_id.clone(),
+            phase: .Failed,
+            attempts: next_attempts,
+            max_attempts: existing.max_attempts,
+            pending_call_id: "",
+            last_error: "restart_limit",
+        }
+        q.turns.insert(workflow_id.clone(), failed)
+        let _ = q.active_by_thread.remove(existing.thread_id)
+        fail QueueError.AttemptLimitExceeded { workflow_id: workflow_id.clone(), attempts: next_attempts }
+    }
+    let updated = TurnRecord {
+        workflow_id: existing.workflow_id.clone(),
+        thread_id: existing.thread_id.clone(),
+        op_id: existing.op_id.clone(),
+        phase: .Running,
+        attempts: next_attempts,
+        max_attempts: existing.max_attempts,
+        pending_call_id: "",
+        last_error: "",
+    }
+    q.active_by_thread.insert(existing.thread_id.clone(), workflow_id.clone())
+    q.turns.insert(workflow_id.clone(), updated.clone())
+    updated
+}
+
+pub fn TurnQueue.pause_for_confirm(mut q: TurnQueue, workflow_id: str, call_id: str) -> TurnRecord fails { QueueError } {
+    let .Some(existing) = q.turns.get_cloned(workflow_id) else {
+        fail QueueError.NotFound { workflow_id: workflow_id.clone() }
+    }
+    if existing.phase != .Running {
+        fail QueueError.InvalidTransition { from: existing.phase, to: .WaitingConfirm }
+    }
+    let updated = TurnRecord {
+        workflow_id: existing.workflow_id.clone(),
+        thread_id: existing.thread_id.clone(),
+        op_id: existing.op_id.clone(),
+        phase: .WaitingConfirm,
+        attempts: existing.attempts,
+        max_attempts: existing.max_attempts,
+        pending_call_id: call_id.clone(),
+        last_error: "",
+    }
+    q.turns.insert(workflow_id.clone(), updated.clone())
+    updated
+}
+
+pub fn TurnQueue.resume_confirm(mut q: TurnQueue, workflow_id: str) -> TurnRecord fails { QueueError } {
+    let .Some(existing) = q.turns.get_cloned(workflow_id) else {
+        fail QueueError.NotFound { workflow_id: workflow_id.clone() }
+    }
+    if existing.phase != .WaitingConfirm {
+        fail QueueError.InvalidTransition { from: existing.phase, to: .Running }
+    }
+    let updated = TurnRecord {
+        workflow_id: existing.workflow_id.clone(),
+        thread_id: existing.thread_id.clone(),
+        op_id: existing.op_id.clone(),
+        phase: .Running,
+        attempts: existing.attempts,
+        max_attempts: existing.max_attempts,
+        pending_call_id: "",
+        last_error: "",
+    }
+    q.turns.insert(workflow_id.clone(), updated.clone())
+    updated
+}
+
+pub fn TurnQueue.complete(mut q: TurnQueue, workflow_id: str) -> TurnRecord fails { QueueError } {
+    let .Some(existing) = q.turns.get_cloned(workflow_id) else {
+        fail QueueError.NotFound { workflow_id: workflow_id.clone() }
+    }
+    if existing.phase != .Running {
+        fail QueueError.InvalidTransition { from: existing.phase, to: .Completed }
+    }
+    let updated = TurnRecord {
+        workflow_id: existing.workflow_id.clone(),
+        thread_id: existing.thread_id.clone(),
+        op_id: existing.op_id.clone(),
+        phase: .Completed,
+        attempts: existing.attempts,
+        max_attempts: existing.max_attempts,
+        pending_call_id: "",
+        last_error: "",
+    }
+    let _ = q.active_by_thread.remove(existing.thread_id)
+    q.turns.insert(workflow_id.clone(), updated.clone())
+    updated
+}
+
+pub fn TurnQueue.cancel(mut q: TurnQueue, workflow_id: str) -> TurnRecord fails { QueueError } {
+    let .Some(existing) = q.turns.get_cloned(workflow_id) else {
+        fail QueueError.NotFound { workflow_id: workflow_id.clone() }
+    }
+    let updated = TurnRecord {
+        workflow_id: existing.workflow_id.clone(),
+        thread_id: existing.thread_id.clone(),
+        op_id: existing.op_id.clone(),
+        phase: .Cancelled,
+        attempts: existing.attempts,
+        max_attempts: existing.max_attempts,
+        pending_call_id: "",
+        last_error: "",
+    }
+    let _ = q.active_by_thread.remove(existing.thread_id)
+    q.turns.insert(workflow_id.clone(), updated.clone())
+    updated
+}

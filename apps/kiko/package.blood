@@ -1,0 +1,7 @@
+Package {
+    name: "kiko"
+    entry: "kiko.main"
+    deps: [
+        Dep { name: "durable" }
+    ]
+}

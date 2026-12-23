@@ -1,0 +1,38 @@
+namespace durable
+
+test "enqueue is idempotent by op_id and enforces lifecycle" {
+    let q = TurnQueue.new()
+    let rec = q.enqueue("turn:1", "thr-1", "op-1", 2u64)?
+    assert rec.phase == .Queued
+
+    let dup = try q.enqueue("turn:2", "thr-1", "op-1", 2u64)
+    assert dup.is_err()
+
+    let r1 = q.start_turn("turn:1")?
+    assert r1.phase == .Running && r1.attempts == 1u64
+
+    let p1 = q.pause_for_confirm("turn:1", "call-42")?
+    assert p1.phase == .WaitingConfirm && p1.pending_call_id == "call-42"
+
+    let r2 = q.resume_confirm("turn:1")?
+    assert r2.phase == .Running && r2.pending_call_id.is_empty()
+
+    let done = q.complete("turn:1")?
+    assert done.phase == .Completed
+    assert !q.active_by_thread.contains("thr-1")
+}
+
+test "crash recovery stops cleanly at max_attempts" {
+    let q = TurnQueue.new()
+    let _ = q.enqueue("turn:crash", "thr-2", "op-crash", 2u64)?
+    let _ = q.start_turn("turn:crash")?
+    let _ = q.start_turn("turn:crash")?
+
+    let third = try q.start_turn("turn:crash")
+    assert third.is_err()
+    if q.turns.get_cloned("turn:crash") is .Some(rec) {
+        assert rec.phase == .Failed && rec.last_error == "restart_limit"
+    } else {
+        assert false
+    }
+}

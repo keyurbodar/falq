@@ -148,6 +148,7 @@ priv fn apply_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsql
     let _ = db.exec("CREATE TABLE IF NOT EXISTS daily_logs (id TEXT PRIMARY KEY, day TEXT NOT NULL, entry TEXT NOT NULL, created_at INTEGER NOT NULL)")?
     let _ = db.exec("CREATE TABLE IF NOT EXISTS mcp_tools (id TEXT PRIMARY KEY, server TEXT NOT NULL, name TEXT NOT NULL, description TEXT NOT NULL, input_schema_json TEXT NOT NULL DEFAULT '{}')")?
     let _ = db.exec("CREATE TABLE IF NOT EXISTS plugins (id TEXT PRIMARY KEY, manifest_json TEXT NOT NULL, updated_at INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS durable_steps (workflow_id TEXT NOT NULL, step_id INTEGER NOT NULL, step_name TEXT NOT NULL, output_json TEXT NOT NULL, error_msg TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, PRIMARY KEY (workflow_id, step_id))")?
 }
 
 priv fn new_thread_cache() -> cache.Cache<str, ThreadRow> fails { cache.Error } {
@@ -651,6 +652,41 @@ pub fn Store.list_plugins(mut s: Store) -> Vec<PluginRow> needs { std.sys.Fs } f
         })
     }
     out
+}
+
+pub fn Store.save_durable_step(
+    mut s: Store,
+    workflow_id: str,
+    step_id: i64,
+    step_name: str,
+    output_json: str,
+    error_msg: str,
+    now_ms: i64,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(workflow_id),
+        .Int(step_id),
+        sql_text(step_name),
+        sql_text(output_json),
+        sql_text(error_msg),
+        .Int(now_ms),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT OR IGNORE INTO durable_steps (workflow_id, step_id, step_name, output_json, error_msg, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+    )?
+}
+
+pub fn Store.get_durable_step(mut s: Store, workflow_id: str, step_id: i64) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(workflow_id), .Int(step_id)]
+    let rs = s.db.query_params(
+        "SELECT output_json FROM durable_steps WHERE workflow_id = ? AND step_id = ? LIMIT 1",
+        params.view_of(),
+    )?
+    if rs.rows.len() == 0u64 {
+        return .None
+    }
+    .Some(val_text(rs.rows[0].vals.view_of()[0]))
 }
 
 pub fn Store.delete_plugin(mut s: Store, id: str) needs { std.sys.Fs } fails { bsqlite.Error } {

@@ -1,0 +1,66 @@
+/// Pure (`caps: []`) 5-field cron & shortcut matcher (`*/5 * * * *`, `@hourly`, `@daily`, `@every_5m`).
+namespace durable
+
+@derive(Copy, Eq, Show)
+pub struct CronTime {
+    pub minute: u64
+    pub hour: u64
+    pub day_of_month: u64
+    pub month: u64
+    pub day_of_week: u64
+}
+
+priv fn match_field(expr: str, value: u64) -> bool {
+    let e = expr.trim()
+    if e == "*" {
+        return true
+    }
+    if e.starts_with("*/") {
+        let step = std.num.parse_u64(e[2..e.len()]) ?? 0u64
+        if step == 0u64 {
+            return false
+        }
+        return (value % step) == 0u64
+    }
+    for part in e.split(",") {
+        let p = part.trim()
+        let parsed = std.num.parse_u64(p) ?? 999999u64
+        if parsed == value {
+            return true
+        }
+    }
+    false
+}
+
+pub fn cron_matches(expr: str, t: CronTime) -> bool {
+    let e = expr.trim()
+    if e == "@hourly" {
+        return t.minute == 0u64
+    }
+    if e == "@daily" || e == "@midnight" {
+        return t.minute == 0u64 && t.hour == 0u64
+    }
+    if e == "@every_5m" {
+        return (t.minute % 5u64) == 0u64
+    }
+    let parts = e.split(" ")
+    if parts.len() != 5u64 {
+        return false
+    }
+    match_field(parts[0], t.minute)
+        && match_field(parts[1], t.hour)
+        && match_field(parts[2], t.day_of_month)
+        && match_field(parts[3], t.month)
+        && match_field(parts[4], t.day_of_week)
+}
+
+test "pure 5-field cron and shortcut matcher" {
+    let t0 = CronTime { minute: 15u64, hour: 9u64, day_of_month: 23u64, month: 12u64, day_of_week: 3u64 }
+    assert cron_matches("*/5 * * * *", t0)
+    assert cron_matches("15 9 * * *", t0)
+    assert cron_matches("0,15,30 9 * * 3", t0)
+    assert !cron_matches("*/10 * * * *", t0)
+    assert cron_matches("@every_5m", t0)
+    assert !cron_matches("@hourly", t0)
+    assert cron_matches("@daily", CronTime { minute: 0u64, hour: 0u64, day_of_month: 1u64, month: 1u64, day_of_week: 0u64 })
+}

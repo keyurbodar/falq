@@ -1,0 +1,74 @@
+/// Unified zero-alloc `pkg/jsonrpc` ACP + MCP protocol layer (ACP session/new, session/prompt, permission response, and MCP response parsing).
+namespace agent
+
+@derive(std.Json, Eq, Show)
+pub struct AcpPermissionReply {
+    pub option_id: str
+    pub outcome: str = "selected"
+}
+
+@derive(Eq, Show)
+pub struct JsonRpcResultView {
+    pub ok: bool
+    pub result_json: str
+    pub error_code: i64
+    pub error_message: str
+}
+
+pub fn acp_encode_session_new(req_id: i64, cwd: str) -> str fails { jsonrpc.Error } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("cwd", cwd)
+    w.key("mcpServers")
+    w.begin_array()
+    w.end_array()
+    w.end_object()
+    let params = w.finish()
+    jsonrpc.encode_request(jsonrpc.Request {
+        id: jsonrpc.Id.Int { value: req_id },
+        method: "session/new",
+        params: .Some(params),
+    })?
+}
+
+pub fn acp_encode_permission_response(req_id: i64, option_id: str) -> str fails { jsonrpc.Error } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("outcome")
+    w.begin_object()
+    w.field_str("outcome", "selected")
+    w.field_str("optionId", option_id)
+    w.end_object()
+    w.end_object()
+    let raw = w.finish()
+    jsonrpc.encode_response(jsonrpc.Response {
+        id: jsonrpc.Id.Int { value: req_id },
+        outcome: .Result { raw: raw },
+    })?
+}
+
+pub fn parse_jsonrpc_response(wire: str) -> JsonRpcResultView {
+    let parsed: Result<jsonrpc.Response, jsonrpc.Error> = try jsonrpc.parse_response(wire)
+    match parsed {
+        .Ok(resp) => match resp.outcome {
+            .Result { raw } => JsonRpcResultView {
+                ok: true,
+                result_json: raw,
+                error_code: 0i64,
+                error_message: "",
+            }
+            .Error { error } => JsonRpcResultView {
+                ok: false,
+                result_json: "",
+                error_code: error.code.to_i64(),
+                error_message: error.message,
+            }
+        }
+        .Err(err) => JsonRpcResultView {
+            ok: false,
+            result_json: "",
+            error_code: -32700i64,
+            error_message: std.text.show(err),
+        }
+    }
+}

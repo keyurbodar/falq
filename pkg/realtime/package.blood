@@ -1,0 +1,10 @@
+Package {
+    name: "realtime"
+    caps: [.Clock, .Random]
+    deps: [
+        Dep { name: "cache", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

@@ -193,6 +193,10 @@ pub fn run_grep(dir: str, pattern: str, max_matches: u64) -> Vec<str> needs { st
 }
 
 pub fn run_bash(command: str, cwd: str, timeout_ms: u64) -> str needs { std.sys.Process } fails { ToolError } {
+    let verdict = classify_bash_command(command)
+    if verdict.risk == .Destructive {
+        fail ToolError { tool: "bash", message: "blocked by bash_guard: ${verdict.reason}" }
+    }
     let budget_ms = if timeout_ms == 0u64 { 15000u64 } else { timeout_ms }
     let cmd = std.sys.Command {
         program: "/bin/sh",

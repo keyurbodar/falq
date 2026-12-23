@@ -64,6 +64,9 @@ pub service NodeApi {
     @http.get(path: "/node/v1/health")
     fn health() -> NodeHealth
 
+    @http.get(path: "/node/v1/stats")
+    fn stats() -> store.SysStats
+
     @http.post(path: "/node/v1/fs/read")
     fn fs_read(body: ReadReq) -> ReadReply
 
@@ -92,8 +95,12 @@ pub layer NodeApiLive(node_root: str): NodeApi needs { std.sys.Fs, std.sys.Proce
         NodeHealth {
             status: "ok",
             role: "falq-node",
-            capabilities: ["fs.read", "fs.write", "fs.edit", "fs.glob", "fs.grep", "exec.run", "diff"],
+            capabilities: ["fs.read", "fs.write", "fs.edit", "fs.glob", "fs.grep", "exec.run", "diff", "stats"],
         }
+    }
+
+    fn stats() -> store.SysStats {
+        store.read_sys_stats()
     }
 
     fn fs_read(body: ReadReq) -> ReadReply {

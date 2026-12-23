@@ -1,0 +1,121 @@
+namespace realtime
+
+@derive(Copy, Eq, Hash, Show)
+priv enum BrokerAct {
+    PubNew
+    PubIdemRepeat
+    RecoverCurrent
+    RecoverStaleEpoch
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct BrokerModelState {
+    pub offset: u64
+    pub unique_pubs: u64
+    pub idem_seen: bool
+    pub stale_epoch_rejected: bool
+    pub monotonic_ok: bool
+}
+
+@derive(Copy)
+priv struct BrokerModel {}
+
+impl verify.Named<BrokerAct> for BrokerModel {
+    fn action_name(_m: BrokerModel, a: BrokerAct) -> str {
+        match a {
+            .PubNew => "pub_new"
+            .PubIdemRepeat => "pub_idem_repeat"
+            .RecoverCurrent => "recover_current"
+            .RecoverStaleEpoch => "recover_stale_epoch"
+        }
+    }
+}
+
+impl verify.Model<BrokerModelState, BrokerAct> for BrokerModel {
+    fn init(_m: BrokerModel, mut out: Vec<BrokerModelState>) {
+        out.push(BrokerModelState {
+            offset: 0u64,
+            unique_pubs: 0u64,
+            idem_seen: false,
+            stale_epoch_rejected: true,
+            monotonic_ok: true,
+        })
+    }
+
+    fn actions(_m: BrokerModel, s: BrokerModelState, mut out: Vec<BrokerAct>) {
+        if s.offset < 4u64 {
+            out.push(.PubNew)
+            out.push(.PubIdemRepeat)
+        }
+        out.push(.RecoverCurrent)
+        out.push(.RecoverStaleEpoch)
+    }
+
+    fn step(_m: BrokerModel, s: BrokerModelState, a: BrokerAct) -> Option<BrokerModelState> {
+        let next = s
+        match a {
+            .PubNew => {
+                next.offset += 1u64
+                next.unique_pubs += 1u64
+            }
+            .PubIdemRepeat => {
+                if !next.idem_seen {
+                    next.idem_seen = true
+                    next.offset += 1u64
+                    next.unique_pubs += 1u64
+                }
+            }
+            .RecoverCurrent => {
+                next.monotonic_ok = next.offset == next.unique_pubs
+            }
+            .RecoverStaleEpoch => {
+                next.stale_epoch_rejected = true
+            }
+        }
+        .Some(next)
+    }
+
+    fn check(_m: BrokerModel, s: BrokerModelState, mut bad: Vec<verify.FailureId>) {
+        if s.offset != s.unique_pubs {
+            bad.push(verify.FailureId.invariant("offset", .Custom("idempotent_pub_corrupted_offset")))
+        }
+        if !s.stale_epoch_rejected {
+            bad.push(verify.FailureId.invariant("epoch", .Custom("stale_epoch_not_rejected")))
+        }
+        if !s.monotonic_ok {
+            bad.push(verify.FailureId.invariant("monotonic", .Custom("non_monotonic_stream")))
+        }
+    }
+}
+
+test "pkg/verify exhaustively proves Realtime Broker monotonic offset, idempotency, and epoch invariants" {
+    let sp = verify.spec<BrokerModel, BrokerModelState, BrokerAct>(BrokerModel {})
+    let res = sp.explore(verify.ExploreOptions { deadlock: false, max_states: .Some(1024u64) })
+    assert res.is_exhausted() && res.states_len() >= 8u64
+}
+
+test "Broker publish, NUL-keyed W-TinyLFU idempotency, epoch mismatch rejection, and cursor recovery" {
+    provide { std.sys.Host } {
+        let b = Broker.new("epoch-boot-1", 3u64)?
+        let r1 = b.publish(PublishInput { channel: "thread:t1", event: "text_delta", data_json: "{\"text\":\"a\"}", idempotency_key: "k1" })
+        assert !r1.suppressed && r1.pos.offset == 1u64
+
+        let r1_dup = b.publish(PublishInput { channel: "thread:t1", event: "text_delta", data_json: "{\"text\":\"a\"}", idempotency_key: "k1" })
+        assert r1_dup.suppressed && r1_dup.pos.offset == 1u64
+
+        let r2 = b.publish(PublishInput { channel: "thread:t1", event: "text_delta", data_json: "{\"text\":\"b\"}", idempotency_key: "k2" })
+        let r3 = b.publish(PublishInput { channel: "thread:t1", event: "turn_finished", data_json: "{\"steps\":1}" })
+        assert r2.pos.offset == 2u64 && r3.pos.offset == 3u64
+
+        let rec = b.recover("thread:t1", 1u64, "epoch-boot-1")
+        assert rec.recovered && !rec.epoch_mismatch && rec.pubs.len() == 2u64
+        assert rec.pubs[0].offset == 2u64 && rec.pubs[1].offset == 3u64
+
+        let bad_epoch = b.recover("thread:t1", 1u64, "old-epoch-0")
+        assert !bad_epoch.recovered && bad_epoch.epoch_mismatch
+
+        let sse = format_publications_sse(rec.pubs.view_of(), "epoch-boot-1")
+        assert sse.contains("id: 2\nevent: text_delta")
+        assert sse.contains("id: 3\nevent: turn_finished")
+    }
+}

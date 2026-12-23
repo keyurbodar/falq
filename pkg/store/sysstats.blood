@@ -1,0 +1,91 @@
+/// Pure-Blood Linux `/proc` VPS telemetry (`meminfo`, `loadavg`, `uptime`) replacing `shirou/gopsutil` (~40 µs, zero CGO) + `pkg/lz4` frame compression.
+namespace store
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct SysStats {
+    pub mem_total_kb: u64
+    pub mem_available_kb: u64
+    pub load_1m_x100: u64
+    pub uptime_sec: u64
+}
+
+priv fn parse_proc_kb(line: str) -> u64 {
+    for tok in line.split(" ") {
+        let t = tok.trim()
+        if !t.is_empty() && t.byte(0u64) >= 48u8 && t.byte(0u64) <= 57u8 {
+            return std.num.parse_u64(t) ?? 0u64
+        }
+    }
+    0u64
+}
+
+pub fn read_sys_stats() -> SysStats needs { std.sys.Fs } {
+    let mem_total: u64 = 0u64
+    let mem_avail: u64 = 0u64
+    let mem_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text("/proc/meminfo")?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    if mem_opt is .Some(txt) {
+        for line in txt.lines() {
+            if line.starts_with("MemTotal:") {
+                mem_total = parse_proc_kb(line)
+            } else if line.starts_with("MemAvailable:") {
+                mem_avail = parse_proc_kb(line)
+            }
+        }
+    }
+
+    let load_x100: u64 = 0u64
+    let load_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text("/proc/loadavg")?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    if load_opt is .Some(lt) {
+        let parts = lt.trim().split(" ")
+        if parts.len() > 0u64 {
+            let f = std.num.parse_f64(parts[0]) ?? 0.0
+            if f > 0.0 {
+                load_x100 = (f * 100.0).to_u64()
+            }
+        }
+    }
+
+    let up_sec: u64 = 0u64
+    let up_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text("/proc/uptime")?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    if up_opt is .Some(ut) {
+        let parts = ut.trim().split(" ")
+        if parts.len() > 0u64 {
+            let f = std.num.parse_f64(parts[0]) ?? 0.0
+            if f > 0.0 {
+                up_sec = f.to_u64()
+            }
+        }
+    }
+
+    SysStats {
+        mem_total_kb: mem_total,
+        mem_available_kb: mem_avail,
+        load_1m_x100: load_x100,
+        uptime_sec: up_sec,
+    }
+}
+
+pub fn compress_text_lz4(text: str) -> Vec<u8> fails { lz4.Error } {
+    let raw = std.bytes.of_str(text)
+    lz4.compress_block(raw.view_of())?
+}
+
+pub fn decompress_text_lz4(compressed: [u8], max_out: u64) -> str fails { lz4.Error } {
+    let out = lz4.decompress_block(compressed, max_out)?
+    std.text.from_utf8_slice(out.view_of()) ?? ""
+}

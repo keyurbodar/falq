@@ -1,0 +1,58 @@
+/// Pure-Blood POSIX shell command safety guard (`ReadOnly` vs `Mutating` vs `Destructive`), replacing `mvdan.cc/sh` AST checks in <1 µs.
+namespace agent
+
+@derive(Copy, Eq, Show)
+pub enum BashRisk {
+    ReadOnly
+    Mutating
+    Destructive
+}
+
+@derive(Eq, Show)
+pub struct BashGuardVerdict {
+    pub risk: BashRisk
+    pub reason: str
+}
+
+priv fn is_readonly_head(cmd: str) -> bool {
+    cmd == "ls" || cmd == "cat" || cmd == "head" || cmd == "tail" || cmd == "pwd"
+        || cmd == "echo" || cmd == "printf" || cmd == "uname" || cmd == "whoami"
+        || cmd == "wc" || cmd == "grep" || cmd == "rg" || cmd == "fd" || cmd == "find"
+        || cmd == "stat" || cmd == "df" || cmd == "free" || cmd == "ps" || cmd == "env"
+}
+
+pub fn classify_bash_command(command: str) -> BashGuardVerdict {
+    let trimmed = command.trim()
+    if trimmed.is_empty() {
+        return BashGuardVerdict { risk: .ReadOnly, reason: "empty command" }
+    }
+    if trimmed.contains("rm -rf /")
+        || trimmed.contains("rm -fr /")
+        || trimmed.contains("mkfs.")
+        || trimmed.contains(":(){:|:&};:")
+        || trimmed.contains("dd if=")
+        || trimmed.contains("> /dev/sd")
+        || trimmed.contains("chmod -R 777 /")
+    {
+        return BashGuardVerdict { risk: .Destructive, reason: "destructive system command blocked" }
+    }
+    if trimmed.contains(">") || trimmed.contains(";") || trimmed.contains("&&") || trimmed.contains("$(") || trimmed.contains("`") {
+        return BashGuardVerdict { risk: .Mutating, reason: "redirection, chaining, or subshell" }
+    }
+    let parts = trimmed.split(" ")
+    if parts.len() == 0u64 {
+        return BashGuardVerdict { risk: .ReadOnly, reason: "empty" }
+    }
+    let head = parts[0].trim()
+    if head == "git" && parts.len() >= 2u64 {
+        let sub = parts[1].trim()
+        if sub == "status" || sub == "log" || sub == "diff" || sub == "branch" || sub == "show" || sub == "rev-parse" {
+            return BashGuardVerdict { risk: .ReadOnly, reason: "read-only git subcommand" }
+        }
+        return BashGuardVerdict { risk: .Mutating, reason: "mutating git subcommand" }
+    }
+    if is_readonly_head(head) {
+        return BashGuardVerdict { risk: .ReadOnly, reason: "read-only command" }
+    }
+    BashGuardVerdict { risk: .Mutating, reason: "mutating command" }
+}

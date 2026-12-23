@@ -286,3 +286,18 @@ test "edit_file rejects ambiguous multi-match, fuzzy_find ranks with pkg/fuzzy, 
     let tr = transform_context(long_hist.view_of(), ContextBudget { max_messages: 5u64, max_chars: 10000u64, keep_recent: 4u64 })
     assert tr.compacted && tr.messages.len() <= 5u64 && tr.messages.len() >= 4u64
 }
+
+
+test "bash_guard blocks destructive commands and unified ACP/MCP JSON-RPC codecs round-trip" {
+    assert classify_bash_command("git status").risk == .ReadOnly
+    assert classify_bash_command("ls -la").risk == .ReadOnly
+    assert classify_bash_command("echo hi > out.txt").risk == .Mutating
+    assert classify_bash_command("rm -rf /").risk == .Destructive
+
+    let snew = acp_encode_session_new(10i64, "/repo")?
+    assert snew.contains("\"method\":\"session/new\"")
+    let perm = acp_encode_permission_response(11i64, "allow_once")?
+    assert perm.contains("\"optionId\":\"allow_once\"")
+    let parsed = parse_jsonrpc_response(perm)
+    assert parsed.ok && parsed.result_json.contains("allow_once")
+}

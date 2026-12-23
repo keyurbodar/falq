@@ -5,7 +5,12 @@ test "falq-node serves health, diff, and remote tool execution (bash) over zero-
         let h_resp = http.Call.execute(http.ClientRequest.get("http://local/node/v1/health"))?
         assert h_resp.status == 200u16
         let h = std.json.decode<NodeHealth>(std.text.from_utf8_slice(h_resp.body.view_of()) ?? "")?
-        assert h.status == "ok" && h.role == "falq-node" && h.capabilities.len() == 7u64
+        assert h.status == "ok" && h.role == "falq-node" && h.capabilities.len() == 8u64
+
+        let s_resp = http.Call.execute(http.ClientRequest.get("http://local/node/v1/stats"))?
+        assert s_resp.status == 200u16
+        let st = std.json.decode<store.SysStats>(std.text.from_utf8_slice(s_resp.body.view_of()) ?? "")?
+        assert st.mem_total_kb > 0u64 && st.uptime_sec > 0u64
 
         let d_resp = http.Call.execute(http.ClientRequest.post("http://local/node/v1/diff").with_json(NodeDiffReq {
             a: "line1\nline2\n",

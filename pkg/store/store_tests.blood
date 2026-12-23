@@ -131,3 +131,23 @@ test "AES-256-GCM vault round-trip, HS256 JWT mint/verify, and GCRA rate limiter
         assert !lim.allow(1_000_000_000u64)
     }
 }
+
+
+test "sysstats reads Linux /proc, LZ4 compresses/decompresses, and durable_steps memoizes in bsqlite" {
+    provide { std.sys.Host } {
+        let st = read_sys_stats()
+        assert st.mem_total_kb > 0u64 && st.uptime_sec > 0u64
+
+        let sample = "falq-blood-checkpoint-data-repeated-falq-blood-checkpoint-data-repeated"
+        let comp = compress_text_lz4(sample)?
+        assert comp.len() < sample.len()
+        let back = decompress_text_lz4(comp.view_of(), 1024u64)?
+        assert back == sample
+
+        let db = Store.open_memory()?
+        defer { db.close() }
+        db.save_durable_step("wf-1", 0i64, "read_file", "{\"ok\":true}", "", 100i64)?
+        assert db.get_durable_step("wf-1", 0i64)? == .Some("{\"ok\":true}")
+        assert db.get_durable_step("wf-1", 1i64)? == .None
+    }
+}

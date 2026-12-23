@@ -29,7 +29,9 @@ test "FalqApi serves threads, durable /send idempotency, machines+JWT, routines,
                 s.close()
             })
         }
-        provide { MockTurnLlm, MockTurnTools, FalqApiLive(shared), FalqApi.App, http.Call.Loopback } {
+        let vkey = resolve_vault_key_bytes()
+        let jsec = resolve_jwt_secret()
+        provide { MockTurnLlm, MockTurnTools, FalqApiLive(shared, vkey, jsec), FalqApi.App, http.Call.Loopback } {
             let h_resp = http.Call.execute(http.ClientRequest.get("http://local/api/v1/health"))?
             assert h_resp.status == 200u16
             let health = std.json.decode<HealthReply>(std.text.from_utf8_slice(h_resp.body.view_of()) ?? "")?
@@ -158,7 +160,9 @@ test "FalqApi serves 3-tier memory, lazy MCP gateway, plugins, plugin-scoped vau
                 s.close()
             })
         }
-        provide { MockTurnLlm, MockTurnTools, FalqApiLive(shared), FalqApi.App, http.Call.Loopback } {
+        let vkey = resolve_vault_key_bytes()
+        let jsec = resolve_jwt_secret()
+        provide { MockTurnLlm, MockTurnTools, FalqApiLive(shared, vkey, jsec), FalqApi.App, http.Call.Loopback } {
             let _ = http.Call.execute(http.ClientRequest.post("http://local/api/v1/memory/core").with_json(store.CoreMemoryBlock {
                 key: "persona",
                 content: "Always prefer Blood-native packages.",

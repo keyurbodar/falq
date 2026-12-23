@@ -77,7 +77,17 @@ pub service NodeApi {
     fn tool_exec(body: ToolExecReq) -> ToolExecReply
 }
 
-pub layer NodeApiLive: NodeApi needs { std.sys.Fs, std.sys.Process } {
+priv fn path_allowed_by_root(root: str, path: str) -> bool {
+    if path.contains("..") {
+        return false
+    }
+    if root.is_empty() {
+        return true
+    }
+    path.starts_with(root)
+}
+
+pub layer NodeApiLive(node_root: str): NodeApi needs { std.sys.Fs, std.sys.Process } {
     fn health() -> NodeHealth {
         NodeHealth {
             status: "ok",
@@ -87,6 +97,9 @@ pub layer NodeApiLive: NodeApi needs { std.sys.Fs, std.sys.Process } {
     }
 
     fn fs_read(body: ReadReq) -> ReadReply {
+        if !path_allowed_by_root(node_root, body.path) {
+            return ReadReply { ok: false, error: "path outside FALQ_NODE_ROOT or contains '..'" }
+        }
         try {
             let txt = std.sys.Fs.read_text(body.path)?
             ReadReply { ok: true, content: txt }
@@ -97,6 +110,9 @@ pub layer NodeApiLive: NodeApi needs { std.sys.Fs, std.sys.Process } {
     }
 
     fn fs_write(body: WriteReq) -> WriteReply {
+        if !path_allowed_by_root(node_root, body.path) {
+            return WriteReply { ok: false, error: "path outside FALQ_NODE_ROOT or contains '..'" }
+        }
         try {
             std.sys.write_text(body.path, body.content)?
             WriteReply { ok: true }

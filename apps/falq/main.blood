@@ -59,7 +59,9 @@ pub fn main() -> u8 {
                     } else {
                         agent.LlmEndpoint { base_url: "", api_key: "", model: "" }
                     }
-                    provide { http.Client.Host, http.Call.FromClient, agent.OpenAiLlm(llm_ep), LocalTools, FalqApiLive(shared), FalqApi.App } {
+                    let vkey = resolve_vault_key_bytes()
+                    let jsec = resolve_jwt_secret()
+                    provide { http.Client.Host, http.Call.FromClient, agent.OpenAiLlm(llm_ep), LocalTools, FalqApiLive(shared, vkey, jsec), FalqApi.App } {
                         http.serve(port)?
                     }
                     true
@@ -219,12 +221,35 @@ pub fn main() -> u8 {
                 }
                 let git_ns = (std.sys.Clock.wall().ns - t5) / n_git.to_i64()
 
+                let n_crypto: u64 = 1000u64
+                let vkey = store.derive_master_key_32("bench-master-key")
+                let vnonce = std.bytes.of_str("benchNonce12")
+                let t6 = std.sys.Clock.wall().ns
+                let c: u64 = 0u64
+                while c < n_crypto {
+                    let sealed = store.vault_seal_hex(vkey.view_of(), vnonce.view_of(), "k", "secret-token-value")?
+                    let _ = store.vault_open_hex(vkey.view_of(), vnonce.view_of(), "k", sealed)?
+                    c += 1u64
+                }
+                let vault_ns = (std.sys.Clock.wall().ns - t6) / n_crypto.to_i64()
+
+                let t7 = std.sys.Clock.wall().ns
+                let jw: u64 = 0u64
+                while jw < n_crypto {
+                    let tok = store.mint_falq_jwt("bench-jwt-secret-32-bytes-long!!", "node-1", "node", 1000i64, 600i64)?
+                    let _ = store.verify_falq_jwt(tok, "bench-jwt-secret-32-bytes-long!!", 1200i64)?
+                    jw += 1u64
+                }
+                let jwt_ns = (std.sys.Clock.wall().ns - t7) / n_crypto.to_i64()
+
                 let _ = std.sys.Stdio.write_out("BENCH_IN_PROCESS (ns/op):\n")?
                 let _ = std.sys.Stdio.write_out("  store.get_thread (W-TinyLFU hit): ${cache_ns} ns/op\n")?
                 let _ = std.sys.Stdio.write_out("  agent.classify_harness_error:     ${err_ns} ns/op\n")?
                 let _ = std.sys.Stdio.write_out("  agent.strip_ansi (pkg/ansi):      ${ansi_ns} ns/op\n")?
                 let _ = std.sys.Stdio.write_out("  store.unified_diff (pkg/diff):    ${diff_ns} ns/op\n")?
                 let _ = std.sys.Stdio.write_out("  agent.render_vt_screen (24x80):   ${vt_ns} ns/op\n")?
+                let _ = std.sys.Stdio.write_out("  store.vault AES-256-GCM rt:       ${vault_ns} ns/op\n")?
+                let _ = std.sys.Stdio.write_out("  store.jwt HS256 sign+verify:      ${jwt_ns} ns/op\n")?
                 let _ = std.sys.Stdio.write_out("  store.git_summary (pkg/git):      ${git_ns} ns/op\n")?
                 true
             } catch {

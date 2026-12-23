@@ -1,7 +1,7 @@
 namespace falq_node
 
 test "falq-node serves health, diff, and remote tool execution (bash) over zero-socket Loopback" {
-    provide { std.sys.Host, NodeApiLive, NodeApi.App, http.Call.Loopback } {
+    provide { std.sys.Host, NodeApiLive(""), NodeApi.App, http.Call.Loopback } {
         let h_resp = http.Call.execute(http.ClientRequest.get("http://local/node/v1/health"))?
         assert h_resp.status == 200u16
         let h = std.json.decode<NodeHealth>(std.text.from_utf8_slice(h_resp.body.view_of()) ?? "")?

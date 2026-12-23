@@ -81,6 +81,33 @@ pub fn vault_open_hex(key_32: [u8], nonce_12: [u8], aad: str, sealed_hex: str) -
     std.text.from_utf8_slice(out.view_of()) ?? ""
 }
 
+pub fn derive_master_key_32(passphrase: str) -> Vec<u8> {
+    let pb = std.bytes.of_str(passphrase)
+    let digest = std.crypto.sha256(pb.view_of())
+    let out: Vec<u8> = Vec.with_capacity(32u64)
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out.push(digest[i])
+        i += 1u64
+    }
+    out
+}
+
+pub fn Store.vault_set_secure(
+    mut s: Store,
+    master_key_32: [u8],
+    secret_key: str,
+    plaintext: str,
+    now_ms: i64,
+) needs { std.sys.Fs, std.sys.Random } fails { VaultError, bsqlite.Error } {
+    let nonce = try {
+        std.sys.Random.bytes(12u64)?
+    } catch {
+        err => fail VaultError { message: std.text.show(err) }
+    }
+    s.vault_set(master_key_32, nonce.view_of(), secret_key, plaintext, now_ms)?
+}
+
 pub fn Store.vault_set(
     mut s: Store,
     master_key_32: [u8],

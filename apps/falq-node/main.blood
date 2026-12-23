@@ -11,7 +11,8 @@ pub fn main() -> u8 {
         }
         let ok = try {
             let _ = std.sys.Stdio.write_out("falq-node listening on 127.0.0.1:${port}\n")?
-            provide { NodeApiLive, NodeApi.App } {
+            let root = std.sys.Env.var("FALQ_NODE_ROOT") ?? ""
+            provide { NodeApiLive(root), NodeApi.App } {
                 http.serve(port)?
             }
             true

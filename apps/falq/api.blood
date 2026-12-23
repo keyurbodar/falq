@@ -314,19 +314,20 @@ pub service FalqApi {
     fn dispatch_hook(body: HookDispatchRequest) -> agent.HookDispatchReport
 }
 
-priv fn default_vault_key_bytes() -> Vec<u8> {
-    std.bytes.of_str("falq-blood-aes256-vault-key-32b!")
+pub fn resolve_vault_key_bytes() -> Vec<u8> needs { std.sys.Env } {
+    let seed = std.sys.Env.var("FALQ_VAULT_KEY") ?? "falq-dev-vault-key-change-in-prod"
+    store.derive_master_key_32(seed)
 }
 
-priv fn default_vault_nonce_bytes() -> Vec<u8> {
-    std.bytes.of_str("falq-nonce12")
+pub fn resolve_jwt_secret() -> str needs { std.sys.Env } {
+    std.sys.Env.var("FALQ_JWT_SECRET") ?? "falq-dev-jwt-hs256-secret-key-32b!"
 }
 
-priv fn default_jwt_secret() -> str {
-    "falq-blood-jwt-hs256-secret-key-32b!"
-}
-
-pub layer FalqApiLive(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>): FalqApi needs { std.sys.Fs, std.sys.Clock, std.sys.Process, agent.Llm, agent.ToolRunner } {
+pub layer FalqApiLive(
+    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    vault_key: Vec<u8>,
+    jwt_secret: str,
+): FalqApi needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, agent.Llm, agent.ToolRunner } {
     fn health() -> HealthReply {
         HealthReply {
             status: "ok",
@@ -576,6 +577,30 @@ pub layer FalqApiLive(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>): Fal
                         }
                     }
                 })
+                let hook_rows = std.sync.Shared.with_mutex<store.Store, Vec<store.PluginRow>>(db_ref, |mut s: store.Store| -> Vec<store.PluginRow> {
+                    try {
+                        s.list_plugins()?
+                    } catch {
+                        err => {
+                            let _ = err
+                            []
+                        }
+                    }
+                })
+                if !hook_rows.is_empty() {
+                    let plugins: Vec<agent.PluginManifest> = []
+                    for r in hook_rows {
+                        let dec: Option<agent.PluginManifest> = try {
+                            .Some(std.json.decode<agent.PluginManifest>(r.manifest_json)?)
+                        } catch {
+                            std.json.Bad { .. } => .None
+                        }
+                        if dec is .Some(m) {
+                            plugins.push(m)
+                        }
+                    }
+                    let _ = agent.dispatch_hook_event(plugins.view_of(), "after:turn", "{\"thread_id\":\"${id}\",\"turn_id\":\"${turn_id}\"}")
+                }
                 SendReply {
                     ok: true,
                     turn_id: turn_id,
@@ -716,7 +741,7 @@ pub layer FalqApiLive(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>): Fal
     fn mint_machine_token(body: MintTokenRequest) -> MintTokenReply {
         let now_sec = std.sys.Clock.wall().ns / 1000000000i64
         try {
-            let tok = store.mint_falq_jwt(default_jwt_secret(), body.subject, body.scope, now_sec, body.ttl_sec)?
+            let tok = store.mint_falq_jwt(jwt_secret, body.subject, body.scope, now_sec, body.ttl_sec)?
             MintTokenReply { ok: true, token: tok }
         } catch {
             err => MintTokenReply { ok: false, error: std.text.show(err) }
@@ -786,11 +811,9 @@ pub layer FalqApiLive(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>): Fal
 
     fn vault_set(body: VaultSetRequest) -> OkReply {
         let now_ms = std.sys.Clock.wall().ns / 1000000i64
-        let key_b = default_vault_key_bytes()
-        let nonce_b = default_vault_nonce_bytes()
         let err_msg = std.sync.Shared.with_mutex<store.Store, str>(db_ref, |mut s: store.Store| -> str {
             try {
-                s.vault_set(key_b.view_of(), nonce_b.view_of(), body.key.clone(), body.value.clone(), now_ms)?
+                s.vault_set_secure(vault_key.view_of(), body.key.clone(), body.value.clone(), now_ms)?
                 ""
             } catch {
                 store.VaultError { message } => message
@@ -801,10 +824,9 @@ pub layer FalqApiLive(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>): Fal
     }
 
     fn vault_get(body: VaultGetRequest) -> VaultGetReply {
-        let key_b = default_vault_key_bytes()
         std.sync.Shared.with_mutex<store.Store, VaultGetReply>(db_ref, |mut s: store.Store| -> VaultGetReply {
             try {
-                let res = s.vault_get(key_b.view_of(), body.key.clone())?
+                let res = s.vault_get(vault_key.view_of(), body.key.clone())?
                 if res is .Some(v) {
                     VaultGetReply { found: true, value: v }
                 } else {
@@ -1057,12 +1079,10 @@ pub layer FalqApiLive(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>): Fal
 
     fn plugin_vault_set(id: str, body: VaultSetRequest) -> OkReply {
         let now_ms = std.sys.Clock.wall().ns / 1000000i64
-        let key_b = default_vault_key_bytes()
-        let nonce_b = default_vault_nonce_bytes()
         let scoped = agent.plugin_vault_key(id, body.key)
         let err_msg = std.sync.Shared.with_mutex<store.Store, str>(db_ref, |mut s: store.Store| -> str {
             try {
-                s.vault_set(key_b.view_of(), nonce_b.view_of(), scoped.clone(), body.value.clone(), now_ms)?
+                s.vault_set_secure(vault_key.view_of(), scoped.clone(), body.value.clone(), now_ms)?
                 ""
             } catch {
                 store.VaultError { message } => message
@@ -1073,11 +1093,10 @@ pub layer FalqApiLive(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>): Fal
     }
 
     fn plugin_vault_get(id: str, body: VaultGetRequest) -> VaultGetReply {
-        let key_b = default_vault_key_bytes()
         let scoped = agent.plugin_vault_key(id, body.key)
         std.sync.Shared.with_mutex<store.Store, VaultGetReply>(db_ref, |mut s: store.Store| -> VaultGetReply {
             try {
-                let res = s.vault_get(key_b.view_of(), scoped.clone())?
+                let res = s.vault_get(vault_key.view_of(), scoped.clone())?
                 if res is .Some(v) {
                     VaultGetReply { found: true, value: v }
                 } else {

@@ -20,7 +20,12 @@ pub fn main() -> u8 {
                 } else {
                     "${primary}/api/v1/machines"
                 }
-                let reg_ok = provide { http.Client.Host, http.Call.FromClient } {
+                let is_loopback = primary.starts_with("http://127.0.0.1") || primary.starts_with("http://localhost")
+                let fetch_cfg = http.ClientFetchConfig {
+                    allow_http: is_loopback,
+                    allow_private_ips: is_loopback,
+                }
+                let reg_ok = provide { std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(fetch_cfg), http.Call.FromClient } {
                     try {
                         let req0 = http.ClientRequest.post(reg_url).with_json(store.MachineRow {
                             id: mach_id.clone(),
@@ -30,12 +35,29 @@ pub fn main() -> u8 {
                             enabled: true,
                             updated_at: std.sys.Clock.wall().ns / 1000000i64,
                         })
-                        let req = if !tok.is_empty() { req0.with_bearer(tok)? } else { move req0 }
+                        let req = if !tok.is_empty() {
+                            try {
+                                req0.with_bearer(tok)?
+                            } catch {
+                                h_err => {
+                                    std.sys.Stdio.eprintln("falq-node join header err: ${std.text.show(h_err)}")
+                                    return 1u8
+                                }
+                            }
+                        } else {
+                            move req0
+                        }
                         let resp = http.Call.execute(req)?
-                        resp.status < 400u16
+                        if resp.status >= 400u16 {
+                            let body_s = std.text.from_utf8_slice(resp.body.view_of()) ?? ""
+                            std.sys.Stdio.eprintln("falq-node join http ${resp.status}: ${body_s}")
+                            false
+                        } else {
+                            true
+                        }
                     } catch {
                         err => {
-                            let _ = err
+                            std.sys.Stdio.eprintln("falq-node join err: ${std.text.show(err)}")
                             false
                         }
                     }

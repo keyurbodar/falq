@@ -84,7 +84,8 @@ pub fn main() -> u8 {
                     if pending_on_boot > 0u64 {
                         std.sys.Stdio.eprintln("falq boot recovery: ${pending_on_boot} incomplete durable turn(s) ready")
                     }
-                    provide { http.Client.Host, http.Call.FromClient, agent.OpenAiLlm(llm_ep), LocalTools, FalqApiLive(shared, vkey, jsec, hub, terms, subagents), FalqApi.App } {
+                    let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+                    provide { std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(fetch_cfg), http.Call.FromClient, agent.OpenAiLlm(llm_ep), LocalTools, FalqApiLive(shared, vkey, jsec, hub, terms, subagents), FalqApi.App } {
                         provide { FalqMiddlewareApp(access_key, jsec, limiter, hub) } {
                             http.serve_with(port, http.ServeOptions {}, |_now_ms: u64| -> http.TickAction {
                                 http.TickAction.Continue

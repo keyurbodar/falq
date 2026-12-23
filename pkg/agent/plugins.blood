@@ -1,0 +1,103 @@
+/// Extensible Plugin Host & HookBus: plugin manifests, scoped Vault keys (`plugin:<id>:*`), command execution, and reactive hook dispatch.
+namespace agent
+
+@derive(std.Json, Eq, Show)
+pub struct PluginManifest {
+    pub id: str
+    pub name: str
+    pub version: str = "0.1.0"
+    pub kind: str = "command"
+    pub entrypoint: str = ""
+    pub hooks: Vec<str> = []
+    pub commands: Vec<CommandInfo> = []
+    pub enabled: bool = true
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HookDelivery {
+    pub plugin_id: str
+    pub event: str
+    pub ok: bool
+    pub output: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HookDispatchReport {
+    pub event: str
+    pub matched: u64
+    pub deliveries: Vec<HookDelivery>
+}
+
+pub fn plugin_vault_key(plugin_id: str, key: str) -> str {
+    "plugin:${plugin_id}:${key}"
+}
+
+pub fn plugin_subscribes_hook(p: PluginManifest, event_name: str) -> bool {
+    if !p.enabled {
+        return false
+    }
+    for h in p.hooks {
+        if h == event_name || h == "*" {
+            return true
+        }
+    }
+    false
+}
+
+pub fn exec_plugin_entrypoint(entrypoint: str, payload_json: str, timeout_ms: u64) -> str needs { std.sys.Process } fails { CommandError } {
+    if entrypoint.is_empty() {
+        return "ok"
+    }
+    let budget_ms = if timeout_ms == 0u64 { 10000u64 } else { timeout_ms }
+    let cmd = std.sys.Command {
+        program: "/bin/sh",
+        args: ["-c", entrypoint.clone()],
+        cwd: "",
+        env: .Some(["FALQ_PAYLOAD=${payload_json}"]),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: budget_ms * 1000000u64,
+    }
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => fail CommandError { id: entrypoint.clone(), message: "plugin process failed or timed out" }
+    }
+    let ok = match out.status {
+        .Code { code } => code == 0u8
+        _ => false
+    }
+    if !ok {
+        fail CommandError { id: entrypoint.clone(), message: strip_ansi(out.stderr) }
+    }
+    strip_ansi(out.stdout).trim()
+}
+
+pub fn dispatch_hook_event(plugins: [PluginManifest], event_name: str, payload_json: str) -> HookDispatchReport needs { std.sys.Process } {
+    let deliveries: Vec<HookDelivery> = []
+    for p in plugins {
+        if !plugin_subscribes_hook(p, event_name) {
+            continue
+        }
+        let res: Result<str, CommandError> = try exec_plugin_entrypoint(p.entrypoint, payload_json, 5000u64)
+        match res {
+            .Ok(out) => deliveries.push(HookDelivery {
+                plugin_id: p.id.clone(),
+                event: event_name.clone(),
+                ok: true,
+                output: out,
+            })
+            .Err(err) => deliveries.push(HookDelivery {
+                plugin_id: p.id.clone(),
+                event: event_name.clone(),
+                ok: false,
+                output: err.message,
+            })
+        }
+    }
+    HookDispatchReport {
+        event: event_name.clone(),
+        matched: deliveries.len(),
+        deliveries: deliveries,
+    }
+}

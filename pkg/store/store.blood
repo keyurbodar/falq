@@ -107,6 +107,22 @@ pub struct CheckpointRow {
     pub created_at: i64 = 0i64
 }
 
+@derive(std.Json, Eq, Show)
+pub struct PluginRow {
+    pub id: str
+    pub manifest_json: str
+    pub updated_at: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct McpToolRow {
+    pub id: str
+    pub server: str
+    pub name: str
+    pub description: str
+    pub input_schema_json: str = "{}"
+}
+
 pub struct Store {
     pub db: bsqlite.Database
     pub thread_cache: cache.Cache<str, ThreadRow>
@@ -127,6 +143,11 @@ priv fn apply_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsql
     let _ = db.exec("CREATE TABLE IF NOT EXISTS durable_turns (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, op_id TEXT NOT NULL UNIQUE, phase TEXT NOT NULL, prompt TEXT NOT NULL, pending_call_id TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 3, result_text TEXT NOT NULL DEFAULT '', error_msg TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)")?
     let _ = db.exec("CREATE TABLE IF NOT EXISTS vault_secrets (key TEXT PRIMARY KEY, nonce_hex TEXT NOT NULL, sealed_hex TEXT NOT NULL, updated_at INTEGER NOT NULL)")?
     let _ = db.exec("CREATE TABLE IF NOT EXISTS file_checkpoints (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, path TEXT NOT NULL, before_content TEXT NOT NULL, created_at INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS core_memory (key TEXT PRIMARY KEY, content TEXT NOT NULL, updated_at INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS archival_memory (id TEXT PRIMARY KEY, tags TEXT NOT NULL DEFAULT '', content TEXT NOT NULL, created_at INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS daily_logs (id TEXT PRIMARY KEY, day TEXT NOT NULL, entry TEXT NOT NULL, created_at INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS mcp_tools (id TEXT PRIMARY KEY, server TEXT NOT NULL, name TEXT NOT NULL, description TEXT NOT NULL, input_schema_json TEXT NOT NULL DEFAULT '{}')")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS plugins (id TEXT PRIMARY KEY, manifest_json TEXT NOT NULL, updated_at INTEGER NOT NULL)")?
 }
 
 priv fn new_thread_cache() -> cache.Cache<str, ThreadRow> fails { cache.Error } {
@@ -572,6 +593,69 @@ pub fn Store.list_checkpoints(mut s: Store, turn_id: str) -> Vec<CheckpointRow> 
         })
     }
     out
+}
+
+pub fn Store.upsert_mcp_tool(mut s: Store, t: McpToolRow) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(t.id),
+        sql_text(t.server),
+        sql_text(t.name),
+        sql_text(t.description),
+        sql_text(t.input_schema_json),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT OR REPLACE INTO mcp_tools (id, server, name, description, input_schema_json) VALUES (?, ?, ?, ?, ?)",
+        params.view_of(),
+    )?
+}
+
+pub fn Store.list_mcp_tools(mut s: Store) -> Vec<McpToolRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = s.db.query_params(
+        "SELECT id, server, name, description, input_schema_json FROM mcp_tools ORDER BY server ASC, name ASC",
+        [],
+    )?
+    let out: Vec<McpToolRow> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows {
+        let vals = r.vals.view_of()
+        out.push(McpToolRow {
+            id: val_text(vals[0]),
+            server: val_text(vals[1]),
+            name: val_text(vals[2]),
+            description: val_text(vals[3]),
+            input_schema_json: val_text(vals[4]),
+        })
+    }
+    out
+}
+
+pub fn Store.upsert_plugin(mut s: Store, p: PluginRow) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(p.id), sql_text(p.manifest_json), .Int(p.updated_at)]
+    let _ = s.db.exec_params(
+        "INSERT OR REPLACE INTO plugins (id, manifest_json, updated_at) VALUES (?, ?, ?)",
+        params.view_of(),
+    )?
+}
+
+pub fn Store.list_plugins(mut s: Store) -> Vec<PluginRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = s.db.query_params(
+        "SELECT id, manifest_json, updated_at FROM plugins ORDER BY updated_at DESC",
+        [],
+    )?
+    let out: Vec<PluginRow> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows {
+        let vals = r.vals.view_of()
+        out.push(PluginRow {
+            id: val_text(vals[0]),
+            manifest_json: val_text(vals[1]),
+            updated_at: val_int(vals[2]),
+        })
+    }
+    out
+}
+
+pub fn Store.delete_plugin(mut s: Store, id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
+    let _ = s.db.exec_params("DELETE FROM plugins WHERE id = ?", params.view_of())?
 }
 
 priv fn decode_durable_turn(vals: [bsqlite.OwnedVal]) -> DurableTurnRow {

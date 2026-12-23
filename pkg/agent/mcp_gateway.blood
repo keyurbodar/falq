@@ -1,0 +1,112 @@
+/// Shared Lazy MCP Gateway (`pkg/jsonrpc` + `pkg/http`) with deferred `tool_search` collapsing >10 tools.
+namespace agent
+
+@derive(std.Json, Eq, Show)
+pub struct McpToolSpec {
+    pub server: str
+    pub name: str
+    pub description: str
+    pub input_schema_json: str = "{}"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct McpGatewayView {
+    pub lazy_mode: bool
+    pub total_tools: u64
+    pub threshold: u64
+    pub exposed_tools: Vec<McpToolSpec>
+}
+
+pub fn mcp_encode_tools_list(req_id: i64) -> str fails { jsonrpc.Error } {
+    jsonrpc.encode_request(jsonrpc.Request {
+        id: jsonrpc.Id.Int { value: req_id },
+        method: "tools/list",
+        params: .Some("{}"),
+    })?
+}
+
+pub fn mcp_encode_tools_call(req_id: i64, name: str, args_json: str) -> str fails { jsonrpc.Error, std.json.Bad } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("name", name)
+    let raw_args = if args_json.is_empty() { "{}" } else { args_json }
+    w.field_raw("arguments", raw_args)?
+    w.end_object()
+    let params = w.finish()
+    jsonrpc.encode_request(jsonrpc.Request {
+        id: jsonrpc.Id.Int { value: req_id },
+        method: "tools/call",
+        params: .Some(params),
+    })?
+}
+
+pub fn build_lazy_mcp_view(all_tools: [McpToolSpec], threshold: u64) -> McpGatewayView {
+    let cap = if threshold == 0u64 { 10u64 } else { threshold }
+    if all_tools.len() <= cap {
+        let direct: Vec<McpToolSpec> = Vec.with_capacity(all_tools.len())
+        for t in all_tools {
+            direct.push(t.clone())
+        }
+        return McpGatewayView {
+            lazy_mode: false,
+            total_tools: all_tools.len(),
+            threshold: cap,
+            exposed_tools: direct,
+        }
+    }
+    let meta: Vec<McpToolSpec> = [
+        McpToolSpec {
+            server: "falq-mcp-gateway",
+            name: "mcp_tool_search",
+            description: "Search deferred MCP tools by keyword to discover exact tool names and JSON schemas.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\"]}",
+        },
+        McpToolSpec {
+            server: "falq-mcp-gateway",
+            name: "mcp_tool_call",
+            description: "Invoke a discovered MCP tool by exact server/name with JSON arguments.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"arguments\":{\"type\":\"object\"}},\"required\":[\"name\"]}",
+        },
+    ]
+    McpGatewayView {
+        lazy_mode: true,
+        total_tools: all_tools.len(),
+        threshold: cap,
+        exposed_tools: meta,
+    }
+}
+
+pub fn search_mcp_tools(all_tools: [McpToolSpec], query: str, limit: u64) -> Vec<McpToolSpec> {
+    let lim = if limit == 0u64 { 10u64 } else { limit }
+    let q = query.trim()
+    let out: Vec<McpToolSpec> = []
+    for t in all_tools {
+        if out.len() >= lim {
+            break
+        }
+        if q.is_empty() || t.name.contains(q) || t.description.contains(q) || t.server.contains(q) {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+pub fn call_mcp_http_tool(endpoint: str, req_id: i64, name: str, args_json: str) -> str needs { http.Call } fails { ToolError } {
+    let body = try {
+        mcp_encode_tools_call(req_id, name, args_json)?
+    } catch {
+        std.json.Bad { .. } => fail ToolError { tool: name.clone(), message: "invalid mcp tool args json" }
+        err => fail ToolError { tool: name.clone(), message: std.text.show(err) }
+    }
+    let req = http.ClientRequest.post(endpoint).with_json_body(body)
+    let resp = try {
+        http.Call.execute(req)?
+    } catch {
+        err => fail ToolError { tool: name.clone(), message: std.text.show(err) }
+    }
+    let resp_str = std.text.from_utf8_slice(resp.body.view_of()) ?? ""
+    if resp.status >= 400u16 {
+        fail ToolError { tool: name.clone(), message: "mcp http error (${resp.status}): ${resp_str}" }
+    }
+    resp_str
+}

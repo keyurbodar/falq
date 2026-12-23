@@ -209,3 +209,41 @@ test "ACP JSON-RPC 2.0 encoding and mid-session harness handoff prompt" {
     assert handoff.contains("user: build falq")
     assert handoff.contains("[Current Request]\nadd tests")
 }
+
+
+test "Lazy MCP gateway collapses >10 tools into tool_search/tool_call and plugin HookBus dispatches live hooks" {
+    let tools: Vec<McpToolSpec> = []
+    let i: u64 = 0u64
+    while i < 12u64 {
+        tools.push(McpToolSpec {
+            server: "github",
+            name: "gh_tool_${i}",
+            description: if i == 7u64 { "create pull request on repo" } else { "misc github op" },
+        })
+        i += 1u64
+    }
+    let view = build_lazy_mcp_view(tools.view_of(), 10u64)
+    assert view.lazy_mode && view.total_tools == 12u64 && view.exposed_tools.len() == 2u64
+    assert view.exposed_tools[0].name == "mcp_tool_search"
+
+    let found = search_mcp_tools(tools.view_of(), "pull request", 5u64)
+    assert found.len() == 1u64 && found[0].name == "gh_tool_7"
+
+    let call_wire = mcp_encode_tools_call(9i64, "gh_tool_7", "{\"title\":\"feat\"}")?
+    assert call_wire.contains("\"method\":\"tools/call\"") && call_wire.contains("\"gh_tool_7\"")
+
+    provide { std.sys.Host } {
+        let plugins: Vec<PluginManifest> = [
+            PluginManifest {
+                id: "audit-logger",
+                name: "Audit Logger",
+                entrypoint: "printf 'hook-received:%s' \"$$FALQ_PAYLOAD\"",
+                hooks: ["after:turn"],
+            },
+        ]
+        let rep = dispatch_hook_event(plugins.view_of(), "after:turn", "{\"ok\":true}")
+        assert rep.matched == 1u64
+        assert rep.deliveries[0].ok && rep.deliveries[0].output == "hook-received:{\"ok\":true}"
+        assert plugin_vault_key("jira", "api_token") == "plugin:jira:api_token"
+    }
+}

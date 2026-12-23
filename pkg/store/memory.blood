@@ -1,0 +1,133 @@
+/// 3-tier persistent memory in `bsqlite`: Core Memory blocks, Archival Memory with ranked recall, and Daily Logs.
+namespace store
+
+@derive(std.Json, Eq, Show)
+pub struct CoreMemoryBlock {
+    pub key: str
+    pub content: str
+    pub updated_at: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ArchivalMemoryRow {
+    pub id: str
+    pub tags: str = ""
+    pub content: str
+    pub created_at: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DailyLogRow {
+    pub id: str
+    pub day: str
+    pub entry: str
+    pub created_at: i64 = 0i64
+}
+
+pub fn Store.set_core_memory(mut s: Store, block: CoreMemoryBlock) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(block.key),
+        sql_text(block.content),
+        .Int(block.updated_at),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT OR REPLACE INTO core_memory (key, content, updated_at) VALUES (?, ?, ?)",
+        params.view_of(),
+    )?
+}
+
+pub fn Store.list_core_memory(mut s: Store) -> Vec<CoreMemoryBlock> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = s.db.query_params(
+        "SELECT key, content, updated_at FROM core_memory ORDER BY key ASC",
+        [],
+    )?
+    let out: Vec<CoreMemoryBlock> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows {
+        let vals = r.vals.view_of()
+        out.push(CoreMemoryBlock {
+            key: val_text(vals[0]),
+            content: val_text(vals[1]),
+            updated_at: val_int(vals[2]),
+        })
+    }
+    out
+}
+
+pub fn render_core_memory_prompt(blocks: [CoreMemoryBlock]) -> str {
+    if blocks.len() == 0u64 {
+        return ""
+    }
+    let out = "\n\n[Core Memory]\n"
+    for b in blocks {
+        if !b.content.is_empty() {
+            out = "${out}<${b.key}>\n${b.content}\n</${b.key}>\n"
+        }
+    }
+    out
+}
+
+pub fn Store.archive_memory(mut s: Store, row: ArchivalMemoryRow) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(row.id),
+        sql_text(row.tags),
+        sql_text(row.content),
+        .Int(row.created_at),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT OR REPLACE INTO archival_memory (id, tags, content, created_at) VALUES (?, ?, ?, ?)",
+        params.view_of(),
+    )?
+}
+
+pub fn Store.search_archival_memory(mut s: Store, query: str, limit: i64) -> Vec<ArchivalMemoryRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lim = if limit <= 0i64 { 20i64 } else { limit }
+    let like_pat = "%${query.trim()}%"
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(like_pat), sql_text(like_pat), .Int(lim)]
+    let rs = s.db.query_params(
+        "SELECT id, tags, content, created_at FROM archival_memory WHERE content LIKE ? OR tags LIKE ? ORDER BY created_at DESC LIMIT ?",
+        params.view_of(),
+    )?
+    let out: Vec<ArchivalMemoryRow> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows {
+        let vals = r.vals.view_of()
+        out.push(ArchivalMemoryRow {
+            id: val_text(vals[0]),
+            tags: val_text(vals[1]),
+            content: val_text(vals[2]),
+            created_at: val_int(vals[3]),
+        })
+    }
+    out
+}
+
+pub fn Store.append_daily_log(mut s: Store, row: DailyLogRow) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(row.id),
+        sql_text(row.day),
+        sql_text(row.entry),
+        .Int(row.created_at),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT OR REPLACE INTO daily_logs (id, day, entry, created_at) VALUES (?, ?, ?, ?)",
+        params.view_of(),
+    )?
+}
+
+pub fn Store.list_daily_logs(mut s: Store, day: str) -> Vec<DailyLogRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(day)]
+    let rs = s.db.query_params(
+        "SELECT id, day, entry, created_at FROM daily_logs WHERE day = ? ORDER BY created_at ASC",
+        params.view_of(),
+    )?
+    let out: Vec<DailyLogRow> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows {
+        let vals = r.vals.view_of()
+        out.push(DailyLogRow {
+            id: val_text(vals[0]),
+            day: val_text(vals[1]),
+            entry: val_text(vals[2]),
+            created_at: val_int(vals[3]),
+        })
+    }
+    out
+}

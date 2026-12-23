@@ -145,6 +145,49 @@ pub struct OkReply {
     pub error: str = ""
 }
 
+@derive(std.Json, Eq, Show)
+pub struct CoreMemoryReply {
+    pub blocks: Vec<store.CoreMemoryBlock>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MemorySearchRequest {
+    pub query: str
+    pub limit: i64 = 20i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ArchivalMemoryReply {
+    pub items: Vec<store.ArchivalMemoryRow>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DailyLogsReply {
+    pub logs: Vec<store.DailyLogRow>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct McpSearchRequest {
+    pub query: str
+    pub limit: u64 = 10u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct McpSearchReply {
+    pub tools: Vec<agent.McpToolSpec>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PluginsReply {
+    pub plugins: Vec<agent.PluginManifest>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HookDispatchRequest {
+    pub event: str
+    pub payload_json: str = "{}"
+}
+
 @derive(http.Api)
 pub service FalqApi {
     @http.get(path: "/api/v1/health")
@@ -224,6 +267,51 @@ pub service FalqApi {
 
     @http.get(path: "/api/v1/usage")
     fn usage() -> store.UsageSummary
+
+    @http.get(path: "/api/v1/memory/core")
+    fn list_core_memory() -> CoreMemoryReply
+
+    @http.post(path: "/api/v1/memory/core")
+    fn set_core_memory(body: store.CoreMemoryBlock) -> OkReply
+
+    @http.post(path: "/api/v1/memory/archive")
+    fn archive_memory(body: store.ArchivalMemoryRow) -> OkReply
+
+    @http.post(path: "/api/v1/memory/search")
+    fn search_memory(body: MemorySearchRequest) -> ArchivalMemoryReply
+
+    @http.post(path: "/api/v1/memory/daily")
+    fn append_daily_log(body: store.DailyLogRow) -> OkReply
+
+    @http.get(path: "/api/v1/memory/daily/{day}")
+    fn list_daily_logs(day: str) -> DailyLogsReply
+
+    @http.get(path: "/api/v1/mcp/tools")
+    fn mcp_gateway_view() -> agent.McpGatewayView
+
+    @http.post(path: "/api/v1/mcp/tools")
+    fn register_mcp_tool(body: store.McpToolRow) -> OkReply
+
+    @http.post(path: "/api/v1/mcp/search")
+    fn search_mcp_tools(body: McpSearchRequest) -> McpSearchReply
+
+    @http.get(path: "/api/v1/plugins")
+    fn list_plugins() -> PluginsReply
+
+    @http.post(path: "/api/v1/plugins")
+    fn register_plugin(body: agent.PluginManifest) -> OkReply
+
+    @http.delete(path: "/api/v1/plugins/{id}")
+    fn delete_plugin(id: str) -> OkReply
+
+    @http.post(path: "/api/v1/plugins/{id}/vault/set")
+    fn plugin_vault_set(id: str, body: VaultSetRequest) -> OkReply
+
+    @http.post(path: "/api/v1/plugins/{id}/vault/get")
+    fn plugin_vault_get(id: str, body: VaultGetRequest) -> VaultGetReply
+
+    @http.post(path: "/api/v1/hooks/dispatch")
+    fn dispatch_hook(body: HookDispatchRequest) -> agent.HookDispatchReport
 }
 
 priv fn default_vault_key_bytes() -> Vec<u8> {
@@ -415,10 +503,22 @@ pub layer FalqApiLive(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>): Fal
             hist_msgs.push(agent.Message { role: ev.author.clone(), content: ev.text.clone() })
         }
 
+        let core_blocks = std.sync.Shared.with_mutex<store.Store, Vec<store.CoreMemoryBlock>>(db_ref, |mut s: store.Store| -> Vec<store.CoreMemoryBlock> {
+            try {
+                s.list_core_memory()?
+            } catch {
+                err => {
+                    let _ = err
+                    []
+                }
+            }
+        })
+        let core_suffix = store.render_core_memory_prompt(core_blocks.view_of())
+
         let req = agent.TurnRequest {
             thread_id: id.clone(),
             model: body.model.clone(),
-            system_prompt: "You are Falq, an autonomous AI agent running natively on Blood.",
+            system_prompt: "You are Falq, an autonomous AI agent running natively on Blood.${core_suffix}",
             prompt: body.prompt.clone(),
             interaction_mode: body.interaction_mode.clone(),
             max_steps: 12u64,
@@ -745,5 +845,273 @@ pub layer FalqApiLive(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>): Fal
                 }
             }
         })
+    }
+
+    fn list_core_memory() -> CoreMemoryReply {
+        let out = std.sync.Shared.with_mutex<store.Store, Vec<store.CoreMemoryBlock>>(db_ref, |mut s: store.Store| -> Vec<store.CoreMemoryBlock> {
+            try {
+                s.list_core_memory()?
+            } catch {
+                err => {
+                    let _ = err
+                    []
+                }
+            }
+        })
+        CoreMemoryReply { blocks: out }
+    }
+
+    fn set_core_memory(body: store.CoreMemoryBlock) -> OkReply {
+        let now_ms = std.sys.Clock.wall().ns / 1000000i64
+        let blk = store.CoreMemoryBlock {
+            key: body.key.clone(),
+            content: body.content.clone(),
+            updated_at: if body.updated_at == 0i64 { now_ms } else { body.updated_at },
+        }
+        let err_msg = std.sync.Shared.with_mutex<store.Store, str>(db_ref, |mut s: store.Store| -> str {
+            try {
+                s.set_core_memory(blk)?
+                ""
+            } catch {
+                err => std.text.show(err)
+            }
+        })
+        OkReply { ok: err_msg.is_empty(), error: err_msg }
+    }
+
+    fn archive_memory(body: store.ArchivalMemoryRow) -> OkReply {
+        let now_ms = std.sys.Clock.wall().ns / 1000000i64
+        let row = store.ArchivalMemoryRow {
+            id: body.id.clone(),
+            tags: body.tags.clone(),
+            content: body.content.clone(),
+            created_at: if body.created_at == 0i64 { now_ms } else { body.created_at },
+        }
+        let err_msg = std.sync.Shared.with_mutex<store.Store, str>(db_ref, |mut s: store.Store| -> str {
+            try {
+                s.archive_memory(row)?
+                ""
+            } catch {
+                err => std.text.show(err)
+            }
+        })
+        OkReply { ok: err_msg.is_empty(), error: err_msg }
+    }
+
+    fn search_memory(body: MemorySearchRequest) -> ArchivalMemoryReply {
+        let out = std.sync.Shared.with_mutex<store.Store, Vec<store.ArchivalMemoryRow>>(db_ref, |mut s: store.Store| -> Vec<store.ArchivalMemoryRow> {
+            try {
+                s.search_archival_memory(body.query.clone(), body.limit)?
+            } catch {
+                err => {
+                    let _ = err
+                    []
+                }
+            }
+        })
+        ArchivalMemoryReply { items: out }
+    }
+
+    fn append_daily_log(body: store.DailyLogRow) -> OkReply {
+        let now_ms = std.sys.Clock.wall().ns / 1000000i64
+        let row = store.DailyLogRow {
+            id: body.id.clone(),
+            day: body.day.clone(),
+            entry: body.entry.clone(),
+            created_at: if body.created_at == 0i64 { now_ms } else { body.created_at },
+        }
+        let err_msg = std.sync.Shared.with_mutex<store.Store, str>(db_ref, |mut s: store.Store| -> str {
+            try {
+                s.append_daily_log(row)?
+                ""
+            } catch {
+                err => std.text.show(err)
+            }
+        })
+        OkReply { ok: err_msg.is_empty(), error: err_msg }
+    }
+
+    fn list_daily_logs(day: str) -> DailyLogsReply {
+        let out = std.sync.Shared.with_mutex<store.Store, Vec<store.DailyLogRow>>(db_ref, |mut s: store.Store| -> Vec<store.DailyLogRow> {
+            try {
+                s.list_daily_logs(day.clone())?
+            } catch {
+                err => {
+                    let _ = err
+                    []
+                }
+            }
+        })
+        DailyLogsReply { logs: out }
+    }
+
+    fn mcp_gateway_view() -> agent.McpGatewayView {
+        let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.McpToolRow>>(db_ref, |mut s: store.Store| -> Vec<store.McpToolRow> {
+            try {
+                s.list_mcp_tools()?
+            } catch {
+                err => {
+                    let _ = err
+                    []
+                }
+            }
+        })
+        let specs: Vec<agent.McpToolSpec> = Vec.with_capacity(rows.len())
+        for r in rows {
+            specs.push(agent.McpToolSpec {
+                server: r.server.clone(),
+                name: r.name.clone(),
+                description: r.description.clone(),
+                input_schema_json: r.input_schema_json.clone(),
+            })
+        }
+        agent.build_lazy_mcp_view(specs.view_of(), 10u64)
+    }
+
+    fn register_mcp_tool(body: store.McpToolRow) -> OkReply {
+        let err_msg = std.sync.Shared.with_mutex<store.Store, str>(db_ref, |mut s: store.Store| -> str {
+            try {
+                s.upsert_mcp_tool(body.clone())?
+                ""
+            } catch {
+                err => std.text.show(err)
+            }
+        })
+        OkReply { ok: err_msg.is_empty(), error: err_msg }
+    }
+
+    fn search_mcp_tools(body: McpSearchRequest) -> McpSearchReply {
+        let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.McpToolRow>>(db_ref, |mut s: store.Store| -> Vec<store.McpToolRow> {
+            try {
+                s.list_mcp_tools()?
+            } catch {
+                err => {
+                    let _ = err
+                    []
+                }
+            }
+        })
+        let specs: Vec<agent.McpToolSpec> = Vec.with_capacity(rows.len())
+        for r in rows {
+            specs.push(agent.McpToolSpec {
+                server: r.server.clone(),
+                name: r.name.clone(),
+                description: r.description.clone(),
+                input_schema_json: r.input_schema_json.clone(),
+            })
+        }
+        McpSearchReply { tools: agent.search_mcp_tools(specs.view_of(), body.query, body.limit) }
+    }
+
+    fn list_plugins() -> PluginsReply {
+        let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.PluginRow>>(db_ref, |mut s: store.Store| -> Vec<store.PluginRow> {
+            try {
+                s.list_plugins()?
+            } catch {
+                err => {
+                    let _ = err
+                    []
+                }
+            }
+        })
+        let out: Vec<agent.PluginManifest> = []
+        for r in rows {
+            let decoded: Option<agent.PluginManifest> = try {
+                .Some(std.json.decode<agent.PluginManifest>(r.manifest_json)?)
+            } catch {
+                std.json.Bad { .. } => .None
+            }
+            if decoded is .Some(m) {
+                out.push(m)
+            }
+        }
+        PluginsReply { plugins: out }
+    }
+
+    fn register_plugin(body: agent.PluginManifest) -> OkReply {
+        let now_ms = std.sys.Clock.wall().ns / 1000000i64
+        let raw = std.json.encode(body.clone())
+        let row = store.PluginRow { id: body.id.clone(), manifest_json: raw, updated_at: now_ms }
+        let err_msg = std.sync.Shared.with_mutex<store.Store, str>(db_ref, |mut s: store.Store| -> str {
+            try {
+                s.upsert_plugin(row)?
+                ""
+            } catch {
+                err => std.text.show(err)
+            }
+        })
+        OkReply { ok: err_msg.is_empty(), error: err_msg }
+    }
+
+    fn delete_plugin(id: str) -> OkReply {
+        let err_msg = std.sync.Shared.with_mutex<store.Store, str>(db_ref, |mut s: store.Store| -> str {
+            try {
+                s.delete_plugin(id)?
+                ""
+            } catch {
+                err => std.text.show(err)
+            }
+        })
+        OkReply { ok: err_msg.is_empty(), error: err_msg }
+    }
+
+    fn plugin_vault_set(id: str, body: VaultSetRequest) -> OkReply {
+        let now_ms = std.sys.Clock.wall().ns / 1000000i64
+        let key_b = default_vault_key_bytes()
+        let nonce_b = default_vault_nonce_bytes()
+        let scoped = agent.plugin_vault_key(id, body.key)
+        let err_msg = std.sync.Shared.with_mutex<store.Store, str>(db_ref, |mut s: store.Store| -> str {
+            try {
+                s.vault_set(key_b.view_of(), nonce_b.view_of(), scoped.clone(), body.value.clone(), now_ms)?
+                ""
+            } catch {
+                store.VaultError { message } => message
+                err => std.text.show(err)
+            }
+        })
+        OkReply { ok: err_msg.is_empty(), error: err_msg }
+    }
+
+    fn plugin_vault_get(id: str, body: VaultGetRequest) -> VaultGetReply {
+        let key_b = default_vault_key_bytes()
+        let scoped = agent.plugin_vault_key(id, body.key)
+        std.sync.Shared.with_mutex<store.Store, VaultGetReply>(db_ref, |mut s: store.Store| -> VaultGetReply {
+            try {
+                let res = s.vault_get(key_b.view_of(), scoped.clone())?
+                if res is .Some(v) {
+                    VaultGetReply { found: true, value: v }
+                } else {
+                    VaultGetReply { found: false }
+                }
+            } catch {
+                store.VaultError { message } => VaultGetReply { found: false, error: message }
+                err => VaultGetReply { found: false, error: std.text.show(err) }
+            }
+        })
+    }
+
+    fn dispatch_hook(body: HookDispatchRequest) -> agent.HookDispatchReport {
+        let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.PluginRow>>(db_ref, |mut s: store.Store| -> Vec<store.PluginRow> {
+            try {
+                s.list_plugins()?
+            } catch {
+                err => {
+                    let _ = err
+                    []
+                }
+            }
+        })
+        let plugins: Vec<agent.PluginManifest> = []
+        for r in rows {
+            let decoded: Option<agent.PluginManifest> = try {
+                .Some(std.json.decode<agent.PluginManifest>(r.manifest_json)?)
+            } catch {
+                std.json.Bad { .. } => .None
+            }
+            if decoded is .Some(m) {
+                plugins.push(m)
+            }
+        }
+        agent.dispatch_hook_event(plugins.view_of(), body.event, body.payload_json)
     }
 }

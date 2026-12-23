@@ -147,3 +147,90 @@ test "FalqApi serves threads, durable /send idempotency, machines+JWT, routines,
         }
     }
 }
+
+
+test "FalqApi serves 3-tier memory, lazy MCP gateway, plugins, plugin-scoped vault, and live HookBus dispatch" {
+    provide { std.sys.Host } {
+        let db = store.Store.open_memory()?
+        let shared = std.sync.Shared.new_mutex<store.Store>(move db)
+        defer {
+            std.sync.Shared.release_mutex_with<store.Store>(move shared, |move s: store.Store| {
+                s.close()
+            })
+        }
+        provide { MockTurnLlm, MockTurnTools, FalqApiLive(shared), FalqApi.App, http.Call.Loopback } {
+            let _ = http.Call.execute(http.ClientRequest.post("http://local/api/v1/memory/core").with_json(store.CoreMemoryBlock {
+                key: "persona",
+                content: "Always prefer Blood-native packages.",
+            }))?
+            let cm = std.json.decode<CoreMemoryReply>(
+                std.text.from_utf8_slice(http.Call.execute(http.ClientRequest.get("http://local/api/v1/memory/core"))?.body.view_of()) ?? "",
+            )?
+            assert cm.blocks.len() == 1u64 && cm.blocks[0].key == "persona"
+
+            let _ = http.Call.execute(http.ClientRequest.post("http://local/api/v1/memory/archive").with_json(store.ArchivalMemoryRow {
+                id: "mem-1",
+                tags: "architecture,blood",
+                content: "Falq uses bsqlite with linear handle safety.",
+            }))?
+            let sr = std.json.decode<ArchivalMemoryReply>(
+                std.text.from_utf8_slice(
+                    http.Call.execute(http.ClientRequest.post("http://local/api/v1/memory/search").with_json(MemorySearchRequest {
+                        query: "bsqlite",
+                    }))?.body.view_of(),
+                ) ?? "",
+            )?
+            assert sr.items.len() == 1u64 && sr.items[0].id == "mem-1"
+
+            let _ = http.Call.execute(http.ClientRequest.post("http://local/api/v1/memory/daily").with_json(store.DailyLogRow {
+                id: "dl-1",
+                day: "2026-12-23",
+                entry: "Shipped Wave P2.",
+            }))?
+            let dl = std.json.decode<DailyLogsReply>(
+                std.text.from_utf8_slice(http.Call.execute(http.ClientRequest.get("http://local/api/v1/memory/daily/2026-12-23"))?.body.view_of()) ?? "",
+            )?
+            assert dl.logs.len() == 1u64
+
+            let _ = http.Call.execute(http.ClientRequest.post("http://local/api/v1/mcp/tools").with_json(store.McpToolRow {
+                id: "gh:pr",
+                server: "github",
+                name: "create_pr",
+                description: "Open a GitHub pull request",
+            }))?
+            let mv = std.json.decode<agent.McpGatewayView>(
+                std.text.from_utf8_slice(http.Call.execute(http.ClientRequest.get("http://local/api/v1/mcp/tools"))?.body.view_of()) ?? "",
+            )?
+            assert !mv.lazy_mode && mv.total_tools == 1u64
+
+            let _ = http.Call.execute(http.ClientRequest.post("http://local/api/v1/plugins").with_json(agent.PluginManifest {
+                id: "notify",
+                name: "Notifier",
+                entrypoint: "echo notified-ok",
+                hooks: ["after:turn"],
+            }))?
+            let _ = http.Call.execute(http.ClientRequest.post("http://local/api/v1/plugins/notify/vault/set").with_json(VaultSetRequest {
+                key: "webhook_secret",
+                value: "whsec_12345",
+            }))?
+            let pv = std.json.decode<VaultGetReply>(
+                std.text.from_utf8_slice(
+                    http.Call.execute(http.ClientRequest.post("http://local/api/v1/plugins/notify/vault/get").with_json(VaultGetRequest {
+                        key: "webhook_secret",
+                    }))?.body.view_of(),
+                ) ?? "",
+            )?
+            assert pv.found && pv.value == "whsec_12345"
+
+            let hd = std.json.decode<agent.HookDispatchReport>(
+                std.text.from_utf8_slice(
+                    http.Call.execute(http.ClientRequest.post("http://local/api/v1/hooks/dispatch").with_json(HookDispatchRequest {
+                        event: "after:turn",
+                        payload_json: "{\"turn\":\"t1\"}",
+                    }))?.body.view_of(),
+                ) ?? "",
+            )?
+            assert hd.matched == 1u64 && hd.deliveries[0].ok && hd.deliveries[0].output == "notified-ok"
+        }
+    }
+}

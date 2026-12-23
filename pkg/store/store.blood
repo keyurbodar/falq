@@ -286,6 +286,76 @@ pub fn Store.usage_summary(mut s: Store, thread_id: str) -> UsageSummary needs {
     }
 }
 
+@derive(std.Json, Eq, Show)
+pub struct ForkThreadInput {
+    pub source_id: str
+    pub new_id: str
+    pub title: str = ""
+    pub machine_id: str = ""
+    pub cwd: str = ""
+    pub now_ms: i64 = 0i64
+}
+
+pub fn Store.fork_thread(mut s: Store, req: ForkThreadInput) -> Option<ThreadRow> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let src_opt = s.get_thread(req.source_id)?
+    if src_opt is .Some(src) {
+        let forked = ThreadRow {
+            id: req.new_id.clone(),
+            title: if req.title.is_empty() { "${src.title} (fork)" } else { req.title.clone() },
+            cwd: if req.cwd.is_empty() { src.cwd.clone() } else { req.cwd.clone() },
+            model: src.model.clone(),
+            harness: src.harness.clone(),
+            machine_id: if req.machine_id.is_empty() { src.machine_id.clone() } else { req.machine_id.clone() },
+            interaction_mode: src.interaction_mode.clone(),
+            runtime_mode: src.runtime_mode.clone(),
+            status: "idle",
+            brief: src.brief.clone(),
+            provider_session_ids_json: "{}",
+            created_at: req.now_ms,
+            updated_at: req.now_ms,
+        }
+        s.upsert_thread(forked)?
+        let events = s.list_events(req.source_id, 1000i64)?
+        let idx: u64 = 0u64
+        for ev in events {
+            idx += 1u64
+            s.append_event(EventRow {
+                id: "${req.new_id}:ev:${idx}",
+                thread_id: req.new_id.clone(),
+                author: ev.author.clone(),
+                text: ev.text.clone(),
+                created_at: ev.created_at,
+            })?
+        }
+        return .Some(forked)
+    }
+    .None
+}
+
+pub fn Store.total_usage_summary(mut s: Store) -> UsageSummary needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = s.db.query_params(
+        "SELECT COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(cost_micro_usd), 0) FROM usage_events",
+        [],
+    )?
+    if rs.rows.len() == 0u64 {
+        return UsageSummary { input_tokens: 0i64, output_tokens: 0i64, cache_read_tokens: 0i64, cost_usd: "0.000000" }
+    }
+    let vals = rs.rows[0].vals.view_of()
+    let micro: i64 = val_int(vals[3])
+    let cost_str = try {
+        let dec = decimal.Decimal.from_i64_scale(micro, 6u8)?
+        std.text.show(dec)
+    } catch {
+        decimal.InvalidScale { .. } => "0.000000"
+    }
+    UsageSummary {
+        input_tokens: val_int(vals[0]),
+        output_tokens: val_int(vals[1]),
+        cache_read_tokens: val_int(vals[2]),
+        cost_usd: cost_str,
+    }
+}
+
 priv fn decode_thread_row(vals: [bsqlite.OwnedVal]) -> ThreadRow {
     ThreadRow {
         id: val_text(vals[0]),

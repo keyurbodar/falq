@@ -25,7 +25,7 @@ priv struct DiffArgs {
     pub label_b: str = "b"
 }
 
-pub fn execute_native_tool(call: ToolCall) -> str needs { std.sys.Fs } fails { ToolError } {
+pub fn execute_fs_tool(call: ToolCall) -> str needs { std.sys.Fs } fails { ToolError } {
     if call.name == "read_file" {
         let args = try {
             std.json.decode<ReadFileArgs>(call.args_json)?
@@ -52,20 +52,6 @@ pub fn execute_native_tool(call: ToolCall) -> str needs { std.sys.Fs } fails { T
         }
         return "ok"
     }
-    if call.name == "git_summary" {
-        let args = try {
-            std.json.decode<GitSummaryArgs>(call.args_json)?
-        } catch {
-            std.json.Bad { .. } => GitSummaryArgs {}
-        }
-        let sum = try {
-            store.git_summary(args.dir)?
-        } catch {
-            std.sys.IoError { .. } => fail ToolError { tool: "git_summary", message: "io error reading git repo" }
-            err => fail ToolError { tool: "git_summary", message: std.text.show(err) }
-        }
-        return std.json.encode(sum)
-    }
     if call.name == "unified_diff" {
         let args = try {
             std.json.decode<DiffArgs>(call.args_json)?
@@ -80,4 +66,22 @@ pub fn execute_native_tool(call: ToolCall) -> str needs { std.sys.Fs } fails { T
         })
     }
     fail ToolError { tool: call.name.clone(), message: "unknown tool" }
+}
+
+pub fn execute_native_tool(call: ToolCall) -> str needs { std.sys.Fs } fails { ToolError } {
+    if call.name == "git_summary" {
+        let args = try {
+            std.json.decode<GitSummaryArgs>(call.args_json)?
+        } catch {
+            std.json.Bad { .. } => GitSummaryArgs {}
+        }
+        let sum = try {
+            store.git_summary(args.dir)?
+        } catch {
+            std.sys.IoError { .. } => fail ToolError { tool: "git_summary", message: "io error reading git repo" }
+            err => fail ToolError { tool: "git_summary", message: std.text.show(err) }
+        }
+        return std.json.encode(sum)
+    }
+    execute_fs_tool(call)?
 }

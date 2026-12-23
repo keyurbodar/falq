@@ -1,5 +1,18 @@
-/// OpenAI-compatible HTTP client for OpenCode Go, OpenRouter, OpenAI, and Ollama over Blood's `pkg/http`.
+/// OpenAI-compatible HTTP client & compile-time `Llm`/`ToolRunner`/`EventSink` layers over Blood's `pkg/http`.
 namespace agent
+
+@derive(std.Json)
+priv struct WireToolFn {
+    pub name: str = ""
+    pub arguments: str = "{}"
+}
+
+@derive(std.Json)
+priv struct WireToolCall {
+    pub id: str = ""
+    pub type: str = "function"
+    pub function: WireToolFn = WireToolFn {}
+}
 
 @derive(std.Json)
 priv struct ChatMsgReq {
@@ -16,7 +29,9 @@ priv struct ChatReqBody {
 
 @derive(std.Json)
 priv struct ChatChoiceMsg {
-    pub content: str = ""
+    pub content: Option<str> = .None
+    pub reasoning_content: Option<str> = .None
+    pub tool_calls: Option<Vec<WireToolCall>> = .None
 }
 
 @derive(std.Json)
@@ -25,9 +40,15 @@ priv struct ChatChoice {
 }
 
 @derive(Copy, std.Json)
+priv struct PromptTokensDetailsWire {
+    pub cached_tokens: i64 = 0i64
+}
+
+@derive(Copy, std.Json)
 priv struct ChatUsageWire {
     pub prompt_tokens: i64 = 0i64
     pub completion_tokens: i64 = 0i64
+    pub prompt_tokens_details: PromptTokensDetailsWire = PromptTokensDetailsWire {}
 }
 
 @derive(std.Json)
@@ -41,6 +62,8 @@ pub struct LlmEndpoint {
     pub base_url: str
     pub api_key: str
     pub model: str
+    pub session_header: str = ""
+    pub session_id: str = ""
 }
 
 pub fn chat_completions_once(
@@ -53,7 +76,10 @@ pub fn chat_completions_once(
         req_msgs.push(ChatMsgReq { role: "system", content: system_prompt.clone() })
     }
     for m in messages {
-        req_msgs.push(ChatMsgReq { role: m.role.clone(), content: m.content.clone() })
+        req_msgs.push(ChatMsgReq {
+            role: m.role.clone(),
+            content: m.content.clone(),
+        })
     }
     let url = if endpoint.base_url.ends_with("/") {
         "${endpoint.base_url}chat/completions"
@@ -66,7 +92,7 @@ pub fn chat_completions_once(
         stream: false,
     }
     let req_base = http.ClientRequest.post(url).with_json(body)
-    let req = if !endpoint.api_key.is_empty() {
+    let req_auth = if !endpoint.api_key.is_empty() {
         try {
             req_base.with_bearer(endpoint.api_key)?
         } catch {
@@ -74,6 +100,15 @@ pub fn chat_completions_once(
         }
     } else {
         move req_base
+    }
+    let req = if !endpoint.session_header.is_empty() && !endpoint.session_id.is_empty() {
+        try {
+            req_auth.with_header(endpoint.session_header, endpoint.session_id)?
+        } catch {
+            err => fail LlmError { status: 0u64, message: std.text.show(err) }
+        }
+    } else {
+        move req_auth
     }
     let resp = try {
         http.Call.execute(req)?
@@ -87,22 +122,82 @@ pub fn chat_completions_once(
     let parsed = try {
         std.json.decode<ChatRespBody>(body_str)?
     } catch {
-        std.json.Bad { .. } => fail LlmError { status: resp.status.to_u64(), message: "malformed json response" }
+        std.json.Bad { .. } => fail LlmError { status: resp.status.to_u64(), message: "malformed json response: ${body_str}" }
     }
-    let text = if parsed.choices.len() > 0u64 {
-        parsed.choices[0].message.content.clone()
-    } else {
-        ""
+    let text = ""
+    let thinking = ""
+    let calls: Vec<ToolCall> = []
+    if parsed.choices.len() > 0u64 {
+        let msg = parsed.choices[0].message.clone()
+        text = msg.content ?? ""
+        thinking = msg.reasoning_content ?? ""
+        if msg.tool_calls is .Some(w_list) {
+            for w in w_list {
+                calls.push(ToolCall {
+                    id: w.id.clone(),
+                    name: w.function.name.clone(),
+                    args_json: w.function.arguments.clone(),
+                })
+            }
+        }
     }
     LlmReply {
         text: text,
-        thinking: "",
-        tool_calls: [],
+        thinking: thinking,
+        tool_calls: calls,
         usage: TokenUsage {
             input_tokens: parsed.usage.prompt_tokens,
             output_tokens: parsed.usage.completion_tokens,
-            cache_read_tokens: 0i64,
+            cache_read_tokens: parsed.usage.prompt_tokens_details.cached_tokens,
             cost_micro_usd: 0i64,
         },
+    }
+}
+
+pub layer OpenAiLlm(endpoint: LlmEndpoint): Llm needs { http.Call } {
+    fn complete(model: str, system_prompt: str, messages: [Message]) -> LlmReply fails { LlmError } {
+        let use_model = if model.is_empty() { endpoint.model.clone() } else { model }
+        let ep = LlmEndpoint {
+            base_url: endpoint.base_url.clone(),
+            api_key: endpoint.api_key.clone(),
+            model: use_model,
+            session_header: endpoint.session_header.clone(),
+            session_id: endpoint.session_id.clone(),
+        }
+        chat_completions_once(ep, system_prompt, messages)?
+    }
+}
+
+priv fn emit_out(s: str) needs { std.sys.Stdio } {
+    try {
+        let _ = std.sys.Stdio.write_out(s)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("stdout write error")
+        }
+    }
+}
+
+pub layer StdoutEventSink: EventSink needs { std.sys.Stdio } {
+    fn emit(ev: Event) {
+        match ev {
+            .TextDelta { text } => emit_out(text)
+            .ThinkingDelta { .. } => {}
+            .ToolStarted { call_id: _, name, args_json: _ } => emit_out("\n[tool:${name}] ")
+            .ToolFinished { call_id: _, name: _, output: _, blocked } => {
+                if blocked {
+                    emit_out("(blocked)\n")
+                } else {
+                    emit_out("ok\n")
+                }
+            }
+            .TurnFinished { text: _, steps: _, usage: _ } => emit_out("\n")
+        }
+    }
+}
+
+pub layer SilentEventSink: EventSink {
+    fn emit(ev: Event) {
+        let _ = ev
     }
 }

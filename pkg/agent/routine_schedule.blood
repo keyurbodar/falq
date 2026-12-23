@@ -1,0 +1,14 @@
+/// Composable routine & retry schedules backed by Blood's native `pkg/schedule` algebra.
+namespace agent
+
+pub fn build_backoff_schedule(base_ms: u64, max_ms: u64, max_retries: u64) -> schedule.Schedule fails { schedule.Error } {
+    let base_ns = base_ms * 1000000u64
+    let max_ns = max_ms * 1000000u64
+    let exp = schedule.exponential(base_ns)
+    let capped = exp.capped(max_ns)?
+    capped.with_recurs(max_retries)?
+}
+
+pub fn build_interval_schedule(interval_ms: u64) -> schedule.Schedule {
+    schedule.fixed(interval_ms * 1000000u64)
+}

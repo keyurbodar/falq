@@ -3,9 +3,12 @@ Package {
     caps: [.Clock, .Fs, .Net, .Process, .Env, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "durable" }
-        Dep { name: "store", caps: [.Clock, .Fs, .Env, .Stdio] }
+        Dep { name: "store", caps: [.Clock, .Fs, .Env, .Stdio], allow_ffi: true }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "jsonrpc", source: .Blood }
         Dep { name: "decimal", source: .Blood }
+        Dep { name: "ansi", source: .Blood }
+        Dep { name: "vt", source: .Blood, caps: [.Env] }
+        Dep { name: "schedule", source: .Blood, caps: [.Clock] }
     ]
 }

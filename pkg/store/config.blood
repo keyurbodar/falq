@@ -155,3 +155,73 @@ pub fn Config.load_file(path: str) -> Config needs { std.sys.Fs } fails { std.sy
     let src = std.sys.Fs.read_text(path)?
     Config.parse_toml(src)?
 }
+
+@derive(Eq, Show)
+pub struct ResolvedEndpoint {
+    pub provider: str
+    pub base_url: str
+    pub api_key: str
+    pub model: str
+    pub session_header: str = ""
+}
+
+pub fn known_provider_session_header(provider: str) -> str {
+    if provider == "opencode-go" || provider == "opencode" || provider == "opencode-zen" {
+        return "x-opencode-session"
+    }
+    ""
+}
+
+pub fn known_provider_base_url(provider: str) -> str {
+    if provider == "opencode-go" || provider == "opencode" {
+        return "https://opencode.ai/inference/go/openai/v1"
+    }
+    if provider == "opencode-zen" {
+        return "https://opencode.ai/zen/v1"
+    }
+    if provider == "openrouter" {
+        return "https://openrouter.ai/api/v1"
+    }
+    if provider == "openai" {
+        return "https://api.openai.com/v1"
+    }
+    if provider == "ollama" {
+        return "http://127.0.0.1:11434/v1"
+    }
+    ""
+}
+
+pub fn Config.resolve_endpoint(c: Config, model_spec: str) -> Option<ResolvedEndpoint> {
+    let spec = if model_spec.is_empty() { c.agent.default_model.clone() } else { model_spec }
+    let provider: str = ""
+    let model: str = spec.clone()
+    let parts = spec.split("/")
+    if parts.len() >= 2u64 {
+        provider = parts[0].clone()
+        model = parts[1].clone()
+        let i: u64 = 2u64
+        while i < parts.len() {
+            model = "${model}/${parts[i]}"
+            i += 1u64
+        }
+    }
+    if provider.is_empty() {
+        return .None
+    }
+    let prov = c.providers.get(provider) ?? ProviderConfig {}
+    let base_url = if !prov.base_url.is_empty() {
+        prov.base_url.clone()
+    } else {
+        known_provider_base_url(provider)
+    }
+    if base_url.is_empty() {
+        return .None
+    }
+    .Some(ResolvedEndpoint {
+        provider: provider.clone(),
+        base_url: base_url,
+        api_key: prov.api_key,
+        model: model,
+        session_header: known_provider_session_header(provider),
+    })
+}

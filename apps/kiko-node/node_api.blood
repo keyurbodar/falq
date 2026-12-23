@@ -1,0 +1,101 @@
+/// Lean remote VPS worker daemon (`kiko-node`) exposing `@derive(http.Api)` file & diff endpoints.
+namespace kiko_node
+
+@derive(std.Json, Eq, Show)
+pub struct NodeHealth {
+    pub status: str
+    pub role: str
+    pub capabilities: Vec<str>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ReadReq {
+    pub path: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ReadReply {
+    pub ok: bool
+    pub content: str = ""
+    pub error: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WriteReq {
+    pub path: str
+    pub content: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WriteReply {
+    pub ok: bool
+    pub error: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct NodeDiffReq {
+    pub a: str
+    pub b: str
+    pub label_a: str = "a"
+    pub label_b: str = "b"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct NodeDiffReply {
+    pub patch: str
+}
+
+@derive(http.Api)
+pub service NodeApi {
+    @http.get(path: "/node/v1/health")
+    fn health() -> NodeHealth
+
+    @http.post(path: "/node/v1/fs/read")
+    fn fs_read(body: ReadReq) -> ReadReply
+
+    @http.post(path: "/node/v1/fs/write")
+    fn fs_write(body: WriteReq) -> WriteReply
+
+    @http.post(path: "/node/v1/diff")
+    fn diff(body: NodeDiffReq) -> NodeDiffReply
+}
+
+pub layer NodeApiLive: NodeApi needs { std.sys.Fs } {
+    fn health() -> NodeHealth {
+        NodeHealth {
+            status: "ok",
+            role: "kiko-node",
+            capabilities: ["fs.read", "fs.write", "diff"],
+        }
+    }
+
+    fn fs_read(body: ReadReq) -> ReadReply {
+        try {
+            let txt = std.sys.Fs.read_text(body.path)?
+            ReadReply { ok: true, content: txt }
+        } catch {
+            std.sys.IoError { .. } => ReadReply { ok: false, error: "io error reading file" }
+            std.Malformed { .. } => ReadReply { ok: false, error: "file is not valid utf-8" }
+        }
+    }
+
+    fn fs_write(body: WriteReq) -> WriteReply {
+        try {
+            std.sys.write_text(body.path, body.content)?
+            WriteReply { ok: true }
+        } catch {
+            std.sys.IoError { .. } => WriteReply { ok: false, error: "io error writing file" }
+        }
+    }
+
+    fn diff(body: NodeDiffReq) -> NodeDiffReply {
+        NodeDiffReply {
+            patch: store.unified_diff(store.DiffInput {
+                a: body.a.clone(),
+                b: body.b.clone(),
+                label_a: body.label_a.clone(),
+                label_b: body.label_b.clone(),
+            }),
+        }
+    }
+}

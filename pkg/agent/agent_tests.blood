@@ -124,3 +124,23 @@ test "claude stream-json parser, lossless provider session map, history compacti
     let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Hi \"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"Blood!\"}}]}\n\ndata: [DONE]\n\n"
     assert extract_openai_sse_text(sse) == "Hi Blood!"
 }
+
+
+test "ansi strip, headless VT100 screen/HTML render, and composable backoff schedule" {
+    let colored = "\x1b[32mPASS\x1b[0m \x1b[1mall tests\x1b[0m"
+    let plain = strip_ansi(colored)
+    assert plain == "PASS all tests"
+
+    let screen = render_vt_screen("hello\r\n\x1b[31mworld\x1b[0m", 4u64, 40u64)
+    assert screen.contains("hello")
+    assert screen.contains("world")
+    assert !screen.contains("\x1b[31m")
+
+    let html = render_vt_html("\x1b[32mok\x1b[0m", 2u64, 20u64)
+    assert html.contains("ok")
+
+    let sched = build_backoff_schedule(100u64, 5000u64, 4u64)?
+    assert sched.node_count() >= 1u64
+    let interval = build_interval_schedule(60000u64)
+    assert interval.node_count() >= 1u64
+}

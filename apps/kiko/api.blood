@@ -1,4 +1,4 @@
-/// `@derive(http.Api)` service generating both the Blood server router and typed loopback/HTTP client.
+/// `@derive(http.Api)` persistent service backed by `pkg/store` (`bsqlite` + W-TinyLFU + `pkg/decimal`).
 namespace kiko
 
 @derive(std.Json, Eq, Show)
@@ -38,6 +38,43 @@ pub struct CommandsReply {
     pub commands: Vec<agent.CommandInfo>
 }
 
+@derive(std.Json, Eq, Show)
+pub struct ThreadsReply {
+    pub threads: Vec<store.ThreadRow>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ThreadDetailReply {
+    pub found: bool
+    pub thread: Option<store.ThreadRow> = .None
+    pub events: Vec<store.EventRow> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ForkRequest {
+    pub new_id: str
+    pub title: str = ""
+    pub machine_id: str = ""
+    pub cwd: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ForkReply {
+    pub ok: bool
+    pub thread: Option<store.ThreadRow> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ProjectsReply {
+    pub projects: Vec<store.ProjectRow>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OkReply {
+    pub ok: bool
+    pub error: str = ""
+}
+
 @derive(http.Api)
 pub service KikoApi {
     @http.get(path: "/api/v1/health")
@@ -51,9 +88,33 @@ pub service KikoApi {
 
     @http.post(path: "/api/v1/diff")
     fn diff(body: DiffRequest) -> DiffReply
+
+    @http.get(path: "/api/v1/threads")
+    fn list_threads() -> ThreadsReply
+
+    @http.post(path: "/api/v1/threads")
+    fn upsert_thread(body: store.ThreadRow) -> OkReply
+
+    @http.get(path: "/api/v1/threads/{id}")
+    fn get_thread(id: str) -> ThreadDetailReply
+
+    @http.delete(path: "/api/v1/threads/{id}")
+    fn delete_thread(id: str) -> OkReply
+
+    @http.post(path: "/api/v1/threads/{id}/fork")
+    fn fork_thread(id: str, body: ForkRequest) -> ForkReply
+
+    @http.get(path: "/api/v1/projects")
+    fn list_projects() -> ProjectsReply
+
+    @http.post(path: "/api/v1/projects")
+    fn upsert_project(body: store.ProjectRow) -> OkReply
+
+    @http.get(path: "/api/v1/usage")
+    fn usage() -> store.UsageSummary
 }
 
-pub layer KikoApiLive: KikoApi {
+pub layer KikoApiLive(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>): KikoApi needs { std.sys.Fs, std.sys.Clock } {
     fn health() -> HealthReply {
         HealthReply {
             status: "ok",
@@ -66,6 +127,8 @@ pub layer KikoApiLive: KikoApi {
         HarnessesReply {
             harnesses: [
                 HarnessItem { id: "adk", driver: "adk-blood", installed: true },
+                HarnessItem { id: "acp", driver: "acp-jsonrpc", installed: true },
+                HarnessItem { id: "claude", driver: "claude-stream-json", installed: true },
             ],
         }
     }
@@ -85,5 +148,132 @@ pub layer KikoApiLive: KikoApi {
                 label_b: body.label_b.clone(),
             }),
         }
+    }
+
+    fn list_threads() -> ThreadsReply {
+        let out = std.sync.Shared.with_mutex<store.Store, Vec<store.ThreadRow>>(db_ref, |mut s: store.Store| -> Vec<store.ThreadRow> {
+            try {
+                s.list_threads(200i64)?
+            } catch {
+                err => {
+                    let _ = err
+                    []
+                }
+            }
+        })
+        ThreadsReply { threads: out }
+    }
+
+    fn upsert_thread(body: store.ThreadRow) -> OkReply {
+        let err_msg = std.sync.Shared.with_mutex<store.Store, str>(db_ref, |mut s: store.Store| -> str {
+            try {
+                s.upsert_thread(body.clone())?
+                ""
+            } catch {
+                err => std.text.show(err)
+            }
+        })
+        OkReply { ok: err_msg.is_empty(), error: err_msg }
+    }
+
+    fn get_thread(id: str) -> ThreadDetailReply {
+        std.sync.Shared.with_mutex<store.Store, ThreadDetailReply>(db_ref, |mut s: store.Store| -> ThreadDetailReply {
+            try {
+                let row = s.get_thread(id.clone())?
+                if row is .Some(t) {
+                    let evs = s.list_events(id, 500i64)?
+                    ThreadDetailReply { found: true, thread: .Some(t), events: evs }
+                } else {
+                    ThreadDetailReply { found: false }
+                }
+            } catch {
+                err => {
+                    let _ = err
+                    ThreadDetailReply { found: false }
+                }
+            }
+        })
+    }
+
+    fn delete_thread(id: str) -> OkReply {
+        let err_msg = std.sync.Shared.with_mutex<store.Store, str>(db_ref, |mut s: store.Store| -> str {
+            try {
+                s.delete_thread(id)?
+                ""
+            } catch {
+                err => std.text.show(err)
+            }
+        })
+        OkReply { ok: err_msg.is_empty(), error: err_msg }
+    }
+
+    fn fork_thread(id: str, body: ForkRequest) -> ForkReply {
+        let now_ms = std.sys.Clock.wall().ns / 1000000i64
+        std.sync.Shared.with_mutex<store.Store, ForkReply>(db_ref, |mut s: store.Store| -> ForkReply {
+            try {
+                let res = s.fork_thread(store.ForkThreadInput {
+                    source_id: id.clone(),
+                    new_id: body.new_id.clone(),
+                    title: body.title.clone(),
+                    machine_id: body.machine_id.clone(),
+                    cwd: body.cwd.clone(),
+                    now_ms: now_ms,
+                })?
+                if res is .Some(t) {
+                    ForkReply { ok: true, thread: .Some(t) }
+                } else {
+                    ForkReply { ok: false }
+                }
+            } catch {
+                err => {
+                    let _ = err
+                    ForkReply { ok: false }
+                }
+            }
+        })
+    }
+
+    fn list_projects() -> ProjectsReply {
+        let out = std.sync.Shared.with_mutex<store.Store, Vec<store.ProjectRow>>(db_ref, |mut s: store.Store| -> Vec<store.ProjectRow> {
+            try {
+                s.list_projects()?
+            } catch {
+                err => {
+                    let _ = err
+                    []
+                }
+            }
+        })
+        ProjectsReply { projects: out }
+    }
+
+    fn upsert_project(body: store.ProjectRow) -> OkReply {
+        let err_msg = std.sync.Shared.with_mutex<store.Store, str>(db_ref, |mut s: store.Store| -> str {
+            try {
+                s.upsert_project(body.clone())?
+                ""
+            } catch {
+                err => std.text.show(err)
+            }
+        })
+        OkReply { ok: err_msg.is_empty(), error: err_msg }
+    }
+
+    fn usage() -> store.UsageSummary {
+        std.sync.Shared.with_mutex<store.Store, store.UsageSummary>(db_ref, |mut s: store.Store| -> store.UsageSummary {
+            try {
+                s.total_usage_summary()?
+            } catch {
+                err => {
+                    let _ = err
+                    store.UsageSummary {
+                        input_tokens: 0i64,
+                        output_tokens: 0i64,
+                        cache_read_tokens: 0i64,
+                        cost_usd: "0.000000",
+                    }
+                }
+            }
+        })
     }
 }

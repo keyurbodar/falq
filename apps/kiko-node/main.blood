@@ -1,0 +1,30 @@
+namespace kiko_node
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let port: u16 = if args.len() > 0u64 {
+            let parsed = std.num.parse_u64(args[0]) ?? 4244u64
+            parsed.to_u16()
+        } else {
+            4244u16
+        }
+        let ok = try {
+            let _ = std.sys.Stdio.write_out("kiko-node listening on 127.0.0.1:${port}\n")?
+            provide { NodeApiLive, NodeApi.App } {
+                http.serve(port)?
+            }
+            true
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("kiko-node io error")
+                false
+            }
+            err => {
+                std.sys.Stdio.eprintln("kiko-node error: ${std.text.show(err)}")
+                false
+            }
+        }
+        if ok { 0u8 } else { 1u8 }
+    }
+}

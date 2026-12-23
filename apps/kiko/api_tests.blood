@@ -1,20 +1,113 @@
 namespace kiko
 
-test "KikoApi serves health, harnesses, and native Blood diff over zero-socket loopback" {
-    provide { KikoApiLive, KikoApi.App, http.Call.Loopback } {
-        let client = KikoApi.Client { base: "http://local" }
-        let h = client.health()?
-        assert h.status == "ok" && h.engine == "kiko-blood"
+test "KikoApi serves health, commands, diff, persistent threads, cross-VPS fork, projects, and decimal usage over Loopback" {
+    provide { std.sys.Host } {
+        let db = store.Store.open_memory()?
+        let shared = std.sync.Shared.new_mutex<store.Store>(move db)
+        defer {
+            std.sync.Shared.release_mutex_with<store.Store>(move shared, |move s: store.Store| {
+                s.close()
+            })
+        }
+        provide { KikoApiLive(shared), KikoApi.App, http.Call.Loopback } {
+            let h_resp = http.Call.execute(http.ClientRequest.get("http://local/api/v1/health"))?
+            assert h_resp.status == 200u16
+            let h_str = std.text.from_utf8_slice(h_resp.body.view_of()) ?? ""
+            let health = std.json.decode<HealthReply>(h_str)?
+            assert health.status == "ok"
+            assert health.engine == "kiko-blood"
 
-        let hs = client.harnesses()?
-        assert hs.harnesses.len() == 1u64 && hs.harnesses[0].id == "adk"
+            let c_resp = http.Call.execute(http.ClientRequest.get("http://local/api/v1/commands"))?
+            assert c_resp.status == 200u16
+            let c_str = std.text.from_utf8_slice(c_resp.body.view_of()) ?? ""
+            let cmds = std.json.decode<CommandsReply>(c_str)?
+            assert cmds.commands.len() >= 5u64
 
-        let d = client.diff(DiffRequest {
-            a: "line1\nline2\n",
-            b: "line1\nline2-edited\n",
-            label_a: "old",
-            label_b: "new",
-        })?
-        assert d.patch.contains("-line2") && d.patch.contains("+line2-edited")
+            let d_req = http.ClientRequest.post("http://local/api/v1/diff").with_json(DiffRequest {
+                a: "alpha\nbeta\n",
+                b: "alpha\ngamma\n",
+                label_a: "a.txt",
+                label_b: "b.txt",
+            })
+            let d_resp = http.Call.execute(d_req)?
+            assert d_resp.status == 200u16
+            let d_str = std.text.from_utf8_slice(d_resp.body.view_of()) ?? ""
+            let diff = std.json.decode<DiffReply>(d_str)?
+            assert diff.patch.contains("-beta")
+            assert diff.patch.contains("+gamma")
+
+            let create_req = http.ClientRequest.post("http://local/api/v1/threads").with_json(store.ThreadRow {
+                id: "thr-api-1",
+                title: "Build Kiko",
+                cwd: "/repo",
+                model: "opencode-go/muse-ember-1.1",
+                harness: "adk",
+                machine_id: "local",
+                interaction_mode: "default",
+                runtime_mode: "full-access",
+                status: "idle",
+                brief: "initial brief",
+                provider_session_ids_json: "{}",
+                created_at: 100i64,
+                updated_at: 100i64,
+            })
+            let create_resp = http.Call.execute(create_req)?
+            assert create_resp.status == 200u16
+            let create_ok = std.json.decode<OkReply>(std.text.from_utf8_slice(create_resp.body.view_of()) ?? "")?
+            assert create_ok.ok
+
+            let get_resp = http.Call.execute(http.ClientRequest.get("http://local/api/v1/threads/thr-api-1"))?
+            assert get_resp.status == 200u16
+            let detail = std.json.decode<ThreadDetailReply>(std.text.from_utf8_slice(get_resp.body.view_of()) ?? "")?
+            assert detail.found
+
+            let fork_req = http.ClientRequest.post("http://local/api/v1/threads/thr-api-1/fork").with_json(ForkRequest {
+                new_id: "thr-api-fork",
+                title: "GPU Run",
+                machine_id: "gpu-vps-1",
+                cwd: "/workspace/gpu",
+            })
+            let fork_resp = http.Call.execute(fork_req)?
+            assert fork_resp.status == 200u16
+            let forked = std.json.decode<ForkReply>(std.text.from_utf8_slice(fork_resp.body.view_of()) ?? "")?
+            assert forked.ok
+            if forked.thread is .Some(ft) {
+                assert ft.machine_id == "gpu-vps-1"
+                assert ft.cwd == "/workspace/gpu"
+            } else {
+                assert false
+            }
+
+            let list_resp = http.Call.execute(http.ClientRequest.get("http://local/api/v1/threads"))?
+            let listed = std.json.decode<ThreadsReply>(std.text.from_utf8_slice(list_resp.body.view_of()) ?? "")?
+            assert listed.threads.len() == 2u64
+
+            let del_resp = http.Call.execute(http.ClientRequest.delete("http://local/api/v1/threads/thr-api-fork"))?
+            assert del_resp.status == 200u16
+            let list_after = std.json.decode<ThreadsReply>(
+                std.text.from_utf8_slice(http.Call.execute(http.ClientRequest.get("http://local/api/v1/threads"))?.body.view_of()) ?? "",
+            )?
+            assert list_after.threads.len() == 1u64
+
+            let proj_resp = http.Call.execute(http.ClientRequest.post("http://local/api/v1/projects").with_json(store.ProjectRow {
+                id: "proj-1",
+                name: "kiko-blood",
+                cwd: "/repo",
+                machine_id: "local",
+                setup_script: "",
+                created_at: 10i64,
+                updated_at: 10i64,
+            }))?
+            assert proj_resp.status == 200u16
+            let projs = std.json.decode<ProjectsReply>(
+                std.text.from_utf8_slice(http.Call.execute(http.ClientRequest.get("http://local/api/v1/projects"))?.body.view_of()) ?? "",
+            )?
+            assert projs.projects.len() == 1u64
+
+            let usage_resp = http.Call.execute(http.ClientRequest.get("http://local/api/v1/usage"))?
+            assert usage_resp.status == 200u16
+            let u = std.json.decode<store.UsageSummary>(std.text.from_utf8_slice(usage_resp.body.view_of()) ?? "")?
+            assert u.cost_usd == "0.000000"
+        }
     }
 }

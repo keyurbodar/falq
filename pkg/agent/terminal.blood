@@ -1,0 +1,22 @@
+/// Terminal ANSI stripping (`pkg/ansi`) and headless VT100 screen emulation (`pkg/vt`) for agents.
+namespace agent
+
+pub fn strip_ansi(raw: str) -> str {
+    let dst = std.bytes.Bytes.with_capacity(raw.len())
+    let pending: ansi.Pending = .None
+    let raw_bytes = std.bytes.of_str(raw)
+    ansi.strip_into(raw_bytes.view_of(), mut pending, ansi.Strip.All, mut dst)
+    std.text.from_utf8_slice(dst.view_of()) ?? ""
+}
+
+pub fn render_vt_screen(raw: str, rows: u64, cols: u64) -> str {
+    let t = vt.Terminal.new(rows, cols)
+    t.feed_str(raw)
+    vt.format_terminal_plain(t, 0u64)
+}
+
+pub fn render_vt_html(raw: str, rows: u64, cols: u64) -> str {
+    let t = vt.Terminal.new(rows, cols)
+    t.feed_str(raw)
+    t.format_html(0u64)
+}

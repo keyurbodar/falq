@@ -1,0 +1,61 @@
+/// Pure, formally verified routine state machine (hash-change quiet gate + circuit breaker).
+namespace durable
+
+@derive(Copy, Eq, Hash, Show)
+pub struct RoutineState {
+    pub enabled: bool
+    pub max_failures: u64
+    pub consecutive_failures: u64
+    pub breaker_open: bool
+    pub last_hash: u64
+    pub total_runs: u64
+    pub skipped_quiet: u64
+}
+
+pub fn RoutineState.new(max_failures: u64) -> RoutineState {
+    let cap = if max_failures == 0u64 { 3u64 } else { max_failures }
+    RoutineState {
+        enabled: true,
+        max_failures: cap,
+        consecutive_failures: 0u64,
+        breaker_open: false,
+        last_hash: 0u64,
+        total_runs: 0u64,
+        skipped_quiet: 0u64,
+    }
+}
+
+pub fn RoutineState.can_fire(r: RoutineState) -> bool {
+    r.enabled && !r.breaker_open
+}
+
+pub fn RoutineState.evaluate_watch(mut r: RoutineState, next_hash: u64) -> bool {
+    if !r.can_fire() {
+        return false
+    }
+    if r.last_hash != 0u64 && r.last_hash == next_hash {
+        r.skipped_quiet += 1u64
+        return false
+    }
+    r.last_hash = next_hash
+    true
+}
+
+pub fn RoutineState.record_success(mut r: RoutineState) {
+    r.total_runs += 1u64
+    r.consecutive_failures = 0u64
+    r.breaker_open = false
+}
+
+pub fn RoutineState.record_failure(mut r: RoutineState) {
+    r.total_runs += 1u64
+    r.consecutive_failures += 1u64
+    if r.consecutive_failures >= r.max_failures {
+        r.breaker_open = true
+    }
+}
+
+pub fn RoutineState.reset_breaker(mut r: RoutineState) {
+    r.consecutive_failures = 0u64
+    r.breaker_open = false
+}

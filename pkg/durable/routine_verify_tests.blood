@@ -1,0 +1,86 @@
+namespace durable
+
+@derive(Copy, Eq, Hash, Show)
+priv enum RoutineStep {
+    WatchSame
+    WatchChanged
+    Succeed
+    Fail
+    Reset
+}
+
+@derive(Copy)
+priv struct RoutineModel {}
+
+impl verify.Named<RoutineStep> for RoutineModel {
+    fn action_name(_m: RoutineModel, a: RoutineStep) -> str {
+        match a {
+            .WatchSame => "watch_same"
+            .WatchChanged => "watch_changed"
+            .Succeed => "succeed"
+            .Fail => "fail"
+            .Reset => "reset"
+        }
+    }
+}
+
+impl verify.Model<RoutineState, RoutineStep> for RoutineModel {
+    fn init(_m: RoutineModel, mut out: Vec<RoutineState>) {
+        out.push(RoutineState.new(3u64))
+    }
+
+    fn actions(_m: RoutineModel, s: RoutineState, mut out: Vec<RoutineStep>) {
+        if s.total_runs < 4u64 && s.skipped_quiet < 3u64 {
+            out.push(.WatchSame)
+            out.push(.WatchChanged)
+            out.push(.Succeed)
+            out.push(.Fail)
+            out.push(.Reset)
+        }
+    }
+
+    fn step(_m: RoutineModel, s: RoutineState, a: RoutineStep) -> Option<RoutineState> {
+        let st = s
+        match a {
+            .WatchSame => {
+                let _ = st.evaluate_watch(42u64)
+            }
+            .WatchChanged => {
+                let _ = st.evaluate_watch(s.total_runs + 100u64)
+            }
+            .Succeed => {
+                if st.can_fire() {
+                    st.record_success()
+                }
+            }
+            .Fail => {
+                if st.can_fire() {
+                    st.record_failure()
+                }
+            }
+            .Reset => {
+                st.reset_breaker()
+            }
+        }
+        .Some(st)
+    }
+
+    fn check(_m: RoutineModel, s: RoutineState, mut bad: Vec<verify.FailureId>) {
+        let breaker_exact: bool = s.breaker_open == (s.consecutive_failures >= s.max_failures)
+        if !breaker_exact {
+            bad.push(verify.FailureId.invariant("breaker", .Custom("breaker_state_mismatch")))
+        }
+        if s.consecutive_failures > s.max_failures {
+            bad.push(verify.FailureId.invariant("failures", .Custom("failures_exceed_cap")))
+        }
+        if s.breaker_open && s.can_fire() {
+            bad.push(verify.FailureId.invariant("gate", .Custom("fired_while_breaker_open")))
+        }
+    }
+}
+
+test "pkg/verify exhaustively proves routine circuit-breaker and quiet-gate invariants" {
+    let sp = verify.spec<RoutineModel, RoutineState, RoutineStep>(RoutineModel {})
+    let res = sp.explore(verify.ExploreOptions { deadlock: false, max_states: .Some(10000u64) })
+    assert res.is_exhausted() && res.states_len() >= 20u64
+}

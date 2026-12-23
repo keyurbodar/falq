@@ -1,5 +1,11 @@
 namespace kiko
 
+priv layer LocalTools: agent.ToolRunner needs { std.sys.Fs } {
+    fn execute(call: agent.ToolCall) -> str fails { agent.ToolError } {
+        agent.execute_fs_tool(call)?
+    }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
@@ -10,23 +16,203 @@ pub fn main() -> u8 {
             } else {
                 4243u16
             }
-            let served = try {
-                let _ = std.sys.Stdio.write_out("kiko-blood serving on 127.0.0.1:${port}\n")?
-                provide { KikoApiLive, KikoApi.App } {
-                    http.serve(port)?
-                }
-                true
+            let db_path = std.sys.Env.var("KIKO_DB") ?? ".kiko-blood.db"
+            try {
+                let _ = std.sys.Stdio.write_out("kiko-blood serving on 127.0.0.1:${port} (db=${db_path})\n")?
             } catch {
                 std.sys.IoError { .. } => {
-                    std.sys.Stdio.eprintln("http serve io error")
-                    false
+                    std.sys.Stdio.eprintln("stdio write error")
+                    return 1u8
                 }
-                err => {
-                    std.sys.Stdio.eprintln(std.text.show(err))
+            }
+            let db_res = try {
+                let db = store.Store.open(db_path)?
+                let shared = std.sync.Shared.new_mutex<store.Store>(move db)
+                defer {
+                    std.sync.Shared.release_mutex_with<store.Store>(move shared, |move s: store.Store| {
+                        s.close()
+                    })
+                }
+                try {
+                    provide { KikoApiLive(shared), KikoApi.App } {
+                        http.serve(port)?
+                    }
+                    true
+                } catch {
+                    std.sys.IoError { .. } => {
+                        std.sys.Stdio.eprintln("http serve io error")
+                        false
+                    }
+                    rc => {
+                        std.sys.Stdio.eprintln(std.text.show(rc))
+                        false
+                    }
+                }
+            } catch {
+                e => {
+                    let _ = e
+                    std.sys.Stdio.eprintln("kiko store open error")
                     false
                 }
             }
-            if served { return 0u8 } else { return 1u8 }
+            if db_res { return 0u8 } else { return 1u8 }
+        }
+
+        if args.len() > 0u64 && args[0] == "ask" {
+            let prompt = if args.len() > 1u64 { args[1].clone() } else { "Say hi in 5 words." }
+            let home = std.sys.Env.var("HOME") ?? ""
+            let cfg_path = std.sys.Env.var("KIKO_CONFIG") ?? "${home}/.config/kiko-preview/config.toml"
+            let ok_ask = provide { http.Client.Host, http.Call.FromClient } {
+                try {
+                    let cfg = store.Config.load_file(cfg_path)?
+                    let ep_opt = cfg.resolve_endpoint("")
+                    if ep_opt is .Some(ep) {
+                        let llm_ep = agent.LlmEndpoint {
+                            base_url: ep.base_url.clone(),
+                            api_key: ep.api_key.clone(),
+                            model: ep.model.clone(),
+                            session_header: ep.session_header.clone(),
+                            session_id: "kiko-blood-cli-session",
+                        }
+                        let req = agent.TurnRequest {
+                            thread_id: "cli-ask",
+                            model: ep.model.clone(),
+                            system_prompt: "You are Kiko, a concise AI assistant running natively on Blood.",
+                            prompt: prompt,
+                            interaction_mode: "default",
+                            max_steps: 4u64,
+                        }
+                        let empty_hist: Vec<agent.Message> = []
+                        let out = provide { agent.OpenAiLlm(llm_ep), LocalTools, agent.StdoutEventSink } {
+                            agent.run_turn(req, empty_hist.view_of())?
+                        }
+                        let _ = std.sys.Stdio.write_out("usage: in=${out.usage.input_tokens} out=${out.usage.output_tokens} cache=${out.usage.cache_read_tokens} steps=${out.steps}\n")?
+                        true
+                    } else {
+                        std.sys.Stdio.eprintln("no provider endpoint resolved from ${cfg_path}")
+                        false
+                    }
+                } catch {
+                    std.sys.IoError { .. } => {
+                        std.sys.Stdio.eprintln("io error loading config or writing output")
+                        false
+                    }
+                    std.Malformed { .. } => {
+                        std.sys.Stdio.eprintln("config file is not valid utf-8")
+                        false
+                    }
+                    agent.LlmError { status, message } => {
+                        std.sys.Stdio.eprintln("llm error (${status}): ${message}")
+                        false
+                    }
+                    err => {
+                        std.sys.Stdio.eprintln(std.text.show(err))
+                        false
+                    }
+                }
+            }
+            if ok_ask { return 0u8 } else { return 1u8 }
+        }
+
+        if args.len() > 0u64 && args[0] == "bench" {
+            let repo_dir = if args.len() > 1u64 { args[1].clone() } else { "." }
+            let ok_bench = try {
+                let db = store.Store.open_memory()?
+                defer { db.close() }
+                db.upsert_thread(store.ThreadRow {
+                    id: "bench-thr",
+                    title: "Bench",
+                    cwd: repo_dir.clone(),
+                    model: "opencode-go/muse-ember-1.1",
+                    harness: "adk",
+                    machine_id: "local",
+                    interaction_mode: "default",
+                    runtime_mode: "full-access",
+                    status: "idle",
+                    brief: "",
+                    provider_session_ids_json: "{}",
+                    created_at: 1i64,
+                    updated_at: 1i64,
+                })?
+                let _ = db.get_thread("bench-thr")?
+
+                let n_fast: u64 = 10000u64
+                let t0 = std.sys.Clock.wall().ns
+                let i: u64 = 0u64
+                while i < n_fast {
+                    let _ = db.get_thread("bench-thr")?
+                    i += 1u64
+                }
+                let cache_ns = (std.sys.Clock.wall().ns - t0) / n_fast.to_i64()
+
+                let t1 = std.sys.Clock.wall().ns
+                let j: u64 = 0u64
+                while j < n_fast {
+                    let _ = agent.classify_harness_error("429", "rate limit exceeded")
+                    j += 1u64
+                }
+                let err_ns = (std.sys.Clock.wall().ns - t1) / n_fast.to_i64()
+
+                let ansi_sample = "\x1b[32mPASS\x1b[0m \x1b[1mpkg/agent\x1b[0m \x1b[90m(12ms)\x1b[0m\n"
+                let t2 = std.sys.Clock.wall().ns
+                let k: u64 = 0u64
+                while k < n_fast {
+                    let _ = agent.strip_ansi(ansi_sample)
+                    k += 1u64
+                }
+                let ansi_ns = (std.sys.Clock.wall().ns - t2) / n_fast.to_i64()
+
+                let n_med: u64 = 1000u64
+                let t3 = std.sys.Clock.wall().ns
+                let m: u64 = 0u64
+                while m < n_med {
+                    let _ = store.unified_diff(store.DiffInput {
+                        a: "line1\nline2\nline3\nline4\n",
+                        b: "line1\nline2-mod\nline3\nline4\nline5\n",
+                        label_a: "a.blood",
+                        label_b: "b.blood",
+                    })
+                    m += 1u64
+                }
+                let diff_ns = (std.sys.Clock.wall().ns - t3) / n_med.to_i64()
+
+                let t4 = std.sys.Clock.wall().ns
+                let v: u64 = 0u64
+                while v < n_med {
+                    let _ = agent.render_vt_screen("hello\r\n\x1b[31mworld\x1b[0m", 24u64, 80u64)
+                    v += 1u64
+                }
+                let vt_ns = (std.sys.Clock.wall().ns - t4) / n_med.to_i64()
+
+                let n_git: u64 = 100u64
+                let t5 = std.sys.Clock.wall().ns
+                let g: u64 = 0u64
+                while g < n_git {
+                    let _ = store.git_summary(repo_dir)?
+                    g += 1u64
+                }
+                let git_ns = (std.sys.Clock.wall().ns - t5) / n_git.to_i64()
+
+                let _ = std.sys.Stdio.write_out("BENCH_IN_PROCESS (ns/op):\n")?
+                let _ = std.sys.Stdio.write_out("  store.get_thread (W-TinyLFU hit): ${cache_ns} ns/op\n")?
+                let _ = std.sys.Stdio.write_out("  agent.classify_harness_error:     ${err_ns} ns/op\n")?
+                let _ = std.sys.Stdio.write_out("  agent.strip_ansi (pkg/ansi):      ${ansi_ns} ns/op\n")?
+                let _ = std.sys.Stdio.write_out("  store.unified_diff (pkg/diff):    ${diff_ns} ns/op\n")?
+                let _ = std.sys.Stdio.write_out("  agent.render_vt_screen (24x80):   ${vt_ns} ns/op\n")?
+                let _ = std.sys.Stdio.write_out("  store.git_summary (pkg/git):      ${git_ns} ns/op\n")?
+                true
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("bench io error")
+                    false
+                }
+                err => {
+                    let _ = err
+                    std.sys.Stdio.eprintln("bench error")
+                    false
+                }
+            }
+            if ok_bench { return 0u8 } else { return 1u8 }
         }
 
         if args.len() > 0u64 && args[0] == "status" {

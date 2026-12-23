@@ -1,5 +1,9 @@
 # falq
 
+![Language: Blood 100%](https://img.shields.io/badge/language-Blood%20100%25-8B0000?style=flat-square)
+![Unsafe: Zero](https://img.shields.io/badge/unsafe-0-2ea44f?style=flat-square)
+![Proofs: 6 pkg/verify](https://img.shields.io/badge/pkg%2Fverify-6%20proofs-blue?style=flat-square)
+
 A native, single-binary AI agent backend written in **Blood** (`v0.0.19`) — zero `unsafe`, zero external runtime daemons, and formally verified core state machines (`pkg/verify`).
 
 ## Architecture

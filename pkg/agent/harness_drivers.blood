@@ -1,0 +1,175 @@
+/// External harness drivers: ACP JSON-RPC 2.0 (`pkg/jsonrpc`), Claude `stream-json` subprocess runner, binary probing, and mid-session handoff.
+namespace agent
+
+@derive(std.Json, Eq, Show)
+pub struct HarnessProbeResult {
+    pub id: str
+    pub driver: str
+    pub binary: str
+    pub installed: bool
+    pub path: str
+}
+
+@derive(Eq, Show)
+pub struct ExternalTurnResult {
+    pub text: str
+    pub provider_session_id: str
+    pub usage: TokenUsage
+    pub exit_code: i64
+}
+
+pub fn probe_harness_binary(id: str, driver: str, binary: str) -> HarnessProbeResult needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "/bin/sh",
+        args: ["-c", "command -v ${binary}"],
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 2000000000u64,
+    }
+    let out_opt: Option<std.sys.Output> = try {
+        .Some(std.sys.Process.run_status(cmd)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if out_opt is .Some(out) {
+        let p = out.stdout.trim()
+        let ok = match out.status {
+            .Code { code } => code == 0u8 && !p.is_empty()
+            _ => false
+        }
+        return HarnessProbeResult {
+            id: id.clone(),
+            driver: driver.clone(),
+            binary: binary.clone(),
+            installed: ok,
+            path: if ok { p } else { "" },
+        }
+    }
+    HarnessProbeResult {
+        id: id.clone(),
+        driver: driver.clone(),
+        binary: binary.clone(),
+        installed: false,
+        path: "",
+    }
+}
+
+pub fn acp_encode_initialize(req_id: i64) -> str fails { jsonrpc.Error } {
+    let params = "{\"protocolVersion\":1,\"clientInfo\":{\"name\":\"falq\",\"version\":\"0.1.0\"}}"
+    jsonrpc.encode_request(jsonrpc.Request {
+        id: jsonrpc.Id.Int { value: req_id },
+        method: "initialize",
+        params: .Some(params),
+    })?
+}
+
+pub fn acp_encode_session_prompt(req_id: i64, session_id: str, prompt: str) -> str fails { jsonrpc.Error } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("sessionId", session_id)
+    w.key("prompt")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", prompt)
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    let params = w.finish()
+    jsonrpc.encode_request(jsonrpc.Request {
+        id: jsonrpc.Id.Int { value: req_id },
+        method: "session/prompt",
+        params: .Some(params),
+    })?
+}
+
+@derive(Eq, Show)
+pub struct ClaudeRunRequest {
+    pub prompt: str
+    pub session_id: str = ""
+    pub cwd: str = ""
+    pub model: str = ""
+    pub timeout_ms: u64 = 120000u64
+}
+
+pub fn run_claude_cli(req: ClaudeRunRequest) -> ExternalTurnResult needs { std.sys.Process } fails { LlmError } {
+    let args: Vec<str> = ["-p", req.prompt.clone(), "--output-format", "stream-json", "--verbose"]
+    if !req.session_id.is_empty() {
+        args.push("--resume")
+        args.push(req.session_id.clone())
+    }
+    if !req.model.is_empty() {
+        args.push("--model")
+        args.push(req.model.clone())
+    }
+    let budget_ms = if req.timeout_ms == 0u64 { 120000u64 } else { req.timeout_ms }
+    let cmd = std.sys.Command {
+        program: "claude",
+        args: args,
+        cwd: req.cwd.clone(),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: budget_ms * 1000000u64,
+    }
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => fail LlmError { status: 0u64, message: "failed to spawn claude cli" }
+    }
+    let final_text = ""
+    let sid = req.session_id.clone()
+    let in_tok: i64 = 0i64
+    let out_tok: i64 = 0i64
+    for line in out.stdout.lines() {
+        if parse_claude_stream_line(line) is .Some(ev) {
+            if !ev.session_id.is_empty() {
+                sid = ev.session_id.clone()
+            }
+            if !ev.text_delta.is_empty() {
+                final_text = "${final_text}${ev.text_delta}"
+            }
+            if !ev.final_result.is_empty() {
+                final_text = ev.final_result.clone()
+            }
+        }
+    }
+    let code: i64 = match out.status {
+        .Code { code } => code.to_i64()
+        .Signal { number } => 0i64 - number.to_i64()
+        .Unknown => -1i64
+    }
+    if code != 0i64 && final_text.is_empty() {
+        fail LlmError { status: 500u64, message: strip_ansi(out.stderr) }
+    }
+    ExternalTurnResult {
+        text: final_text,
+        provider_session_id: sid,
+        usage: TokenUsage {
+            input_tokens: in_tok,
+            output_tokens: out_tok,
+            cache_read_tokens: 0i64,
+            cost_micro_usd: 0i64,
+        },
+        exit_code: code,
+    }
+}
+
+pub fn build_handoff_prompt(brief: str, events: [store.EventRow], next_prompt: str) -> str {
+    let out = ""
+    if !brief.is_empty() {
+        out = "${out}[Thread Brief]\n${brief}\n\n"
+    }
+    if events.len() > 0u64 {
+        out = "${out}[Recent Conversation Context]\n"
+        let start: u64 = if events.len() > 8u64 { events.len() - 8u64 } else { 0u64 }
+        let i = start
+        while i < events.len() {
+            let e = events[i].clone()
+            out = "${out}${e.author}: ${e.text}\n"
+            i += 1u64
+        }
+        out = "${out}\n"
+    }
+    "${out}[Current Request]\n${next_prompt}"
+}

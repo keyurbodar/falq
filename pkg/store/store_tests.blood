@@ -106,3 +106,28 @@ test "bsqlite store uses W-TinyLFU TTL cache, projects, events, and exact decima
         assert summary.cost_usd == "0.004250"
     }
 }
+
+
+test "AES-256-GCM vault round-trip, HS256 JWT mint/verify, and GCRA rate limiter" {
+    provide { std.sys.Host } {
+        let s = Store.open_memory()?
+        defer { s.close() }
+        let key = std.bytes.of_str("0123456789abcdef0123456789abcdef")
+        let nonce = std.bytes.of_str("abcdef012345")
+        s.vault_set(key.view_of(), nonce.view_of(), "provider:opencode", "sk-secret-value", 1000i64)?
+        let got = s.vault_get(key.view_of(), "provider:opencode")?
+        assert got == .Some("sk-secret-value")
+        s.vault_del("provider:opencode")?
+        assert s.vault_get(key.view_of(), "provider:opencode")? == .None
+
+        let secret = "super-strong-hs256-signing-secret-32b!"
+        let tok = mint_falq_jwt(secret, "gpu-vps-1", "node", 1000i64, 600i64)?
+        let claims = verify_falq_jwt(tok, secret, 1200i64)?
+        assert claims.sub == "gpu-vps-1" && claims.scope == "node"
+
+        let lim = new_api_limiter(2u64, 2u64)
+        assert lim.allow(1_000_000_000u64)
+        assert lim.allow(1_000_000_000u64)
+        assert !lim.allow(1_000_000_000u64)
+    }
+}

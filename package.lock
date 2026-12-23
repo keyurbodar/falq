@@ -81,6 +81,44 @@ Lock {
       path: "pkg/jsonrpc"
     }
     LockedDep {
+      name: "jwt"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.19"
+      commit: "2d107f137191b2c89b36998034017627a48fbf34"
+      hash: "blake3:2aac226bf2eb842d221d66e2522f48eb25981e8cb441223d6c697fc6e73db528"
+      path: "pkg/jwt"
+    }
+    LockedDep {
+      name: "pty"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.19"
+      commit: "2d107f137191b2c89b36998034017627a48fbf34"
+      hash: "blake3:bd285ac199a953fe4733a748978423634666b2e01800c60b148c0acb51723b7a"
+      path: "pkg/pty"
+      caps: [.Env, .Fs, .Process]
+      allow_ffi: true
+    }
+    LockedDep {
+      name: "ratelimit"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.19"
+      commit: "2d107f137191b2c89b36998034017627a48fbf34"
+      hash: "blake3:710665ace3bca571a24e84fa2c22a3fb598c72a313b7cb9beb2feb7b59203032"
+      path: "pkg/ratelimit"
+    }
+    LockedDep {
+      name: "regex"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.19"
+      commit: "2d107f137191b2c89b36998034017627a48fbf34"
+      hash: "blake3:414ca27c1349d9c1661d3c61d97cf043714687144f7b5edb557e6b83f70ed44d"
+      path: "pkg/regex"
+    }
+    LockedDep {
       name: "schedule"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"

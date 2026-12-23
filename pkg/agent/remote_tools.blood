@@ -1,0 +1,58 @@
+/// Remote VPS tool routing layer: forwards `ToolRunner` calls to a remote `falq-node` over HTTP/QUIC with JWT auth.
+namespace agent
+
+@derive(std.Json)
+priv struct RemoteToolReq {
+    pub id: str
+    pub name: str
+    pub args_json: str
+}
+
+@derive(std.Json)
+priv struct RemoteToolResp {
+    pub ok: bool
+    pub output: str = ""
+    pub error: str = ""
+}
+
+pub layer RemoteNodeTools(endpoint: str, jwt_token: str): ToolRunner needs { http.Call } {
+    fn execute(call: ToolCall) -> str fails { ToolError } {
+        let url = if endpoint.ends_with("/") {
+            "${endpoint}node/v1/tool/exec"
+        } else {
+            "${endpoint}/node/v1/tool/exec"
+        }
+        let req_base = http.ClientRequest.post(url).with_json(RemoteToolReq {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            args_json: call.args_json.clone(),
+        })
+        let req = if !jwt_token.is_empty() {
+            try {
+                req_base.with_header("X-Falq-Token", jwt_token)?
+            } catch {
+                err => fail ToolError { tool: call.name.clone(), message: std.text.show(err) }
+            }
+        } else {
+            move req_base
+        }
+        let resp = try {
+            http.Call.execute(req)?
+        } catch {
+            err => fail ToolError { tool: call.name.clone(), message: std.text.show(err) }
+        }
+        let body_str = std.text.from_utf8_slice(resp.body.view_of()) ?? ""
+        if resp.status >= 400u16 {
+            fail ToolError { tool: call.name.clone(), message: "remote node error (${resp.status}): ${body_str}" }
+        }
+        let parsed = try {
+            std.json.decode<RemoteToolResp>(body_str)?
+        } catch {
+            std.json.Bad { .. } => fail ToolError { tool: call.name.clone(), message: "invalid json from remote node" }
+        }
+        if !parsed.ok {
+            fail ToolError { tool: call.name.clone(), message: parsed.error }
+        }
+        parsed.output
+    }
+}

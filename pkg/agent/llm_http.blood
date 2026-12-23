@@ -1,4 +1,4 @@
-/// OpenAI-compatible HTTP client & compile-time `Llm`/`ToolRunner`/`EventSink` layers over Blood's `pkg/http`.
+/// OpenAI-compatible HTTP client & compile-time `Llm`/`EventSink` layers over Blood's `pkg/http`.
 namespace agent
 
 @derive(std.Json)
@@ -12,19 +12,6 @@ priv struct WireToolCall {
     pub id: str = ""
     pub type: str = "function"
     pub function: WireToolFn = WireToolFn {}
-}
-
-@derive(std.Json)
-priv struct ChatMsgReq {
-    pub role: str
-    pub content: str
-}
-
-@derive(std.Json)
-priv struct ChatReqBody {
-    pub model: str
-    pub messages: Vec<ChatMsgReq>
-    pub stream: bool = false
 }
 
 @derive(std.Json)
@@ -64,6 +51,108 @@ pub struct LlmEndpoint {
     pub model: str
     pub session_header: str = ""
     pub session_id: str = ""
+    pub enable_tools: bool = false
+}
+
+priv fn write_tool_def(mut w: std.json.Writer, name: str, desc: str, params_json: str) fails { std.json.Bad } {
+    w.begin_object()
+    w.field_str("type", "function")
+    w.key("function")
+    w.begin_object()
+    w.field_str("name", name)
+    w.field_str("description", desc)
+    w.field_raw("parameters", params_json)?
+    w.end_object()
+    w.end_object()
+}
+
+pub fn encode_chat_request_json(
+    model: str,
+    system_prompt: str,
+    messages: [Message],
+    enable_tools: bool,
+) -> str fails { std.json.Bad } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", model)
+    w.field_bool("stream", false)
+    w.key("messages")
+    w.begin_array()
+    if !system_prompt.is_empty() {
+        w.begin_object()
+        w.field_str("role", "system")
+        w.field_str("content", system_prompt)
+        w.end_object()
+    }
+    for m in messages {
+        w.begin_object()
+        w.field_str("role", m.role)
+        w.field_str("content", m.content)
+        if m.role == "tool" && !m.tool_call_id.is_empty() {
+            w.field_str("tool_call_id", m.tool_call_id)
+        }
+        if m.role == "assistant" && !m.tool_calls.is_empty() {
+            w.key("tool_calls")
+            w.begin_array()
+            for tc in m.tool_calls {
+                w.begin_object()
+                w.field_str("id", tc.id)
+                w.field_str("type", "function")
+                w.key("function")
+                w.begin_object()
+                w.field_str("name", tc.name)
+                w.field_str("arguments", tc.args_json)
+                w.end_object()
+                w.end_object()
+            }
+            w.end_array()
+        }
+        w.end_object()
+    }
+    w.end_array()
+    if enable_tools {
+        w.key("tools")
+        w.begin_array()
+        write_tool_def(
+            mut w,
+            "read_file",
+            "Read a UTF-8 text file from disk.",
+            "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}",
+        )?
+        write_tool_def(
+            mut w,
+            "write_file",
+            "Create or overwrite a UTF-8 text file.",
+            "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}",
+        )?
+        write_tool_def(
+            mut w,
+            "edit_file",
+            "Replace an exact substring in a file and return a unified diff.",
+            "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old_str\":{\"type\":\"string\"},\"new_str\":{\"type\":\"string\"}},\"required\":[\"path\",\"old_str\",\"new_str\"]}",
+        )?
+        write_tool_def(
+            mut w,
+            "bash",
+            "Run a shell command with timeout and ANSI-stripped output.",
+            "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"}},\"required\":[\"command\"]}",
+        )?
+        write_tool_def(
+            mut w,
+            "glob",
+            "List files under a directory matching an optional substring filter.",
+            "{\"type\":\"object\",\"properties\":{\"dir\":{\"type\":\"string\"},\"pattern\":{\"type\":\"string\"}},\"required\":[\"dir\"]}",
+        )?
+        write_tool_def(
+            mut w,
+            "grep",
+            "Search files recursively using a PCRE regular expression.",
+            "{\"type\":\"object\",\"properties\":{\"dir\":{\"type\":\"string\"},\"pattern\":{\"type\":\"string\"}},\"required\":[\"dir\",\"pattern\"]}",
+        )?
+        w.end_array()
+    }
+    w.end_object()
+    w.finish()
 }
 
 pub fn chat_completions_once(
@@ -71,35 +160,25 @@ pub fn chat_completions_once(
     system_prompt: str,
     messages: [Message],
 ) -> LlmReply needs { http.Call } fails { LlmError } {
-    let req_msgs: Vec<ChatMsgReq> = []
-    if !system_prompt.is_empty() {
-        req_msgs.push(ChatMsgReq { role: "system", content: system_prompt.clone() })
-    }
-    for m in messages {
-        req_msgs.push(ChatMsgReq {
-            role: m.role.clone(),
-            content: m.content.clone(),
-        })
-    }
     let url = if endpoint.base_url.ends_with("/") {
         "${endpoint.base_url}chat/completions"
     } else {
         "${endpoint.base_url}/chat/completions"
     }
-    let body = ChatReqBody {
-        model: endpoint.model.clone(),
-        messages: req_msgs,
-        stream: false,
+    let body_json = try {
+        encode_chat_request_json(endpoint.model, system_prompt, messages, endpoint.enable_tools)?
+    } catch {
+        std.json.Bad { .. } => fail LlmError { status: 0u64, message: "failed to encode chat request json" }
     }
-    let req_base = http.ClientRequest.post(url).with_json(body)
+    let req_ct = http.ClientRequest.post(url).with_json_body(body_json)
     let req_auth = if !endpoint.api_key.is_empty() {
         try {
-            req_base.with_bearer(endpoint.api_key)?
+            req_ct.with_bearer(endpoint.api_key)?
         } catch {
             err => fail LlmError { status: 0u64, message: std.text.show(err) }
         }
     } else {
-        move req_base
+        move req_ct
     }
     let req = if !endpoint.session_header.is_empty() && !endpoint.session_id.is_empty() {
         try {
@@ -163,6 +242,7 @@ pub layer OpenAiLlm(endpoint: LlmEndpoint): Llm needs { http.Call } {
             model: use_model,
             session_header: endpoint.session_header.clone(),
             session_id: endpoint.session_id.clone(),
+            enable_tools: endpoint.enable_tools,
         }
         chat_completions_once(ep, system_prompt, messages)?
     }

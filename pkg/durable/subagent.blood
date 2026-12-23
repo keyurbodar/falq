@@ -1,0 +1,69 @@
+/// Pure, formally verified Subagent Orchestrator v2 state machine (bounded concurrency + async parent wakeup).
+namespace durable
+
+@derive(Copy, Eq, Hash, Show)
+pub struct SubagentPoolState {
+    pub max_concurrent: u64
+    pub active: u64
+    pub completed: u64
+    pub failed: u64
+    pub cancelled: u64
+    pub parent_woken: bool
+}
+
+pub fn SubagentPoolState.new(max_concurrent: u64) -> SubagentPoolState {
+    let cap = if max_concurrent == 0u64 { 6u64 } else { max_concurrent }
+    SubagentPoolState {
+        max_concurrent: cap,
+        active: 0u64,
+        completed: 0u64,
+        failed: 0u64,
+        cancelled: 0u64,
+        parent_woken: false,
+    }
+}
+
+pub fn SubagentPoolState.can_spawn(p: SubagentPoolState) -> bool {
+    p.active < p.max_concurrent
+}
+
+pub fn SubagentPoolState.spawn(mut p: SubagentPoolState) -> bool {
+    if !p.can_spawn() {
+        return false
+    }
+    p.active += 1u64
+    p.parent_woken = false
+    true
+}
+
+pub fn SubagentPoolState.complete_one(mut p: SubagentPoolState) -> bool {
+    if p.active == 0u64 {
+        return false
+    }
+    p.active -= 1u64
+    p.completed += 1u64
+    if p.active == 0u64 {
+        p.parent_woken = true
+    }
+    true
+}
+
+pub fn SubagentPoolState.fail_one(mut p: SubagentPoolState) -> bool {
+    if p.active == 0u64 {
+        return false
+    }
+    p.active -= 1u64
+    p.failed += 1u64
+    if p.active == 0u64 {
+        p.parent_woken = true
+    }
+    true
+}
+
+pub fn SubagentPoolState.cancel_all(mut p: SubagentPoolState) {
+    if p.active > 0u64 {
+        p.cancelled += p.active
+        p.active = 0u64
+        p.parent_woken = true
+    }
+}

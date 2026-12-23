@@ -1,13 +1,11 @@
 namespace falq_node
 
-test "falq-node serves health and diff over zero-socket Loopback" {
+test "falq-node serves health, diff, and remote tool execution (bash) over zero-socket Loopback" {
     provide { std.sys.Host, NodeApiLive, NodeApi.App, http.Call.Loopback } {
         let h_resp = http.Call.execute(http.ClientRequest.get("http://local/node/v1/health"))?
         assert h_resp.status == 200u16
         let h = std.json.decode<NodeHealth>(std.text.from_utf8_slice(h_resp.body.view_of()) ?? "")?
-        assert h.status == "ok"
-        assert h.role == "falq-node"
-        assert h.capabilities.len() == 3u64
+        assert h.status == "ok" && h.role == "falq-node" && h.capabilities.len() == 7u64
 
         let d_resp = http.Call.execute(http.ClientRequest.post("http://local/node/v1/diff").with_json(NodeDiffReq {
             a: "line1\nline2\n",
@@ -15,7 +13,15 @@ test "falq-node serves health and diff over zero-socket Loopback" {
         }))?
         assert d_resp.status == 200u16
         let d = std.json.decode<NodeDiffReply>(std.text.from_utf8_slice(d_resp.body.view_of()) ?? "")?
-        assert d.patch.contains("-line2")
-        assert d.patch.contains("+line3")
+        assert d.patch.contains("-line2") && d.patch.contains("+line3")
+
+        let t_resp = http.Call.execute(http.ClientRequest.post("http://local/node/v1/tool/exec").with_json(ToolExecReq {
+            id: "tc-remote-1",
+            name: "bash",
+            args_json: "{\"command\":\"echo remote-vps-ok\"}",
+        }))?
+        assert t_resp.status == 200u16
+        let tr = std.json.decode<ToolExecReply>(std.text.from_utf8_slice(t_resp.body.view_of()) ?? "")?
+        assert tr.ok && tr.output.trim() == "remote-vps-ok"
     }
 }

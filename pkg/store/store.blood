@@ -58,6 +58,55 @@ pub struct UsageSummary {
     pub cost_usd: str
 }
 
+@derive(std.Json, Eq, Show)
+pub struct DurableTurnRow {
+    pub id: str
+    pub thread_id: str
+    pub op_id: str
+    pub phase: str
+    pub prompt: str
+    pub pending_call_id: str = ""
+    pub attempts: i64 = 0i64
+    pub max_attempts: i64 = 3i64
+    pub result_text: str = ""
+    pub error_msg: str = ""
+    pub created_at: i64 = 0i64
+    pub updated_at: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MachineRow {
+    pub id: str
+    pub name: str
+    pub endpoint: str = ""
+    pub status: str = "online"
+    pub enabled: bool = true
+    pub updated_at: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RoutineRow {
+    pub id: str
+    pub name: str
+    pub schedule: str = ""
+    pub machine_id: str = "local"
+    pub prompt: str = ""
+    pub last_hash: str = ""
+    pub enabled: bool = true
+    pub consecutive_failures: i64 = 0i64
+    pub updated_at: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CheckpointRow {
+    pub id: str
+    pub thread_id: str
+    pub turn_id: str
+    pub path: str
+    pub before_content: str
+    pub created_at: i64 = 0i64
+}
+
 pub struct Store {
     pub db: bsqlite.Database
     pub thread_cache: cache.Cache<str, ThreadRow>
@@ -73,8 +122,11 @@ priv fn apply_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsql
     let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_events_thread ON session_events(thread_id, seq)")?
     let _ = db.exec("CREATE TABLE IF NOT EXISTS usage_events (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, model TEXT NOT NULL, input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, cache_read_tokens INTEGER NOT NULL DEFAULT 0, cost_micro_usd INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)")?
     let _ = db.exec("CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, cwd TEXT NOT NULL, machine_id TEXT NOT NULL DEFAULT 'local', setup_script TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)")?
-    let _ = db.exec("CREATE TABLE IF NOT EXISTS machines (id TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'offline', enabled INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS machines (id TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', endpoint TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'offline', enabled INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL)")?
     let _ = db.exec("CREATE TABLE IF NOT EXISTS routines (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, schedule TEXT NOT NULL DEFAULT '', machine_id TEXT NOT NULL DEFAULT 'local', prompt TEXT NOT NULL DEFAULT '', last_hash TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1, consecutive_failures INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS durable_turns (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, op_id TEXT NOT NULL UNIQUE, phase TEXT NOT NULL, prompt TEXT NOT NULL, pending_call_id TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 3, result_text TEXT NOT NULL DEFAULT '', error_msg TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS vault_secrets (key TEXT PRIMARY KEY, nonce_hex TEXT NOT NULL, sealed_hex TEXT NOT NULL, updated_at INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS file_checkpoints (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, path TEXT NOT NULL, before_content TEXT NOT NULL, created_at INTEGER NOT NULL)")?
 }
 
 priv fn new_thread_cache() -> cache.Cache<str, ThreadRow> fails { cache.Error } {
@@ -353,6 +405,189 @@ pub fn Store.total_usage_summary(mut s: Store) -> UsageSummary needs { std.sys.F
         output_tokens: val_int(vals[1]),
         cache_read_tokens: val_int(vals[2]),
         cost_usd: cost_str,
+    }
+}
+
+pub fn Store.upsert_durable_turn(mut s: Store, t: DurableTurnRow) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(t.id),
+        sql_text(t.thread_id),
+        sql_text(t.op_id),
+        sql_text(t.phase),
+        sql_text(t.prompt),
+        sql_text(t.pending_call_id),
+        .Int(t.attempts),
+        .Int(t.max_attempts),
+        sql_text(t.result_text),
+        sql_text(t.error_msg),
+        .Int(t.created_at),
+        .Int(t.updated_at),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT OR REPLACE INTO durable_turns (id, thread_id, op_id, phase, prompt, pending_call_id, attempts, max_attempts, result_text, error_msg, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+    )?
+}
+
+pub fn Store.get_turn_by_op_id(mut s: Store, op_id: str) -> Option<DurableTurnRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(op_id)]
+    let rs = s.db.query_params(
+        "SELECT id, thread_id, op_id, phase, prompt, pending_call_id, attempts, max_attempts, result_text, error_msg, created_at, updated_at FROM durable_turns WHERE op_id = ? LIMIT 1",
+        params.view_of(),
+    )?
+    if rs.rows.len() == 0u64 {
+        return .None
+    }
+    .Some(decode_durable_turn(rs.rows[0].vals.view_of()))
+}
+
+pub fn Store.list_incomplete_turns(mut s: Store) -> Vec<DurableTurnRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = s.db.query_params(
+        "SELECT id, thread_id, op_id, phase, prompt, pending_call_id, attempts, max_attempts, result_text, error_msg, created_at, updated_at FROM durable_turns WHERE phase IN ('queued', 'running', 'waiting_confirm') ORDER BY created_at ASC",
+        [],
+    )?
+    let out: Vec<DurableTurnRow> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows {
+        out.push(decode_durable_turn(r.vals.view_of()))
+    }
+    out
+}
+
+pub fn Store.update_thread_active_turn_phase(mut s: Store, thread_id: str, new_phase: str, now_ms: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(new_phase), .Int(now_ms), sql_text(thread_id)]
+    let n = s.db.exec_params(
+        "UPDATE durable_turns SET phase = ?, updated_at = ? WHERE thread_id = ? AND phase IN ('queued', 'running', 'waiting_confirm')",
+        params.view_of(),
+    )?
+    n > 0i64
+}
+
+pub fn Store.upsert_machine(mut s: Store, m: MachineRow) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(m.id),
+        sql_text(m.name),
+        sql_text(m.endpoint),
+        sql_text(m.status),
+        .Int(if m.enabled { 1i64 } else { 0i64 }),
+        .Int(m.updated_at),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT OR REPLACE INTO machines (id, name, endpoint, status, enabled, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+    )?
+}
+
+pub fn Store.list_machines(mut s: Store) -> Vec<MachineRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = s.db.query_params(
+        "SELECT id, name, endpoint, status, enabled, updated_at FROM machines ORDER BY updated_at DESC",
+        [],
+    )?
+    let out: Vec<MachineRow> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows {
+        let vals = r.vals.view_of()
+        out.push(MachineRow {
+            id: val_text(vals[0]),
+            name: val_text(vals[1]),
+            endpoint: val_text(vals[2]),
+            status: val_text(vals[3]),
+            enabled: val_int(vals[4]) != 0i64,
+            updated_at: val_int(vals[5]),
+        })
+    }
+    out
+}
+
+pub fn Store.upsert_routine(mut s: Store, r: RoutineRow) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(r.id),
+        sql_text(r.name),
+        sql_text(r.schedule),
+        sql_text(r.machine_id),
+        sql_text(r.prompt),
+        sql_text(r.last_hash),
+        .Int(if r.enabled { 1i64 } else { 0i64 }),
+        .Int(r.consecutive_failures),
+        .Int(r.updated_at),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT OR REPLACE INTO routines (id, name, schedule, machine_id, prompt, last_hash, enabled, consecutive_failures, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+    )?
+}
+
+pub fn Store.list_routines(mut s: Store) -> Vec<RoutineRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = s.db.query_params(
+        "SELECT id, name, schedule, machine_id, prompt, last_hash, enabled, consecutive_failures, updated_at FROM routines ORDER BY updated_at DESC",
+        [],
+    )?
+    let out: Vec<RoutineRow> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows {
+        let vals = r.vals.view_of()
+        out.push(RoutineRow {
+            id: val_text(vals[0]),
+            name: val_text(vals[1]),
+            schedule: val_text(vals[2]),
+            machine_id: val_text(vals[3]),
+            prompt: val_text(vals[4]),
+            last_hash: val_text(vals[5]),
+            enabled: val_int(vals[6]) != 0i64,
+            consecutive_failures: val_int(vals[7]),
+            updated_at: val_int(vals[8]),
+        })
+    }
+    out
+}
+
+pub fn Store.save_checkpoint(mut s: Store, cp: CheckpointRow) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(cp.id),
+        sql_text(cp.thread_id),
+        sql_text(cp.turn_id),
+        sql_text(cp.path),
+        sql_text(cp.before_content),
+        .Int(cp.created_at),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT OR REPLACE INTO file_checkpoints (id, thread_id, turn_id, path, before_content, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+    )?
+}
+
+pub fn Store.list_checkpoints(mut s: Store, turn_id: str) -> Vec<CheckpointRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(turn_id)]
+    let rs = s.db.query_params(
+        "SELECT id, thread_id, turn_id, path, before_content, created_at FROM file_checkpoints WHERE turn_id = ? ORDER BY created_at ASC",
+        params.view_of(),
+    )?
+    let out: Vec<CheckpointRow> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows {
+        let vals = r.vals.view_of()
+        out.push(CheckpointRow {
+            id: val_text(vals[0]),
+            thread_id: val_text(vals[1]),
+            turn_id: val_text(vals[2]),
+            path: val_text(vals[3]),
+            before_content: val_text(vals[4]),
+            created_at: val_int(vals[5]),
+        })
+    }
+    out
+}
+
+priv fn decode_durable_turn(vals: [bsqlite.OwnedVal]) -> DurableTurnRow {
+    DurableTurnRow {
+        id: val_text(vals[0]),
+        thread_id: val_text(vals[1]),
+        op_id: val_text(vals[2]),
+        phase: val_text(vals[3]),
+        prompt: val_text(vals[4]),
+        pending_call_id: val_text(vals[5]),
+        attempts: val_int(vals[6]),
+        max_attempts: val_int(vals[7]),
+        result_text: val_text(vals[8]),
+        error_msg: val_text(vals[9]),
+        created_at: val_int(vals[10]),
+        updated_at: val_int(vals[11]),
     }
 }
 

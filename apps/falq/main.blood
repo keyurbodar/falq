@@ -1,8 +1,8 @@
 namespace falq
 
-priv layer LocalTools: agent.ToolRunner needs { std.sys.Fs } {
+priv layer LocalTools: agent.ToolRunner needs { std.sys.Fs, std.sys.Process } {
     fn execute(call: agent.ToolCall) -> str fails { agent.ToolError } {
-        agent.execute_fs_tool(call)?
+        agent.execute_agent_tool(call)?
     }
 }
 
@@ -34,7 +34,32 @@ pub fn main() -> u8 {
                     })
                 }
                 try {
-                    provide { FalqApiLive(shared), FalqApi.App } {
+                    let home = std.sys.Env.var("HOME") ?? ""
+                    let cfg_path = std.sys.Env.var("FALQ_CONFIG") ?? "${home}/.config/kiko-preview/config.toml"
+                    let cfg_opt: Option<store.Config> = try {
+                        .Some(store.Config.load_file(cfg_path)?)
+                    } catch {
+                        std.sys.IoError { .. } => .None
+                        std.Malformed { .. } => .None
+                        toml.Error { .. } => .None
+                    }
+                    let llm_ep = if cfg_opt is .Some(c) {
+                        if c.resolve_endpoint("") is .Some(ep) {
+                            agent.LlmEndpoint {
+                                base_url: ep.base_url,
+                                api_key: ep.api_key,
+                                model: ep.model,
+                                session_header: ep.session_header,
+                                session_id: "falq-server-session",
+                                enable_tools: true,
+                            }
+                        } else {
+                            agent.LlmEndpoint { base_url: "", api_key: "", model: "" }
+                        }
+                    } else {
+                        agent.LlmEndpoint { base_url: "", api_key: "", model: "" }
+                    }
+                    provide { http.Client.Host, http.Call.FromClient, agent.OpenAiLlm(llm_ep), LocalTools, FalqApiLive(shared), FalqApi.App } {
                         http.serve(port)?
                     }
                     true
@@ -73,6 +98,7 @@ pub fn main() -> u8 {
                             model: ep.model.clone(),
                             session_header: ep.session_header.clone(),
                             session_id: "falq-cli-session",
+                            enable_tools: true,
                         }
                         let req = agent.TurnRequest {
                             thread_id: "cli-ask",

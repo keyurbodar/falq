@@ -1,4 +1,4 @@
-/// `@derive(http.Api)` persistent service backed by `pkg/store` (`bsqlite` + W-TinyLFU + `pkg/decimal`).
+/// `@derive(http.Api)` persistent service backed by `pkg/store` (`bsqlite`, W-TinyLFU, AES-256-GCM Vault, JWT, `pkg/decimal`) and `pkg/agent`.
 namespace falq
 
 @derive(std.Json, Eq, Show)
@@ -22,15 +22,8 @@ pub struct DiffReply {
 }
 
 @derive(std.Json, Eq, Show)
-pub struct HarnessItem {
-    pub id: str
-    pub driver: str
-    pub installed: bool
-}
-
-@derive(std.Json, Eq, Show)
 pub struct HarnessesReply {
-    pub harnesses: Vec<HarnessItem>
+    pub harnesses: Vec<agent.HarnessProbeResult>
 }
 
 @derive(std.Json, Eq, Show)
@@ -65,8 +58,85 @@ pub struct ForkReply {
 }
 
 @derive(std.Json, Eq, Show)
+pub struct SendRequest {
+    pub prompt: str
+    pub op_id: str
+    pub model: str = ""
+    pub interaction_mode: str = "default"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SendReply {
+    pub ok: bool
+    pub turn_id: str = ""
+    pub deduplicated: bool = false
+    pub text: str = ""
+    pub steps: u64 = 0u64
+    pub error: str = ""
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct ConfirmRequest {
+    pub approved: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PendingTurnsReply {
+    pub turns: Vec<store.DurableTurnRow>
+}
+
+@derive(std.Json, Eq, Show)
 pub struct ProjectsReply {
     pub projects: Vec<store.ProjectRow>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MachinesReply {
+    pub machines: Vec<store.MachineRow>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MintTokenRequest {
+    pub subject: str
+    pub scope: str = "node"
+    pub ttl_sec: i64 = 3600i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MintTokenReply {
+    pub ok: bool
+    pub token: str = ""
+    pub error: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RoutinesReply {
+    pub routines: Vec<store.RoutineRow>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UndoReply {
+    pub ok: bool
+    pub restored_files: u64 = 0u64
+    pub error: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct VaultSetRequest {
+    pub key: str
+    pub value: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct VaultGetRequest {
+    pub key: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct VaultGetReply {
+    pub found: bool
+    pub value: str = ""
+    pub error: str = ""
 }
 
 @derive(std.Json, Eq, Show)
@@ -104,17 +174,71 @@ pub service FalqApi {
     @http.post(path: "/api/v1/threads/{id}/fork")
     fn fork_thread(id: str, body: ForkRequest) -> ForkReply
 
+    @http.post(path: "/api/v1/threads/{id}/send")
+    fn send_turn(id: str, body: SendRequest) -> SendReply
+
+    @http.post(path: "/api/v1/threads/{id}/abort")
+    fn abort_turn(id: str) -> OkReply
+
+    @http.post(path: "/api/v1/threads/{id}/confirm")
+    fn confirm_turn(id: str, body: ConfirmRequest) -> OkReply
+
+    @http.get(path: "/api/v1/turns/pending")
+    fn pending_turns() -> PendingTurnsReply
+
     @http.get(path: "/api/v1/projects")
     fn list_projects() -> ProjectsReply
 
     @http.post(path: "/api/v1/projects")
     fn upsert_project(body: store.ProjectRow) -> OkReply
 
+    @http.get(path: "/api/v1/machines")
+    fn list_machines() -> MachinesReply
+
+    @http.post(path: "/api/v1/machines")
+    fn upsert_machine(body: store.MachineRow) -> OkReply
+
+    @http.post(path: "/api/v1/machines/token")
+    fn mint_machine_token(body: MintTokenRequest) -> MintTokenReply
+
+    @http.get(path: "/api/v1/routines")
+    fn list_routines() -> RoutinesReply
+
+    @http.post(path: "/api/v1/routines")
+    fn upsert_routine(body: store.RoutineRow) -> OkReply
+
+    @http.post(path: "/api/v1/checkpoints")
+    fn save_checkpoint(body: store.CheckpointRow) -> OkReply
+
+    @http.post(path: "/api/v1/checkpoints/{turn_id}/undo")
+    fn undo_turn(turn_id: str) -> UndoReply
+
+    @http.post(path: "/api/v1/vault/set")
+    fn vault_set(body: VaultSetRequest) -> OkReply
+
+    @http.post(path: "/api/v1/vault/get")
+    fn vault_get(body: VaultGetRequest) -> VaultGetReply
+
+    @http.delete(path: "/api/v1/vault/{key}")
+    fn vault_del(key: str) -> OkReply
+
     @http.get(path: "/api/v1/usage")
     fn usage() -> store.UsageSummary
 }
 
-pub layer FalqApiLive(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>): FalqApi needs { std.sys.Fs, std.sys.Clock } {
+priv fn default_vault_key_bytes() -> Vec<u8> {
+    std.bytes.of_str("falq-blood-aes256-vault-key-32b!")
+}
+
+priv fn default_vault_nonce_bytes() -> Vec<u8> {
+    std.bytes.of_str("falq-nonce12")
+}
+
+priv fn default_jwt_secret() -> str {
+    "falq-blood-jwt-hs256-secret-key-32b!"
+}
+
+pub layer FalqApiLive(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>): FalqApi needs { std.sys.Fs, std.sys.Clock, std.sys.Process, agent.Llm, agent.ToolRunner } {
     fn health() -> HealthReply {
         HealthReply {
             status: "ok",
@@ -124,13 +248,20 @@ pub layer FalqApiLive(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>): Fal
     }
 
     fn harnesses() -> HarnessesReply {
-        HarnessesReply {
-            harnesses: [
-                HarnessItem { id: "adk", driver: "adk-blood", installed: true },
-                HarnessItem { id: "acp", driver: "acp-jsonrpc", installed: true },
-                HarnessItem { id: "claude", driver: "claude-stream-json", installed: true },
-            ],
-        }
+        let out: Vec<agent.HarnessProbeResult> = [
+            agent.HarnessProbeResult {
+                id: "adk",
+                driver: "adk-blood",
+                binary: "falq",
+                installed: true,
+                path: "builtin",
+            },
+            agent.probe_harness_binary("claude", "claude-stream-json", "claude"),
+            agent.probe_harness_binary("codex", "acp-jsonrpc", "codex"),
+            agent.probe_harness_binary("opencode", "acp-jsonrpc", "opencode"),
+            agent.probe_harness_binary("antigravity", "acp-jsonrpc", "antigravity-acp"),
+        ]
+        HarnessesReply { harnesses: out }
     }
 
     fn commands() -> CommandsReply {
@@ -233,6 +364,203 @@ pub layer FalqApiLive(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>): Fal
         })
     }
 
+    fn send_turn(id: str, body: SendRequest) -> SendReply {
+        let now_ms = std.sys.Clock.wall().ns / 1000000i64
+        let existing = std.sync.Shared.with_mutex<store.Store, Option<store.DurableTurnRow>>(db_ref, |mut s: store.Store| -> Option<store.DurableTurnRow> {
+            try {
+                s.get_turn_by_op_id(body.op_id.clone())?
+            } catch {
+                err => {
+                    let _ = err
+                    .None
+                }
+            }
+        })
+        if existing is .Some(prev) {
+            return SendReply {
+                ok: prev.phase == "done",
+                turn_id: prev.id,
+                deduplicated: true,
+                text: prev.result_text,
+                steps: 0u64,
+                error: prev.error_msg,
+            }
+        }
+
+        let turn_id = "turn:${id}:${body.op_id}"
+        let history_events = std.sync.Shared.with_mutex<store.Store, Vec<store.EventRow>>(db_ref, |mut s: store.Store| -> Vec<store.EventRow> {
+            try {
+                s.upsert_durable_turn(store.DurableTurnRow {
+                    id: turn_id.clone(),
+                    thread_id: id.clone(),
+                    op_id: body.op_id.clone(),
+                    phase: "running",
+                    prompt: body.prompt.clone(),
+                    attempts: 1i64,
+                    max_attempts: 3i64,
+                    created_at: now_ms,
+                    updated_at: now_ms,
+                })?
+                s.list_events(id.clone(), 50i64)?
+            } catch {
+                err => {
+                    let _ = err
+                    []
+                }
+            }
+        })
+
+        let hist_msgs: Vec<agent.Message> = []
+        for ev in history_events {
+            hist_msgs.push(agent.Message { role: ev.author.clone(), content: ev.text.clone() })
+        }
+
+        let req = agent.TurnRequest {
+            thread_id: id.clone(),
+            model: body.model.clone(),
+            system_prompt: "You are Falq, an autonomous AI agent running natively on Blood.",
+            prompt: body.prompt.clone(),
+            interaction_mode: body.interaction_mode.clone(),
+            max_steps: 12u64,
+        }
+
+        let run_res: Result<agent.TurnOutcome, agent.LlmError> = provide { agent.SilentEventSink } {
+            try agent.run_turn(req, hist_msgs.view_of())
+        }
+        let end_ms = std.sys.Clock.wall().ns / 1000000i64
+        match run_res {
+            .Ok(outcome) => {
+                let _ = std.sync.Shared.with_mutex<store.Store, bool>(db_ref, |mut s: store.Store| -> bool {
+                    try {
+                        s.append_event(store.EventRow {
+                            id: "${turn_id}:u",
+                            thread_id: id.clone(),
+                            author: "user",
+                            text: body.prompt.clone(),
+                            created_at: now_ms,
+                        })?
+                        s.append_event(store.EventRow {
+                            id: "${turn_id}:a",
+                            thread_id: id.clone(),
+                            author: "assistant",
+                            text: outcome.text.clone(),
+                            created_at: end_ms,
+                        })?
+                        s.record_usage(store.UsageRecord {
+                            id: "${turn_id}:usage",
+                            thread_id: id.clone(),
+                            model: body.model.clone(),
+                            input_tokens: outcome.usage.input_tokens,
+                            output_tokens: outcome.usage.output_tokens,
+                            cache_read_tokens: outcome.usage.cache_read_tokens,
+                            cost_micro_usd: outcome.usage.cost_micro_usd,
+                            created_at: end_ms,
+                        })?
+                        s.upsert_durable_turn(store.DurableTurnRow {
+                            id: turn_id.clone(),
+                            thread_id: id.clone(),
+                            op_id: body.op_id.clone(),
+                            phase: "done",
+                            prompt: body.prompt.clone(),
+                            attempts: 1i64,
+                            max_attempts: 3i64,
+                            result_text: outcome.text.clone(),
+                            created_at: now_ms,
+                            updated_at: end_ms,
+                        })?
+                        true
+                    } catch {
+                        err => {
+                            let _ = err
+                            false
+                        }
+                    }
+                })
+                SendReply {
+                    ok: true,
+                    turn_id: turn_id,
+                    deduplicated: false,
+                    text: outcome.text,
+                    steps: outcome.steps,
+                }
+            }
+            .Err(llm_err) => {
+                let _ = std.sync.Shared.with_mutex<store.Store, bool>(db_ref, |mut s: store.Store| -> bool {
+                    try {
+                        s.upsert_durable_turn(store.DurableTurnRow {
+                            id: turn_id.clone(),
+                            thread_id: id.clone(),
+                            op_id: body.op_id.clone(),
+                            phase: "failed",
+                            prompt: body.prompt.clone(),
+                            attempts: 1i64,
+                            max_attempts: 3i64,
+                            error_msg: llm_err.message.clone(),
+                            created_at: now_ms,
+                            updated_at: end_ms,
+                        })?
+                        true
+                    } catch {
+                        err => {
+                            let _ = err
+                            false
+                        }
+                    }
+                })
+                SendReply {
+                    ok: false,
+                    turn_id: turn_id,
+                    error: llm_err.message,
+                }
+            }
+        }
+    }
+
+    fn abort_turn(id: str) -> OkReply {
+        let now_ms = std.sys.Clock.wall().ns / 1000000i64
+        let updated = std.sync.Shared.with_mutex<store.Store, bool>(db_ref, |mut s: store.Store| -> bool {
+            try {
+                s.update_thread_active_turn_phase(id.clone(), "cancelled", now_ms)?
+            } catch {
+                err => {
+                    let _ = err
+                    false
+                }
+            }
+        })
+        OkReply { ok: updated }
+    }
+
+    fn confirm_turn(id: str, body: ConfirmRequest) -> OkReply {
+        let now_ms = std.sys.Clock.wall().ns / 1000000i64
+        let target_phase = if body.approved { "running" } else { "cancelled" }
+        let updated = std.sync.Shared.with_mutex<store.Store, bool>(db_ref, |mut s: store.Store| -> bool {
+            try {
+                s.update_thread_active_turn_phase(id.clone(), target_phase, now_ms)?
+            } catch {
+                err => {
+                    let _ = err
+                    false
+                }
+            }
+        })
+        OkReply { ok: updated }
+    }
+
+    fn pending_turns() -> PendingTurnsReply {
+        let out = std.sync.Shared.with_mutex<store.Store, Vec<store.DurableTurnRow>>(db_ref, |mut s: store.Store| -> Vec<store.DurableTurnRow> {
+            try {
+                s.list_incomplete_turns()?
+            } catch {
+                err => {
+                    let _ = err
+                    []
+                }
+            }
+        })
+        PendingTurnsReply { turns: out }
+    }
+
     fn list_projects() -> ProjectsReply {
         let out = std.sync.Shared.with_mutex<store.Store, Vec<store.ProjectRow>>(db_ref, |mut s: store.Store| -> Vec<store.ProjectRow> {
             try {
@@ -251,6 +579,148 @@ pub layer FalqApiLive(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>): Fal
         let err_msg = std.sync.Shared.with_mutex<store.Store, str>(db_ref, |mut s: store.Store| -> str {
             try {
                 s.upsert_project(body.clone())?
+                ""
+            } catch {
+                err => std.text.show(err)
+            }
+        })
+        OkReply { ok: err_msg.is_empty(), error: err_msg }
+    }
+
+    fn list_machines() -> MachinesReply {
+        let out = std.sync.Shared.with_mutex<store.Store, Vec<store.MachineRow>>(db_ref, |mut s: store.Store| -> Vec<store.MachineRow> {
+            try {
+                s.list_machines()?
+            } catch {
+                err => {
+                    let _ = err
+                    []
+                }
+            }
+        })
+        MachinesReply { machines: out }
+    }
+
+    fn upsert_machine(body: store.MachineRow) -> OkReply {
+        let err_msg = std.sync.Shared.with_mutex<store.Store, str>(db_ref, |mut s: store.Store| -> str {
+            try {
+                s.upsert_machine(body.clone())?
+                ""
+            } catch {
+                err => std.text.show(err)
+            }
+        })
+        OkReply { ok: err_msg.is_empty(), error: err_msg }
+    }
+
+    fn mint_machine_token(body: MintTokenRequest) -> MintTokenReply {
+        let now_sec = std.sys.Clock.wall().ns / 1000000000i64
+        try {
+            let tok = store.mint_falq_jwt(default_jwt_secret(), body.subject, body.scope, now_sec, body.ttl_sec)?
+            MintTokenReply { ok: true, token: tok }
+        } catch {
+            err => MintTokenReply { ok: false, error: std.text.show(err) }
+        }
+    }
+
+    fn list_routines() -> RoutinesReply {
+        let out = std.sync.Shared.with_mutex<store.Store, Vec<store.RoutineRow>>(db_ref, |mut s: store.Store| -> Vec<store.RoutineRow> {
+            try {
+                s.list_routines()?
+            } catch {
+                err => {
+                    let _ = err
+                    []
+                }
+            }
+        })
+        RoutinesReply { routines: out }
+    }
+
+    fn upsert_routine(body: store.RoutineRow) -> OkReply {
+        let err_msg = std.sync.Shared.with_mutex<store.Store, str>(db_ref, |mut s: store.Store| -> str {
+            try {
+                s.upsert_routine(body.clone())?
+                ""
+            } catch {
+                err => std.text.show(err)
+            }
+        })
+        OkReply { ok: err_msg.is_empty(), error: err_msg }
+    }
+
+    fn save_checkpoint(body: store.CheckpointRow) -> OkReply {
+        let err_msg = std.sync.Shared.with_mutex<store.Store, str>(db_ref, |mut s: store.Store| -> str {
+            try {
+                s.save_checkpoint(body.clone())?
+                ""
+            } catch {
+                err => std.text.show(err)
+            }
+        })
+        OkReply { ok: err_msg.is_empty(), error: err_msg }
+    }
+
+    fn undo_turn(turn_id: str) -> UndoReply {
+        let cps = std.sync.Shared.with_mutex<store.Store, Vec<store.CheckpointRow>>(db_ref, |mut s: store.Store| -> Vec<store.CheckpointRow> {
+            try {
+                s.list_checkpoints(turn_id.clone())?
+            } catch {
+                err => {
+                    let _ = err
+                    []
+                }
+            }
+        })
+        let restored: u64 = 0u64
+        for cp in cps {
+            try {
+                std.sys.write_text(cp.path, cp.before_content)?
+                restored += 1u64
+            } catch {
+                std.sys.IoError { .. } => return UndoReply { ok: false, restored_files: restored, error: "failed restoring ${cp.path}" }
+            }
+        }
+        UndoReply { ok: true, restored_files: restored }
+    }
+
+    fn vault_set(body: VaultSetRequest) -> OkReply {
+        let now_ms = std.sys.Clock.wall().ns / 1000000i64
+        let key_b = default_vault_key_bytes()
+        let nonce_b = default_vault_nonce_bytes()
+        let err_msg = std.sync.Shared.with_mutex<store.Store, str>(db_ref, |mut s: store.Store| -> str {
+            try {
+                s.vault_set(key_b.view_of(), nonce_b.view_of(), body.key.clone(), body.value.clone(), now_ms)?
+                ""
+            } catch {
+                store.VaultError { message } => message
+                err => std.text.show(err)
+            }
+        })
+        OkReply { ok: err_msg.is_empty(), error: err_msg }
+    }
+
+    fn vault_get(body: VaultGetRequest) -> VaultGetReply {
+        let key_b = default_vault_key_bytes()
+        std.sync.Shared.with_mutex<store.Store, VaultGetReply>(db_ref, |mut s: store.Store| -> VaultGetReply {
+            try {
+                let res = s.vault_get(key_b.view_of(), body.key.clone())?
+                if res is .Some(v) {
+                    VaultGetReply { found: true, value: v }
+                } else {
+                    VaultGetReply { found: false }
+                }
+            } catch {
+                store.VaultError { message } => VaultGetReply { found: false, error: message }
+                err => VaultGetReply { found: false, error: std.text.show(err) }
+            }
+        })
+    }
+
+    fn vault_del(key: str) -> OkReply {
+        let err_msg = std.sync.Shared.with_mutex<store.Store, str>(db_ref, |mut s: store.Store| -> str {
+            try {
+                s.vault_del(key)?
                 ""
             } catch {
                 err => std.text.show(err)

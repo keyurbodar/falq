@@ -1,0 +1,79 @@
+namespace durable
+
+@derive(Copy, Eq, Hash, Show)
+priv enum SubagentStep {
+    Spawn
+    Complete
+    Fail
+    CancelAll
+}
+
+@derive(Copy)
+priv struct SubagentModel {}
+
+impl verify.Named<SubagentStep> for SubagentModel {
+    fn action_name(_m: SubagentModel, a: SubagentStep) -> str {
+        match a {
+            .Spawn => "spawn"
+            .Complete => "complete"
+            .Fail => "fail"
+            .CancelAll => "cancel_all"
+        }
+    }
+}
+
+impl verify.Model<SubagentPoolState, SubagentStep> for SubagentModel {
+    fn init(_m: SubagentModel, mut out: Vec<SubagentPoolState>) {
+        out.push(SubagentPoolState.new(3u64))
+    }
+
+    fn actions(_m: SubagentModel, s: SubagentPoolState, mut out: Vec<SubagentStep>) {
+        let total = s.active + s.completed + s.failed + s.cancelled
+        if total < 4u64 {
+            out.push(.Spawn)
+        }
+        if s.active > 0u64 {
+            out.push(.Complete)
+            out.push(.Fail)
+            out.push(.CancelAll)
+        }
+    }
+
+    fn step(_m: SubagentModel, s: SubagentPoolState, a: SubagentStep) -> Option<SubagentPoolState> {
+        let st = s
+        match a {
+            .Spawn => {
+                let _ = st.spawn()
+            }
+            .Complete => {
+                let _ = st.complete_one()
+            }
+            .Fail => {
+                let _ = st.fail_one()
+            }
+            .CancelAll => {
+                st.cancel_all()
+            }
+        }
+        .Some(st)
+    }
+
+    fn check(_m: SubagentModel, s: SubagentPoolState, mut bad: Vec<verify.FailureId>) {
+        if s.active > s.max_concurrent {
+            bad.push(verify.FailureId.invariant("cap", .Custom("active_exceeded_max_concurrent")))
+        }
+        if s.active > 0u64 && s.parent_woken {
+            bad.push(verify.FailureId.invariant("wakeup", .Custom("parent_woken_while_children_active")))
+        }
+        let settled = s.completed + s.failed + s.cancelled
+        if s.active == 0u64 && settled > 0u64 && !s.parent_woken {
+            bad.push(verify.FailureId.invariant("wakeup_missed", .Custom("parent_not_woken_when_settled")))
+        }
+    }
+}
+
+test "pkg/verify exhaustively proves SubagentPool concurrency cap and parent-wakeup invariants" {
+    let sp = verify.spec<SubagentModel, SubagentPoolState, SubagentStep>(SubagentModel {})
+    let res = sp.explore(verify.ExploreOptions { deadlock: false, max_states: .Some(5000u64) })
+    assert res.is_exhausted() && res.states_len() >= 15u64
+}

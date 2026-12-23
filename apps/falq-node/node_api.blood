@@ -1,4 +1,4 @@
-/// Lean remote VPS worker daemon (`falq-node`) exposing `@derive(http.Api)` file & diff endpoints.
+/// Lean remote VPS worker daemon (`falq-node`) exposing `@derive(http.Api)` remote tool, FS, exec, and diff endpoints.
 namespace falq_node
 
 @derive(std.Json, Eq, Show)
@@ -45,6 +45,20 @@ pub struct NodeDiffReply {
     pub patch: str
 }
 
+@derive(std.Json, Eq, Show)
+pub struct ToolExecReq {
+    pub id: str
+    pub name: str
+    pub args_json: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ToolExecReply {
+    pub ok: bool
+    pub output: str = ""
+    pub error: str = ""
+}
+
 @derive(http.Api)
 pub service NodeApi {
     @http.get(path: "/node/v1/health")
@@ -58,14 +72,17 @@ pub service NodeApi {
 
     @http.post(path: "/node/v1/diff")
     fn diff(body: NodeDiffReq) -> NodeDiffReply
+
+    @http.post(path: "/node/v1/tool/exec")
+    fn tool_exec(body: ToolExecReq) -> ToolExecReply
 }
 
-pub layer NodeApiLive: NodeApi needs { std.sys.Fs } {
+pub layer NodeApiLive: NodeApi needs { std.sys.Fs, std.sys.Process } {
     fn health() -> NodeHealth {
         NodeHealth {
             status: "ok",
             role: "falq-node",
-            capabilities: ["fs.read", "fs.write", "diff"],
+            capabilities: ["fs.read", "fs.write", "fs.edit", "fs.glob", "fs.grep", "exec.run", "diff"],
         }
     }
 
@@ -96,6 +113,19 @@ pub layer NodeApiLive: NodeApi needs { std.sys.Fs } {
                 label_a: body.label_a.clone(),
                 label_b: body.label_b.clone(),
             }),
+        }
+    }
+
+    fn tool_exec(body: ToolExecReq) -> ToolExecReply {
+        try {
+            let out = agent.execute_agent_tool(agent.ToolCall {
+                id: body.id.clone(),
+                name: body.name.clone(),
+                args_json: body.args_json.clone(),
+            })?
+            ToolExecReply { ok: true, output: out }
+        } catch {
+            agent.ToolError { tool: _, message } => ToolExecReply { ok: false, error: message }
         }
     }
 }

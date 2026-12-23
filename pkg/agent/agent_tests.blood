@@ -144,3 +144,68 @@ test "ansi strip, headless VT100 screen/HTML render, and composable backoff sche
     let interval = build_interval_schedule(60000u64)
     assert interval.node_count() >= 1u64
 }
+
+
+test "OpenAI tools JSON writer, glob, grep, bash, and edit_file work end to end" {
+    let msgs: Vec<Message> = [
+        Message { role: "user", content: "find main" },
+        Message {
+            role: "assistant",
+            content: "",
+            tool_calls: [ToolCall { id: "c1", name: "glob", args_json: "{\"dir\":\".\"}" }],
+        },
+        Message { role: "tool", content: "workspace.blood", tool_call_id: "c1", tool_name: "glob" },
+    ]
+    let payload = encode_chat_request_json("muse-ember-1.1", "You are Falq.", msgs.view_of(), true)?
+    assert payload.contains("\"tools\":")
+    assert payload.contains("\"edit_file\"")
+    assert payload.contains("\"tool_call_id\":\"c1\"")
+    assert !payload.contains("\"tool_calls\":null")
+
+    provide { std.sys.Host } {
+        let out = run_bash("printf '\\033[32mhello-falq\\033[0m'", "", 5000u64)?
+        assert out == "hello-falq"
+
+        let td = std.r#test.TempDir.with_prefix("falq-tools")?
+        defer { td.close() ?? () }
+        let p = "${td.path()}/demo.txt"
+        let _ = execute_fs_tool(ToolCall {
+            id: "w1",
+            name: "write_file",
+            args_json: "{\"path\":\"${p}\",\"content\":\"alpha\\nbeta\\ngamma\\n\"}",
+        })?
+        let diff_out = execute_fs_tool(ToolCall {
+            id: "e1",
+            name: "edit_file",
+            args_json: "{\"path\":\"${p}\",\"old_str\":\"beta\",\"new_str\":\"BETA_EDITED\"}",
+        })?
+        assert diff_out.contains("-beta")
+        assert diff_out.contains("+BETA_EDITED")
+
+        let files = run_glob(td.path(), "demo", 10u64)
+        assert files.len() == 1u64
+        let hits = run_grep(td.path(), "BETA_[A-Z]+", 10u64)?
+        assert hits.len() == 1u64
+        assert hits[0].contains("BETA_EDITED")
+    }
+}
+
+
+test "ACP JSON-RPC 2.0 encoding and mid-session harness handoff prompt" {
+    let init_req = acp_encode_initialize(1i64)?
+    assert init_req.contains("\"jsonrpc\":\"2.0\"")
+    assert init_req.contains("\"method\":\"initialize\"")
+
+    let prompt_req = acp_encode_session_prompt(2i64, "sess-99", "fix tests")?
+    assert prompt_req.contains("\"method\":\"session/prompt\"")
+    assert prompt_req.contains("\"sessionId\":\"sess-99\"")
+
+    let evs: Vec<store.EventRow> = [
+        store.EventRow { id: "e1", thread_id: "t1", author: "user", text: "build falq", created_at: 1i64 },
+        store.EventRow { id: "e2", thread_id: "t1", author: "assistant", text: "done", created_at: 2i64 },
+    ]
+    let handoff = build_handoff_prompt("Working on Falq Blood", evs.view_of(), "add tests")
+    assert handoff.contains("[Thread Brief]")
+    assert handoff.contains("user: build falq")
+    assert handoff.contains("[Current Request]\nadd tests")
+}

@@ -1,0 +1,153 @@
+/// AES-256-GCM encrypted SQLite Vault (`std.crypto`), signed JWT tokens (`pkg/jwt`), and GCRA rate limiting (`pkg/ratelimit`).
+namespace store
+
+@derive(std.Json, Eq, Show)
+pub struct FalqTokenClaims {
+    pub sub: str
+    pub scope: str
+    pub exp: i64
+    pub iat: i64
+}
+
+@derive(Eq, Show)
+pub struct VaultError {
+    pub message: str
+}
+
+priv fn hex_digit(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+priv fn hex_val(c: u8) -> Option<u8> {
+    if c >= 48u8 && c <= 57u8 { return .Some(c - 48u8) }
+    if c >= 97u8 && c <= 102u8 { return .Some(c - 87u8) }
+    if c >= 65u8 && c <= 70u8 { return .Some(c - 55u8) }
+    .None
+}
+
+pub fn bytes_to_hex(data: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(data.len() * 2u64)
+    for b in data {
+        out.push_byte(hex_digit((b >> 4u8) & 15u8))
+        out.push_byte(hex_digit(b & 15u8))
+    }
+    std.text.from_utf8_slice(out.view_of()) ?? ""
+}
+
+pub fn hex_to_bytes(hex: str) -> Vec<u8> fails { VaultError } {
+    if (hex.len() % 2u64) != 0u64 {
+        fail VaultError { message: "odd hex length" }
+    }
+    let out: Vec<u8> = Vec.with_capacity(hex.len() / 2u64)
+    let i: u64 = 0u64
+    while i < hex.len() {
+        let hi_opt = hex_val(hex.byte(i))
+        let lo_opt = hex_val(hex.byte(i + 1u64))
+        if hi_opt is .Some(hi) {
+            if lo_opt is .Some(lo) {
+                out.push((hi << 4u8) | lo)
+            } else {
+                fail VaultError { message: "invalid hex digit" }
+            }
+        } else {
+            fail VaultError { message: "invalid hex digit" }
+        }
+        i += 2u64
+    }
+    out
+}
+
+pub fn vault_seal_hex(key_32: [u8], nonce_12: [u8], aad: str, plaintext: str) -> str fails { VaultError } {
+    let out = std.bytes.Bytes.with_capacity(plaintext.len() + 16u64)
+    let aad_b = std.bytes.of_str(aad)
+    let pt_b = std.bytes.of_str(plaintext)
+    try {
+        std.crypto.aes_gcm_seal(key_32, nonce_12, aad_b.view_of(), pt_b.view_of(), mut out)?
+    } catch {
+        err => fail VaultError { message: std.text.show(err) }
+    }
+    bytes_to_hex(out.view_of())
+}
+
+pub fn vault_open_hex(key_32: [u8], nonce_12: [u8], aad: str, sealed_hex: str) -> str fails { VaultError } {
+    let sealed = hex_to_bytes(sealed_hex)?
+    let out = std.bytes.Bytes.with_capacity(sealed.len())
+    let aad_b = std.bytes.of_str(aad)
+    try {
+        std.crypto.aes_gcm_open(key_32, nonce_12, aad_b.view_of(), sealed.view_of(), mut out)?
+    } catch {
+        err => fail VaultError { message: std.text.show(err) }
+    }
+    std.text.from_utf8_slice(out.view_of()) ?? ""
+}
+
+pub fn Store.vault_set(
+    mut s: Store,
+    master_key_32: [u8],
+    nonce_12: [u8],
+    secret_key: str,
+    plaintext: str,
+    now_ms: i64,
+) needs { std.sys.Fs } fails { VaultError, bsqlite.Error } {
+    let sealed_hex = vault_seal_hex(master_key_32, nonce_12, secret_key, plaintext)?
+    let nonce_hex = bytes_to_hex(nonce_12)
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(secret_key),
+        sql_text(nonce_hex),
+        sql_text(sealed_hex),
+        .Int(now_ms),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT OR REPLACE INTO vault_secrets (key, nonce_hex, sealed_hex, updated_at) VALUES (?, ?, ?, ?)",
+        params.view_of(),
+    )?
+}
+
+pub fn Store.vault_get(
+    mut s: Store,
+    master_key_32: [u8],
+    secret_key: str,
+) -> Option<str> needs { std.sys.Fs } fails { VaultError, bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(secret_key)]
+    let rs = s.db.query_params(
+        "SELECT nonce_hex, sealed_hex FROM vault_secrets WHERE key = ? LIMIT 1",
+        params.view_of(),
+    )?
+    if rs.rows.len() == 0u64 {
+        return .None
+    }
+    let vals = rs.rows[0].vals.view_of()
+    let nonce = hex_to_bytes(val_text(vals[0]))?
+    let plain = vault_open_hex(master_key_32, nonce.view_of(), secret_key, val_text(vals[1]))?
+    .Some(plain)
+}
+
+pub fn Store.vault_del(mut s: Store, secret_key: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(secret_key)]
+    let _ = s.db.exec_params("DELETE FROM vault_secrets WHERE key = ?", params.view_of())?
+}
+
+pub fn mint_falq_jwt(secret: str, subject: str, scope: str, now_sec: i64, ttl_sec: i64) -> str fails { jwt.Error } {
+    let sb = std.bytes.of_str(secret)
+    let sk = jwt.SigningKey.hs256(sb.view_of())?
+    let hdr = jwt.Header.new(.HS256)
+    let claims = FalqTokenClaims {
+        sub: subject.clone(),
+        scope: scope.clone(),
+        exp: now_sec + ttl_sec,
+        iat: now_sec,
+    }
+    jwt.sign_typed<FalqTokenClaims>(hdr, claims, sk)?
+}
+
+pub fn verify_falq_jwt(token: str, secret: str, now_sec: i64) -> FalqTokenClaims fails { jwt.Error } {
+    let sb = std.bytes.of_str(secret)
+    let vk = jwt.VerifyingKey.hs256(sb.view_of())?
+    let val = jwt.Validation.new(.HS256, now_sec)
+    let decoded = jwt.verify_typed<FalqTokenClaims>(token, vk, val)?
+    decoded.payload
+}
+
+pub fn new_api_limiter(rps: u64, burst: u64) -> ratelimit.Limiter {
+    ratelimit.Limiter.new(ratelimit.Config.per_second(rps, burst))
+}

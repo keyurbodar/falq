@@ -1,4 +1,4 @@
-/// Built-in native Blood tools for `adk-blood` (`read_file`, `write_file`, `git_summary`, `unified_diff`).
+/// Built-in native Blood tools for `adk-blood` (`read_file`, `write_file`, `edit_file`, `bash`, `glob`, `grep`, `unified_diff`, `git_summary`).
 namespace agent
 
 @derive(std.Json)
@@ -13,6 +13,34 @@ priv struct WriteFileArgs {
 }
 
 @derive(std.Json)
+priv struct EditFileArgs {
+    pub path: str
+    pub old_str: str
+    pub new_str: str
+}
+
+@derive(std.Json)
+priv struct BashArgs {
+    pub command: str
+    pub cwd: str = ""
+    pub timeout_ms: u64 = 15000u64
+}
+
+@derive(std.Json)
+priv struct GlobArgs {
+    pub dir: str = "."
+    pub pattern: str = ""
+    pub max_results: u64 = 200u64
+}
+
+@derive(std.Json)
+priv struct GrepArgs {
+    pub dir: str = "."
+    pub pattern: str
+    pub max_matches: u64 = 100u64
+}
+
+@derive(std.Json)
 priv struct GitSummaryArgs {
     pub dir: str = "."
 }
@@ -23,6 +51,135 @@ priv struct DiffArgs {
     pub b: str
     pub label_a: str = "a"
     pub label_b: str = "b"
+}
+
+priv fn should_skip_dir(name: str) -> bool {
+    name == ".git" || name == ".blood" || name == "node_modules" || name == "target" || name == "bin"
+}
+
+priv fn walk_files_rec(dir: str, mut out: Vec<str>, limit: u64) needs { std.sys.Fs } {
+    if out.len() >= limit {
+        return
+    }
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => []
+    }
+    for e in entries {
+        if out.len() >= limit {
+            return
+        }
+        let child = if dir == "." {
+            e.name.clone()
+        } else {
+            "${dir}/${e.name}"
+        }
+        if e.kind == .Dir {
+            if !should_skip_dir(e.name) {
+                walk_files_rec(child, mut out, limit)
+            }
+        } else if e.kind == .File {
+            out.push(child)
+        }
+    }
+}
+
+pub fn run_glob(dir: str, pattern: str, max_results: u64) -> Vec<str> needs { std.sys.Fs } {
+    let lim = if max_results == 0u64 { 200u64 } else { max_results }
+    let all_files: Vec<str> = []
+    walk_files_rec(dir, mut all_files, lim * 4u64)
+    let matched: Vec<str> = []
+    for f in all_files {
+        if matched.len() >= lim {
+            break
+        }
+        if pattern.is_empty() || f.contains(pattern) {
+            matched.push(f.clone())
+        }
+    }
+    matched
+}
+
+pub fn run_grep(dir: str, pattern: str, max_matches: u64) -> Vec<str> needs { std.sys.Fs } fails { ToolError } {
+    let matcher = try {
+        regex.compile_pcre(pattern)?
+    } catch {
+        err => fail ToolError { tool: "grep", message: std.text.show(err) }
+    }
+    let lim = if max_matches == 0u64 { 100u64 } else { max_matches }
+    let files: Vec<str> = []
+    walk_files_rec(dir, mut files, 1000u64)
+    let hits: Vec<str> = []
+    for f in files {
+        if hits.len() >= lim {
+            break
+        }
+        let text_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(f)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+            std.Malformed { .. } => .None
+        }
+        let text = if text_opt is .Some(t) { t } else { continue }
+        let line_no: u64 = 0u64
+        for line in text.lines() {
+            line_no += 1u64
+            let lb = std.bytes.of_str(line)
+            if matcher.is_match(lb.view_of()) {
+                hits.push("${f}:${line_no}:${line}")
+                if hits.len() >= lim {
+                    break
+                }
+            }
+        }
+    }
+    hits
+}
+
+pub fn run_bash(command: str, cwd: str, timeout_ms: u64) -> str needs { std.sys.Process } fails { ToolError } {
+    let budget_ms = if timeout_ms == 0u64 { 15000u64 } else { timeout_ms }
+    let cmd = std.sys.Command {
+        program: "/bin/sh",
+        args: ["-c", command.clone()],
+        cwd: cwd.clone(),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: budget_ms * 1000000u64,
+    }
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => fail ToolError { tool: "bash", message: "process execution failed or timed out" }
+    }
+    let clean_out = strip_ansi(out.stdout)
+    let clean_err = strip_ansi(out.stderr)
+    let combined = if clean_err.is_empty() {
+        clean_out
+    } else if clean_out.is_empty() {
+        clean_err
+    } else {
+        "${clean_out}\n[stderr]\n${clean_err}"
+    }
+    let capped = if combined.len() > 32768u64 {
+        let end = combined.floor_char_boundary(32768u64)
+        "${combined[0..end]}\n... (truncated at 32KB)"
+    } else {
+        combined
+    }
+    let code_str = match out.status {
+        .Code { code } => "${code}"
+        .Signal { number } => "signal:${number}"
+        .Unknown => "unknown"
+    }
+    if out.timed_out {
+        return "[timed_out after ${out.elapsed_ms}ms]\n${capped}"
+    }
+    if code_str == "0" {
+        capped
+    } else {
+        "[exit=${code_str}]\n${capped}"
+    }
 }
 
 pub fn execute_fs_tool(call: ToolCall) -> str needs { std.sys.Fs } fails { ToolError } {
@@ -52,6 +209,52 @@ pub fn execute_fs_tool(call: ToolCall) -> str needs { std.sys.Fs } fails { ToolE
         }
         return "ok"
     }
+    if call.name == "edit_file" {
+        let args = try {
+            std.json.decode<EditFileArgs>(call.args_json)?
+        } catch {
+            std.json.Bad { .. } => fail ToolError { tool: "edit_file", message: "invalid json args" }
+        }
+        let before = try {
+            std.sys.Fs.read_text(args.path)?
+        } catch {
+            std.sys.IoError { .. } => fail ToolError { tool: "edit_file", message: "failed to read file" }
+            std.Malformed { .. } => fail ToolError { tool: "edit_file", message: "file is not valid utf-8" }
+        }
+        if !before.contains(args.old_str) {
+            fail ToolError { tool: "edit_file", message: "old_str not found in ${args.path}" }
+        }
+        let after = before.replace(args.old_str, args.new_str)
+        try {
+            std.sys.write_text(args.path, after)?
+        } catch {
+            std.sys.IoError { .. } => fail ToolError { tool: "edit_file", message: "failed to write edited file" }
+        }
+        return store.unified_diff(store.DiffInput {
+            a: before,
+            b: after,
+            label_a: args.path.clone(),
+            label_b: args.path,
+        })
+    }
+    if call.name == "glob" {
+        let args = try {
+            std.json.decode<GlobArgs>(call.args_json)?
+        } catch {
+            std.json.Bad { .. } => GlobArgs {}
+        }
+        let files = run_glob(args.dir, args.pattern, args.max_results)
+        return std.text.join(files, "\n")
+    }
+    if call.name == "grep" {
+        let args = try {
+            std.json.decode<GrepArgs>(call.args_json)?
+        } catch {
+            std.json.Bad { .. } => fail ToolError { tool: "grep", message: "invalid json args" }
+        }
+        let hits = run_grep(args.dir, args.pattern, args.max_matches)?
+        return std.text.join(hits, "\n")
+    }
     if call.name == "unified_diff" {
         let args = try {
             std.json.decode<DiffArgs>(call.args_json)?
@@ -68,7 +271,19 @@ pub fn execute_fs_tool(call: ToolCall) -> str needs { std.sys.Fs } fails { ToolE
     fail ToolError { tool: call.name.clone(), message: "unknown tool" }
 }
 
-pub fn execute_native_tool(call: ToolCall) -> str needs { std.sys.Fs } fails { ToolError } {
+pub fn execute_agent_tool(call: ToolCall) -> str needs { std.sys.Fs, std.sys.Process } fails { ToolError } {
+    if call.name == "bash" {
+        let args = try {
+            std.json.decode<BashArgs>(call.args_json)?
+        } catch {
+            std.json.Bad { .. } => fail ToolError { tool: "bash", message: "invalid json args" }
+        }
+        return run_bash(args.command, args.cwd, args.timeout_ms)?
+    }
+    execute_fs_tool(call)?
+}
+
+pub fn execute_native_tool(call: ToolCall) -> str needs { std.sys.Fs, std.sys.Process } fails { ToolError } {
     if call.name == "git_summary" {
         let args = try {
             std.json.decode<GitSummaryArgs>(call.args_json)?
@@ -83,5 +298,5 @@ pub fn execute_native_tool(call: ToolCall) -> str needs { std.sys.Fs } fails { T
         }
         return std.json.encode(sum)
     }
-    execute_fs_tool(call)?
+    execute_agent_tool(call)?
 }

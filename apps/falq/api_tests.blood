@@ -1,6 +1,6 @@
-namespace kiko
+namespace falq
 
-test "KikoApi serves health, commands, diff, persistent threads, cross-VPS fork, projects, and decimal usage over Loopback" {
+test "FalqApi serves health, commands, diff, persistent threads, cross-VPS fork, projects, and decimal usage over Loopback" {
     provide { std.sys.Host } {
         let db = store.Store.open_memory()?
         let shared = std.sync.Shared.new_mutex<store.Store>(move db)
@@ -9,13 +9,13 @@ test "KikoApi serves health, commands, diff, persistent threads, cross-VPS fork,
                 s.close()
             })
         }
-        provide { KikoApiLive(shared), KikoApi.App, http.Call.Loopback } {
+        provide { FalqApiLive(shared), FalqApi.App, http.Call.Loopback } {
             let h_resp = http.Call.execute(http.ClientRequest.get("http://local/api/v1/health"))?
             assert h_resp.status == 200u16
             let h_str = std.text.from_utf8_slice(h_resp.body.view_of()) ?? ""
             let health = std.json.decode<HealthReply>(h_str)?
             assert health.status == "ok"
-            assert health.engine == "kiko-blood"
+            assert health.engine == "falq-blood"
 
             let c_resp = http.Call.execute(http.ClientRequest.get("http://local/api/v1/commands"))?
             assert c_resp.status == 200u16
@@ -38,7 +38,7 @@ test "KikoApi serves health, commands, diff, persistent threads, cross-VPS fork,
 
             let create_req = http.ClientRequest.post("http://local/api/v1/threads").with_json(store.ThreadRow {
                 id: "thr-api-1",
-                title: "Build Kiko",
+                title: "Build Falq",
                 cwd: "/repo",
                 model: "opencode-go/muse-ember-1.1",
                 harness: "adk",
@@ -91,7 +91,7 @@ test "KikoApi serves health, commands, diff, persistent threads, cross-VPS fork,
 
             let proj_resp = http.Call.execute(http.ClientRequest.post("http://local/api/v1/projects").with_json(store.ProjectRow {
                 id: "proj-1",
-                name: "kiko-blood",
+                name: "falq",
                 cwd: "/repo",
                 machine_id: "local",
                 setup_script: "",

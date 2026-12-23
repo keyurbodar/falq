@@ -1,4 +1,4 @@
-namespace kiko
+namespace falq
 
 priv layer LocalTools: agent.ToolRunner needs { std.sys.Fs } {
     fn execute(call: agent.ToolCall) -> str fails { agent.ToolError } {
@@ -16,9 +16,9 @@ pub fn main() -> u8 {
             } else {
                 4243u16
             }
-            let db_path = std.sys.Env.var("KIKO_DB") ?? ".kiko-blood.db"
+            let db_path = std.sys.Env.var("FALQ_DB") ?? ".falq.db"
             try {
-                let _ = std.sys.Stdio.write_out("kiko-blood serving on 127.0.0.1:${port} (db=${db_path})\n")?
+                let _ = std.sys.Stdio.write_out("falq serving on 127.0.0.1:${port} (db=${db_path})\n")?
             } catch {
                 std.sys.IoError { .. } => {
                     std.sys.Stdio.eprintln("stdio write error")
@@ -34,7 +34,7 @@ pub fn main() -> u8 {
                     })
                 }
                 try {
-                    provide { KikoApiLive(shared), KikoApi.App } {
+                    provide { FalqApiLive(shared), FalqApi.App } {
                         http.serve(port)?
                     }
                     true
@@ -51,7 +51,7 @@ pub fn main() -> u8 {
             } catch {
                 e => {
                     let _ = e
-                    std.sys.Stdio.eprintln("kiko store open error")
+                    std.sys.Stdio.eprintln("falq store open error")
                     false
                 }
             }
@@ -61,7 +61,7 @@ pub fn main() -> u8 {
         if args.len() > 0u64 && args[0] == "ask" {
             let prompt = if args.len() > 1u64 { args[1].clone() } else { "Say hi in 5 words." }
             let home = std.sys.Env.var("HOME") ?? ""
-            let cfg_path = std.sys.Env.var("KIKO_CONFIG") ?? "${home}/.config/kiko-preview/config.toml"
+            let cfg_path = std.sys.Env.var("FALQ_CONFIG") ?? "${home}/.config/kiko-preview/config.toml"
             let ok_ask = provide { http.Client.Host, http.Call.FromClient } {
                 try {
                     let cfg = store.Config.load_file(cfg_path)?
@@ -72,12 +72,12 @@ pub fn main() -> u8 {
                             api_key: ep.api_key.clone(),
                             model: ep.model.clone(),
                             session_header: ep.session_header.clone(),
-                            session_id: "kiko-blood-cli-session",
+                            session_id: "falq-cli-session",
                         }
                         let req = agent.TurnRequest {
                             thread_id: "cli-ask",
                             model: ep.model.clone(),
-                            system_prompt: "You are Kiko, a concise AI assistant running natively on Blood.",
+                            system_prompt: "You are Falq, a concise AI assistant running natively on Blood.",
                             prompt: prompt,
                             interaction_mode: "default",
                             max_steps: 4u64,
@@ -268,7 +268,7 @@ pub fn main() -> u8 {
             }
         }
         if ok {
-            if (try std.sys.Stdio.write_out("kiko-blood ready\n")).is_ok() {
+            if (try std.sys.Stdio.write_out("falq ready\n")).is_ok() {
                 0u8
             } else {
                 1u8

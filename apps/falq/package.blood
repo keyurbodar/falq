@@ -1,6 +1,6 @@
 Package {
-    name: "kiko"
-    entry: "kiko.main"
+    name: "falq"
+    entry: "falq.main"
     deps: [
         Dep { name: "durable" }
         Dep { name: "store", caps: [.Clock, .Fs, .Env, .Stdio], allow_ffi: true }

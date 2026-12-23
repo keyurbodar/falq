@@ -37,7 +37,7 @@ pub struct AgentConfig {
 
 @derive(std.Json, Eq, Show)
 pub struct Config {
-    pub data_dir: str = ".kiko-blood"
+    pub data_dir: str = ".falq"
     pub server: ServerConfig = ServerConfig {}
     pub agent: AgentConfig = AgentConfig {}
     pub providers: Map<str, ProviderConfig> = Map.new()
@@ -143,7 +143,7 @@ pub fn Config.parse_toml(src: str) -> Config fails { toml.Error } {
     }
 
     Config {
-        data_dir: tbl_str(root, "data_dir", ".kiko-blood"),
+        data_dir: tbl_str(root, "data_dir", ".falq"),
         server: srv,
         agent: ag,
         providers: providers,

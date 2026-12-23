@@ -56,7 +56,7 @@ test "adk-blood multi-step tool loop runs deterministically via compile-time eff
         let out = run_turn(TurnRequest {
             thread_id: "thr-1",
             model: "opencode-go/kimi-k2.5",
-            system_prompt: "You are Kiko.",
+            system_prompt: "You are Falq.",
             prompt: "Inspect README.md",
         }, [])?
         assert out.text == "All done!"
@@ -73,7 +73,7 @@ test "adk-blood plan interaction_mode blocks mutating tools structurally" {
         let out = run_turn(TurnRequest {
             thread_id: "thr-plan",
             model: "opencode-go/kimi-k2.5",
-            system_prompt: "You are Kiko.",
+            system_prompt: "You are Falq.",
             prompt: "Write a file",
             interaction_mode: "plan",
         }, [])?

@@ -1,4 +1,4 @@
-namespace kiko_node
+namespace falq_node
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
@@ -10,18 +10,18 @@ pub fn main() -> u8 {
             4244u16
         }
         let ok = try {
-            let _ = std.sys.Stdio.write_out("kiko-node listening on 127.0.0.1:${port}\n")?
+            let _ = std.sys.Stdio.write_out("falq-node listening on 127.0.0.1:${port}\n")?
             provide { NodeApiLive, NodeApi.App } {
                 http.serve(port)?
             }
             true
         } catch {
             std.sys.IoError { .. } => {
-                std.sys.Stdio.eprintln("kiko-node io error")
+                std.sys.Stdio.eprintln("falq-node io error")
                 false
             }
             err => {
-                std.sys.Stdio.eprintln("kiko-node error: ${std.text.show(err)}")
+                std.sys.Stdio.eprintln("falq-node error: ${std.text.show(err)}")
                 false
             }
         }

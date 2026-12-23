@@ -1,5 +1,5 @@
-/// Lean remote VPS worker daemon (`kiko-node`) exposing `@derive(http.Api)` file & diff endpoints.
-namespace kiko_node
+/// Lean remote VPS worker daemon (`falq-node`) exposing `@derive(http.Api)` file & diff endpoints.
+namespace falq_node
 
 @derive(std.Json, Eq, Show)
 pub struct NodeHealth {
@@ -64,7 +64,7 @@ pub layer NodeApiLive: NodeApi needs { std.sys.Fs } {
     fn health() -> NodeHealth {
         NodeHealth {
             status: "ok",
-            role: "kiko-node",
+            role: "falq-node",
             capabilities: ["fs.read", "fs.write", "diff"],
         }
     }

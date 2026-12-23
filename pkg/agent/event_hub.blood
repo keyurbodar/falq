@@ -1,4 +1,4 @@
-/// Thread-safe SSE EventHub backed by DoS-proof `std.SecureMap`, monotonic `seq` IDs, coalesced text deltas, and `Last-Event-ID` cursor replay.
+/// Thread-safe SSE EventHub backed by `pkg/realtime.Broker` (`std.SecureMap`, `(epoch, offset)` recovery, and W-TinyLFU idempotency).
 namespace agent
 
 @derive(std.Json)
@@ -28,60 +28,39 @@ priv struct TurnDoneWire {
     pub cache_read_tokens: i64
 }
 
-pub struct SequencedFrame {
-    pub seq: u64
-    pub event_name: str
-    pub data_json: str
-}
-
 pub struct EventHubState {
-    pub next_seq: u64
-    pub streams: std.SecureMap<str, Vec<SequencedFrame>>
+    pub broker: realtime.Broker
 }
 
-pub fn EventHubState.new() -> EventHubState needs { std.sys.Random } fails { std.sys.IoError } {
-    EventHubState { next_seq: 1u64, streams: std.SecureMap.new()? }
+pub fn EventHubState.new(epoch: str = "falq-epoch-1") -> EventHubState needs { std.sys.Random } fails { std.sys.IoError } {
+    let b_res = try {
+        realtime.Broker.new(epoch, 256u64)?
+    } catch {
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind: kind, path: path }
+        _ => fail std.sys.IoError { kind: .Other { code: 0i32 }, path: "realtime.broker" }
+    }
+    EventHubState { broker: move b_res }
 }
 
-pub fn EventHubState.push_frame(mut st: EventHubState, thread_id: str, event_name: str, data_json: str) {
-    let seq = st.next_seq
-    st.next_seq += 1u64
-    let frame = SequencedFrame {
-        seq: seq,
-        event_name: event_name.clone(),
+pub fn EventHubState.push_frame(mut st: EventHubState, thread_id: str, event_name: str, data_json: str) needs { std.sys.Clock } {
+    let _ = st.broker.publish(realtime.PublishInput {
+        channel: thread_id.clone(),
+        event: event_name.clone(),
         data_json: data_json.clone(),
+    })
+}
+
+pub fn EventHubState.render_sse_recover(st: EventHubState, thread_id: str, after_seq: u64, client_epoch: str) -> (str, str) {
+    let rec = st.broker.recover(thread_id, after_seq, client_epoch)
+    if rec.epoch_mismatch {
+        return (rec.pos.epoch.clone(), "event: epoch_reset\ndata: {\"epoch\":\"${rec.pos.epoch}\"}\n\n")
     }
-    let existing_opt = st.streams.remove(thread_id)
-    let mut_vec: Vec<SequencedFrame> = if existing_opt is .Some(v) { v } else { Vec.with_capacity(16u64) }
-    if mut_vec.len() >= 256u64 {
-        mut_vec.reverse()
-        let popped = try {
-            mut_vec.pop()?
-            true
-        } catch {
-            std.NotFound { .. } => false
-        }
-        let _ = popped
-        mut_vec.reverse()
-    }
-    mut_vec.push(frame)
-    st.streams.insert(thread_id.clone(), mut_vec)
+    (rec.pos.epoch.clone(), realtime.format_publications_sse(rec.pubs.view_of(), rec.pos.epoch))
 }
 
 pub fn EventHubState.render_sse_since(st: EventHubState, thread_id: str, after_seq: u64) -> str {
-    let frames_opt = st.streams.get_view(thread_id)
-    if frames_opt is .Some(frames) {
-        let out: Vec<str> = []
-        for f in frames.view_of() {
-            if f.seq > after_seq {
-                out.push("id: ${f.seq}\nevent: ${f.event_name}\ndata: ${f.data_json}\n\n")
-            }
-        }
-        if !out.is_empty() {
-            return std.text.join(out, "")
-        }
-    }
-    ": connected\n\n"
+    let (_, body) = st.render_sse_recover(thread_id, after_seq, "")
+    body
 }
 
 pub fn EventHubState.render_sse(st: EventHubState, thread_id: str) -> str {
@@ -91,7 +70,7 @@ pub fn EventHubState.render_sse(st: EventHubState, thread_id: str) -> str {
 pub layer HubEventSink(
     thread_id: str,
     hub: std.sync.Shared<std.sync.Mutex<EventHubState>>,
-): EventSink {
+): EventSink needs { std.sys.Clock } {
     fn emit(ev: Event) {
         let (ev_name, payload) = match ev {
             .TextDelta { text } => ("text_delta", std.json.encode(TextDeltaWire { text: text.clone() }))

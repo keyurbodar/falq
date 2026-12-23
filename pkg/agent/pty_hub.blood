@@ -1,4 +1,4 @@
-/// Multi-terminal session manager backed by DoS-proof `std.SecureMap` and persistent live `pkg/vt.Terminal` instances (incremental feed, zero full-log re-emulation).
+/// Multi-terminal session manager backed by DoS-proof `std.SecureMap`, persistent live OS `pkg/pty.Pty` shells, and incremental `pkg/vt.Terminal` rendering.
 namespace agent
 
 @derive(std.Json, Eq, Show)
@@ -15,6 +15,7 @@ pub struct TermEntry {
     pub rows: u64
     pub cols: u64
     pub term: vt.Terminal
+    pub pty_handle: u64
 }
 
 pub struct TerminalHubState {
@@ -25,92 +26,145 @@ pub fn TerminalHubState.new() -> TerminalHubState needs { std.sys.Random } fails
     TerminalHubState { sessions: std.SecureMap.new()? }
 }
 
-pub fn TerminalHubState.open(mut st: TerminalHubState, id: str, cwd: str, rows: u64, cols: u64) -> TerminalInfo {
+priv fn drain_pty_into_vt(mut p: pty.Pty, mut t: vt.Terminal, max_reads: u64) needs { pty.PtySys, std.os.Libc } {
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    let i: u64 = 0u64
+    while i < max_reads {
+        buf.clear()
+        let n = try {
+            p.read_within(mut buf, std.time.millis(50i64))?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if n == 0u64 {
+            break
+        }
+        let chunk = std.text.from_utf8_slice(buf.view_of()) ?? ""
+        t.feed_str(chunk)
+        i += 1u64
+    }
+}
+
+priv fn close_pty_handle(h: u64) needs { pty.PtySys, std.os.Libc } {
+    if h != 0u64 {
+        if std.hot.try_box_take<pty.Pty>(h) is .Some(p) {
+            let _ = pty.Pty.kill_and_close(move p)
+        }
+    }
+}
+
+pub fn TerminalHubState.open(
+    mut st: TerminalHubState,
+    id: str,
+    cwd: str,
+    rows: u64,
+    cols: u64,
+) -> TerminalInfo needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
     let r = if rows == 0u64 { 24u64 } else { rows }
     let c = if cols == 0u64 { 80u64 } else { cols }
+    if st.sessions.remove(id) is .Some(old) {
+        close_pty_handle(old.pty_handle)
+    }
+    let opts = pty.SpawnOptions {
+        cwd: cwd.clone(),
+        size: pty.WinSize.new(r.to_u16(), c.to_u16()),
+    }
+    let p = pty.Pty.spawn("/bin/sh", [], opts)?
+    let t = vt.Terminal.new(r, c)
+    drain_pty_into_vt(mut p, mut t, 4u64)
+    let handle = match std.hot.try_box_new_shared<pty.Pty>(move p) {
+        .Ok(h) => h
+        .Err(p_back) => {
+            let _ = pty.Pty.kill_and_close(move p_back)
+            fail std.sys.IoError { kind: .Other { code: 0i32 }, path: "pty.box_full" }
+        }
+    }
     st.sessions.insert(id.clone(), TermEntry {
         id: id.clone(),
         cwd: cwd.clone(),
         rows: r,
         cols: c,
-        term: vt.Terminal.new(r, c),
+        term: t,
+        pty_handle: handle,
     })
     TerminalInfo { id: id.clone(), cwd: cwd.clone(), rows: r, cols: c }
 }
 
-pub fn TerminalHubState.resize(mut st: TerminalHubState, id: str, rows: u64, cols: u64) -> bool {
+pub fn TerminalHubState.resize(
+    mut st: TerminalHubState,
+    id: str,
+    rows: u64,
+    cols: u64,
+) -> bool needs { pty.PtySys } {
     if st.sessions.remove(id) is .Some(entry) {
         let r = if rows == 0u64 { entry.rows } else { rows }
         let c = if cols == 0u64 { entry.cols } else { cols }
         let t = entry.term
         t.resize(r, c)
+        let _ = std.hot.try_with_box_mut<pty.Pty, bool>(entry.pty_handle, |mut p: pty.Pty| -> bool {
+            try {
+                p.resize(pty.WinSize.new(r.to_u16(), c.to_u16()))?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+        })
         st.sessions.insert(id.clone(), TermEntry {
             id: entry.id,
             cwd: entry.cwd,
             rows: r,
             cols: c,
             term: t,
+            pty_handle: entry.pty_handle,
         })
         return true
     }
     false
 }
 
-pub fn TerminalHubState.exec_in(mut st: TerminalHubState, id: str, command: str, timeout_ms: u64) -> str needs { std.sys.Process } fails { ToolError } {
+pub fn TerminalHubState.exec_in(
+    mut st: TerminalHubState,
+    id: str,
+    command: str,
+    timeout_ms: u64,
+) -> str needs { pty.PtySys, std.os.Libc } fails { ToolError } {
     let entry_opt = st.sessions.remove(id)
     let entry = if entry_opt is .Some(e) {
         e
     } else {
         fail ToolError { tool: "terminal", message: "terminal session not found: ${id}" }
     }
-    let budget_ms = if timeout_ms == 0u64 { 15000u64 } else { timeout_ms }
-    let trimmed_cmd = command.trim()
-    let next_cwd = entry.cwd.clone()
-    let exec_cmd = if trimmed_cmd.starts_with("cd ") {
-        let target = trimmed_cmd[3..trimmed_cmd.len()].trim()
-        "cd '${target}' && pwd"
-    } else {
-        command.clone()
-    }
-    let cmd = std.sys.Command {
-        program: "/bin/sh",
-        args: ["-c", exec_cmd],
-        cwd: entry.cwd.clone(),
-        stdout: .Capture,
-        stderr: .Capture,
-        timeout_ns: budget_ms * 1000000u64,
-    }
-    let out_res: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
-    match out_res {
-        .Err(_) => {
-            st.sessions.insert(id.clone(), entry)
-            fail ToolError { tool: "terminal", message: "terminal exec failed or timed out" }
+    let line = "${command}\n"
+    let payload = std.bytes.of_str(line)
+    let t = entry.term
+    let max_reads: u64 = if timeout_ms > 0u64 && timeout_ms < 2000u64 { 12u64 } else { 24u64 }
+    let exec_res = std.hot.try_with_box_mut<pty.Pty, bool>(entry.pty_handle, |mut p: pty.Pty| -> bool {
+        let wrote = try {
+            p.write_all(payload.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
         }
-        .Ok(out) => {
-            if trimmed_cmd.starts_with("cd ") {
-                let resolved = out.stdout.trim()
-                if !resolved.is_empty() {
-                    next_cwd = resolved
-                }
-            }
-            let chunk = if out.stderr.is_empty() {
-                out.stdout
-            } else {
-                "${out.stdout}\r\n${out.stderr}"
-            }
-            let t = entry.term
-            t.feed_str("$ ${command}\r\n${chunk}\r\n")
-            let screen = vt.format_terminal_plain(t, 0u64)
-            st.sessions.insert(id.clone(), TermEntry {
-                id: entry.id,
-                cwd: next_cwd,
-                rows: entry.rows,
-                cols: entry.cols,
-                term: t,
-            })
-            screen
+        if !wrote {
+            return false
         }
+        drain_pty_into_vt(mut p, mut t, max_reads)
+        true
+    })
+    let ok = if exec_res is .Some(v) { v } else { false }
+    let screen = vt.format_terminal_plain(t, 0u64)
+    st.sessions.insert(id.clone(), TermEntry {
+        id: entry.id,
+        cwd: entry.cwd,
+        rows: entry.rows,
+        cols: entry.cols,
+        term: t,
+        pty_handle: entry.pty_handle,
+    })
+    if !ok {
+        fail ToolError { tool: "terminal", message: "failed writing to live PTY" }
     }
+    screen
 }
 
 pub fn TerminalHubState.screen_plain(st: TerminalHubState, id: str) -> Option<str> {
@@ -120,8 +174,24 @@ pub fn TerminalHubState.screen_plain(st: TerminalHubState, id: str) -> Option<st
     .None
 }
 
-pub fn TerminalHubState.close(mut st: TerminalHubState, id: str) -> bool {
-    st.sessions.remove(id).is_some()
+pub fn TerminalHubState.close(mut st: TerminalHubState, id: str) -> bool needs { pty.PtySys, std.os.Libc } {
+    if st.sessions.remove(id) is .Some(entry) {
+        close_pty_handle(entry.pty_handle)
+        return true
+    }
+    false
+}
+
+pub fn TerminalHubState.close_all(move st: TerminalHubState) needs { pty.PtySys, std.os.Libc } {
+    let keys: Vec<str> = []
+    for k in st.sessions.keys_view() {
+        keys.push(k.clone())
+    }
+    for k in keys {
+        if st.sessions.remove(k) is .Some(entry) {
+            close_pty_handle(entry.pty_handle)
+        }
+    }
 }
 
 pub fn TerminalHubState.list(st: TerminalHubState) -> Vec<TerminalInfo> {

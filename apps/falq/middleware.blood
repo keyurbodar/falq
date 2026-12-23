@@ -75,10 +75,13 @@ pub layer FalqMiddlewareApp(
             } else {
                 0u64
             }
-            let sse_body = std.sync.Shared.with_mutex<agent.EventHubState, str>(hub, |mut st: agent.EventHubState| -> str {
-                st.render_sse_since(tid, after_seq)
+            let client_epoch = req.header("X-Falq-Epoch") ?? ""
+            let (epoch, sse_body) = std.sync.Shared.with_mutex<agent.EventHubState, (str, str)>(hub, |mut st: agent.EventHubState| -> (str, str) {
+                st.render_sse_recover(tid, after_seq, client_epoch)
             })
-            return http.Response.text(200u16, sse_body).with_content_type("text/event-stream")
+            return http.Response.text(200u16, sse_body)
+                .with_content_type("text/event-stream")
+                .with_header("X-Falq-Epoch", epoch)
         }
 
         if req.route_id == 9902u32 {

@@ -34,10 +34,16 @@ test "FalqApi serves threads, durable /send idempotency, machines+JWT, routines,
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new()?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new()?)
-        defer { std.sync.Shared.release_mutex<agent.TerminalHubState>(move terms) }
+        defer {
+            provide { pty.PtySys, std.os.Libc } {
+                std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, |move t: agent.TerminalHubState| {
+                    t.close_all()
+                })
+            }
+        }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(6u64)?)
         defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
-        provide { MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}), http.Call.FromClient } {
+        provide { pty.PtySys, std.os.Libc, std.tasks.Tasks.Deterministic, MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}), http.Call.FromClient } {
             provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents), FalqApi.App } {
                 provide { http.Call.Loopback } {
             let h_resp = http.Call.execute(http.ClientRequest.get("http://local/api/v1/health"))?
@@ -175,10 +181,16 @@ test "FalqApi serves 3-tier memory, lazy MCP gateway, plugins, plugin-scoped vau
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new()?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new()?)
-        defer { std.sync.Shared.release_mutex<agent.TerminalHubState>(move terms) }
+        defer {
+            provide { pty.PtySys, std.os.Libc } {
+                std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, |move t: agent.TerminalHubState| {
+                    t.close_all()
+                })
+            }
+        }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(6u64)?)
         defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
-        provide { MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}), http.Call.FromClient } {
+        provide { pty.PtySys, std.os.Libc, std.tasks.Tasks.Deterministic, MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}), http.Call.FromClient } {
             provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents), FalqApi.App } {
                 provide { http.Call.Loopback } {
             let _ = http.Call.execute(http.ClientRequest.post("http://local/api/v1/memory/core").with_json(store.CoreMemoryBlock {
@@ -274,7 +286,13 @@ test "Phase R1-R4: Auth/GCRA middleware (401/200/429), live SSE stream, VT100 te
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new()?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new()?)
-        defer { std.sync.Shared.release_mutex<agent.TerminalHubState>(move terms) }
+        defer {
+            provide { pty.PtySys, std.os.Libc } {
+                std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, |move t: agent.TerminalHubState| {
+                    t.close_all()
+                })
+            }
+        }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(4u64)?)
         defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
         let lim = std.sync.Shared.new_mutex<ratelimit.Limiter>(store.new_api_limiter(50u64, 50u64))
@@ -283,7 +301,7 @@ test "Phase R1-R4: Auth/GCRA middleware (401/200/429), live SSE stream, VT100 te
         defer { FalqMetrics.close(move m) }
         let access_key = "falq-secret-key"
 
-        provide { pty.PtySys, std.os.Libc, MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}), http.Call.FromClient } {
+        provide { pty.PtySys, std.os.Libc, std.tasks.Tasks.Deterministic, MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}), http.Call.FromClient } {
             provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents), FalqApi.App } {
                 provide { FalqMiddlewareApp(access_key, jsec, lim, hub, m) } {
                     provide { http.Call.Loopback } {
@@ -316,11 +334,28 @@ test "Phase R1-R4: Auth/GCRA middleware (401/200/429), live SSE stream, VT100 te
                     )?
                     let t_exec = http.Call.execute(
                         http.ClientRequest.post("http://local/api/v1/terminals/term-1/exec")
-                            .with_json(TerminalExecRequest { command: "printf '\\033[32mVT-TERM-OK\\033[0m'" })
+                            .with_json(TerminalExecRequest { command: "export FALQ_PTY_VAR=PERSIST_OK; printf '\\033[32mVT-TERM-OK\\033[0m\\n'" })
                             .with_bearer(access_key)?,
                     )?
                     let scr = std.json.decode<TerminalScreenReply>(std.text.from_utf8_slice(t_exec.body.view_of()) ?? "")?
                     assert scr.found && scr.screen.contains("VT-TERM-OK")
+
+                    let t_exec2 = http.Call.execute(
+                        http.ClientRequest.post("http://local/api/v1/terminals/term-1/exec")
+                            .with_json(TerminalExecRequest { command: "echo STATE:$$FALQ_PTY_VAR" })
+                            .with_bearer(access_key)?,
+                    )?
+                    let scr2 = std.json.decode<TerminalScreenReply>(std.text.from_utf8_slice(t_exec2.body.view_of()) ?? "")?
+                    assert scr2.found && scr2.screen.contains("STATE:PERSIST_OK")
+
+                    let stale_sse = http.Call.execute(
+                        http.ClientRequest.get("http://local/api/v1/threads/thr-sse/stream")
+                            .with_header("X-Falq-Epoch", "old-stale-epoch")
+                            .with_bearer(access_key)?,
+                    )?
+                    assert stale_sse.status == 200u16
+                    let stale_text = std.text.from_utf8_slice(stale_sse.body.view_of()) ?? ""
+                    assert stale_text.contains("event: epoch_reset")
 
                     let sub_resp = http.Call.execute(
                         http.ClientRequest.post("http://local/api/v1/subagents/delegate")
@@ -408,5 +443,57 @@ test "real OS pkg/pty spawns live Linux shell feeding pkg/vt.Terminal and cleans
         let res = agent.run_live_pty("printf '\\033[36mREAL-OS-PTY-OK\\033[0m\\n'", ".", 10u16, 60u16)?
         assert res.exit_code == 0i64
         assert res.screen.contains("REAL-OS-PTY-OK")
+    }
+}
+
+priv layer CountingLlm(calls: std.sync.Shared<std.sync.Atomic<u64>>): agent.Llm {
+    fn complete(model: str, system_prompt: str, messages: [agent.Message]) -> agent.LlmReply fails { agent.LlmError } {
+        let _ = model
+        let _ = system_prompt
+        let _ = messages
+        let n = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(calls, |a: std.sync.Atomic<u64>| -> u64 {
+            a.fetch_add(1u64, std.sync.Ordering.Relaxed) + 1u64
+        })
+        agent.LlmReply {
+            text: "durable-step-reply-${n}",
+            thinking: "",
+            tool_calls: [],
+            usage: agent.TokenUsage { input_tokens: 5i64, output_tokens: 3i64 },
+        }
+    }
+}
+
+test "DBOS-grade SqliteStepStore replays memoized steps on crash recovery with zero duplicate LLM calls" {
+    provide { std.sys.Host } {
+        let db = store.Store.open_memory()?
+        let shared = std.sync.Shared.new_mutex<store.Store>(move db)
+        defer {
+            std.sync.Shared.release_mutex_with<store.Store>(move shared, |move s: store.Store| {
+                s.close()
+            })
+        }
+        let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new()?)
+        defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
+        let calls = std.sync.Shared.new_atomic<u64>(0u64)
+        defer { std.sync.Shared.release_atomic<u64>(move calls) }
+
+        let empty_hist: Vec<agent.Message> = []
+        let req = agent.TurnRequest {
+            thread_id: "thr-durable",
+            model: "test",
+            system_prompt: "sys",
+            prompt: "hello",
+            max_steps: 4u64,
+        }
+        provide { CountingLlm(calls), MockTurnTools, agent.HubEventSink("thr-durable", hub), SqliteStepStore(shared) } {
+            let r1 = agent.run_turn_durable(req, "wf-crash-1", empty_hist.view_of())?
+            assert r1.text == "durable-step-reply-1"
+            let r2 = agent.run_turn_durable(req, "wf-crash-1", empty_hist.view_of())?
+            assert r2.text == "durable-step-reply-1"
+        }
+        let total_calls = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(calls, |a: std.sync.Atomic<u64>| -> u64 {
+            a.load(std.sync.Ordering.Relaxed)
+        })
+        assert total_calls == 1u64
     }
 }

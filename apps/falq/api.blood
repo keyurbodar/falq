@@ -179,7 +179,7 @@ pub layer FalqApiLive(
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
     terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
     subagents: std.sync.Shared<std.sync.Mutex<agent.SubagentHubState>>,
-): FalqApi needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.Call, agent.Llm, agent.ToolRunner } {
+): FalqApi needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, pty.PtySys, std.os.Libc, std.tasks.Tasks, http.Call, agent.Llm, agent.ToolRunner } {
     fn health() -> HealthReply {
         HealthReply {
             status: "ok",
@@ -484,12 +484,12 @@ pub layer FalqApiLive(
                     ""
                 }
             }
-            provide { agent.RemoteNodeTools(remote_ep, node_tok), agent.HubEventSink(id.clone(), hub) } {
-                try agent.run_turn(req, hist_msgs.view_of())
+            provide { agent.RemoteNodeTools(remote_ep, node_tok), agent.HubEventSink(id.clone(), hub), SqliteStepStore(db_ref) } {
+                try agent.run_turn_durable(req, turn_id, hist_msgs.view_of())
             }
         } else {
-            provide { FalqServerTools(id.clone(), db_ref, subagents, hub), agent.HubEventSink(id.clone(), hub) } {
-                try agent.run_turn(req, hist_msgs.view_of())
+            provide { FalqServerTools(id.clone(), db_ref, subagents, hub), agent.HubEventSink(id.clone(), hub), SqliteStepStore(db_ref) } {
+                try agent.run_turn_durable(req, turn_id, hist_msgs.view_of())
             }
         }
         let end_ms = std.sys.Clock.wall().ns / 1000000i64
@@ -1107,7 +1107,11 @@ pub layer FalqApiLive(
 
     fn open_terminal(body: TerminalOpenRequest) -> agent.TerminalInfo {
         std.sync.Shared.with_mutex<agent.TerminalHubState, agent.TerminalInfo>(terms, |mut st: agent.TerminalHubState| -> agent.TerminalInfo {
-            st.open(body.id, body.cwd, body.rows, body.cols)
+            try {
+                st.open(body.id.clone(), body.cwd.clone(), body.rows, body.cols)?
+            } catch {
+                std.sys.IoError { .. } => agent.TerminalInfo { id: body.id.clone(), cwd: body.cwd.clone(), rows: body.rows, cols: body.cols }
+            }
         })
     }
 
@@ -1202,8 +1206,13 @@ pub layer FalqApiLive(
             interaction_mode: "default",
             max_steps: 8u64,
         }
-        let res: Result<agent.TurnOutcome, agent.LlmError> = provide { agent.HubEventSink(body.parent_thread_id.clone(), hub) } {
-            try agent.run_turn(req, empty_hist.view_of())
+        let res: Result<agent.TurnOutcome, agent.LlmError> = scope(max_concurrency = 4u64) {
+            let task = fork {
+                provide { agent.HubEventSink(body.parent_thread_id.clone(), hub), SqliteStepStore(db_ref) } {
+                    try agent.run_turn_durable(req, "sub:${body.task_id}", empty_hist.view_of())
+                }
+            }
+            std.tasks.Task.join_ok(move task)
         }
         let final_rec = std.sync.Shared.with_mutex<agent.SubagentHubState, Option<agent.SubagentTaskRecord>>(subagents, |mut st: agent.SubagentHubState| -> Option<agent.SubagentTaskRecord> {
             match res {

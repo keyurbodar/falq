@@ -33,7 +33,7 @@ pub struct TokenUsage {
     pub cost_micro_usd: i64 = 0i64
 }
 
-@derive(Eq, Show)
+@derive(std.Json, Eq, Show)
 pub struct LlmReply {
     pub text: str
     pub thinking: str
@@ -72,6 +72,25 @@ pub service ToolRunner {
 
 pub service EventSink {
     fn emit(ev: Event)
+}
+
+pub service StepStore {
+    fn load_step(workflow_id: str, step_id: i64) -> Option<str>
+    fn save_step(workflow_id: str, step_id: i64, step_name: str, output_json: str)
+}
+
+pub layer NoopStepStore: StepStore {
+    fn load_step(workflow_id: str, step_id: i64) -> Option<str> {
+        let _ = workflow_id
+        let _ = step_id
+        .None
+    }
+    fn save_step(workflow_id: str, step_id: i64, step_name: str, output_json: str) {
+        let _ = workflow_id
+        let _ = step_id
+        let _ = step_name
+        let _ = output_json
+    }
 }
 
 @derive(Eq, Show)
@@ -137,6 +156,16 @@ priv fn complete_with_retry(
 }
 
 pub fn run_turn(req: TurnRequest, history: [Message]) -> TurnOutcome needs { Llm, ToolRunner, EventSink } fails { LlmError } {
+    provide { NoopStepStore } {
+        run_turn_durable(req, "", history)?
+    }
+}
+
+pub fn run_turn_durable(
+    req: TurnRequest,
+    workflow_id: str,
+    history: [Message],
+) -> TurnOutcome needs { Llm, ToolRunner, EventSink, StepStore } fails { LlmError } {
     let transformed = transform_context(history, ContextBudget {})
     let msgs: Vec<Message> = Vec.with_capacity(transformed.messages.len() + 4u64)
     for m in transformed.messages {
@@ -152,10 +181,37 @@ pub fn run_turn(req: TurnRequest, history: [Message]) -> TurnOutcome needs { Llm
     let total_cost: i64 = 0i64
     let final_text: str = ""
     let step: u64 = 0u64
+    let durable_seq: i64 = 0i64
 
     while step < max_steps {
         step += 1u64
-        let reply = complete_with_retry(req.model, req.system_prompt, msgs.view_of(), req.max_retries)?
+        let llm_seq = durable_seq
+        durable_seq += 1i64
+        let cached_llm: Option<str> = if !workflow_id.is_empty() {
+            StepStore.load_step(workflow_id, llm_seq)
+        } else {
+            Option.None
+        }
+        let reply = if cached_llm is .Some(raw_json) {
+            let dec: Option<LlmReply> = try {
+                .Some(std.json.decode<LlmReply>(raw_json)?)
+            } catch {
+                std.json.Bad { .. } => .None
+            }
+            if dec is .Some(r) {
+                r
+            } else {
+                let fresh = complete_with_retry(req.model, req.system_prompt, msgs.view_of(), req.max_retries)?
+                StepStore.save_step(workflow_id, llm_seq, "llm.complete", std.json.encode(fresh))
+                fresh
+            }
+        } else {
+            let fresh = complete_with_retry(req.model, req.system_prompt, msgs.view_of(), req.max_retries)?
+            if !workflow_id.is_empty() {
+                StepStore.save_step(workflow_id, llm_seq, "llm.complete", std.json.encode(fresh))
+            }
+            fresh
+        }
         total_in += reply.usage.input_tokens
         total_out += reply.usage.output_tokens
         total_cache += reply.usage.cache_read_tokens
@@ -201,10 +257,25 @@ pub fn run_turn(req: TurnRequest, history: [Message]) -> TurnOutcome needs { Llm
                 })
                 continue
             }
-            let out = try {
-                ToolRunner.execute(tc)?
-            } catch {
-                ToolError { tool: _, message } => "error: ${message}"
+            let tool_seq = durable_seq
+            durable_seq += 1i64
+            let cached_tool: Option<str> = if !workflow_id.is_empty() {
+                StepStore.load_step(workflow_id, tool_seq)
+            } else {
+                Option.None
+            }
+            let out = if cached_tool is .Some(memo_out) {
+                memo_out
+            } else {
+                let fresh_out = try {
+                    ToolRunner.execute(tc)?
+                } catch {
+                    ToolError { tool: _, message } => "error: ${message}"
+                }
+                if !workflow_id.is_empty() {
+                    StepStore.save_step(workflow_id, tool_seq, tc.name, fresh_out)
+                }
+                fresh_out
             }
             EventSink.emit(.ToolFinished {
                 call_id: tc.id.clone(),

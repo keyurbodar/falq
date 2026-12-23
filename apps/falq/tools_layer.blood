@@ -19,7 +19,7 @@ pub layer FalqServerTools(
     db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
     subagents: std.sync.Shared<std.sync.Mutex<agent.SubagentHubState>>,
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
-): agent.ToolRunner needs { std.sys.Fs, std.sys.Process, agent.Llm, agent.ToolRunner } {
+): agent.ToolRunner needs { std.sys.Fs, std.sys.Clock, std.sys.Process, agent.Llm, agent.ToolRunner } {
     fn execute(call: agent.ToolCall) -> str fails { agent.ToolError } {
         if call.name == "mcp_tool_search" {
             let args = try {
@@ -94,5 +94,37 @@ pub layer FalqServerTools(
             }
         }
         agent.ToolRunner.execute(call)?
+    }
+}
+
+pub layer SqliteStepStore(
+    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+): agent.StepStore needs { std.sys.Fs, std.sys.Clock } {
+    fn load_step(workflow_id: str, step_id: i64) -> Option<str> {
+        std.sync.Shared.with_mutex<store.Store, Option<str>>(db_ref, |mut s: store.Store| -> Option<str> {
+            try {
+                s.get_durable_step(workflow_id, step_id)?
+            } catch {
+                err => {
+                    let _ = err
+                    .None
+                }
+            }
+        })
+    }
+
+    fn save_step(workflow_id: str, step_id: i64, step_name: str, output_json: str) {
+        let now_ms = std.sys.Clock.wall().ns / 1000000i64
+        let _ = std.sync.Shared.with_mutex<store.Store, bool>(db_ref, |mut s: store.Store| -> bool {
+            try {
+                s.save_durable_step(workflow_id, step_id, step_name, output_json, "", now_ms)?
+                true
+            } catch {
+                err => {
+                    let _ = err
+                    false
+                }
+            }
+        })
     }
 }

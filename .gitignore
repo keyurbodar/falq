@@ -1,6 +1,11 @@
 .blood/
 target/
 bin/
+*.md
+docs/
 *.db
 *.db-wal
 *.db-shm
+*.log
+*.tmp
+.DS_Store

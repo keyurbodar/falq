@@ -1,4 +1,4 @@
-/// Compile-time effectful Agent SDK (`adk-blood`) — zero vtables, arena-friendly, deterministic tests.
+/// Compile-time effectful Agent SDK (`adk-blood`) — zero vtables, self-healing retries, auto-compaction, and deterministic tests.
 namespace agent
 
 @derive(Copy, Eq, Show)
@@ -82,6 +82,7 @@ pub struct TurnRequest {
     pub prompt: str
     pub interaction_mode: str = "default"
     pub max_steps: u64 = 16u64
+    pub max_retries: u64 = 2u64
 }
 
 @derive(Eq, Show)
@@ -96,9 +97,33 @@ priv fn is_mutating_tool(name: str) -> bool {
     name == "write_file" || name == "edit_file" || name == "bash" || name == "bash_write"
 }
 
+priv fn complete_with_retry(
+    model: str,
+    system_prompt: str,
+    messages: [Message],
+    max_retries: u64,
+) -> LlmReply needs { Llm } fails { LlmError } {
+    let attempt: u64 = 0u64
+    while true {
+        let res: Result<LlmReply, LlmError> = try Llm.complete(model, system_prompt, messages)
+        match res {
+            .Ok(reply) => return reply
+            .Err(err) => {
+                let classified = classify_harness_error("${err.status}", err.message)
+                if !classified.retryable || attempt >= max_retries {
+                    fail err
+                }
+                attempt += 1u64
+            }
+        }
+    }
+    fail LlmError { status: 0u64, message: "retry loop exhausted" }
+}
+
 pub fn run_turn(req: TurnRequest, history: [Message]) -> TurnOutcome needs { Llm, ToolRunner, EventSink } fails { LlmError } {
-    let msgs: Vec<Message> = Vec.with_capacity(history.len() + 4u64)
-    for m in history {
+    let transformed = transform_context(history, ContextBudget {})
+    let msgs: Vec<Message> = Vec.with_capacity(transformed.messages.len() + 4u64)
+    for m in transformed.messages {
         msgs.push(m.clone())
     }
     msgs.push(Message { role: "user", content: req.prompt.clone() })
@@ -114,7 +139,7 @@ pub fn run_turn(req: TurnRequest, history: [Message]) -> TurnOutcome needs { Llm
 
     while step < max_steps {
         step += 1u64
-        let reply = Llm.complete(req.model, req.system_prompt, msgs.view_of())?
+        let reply = complete_with_retry(req.model, req.system_prompt, msgs.view_of(), req.max_retries)?
         total_in += reply.usage.input_tokens
         total_out += reply.usage.output_tokens
         total_cache += reply.usage.cache_read_tokens

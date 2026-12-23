@@ -151,6 +151,12 @@ pub fn encode_chat_request_json(
         )?
         write_tool_def(
             mut w,
+            "fuzzy_find",
+            "Fuzzy-rank files in a workspace using fzf-style matching.",
+            "{\"type\":\"object\",\"properties\":{\"dir\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\"]}",
+        )?
+        write_tool_def(
+            mut w,
             "delegate_task",
             "Delegate an independent subtask to a Falq subagent (optionally targeting a remote machine_id).",
             "{\"type\":\"object\",\"properties\":{\"task_id\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"},\"machine_id\":{\"type\":\"string\"}},\"required\":[\"task_id\",\"prompt\"]}",

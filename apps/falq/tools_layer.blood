@@ -1,0 +1,98 @@
+/// Server-side `ToolRunner` layer wiring `mcp_tool_search`, `delegate_task`, and all native tools (zero ghost tools).
+namespace falq
+
+@derive(std.Json)
+priv struct McpSearchToolArgs {
+    pub query: str = ""
+    pub limit: u64 = 10u64
+}
+
+@derive(std.Json)
+priv struct DelegateToolArgs {
+    pub task_id: str
+    pub prompt: str
+    pub machine_id: str = "local"
+}
+
+pub layer FalqServerTools(
+    parent_thread_id: str,
+    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    subagents: std.sync.Shared<std.sync.Mutex<agent.SubagentHubState>>,
+    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
+): agent.ToolRunner needs { std.sys.Fs, std.sys.Process, agent.Llm, agent.ToolRunner } {
+    fn execute(call: agent.ToolCall) -> str fails { agent.ToolError } {
+        if call.name == "mcp_tool_search" {
+            let args = try {
+                std.json.decode<McpSearchToolArgs>(call.args_json)?
+            } catch {
+                std.json.Bad { .. } => McpSearchToolArgs {}
+            }
+            let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.McpToolRow>>(db_ref, |mut s: store.Store| -> Vec<store.McpToolRow> {
+                try {
+                    s.list_mcp_tools()?
+                } catch {
+                    err => {
+                        let _ = err
+                        []
+                    }
+                }
+            })
+            let specs: Vec<agent.McpToolSpec> = Vec.with_capacity(rows.len())
+            for r in rows {
+                specs.push(agent.McpToolSpec {
+                    server: r.server.clone(),
+                    name: r.name.clone(),
+                    description: r.description.clone(),
+                    input_schema_json: r.input_schema_json.clone(),
+                })
+            }
+            let found = agent.search_mcp_tools(specs.view_of(), args.query, args.limit)
+            return std.json.encode(found)
+        }
+        if call.name == "delegate_task" {
+            let args = try {
+                std.json.decode<DelegateToolArgs>(call.args_json)?
+            } catch {
+                std.json.Bad { .. } => fail agent.ToolError { tool: "delegate_task", message: "invalid json args" }
+            }
+            let spawned = std.sync.Shared.with_mutex<agent.SubagentHubState, Option<agent.SubagentTaskRecord>>(subagents, |mut st: agent.SubagentHubState| -> Option<agent.SubagentTaskRecord> {
+                st.delegate(agent.DelegateInput {
+                    task_id: args.task_id.clone(),
+                    parent_thread_id: parent_thread_id.clone(),
+                    machine_id: args.machine_id.clone(),
+                    prompt: args.prompt.clone(),
+                })
+            })
+            if spawned is .None {
+                fail agent.ToolError { tool: "delegate_task", message: "subagent concurrency limit reached" }
+            }
+            let empty_hist: Vec<agent.Message> = []
+            let sub_req = agent.TurnRequest {
+                thread_id: args.task_id.clone(),
+                model: "",
+                system_prompt: "You are a Falq subagent. Return a concise factual result.",
+                prompt: args.prompt.clone(),
+                interaction_mode: "default",
+                max_steps: 4u64,
+            }
+            let res: Result<agent.TurnOutcome, agent.LlmError> = provide { agent.HubEventSink(parent_thread_id.clone(), hub) } {
+                try agent.run_turn(sub_req, empty_hist.view_of())
+            }
+            return match res {
+                .Ok(out) => {
+                    let _ = std.sync.Shared.with_mutex<agent.SubagentHubState, bool>(subagents, |mut st: agent.SubagentHubState| -> bool {
+                        st.finish(args.task_id, true, out.text)
+                    })
+                    out.text
+                }
+                .Err(err) => {
+                    let _ = std.sync.Shared.with_mutex<agent.SubagentHubState, bool>(subagents, |mut st: agent.SubagentHubState| -> bool {
+                        st.finish(args.task_id, false, err.message)
+                    })
+                    fail agent.ToolError { tool: "delegate_task", message: err.message }
+                }
+            }
+        }
+        agent.ToolRunner.execute(call)?
+    }
+}

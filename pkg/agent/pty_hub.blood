@@ -1,4 +1,4 @@
-/// Multi-terminal session manager backed by Blood's `pkg/vt` headless VT100 emulator and `std.sys.Process`.
+/// Multi-terminal session manager backed by DoS-proof `std.SecureMap` and persistent live `pkg/vt.Terminal` instances (incremental feed, zero full-log re-emulation).
 namespace agent
 
 @derive(std.Json, Eq, Show)
@@ -14,15 +14,15 @@ pub struct TermEntry {
     pub cwd: str
     pub rows: u64
     pub cols: u64
-    pub raw_log: str
+    pub term: vt.Terminal
 }
 
 pub struct TerminalHubState {
-    pub sessions: Map<str, TermEntry>
+    pub sessions: std.SecureMap<str, TermEntry>
 }
 
-pub fn TerminalHubState.new() -> TerminalHubState {
-    TerminalHubState { sessions: Map.new() }
+pub fn TerminalHubState.new() -> TerminalHubState needs { std.sys.Random } fails { std.sys.IoError } {
+    TerminalHubState { sessions: std.SecureMap.new()? }
 }
 
 pub fn TerminalHubState.open(mut st: TerminalHubState, id: str, cwd: str, rows: u64, cols: u64) -> TerminalInfo {
@@ -33,21 +33,23 @@ pub fn TerminalHubState.open(mut st: TerminalHubState, id: str, cwd: str, rows: 
         cwd: cwd.clone(),
         rows: r,
         cols: c,
-        raw_log: "",
+        term: vt.Terminal.new(r, c),
     })
     TerminalInfo { id: id.clone(), cwd: cwd.clone(), rows: r, cols: c }
 }
 
 pub fn TerminalHubState.resize(mut st: TerminalHubState, id: str, rows: u64, cols: u64) -> bool {
-    if st.sessions.lookup(id) is .Some(entry) {
+    if st.sessions.remove(id) is .Some(entry) {
         let r = if rows == 0u64 { entry.rows } else { rows }
         let c = if cols == 0u64 { entry.cols } else { cols }
+        let t = entry.term
+        t.resize(r, c)
         st.sessions.insert(id.clone(), TermEntry {
             id: entry.id,
             cwd: entry.cwd,
             rows: r,
             cols: c,
-            raw_log: entry.raw_log,
+            term: t,
         })
         return true
     }
@@ -55,7 +57,7 @@ pub fn TerminalHubState.resize(mut st: TerminalHubState, id: str, rows: u64, col
 }
 
 pub fn TerminalHubState.exec_in(mut st: TerminalHubState, id: str, command: str, timeout_ms: u64) -> str needs { std.sys.Process } fails { ToolError } {
-    let entry_opt = st.sessions.lookup(id)
+    let entry_opt = st.sessions.remove(id)
     let entry = if entry_opt is .Some(e) {
         e
     } else {
@@ -78,43 +80,42 @@ pub fn TerminalHubState.exec_in(mut st: TerminalHubState, id: str, command: str,
         stderr: .Capture,
         timeout_ns: budget_ms * 1000000u64,
     }
-    let out = try {
-        std.sys.Process.run_status(cmd)?
-    } catch {
-        std.sys.IoError { .. } => fail ToolError { tool: "terminal", message: "terminal exec failed or timed out" }
-    }
-    if trimmed_cmd.starts_with("cd ") {
-        let resolved = out.stdout.trim()
-        if !resolved.is_empty() {
-            next_cwd = resolved
+    let out_res: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
+    match out_res {
+        .Err(_) => {
+            st.sessions.insert(id.clone(), entry)
+            fail ToolError { tool: "terminal", message: "terminal exec failed or timed out" }
+        }
+        .Ok(out) => {
+            if trimmed_cmd.starts_with("cd ") {
+                let resolved = out.stdout.trim()
+                if !resolved.is_empty() {
+                    next_cwd = resolved
+                }
+            }
+            let chunk = if out.stderr.is_empty() {
+                out.stdout
+            } else {
+                "${out.stdout}\r\n${out.stderr}"
+            }
+            let t = entry.term
+            t.feed_str("$ ${command}\r\n${chunk}\r\n")
+            let screen = vt.format_terminal_plain(t, 0u64)
+            st.sessions.insert(id.clone(), TermEntry {
+                id: entry.id,
+                cwd: next_cwd,
+                rows: entry.rows,
+                cols: entry.cols,
+                term: t,
+            })
+            screen
         }
     }
-    let chunk = if out.stderr.is_empty() {
-        out.stdout
-    } else {
-        "${out.stdout}\r\n${out.stderr}"
-    }
-    let combined = "${entry.raw_log}\r\n$ ${command}\r\n${chunk}"
-    let trimmed_log = if combined.len() > 65536u64 {
-        let start = combined.floor_char_boundary(combined.len() - 65536u64)
-        combined[start..combined.len()].clone()
-    } else {
-        combined
-    }
-    let screen = render_vt_screen(trimmed_log, entry.rows, entry.cols)
-    st.sessions.insert(id.clone(), TermEntry {
-        id: entry.id,
-        cwd: next_cwd,
-        rows: entry.rows,
-        cols: entry.cols,
-        raw_log: trimmed_log,
-    })
-    screen
 }
 
 pub fn TerminalHubState.screen_plain(st: TerminalHubState, id: str) -> Option<str> {
-    if st.sessions.lookup(id) is .Some(e) {
-        return .Some(render_vt_screen(e.raw_log, e.rows, e.cols))
+    if st.sessions.get_view(id) is .Some(e) {
+        return .Some(vt.format_terminal_plain(e.term, 0u64))
     }
     .None
 }
@@ -126,10 +127,10 @@ pub fn TerminalHubState.close(mut st: TerminalHubState, id: str) -> bool {
 pub fn TerminalHubState.list(st: TerminalHubState) -> Vec<TerminalInfo> {
     let out: Vec<TerminalInfo> = []
     for k in st.sessions.keys_view() {
-        if st.sessions.lookup(k) is .Some(e) {
+        if st.sessions.get_view(k) is .Some(e) {
             out.push(TerminalInfo {
-                id: e.id,
-                cwd: e.cwd,
+                id: e.id.clone(),
+                cwd: e.cwd.clone(),
                 rows: e.rows,
                 cols: e.cols,
             })

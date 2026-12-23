@@ -1,0 +1,52 @@
+/// Native `blood bench` (`std.perf.Bencher`) statistical benchmark suite for `pkg/store`.
+namespace store
+
+pub fn bench_vault_aes256_gcm(mut b: std.perf.Bencher) -> u64 {
+    let key = derive_master_key_32("bench-master-key")
+    let nonce = std.bytes.of_str("benchNonce12")
+    let acc: u64 = 0u64
+    while b.step() {
+        let len_rt: u64 = try {
+            let sealed = vault_seal_hex(key.view_of(), nonce.view_of(), "k", "secret-token-value")?
+            let plain = vault_open_hex(key.view_of(), nonce.view_of(), "k", sealed)?
+            plain.len()
+        } catch {
+            VaultError { .. } => 1u64
+        }
+        acc += len_rt
+    }
+    acc
+}
+
+pub fn bench_jwt_hs256_roundtrip(mut b: std.perf.Bencher) -> u64 {
+    let secret = "bench-jwt-secret-32-bytes-long!!"
+    let acc: u64 = 0u64
+    while b.step() {
+        let sub_len: u64 = try {
+            let tok = mint_falq_jwt(secret, "node-1", "node", 1000i64, 600i64)?
+            let c = verify_falq_jwt(tok, secret, 1200i64)?
+            c.sub.len()
+        } catch {
+            err => {
+                let _ = err
+                1u64
+            }
+        }
+        acc += sub_len
+    }
+    acc
+}
+
+pub fn bench_unified_diff(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        let p = unified_diff(DiffInput {
+            a: "alpha\nbeta\ngamma\ndelta\n",
+            b: "alpha\nbeta-edited\ngamma\ndelta\nepsilon\n",
+            label_a: "a.blood",
+            label_b: "b.blood",
+        })
+        acc += p.len()
+    }
+    acc
+}

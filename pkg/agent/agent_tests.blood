@@ -247,3 +247,42 @@ test "Lazy MCP gateway collapses >10 tools into tool_search/tool_call and plugin
         assert plugin_vault_key("jira", "api_token") == "plugin:jira:api_token"
     }
 }
+
+
+test "edit_file rejects ambiguous multi-match, fuzzy_find ranks with pkg/fuzzy, and ContextPipeline discovers AGENTS.md & auto-compacts" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-ctx")?
+        defer { td.close() ?? () }
+        std.sys.write_text("${td.path()}/AGENTS.md", "Always use Blood std.SecureMap.")?
+        let ws = discover_workspace_instructions(td.path())
+        assert ws.contains("Always use Blood std.SecureMap.")
+
+        let dup_file = "${td.path()}/dup.txt"
+        std.sys.write_text(dup_file, "foo\nbar\nfoo\n")?
+        let ambig: Result<str, ToolError> = try execute_fs_tool(ToolCall {
+            id: "e-ambig",
+            name: "edit_file",
+            args_json: "{\"path\":\"${dup_file}\",\"old_str\":\"foo\",\"new_str\":\"baz\"}",
+        })
+        assert ambig.is_err()
+
+        let replace_ok = execute_fs_tool(ToolCall {
+            id: "e-all",
+            name: "edit_file",
+            args_json: "{\"path\":\"${dup_file}\",\"old_str\":\"foo\",\"new_str\":\"baz\",\"replace_all\":true}",
+        })?
+        assert replace_ok.contains("+baz")
+
+        let fhits = run_fuzzy_find(td.path(), "agnt", 5u64)
+        assert fhits.len() >= 1u64 && fhits[0].contains("AGENTS.md")
+    }
+
+    let long_hist: Vec<Message> = []
+    let i: u64 = 0u64
+    while i < 12u64 {
+        long_hist.push(Message { role: "user", content: "msg ${i}" })
+        i += 1u64
+    }
+    let tr = transform_context(long_hist.view_of(), ContextBudget { max_messages: 5u64, max_chars: 10000u64, keep_recent: 4u64 })
+    assert tr.compacted && tr.messages.len() <= 5u64 && tr.messages.len() >= 4u64
+}

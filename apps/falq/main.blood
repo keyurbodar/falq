@@ -64,11 +64,11 @@ pub fn main() -> u8 {
                     let access_key = std.sys.Env.var("FALQ_ACCESS_KEY") ?? ""
                     let limiter = std.sync.Shared.new_mutex<ratelimit.Limiter>(store.new_api_limiter(200u64, 400u64))
                     defer { std.sync.Shared.release_mutex<ratelimit.Limiter>(move limiter) }
-                    let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new())
+                    let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new()?)
                     defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
-                    let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new())
+                    let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new()?)
                     defer { std.sync.Shared.release_mutex<agent.TerminalHubState>(move terms) }
-                    let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(6u64))
+                    let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(6u64)?)
                     defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
                     let pending_on_boot = std.sync.Shared.with_mutex<store.Store, u64>(shared, |mut s: store.Store| -> u64 {
                         try {

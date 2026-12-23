@@ -31,11 +31,11 @@ test "FalqApi serves threads, durable /send idempotency, machines+JWT, routines,
         }
         let vkey = resolve_vault_key_bytes()
         let jsec = resolve_jwt_secret()
-        let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new())
+        let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new()?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
-        let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new())
+        let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new()?)
         defer { std.sync.Shared.release_mutex<agent.TerminalHubState>(move terms) }
-        let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(6u64))
+        let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(6u64)?)
         defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
         provide { MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}), http.Call.FromClient } {
             provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents), FalqApi.App } {
@@ -172,11 +172,11 @@ test "FalqApi serves 3-tier memory, lazy MCP gateway, plugins, plugin-scoped vau
         }
         let vkey = resolve_vault_key_bytes()
         let jsec = resolve_jwt_secret()
-        let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new())
+        let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new()?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
-        let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new())
+        let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new()?)
         defer { std.sync.Shared.release_mutex<agent.TerminalHubState>(move terms) }
-        let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(6u64))
+        let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(6u64)?)
         defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
         provide { MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}), http.Call.FromClient } {
             provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents), FalqApi.App } {
@@ -271,11 +271,11 @@ test "Phase R1-R4: Auth/GCRA middleware (401/200/429), live SSE stream, VT100 te
         }
         let vkey = resolve_vault_key_bytes()
         let jsec = resolve_jwt_secret()
-        let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new())
+        let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new()?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
-        let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new())
+        let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new()?)
         defer { std.sync.Shared.release_mutex<agent.TerminalHubState>(move terms) }
-        let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(4u64))
+        let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(4u64)?)
         defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
         let lim = std.sync.Shared.new_mutex<ratelimit.Limiter>(store.new_api_limiter(50u64, 50u64))
         defer { std.sync.Shared.release_mutex<ratelimit.Limiter>(move lim) }

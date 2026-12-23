@@ -363,38 +363,6 @@ pub layer FalqApiLive(
                 }
             }
         })
-        let core_suffix = store.render_core_memory_prompt(core_blocks.view_of())
-
-        let req = agent.TurnRequest {
-            thread_id: id.clone(),
-            model: body.model.clone(),
-            system_prompt: "You are Falq, an autonomous AI agent running natively on Blood.${core_suffix}",
-            prompt: body.prompt.clone(),
-            interaction_mode: body.interaction_mode.clone(),
-            max_steps: 12u64,
-        }
-
-        let remote_ep = std.sync.Shared.with_mutex<store.Store, str>(db_ref, |mut s: store.Store| -> str {
-            try {
-                if s.get_thread(id.clone())? is .Some(thr) {
-                    if !thr.machine_id.is_empty() && thr.machine_id != "local" {
-                        let ms = s.list_machines()?
-                        for m in ms {
-                            if m.id == thr.machine_id && m.enabled && !m.endpoint.is_empty() {
-                                return m.endpoint.clone()
-                            }
-                        }
-                    }
-                }
-                ""
-            } catch {
-                err => {
-                    let _ = err
-                    ""
-                }
-            }
-        })
-
         let thr_opt = std.sync.Shared.with_mutex<store.Store, Option<store.ThreadRow>>(db_ref, |mut s: store.Store| -> Option<store.ThreadRow> {
             try {
                 s.get_thread(id.clone())?
@@ -414,6 +382,43 @@ pub layer FalqApiLive(
             agent.build_handoff_prompt(thr_brief, history_events.view_of(), body.prompt)
         } else {
             body.prompt.clone()
+        }
+
+        let core_suffix = store.render_core_memory_prompt(core_blocks.view_of())
+        let ws_suffix = agent.discover_workspace_instructions(thr_cwd)
+
+        let req = agent.TurnRequest {
+            thread_id: id.clone(),
+            model: body.model.clone(),
+            system_prompt: "You are Falq, an autonomous AI agent running natively on Blood.${core_suffix}${ws_suffix}",
+            prompt: effective_prompt.clone(),
+            interaction_mode: body.interaction_mode.clone(),
+            max_steps: 12u64,
+        }
+
+        let remote_ep = if thr_opt is .Some(thr) {
+            if !thr.machine_id.is_empty() && thr.machine_id != "local" {
+                std.sync.Shared.with_mutex<store.Store, str>(db_ref, |mut s: store.Store| -> str {
+                    try {
+                        let ms = s.list_machines()?
+                        for m in ms {
+                            if m.id == thr.machine_id && m.enabled && !m.endpoint.is_empty() {
+                                return m.endpoint.clone()
+                            }
+                        }
+                        ""
+                    } catch {
+                        err => {
+                            let _ = err
+                            ""
+                        }
+                    }
+                })
+            } else {
+                ""
+            }
+        } else {
+            ""
         }
 
         let run_res: Result<agent.TurnOutcome, agent.LlmError> = if target_harness == "claude" {
@@ -476,7 +481,7 @@ pub layer FalqApiLive(
                 try agent.run_turn(req, hist_msgs.view_of())
             }
         } else {
-            provide { agent.HubEventSink(id.clone(), hub) } {
+            provide { FalqServerTools(id.clone(), db_ref, subagents, hub), agent.HubEventSink(id.clone(), hub) } {
                 try agent.run_turn(req, hist_msgs.view_of())
             }
         }
@@ -1202,7 +1207,7 @@ pub layer FalqApiLive(
                     let _ = st.finish(body.task_id, false, err.message)
                 }
             }
-            st.tasks.lookup(body.task_id)
+            st.tasks.get_cloned(body.task_id)
         })
         SubagentDelegateReply { ok: true, task: final_rec }
     }

@@ -1,4 +1,4 @@
-/// Live Subagent Orchestrator v2 backed by `durable.SubagentPoolState` (`pkg/verify`-proved).
+/// Live Subagent Orchestrator v2 backed by DoS-proof `std.SecureMap` and `durable.SubagentPoolState` (`pkg/verify`-proved).
 namespace agent
 
 @derive(std.Json, Eq, Show)
@@ -12,24 +12,24 @@ pub struct SubagentTaskRecord {
     pub error_msg: str = ""
 }
 
-pub struct SubagentHubState {
-    pub pool: durable.SubagentPoolState
-    pub tasks: Map<str, SubagentTaskRecord>
-}
-
-pub fn SubagentHubState.new(max_concurrent: u64) -> SubagentHubState {
-    SubagentHubState {
-        pool: durable.SubagentPoolState.new(max_concurrent),
-        tasks: Map.new(),
-    }
-}
-
 @derive(Eq, Show)
 pub struct DelegateInput {
     pub task_id: str
     pub parent_thread_id: str
     pub machine_id: str = "local"
     pub prompt: str
+}
+
+pub struct SubagentHubState {
+    pub pool: durable.SubagentPoolState
+    pub tasks: std.SecureMap<str, SubagentTaskRecord>
+}
+
+pub fn SubagentHubState.new(max_concurrent: u64) -> SubagentHubState needs { std.sys.Random } fails { std.sys.IoError } {
+    SubagentHubState {
+        pool: durable.SubagentPoolState.new(max_concurrent),
+        tasks: std.SecureMap.new()?,
+    }
 }
 
 pub fn SubagentHubState.delegate(
@@ -51,8 +51,9 @@ pub fn SubagentHubState.delegate(
 }
 
 pub fn SubagentHubState.finish(mut st: SubagentHubState, task_id: str, ok: bool, output: str) -> bool {
-    if st.tasks.lookup(task_id) is .Some(prev) {
+    if st.tasks.remove(task_id) is .Some(prev) {
         if prev.status != "running" {
+            st.tasks.insert(task_id.clone(), prev)
             return false
         }
         let _ = if ok { st.pool.complete_one() } else { st.pool.fail_one() }
@@ -71,8 +72,9 @@ pub fn SubagentHubState.finish(mut st: SubagentHubState, task_id: str, ok: bool,
 }
 
 pub fn SubagentHubState.cancel(mut st: SubagentHubState, task_id: str) -> bool {
-    if st.tasks.lookup(task_id) is .Some(prev) {
+    if st.tasks.remove(task_id) is .Some(prev) {
         if prev.status != "running" {
+            st.tasks.insert(task_id.clone(), prev)
             return false
         }
         let _ = st.pool.fail_one()
@@ -91,8 +93,8 @@ pub fn SubagentHubState.cancel(mut st: SubagentHubState, task_id: str) -> bool {
 pub fn SubagentHubState.list(st: SubagentHubState) -> Vec<SubagentTaskRecord> {
     let out: Vec<SubagentTaskRecord> = []
     for k in st.tasks.keys_view() {
-        if st.tasks.lookup(k) is .Some(r) {
-            out.push(r)
+        if st.tasks.get_view(k) is .Some(r) {
+            out.push(r.to_owned())
         }
     }
     out

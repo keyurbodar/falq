@@ -1,4 +1,4 @@
-/// Thread-safe SSE EventHub with monotonic `seq` IDs, delta coalescing (zero jitter), and `Last-Event-ID` cursor replay.
+/// Thread-safe SSE EventHub backed by DoS-proof `std.SecureMap`, monotonic `seq` IDs, coalesced text deltas, and `Last-Event-ID` cursor replay.
 namespace agent
 
 @derive(std.Json)
@@ -36,45 +36,52 @@ pub struct SequencedFrame {
 
 pub struct EventHubState {
     pub next_seq: u64
-    pub streams: Map<str, Vec<SequencedFrame>>
+    pub streams: std.SecureMap<str, Vec<SequencedFrame>>
 }
 
-pub fn EventHubState.new() -> EventHubState {
-    EventHubState { next_seq: 1u64, streams: Map.new() }
+pub fn EventHubState.new() -> EventHubState needs { std.sys.Random } fails { std.sys.IoError } {
+    EventHubState { next_seq: 1u64, streams: std.SecureMap.new()? }
 }
 
 pub fn EventHubState.push_frame(mut st: EventHubState, thread_id: str, event_name: str, data_json: str) {
-    let existing = st.streams.get(thread_id) ?? []
-    let n = existing.len()
-    let next: Vec<SequencedFrame> = Vec.with_capacity(n + 1u64)
-    let start: u64 = if n > 256u64 { n - 256u64 } else { 0u64 }
-    let i = start
-    while i < n {
-        next.push(existing[i].clone())
-        i += 1u64
-    }
     let seq = st.next_seq
     st.next_seq += 1u64
-    next.push(SequencedFrame {
+    let frame = SequencedFrame {
         seq: seq,
         event_name: event_name.clone(),
         data_json: data_json.clone(),
-    })
-    st.streams.insert(thread_id.clone(), next)
+    }
+    let existing_opt = st.streams.remove(thread_id)
+    let mut_vec: Vec<SequencedFrame> = if existing_opt is .Some(v) { v } else { Vec.with_capacity(16u64) }
+    if mut_vec.len() >= 256u64 {
+        mut_vec.reverse()
+        let popped = try {
+            mut_vec.pop()?
+            true
+        } catch {
+            std.NotFound { .. } => false
+        }
+        let _ = popped
+        mut_vec.reverse()
+    }
+    mut_vec.push(frame)
+    st.streams.insert(thread_id.clone(), mut_vec)
 }
 
 pub fn EventHubState.render_sse_since(st: EventHubState, thread_id: str, after_seq: u64) -> str {
-    let frames = st.streams.get(thread_id) ?? []
-    let out: Vec<str> = []
-    for f in frames {
-        if f.seq > after_seq {
-            out.push("id: ${f.seq}\nevent: ${f.event_name}\ndata: ${f.data_json}\n\n")
+    let frames_opt = st.streams.get_view(thread_id)
+    if frames_opt is .Some(frames) {
+        let out: Vec<str> = []
+        for f in frames.view_of() {
+            if f.seq > after_seq {
+                out.push("id: ${f.seq}\nevent: ${f.event_name}\ndata: ${f.data_json}\n\n")
+            }
+        }
+        if !out.is_empty() {
+            return std.text.join(out, "")
         }
     }
-    if out.is_empty() {
-        return ": connected\n\n"
-    }
-    std.text.join(out, "")
+    ": connected\n\n"
 }
 
 pub fn EventHubState.render_sse(st: EventHubState, thread_id: str) -> str {

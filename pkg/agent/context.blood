@@ -1,0 +1,78 @@
+/// `oh-my-pi`-style 2-stage context pipeline: workspace `AGENTS.md` discovery, token-budget compaction, and wire normalization.
+namespace agent
+
+@derive(Copy, Eq, Show)
+pub struct ContextBudget {
+    pub max_messages: u64 = 40u64
+    pub max_chars: u64 = 120000u64
+    pub keep_recent: u64 = 12u64
+}
+
+@derive(Eq, Show)
+pub struct TransformedContext {
+    pub messages: Vec<Message>
+    pub compacted: bool
+    pub summary: str
+}
+
+pub fn discover_workspace_instructions(cwd: str) -> str needs { std.sys.Fs } {
+    if cwd.is_empty() {
+        return ""
+    }
+    let candidates: Vec<str> = [
+        "${cwd}/AGENTS.md",
+        "${cwd}/.agents/AGENTS.md",
+        "${cwd}/CLAUDE.md",
+    ]
+    for p in candidates {
+        let found: Option<str> = try {
+            .Some(std.sys.Fs.read_text(p)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+            std.Malformed { .. } => .None
+        }
+        if found is .Some(txt) {
+            let trimmed = txt.trim()
+            if !trimmed.is_empty() {
+                let capped = if trimmed.len() > 8192u64 {
+                    let end = trimmed.floor_char_boundary(8192u64)
+                    "${trimmed[0..end]}\n... (truncated)"
+                } else {
+                    trimmed
+                }
+                return "\n\n[Workspace Instructions (${p})]\n${capped}"
+            }
+        }
+    }
+    ""
+}
+
+priv fn estimate_history_chars(history: [Message]) -> u64 {
+    let total: u64 = 0u64
+    for m in history {
+        total += m.content.len() + m.role.len() + 16u64
+    }
+    total
+}
+
+pub fn transform_context(history: [Message], budget: ContextBudget) -> TransformedContext {
+    let total_chars = estimate_history_chars(history)
+    if history.len() <= budget.max_messages && total_chars <= budget.max_chars {
+        let direct: Vec<Message> = Vec.with_capacity(history.len())
+        for m in history {
+            direct.push(m.clone())
+        }
+        return TransformedContext {
+            messages: direct,
+            compacted: false,
+            summary: "",
+        }
+    }
+    let compacted_msgs = compact_history(history, "", budget.keep_recent)
+    let summary_text = if compacted_msgs.len() > 0u64 { compacted_msgs[0].content.clone() } else { "" }
+    TransformedContext {
+        messages: compacted_msgs,
+        compacted: true,
+        summary: summary_text,
+    }
+}

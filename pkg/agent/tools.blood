@@ -17,6 +17,14 @@ priv struct EditFileArgs {
     pub path: str
     pub old_str: str
     pub new_str: str
+    pub replace_all: bool = false
+}
+
+@derive(std.Json)
+priv struct FuzzyFindArgs {
+    pub dir: str = "."
+    pub query: str
+    pub limit: u64 = 25u64
 }
 
 @derive(std.Json)
@@ -83,6 +91,53 @@ priv fn walk_files_rec(dir: str, mut out: Vec<str>, limit: u64) needs { std.sys.
             out.push(child)
         }
     }
+}
+
+pub fn run_fuzzy_find(dir: str, query: str, limit: u64) -> Vec<str> needs { std.sys.Fs } {
+    let lim = if limit == 0u64 { 25u64 } else { limit }
+    let files: Vec<str> = []
+    walk_files_rec(dir, mut files, 4000u64)
+    if query.trim().is_empty() {
+        let out: Vec<str> = []
+        for f in files {
+            if out.len() >= lim {
+                break
+            }
+            out.push(f.clone())
+        }
+        return out
+    }
+    let m = fuzzy.Matcher.new(.Smart)
+    let ranked = m.rank_lines(query, files.view_of(), lim, .Fuzzy)
+    let out: Vec<str> = Vec.with_capacity(ranked.len())
+    for r in ranked {
+        if r.index < files.len() {
+            out.push(files[r.index].clone())
+        }
+    }
+    out
+}
+
+priv fn count_occurrences(hay: str, needle: str) -> u64 {
+    if needle.is_empty() {
+        return 0u64
+    }
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < hay.len() {
+        let hit: Option<u64> = try {
+            .Some(hay.find_from(needle, pos)?)
+        } catch {
+            std.NotFound { .. } => .None
+        }
+        if hit is .Some(idx) {
+            count += 1u64
+            pos = idx + needle.len()
+        } else {
+            break
+        }
+    }
+    count
 }
 
 pub fn run_glob(dir: str, pattern: str, max_results: u64) -> Vec<str> needs { std.sys.Fs } {
@@ -221,8 +276,12 @@ pub fn execute_fs_tool(call: ToolCall) -> str needs { std.sys.Fs } fails { ToolE
             std.sys.IoError { .. } => fail ToolError { tool: "edit_file", message: "failed to read file" }
             std.Malformed { .. } => fail ToolError { tool: "edit_file", message: "file is not valid utf-8" }
         }
-        if !before.contains(args.old_str) {
+        let occ = count_occurrences(before, args.old_str)
+        if occ == 0u64 {
             fail ToolError { tool: "edit_file", message: "old_str not found in ${args.path}" }
+        }
+        if occ > 1u64 && !args.replace_all {
+            fail ToolError { tool: "edit_file", message: "ambiguous: old_str matched ${occ} times in ${args.path}; provide more context or set replace_all: true" }
         }
         let after = before.replace(args.old_str, args.new_str)
         try {
@@ -236,6 +295,15 @@ pub fn execute_fs_tool(call: ToolCall) -> str needs { std.sys.Fs } fails { ToolE
             label_a: args.path.clone(),
             label_b: args.path,
         })
+    }
+    if call.name == "fuzzy_find" {
+        let args = try {
+            std.json.decode<FuzzyFindArgs>(call.args_json)?
+        } catch {
+            std.json.Bad { .. } => fail ToolError { tool: "fuzzy_find", message: "invalid json args" }
+        }
+        let hits = run_fuzzy_find(args.dir, args.query, args.limit)
+        return std.text.join(hits, "\n")
     }
     if call.name == "glob" {
         let args = try {

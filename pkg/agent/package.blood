@@ -11,6 +11,7 @@ Package {
         Dep { name: "vt", source: .Blood, caps: [.Env] }
         Dep { name: "schedule", source: .Blood, caps: [.Clock] }
         Dep { name: "regex", source: .Blood }
+        Dep { name: "fuzzy", source: .Blood }
         Dep { name: "pty", source: .Blood, caps: [.Fs, .Process, .Env], allow_ffi: true }
     ]
 }

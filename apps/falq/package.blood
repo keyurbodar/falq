@@ -1,6 +1,7 @@
 Package {
     name: "falq"
     entry: "falq.main"
+    ffi: .Some { value: Ffi { symbols: [] } }
     deps: [
         Dep { name: "durable" }
         Dep { name: "store", caps: [.Clock, .Fs, .Env, .Random, .Stdio], allow_ffi: true }
@@ -9,5 +10,8 @@ Package {
         Dep { name: "toml", source: .Blood }
         Dep { name: "jwt", source: .Blood }
         Dep { name: "ratelimit", source: .Blood }
+        Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
+        Dep { name: "metrics", source: .Blood }
+        Dep { name: "watch", source: .Blood, caps: [.Clock, .Env, .Fs], allow_ffi: true }
     ]
 }

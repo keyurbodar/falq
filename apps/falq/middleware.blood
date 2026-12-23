@@ -1,24 +1,37 @@
 /// Global `http.App` middleware enforcing HS256 JWT / `access_key` auth, GCRA rate limiting, and `text/event-stream` SSE streaming.
 namespace falq
 
+@derive(std.Json, Eq, Show)
+pub struct LivePtyRequest {
+    pub command: str
+    pub cwd: str = "."
+    pub rows: u16 = 24u16
+    pub cols: u16 = 80u16
+}
+
 pub layer FalqMiddlewareApp(
     access_key: str,
     jwt_secret: str,
     limiter: std.sync.Shared<std.sync.Mutex<ratelimit.Limiter>>,
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
-): http.App needs { http.App, std.sys.Clock } {
+    m: FalqMetrics,
+): http.App needs { http.App, std.sys.Clock, pty.PtySys, std.os.Libc } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
         b.add(.Get, "/api/v1/threads/{id}/stream", 9901u32)?
+        b.add(.Get, "/api/v1/metrics", 9902u32)?
+        b.add(.Post, "/api/v1/terminals/pty", 9903u32)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
+        m.requests.inc()
         let now_ns_i64 = std.sys.Clock.wall().ns
         let now_ns = if now_ns_i64 > 0i64 { now_ns_i64.to_u64() } else { 0u64 }
         let allowed = std.sync.Shared.with_mutex<ratelimit.Limiter, bool>(limiter, |mut lim: ratelimit.Limiter| -> bool {
             lim.allow(now_ns)
         })
         if !allowed {
+            m.rate_limited.inc()
             return http.Response.error_json(429u16, "rate_limited", "too many requests")
         }
 
@@ -45,6 +58,7 @@ pub layer FalqMiddlewareApp(
                 false
             }
             if !auth_ok {
+                m.auth_rejected.inc()
                 return http.Response.error_json(401u16, "unauthorized", "invalid or missing bearer token")
             }
         }
@@ -65,6 +79,22 @@ pub layer FalqMiddlewareApp(
                 st.render_sse_since(tid, after_seq)
             })
             return http.Response.text(200u16, sse_body).with_content_type("text/event-stream")
+        }
+
+        if req.route_id == 9902u32 {
+            return http.Response.json(200u16, m.snapshot())
+        }
+
+        if req.route_id == 9903u32 {
+            let body_s = std.text.from_utf8_slice(req.body_bytes()) ?? "{}"
+            return try {
+                let pr = std.json.decode<LivePtyRequest>(body_s)?
+                let out = agent.run_live_pty(pr.command, pr.cwd, pr.rows, pr.cols)?
+                http.Response.json(200u16, out)
+            } catch {
+                std.sys.IoError { .. } => http.Response.error_json(500u16, "pty_error", "failed to run live OS PTY")
+                err => http.Response.error_json(400u16, "bad_request", std.text.show(err))
+            }
         }
 
         http.App.handle(mut req)

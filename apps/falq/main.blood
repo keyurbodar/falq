@@ -115,14 +115,21 @@ pub fn main() -> u8 {
                             }
                         }
                     })
-                    if pending_on_boot > 0u64 {
-                        std.sys.Stdio.eprintln("falq boot recovery: ${pending_on_boot} incomplete durable turn(s) ready")
-                    }
+                    let boot_ns = std.sys.Clock.wall().ns
+                    let inotify_ok = check_linux_inotify_ready()
+                    std.sys.Stdio.eprintln(format_structured_log(
+                        .Info,
+                        "falq server starting on port ${port} (pending_turns=${pending_on_boot}, inotify=${inotify_ok})",
+                        "falq.serve",
+                        boot_ns,
+                    ))
                     let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
                     let last_routine_tick = std.sync.Shared.new_atomic<u64>(0u64)
                     defer { std.sync.Shared.release_atomic<u64>(move last_routine_tick) }
-                    provide { std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(fetch_cfg), http.Call.FromClient, agent.OpenAiLlm(llm_ep), LocalTools, FalqApiLive(shared, vkey, jsec, hub, terms, subagents), FalqApi.App } {
-                        provide { FalqMiddlewareApp(access_key, jsec, limiter, hub) } {
+                    let m = FalqMetrics.new(inotify_ok)
+                    defer { FalqMetrics.close(move m) }
+                    provide { std.tasks.PoolTasks, pty.PtySys, std.os.Libc, http.DnsLookup, http.ClientFetch(fetch_cfg), http.Call.FromClient, agent.OpenAiLlm(llm_ep), LocalTools, FalqApiLive(shared, vkey, jsec, hub, terms, subagents), FalqApi.App } {
+                        provide { FalqMiddlewareApp(access_key, jsec, limiter, hub, m) } {
                             http.serve_with(port, http.ServeOptions {}, |now_ms: u64| -> http.TickAction {
                                 run_routine_tick(shared, last_routine_tick, now_ms)
                                 http.TickAction.Continue

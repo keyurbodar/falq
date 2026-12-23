@@ -1,0 +1,67 @@
+/// Structured JSONL logging (`pkg/log`), lock-free atomic counters (`pkg/metrics`), Linux `inotify` (`pkg/watch`), and `std.tasks` structured concurrency.
+namespace falq
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct MetricsSnapshot {
+    pub requests_total: u64
+    pub auth_rejected_total: u64
+    pub rate_limited_total: u64
+    pub inotify_ready: bool
+}
+
+pub struct FalqMetrics {
+    pub requests: metrics.Counter
+    pub auth_rejected: metrics.Counter
+    pub rate_limited: metrics.Counter
+    pub inotify_ready: bool
+}
+
+pub fn FalqMetrics.new(inotify_ready: bool = false) -> FalqMetrics {
+    FalqMetrics {
+        requests: metrics.Counter.new(),
+        auth_rejected: metrics.Counter.new(),
+        rate_limited: metrics.Counter.new(),
+        inotify_ready: inotify_ready,
+    }
+}
+
+pub fn FalqMetrics.snapshot(m: FalqMetrics) -> MetricsSnapshot {
+    MetricsSnapshot {
+        requests_total: m.requests.get(),
+        auth_rejected_total: m.auth_rejected.get(),
+        rate_limited_total: m.rate_limited.get(),
+        inotify_ready: m.inotify_ready,
+    }
+}
+
+pub fn FalqMetrics.close(move m: FalqMetrics) {
+    metrics.Counter.close(move m.requests)
+    metrics.Counter.close(move m.auth_rejected)
+    metrics.Counter.close(move m.rate_limited)
+}
+
+pub fn format_structured_log(level: std.log.Level, message: str, component: str, now_ns: i64) -> str {
+    let rec = log.OwnedRecord {
+        kind: .Event,
+        level: level,
+        target: component.clone(),
+        ts_ns: now_ns,
+        ctx: .None,
+        parent_id: .None,
+        msg: message.clone(),
+        fields: [log.OwnedField.str("service", "falq")],
+        duration_ns: 0u64,
+        status: .Unset,
+    }
+    log.format_jsonl(rec)
+}
+
+pub fn check_linux_inotify_ready() -> bool needs { std.sys.Fs } {
+    try {
+        let lw = watch.LinuxWatch.open()?
+        lw.close()
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}

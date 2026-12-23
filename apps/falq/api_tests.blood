@@ -279,11 +279,13 @@ test "Phase R1-R4: Auth/GCRA middleware (401/200/429), live SSE stream, VT100 te
         defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
         let lim = std.sync.Shared.new_mutex<ratelimit.Limiter>(store.new_api_limiter(50u64, 50u64))
         defer { std.sync.Shared.release_mutex<ratelimit.Limiter>(move lim) }
+        let m = FalqMetrics.new(check_linux_inotify_ready())
+        defer { FalqMetrics.close(move m) }
         let access_key = "falq-secret-key"
 
-        provide { MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}), http.Call.FromClient } {
+        provide { pty.PtySys, std.os.Libc, MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}), http.Call.FromClient } {
             provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents), FalqApi.App } {
-                provide { FalqMiddlewareApp(access_key, jsec, lim, hub) } {
+                provide { FalqMiddlewareApp(access_key, jsec, lim, hub, m) } {
                     provide { http.Call.Loopback } {
                     let h_open = http.Call.execute(http.ClientRequest.get("http://local/api/v1/health"))?
                     assert h_open.status == 200u16
@@ -337,6 +339,27 @@ test "Phase R1-R4: Auth/GCRA middleware (401/200/429), live SSE stream, VT100 te
                         ) ?? "",
                     )?
                     assert subs.active == 0u64 && subs.parent_woken && subs.tasks.len() == 1u64
+
+                    let met_resp = http.Call.execute(
+                        http.ClientRequest.get("http://local/api/v1/metrics").with_bearer(access_key)?,
+                    )?
+                    assert met_resp.status == 200u16
+                    let met = std.json.decode<MetricsSnapshot>(std.text.from_utf8_slice(met_resp.body.view_of()) ?? "")?
+                    assert met.requests_total >= 8u64 && met.auth_rejected_total == 1u64 && met.inotify_ready
+
+                    let pty_resp = http.Call.execute(
+                        http.ClientRequest.post("http://local/api/v1/terminals/pty")
+                            .with_json(LivePtyRequest {
+                                command: "printf '\\033[35mHTTP-LIVE-PTY-OK\\033[0m\\n'",
+                                cwd: ".",
+                                rows: 10u16,
+                                cols: 60u16,
+                            })
+                            .with_bearer(access_key)?,
+                    )?
+                    assert pty_resp.status == 200u16
+                    let pty_out = std.json.decode<agent.LivePtyResult>(std.text.from_utf8_slice(pty_resp.body.view_of()) ?? "")?
+                    assert pty_out.exit_code == 0i64 && pty_out.screen.contains("HTTP-LIVE-PTY-OK")
                     }
                 }
             }
@@ -349,5 +372,41 @@ test "Phase R1-R4: Auth/GCRA middleware (401/200/429), live SSE stream, VT100 te
         assert !ev2.should_fire && ev2.skipped_quiet
         let ev3 = agent.evaluate_routine_watch(mut r_state, "build FAILED")
         assert ev3.should_fire && !ev3.skipped_quiet
+    }
+}
+
+
+test "pkg/metrics counters, pkg/log JSONL formatting, pkg/watch Linux inotify, and std.tasks scoped fork" {
+    provide { std.sys.Host } {
+        let m = FalqMetrics.new()
+        defer { FalqMetrics.close(move m) }
+        m.requests.inc()
+        m.requests.add(4u64)
+        m.auth_rejected.inc()
+        let snap = m.snapshot()
+        assert snap.requests_total == 5u64 && snap.auth_rejected_total == 1u64 && snap.rate_limited_total == 0u64
+
+        let line = format_structured_log(std.log.Level.Info, "falq booted", "falq.main", 1000i64)
+        assert line.contains("\"falq booted\"") && line.contains("\"falq\"")
+
+        assert check_linux_inotify_ready()
+
+        provide { std.tasks.Tasks.Deterministic } {
+            let sum = scope(max_concurrency = 2u64) {
+                let t1 = fork { 20u64 }
+                let t2 = fork { 22u64 }
+                std.tasks.Task.join_ok(move t1) + std.tasks.Task.join_ok(move t2)
+            }
+            assert sum == 42u64
+        }
+    }
+}
+
+
+test "real OS pkg/pty spawns live Linux shell feeding pkg/vt.Terminal and cleans up linearly" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let res = agent.run_live_pty("printf '\\033[36mREAL-OS-PTY-OK\\033[0m\\n'", ".", 10u16, 60u16)?
+        assert res.exit_code == 0i64
+        assert res.screen.contains("REAL-OS-PTY-OK")
     }
 }

@@ -1,0 +1,49 @@
+/// Real OS PTY execution using Blood's `pkg/pty` (`Pty.spawn` + `read_within` + linear `kill_and_close`) feeding `pkg/vt.Terminal`.
+namespace agent
+
+@derive(std.Json, Eq, Show)
+pub struct LivePtyResult {
+    pub screen: str
+    pub exit_code: i64
+}
+
+pub fn run_live_pty(
+    command: str,
+    cwd: str,
+    rows: u16,
+    cols: u16,
+) -> LivePtyResult needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let r = if rows == 0u16 { 24u16 } else { rows }
+    let c = if cols == 0u16 { 80u16 } else { cols }
+    let opts = pty.SpawnOptions {
+        cwd: cwd.clone(),
+        size: pty.WinSize.new(r, c),
+    }
+    let p: pty.Pty = pty.Pty.spawn("/bin/sh", ["-c", command.clone()], opts)?
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    let term = vt.Terminal.new(r.to_u64(), c.to_u64())
+    let reads: u64 = 0u64
+    while reads < 32u64 {
+        buf.clear()
+        let n = try {
+            p.read_within(mut buf, std.time.millis(100i64))?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if n == 0u64 {
+            if p.is_eof() || p.try_wait().is_some() {
+                break
+            }
+        } else {
+            let chunk = std.text.from_utf8_slice(buf.view_of()) ?? ""
+            term.feed_str(chunk)
+        }
+        reads += 1u64
+    }
+    let st = pty.Pty.kill_and_close(move p)
+    let code: i64 = if st.code() is .Some(ec) { ec.to_i64() } else { 0i64 }
+    LivePtyResult {
+        screen: vt.format_terminal_plain(term, 0u64),
+        exit_code: code,
+    }
+}

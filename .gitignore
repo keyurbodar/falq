@@ -2,6 +2,7 @@
 target/
 bin/
 *.md
+!README.md
 docs/
 *.db
 *.db-wal

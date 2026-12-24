@@ -1,0 +1,51 @@
+/// Live recursive workspace watcher (`pkg/watch`) publishing coalesced file-change frames to
+/// `workspace:<id>` and `app:events` over SSE and WebSocket.
+namespace falq
+
+@derive(std.Json, Eq, Show)
+pub struct WorkspaceChangeEvent {
+    pub workspace_id: str
+    pub path: str
+    pub kind: str
+}
+
+priv fn watch_kind_str(k: watch.Kind) -> str {
+    match k {
+        .Create => "create"
+        .Update => "update"
+        .Delete => "delete"
+    }
+}
+
+/// Polls `root_dir` using `pkg/watch.Watch` until `stop` is flagged, publishing each coalesced
+/// change to `workspace:<workspace_id>` and `app:events`.
+pub fn run_workspace_watch(
+    workspace_id: str,
+    root_dir: str,
+    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, http.SseHub, agent.LiveFanout } {
+    let w_res: Result<watch.Watch, std.sys.IoError> = try watch.Watch.open(watch.Config.opencode())
+    let .Ok(w) = w_res else { return }
+    defer { w.close() }
+    if w.attach(root_dir) is .None {
+        return
+    }
+    let topic = "workspace:${workspace_id}"
+    let batch: Vec<watch.Event> = Vec.with_capacity(32u64)
+    while !std.sync.Shared.with<std.sync.Atomic<bool>, bool>(stop, { a => a.load(std.sync.Ordering.Acquire) }) {
+        batch.clear()
+        let n = (try w.next_batch(mut batch, 200u64)).ok() ?? 0u64
+        if n > 0u64 {
+            for ev in batch {
+                let payload = std.json.encode(WorkspaceChangeEvent {
+                    workspace_id: workspace_id.clone(),
+                    path: ev.path.clone(),
+                    kind: watch_kind_str(ev.kind),
+                })
+                agent.publish_live(hub, topic, "workspace_changed", payload)
+                agent.publish_live(hub, agent.APP_EVENTS_TOPIC, "workspace_changed", payload)
+            }
+        }
+    }
+}

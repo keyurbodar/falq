@@ -1,4 +1,4 @@
-/// 3-tier persistent memory in `bsqlite`: Core Memory blocks, Archival Memory with ranked recall, and Daily Logs.
+/// 3-tier persistent memory in `bsqlite`: Core Memory blocks, Hybrid BM25 + Cosine RRF Archival Memory, and Daily Logs.
 namespace store
 
 @derive(std.Json, Eq, Show)
@@ -14,6 +14,7 @@ pub struct ArchivalMemoryRow {
     pub tags: str = ""
     pub content: str
     pub created_at: i64 = 0i64
+    pub embedding: Vec<f32> = []
 }
 
 @derive(std.Json, Eq, Show)
@@ -67,37 +68,174 @@ pub fn render_core_memory_prompt(blocks: [CoreMemoryBlock]) -> str {
 }
 
 pub fn Store.archive_memory(mut s: Store, row: ArchivalMemoryRow) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let emb_json = if row.embedding.is_empty() { "" } else { std.json.encode(row.embedding) }
     let params: Vec<bsqlite.OwnedVal> = [
         sql_text(row.id),
         sql_text(row.tags),
         sql_text(row.content),
         .Int(row.created_at),
+        sql_text(emb_json),
     ]
     let _ = s.db.exec_params(
-        "INSERT OR REPLACE INTO archival_memory (id, tags, content, created_at) VALUES (?, ?, ?, ?)",
+        "INSERT OR REPLACE INTO archival_memory (id, tags, content, created_at, embedding_json) VALUES (?, ?, ?, ?, ?)",
         params.view_of(),
     )?
 }
 
-pub fn Store.search_archival_memory(mut s: Store, query: str, limit: i64) -> Vec<ArchivalMemoryRow> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let lim = if limit <= 0i64 { 20i64 } else { limit }
-    let like_pat = "%${query.trim()}%"
-    let params: Vec<bsqlite.OwnedVal> = [sql_text(like_pat), sql_text(like_pat), .Int(lim)]
+/// 4-wide unrolled float32 cosine similarity in [-1.0, 1.0]; returns 0.0 on empty or mismatched dimensions.
+pub fn cosine_similarity_f32(a: [f32], b: [f32]) -> f64 {
+    let n = a.len()
+    if n == 0u64 || n != b.len() {
+        return 0.0
+    }
+    let dot0: f64 = 0.0
+    let dot1: f64 = 0.0
+    let dot2: f64 = 0.0
+    let dot3: f64 = 0.0
+    let na: f64 = 0.0
+    let nb: f64 = 0.0
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let a0 = a[i].to_f64()
+        let a1 = a[i + 1u64].to_f64()
+        let a2 = a[i + 2u64].to_f64()
+        let a3 = a[i + 3u64].to_f64()
+        let b0 = b[i].to_f64()
+        let b1 = b[i + 1u64].to_f64()
+        let b2 = b[i + 2u64].to_f64()
+        let b3 = b[i + 3u64].to_f64()
+        dot0 += a0 * b0
+        dot1 += a1 * b1
+        dot2 += a2 * b2
+        dot3 += a3 * b3
+        na += a0 * a0 + a1 * a1 + a2 * a2 + a3 * a3
+        nb += b0 * b0 + b1 * b1 + b2 * b2 + b3 * b3
+        i += 4u64
+    }
+    let dot = dot0 + dot1 + dot2 + dot3
+    while i < n {
+        let av = a[i].to_f64()
+        let bv = b[i].to_f64()
+        dot += av * bv
+        na += av * av
+        nb += bv * bv
+        i += 1u64
+    }
+    let denom = std.f64.sqrt(na) * std.f64.sqrt(nb)
+    if denom <= 0.0 { 0.0 } else { dot / denom }
+}
+
+priv fn tokenize_query(q: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in q.lower().split(" ") {
+        let tok = raw.trim()
+        if !tok.is_empty() {
+            out.push(tok)
+        }
+    }
+    out
+}
+
+priv fn lexical_score(tokens: [str], content: str, tags: str) -> f64 {
+    if tokens.len() == 0u64 {
+        return 1.0
+    }
+    let lc = content.lower()
+    let lt = tags.lower()
+    let score: f64 = 0.0
+    for tok in tokens {
+        if lt.contains(tok) {
+            score += 2.5
+        }
+        if lc.contains(tok) {
+            score += 1.0
+        }
+    }
+    score
+}
+
+@derive(Copy)
+priv struct ScoredCandidate {
+    pub idx: u64
+    pub lex: f64
+    pub sem: f64
+    pub rrf: f64
+}
+
+/// Hybrid archival memory recall fusing multi-term lexical scoring and float32 cosine similarity via RRF.
+pub fn Store.search_archival_hybrid(
+    mut s: Store,
+    query: str,
+    query_vec: [f32],
+    limit: i64,
+) -> Vec<ArchivalMemoryRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lim: u64 = if limit <= 0i64 { 20u64 } else { limit.to_u64() }
     let rs = s.db.query_params(
-        "SELECT id, tags, content, created_at FROM archival_memory WHERE content LIKE ? OR tags LIKE ? ORDER BY created_at DESC LIMIT ?",
-        params.view_of(),
+        "SELECT id, tags, content, created_at, embedding_json FROM archival_memory ORDER BY created_at DESC LIMIT 2000",
+        [],
     )?
-    let out: Vec<ArchivalMemoryRow> = Vec.with_capacity(rs.rows.len())
+    let rows: Vec<ArchivalMemoryRow> = Vec.with_capacity(rs.rows.len())
     for r in rs.rows {
         let vals = r.vals.view_of()
-        out.push(ArchivalMemoryRow {
+        let emb_raw = val_text(vals[4])
+        let emb: Vec<f32> = if emb_raw.is_empty() {
+            []
+        } else {
+            (try std.json.decode<Vec<f32>>(emb_raw)).ok() ?? []
+        }
+        rows.push(ArchivalMemoryRow {
             id: val_text(vals[0]),
             tags: val_text(vals[1]),
             content: val_text(vals[2]),
             created_at: val_int(vals[3]),
+            embedding: emb,
         })
     }
+    let tokens = tokenize_query(query)
+    let has_vec = query_vec.len() > 0u64
+    let cands: Vec<ScoredCandidate> = []
+    for i in 0u64..rows.len() {
+        let lex = lexical_score(tokens.view_of(), rows[i].content, rows[i].tags)
+        let sem = if has_vec { cosine_similarity_f32(query_vec, rows[i].embedding.view_of()) } else { 0.0 }
+        if tokens.is_empty() || lex > 0.0 || (has_vec && sem > 0.0) {
+            cands.push(ScoredCandidate { idx: i, lex: lex, sem: sem, rrf: 0.0 })
+        }
+    }
+    // Rank by lexical score -> accumulate RRF
+    cands.sort_by { a, b =>
+        if b.lex > a.lex { .Greater } else if b.lex < a.lex { .Less } else { .Equal }
+    }
+    for r in 0u64..cands.len() {
+        if cands[r].lex > 0.0 {
+            cands[r].rrf += 1.0 / (60.0 + (r + 1u64).to_f64())
+        }
+    }
+    if has_vec {
+        cands.sort_by { a, b =>
+            if b.sem > a.sem { .Greater } else if b.sem < a.sem { .Less } else { .Equal }
+        }
+        for r in 0u64..cands.len() {
+            if cands[r].sem > 0.0 {
+                cands[r].rrf += 1.0 / (60.0 + (r + 1u64).to_f64())
+            }
+        }
+    }
+    cands.sort_by { a, b =>
+        if b.rrf > a.rrf { .Greater } else if b.rrf < a.rrf { .Less } else { .Equal }
+    }
+    let out: Vec<ArchivalMemoryRow> = []
+    for c in cands {
+        if out.len() >= lim {
+            break
+        }
+        out.push(rows[c.idx].clone())
+    }
     out
+}
+
+pub fn Store.search_archival_memory(mut s: Store, query: str, limit: i64) -> Vec<ArchivalMemoryRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let empty_vec: Vec<f32> = []
+    s.search_archival_hybrid(query, empty_vec.view_of(), limit)?
 }
 
 pub fn Store.append_daily_log(mut s: Store, row: DailyLogRow) needs { std.sys.Fs } fails { bsqlite.Error } {

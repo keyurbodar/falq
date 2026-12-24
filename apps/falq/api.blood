@@ -171,6 +171,32 @@ pub shareable service FalqApi {
     fn cancel_subagent(id: str) -> OkReply
 }
 
+priv fn run_git_argv(args: Vec<str>) -> OkReply needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "git",
+        args: args.clone(),
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 15_000_000_000u64,
+    }
+    let res: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
+    match res {
+        .Ok(out) => {
+            let ok = match out.status {
+                .Code { code } => code == 0u8
+                _ => false
+            }
+            if ok {
+                OkReply { ok: true }
+            } else {
+                OkReply { ok: false, error: agent.strip_ansi(out.stderr).trim() }
+            }
+        }
+        .Err(_) => OkReply { ok: false, error: "failed to spawn git" }
+    }
+}
+
 pub fn resolve_vault_key_bytes() -> Vec<u8> needs { std.sys.Env } {
     let seed = std.sys.Env.var("FALQ_VAULT_KEY") ?? "falq-dev-vault-key-change-in-prod"
     store.derive_master_key_32(seed)
@@ -983,27 +1009,23 @@ pub layer FalqApiLive(
     }
 
     fn worktree_create(body: WorktreeRequest) -> OkReply {
-        let cmd_str = if body.branch.is_empty() {
-            "git -C '${body.repo_dir}' worktree add --detach '${body.path}'"
+        if body.repo_dir.is_empty() || body.path.is_empty() || body.repo_dir.starts_with("-") || body.path.starts_with("-") || body.branch.starts_with("-") {
+            return OkReply { ok: false, error: "invalid worktree arguments" }
+        }
+        let args: Vec<str> = if body.branch.is_empty() {
+            ["-C", body.repo_dir.clone(), "worktree", "add", "--detach", "--", body.path.clone()]
         } else {
-            "git -C '${body.repo_dir}' worktree add -B '${body.branch}' '${body.path}'"
+            ["-C", body.repo_dir.clone(), "worktree", "add", "-B", body.branch.clone(), "--", body.path.clone()]
         }
-        try {
-            let _ = agent.run_bash(cmd_str, "", 15000u64)?
-            OkReply { ok: true }
-        } catch {
-            agent.ToolError { tool: _, message } => OkReply { ok: false, error: message }
-        }
+        run_git_argv(args)
     }
 
     fn worktree_remove(body: WorktreeRequest) -> OkReply {
-        let cmd_str = "git -C '${body.repo_dir}' worktree remove --force '${body.path}'"
-        try {
-            let _ = agent.run_bash(cmd_str, "", 15000u64)?
-            OkReply { ok: true }
-        } catch {
-            agent.ToolError { tool: _, message } => OkReply { ok: false, error: message }
+        if body.repo_dir.is_empty() || body.path.is_empty() || body.repo_dir.starts_with("-") || body.path.starts_with("-") {
+            return OkReply { ok: false, error: "invalid worktree arguments" }
         }
+        let args: Vec<str> = ["-C", body.repo_dir.clone(), "worktree", "remove", "--force", "--", body.path.clone()]
+        run_git_argv(args)
     }
 
     fn list_subagents() -> SubagentsReply {

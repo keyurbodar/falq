@@ -167,6 +167,7 @@ priv fn apply_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsql
     ensure_text_column(mut db, "routines", "watch_cmd", "")?
     ensure_text_column(mut db, "routines", "thread_id", "")?
     ensure_text_column(mut db, "durable_turns", "options_json", "{}")?
+    ensure_text_column(mut db, "archival_memory", "embedding_json", "")?
 }
 
 /// Converges a table created by an older release: adds `column` when the table cannot select it.
@@ -190,6 +191,9 @@ pub fn Store.open(path: str) -> Store needs { std.sys.Clock, std.sys.Fs } fails 
     let db = bsqlite.Database.open_rw(path)?
     errdefer bsqlite.Database.close(move db)
     db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    db.set_busy_timeout(std.time.millis(5000i64))
+    let _ = db.exec("PRAGMA journal_mode=WAL")?
+    let _ = db.exec("PRAGMA synchronous=NORMAL")?
     apply_schema(mut db)?
     let tc = new_thread_cache()?
     Store { db: move db, thread_cache: move tc }
@@ -291,7 +295,7 @@ pub fn Store.list_events(mut s: Store, thread_id: str, limit: i64) -> Vec<EventR
     let lim: i64 = if limit <= 0i64 || limit > 500i64 { 200i64 } else { limit }
     let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), .Int(lim)]
     let rs = s.db.query_params(
-        "SELECT id, thread_id, author, text, created_at FROM session_events WHERE thread_id = ? ORDER BY seq ASC LIMIT ?",
+        "SELECT id, thread_id, author, text, created_at FROM session_events WHERE thread_id = ? ORDER BY seq DESC LIMIT ?",
         params.view_of(),
     )?
     let out: Vec<EventRow> = Vec.with_capacity(rs.rows.len())
@@ -305,7 +309,29 @@ pub fn Store.list_events(mut s: Store, thread_id: str, limit: i64) -> Vec<EventR
             created_at: val_int(vals[4]),
         })
     }
+    out.reverse()
     out
+}
+
+/// Removes MCP tools belonging to servers that are no longer in `active_servers`.
+pub fn Store.prune_mcp_tools_not_in(mut s: Store, active_servers: [str]) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let all = s.list_mcp_tools()?
+    let removed: u64 = 0u64
+    for row in all {
+        let keep = for srv in active_servers {
+            if srv == row.server {
+                break true
+            }
+        } else {
+            false
+        }
+        if !keep {
+            let params: Vec<bsqlite.OwnedVal> = [sql_text(row.id)]
+            let _ = s.db.exec_params("DELETE FROM mcp_tools WHERE id = ?", params.view_of())?
+            removed += 1u64
+        }
+    }
+    removed
 }
 
 pub fn Store.upsert_project(mut s: Store, p: ProjectRow) needs { std.sys.Fs } fails { bsqlite.Error } {

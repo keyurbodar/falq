@@ -80,7 +80,11 @@ priv fn run_routine(
         thread_id: thread_id.clone(),
         op_id: op_id,
         prompt: prompt,
-        options: agent.TurnOptions { interaction_mode: thread_mode(fx, thread_id), routine_id: r.id.clone() },
+        options: agent.TurnOptions {
+            model: thread_model(fx, thread_id),
+            interaction_mode: thread_mode(fx, thread_id),
+            routine_id: r.id.clone(),
+        },
     })
     if res is .Rejected { error } {
         fail_routine(fx, r.id, error, now_ms)
@@ -251,6 +255,9 @@ pub fn serve_falq(
     let m = FalqMetrics.new(inotify_ok)
     defer { FalqMetrics.close(move m) }
 
+    let watch_stop = std.sync.Shared.new_atomic<bool>(false)
+    defer { std.sync.Shared.release_atomic<bool>(move watch_stop) }
+    let watch_dir = std.sys.Env.var("FALQ_WATCH_DIR") ?? ""
     let env_snap = std.sys.Env.snapshot()
     provide { http.DnsLookup, http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 8192u64 }) } {
         let spare = http.WorkerPool.max_workers()
@@ -293,6 +300,11 @@ pub fn serve_falq(
                         connect_mcp_servers(mcp, shared, settings.vault_key.view_of(), fetch_cfg)
                     }
                 }
+                let t_watch = fork {
+                    if !watch_dir.is_empty() {
+                        run_workspace_watch("default", watch_dir, hub, watch_stop)
+                    }
+                }
                 let t_ws = fork {
                     if (try run_ws_loop(port, hub, limiter, m)) is .Err(_) {
                         log_line(.Error, "websocket loop failed; /ws is unavailable until restart", "falq.ws")
@@ -326,6 +338,7 @@ pub fn serve_falq(
                 }
                 fx.turns.stop()
                 routine_stop.notify_all()
+                std.sync.Shared.with<std.sync.Atomic<bool>, ()>(watch_stop, { a => a.store(true, std.sync.Ordering.Release) })
                 stop_turns(hub)
                 stop_sockets(lane, registry, terms)
                 port.stop()
@@ -336,6 +349,7 @@ pub fn serve_falq(
                 std.tasks.Task.join_ok(move t_routines)
                 std.tasks.Task.join_ok(move t_sockets)
                 std.tasks.Task.join_ok(move t_mcp)
+                std.tasks.Task.join_ok(move t_watch)
                 std.tasks.Task.join_ok(move t_jobs)
                 std.tasks.Task.join_ok(move t_ws)
                 if ran is .Err(why) {

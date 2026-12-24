@@ -1,0 +1,101 @@
+/// Dual-pool WAL SQLite read pool: N concurrent read-only `bsqlite.Database` handles round-robined
+/// via an atomic cursor so read endpoints never block behind the single writer `Mutex<Store>`.
+namespace store
+
+pub linear struct ReaderPool {
+    priv readers: Vec<std.sync.Shared<std.sync.Mutex<bsqlite.Database>>>
+    priv cursor: std.sync.Atomic<u64>
+}
+
+pub fn ReaderPool.open(path: str, size: u64 = 4u64) -> ReaderPool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let n = if size == 0u64 { 4u64 } else if size > 16u64 { 16u64 } else { size }
+    let readers: Vec<std.sync.Shared<std.sync.Mutex<bsqlite.Database>>> = Vec.with_capacity(n)
+    errdefer {
+        for r in move readers {
+            std.sync.Shared.release_mutex_with<bsqlite.Database>(move r) { move db => bsqlite.Database.close(move db) }
+        }
+    }
+    for _ in 0u64..n {
+        let db = bsqlite.Database.open(path)?
+        db.set_busy_timeout(std.time.millis(5000i64))
+        readers.push(std.sync.Shared.new_mutex<bsqlite.Database>(move db))
+    }
+    ReaderPool {
+        readers: move readers,
+        cursor: std.sync.Atomic.new<u64>(0u64),
+    }
+}
+
+pub fn ReaderPool.len(p: ReaderPool) -> u64 {
+    p.readers.len()
+}
+
+pub fn ReaderPool.close(move p: ReaderPool) needs { std.sys.Fs } {
+    let ReaderPool { readers, .. } = move p
+    for r in move readers {
+        std.sync.Shared.release_mutex_with<bsqlite.Database>(move r) { move db => bsqlite.Database.close(move db) }
+    }
+}
+
+priv fn ReaderPool.pick(p: ReaderPool) -> u64 {
+    let idx = p.cursor.fetch_add(1u64, std.sync.Ordering.Relaxed)
+    idx % p.readers.len()
+}
+
+pub fn ReaderPool.list_threads(p: ReaderPool, limit: i64) -> Vec<ThreadRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lim: i64 = if limit <= 0i64 || limit > 200i64 { 50i64 } else { limit }
+    let slot = p.pick()
+    let res: Result<Vec<ThreadRow>, bsqlite.Error> = std.sync.Shared.with_mutex<bsqlite.Database, Result<Vec<ThreadRow>, bsqlite.Error>>(p.readers[slot]) { mut db =>
+        try {
+            let params: Vec<bsqlite.OwnedVal> = [.Int(lim)]
+            let rs = db.query_params(
+                "SELECT id, title, cwd, model, harness, machine_id, interaction_mode, runtime_mode, status, brief, provider_session_ids_json, created_at, updated_at FROM threads ORDER BY updated_at DESC LIMIT ?",
+                params.view_of(),
+            )?
+            let out: Vec<ThreadRow> = Vec.with_capacity(rs.rows.len())
+            for r in rs.rows {
+                out.push(decode_thread_row(r.vals.view_of()))
+            }
+            .Ok(out)
+        } catch {
+            err => .Err(err)
+        }
+    }
+    match res {
+        .Ok(rows) => rows
+        .Err(err) => fail err
+    }
+}
+
+pub fn ReaderPool.list_events(p: ReaderPool, thread_id: str, limit: i64) -> Vec<EventRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lim: i64 = if limit <= 0i64 || limit > 500i64 { 200i64 } else { limit }
+    let slot = p.pick()
+    let res: Result<Vec<EventRow>, bsqlite.Error> = std.sync.Shared.with_mutex<bsqlite.Database, Result<Vec<EventRow>, bsqlite.Error>>(p.readers[slot]) { mut db =>
+        try {
+            let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), .Int(lim)]
+            let rs = db.query_params(
+                "SELECT id, thread_id, author, text, created_at FROM session_events WHERE thread_id = ? ORDER BY seq DESC LIMIT ?",
+                params.view_of(),
+            )?
+            let out: Vec<EventRow> = Vec.with_capacity(rs.rows.len())
+            for r in rs.rows {
+                let vals = r.vals.view_of()
+                out.push(EventRow {
+                    id: val_text(vals[0]),
+                    thread_id: val_text(vals[1]),
+                    author: val_text(vals[2]),
+                    text: val_text(vals[3]),
+                    created_at: val_int(vals[4]),
+                })
+            }
+            out.reverse()
+            .Ok(out)
+        } catch {
+            err => .Err(err)
+        }
+    }
+    match res {
+        .Ok(rows) => rows
+        .Err(err) => fail err
+    }
+}

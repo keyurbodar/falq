@@ -117,6 +117,10 @@ pub fn thread_mode(fx: FalqRuntime, id: str) -> str needs { std.sys.Fs, std.sys.
     if load_thread(fx, id) is .Some(t) && !t.interaction_mode.is_empty() { t.interaction_mode.clone() } else { "default" }
 }
 
+pub fn thread_model(fx: FalqRuntime, id: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    if load_thread(fx, id) is .Some(t) { t.model.clone() } else { "" }
+}
+
 /// Persists a turn, then queues it. The row comes first, so an accepted turn survives a crash.
 pub fn submit_turn(fx: FalqRuntime, job: agent.TurnJob) -> SubmitResult needs { std.sys.Fs, std.sys.Clock } {
     let now_ms = wall_ms()
@@ -192,9 +196,12 @@ pub fn steer_thread(
     }
 }
 
-/// Steering from a person, who carries no delegation chain.
+/// Steering from a person, who carries no delegation chain. Preserves the thread's configured model.
 pub fn steer_from_user(fx: FalqRuntime, thread_id: str, text: str) -> SteerReply needs { std.sys.Fs, std.sys.Clock } {
-    steer_thread(fx, thread_id, text, agent.TurnOptions { interaction_mode: thread_mode(fx, thread_id) }, fresh_op_id("steer"))
+    steer_thread(fx, thread_id, text, agent.TurnOptions {
+        model: thread_model(fx, thread_id),
+        interaction_mode: thread_mode(fx, thread_id),
+    }, fresh_op_id("steer"))
 }
 
 /// Cancels a thread's running turn and every queued one. False when there was nothing to cancel.
@@ -327,6 +334,7 @@ pub fn send_to_thread(
     }
     defer fx.turns.end_reply_wait(from_thread)
     let options = origin.hop(from_thread, thread_mode(fx, target))
+    options.model = thread_model(fx, target)
     if wait_for_reply {
         options.reply_to_turn = from_turn.clone()
         options.reply_to_thread = from_thread.clone()

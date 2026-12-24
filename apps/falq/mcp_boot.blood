@@ -36,8 +36,15 @@ pub fn connect_mcp_servers(
     vault_key: [u8],
     fetch: http.ClientFetchConfig,
 ) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns } {
+    let names = std.sync.Shared.with_mutex<agent.McpClientState, Vec<str>>(state, { mut st => st.names() })
+    let pruned = std.sync.Shared.with_mutex<store.Store, u64>(db_ref, { mut s =>
+        s.prune_mcp_tools_not_in(names.view_of()) ?? 0u64
+    })
+    if pruned > 0u64 {
+        log_mcp(.Info, "pruned ${pruned} stale mcp tool(s) for removed server(s)")
+    }
     provide { agent.VaultSecrets(db_ref, vault_key.to_vec()), http.DnsLookup, http.ClientFetch(fetch), http.Call.FromClient } {
-        for name in std.sync.Shared.with_mutex<agent.McpClientState, Vec<str>>(state, { mut st => st.names() }) {
+        for name in names {
             let synced: Result<u64, agent.McpError> = try agent.sync_mcp_server(state, db_ref, name)
             match synced {
                 .Ok(n) => log_mcp(.Info, "mcp server '${name}' connected with ${n} tool(s)")

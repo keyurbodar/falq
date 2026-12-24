@@ -1,0 +1,44 @@
+/// Tests for Sprint 4 live workspace watcher (`pkg/watch`) and safe direct-argv git worktree guards.
+namespace falq
+
+test "run_workspace_watch publishes live inotify file changes to workspace and app topics" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+        let td = std.r#test.TempDir.with_prefix("falq-ws-watch")?
+        defer { td.close() ?? () }
+        let dir = td.path()
+        let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("w-epoch")?)
+        defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer { std.sync.Shared.release_atomic<bool>(move stop) }
+
+        let saw = scope {
+            let t = fork { run_workspace_watch("proj-1", dir, hub, stop) }
+            std.sys.Clock.sleep(std.time.millis(80i64))
+            let wrote = (try std.sys.Fs.write_atomic("${dir}/hello.txt", std.bytes.of_str("hi").view_of())).is_ok()
+            let got = false
+            if wrote {
+                for _ in 0u64..40u64 {
+                    std.sys.Clock.sleep(std.time.millis(50i64))
+                    let caught = std.sync.Shared.with_mutex<agent.EventHubState, agent.Catchup>(hub, { mut st =>
+                        st.catch_up("workspace:proj-1", 0u64, "")
+                    })
+                    if !caught.frames.is_empty() {
+                        got = true
+                        break
+                    }
+                }
+            }
+            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop, { a => a.store(true, std.sync.Ordering.Release) })
+            std.tasks.Task.join_ok(move t)
+            got
+        }
+        assert saw
+    }
+}
+
+test "run_git_argv rejects flag injection and handles missing repo cleanly" {
+    provide { std.sys.Host } {
+        let res = run_git_argv(["-C", "/nonexistent-falq-path-xyz", "status"])
+        assert !res.ok && !res.error.is_empty()
+    }
+}

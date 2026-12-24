@@ -577,3 +577,76 @@ pub fn Store.list_memory_revisions(
     }
     out
 }
+
+/// Related memories found by [[cluster_archival_memories]].
+@derive(Eq, Show)
+pub struct MemoryCluster {
+    /// The topic's direction in embedding space, scaled to length 1.
+    pub centroid: Vec<f32>
+    pub records: Vec<VectorRecord>
+}
+
+priv const TOPIC_MAX_ITERS: u64 = 50u64
+
+/// Groups `records` into at most `k` topics by the direction of their embeddings (`pkg/kmeans`). Only
+/// records with the most common embedding size take part, since other sizes come from another model and
+/// cannot be compared; records without a usable embedding are left out. The same input gives the same topics.
+pub fn cluster_archival_memories(records: [VectorRecord], k: u64) -> Vec<MemoryCluster> needs { std.tasks.Tasks } fails { kmeans.Error } {
+    let lens = [r.vector.len() for r in records]
+    let dims = most_common_dims(lens.view_of())
+    let rows: Vec<f32> = []
+    let used: Vec<u64> = []
+    for i in 0u64..records.len() {
+        let norm = f32_norm(records[i].vector.view_of())
+        if is_indexable(records[i].vector.view_of(), norm, dims) {
+            push_unit_row(mut rows, records[i].vector.view_of(), norm)
+            used.push(i)
+        }
+    }
+    if k == 0u64 || used.is_empty() {
+        return []
+    }
+    let topics = std.num.min(k, used.len())
+    let model = fit_unit_rows(rows.view_of(), dims, topics, TOPIC_MAX_ITERS)?
+    let centroids = unit_centroids(model)
+    let out: Vec<MemoryCluster> = Vec.with_capacity(topics)
+    for t in 0u64..topics {
+        let members = [records[used[i]].clone() for i in 0u64..used.len() if model.labels[i].to_u64() == t]
+        if !members.is_empty() {
+            out.push(MemoryCluster { centroid: centroids.view_of()[t * dims..(t + 1u64) * dims].to_vec(), records: members })
+        }
+    }
+    out
+}
+
+@derive(std.Json, Eq, Show, Copy)
+pub struct QuantileSummary {
+    pub count: u64 = 0u64
+    pub p50: f64 = 0.0
+    pub p95: f64 = 0.0
+    pub p99: f64 = 0.0
+}
+
+/// Streaming latency quantiles in a few KiB, however many values it sees (`sketch.Kll`). Exact for the
+/// first 200 values; after that a quantile's rank is off by about 1.3% of the count.
+pub struct LatencyQuantiles {
+    priv kll: sketch.Kll
+}
+
+pub fn LatencyQuantiles.new() -> LatencyQuantiles fails { sketch.Error } {
+    LatencyQuantiles { kll: sketch.Kll.new(sketch.KLL_DEFAULT_K, 0u64)? }
+}
+
+/// Records one value; NaN is ignored.
+pub fn LatencyQuantiles.observe(mut q: LatencyQuantiles, val: f64) fails { sketch.Error } {
+    q.kll.add(val)?
+}
+
+/// All zero before the first value.
+pub fn LatencyQuantiles.summary(q: LatencyQuantiles) -> QuantileSummary fails { sketch.Error } {
+    if q.kll.is_empty() {
+        return QuantileSummary {}
+    }
+    let ps = q.kll.quantiles([0.50, 0.95, 0.99])?
+    QuantileSummary { count: q.kll.count(), p50: ps[0], p95: ps[1], p99: ps[2] }
+}

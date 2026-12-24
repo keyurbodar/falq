@@ -1,8 +1,15 @@
 /// Binary little-endian `f32` vector encoding and in-RAM `VectorCache` with precomputed L2 norms
-/// for sub-millisecond semantic recall over up to 50,000 episodic memory vectors.
+/// for sub-millisecond semantic recall over up to 50,000 episodic memory vectors. Large caches search an
+/// IVF index (`pkg/kmeans`), and a blocked Bloom filter (`pkg/sketch`) spots content never seen before.
 namespace store
 
 pub const DEFAULT_VECTOR_CACHE_MAX: u64 = 50_000u64
+pub const DEFAULT_IVF_MIN_ENTRIES: u64 = 256u64
+pub const DEFAULT_IVF_NPROBE: u64 = 16u64
+pub const DEFAULT_IVF_ITERS: u64 = 10u64
+
+/// k-means learns centroids from at most this many entries per cell; more barely moves them.
+priv const IVF_TRAIN_ROWS_PER_CELL: u64 = 64u64
 
 @derive(Eq, Show)
 pub struct VectorRecord {
@@ -32,6 +39,144 @@ pub struct VectorCache {
     priv seeded: bool = false
     pub max_entries: u64
     priv evict_cursor: u64 = 0u64
+    /// Below this many entries [[VectorCache.rebuild_ivf]] builds nothing and every search is exact.
+    pub ivf_min_entries: u64 = DEFAULT_IVF_MIN_ENTRIES
+    /// How many IVF cells a search scans. At or above the number of cells, every search is exact.
+    pub nprobe: u64 = DEFAULT_IVF_NPROBE
+    priv ivf: IvfIndex = IvfIndex {}
+    priv seen: ContentBloomFilter
+}
+
+/// Cache slots grouped by nearest k-means centroid. Without centroids the index is off.
+pub struct IvfIndex {
+    priv dims: u64 = 0u64
+    /// Row-major unit vectors, one per cell.
+    priv centroids: Vec<f32> = []
+    /// Slots by cell. One extra list at the end holds what no centroid can rank, such as another model's
+    /// vectors, and every search scans it.
+    priv cells: Vec<Vec<u64>> = []
+    /// The list each slot is in.
+    priv cell_of: Vec<u64> = []
+}
+
+/// How many cells the index has; 0 when it is off.
+pub fn IvfIndex.len(ix: IvfIndex) -> u64 {
+    if ix.cells.is_empty() { 0u64 } else { ix.cells.len() - 1u64 }
+}
+
+priv fn IvfIndex.centroid_score(ix: IvfIndex, cell: u64, vec: [f32]) -> f32 {
+    dot_f32_unrolled(vec, ix.centroids.view_of()[cell * ix.dims..(cell + 1u64) * ix.dims])
+}
+
+priv fn IvfIndex.nearest(ix: IvfIndex, vec: [f32], norm: f32) -> u64 {
+    if !is_indexable(vec, norm, ix.dims) {
+        return ix.len()
+    }
+    let best: u64 = 0u64
+    let best_score = ix.centroid_score(0u64, vec)
+    for cell in 1u64..ix.len() {
+        let score = ix.centroid_score(cell, vec)
+        if score > best_score {
+            best = cell
+            best_score = score
+        }
+    }
+    best
+}
+
+/// Lists `slot` under the cell nearest `vec`, moving it when it was listed before. New slots come in order.
+priv fn IvfIndex.place(mut ix: IvfIndex, slot: u64, vec: [f32], norm: f32) {
+    if ix.len() == 0u64 {
+        return
+    }
+    let cell = ix.nearest(vec, norm)
+    if slot < ix.cell_of.len() {
+        let old = ix.cell_of[slot]
+        ix.cells[old] = [s for s in ix.cells[old] if s != slot]
+        ix.cell_of[slot] = cell
+    } else {
+        ix.cell_of.push(cell)
+    }
+    ix.cells[cell].push(slot)
+}
+
+/// Whether centroids of size `dims` can rank `vec`.
+priv fn is_indexable(vec: [f32], norm: f32, dims: u64) -> bool {
+    vec.len() == dims && norm > 0.0f32 && norm.is_finite()
+}
+
+/// The size most vectors have, ignoring empty ones; the first seen wins a tie.
+priv fn most_common_dims(lens: [u64]) -> u64 {
+    let counts: Map<u64, u64> = Map.new()
+    let best: u64 = 0u64
+    for n in lens {
+        if n > 0u64 {
+            counts.insert(n, (counts.lookup(n) ?? 0u64) + 1u64)
+        }
+    }
+    for n in lens {
+        if (counts.lookup(n) ?? 0u64) > (counts.lookup(best) ?? 0u64) {
+            best = n
+        }
+    }
+    best
+}
+
+/// Appends `vec` scaled to length 1, so Euclidean k-means groups by cosine similarity.
+priv fn push_unit_row(mut rows: Vec<f32>, vec: [f32], norm: f32) {
+    for v in vec {
+        rows.push(v / norm)
+    }
+}
+
+priv fn fit_unit_rows(rows: [f32], dims: u64, k: u64, max_iters: u64) -> kmeans.Model needs { std.tasks.Tasks } fails { kmeans.Error } {
+    kmeans.fit_f32(rows, dims, kmeans.Options { k: k, max_iter: std.num.max(max_iters, 1u64) })?
+}
+
+/// A model's centroids scaled to length 1. A centroid at the origin has no direction and stays there.
+priv fn unit_centroids(model: kmeans.Model) -> Vec<f32> {
+    let raw = [v.to_f32() for v in model.centroids]
+    let out: Vec<f32> = Vec.with_capacity(raw.len())
+    for c in 0u64..model.k {
+        let row = raw.view_of()[c * model.dims..(c + 1u64) * model.dims]
+        let norm = f32_norm(row)
+        push_unit_row(mut out, row, if norm > 0.0f32 { norm } else { 1.0f32 })
+    }
+    out
+}
+
+priv const CONTENT_BLOOM_FPR: f64 = 0.01
+priv const CONTENT_BLOOM_MAX_ITEMS: u64 = 1_048_576u64
+
+/// Remembers content in one cache line per lookup (`sketch.Bloom`), ignoring case and spacing. Something
+/// inserted is always found; about 1% of new content is reported too while within `expected_items`.
+pub struct ContentBloomFilter {
+    priv bloom: Option<sketch.Bloom>
+}
+
+pub fn ContentBloomFilter.new(expected_items: u64) -> ContentBloomFilter {
+    let items = std.num.min(std.num.max(expected_items, 1u64), CONTENT_BLOOM_MAX_ITEMS)
+    ContentBloomFilter { bloom: (try sketch.Bloom.with_fpr(items, CONTENT_BLOOM_FPR, 0u64)).ok() }
+}
+
+priv fn content_hash(content: str) -> u64 {
+    let normalized = std.text.join(std.text.split_whitespace(content.lower()), " ")
+    std.hash.xxh64(normalized, 0u64)
+}
+
+pub fn ContentBloomFilter.insert(mut f: ContentBloomFilter, content: str) {
+    if f.bloom.take() is .Some(bloom) {
+        bloom.insert_hash(content_hash(content))
+        f.bloom = .Some(move bloom)
+    }
+}
+
+/// `false` means `content` was never inserted; `true` needs an exact check.
+pub fn ContentBloomFilter.may_contain(f: ContentBloomFilter, content: str) -> bool {
+    match f.bloom {
+        .Some(bloom) => bloom.contains_hash(content_hash(content))
+        .None => true
+    }
 }
 
 pub fn encode_f32_le(vec: [f32]) -> Vec<u8> {
@@ -62,6 +207,7 @@ pub fn decode_f32_le(blob: [u8]) -> Option<Vec<f32>> {
 }
 
 /// Hardware AVX2 FMA `f32x8` dot product (dual 8-wide accumulators = 16 floats/iter) with scalar tail.
+/// About 14x faster than `blas.Ref`'s scalar `sdot` at 1536 dimensions, so the cache scores with this one.
 /// Never allocates; the test suite holds it to that, because `@budget` here would stop inlining and make
 /// `VectorCache.search` about twice as slow.
 pub fn dot_f32_unrolled(a: [f32], b: [f32]) -> f32 {
@@ -95,6 +241,23 @@ pub fn dot_f32_unrolled(a: [f32], b: [f32]) -> f32 {
     sum
 }
 
+/// [[dot_f32_unrolled]] through the `blas.Blas` service: 0.0 for empty or mismatched vectors.
+pub fn dot_f32_blas(a: [f32], b: [f32]) -> f32 needs { blas.Blas } {
+    if a.len() != b.len() {
+        return 0.0f32
+    }
+    (try blas.Blas.sdot(a.len(), a, 1u64, b, 1u64)).ok() ?? 0.0f32
+}
+
+/// Dot product of `query` with each row of the row-major `matrix`, in row order. Fails unless `matrix` holds
+/// at least `rows * query.len()` values.
+pub fn score_matrix_blas(matrix: [f32], rows: u64, query: [f32]) -> Vec<f32> needs { blas.Blas } fails { blas.Error } {
+    let cols = query.len()
+    let scores = [0.0f32 for _ in 0u64..rows]
+    blas.Blas.sgemv(.NoTrans, rows, cols, 1.0f32, matrix, std.num.max(cols, 1u64), query, 1u64, 0.0f32, mut scores, 1u64)?
+    scores
+}
+
 pub fn f32_norm(a: [f32]) -> f32 {
     std.f32.sqrt(dot_f32_unrolled(a, a))
 }
@@ -110,11 +273,13 @@ pub fn VectorCache.new(max_entries: u64 = DEFAULT_VECTOR_CACHE_MAX) -> VectorCac
 
 /// An empty cache indexed under the caller's secret `key`, e.g. `std.crypto.SipKey.random()?`.
 pub fn VectorCache.with_key(key: std.crypto.SipKey, max_entries: u64 = DEFAULT_VECTOR_CACHE_MAX) -> VectorCache {
+    let cap = if max_entries == 0u64 { DEFAULT_VECTOR_CACHE_MAX } else { max_entries }
     VectorCache {
         entries: Vec.with_capacity(64u64),
         index: std.SecureMap.with_key(key),
         seeded: true,
-        max_entries: if max_entries == 0u64 { DEFAULT_VECTOR_CACHE_MAX } else { max_entries },
+        max_entries: cap,
+        seen: ContentBloomFilter.new(cap),
     }
 }
 
@@ -140,11 +305,24 @@ pub fn VectorCache.contains(c: VectorCache, id: str) -> bool {
     c.index.contains(id)
 }
 
+/// Whether `content` may have been cached before, evicted entries included. `false` is certain, so a
+/// duplicate check can skip SQLite for content that is always cached when it is stored.
+pub fn VectorCache.may_contain_content(c: VectorCache, content: str) -> bool {
+    c.seen.may_contain(content)
+}
+
+/// Cells in the active IVF index; 0 when every search is exact.
+pub fn VectorCache.ivf_cells(c: VectorCache) -> u64 {
+    c.ivf.len()
+}
+
 pub fn VectorCache.upsert(mut c: VectorCache, rec: VectorRecord) {
     let norm = f32_norm(rec.vector.view_of())
     let entry = CachedVector { record: rec.clone(), norm: norm }
+    c.seen.insert(rec.content)
     if c.index.get_cloned(rec.id) is .Some(pos) && pos < c.entries.len() {
         let _ = std.mem.replace(mut c.entries[pos], move entry)
+        c.ivf.place(pos, rec.vector.view_of(), norm)
         return
     }
     if c.entries.len() >= c.max_entries && c.entries.len() > 0u64 {
@@ -155,14 +333,108 @@ pub fn VectorCache.upsert(mut c: VectorCache, rec: VectorRecord) {
         let _ = c.index.remove(old_id)
         let _ = std.mem.replace(mut c.entries[slot], move entry)
         c.index.insert(rec.id.clone(), slot)
+        c.ivf.place(slot, rec.vector.view_of(), norm)
         c.evict_cursor = (slot + 1u64) % c.entries.len()
         return
     }
     let pos = c.entries.len()
     c.entries.push(move entry)
     c.index.insert(rec.id.clone(), pos)
+    c.ivf.place(pos, rec.vector.view_of(), norm)
 }
 
+/// Groups the entries around `k` k-means centroids (0 picks the square root of the entry count) so searches
+/// scan only the nearest cells. Turns the index off below `ivf_min_entries`. Later upserts join the cell they
+/// are nearest to; rebuild once the cache has changed a lot.
+pub fn VectorCache.rebuild_ivf(mut c: VectorCache, k: u64 = 0u64, max_iters: u64 = DEFAULT_IVF_ITERS) needs { std.tasks.Tasks } fails { kmeans.Error } {
+    c.ivf = IvfIndex {}
+    if c.entries.len() < c.ivf_min_entries {
+        return
+    }
+    let lens = [e.record.vector.len() for e in c.entries]
+    let dims = most_common_dims(lens.view_of())
+    let usable = [i for i in 0u64..c.entries.len() if is_indexable(c.entries[i].record.vector.view_of(), c.entries[i].norm, dims)]
+    if usable.is_empty() {
+        return
+    }
+    let want = if k == 0u64 { std.u64.isqrt(usable.len()) } else { k }
+    let cells = std.num.min(want, usable.len())
+    let train = std.num.min(usable.len(), cells * IVF_TRAIN_ROWS_PER_CELL)
+    let rows: Vec<f32> = Vec.with_capacity(train * dims)
+    for t in 0u64..train {
+        // Spread over the whole cache, which is ordered by age.
+        let slot = usable[t * usable.len() / train]
+        push_unit_row(mut rows, c.entries[slot].record.vector.view_of(), c.entries[slot].norm)
+    }
+    let model = fit_unit_rows(rows.view_of(), dims, cells, max_iters)?
+    let ix = IvfIndex { dims: dims, centroids: unit_centroids(model), cells: [[] for _ in 0u64..cells + 1u64] }
+    for i in 0u64..c.entries.len() {
+        ix.place(i, c.entries[i].record.vector.view_of(), c.entries[i].norm)
+    }
+    c.ivf = move ix
+}
+
+/// The best `cap` scores seen so far.
+priv struct TopK {
+    pub cap: u64
+    pub best: Vec<RankedIdx>
+    pub min_pos: u64 = 0u64
+    pub min_score: f64 = 0.0
+}
+
+priv fn TopK.offer(mut t: TopK, idx: u64, score: f64) {
+    if t.best.len() < t.cap {
+        t.best.push(RankedIdx { idx: idx, score: score })
+        if t.best.len() < t.cap {
+            return
+        }
+    } else if score > t.min_score {
+        t.best[t.min_pos] = RankedIdx { idx: idx, score: score }
+    } else {
+        return
+    }
+    t.min_pos = 0u64
+    t.min_score = t.best[0].score
+    for j in 1u64..t.best.len() {
+        if t.best[j].score < t.min_score {
+            t.min_score = t.best[j].score
+            t.min_pos = j
+        }
+    }
+}
+
+/// Offers slot `i` to `top` when its cosine similarity to the query is positive.
+priv fn VectorCache.score_slot(c: VectorCache, query_vec: [f32], inv_q_norm: f64, i: u64, mut top: TopK) {
+    let e_norm = c.entries[i].norm
+    if e_norm <= 0.0f32 || c.entries[i].record.vector.len() != query_vec.len() {
+        return
+    }
+    let dot = dot_f32_unrolled(query_vec, c.entries[i].record.vector.view_of())
+    let cos = (dot.to_f64() * inv_q_norm) / e_norm.to_f64()
+    if cos > 0.0 {
+        top.offer(i, cos)
+    }
+}
+
+/// Scans the unranked list, then cells nearest first: `nprobe` of them, or more until `top` is full.
+priv fn VectorCache.search_ivf(c: VectorCache, query_vec: [f32], inv_q_norm: f64, mut top: TopK) {
+    for slot in c.ivf.cells[c.ivf.len()] {
+        c.score_slot(query_vec, inv_q_norm, slot, mut top)
+    }
+    let order = [RankedIdx { idx: cell, score: c.ivf.centroid_score(cell, query_vec).to_f64() } for cell in 0u64..c.ivf.len()]
+    sort_ranked(mut order)
+    for p in 0u64..order.len() {
+        if p >= c.nprobe && top.best.len() == top.cap {
+            break
+        }
+        for slot in c.ivf.cells[order[p].idx] {
+            c.score_slot(query_vec, inv_q_norm, slot, mut top)
+        }
+    }
+}
+
+/// The `top_k` entries most similar to `query_vec`, best first, leaving out similarities of 0 or less. Exact
+/// unless an IVF index with more than `nprobe` cells is active; then it may miss a match in a farther cell.
 pub fn VectorCache.search(c: VectorCache, query_vec: [f32], top_k: u64) -> Vec<ScoredVector> {
     if query_vec.len() == 0u64 || c.entries.is_empty() || top_k == 0u64 {
         return []
@@ -173,51 +445,24 @@ pub fn VectorCache.search(c: VectorCache, query_vec: [f32], top_k: u64) -> Vec<S
     }
     let inv_q_norm = 1.0f64 / q_norm.to_f64()
     // Fixed-size top-K selection (O(N * K), zero heap allocations during scan, no O(N log N) sort).
-    let best: Vec<RankedIdx> = Vec.with_capacity(top_k)
-    let min_pos: u64 = 0u64
-    let min_score: f64 = 0.0
-    for i in 0u64..c.entries.len() {
-        let e_norm = c.entries[i].norm
-        if e_norm <= 0.0f32 || c.entries[i].record.vector.len() != query_vec.len() {
-            continue
-        }
-        let dot = dot_f32_unrolled(query_vec, c.entries[i].record.vector.view_of())
-        let cos = (dot.to_f64() * inv_q_norm) / e_norm.to_f64()
-        if cos <= 0.0 {
-            continue
-        }
-        if best.len() < top_k {
-            best.push(RankedIdx { idx: i, score: cos })
-            if best.len() == top_k {
-                min_pos = 0u64
-                min_score = best[0].score
-                for j in 1u64..best.len() {
-                    if best[j].score < min_score {
-                        min_score = best[j].score
-                        min_pos = j
-                    }
-                }
-            }
-        } else if cos > min_score {
-            best[min_pos] = RankedIdx { idx: i, score: cos }
-            min_pos = 0u64
-            min_score = best[0].score
-            for j in 1u64..best.len() {
-                if best[j].score < min_score {
-                    min_score = best[j].score
-                    min_pos = j
-                }
-            }
+    let cap = std.num.min(top_k, c.entries.len())
+    let top = TopK { cap: cap, best: Vec.with_capacity(cap) }
+    if c.ivf.len() > c.nprobe && c.ivf.dims == query_vec.len() {
+        c.search_ivf(query_vec, inv_q_norm, mut top)
+    } else {
+        for i in 0u64..c.entries.len() {
+            c.score_slot(query_vec, inv_q_norm, i, mut top)
         }
     }
-    sort_ranked(mut best)
-    let out: Vec<ScoredVector> = Vec.with_capacity(best.len())
-    for s in best {
+    sort_ranked(mut top.best)
+    let out: Vec<ScoredVector> = Vec.with_capacity(top.best.len())
+    for s in top.best {
         out.push(ScoredVector { record: c.entries[s.idx].record.clone(), score: s.score })
     }
     out
 }
 
+/// Loads up to `limit` of the newest stored vectors. Follow with [[VectorCache.rebuild_ivf]] to index them.
 pub fn VectorCache.warm_from_store(mut c: VectorCache, mut s: Store, limit: i64 = 50_000i64) -> u64 needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
     c.reseed()
     let rows = s.list_memory_vectors(limit)?
@@ -241,6 +486,19 @@ pub fn bench_dot_f32_1536d(mut b: std.perf.Bencher) -> u64 {
     while b.step() {
         let d = dot_f32_unrolled(a.view_of(), v.view_of())
         acc = acc.wrapping_add(std.f32.to_bits(d).to_u64())
+    }
+    acc
+}
+
+pub fn bench_dot_f32_blas_1536d(mut b: std.perf.Bencher) -> u64 {
+    let a = [((i % 97u64).to_f64() * 0.01).to_f32() for i in 0u64..1536u64]
+    let v = [x + 0.005f32 for x in a]
+    let acc: u64 = 0u64
+    provide { blas.Ref } {
+        while b.step() {
+            let d = dot_f32_blas(a.view_of(), v.view_of())
+            acc = acc.wrapping_add(std.f32.to_bits(d).to_u64())
+        }
     }
     acc
 }

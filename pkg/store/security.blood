@@ -1,4 +1,5 @@
-/// AES-256-GCM encrypted SQLite Vault (`std.crypto`), signed JWT tokens (`pkg/jwt`), and GCRA rate limiting (`pkg/ratelimit`).
+/// AES-256-GCM encrypted SQLite Vault (`std.crypto`), signed JWT tokens (`pkg/jwt`), GCRA rate limiting (`pkg/ratelimit`),
+/// and a longest-prefix private address table (`pkg/trie`).
 namespace store
 
 @derive(std.Json, Eq, Show)
@@ -157,6 +158,72 @@ pub fn verify_falq_jwt(token: str, secret: str, now_sec: i64) -> FalqTokenClaims
 
 pub fn new_api_limiter(rps: u64, burst: u64) -> ratelimit.Limiter {
     ratelimit.Limiter.new(ratelimit.Config.per_second(rps, burst))
+}
+
+/// A thread-safe limiter that gives every key (client IP, JWT subject) its own bucket. A new key fails with
+/// `KeyLimitReached` while `max_keys` others are active; 0 means no cap, which untrusted keys can abuse.
+/// The caller owns it and must `release()` it.
+pub fn new_sharded_api_limiter(rps: u64, burst: u64, max_keys: u64) -> ratelimit.ShardedKeyedLimiter<str> fails { ratelimit.Error } {
+    let config = ratelimit.KeyedConfig { rate: ratelimit.Rate.per_second(rps), burst: burst, max_keys: max_keys }
+    ratelimit.ShardedKeyedLimiter.with_capacity<str>(config, max_keys)?
+}
+
+/// RFC 1918, loopback, link-local, CGNAT, ULA and the unspecified addresses, which reach this host.
+priv const PRIVATE_CIDRS: [str; 11] = [
+    "0.0.0.0/8",
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "::/128",
+    "::1/128",
+    "fc00::/7",
+    "fe80::/10",
+]
+
+/// Longest-prefix table of the addresses a fetch must not reach. Each value says whether its CIDR is private.
+pub struct PrivateIpTable {
+    priv nets: trie.IpTable<bool>
+}
+
+/// The built-in private ranges, with `allow` CIDRs made public and `deny` CIDRs made private. The most
+/// specific CIDR decides; for the same CIDR in both lists, `deny` does.
+pub fn PrivateIpTable.new(allow: [str], deny: [str]) -> PrivateIpTable fails { trie.Error } {
+    let nets: trie.IpTable<bool> = trie.IpTable.new()
+    for cidr in PRIVATE_CIDRS {
+        nets.insert(trie.IpNet.parse(cidr)?, true)
+    }
+    for cidr in allow {
+        nets.insert(trie.IpNet.parse(cidr)?, false)
+    }
+    for cidr in deny {
+        nets.insert(trie.IpNet.parse(cidr)?, true)
+    }
+    PrivateIpTable { nets: nets }
+}
+
+/// The IPv4 address inside an IPv4-mapped IPv6 one (`::ffff:10.0.0.1`), which the kernel dials as IPv4.
+priv fn unmap_ipv4(ip: std.sys.IpAddr) -> std.sys.IpAddr {
+    let .V6(v6) = ip else { return ip }
+    let o = v6.octets()
+    for i in 0u64..10u64 {
+        if o[i] != 0u8 {
+            return ip
+        }
+    }
+    if o[10] != 255u8 || o[11] != 255u8 {
+        return ip
+    }
+    .V4(std.sys.Ipv4Addr.from_octets([o[12], o[13], o[14], o[15]]))
+}
+
+/// Whether the address literal `ip` is private. Text that is not an address (a hostname, a zone id) answers
+/// `true`, so a guard that asks this fails closed.
+pub fn PrivateIpTable.is_private_ip(t: PrivateIpTable, ip: str) -> bool {
+    let .Ok(addr) = try std.sys.IpAddr.parse(ip) else { return true }
+    t.nets.longest_prefix_view(unmap_ipv4(addr)) is .Some(private) && private.to_owned()
 }
 
 /// SHA-256 hex digest of `data` (used for content-addressed blob IDs).

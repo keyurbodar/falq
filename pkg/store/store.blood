@@ -128,6 +128,24 @@ pub struct PluginRow {
 }
 
 @derive(std.Json, Eq, Show)
+pub struct ThreadCompaction {
+    pub id: str
+    pub thread_id: str
+    pub through_seq: i64
+    pub summary_text: str
+    pub created_at: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MemoryRevision {
+    pub id: i64 = 0i64
+    pub doc_kind: str
+    pub doc_key: str
+    pub content: str
+    pub created_at: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
 pub struct McpToolRow {
     pub id: str
     pub server: str
@@ -164,6 +182,11 @@ priv fn apply_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsql
     let _ = db.exec("CREATE TABLE IF NOT EXISTS durable_steps (workflow_id TEXT NOT NULL, step_id INTEGER NOT NULL, step_name TEXT NOT NULL, output_json TEXT NOT NULL, error_msg TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, PRIMARY KEY (workflow_id, step_id))")?
     let _ = db.exec("CREATE TABLE IF NOT EXISTS workflow_mail (id INTEGER PRIMARY KEY AUTOINCREMENT, workflow_id TEXT NOT NULL, topic TEXT NOT NULL, payload_json TEXT NOT NULL, consumed INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)")?
     let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_workflow_mail ON workflow_mail(workflow_id, topic, id)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS memory_vectors (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL DEFAULT '', tags TEXT NOT NULL DEFAULT '', content TEXT NOT NULL, model TEXT NOT NULL DEFAULT '', vec_blob BLOB NOT NULL, created_at INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS thread_compactions (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, through_seq INTEGER NOT NULL, summary_text TEXT NOT NULL, created_at INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_compactions_thread ON thread_compactions(thread_id, through_seq DESC)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS memory_revisions (id INTEGER PRIMARY KEY AUTOINCREMENT, doc_kind TEXT NOT NULL, doc_key TEXT NOT NULL, content TEXT NOT NULL, created_at INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_revisions_doc ON memory_revisions(doc_kind, doc_key, id DESC)")?
     ensure_text_column(mut db, "routines", "watch_cmd", "")?
     ensure_text_column(mut db, "routines", "thread_id", "")?
     ensure_text_column(mut db, "durable_turns", "options_json", "{}")?
@@ -310,6 +333,165 @@ pub fn Store.list_events(mut s: Store, thread_id: str, limit: i64) -> Vec<EventR
         })
     }
     out.reverse()
+    out
+}
+
+/// Returns events for `thread_id` with `seq > after_seq` in chronological order plus the max `seq` seen.
+pub fn Store.list_events_after_seq(
+    mut s: Store,
+    thread_id: str,
+    after_seq: i64,
+    limit: i64,
+) -> (Vec<EventRow>, i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lim: i64 = if limit <= 0i64 || limit > 500i64 { 200i64 } else { limit }
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), .Int(after_seq), .Int(lim)]
+    let rs = s.db.query_params(
+        "SELECT seq, id, thread_id, author, text, created_at FROM session_events WHERE thread_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
+        params.view_of(),
+    )?
+    let out: Vec<EventRow> = Vec.with_capacity(rs.rows.len())
+    let max_seq = after_seq
+    for r in rs.rows {
+        let vals = r.vals.view_of()
+        let sq = val_int(vals[0])
+        if sq > max_seq {
+            max_seq = sq
+        }
+        out.push(EventRow {
+            id: val_text(vals[1]),
+            thread_id: val_text(vals[2]),
+            author: val_text(vals[3]),
+            text: val_text(vals[4]),
+            created_at: val_int(vals[5]),
+        })
+    }
+    (out, max_seq)
+}
+
+pub fn Store.save_compaction(mut s: Store, c: ThreadCompaction) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(c.id),
+        sql_text(c.thread_id),
+        .Int(c.through_seq),
+        sql_text(c.summary_text),
+        .Int(c.created_at),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT OR REPLACE INTO thread_compactions (id, thread_id, through_seq, summary_text, created_at) VALUES (?, ?, ?, ?, ?)",
+        params.view_of(),
+    )?
+}
+
+pub fn Store.latest_compaction(mut s: Store, thread_id: str) -> Option<ThreadCompaction> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
+    let rs = s.db.query_params(
+        "SELECT id, thread_id, through_seq, summary_text, created_at FROM thread_compactions WHERE thread_id = ? ORDER BY through_seq DESC LIMIT 1",
+        params.view_of(),
+    )?
+    if rs.rows.is_empty() {
+        return .None
+    }
+    let vals = rs.rows[0].vals.view_of()
+    .Some(ThreadCompaction {
+        id: val_text(vals[0]),
+        thread_id: val_text(vals[1]),
+        through_seq: val_int(vals[2]),
+        summary_text: val_text(vals[3]),
+        created_at: val_int(vals[4]),
+    })
+}
+
+pub fn Store.record_memory_revision(
+    mut s: Store,
+    doc_kind: str,
+    doc_key: str,
+    content: str,
+    created_at: i64,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(doc_kind),
+        sql_text(doc_key),
+        sql_text(content),
+        .Int(created_at),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT INTO memory_revisions (doc_kind, doc_key, content, created_at) VALUES (?, ?, ?, ?)",
+        params.view_of(),
+    )?
+}
+
+pub fn Store.list_memory_revisions(
+    mut s: Store,
+    doc_kind: str,
+    doc_key: str,
+    limit: i64,
+) -> Vec<MemoryRevision> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lim = if limit <= 0i64 || limit > 100i64 { 20i64 } else { limit }
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(doc_kind), sql_text(doc_key), .Int(lim)]
+    let rs = s.db.query_params(
+        "SELECT id, doc_kind, doc_key, content, created_at FROM memory_revisions WHERE doc_kind = ? AND doc_key = ? ORDER BY id DESC LIMIT ?",
+        params.view_of(),
+    )?
+    let out: Vec<MemoryRevision> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows {
+        let vals = r.vals.view_of()
+        out.push(MemoryRevision {
+            id: val_int(vals[0]),
+            doc_kind: val_text(vals[1]),
+            doc_key: val_text(vals[2]),
+            content: val_text(vals[3]),
+            created_at: val_int(vals[4]),
+        })
+    }
+    out
+}
+
+priv fn val_blob(v: bsqlite.OwnedVal) -> Vec<u8> {
+    match v {
+        .Blob(b) => b.clone()
+        _ => []
+    }
+}
+
+pub fn Store.upsert_memory_vector(mut s: Store, rec: VectorRecord) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let blob = encode_f32_le(rec.vector.view_of())
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(rec.id),
+        sql_text(rec.thread_id),
+        sql_text(rec.tags),
+        sql_text(rec.content),
+        sql_text(rec.model),
+        .Blob(blob),
+        .Int(rec.created_at),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT OR REPLACE INTO memory_vectors (id, thread_id, tags, content, model, vec_blob, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+    )?
+}
+
+pub fn Store.list_memory_vectors(mut s: Store, limit: i64) -> Vec<VectorRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lim = if limit <= 0i64 { 50_000i64 } else { limit }
+    let params: Vec<bsqlite.OwnedVal> = [.Int(lim)]
+    let rs = s.db.query_params(
+        "SELECT id, thread_id, tags, content, model, vec_blob, created_at FROM memory_vectors ORDER BY created_at DESC LIMIT ?",
+        params.view_of(),
+    )?
+    let out: Vec<VectorRecord> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows {
+        let vals = r.vals.view_of()
+        let blob = val_blob(vals[5])
+        let vec = decode_f32_le(blob.view_of()) ?? []
+        out.push(VectorRecord {
+            id: val_text(vals[0]),
+            thread_id: val_text(vals[1]),
+            tags: val_text(vals[2]),
+            content: val_text(vals[3]),
+            model: val_text(vals[4]),
+            vector: vec,
+            created_at: val_int(vals[6]),
+        })
+    }
     out
 }
 

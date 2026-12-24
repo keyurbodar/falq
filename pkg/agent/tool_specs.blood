@@ -65,5 +65,20 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
             description: "Invoke an MCP tool discovered via mcp_tool_search by server name, tool name, and JSON arguments.",
             params_json: "{\"type\":\"object\",\"properties\":{\"server\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"arguments\":{\"type\":\"object\"}},\"required\":[\"name\"]}",
         },
+        ToolSpec {
+            name: "memory_search",
+            description: "Search episodic and archival memory across past turns and saved facts using hybrid lexical + semantic recall.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\"]}",
+        },
+        ToolSpec {
+            name: "memory_save",
+            description: "Save a durable fact, decision, or preference into archival episodic memory (indexed for future semantic recall).",
+            params_json: "{\"type\":\"object\",\"properties\":{\"content\":{\"type\":\"string\"},\"tags\":{\"type\":\"string\"}},\"required\":[\"content\"]}",
+        },
+        ToolSpec {
+            name: "core_memory_set",
+            description: "Update a compaction-proof Tier 2 core memory block (always injected into future turns; revisioned).",
+            params_json: "{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"key\",\"content\"]}",
+        },
     ]
 }

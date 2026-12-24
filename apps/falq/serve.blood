@@ -134,12 +134,27 @@ priv fn routine_task(
 priv fn turn_worker_task(
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
     workers: u64,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.AcpSessions, agent.McpTools } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.AcpSessions, agent.McpTools, agent.Embedder } {
     let fx = FalqRuntime.from_cell(cell)
     defer FalqRuntime.close(move fx)
     std.tasks.parallel_for(workers) { _ =>
         fx.turns.work { job => execute_turn(fx, job) }
     }
+}
+
+priv fn memory_worker_task(
+    lane: std.sync.Channel<MemoryJob>,
+    cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
+) needs { std.sys.Fs, agent.Embedder, agent.Llm } {
+    let fx = FalqRuntime.from_cell(cell)
+    let db = fx.db.share()
+    let vc = fx.vec_cache.share()
+    FalqRuntime.close(move fx)
+    defer {
+        std.sync.Shared.release_mutex<store.VectorCache>(move vc)
+        std.sync.Shared.release_mutex_with<store.Store>(move db) { move s => s.close() }
+    }
+    run_memory_worker(lane, db, vc)
 }
 
 priv layer FalqTicker: http.Ticker {
@@ -263,7 +278,10 @@ pub fn serve_falq(
         let spare = http.WorkerPool.max_workers()
         let ws_workers = if spare >= 16u64 { 4u64 } else { 1u64 + spare / 8u64 }
         let turn_workers = if spare >= 16u64 { agent.TURN_WORKERS } else { 4u64 }
-        let fx = FalqRuntime.open(shared, hub, subagents, settings.jwt_secret, turn_workers)?
+        let mem_lane = std.sync.Channel.new<MemoryJob>(MEMORY_QUEUE_CAP)
+        defer { std.sync.Channel.release<MemoryJob>(move mem_lane) }
+        let mem_sink = std.sync.Channel.sink<MemoryJob>(mem_lane)
+        let fx = FalqRuntime.open(shared, hub, subagents, settings.jwt_secret, turn_workers, .Some(move mem_sink))?
         defer { FalqRuntime.close(move fx) }
         let cell = fx.to_cell()
         defer { FalqRuntime.close_cell(move cell) }
@@ -276,6 +294,15 @@ pub fn serve_falq(
         let port = WsPort.new()
         defer { port.close() }
         let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+        let embed_url = std.sys.Env.var("FALQ_EMBED_URL") ?? ""
+        let embed_key = std.sys.Env.var("FALQ_EMBED_API_KEY") ?? (std.sys.Env.var("OPENAI_API_KEY") ?? "")
+        let embed_model = std.sys.Env.var("FALQ_EMBED_MODEL") ?? "text-embedding-3-small"
+        let use_embedder = !embed_url.is_empty() || !embed_key.is_empty()
+        let embed_cfg = agent.EmbedConfig {
+            base_url: embed_url,
+            api_key: embed_key,
+            model: embed_model,
+        }
         provide {
             http.Client.Reactor(provider_client()),
             FalqFanout(server, port),
@@ -285,14 +312,17 @@ pub fn serve_falq(
             agent.AcpSessionPool(acp_pool),
             agent.VaultSecrets(shared, settings.vault_key),
             agent.McpToolsLive(mcp, env_snap),
+            agent.OpenAiEmbedder(embed_cfg),
             FalqApiLive(shared, settings.vault_key, settings.jwt_secret, hub, terms, subagents, cell),
             FalqWorker,
         } {
+            let _ = use_embedder
             let resumed = resume_incomplete_turns(fx)
             log_line(.Info, "falq server listening on port ${srv.port()} (resumed_turns=${resumed}, inotify=${inotify_ok})", "falq.serve")
             scope {
                 let t_pool = fork { pool.run() }
                 let t_turns = fork { turn_worker_task(cell, turn_workers) }
+                let t_memory = fork { memory_worker_task(mem_lane, cell) }
                 let t_routines = fork { routine_task(cell, routine_stop) }
                 let t_sockets = fork { run_socket_workers(lane, ledger, registry, terms, shared) }
                 let t_mcp = fork {
@@ -337,6 +367,7 @@ pub fn serve_falq(
                     }
                 }
                 fx.turns.stop()
+                mem_lane.close()
                 routine_stop.notify_all()
                 std.sync.Shared.with<std.sync.Atomic<bool>, ()>(watch_stop, { a => a.store(true, std.sync.Ordering.Release) })
                 stop_turns(hub)
@@ -346,6 +377,7 @@ pub fn serve_falq(
                 std.tasks.Task.join_ok(move t_signal)
                 std.tasks.Task.join_ok(move t_pool)
                 std.tasks.Task.join_ok(move t_turns)
+                std.tasks.Task.join_ok(move t_memory)
                 std.tasks.Task.join_ok(move t_routines)
                 std.tasks.Task.join_ok(move t_sockets)
                 std.tasks.Task.join_ok(move t_mcp)

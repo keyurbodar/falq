@@ -297,7 +297,7 @@ pub layer FalqApiLive(
     terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
     subagents: std.sync.Shared<std.sync.Mutex<agent.SubagentHubState>>,
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
-): FalqApi needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, pty.PtySys, std.os.Libc, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.AcpSessions, agent.McpTools } {
+): FalqApi needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, pty.PtySys, std.os.Libc, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.AcpSessions, agent.McpTools, agent.Embedder } {
     fn health() -> HealthReply {
         HealthReply {
             status: "ok",
@@ -720,34 +720,32 @@ pub layer FalqApiLive(
 
     fn archive_memory(body: store.ArchivalMemoryRow) -> OkReply {
         let now_ms = std.sys.Clock.wall().ns / 1000000i64
-        let row = store.ArchivalMemoryRow {
+        let ts = if body.created_at == 0i64 { now_ms } else { body.created_at }
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let ok = index_memory_record(fx.db, fx.vec_cache, MemoryRecordInput {
             id: body.id.clone(),
             tags: body.tags.clone(),
             content: body.content.clone(),
-            created_at: if body.created_at == 0i64 { now_ms } else { body.created_at },
-        }
-        let err_msg = std.sync.Shared.with_mutex<store.Store, str>(db_ref, |mut s: store.Store| -> str {
-            try {
-                s.archive_memory(row)?
-                ""
-            } catch {
-                err => std.text.show(err)
-            }
+            created_at: ts,
         })
-        OkReply { ok: err_msg.is_empty(), error: err_msg }
+        OkReply { ok: ok, error: if ok { "" } else { "failed to archive memory" } }
     }
 
     fn search_memory(body: MemorySearchRequest) -> ArchivalMemoryReply {
-        let out = std.sync.Shared.with_mutex<store.Store, Vec<store.ArchivalMemoryRow>>(db_ref, |mut s: store.Store| -> Vec<store.ArchivalMemoryRow> {
-            try {
-                s.search_archival_memory(body.query.clone(), body.limit)?
-            } catch {
-                err => {
-                    let _ = err
-                    []
-                }
-            }
-        })
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let lim: u64 = if body.limit <= 0i64 { 20u64 } else { body.limit.to_u64() }
+        let hits = recall_memory_hybrid(fx.db, fx.vec_cache, body.query, lim)
+        let out: Vec<store.ArchivalMemoryRow> = Vec.with_capacity(hits.len())
+        for h in move hits {
+            out.push(store.ArchivalMemoryRow {
+                id: h.id,
+                tags: h.tags,
+                content: h.content,
+                created_at: h.created_at,
+            })
+        }
         ArchivalMemoryReply { items: out }
     }
 

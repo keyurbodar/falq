@@ -28,8 +28,26 @@ priv struct SendToThreadArgs {
     pub wait_for_reply: bool = false
 }
 
+@derive(std.Json)
+priv struct MemorySearchToolArgs {
+    pub query: str
+    pub limit: u64 = 5u64
+}
+
+@derive(std.Json)
+priv struct MemorySaveToolArgs {
+    pub content: str
+    pub tags: str = ""
+}
+
+@derive(std.Json)
+priv struct CoreMemorySetToolArgs {
+    pub key: str
+    pub content: str
+}
+
 /// Tools that need the server, on top of whichever `ToolRunner` runs the native ones. `job` is the calling turn.
-pub layer FalqServerTools(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, job: agent.TurnJob): agent.ToolRunner needs { std.sys.Fs, std.sys.Clock, agent.ToolRunner, agent.McpTools } {
+pub layer FalqServerTools(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, job: agent.TurnJob): agent.ToolRunner needs { std.sys.Fs, std.sys.Clock, agent.ToolRunner, agent.McpTools, agent.Embedder } {
     fn execute(call: agent.ToolCall) -> str fails { agent.ToolError } {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
@@ -102,6 +120,54 @@ pub layer FalqServerTools(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, jo
                 op_id,
             )?
             return std.json.encode(reply)
+        }
+        if call.name == "memory_search" {
+            let args = try {
+                std.json.decode<MemorySearchToolArgs>(call.args_json)?
+            } catch {
+                std.json.Bad { .. } => fail agent.ToolError { tool: "memory_search", message: "invalid json args" }
+            }
+            let hits = recall_memory_hybrid(fx.db, fx.vec_cache, args.query, args.limit)
+            return std.json.encode(hits)
+        }
+        if call.name == "memory_save" {
+            let args = try {
+                std.json.decode<MemorySaveToolArgs>(call.args_json)?
+            } catch {
+                std.json.Bad { .. } => fail agent.ToolError { tool: "memory_save", message: "invalid json args" }
+            }
+            let now_ms = wall_ms()
+            let mem_id = "mem:${job.thread_id}:${now_ms}:${std.sync.next_unique_id()}"
+            let ok = index_memory_record(fx.db, fx.vec_cache, MemoryRecordInput {
+                id: mem_id.clone(),
+                thread_id: job.thread_id.clone(),
+                tags: args.tags,
+                content: args.content,
+                created_at: now_ms,
+            })
+            if !ok {
+                fail agent.ToolError { tool: "memory_save", message: "failed to save memory record" }
+            }
+            return "{\"ok\":true,\"id\":\"${mem_id}\"}"
+        }
+        if call.name == "core_memory_set" {
+            let args = try {
+                std.json.decode<CoreMemorySetToolArgs>(call.args_json)?
+            } catch {
+                std.json.Bad { .. } => fail agent.ToolError { tool: "core_memory_set", message: "invalid json args" }
+            }
+            let now_ms = wall_ms()
+            let ok = std.sync.Shared.with_mutex<store.Store, bool>(fx.db, { mut s =>
+                (try s.set_core_memory(store.CoreMemoryBlock {
+                    key: args.key.clone(),
+                    content: args.content.clone(),
+                    updated_at: now_ms,
+                })).is_ok()
+            })
+            if !ok {
+                fail agent.ToolError { tool: "core_memory_set", message: "failed to update core memory" }
+            }
+            return "{\"ok\":true,\"key\":\"${args.key}\"}"
         }
         agent.ToolRunner.execute(call)?
     }

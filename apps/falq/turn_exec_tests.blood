@@ -49,7 +49,7 @@ priv fn script_workers(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>) needs
 priv fn script_worker(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
     let fx = FalqRuntime.from_cell(cell)
     defer FalqRuntime.close(move fx)
-    provide { http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.AcpSessions.None, agent.McpTools.None, http.Client.Stub(http.ClientStubConfig {}), ScriptLlm, ScriptTools(cell) } {
+    provide { http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.AcpSessions.None, agent.McpTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig {}), ScriptLlm, ScriptTools(cell) } {
         fx.turns.work { job => execute_turn(fx, job) }
     }
 }
@@ -58,7 +58,7 @@ priv fn script_worker(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>) needs 
 priv fn drain(fx: FalqRuntime) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
     let cell = fx.to_cell()
     defer FalqRuntime.close_cell(move cell)
-    provide { http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.AcpSessions.None, agent.McpTools.None, http.Client.Stub(http.ClientStubConfig {}), ScriptLlm, ScriptTools(cell) } {
+    provide { http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.AcpSessions.None, agent.McpTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig {}), ScriptLlm, ScriptTools(cell) } {
         fx.turns.work_available { job => execute_turn(fx, job) }
     }
 }

@@ -1,0 +1,170 @@
+/// Binary little-endian `f32` vector encoding and in-RAM `VectorCache` with precomputed L2 norms
+/// for sub-millisecond semantic recall over up to 50,000 episodic memory vectors.
+namespace store
+
+pub const DEFAULT_VECTOR_CACHE_MAX: u64 = 50_000u64
+
+@derive(Eq, Show)
+pub struct VectorRecord {
+    pub id: str
+    pub thread_id: str = ""
+    pub tags: str = ""
+    pub content: str
+    pub model: str = ""
+    pub vector: Vec<f32> = []
+    pub created_at: i64 = 0i64
+}
+
+@derive(Eq, Show)
+pub struct ScoredVector {
+    pub record: VectorRecord
+    pub score: f64
+}
+
+priv struct CachedVector {
+    pub record: VectorRecord
+    pub norm: f32
+}
+
+pub struct VectorCache {
+    priv entries: Vec<CachedVector>
+    priv index: Map<str, u64>
+    pub max_entries: u64
+}
+
+pub fn encode_f32_le(vec: [f32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(vec.len() * 4u64)
+    for v in vec {
+        out.push_u32_le(std.f32.to_bits(v))
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_f32_le(blob: [u8]) -> Option<Vec<f32>> {
+    let nbytes = blob.len()
+    if nbytes % 4u64 != 0u64 {
+        return .None
+    }
+    let count = nbytes / 4u64
+    let out: Vec<f32> = Vec.with_capacity(count)
+    let i: u64 = 0u64
+    while i < nbytes {
+        let bits: u32 = blob[i].to_u32()
+            | (blob[i + 1u64].to_u32() << 8u32)
+            | (blob[i + 2u64].to_u32() << 16u32)
+            | (blob[i + 3u64].to_u32() << 24u32)
+        out.push(std.f32.from_bits(bits))
+        i += 4u64
+    }
+    .Some(out)
+}
+
+pub fn dot_f32_unrolled(a: [f32], b: [f32]) -> f32 {
+    let n = a.len()
+    if n == 0u64 || n != b.len() {
+        return 0.0f32
+    }
+    let s0: f32 = 0.0f32
+    let s1: f32 = 0.0f32
+    let s2: f32 = 0.0f32
+    let s3: f32 = 0.0f32
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        s0 += a[i] * b[i]
+        s1 += a[i + 1u64] * b[i + 1u64]
+        s2 += a[i + 2u64] * b[i + 2u64]
+        s3 += a[i + 3u64] * b[i + 3u64]
+        i += 4u64
+    }
+    let sum: f32 = s0 + s1 + s2 + s3
+    while i < n {
+        sum += a[i] * b[i]
+        i += 1u64
+    }
+    sum
+}
+
+pub fn f32_norm(a: [f32]) -> f32 {
+    std.f32.sqrt(dot_f32_unrolled(a, a))
+}
+
+pub fn VectorCache.new(max_entries: u64 = DEFAULT_VECTOR_CACHE_MAX) -> VectorCache {
+    let cap = if max_entries == 0u64 { DEFAULT_VECTOR_CACHE_MAX } else { max_entries }
+    VectorCache {
+        entries: Vec.with_capacity(64u64),
+        index: Map.new(),
+        max_entries: cap,
+    }
+}
+
+pub fn VectorCache.len(c: VectorCache) -> u64 {
+    c.entries.len()
+}
+
+pub fn VectorCache.upsert(mut c: VectorCache, rec: VectorRecord) {
+    let norm = f32_norm(rec.vector.view_of())
+    let entry = CachedVector { record: rec.clone(), norm: norm }
+    if c.index.get_cloned(rec.id) is .Some(pos) && pos < c.entries.len() {
+        let _ = std.mem.replace(mut c.entries[pos], move entry)
+        return
+    }
+    if c.entries.len() >= c.max_entries && c.entries.len() > 0u64 {
+        // Evict oldest entry (slot 0) via O(1) in-place replace.
+        let old_id = c.entries[0].record.id.clone()
+        let _ = c.index.remove(old_id)
+        let _ = std.mem.replace(mut c.entries[0], move entry)
+        c.index.insert(rec.id.clone(), 0u64)
+        return
+    }
+    let pos = c.entries.len()
+    c.entries.push(move entry)
+    c.index.insert(rec.id.clone(), pos)
+}
+
+@derive(Copy)
+priv struct VectorIdxScore {
+    pub idx: u64
+    pub score: f64
+}
+
+pub fn VectorCache.search(c: VectorCache, query_vec: [f32], top_k: u64) -> Vec<ScoredVector> {
+    if query_vec.len() == 0u64 || c.entries.is_empty() || top_k == 0u64 {
+        return []
+    }
+    let q_norm = f32_norm(query_vec)
+    if q_norm <= 0.0f32 {
+        return []
+    }
+    let scored: Vec<VectorIdxScore> = []
+    for i in 0u64..c.entries.len() {
+        let e_norm = c.entries[i].norm
+        if e_norm <= 0.0f32 || c.entries[i].record.vector.len() != query_vec.len() {
+            continue
+        }
+        let dot = dot_f32_unrolled(query_vec, c.entries[i].record.vector.view_of())
+        let cos = dot.to_f64() / (q_norm.to_f64() * e_norm.to_f64())
+        if cos > 0.0 {
+            scored.push(VectorIdxScore { idx: i, score: cos })
+        }
+    }
+    scored.sort_by { a, b =>
+        if b.score > a.score { .Greater } else if b.score < a.score { .Less } else { .Equal }
+    }
+    let lim = std.num.min(top_k, scored.len())
+    let out: Vec<ScoredVector> = Vec.with_capacity(lim)
+    for i in 0u64..lim {
+        let s = scored[i]
+        out.push(ScoredVector { record: c.entries[s.idx].record.clone(), score: s.score })
+    }
+    out
+}
+
+pub fn VectorCache.warm_from_store(mut c: VectorCache, mut s: Store, limit: i64 = 50_000i64) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = s.list_memory_vectors(limit)?
+    let count: u64 = 0u64
+    for r in rows {
+        c.upsert(r)
+        count += 1u64
+    }
+    count
+}

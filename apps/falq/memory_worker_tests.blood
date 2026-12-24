@@ -1,0 +1,184 @@
+/// End-to-end deterministic tests for 3-Tier Memory: binary f32 VectorCache, Embedder, RRF hybrid
+/// recall, Tier 2 always-on core+brief+revisions, agent memory tools, async indexer, and Tier 1 LLM compaction.
+namespace falq
+
+/// Deterministic 4-D mock embedder mapping topics onto orthogonal basis axes so semantic recall is exact.
+priv layer TopicEmbedder: agent.Embedder {
+    fn embed(text: str) -> Vec<f32> fails { agent.EmbedError } {
+        let lc = text.lower()
+        let v0: f32 = if lc.contains("deploy") || lc.contains("release") || lc.contains("ship") { 1.0f32 } else { 0.0f32 }
+        let v1: f32 = if lc.contains("database") || lc.contains("sqlite") || lc.contains("wal") { 1.0f32 } else { 0.0f32 }
+        let v2: f32 = if lc.contains("auth") || lc.contains("jwt") || lc.contains("token") { 1.0f32 } else { 0.0f32 }
+        let v3: f32 = 0.05f32
+        [v0, v1, v2, v3]
+    }
+    fn model_name() -> str { "mock-topic-v1" }
+}
+
+/// Captures the exact system prompt & messages sent to the LLM, and answers summarization prompts cleanly.
+priv layer MemoryCaptureLlm(seen_sys: std.sync.Shared<std.sync.Mutex<Vec<str>>>): agent.Llm {
+    fn complete(_model: str, system_prompt: str, messages: [agent.Message], _on_delta: agent.LlmDelta -> bool) -> agent.LlmReply fails { agent.LlmError } {
+        std.sync.Shared.with_mutex<Vec<str>, ()>(seen_sys, { mut v => v.push(system_prompt.clone()) })
+        if system_prompt.contains("compaction summaries") {
+            return agent.LlmReply {
+                text: "Summary: user discussed WAL pooling and auth tokens.",
+                thinking: "",
+                tool_calls: [],
+                usage: agent.TokenUsage {},
+            }
+        }
+        let last = messages[messages.len() - 1u64].content.clone()
+        if last == "save_and_recall" && messages.len() == 1u64 {
+            return agent.LlmReply {
+                text: "",
+                thinking: "",
+                tool_calls: [
+                    agent.ToolCall {
+                        id: "m1",
+                        name: "core_memory_set",
+                        args_json: "{\"key\":\"project_goal\",\"content\":\"Ship Blood native backend\"}",
+                    },
+                    agent.ToolCall {
+                        id: "m2",
+                        name: "memory_save",
+                        args_json: "{\"content\":\"Production uses WAL mode on sqlite\",\"tags\":\"db\"}",
+                    },
+                ],
+                usage: agent.TokenUsage {},
+            }
+        }
+        agent.LlmReply {
+            text: "ack:${last}",
+            thinking: "",
+            tool_calls: [],
+            usage: agent.TokenUsage {},
+        }
+    }
+}
+
+test "3-tier memory embeds binary f32 blobs into VectorCache, recalls semantically via RRF, and warms across restarts" {
+    provide { std.sys.Host, TopicEmbedder } {
+        let td = std.r#test.TempDir.with_prefix("falq-mem-3tier")?
+        defer { td.close() ?? () }
+        let path = "${td.path()}/mem.db"
+
+        let db = std.sync.Shared.new_mutex<store.Store>(store.Store.open(path)?)
+        let vc = std.sync.Shared.new_mutex<store.VectorCache>(store.VectorCache.new())
+        assert index_memory_record(db, vc, MemoryRecordInput { id: "v1", thread_id: "t1", tags: "ops", content: "How to ship a release safely", created_at: 10i64 })
+        assert index_memory_record(db, vc, MemoryRecordInput { id: "v2", thread_id: "t1", tags: "db", content: "Tune sqlite wal checkpoints", created_at: 20i64 })
+        // Query uses "deploy" which shares ZERO lexical words with "ship a release", proving semantic vector recall works!
+        let hits = recall_memory_hybrid(db, vc, "deploy", 2u64)
+        assert hits.len() >= 1u64 && hits[0].id == "v1"
+        std.sync.Shared.release_mutex<store.VectorCache>(move vc)
+        std.sync.Shared.release_mutex_with<store.Store>(move db) { move s => s.close() }
+
+        // Restart from disk: binary f32 BLOBs warm-load into a fresh VectorCache.
+        let db2 = store.Store.open(path)?
+        defer { db2.close() }
+        let vc2 = store.VectorCache.new()
+        assert vc2.warm_from_store(mut db2)? == 2u64
+        let qv = agent.Embedder.embed("database")?
+        let vh = vc2.search(qv.view_of(), 1u64)
+        assert vh.len() == 1u64 && vh[0].record.id == "v2"
+    }
+}
+
+test "OpenAiEmbedder calls /v1/embeddings and decodes f32 vectors over http.Client.Stub" {
+    provide { std.sys.Host } {
+        let headers = http.ResponseHead.new(200u16).with_header("content-type", "application/json")?.headers
+        let route = http.StubRoute.ok(.Post, .Exact { path: "/v1/embeddings" }, 200u16, headers, std.bytes.of_str("{\"data\":[{\"index\":0,\"embedding\":[0.25,-0.5,1.0,0.125]}]}"))
+        let cfg = http.ClientStubConfig.empty().with_route(route)
+        provide { http.Client.Stub(cfg), agent.OpenAiEmbedder(agent.EmbedConfig { base_url: "https://emb.test/v1", api_key: "sk-test", model: "text-embedding-3-small", dimensions: 4u64 }) } {
+            let v = agent.Embedder.embed("hello vectors")?
+            assert v.len() == 4u64 && v[0] == 0.25f32 && v[2] == 1.0f32
+        }
+    }
+}
+
+test "run_agent injects Tier 2 core+brief and Tier 3 auto-preloaded recall, executes memory tools, and runs async indexer + Tier 1 compaction" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.AcpSessions.None, agent.McpTools.None, TopicEmbedder } {
+        let db = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer { std.sync.Shared.release_mutex_with<store.Store>(move db) { move s => s.close() } }
+        let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new()?)
+        defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
+        let subs = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
+        defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subs) }
+        let fx = FalqRuntime.open(db, hub, subs, "mem-sec", 2u64)?
+        defer { FalqRuntime.close(move fx) }
+
+        std.sync.Shared.with_mutex<store.Store, ()>(fx.db, { mut s =>
+            let _ = (try s.upsert_thread(store.ThreadRow {
+                id: "t-mem",
+                title: "Mem",
+                cwd: ".",
+                model: "",
+                harness: "adk",
+                machine_id: "local",
+                interaction_mode: "default",
+                runtime_mode: "full-access",
+                status: "idle",
+                brief: "Focus on zero-downtime releases.",
+                provider_session_ids_json: "{}",
+                created_at: 1i64,
+                updated_at: 1i64,
+            })).is_ok()
+        })
+        let seen_sys = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer { std.sync.Shared.release_mutex<Vec<str>>(move seen_sys) }
+
+        provide { http.Client.Stub(http.ClientStubConfig {}), MemoryCaptureLlm(seen_sys), LocalTools } {
+            // Turn 1: agent calls core_memory_set + memory_save
+            assert submit_turn(fx, agent.TurnJob {
+                turn_id: "turn:t-mem:1",
+                thread_id: "t-mem",
+                op_id: "op-m1",
+                prompt: "save_and_recall",
+            }) is .Queued
+            let ran1 = fx.turns.work_available { job => execute_turn(fx, job) }
+            assert ran1 == 1u64
+
+            // Verify Tier 2 revision history recorded for core_memory_set
+            let revs = std.sync.Shared.with_mutex<store.Store, Vec<store.MemoryRevision>>(fx.db, { mut s =>
+                (try s.list_memory_revisions("core_memory", "project_goal", 10i64)).ok() ?? []
+            })
+            assert revs.len() == 1u64 && revs[0].content == "Ship Blood native backend"
+
+            // Turn 2: ask about "database" -> should auto-preload Tier 3 memory + Tier 2 core + Tier 2 thread.brief!
+            assert submit_turn(fx, agent.TurnJob {
+                turn_id: "turn:t-mem:2",
+                thread_id: "t-mem",
+                op_id: "op-m2",
+                prompt: "database tuning question",
+            }) is .Queued
+            let ran2 = fx.turns.work_available { job => execute_turn(fx, job) }
+            assert ran2 == 1u64
+
+            let prompts = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(seen_sys, { mut v => v.clone() })
+            let last_sys = prompts[prompts.len() - 1u64].clone()
+            assert last_sys.contains("Ship Blood native backend")
+            assert last_sys.contains("Focus on zero-downtime releases.")
+            assert last_sys.contains("[Recalled Memory]") && last_sys.contains("WAL mode on sqlite")
+
+            // Tier 1 LLM rolling compaction (keep raw session_events intact!)
+            std.sync.Shared.with_mutex<store.Store, ()>(fx.db, { mut s =>
+                for i in 1i64..=10i64 {
+                    let _ = (try s.append_event(store.EventRow {
+                        id: "c-ev-${i}",
+                        thread_id: "t-mem",
+                        author: "user",
+                        text: "detail-${i}",
+                        created_at: 100i64 + i,
+                    })).is_ok()
+                }
+            })
+            assert maybe_compact_thread(fx.db, "t-mem", 500i64, 8u64, 100_000u64, 3u64)
+            let cmp = std.sync.Shared.with_mutex<store.Store, Option<store.ThreadCompaction>>(fx.db, { mut s =>
+                (try s.latest_compaction("t-mem")).ok() ?? .None
+            })
+            assert cmp is .Some(c) && c.summary_text.contains("WAL pooling")
+            // Raw events are still preserved untouched
+            let raw_all = std.sync.Shared.with_mutex<store.Store, Vec<store.EventRow>>(fx.db, { mut s => s.list_events("t-mem", 50i64) ?? [] })
+            assert raw_all.len() >= 10u64
+        }
+    }
+}

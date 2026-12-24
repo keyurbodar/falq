@@ -1,0 +1,177 @@
+/// 3-Tier Memory runtime: hybrid recall (BM25 + in-RAM `VectorCache` RRF), Tier 3 post-turn
+/// async embedding/indexing, and Tier 1 LLM rolling compaction (keeping raw events intact).
+namespace falq
+
+pub const COMPACT_MIN_EVENTS: u64 = 40u64
+pub const COMPACT_MIN_CHARS: u64 = 100_000u64
+pub const COMPACT_KEEP_TAIL: u64 = 12u64
+pub const MEMORY_QUEUE_CAP: u64 = 256u64
+
+@derive(Eq, Show)
+pub struct MemoryJob {
+    pub turn_id: str
+    pub thread_id: str
+    pub user_prompt: str
+    pub assistant_text: str
+    pub created_at: i64
+}
+
+@derive(Eq, Show)
+pub struct MemoryRecordInput {
+    pub id: str
+    pub thread_id: str = ""
+    pub tags: str = ""
+    pub content: str
+    pub created_at: i64 = 0i64
+}
+
+/// Persists `rec.content` into `archival_memory` and, when an `Embedder` is configured, computes its
+/// binary `f32` embedding and updates both `memory_vectors` and the in-RAM `VectorCache`.
+pub fn index_memory_record(
+    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    vec_cache: std.sync.Shared<std.sync.Mutex<store.VectorCache>>,
+    rec: MemoryRecordInput,
+) -> bool needs { std.sys.Fs, agent.Embedder } {
+    let trimmed = rec.content.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    let vec: Vec<f32> = (try agent.Embedder.embed(trimmed)).ok() ?? []
+    let model = agent.Embedder.model_name()
+    let saved = std.sync.Shared.with_mutex<store.Store, bool>(db_ref, { mut s =>
+        try {
+            s.archive_memory(store.ArchivalMemoryRow {
+                id: rec.id.clone(),
+                tags: rec.tags.clone(),
+                content: trimmed.clone(),
+                created_at: rec.created_at,
+            })?
+            if !vec.is_empty() {
+                s.upsert_memory_vector(store.VectorRecord {
+                    id: rec.id.clone(),
+                    thread_id: rec.thread_id.clone(),
+                    tags: rec.tags.clone(),
+                    content: trimmed.clone(),
+                    model: model.clone(),
+                    vector: vec.clone(),
+                    created_at: rec.created_at,
+                })?
+            }
+            true
+        } catch {
+            err => {
+                let _ = err
+                false
+            }
+        }
+    })
+    if saved && !vec.is_empty() {
+        std.sync.Shared.with_mutex<store.VectorCache, ()>(vec_cache, { mut vc =>
+            vc.upsert(store.VectorRecord {
+                id: rec.id.clone(),
+                thread_id: rec.thread_id.clone(),
+                tags: rec.tags.clone(),
+                content: trimmed.clone(),
+                model: model,
+                vector: vec,
+                created_at: rec.created_at,
+            })
+        })
+    }
+    saved
+}
+
+/// Runs hybrid BM25 + in-RAM `VectorCache` RRF recall for `query`.
+pub fn recall_memory_hybrid(
+    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    vec_cache: std.sync.Shared<std.sync.Mutex<store.VectorCache>>,
+    query: str,
+    limit: u64,
+) -> Vec<store.HybridHit> needs { std.sys.Fs, agent.Embedder } {
+    let q = query.trim()
+    if q.is_empty() {
+        return []
+    }
+    let qvec: Vec<f32> = (try agent.Embedder.embed(q)).ok() ?? []
+    std.sync.Shared.with_mutex<store.Store, Vec<store.HybridHit>>(db_ref, { mut s =>
+        std.sync.Shared.with_mutex<store.VectorCache, Vec<store.HybridHit>>(vec_cache, { mut vc =>
+            (try s.search_memory_hybrid_cached(vc, q, qvec.view_of(), limit)).ok() ?? []
+        })
+    })
+}
+
+/// Runs LLM rolling compaction for `thread_id` when uncompacted events cross `min_events` or `min_chars`.
+/// Raw `session_events` are never deleted; only a new `thread_compactions` row is appended.
+pub fn maybe_compact_thread(
+    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    thread_id: str,
+    now_ms: i64,
+    min_events: u64 = COMPACT_MIN_EVENTS,
+    min_chars: u64 = COMPACT_MIN_CHARS,
+    keep_tail: u64 = COMPACT_KEEP_TAIL,
+) -> bool needs { std.sys.Fs, agent.Llm } {
+    let (prev_summary, events, max_seq) = std.sync.Shared.with_mutex<store.Store, (str, Vec<store.EventRow>, i64)>(db_ref, { mut s =>
+        let prev = (try s.latest_compaction(thread_id)).ok() ?? .None
+        let after_seq = if prev is .Some(c) { c.through_seq } else { 0i64 }
+        let prev_text = if prev is .Some(c) { c.summary_text.clone() } else { "" }
+        let (evs, top) = (try s.list_events_after_seq(thread_id, after_seq, 250i64)).ok() ?? ([], after_seq)
+        (prev_text, evs, top)
+    })
+    let total_chars: u64 = 0u64
+    for ev in events {
+        total_chars += ev.text.len()
+    }
+    if events.len() < min_events && total_chars < min_chars {
+        return false
+    }
+    if events.len() <= keep_tail {
+        return false
+    }
+    let cut = events.len() - keep_tail
+    let transcript = if prev_summary.is_empty() { "" } else { "Prior summary:\n${prev_summary}\n\nNew messages:\n" }
+    for i in 0u64..cut {
+        let ev = events[i].clone()
+        transcript = "${transcript}${ev.author}: ${ev.text}\n"
+    }
+    let prompt_msgs: Vec<agent.Message> = [agent.Message {
+        role: "user",
+        content: "Summarize the key facts, decisions, file paths, and open tasks from this conversation concisely:\n\n${transcript}",
+    }]
+    let llm_res = try agent.Llm.complete("", "You produce concise, factual conversation compaction summaries.", prompt_msgs.view_of(), { _ => true })
+    let summary = match llm_res {
+        .Ok(reply) => if reply.text.trim().is_empty() { "Compacted ${cut} messages." } else { reply.text.trim() }
+        .Err(_) => "Compacted ${cut} messages."
+    }
+    let through_seq = max_seq - keep_tail.to_i64()
+    if through_seq <= 0i64 {
+        return false
+    }
+    std.sync.Shared.with_mutex<store.Store, bool>(db_ref, { mut s =>
+        (try s.save_compaction(store.ThreadCompaction {
+            id: "cmp:${thread_id}:${through_seq}",
+            thread_id: thread_id.clone(),
+            through_seq: through_seq,
+            summary_text: summary,
+            created_at: now_ms,
+        })).is_ok()
+    })
+}
+
+/// Drains `lane` until closed, indexing settled turns into episodic memory and triggering rolling compaction.
+pub fn run_memory_worker(
+    lane: std.sync.Channel<MemoryJob>,
+    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    vec_cache: std.sync.Shared<std.sync.Mutex<store.VectorCache>>,
+) needs { std.sys.Fs, agent.Embedder, agent.Llm } {
+    while (try lane.recv()).ok() is .Some(job) {
+        let content = "User: ${job.user_prompt}\nAssistant: ${job.assistant_text}"
+        let _ = index_memory_record(db_ref, vec_cache, MemoryRecordInput {
+            id: "turn:${job.turn_id}",
+            thread_id: job.thread_id.clone(),
+            tags: "turn,thread:${job.thread_id}",
+            content: content,
+            created_at: job.created_at,
+        })
+        let _ = maybe_compact_thread(db_ref, job.thread_id, job.created_at)
+    }
+}

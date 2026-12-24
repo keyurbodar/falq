@@ -1,0 +1,123 @@
+/// Compile-time effectful `Embedder` service supporting OpenAI-compatible `/v1/embeddings` and
+/// Gemini `embedContent`, with a zero-cost `Embedder.None` lexical-only fallback.
+namespace agent
+
+@derive(Eq, Show)
+pub struct EmbedError {
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct EmbedConfig {
+    pub base_url: str = ""
+    pub api_key: str = ""
+    pub model: str = "text-embedding-3-small"
+    pub dimensions: u64 = 0u64
+}
+
+pub shareable service Embedder default Embedder.None {
+    fn embed(text: str) -> Vec<f32> fails { EmbedError }
+    fn model_name() -> str { "" }
+}
+
+pub layer Embedder.None: Embedder {
+    fn embed(_text: str) -> Vec<f32> fails { EmbedError } {
+        []
+    }
+    fn model_name() -> str { "" }
+}
+
+@derive(std.Json)
+priv struct OpenAiEmbedReq {
+    pub model: str
+    pub input: str
+}
+
+@derive(std.Json)
+priv struct OpenAiEmbedDimReq {
+    pub model: str
+    pub input: str
+    pub dimensions: u64
+}
+
+@derive(std.Json)
+priv struct OpenAiEmbedItem {
+    pub embedding: Vec<f32> = []
+}
+
+@derive(std.Json)
+priv struct OpenAiEmbedResp {
+    pub data: Vec<OpenAiEmbedItem> = []
+}
+
+pub fn openai_embeddings_url(base_url: str) -> str {
+    let trimmed = base_url.trim()
+    let base = if trimmed.is_empty() {
+        "https://api.openai.com/v1"
+    } else if trimmed.ends_with("/") {
+        trimmed[0..trimmed.len() - 1u64].clone()
+    } else {
+        trimmed
+    }
+    if base.ends_with("/embeddings") {
+        base
+    } else {
+        "${base}/embeddings"
+    }
+}
+
+pub fn embed_openai_once(config: EmbedConfig, text: str) -> Vec<f32> needs { http.Client } fails { EmbedError } {
+    if text.trim().is_empty() {
+        return []
+    }
+    let url = openai_embeddings_url(config.base_url)
+    let model = if config.model.is_empty() { "text-embedding-3-small" } else { config.model.clone() }
+    let body = if config.dimensions > 0u64 {
+        std.json.encode(OpenAiEmbedDimReq { model: model, input: text.clone(), dimensions: config.dimensions })
+    } else {
+        std.json.encode(OpenAiEmbedReq { model: model, input: text.clone() })
+    }
+    let req0 = http.ClientRequest.post(url).with_json_body(body)
+    let req = if !config.api_key.is_empty() {
+        try {
+            req0.with_bearer(config.api_key)?
+        } catch {
+            err => fail EmbedError { message: std.text.show(err) }
+        }
+    } else {
+        move req0
+    }
+    let resp = try {
+        provide { http.Call.FromClient } { http.Call.execute(req)? }
+    } catch {
+        err => fail EmbedError { message: std.text.show(err) }
+    }
+    let raw = std.text.from_utf8_slice(resp.body.view_of()) ?? ""
+    if resp.status >= 400u16 {
+        fail EmbedError { message: "embedding http ${resp.status}: ${raw}" }
+    }
+    let parsed = try {
+        std.json.decode<OpenAiEmbedResp>(raw)?
+    } catch {
+        std.json.Bad { .. } => fail EmbedError { message: "malformed embedding json response" }
+    }
+    if parsed.data.is_empty() {
+        fail EmbedError { message: "embedding response contained no vectors" }
+    }
+    parsed.data[0].embedding.clone()
+}
+
+pub layer OpenAiEmbedder(config: EmbedConfig): Embedder needs { http.Client } {
+    fn embed(text: str) -> Vec<f32> fails { EmbedError } {
+        if config.base_url.trim().is_empty() && config.api_key.trim().is_empty() {
+            return []
+        }
+        embed_openai_once(config, text)?
+    }
+    fn model_name() -> str {
+        if config.base_url.trim().is_empty() && config.api_key.trim().is_empty() {
+            return ""
+        }
+        if config.model.is_empty() { "text-embedding-3-small" } else { config.model.clone() }
+    }
+}

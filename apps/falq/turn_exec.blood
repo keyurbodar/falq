@@ -7,6 +7,8 @@ pub linear struct FalqRuntime {
     pub db: std.sync.Shared<std.sync.Mutex<store.Store>>
     pub hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>
     pub subagents: std.sync.Shared<std.sync.Mutex<agent.SubagentHubState>>
+    pub vec_cache: std.sync.Shared<std.sync.Mutex<store.VectorCache>>
+    pub mem_sink: std.sync.Sink<MemoryJob>
     pub turns: agent.TurnRuntime
     pub jwt_secret: str
 }
@@ -17,12 +19,30 @@ pub fn FalqRuntime.open(
     subagents: std.sync.Shared<std.sync.Mutex<agent.SubagentHubState>>,
     jwt_secret: str,
     workers: u64 = agent.TURN_WORKERS,
-) -> FalqRuntime needs { std.sys.Random } fails { std.sys.IoError } {
+    move sink_opt: Option<std.sync.Sink<MemoryJob>> = .None,
+) -> FalqRuntime needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let mem_sink = match move sink_opt {
+        .Some(s) => move s
+        .None => {
+            let ch = std.sync.Channel.new<MemoryJob>(MEMORY_QUEUE_CAP)
+            let s = std.sync.Channel.sink<MemoryJob>(ch)
+            std.sync.Channel.release<MemoryJob>(move ch)
+            move s
+        }
+    }
+    errdefer { std.sync.Sink.release<MemoryJob>(move mem_sink) }
     let turns = agent.TurnRuntime.new(workers)?
+    let vc_raw = store.VectorCache.new()
+    let _ = std.sync.Shared.with_mutex<store.Store, u64>(db, { mut s =>
+        (try vc_raw.warm_from_store(mut s)).ok() ?? 0u64
+    })
+    let vec_cache = std.sync.Shared.new_mutex<store.VectorCache>(move vc_raw)
     FalqRuntime {
         db: db.share(),
         hub: hub.share(),
         subagents: subagents.share(),
+        vec_cache: move vec_cache,
+        mem_sink: move mem_sink,
         turns: move turns,
         jwt_secret: jwt_secret.clone(),
     }
@@ -34,6 +54,8 @@ pub fn FalqRuntime.share(fx: FalqRuntime) -> FalqRuntime {
         db: fx.db.share(),
         hub: fx.hub.share(),
         subagents: fx.subagents.share(),
+        vec_cache: fx.vec_cache.share(),
+        mem_sink: std.sync.Sink.share<MemoryJob>(fx.mem_sink),
         turns: fx.turns.share(),
         jwt_secret: fx.jwt_secret.clone(),
     }
@@ -54,8 +76,10 @@ pub fn FalqRuntime.close_cell(move cell: std.sync.Shared<std.sync.Mutex<FalqRunt
 }
 
 pub fn FalqRuntime.close(move fx: FalqRuntime) needs { std.sys.Fs } {
-    let FalqRuntime { db, hub, subagents, turns, .. } = move fx
+    let FalqRuntime { db, hub, subagents, vec_cache, mem_sink, turns, .. } = move fx
     agent.TurnRuntime.close(move turns)
+    std.sync.Sink.release<MemoryJob>(move mem_sink)
+    std.sync.Shared.release_mutex<store.VectorCache>(move vec_cache)
     std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents)
     std.sync.Shared.release_mutex<agent.EventHubState>(move hub)
     std.sync.Shared.release_mutex_with<store.Store>(move db) { move s => s.close() }
@@ -408,6 +432,15 @@ priv fn settle_turn(fx: FalqRuntime, job: agent.TurnJob, end: ThreadReply) needs
     if !o.parent_thread_id.is_empty() {
         settle_subagent(fx, job, end)
     }
+    if end.phase == "done" && !end.text.is_empty() && o.parent_thread_id.is_empty() {
+        let _ = std.sync.Sink.try_send<MemoryJob>(fx.mem_sink, MemoryJob {
+            turn_id: job.turn_id.clone(),
+            thread_id: job.thread_id.clone(),
+            user_prompt: job.prompt.clone(),
+            assistant_text: end.text.clone(),
+            created_at: now_ms,
+        })
+    }
 }
 
 priv fn settle_subagent(fx: FalqRuntime, job: agent.TurnJob, end: ThreadReply) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
@@ -458,7 +491,7 @@ priv fn machine_endpoint(fx: FalqRuntime, machine_id: str) -> Option<str> needs 
 
 /// Runs a claimed turn to its end, settles it, and frees its thread.
 /// Needs real threads: native `Tasks.Deterministic` runs a fork inline, so the cancel watcher would never return.
-pub fn execute_turn(fx: FalqRuntime, job: agent.TurnJob) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.AcpSessions, agent.McpTools } {
+pub fn execute_turn(fx: FalqRuntime, job: agent.TurnJob) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.AcpSessions, agent.McpTools, agent.Embedder } {
     let started = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
         s.start_durable_turn(job.turn_id, job.attempts.to_i64() + 1i64, wall_ms()) ?? false
     }
@@ -588,20 +621,30 @@ priv struct AfterTurnPayload {
     pub turn_id: str
 }
 
-/// Builds the turn's context and drives the harness it asks for.
-priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob) -> agent.TurnOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.AcpSessions, agent.McpTools } fails { agent.LlmError } {
+/// Builds the turn's context (Tier 1 compaction + tail, Tier 2 core + brief + AGENTS.md, Tier 3 auto-preloaded recall)
+/// and drives the harness it asks for.
+priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob) -> agent.TurnOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.AcpSessions, agent.McpTools, agent.Embedder } fails { agent.LlmError } {
     let id = job.thread_id.clone()
     let o = job.options.clone()
     let is_subagent = !o.parent_thread_id.is_empty()
-    let history = std.sync.Shared.with_mutex<store.Store, Vec<store.EventRow>>(fx.db) { mut s => s.list_events(id, 50i64) ?? [] }
+    let (compaction, history) = std.sync.Shared.with_mutex<store.Store, (Option<store.ThreadCompaction>, Vec<store.EventRow>)>(fx.db) { mut s =>
+        let cmp = (try s.latest_compaction(id)).ok() ?? .None
+        if cmp is .Some(c) {
+            let (tail, _top) = (try s.list_events_after_seq(id, c.through_seq, 50i64)).ok() ?? ([], c.through_seq)
+            (.Some(c), tail)
+        } else {
+            (.None, s.list_events(id, 50i64) ?? [])
+        }
+    }
     let core_blocks = std.sync.Shared.with_mutex<store.Store, Vec<store.CoreMemoryBlock>>(fx.db) { mut s => s.list_core_memory() ?? [] }
     // A subagent has no thread row of its own; it works in its parent's directory.
     let thr = load_thread(fx, if is_subagent { o.parent_thread_id } else { id })
     let cwd = if thr is .Some(t) { t.cwd.clone() } else { "." }
+    let brief = if thr is .Some(t) { t.brief.clone() } else { "" }
     let own_harness = if thr is .Some(t) && !is_subagent { t.harness.clone() } else { "adk" }
     let harness = if o.harness.is_empty() { own_harness.clone() } else { o.harness.clone() }
     let prompt = if harness != own_harness && !history.is_empty() {
-        agent.build_handoff_prompt(if thr is .Some(t) { t.brief.clone() } else { "" }, history.view_of(), job.prompt)
+        agent.build_handoff_prompt(brief, history.view_of(), job.prompt)
     } else {
         job.prompt.clone()
     }
@@ -628,14 +671,21 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob) -> agent.TurnOutcome need
     } else {
         "You are Falq, an autonomous AI agent running natively on Blood."
     }
-    let hist_msgs: Vec<agent.Message> = Vec.with_capacity(history.len())
+    let hist_msgs: Vec<agent.Message> = Vec.with_capacity(history.len() + 1u64)
+    if compaction is .Some(c) && !c.summary_text.is_empty() {
+        hist_msgs.push(agent.Message {
+            role: "system",
+            content: "[Prior Conversation Summary]\n${c.summary_text}",
+        })
+    }
     for ev in history {
         hist_msgs.push(agent.Message { role: ev.author.clone(), content: ev.text.clone() })
     }
+    let recalled = if is_subagent { [] } else { recall_memory_hybrid(fx.db, fx.vec_cache, job.prompt, 5u64) }
     let req = agent.TurnRequest {
         thread_id: id.clone(),
         model: o.model.clone(),
-        system_prompt: "${role}${store.render_core_memory_prompt(core_blocks.view_of())}${agent.discover_workspace_instructions(cwd)}",
+        system_prompt: "${role}${store.render_core_memory_prompt(core_blocks.view_of())}${store.render_thread_brief_prompt(brief)}${store.render_recalled_memory_prompt(recalled.view_of())}${agent.discover_workspace_instructions(cwd)}",
         prompt: prompt,
         interaction_mode: o.interaction_mode.clone(),
         max_steps: if is_subagent { 8u64 } else { 12u64 },

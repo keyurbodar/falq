@@ -316,3 +316,50 @@ test "run_bash_streaming emits live ToolOutputDelta chunks, aborts mid-command, 
         assert big.contains("spilled to /tmp/falq-bash-")
     }
 }
+
+test "glob, grep and fuzzy_find walk the workspace through pkg/walk and respect .gitignore" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-walk")?
+        defer { td.close() ?? () }
+        let root = td.path()
+        std.sys.Fs.make_dir_all("${root}/src/nested")?
+        std.sys.Fs.make_dir_all("${root}/ignored_dir")?
+        std.sys.Fs.make_dir_all("${root}/node_modules/pkg")?
+        std.sys.write_text("${root}/.gitignore", "ignored_dir/\n*.log\n")?
+        std.sys.write_text("${root}/main.blood", "WALK_NEEDLE root\n")?
+        std.sys.write_text("${root}/src/lib.blood", "WALK_NEEDLE lib\n")?
+        std.sys.write_text("${root}/src/nested/deep.blood", "WALK_NEEDLE deep\n")?
+        std.sys.write_text("${root}/src/notes.txt", "WALK_NEEDLE notes\n")?
+        std.sys.write_text("${root}/ignored_dir/hidden.blood", "WALK_NEEDLE ignored\n")?
+        std.sys.write_text("${root}/debug.log", "WALK_NEEDLE log\n")?
+        std.sys.write_text("${root}/node_modules/pkg/index.blood", "WALK_NEEDLE vendored\n")?
+
+        let all = walk_workspace_files(root, 100u64)
+        assert all.len() == 4u64
+        assert all.contains("${root}/main.blood") && all.contains("${root}/src/notes.txt")
+        assert !all.contains("${root}/debug.log") && !all.contains("${root}/ignored_dir/hidden.blood")
+        assert walk_workspace_files(root, 2u64).len() == 2u64
+
+        let blood_files = run_glob(root, "**/*.blood", 50u64)
+        assert blood_files.len() == 3u64
+        assert blood_files.contains("${root}/main.blood")
+        assert blood_files.contains("${root}/src/lib.blood")
+        assert blood_files.contains("${root}/src/nested/deep.blood")
+        let src_only = run_glob(root, "src/*.blood", 50u64)
+        assert src_only.len() == 1u64 && src_only[0] == "${root}/src/lib.blood"
+        assert run_glob(root, "*.log", 50u64).is_empty()
+        let substr = run_glob(root, "notes", 50u64)
+        assert substr.len() == 1u64 && substr[0].ends_with("src/notes.txt")
+        assert run_glob(root, "", 50u64).len() == 4u64
+
+        let hits = run_grep(root, "WALK_NEEDLE", 50u64)?
+        assert hits.len() == 4u64
+        for h in hits {
+            assert !h.contains("ignored") && !h.contains("vendored") && !h.contains("debug.log")
+        }
+
+        let fuzzy_hits = run_fuzzy_find(root, "deep", 10u64)
+        assert fuzzy_hits.len() >= 1u64 && fuzzy_hits[0].ends_with("src/nested/deep.blood")
+        assert run_fuzzy_find(root, "hidden", 10u64).is_empty()
+    }
+}

@@ -298,3 +298,78 @@ test "hybrid archival memory fuses lexical BM25 and float32 cosine RRF and prune
         assert rem.len() == 1u64 && rem[0].server == "s1"
     }
 }
+
+fn scm_test_git(dir: str, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let argv: Vec<str> = ["-C", dir.clone()]
+    for a in args {
+        argv.push(a.clone())
+    }
+    let _ = std.sys.Process.run(std.sys.Command {
+        program: "git",
+        args: argv,
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 30_000_000_000u64,
+    })?
+}
+
+test "native git SCM suite lists branches, log, diffs, worktrees and commits safely" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-scm")?
+        defer { td.close() ?? () }
+        let repo = std.path.join(td.path(), "repo")
+        std.sys.Fs.make_dir_all(repo)?
+        scm_test_git(repo, ["init", "--quiet", "--initial-branch=main"])?
+        scm_test_git(repo, ["config", "user.name", "Falq Tester"])?
+        scm_test_git(repo, ["config", "user.email", "falq@example.invalid"])?
+        scm_test_git(repo, ["config", "commit.gpgsign", "false"])?
+
+        assert git_recent_log(repo)?.is_empty()
+
+        std.sys.write_text(std.path.join(repo, "a.txt"), "one\n")?
+        let first = git_commit_all(repo, "initial commit")?
+        assert first.len() == 40u64
+
+        let empty_msg = try git_commit_all(repo, "   ")
+        assert empty_msg.is_err()
+        let flag_path = try git_commit_all(repo, "sneaky", ["--amend"])
+        assert flag_path.is_err()
+
+        std.sys.write_text(std.path.join(repo, "a.txt"), "one\ntwo\n")?
+        let unstaged = git_worktree_diff(repo)?
+        assert unstaged.contains("+two")
+        assert git_worktree_diff(repo, true)?.is_empty()
+        scm_test_git(repo, ["add", "a.txt"])?
+        assert git_worktree_diff(repo)?.is_empty()
+        assert git_worktree_diff(repo, true)?.contains("+two")
+
+        std.sys.write_text(std.path.join(repo, "b.txt"), "bee\n")?
+        let second = git_commit_all(repo, "add b only", ["b.txt"])?
+        assert second != first
+        assert git_worktree_diff(repo, true)?.contains("+two")
+
+        let log = git_recent_log(repo, 10u64)?
+        assert log.len() == 2u64
+        assert log[0].hash == second && log[0].subject == "add b only"
+        assert log[1].hash == first && log[1].subject == "initial commit"
+        assert log[0].author == "Falq Tester" && !log[0].date.is_empty()
+        assert git_recent_log(repo, 1u64)?.len() == 1u64
+
+        scm_test_git(repo, ["branch", "feature/x"])?
+        let branches = git_list_branches(repo)?
+        assert branches.len() == 2u64
+        assert branches.contains(GitBranchInfo { name: "main", current: true })
+        assert branches.contains(GitBranchInfo { name: "feature/x", current: false })
+
+        let wt_path = std.path.join(td.path(), "wt")
+        scm_test_git(repo, ["worktree", "add", "--quiet", wt_path, "feature/x"])?
+        let wts = git_list_worktrees(repo)?
+        assert wts.len() == 2u64
+        assert wts[0].branch == "main" && wts[0].head == second
+        assert wts[1].branch == "feature/x" && wts[1].path.ends_with("/wt")
+
+        let missing = try git_list_branches(std.path.join(td.path(), "nope"))
+        assert missing.is_err()
+    }
+}

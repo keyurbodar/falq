@@ -434,7 +434,7 @@ priv fn hold_verdict(plan: HoldPlan) -> verify.ConcVerdict {
     let bounds = verify.ConcConfig { max_actors: 4u16, max_preemptions: 64u32, max_schedules: 100000u64, max_steps: 64u64 }
     verify.explore_dpor(bounds) { p =>
         let pool = std.sync.Shared.new_mutex<AcpPoolState>(AcpPoolState.new())
-        defer { std.sync.Shared.release_mutex<AcpPoolState>(move pool) }
+        defer { std.sync.Shared.release_mutex_with<AcpPoolState>(move pool, { move st => st.drop_empty() }) }
         provide { SessionPoolSteps(pool) } { hold_run(plan, p) }
     }
 }
@@ -521,7 +521,7 @@ priv fn session_trace(pool: std.sync.Shared<std.sync.Mutex<AcpPoolState>>, code:
 
 test "SessionPoolSteps does what AcpSessionPool does in every sequence of four operations, also at the session cap" {
     let pool = std.sync.Shared.new_mutex<AcpPoolState>(AcpPoolState.new())
-    defer { std.sync.Shared.release_mutex<AcpPoolState>(move pool) }
+    defer { std.sync.Shared.release_mutex_with<AcpPoolState>(move pool, { move st => st.drop_empty() }) }
     for crowd in [0u64, ACP_MAX_SESSIONS - 1u64] {
         for code in 0u64..1296u64 {
             let real = provide { std.sys.Process.Test } { provide { AcpSessionPool(pool) } { session_trace(pool, code, crowd)? } }

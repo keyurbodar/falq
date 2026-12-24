@@ -222,7 +222,10 @@ pub fn parse_priced_models(provider: str, body: str) -> Vec<PricedModel> fails {
         if id.is_empty() {
             continue
         }
-        let name = e.str_or("name", "")?
+        let name = e.str_or("display_name", "")?
+        if name.is_empty() {
+            name = e.str_or("name", "")?
+        }
         let row = PricedModel {
             model: CatalogModel {
                 id: qualified_model_id(provider, id),

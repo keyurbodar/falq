@@ -90,9 +90,15 @@ priv struct AcpIdle {
 }
 
 /// Oldest first.
-pub struct AcpPoolState { priv idle: Vec<AcpIdle> = [] }
+pub linear struct AcpPoolState { priv idle: Vec<AcpIdle> = [] }
 
 pub fn AcpPoolState.new() -> AcpPoolState { AcpPoolState {} }
+
+/// Releases a pool known to hold no live handles (used by pure concurrency models).
+pub fn AcpPoolState.drop_empty(move p: AcpPoolState) {
+    let AcpPoolState { idle } = move p
+    assert idle.is_empty()
+}
 
 priv fn AcpPoolState.take(mut p: AcpPoolState, thread_id: str, harness: str) -> Option<u64> {
     let found: Option<u64> = .None

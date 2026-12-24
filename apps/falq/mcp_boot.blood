@@ -444,19 +444,7 @@ priv fn route_model(cfg: store.Config, model: str) -> str {
     if own_provider == main.provider || cfg.agent.fallback_models.contains(spec) { spec } else { "${main.provider}/${spec}" }
 }
 
-/// Points `endpoints` at the model chain of the current config. A config that names no usable
-/// endpoint leaves the last working chain in place.
-pub fn sync_live_endpoints(
-    config_shared: std.sync.Shared<std.sync.Mutex<store.Config>>,
-    endpoints: std.sync.Shared<std.sync.Mutex<Vec<agent.LlmEndpoint>>>,
-) {
-    let cfg = std.sync.Shared.with_mutex<store.Config, store.Config>(config_shared) { mut c => c.clone() }
-    let next = llm_endpoints(cfg, LIVE_SESSION)
-    if !next.is_empty() {
-        std.sync.Shared.with_mutex<Vec<agent.LlmEndpoint>, ()>(endpoints) { mut eps => eps = next }
-    }
-}
-
+/// The provider session header and prompt cache key every model call of the server shares.
 priv const LIVE_SESSION: str = "falq-server-session"
 
 /// The config to serve a call for `model` from, its chain routed by [[route_model]], and the spec to ask it
@@ -471,44 +459,6 @@ priv fn live_route(config_shared: std.sync.Shared<std.sync.Mutex<store.Config>>,
     live.agent.default_model = route_model(cfg, "")
     live.agent.fallback_models = [route_model(cfg, m) for m in cfg.agent.fallback_models]
     .Some((live, wanted))
-}
-
-/// Sends each call to the provider its `model` names in the current config, then down the configured chain
-/// ([[route_model]]), so neither a reload nor another model needs a restart. While the config names no
-/// endpoint, calls go to the `Llm` below, a `DynamicFallbackLlm` on `endpoints`: the last working chain.
-pub layer FalqLiveLlm(
-    config_shared: std.sync.Shared<std.sync.Mutex<store.Config>>,
-    endpoints: std.sync.Shared<std.sync.Mutex<Vec<agent.LlmEndpoint>>>,
-): agent.Llm needs { agent.Llm, http.Client, std.sys.Clock, agent.McpTools } {
-    fn complete(model: str, system_prompt: str, messages: [agent.Message], on_delta: agent.LlmDelta -> bool) -> agent.LlmReply fails { agent.LlmError } {
-        sync_live_endpoints(config_shared, endpoints)
-        let .Some((cfg, wanted)) = live_route(config_shared, model) else {
-            return agent.Llm.complete(model, system_prompt, messages, on_delta)?
-        }
-        let live = std.sync.Shared.new_mutex<store.Config>(cfg)
-        defer std.sync.Shared.release_mutex<store.Config>(move live)
-        provide { agent.ExtraToolSpecs.None, agent.ConfigFallbackLlm(live, LIVE_SESSION) } {
-            agent.Llm.complete(wanted, system_prompt, messages, on_delta)?
-        }
-    }
-
-    fn complete_structured(
-        model: str,
-        system_prompt: str,
-        messages: [agent.Message],
-        response_schema_json: str,
-        on_delta: agent.LlmDelta -> bool,
-    ) -> agent.LlmReply fails { agent.LlmError } {
-        sync_live_endpoints(config_shared, endpoints)
-        let .Some((cfg, wanted)) = live_route(config_shared, model) else {
-            return agent.Llm.complete_structured(model, system_prompt, messages, response_schema_json, on_delta)?
-        }
-        let live = std.sync.Shared.new_mutex<store.Config>(cfg)
-        defer std.sync.Shared.release_mutex<store.Config>(move live)
-        provide { agent.ExtraToolSpecs.None, agent.ConfigFallbackLlm(live, LIVE_SESSION) } {
-            agent.Llm.complete_structured(wanted, system_prompt, messages, response_schema_json, on_delta)?
-        }
-    }
 }
 
 /// Asks the configured providers and the OpenCode and Pi dotfiles for their models again, and
@@ -689,11 +639,9 @@ priv layer LastChainLlm: agent.Llm {
     }
 }
 
-test "FalqLiveLlm sends each call to the provider its model names, at that provider's listed price" {
+test "TurnLlm sends each call to the provider its model names, at that provider's listed price" {
     let config = std.sync.Shared.new_mutex<store.Config>(route_config([("openai", "k-oa"), ("openrouter", "k-or")]))
     defer std.sync.Shared.release_mutex<store.Config>(move config)
-    let endpoints = std.sync.Shared.new_mutex<Vec<agent.LlmEndpoint>>([])
-    defer std.sync.Shared.release_mutex<Vec<agent.LlmEndpoint>>(move endpoints)
     let cache = std.sync.Shared.new_mutex<ModelCatalogCache>(ModelCatalogCache {})
     defer std.sync.Shared.release_mutex<ModelCatalogCache>(move cache)
     let _ = std.sync.Shared.with_mutex<ModelCatalogCache, bool>(cache) { mut mc =>
@@ -707,7 +655,7 @@ test "FalqLiveLlm sends each call to the provider its model names, at that provi
         .with_route(chat_stub("https://main.test/v1/chat/completions", "from main")?)
         .with_route(chat_stub("https://api.openai.com/v1/chat/completions", "from openai")?)
         .with_route(chat_stub("https://openrouter.ai/api/v1/chat/completions", "from openrouter")?)
-    provide { std.sys.Host, agent.McpTools.None, http.Client.Stub(stub), LastChainLlm, FalqLiveLlm(config, endpoints) } {
+    provide { std.sys.Host, agent.McpTools.None, agent.ExtraToolSpecs.None, http.Client.Stub(stub), LastChainLlm, TurnLlm(config, true) } {
         let ask: Vec<agent.Message> = [agent.Message { role: "user", content: "hi" }]
         for (model, text, key, sent_model) in [
             ("", "from main", "k-main", "kimi"),

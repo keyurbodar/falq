@@ -1,8 +1,6 @@
 /// Server-side `ToolRunner` layer wiring `mcp_tool_search`, `mcp_tool_call`, `delegate_task`, `send_to_thread`, and all native tools (zero ghost tools).
 namespace falq
 
-/// The server name under which [[FalqWebTools]] answers `web_fetch` and `web_search` for [[WebToolsOverMcp]].
-pub const WEB_TOOLS_SERVER: str = "falq:web"
 /// How every placeholder of `agent.scrub_secrets` starts.
 priv const REDACTED_PREFIX: str = "[REDACTED:"
 priv const REDACTED_URL_PASSWORD: str = "[REDACTED:url_password:"
@@ -401,23 +399,23 @@ priv fn run_rewind(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor)
     let path = agent.arg_str(a, "path")?
     let only = if path.is_empty() { "" } else { file_key(path) }
     let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.CheckpointRow>>(fx.db) { mut s => s.list_checkpoints(job.turn_id) ?? [] }
-    let restored: Vec<str> = []
+    let selected: Vec<store.CheckpointRow> = []
+    let names: Vec<str> = []
     for cp in rows {
         if !only.is_empty() && cp.path != only {
             continue
         }
-        let _ = guard_begin_file_write(fx, job.turn_id, a.tool, cp.path)?
-        let wrote = (try std.sys.write_text(cp.path, cp.before_content)).is_ok()
-        guard_finish_file_write(fx, job.turn_id, cp.path, if wrote { .Some(durable.content_hash64(cp.before_content)) } else { .None })
-        if !wrote {
-            fail tool_error(a.tool, "failed to restore '${cp.path}'")
-        }
-        restored.push(cp.path.clone())
+        selected.push(cp.clone())
+        names.push(cp.path.clone())
     }
-    if restored.is_empty() {
+    if selected.is_empty() {
         return "nothing to rewind: no checkpoint of this turn matches"
     }
-    "restored ${restored.len()} file(s):\n${std.text.join(restored, "\n")}"
+    let res = restore_checkpoints(fx, job.turn_id, a.tool, selected.view_of())
+    if !res.ok {
+        fail tool_error(a.tool, res.error)
+    }
+    "restored ${names.len()} file(s):\n${std.text.join(names, "\n")}"
 }
 
 /// Runs a tool that works on this machine's files, or answers `.None` for any other. Replies are not
@@ -514,26 +512,6 @@ priv fn run_web_tool(
     // The operator names the provider, and a self-hosted SearXNG usually is on a private address.
     provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: !provider.url.is_empty() }) } {
         std.json.encode(table.search(req)?)
-    }
-}
-
-/// [[FalqWebToolsLive]] in the form `serve` provides it until it provides that layer itself.
-pub layer FalqWebTools(
-    cooldowns: std.sync.Shared<std.sync.Mutex<agent.WebSearchCooldowns>>,
-    search_url: str,
-    search_api_key: str,
-): agent.McpTools needs { agent.McpTools, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
-    fn call(server: str, name: str, args_json: str) -> str fails { agent.ToolError } {
-        if server == WEB_TOOLS_SERVER { run_web_tool(cooldowns, WebSearchProvider { url: search_url.clone(), api_key: search_api_key.clone() }, name, args_json)? } else { agent.McpTools.call(server, name, args_json)? }
-    }
-
-    ..
-}
-
-/// Reaches [[FalqWebTools]] through the `McpTools` in scope.
-priv layer WebToolsOverMcp: WebTools needs { agent.McpTools } {
-    fn call(name: str, args_json: str) -> str fails { agent.ToolError } {
-        agent.McpTools.call(WEB_TOOLS_SERVER, name, args_json)?
     }
 }
 

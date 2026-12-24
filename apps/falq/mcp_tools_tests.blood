@@ -218,7 +218,7 @@ test "file tools: a ranged read does not go stale, edits are checkpointed once, 
             http.SseHub.Memory(http.SseHubConfig {}),
             agent.LiveFanout.None,
             agent.NodeTunnel.None,
-            agent.AcpSessions.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None,
             agent.McpTools.None,
             agent.Embedder.None,
             WebTools.None,
@@ -368,7 +368,7 @@ test "a close but inexact edit applies, says which lines it took, and undoes fro
         let typo = "{\"path\":\"${path}\",\"old_str\":\"    let totals = compute_sum(first, second)\\n    report(total)\",\"new_str\":\"    report(0)\"}"
         provide {
             agent.NodeTunnel.None,
-            agent.AcpSessions.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None,
             IdleLlm,
             http.Client.Stub(http.ClientStubConfig {}),
             FalqApiLive(f.db, resolve_vault_key_bytes(), "jwt", f.hub, f.terms, f.subagents, f.cell),
@@ -425,12 +425,6 @@ test "web tools run on the server, refuse private addresses, and leave other MCP
                 provide { FalqScriptTools(f.cell, job, is_remote) } {
                     assert run_tool("web_fetch", "{\"url\":\"http://127.0.0.1:9/\"}").contains("private or loopback")
                 }
-            }
-        }
-        // As the server still provides them.
-        provide { agent.McpTools.None, FalqWebTools(cooldowns, "", "") } {
-            provide { WebToolsOverMcp } {
-                provide { FalqServerTools(f.cell, job, false, "") } { check_web_tools() }
             }
         }
         let names: Vec<str> = []
@@ -557,8 +551,8 @@ test "config, dotfile and MCP edits apply live through the watchers" {
         assert dotfile.ok
         assert servers.contains("\"servers\":[\"weather\"],\"synced\":1")
 
-        sync_live_endpoints(fx.config_shared, endpoints)
-        let model = std.sync.Shared.with_mutex<Vec<agent.LlmEndpoint>, str>(endpoints) { mut eps => if eps.is_empty() { "" } else { eps[0].model.clone() } }
+        let eps = llm_endpoints(fx.current_config(), LIVE_SESSION)
+        let model = if eps.is_empty() { "" } else { eps[0].model.clone() }
         assert model == "two"
         std.sys.write_text(source.path, "[models\n")?
         let bad = reload_falq_config(fx.config_path, fx.config_shared, hub)

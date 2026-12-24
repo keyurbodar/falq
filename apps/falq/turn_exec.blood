@@ -657,7 +657,7 @@ priv fn runs_on_worker(fx: FalqRuntime, thread_id: str) -> bool {
 
 /// Runs a claimed turn to its end, settles it, and frees its thread.
 /// Needs real threads: native `Tasks.Deterministic` runs a fork inline, so the cancel watcher would never return.
-pub fn execute_turn(fx: FalqRuntime, job: agent.TurnJob) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.AcpSessions, agent.McpTools, agent.Embedder } {
+pub fn execute_turn(fx: FalqRuntime, job: agent.TurnJob) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpSessions, agent.AcpTerminalBridge, agent.McpTools, WebTools, agent.Embedder } {
     let started = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
         s.start_durable_turn(job.turn_id, job.attempts.to_i64() + 1i64, wall_ms()) ?? false
     }
@@ -820,15 +820,19 @@ priv fn has_mcp_servers(fx: FalqRuntime) -> bool needs { std.sys.Fs, agent.McpTo
         || agent.McpTools.acp_servers_json() != "[]"
 }
 
-/// The turn's model. A layer takes its services from where it was provided, so an `Llm` provided for the
-/// whole server never sees this turn's [[TurnToolSpecs]]. With `from_config`, calls therefore go to the
-/// configured endpoints from here; without, to the `Llm` in scope.
+/// The turn's model. Routes per-turn `<provider>/<model>` (with OpenRouter fallback and live pricing)
+/// while seeing this turn's [[TurnToolSpecs]]. Falls back to the outer `Llm` when config has no usable endpoint.
 priv layer TurnLlm(config: std.sync.Shared<std.sync.Mutex<store.Config>>, from_config: bool): agent.Llm needs { agent.Llm, http.Client, std.sys.Clock, agent.McpTools, agent.ExtraToolSpecs } {
     fn complete(model: str, system_prompt: str, messages: [agent.Message], on_delta: agent.LlmDelta -> bool) -> agent.LlmReply fails { agent.LlmError } {
         if !from_config {
             return agent.Llm.complete(model, system_prompt, messages, on_delta)?
         }
-        provide { agent.ConfigFallbackLlm(config, LLM_SESSION_ID) } { agent.Llm.complete(model, system_prompt, messages, on_delta)? }
+        let .Some((routed_cfg, wanted)) = live_route(config, model) else {
+            return agent.Llm.complete(model, system_prompt, messages, on_delta)?
+        }
+        let live = std.sync.Shared.new_mutex<store.Config>(routed_cfg)
+        defer std.sync.Shared.release_mutex<store.Config>(move live)
+        provide { agent.ConfigFallbackLlm(live, LIVE_SESSION) } { agent.Llm.complete(wanted, system_prompt, messages, on_delta)? }
     }
 
     fn complete_structured(
@@ -841,18 +845,20 @@ priv layer TurnLlm(config: std.sync.Shared<std.sync.Mutex<store.Config>>, from_c
         if !from_config {
             return agent.Llm.complete_structured(model, system_prompt, messages, response_schema_json, on_delta)?
         }
-        provide { agent.ConfigFallbackLlm(config, LLM_SESSION_ID) } {
-            agent.Llm.complete_structured(model, system_prompt, messages, response_schema_json, on_delta)?
+        let .Some((routed_cfg, wanted)) = live_route(config, model) else {
+            return agent.Llm.complete_structured(model, system_prompt, messages, response_schema_json, on_delta)?
+        }
+        let live = std.sync.Shared.new_mutex<store.Config>(routed_cfg)
+        defer std.sync.Shared.release_mutex<store.Config>(move live)
+        provide { agent.ConfigFallbackLlm(live, LIVE_SESSION) } {
+            agent.Llm.complete_structured(wanted, system_prompt, messages, response_schema_json, on_delta)?
         }
     }
 }
 
-/// The provider session header and prompt cache key every model call of the server shares.
-priv const LLM_SESSION_ID: str = "falq-server-session"
-
 /// Builds the turn's context (Tier 1 compaction + tail, Tier 2 core + brief + AGENTS.md, Tier 3 auto-preloaded recall)
 /// and drives the harness it asks for.
-priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob) -> agent.TurnOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.AcpSessions, agent.McpTools, agent.Embedder } fails { agent.LlmError } {
+priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob) -> agent.TurnOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpSessions, agent.AcpTerminalBridge, agent.McpTools, WebTools, agent.Embedder } fails { agent.LlmError } {
     let id = job.thread_id.clone()
     let o = job.options.clone()
     let is_subagent = !o.parent_thread_id.is_empty()
@@ -887,8 +893,7 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob) -> agent.TurnOutcome need
     let live_cfg = fx.current_config()
     let attachments = load_attachments(fx, o.attachment_ids)
     if is_external_harness(harness, live_cfg) {
-        // No terminals yet: `execute_turn` would have to pass on an `AcpTerminalBridge` that its callers do not provide.
-        let out = provide { agent.HubEventSink(id.clone(), fx.hub), agent.AcpTerminalBridge.None } {
+        let out = provide { agent.RedactingEventSink(id.clone(), fx.hub, fx.scrubber) } {
             provide { agent.RuntimeTurnControl(fx.turns, fx.db, fx.hub, id.clone(), job.turn_id.clone()) } {
                 run_external_turn(
                     ExternalTurn {
@@ -909,6 +914,7 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob) -> agent.TurnOutcome need
                     },
                     fx.db,
                     fx.hub,
+                    fx.scrubber,
                 )?
             }
         }
@@ -963,7 +969,6 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob) -> agent.TurnOutcome need
     provide {
         agent.RedactingEventSink(sink_thread, fx.hub, fx.scrubber),
         SqliteStepStore(fx.db),
-        WebToolsOverMcp,
         TurnToolSpecs(enabled_plugins(fx), has_mcp_servers(fx), is_subagent),
     } {
         provide { agent.RuntimeTurnControl(fx.turns, fx.db, fx.hub, id, job.turn_id) } {

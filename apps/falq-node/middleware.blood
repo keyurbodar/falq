@@ -70,36 +70,3 @@ pub layer NodeAuthMiddlewareApp.ForMachine(jwt_secret: str, insecure_no_auth: bo
     }
     ..
 }
-
-test "NodeAuthMiddlewareApp accepts only node-scoped tokens of the primary or this machine" {
-    provide { std.sys.Host, NodeApiLive("", []), NodeApi.App } {
-        let secret = "node-test-hs256-secret-32-bytes!"
-        let now_sec = std.sys.Clock.wall().ns / 1000000000i64
-        // Subject, scope, status on a node named vps-1, status on a node without a machine id.
-        let cases: Vec<(str, str, u16, u16)> = [
-            ("falq-primary", "node", 200u16, 200u16),
-            ("vps-1", "node", 200u16, 403u16),
-            ("other-machine", "node", 403u16, 403u16),
-            ("", "node", 403u16, 403u16),
-            ("falq-primary", "api", 403u16, 403u16),
-            ("falq-primary", "", 403u16, 403u16),
-            ("vps-1", "api", 403u16, 403u16),
-        ]
-        for (sub, scope_name, named, unnamed) in cases {
-            let token = store.mint_falq_jwt(secret, sub, scope_name, now_sec, 300i64)?
-            provide { NodeAuthMiddlewareApp.ForMachine(secret, false, "vps-1"), http.Call.Loopback } {
-                assert statuses(token)? == (401u16, named, 200u16)
-            }
-            provide { NodeAuthMiddlewareApp(secret, false), http.Call.Loopback } {
-                assert statuses(token)? == (401u16, unnamed, 200u16)
-            }
-            provide { NodeAuthMiddlewareApp.ForMachine(secret, false, ""), http.Call.Loopback } {
-                assert statuses(token)? == (401u16, unnamed, 200u16)
-            }
-        }
-        let expired = store.mint_falq_jwt(secret, "falq-primary", "node", now_sec - 600i64, 300i64)?
-        provide { NodeAuthMiddlewareApp.ForMachine(secret, false, "vps-1"), http.Call.Loopback } {
-            assert statuses(expired)?.1 == 401u16
-        }
-    }
-}

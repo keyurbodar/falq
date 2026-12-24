@@ -47,7 +47,7 @@ test "FalqApi serves threads, durable /send idempotency, machines+JWT, routines,
         defer { FalqRuntime.close(move fx) }
         let cell = fx.to_cell()
         defer { FalqRuntime.close_cell(move cell) }
-        provide { pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.AcpSessions.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}) } {
+        provide { pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}) } {
             provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents, cell), FalqApi.App, FalqEdge } {
                 provide { http.Call.Loopback } {
             let h_resp = http.Call.execute(http.ClientRequest.get("http://local/api/v1/health"))?
@@ -200,7 +200,7 @@ test "FalqApi serves 3-tier memory, lazy MCP gateway, plugins, plugin-scoped vau
         defer { FalqRuntime.close(move fx) }
         let cell = fx.to_cell()
         defer { FalqRuntime.close_cell(move cell) }
-        provide { pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.AcpSessions.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}) } {
+        provide { pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}) } {
             provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents, cell), FalqApi.App, FalqEdge } {
                 provide { http.Call.Loopback } {
             let _ = http.Call.execute(http.ClientRequest.post("http://local/api/v1/memory/core").with_json(store.CoreMemoryBlock {
@@ -315,7 +315,7 @@ test "Phase R1-R4: Auth/GCRA middleware (401/200/429), VT100 terminal hub, subag
         defer { FalqMetrics.close(move m) }
         let access_key = "falq-secret-key"
 
-        provide { pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.Memory(http.SseHubConfig {}), agent.LiveFanout.None, agent.NodeTunnel.None, agent.AcpSessions.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}) } {
+        provide { pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.Memory(http.SseHubConfig {}), agent.LiveFanout.None, agent.NodeTunnel.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}) } {
             provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents, cell), FalqApi.App, FalqEdge } {
                 provide { WsAcceptor.None, http.Exchange.FromApp, FalqExchange(access_key, jsec, lim, hub, m) } {
                     let srv = http.TestServer.new()?
@@ -646,7 +646,7 @@ test "an MCP login comes back without a bearer token, works once, and seals its 
         let env = std.sys.EnvMap.from([("HOME", td.path())])?
         provide {
             pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
-            agent.AcpSessions.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
             http.Client.Stub(stub),
             FalqApiLive(f.db, key, EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
             FalqOAuthLogins(f.cell, key, mcp_path, env, "https://falq.test", http.ClientFetchConfig {}),
@@ -733,7 +733,7 @@ test "mint_machine_token needs the access key, and mints only node tokens for a 
         defer { f.close() }
         provide {
             pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
-            agent.AcpSessions.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
             http.Client.Stub(http.ClientStubConfig {}),
             FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
             FalqApi.App, WsAcceptor.None, http.Exchange.FromApp,
@@ -776,7 +776,7 @@ test "webhooks accept signed deliveries without a bearer token, refuse everythin
         defer { FalqRuntime.close(move fx) }
         provide {
             pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
-            agent.AcpSessions.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
             http.Client.Stub(http.ClientStubConfig {}),
             FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
             FalqApi.App, WsAcceptor.None, http.Exchange.FromApp,
@@ -846,7 +846,7 @@ test "GET /threads/{id}/session reports the thread's settings, turn and plan, an
         defer { f.close() }
         provide {
             pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
-            agent.AcpSessions.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
             http.Client.Stub(http.ClientStubConfig {}),
             FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
             FalqApi.App, WsAcceptor.None, http.Exchange.FromApp,
@@ -896,7 +896,7 @@ test "DELETE /threads/{id} cancels the running turn and drops the queued ones fi
         defer { FalqRuntime.close(move fx) }
         provide {
             pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
-            agent.AcpSessions.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
             http.Client.Stub(http.ClientStubConfig {}),
             FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
             FalqApi.App, WsAcceptor.None, http.Exchange.FromApp,

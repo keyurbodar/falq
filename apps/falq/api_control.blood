@@ -371,7 +371,7 @@ priv fn thread_session(fx: FalqRuntime, id: str) -> ThreadSessionReply needs { s
 }
 
 /// Queues a client's turn, or runs it here when the request asks to wait for it.
-priv fn send_from_client(fx: FalqRuntime, id: str, body: SendRequest) -> SendReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.AcpSessions, agent.McpTools, agent.Embedder } {
+priv fn send_from_client(fx: FalqRuntime, id: str, body: SendRequest) -> SendReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpSessions, agent.AcpTerminalBridge, agent.McpTools, WebTools, agent.Embedder } {
     let turn_id = "turn:${id}:${body.op_id}"
     let harness = resolved_harness(fx, id, body.harness)
     let res = submit_turn(fx, agent.TurnJob {

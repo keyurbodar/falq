@@ -607,12 +607,6 @@ pub layer DirectTunnelProcTransport(registry: std.sync.Shared<std.sync.Mutex<Tun
     }
 }
 
-/// Refuses every process. It only keeps `external_harness.blood` compiling until that provides
-/// [[DirectTunnelProcTransport]]; `agent.NodeTunnel` alone cannot carry a process.
-pub layer TunnelProcTransport: agent.RemoteProcTransport {
-    fn open(machine_id: str, _launch: agent.StdioLaunch) -> agent.RemoteProcLink fails { agent.NodeTunnelError } { fail agent.NodeTunnelError { message: "machine ${machine_id} cannot run remote processes" } }
-}
-
 /// Records whether `machine_id` has a tunnel now, keeping the name and direct endpoint it already has.
 /// The registry is read under the store mutex, so when a disconnect races a reconnect the last
 /// write still matches the registry.

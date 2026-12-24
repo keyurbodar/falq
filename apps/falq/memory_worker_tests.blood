@@ -143,7 +143,7 @@ test "OpenAiEmbedder calls /v1/embeddings and decodes f32 vectors over http.Clie
 }
 
 test "run_agent injects Tier 2 core+brief and Tier 3 auto-preloaded recall, executes memory tools, and runs async indexer + Tier 1 compaction" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.AcpSessions.None, agent.McpTools.None, TopicEmbedder } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, TopicEmbedder } {
         let db = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
         defer { std.sync.Shared.release_mutex_with<store.Store>(move db) { move s => s.close() } }
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new()?)

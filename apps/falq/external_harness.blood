@@ -49,19 +49,20 @@ pub fn is_external_harness(harness: str, cfg: store.Config = store.Config.defaul
     cfg.resolve_harness(harness) is .Some(_)
 }
 
-/// Runs `t` in its harness, streaming into the thread's event hub, and remembers the provider
-/// session so the next turn resumes it.
+/// Runs `t` in its harness, streaming into the thread's event hub (with live secret redaction),
+/// and remembers the provider session so the next turn resumes it.
 pub fn run_external_turn(
     t: ExternalTurn,
     db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
-) -> agent.TurnOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.SseHub, agent.LiveFanout, agent.AcpSessions, agent.McpTools, agent.TurnControl, agent.NodeTunnel, agent.AcpTerminalBridge } fails { agent.LlmError } {
+    scrubber: std.sync.Shared<std.sync.Mutex<agent.SecretScrubber>>,
+) -> agent.TurnOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.SseHub, agent.LiveFanout, agent.AcpSessions, agent.McpTools, agent.TurnControl, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpTerminalBridge } fails { agent.LlmError } {
     let session_id = if t.thread is .Some(row) { agent.get_provider_session(row.provider_session_ids_json, t.harness) ?? "" } else { "" }
     let is_remote = !t.machine_id.is_empty() && t.machine_id != "local"
     let full_access = t.thread is .Some(row) && row.runtime_mode == "full-access"
     let is_plan = t.interaction_mode == "plan"
     let resolved = t.config.resolve_harness(t.harness)
-    let res = provide { agent.HubEventSink(t.thread_id.clone(), hub), SqliteTurnAbort(db_ref, t.op_id.clone()) } {
+    let res = provide { agent.RedactingEventSink(t.thread_id.clone(), hub, scrubber), SqliteTurnAbort(db_ref, t.op_id.clone()) } {
         if is_remote {
             require_remote_harness(t, resolved)?
         }
@@ -83,7 +84,7 @@ pub fn run_external_turn(
                 base_env: t.base_env.clone(),
             }
             if is_remote {
-                provide { TunnelProcTransport } { agent.run_remote_acp_turn(t.machine_id, req)? }
+                agent.run_remote_acp_turn(t.machine_id, req)?
             } else {
                 agent.run_acp_turn_with_terminals(req)?
             }
@@ -102,7 +103,7 @@ pub fn run_external_turn(
                 base_env: t.base_env.clone(),
             }
             if is_remote {
-                provide { TunnelProcTransport } { agent.run_remote_claude_cli(t.machine_id, req, resolved)? }
+                agent.run_remote_claude_cli(t.machine_id, req, resolved)?
             } else {
                 agent.run_claude_cli(req, resolved)?
             }

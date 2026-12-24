@@ -49,7 +49,7 @@ priv fn script_workers(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>) needs
 priv fn script_worker(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
     let fx = FalqRuntime.from_cell(cell)
     defer FalqRuntime.close(move fx)
-    provide { http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.AcpSessions.None, agent.McpTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig {}), ScriptLlm, ScriptTools(cell) } {
+    provide { http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.McpTools.None, WebTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig {}), ScriptLlm, ScriptTools(cell) } {
         fx.turns.work { job => execute_turn(fx, job) }
     }
 }
@@ -58,7 +58,7 @@ priv fn script_worker(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>) needs 
 priv fn drain(fx: FalqRuntime) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
     let cell = fx.to_cell()
     defer FalqRuntime.close_cell(move cell)
-    provide { http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.AcpSessions.None, agent.McpTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig {}), ScriptLlm, ScriptTools(cell) } {
+    provide { http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.McpTools.None, WebTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig {}), ScriptLlm, ScriptTools(cell) } {
         fx.turns.work_available { job => execute_turn(fx, job) }
     }
 }
@@ -433,10 +433,10 @@ priv fn acp_config(location: str = "auto") -> store.Config {
 }
 
 /// Runs everything that is queued with live ACP sessions and whatever `NodeTunnel` is in scope.
-priv fn drain_acp(fx: FalqRuntime, pool: std.sync.Shared<std.sync.Mutex<agent.AcpPoolState>>) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, agent.NodeTunnel } {
+priv fn drain_acp(fx: FalqRuntime, pool: std.sync.Shared<std.sync.Mutex<agent.AcpPoolState>>) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, agent.NodeTunnel, agent.RemoteProcTransport } {
     let cell = fx.to_cell()
     defer FalqRuntime.close_cell(move cell)
-    provide { http.SseHub.None, agent.LiveFanout.None, agent.AcpSessionPool(pool), agent.McpTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig {}), ScriptLlm, ScriptTools(cell) } {
+    provide { http.SseHub.None, agent.LiveFanout.None, agent.AcpSessionPool(pool), agent.AcpTerminalBridge.None, agent.McpTools.None, WebTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig {}), ScriptLlm, ScriptTools(cell) } {
         fx.turns.work_available { job => execute_turn(fx, job) }
     }
 }
@@ -450,7 +450,7 @@ priv fn result_of(fx: FalqRuntime, op: str) -> str needs { std.sys.Fs } {
 }
 
 test "a local ACP turn gets its attachments and model, and feeds the live catalog once" {
-    provide { std.sys.Host, std.tasks.PoolTasks, agent.NodeTunnel.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, agent.NodeTunnel.None, agent.RemoteProcTransport.None } {
         let pool = std.sync.Shared.new_mutex<agent.AcpPoolState>(agent.AcpPoolState.new())
         defer { std.sync.Shared.release_mutex_with<agent.AcpPoolState>(move pool, { move p => p.close_all() }) }
         let fx = test_runtime("", acp_config())?
@@ -479,7 +479,7 @@ test "a local ACP turn gets its attachments and model, and feeds the live catalo
 }
 
 test "config overrides reach the ACP session" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.AcpSessions.None, agent.McpTools.None, agent.NoopTurnControl, agent.AcpTerminalBridge.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.McpTools.None, agent.NoopTurnControl, agent.AcpTerminalBridge.None } {
         let fx = test_runtime("", acp_config())?
         defer { FalqRuntime.close(move fx) }
         let overrides: Map<str, str> = Map.new()
@@ -495,7 +495,7 @@ test "config overrides reach the ACP session" {
             interaction_mode: "default",
             config_overrides: overrides,
             config: fx.current_config(),
-        }, fx.db, fx.hub)?
+        }, fx.db, fx.hub, fx.scrubber)?
         assert out.text.contains("model=small depth=high")
         let body = std.json.decode<SendRequest>("{\"prompt\":\"p\",\"op_id\":\"o\",\"config_overrides\":{\"depth\":\"low\"}}")?
         assert body.config_overrides.lookup("depth") == .Some("low")
@@ -534,7 +534,7 @@ priv fn drain_on_loopback(
     scope {
         let relay = fork { relay_outbox(registry, generation, outbox, wire) }
         let node = fork { loopback_node(wire, registry, terms, generation, "/tmp") }
-        provide { TunnelNodeLive(registry, terms) } {
+        provide { TunnelNodeLive(registry, terms), DirectTunnelProcTransport(registry) } {
             for (op, options) in turns {
                 let _ = queue_acp(fx, op, options)
             }
@@ -574,7 +574,7 @@ test "a remote thread runs its ACP agent on the machine over the tunnel, keeps i
 
         // With the tunnel gone the turn fails and says so.
         assert queue_acp(fx, "three", agent.TurnOptions {})
-        let _ = provide { TunnelNodeLive(registry, terms) } { drain_acp(fx, pool) }
+        let _ = provide { TunnelNodeLive(registry, terms), DirectTunnelProcTransport(registry) } { drain_acp(fx, pool) }
         assert result_of(fx, "three").starts_with("failed: ") && result_of(fx, "three").contains("offline")
     }
 }
@@ -617,12 +617,12 @@ test "a stream-json harness runs on the thread's machine, or here with the allow
         assert envs == ["WHERE=harness-env"] && log.spawned == 1u64
 
         assert queue_acp(fx, "gone", agent.TurnOptions {})
-        let _ = provide { TunnelNodeLive(registry, terms) } { drain_acp(fx, pool) }
+        let _ = provide { TunnelNodeLive(registry, terms), DirectTunnelProcTransport(registry) } { drain_acp(fx, pool) }
         assert result_of(fx, "gone").contains("offline")
 
         add_thread(fx, "t", "/tmp", "local", "mock")
         assert queue_acp(fx, "here", agent.TurnOptions {})
-        let _ = provide { agent.NodeTunnel.None } { drain_acp(fx, pool) }
+        let _ = provide { agent.NodeTunnel.None, agent.RemoteProcTransport.None } { drain_acp(fx, pool) }
         assert result_of(fx, "here") == "done: claude got hi where=harness-env lang=xx_YY"
     }
 }
@@ -638,7 +638,7 @@ priv layer EchoTunnel: agent.NodeTunnel {
 }
 
 test "a harness kept local refuses a remote thread, and native tools of a remote thread run on its machine" {
-    provide { std.sys.Host, std.tasks.PoolTasks, EchoTunnel } {
+    provide { std.sys.Host, std.tasks.PoolTasks, EchoTunnel, agent.RemoteProcTransport.None } {
         let pool = std.sync.Shared.new_mutex<agent.AcpPoolState>(agent.AcpPoolState.new())
         defer { std.sync.Shared.release_mutex_with<agent.AcpPoolState>(move pool, { move p => p.close_all() }) }
         let fx = test_runtime("", acp_config("local"))?
@@ -655,7 +655,7 @@ test "a harness kept local refuses a remote thread, and native tools of a remote
 
 /// Runs everything that is queued with the real native tools.
 priv fn drain_native(fx: FalqRuntime) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
-    provide { http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.AcpSessions.None, agent.McpTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig {}), ScriptLlm, LocalTools } {
+    provide { http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.McpTools.None, WebTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig {}), ScriptLlm, LocalTools } {
         fx.turns.work_available { job => execute_turn(fx, job) }
     }
 }
@@ -766,7 +766,7 @@ priv fn remember(fx: FalqRuntime, id: str, content: str) -> bool needs { std.sys
 }
 
 test "recalled memory rides on the turn's own prompt, so the system prompt stays the same between turns" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.AcpSessions.None, agent.McpTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig {}), LocalTools } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.McpTools.None, WebTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig {}), LocalTools } {
         let seen = std.sync.Shared.new_mutex<Vec<SeenCall>>([])
         defer std.sync.Shared.release_mutex<Vec<SeenCall>>(move seen)
         let fx = test_runtime("")?
@@ -804,7 +804,7 @@ test "the model is offered the enabled plugins' tools, and only built-in tools t
     let body = "data: {\"choices\":[{\"delta\":{\"content\":\"from the wire\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
     let headers = http.ResponseHead.new(200u16).with_header("content-type", "text/event-stream")?.headers
     let route = http.StubRoute.ok(.Post, .Exact { path: "/v1/chat/completions" }, 200u16, headers, std.bytes.of_str(body))
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.AcpSessions.None, agent.McpTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig.empty().with_route(route)), ScriptLlm, LocalTools } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.McpTools.None, WebTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig.empty().with_route(route)), ScriptLlm, LocalTools } {
         let cfg = store.Config.default_config()
         cfg.agent.default_model = "main/kimi"
         cfg.providers.insert("main", store.ProviderConfig { base_url: "https://main.test/v1", api_key: "k" })

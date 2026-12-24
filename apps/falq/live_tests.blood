@@ -92,7 +92,7 @@ test "FalqExchange streams live turns over SSE, resumes from Last-Event-ID, rese
             http.SseHub.Memory(http.SseHubConfig {}),
             agent.LiveFanout.None,
             agent.NodeTunnel.None,
-            agent.AcpSessions.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None,
             agent.McpTools.None,
             agent.Embedder.None,
             TwoDeltaLlm,
@@ -165,7 +165,7 @@ test "/ws answers the RFC 6455 handshake, and refuses bad tokens, plain requests
             http.SseHub.None,
             agent.LiveFanout.None,
             agent.NodeTunnel.None,
-            agent.AcpSessions.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None,
             agent.McpTools.None,
             agent.Embedder.None,
             TwoDeltaLlm,
@@ -383,7 +383,7 @@ test "/ws serves JSON-RPC, live turns, abort and offset recovery over a loopback
             http.SseHub.None,
             FalqFanout(server, port),
             agent.NodeTunnel.None,
-            agent.AcpSessions.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None,
             agent.McpTools.None,
             agent.Embedder.None,
             EndlessLlm,
@@ -473,7 +473,7 @@ test "an abort gets through while turns hold every shared worker, and the reacto
         defer { server.release() }
         let tcp_port = srv.port()
         provide {
-            http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, OneIdleSession, agent.McpTools.None, agent.Embedder.None,
+            http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, OneIdleSession, agent.AcpTerminalBridge.None, agent.McpTools.None, WebTools.None, agent.Embedder.None,
             EndlessLlm, MockTurnTools, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }),
             FalqApiLive(f.db, resolve_vault_key_bytes(), "jwt", f.hub, f.terms, f.subagents, f.cell),
             FalqWorker,

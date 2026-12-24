@@ -136,7 +136,7 @@ priv fn routine_task(
 priv fn turn_worker_task(
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
     workers: u64,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.AcpSessions, agent.McpTools, agent.Embedder } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpSessions, agent.AcpTerminalBridge, agent.McpTools, WebTools, agent.Embedder } {
     let fx = FalqRuntime.from_cell(cell)
     defer FalqRuntime.close(move fx)
     std.tasks.parallel_for(workers) { _ =>
@@ -521,11 +521,7 @@ priv fn run_falq(
         let search_url = std.sys.Env.var("FALQ_WEB_SEARCH_URL") ?? ""
         let search_key = std.sys.Env.var("FALQ_WEB_SEARCH_API_KEY") ?? ""
         if !allow_private_ips() {
-            let endpoints = std.sync.Shared.new_mutex<Vec<agent.LlmEndpoint>>([])
-            defer { std.sync.Shared.release_mutex<Vec<agent.LlmEndpoint>>(move endpoints) }
-            sync_live_endpoints(cfg_shared, endpoints)
-            let known = std.sync.Shared.with_mutex<Vec<agent.LlmEndpoint>, Vec<agent.LlmEndpoint>>(endpoints) { mut eps => eps.clone() }
-            for url in blocked_endpoints(known.view_of()) {
+            for url in blocked_endpoints(llm_endpoints(fx.current_config(), LIVE_SESSION).view_of()) {
                 log_line(.Warn, "model endpoint ${url} is at a private address and will be refused; set FALQ_ALLOW_PRIVATE_IPS=1 to allow it", "falq.serve")
             }
         }
@@ -533,14 +529,15 @@ priv fn run_falq(
             http.Client.Reactor(provider_client()),
             FalqFanout(server, port),
             agent.ExtraToolSpecs.None,
-            agent.ConfigFallbackLlm(cfg_shared, "falq-server-session"),
+            agent.ConfigFallbackLlm(cfg_shared, LIVE_SESSION),
             LocalTools,
             TunnelNodeLive(registry, terms),
+            DirectTunnelProcTransport(registry),
             agent.AcpSessionPool(acp_pool),
             agent.VaultSecrets(secrets_db, settings.vault_key),
             FalqMcpInteraction(hub, cell),
             agent.McpToolsInteractive(mcp, env_snap),
-            FalqWebTools(cooldowns, search_url, search_key),
+            FalqWebToolsLive(cooldowns, search_url, search_key),
             ConfiguredEmbedder(embed_cfg),
             HubAcpTerminals(terms),
             FalqApiLive(shared, settings.vault_key, settings.jwt_secret, hub, terms, subagents, cell),

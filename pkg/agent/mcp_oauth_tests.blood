@@ -106,7 +106,11 @@ test "a server without protected resource metadata is its own authorization serv
         // Plain http is refused unless the fetch config allows it.
         let refused: Result<McpOAuthServerMeta, McpError> = try discover_mcp_oauth("http://localhost:9000/mcp")
         assert refused is .Err(e) && e.message.contains("https")
-        let meta = discover_mcp_oauth("http://localhost:9000/mcp", http.ClientFetchConfig { allow_http: true })?
+        // Allowing plain http does not open up this machine; that is its own choice.
+        let private: Result<McpOAuthServerMeta, McpError> = try discover_mcp_oauth("http://localhost:9000/mcp", http.ClientFetchConfig { allow_http: true })
+        assert private is .Err(p) && p.message.contains("private address")
+        assert http.ClientStubCtrl.request_count() == 0u64
+        let meta = discover_mcp_oauth("http://localhost:9000/mcp", http.ClientFetchConfig { allow_http: true, allow_private_ips: true })?
         assert meta.issuer == "http://localhost:9000" && meta.authorization_endpoint == "http://localhost:9000/authorize"
     }
     let broken = http.ClientStubConfig {}.with_default_reply(not_found())
@@ -289,4 +293,81 @@ test "a stdio tool call delivers progress and answers elicitation/create, accept
             assert out.starts_with("cap=yes tok=none answer=") && out.contains("\"action\":\"decline\"")
         }
     } }
+}
+
+test "no OAuth hop may lead to a private address, however it is spelled" {
+    let hosts = ["127.0.0.1", "0x7f.1", "2130706433", "[::1]", "[::ffff:10.0.0.1]", "169.254.169.254", "192.168.1.1", "localhost", "LOCALHOST.", "db.localhost"]
+    for host in hosts {
+        let cfg = http.ClientStubConfig {}
+            .with_route(http.StubRoute.text(.Get, .Url { url: "https://mcp.test/.well-known/oauth-protected-resource" }, 200u16, "{\"resource\":\"https://mcp.test/mcp\",\"authorization_servers\":[\"https://${host}/\"]}"))
+            .with_default_reply(not_found())
+        provide { http.Client.Stub(cfg) } {
+            let direct: Result<McpOAuthServerMeta, McpError> = try discover_mcp_oauth("https://${host}/mcp")
+            assert direct is .Err(e) && e.message.contains("private address")
+            let refresh: Result<McpOAuthToken, McpError> = try refresh_mcp_oauth_token("https://${host}/token", "falq", "r", 0i64)
+            assert refresh is .Err(r) && r.message.contains("private address")
+            assert http.ClientStubCtrl.request_count() == 0u64
+            // A public server cannot name a private issuer either.
+            let via: Result<McpOAuthServerMeta, McpError> = try discover_mcp_oauth("https://mcp.test/mcp")
+            assert via is .Err(v) && v.message.contains("private address")
+            assert http.ClientStubCtrl.request_count() == 1u64
+        }
+    }
+}
+
+test "an HTTP MCP server at a private address needs allow_private_ips in its entry" {
+    provide { std.sys.Host } {
+        let key = store.derive_master_key_32("mcp-private")
+        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() })
+        let specs = parse_mcp_config("{\"mcpServers\":{\"shut\":{\"url\":\"http://127.0.0.1:9/mcp\"},\"open\":{\"url\":\"http://127.0.0.1:9/mcp\",\"allow_private_ips\":true}}}")?
+        let state = std.sync.Shared.new_mutex<McpClientState>(McpClientState.new(specs))
+        defer std.sync.Shared.release_mutex_with<McpClientState>(move state, { move st => st.close_all() })
+        let reply = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"add\"}]}}"
+        let cfg = http.ClientStubConfig {}.with_route(http.StubRoute.text(.Post, .Url { url: "http://127.0.0.1:9/mcp" }, 200u16, reply))
+        provide { VaultSecrets(shared, key), http.Client.Stub(cfg), http.Call.FromClient } {
+            let shut: Result<u64, McpError> = try sync_mcp_server(state, shared, "shut")
+            assert shut is .Err(e) && e.message.contains("allow_private_ips")
+            assert http.ClientStubCtrl.request_count() == 0u64
+            assert sync_mcp_server(state, shared, "open")? == 1u64
+        }
+    }
+}
+
+/// How many live processes have `marker` on their command line.
+priv fn count_marked(marker: str) -> str needs { std.sys.Process } {
+    let out: Result<str, ToolError> = try run_bash("ps -eo args | grep -F '${marker}' | grep -vc grep || true", "", 5000u64)
+    (out.ok() ?? "?").trim()
+}
+
+test "reloading closes idle servers at once and leaves a server in use to its caller" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-mcp-reload")?
+        defer { td.close() ?? () }
+        let script = "${td.path()}/elicit.sh"
+        std.sys.Fs.write_atomic(script, std.bytes.of_str(MOCK_ELICIT_MCP).view_of())?
+        let key = store.derive_master_key_32("mcp-reload")
+        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() })
+        let state = elicit_state(script)
+        defer std.sync.Shared.release_mutex_with<McpClientState>(move state, { move st => st.close_all() })
+        let changed: Vec<(str, McpServerSpec)> = [("mock", .Stdio { command: "/bin/sh", args: [script.clone(), "v2"], env: [], cwd: "" })]
+        provide { VaultSecrets(shared, key), http.Client.Stub(http.ClientStubConfig {}), http.Call.FromClient, McpInteraction.Silent } {
+            assert sync_mcp_server(state, shared, "mock")? == 1u64
+            assert count_marked(script) == "1"
+            // The spec changes while a call holds the connection: the call still finishes on it.
+            let raw = with_mcp_link<str>(state, "mock", { mut link, spec, mut notifs =>
+                let (to_sync, _) = reload_mcp_servers(state, changed)
+                assert to_sync == ["mock"]
+                exchange_on(mut link, spec, "mock", "tools/list", "{}", 5000u64, mut notifs)?
+            })?
+            assert raw.contains("\"ask\"")
+            // The old process went with its caller, and the changed server did not inherit it.
+            assert count_marked(script) == "0"
+            assert sync_mcp_server(state, shared, "mock")? == 1u64
+            assert count_marked("${script} v2") == "1"
+            let (_, names) = reload_mcp_servers(state, [])
+            assert names.is_empty() && count_marked(script) == "0"
+        }
+    }
 }

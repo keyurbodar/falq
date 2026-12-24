@@ -1,4 +1,5 @@
 /// Newline-delimited JSON-RPC 2.0 over a persistent child process: the stdio transport ACP agents and MCP servers share.
+/// The process is a local child ([[StdioRpc.spawn]]) or one on another machine ([[StdioRpc.from_channel]]).
 ///
 /// Reads and writes are both incremental. Output waits in `tx` until the pipe takes it, so a child
 /// that stops reading its stdin delays its own replies instead of blocking the caller.
@@ -9,6 +10,8 @@ priv const RPC_MAX_LINE_BYTES: u64 = 16777216u64
 priv const RPC_LOG_TAIL_BYTES: u64 = 4096u64
 /// How long a read waits while output is still queued, so writes keep moving.
 priv const RPC_FLUSH_SLICE_MS: u64 = 5u64
+/// The most stdin one [[RemoteProcLink]] item carries, so a large message still fits tunnel frames.
+priv const RPC_REMOTE_CHUNK_BYTES: u64 = 32768u64
 
 /// Splits a byte stream into lines.
 pub struct LineBuf {
@@ -23,6 +26,14 @@ pub fn LineBuf.len(b: LineBuf) -> u64 { b.data.len() }
 /// Appends what `child` prints next, waiting at most `wait_ms`. Returns 0 at end of stream.
 pub fn LineBuf.read_from(mut b: LineBuf, mut child: std.sys.IoChild, wait_ms: u64) -> u64 fails { std.sys.IoError } {
     child.read_stdout_within(mut b.data, wait_ms * 1000000u64)?
+}
+
+priv fn LineBuf.push(mut b: LineBuf, bytes: [u8]) { b.data.push_bytes(bytes) }
+
+/// Whether a complete line waits. Bytes already searched are not searched again.
+priv fn LineBuf.has_line(mut b: LineBuf) -> bool {
+    b.scanned = std.bytes.find_byte(b.data.view_of(), b.scanned, b.data.len(), 10u8)
+    b.scanned < b.data.len()
 }
 
 /// Removes and returns the next complete line, without its newline.
@@ -71,9 +82,24 @@ pub enum StdioRpcEvent {
     Closed { reason: str }
 }
 
-/// Holds a live child; consume it with [[StdioRpc.close]].
-pub struct StdioRpc {
-    priv child: std.sys.IoChild
+/// Where the peer process runs. Both handles are `std.hot` boxes of a linear value: a
+/// `std.sys.IoChild` and a [[RemoteProcLink]].
+@derive(Copy)
+priv enum RpcTransport {
+    Local { child: u64 }
+    Channel { link: u64 }
+}
+
+/// What one read of the peer's output came to.
+priv enum RpcRead {
+    Data
+    Idle
+    Ended { why: str }
+}
+
+/// Holds a live process; consume it with [[StdioRpc.close]].
+pub linear struct StdioRpc {
+    priv transport: RpcTransport
     priv client: jsonrpc.Client
     priv rx: LineBuf
     priv tx: std.bytes.Bytes
@@ -94,8 +120,15 @@ pub fn StdioRpc.spawn(launch: StdioLaunch) -> StdioRpc needs { std.sys.Process }
         },
         std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true },
     )?
+    let handle = match std.hot.try_box_new_shared<std.sys.IoChild>(move child) {
+        .Ok(h) => h
+        .Err(back) => {
+            std.sys.IoChild.abort(move back)
+            fail std.sys.io_of(std.os.EAGAIN, launch.program)
+        }
+    }
     StdioRpc {
-        child: move child,
+        transport: .Local { child: handle },
         client: jsonrpc.Client.new(),
         rx: LineBuf.new(),
         tx: std.bytes.Bytes.new(),
@@ -104,10 +137,38 @@ pub fn StdioRpc.spawn(launch: StdioLaunch) -> StdioRpc needs { std.sys.Process }
     }
 }
 
-/// Kills the child with its process group and reaps it.
+/// Speaks to a process on another machine through `link`. `program` names it in errors. The rest of
+/// the interface behaves as it does for a local child.
+pub fn StdioRpc.from_channel(program: str, move link: RemoteProcLink) -> StdioRpc fails { NodeTunnelError } {
+    let handle = match std.hot.try_box_new_shared<RemoteProcLink>(move link) {
+        .Ok(h) => h
+        .Err(back) => {
+            RemoteProcLink.close(move back)
+            fail NodeTunnelError { message: "too many live remote processes" }
+        }
+    }
+    StdioRpc {
+        transport: .Channel { link: handle },
+        client: jsonrpc.Client.new(),
+        rx: LineBuf.new(),
+        tx: std.bytes.Bytes.new(),
+        log: std.bytes.Bytes.new(),
+        program: program.clone(),
+    }
+}
+
+/// Ends the process: a local child is killed with its process group and reaped, a remote one has
+/// its link cancelled and closed.
 pub fn StdioRpc.close(move r: StdioRpc) needs { std.sys.Process } {
-    let StdioRpc { child, .. } = move r
-    std.sys.IoChild.abort(move child)
+    let StdioRpc { transport, .. } = move r
+    match transport {
+        .Local { child } => if std.hot.try_box_take<std.sys.IoChild>(child) is .Some(c) {
+            std.sys.IoChild.abort(move c)
+        }
+        .Channel { link } => if std.hot.try_box_take<RemoteProcLink>(link) is .Some(l) {
+            RemoteProcLink.close(move l)
+        }
+    }
 }
 
 priv fn StdioRpc.end_line(mut r: StdioRpc) {
@@ -150,7 +211,7 @@ pub fn StdioRpc.forget(mut r: StdioRpc, id: jsonrpc.Id) {
 priv fn StdioRpc.flush(mut r: StdioRpc) {
     while !r.tx.is_empty() {
         let n = try {
-            r.child.write_some(r.tx.view_of())?
+            r.write_some()?
         } catch {
             std.sys.IoError { kind, .. } => {
                 if kind != .WouldBlock {
@@ -163,20 +224,86 @@ priv fn StdioRpc.flush(mut r: StdioRpc) {
     }
 }
 
+/// Hands the peer the front of `tx` and returns how much it took.
+priv fn StdioRpc.write_some(mut r: StdioRpc) -> u64 fails { std.sys.IoError } {
+    match r.transport {
+        .Local { child } => {
+            let wrote = std.hot.try_with_box_mut<std.sys.IoChild, Result<u64, std.sys.IoError>>(child, { mut c => try c.write_some(r.tx.view_of()) })
+            match wrote ?? .Err(std.sys.io_of(std.os.EPIPE, r.program)) {
+                .Ok(n) => n
+                .Err(e) => fail e
+            }
+        }
+        .Channel { link } => {
+            let n = std.num.min<u64>(r.tx.len(), RPC_REMOTE_CHUNK_BYTES)
+            let chunk = r.tx.view_range(0u64, n).to_vec()
+            let sent = std.hot.try_with_box<RemoteProcLink, Option<bool>>(link, { l =>
+                match l.tx_stdin.try_send(move chunk) {
+                    .Ok(_) => .Some(true)
+                    .Err(.Full { .. }) => .Some(false)
+                    .Err(.Closed { .. }) => .None
+                }
+            }) ?? .None
+            match sent {
+                .Some(true) => n
+                .Some(false) => fail std.sys.io_of(std.os.EAGAIN, r.program)
+                .None => fail std.sys.io_of(std.os.EPIPE, r.program)
+            }
+        }
+    }
+}
+
+/// Reads what the peer prints next into `rx`, waiting at most `wait_ms`.
+priv fn StdioRpc.read_some(mut r: StdioRpc, wait_ms: u64) -> RpcRead {
+    match r.transport {
+        .Local { child } => {
+            let got = std.hot.try_with_box_mut<std.sys.IoChild, Result<u64, std.sys.IoError>>(child, { mut c => try r.rx.read_from(mut c, wait_ms) })
+            match got ?? .Ok(0u64) {
+                .Ok(n) => if n == 0u64 { .Ended { why: "exited" } } else { .Data }
+                .Err(e) => if e.kind == .TimedOut || e.kind == .WouldBlock { .Idle } else { .Ended { why: "stopped responding" } }
+            }
+        }
+        .Channel { link } => r.read_remote(link, wait_ms)
+    }
+}
+
+/// Takes queued chunks until one completes a line, waiting only for the first.
+priv fn StdioRpc.read_remote(mut r: StdioRpc, link: u64, wait_ms: u64) -> RpcRead {
+    let wait_ns = wait_ms * 1000000u64
+    while !r.rx.has_line() && r.rx.len() <= RPC_MAX_LINE_BYTES {
+        let got = std.hot.try_with_box<RemoteProcLink, Result<RemoteProcChunk, std.sync.RecvTimeoutError>>(link, { l =>
+            l.rx_stdout.recv_timeout(wait_ns)
+        }) ?? .Err(.Closed)
+        match got {
+            .Ok(.Stdout { data }) => r.rx.push(data.view_of())
+            .Ok(.Stderr { data }) => push_tail(mut r.log, data.view_of())
+            .Ok(.Exit { code, reason }) => {
+                // The link carries nothing after `Exit`; a second read must not look alive.
+                if std.hot.try_box_take<RemoteProcLink>(link) is .Some(l) {
+                    RemoteProcLink.close(move l)
+                }
+                return .Ended { why: if reason.is_empty() { "exited with code ${code}" } else { "${reason} (code ${code})" } }
+            }
+            .Err(.Timeout) => return .Idle
+            .Err(.Closed) => return .Ended { why: "lost its connection to the remote machine" }
+        }
+        wait_ns = 0u64
+    }
+    .Data
+}
+
 /// What the child last logged: its stderr plus any non-JSON stdout.
 pub fn StdioRpc.log_tail(r: StdioRpc) -> str {
     strip_ansi(std.text.from_utf8_slice(r.log.view_of()) ?? "").trim()
 }
 
 priv fn StdioRpc.drain_log(mut r: StdioRpc) {
+    // Remote stderr arrives in order with stdout; [[StdioRpc.read_remote]] files it.
+    let .Local { child } = r.transport else { return }
     let chunk = std.bytes.Bytes.new()
     for _ in 0u64..16u64 {
         chunk.clear()
-        let n = try {
-            r.child.read_stderr_within(mut chunk, 0u64)?
-        } catch {
-            std.sys.IoError { .. } => 0u64
-        }
+        let n = std.hot.try_with_box_mut<std.sys.IoChild, u64>(child, { mut c => c.read_stderr_within(mut chunk, 0u64) ?? 0u64 }) ?? 0u64
         if n == 0u64 {
             return
         }
@@ -227,18 +354,10 @@ pub fn StdioRpc.poll(mut r: StdioRpc, wait_ms: u64) -> StdioRpcEvent {
     r.flush()
     r.drain_log()
     let slice = if r.tx.is_empty() { wait_ms } else { std.num.min<u64>(wait_ms, RPC_FLUSH_SLICE_MS) }
-    let n = try {
-        r.rx.read_from(mut r.child, slice)?
-    } catch {
-        std.sys.IoError { kind, .. } => {
-            if kind == .TimedOut || kind == .WouldBlock {
-                return .Idle
-            }
-            return r.closed("stopped responding")
-        }
-    }
-    if n == 0u64 {
-        return r.closed("exited")
+    match r.read_some(slice) {
+        .Idle => return .Idle
+        .Ended { why } => return r.closed(why)
+        .Data => {}
     }
     match r.next_buffered() {
         .Some(m) => .Message { message: m }

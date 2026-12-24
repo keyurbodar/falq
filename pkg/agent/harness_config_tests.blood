@@ -101,3 +101,91 @@ test "plan mode wins over full access and never skips permissions" {
     assert args == flags(["--permission-mode", "plan", "--resume", "s"])
     assert !args.contains("--dangerously-skip-permissions")
 }
+
+priv const SECRET_DUMP: str = "HOME=/home/u\0PATH=/bin\0FALQ_VAULT_KEY=v\0FALQ_JWT_SECRET=j\0FALQ_ACCESS_KEY=a\0ANTHROPIC_API_KEY=ambient\0MULTI=x\ny\0LANG=C\0"
+
+test "a harness environment keeps the allowlist and explicit entries, and never Falq's secrets" {
+    assert child_env_from_dump(SECRET_DUMP, [])? == ["HOME=/home/u", "PATH=/bin", "LANG=C"]
+    let own = child_env_from_dump(SECRET_DUMP, ["ANTHROPIC_API_KEY=mine", "PATH=/opt/bin"])?
+    assert own == ["HOME=/home/u", "PATH=/opt/bin", "LANG=C", "ANTHROPIC_API_KEY=mine"]
+}
+
+priv fn env_map_of(dump: str) -> std.sys.EnvMap {
+    std.sys.EnvMap.from(parse_env_entries(dump.lines().view_of()).view_of()) ?? std.sys.EnvMap.empty()
+}
+
+/// Whether every variable in the output of `env` is allowlisted, set by the shell itself, or in `own`.
+priv fn only_expected_env(dump: str, own: Vec<str>) -> bool {
+    let shell_own: Vec<str> = ["PWD", "OLDPWD", "SHLVL", "_"]
+    let allowed = parse_env_entries((provide { std.sys.Env.Fixed(env_map_of(dump)) } { sanitized_child_env() }).view_of())
+    for (k, _) in parse_env_entries(dump.lines().view_of()) {
+        let listed = false
+        for (a, _) in allowed {
+            listed = listed || a == k
+        }
+        if !listed && !shell_own.contains(k) && !own.contains(k) {
+            return false
+        }
+    }
+    !dump.is_empty()
+}
+
+test "the claude CLI and ACP agents start with only allowlisted and configured variables" {
+    provide { std.sys.Host, SilentEventSink, TurnAbort.None, NoopTurnControl } {
+        let td = std.r#test.TempDir.with_prefix("falq-harness-env")?
+        defer { td.close() ?? () }
+        let claude = "${td.path()}/claude"
+        std.sys.Fs.write_atomic(claude, b"#!/bin/sh\nenv > \"$(dirname \"$0\")/claude.env\"\nprintf '%s\\n' '{\"type\":\"result\",\"result\":\"ok\"}'\n")?
+        let _ = run_bash("chmod +x '${claude}'", "", 5000u64)?
+        let cfg = claude_cfg()
+        cfg.env.insert("ANTHROPIC_API_KEY", "configured")
+        cfg.env.insert("CLAUDE_MODE", "config")
+        let req = ClaudeRunRequest { prompt: "hi", program: claude, env: .Some(["CLAUDE_MODE=request"]) }
+        assert run_claude_cli(req, .Some(cfg))?.text == "ok"
+        let seen = std.sys.Fs.read_text("${td.path()}/claude.env")?
+        assert only_expected_env(seen, ["ANTHROPIC_API_KEY", "CLAUDE_MODE"])
+        assert seen.contains("ANTHROPIC_API_KEY=configured\n") && seen.contains("CLAUDE_MODE=request\n") && seen.contains("PATH=")
+
+        // The agent exits right after reporting, so the session itself cannot open.
+        let turn = AcpTurnRequest {
+            thread_id: "t",
+            harness: "h",
+            launch: StdioLaunch { program: "/bin/sh", args: ["-c", "env > '${td.path()}/acp.env'"], env: .Some(["GOOSE_MODE=strict"]) },
+            prompt: "hi",
+        }
+        let ran: Result<ExternalTurnResult, LlmError> = provide { AcpSessions.None } { try run_acp_turn(turn) }
+        assert ran.is_err()
+        let acp = std.sys.Fs.read_text("${td.path()}/acp.env")?
+        assert only_expected_env(acp, ["GOOSE_MODE"]) && acp.contains("GOOSE_MODE=strict\n") && acp.contains("PATH=")
+    }
+}
+
+test "harness binaries are found by walking PATH, and a name is never run as shell code" {
+    provide { std.sys.Host } { provide { std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("falq-probe")?
+        defer { td.close() ?? () }
+        let root = td.path()
+        std.sys.Fs.make_dir_all("${root}/a/tool")?
+        std.sys.Fs.make_dir_all("${root}/b")?
+        std.sys.Fs.write_atomic("${root}/a/plain", b"not executable")?
+        std.sys.Fs.write_atomic("${root}/b/real", b"#!/bin/sh\n")?
+        let _ = run_bash("chmod +x '${root}/b/real' && ln -s real '${root}/b/tool' && ln -s nowhere '${root}/b/dangling'", "", 5000u64)?
+        std.sys.Env.Test.set("PATH", ":relative:${root}/missing:${root}/a:${root}/b")
+
+        // A directory of that name earlier in PATH is passed over for the executable symlink.
+        assert find_harness_binary("tool") == .Some("${root}/b/tool")
+        assert find_harness_binary("${root}/b/real") == .Some("${root}/b/real")
+        for absent in ["plain", "dangling", "nope", "", "${root}/a/plain"] {
+            assert find_harness_binary(absent) is .None
+        }
+        let hit = probe_harness_on_path("x", "acp", "real")
+        assert hit == HarnessProbeResult { id: "x", driver: "acp", binary: "real", installed: true, path: "${root}/b/real" }
+
+        assert probe_harness_binary("sh", "acp", "sh").installed
+        for hostile in ["sh; touch '${root}/pwned'", "$$(touch '${root}/pwned')", "-p sh"] {
+            assert !probe_harness_binary("x", "acp", hostile).installed
+            assert !probe_harness_on_path("x", "acp", hostile).installed
+        }
+        assert !std.sys.Fs.exists("${root}/pwned")?
+    } }
+}

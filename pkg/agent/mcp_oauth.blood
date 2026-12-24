@@ -72,29 +72,11 @@ pub fn generate_pkce_s256() -> PkcePair needs { std.sys.Random } {
     PkcePair { verifier: verifier.clone(), challenge: pkce_s256_challenge(verifier), method: "S256" }
 }
 
-/// RFC 3986 percent-encoding of everything but the unreserved characters.
-priv fn oauth_escape(s: str) -> str {
-    let hex = "0123456789ABCDEF"
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0u64..s.len() {
-        let b = s.byte(i)
-        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' || b == '~'
-        if plain {
-            out.push_byte(b)
-        } else {
-            out.push_byte('%')
-            out.push_byte(hex.byte((b >> 4u8).to_u64()))
-            out.push_byte(hex.byte((b & 15u8).to_u64()))
-        }
-    }
-    out.to_str() ?? ""
-}
-
 priv fn push_query_pair(mut out: str, mut first: bool, key: str, value: str) {
     out.push(if first { "" } else { "&" })
     out.push(key)
     out.push("=")
-    out.push(oauth_escape(value))
+    std.url.encode_component(mut out, value)
     first = false
 }
 
@@ -179,28 +161,39 @@ pub fn parse_oauth_token_response(json_str: str, now_ms: i64) -> McpOAuthToken f
     }
 }
 
-/// `scheme://host[:port]` and the path after it (no trailing `/`).
-priv fn split_origin(url: str) -> (str, str) fails { McpError } {
-    let .Ok(scheme) = (try url.split_once("://")) else {
-        fail McpError { message: "not an absolute URL: ${url}" }
+/// Whether `u` names this machine or a non-global address. The parser has already brought an IPv4
+/// host in hex, octal or shorthand to dotted decimal. A public name that resolves to a private
+/// address is the transport's to refuse, through its own `allow_private_ips`.
+priv fn names_private_host(u: std.url.Url) -> bool {
+    let host = u.host.lower()
+    while host.ends_with(".") {
+        host = host[0..host.len() - 1u64].clone()
     }
-    let rest = scheme.after.clone()
-    let end = rest.len()
-    for marker in ["?", "#"] {
-        end = std.num.min(end, rest.find(marker) ?? end)
+    if host.starts_with("[") && host.ends_with("]") {
+        host = host[1..host.len() - 1u64].clone()
     }
-    let host_end = std.num.min(end, rest.find("/") ?? end)
-    let path = rest[host_end..end].clone()
-    while path.ends_with("/") {
-        path = path[0..path.len() - 1u64].clone()
+    host.is_empty() || host == "localhost" || host.ends_with(".localhost") || http.is_private(host)
+}
+
+/// Parses `url` and refuses what `fetch_cfg` does not allow. Metadata documents choose most of these
+/// URLs, so every hop is checked, not just the first.
+priv fn oauth_url(url: str, fetch_cfg: http.ClientFetchConfig) -> std.url.Url fails { McpError } {
+    let u = try {
+        std.url.parse(url)?
+    } catch {
+        std.Malformed { .. } => fail McpError { message: "not an absolute URL: ${url}" }
     }
-    ("${scheme.before}://${rest[0..host_end]}", path)
+    if u.scheme != "https" && !(fetch_cfg.allow_http && u.scheme == "http") {
+        fail McpError { message: "oauth endpoints must use https" }
+    }
+    if !fetch_cfg.allow_private_ips && names_private_host(u) {
+        fail McpError { message: "oauth endpoint is at a private address: ${u.host}" }
+    }
+    u
 }
 
 priv fn oauth_get_json(url: str, fetch_cfg: http.ClientFetchConfig) -> (u16, str) needs { http.Client } fails { McpError } {
-    if !fetch_cfg.allow_http && !url.starts_with("https://") {
-        fail McpError { message: "oauth endpoints must use https" }
-    }
+    let _ = oauth_url(url, fetch_cfg)?
     let resp = try {
         let req = http.ClientRequest.get(url).with_header("Accept", "application/json")?
         http.Client.execute(req.with_timeout(http.ClientTimeout { headers_ms: OAUTH_FETCH_MS, total_ms: OAUTH_FETCH_MS, idle_ms: OAUTH_FETCH_MS }).with_max_response_bytes(OAUTH_MAX_REPLY_BYTES))?
@@ -212,22 +205,26 @@ priv fn oauth_get_json(url: str, fetch_cfg: http.ClientFetchConfig) -> (u16, str
 }
 
 /// The RFC 8414 metadata URL of `issuer`: the well-known segment goes between host and path.
-priv fn auth_server_meta_url(issuer: str) -> str fails { McpError } {
-    let (origin, path) = split_origin(issuer)?
-    "${origin}/.well-known/oauth-authorization-server${path}"
+priv fn auth_server_meta_url(issuer: std.url.Url) -> str {
+    let path = issuer.path.clone()
+    while path.ends_with("/") {
+        path = path[0..path.len() - 1u64].clone()
+    }
+    "${issuer.origin()}/.well-known/oauth-authorization-server${path}"
 }
 
 /// Finds the authorization server of the MCP server at `resource_url`. A server without RFC 9728
-/// metadata is taken to be its own authorization server, as in MCP 2025-03-26.
+/// metadata is taken to be its own authorization server, as in MCP 2025-03-26. Private addresses are
+/// refused at every hop unless `fetch_cfg.allow_private_ips`.
 pub fn discover_mcp_oauth(resource_url: str, fetch_cfg: http.ClientFetchConfig = http.ClientFetchConfig {}) -> McpOAuthServerMeta needs { http.Client } fails { McpError } {
-    let (origin, _) = split_origin(resource_url)?
+    let origin = oauth_url(resource_url, fetch_cfg)?.origin()
     let (status, body) = oauth_get_json("${origin}/.well-known/oauth-protected-resource", fetch_cfg)?
     let issuer = if status == 200u16 {
         parse_protected_resource_meta(body)?.authorization_servers[0].clone()
     } else {
         origin.clone()
     }
-    let (meta_status, meta_body) = oauth_get_json(auth_server_meta_url(issuer)?, fetch_cfg)?
+    let (meta_status, meta_body) = oauth_get_json(auth_server_meta_url(oauth_url(issuer, fetch_cfg)?), fetch_cfg)?
     if meta_status != 200u16 {
         fail McpError { message: "authorization server metadata answered HTTP ${meta_status}" }
     }
@@ -246,9 +243,7 @@ pub fn refresh_mcp_oauth_token(
     now_ms: i64,
     fetch_cfg: http.ClientFetchConfig = http.ClientFetchConfig {},
 ) -> McpOAuthToken needs { http.Client } fails { McpError } {
-    if !fetch_cfg.allow_http && !token_endpoint.starts_with("https://") {
-        fail McpError { message: "oauth endpoints must use https" }
-    }
+    let _ = oauth_url(token_endpoint, fetch_cfg)?
     let form = ""
     let first = true
     push_query_pair(mut form, mut first, "grant_type", "refresh_token")

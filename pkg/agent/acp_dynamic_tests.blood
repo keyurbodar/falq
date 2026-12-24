@@ -250,3 +250,268 @@ test "the agent reads and writes files inside the session directory only, and wr
         assert dyn_reply(off, "fs-3").contains("-32601")
     }
 }
+
+/// The state events of a turn, as `(event name, payload)`, checked against the session they name.
+priv fn dyn_state_events(seen: std.sync.Shared<std.sync.Mutex<Vec<Event>>>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for ev in take_events(seen) {
+        if ev is .ToolOutputDelta { call_id, name, chunk, is_stderr } {
+            assert call_id == "acp:dyn-1" && !is_stderr
+            out.push((name.clone(), chunk.clone()))
+        }
+    }
+    out
+}
+
+test "plan, mode, command and settings updates stream live as structured events, in order" {
+    let seen = std.sync.Shared.new_mutex<Vec<Event>>([])
+    defer std.sync.Shared.release_mutex<Vec<Event>>(move seen)
+    provide { std.sys.Host, RecordingSink(seen), TurnAbort.None, NoopTurnControl, AcpSessions.None } {
+        let td = std.r#test.TempDir.with_prefix("falq-acp-dyn")?
+        defer { td.close() ?? () }
+        let _ = run_acp_turn(dyn_turn(td.path(), "updates"))?
+        let evs = dyn_state_events(seen)
+        assert evs.len() == 4u64
+        assert evs[0].0 == ACP_EVENT_PLAN && evs[0].1 == "{\"session_id\":\"dyn-1\",\"entries\":[{\"content\":\"write tests\",\"priority\":\"high\",\"status\":\"in_progress\"}]}"
+        assert evs[1].0 == ACP_EVENT_COMMANDS && evs[1].1.contains("\"commands\":[{\"name\":\"review\"")
+        assert evs[2].0 == ACP_EVENT_MODE && evs[2].1 == "{\"session_id\":\"dyn-1\",\"mode\":\"plan\"}"
+        assert evs[3].0 == ACP_EVENT_SESSION
+        let snap = std.json.decode<AcpSessionSnapshot>(evs[3].1)?
+        assert snap.mode == "plan" && snap.config_options_json.contains("\"current_value\":\"max\"")
+
+        // A turn without updates reports none.
+        let _ = run_acp_turn(dyn_turn(td.path(), "hello"))?
+        assert dyn_state_events(seen).is_empty()
+    }
+}
+
+/// Announces its commands before any turn, and names its models both ways ACP allows.
+priv const MOCK_EARLY_ACP: str = r##"
+say() { printf '%s\n' "$1"; }
+while IFS= read -r line; do
+  rest=${line#*\"id\":}; id=${rest%%[,\}]*}
+  case "$line" in
+    *'"method":"initialize"'*) say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}" ;;
+    *'"method":"session/new"'*)
+      say '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"dyn-1","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"old"}]}}}'
+      say '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"dyn-1","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"early"}]}}}'
+      say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"dyn-1\",\"models\":{\"currentModelId\":\"m1\",\"availableModels\":[{\"modelId\":\"m1\"},{\"modelId\":\"m2\"}]},\"configOptions\":[{\"id\":\"llm\",\"category\":\"model\",\"currentValue\":\"m2\",\"options\":[{\"value\":\"m2\"},{\"group\":\"g\",\"options\":[{\"value\":\"m3\"}]}]},{\"id\":\"effort\",\"category\":\"thought_level\",\"options\":[{\"value\":\"high\"}]}]}}" ;;
+    *'"method":"session/prompt"'*) say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\"}}" ;;
+  esac
+done
+"##
+
+test "updates heard before a turn are reported once when it starts, and offered models are listed once" {
+    let seen = std.sync.Shared.new_mutex<Vec<Event>>([])
+    defer std.sync.Shared.release_mutex<Vec<Event>>(move seen)
+    let pool = std.sync.Shared.new_mutex<AcpPoolState>(AcpPoolState.new())
+    provide { std.sys.Host } {
+        defer std.sync.Shared.release_mutex_with<AcpPoolState>(move pool, { move p => p.close_all() })
+        provide { RecordingSink(seen), TurnAbort.None, NoopTurnControl, AcpSessionPool(pool) } {
+            let req = dyn_turn("/", "hi")
+            req.launch.args = ["-c", MOCK_EARLY_ACP]
+            let _ = run_acp_turn(req)?
+            let evs = dyn_state_events(seen)
+            assert evs.len() == 1u64 && evs[0].0 == ACP_EVENT_COMMANDS && evs[0].1.contains("\"early\"")
+            let _ = run_acp_turn(req)?
+            assert dyn_state_events(seen).is_empty()
+
+            let models = std.sync.Shared.with_mutex<AcpPoolState, Vec<str>>(pool, { mut p => p.discovered_models("thr-dyn", "dyn") })
+            assert models == ["m1", "m2", "m3"]
+
+            AcpSessions.close_thread("thr-dyn")
+            let gone = std.sync.Shared.with_mutex<AcpPoolState, bool>(pool, { mut p => p.discovered_models("thr-dyn", "dyn").is_empty() && p.snapshot("thr-dyn", "dyn") is .None })
+            assert gone
+        }
+    }
+}
+
+/// Ferries one process between `peer` and a real child the way `falq-node` would, with every chunk
+/// passing through the tunnel's frame codec. `crash_after` cuts the tunnel after that many stdin frames.
+priv fn vps_ferry(peer: RemoteProcPeer, launch: StdioLaunch, crash_after: u64) needs { std.sys.Process } {
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(
+        std.sys.Command { program: launch.program.clone(), args: launch.args.clone(), cwd: launch.cwd.clone(), stdout: .Capture, stderr: .Capture, timeout_ns: 0u64 },
+        std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true },
+    )
+    let child = match move spawned {
+        .Ok(c) => c
+        .Err(_) => {
+            let _ = peer.tx_stdout.send(.Exit { code: 127i64, reason: "could not start ${launch.program}" })
+            return
+        }
+    }
+    let frames: u64 = 0u64
+    let buf = std.bytes.Bytes.new()
+    while !peer.is_cancelled() && (crash_after == 0u64 || frames < crash_after) {
+        match peer.rx_stdin.recv_timeout(2000000u64) {
+            .Ok(data) => {
+                frames += 1u64
+                let (_, msg) = realtime.decode_tunnel_msg(realtime.encode_tunnel_msg(1u64, .ProcStdin { data: data })) ?? (0u64, .Pong)
+                if msg is .ProcStdin { data: raw } {
+                    let _ = try child.write_all(raw.view_of())
+                }
+            }
+            .Err(e) => if e == .Closed { break }
+        }
+        let ended = (try child.try_wait()).ok() ?? .Some(.Unknown)
+        for is_stderr in [true, false] {
+            buf.clear()
+            let n = if is_stderr { child.read_stderr_within(mut buf, 0u64) ?? 0u64 } else { child.read_stdout_within(mut buf, 0u64) ?? 0u64 }
+            // Split mid-line on purpose: frame boundaries mean nothing to JSON-RPC.
+            let at: u64 = 0u64
+            while at < n {
+                let end = std.num.min<u64>(at + 100u64, n)
+                let (_, msg) = realtime.decode_tunnel_msg(realtime.encode_tunnel_msg(1u64, .ProcStdout { data: buf.view_of()[at..end].to_vec(), is_stderr: is_stderr })) ?? (0u64, .Pong)
+                if msg is .ProcStdout { data, is_stderr: err } {
+                    let _ = peer.tx_stdout.send(if err { .Stderr { data: data } } else { .Stdout { data: data } })
+                }
+                at = end
+            }
+        }
+        if ended is .Some(exit) {
+            let code = if exit is .Code { code } { code.to_i64() } else { -1i64 }
+            let _ = peer.tx_stdout.send(.Exit { code: code, reason: "exited" })
+            break
+        }
+    }
+    std.sys.IoChild.abort(move child)
+}
+
+@derive(Eq, Show)
+priv struct VpsJob {
+    pub peer: u64
+    pub launch: StdioLaunch
+}
+
+/// A machine that runs whatever it is sent. The other half is [[vps_node]].
+priv layer VpsTransport(jobs: std.sync.Channel<VpsJob>): RemoteProcTransport {
+    fn open(_machine_id: str, launch: StdioLaunch) -> RemoteProcLink fails { NodeTunnelError } {
+        let (link, peer) = remote_proc_pipe(256u64)
+        match std.hot.try_box_new_shared<RemoteProcPeer>(move peer) {
+            .Ok(h) => {
+                let _ = jobs.send(VpsJob { peer: h, launch: launch.clone() })
+            }
+            .Err(back) => RemoteProcPeer.close(move back)
+        }
+        move link
+    }
+}
+
+/// Runs the jobs one after another until `jobs` closes. Returns how many ended by cancellation.
+priv fn vps_node(jobs: std.sync.Channel<VpsJob>, crash_after: u64) -> u64 needs { std.sys.Process } {
+    let cancelled: u64 = 0u64
+    while (try jobs.recv()) is .Ok(job) {
+        if std.hot.try_box_take<RemoteProcPeer>(job.peer) is .Some(peer) {
+            vps_ferry(peer, job.launch, crash_after)
+            if peer.is_cancelled() {
+                cancelled += 1u64
+            }
+            RemoteProcPeer.close(move peer)
+        }
+    }
+    cancelled
+}
+
+test "a full ACP session runs over a remote process channel: handshake, warm model sync, and live state events" {
+    let seen = std.sync.Shared.new_mutex<Vec<Event>>([])
+    defer std.sync.Shared.release_mutex<Vec<Event>>(move seen)
+    let pool = std.sync.Shared.new_mutex<AcpPoolState>(AcpPoolState.new())
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        defer std.sync.Shared.release_mutex_with<AcpPoolState>(move pool, { move p => p.close_all() })
+        let td = std.r#test.TempDir.with_prefix("falq-acp-vps")?
+        defer { td.close() ?? () }
+        let jobs = std.sync.Channel.new<VpsJob>(4u64)
+        defer std.sync.Channel.release<VpsJob>(move jobs)
+        let first_req = dyn_turn(td.path(), "hello")
+        let second_req = dyn_turn(td.path(), "updates")
+        second_req.model = "Big"
+        let (first, second, evs, models, cancelled) = scope {
+            let node = fork { vps_node(jobs, 0u64) }
+            let (first, second, evs, models) = provide { RecordingSink(seen), TurnAbort.None, NoopTurnControl, AcpSessionPool(pool), VpsTransport(jobs) } {
+                let first: Result<ExternalTurnResult, LlmError> = try run_remote_acp_turn("vps-1", first_req)
+                let _ = take_events(seen)
+                let second: Result<ExternalTurnResult, LlmError> = try run_remote_acp_turn("vps-1", second_req)
+                let models = std.sync.Shared.with_mutex<AcpPoolState, Vec<str>>(pool, { mut p => p.discovered_models("thr-dyn", "dyn") })
+                // Closing the session has to reach the far side, or the node never finishes.
+                AcpSessions.close_thread("thr-dyn")
+                (first, second, dyn_state_events(seen), models)
+            }
+            jobs.close()
+            (first, second, evs, models, std.tasks.Task.join_ok(move node))
+        }
+        let .Ok(one) = first else {
+            dbg(first)
+            assert false
+            return
+        }
+        let .Ok(two) = second else {
+            dbg(second)
+            assert false
+            return
+        }
+        assert one.provider_session_id == "dyn-1" && one.text.ends_with("model=small mode=default thought=low")
+        assert dyn_pid(two.text) == dyn_pid(one.text)
+        assert two.text.ends_with("model=big mode=plan thought=max")
+        assert models == ["small", "big"]
+        assert evs.len() == 4u64
+        assert evs[0].0 == ACP_EVENT_PLAN && evs[2].0 == ACP_EVENT_MODE && evs[3].1.contains("\"model\":\"big\"")
+        assert cancelled == 1u64
+        // The remote agent is never offered this machine's files.
+        let log = std.sys.Fs.read_text("${td.path()}/agent.log")?
+        assert log.contains("\"readTextFile\":false,\"writeTextFile\":false")
+        assert dyn_count(log, "\"method\":\"initialize\"") == 1u64
+        assert dyn_count(log, "session/set_config_option") == 1u64
+    }
+}
+
+test "a remote agent that dies, loses its tunnel, or cannot start fails the turn with the reason" {
+    provide { std.sys.Host, std.tasks.PoolTasks, DynSink, TurnAbort.None, NoopTurnControl, AcpSessions.None } {
+        let dies = dyn_turn("/", "hi")
+        dies.launch.args = ["-c", "read -r line; echo 'agent blew up' >&2; exit 3"]
+        let absent = dyn_turn("/", "hi")
+        absent.launch = StdioLaunch { program: "/nonexistent/agent" }
+        for (req, crash_after, want) in [(dies.clone(), 0u64, "agent blew up"), (absent, 0u64, "could not start /nonexistent/agent"), (dyn_turn("/tmp", "hi"), 1u64, "lost its connection")] {
+            let jobs = std.sync.Channel.new<VpsJob>(1u64)
+            let failed = scope {
+                let node = fork { vps_node(jobs, crash_after) }
+                let failed: Result<ExternalTurnResult, LlmError> = provide { VpsTransport(jobs) } { try run_remote_acp_turn("vps-1", req) }
+                jobs.close()
+                let _ = std.tasks.Task.join_ok(move node)
+                failed
+            }
+            std.sync.Channel.release<VpsJob>(move jobs)
+            assert failed is .Err(e) && e.message.contains(want)
+        }
+        let nowhere: Result<ExternalTurnResult, LlmError> = provide { RemoteProcTransport.None } { try run_remote_acp_turn("vps-9", dies) }
+        assert nowhere is .Err(e2) && e2.message.contains("vps-9")
+    }
+}
+
+test "remote stdin waits for a slow tunnel instead of being dropped" {
+    provide { std.sys.Host } {
+        let (link, peer) = remote_proc_pipe(1u64)
+        defer RemoteProcPeer.close(move peer)
+        let rpc = StdioRpc.from_channel("far", move link)?
+        // Two chunks' worth against room for one: the rest stays queued here.
+        let sent = try rpc.notify("big", "{\"x\":\"${"a".repeat(40000u64)}\"}")
+        let got: Vec<u8> = []
+        for _ in 0u64..4u64 {
+            if peer.rx_stdin.recv_timeout(0u64) is .Ok(chunk) {
+                for b in chunk {
+                    got.push(b)
+                }
+            }
+            let _ = rpc.poll(0u64)
+        }
+        let quiet = rpc.poll(0u64)
+        let _ = peer.tx_stdout.send(.Exit { code: 0i64, reason: "" })
+        let over = rpc.poll(0u64)
+        let still_over = rpc.poll(0u64)
+        StdioRpc.close(move rpc)
+        assert sent.is_ok() && got.len() > 40000u64 && got[got.len() - 1u64] == '\n'
+        assert quiet == .Idle
+        assert over is .Closed { reason } && reason == "far exited with code 0"
+        assert still_over is .Closed { .. }
+        assert peer.is_cancelled()
+    }
+}

@@ -19,10 +19,51 @@ pub struct ExternalTurnResult {
     pub exit_code: i64
 }
 
+/// The executable `binary` names: itself when it holds a `/`, else the first match in `PATH`. Pure
+/// lookup: nothing is run, so no name can inject a command.
+pub fn find_harness_binary(binary: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if binary.is_empty() {
+        return .None
+    }
+    if binary.contains("/") {
+        return if is_executable_file(binary) { .Some(binary.clone()) } else { .None }
+    }
+    for dir in (std.sys.Env.var("PATH") ?? "").split(":") {
+        // An empty entry means the working directory, which a harness must not be picked from.
+        if dir.starts_with("/") {
+            let path = std.path.join(dir, binary)
+            if is_executable_file(path) {
+                return .Some(path)
+            }
+        }
+    }
+    .None
+}
+
+/// Whether `path` leads, through any symlinks, to a regular file with an execute bit.
+priv fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
+    let st: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    st is .Ok(s) && s.kind == .File && (s.mode & 73u16) != 0u16
+}
+
+/// [[probe_harness_binary]] by [[find_harness_binary]], for callers that hold `Env` and `Fs`.
+pub fn probe_harness_on_path(id: str, driver: str, binary: str) -> HarnessProbeResult needs { std.sys.Env, std.sys.Fs } {
+    let found = find_harness_binary(binary)
+    HarnessProbeResult {
+        id: id.clone(),
+        driver: driver.clone(),
+        binary: binary.clone(),
+        installed: found is .Some(_),
+        path: found ?? "",
+    }
+}
+
+/// Finds `binary` with only `Process` at hand. The name travels as an argument of a fixed script, so
+/// it is never read as shell code.
 pub fn probe_harness_binary(id: str, driver: str, binary: str) -> HarnessProbeResult needs { std.sys.Process } {
     let cmd = std.sys.Command {
         program: "/bin/sh",
-        args: ["-c", "command -v ${binary}"],
+        args: ["-c", "command -v -- \"$$1\"", "sh", binary.clone()],
         cwd: "",
         stdout: .Capture,
         stderr: .Capture,
@@ -69,7 +110,7 @@ pub struct ClaudeRunRequest {
     pub interaction_mode: str = "default"
     /// Whether the thread runs without permission prompts; ignored in plan mode.
     pub full_access: bool = false
-    /// `KEY=VALUE` entries layered over the inherited environment.
+    /// `KEY=VALUE` entries layered over the allowlisted environment and the harness's own `env`.
     pub env: Option<Vec<str>> = .None
 }
 
@@ -110,22 +151,42 @@ pub fn build_claude_cli_args(req: ClaudeRunRequest, config: Option<store.Harness
     args
 }
 
-/// The program and arguments that run `program` with `args`, with `env` layered over the
-/// inherited environment by `env(1)`, which execs in place so signals still reach the CLI.
-priv fn claude_command_line(program: str, move args: Vec<str>, env: Option<Vec<str>>) -> (str, Vec<str>) {
-    let .Some(entries) = env else { return (program.clone(), args) }
-    if entries.is_empty() {
-        return (program.clone(), args)
+/// How long reading this process's own environment may take.
+priv const ENV_DUMP_NS: u64 = 5000000000u64
+
+/// `[harnesses.<id>.env]` as `KEY=VALUE` entries.
+priv fn config_env_entries(env: Map<str, str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(env.len())
+    for k in env.keys_view() {
+        out.push("${k}=${env.lookup_str(k) ?? ""}")
     }
-    let wrapped: Vec<str> = []
-    for e in entries {
-        wrapped.push(e.clone())
+    out
+}
+
+/// [[sanitized_child_env]] of the NUL-separated environment `dump`, with `extra` overlaid.
+priv fn child_env_from_dump(dump: str, extra: [str]) -> Vec<str> fails { std.Malformed } {
+    let own = std.sys.EnvMap.from(parse_env_entries(dump.split("\0").view_of()).view_of())?
+    provide { std.sys.Env.Fixed(move own) } { sanitized_child_env(parse_env_entries(extra)) }
+}
+
+/// The environment a local harness process gets: the allowlisted part of this process's own, then
+/// `extra`. Falq's secrets are left out unless `extra` names them. Turn runners hold `Process` but
+/// not `Env`, so `env(1)`, which inherits this process's environment, reports it.
+priv fn harness_child_env(extra: [str]) -> Vec<str> needs { std.sys.Process } fails { LlmError } {
+    let ran: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(std.sys.Command {
+        program: "/usr/bin/env",
+        args: ["-0"],
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: ENV_DUMP_NS,
+    })
+    if ran is .Ok(out) && out.status is .Code { code } && code == 0u8 {
+        if (try child_env_from_dump(out.stdout, extra)) is .Ok(env) {
+            return env
+        }
     }
-    wrapped.push(program.clone())
-    for a in args {
-        wrapped.push(a.clone())
-    }
-    ("/usr/bin/env", wrapped)
+    fail LlmError { status: 0u64, message: "could not read the environment for the harness" }
 }
 
 /// How often a running turn checks for an abort.
@@ -215,16 +276,22 @@ priv fn interrupt_claude(mut child: std.sys.IoChild) needs { std.sys.Process } {
 
 /// Runs one Claude CLI turn, emitting text and thinking deltas as the CLI prints them. The prompt
 /// goes over stdin, so it has no argument-length limit and does not show in the process list.
-/// `config` supplies the mode flags (see [[build_claude_cli_args]]).
+/// `config` supplies the mode flags (see [[build_claude_cli_args]]) and the harness's own environment
+/// entries; the CLI sees nothing else of this process's environment but the allowlist.
 pub fn run_claude_cli(req: ClaudeRunRequest, config: Option<store.HarnessConfig> = .None) -> ExternalTurnResult needs { std.sys.Process, std.sys.Clock, EventSink, TurnAbort, TurnControl } fails { LlmError } {
-    let (program, args) = claude_command_line(req.program, move build_claude_cli_args(req, config), req.env)
+    let extra = if config is .Some(h) { config_env_entries(h.env) } else { [] }
+    for e in req.env ?? [] {
+        extra.push(e.clone())
+    }
+    let child_env = harness_child_env(extra.view_of())?
     let budget_ns = (if req.timeout_ms == 0u64 { 120000u64 } else { req.timeout_ms }) * 1000000u64
     let child = try {
         std.sys.spawn_io(
             std.sys.Command {
-                program: program,
-                args: args,
+                program: req.program.clone(),
+                args: build_claude_cli_args(req, config),
                 cwd: req.cwd.clone(),
+                env: .Some(child_env),
                 stdout: .Capture,
                 stderr: .Capture,
                 // A backstop: `stream_claude` enforces the budget and interrupts politely first.

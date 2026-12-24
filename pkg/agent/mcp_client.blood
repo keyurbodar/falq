@@ -26,6 +26,7 @@ priv struct McpServerWire {
     pub cwd: str = ""
     pub url: str = ""
     pub headers: Map<str, str> = Map.new()
+    pub allow_private_ips: bool = false
     pub disabled: bool = false
 }
 
@@ -36,7 +37,8 @@ priv struct McpConfigWire { pub mcpServers: Map<str, McpServerWire> = Map.new() 
 @derive(Eq, Show)
 pub enum McpServerSpec {
     Stdio { command: str, args: Vec<str>, env: Vec<(str, str)>, cwd: str }
-    Http { url: str, headers: Vec<(str, str)> }
+    /// `allow_private_ips` lets `url` name this machine or a private network, as a local server needs.
+    Http { url: str, headers: Vec<(str, str)>, allow_private_ips: bool = false }
 }
 
 /// Where `${vault:KEY}` placeholders are looked up.
@@ -90,7 +92,7 @@ pub fn parse_mcp_config(text: str) -> Vec<(str, McpServerSpec)> fails { McpError
         let spec: McpServerSpec = if w.url.is_empty() {
             .Stdio { command: w.command.clone(), args: w.args.clone(), env: map_pairs(w.env), cwd: w.cwd.clone() }
         } else {
-            .Http { url: w.url.clone(), headers: map_pairs(w.headers) }
+            .Http { url: w.url.clone(), headers: map_pairs(w.headers), allow_private_ips: w.allow_private_ips }
         }
         out.push((name.clone(), spec))
     }
@@ -151,7 +153,8 @@ priv struct McpServer {
     pub name: str
     pub spec: McpServerSpec
     pub link: McpLink = .Closed
-    pub busy: bool = false
+    /// Who has exclusive use of `link`; 0 when nobody does.
+    pub lease: u64 = 0u64
     pub tools: Vec<McpToolSpec> = []
 }
 
@@ -208,6 +211,8 @@ pub layer McpInteraction.Silent: McpInteraction {}
 pub struct McpClientState {
     priv servers: Vec<McpServer> = []
     priv pending_notifications: Vec<McpNotification> = []
+    /// Dead connections still to be closed, by the next caller that is outside the lock.
+    priv retired: Vec<McpLink> = []
 }
 
 pub fn McpClientState.new(move specs: Vec<(str, McpServerSpec)>) -> McpClientState {
@@ -227,8 +232,25 @@ pub fn McpClientState.names(st: McpClientState) -> Vec<str> {
 }
 
 /// Replaces server specs from a reloaded `mcp.json`, keeping unchanged live links open and closing
-/// removed or modified ones. Returns `(to_sync, all_active_names)`.
+/// removed or modified ones. Returns `(to_sync, all_active_names)`. Prefer [[reload_mcp_servers]] on
+/// a shared state: this closes connections while the caller still holds the lock.
 pub fn McpClientState.reload_specs(mut st: McpClientState, specs: Vec<(str, McpServerSpec)>) -> (Vec<str>, Vec<str>) needs { std.sys.Process } {
+    let (to_sync, all_names, evicted) = st.swap_specs(specs)
+    close_mcp_links(evicted)
+    (to_sync, all_names)
+}
+
+/// [[McpClientState.reload_specs]] on a shared state, closing connections after unlocking it so a slow
+/// server exit never stalls other callers.
+pub fn reload_mcp_servers(state: std.sync.Shared<std.sync.Mutex<McpClientState>>, specs: Vec<(str, McpServerSpec)>) -> (Vec<str>, Vec<str>) needs { std.sys.Process } {
+    let (to_sync, all_names, evicted) = std.sync.Shared.with_mutex<McpClientState, (Vec<str>, Vec<str>, Vec<McpLink>)>(state, { mut st => st.swap_specs(specs) })
+    close_mcp_links(evicted)
+    (to_sync, all_names)
+}
+
+/// Adopts `specs` and returns what [[McpClientState.reload_specs]] does, plus the connections to close.
+/// A connection in use is not among them: its user closes it on [[McpClientState.release]].
+priv fn McpClientState.swap_specs(mut st: McpClientState, specs: Vec<(str, McpServerSpec)>) -> (Vec<str>, Vec<str>, Vec<McpLink>) {
     let next_servers: Vec<McpServer> = Vec.with_capacity(specs.len())
     let to_sync: Vec<str> = []
     let all_names: Vec<str> = Vec.with_capacity(specs.len())
@@ -245,7 +267,7 @@ pub fn McpClientState.reload_specs(mut st: McpClientState, specs: Vec<(str, McpS
                     name: st.servers[i].name.clone(),
                     spec: st.servers[i].spec.clone(),
                     link: st.servers[i].link.clone(),
-                    busy: st.servers[i].busy,
+                    lease: st.servers[i].lease,
                     tools: st.servers[i].tools.clone(),
                 })
                 break true
@@ -258,13 +280,14 @@ pub fn McpClientState.reload_specs(mut st: McpClientState, specs: Vec<(str, McpS
             to_sync.push(name.clone())
         }
     }
+    let evicted = std.mem.take(mut st.retired)
     for i in 0u64..st.servers.len() {
-        if !kept_old[i] {
-            close_mcp_link(st.servers[i].link)
+        if !kept_old[i] && st.servers[i].lease == 0u64 {
+            evicted.push(st.servers[i].link.clone())
         }
     }
     st.servers = next_servers
-    (to_sync, all_names)
+    (to_sync, all_names, evicted)
 }
 
 /// Non-blockingly drains server-initiated notifications from all idle stdio servers plus any
@@ -272,7 +295,7 @@ pub fn McpClientState.reload_specs(mut st: McpClientState, specs: Vec<(str, McpS
 pub fn McpClientState.poll_notifications(mut st: McpClientState) -> Vec<McpNotification> {
     let out = std.mem.take(mut st.pending_notifications)
     for i in 0u64..st.servers.len() {
-        if st.servers[i].busy {
+        if st.servers[i].lease != 0u64 {
             continue
         }
         if st.servers[i].link is .Stdio { handle } {
@@ -304,6 +327,7 @@ pub fn McpClientState.poll_notifications(mut st: McpClientState) -> Vec<McpNotif
                 out.push(n.clone())
             }
             if closed {
+                st.retired.push(st.servers[i].link.clone())
                 st.servers[i].link = .Closed
             }
         }
@@ -351,7 +375,7 @@ pub fn McpClientState.to_acp_mcp_servers_json(st: McpClientState) -> str needs {
                     w.end_object()
                 }
             }
-            .Http { url, headers } => {
+            .Http { url, headers, allow_private_ips: _ } => {
                 let expanded: Result<(str, Vec<(str, str)>), McpError> = try {
                     let u = expand_mcp_value(url)?
                     let hs = expand_pairs(headers.view_of())?
@@ -381,8 +405,15 @@ pub fn McpClientState.to_acp_mcp_servers_json(st: McpClientState) -> str needs {
 }
 
 pub fn McpClientState.close_all(move st: McpClientState) needs { std.sys.Process } {
+    close_mcp_links(st.retired)
     for s in st.servers {
         close_mcp_link(s.link)
+    }
+}
+
+priv fn close_mcp_links(links: Vec<McpLink>) needs { std.sys.Process } {
+    for l in links {
+        close_mcp_link(l)
     }
 }
 
@@ -395,7 +426,7 @@ priv fn close_mcp_link(link: McpLink) needs { std.sys.Process } {
 }
 
 priv enum McpLease {
-    Granted { spec: McpServerSpec, link: McpLink }
+    Granted { lease: u64, spec: McpServerSpec, link: McpLink }
     Busy
     Unknown
 }
@@ -404,23 +435,27 @@ priv enum McpLease {
 priv fn McpClientState.lease(mut st: McpClientState, name: str) -> McpLease {
     for i in 0u64..st.servers.len() {
         if st.servers[i].name == name {
-            if st.servers[i].busy {
+            if st.servers[i].lease != 0u64 {
                 return .Busy
             }
-            st.servers[i].busy = true
-            return .Granted { spec: st.servers[i].spec.clone(), link: st.servers[i].link.clone() }
+            st.servers[i].lease = std.sync.next_unique_id()
+            return .Granted { lease: st.servers[i].lease, spec: st.servers[i].spec.clone(), link: st.servers[i].link.clone() }
         }
     }
     .Unknown
 }
 
-priv fn McpClientState.release(mut st: McpClientState, name: str, link: McpLink) {
+/// Ends `lease`, keeping `link` for the next caller. Returns a link the caller has to close instead:
+/// `link` itself when a reload dropped or changed the server meanwhile, else `.Closed`.
+priv fn McpClientState.release(mut st: McpClientState, lease: u64, link: McpLink) -> McpLink {
     for i in 0u64..st.servers.len() {
-        if st.servers[i].name == name {
-            st.servers[i].busy = false
+        if st.servers[i].lease == lease {
+            st.servers[i].lease = 0u64
             st.servers[i].link = link.clone()
+            return .Closed
         }
     }
+    link.clone()
 }
 
 @derive(std.Json)
@@ -795,8 +830,18 @@ priv fn oauth_bearer(server: str) -> Option<str> needs { SecretSource } {
 }
 
 /// Expands the server's URL and headers. Without a configured `Authorization` header, a stored OAuth
-/// token is sent as the bearer.
-priv fn http_target(server: str, spec_url: str, spec_headers: [(str, str)], session_id: str, version: str) -> McpHttpTarget needs { std.sys.Env, SecretSource } fails { McpError } {
+/// token is sent as the bearer. A URL on this machine or a private network is refused before any
+/// secret goes out, unless the server sets `allow_private_ips`.
+priv fn http_target(server: str, spec_url: str, spec_headers: [(str, str)], allow_private_ips: bool, session_id: str, version: str) -> McpHttpTarget needs { std.sys.Env, SecretSource } fails { McpError } {
+    let url = expand_mcp_value(spec_url)?
+    let parsed = try {
+        std.url.parse(url)?
+    } catch {
+        std.Malformed { .. } => fail McpError { message: "mcp server '${server}' has a malformed url" }
+    }
+    if !allow_private_ips && names_private_host(parsed) {
+        fail McpError { message: "mcp server '${server}' is at a private address; set \"allow_private_ips\": true in its entry to allow that" }
+    }
     let headers = expand_pairs(spec_headers)?
     let has_auth = false
     for (k, _) in headers {
@@ -808,7 +853,7 @@ priv fn http_target(server: str, spec_url: str, spec_headers: [(str, str)], sess
         }
     }
     McpHttpTarget {
-        url: expand_mcp_value(spec_url)?,
+        url: url,
         headers: headers,
         session_id: session_id.clone(),
         version: version.clone(),
@@ -847,8 +892,8 @@ priv fn open_mcp_link(spec: McpServerSpec, server: str) -> McpLink needs { std.s
                 }
             }
         }
-        .Http { url, headers } => {
-            let t = http_target(server, url, headers.view_of(), "", "")?
+        .Http { url, headers, allow_private_ips } => {
+            let t = http_target(server, url, headers.view_of(), allow_private_ips, "", "")?
             let (res, session) = http_exchange(t, "initialize", initialize_params(), MCP_CONNECT_MS)
             let raw = mcp_result(res)?
             t.session_id = session.clone()
@@ -896,8 +941,8 @@ priv fn exchange_on(
             stdio_exchange(mut rpc, server, method, params_json, timeout_ms, mut notifs)
         }) ?? .Err(.Broken { message: "mcp server is gone" })
         .Http { session_id, version } => match spec {
-            .Http { url, headers } => {
-                let (r, _) = http_exchange(http_target(server, url, headers.view_of(), session_id, version)?, method, params_json, timeout_ms)
+            .Http { url, headers, allow_private_ips } => {
+                let (r, _) = http_exchange(http_target(server, url, headers.view_of(), allow_private_ips, session_id, version)?, method, params_json, timeout_ms)
                 r
             }
             .Stdio { .. } => .Err(.Broken { message: "mcp server is not an http server" })
@@ -915,10 +960,14 @@ priv fn with_mcp_link<R>(
     state: std.sync.Shared<std.sync.Mutex<McpClientState>>,
     name: str,
     f: |mut McpLink, McpServerSpec, mut Vec<McpNotification>| -> R fails E,
-) -> R needs { std.sys.Clock } fails { McpError, E } {
+) -> R needs { std.sys.Clock, std.sys.Process } fails { McpError, E } {
     let deadline = std.sys.Clock.now() + MCP_CALL_MS * 1000000u64
     loop {
-        match std.sync.Shared.with_mutex<McpClientState, McpLease>(state, { mut st => st.lease(name) }) {
+        let (lease, retired) = std.sync.Shared.with_mutex<McpClientState, (McpLease, Vec<McpLink>)>(state, { mut st =>
+            (st.lease(name), std.mem.take(mut st.retired))
+        })
+        close_mcp_links(retired)
+        match lease {
             .Unknown => fail McpError { message: "no mcp server named '${name}'" }
             .Busy => {
                 if std.sys.Clock.now() >= deadline {
@@ -926,13 +975,16 @@ priv fn with_mcp_link<R>(
                 }
                 std.sys.Clock.sleep(std.time.millis(20i64))
             }
-            .Granted { spec, link } => {
+            .Granted { lease: held, spec, link } => {
                 let live = link.clone()
                 let notifs: Vec<McpNotification> = []
-                defer std.sync.Shared.with_mutex<McpClientState, ()>(state, { mut st =>
-                    st.push_notifications(notifs.view_of())
-                    st.release(name, live)
-                })
+                defer {
+                    let orphan = std.sync.Shared.with_mutex<McpClientState, McpLink>(state, { mut st =>
+                        st.push_notifications(notifs.view_of())
+                        st.release(held, live)
+                    })
+                    close_mcp_link(orphan)
+                }
                 return f(mut live, spec, mut notifs)?
             }
         }

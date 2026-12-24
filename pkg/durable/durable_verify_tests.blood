@@ -394,3 +394,13 @@ test "the TurnQueue model catches a stolen thread lock, a cancelled finished tur
         turn_mutant(.EnqueueIgnoresKnownId, "lock", "active_lock_mismatch"),
     ])
 }
+
+test "every TurnPhase survives as_str and parse, and unknown strings are refused" {
+    let phases: Vec<TurnPhase> = [.Queued, .Running, .WaitingConfirm, .Completed, .Failed, .Cancelled]
+    for p in phases {
+        assert TurnPhase.parse(p.as_str()) == .Some(p)
+    }
+    for s in ["", "Queued", "running ", "waiting", "canceled", "unknown"] {
+        assert TurnPhase.parse(s) == .None
+    }
+}

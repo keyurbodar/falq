@@ -128,7 +128,7 @@ pub fn Broker.publish_at(mut b: Broker, move inp: PublishInput, wall_ns: i64) ->
     let tick = b.ticks
     let next_off: u64 = 0u64
     let slot = b.channels.ensure_str(channel[..], ChannelStream { top_offset: b.evicted_top, history: [], touched: tick })
-    b.channels.with_value_mut(slot, |mut st: ChannelStream| {
+    b.channels.with_value_mut(slot, { mut st: ChannelStream =>
         // Trimming at twice the size keeps the drop amortised O(1) per publish.
         if st.history.len() >= keep * 2u64 {
             st.history.reverse()

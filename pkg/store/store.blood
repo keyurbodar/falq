@@ -470,6 +470,73 @@ pub fn Store.delete_plugin(mut s: Store, id: str) needs { std.sys.Fs } fails { b
     let _ = s.db.exec_params("DELETE FROM plugins WHERE id = ?", params.view_of())?
 }
 
+// ---- per-plugin key/value state ----
+
+pub const PLUGIN_KV_MAX_KEY_BYTES: u64 = 256u64
+pub const PLUGIN_KV_MAX_VALUE_BYTES: u64 = 65_536u64
+pub const PLUGIN_KV_MAX_KEYS_PER_PLUGIN: i64 = 256i64
+
+pub fn Store.plugin_kv_get(mut s: Store, plugin_id: str, key: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(plugin_id), sql_text(key)]
+    let rs = s.db.query_params("SELECT value FROM plugin_kv WHERE plugin_id = ? AND key = ?", params.view_of())?
+    if rs.rows.is_empty() { .None } else { .Some(val_text(rs.rows[0].vals[0])) }
+}
+
+/// Stores `value` under `key`; false, with nothing written, when an argument is out of bounds or a new key
+/// would exceed `PLUGIN_KV_MAX_KEYS_PER_PLUGIN`. The count and the write share one write lock, so concurrent
+/// writers cannot pass the cap together.
+pub fn Store.plugin_kv_set(mut s: Store, plugin_id: str, key: str, value: str, now_ms: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if plugin_id.is_empty() || key.is_empty() || key.len() > PLUGIN_KV_MAX_KEY_BYTES || value.len() > PLUGIN_KV_MAX_VALUE_BYTES {
+        return false
+    }
+    let others: Vec<bsqlite.OwnedVal> = [sql_text(plugin_id), sql_text(key)]
+    let row: Vec<bsqlite.OwnedVal> = [sql_text(plugin_id), sql_text(key), sql_text(value), .Int(now_ms)]
+    s.db.transaction_immediate { mut db =>
+        // Counting the plugin's other keys lets an existing key be updated at the cap.
+        let rs = db.query_params("SELECT COUNT(*) FROM plugin_kv WHERE plugin_id = ? AND key != ?", others.view_of())?
+        let fits = val_int(rs.rows[0].vals[0]) < PLUGIN_KV_MAX_KEYS_PER_PLUGIN
+        if fits {
+            let _ = db.exec_params(
+                "INSERT OR REPLACE INTO plugin_kv (plugin_id, key, value, updated_at) VALUES (?, ?, ?, ?)",
+                row.view_of(),
+            )?
+        }
+        fits
+    }?
+}
+
+/// Removes `key`; false when the plugin has no such key.
+pub fn Store.plugin_kv_delete(mut s: Store, plugin_id: str, key: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(plugin_id), sql_text(key)]
+    let n = s.db.exec_params("DELETE FROM plugin_kv WHERE plugin_id = ? AND key = ?", params.view_of())?
+    n > 0i64
+}
+
+/// Up to `limit` of the plugin's `(key, value)` pairs whose key starts with `prefix`, in key order.
+pub fn Store.plugin_kv_list(
+    mut s: Store,
+    plugin_id: str,
+    prefix: str = "",
+    limit: i64 = 100i64,
+) -> Vec<(str, str)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lim: i64 = if limit <= 0i64 { 100i64 } else { std.num.min(limit, PLUGIN_KV_MAX_KEYS_PER_PLUGIN) }
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(plugin_id), sql_text(prefix), .Int(lim)]
+    let rs = s.db.query_params(
+        "SELECT key, value FROM plugin_kv WHERE plugin_id = ? AND key >= ? ORDER BY key ASC LIMIT ?",
+        params.view_of(),
+    )?
+    let out: Vec<(str, str)> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows {
+        let key = val_text(r.vals[0])
+        // Keys sort bytewise, so every match comes before the first key without the prefix.
+        if !key.starts_with(prefix) {
+            break
+        }
+        out.push((key, val_text(r.vals[1])))
+    }
+    out
+}
+
 priv fn decode_thread_row(vals: [bsqlite.OwnedVal]) -> ThreadRow {
     ThreadRow {
         id: val_text(vals[0]),

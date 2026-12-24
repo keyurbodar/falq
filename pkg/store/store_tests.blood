@@ -989,3 +989,101 @@ test "git runs without the process's secrets and ignores programs named by a rep
         assert !env.contains("TMPDIR=")
     }
 }
+
+priv fn kv_keys(rows: Vec<(str, str)>) -> str {
+    let out = ""
+    for (k, _v) in rows {
+        out = if out.is_empty() { k.clone() } else { "${out} ${k}" }
+    }
+    out
+}
+
+test "plugin_kv isolates sibling plugins, overwrites, deletes and survives a reopen" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-plugin-kv")?
+        defer { td.close() ?? () }
+        let path = "${td.path()}/kv.db"
+        {
+            let db = Store.open(path)?
+            defer { db.close() }
+            assert db.plugin_kv_get("p1", "k")? == .None
+            assert db.plugin_kv_set("p1", "k", "one", 1i64)?
+            assert db.plugin_kv_set("p2", "k", "two", 2i64)?
+            assert db.plugin_kv_set("p1", "k", "uno", 3i64)?
+            assert db.plugin_kv_set("p1", "empty", "", 4i64)?
+        }
+        let db = Store.open(path)?
+        defer { db.close() }
+        assert db.plugin_kv_get("p1", "k")? == .Some("uno")
+        assert db.plugin_kv_get("p2", "k")? == .Some("two")
+        assert db.plugin_kv_get("p1", "empty")? == .Some("")
+        assert kv_keys(db.plugin_kv_list("p1")?) == "empty k" && kv_keys(db.plugin_kv_list("p2")?) == "k"
+        let stamp = db.db.query("SELECT updated_at FROM plugin_kv WHERE plugin_id = 'p1' AND key = 'k'")?
+        assert stamp.rows.len() == 1u64 && val_int(stamp.rows[0].vals[0]) == 3i64
+
+        assert db.plugin_kv_delete("p1", "k")?
+        assert !db.plugin_kv_delete("p1", "k")?
+        assert db.plugin_kv_get("p1", "k")? == .None
+        assert db.plugin_kv_get("p2", "k")? == .Some("two")
+    }
+}
+
+test "plugin_kv_list matches prefixes literally, in key order and within its limit" {
+    provide { std.sys.Host } {
+        let db = Store.open_memory()?
+        defer { db.close() }
+        for k in ["b", "a_1", "ab1", "a%1", "a", "é1", "A_1", "a_2", "%", "_"] {
+            assert db.plugin_kv_set("p1", k, "v:${k}", 1i64)?
+        }
+        assert db.plugin_kv_set("p2", "a_9", "other", 1i64)?
+        assert kv_keys(db.plugin_kv_list("p1")?) == "% A_1 _ a a%1 a_1 a_2 ab1 b é1"
+        for (prefix, want) in [
+            ("a", "a a%1 a_1 a_2 ab1"),
+            ("a_", "a_1 a_2"),
+            ("a%", "a%1"),
+            ("%", "%"),
+            ("_", "_"),
+            ("é", "é1"),
+            ("aa", ""),
+            ("zz", ""),
+        ] {
+            assert kv_keys(db.plugin_kv_list("p1", prefix)?) == want
+        }
+        assert db.plugin_kv_list("p1", "a_", 1i64)? == [("a_1", "v:a_1")]
+        assert db.plugin_kv_list("p1", "", 1_000i64)?.len() == 10u64
+        assert db.plugin_kv_list("p1", "", -1i64)?.len() == 10u64
+        assert db.plugin_kv_list("nope")?.is_empty()
+    }
+}
+
+test "plugin_kv_set refuses out-of-bounds writes and new keys past the cap, but still updates at the cap" {
+    provide { std.sys.Host } {
+        let db = Store.open_memory()?
+        defer { db.close() }
+        let max_key = "k".repeat(PLUGIN_KV_MAX_KEY_BYTES)
+        let max_value = "v".repeat(PLUGIN_KV_MAX_VALUE_BYTES)
+        assert !db.plugin_kv_set("", "k", "v", 1i64)?
+        assert !db.plugin_kv_set("p1", "", "v", 1i64)?
+        assert !db.plugin_kv_set("p1", "${max_key}k", "v", 1i64)?
+        assert !db.plugin_kv_set("p1", "k", "${max_value}v", 1i64)?
+        assert !has_rows(mut db.db, "SELECT 1 FROM plugin_kv LIMIT 1")?
+
+        assert db.plugin_kv_set("p1", max_key, max_value, 1i64)?
+        assert db.plugin_kv_get("p1", max_key)? == .Some(max_value.clone())
+        assert !db.plugin_kv_set("p1", max_key, "${max_value}v", 2i64)?
+        assert db.plugin_kv_get("p1", max_key)? == .Some(max_value.clone())
+
+        for i in 1i64..PLUGIN_KV_MAX_KEYS_PER_PLUGIN {
+            assert db.plugin_kv_set("p1", "n${i}", "v", 1i64)?
+        }
+        assert !db.plugin_kv_set("p1", "extra", "v", 2i64)?
+        assert db.plugin_kv_get("p1", "extra")? == .None
+        assert db.plugin_kv_set("p1", "n1", "updated", 2i64)?
+        assert db.plugin_kv_get("p1", "n1")? == .Some("updated")
+        assert db.plugin_kv_list("p1", "", 1_000i64)?.len().to_i64() == PLUGIN_KV_MAX_KEYS_PER_PLUGIN
+        assert db.plugin_kv_set("p2", "extra", "v", 2i64)?
+        assert db.plugin_kv_delete("p1", "n2")?
+        assert db.plugin_kv_set("p1", "extra", "v", 3i64)?
+        assert !db.plugin_kv_set("p1", "n2", "v", 3i64)?
+    }
+}

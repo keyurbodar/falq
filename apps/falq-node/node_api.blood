@@ -80,19 +80,118 @@ pub service NodeApi {
     fn tool_exec(body: ToolExecReq) -> ToolExecReply
 }
 
-priv fn path_allowed_by_root(root: str, path: str) -> bool {
-    if path.contains("..") {
-        return false
-    }
-    if root.is_empty() {
-        return true
-    }
-    let norm_root = std.path.normalize(root)
-    let norm_path = std.path.normalize(path)
-    norm_path == norm_root || norm_path.starts_with("${norm_root}/")
+/// Why a path was refused. `message` is safe to send to the caller.
+@derive(Eq, Show)
+pub struct ConfinementError {
+    pub message: str
 }
 
-pub layer NodeApiLive(node_root: str): NodeApi needs { std.sys.Fs, std.sys.Process } {
+/// Resolves `requested` to the real path a caller confined to `root` may use. Relative paths start
+/// at `root`, and an empty one is `root` itself. Symbolic links and `..` are followed first, also
+/// for a file that does not exist yet, so neither can lead outside. An empty `root` means the
+/// operator set no confinement, and `requested` comes back as it is.
+///
+/// Use the returned path, not `requested`: that is the one that was checked.
+pub fn resolve_confined_path(root: str, requested: str) -> str needs { std.sys.Fs } fails { ConfinementError } {
+    if root.is_empty() {
+        return requested.clone()
+    }
+    let flavor = std.path.host_flavor()
+    let (real_root, real_path) = try {
+        let base = std.sys.Fs.resolve(root)?
+        let target = if requested.is_empty() { base.clone() } else { std.sys.Fs.resolve(std.path.join_in(flavor, base, requested))? }
+        (base, target)
+    } catch {
+        std.sys.IoError { .. } => fail ConfinementError { message: "path cannot be resolved inside FALQ_NODE_ROOT" }
+    }
+    if real_path != real_root && !std.path.is_under_in(flavor, real_path, real_root) {
+        fail ConfinementError { message: "path outside FALQ_NODE_ROOT after resolving symlinks and '..'" }
+    }
+    real_path
+}
+
+/// Whether a tool argument names a place on disk.
+priv fn is_path_arg(key: str) -> bool {
+    match key {
+        "path" | "file_path" | "root" | "cwd" | "directory" | "dir" => true
+        _ => false
+    }
+}
+
+/// The argument naming where a tool works. Left out, the tool would use the daemon's own directory.
+priv fn working_dir_arg(tool: str) -> Option<str> {
+    match tool {
+        "bash" => .Some("cwd")
+        "glob" | "grep" | "fuzzy_find" => .Some("dir")
+        _ => .None
+    }
+}
+
+/// `glob` falls back to its defaults, and so to the daemon's directory, on arguments it cannot
+/// decode. Decoding them here first turns that into an error.
+@derive(std.Json)
+priv struct GlobArgsCheck {
+    pub dir: str = "."
+    pub pattern: str = ""
+    pub max_results: u64 = 200u64
+}
+
+/// Rewrites every path argument of a tool call to its confined real path. Repeated keys are each
+/// rewritten, so it does not matter which one the tool's decoder picks.
+priv fn confine_tool_args(root: str, tool: str, args_json: str) -> str needs { std.sys.Fs } fails { ConfinementError } {
+    if root.is_empty() {
+        return args_json.clone()
+    }
+    let parsed = try {
+        if tool == "glob" {
+            let _ = std.json.decode<GlobArgsCheck>(args_json)?
+        }
+        std.json.Value.parse(args_json)?
+    } catch {
+        std.json.Bad { .. } => fail ConfinementError { message: "invalid json args" }
+    }
+    let .Object { keys, values } = parsed else {
+        fail ConfinementError { message: "invalid json args" }
+    }
+    let out = std.json.ObjectBuilder { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+    let dir_arg = working_dir_arg(tool)
+    let has_dir = false
+    for i in 0u64..keys.len() {
+        let key = keys[i]
+        if !is_path_arg(key) {
+            out.push(key, values[i])
+            continue
+        }
+        let .Some(requested) = values[i].as_str() else {
+            fail ConfinementError { message: "${key} must be a string" }
+        }
+        out.push(key, .Str { value: resolve_confined_path(root, requested)? })
+        if dir_arg is .Some(d) && d == key {
+            has_dir = true
+        }
+    }
+    if !has_dir && dir_arg is .Some(d) {
+        out.push(d, .Str { value: resolve_confined_path(root, "")? })
+    }
+    std.json.ObjectBuilder.finish(move out).encode()
+}
+
+/// Runs commands that would inherit the daemon's environment with `env` instead, so a tool's shell
+/// never sees `FALQ_NODE_TOKEN` or `FALQ_JWT_SECRET`.
+priv layer SanitizedProcess(env: Vec<str>): std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let safe = cmd.clone()
+        if safe.env.is_none() {
+            safe.env = .Some(env.clone())
+        }
+        std.sys.Process.run_status(safe)?
+    }
+    ..
+}
+
+/// `child_env` is the whole environment tools run with, normally `sanitized_child_env()`: the
+/// daemon's own is never inherited.
+pub layer NodeApiLive(node_root: str, child_env: Vec<str>): NodeApi needs { std.sys.Fs, std.sys.Process } {
     fn health() -> NodeHealth {
         NodeHealth {
             status: "ok",
@@ -106,26 +205,22 @@ pub layer NodeApiLive(node_root: str): NodeApi needs { std.sys.Fs, std.sys.Proce
     }
 
     fn fs_read(body: ReadReq) -> ReadReply {
-        if !path_allowed_by_root(node_root, body.path) {
-            return ReadReply { ok: false, error: "path outside FALQ_NODE_ROOT or contains '..'" }
-        }
         try {
-            let txt = std.sys.Fs.read_text(body.path)?
+            let txt = std.sys.Fs.read_text(resolve_confined_path(node_root, body.path)?)?
             ReadReply { ok: true, content: txt }
         } catch {
+            ConfinementError { message } => ReadReply { ok: false, error: message }
             std.sys.IoError { .. } => ReadReply { ok: false, error: "io error reading file" }
             std.Malformed { .. } => ReadReply { ok: false, error: "file is not valid utf-8" }
         }
     }
 
     fn fs_write(body: WriteReq) -> WriteReply {
-        if !path_allowed_by_root(node_root, body.path) {
-            return WriteReply { ok: false, error: "path outside FALQ_NODE_ROOT or contains '..'" }
-        }
         try {
-            std.sys.write_text(body.path, body.content)?
+            std.sys.write_text(resolve_confined_path(node_root, body.path)?, body.content)?
             WriteReply { ok: true }
         } catch {
+            ConfinementError { message } => WriteReply { ok: false, error: message }
             std.sys.IoError { .. } => WriteReply { ok: false, error: "io error writing file" }
         }
     }
@@ -143,13 +238,15 @@ pub layer NodeApiLive(node_root: str): NodeApi needs { std.sys.Fs, std.sys.Proce
 
     fn tool_exec(body: ToolExecReq) -> ToolExecReply {
         try {
-            let out = agent.execute_agent_tool(agent.ToolCall {
+            let call = agent.ToolCall {
                 id: body.id.clone(),
                 name: body.name.clone(),
-                args_json: body.args_json.clone(),
-            })?
+                args_json: confine_tool_args(node_root, body.name, body.args_json)?,
+            }
+            let out = provide { SanitizedProcess(child_env) } { agent.execute_agent_tool(call)? }
             ToolExecReply { ok: true, output: out }
         } catch {
+            ConfinementError { message } => ToolExecReply { ok: false, error: message }
             agent.ToolError { tool: _, message } => ToolExecReply { ok: false, error: message }
         }
     }

@@ -1,7 +1,7 @@
 namespace falq_node
 
 test "falq-node serves health, diff, and remote tool execution (bash) over zero-socket Loopback" {
-    provide { std.sys.Host, NodeApiLive(""), NodeApi.App, http.Call.Loopback } {
+    provide { std.sys.Host, NodeApiLive("", []), NodeApi.App, http.Call.Loopback } {
         let h_resp = http.Call.execute(http.ClientRequest.get("http://local/node/v1/health"))?
         assert h_resp.status == 200u16
         let h = std.json.decode<NodeHealth>(std.text.from_utf8_slice(h_resp.body.view_of()) ?? "")?
@@ -37,8 +37,8 @@ test "NodeAuthMiddlewareApp rejects unauthenticated tool/exec (401) and accepts 
         let secret = "node-test-hs256-secret-32-bytes!"
         let now_sec = std.sys.Clock.wall().ns / 1000000000i64
         let valid_jwt = store.mint_falq_jwt(secret, "falq-primary", "node", now_sec, 300i64)?
-        provide { NodeApiLive(""), NodeApi.App } {
-            provide { NodeAuthMiddlewareApp(secret) } {
+        provide { NodeApiLive("", sanitized_child_env()), NodeApi.App } {
+            provide { NodeAuthMiddlewareApp(secret, true) } {
                 provide { http.Call.Loopback } {
                     let h = http.Call.execute(http.ClientRequest.get("http://local/node/v1/health"))?
                     assert h.status == 200u16
@@ -65,5 +65,130 @@ test "NodeAuthMiddlewareApp rejects unauthenticated tool/exec (401) and accepts 
                 }
             }
         }
+    }
+}
+
+/// Statuses of a `/node/v1/stats` call without a token, one with `token`, and a health check. A
+/// call that fails outright counts as 0.
+priv fn statuses(token: str) -> (u16, u16, u16) needs { http.Call } fails { http.InvalidHeader } {
+    let anonymous: Option<u16> = (try http.Call.execute(http.ClientRequest.get("http://local/node/v1/stats"))).ok().map({ move r => r.status })
+    let with_token: Option<u16> = (try http.Call.execute(http.ClientRequest.get("http://local/node/v1/stats").with_header("X-Falq-Token", token)?)).ok().map({ move r => r.status })
+    let health: Option<u16> = (try http.Call.execute(http.ClientRequest.get("http://local/node/v1/health"))).ok().map({ move r => r.status })
+    (anonymous ?? 0u16, with_token ?? 0u16, health ?? 0u16)
+}
+
+test "NodeAuthMiddlewareApp fails closed without a secret unless --insecure-no-auth is given" {
+    provide { std.sys.Host, NodeApiLive("", []), NodeApi.App } {
+        let now_sec = std.sys.Clock.wall().ns / 1000000000i64
+        let forged = store.mint_falq_jwt("some-other-secret-32-bytes-long!", "falq-primary", "node", now_sec, 300i64)?
+        provide { NodeAuthMiddlewareApp("", false) } {
+            provide { http.Call.Loopback } {
+                assert statuses(forged)? == (401u16, 401u16, 200u16)
+            }
+        }
+        provide { NodeAuthMiddlewareApp("", true) } {
+            provide { http.Call.Loopback } {
+                assert statuses(forged)? == (200u16, 200u16, 200u16)
+            }
+        }
+    }
+}
+
+priv fn run_tool(name: str, args_json: str) -> ToolExecReply needs { NodeApi } {
+    NodeApi.tool_exec(ToolExecReq { id: "t", name: name.clone(), args_json: args_json.clone() })
+}
+
+test "file endpoints and tools refuse symlink, prefix and '..' escapes from the node root" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("falq-node-root")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("root")?
+        let sibling = tmp.join("root2")?
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all(sibling)?
+        std.sys.write_text("${root}/in.txt", "inside")?
+        std.sys.write_text("${sibling}/secret.txt", "TOPSECRET")?
+        std.sys.Fs.symlink("${sibling}/secret.txt", "${root}/link")?
+        std.sys.Fs.symlink("${sibling}/planted.txt", "${root}/dangling")?
+        std.sys.Fs.symlink(sibling, "${root}/dirlink")?
+        provide { NodeApiLive(root, sanitized_child_env()) } {
+            let escapes = [
+                "${root}/link",
+                "link",
+                "${root}/dangling",
+                "${root}/dirlink/secret.txt",
+                "${root}/dirlink/new.txt",
+                "${sibling}/secret.txt",
+                "${root}/../root2/secret.txt",
+                "../root2/secret.txt",
+                "/etc/passwd",
+            ]
+            for p in escapes {
+                let read = NodeApi.fs_read(ReadReq { path: p.clone() })
+                assert !read.ok && read.content.is_empty() && read.error.contains("outside")
+                let write = NodeApi.fs_write(WriteReq { path: p.clone(), content: "pwned" })
+                assert !write.ok && write.error.contains("outside")
+                assert run_tool("read_file", "{\"path\":\"${p}\"}").error.contains("outside")
+                assert run_tool("write_file", "{\"path\":\"${p}\",\"content\":\"pwned\"}").error.contains("outside")
+                assert run_tool("edit_file", "{\"path\":\"${p}\",\"old_str\":\"TOP\",\"new_str\":\"x\"}").error.contains("outside")
+            }
+            for d in ["dirlink", "..", "/etc", sibling.clone()] {
+                assert run_tool("bash", "{\"command\":\"pwd\",\"cwd\":\"${d}\"}").error.contains("outside")
+                assert run_tool("glob", "{\"dir\":\"${d}\"}").error.contains("outside")
+                assert run_tool("grep", "{\"dir\":\"${d}\",\"pattern\":\"TOP\"}").error.contains("outside")
+                assert run_tool("fuzzy_find", "{\"dir\":\"${d}\",\"query\":\"s\"}").error.contains("outside")
+            }
+            // Neither a repeated key, a mistyped argument nor an unreadable one gets around the check.
+            assert run_tool("read_file", "{\"path\":\"in.txt\",\"path\":\"/etc/passwd\"}").error.contains("outside")
+            assert run_tool("read_file", "{\"path\":\"/etc/passwd\",\"path\":\"in.txt\"}").error.contains("outside")
+            assert !run_tool("glob", "{\"dir\":7}").ok
+            assert !run_tool("glob", "{\"max_results\":\"x\"}").ok
+            assert !run_tool("glob", "nope").ok
+            assert std.sys.Fs.read_text("${sibling}/secret.txt")? == "TOPSECRET"
+            assert !std.sys.Fs.exists("${sibling}/planted.txt")? && !std.sys.Fs.exists("${sibling}/new.txt")?
+
+            // Inside the root, relative paths and new files work, and tools start in the root.
+            let real_root = std.sys.Fs.resolve(root)?
+            assert NodeApi.fs_read(ReadReq { path: "in.txt" }).content == "inside"
+            assert NodeApi.fs_write(WriteReq { path: "${root}/fresh.txt", content: "new" }).ok
+            assert run_tool("read_file", "{\"path\":\"fresh.txt\"}").output == "new"
+            assert run_tool("bash", "{\"command\":\"pwd\"}").output.trim() == real_root
+            assert run_tool("glob", "{}").output == "${real_root}/fresh.txt\n${real_root}/in.txt"
+            let hits = run_tool("grep", "{\"pattern\":\"inside|TOPSECRET\",\"max_matches\":5}")
+            assert hits.output == "${real_root}/in.txt:1:inside"
+        }
+    }
+}
+
+test "tool_exec bash does not see the daemon's secrets" {
+    provide { std.sys.Host } {
+        provide { NodeApiLive("", sanitized_child_env()) } {
+            let out = run_tool("bash", "{\"command\":\"env\"}").output
+            assert out.contains("PATH=") && out.contains("HOME=") && foreign_env_names(out).is_empty()
+        }
+    }
+}
+
+test "parse_node_args separates options from positional arguments and refuses unknown ones" {
+    let ok = parse_node_args(["--token-file", "/run/tok", "--connect", "https://p", "m1", "--insecure-no-auth"])
+    assert ok == .Ok(NodeArgs { rest: ["--connect", "https://p", "m1"], token_file: "/run/tok", insecure_no_auth: true })
+    assert parse_node_args(["4244", "--join", "https://p", "m1", "legacy"]) == .Ok(NodeArgs { rest: ["4244", "--join", "https://p", "m1", "legacy"] })
+    assert parse_node_args(["--token"]).is_err()
+    assert parse_node_args(["--token-file", "--connect"]).is_err()
+    assert parse_node_args(["--insecure-noauth"]) == .Err("unknown option --insecure-noauth")
+}
+
+test "resolve_node_token prefers --token-file, then FALQ_NODE_TOKEN, then argv" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null } {
+        std.sys.write_text("/tok", "  from-file\n")?
+        std.sys.write_text("/empty", "\n")?
+        assert resolve_node_token(NodeArgs {}, "") == .Ok("")
+        assert resolve_node_token(NodeArgs {}, "positional") == .Ok("positional")
+        assert resolve_node_token(NodeArgs { token: "flag" }, "positional") == .Ok("flag")
+        std.sys.Env.Test.set("FALQ_NODE_TOKEN", "from-env")
+        assert resolve_node_token(NodeArgs { token: "flag" }, "") == .Ok("from-env")
+        assert resolve_node_token(NodeArgs { token: "flag", token_file: "/tok" }, "") == .Ok("from-file")
+        assert resolve_node_token(NodeArgs { token_file: "/empty" }, "") == .Err("token file /empty is empty")
+        assert resolve_node_token(NodeArgs { token_file: "/missing" }, "") == .Err("cannot read token file /missing")
     }
 }

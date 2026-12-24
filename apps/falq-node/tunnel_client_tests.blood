@@ -8,6 +8,13 @@ test "tunnel_url maps http schemes and refuses cleartext beyond loopback" {
     assert tunnel_url("http://127.0.0.1.evil.example", false).is_err()
     assert tunnel_url("http://10.0.0.5:4243", true) == .Ok("ws://10.0.0.5:4243/api/v1/tunnel/ws")
     assert tunnel_url("ftp://x", true).is_err()
+    assert tunnel_url("not a url", true).is_err()
+    assert tunnel_url("https://falq.example:8443/base/", false) == .Ok("wss://falq.example:8443/base/api/v1/tunnel/ws")
+    assert tunnel_url("ws://[::1]:4243", false) == .Ok("ws://[::1]:4243/api/v1/tunnel/ws")
+    // Text before `@` is credentials, so this host is evil.example and not loopback.
+    assert tunnel_url("http://127.0.0.1:80@evil.example", false).is_err()
+    assert tunnel_url("https://user:pw@falq.example", false).is_err()
+    assert tunnel_url("https://falq.example/?x=1", false).is_err()
 }
 
 test "reconnect backoff doubles from 500 ms to a 30 s ceiling with equal jitter" {
@@ -22,7 +29,7 @@ test "reconnect backoff doubles from 500 ms to a 30 s ceiling with equal jitter"
 }
 
 test "dispatch_rpc serves node methods, confines paths, and reports bad calls" {
-    provide { std.sys.Host, NodeApiLive("/srv/falq-root") } {
+    provide { std.sys.Host, NodeApiLive("/srv/falq-root", []) } {
         let stats = dispatch_rpc(realtime.TunnelRpcRequest { method: "sys.stats" })
         assert stats.ok && std.json.decode<store.SysStats>(stats.result_json)?.mem_total_kb > 0u64
         let diff = dispatch_rpc(realtime.TunnelRpcRequest { method: "scm.diff", params_json: "{\"a\":\"x\\n\",\"b\":\"y\\n\"}" })
@@ -149,7 +156,7 @@ priv fn PrimaryLog.record(mut l: PrimaryLog, stream_id: u64, msg: realtime.Tunne
     (!had && l.pty.contains("pty-42"), l.pty_closed && l.reply_order.len() == 3u64)
 }
 
-priv fn run_node(port: u16, stop: std.sync.Shared<std.sync.Atomic<bool>>, server: http.ServerHandle) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, pty.PtySys, std.os.Libc } {
+priv fn run_node(port: u16, stop: std.sync.Shared<std.sync.Atomic<bool>>, server: http.ServerHandle) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, pty.PtySys, std.os.Libc } {
     defer server.shutdown()
     let cfg = ConnectConfig { url: "ws://127.0.0.1:${port}/api/v1/tunnel/ws", machine_id: "vps-1", token: "tok-1" }
     let ran: Result<(), schedule.Error> = try run_connect(cfg, stop)
@@ -166,7 +173,7 @@ test "run_connect multiplexes RPCs with a live PTY on one socket and redials aft
         defer http.ServerHandle.release(move handle)
         let port = server.port()
         let node_ok = scope {
-            let node = fork { run_node(port, stop, handle) }
+            let node = fork { provide { std.sys.Env.Empty } { run_node(port, stop, handle) } }
             let served = provide { ScriptedPrimary(log, stop), GiveUpAfter(std.sys.Clock.now() / 1000000u64 + 15000u64, stop), http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
                 try {
                     server.run()?

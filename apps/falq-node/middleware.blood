@@ -1,14 +1,18 @@
 /// HS256 JWT enforcement middleware for `falq-node` protecting `/node/v1/tool/exec` and `/node/v1/fs/*`.
 namespace falq_node
 
-pub layer NodeAuthMiddlewareApp(jwt_secret: str): http.App needs { http.App, std.sys.Clock } {
+/// Every route but `/node/v1/health` needs a valid token. Without a `jwt_secret` no token can be
+/// valid, so all of them answer 401, unless the operator passed `--insecure-no-auth`. A configured
+/// secret is enforced either way.
+pub layer NodeAuthMiddlewareApp(jwt_secret: str, insecure_no_auth: bool): http.App needs { http.App, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
         let path = std.text.from_utf8_slice(req.path()) ?? ""
-        if !jwt_secret.is_empty() && path != "/node/v1/health" {
+        let open = jwt_secret.is_empty() && insecure_no_auth
+        if !open && path != "/node/v1/health" {
             let tok = ""
             if req.header("X-Falq-Token") is .Some(xt) {
                 tok = xt
@@ -21,7 +25,7 @@ pub layer NodeAuthMiddlewareApp(jwt_secret: str): http.App needs { http.App, std
                 }
             }
             let now_sec = std.sys.Clock.wall().ns / 1000000000i64
-            let ok = if !tok.is_empty() {
+            let ok = if !tok.is_empty() && !jwt_secret.is_empty() {
                 let vres: Result<store.FalqTokenClaims, jwt.Error> = try store.verify_falq_jwt(tok, jwt_secret, now_sec)
                 vres.is_ok()
             } else {

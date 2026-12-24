@@ -1,0 +1,283 @@
+namespace falq_web_wasm
+
+pub const FALQ_WASM_ABI_VERSION: u32 = 1u32
+pub const FALQ_ERR_OVERFLOW: i64 = -1i64
+pub const FALQ_ERR_PARSE: i64 = -2i64
+pub const FALQ_ERR_HANDLE: i64 = -3i64
+
+priv struct VtHandle {
+    priv term: vt.Terminal
+}
+
+priv fn write_bytes(src: [u8], mut out: [u8]) -> i64 {
+    if src.len > std.i64.MAX.to_u64() { return FALQ_ERR_OVERFLOW }
+    let _ = std.slice.copy_bytes(mut out, src)
+    src.len.to_i64()
+}
+
+priv fn push_str(mut buf: std.bytes.Bytes, s: str) {
+    let b = std.bytes.of_str(s)
+    buf.push_bytes(b.view_of())
+}
+
+priv fn push_u64(mut buf: std.bytes.Bytes, v: u64) {
+    if v == 0u64 {
+        buf.push_byte(48u8)
+        return
+    }
+    let digits: Vec<u8> = []
+    let n = v
+    while n > 0u64 {
+        digits.push((48u64 + (n % 10u64)).to_u8())
+        n = n / 10u64
+    }
+    let i = digits.len()
+    while i > 0u64 {
+        i -= 1u64
+        buf.push_byte(digits[i])
+    }
+}
+
+priv fn push_json_str(mut buf: std.bytes.Bytes, s: str) {
+    buf.push_byte(34u8)
+    let bytes = std.bytes.of_str(s)
+    let v = bytes.view_of()
+    let i = 0u64
+    while i < v.len {
+        let c = v[i]
+        if c == 34u8 {
+            push_str(mut buf, "\\\"")
+        } else if c == 92u8 {
+            push_str(mut buf, "\\\\")
+        } else if c == 10u8 {
+            push_str(mut buf, "\\n")
+        } else if c == 13u8 {
+            push_str(mut buf, "\\r")
+        } else if c == 9u8 {
+            push_str(mut buf, "\\t")
+        } else if c < 32u8 {
+            buf.push_byte(32u8)
+        } else {
+            buf.push_byte(c)
+        }
+        i += 1u64
+    }
+    buf.push_byte(34u8)
+}
+
+priv fn push_vt_color(mut buf: std.bytes.Bytes, c: vt.Color) {
+    match c {
+        .Default => push_str(mut buf, "null"),
+        .Indexed(idx) => {
+            push_str(mut buf, "[1,")
+            push_u64(mut buf, idx.to_u64())
+            buf.push_byte(93u8)
+        }
+        .Rgb { r, g, b } => {
+            push_str(mut buf, "[2,")
+            push_u64(mut buf, r.to_u64())
+            buf.push_byte(44u8)
+            push_u64(mut buf, g.to_u64())
+            buf.push_byte(44u8)
+            push_u64(mut buf, b.to_u64())
+            buf.push_byte(93u8)
+        }
+    }
+}
+
+@export("falq_wasm_abi_version")
+pub fn falq_wasm_abi_version() -> u32 {
+    FALQ_WASM_ABI_VERSION
+}
+
+@export("falq_diff_unified")
+pub fn falq_diff_unified(
+    file_a: [u8],
+    file_b: [u8],
+    old: [u8],
+    new: [u8],
+    hdr_a: [u8],
+    hdr_b: [u8],
+    context: u32,
+    flags: u32,
+    mut out: [u8],
+) -> i64 {
+    diff.abi_unified(file_a, file_b, old, new, hdr_a, hdr_b, context, flags, mut out)
+}
+
+@export("falq_mermaid_render_svg")
+pub fn falq_mermaid_render_svg(src: [u8], dark: u32, mut out: [u8]) -> i64 {
+    let raw: Vec<u8> = []
+    let i = 0u64
+    while i < src.len {
+        raw.push(src[i])
+        i += 1u64
+    }
+    let text = try { std.text.from_utf8(raw)? } catch { std.Malformed { .. } => return FALQ_ERR_PARSE }
+    let style = if dark != 0u32 { mermaid.Style.dark() } else { mermaid.Style.light() }
+    let svg = try { mermaid.render_svg_bare(text, style)? } catch { _e => return FALQ_ERR_PARSE }
+    let bytes = std.bytes.of_str(svg)
+    write_bytes(bytes.view_of(), mut out)
+}
+
+@export("falq_fuzzy_score")
+pub fn falq_fuzzy_score(needle: [u8], hay: [u8]) -> i64 {
+    let m = fuzzy.Matcher.new(.Smart)
+    match m.score_only(needle, hay) {
+        .Some(score) => score,
+        .None => -1i64,
+    }
+}
+
+@export("falq_ansi_strip")
+pub fn falq_ansi_strip(data: [u8], mut out: [u8]) -> i64 {
+    let pending: ansi.Pending = .None
+    let dst = std.bytes.Bytes.new()
+    ansi.strip_into(data, mut pending, .All, mut dst)
+    write_bytes(dst.view_of(), mut out)
+}
+
+@export("falq_pdf_page_count")
+pub fn falq_pdf_page_count(data: [u8]) -> i64 {
+    let doc = try { pdf.parse_doc(data)? } catch { _e => return FALQ_ERR_PARSE }
+    let count = try { pdf.quick_page_count(data, mut doc)? } catch { _e => return FALQ_ERR_PARSE }
+    count.to_i64()
+}
+
+@export("falq_pdf_extract_text")
+pub fn falq_pdf_extract_text(data: [u8], mut out: [u8]) -> i64 {
+    let doc = try { pdf.parse_doc(data)? } catch { _e => return FALQ_ERR_PARSE }
+    let pages = try { pdf.collect_pages(data, mut doc)? } catch { _e => return FALQ_ERR_PARSE }
+    let dst = std.bytes.Bytes.new()
+    try { pdf.extract_all_text(data, mut doc, pages.view_of(), mut dst)? } catch { _e => return FALQ_ERR_PARSE }
+    write_bytes(dst.view_of(), mut out)
+}
+
+@export("falq_vt_new")
+pub fn falq_vt_new(rows: u32, cols: u32) -> u64 {
+    let r = if rows == 0u32 { 24u64 } else { rows.to_u64() }
+    let c = if cols == 0u32 { 80u64 } else { cols.to_u64() }
+    let state = VtHandle { term: vt.Terminal.new(r, c) }
+    match std.hot.try_box_new_shared<VtHandle>(move state) {
+        .Ok(h) => h,
+        .Err(_) => 0u64,
+    }
+}
+
+@export("falq_vt_feed")
+pub fn falq_vt_feed(handle: u64, data: [u8]) -> i64 {
+    let .Some(state) = std.hot.try_box_take<VtHandle>(handle) else { return FALQ_ERR_HANDLE }
+    defer { std.hot.box_put<VtHandle>(handle, move state) }
+    state.term.feed(data)
+    data.len.to_i64()
+}
+
+@export("falq_vt_resize")
+pub fn falq_vt_resize(handle: u64, rows: u32, cols: u32) -> i64 {
+    let .Some(state) = std.hot.try_box_take<VtHandle>(handle) else { return FALQ_ERR_HANDLE }
+    defer { std.hot.box_put<VtHandle>(handle, move state) }
+    let r = if rows == 0u32 { 24u64 } else { rows.to_u64() }
+    let c = if cols == 0u32 { 80u64 } else { cols.to_u64() }
+    state.term.resize(r, c)
+    0i64
+}
+
+@export("falq_vt_reset")
+pub fn falq_vt_reset(handle: u64) -> i64 {
+    let .Some(state) = std.hot.try_box_take<VtHandle>(handle) else { return FALQ_ERR_HANDLE }
+    defer { std.hot.box_put<VtHandle>(handle, move state) }
+    let r = state.term.rows()
+    let c = state.term.cols()
+    state.term = vt.Terminal.new(r, c)
+    0i64
+}
+
+@export("falq_vt_free")
+pub fn falq_vt_free(handle: u64) {
+    let _ = std.hot.try_box_drop<VtHandle>(handle)
+}
+
+@export("falq_vt_snapshot_json")
+pub fn falq_vt_snapshot_json(handle: u64, mut out: [u8]) -> i64 {
+    let .Some(state) = std.hot.try_box_take<VtHandle>(handle) else { return FALQ_ERR_HANDLE }
+    defer { std.hot.box_put<VtHandle>(handle, move state) }
+    let snap = state.term.snapshot()
+    let buf = std.bytes.Bytes.new()
+    push_str(mut buf, "{\"rows\":")
+    push_u64(mut buf, snap.size.rows)
+    push_str(mut buf, ",\"cols\":")
+    push_u64(mut buf, snap.size.cols)
+    push_str(mut buf, ",\"alt\":")
+    let is_alt = match snap.screen { .Alternate => true, .Primary => false }
+    push_str(mut buf, if is_alt { "true" } else { "false" })
+    match snap.cursor {
+        .Visible { row, col, blink, .. } => {
+            push_str(mut buf, ",\"cx\":")
+            push_u64(mut buf, col)
+            push_str(mut buf, ",\"cy\":")
+            push_u64(mut buf, row)
+            push_str(mut buf, ",\"cv\":true,\"cb\":")
+            push_str(mut buf, if blink { "true" } else { "false" })
+        }
+        _ => {
+            push_str(mut buf, ",\"cx\":0,\"cy\":0,\"cv\":false,\"cb\":false")
+        }
+    }
+    push_str(mut buf, ",\"sb\":")
+    push_u64(mut buf, snap.scroll.scrollback_len)
+    push_str(mut buf, ",\"lines\":[")
+    let ri = 0u64
+    while ri < snap.rows.len() {
+        if ri > 0u64 { buf.push_byte(44u8) }
+        let row = snap.rows[ri]
+        push_str(mut buf, "{\"w\":")
+        push_str(mut buf, if row.wrapped { "true" } else { "false" })
+        push_str(mut buf, ",\"runs\":[")
+        let ci = 0u64
+        while ci < row.runs.len() {
+            if ci > 0u64 { buf.push_byte(44u8) }
+            let run = row.runs[ci]
+            push_str(mut buf, "{\"s\":")
+            push_u64(mut buf, run.start_col)
+            push_str(mut buf, ",\"e\":")
+            push_u64(mut buf, run.end_col)
+            push_str(mut buf, ",\"t\":")
+            push_json_str(mut buf, run.text)
+            push_str(mut buf, ",\"fg\":")
+            push_vt_color(mut buf, run.style.fg.to_color())
+            push_str(mut buf, ",\"bg\":")
+            push_vt_color(mut buf, run.style.bg.to_color())
+            push_str(mut buf, ",\"a\":")
+            push_u64(mut buf, run.style.attrs.to_u64())
+            buf.push_byte(125u8)
+            ci += 1u64
+        }
+        push_str(mut buf, "]}")
+        ri += 1u64
+    }
+    push_str(mut buf, "]}")
+    write_bytes(buf.view_of(), mut out)
+}
+
+@export("falq_vt_render_plain")
+pub fn falq_vt_render_plain(rows: u32, cols: u32, data: [u8], mut out: [u8]) -> i64 {
+    let r = if rows == 0u32 { 24u64 } else { rows.to_u64() }
+    let c = if cols == 0u32 { 80u64 } else { cols.to_u64() }
+    let term = vt.Terminal.new(r, c)
+    term.feed(data)
+    let snap = term.snapshot()
+    let buf = std.bytes.Bytes.new()
+    let ri = 0u64
+    while ri < snap.rows.len() {
+        if ri > 0u64 { buf.push_byte(10u8) }
+        let row = snap.rows[ri]
+        let ci = 0u64
+        while ci < row.runs.len() {
+            let chunk = std.bytes.of_str(row.runs[ci].text)
+            buf.push_bytes(chunk.view_of())
+            ci += 1u64
+        }
+        ri += 1u64
+    }
+    write_bytes(buf.view_of(), mut out)
+}

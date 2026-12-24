@@ -1,0 +1,46 @@
+/// Web IDE HTTP routes (`FalqWebApi`): 1-RTT bootstrap, workspace file/search/grep, thread/project mutations,
+/// checkpoint/thread diffs, git actions, and raw binary blobs. Kept in its own `@derive(http.Api)` service
+/// alongside [[FalqApi]] and [[FalqOpsApi]] to keep compile-time macro expansion bounded and modular.
+namespace falq
+
+@derive(std.Json)
+pub struct BootstrapReply {
+    pub epoch: str
+    pub server_time_ms: i64
+    pub sequence: u64
+    pub projects: Vec<store.ProjectRow>
+    pub threads: Vec<store.ThreadRow>
+    pub machines: Vec<store.MachineRow>
+}
+
+@derive(http.Api)
+pub shareable service FalqWebApi {
+    @http.get(path: "/api/v1/bootstrap", body_plan: .Worker)
+    fn bootstrap() -> BootstrapReply
+}
+
+pub layer FalqWebApiLive(
+    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
+    cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
+): FalqWebApi needs { std.sys.Fs, std.sys.Clock } {
+    fn bootstrap() -> BootstrapReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let (epoch, seq) = std.sync.Shared.with_mutex<agent.EventHubState, (str, u64)>(hub, { mut h =>
+            let rec = h.broker.recover(agent.APP_EVENTS_TOPIC, 0u64, h.broker.epoch)
+            (rec.pos.epoch, rec.pos.offset)
+        })
+        let (projects, threads, machines) = std.sync.Shared.with_mutex<store.Store, (Vec<store.ProjectRow>, Vec<store.ThreadRow>, Vec<store.MachineRow>)>(db_ref, { mut s =>
+            (s.list_projects() ?? [], s.list_threads(200i64) ?? [], s.list_machines() ?? [])
+        })
+        BootstrapReply {
+            epoch: epoch,
+            server_time_ms: std.sys.Clock.wall().ns / 1_000_000i64,
+            sequence: seq,
+            projects: projects,
+            threads: threads,
+            machines: machines,
+        }
+    }
+}

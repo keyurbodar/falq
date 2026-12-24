@@ -1,7 +1,9 @@
 .blood/
 target/
 bin/
-apps/falq-web/dist/
+node_modules/
+web/apps/web/dist/
+web/bun.lock
 *.md
 !README.md
 docs/

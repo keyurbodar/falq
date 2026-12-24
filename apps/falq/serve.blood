@@ -178,8 +178,8 @@ priv fn stop_turns(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>) {
     std.sync.Shared.with_mutex<agent.EventHubState, ()>(hub, { mut st => st.stop() })
 }
 
-/// Answers the routes `FalqApi` and `FalqOpsApi` mark `.Worker`, off the reactor thread.
-pub layer FalqWorker: http.WorkerHandler needs { FalqApi, FalqOpsApi } {
+/// Answers the routes `FalqApi`, `FalqOpsApi`, and `FalqWebApi` mark `.Worker`, off the reactor thread.
+pub layer FalqWorker: http.WorkerHandler needs { FalqApi, FalqOpsApi, FalqWebApi } {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         provide { FalqCombinedApp } { .Reply(http.App.handle(mut req)) }
     }
@@ -616,6 +616,7 @@ priv fn run_falq(
             HubAcpTerminals(terms),
             FalqApiLive(shared, settings.vault_key, settings.jwt_secret, hub, terms, subagents, cell),
             FalqOpsApiLive(shared, terms, subagents, cell),
+            FalqWebApiLive(shared, hub, cell),
             FalqOAuthLogins(cell, settings.vault_key, mcp_path, env_snap, public_url, oauth_cfg),
             FalqWorker,
         } {

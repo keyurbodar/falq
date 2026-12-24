@@ -1,0 +1,102 @@
+namespace falq_web_wasm
+
+priv fn buf_of(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    let i = 0u64
+    while i < n {
+        v.push(0u8)
+        i += 1u64
+    }
+    v
+}
+
+priv fn decode_prefix(v: Vec<u8>, n: i64) -> str {
+    let part: Vec<u8> = []
+    let limit = n.to_u64()
+    let i = 0u64
+    while i < limit {
+        part.push(v[i])
+        i += 1u64
+    }
+    std.text.from_utf8(part) ?? ""
+}
+
+test "falq_diff_unified matches jsdiff file headers" {
+    let out = buf_of(512u64)
+    let fa = std.bytes.of_str("a.ts")
+    let old = std.bytes.of_str("line1\nline2\n")
+    let new = std.bytes.of_str("line1\nline3\n")
+    let empty = std.bytes.of_str("")
+    let n = falq_diff_unified(
+        fa.view_of(),
+        fa.view_of(),
+        old.view_of(),
+        new.view_of(),
+        empty.view_of(),
+        empty.view_of(),
+        3u32,
+        diff.BDIFF_FILE_HEADERS,
+        mut out,
+    )
+    assert n > 0i64
+    let s = decode_prefix(out, n)
+    assert s.contains("--- a.ts")
+    assert s.contains("+++ a.ts")
+    assert s.contains("-line2")
+    assert s.contains("+line3")
+}
+
+test "falq_mermaid_render_svg renders flowchart to bare svg" {
+    let out = buf_of(16384u64)
+    let src = std.bytes.of_str("flowchart LR\n  A[Start] --> B[End]\n")
+    let n = falq_mermaid_render_svg(src.view_of(), 1u32, mut out)
+    assert n > 0i64
+    let s = decode_prefix(out, n)
+    assert s.contains("<svg")
+    assert s.contains("Start")
+    assert s.contains("End")
+}
+
+test "falq_fuzzy_score ranks matching paths" {
+    let n1 = std.bytes.of_str("tcd")
+    let n2 = std.bytes.of_str("zzz")
+    let hay = std.bytes.of_str("src/lib/toolCallDiff.ts")
+    let hit = falq_fuzzy_score(n1.view_of(), hay.view_of())
+    let miss = falq_fuzzy_score(n2.view_of(), hay.view_of())
+    assert hit > 0i64
+    assert miss == -1i64
+}
+
+test "falq_vt_render_plain and falq_ansi_strip work" {
+    let out = buf_of(256u64)
+    let vt_in = std.bytes.of_str("\x1b[32mhello\x1b[0m world")
+    let n = falq_vt_render_plain(4u32, 40u32, vt_in.view_of(), mut out)
+    assert n > 0i64
+    let s = decode_prefix(out, n)
+    assert s.contains("hello world")
+
+    let out2 = buf_of(64u64)
+    let a_in = std.bytes.of_str("\x1b[31mred\x1b[0m")
+    let n2 = falq_ansi_strip(a_in.view_of(), mut out2)
+    assert n2 == 3i64
+    let s2 = decode_prefix(out2, n2)
+    assert s2 == "red"
+}
+
+test "stateful vt handle lifecycle and snapshot json" {
+    let h = falq_vt_new(4u32, 40u32)
+    assert h != 0u64
+    let msg = std.bytes.of_str("\x1b[1;32mOK\x1b[0m ready")
+    assert falq_vt_feed(h, msg.view_of()) > 0i64
+    let out = buf_of(4096u64)
+    let n = falq_vt_snapshot_json(h, mut out)
+    assert n > 0i64
+    let json = decode_prefix(out, n)
+    assert json.contains("\"rows\":4")
+    assert json.contains("\"cols\":40")
+    assert json.contains("OK")
+    assert json.contains("ready")
+    assert falq_vt_resize(h, 8u32, 80u32) == 0i64
+    assert falq_vt_reset(h) == 0i64
+    falq_vt_free(h)
+}

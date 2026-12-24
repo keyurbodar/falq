@@ -96,7 +96,7 @@ test "an ACP session streams deltas, answers permission requests, and stays aliv
     let pool = std.sync.Shared.new_mutex<AcpPoolState>(AcpPoolState.new())
     provide { std.sys.Host } {
         defer std.sync.Shared.release_mutex_with<AcpPoolState>(move pool, { move p => p.close_all() })
-        provide { RecordingSink(seen), TurnAbort.None, AcpSessionPool(pool) } {
+        provide { RecordingSink(seen), TurnAbort.None, NoopTurnControl, AcpSessionPool(pool) } {
             let req = mock_turn("hello")
             req.auto_approve = true
             req.model = "big"
@@ -131,7 +131,7 @@ test "an ACP session streams deltas, answers permission requests, and stays aliv
 test "an aborted ACP turn sends session/cancel and keeps the session" {
     let seen = std.sync.Shared.new_mutex<Vec<Event>>([])
     defer std.sync.Shared.release_mutex<Vec<Event>>(move seen)
-    provide { std.sys.Host, RecordingSink(seen) } {
+    provide { std.sys.Host, RecordingSink(seen), NoopTurnControl } {
         let started = provide { TurnAbort.None } { AcpSession.start(mock_turn("slow"))? }
         let s = move started
         let stopped: Result<ExternalTurnResult, LlmError> = provide { AbortOnText(seen) } { try s.prompt(mock_turn("slow")) }
@@ -145,7 +145,7 @@ test "an aborted ACP turn sends session/cancel and keeps the session" {
 test "an ACP session resumes a stored session id and opens a new one when it is gone" {
     let seen = std.sync.Shared.new_mutex<Vec<Event>>([])
     defer std.sync.Shared.release_mutex<Vec<Event>>(move seen)
-    provide { std.sys.Host, RecordingSink(seen), TurnAbort.None, AcpSessions.None } {
+    provide { std.sys.Host, RecordingSink(seen), TurnAbort.None, NoopTurnControl, AcpSessions.None } {
         let req = mock_turn("hello")
         req.session_id = "sess-old"
         let resumed = run_acp_turn(req)?
@@ -198,7 +198,7 @@ test "run_claude_cli streams deltas while the CLI is still running and interrupt
         std.sys.Fs.write_atomic(program, std.bytes.of_str(MOCK_CLAUDE).view_of())?
         let _ = run_bash("chmod +x '${program}'", "", 5000u64)?
         let req = ClaudeRunRequest { prompt: "hi", program: program.clone(), timeout_ms: 20000u64 }
-        let out = provide { ReleaseOnText(seen, td.path()), TurnAbort.None } { run_claude_cli(req)? }
+        let out = provide { ReleaseOnText(seen, td.path()), TurnAbort.None, NoopTurnControl } { run_claude_cli(req)? }
         assert out.text == "final answer" && out.provider_session_id == "c-1"
         assert out.usage == TokenUsage { input_tokens: 5i64, output_tokens: 2i64, cache_read_tokens: 4i64, cost_micro_usd: 250000i64 }
         let evs = take_events(seen)
@@ -206,7 +206,7 @@ test "run_claude_cli streams deltas while the CLI is still running and interrupt
         assert evs[0] == .ThinkingDelta { text: "pondering" }
         assert evs[1] == .TextDelta { text: "got hi" }
 
-        provide { RecordingSink(seen) } {
+        provide { RecordingSink(seen), NoopTurnControl } {
             req.prompt = "denied"
             let denied: Result<ExternalTurnResult, LlmError> = provide { TurnAbort.None } { try run_claude_cli(req) }
             assert denied is .Err(e) && e.message == "not logged in"
@@ -221,5 +221,98 @@ test "run_claude_cli streams deltas while the CLI is still running and interrupt
             let late: Result<ExternalTurnResult, LlmError> = provide { TurnAbort.None } { try run_claude_cli(req) }
             assert late is .Err(e) && e.status == 504u64
         }
+    }
+}
+
+priv layer MockConfirmControl(allow: bool, seen_calls: std.sync.Shared<std.sync.Mutex<Vec<str>>>): TurnControl {
+    fn is_cancelled() -> bool { false }
+    fn drain_steer() -> Vec<str> { [] }
+    fn request_confirm(call_id: str, tool: str, _args_json: str) -> bool {
+        std.sync.Shared.with_mutex<Vec<str>, ()>(seen_calls, { mut v => v.push("${call_id}:${tool}") })
+        allow
+    }
+}
+
+test "config-driven ACP registry resolves custom harnesses, disables defaults, and bridges HITL confirm" {
+    let toml_src = """
+[harnesses.goose]
+driver = "acp"
+command = "goose-acp"
+args = ["--stdio"]
+
+[harnesses.goose.env]
+GOOSE_MODE = "strict"
+
+[harnesses.codex]
+enabled = false
+"""
+    let cfg = store.Config.parse_toml(toml_src)?
+    let goose = acp_launch_from_config("goose", "/tmp", cfg)
+    assert goose is .Some(l) && l.program == "goose-acp" && l.args == ["--stdio"] && l.env is .Some(_)
+    assert acp_launch_from_config("codex", "/tmp", cfg) is .None
+    assert acp_launch_from_config("opencode", "/tmp", cfg) is .Some(l2) && l2.program == "opencode"
+
+    let seen = std.sync.Shared.new_mutex<Vec<Event>>([])
+    defer std.sync.Shared.release_mutex<Vec<Event>>(move seen)
+    let confirms = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex<Vec<str>>(move confirms)
+    provide { std.sys.Host, RecordingSink(seen), TurnAbort.None, AcpSessions.None } {
+        let req = mock_turn("hello")
+        req.auto_approve = false
+        req.interactive_confirm = true
+        req.mcp_servers_json = "[{\"name\":\"demo\",\"command\":\"echo\",\"args\":[],\"env\":[]}]"
+        let approved = provide { MockConfirmControl(true, confirms) } { run_acp_turn(req)? }
+        assert approved.text.starts_with("Hello")
+        let evs = take_events(seen)
+        assert evs[4] == .ToolFinished { call_id: "t1", name: "edit main", output: "picked=once", blocked: false }
+        let recorded = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(confirms, { mut v => std.mem.take(mut v) })
+        assert recorded.len() == 1u64
+
+        let denied = provide { MockConfirmControl(false, confirms) } { run_acp_turn(req)? }
+        assert denied.text.starts_with("Hello")
+        assert take_events(seen)[4] == .ToolFinished { call_id: "t1", name: "edit main", output: "picked=no", blocked: false }
+    }
+}
+
+priv layer CancelAfterOneDelta(seen: std.sync.Shared<std.sync.Mutex<Vec<Event>>>): TurnControl {
+    fn is_cancelled() -> bool {
+        std.sync.Shared.with_mutex<Vec<Event>, bool>(seen, { mut v =>
+            for e in v {
+                if e is .ToolOutputDelta { .. } {
+                    return true
+                }
+            }
+            false
+        })
+    }
+    fn drain_steer() -> Vec<str> { [] }
+    fn request_confirm(_call_id: str, _tool: str, _args_json: str) -> bool { false }
+}
+
+test "run_bash_streaming emits live ToolOutputDelta chunks, aborts mid-command, and spills >64KB output" {
+    let seen = std.sync.Shared.new_mutex<Vec<Event>>([])
+    defer std.sync.Shared.release_mutex<Vec<Event>>(move seen)
+    provide { std.sys.Host, RecordingSink(seen) } {
+        let out = provide { NoopTurnControl } {
+            run_bash_streaming("call-1", "printf 'line1\\nline2\\n'", "", 5000u64)?
+        }
+        assert out == "line1\nline2\n"
+        let evs = take_events(seen)
+        assert evs.len() == 2u64
+        assert evs[0] == .ToolOutputDelta { call_id: "call-1", name: "bash", chunk: "line1\n", is_stderr: false }
+        assert evs[1] == .ToolOutputDelta { call_id: "call-1", name: "bash", chunk: "line2\n", is_stderr: false }
+
+        // Mid-command abort kills the child immediately after the first line.
+        let aborted = provide { CancelAfterOneDelta(seen) } {
+            run_bash_streaming("call-2", "echo first; sleep 10; echo never", "", 10000u64)?
+        }
+        assert aborted == CANCELLED_TOOL_OUTPUT
+        let _ = take_events(seen)
+
+        // > 64 KiB output spills to a temp file on disk.
+        let big = provide { NoopTurnControl } {
+            run_bash_streaming("call-3", "head -c 70000 /dev/zero | tr '\\0' 'A'", "", 5000u64)?
+        }
+        assert big.contains("spilled to /tmp/falq-bash-")
     }
 }

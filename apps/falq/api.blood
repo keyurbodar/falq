@@ -14,6 +14,9 @@ pub shareable service FalqApi {
     @http.get(path: "/api/v1/harnesses", body_plan: .Worker)
     fn harnesses() -> HarnessesReply
 
+    @http.get(path: "/api/v1/models", body_plan: .Worker)
+    fn list_models() -> ModelsCatalogReply
+
     @http.get(path: "/api/v1/commands")
     fn commands() -> CommandsReply
 
@@ -115,6 +118,18 @@ pub shareable service FalqApi {
 
     @http.post(path: "/api/v1/mcp/search")
     fn search_mcp_tools(body: McpSearchRequest) -> McpSearchReply
+
+    @http.get(path: "/api/v1/mcp/resources", body_plan: .Worker)
+    fn list_mcp_resources() -> McpResourcesReply
+
+    @http.post(path: "/api/v1/mcp/resources/read", body_plan: .Worker)
+    fn read_mcp_resource(body: McpReadResourceRequest) -> McpTextReply
+
+    @http.get(path: "/api/v1/mcp/prompts", body_plan: .Worker)
+    fn list_mcp_prompts() -> McpPromptsReply
+
+    @http.post(path: "/api/v1/mcp/prompts/get", body_plan: .Worker)
+    fn get_mcp_prompt(body: McpGetPromptRequest) -> McpTextReply
 
     @http.get(path: "/api/v1/plugins")
     fn list_plugins() -> PluginsReply
@@ -311,6 +326,9 @@ pub layer FalqApiLive(
     }
 
     fn harnesses() -> HarnessesReply {
+        let fx = FalqRuntime.from_cell(cell)
+        let configured = fx.config.effective_harnesses()
+        FalqRuntime.close(move fx)
         let out: Vec<agent.HarnessProbeResult> = [
             agent.HarnessProbeResult {
                 id: "adk",
@@ -319,12 +337,19 @@ pub layer FalqApiLive(
                 installed: true,
                 path: "builtin",
             },
-            agent.probe_harness_binary("claude", "claude-stream-json", "claude"),
-            agent.probe_harness_binary("codex", "acp-jsonrpc", "codex-acp"),
-            agent.probe_harness_binary("opencode", "acp-jsonrpc", "opencode"),
-            agent.probe_harness_binary("antigravity", "acp-jsonrpc", "antigravity-acp"),
         ]
+        for (id, h) in configured {
+            let drv = if h.driver == "acp" { "acp-jsonrpc" } else { h.driver.clone() }
+            out.push(agent.probe_harness_binary(id, drv, h.command))
+        }
         HarnessesReply { harnesses: out }
+    }
+
+    fn list_models() -> ModelsCatalogReply {
+        let fx = FalqRuntime.from_cell(cell)
+        let cfg = fx.config.clone()
+        FalqRuntime.close(move fx)
+        ModelsCatalogReply { models: agent.discover_all_models(cfg) }
     }
 
     fn commands() -> CommandsReply {
@@ -345,6 +370,13 @@ pub layer FalqApiLive(
     }
 
     fn list_threads() -> ThreadsReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        if fx.readers is .Some(rp) {
+            if (try rp.list_threads(200i64)) is .Ok(rows) {
+                return ThreadsReply { threads: rows }
+            }
+        }
         let out = std.sync.Shared.with_mutex<store.Store, Vec<store.ThreadRow>>(db_ref, |mut s: store.Store| -> Vec<store.ThreadRow> {
             try {
                 s.list_threads(200i64)?
@@ -371,6 +403,18 @@ pub layer FalqApiLive(
     }
 
     fn get_thread(id: str) -> ThreadDetailReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        if fx.readers is .Some(rp) {
+            if (try rp.get_thread(id)) is .Ok(row) {
+                if row is .Some(t) {
+                    let evs = (try rp.list_events(id, 500i64)).ok() ?? []
+                    return ThreadDetailReply { found: true, thread: .Some(t), events: evs }
+                } else {
+                    return ThreadDetailReply { found: false }
+                }
+            }
+        }
         std.sync.Shared.with_mutex<store.Store, ThreadDetailReply>(db_ref, |mut s: store.Store| -> ThreadDetailReply {
             try {
                 let row = s.get_thread(id.clone())?
@@ -838,6 +882,30 @@ pub layer FalqApiLive(
             })
         }
         McpSearchReply { tools: agent.search_mcp_tools(specs.view_of(), body.query, body.limit) }
+    }
+
+    fn list_mcp_resources() -> McpResourcesReply {
+        McpResourcesReply { resources: agent.McpTools.list_resources() }
+    }
+
+    fn read_mcp_resource(body: McpReadResourceRequest) -> McpTextReply {
+        try {
+            McpTextReply { ok: true, content: agent.McpTools.read_resource(body.server, body.uri)? }
+        } catch {
+            agent.ToolError { message, .. } => McpTextReply { ok: false, error: message }
+        }
+    }
+
+    fn list_mcp_prompts() -> McpPromptsReply {
+        McpPromptsReply { prompts: agent.McpTools.list_prompts() }
+    }
+
+    fn get_mcp_prompt(body: McpGetPromptRequest) -> McpTextReply {
+        try {
+            McpTextReply { ok: true, content: agent.McpTools.get_prompt(body.server, body.name, body.args_json)? }
+        } catch {
+            agent.ToolError { message, .. } => McpTextReply { ok: false, error: message }
+        }
     }
 
     fn list_plugins() -> PluginsReply {

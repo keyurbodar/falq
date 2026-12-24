@@ -249,3 +249,78 @@ test "an HTTP MCP server is called over SSE replies and reinitialized after its 
         }
     }
 }
+
+priv const MOCK_RICH_MCP_SERVER: str = r##"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{},"resources":{},"prompts":{}}}}\n' "$id"
+      ;;
+    *'"method":"resources/list"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"resources":[{"uri":"mem://readme","name":"readme","mimeType":"text/plain"}]}}\n' "$id"
+      ;;
+    *'"method":"resources/read"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"contents":[{"uri":"mem://readme","text":"hello resource"}]}}\n' "$id"
+      ;;
+    *'"method":"prompts/list"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"prompts":[{"name":"review","description":"Code review"}]}}\n' "$id"
+      ;;
+    *'"method":"prompts/get"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"description":"ok","messages":[{"role":"user","content":{"type":"text","text":"review diff"}}]}}\n' "$id"
+      ;;
+  esac
+done
+"##
+
+test "MCP resources, prompts, notifications, ACP serialization, and reload_specs work end-to-end" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-mcp-rich")?
+        defer { td.close() ?? () }
+        let script = "${td.path()}/rich_mcp.sh"
+        std.sys.Fs.write_atomic(script, std.bytes.of_str(MOCK_RICH_MCP_SERVER).view_of())?
+        let _ = run_bash("chmod +x '${script}'", "", 5000u64)?
+
+        let key = store.derive_master_key_32("mcp-rich")
+        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() })
+        assert seed_store(shared, key.view_of(), "TOK")
+
+        let specs: Vec<(str, McpServerSpec)> = [
+            ("rich", .Stdio { command: "/bin/sh", args: [script.clone()], env: [("TOKEN", "$${vault:TOK}")], cwd: "" }),
+        ]
+        let state = std.sync.Shared.new_mutex<McpClientState>(McpClientState.new(specs))
+        defer std.sync.Shared.release_mutex_with<McpClientState>(move state, { move st => st.close_all() })
+        let env_snap = std.sys.Env.snapshot()
+        provide { VaultSecrets(shared, key), http.Client.Stub(http.ClientStubConfig {}), http.Call.FromClient, McpToolsLive(state, env_snap) } {
+            let acp_json = McpTools.acp_servers_json()
+            assert acp_json.contains("\"name\":\"rich\"") && acp_json.contains("\"value\":\"s3cret\"")
+
+            let resources = McpTools.list_resources()
+            assert resources.len() == 1u64 && resources[0].uri == "mem://readme"
+            assert McpTools.read_resource("rich", "mem://readme")? == "hello resource"
+
+            let prompts = McpTools.list_prompts()
+            assert prompts.len() == 1u64 && prompts[0].name == "review"
+            assert McpTools.get_prompt("rich", "review", "{}")?.contains("review diff")
+
+            let notifs = std.sync.Shared.with_mutex<McpClientState, Vec<McpNotification>>(state, { mut st => st.poll_notifications() })
+            assert notifs.len() >= 1u64 && notifs[0].method == "notifications/tools/list_changed"
+
+            // Hot-reload keeps unchanged server and adds a new one.
+            let next_specs: Vec<(str, McpServerSpec)> = [
+                ("rich", .Stdio { command: "/bin/sh", args: [script], env: [("TOKEN", "$${vault:TOK}")], cwd: "" }),
+                ("second", .Http { url: "https://example.test/mcp", headers: [] }),
+            ]
+            let (to_sync, all_names) = std.sync.Shared.with_mutex<McpClientState, (Vec<str>, Vec<str>)>(state, { mut st =>
+                st.reload_specs(next_specs)
+            })
+            assert to_sync == ["second"] && all_names == ["rich", "second"]
+        }
+    }
+}

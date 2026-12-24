@@ -207,15 +207,43 @@ priv fn rated_micro_usd(rate: ModelRate, t: BilledTokens) -> i64 fails { std.Mal
     sum.round_dp_with(0u8, .HalfAwayFromZero)?.to_i64_trunc()?
 }
 
-/// List cost of one request, rounded half-up to a whole micro-USD. `0` when the model is unpriced.
-pub fn cost_micro_usd(model: str, t: BilledTokens, unix_sec: i64) -> i64 {
-    let .Some(rate) = model_rate(model, unix_sec) else { return 0i64 }
+/// Looks up a model's rate, preferring `[pricing.<model>]` overrides from `config.toml` over built-in defaults.
+pub fn model_rate_with_overrides(model: str, unix_sec: i64, overrides: Map<str, store.ModelPriceConfig>) -> Option<ModelRate> {
+    let custom: Option<store.ModelPriceConfig> = if overrides.lookup_str(model) is .Some(v) {
+        .Some(v)
+    } else {
+        overrides.lookup_str(pricing_key(model))
+    }
+    if custom is .Some(p) {
+        return .Some(ModelRate {
+            input: p.input.clone(),
+            cache_read: p.cache_read.clone(),
+            cache_write: p.cache_write.clone(),
+            output: p.output.clone(),
+            tier_over: p.tier_over,
+            long_input: p.long_input.clone(),
+            long_cache_read: p.long_cache_read.clone(),
+            long_cache_write: p.long_cache_write.clone(),
+            long_output: p.long_output.clone(),
+        })
+    }
+    model_rate(model, unix_sec)
+}
+
+/// List cost of one request using `[pricing.<model>]` overrides first, then built-in rates.
+pub fn cost_micro_usd_with_overrides(model: str, t: BilledTokens, unix_sec: i64, overrides: Map<str, store.ModelPriceConfig>) -> i64 {
+    let .Some(rate) = model_rate_with_overrides(model, unix_sec, overrides) else { return 0i64 }
     try {
         rated_micro_usd(rate, t)?
     } catch {
         std.Malformed { .. } => 0i64
         std.Overflow { .. } => 0i64
     }
+}
+
+/// List cost of one request, rounded half-up to a whole micro-USD. `0` when the model is unpriced.
+pub fn cost_micro_usd(model: str, t: BilledTokens, unix_sec: i64) -> i64 {
+    cost_micro_usd_with_overrides(model, t, unix_sec, Map.new())
 }
 
 /// Converts a provider-reported USD amount (a raw JSON number) to micro-USD.
@@ -228,4 +256,149 @@ pub fn usd_json_to_micro(raw: [u8]) -> Option<i64> {
         std.Malformed { .. } => .None
         std.Overflow { .. } => .None
     }
+}
+
+// ---- dynamic provider model catalog discovery ----
+
+@derive(std.Json, Eq, Show)
+pub struct CatalogModel {
+    pub id: str
+    pub provider: str
+    pub display_name: str = ""
+    pub owned_by: str = ""
+}
+
+@derive(std.Json)
+priv struct OpenAiModelItemWire {
+    pub id: str = ""
+    pub owned_by: str = ""
+    pub display_name: str = ""
+}
+
+@derive(std.Json)
+priv struct OpenAiModelsWire {
+    pub data: Vec<OpenAiModelItemWire> = []
+}
+
+@derive(std.Json)
+priv struct GeminiModelItemWire {
+    pub name: str = ""
+    pub displayName: str = ""
+}
+
+@derive(std.Json)
+priv struct GeminiModelsWire {
+    pub models: Vec<GeminiModelItemWire> = []
+}
+
+priv const MODELS_TIMEOUT_MS: u64 = 8000u64
+priv const MODELS_MAX_BYTES: u64 = 4194304u64
+
+priv fn strip_trailing_slash(s: str) -> str {
+    if s.ends_with("/") { s[0..s.len() - 1u64].clone() } else { s.clone() }
+}
+
+/// Queries one configured provider's live `/models` endpoint and returns its current model list.
+pub fn discover_provider_models(provider: str, config: store.ProviderConfig) -> Vec<CatalogModel> needs { http.Client } fails { LlmError } {
+    let base_url = if !config.base_url.is_empty() {
+        config.base_url.clone()
+    } else {
+        store.known_provider_base_url(provider)
+    }
+    if base_url.is_empty() {
+        fail LlmError { status: 0u64, message: "no base_url configured for provider '${provider}'" }
+    }
+    let base = strip_trailing_slash(base_url)
+    let wire = LlmProvider.from_kind(config.kind) ?? LlmProvider.detect(base)
+    let url = "${base}/models"
+    let headers: Vec<(str, str)> = [("accept", "application/json")]
+    match wire {
+        .OpenAi => {
+            if !config.api_key.is_empty() {
+                headers.push(("authorization", "Bearer ${config.api_key}"))
+            }
+        }
+        .Anthropic => {
+            headers.push(("anthropic-version", "2023-06-01"))
+            if !config.api_key.is_empty() {
+                headers.push(("x-api-key", config.api_key.clone()))
+            }
+        }
+        .Gemini => {
+            if !config.api_key.is_empty() {
+                headers.push(("x-goog-api-key", config.api_key.clone()))
+            }
+        }
+    }
+    let resp = try {
+        let req = http.ClientRequest.get(url).with_options(http.RequestOptions {
+            headers: headers,
+            timeout: .Some(http.ClientTimeout { headers_ms: MODELS_TIMEOUT_MS, total_ms: MODELS_TIMEOUT_MS, idle_ms: MODELS_TIMEOUT_MS }),
+            max_response_bytes: .Some(MODELS_MAX_BYTES),
+        })?
+        provide { http.Call.FromClient } { http.Call.execute(req)? }
+    } catch {
+        http.ClientError.Request { .. } => fail LlmError { status: 0u64, message: "failed to reach models endpoint for '${provider}'" }
+        http.ClientError.Response { .. } => fail LlmError { status: 0u64, message: "failed to read models response for '${provider}'" }
+        _ => fail LlmError { status: 0u64, message: "invalid headers for provider '${provider}'" }
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail LlmError { status: resp.status.to_u64(), message: "models endpoint returned HTTP ${resp.status}" }
+    }
+    let body = std.text.from_utf8_slice(resp.body.view_of()) ?? ""
+    let out: Vec<CatalogModel> = []
+    match wire {
+        .Gemini => {
+            let parsed = try {
+                std.json.decode<GeminiModelsWire>(body)?
+            } catch {
+                std.json.Bad { .. } => fail LlmError { status: 502u64, message: "malformed gemini models response" }
+            }
+            for m in parsed.models {
+                let id = m.name.strip_prefix("models/") ?? m.name.clone()
+                if !id.is_empty() {
+                    out.push(CatalogModel {
+                        id: "${provider}/${id}",
+                        provider: provider.clone(),
+                        display_name: if m.displayName.is_empty() { id } else { m.displayName.clone() },
+                        owned_by: "google",
+                    })
+                }
+            }
+        }
+        .OpenAi | .Anthropic => {
+            let parsed = try {
+                std.json.decode<OpenAiModelsWire>(body)?
+            } catch {
+                std.json.Bad { .. } => fail LlmError { status: 502u64, message: "malformed models response from '${provider}'" }
+            }
+            for m in parsed.data {
+                if !m.id.is_empty() {
+                    let full_id = if m.id.contains("/") { m.id.clone() } else { "${provider}/${m.id}" }
+                    out.push(CatalogModel {
+                        id: full_id,
+                        provider: provider.clone(),
+                        display_name: if m.display_name.is_empty() { m.id.clone() } else { m.display_name.clone() },
+                        owned_by: m.owned_by.clone(),
+                    })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Discovers models across every configured provider in `config.providers`, skipping unreachable providers.
+pub fn discover_all_models(config: store.Config) -> Vec<CatalogModel> needs { http.Client } {
+    let out: Vec<CatalogModel> = []
+    for name in config.providers.keys_view() {
+        if config.providers.lookup_str(name) is .Some(prov) {
+            if (try discover_provider_models(name, prov)) is .Ok(items) {
+                for m in items {
+                    out.push(m.clone())
+                }
+            }
+        }
+    }
+    out
 }

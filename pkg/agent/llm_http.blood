@@ -11,6 +11,8 @@ pub struct LlmEndpoint {
     pub enable_tools: bool = false
     /// `.None` detects the wire format from `base_url`.
     pub provider: Option<LlmProvider> = .None
+    /// Optional `[pricing.<model>]` overrides from `config.toml`.
+    pub pricing_overrides: Map<str, store.ModelPriceConfig> = Map.new()
 }
 
 priv const READ_CHUNK_BYTES: u64 = 16384u64
@@ -184,7 +186,7 @@ pub fn stream_completion(
         LlmError { status, message } => fail LlmError { status: status, message: message }
         err => fail transport_error(err)
     }
-    acc.finish(endpoint.model, std.sys.Clock.wall().ns / 1000000000i64)?
+    acc.finish(endpoint.model, std.sys.Clock.wall().ns / 1000000000i64, endpoint.pricing_overrides)?
 }
 
 priv fn emit_out(s: str) needs { std.sys.Stdio } {
@@ -204,6 +206,7 @@ pub layer StdoutEventSink: EventSink needs { std.sys.Stdio } {
             .ThinkingDelta { .. } => {}
             .StreamReset => emit_out("\n[retrying]\n")
             .ToolStarted { call_id: _, name, args_json: _ } => emit_out("\n[tool:${name}] ")
+            .ToolOutputDelta { call_id: _, name: _, chunk, is_stderr: _ } => emit_out(chunk)
             .ToolFinished { call_id: _, name: _, output: _, blocked } => {
                 if blocked {
                     emit_out("(blocked)\n")

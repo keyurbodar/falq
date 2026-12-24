@@ -24,6 +24,7 @@ pub layer SqliteTurnAbort(
 pub struct ExternalTurn {
     pub harness: str
     pub thread_id: str
+    pub turn_id: str = ""
     pub cwd: str
     /// `.None` for a turn on a thread that was never saved.
     pub thread: Option<store.ThreadRow>
@@ -31,10 +32,14 @@ pub struct ExternalTurn {
     pub prompt: str
     pub model: str
     pub interaction_mode: str
+    pub config: store.Config = store.Config.default_config()
 }
 
-pub fn is_external_harness(harness: str) -> bool {
-    harness == "claude" || agent.acp_launch_for(harness, "") is .Some(_)
+pub fn is_external_harness(harness: str, cfg: store.Config = store.Config.default_config()) -> bool {
+    if harness.is_empty() || harness == "adk" {
+        return false
+    }
+    cfg.resolve_harness(harness) is .Some(_)
 }
 
 /// Runs `t` in its harness, streaming into the thread's event hub, and remembers the provider
@@ -43,12 +48,15 @@ pub fn run_external_turn(
     t: ExternalTurn,
     db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
-) -> agent.TurnOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.SseHub, agent.LiveFanout, agent.AcpSessions } fails { agent.LlmError } {
+) -> agent.TurnOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.SseHub, agent.LiveFanout, agent.AcpSessions, agent.McpTools, agent.TurnControl } fails { agent.LlmError } {
     let session_id = if t.thread is .Some(row) { agent.get_provider_session(row.provider_session_ids_json, t.harness) ?? "" } else { "" }
     let machine_id = if t.thread is .Some(row) { row.machine_id.clone() } else { "local" }
     let full_access = t.thread is .Some(row) && row.runtime_mode == "full-access"
+    let is_plan = t.interaction_mode == "plan"
+    let mcp_json = agent.McpTools.acp_servers_json()
+    let resolved = t.config.resolve_harness(t.harness)
     let res = provide { agent.HubEventSink(t.thread_id.clone(), hub), SqliteTurnAbort(db_ref, t.op_id.clone()) } {
-        if agent.acp_launch_for(t.harness, t.cwd) is .Some(launch) {
+        if agent.acp_launch_from_config(t.harness, t.cwd, t.config) is .Some(launch) {
             if machine_id != "local" {
                 fail agent.LlmError { status: 0u64, message: "harness '${t.harness}' runs only on the primary; this thread belongs to machine '${machine_id}'" }
             }
@@ -59,14 +67,20 @@ pub fn run_external_turn(
                 prompt: t.prompt.clone(),
                 session_id: session_id,
                 model: t.model.clone(),
-                auto_approve: full_access && t.interaction_mode != "plan",
+                auto_approve: full_access && !is_plan,
+                interactive_confirm: !full_access && !is_plan,
+                mcp_servers_json: mcp_json,
             })?
         } else {
+            let prog = if resolved is .Some(h) && !h.command.is_empty() { h.command.clone() } else { "claude" }
+            let extra = if resolved is .Some(h) { h.args.clone() } else { [] }
             agent.run_claude_cli(agent.ClaudeRunRequest {
                 prompt: t.prompt.clone(),
                 session_id: session_id,
                 cwd: t.cwd.clone(),
                 model: t.model.clone(),
+                program: prog,
+                extra_args: extra,
             })?
         }
     }

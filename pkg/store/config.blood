@@ -22,8 +22,23 @@ pub struct HarnessConfig {
     pub driver: str = "acp"
     pub command: str = ""
     pub args: Vec<str> = []
+    pub env: Map<str, str> = Map.new()
     pub home: str = ""
     pub models: Vec<str> = []
+    pub enabled: bool = true
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ModelPriceConfig {
+    pub input: str = "0"
+    pub cache_read: str = "0"
+    pub cache_write: str = "0"
+    pub output: str = "0"
+    pub tier_over: i64 = 0i64
+    pub long_input: str = "0"
+    pub long_cache_read: str = "0"
+    pub long_cache_write: str = "0"
+    pub long_output: str = "0"
 }
 
 @derive(std.Json, Eq, Show)
@@ -45,6 +60,7 @@ pub struct Config {
     pub agent: AgentConfig = AgentConfig {}
     pub providers: Map<str, ProviderConfig> = Map.new()
     pub harnesses: Map<str, HarnessConfig> = Map.new()
+    pub pricing: Map<str, ModelPriceConfig> = Map.new()
 }
 
 pub fn Config.default_config() -> Config {
@@ -77,6 +93,24 @@ priv fn tbl_str_vec(tbl: toml.Value, key: str) -> Vec<str> {
         }
     }
     out
+}
+
+priv fn tbl_str_map(tbl: toml.Value, key: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    if tbl.get_table(key) is .Some(mt) {
+        if mt is .Table(entries) {
+            for e in entries {
+                if e.value is .Str(s) {
+                    out.insert(e.key.clone(), s.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn tbl_i64(tbl: toml.Value, key: str, fallback: i64) -> i64 {
+    if tbl.get_int(key) is .Some(v) { v } else { fallback }
 }
 
 pub fn Config.parse_toml(src: str) -> Config fails { toml.Error } {
@@ -140,8 +174,31 @@ pub fn Config.parse_toml(src: str) -> Config fails { toml.Error } {
                         driver: tbl_str(e.value, "driver", "acp"),
                         command: tbl_str(e.value, "command", ""),
                         args: tbl_str_vec(e.value, "args"),
+                        env: tbl_str_map(e.value, "env"),
                         home: tbl_str(e.value, "home", ""),
                         models: tbl_str_vec(e.value, "models"),
+                        enabled: tbl_bool(e.value, "enabled", true),
+                    })
+                }
+            }
+        }
+    }
+
+    let pricing: Map<str, ModelPriceConfig> = Map.new()
+    if root.get_table("pricing") is .Some(pt) {
+        if pt is .Table(entries) {
+            for e in entries {
+                if e.value is .Table(_) {
+                    pricing.insert(e.key.clone(), ModelPriceConfig {
+                        input: tbl_str(e.value, "input", "0"),
+                        cache_read: tbl_str(e.value, "cache_read", "0"),
+                        cache_write: tbl_str(e.value, "cache_write", "0"),
+                        output: tbl_str(e.value, "output", "0"),
+                        tier_over: tbl_i64(e.value, "tier_over", 0i64),
+                        long_input: tbl_str(e.value, "long_input", "0"),
+                        long_cache_read: tbl_str(e.value, "long_cache_read", "0"),
+                        long_cache_write: tbl_str(e.value, "long_cache_write", "0"),
+                        long_output: tbl_str(e.value, "long_output", "0"),
                     })
                 }
             }
@@ -154,7 +211,50 @@ pub fn Config.parse_toml(src: str) -> Config fails { toml.Error } {
         agent: ag,
         providers: providers,
         harnesses: harnesses,
+        pricing: pricing,
     }
+}
+
+/// Built-in default external harnesses used only when not overridden or disabled in `config.toml`.
+pub fn default_harnesses() -> Vec<(str, HarnessConfig)> {
+    [
+        ("claude", HarnessConfig { driver: "claude-stream-json", command: "claude", args: [], enabled: true }),
+        ("codex", HarnessConfig { driver: "acp", command: "codex-acp", args: [], enabled: true }),
+        ("opencode", HarnessConfig { driver: "acp", command: "opencode", args: ["acp"], enabled: true }),
+        ("antigravity", HarnessConfig { driver: "acp", command: "antigravity-acp", args: [], enabled: true }),
+    ]
+}
+
+/// All enabled harnesses: user-configured `[harnesses.<id>]` first, plus unmentioned built-in defaults.
+pub fn Config.effective_harnesses(c: Config) -> Vec<(str, HarnessConfig)> {
+    let out: Vec<(str, HarnessConfig)> = []
+    for k in c.harnesses.keys_view() {
+        if c.harnesses.lookup_str(k) is .Some(h) && h.enabled && !h.command.is_empty() {
+            out.push((k.clone(), h.clone()))
+        }
+    }
+    for (id, def) in default_harnesses() {
+        if c.harnesses.lookup_str(id) is .None {
+            out.push((id.clone(), def.clone()))
+        }
+    }
+    out
+}
+
+/// Resolves one harness by id: explicit `[harnesses.<id>]` wins (including `enabled = false`), else built-in default.
+pub fn Config.resolve_harness(c: Config, id: str) -> Option<HarnessConfig> {
+    if c.harnesses.lookup_str(id) is .Some(h) {
+        if h.enabled && !h.command.is_empty() {
+            return .Some(h.clone())
+        }
+        return .None
+    }
+    for (def_id, def) in default_harnesses() {
+        if def_id == id {
+            return .Some(def.clone())
+        }
+    }
+    .None
 }
 
 pub fn Config.load_file(path: str) -> Config needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, toml.Error } {

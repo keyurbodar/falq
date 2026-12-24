@@ -54,6 +54,125 @@ pub fn connect_mcp_servers(
     }
 }
 
+@derive(std.Json)
+priv struct McpReloadEvent {
+    pub servers: Vec<str>
+    pub synced: u64
+    pub pruned: u64
+}
+
+@derive(std.Json)
+priv struct McpToolsChangedEvent {
+    pub server: str
+    pub tools_count: u64
+}
+
+/// Reloads `mcp.json` live: closes removed/modified servers, prunes stale SQLite tool rows,
+/// connects and syncs newly added or changed servers, and broadcasts `mcp_reloaded` to `app:events`.
+pub fn reload_mcp_config(
+    mcp_path: str,
+    state: std.sync.Shared<std.sync.Mutex<agent.McpClientState>>,
+    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
+    vault_key: [u8],
+    fetch: http.ClientFetchConfig,
+) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, http.SseHub, agent.LiveFanout } {
+    let specs = load_mcp_specs(mcp_path)
+    let (to_sync, all_names) = std.sync.Shared.with_mutex<agent.McpClientState, (Vec<str>, Vec<str>)>(state, { mut st =>
+        st.reload_specs(specs)
+    })
+    let pruned = std.sync.Shared.with_mutex<store.Store, u64>(db_ref, { mut s =>
+        s.prune_mcp_tools_not_in(all_names.view_of()) ?? 0u64
+    })
+    let synced_count: u64 = 0u64
+    provide { agent.VaultSecrets(db_ref, vault_key.to_vec()), http.DnsLookup, http.ClientFetch(fetch), http.Call.FromClient } {
+        for name in to_sync {
+            let synced: Result<u64, agent.McpError> = try agent.sync_mcp_server(state, db_ref, name)
+            match synced {
+                .Ok(n) => {
+                    synced_count += 1u64
+                    log_mcp(.Info, "reloaded mcp server '${name}' with ${n} tool(s)")
+                }
+                .Err(e) => log_mcp(.Warn, "reload mcp server '${name}' failed: ${e.message}")
+            }
+        }
+    }
+    agent.publish_live(hub, agent.APP_EVENTS_TOPIC, "mcp_reloaded", std.json.encode(McpReloadEvent {
+        servers: all_names,
+        synced: synced_count,
+        pruned: pruned,
+    }))
+    synced_count
+}
+
+/// Processes pending MCP server-initiated notifications: auto-resyncs `tools/list` on
+/// `notifications/tools/list_changed` and forwards `resources/updated` / `progress` to `app:events`.
+pub fn process_mcp_notifications(
+    state: std.sync.Shared<std.sync.Mutex<agent.McpClientState>>,
+    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
+    vault_key: [u8],
+    fetch: http.ClientFetchConfig,
+) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, http.SseHub, agent.LiveFanout } {
+    let notifs = std.sync.Shared.with_mutex<agent.McpClientState, Vec<agent.McpNotification>>(state, { mut st =>
+        st.poll_notifications()
+    })
+    if notifs.is_empty() {
+        return 0u64
+    }
+    let handled: u64 = 0u64
+    provide { agent.VaultSecrets(db_ref, vault_key.to_vec()), http.DnsLookup, http.ClientFetch(fetch), http.Call.FromClient } {
+        for n in notifs {
+            handled += 1u64
+            if n.method == "notifications/tools/list_changed" {
+                let synced: Result<u64, agent.McpError> = try agent.sync_mcp_server(state, db_ref, n.server)
+                if synced is .Ok(count) {
+                    agent.publish_live(hub, agent.APP_EVENTS_TOPIC, "mcp_tools_changed", std.json.encode(McpToolsChangedEvent {
+                        server: n.server.clone(),
+                        tools_count: count,
+                    }))
+                }
+            } else {
+                agent.publish_live(hub, agent.APP_EVENTS_TOPIC, "mcp_notification", std.json.encode(n))
+            }
+        }
+    }
+    handled
+}
+
+/// Watches `mcp_path` for content changes (hot-reload) and continuously drains server notifications
+/// until `stop` is flagged.
+pub fn run_mcp_watcher(
+    mcp_path: str,
+    state: std.sync.Shared<std.sync.Mutex<agent.McpClientState>>,
+    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
+    vault_key: [u8],
+    fetch: http.ClientFetchConfig,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, http.SseHub, agent.LiveFanout } {
+    let last_hash = mcp_file_hash(mcp_path)
+    while !std.sync.Shared.with<std.sync.Atomic<bool>, bool>(stop, { a => a.load(std.sync.Ordering.Acquire) }) {
+        let cur_hash = mcp_file_hash(mcp_path)
+        if cur_hash != last_hash {
+            last_hash = cur_hash
+            let _ = reload_mcp_config(mcp_path, state, db_ref, hub, vault_key, fetch)
+        }
+        let _ = process_mcp_notifications(state, db_ref, hub, vault_key, fetch)
+        std.sys.Clock.sleep(std.time.millis(500i64))
+    }
+}
+
+priv fn mcp_file_hash(path: str) -> u64 needs { std.sys.Fs } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return 0u64
+        std.Malformed { .. } => return 0u64
+    }
+    agent.hash_watch_content(text)
+}
+
 priv fn log_mcp(level: std.log.Level, msg: str) needs { std.sys.Clock, std.sys.Stdio } {
     std.sys.Stdio.eprintln(format_structured_log(level, msg, "falq.mcp", std.sys.Clock.wall().ns))
 }

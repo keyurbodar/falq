@@ -64,6 +64,7 @@ pub struct ClaudeRunRequest {
     pub model: str = ""
     pub timeout_ms: u64 = 120000u64
     pub program: str = "claude"
+    pub extra_args: Vec<str> = []
 }
 
 /// How often a running turn checks for an abort.
@@ -104,7 +105,7 @@ priv fn ClaudeRunState.on_line(mut st: ClaudeRunState, line: [u8]) needs { Event
 
 /// Feeds the CLI's stdout to `st` line by line until it ends. Fails when the turn is aborted or
 /// runs past `deadline`, after asking the CLI to stop.
-priv fn stream_claude(mut child: std.sys.IoChild, mut st: ClaudeRunState, prompt: str, deadline: u64) needs { std.sys.Process, std.sys.Clock, EventSink, TurnAbort } fails { LlmError } {
+priv fn stream_claude(mut child: std.sys.IoChild, mut st: ClaudeRunState, prompt: str, deadline: u64) needs { std.sys.Process, std.sys.Clock, EventSink, TurnAbort, TurnControl } fails { LlmError } {
     try {
         child.write_all(std.bytes.of_str(prompt).view_of())?
     } catch {
@@ -116,7 +117,7 @@ priv fn stream_claude(mut child: std.sys.IoChild, mut st: ClaudeRunState, prompt
     child.close_stdin()
     let lines = LineBuf.new()
     loop {
-        let aborted = TurnAbort.requested()
+        let aborted = TurnAbort.requested() || TurnControl.is_cancelled()
         if aborted || std.sys.Clock.now() >= deadline {
             interrupt_claude(mut child)
             fail if aborted {
@@ -153,8 +154,11 @@ priv fn interrupt_claude(mut child: std.sys.IoChild) needs { std.sys.Process } {
 
 /// Runs one Claude CLI turn, emitting text and thinking deltas as the CLI prints them. The prompt
 /// goes over stdin, so it has no argument-length limit and does not show in the process list.
-pub fn run_claude_cli(req: ClaudeRunRequest) -> ExternalTurnResult needs { std.sys.Process, std.sys.Clock, EventSink, TurnAbort } fails { LlmError } {
+pub fn run_claude_cli(req: ClaudeRunRequest) -> ExternalTurnResult needs { std.sys.Process, std.sys.Clock, EventSink, TurnAbort, TurnControl } fails { LlmError } {
     let args: Vec<str> = ["-p", "--output-format", "stream-json", "--include-partial-messages", "--verbose"]
+    for extra in req.extra_args {
+        args.push(extra.clone())
+    }
     if !req.session_id.is_empty() {
         args.push("--resume")
         args.push(req.session_id.clone())

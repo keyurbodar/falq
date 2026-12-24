@@ -192,6 +192,146 @@ pub fn run_grep(dir: str, pattern: str, max_matches: u64) -> Vec<str> needs { st
     hits
 }
 
+priv const BASH_STREAM_POLL_MS: u64 = 50u64
+priv const BASH_SPILL_THRESHOLD: u64 = 65536u64
+priv const BASH_PREVIEW_BYTES: u64 = 32768u64
+
+/// Spills oversized output (> 64 KiB) to a temp file and returns a truncated preview with the path.
+priv fn cap_or_spill_bash_output(combined: str) -> str needs { std.sys.Fs } {
+    if combined.len() <= BASH_SPILL_THRESHOLD {
+        return combined.clone()
+    }
+    let end = combined.floor_char_boundary(BASH_PREVIEW_BYTES)
+    let spill_path = "/tmp/falq-bash-${std.sync.next_unique_id()}.log"
+    if (try std.sys.write_text(spill_path, combined)).is_ok() {
+        return "${combined[0..end]}\n... (output ${combined.len()} bytes spilled to ${spill_path}; use read_file to inspect)"
+    }
+    "${combined[0..end]}\n... (truncated at 32KB)"
+}
+
+/// Runs a shell command with live line-by-line `ToolOutputDelta` streaming, mid-command abort via
+/// `TurnControl` / `EventSink`, and automatic spill-to-file for outputs over 64 KiB.
+pub fn run_bash_streaming(
+    call_id: str,
+    command: str,
+    cwd: str,
+    timeout_ms: u64,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, EventSink, TurnControl } fails { ToolError } {
+    let verdict = classify_bash_command(command)
+    if verdict.risk == .Destructive {
+        fail ToolError { tool: "bash", message: "blocked by bash_guard: ${verdict.reason}" }
+    }
+    let budget_ms = if timeout_ms == 0u64 { 15000u64 } else { timeout_ms }
+    let budget_ns = budget_ms * 1000000u64
+    let child = try {
+        std.sys.spawn_io(
+            std.sys.Command {
+                program: "/bin/sh",
+                args: ["-c", command.clone()],
+                cwd: cwd.clone(),
+                stdout: .Capture,
+                stderr: .Capture,
+                timeout_ns: budget_ns * 2u64,
+            },
+            std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true },
+        )?
+    } catch {
+        std.sys.IoError { .. } => fail ToolError { tool: "bash", message: "failed to spawn shell process" }
+    }
+    let deadline = std.sys.Clock.now() + budget_ns
+    let lines = LineBuf.new()
+    let stdout_acc = ""
+    let cancelled = false
+    let timed_out = false
+    loop {
+        if TurnControl.is_cancelled() || EventSink.cancelled() {
+            cancelled = true
+            break
+        }
+        if std.sys.Clock.now() >= deadline {
+            timed_out = true
+            break
+        }
+        let n_res: Result<u64, std.sys.IoError> = try lines.read_from(mut child, BASH_STREAM_POLL_MS)
+        let n = match n_res {
+            .Ok(count) => count
+            .Err(std.sys.IoError { kind, .. }) => if kind == .TimedOut || kind == .WouldBlock {
+                continue
+            } else {
+                0u64
+            }
+        }
+        while lines.next_line() is .Some(line) {
+            let clean = strip_ansi(std.text.from_utf8_slice(line.view_of()) ?? "")
+            let chunk = "${clean}\n"
+            stdout_acc.push(chunk)
+            EventSink.emit(.ToolOutputDelta {
+                call_id: call_id.clone(),
+                name: "bash",
+                chunk: chunk,
+                is_stderr: false,
+            })
+        }
+        if n == 0u64 {
+            let rest = lines.take_rest()
+            if !rest.is_empty() {
+                let clean = strip_ansi(std.text.from_utf8_slice(rest.view_of()) ?? "")
+                if !clean.is_empty() {
+                    stdout_acc.push(clean)
+                    EventSink.emit(.ToolOutputDelta {
+                        call_id: call_id.clone(),
+                        name: "bash",
+                        chunk: clean,
+                        is_stderr: false,
+                    })
+                }
+            }
+            break
+        }
+    }
+    if cancelled {
+        std.sys.IoChild.abort(move child)
+        return CANCELLED_TOOL_OUTPUT
+    }
+    if timed_out {
+        std.sys.IoChild.abort(move child)
+        let capped = cap_or_spill_bash_output(stdout_acc)
+        return "[timed_out after ${budget_ms}ms]\n${capped}"
+    }
+    let out = try {
+        std.sys.IoChild.close(move child)?
+    } catch {
+        std.sys.IoError { .. } => fail ToolError { tool: "bash", message: "shell process did not exit cleanly" }
+    }
+    let clean_err = strip_ansi(out.stderr)
+    if !clean_err.is_empty() {
+        EventSink.emit(.ToolOutputDelta {
+            call_id: call_id.clone(),
+            name: "bash",
+            chunk: clean_err.clone(),
+            is_stderr: true,
+        })
+    }
+    let combined = if clean_err.is_empty() {
+        stdout_acc
+    } else if stdout_acc.is_empty() {
+        clean_err
+    } else {
+        "${stdout_acc}\n[stderr]\n${clean_err}"
+    }
+    let capped = cap_or_spill_bash_output(combined)
+    let code_str = match out.status {
+        .Code { code } => "${code}"
+        .Signal { number } => "signal:${number}"
+        .Unknown => "unknown"
+    }
+    if code_str == "0" {
+        capped
+    } else {
+        "[exit=${code_str}]\n${capped}"
+    }
+}
+
 pub fn run_bash(command: str, cwd: str, timeout_ms: u64) -> str needs { std.sys.Process } fails { ToolError } {
     let verdict = classify_bash_command(command)
     if verdict.risk == .Destructive {

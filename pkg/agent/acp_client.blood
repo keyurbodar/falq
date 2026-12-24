@@ -120,19 +120,43 @@ pub struct AcpTurnRequest {
     /// Provider session to resume when no live process holds one.
     pub session_id: str = ""
     pub model: str = ""
-    /// Grants permission requests; otherwise they are refused.
+    /// Grants permission requests; otherwise they are refused unless `interactive_confirm` asks the human.
     pub auto_approve: bool = false
+    /// When true and `auto_approve` is false, bridges `session/request_permission` to `TurnControl.request_confirm`.
+    pub interactive_confirm: bool = false
+    /// Pre-serialized ACP `mcpServers` JSON array forwarded into `session/new` and `session/load`.
+    pub mcp_servers_json: str = "[]"
     pub timeout_ms: u64 = 600000u64
 }
 
 /// The command that serves ACP for `harness`, or `.None` when that harness has no ACP agent.
 pub fn acp_launch_for(harness: str, cwd: str) -> Option<StdioLaunch> {
-    match harness {
-        "opencode" => .Some(StdioLaunch { program: "opencode", args: ["acp"], cwd: cwd.clone() })
-        "codex" => .Some(StdioLaunch { program: "codex-acp", cwd: cwd.clone() })
-        "antigravity" => .Some(StdioLaunch { program: "antigravity-acp", cwd: cwd.clone() })
-        _ => .None
+    acp_launch_from_config(harness, cwd, store.Config.default_config())
+}
+
+/// Resolves an ACP launch from `[harnesses.<id>]` in `config.toml` (falling back to built-in defaults).
+pub fn acp_launch_from_config(harness: str, cwd: str, config: store.Config) -> Option<StdioLaunch> {
+    let .Some(h) = config.resolve_harness(harness) else { return .None }
+    if h.driver != "acp" && h.driver != "acp-jsonrpc" {
+        return .None
     }
+    let env_opt: Option<Vec<str>> = if h.env.is_empty() {
+        .None
+    } else {
+        let pairs: Vec<str> = []
+        for k in h.env.keys_view() {
+            if h.env.lookup_str(k) is .Some(v) {
+                pairs.push("${k}=${v}")
+            }
+        }
+        .Some(pairs)
+    }
+    .Some(StdioLaunch {
+        program: h.command.clone(),
+        args: h.args.clone(),
+        cwd: cwd.clone(),
+        env: env_opt,
+    })
 }
 
 @derive(Copy, std.Json)
@@ -152,9 +176,15 @@ priv struct AcpConfigOptionWire {
 }
 
 @derive(std.Json)
+priv struct AcpSessionModelsWire {
+    pub currentModelId: str = ""
+}
+
+@derive(std.Json)
 priv struct AcpSessionWire {
     pub sessionId: str = ""
     pub configOptions: Vec<AcpConfigOptionWire> = []
+    pub models: Option<AcpSessionModelsWire> = .None
 }
 
 @derive(std.Json)
@@ -180,7 +210,17 @@ priv struct AcpPermissionOptionWire {
 }
 
 @derive(std.Json)
-priv struct AcpPermissionParamsWire { pub options: Vec<AcpPermissionOptionWire> = [] }
+priv struct AcpPermissionToolCallWire {
+    pub toolCallId: str = ""
+    pub title: str = ""
+    pub rawInput: std.json.Value = .Null
+}
+
+@derive(std.Json)
+priv struct AcpPermissionParamsWire {
+    pub options: Vec<AcpPermissionOptionWire> = []
+    pub toolCall: Option<AcpPermissionToolCallWire> = .None
+}
 
 @derive(Copy, std.Json)
 priv struct AcpUsageWire {
@@ -266,29 +306,47 @@ priv fn acp_content_text(v: std.json.Value) -> str {
     out
 }
 
-/// Answers an agent-to-client request. Falq offers no client-side file system or terminal.
-priv fn answer_agent_request(mut rpc: StdioRpc, req: jsonrpc.Request, approve: bool) {
+/// Answers an agent-to-client request. When `interactive` is true and `approve` is false, bridges
+/// `session/request_permission` into `TurnControl.request_confirm` so a human can approve or deny live.
+priv fn answer_agent_request(mut rpc: StdioRpc, req: jsonrpc.Request, approve: bool, interactive: bool) needs { TurnControl } {
     if req.method == "session/request_permission" {
-        rpc.reply(req.id, acp_permission_result(req.params ?? "{}", approve))
+        let params_raw = req.params ?? "{}"
+        let granted = if approve {
+            true
+        } else if interactive {
+            let parsed = try {
+                std.json.decode<AcpPermissionParamsWire>(params_raw)?
+            } catch {
+                std.json.Bad { .. } => AcpPermissionParamsWire {}
+            }
+            let tc = parsed.toolCall ?? AcpPermissionToolCallWire {}
+            let call_id = if tc.toolCallId.is_empty() { "acp-perm-${std.sync.next_unique_id()}" } else { tc.toolCallId.clone() }
+            let tool_name = if tc.title.is_empty() { "acp_permission" } else { tc.title.clone() }
+            let args_json = if tc.rawInput.is_null() { params_raw.clone() } else { tc.rawInput.encode() }
+            TurnControl.request_confirm(call_id, tool_name, args_json)
+        } else {
+            false
+        }
+        rpc.reply(req.id, acp_permission_result(params_raw, granted))
     } else {
         rpc.reply_error(req.id, -32601i32, "method not supported by falq: ${req.method}")
     }
 }
 
 /// Waits for the response to `id`, ignoring notifications. Used only while setting a session up.
-priv fn acp_await(mut rpc: StdioRpc, id: jsonrpc.Id, deadline: u64) -> str needs { std.sys.Clock, TurnAbort } fails { LlmError } {
+priv fn acp_await(mut rpc: StdioRpc, id: jsonrpc.Id, deadline: u64) -> str needs { std.sys.Clock, TurnAbort, TurnControl } fails { LlmError } {
     loop {
         if std.sys.Clock.now() >= deadline {
             fail LlmError { status: 504u64, message: "acp agent timed out while starting: ${rpc.log_tail()}" }
         }
-        if TurnAbort.requested() {
+        if TurnAbort.requested() || TurnControl.is_cancelled() {
             fail LlmError { status: 499u64, message: "turn cancelled" }
         }
         match rpc.poll(ACP_POLL_MS) {
             .Idle => {}
             .Closed { reason } => fail LlmError { status: 502u64, message: "acp agent closed: ${reason}" }
             .Message { message } => match message {
-                .Request { request } => answer_agent_request(mut rpc, request, false)
+                .Request { request } => answer_agent_request(mut rpc, request, false, false)
                 .Notification { .. } => {}
                 .Response { response } => if response.id == id {
                     match response.outcome {
@@ -309,22 +367,25 @@ priv fn acp_request(mut rpc: StdioRpc, method: str, params_json: str) -> jsonrpc
     }
 }
 
-priv fn acp_session_params(cwd: str, session_id: str) -> str {
+priv fn acp_session_params(cwd: str, session_id: str, mcp_servers_json: str) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     if !session_id.is_empty() {
         w.field_str("sessionId", session_id)
     }
     w.field_str("cwd", cwd)
-    w.key("mcpServers")
-    w.begin_array()
-    w.end_array()
+    let raw_mcp = if mcp_servers_json.trim().starts_with("[") { mcp_servers_json.clone() } else { "[]" }
+    if (try w.field_raw("mcpServers", raw_mcp)) is .Err(_) {
+        w.key("mcpServers")
+        w.begin_array()
+        w.end_array()
+    }
     w.end_object()
     w.finish()
 }
 
 /// Initializes the agent and opens a session, resuming `req.session_id` when the agent still has it.
-priv fn acp_handshake(mut rpc: StdioRpc, req: AcpTurnRequest) -> str needs { std.sys.Clock, TurnAbort } fails { LlmError } {
+priv fn acp_handshake(mut rpc: StdioRpc, req: AcpTurnRequest) -> str needs { std.sys.Clock, TurnAbort, TurnControl } fails { LlmError } {
     let deadline = std.sys.Clock.now() + ACP_START_MS * 1000000u64
     let init_id = acp_request(
         mut rpc,
@@ -337,11 +398,11 @@ priv fn acp_handshake(mut rpc: StdioRpc, req: AcpTurnRequest) -> str needs { std
     } catch {
         std.json.Bad { .. } => fail LlmError { status: 502u64, message: "acp agent sent a malformed initialize result" }
     }
-    if init.protocolVersion != ACP_PROTOCOL_VERSION {
-        fail LlmError { status: 502u64, message: "acp agent speaks protocol ${init.protocolVersion}, falq speaks ${ACP_PROTOCOL_VERSION}" }
+    if init.protocolVersion < ACP_PROTOCOL_VERSION {
+        fail LlmError { status: 502u64, message: "acp agent speaks protocol ${init.protocolVersion}, falq requires >= ${ACP_PROTOCOL_VERSION}" }
     }
     if init.agentCapabilities.loadSession && !req.session_id.is_empty() {
-        let load_id = acp_request(mut rpc, "session/load", acp_session_params(req.launch.cwd, req.session_id))?
+        let load_id = acp_request(mut rpc, "session/load", acp_session_params(req.launch.cwd, req.session_id, req.mcp_servers_json))?
         let loaded: Result<str, LlmError> = try acp_await(mut rpc, load_id, deadline)
         match loaded {
             .Ok(raw) => {
@@ -353,7 +414,7 @@ priv fn acp_handshake(mut rpc: StdioRpc, req: AcpTurnRequest) -> str needs { std
             }
         }
     }
-    let new_id = acp_request(mut rpc, "session/new", acp_session_params(req.launch.cwd, ""))?
+    let new_id = acp_request(mut rpc, "session/new", acp_session_params(req.launch.cwd, "", req.mcp_servers_json))?
     let raw = acp_await(mut rpc, new_id, deadline)?
     let opened = try {
         std.json.decode<AcpSessionWire>(raw)?.sessionId
@@ -367,31 +428,47 @@ priv fn acp_handshake(mut rpc: StdioRpc, req: AcpTurnRequest) -> str needs { std
     opened
 }
 
-/// Applies the thread's model when the agent exposes a model option; other agents keep their default.
-priv fn acp_select_model(mut rpc: StdioRpc, session_id: str, session_json: str, model: str, deadline: u64) needs { std.sys.Clock, TurnAbort } fails { LlmError } {
+/// Applies the thread's model when the agent exposes a model config option or `models` block.
+priv fn acp_select_model(mut rpc: StdioRpc, session_id: str, session_json: str, model: str, deadline: u64) needs { std.sys.Clock, TurnAbort, TurnControl } fails { LlmError } {
     if model.is_empty() {
         return
     }
-    let options = try {
-        std.json.decode<AcpSessionWire>(session_json)?.configOptions
+    let parsed = try {
+        std.json.decode<AcpSessionWire>(session_json)?
     } catch {
-        std.json.Bad { .. } => []
+        std.json.Bad { .. } => AcpSessionWire {}
     }
-    for o in options {
-        if o.category == "model" && (o.currentValue.as_str() ?? "") != model {
-            let w = std.json.Writer.new()
-            w.begin_object()
-            w.field_str("sessionId", session_id)
-            w.field_str("configId", o.id)
-            w.field_str("value", model)
-            w.end_object()
-            let id = acp_request(mut rpc, "session/set_config_option", w.finish())?
-            let _ = acp_await(mut rpc, id, deadline)?
+    let set_via_config = false
+    for o in parsed.configOptions {
+        if o.category == "model" {
+            set_via_config = true
+            if (o.currentValue.as_str() ?? "") != model {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("sessionId", session_id)
+                w.field_str("configId", o.id)
+                w.field_str("value", model)
+                w.end_object()
+                let id = acp_request(mut rpc, "session/set_config_option", w.finish())?
+                let _ = acp_await(mut rpc, id, deadline)?
+            }
+        }
+    }
+    if !set_via_config && parsed.models is .Some(ms) && ms.currentModelId != model {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("sessionId", session_id)
+        w.field_str("modelId", model)
+        w.end_object()
+        let id = acp_request(mut rpc, "session/set_model", w.finish())?
+        let set_res: Result<str, LlmError> = try acp_await(mut rpc, id, deadline)
+        if set_res is .Err(e) && e.status != 500u64 {
+            fail e
         }
     }
 }
 
-pub fn AcpSession.start(req: AcpTurnRequest) -> AcpSession needs { std.sys.Process, std.sys.Clock, TurnAbort } fails { LlmError } {
+pub fn AcpSession.start(req: AcpTurnRequest) -> AcpSession needs { std.sys.Process, std.sys.Clock, TurnAbort, TurnControl } fails { LlmError } {
     let rpc = try {
         StdioRpc.spawn(req.launch)?
     } catch {
@@ -413,7 +490,7 @@ pub fn AcpSession.start(req: AcpTurnRequest) -> AcpSession needs { std.sys.Proce
 }
 
 /// Whether the agent can take another prompt in `cwd`.
-priv fn AcpSession.usable(mut s: AcpSession, cwd: str) -> bool {
+priv fn AcpSession.usable(mut s: AcpSession, cwd: str) -> bool needs { TurnControl } {
     if !s.healthy || s.cwd != cwd {
         return false
     }
@@ -423,7 +500,7 @@ priv fn AcpSession.usable(mut s: AcpSession, cwd: str) -> bool {
             .Idle => return true
             .Closed { .. } => return false
             .Message { message } => if message is .Request { request } {
-                answer_agent_request(mut s.rpc, request, false)
+                answer_agent_request(mut s.rpc, request, false, false)
             }
         }
     }
@@ -489,7 +566,7 @@ priv fn AcpSession.finish_tool(mut s: AcpSession, u: AcpUpdateWire) needs { Even
 
 /// Runs one turn. On abort or timeout the agent gets `session/cancel` and a short grace period;
 /// if it does not finish in time the session is left unusable.
-pub fn AcpSession.prompt(mut s: AcpSession, req: AcpTurnRequest) -> ExternalTurnResult needs { std.sys.Clock, EventSink, TurnAbort } fails { LlmError } {
+pub fn AcpSession.prompt(mut s: AcpSession, req: AcpTurnRequest) -> ExternalTurnResult needs { std.sys.Clock, EventSink, TurnAbort, TurnControl } fails { LlmError } {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("sessionId", s.session_id)
@@ -515,7 +592,7 @@ pub fn AcpSession.prompt(mut s: AcpSession, req: AcpTurnRequest) -> ExternalTurn
                 fail why.clone()
             }
         } else {
-            let aborted = TurnAbort.requested()
+            let aborted = TurnAbort.requested() || TurnControl.is_cancelled()
             if aborted || now >= deadline {
                 stopping = .Some(if aborted {
                     LlmError { status: 499u64, message: "turn cancelled" }
@@ -545,7 +622,7 @@ pub fn AcpSession.prompt(mut s: AcpSession, req: AcpTurnRequest) -> ExternalTurn
                 .Request { request } => if stopping is .Some(_) && request.method == "session/request_permission" {
                     s.rpc.reply(request.id, "{\"outcome\":{\"outcome\":\"cancelled\"}}")
                 } else {
-                    answer_agent_request(mut s.rpc, request, req.auto_approve)
+                    answer_agent_request(mut s.rpc, request, req.auto_approve, req.interactive_confirm)
                 }
                 .Response { response } => if response.id == id {
                     return s.finish_turn(response, text, stopping)?
@@ -591,7 +668,7 @@ priv fn AcpSession.finish_turn(s: AcpSession, resp: jsonrpc.Response, text: str,
 
 /// Runs one turn on the thread's live agent, starting or restarting the process when needed, and
 /// keeps a healthy session for the next turn.
-pub fn run_acp_turn(req: AcpTurnRequest) -> ExternalTurnResult needs { std.sys.Process, std.sys.Clock, EventSink, TurnAbort, AcpSessions } fails { LlmError } {
+pub fn run_acp_turn(req: AcpTurnRequest) -> ExternalTurnResult needs { std.sys.Process, std.sys.Clock, EventSink, TurnAbort, TurnControl, AcpSessions } fails { LlmError } {
     let held = AcpSessions.checkout(req.thread_id, req.harness)
     if held is .Some(h) {
         let ok = std.hot.try_with_box_mut<AcpSession, bool>(h, { mut s => s.usable(req.launch.cwd) }) ?? false

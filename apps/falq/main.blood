@@ -18,6 +18,7 @@ priv fn llm_endpoints(cfg: store.Config, session_id: str) -> Vec<agent.LlmEndpoi
             session_id: session_id.clone(),
             enable_tools: true,
             provider: agent.LlmProvider.from_kind(ep.kind),
+            pricing_overrides: cfg.pricing.clone(),
         })
     }
     out
@@ -60,6 +61,7 @@ pub fn main() -> u8 {
                         std.Malformed { .. } => .None
                         toml.Error { .. } => .None
                     }
+                    let loaded_cfg = cfg_opt ?? store.Config.default_config()
                     provide { std.tasks.PoolTasks, pty.PtySys, std.os.Libc } {
                         serve_falq(
                             ServeSettings {
@@ -67,7 +69,9 @@ pub fn main() -> u8 {
                                 access_key: std.sys.Env.var("FALQ_ACCESS_KEY") ?? "",
                                 jwt_secret: resolve_jwt_secret(),
                                 vault_key: resolve_vault_key_bytes(),
-                                endpoints: if cfg_opt is .Some(c) { llm_endpoints(c, "falq-server-session") } else { [] },
+                                endpoints: llm_endpoints(loaded_cfg, "falq-server-session"),
+                                config: loaded_cfg,
+                                db_path: db_path,
                             },
                             shared,
                         )?

@@ -5,12 +5,14 @@ namespace falq
 /// Everything a worker needs to run a turn. HTTP handlers and workers borrow one instance.
 pub linear struct FalqRuntime {
     pub db: std.sync.Shared<std.sync.Mutex<store.Store>>
+    pub readers: Option<store.ReaderPool>
     pub hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>
     pub subagents: std.sync.Shared<std.sync.Mutex<agent.SubagentHubState>>
     pub vec_cache: std.sync.Shared<std.sync.Mutex<store.VectorCache>>
     pub mem_sink: std.sync.Sink<MemoryJob>
     pub turns: agent.TurnRuntime
     pub jwt_secret: str
+    pub config: store.Config
 }
 
 pub fn FalqRuntime.open(
@@ -20,6 +22,8 @@ pub fn FalqRuntime.open(
     jwt_secret: str,
     workers: u64 = agent.TURN_WORKERS,
     move sink_opt: Option<std.sync.Sink<MemoryJob>> = .None,
+    config: store.Config = store.Config.default_config(),
+    db_path: str = "",
 ) -> FalqRuntime needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
     let mem_sink = match move sink_opt {
         .Some(s) => move s
@@ -32,6 +36,11 @@ pub fn FalqRuntime.open(
     }
     errdefer { std.sync.Sink.release<MemoryJob>(move mem_sink) }
     let turns = agent.TurnRuntime.new(workers)?
+    let readers: Option<store.ReaderPool> = if !db_path.is_empty() && db_path != ":memory:" {
+        (try store.ReaderPool.open(db_path, 4u64)).ok()
+    } else {
+        .None
+    }
     let vc_raw = store.VectorCache.new()
     let _ = std.sync.Shared.with_mutex<store.Store, u64>(db, { mut s =>
         (try vc_raw.warm_from_store(mut s)).ok() ?? 0u64
@@ -39,25 +48,34 @@ pub fn FalqRuntime.open(
     let vec_cache = std.sync.Shared.new_mutex<store.VectorCache>(move vc_raw)
     FalqRuntime {
         db: db.share(),
+        readers: move readers,
         hub: hub.share(),
         subagents: subagents.share(),
         vec_cache: move vec_cache,
         mem_sink: move mem_sink,
         turns: move turns,
         jwt_secret: jwt_secret.clone(),
+        config: config.clone(),
     }
 }
 
 /// Another handle to the same runtime. Every handle needs its own `close`.
 pub fn FalqRuntime.share(fx: FalqRuntime) -> FalqRuntime {
+    let readers_copy: Option<store.ReaderPool> = if fx.readers is .Some(r) {
+        .Some(r.share())
+    } else {
+        .None
+    }
     FalqRuntime {
         db: fx.db.share(),
+        readers: move readers_copy,
         hub: fx.hub.share(),
         subagents: fx.subagents.share(),
         vec_cache: fx.vec_cache.share(),
         mem_sink: std.sync.Sink.share<MemoryJob>(fx.mem_sink),
         turns: fx.turns.share(),
         jwt_secret: fx.jwt_secret.clone(),
+        config: fx.config.clone(),
     }
 }
 
@@ -76,8 +94,11 @@ pub fn FalqRuntime.close_cell(move cell: std.sync.Shared<std.sync.Mutex<FalqRunt
 }
 
 pub fn FalqRuntime.close(move fx: FalqRuntime) needs { std.sys.Fs } {
-    let FalqRuntime { db, hub, subagents, vec_cache, mem_sink, turns, .. } = move fx
+    let FalqRuntime { db, readers, hub, subagents, vec_cache, mem_sink, turns, .. } = move fx
     agent.TurnRuntime.close(move turns)
+    if move readers is .Some(rp) {
+        store.ReaderPool.close(move rp)
+    }
     std.sync.Sink.release<MemoryJob>(move mem_sink)
     std.sync.Shared.release_mutex<store.VectorCache>(move vec_cache)
     std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents)
@@ -649,21 +670,27 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob) -> agent.TurnOutcome need
         job.prompt.clone()
     }
 
-    if is_external_harness(harness) {
-        return run_external_turn(
-            ExternalTurn {
-                harness: harness,
-                thread_id: id,
-                cwd: cwd,
-                thread: thr,
-                op_id: job.op_id.clone(),
-                prompt: prompt,
-                model: o.model.clone(),
-                interaction_mode: o.interaction_mode.clone(),
-            },
-            fx.db,
-            fx.hub,
-        )?
+    if is_external_harness(harness, fx.config) {
+        return provide { agent.HubEventSink(id.clone(), fx.hub) } {
+            provide { agent.RuntimeTurnControl(fx.turns, fx.db, fx.hub, id.clone(), job.turn_id.clone()) } {
+                run_external_turn(
+                    ExternalTurn {
+                        harness: harness,
+                        thread_id: id,
+                        turn_id: job.turn_id.clone(),
+                        cwd: cwd,
+                        thread: thr,
+                        op_id: job.op_id.clone(),
+                        prompt: prompt,
+                        model: o.model.clone(),
+                        interaction_mode: o.interaction_mode.clone(),
+                        config: fx.config.clone(),
+                    },
+                    fx.db,
+                    fx.hub,
+                )?
+            }
+        }
     }
 
     let role = if is_subagent {
@@ -711,13 +738,13 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob) -> agent.TurnOutcome need
     provide { agent.HubEventSink(sink_thread, fx.hub), SqliteStepStore(fx.db) } {
         provide { agent.RuntimeTurnControl(fx.turns, fx.db, fx.hub, id, job.turn_id) } {
             if !is_remote {
-                provide { FalqServerTools(cell, job) } {
+                provide { FalqServerTools(cell, job, false) } {
                     agent.run_turn_durable(req, job.turn_id, hist_msgs.view_of())?
                 }
             } else {
                 let token = store.mint_falq_jwt(fx.jwt_secret, "falq-primary", "node", wall_ms() / 1000i64, 300i64) ?? ""
                 provide { agent.RemoteNodeTools(machine_id, endpoint, token) } {
-                    provide { FalqServerTools(cell, job) } {
+                    provide { FalqServerTools(cell, job, true) } {
                         agent.run_turn_durable(req, job.turn_id, hist_msgs.view_of())?
                     }
                 }

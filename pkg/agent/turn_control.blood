@@ -1,7 +1,7 @@
 /// Mid-turn control seam for `run_turn_durable`: cancellation, steering, and human approval.
 namespace agent
 
-pub service TurnControl {
+pub service TurnControl default NoopTurnControl {
     /// True once the turn has been told to stop.
     fn is_cancelled() -> bool
     /// Takes the steering messages that arrived since the last call.

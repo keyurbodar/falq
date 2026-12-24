@@ -76,6 +76,7 @@ pub enum Event {
     /// Discard the deltas of the current step: a retry or fallback is about to resend them.
     StreamReset
     ToolStarted { call_id: str, name: str, args_json: str }
+    ToolOutputDelta { call_id: str, name: str, chunk: str, is_stderr: bool }
     ToolFinished { call_id: str, name: str, output: str, blocked: bool }
     TurnFinished { text: str, steps: u64, usage: TokenUsage }
     ConfirmRequested { call_id: str, tool: str, args_json: str }

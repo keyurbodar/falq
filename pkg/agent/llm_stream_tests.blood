@@ -41,6 +41,7 @@ priv layer LogSink(log: std.sync.Shared<std.sync.Mutex<SinkLog>>): EventSink {
             .ThinkingDelta { text } => "think:${text}"
             .StreamReset => "reset"
             .ToolStarted { name, args_json, .. } => "tool:${name}:${args_json}"
+            .ToolOutputDelta { name, chunk, .. } => "tool_out:${name}:${chunk}"
             .ToolFinished { name, .. } => "done:${name}"
             .TurnFinished { .. } => "finished"
             .ConfirmRequested { tool, .. } => "confirm:${tool}"
@@ -344,4 +345,67 @@ test "provider detection, explicit override, and exact tiered pricing" {
     assert cost_micro_usd("gemini-3.8-flash", m, 1798761599i64) == 750000i64
     assert cost_micro_usd("gemini-3.8-flash", m, 1798761600i64) == 1500000i64
     assert cost_micro_usd("never-heard-of-it", m, 0i64) == 0i64
+
+    // Custom [pricing.<model>] overrides from config.toml work for brand-new models.
+    let cfg = store.Config.parse_toml("""
+[pricing.future-model-9]
+input = "1.50"
+output = "6.00"
+""")?
+    let t_new = BilledTokens { input: 1000000i64, output: 500000i64 }
+    assert cost_micro_usd_with_overrides("provider/future-model-9", t_new, 0i64, cfg.pricing) == 4500000i64
+}
+
+test "dynamic model catalog discovers OpenAI, Anthropic, and Gemini models live" {
+    let stub = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(
+            .Get,
+            .Exact { path: "/oa/v1/models" },
+            200u16,
+            json_headers()?,
+            std.bytes.of_str("{\"data\":[{\"id\":\"gpt-7-preview\",\"owned_by\":\"openai\"}]}"),
+        ))
+        .with_route(http.StubRoute.ok(
+            .Get,
+            .Exact { path: "/an/v1/models" },
+            200u16,
+            json_headers()?,
+            std.bytes.of_str("{\"data\":[{\"id\":\"claude-opus-6\",\"display_name\":\"Claude Opus 6\"}]}"),
+        ))
+        .with_route(http.StubRoute.ok(
+            .Get,
+            .Exact { path: "/gm/v1beta/models" },
+            200u16,
+            json_headers()?,
+            std.bytes.of_str("{\"models\":[{\"name\":\"models/gemini-5-pro\",\"displayName\":\"Gemini 5 Pro\"}]}"),
+        ))
+    let cfg = store.Config.parse_toml("""
+[models.providers.openai]
+kind = "openai"
+base_url = "https://stub.test/oa/v1"
+api_key = "sk-test"
+
+[models.providers.anthropic]
+kind = "anthropic"
+base_url = "https://stub.test/an/v1"
+api_key = "ant-test"
+
+[models.providers.gemini]
+kind = "gemini"
+base_url = "https://stub.test/gm/v1beta"
+api_key = "gem-test"
+""")?
+    provide { http.Client.Stub(stub) } {
+        let models = discover_all_models(cfg)
+        assert models.len() == 3u64
+        let has_oa = false
+        let has_an = false
+        let has_ge = false
+        for m in models {
+            if m.id == "openai/gpt-7-preview" { has_oa = true }
+            if m.id == "anthropic/claude-opus-6" && m.display_name == "Claude Opus 6" { has_an = true }
+            if m.id == "gemini/gemini-5-pro" && m.display_name == "Gemini 5 Pro" { has_ge = true }
+        }
+        assert has_oa && has_an && has_ge
+    }
 }

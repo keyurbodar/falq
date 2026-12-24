@@ -200,6 +200,41 @@ pub struct McpSearchReply {
 }
 
 @derive(std.Json, Eq, Show)
+pub struct McpResourcesReply {
+    pub resources: Vec<agent.McpResource>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct McpReadResourceRequest {
+    pub server: str
+    pub uri: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct McpPromptsReply {
+    pub prompts: Vec<agent.McpPrompt>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct McpGetPromptRequest {
+    pub server: str
+    pub name: str
+    pub args_json: str = "{}"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct McpTextReply {
+    pub ok: bool
+    pub content: str = ""
+    pub error: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ModelsCatalogReply {
+    pub models: Vec<agent.CatalogModel>
+}
+
+@derive(std.Json, Eq, Show)
 pub struct PluginsReply {
     pub plugins: Vec<agent.PluginManifest>
 }

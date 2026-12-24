@@ -4,7 +4,7 @@ namespace store
 
 pub linear struct ReaderPool {
     priv readers: Vec<std.sync.Shared<std.sync.Mutex<bsqlite.Database>>>
-    priv cursor: std.sync.Atomic<u64>
+    priv cursor: std.sync.Shared<std.sync.Atomic<u64>>
 }
 
 pub fn ReaderPool.open(path: str, size: u64 = 4u64) -> ReaderPool needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -22,7 +22,19 @@ pub fn ReaderPool.open(path: str, size: u64 = 4u64) -> ReaderPool needs { std.sy
     }
     ReaderPool {
         readers: move readers,
-        cursor: std.sync.Atomic.new<u64>(0u64),
+        cursor: std.sync.Shared.new_atomic<u64>(0u64),
+    }
+}
+
+/// Another handle to the same concurrent WAL reader pool. Every handle needs its own `close`.
+pub fn ReaderPool.share(p: ReaderPool) -> ReaderPool {
+    let cloned: Vec<std.sync.Shared<std.sync.Mutex<bsqlite.Database>>> = Vec.with_capacity(p.readers.len())
+    for r in p.readers {
+        cloned.push(r.share())
+    }
+    ReaderPool {
+        readers: move cloned,
+        cursor: p.cursor.share(),
     }
 }
 
@@ -31,15 +43,40 @@ pub fn ReaderPool.len(p: ReaderPool) -> u64 {
 }
 
 pub fn ReaderPool.close(move p: ReaderPool) needs { std.sys.Fs } {
-    let ReaderPool { readers, .. } = move p
+    let ReaderPool { readers, cursor } = move p
+    std.sync.Shared.release_atomic<u64>(move cursor)
     for r in move readers {
         std.sync.Shared.release_mutex_with<bsqlite.Database>(move r) { move db => bsqlite.Database.close(move db) }
     }
 }
 
 priv fn ReaderPool.pick(p: ReaderPool) -> u64 {
-    let idx = p.cursor.fetch_add(1u64, std.sync.Ordering.Relaxed)
+    let idx = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(p.cursor, { a => a.fetch_add(1u64, std.sync.Ordering.Relaxed) })
     idx % p.readers.len()
+}
+
+pub fn ReaderPool.get_thread(p: ReaderPool, id: str) -> Option<ThreadRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let slot = p.pick()
+    let res: Result<Option<ThreadRow>, bsqlite.Error> = std.sync.Shared.with_mutex<bsqlite.Database, Result<Option<ThreadRow>, bsqlite.Error>>(p.readers[slot]) { mut db =>
+        try {
+            let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
+            let rs = db.query_params(
+                "SELECT id, title, cwd, model, harness, machine_id, interaction_mode, runtime_mode, status, brief, provider_session_ids_json, created_at, updated_at FROM threads WHERE id = ?",
+                params.view_of(),
+            )?
+            if rs.rows.is_empty() {
+                .Ok(.None)
+            } else {
+                .Ok(.Some(decode_thread_row(rs.rows[0].vals.view_of())))
+            }
+        } catch {
+            err => .Err(err)
+        }
+    }
+    match res {
+        .Ok(row) => row
+        .Err(err) => fail err
+    }
 }
 
 pub fn ReaderPool.list_threads(p: ReaderPool, limit: i64) -> Vec<ThreadRow> needs { std.sys.Fs } fails { bsqlite.Error } {

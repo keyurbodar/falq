@@ -15,6 +15,12 @@ priv struct McpCallToolArgs {
 }
 
 @derive(std.Json)
+priv struct McpResourceReadArgs {
+    pub server: str
+    pub uri: str
+}
+
+@derive(std.Json)
 priv struct DelegateToolArgs {
     pub task_id: str
     pub prompt: str
@@ -46,11 +52,39 @@ priv struct CoreMemorySetToolArgs {
     pub content: str
 }
 
+@derive(std.Json)
+priv struct BashStreamToolArgs {
+    pub command: str
+    pub cwd: str = ""
+    pub timeout_ms: u64 = 15000u64
+}
+
 /// Tools that need the server, on top of whichever `ToolRunner` runs the native ones. `job` is the calling turn.
-pub layer FalqServerTools(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, job: agent.TurnJob): agent.ToolRunner needs { std.sys.Fs, std.sys.Clock, agent.ToolRunner, agent.McpTools, agent.Embedder } {
+pub layer FalqServerTools(
+    cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
+    job: agent.TurnJob,
+    is_remote: bool,
+): agent.ToolRunner needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout, agent.ToolRunner, agent.McpTools, agent.Embedder } {
     fn execute(call: agent.ToolCall) -> str fails { agent.ToolError } {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
+        if call.name == "bash" && !is_remote {
+            let args = try {
+                std.json.decode<BashStreamToolArgs>(call.args_json)?
+            } catch {
+                std.json.Bad { .. } => fail agent.ToolError { tool: "bash", message: "invalid json args" }
+            }
+            let sink_thread = if !job.options.parent_thread_id.is_empty() {
+                job.options.parent_thread_id.clone()
+            } else {
+                job.thread_id.clone()
+            }
+            return provide { agent.HubEventSink(sink_thread, fx.hub) } {
+                provide { agent.RuntimeTurnControl(fx.turns, fx.db, fx.hub, job.thread_id.clone(), job.turn_id.clone()) } {
+                    agent.run_bash_streaming(call.id, args.command, args.cwd, args.timeout_ms)?
+                }
+            }
+        }
         if call.name == "mcp_tool_search" {
             let args = try {
                 std.json.decode<McpSearchToolArgs>(call.args_json)?
@@ -86,6 +120,14 @@ pub layer FalqServerTools(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, jo
                 std.json.Bad { .. } => fail agent.ToolError { tool: "mcp_tool_call", message: "invalid json args" }
             }
             return agent.McpTools.call(args.server, args.name, if args.arguments.is_null() { "{}" } else { args.arguments.encode() })?
+        }
+        if call.name == "mcp_resource_read" {
+            let args = try {
+                std.json.decode<McpResourceReadArgs>(call.args_json)?
+            } catch {
+                std.json.Bad { .. } => fail agent.ToolError { tool: "mcp_resource_read", message: "invalid json args" }
+            }
+            return agent.McpTools.read_resource(args.server, args.uri)?
         }
         if call.name == "delegate_task" {
             let args = try {

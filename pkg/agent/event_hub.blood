@@ -16,6 +16,14 @@ priv struct ToolStartWire {
 }
 
 @derive(std.Json)
+priv struct ToolOutputDeltaWire {
+    pub call_id: str
+    pub name: str
+    pub chunk: str
+    pub is_stderr: bool
+}
+
+@derive(std.Json)
 priv struct ToolEndWire {
     pub call_id: str
     pub name: str
@@ -251,6 +259,15 @@ pub layer HubEventSink(
                     call_id: call_id.clone(),
                     name: name.clone(),
                     args_json: args_json.clone(),
+                }),
+            )
+            .ToolOutputDelta { call_id, name, chunk, is_stderr } => (
+                "tool_output_delta",
+                std.json.encode(ToolOutputDeltaWire {
+                    call_id: call_id.clone(),
+                    name: name.clone(),
+                    chunk: chunk.clone(),
+                    is_stderr: is_stderr,
                 }),
             )
             .ToolFinished { call_id, name, output: _, blocked } => (

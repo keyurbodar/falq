@@ -17,33 +17,69 @@ priv fn watch_kind_str(k: watch.Kind) -> str {
     }
 }
 
-/// Polls `root_dir` using `pkg/watch.Watch` until `stop` is flagged, publishing each coalesced
-/// change to `workspace:<workspace_id>` and `app:events`.
-pub fn run_workspace_watch(
-    workspace_id: str,
-    root_dir: str,
+priv fn match_workspace_id(path: str, roots: [(str, str)]) -> str {
+    let best_id = "default"
+    let best_len: u64 = 0u64
+    for (root, id) in roots {
+        if path.starts_with(root) && root.len() >= best_len {
+            best_len = root.len()
+            best_id = id.clone()
+        }
+    }
+    best_id
+}
+
+/// Dynamically watches every project registered in `Store.list_projects()` (plus an optional
+/// `fallback_dir`), auto-attaching newly added projects and publishing coalesced events to
+/// `workspace:<project_id>` and `app:events`.
+pub fn run_multi_project_watch(
+    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    fallback_dir: str,
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
 ) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, http.SseHub, agent.LiveFanout } {
     let w_res: Result<watch.Watch, std.sys.IoError> = try watch.Watch.open(watch.Config.opencode())
     let .Ok(w) = w_res else { return }
     defer { w.close() }
-    if w.attach(root_dir) is .None {
-        return
+    let roots: Vec<(str, str)> = []
+    if !fallback_dir.is_empty() && w.attach(fallback_dir) is .Some(_) {
+        roots.push((fallback_dir.clone(), "default"))
     }
-    let topic = "workspace:${workspace_id}"
     let batch: Vec<watch.Event> = Vec.with_capacity(32u64)
+    let ticks: u64 = 0u64
     while !std.sync.Shared.with<std.sync.Atomic<bool>, bool>(stop, { a => a.load(std.sync.Ordering.Acquire) }) {
+        if ticks % 10u64 == 0u64 {
+            let projects = std.sync.Shared.with_mutex<store.Store, Vec<store.ProjectRow>>(db_ref, { mut s =>
+                s.list_projects() ?? []
+            })
+            for p in projects {
+                if p.cwd.is_empty() {
+                    continue
+                }
+                let seen = for (r, _) in roots {
+                    if r == p.cwd {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !seen && w.attach(p.cwd) is .Some(_) {
+                    roots.push((p.cwd.clone(), p.id.clone()))
+                }
+            }
+        }
+        ticks += 1u64
         batch.clear()
         let n = (try w.next_batch(mut batch, 200u64)).ok() ?? 0u64
         if n > 0u64 {
             for ev in batch {
+                let ws_id = match_workspace_id(ev.path, roots.view_of())
                 let payload = std.json.encode(WorkspaceChangeEvent {
-                    workspace_id: workspace_id.clone(),
+                    workspace_id: ws_id.clone(),
                     path: ev.path.clone(),
                     kind: watch_kind_str(ev.kind),
                 })
-                agent.publish_live(hub, topic, "workspace_changed", payload)
+                agent.publish_live(hub, "workspace:${ws_id}", "workspace_changed", payload)
                 agent.publish_live(hub, agent.APP_EVENTS_TOPIC, "workspace_changed", payload)
             }
         }

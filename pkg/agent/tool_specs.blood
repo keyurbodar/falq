@@ -66,6 +66,11 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
             params_json: "{\"type\":\"object\",\"properties\":{\"server\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"arguments\":{\"type\":\"object\"}},\"required\":[\"name\"]}",
         },
         ToolSpec {
+            name: "mcp_resource_read",
+            description: "Read a resource exposed by an MCP server by server name and resource URI.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"server\":{\"type\":\"string\"},\"uri\":{\"type\":\"string\"}},\"required\":[\"server\",\"uri\"]}",
+        },
+        ToolSpec {
             name: "memory_search",
             description: "Search episodic and archival memory across past turns and saved facts using hybrid lexical + semantic recall.",
             params_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\"]}",

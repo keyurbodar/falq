@@ -1,18 +1,32 @@
 /// Tests for Sprint 4 live workspace watcher (`pkg/watch`) and safe direct-argv git worktree guards.
 namespace falq
 
-test "run_workspace_watch publishes live inotify file changes to workspace and app topics" {
+test "run_multi_project_watch publishes live inotify file changes for registered projects" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
         let td = std.r#test.TempDir.with_prefix("falq-ws-watch")?
         defer { td.close() ?? () }
         let dir = td.path()
+        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        let seeded = std.sync.Shared.with_mutex<store.Store, bool>(shared, { mut s =>
+            (try s.upsert_project(store.ProjectRow {
+                id: "proj-1",
+                name: "Demo",
+                cwd: dir.clone(),
+                machine_id: "local",
+                setup_script: "",
+                created_at: 1i64,
+                updated_at: 1i64,
+            })).is_ok()
+        })
+        assert seeded
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("w-epoch")?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let stop = std.sync.Shared.new_atomic<bool>(false)
         defer { std.sync.Shared.release_atomic<bool>(move stop) }
 
         let saw = scope {
-            let t = fork { run_workspace_watch("proj-1", dir, hub, stop) }
+            let t = fork { run_multi_project_watch(shared, "", hub, stop) }
             std.sys.Clock.sleep(std.time.millis(80i64))
             let wrote = (try std.sys.Fs.write_atomic("${dir}/hello.txt", std.bytes.of_str("hi").view_of())).is_ok()
             let got = false

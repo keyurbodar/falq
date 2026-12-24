@@ -805,7 +805,7 @@ priv fn bytes_text(move b: std.bytes.Bytes) -> str {
 }
 
 /// Turns a completed stream into a reply, or reports why it is not one.
-pub fn StreamAcc.finish(move a: StreamAcc, model: str, unix_sec: i64) -> LlmReply fails { LlmError } {
+pub fn StreamAcc.finish(move a: StreamAcc, model: str, unix_sec: i64, overrides: Map<str, store.ModelPriceConfig> = Map.new()) -> LlmReply fails { LlmError } {
     let StreamAcc { origin, id_salt: _, text, thinking, calls, reasoning, tokens, reported_cost, finish, refusal, done } = move a
     if !done {
         fail LlmError { status: 502u64, message: "unexpected eof before the provider finished its reply" }
@@ -842,7 +842,7 @@ pub fn StreamAcc.finish(move a: StreamAcc, model: str, unix_sec: i64) -> LlmRepl
             input_tokens: tokens.prompt_total(),
             output_tokens: tokens.output,
             cache_read_tokens: tokens.cache_read,
-            cost_micro_usd: reported_cost ?? cost_micro_usd(model, tokens, unix_sec),
+            cost_micro_usd: reported_cost ?? cost_micro_usd_with_overrides(model, tokens, unix_sec, overrides),
         },
         reasoning: blocks,
     }

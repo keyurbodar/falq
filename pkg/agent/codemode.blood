@@ -1,0 +1,518 @@
+/// Code Mode: the model writes one program that calls many tools, instead of one tool call per LLM step.
+///
+/// Two engines share one result shape. [[run_codemode_dag]] runs a declared dependency graph of tool
+/// calls in Blood, a wave of independent steps at a time. [[run_codemode_js]] runs model-written
+/// JavaScript under `bun` or `node`, with tools reached over newline-delimited JSON-RPC on stdio.
+namespace agent
+
+/// Output past this many bytes is cut, and the result says so.
+pub const MAX_CODEMODE_OUTPUT_BYTES: u64 = 51200u64
+/// The longest a JavaScript program may run, whatever it asks for.
+pub const MAX_CODEMODE_TIMEOUT_MS: u64 = 300000u64
+priv const DEFAULT_CODEMODE_TIMEOUT_MS: u64 = 30000u64
+priv const CODEMODE_POLL_MS: u64 = 20u64
+priv const CODEMODE_PROBE_MS: u64 = 5000u64
+/// The only environment a JavaScript child gets besides the runtime's own directory: no API keys, no vault key.
+priv const CODEMODE_BASE_PATH: str = "/usr/local/bin:/usr/bin:/bin"
+priv const CODEMODE_TOOL: str = "codemode"
+
+@derive(std.Json, Eq, Show)
+pub struct CodemodeToolMeta {
+    pub name: str
+    pub description: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CodemodeCallRecord {
+    pub name: str
+    /// `ok` or `error`.
+    pub status: str
+    pub duration_ms: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CodemodeResult {
+    pub value_json: str = "null"
+    pub output: str = ""
+    pub logs: Vec<str> = []
+    pub truncated: bool = false
+    pub calls: Vec<CodemodeCallRecord> = []
+    pub store_json: str = "{}"
+}
+
+/// One tool call in a graph. `args_json` may name an earlier step's output as `{{step.<id>}}`.
+@derive(std.Json, Eq, Show)
+pub struct CodemodeDagStep {
+    pub id: str
+    pub tool: str
+    pub args_json: str = "{}"
+    pub depends_on: Vec<str> = []
+    /// When set, only the output lines containing it are kept.
+    pub filter_contains: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CodemodeJsRequest {
+    pub code: str
+    pub timeout_ms: u64 = 30000u64
+    pub store_json: str = "{}"
+    pub catalog: Vec<CodemodeToolMeta> = []
+}
+
+priv fn codemode_error(message: str) -> ToolError {
+    ToolError { tool: CODEMODE_TOOL, message: message.clone() }
+}
+
+priv fn elapsed_ms(start_ns: u64) -> i64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now <= start_ns { 0i64 } else { ((now - start_ns) / 1000000u64).to_i64() }
+}
+
+/// Cuts `s` to at most `max` bytes on a character boundary. The flag is true when anything was cut.
+priv fn cap_text(s: str, max: u64) -> (str, bool) {
+    if s.len() <= max {
+        return (s.clone(), false)
+    }
+    let end = s.floor_char_boundary(max)
+    (s[0u64..end].clone(), true)
+}
+
+priv fn keep_lines_containing(text: str, needle: str) -> str {
+    if needle.is_empty() {
+        return text.clone()
+    }
+    let kept: Vec<str> = []
+    for line in text.lines() {
+        if line.contains(needle) {
+            kept.push(line.clone())
+        }
+    }
+    std.text.join(kept, "\n")
+}
+
+/// `s` as it reads inside a JSON string literal, without the quotes.
+priv fn json_escaped(s: str) -> str {
+    let quoted = std.json.encode<str>(s)
+    if quoted.len() < 2u64 {
+        return ""
+    }
+    quoted[1u64..quoted.len() - 1u64].clone()
+}
+
+/// Replaces every `{{step.<id>}}` naming a finished step with its output, escaped for a JSON string.
+priv fn substitute_step_outputs(args_json: str, outputs: Map<str, str>) -> str {
+    if !args_json.contains("{{step.") {
+        return args_json.clone()
+    }
+    let out = args_json.clone()
+    for id in outputs.keys_view() {
+        let marker = "{{step.${id}}}"
+        if out.contains(marker) {
+            out = out.replace(marker, json_escaped(outputs.get(id) ?? ""))
+        }
+    }
+    out
+}
+
+/// Orders the steps into waves: each wave depends only on earlier ones. Fails on duplicate ids,
+/// unknown dependencies and cycles.
+pub fn codemode_dag_waves(steps: [CodemodeDagStep]) -> Vec<Vec<u64>> fails { ToolError } {
+    let index: Map<str, u64> = Map.new()
+    for i in 0u64..steps.len() {
+        let id = steps[i].id.clone()
+        if id.is_empty() {
+            fail codemode_error("step ${i} has no id")
+        }
+        if index.contains(id) {
+            fail codemode_error("duplicate step id '${id}'")
+        }
+        index.insert(id, i)
+    }
+    for s in steps {
+        for dep in s.depends_on {
+            if !index.contains(dep) {
+                fail codemode_error("step '${s.id}' depends on unknown step '${dep}'")
+            }
+            if dep == s.id {
+                fail codemode_error("step '${s.id}' depends on itself")
+            }
+        }
+    }
+    let done: Set<str> = Set.new()
+    let waves: Vec<Vec<u64>> = []
+    while done.len() < steps.len() {
+        let wave: Vec<u64> = []
+        for i in 0u64..steps.len() {
+            let s = steps[i]
+            if done.contains(s.id) {
+                continue
+            }
+            let ready = true
+            for dep in s.depends_on {
+                if !done.contains(dep) {
+                    ready = false
+                }
+            }
+            if ready {
+                wave.push(i)
+            }
+        }
+        if wave.is_empty() {
+            let stuck: Vec<str> = []
+            for s in steps {
+                if !done.contains(s.id) {
+                    stuck.push(s.id.clone())
+                }
+            }
+            fail codemode_error("dependency cycle among steps: ${std.text.join(stuck, ", ")}")
+        }
+        for i in wave {
+            let _ = done.insert(steps[i].id.clone())
+        }
+        waves.push(move wave)
+    }
+    waves
+}
+
+/// What one step produced, tagged with its position in the wave.
+priv struct DagOutcome {
+    priv slot: u64
+    priv output: str
+    priv status: str
+    priv duration_ms: i64
+}
+
+priv fn run_dag_step(slot: u64, name: str, call_id: str, args_json: str) -> DagOutcome needs { std.sys.Clock, ToolRunner } {
+    let start = std.sys.Clock.now()
+    let ran: Result<str, ToolError> = try ToolRunner.execute(ToolCall { id: call_id.clone(), name: name.clone(), args_json: args_json.clone() })
+    let took = elapsed_ms(start)
+    match ran {
+        .Ok(out) => DagOutcome { slot: slot, output: out, status: "ok", duration_ms: took }
+        .Err(e) => DagOutcome { slot: slot, output: "error: ${e.message}", status: "error", duration_ms: took }
+    }
+}
+
+priv fn run_dag_slot(cell: std.sync.Shared<std.sync.Mutex<Vec<DagOutcome>>>, slot: u64, name: str, call_id: str, args_json: str) needs { std.sys.Clock, ToolRunner } {
+    let got = run_dag_step(slot, name, call_id, args_json)
+    std.sync.Shared.with_mutex<Vec<DagOutcome>, ()>(cell) { mut v => v.push(move got) }
+}
+
+/// Runs a graph of tool calls, each wave of independent steps at once. A step that fails records its
+/// error as its output, which later steps see; cancellation is checked between waves.
+pub fn run_codemode_dag(steps: [CodemodeDagStep]) -> CodemodeResult needs { std.tasks.Tasks, std.sys.Clock, ToolRunner, TurnControl } fails { ToolError } {
+    let waves = codemode_dag_waves(steps)?
+    let outputs: Map<str, str> = Map.new()
+    let calls: Vec<CodemodeCallRecord> = []
+    let truncated = false
+    for wave in waves {
+        if TurnControl.is_cancelled() {
+            fail codemode_error(CANCELLED_TOOL_OUTPUT)
+        }
+        let names: Vec<str> = []
+        let ids: Vec<str> = []
+        let args: Vec<str> = []
+        for i in wave {
+            let s = steps[i]
+            names.push(s.tool.clone())
+            ids.push("codemode-${s.id}")
+            args.push(substitute_step_outputs(s.args_json, outputs))
+        }
+        let cell = std.sync.Shared.new_mutex<Vec<DagOutcome>>([])
+        std.tasks.parallel_for(wave.len()) { slot =>
+            run_dag_slot(cell, slot, names[slot], ids[slot], args[slot])
+        }
+        let done = std.sync.Shared.with_mutex<Vec<DagOutcome>, Vec<DagOutcome>>(cell) { mut v => std.mem.take(mut v) }
+        std.sync.Shared.release_mutex<Vec<DagOutcome>>(move cell)
+        done.sort_by { a, b => if a.slot < b.slot { .Less } else if a.slot > b.slot { .Greater } else { .Equal } }
+        for got in done {
+            let s = steps[wave[got.slot]]
+            let filtered = keep_lines_containing(got.output, s.filter_contains)
+            let (capped, cut) = cap_text(filtered, MAX_CODEMODE_OUTPUT_BYTES)
+            if cut {
+                truncated = true
+            }
+            calls.push(CodemodeCallRecord { name: s.tool.clone(), status: got.status.clone(), duration_ms: got.duration_ms })
+            outputs.insert(s.id.clone(), move capped)
+        }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let joined: Vec<str> = []
+    for s in steps {
+        let out = outputs.get(s.id) ?? ""
+        w.field_str(s.id, out)
+        joined.push("[${s.id}]\n${out}")
+    }
+    w.end_object()
+    let (output, cut) = cap_text(std.text.join(joined, "\n"), MAX_CODEMODE_OUTPUT_BYTES)
+    CodemodeResult {
+        value_json: w.finish(),
+        output: output,
+        truncated: truncated || cut,
+        calls: calls,
+    }
+}
+
+/// The JavaScript side of Code Mode. It reads JSON-RPC lines on stdin, runs the program a `run`
+/// request carries, sends each tool call back as a `tool.call` request, and answers `run` with what
+/// the program returned, printed, logged and stored.
+pub const CODEMODE_JS_BOOTSTRAP: str = r#"'use strict';
+const send = (m) => process.stdout.write(JSON.stringify(m) + '\n');
+const pending = new Map();
+let nextId = 1;
+const rpcCall = (method, params) => new Promise((resolve, reject) => {
+  const id = 'js-' + (nextId++);
+  pending.set(id, { resolve, reject });
+  send({ jsonrpc: '2.0', id, method, params });
+});
+const show1 = (x) => { if (typeof x === 'string') return x; try { const s = JSON.stringify(x); return s === undefined ? String(x) : s; } catch (e) { return String(x); } };
+const show = (a) => a.map(show1).join(' ');
+class Exit { constructor(v) { this.v = v; } }
+const has = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+const run = async (id, p) => {
+  const logs = [];
+  const out = [];
+  const st = (p.store && typeof p.store === 'object' && !Array.isArray(p.store)) ? p.store : {};
+  const sandboxConsole = {
+    log: (...a) => { logs.push(show(a)); },
+    info: (...a) => { logs.push(show(a)); },
+    debug: (...a) => { logs.push(show(a)); },
+    warn: (...a) => { logs.push('[warn] ' + show(a)); },
+    error: (...a) => { logs.push('[error] ' + show(a)); },
+  };
+  const tools = new Proxy({}, {
+    get: (_, name) => (typeof name !== 'string' || name === 'then') ? undefined
+      : (args) => rpcCall('tool.call', { name, args: args === undefined ? {} : args }),
+  });
+  const text = (...a) => { out.push(show(a)); };
+  const store = (k, v) => { st[String(k)] = v; return v; };
+  const load = (k) => has(st, String(k)) ? st[String(k)] : null;
+  const del = (k) => { const had = has(st, String(k)); delete st[String(k)]; return had; };
+  const exit = (v) => { throw new Exit(v); };
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  let value = null;
+  try {
+    const fn = new AsyncFunction('tools', 'ALL_TOOLS', 'text', 'console', 'store', 'load', 'del', 'exit', 'process', 'require', 'module', 'Bun', 'Deno', String(p.code || ''));
+    const r = await fn(tools, Object.freeze((p.catalog || []).map((t) => Object.freeze(t))), text, sandboxConsole, store, load, del, exit);
+    value = r === undefined ? null : r;
+  } catch (e) {
+    if (e instanceof Exit) {
+      value = e.v === undefined ? null : e.v;
+    } else {
+      send({ jsonrpc: '2.0', id, error: { code: -32000, message: String((e && e.stack) || e) } });
+      return;
+    }
+  }
+  let valueJson = 'null';
+  try { const s = JSON.stringify(value); if (s !== undefined) valueJson = s; } catch (e) { valueJson = JSON.stringify(String(value)); }
+  send({ jsonrpc: '2.0', id, result: { value_json: valueJson, output: out.join('\n'), logs, store_json: JSON.stringify(st) } });
+};
+let buf = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => {
+  buf += chunk;
+  let nl = buf.indexOf('\n');
+  while (nl >= 0) {
+    const line = buf.slice(0, nl);
+    buf = buf.slice(nl + 1);
+    nl = buf.indexOf('\n');
+    if (!line.trim()) continue;
+    let m;
+    try { m = JSON.parse(line); } catch (e) { continue; }
+    if (m.method === 'run') {
+      run(m.id, m.params || {});
+    } else if (m.method === undefined && pending.has(m.id)) {
+      const w = pending.get(m.id);
+      pending.delete(m.id);
+      if (m.error) w.reject(new Error(m.error.message)); else w.resolve(m.result);
+    }
+  }
+});
+process.stdin.on('end', () => process.exit(0));
+"#
+
+@derive(std.Json)
+priv struct CodemodeToolCallWire {
+    pub name: str = ""
+    pub args: std.json.Value = .Null
+}
+
+@derive(std.Json)
+priv struct CodemodeRunWire {
+    pub value_json: str = "null"
+    pub output: str = ""
+    pub logs: Vec<str> = []
+    pub store_json: str = "{}"
+}
+
+/// The absolute path of `bun`, else `node`, on this process's PATH.
+pub fn find_js_runtime() -> str needs { std.sys.Process } fails { ToolError } {
+    let probe = std.sys.Command {
+        program: "/bin/sh",
+        args: ["-c", "command -v bun || command -v node"],
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: CODEMODE_PROBE_MS * 1000000u64,
+    }
+    let out = try {
+        std.sys.Process.run_status(probe)?
+    } catch {
+        std.sys.IoError { .. } => fail codemode_error("could not look for bun or node on PATH")
+    }
+    for line in out.stdout.lines() {
+        let path = line.trim()
+        if path.starts_with("/") {
+            return path
+        }
+    }
+    fail codemode_error("code mode needs bun or node on PATH; neither is installed")
+}
+
+/// The params of the `run` request: the program, its store, and the tool catalog.
+priv fn codemode_run_params(req: CodemodeJsRequest) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("code", req.code)
+    let store_raw = if req.store_json.trim().starts_with("{") { req.store_json.clone() } else { "{}" }
+    if (try w.field_raw("store", store_raw)) is .Err(_) {
+        w.key("store")
+        w.begin_object()
+        w.end_object()
+    }
+    if (try w.field_raw("catalog", std.json.encode<Vec<CodemodeToolMeta>>(req.catalog))) is .Err(_) {
+        w.key("catalog")
+        w.begin_array()
+        w.end_array()
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Runs one `tool.call` from the program and answers it. A failed tool rejects the program's promise.
+priv fn answer_tool_call(mut rpc: StdioRpc, req: jsonrpc.Request, seq: u64, mut calls: Vec<CodemodeCallRecord>) needs { std.sys.Clock, ToolRunner } {
+    let wire = try {
+        std.json.decode<CodemodeToolCallWire>(req.params ?? "{}")?
+    } catch {
+        std.json.Bad { .. } => CodemodeToolCallWire {}
+    }
+    if wire.name.is_empty() {
+        rpc.reply_error(req.id, -32602i32, "tool.call needs a tool name")
+        return
+    }
+    let args_json = if wire.args.is_null() { "{}" } else { wire.args.encode() }
+    let start = std.sys.Clock.now()
+    let ran: Result<str, ToolError> = try ToolRunner.execute(ToolCall { id: "codemode-js-${seq}", name: wire.name.clone(), args_json: args_json })
+    let took = elapsed_ms(start)
+    match ran {
+        .Ok(out) => {
+            calls.push(CodemodeCallRecord { name: wire.name.clone(), status: "ok", duration_ms: took })
+            rpc.reply(req.id, std.json.encode<str>(out))
+        }
+        .Err(e) => {
+            calls.push(CodemodeCallRecord { name: wire.name.clone(), status: "error", duration_ms: took })
+            rpc.reply_error(req.id, -32000i32, "${e.tool}: ${e.message}")
+        }
+    }
+}
+
+/// Turns the program's answer into a result, cutting output and logs to the byte cap.
+priv fn codemode_finish(raw: str, calls: Vec<CodemodeCallRecord>) -> CodemodeResult fails { ToolError } {
+    let wire = try {
+        std.json.decode<CodemodeRunWire>(raw)?
+    } catch {
+        std.json.Bad { .. } => fail codemode_error("the program sent a malformed result")
+    }
+    let (output, cut) = cap_text(wire.output, MAX_CODEMODE_OUTPUT_BYTES)
+    let truncated = cut
+    let room = MAX_CODEMODE_OUTPUT_BYTES
+    let logs: Vec<str> = []
+    for line in wire.logs {
+        if room == 0u64 {
+            truncated = true
+            break
+        }
+        let (kept, line_cut) = cap_text(line, room)
+        if line_cut {
+            truncated = true
+        }
+        room -= kept.len()
+        logs.push(move kept)
+    }
+    let (value_json, value_cut) = if wire.value_json.len() > MAX_CODEMODE_OUTPUT_BYTES {
+        (std.json.encode<str>("[value over ${MAX_CODEMODE_OUTPUT_BYTES} bytes dropped]"), true)
+    } else {
+        (wire.value_json.clone(), false)
+    }
+    CodemodeResult {
+        value_json: value_json,
+        output: output,
+        logs: logs,
+        truncated: truncated || value_cut,
+        calls: calls.clone(),
+        store_json: wire.store_json.clone(),
+    }
+}
+
+/// Sends the program and serves its tool calls until it answers, is cancelled, or runs out of time.
+priv fn drive_codemode_js(mut rpc: StdioRpc, req: CodemodeJsRequest, budget_ms: u64) -> CodemodeResult needs { std.sys.Clock, ToolRunner, TurnControl } fails { ToolError } {
+    let deadline = std.sys.Clock.now() + budget_ms * 1000000u64
+    let run_id = try {
+        rpc.request("run", codemode_run_params(req))?
+    } catch {
+        jsonrpc.Error { message, .. } => fail codemode_error("could not send the program: ${message}")
+    }
+    let calls: Vec<CodemodeCallRecord> = []
+    let seq = 0u64
+    loop {
+        if TurnControl.is_cancelled() {
+            fail codemode_error(CANCELLED_TOOL_OUTPUT)
+        }
+        if std.sys.Clock.now() >= deadline {
+            fail codemode_error("program timed out after ${budget_ms} ms")
+        }
+        match rpc.poll(CODEMODE_POLL_MS) {
+            .Idle => {}
+            .Closed { reason } => fail codemode_error("javascript runtime closed: ${reason}")
+            .Message { message } => match message {
+                .Request { request } => if request.method == "tool.call" {
+                    seq += 1u64
+                    answer_tool_call(mut rpc, request, seq, mut calls)
+                } else {
+                    rpc.reply_error(request.id, -32601i32, "method not supported by falq: ${request.method}")
+                }
+                .Notification { .. } => {}
+                .Response { response } => if response.id == run_id {
+                    match response.outcome {
+                        .Result { raw } => return codemode_finish(raw, calls)?
+                        .Error { error } => fail codemode_error("program failed: ${error.message}")
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Runs model-written JavaScript under `bun` (else `node`) with only a minimal PATH in its
+/// environment. The child is killed as soon as the program answers, fails, is cancelled or times out.
+pub fn run_codemode_js(req: CodemodeJsRequest) -> CodemodeResult needs { std.sys.Process, std.sys.Clock, ToolRunner, TurnControl } fails { ToolError } {
+    if TurnControl.is_cancelled() {
+        fail codemode_error(CANCELLED_TOOL_OUTPUT)
+    }
+    let program = find_js_runtime()?
+    let dir = std.path.parent(program) ?? ""
+    let path = if dir.is_empty() { CODEMODE_BASE_PATH.clone() } else { "${dir}:${CODEMODE_BASE_PATH}" }
+    let asked = if req.timeout_ms == 0u64 { DEFAULT_CODEMODE_TIMEOUT_MS } else { req.timeout_ms }
+    let budget_ms = std.num.min<u64>(asked, MAX_CODEMODE_TIMEOUT_MS)
+    let rpc = try {
+        StdioRpc.spawn(StdioLaunch { program: program.clone(), args: ["-e", CODEMODE_JS_BOOTSTRAP], env: .Some(["PATH=${path}"]) })?
+    } catch {
+        std.sys.IoError { .. } => fail codemode_error("could not start ${program}")
+    }
+    let ran: Result<CodemodeResult, ToolError> = try drive_codemode_js(mut rpc, req, budget_ms)
+    StdioRpc.close(move rpc)
+    match ran {
+        .Ok(r) => r
+        .Err(e) => fail e
+    }
+}

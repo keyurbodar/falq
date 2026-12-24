@@ -353,3 +353,86 @@ pub fn Config.resolve_endpoint_chain(c: Config) -> Vec<ResolvedEndpoint> {
     }
     out
 }
+
+priv fn pick_str(base: str, overlay: str, default: str) -> str {
+    if overlay != default { overlay.clone() } else { base.clone() }
+}
+
+priv fn pick_u64(base: u64, overlay: u64, default: u64) -> u64 {
+    if overlay != default { overlay } else { base }
+}
+
+/// Layers `overlay` on `base`: a scalar in `overlay` that differs from its default wins, the
+/// `providers`, `harnesses` and `pricing` maps merge by key with `overlay` winning a collision, and
+/// a non-empty `overlay.agent.fallback_models` replaces the base list.
+pub fn Config.merge(base: Config, overlay: Config) -> Config {
+    let ds = ServerConfig {}
+    let da = AgentConfig {}
+    let server = ServerConfig {
+        bind: pick_str(base.server.bind, overlay.server.bind, ds.bind),
+        domain: pick_str(base.server.domain, overlay.server.domain, ds.domain),
+        access_key: pick_str(base.server.access_key, overlay.server.access_key, ds.access_key),
+        dev_allow_anon: base.server.dev_allow_anon || overlay.server.dev_allow_anon,
+    }
+    let agent = AgentConfig {
+        default_cwd: pick_str(base.agent.default_cwd, overlay.agent.default_cwd, da.default_cwd),
+        default_model: pick_str(base.agent.default_model, overlay.agent.default_model, da.default_model),
+        fallback_models: if overlay.agent.fallback_models.is_empty() {
+            base.agent.fallback_models.clone()
+        } else {
+            overlay.agent.fallback_models.clone()
+        },
+        approval_mode: pick_str(base.agent.approval_mode, overlay.agent.approval_mode, da.approval_mode),
+        max_crash_attempts: pick_u64(base.agent.max_crash_attempts, overlay.agent.max_crash_attempts, da.max_crash_attempts),
+        max_subagents: pick_u64(base.agent.max_subagents, overlay.agent.max_subagents, da.max_subagents),
+        max_tool_steps: pick_u64(base.agent.max_tool_steps, overlay.agent.max_tool_steps, da.max_tool_steps),
+    }
+    let providers = base.providers.clone()
+    for k in overlay.providers.keys_view() {
+        if overlay.providers.lookup_str(k) is .Some(v) {
+            providers.insert(k.clone(), v)
+        }
+    }
+    let harnesses = base.harnesses.clone()
+    for k in overlay.harnesses.keys_view() {
+        if overlay.harnesses.lookup_str(k) is .Some(v) {
+            harnesses.insert(k.clone(), v)
+        }
+    }
+    let pricing = base.pricing.clone()
+    for k in overlay.pricing.keys_view() {
+        if overlay.pricing.lookup_str(k) is .Some(v) {
+            pricing.insert(k.clone(), v)
+        }
+    }
+    Config {
+        data_dir: pick_str(base.data_dir, overlay.data_dir, Config {}.data_dir),
+        server: server,
+        agent: agent,
+        providers: providers,
+        harnesses: harnesses,
+        pricing: pricing,
+    }
+}
+
+/// Merges `$HOME/.falq/config.toml`, `<cwd>/.falq/config.toml` and `explicit_path`, later layers
+/// winning. A missing file is skipped; a file that exists but does not parse is an error.
+pub fn Config.load_layered(cwd: str, explicit_path: str = "") -> Config needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, toml.Error } {
+    let paths: Vec<str> = []
+    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+        paths.push("${home}/.falq/config.toml")
+    }
+    if !cwd.is_empty() {
+        paths.push("${cwd}/.falq/config.toml")
+    }
+    if !explicit_path.is_empty() {
+        paths.push(explicit_path.clone())
+    }
+    let merged = Config {}
+    for p in paths {
+        if std.sys.Fs.exists(p) ?? false {
+            merged = Config.merge(merged, Config.load_file(p)?)
+        }
+    }
+    merged
+}

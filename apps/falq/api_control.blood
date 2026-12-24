@@ -635,7 +635,13 @@ pub layer FalqOAuthLogins(
 /// The servers [[load_mcp_specs]] would load, with what is wrong with their files.
 priv fn configured_mcp_specs(path: str) -> Result<Vec<(str, agent.McpServerSpec)>, agent.McpError> needs { std.sys.Fs, std.sys.Env } {
     let trusted = (std.sys.Env.var("FALQ_TRUST_WORKSPACE_MCP") ?? "") == "1"
-    try agent.discover_layered_mcp_configs(if trusted { std.sys.Env.var("PWD") ?? "." } else { "" }, path)
+    let specs = match try agent.discover_layered_mcp_configs(if trusted { std.sys.Env.var("PWD") ?? "." } else { "" }, path) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let (ext_specs, _) = read_extension_mcp_specs()
+    append_extension_mcp_specs(mut specs, ext_specs.view_of())
+    .Ok(specs)
 }
 
 /// Whether `stamp`, in Unix seconds, is close enough to `now_sec` for a delivery not to be a replay.

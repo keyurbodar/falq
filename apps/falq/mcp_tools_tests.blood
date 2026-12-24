@@ -1525,12 +1525,14 @@ test "the MCP servers of the user's enabled extensions are found under the exten
             assert [name.clone() for (name, _) in specs] == ["db", "two:db", "one:db"]
             assert specs[1].1 is .Stdio { command, .. } && command == "replaced"
             assert specs[2].1 is .Stdio { command, args, .. } && command == "run-db" && args == ["$${vault:plugin:one:TOKEN}"]
+            assert configured_mcp_specs("") is .Ok(configured) && [name.clone() for (name, _) in configured] == ["db", "two:db", "one:db"] && configured[2].1 is .Stdio { command, args, .. } && command == "run-db" && args == ["$${vault:plugin:one:TOKEN}"]
             let watched = mcp_config_files("")
             for file in ["config.toml", "extensions/one/mcp.json", "extensions/two/mcp.json"] { assert watched.contains("${home}/.falq/${file}") }
 
             // Switching one off takes its servers away.
             std.sys.write_text("${home}/.falq/config.toml", "[extensions]\ndisabled = [\"off\", \"one\"]\n")?
             assert [name.clone() for (name, _) in load_mcp_specs("")] == ["db", "two:db"]
+            assert configured_mcp_specs("") is .Ok(after_off) && [name.clone() for (name, _) in after_off] == ["db", "two:db"]
         }
     }
 }

@@ -64,12 +64,11 @@ pub fn load_mcp_specs(path: str, move logs: Option<FalqLogs> = .None) -> Vec<(st
             []
         }
     }
-    for (name, spec) in extension_mcp_specs(logs) {
-        // What the user wrote about a server of that name goes first.
-        if !specs.any({ known => known.0 == name }) {
-            specs.push((name.clone(), spec.clone()))
-        }
+    let (ext_specs, warnings) = read_extension_mcp_specs()
+    for w in warnings {
+        log_event(logs, .Warn, "falq.mcp", w)
     }
+    append_extension_mcp_specs(mut specs, ext_specs.view_of())
     specs
 }
 
@@ -103,22 +102,33 @@ priv fn mcp_extensions() -> Vec<agent.ExtensionManifest> needs { std.sys.Fs, std
     [e.clone() for e in agent.discover_extensions("", std.sys.Env.var("HOME") ?? "", config) if e.enabled && !e.mcp_config.is_empty()]
 }
 
-/// The servers of [[mcp_extensions]], each named `<extension>:<server>`. A file that does not load is logged and takes
-/// no other down.
-priv fn extension_mcp_specs(logs: Option<FalqLogs>) -> Vec<(str, agent.McpServerSpec)> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+/// The servers of [[mcp_extensions]], each named `<extension>:<server>`, together with any per-file load warnings.
+/// A file that does not load produces a warning and takes no other down.
+priv fn read_extension_mcp_specs() -> (Vec<(str, agent.McpServerSpec)>, Vec<str>) needs { std.sys.Fs, std.sys.Env } {
     let out: Vec<(str, agent.McpServerSpec)> = []
+    let warnings: Vec<str> = []
     for e in mcp_extensions() {
         try {
             for (name, spec) in agent.parse_mcp_config(std.sys.Fs.read_text(e.mcp_config)?)? {
                 out.push(("${e.id}:${name}", scope_mcp_secrets(e.id, spec)))
             }
         } catch {
-            std.sys.IoError { .. } => log_event(logs, .Warn, "falq.mcp", "extension '${e.id}': could not read mcp config '${e.mcp_config}'")
-            std.Malformed { .. } => log_event(logs, .Warn, "falq.mcp", "extension '${e.id}': ${e.mcp_config} is not UTF-8 text")
-            agent.McpError { message } => log_event(logs, .Warn, "falq.mcp", "extension '${e.id}': ${e.mcp_config}: ${message}")
+            std.sys.IoError { .. } => warnings.push("extension '${e.id}': could not read mcp config '${e.mcp_config}'")
+            std.Malformed { .. } => warnings.push("extension '${e.id}': ${e.mcp_config} is not UTF-8 text")
+            agent.McpError { message } => warnings.push("extension '${e.id}': ${e.mcp_config}: ${message}")
         }
     }
-    out
+    (out, warnings)
+}
+
+/// Appends extension MCP servers whose `<extension>:<server>` name is not already defined by the user.
+priv fn append_extension_mcp_specs(mut specs: Vec<(str, agent.McpServerSpec)>, ext_specs: [(str, agent.McpServerSpec)]) {
+    for (name, spec) in ext_specs {
+        // What the user wrote about a server of that name goes first.
+        if !specs.any({ known => known.0 == name }) {
+            specs.push((name.clone(), spec.clone()))
+        }
+    }
 }
 
 /// `spec` with every `vault:KEY` placeholder naming a secret of the extension `id`, the only ones its hooks and tools

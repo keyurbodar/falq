@@ -247,7 +247,7 @@ priv fn plan_batch(batch: [watch.Event], overflows: [watch.Overflow], roots: [Wa
 }
 
 /// [[run_multi_project_watch_cached]] for a server that caches no prompt discovery.
-pub fn run_multi_project_watch(
+priv fn run_multi_project_watch(
     db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
     fallback_dir: str,
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,

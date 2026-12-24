@@ -15,6 +15,7 @@ pub linear struct FalqRuntime {
     pub subagents: std.sync.Shared<std.sync.Mutex<agent.SubagentHubState>>
     pub vec_cache: std.sync.Shared<std.sync.Mutex<store.VectorCache>>
     pub model_cache: std.sync.Shared<std.sync.Mutex<ModelCatalogCache>>
+    pub discovery_cache: std.sync.Shared<PromptDiscoveryCache>
     pub traces: std.sync.Shared<std.sync.Mutex<TraceStore>>
     pub mem_sink: std.sync.Sink<MemoryJob>
     pub turns: agent.TurnRuntime
@@ -60,6 +61,7 @@ pub fn FalqRuntime.open(
     })
     let vec_cache = std.sync.Shared.new_mutex<store.VectorCache>(move vc_raw)
     let model_cache = std.sync.Shared.new_mutex<ModelCatalogCache>(ModelCatalogCache {})
+    let discovery_cache = PromptDiscoveryCache.new()
     let traces = std.sync.Shared.new_mutex<TraceStore>(TraceStore.new())
     let config_shared = std.sync.Shared.new_mutex<store.Config>(config.clone())
     set_subagent_limit(subagents, config)
@@ -70,6 +72,7 @@ pub fn FalqRuntime.open(
         subagents: subagents.share(),
         vec_cache: move vec_cache,
         model_cache: move model_cache,
+        discovery_cache: move discovery_cache,
         traces: move traces,
         mem_sink: move mem_sink,
         turns: move turns,
@@ -96,6 +99,7 @@ pub fn FalqRuntime.share(fx: FalqRuntime) -> FalqRuntime {
         subagents: fx.subagents.share(),
         vec_cache: fx.vec_cache.share(),
         model_cache: fx.model_cache.share(),
+        discovery_cache: fx.discovery_cache.share(),
         traces: fx.traces.share(),
         mem_sink: std.sync.Sink.share<MemoryJob>(fx.mem_sink),
         turns: fx.turns.share(),
@@ -137,7 +141,7 @@ pub fn FalqRuntime.close_cell(move cell: std.sync.Shared<std.sync.Mutex<FalqRunt
 }
 
 pub fn FalqRuntime.close(move fx: FalqRuntime) needs { std.sys.Fs, std.sys.Process } {
-    let FalqRuntime { db, readers, hub, subagents, vec_cache, model_cache, traces, mem_sink, turns, codemode_pool, file_guard, config_shared, .. } = move fx
+    let FalqRuntime { db, readers, hub, subagents, vec_cache, model_cache, discovery_cache, traces, mem_sink, turns, codemode_pool, file_guard, config_shared, .. } = move fx
     agent.CodemodePool.close(move codemode_pool)
     std.sync.Shared.release_mutex<durable.FileGuardState>(move file_guard)
     agent.TurnRuntime.close(move turns)
@@ -147,6 +151,7 @@ pub fn FalqRuntime.close(move fx: FalqRuntime) needs { std.sys.Fs, std.sys.Proce
     std.sync.Sink.release<MemoryJob>(move mem_sink)
     std.sync.Shared.release_mutex<store.Config>(move config_shared)
     std.sync.Shared.release_mutex<TraceStore>(move traces)
+    PromptDiscoveryCache.release(move discovery_cache)
     std.sync.Shared.release_mutex<ModelCatalogCache>(move model_cache)
     std.sync.Shared.release_mutex<store.VectorCache>(move vec_cache)
     std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents)
@@ -839,6 +844,7 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob) -> agent.TurnOutcome need
                         prompt: prompt,
                         model: harness_model(fx, harness, o.model),
                         interaction_mode: o.interaction_mode.clone(),
+                        config_overrides: o.config_overrides.clone(),
                         attachments: attachments,
                         config: live_cfg,
                     },
@@ -867,14 +873,14 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob) -> agent.TurnOutcome need
         hist_msgs.push(agent.Message { role: ev.author.clone(), content: ev.text.clone() })
     }
     let shaken = agent.shake_context(hist_msgs.view_of()).messages
-    let recalled = if is_subagent { [] } else { recall_memory_hybrid(fx.db, fx.vec_cache, job.prompt, 5u64) }
-    let skills_idx = agent.render_skills_index(agent.discover_skills_in(cwd, fx.home_dir).view_of())
-    let skills_block = if skills_idx.is_empty() { "" } else { "\n\n${skills_idx}" }
+    let recalled = if is_subagent { [] } else { recall_memory_hybrid_with_readers(fx.db, fx.readers, fx.vec_cache, job.prompt, 5u64) }
+    let discovered = discover_prompt(fx.discovery_cache, cwd, fx.home_dir)
+    let skills_block = if discovered.skills_index.is_empty() { "" } else { "\n\n${discovered.skills_index}" }
     let worktree_block = if work_root.is_empty() { "" } else { "\n\nYou work in ${work_root}, a git worktree on a branch of its own. Relative paths resolve there." }
     let req = agent.TurnRequest {
         thread_id: id.clone(),
         model: o.model.clone(),
-        system_prompt: "${role}${store.render_core_memory_prompt(core_blocks.view_of())}${store.render_thread_brief_prompt(brief)}${store.render_recalled_memory_prompt(recalled.view_of())}${agent.discover_layered_instructions(cwd)}${skills_block}${worktree_block}",
+        system_prompt: "${role}${store.render_core_memory_prompt(core_blocks.view_of())}${store.render_thread_brief_prompt(brief)}${store.render_recalled_memory_prompt(recalled.view_of())}${discovered.instructions}${skills_block}${worktree_block}",
         prompt: prompt,
         interaction_mode: o.interaction_mode.clone(),
         max_steps: live_cfg.agent.max_tool_steps,

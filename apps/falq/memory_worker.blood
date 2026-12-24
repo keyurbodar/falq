@@ -115,7 +115,7 @@ priv fn recall_with(
 
 /// Runs hybrid FTS5 + in-RAM `VectorCache` RRF recall for `query`, locking the store for the lexical search.
 /// Prefer [[recall_memory_hybrid_with_readers]] where a `ReaderPool` is at hand.
-pub fn recall_memory_hybrid(
+priv fn recall_memory_hybrid(
     db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
     vec_cache: std.sync.Shared<std.sync.Mutex<store.VectorCache>>,
     query: str,

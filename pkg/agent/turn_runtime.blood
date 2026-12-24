@@ -30,6 +30,7 @@ pub struct TurnOptions {
     pub chain: Vec<str> = []
     pub attachment_ids: Vec<str> = []
     pub response_schema_json: str = ""
+    pub config_overrides: Map<str, str> = Map.new()
 }
 
 @derive(Eq, Show)

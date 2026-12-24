@@ -733,6 +733,7 @@ pub layer FalqApiLive(
                 interaction_mode: body.interaction_mode.clone(),
                 attachment_ids: body.attachment_ids.clone(),
                 response_schema_json: body.response_schema_json.clone(),
+                config_overrides: body.config_overrides.clone(),
             },
         })
         match res {

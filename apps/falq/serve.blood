@@ -346,6 +346,8 @@ pub fn serve_falq(
         defer { FalqRuntime.close_cell(move cell) }
         let cfg_shared = fx.config_shared.share()
         defer { std.sync.Shared.release_mutex<store.Config>(move cfg_shared) }
+        let discovery_cache = fx.discovery_cache.share()
+        defer { PromptDiscoveryCache.release(move discovery_cache) }
         let routine_stop = std.sync.WaitFlag.new()
         defer { std.sync.WaitFlag.close(move routine_stop) }
         let cooldowns = open_search_cooldowns()?
@@ -405,7 +407,7 @@ pub fn serve_falq(
                     }
                 }
                 let t_watch = fork {
-                    run_multi_project_watch(shared, watch_dir, hub, watch_stop)
+                    run_multi_project_watch_cached(shared, watch_dir, hub, watch_stop, discovery_cache)
                 }
                 let t_cfg_watch = fork {
                     run_config_watcher(cell, watch_stop)

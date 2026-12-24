@@ -280,6 +280,7 @@ priv struct ChatSendParams {
     pub interaction_mode: str = "default"
     pub attachment_ids: Vec<str> = []
     pub response_schema_json: str = ""
+    pub config_overrides: Map<str, str> = Map.new()
 }
 
 @derive(std.Json)
@@ -761,6 +762,7 @@ priv fn rpc_call(
                 interaction_mode: p.interaction_mode,
                 attachment_ids: p.attachment_ids,
                 response_schema_json: p.response_schema_json,
+                config_overrides: p.config_overrides,
             },
         }
         if port.jobs.try_send(job) is .Err(_) {

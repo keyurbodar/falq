@@ -55,6 +55,19 @@ while IFS= read -r line; do
       ask fs-5 fs/read_text_file "{\"sessionId\":\"dyn-1\",\"path\":\"$PWD/link/etc/passwd\"}"
       ask fs-6 fs/read_text_file "{\"sessionId\":\"dyn-1\",\"path\":\"notes.txt\"}"
       answer ;;
+    *'"method":"session/prompt"'*termcheck*)
+      ask t-1 terminal/create "{\"sessionId\":\"dyn-1\",\"command\":\"make\",\"args\":[\"-j\",\"test\"]}"
+      term=$(val "$reply" terminalId)
+      ask t-2 terminal/output "{\"sessionId\":\"dyn-1\",\"terminalId\":\"$term\"}"
+      say "{\"jsonrpc\":\"2.0\",\"id\":\"t-3\",\"method\":\"terminal/wait_for_exit\",\"params\":{\"sessionId\":\"dyn-1\",\"terminalId\":\"$term\"}}"
+      ask t-4 terminal/kill "{\"sessionId\":\"dyn-1\",\"terminalId\":\"$term\"}"
+      case "$reply" in *t-4*) IFS= read -r reply; printf 't-3 => %s\n' "$reply" >> "$log" ;; esac
+      ask t-5 terminal/output "{\"sessionId\":\"dyn-1\",\"terminalId\":\"$term\"}"
+      ask t-6 terminal/release "{\"sessionId\":\"dyn-1\",\"terminalId\":\"$term\"}"
+      ask t-7 terminal/output "{\"sessionId\":\"dyn-1\",\"terminalId\":\"$term\"}"
+      ask t-8 terminal/kill "{\"sessionId\":\"dyn-1\",\"terminalId\":\"someone-elses\"}"
+      ask t-9 terminal/create "{\"sessionId\":\"dyn-1\",\"command\":\"left-open\",\"cwd\":\"/tmp\"}"
+      answer ;;
     *'"method":"session/prompt"'*)
       answer ;;
   esac
@@ -99,9 +112,8 @@ priv fn dyn_reply(log: str, id: str) -> str {
     ""
 }
 
-priv fn dyn_snapshot(pool: std.sync.Shared<std.sync.Mutex<AcpPoolState>>) -> AcpSessionSnapshot {
-    let snap = std.sync.Shared.with_mutex<AcpPoolState, Option<AcpSessionSnapshot>>(pool, { mut p => p.snapshot("thr-dyn", "dyn") })
-    snap ?? AcpSessionSnapshot { session_id: "" }
+priv fn dyn_snapshot() -> AcpSessionSnapshot needs { AcpSessions } {
+    AcpSessions.snapshot("thr-dyn", "dyn") ?? AcpSessionSnapshot { session_id: "" }
 }
 
 test "a warm ACP session switches model, mode, and config options without respawning" {
@@ -116,7 +128,7 @@ test "a warm ACP session switches model, mode, and config options without respaw
             assert first.provider_session_id == "dyn-1"
             assert first.text.ends_with("model=small mode=default thought=low")
             assert dyn_count(std.sys.Fs.read_text(log_path)?, "session/set_") == 0u64
-            let snap = dyn_snapshot(pool)
+            let snap = dyn_snapshot()
             assert snap.model == "small" && snap.mode == "default" && snap.supports_images
             assert snap.available_modes == ["default", "plan"]
 
@@ -136,7 +148,7 @@ test "a warm ACP session switches model, mode, and config options without respaw
             assert log.contains("\"configId\":\"thought_level\",\"value\":\"high\"")
             assert log.contains("\"modeId\":\"plan\"")
             assert !log.contains("no_such_option")
-            let synced = dyn_snapshot(pool)
+            let synced = dyn_snapshot()
             assert synced.model == "big" && synced.mode == "plan"
             assert synced.config_options_json.contains("\"current_value\":\"high\"")
 
@@ -178,7 +190,7 @@ test "plan, mode, config option, and command updates refresh the session snapsho
         provide { DynSink, TurnAbort.None, NoopTurnControl, AcpSessionPool(pool) } {
             let out = run_acp_turn(dyn_turn(td.path(), "updates"))?
             assert out.text.ends_with("mode=plan thought=max")
-            let snap = dyn_snapshot(pool)
+            let snap = dyn_snapshot()
             assert snap.session_id == "dyn-1"
             assert snap.mode == "plan"
             assert snap.plan_json.contains("\"content\":\"write tests\"")
@@ -192,9 +204,18 @@ test "plan, mode, config option, and command updates refresh the session snapsho
             let again = run_acp_turn(req)?
             assert dyn_pid(again.text) == dyn_pid(out.text)
             assert dyn_count(std.sys.Fs.read_text("${td.path()}/agent.log")?, "session/set_") == 0u64
+            assert AcpSessions.snapshot("thr-dyn", "other") is .None
+            let other = dyn_turn(td.path(), "hello")
+            other.harness = "dyn2"
+            let _ = run_acp_turn(other)?
+            let listed = AcpSessions.list_snapshots("thr-dyn")
+            assert listed.len() == 2u64 && listed[0] == dyn_snapshot() && listed[1].mode == "default"
+            assert AcpSessions.list_snapshots("thr-else").is_empty()
         }
-        let none = std.sync.Shared.with_mutex<AcpPoolState, Option<AcpSessionSnapshot>>(pool, { mut p => p.snapshot("thr-dyn", "other") })
-        assert none is .None
+        provide { AcpSessions.None } {
+            assert AcpSessions.snapshot("thr-dyn", "dyn") is .None
+            assert AcpSessions.list_snapshots("thr-dyn").is_empty() && AcpSessions.discovered_models("thr-dyn", "dyn").is_empty()
+        }
     }
 }
 
@@ -316,12 +337,11 @@ test "updates heard before a turn are reported once when it starts, and offered 
             let _ = run_acp_turn(req)?
             assert dyn_state_events(seen).is_empty()
 
-            let models = std.sync.Shared.with_mutex<AcpPoolState, Vec<str>>(pool, { mut p => p.discovered_models("thr-dyn", "dyn") })
+            let models = AcpSessions.discovered_models("thr-dyn", "dyn")
             assert models == ["m1", "m2", "m3"]
 
             AcpSessions.close_thread("thr-dyn")
-            let gone = std.sync.Shared.with_mutex<AcpPoolState, bool>(pool, { mut p => p.discovered_models("thr-dyn", "dyn").is_empty() && p.snapshot("thr-dyn", "dyn") is .None })
-            assert gone
+            assert AcpSessions.discovered_models("thr-dyn", "dyn").is_empty() && AcpSessions.snapshot("thr-dyn", "dyn") is .None
         }
     }
 }
@@ -427,11 +447,11 @@ test "a full ACP session runs over a remote process channel: handshake, warm mod
         second_req.model = "Big"
         let (first, second, evs, models, cancelled) = scope {
             let node = fork { vps_node(jobs, 0u64) }
-            let (first, second, evs, models) = provide { RecordingSink(seen), TurnAbort.None, NoopTurnControl, AcpSessionPool(pool), VpsTransport(jobs) } {
+            let (first, second, evs, models) = provide { RecordingSink(seen), TurnAbort.None, NoopTurnControl, AcpSessionPool(pool), VpsTransport(jobs), NodeTunnel.None } {
                 let first: Result<ExternalTurnResult, LlmError> = try run_remote_acp_turn("vps-1", first_req)
                 let _ = take_events(seen)
                 let second: Result<ExternalTurnResult, LlmError> = try run_remote_acp_turn("vps-1", second_req)
-                let models = std.sync.Shared.with_mutex<AcpPoolState, Vec<str>>(pool, { mut p => p.discovered_models("thr-dyn", "dyn") })
+                let models = AcpSessions.discovered_models("thr-dyn", "dyn")
                 // Closing the session has to reach the far side, or the node never finishes.
                 AcpSessions.close_thread("thr-dyn")
                 (first, second, dyn_state_events(seen), models)
@@ -456,7 +476,7 @@ test "a full ACP session runs over a remote process channel: handshake, warm mod
         assert evs.len() == 4u64
         assert evs[0].0 == ACP_EVENT_PLAN && evs[2].0 == ACP_EVENT_MODE && evs[3].1.contains("\"model\":\"big\"")
         assert cancelled == 1u64
-        // The remote agent is never offered this machine's files.
+        // Without a tunnel for tool calls there is nothing to serve the agent's file requests from.
         let log = std.sys.Fs.read_text("${td.path()}/agent.log")?
         assert log.contains("\"readTextFile\":false,\"writeTextFile\":false")
         assert dyn_count(log, "\"method\":\"initialize\"") == 1u64
@@ -465,7 +485,7 @@ test "a full ACP session runs over a remote process channel: handshake, warm mod
 }
 
 test "a remote agent that dies, loses its tunnel, or cannot start fails the turn with the reason" {
-    provide { std.sys.Host, std.tasks.PoolTasks, DynSink, TurnAbort.None, NoopTurnControl, AcpSessions.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, DynSink, TurnAbort.None, NoopTurnControl, AcpSessions.None, NodeTunnel.None } {
         let dies = dyn_turn("/", "hi")
         dies.launch.args = ["-c", "read -r line; echo 'agent blew up' >&2; exit 3"]
         let absent = dyn_turn("/", "hi")
@@ -514,4 +534,250 @@ test "remote stdin waits for a slow tunnel instead of being dropped" {
         assert still_over is .Closed { .. }
         assert peer.is_cancelled()
     }
+}
+
+/// A node whose tools run here. It notes the calls it gets, as `machine method tool`.
+priv layer VpsTools(calls: std.sync.Shared<std.sync.Mutex<Vec<str>>>): NodeTunnel needs { std.sys.Fs } {
+    fn is_attached(_machine_id: str) -> bool { true }
+    fn call(machine_id: str, method: str, params_json: str, _timeout_ms: u64) -> str fails { NodeTunnelError } {
+        let req = try {
+            std.json.decode<RemoteToolReq>(params_json)?
+        } catch {
+            std.json.Bad { .. } => fail NodeTunnelError { message: "malformed call" }
+        }
+        std.sync.Shared.with_mutex<Vec<str>, ()>(calls, { mut v => v.push("${machine_id} ${method} ${req.name}") })
+        let ran: Result<str, ToolError> = try execute_fs_tool(ToolCall { id: req.id, name: req.name, args_json: req.args_json })
+        std.json.encode(match ran {
+            .Ok(out) => RemoteToolResp { ok: true, output: out }
+            .Err(e) => RemoteToolResp { ok: false, error: e.message }
+        })
+    }
+    fn open_pty(_machine_id: str, _terminal_id: str, _open: realtime.TunnelPtyOpen) fails { NodeTunnelError } {}
+    fn send(_machine_id: str, _stream_id: u64, _msg: realtime.TunnelMsg) -> bool { false }
+}
+
+test "a remote agent reads and writes its machine's files through the node tunnel, inside its session directory" {
+    let calls = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex<Vec<str>>(move calls)
+    provide { std.sys.Host, std.tasks.PoolTasks, DynSink, TurnAbort.None, NoopTurnControl, AcpSessions.None } {
+        let td = std.r#test.TempDir.with_prefix("falq-acp-vps-fs")?
+        defer { td.close() ?? () }
+        let dir = td.path()
+        std.sys.Fs.write_atomic("${dir}/notes.txt", b"one\ntwo\nthree\n")?
+        std.sys.Fs.make_dir_all("${dir}/out")?
+        let logs: Vec<str> = []
+        for approve in [true, false] {
+            let req = dyn_turn(dir, "fscheck")
+            req.auto_approve = approve
+            std.sys.Fs.write_atomic("${dir}/out/new.txt", b"old")?
+            std.sys.Fs.write_atomic("${dir}/agent.log", b"")?
+            let jobs = std.sync.Channel.new<VpsJob>(1u64)
+            let ran = scope {
+                let node = fork { vps_node(jobs, 0u64) }
+                let ran: Result<ExternalTurnResult, LlmError> = provide { VpsTransport(jobs), VpsTools(calls) } { try run_remote_acp_turn("vps-1", req) }
+                jobs.close()
+                let _ = std.tasks.Task.join_ok(move node)
+                ran
+            }
+            std.sync.Channel.release<VpsJob>(move jobs)
+            assert ran.is_ok()
+            assert std.sys.Fs.read_text("${dir}/out/new.txt")? == (if approve { "written" } else { "old" })
+            logs.push(std.sys.Fs.read_text("${dir}/agent.log")?)
+        }
+        let log = logs[0].clone()
+        assert log.contains("\"readTextFile\":true,\"writeTextFile\":true},\"terminal\":false")
+        assert dyn_reply(log, "fs-1").contains("\"result\":{\"content\":\"two\"}")
+        assert dyn_reply(log, "fs-2").contains("outside the session directory")
+        assert dyn_reply(log, "fs-3").contains("\"result\":null")
+        assert dyn_reply(log, "fs-4").contains("outside the session directory")
+        assert dyn_reply(log, "fs-5").contains("read_file on vps-1")
+        assert dyn_reply(log, "fs-6").contains("\"content\":\"one\\ntwo\\nthree\\n\"")
+        assert dyn_reply(logs[1], "fs-3").contains("write refused")
+        // Refused requests never reach the machine.
+        let got = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(calls, { mut v => std.mem.take(mut v) })
+        assert got.len() == 7u64 && got[0] == "vps-1 tool.exec read_file" && got[1] == "vps-1 tool.exec write_file"
+        assert got.filter({ c => c.ends_with("write_file") }).len() == 1u64
+    }
+}
+
+/// One command that runs until it is killed. `ops` notes what was asked of it.
+priv struct DynTerminal {
+    pub ops: Vec<str> = []
+    pub killed: bool = false
+}
+
+priv layer DynTerminals(state: std.sync.Shared<std.sync.Mutex<DynTerminal>>): AcpTerminalBridge {
+    fn is_enabled() -> bool { true }
+    fn create(command: str, args: [str], cwd: str) -> Result<str, str> {
+        let line = "create ${command}"
+        for a in args { line.push(" ${a}") }
+        std.sync.Shared.with_mutex<DynTerminal, ()>(state, { mut t => t.ops.push("${line} in ${cwd}") })
+        .Ok("term-${command}")
+    }
+    fn output(_terminal_id: str) -> Result<(str, bool, Option<i64>), str> {
+        let killed = std.sync.Shared.with_mutex<DynTerminal, bool>(state, { mut t => t.killed })
+        .Ok(("building", killed, if killed { .Some(-9i64) } else { .None }))
+    }
+    fn wait_for_exit(_terminal_id: str, _timeout_ms: u64) -> Result<i64, str> {
+        if std.sync.Shared.with_mutex<DynTerminal, bool>(state, { mut t => t.killed }) { .Ok(-9i64) } else { .Err("still running") }
+    }
+    fn kill(terminal_id: str) -> Result<(), str> {
+        std.sync.Shared.with_mutex<DynTerminal, ()>(state, { mut t =>
+            t.ops.push("kill ${terminal_id}")
+            t.killed = true
+        })
+        .Ok(())
+    }
+    fn release(terminal_id: str) -> Result<(), str> {
+        std.sync.Shared.with_mutex<DynTerminal, ()>(state, { mut t => t.ops.push("release ${terminal_id}") })
+        .Ok(())
+    }
+}
+
+test "terminal requests run through the bridge, a pending wait blocks nothing, and commands need approval" {
+    let state = std.sync.Shared.new_mutex<DynTerminal>(DynTerminal {})
+    defer std.sync.Shared.release_mutex<DynTerminal>(move state)
+    let asked = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex<Vec<str>>(move asked)
+    provide { std.sys.Host, DynSink, TurnAbort.None, AcpSessions.None } {
+        let td = std.r#test.TempDir.with_prefix("falq-acp-term")?
+        defer { td.close() ?? () }
+        let dir = td.path()
+        let log_path = "${dir}/agent.log"
+        let req = dyn_turn(dir, "termcheck")
+        req.interactive_confirm = true
+        let _ = provide { DynConfirm(true, asked), DynTerminals(state) } { run_acp_turn_with_terminals(req)? }
+        let log = std.sys.Fs.read_text(log_path)?
+        assert log.contains("\"terminal\":true")
+        assert dyn_reply(log, "t-1").contains("\"terminalId\":\"term-make\"")
+        assert dyn_reply(log, "t-2").contains("{\"output\":\"building\",\"truncated\":false}")
+        // The wait is open while the kill is served, and ends because of it.
+        assert dyn_reply(log, "t-4").contains("\"result\":{}")
+        assert dyn_reply(log, "t-3").contains("\"result\":{\"exitCode\":null,\"signal\":\"9\"}")
+        assert dyn_reply(log, "t-5").contains("\"truncated\":true,\"exitStatus\":{\"exitCode\":null,\"signal\":\"9\"}")
+        assert dyn_reply(log, "t-6").contains("\"result\":{}")
+        assert dyn_reply(log, "t-7").contains("-32602") && dyn_reply(log, "t-8").contains("-32602")
+        let ops = std.sync.Shared.with_mutex<DynTerminal, Vec<str>>(state, { mut t => std.mem.take(mut t.ops) })
+        assert ops == ["create make -j test in ${dir}", "kill term-make", "release term-make", "create left-open in /tmp", "release term-left-open"]
+        let tools = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(asked, { mut v => std.mem.take(mut v) })
+        assert tools == ["terminal/create", "terminal/create"]
+
+        // Nobody grants the command, so none starts.
+        std.sys.Fs.write_atomic(log_path, b"")?
+        let _ = provide { NoopTurnControl, DynTerminals(state) } { run_acp_turn_with_terminals(dyn_turn(dir, "termcheck"))? }
+        assert dyn_reply(std.sys.Fs.read_text(log_path)?, "t-1").contains("command refused")
+        assert std.sync.Shared.with_mutex<DynTerminal, bool>(state, { mut t => t.ops.is_empty() })
+
+        // Without a bridge the capability is not advertised and every request is refused.
+        std.sys.Fs.write_atomic(log_path, b"")?
+        req.auto_approve = true
+        let _ = provide { NoopTurnControl } { run_acp_turn(req)? }
+        let off = std.sys.Fs.read_text(log_path)?
+        assert off.contains("\"terminal\":false")
+        assert dyn_reply(off, "t-1").contains("-32601") && dyn_reply(off, "t-9").contains("-32601")
+    }
+}
+
+test "the Claude CLI runs on another machine, streaming its deltas, and is killed there when the turn is aborted" {
+    let seen = std.sync.Shared.new_mutex<Vec<Event>>([])
+    defer std.sync.Shared.release_mutex<Vec<Event>>(move seen)
+    provide { std.sys.Host, std.tasks.PoolTasks, NoopTurnControl } {
+        let td = std.r#test.TempDir.with_prefix("falq-claude-vps")?
+        defer { td.close() ?? () }
+        let program = "${td.path()}/claude"
+        std.sys.Fs.write_atomic(program, std.bytes.of_str(MOCK_CLAUDE).view_of())?
+        let _ = run_bash("chmod +x '${program}'", "", 5000u64)?
+        let req = ClaudeRunRequest { prompt: "hi", program: program, timeout_ms: 20000u64 }
+        let denied = req.clone()
+        denied.prompt = "denied"
+        let forever = req.clone()
+        forever.prompt = "forever"
+        let missing = req.clone()
+        missing.program = "/nonexistent/claude"
+        let late = forever.clone()
+        late.timeout_ms = 300u64
+        let jobs = std.sync.Channel.new<VpsJob>(8u64)
+        let (ok, evs, failures, cancelled) = scope {
+            let node = fork { vps_node(jobs, 0u64) }
+            let (ok, evs, failures) = provide { VpsTransport(jobs) } {
+                let ok: Result<ExternalTurnResult, LlmError> = provide { ReleaseOnText(seen, td.path()), TurnAbort.None } { try run_remote_claude_cli("vps-1", req) }
+                let evs = take_events(seen)
+                let failures: Vec<Result<ExternalTurnResult, LlmError>> = []
+                provide { RecordingSink(seen) } {
+                    failures.push(provide { TurnAbort.None } { try run_remote_claude_cli("vps-1", denied) })
+                    failures.push(provide { TurnAbort.None } { try run_remote_claude_cli("vps-1", missing) })
+                    let _ = take_events(seen)
+                    failures.push(provide { AbortOnText(seen) } { try run_remote_claude_cli("vps-1", forever) })
+                    failures.push(provide { TurnAbort.None } { try run_remote_claude_cli("vps-1", late) })
+                }
+                (ok, evs, failures)
+            }
+            jobs.close()
+            (ok, evs, failures, std.tasks.Task.join_ok(move node))
+        }
+        std.sync.Channel.release<VpsJob>(move jobs)
+        let .Ok(out) = ok else {
+            dbg(ok)
+            assert false
+            return
+        }
+        assert out.text == "final answer" && out.provider_session_id == "c-1"
+        assert out.usage == TokenUsage { input_tokens: 5i64, output_tokens: 2i64, cache_read_tokens: 4i64, cost_micro_usd: 250000i64 }
+        assert evs.len() == 3u64 && evs[0] == .ThinkingDelta { text: "pondering" } && evs[1] == .TextDelta { text: "got hi" }
+        assert failures[0] is .Err(e0) && e0.message == "not logged in"
+        assert failures[1] is .Err(e1) && e1.message.contains("/nonexistent/claude")
+        assert failures[2] is .Err(e2) && e2.status == 499u64
+        assert failures[3] is .Err(e3) && e3.status == 504u64
+        assert cancelled >= 2u64
+
+        let nowhere: Result<ExternalTurnResult, LlmError> = provide { DynSink, TurnAbort.None, RemoteProcTransport.None } { try run_remote_claude_cli("vps-9", req) }
+        assert nowhere is .Err(e4) && e4.message.contains("vps-9")
+    }
+}
+
+test "a remote Claude prompt larger than the link's room arrives whole, and a lost connection fails the turn" {
+    provide { std.sys.Host, std.tasks.PoolTasks, DynSink, TurnAbort.None, NoopTurnControl } {
+        let td = std.r#test.TempDir.with_prefix("falq-claude-big")?
+        defer { td.close() ?? () }
+        let program = "${td.path()}/claude"
+        std.sys.Fs.write_atomic(program, b"#!/bin/sh\nn=$(wc -c)\nprintf '{\"type\":\"result\",\"result\":\"%s\"}\\n' $n\n")?
+        let _ = run_bash("chmod +x '${program}'", "", 5000u64)?
+        let req = ClaudeRunRequest { prompt: "p".repeat(200000u64), program: program }
+        for (crash_after, text, status) in [(0u64, "200000", 0u64), (1u64, "", 502u64)] {
+            let (link, peer) = remote_proc_pipe(1u64)
+            let jobs = std.sync.Channel.new<VpsJob>(1u64)
+            match std.hot.try_box_new_shared<RemoteProcPeer>(move peer) {
+                .Ok(h) => {
+                    let _ = jobs.send(VpsJob { peer: h, launch: remote_claude_launch(req, .None) })
+                }
+                .Err(back) => RemoteProcPeer.close(move back)
+            }
+            jobs.close()
+            let st = ClaudeRunState { session_id: "" }
+            let ran = scope {
+                let node = fork { vps_node(jobs, crash_after) }
+                let ran: Result<(i64, str), LlmError> = try stream_remote_claude(link, "far", mut st, req.prompt, std.sys.Clock.now() + 20000000000u64)
+                let _ = std.tasks.Task.join_ok(move node)
+                ran
+            }
+            RemoteProcLink.close(move link)
+            std.sync.Channel.release<VpsJob>(move jobs)
+            assert st.text == text
+            assert (if ran is .Err(e) { e.status } else { 0u64 }) == status
+        }
+    }
+}
+
+test "agent messages may leave optional fields out or send them as null" {
+    let nulls = "{\"sessionId\":\"s\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"t\",\"title\":null,\"status\":null,\"content\":null,\"rawInput\":null,\"entries\":null}}"
+    for raw in [nulls, "{\"sessionId\":\"s\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"t\"}}"] {
+        let (session_id, u) = acp_parse_update(raw)?
+        assert session_id == "s" && u.kind == "tool_call" && u.call_id == "t"
+        assert u.title.is_empty() && u.status.is_empty() && u.text.is_empty() && u.input_json.is_empty() && u.entries_json.is_empty()
+    }
+    assert acp_parse_prompt_result("{\"stopReason\":\"end_turn\",\"usage\":null}")?.0 == "end_turn"
+    assert acp_parse_prompt_result("{\"stopReason\":\"end_turn\",\"usage\":{\"inputTokens\":7,\"cachedReadTokens\":null}}")?.1 == TokenUsage { input_tokens: 7i64 }
+    let fs = acp_fs_params("{\"path\":\"a\",\"line\":null,\"limit\":2}")?
+    assert fs.line is .None && fs.limit == .Some(2i64)
+    assert !acp_parse_initialize("{\"protocolVersion\":1,\"agentCapabilities\":null}")?.load_session
 }

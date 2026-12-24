@@ -131,7 +131,7 @@ test "an ACP session streams deltas, answers permission requests, and stays aliv
 test "an aborted ACP turn sends session/cancel and keeps the session" {
     let seen = std.sync.Shared.new_mutex<Vec<Event>>([])
     defer std.sync.Shared.release_mutex<Vec<Event>>(move seen)
-    provide { std.sys.Host, RecordingSink(seen), NoopTurnControl } {
+    provide { std.sys.Host, RecordingSink(seen), NoopTurnControl, NodeTunnel.None, AcpTerminalBridge.None } {
         let started = provide { TurnAbort.None } { AcpSession.start(mock_turn("slow"))? }
         let s = move started
         let stopped: Result<ExternalTurnResult, LlmError> = provide { AbortOnText(seen) } { try s.prompt(mock_turn("slow")) }

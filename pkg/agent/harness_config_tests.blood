@@ -102,12 +102,21 @@ test "plan mode wins over full access and never skips permissions" {
     assert !args.contains("--dangerously-skip-permissions")
 }
 
-priv const SECRET_DUMP: str = "HOME=/home/u\0PATH=/bin\0FALQ_VAULT_KEY=v\0FALQ_JWT_SECRET=j\0FALQ_ACCESS_KEY=a\0ANTHROPIC_API_KEY=ambient\0MULTI=x\ny\0LANG=C\0"
+priv fn secret_env() -> Vec<str> {
+    ["HOME=/home/u", "PATH=/usr/bin:/bin", "FALQ_VAULT_KEY=v", "FALQ_JWT_SECRET=j", "FALQ_ACCESS_KEY=a", "ANTHROPIC_API_KEY=ambient", "LANG=C"]
+}
 
-test "a harness environment keeps the allowlist and explicit entries, and never Falq's secrets" {
-    assert child_env_from_dump(SECRET_DUMP, [])? == ["HOME=/home/u", "PATH=/bin", "LANG=C"]
-    let own = child_env_from_dump(SECRET_DUMP, ["ANTHROPIC_API_KEY=mine", "PATH=/opt/bin"])?
-    assert own == ["HOME=/home/u", "PATH=/opt/bin", "LANG=C", "ANTHROPIC_API_KEY=mine"]
+test "a remote claude launch carries the CLI's argv and the configured environment only" {
+    let cfg = claude_cfg()
+    let req = ClaudeRunRequest { prompt: "héllo", cwd: "/srv/app", session_id: "s1", interaction_mode: "plan", base_env: secret_env() }
+    let bare = remote_claude_launch(req, .Some(cfg.clone()))
+    assert bare.cwd == "/srv/app" && bare.env is .None
+    let argv: Vec<str> = ["-c", REMOTE_CLAUDE_SH, "sh", "6", "claude"]
+    argv.append_move(build_claude_cli_args(req, .Some(cfg.clone())))
+    assert bare.args == argv
+    cfg.env.insert("ANTHROPIC_API_KEY", "configured")
+    req.env = .Some(["CLAUDE_MODE=request"])
+    assert remote_claude_launch(req, .Some(cfg)).env == .Some(["ANTHROPIC_API_KEY=configured", "CLAUDE_MODE=request"])
 }
 
 priv fn env_map_of(dump: str) -> std.sys.EnvMap {
@@ -140,11 +149,11 @@ test "the claude CLI and ACP agents start with only allowlisted and configured v
         let cfg = claude_cfg()
         cfg.env.insert("ANTHROPIC_API_KEY", "configured")
         cfg.env.insert("CLAUDE_MODE", "config")
-        let req = ClaudeRunRequest { prompt: "hi", program: claude, env: .Some(["CLAUDE_MODE=request"]) }
+        let req = ClaudeRunRequest { prompt: "hi", program: claude, env: .Some(["CLAUDE_MODE=request"]), base_env: secret_env() }
         assert run_claude_cli(req, .Some(cfg))?.text == "ok"
         let seen = std.sys.Fs.read_text("${td.path()}/claude.env")?
         assert only_expected_env(seen, ["ANTHROPIC_API_KEY", "CLAUDE_MODE"])
-        assert seen.contains("ANTHROPIC_API_KEY=configured\n") && seen.contains("CLAUDE_MODE=request\n") && seen.contains("PATH=")
+        assert seen.contains("ANTHROPIC_API_KEY=configured\n") && seen.contains("CLAUDE_MODE=request\n") && seen.contains("HOME=/home/u\n") && seen.contains("PATH=/usr/bin:/bin\n")
 
         // The agent exits right after reporting, so the session itself cannot open.
         let turn = AcpTurnRequest {
@@ -152,11 +161,18 @@ test "the claude CLI and ACP agents start with only allowlisted and configured v
             harness: "h",
             launch: StdioLaunch { program: "/bin/sh", args: ["-c", "env > '${td.path()}/acp.env'"], env: .Some(["GOOSE_MODE=strict"]) },
             prompt: "hi",
+            base_env: secret_env(),
         }
         let ran: Result<ExternalTurnResult, LlmError> = provide { AcpSessions.None } { try run_acp_turn(turn) }
         assert ran.is_err()
         let acp = std.sys.Fs.read_text("${td.path()}/acp.env")?
-        assert only_expected_env(acp, ["GOOSE_MODE"]) && acp.contains("GOOSE_MODE=strict\n") && acp.contains("PATH=")
+        assert only_expected_env(acp, ["GOOSE_MODE"]) && acp.contains("GOOSE_MODE=strict\n") && acp.contains("HOME=/home/u\n") && acp.contains("PATH=/usr/bin:/bin\n")
+
+        // With no captured environment the child still finds the system's programs, and nothing else.
+        turn.base_env = []
+        let _ = provide { AcpSessions.None } { try run_acp_turn(turn) }
+        let least = std.sys.Fs.read_text("${td.path()}/acp.env")?
+        assert least.contains("PATH=/usr/local/bin:/usr/bin:/bin\n") && !least.contains("HOME=")
     }
 }
 

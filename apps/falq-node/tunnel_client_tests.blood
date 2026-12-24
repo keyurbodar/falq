@@ -52,8 +52,6 @@ priv struct PrimaryLog {
     pub pty: str = ""
     pub pty_closed: bool = false
     pub proc: ProcLog = ProcLog {}
-    /// Opcodes of the node's tunnel frames, in arrival order.
-    pub opcodes: Vec<u8> = []
     /// What the node did after the script's last frame: hung up, or answered.
     pub hung_up: bool = false
 }
@@ -78,9 +76,8 @@ priv enum Script {
     Procs
     /// A process started over CBOR, then a frame cut short.
     BadCbor
-    // WAVE-2-DELETE
-    /// One RPC as a JSON text frame, from a primary that does not speak CBOR yet.
-    JsonText
+    /// An RPC in a text frame, which the tunnel does not carry.
+    TextFrame
 }
 
 /// Stops a run that never completes, so a regression fails the assertions instead of hanging.
@@ -126,7 +123,7 @@ priv layer ScriptedPrimary(script: Script, log: std.sync.Shared<std.sync.Mutex<P
                     .RpcAndPty => run_script(fd, buffered, log)?
                     .Procs => run_proc_script(fd, buffered, log)?
                     .BadCbor => run_bad_cbor_script(fd, buffered, log)?
-                    .JsonText => run_json_script(fd, buffered, log)?
+                    .TextFrame => run_text_script(fd, buffered, log)?
                 }
             }
             if ran is .Err(e) {
@@ -184,19 +181,13 @@ priv fn run_bad_cbor_script(fd: std.os.Fd, buffered: std.bytes.Bytes, log: std.s
     })
 }
 
-// WAVE-2-DELETE
-priv fn run_json_script(fd: std.os.Fd, buffered: std.bytes.Bytes, log: std.sync.Shared<std.sync.Mutex<PrimaryLog>>) needs { std.sys.Net } fails { std.sys.IoError } {
+priv fn run_text_script(fd: std.os.Fd, buffered: std.bytes.Bytes, log: std.sync.Shared<std.sync.Mutex<PrimaryLog>>) needs { std.sys.Net } fails { std.sys.IoError } {
     std.sys.Net.set_nonblocking(fd, false)?
     let rx = std.bytes.Bytes.new()
     rx.push_bytes(buffered.view_of())
-    send_raw(fd, http.WS_OPCODE_TEXT, std.bytes.of_str(realtime.encode_tunnel_msg(1u64, rpc("sys.stats", "{}"))).view_of())?
-    let reply = next_frame(fd, mut rx)?
-    std.sync.Shared.with_mutex<PrimaryLog, ()>(log, { mut l =>
-        if reply is .Some(frame) {
-            l.opcodes.push(frame.opcode)
-            l.slow_output = std.text.from_utf8_slice(frame.payload.view_of()) ?? ""
-        }
-    })
+    send_raw(fd, http.WS_OPCODE_TEXT, std.bytes.of_str("{\"stream_id\":1,\"kind\":\"rpc.request\",\"payload\":\"{\\\"method\\\":\\\"sys.stats\\\"}\"}").view_of())?
+    let after = next_msg(fd, mut rx)?
+    std.sync.Shared.with_mutex<PrimaryLog, ()>(log, { mut l => l.hung_up = after.is_none() })
 }
 
 /// The node's next tunnel message, or `.None` once it hung up or sent anything but a CBOR frame.
@@ -414,12 +405,9 @@ test "a truncated CBOR frame ends the connection and the node redials" {
     }
 }
 
-// WAVE-2-DELETE
-test "a primary that still sends JSON text frames is answered in JSON text" {
+test "a text frame ends the connection unanswered and the node redials" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, pty.PtySys, std.os.Libc } {
-        let .Some(l) = play(.JsonText, "")? else { assert false }
-        assert l.opcodes == [http.WS_OPCODE_TEXT]
-        let (sid, msg) = realtime.decode_tunnel_msg(l.slow_output)?
-        assert sid == 1u64 && msg is .RpcReply { reply } && reply.ok
+        let .Some(l) = play(.TextFrame, "")? else { assert false }
+        assert l.hung_up && l.connections == 2u64
     }
 }

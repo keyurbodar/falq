@@ -62,8 +62,8 @@ priv fn fake_node(port: u16, token: str, stop: std.sync.Shared<std.sync.Atomic<b
     let clean = try {
         while !std.sync.Shared.with<std.sync.Atomic<bool>, bool>(stop, { a => a.load(.Acquire) }) {
             let ev: Result<Option<http.WsEvent>, http.WsConnError> = try conn.next_event(deadline_in(20u64))
-            if ev is .Ok(.Some(.Message(.Text(raw)))) {
-                let (sid, msg) = realtime.decode_tunnel_msg(raw)?
+            if ev is .Ok(.Some(.Message(.Binary(raw)))) {
+                let (sid, msg) = realtime.decode_tunnel_cbor(raw.view_of())?
                 let reply: Option<realtime.TunnelMsg> = match msg {
                     .RpcRequest { request } => {
                         let out = std.json.encode(NodeToolReply { ok: request.method == "tool.exec", output: request.params_json })
@@ -76,7 +76,7 @@ priv fn fake_node(port: u16, token: str, stop: std.sync.Shared<std.sync.Atomic<b
                     _ => .None
                 }
                 if reply is .Some(r) {
-                    conn.send_text(realtime.encode_tunnel_msg(sid, r), deadline_in(2000u64))?
+                    conn.send_binary(realtime.encode_tunnel_cbor(sid, r).view_of(), deadline_in(2000u64))?
                 }
             }
         }
@@ -145,6 +145,8 @@ priv struct TunnelReport {
     pub remote_terminal: str = ""
     pub went_offline: bool = false
     pub offline_tool: str = ""
+    /// How the primary ended a tunnel whose node sent a text frame.
+    pub text_frame_end: str = ""
 }
 
 priv fn exec_remote(name: str) -> str needs { agent.NodeTunnel } {
@@ -155,6 +157,23 @@ priv fn exec_remote(name: str) -> str needs { agent.NodeTunnel } {
             agent.ToolError { message, .. } => "error: ${message}"
         }
     }
+}
+
+/// Opens a tunnel, sends one text frame, and returns the event that ends the connection.
+priv fn send_text_frame(port: u16, token: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let dialed: Result<http.WsConn, http.WsConnError> = try dial(port, "/api/v1/tunnel/ws", token)
+    let conn = match move dialed {
+        .Ok(c) => c
+        .Err(e) => return "dial: ${std.text.show(e)}"
+    }
+    let end = try {
+        conn.send_text("{\"stream_id\":0,\"kind\":\"ping\"}", deadline_in(2000u64))?
+        std.text.show(conn.next_event(deadline_in(5000u64))?)
+    } catch {
+        e => std.text.show(e)
+    }
+    http.WsConn.abort(move conn)
+    end
 }
 
 priv fn drive_tunnel(
@@ -176,6 +195,7 @@ priv fn drive_tunnel(
     std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop, { a => a.store(true, .Release) })
     report.went_offline = wait_attached(registry, "vps-1", false) && wait_status(db_ref, "vps-1", "offline")
     report.offline_tool = exec_remote("bash")
+    report.text_frame_end = send_text_frame(port, node_token)
     report
 }
 
@@ -219,6 +239,7 @@ test "node tunnel: scoped JWT upgrade, multiplexed tool RPC, remote terminal str
         assert report.remote_terminal.contains("HELLO") && report.remote_terminal.contains("size=30x90") && report.remote_terminal.contains("got SIGINT")
         assert report.went_offline
         assert report.offline_tool.contains("offline")
+        assert report.text_frame_end.contains("Closed") && report.text_frame_end.contains("1003")
     }
 }
 

@@ -504,10 +504,10 @@ test "config overrides reach the ACP session" {
 
 /// Carries frames from the registry's outbox to the node, as the writer task of a real connection does.
 /// Returns the environment each process was asked to start with.
-priv fn relay_outbox(registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>, generation: u64, outbox: std.sync.Channel<str>, wire: std.sync.Channel<str>) -> Vec<str> {
+priv fn relay_outbox(registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>, generation: u64, outbox: std.sync.Channel<Vec<u8>>, wire: std.sync.Channel<Vec<u8>>) -> Vec<str> {
     let envs: Vec<str> = []
     while next_outbox_frame(registry, PROC_MACHINE, generation, outbox) is .Some(frame) {
-        let (_, msg) = realtime.decode_tunnel_msg(frame) ?? (0u64, .Pong)
+        let (_, msg) = realtime.decode_tunnel_cbor(frame.view_of()) ?? (0u64, .Pong)
         if msg is .ProcOpen { open } { envs.push(std.text.join(open.env, ",")) }
         let _ = wire.send(frame)
     }
@@ -524,10 +524,10 @@ priv fn drain_on_loopback(
     pool: std.sync.Shared<std.sync.Mutex<agent.AcpPoolState>>,
     turns: Vec<(str, agent.TurnOptions)>,
 ) -> (Vec<str>, LoopbackNodeLog) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, pty.PtySys, std.os.Libc } {
-    let outbox = std.sync.Channel.new<str>(1024u64)
-    defer std.sync.Channel.release<str>(move outbox)
-    let wire = std.sync.Channel.new<str>(1024u64)
-    defer std.sync.Channel.release<str>(move wire)
+    let outbox = std.sync.Channel.new<Vec<u8>>(1024u64)
+    defer std.sync.Channel.release<Vec<u8>>(move outbox)
+    let wire = std.sync.Channel.new<Vec<u8>>(1024u64)
+    defer std.sync.Channel.release<Vec<u8>>(move wire)
     let sink = outbox.sink()
     let attached = std.sync.Shared.with_mutex<TunnelRegistry, Option<(u64, Vec<OrphanedPty>)>>(registry, { mut r => r.attach(PROC_MACHINE, move sink) })
     let (generation, _) = attached ?? (0u64, [])

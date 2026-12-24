@@ -5,7 +5,7 @@ namespace falq
 priv const PROC_MACHINE: str = "vps-proc"
 
 priv fn proc_round_trip(stream_id: u64, msg: realtime.TunnelMsg) -> bool fails { realtime.TunnelWireError } {
-    let (sid, back) = realtime.decode_tunnel_msg(realtime.encode_tunnel_msg(stream_id, msg))?
+    let (sid, back) = realtime.decode_tunnel_cbor(realtime.encode_tunnel_cbor(stream_id, msg).view_of())?
     sid == stream_id && back == msg
 }
 
@@ -21,17 +21,18 @@ test "proc frames round-trip raw bytes, stderr flag, argv, env and exit codes" {
     assert proc_round_trip(7u64, .ProcStdout { data: binary.clone(), is_stderr: true })?
     assert proc_round_trip(9u64, .ProcKill { reason: "bye" })?
     assert proc_round_trip(9u64, .ProcExit { exit: realtime.TunnelProcExit { code: -9i64, reason: "killed by signal 9" } })?
-
-    let defaults = std.json.decode<realtime.TunnelProcOpen>("{\"program\":\"cat\"}")?
-    assert defaults.args.is_empty() && defaults.cwd.is_empty() && defaults.env.is_empty()
-    assert realtime.encode_tunnel_msg(1u64, .ProcEof).contains("proc.eof")
-    assert realtime.encode_tunnel_msg(1u64, .ProcStdout { data: [104u8], is_stderr: true }).contains("proc.stdout")
 }
 
-test "proc frames with a bad payload are refused" {
-    for (kind, payload) in [("proc.stdin", "!!not base64!!"), ("proc.stdout", "{\"data\":\"%%%\"}"), ("proc.stdout", "aGk="), ("proc.open", "{}"), ("proc.exit", "{\"reason\":\"x\"}")] {
-        let res: Result<(u64, realtime.TunnelMsg), realtime.TunnelWireError> = try realtime.decode_tunnel_msg(realtime.encode_tunnel_frame(1u64, kind, payload))
-        assert res.is_err()
+test "route_node_frame refuses malformed frames and frames only the primary may send" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new()?)
+        defer std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, { move t => t.close_all() })
+        let registry = std.sync.Shared.new_mutex<TunnelRegistry>(TunnelRegistry.new()?)
+        defer std.sync.Shared.release_mutex<TunnelRegistry>(move registry)
+        let output = realtime.encode_tunnel_cbor(1u64, .ProcStdout { data: [0u8, 255u8], is_stderr: false })
+        assert route_node_frame(registry, terms, PROC_MACHINE, 1u64, output.view_of())
+        assert !route_node_frame(registry, terms, PROC_MACHINE, 1u64, output.view_of()[0u64..output.len() - 1u64])
+        assert !route_node_frame(registry, terms, PROC_MACHINE, 1u64, realtime.encode_tunnel_cbor(1u64, .ProcEof).view_of())
     }
 }
 
@@ -72,7 +73,7 @@ priv fn node_says(
     stream_id: u64,
     msg: realtime.TunnelMsg,
 ) needs { pty.PtySys, std.os.Libc } {
-    assert route_node_frame(registry, terms, PROC_MACHINE, generation, realtime.encode_tunnel_msg(stream_id, msg))
+    assert route_node_frame(registry, terms, PROC_MACHINE, generation, realtime.encode_tunnel_cbor(stream_id, msg).view_of())
 }
 
 priv fn take_child(h: u64) needs { std.sys.Process } {
@@ -176,7 +177,7 @@ priv fn loopback_handle(
 
 /// A node on the far side of the registry's outbox. Runs until the registry drops the outbox.
 priv fn loopback_node(
-    outbox: std.sync.Channel<str>,
+    outbox: std.sync.Channel<Vec<u8>>,
     registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>,
     terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
     generation: u64,
@@ -188,7 +189,7 @@ priv fn loopback_node(
         let out: Vec<(u64, realtime.TunnelMsg)> = []
         match outbox.recv_timeout(5000000u64) {
             .Ok(raw) => {
-                let (sid, msg) = realtime.decode_tunnel_msg(raw) ?? (0u64, .Pong)
+                let (sid, msg) = realtime.decode_tunnel_cbor(raw.view_of()) ?? (0u64, .Pong)
                 loopback_handle(mut procs, mut log, sid, msg, root, mut out)
             }
             .Err(e) => {
@@ -369,10 +370,10 @@ test "DirectTunnelProcTransport links a process on an attached machine and refus
         defer std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, { move t => t.close_all() })
         let registry = std.sync.Shared.new_mutex<TunnelRegistry>(TunnelRegistry.new()?)
         defer std.sync.Shared.release_mutex<TunnelRegistry>(move registry)
-        let outbox = std.sync.Channel.new<str>(1024u64)
-        defer std.sync.Channel.release<str>(move outbox)
-        let wire = std.sync.Channel.new<str>(1024u64)
-        defer std.sync.Channel.release<str>(move wire)
+        let outbox = std.sync.Channel.new<Vec<u8>>(1024u64)
+        defer std.sync.Channel.release<Vec<u8>>(move outbox)
+        let wire = std.sync.Channel.new<Vec<u8>>(1024u64)
+        defer std.sync.Channel.release<Vec<u8>>(move wire)
         let sink = outbox.sink()
         let attached = std.sync.Shared.with_mutex<TunnelRegistry, Option<(u64, Vec<OrphanedPty>)>>(registry, { mut r => r.attach(PROC_MACHINE, move sink) })
         let .Some((generation, _)) = attached else {
@@ -404,8 +405,8 @@ test "remote proc over the tunnel registry: raw stdin/stdout, stderr, eof, exit 
         defer std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, { move t => t.close_all() })
         let registry = std.sync.Shared.new_mutex<TunnelRegistry>(TunnelRegistry.new()?)
         defer std.sync.Shared.release_mutex<TunnelRegistry>(move registry)
-        let outbox = std.sync.Channel.new<str>(1024u64)
-        defer std.sync.Channel.release<str>(move outbox)
+        let outbox = std.sync.Channel.new<Vec<u8>>(1024u64)
+        defer std.sync.Channel.release<Vec<u8>>(move outbox)
         let lingering = std.sync.Channel.unbounded<RemoteProcEvent>()
         defer std.sync.Channel.release<RemoteProcEvent>(move lingering)
         let sink = outbox.sink()

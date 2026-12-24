@@ -60,17 +60,15 @@ priv fn stream_bytes(len: u64) -> Vec<u8> {
     out
 }
 
-test "CBOR stream frames are smaller than JSON with base64 and add at most 12 bytes to the data" {
-    // Payload bytes, CBOR frame bytes, JSON frame bytes.
-    let sizes: Vec<(u64, u64, u64)> = [(4u64, 9u64, 56u64), (64u64, 70u64, 136u64), (4096u64, 4103u64, 5512u64), (65536u64, 65545u64, 87432u64)]
-    for (len, cbor_len, json_len) in sizes {
+test "CBOR stream frames add at most 12 bytes to the data" {
+    // Payload bytes, frame bytes.
+    let sizes: Vec<(u64, u64)> = [(4u64, 9u64), (64u64, 70u64), (4096u64, 4103u64), (65536u64, 65545u64)]
+    for (len, frame_len) in sizes {
         let data = stream_bytes(len)
         for msg in [TunnelMsg.PtyInput { data: data.clone() }, .PtyOutput { data: data.clone() }, .ProcStdin { data: data.clone() }, .ProcStdout { data: data.clone(), is_stderr: false }] {
-            let packed = encode_tunnel_cbor(3u64, msg).len()
-            assert packed < encode_tunnel_msg(3u64, msg).len() && packed <= len + 12u64
+            assert encode_tunnel_cbor(3u64, msg).len() <= len + 12u64
         }
-        let output: TunnelMsg = .PtyOutput { data: data }
-        assert (len, encode_tunnel_cbor(3u64, output).len(), encode_tunnel_msg(3u64, output).len()) == (len, cbor_len, json_len)
+        assert (len, encode_tunnel_cbor(3u64, .PtyOutput { data: data }).len()) == (len, frame_len)
     }
 }
 
@@ -89,7 +87,7 @@ test "CBOR tunnel decoding refuses other versions, tags, types, layouts and over
     let bad: Vec<Vec<u8>> = [
         // Not an array, a JSON text frame, version 2, tag 16, a ping with a field, a pty.input without one.
         [0xA0u8],
-        std.bytes.of_str(encode_tunnel_msg(1u64, .Ping)),
+        std.bytes.of_str("{\"stream_id\":1,\"kind\":\"ping\"}"),
         [0x83u8, 0x02u8, 0x00u8, 0x0Eu8],
         [0x83u8, 0x01u8, 0x00u8, 0x10u8],
         [0x84u8, 0x01u8, 0x00u8, 0x0Eu8, 0x00u8],
@@ -118,37 +116,4 @@ test "CBOR tunnel decoding refuses other versions, tags, types, layouts and over
     }
     assert is_refused(nested.view_of())
     assert is_refused(encode_tunnel_cbor(1u64, .PtyInput { data: stream_bytes(TUNNEL_MAX_FRAME_BYTES) }).view_of())
-}
-
-// WAVE-2-DELETE: from here to the end of the file, with the JSON codec.
-priv fn assert_round_trip(stream_id: u64, move msg: TunnelMsg) fails { TunnelWireError } {
-    let (sid, back) = decode_tunnel_msg(encode_tunnel_msg(stream_id, msg))?
-    assert sid == stream_id && back == msg
-}
-
-test "legacy JSON tunnel codec round-trips every RPC, PTY, and heartbeat message" {
-    assert_round_trip(1u64, .RpcRequest { request: TunnelRpcRequest { method: TUNNEL_METHOD_TOOL_EXEC, params_json: "{\"name\":\"bash\"}" } })?
-    assert_round_trip(1u64, .RpcReply { reply: TunnelRpcReply { ok: false, error: "no \"such\" tool" } })?
-    assert_round_trip(3u64, .PtyOpen { open: TunnelPtyOpen { cwd: "/srv", rows: 40u64, cols: 120u64 } })?
-    assert_round_trip(3u64, .PtyInput { data: [0u8, 3u8, 27u8, 255u8] })?
-    assert_round_trip(3u64, .PtyOutput { data: [0xE2u8, 0x82u8] })?
-    assert_round_trip(3u64, .PtyResize { size: TunnelPtySize { rows: 50u64, cols: 200u64 } })?
-    assert_round_trip(3u64, .PtySignal { name: "SIGINT" })?
-    assert_round_trip(3u64, .PtyClose { reason: "exited" })?
-    assert_round_trip(0u64, .Ping)?
-    assert_round_trip(0u64, .Pong)?
-}
-
-test "legacy JSON tunnel codec rejects malformed frames, unknown kinds, and bad payloads" {
-    let bad: Vec<str> = [
-        "not json",
-        encode_tunnel_frame(1u64, "nope", ""),
-        encode_tunnel_frame(1u64, "pty.input", "***"),
-        encode_tunnel_frame(1u64, "rpc.request", "[]"),
-        encode_tunnel_frame(1u64, "pty.resize", "{}"),
-    ]
-    for raw in bad {
-        let res: Result<(u64, TunnelMsg), TunnelWireError> = try decode_tunnel_msg(raw)
-        assert res.is_err()
-    }
 }

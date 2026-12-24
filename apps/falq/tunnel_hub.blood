@@ -75,14 +75,14 @@ priv fn release_sink<T: std.Portable>(handle: u64) {
 }
 
 priv fn NodeTunnelHandle.send(h: NodeTunnelHandle, stream_id: u64, msg: realtime.TunnelMsg) -> bool {
-    std.hot.try_with_box<std.sync.Sink<str>, bool>(h.outbox, { s =>
-        std.sync.Sink.try_send<str>(s, realtime.encode_tunnel_msg(stream_id, msg)).is_ok()
+    std.hot.try_with_box<std.sync.Sink<Vec<u8>>, bool>(h.outbox, { s =>
+        std.sync.Sink.try_send<Vec<u8>>(s, realtime.encode_tunnel_cbor(stream_id, msg)).is_ok()
     }) ?? false
 }
 
 /// Drops every sink: the writer drains and stops, and each waiting caller sees its channel close.
 priv fn NodeTunnelHandle.shut(move h: NodeTunnelHandle) -> Vec<OrphanedPty> {
-    release_sink<str>(h.outbox)
+    release_sink<Vec<u8>>(h.outbox)
     for reply in h.pending.values_view() {
         release_sink<realtime.TunnelRpcReply>(reply)
     }
@@ -102,12 +102,12 @@ priv fn NodeTunnelHandle.shut(move h: NodeTunnelHandle) -> Vec<OrphanedPty> {
 pub fn TunnelRegistry.attach(
     mut r: TunnelRegistry,
     machine_id: str,
-    move outbox: std.sync.Sink<str>,
+    move outbox: std.sync.Sink<Vec<u8>>,
 ) -> Option<(u64, Vec<OrphanedPty>)> needs { std.sys.Random } {
-    let boxed = match std.hot.try_box_new_shared<std.sync.Sink<str>>(move outbox) {
+    let boxed = match std.hot.try_box_new_shared<std.sync.Sink<Vec<u8>>>(move outbox) {
         .Ok(h) => h
         .Err(back) => {
-            std.sync.Sink.release<str>(move back)
+            std.sync.Sink.release<Vec<u8>>(move back)
             return .None
         }
     }
@@ -127,7 +127,7 @@ pub fn TunnelRegistry.attach(
         std.sys.IoError { .. } => .None
     }
     let .Some(h) = handle else {
-        release_sink<str>(boxed)
+        release_sink<Vec<u8>>(boxed)
         return .None
     }
     r.next_generation += 1u64
@@ -149,7 +149,7 @@ pub fn TunnelRegistry.detach(mut r: TunnelRegistry, machine_id: str, generation:
 /// Shuts every connection; their sessions then clean up as if the nodes had disconnected.
 pub fn TunnelRegistry.shut_all(mut r: TunnelRegistry) {
     for h in r.nodes.values_view() {
-        release_sink<str>(h.outbox)
+        release_sink<Vec<u8>>(h.outbox)
     }
 }
 
@@ -454,8 +454,8 @@ priv fn next_outbox_frame(
     registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>,
     machine_id: str,
     generation: u64,
-    outbox: std.sync.Channel<str>,
-) -> Option<str> {
+    outbox: std.sync.Channel<Vec<u8>>,
+) -> Option<Vec<u8>> {
     let wait = PROC_LINK_BUSY_NS
     loop {
         // A process is in `procs` before its `proc.open` is queued, so that frame ends a blocking `recv`.
@@ -685,9 +685,9 @@ pub fn route_node_frame(
     terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
     machine_id: str,
     generation: u64,
-    raw: str,
+    raw: [u8],
 ) -> bool needs { pty.PtySys, std.os.Libc } {
-    let decoded: Result<(u64, realtime.TunnelMsg), realtime.TunnelWireError> = try realtime.decode_tunnel_msg(raw)
+    let decoded: Result<(u64, realtime.TunnelMsg), realtime.TunnelWireError> = try realtime.decode_tunnel_cbor(raw)
     let .Ok((stream_id, msg)) = decoded else { return false }
     match msg {
         .RpcReply { reply } => {
@@ -730,13 +730,13 @@ priv fn pty_owner(registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>, mac
 priv fn write_outbox(
     fd: std.os.Fd,
     write_lock: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>,
-    outbox: std.sync.Channel<str>,
+    outbox: std.sync.Channel<Vec<u8>>,
     registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>,
     machine_id: str,
     generation: u64,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     while next_outbox_frame(registry, machine_id, generation, outbox) is .Some(frame) {
-        if !ws_send(fd, write_lock, http.WS_OPCODE_TEXT, std.bytes.of_str(frame).view_of()) {
+        if !ws_send(fd, write_lock, http.WS_OPCODE_BINARY, frame.view_of()) {
             outbox.close()
             return
         }
@@ -754,8 +754,8 @@ pub fn serve_node_tunnel(
 ) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, pty.PtySys, std.os.Libc } {
     let (fd, buffered) = conn.into_fd()
     defer std.sys.Net.close_quiet(move fd)
-    let outbox = std.sync.Channel.new<str>(TUNNEL_OUTBOX)
-    defer std.sync.Channel.release<str>(move outbox)
+    let outbox = std.sync.Channel.new<Vec<u8>>(TUNNEL_OUTBOX)
+    defer std.sync.Channel.release<Vec<u8>>(move outbox)
     let write_lock = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
     defer std.sync.Shared.release_mutex<std.bytes.Bytes>(move write_lock)
     let sink = outbox.sink()
@@ -769,7 +769,11 @@ pub fn serve_node_tunnel(
     scope {
         let writer = fork { write_outbox(fd, write_lock, outbox, registry, machine_id, generation) }
         ws_read_loop(fd, write_lock, buffered.view_of(), TUNNEL_IDLE_NS, { => !outbox.is_closed() }, { msg =>
-            if msg is .Text { text } { route_node_frame(registry, terms, machine_id, generation, text) } else { false }
+            if msg is .Binary { data } {
+                return route_node_frame(registry, terms, machine_id, generation, data.view_of())
+            }
+            ws_send_close(fd, write_lock, 1003u16, "tunnel frames must be binary CBOR")
+            false
         })
         // Dropping the registry's sink closes the outbox, which ends the writer.
         let detached = std.sync.Shared.with_mutex<TunnelRegistry, Option<Vec<OrphanedPty>>>(registry, { mut r => r.detach(machine_id, generation) })

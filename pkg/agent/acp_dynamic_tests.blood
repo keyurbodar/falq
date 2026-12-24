@@ -366,7 +366,7 @@ priv fn vps_ferry(peer: RemoteProcPeer, launch: StdioLaunch, crash_after: u64) n
         match peer.rx_stdin.recv_timeout(2000000u64) {
             .Ok(data) => {
                 frames += 1u64
-                let (_, msg) = realtime.decode_tunnel_msg(realtime.encode_tunnel_msg(1u64, .ProcStdin { data: data })) ?? (0u64, .Pong)
+                let (_, msg) = realtime.decode_tunnel_cbor(realtime.encode_tunnel_cbor(1u64, .ProcStdin { data: data }).view_of()) ?? (0u64, .Pong)
                 if msg is .ProcStdin { data: raw } {
                     let _ = try child.write_all(raw.view_of())
                 }
@@ -381,7 +381,7 @@ priv fn vps_ferry(peer: RemoteProcPeer, launch: StdioLaunch, crash_after: u64) n
             let at: u64 = 0u64
             while at < n {
                 let end = std.num.min<u64>(at + 100u64, n)
-                let (_, msg) = realtime.decode_tunnel_msg(realtime.encode_tunnel_msg(1u64, .ProcStdout { data: buf.view_of()[at..end].to_vec(), is_stderr: is_stderr })) ?? (0u64, .Pong)
+                let (_, msg) = realtime.decode_tunnel_cbor(realtime.encode_tunnel_cbor(1u64, .ProcStdout { data: buf.view_of()[at..end].to_vec(), is_stderr: is_stderr }).view_of()) ?? (0u64, .Pong)
                 if msg is .ProcStdout { data, is_stderr: err } {
                     let _ = peer.tx_stdout.send(if err { .Stderr { data: data } } else { .Stdout { data: data } })
                 }

@@ -1,4 +1,4 @@
-/// Typed frame codec over `TunnelFrame`: multiplexed request/response RPC plus long-lived bidirectional PTY and raw process byte streams.
+/// Typed frame codec for the streams of a [[TunnelMux]]: multiplexed request/response RPC plus long-lived bidirectional PTY and raw process byte streams.
 ///
 /// A frame is one deterministic CBOR (RFC 8949) array `[version, stream_id, tag, ...fields]`, with the
 /// fields of each tag in the order [[encode_tunnel_cbor]] writes them. PTY and process bytes travel
@@ -13,27 +13,27 @@ pub const TUNNEL_METHOD_FS_WRITE: str = "fs.write"
 pub const TUNNEL_METHOD_SCM_DIFF: str = "scm.diff"
 pub const TUNNEL_METHOD_SYS_STATS: str = "sys.stats"
 
-@derive(std.Json, Eq, Show)
+@derive(Eq, Show)
 pub struct TunnelRpcRequest {
     pub method: str
     pub params_json: str = "{}"
 }
 
-@derive(std.Json, Eq, Show)
+@derive(Eq, Show)
 pub struct TunnelRpcReply {
     pub ok: bool
     pub result_json: str = ""
     pub error: str = ""
 }
 
-@derive(std.Json, Eq, Show)
+@derive(Eq, Show)
 pub struct TunnelPtyOpen {
     pub cwd: str = ""
     pub rows: u64 = 24u64
     pub cols: u64 = 80u64
 }
 
-@derive(std.Json, Copy, Eq, Show)
+@derive(Copy, Eq, Show)
 pub struct TunnelPtySize {
     pub rows: u64
     pub cols: u64
@@ -41,7 +41,7 @@ pub struct TunnelPtySize {
 
 /// Starts `program` with `args` in `cwd` (the node's root when empty). `env` holds `KEY=VALUE`
 /// entries that replace the node's environment; empty inherits it.
-@derive(std.Json, Eq, Show)
+@derive(Eq, Show)
 pub struct TunnelProcOpen {
     pub program: str
     pub args: Vec<str> = []
@@ -50,18 +50,10 @@ pub struct TunnelProcOpen {
 }
 
 /// How a process ended: its exit code, or a negative signal number when a signal killed it.
-@derive(std.Json, Eq, Show)
+@derive(Eq, Show)
 pub struct TunnelProcExit {
     pub code: i64
     pub reason: str = ""
-}
-
-// WAVE-2-DELETE: part of the JSON codec below.
-/// `proc.stdout` payload: base64 `data`, from stderr when `is_stderr`.
-@derive(std.Json, Eq, Show)
-priv struct TunnelProcOutputWire {
-    pub data: str
-    pub is_stderr: bool = false
 }
 
 @derive(Eq, Show)
@@ -268,93 +260,4 @@ pub fn decode_tunnel_cbor(raw: [u8]) -> (u64, TunnelMsg) fails { TunnelWireError
         cbor.Error { at, fault } => fail TunnelWireError { message: "malformed tunnel frame at byte ${at}: ${std.text.show(fault)}" }
         TunnelWireError { message } => fail TunnelWireError { message: message }
     }
-}
-
-// WAVE-2-DELETE: the JSON codec from here to the end of the file, once `apps/falq/tunnel_hub.blood`
-// speaks CBOR.
-/// [[encode_tunnel_cbor]] as a JSON text frame.
-pub fn encode_tunnel_msg(stream_id: u64, msg: TunnelMsg) -> str {
-    match msg {
-        .RpcRequest { request } => encode_tunnel_frame(stream_id, "rpc.request", std.json.encode(request))
-        .RpcReply { reply } => encode_tunnel_frame(stream_id, "rpc.reply", std.json.encode(reply))
-        .PtyOpen { open } => encode_tunnel_frame(stream_id, "pty.open", std.json.encode(open))
-        .PtyInput { data } => encode_tunnel_frame(stream_id, "pty.input", std.enc.base64_str(data.view_of(), .Standard))
-        .PtyOutput { data } => encode_tunnel_frame(stream_id, "pty.output", std.enc.base64_str(data.view_of(), .Standard))
-        .PtyResize { size } => encode_tunnel_frame(stream_id, "pty.resize", std.json.encode(size))
-        .PtySignal { name } => encode_tunnel_frame(stream_id, "pty.signal", name)
-        .PtyClose { reason } => encode_tunnel_frame(stream_id, "pty.close", reason)
-        .ProcOpen { open } => encode_tunnel_frame(stream_id, "proc.open", std.json.encode(open))
-        .ProcStdin { data } => encode_tunnel_frame(stream_id, "proc.stdin", std.enc.base64_str(data.view_of(), .Standard))
-        .ProcEof => encode_tunnel_frame(stream_id, "proc.eof", "")
-        .ProcStdout { data, is_stderr } => {
-            let wire = TunnelProcOutputWire { data: std.enc.base64_str(data.view_of(), .Standard), is_stderr: is_stderr }
-            encode_tunnel_frame(stream_id, "proc.stdout", std.json.encode(wire))
-        }
-        .ProcKill { reason } => encode_tunnel_frame(stream_id, "proc.kill", reason)
-        .ProcExit { exit } => encode_tunnel_frame(stream_id, "proc.exit", std.json.encode(exit))
-        .Ping => encode_tunnel_frame(stream_id, "ping", "")
-        .Pong => encode_tunnel_frame(stream_id, "pong", "")
-    }
-}
-
-priv fn decode_stream_bytes(kind: str, payload: str) -> Vec<u8> fails { TunnelWireError } {
-    try {
-        std.enc.base64_decode_vec(std.bytes.of_str(payload).view_of(), .Standard)?
-    } catch {
-        std.Malformed { .. } => fail TunnelWireError { message: "${kind} payload is not valid base64" }
-    }
-}
-
-priv fn decode_tunnel_payload<T: std.Json>(kind: str, payload: str) -> T fails { TunnelWireError } {
-    try {
-        std.json.decode<T>(payload)?
-    } catch {
-        std.json.Bad { .. } => fail TunnelWireError { message: "invalid ${kind} payload" }
-    }
-}
-
-// WAVE-2-DELETE
-pub fn decode_tunnel_msg(raw: str) -> (u64, TunnelMsg) fails { TunnelWireError } {
-    let .Some(frame) = decode_tunnel_frame(raw) else {
-        fail TunnelWireError { message: "malformed tunnel frame" }
-    }
-    let kind = frame.kind
-    let payload = frame.payload
-    let msg: TunnelMsg = if kind == "rpc.request" {
-        .RpcRequest { request: decode_tunnel_payload<TunnelRpcRequest>(kind, payload)? }
-    } else if kind == "rpc.reply" {
-        .RpcReply { reply: decode_tunnel_payload<TunnelRpcReply>(kind, payload)? }
-    } else if kind == "pty.open" {
-        .PtyOpen { open: decode_tunnel_payload<TunnelPtyOpen>(kind, payload)? }
-    } else if kind == "pty.input" {
-        .PtyInput { data: decode_stream_bytes(kind, payload)? }
-    } else if kind == "pty.output" {
-        .PtyOutput { data: decode_stream_bytes(kind, payload)? }
-    } else if kind == "pty.resize" {
-        .PtyResize { size: decode_tunnel_payload<TunnelPtySize>(kind, payload)? }
-    } else if kind == "pty.signal" {
-        .PtySignal { name: payload }
-    } else if kind == "pty.close" {
-        .PtyClose { reason: payload }
-    } else if kind == "proc.open" {
-        .ProcOpen { open: decode_tunnel_payload<TunnelProcOpen>(kind, payload)? }
-    } else if kind == "proc.stdin" {
-        .ProcStdin { data: decode_stream_bytes(kind, payload)? }
-    } else if kind == "proc.eof" {
-        .ProcEof
-    } else if kind == "proc.stdout" {
-        let wire = decode_tunnel_payload<TunnelProcOutputWire>(kind, payload)?
-        .ProcStdout { data: decode_stream_bytes(kind, wire.data)?, is_stderr: wire.is_stderr }
-    } else if kind == "proc.kill" {
-        .ProcKill { reason: payload }
-    } else if kind == "proc.exit" {
-        .ProcExit { exit: decode_tunnel_payload<TunnelProcExit>(kind, payload)? }
-    } else if kind == "ping" {
-        .Ping
-    } else if kind == "pong" {
-        .Pong
-    } else {
-        fail TunnelWireError { message: "unknown tunnel frame kind: ${kind}" }
-    }
-    (frame.stream_id, msg)
 }

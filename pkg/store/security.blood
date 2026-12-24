@@ -156,10 +156,6 @@ pub fn verify_falq_jwt(token: str, secret: str, now_sec: i64) -> FalqTokenClaims
     decoded.payload
 }
 
-pub fn new_api_limiter(rps: u64, burst: u64) -> ratelimit.Limiter {
-    ratelimit.Limiter.new(ratelimit.Config.per_second(rps, burst))
-}
-
 /// A thread-safe limiter that gives every key (client IP, JWT subject) its own bucket. A new key fails with
 /// `KeyLimitReached` while `max_keys` others are active; 0 means no cap, which untrusted keys can abuse.
 /// The caller owns it and must `release()` it.

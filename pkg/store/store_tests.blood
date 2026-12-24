@@ -125,10 +125,11 @@ test "AES-256-GCM vault round-trip, HS256 JWT mint/verify, and GCRA rate limiter
         let claims = verify_falq_jwt(tok, secret, 1200i64)?
         assert claims.sub == "gpu-vps-1" && claims.scope == "node"
 
-        let lim = new_api_limiter(2u64, 2u64)
-        assert lim.allow(1_000_000_000u64)
-        assert lim.allow(1_000_000_000u64)
-        assert !lim.allow(1_000_000_000u64)
+        let lim = new_sharded_api_limiter(2u64, 2u64, 8u64)?
+        defer { lim.release() }
+        assert lim.allow_str("gpu-vps-1", 1_000_000_000u64)?
+        assert lim.allow_str("gpu-vps-1", 1_000_000_000u64)?
+        assert !(lim.allow_str("gpu-vps-1", 1_000_000_000u64)?)
     }
 }
 

@@ -41,7 +41,7 @@ VALID_REASONING_LEVELS = frozenset({"low", "medium", "high", "xhigh", "max"})
 
 
 def _infer_provider(model_name: str) -> tuple[str, str]:
-    """Split '<provider>/<model>' into (provider_kind, bare_model)."""
+    """Split '<provider>/<model>' into (provider_name, bare_model)."""
     if "/" in model_name:
         provider, bare = model_name.split("/", 1)
         return provider.strip().lower(), bare.strip()
@@ -53,47 +53,68 @@ def _infer_provider(model_name: str) -> tuple[str, str]:
     return "openai", model_name
 
 
+def _default_base_url(provider: str) -> str:
+    return {
+        "anthropic": "https://api.anthropic.com/v1",
+        "openai": "https://api.openai.com/v1",
+        "openrouter": "https://openrouter.ai/api/v1",
+        "opencode-go": "https://opencode.ai/inference/go/openai/v1",
+        "opencode": "https://opencode.ai/inference/go/openai/v1",
+        "opencode-zen": "https://opencode.ai/zen/v1",
+        "gemini": "https://generativelanguage.googleapis.com/v1beta",
+    }.get(provider, "https://api.openai.com/v1")
+
+
+def _api_key_env_name(provider: str) -> str:
+    if os.environ.get("FALQ_API_KEY"):
+        return "FALQ_API_KEY"
+    return {
+        "anthropic": "ANTHROPIC_API_KEY",
+        "openrouter": "OPENROUTER_API_KEY",
+        "opencode-go": "OPENCODE_API_KEY",
+        "opencode": "OPENCODE_API_KEY",
+        "opencode-zen": "OPENCODE_API_KEY",
+        "gemini": "GEMINI_API_KEY",
+    }.get(provider, "OPENAI_API_KEY")
+
+
 def _render_falq_config(
     model_name: str,
     reasoning_effort: str,
-    provider_kind_override: str = "",
+    api_key_placeholder: str = "__FALQ_API_KEY__",
+    provider_override: str = "",
+    wire_kind_override: str = "",
     base_url_override: str = "",
+    max_tool_steps: int = 128,
 ) -> str:
+    """Render valid Falq config.toml matching pkg/store/config.blood."""
     provider, bare_model = _infer_provider(model_name)
-    kind = provider_kind_override or provider
-    if base_url_override:
-        base_url = base_url_override
-    elif kind == "anthropic":
-        base_url = "https://api.anthropic.com"
-    elif kind == "openrouter":
-        base_url = "https://openrouter.ai/api/v1"
-    elif kind == "gemini":
-        base_url = "https://generativelanguage.googleapis.com/v1beta"
-    else:
-        base_url = "https://api.openai.com/v1"
-
-    api_key_env = {
-        "anthropic": "ANTHROPIC_API_KEY",
-        "openrouter": "OPENROUTER_API_KEY",
-        "gemini": "GEMINI_API_KEY",
-    }.get(kind, "OPENAI_API_KEY")
-    if os.environ.get("FALQ_API_KEY"):
-        api_key_env = "FALQ_API_KEY"
+    prov_name = (provider_override or provider).strip().lower()
+    base_url = base_url_override or _default_base_url(prov_name)
+    wire_kind = wire_kind_override or (
+        "anthropic" if prov_name == "anthropic" else ("gemini" if prov_name == "gemini" else "")
+    )
 
     lines = [
-        "[llm]",
-        f'default_model = "{kind}/{bare_model}"',
+        "[agent]",
+        'approval_mode = "never"',
         f'reasoning_effort = "{reasoning_effort}"',
+        f"max_tool_steps = {max_tool_steps}",
         "",
-        "[[providers]]",
-        f'name = "{kind}"',
-        f'kind = "{kind}"',
-        f'base_url = "{base_url}"',
-        f'api_key_env = "{api_key_env}"',
-        f'default_model = "{bare_model}"',
-        f'reasoning_effort = "{reasoning_effort}"',
+        "[models]",
+        f'default = "{prov_name}/{bare_model}"',
         "",
+        f"[models.providers.{prov_name}]",
     ]
+    if wire_kind:
+        lines.append(f'kind = "{wire_kind}"')
+    lines.extend(
+        [
+            f'base_url = "{base_url}"',
+            f'api_key = "{api_key_placeholder}"',
+            "",
+        ]
+    )
     return "\n".join(lines)
 
 
@@ -120,6 +141,7 @@ class FalqAgent(BaseInstalledAgent):
         logs_dir: Path,
         model_name: str | None = None,
         reasoning_effort: str = "medium",
+        max_tool_steps: int = 128,
         falq_binary: str | None = None,
         **kwargs: Any,
     ) -> None:
@@ -130,12 +152,12 @@ class FalqAgent(BaseInstalledAgent):
                 f"Invalid reasoning_effort={effort!r}; expected one of {sorted(VALID_REASONING_LEVELS)}"
             )
         self.reasoning_effort = effort
+        self.max_tool_steps = max(16, int(max_tool_steps))
         repo_root = Path(__file__).resolve().parent.parent
         self.falq_binary = Path(
             falq_binary or os.environ.get("FALQ_BINARY", str(repo_root / "bin" / "falq"))
         )
         self._setup_ms: float = 0.0
-        self._run_ms: float = 0.0
 
     @staticmethod
     def name() -> str:
@@ -146,7 +168,6 @@ class FalqAgent(BaseInstalledAgent):
 
     @property
     def _install_agent_template_path(self) -> Path:
-        # Unused because we override setup() to upload our single native binary directly.
         return Path(__file__).resolve()
 
     async def setup(self, environment: BaseEnvironment) -> None:
@@ -157,25 +178,29 @@ class FalqAgent(BaseInstalledAgent):
             )
         t0 = time.monotonic()
         await environment.upload_file(str(self.falq_binary), "/usr/local/bin/falq")
-        await environment.exec("chmod +x /usr/local/bin/falq && mkdir -p /tmp/falq-eval")
+        await environment.exec("chmod +x /usr/local/bin/falq && mkdir -p /tmp/falq-eval/home")
 
+        # Upload secret-free template; the container fills api_key from env with mode 600 at run time.
         model = self.model_name or "anthropic/claude-opus-5-6"
-        cfg_text = _render_falq_config(
+        cfg_template = _render_falq_config(
             model_name=model,
             reasoning_effort=self.reasoning_effort,
-            provider_kind_override=os.environ.get("FALQ_PROVIDER_KIND", ""),
+            provider_override=os.environ.get("FALQ_PROVIDER", ""),
+            wire_kind_override=os.environ.get("FALQ_PROVIDER_KIND", ""),
             base_url_override=os.environ.get("FALQ_BASE_URL", ""),
+            max_tool_steps=self.max_tool_steps,
         )
-        local_cfg = self.logs_dir / "falq-container-config.toml"
-        local_cfg.write_text(cfg_text, encoding="utf-8")
-        await environment.upload_file(str(local_cfg), "/tmp/falq-eval/config.toml")
+        local_tpl = self.logs_dir / "falq-config-template.toml"
+        local_tpl.write_text(cfg_template, encoding="utf-8")
+        await environment.upload_file(str(local_tpl), "/tmp/falq-eval/config.template.toml")
         self._setup_ms = (time.monotonic() - t0) * 1000.0
 
     def create_run_agent_commands(self, instruction: str) -> list[ExecInput]:
         model = self.model_name or "anthropic/claude-opus-5-6"
         provider, bare = _infer_provider(model)
-        kind = os.environ.get("FALQ_PROVIDER_KIND", "") or provider
-        model_arg = f"{kind}/{bare}"
+        prov_name = (os.environ.get("FALQ_PROVIDER", "") or provider).strip().lower()
+        model_arg = f"{prov_name}/{bare}"
+        key_env = _api_key_env_name(prov_name)
 
         env: dict[str, str] = {
             "FALQ_CONFIG": "/tmp/falq-eval/config.toml",
@@ -183,11 +208,13 @@ class FalqAgent(BaseInstalledAgent):
             "HOME": "/tmp/falq-eval/home",
             "FALQ_TRUST_WORKSPACE_PLUGINS": "0",
             "FALQ_TRUST_WORKSPACE_MCP": "0",
+            "FALQ_KEY_ENV": key_env,
         }
         for key in (
             "ANTHROPIC_API_KEY",
             "OPENAI_API_KEY",
             "OPENROUTER_API_KEY",
+            "OPENCODE_API_KEY",
             "GEMINI_API_KEY",
             "FALQ_API_KEY",
             "FALQ_BASE_URL",
@@ -196,11 +223,19 @@ class FalqAgent(BaseInstalledAgent):
             if val:
                 env[key] = val
 
-        # Wrap with wall-clock + peak RSS measurement when GNU time is present.
         quoted_model = shlex.quote(model_arg)
         quoted_prompt = shlex.quote(instruction)
+        # Materialize config.toml inside the container from env without logging the key.
+        materialize = (
+            'python3 -c \'import os, pathlib; '
+            'tpl = pathlib.Path("/tmp/falq-eval/config.template.toml").read_text(); '
+            'k = os.environ.get(os.environ["FALQ_KEY_ENV"], ""); '
+            'out = pathlib.Path("/tmp/falq-eval/config.toml"); '
+            'out.write_text(tpl.replace("__FALQ_API_KEY__", k)); '
+            'out.chmod(0o600)\''
+        )
         cmd = (
-            "mkdir -p /tmp/falq-eval/home && "
+            f"mkdir -p /tmp/falq-eval/home && {materialize} && "
             f"if command -v /usr/bin/time >/dev/null 2>&1; then "
             f"/usr/bin/time -f 'FALQ_TIME_WALL=%e FALQ_TIME_RSS_KB=%M' -o /tmp/falq-eval/metrics.txt "
             f"falq ask --harness adk --model {quoted_model} --json -- {quoted_prompt} "
@@ -242,6 +277,7 @@ class FalqAgent(BaseInstalledAgent):
                 "falq_error": reply.get("error", ""),
                 "falq_harness": reply.get("harness", "adk"),
                 "falq_reasoning_effort": self.reasoning_effort,
+                "falq_max_tool_steps": self.max_tool_steps,
                 "falq_setup_ms": round(self._setup_ms, 2),
             }
         )

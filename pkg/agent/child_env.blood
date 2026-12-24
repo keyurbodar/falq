@@ -1,0 +1,133 @@
+// Allowlisted child-process environment construction.
+//
+// Prevents server secrets (`FALQ_VAULT_KEY`, `FALQ_JWT_SECRET`, `FALQ_ACCESS_KEY`,
+// provider API keys, cloud tokens) from leaking into agent `bash`, PTY, routine,
+// remote node, or external harness child processes.
+
+priv fn safe_child_env_keys() -> Vec<str> {
+    [
+        "HOME",
+        "PATH",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "TERM",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TMPDIR",
+        "XDG_RUNTIME_DIR",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "NO_COLOR",
+        "COLORTERM",
+        "EDITOR",
+        "VISUAL",
+    ]
+}
+
+priv fn valid_env_key(key: str) -> bool {
+    if key.is_empty() {
+        return false;
+    }
+    let bytes = std.bytes.of_str(key);
+    let i = 0u64;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0u8 || b == 61u8 {
+            return false;
+        }
+        i = i + 1u64;
+    }
+    true
+}
+
+priv fn valid_env_value(val: str) -> bool {
+    let bytes = std.bytes.of_str(val);
+    let i = 0u64;
+    while i < bytes.len() {
+        if bytes[i] == 0u8 {
+            return false;
+        }
+        i = i + 1u64;
+    }
+    true
+}
+
+priv fn upsert_env_pair(mut pairs: Vec<(str, str)>, key: str, value: str) {
+    if !valid_env_key(key) || !valid_env_value(value) {
+        return;
+    }
+    let i = 0u64;
+    while i < pairs.len() {
+        if pairs[i].0 == key {
+            pairs[i] = (key.clone(), value.clone());
+            return;
+        }
+        i = i + 1u64;
+    }
+    pairs.push((key.clone(), value.clone()));
+}
+
+/// Parse `"KEY=VALUE"` entries into `(key, value)` pairs, ignoring malformed items.
+pub fn parse_env_entries(raw: [str]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [];
+    let i = 0u64;
+    while i < raw.len() {
+        let entry = raw[i];
+        let parsed: Option<std.text.Pair> = try {
+            .Some(std.text.split_once(entry, "=")?)
+        } catch {
+            std.NotFound {} => .None
+        };
+        match parsed {
+            .Some(pair) => {
+                upsert_env_pair(mut out, pair.before, pair.after);
+            }
+            .None => {}
+        }
+        i = i + 1u64;
+    }
+    out
+}
+
+/// Build an allowlisted child environment as `(key, value)` pairs, with `extra` overlaid last.
+pub fn sanitized_child_env_pairs(extra: Vec<(str, str)> = []) -> Vec<(str, str)> needs { std.sys.Env } {
+    let out: Vec<(str, str)> = [];
+    let keys = safe_child_env_keys();
+    let i = 0u64;
+    while i < keys.len() {
+        let key = keys[i];
+        match std.sys.Env.var(key) {
+            .Some(v) => {
+                upsert_env_pair(mut out, key, v);
+            }
+            .None => {}
+        }
+        i = i + 1u64;
+    }
+    let j = 0u64;
+    while j < extra.len() {
+        upsert_env_pair(mut out, extra[j].0, extra[j].1);
+        j = j + 1u64;
+    }
+    out
+}
+
+/// Build an allowlisted `"KEY=VALUE"` environment vector for `std.sys.Command.env = .Some(...)`.
+pub fn sanitized_child_env(extra: Vec<(str, str)> = []) -> Vec<str> needs { std.sys.Env } {
+    let pairs = sanitized_child_env_pairs(extra);
+    let out: Vec<str> = [];
+    let i = 0u64;
+    while i < pairs.len() {
+        out.push("${pairs[i].0}=${pairs[i].1}");
+        i = i + 1u64;
+    }
+    out
+}
+
+/// Build an allowlisted `pty.EnvPolicy.Clear(...)` for `pty.SpawnOptions.env`.
+pub fn sanitized_pty_env(extra: Vec<(str, str)> = []) -> pty.EnvPolicy needs { std.sys.Env } {
+    pty.EnvPolicy.Clear(sanitized_child_env_pairs(extra))
+}

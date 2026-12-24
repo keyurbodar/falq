@@ -140,7 +140,7 @@ priv fn put_plugin_file(root: str, dir: str, text: str) needs { std.sys.Fs } fai
     std.sys.write_text("${at}/plugin.toml", text)?
 }
 
-test "discover_plugins finds user and workspace plugins, lets the workspace override, and survives broken files" {
+test "discover_plugins finds user and workspace plugins, blocks workspace shadowing of user ids, and survives broken files" {
     provide { std.sys.Host } {
         let td = std.r#test.TempDir.with_prefix("falq plugins")?
         defer { td.close() ?? () }
@@ -159,8 +159,8 @@ test "discover_plugins finds user and workspace plugins, lets the workspace over
         put_plugin_file(cwd, "shared", "id = \"shared\"\nversion = \"2\"")?
 
         let found = discover_plugins(cwd, home)
-        assert ["${p.id}@${p.version}" for p in found] == ["user@0.1.0", "shared@2", "mine@0.1.0"]
-        assert ["${p.id}@${p.version}" for p in discover_plugins("", home)] == ["user@0.1.0", "shared@1"]
+        assert ["${p.id}@${p.version}:${p.source}" for p in found] == ["user@0.1.0:user", "shared@1:user", "mine@0.1.0:workspace"]
+        assert ["${p.id}@${p.version}:${p.source}" for p in discover_plugins("", home)] == ["user@0.1.0:user", "shared@1:user"]
 
         // The directory's name has a space, and the hook still runs.
         let hook = "${plugins_dir(cwd)}/mine/hook.sh"

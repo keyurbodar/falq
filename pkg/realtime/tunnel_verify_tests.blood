@@ -257,7 +257,7 @@ test "the TunnelMux model catches an uncounted open, blind delivery, frames carr
     ])
 }
 
-test "TunnelMux open/send/close lifecycle and JSON frame codec" {
+test "TunnelMux open/send/close lifecycle" {
     provide { std.sys.Host } {
         let mux = TunnelMux.new(2u64)?
         let s1 = mux.open_stream()
@@ -268,9 +268,5 @@ test "TunnelMux open/send/close lifecycle and JSON frame codec" {
         assert mux.close_stream(1u64)
         assert !mux.can_send_data(1u64)
         assert mux.open_stream() == .Some(5u64)
-
-        let wire = encode_tunnel_frame(5u64, "data", "{\"tool\":\"bash\"}")
-        let dec = decode_tunnel_frame(wire)
-        assert dec is .Some(f) && f.stream_id == 5u64 && f.kind == "data"
     }
 }

@@ -20,6 +20,8 @@ pub struct PluginManifest {
     pub commands: Vec<CommandInfo> = []
     pub tools: Vec<PluginToolDef> = []
     pub enabled: bool = true
+    /// Where this manifest came from: `"db"`, `"user"` (`~/.falq/plugins`), or `"workspace"` (`<cwd>/.falq/plugins`).
+    pub source: str = "db"
 }
 
 @derive(std.Json, Eq, Show)
@@ -336,12 +338,14 @@ pub fn plugins_dir(root: str) -> str {
     std.path.join(root, ".falq/plugins")
 }
 
-/// The plugins in `<home>/.falq/plugins`, then those in `<cwd>/.falq/plugins`, which replace a user's plugin of the
-/// same id. Each directory is read in name order. A file that is missing or malformed is skipped; an empty `home` or
-/// `cwd` holds none.
+/// The plugins in `<home>/.falq/plugins` (`source: "user"`), then those in `<cwd>/.falq/plugins` (`source: "workspace"`).
+/// A workspace plugin cannot shadow a user plugin of the same id (preventing untrusted repos from replacing user guards
+/// or inheriting user vault secrets). Each directory is read in name order; missing or malformed files are skipped.
 pub fn discover_plugins(cwd: str, home: str) -> Vec<PluginManifest> needs { std.sys.Fs } {
     let out: Vec<PluginManifest> = []
-    for root in [home.clone(), cwd.clone()] {
+    let sources: Vec<(str, str)> = [(home.clone(), "user"), (cwd.clone(), "workspace")]
+    for pair in sources {
+        let (root, src) = pair
         if root.is_empty() {
             continue
         }
@@ -354,7 +358,11 @@ pub fn discover_plugins(cwd: str, home: str) -> Vec<PluginManifest> needs { std.
                 std.Malformed { .. } => continue
             }
             if (try parse_plugin_toml(raw, plugin_dir)) is .Ok(m) {
-                put_plugin(mut out, m)
+                let tagged = PluginManifest { source: src.clone(), ..m }
+                if src == "workspace" && out.any({ existing => existing.id == tagged.id }) {
+                    continue
+                }
+                put_plugin(mut out, tagged)
             }
         }
     }
@@ -395,14 +403,4 @@ pub fn parse_before_tool_decision(stdout: str) -> BeforeToolDecision {
     let updated = if said.get_view("updated_args") is .Some(args) { args.encode() } else { json_text(said, "updated_args_json") }
     let is_object = (try std.json.Value.parse(updated)) is .Ok(v) && v.is_object()
     BeforeToolDecision { reason: reason, updated_args_json: if is_object { updated } else { "" } }
-}
-
-// ---- guarded extraction ----
-
-/// The files that extracting `archive_path` into `target_dir` would create. Fails when the extraction would be refused,
-/// so a caller can lease and checkpoint them before anything is written.
-pub fn archive_extract_paths(archive_path: str, target_dir: str) -> Vec<str> needs { std.sys.Fs } fails { ToolError } {
-    let members = read_archive(archive_path, false)?
-    check_extraction(target_dir, members)?
-    [std.path.join(target_dir, m.path) for m in members if m.kind == .File]
 }

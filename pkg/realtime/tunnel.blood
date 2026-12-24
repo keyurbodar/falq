@@ -1,12 +1,5 @@
-/// Pure-Blood multiplexed reverse tunnel (`TunnelMux`) replacing `hashicorp/yamux` over WebSocket (`http.ws_*`) or `pkg/quic`.
+/// Pure-Blood multiplexed reverse tunnel (`TunnelMux`) replacing `hashicorp/yamux` over CBOR binary WebSocket frames.
 namespace realtime
-
-@derive(std.Json, Eq, Show)
-pub struct TunnelFrame {
-    pub stream_id: u64
-    pub kind: str
-    pub payload: str = ""
-}
 
 @derive(Copy, Eq, Hash, Show)
 pub enum StreamStatus {
@@ -67,20 +60,4 @@ pub fn TunnelMux.release_stream(mut m: TunnelMux, stream_id: u64) -> bool {
     let was_open = m.close_stream(stream_id)
     let _ = m.streams.remove(stream_id)
     was_open
-}
-
-pub fn encode_tunnel_frame(stream_id: u64, kind: str, payload: str) -> str {
-    std.json.encode(TunnelFrame {
-        stream_id: stream_id,
-        kind: kind.clone(),
-        payload: payload.clone(),
-    })
-}
-
-pub fn decode_tunnel_frame(raw: str) -> Option<TunnelFrame> {
-    try {
-        .Some(std.json.decode<TunnelFrame>(raw)?)
-    } catch {
-        std.json.Bad { .. } => .None
-    }
 }

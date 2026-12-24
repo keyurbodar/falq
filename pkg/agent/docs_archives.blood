@@ -467,3 +467,11 @@ pub fn run_archive_tool(op: str, archive_path: str, target_dir: str = ".", paths
         _ => fail archive_error("unknown op '${op}' (expected list, extract or create)")
     }
 }
+
+/// The files that extracting `archive_path` into `target_dir` would create. Fails when the extraction would be refused,
+/// so a caller can lease and checkpoint them before anything is written.
+pub fn archive_extract_paths(archive_path: str, target_dir: str) -> Vec<str> needs { std.sys.Fs } fails { ToolError } {
+    let members = read_archive(archive_path, false)?
+    check_extraction(target_dir, members)?
+    [std.path.join(target_dir, m.path) for m in members if m.kind == .File]
+}

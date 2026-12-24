@@ -847,12 +847,20 @@ priv fn plugin_vault_env(fx: FalqRuntime, plugin_id: str) -> Vec<str> needs { st
 }
 
 /// Tells the subscribed plugins of an event one at a time, so that each gets only its own vault secrets.
+/// Workspace-discovered plugins (`source == "workspace"`) never receive user vault secrets.
+priv fn plugin_manifest_vault_env(fx: FalqRuntime, p: agent.PluginManifest) -> Vec<str> needs { std.sys.Fs } {
+    if p.source == "workspace" {
+        return []
+    }
+    plugin_vault_env(fx, p.id)
+}
+
 priv fn dispatch_hooks(fx: FalqRuntime, plugins: [agent.PluginManifest], event: str, payload_json: str) -> agent.HookDispatchReport needs { std.sys.Fs, std.sys.Process } {
     let deliveries: Vec<agent.HookDelivery> = []
     for p in plugins {
         if agent.plugin_subscribes_hook(p, event) {
             let one: Vec<agent.PluginManifest> = [p.clone()]
-            for d in agent.dispatch_hook_event(one.view_of(), event, payload_json, fx.base_child_env, plugin_vault_env(fx, p.id)).deliveries {
+            for d in agent.dispatch_hook_event(one.view_of(), event, payload_json, fx.base_child_env, plugin_manifest_vault_env(fx, p)).deliveries {
                 deliveries.push(d.clone())
             }
         }
@@ -1021,7 +1029,14 @@ priv fn run_server_tool(
         return redact_json(fx, call_mcp(fx, job, srv, tool, call.args_json)?)
     }
     if agent.parse_plugin_tool_name(call.name) is .Some((pid, tname)) {
-        return redact_json(fx, agent.execute_plugin_tool(plugins, pid, tname, call.args_json, fx.base_child_env, plugin_vault_env(fx, pid))?)
+        let vault_env: Vec<str> = []
+        for p in plugins {
+            if p.id == pid {
+                vault_env = plugin_manifest_vault_env(fx, p)
+                break
+            }
+        }
+        return redact_json(fx, agent.execute_plugin_tool(plugins, pid, tname, call.args_json, fx.base_child_env, vault_env)?)
     }
     if call.name == "delegate_task" {
         return std.json.encode(run_delegate(fx, job, tool_args(call)?)?)

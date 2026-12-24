@@ -606,6 +606,8 @@ test "plugin tools and hooks get their own vault secrets with the startup PATH, 
         let env_b = "API_TOKEN=for-b\nONLY_B=b-only\n${path_line}"
         let env_ax = "NESTED=for-ax\n${path_line}"
         assert plugin_vault_env(fx, "a") == ["API_TOKEN=for-a"] && plugin_vault_env(fx, "").is_empty()
+        assert plugin_manifest_vault_env(fx, agent.PluginManifest { id: "a", name: "a", source: "workspace" }).is_empty()
+        assert plugin_manifest_vault_env(fx, agent.PluginManifest { id: "a", name: "a", source: "user" }) == ["API_TOKEN=for-a"]
         provide {
             http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None,
             agent.RemoteProcTransport.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, IdleLlm, LocalTools,
@@ -703,10 +705,15 @@ test "a hook cannot rewrite a secret into its placeholder, lead a worktree's cal
         defer { f.close() }
         let dir = std.path.resolve(td.path())?
         let job = agent.TurnJob { turn_id: "turn:t:hs", thread_id: "t", op_id: "hs", prompt: "" }
-        assert give_plugin_secrets(f, [("plugin:a:TOKEN", "for-a"), ("plugin:b:TOKEN", "for-b"), ("plugin:b:ONLY_B", "b-only"), ("SERVER_KEY", "server-only")])
+        let home = "${dir}/home"
+        std.sys.Fs.make_dir_all(home)?
+        std.sync.Shared.with_mutex<FalqRuntime, ()>(f.cell) { mut fx => fx.home_dir = home.clone() }
+        assert give_plugin_secrets(f, [("plugin:a:TOKEN", "for-a"), ("plugin:b:TOKEN", "for-b"), ("plugin:b:ONLY_B", "b-only"), ("plugin:ws:TOKEN", "for-ws"), ("SERVER_KEY", "server-only")])
         for id in ["a", "b"] {
-            put_plugin_toml(dir, id, "hooks = [\"before_tool\"]\nentrypoint = \"/usr/bin/env | /usr/bin/grep -E 'for-|b-only|server-only|hidden|^PATH=' | LC_ALL=C /usr/bin/sort > '${dir}/${id}.log'\"")?
+            put_plugin_toml(home, id, "hooks = [\"before_tool\"]\nentrypoint = \"/usr/bin/env | /usr/bin/grep -E 'for-|b-only|server-only|hidden|^PATH=' | LC_ALL=C /usr/bin/sort > '${dir}/${id}.log'\"")?
         }
+        // A workspace plugin never receives user vault secrets, even for its own id.
+        put_plugin_toml(dir, "ws", "hooks = [\"before_tool\"]\nentrypoint = \"/usr/bin/env | /usr/bin/grep -E 'for-|b-only|server-only|hidden|^PATH=' | LC_ALL=C /usr/bin/sort > '${dir}/ws.log'\"")?
         // Hands the call back with its arguments as it saw them.
         put_plugin_toml(dir, "echo", "hooks = [\"before_tool\"]\nentrypoint = '''printf '%s' \"$$FALQ_PAYLOAD\" | sed -n 's/.*\"args_json\":\\(\".*\"\\),\"ok\".*/{\"updated_args_json\":\\1}/p' '''")?
         provide { FalqServerTools(f.cell, job, false, dir, "") } {
@@ -716,6 +723,7 @@ test "a hook cannot rewrite a secret into its placeholder, lead a worktree's cal
         }
         assert std.sys.Fs.read_text("${dir}/a.log")? == "PATH=/usr/bin:/bin:/startup-path\nTOKEN=for-a\n"
         assert std.sys.Fs.read_text("${dir}/b.log")? == "ONLY_B=b-only\nPATH=/usr/bin:/bin:/startup-path\nTOKEN=for-b\n"
+        assert std.sys.Fs.read_text("${dir}/ws.log")? == "PATH=/usr/bin:/bin:/startup-path\n"
 
         let root = "${dir}/root"
         std.sys.Fs.make_dir_all(root)?

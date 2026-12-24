@@ -135,11 +135,6 @@ test "ansi strip, headless VT100 screen/HTML render, and composable backoff sche
 
     let html = render_vt_html("\x1b[32mok\x1b[0m", 2u64, 20u64)
     assert html.contains("ok")
-
-    let sched = build_backoff_schedule(100u64, 5000u64, 4u64)?
-    assert sched.node_count() >= 1u64
-    let interval = build_interval_schedule(60000u64)
-    assert interval.node_count() >= 1u64
 }
 
 

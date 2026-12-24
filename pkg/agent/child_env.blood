@@ -108,3 +108,30 @@ pub fn sanitized_child_env(extra: Vec<(str, str)> = []) -> Vec<str> needs { std.
 pub fn sanitized_pty_env(extra: Vec<(str, str)> = []) -> pty.EnvPolicy needs { std.sys.Env } {
     pty.EnvPolicy.Clear(sanitized_child_env_pairs(extra))
 }
+
+/// Pure child-env merge for parallel worker threads that already hold a startup-captured `base`
+/// allowlisted environment: keeps only allowlisted keys from `base` and overlays `overrides`.
+pub fn merge_child_env(base: [str], overrides: [str] = []) -> Vec<str> {
+    let allow = safe_child_env_keys()
+    let pairs: Vec<(str, str)> = []
+    for p in parse_env_entries(base) {
+        if allow.contains(p.0) {
+            upsert_env_pair(mut pairs, p.0, p.1)
+        }
+    }
+    for p in parse_env_entries(overrides) {
+        upsert_env_pair(mut pairs, p.0, p.1)
+    }
+    let has_path = false
+    for p in pairs {
+        if p.0 == "PATH" { has_path = true }
+    }
+    if !has_path {
+        pairs.push(("PATH", "/usr/local/bin:/usr/bin:/bin"))
+    }
+    let out: Vec<str> = Vec.with_capacity(pairs.len())
+    for p in pairs {
+        out.push("${p.0}=${p.1}")
+    }
+    out
+}

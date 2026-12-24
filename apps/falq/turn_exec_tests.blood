@@ -42,11 +42,11 @@ priv layer ScriptTools(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>): agen
 }
 
 /// Runs queued turns on two real worker threads until the runtime stops.
-priv fn script_workers(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+priv fn script_workers(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
     std.tasks.parallel_for(2u64) { _ => script_worker(cell) }
 }
 
-priv fn script_worker(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+priv fn script_worker(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
     let fx = FalqRuntime.from_cell(cell)
     defer FalqRuntime.close(move fx)
     provide { http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.AcpSessions.None, agent.McpTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig {}), ScriptLlm, ScriptTools(cell) } {
@@ -55,7 +55,7 @@ priv fn script_worker(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>) needs 
 }
 
 /// Runs everything that is queued, on this thread.
-priv fn drain(fx: FalqRuntime) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+priv fn drain(fx: FalqRuntime) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
     let cell = fx.to_cell()
     defer FalqRuntime.close_cell(move cell)
     provide { http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.AcpSessions.None, agent.McpTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig {}), ScriptLlm, ScriptTools(cell) } {
@@ -433,7 +433,7 @@ priv fn acp_config(location: str = "auto") -> store.Config {
 }
 
 /// Runs everything that is queued with live ACP sessions and whatever `NodeTunnel` is in scope.
-priv fn drain_acp(fx: FalqRuntime, pool: std.sync.Shared<std.sync.Mutex<agent.AcpPoolState>>) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, agent.NodeTunnel } {
+priv fn drain_acp(fx: FalqRuntime, pool: std.sync.Shared<std.sync.Mutex<agent.AcpPoolState>>) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, agent.NodeTunnel } {
     let cell = fx.to_cell()
     defer FalqRuntime.close_cell(move cell)
     provide { http.SseHub.None, agent.LiveFanout.None, agent.AcpSessionPool(pool), agent.McpTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig {}), ScriptLlm, ScriptTools(cell) } {
@@ -595,7 +595,7 @@ test "a harness kept local refuses a remote thread, and native tools of a remote
 }
 
 /// Runs everything that is queued with the real native tools.
-priv fn drain_native(fx: FalqRuntime) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+priv fn drain_native(fx: FalqRuntime) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
     provide { http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.AcpSessions.None, agent.McpTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig {}), ScriptLlm, LocalTools } {
         fx.turns.work_available { job => execute_turn(fx, job) }
     }

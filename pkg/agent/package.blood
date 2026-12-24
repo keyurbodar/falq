@@ -11,7 +11,6 @@ Package {
         Dep { name: "decimal", source: .Blood }
         Dep { name: "ansi", source: .Blood }
         Dep { name: "vt", source: .Blood, caps: [.Env] }
-        Dep { name: "schedule", source: .Blood, caps: [.Clock] }
         Dep { name: "regex", source: .Blood }
         Dep { name: "fuzzy", source: .Blood }
         Dep { name: "yaml", source: .Blood }

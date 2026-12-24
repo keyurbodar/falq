@@ -6,180 +6,168 @@ priv layer LocalTools: agent.ToolRunner needs { std.sys.Fs, std.sys.Process } {
     }
 }
 
+/// How often the routine loop looks at the clock. Cron resolves to minutes, so each minute is seen several times.
+priv const ROUTINE_POLL_NS: u64 = 5_000_000_000
+priv const WATCH_OUTPUT_IN_PROMPT: u64 = 8192
+
+/// Fires every routine due in the current minute whose watched output changed. Runs at most once per minute.
 priv fn run_routine_tick(
-    shared: std.sync.Shared<std.sync.Mutex<store.Store>>,
-    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
-    last_routine_tick: std.sync.Shared<std.sync.Atomic<u64>>,
+    fx: FalqRuntime,
+    last_minute: std.sync.Atomic<u64>,
     now_ms: u64,
-) needs { std.sys.Fs, std.sys.Clock } {
-    let prev = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(last_routine_tick, |a: std.sync.Atomic<u64>| -> u64 {
-        a.load(std.sync.Ordering.Relaxed)
-    })
-    if now_ms < prev + 60000u64 {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let minute = now_ms / 60000u64
+    if last_minute.swap(minute, std.sync.Ordering.Relaxed) == minute {
         return
     }
-    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(last_routine_tick, |a: std.sync.Atomic<u64>| {
-        a.store(now_ms, std.sync.Ordering.Relaxed)
-    })
-    let rs = std.sync.Shared.with_mutex<store.Store, Vec<store.RoutineRow>>(shared, |mut s: store.Store| -> Vec<store.RoutineRow> {
-        try {
-            s.list_routines()?
-        } catch {
-            err => {
-                let _ = err
-                []
-            }
-        }
-    })
+    let rs = std.sync.Shared.with_mutex<store.Store, Vec<store.RoutineRow>>(fx.db) { mut s => s.list_routines() ?? [] }
     for r in rs {
-        if r.enabled && agent.routine_is_due(r.schedule, now_ms) {
-            let rst = durable.RoutineState.new(3u64)
-            if !r.last_hash.is_empty() {
-                let prev_h = std.num.parse_u64(r.last_hash) ?? 0u64
-                rst.last_hash = prev_h
-            }
-            let ev = agent.evaluate_routine_watch(mut rst, r.prompt)
-            let next_hash = "${ev.content_hash}"
-            let ev_name = if ev.should_fire { "routine_fired" } else { "routine_quiet" }
-            std.sync.Shared.with_mutex<agent.EventHubState, ()>(hub, |mut st: agent.EventHubState| {
-                st.push_frame("routine:${r.id}", ev_name, "{\"routine_id\":\"${r.id}\",\"fired\":${ev.should_fire}}")
-            })
-            let _ = std.sync.Shared.with_mutex<store.Store, bool>(shared, |mut s: store.Store| -> bool {
-                try {
-                    s.upsert_routine(store.RoutineRow {
-                        id: r.id.clone(),
-                        name: r.name.clone(),
-                        schedule: r.schedule.clone(),
-                        machine_id: r.machine_id.clone(),
-                        prompt: r.prompt.clone(),
-                        last_hash: next_hash.clone(),
-                        enabled: r.enabled,
-                        consecutive_failures: r.consecutive_failures,
-                        updated_at: now_ms.to_i64(),
-                    })?
-                    true
-                } catch {
-                    err => {
-                        let _ = err
-                        false
-                    }
-                }
-            })
+        if agent.routine_is_due(r.schedule, now_ms) {
+            run_routine(fx, r, now_ms)
         }
     }
 }
 
-priv fn recover_incomplete_turns_on_boot(
-    shared: std.sync.Shared<std.sync.Mutex<store.Store>>,
-    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
-) -> u64 needs { std.sys.Fs, std.sys.Clock, agent.Llm, agent.ToolRunner } {
-    let incomplete = std.sync.Shared.with_mutex<store.Store, Vec<store.DurableTurnRow>>(shared, |mut s: store.Store| -> Vec<store.DurableTurnRow> {
-        try {
-            s.list_incomplete_turns()?
-        } catch {
-            err => {
-                let _ = err
-                []
-            }
-        }
+priv fn run_routine(fx: FalqRuntime, r: store.RoutineRow, now_ms: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let rst = agent.routine_state(r)
+    if !rst.can_fire() {
+        return
+    }
+    let observed: Result<str, agent.ToolError> = if r.watch_cmd.trim().is_empty() {
+        .Ok(r.prompt.clone())
+    } else if !r.machine_id.is_empty() && r.machine_id != "local" {
+        .Err(agent.ToolError { tool: "watch_cmd", message: "watch_cmd only runs on the local machine, not '${r.machine_id}'" })
+    } else {
+        try agent.run_watch_probe(r.watch_cmd, agent.WATCH_TIMEOUT_MS)
+    }
+    if observed is .Err(e) {
+        fail_routine(fx, r.id, e.message, now_ms)
+        return
+    }
+    let output = if observed is .Ok(text) { text.clone() } else { "" }
+    let ev = agent.evaluate_routine_watch(mut rst, output)
+    if !ev.should_fire {
+        publish_routine(fx, r.id, "routine_quiet", RoutineFrame { routine_id: r.id.clone(), fired: false })
+        return
+    }
+    // Before the turn is queued: a turn that fails at once clears the hash again to ask for a retry.
+    let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+        (try s.set_routine_hash(r.id, "${ev.content_hash}", now_ms.to_i64())).is_ok()
+    }
+    let thread_id = if r.thread_id.is_empty() { "routine:${r.id}" } else { r.thread_id.clone() }
+    let prompt = if r.watch_cmd.trim().is_empty() {
+        r.prompt.clone()
+    } else {
+        let end = output.floor_char_boundary(std.num.min(output.len(), WATCH_OUTPUT_IN_PROMPT))
+        "${r.prompt}\n\n[Output of `${r.watch_cmd}`]\n${output[0..end]}"
+    }
+    let op_id = "routine:${r.id}:${now_ms / 60000u64}"
+    let res = submit_turn(fx, agent.TurnJob {
+        turn_id: "turn:${op_id}",
+        thread_id: thread_id.clone(),
+        op_id: op_id,
+        prompt: prompt,
+        options: agent.TurnOptions { interaction_mode: thread_mode(fx, thread_id), routine_id: r.id.clone() },
     })
-    let recovered: u64 = 0u64
-    for row in incomplete {
-        let now_ms = std.sys.Clock.wall().ns / 1000000i64
-        let wf = durable.Workflow.new(row.id.clone(), if row.max_attempts > 0i64 { row.max_attempts.to_u64() } else { 3u64 })
-        wf.recovery_attempts = if row.attempts > 0i64 { row.attempts.to_u64() } else { 0u64 }
-        if !wf.recover_after_crash() {
-            let _ = std.sync.Shared.with_mutex<store.Store, bool>(shared, |mut s: store.Store| -> bool {
-                try {
-                    s.upsert_durable_turn(store.DurableTurnRow {
-                        id: row.id.clone(),
-                        thread_id: row.thread_id.clone(),
-                        op_id: row.op_id.clone(),
-                        phase: "max_recovery_exceeded",
-                        prompt: row.prompt.clone(),
-                        attempts: row.attempts,
-                        max_attempts: row.max_attempts,
-                        error_msg: "exceeded max crash recovery attempts",
-                        created_at: row.created_at,
-                        updated_at: now_ms,
-                    })?
-                    true
-                } catch {
-                    err => {
-                        let _ = err
-                        false
+    if res is .Rejected { error } {
+        fail_routine(fx, r.id, error, now_ms)
+        return
+    }
+    publish_routine(fx, r.id, "routine_fired", RoutineFrame { routine_id: r.id.clone(), fired: true })
+}
+
+@derive(std.Json)
+priv struct RoutineFrame {
+    pub routine_id: str
+    pub fired: bool
+    pub error: str = ""
+}
+
+priv fn publish_routine(fx: FalqRuntime, id: str, event_name: str, frame: RoutineFrame) needs { std.sys.Clock } {
+    agent.publish_frame(fx.hub, "routine:${id}", event_name, std.json.encode(frame))
+}
+
+priv fn fail_routine(fx: FalqRuntime, id: str, why: str, now_ms: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+        (try s.record_routine_result(id, false, now_ms.to_i64())).is_ok()
+    }
+    publish_routine(fx, id, "routine_failed", RoutineFrame { routine_id: id.clone(), fired: false, error: why.clone() })
+}
+
+/// Polls the clock until `stop`. Watch commands may block for seconds, so this never runs on the HTTP loop.
+priv fn routine_loop(fx: FalqRuntime, stop: std.sync.WaitFlag) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let last_minute = std.sync.Atomic.new<u64>(0u64)
+    while !stop.wait_timeout(ROUTINE_POLL_NS) {
+        run_routine_tick(fx, last_minute, wall_ms().to_u64())
+    }
+}
+
+/// Outbound HTTP settings and the model endpoint, copied into every worker.
+priv struct ModelAccess {
+    pub fetch: http.ClientFetchConfig
+    pub endpoint: agent.LlmEndpoint
+}
+
+/// Runs turns until the runtime stops. HTTP clients cannot cross threads, so each worker builds its own.
+priv fn turn_worker(fx: FalqRuntime, access: ModelAccess) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    provide { http.DnsLookup, http.ClientFetch(access.fetch), http.Call.FromClient, agent.OpenAiLlm(access.endpoint), LocalTools } {
+        fx.turns.work { job => execute_turn(fx, job) }
+    }
+}
+
+priv fn turn_worker_pool(fx: FalqRuntime, access: ModelAccess) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    std.tasks.parallel_for(agent.TURN_WORKERS) { _ => turn_worker(fx, access) }
+}
+
+priv fn turn_worker_task(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, access: ModelAccess) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    let fx = FalqRuntime.from_cell(cell)
+    defer FalqRuntime.close(move fx)
+    turn_worker_pool(fx, access)
+}
+
+priv fn routine_task(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, stop: std.sync.WaitFlag) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let fx = FalqRuntime.from_cell(cell)
+    defer FalqRuntime.close(move fx)
+    routine_loop(fx, stop)
+}
+
+/// Serves HTTP next to the turn workers and the routine loop, and stops both when the server returns.
+priv fn serve_all(
+    fx: FalqRuntime,
+    access: ModelAccess,
+    vault_key: Vec<u8>,
+    access_key: str,
+    terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
+    limiter: std.sync.Shared<std.sync.Mutex<ratelimit.Limiter>>,
+    m: FalqMetrics,
+    port: u16,
+) -> Result<(), str> needs { std.sys.Host, std.os.Libc, pty.PtySys, std.tasks.Tasks } {
+    let cell = fx.to_cell()
+    defer FalqRuntime.close_cell(move cell)
+    let routine_stop = std.sync.WaitFlag.new()
+    defer { std.sync.WaitFlag.close(move routine_stop) }
+    provide { http.DnsLookup, http.ClientFetch(access.fetch), http.Call.FromClient, agent.OpenAiLlm(access.endpoint), LocalTools } {
+        provide { FalqApiLive(fx.db, vault_key, fx.jwt_secret, fx.hub, terms, fx.subagents, cell), FalqApi.App } {
+            provide { FalqMiddlewareApp(access_key, fx.jwt_secret, limiter, fx.hub, m) } {
+                scope {
+                    let workers = fork { turn_worker_task(cell, access) }
+                    let routines = fork { routine_task(cell, routine_stop) }
+                    let served: Result<(), str> = try {
+                        http.serve_with(port, http.ServeOptions {}, |_now_ms: u64| -> http.TickAction { http.TickAction.Continue })?
+                        .Ok(())
+                    } catch {
+                        std.sys.IoError { .. } => .Err("http serve io error")
+                        other => .Err(std.text.show(other))
                     }
+                    fx.turns.stop()
+                    routine_stop.notify_all()
+                    std.tasks.Task.join_ok(move workers)
+                    std.tasks.Task.join_ok(move routines)
+                    served
                 }
-            })
-            continue
-        }
-        let next_attempts = wf.recovery_attempts.to_i64()
-        let req = agent.TurnRequest {
-            thread_id: row.thread_id.clone(),
-            model: "",
-            system_prompt: "You are Falq, recovering an interrupted durable turn.",
-            prompt: row.prompt.clone(),
-            interaction_mode: "default",
-            max_steps: 8u64,
-        }
-        let empty_hist: Vec<agent.Message> = []
-        let replay_res: Result<agent.TurnOutcome, agent.LlmError> = provide { agent.HubEventSink(row.thread_id.clone(), hub), SqliteStepStore(shared) } {
-            try agent.run_turn_durable(req, row.id.clone(), empty_hist.view_of())
-        }
-        let end_ms = std.sys.Clock.wall().ns / 1000000i64
-        match replay_res {
-            .Ok(out) => {
-                recovered += 1u64
-                let _ = std.sync.Shared.with_mutex<store.Store, bool>(shared, |mut s: store.Store| -> bool {
-                    try {
-                        s.upsert_durable_turn(store.DurableTurnRow {
-                            id: row.id.clone(),
-                            thread_id: row.thread_id.clone(),
-                            op_id: row.op_id.clone(),
-                            phase: "done",
-                            prompt: row.prompt.clone(),
-                            attempts: next_attempts,
-                            max_attempts: row.max_attempts,
-                            result_text: out.text.clone(),
-                            created_at: row.created_at,
-                            updated_at: end_ms,
-                        })?
-                        true
-                    } catch {
-                        err => {
-                            let _ = err
-                            false
-                        }
-                    }
-                })
-            }
-            .Err(err) => {
-                let _ = std.sync.Shared.with_mutex<store.Store, bool>(shared, |mut s: store.Store| -> bool {
-                    try {
-                        s.upsert_durable_turn(store.DurableTurnRow {
-                            id: row.id.clone(),
-                            thread_id: row.thread_id.clone(),
-                            op_id: row.op_id.clone(),
-                            phase: "failed",
-                            prompt: row.prompt.clone(),
-                            attempts: next_attempts,
-                            max_attempts: row.max_attempts,
-                            error_msg: err.message.clone(),
-                            created_at: row.created_at,
-                            updated_at: end_ms,
-                        })?
-                        true
-                    } catch {
-                        err2 => {
-                            let _ = err2
-                            false
-                        }
-                    }
-                })
             }
         }
     }
-    recovered
 }
 
 pub fn main() -> u8 {
@@ -272,35 +260,30 @@ pub fn main() -> u8 {
                         boot_ns,
                     ))
                     let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
-                    let last_routine_tick = std.sync.Shared.new_atomic<u64>(0u64)
-                    defer { std.sync.Shared.release_atomic<u64>(move last_routine_tick) }
+                    let fx = FalqRuntime.open(shared, hub, subagents, jsec)?
+                    defer { FalqRuntime.close(move fx) }
                     let m = FalqMetrics.new(inotify_ok)
                     defer { FalqMetrics.close(move m) }
-                    provide { std.tasks.PoolTasks, pty.PtySys, std.os.Libc, http.DnsLookup, http.ClientFetch(fetch_cfg), http.Call.FromClient, agent.OpenAiLlm(llm_ep), LocalTools, FalqApiLive(shared, vkey, jsec, hub, terms, subagents), FalqApi.App } {
-                        if pending_on_boot > 0u64 {
-                            let rec_n = recover_incomplete_turns_on_boot(shared, hub)
-                            std.sys.Stdio.eprintln(format_structured_log(
-                                .Info,
-                                "falq boot crash recovery replayed ${rec_n}/${pending_on_boot} durable turn(s)",
-                                "falq.recovery",
-                                std.sys.Clock.wall().ns,
-                            ))
-                        }
-                        provide { FalqMiddlewareApp(access_key, jsec, limiter, hub, m) } {
-                            http.serve_with(port, http.ServeOptions {}, |now_ms: u64| -> http.TickAction {
-                                run_routine_tick(shared, hub, last_routine_tick, now_ms)
-                                http.TickAction.Continue
-                            })?
-                        }
+                    if pending_on_boot > 0u64 {
+                        let rec_n = resume_incomplete_turns(fx)
+                        std.sys.Stdio.eprintln(format_structured_log(
+                            .Info,
+                            "falq boot crash recovery resumed ${rec_n}/${pending_on_boot} durable turn(s)",
+                            "falq.recovery",
+                            std.sys.Clock.wall().ns,
+                        ))
                     }
-                    true
+                    let access = ModelAccess { fetch: fetch_cfg, endpoint: llm_ep }
+                    let served = provide { std.tasks.PoolTasks, std.os.Libc, pty.PtySys } {
+                        serve_all(fx, access, vkey, access_key, terms, limiter, m, port)
+                    }
+                    if served is .Err(why) {
+                        std.sys.Stdio.eprintln(why)
+                    }
+                    served.is_ok()
                 } catch {
                     std.sys.IoError { .. } => {
                         std.sys.Stdio.eprintln("http serve io error")
-                        false
-                    }
-                    rc => {
-                        std.sys.Stdio.eprintln(std.text.show(rc))
                         false
                     }
                 }

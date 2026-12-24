@@ -158,8 +158,14 @@ pub fn encode_chat_request_json(
         write_tool_def(
             mut w,
             "delegate_task",
-            "Delegate an independent subtask to a Falq subagent (optionally targeting a remote machine_id).",
+            "Start a Falq subagent on an independent subtask and return at once (optionally on a remote machine_id). Its result arrives later as a message. task_id must be unused.",
             "{\"type\":\"object\",\"properties\":{\"task_id\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"},\"machine_id\":{\"type\":\"string\"}},\"required\":[\"task_id\",\"prompt\"]}",
+        )?
+        write_tool_def(
+            mut w,
+            "send_to_thread",
+            "Send a message to another Falq thread as a new turn. Set wait_for_reply to block until that turn answers.",
+            "{\"type\":\"object\",\"properties\":{\"target_thread_id\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"wait_for_reply\":{\"type\":\"boolean\"}},\"required\":[\"target_thread_id\",\"message\"]}",
         )?
         write_tool_def(
             mut w,
@@ -290,6 +296,8 @@ pub layer StdoutEventSink: EventSink needs { std.sys.Stdio } {
                 }
             }
             .TurnFinished { text: _, steps: _, usage: _ } => emit_out("\n")
+            .ConfirmRequested { call_id: _, tool, args_json: _ } => emit_out("\n[approval needed:${tool}]\n")
+            .TurnCancelled { steps: _ } => emit_out("\n[cancelled]\n")
         }
     }
 }

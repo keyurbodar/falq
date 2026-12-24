@@ -60,6 +60,8 @@ pub enum Event {
     ToolStarted { call_id: str, name: str, args_json: str }
     ToolFinished { call_id: str, name: str, output: str, blocked: bool }
     TurnFinished { text: str, steps: u64, usage: TokenUsage }
+    ConfirmRequested { call_id: str, tool: str, args_json: str }
+    TurnCancelled { steps: u64 }
 }
 
 pub service Llm {
@@ -110,6 +112,8 @@ pub struct TurnOutcome {
     pub steps: u64
     pub usage: TokenUsage
     pub messages: Vec<Message>
+    pub cancelled: bool = false
+    pub steered: Vec<str> = []
 }
 
 @derive(std.Json)
@@ -137,7 +141,7 @@ priv fn complete_with_retry(
     system_prompt: str,
     messages: [Message],
     max_retries: u64,
-) -> LlmReply needs { Llm } fails { LlmError } {
+) -> LlmReply needs { Llm, TurnControl } fails { LlmError } {
     let attempt: u64 = 0u64
     while true {
         let res: Result<LlmReply, LlmError> = try Llm.complete(model, system_prompt, messages)
@@ -145,7 +149,7 @@ priv fn complete_with_retry(
             .Ok(reply) => return reply
             .Err(err) => {
                 let classified = classify_harness_error("${err.status}", err.message)
-                if !classified.retryable || attempt >= max_retries {
+                if !classified.retryable || attempt >= max_retries || TurnControl.is_cancelled() {
                     fail err
                 }
                 attempt += 1u64
@@ -155,8 +159,17 @@ priv fn complete_with_retry(
     fail LlmError { status: 0u64, message: "retry loop exhausted" }
 }
 
+priv fn cancelled_tool_result(tc: ToolCall) -> Message {
+    Message {
+        role: "tool",
+        content: CANCELLED_TOOL_OUTPUT,
+        tool_call_id: tc.id.clone(),
+        tool_name: tc.name.clone(),
+    }
+}
+
 pub fn run_turn(req: TurnRequest, history: [Message]) -> TurnOutcome needs { Llm, ToolRunner, EventSink } fails { LlmError } {
-    provide { NoopStepStore } {
+    provide { NoopStepStore, NoopTurnControl } {
         run_turn_durable(req, "", history)?
     }
 }
@@ -165,7 +178,7 @@ pub fn run_turn_durable(
     req: TurnRequest,
     workflow_id: str,
     history: [Message],
-) -> TurnOutcome needs { Llm, ToolRunner, EventSink, StepStore } fails { LlmError } {
+) -> TurnOutcome needs { Llm, ToolRunner, EventSink, StepStore, TurnControl } fails { LlmError } {
     let transformed = transform_context(history, ContextBudget {})
     let msgs: Vec<Message> = Vec.with_capacity(transformed.messages.len() + 4u64)
     for m in transformed.messages {
@@ -182,8 +195,16 @@ pub fn run_turn_durable(
     let final_text: str = ""
     let step: u64 = 0u64
     let durable_seq: i64 = 0i64
+    let approve_tools: bool = req.interaction_mode == MODE_APPROVAL_REQUIRED
+    let cancelled: bool = false
+    let steered: Vec<str> = []
+    let next_steer: Vec<str> = []
 
     while step < max_steps {
+        if TurnControl.is_cancelled() {
+            cancelled = true
+            break
+        }
         step += 1u64
         let llm_seq = durable_seq
         durable_seq += 1i64
@@ -192,7 +213,16 @@ pub fn run_turn_durable(
         } else {
             Option.None
         }
-        let reply = if cached_llm is .Some(raw_json) {
+        let steer = if next_steer.is_empty() {
+            take_steer(workflow_id, step, cached_llm is .None)
+        } else {
+            std.mem.take(mut next_steer)
+        }
+        for text in steer {
+            msgs.push(Message { role: "user", content: text.clone() })
+            steered.push(text.clone())
+        }
+        let reply_res: Result<LlmReply, LlmError> = try { if cached_llm is .Some(raw_json) {
             let dec: Option<LlmReply> = try {
                 .Some(std.json.decode<LlmReply>(raw_json)?)
             } catch {
@@ -211,6 +241,16 @@ pub fn run_turn_durable(
                 StepStore.save_step(workflow_id, llm_seq, "llm.complete", std.json.encode(fresh))
             }
             fresh
+        } }
+        let reply = match reply_res {
+            .Ok(r) => r.clone()
+            .Err(err) => {
+                if TurnControl.is_cancelled() {
+                    cancelled = true
+                    break
+                }
+                fail err
+            }
         }
         total_in += reply.usage.input_tokens
         total_out += reply.usage.output_tokens
@@ -232,10 +272,23 @@ pub fn run_turn_durable(
         })
 
         if reply.tool_calls.is_empty() {
-            break
+            if step >= max_steps || TurnControl.is_cancelled() {
+                break
+            }
+            next_steer = take_steer(workflow_id, step + 1u64, true)
+            if next_steer.is_empty() {
+                break
+            }
+            continue
         }
 
         for tc in reply.tool_calls {
+            cancelled = cancelled || TurnControl.is_cancelled()
+            if cancelled {
+                // Providers reject a history in which a tool call has no result.
+                msgs.push(cancelled_tool_result(tc))
+                continue
+            }
             EventSink.emit(.ToolStarted {
                 call_id: tc.id.clone(),
                 name: tc.name.clone(),
@@ -243,6 +296,27 @@ pub fn run_turn_durable(
             })
             if plan_mode && is_blocked_in_plan_mode(tc) {
                 let denied = "blocked: tool '${tc.name}' is disabled in plan (read-only) mode"
+                EventSink.emit(.ToolFinished {
+                    call_id: tc.id.clone(),
+                    name: tc.name.clone(),
+                    output: denied.clone(),
+                    blocked: true,
+                })
+                msgs.push(Message {
+                    role: "tool",
+                    content: denied,
+                    tool_call_id: tc.id.clone(),
+                    tool_name: tc.name.clone(),
+                })
+                continue
+            }
+            if approve_tools && !TurnControl.request_confirm(tc.id, tc.name, tc.args_json) {
+                if TurnControl.is_cancelled() {
+                    cancelled = true
+                    msgs.push(cancelled_tool_result(tc))
+                    continue
+                }
+                let denied = "denied: the user rejected tool '${tc.name}'"
                 EventSink.emit(.ToolFinished {
                     call_id: tc.id.clone(),
                     name: tc.name.clone(),
@@ -298,15 +372,21 @@ pub fn run_turn_durable(
         cache_read_tokens: total_cache,
         cost_micro_usd: total_cost,
     }
-    EventSink.emit(.TurnFinished {
-        text: final_text.clone(),
-        steps: step,
-        usage: usage,
-    })
+    if cancelled {
+        EventSink.emit(.TurnCancelled { steps: step })
+    } else {
+        EventSink.emit(.TurnFinished {
+            text: final_text.clone(),
+            steps: step,
+            usage: usage,
+        })
+    }
     TurnOutcome {
         text: final_text,
         steps: step,
         usage: usage,
         messages: msgs,
+        cancelled: cancelled,
+        steered: steered,
     }
 }

@@ -1,4 +1,4 @@
-/// Server-side `ToolRunner` layer wiring `mcp_tool_search`, `delegate_task`, and all native tools (zero ghost tools).
+/// Server-side `ToolRunner` layer wiring `mcp_tool_search`, `delegate_task`, `send_to_thread`, and all native tools (zero ghost tools).
 namespace falq
 
 @derive(std.Json)
@@ -14,20 +14,25 @@ priv struct DelegateToolArgs {
     pub machine_id: str = "local"
 }
 
-pub layer FalqServerTools(
-    parent_thread_id: str,
-    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
-    subagents: std.sync.Shared<std.sync.Mutex<agent.SubagentHubState>>,
-    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
-): agent.ToolRunner needs { std.sys.Fs, std.sys.Clock, std.sys.Process, agent.Llm, agent.ToolRunner } {
+@derive(std.Json)
+priv struct SendToThreadArgs {
+    pub target_thread_id: str
+    pub message: str
+    pub wait_for_reply: bool = false
+}
+
+/// Tools that need the server, on top of whichever `ToolRunner` runs the native ones. `job` is the calling turn.
+pub layer FalqServerTools(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, job: agent.TurnJob): agent.ToolRunner needs { std.sys.Fs, std.sys.Clock, agent.ToolRunner } {
     fn execute(call: agent.ToolCall) -> str fails { agent.ToolError } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
         if call.name == "mcp_tool_search" {
             let args = try {
                 std.json.decode<McpSearchToolArgs>(call.args_json)?
             } catch {
                 std.json.Bad { .. } => McpSearchToolArgs {}
             }
-            let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.McpToolRow>>(db_ref, |mut s: store.Store| -> Vec<store.McpToolRow> {
+            let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.McpToolRow>>(fx.db, |mut s: store.Store| -> Vec<store.McpToolRow> {
                 try {
                     s.list_mcp_tools()?
                 } catch {
@@ -55,43 +60,33 @@ pub layer FalqServerTools(
             } catch {
                 std.json.Bad { .. } => fail agent.ToolError { tool: "delegate_task", message: "invalid json args" }
             }
-            let spawned = std.sync.Shared.with_mutex<agent.SubagentHubState, Option<agent.SubagentTaskRecord>>(subagents, |mut st: agent.SubagentHubState| -> Option<agent.SubagentTaskRecord> {
-                st.delegate(agent.DelegateInput {
-                    task_id: args.task_id.clone(),
-                    parent_thread_id: parent_thread_id.clone(),
-                    machine_id: args.machine_id.clone(),
-                    prompt: args.prompt.clone(),
-                })
-            })
-            if spawned is .None {
-                fail agent.ToolError { tool: "delegate_task", message: "subagent concurrency limit reached" }
+            let rec = start_subagent(fx, agent.DelegateInput {
+                task_id: args.task_id,
+                parent_thread_id: job.thread_id.clone(),
+                machine_id: args.machine_id,
+                prompt: args.prompt,
+            }, job.options, "", true)?
+            return std.json.encode(rec)
+        }
+        if call.name == "send_to_thread" {
+            let args = try {
+                std.json.decode<SendToThreadArgs>(call.args_json)?
+            } catch {
+                std.json.Bad { .. } => fail agent.ToolError { tool: "send_to_thread", message: "invalid json args" }
             }
-            let empty_hist: Vec<agent.Message> = []
-            let sub_req = agent.TurnRequest {
-                thread_id: args.task_id.clone(),
-                model: "",
-                system_prompt: "You are a Falq subagent. Return a concise factual result.",
-                prompt: args.prompt.clone(),
-                interaction_mode: "default",
-                max_steps: 4u64,
-            }
-            let res: Result<agent.TurnOutcome, agent.LlmError> = provide { agent.HubEventSink(parent_thread_id.clone(), hub) } {
-                try agent.run_turn(sub_req, empty_hist.view_of())
-            }
-            return match res {
-                .Ok(out) => {
-                    let _ = std.sync.Shared.with_mutex<agent.SubagentHubState, bool>(subagents, |mut st: agent.SubagentHubState| -> bool {
-                        st.finish(args.task_id, true, out.text)
-                    })
-                    out.text
-                }
-                .Err(err) => {
-                    let _ = std.sync.Shared.with_mutex<agent.SubagentHubState, bool>(subagents, |mut st: agent.SubagentHubState| -> bool {
-                        st.finish(args.task_id, false, err.message)
-                    })
-                    fail agent.ToolError { tool: "delegate_task", message: err.message }
-                }
-            }
+            // Stable across a replay of this call, and distinct when a provider reuses a call id for other arguments.
+            let op_id = "msg:${job.turn_id}:${call.id}:${agent.hash_watch_content(call.args_json)}"
+            let reply = send_to_thread(
+                fx,
+                job.thread_id,
+                job.turn_id,
+                job.options,
+                args.target_thread_id,
+                args.message,
+                args.wait_for_reply,
+                op_id,
+            )?
+            return std.json.encode(reply)
         }
         agent.ToolRunner.execute(call)?
     }

@@ -21,21 +21,14 @@ pub fn hash_watch_content(content: str) -> u64 {
 }
 
 pub fn utc_cron_time_from_ms(now_ms: u64) -> durable.CronTime {
-    let total_sec = now_ms / 1000u64
-    let total_min = total_sec / 60u64
-    let minute = total_min % 60u64
-    let total_hr = total_min / 60u64
-    let hour = total_hr % 24u64
-    let total_days = total_hr / 24u64
-    let dow = (total_days + 4u64) % 7u64
-    let dom = (total_days % 28u64) + 1u64
-    let month = ((total_days / 30u64) % 12u64) + 1u64
+    let dt = std.time.utc(std.time.Timestamp { ns: now_ms.to_i64() * 1000000i64 })
     durable.CronTime {
-        minute: minute,
-        hour: hour,
-        day_of_month: dom,
-        month: month,
-        day_of_week: dow,
+        minute: dt.time.minute.to_u64(),
+        hour: dt.time.hour.to_u64(),
+        day_of_month: dt.date.day.to_u64(),
+        month: dt.date.month.to_u64(),
+        // 1970-01-01 was a Thursday; cron counts from Sunday = 0.
+        day_of_week: (now_ms / 86400000u64 + 4u64) % 7u64,
     }
 }
 
@@ -56,4 +49,43 @@ pub fn evaluate_routine_watch(mut st: durable.RoutineState, observed_output: str
         skipped_quiet: st.skipped_quiet > before_skipped,
         breaker_open: st.breaker_open,
     }
+}
+
+pub const ROUTINE_MAX_FAILURES: u64 = 3u64
+pub const WATCH_TIMEOUT_MS: u64 = 15000u64
+
+/// The state machine for a stored routine, with its breaker open once it failed too often in a row.
+pub fn routine_state(r: store.RoutineRow) -> durable.RoutineState {
+    let st = durable.RoutineState.new(ROUTINE_MAX_FAILURES)
+    st.enabled = r.enabled
+    st.last_hash = std.num.parse_u64(r.last_hash) ?? 0u64
+    st.consecutive_failures = if r.consecutive_failures > 0i64 { r.consecutive_failures.to_u64() } else { 0u64 }
+    st.breaker_open = st.consecutive_failures >= st.max_failures
+    st
+}
+
+/// Runs a routine's watch command and returns what it printed. The exit status is part of the observation:
+/// commands like `git diff --exit-code` signal through it. A command that cannot start, is destructive, or
+/// outlives `timeout_ms` fails.
+pub fn run_watch_probe(watch_cmd: str, timeout_ms: u64) -> str needs { std.sys.Process } fails { ToolError } {
+    let verdict = classify_bash_command(watch_cmd)
+    if verdict.risk == .Destructive {
+        fail ToolError { tool: "watch_cmd", message: "blocked by bash_guard: ${verdict.reason}" }
+    }
+    let out = try {
+        std.sys.Process.run_status(std.sys.Command {
+            program: "/bin/sh",
+            args: ["-c", watch_cmd.clone()],
+            cwd: "",
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: timeout_ms * 1000000u64,
+        })?
+    } catch {
+        std.sys.IoError { .. } => fail ToolError { tool: "watch_cmd", message: "watch command failed to start or timed out" }
+    }
+    if out.timed_out {
+        fail ToolError { tool: "watch_cmd", message: "watch command timed out" }
+    }
+    "${std.text.show(out.status)}\n${out.stdout}\n${out.stderr}"
 }

@@ -28,6 +28,18 @@ priv struct TurnDoneWire {
     pub cache_read_tokens: i64
 }
 
+@derive(std.Json)
+priv struct ConfirmRequestedWire {
+    pub call_id: str
+    pub tool: str
+    pub args_json: str
+}
+
+@derive(Copy, std.Json)
+priv struct TurnCancelledWire {
+    pub steps: u64
+}
+
 pub struct EventHubState {
     pub broker: realtime.Broker
 }
@@ -100,6 +112,15 @@ pub layer HubEventSink(
                     cache_read_tokens: usage.cache_read_tokens,
                 }),
             )
+            .ConfirmRequested { call_id, tool, args_json } => (
+                "confirm_requested",
+                std.json.encode(ConfirmRequestedWire {
+                    call_id: call_id.clone(),
+                    tool: tool.clone(),
+                    args_json: args_json.clone(),
+                }),
+            )
+            .TurnCancelled { steps } => ("turn_cancelled", std.json.encode(TurnCancelledWire { steps: steps }))
         }
         std.sync.Shared.with_mutex<EventHubState, ()>(hub, |mut st: EventHubState| {
             st.push_frame(thread_id, ev_name, payload)

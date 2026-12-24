@@ -1,0 +1,368 @@
+namespace falq
+
+/// Obeys the last message: `run <tool> <arg>` calls that tool and then `probe`; `call <tool> <json>` calls
+/// one tool; anything else is echoed as the final answer.
+priv layer ScriptLlm: agent.Llm {
+    fn complete(_model: str, _system_prompt: str, messages: [agent.Message]) -> agent.LlmReply fails { agent.LlmError } {
+        let last = messages[messages.len() - 1u64].content.clone()
+        if last == "fail" {
+            fail agent.LlmError { status: 500u64, message: "scripted failure" }
+        }
+        let words = std.text.splitn(last, " ", 3u64)
+        let calls: Vec<agent.ToolCall> = []
+        if words.len() == 3u64 && (words[0] == "run" || words[0] == "call") {
+            calls.push(agent.ToolCall { id: "c1", name: words[1].clone(), args_json: words[2].clone() })
+            if words[0] == "run" {
+                calls.push(agent.ToolCall { id: "c2", name: "probe", args_json: "{}" })
+            }
+        }
+        agent.LlmReply {
+            text: if calls.is_empty() { "echo:${last}" } else { "" },
+            thinking: "",
+            tool_calls: calls,
+            usage: agent.TokenUsage {},
+        }
+    }
+}
+
+/// Tools that act on the thread named by their argument while its turn is running.
+priv layer ScriptTools(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>): agent.ToolRunner needs { std.sys.Fs, std.sys.Clock } {
+    fn execute(call: agent.ToolCall) -> str fails { agent.ToolError } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        if call.name == "abort" {
+            let _ = abort_thread(fx, call.args_json)
+        } else if call.name == "steer" {
+            let _ = steer_from_user(fx, call.args_json, "look at the tests")
+        } else if call.name == "stop_subagent" {
+            let _ = stop_subagent(fx, call.args_json)
+        }
+        "ran:${call.id}"
+    }
+}
+
+/// Runs queued turns on two real worker threads until the runtime stops.
+priv fn script_workers(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    std.tasks.parallel_for(2u64) { _ => script_worker(cell) }
+}
+
+priv fn script_worker(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let fx = FalqRuntime.from_cell(cell)
+    defer FalqRuntime.close(move fx)
+    provide { http.Client.Stub(http.ClientStubConfig {}), http.Call.FromClient, ScriptLlm, ScriptTools(cell) } {
+        fx.turns.work { job => execute_turn(fx, job) }
+    }
+}
+
+/// Runs everything that is queued, on this thread.
+priv fn drain(fx: FalqRuntime) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let cell = fx.to_cell()
+    defer FalqRuntime.close_cell(move cell)
+    provide { http.Client.Stub(http.ClientStubConfig {}), http.Call.FromClient, ScriptLlm, ScriptTools(cell) } {
+        fx.turns.work_available { job => execute_turn(fx, job) }
+    }
+}
+
+/// A runtime that owns its state, on the database at `path`, or in memory when `path` is empty.
+priv fn test_runtime(path: str) -> FalqRuntime needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, bsqlite.Error, cache.Error } {
+    let db = std.sync.Shared.new_mutex<store.Store>(if path.is_empty() { store.Store.open_memory()? } else { store.Store.open(path)? })
+    defer { std.sync.Shared.release_mutex_with<store.Store>(move db) { move s => s.close() } }
+    let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new()?)
+    defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
+    let subs = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
+    defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subs) }
+    FalqRuntime.open(db, hub, subs, "test-secret", 2u64)?
+}
+
+priv fn add_thread(fx: FalqRuntime, id: str) needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = wall_ms()
+    std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s =>
+        let _ = (try s.upsert_thread(store.ThreadRow {
+            id: id.clone(),
+            title: id.clone(),
+            cwd: ".",
+            model: "",
+            harness: "adk",
+            machine_id: "local",
+            interaction_mode: "default",
+            runtime_mode: "",
+            status: "active",
+            brief: "",
+            provider_session_ids_json: "{}",
+            created_at: now_ms,
+            updated_at: now_ms,
+        })).is_ok()
+    }
+}
+
+/// Queues a turn on `thread_id` whose op id is `<thread_id>-op`.
+priv fn queue_turn(fx: FalqRuntime, thread_id: str, prompt: str, mode: str = "default") -> SubmitResult needs { std.sys.Fs, std.sys.Clock } {
+    submit_turn(fx, agent.TurnJob {
+        turn_id: "turn:${thread_id}",
+        thread_id: thread_id.clone(),
+        op_id: "${thread_id}-op",
+        prompt: prompt.clone(),
+        options: agent.TurnOptions { interaction_mode: mode.clone() },
+    })
+}
+
+priv fn phase_of(fx: FalqRuntime, op_id: str) -> str needs { std.sys.Fs } {
+    if turn_by_op(fx, op_id) is .Some(row) { row.phase.clone() } else { "" }
+}
+
+/// Polls for up to 5 seconds, for turns that run on other threads.
+priv fn wait_phase(fx: FalqRuntime, op_id: str, phase: str) -> bool needs { std.sys.Fs } {
+    let pause = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move pause)
+    let tries: u64 = 0u64
+    while phase_of(fx, op_id) != phase && tries < 1000u64 {
+        let _ = pause.wait_timeout(5_000_000u64)
+        tries += 1u64
+    }
+    phase_of(fx, op_id) == phase
+}
+
+priv fn texts(fx: FalqRuntime, thread_id: str) -> str needs { std.sys.Fs } {
+    let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.EventRow>>(fx.db) { mut s => s.list_events(thread_id, 50i64) ?? [] }
+    let out: Vec<str> = []
+    for r in rows { out.push("${r.author}=${r.text}") }
+    std.text.join(out, "|")
+}
+
+priv fn frames(fx: FalqRuntime, channel: str) -> str {
+    std.sync.Shared.with_mutex<agent.EventHubState, str>(fx.hub) { mut st => st.render_sse(channel) }
+}
+
+priv fn subagent_state(fx: FalqRuntime, task_id: str) -> str {
+    std.sync.Shared.with_mutex<agent.SubagentHubState, str>(fx.subagents) { mut st =>
+        let status = ""
+        for r in st.list() {
+            if r.task_id == task_id { status = r.status.clone() }
+        }
+        status
+    }
+}
+
+test "a queued turn runs on drain, commits once, and a repeated op id is a duplicate" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        assert queue_turn(fx, "t", "hello") is .Queued
+        assert phase_of(fx, "t-op") == "queued"
+        assert queue_turn(fx, "t", "hello") is .Duplicate { .. }
+        assert drain(fx) == 1u64
+        assert phase_of(fx, "t-op") == "done"
+        assert texts(fx, "t") == "user=hello|assistant=echo:hello"
+        assert frames(fx, "t").contains("turn_settled")
+    }
+}
+
+test "aborting mid-turn skips the remaining tools, keeps history valid, and frees the thread" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        assert queue_turn(fx, "t", "run abort t") is .Queued
+        assert drain(fx) == 1u64
+        assert phase_of(fx, "t-op") == "cancelled"
+        assert texts(fx, "t") == "user=run abort t|assistant=[${agent.CANCELLED_TOOL_OUTPUT}]"
+        let seen = frames(fx, "t")
+        assert seen.contains("turn_cancelled") && seen.contains("\"c1\"") && !seen.contains("\"c2\"")
+        assert steer_from_user(fx, "t", "next").steered == false
+        assert drain(fx) == 1u64
+        assert texts(fx, "t").contains("assistant=echo:next")
+    }
+}
+
+test "aborting a queued turn withdraws it, and aborting an idle thread reports nothing to do" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        assert queue_turn(fx, "t", "hello") is .Queued
+        assert abort_thread(fx, "t")
+        assert phase_of(fx, "t-op") == "cancelled"
+        assert drain(fx) == 0u64
+        assert !abort_thread(fx, "t")
+    }
+}
+
+test "a message steered into a running turn reaches its next model step" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        assert queue_turn(fx, "t", "run steer t") is .Queued
+        assert drain(fx) == 1u64
+        assert texts(fx, "t") == "user=run steer t|user=look at the tests|assistant=echo:look at the tests"
+    }
+}
+
+test "approvals pause a turn on a worker until /confirm allows or denies the call" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        assert queue_turn(fx, "yes", "call probe {}", agent.MODE_APPROVAL_REQUIRED) is .Queued
+        assert queue_turn(fx, "no", "call probe {}", agent.MODE_APPROVAL_REQUIRED) is .Queued
+        let (parked, wrong, yes, no, done) = scope {
+            let pool = fork { script_workers(cell) }
+            let parked = wait_phase(fx, "yes-op", "waiting_confirm") && wait_phase(fx, "no-op", "waiting_confirm")
+            let wrong = confirm_thread(fx, "yes", ConfirmRequest { approved: true, call_id: "other" })
+            let yes = confirm_thread(fx, "yes", ConfirmRequest { approved: true, call_id: "c1" })
+            let no = confirm_thread(fx, "no", ConfirmRequest { approved: false })
+            let done = wait_phase(fx, "yes-op", "done") && wait_phase(fx, "no-op", "done")
+            fx.turns.stop()
+            std.tasks.Task.join_ok(move pool)
+            (parked, wrong, yes, no, done)
+        }
+        assert parked && !wrong.ok && yes.ok && no.ok && done
+        assert texts(fx, "yes").contains("ran:c1")
+        assert !texts(fx, "no").contains("ran:c1")
+        assert frames(fx, agent.APP_EVENTS_CHANNEL).contains("approval_pending")
+    }
+}
+
+test "a turn waiting for approval survives a restart and takes the decision from the mailbox" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("falq-turns")?
+        defer { td.close() ?? () }
+        let dir = td.path()
+        let path = "${dir}/falq.db"
+        let first = test_runtime(path)?
+        let cell = first.to_cell()
+        assert queue_turn(first, "t", "call probe {}", agent.MODE_APPROVAL_REQUIRED) is .Queued
+        let parked = scope {
+            let pool = fork { script_workers(cell) }
+            let parked = wait_phase(first, "t-op", "waiting_confirm")
+            first.turns.stop()
+            std.tasks.Task.join_ok(move pool)
+            parked
+        }
+        let after_stop = phase_of(first, "t-op")
+        FalqRuntime.close_cell(move cell)
+        FalqRuntime.close(move first)
+        assert parked && after_stop == "waiting_confirm"
+
+        let second = test_runtime(path)?
+        defer { FalqRuntime.close(move second) }
+        assert confirm_thread(second, "t", ConfirmRequest { approved: true, call_id: "c1" }).ok
+        assert resume_incomplete_turns(second) == 1u64
+        assert drain(second) == 1u64
+        assert phase_of(second, "t-op") == "done"
+        assert texts(second, "t").contains("ran:c1")
+    }
+}
+
+priv fn delegate_input(id: str, prompt: str) -> agent.DelegateInput {
+    agent.DelegateInput { task_id: id.clone(), parent_thread_id: "p", machine_id: "local", prompt: prompt.clone() }
+}
+
+test "delegate returns at once, caps running subagents, and reports back to the parent thread" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        add_thread(fx, "p")
+        let a = start_subagent(fx, delegate_input("a", "count files"), agent.TurnOptions {}, "", true)?
+        assert a.status == "running" && phase_of(fx, "sub:a") == "queued"
+        let b = start_subagent(fx, delegate_input("b", "fail"), agent.TurnOptions {}, "", false)?
+        assert b.status == "running"
+        assert (try start_subagent(fx, delegate_input("c", "x"), agent.TurnOptions {}, "", false)).is_err()
+        assert phase_of(fx, "sub:c") == ""
+        // A replayed call gets the same task back; a different task may not reuse the id.
+        assert start_subagent(fx, delegate_input("a", "count files"), agent.TurnOptions {}, "", true)?.task_id == "a"
+        assert (try start_subagent(fx, delegate_input("a", "other"), agent.TurnOptions {}, "", true)).is_err()
+        // Two subagents, plus the turn that hands the result of `a` to the parent.
+        assert drain(fx) == 3u64
+        assert subagent_state(fx, "a") == "completed" && subagent_state(fx, "b") == "failed"
+        assert texts(fx, "p").contains("[Subagent a completed]\necho:count files")
+        assert !texts(fx, "p").contains("Subagent b")
+        assert frames(fx, "p").contains("subagent_finished")
+        assert frames(fx, agent.APP_EVENTS_CHANNEL).contains("subagent_finished")
+    }
+}
+
+test "cancelling a subagent stops its live turn" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        let _ = start_subagent(fx, delegate_input("a", "run stop_subagent a"), agent.TurnOptions {}, "", true)?
+        assert drain(fx) == 1u64
+        assert phase_of(fx, "sub:a") == "cancelled" && subagent_state(fx, "a") == "cancelled"
+        assert frames(fx, "p").contains("\"c1\"") && !frames(fx, "p").contains("\"c2\"")
+    }
+}
+
+test "send_to_thread waits for the reply on another worker and refuses cycles, depth and unknown threads" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        add_thread(fx, "a")
+        add_thread(fx, "b")
+        assert queue_turn(fx, "a", "call send_to_thread {\"target_thread_id\":\"b\",\"message\":\"ping\",\"wait_for_reply\":true}") is .Queued
+        let done = scope {
+            let pool = fork { script_workers(cell) }
+            let done = wait_phase(fx, "a-op", "done")
+            fx.turns.stop()
+            std.tasks.Task.join_ok(move pool)
+            done
+        }
+        assert done
+        assert texts(fx, "b").contains("[Message from thread a]\nping")
+        assert texts(fx, "a").contains("echo:") && texts(fx, "a").contains("ping")
+
+        let chain = agent.TurnOptions { depth: 1u64, chain: ["b"] }
+        assert (try send_to_thread(fx, "a", "turn:a", chain, "b", "loop", false, "m1")).is_err()
+        assert (try send_to_thread(fx, "a", "turn:a", agent.TurnOptions {}, "a", "self", false, "m2")).is_err()
+        let deep = agent.TurnOptions { depth: agent.MAX_THREAD_DEPTH }
+        assert (try send_to_thread(fx, "a", "turn:a", deep, "b", "deep", false, "m3")).is_err()
+        assert (try send_to_thread(fx, "a", "turn:a", agent.TurnOptions {}, "ghost", "hi", false, "m4")).is_err()
+    }
+}
+
+priv fn routine_row(fx: FalqRuntime, id: str) -> store.RoutineRow needs { std.sys.Fs } {
+    let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.RoutineRow>>(fx.db) { mut s => s.list_routines() ?? [] }
+    for r in rows {
+        if r.id == id { return r.clone() }
+    }
+    store.RoutineRow { id: "", name: "" }
+}
+
+test "a routine fires only when its watch output changes, and failing probes trip its breaker" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        let td = std.r#test.TempDir.with_prefix("falq-watch")?
+        defer { td.close() ?? () }
+        let dir = td.path()
+        std.sys.Fs.write("${dir}/state", std.bytes.of_str("one"))?
+        std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s =>
+            let _ = (try s.upsert_routine(store.RoutineRow {
+                id: "r",
+                name: "watch",
+                schedule: "* * * * *",
+                prompt: "Summarize",
+                watch_cmd: "cat ${dir}/state",
+            })).is_ok()
+            let _ = (try s.upsert_routine(store.RoutineRow { id: "bad", name: "bad", schedule: "* * * * *", watch_cmd: "true", machine_id: "elsewhere" })).is_ok()
+        }
+        let minute = std.sync.Atomic.new<u64>(0u64)
+        run_routine_tick(fx, minute, 60_000u64)
+        assert drain(fx) == 1u64
+        assert texts(fx, "routine:r").contains("Summarize") && texts(fx, "routine:r").contains("one")
+        // Same minute, then the next minute with unchanged output.
+        run_routine_tick(fx, minute, 61_000u64)
+        run_routine_tick(fx, minute, 120_000u64)
+        assert drain(fx) == 0u64
+        assert frames(fx, "routine:r").contains("routine_quiet")
+        std.sys.Fs.write("${dir}/state", std.bytes.of_str("two"))?
+        run_routine_tick(fx, minute, 180_000u64)
+        assert drain(fx) == 1u64
+        assert texts(fx, "routine:r").contains("two")
+        assert routine_row(fx, "r").consecutive_failures == 0i64
+        assert routine_row(fx, "bad").consecutive_failures == agent.ROUTINE_MAX_FAILURES.to_i64()
+        run_routine_tick(fx, minute, 240_000u64)
+        assert routine_row(fx, "bad").consecutive_failures == agent.ROUTINE_MAX_FAILURES.to_i64()
+        assert frames(fx, "routine:bad").contains("routine_failed")
+    }
+}

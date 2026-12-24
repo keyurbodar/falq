@@ -36,3 +36,29 @@ test "crash recovery stops cleanly at max_attempts" {
         assert false
     }
 }
+
+test "next_runnable serializes each thread in order while other threads proceed, and forget keeps only live turns" {
+    let q = TurnQueue.new()
+    let _ = q.enqueue("a1", "thr-a", "op-a1", 3u64)?
+    let _ = q.enqueue("a2", "thr-a", "op-a2", 3u64)?
+    let _ = q.enqueue("b1", "thr-b", "op-b1", 3u64)?
+    assert q.next_runnable() == .Some("a1")
+    let _ = q.start_turn("a1")?
+    assert q.next_runnable() == .Some("b1")
+    let _ = q.start_turn("b1")?
+    assert q.next_runnable() == .None
+    assert !q.forget("a1")
+
+    let _ = q.pause_for_confirm("a1", "call-1")?
+    let _ = q.enqueue("a3", "thr-a", "op-a3", 3u64)?
+    let _ = q.cancel("a3")?
+    assert q.next_runnable() == .None
+    let _ = q.resume_confirm("a1")?
+    let _ = q.complete("a1")?
+    assert q.forget("a1") && !q.turns.contains("a1")
+    assert q.next_runnable() == .Some("a2")
+
+    let rec = q.enqueue_recovered("c1", "thr-c", "op-c1", 3u64, 3u64)?
+    assert rec.attempts == 3u64
+    assert (try q.start_turn("c1")).is_err()
+}

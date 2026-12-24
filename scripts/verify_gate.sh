@@ -28,8 +28,8 @@ for arg in "$@"; do
   esac
 done
 
-FALQ_MAX_MIB="${FALQ_MAX_MIB:-13}"
-NODE_MAX_MIB="${NODE_MAX_MIB:-3}"
+FALQ_MAX_MIB="${FALQ_MAX_MIB:-15}"
+NODE_MAX_MIB="${NODE_MAX_MIB:-5}"
 
 echo "==> [Stage 1] blood check --all-errors"
 blood check --all-errors

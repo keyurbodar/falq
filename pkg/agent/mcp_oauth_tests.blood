@@ -120,6 +120,14 @@ test "a server without protected resource metadata is its own authorization serv
     }
 }
 
+priv fn request_text(req: http.ClientRequest) -> str {
+    match req.body {
+        .Bytes { data } => std.text.from_utf8_slice(data.view_of()) ?? ""
+        .Text { data } => data.clone()
+        _ => ""
+    }
+}
+
 test "refreshing posts a form grant and keeps the old refresh token when none comes back" {
     let cfg = http.ClientStubConfig {}
         .with_route(http.StubRoute.text(.Post, .Url { url: "https://auth.test/token" }, 200u16, "{\"access_token\":\"fresh\",\"token_type\":\"Bearer\",\"expires_in\":60}"))
@@ -130,16 +138,44 @@ test "refreshing posts a form grant and keeps the old refresh token when none co
         let sent = http.ClientStubCtrl.requests()
         assert sent.len() == 1u64
         assert (sent[0].headers.get("Content-Type") ?? "") == "application/x-www-form-urlencoded"
-        let body = match sent[0].body {
-            .Bytes { data } => std.text.from_utf8_slice(data.view_of()) ?? ""
-            .Text { data } => data.clone()
-            _ => ""
-        }
-        assert body == "grant_type=refresh_token&refresh_token=r%2F1&client_id=falq"
+        assert request_text(sent[0]) == "grant_type=refresh_token&refresh_token=r%2F1&client_id=falq"
         let revoked: Result<McpOAuthToken, McpError> = try refresh_mcp_oauth_token("https://auth.test/revoked", "falq", "r", 0i64)
         assert revoked is .Err(e) && e.message.contains("invalid_grant")
         assert (try refresh_mcp_oauth_token("http://auth.test/token", "falq", "r", 0i64)).is_err()
     }
+}
+
+test "a login starts with a PKCE authorize URL and its code buys a token that can refresh itself" {
+    let cfg = http.ClientStubConfig {}
+        .with_route(http.StubRoute.text(.Get, .Url { url: "https://mcp.test/.well-known/oauth-protected-resource" }, 200u16, "{\"authorization_servers\":[\"https://auth.test/tenant1\"]}"))
+        .with_route(http.StubRoute.text(.Get, .Url { url: "https://auth.test/.well-known/oauth-authorization-server/tenant1" }, 200u16, AUTH_META_JSON))
+        .with_route(http.StubRoute.text(.Post, .Url { url: "https://auth.test/tenant1/token" }, 200u16, "{\"access_token\":\"at\",\"refresh_token\":\"rt\",\"expires_in\":60}"))
+        .with_route(http.StubRoute.text(.Post, .Url { url: "https://auth.test/used" }, 400u16, "{\"error\":\"invalid_grant\"}"))
+    provide { std.sys.Host } { provide { http.Client.Stub(cfg) } {
+        let redirect = "http://127.0.0.1:7777/callback"
+        let p = start_mcp_oauth_flow("web", "https://mcp.test/mcp", "falq", redirect, "files:read", 42i64)?
+        assert p.server == "web" && p.client_id == "falq" && p.redirect_uri == redirect && p.created_at_ms == 42i64
+        assert p.token_endpoint == "https://auth.test/tenant1/token"
+        assert p.state.len() == 43u64 && p.verifier.len() == 43u64 && p.state != p.verifier
+        assert p.authorize_url == "https://auth.test/tenant1/authorize?response_type=code&client_id=falq&redirect_uri=http%3A%2F%2F127.0.0.1%3A7777%2Fcallback&scope=files%3Aread&state=${p.state}&code_challenge=${pkce_s256_challenge(p.verifier)}&code_challenge_method=S256"
+        assert std.json.decode<McpOAuthPending>(std.json.encode(p))? == p
+        assert start_mcp_oauth_flow("web", "https://mcp.test/mcp", "falq", redirect, "", 0i64)?.state != p.state
+        assert (try start_mcp_oauth_flow("web", "https://mcp.test/mcp", "", redirect, "", 0i64)).is_err()
+
+        http.ClientStubCtrl.clear_requests()
+        let tok = exchange_mcp_oauth_code(p.token_endpoint, p.client_id, "c/1", p.redirect_uri, "ver", 5000i64)?
+        assert tok == McpOAuthToken { access_token: "at", refresh_token: "rt", expires_at_ms: 65000i64, client_id: "falq", token_endpoint: p.token_endpoint.clone() }
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1u64 && (sent[0].headers.get("Content-Type") ?? "") == "application/x-www-form-urlencoded"
+        assert request_text(sent[0]) == "grant_type=authorization_code&code=c%2F1&redirect_uri=http%3A%2F%2F127.0.0.1%3A7777%2Fcallback&client_id=falq&code_verifier=ver"
+
+        let used: Result<McpOAuthToken, McpError> = try exchange_mcp_oauth_code("https://auth.test/used", "falq", "c", redirect, "ver", 0i64)
+        assert used is .Err(e) && e.message.contains("invalid_grant")
+        for bad in ["http://auth.test/token", "https://10.0.0.1/token", "https://u:p@auth.test/token"] {
+            assert (try exchange_mcp_oauth_code(bad, "falq", "c", redirect, "ver", 0i64)).is_err()
+        }
+        assert http.ClientStubCtrl.request_count() == 2u64
+    } }
 }
 
 /// Stores `secrets` in a fresh vault.
@@ -189,6 +225,113 @@ test "a stored OAuth token becomes the bearer of an HTTP server without its own 
             // A configured header wins over the stored token.
             assert sync_mcp_server(state, shared, "own")? == 1u64
             assert all_authorized("Bearer static-tok")
+        }
+    }
+}
+
+/// Answers 401 to MCP requests whose bearer is not `want`; everything else goes to the client below.
+priv layer BearerGate(want: str): http.Call needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        if req.url == "https://mcp.test/mcp" && (req.headers.get("Authorization") ?? "") != "Bearer ${want}" {
+            return http.Client.open(http.ClientRequest.post("https://mcp.test/denied"))?
+        }
+        http.Client.open(req)?
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        http.Client.read_body(mut handle, max_bytes)?
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        http.Client.close_body(move handle)?
+    }
+}
+
+/// How many requests the stub saw for `url`.
+priv fn requests_to(url: str) -> u64 needs { http.ClientStubCtrl } {
+    let n: u64 = 0u64
+    for r in http.ClientStubCtrl.requests() {
+        if r.url == url {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn stored_token(shared: std.sync.Shared<std.sync.Mutex<store.Store>>, key: Vec<u8>, server: str) -> McpOAuthToken needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let raw = provide { VaultSecrets(shared, key) } { SecretSource.secret(mcp_oauth_vault_key(server)) }
+    std.json.decode<McpOAuthToken>(raw ?? "") ?? McpOAuthToken { access_token: "" }
+}
+
+test "an expiring OAuth token is refreshed before the request, and a 401 refreshes and retries once" {
+    provide { std.sys.Host } {
+        let key = store.derive_master_key_32("mcp-refresh")
+        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() })
+        let token_url = "https://auth.test/tenant1/token"
+        let far = 9000000000000i64
+        assert seed_vault(shared, key.view_of(), [
+            // Expired, and silent about its token endpoint, which discovery has to find.
+            (mcp_oauth_vault_key("old"), std.json.encode(McpOAuthToken { access_token: "at-1", refresh_token: "rt-1", scope: "files:read", expires_at_ms: 1i64 })),
+            // Looks valid, but the server no longer takes it.
+            (mcp_oauth_vault_key("revoked"), std.json.encode(McpOAuthToken { access_token: "at-1", refresh_token: "rt-1", expires_at_ms: far, client_id: "cid", token_endpoint: token_url.clone() })),
+            (mcp_oauth_vault_key("configured"), std.json.encode(McpOAuthToken { access_token: "at-1", refresh_token: "rt-1", expires_at_ms: far, token_endpoint: "https://auth.test/stale" })),
+            (mcp_oauth_vault_key("dead"), std.json.encode(McpOAuthToken { access_token: "at-1", refresh_token: "rt-1", expires_at_ms: far, token_endpoint: "https://auth.test/dead" })),
+            (mcp_oauth_vault_key("lapsed"), std.json.encode(McpOAuthToken { access_token: "at-1", refresh_token: "rt-1", expires_at_ms: 1i64, token_endpoint: "https://auth.test/dead" })),
+            (mcp_oauth_vault_key("final"), std.json.encode(McpOAuthToken { access_token: "at-1" })),
+        ])
+        let entry = "{\"url\":\"https://mcp.test/mcp\"}"
+        let specs = parse_mcp_config("{\"mcpServers\":{\"old\":${entry},\"revoked\":${entry},\"dead\":${entry},\"lapsed\":${entry},\"final\":${entry},\"configured\":{\"url\":\"https://mcp.test/mcp\",\"oauth_token_url\":\"${token_url}\",\"oauth_client_id\":\"mine\"}}}")?
+        let state = std.sync.Shared.new_mutex<McpClientState>(McpClientState.new(specs))
+        defer std.sync.Shared.release_mutex_with<McpClientState>(move state, { move st => st.close_all() })
+        let cfg = http.ClientStubConfig {}
+            .with_route(http.StubRoute.text(.Get, .Url { url: "https://mcp.test/.well-known/oauth-protected-resource" }, 200u16, "{\"authorization_servers\":[\"https://auth.test/tenant1\"]}"))
+            .with_route(http.StubRoute.text(.Get, .Url { url: "https://auth.test/.well-known/oauth-authorization-server/tenant1" }, 200u16, AUTH_META_JSON))
+            .with_route(http.StubRoute.text(.Post, .Url { url: token_url.clone() }, 200u16, "{\"access_token\":\"at-2\",\"refresh_token\":\"rt-2\",\"expires_in\":3600}"))
+            .with_route(http.StubRoute.text(.Post, .Url { url: "https://auth.test/dead" }, 400u16, "{\"error\":\"invalid_grant\"}"))
+            .with_route(http.StubRoute.text(.Post, .Url { url: "https://mcp.test/denied" }, 401u16, "who are you"))
+            .with_route(http.StubRoute.text(.Post, .Url { url: "https://mcp.test/mcp" }, 200u16, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"add\"}]}}"))
+        provide { VaultSecrets(shared, key), http.Client.Stub(cfg.clone()), BearerGate("at-2") } {
+            assert sync_mcp_server(state, shared, "old")? == 1u64
+            // Refreshed ahead of time: no request went out with the old token, and one refresh served all.
+            assert requests_to("https://mcp.test/denied") == 0u64 && requests_to(token_url) == 1u64
+            let saved = stored_token(shared, key, "old")
+            assert saved.access_token == "at-2" && saved.refresh_token == "rt-2" && saved.scope == "files:read"
+            assert saved.token_endpoint == token_url && saved.client_id == "falq"
+            assert !is_oauth_token_expired(saved, std.sys.Clock.wall().ns / 1000000i64)
+
+            http.ClientStubCtrl.clear_requests()
+            assert sync_mcp_server(state, shared, "revoked")? == 1u64
+            assert requests_to("https://mcp.test/denied") == 1u64 && requests_to(token_url) == 1u64
+            assert request_text(http.ClientStubCtrl.requests()[1]).ends_with("&client_id=cid")
+            assert stored_token(shared, key, "revoked").access_token == "at-2"
+
+            // The server's entry wins over what the token says.
+            http.ClientStubCtrl.clear_requests()
+            assert sync_mcp_server(state, shared, "configured")? == 1u64
+            assert request_text(http.ClientStubCtrl.requests()[1]).ends_with("&client_id=mine")
+
+            // Expired with a dead refresh token: the early refresh is the only one, and its reason is reported.
+            http.ClientStubCtrl.clear_requests()
+            let lapsed: Result<u64, McpError> = try sync_mcp_server(state, shared, "lapsed")
+            assert lapsed is .Err(l) && l.message.contains("401") && l.message.contains("invalid_grant")
+            assert requests_to("https://auth.test/dead") == 1u64
+
+            // A refused refresh and a token without one both fail after a single attempt.
+            http.ClientStubCtrl.clear_requests()
+            let dead: Result<u64, McpError> = try sync_mcp_server(state, shared, "dead")
+            assert dead is .Err(e) && e.message.contains("401") && e.message.contains("invalid_grant")
+            assert http.ClientStubCtrl.request_count() == 2u64
+            assert stored_token(shared, key, "dead").refresh_token == "rt-1"
+            let last: Result<u64, McpError> = try sync_mcp_server(state, shared, "final")
+            assert last is .Err(f) && f.message == "mcp server answered HTTP 401"
+            assert http.ClientStubCtrl.request_count() == 3u64
+        }
+        // The new token is refused too: one retry, not a loop.
+        provide { VaultSecrets(shared, key), http.Client.Stub(cfg), BearerGate("at-3") } {
+            let again: Result<u64, McpError> = try sync_mcp_server(state, shared, "old")
+            assert again is .Err(_)
+            let reopened: Result<u64, McpError> = try sync_mcp_server(state, shared, "old")
+            assert reopened is .Err(e) && e.message.contains("401")
+            assert requests_to("https://mcp.test/denied") == 4u64 && requests_to(token_url) == 2u64
         }
     }
 }

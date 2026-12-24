@@ -43,6 +43,13 @@ test "mcp.json parses stdio and http servers, and placeholders without a value a
     assert specs[1].1 == .Http { url: "https://h/mcp", headers: [("Authorization", "Bearer $${vault:T}")] }
     let neither: Result<Vec<(str, McpServerSpec)>, McpError> = try parse_mcp_config("{\"mcpServers\":{\"a\":{}}}")
     assert neither is .Err(e) && e.message.contains("'a'")
+    let oauth = parse_mcp_config("{\"mcpServers\":{\"o\":{\"url\":\"https://h/mcp\",\"oauth_token_url\":\"https://a/t\",\"oauth_client_id\":\"c\"}}}")?
+    assert oauth[0].1 == .Http { url: "https://h/mcp", headers: [], oauth_token_url: "https://a/t", oauth_client_id: "c" }
+    assert parse_mcp_config("{}")?.is_empty()
+    for bad in ["", "[]", "{\"mcpServers\":[]}", "{\"mcpServers\":{}} x", "{\"mcpServers\":{},\"b\":}", "{\"mcpServers\":{\"a\":{\"command\":1}}}"] {
+        let res: Result<Vec<(str, McpServerSpec)>, McpError> = try parse_mcp_config(bad)
+        assert res is .Err(b) && b.message.contains("not valid JSON")
+    }
 
     provide { std.sys.Host } { provide { std.sys.Env.Test } {
         std.sys.Env.Test.set("REGION", "eu")

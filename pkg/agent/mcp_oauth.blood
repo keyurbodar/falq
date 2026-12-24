@@ -1,10 +1,12 @@
 /// OAuth 2.1 for HTTP MCP servers: RFC 9728 protected-resource discovery, RFC 8414 server metadata,
-/// PKCE S256 (RFC 7636), and refresh-token grants. Tokens live in the vault as JSON under
+/// PKCE S256 (RFC 7636), and the authorization-code and refresh-token grants. Tokens live in the vault as JSON under
 /// [[mcp_oauth_vault_key]], where [[http_target]] finds them.
 namespace agent
 
 priv const OAUTH_FETCH_MS: u64 = 15000u64
 priv const OAUTH_MAX_REPLY_BYTES: u64 = 1048576u64
+/// The client id a refresh sends when neither the server's entry nor its token names one.
+priv const MCP_OAUTH_CLIENT_ID: str = "falq"
 
 /// RFC 9728 `/.well-known/oauth-protected-resource`.
 @derive(std.Json, Eq, Show)
@@ -25,6 +27,7 @@ pub struct McpOAuthServerMeta {
 }
 
 /// A stored token. `expires_at_ms` is wall-clock milliseconds; 0 means the server named no lifetime.
+/// `client_id` and `token_endpoint` say what to refresh it with; empty when unknown.
 @derive(std.Json, Eq, Show)
 pub struct McpOAuthToken {
     pub access_token: str
@@ -32,6 +35,22 @@ pub struct McpOAuthToken {
     pub token_type: str = "Bearer"
     pub scope: str = ""
     pub expires_at_ms: i64 = 0i64
+    pub client_id: str = ""
+    pub token_endpoint: str = ""
+}
+
+/// A login waiting for the browser to come back. Check the callback's `state` against this one, then
+/// pass the rest to [[exchange_mcp_oauth_code]]. `verifier` is a secret: keep it on this side.
+@derive(std.Json, Eq, Show)
+pub struct McpOAuthPending {
+    pub server: str
+    pub state: str
+    pub verifier: str
+    pub client_id: str
+    pub redirect_uri: str
+    pub token_endpoint: str
+    pub authorize_url: str
+    pub created_at_ms: i64
 }
 
 @derive(std.Json, Eq, Show)
@@ -63,12 +82,17 @@ pub fn pkce_s256_challenge(verifier: str) -> str {
     std.enc.base64_str(digest, .UrlNoPad)
 }
 
-/// A fresh verifier of 32 random bytes (43 base64url characters) and its S256 challenge.
-pub fn generate_pkce_s256() -> PkcePair needs { std.sys.Random } {
+/// 32 random bytes as 43 base64url characters.
+priv fn random_token() -> str needs { std.sys.Random } {
     let raw = std.sys.Random.bytes(32u64) ?? []
-    // Without entropy there is no safe verifier to hand out.
+    // Without entropy there is no safe secret to hand out.
     assert raw.len() == 32u64
-    let verifier = std.enc.base64_str(raw.view_of(), .UrlNoPad)
+    std.enc.base64_str(raw.view_of(), .UrlNoPad)
+}
+
+/// A fresh random verifier and its S256 challenge.
+pub fn generate_pkce_s256() -> PkcePair needs { std.sys.Random } {
+    let verifier = random_token()
     PkcePair { verifier: verifier.clone(), challenge: pkce_s256_challenge(verifier), method: "S256" }
 }
 
@@ -249,6 +273,63 @@ pub fn discover_mcp_oauth(resource_url: str, fetch_cfg: http.ClientFetchConfig =
     meta
 }
 
+/// Starts an authorization-code login to the MCP server at `resource_url`: finds its authorization
+/// server and builds the URL the user opens. An empty `scope` is left out. `client_id` is a `str`; it
+/// is generic only so that no more than three `str` parameters are adjacent.
+pub fn start_mcp_oauth_flow<C: std.Show>(
+    server: str,
+    resource_url: str,
+    client_id: C,
+    redirect_uri: str,
+    scope: str,
+    now_ms: i64,
+    fetch_cfg: http.ClientFetchConfig = http.ClientFetchConfig {},
+) -> McpOAuthPending needs { http.Client, std.sys.Random } fails { McpError } {
+    let client = std.text.show(client_id)
+    if client.is_empty() || redirect_uri.is_empty() {
+        fail McpError { message: "an oauth login needs a client_id and a redirect_uri" }
+    }
+    let meta = discover_mcp_oauth(resource_url, fetch_cfg)?
+    let pkce = generate_pkce_s256()
+    let state = random_token()
+    let url = build_oauth_authorize_url(meta, client, redirect_uri, pkce, scope, state)
+    McpOAuthPending {
+        server: server.clone(),
+        state: state,
+        verifier: pkce.verifier.clone(),
+        client_id: client,
+        redirect_uri: redirect_uri.clone(),
+        token_endpoint: meta.token_endpoint.clone(),
+        authorize_url: url,
+        created_at_ms: now_ms,
+    }
+}
+
+/// Trades the `code` of a finished login for a token that knows how to refresh itself. Everything
+/// but `code` comes from the login's [[McpOAuthPending]]. `code` is a `str`, generic for the reason
+/// given on [[start_mcp_oauth_flow]].
+pub fn exchange_mcp_oauth_code<C: std.Show>(
+    token_endpoint: str,
+    client_id: str,
+    code: C,
+    redirect_uri: str,
+    code_verifier: str,
+    now_ms: i64,
+    fetch_cfg: http.ClientFetchConfig = http.ClientFetchConfig {},
+) -> McpOAuthToken needs { http.Client } fails { McpError } {
+    let form = ""
+    let first = true
+    push_query_pair(mut form, mut first, "grant_type", "authorization_code")
+    push_query_pair(mut form, mut first, "code", std.text.show(code))
+    push_query_pair(mut form, mut first, "redirect_uri", redirect_uri)
+    push_query_pair(mut form, mut first, "client_id", client_id)
+    push_query_pair(mut form, mut first, "code_verifier", code_verifier)
+    let tok = request_oauth_token(token_endpoint, form, now_ms, fetch_cfg)?
+    tok.client_id = client_id.clone()
+    tok.token_endpoint = token_endpoint.clone()
+    tok
+}
+
 /// Trades `refresh_token` for a new token. A reply without a new refresh token keeps the old one.
 pub fn refresh_mcp_oauth_token(
     token_endpoint: str,
@@ -257,12 +338,21 @@ pub fn refresh_mcp_oauth_token(
     now_ms: i64,
     fetch_cfg: http.ClientFetchConfig = http.ClientFetchConfig {},
 ) -> McpOAuthToken needs { http.Client } fails { McpError } {
-    let _ = oauth_url(token_endpoint, fetch_cfg)?
     let form = ""
     let first = true
     push_query_pair(mut form, mut first, "grant_type", "refresh_token")
     push_query_pair(mut form, mut first, "refresh_token", refresh_token)
     push_query_pair(mut form, mut first, "client_id", client_id)
+    let tok = request_oauth_token(token_endpoint, form, now_ms, fetch_cfg)?
+    if tok.refresh_token.is_empty() {
+        tok.refresh_token = refresh_token.clone()
+    }
+    tok
+}
+
+/// Posts a url-encoded grant to the token endpoint.
+priv fn request_oauth_token(token_endpoint: str, form: str, now_ms: i64, fetch_cfg: http.ClientFetchConfig) -> McpOAuthToken needs { http.Client } fails { McpError } {
+    let _ = oauth_url(token_endpoint, fetch_cfg)?
     let resp = try {
         let req = http.ClientRequest.post(token_endpoint)
             .with_bytes_body(std.bytes.of_str(form))
@@ -274,9 +364,5 @@ pub fn refresh_mcp_oauth_token(
         _ => fail McpError { message: "the token endpoint's reply could not be read" }
     }
     let body = std.text.from_utf8_slice(resp.body.view_of()) ?? ""
-    let tok = parse_oauth_token_response(body, now_ms)?
-    if tok.refresh_token.is_empty() {
-        tok.refresh_token = refresh_token.clone()
-    }
-    tok
+    parse_oauth_token_response(body, now_ms)?
 }

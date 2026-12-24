@@ -508,6 +508,230 @@ pub layer RuntimeTurnControl(
         }
         false
     }
+
+    fn request_question(call_id: str, question: str, options: Vec<str>) -> Option<str> {
+        let wire = std.json.encode(QuestionRequestedWire {
+            thread_id: thread_id.clone(),
+            turn_id: turn_id.clone(),
+            call_id: call_id.clone(),
+            question: question.clone(),
+            options: options.clone(),
+        })
+        await_human_mail(rt, db_ref, hub, parked_call(thread_id, turn_id, call_id), HumanAsk { topic: question_topic(call_id), event: "question_requested", wire: wire })
+    }
+
+    fn request_secret(call_id: str, key: str, prompt: str) -> bool {
+        let wire = std.json.encode(SecretRequestedWire {
+            thread_id: thread_id.clone(),
+            turn_id: turn_id.clone(),
+            call_id: call_id.clone(),
+            key: key.clone(),
+            prompt: prompt.clone(),
+        })
+        let reply = await_human_mail(rt, db_ref, hub, parked_call(thread_id, turn_id, call_id), HumanAsk { topic: secret_topic(call_id), event: "secret_requested", wire: wire })
+        reply == .Some(SECRET_SAVED)
+    }
+}
+
+@derive(std.Json)
+priv struct QuestionRequestedWire {
+    pub thread_id: str
+    pub turn_id: str
+    pub call_id: str
+    pub question: str
+    pub options: Vec<str>
+}
+
+@derive(std.Json)
+priv struct SecretRequestedWire {
+    pub thread_id: str
+    pub turn_id: str
+    pub call_id: str
+    pub key: str
+    pub prompt: str
+}
+
+/// What `workflow_mail` carries for a secret the human stored. The value itself only ever reaches the vault.
+pub const SECRET_SAVED: str = "saved"
+pub const SECRET_DENIED: str = "denied"
+
+pub fn question_topic(call_id: str) -> str {
+    "answer:${call_id}"
+}
+
+pub fn secret_topic(call_id: str) -> str {
+    "secret:${call_id}"
+}
+
+/// The tool call a turn is parked on while a human answers it.
+@derive(Eq, Show)
+pub struct ParkedCall {
+    pub thread_id: str
+    pub turn_id: str
+    pub call_id: str
+}
+
+pub fn parked_call(thread_id: str, turn_id: str, call_id: str) -> ParkedCall {
+    ParkedCall { thread_id: thread_id.clone(), turn_id: turn_id.clone(), call_id: call_id.clone() }
+}
+
+/// Where the answer will arrive and what to announce while waiting for it.
+priv struct HumanAsk {
+    pub topic: str
+    pub event: str
+    pub wire: str
+}
+
+priv enum MailWait {
+    Arrived { payload: str }
+    Parked
+    /// The turn was cancelled or its row could not be updated.
+    Gone
+}
+
+/// Parks the turn on `call_id` until mail arrives on `topic`, announcing the wait once. Mail already sent,
+/// say before a crash, is replayed without parking or announcing again. `.None` once the turn is cancelled.
+priv fn await_human_mail(
+    rt: TurnRuntime,
+    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    hub: std.sync.Shared<std.sync.Mutex<EventHubState>>,
+    call: ParkedCall,
+    ask: HumanAsk,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, http.SseHub, LiveFanout } {
+    let parked = false
+    while move rt.arm_wake(call.thread_id) is .Some(flag) {
+        // Clients may answer as soon as they see the event, so the row must be waiting by then.
+        let state = take_mail_or_park(db_ref, call, ask.topic)
+        if state is .Arrived { payload } {
+            std.sync.Shared.release<std.sync.WaitFlag>(move flag)
+            if parked { resume_waiting_turn(db_ref, call) }
+            return .Some(payload.clone())
+        }
+        if state is .Gone {
+            std.sync.Shared.release<std.sync.WaitFlag>(move flag)
+            return .None
+        }
+        if !parked {
+            parked = true
+            publish_live(hub, thread_topic(call.thread_id), ask.event, ask.wire)
+            publish_live(hub, APP_EVENTS_TOPIC, ask.event, ask.wire)
+        }
+        let _ = wait_turn_flag(move flag, .None)
+    }
+    .None
+}
+
+priv fn now_wall_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1000000i64
+}
+
+/// Replays the mail for `topic`, or marks the turn as waiting on `call_id`, under one lock.
+priv fn take_mail_or_park(
+    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    call: ParkedCall,
+    topic: str,
+) -> MailWait needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = now_wall_ms()
+    std.sync.Shared.with_mutex<store.Store, MailWait>(db_ref) { mut s =>
+        let mail: Option<str> = s.replay_workflow_mail(call.turn_id, topic, 0i64) ?? .None
+        if mail is .Some(payload) {
+            MailWait.Arrived { payload: payload }
+        } else if s.mark_waiting_confirm(call.turn_id, call.call_id, now_ms) ?? false {
+            .Parked
+        } else {
+            .Gone
+        }
+    }
+}
+
+/// The turn's row while it is parked on the call.
+priv fn waiting_row(mut s: store.Store, call: ParkedCall) -> Option<store.DurableTurnRow> needs { std.sys.Fs } {
+    let rows = s.list_incomplete_turns() ?? []
+    for r in rows {
+        if r.id == call.turn_id && r.thread_id == call.thread_id && r.phase == "waiting_confirm" && r.pending_call_id == call.call_id {
+            return .Some(r.clone())
+        }
+    }
+    .None
+}
+
+priv fn mark_row_running(mut s: store.Store, row: store.DurableTurnRow, now_ms: i64) -> bool needs { std.sys.Fs } {
+    (try s.upsert_durable_turn(store.DurableTurnRow { phase: "running", pending_call_id: "", updated_at: now_ms, ..row.clone() })).is_ok()
+}
+
+priv fn resume_waiting_turn(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>, call: ParkedCall) needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = now_wall_ms()
+    std.sync.Shared.with_mutex<store.Store, ()>(db_ref) { mut s =>
+        if waiting_row(mut s, call) is .Some(row) {
+            let _ = mark_row_running(mut s, row, now_ms)
+        }
+    }
+}
+
+/// Writes `payload` to `topic` and resumes the row, if the turn is still parked on the call. The mail goes
+/// first, so a crash in between leaves the answer for the recovered turn to replay.
+priv fn post_human_mail(mut s: store.Store, call: ParkedCall, topic: str, payload: str, now_ms: i64) -> bool needs { std.sys.Fs } {
+    let .Some(row) = waiting_row(mut s, call) else { return false }
+    if (try s.send_workflow_mail(call.turn_id, topic, payload, now_ms)).is_err() {
+        return false
+    }
+    let _ = mark_row_running(mut s, row, now_ms)
+    true
+}
+
+/// Answers the question a turn is parked on and wakes it. False when the turn is not waiting on that call,
+/// for example because it was already answered.
+pub fn deliver_question_answer(
+    turns: TurnRuntime,
+    db: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    call: ParkedCall,
+    answer: str,
+    now_ms: i64,
+) -> bool needs { std.sys.Fs } {
+    let posted = std.sync.Shared.with_mutex<store.Store, bool>(db) { mut s =>
+        post_human_mail(mut s, call, question_topic(call.call_id), answer, now_ms)
+    }
+    if posted { turns.wake(call.thread_id) }
+    posted
+}
+
+/// Seals `value` into the vault under `key`, then tells the parked turn only that it was saved. The
+/// plaintext never reaches `workflow_mail`, the event hub, or the model. False when the turn is not waiting
+/// on that call or the vault refused the value; nothing is recorded then.
+pub fn deliver_secret_value(
+    turns: TurnRuntime,
+    db: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    vault_key: [u8],
+    call: ParkedCall,
+    key: str,
+    value: str,
+    now_ms: i64,
+) -> bool needs { std.sys.Fs, std.sys.Random } {
+    let posted = std.sync.Shared.with_mutex<store.Store, bool>(db) { mut s =>
+        if waiting_row(mut s, call) is .None {
+            false
+        } else if !sealed_in_vault(mut s, vault_key, key, value, now_ms) {
+            false
+        } else {
+            post_human_mail(mut s, call, secret_topic(call.call_id), SECRET_SAVED, now_ms)
+        }
+    }
+    if posted { turns.wake(call.thread_id) }
+    posted
+}
+
+priv fn sealed_in_vault(mut s: store.Store, vault_key: [u8], key: str, value: str, now_ms: i64) -> bool needs { std.sys.Fs, std.sys.Random } {
+    let sealed: Option<()> = try s.vault_set_secure(vault_key, key, value, now_ms)
+    sealed.is_some()
+}
+
+/// Tells the parked turn the human declined to give the secret.
+pub fn decline_secret(turns: TurnRuntime, db: std.sync.Shared<std.sync.Mutex<store.Store>>, call: ParkedCall, now_ms: i64) -> bool needs { std.sys.Fs } {
+    let posted = std.sync.Shared.with_mutex<store.Store, bool>(db) { mut s =>
+        post_human_mail(mut s, call, secret_topic(call.call_id), SECRET_DENIED, now_ms)
+    }
+    if posted { turns.wake(call.thread_id) }
+    posted
 }
 
 /// Channel for events about any thread.

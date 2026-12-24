@@ -96,3 +96,177 @@ test "routine probe reports output and exit status, times out, and cron uses the
     let failing = store.RoutineRow { id: "r", name: "r", consecutive_failures: 3i64 }
     assert routine_state(failing).breaker_open && !routine_state(failing).can_fire()
 }
+
+priv fn close_db(move db: std.sync.Shared<std.sync.Mutex<store.Store>>) needs { std.sys.Fs } {
+    std.sync.Shared.release_mutex_with<store.Store>(move db) { move s => s.close() }
+}
+
+priv fn close_cell(move cell: std.sync.Shared<std.sync.Mutex<TurnRuntime>>) {
+    std.sync.Shared.release_mutex_with<TurnRuntime>(move cell) { move r => TurnRuntime.close(move r) }
+}
+
+/// Claims `turn_id` on a worker slot and records its row as running, as `execute_turn` would.
+priv fn start_running(rt: TurnRuntime, db: std.sync.Shared<std.sync.Mutex<store.Store>>, thread_id: str, turn_id: str) -> bool needs { std.sys.Fs } {
+    let row = store.DurableTurnRow { id: turn_id.clone(), thread_id: thread_id.clone(), op_id: "op:${turn_id}", phase: "running", prompt: "p" }
+    let inserted = std.sync.Shared.with_mutex<store.Store, bool>(db) { mut s => s.insert_durable_turn(row) ?? false }
+    inserted && rt.submit(job(turn_id, thread_id)) && rt.claim() is .Some(_)
+}
+
+priv fn turn_phase(db: std.sync.Shared<std.sync.Mutex<store.Store>>, turn_id: str) -> str needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex<store.Store, str>(db) { mut s =>
+        let rows = s.list_incomplete_turns() ?? []
+        let phase = ""
+        for r in rows {
+            if r.id == turn_id { phase = r.phase.clone() }
+        }
+        phase
+    }
+}
+
+priv fn await_phase(db: std.sync.Shared<std.sync.Mutex<store.Store>>, turn_id: str, phase: str) -> bool needs { std.sys.Fs } {
+    let pause = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move pause)
+    let tries: u64 = 0u64
+    while turn_phase(db, turn_id) != phase && tries < 1000u64 {
+        let _ = pause.wait_timeout(5_000_000u64)
+        tries += 1u64
+    }
+    turn_phase(db, turn_id) == phase
+}
+
+/// Every frame the hub still holds for `topic`, as `event data` lines.
+priv fn hub_frames(hub: std.sync.Shared<std.sync.Mutex<EventHubState>>, topic: str) -> str {
+    let up = std.sync.Shared.with_mutex<EventHubState, Catchup>(hub) { mut st => st.catch_up(topic, 0u64, "") }
+    let out: Vec<str> = []
+    for f in up.frames.view_of() { out.push("${f.event} ${f.data}") }
+    std.text.join(out, "\n")
+}
+
+/// Runs [[ask_question]] on another thread with its own handles.
+priv fn ask_question_on_worker(
+    cell: std.sync.Shared<std.sync.Mutex<TurnRuntime>>,
+    db: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    hub: std.sync.Shared<std.sync.Mutex<EventHubState>>,
+    thread_id: str,
+    turn_id: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let rt = std.sync.Shared.with_mutex<TurnRuntime, TurnRuntime>(cell) { mut r => r.share() }
+    defer { TurnRuntime.close(move rt) }
+    ask_question(rt, db, hub, thread_id, turn_id)
+}
+
+priv fn ask_question(
+    rt: TurnRuntime,
+    db: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    hub: std.sync.Shared<std.sync.Mutex<EventHubState>>,
+    thread_id: str,
+    turn_id: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    provide { http.SseHub.None, LiveFanout.None, SilentEventSink, RuntimeTurnControl(rt, db, hub, thread_id, turn_id) } {
+        TurnControl.request_question("q1", "Which color?", ["blue", "red"])
+    }
+}
+
+/// Runs [[ask_secret]] on another thread with its own handles.
+priv fn ask_secret_on_worker(
+    cell: std.sync.Shared<std.sync.Mutex<TurnRuntime>>,
+    db: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    hub: std.sync.Shared<std.sync.Mutex<EventHubState>>,
+    thread_id: str,
+    turn_id: str,
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let rt = std.sync.Shared.with_mutex<TurnRuntime, TurnRuntime>(cell) { mut r => r.share() }
+    defer { TurnRuntime.close(move rt) }
+    ask_secret(rt, db, hub, thread_id, turn_id)
+}
+
+priv fn ask_secret(
+    rt: TurnRuntime,
+    db: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    hub: std.sync.Shared<std.sync.Mutex<EventHubState>>,
+    thread_id: str,
+    turn_id: str,
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    provide { http.SseHub.None, LiveFanout.None, SilentEventSink, RuntimeTurnControl(rt, db, hub, thread_id, turn_id) } {
+        TurnControl.request_secret("k1", "API_TOKEN", "Paste your API token")
+    }
+}
+
+test "ask_user parks the turn, announces the question, resumes on the answer, and replays it without blocking" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let rt = TurnRuntime.new(2u64)?
+        defer { TurnRuntime.close(move rt) }
+        let db = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer { close_db(move db) }
+        let hub = std.sync.Shared.new_mutex<EventHubState>(EventHubState.new("q-epoch")?)
+        defer { std.sync.Shared.release_mutex<EventHubState>(move hub) }
+        assert start_running(rt, db, "a", "a1")
+        assert !deliver_question_answer(rt, db, parked_call("a", "a1", "q1"), "too early", 1i64)
+
+        let cell = std.sync.Shared.new_mutex<TurnRuntime>(rt.share())
+        defer { close_cell(move cell) }
+        let (parked, wrong, ok, again, got) = scope {
+            let t = fork { ask_question_on_worker(cell, db, hub, "a", "a1") }
+            let parked = await_phase(db, "a1", "waiting_confirm")
+            let wrong = deliver_question_answer(rt, db, parked_call("a", "a1", "other"), "x", 2i64)
+            let ok = deliver_question_answer(rt, db, parked_call("a", "a1", "q1"), "blue", 3i64)
+            let again = deliver_question_answer(rt, db, parked_call("a", "a1", "q1"), "red", 4i64)
+            let got = std.tasks.Task.join_ok(move t)
+            (parked, wrong, ok, again, got)
+        }
+        assert parked && !wrong && ok && !again
+        assert got == .Some("blue")
+        assert turn_phase(db, "a1") == "running"
+        let thread_seen = hub_frames(hub, thread_topic("a"))
+        assert thread_seen.contains("question_requested") && thread_seen.contains("Which color?") && thread_seen.contains("\"red\"")
+        assert hub_frames(hub, APP_EVENTS_TOPIC).contains("question_requested")
+
+        // A replayed turn asks the same question again and gets the recorded answer at once.
+        assert ask_question(rt, db, hub, "a", "a1") == .Some("blue")
+        assert hub_frames(hub, thread_topic("a")) == thread_seen
+        assert turn_phase(db, "a1") == "running"
+    }
+}
+
+test "ask_secret seals the value in the vault and only tells the turn it was saved" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let rt = TurnRuntime.new(2u64)?
+        defer { TurnRuntime.close(move rt) }
+        let db = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer { close_db(move db) }
+        let hub = std.sync.Shared.new_mutex<EventHubState>(EventHubState.new("s-epoch")?)
+        defer { std.sync.Shared.release_mutex<EventHubState>(move hub) }
+        let vault_key = store.derive_master_key_32("turn-runtime-test")
+        let secret = "sk-live-PLAINTEXT-123"
+        assert start_running(rt, db, "s", "s1")
+
+        let cell = std.sync.Shared.new_mutex<TurnRuntime>(rt.share())
+        defer { close_cell(move cell) }
+        let (parked, saved, again, got) = scope {
+            let t = fork { ask_secret_on_worker(cell, db, hub, "s", "s1") }
+            let parked = await_phase(db, "s1", "waiting_confirm")
+            let saved = deliver_secret_value(rt, db, vault_key, parked_call("s", "s1", "k1"), "API_TOKEN", secret, 5i64)
+            let again = deliver_secret_value(rt, db, vault_key, parked_call("s", "s1", "k1"), "API_TOKEN", "other", 6i64)
+            let got = std.tasks.Task.join_ok(move t)
+            (parked, saved, again, got)
+        }
+        assert parked && saved && !again && got
+        assert turn_phase(db, "s1") == "running"
+
+        let (stored, mail0, mail1) = std.sync.Shared.with_mutex<store.Store, (Option<str>, Option<str>, Option<str>)>(db) { mut s =>
+            let stored: Option<str> = s.vault_get(vault_key, "API_TOKEN") ?? .None
+            let mail0: Option<str> = s.replay_workflow_mail("s1", secret_topic("k1"), 0i64) ?? .None
+            let mail1: Option<str> = s.replay_workflow_mail("s1", secret_topic("k1"), 1i64) ?? .None
+            (stored, mail0, mail1)
+        }
+        assert stored == .Some(secret.clone())
+        assert mail0 == .Some(SECRET_SAVED) && mail1 == .None
+
+        let thread_seen = hub_frames(hub, thread_topic("s"))
+        let app_seen = hub_frames(hub, APP_EVENTS_TOPIC)
+        assert thread_seen.contains("secret_requested") && thread_seen.contains("API_TOKEN") && app_seen.contains("secret_requested")
+        assert !thread_seen.contains(secret) && !app_seen.contains(secret)
+
+        assert ask_secret(rt, db, hub, "s", "s1")
+    }
+}

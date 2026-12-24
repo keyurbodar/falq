@@ -51,7 +51,7 @@ if [[ "$TSAN" -eq 1 || "$MODE" == "full" ]]; then
     # not model standalone fences and reports the free as a race. Only those std functions are exempt.
     tsan_supp="$(mktemp)"
     trap 'rm -f "$tsan_supp"' EXIT
-    printf 'race:%s\n' std.sync.chan_unref std.sys.wake_cell_dec >"$tsan_supp"
+    printf 'race:%s\n' std.sync.chan_unref std.sync.shared_dec std.sys.wake_cell_dec >"$tsan_supp"
     BLOOD_NO_VERDICT_CACHE=1 TSAN_OPTIONS="suppressions=$tsan_supp" blood test --tsan
   elif [[ "$TSAN" -eq 1 ]]; then
     echo "FAIL: --tsan requested, but this blood has no 'blood test --tsan'" >&2

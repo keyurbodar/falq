@@ -490,20 +490,21 @@ pub fn encode_gemini_request_json(
         w.end_object()
         w.end_array()
     }
-    if !response_schema_json.trim().is_empty() {
+    let has_schema = !response_schema_json.trim().is_empty()
+    let has_thinking = !model.starts_with("gemini-1") && !model.starts_with("gemini-2.0")
+    if has_schema || has_thinking {
         w.key("generationConfig")
         w.begin_object()
-        w.field_str("responseMimeType", "application/json")
-        w.field_raw("responseSchema", response_schema_json)?
-        w.end_object()
-    }
-    if !model.starts_with("gemini-1") && !model.starts_with("gemini-2.0") {
-        w.key("generationConfig")
-        w.begin_object()
-        w.key("thinkingConfig")
-        w.begin_object()
-        w.field_bool("includeThoughts", true)
-        w.end_object()
+        if has_schema {
+            w.field_str("responseMimeType", "application/json")
+            w.field_raw("responseSchema", response_schema_json)?
+        }
+        if has_thinking {
+            w.key("thinkingConfig")
+            w.begin_object()
+            w.field_bool("includeThoughts", true)
+            w.end_object()
+        }
         w.end_object()
     }
     w.end_object()

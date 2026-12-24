@@ -240,7 +240,7 @@ test "edit_file rejects ambiguous multi-match, fuzzy_find ranks with pkg/fuzzy, 
         let td = std.r#test.TempDir.with_prefix("falq-ctx")?
         defer { td.close() ?? () }
         std.sys.write_text("${td.path()}/AGENTS.md", "Always use Blood std.SecureMap.")?
-        let ws = discover_workspace_instructions(td.path())
+        let ws = discover_layered_instructions(td.path())
         assert ws.contains("Always use Blood std.SecureMap.")
 
         let dup_file = "${td.path()}/dup.txt"

@@ -90,12 +90,14 @@ pub struct ShakeReport {
     pub chars_saved: u64
 }
 
-/// The arguments of `read_file` and `hashline_read`; `read_file` has no range.
+/// The arguments of `read_file` and `hashline_read` (`read_file` supports `offset`/`limit`/`tail`).
 @derive(std.Json)
 priv struct ShakeReadArgs {
     pub path: str = ""
     pub start_line: u64 = 1u64
-    pub limit: u64 = 200u64
+    pub offset: u64 = 0u64
+    pub limit: Option<u64> = .None
+    pub tail: u64 = 0u64
 }
 
 /// Lines `from..to` of `path`; a whole-file read is `0..MAX`, and `cut` when its middle was omitted.
@@ -122,10 +124,20 @@ priv fn read_span(call: ToolCall) -> Option<ReadSpan> {
     }
     let path = std.path.normalize(args.path)
     if whole {
-        return .Some(ReadSpan { path: path, from: 0u64, to: std.u64.MAX })
+        if args.tail > 0u64 {
+            return .None
+        }
+        let lim = args.limit ?? 0u64
+        if args.offset == 0u64 && lim == 0u64 {
+            return .Some(ReadSpan { path: path, from: 0u64, to: std.u64.MAX })
+        }
+        let from = std.num.max(args.offset, 1u64)
+        let to = if lim == 0u64 || lim > std.u64.MAX - from { std.u64.MAX } else { from + lim }
+        return .Some(ReadSpan { path: path, from: from, to: to })
     }
     let from = std.num.max(args.start_line, 1u64)
-    let to = if args.limit == 0u64 || args.limit > std.u64.MAX - from { std.u64.MAX } else { from + args.limit }
+    let lim = args.limit ?? 200u64
+    let to = if lim == 0u64 || lim > std.u64.MAX - from { std.u64.MAX } else { from + lim }
     .Some(ReadSpan { path: path, from: from, to: to })
 }
 
@@ -182,26 +194,30 @@ pub fn shake_context(messages: [Message], keep_recent: u64 = 6u64, max_stale_too
 
     let report = ShakeReport { messages: Vec.with_capacity(messages.len()), dropped_reads: 0u64, pruned_tool_outputs: 0u64, chars_saved: 0u64 }
     for i in 0u64..messages.len() {
-        let m = messages[i].clone()
-        if i < old && m.role == "tool" && !is_pinned(m.content) {
-            let stub = m.content.clone()
+        let orig = messages[i]
+        let replaced: Option<str> = .None
+        if i < old && orig.role == "tool" && !is_pinned(orig.content) {
             if superseded[i] && spans[i] is .Some(span) {
-                stub = "[superseded read of ${span.path}; latest content is later in thread]"
-            } else if m.content.len() > max_stale_tool_chars {
-                let marker_room: u64 = 48u64
-                stub = truncate_tool_output(m.content, if max_stale_tool_chars > marker_room { max_stale_tool_chars - marker_room } else { 0u64 })
-            }
-            if stub.len() < m.content.len() {
-                report.chars_saved += m.content.len() - stub.len()
-                if superseded[i] {
+                let stub = "[superseded read of ${span.path}; latest content is later in thread]"
+                if stub.len() < orig.content.len() {
+                    report.chars_saved += orig.content.len() - stub.len()
                     report.dropped_reads += 1u64
-                } else {
-                    report.pruned_tool_outputs += 1u64
+                    replaced = .Some(stub)
                 }
-                m.content = stub
+            } else if orig.content.len() > max_stale_tool_chars {
+                let marker_room: u64 = 48u64
+                let stub = truncate_tool_output(orig.content, if max_stale_tool_chars > marker_room { max_stale_tool_chars - marker_room } else { 0u64 })
+                if stub.len() < orig.content.len() {
+                    report.chars_saved += orig.content.len() - stub.len()
+                    report.pruned_tool_outputs += 1u64
+                    replaced = .Some(stub)
+                }
             }
         }
-        report.messages.push(m)
+        match replaced {
+            .Some(stub) => report.messages.push(Message { content: stub, ..orig.clone() })
+            .None => report.messages.push(orig.clone())
+        }
     }
     report
 }

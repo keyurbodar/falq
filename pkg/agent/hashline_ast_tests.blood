@@ -456,6 +456,17 @@ test "shake_context keeps a read until a later one shows the same lines" {
     msgs.push(call_msg("4", "hashline_read", "{\"path\":\"a\",\"start_line\":1,\"limit\":0}"))
     msgs.push(result_msg("4", "hashline_read", body))
     assert shake_context(msgs.view_of(), 0u64).dropped_reads == 2u64
+
+    // Non-overlapping ranged read_file slices and tail reads must not be dropped as duplicates.
+    let ranged: Vec<Message> = [
+        call_msg("r1", "read_file", "{\"path\":\"b\",\"offset\":1,\"limit\":50}"),
+        result_msg("r1", "read_file", body),
+        call_msg("r2", "read_file", "{\"path\":\"b\",\"offset\":200,\"limit\":50}"),
+        result_msg("r2", "read_file", body),
+        call_msg("r3", "read_file", "{\"path\":\"b\",\"tail\":20}"),
+        result_msg("r3", "read_file", body),
+    ]
+    assert shake_context(ranged.view_of(), 0u64).dropped_reads == 0u64
 }
 
 test "shake_context lets a truncated whole-file read replace only another whole-file read" {

@@ -37,7 +37,7 @@ test "NodeAuthMiddlewareApp rejects unauthenticated tool/exec (401) and accepts 
         let secret = "node-test-hs256-secret-32-bytes!"
         let now_sec = std.sys.Clock.wall().ns / 1000000000i64
         let valid_jwt = store.mint_falq_jwt(secret, "falq-primary", "node", now_sec, 300i64)?
-        provide { NodeApiLive("", sanitized_child_env()), NodeApi.App } {
+        provide { NodeApiLive("", agent.sanitized_child_env()), NodeApi.App } {
             provide { NodeAuthMiddlewareApp(secret, true) } {
                 provide { http.Call.Loopback } {
                     let h = http.Call.execute(http.ClientRequest.get("http://local/node/v1/health"))?
@@ -111,7 +111,7 @@ test "file endpoints and tools refuse symlink, prefix and '..' escapes from the 
         std.sys.Fs.symlink("${sibling}/secret.txt", "${root}/link")?
         std.sys.Fs.symlink("${sibling}/planted.txt", "${root}/dangling")?
         std.sys.Fs.symlink(sibling, "${root}/dirlink")?
-        provide { NodeApiLive(root, sanitized_child_env()) } {
+        provide { NodeApiLive(root, agent.sanitized_child_env()) } {
             let escapes = [
                 "${root}/link",
                 "link",
@@ -162,7 +162,7 @@ test "file endpoints and tools refuse symlink, prefix and '..' escapes from the 
 
 test "tool_exec bash does not see the daemon's secrets" {
     provide { std.sys.Host } {
-        provide { NodeApiLive("", sanitized_child_env()) } {
+        provide { NodeApiLive("", agent.sanitized_child_env()) } {
             let out = run_tool("bash", "{\"command\":\"env\"}").output
             assert out.contains("PATH=") && out.contains("HOME=") && foreign_env_names(out).is_empty()
         }

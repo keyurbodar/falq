@@ -172,7 +172,12 @@ priv fn names_private_host(u: std.url.Url) -> bool {
     if host.starts_with("[") && host.ends_with("]") {
         host = host[1..host.len() - 1u64].clone()
     }
-    host.is_empty() || host == "localhost" || host.ends_with(".localhost") || http.is_private(host)
+    host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || http.is_private(host)
 }
 
 /// Parses `url` and refuses what `fetch_cfg` does not allow. Metadata documents choose most of these
@@ -185,6 +190,9 @@ priv fn oauth_url(url: str, fetch_cfg: http.ClientFetchConfig) -> std.url.Url fa
     }
     if u.scheme != "https" && !(fetch_cfg.allow_http && u.scheme == "http") {
         fail McpError { message: "oauth endpoints must use https" }
+    }
+    if !u.userinfo.is_empty() {
+        fail McpError { message: "oauth endpoint must not contain userinfo" }
     }
     if !fetch_cfg.allow_private_ips && names_private_host(u) {
         fail McpError { message: "oauth endpoint is at a private address: ${u.host}" }
@@ -229,6 +237,12 @@ pub fn discover_mcp_oauth(resource_url: str, fetch_cfg: http.ClientFetchConfig =
         fail McpError { message: "authorization server metadata answered HTTP ${meta_status}" }
     }
     let meta = parse_auth_server_meta(meta_body)?
+    if !meta.authorization_endpoint.is_empty() {
+        let _ = oauth_url(meta.authorization_endpoint, fetch_cfg)?
+    }
+    if !meta.token_endpoint.is_empty() {
+        let _ = oauth_url(meta.token_endpoint, fetch_cfg)?
+    }
     if meta.issuer.is_empty() {
         meta.issuer = issuer
     }

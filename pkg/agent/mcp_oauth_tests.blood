@@ -296,7 +296,7 @@ test "a stdio tool call delivers progress and answers elicitation/create, accept
 }
 
 test "no OAuth hop may lead to a private address, however it is spelled" {
-    let hosts = ["127.0.0.1", "0x7f.1", "2130706433", "[::1]", "[::ffff:10.0.0.1]", "169.254.169.254", "192.168.1.1", "localhost", "LOCALHOST.", "db.localhost"]
+    let hosts = ["127.0.0.1", "0x7f.1", "2130706433", "[::1]", "[::ffff:10.0.0.1]", "169.254.169.254", "192.168.1.1", "localhost", "LOCALHOST.", "db.localhost", "metadata.google.internal", "printer.local"]
     for host in hosts {
         let cfg = http.ClientStubConfig {}
             .with_route(http.StubRoute.text(.Get, .Url { url: "https://mcp.test/.well-known/oauth-protected-resource" }, 200u16, "{\"resource\":\"https://mcp.test/mcp\",\"authorization_servers\":[\"https://${host}/\"]}"))
@@ -311,6 +311,21 @@ test "no OAuth hop may lead to a private address, however it is spelled" {
             let via: Result<McpOAuthServerMeta, McpError> = try discover_mcp_oauth("https://mcp.test/mcp")
             assert via is .Err(v) && v.message.contains("private address")
             assert http.ClientStubCtrl.request_count() == 1u64
+        }
+    }
+    // Untrusted authorization_endpoint / token_endpoint in RFC 8414 metadata must also be validated.
+    for bad_meta in [
+        "{\"issuer\":\"https://mcp.test\",\"authorization_endpoint\":\"javascript:alert(1)\",\"token_endpoint\":\"https://mcp.test/token\"}",
+        "{\"issuer\":\"https://mcp.test\",\"authorization_endpoint\":\"https://169.254.169.254/auth\",\"token_endpoint\":\"https://mcp.test/token\"}",
+        "{\"issuer\":\"https://mcp.test\",\"authorization_endpoint\":\"https://mcp.test/auth\",\"token_endpoint\":\"https://user:pass@mcp.test/token\"}",
+    ] {
+        let cfg = http.ClientStubConfig {}
+            .with_route(http.StubRoute.text(.Get, .Url { url: "https://mcp.test/.well-known/oauth-protected-resource" }, 404u16, ""))
+            .with_route(http.StubRoute.text(.Get, .Url { url: "https://mcp.test/.well-known/oauth-authorization-server" }, 200u16, bad_meta))
+            .with_default_reply(not_found())
+        provide { http.Client.Stub(cfg) } {
+            let res: Result<McpOAuthServerMeta, McpError> = try discover_mcp_oauth("https://mcp.test/mcp")
+            assert res is .Err(_)
         }
     }
 }

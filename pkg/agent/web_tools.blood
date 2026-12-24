@@ -157,7 +157,8 @@ priv fn html_attr(html: str, tag: HtmlTag, want: str) -> str {
             }
         }
         if name_to > name_from && std.text.eq_ignore_ascii_case(html[name_from..name_to], want) {
-            return decode_html_entities(html[from..to].clone())
+            let raw = html[from..to]
+            return if raw.contains("&") { decode_html_entities(raw.clone()) } else { raw.clone() }
         }
     }
     ""
@@ -1067,8 +1068,7 @@ pub fn WebSearchCooldowns.search(c: WebSearchCooldowns, req: WebSearchRequest) -
     if resp.status != 200u16 {
         fail web_error(WEB_SEARCH_TOOL, "${endpoint.host} answered HTTP ${resp.status}")
     }
-    let body = std.bytes.Bytes.from_vec(resp.body.clone())
-    let text = std.bytes.Bytes.into_str_lossy(move body)
+    let text = std.text.from_utf8_lossy(resp.body.view_of())
     if provider == .DuckDuckGo {
         return parse_duckduckgo_hits(text, limit)
     }

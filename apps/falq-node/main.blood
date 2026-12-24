@@ -214,7 +214,7 @@ pub fn main() -> u8 {
                 })
             }
             let _ = std.sys.Stdio.write_out("falq-node listening on 127.0.0.1:${port}\n")?
-            provide { NodeApiLive(root, sanitized_child_env()), NodeApi.App } {
+            provide { NodeApiLive(root, agent.sanitized_child_env()), NodeApi.App } {
                 provide { NodeAuthMiddlewareApp(jwt_secret, opts.insecure_no_auth) } {
                     http.serve(port)?
                 }

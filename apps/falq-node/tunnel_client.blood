@@ -172,7 +172,7 @@ priv fn NodeSession.close_stream(mut s: NodeSession, stream_id: u64) needs { pty
 /// `agent.open_pty` with the sanitized environment in place of the daemon's own. The handle works
 /// with the other `agent` PTY functions.
 priv fn spawn_shell_pty(cwd: str, size: pty.WinSize) -> u64 needs { std.sys.Env, pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
-    let shell = pty.Pty.spawn("/bin/sh", [], pty.SpawnOptions { cwd: cwd.clone(), size: size, env: sanitized_pty_env() })?
+    let shell = pty.Pty.spawn("/bin/sh", [], pty.SpawnOptions { cwd: cwd.clone(), size: size, env: agent.sanitized_pty_env() })?
     match std.hot.try_box_new_shared<pty.Pty>(move shell) {
         .Ok(h) => h
         .Err(back) => {
@@ -220,7 +220,7 @@ priv fn NodeSession.open_proc(mut s: NodeSession, stream_id: u64, open: realtime
     } catch {
         ConfinementError { message } => return rpc_error(message)
     }
-    let env = sanitized_child_env(parse_env_entries(open.env.view_of()))
+    let env = agent.sanitized_child_env(agent.parse_env_entries(open.env.view_of()))
     let spawned: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(
         std.sys.Command { program: open.program.clone(), args: open.args.clone(), cwd: cwd, env: .Some(env), stdout: .Capture, stderr: .Capture, timeout_ns: 0u64 },
         std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true },
@@ -601,7 +601,7 @@ pub fn run_connect(cfg: ConnectConfig, stop: std.sync.Shared<std.sync.Atomic<boo
     let results = std.sync.Channel.unbounded<RpcResult>()
     defer std.sync.Channel.release<RpcResult>(move results)
     // Read once, here: a forked worker cannot reach the live environment.
-    let child_env = sanitized_child_env()
+    let child_env = agent.sanitized_child_env()
     scope {
         let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
         for _ in 0u64..RPC_WORKERS {

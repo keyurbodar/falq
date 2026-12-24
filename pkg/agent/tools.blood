@@ -211,25 +211,21 @@ pub fn clamp_tool_timeout(requested_ms: u64, default_ms: u64 = 120000u64, max_ms
     std.num.min(if requested_ms == 0u64 { default_ms } else { requested_ms }, max_ms)
 }
 
-/// The variables a child keeps. Must equal the allowlist behind `sanitized_child_env`, which is private to its own
-/// namespace; `child_env_guard_tests.blood` compares the two.
+/// Static shell wrapper that replaces `/bin/sh` with a clean environment holding only the
+/// allowlisted variables from [[safe_child_env_keys]], with zero per-call string building.
+priv const SANITIZED_SHELL_SCRIPT: str = "exec /usr/bin/env -i $${HOME+\"HOME=$$HOME\"} $${PATH+\"PATH=$$PATH\"} $${USER+\"USER=$$USER\"} $${LOGNAME+\"LOGNAME=$$LOGNAME\"} $${SHELL+\"SHELL=$$SHELL\"} $${TERM+\"TERM=$$TERM\"} $${LANG+\"LANG=$$LANG\"} $${LC_ALL+\"LC_ALL=$$LC_ALL\"} $${LC_CTYPE+\"LC_CTYPE=$$LC_CTYPE\"} $${TMPDIR+\"TMPDIR=$$TMPDIR\"} $${XDG_RUNTIME_DIR+\"XDG_RUNTIME_DIR=$$XDG_RUNTIME_DIR\"} $${XDG_CONFIG_HOME+\"XDG_CONFIG_HOME=$$XDG_CONFIG_HOME\"} $${XDG_DATA_HOME+\"XDG_DATA_HOME=$$XDG_DATA_HOME\"} $${XDG_CACHE_HOME+\"XDG_CACHE_HOME=$$XDG_CACHE_HOME\"} $${NO_COLOR+\"NO_COLOR=$$NO_COLOR\"} $${COLORTERM+\"COLORTERM=$$COLORTERM\"} $${EDITOR+\"EDITOR=$$EDITOR\"} $${VISUAL+\"VISUAL=$$VISUAL\"} /bin/sh \"$$@\""
+
 priv fn shell_env_keys() -> Vec<str> {
-    [
-        "HOME", "PATH", "USER", "LOGNAME", "SHELL", "TERM", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "XDG_RUNTIME_DIR",
-        "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "NO_COLOR", "COLORTERM", "EDITOR", "VISUAL",
-    ]
+    safe_child_env_keys()
 }
 
 /// Arguments for `/bin/sh` that replace it with a fresh `/bin/sh` run on `args`, whose environment holds only the
-/// allowlisted variables of `sanitized_child_env`. The outer shell copies them itself, so callers need no
-/// `std.sys.Env`; without `/usr/bin/env` the command fails instead of running with the full environment.
+/// allowlisted variables of `sanitized_child_env`.
 priv fn sanitized_shell_args(args: [str]) -> Vec<str> {
-    let script = "exec /usr/bin/env -i"
-    for key in shell_env_keys() {
-        script.push(" $${${key}+\"${key}=$$${key}\"}")
-    }
-    script.push(" /bin/sh \"$$@\"")
-    let out: Vec<str> = ["-c", script, "sh"]
+    let out: Vec<str> = Vec.with_capacity(3u64 + args.len())
+    out.push("-c")
+    out.push(SANITIZED_SHELL_SCRIPT.clone())
+    out.push("sh")
     for a in args {
         out.push(a.clone())
     }

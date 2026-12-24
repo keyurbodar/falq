@@ -24,7 +24,7 @@ MODELS="deepseek-v4.1-flash"
 REASONING="high"
 HARNESSES="falq,claude-code,pi,opencode,omp"
 TRIALS=1
-CONCURRENCY=8
+CONCURRENCY=5
 CHUNK_SIZE=8
 AGENT_TIMEOUT_MULT="1.0"
 AGENT_SETUP_TIMEOUT_MULT="2.5"
@@ -352,10 +352,14 @@ cfg = {
     "agent_timeout_multiplier": float(timeout_mult_s),
     "agent_setup_timeout_multiplier": float(setup_timeout_mult_s),
     "retry": {
-        "max_retries": 2,
+        "max_retries": 5,
+        "wait_multiplier": 2.0,
+        "min_wait_sec": 15.0,
+        "max_wait_sec": 120.0,
         "include_exceptions": [
             "AgentSetupTimeoutError",
             "EnvironmentStartTimeoutError",
+            "ApiRateLimitError",
         ],
     },
     "environment": {

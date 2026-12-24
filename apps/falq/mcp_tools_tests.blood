@@ -73,7 +73,7 @@ test "the model finds an external MCP tool with mcp_tool_search and runs it with
         let job = agent.TurnJob { turn_id: "turn:t:mcp", thread_id: "t", op_id: "mcp", prompt: "weather in Oslo?" }
         let req = agent.TurnRequest { thread_id: "t", model: "", system_prompt: "", prompt: "weather in Oslo?" }
         let env_snap = std.sys.Env.snapshot()
-        provide { agent.VaultSecrets(shared, key), http.Client.Stub(http.ClientStubConfig {}), http.Call.FromClient, http.SseHub.Memory(http.SseHubConfig {}), agent.LiveFanout.None, DiscoveringLlm, LocalTools, agent.SilentEventSink, agent.Embedder.None } {
+        provide { std.tasks.PoolTasks, agent.VaultSecrets(shared, key), http.Client.Stub(http.ClientStubConfig {}), http.Call.FromClient, http.SseHub.Memory(http.SseHubConfig {}), agent.LiveFanout.None, DiscoveringLlm, LocalTools, agent.SilentEventSink, agent.Embedder.None } {
             provide { agent.McpToolsLive(state, env_snap) } {
                 provide { FalqServerTools(cell, job, false) } {
                     let out = agent.run_turn(req, [])?

@@ -175,7 +175,7 @@ priv struct BashPlanCheckArgs {
 
 priv fn is_blocked_in_plan_mode(tc: ToolCall) -> bool {
     // An MCP tool can do anything on the far side, so plan mode cannot allow it.
-    if tc.name == "write_file" || tc.name == "edit_file" || tc.name == "bash_write" || tc.name == "mcp_tool_call" || tc.name.starts_with("mcp__") || tc.name.starts_with("plugin__") {
+    if tc.name == "write_file" || tc.name == "edit_file" || tc.name == "bash_write" || tc.name == "mcp_tool_call" || tc.name == "codemode" || tc.name == "codemode_dag" || tc.name.starts_with("mcp__") || tc.name.starts_with("plugin__") {
         return true
     }
     if tc.name == "bash" {

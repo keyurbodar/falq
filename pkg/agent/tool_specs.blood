@@ -120,5 +120,15 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
             description: "List the documents of a project (defaults to the current one).",
             params_json: "{\"type\":\"object\",\"properties\":{\"project_id\":{\"type\":\"string\"}}}",
         },
+        ToolSpec {
+            name: "codemode",
+            description: "Execute a sandboxed JavaScript snippet (async/await, Promise.all) to call registered tools via tools.<name>(args), inspect ALL_TOOLS, emit text()/console.log, use store()/load(), and exit() early in one step.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"},\"store_json\":{\"type\":\"string\"}},\"required\":[\"code\"]}",
+        },
+        ToolSpec {
+            name: "codemode_dag",
+            description: "Execute a zero-startup native Blood parallel DAG of tool steps ({id, tool, args_json, depends_on, filter_contains}) with {{step.<id>}} substitution and wave-level concurrency.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"steps\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"tool\":{\"type\":\"string\"},\"args_json\":{\"type\":\"string\"},\"depends_on\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"filter_contains\":{\"type\":\"string\"}},\"required\":[\"id\",\"tool\"]}}},\"required\":[\"steps\"]}",
+        },
     ]
 }

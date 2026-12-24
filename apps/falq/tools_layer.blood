@@ -95,12 +95,24 @@ priv struct BashStreamToolArgs {
     pub timeout_ms: u64 = 15000u64
 }
 
+@derive(std.Json)
+priv struct CodemodeJsToolArgs {
+    pub code: str
+    pub timeout_ms: u64 = 30000u64
+    pub store_json: str = "{}"
+}
+
+@derive(std.Json)
+priv struct CodemodeDagToolArgs {
+    pub steps: Vec<agent.CodemodeDagStep> = []
+}
+
 /// Tools that need the server, on top of whichever `ToolRunner` runs the native ones. `job` is the calling turn.
 pub layer FalqServerTools(
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
     job: agent.TurnJob,
     is_remote: bool,
-): agent.ToolRunner needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout, agent.ToolRunner, agent.McpTools, agent.Embedder } {
+): agent.ToolRunner needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, http.SseHub, agent.LiveFanout, agent.ToolRunner, agent.McpTools, agent.Embedder } {
     fn execute(call: agent.ToolCall) -> str fails { agent.ToolError } {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
@@ -371,6 +383,56 @@ pub layer FalqServerTools(
                 fail agent.ToolError { tool: "ask_secret", message: "secret '${args.key}' was declined or cancelled" }
             }
             return "{\"ok\":true,\"saved_to_vault\":\"${args.key}\"}"
+        }
+        if call.name == "codemode" {
+            let args = try {
+                std.json.decode<CodemodeJsToolArgs>(call.args_json)?
+            } catch {
+                std.json.Bad { .. } => fail agent.ToolError { tool: "codemode", message: "invalid json args" }
+            }
+            let catalog: Vec<agent.CodemodeToolMeta> = []
+            for t in agent.builtin_tool_specs() {
+                if t.name != "codemode" && t.name != "codemode_dag" {
+                    catalog.push(agent.CodemodeToolMeta { name: t.name.clone(), description: t.description.clone() })
+                }
+            }
+            for t in agent.McpTools.direct_tools() {
+                catalog.push(agent.CodemodeToolMeta { name: t.name.clone(), description: t.description.clone() })
+            }
+            let sink_thread = if !job.options.parent_thread_id.is_empty() {
+                job.options.parent_thread_id.clone()
+            } else {
+                job.thread_id.clone()
+            }
+            let res = provide { agent.HubEventSink(sink_thread, fx.hub) } {
+                provide { agent.RuntimeTurnControl(fx.turns, fx.db, fx.hub, job.thread_id.clone(), job.turn_id.clone()) } {
+                    agent.run_codemode_js(agent.CodemodeJsRequest {
+                        code: args.code,
+                        timeout_ms: args.timeout_ms,
+                        store_json: args.store_json,
+                        catalog: catalog,
+                    })?
+                }
+            }
+            return std.json.encode(res)
+        }
+        if call.name == "codemode_dag" {
+            let args = try {
+                std.json.decode<CodemodeDagToolArgs>(call.args_json)?
+            } catch {
+                std.json.Bad { .. } => fail agent.ToolError { tool: "codemode_dag", message: "invalid json args" }
+            }
+            let sink_thread = if !job.options.parent_thread_id.is_empty() {
+                job.options.parent_thread_id.clone()
+            } else {
+                job.thread_id.clone()
+            }
+            let res = provide { agent.HubEventSink(sink_thread, fx.hub) } {
+                provide { agent.RuntimeTurnControl(fx.turns, fx.db, fx.hub, job.thread_id.clone(), job.turn_id.clone()) } {
+                    agent.run_codemode_dag(args.steps.view_of())?
+                }
+            }
+            return std.json.encode(res)
         }
         agent.ToolRunner.execute(call)?
     }

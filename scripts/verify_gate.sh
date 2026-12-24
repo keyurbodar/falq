@@ -4,7 +4,8 @@ set -euo pipefail
 # falq continuous verification gate (see docs/goal.md §1).
 # Usage:
 #   scripts/verify_gate.sh          # fast wave gate (check, lint, uncached tests)
-#   scripts/verify_gate.sh --full   # full release gate (+ size-opt LTO build, size budget, benches, CLI smoke)
+#   scripts/verify_gate.sh --full   # full release gate (+ TSan, size-opt LTO build, size budget, benches, CLI smoke, live e2e)
+#   scripts/verify_gate.sh --tsan   # also run the tests under ThreadSanitizer (implied by --full)
 #   scripts/verify_gate.sh --dead   # also print dead-code audit via `blood lint --dead`
 
 export PATH="$HOME/.blood/bin:$PATH"
@@ -14,11 +15,13 @@ fi
 
 MODE="fast"
 SHOW_DEAD=0
+TSAN=0
 for arg in "$@"; do
   case "$arg" in
     --full) MODE="full" ;;
     --fast) MODE="fast" ;;
     --dead) SHOW_DEAD=1 ;;
+    --tsan) TSAN=1 ;;
     *) echo "Unknown flag: $arg" >&2; exit 2 ;;
   esac
 done
@@ -39,6 +42,24 @@ fi
 
 echo "==> [Stage 3] uncached tests & pkg/verify formal proofs"
 BLOOD_NO_VERDICT_CACHE=1 blood test
+
+if [[ "$TSAN" -eq 1 || "$MODE" == "full" ]]; then
+  test_help="$(blood test --help 2>&1 || true)"
+  if [[ "$test_help" == *--tsan* ]]; then
+    echo "==> [Stage 3b] tests under ThreadSanitizer"
+    # Blood's refcount release is `fetch_sub(Release); fence(Acquire); free`. That is sound, but TSan does
+    # not model standalone fences and reports the free as a race. Only those std functions are exempt.
+    tsan_supp="$(mktemp)"
+    trap 'rm -f "$tsan_supp"' EXIT
+    printf 'race:%s\n' std.sync.chan_unref std.sys.wake_cell_dec >"$tsan_supp"
+    BLOOD_NO_VERDICT_CACHE=1 TSAN_OPTIONS="suppressions=$tsan_supp" blood test --tsan
+  elif [[ "$TSAN" -eq 1 ]]; then
+    echo "FAIL: --tsan requested, but this blood has no 'blood test --tsan'" >&2
+    exit 1
+  else
+    echo "==> [Stage 3b] skipped: this blood has no 'blood test --tsan'"
+  fi
+fi
 
 if [[ "$MODE" == "full" ]]; then
   echo "==> [Stage 4] size/perf-optimal LTO release builds (falq: --opt s, falq-node: --opt z)"
@@ -70,6 +91,9 @@ if [[ "$MODE" == "full" ]]; then
   ./bin/falq harnesses >/dev/null
   ./bin/falq skills >/dev/null
   ./bin/falq doctor >/dev/null
+
+  echo "==> [Stage 8] live end-to-end on the release binaries"
+  ./scripts/e2e_live.sh
 fi
 
 echo "==> VERIFY GATE PASSED ($MODE)"

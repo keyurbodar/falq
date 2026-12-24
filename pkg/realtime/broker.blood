@@ -32,17 +32,29 @@ pub struct RecoveryResult {
 pub struct ChannelStream {
     pub top_offset: u64
     pub history: Vec<Publication>
+    /// `Broker.ticks` at the last publish, so the smallest is the longest idle channel.
+    pub touched: u64
 }
+
+/// Channels a broker holds unless told otherwise.
+pub const DEFAULT_MAX_CHANNELS: u64 = 1024u64
 
 pub struct Broker {
     pub epoch: str
     /// Publications always kept per channel; up to twice as many are held between trims.
     pub history_size: u64
+    /// A new channel beyond this many evicts the longest idle one.
+    pub max_channels: u64
     pub channels: std.SecureMap<str, ChannelStream>
+    /// Counts publishes.
+    pub ticks: u64
+    /// Highest offset of any evicted channel. A channel missing from `channels` resumes after it, so an
+    /// evicted channel that comes back never reuses an offset its subscribers have already seen.
+    pub evicted_top: u64
     pub idempotency: cache.Cache<str, u64>
 }
 
-pub fn Broker.new(epoch: str, history_size: u64) -> Broker needs { std.sys.Random } fails { std.sys.IoError, cache.Error } {
+pub fn Broker.new(epoch: str, history_size: u64, max_channels: u64 = DEFAULT_MAX_CHANNELS) -> Broker needs { std.sys.Random } fails { std.sys.IoError, cache.Error } {
     let hcap = if history_size == 0u64 { 256u64 } else { history_size }
     let idem = cache.Cache.new<str, u64>(cache.Config {
         max_entries: 4096u64,
@@ -52,7 +64,10 @@ pub fn Broker.new(epoch: str, history_size: u64) -> Broker needs { std.sys.Rando
     Broker {
         epoch: epoch.clone(),
         history_size: hcap,
+        max_channels: if max_channels == 0u64 { DEFAULT_MAX_CHANNELS } else { max_channels },
         channels: std.SecureMap.new()?,
+        ticks: 0u64,
+        evicted_top: 0u64,
         idempotency: move idem,
     }
 }
@@ -69,13 +84,30 @@ pub struct PublishInput {
     pub idempotency_key: str = ""
 }
 
-pub fn Broker.publish(
-    mut b: Broker,
-    inp: PublishInput,
-) -> PublishResult needs { std.sys.Clock } {
-    let now_ns_i64 = std.sys.Clock.wall().ns
-    let now_ns = if now_ns_i64 > 0i64 { now_ns_i64.to_u64() } else { 0u64 }
-    let now_ms = now_ns_i64 / 1000000i64
+/// Makes room for one more channel by dropping the longest idle ones.
+priv fn Broker.evict_idle(mut b: Broker) {
+    while b.channels.len() >= b.max_channels {
+        let streams = b.channels.values_view()
+        let oldest: u64 = 0u64
+        for i in 1u64..streams.len() {
+            if streams[i].touched < streams[oldest].touched {
+                oldest = i
+            }
+        }
+        let name = b.channels.keys_view()[oldest].clone()
+        let .Some(gone) = b.channels.remove(name) else { return }
+        b.evicted_top = std.num.max(b.evicted_top, gone.top_offset)
+    }
+}
+
+pub fn Broker.publish(mut b: Broker, move inp: PublishInput) -> PublishResult needs { std.sys.Clock } {
+    b.publish_at(move inp, std.sys.Clock.wall().ns)
+}
+
+/// [[Broker.publish]] at a given wall-clock time, for callers that hold no clock.
+pub fn Broker.publish_at(mut b: Broker, move inp: PublishInput, wall_ns: i64) -> PublishResult {
+    let now_ns = if wall_ns > 0i64 { wall_ns.to_u64() } else { 0u64 }
+    let now_ms = wall_ns / 1000000i64
 
     if !inp.idempotency_key.is_empty() {
         let ik = idem_cache_key(inp.channel, inp.idempotency_key)
@@ -88,8 +120,14 @@ pub fn Broker.publish(
     }
 
     let keep = b.history_size
+    let PublishInput { channel, event, data_json, idempotency_key } = move inp
+    if !b.channels.contains_str(channel) {
+        b.evict_idle()
+    }
+    b.ticks += 1u64
+    let tick = b.ticks
     let next_off: u64 = 0u64
-    let slot = b.channels.ensure_str(inp.channel[..], ChannelStream { top_offset: 0u64, history: [] })
+    let slot = b.channels.ensure_str(channel[..], ChannelStream { top_offset: b.evicted_top, history: [], touched: tick })
     b.channels.with_value_mut(slot, |mut st: ChannelStream| {
         // Trimming at twice the size keeps the drop amortised O(1) per publish.
         if st.history.len() >= keep * 2u64 {
@@ -99,16 +137,17 @@ pub fn Broker.publish(
         }
         next_off = st.top_offset + 1u64
         st.top_offset = next_off
+        st.touched = tick
         st.history.push(Publication {
             offset: next_off,
-            event: inp.event.clone(),
-            data_json: inp.data_json.clone(),
+            event: std.mem.take(mut event),
+            data_json: std.mem.take(mut data_json),
             time_ms: now_ms,
         })
     })
 
-    if !inp.idempotency_key.is_empty() {
-        let ik = idem_cache_key(inp.channel, inp.idempotency_key)
+    if !idempotency_key.is_empty() {
+        let ik = idem_cache_key(channel, idempotency_key)
         let _ = b.idempotency.put_at(ik, next_off, now_ns)
     }
 
@@ -127,27 +166,50 @@ pub fn Broker.recover(b: Broker, channel: str, since_offset: u64, client_epoch: 
             pubs: [],
         }
     }
-    if b.channels.get_view(channel) is .Some(st) {
-        let top = st.top_offset
-        let oldest = if st.history.len() > 0u64 { st.history[0].offset } else { top + 1u64 }
-        let missed: Vec<Publication> = []
+    let top = b.evicted_top
+    let oldest = top + 1u64
+    let missed: Vec<Publication> = []
+    if b.channels.get_view_str(channel) is .Some(st) {
+        top = st.top_offset
+        oldest = if st.history.is_empty() { top + 1u64 } else { st.history[0].offset }
         for p in st.history.view_of() {
             if p.offset > since_offset {
                 missed.push(p.clone())
             }
         }
-        let gap_ok = since_offset == 0u64 || since_offset >= top || (since_offset + 1u64) >= oldest
-        return RecoveryResult {
-            recovered: gap_ok,
-            epoch_mismatch: false,
-            pos: StreamPosition { offset: top, epoch: b.epoch.clone() },
-            pubs: missed,
-        }
     }
     RecoveryResult {
-        recovered: true,
+        recovered: since_offset == 0u64 || since_offset >= top || since_offset + 1u64 >= oldest,
         epoch_mismatch: false,
-        pos: StreamPosition { offset: 0u64, epoch: b.epoch.clone() },
-        pubs: [],
+        pos: StreamPosition { offset: top, epoch: b.epoch.clone() },
+        pubs: missed,
+    }
+}
+
+test "Broker holds at most max_channels, evicts the longest idle one, and never reuses an evicted offset" {
+    provide { std.sys.Random.Fixed } {
+        let b = Broker.new("e", 4u64, 2u64)?
+        for _ in 0u64..3u64 {
+            let _ = b.publish_at(PublishInput { channel: "a", event: "x", data_json: "{}" }, 0i64)
+        }
+        let _ = b.publish_at(PublishInput { channel: "b", event: "x", data_json: "{}" }, 0i64)
+        let _ = b.publish_at(PublishInput { channel: "a", event: "x", data_json: "{}" }, 0i64)
+        // "b" is now the longest idle channel, although "a" was opened first.
+        assert b.publish_at(PublishInput { channel: "c", event: "x", data_json: "{}" }, 0i64).pos.offset == 2u64
+        assert b.channels.len() == 2u64 && b.channels.contains_str("a") && !b.channels.contains_str("b")
+
+        // "a" goes at offset 4. A reader that saw all of it resumes cleanly, one that did not is told so.
+        assert b.publish_at(PublishInput { channel: "d", event: "x", data_json: "{}" }, 0i64).pos.offset == 5u64
+        assert !b.channels.contains_str("a")
+        assert b.recover("a", 4u64, "e").recovered && !b.recover("a", 3u64, "e").recovered
+        assert b.publish_at(PublishInput { channel: "a", event: "back", data_json: "{}" }, 0i64).pos.offset == 5u64
+        let live = b.recover("a", 4u64, "e")
+        assert live.recovered && live.pubs.len() == 1u64 && live.pubs[0].event == "back"
+        assert !b.recover("a", 2u64, "e").recovered
+
+        for i in 0u64..5000u64 {
+            let _ = b.publish_at(PublishInput { channel: "thread:${i}", event: "x", data_json: "{}" }, 0i64)
+        }
+        assert b.channels.len() == 2u64
     }
 }

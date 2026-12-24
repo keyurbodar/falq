@@ -1,6 +1,10 @@
 /// Live event hub: every publish lands in `pkg/realtime.Broker` (monotonic `(epoch, offset)` history)
 /// and is pushed to `http.SseHub` and `LiveFanout` subscribers under the same lock, so a subscriber
 /// that recovers history and then goes live sees each offset once and in order.
+///
+/// Token deltas are paced per topic: the first goes out at once, those that follow within
+/// `COALESCE.window_ns` are merged by `realtime.DeltaCoalescer`, and any other event on the topic sends
+/// what was merged before itself. [[flush_live]] sends a buffer whose window ends with nothing behind it.
 namespace agent
 
 @derive(std.Json)
@@ -15,12 +19,13 @@ priv struct ToolStartWire {
     pub args_json: str
 }
 
+/// `chunk` stays last: [[tool_output_key]] cuts the encoding there.
 @derive(std.Json)
 priv struct ToolOutputDeltaWire {
     pub call_id: str
     pub name: str
-    pub chunk: str
     pub is_stderr: bool
+    pub chunk: str
 }
 
 @derive(std.Json)
@@ -43,6 +48,11 @@ priv struct TurnDoneWire {
 pub const APP_EVENTS_TOPIC: str = "app:events"
 
 priv const HUB_HISTORY: u64 = 2048u64
+priv const COALESCE: realtime.CoalesceConfig = realtime.CoalesceConfig {}
+/// Topics whose last delta time is remembered; forgetting one only lets its next delta out early.
+priv const HUB_MAX_PACED: u64 = 1024u64
+/// Coalescer key of plain text deltas. A key is the payload's JSON up to its text, see [[delta_json]].
+priv const TEXT_KEY: str = "{\"text\":"
 
 pub fn thread_topic(thread_id: str) -> str {
     "thread:${thread_id}"
@@ -94,6 +104,15 @@ pub struct EventHubState {
     priv turns: std.SecureMap<str, RunningTurn>
     priv next_ticket: u64
     priv stopping: bool
+    priv deltas: realtime.DeltaCoalescer
+    /// Monotonic time each topic last sent a delta, dropped by the next other event on it.
+    priv delta_sent: std.SecureMap<str, u64>
+    /// Wall-clock time of the latest publish, which stamps deltas flushed without a clock at hand.
+    priv wall_ns: i64
+    /// Frames already in `broker` that [[EventHubState.dispatch]] has yet to send.
+    priv outbox: Vec<LiveFrame>
+    /// How many frames of `outbox` the SSE hub already has.
+    priv sse_sent: u64
 }
 
 pub fn EventHubState.new(epoch: str = "falq-epoch-1") -> EventHubState needs { std.sys.Random } fails { std.sys.IoError } {
@@ -103,7 +122,17 @@ pub fn EventHubState.new(epoch: str = "falq-epoch-1") -> EventHubState needs { s
         std.sys.IoError { kind, path } => fail std.sys.IoError { kind: kind, path: path }
         _ => fail std.sys.IoError { kind: .Other { code: 0i32 }, path: "realtime.broker" }
     }
-    EventHubState { broker: move broker, turns: std.SecureMap.new()?, next_ticket: 0u64, stopping: false }
+    EventHubState {
+        broker: move broker,
+        turns: std.SecureMap.new()?,
+        next_ticket: 0u64,
+        stopping: false,
+        deltas: realtime.DeltaCoalescer.new(COALESCE),
+        delta_sent: std.SecureMap.new()?,
+        wall_ns: 0i64,
+        outbox: [],
+        sse_sent: 0u64,
+    }
 }
 
 /// Claims `thread_id` for one turn, answering the ticket that ends it; `.None` when the thread already
@@ -136,10 +165,7 @@ pub fn EventHubState.request_cancel(mut st: EventHubState, thread_id: str) -> bo
 /// Refuses new turns and stops every running one, for shutdown.
 pub fn EventHubState.stop(mut st: EventHubState) {
     st.stopping = true
-}
-
-pub fn EventHubState.is_stopping(st: EventHubState) -> bool {
-    st.stopping
+    st.flush_all_deltas()
 }
 
 pub fn EventHubState.is_cancelled(st: EventHubState, thread_id: str) -> bool {
@@ -147,6 +173,135 @@ pub fn EventHubState.is_cancelled(st: EventHubState, thread_id: str) -> bool {
         return true
     }
     if st.turns.get_cloned_str(thread_id) is .Some(t) { t.cancelled } else { false }
+}
+
+/// The JSON of a tool output delta up to its chunk, so only chunks of one call and stream merge.
+priv fn tool_output_key(call_id: str, name: str, is_stderr: bool) -> str {
+    let wire = std.json.encode(ToolOutputDeltaWire { call_id: call_id.clone(), name: name.clone(), is_stderr: is_stderr, chunk: "" })
+    wire[0u64..wire.len() - "\"\"}".len()].clone()
+}
+
+priv fn delta_json(key: str, text: str) -> str {
+    let out = key.clone()
+    out.push(std.json.encode(text))
+    out.push("}")
+    out
+}
+
+/// An encoded delta taken apart for the coalescer. `.None` when `data_json` is not exactly what
+/// [[delta_json]] would write, since merging would then lose part of it.
+priv fn split_delta(topic: str, event: str, data_json: str) -> Option<realtime.CoalesceInput> {
+    let (key, text) = try {
+        if event == "tool_output_delta" {
+            let w = std.json.decode<ToolOutputDeltaWire>(data_json)?
+            (tool_output_key(w.call_id, w.name, w.is_stderr), w.chunk)
+        } else {
+            (TEXT_KEY.clone(), std.json.decode<TextDeltaWire>(data_json)?.text)
+        }
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    if delta_json(key, text) != data_json {
+        return .None
+    }
+    .Some(realtime.CoalesceInput { channel: topic.clone(), event: event.clone(), key: key, data: text })
+}
+
+/// Stores one event in the broker's history and queues it for [[EventHubState.dispatch]].
+priv fn EventHubState.record(mut st: EventHubState, topic: str, event: str, move data: str) {
+    let sent = data.clone()
+    let res = st.broker.publish_at(realtime.PublishInput { channel: topic.clone(), event: event.clone(), data_json: move data }, st.wall_ns)
+    st.outbox.push(LiveFrame { topic: topic.clone(), epoch: res.pos.epoch, offset: res.pos.offset, event: event.clone(), data: sent })
+}
+
+priv fn EventHubState.record_deltas(mut st: EventHubState, outs: Vec<realtime.CoalesceOut>) {
+    for o in outs.view_of() {
+        st.record(o.channel, o.event, delta_json(o.key, o.data))
+    }
+}
+
+priv fn EventHubState.note_delta_sent(mut st: EventHubState, topic: str, now_ns: u64) {
+    if st.delta_sent.len() >= HUB_MAX_PACED && !st.delta_sent.contains_str(topic) {
+        st.delta_sent.clear()
+    }
+    st.delta_sent.insert(topic.clone(), now_ns)
+}
+
+/// Takes one delta; false when it only joined a buffer that already has a flush scheduled.
+priv fn EventHubState.offer_delta(mut st: EventHubState, d: realtime.CoalesceInput, now_ns: u64) -> bool {
+    let waiting = st.deltas.has_pending(d.channel)
+    let paced = if st.delta_sent.get_cloned_str(d.channel) is .Some(t) { now_ns.saturating_sub(t) < COALESCE.window_ns } else { false }
+    if !waiting && !paced {
+        st.record(d.channel, d.event, delta_json(d.key, d.data))
+        st.note_delta_sent(d.channel, now_ns)
+        return true
+    }
+    let outs = st.deltas.push(d.clone(), now_ns)
+    if outs.is_empty() {
+        return !waiting
+    }
+    st.record_deltas(outs)
+    st.note_delta_sent(d.channel, now_ns)
+    true
+}
+
+/// Takes any other event, after the deltas its topic still holds.
+priv fn EventHubState.offer_event(mut st: EventHubState, topic: str, event: str, move data: str, now_ns: u64) {
+    if st.deltas.has_pending(topic) {
+        let outs = st.deltas.push(realtime.CoalesceInput { channel: topic.clone(), event: "barrier", data: "" }, now_ns)
+        // The barrier itself comes back last.
+        outs.truncate(outs.len() - 1u64)
+        st.record_deltas(outs)
+    }
+    let _ = st.delta_sent.remove(topic)
+    st.record(topic, event, move data)
+}
+
+priv fn EventHubState.flush_due_at(mut st: EventHubState, now_ns: u64) {
+    let outs = st.deltas.flush_due(now_ns)
+    st.record_deltas(outs)
+    for o in outs.view_of() {
+        st.note_delta_sent(o.channel, now_ns)
+    }
+}
+
+/// Records every delta buffered for a whole window by `now_ms`, in milliseconds of `std.sys.Clock.now`.
+/// Live subscribers get them with the next publish or [[flush_live]].
+pub fn EventHubState.flush_due_deltas(mut st: EventHubState, now_ms: u64) {
+    st.flush_due_at(now_ms.saturating_mul(1_000_000u64))
+}
+
+/// Records every buffered delta now. Live subscribers get them with the next publish or [[flush_live]].
+pub fn EventHubState.flush_all_deltas(mut st: EventHubState) {
+    let outs = st.deltas.flush_all()
+    st.record_deltas(outs)
+}
+
+/// Monotonic time at which [[flush_live]] next has something to send.
+priv fn EventHubState.next_flush_ns(st: EventHubState) -> Option<u64> {
+    if !st.outbox.is_empty() {
+        return .Some(0u64)
+    }
+    // Buffers are kept in the order they were opened.
+    if st.deltas.pending.get_view(0u64) is .Some(p) { .Some(p.first_ns.saturating_add(COALESCE.window_ns)) } else { .None }
+}
+
+/// Sends the queued frames to the SSE hub only, keeping them for `LiveFanout`.
+priv fn EventHubState.dispatch_sse(mut st: EventHubState) needs { http.SseHub } {
+    for i in st.sse_sent..st.outbox.len() {
+        let _ = http.SseHub.publish(st.outbox[i].topic, sse_frame(st.outbox[i]))
+    }
+    st.sse_sent = st.outbox.len()
+}
+
+/// Sends the queued frames to every live subscriber.
+priv fn EventHubState.dispatch(mut st: EventHubState) needs { http.SseHub, LiveFanout } {
+    st.dispatch_sse()
+    for f in st.outbox.view_of() {
+        LiveFanout.publish(f)
+    }
+    st.outbox.clear()
+    st.sse_sent = 0u64
 }
 
 /// What a subscriber must be sent before it goes live, and the position it then resumes from.
@@ -158,9 +313,10 @@ pub struct Catchup {
     pub frames: Vec<LiveFrame>
 }
 
-/// History after `since`. A client from another epoch gets an `epoch_reset` frame and then everything
-/// still held; one whose position was trimmed gets a `history_gap` frame first.
-pub fn EventHubState.catch_up(st: EventHubState, topic: str, since: u64, client_epoch: str) -> Catchup {
+/// History after `since`, buffered deltas included. A client from another epoch gets an `epoch_reset`
+/// frame and then everything still held; one whose position was trimmed gets a `history_gap` frame first.
+pub fn EventHubState.catch_up(mut st: EventHubState, topic: str, since: u64, client_epoch: str) -> Catchup {
+    st.flush_all_deltas()
     let rec = st.broker.recover(topic, since, client_epoch)
     let reset = rec.epoch_mismatch || since > rec.pos.offset
     if reset {
@@ -188,30 +344,66 @@ priv fn sse_frame(f: LiveFrame) -> http.SseFrame {
     }
 }
 
-/// Records one event and pushes it to every live subscriber of `topic`.
+/// Records one event and pushes it to every live subscriber of `topic`. A token delta may wait up to
+/// `COALESCE.window_ns` to be merged with the next ones.
 pub fn publish_live(
     hub: std.sync.Shared<std.sync.Mutex<EventHubState>>,
     topic: str,
     event: str,
     data_json: str,
 ) needs { std.sys.Clock, http.SseHub, LiveFanout } {
+    if realtime.is_delta_event(event) && split_delta(topic, event, data_json) is .Some(d) {
+        publish_delta(hub, d)
+        return
+    }
+    publish_event(hub, topic, event, data_json.clone())
+}
+
+priv fn publish_event(
+    hub: std.sync.Shared<std.sync.Mutex<EventHubState>>,
+    topic: str,
+    event: str,
+    move data_json: str,
+) needs { std.sys.Clock, http.SseHub, LiveFanout } {
     std.sync.Shared.with_mutex<EventHubState, ()>(hub, |mut st: EventHubState| {
-        let res = st.broker.publish(realtime.PublishInput {
-            channel: topic.clone(),
-            event: event.clone(),
-            data_json: data_json.clone(),
-        })
-        let frame = LiveFrame {
-            topic: topic.clone(),
-            epoch: res.pos.epoch,
-            offset: res.pos.offset,
-            event: event.clone(),
-            data: data_json.clone(),
-        }
-        let _ = http.SseHub.publish(topic, sse_frame(frame))
-        LiveFanout.publish(frame)
+        st.wall_ns = std.sys.Clock.wall().ns
+        st.offer_event(topic, event, std.mem.take(mut data_json), std.sys.Clock.now())
+        st.dispatch()
     })
     LiveFanout.wake()
+}
+
+priv fn publish_delta(
+    hub: std.sync.Shared<std.sync.Mutex<EventHubState>>,
+    d: realtime.CoalesceInput,
+) needs { std.sys.Clock, http.SseHub, LiveFanout } {
+    let wake = std.sync.Shared.with_mutex<EventHubState, bool>(hub, |mut st: EventHubState| -> bool {
+        st.wall_ns = std.sys.Clock.wall().ns
+        let changed = st.offer_delta(d, std.sys.Clock.now())
+        let wake = changed || !st.outbox.is_empty()
+        st.dispatch()
+        wake
+    })
+    if wake {
+        LiveFanout.wake()
+    }
+}
+
+/// Sends the deltas whose window has ended and whatever else is queued. Answers when, on
+/// `std.sys.Clock.now`, to call it again; `LiveFanout.wake` announces any earlier need.
+pub fn flush_live(
+    hub: std.sync.Shared<std.sync.Mutex<EventHubState>>,
+) -> Option<u64> needs { std.sys.Clock, http.SseHub, LiveFanout } {
+    let (sent, next) = std.sync.Shared.with_mutex<EventHubState, (bool, Option<u64>)>(hub, |mut st: EventHubState| -> (bool, Option<u64>) {
+        st.flush_due_at(std.sys.Clock.now())
+        let sent = !st.outbox.is_empty()
+        st.dispatch()
+        (sent, st.next_flush_ns())
+    })
+    if sent {
+        LiveFanout.wake()
+    }
+    next
 }
 
 /// Subscribes one SSE connection to `topic` and queues what it missed. `.None` when the SSE hub
@@ -227,6 +419,9 @@ pub fn subscribe_sse(
     replay: bool,
 ) -> Option<str> needs { http.SseHub } {
     std.sync.Shared.with_mutex<EventHubState, Option<str>>(hub, |mut st: EventHubState| -> Option<str> {
+        // Sent before `conn` joins, so it gets these from the history below and not twice.
+        st.flush_all_deltas()
+        st.dispatch_sse()
         if !http.SseHub.subscribe(conn, topic) {
             return .None
         }
@@ -248,10 +443,18 @@ pub layer HubEventSink(
     thread_id: str,
     hub: std.sync.Shared<std.sync.Mutex<EventHubState>>,
 ): EventSink needs { std.sys.Clock, http.SseHub, LiveFanout } {
+    let topic: str = thread_topic(thread_id)
+
     fn emit(ev: Event) {
         let (ev_name, payload) = match ev {
-            .TextDelta { text } => ("text_delta", std.json.encode(TextDeltaWire { text: text.clone() }))
-            .ThinkingDelta { text } => ("thinking_delta", std.json.encode(TextDeltaWire { text: text.clone() }))
+            .TextDelta { text } => {
+                publish_delta(hub, realtime.CoalesceInput { channel: topic.clone(), event: "text_delta", key: TEXT_KEY.clone(), data: text.clone() })
+                return
+            }
+            .ThinkingDelta { text } => {
+                publish_delta(hub, realtime.CoalesceInput { channel: topic.clone(), event: "thinking_delta", key: TEXT_KEY.clone(), data: text.clone() })
+                return
+            }
             .StreamReset => ("stream_reset", "{}")
             .ToolStarted { call_id, name, args_json } => (
                 "tool_started",
@@ -261,15 +464,10 @@ pub layer HubEventSink(
                     args_json: args_json.clone(),
                 }),
             )
-            .ToolOutputDelta { call_id, name, chunk, is_stderr } => (
-                "tool_output_delta",
-                std.json.encode(ToolOutputDeltaWire {
-                    call_id: call_id.clone(),
-                    name: name.clone(),
-                    chunk: chunk.clone(),
-                    is_stderr: is_stderr,
-                }),
-            )
+            .ToolOutputDelta { call_id, name, chunk, is_stderr } => {
+                publish_delta(hub, realtime.CoalesceInput { channel: topic.clone(), event: "tool_output_delta", key: tool_output_key(call_id, name, is_stderr), data: chunk.clone() })
+                return
+            }
             .ToolFinished { call_id, name, output: _, blocked } => (
                 "tool_finished",
                 std.json.encode(ToolEndWire {
@@ -298,7 +496,7 @@ pub layer HubEventSink(
             )
             .TurnCancelled { steps } => ("turn_cancelled", std.json.encode(TurnCancelledWire { steps: steps }))
         }
-        publish_live(hub, thread_topic(thread_id), ev_name, payload)
+        publish_event(hub, topic, ev_name, move payload)
     }
 
     fn cancelled() -> bool {

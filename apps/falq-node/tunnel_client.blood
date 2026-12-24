@@ -142,6 +142,9 @@ priv struct NodeSession {
     pub ptys: std.SecureMap<u64, u64>
     pub procs: std.SecureMap<u64, u64>
     pub in_flight: u64 = 0u64
+    // WAVE-2-DELETE: with the `.Text` arm of `receive` and the text branch of `send`.
+    /// The primary's last frame was JSON text, so it is answered in kind.
+    pub text_primary: bool = false
 }
 
 /// A raw process behind a `proc.*` stream: plain pipes, no terminal, so nothing is echoed or
@@ -159,8 +162,13 @@ priv struct Outgoing {
     pub msg: realtime.TunnelMsg
 }
 
-priv fn send_msg(mut conn: http.WsConn, stream_id: u64, msg: realtime.TunnelMsg) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { http.WsConnError } {
-    conn.send_text(realtime.encode_tunnel_msg(stream_id, msg), std.sys.Clock.now() + SEND_TIMEOUT_NS)?
+priv fn NodeSession.send(s: NodeSession, mut conn: http.WsConn, stream_id: u64, msg: realtime.TunnelMsg) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { http.WsConnError } {
+    let deadline = std.sys.Clock.now() + SEND_TIMEOUT_NS
+    if s.text_primary {
+        conn.send_text(realtime.encode_tunnel_msg(stream_id, msg), deadline)?
+    } else {
+        conn.send_binary(realtime.encode_tunnel_cbor(stream_id, msg).view_of(), deadline)?
+    }
 }
 
 priv fn NodeSession.close_stream(mut s: NodeSession, stream_id: u64) needs { pty.PtySys, std.os.Libc } {
@@ -357,31 +365,30 @@ priv fn NodeSession.poll_procs(mut s: NodeSession) -> Vec<Outgoing> needs { std.
 
 priv fn NodeSession.pump_procs(mut s: NodeSession, mut conn: http.WsConn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } fails { http.WsConnError } {
     for o in s.poll_procs() {
-        send_msg(mut conn, o.stream_id, o.msg)?
+        s.send(mut conn, o.stream_id, o.msg)?
     }
 }
 
-/// Handles one frame from the primary. Returns `false` when it breaks the wire protocol.
+/// Handles one message from the primary. Returns `false` for one that only a node may send.
 priv fn NodeSession.on_frame(
     mut s: NodeSession,
     mut conn: http.WsConn,
     jobs: std.sync.Channel<RpcJob>,
-    raw: str,
+    stream_id: u64,
+    move msg: realtime.TunnelMsg,
     root: str,
 ) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Env, pty.PtySys, std.os.Libc } fails { http.WsConnError } {
-    let decoded: Result<(u64, realtime.TunnelMsg), realtime.TunnelWireError> = try realtime.decode_tunnel_msg(raw)
-    let .Ok((stream_id, msg)) = decoded else { return false }
-    match msg {
+    match move msg {
         .RpcRequest { request } => {
             if jobs.try_send(RpcJob { generation: s.generation, stream_id: stream_id, request: request }).is_ok() {
                 s.in_flight += 1u64
             } else {
-                send_msg(mut conn, stream_id, .RpcReply { reply: realtime.TunnelRpcReply { ok: false, error: "node is busy" } })?
+                s.send(mut conn, stream_id, .RpcReply { reply: realtime.TunnelRpcReply { ok: false, error: "node is busy" } })?
             }
         }
         .PtyOpen { open } => {
             let reply = s.open_stream(stream_id, open, root)
-            send_msg(mut conn, stream_id, .RpcReply { reply: reply })?
+            s.send(mut conn, stream_id, .RpcReply { reply: reply })?
         }
         .PtyInput { data } => s.control(stream_id, .Input { data: data })
         .PtyResize { size } => s.control(stream_id, .Resize { rows: size.rows, cols: size.cols })
@@ -389,18 +396,18 @@ priv fn NodeSession.on_frame(
         .PtyClose { .. } => s.close_stream(stream_id)
         .ProcOpen { open } => {
             let reply = s.open_proc(stream_id, open, root)
-            send_msg(mut conn, stream_id, .RpcReply { reply: reply })?
+            s.send(mut conn, stream_id, .RpcReply { reply: reply })?
         }
         .ProcStdin { data } => {
             if s.feed_proc(stream_id, data, false) {
-                send_msg(mut conn, stream_id, .ProcExit { exit: realtime.TunnelProcExit { code: -1i64, reason: "stdin backlog overflow" } })?
+                s.send(mut conn, stream_id, .ProcExit { exit: realtime.TunnelProcExit { code: -1i64, reason: "stdin backlog overflow" } })?
             }
         }
         .ProcEof => {
             let _ = s.feed_proc(stream_id, [], true)
         }
         .ProcKill { .. } => s.kill_proc(stream_id)
-        .Ping => send_msg(mut conn, 0u64, .Pong)?
+        .Ping => s.send(mut conn, 0u64, .Pong)?
         .Pong => {}
         _ => return false
     }
@@ -418,11 +425,11 @@ priv fn NodeSession.pump_ptys(mut s: NodeSession, mut conn: http.WsConn) needs {
         for _ in 0u64..8u64 {
             let gone = agent.read_pty(handle, mut buf, 0i64)
             if buf.len() > 0u64 {
-                send_msg(mut conn, stream_id, .PtyOutput { data: buf.view_of().to_vec() })?
+                s.send(mut conn, stream_id, .PtyOutput { data: buf.view_of().to_vec() })?
             }
             if gone {
                 s.close_stream(stream_id)
-                send_msg(mut conn, stream_id, .PtyClose { reason: "process exited" })?
+                s.send(mut conn, stream_id, .PtyClose { reason: "process exited" })?
             }
             if gone || buf.len() == 0u64 {
                 break
@@ -436,7 +443,7 @@ priv fn NodeSession.flush_results(mut s: NodeSession, mut conn: http.WsConn, res
         // Results of an earlier connection have no stream here to go to.
         if done.generation == s.generation {
             s.in_flight -= 1u64
-            send_msg(mut conn, done.stream_id, .RpcReply { reply: done.reply })?
+            s.send(mut conn, done.stream_id, .RpcReply { reply: done.reply })?
         }
     }
 }
@@ -469,11 +476,21 @@ priv fn NodeSession.receive(
         }
     }
     last_rx = std.sys.Clock.now()
-    match move event {
-        .None | .Some(.Closed(_)) => .Some("primary closed the tunnel")
-        .Some(.Message(.Text(text))) => if s.on_frame(mut conn, jobs, text, root)? { .None } else { .Some("primary sent an invalid frame") }
-        .Some(.Message(.Binary(_))) => .Some("primary sent an invalid frame")
-        .Some(_) => .None
+    let decoded: Result<(u64, realtime.TunnelMsg), realtime.TunnelWireError> = match move event {
+        .None | .Some(.Closed(_)) => return .Some("primary closed the tunnel")
+        .Some(.Message(.Binary(raw))) => {
+            s.text_primary = false
+            try realtime.decode_tunnel_cbor(raw.view_of())
+        }
+        .Some(.Message(.Text(text))) => {
+            s.text_primary = true
+            try realtime.decode_tunnel_msg(text)
+        }
+        .Some(_) => return .None
+    }
+    match move decoded {
+        .Ok((stream_id, msg)) => if s.on_frame(mut conn, jobs, stream_id, move msg, root)? { .None } else { .Some("primary sent a frame only a node may send") }
+        .Err(err) => .Some("primary sent an invalid frame: ${err.message}")
     }
 }
 
@@ -494,7 +511,8 @@ priv fn NodeSession.run(
         }
         if now >= next_ping {
             next_ping = now + PING_EVERY_NS
-            send_msg(mut conn, 0u64, .Ping)?
+            // A WebSocket ping, not a tunnel frame: an idle primary may not have shown its codec yet.
+            conn.send_ping([], now + SEND_TIMEOUT_NS)?
         }
         let wait = if s.in_flight > 0u64 || !s.ptys.is_empty() || !s.procs.is_empty() { BUSY_WAIT_NS } else { IDLE_WAIT_NS }
         if s.receive(mut conn, jobs, root, now + wait, mut last_rx)? is .Some(why) {

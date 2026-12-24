@@ -1,6 +1,6 @@
 namespace realtime
 
-// Model check of the real `TunnelMux` and wire codec: one side opens, closes and releases streams while
+// Model check of the real `TunnelMux` and CBOR wire codec: one side opens, closes and releases streams while
 // encoded frames are in flight, and may lose the connection once. Every edge rebuilds a mux from the
 // compact state, calls the production methods and reads the mux back.
 
@@ -31,7 +31,7 @@ priv struct MuxModelState {
     /// One entry per stream opened on this connection, oldest first.
     pub slots: Vec<MuxSlot>
     /// Encoded frames in flight, oldest first.
-    pub wire: Vec<str>
+    pub wire: Vec<Vec<u8>>
     pub conn: u64
     pub result_broken: bool
     pub mux_broken: bool
@@ -138,7 +138,7 @@ priv fn mux_step(m: TunnelMuxModel, s: MuxModelState, a: MuxAct) -> MuxModelStat
             let may = mux.can_send_data(mux_id(i))
             next.result_broken = may != (s.slot(i) == .Some(.Open))
             if may {
-                next.wire.push(encode_tunnel_msg(mux_id(i), .PtyInput { data: mux_payload(s.conn, i) }))
+                next.wire.push(encode_tunnel_cbor(mux_id(i), .PtyInput { data: mux_payload(s.conn, i) }))
             }
         }
         .Close { i } => {
@@ -156,7 +156,7 @@ priv fn mux_step(m: TunnelMuxModel, s: MuxModelState, a: MuxAct) -> MuxModelStat
         }
         .Recv => {
             let raw = next.wire.remove(0u64)?
-            let (id, msg) = decode_tunnel_msg(raw)?
+            let (id, msg) = decode_tunnel_cbor(raw.view_of())?
             if m.bug == .BlindRecv || mux.can_send_data(id) {
                 let live = false
                 for i in 0u64..s.slots.len() {

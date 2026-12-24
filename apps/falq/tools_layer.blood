@@ -769,25 +769,26 @@ priv fn redact_reply(fx: FalqRuntime, name: str, out: str) -> str {
 
 /// The tools a codemode script or DAG calls: file tools keep the turn's guard and checkpoints, and web
 /// tools run on this server. Replies are redacted before the script sees them, since it could turn a
-/// secret into something no scrubber recognizes. `before_tool` hooks decide on these calls too, or a script would be a
-/// way around them.
+/// secret into something no scrubber recognizes. Plugins decide on these calls and their replies too, or a script would
+/// be a way around them. `script_id` is the call that runs the script: scripts number their calls alike, and an
+/// approval must not carry over from one script to the next.
 priv layer FalqScriptTools(
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
     job: agent.TurnJob,
+    script_id: str,
     is_remote: bool,
     work_root: str,
     plugins: Vec<agent.PluginManifest>,
-): agent.ToolRunner needs { std.sys.Fs, std.sys.Clock, std.sys.Process, agent.ToolRunner, WebTools } {
-    fn execute(call: agent.ToolCall) -> str fails { agent.ToolError } {
+): agent.ToolRunner needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout, agent.ToolRunner, WebTools } {
+    fn execute(given: agent.ToolCall) -> str fails { agent.ToolError } {
+        let call = agent.ToolCall { id: "${script_id}:${given.id}", ..given.clone() }
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
-        let ran: Result<str, agent.ToolError> = try {
-            let allowed = run_before_tool(fx, job, plugins.view_of(), if is_remote { "" } else { work_root }, call)?
-            run_script_tool(fx, job, is_remote, work_root, allowed)?
-        }
+        let allowed = run_before_tool(fx, job, plugins.view_of(), if is_remote { "" } else { work_root }, call)?
+        let ran: Result<str, agent.ToolError> = try run_script_tool(fx, job, is_remote, work_root, allowed)
         match ran {
-            .Ok(out) => redact_reply(fx, call.name, out)
-            .Err(e) => fail tool_error(e.tool, redact(fx, e.message))
+            .Ok(out) => run_after_tool(fx, job, plugins.view_of(), allowed, true, redact_reply(fx, call.name, out))
+            .Err(e) => fail tool_error(e.tool, run_after_tool(fx, job, plugins.view_of(), allowed, false, redact(fx, e.message)))
         }
     }
 }
@@ -845,8 +846,7 @@ priv fn plugin_vault_env(fx: FalqRuntime, plugin_id: str) -> Vec<str> needs { st
     }
 }
 
-/// Tells the subscribed plugins of an event one at a time, so that each gets only its own vault secrets.
-/// Workspace-discovered plugins (`source == "workspace"`) never receive user vault secrets.
+/// The [[plugin_vault_env]] of `p`. Workspace-discovered plugins (`source == "workspace"`) never receive user vault secrets.
 priv fn plugin_manifest_vault_env(fx: FalqRuntime, p: agent.PluginManifest) -> Vec<str> needs { std.sys.Fs } {
     if p.source == "workspace" {
         return []
@@ -854,20 +854,74 @@ priv fn plugin_manifest_vault_env(fx: FalqRuntime, p: agent.PluginManifest) -> V
     plugin_vault_env(fx, p.id)
 }
 
-priv fn dispatch_hooks(fx: FalqRuntime, plugins: [agent.PluginManifest], event: str, payload_json: str) -> agent.HookDispatchReport needs { std.sys.Fs, std.sys.Process } {
+/// Keeps what `lua` plugins store in the `plugin_kv` table, within the bounds of [[store.Store.plugin_kv_set]].
+pub layer StorePluginKv(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>): agent.PluginKv needs { std.sys.Fs, std.sys.Clock } {
+    fn get(plugin_id: str, key: str) -> Option<str> {
+        std.sync.Shared.with_mutex<store.Store, Option<str>>(db_ref) { mut s => s.plugin_kv_get(plugin_id, key) ?? .None }
+    }
+
+    fn set(plugin_id: str, key: str, value: str) -> bool {
+        let now_ms = wall_ms()
+        std.sync.Shared.with_mutex<store.Store, bool>(db_ref) { mut s => s.plugin_kv_set(plugin_id, key, value, now_ms) ?? false }
+    }
+
+    fn del(plugin_id: str, key: str) -> bool {
+        std.sync.Shared.with_mutex<store.Store, bool>(db_ref) { mut s => s.plugin_kv_delete(plugin_id, key) ?? false }
+    }
+}
+
+/// Tells one plugin of an event, whatever its kind, and returns what it answered.
+priv fn dispatch_hook(fx: FalqRuntime, p: agent.PluginManifest, event: str, payload_json: str) -> Vec<agent.HookDelivery> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    if !agent.plugin_subscribes_hook(p, event) {
+        return []
+    }
+    let vault_env = plugin_manifest_vault_env(fx, p)
+    if p.kind != "lua" {
+        return agent.dispatch_hook_event([p.clone()], event, payload_json, fx.base_child_env, vault_env).deliveries
+    }
+    let ran: Result<str, agent.CommandError> = provide { StorePluginKv(fx.db) } {
+        try fx.lua_plugins.call_hook(p, event, payload_json, vault_env)
+    }
+    let (ok, output) = match ran {
+        .Ok(out) => (true, out.clone())
+        .Err(e) => (false, e.message.clone())
+    }
+    [agent.HookDelivery { plugin_id: p.id.clone(), event: event.clone(), ok: ok, output: output }]
+}
+
+/// Tells the subscribed plugins of an event one at a time, so that each gets only its own vault secrets.
+priv fn dispatch_hooks(fx: FalqRuntime, plugins: [agent.PluginManifest], event: str, payload_json: str) -> agent.HookDispatchReport needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
     let deliveries: Vec<agent.HookDelivery> = []
     for p in plugins {
-        if agent.plugin_subscribes_hook(p, event) {
-            let one: Vec<agent.PluginManifest> = [p.clone()]
-            for d in agent.dispatch_hook_event(one.view_of(), event, payload_json, fx.base_child_env, plugin_manifest_vault_env(fx, p)).deliveries {
-                deliveries.push(d.clone())
-            }
+        for d in dispatch_hook(fx, p, event, payload_json) {
+            deliveries.push(d.clone())
         }
     }
     agent.HookDispatchReport { event: event.clone(), matched: deliveries.len(), deliveries: deliveries }
 }
 
-/// What a plugin gets in `FALQ_PAYLOAD`. The fields from `call_id` on are for the tool events only.
+/// Runs the tool `tool` of the plugin `plugin_id`, whatever its kind.
+priv fn run_plugin_tool(fx: FalqRuntime, plugins: [agent.PluginManifest], plugin_id: str, tool: str, args_json: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { agent.ToolError } {
+    let vault_env: Vec<str> = []
+    for p in plugins {
+        if p.id != plugin_id {
+            continue
+        }
+        vault_env = plugin_manifest_vault_env(fx, p)
+        if p.kind == "lua" && p.enabled {
+            for t in p.tools {
+                if t.name == tool {
+                    return provide { StorePluginKv(fx.db) } { fx.lua_plugins.call_tool(p, t.command, args_json, vault_env)? }
+                }
+            }
+            fail tool_error(tool, "plugin tool '${plugin_id}/${tool}' not found or disabled")
+        }
+        break
+    }
+    agent.execute_plugin_tool(plugins, plugin_id, tool, args_json, fx.base_child_env, vault_env)?
+}
+
+/// What a plugin gets, in `FALQ_PAYLOAD` or as the table its Lua function is called with. The fields from `call_id` on are for the tool events only.
 @derive(std.Json)
 priv struct HookPayload {
     pub event: str
@@ -885,7 +939,7 @@ priv struct HookPayload {
 priv const HOOK_TEXT_MAX_BYTES: u64 = 8192u64
 
 /// Tells the subscribed plugins and waits for them. A hook that fails changes nothing for the turn.
-priv fn run_hooks(fx: FalqRuntime, plugins: [agent.PluginManifest], payload: HookPayload) needs { std.sys.Fs, std.sys.Process } {
+priv fn run_hooks(fx: FalqRuntime, plugins: [agent.PluginManifest], payload: HookPayload) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
     if !plugins.any({ p => agent.plugin_subscribes_hook(p, payload.event) }) {
         return
     }
@@ -914,21 +968,25 @@ priv fn tool_payload(job: agent.TurnJob, event: str, call: agent.ToolCall) -> Ho
 
 /// Asks the `before_tool` hooks about `call`, one after another, and returns the call to make: each hook sees the
 /// arguments the one before it left. Fails when one blocks the call. A hook that fails or times out allows it. New
-/// arguments are resolved against `work_root`, like the model's own.
-priv fn run_before_tool(fx: FalqRuntime, job: agent.TurnJob, plugins: [agent.PluginManifest], work_root: str, call: agent.ToolCall) -> agent.ToolCall needs { std.sys.Fs, std.sys.Process } fails { agent.ToolError } {
+/// arguments are resolved against `work_root`, like the model's own. When a hook wants a human to confirm, they are
+/// asked once, after every hook has answered, about the arguments the tool would really run with.
+priv fn run_before_tool(fx: FalqRuntime, job: agent.TurnJob, plugins: [agent.PluginManifest], work_root: str, call: agent.ToolCall) -> agent.ToolCall needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     let next = call.clone()
+    let doubts: Vec<str> = []
     for p in plugins {
         if !agent.plugin_subscribes_hook(p, "before:tool") {
             continue
         }
-        let payload = hook_json(fx, tool_payload(job, "before:tool", next))
-        for d in dispatch_hooks(fx, [p.clone()], "before:tool", payload).deliveries {
+        for d in dispatch_hook(fx, p, "before:tool", hook_json(fx, tool_payload(job, "before:tool", next))) {
             if !d.ok {
                 continue
             }
             let wants = agent.parse_before_tool_decision(d.output)
             if wants.decision == "block" {
                 fail tool_error(call.name, redact(fx, "plugin '${p.id}' blocked this call: ${wants.reason}"))
+            }
+            if wants.decision == "confirm" {
+                doubts.push(if wants.reason.is_empty() { "plugin '${p.id}'" } else { "plugin '${p.id}': ${wants.reason}" })
             }
             if wants.updated_args_json.is_empty() {
                 continue
@@ -941,12 +999,97 @@ priv fn run_before_tool(fx: FalqRuntime, job: agent.TurnJob, plugins: [agent.Plu
             next = if work_root.is_empty() { updated } else { root_tool_call(updated, work_root) }
         }
     }
+    if !doubts.is_empty() {
+        let why = redact(fx, std.text.join(doubts, "; "))
+        if !confirm_for_plugins(fx, job, next, why) {
+            fail tool_error(call.name, if fx.turns.is_cancelled(job.thread_id) { agent.CANCELLED_TOOL_OUTPUT } else { "denied: the user rejected this call (${why})" })
+        }
+    }
     next
+}
+
+/// How often a call looks whether the thread's question before it was answered.
+priv const CONFIRM_POLL_MS: i64 = 50i64
+
+/// Asks a human whether `call` may run, showing them `why` and the arguments without secrets. A thread waits for one
+/// answer at a time, but may run several calls at once, so theirs are asked about one after another.
+priv fn confirm_for_plugins(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall, why: str) -> bool needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    while !claim_confirm(fx, job.thread_id) {
+        if fx.turns.is_cancelled(job.thread_id) {
+            return false
+        }
+        std.sys.Clock.sleep(std.time.millis(CONFIRM_POLL_MS))
+    }
+    defer {
+        std.sync.Shared.with_mutex<Vec<str>, ()>(fx.confirming) { mut ids => ids.retain({ id => id != job.thread_id }) }
+    }
+    let shown = std.json.object()
+    shown.push("reason", .Str { value: why.clone() })
+    shown.push("args", std.json.Value.parse(redact_json(fx, call.args_json)) ?? .Null)
+    provide { agent.HubEventSink(event_thread(job), fx.hub) } {
+        provide { agent.RuntimeTurnControl(fx.turns, fx.db, fx.hub, job.thread_id.clone(), job.turn_id.clone()) } {
+            agent.TurnControl.request_confirm(call.id, call.name, shown.finish().encode())
+        }
+    }
+}
+
+priv fn claim_confirm(fx: FalqRuntime, thread_id: str) -> bool {
+    std.sync.Shared.with_mutex<Vec<str>, bool>(fx.confirming) { mut ids =>
+        let free = !ids.contains(thread_id)
+        if free {
+            ids.push(thread_id.clone())
+        }
+        free
+    }
+}
+
+/// The most bytes of a reply that an `after_tool` hook wrote.
+priv const HOOK_REPLY_MAX_BYTES: u64 = 51200u64
+
+/// Tells the `after_tool` hooks of a reply without secrets, one after another, and returns the reply to give: each hook
+/// sees what the one before it left. A hook that fails or times out changes nothing.
+priv fn run_after_tool(fx: FalqRuntime, job: agent.TurnJob, plugins: [agent.PluginManifest], call: agent.ToolCall, ok: bool, reply: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let next = reply.clone()
+    for p in plugins {
+        if !agent.plugin_subscribes_hook(p, "after:tool") {
+            continue
+        }
+        let payload = hook_json(fx, HookPayload { ok: ok, output: redact_json(fx, next), ..tool_payload(job, "after:tool", call) })
+        for d in dispatch_hook(fx, p, "after:tool", payload) {
+            if d.ok && agent.parse_after_tool_decision(d.output).updated_output is .Some(new_out) {
+                next = agent.apply_output_budget(redact_json(fx, new_out), HOOK_REPLY_MAX_BYTES, 0u64)
+            }
+        }
+    }
+    next
+}
+
+/// What the `before_model` hooks add to the turn's own prompt, without secrets and cut to size; empty when none does.
+priv fn run_before_model(fx: FalqRuntime, job: agent.TurnJob, plugins: [agent.PluginManifest]) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let out = ""
+    for p in plugins {
+        if !agent.plugin_subscribes_hook(p, "before:model") {
+            continue
+        }
+        let payload = hook_json(fx, HookPayload { event: "before:model", thread_id: job.thread_id.clone(), turn_id: job.turn_id.clone() })
+        for d in dispatch_hook(fx, p, "before:model", payload) {
+            let added = if d.ok { agent.parse_before_model_decision(d.output).inject_context } else { "" }
+            if !added.trim().is_empty() {
+                out.push("\n\n[Context from plugin '${p.id}']\n${agent.apply_output_budget(redact(fx, added), HOOK_TEXT_MAX_BYTES, 0u64)}")
+            }
+        }
+    }
+    out
+}
+
+/// The thread whose watchers see what `job` does: a subagent's stream belongs to its parent.
+priv fn event_thread(job: agent.TurnJob) -> str {
+    if job.options.parent_thread_id.is_empty() { job.thread_id.clone() } else { job.options.parent_thread_id.clone() }
 }
 
 /// Tools that need the server, on top of whichever `ToolRunner` runs the native ones. `job` is the calling
 /// turn and `cwd` the directory whose skills and plugins it uses, empty for the configured default. Plugins can
-/// change or block every call before it runs and hear of it after, and no secret in a reply gets past this layer.
+/// change or block every call before it runs and its reply after, and no secret in a reply gets past this layer.
 /// `plugins` are the [[enabled_plugins]] of the turn, found once for all its calls.
 pub layer FalqServerTools(
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
@@ -970,11 +1113,11 @@ pub layer FalqServerTools(
         }
         observe_since(fx.telemetry.metrics.tool_ms, started_ns)
         fx.telemetry.finish_span(fx.db, move span, if ok { "done" } else { "failed" }, if ok { "" } else { text }, std.sys.Clock.now() - started_ns)
-        run_hooks(fx, plugins.view_of(), HookPayload { ok: ok, output: redact_json(fx, text), ..tool_payload(job, "after:tool", allowed) })
+        let reply = run_after_tool(fx, job, plugins.view_of(), allowed, ok, text)
         if !ok {
-            fail tool_error(call.name, text)
+            fail tool_error(call.name, reply)
         }
-        text
+        reply
     }
 }
 
@@ -988,12 +1131,7 @@ priv fn run_server_tool(
     plugins: [agent.PluginManifest],
     call: agent.ToolCall,
 ) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.SseHub, agent.LiveFanout, agent.ToolRunner, agent.McpTools, WebTools, agent.Embedder } fails { agent.ToolError } {
-    // A subagent's stream belongs to the thread that is watching it.
-    let sink_thread = if !job.options.parent_thread_id.is_empty() {
-        job.options.parent_thread_id.clone()
-    } else {
-        job.thread_id.clone()
-    }
+    let sink_thread = event_thread(job)
     if call.name == "bash" && !is_remote {
         let a = tool_args(call)?
         let out = provide { agent.RedactingEventSink(sink_thread, fx.hub, fx.scrubber) } {
@@ -1032,14 +1170,7 @@ priv fn run_server_tool(
         return redact_json(fx, call_mcp(fx, job, srv, tool, call.args_json)?)
     }
     if agent.parse_plugin_tool_name(call.name) is .Some((pid, tname)) {
-        let vault_env: Vec<str> = []
-        for p in plugins {
-            if p.id == pid {
-                vault_env = plugin_manifest_vault_env(fx, p)
-                break
-            }
-        }
-        return redact_json(fx, agent.execute_plugin_tool(plugins, pid, tname, call.args_json, fx.base_child_env, vault_env)?)
+        return redact_json(fx, run_plugin_tool(fx, plugins, pid, tname, call.args_json)?)
     }
     if call.name == "delegate_task" {
         return std.json.encode(run_delegate(fx, job, tool_args(call)?)?)
@@ -1176,16 +1307,16 @@ priv fn run_server_tool(
         for t in agent.McpTools.direct_tools() {
             all_specs.push(t.clone())
         }
-        let req = agent.CodemodeJsRequest {
+        let req = agent.CodemodeLuaRequest {
             code: agent.arg_req_str(a, "code")?,
             timeout_ms: agent.arg_u64(a, "timeout_ms", 30000u64)?,
             store_json: agent.arg_str(a, "store_json", "{}")?,
             catalog: agent.build_codemode_catalog(all_specs.view_of()),
         }
         let script_root = if is_remote { "" } else { work_root.clone() }
-        let res = provide { agent.RedactingEventSink(sink_thread, fx.hub, fx.scrubber), FalqScriptTools(cell, job, is_remote, work_root, plugins.to_vec()) } {
+        let res = provide { agent.RedactingEventSink(sink_thread, fx.hub, fx.scrubber), FalqScriptTools(cell, job, call.id.clone(), is_remote, work_root, plugins.to_vec()) } {
             provide { RootedTools(script_root), agent.RuntimeTurnControl(fx.turns, fx.db, fx.hub, job.thread_id.clone(), job.turn_id.clone()) } {
-                fx.codemode_pool.run_js(req)?
+                agent.run_codemode_lua(req)?
             }
         }
         return redact_json(fx, std.json.encode(res))
@@ -1199,7 +1330,7 @@ priv fn run_server_tool(
             std.json.Bad { .. } => fail tool_error(call.name, "invalid json args: 'steps' must be an array of {id, tool, args_json, ...}")
         }
         let script_root = if is_remote { "" } else { work_root.clone() }
-        let res = provide { agent.RedactingEventSink(sink_thread, fx.hub, fx.scrubber), FalqScriptTools(cell, job, is_remote, work_root, plugins.to_vec()) } {
+        let res = provide { agent.RedactingEventSink(sink_thread, fx.hub, fx.scrubber), FalqScriptTools(cell, job, call.id.clone(), is_remote, work_root, plugins.to_vec()) } {
             provide { RootedTools(script_root), agent.RuntimeTurnControl(fx.turns, fx.db, fx.hub, job.thread_id.clone(), job.turn_id.clone()) } {
                 agent.run_codemode_dag(steps.view_of())?
             }

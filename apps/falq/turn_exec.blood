@@ -21,7 +21,9 @@ pub linear struct FalqRuntime {
     pub telemetry: FalqTelemetry
     pub mem_sink: std.sync.Sink<MemoryJob>
     pub turns: agent.TurnRuntime
-    pub codemode_pool: agent.CodemodePool
+    pub lua_plugins: agent.LuaPluginPool
+    /// The threads that wait for a human to approve a call a plugin held; see [[confirm_for_plugins]].
+    pub confirming: std.sync.Shared<std.sync.Mutex<Vec<str>>>
     pub file_guard: std.sync.Shared<std.sync.Mutex<durable.FileGuardState>>
     pub jwt_secret: str
     pub config_shared: std.sync.Shared<std.sync.Mutex<store.Config>>
@@ -97,7 +99,8 @@ pub fn FalqRuntime.open(
         telemetry: move telemetry,
         mem_sink: move mem_sink,
         turns: move turns,
-        codemode_pool: agent.CodemodePool.new(),
+        lua_plugins: agent.LuaPluginPool.new(),
+        confirming: std.sync.Shared.new_mutex<Vec<str>>([]),
         file_guard: std.sync.Shared.new_mutex<durable.FileGuardState>(durable.FileGuardState.new()),
         jwt_secret: jwt_secret.clone(),
         config_shared: move config_shared,
@@ -132,7 +135,8 @@ pub fn FalqRuntime.share(fx: FalqRuntime) -> FalqRuntime {
         telemetry: fx.telemetry.share(),
         mem_sink: std.sync.Sink.share<MemoryJob>(fx.mem_sink),
         turns: fx.turns.share(),
-        codemode_pool: fx.codemode_pool.share(),
+        lua_plugins: fx.lua_plugins.share(),
+        confirming: fx.confirming.share(),
         file_guard: fx.file_guard.share(),
         jwt_secret: fx.jwt_secret.clone(),
         config_shared: fx.config_shared.share(),
@@ -172,16 +176,17 @@ pub fn FalqRuntime.from_cell(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>)
     std.sync.Shared.with_mutex<FalqRuntime, FalqRuntime>(cell) { mut fx => fx.share() }
 }
 
-pub fn FalqRuntime.close_cell(move cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>) needs { std.sys.Fs, std.sys.Process } {
+pub fn FalqRuntime.close_cell(move cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>) needs { std.sys.Fs } {
     std.sync.Shared.release_mutex_with<FalqRuntime>(move cell) { move fx => FalqRuntime.close(move fx) }
 }
 
-pub fn FalqRuntime.close(move fx: FalqRuntime) needs { std.sys.Fs, std.sys.Process } {
-    let FalqRuntime { db, readers, hub, subagents, vec_cache, indexed_vectors, model_cache, discovery_cache, telemetry, mem_sink, turns, codemode_pool, file_guard, config_shared, scrubber, mcp_callers, oauth_pending, .. } = move fx
+pub fn FalqRuntime.close(move fx: FalqRuntime) needs { std.sys.Fs } {
+    let FalqRuntime { db, readers, hub, subagents, vec_cache, indexed_vectors, model_cache, discovery_cache, telemetry, mem_sink, turns, lua_plugins, confirming, file_guard, config_shared, scrubber, mcp_callers, oauth_pending, .. } = move fx
     std.sync.Shared.release_mutex<Map<str, agent.McpOAuthPending>>(move oauth_pending)
     std.sync.Shared.release_mutex<Map<u64, (str, str)>>(move mcp_callers)
     std.sync.Shared.release_mutex<agent.SecretScrubber>(move scrubber)
-    agent.CodemodePool.close(move codemode_pool)
+    std.sync.Shared.release_mutex<Vec<str>>(move confirming)
+    agent.LuaPluginPool.close(move lua_plugins)
     std.sync.Shared.release_mutex<durable.FileGuardState>(move file_guard)
     agent.TurnRuntime.close(move turns)
     if move readers is .Some(rp) {
@@ -827,7 +832,7 @@ priv fn hooks_cwd(fx: FalqRuntime, job: agent.TurnJob) -> str needs { std.sys.Fs
     if t.machine_id.is_empty() || t.machine_id == "local" { t.cwd.clone() } else { "" }
 }
 
-priv fn run_turn_hooks(fx: FalqRuntime, job: agent.TurnJob, event: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn run_turn_hooks(fx: FalqRuntime, job: agent.TurnJob, event: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
     run_hooks(fx, enabled_plugins(fx, hooks_cwd(fx, job)).view_of(), HookPayload {
         event: event.clone(),
         thread_id: job.thread_id.clone(),
@@ -983,13 +988,16 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob) -> agent.TurnOutcome need
     let discovered = discover_prompt(fx.discovery_cache, cwd, fx.home_dir)
     let skills_block = if discovered.skills_index.is_empty() { "" } else { "\n\n${discovered.skills_index}" }
     let worktree_block = if work_root.is_empty() { "" } else { "\n\nYou work in ${work_root}, a git worktree on a branch of its own. Relative paths resolve there." }
+    // A path on another machine names no skills or plugins here.
+    let skills_cwd = if is_remote { "" } else { cwd }
+    let plugins = enabled_plugins(fx, skills_cwd)
     // Providers cache by prefix, so only what stays the same from turn to turn may come before the history.
-    // The recalled memory follows this turn's prompt, and so goes last.
+    // The recalled memory and what plugins add follow this turn's prompt, and so go last.
     let req = agent.TurnRequest {
         thread_id: id.clone(),
         model: o.model.clone(),
         system_prompt: "${role}${discovered.instructions}${skills_block}${worktree_block}${store.render_core_memory_prompt(core_blocks.view_of())}${store.render_thread_brief_prompt(brief)}",
-        prompt: "${prompt}${store.render_recalled_memory_prompt(recalled.view_of())}",
+        prompt: "${prompt}${store.render_recalled_memory_prompt(recalled.view_of())}${run_before_model(fx, job, plugins.view_of())}",
         interaction_mode: o.interaction_mode.clone(),
         max_steps: live_cfg.agent.max_tool_steps,
         attachments: attachments,
@@ -1005,9 +1013,6 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob) -> agent.TurnOutcome need
     // A subagent's stream belongs to the thread that is watching it.
     let sink_thread = if is_subagent { o.parent_thread_id.clone() } else { id.clone() }
     let from_config = !fx.config_path.is_empty() && live_route(fx.config_shared, o.model) is .Some(_)
-    // A path on another machine names no skills or plugins here.
-    let skills_cwd = if is_remote { "" } else { cwd }
-    let plugins = enabled_plugins(fx, skills_cwd)
     provide {
         agent.RedactingEventSink(sink_thread, fx.hub, fx.scrubber),
         SqliteStepStore(fx.db),

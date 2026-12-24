@@ -39,11 +39,17 @@ priv fn fail_routine(
     publish_routine(fx, id, "routine_failed", RoutineFrame { routine_id: id.clone(), fired: false, error: why.clone() })
 }
 
+/// Where a routine's Lua watch script reads files: the directory of its thread, else the configured default.
+priv fn routine_cwd(fx: FalqRuntime, r: store.RoutineRow) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let local = if load_thread(fx, r.thread_id) is .Some(t) && (t.machine_id.is_empty() || t.machine_id == "local") { t.cwd.clone() } else { "" }
+    skill_root(fx, local)
+}
+
 priv fn run_routine(
     fx: FalqRuntime,
     r: store.RoutineRow,
     now_ms: u64,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout, agent.NodeTunnel } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout, agent.NodeTunnel } {
     let rst = agent.routine_state(r)
     if !rst.can_fire() {
         return
@@ -52,6 +58,8 @@ priv fn run_routine(
         .Ok(r.prompt.clone())
     } else if !r.machine_id.is_empty() && r.machine_id != "local" {
         try agent.run_remote_watch_probe(r.machine_id, r.watch_cmd, agent.WATCH_TIMEOUT_MS)
+    } else if r.watch_cmd.starts_with(agent.LUA_WATCH_PREFIX) {
+        try agent.run_lua_watch_probe(r.watch_cmd, r.last_hash, routine_cwd(fx, r))
     } else {
         try agent.run_watch_probe(r.watch_cmd, agent.WATCH_TIMEOUT_MS, fx.base_child_env)
     }
@@ -100,7 +108,7 @@ priv fn run_routine_tick(
     fx: FalqRuntime,
     last_minute: std.sync.Atomic<u64>,
     now_ms: u64,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout, agent.NodeTunnel } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout, agent.NodeTunnel } {
     let minute = now_ms / 60000u64
     if last_minute.swap(minute, std.sync.Ordering.Relaxed) == minute {
         return
@@ -117,7 +125,7 @@ priv fn run_routine_tick(
 priv fn routine_loop(
     fx: FalqRuntime,
     stop: std.sync.WaitFlag,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout, agent.NodeTunnel } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout, agent.NodeTunnel } {
     let last_minute = std.sync.Atomic.new<u64>(0u64)
     while !stop.wait_timeout(ROUTINE_POLL_NS) {
         run_routine_tick(fx, last_minute, wall_ms().to_u64())
@@ -127,7 +135,7 @@ priv fn routine_loop(
 priv fn routine_task(
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
     stop: std.sync.WaitFlag,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout, agent.NodeTunnel } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout, agent.NodeTunnel } {
     let fx = FalqRuntime.from_cell(cell)
     defer FalqRuntime.close(move fx)
     routine_loop(fx, stop)
@@ -147,7 +155,7 @@ priv fn turn_worker_task(
 priv fn memory_worker_task(
     lane: std.sync.Channel<MemoryJob>,
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
-) needs { std.sys.Fs, std.sys.Process, agent.Embedder, agent.Llm } {
+) needs { std.sys.Fs, agent.Embedder, agent.Llm } {
     let fx = FalqRuntime.from_cell(cell)
     let db = fx.db.share()
     let vc = fx.vec_cache.share()
@@ -539,10 +547,7 @@ priv fn run_falq(
         let home_dir = std.sys.Env.var("HOME") ?? ""
         let config_source = ConfigSource { path: settings.config_path.clone(), home: home_dir.clone(), cwd: std.sys.Env.var("PWD") ?? "." }
         let fx = FalqRuntime.open(shared, hub, subagents, settings.jwt_secret, turn_workers, .Some(move mem_sink), settings.config, settings.db_path, config_source.encode(), home_dir, agent.sanitized_child_env(), settings.vault_key, .Some(telemetry.share()), (std.sys.Env.var("FALQ_TRUST_WORKSPACE_PLUGINS") ?? "") == "1")?
-        defer {
-            fx.codemode_pool.shutdown()
-            FalqRuntime.close(move fx)
-        }
+        defer { FalqRuntime.close(move fx) }
         let cell = fx.to_cell()
         defer { FalqRuntime.close_cell(move cell) }
         let cfg_shared = fx.config_shared.share()

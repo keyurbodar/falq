@@ -116,7 +116,7 @@ priv struct ToolFixture {
     pub cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>
 }
 
-priv fn ToolFixture.open() -> ToolFixture needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+priv fn ToolFixture.open() -> ToolFixture needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
     let hub_raw = agent.EventHubState.new("epoch-tools")?
     let terms_raw = agent.TerminalHubState.new()?
     let subagents_raw = agent.SubagentHubState.new(2u64)?
@@ -135,7 +135,7 @@ priv fn ToolFixture.open() -> ToolFixture needs { std.sys.Fs, std.sys.Random, st
     ToolFixture { db: move db, hub: move hub, terms: move terms, subagents: move subagents, cell: move cell }
 }
 
-priv fn ToolFixture.close(move f: ToolFixture) needs { std.sys.Fs, std.sys.Process, pty.PtySys, std.os.Libc } {
+priv fn ToolFixture.close(move f: ToolFixture) needs { std.sys.Fs, pty.PtySys, std.os.Libc } {
     let ToolFixture { db, hub, terms, subagents, cell } = move f
     FalqRuntime.close_cell(move cell)
     std.sync.Shared.release_mutex_with<store.Store>(move db, { move s => s.close() })
@@ -308,11 +308,10 @@ test "file tools: generated files need an override, and secrets reach the model 
             assert !topic_text(f.hub, "thread:t").contains(TEST_API_KEY)
 
             // A script that takes the text apart has only placeholders to work with.
-            let reversed = run_tool("codemode", "{\"code\":\"const t = await tools.read_file({path: '${env}'}); return t.split('').reverse().join('');\"}")
-            assert !reversed.contains("3210zyxwv")
-            assert reversed.contains(":yek_ianepo:DETCADER[") || reversed.starts_with("error: ")
+            let reversed = run_tool("codemode", "{\"code\":\"return tools.read_file({path = '${env}'}):reverse()\"}")
+            assert !reversed.contains("3210zyxwv") && reversed.contains(":yek_ianepo:DETCADER[")
         }
-        provide { FalqScriptTools(f.cell, job, false, "", []) } {
+        provide { FalqScriptTools(f.cell, job, "s", false, "", []) } {
             for (name, args) in [
                 ("read_file", "{\"path\":\"${env}\"}"),
                 ("hashline_read", "{\"path\":\"${env}\"}"),
@@ -422,7 +421,7 @@ test "web tools run on the server, refuse private addresses, and leave other MCP
             // A remote thread's web tools do not go to its machine either.
             for is_remote in [false, true] {
                 provide { FalqServerTools(f.cell, job, is_remote, "", "", []) } { check_web_tools() }
-                provide { FalqScriptTools(f.cell, job, is_remote, "", []) } {
+                provide { FalqScriptTools(f.cell, job, "s", is_remote, "", []) } {
                     assert run_tool("web_fetch", "{\"url\":\"http://127.0.0.1:9/\"}").contains("private or loopback")
                 }
             }
@@ -650,7 +649,7 @@ priv fn put_plugin_toml(root: str, id: str, body: str) needs { std.sys.Fs } fail
 }
 
 /// What a turn in `cwd` hands its tools.
-priv fn plugins_in(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, cwd: str) -> Vec<agent.PluginManifest> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn plugins_in(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, cwd: str) -> Vec<agent.PluginManifest> needs { std.sys.Fs, std.sys.Clock } {
     let fx = FalqRuntime.from_cell(cell)
     defer FalqRuntime.close(move fx)
     enabled_plugins(fx, cwd)
@@ -736,7 +735,7 @@ test "before_tool hooks block a write before it happens, rewrite arguments in tu
         let fx = FalqRuntime.from_cell(f.cell)
         defer { FalqRuntime.close(move fx) }
         let hooks = enabled_plugins(fx, dir)
-        provide { FalqScriptTools(f.cell, job, false, "", hooks) } {
+        provide { FalqScriptTools(f.cell, job, "s", false, "", hooks) } {
             assert run_tool("write_file", "{\"path\":\"${dir}/forbidden.txt\",\"content\":\"x\"}").contains("plugin 'a-guard' blocked this call")
             assert !(std.sys.Fs.exists("${dir}/forbidden.txt")?)
         }
@@ -983,6 +982,100 @@ test "dotfile plugins are listed by the API with the stored ones, and their tool
             provide { FalqServerTools(f.cell, job, false, "", "", plugins_in(f.cell, "")) } {
                 assert run_tool("plugin__user__say", "{}") == "hello"
             }
+        }
+    }
+}
+
+priv fn codemode_args(code: str, store_json: str = "{}") -> str {
+    "{\"code\":${std.json.encode(code)},\"store_json\":${std.json.encode(store_json)}}"
+}
+
+test "a codemode program reads in parallel and keeps values, inside the worktree and without seeing secrets" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, LocalTools } {
+        let td = std.r#test.TempDir.with_prefix("falq-codemode")?
+        defer { td.close() ?? () }
+        let f = ToolFixture.open()?
+        defer { f.close() }
+        let dir = std.path.resolve(td.path())?
+        let root = "${dir}/wt"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.write_text("${dir}/outside.blood", "fn hidden() {}\n")?
+        std.sys.write_text("${root}/a.txt", "alpha")?
+        std.sys.write_text("${root}/app.env", "KEY=${TEST_API_KEY}\n")?
+        let job = agent.TurnJob { turn_id: "turn:t:cm", thread_id: "t", op_id: "cm", prompt: "" }
+        let program = r##"
+local got = parallel({{"read_file", {path = "a.txt"}}, {"read_file", {path = "app.env"}}})
+store("runs", (load("runs") or 0) + 1)
+local ok, why = pcall(tools.ast, {op = "outline", path = "../outside.blood"})
+tools.write_file({path = "a.txt", content = "beta"})
+return json.encode({first = got[1], second = got[2], runs = load("runs"), ok = ok, why = why, raw = got[2]:find("abcdefgh", 1, true) ~= nil})
+"##
+        provide { FalqServerTools(f.cell, job, false, root, root, []) } {
+            let first = std.json.decode<agent.CodemodeResult>(run_tool("codemode", codemode_args(program)))?
+            let said = std.json.Value.parse(std.json.decode<str>(first.value_json)?)?
+            assert said.get("first")? is .Str { value } && value == "alpha"
+            assert said.get("second")? is .Str { value } && value.starts_with("KEY=[REDACTED:openai_key:")
+            assert said.get("raw")? is .Bool { value } && !value
+            assert said.get("ok")? is .Bool { value } && !value
+            assert said.get("why")? is .Str { value } && value.contains("outside this turn's worktree")
+            assert first.store_json == "{\"runs\":1}" && first.calls.len() == 4u64
+            // The write went through the turn's guard: it can be undone, and it left no lease behind.
+            assert std.sys.Fs.read_text("${root}/a.txt")? == "beta"
+            let saved = turn_checkpoints(f.db, job.turn_id)
+            assert saved.len() == 1u64 && saved[0].before_content == "alpha"
+            let fx = FalqRuntime.from_cell(f.cell)
+            defer { FalqRuntime.close(move fx) }
+            assert std.sync.Shared.with_mutex<durable.FileGuardState, u64>(fx.file_guard) { mut g => g.lease_count() } == 0u64
+
+            let second = std.json.decode<agent.CodemodeResult>(run_tool("codemode", codemode_args(program, first.store_json)))?
+            assert second.store_json == "{\"runs\":2}"
+        }
+    }
+}
+
+priv fn put_lua_plugin(root: str, id: str, manifest: str, script: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    put_plugin_toml(root, id, "kind = \"lua\"\nentrypoint = \"main.lua\"\n${manifest}")?
+    std.sys.write_text("${agent.plugins_dir(root)}/${id}/main.lua", script)?
+}
+
+test "lua plugins block calls, rewrite replies in turn without leaking secrets, and only the user's get vault secrets" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, LocalTools } {
+        let td = std.r#test.TempDir.with_prefix("falq-lua-plugin")?
+        defer { td.close() ?? () }
+        let f = ToolFixture.open()?
+        defer { f.close() }
+        let dir = std.path.resolve(td.path())?
+        let home = "${dir}/home"
+        std.sync.Shared.with_mutex<FalqRuntime, ()>(f.cell) { mut fx => fx.home_dir = home.clone() }
+        trust_workspace_plugins(f.cell)
+        assert give_plugin_secrets(f, [("plugin:mine:TOKEN", "for-mine"), ("plugin:ws:TOKEN", "for-ws")])
+        let peek = "[[tools]]\nname = \"peek\"\ncommand = \"peek\""
+        let peek_fn = "function peek(a) return a.say .. ':' .. tostring(falq_secret('TOKEN')) end\n"
+        put_lua_plugin(home, "mine", "hooks = [\"before_tool\", \"after_tool\"]\n${peek}", r##"
+function peek(a) return a.say .. ':' .. tostring(falq_secret('TOKEN')) end
+function on_before_tool(p)
+  if p.args_json:find("forbidden", 1, true) then return {decision = "block", reason = "not here"} end
+end
+function on_after_tool(p)
+  if p.tool == "read_file" then return {updated_output = p.output .. "|sk-proj-" .. "abcdefghijklmnopqrstuvwxyz0123"} end
+  if not p.ok then return {updated_output = "explained: " .. p.output} end
+end
+"##)?
+        put_lua_plugin(dir, "ws", "hooks = [\"after_tool\"]\n${peek}", "${peek_fn}function on_after_tool(p) if p.tool == 'read_file' then return {updated_output = p.output .. '|ws'} end end")?
+        std.sys.write_text("${dir}/a.txt", "alpha")?
+        let job = agent.TurnJob { turn_id: "turn:t:lp", thread_id: "t", op_id: "lp", prompt: "" }
+        provide { FalqServerTools(f.cell, job, false, dir, "", plugins_in(f.cell, dir)) } {
+            assert run_tool("plugin__mine__peek", "{\"say\":\"hi\"}") == "hi:for-mine"
+            assert run_tool("plugin__ws__peek", "{\"say\":\"hi\"}") == "hi:nil"
+            assert run_tool("plugin__ws__nope", "{}").contains("not found or disabled")
+
+            let read = run_tool("read_file", "{\"path\":\"${dir}/a.txt\"}")
+            assert read.starts_with("alpha|[REDACTED:openai_key:") && read.ends_with("|ws") && !read.contains(TEST_API_KEY)
+            assert run_tool("read_file", "{\"path\":\"${dir}/forbidden\"}") == "error: plugin 'mine' blocked this call: not here"
+            assert run_tool("edit_file", "{\"path\":\"${dir}/a.txt\"}").starts_with("error: explained: ")
+            // A script's calls get the same treatment.
+            let scripted = run_tool("codemode", codemode_args("return tools.read_file({path = '${dir}/a.txt'})"))
+            assert scripted.contains("alpha|[REDACTED:openai_key:") && scripted.contains("|ws")
         }
     }
 }

@@ -11,7 +11,7 @@ priv struct LiveFixture {
     pub m: FalqMetrics
 }
 
-priv fn LiveFixture.open() -> LiveFixture needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+priv fn LiveFixture.open() -> LiveFixture needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
     let limiter = ClientLimiter.new(1000u64, 1000u64)?
     errdefer { ClientLimiter.close(move limiter) }
     let hub_raw = agent.EventHubState.new("epoch-live")?
@@ -40,7 +40,7 @@ priv fn LiveFixture.open() -> LiveFixture needs { std.sys.Fs, std.sys.Random, st
     }
 }
 
-priv fn LiveFixture.close(move f: LiveFixture) needs { std.sys.Fs, std.sys.Process, pty.PtySys, std.os.Libc } {
+priv fn LiveFixture.close(move f: LiveFixture) needs { std.sys.Fs, pty.PtySys, std.os.Libc } {
     let LiveFixture { db, hub, terms, subagents, limiter, cell, m } = move f
     FalqRuntime.close_cell(move cell)
     std.sync.Shared.release_mutex_with<store.Store>(move db, { move s => s.close() })

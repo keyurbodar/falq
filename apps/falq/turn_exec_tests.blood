@@ -988,3 +988,154 @@ test "turn phases read a stored `done` as completed, and only known unfinished p
         assert turn_phase_ok(phase) == ok && turn_phase_live(phase) == live && subagent_status(phase) == subagent
     }
 }
+
+priv fn add_lua_plugin(fx: FalqRuntime, path: str, hooks: Vec<str>, script: str) -> bool needs { std.sys.Fs } {
+    std.sys.write_text(path, script) ?? return false
+    add_plugin(fx, agent.PluginManifest { id: "lp", name: "lp", kind: "lua", entrypoint: path.clone(), hooks: hooks.clone() })
+}
+
+/// Waits up to 5 seconds for the turn of `op_id` to ask about a call other than `not_this`, and returns that call's id.
+priv fn wait_pending_call(fx: FalqRuntime, op_id: str, not_this: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0u64..1000u64 {
+        if turn_by_op(fx, op_id) is .Some(row) && row.phase == "waiting_confirm" && row.pending_call_id != not_this {
+            return row.pending_call_id.clone()
+        }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+    ""
+}
+
+test "a plugin that wants a call confirmed holds it until a human approves or refuses" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("falq-confirm")?
+        defer { td.close() ?? () }
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        assert add_lua_plugin(fx, "${td.path()}/p.lua", ["before_tool"], r##"
+function on_before_tool(p)
+  if p.tool == "probe" then return {decision = "confirm", reason = "needs ok", updated_args = {final = true}} end
+end
+"##)
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        assert queue_turn(fx, "yes", "call probe {}") is .Queued
+        assert queue_turn(fx, "no", "call probe {}") is .Queued
+        let (parked, asked, early, answered, done) = scope {
+            let pool = fork { script_workers(cell) }
+            let parked = wait_phase(fx, "yes-op", "waiting_confirm") && wait_phase(fx, "no-op", "waiting_confirm")
+            let asked = frames(fx, "yes")
+            let early = texts(fx, "yes")
+            let yes = confirm_thread(fx, "yes", ConfirmRequest { approved: true, call_id: "c1" })
+            let no = confirm_thread(fx, "no", ConfirmRequest { approved: false, call_id: "c1" })
+            let done = wait_phase(fx, "yes-op", "done") && wait_phase(fx, "no-op", "done")
+            fx.turns.stop()
+            std.tasks.Task.join_ok(move pool)
+            (parked, asked, early, yes.ok && no.ok, done)
+        }
+        assert parked && answered && done && early.is_empty()
+        // The human sees why, and the arguments the tool would really get.
+        assert asked.contains("confirm_requested") && asked.contains("needs ok") && asked.contains("final")
+        assert texts(fx, "yes").contains("ran:c1")
+        assert !texts(fx, "no").contains("ran:c1") && texts(fx, "no").contains("denied: the user rejected this call (plugin 'lp': needs ok)")
+    }
+}
+
+test "calls a script makes at once are confirmed one after another" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("falq-confirm-many")?
+        defer { td.close() ?? () }
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        assert add_lua_plugin(fx, "${td.path()}/p.lua", ["before_tool"], "function on_before_tool(p) if p.tool == 'glob' then return {decision = 'confirm'} end end")
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        let code = "return table.concat(parallel({{'glob', {dir = 'a'}}, {'glob', {dir = 'b'}}}), ' ')"
+        assert queue_turn(fx, "t", "call codemode {\"code\":${std.json.encode(code)}}") is .Queued
+        let (first, second, answered, done) = scope {
+            let pool = fork { script_workers(cell) }
+            let first = wait_pending_call(fx, "t-op", "")
+            let one = confirm_thread(fx, "t", ConfirmRequest { approved: true, call_id: first.clone() })
+            let second = wait_pending_call(fx, "t-op", first)
+            let two = confirm_thread(fx, "t", ConfirmRequest { approved: true, call_id: second.clone() })
+            let done = wait_phase(fx, "t-op", "done")
+            fx.turns.stop()
+            std.tasks.Task.join_ok(move pool)
+            (first, second, one.ok && two.ok, done)
+        }
+        assert answered && done && first != second && first.starts_with("c1:codemode-lua-") && second.starts_with("c1:codemode-lua-")
+        assert texts(fx, "t").contains("ran:c1:codemode-lua-1 ran:c1:codemode-lua-2")
+    }
+}
+
+/// Runs one turn on thread `t` and returns the call it made to the model.
+priv fn seen_turn(fx: FalqRuntime, op: str) -> SeenCall needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    let seen = std.sync.Shared.new_mutex<Vec<SeenCall>>([])
+    defer std.sync.Shared.release_mutex<Vec<SeenCall>>(move seen)
+    provide { http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.McpTools.None, WebTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig {}), LocalTools, RecordingLlm(seen) } {
+        assert submit_turn(fx, agent.TurnJob { turn_id: "turn:${op}", thread_id: "t", op_id: op.clone(), prompt: "go ${op}" }) is .Queued
+        assert fx.turns.work_available({ job => execute_turn(fx, job) }) == 1u64
+    }
+    let calls = std.sync.Shared.with_mutex<Vec<SeenCall>, Vec<SeenCall>>(seen) { mut v => std.mem.take(mut v) }
+    assert calls.len() == 1u64
+    SeenCall { system: calls[0].system.clone(), messages: calls[0].messages.clone() }
+}
+
+test "before_model context joins the turn's own prompt, and what a lua plugin stores outlives the turn and the server" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("falq-before-model")?
+        defer { td.close() ?? () }
+        let db = "${td.path()}/falq.db"
+        let first = test_runtime(db)?
+        add_thread(first, "t")
+        let plain = seen_turn(first, "zero")
+        assert plain.messages[0].content == "go zero"
+        assert add_lua_plugin(first, "${td.path()}/p.lua", ["before_model"], r##"
+function on_before_model()
+  local n = tonumber(falq_kv_get("turns") or "0") + 1
+  falq_kv_set("turns", tostring(n))
+  return {inject_context = "BRANCH=main n=" .. n .. " sk-proj-" .. "abcdefghijklmnopqrstuvwxyz0123"}
+end
+"##)
+        let one = seen_turn(first, "one")
+        let two = seen_turn(first, "two")
+        FalqRuntime.close(move first)
+
+        let second = test_runtime(db)?
+        defer { FalqRuntime.close(move second) }
+        let three = seen_turn(second, "three")
+        for (op, n, call) in [("one", 1u64, one), ("two", 2u64, two), ("three", 3u64, three)] {
+            let last = call.messages[call.messages.len() - 1u64].content
+            assert last.starts_with("go ${op}\n\n") && last.contains("BRANCH=main n=${n} [REDACTED:openai_key:") && !last.contains(TEST_API_KEY)
+            assert call.system == plain.system
+            // What was added to one turn is not part of the history the next one sends.
+            for i in 0u64..call.messages.len() - 1u64 { assert !call.messages[i].content.contains("BRANCH") }
+        }
+        let kept = std.sync.Shared.with_mutex<store.Store, Option<str>>(second.db) { mut s => s.plugin_kv_get("lp", "turns") ?? .None }
+        assert kept == .Some("3")
+    }
+}
+
+test "a lua watch gate reads its thread's directory without a shell, and fires only when its answer changes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None } {
+        let td = std.r#test.TempDir.with_prefix("falq-lua-watch")?
+        defer { td.close() ?? () }
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        add_thread(fx, "w", td.path())
+        std.sys.write_text("${td.path()}/state", "one")?
+        std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s =>
+            for (id, thread, cmd) in [("r", "w", "lua:return 'state is ' .. read_file('state')"), ("bad", "", "lua:return read_file('../state')")] {
+                let _ = (try s.upsert_routine(store.RoutineRow { id: id.clone(), name: id.clone(), schedule: "* * * * *", prompt: "Summarize", watch_cmd: cmd.clone(), thread_id: thread.clone() })).is_ok()
+            }
+        }
+        let minute = std.sync.Atomic.new<u64>(0u64)
+        run_routine_tick(fx, minute, 60_000u64)
+        assert drain(fx) == 1u64 && texts(fx, "w").contains("state is one")
+        assert routine_row(fx, "bad").consecutive_failures == 1i64 && frames(fx, "routine:bad").contains("outside the routine's directory")
+        run_routine_tick(fx, minute, 120_000u64)
+        assert drain(fx) == 0u64
+        std.sys.write_text("${td.path()}/state", "two")?
+        run_routine_tick(fx, minute, 180_000u64)
+        assert drain(fx) == 1u64 && texts(fx, "w").contains("state is two")
+    }
+}

@@ -647,24 +647,6 @@ pub fn run_codemode_lua(req: CodemodeLuaRequest) -> CodemodeResult needs { std.t
     }
 }
 
-// WAVE-L3-DELETE: apps/falq still holds a pool; it goes when apps/falq calls `run_codemode_lua` itself.
-pub struct CodemodeJsRequest {
-    pub code: str
-    pub timeout_ms: u64
-    pub store_json: str
-    pub catalog: Vec<CodemodeToolMeta>
-}
-@derive(Copy)
-pub struct CodemodePool {}
-pub fn CodemodePool.new() -> CodemodePool { CodemodePool {} }
-pub fn CodemodePool.share(_p: CodemodePool) -> CodemodePool { CodemodePool {} }
-pub fn CodemodePool.shutdown(_p: CodemodePool) {}
-pub fn CodemodePool.close(move _p: CodemodePool) {}
-pub fn CodemodePool.run_js(_p: CodemodePool, req: CodemodeJsRequest) -> CodemodeResult needs { std.tasks.Tasks, std.sys.Clock, std.sys.Random, ToolRunner, TurnControl } fails { ToolError } {
-    run_codemode_lua(CodemodeLuaRequest { code: req.code.clone(), timeout_ms: req.timeout_ms, store_json: req.store_json.clone(), catalog: req.catalog.clone() })?
-}
-// WAVE-L3-DELETE end
-
 priv layer BenchDagTools: ToolRunner {
     fn execute(call: ToolCall) -> str fails { ToolError } {
         if call.name == "read_file" {

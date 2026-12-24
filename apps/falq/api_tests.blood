@@ -509,7 +509,7 @@ pub struct EdgeFixture {
     pub m: FalqMetrics
 }
 
-pub fn EdgeFixture.open() -> EdgeFixture needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+pub fn EdgeFixture.open() -> EdgeFixture needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
     let limiter = ClientLimiter.new(1000u64, 1000u64)?
     errdefer { ClientLimiter.close(move limiter) }
     let hub_raw = agent.EventHubState.new("epoch-edge")?
@@ -538,7 +538,7 @@ pub fn EdgeFixture.open() -> EdgeFixture needs { std.sys.Fs, std.sys.Random, std
     }
 }
 
-pub fn EdgeFixture.close(move f: EdgeFixture) needs { std.sys.Fs, std.sys.Process, pty.PtySys, std.os.Libc } {
+pub fn EdgeFixture.close(move f: EdgeFixture) needs { std.sys.Fs, pty.PtySys, std.os.Libc } {
     let EdgeFixture { db, hub, terms, subagents, limiter, cell, m } = move f
     FalqRuntime.close_cell(move cell)
     std.sync.Shared.release_mutex_with<store.Store>(move db, { move s => s.close() })

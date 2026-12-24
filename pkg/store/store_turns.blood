@@ -401,12 +401,36 @@ pub fn Store.save_checkpoint(mut s: Store, cp: CheckpointRow) needs { std.sys.Fs
     )?
 }
 
+/// The files `turn_id` changed, each as it was before, oldest first.
 pub fn Store.list_checkpoints(mut s: Store, turn_id: str) -> Vec<CheckpointRow> needs { std.sys.Fs } fails { bsqlite.Error } {
     let params: Vec<bsqlite.OwnedVal> = [sql_text(turn_id)]
+    decode_checkpoints(s.db.query_params(
+        "SELECT id, thread_id, turn_id, path, before_content, created_at FROM file_checkpoints WHERE turn_id = ? ORDER BY created_at ASC, rowid ASC",
+        params.view_of(),
+    )?)
+}
+
+/// The files every turn of `thread_id` changed, each as it was before that turn, oldest first.
+pub fn Store.list_checkpoints_for_thread(mut s: Store, thread_id: str) -> Vec<CheckpointRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
+    decode_checkpoints(s.db.query_params(
+        "SELECT id, thread_id, turn_id, path, before_content, created_at FROM file_checkpoints WHERE thread_id = ? ORDER BY created_at ASC, rowid ASC",
+        params.view_of(),
+    )?)
+}
+
+/// What the file of checkpoint `cp` held when a later turn, of any thread, was about to change it: what the turn of `cp`
+/// left behind. `.None` when no later turn touched the file.
+pub fn Store.content_after_checkpoint(mut s: Store, cp: CheckpointRow) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(cp.path), sql_text(cp.turn_id), sql_text(cp.id)]
     let rs = s.db.query_params(
-        "SELECT id, thread_id, turn_id, path, before_content, created_at FROM file_checkpoints WHERE turn_id = ? ORDER BY created_at ASC",
+        "SELECT before_content FROM file_checkpoints WHERE path = ? AND turn_id != ? AND rowid > (SELECT rowid FROM file_checkpoints WHERE id = ?) ORDER BY rowid ASC LIMIT 1",
         params.view_of(),
     )?
+    if rs.rows.is_empty() { .None } else { .Some(val_text(rs.rows[0].vals[0])) }
+}
+
+priv fn decode_checkpoints(rs: bsqlite.RowSet) -> Vec<CheckpointRow> {
     let out: Vec<CheckpointRow> = Vec.with_capacity(rs.rows.len())
     for r in rs.rows {
         let vals = r.vals.view_of()

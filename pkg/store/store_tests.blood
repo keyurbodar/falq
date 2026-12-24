@@ -1122,3 +1122,116 @@ test "plugin_kv_set refuses out-of-bounds writes and new keys past the cap, but 
         assert !db.plugin_kv_set("p1", "n2", "v", 3i64)?
     }
 }
+
+priv fn plain_thread(id: str, at: i64) -> ThreadRow {
+    ThreadRow {
+        id: id.clone(), title: "Old", cwd: "/w", model: "m", harness: "adk", machine_id: "local", interaction_mode: "default", runtime_mode: "auto",
+        status: "idle", brief: "", provider_session_ids_json: "{}", created_at: at, updated_at: at,
+    }
+}
+
+test "threads and projects of an older release get the web columns with their defaults, once" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-migrate-web")?
+        defer { td.close() ?? () }
+        let path = "${td.path()}/old.db"
+        {
+            let old = bsqlite.Database.open_rw(path)?
+            defer { old.close() }
+            let _ = old.exec("CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', cwd TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '', harness TEXT NOT NULL DEFAULT 'adk', machine_id TEXT NOT NULL DEFAULT 'local', status TEXT NOT NULL DEFAULT 'idle', brief TEXT NOT NULL DEFAULT '', provider_session_ids_json TEXT NOT NULL DEFAULT '{}', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)")?
+            let _ = old.exec("INSERT INTO threads (id, title, cwd, model, created_at, updated_at) VALUES ('t', 'Old', '/w', 'm', 1, 1)")?
+            let _ = old.exec("CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, cwd TEXT NOT NULL, machine_id TEXT NOT NULL DEFAULT 'local', setup_script TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)")?
+            let _ = old.exec("INSERT INTO projects (id, name, cwd, created_at, updated_at) VALUES ('p', 'Proj', '/p', 1, 1)")?
+        }
+        for round in 0u64..2u64 {
+            let db = Store.open(path)?
+            defer { db.close() }
+            let pinned = round == 1u64
+            let row = db.get_thread("t")?
+            assert row is .Some(t) && ThreadRow { pinned: false, updated_at: 1i64, ..t.clone() } == plain_thread("t", 1i64) && t.pinned == pinned
+            assert db.get_project("p")? == .Some(ProjectRow { id: "p", name: "Proj", cwd: "/p", machine_id: "local", setup_script: "", created_at: 1i64, updated_at: 1i64 })
+            let _ = db.update_thread_meta("t", ThreadPatch { pinned: .Some(true) })?
+        }
+    }
+}
+
+test "update_thread_meta changes only what the patch holds, in the table, the cache and every listing" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-thread-meta")?
+        defer { td.close() ?? () }
+        let path = "${td.path()}/meta.db"
+        let db = Store.open(path)?
+        defer { db.close() }
+        db.upsert_thread(plain_thread("a", 5i64))?
+        db.upsert_thread(plain_thread("b", 6i64))?
+        assert db.get_thread("a")? is .Some(_)
+
+        let all = ThreadPatch {
+            title: .Some("New"), model: .Some("m2"), harness: .Some("claude"), brief: .Some("why"), interaction_mode: .Some("plan"), runtime_mode: .Some("full-access"),
+            pinned: .Some(true), archived: .Some(true), settled: .Some(true), snoozed_until_ms: .Some(99i64), unread: .Some(true), tags_json: .Some("[\"x\"]"),
+        }
+        let .Some(first) = db.update_thread_meta("a", all)? else { assert false }
+        assert first.updated_at > 5i64
+        assert first == ThreadRow {
+            title: "New", model: "m2", harness: "claude", brief: "why", interaction_mode: "plan", runtime_mode: "full-access",
+            pinned: true, archived: true, settled: true, snoozed_until_ms: 99i64, unread: true, tags_json: "[\"x\"]", updated_at: first.updated_at, ..plain_thread("a", 5i64)
+        }
+        // False, 0 and "" are values too, and time moves on even within a millisecond.
+        let .Some(second) = db.update_thread_meta("a", ThreadPatch { pinned: .Some(false), snoozed_until_ms: .Some(0i64), brief: .Some("") })? else { assert false }
+        assert second.updated_at > first.updated_at
+        assert second == ThreadRow { pinned: false, snoozed_until_ms: 0i64, brief: "", updated_at: second.updated_at, ..first.clone() }
+
+        assert db.get_thread("a")? == .Some(second.clone())
+        assert db.search_threads("New", 5i64)?[0] == second
+        let pool = ReaderPool.open(path, 1u64)?
+        defer { pool.close() }
+        assert pool.list_threads(500i64)? == [second.clone(), plain_thread("b", 6i64)]
+        assert db.update_thread_meta("nope", ThreadPatch { pinned: .Some(true) })? == .None
+        assert db.workspace_snapshot(500i64)?.threads.len() == 2u64
+    }
+}
+
+test "a project is patched field by field and deleted once" {
+    provide { std.sys.Host } {
+        let db = Store.open_memory()?
+        defer { db.close() }
+        let p = ProjectRow { id: "p", name: "One", cwd: "/one", machine_id: "local", setup_script: "make", created_at: 1i64, updated_at: 1i64 }
+        db.upsert_project(p)?
+        let .Some(named) = db.update_project("p", .Some("Two"))? else { assert false }
+        assert named == ProjectRow { name: "Two", updated_at: named.updated_at, ..p.clone() } && named.updated_at > 1i64
+        let .Some(moved) = db.update_project("p", .None, .Some("/two"), .Some("m"))? else { assert false }
+        assert moved == ProjectRow { cwd: "/two", default_model: "m", updated_at: moved.updated_at, ..named.clone() }
+        assert db.list_projects()? == [moved.clone()] && db.workspace_snapshot(10i64)?.projects == [moved]
+        assert db.update_project("nope", .Some("x"))? == .None
+        assert db.delete_project("p")? && !db.delete_project("p")? && db.list_projects()?.is_empty()
+    }
+}
+
+test "checkpoints are listed by thread and by turn, and a later turn tells what an earlier one left" {
+    provide { std.sys.Host } {
+        let db = Store.open_memory()?
+        defer { db.close() }
+        let cps = [
+            CheckpointRow { id: "c1", thread_id: "a", turn_id: "t1", path: "/f", before_content: "one", created_at: 1i64 },
+            CheckpointRow { id: "c2", thread_id: "a", turn_id: "t1", path: "/g", before_content: "g", created_at: 1i64 },
+            CheckpointRow { id: "c3", thread_id: "b", turn_id: "t2", path: "/f", before_content: "two", created_at: 1i64 },
+            CheckpointRow { id: "c4", thread_id: "a", turn_id: "t3", path: "/f", before_content: "three", created_at: 1i64 },
+        ]
+        for cp in cps { db.save_checkpoint(cp)? }
+        assert db.list_checkpoints("t1")? == [cps[0].clone(), cps[1].clone()]
+        assert db.list_checkpoints_for_thread("a")? == [cps[0].clone(), cps[1].clone(), cps[3].clone()]
+        assert db.content_after_checkpoint(cps[0])? == .Some("two") && db.content_after_checkpoint(cps[2])? == .Some("three")
+        assert db.content_after_checkpoint(cps[1])? == .None && db.content_after_checkpoint(cps[3])? == .None
+    }
+}
+
+test "a blob keeps the type it was first stored with, and storing it again says so" {
+    provide { std.sys.Host } {
+        let db = Store.open_memory()?
+        defer { db.close() }
+        let data = std.bytes.of_str("same bytes")
+        let first = db.put_blob("text/plain", "a.txt", data.view_of(), 1i64)?
+        assert db.put_blob("image/png", "b.png", data.view_of(), 2i64)? == first
+        assert db.get_blob(first.id)? is .Some(b) && b.meta == first && b.data == data
+    }
+}

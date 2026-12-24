@@ -60,6 +60,31 @@ pub struct ThreadRow {
     pub provider_session_ids_json: str
     pub created_at: i64
     pub updated_at: i64
+    pub pinned: bool = false
+    pub archived: bool = false
+    pub settled: bool = false
+    /// Hidden from the inbox until this time; 0 when it is not snoozed.
+    pub snoozed_until_ms: i64 = 0i64
+    pub unread: bool = false
+    /// A JSON array of strings.
+    pub tags_json: str = "[]"
+}
+
+/// The fields of a thread to change; `.None` leaves one as it is.
+@derive(Eq, Show)
+pub struct ThreadPatch {
+    pub title: Option<str> = .None
+    pub model: Option<str> = .None
+    pub harness: Option<str> = .None
+    pub brief: Option<str> = .None
+    pub interaction_mode: Option<str> = .None
+    pub runtime_mode: Option<str> = .None
+    pub pinned: Option<bool> = .None
+    pub archived: Option<bool> = .None
+    pub settled: Option<bool> = .None
+    pub snoozed_until_ms: Option<i64> = .None
+    pub unread: Option<bool> = .None
+    pub tags_json: Option<str> = .None
 }
 
 @derive(std.Json, Eq, Show)
@@ -80,6 +105,8 @@ pub struct ProjectRow {
     pub setup_script: str
     pub created_at: i64
     pub updated_at: i64
+    /// The model new threads start with; empty for the configured default.
+    pub default_model: str = ""
 }
 
 @derive(std.Json, Eq, Show)
@@ -137,6 +164,14 @@ pub struct MachineRow {
     pub status: str = "online"
     pub enabled: bool = true
     pub updated_at: i64 = 0i64
+}
+
+/// What a client shows first, read as of one moment.
+@derive(Eq, Show)
+pub struct WorkspaceSnapshot {
+    pub projects: Vec<ProjectRow> = []
+    pub threads: Vec<ThreadRow> = []
+    pub machines: Vec<MachineRow> = []
 }
 
 /// How much of a routine's output is kept.

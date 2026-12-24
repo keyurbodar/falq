@@ -3,6 +3,8 @@
 /// alongside [[FalqApi]] and [[FalqOpsApi]] to keep compile-time macro expansion bounded and modular.
 namespace falq
 
+/// All a client needs to draw its first screen. Subscribing to `app:events` from `sequence` in `epoch` misses no
+/// change to it.
 @derive(std.Json)
 pub struct BootstrapReply {
     pub epoch: str
@@ -11,36 +13,1151 @@ pub struct BootstrapReply {
     pub projects: Vec<store.ProjectRow>
     pub threads: Vec<store.ThreadRow>
     pub machines: Vec<store.MachineRow>
+    /// The catalog as last fetched; `models_updated` on `app:events` announces a newer one.
+    pub models: Vec<agent.CatalogModel>
+    pub harnesses: Vec<agent.HarnessProbeResult>
+    /// Built-in and extension commands, then skills as `skill:<name>`.
+    pub commands: Vec<agent.CommandInfo>
 }
 
+/// The thread as it is after a change.
+@derive(std.Json)
+pub struct ThreadPatchReply {
+    pub ok: bool
+    pub thread: store.ThreadRow
+}
+
+/// The fields of a thread to change; those left out stay as they are.
+@derive(std.Json)
+pub struct ThreadPatchRequest {
+    pub title: Option<str> = .None
+    pub model: Option<str> = .None
+    pub harness: Option<str> = .None
+    pub brief: Option<str> = .None
+    pub interaction_mode: Option<str> = .None
+    pub runtime_mode: Option<str> = .None
+    pub pinned: Option<bool> = .None
+    pub archived: Option<bool> = .None
+    pub settled: Option<bool> = .None
+    /// 0 ends a snooze.
+    pub snoozed_until_ms: Option<i64> = .None
+    pub unread: Option<bool> = .None
+    /// A JSON array of strings.
+    pub tags_json: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct ProjectPatchRequest {
+    pub name: Option<str> = .None
+    /// The new `cwd` of the project.
+    pub root_path: Option<str> = .None
+    pub default_model: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct ProjectReply {
+    pub ok: bool
+    pub project: store.ProjectRow
+}
+
+/// What `thread_updated` carries.
+@derive(std.Json)
+pub struct ThreadUpdatedEvent {
+    pub thread: store.ThreadRow
+}
+
+/// What `project_updated` carries.
+@derive(std.Json)
+pub struct ProjectUpdatedEvent {
+    pub project: store.ProjectRow
+}
+
+/// What `project_removed` carries.
+@derive(std.Json)
+pub struct ProjectRemovedEvent {
+    pub project_id: str
+}
+
+@derive(std.Json)
+pub struct WorkspaceEntry {
+    pub name: str
+    /// Relative to the project.
+    pub path: str
+    /// `file`, `dir`, `symlink` or `other`.
+    pub kind: str
+}
+
+@derive(std.Json)
+pub struct WorkspaceEntriesReply {
+    pub path: str
+    pub entries: Vec<WorkspaceEntry>
+    /// Whether there are more entries than were asked for.
+    pub truncated: bool
+}
+
+@derive(std.Json)
+pub struct WorkspaceSearchHit {
+    pub path: str
+    pub score: i64
+    /// Byte offsets in `path` of what matched, in order.
+    pub positions: Vec<u64>
+}
+
+@derive(std.Json)
+pub struct WorkspaceSearchReply {
+    pub results: Vec<WorkspaceSearchHit>
+    /// Whether the project has more files than are searched.
+    pub truncated: bool
+}
+
+@derive(std.Json)
+pub struct WorkspaceGrepHit {
+    pub path: str
+    /// Counted from 1.
+    pub line: u64
+    /// The byte the match starts at, counted from 1.
+    pub column: u64
+    /// The line, or the part of a long one around the match.
+    pub snippet: str
+}
+
+@derive(std.Json)
+pub struct WorkspaceGrepReply {
+    pub matches: Vec<WorkspaceGrepHit>
+    /// Whether the search ended before the last file.
+    pub truncated: bool
+}
+
+@derive(std.Json)
+pub struct WorkspaceFileReply {
+    pub ok: bool
+    pub path: str
+    /// Empty when the file is binary or too large.
+    pub content: str = ""
+    pub size_bytes: u64 = 0u64
+    pub is_binary: bool = false
+    pub mime_type: str = ""
+    pub error: str = ""
+}
+
+@derive(std.Json)
+pub struct WorkspaceWriteRequest {
+    pub project_id: str
+    pub path: str
+    pub content: str
+}
+
+@derive(std.Json)
+pub struct GitPathsRequest {
+    pub cwd: str
+    pub paths: Vec<str> = []
+    /// Every change in the repository, whatever `paths` says.
+    pub all: bool = false
+}
+
+@derive(std.Json)
+pub struct GitCheckoutRequest {
+    pub cwd: str
+    pub branch: str
+    pub create: bool = false
+}
+
+@derive(std.Json)
+pub struct GitPullRequest {
+    pub cwd: str
+}
+
+@derive(std.Json)
+pub struct GitPushRequest {
+    pub cwd: str
+    /// The name of a configured remote; `origin` when only a branch is given.
+    pub remote: str = ""
+    /// The checked-out branch when empty.
+    pub branch: str = ""
+    pub set_upstream: bool = false
+}
+
+@derive(std.Json)
+pub struct RawBlobReply {
+    pub ok: bool
+    pub id: str
+    pub sha256: str
+    pub mime_type: str
+    pub size_bytes: i64
+    pub url: str
+}
+
+/// Unknown things answer 404 and requests that make no sense 400; what git or the file system refuses comes back in
+/// the reply's `error`.
 @derive(http.Api)
 pub shareable service FalqWebApi {
     @http.get(path: "/api/v1/bootstrap", body_plan: .Worker)
-    fn bootstrap() -> BootstrapReply
+    fn bootstrap() -> BootstrapReply fails { http.Answered }
+
+    @http.patch(path: "/api/v1/threads/{id}", body_plan: .Worker)
+    fn patch_thread(id: str, body: ThreadPatchRequest) -> ThreadPatchReply fails { http.Answered }
+
+    @http.patch(path: "/api/v1/projects/{id}", body_plan: .Worker)
+    fn patch_project(id: str, body: ProjectPatchRequest) -> ProjectReply fails { http.Answered }
+
+    @http.delete(path: "/api/v1/projects/{id}", body_plan: .Worker)
+    fn delete_project(id: str) -> OkReply fails { http.Answered }
+
+    /// What the turns of a thread changed, from before the first to the files as they are now.
+    @http.get(path: "/api/v1/threads/{id}/diff", body_plan: .Worker)
+    fn thread_diff(id: str) -> DiffReply fails { http.Answered }
+
+    /// What one turn changed, without what later turns did to the same files.
+    @http.get(path: "/api/v1/checkpoints/{turn_id}/diff", body_plan: .Worker)
+    fn turn_diff(turn_id: str) -> DiffReply fails { http.Answered }
+
+    /// The entries of one directory, or down to `depth` levels below it; 0 is every level.
+    @http.get(path: "/api/v1/workspace/entries", body_plan: .Worker)
+    @http.query_params(project_id: "project_id", path: "path", limit: "limit", depth: "depth")
+    fn workspace_entries(project_id: str, path: Option<str>, limit: Option<u64>, depth: Option<u64>) -> WorkspaceEntriesReply fails { http.Answered }
+
+    @http.get(path: "/api/v1/workspace/search", body_plan: .Worker)
+    @http.query_params(project_id: "project_id", q: "q", limit: "limit")
+    fn workspace_search(project_id: str, q: Option<str>, limit: Option<u64>) -> WorkspaceSearchReply fails { http.Answered }
+
+    @http.get(path: "/api/v1/workspace/grep", body_plan: .Worker)
+    @http.query_params(project_id: "project_id", q: "q", limit: "limit")
+    fn workspace_grep(project_id: str, q: str, limit: Option<u64>) -> WorkspaceGrepReply fails { http.Answered }
+
+    @http.get(path: "/api/v1/workspace/file", body_plan: .Worker)
+    @http.query_params(project_id: "project_id", path: "path")
+    fn workspace_file(project_id: str, path: str) -> WorkspaceFileReply fails { http.Answered }
+
+    @http.get(path: "/api/v1/workspace/raw", body_plan: .Worker)
+    @http.query_params(project_id: "project_id", path: "path")
+    @http.request(req)
+    fn workspace_raw(project_id: str, path: str, req: http.Request) -> http.Response fails { http.Answered }
+
+    /// JSON may spell one byte with six, so the body may be far larger than the file.
+    @http.put(path: "/api/v1/workspace/file", body_plan: .Worker, max_body: 13000000)
+    fn workspace_write(body: WorkspaceWriteRequest) -> OkReply fails { http.Answered }
+
+    @http.post(path: "/api/v1/git/stage", body_plan: .Worker)
+    fn git_stage(body: GitPathsRequest) -> OkReply
+
+    @http.post(path: "/api/v1/git/unstage", body_plan: .Worker)
+    fn git_unstage(body: GitPathsRequest) -> OkReply
+
+    @http.post(path: "/api/v1/git/checkout", body_plan: .Worker)
+    fn git_checkout(body: GitCheckoutRequest) -> OkReply
+
+    /// Fast-forwards the checked-out branch, and fails when that is not possible.
+    @http.post(path: "/api/v1/git/pull", body_plan: .Worker)
+    fn git_pull(body: GitPullRequest) -> OkReply
+
+    @http.post(path: "/api/v1/git/push", body_plan: .Worker)
+    fn git_push(body: GitPushRequest) -> OkReply
+
+    /// Stores the body as it is, up to 25 MiB. `X-Filename` may be percent-encoded.
+    @http.post(path: "/api/v1/blobs/raw", body_plan: .Worker, max_body: 26214400)
+    @http.request(req)
+    fn upload_raw_blob(req: http.Request) -> RawBlobReply fails { http.Answered }
+
+    @http.get(path: "/api/v1/blobs/{id}/raw", body_plan: .Worker)
+    @http.request(req)
+    fn raw_blob(id: str, req: http.Request) -> http.Response fails { http.Answered }
+}
+
+priv const BOOTSTRAP_THREADS: i64 = 500i64
+priv const MAX_ENTRIES: u64 = 2000u64
+/// Files a search or grep looks at.
+priv const MAX_WALKED_FILES: u64 = 20_000u64
+priv const MAX_SEARCH_HITS: u64 = 200u64
+priv const MAX_GREP_HITS: u64 = 1000u64
+priv const MAX_GREP_FILE_BYTES: u64 = 1_048_576u64
+priv const GREP_BUDGET_NS: u64 = 10_000_000_000u64
+priv const SNIPPET_BYTES: u64 = 400u64
+priv const MAX_TEXT_BYTES: u64 = 2_097_152u64
+/// The largest side of a file diff.
+priv const MAX_DIFF_BYTES: u64 = 4_194_304u64
+/// How much of a file is looked at to tell its type.
+priv const SNIFF_BYTES: u64 = 8192u64
+/// Workers may answer with 16 MiB, head included. Larger content is served in ranges.
+priv const MAX_RAW_REPLY_BYTES: u64 = 16_711_680u64
+priv const WEB_GIT_TIMEOUT_NS: u64 = 120_000_000_000u64
+
+priv fn answered(status: u16, code: str, message: str) -> http.Answered {
+    http.Answered { answer: http.Response.error_json(status, code, message) }
+}
+
+priv fn store_failed(e: bsqlite.Error) -> http.Answered {
+    answered(500u16, "store_error", std.text.show(e))
+}
+
+priv fn limit_of(asked: Option<u64>, default: u64, most: u64) -> u64 {
+    let n = asked ?? default
+    if n == 0u64 { default } else { std.num.min(n, most) }
+}
+
+// ---- bootstrap ----
+
+/// The built-in agent, then every configured harness.
+priv fn installed_harnesses(fx: FalqRuntime) -> Vec<agent.HarnessProbeResult> needs { std.sys.Process } {
+    let out: Vec<agent.HarnessProbeResult> = [
+        agent.HarnessProbeResult { id: "adk", driver: "adk-blood", binary: "falq", installed: true, path: "builtin" },
+    ]
+    for (id, h) in fx.current_config().effective_harnesses() {
+        out.push(agent.probe_harness_binary(id, if h.driver == "acp" { "acp-jsonrpc" } else { h.driver.clone() }, h.command))
+    }
+    out
+}
+
+/// What a person can run by name where turns run by default.
+priv fn available_commands(fx: FalqRuntime) -> Vec<agent.CommandInfo> needs { std.sys.Fs, std.sys.Clock } {
+    let out = agent.builtin_commands()
+    let active = active_plugins(fx, "")
+    for p in active.plugins {
+        for c in p.commands {
+            let name = c.id.strip_prefix("${p.id}:") ?? c.id.clone()
+            out.push(agent.CommandInfo { id: "${p.id}:${name}", description: c.description.clone(), owner: p.id.clone() })
+        }
+    }
+    let bundled = [e.skills_dir.clone() for e in active.extensions if !e.skills_dir.is_empty()]
+    for s in agent.discover_skills_in(skill_root(fx, ""), fx.home_dir, bundled) {
+        if !s.hide {
+            out.push(agent.CommandInfo { id: "skill:${s.name}", description: s.description.clone(), owner: "skill" })
+        }
+    }
+    out
+}
+
+// ---- threads and projects ----
+
+/// The patch `body` asks for, with its modes and tags spelled the way they are stored.
+priv fn checked_patch(body: ThreadPatchRequest) -> store.ThreadPatch fails { http.Answered } {
+    let patch = store.ThreadPatch {
+        title: body.title.clone(),
+        model: body.model.clone(),
+        harness: body.harness.clone(),
+        brief: body.brief.clone(),
+        pinned: body.pinned,
+        archived: body.archived,
+        settled: body.settled,
+        snoozed_until_ms: body.snoozed_until_ms,
+        unread: body.unread,
+    }
+    if body.interaction_mode is .Some(mode) {
+        patch.interaction_mode = if mode == agent.MODE_APPROVAL_REQUIRED {
+            .Some(mode.clone())
+        } else if store.InteractionMode.parse(mode) is .Some(m) {
+            .Some(m.as_str())
+        } else {
+            fail answered(400u16, "invalid_mode", "interaction_mode must be default, plan or ${agent.MODE_APPROVAL_REQUIRED}")
+        }
+    }
+    if body.runtime_mode is .Some(mode) {
+        let .Some(m) = store.RuntimeMode.parse(mode) else {
+            fail answered(400u16, "invalid_mode", "runtime_mode must be approval-required, auto or full-access")
+        }
+        patch.runtime_mode = .Some(m.as_str())
+    }
+    if body.snoozed_until_ms is .Some(until) && until < 0i64 {
+        fail answered(400u16, "invalid_snooze", "snoozed_until_ms must not be negative")
+    }
+    if body.tags_json is .Some(raw) {
+        match try std.json.decode<Vec<str>>(raw) {
+            .Ok(tags) => patch.tags_json = .Some(std.json.encode(tags))
+            .Err(_) => fail answered(400u16, "invalid_tags", "tags_json must be a JSON array of strings")
+        }
+    }
+    patch
+}
+
+priv fn is_local(p: store.ProjectRow) -> bool {
+    p.machine_id.is_empty() || p.machine_id == "local"
+}
+
+priv fn load_project(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>, id: str) -> store.ProjectRow needs { std.sys.Fs } fails { http.Answered } {
+    let read = std.sync.Shared.with_mutex<store.Store, Result<Option<store.ProjectRow>, bsqlite.Error>>(db_ref) { mut s => try s.get_project(id) }
+    match read {
+        .Ok(.Some(p)) => p
+        .Ok(.None) => fail answered(404u16, "unknown_project", "no project '${id}'")
+        .Err(e) => fail store_failed(e)
+    }
+}
+
+// ---- files of a project ----
+
+/// A path of a project with every symlink followed.
+priv struct ProjectPath {
+    /// The project's own directory.
+    pub root: str
+    pub real: str
+}
+
+/// What replies call the path: relative to the project, empty for the project itself.
+priv fn ProjectPath.rel(p: ProjectPath) -> str {
+    if p.real.len() == p.root.len() {
+        return ""
+    }
+    let from = if p.root.ends_with("/") { p.root.len() } else { p.root.len() + 1u64 }
+    p.real[from..p.real.len()].clone()
+}
+
+priv fn io_answer(e: std.sys.IoError, path: str) -> http.Answered {
+    if e.kind == .NotFound || e.kind == .NotDir {
+        answered(404u16, "not_found", "no '${path}' in this project")
+    } else {
+        answered(400u16, "unreadable", "cannot read '${path}': ${std.text.show(e.kind)}")
+    }
+}
+
+/// Where `rel`, relative to `root` or absolute, leads to. Refuses `..`, NUL and whatever ends up outside `root`, through
+/// symlinks too. The end of the path may be missing.
+priv fn resolve_project_path(root: str, rel: str) -> ProjectPath needs { std.sys.Fs } fails { http.Answered } {
+    let raw: [u8] = rel
+    if std.bytes.find_byte(raw, 0u64, raw.len(), 0u8) < raw.len() || rel.split("/").contains("..") {
+        fail answered(400u16, "invalid_path", "a path must not contain '..' or NUL")
+    }
+    let real_root = try { std.sys.Fs.resolve(root)? } catch {
+        std.sys.IoError { .. } => fail answered(404u16, "missing_root", "the project directory is gone")
+    }
+    let asked = if rel.is_empty() { real_root.clone() } else if std.path.is_abs(rel) { rel.clone() } else { std.path.join(real_root, rel) }
+    let real = try { std.sys.Fs.resolve(asked)? } catch {
+        e => fail io_answer(e, rel)
+    }
+    if !is_in_root(real, real_root) {
+        fail answered(403u16, "outside_project", "'${rel}' is outside the project")
+    }
+    ProjectPath { root: real_root, real: real }
+}
+
+/// [[resolve_project_path]] in the directory of project `id`, which must be on this machine.
+priv fn project_path(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>, id: str, rel: str) -> ProjectPath needs { std.sys.Fs } fails { http.Answered } {
+    let p = load_project(db_ref, id)?
+    if !is_local(p) {
+        fail answered(400u16, "remote_project", "the files of project '${id}' are on machine '${p.machine_id}'")
+    }
+    if !std.path.is_abs(p.cwd) {
+        fail answered(400u16, "no_root", "project '${id}' has no absolute directory")
+    }
+    resolve_project_path(p.cwd, rel)?
+}
+
+/// Up to `max` bytes of the regular file `path` from offset `at`, and its metadata. Never follows a symlink at the end of
+/// `path`, and never waits for a FIFO.
+priv fn read_regular(path: str, at: u64, max: u64) -> (std.sys.Stat, Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    let st = std.sys.Fs.stat_fd(fd)?
+    if st.kind != .File {
+        fail std.sys.IoError { kind: if st.kind == .Dir { .IsDir } else { .Invalid }, path: path.clone() }
+    }
+    let buf = std.bytes.Bytes.new()
+    while buf.len() < max {
+        if std.sys.Fs.read_at(fd, at + buf.len(), max - buf.len(), mut buf)? == 0u64 { break }
+    }
+    (st, buf.into_vec())
+}
+
+priv fn has_nul(data: [u8]) -> bool {
+    std.bytes.find_byte(data, 0u64, data.len(), 0u8) < data.len()
+}
+
+/// The text of a file no larger than `max`; `.None` when it is larger or not text.
+priv fn read_small_text(path: str, max: u64) -> Option<str> needs { std.sys.Fs } {
+    let read = try read_regular(path, 0u64, max + 1u64)
+    let .Ok((_, data)) = read else { return .None }
+    if data.len() > max || has_nul(data.view_of()) {
+        return .None
+    }
+    (try std.text.from_utf8_slice(data.view_of())).ok()
+}
+
+/// A walk below `dir` that leaves out what `.gitignore` and its like name, `.git`, and directories of build output.
+priv fn project_walk(dir: str, depth: u64) -> walk.Walk {
+    let opts = walk.Options.new([dir.clone()])
+    opts.gitignore = .Always
+    opts.hidden = true
+    opts.max_depth = depth
+    opts.excludes = [walk.Glob.parse("node_modules/"), walk.Glob.parse("target/"), walk.Glob.parse(".blood/")]
+    walk.Walk.new(opts)
+}
+
+/// The files of the project at `root` relative to it, at most [[MAX_WALKED_FILES]], and whether there are more.
+priv fn project_files(root: str) -> (Vec<str>, bool) needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let w = project_walk(root, 0u64)
+    while w.next() is .Some(e) {
+        if e.kind != .File || e.rel.is_empty() {
+            continue
+        }
+        if out.len() >= MAX_WALKED_FILES {
+            return (out, true)
+        }
+        out.push(e.rel)
+    }
+    (out, false)
+}
+
+priv fn list_entries(at: ProjectPath, limit: u64, depth: u64) -> WorkspaceEntriesReply needs { std.sys.Fs } {
+    let base = at.rel()
+    let out = WorkspaceEntriesReply { path: base.clone(), entries: [], truncated: false }
+    let w = project_walk(at.real, depth)
+    while w.next() is .Some(e) {
+        if e.rel.is_empty() {
+            continue
+        }
+        if out.entries.len() >= limit {
+            out.truncated = true
+            break
+        }
+        out.entries.push(WorkspaceEntry {
+            name: e.name,
+            path: if base.is_empty() { e.rel } else { "${base}/${e.rel}" },
+            kind: match e.kind {
+                .File => "file"
+                .Dir => "dir"
+                .Symlink => "symlink"
+                .Other => "other"
+            },
+        })
+    }
+    out
+}
+
+/// The byte offsets in `path` that the terms of `query` matched, each once and in order.
+priv fn match_positions(mut m: fuzzy.Matcher, query: str, path: str) -> Vec<u64> {
+    let seen: Set<u64> = Set.new()
+    for term in fuzzy.parse_terms(query, .Fuzzy) {
+        if term.negate {
+            continue
+        }
+        if term.kind is .Fuzzy {
+            if m.match_indices(term.text, path) is .Some(found) {
+                for p in found.positions { let _ = seen.insert(p) }
+            }
+        } else {
+            let first: Option<u64> = if term.kind is .Suffix { .Some(path.len().saturating_sub(term.text.len())) } else { fuzzy.exact_at(term.text, path, .Smart) }
+            if first is .Some(from) {
+                for p in from..std.num.min(from + term.text.len(), path.len()) { let _ = seen.insert(p) }
+            }
+        }
+    }
+    let out = seen.items_view().to_vec()
+    out.sort()
+    out
+}
+
+priv fn search_files(root: str, query: str, limit: u64) -> WorkspaceSearchReply needs { std.sys.Fs } {
+    let (files, more) = project_files(root)
+    let m = fuzzy.Matcher.new(.Smart)
+    let out: Vec<WorkspaceSearchHit> = []
+    for r in m.rank_lines(query, files.view_of(), limit, .Fuzzy) {
+        let path = files[r.index].clone()
+        out.push(WorkspaceSearchHit { positions: match_positions(mut m, query, path), path: path, score: r.score })
+    }
+    WorkspaceSearchReply { results: out, truncated: more }
+}
+
+/// `line` around the match at `lo`, cut to [[SNIPPET_BYTES]] between characters.
+priv fn snippet_of(line: str, lo: u64) -> str {
+    if line.len() <= SNIPPET_BYTES {
+        return line.clone()
+    }
+    let from = line.floor_char_boundary(lo.saturating_sub(SNIPPET_BYTES / 4u64))
+    line[from..line.floor_char_boundary(std.num.min(from + SNIPPET_BYTES, line.len()))].clone()
+}
+
+/// The lines `m` matches, in the order of the files. Gives up after [[GREP_BUDGET_NS]].
+priv fn grep_files(root: str, m: regex.Matcher, limit: u64) -> WorkspaceGrepReply needs { std.sys.Fs, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + GREP_BUDGET_NS
+    let (files, more) = project_files(root)
+    let out = WorkspaceGrepReply { matches: [], truncated: more }
+    let scratch = m.scratch()
+    for f in files {
+        if std.sys.Clock.now() >= deadline {
+            out.truncated = true
+            return out
+        }
+        let .Some(text) = read_small_text(std.path.join(root, f), MAX_GREP_FILE_BYTES) else { continue }
+        let no: u64 = 0u64
+        for line in text.lines() {
+            no += 1u64
+            let .Some(hit) = m.find_bytes_at_scratch(line, 0u64, mut scratch) else { continue }
+            if out.matches.len() >= limit {
+                out.truncated = true
+                return out
+            }
+            out.matches.push(WorkspaceGrepHit { path: f.clone(), line: no, column: hit.lo + 1u64, snippet: snippet_of(line, hit.lo) })
+        }
+    }
+    out
+}
+
+priv fn mime_of(path: str, head: [u8]) -> str {
+    std.mime.from_path(path) ?? std.mime.sniff(head)
+}
+
+priv fn read_project_file(at: ProjectPath) -> WorkspaceFileReply needs { std.sys.Fs } fails { http.Answered } {
+    let rel = at.rel()
+    let (st, data) = try { read_regular(at.real, 0u64, MAX_TEXT_BYTES + 1u64)? } catch {
+        e => fail io_answer(e, rel)
+    }
+    let head = data.slice(0u64, std.num.min(data.len(), SNIFF_BYTES))
+    let out = WorkspaceFileReply { ok: true, mime_type: mime_of(rel, head.view_of()), path: rel, size_bytes: st.len, is_binary: has_nul(head.view_of()) }
+    if out.is_binary {
+        return out
+    }
+    if data.len() > MAX_TEXT_BYTES {
+        out.ok = false
+        out.error = "the file is larger than ${MAX_TEXT_BYTES} bytes"
+        return out
+    }
+    if !has_nul(data.view_of()) && (try std.text.from_utf8_slice(data.view_of())) is .Ok(text) {
+        out.content = text
+    } else {
+        out.is_binary = true
+    }
+    out
+}
+
+/// Whether `rel` is in a `.git`, whose config and hooks are programs git runs.
+priv fn is_git_internal(rel: str) -> bool {
+    for part in rel.split("/") {
+        if part.lower() == ".git" { return true }
+    }
+    false
+}
+
+/// Replaces or creates the file at once, under the write lease that keeps turns from editing it meanwhile.
+priv fn write_project_file(fx: FalqRuntime, at: ProjectPath, content: str) -> OkReply needs { std.sys.Fs } {
+    let holder = "web:${std.sync.next_unique_id()}"
+    defer std.sync.Shared.with_mutex<durable.FileGuardState, ()>(fx.file_guard) { mut g => g.release_turn(holder) }
+    if (try guard_begin_file_write(fx, holder, "workspace_write", at.real)) is .Err(e) {
+        return OkReply { ok: false, error: e.message }
+    }
+    let wrote: Result<(), std.sys.IoError> = try {
+        if std.sys.Fs.exists(at.real)? {
+            // Keeps the permission bits, unlike the other way.
+            std.sys.Fs.write(at.real, std.bytes.of_str(content))?
+        } else {
+            std.sys.Fs.make_dir_all(std.path.parent(at.real) ?? at.root)?
+            std.sys.Fs.write_atomic(at.real, content)?
+        }
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    guard_finish_file_write(fx, holder, at.real, if wrote.is_ok() { .Some(durable.content_hash64(content)) } else { .None })
+    if wrote is .Err(e) {
+        return OkReply { ok: false, error: "cannot write '${at.rel()}': ${std.text.show(e.kind)}" }
+    }
+    OkReply { ok: true }
+}
+
+// ---- raw bytes ----
+
+/// The bytes to send and with which status, or the reply that takes their place.
+priv enum RawPlan {
+    Reply { answer: http.Response }
+    Send { status: u16, start: u64, len: u64 }
+}
+
+/// What `req` gets of content `total` bytes long: nothing when it has it already, the range it asks for, or all.
+priv fn plan_raw(req: http.Request, total: u64, etag: str) -> RawPlan {
+    match http.check_conditions(req.wire(), req.rx.view_of(), .None, .Some(etag.clone())) {
+        .NotModified => return .Reply { answer: http.Response.empty(304u16) }
+        .PreconditionFailed => return .Reply { answer: http.Response.error_json(412u16, "changed", "the content is not what the request expects") }
+        .Proceed => ()
+    }
+    let unchanged = if req.header("If-Range") is .Some(seen) { http.if_range_matches(seen, .None, .Some(etag.clone())) } else { true }
+    if req.header("Range") is .Some(range) && unchanged {
+        match http.parse_byte_range(range, total) {
+            // A server may send less than was asked for; the client asks again for the rest.
+            .Satisfied(r) => return .Send { status: 206u16, start: r.start, len: std.num.min(r.len(), MAX_RAW_REPLY_BYTES) }
+            .Unsatisfiable => return .Reply { answer: http.Response.error_json(416u16, "invalid_range", "no such range").with_header("Content-Range", "bytes */${total}") }
+            _ => ()
+        }
+    }
+    if total > MAX_RAW_REPLY_BYTES {
+        return .Reply { answer: http.Response.error_json(413u16, "too_large", "content over ${MAX_RAW_REPLY_BYTES} bytes is served to Range requests only") }
+    }
+    .Send { status: 200u16, start: 0u64, len: total }
+}
+
+/// Types a browser may run scripts of when it opens them as a page.
+priv fn is_active_type(mime: str) -> bool {
+    mime == "text/html" || mime == "text/xml" || mime == "application/xml" || mime.ends_with("+xml")
+}
+
+/// `mime` in lower case without its parameters, or bytes of no known type when it is not a media type.
+priv fn plain_mime(mime: str) -> str {
+    let out = mime.split(";")[0].trim().lower()
+    let parts = out.split("/")
+    let ok = parts.len() == 2u64 && !parts[0].is_empty() && !parts[1].is_empty()
+    let raw: [u8] = out
+    for c in raw {
+        ok = ok && ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '/' || c == '-' || c == '+' || c == '.' || c == '_')
+    }
+    if ok { out } else { "application/octet-stream" }
+}
+
+/// Headers that let a page show content someone else wrote without running it.
+priv fn guard_raw(move r: http.Response, mime: str, etag: str, cache: str) -> http.Response {
+    let out = (move r)
+        .with_header("ETag", etag)
+        .with_header("Cache-Control", cache)
+        .with_header("Accept-Ranges", "bytes")
+        .with_header("X-Content-Type-Options", "nosniff")
+    if is_active_type(mime) { (move out).with_header("Content-Security-Policy", "sandbox") } else { move out }
+}
+
+priv fn raw_part(status: u16, start: u64, total: u64, mime: str, move data: Vec<u8>) -> http.Response {
+    let end = start + data.len()
+    let r = http.Response.bytes(status, move data).with_content_type(if mime.starts_with("text/") { "${mime}; charset=utf-8" } else { mime.clone() })
+    if status == 206u16 { (move r).with_header("Content-Range", "bytes ${start}-${end - 1u64}/${total}") } else { move r }
+}
+
+priv fn serve_project_file(at: ProjectPath, req: http.Request) -> http.Response needs { std.sys.Fs } fails { http.Answered } {
+    let rel = at.rel()
+    let (st, head) = try { read_regular(at.real, 0u64, SNIFF_BYTES)? } catch {
+        e => fail io_answer(e, rel)
+    }
+    let mime = mime_of(rel, head.view_of())
+    let etag = http.file_etag(st.len, st.modified)
+    let answer = match plan_raw(req, st.len, etag) {
+        .Reply { answer } => answer.clone()
+        .Send { status, start, len } => {
+            let (now, data) = try { read_regular(at.real, start, len)? } catch {
+                e => fail io_answer(e, rel)
+            }
+            if data.len() != len || http.file_etag(now.len, now.modified) != etag {
+                fail answered(409u16, "changed", "'${rel}' changed while it was read")
+            }
+            raw_part(status, start, st.len, mime, move data)
+        }
+    }
+    guard_raw(move answer, mime, etag, "private, no-cache")
+}
+
+/// The name of an uploaded file without the directories before it.
+priv fn upload_name(req: http.Request) -> str {
+    let raw = req.header("X-Filename") ?? ""
+    let decoded = ""
+    if (try std.url.decode_segment(raw, mut decoded)).is_err() {
+        decoded = raw
+    }
+    let parts = decoded.replace("\\", "/").split("/")
+    parts[parts.len() - 1u64].trim()
+}
+
+// ---- diffs ----
+
+/// `path` as patches name it: relative to `cwd` when it is in there.
+priv fn patch_name(path: str, cwd: str) -> str {
+    if is_in_root(path, cwd) && path.len() > cwd.len() { std.path.relative(cwd, path) } else { path.strip_prefix("/") ?? path.clone() }
+}
+
+/// One file's part of a patch, empty when nothing changed. `.None` as `after` stands for content that is not shown.
+priv fn file_patch(name: str, before: str, after: Option<str>) -> str {
+    let .Some(now) = after else {
+        return "diff --git a/${name} b/${name}\nBinary files a/${name} and b/${name} differ\n"
+    }
+    if now == before {
+        return ""
+    }
+    if before.len() > MAX_DIFF_BYTES || now.len() > MAX_DIFF_BYTES {
+        return file_patch(name, before, .None)
+    }
+    "diff --git a/${name} b/${name}\n${store.unified_diff(store.DiffInput { a: before.clone(), b: now.clone(), label_a: "a/${name}", label_b: "b/${name}" })}"
+}
+
+/// What `path` holds now, a missing file nothing; `.None` when that is not text or too large to compare.
+priv fn text_on_disk(path: str) -> Option<str> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? true) { .Some("") } else { read_small_text(file_key(path), MAX_DIFF_BYTES) }
+}
+
+/// A checkpoint and what the file held after it, `.None` when it is as that turn left it.
+priv struct CheckpointSpan {
+    pub from: store.CheckpointRow
+    pub until: Option<str>
+}
+
+priv fn render_spans(spans: Vec<CheckpointSpan>, cwd: str) -> DiffReply needs { std.sys.Fs } {
+    let patch = ""
+    for s in spans {
+        let after: Option<str> = if s.until is .Some(text) { .Some(text.clone()) } else { text_on_disk(s.from.path) }
+        patch.push(file_patch(patch_name(s.from.path, cwd), s.from.before_content, after))
+    }
+    DiffReply { patch: patch }
+}
+
+priv fn thread_cwd(mut s: store.Store, id: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if s.get_thread(id)? is .Some(t) { t.cwd.clone() } else { "" }
+}
+
+/// Each file `thread_id` changed as it was before the first change.
+priv fn thread_spans(mut s: store.Store, thread_id: str) -> (Vec<CheckpointSpan>, str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let seen: Set<str> = Set.new()
+    let out: Vec<CheckpointSpan> = []
+    for cp in s.list_checkpoints_for_thread(thread_id)? {
+        if seen.insert(cp.path.clone()) {
+            out.push(CheckpointSpan { from: cp.clone(), until: .None })
+        }
+    }
+    (out, thread_cwd(mut s, thread_id)?)
+}
+
+priv fn turn_spans(mut s: store.Store, turn_id: str) -> (Vec<CheckpointSpan>, str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let out: Vec<CheckpointSpan> = []
+    let cwd = ""
+    for cp in s.list_checkpoints(turn_id)? {
+        if out.is_empty() {
+            cwd = thread_cwd(mut s, cp.thread_id)?
+        }
+        out.push(CheckpointSpan { until: s.content_after_checkpoint(cp)?, from: cp.clone() })
+    }
+    (out, cwd)
+}
+
+// ---- git ----
+
+/// Runs git in `cwd` for a person who asked for just this, without the hooks, file monitor, `ssh` command and `ext::`
+/// remotes the repository names. `ssh` works with keys that need no answer.
+priv fn run_web_git(fx: FalqRuntime, cwd: str, args: Vec<str>) -> OkReply needs { std.sys.Process } {
+    if !std.path.is_abs(cwd) {
+        return OkReply { ok: false, error: "cwd must be an absolute path" }
+    }
+    let argv: Vec<str> = [
+        "-C", cwd.clone(), "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.sshCommand=ssh -oBatchMode=yes",
+        "-c", "diff.external=false", "-c", "protocol.ext.allow=never",
+    ]
+    argv.append_cloned(args)
+    let extra: Vec<str> = ["GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0"]
+    let ran = try std.sys.Process.run_status(std.sys.Command {
+        program: "git",
+        args: argv,
+        cwd: "",
+        env: .Some(agent.merge_child_env(fx.base_child_env.view_of(), extra.view_of())),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: WEB_GIT_TIMEOUT_NS,
+    })
+    match ran {
+        .Ok(out) => if out.status is .Code { code: 0u8 } {
+            OkReply { ok: true }
+        } else {
+            let said = agent.strip_ansi(if out.stderr.trim().is_empty() { out.stdout } else { out.stderr }).trim()
+            OkReply { ok: false, error: if said.is_empty() { "git failed" } else { said } }
+        }
+        .Err(_) => OkReply { ok: false, error: "git could not be run, or took too long" }
+    }
+}
+
+/// Whether git takes `name` as the name of a branch or remote, and as nothing else: no option, refspec, revision, path or
+/// URL.
+priv fn is_ref_name(name: str) -> bool {
+    if name.is_empty() || name.starts_with("-") || name.starts_with("/") || name.starts_with(".") || name.ends_with("/") || name.ends_with(".") || name == "@" {
+        return false
+    }
+    for bad in ["..", "//", "/.", "@{", ".lock/"] {
+        if name.contains(bad) { return false }
+    }
+    let raw: [u8] = name
+    for c in raw {
+        if c <= ' ' || c == 127u8 || c == '~' || c == '^' || c == ':' || c == '?' || c == '*' || c == '[' || c == '\\' { return false }
+    }
+    !name.ends_with(".lock")
+}
+
+/// Runs `args` on the paths of `body`, which git takes literally, or `everything` on the whole repository.
+priv fn git_on_paths(fx: FalqRuntime, body: GitPathsRequest, args: Vec<str>, everything: Vec<str>) -> OkReply needs { std.sys.Process } {
+    if body.all {
+        return run_web_git(fx, body.cwd, everything)
+    }
+    if body.paths.is_empty() {
+        return OkReply { ok: false, error: "name the paths, or ask for all" }
+    }
+    let argv: Vec<str> = ["--literal-pathspecs"]
+    argv.append_cloned(args)
+    argv.push("--")
+    for p in body.paths {
+        if p.is_empty() || has_nul(p) {
+            return OkReply { ok: false, error: "a path must not be empty or contain NUL" }
+        }
+        argv.push(p.clone())
+    }
+    run_web_git(fx, body.cwd, argv)
+}
+
+priv fn checkout_branch(fx: FalqRuntime, body: GitCheckoutRequest) -> OkReply needs { std.sys.Process } {
+    if !is_ref_name(body.branch) {
+        return OkReply { ok: false, error: "invalid branch name '${body.branch}'" }
+    }
+    // Unlike `checkout`, `switch` never takes the name for a path and never detaches HEAD.
+    run_web_git(fx, body.cwd, if body.create { ["switch", "-c", body.branch.clone()] } else { ["switch", body.branch.clone()] })
+}
+
+/// The branch checked out in `cwd`; `.None` outside a repository and on a detached HEAD.
+priv fn current_branch(cwd: str) -> Option<str> needs { std.sys.Fs } {
+    let repo: Option<git.Repo> = try git.open(cwd)
+    let head: Option<Option<str>> = try git.refs.head_branch(repo ?? return .None)
+    head ?? .None
+}
+
+priv fn push_branch(fx: FalqRuntime, body: GitPushRequest) -> OkReply needs { std.sys.Fs, std.sys.Process } {
+    if !body.remote.is_empty() && !is_ref_name(body.remote) {
+        return OkReply { ok: false, error: "invalid remote name '${body.remote}'" }
+    }
+    if !body.branch.is_empty() && !is_ref_name(body.branch) {
+        return OkReply { ok: false, error: "invalid branch name '${body.branch}'" }
+    }
+    if body.remote.is_empty() && body.branch.is_empty() && !body.set_upstream {
+        return run_web_git(fx, body.cwd, ["push"])
+    }
+    let branch = body.branch.clone()
+    if branch.is_empty() {
+        let .Some(head) = current_branch(body.cwd) else {
+            return OkReply { ok: false, error: "no branch is checked out in '${body.cwd}'" }
+        }
+        branch = head
+    }
+    let args: Vec<str> = ["push"]
+    if body.set_upstream {
+        args.push("--set-upstream")
+    }
+    args.push("--")
+    args.push(if body.remote.is_empty() { "origin" } else { body.remote.clone() })
+    // The full name on both sides can neither force, delete, nor mean a tag.
+    args.push("refs/heads/${branch}:refs/heads/${branch}")
+    run_web_git(fx, body.cwd, args)
 }
 
 pub layer FalqWebApiLive(
     db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
-): FalqWebApi needs { std.sys.Fs, std.sys.Clock } {
-    fn bootstrap() -> BootstrapReply {
+): FalqWebApi needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
+    fn bootstrap() -> BootstrapReply fails { http.Answered } {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
-        let (epoch, seq) = std.sync.Shared.with_mutex<agent.EventHubState, (str, u64)>(hub, { mut h =>
-            let rec = h.broker.recover(agent.APP_EVENTS_TOPIC, 0u64, h.broker.epoch)
-            (rec.pos.epoch, rec.pos.offset)
-        })
-        let (projects, threads, machines) = std.sync.Shared.with_mutex<store.Store, (Vec<store.ProjectRow>, Vec<store.ThreadRow>, Vec<store.MachineRow>)>(db_ref, { mut s =>
-            (s.list_projects() ?? [], s.list_threads(200i64) ?? [], s.list_machines() ?? [])
-        })
-        BootstrapReply {
-            epoch: epoch,
-            server_time_ms: std.sys.Clock.wall().ns / 1_000_000i64,
-            sequence: seq,
-            projects: projects,
-            threads: threads,
-            machines: machines,
+        // Before the rows: a change in between is then sent again rather than missed.
+        let (epoch, seq) = std.sync.Shared.with_mutex<agent.EventHubState, (str, u64)>(hub) { mut h =>
+            let pos = h.broker.recover(agent.APP_EVENTS_TOPIC, std.u64.MAX, "").pos
+            (pos.epoch, pos.offset)
+        }
+        let read = std.sync.Shared.with_mutex<store.Store, Result<store.WorkspaceSnapshot, bsqlite.Error>>(db_ref) { mut s => try s.workspace_snapshot(BOOTSTRAP_THREADS) }
+        match read {
+            .Ok(rows) => BootstrapReply {
+                epoch: epoch,
+                server_time_ms: wall_ms(),
+                sequence: seq,
+                projects: rows.projects.clone(),
+                threads: rows.threads.clone(),
+                machines: rows.machines.clone(),
+                models: std.sync.Shared.with_mutex<ModelCatalogCache, Vec<agent.CatalogModel>>(fx.model_cache) { mut mc => mc.catalog.merged() },
+                harnesses: installed_harnesses(fx),
+                commands: available_commands(fx),
+            }
+            .Err(e) => fail store_failed(e)
+        }
+    }
+
+    fn patch_thread(id: str, body: ThreadPatchRequest) -> ThreadPatchReply fails { http.Answered } {
+        let patch = checked_patch(body)?
+        // Published before the store is free again, so events come in the order of the writes.
+        let done = std.sync.Shared.with_mutex<store.Store, Result<Option<store.ThreadRow>, bsqlite.Error>>(db_ref) { mut s =>
+            let res = try s.update_thread_meta(id, patch)
+            if res is .Ok(.Some(row)) {
+                agent.publish_live(hub, agent.APP_EVENTS_TOPIC, "thread_updated", std.json.encode(ThreadUpdatedEvent { thread: row.clone() }))
+            }
+            res
+        }
+        match done {
+            .Ok(.Some(row)) => ThreadPatchReply { ok: true, thread: row }
+            .Ok(.None) => fail answered(404u16, "unknown_thread", "no thread '${id}'")
+            .Err(e) => fail store_failed(e)
+        }
+    }
+
+    fn patch_project(id: str, body: ProjectPatchRequest) -> ProjectReply fails { http.Answered } {
+        let old = load_project(db_ref, id)?
+        if body.name is .Some(name) && name.trim().is_empty() {
+            fail answered(400u16, "invalid_name", "a project needs a name")
+        }
+        let root = body.root_path.clone()
+        if root is .Some(path) {
+            if !std.path.is_abs(path) {
+                fail answered(400u16, "invalid_root", "root_path must be absolute")
+            }
+            if is_local(old) {
+                let real = (try std.sys.Fs.resolve(path)).ok() ?? ""
+                if !((try std.sys.Fs.stat(real)) is .Ok(st) && st.kind == .Dir) {
+                    fail answered(400u16, "invalid_root", "'${path}' is not a directory")
+                }
+                root = .Some(real)
+            }
+        }
+        let done = std.sync.Shared.with_mutex<store.Store, Result<Option<store.ProjectRow>, bsqlite.Error>>(db_ref) { mut s =>
+            let res = try s.update_project(id, body.name, root, body.default_model)
+            if res is .Ok(.Some(row)) {
+                agent.publish_live(hub, agent.APP_EVENTS_TOPIC, "project_updated", std.json.encode(ProjectUpdatedEvent { project: row.clone() }))
+            }
+            res
+        }
+        match done {
+            .Ok(.Some(row)) => ProjectReply { ok: true, project: row }
+            .Ok(.None) => fail answered(404u16, "unknown_project", "no project '${id}'")
+            .Err(e) => fail store_failed(e)
+        }
+    }
+
+    fn delete_project(id: str) -> OkReply fails { http.Answered } {
+        let done = std.sync.Shared.with_mutex<store.Store, Result<bool, bsqlite.Error>>(db_ref) { mut s =>
+            let res = try s.delete_project(id)
+            if res is .Ok(true) {
+                agent.publish_live(hub, agent.APP_EVENTS_TOPIC, "project_removed", std.json.encode(ProjectRemovedEvent { project_id: id.clone() }))
+            }
+            res
+        }
+        match done {
+            .Ok(true) => OkReply { ok: true }
+            .Ok(false) => fail answered(404u16, "unknown_project", "no project '${id}'")
+            .Err(e) => fail store_failed(e)
+        }
+    }
+
+    fn thread_diff(id: str) -> DiffReply fails { http.Answered } {
+        let read = std.sync.Shared.with_mutex<store.Store, Result<(Vec<CheckpointSpan>, str), bsqlite.Error>>(db_ref) { mut s => try thread_spans(mut s, id) }
+        match read {
+            .Ok((spans, cwd)) => render_spans(spans, cwd)
+            .Err(e) => fail store_failed(e)
+        }
+    }
+
+    fn turn_diff(turn_id: str) -> DiffReply fails { http.Answered } {
+        let read = std.sync.Shared.with_mutex<store.Store, Result<(Vec<CheckpointSpan>, str), bsqlite.Error>>(db_ref) { mut s => try turn_spans(mut s, turn_id) }
+        match read {
+            .Ok((spans, cwd)) => render_spans(spans, cwd)
+            .Err(e) => fail store_failed(e)
+        }
+    }
+
+    fn workspace_entries(project_id: str, path: Option<str>, limit: Option<u64>, depth: Option<u64>) -> WorkspaceEntriesReply fails { http.Answered } {
+        let at = project_path(db_ref, project_id, path ?? "")?
+        let st = try { std.sys.Fs.stat(at.real)? } catch {
+            e => fail io_answer(e, at.rel())
+        }
+        if st.kind != .Dir {
+            fail answered(400u16, "not_a_directory", "'${at.rel()}' is not a directory")
+        }
+        list_entries(at, limit_of(limit, MAX_ENTRIES, MAX_ENTRIES), depth ?? 1u64)
+    }
+
+    fn workspace_search(project_id: str, q: Option<str>, limit: Option<u64>) -> WorkspaceSearchReply fails { http.Answered } {
+        search_files(project_path(db_ref, project_id, "")?.root, (q ?? "").trim(), limit_of(limit, 50u64, MAX_SEARCH_HITS))
+    }
+
+    fn workspace_grep(project_id: str, q: str, limit: Option<u64>) -> WorkspaceGrepReply fails { http.Answered } {
+        let root = project_path(db_ref, project_id, "")?.root
+        if q.is_empty() {
+            return WorkspaceGrepReply { matches: [], truncated: false }
+        }
+        let m = try { regex.Matcher.compile(q, regex.CompileOptions { budget: .Runtime })? } catch {
+            regex.Refused { why, .. } => fail answered(400u16, "invalid_pattern", why)
+        }
+        grep_files(root, m, limit_of(limit, 200u64, MAX_GREP_HITS))
+    }
+
+    fn workspace_file(project_id: str, path: str) -> WorkspaceFileReply fails { http.Answered } {
+        read_project_file(project_path(db_ref, project_id, path)?)?
+    }
+
+    fn workspace_raw(project_id: str, path: str, req: http.Request) -> http.Response fails { http.Answered } {
+        serve_project_file(project_path(db_ref, project_id, path)?, req)?
+    }
+
+    fn workspace_write(body: WorkspaceWriteRequest) -> OkReply fails { http.Answered } {
+        if body.content.len() > MAX_TEXT_BYTES {
+            fail answered(413u16, "too_large", "a file may hold ${MAX_TEXT_BYTES} bytes")
+        }
+        let at = project_path(db_ref, body.project_id, body.path)?
+        if at.real == at.root || body.path.ends_with("/") {
+            fail answered(400u16, "invalid_path", "'${body.path}' does not name a file")
+        }
+        if is_git_internal(at.rel()) {
+            fail answered(403u16, "git_internal", "files in .git are git's own")
+        }
+        if (try std.sys.Fs.stat(at.real)) is .Ok(st) && st.kind != .File {
+            fail answered(400u16, "not_a_file", "'${at.rel()}' is not a regular file")
+        }
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        write_project_file(fx, at, body.content)
+    }
+
+    fn git_stage(body: GitPathsRequest) -> OkReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        git_on_paths(fx, body, ["add", "--all"], ["add", "--all", "--", ":/"])
+    }
+
+    fn git_unstage(body: GitPathsRequest) -> OkReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        // With a path even for all: a bare `reset` would also forget a merge in progress.
+        git_on_paths(fx, body, ["reset", "--quiet"], ["reset", "--quiet", "--", ":/"])
+    }
+
+    fn git_checkout(body: GitCheckoutRequest) -> OkReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        checkout_branch(fx, body)
+    }
+
+    fn git_pull(body: GitPullRequest) -> OkReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        run_web_git(fx, body.cwd, ["pull", "--ff-only", "--quiet"])
+    }
+
+    fn git_push(body: GitPushRequest) -> OkReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        push_branch(fx, body)
+    }
+
+    fn upload_raw_blob(req: http.Request) -> RawBlobReply fails { http.Answered } {
+        let data = req.body_bytes()
+        if data.is_empty() {
+            fail answered(400u16, "empty_body", "the body is the content to store")
+        }
+        let mime = plain_mime(req.header("Content-Type") ?? std.mime.sniff(data))
+        let read = std.sync.Shared.with_mutex<store.Store, Result<store.BlobMeta, bsqlite.Error>>(db_ref) { mut s => try s.put_blob(mime, upload_name(req), data, wall_ms()) }
+        match read {
+            .Ok(meta) => RawBlobReply {
+                ok: true,
+                id: meta.id.clone(),
+                sha256: meta.id.clone(),
+                mime_type: meta.mime_type.clone(),
+                size_bytes: meta.size_bytes,
+                url: "/api/v1/blobs/${meta.id}/raw",
+            }
+            .Err(e) => fail store_failed(e)
+        }
+    }
+
+    fn raw_blob(id: str, req: http.Request) -> http.Response fails { http.Answered } {
+        let read = std.sync.Shared.with_mutex<store.Store, Result<Option<store.BlobRow>, bsqlite.Error>>(db_ref) { mut s => try s.get_blob(id) }
+        match read {
+            .Ok(.Some(blob)) => {
+                let mime = plain_mime(blob.meta.mime_type)
+                let etag = "\"${blob.meta.id}\""
+                let total = blob.data.len()
+                let answer = match plan_raw(req, total, etag) {
+                    .Reply { answer } => answer.clone()
+                    .Send { status, start, len } => raw_part(status, start, total, mime, blob.data.slice(start, start + len))
+                }
+                guard_raw(move answer, mime, etag, "public, max-age=31536000, immutable")
+            }
+            .Ok(.None) => fail answered(404u16, "unknown_blob", "no blob '${id}'")
+            .Err(e) => fail store_failed(e)
         }
     }
 }

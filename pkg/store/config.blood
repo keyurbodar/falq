@@ -64,6 +64,24 @@ pub struct AgentConfig {
     pub max_tool_steps: u64 = 24u64
 }
 
+/// `[extensions.<id>]`: what the user sets for one extension.
+@derive(std.Json, Eq, Show)
+pub struct ExtensionSettingsConfig {
+    /// Overrides the manifest's `enabled` when set.
+    pub enabled: Option<bool> = .None
+    /// `[extensions.<id>.settings]` as a JSON object with sorted keys.
+    pub settings_json: str = "{}"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ExtensionsConfig {
+    /// Directories to look for extensions in, besides the built-in ones.
+    pub paths: Vec<str> = []
+    /// The ids of extensions to switch off, whatever else enables them.
+    pub disabled: Vec<str> = []
+    pub per_extension: Map<str, ExtensionSettingsConfig> = Map.new()
+}
+
 @derive(std.Json, Eq, Show)
 pub struct Config {
     pub data_dir: str = ".falq"
@@ -72,6 +90,7 @@ pub struct Config {
     pub providers: Map<str, ProviderConfig> = Map.new()
     pub harnesses: Map<str, HarnessConfig> = Map.new()
     pub pricing: Map<str, ModelPriceConfig> = Map.new()
+    pub extensions: ExtensionsConfig = ExtensionsConfig {}
 }
 
 pub fn Config.default_config() -> Config {
@@ -142,6 +161,48 @@ priv fn tbl_str_map(tbl: toml.Value, key: str) -> Map<str, str> {
 
 priv fn tbl_i64(tbl: toml.Value, key: str, fallback: i64) -> i64 {
     if tbl.get_int(key) is .Some(v) { v } else { fallback }
+}
+
+/// `v` as JSON, the keys of every table sorted so that equal settings are equal text. A date keeps its TOML spelling, and
+/// `nan` and `inf` become `null`.
+priv fn toml_to_json(v: toml.Value) -> std.json.Value {
+    match v {
+        .Str { v: text } => .Str { value: text.clone() }
+        .Int { v: n } => std.json.Value.from_i64(n)
+        .Float { v: n } => std.json.Value.from_f64(n)
+        .Bool { v: b } => .Bool { value: b }
+        .DateTime { raw, .. } => .Str { value: raw.clone() }
+        .Array { items } => {
+            let out: Vec<std.json.Value> = [toml_to_json(item) for item in items]
+            .List { items: move out.items }
+        }
+        .Table { entries } => {
+            let keys = [e.key.clone() for e in entries]
+            keys.sort()
+            let out = std.json.object()
+            for k in keys {
+                if v.get(k) is .Some(member) {
+                    out.push(k, toml_to_json(member))
+                }
+            }
+            out.finish()
+        }
+    }
+}
+
+priv fn parse_extensions(t: toml.Value) -> ExtensionsConfig {
+    let per_extension: Map<str, ExtensionSettingsConfig> = Map.new()
+    if t is .Table(entries) {
+        for e in entries {
+            if e.value is .Table(_) {
+                per_extension.insert(e.key.clone(), ExtensionSettingsConfig {
+                    enabled: e.value.get_bool("enabled"),
+                    settings_json: if e.value.get_table("settings") is .Some(st) { toml_to_json(st).encode() } else { "{}" },
+                })
+            }
+        }
+    }
+    ExtensionsConfig { paths: tbl_str_vec(t, "paths"), disabled: tbl_str_vec(t, "disabled"), per_extension: per_extension }
 }
 
 pub fn Config.parse_toml(src: str) -> Config fails { toml.Error } {
@@ -252,6 +313,7 @@ pub fn Config.parse_toml(src: str) -> Config fails { toml.Error } {
         providers: providers,
         harnesses: harnesses,
         pricing: pricing,
+        extensions: if root.get_table("extensions") is .Some(et) { parse_extensions(et) } else { ExtensionsConfig {} },
     }
 }
 
@@ -416,9 +478,40 @@ priv fn pick_u64(base: u64, overlay: u64, default: u64) -> u64 {
     if overlay != default { overlay } else { base }
 }
 
+/// `base` followed by what only `overlay` has.
+priv fn union_strs(base: Vec<str>, overlay: Vec<str>) -> Vec<str> {
+    let out = base.clone()
+    for s in overlay {
+        if !out.contains(s) {
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+/// Adds the paths and disabled ids of `overlay` to those of `base`. For one extension, `overlay` wins only with what it
+/// sets, so that switching an extension off in one layer keeps the settings of another.
+priv fn merge_extensions(base: ExtensionsConfig, overlay: ExtensionsConfig) -> ExtensionsConfig {
+    let per_extension = base.per_extension.clone()
+    for id in overlay.per_extension.keys_view() {
+        if overlay.per_extension.lookup_str(id) is .Some(over) {
+            let under = base.per_extension.get_cloned(id) ?? ExtensionSettingsConfig {}
+            per_extension.insert(id.clone(), ExtensionSettingsConfig {
+                enabled: if over.enabled.is_some() { over.enabled } else { under.enabled },
+                settings_json: pick_str(under.settings_json, over.settings_json, "{}"),
+            })
+        }
+    }
+    ExtensionsConfig {
+        paths: union_strs(base.paths, overlay.paths),
+        disabled: union_strs(base.disabled, overlay.disabled),
+        per_extension: per_extension,
+    }
+}
+
 /// Layers `overlay` on `base`: a scalar in `overlay` that differs from its default wins, the
 /// `providers`, `harnesses` and `pricing` maps merge by key with `overlay` winning a collision, and
-/// a non-empty `overlay.agent.fallback_models` replaces the base list.
+/// a non-empty `overlay.agent.fallback_models` replaces the base list. See [[merge_extensions]] for `extensions`.
 pub fn Config.merge(base: Config, overlay: Config) -> Config {
     let ds = ServerConfig {}
     let da = AgentConfig {}
@@ -467,6 +560,7 @@ pub fn Config.merge(base: Config, overlay: Config) -> Config {
         providers: providers,
         harnesses: harnesses,
         pricing: pricing,
+        extensions: merge_extensions(base.extensions, overlay.extensions),
     }
 }
 

@@ -123,11 +123,16 @@ within() {
 # http METHOD PATH [JSON]: sets STATUS and BODY; sends $TOKEN as the bearer unless it is empty.
 TOKEN="$ACCESS_KEY"
 http() {
-  local args=(-sS --noproxy '*' --max-time 10 -X "$1" -o "$TMP/body" -w '%{http_code}')
+  local method="$1" path="$2"
+  local args=(-sS --noproxy '*' --max-time 10 -X "$method" -o "$TMP/body" -w '%{http_code}')
   [[ -n "$TOKEN" ]] && args+=(-H "Authorization: Bearer $TOKEN")
-  [[ $# -ge 3 ]] && args+=(-H 'Content-Type: application/json' --data-binary "$3")
+  if [[ $# -ge 3 ]]; then
+    args+=(-H 'Content-Type: application/json' --data-binary "$3")
+    shift 3
+    for h in "$@"; do args+=(-H "$h"); done
+  fi
   : >"$TMP/body"
-  STATUS="$(curl "${args[@]}" "$BASE$2")" || STATUS="000"
+  STATUS="$(curl "${args[@]}" "$BASE$path")" || STATUS="000"
   BODY="$(cat "$TMP/body")"
 }
 
@@ -347,9 +352,33 @@ check "a turn on the remote thread settles" within 10000 sse_settled remote done
 http GET /api/v1/threads/e2e-remote
 expect_json "its read_file ran on the node, through the tunnel" "any('marker-$RUN_ID' in e['text'] for e in d['events'] if e['author']=='assistant')"
 
+echo "TOP-SECRET-OUTSIDE-$RUN_ID" >"$TMP/outside-secret.txt"
+make_thread e2e-remote-esc e2e-node || true
+sse_open remote_esc e2e-remote-esc || true
+http POST /api/v1/threads/e2e-remote-esc/send "{\"prompt\":\"REMOTE ../outside-secret.txt\",\"op_id\":\"op-remote-escape\"}"
+check "remote escape attempt settles cleanly" within 10000 sse_settled remote_esc done
+http GET /api/v1/threads/e2e-remote-esc
+expect_json "FALQ_NODE_ROOT confines remote read_file over the tunnel" "not any('TOP-SECRET-OUTSIDE-$RUN_ID' in e['text'] for e in d['events'] if e['author']=='assistant')"
+
 kill -KILL "$NODE_PID" 2>/dev/null || true
 wait "$NODE_PID" 2>/dev/null || true
 check "e2e-node goes offline within 5 s of being killed" within 5000 machine_is offline
+
+# ---- 4b. webhooks ----
+
+section 4b "inbound HMAC webhooks and secret redaction"
+http POST /api/v1/webhooks '{"id":"wh-e2e","name":"e2e","secret":"whsec-e2e-top-secret","thread_id":"e2e-chat","prompt_template":"hook:{{body}}","enabled":true}'
+expect_json "POST /api/v1/webhooks registers a webhook" 'd["ok"]'
+http GET /api/v1/webhooks
+expect_json "GET /api/v1/webhooks redacts plaintext secret" "not any('whsec-e2e-top-secret' in str(w) for w in d['webhooks'])"
+WH_BODY='{"event":"ping"}'
+WH_SIG="$(python3 -c 'import hmac,hashlib,sys; print("sha256="+hmac.new(b"whsec-e2e-top-secret", sys.argv[1].encode(), hashlib.sha256).hexdigest())' "$WH_BODY")"
+TOKEN=""
+http POST /api/v1/webhooks/wh-e2e "$WH_BODY" "X-Hub-Signature-256: sha256=deadbeef"
+check "inbound webhook with bad HMAC is rejected with 401" test "$STATUS" = "401"
+http POST /api/v1/webhooks/wh-e2e "$WH_BODY" "X-Hub-Signature-256: $WH_SIG"
+check "inbound webhook with valid HMAC succeeds without bearer token" test "$STATUS" = "200"
+TOKEN="$ACCESS_KEY"
 
 # ---- 5. shutdown ----
 

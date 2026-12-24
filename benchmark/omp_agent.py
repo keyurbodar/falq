@@ -23,6 +23,10 @@ from typing import Any, Literal
 
 from pydantic import AliasChoices, Field
 
+from harbor.agents.agent_auth_resolution import (
+    ModelConnectionSpec,
+    ProviderAccess,
+)
 from harbor.agents.capabilities import AgentCapabilities
 from harbor.agents.installed.base import (
     BaseInstalledAgent,
@@ -30,6 +34,7 @@ from harbor.agents.installed.base import (
 )
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
+from harbor.models.model_api_format import ModelApiFormat
 
 CUSTOM_PROVIDER_ID = "harbor-custom"
 
@@ -135,6 +140,20 @@ class OmpAgent(BaseInstalledAgent):
         base_url=True,
         reasoning_effort=True,
     )
+    MODEL_CONNECTION = ModelConnectionSpec(
+        agent_provider_access=ProviderAccess(
+            api_key_candidate_names=["OPENCODE_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"],
+            base_url_candidate_names=["OMP_BASE_URL", "ANTHROPIC_BASE_URL", "OPENAI_BASE_URL"],
+        ),
+        api_key_destination_names={"default": "OMP_API_KEY"},
+        base_url_destination_names={"default": "OMP_BASE_URL"},
+        supported_api_formats=[
+            ModelApiFormat.OPENAI_CHAT_COMPLETIONS,
+            ModelApiFormat.OPENAI_RESPONSES,
+            ModelApiFormat.ANTHROPIC_MESSAGES,
+            ModelApiFormat.GOOGLE_GENERATE_CONTENT,
+        ],
+    )
     options_model = OmpOptions
     options: OmpOptions
 
@@ -185,16 +204,32 @@ class OmpAgent(BaseInstalledAgent):
         provider, bare_model = _split_model(model)
         effort = (self.options.reasoning_effort or "medium").strip().lower()
 
-        base_url = getattr(self, "_base_url", None) or os.environ.get("OMP_BASE_URL") or ""
-        api_key_name = getattr(self, "_model_api_key_name", None) or (
-            "OPENCODE_API_KEY"
-            if "opencode.ai" in base_url
-            else ("ANTHROPIC_API_KEY" if provider == "anthropic" else "OPENAI_API_KEY")
+        access = getattr(self, "model_connection", None)
+        access_env = dict(getattr(access, "env", None) or {})
+        base_url = (
+            getattr(access, "execution_base_url", None)
+            or getattr(self, "_base_url", None)
+            or access_env.get("OMP_BASE_URL")
+            or os.environ.get("OMP_BASE_URL")
+            or ""
         )
-        api_fmt = getattr(self, "_model_api_format", None)
+        api_key_name = (
+            "OMP_API_KEY"
+            if access_env.get("OMP_API_KEY")
+            else (
+                getattr(self, "_model_api_key_name", None)
+                or (
+                    "OPENCODE_API_KEY"
+                    if "opencode.ai" in base_url
+                    else ("ANTHROPIC_API_KEY" if provider == "anthropic" else "OPENAI_API_KEY")
+                )
+            )
+        )
+        api_fmt = getattr(access, "model_api_format", None) or getattr(self, "_model_api_format", None)
         api_fmt_str = getattr(api_fmt, "value", api_fmt) if api_fmt is not None else None
 
         env: dict[str, str] = {
+            **access_env,
             "HOME": "/tmp/omp-eval/home",
             "OMP_CONFIG_DIR": "/tmp/omp-eval/home/.omp",
         }

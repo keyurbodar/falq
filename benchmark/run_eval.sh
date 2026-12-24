@@ -194,13 +194,15 @@ run_one() {
         )
         ;;
       omp)
-        model_arg="anthropic/${bare_model}"
+        local omp_fmt="openai_chat_completions"
+        [[ "$bare_model" == muse-* ]] && omp_fmt="openai_responses"
+        model_arg="opencode-go/${bare_model}"
         agent_args=(
           --agent "benchmark.omp_agent:OmpAgent"
           --effort "$effort"
-          --base-url "https://opencode.ai/inference/go/anthropic"
+          --base-url "https://opencode.ai/inference/go/openai/v1"
           --api-key-name OPENCODE_API_KEY
-          --api-format anthropic_messages
+          --api-format "$omp_fmt"
         )
         ;;
       *)

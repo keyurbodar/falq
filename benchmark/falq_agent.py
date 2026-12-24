@@ -20,6 +20,10 @@ from typing import Annotated, Any, Literal
 
 from pydantic import AliasChoices, Field
 
+from harbor.agents.agent_auth_resolution import (
+    ModelConnectionSpec,
+    ProviderAccess,
+)
 from harbor.agents.capabilities import AgentCapabilities
 from harbor.agents.installed.base import (
     BaseInstalledAgent,
@@ -27,6 +31,7 @@ from harbor.agents.installed.base import (
 )
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
+from harbor.models.model_api_format import ModelApiFormat
 
 VALID_REASONING_LEVELS = frozenset({"minimal", "low", "medium", "high", "xhigh", "max"})
 
@@ -149,6 +154,20 @@ class FalqAgent(BaseInstalledAgent):
         base_url=True,
         reasoning_effort=True,
     )
+    MODEL_CONNECTION = ModelConnectionSpec(
+        agent_provider_access=ProviderAccess(
+            api_key_candidate_names=["OPENCODE_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "FALQ_API_KEY"],
+            base_url_candidate_names=["FALQ_BASE_URL", "ANTHROPIC_BASE_URL", "OPENAI_BASE_URL"],
+        ),
+        api_key_destination_names={"default": "FALQ_API_KEY"},
+        base_url_destination_names={"default": "FALQ_BASE_URL"},
+        supported_api_formats=[
+            ModelApiFormat.OPENAI_CHAT_COMPLETIONS,
+            ModelApiFormat.OPENAI_RESPONSES,
+            ModelApiFormat.ANTHROPIC_MESSAGES,
+            ModelApiFormat.GOOGLE_GENERATE_CONTENT,
+        ],
+    )
     options_model = FalqOptions
     options: FalqOptions
 
@@ -224,8 +243,18 @@ class FalqAgent(BaseInstalledAgent):
         provider, bare = _infer_provider(model)
         prov_name = (os.environ.get("FALQ_PROVIDER", "") or provider).strip().lower()
 
-        harbor_base_url = getattr(self, "_base_url", None) or os.environ.get("FALQ_BASE_URL", "")
-        harbor_fmt = getattr(self, "_model_api_format", None)
+        access = getattr(self, "model_connection", None)
+        access_env = dict(getattr(access, "env", None) or {})
+        harbor_base_url = (
+            getattr(access, "execution_base_url", None)
+            or getattr(self, "_base_url", None)
+            or access_env.get("FALQ_BASE_URL")
+            or os.environ.get("FALQ_BASE_URL", "")
+        )
+        harbor_fmt = (
+            getattr(access, "model_api_format", None)
+            or getattr(self, "_model_api_format", None)
+        )
         harbor_fmt_str = getattr(harbor_fmt, "value", harbor_fmt) if harbor_fmt is not None else ""
         wire_kind = os.environ.get("FALQ_PROVIDER_KIND", "")
         if not wire_kind:
@@ -253,7 +282,11 @@ class FalqAgent(BaseInstalledAgent):
                 resolved_base_url = "https://opencode.ai/inference/go/anthropic/v1"
 
         model_arg = f"{prov_name}/{bare}"
-        key_env = getattr(self, "_model_api_key_name", None) or _api_key_env_name(prov_name)
+        key_env = (
+            "FALQ_API_KEY"
+            if access_env.get("FALQ_API_KEY")
+            else (getattr(self, "_model_api_key_name", None) or _api_key_env_name(prov_name))
+        )
 
         cfg_template = _render_falq_config(
             model_name=model,
@@ -268,6 +301,7 @@ class FalqAgent(BaseInstalledAgent):
         await environment.upload_file(str(local_tpl), "/tmp/falq-eval/config.template.toml")
 
         env: dict[str, str] = {
+            **access_env,
             "FALQ_CONFIG": "/tmp/falq-eval/config.toml",
             "FALQ_DB": "/tmp/falq-eval/falq.db",
             "HOME": "/tmp/falq-eval/home",

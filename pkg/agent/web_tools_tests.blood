@@ -109,6 +109,44 @@ test "run_web_fetch converts html, passes other text through and refuses binary 
     }
 }
 
+priv fn brotli_route(url: str, body: [u8]) -> http.StubRoute fails { http.InvalidHeader } {
+    let headers = typed_headers("text/plain")?
+    headers.set("content-encoding", "br")?
+    http.StubRoute.ok(.Get, .Url { url: url.clone() }, 200u16, headers, body.to_vec())
+}
+
+test "run_web_fetch asks for brotli, unpacks it and refuses damaged data" {
+    let packed: Vec<u8> = b"\x8b\x05\x80hello world\x0a\x03".to_vec()
+    let config = http.ClientStubConfig.empty()
+        .with_route(brotli_route("https://a.test/br", packed)?)
+        .with_route(brotli_route("https://a.test/cut", packed.view_of()[0u64..8u64])?)
+        .with_chunk_size(4u64)
+    provide { http.Client.Stub(config) } {
+        let page = run_web_fetch(WebFetchRequest { url: "https://a.test/br" })?
+        assert page.content == "hello world\n" && !page.truncated
+        // The byte cap counts unpacked bytes.
+        let short = run_web_fetch(WebFetchRequest { url: "https://a.test/br", max_bytes: 5u64 })?
+        assert short.content == "hello" && short.truncated
+        let damaged = try run_web_fetch(WebFetchRequest { url: "https://a.test/cut" })
+        assert damaged is .Err(e) && e.message.contains("brotli")
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "is_private_web_host knows every reserved block and leaves its neighbours public" {
+    for host in ["10.255.255.255", "100.64.0.1", "100.127.255.255", "127.9.9.9", "169.254.1.1", "172.16.0.0", "172.31.255.255", "192.0.2.7", "192.168.9.9", "198.19.0.1", "203.0.113.5", "224.0.0.1", "255.255.255.255", "[::1]", "::", "fc00::1", "fdff::1", "fe80::1", "ff02::1", "2001:db8::1", "::ffff:10.0.0.1"] {
+        assert is_private_web_host(host)
+    }
+    for host in ["9.255.255.255", "11.0.0.0", "100.63.255.255", "100.128.0.0", "172.15.255.255", "172.32.0.1", "192.167.1.1", "198.20.0.1", "8.8.8.8", "2606:4700::1111", "example.com", "10.example.com"] {
+        assert !is_private_web_host(host)
+    }
+    let table = reserved_nets()
+    for net in RESERVED_NETS {
+        assert (try trie.IpNet.parse(net)).is_ok()
+    }
+    assert table.len() == RESERVED_NETS.len()
+}
+
 test "run_web_fetch cuts at max_bytes and max_chars without splitting a character" {
     let body = "é漢".repeat(100u64)
     let config = http.ClientStubConfig.empty().with_route(page_route("https://a.test/t", "text/plain", body)?)

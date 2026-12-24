@@ -295,11 +295,17 @@ test "fuzzy edit: trailing whitespace and CRLF differences match, and the file k
     assert r.start_line == 1u64 && r.end_line == 2u64 && !r.warning.is_empty()
 
     let crlf = apply_fuzzy_edit("one\r\ntwo\r\nthree\r\n", "one\ntwo", "one\nTWO\nextra")?
-    assert crlf.match_kind == .TrimTrailing && crlf.updated == "one\r\nTWO\r\nextra\r\nthree\r\n"
+    assert crlf.match_kind == .Exact && crlf.updated == "one\r\nTWO\r\nextra\r\nthree\r\n"
     let at_end = apply_fuzzy_edit("one\r\ntwo", "one\ntwo", "one\n2")?
     assert at_end.updated == "one\r\n2"
     let cut = apply_fuzzy_edit("a \nb \nc\n", "a\nb\n", "")?
     assert cut.updated == "c\n"
+}
+
+test "fuzzy edit: typographic characters match their plain forms" {
+    let r = apply_fuzzy_edit("say(\u{201C}hi\u{201D})\nend\n", "say(\"hi\")", "say(\"bye\")")?
+    assert r.match_kind == .Unicode && r.updated == "say(\"bye\")\nend\n"
+    assert r.start_line == 1u64 && r.end_line == 1u64 && !r.warning.is_empty()
 }
 
 test "fuzzy edit: irregular indentation keeps each line's own indent" {

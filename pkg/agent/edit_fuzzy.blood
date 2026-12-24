@@ -1,5 +1,6 @@
-/// Resilient text edits: a ladder of ever looser matches for the text an edit replaces, a guard for
-/// generated files, and a delimiter check on the result. Pure functions; callers own the file I/O.
+/// Resilient text edits: a ladder of ever looser matches for the text an edit replaces (`pkg/diff`'s, then a
+/// different indent, then a similar block), unified patches, three-way merges, a guard for generated files, and a
+/// delimiter check on the result. Only [[apply_unified_patch_file]] and [[merge_into_file]] touch the disk.
 namespace agent
 
 /// Similarity a fuzzy window needs, in thousandths.
@@ -19,8 +20,11 @@ priv const GENERATED_HEAD_LINES: u64 = 15u64
 /// The rung of the ladder that found the text, strictest first.
 @derive(std.Json, Eq, Show, Copy)
 pub enum EditMatchKind {
+    /// Equal, though the line endings may differ (CRLF against LF).
     Exact,
-    /// Equal but for trailing whitespace (including CRLF against LF).
+    /// Equal but for typographic quotes, dashes and spaces.
+    Unicode,
+    /// Equal but for trailing whitespace.
     TrimTrailing,
     /// Equal but for whitespace around each line, indented irregularly.
     TrimBoth,
@@ -76,34 +80,6 @@ priv fn ambiguity_message(content: str, starts: [u64], how: str, fix: str) -> st
         out.push("\n\n... and ${starts.len() - PREVIEW_MAX_MATCHES} more")
     }
     out
-}
-
-priv fn apply_exact(content: str, old_text: str, new_text: str, replace_all: bool) -> Option<FuzzyEditResult> fails { ToolError } {
-    let hits: Vec<u64> = []
-    let starts: Vec<u64> = []
-    let line: u64 = 1u64
-    let from: u64 = 0u64
-    while (try content.find_from(old_text, from)).ok() is .Some(at) {
-        line += count_newlines(content, from, at)
-        hits.push(at)
-        starts.push(line)
-        line += count_newlines(content, at, at + old_text.len())
-        from = at + old_text.len()
-    }
-    if hits.is_empty() {
-        return .None
-    }
-    if hits.len() > 1u64 && !replace_all {
-        fail fuzzy_edit_error(ambiguity_message(content, starts.view_of(), "exact", AMBIGUITY_FIX))
-    }
-    let last = starts[starts.len() - 1u64]
-    .Some(FuzzyEditResult {
-        updated: content.replace(old_text, new_text),
-        match_kind: .Exact,
-        start_line: starts[0u64],
-        end_line: last + count_newlines(old_text, 0u64, old_text.len() - 1u64),
-        warning: "",
-    })
 }
 
 priv fn same_untrailed(a: str, b: str) -> bool {
@@ -220,8 +196,9 @@ priv fn fit_new_lines(old_lines: [str], file_lines: [str], new_lines: [str]) -> 
     out
 }
 
-/// Whether one indent was added to, or removed from, every non-blank line.
-priv fn is_uniform_shift(old_lines: [str], file_lines: [str]) -> bool {
+/// How `file_lines` differ from `old_lines`, which they equal once trimmed: not at the start of any line, by one
+/// indent added to or removed from every non-blank line, or irregularly.
+priv fn indent_match_kind(old_lines: [str], file_lines: [str]) -> EditMatchKind {
     let shift: Option<(str, bool)> = .None
     for i in 0u64..old_lines.len() {
         if old_lines[i].trim_view().is_empty() {
@@ -232,36 +209,33 @@ priv fn is_uniform_shift(old_lines: [str], file_lines: [str]) -> bool {
         let added = b.len() >= a.len()
         let (long, short) = if added { (b, a) } else { (a, b) }
         if !long.ends_with(short) {
-            return false
+            return .TrimBoth
         }
         let extra = long[0u64..long.len() - short.len()].clone()
         if shift is .Some(s) {
             if s.0 != extra || s.1 != added {
-                return false
+                return .TrimBoth
             }
         } else {
             shift = .Some((extra, added))
         }
     }
-    true
+    if shift is .Some(s) && !s.0.is_empty() { .IndentAdjusted } else { .TrimTrailing }
 }
 
-priv fn window_matches(lines: [str], at: u64, old_lines: [str], trimmed: bool) -> bool {
-    for i in 0u64..old_lines.len() {
-        let same = if trimmed { same_trimmed(lines[at + i], old_lines[i]) } else { same_untrailed(lines[at + i], old_lines[i]) }
-        if !same {
-            return false
-        }
-    }
-    true
-}
-
-/// 0-based first lines of the non-overlapping windows equal to `old_lines` but for whitespace.
-priv fn matching_windows(lines: [str], old_lines: [str], trimmed: bool) -> Vec<u64> {
+/// 0-based first lines of the non-overlapping windows equal to `old_lines` but for whitespace around each line.
+priv fn trimmed_windows(lines: [str], old_lines: [str]) -> Vec<u64> {
     let out: Vec<u64> = []
     let at: u64 = 0u64
     while at + old_lines.len() <= lines.len() {
-        if window_matches(lines, at, old_lines, trimmed) {
+        let same = for i in 0u64..old_lines.len() {
+            if !same_trimmed(lines[at + i], old_lines[i]) {
+                break false
+            }
+        } else {
+            true
+        }
+        if same {
             out.push(at)
             at += old_lines.len()
         } else {
@@ -398,16 +372,73 @@ priv fn replace_windows(lines: [str], hits: [u64], old_lines: [str], new_text: s
     std.text.join(pieces, "\n")
 }
 
+priv fn ambiguous_unless_all(content: str, starts: [u64], how: str, replace_all: bool) fails { ToolError } {
+    if starts.len() > 1u64 && !replace_all {
+        fail fuzzy_edit_error(ambiguity_message(content, starts, how, AMBIGUITY_FIX))
+    }
+}
+
+/// Whether every span starts at the start of a line and ends at the end of one.
+priv fn spans_whole_lines(content: str, spans: [diff.MatchSpan]) -> bool {
+    for m in spans {
+        let starts = m.start == 0u64 || content.byte(m.start - 1u64) == '\n'
+        let ends = m.end == content.len() || content.byte(m.end) == '\n' || content.byte(m.end) == '\r' || content.byte(m.end - 1u64) == '\n'
+        if !starts || !ends {
+            return false
+        }
+    }
+    true
+}
+
+/// The edit at the matches `pkg/diff` finds: exact, typographic or trailing-whitespace; `.None` when it finds none.
+priv fn apply_diff_match(content: str, old_text: str, new_text: str, replace_all: bool) -> Option<FuzzyEditResult> fails { ToolError } {
+    let found = diff.edit_matches(content, old_text)
+    let (kind, how, warning) = match found.tier {
+        .None => return .None
+        .Exact => (EditMatchKind.Exact, "exact", "")
+        .Unicode => (EditMatchKind.Unicode, "typographic", "matched ignoring typographic quotes, dashes and spaces")
+        .Trailing => (EditMatchKind.TrimTrailing, "whitespace-insensitive", "matched ignoring trailing whitespace")
+    }
+    if kind != .Exact && old_text.trim_view().is_empty() {
+        return .None
+    }
+    let starts: Vec<u64> = Vec.with_capacity(found.spans.len())
+    let line: u64 = 1u64
+    let from: u64 = 0u64
+    for m in found.spans {
+        line += count_newlines(content, from, m.start)
+        from = m.start
+        starts.push(line)
+    }
+    ambiguous_unless_all(content, starts.view_of(), how, replace_all)?
+    let last = found.spans[found.spans.len() - 1u64]
+    // A loose match of whole lines is fitted line by line, so the context it repeats keeps the file's own text.
+    let updated = if kind != .Exact && spans_whole_lines(content, found.spans.view_of()) {
+        let hits = [no - 1u64 for no in starts]
+        let old_lines = hashline_split(old_text)
+        replace_windows(content.split("\n").view_of(), hits.view_of(), old_lines.view_of(), new_text, old_text.ends_with("\n"))
+    } else {
+        std.bytes.Bytes.into_str_lossy(diff.edit_apply(content, old_text, new_text, replace_all))
+    }
+    .Some(FuzzyEditResult {
+        updated: updated,
+        match_kind: kind,
+        start_line: starts[0u64],
+        end_line: line + count_newlines(content, last.start, last.end - 1u64),
+        warning: warning,
+    })
+}
+
 /// Replaces `old_text` in `content` with `new_text`, trying each [[EditMatchKind]] in turn and
 /// stopping at the first that matches. Several matches fail with a preview of each, unless
-/// `replace_all` is set; a fuzzy match must always be the only close one. Past `Exact`, matches are
-/// whole lines, unchanged context lines keep the file's own text, and the file's indent and line
-/// endings are applied to the new lines.
+/// `replace_all` is set; a fuzzy match must always be the only close one. A loose match of whole lines
+/// keeps the file's own text on unchanged context lines, and the file's indent and line endings are
+/// applied to the new lines.
 pub fn apply_fuzzy_edit(content: str, old_text: str, new_text: str, replace_all: bool = false) -> FuzzyEditResult fails { ToolError } {
     if old_text.is_empty() {
         fail fuzzy_edit_error("old_text is empty")
     }
-    if apply_exact(content, old_text, new_text, replace_all)? is .Some(r) {
+    if apply_diff_match(content, old_text, new_text, replace_all)? is .Some(r) {
         return r
     }
     if old_text.trim_view().is_empty() {
@@ -415,27 +446,25 @@ pub fn apply_fuzzy_edit(content: str, old_text: str, new_text: str, replace_all:
     }
     let lines = content.split("\n")
     let old_lines = hashline_split(old_text)
+    let hits = trimmed_windows(lines.view_of(), old_lines.view_of())
     let kind: EditMatchKind = .TrimTrailing
     let warning = "matched ignoring trailing whitespace"
-    let hits = matching_windows(lines.view_of(), old_lines.view_of(), false)
-    if hits.is_empty() {
-        hits = matching_windows(lines.view_of(), old_lines.view_of(), true)
-        kind = .IndentAdjusted
-        warning = "matched with a different indent; new_text was re-indented to fit the file"
-        for h in hits {
-            if !is_uniform_shift(old_lines.view_of(), lines.view_of()[h..h + old_lines.len()]) {
+    for h in hits {
+        match indent_match_kind(old_lines.view_of(), lines.view_of()[h..h + old_lines.len()]) {
+            .TrimBoth => {
                 kind = .TrimBoth
                 warning = "matched ignoring leading and trailing whitespace; the file's indent was kept"
+                break
             }
+            .IndentAdjusted => {
+                kind = .IndentAdjusted
+                warning = "matched with a different indent; new_text was re-indented to fit the file"
+            }
+            _ => {}
         }
     }
-    if hits.len() > 1u64 && !replace_all {
-        let starts: Vec<u64> = []
-        for h in hits {
-            starts.push(h + 1u64)
-        }
-        fail fuzzy_edit_error(ambiguity_message(content, starts.view_of(), "whitespace-insensitive", AMBIGUITY_FIX))
-    }
+    let starts = [h + 1u64 for h in hits]
+    ambiguous_unless_all(content, starts.view_of(), "whitespace-insensitive", replace_all)?
     if hits.is_empty() {
         let .Some((at, score)) = best_fuzzy_window(content, lines.view_of(), old_lines.view_of())? else {
             fail fuzzy_edit_error("old_text not found, and no block is at least ${FUZZY_ACCEPT / 10u64}% similar; re-read the file and copy the exact text")
@@ -451,6 +480,103 @@ pub fn apply_fuzzy_edit(content: str, old_text: str, new_text: str, replace_all:
         end_line: hits[hits.len() - 1u64] + old_lines.len(),
         warning: warning,
     }
+}
+
+priv const PATCH_TOOL: str = "apply_patch"
+
+priv fn patch_error(message: str) -> ToolError {
+    ToolError { tool: PATCH_TOOL, message: message.clone() }
+}
+
+/// `base` with the unified `patch` applied. Every context and deleted line must match the file at the line its hunk
+/// names, or nothing is applied.
+pub fn apply_unified_patch(base: str, patch: str) -> str fails { ToolError } {
+    let out = try {
+        diff.apply_unified(base, patch)?
+    } catch {
+        diff.PatchError.NotAPatch => fail patch_error("the patch has no @@ hunk")
+        diff.PatchError.BadHunk { at } => fail patch_error("patch line ${at + 1u64}: malformed hunk, or its line counts do not match its header")
+        diff.PatchError.Mismatch { at } => fail patch_error("patch line ${at + 1u64} does not match the file at the line its hunk names; re-read the file and rebuild the patch")
+        diff.PatchError.MultiFile { at } => fail patch_error("patch line ${at + 1u64} starts a second file; send one patch per file")
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// The text of a file a patch or merge rewrites, refusing generated files and lockfiles. A missing file reads as
+/// empty, so a patch can create one.
+priv fn read_patch_target(path: str, allow_generated: bool) -> str needs { std.sys.Fs } fails { ToolError } {
+    let text = try {
+        if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path)? } else { "" }
+    } catch {
+        std.sys.IoError { .. } => fail patch_error("failed to read '${path}'")
+        std.Malformed { .. } => fail patch_error("'${path}' is not valid utf-8")
+    }
+    if !allow_generated && check_generated_file(path, text) is .Some(why) {
+        fail patch_error("refused to patch '${path}': ${why} (set allow_generated: true to override)")
+    }
+    text
+}
+
+/// Writes `after` and answers the diff from `before`, with a warning when the change broke the syntax.
+priv fn write_patched(path: str, before: str, after: str, grammar_dirs: [str]) -> str needs { std.sys.Fs } fails { ToolError } {
+    if (try std.sys.write_text(path, after)) is .Err(_) {
+        fail patch_error("failed to write '${path}'")
+    }
+    edit_reply(FileChange { path: path.clone(), before: before.clone(), after: after.clone() }, grammar_dirs)
+}
+
+/// A file's text around an edit, and what the model should know about how the edit was made.
+priv struct FileChange {
+    priv path: str
+    priv before: str
+    priv after: str
+    priv note: str = ""
+}
+
+/// What an edit tool answers: the diff, then the note and any syntax the edit broke.
+priv fn edit_reply(c: FileChange, grammar_dirs: [str]) -> str needs { std.sys.Fs } {
+    let out = store.unified_diff(store.DiffInput { a: c.before.clone(), b: c.after.clone(), label_a: c.path.clone(), label_b: c.path.clone() })
+    if !c.note.is_empty() {
+        out.push("\n[note: ${c.note}]")
+    }
+    if validate_source_syntax(c.path, c.after, c.before, grammar_dirs) is .Some(w) {
+        out.push("\n[syntax: ${w}]")
+    }
+    out
+}
+
+/// Applies the unified `patch` to the file at `path` and answers the diff; see [[apply_unified_patch]].
+pub fn apply_unified_patch_file(path: str, patch: str, allow_generated: bool = false, grammar_dirs: Vec<str> = []) -> str needs { std.sys.Fs } fails { ToolError } {
+    let before = read_patch_target(path, allow_generated)?
+    let after = apply_unified_patch(before, patch)?
+    write_patched(path, before, after, grammar_dirs.view_of())?
+}
+
+/// A three-way merge. When `conflicts` is not zero, `text` holds that many `<<<<<<<` / `|||||||` / `=======` /
+/// `>>>>>>>` blocks.
+@derive(std.Json, Eq, Show)
+pub struct MergeResult {
+    pub text: str
+    pub conflicts: u64
+}
+
+/// Merges the changes from `base` to `ours` with those from `base` to `theirs`.
+pub fn merge_three_way(base: str, ours: str, theirs: str) -> MergeResult {
+    let opts = diff.Merge3Options { style: .Diff3, base_label: "base", ours_label: "ours", theirs_label: "theirs" }
+    let merged = diff.merge_lines_3way(base, ours, theirs, opts)
+    let diff.Merge3Out { bytes, conflicts } = move merged
+    MergeResult { text: std.bytes.Bytes.into_str_lossy(move bytes), conflicts: conflicts }
+}
+
+/// Merges `theirs` into the file at `path`, both descended from `base`. A conflicting merge writes nothing and
+/// answers the text with its conflict markers.
+pub fn merge_into_file(path: str, base: str, theirs: str, allow_generated: bool = false, grammar_dirs: Vec<str> = []) -> str needs { std.sys.Fs } fails { ToolError } {
+    let ours = read_patch_target(path, allow_generated)?
+    let merged = merge_three_way(base, ours, theirs)
+    if merged.conflicts > 0u64 {
+        return "${merged.conflicts} conflict(s); '${path}' was not changed. Resolve them and write the result:\n${merged.text}"
+    }
+    write_patched(path, ours, merged.text, grammar_dirs.view_of())?
 }
 
 /// Why `path` should not be edited by hand: it is a package lockfile, or one of its first 15 lines

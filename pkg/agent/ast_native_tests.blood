@@ -1,0 +1,351 @@
+/// Tests for `ast_engine`, unified patches and three-way merges.
+namespace agent
+
+priv const RUST_SAMPLE: str = "use std::fmt;\n\n/// fn commented() {}\npub struct Point {\n    x: i32,\n}\n\nimpl Point {\n    pub fn new(x: i32) -> Self {\n        Point { x }\n    }\n\n    fn show(&self) -> String {\n        format!(\"fn fake() {{\")\n    }\n}\n\nfn main() {}\n"
+
+/// `kind name start-end` of each declaration the token outline finds.
+priv fn outline_of(path: str, src: str) -> str {
+    std.text.join(["${s.kind} ${s.name} ${s.start_line}-${s.end_line}" for s in outline_source(path, src)], "; ")
+}
+
+priv fn ast_message(r: Result<str, ToolError>) -> str {
+    if r is .Err(e) { e.message.clone() } else { "" }
+}
+
+test "outline finds declarations and their last lines in every supported language" {
+    assert outline_of("a.rs", RUST_SAMPLE) == "struct Point 4-6; impl Point 8-16; fn new 9-11; fn show 13-15; fn main 18-18"
+    assert outline_of("a.blood", "@derive(Eq)\npub enum Mode {\n    A\n}\n\npub fn run(\n    a: str,\n) -> str needs { Fs } fails { E } {\n    a\n}\n\npriv const N: u64 = 3u64\ntype Id = u64\ntest \"it works\" {\n    let x = 1\n}\n")
+        == "enum Mode 2-4; fn run 6-10; const N 12-12; type Id 13-13; test it works 14-16"
+    assert outline_of("a.py", "class A:\n    def f(self,\n          b):\n        s = \"\"\"\ndef fake():\n\"\"\"\n        return s\n\n    async def g(self): pass\n\ndef h():\n    return 1\n")
+        == "class A 1-9; def f 2-7; def g 9-9; def h 11-12"
+    assert outline_of("a.ts", "export interface P {\n  a: string;\n}\nexport default class C extends D {\n  run(x: number) {\n    if (x) { return }\n    this.go(x)\n  }\n}\nexport const f = async (a) => {\n  return a\n}\ntype T = string | number\nfunction g() {}\n")
+        == "interface P 1-3; class C 4-9; method run 5-8; function f 10-12; type T 13-13; function g 14-14"
+    assert outline_of("a.tsx", "export function App() {\n  return <div>{1}</div>\n}\n") == "function App 1-3"
+    assert outline_of("a.jsx", "function App() {\n  return <p>it's</p>\n}\n") == "function App 1-3"
+    assert outline_of("a.mjs", "const n = 1\nconst go = (x) => x + 1\nfunction* gen() {\n}\n") == "function go 2-2; function gen 3-4"
+    assert outline_of("a.go", "package a\n\nfunc (s *Server) Run() error {\n\treturn nil\n}\n\ntype Server struct {\n\tn int\n}\n") == "func Run 3-5; type Server 7-9"
+    assert outline_of("a.c", "#include \"b.h\"\nint proto(int a);\nstruct point {\n  int x;\n};\nstatic int add(int a, int b)\n{\n  return a + b;\n}\n") == "struct point 3-5; function add 6-9"
+    assert outline_of("a.sh", "#!/bin/bash\nbuild() {\n  case $1 in\n    a) echo hi ;;\n  esac\n}\nfunction clean {\n  rm -f x\n}\nbuild\n") == "function build 2-6; function clean 7-9"
+    // Declarations that go on past a line that could have ended them, and text that only looks like one.
+    assert outline_of("a.ts", "import {\n  type Node,\n} from 'x'\nexport const pick = <A extends { id: string }>(\n  a: A,\n): A => {\n  return a\n}\nclass S extends Tag<\n  S,\n  { n: number }\n>()(\"s\") {\n}\nexport const g = (a: string) =>\n  a.x\n    ? 1\n    : 2\nconst seen = new Set<() => void>()\n")
+        == "function pick 4-8; class S 9-13; function g 14-17"
+    assert outline_of("a.rs", "fn find<F>(f: F) -> bool\nwhere\n    F: Fn(),\n{\n    true\n}\nconst S: &str = \"a \\\n    b\";\n") == "fn find 1-6; const S 7-8"
+    assert outline_of("a.go", "package a\n\nfunc A() {\n\ts := `C:\\`\n\tf := func(x any) any { return x }\n}\n\nfunc B() {}\n") == "func A 3-6; func B 8-8"
+    assert outline_source("notes.md", "fn main() {}\n").is_empty()
+}
+
+test "read_symbol shows exact lines and says what a name could mean" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-ast")?
+        defer { td.close() ?? () }
+        let p = "${td.path()}/a.rs"
+        std.sys.write_text(p, RUST_SAMPLE)?
+        assert run_ast_tool(AstRequest { op: "outline", path: p.clone() })? == "struct Point L4-L6\nimpl Point L8-L16\n  fn new L9-L11\n  fn show L13-L15\nfn main L18-L18"
+        assert run_ast_tool(AstRequest { op: "read_symbol", path: p.clone(), symbol: "new" })? == "9|     pub fn new(x: i32) -> Self {\n10|         Point { x }\n11|     }"
+        assert run_ast_tool(AstRequest { op: "read_symbol", path: p.clone(), symbol: "Point.show" })?.starts_with("13| ")
+        assert run_ast_tool(AstRequest { op: "read_symbol", path: p.clone(), symbol: "Point@4" })? == "4| pub struct Point {\n5|     x: i32,\n6| }"
+        assert run_ast_tool(AstRequest { op: "read_symbol", path: p.clone(), symbol: "impl Point" })?.starts_with("8| ")
+        assert ast_message(try run_ast_tool(AstRequest { op: "read_symbol", path: p.clone(), symbol: "Point" })).contains("struct Point@4, impl Point@8")
+        assert ast_message(try run_ast_tool(AstRequest { op: "read_symbol", path: p.clone(), symbol: "nope" })).contains("no symbol 'nope'")
+        assert ast_message(try run_ast_tool(AstRequest { op: "read_symbol", path: p.clone() })).contains("'symbol' is required")
+        assert ast_message(try run_ast_tool(AstRequest { op: "frobnicate", path: p.clone() })).contains("unknown op")
+        assert ast_message(try run_ast_tool(AstRequest { op: "query", path: p.clone(), query: "(x) @y" })).contains("install rust.bstb")
+    }
+}
+
+test "replace_symbol rewrites only that symbol, keeps indent and line endings, and reports broken syntax" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-ast")?
+        defer { td.close() ?? () }
+        let p = "${td.path()}/a.rs"
+        std.sys.write_text(p, RUST_SAMPLE)?
+        let out = run_ast_tool(AstRequest { op: "replace_symbol", path: p.clone(), symbol: "new", replacement: "pub fn new() -> Self {\n    Point { x: 0 }\n}" })?
+        assert out.contains("-    pub fn new(x: i32) -> Self {\n") && out.contains("+        Point { x: 0 }\n") && !out.contains("[syntax:")
+        let now = std.sys.Fs.read_text(p)?
+        assert now == RUST_SAMPLE.replace("new(x: i32)", "new()").replace("Point { x }", "Point { x: 0 }")
+
+        let broken = run_ast_tool(AstRequest { op: "replace_symbol", path: p.clone(), symbol: "main", replacement: "fn main() {\n" })?
+        assert broken.contains("[syntax: ")
+
+        let win = "${td.path()}/b.py"
+        std.sys.write_text(win, "def a():\r\n    return 1\r\n\r\ndef b():\r\n    return 2")?
+        let _ = run_ast_tool(AstRequest { op: "replace_symbol", path: win.clone(), symbol: "a", replacement: "def a():\n    return 3\n" })?
+        assert std.sys.Fs.read_text(win)? == "def a():\r\n    return 3\r\n\r\ndef b():\r\n    return 2"
+
+        let made = "${td.path()}/c.py"
+        std.sys.write_text(made, "# @generated\ndef a(): pass\n")?
+        assert ast_message(try run_ast_tool(AstRequest { op: "replace_symbol", path: made.clone(), symbol: "a", replacement: "def a(): return 1" })).contains("allow_generated")
+        let _ = run_ast_tool(AstRequest { op: "replace_symbol", path: made.clone(), symbol: "a", replacement: "def a(): return 1", allow_generated: true })?
+        assert std.sys.Fs.read_text(made)? == "# @generated\ndef a(): return 1\n"
+
+        // The tool itself never reads a missing replacement as an empty one.
+        let bare = try execute_fs_tool(ToolCall { id: "1", name: "ast", args_json: "{\"op\":\"replace_symbol\",\"path\":\"${made}\",\"symbol\":\"a\"}" })
+        assert ast_message(bare).contains("'replacement' is required")
+    }
+}
+
+test "deps reports imports, cycles and a build order" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-deps")?
+        defer { td.close() ?? () }
+        let root = td.path()
+        for d in ["ts", "py/pkg", "src", "c", "blood/x", "blood/y"] {
+            std.sys.Fs.make_dir_all("${root}/${d}")?
+        }
+        std.sys.write_text("${root}/ts/a.ts", "import { b } from './b'\n// import x from './main'\n")?
+        std.sys.write_text("${root}/ts/b.ts", "export * from \"./c.js\"\n")?
+        std.sys.write_text("${root}/ts/c.ts", "const a = require('./a')\n")?
+        std.sys.write_text("${root}/ts/main.ts", "import {\n  a,\n} from './a'\nimport fs from 'fs'\n")?
+        std.sys.write_text("${root}/py/pkg/__init__.py", "")?
+        std.sys.write_text("${root}/py/pkg/m.py", "from . import n\n")?
+        std.sys.write_text("${root}/py/pkg/n.py", "import os\n")?
+        std.sys.write_text("${root}/py/run.py", "import pkg.m as m\n")?
+        std.sys.write_text("${root}/src/lib.rs", "pub mod util;\nuse crate::util::{go, stop};\n")?
+        std.sys.write_text("${root}/src/util.rs", "pub fn go() {}\n")?
+        std.sys.write_text("${root}/c/a.c", "#include \"a.h\"\n#include <stdio.h>\n")?
+        std.sys.write_text("${root}/c/a.h", "int a;\n")?
+        std.sys.write_text("${root}/blood/x/package.blood", "Package {\n    name: \"pkg/x\",\n    deps: [\n        Dep { name: \"pkg/y\" },\n    ],\n}\n")?
+        std.sys.write_text("${root}/blood/y/package.blood", "Package { name: \"pkg/y\" }\n")?
+        let g = analyze_import_graph(root)?
+        let want: Vec<(str, str)> = [
+            ("ts/a.ts", "ts/b.ts"), ("ts/b.ts", "ts/c.ts"), ("ts/c.ts", "ts/a.ts"), ("ts/main.ts", "ts/a.ts"),
+            ("py/pkg/m.py", "py/pkg/n.py"), ("py/run.py", "py/pkg/m.py"), ("src/lib.rs", "src/util.rs"), ("c/a.c", "c/a.h"),
+            ("blood/x/package.blood", "blood/y/package.blood"),
+        ]
+        for (from, to) in want {
+            assert g.edges.contains(("${root}/${from}", "${root}/${to}"))
+        }
+        assert g.cycles == [["${root}/ts/a.ts", "${root}/ts/b.ts", "${root}/ts/c.ts"]]
+        assert g.build_order.len() == g.files && !g.truncated
+        let place: Map<str, u64> = Map.new()
+        for i in 0u64..g.build_order.len() {
+            place.insert(g.build_order[i].clone(), i)
+        }
+        for (from, to) in g.edges {
+            let in_cycle = g.cycles[0].contains(from) && g.cycles[0].contains(to)
+            assert in_cycle || (place.get_cloned(to) ?? 0u64) < (place.get_cloned(from) ?? 0u64)
+        }
+        let text = run_ast_tool(AstRequest { op: "deps", dir: root.clone() })?
+        assert text.contains("1 cycles") && text.contains("\ncycle: ${root}/ts/a.ts, ") && text.contains("build order:")
+        assert analyze_import_graph(root, 1u64)?.truncated
+        assert (try analyze_import_graph("${root}/none")).is_err()
+    }
+}
+
+// ---- a real grammar ----
+
+priv fn put_u16s(mut out: Vec<u8>, xs: [u16]) {
+    for x in xs {
+        out.push((x & 255u16).to_u8())
+        out.push((x >> 8u16).to_u8())
+    }
+}
+
+priv fn put_u32s(mut out: Vec<u8>, xs: [u32]) {
+    for x in xs {
+        put_u16s(mut out, [(x & 65535u32).to_u16(), (x >> 16u32).to_u16()])
+    }
+}
+
+priv fn put_names(mut out: Vec<u8>, names: [str]) {
+    for n in names {
+        put_u16s(mut out, [n.len().to_u16()])
+        out.append_move(std.bytes.of_str(n))
+    }
+}
+
+/// A `.bstb` v2 table for `function_definition -> identifier | name:function_definition '+' body:identifier`, where an
+/// identifier is a run of `a`-`z` and white space is skipped.
+priv fn tiny_grammar() -> Vec<u8> {
+    let none: u16 = 65535u16
+    let skip: u16 = 32768u16
+    let out = std.bytes.of_str("BSTB")
+    // Version, ABI and the counts of every section below.
+    put_u32s(mut out, [2u32, 15u32, 4u32, 0u32, 3u32, 0u32, 0u32, 6u32, 6u32, 2u32, 2u32, 0u32, 4u32, 5u32])
+    put_u32s(mut out, [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 7u32, 6u32, 2u32, 0u32, 27u32, 0u32])
+    put_names(mut out, ["tiny"])
+    // The parse table by state: end, identifier, '+', function_definition; a zero is followed by its run length.
+    put_u16s(mut out, [0u16, 5u16, 1u16, 0u16, 1u16, 3u16, 2u16, 0u16, 1u16, 2u16, 0u16, 1u16, 3u16, 0u16])
+    put_u16s(mut out, [1u16, 4u16, 0u16, 2u16, 5u16, 0u16, 2u16, 6u16, 0u16, 1u16, 6u16, 0u16, 1u16])
+    out.append_move([0u8, 3u8, 1u8, 3u8])
+    put_names(mut out, ["end", "identifier", "+", "function_definition"])
+    put_names(mut out, ["", "name", "body"])
+    // Production 1 gives child 0 the first field and child 2 the second.
+    put_u16s(mut out, [0u16, 0u16, 0u16, 2u16, 1u16, 0u16, 2u16, 2u16])
+    for _ in 0u64..18u64 {
+        put_u16s(mut out, [0u16])
+    }
+    // Actions: none, then one item each.
+    put_u32s(mut out, [0u32, 0u32])
+    for i in 0u32..6u32 {
+        put_u32s(mut out, [i, 257u32])
+    }
+    put_u16s(mut out, [0u16, 2u16, 0u16, 0u16, 257u16, 3u16, 0u16, 0u16, 2u16, 0u16, 0u16, 0u16])
+    put_u16s(mut out, [0u16, 4u16, 0u16, 0u16, 0u16, 5u16, 0u16, 0u16, 769u16, 3u16, 1u16, 0u16])
+    // The lexer: start, end of file, identifier, '+'.
+    for (accept, eof, runs_at, runs) in [(none, 1u16, 0u32, 5u32), (0u16, none, 0u32, 0u32), (1u16, none, 4u32, 1u32), (2u16, none, 0u32, 0u32)] {
+        put_u16s(mut out, [accept, eof, none, 0u16])
+        put_u32s(mut out, [0u32, 0u32, runs_at, runs])
+    }
+    for (lo, hi, act) in [(9u8, 10u8, skip), (13u8, 13u8, skip), (32u8, 32u8, skip), (43u8, 43u8, 3u16), (97u8, 122u8, 2u16)] {
+        out.append_move([lo, hi])
+        put_u16s(mut out, [act])
+    }
+    out
+}
+
+test "an installed grammar parses, answers queries and checks edits" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-bstb")?
+        defer { td.close() ?? () }
+        let root = td.path()
+        let dirs: Vec<str> = ["${root}/none", "${root}/g"]
+        std.sys.Fs.make_dir_all("${root}/g")?
+        let p = "${root}/a.tiny"
+        std.sys.write_text(p, "one\n+ two\n")?
+        assert find_grammar(p, dirs)? is .None
+
+        std.sys.Fs.write("${root}/g/tiny.bstb", tiny_grammar())?
+        let .Some(lang) = find_grammar(p, dirs)? else { assert false; return }
+        assert tree_symbols(lang, "one\n+ two\n") == [AstSymbol { kind: "function", name: "one", start_line: 1u64, end_line: 2u64, col: 1u64 }]
+        assert run_ast_tool(AstRequest { op: "outline", path: p.clone(), grammar_dirs: dirs.clone() })? == "function one L1-L2"
+        assert run_ast_tool(AstRequest { op: "read_symbol", path: p.clone(), symbol: "one", grammar_dirs: dirs.clone() })? == "1| one\n2| + two"
+
+        let all = run_ast_tool(AstRequest { op: "query", path: p.clone(), query: "(function_definition body: (identifier) @b)", grammar_dirs: dirs.clone() })?
+        assert all == "2:3-2:6 @b identifier two"
+        let some = run_ast_tool(AstRequest { op: "query", path: p.clone(), query: "((identifier) @i (#match? @i \"^o\"))", grammar_dirs: dirs.clone() })?
+        assert some == "1:1-1:4 @i identifier one"
+        assert run_ast_tool(AstRequest { op: "query", path: p.clone(), query: "((identifier) @i (#eq? @i \"zzz\"))", grammar_dirs: dirs.clone() })? == "no matches"
+        assert ast_message(try run_ast_tool(AstRequest { op: "query", path: p.clone(), query: "(nonsense) @x", grammar_dirs: dirs.clone() })).contains("bad query at byte")
+
+        assert reparse_error_line(lang, "one + two", "one + two + three") is .None
+        assert reparse_error_line(lang, "one\n+ two", "one\n+ + two") == .Some(2u64)
+        // An edit is not blamed for an error it did not make.
+        assert reparse_error_line(lang, "one + +", "one + + two") is .None
+        assert validate_source_syntax(p, "one +", "one", dirs) is .Some(w) && w.contains("line 1")
+        assert apply_unified_patch_file(p, "@@ -1,2 +1,2 @@\n one\n-+ two\n++ + two\n", false, dirs)?.contains("[syntax: ")
+    }
+}
+
+test "a grammar that does not load is reported, and never blocks an edit" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-bstb")?
+        defer { td.close() ?? () }
+        let dirs: Vec<str> = [td.path().clone()]
+        let p = "${td.path()}/a.rs"
+        std.sys.write_text(p, "fn a() {}\n")?
+        std.sys.write_text("${td.path()}/rust.bstb", "BSTBnot a table")?
+        let bad = try find_grammar(p, dirs)
+        assert bad is .Err(e) && e.message.contains("not a valid .bstb")
+        assert ast_message(try run_ast_tool(AstRequest { op: "query", path: p.clone(), query: "(x) @y", grammar_dirs: dirs.clone() })).contains("not a valid .bstb")
+        assert validate_source_syntax(p, "fn a() {\n", "fn a() {}\n", dirs) is .Some(_)
+        assert validate_source_syntax(p, "fn b() {}\n", "fn a() {}\n", dirs) is .None
+    }
+}
+
+test "grammars are looked for in the project, then in the user's home" {
+    assert default_grammar_dirs() == [".falq/grammars"]
+    assert default_grammar_dirs("/home/u") == [".falq/grammars", "/home/u/.falq/grammars"]
+}
+
+// ---- patches and merges ----
+
+test "apply_patch writes a matching patch and refuses one whose context moved" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-patch")?
+        defer { td.close() ?? () }
+        let p = "${td.path()}/a.rs"
+        std.sys.write_text(p, "fn a() {\n    one();\n    two();\n}\n")?
+        let patch = "--- a/a.rs\n+++ b/a.rs\n@@ -1,4 +1,4 @@\n fn a() {\n-    one();\n+    uno();\n     two();\n }\n"
+        let out = apply_unified_patch_file(p, patch)?
+        assert out.contains("-    one();\n+    uno();\n") && !out.contains("[syntax:")
+        assert std.sys.Fs.read_text(p)? == "fn a() {\n    uno();\n    two();\n}\n"
+
+        assert ast_message(try apply_unified_patch_file(p, patch)).contains("patch line 5 does not match")
+        assert ast_message(try apply_unified_patch_file(p, "not a patch")).contains("no @@ hunk")
+        assert std.sys.Fs.read_text(p)? == "fn a() {\n    uno();\n    two();\n}\n"
+
+        let cut = apply_unified_patch_file(p, "@@ -3,2 +3,1 @@\n     two();\n-}\n")?
+        assert cut.contains("[syntax: ")
+
+        let lock = "${td.path()}/Cargo.lock"
+        std.sys.write_text(lock, "a\n")?
+        assert ast_message(try apply_unified_patch_file(lock, "@@ -1 +1 @@\n-a\n+b\n")).contains("lockfile")
+        let _ = apply_unified_patch_file(lock, "@@ -1 +1 @@\n-a\n+b\n", true)?
+        assert std.sys.Fs.read_text(lock)? == "b\n"
+    }
+}
+
+test "merge_three_way joins separate changes and marks the ones that clash" {
+    let base = "a\nb\nc\nd\ne\n"
+    assert merge_three_way(base, "A\nb\nc\nd\ne\n", "a\nb\nc\nd\nE\n") == MergeResult { text: "A\nb\nc\nd\nE\n", conflicts: 0u64 }
+    let clash = merge_three_way(base, "a\nb\nours\nd\ne\n", "a\nb\ntheirs\nd\ne\n")
+    assert clash.conflicts == 1u64
+    assert clash.text == "a\nb\n<<<<<<< ours\nours\n||||||| base\nc\n=======\ntheirs\n>>>>>>> theirs\nd\ne\n"
+}
+
+priv fn patch_tool(path: str, args: str) -> Result<str, ToolError> needs { std.sys.Fs } {
+    try execute_fs_tool(ToolCall { id: "1", name: "apply_patch", args_json: "{\"path\":\"${path}\",${args}}" })
+}
+
+test "the apply_patch tool merges into a file only when nothing conflicts" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-merge")?
+        defer { td.close() ?? () }
+        let p = "${td.path()}/a.txt"
+        std.sys.write_text(p, "A\nb\nc\n")?
+        let clash = patch_tool(p, "\"merge_base\":\"a\\nb\\nc\\n\",\"merge_theirs\":\"z\\nb\\nc\\n\"")
+        assert clash is .Ok(text) && text.contains("1 conflict") && text.contains("<<<<<<< ours")
+        assert std.sys.Fs.read_text(p)? == "A\nb\nc\n"
+        assert patch_tool(p, "\"merge_base\":\"a\\nb\\nc\\n\",\"merge_theirs\":\"a\\nb\\nC\\n\"").is_ok()
+        assert std.sys.Fs.read_text(p)? == "A\nb\nC\n"
+        assert patch_tool(p, "\"patch\":\"\"").is_err()
+        assert patch_tool(p, "\"merge_theirs\":\"x\"").is_err()
+    }
+}
+
+test "edit_file and hashline_edit report syntax they broke" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-edit")?
+        defer { td.close() ?? () }
+        let p = "${td.path()}/a.rs"
+        std.sys.write_text(p, "fn a() {\n}\n")?
+        let out = execute_fs_tool(ToolCall { id: "1", name: "edit_file", args_json: "{\"path\":\"${p}\",\"old_str\":\"a() {\",\"new_str\":\"b() {{\"}" })?
+        assert out.contains("[syntax: ")
+        std.sys.write_text(p, "fn a() {\n}\n")?
+        let hashed = execute_fs_tool(ToolCall { id: "2", name: "hashline_read", args_json: "{\"path\":\"${p}\"}" })?
+        assert hashed.starts_with("1:${line_hash_2("fn a() {")}|")
+        let edits = "[{\"op\":\"delete\",\"start_line\":2,\"start_hash\":\"${line_hash_2("}")}\"}]"
+        let reply = execute_fs_tool(ToolCall { id: "3", name: "hashline_edit", args_json: "{\"path\":\"${p}\",\"edits\":${edits}}" })?
+        assert reply.contains("\"applied\":1") && reply.contains("\"warning\":")
+    }
+}
+
+priv fn plan_blocks(name: str, args: str) -> bool {
+    is_blocked_in_plan_mode(ToolCall { id: "1", name: name.clone(), args_json: args.clone() })
+}
+
+test "plan mode blocks the native tools exactly when they write" {
+    assert plan_blocks("apply_patch", "{}")
+    assert plan_blocks("archive", "{\"op\":\"extract\"}") && plan_blocks("archive", "{\"op\":\"create\"}") && plan_blocks("archive", "nonsense")
+    assert plan_blocks("ast", "{\"op\":\"replace_symbol\"}") && plan_blocks("ast", "{}")
+    assert !plan_blocks("archive", "{\"op\":\"list\"}") && !plan_blocks("ast", "{\"op\":\"outline\"}") && !plan_blocks("ast", "{\"op\":\"deps\"}")
+    assert !plan_blocks("render_mermaid", "{}")
+}
+
+test "a checkpoint's merkle root depends on paths and contents, not on order" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-merkle")?
+        defer { td.close() ?? () }
+        let a = "${td.path()}/a"
+        let b = "${td.path()}/b"
+        std.sys.write_text(a, "1")?
+        std.sys.write_text(b, "2")?
+        let root = checkpoint_merkle_root([a.clone(), b.clone()])?
+        assert root.len() == 64u64 && root == checkpoint_merkle_root([b.clone(), a.clone(), b.clone()])?
+        assert root != checkpoint_merkle_root([a.clone()])?
+        std.sys.write_text(b, "3")?
+        assert root != checkpoint_merkle_root([a.clone(), b.clone()])?
+        assert (try checkpoint_merkle_root(["${a}/missing"])).is_err()
+    }
+}

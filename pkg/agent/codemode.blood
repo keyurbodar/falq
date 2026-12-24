@@ -265,50 +265,64 @@ pub fn codemode_dag_waves(steps: [CodemodeDagStep]) -> Vec<Vec<u64>> fails { Too
         }
         index.insert(id, i)
     }
-    for s in steps {
+    // Every dependency as `(needed step, step that needs it)`.
+    let links: Vec<(u64, u64)> = []
+    for i in 0u64..steps.len() {
+        let s = steps[i]
         for dep in s.depends_on {
-            if !index.contains(dep) {
+            let .Some(at) = index.get_cloned(dep) else {
                 fail codemode_error("step '${s.id}' depends on unknown step '${dep}'")
             }
-            if dep == s.id {
+            if at == i {
                 fail codemode_error("step '${s.id}' depends on itself")
             }
+            links.push((at, i))
         }
     }
-    let done: Set<str> = Set.new()
-    let waves: Vec<Vec<u64>> = []
-    while done.len() < steps.len() {
-        let wave: Vec<u64> = []
-        for i in 0u64..steps.len() {
-            let s = steps[i]
-            if done.contains(s.id) {
-                continue
+    let g: graph.DiGraph<(), ()> = graph.DiGraph.with_capacity<(), ()>(steps.len(), links.len())
+    try {
+        let nodes: Vec<graph.NodeId> = Vec.with_capacity(steps.len())
+        for _ in steps {
+            nodes.push(g.add_node(())?)
+        }
+        for (from, to) in links {
+            let _ = g.add_edge(nodes[from], nodes[to], ())?
+        }
+        // A step's wave is the longest chain of dependencies under it.
+        let depth: Vec<u64> = [0u64 for _ in steps]
+        let waves: Vec<Vec<u64>> = []
+        for node in g.toposort()? {
+            let at = node.index()
+            let level = depth[at]
+            // The step this one waits on longest came earlier and opened the wave before.
+            if waves.len() == level {
+                waves.push([])
             }
-            let ready = true
-            for dep in s.depends_on {
-                if !done.contains(dep) {
-                    ready = false
-                }
-            }
-            if ready {
-                wave.push(i)
+            waves[level].push(at)
+            for next in g.neighbors(node)? {
+                depth[next.index()] = std.num.max(depth[next.index()], level + 1u64)
             }
         }
-        if wave.is_empty() {
-            let stuck: Vec<str> = []
-            for s in steps {
-                if !done.contains(s.id) {
-                    stuck.push(s.id.clone())
-                }
-            }
-            fail codemode_error("dependency cycle among steps: ${std.text.join(stuck, ", ")}")
+        for wave in mut waves {
+            wave.sort()
         }
-        for i in wave {
-            let _ = done.insert(steps[i].id.clone())
-        }
-        waves.push(move wave)
+        waves
+    } catch {
+        graph.Error.Cycle { node } => fail codemode_error(dag_cycle_message(g, node, steps))
+        err => fail codemode_error("invalid step graph: ${std.text.show(err)}")
     }
-    waves
+}
+
+/// Names every step on a cycle with `witness`, the step `toposort` proved to be on one.
+priv fn dag_cycle_message(g: graph.DiGraph<(), ()>, witness: graph.NodeId, steps: [CodemodeDagStep]) -> str {
+    let scc = g.tarjan_scc()
+    let members: Vec<str> = []
+    for i in 0u64..steps.len() {
+        if scc.same_component(graph.NodeId.from_u32(i.to_u32()), witness) ?? false {
+            members.push(steps[i].id.clone())
+        }
+    }
+    "dependency cycle among steps: ${std.text.join(members, ", ")} (found at '${steps[witness.index()].id}')"
 }
 
 /// What one step produced, tagged with its position in the wave.

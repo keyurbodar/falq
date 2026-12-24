@@ -1,4 +1,4 @@
-/// Built-in native Blood tools for `adk-blood` (`read_file`, `write_file`, `edit_file`, `bash`, `glob`, `grep`, `unified_diff`).
+/// Built-in native Blood tools for `adk-blood` (files, patches, search, syntax trees, archives and `bash`).
 namespace agent
 
 /// The argument object of one tool call, read in place without building a DOM. It borrows the call's
@@ -509,7 +509,8 @@ priv fn line_window(text: str, offset: u64, limit: u64, tail: u64) -> str fails 
     text[start..end]
 }
 
-/// Reads a UTF-8 file: all of it, `limit` lines from 1-indexed line `offset`, or the last `tail` lines.
+/// Reads a UTF-8 file: all of it, `limit` lines from 1-indexed line `offset`, or the last `tail` lines. In a `.pdf`,
+/// read as text, `offset` and `limit` count pages; in a `.csv` they count rows and the header is always shown.
 pub fn read_file(
     path: str,
     offset: u64 = 0u64,
@@ -518,6 +519,18 @@ pub fn read_file(
 ) -> str needs { std.sys.Fs } fails { ToolError } {
     if tail > 0u64 && (offset > 0u64 || limit > 0u64) {
         fail ToolError { tool: "read_file", message: "tail cannot be combined with offset or limit" }
+    }
+    let ext = std.text.ascii_lower_str(std.path.extension(path) ?? "")
+    if ext == "pdf" {
+        if tail > 0u64 {
+            fail ToolError { tool: "read_file", message: "a pdf is read by page: use offset and limit" }
+        }
+        let data = try {
+            std.sys.Fs.read(path)?
+        } catch {
+            std.sys.IoError { .. } => fail ToolError { tool: "read_file", message: "failed to read file" }
+        }
+        return read_pdf_text(data.view_of(), offset, limit)?
     }
     let text = try {
         std.sys.Fs.read_text(path)?
@@ -528,10 +541,95 @@ pub fn read_file(
     if offset == 0u64 && limit == 0u64 && tail == 0u64 {
         return text
     }
+    // A malformed table is still readable as lines.
+    if ext == "csv" && tail == 0u64 && (try read_csv_preview(text, offset, limit)) is .Ok(table) {
+        return table
+    }
     line_window(text, offset, limit, tail)?.clone()
 }
 
-pub fn execute_fs_tool(call: ToolCall) -> str needs { std.sys.Fs } fails { ToolError } {
+/// The Merkle root of the files at `paths`, as hex: the same for the same paths and contents in any order. Two equal
+/// roots prove that nothing in the set changed between them.
+pub fn checkpoint_merkle_root(paths: [str]) -> str needs { std.sys.Fs } fails { ToolError } {
+    let sorted = [p.clone() for p in paths]
+    sorted.sort()
+    let hasher = merkle.RootHasher.new(merkle.HashAlg.Sha256)
+    for i in 0u64..sorted.len() {
+        if i > 0u64 && sorted[i] == sorted[i - 1u64] {
+            continue
+        }
+        let data = try {
+            std.sys.Fs.read(sorted[i])?
+        } catch {
+            std.sys.IoError { .. } => fail ToolError { tool: "checkpoint", message: "failed to read '${sorted[i]}'" }
+        }
+        // No path holds a NUL, so the path and the content cannot run together.
+        let leaf = std.bytes.Bytes.new()
+        leaf.push_str(sorted[i])
+        leaf.push_byte(0u8)
+        leaf.push_bytes(data.view_of())
+        hasher.push_leaf(leaf.view_of())
+    }
+    hasher.root().to_hex()
+}
+
+priv fn run_hashline_edit_tool(a: ToolArgsCursor, grammar_dirs: [str]) -> str needs { std.sys.Fs } fails { ToolError } {
+    let path = arg_req_str(a, "path")?
+    let edits = try {
+        std.json.decode<Vec<HashlineEditOp>>(arg_raw_json(a, "edits", "[]")?)?
+    } catch {
+        std.json.Bad { .. } => fail arg_error(a, "'edits' must be an array of {op, start_line, start_hash, ...}")
+        _ => ?
+    }
+    let before = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail ToolError { tool: a.tool.clone(), message: "failed to read file" }
+        std.Malformed { .. } => fail ToolError { tool: a.tool.clone(), message: "file is not valid utf-8" }
+    }
+    if !arg_bool(a, "allow_generated")? && check_generated_file(path, before) is .Some(why) {
+        fail ToolError { tool: a.tool.clone(), message: "refused to edit '${path}': ${why} (set allow_generated: true to override)" }
+    }
+    let r = run_hashline_edit(path, edits.view_of())?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("updated", r.updated)
+    w.field_str("diff", r.diff)
+    w.field_u64("applied", r.applied)
+    if validate_source_syntax(path, r.updated, before, grammar_dirs) is .Some(why) {
+        w.field_str("warning", why)
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Applies `patch`, or merges `merge_theirs` when it is given.
+priv fn run_apply_patch_tool(a: ToolArgsCursor, grammar_dirs: Vec<str>) -> str needs { std.sys.Fs } fails { ToolError } {
+    let path = arg_req_str(a, "path")?
+    let allow_generated = arg_bool(a, "allow_generated")?
+    let patch = arg_str(a, "patch")?
+    let merges = arg_cursor(a, "merge_theirs")? is .Some(_)
+    if merges == !patch.is_empty() {
+        fail arg_error(a, "pass either 'patch', or 'merge_base' and 'merge_theirs'")
+    }
+    if merges {
+        return merge_into_file(path, arg_req_str(a, "merge_base")?, arg_str(a, "merge_theirs")?, allow_generated, grammar_dirs)?
+    }
+    apply_unified_patch_file(path, patch, allow_generated, grammar_dirs)?
+}
+
+/// Where the tools of a process with environment `env` look for grammars.
+priv fn grammar_dirs_of(env: [str]) -> Vec<str> {
+    for (key, value) in parse_env_entries(env) {
+        if key == "HOME" {
+            return default_grammar_dirs(value)
+        }
+    }
+    default_grammar_dirs()
+}
+
+/// Runs a tool that needs only the file system. `base_env` tells where the user's grammars are.
+pub fn execute_fs_tool(call: ToolCall, base_env: Vec<str> = []) -> str needs { std.sys.Fs } fails { ToolError } {
     if call.name == "read_file" {
         let a = parse_tool_args_object(call.name, call.args_json)?
         let path = arg_req_str(a, "path")?
@@ -582,16 +680,41 @@ pub fn execute_fs_tool(call: ToolCall) -> str needs { std.sys.Fs } fails { ToolE
         } catch {
             std.sys.IoError { .. } => fail ToolError { tool: "edit_file", message: "failed to write edited file" }
         }
-        let diff = store.unified_diff(store.DiffInput {
-            a: before,
-            b: edited.updated,
-            label_a: path.clone(),
-            label_b: path,
-        })
-        if !edited.warning.is_empty() {
-            return "${diff}\n[note: ${edited.warning}]"
-        }
-        return diff
+        return edit_reply(FileChange { path: path, before: before, after: edited.updated, note: edited.warning }, grammar_dirs_of(base_env).view_of())
+    }
+    if call.name == "hashline_read" {
+        let a = parse_tool_args_object(call.name, call.args_json)?
+        return run_hashline_read(arg_req_str(a, "path")?, arg_u64(a, "start_line", 1u64)?, arg_u64(a, "limit", 200u64)?)?
+    }
+    if call.name == "hashline_edit" {
+        return run_hashline_edit_tool(parse_tool_args_object(call.name, call.args_json)?, grammar_dirs_of(base_env).view_of())?
+    }
+    if call.name == "apply_patch" {
+        return run_apply_patch_tool(parse_tool_args_object(call.name, call.args_json)?, grammar_dirs_of(base_env))?
+    }
+    if call.name == "ast" {
+        let a = parse_tool_args_object(call.name, call.args_json)?
+        let op = arg_req_str(a, "op")?
+        // An absent replacement must not delete the symbol.
+        let replacement = if op == "replace_symbol" { arg_req_str(a, "replacement")? } else { "" }
+        return run_ast_tool(AstRequest {
+            op: op,
+            path: arg_str(a, "path")?,
+            symbol: arg_str(a, "symbol")?,
+            query: arg_str(a, "query")?,
+            replacement: replacement,
+            dir: arg_str(a, "dir", ".")?,
+            allow_generated: arg_bool(a, "allow_generated")?,
+            grammar_dirs: grammar_dirs_of(base_env),
+        })?
+    }
+    if call.name == "archive" {
+        let a = parse_tool_args_object(call.name, call.args_json)?
+        return run_archive_tool(arg_req_str(a, "op")?, arg_req_str(a, "archive_path")?, arg_str(a, "target_dir", ".")?, arg_str_vec(a, "paths")?)?
+    }
+    if call.name == "render_mermaid" {
+        let a = parse_tool_args_object(call.name, call.args_json)?
+        return render_mermaid_svg(arg_req_str(a, "diagram")?)?
     }
     if call.name == "fuzzy_find" {
         let a = parse_tool_args_object(call.name, call.args_json)?
@@ -637,7 +760,7 @@ pub fn execute_fs_tool(call: ToolCall) -> str needs { std.sys.Fs } fails { ToolE
     fail ToolError { tool: call.name.clone(), message: "unknown tool" }
 }
 
-/// `base_env` is the environment `bash` starts from, as in [[run_bash]].
+/// `base_env` is the environment `bash` starts from, as in [[run_bash]], and [[execute_fs_tool]] reads.
 pub fn execute_agent_tool(call: ToolCall, base_env: Vec<str> = []) -> str needs { std.sys.Fs, std.sys.Process } fails { ToolError } {
     if call.name == "bash" {
         let a = parse_tool_args_object(call.name, call.args_json)?
@@ -646,5 +769,5 @@ pub fn execute_agent_tool(call: ToolCall, base_env: Vec<str> = []) -> str needs 
         let timeout_ms = arg_u64(a, "timeout_ms", 15000u64)?
         return run_bash(command, cwd, timeout_ms, base_env)?
     }
-    execute_fs_tool(call)?
+    execute_fs_tool(call, base_env)?
 }

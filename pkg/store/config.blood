@@ -11,10 +11,12 @@ pub struct ServerConfig {
 
 @derive(std.Json, Eq, Show)
 pub struct ProviderConfig {
-    /// `openai`, `anthropic`, or `gemini`; empty detects the wire format from the endpoint.
+    /// `openai`, `openai-responses`, `anthropic`, or `gemini`; empty detects the wire format from the endpoint.
     pub kind: str = ""
     pub base_url: str = ""
     pub api_key: str = ""
+    pub headers: Map<str, str> = Map.new()
+    pub session_header: str = ""
 }
 
 @derive(std.Json, Eq, Show)
@@ -56,6 +58,7 @@ pub struct AgentConfig {
     /// Model specs tried in order when the default model's endpoint is rate limited or down.
     pub fallback_models: Vec<str> = []
     pub approval_mode: str = "dangerous"
+    pub reasoning_effort: str = ""
     pub max_crash_attempts: u64 = 3u64
     pub max_subagents: u64 = 6u64
     pub max_tool_steps: u64 = 24u64
@@ -168,6 +171,7 @@ pub fn Config.parse_toml(src: str) -> Config fails { toml.Error } {
             default_model: default_model,
             fallback_models: fallback_models,
             approval_mode: tbl_str(at, "approval_mode", "dangerous"),
+            reasoning_effort: tbl_str(at, "reasoning_effort", ""),
             max_crash_attempts: tbl_u64(at, "max_crash_attempts", 3u64),
             max_subagents: tbl_u64(at, "max_subagents", 6u64),
             max_tool_steps: tbl_u64(at, "max_tool_steps", 24u64),
@@ -186,6 +190,8 @@ pub fn Config.parse_toml(src: str) -> Config fails { toml.Error } {
                             kind: tbl_str(e.value, "kind", ""),
                             base_url: tbl_str(e.value, "base_url", ""),
                             api_key: tbl_str(e.value, "api_key", ""),
+                            headers: tbl_str_map(e.value, "headers"),
+                            session_header: tbl_str(e.value, "session_header", ""),
                         })
                     }
                 }
@@ -316,6 +322,7 @@ pub struct ResolvedEndpoint {
     pub api_key: str
     pub model: str
     pub session_header: str = ""
+    pub headers: Map<str, str> = Map.new()
 }
 
 pub fn known_provider_session_header(provider: str) -> str {
@@ -382,7 +389,8 @@ pub fn Config.resolve_endpoint(c: Config, model_spec: str) -> Option<ResolvedEnd
         base_url: base_url,
         api_key: prov.api_key,
         model: model,
-        session_header: known_provider_session_header(provider),
+        session_header: if !prov.session_header.is_empty() { prov.session_header.clone() } else { known_provider_session_header(provider) },
+        headers: prov.headers.clone(),
     })
 }
 
@@ -429,6 +437,7 @@ pub fn Config.merge(base: Config, overlay: Config) -> Config {
             overlay.agent.fallback_models.clone()
         },
         approval_mode: pick_str(base.agent.approval_mode, overlay.agent.approval_mode, da.approval_mode),
+        reasoning_effort: pick_str(base.agent.reasoning_effort, overlay.agent.reasoning_effort, da.reasoning_effort),
         max_crash_attempts: pick_u64(base.agent.max_crash_attempts, overlay.agent.max_crash_attempts, da.max_crash_attempts),
         max_subagents: pick_u64(base.agent.max_subagents, overlay.agent.max_subagents, da.max_subagents),
         max_tool_steps: pick_u64(base.agent.max_tool_steps, overlay.agent.max_tool_steps, da.max_tool_steps),

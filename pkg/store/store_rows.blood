@@ -2,6 +2,49 @@
 /// event stream carry.
 namespace store
 
+/// Typed thread interaction mode parsed at API/DB boundaries.
+@derive(Copy, Eq, Hash, Show)
+pub enum InteractionMode {
+    Default
+    Plan
+}
+
+pub fn InteractionMode.as_str(m: InteractionMode) -> str {
+    match m {
+        .Default => "default"
+        .Plan => "plan"
+    }
+}
+
+pub fn InteractionMode.parse(s: str) -> Option<InteractionMode> {
+    if s == "default" || s.is_empty() { return .Some(.Default) }
+    if s == "plan" { return .Some(.Plan) }
+    .None
+}
+
+/// Typed thread execution permission mode parsed at API/DB boundaries.
+@derive(Copy, Eq, Hash, Show)
+pub enum RuntimeMode {
+    ApprovalRequired
+    Auto
+    FullAccess
+}
+
+pub fn RuntimeMode.as_str(m: RuntimeMode) -> str {
+    match m {
+        .ApprovalRequired => "approval-required"
+        .Auto => "auto"
+        .FullAccess => "full-access"
+    }
+}
+
+pub fn RuntimeMode.parse(s: str) -> Option<RuntimeMode> {
+    if s == "approval-required" || s == "supervised" || s == "dangerous" { return .Some(.ApprovalRequired) }
+    if s == "auto" || s == "auto-accept-edits" || s.is_empty() { return .Some(.Auto) }
+    if s == "full-access" { return .Some(.FullAccess) }
+    .None
+}
+
 @derive(std.Json, Eq, Show)
 pub struct ThreadRow {
     pub id: str

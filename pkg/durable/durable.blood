@@ -52,6 +52,29 @@ pub fn TurnPhase.is_terminal(p: TurnPhase) -> bool {
     p == .Completed || p == .Failed || p == .Cancelled
 }
 
+/// Wire/DB representation of a turn phase.
+pub fn TurnPhase.as_str(p: TurnPhase) -> str {
+    match p {
+        .Queued => "queued"
+        .Running => "running"
+        .WaitingConfirm => "waiting_confirm"
+        .Completed => "completed"
+        .Failed => "failed"
+        .Cancelled => "cancelled"
+    }
+}
+
+/// Parses a wire/DB turn phase string into a typed [[TurnPhase]].
+pub fn TurnPhase.parse(s: str) -> Option<TurnPhase> {
+    if s == "queued" { return .Some(.Queued) }
+    if s == "running" { return .Some(.Running) }
+    if s == "waiting_confirm" { return .Some(.WaitingConfirm) }
+    if s == "completed" { return .Some(.Completed) }
+    if s == "failed" { return .Some(.Failed) }
+    if s == "cancelled" { return .Some(.Cancelled) }
+    .None
+}
+
 /// Frees `thread_id` if `workflow_id` holds it; another turn's lock stays.
 priv fn TurnQueue.unlock_thread(mut q: TurnQueue, thread_id: str, workflow_id: str) {
     if q.active_by_thread.get_view(thread_id) is .Some(owner) && owner == workflow_id {

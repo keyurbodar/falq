@@ -694,6 +694,18 @@ pub fn Store.pending_workflow_mail(mut s: Store, workflow_id: str, topic: str) -
     out
 }
 
+pub fn Store.get_durable_turn(mut s: Store, id: str) -> Option<DurableTurnRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
+    let rs = s.db.query_params(
+        "SELECT id, thread_id, op_id, phase, prompt, pending_call_id, attempts, max_attempts, result_text, error_msg, created_at, updated_at, options_json FROM durable_turns WHERE id = ? LIMIT 1",
+        params.view_of(),
+    )?
+    if rs.rows.len() == 0u64 {
+        return .None
+    }
+    .Some(decode_durable_turn(rs.rows[0].vals.view_of()))
+}
+
 pub fn Store.get_turn_by_op_id(mut s: Store, op_id: str) -> Option<DurableTurnRow> needs { std.sys.Fs } fails { bsqlite.Error } {
     let params: Vec<bsqlite.OwnedVal> = [sql_text(op_id)]
     let rs = s.db.query_params(

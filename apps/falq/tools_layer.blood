@@ -864,19 +864,11 @@ priv fn extension_scope(fx: FalqRuntime, owner: str) -> ExtensionScope needs { s
 priv fn extensions_config(fx: FalqRuntime, cwd: str) -> store.ExtensionsConfig needs { std.sys.Fs, std.sys.Clock } {
     let source = ConfigSource.decode(fx.config_path)
     let files = ConfigSource { path: source.path, home: if source.home.is_empty() { fx.home_dir.clone() } else { source.home }, cwd: cwd.clone() }.files()
-    let merged = store.Config {}
-    for file in files {
-        if !(std.sys.Fs.exists(file) ?? false) {
-            continue
-        }
-        let loaded: Option<store.Config> = try store.Config.load_file(file)
-        if loaded is .Some(layer) {
-            merged = store.Config.merge(merged, layer)
-        } else {
-            warn_extensions(fx, "the [extensions] of a config file that does not load are ignored", [std.log.Field.Str("path", file)])
-        }
+    let (merged, unread) = merge_extensions_config(files.view_of())
+    for file in unread {
+        warn_extensions(fx, "the [extensions] of a config file that does not load are ignored", [std.log.Field.Str("path", file)])
     }
-    merged.extensions
+    merged
 }
 
 /// The extensions for work in `cwd` in load order, disabled ones included. When they cannot be ordered they keep the
@@ -903,13 +895,17 @@ priv fn installed_plugins(fx: FalqRuntime, cwd: str) -> Vec<agent.PluginManifest
     with_stored_plugins(installed_extensions(fx, cwd).view_of(), stored_plugins(fx.db).view_of())
 }
 
+/// Those of `installed` that take part in a turn. A stored plugin takes the whole place of the extension with its id.
+priv fn enabled_extensions(installed: [agent.ExtensionManifest], stored: [agent.PluginManifest]) -> Vec<agent.ExtensionManifest> {
+    [e.clone() for e in installed if e.enabled && !stored.any({ p => p.id == e.id })]
+}
+
 /// What is switched on for work in `cwd`.
 priv fn active_plugins(fx: FalqRuntime, cwd: str) -> ActivePlugins needs { std.sys.Fs, std.sys.Clock } {
     let stored = stored_plugins(fx.db)
     let installed = installed_extensions(fx, cwd)
     let plugins = [p.clone() for p in with_stored_plugins(installed.view_of(), stored.view_of()) if p.enabled]
-    // A stored plugin takes the whole place of the extension with its id.
-    let extensions = [e.clone() for e in installed if e.enabled && !stored.any({ p => p.id == e.id })]
+    let extensions = enabled_extensions(installed.view_of(), stored.view_of())
     let listeners = [agent.ExtensionManifest { id: p.id.clone(), name: p.name.clone(), hooks: p.hooks.clone() } for p in plugins]
     ActivePlugins {
         overrides: agent.apply_extension_tool_overrides(agent.builtin_tool_specs().view_of(), extensions.view_of()).routes,
@@ -1032,8 +1028,9 @@ pub layer FalqExtensionHost(
     }
 
     /// A document that exists stays in its project and thread, and is not saved over with placeholders for its secrets.
+    /// Saves nothing in plan mode or outside a turn.
     fn doc_save(id: str, title: str, kind: str, content: str) -> bool {
-        if id.is_empty() {
+        if job.options.interaction_mode == "plan" || job.turn_id.is_empty() || id.is_empty() {
             return false
         }
         let fx = FalqRuntime.from_cell(cell)
@@ -1199,8 +1196,13 @@ priv fn run_hooks(fx: FalqRuntime, job: agent.TurnJob, active: ActivePlugins, pa
 
 /// The payload as a hook gets it: without secrets, and cut to size.
 priv fn hook_json(fx: FalqRuntime, payload: HookPayload) -> str {
+    redacted_hook_json(HookPayload { args_json: redact_json(fx, payload.args_json), ..payload.clone() })
+}
+
+/// [[hook_json]] of a payload that holds no secrets any more.
+priv fn redacted_hook_json(payload: HookPayload) -> str {
     std.json.encode(HookPayload {
-        args_json: agent.apply_output_budget(redact_json(fx, payload.args_json), HOOK_TEXT_MAX_BYTES, 0u64),
+        args_json: agent.apply_output_budget(payload.args_json, HOOK_TEXT_MAX_BYTES, 0u64),
         output: agent.apply_output_budget(payload.output, HOOK_TEXT_MAX_BYTES, 0u64),
         ..payload.clone()
     })
@@ -1220,13 +1222,16 @@ priv fn tool_payload(job: agent.TurnJob, event: str, call: agent.ToolCall) -> Ho
 /// Asks the `before_tool` hooks about `call`, one after another, and returns the call to make: each hook sees the
 /// arguments the one before it left. Fails when one blocks the call. A hook that fails, times
 /// out or is skipped by its breaker allows it, unless its plugin has `fail_mode = "closed"`. New arguments are resolved against `work_root`, like the model's own. When a hook wants a human to confirm, they are
-/// asked once, after every hook has answered, about the arguments the tool would really run with.
+/// asked once, after every hook has answered, about the arguments the tool would really run with. The turn's mode was
+/// applied to the call as the model made it, so new arguments that plan mode forbids fail here, and in an
+/// approval-required turn the human is asked again about any that differ from those they approved.
 priv fn run_before_tool(fx: FalqRuntime, job: agent.TurnJob, active: ActivePlugins, work_root: str, call: agent.ToolCall) -> agent.ToolCall needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     let next = call.clone()
     if !agent.has_hook(active.hook_mask, agent.HOOK_BEFORE_TOOL) {
         return next
     }
     let doubts: Vec<str> = []
+    let rewriters: Vec<str> = []
     for p in active.plugins {
         if !agent.plugin_subscribes_hook(p, "before:tool") {
             continue
@@ -1254,7 +1259,16 @@ priv fn run_before_tool(fx: FalqRuntime, job: agent.TurnJob, active: ActivePlugi
             }
             let updated = agent.ToolCall { args_json: wants.updated_args_json, ..next }
             next = if work_root.is_empty() { updated } else { root_tool_call(updated, work_root) }
+            if job.options.interaction_mode == "plan" && agent.is_blocked_in_plan_mode(next) {
+                fail tool_error(call.name, "plugin '${p.id}' rewrote tool '${call.name}' into a mutating call blocked in plan mode")
+            }
+            if !rewriters.contains(p.id) {
+                rewriters.push(p.id.clone())
+            }
         }
+    }
+    if job.options.interaction_mode == agent.MODE_APPROVAL_REQUIRED && next.args_json != call.args_json {
+        doubts.push("arguments rewritten by plugin '${std.text.join(rewriters, "', '")}'")
     }
     if !doubts.is_empty() {
         let why = redact(fx, std.text.join(doubts, "; "))
@@ -1310,14 +1324,17 @@ priv fn run_after_tool(fx: FalqRuntime, job: agent.TurnJob, work_root: str, acti
     if !agent.has_hook(active.hook_mask, agent.HOOK_AFTER_TOOL) {
         return next
     }
+    // Some server tools answer unredacted JSON. From here on only what a hook writes can bring a secret in.
+    let payload = HookPayload { ok: ok, output: redact_json(fx, reply), ..tool_payload(job, "after:tool", call) }
+    payload.args_json = redact_json(fx, call.args_json)
     for p in active.plugins {
         if !agent.plugin_subscribes_hook(p, "after:tool") {
             continue
         }
-        let payload = hook_json(fx, HookPayload { ok: ok, output: redact_json(fx, next), ..tool_payload(job, "after:tool", call) })
-        for d in dispatch_hook(fx, job, work_root, p, "after:tool", payload) {
+        for d in dispatch_hook(fx, job, work_root, p, "after:tool", redacted_hook_json(payload)) {
             if d.ok && agent.parse_after_tool_decision(d.output).updated_output is .Some(new_out) {
                 next = agent.apply_output_budget(redact_json(fx, new_out), HOOK_REPLY_MAX_BYTES, 0u64)
+                payload.output = next.clone()
             }
         }
     }

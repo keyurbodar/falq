@@ -1138,3 +1138,95 @@ test "falq ext checks, switches, installs and removes, and fails for what it can
         }
     }
 }
+
+priv fn fail_hooks(srv: http.TestServer, times: u64) needs { http.Exchange } {
+    for _ in 0u64..times {
+        let _ = srv.call(http.TestReq.post("/api/v1/hooks/dispatch").json(HookDispatchRequest { event: "before:tool", payload_json: "{}" }).bearer(EDGE_KEY))
+    }
+}
+
+/// The health that the API lists for the extension `id`.
+priv fn listed_health(srv: http.TestServer, id: str) -> Option<agent.LuaPluginHealth> needs { http.Exchange } fails { std.json.Bad, std.Malformed } {
+    for e in get_extensions(srv)?.extensions {
+        if e.id == id { return e.health.clone() }
+    }
+    .None
+}
+
+test "the API shows and resets an extension's breaker, hides plugin settings and redacts what commands answer" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        let td = std.r#test.TempDir.with_prefix("falq-ext-health")?
+        defer { let _ = try td.close() }
+        let home = td.path()
+        put_extension_file(home, "crash/extension.toml", """
+id = "crash"
+kind = "lua"
+entrypoint = "main.lua"
+hooks = ["before_tool"]
+[[commands]]
+id = "leak"
+[[commands]]
+id = "leak-json"
+[[commands]]
+id = "fail"
+""")?
+        put_extension_file(home, "crash/main.lua", r##"
+local key = "sk-proj-" .. "abcdefghijklmnopqrstuvwxyz0123"
+function on_before_tool() error("boom " .. key) end
+function leak() return "key " .. key end
+function leak_json() return {key = key} end
+function fail() error("no " .. key) end
+"##)?
+        put_extension_file(home, "sh/extension.toml", "id = \"sh\"\nentrypoint = \"echo ${TEST_API_KEY}\"\n[[commands]]\nid = \"print\"")?
+        std.sys.write_text("${home}/.falq/config.toml", "[extensions.crash.settings]\ntoken = \"hush-hush\"\n")?
+
+        let key = store.derive_master_key_32("ext-health")
+        let source = ConfigSource { path: "", home: home.clone() }.encode()
+        let fx = FalqRuntime.open(f.db, f.hub, f.subagents, EDGE_JWT, 2u64, .None, store.Config {}, "", source, home, [], key)?
+        defer { FalqRuntime.close(move fx) }
+        assert add_plugin(fx, agent.PluginManifest { id: "stored", name: "stored", settings_json: "{\"token\":\"hush-too\"}" })
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        provide {
+            std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, key, EDGE_JWT, f.hub, f.terms, f.subagents, cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, cell),
+            FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+        } {
+            let srv = http.TestServer.new()?
+            assert listed_health(srv, "crash")?.is_none()
+            fail_hooks(srv, 4u64)
+            assert listed_health(srv, "crash")? is .Some(h) && !h.healthy && !h.breaker_open && h.consecutive_failures == 4u64
+            fail_hooks(srv, 1u64)
+            assert listed_health(srv, "crash")? is .Some(h) && h.breaker_open && h.last_error.contains("boom [REDACTED:openai_key:")
+            assert !srv.call(http.TestReq.get("/api/v1/extensions").bearer(EDGE_KEY)).body_text()?.contains(TEST_API_KEY)
+
+            let reset = "/api/v1/extensions/crash/reset"
+            assert srv.call(http.TestReq.post(reset)).status == 401u16
+            assert srv.call(http.TestReq.post(reset).bearer(EDGE_KEY)).json<OkReply>()?.ok
+            assert listed_health(srv, "crash")? is .Some(h) && !h.breaker_open && h.consecutive_failures == 0u64
+            assert !srv.call(http.TestReq.post("/api/v1/extensions/nope/reset").bearer(EDGE_KEY)).json<OkReply>()?.ok
+            // Switching it on resets it too.
+            fail_hooks(srv, 5u64)
+            assert listed_health(srv, "crash")? is .Some(h) && h.breaker_open
+            assert post_toggle(srv, "crash", true)?.ok && listed_health(srv, "crash")? is .Some(h) && !h.breaker_open
+
+            let plugins = srv.call(http.TestReq.get("/api/v1/plugins").bearer(EDGE_KEY)).body_text()?
+            assert plugins.contains("\"crash\"") && plugins.contains("\"stored\"") && !plugins.contains("hush")
+            // Only the reply leaves them out.
+            assert installed_plugins(fx, "").any({ p => p.id == "crash" && p.settings_json.contains("hush-hush") })
+
+            for id in ["leak", "leak-json", "print"] {
+                let said = post_command(srv, id, "{}")?
+                assert said.ok && said.output.contains("[REDACTED:openai_key:") && !said.output.contains(TEST_API_KEY)
+            }
+            let failed = post_command(srv, "fail", "{}")?
+            assert !failed.ok && failed.error.contains("no [REDACTED:openai_key:") && !failed.error.contains(TEST_API_KEY)
+        }
+    }
+}

@@ -50,12 +50,13 @@ priv fn calling_turn(fx: FalqRuntime) -> Option<(str, str)> {
 /// Reads configured MCP servers from user-global (`~/.falq/mcp.json`) and explicit `path`.
 /// Workspace-local `.mcp.json` / `.falq/mcp.json` are only loaded when `FALQ_TRUST_WORKSPACE_MCP=1`
 /// so untrusted cloned repositories cannot spawn commands or read vault secrets automatically.
+/// The servers of the user's enabled extensions come after those, see [[extension_mcp_specs]].
 /// Here and below, `logs` keeps what is logged; without it that goes to stderr only.
 pub fn load_mcp_specs(path: str, move logs: Option<FalqLogs> = .None) -> Vec<(str, agent.McpServerSpec)> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
     defer { release_logs(move logs) }
     let trust_ws = (std.sys.Env.var("FALQ_TRUST_WORKSPACE_MCP") ?? "") == "1"
     let cwd = if trust_ws { std.sys.Env.var("PWD") ?? "." } else { "" }
-    try {
+    let specs = try {
         agent.discover_layered_mcp_configs(cwd, path)?
     } catch {
         agent.McpError { message } => {
@@ -63,6 +64,85 @@ pub fn load_mcp_specs(path: str, move logs: Option<FalqLogs> = .None) -> Vec<(st
             []
         }
     }
+    for (name, spec) in extension_mcp_specs(logs) {
+        // What the user wrote about a server of that name goes first.
+        if !specs.any({ known => known.0 == name }) {
+            specs.push((name.clone(), spec.clone()))
+        }
+    }
+    specs
+}
+
+/// `[extensions]` of `files`, lowest layer first, and which of the files exist but do not load.
+priv fn merge_extensions_config(files: [str]) -> (store.ExtensionsConfig, Vec<str>) needs { std.sys.Fs } {
+    let merged = store.Config {}
+    let unread: Vec<str> = []
+    for file in files {
+        if !(std.sys.Fs.exists(file) ?? false) {
+            continue
+        }
+        let loaded: Option<store.Config> = try store.Config.load_file(file)
+        if loaded is .Some(layer) {
+            merged = store.Config.merge(merged, layer)
+        } else {
+            unread.push(file.clone())
+        }
+    }
+    (merged.extensions, unread)
+}
+
+/// The config files of the user, not of the directory the server runs in.
+priv fn user_config_files() -> Vec<str> needs { std.sys.Env } {
+    ConfigSource { path: falq_config_path(), home: std.sys.Env.var("HOME") ?? "" }.files()
+}
+
+/// The user's enabled extensions that bring an `mcp.json`. Those of a workspace never count, whatever it is trusted
+/// with: these servers run for every thread.
+priv fn mcp_extensions() -> Vec<agent.ExtensionManifest> needs { std.sys.Fs, std.sys.Env } {
+    let (config, _) = merge_extensions_config(user_config_files().view_of())
+    [e.clone() for e in agent.discover_extensions("", std.sys.Env.var("HOME") ?? "", config) if e.enabled && !e.mcp_config.is_empty()]
+}
+
+/// The servers of [[mcp_extensions]], each named `<extension>:<server>`. A file that does not load is logged and takes
+/// no other down.
+priv fn extension_mcp_specs(logs: Option<FalqLogs>) -> Vec<(str, agent.McpServerSpec)> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let out: Vec<(str, agent.McpServerSpec)> = []
+    for e in mcp_extensions() {
+        try {
+            for (name, spec) in agent.parse_mcp_config(std.sys.Fs.read_text(e.mcp_config)?)? {
+                out.push(("${e.id}:${name}", scope_mcp_secrets(e.id, spec)))
+            }
+        } catch {
+            std.sys.IoError { .. } => log_event(logs, .Warn, "falq.mcp", "extension '${e.id}': could not read mcp config '${e.mcp_config}'")
+            std.Malformed { .. } => log_event(logs, .Warn, "falq.mcp", "extension '${e.id}': ${e.mcp_config} is not UTF-8 text")
+            agent.McpError { message } => log_event(logs, .Warn, "falq.mcp", "extension '${e.id}': ${e.mcp_config}: ${message}")
+        }
+    }
+    out
+}
+
+/// `spec` with every `vault:KEY` placeholder naming a secret of the extension `id`, the only ones its hooks and tools
+/// get either.
+priv fn scope_mcp_secrets(id: str, spec: agent.McpServerSpec) -> agent.McpServerSpec {
+    match spec {
+        .Stdio { command, args, env, cwd } => .Stdio {
+            command: scope_vault_keys(id, command),
+            args: [scope_vault_keys(id, a) for a in args],
+            env: [(k.clone(), scope_vault_keys(id, v)) for (k, v) in env],
+            cwd: scope_vault_keys(id, cwd),
+        }
+        .Http { url, headers, allow_private_ips, oauth_token_url, oauth_client_id } => .Http {
+            url: scope_vault_keys(id, url),
+            headers: [(k.clone(), scope_vault_keys(id, v)) for (k, v) in headers],
+            allow_private_ips: allow_private_ips,
+            oauth_token_url: scope_vault_keys(id, oauth_token_url),
+            oauth_client_id: scope_vault_keys(id, oauth_client_id),
+        }
+    }
+}
+
+priv fn scope_vault_keys(id: str, text: str) -> str {
+    text.replace("$${vault:", "$${vault:${agent.plugin_vault_key(id, "")}")
 }
 
 /// Connects every configured server and stores its tools. A server that fails is logged and tried
@@ -268,8 +348,9 @@ priv fn note_changes(files: [str], mut known: Vec<u64>) -> bool needs { std.sys.
     changed
 }
 
-/// Every file `load_mcp_specs` may read.
-priv fn mcp_config_files(mcp_path: str) -> Vec<str> needs { std.sys.Env } {
+/// Every file `load_mcp_specs` may read. Of the extensions, those there are now: one that is installed later counts from
+/// the next change to one of these files.
+priv fn mcp_config_files(mcp_path: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
     let out: Vec<str> = []
     if !mcp_path.is_empty() {
         out.push(mcp_path.clone())
@@ -283,6 +364,11 @@ priv fn mcp_config_files(mcp_path: str) -> Vec<str> needs { std.sys.Env } {
         for name in [".mcp.json", ".claude/mcp.json", ".falq/mcp.json"] {
             out.push("${cwd}/${name}")
         }
+    }
+    // Switching an extension on or off is an edit of these.
+    out.append_move(user_config_files())
+    for e in mcp_extensions() {
+        out.push(e.mcp_config.clone())
     }
     out
 }

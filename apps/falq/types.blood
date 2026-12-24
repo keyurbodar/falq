@@ -517,6 +517,8 @@ pub struct ExtensionView {
     pub disable_tools: Vec<str> = []
     pub overrides_tool: Map<str, str> = Map.new()
     pub has_settings: bool = false
+    /// How its hooks fare; none until a `lua` extension has run.
+    pub health: Option<agent.LuaPluginHealth> = .None
 }
 
 @derive(std.Json)

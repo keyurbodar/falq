@@ -1261,3 +1261,21 @@ test "the skills an enabled extension bundles are offered and read in a turn, af
         assert !said.contains("shared from pack") && !said.contains("from off")
     }
 }
+
+priv layer TwoServersMcp: agent.McpTools needs { agent.McpTools } {
+    fn direct_tools() -> Vec<agent.ToolSpec> {
+        [agent.ToolSpec { name: agent.direct_mcp_tool_name(server, "query"), description: "", params_json: "{}" } for server in ["db", "ext:db"]]
+    }
+
+    ..
+}
+
+test "the MCP tools of an extension are not offered under a name that model providers refuse" {
+    provide { agent.McpTools.None } {
+        provide { TwoServersMcp } {
+            provide { NamedMcpTools } {
+                assert [t.name.clone() for t in agent.McpTools.direct_tools()] == ["mcp__db__query"]
+            }
+        }
+    }
+}

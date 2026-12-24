@@ -200,3 +200,43 @@ test "parse_before_tool_decision decodes escapes that would hide a redaction pla
     let in_key = parse_before_tool_decision("{\"updated_args\":{\"\\u005bREDACTED:api_key:deadbeef]\":1}}")
     assert in_key.updated_args_json == "{\"[REDACTED:api_key:deadbeef]\":1}"
 }
+
+test "a before_tool hook can ask for approval, under either name, and block outranks it" {
+    assert parse_before_tool_decision("{\"decision\":\"confirm\",\"reason\":\"risky\",\"updated_args\":{\"a\":1}}") == BeforeToolDecision { decision: "confirm", reason: "risky", updated_args_json: "{\"a\":1}" }
+    assert parse_before_tool_decision("{\"action\":\"confirm\"}").decision == "confirm"
+    assert parse_before_tool_decision("{\"action\":\"block\",\"decision\":\"confirm\"}").decision == "block"
+}
+
+test "after_tool and before_model answers change something only through their own string field" {
+    assert parse_after_tool_decision("{\"updated_output\":\"new\"}") == AfterToolDecision { updated_output: .Some("new") }
+    assert parse_after_tool_decision("{\"updated_output\":\"\"}") == AfterToolDecision { updated_output: .Some("") }
+    assert parse_before_model_decision("{\"inject_context\":\"note\"}") == BeforeModelDecision { inject_context: "note" }
+    for plain in ["", "ok", "[1]", "{}", "{\"updated_output\":1,\"inject_context\":1}", "{\"updated_output\":null}"] {
+        assert parse_after_tool_decision(plain) == AfterToolDecision {} && parse_before_model_decision(plain) == BeforeModelDecision {}
+    }
+}
+
+test "parse_plugin_toml resolves a lua plugin's script inside its directory, and its tools to functions" {
+    let m = parse_plugin_toml("id = \"x\"\nkind = \"lua\"\nentrypoint = \"./main.lua\"\n[[tools]]\nname = \"check\"\ncommand = \"tool_check\"", "/it's/x")?
+    assert m.kind == "lua" && m.entrypoint == "/it's/x/main.lua" && m.tools[0].command == "tool_check"
+    for bad in [
+        "kind = \"wasm\"",
+        "kind = \"lua\"",
+        "kind = \"lua\"\nentrypoint = \"main.sh\"",
+        "kind = \"lua\"\nentrypoint = \"../other/main.lua\"",
+        "kind = \"lua\"\nentrypoint = \"/etc/main.lua\"",
+        "kind = \"lua\"\nentrypoint = \"main.lua\"\n[[tools]]\nname = \"t\"\ncommand = \"./t.sh\"",
+        "kind = \"lua\"\nentrypoint = \"main.lua\"\n[[tools]]\nname = \"t\"\ncommand = \"1t\"",
+    ] {
+        assert (try parse_plugin_toml("id = \"x\"\n${bad}", "/p")).is_err()
+    }
+}
+
+test "a lua plugin's script never reaches a shell" {
+    let ps: Vec<PluginManifest> = [PluginManifest { id: "l", name: "l", kind: "lua", entrypoint: "echo ran", hooks: ["*"], tools: [PluginToolDef { name: "t", command: "echo ran" }] }]
+    provide { std.sys.Host } {
+        let d = dispatch_hook_event(ps.view_of(), "after:turn", "{}").deliveries
+        assert d.len() == 1u64 && !d[0].ok && !d[0].output.contains("ran\n") && d[0].output.contains("LuaPluginPool")
+        assert (try execute_plugin_tool(ps.view_of(), "l", "t", "{}")) is .Err(e) && e.message.contains("LuaPluginPool")
+    }
+}

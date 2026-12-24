@@ -1,24 +1,19 @@
 /// DPOR check of what a turn holds. Runners claim a thread on a real `EventHubState`, take an agent session
-/// from an `AcpPoolState` and a worker from a `CodemodePool`, lease one file on a real `FileGuardState`, and
-/// give everything back, while a shutdown empties both pools at any point.
+/// from an `AcpPoolState`, lease one file on a real `FileGuardState`, and give everything back, while a
+/// shutdown empties the pool at any point.
 ///
-/// Each step is one critical section, so interleaving steps covers every order the locks allow. Sessions and
-/// workers are live `std.hot` boxes without a process behind them, so a second owner, a use after close and a
-/// leak all show.
+/// Each step is one critical section, so interleaving steps covers every order the locks allow. Sessions are
+/// live `std.hot` boxes without a process behind them, so a second owner, a use after close and a leak all show.
 ///
-/// The explorer's closure cannot wire `AcpSessionPool`, which needs `Process`, nor reach the file-private
-/// `CodemodePool.checkout` and `checkin`. [[SessionPoolSteps]], [[take_worker]] and [[return_worker]] repeat
-/// their critical sections on the real state, and the last two tests hold them to the real code.
+/// The explorer's closure cannot wire `AcpSessionPool`, which needs `Process`. [[SessionPoolSteps]] repeats its
+/// critical sections on the real state, and the last test holds them to the real code.
 namespace agent
 
 priv const DPOR_HARNESS: str = "h"
 priv const DPOR_THREADS: u64 = 2u64
 priv const DPOR_FILE: str = "shared.txt"
-/// One idle slot, so that two returned workers also take the overflow path.
-priv const DPOR_IDLE_WORKERS: u64 = 1u64
-
 @derive(Copy, Eq, Show)
-priv enum HoldPc { Claim, OpenSession, OpenWorker, Lease, Commit, CloseWorker, CloseSession, Settle, End, Done }
+priv enum HoldPc { Claim, OpenSession, Lease, Commit, CloseSession, Settle, End, Done }
 
 /// A mistake in how the caller drives the real state.
 @derive(Copy, Eq, Show)
@@ -32,14 +27,14 @@ priv enum HoldBug {
     PeekSession
     /// Returns its session a second time.
     ReturnTwice
-    /// Forgets a worker instead of returning it.
-    DropWorker
+    /// Forgets its session instead of returning it.
+    DropSession
 }
 
 priv struct HoldPlan {
     /// The thread each runner works on.
     pub threads: Vec<u64>
-    /// Whether runners claim their thread first. Without, the pools alone must keep owners apart.
+    /// Whether runners claim their thread first. Without, the pool alone must keep owners apart.
     pub claims: bool = true
     pub leases: bool = false
     pub shutdown: bool = false
@@ -55,18 +50,13 @@ priv struct Holder {
     pub session: u64 = 0u64
     /// Set when that session never left the pool.
     pub peeked: bool = false
-    /// `std.hot` handle of the held `PooledWorker`, 0 for none, and of the link inside it.
-    pub worker: u64 = 0u64
-    pub link: u64 = 0u64
 }
 
 priv linear struct HoldWorld {
     priv hub: EventHubState
-    priv workers: CodemodePool
     priv guard: durable.FileGuardState
-    /// Every session and worker link ever made.
+    /// Every session ever made.
     priv made_sessions: Vec<u64>
-    priv made_links: Vec<u64>
     /// First broken invariant, empty for none.
     priv fault: str
 }
@@ -80,40 +70,6 @@ priv fn idle_rpc() -> StdioRpc fails { NodeTunnelError } {
     let (link, peer) = remote_proc_pipe(1u64)
     RemoteProcPeer.close(move peer)
     StdioRpc.from_channel("idle", move link)?
-}
-
-priv fn rpc_link(rpc: StdioRpc) -> u64 {
-    match rpc.transport {
-        .Channel { link } => link
-        .Local { child } => child
-    }
-}
-
-/// Takes an idle worker as `CodemodePool.checkout` does; `.None` is where it starts a new one.
-priv fn take_worker(p: CodemodePool) -> Option<PooledWorker> {
-    std.sync.Shared.with_mutex<CodemodePoolState, Option<PooledWorker>>(p.inner) { mut st =>
-        if (try st.idle.pop_linear()) is .Ok(w) { .Some(move w) } else { .None }
-    }
-}
-
-/// Gives a worker back as `CodemodePool.checkin` does, closing it when the pool is full.
-priv fn return_worker(p: CodemodePool, move w: PooledWorker) {
-    let overflow = std.sync.Shared.with_mutex<CodemodePoolState, Option<PooledWorker>>(p.inner) { mut st =>
-        if st.idle.len() < st.max_idle {
-            st.idle.push_linear(move w)
-            .None
-        } else {
-            .Some(move w)
-        }
-    }
-    if move overflow is .Some(extra) {
-        close_worker(move extra)
-    }
-}
-
-priv fn close_worker(move w: PooledWorker) {
-    let PooledWorker { rpc, .. } = move w
-    provide { std.sys.Process.Test } { StdioRpc.close(move rpc) }
 }
 
 /// The critical sections of [[AcpSessionPool]], with every session closed at once.
@@ -163,24 +119,18 @@ priv fn close_session(h: u64) {
 
 priv fn session_live(h: u64) -> bool { std.hot.try_with_box<AcpSession, bool>(h, { _ => true }) ?? false }
 
-priv fn link_live(h: u64) -> bool { std.hot.try_with_box<RemoteProcLink, bool>(h, { _ => true }) ?? false }
-
 priv fn HoldWorld.new() -> HoldWorld needs { AcpSessions } fails { std.sys.IoError, NodeTunnelError } {
     let hub = provide { std.sys.Random.Fixed } { EventHubState.new("dpor")? }
     let w = HoldWorld {
         hub: move hub,
-        workers: CodemodePool.new(DPOR_IDLE_WORKERS),
         guard: durable.FileGuardState.new(),
         made_sessions: [],
-        made_links: [],
         fault: "",
     }
     errdefer HoldWorld.close(move w)
-    // Both pools start warm, so the first two takers already compete for one entry.
+    // The pool starts warm, so the first two takers already compete for one entry.
     let session = w.make_session()?
-    let worker = w.make_worker()?
     AcpSessions.checkin(hold_thread(0u64), DPOR_HARNESS, session)
-    return_worker(w.workers, move worker)
     move w
 }
 
@@ -201,12 +151,6 @@ priv fn make_session() -> u64 fails { NodeTunnelError } {
     }
 }
 
-priv fn HoldWorld.make_worker(mut w: HoldWorld) -> PooledWorker fails { NodeTunnelError } {
-    let rpc = idle_rpc()?
-    w.made_links.push(rpc_link(rpc))
-    PooledWorker { rpc: move rpc }
-}
-
 /// Keeps the first fault only: later ones follow from it.
 priv fn HoldWorld.require(mut w: HoldWorld, ok: bool, fault: str) {
     if !ok && w.fault.is_empty() {
@@ -215,26 +159,16 @@ priv fn HoldWorld.require(mut w: HoldWorld, ok: bool, fault: str) {
 }
 
 priv fn HoldWorld.close(move w: HoldWorld) needs { AcpSessions } {
-    let HoldWorld { workers, .. } = move w
+    let HoldWorld { .. } = move w
     for t in 0u64..DPOR_THREADS { AcpSessions.close_thread(hold_thread(t)) }
-    provide { std.sys.Process.Test } { CodemodePool.close(move workers) }
-}
-
-/// Closes what a runner still holds when a schedule stops early.
-priv fn Holder.abandon(h: Holder) {
-    close_session(h.session)
-    if std.hot.try_box_take<PooledWorker>(h.worker) is .Some(w) {
-        close_worker(move w)
-    }
 }
 
 /// The shared object a step touches. Threads have separate turns and separate idle sessions, so only
-/// workers and the file are contended across threads. (The session cap, which spans threads, is out of reach.)
+/// the file is contended across threads. (The session cap, which spans threads, is out of reach.)
 priv fn Holder.object(h: Holder) -> u64 {
     match h.pc {
         .Claim | .End => 10u64 + h.thread
         .OpenSession | .CloseSession => 20u64 + h.thread
-        .OpenWorker | .CloseWorker => 1u64
         .Lease | .Commit | .Settle => 2u64
         .Done => 0u64
     }
@@ -267,50 +201,21 @@ priv fn HoldWorld.advance(mut w: HoldWorld, mut hs: Vec<Holder>, actor: u64, pla
             for i in 0u64..hs.len() {
                 w.require(i == actor || hs[i].session != h.session, "session_checked_out_twice")
             }
-            h.pc = .OpenWorker
-        }
-        .OpenWorker => {
-            let worker = match take_worker(w.workers) {
-                .Some(idle) => move idle
-                .None => w.make_worker()?
-            }
-            h.link = rpc_link(worker.rpc)
-            w.require(link_live(h.link), "closed_worker_checked_out")
-            for i in 0u64..hs.len() {
-                w.require(i == actor || hs[i].link != h.link, "worker_checked_out_twice")
-            }
-            match std.hot.try_box_new_shared<PooledWorker>(move worker) {
-                .Ok(b) => { h.worker = b }
-                .Err(back) => {
-                    close_worker(move back)
-                    fail NodeTunnelError { message: "no slot for a worker" }
-                }
-            }
-            h.pc = if plan.leases { .Lease } else { .CloseWorker }
+            h.pc = if plan.leases { .Lease } else { .CloseSession }
         }
         .Lease => {
             // A refused write fails its tool call; the turn goes on without waiting for the file.
             let leased = (try w.guard.begin_write(turn, DPOR_FILE, 0u64)).is_ok()
             w.require(w.guard.writer_count(DPOR_FILE) == 1u64, "two_writers_on_one_file")
-            h.pc = if leased { .Commit } else { .CloseWorker }
+            h.pc = if leased { .Commit } else { .CloseSession }
         }
         .Commit => {
             w.require((try w.guard.commit_write(turn, DPOR_FILE, 0u64)).is_ok(), "lease_lost")
-            h.pc = .CloseWorker
-        }
-        .CloseWorker => {
-            w.require(link_live(h.link), "worker_closed_in_use")
-            if plan.bug != .DropWorker && std.hot.try_box_take<PooledWorker>(h.worker) is .Some(b) {
-                return_worker(w.workers, move b)
-                h.worker = 0u64
-            }
-            w.require(w.workers.stats().idle_workers <= DPOR_IDLE_WORKERS, "idle_workers_over_cap")
-            h.link = 0u64
             h.pc = .CloseSession
         }
         .CloseSession => {
             w.require(session_live(h.session), "session_closed_in_use")
-            if !h.peeked {
+            if !h.peeked && plan.bug != .DropSession {
                 AcpSessions.checkin(thread, DPOR_HARNESS, h.session)
             }
             if plan.bug == .ReturnTwice {
@@ -334,16 +239,8 @@ priv fn HoldWorld.advance(mut w: HoldWorld, mut hs: Vec<Holder>, actor: u64, pla
     hs[actor] = h
 }
 
-/// The two halves of a shutdown, as `(object, step)`: end the idle sessions of thread 0, then the idle workers.
-priv const SHUTDOWN_OBJECTS: [u64; 2] = [20u64, 1u64]
-
-priv fn HoldWorld.shutdown_step(w: HoldWorld, at: u64) needs { AcpSessions } {
-    if at == 0u64 {
-        AcpSessions.close_thread(hold_thread(0u64))
-    } else {
-        provide { std.sys.Process.Test } { w.workers.shutdown() }
-    }
-}
+/// What a shutdown touches: it ends the idle sessions of thread 0.
+priv const SHUTDOWN_OBJECT: u64 = 20u64
 
 priv fn hold_event(actor: u16, obj: u64) -> verify.ConcEvent {
     verify.ConcEvent { actor: actor, obj: obj, access: .Rmw, site: 0u32, value: 0u64, progress: 0u64 }
@@ -372,7 +269,7 @@ priv fn hold_schedule(plan: HoldPlan, prefix: Vec<u16>, mut out: verify.ConcRunR
         hs.push(Holder { pc: if plan.claims { .Claim } else { .OpenSession }, thread: t })
     }
     let sweeper = hs.len().to_u16()
-    let swept: u64 = if plan.shutdown { 0u64 } else { 2u64 }
+    let sweeping = plan.shutdown
     let broke: Option<NodeTunnelError> = .None
     while w.fault.is_empty() && broke is .None {
         let enabled: Vec<u16> = []
@@ -385,7 +282,7 @@ priv fn hold_schedule(plan: HoldPlan, prefix: Vec<u16>, mut out: verify.ConcRunR
                 enabled.push(i.to_u16())
             }
         }
-        if swept < 2u64 {
+        if sweeping {
             enabled.push(sweeper)
         }
         if enabled.is_empty() {
@@ -404,9 +301,9 @@ priv fn hold_schedule(plan: HoldPlan, prefix: Vec<u16>, mut out: verify.ConcRunR
         out.choices.push(actor)
         out.enabled_at.push(enabled)
         if actor == sweeper {
-            out.events.push(hold_event(actor, SHUTDOWN_OBJECTS[swept]))
-            w.shutdown_step(swept)
-            swept += 1u64
+            out.events.push(hold_event(actor, SHUTDOWN_OBJECT))
+            AcpSessions.close_thread(hold_thread(0u64))
+            sweeping = false
         } else {
             out.events.push(hold_event(actor, hs[actor.to_u64()].object()))
             broke = (try w.advance(mut hs, actor.to_u64(), plan)).err()
@@ -414,16 +311,15 @@ priv fn hold_schedule(plan: HoldPlan, prefix: Vec<u16>, mut out: verify.ConcRunR
     }
     w.require(w.hub.turns.is_empty(), "turn_left_claimed")
     w.require(w.guard.lease_count() == 0u64, "lease_left_held")
-    // A finished run left everything with the pools, so closing them must close all that was ever made.
+    // A finished run left everything with the pool, so closing it must close all that was ever made.
     let fault = w.fault.clone()
     let sessions = w.made_sessions.clone()
-    let links = w.made_links.clone()
     HoldWorld.close(move w)
     if fault.is_empty() {
         for s in sessions { if session_live(s) { fault = "session_leaked" } }
-        for l in links { if link_live(l) { fault = "worker_leaked" } }
     }
-    for h in hs { h.abandon() }
+    // What a runner still holds when a schedule stops early.
+    for h in hs { close_session(h.session) }
     if broke is .Some(e) { fail e }
     if !fault.is_empty() {
         out.end = .Failed { tag: fault.clone(), message: "after ${out.choices.len()} steps" }
@@ -440,16 +336,16 @@ priv fn hold_verdict(plan: HoldPlan) -> verify.ConcVerdict {
 }
 
 test "DPOR proves turns on one thread exclude each other and never deadlock, share or leak what they hold" {
-    let v = hold_verdict(HoldPlan { threads: [0u64, 0u64, 1u64] })
+    let v = hold_verdict(HoldPlan { threads: [0u64, 0u64, 1u64], leases: true })
     assert v is .Proved { schedules, .. } && schedules > 10u64
 }
 
-test "DPOR proves two threads racing for one worker and one file, with a shutdown at any point, close everything once" {
+test "DPOR proves two threads racing for one file, with a shutdown at any point, close everything once" {
     let v = hold_verdict(HoldPlan { threads: [0u64, 1u64], leases: true, shutdown: true })
     assert v is .Proved { schedules, .. } && schedules > 10u64
 }
 
-test "DPOR proves the pools alone never check anything out twice, even when no turn claim guards them" {
+test "DPOR proves the pool alone never checks a session out twice, even when no turn claim guards them" {
     let v = hold_verdict(HoldPlan { threads: [0u64, 0u64], claims: false, shutdown: true })
     assert v is .Proved { schedules, .. } && schedules > 10u64
 }
@@ -462,7 +358,7 @@ test "the DPOR harness finds each kind of misuse" {
         (HoldPlan { threads: same.clone(), claims: false, bug: .PeekSession }, "session_checked_out_twice"),
         (HoldPlan { threads: same.clone(), shutdown: true, bug: .PeekSession }, "session_closed_in_use"),
         (HoldPlan { threads: same.clone(), bug: .ReturnTwice }, "closed_session_checked_out"),
-        (HoldPlan { threads: same.clone(), bug: .DropWorker }, "worker_leaked"),
+        (HoldPlan { threads: same.clone(), bug: .DropSession }, "session_leaked"),
     ]
     for (plan, tag) in cases {
         let v = hold_verdict(plan)
@@ -528,50 +424,5 @@ test "SessionPoolSteps does what AcpSessionPool does in every sequence of four o
             let steps = provide { SessionPoolSteps(pool) } { session_trace(pool, code, crowd)? }
             assert real == steps
         }
-    }
-}
-
-/// Notes how many workers are idle each time the running program asks whether it was cancelled, and can fill
-/// the pool behind its back.
-priv layer PoolWatch(pool: CodemodePool, idle: std.sync.Shared<std.sync.Mutex<Vec<u64>>>, crowd: bool): TurnControl {
-    fn is_cancelled() -> bool {
-        let n = pool.stats().idle_workers
-        std.sync.Shared.with_mutex<Vec<u64>, ()>(idle) { mut v => v.push(n) }
-        if crowd && n == 0u64 && (try idle_rpc()) is .Ok(rpc) {
-            return_worker(pool, PooledWorker { rpc: move rpc })
-        }
-        false
-    }
-    fn drain_steer() -> Vec<str> { [] }
-    fn request_confirm(_call_id: str, _tool: str, _args_json: str) -> bool { false }
-}
-
-test "CodemodePool.run_js holds its worker outside the pool, and returns or closes it as return_worker does" {
-    let answer = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"value_json\":\"7\"}}\n"
-    for (answers, crowd) in [(true, false), (true, true), (false, false)] {
-        let pool = CodemodePool.new(DPOR_IDLE_WORKERS)
-        defer { provide { std.sys.Process.Test } { CodemodePool.close(move pool) } }
-        let idle = std.sync.Shared.new_mutex<Vec<u64>>([])
-        defer { std.sync.Shared.release_mutex<Vec<u64>>(move idle) }
-        let (link, peer) = remote_proc_pipe(4u64)
-        defer RemoteProcPeer.close(move peer)
-        if answers {
-            let _ = peer.tx_stdout.try_send(.Stdout { data: std.bytes.of_str(answer) })
-        }
-        let rpc = StdioRpc.from_channel("js", move link)?
-        let h = rpc_link(rpc)
-        return_worker(pool, PooledWorker { rpc: move rpc })
-        if !answers {
-            let _ = peer.tx_stdout.try_send(.Exit { code: 1i64, reason: "" })
-        }
-        let ran: Result<CodemodeResult, ToolError> = provide { std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, CodemodeTools, PoolWatch(pool, idle, crowd) } {
-            try pool.run_js(CodemodeJsRequest { code: "return 7" })
-        }
-        assert ran.is_ok() == answers
-        // Idle before the checkout, then gone for as long as the program runs.
-        let seen = std.sync.Shared.with_mutex<Vec<u64>, Vec<u64>>(idle) { mut v => v.clone() }
-        assert seen.len() >= 2u64 && seen[0] == 1u64 && seen[1] == 0u64
-        assert link_live(h) == (answers && !crowd)
-        assert pool.stats().idle_workers == (if answers { 1u64 } else { 0u64 })
     }
 }

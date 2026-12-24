@@ -2,6 +2,11 @@
 /// Every way to start a turn (HTTP, steering, subagents, `send_to_thread`, routines) goes through `submit_turn`.
 namespace falq
 
+pub struct ModelCatalogCache {
+    pub fetched_at_ms: i64 = 0i64
+    pub models: Vec<agent.CatalogModel> = []
+}
+
 /// Everything a worker needs to run a turn. HTTP handlers and workers borrow one instance.
 pub linear struct FalqRuntime {
     pub db: std.sync.Shared<std.sync.Mutex<store.Store>>
@@ -9,6 +14,8 @@ pub linear struct FalqRuntime {
     pub hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>
     pub subagents: std.sync.Shared<std.sync.Mutex<agent.SubagentHubState>>
     pub vec_cache: std.sync.Shared<std.sync.Mutex<store.VectorCache>>
+    pub model_cache: std.sync.Shared<std.sync.Mutex<ModelCatalogCache>>
+    pub traces: std.sync.Shared<std.sync.Mutex<TraceStore>>
     pub mem_sink: std.sync.Sink<MemoryJob>
     pub turns: agent.TurnRuntime
     pub jwt_secret: str
@@ -46,12 +53,16 @@ pub fn FalqRuntime.open(
         (try vc_raw.warm_from_store(mut s)).ok() ?? 0u64
     })
     let vec_cache = std.sync.Shared.new_mutex<store.VectorCache>(move vc_raw)
+    let model_cache = std.sync.Shared.new_mutex<ModelCatalogCache>(ModelCatalogCache {})
+    let traces = std.sync.Shared.new_mutex<TraceStore>(TraceStore.new())
     FalqRuntime {
         db: db.share(),
         readers: move readers,
         hub: hub.share(),
         subagents: subagents.share(),
         vec_cache: move vec_cache,
+        model_cache: move model_cache,
+        traces: move traces,
         mem_sink: move mem_sink,
         turns: move turns,
         jwt_secret: jwt_secret.clone(),
@@ -72,6 +83,8 @@ pub fn FalqRuntime.share(fx: FalqRuntime) -> FalqRuntime {
         hub: fx.hub.share(),
         subagents: fx.subagents.share(),
         vec_cache: fx.vec_cache.share(),
+        model_cache: fx.model_cache.share(),
+        traces: fx.traces.share(),
         mem_sink: std.sync.Sink.share<MemoryJob>(fx.mem_sink),
         turns: fx.turns.share(),
         jwt_secret: fx.jwt_secret.clone(),
@@ -94,12 +107,14 @@ pub fn FalqRuntime.close_cell(move cell: std.sync.Shared<std.sync.Mutex<FalqRunt
 }
 
 pub fn FalqRuntime.close(move fx: FalqRuntime) needs { std.sys.Fs } {
-    let FalqRuntime { db, readers, hub, subagents, vec_cache, mem_sink, turns, .. } = move fx
+    let FalqRuntime { db, readers, hub, subagents, vec_cache, model_cache, traces, mem_sink, turns, .. } = move fx
     agent.TurnRuntime.close(move turns)
     if move readers is .Some(rp) {
         store.ReaderPool.close(move rp)
     }
     std.sync.Sink.release<MemoryJob>(move mem_sink)
+    std.sync.Shared.release_mutex<TraceStore>(move traces)
+    std.sync.Shared.release_mutex<ModelCatalogCache>(move model_cache)
     std.sync.Shared.release_mutex<store.VectorCache>(move vec_cache)
     std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents)
     std.sync.Shared.release_mutex<agent.EventHubState>(move hub)
@@ -521,6 +536,8 @@ pub fn execute_turn(fx: FalqRuntime, job: agent.TurnJob) needs { std.sys.Fs, std
         settle_turn(fx, job, ThreadReply { turn_id: job.turn_id.clone(), phase: "cancelled" })
         return
     }
+    let span_start_mono = std.sys.Clock.now()
+    let span_start_wall = std.sys.Clock.wall().ns
     let abort = fx.turns.abort_signal(job.thread_id)
     defer std.sync.Shared.release<std.sync.WaitFlag>(move abort)
     let result: Result<agent.TurnOutcome, agent.LlmError> = scope {
@@ -531,6 +548,7 @@ pub fn execute_turn(fx: FalqRuntime, job: agent.TurnJob) needs { std.sys.Fs, std
         std.tasks.Task.join_ok(move watcher)
         r
     }
+    let span_dur = std.sys.Clock.now() - span_start_mono
     if fx.turns.is_interrupted(job.thread_id) {
         // Shutdown: the row stays incomplete and the next boot resumes this turn from its journal.
         let _ = fx.turns.finish(job.thread_id)
@@ -538,6 +556,18 @@ pub fn execute_turn(fx: FalqRuntime, job: agent.TurnJob) needs { std.sys.Fs, std
     }
     let cancelled = fx.turns.is_cancelled(job.thread_id) || (result is .Ok(o) && o.cancelled)
     let end = commit_result(fx, job, result, cancelled)
+    std.sync.Shared.with_mutex<TraceStore, ()>(fx.traces, { mut ts =>
+        ts.record(TraceSpan {
+            trace_id: job.turn_id.clone(),
+            span_id: "turn:${std.sync.next_unique_id()}",
+            name: "falq.turn",
+            thread_id: job.thread_id.clone(),
+            status: end.phase.clone(),
+            start_ns: span_start_wall,
+            duration_ns: span_dur,
+            error: end.error.clone(),
+        })
+    })
     // Free the thread before telling anyone, so a waiter can message it again at once.
     let unseen = fx.turns.finish(job.thread_id)
     settle_turn(fx, job, end)
@@ -709,6 +739,22 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob) -> agent.TurnOutcome need
         hist_msgs.push(agent.Message { role: ev.author.clone(), content: ev.text.clone() })
     }
     let recalled = if is_subagent { [] } else { recall_memory_hybrid(fx.db, fx.vec_cache, job.prompt, 5u64) }
+    let attachments: Vec<agent.Attachment> = []
+    if !o.attachment_ids.is_empty() {
+        for bid in o.attachment_ids {
+            let blob_opt = std.sync.Shared.with_mutex<store.Store, Option<store.BlobRow>>(fx.db, { mut s =>
+                (try s.get_blob(bid)).ok() ?? .None
+            })
+            if blob_opt is .Some(b) {
+                attachments.push(agent.Attachment {
+                    blob_id: b.meta.id.clone(),
+                    mime_type: b.meta.mime_type.clone(),
+                    filename: b.meta.filename.clone(),
+                    base64_data: store.base64_encode(b.data.view_of()),
+                })
+            }
+        }
+    }
     let req = agent.TurnRequest {
         thread_id: id.clone(),
         model: o.model.clone(),
@@ -716,6 +762,8 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob) -> agent.TurnOutcome need
         prompt: prompt,
         interaction_mode: o.interaction_mode.clone(),
         max_steps: if is_subagent { 8u64 } else { 12u64 },
+        attachments: attachments,
+        response_schema_json: o.response_schema_json.clone(),
     }
 
     let explicit_machine = !o.machine_id.is_empty() && o.machine_id != "local"

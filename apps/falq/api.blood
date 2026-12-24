@@ -17,6 +17,9 @@ pub shareable service FalqApi {
     @http.get(path: "/api/v1/models", body_plan: .Worker)
     fn list_models() -> ModelsCatalogReply
 
+    @http.post(path: "/api/v1/models/refresh", body_plan: .Worker)
+    fn refresh_models() -> ModelsCatalogReply
+
     @http.get(path: "/api/v1/commands")
     fn commands() -> CommandsReply
 
@@ -184,6 +187,30 @@ pub shareable service FalqApi {
 
     @http.post(path: "/api/v1/subagents/{id}/cancel")
     fn cancel_subagent(id: str) -> OkReply
+
+    @http.post(path: "/api/v1/blobs")
+    fn upload_blob(body: BlobUploadRequest) -> BlobUploadReply
+
+    @http.get(path: "/api/v1/blobs/{id}")
+    fn get_blob(id: str) -> BlobGetReply
+
+    @http.delete(path: "/api/v1/blobs/{id}")
+    fn delete_blob(id: str) -> OkReply
+
+    @http.get(path: "/api/v1/webhooks")
+    fn list_webhooks() -> WebhooksReply
+
+    @http.post(path: "/api/v1/webhooks")
+    fn upsert_webhook(body: store.WebhookRow) -> OkReply
+
+    @http.delete(path: "/api/v1/webhooks/{id}")
+    fn delete_webhook(id: str) -> OkReply
+
+    @http.post(path: "/api/v1/webhooks/{id}/trigger")
+    fn trigger_webhook(id: str, body: WebhookTriggerRequest) -> WebhookTriggerReply
+
+    @http.get(path: "/api/v1/traces")
+    fn list_traces() -> TracesReply
 }
 
 priv fn run_git_argv(args: Vec<str>) -> OkReply needs { std.sys.Process } {
@@ -347,9 +374,36 @@ pub layer FalqApiLive(
 
     fn list_models() -> ModelsCatalogReply {
         let fx = FalqRuntime.from_cell(cell)
-        let cfg = fx.config.clone()
-        FalqRuntime.close(move fx)
-        ModelsCatalogReply { models: agent.discover_all_models(cfg) }
+        defer FalqRuntime.close(move fx)
+        let now_ms = wall_ms()
+        let cached: Option<Vec<agent.CatalogModel>> = std.sync.Shared.with_mutex<ModelCatalogCache, Option<Vec<agent.CatalogModel>>>(fx.model_cache, { mut mc =>
+            if mc.fetched_at_ms > 0i64 && (now_ms - mc.fetched_at_ms) < 300_000i64 {
+                .Some(mc.models.clone())
+            } else {
+                .None
+            }
+        })
+        if cached is .Some(models) {
+            return ModelsCatalogReply { models: models }
+        }
+        let fresh = agent.discover_all_models(fx.config)
+        std.sync.Shared.with_mutex<ModelCatalogCache, ()>(fx.model_cache, { mut mc =>
+            mc.fetched_at_ms = now_ms
+            mc.models = fresh.clone()
+        })
+        ModelsCatalogReply { models: fresh }
+    }
+
+    fn refresh_models() -> ModelsCatalogReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let now_ms = wall_ms()
+        let fresh = agent.discover_all_models(fx.config)
+        std.sync.Shared.with_mutex<ModelCatalogCache, ()>(fx.model_cache, { mut mc =>
+            mc.fetched_at_ms = now_ms
+            mc.models = fresh.clone()
+        })
+        ModelsCatalogReply { models: fresh }
     }
 
     fn commands() -> CommandsReply {
@@ -485,6 +539,8 @@ pub layer FalqApiLive(
                 model: body.model.clone(),
                 harness: body.harness.clone(),
                 interaction_mode: body.interaction_mode.clone(),
+                attachment_ids: body.attachment_ids.clone(),
+                response_schema_json: body.response_schema_json.clone(),
             },
         })
         match res {
@@ -1126,5 +1182,143 @@ pub layer FalqApiLive(
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
         OkReply { ok: stop_subagent(fx, id) }
+    }
+
+    fn upload_blob(body: BlobUploadRequest) -> BlobUploadReply {
+        let decoded: Result<Vec<u8>, store.VaultError> = try store.base64_decode(body.base64_data)
+        let bytes = match decoded {
+            .Ok(b) => b
+            .Err(e) => return BlobUploadReply { ok: false, error: e.message }
+        }
+        let now_ms = wall_ms()
+        let saved: Result<store.BlobMeta, str> = std.sync.Shared.with_mutex<store.Store, Result<store.BlobMeta, str>>(db_ref, { mut s =>
+            try {
+                .Ok(s.put_blob(body.mime_type, body.filename, bytes.view_of(), now_ms)?)
+            } catch {
+                err => .Err(std.text.show(err))
+            }
+        })
+        match saved {
+            .Ok(meta) => BlobUploadReply { ok: true, meta: .Some(meta) }
+            .Err(e) => BlobUploadReply { ok: false, error: e }
+        }
+    }
+
+    fn get_blob(id: str) -> BlobGetReply {
+        let found = std.sync.Shared.with_mutex<store.Store, Option<store.BlobRow>>(db_ref, { mut s =>
+            (try s.get_blob(id)).ok() ?? .None
+        })
+        if found is .Some(b) {
+            BlobGetReply {
+                found: true,
+                meta: .Some(b.meta),
+                base64_data: store.base64_encode(b.data.view_of()),
+            }
+        } else {
+            BlobGetReply { found: false }
+        }
+    }
+
+    fn delete_blob(id: str) -> OkReply {
+        let err_msg = std.sync.Shared.with_mutex<store.Store, str>(db_ref, { mut s =>
+            try {
+                s.delete_blob(id)?
+                ""
+            } catch {
+                err => std.text.show(err)
+            }
+        })
+        OkReply { ok: err_msg.is_empty(), error: err_msg }
+    }
+
+    fn list_webhooks() -> WebhooksReply {
+        let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.WebhookRow>>(db_ref, { mut s =>
+            (try s.list_webhooks()).ok() ?? []
+        })
+        WebhooksReply { webhooks: rows }
+    }
+
+    fn upsert_webhook(body: store.WebhookRow) -> OkReply {
+        let now_ms = wall_ms()
+        let row = body.clone()
+        if row.created_at == 0i64 { row.created_at = now_ms }
+        row.updated_at = now_ms
+        let err_msg = std.sync.Shared.with_mutex<store.Store, str>(db_ref, { mut s =>
+            try {
+                s.upsert_webhook(row)?
+                ""
+            } catch {
+                err => std.text.show(err)
+            }
+        })
+        OkReply { ok: err_msg.is_empty(), error: err_msg }
+    }
+
+    fn delete_webhook(id: str) -> OkReply {
+        let err_msg = std.sync.Shared.with_mutex<store.Store, str>(db_ref, { mut s =>
+            try {
+                s.delete_webhook(id)?
+                ""
+            } catch {
+                err => std.text.show(err)
+            }
+        })
+        OkReply { ok: err_msg.is_empty(), error: err_msg }
+    }
+
+    fn trigger_webhook(id: str, body: WebhookTriggerRequest) -> WebhookTriggerReply {
+        let wh_opt = std.sync.Shared.with_mutex<store.Store, Option<store.WebhookRow>>(db_ref, { mut s =>
+            (try s.get_webhook(id)).ok() ?? .None
+        })
+        let .Some(wh) = wh_opt else {
+            return WebhookTriggerReply { ok: false, error: "webhook '${id}' not found" }
+        }
+        if !wh.enabled {
+            return WebhookTriggerReply { ok: false, error: "webhook '${id}' is disabled" }
+        }
+        let payload_bytes = std.bytes.of_str(body.payload)
+        if !store.verify_webhook_hmac_sha256(wh.secret, payload_bytes.view_of(), body.signature) {
+            return WebhookTriggerReply { ok: false, error: "invalid webhook HMAC-SHA256 signature" }
+        }
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let prompt = if wh.prompt_template.contains("{{payload}}") {
+            wh.prompt_template.replace("{{payload}}", body.payload)
+        } else if wh.prompt_template.is_empty() {
+            body.payload.clone()
+        } else {
+            "${wh.prompt_template}\n\n[Webhook Payload]\n${body.payload}"
+        }
+        let op_id = if !body.event_id.is_empty() {
+            "wh:${wh.id}:${body.event_id}"
+        } else {
+            "wh:${wh.id}:${wall_ms()}:${std.sync.next_unique_id()}"
+        }
+        let thread_id = if wh.thread_id.is_empty() { "webhook:${wh.id}" } else { wh.thread_id.clone() }
+        let turn_id = "turn:${thread_id}:${op_id}"
+        let res = submit_turn(fx, agent.TurnJob {
+            turn_id: turn_id.clone(),
+            thread_id: thread_id.clone(),
+            op_id: op_id,
+            prompt: prompt,
+            options: agent.TurnOptions {
+                model: thread_model(fx, thread_id),
+                interaction_mode: thread_mode(fx, thread_id),
+            },
+        })
+        match res {
+            .Queued => WebhookTriggerReply { ok: true, turn_id: turn_id }
+            .Duplicate { row } => WebhookTriggerReply { ok: true, turn_id: row.id }
+            .Rejected { error } => WebhookTriggerReply { ok: false, error: error }
+        }
+    }
+
+    fn list_traces() -> TracesReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let spans = std.sync.Shared.with_mutex<TraceStore, Vec<TraceSpan>>(fx.traces, { mut ts =>
+            ts.recent(100u64)
+        })
+        TracesReply { spans: spans }
     }
 }

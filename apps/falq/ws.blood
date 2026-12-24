@@ -19,11 +19,13 @@ priv const RPC_BUSY: i32 = -32000i32
 priv const RPC_RATE_LIMITED: i32 = -32001i32
 /// RFC 6455 registry: try again later.
 priv const WS_CLOSE_TRY_AGAIN: u16 = 1013u16
+/// Application-specific close code when a JWT expires mid-session.
+priv const WS_CLOSE_TOKEN_EXPIRED: u16 = 4001u16
 
 priv const TOKEN_WAKER: u64 = 0u64
 
 priv linear enum WsCommand {
-    Accept { conn: http.DetachedConn }
+    Accept { conn: http.DetachedConn, jwt_exp_sec: i64 }
     Frame { frame: agent.LiveFrame }
     /// A finished `chat.send`, already encoded.
     Reply { conn: u64, message: std.bytes.Bytes }
@@ -44,6 +46,7 @@ pub struct WsPort {
     priv jobs: std.sync.Channel<WsJob>
     /// Set once `run_ws_loop` is polling.
     priv waker: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>
+    priv jwt_exps: std.sync.Shared<std.sync.Mutex<std.Map<str, i64>>>
 }
 
 pub fn WsPort.new() -> WsPort {
@@ -51,6 +54,7 @@ pub fn WsPort.new() -> WsPort {
         inbox: std.sync.Channel.unbounded<WsCommand>(),
         jobs: std.sync.Channel.new<WsJob>(WS_JOB_QUEUE),
         waker: std.sync.Shared.new_mutex<Option<std.sys.Waker>>(.None),
+        jwt_exps: std.sync.Shared.new_mutex<std.Map<str, i64>>(std.Map.new()),
     }
 }
 
@@ -62,9 +66,10 @@ pub fn WsPort.stop(p: WsPort) needs { std.sys.Net } {
 }
 
 pub fn WsPort.close(move p: WsPort) needs { std.sys.Net } {
-    let WsPort { inbox, jobs, waker } = move p
+    let WsPort { inbox, jobs, waker, jwt_exps } = move p
     std.sync.Channel.close_drain<WsCommand>(move inbox, |move c: WsCommand| { discard_command(move c) })
     std.sync.Channel.release<WsJob>(move jobs)
+    std.sync.Shared.release_mutex<std.Map<str, i64>>(move jwt_exps)
     std.sync.Shared.release_mutex_with<Option<std.sys.Waker>>(move waker, |move held: Option<std.sys.Waker>| {
         if move held is .Some(w) { w.release() }
     })
@@ -78,7 +83,7 @@ priv fn WsPort.wake(p: WsPort) {
 
 priv fn discard_command(move c: WsCommand) needs { std.sys.Net } {
     match move c {
-        .Accept { conn } => conn.close()
+        .Accept { conn, jwt_exp_sec: _ } => conn.close()
         .Frame { frame: _ } => ()
         .Reply { conn: _, message: _ } => ()
         .Stop => ()
@@ -97,8 +102,17 @@ priv fn WsPort.post(p: WsPort, move c: WsCommand) needs { std.sys.Net } {
 }
 
 pub layer WsAcceptor.Port(port: WsPort): WsAcceptor needs { std.sys.Net } {
-    fn accept(move conn: http.DetachedConn) -> Option<http.DetachedConn> {
-        port.post(.Accept { conn: move conn })
+    fn note_jwt_exp(conn_key: str, exp_sec: i64) {
+        std.sync.Shared.with_mutex<std.Map<str, i64>, ()>(port.jwt_exps, { mut m =>
+            m.insert(conn_key.clone(), exp_sec)
+        })
+    }
+
+    fn accept(conn_key: str, move conn: http.DetachedConn) -> Option<http.DetachedConn> {
+        let exp = std.sync.Shared.with_mutex<std.Map<str, i64>, i64>(port.jwt_exps, { mut m =>
+            m.remove(conn_key) ?? 0i64
+        })
+        port.post(.Accept { conn: move conn, jwt_exp_sec: exp })
         port.wake()
         .None
     }
@@ -130,6 +144,7 @@ priv struct WsPeer {
     pub waits_writable: bool
     pub last_heard_ns: u64
     pub last_ping_ns: u64
+    pub jwt_exp_sec: i64 = 0i64
     pub dead: bool
 }
 
@@ -166,6 +181,8 @@ priv struct ChatSendParams {
     pub model: str = ""
     pub harness: str = ""
     pub interaction_mode: str = "default"
+    pub attachment_ids: Vec<str> = []
+    pub response_schema_json: str = ""
 }
 
 @derive(std.Json)
@@ -174,8 +191,16 @@ priv struct ThreadParams {
 }
 
 @derive(std.Json)
+priv struct ChatSteerParams {
+    pub thread_id: str
+    pub prompt: str = ""
+    pub text: str = ""
+}
+
+@derive(std.Json)
 priv struct AskAnswerParams {
     pub thread_id: str
+    pub call_id: str = ""
     pub approved: bool
 }
 
@@ -232,7 +257,10 @@ pub fn event_message(f: agent.LiveFrame) -> std.bytes.Bytes {
 }
 
 priv fn is_live_channel(channel: str) -> bool {
-    channel == agent.APP_EVENTS_TOPIC || (channel.starts_with("thread:") && channel.len() > 7u64) || (channel.starts_with("routine:") && channel.len() > 8u64)
+    channel == agent.APP_EVENTS_TOPIC
+        || (channel.starts_with("thread:") && channel.len() > 7u64)
+        || (channel.starts_with("routine:") && channel.len() > 8u64)
+        || (channel.starts_with("workspace:") && channel.len() > 10u64)
 }
 
 /// Runs `chat.send` calls until the port stops. Turns take minutes, so they never run on the socket
@@ -293,7 +321,7 @@ pub fn run_ws_loop(
             match move port.inbox.try_recv() {
                 .Err(_) => break
                 .Ok(c) => match move c {
-                    .Accept { conn } => table.accept(move conn, mut poll, now)
+                    .Accept { conn, jwt_exp_sec } => table.accept(move conn, jwt_exp_sec, mut poll, now)
                     .Frame { frame } => table.deliver(frame)
                     .Reply { conn, message } => {
                         if table.index_of(conn) is .Some(i) {
@@ -321,7 +349,7 @@ pub fn run_ws_loop(
         }
         if now >= next_sweep {
             next_sweep = now + WS_SWEEP_NS
-            table.keep_alive(now)
+            table.keep_alive(now, std.sys.Clock.wall().ns / 1_000_000_000i64)
         }
         if !running {
             for p in mut table.peers {
@@ -345,7 +373,7 @@ priv fn close_socket(move s: WsSocket, mut poll: std.sys.Poller) needs { std.sys
     std.sys.Net.close_quiet(move fd)
 }
 
-priv fn WsTable.accept(mut t: WsTable, move conn: http.DetachedConn, mut poll: std.sys.Poller, now: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn WsTable.accept(mut t: WsTable, move conn: http.DetachedConn, jwt_exp_sec: i64, mut poll: std.sys.Poller, now: u64) needs { std.sys.Net, std.sys.Poll } {
     let (fd, early) = conn.into_fd()
     let id = t.next_id
     t.next_id += 1u64
@@ -370,6 +398,7 @@ priv fn WsTable.accept(mut t: WsTable, move conn: http.DetachedConn, mut poll: s
         waits_writable: false,
         last_heard_ns: now,
         last_ping_ns: now,
+        jwt_exp_sec: jwt_exp_sec,
         dead: false,
     })
     if full {
@@ -420,9 +449,11 @@ priv fn is_retryable(e: std.sys.IoError) -> bool {
     code == std.os.EAGAIN || code == std.os.EINTR
 }
 
-priv fn WsTable.keep_alive(mut t: WsTable, now: u64) {
+priv fn WsTable.keep_alive(mut t: WsTable, now: u64, wall_sec: i64) {
     for i in 0u64..t.peers.len() {
-        if now - t.peers[i].last_heard_ns > WS_SILENCE_LIMIT_NS {
+        if t.peers[i].jwt_exp_sec > 0i64 && wall_sec >= t.peers[i].jwt_exp_sec && !t.peers[i].session.is_closing() {
+            t.peers[i].session.close(WS_CLOSE_TOKEN_EXPIRED, "token expired", mut t.peers[i].tx)
+        } else if now - t.peers[i].last_heard_ns > WS_SILENCE_LIMIT_NS {
             t.peers[i].dead = true
         } else if now - t.peers[i].last_ping_ns >= WS_PING_EVERY_NS && !t.peers[i].session.is_closing() {
             t.peers[i].last_ping_ns = now
@@ -578,7 +609,15 @@ priv fn rpc_call(
             conn: conn,
             id: id.clone(),
             thread_id: p.thread_id,
-            request: SendRequest { prompt: p.prompt, op_id: p.op_id, model: p.model, harness: p.harness, interaction_mode: p.interaction_mode },
+            request: SendRequest {
+                prompt: p.prompt,
+                op_id: p.op_id,
+                model: p.model,
+                harness: p.harness,
+                interaction_mode: p.interaction_mode,
+                attachment_ids: p.attachment_ids,
+                response_schema_json: p.response_schema_json,
+            },
         }
         if port.jobs.try_send(job) is .Err(_) {
             fail jsonrpc.RpcError.new(RPC_BUSY, "too many turns are waiting")
@@ -589,9 +628,14 @@ priv fn rpc_call(
         let p = req.decode_params<ThreadParams>()?
         return RpcAnswer { reply: .Some(result_message<OkReply>(reply_to, FalqApi.abort_turn(p.thread_id))) }
     }
+    if req.method_eq("chat.steer") {
+        let p = req.decode_params<ChatSteerParams>()?
+        let msg = if !p.prompt.is_empty() { p.prompt } else { p.text }
+        return RpcAnswer { reply: .Some(result_message<SteerReply>(reply_to, FalqApi.steer_turn(p.thread_id, SteerRequest { prompt: msg }))) }
+    }
     if req.method_eq("ask.answer") {
         let p = req.decode_params<AskAnswerParams>()?
-        return RpcAnswer { reply: .Some(result_message<OkReply>(reply_to, FalqApi.confirm_turn(p.thread_id, ConfirmRequest { approved: p.approved }))) }
+        return RpcAnswer { reply: .Some(result_message<OkReply>(reply_to, FalqApi.confirm_turn(p.thread_id, ConfirmRequest { call_id: p.call_id, approved: p.approved }))) }
     }
     fail jsonrpc.RpcError.method_not_found()
 }

@@ -46,12 +46,22 @@ priv const GEMINI_SKIP_SIGNATURE: str = "skip_thought_signature_validator"
 
 // ---- request encoding ----
 
+priv fn combined_tool_specs(extra: [ToolSpec]) -> Vec<ToolSpec> {
+    let base = builtin_tool_specs()
+    for t in extra {
+        base.push(t.clone())
+    }
+    base
+}
+
 pub fn encode_chat_request_json(
     model: str,
     system_prompt: str,
     messages: [Message],
     enable_tools: bool,
     origin: str = "",
+    extra_tools: Vec<ToolSpec> = [],
+    response_schema_json: str = "",
 ) -> str fails { std.json.Bad } {
     let w = std.json.Writer.new()
     w.begin_object()
@@ -72,7 +82,35 @@ pub fn encode_chat_request_json(
     for m in messages {
         w.begin_object()
         w.field_str("role", m.role)
-        w.field_str("content", m.content)
+        if m.role == "user" && !m.attachments.is_empty() {
+            w.key("content")
+            w.begin_array()
+            if !m.content.is_empty() {
+                w.begin_object()
+                w.field_str("type", "text")
+                w.field_str("text", m.content)
+                w.end_object()
+            }
+            for att in m.attachments {
+                if att.mime_type.starts_with("image/") && !att.base64_data.is_empty() {
+                    w.begin_object()
+                    w.field_str("type", "image_url")
+                    w.key("image_url")
+                    w.begin_object()
+                    w.field_str("url", "data:${att.mime_type};base64,${att.base64_data}")
+                    w.end_object()
+                    w.end_object()
+                } else {
+                    w.begin_object()
+                    w.field_str("type", "text")
+                    w.field_str("text", "[Attachment: ${att.filename} (${att.mime_type})]")
+                    w.end_object()
+                }
+            }
+            w.end_array()
+        } else {
+            w.field_str("content", m.content)
+        }
         if m.role == "tool" && !m.tool_call_id.is_empty() {
             w.field_str("tool_call_id", m.tool_call_id)
         }
@@ -104,7 +142,7 @@ pub fn encode_chat_request_json(
     if enable_tools {
         w.key("tools")
         w.begin_array()
-        for t in builtin_tool_specs() {
+        for t in combined_tool_specs(extra_tools.view_of()) {
             w.begin_object()
             w.field_str("type", "function")
             w.key("function")
@@ -116,6 +154,18 @@ pub fn encode_chat_request_json(
             w.end_object()
         }
         w.end_array()
+    }
+    if !response_schema_json.trim().is_empty() {
+        w.key("response_format")
+        w.begin_object()
+        w.field_str("type", "json_schema")
+        w.key("json_schema")
+        w.begin_object()
+        w.field_str("name", "falq_structured_output")
+        w.field_bool("strict", true)
+        w.field_raw("schema", response_schema_json)?
+        w.end_object()
+        w.end_object()
     }
     w.end_object()
     w.finish()
@@ -167,7 +217,7 @@ priv fn write_ephemeral(mut w: std.json.Writer) {
 }
 
 priv fn anthropic_has_content(m: Message) -> bool {
-    m.role == "tool" || !m.content.is_empty() || !m.tool_calls.is_empty()
+    m.role == "tool" || !m.content.is_empty() || !m.tool_calls.is_empty() || !m.attachments.is_empty()
 }
 
 pub fn encode_anthropic_request_json(
@@ -176,6 +226,8 @@ pub fn encode_anthropic_request_json(
     messages: [Message],
     enable_tools: bool,
     origin: str,
+    extra_tools: Vec<ToolSpec> = [],
+    response_schema_json: str = "",
 ) -> str fails { std.json.Bad } {
     let adaptive = takes_adaptive_thinking(model)
     let w = std.json.Writer.new()
@@ -193,7 +245,7 @@ pub fn encode_anthropic_request_json(
     if enable_tools {
         w.key("tools")
         w.begin_array()
-        for t in builtin_tool_specs() {
+        for t in combined_tool_specs(extra_tools.view_of()) {
             w.begin_object()
             w.field_str("name", t.name)
             w.field_str("description", t.description)
@@ -201,6 +253,16 @@ pub fn encode_anthropic_request_json(
             w.end_object()
         }
         w.end_array()
+    }
+    if !response_schema_json.trim().is_empty() {
+        w.key("output_config")
+        w.begin_object()
+        w.key("format")
+        w.begin_object()
+        w.field_str("type", "json_schema")
+        w.field_raw("schema", response_schema_json)?
+        w.end_object()
+        w.end_object()
     }
     let system = joined_system(system_prompt, messages)
     if !system.is_empty() {
@@ -265,6 +327,19 @@ pub fn encode_anthropic_request_json(
                     w.end_object()
                 }
             }
+            for att in m.attachments {
+                if !att.base64_data.is_empty() && (att.mime_type.starts_with("image/") || att.mime_type == "application/pdf") {
+                    w.begin_object()
+                    w.field_str("type", if att.mime_type == "application/pdf" { "document" } else { "image" })
+                    w.key("source")
+                    w.begin_object()
+                    w.field_str("type", "base64")
+                    w.field_str("media_type", att.mime_type)
+                    w.field_str("data", att.base64_data)
+                    w.end_object()
+                    w.end_object()
+                }
+            }
             if !m.content.is_empty() {
                 w.begin_object()
                 w.field_str("type", "text")
@@ -303,6 +378,8 @@ pub fn encode_gemini_request_json(
     system_prompt: str,
     messages: [Message],
     enable_tools: bool,
+    extra_tools: Vec<ToolSpec> = [],
+    response_schema_json: str = "",
 ) -> str fails { std.json.Bad } {
     let w = std.json.Writer.new()
     w.begin_object()
@@ -353,6 +430,17 @@ pub fn encode_gemini_request_json(
                 at += 1u64
             }
         } else {
+            for att in m.attachments {
+                if !att.base64_data.is_empty() {
+                    w.begin_object()
+                    w.key("inlineData")
+                    w.begin_object()
+                    w.field_str("mimeType", att.mime_type)
+                    w.field_str("data", att.base64_data)
+                    w.end_object()
+                    w.end_object()
+                }
+            }
             if !m.content.is_empty() {
                 write_gemini_text(mut w, m.content)
             }
@@ -386,7 +474,7 @@ pub fn encode_gemini_request_json(
         w.begin_object()
         w.key("functionDeclarations")
         w.begin_array()
-        for t in builtin_tool_specs() {
+        for t in combined_tool_specs(extra_tools.view_of()) {
             w.begin_object()
             w.field_str("name", t.name)
             w.field_str("description", t.description)
@@ -396,6 +484,13 @@ pub fn encode_gemini_request_json(
         w.end_array()
         w.end_object()
         w.end_array()
+    }
+    if !response_schema_json.trim().is_empty() {
+        w.key("generationConfig")
+        w.begin_object()
+        w.field_str("responseMimeType", "application/json")
+        w.field_raw("responseSchema", response_schema_json)?
+        w.end_object()
     }
     if !model.starts_with("gemini-1") && !model.starts_with("gemini-2.0") {
         w.key("generationConfig")
@@ -857,31 +952,52 @@ priv fn should_fail_over(err: LlmError) -> bool {
 
 /// Tries `endpoints` in order. A model chosen by the caller replaces only the first endpoint's;
 /// fallbacks always run the model they were configured with.
-pub layer FallbackLlm(endpoints: Vec<LlmEndpoint>): Llm needs { http.Client, std.sys.Clock } {
+pub layer FallbackLlm(endpoints: Vec<LlmEndpoint>): Llm needs { http.Client, std.sys.Clock, McpTools } {
     fn complete(model: str, system_prompt: str, messages: [Message], on_delta: LlmDelta -> bool) -> LlmReply fails { LlmError } {
-        let last = LlmError { status: 0u64, message: "no llm endpoint is configured" }
-        for i in 0u64..endpoints.len() {
-            let ep = if i == 0u64 { endpoints[i].with_model(model) } else { endpoints[i].clone() }
-            let emitted = false
-            let res: Result<LlmReply, LlmError> = try stream_completion(ep, system_prompt, messages, { d =>
-                if d is .Text { .. } || d is .Thinking { .. } {
-                    emitted = true
+        fallback_complete(endpoints.view_of(), model, system_prompt, messages, "", on_delta)?
+    }
+
+    fn complete_structured(
+        model: str,
+        system_prompt: str,
+        messages: [Message],
+        response_schema_json: str,
+        on_delta: LlmDelta -> bool,
+    ) -> LlmReply fails { LlmError } {
+        fallback_complete(endpoints.view_of(), model, system_prompt, messages, response_schema_json, on_delta)?
+    }
+}
+
+priv fn fallback_complete(
+    endpoints: [LlmEndpoint],
+    model: str,
+    system_prompt: str,
+    messages: [Message],
+    response_schema_json: str,
+    on_delta: LlmDelta -> bool,
+) -> LlmReply needs { http.Client, std.sys.Clock, McpTools } fails { LlmError } {
+    let last = LlmError { status: 0u64, message: "no llm endpoint is configured" }
+    for i in 0u64..endpoints.len() {
+        let ep = if i == 0u64 { endpoints[i].with_model(model) } else { endpoints[i].clone() }
+        let emitted = false
+        let res: Result<LlmReply, LlmError> = try stream_completion(ep, system_prompt, messages, { d =>
+            if d is .Text { .. } || d is .Thinking { .. } {
+                emitted = true
+            }
+            on_delta(d)
+        }, response_schema_json)
+        match res {
+            .Ok(reply) => return reply
+            .Err(err) => {
+                if !should_fail_over(err) || i + 1u64 == endpoints.len() {
+                    fail err
                 }
-                on_delta(d)
-            })
-            match res {
-                .Ok(reply) => return reply
-                .Err(err) => {
-                    if !should_fail_over(err) || i + 1u64 == endpoints.len() {
-                        fail err
-                    }
-                    if emitted {
-                        let _ = on_delta(.Reset)
-                    }
-                    last = err
+                if emitted {
+                    let _ = on_delta(.Reset)
                 }
+                last = err
             }
         }
-        fail last
     }
+    fail last
 }

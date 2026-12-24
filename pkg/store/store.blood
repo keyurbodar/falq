@@ -108,6 +108,35 @@ pub struct RoutineRow {
     pub updated_at: i64 = 0i64
     pub watch_cmd: str = ""
     pub thread_id: str = ""
+    /// Minutes east of UTC (e.g., `-480` for PST, `330` for IST, `0` for UTC).
+    pub timezone_offset_min: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BlobMeta {
+    pub id: str
+    pub mime_type: str
+    pub filename: str = ""
+    pub size_bytes: i64 = 0i64
+    pub created_at: i64 = 0i64
+}
+
+@derive(Eq, Show)
+pub struct BlobRow {
+    pub meta: BlobMeta
+    pub data: Vec<u8>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WebhookRow {
+    pub id: str
+    pub name: str
+    pub thread_id: str
+    pub secret: str
+    pub prompt_template: str
+    pub enabled: bool = true
+    pub created_at: i64 = 0i64
+    pub updated_at: i64 = 0i64
 }
 
 @derive(std.Json, Eq, Show)
@@ -187,8 +216,11 @@ priv fn apply_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsql
     let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_compactions_thread ON thread_compactions(thread_id, through_seq DESC)")?
     let _ = db.exec("CREATE TABLE IF NOT EXISTS memory_revisions (id INTEGER PRIMARY KEY AUTOINCREMENT, doc_kind TEXT NOT NULL, doc_key TEXT NOT NULL, content TEXT NOT NULL, created_at INTEGER NOT NULL)")?
     let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_revisions_doc ON memory_revisions(doc_kind, doc_key, id DESC)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS blobs (id TEXT PRIMARY KEY, mime_type TEXT NOT NULL, filename TEXT NOT NULL DEFAULT '', size_bytes INTEGER NOT NULL, data BLOB NOT NULL, created_at INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS webhooks (id TEXT PRIMARY KEY, name TEXT NOT NULL, thread_id TEXT NOT NULL, secret TEXT NOT NULL, prompt_template TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)")?
     ensure_text_column(mut db, "routines", "watch_cmd", "")?
     ensure_text_column(mut db, "routines", "thread_id", "")?
+    ensure_int_column(mut db, "routines", "timezone_offset_min", 0i64)?
     ensure_text_column(mut db, "durable_turns", "options_json", "{}")?
     ensure_text_column(mut db, "archival_memory", "embedding_json", "")?
 }
@@ -200,6 +232,13 @@ priv fn ensure_text_column(mut db: bsqlite.Database, table: str, column: str, de
         return
     }
     let _ = db.exec("ALTER TABLE ${table} ADD COLUMN ${column} TEXT NOT NULL DEFAULT '${default_text}'")?
+}
+
+priv fn ensure_int_column(mut db: bsqlite.Database, table: str, column: str, default_int: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if (try db.query("SELECT ${column} FROM ${table} LIMIT 0")).is_ok() {
+        return
+    }
+    let _ = db.exec("ALTER TABLE ${table} ADD COLUMN ${column} INTEGER NOT NULL DEFAULT ${default_int}")?
 }
 
 priv fn new_thread_cache() -> cache.Cache<str, ThreadRow> fails { cache.Error } {
@@ -975,16 +1014,17 @@ pub fn Store.upsert_routine(mut s: Store, r: RoutineRow) needs { std.sys.Fs } fa
         .Int(r.updated_at),
         sql_text(r.watch_cmd),
         sql_text(r.thread_id),
+        .Int(r.timezone_offset_min),
     ]
     let _ = s.db.exec_params(
-        "INSERT OR REPLACE INTO routines (id, name, schedule, machine_id, prompt, last_hash, enabled, consecutive_failures, updated_at, watch_cmd, thread_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT OR REPLACE INTO routines (id, name, schedule, machine_id, prompt, last_hash, enabled, consecutive_failures, updated_at, watch_cmd, thread_id, timezone_offset_min) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         params.view_of(),
     )?
 }
 
 pub fn Store.list_routines(mut s: Store) -> Vec<RoutineRow> needs { std.sys.Fs } fails { bsqlite.Error } {
     let rs = s.db.query_params(
-        "SELECT id, name, schedule, machine_id, prompt, last_hash, enabled, consecutive_failures, updated_at, watch_cmd, thread_id FROM routines ORDER BY updated_at DESC",
+        "SELECT id, name, schedule, machine_id, prompt, last_hash, enabled, consecutive_failures, updated_at, watch_cmd, thread_id, timezone_offset_min FROM routines ORDER BY updated_at DESC",
         [],
     )?
     let out: Vec<RoutineRow> = Vec.with_capacity(rs.rows.len())
@@ -1002,6 +1042,7 @@ pub fn Store.list_routines(mut s: Store) -> Vec<RoutineRow> needs { std.sys.Fs }
             updated_at: val_int(vals[8]),
             watch_cmd: val_text(vals[9]),
             thread_id: val_text(vals[10]),
+            timezone_offset_min: val_int(vals[11]),
         })
     }
     out
@@ -1227,4 +1268,119 @@ priv fn val_int(v: bsqlite.OwnedVal) -> i64 {
         .Int(n) => n
         _ => 0i64
     }
+}
+
+// ---- content-addressed blobs ----
+
+pub fn Store.put_blob(mut s: Store, mime_type: str, filename: str, data: [u8], now_ms: i64) -> BlobMeta needs { std.sys.Fs } fails { bsqlite.Error } {
+    let id = sha256_hex(data)
+    let size = data.len().to_i64()
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(id),
+        sql_text(mime_type),
+        sql_text(filename),
+        .Int(size),
+        .Blob(data.to_vec()),
+        .Int(now_ms),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT OR IGNORE INTO blobs (id, mime_type, filename, size_bytes, data, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+    )?
+    BlobMeta { id: id, mime_type: mime_type.clone(), filename: filename.clone(), size_bytes: size, created_at: now_ms }
+}
+
+pub fn Store.get_blob(mut s: Store, id: str) -> Option<BlobRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
+    let rs = s.db.query_params(
+        "SELECT id, mime_type, filename, size_bytes, data, created_at FROM blobs WHERE id = ? LIMIT 1",
+        params.view_of(),
+    )?
+    if rs.rows.is_empty() {
+        return .None
+    }
+    let vals = rs.rows[0].vals.view_of()
+    .Some(BlobRow {
+        meta: BlobMeta {
+            id: val_text(vals[0]),
+            mime_type: val_text(vals[1]),
+            filename: val_text(vals[2]),
+            size_bytes: val_int(vals[3]),
+            created_at: val_int(vals[5]),
+        },
+        data: val_blob(vals[4]),
+    })
+}
+
+pub fn Store.delete_blob(mut s: Store, id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
+    let _ = s.db.exec_params("DELETE FROM blobs WHERE id = ?", params.view_of())?
+}
+
+// ---- inbound HMAC webhooks ----
+
+pub fn Store.upsert_webhook(mut s: Store, w: WebhookRow) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(w.id),
+        sql_text(w.name),
+        sql_text(w.thread_id),
+        sql_text(w.secret),
+        sql_text(w.prompt_template),
+        .Int(if w.enabled { 1i64 } else { 0i64 }),
+        .Int(w.created_at),
+        .Int(w.updated_at),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT OR REPLACE INTO webhooks (id, name, thread_id, secret, prompt_template, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+    )?
+}
+
+pub fn Store.get_webhook(mut s: Store, id: str) -> Option<WebhookRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
+    let rs = s.db.query_params(
+        "SELECT id, name, thread_id, secret, prompt_template, enabled, created_at, updated_at FROM webhooks WHERE id = ? LIMIT 1",
+        params.view_of(),
+    )?
+    if rs.rows.is_empty() {
+        return .None
+    }
+    let vals = rs.rows[0].vals.view_of()
+    .Some(WebhookRow {
+        id: val_text(vals[0]),
+        name: val_text(vals[1]),
+        thread_id: val_text(vals[2]),
+        secret: val_text(vals[3]),
+        prompt_template: val_text(vals[4]),
+        enabled: val_int(vals[5]) != 0i64,
+        created_at: val_int(vals[6]),
+        updated_at: val_int(vals[7]),
+    })
+}
+
+pub fn Store.list_webhooks(mut s: Store) -> Vec<WebhookRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = s.db.query_params(
+        "SELECT id, name, thread_id, secret, prompt_template, enabled, created_at, updated_at FROM webhooks ORDER BY updated_at DESC",
+        [],
+    )?
+    let out: Vec<WebhookRow> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows {
+        let vals = r.vals.view_of()
+        out.push(WebhookRow {
+            id: val_text(vals[0]),
+            name: val_text(vals[1]),
+            thread_id: val_text(vals[2]),
+            secret: val_text(vals[3]),
+            prompt_template: val_text(vals[4]),
+            enabled: val_int(vals[5]) != 0i64,
+            created_at: val_int(vals[6]),
+            updated_at: val_int(vals[7]),
+        })
+    }
+    out
+}
+
+pub fn Store.delete_webhook(mut s: Store, id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
+    let _ = s.db.exec_params("DELETE FROM webhooks WHERE id = ?", params.view_of())?
 }

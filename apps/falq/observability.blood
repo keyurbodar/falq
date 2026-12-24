@@ -65,3 +65,47 @@ pub fn check_linux_inotify_ready() -> bool needs { std.sys.Fs } {
         std.sys.IoError { .. } => false
     }
 }
+
+priv const TRACE_STORE_CAP: u64 = 512u64
+
+@derive(std.Json, Eq, Show)
+pub struct TraceSpan {
+    pub trace_id: str
+    pub span_id: str
+    pub name: str
+    pub thread_id: str
+    pub status: str
+    pub start_ns: i64
+    pub duration_ns: u64
+    pub error: str = ""
+}
+
+pub struct TraceStore {
+    priv spans: Vec<TraceSpan> = []
+}
+
+pub fn TraceStore.new() -> TraceStore {
+    TraceStore { spans: [] }
+}
+
+pub fn TraceStore.record(mut ts: TraceStore, span: TraceSpan) {
+    if ts.spans.len() >= TRACE_STORE_CAP {
+        let trimmed: Vec<TraceSpan> = Vec.with_capacity(TRACE_STORE_CAP)
+        for i in 1u64..ts.spans.len() {
+            trimmed.push(ts.spans[i].clone())
+        }
+        ts.spans = trimmed
+    }
+    ts.spans.push(span.clone())
+}
+
+pub fn TraceStore.recent(ts: TraceStore, limit: u64 = 100u64) -> Vec<TraceSpan> {
+    let lim = if limit == 0u64 || limit > TRACE_STORE_CAP { 100u64 } else { limit }
+    let n = ts.spans.len()
+    let start = if n > lim { n - lim } else { 0u64 }
+    let out: Vec<TraceSpan> = Vec.with_capacity(n - start)
+    for i in start..n {
+        out.push(ts.spans[i].clone())
+    }
+    out
+}

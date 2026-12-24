@@ -19,6 +19,14 @@ pub struct ToolCall {
 }
 
 @derive(std.Json, Eq, Show)
+pub struct Attachment {
+    pub blob_id: str = ""
+    pub mime_type: str
+    pub filename: str = ""
+    pub base64_data: str = ""
+}
+
+@derive(std.Json, Eq, Show)
 pub struct Message {
     pub role: str
     pub content: str
@@ -26,6 +34,7 @@ pub struct Message {
     pub tool_name: str = ""
     pub tool_calls: Vec<ToolCall> = []
     pub reasoning: Vec<ReasoningBlock> = []
+    pub attachments: Vec<Attachment> = []
 }
 
 /// `input_tokens` counts the whole prompt; `cache_read_tokens` is the part of it served from cache.
@@ -94,6 +103,17 @@ pub shareable service Llm {
     /// Calls `on_delta` as fragments arrive and returns the assembled reply. `on_delta` answers
     /// `false` to cancel. An implementation that cannot stream may skip `on_delta` entirely.
     fn complete(model: str, system_prompt: str, messages: [Message], on_delta: LlmDelta -> bool) -> LlmReply fails { LlmError }
+    /// Structured-output variant with a JSON Schema constraint (`response_format` / `responseSchema`).
+    fn complete_structured(
+        model: str,
+        system_prompt: str,
+        messages: [Message],
+        response_schema_json: str,
+        on_delta: LlmDelta -> bool,
+    ) -> LlmReply fails { LlmError } {
+        let _ = response_schema_json
+        Llm.complete(model, system_prompt, messages, on_delta)?
+    }
 }
 
 pub shareable service ToolRunner {
@@ -134,6 +154,8 @@ pub struct TurnRequest {
     pub interaction_mode: str = "default"
     pub max_steps: u64 = 16u64
     pub max_retries: u64 = 2u64
+    pub attachments: Vec<Attachment> = []
+    pub response_schema_json: str = ""
 }
 
 @derive(Eq, Show)
@@ -153,7 +175,7 @@ priv struct BashPlanCheckArgs {
 
 priv fn is_blocked_in_plan_mode(tc: ToolCall) -> bool {
     // An MCP tool can do anything on the far side, so plan mode cannot allow it.
-    if tc.name == "write_file" || tc.name == "edit_file" || tc.name == "bash_write" || tc.name == "mcp_tool_call" {
+    if tc.name == "write_file" || tc.name == "edit_file" || tc.name == "bash_write" || tc.name == "mcp_tool_call" || tc.name.starts_with("mcp__") || tc.name.starts_with("plugin__") {
         return true
     }
     if tc.name == "bash" {
@@ -174,30 +196,55 @@ priv fn complete_live(
     system_prompt: str,
     messages: [Message],
     max_retries: u64,
+    response_schema_json: str = "",
 ) -> LlmReply needs { Llm, EventSink, TurnControl } fails { LlmError } {
     let attempt: u64 = 0u64
     while true {
         let texted = false
         let thought = false
-        let res: Result<LlmReply, LlmError> = try Llm.complete(model, system_prompt, messages, { d =>
-            match d {
-                .Text { text } => {
-                    texted = true
-                    EventSink.emit(.TextDelta { text: text.clone() })
-                }
-                .Thinking { text } => {
-                    thought = true
-                    EventSink.emit(.ThinkingDelta { text: text.clone() })
-                }
-                .Reset => {
-                    texted = false
-                    thought = false
-                    EventSink.emit(.StreamReset)
-                }
-                .Alive => {}
+        let res: Result<LlmReply, LlmError> = try {
+            if response_schema_json.trim().is_empty() {
+                Llm.complete(model, system_prompt, messages, { d =>
+                    match d {
+                        .Text { text } => {
+                            texted = true
+                            EventSink.emit(.TextDelta { text: text.clone() })
+                        }
+                        .Thinking { text } => {
+                            thought = true
+                            EventSink.emit(.ThinkingDelta { text: text.clone() })
+                        }
+                        .Reset => {
+                            texted = false
+                            thought = false
+                            EventSink.emit(.StreamReset)
+                        }
+                        .Alive => {}
+                    }
+                    !EventSink.cancelled() && !TurnControl.is_cancelled()
+                })?
+            } else {
+                Llm.complete_structured(model, system_prompt, messages, response_schema_json, { d =>
+                    match d {
+                        .Text { text } => {
+                            texted = true
+                            EventSink.emit(.TextDelta { text: text.clone() })
+                        }
+                        .Thinking { text } => {
+                            thought = true
+                            EventSink.emit(.ThinkingDelta { text: text.clone() })
+                        }
+                        .Reset => {
+                            texted = false
+                            thought = false
+                            EventSink.emit(.StreamReset)
+                        }
+                        .Alive => {}
+                    }
+                    !EventSink.cancelled() && !TurnControl.is_cancelled()
+                })?
             }
-            !EventSink.cancelled() && !TurnControl.is_cancelled()
-        })
+        }
         match res {
             .Ok(reply) => {
                 emit_unstreamed(reply, !thought, !texted)
@@ -264,7 +311,7 @@ pub fn run_turn_durable(
     for m in transformed.messages {
         msgs.push(m.clone())
     }
-    msgs.push(Message { role: "user", content: req.prompt.clone() })
+    msgs.push(Message { role: "user", content: req.prompt.clone(), attachments: req.attachments.clone() })
 
     let max_steps: u64 = if req.max_steps == 0u64 { 16u64 } else { req.max_steps }
     let plan_mode: bool = req.interaction_mode == "plan"
@@ -306,7 +353,7 @@ pub fn run_turn_durable(
                 emit_unstreamed(memo, true, true)
                 memo
             } else {
-                let fresh = complete_live(req.model, req.system_prompt, msgs.view_of(), req.max_retries)?
+                let fresh = complete_live(req.model, req.system_prompt, msgs.view_of(), req.max_retries, req.response_schema_json)?
                 if !workflow_id.is_empty() {
                     StepStore.save_step(workflow_id, llm_seq, "llm.complete", std.json.encode(fresh))
                 }

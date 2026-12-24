@@ -69,3 +69,36 @@ pub fn search_mcp_tools(all_tools: [McpToolSpec], query: str, limit: u64) -> Vec
     }
     out
 }
+
+/// Canonical direct tool name when `<= threshold` MCP tools are injected directly into the LLM tool list.
+pub fn direct_mcp_tool_name(server: str, name: str) -> str {
+    "mcp__${server}__${name}"
+}
+
+/// Parses `mcp__<server>__<name>` back into `(server, name)`, or `.None` for non-MCP tools.
+pub fn parse_direct_mcp_tool_name(full: str) -> Option<(str, str)> {
+    let .Ok(rest) = (try full.strip_prefix("mcp__")) else { return .None }
+    let .Ok(parts) = (try rest.split_once("__")) else { return .None }
+    if parts.before.is_empty() || parts.after.is_empty() {
+        return .None
+    }
+    .Some((parts.before.clone(), parts.after.clone()))
+}
+
+/// When `all_tools` fits within `threshold` (default 10), returns them as first-class `ToolSpec`s
+/// for direct 1-step invocation; above `threshold` returns `[]` so `mcp_tool_search` stays lazy.
+pub fn direct_mcp_tool_specs(all_tools: [McpToolSpec], threshold: u64 = 10u64) -> Vec<ToolSpec> {
+    let cap = if threshold == 0u64 { 10u64 } else { threshold }
+    if all_tools.is_empty() || all_tools.len() > cap {
+        return []
+    }
+    let out: Vec<ToolSpec> = Vec.with_capacity(all_tools.len())
+    for t in all_tools {
+        out.push(ToolSpec {
+            name: direct_mcp_tool_name(t.server, t.name),
+            description: if t.description.is_empty() { "MCP tool ${t.server}/${t.name}" } else { t.description.clone() },
+            params_json: if t.input_schema_json.is_empty() { "{\"type\":\"object\"}" } else { t.input_schema_json.clone() },
+        })
+    }
+    out
+}

@@ -55,6 +55,30 @@ priv fn decode_remote_tool_resp(tool: str, raw: str) -> str fails { ToolError } 
     parsed.output
 }
 
+/// Runs a routine `watch_cmd` on a connected remote `falq-node` over its reverse tunnel.
+pub fn run_remote_watch_probe(machine_id: str, command: str, timeout_ms: u64) -> str needs { NodeTunnel } fails { ToolError } {
+    if !NodeTunnel.is_attached(machine_id) {
+        fail ToolError { tool: "watch_cmd", message: "remote machine '${machine_id}' is not connected over tunnel" }
+    }
+    let budget_ms = if timeout_ms == 0u64 { WATCH_TIMEOUT_MS } else { timeout_ms }
+    let aw = std.json.Writer.new()
+    aw.begin_object()
+    aw.field_str("command", command)
+    aw.field_i64("timeout_ms", budget_ms.to_i64())
+    aw.end_object()
+    let req_json = std.json.encode(RemoteToolReq {
+        id: "watch:${machine_id}",
+        name: "bash",
+        args_json: aw.finish(),
+    })
+    let raw = try {
+        NodeTunnel.call(machine_id, "tool.exec", req_json, budget_ms)?
+    } catch {
+        NodeTunnelError { message } => fail ToolError { tool: "watch_cmd", message: message }
+    }
+    decode_remote_tool_resp("watch_cmd", raw)?
+}
+
 priv fn exec_over_http(endpoint: str, jwt_token: str, call: ToolCall) -> str needs { http.Client } fails { ToolError } {
     let url = if endpoint.ends_with("/") {
         "${endpoint}node/v1/tool/exec"

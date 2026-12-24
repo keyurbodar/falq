@@ -359,22 +359,24 @@ test "a routine fires only when its watch output changes, and failing probes tri
             let _ = (try s.upsert_routine(store.RoutineRow { id: "bad", name: "bad", schedule: "* * * * *", watch_cmd: "true", machine_id: "elsewhere" })).is_ok()
         }
         let minute = std.sync.Atomic.new<u64>(0u64)
-        run_routine_tick(fx, minute, 60_000u64)
-        assert drain(fx) == 1u64
-        assert texts(fx, "routine:r").contains("Summarize") && texts(fx, "routine:r").contains("one")
-        // Same minute, then the next minute with unchanged output.
-        run_routine_tick(fx, minute, 61_000u64)
-        run_routine_tick(fx, minute, 120_000u64)
-        assert drain(fx) == 0u64
-        assert frames(fx, "routine:r").contains("routine_quiet")
-        std.sys.Fs.write("${dir}/state", std.bytes.of_str("two"))?
-        run_routine_tick(fx, minute, 180_000u64)
-        assert drain(fx) == 1u64
-        assert texts(fx, "routine:r").contains("two")
-        assert routine_row(fx, "r").consecutive_failures == 0i64
-        assert routine_row(fx, "bad").consecutive_failures == agent.ROUTINE_MAX_FAILURES.to_i64()
-        run_routine_tick(fx, minute, 240_000u64)
-        assert routine_row(fx, "bad").consecutive_failures == agent.ROUTINE_MAX_FAILURES.to_i64()
-        assert frames(fx, "routine:bad").contains("routine_failed")
+        provide { agent.NodeTunnel.None } {
+            run_routine_tick(fx, minute, 60_000u64)
+            assert drain(fx) == 1u64
+            assert texts(fx, "routine:r").contains("Summarize") && texts(fx, "routine:r").contains("one")
+            // Same minute, then the next minute with unchanged output.
+            run_routine_tick(fx, minute, 61_000u64)
+            run_routine_tick(fx, minute, 120_000u64)
+            assert drain(fx) == 0u64
+            assert frames(fx, "routine:r").contains("routine_quiet")
+            std.sys.Fs.write("${dir}/state", std.bytes.of_str("two"))?
+            run_routine_tick(fx, minute, 180_000u64)
+            assert drain(fx) == 1u64
+            assert texts(fx, "routine:r").contains("two")
+            assert routine_row(fx, "r").consecutive_failures == 0i64
+            assert routine_row(fx, "bad").consecutive_failures == agent.ROUTINE_MAX_FAILURES.to_i64()
+            run_routine_tick(fx, minute, 240_000u64)
+            assert routine_row(fx, "bad").consecutive_failures == agent.ROUTINE_MAX_FAILURES.to_i64()
+            assert frames(fx, "routine:bad").contains("routine_failed")
+        }
     }
 }

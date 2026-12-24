@@ -2,6 +2,14 @@
 namespace agent
 
 @derive(std.Json, Eq, Show)
+pub struct PluginToolDef {
+    pub name: str
+    pub description: str = ""
+    pub params_json: str = "{\"type\":\"object\"}"
+    pub command: str
+}
+
+@derive(std.Json, Eq, Show)
 pub struct PluginManifest {
     pub id: str
     pub name: str
@@ -10,6 +18,7 @@ pub struct PluginManifest {
     pub entrypoint: str = ""
     pub hooks: Vec<str> = []
     pub commands: Vec<CommandInfo> = []
+    pub tools: Vec<PluginToolDef> = []
     pub enabled: bool = true
 }
 
@@ -100,4 +109,51 @@ pub fn dispatch_hook_event(plugins: [PluginManifest], event_name: str, payload_j
         matched: deliveries.len(),
         deliveries: deliveries,
     }
+}
+
+pub fn plugin_tool_name(plugin_id: str, tool_name: str) -> str {
+    "plugin__${plugin_id}__${tool_name}"
+}
+
+pub fn parse_plugin_tool_name(full: str) -> Option<(str, str)> {
+    let .Ok(rest) = (try full.strip_prefix("plugin__")) else { return .None }
+    let .Ok(parts) = (try rest.split_once("__")) else { return .None }
+    if parts.before.is_empty() || parts.after.is_empty() {
+        return .None
+    }
+    .Some((parts.before.clone(), parts.after.clone()))
+}
+
+pub fn plugin_tool_specs(plugins: [PluginManifest]) -> Vec<ToolSpec> {
+    let out: Vec<ToolSpec> = []
+    for p in plugins {
+        if !p.enabled {
+            continue
+        }
+        for t in p.tools {
+            out.push(ToolSpec {
+                name: plugin_tool_name(p.id, t.name),
+                description: if t.description.is_empty() { "Plugin tool ${p.id}/${t.name}" } else { t.description.clone() },
+                params_json: if t.params_json.is_empty() { "{\"type\":\"object\"}" } else { t.params_json.clone() },
+            })
+        }
+    }
+    out
+}
+
+pub fn execute_plugin_tool(plugins: [PluginManifest], plugin_id: str, tool_name: str, args_json: str) -> str needs { std.sys.Process } fails { ToolError } {
+    for p in plugins {
+        if p.id == plugin_id && p.enabled {
+            for t in p.tools {
+                if t.name == tool_name {
+                    return try {
+                        exec_plugin_entrypoint(t.command, args_json, 15000u64)?
+                    } catch {
+                        CommandError { message, .. } => fail ToolError { tool: plugin_tool_name(plugin_id, tool_name), message: message }
+                    }
+                }
+            }
+        }
+    }
+    fail ToolError { tool: plugin_tool_name(plugin_id, tool_name), message: "plugin tool '${plugin_id}/${tool_name}' not found or disabled" }
 }

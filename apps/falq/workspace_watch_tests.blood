@@ -56,3 +56,49 @@ test "run_git_argv rejects flag injection and handles missing repo cleanly" {
         assert !res.ok && !res.error.is_empty()
     }
 }
+
+test "content-addressed blobs, base64, HMAC-SHA256 webhook verification, and TraceStore work end-to-end" {
+    provide { std.sys.Host } {
+        let raw = std.bytes.of_str("hello multimodal blob")
+        let b64 = store.base64_encode(raw.view_of())
+        let decoded = store.base64_decode(b64)?
+        assert std.text.from_utf8_slice(decoded.view_of())? == "hello multimodal blob"
+
+        let db = store.Store.open_memory()?
+        defer { db.close() }
+        let meta = db.put_blob("image/png", "test.png", raw.view_of(), 1000i64)?
+        assert meta.size_bytes == 21i64 && meta.id.len() == 64u64
+        let fetched = db.get_blob(meta.id)?
+        assert fetched is .Some(b) && b.meta.filename == "test.png" && b.data.len() == 21u64
+
+        let payload = std.bytes.of_str("{\"event\":\"push\"}")
+        let sig = "sha256=${store.hmac_sha256_hex("top-secret", payload.view_of())}"
+        assert store.verify_webhook_hmac_sha256("top-secret", payload.view_of(), sig)
+        assert !store.verify_webhook_hmac_sha256("wrong-secret", payload.view_of(), sig)
+        assert !store.verify_webhook_hmac_sha256("top-secret", std.bytes.of_str("{\"event\":\"tampered\"}").view_of(), sig)
+
+        db.upsert_webhook(store.WebhookRow {
+            id: "wh-gh",
+            name: "GitHub",
+            thread_id: "t-ci",
+            secret: "top-secret",
+            prompt_template: "Handle CI: {{payload}}",
+            enabled: true,
+            created_at: 1000i64,
+            updated_at: 1000i64,
+        })?
+        assert db.get_webhook("wh-gh")? is .Some(wh) && wh.name == "GitHub"
+
+        let ts = TraceStore.new()
+        ts.record(TraceSpan {
+            trace_id: "t1",
+            span_id: "s1",
+            name: "falq.turn",
+            thread_id: "thr-1",
+            status: "done",
+            start_ns: 100i64,
+            duration_ns: 5000u64,
+        })
+        assert ts.recent(10u64).len() == 1u64
+    }
+}

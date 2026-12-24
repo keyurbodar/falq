@@ -129,6 +129,21 @@ pub layer FalqServerTools(
             }
             return agent.McpTools.read_resource(args.server, args.uri)?
         }
+        if agent.parse_direct_mcp_tool_name(call.name) is .Some((srv, tool)) {
+            return agent.McpTools.call(srv, tool, call.args_json)?
+        }
+        if agent.parse_plugin_tool_name(call.name) is .Some((pid, tname)) {
+            let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.PluginRow>>(fx.db, { mut s =>
+                (try s.list_plugins()).ok() ?? []
+            })
+            let manifests: Vec<agent.PluginManifest> = []
+            for r in rows {
+                if (try std.json.decode<agent.PluginManifest>(r.manifest_json)) is .Ok(m) {
+                    manifests.push(m)
+                }
+            }
+            return agent.execute_plugin_tool(manifests.view_of(), pid, tname, call.args_json)?
+        }
         if call.name == "delegate_task" {
             let args = try {
                 std.json.decode<DelegateToolArgs>(call.args_json)?

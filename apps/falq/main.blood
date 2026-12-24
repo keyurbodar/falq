@@ -115,7 +115,7 @@ pub fn main() -> u8 {
                             max_steps: 4u64,
                         }
                         let empty_hist: Vec<agent.Message> = []
-                        let out = provide { agent.FallbackLlm(endpoints), LocalTools, agent.StdoutEventSink } {
+                        let out = provide { agent.McpTools.None, agent.FallbackLlm(endpoints), LocalTools, agent.StdoutEventSink } {
                             agent.run_turn(req, empty_hist.view_of())?
                         }
                         let _ = std.sys.Stdio.write_out("usage: in=${out.usage.input_tokens} out=${out.usage.output_tokens} cache=${out.usage.cache_read_tokens} cost_micro_usd=${out.usage.cost_micro_usd} steps=${out.steps}\n")?

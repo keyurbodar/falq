@@ -85,7 +85,7 @@ priv const OPENAI_FINAL_STREAM: str = "data: {\"choices\":[{\"delta\":{\"content
 
 test "OpenAI SSE split into 7-byte reads streams live deltas, assembles interleaved tool calls, prices usage, and closes the body" {
     let route = sse_route("/v1/chat/completions", OPENAI_TOOL_STREAM)?
-    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty().with_route(route).with_chunk_size(7u64)) } {
+    provide { std.sys.Host, McpTools.None, http.Client.Stub(http.ClientStubConfig.empty().with_route(route).with_chunk_size(7u64)) } {
         let texts: Vec<str> = []
         let thoughts: Vec<str> = []
         let live = true
@@ -121,7 +121,7 @@ test "Anthropic SSE streams text, thinking, and partial tool json with cache-awa
     let route = sse_route("/v1/messages", body)?
     let log = new_log()
     defer std.sync.Shared.release_mutex<SinkLog>(move log)
-    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty().with_route(route).with_chunk_size(11u64)), LogSink(log) } {
+    provide { std.sys.Host, McpTools.None, http.Client.Stub(http.ClientStubConfig.empty().with_route(route).with_chunk_size(11u64)), LogSink(log) } {
         let reply = stream_completion(endpoint("https://api.anthropic.com/v1", "claude-opus-5-6"), "sys", ask("hi").view_of(), { d =>
             match d {
                 .Text { text } => EventSink.emit(.TextDelta { text: text.clone() })
@@ -149,7 +149,7 @@ test "Anthropic SSE streams text, thinking, and partial tool json with cache-awa
 test "Gemini SSE streams thought and text parts, keeps thoughtSignature, and folds thinking into output" {
     let body = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"plan\",\"thought\":true}]}}]}\r\n\r\ndata: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"One \"}]}}]}\r\n\r\ndata: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"two\"},{\"functionCall\":{\"name\":\"grep\",\"args\":{\"dir\":\".\",\"pattern\":\"x\"}},\"thoughtSignature\":\"SIG\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":1000,\"cachedContentTokenCount\":200,\"candidatesTokenCount\":30,\"thoughtsTokenCount\":70}}\r\n\r\n"
     let route = sse_route("/v1beta/models/gemini-3.5-flash:streamGenerateContent", body)?
-    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty().with_route(route).with_chunk_size(5u64)) } {
+    provide { std.sys.Host, McpTools.None, http.Client.Stub(http.ClientStubConfig.empty().with_route(route).with_chunk_size(5u64)) } {
         let seen: Vec<str> = []
         let reply = stream_completion(endpoint("https://generativelanguage.googleapis.com/v1beta", "gemini-3.5-flash"), "sys", ask("hi").view_of(), { d =>
             match d {
@@ -175,7 +175,7 @@ test "Gemini SSE streams thought and text parts, keeps thoughtSignature, and fol
 test "an application/json reply is decoded by the same codec for each provider" {
     let oa = http.StubRoute.ok(.Post, .Exact { path: "/v1/chat/completions" }, 200u16, json_headers()?, std.bytes.of_str("{\"choices\":[{\"message\":{\"content\":\"plain\",\"tool_calls\":[{\"id\":\"a\",\"function\":{\"name\":\"glob\",\"arguments\":\"{}\"}},{\"id\":\"b\",\"function\":{\"name\":\"grep\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1,\"cost\":0.0000125}}"))
     let an = http.StubRoute.ok(.Post, .Exact { path: "/v1/messages" }, 200u16, json_headers()?, std.bytes.of_str("{\"type\":\"message\",\"content\":[{\"type\":\"text\",\"text\":\"plain\"},{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"glob\",\"input\":{\"dir\":\".\"}}],\"stop_reason\":\"tool_use\",\"usage\":{\"input_tokens\":5,\"output_tokens\":6}}"))
-    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty().with_route(oa).with_route(an).with_chunk_size(9u64)) } {
+    provide { std.sys.Host, McpTools.None, http.Client.Stub(http.ClientStubConfig.empty().with_route(oa).with_route(an).with_chunk_size(9u64)) } {
         let a = stream_completion(endpoint("https://openrouter.ai/v1", "x/unlisted"), "", ask("q").view_of(), { _d => true })?
         assert a.text == "plain" && a.tool_calls.len() == 2u64 && a.tool_calls[1].id == "b"
         // OpenRouter's own figure wins, rounded half-up from 12.5 micro-USD.
@@ -199,7 +199,7 @@ test "every failure path closes the body: http error, in-band error, truncated s
         }))
         .with_route(sse_route("/e/chat/completions", OPENAI_TOOL_STREAM)?)
         .with_chunk_size(16u64)
-    provide { std.sys.Host, http.Client.Stub(cfg) } {
+    provide { std.sys.Host, McpTools.None, http.Client.Stub(cfg) } {
         let http_err: Result<LlmReply, LlmError> = try stream_completion(endpoint("https://x.test/a", "m"), "", ask("q").view_of(), { _d => true })
         assert http_err is .Err(e) && e.status == 401u64
         assert http.ClientStubCtrl.open_body_count() == 0u64
@@ -230,7 +230,7 @@ test "FallbackLlm moves from a 429 primary to the secondary, and does not fail o
         .with_route(sse_route("/two/chat/completions", OPENAI_FINAL_STREAM)?)
         .with_route(http.StubRoute.text(.Post, .Exact { path: "/bad/chat/completions" }, 400u16, "bad request"))
         .with_chunk_size(13u64)
-    provide { std.sys.Host, http.Client.Stub(cfg) } {
+    provide { std.sys.Host, McpTools.None, http.Client.Stub(cfg) } {
         let chain: Vec<LlmEndpoint> = [endpoint("https://x.test/one", "m1"), endpoint("https://x.test/two", "m2")]
         provide { FallbackLlm(chain) } {
             let reply = Llm.complete("caller-model", "", ask("q").view_of(), { _d => true })?
@@ -261,7 +261,7 @@ test "a durable turn emits each delta once live, resets on mid-stream failover, 
         .with_route(sse_route("/ok/chat/completions", OPENAI_FINAL_STREAM)?)
         .with_chunk_size(17u64)
     let req = TurnRequest { thread_id: "t", model: "", system_prompt: "s", prompt: "p" }
-    provide { std.sys.Host, http.Client.Stub(cfg), EchoTools, LogSink(log), MemSteps(rows), NoopTurnControl } {
+    provide { std.sys.Host, McpTools.None, http.Client.Stub(cfg), EchoTools, LogSink(log), MemSteps(rows), NoopTurnControl } {
         provide { FallbackLlm([endpoint("https://x.test/cut", "m1"), endpoint("https://x.test/ok", "m2")]) } {
             let out = run_turn_durable(req, "wf", [])?
             assert out.text == "All done"
@@ -281,7 +281,7 @@ test "a cancelled turn stops between deltas and never retries" {
     let log = new_log(1u64)
     defer std.sync.Shared.release_mutex<SinkLog>(move log)
     let route = sse_route("/ok/chat/completions", OPENAI_FINAL_STREAM)?
-    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty().with_route(route).with_chunk_size(8u64)), EchoTools, LogSink(log), FallbackLlm([endpoint("https://x.test/ok", "m")]) } {
+    provide { std.sys.Host, McpTools.None, http.Client.Stub(http.ClientStubConfig.empty().with_route(route).with_chunk_size(8u64)), EchoTools, LogSink(log), FallbackLlm([endpoint("https://x.test/ok", "m")]) } {
         let res: Result<TurnOutcome, LlmError> = try run_turn(TurnRequest { thread_id: "t", model: "", system_prompt: "", prompt: "p" }, [])
         assert res is .Err(e) && e.status == 499u64
         assert log_lines(log) == ["text:All "]
@@ -408,4 +408,79 @@ api_key = "gem-test"
         }
         assert has_oa && has_an && has_ge
     }
+}
+
+test "multimodal attachments and structured response_schema_json encode across OpenAI, Anthropic, and Gemini" {
+    let msgs: Vec<Message> = [
+        Message {
+            role: "user",
+            content: "Describe this screenshot",
+            attachments: [
+                Attachment {
+                    blob_id: "b1",
+                    mime_type: "image/png",
+                    filename: "shot.png",
+                    base64_data: "iVBORw0KGgo=",
+                },
+            ],
+        },
+    ]
+    let schema = "{\"type\":\"object\",\"properties\":{\"summary\":{\"type\":\"string\"}},\"required\":[\"summary\"]}"
+    let extra: Vec<ToolSpec> = [ToolSpec { name: "mcp__gh__list_prs", description: "List PRs", params_json: "{\"type\":\"object\"}" }]
+
+    let oa = encode_chat_request_json("gpt-5.4", "sys", msgs.view_of(), true, "https://api.openai.com/v1", extra, schema)?
+    assert oa.contains("\"type\":\"image_url\"") && oa.contains("data:image/png;base64,iVBORw0KGgo=")
+    assert oa.contains("\"response_format\":{\"type\":\"json_schema\"")
+    assert oa.contains("\"name\":\"mcp__gh__list_prs\"")
+
+    let an = encode_anthropic_request_json("claude-opus-5-6", "sys", msgs.view_of(), true, "https://api.anthropic.com/v1", extra, schema)?
+    assert an.contains("\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"iVBORw0KGgo=\"}")
+    assert an.contains("\"output_config\":{\"format\":{\"type\":\"json_schema\"")
+    assert an.contains("\"name\":\"mcp__gh__list_prs\"")
+
+    let ge = encode_gemini_request_json("gemini-3.5-flash", "sys", msgs.view_of(), true, extra, schema)?
+    assert ge.contains("\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"iVBORw0KGgo=\"}")
+    assert ge.contains("\"generationConfig\":{\"responseMimeType\":\"application/json\",\"responseSchema\":")
+    assert ge.contains("\"name\":\"mcp__gh__list_prs\"")
+
+    for body in [oa, an, ge] {
+        let probe = std.json.Writer.new()
+        probe.raw(body)?
+    }
+}
+
+test "direct MCP tool injection, plugin custom tools, and timezone-aware routines" {
+    let small: Vec<McpToolSpec> = [
+        McpToolSpec { server: "gh", name: "pr", description: "PR info", input_schema_json: "{\"type\":\"object\"}" },
+    ]
+    let specs = direct_mcp_tool_specs(small.view_of(), 10u64)
+    assert specs.len() == 1u64 && specs[0].name == "mcp__gh__pr"
+    assert parse_direct_mcp_tool_name("mcp__gh__pr") == .Some(("gh", "pr"))
+    assert parse_direct_mcp_tool_name("read_file") is .None
+
+    let many: Vec<McpToolSpec> = []
+    for i in 0u64..11u64 {
+        many.push(McpToolSpec { server: "s", name: "t${i}", description: "d" })
+    }
+    assert direct_mcp_tool_specs(many.view_of(), 10u64).is_empty()
+
+    let plugins: Vec<PluginManifest> = [
+        PluginManifest {
+            id: "calc",
+            name: "Calc",
+            tools: [PluginToolDef { name: "echo_args", description: "Echo payload", command: "printf '%s' \"$$FALQ_PAYLOAD\"" }],
+            enabled: true,
+        },
+    ]
+    let pspecs = plugin_tool_specs(plugins.view_of())
+    assert pspecs.len() == 1u64 && pspecs[0].name == "plugin__calc__echo_args"
+    assert parse_plugin_tool_name("plugin__calc__echo_args") == .Some(("calc", "echo_args"))
+    provide { std.sys.Host } {
+        let res = execute_plugin_tool(plugins.view_of(), "calc", "echo_args", "{\"x\":42}")?
+        assert res == "{\"x\":42}"
+    }
+
+    // 1970-01-01 00:00 UTC is 05:30 in IST (+330 min).
+    assert routine_is_due("30 5 * * *", 0u64, 330i64)
+    assert !routine_is_due("30 5 * * *", 0u64, 0i64)
 }

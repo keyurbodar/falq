@@ -41,17 +41,17 @@ priv fn LlmEndpoint.url(e: LlmEndpoint) -> str {
     }
 }
 
-priv fn encode_body(e: LlmEndpoint, system_prompt: str, messages: [Message]) -> str fails { std.json.Bad } {
+priv fn encode_body(e: LlmEndpoint, system_prompt: str, messages: [Message], extra_tools: Vec<ToolSpec>, response_schema_json: str) -> str fails { std.json.Bad } {
     match e.wire() {
-        .OpenAi => encode_chat_request_json(e.model, system_prompt, messages, e.enable_tools, e.base_url)?
-        .Anthropic => encode_anthropic_request_json(e.model, system_prompt, messages, e.enable_tools, e.base_url)?
-        .Gemini => encode_gemini_request_json(e.model, system_prompt, messages, e.enable_tools)?
+        .OpenAi => encode_chat_request_json(e.model, system_prompt, messages, e.enable_tools, e.base_url, extra_tools, response_schema_json)?
+        .Anthropic => encode_anthropic_request_json(e.model, system_prompt, messages, e.enable_tools, e.base_url, extra_tools, response_schema_json)?
+        .Gemini => encode_gemini_request_json(e.model, system_prompt, messages, e.enable_tools, extra_tools, response_schema_json)?
     }
 }
 
-priv fn build_request(e: LlmEndpoint, system_prompt: str, messages: [Message]) -> http.ClientRequest fails { std.json.Bad, http.InvalidHeader } {
+priv fn build_request(e: LlmEndpoint, system_prompt: str, messages: [Message], extra_tools: Vec<ToolSpec>, response_schema_json: str) -> http.ClientRequest fails { std.json.Bad, http.InvalidHeader } {
     let req = http.ClientRequest.post(e.url())
-        .with_json_body(encode_body(e, system_prompt, messages)?)
+        .with_json_body(encode_body(e, system_prompt, messages, extra_tools, response_schema_json)?)
         .with_timeout(http.ClientTimeout.streaming())
         .with_header("accept", "text/event-stream, application/json")?
     match e.wire() {
@@ -156,10 +156,12 @@ pub fn stream_completion(
     system_prompt: str,
     messages: [Message],
     on_delta: LlmDelta -> bool,
-) -> LlmReply needs { http.Client, std.sys.Clock } fails { LlmError } {
+    response_schema_json: str = "",
+) -> LlmReply needs { http.Client, std.sys.Clock, McpTools } fails { LlmError } {
     let provider = endpoint.wire()
+    let extra_tools = if endpoint.enable_tools { McpTools.direct_tools() } else { [] }
     let req = try {
-        build_request(endpoint, system_prompt, messages)?
+        build_request(endpoint, system_prompt, messages, extra_tools, response_schema_json)?
     } catch {
         std.json.Bad { .. } => fail LlmError { status: 0u64, message: "failed to encode llm request" }
         _ => fail LlmError { status: 0u64, message: "llm api key or session id is not a valid header value" }

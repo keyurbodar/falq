@@ -20,11 +20,12 @@ priv const LIVE_SSE: http.SseConfig = http.SseConfig {
 
 /// Takes over sockets whose `/ws` upgrade completed. Returning the connection declines it.
 pub shareable service WsAcceptor default WsAcceptor.None {
-    fn accept(move conn: http.DetachedConn) -> Option<http.DetachedConn>
+    fn note_jwt_exp(conn_key: str, exp_sec: i64) {}
+    fn accept(conn_key: str, move conn: http.DetachedConn) -> Option<http.DetachedConn>
 }
 
 pub layer WsAcceptor.None: WsAcceptor {
-    fn accept(move conn: http.DetachedConn) -> Option<http.DetachedConn> { .Some(move conn) }
+    fn accept(_conn_key: str, move conn: http.DetachedConn) -> Option<http.DetachedConn> { .Some(move conn) }
 }
 
 /// Spends one unit of the global rate limit.
@@ -214,14 +215,21 @@ pub layer FalqExchange(
             ROUTE_WS => if access_key.is_empty() && is_cross_origin(req) {
                 .Reply(http.Response.error_json(403u16, "forbidden", "cross-origin websocket"))
             } else {
+                let tok = request_token(req)
+                if !tok.is_empty() && !std.crypto.ct_eq(tok, access_key) {
+                    let claims: Result<store.FalqTokenClaims, jwt.Error> = try store.verify_falq_jwt(tok, jwt_secret, std.sys.Clock.wall().ns / 1000000000i64)
+                    if claims is .Ok(c) && c.exp > 0i64 {
+                        WsAcceptor.note_jwt_exp(std.text.show(meta.conn_id), c.exp)
+                    }
+                }
                 ws_upgrade(req)
             }
             _ => http.Exchange.handle(meta, mut req, body)
         }
     }
 
-    fn on_upgrade(_meta: http.RequestMeta, _flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
-        WsAcceptor.accept(move detached)
+    fn on_upgrade(meta: http.RequestMeta, _flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        WsAcceptor.accept(std.text.show(meta.conn_id), move detached)
     }
 
     fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {

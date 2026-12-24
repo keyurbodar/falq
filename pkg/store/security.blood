@@ -178,3 +178,162 @@ pub fn verify_falq_jwt(token: str, secret: str, now_sec: i64) -> FalqTokenClaims
 pub fn new_api_limiter(rps: u64, burst: u64) -> ratelimit.Limiter {
     ratelimit.Limiter.new(ratelimit.Config.per_second(rps, burst))
 }
+
+/// SHA-256 hex digest of `data` (used for content-addressed blob IDs).
+pub fn sha256_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    let out: Vec<u8> = Vec.with_capacity(32u64)
+    for i in 0u64..32u64 {
+        out.push(digest[i])
+    }
+    bytes_to_hex(out.view_of())
+}
+
+/// RFC 2104 HMAC-SHA256 hex digest.
+pub fn hmac_sha256_hex(secret: str, payload: [u8]) -> str {
+    let key_bytes = std.bytes.of_str(secret)
+    let block: Vec<u8> = Vec.with_capacity(64u64)
+    if key_bytes.len() > 64u64 {
+        let h = std.crypto.sha256(key_bytes.view_of())
+        for i in 0u64..32u64 {
+            block.push(h[i])
+        }
+        for _ in 32u64..64u64 {
+            block.push(0u8)
+        }
+    } else {
+        for i in 0u64..key_bytes.len() {
+            block.push(key_bytes.view_of()[i])
+        }
+        for _ in key_bytes.len()..64u64 {
+            block.push(0u8)
+        }
+    }
+    let inner = std.bytes.Bytes.with_capacity(64u64 + payload.len())
+    for i in 0u64..64u64 {
+        inner.push_byte(block[i] ^ 0x36u8)
+    }
+    inner.push_bytes(payload)
+    let inner_hash = std.crypto.sha256(inner.view_of())
+
+    let outer = std.bytes.Bytes.with_capacity(96u64)
+    for i in 0u64..64u64 {
+        outer.push_byte(block[i] ^ 0x5cu8)
+    }
+    for i in 0u64..32u64 {
+        outer.push_byte(inner_hash[i])
+    }
+    let final_hash = std.crypto.sha256(outer.view_of())
+    let out: Vec<u8> = Vec.with_capacity(32u64)
+    for i in 0u64..32u64 {
+        out.push(final_hash[i])
+    }
+    bytes_to_hex(out.view_of())
+}
+
+/// Constant-time verification of a `sha256=<hex>` (GitHub/Stripe style) or raw `<hex>` webhook signature.
+pub fn verify_webhook_hmac_sha256(secret: str, payload: [u8], signature_header: str) -> bool {
+    if secret.is_empty() || signature_header.is_empty() {
+        return false
+    }
+    let trimmed = signature_header.trim().lower()
+    let provided = if trimmed.starts_with("sha256=") {
+        (try trimmed.strip_prefix("sha256=")).ok() ?? ""
+    } else {
+        trimmed
+    }
+    let expected = hmac_sha256_hex(secret, payload)
+    if provided.len() != expected.len() {
+        return false
+    }
+    let diff: u8 = 0u8
+    for i in 0u64..expected.len() {
+        diff = diff | (provided.byte(i) ^ expected.byte(i))
+    }
+    diff == 0u8
+}
+
+priv const B64_ALPHA: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+pub fn base64_encode(data: [u8]) -> str {
+    if data.is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(((data.len() + 2u64) / 3u64) * 4u64)
+    let i: u64 = 0u64
+    while i < data.len() {
+        let b0 = data[i].to_u64()
+        let has1 = i + 1u64 < data.len()
+        let has2 = i + 2u64 < data.len()
+        let b1 = if has1 { data[i + 1u64].to_u64() } else { 0u64 }
+        let b2 = if has2 { data[i + 2u64].to_u64() } else { 0u64 }
+        let triple = (b0 << 16u64) | (b1 << 8u64) | b2
+        out.push_byte(B64_ALPHA.byte((triple >> 18u64) & 63u64))
+        out.push_byte(B64_ALPHA.byte((triple >> 12u64) & 63u64))
+        if has1 {
+            out.push_byte(B64_ALPHA.byte((triple >> 6u64) & 63u64))
+        } else {
+            out.push_byte(61u8)
+        }
+        if has2 {
+            out.push_byte(B64_ALPHA.byte(triple & 63u64))
+        } else {
+            out.push_byte(61u8)
+        }
+        i += 3u64
+    }
+    std.text.from_utf8_slice(out.view_of()) ?? ""
+}
+
+priv fn b64_val(c: u8) -> Option<u64> {
+    if c >= 65u8 && c <= 90u8 { return .Some((c - 65u8).to_u64()) }
+    if c >= 97u8 && c <= 122u8 { return .Some((c - 97u8 + 26u8).to_u64()) }
+    if c >= 48u8 && c <= 57u8 { return .Some((c - 48u8 + 52u8).to_u64()) }
+    if c == 43u8 || c == 45u8 { return .Some(62u64) }
+    if c == 47u8 || c == 95u8 { return .Some(63u64) }
+    .None
+}
+
+pub fn base64_decode(encoded: str) -> Vec<u8> fails { VaultError } {
+    let cleaned: Vec<u8> = Vec.with_capacity(encoded.len())
+    for i in 0u64..encoded.len() {
+        let c = encoded.byte(i)
+        if c == 32u8 || c == 10u8 || c == 13u8 || c == 9u8 {
+            continue
+        }
+        cleaned.push(c)
+    }
+    if (cleaned.len() % 4u64) != 0u64 {
+        fail VaultError { message: "invalid base64 length" }
+    }
+    let out: Vec<u8> = Vec.with_capacity((cleaned.len() / 4u64) * 3u64)
+    let i: u64 = 0u64
+    while i < cleaned.len() {
+        let c0 = cleaned[i]
+        let c1 = cleaned[i + 1u64]
+        let c2 = cleaned[i + 2u64]
+        let c3 = cleaned[i + 3u64]
+        let .Some(v0) = b64_val(c0) else { fail VaultError { message: "invalid base64 char" } }
+        let .Some(v1) = b64_val(c1) else { fail VaultError { message: "invalid base64 char" } }
+        let pad2 = c2 == 61u8
+        let pad3 = c3 == 61u8
+        let v2 = if pad2 { 0u64 } else {
+            let .Some(v) = b64_val(c2) else { fail VaultError { message: "invalid base64 char" } }
+            v
+        }
+        let v3 = if pad3 { 0u64 } else {
+            let .Some(v) = b64_val(c3) else { fail VaultError { message: "invalid base64 char" } }
+            v
+        }
+        let triple = (v0 << 18u64) | (v1 << 12u64) | (v2 << 6u64) | v3
+        out.push(((triple >> 16u64) & 255u64).to_u8())
+        if !pad2 {
+            out.push(((triple >> 8u64) & 255u64).to_u8())
+        }
+        if !pad3 {
+            out.push((triple & 255u64).to_u8())
+        }
+        i += 4u64
+    }
+    out
+}

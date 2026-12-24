@@ -28,6 +28,8 @@ pub struct TurnOptions {
     pub depth: u64 = 0u64
     /// Threads whose turns led to this one.
     pub chain: Vec<str> = []
+    pub attachment_ids: Vec<str> = []
+    pub response_schema_json: str = ""
 }
 
 @derive(Eq, Show)

@@ -67,6 +67,10 @@ pub struct SendRequest {
     /// Run the turn before replying instead of queueing it. The server handles no other request meanwhile, so
     /// this is meant for scripts and tests. A turn that needs approvals, or whose thread is busy, is queued anyway.
     pub sync: bool = false
+    /// Content-addressed blob IDs uploaded via `POST /api/v1/blobs` (images, PDFs, etc.).
+    pub attachment_ids: Vec<str> = []
+    /// Optional JSON Schema string to constrain the model's final output (`response_format`).
+    pub response_schema_json: str = ""
 }
 
 @derive(std.Json, Eq, Show)
@@ -232,6 +236,51 @@ pub struct McpTextReply {
 @derive(std.Json, Eq, Show)
 pub struct ModelsCatalogReply {
     pub models: Vec<agent.CatalogModel>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BlobUploadRequest {
+    pub mime_type: str
+    pub filename: str = ""
+    pub base64_data: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BlobUploadReply {
+    pub ok: bool
+    pub meta: Option<store.BlobMeta> = .None
+    pub error: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BlobGetReply {
+    pub found: bool
+    pub meta: Option<store.BlobMeta> = .None
+    pub base64_data: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WebhooksReply {
+    pub webhooks: Vec<store.WebhookRow>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WebhookTriggerRequest {
+    pub signature: str = ""
+    pub payload: str = ""
+    pub event_id: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WebhookTriggerReply {
+    pub ok: bool
+    pub turn_id: str = ""
+    pub error: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TracesReply {
+    pub spans: Vec<TraceSpan>
 }
 
 @derive(std.Json, Eq, Show)

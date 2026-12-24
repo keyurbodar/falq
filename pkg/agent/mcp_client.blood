@@ -152,6 +152,7 @@ priv struct McpServer {
     pub spec: McpServerSpec
     pub link: McpLink = .Closed
     pub busy: bool = false
+    pub tools: Vec<McpToolSpec> = []
 }
 
 @derive(std.Json, Eq, Show)
@@ -218,6 +219,7 @@ pub fn McpClientState.reload_specs(mut st: McpClientState, specs: Vec<(str, McpS
                     spec: st.servers[i].spec.clone(),
                     link: st.servers[i].link.clone(),
                     busy: st.servers[i].busy,
+                    tools: st.servers[i].tools.clone(),
                 })
                 break true
             }
@@ -813,6 +815,28 @@ priv fn list_mcp_tools(mut link: McpLink, spec: McpServerSpec, server: str, mut 
     out
 }
 
+priv fn McpClientState.set_server_tools(mut st: McpClientState, server: str, tools: [McpToolSpec]) {
+    for i in 0u64..st.servers.len() {
+        if st.servers[i].name == server {
+            let next: Vec<McpToolSpec> = Vec.with_capacity(tools.len())
+            for t in tools {
+                next.push(t.clone())
+            }
+            st.servers[i].tools = next
+        }
+    }
+}
+
+pub fn McpClientState.all_synced_tools(st: McpClientState) -> Vec<McpToolSpec> {
+    let out: Vec<McpToolSpec> = []
+    for s in st.servers {
+        for t in s.tools {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
 /// Connects server `name` if needed, lists its tools, and replaces its rows in the store. Returns
 /// how many tools it offers.
 pub fn sync_mcp_server(
@@ -826,6 +850,16 @@ pub fn sync_mcp_server(
         }
         list_mcp_tools(mut link, spec, name, mut notifs)?
     })?
+    let specs: Vec<McpToolSpec> = Vec.with_capacity(rows.len())
+    for r in rows {
+        specs.push(McpToolSpec {
+            server: r.server.clone(),
+            name: r.name.clone(),
+            description: r.description.clone(),
+            input_schema_json: r.input_schema_json.clone(),
+        })
+    }
+    std.sync.Shared.with_mutex<McpClientState, ()>(state, { mut st => st.set_server_tools(name, specs.view_of()) })
     let failed = std.sync.Shared.with_mutex<store.Store, str>(db_ref, { mut s =>
         try {
             s.replace_mcp_tools(name, rows.view_of())?
@@ -982,9 +1016,10 @@ pub fn get_mcp_prompt(
 }
 
 /// Calls real external MCP tools, resources, and prompts.
-pub shareable service McpTools {
+pub shareable service McpTools default McpTools.None {
     fn call(server: str, name: str, args_json: str) -> str fails { ToolError }
     fn acp_servers_json() -> str { "[]" }
+    fn direct_tools() -> Vec<ToolSpec> { [] }
     fn list_resources() -> Vec<McpResource> { [] }
     fn read_resource(server: str, uri: str) -> str fails { ToolError }
     fn list_prompts() -> Vec<McpPrompt> { [] }
@@ -1049,6 +1084,13 @@ pub layer McpToolsLive(
                 st.to_acp_mcp_servers_json()
             })
         }
+    }
+
+    fn direct_tools() -> Vec<ToolSpec> {
+        let all = std.sync.Shared.with_mutex<McpClientState, Vec<McpToolSpec>>(state, { mut st =>
+            st.all_synced_tools()
+        })
+        direct_mcp_tool_specs(all.view_of(), 10u64)
     }
 
     fn list_resources() -> Vec<McpResource> {

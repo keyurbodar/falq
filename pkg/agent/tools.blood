@@ -1,62 +1,69 @@
 /// Built-in native Blood tools for `adk-blood` (`read_file`, `write_file`, `edit_file`, `bash`, `glob`, `grep`, `unified_diff`).
 namespace agent
 
-@derive(std.Json)
-priv struct ReadFileArgs {
-    pub path: str
-    pub offset: u64 = 0u64
-    pub limit: u64 = 0u64
-    pub tail: u64 = 0u64
+priv fn check_args_object(tool: str, c: std.json.Cursor) fails { ToolError } {
+    let ok = try {
+        c.kind()? is .Object
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !ok {
+        fail ToolError { tool: tool.clone(), message: "invalid json args" }
+    }
 }
 
-@derive(std.Json)
-priv struct WriteFileArgs {
-    pub path: str
-    pub content: str
+priv fn arg_req_str(c: std.json.Cursor, tool: str, key: str) -> str fails { ToolError } {
+    try {
+        let .Some(v) = c.opt_field(key)? else {
+            fail ToolError { tool: tool.clone(), message: "invalid json args: missing ${key}" }
+        }
+        v.as_str()?
+    } catch {
+        ToolError { tool: t, message } => fail ToolError { tool: t, message: message }
+        std.json.Bad { .. } => fail ToolError { tool: tool.clone(), message: "invalid json args" }
+    }
 }
 
-@derive(std.Json)
-priv struct EditFileArgs {
-    pub path: str
-    pub old_str: str
-    pub new_str: str
-    pub replace_all: bool = false
+priv fn arg_str(c: std.json.Cursor, tool: str, key: str, default_val: str) -> str fails { ToolError } {
+    try {
+        match c.opt_field(key)? {
+            .Some(v) => match v.kind()? {
+                .Null => default_val.clone()
+                _ => v.as_str()?
+            }
+            .None => default_val.clone()
+        }
+    } catch {
+        std.json.Bad { .. } => fail ToolError { tool: tool.clone(), message: "invalid json args" }
+    }
 }
 
-@derive(std.Json)
-priv struct FuzzyFindArgs {
-    pub dir: str = "."
-    pub query: str
-    pub limit: u64 = 25u64
+priv fn arg_u64(c: std.json.Cursor, tool: str, key: str, default_val: u64) -> u64 fails { ToolError } {
+    try {
+        match c.opt_field(key)? {
+            .Some(v) => match v.kind()? {
+                .Null => default_val
+                _ => v.as_u64()?
+            }
+            .None => default_val
+        }
+    } catch {
+        std.json.Bad { .. } => fail ToolError { tool: tool.clone(), message: "invalid json args" }
+    }
 }
 
-@derive(std.Json)
-priv struct BashArgs {
-    pub command: str
-    pub cwd: str = ""
-    pub timeout_ms: u64 = 15000u64
-}
-
-@derive(std.Json)
-priv struct GlobArgs {
-    pub dir: str = "."
-    pub pattern: str = ""
-    pub max_results: u64 = 200u64
-}
-
-@derive(std.Json)
-priv struct GrepArgs {
-    pub dir: str = "."
-    pub pattern: str
-    pub max_matches: u64 = 100u64
-}
-
-@derive(std.Json)
-priv struct DiffArgs {
-    pub a: str
-    pub b: str
-    pub label_a: str = "a"
-    pub label_b: str = "b"
+priv fn arg_bool(c: std.json.Cursor, tool: str, key: str, default_val: bool) -> bool fails { ToolError } {
+    try {
+        match c.opt_field(key)? {
+            .Some(v) => match v.kind()? {
+                .Null => default_val
+                _ => v.as_bool()?
+            }
+            .None => default_val
+        }
+    } catch {
+        std.json.Bad { .. } => fail ToolError { tool: tool.clone(), message: "invalid json args" }
+    }
 }
 
 priv enum FileFilter {
@@ -129,28 +136,6 @@ pub fn run_fuzzy_find(dir: str, query: str, limit: u64) -> Vec<str> needs { std.
         }
     }
     out
-}
-
-priv fn count_occurrences(hay: str, needle: str) -> u64 {
-    if needle.is_empty() {
-        return 0u64
-    }
-    let count: u64 = 0u64
-    let pos: u64 = 0u64
-    while pos < hay.len() {
-        let hit: Option<u64> = try {
-            .Some(hay.find_from(needle, pos)?)
-        } catch {
-            std.NotFound { .. } => .None
-        }
-        if hit is .Some(idx) {
-            count += 1u64
-            pos = idx + needle.len()
-        } else {
-            break
-        }
-    }
-    count
 }
 
 /// Files under `dir` matching `pattern`: a real glob (`**/*.blood`, `src/*.rs`, `[ab].txt`) when it has
@@ -509,97 +494,107 @@ pub fn read_file(
 }
 
 pub fn execute_fs_tool(call: ToolCall) -> str needs { std.sys.Fs } fails { ToolError } {
+    let c = std.json.Cursor.new(std.bytes.of_str(call.args_json))
     if call.name == "read_file" {
-        let args = try {
-            std.json.decode<ReadFileArgs>(call.args_json)?
-        } catch {
-            std.json.Bad { .. } => fail ToolError { tool: "read_file", message: "invalid json args" }
-        }
-        return read_file(args.path, args.offset, args.limit, args.tail)?
+        check_args_object("read_file", c)?
+        let path = arg_req_str(c, "read_file", "path")?
+        let offset = arg_u64(c, "read_file", "offset", 0u64)?
+        let limit = arg_u64(c, "read_file", "limit", 0u64)?
+        let tail = arg_u64(c, "read_file", "tail", 0u64)?
+        return read_file(path, offset, limit, tail)?
     }
     if call.name == "write_file" {
-        let args = try {
-            std.json.decode<WriteFileArgs>(call.args_json)?
-        } catch {
-            std.json.Bad { .. } => fail ToolError { tool: "write_file", message: "invalid json args" }
+        check_args_object("write_file", c)?
+        let path = arg_req_str(c, "write_file", "path")?
+        let content = arg_req_str(c, "write_file", "content")?
+        let force = arg_bool(c, "write_file", "force", false)?
+        if !force {
+            let existing = (try std.sys.Fs.read_text(path)).ok() ?? ""
+            if check_generated_file(path, existing) is .Some(why) {
+                fail ToolError { tool: "write_file", message: "refused to overwrite generated/lockfile '${path}': ${why} (set force: true to override)" }
+            }
         }
         try {
-            std.sys.write_text(args.path, args.content)?
+            std.sys.write_text(path, content)?
         } catch {
             std.sys.IoError { .. } => fail ToolError { tool: "write_file", message: "failed to write file" }
         }
         return "ok"
     }
     if call.name == "edit_file" {
-        let args = try {
-            std.json.decode<EditFileArgs>(call.args_json)?
-        } catch {
-            std.json.Bad { .. } => fail ToolError { tool: "edit_file", message: "invalid json args" }
-        }
+        check_args_object("edit_file", c)?
+        let path = arg_req_str(c, "edit_file", "path")?
+        let old_str = arg_req_str(c, "edit_file", "old_str")?
+        let new_str = arg_req_str(c, "edit_file", "new_str")?
+        let replace_all = arg_bool(c, "edit_file", "replace_all", false)?
+        let force = arg_bool(c, "edit_file", "force", false)?
         let before = try {
-            std.sys.Fs.read_text(args.path)?
+            std.sys.Fs.read_text(path)?
         } catch {
             std.sys.IoError { .. } => fail ToolError { tool: "edit_file", message: "failed to read file" }
             std.Malformed { .. } => fail ToolError { tool: "edit_file", message: "file is not valid utf-8" }
         }
-        let occ = count_occurrences(before, args.old_str)
-        if occ == 0u64 {
-            fail ToolError { tool: "edit_file", message: "old_str not found in ${args.path}" }
+        if !force {
+            if check_generated_file(path, before) is .Some(why) {
+                fail ToolError { tool: "edit_file", message: "refused to edit generated/lockfile '${path}': ${why} (set force: true to override)" }
+            }
         }
-        if occ > 1u64 && !args.replace_all {
-            fail ToolError { tool: "edit_file", message: "ambiguous: old_str matched ${occ} times in ${args.path}; provide more context or set replace_all: true" }
-        }
-        let after = before.replace(args.old_str, args.new_str)
+        let edited = apply_fuzzy_edit(before, old_str, new_str, replace_all)?
         try {
-            std.sys.write_text(args.path, after)?
+            std.sys.write_text(path, edited.updated)?
         } catch {
             std.sys.IoError { .. } => fail ToolError { tool: "edit_file", message: "failed to write edited file" }
         }
-        return store.unified_diff(store.DiffInput {
+        let diff = store.unified_diff(store.DiffInput {
             a: before,
-            b: after,
-            label_a: args.path.clone(),
-            label_b: args.path,
+            b: edited.updated,
+            label_a: path.clone(),
+            label_b: path,
         })
+        if !edited.warning.is_empty() {
+            return "${diff}\n[note: ${edited.warning}]"
+        }
+        return diff
     }
     if call.name == "fuzzy_find" {
-        let args = try {
-            std.json.decode<FuzzyFindArgs>(call.args_json)?
-        } catch {
-            std.json.Bad { .. } => fail ToolError { tool: "fuzzy_find", message: "invalid json args" }
-        }
-        let hits = run_fuzzy_find(args.dir, args.query, args.limit)
+        check_args_object("fuzzy_find", c)?
+        let dir = arg_str(c, "fuzzy_find", "dir", ".")?
+        let query = arg_req_str(c, "fuzzy_find", "query")?
+        let limit = arg_u64(c, "fuzzy_find", "limit", 25u64)?
+        let hits = run_fuzzy_find(dir, query, limit)
         return std.text.join(hits, "\n")
     }
     if call.name == "glob" {
-        let args = try {
-            std.json.decode<GlobArgs>(call.args_json)?
-        } catch {
-            std.json.Bad { .. } => GlobArgs {}
+        let dir = "."
+        let pattern = ""
+        let max_results = 200u64
+        if (try check_args_object("glob", c)) is .Ok(_) {
+            dir = (try arg_str(c, "glob", "dir", ".")).ok() ?? "."
+            pattern = (try arg_str(c, "glob", "pattern", "")).ok() ?? ""
+            max_results = (try arg_u64(c, "glob", "max_results", 200u64)).ok() ?? 200u64
         }
-        let files = run_glob(args.dir, args.pattern, args.max_results)
+        let files = run_glob(dir, pattern, max_results)
         return std.text.join(files, "\n")
     }
     if call.name == "grep" {
-        let args = try {
-            std.json.decode<GrepArgs>(call.args_json)?
-        } catch {
-            std.json.Bad { .. } => fail ToolError { tool: "grep", message: "invalid json args" }
-        }
-        let hits = run_grep(args.dir, args.pattern, args.max_matches)?
+        check_args_object("grep", c)?
+        let dir = arg_str(c, "grep", "dir", ".")?
+        let pattern = arg_req_str(c, "grep", "pattern")?
+        let max_matches = arg_u64(c, "grep", "max_matches", 100u64)?
+        let hits = run_grep(dir, pattern, max_matches)?
         return std.text.join(hits, "\n")
     }
     if call.name == "unified_diff" {
-        let args = try {
-            std.json.decode<DiffArgs>(call.args_json)?
-        } catch {
-            std.json.Bad { .. } => fail ToolError { tool: "unified_diff", message: "invalid json args" }
-        }
+        check_args_object("unified_diff", c)?
+        let a = arg_req_str(c, "unified_diff", "a")?
+        let b = arg_req_str(c, "unified_diff", "b")?
+        let label_a = arg_str(c, "unified_diff", "label_a", "a")?
+        let label_b = arg_str(c, "unified_diff", "label_b", "b")?
         return store.unified_diff(store.DiffInput {
-            a: args.a,
-            b: args.b,
-            label_a: args.label_a,
-            label_b: args.label_b,
+            a: a,
+            b: b,
+            label_a: label_a,
+            label_b: label_b,
         })
     }
     fail ToolError { tool: call.name.clone(), message: "unknown tool" }
@@ -607,12 +602,12 @@ pub fn execute_fs_tool(call: ToolCall) -> str needs { std.sys.Fs } fails { ToolE
 
 pub fn execute_agent_tool(call: ToolCall) -> str needs { std.sys.Fs, std.sys.Process } fails { ToolError } {
     if call.name == "bash" {
-        let args = try {
-            std.json.decode<BashArgs>(call.args_json)?
-        } catch {
-            std.json.Bad { .. } => fail ToolError { tool: "bash", message: "invalid json args" }
-        }
-        return run_bash(args.command, args.cwd, args.timeout_ms)?
+        let c = std.json.Cursor.new(std.bytes.of_str(call.args_json))
+        check_args_object("bash", c)?
+        let command = arg_req_str(c, "bash", "command")?
+        let cwd = arg_str(c, "bash", "cwd", "")?
+        let timeout_ms = arg_u64(c, "bash", "timeout_ms", 15000u64)?
+        return run_bash(command, cwd, timeout_ms)?
     }
     execute_fs_tool(call)?
 }

@@ -1,0 +1,720 @@
+/// Backend extensions: single `.lua` files, directories with an `extension.toml` or `plugin.toml`, and packs of both.
+/// Finds them, applies `[extensions]` of `config.toml`, orders them by what they require, says which built-in tools they
+/// hide or replace, and installs and removes them.
+namespace agent
+
+@derive(std.Json, Eq, Show)
+pub struct ExtensionManifest {
+    pub id: str
+    pub name: str
+    pub version: str = "0.1.0"
+    /// `lua` or `command`.
+    pub kind: str = "command"
+    /// The path of the `.lua` script, or the shell command that answers hooks.
+    pub entrypoint: str = ""
+    pub hooks: Vec<str> = []
+    pub tools: Vec<PluginToolDef> = []
+    pub commands: Vec<CommandInfo> = []
+    /// The capabilities or extension ids that must load before this one.
+    pub r#requires: Vec<str> = []
+    /// The capabilities this one offers, besides its own id.
+    pub provides: Vec<str> = []
+    /// Built-in tools the model must not see.
+    pub disable_tools: Vec<str> = []
+    /// Built-in tool name -> the tool in `tools` that takes its place.
+    pub overrides_tool: Map<str, str> = Map.new()
+    /// The extensions of a pack, relative to its directory.
+    pub members: Vec<str> = []
+    /// The full path of a directory of skills; empty when there is none.
+    pub skills_dir: str = ""
+    /// The full path of an `mcp.json`; empty when there is none.
+    pub mcp_config: str = ""
+    pub enabled: bool = true
+    /// `user`, `config` or `workspace`: which root it was found in.
+    pub source: str = "user"
+    /// `<source>:<path>` of the extension with the same id that this one hides; empty when there is none.
+    pub shadowed_from: str = ""
+    /// The directory of the manifest, or the `.lua` file.
+    pub path: str = ""
+    /// The id of the pack that lists this one as a member; empty when none does.
+    pub pack: str = ""
+    /// `[extensions.<id>.settings]` as JSON.
+    pub settings_json: str = "{}"
+}
+
+/// An extension that was found but does not load.
+@derive(std.Json, Eq, Show)
+pub struct SkippedExtension {
+    pub path: str
+    pub reason: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ExtensionScan {
+    /// One per id, disabled ones included.
+    pub extensions: Vec<ExtensionManifest>
+    pub skipped: Vec<SkippedExtension>
+}
+
+// ---- manifests ----
+
+priv const EXTENSION_FILES: [str; 2] = ["extension.toml", PLUGIN_FILE]
+priv const EXTENSION_FILE_MAX_BYTES: u64 = 1048576u64
+priv const LUA_SUFFIX: str = ".lua"
+/// A pack may hold packs, and those only plain extensions.
+priv const MAX_PACK_DEPTH: u64 = 2u64
+/// A single file names no hooks, so it is asked about all that [[LuaPluginPool.call_hook]] knows; an event it has no
+/// function for costs nothing.
+priv const LUA_FILE_HOOKS: [str; 5] = ["before_tool", "after_tool", "before_model", "before_turn", "after_turn"]
+
+/// The id is also a file name under `~/.falq/extensions`, where a leading dot marks what is not an extension.
+priv fn is_extension_id(id: str) -> bool {
+    is_plugin_id(id) && !id.starts_with(".")
+}
+
+/// The array of non-empty strings under `key`; empty when there is none.
+priv fn manifest_strs(t: toml.Value, key: str, dir: str) -> Vec<str> fails { CommandError } {
+    let out: Vec<str> = []
+    match t.get(key) {
+        .None => {}
+        .Some(.Array { items }) => for item in items {
+            if item is .Str(s) && !s.is_empty() {
+                out.push(s.clone())
+            } else {
+                fail manifest_error(dir, "'${key}' must be an array of non-empty strings")
+            }
+        }
+        .Some(_) => fail manifest_error(dir, "'${key}' must be an array of non-empty strings")
+    }
+    out
+}
+
+/// `path` without `.` segments, which must name something inside `dir`.
+priv fn inner_path(path: str, key: str, dir: str) -> str fails { CommandError } {
+    let inner = contained_path(path) catch { ToolError { message, .. } => fail manifest_error(dir, "'${key}': ${message}") }
+    if inner.is_empty() {
+        fail manifest_error(dir, "'${key}': '${path}' is the extension's own directory")
+    }
+    inner
+}
+
+/// The full path of the file or directory under `key`, or "" when there is none.
+priv fn manifest_path(t: toml.Value, key: str, dir: str) -> str fails { CommandError } {
+    let rel = manifest_str(t, key, "", dir)?
+    if rel.is_empty() { "" } else { std.path.join(dir, inner_path(rel, key, dir)?) }
+}
+
+priv fn manifest_commands(t: toml.Value, owner: str, dir: str) -> Vec<CommandInfo> fails { CommandError } {
+    let out: Vec<CommandInfo> = []
+    match t.get("commands") {
+        .None => {}
+        .Some(.Array { items }) => for item in items {
+            let id = manifest_str(item, "id", "", dir)?
+            if id.is_empty() {
+                fail manifest_error(dir, "a command needs an 'id'")
+            }
+            out.push(CommandInfo { id: id, description: manifest_str(item, "description", "", dir)?, owner: owner.clone() })
+        }
+        .Some(_) => fail manifest_error(dir, "'commands' must be [[commands]] tables")
+    }
+    out
+}
+
+priv fn manifest_overrides(t: toml.Value, tools: [PluginToolDef], dir: str) -> Map<str, str> fails { CommandError } {
+    let out: Map<str, str> = Map.new()
+    match t.get("overrides_tool") {
+        .None => {}
+        .Some(.Table { entries }) => for e in entries {
+            if e.value is .Str(own) && tools.any({ d => d.name == own }) {
+                out.insert(e.key.clone(), own.clone())
+            } else {
+                fail manifest_error(dir, "'overrides_tool.${e.key}' must name one of the extension's [[tools]]")
+            }
+        }
+        .Some(_) => fail manifest_error(dir, "'overrides_tool' must be a table")
+    }
+    out
+}
+
+/// Reads the text of an `extension.toml` or `plugin.toml` that lies in `dir`. It takes all that [[parse_plugin_toml]]
+/// takes, and `server` as another name for the `entrypoint` of a `command` extension.
+pub fn parse_extension_toml(raw: str, dir: str) -> ExtensionManifest fails { CommandError } {
+    let base = parse_plugin_toml(raw, dir)?
+    if !is_extension_id(base.id) {
+        fail manifest_error(dir, "'id' must not start with '.'")
+    }
+    let root = try { toml.parse(raw)? } catch { toml.Error { line, msg, .. } => fail manifest_error(dir, "line ${line}: ${msg}") }
+    let server = manifest_str(root, "server", "", dir)?
+    if !server.is_empty() && !base.entrypoint.is_empty() {
+        fail manifest_error(dir, "'server' and 'entrypoint' are the same setting; keep one")
+    }
+    ExtensionManifest {
+        id: base.id.clone(),
+        name: base.name,
+        version: base.version,
+        kind: base.kind,
+        entrypoint: if server.is_empty() { base.entrypoint } else { plugin_command(server, dir)? },
+        hooks: base.hooks,
+        commands: manifest_commands(root, base.id, dir)?,
+        r#requires: manifest_strs(root, "requires", dir)?,
+        provides: manifest_strs(root, "provides", dir)?,
+        disable_tools: manifest_strs(root, "disable_tools", dir)?,
+        overrides_tool: manifest_overrides(root, base.tools, dir)?,
+        members: [inner_path(m, "members", dir)? for m in manifest_strs(root, "members", dir)?],
+        skills_dir: manifest_path(root, "skills_dir", dir)?,
+        mcp_config: manifest_path(root, "mcp_config", dir)?,
+        tools: base.tools,
+        enabled: base.enabled,
+        path: dir.clone(),
+    }
+}
+
+/// The extension that is just the script at `path`, named after the file.
+priv fn lua_file_manifest(path: str) -> ExtensionManifest fails { CommandError } {
+    let file = std.path.file_name(path) ?? ""
+    let id = file[0u64..file.len() - LUA_SUFFIX.len()].clone()
+    if !is_extension_id(id) {
+        fail manifest_error(path, "the file name must be an id: without ':', '/', '..', '=', '__' or whitespace")
+    }
+    ExtensionManifest { id: id.clone(), name: id, kind: LUA_KIND, entrypoint: path.clone(), hooks: LUA_FILE_HOOKS.to_vec(), path: path.clone() }
+}
+
+// ---- discovery ----
+
+/// Where a user's or a workspace's extensions lie.
+pub fn extensions_dir(root: str) -> str {
+    std.path.join(root, ".falq/extensions")
+}
+
+/// What `path` leads to, links followed; `.None` when that does not exist.
+priv fn target_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let real = std.path.resolve(path) catch { std.sys.IoError { .. } => return .None }
+    kind_at(real) ?? .None
+}
+
+/// The manifest in `dir`, `extension.toml` before `plugin.toml`.
+priv fn manifest_file(dir: str) -> Option<str> needs { std.sys.Fs } {
+    for name in EXTENSION_FILES {
+        let file = std.path.join(dir, name)
+        if target_kind(file) == .Some(std.sys.FileKind.File) {
+            return .Some(file)
+        }
+    }
+    .None
+}
+
+priv fn is_lua_file(path: str) -> bool needs { std.sys.Fs } {
+    path.ends_with(LUA_SUFFIX) && target_kind(path) == .Some(std.sys.FileKind.File)
+}
+
+/// The path of `member` of the pack in `dir`, which no symlink may lead out of the pack.
+priv fn member_path(dir: str, member: str) -> str needs { std.sys.Fs } fails { CommandError } {
+    let at = std.path.join(dir, member)
+    if target_kind(at).is_none() {
+        fail manifest_error(dir, "member '${member}' does not exist")
+    }
+    let (pack, real) = try {
+        (std.path.resolve(dir)?, std.path.resolve(at)?)
+    } catch {
+        std.sys.IoError { .. } => fail manifest_error(dir, "cannot resolve member '${member}'")
+    }
+    if !real.starts_with("${pack}/") {
+        fail manifest_error(dir, "member '${member}' leaves the pack's directory")
+    }
+    at
+}
+
+/// The extension at `path`, then the members of a pack, each after the pack that lists it. A pack loads whole or not at
+/// all.
+priv fn load_extension(path: str, depth: u64 = 1u64) -> Vec<ExtensionManifest> needs { std.sys.Fs } fails { CommandError } {
+    if is_lua_file(path) {
+        return [lua_file_manifest(path)?]
+    }
+    let .Some(file) = manifest_file(path) else {
+        fail manifest_error(path, "there is no extension.toml, plugin.toml or .lua file")
+    }
+    let raw = try {
+        std.sys.Fs.read_regular_bounded(std.path.resolve(file)?, EXTENSION_FILE_MAX_BYTES)?.to_str()?
+    } catch {
+        std.sys.IoError { .. } => fail manifest_error(path, "cannot read ${file}")
+        std.Malformed { .. } => fail manifest_error(path, "${file} is not UTF-8 text")
+    }
+    let head = parse_extension_toml(raw, path)?
+    if !head.members.is_empty() && depth > MAX_PACK_DEPTH {
+        fail manifest_error(path, "packs nest at most ${MAX_PACK_DEPTH} deep")
+    }
+    let out: Vec<ExtensionManifest> = [head.clone()]
+    for member in head.members {
+        let inner = load_extension(member_path(path, member)?, depth + 1u64)?
+        for m in move inner {
+            if out.any({ known => known.id == m.id }) {
+                fail manifest_error(path, "the pack holds '${m.id}' twice")
+            }
+            if m.pack.is_empty() {
+                m.pack = head.id.clone()
+            }
+            out.push(m)
+        }
+    }
+    out
+}
+
+/// Every extension directly in `root`, in name order, with those of one id side by side unresolved.
+priv fn scan_extension_root(root: str, source: str) -> ExtensionScan needs { std.sys.Fs } {
+    let found = ExtensionScan { extensions: [], skipped: [] }
+    let entries = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => return found }
+    for e in entries {
+        let path = std.path.join(root, e.name)
+        if e.name.starts_with(".") || !(is_lua_file(path) || manifest_file(path).is_some()) {
+            continue
+        }
+        match try load_extension(path) {
+            .Ok(group) => for m in move group {
+                m.source = source.clone()
+                found.extensions.push(m)
+            }
+            .Err(e) => found.skipped.push(SkippedExtension { path: path, reason: e.message })
+        }
+    }
+    found
+}
+
+/// Adds what `out` has no extension of the same id for. The one already there wins and notes what it hides; a pack that
+/// loses takes its members with it.
+priv fn add_unshadowed(mut out: Vec<ExtensionManifest>, found: [ExtensionManifest]) {
+    let lost: Set<str> = Set.new()
+    for m in found {
+        if m.pack.is_empty() {
+            lost.clear()
+        }
+        if lost.contains(m.pack) {
+            let _ = lost.insert(m.id.clone())
+            continue
+        }
+        let .Some(at) = out.find_index({ known => known.id == m.id }) else {
+            out.push(m.clone())
+            continue
+        }
+        if out[at].shadowed_from.is_empty() {
+            out[at].shadowed_from = "${m.source}:${m.path}"
+        }
+        let _ = lost.insert(m.id.clone())
+    }
+}
+
+/// The directory a `paths` entry names. A relative one belongs to `cwd`, and to nothing without it.
+priv fn config_root(path: str, cwd: str, home: str) -> Option<str> {
+    if path.starts_with("~/") {
+        return if home.is_empty() { .None } else { .Some(std.path.join(home, path[2u64..path.len()].clone())) }
+    }
+    if std.path.is_abs(path) {
+        return .Some(path.clone())
+    }
+    if cwd.is_empty() || path.is_empty() { .None } else { .Some(std.path.normalize(std.path.join(cwd, path))) }
+}
+
+/// Finds the extensions in `<home>/.falq/extensions` and `<home>/.falq/plugins` (`source: "user"`), in each of
+/// `config.paths` (`"config"`), and in `<cwd>/.falq/extensions` (`"workspace"`). The first of an id wins, so a workspace
+/// never replaces what the user installed. Pass an empty `cwd` for a workspace that is not trusted, and then also a `config`
+/// without that workspace's own `config.toml`.
+pub fn scan_extensions(cwd: str, home: str, config: store.ExtensionsConfig) -> ExtensionScan needs { std.sys.Fs } {
+    let roots: Vec<(str, str)> = []
+    if !home.is_empty() {
+        roots.push((extensions_dir(home), "user"))
+        roots.push((plugins_dir(home), "user"))
+    }
+    for p in config.paths {
+        if config_root(p, cwd, home) is .Some(root) {
+            roots.push((root, "config"))
+        }
+    }
+    if !cwd.is_empty() {
+        roots.push((extensions_dir(cwd), "workspace"))
+    }
+    let out = ExtensionScan { extensions: [], skipped: [] }
+    let seen: Set<str> = Set.new()
+    for (root, source) in roots {
+        // One directory under two names would shadow itself.
+        if !seen.insert(std.path.resolve(root) ?? root.clone()) {
+            continue
+        }
+        let found = scan_extension_root(root, source)
+        add_unshadowed(mut out.extensions, found.extensions)
+        for s in found.skipped {
+            out.skipped.push(s.clone())
+        }
+    }
+    configure_extensions(mut out.extensions, config)
+    out
+}
+
+/// Applies the user's settings. `disabled` outranks `enabled = true`, and switching off a pack switches off its members.
+priv fn configure_extensions(mut exts: Vec<ExtensionManifest>, cfg: store.ExtensionsConfig) {
+    let off: Set<str> = Set.new()
+    for e in mut exts {
+        let own = cfg.per_extension.get_cloned(e.id) ?? store.ExtensionSettingsConfig {}
+        e.settings_json = own.settings_json
+        e.enabled = (own.enabled ?? e.enabled) && !cfg.disabled.contains(e.id) && !off.contains(e.pack)
+        if !e.enabled {
+            let _ = off.insert(e.id.clone())
+        }
+    }
+}
+
+/// The `extensions` of [[scan_extensions]].
+pub fn discover_extensions(cwd: str, home: str, config: store.ExtensionsConfig) -> Vec<ExtensionManifest> needs { std.sys.Fs } {
+    scan_extensions(cwd, home, config).extensions
+}
+
+// ---- load order ----
+
+/// `exts` with every enabled extension after those that provide what it requires: a capability in `provides`, or an id.
+/// Disabled ones provide and require nothing. Fails when nothing enabled provides a requirement, or on a cycle.
+pub fn order_extensions(exts: [ExtensionManifest]) -> Vec<ExtensionManifest> fails { CommandError } {
+    let providers: Map<str, Vec<u64>> = Map.new()
+    for i in 0u64..exts.len() {
+        if !exts[i].enabled {
+            continue
+        }
+        let offers = exts[i].provides.clone()
+        offers.push(exts[i].id.clone())
+        for name in offers {
+            let known = providers.get_cloned(name) ?? []
+            known.push(i)
+            providers.insert(name.clone(), known)
+        }
+    }
+    let g: graph.DiGraph<(), ()> = graph.DiGraph.with_capacity<(), ()>(exts.len(), exts.len())
+    try {
+        let nodes: Vec<graph.NodeId> = [g.add_node(())? for _ in exts]
+        for i in 0u64..exts.len() {
+            if !exts[i].enabled {
+                continue
+            }
+            for need in exts[i].r#requires {
+                let .Some(found) = providers.get_cloned(need) else {
+                    fail CommandError { id: exts[i].id.clone(), message: "extension '${exts[i].id}' requires '${need}', which no enabled extension provides" }
+                }
+                for p in found {
+                    if p != i {
+                        let _ = g.add_edge(nodes[p], nodes[i], ())?
+                    }
+                }
+            }
+        }
+        [exts[node.index()].clone() for node in g.toposort()?]
+    } catch {
+        CommandError { id, message } => fail CommandError { id: id, message: message }
+        graph.Error.Cycle { node } => fail CommandError { id: exts[node.index()].id.clone(), message: "extension dependency cycle: ${extension_cycle(g, node, exts)}" }
+        err => fail CommandError { id: "extensions", message: "invalid extension graph: ${std.text.show(err)}" }
+    }
+}
+
+/// One cycle through the strongly connected component of `witness`, as `a requires b requires a`.
+priv fn extension_cycle(g: graph.DiGraph<(), ()>, witness: graph.NodeId, exts: [ExtensionManifest]) -> str {
+    let scc = g.tarjan_scc()
+    let walk: Vec<u64> = []
+    let at = witness
+    // Every node of the component has a successor in it, so the walk comes back to a node it has seen.
+    while !walk.contains(at.index()) {
+        walk.push(at.index())
+        for next in g.neighbors(at) ?? [] {
+            if scc.same_component(next, witness) ?? false {
+                at = next
+                break
+            }
+        }
+    }
+    let start = walk.find_index({ i => i == at.index() }) ?? 0u64
+    let ids = [exts[i].id.clone() for i in walk.slice(start, walk.len())]
+    ids.push(exts[at.index()].id.clone())
+    // An edge leads from the provider to the one that requires it.
+    ids.reverse()
+    std.text.join(ids, " requires ")
+}
+
+// ---- tools ----
+
+/// The built-in tools as the enabled extensions leave them.
+@derive(Eq, Show)
+pub struct ExtensionToolSet {
+    pub specs: Vec<ToolSpec>
+    /// Built-in tool name -> the [[plugin_tool_name]] of the extension tool that runs in its place.
+    pub routes: Map<str, str>
+}
+
+/// Drops every tool of `builtin` that an enabled extension lists in `disable_tools`, whatever another overrides, and
+/// routes those in `overrides_tool` to the extension's own tool; the last one in load order wins. A replaced tool keeps
+/// its name, and also its description and parameters where the extension gives none.
+pub fn apply_extension_tool_overrides(builtin: [ToolSpec], ordered: [ExtensionManifest]) -> ExtensionToolSet {
+    let specs: Vec<ToolSpec> = []
+    let routes: Map<str, str> = Map.new()
+    for tool in builtin {
+        if ordered.any({ e => e.enabled && e.disable_tools.contains(tool.name) }) {
+            continue
+        }
+        let spec = tool.clone()
+        for e in ordered {
+            if !e.enabled {
+                continue
+            }
+            let .Some(own) = e.overrides_tool.get_cloned(tool.name) else { continue }
+            for t in e.tools {
+                if t.name == own {
+                    spec = ToolSpec {
+                        name: tool.name.clone(),
+                        description: if t.description.is_empty() { tool.description.clone() } else { t.description.clone() },
+                        params_json: if t.params_json == NO_PARAMS { tool.params_json.clone() } else { t.params_json.clone() },
+                    }
+                    routes.insert(tool.name.clone(), plugin_tool_name(e.id, own))
+                }
+            }
+        }
+        specs.push(spec)
+    }
+    ExtensionToolSet { specs: specs, routes: routes }
+}
+
+/// The `params_json` of a tool whose manifest gives none.
+priv const NO_PARAMS: str = "{\"type\":\"object\"}"
+
+// ---- hooks ----
+
+pub const HOOK_BEFORE_TOOL: u64 = 1u64
+pub const HOOK_AFTER_TOOL: u64 = 2u64
+pub const HOOK_BEFORE_MODEL: u64 = 4u64
+pub const HOOK_BEFORE_TURN: u64 = 8u64
+pub const HOOK_AFTER_TURN: u64 = 16u64
+pub const HOOK_THREAD_CREATED: u64 = 32u64
+pub const HOOK_DOC_SAVED: u64 = 64u64
+pub const HOOK_WORKSPACE_CHANGED: u64 = 128u64
+priv const HOOK_ALL: u64 = 255u64
+
+/// The bit of an event, spelled `before_tool` or `before:tool`; all of them for `*`, and none for an unknown one.
+pub fn extension_hook_mask(event: str) -> u64 {
+    match hook_event(event) {
+        "before:tool" => HOOK_BEFORE_TOOL
+        "after:tool" => HOOK_AFTER_TOOL
+        "before:model" => HOOK_BEFORE_MODEL
+        "before:turn" => HOOK_BEFORE_TURN
+        "after:turn" => HOOK_AFTER_TURN
+        "thread:created" => HOOK_THREAD_CREATED
+        "doc:saved" => HOOK_DOC_SAVED
+        "workspace:changed" => HOOK_WORKSPACE_CHANGED
+        "*" => HOOK_ALL
+        _ => 0u64
+    }
+}
+
+/// The events that at least one enabled extension listens to.
+pub fn compute_hook_mask(exts: [ExtensionManifest]) -> u64 {
+    let mask: u64 = 0u64
+    for e in exts {
+        if e.enabled {
+            for h in e.hooks {
+                mask |= extension_hook_mask(h)
+            }
+        }
+    }
+    mask
+}
+
+pub fn has_hook(mask: u64, bit: u64) -> bool {
+    (mask & bit) != 0u64
+}
+
+// ---- install and remove ----
+
+/// Makes a new hidden directory next to the installed extensions, so that a rename moves its content into place.
+priv fn open_stage(home: str) -> str needs { std.sys.Fs } fails { CommandError } {
+    if home.is_empty() {
+        fail manifest_error("extensions", "there is no home directory to install to")
+    }
+    let root = extensions_dir(home)
+    let (pid, count) = std.sys.Fs.temp_seed("stage")
+    let stage = std.path.join(root, ".stage-${pid}-${count}")
+    try {
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.create_dir_mode(stage, 0o700u32)?
+    } catch {
+        std.sys.IoError { .. } => fail manifest_error(root, "cannot create ${stage}")
+    }
+    stage
+}
+
+/// The file of the extension in `dir` that `command` runs, when it is one of its own.
+priv fn bundled_script(command: str, dir: str) -> Option<str> {
+    let own = "${shell_word(dir)}/"
+    if !command.starts_with(own) {
+        return .None
+    }
+    let rest = command[own.len()..command.len()].clone()
+    .Some(std.path.join(dir, rest[0u64..rest.find(" ") ?? rest.len()].clone()))
+}
+
+/// Gives the file at `path` execute permission, which archives do not carry.
+priv fn make_executable(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (std.sys.Fs.lstat(path)?.mode & 0o111u16) != 0u16 {
+        return
+    }
+    let bytes = std.sys.Fs.read(path)?
+    let copy = "${path}.new"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(copy), .CreateNew, 0o755u32)?
+    let written = try std.sys.Fs.write_all(fd, bytes)
+    std.sys.Fs.close(move fd)?
+    if written is .Err(e) {
+        fail e
+    }
+    std.sys.Fs.rename(copy, path)?
+}
+
+/// Fails unless all that the manifest names is there and a script compiles.
+priv fn check_extension_files(m: ExtensionManifest) needs { std.sys.Fs } fails { CommandError } {
+    if m.kind == LUA_KIND {
+        try {
+            let _ = lua.compile(std.sys.Fs.read_regular_bounded(m.entrypoint, LUA_PLUGIN_MAX_BYTES)?, LUA_PLUGIN_LIMITS)?
+        } catch {
+            std.sys.IoError { .. } => fail manifest_error(m.id, "cannot read the script of '${m.id}'")
+            lua.Error { message, .. } => fail manifest_error(m.id, "the script of '${m.id}' does not compile: ${message}")
+        }
+    }
+    let commands = [t.command.clone() for t in m.tools]
+    commands.push(m.entrypoint.clone())
+    for c in commands {
+        if m.kind != LUA_KIND && bundled_script(c, m.path) is .Some(script) && (try make_executable(script)) is .Err(_) {
+            fail manifest_error(m.id, "'${m.id}' has no file '${std.path.relative(m.path, script)}'")
+        }
+    }
+    for extra in [m.skills_dir.clone(), m.mcp_config.clone()] {
+        if !extra.is_empty() && target_kind(extra).is_none() {
+            fail manifest_error(m.id, "'${m.id}' has no '${std.path.relative(m.path, extra)}'")
+        }
+    }
+}
+
+/// The extension in `dir`: itself, or the only thing in it, as in an archive with one top-level directory.
+priv fn staged_extension(dir: str) -> str needs { std.sys.Fs } fails { CommandError } {
+    if manifest_file(dir).is_some() {
+        return dir.clone()
+    }
+    let entries = std.sys.Fs.list(dir) ?? []
+    if entries.len() != 1u64 {
+        fail manifest_error("extensions", "there is no extension.toml, plugin.toml or single .lua file in it")
+    }
+    std.path.join(dir, entries[0].name)
+}
+
+/// Checks the extension in `unpacked` and puts it in place in one step. An installed one of the same id stays as it was
+/// until then, and is left in the stage after.
+priv fn activate_extension(home: str, unpacked: str) -> ExtensionManifest needs { std.sys.Fs } fails { CommandError } {
+    let staged = staged_extension(unpacked)?
+    let group = load_extension(staged)?
+    for m in group {
+        check_extension_files(m)?
+    }
+    let root = extensions_dir(home)
+    let id = group[0].id.clone()
+    let dest = std.path.join(root, if is_lua_file(staged) { "${id}${LUA_SUFFIX}" } else { id })
+    for old in scan_extension_root(root, "user").extensions {
+        let replaced = old.path == dest || old.path.starts_with("${dest}/")
+        if !replaced && group.any({ m => m.id == old.id }) {
+            fail manifest_error(id, "'${old.id}' is already installed at ${old.path}; remove that first")
+        }
+    }
+    try {
+        if kind_at(dest)?.is_some() {
+            std.sys.Fs.exchange(staged, dest)?
+        } else {
+            std.sys.Fs.rename(staged, dest)?
+        }
+    } catch {
+        ToolError { message, .. } => fail manifest_error(id, message)
+        std.sys.IoError { .. } => fail manifest_error(id, "cannot move '${id}' to ${dest}")
+    }
+    load_extension(dest)?[0].clone()
+}
+
+/// Installs the `.lua` file or the extension directory at `path` as `<home>/.falq/extensions/<id>`, replacing the one
+/// installed there. Nothing changes when it fails.
+pub fn install_extension_from_path(home: str, path: str) -> ExtensionManifest needs { std.sys.Fs } fails { CommandError } {
+    let from = std.path.resolve(path) catch { std.sys.IoError { .. } => fail manifest_error(path, "'${path}' does not exist") }
+    let single = is_lua_file(path)
+    let members: Vec<ArchiveMember> = []
+    if !single {
+        let total: u64 = 0u64
+        let links = collect_members(from, "", mut members, mut total) catch { ToolError { message, .. } => fail manifest_error(path, message) }
+        if links != 0u64 {
+            fail manifest_error(path, "'${path}' holds ${links} links or special files, which are not installed")
+        }
+    }
+    let stage = open_stage(home)?
+    defer { std.sys.Fs.remove_tree(stage) ?? () }
+    let unpacked = std.path.join(stage, "new")
+    try {
+        std.sys.Fs.make_dir_all(unpacked)?
+        if single {
+            let _ = std.sys.Fs.copy_file(from, std.path.join(unpacked, std.path.file_name(path) ?? ""))?
+        }
+        for m in members {
+            let dest = std.path.join(unpacked, m.path)
+            if m.kind == .Dir {
+                std.sys.Fs.make_dir_all(dest)?
+            } else {
+                let _ = std.sys.Fs.copy_file(std.path.join(from, m.path), dest)?
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => fail manifest_error(path, "cannot copy '${path}'")
+    }
+    activate_extension(home, unpacked)?
+}
+
+/// Installs the extension in a `.zip`, `.tar`, `.tar.gz` or `.tgz` file the way [[install_extension_from_path]] does.
+pub fn install_extension_from_archive(home: str, archive_path: str) -> ExtensionManifest needs { std.sys.Fs } fails { CommandError } {
+    let stage = open_stage(home)?
+    defer { std.sys.Fs.remove_tree(stage) ?? () }
+    let unpacked = std.path.join(stage, "new")
+    let _ = run_archive_tool("extract", archive_path, unpacked) catch { ToolError { message, .. } => fail manifest_error(archive_path, message) }
+    activate_extension(home, unpacked)?
+}
+
+/// Installs a `.lua` file, a directory or an archive.
+pub fn install_extension(home: str, path: str) -> ExtensionManifest needs { std.sys.Fs } fails { CommandError } {
+    match target_kind(path) {
+        .None => fail manifest_error(path, "'${path}' does not exist")
+        .Some(.File) if !path.ends_with(LUA_SUFFIX) => install_extension_from_archive(home, path)?
+        .Some(_) => install_extension_from_path(home, path)?
+    }
+}
+
+/// Removes `id` from `<home>/.falq/extensions` and answers the path it had. One that no longer loads goes by its file
+/// name; a member of a pack goes only with the pack.
+pub fn remove_extension(home: str, id: str) -> str needs { std.sys.Fs } fails { CommandError } {
+    if !is_extension_id(id) {
+        fail manifest_error(id, "'${id}' is not an extension id")
+    }
+    let root = extensions_dir(home)
+    let scan = scan_extension_root(root, "user")
+    let path = ""
+    if scan.extensions.find_index({ e => e.id == id }) is .Some(at) {
+        let found = scan.extensions[at].clone()
+        if !found.pack.is_empty() {
+            fail manifest_error(id, "'${id}' is part of the pack '${found.pack}'; remove that")
+        }
+        path = found.path
+    } else {
+        for s in scan.skipped {
+            if s.path == std.path.join(root, id) || s.path == std.path.join(root, "${id}${LUA_SUFFIX}") {
+                path = s.path.clone()
+            }
+        }
+    }
+    if path.is_empty() {
+        fail manifest_error(id, "'${id}' is not installed in ${root}")
+    }
+    // Gone in one step, and a symlink goes without what it leads to.
+    let stage = open_stage(home)?
+    defer { std.sys.Fs.remove_tree(stage) ?? () }
+    std.sys.Fs.rename(path, std.path.join(stage, "old")) catch { std.sys.IoError { .. } => fail manifest_error(id, "cannot remove ${path}") }
+    path
+}

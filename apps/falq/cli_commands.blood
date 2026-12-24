@@ -52,7 +52,12 @@ priv fn redact_secret(s: str) -> str {
     if s.is_empty() { "" } else { "<redacted>" }
 }
 
-/// `cfg` with API keys and the server access key replaced, for printing.
+/// Settings may hold tokens, so only whether there are any is shown.
+priv fn redact_settings(settings_json: str) -> str {
+    if settings_json == "{}" { "{}" } else { "<redacted>" }
+}
+
+/// `cfg` with API keys, extension settings and the server access key replaced, for printing.
 priv fn redact_config(cfg: store.Config) -> store.Config {
     let out = cfg.clone()
     let providers: Map<str, store.ProviderConfig> = Map.new()
@@ -64,6 +69,13 @@ priv fn redact_config(cfg: store.Config) -> store.Config {
         }
     }
     out.providers = providers
+    let settings: Map<str, store.ExtensionSettingsConfig> = Map.new()
+    for id in cfg.extensions.per_extension.keys_view() {
+        if cfg.extensions.per_extension.lookup_str(id) is .Some(e) {
+            settings.insert(id.clone(), store.ExtensionSettingsConfig { enabled: e.enabled, settings_json: redact_settings(e.settings_json) })
+        }
+    }
+    out.extensions.per_extension = settings
     out.server.access_key = redact_secret(cfg.server.access_key)
     out
 }
@@ -234,6 +246,76 @@ pub fn run_cli_skills(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
             cli_status(cli_print("${summary}\n"))
         }
         _ => cli_usage("usage: falq skills [list] [--json] | falq skills read <name> | falq skills rm <name>")
+    }
+}
+
+priv const EXT_USAGE: str = "usage: falq ext [list] [--json] | falq ext install <file.lua | directory | archive> | falq ext remove <id>"
+
+/// One line per extension in load order, tab-separated.
+priv fn render_extensions(ordered: [agent.ExtensionManifest]) -> str {
+    let s = ""
+    for i in 0u64..ordered.len() {
+        let e = ordered[i].clone()
+        let hooks = if e.hooks.is_empty() { "-" } else { std.text.join(e.hooks, ",") }
+        let tools = if e.tools.is_empty() { "-" } else { std.text.join([t.name.clone() for t in e.tools], ",") }
+        let state = if e.enabled { "enabled" } else { "disabled" }
+        let pack = if e.pack.is_empty() { "" } else { "\tpack=${e.pack}" }
+        let shadows = if e.shadowed_from.is_empty() { "" } else { "\tshadows=${e.shadowed_from}" }
+        s.push("${i + 1u64}\t${e.id}\t${e.version}\t${e.source}\t${state}\thooks=${hooks}\ttools=${tools}${pack}${shadows}\n")
+    }
+    s
+}
+
+/// Lists what is found for the current directory, its own extensions included, which a server loads only when it trusts
+/// the directory. Says what does not load, and why there is no load order when there is none.
+priv fn list_extensions(as_json: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let .Some(cfg) = cli_load_config() else { return 1u8 }
+    let scan = agent.scan_extensions(cli_cwd(), cli_home(), cfg.extensions)
+    for s in scan.skipped {
+        std.sys.Stdio.eprintln("falq: skipped ${s.path}: ${s.reason}")
+    }
+    let ordered: Result<Vec<agent.ExtensionManifest>, agent.CommandError> = try agent.order_extensions(scan.extensions)
+    let rows = match ordered {
+        .Ok(v) => v.clone()
+        .Err(e) => {
+            std.sys.Stdio.eprintln("falq: ${e.message}")
+            scan.extensions.clone()
+        }
+    }
+    let shown = [agent.ExtensionManifest { settings_json: redact_settings(e.settings_json), ..e.clone() } for e in rows]
+    let text = if as_json {
+        "${cli_pretty_json(std.json.encode(shown))}\n"
+    } else if shown.is_empty() {
+        "no extensions found\n"
+    } else {
+        render_extensions(shown)
+    }
+    cli_status(cli_print(text) && ordered.is_ok())
+}
+
+/// `falq ext [list] [--json]`, `falq ext install <path>` and `falq ext remove <id>`.
+pub fn run_cli_ext(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let pos = cli_positionals(args)
+    let verb = pos.get_cloned(0u64) ?? "list"
+    if verb == "list" && pos.len() <= 1u64 {
+        return list_extensions(cli_has_flag(args, "--json"))
+    }
+    if (verb != "install" && verb != "remove") || pos.len() != 2u64 {
+        return cli_usage(EXT_USAGE)
+    }
+    try {
+        let done = if verb == "install" {
+            let e = agent.install_extension(cli_home(), pos[1])?
+            "installed ${e.id} ${e.version} to ${e.path}\n"
+        } else {
+            "removed ${agent.remove_extension(cli_home(), pos[1])?}\n"
+        }
+        cli_status(cli_print(done))
+    } catch {
+        agent.CommandError { message, .. } => {
+            std.sys.Stdio.eprintln("falq: ${message}")
+            1u8
+        }
     }
 }
 

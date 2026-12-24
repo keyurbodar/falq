@@ -77,6 +77,7 @@ pub fn main() -> u8 {
             "config" => run_cli_config(rest.view_of())
             "harnesses" => run_cli_harnesses(rest.view_of())
             "skills" => run_cli_skills(rest.view_of())
+            "ext" => run_cli_ext(rest.view_of())
             "models" => run_cli_models(rest.view_of())
             "mcp" => run_cli_mcp(rest.view_of())
             "vault" => run_cli_vault(rest.view_of())

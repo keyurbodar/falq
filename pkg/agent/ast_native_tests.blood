@@ -227,6 +227,28 @@ test "an installed grammar parses, answers queries and checks edits" {
     }
 }
 
+test "a declaration without a body counts by how its node type ends, and is listed once" {
+    assert decl_form_index("function_definition", BODILESS_DECL_FORMS) == .Some(0u64)
+    assert decl_form_index("function_signature_item", BODILESS_DECL_FORMS) == .Some(2u64)
+    assert decl_form_index("type_spec", BODILESS_DECL_FORMS) == .Some(3u64) && decl_form_index("method_signature", BODILESS_DECL_FORMS) == .Some(4u64)
+    assert decl_form_index("struct_specifier", BODILESS_DECL_FORMS) is .None && decl_form_index("identifier", BODILESS_DECL_FORMS) is .None
+    assert decl_form_index("struct_specifier", [""]) == .Some(0u64)
+
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-bstb")?
+        defer { td.close() ?? () }
+        std.sys.Fs.write("${td.path()}/tiny.bstb", tiny_grammar())?
+        let .Some(lang) = find_grammar("a.tiny", [td.path().clone()])? else { assert false; return }
+        // Every nested definition matches both name queries, and has the same name but its own last line.
+        let n: u64 = 200u64
+        let all = tree_symbols(lang, "one${"\n+ two".repeat(n)}\n")
+        assert all.len() == n
+        for i in 0u64..n {
+            assert all[i].name.starts_with("one") && all[i].start_line == 1u64 && all[i].end_line == n + 1u64 - i && all[i].depth == i
+        }
+    }
+}
+
 test "a grammar that does not load is reported, and never blocks an edit" {
     provide { std.sys.Host } {
         let td = std.r#test.TempDir.with_prefix("falq-bstb")?
@@ -347,5 +369,8 @@ test "a checkpoint's merkle root depends on paths and contents, not on order" {
         std.sys.write_text(b, "3")?
         assert root != checkpoint_merkle_root([a.clone(), b.clone()])?
         assert (try checkpoint_merkle_root(["${a}/missing"])).is_err()
+        // The store's tree is the only Merkle implementation.
+        let leaves: Vec<store.CheckpointLeaf> = [store.CheckpointLeaf { path: b.clone(), digest_hex: store.sha256_hex(std.bytes.of_str("3")) }, store.CheckpointLeaf { path: a.clone(), digest_hex: store.sha256_hex(std.bytes.of_str("1")) }]
+        assert checkpoint_merkle_root([a.clone(), b.clone()])? == store.merkle_root_hex(leaves.view_of())?
     }
 }

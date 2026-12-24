@@ -38,6 +38,39 @@ test "a pdf reads as text, page by page" {
     assert doc_message(try read_pdf_text(std.bytes.of_str("plain text"))).contains("cannot read the pdf")
 }
 
+test "a pdf read takes at most 100 pages and one decode budget for all of them" {
+    let texts = ["p${i}" for i in 1u64..=101u64]
+    let many = tiny_pdf(texts.view_of())
+    let capped = read_pdf_text(many, 1u64, 5000u64)?
+    assert capped.starts_with("[pdf: pages 1-100 of 101]\n") && capped.ends_with("--- page 100 ---\np100") && !capped.contains("page 101")
+    assert read_pdf_text(many, 101u64, 5000u64)? == "[pdf: pages 101-101 of 101]\n--- page 101 ---\np101"
+
+    // Each page's content is 37 bytes: any one fits in 80, three do not.
+    let data = tiny_pdf(["aaaa", "bbbb", "cccc"])
+    let cut = read_pdf_within(data, 1u64, 0u64, 80u64)?
+    assert cut.contains("aaaa") && cut.contains("--- page 2 ---\nbbbb\n[stopped on page 3: ") && !cut.contains("cccc")
+    assert read_pdf_within(data, 3u64, 1u64, 80u64)?.ends_with("--- page 3 ---\ncccc")
+    assert doc_message(try read_pdf_within(data, 1u64, 0u64, 10u64)).contains("cannot read the pdf")
+}
+
+test "a form feed in a pdf's text does not shift page numbers" {
+    let out = read_pdf_text(tiny_pdf(["one\x0cmore", "two"]))?
+    assert out == "[pdf: pages 1-2 of 2]\n--- pages 1-2 ---\none\nmore\n\ntwo"
+}
+
+test "read_tar keeps contents only when asked, and checks the same either way" {
+    let w = tar.Writer.new()
+    let t: Vec<u8> = []
+    w.write_entry(tar.Header.file("a.txt", 5u64), std.bytes.of_str("hello"), mut t)?
+    w.write_entry(tar.Header.dir("d"), [], mut t)?
+    tar.Writer.finish(move w, mut t)?
+    let listed = read_tar(t, false)?
+    let full = read_tar(t, true)?
+    assert listed.len() == 2u64 && listed[0].path == "a.txt" && listed[0].size == 5u64 && listed[0].data.is_empty()
+    assert full.len() == 2u64 && full[0].size == 5u64 && full[0].data == std.bytes.of_str("hello")
+    assert (try read_tar(t.view_of()[0u64..514u64], false)).is_err()
+}
+
 test "a csv preview keeps the header, counts every row and quotes fields" {
     let text = "name,note\nann,\"a, b\"\n\nbob,\"line\nbreak\"\ncid,x\n"
     assert read_csv_preview(text)?.starts_with("[csv: 3 rows, 2 columns; header and rows 1-3]\nname,note")

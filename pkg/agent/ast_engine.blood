@@ -203,15 +203,33 @@ priv fn query_node_text(content: str, node: tree_sitter.QueryNode) -> str {
     std.text.from_utf8_lossy(bytes[node.start_byte.to_u64()..node.end_byte.to_u64()])
 }
 
-/// The declarations `query` captures as `@decl` with their `@name`. A grammar without the fields it asks for has none.
-priv fn push_tree_symbols(lang: tree_sitter.Language, tree: tree_sitter.Tree, content: str, query: str, wants: str, mut out: Vec<AstSymbol>) {
+/// How the node types end that declare something even without a body, the ones that win a tie first. `_specifier` is
+/// not one: without a body, `struct point p` only names a C type.
+priv const BODILESS_DECL_FORMS: [str; 5] = ["_definition", "_declaration", "_item", "_spec", "_signature"]
+
+/// The first of `forms` that `node_type` ends with.
+priv fn decl_form_index(node_type: str, forms: [str]) -> Option<u64> {
+    for i in 0u64..forms.len() {
+        if node_type.ends_with(forms[i]) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Adds the declarations `query` captures as `@decl` with their `@name`, if their node type ends with one of `forms`
+/// and `seen` does not have them yet; those of an earlier form come first. A grammar without the fields the query asks
+/// for has none.
+priv fn push_tree_symbols(lang: tree_sitter.Language, tree: tree_sitter.Tree, content: str, query: str, forms: [str], mut seen: Set<str>, mut out: Vec<AstSymbol>) {
     let q = compile_query(lang, query) catch { tree_sitter.BadQuery { .. } => return }
     let name_id = tree_sitter.query_capture_index_for_name(q, "name")
     let cur = tree_sitter.query_cursor_new()
     tree_sitter.query_cursor_set_match_limit(mut cur, AST_QUERY_MATCH_LIMIT)
     tree_sitter.query_cursor_exec_root(mut cur, tree)
+    let by_form: Vec<Vec<AstSymbol>> = [[] for _ in forms]
     while tree_sitter.query_cursor_next_match(mut cur, q, tree, lang) is .Some(m) {
         let kind = ""
+        let form: u64 = 0u64
         let name = ""
         let start: u64 = 0u64
         let end: u64 = 0u64
@@ -224,7 +242,8 @@ priv fn push_tree_symbols(lang: tree_sitter.Language, tree: tree_sitter.Tree, co
                 col = c.node.start_point.col.to_u64() + 1u64
             } else {
                 let node_type = query_node_type(lang, c.node)
-                if node_type.contains(wants) {
+                if decl_form_index(node_type, forms) is .Some(i) {
+                    form = i
                     kind = node_decl_kind(node_type) ?? ""
                 }
                 start = c.node.start_point.row.to_u64() + 1u64
@@ -234,9 +253,13 @@ priv fn push_tree_symbols(lang: tree_sitter.Language, tree: tree_sitter.Tree, co
         if kind.is_empty() || name.is_empty() {
             continue
         }
-        let end_line = std.num.max(start, end)
-        if !out.any({ s => s.start_line == start && s.end_line == end_line && s.name == name }) {
-            out.push(AstSymbol { kind: kind, name: name, start_line: start, end_line: end_line, col: col })
+        by_form[form].push(AstSymbol { kind: kind, name: name, start_line: start, end_line: std.num.max(start, end), col: col })
+    }
+    for found in by_form {
+        for s in found {
+            if seen.insert("${s.start_line}:${s.end_line}:${s.name}") {
+                out.push(s.clone())
+            }
         }
     }
 }
@@ -244,14 +267,12 @@ priv fn push_tree_symbols(lang: tree_sitter.Language, tree: tree_sitter.Tree, co
 /// The declarations of `content` in document order, from a parse with `lang`.
 pub fn tree_symbols(lang: tree_sitter.Language, content: str) -> Vec<AstSymbol> {
     let tree = parse_source(lang, content)
+    let seen: Set<str> = Set.new()
     let out: Vec<AstSymbol> = []
-    push_tree_symbols(lang, tree, content, "(_ name: (_) @name body: (_)) @decl", "", mut out)
-    // Without a body, `struct point p` only names a C type; other forms, such as signatures, still declare.
-    for kind in ["_definition", "_declaration", "_item", "_spec", "_signature"] {
-        push_tree_symbols(lang, tree, content, "(_ name: (_) @name) @decl", kind, mut out)
-    }
-    push_tree_symbols(lang, tree, content, "(_ declarator: (_) @name) @decl", "function_definition", mut out)
-    push_tree_symbols(lang, tree, content, "(_ type: (_) @name) @decl", "impl_item", mut out)
+    push_tree_symbols(lang, tree, content, "(_ name: (_) @name body: (_)) @decl", [""], mut seen, mut out)
+    push_tree_symbols(lang, tree, content, "(_ name: (_) @name) @decl", BODILESS_DECL_FORMS, mut seen, mut out)
+    push_tree_symbols(lang, tree, content, "(_ declarator: (_) @name) @decl", ["function_definition"], mut seen, mut out)
+    push_tree_symbols(lang, tree, content, "(_ type: (_) @name) @decl", ["impl_item"], mut seen, mut out)
     out.retain { s => s.kind != "type" || !s.name.contains("\n") }
     out.sort_by { a, b =>
         if a.start_line != b.start_line { a.start_line.cmp(b.start_line) } else { b.end_line.cmp(a.end_line) }

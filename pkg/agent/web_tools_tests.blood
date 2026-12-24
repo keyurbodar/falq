@@ -140,11 +140,21 @@ test "is_private_web_host knows every reserved block and leaves its neighbours p
     for host in ["9.255.255.255", "11.0.0.0", "100.63.255.255", "100.128.0.0", "172.15.255.255", "172.32.0.1", "192.167.1.1", "198.20.0.1", "8.8.8.8", "2606:4700::1111", "example.com", "10.example.com"] {
         assert !is_private_web_host(host)
     }
-    let table = reserved_nets()
-    for net in RESERVED_NETS {
-        assert (try trie.IpNet.parse(net)).is_ok()
+    // The first and last address of each RFC 6890 block.
+    for (lo, hi) in [
+        ("0.0.0.0", "0.255.255.255"), ("10.0.0.0", "10.255.255.255"), ("100.64.0.0", "100.127.255.255"), ("127.0.0.0", "127.255.255.255"),
+        ("169.254.0.0", "169.254.255.255"), ("172.16.0.0", "172.31.255.255"), ("192.0.0.0", "192.0.0.255"), ("192.0.2.0", "192.0.2.255"),
+        ("192.168.0.0", "192.168.255.255"), ("198.18.0.0", "198.19.255.255"), ("198.51.100.0", "198.51.100.255"), ("203.0.113.0", "203.0.113.255"),
+        ("224.0.0.0", "239.255.255.255"), ("240.0.0.0", "255.255.255.255"), ("::", "::1"), ("::127.0.0.1", "::255.255.255.255"),
+        ("::ffff:0:0:0", "::ffff:0:ffff:ffff"), ("64:ff9b::1.2.3.4", "64:ff9b::ffff:ffff"), ("64:ff9b:1::", "64:ff9b:1:ffff:ffff:ffff:ffff:ffff"),
+        ("100::", "100::ffff:ffff:ffff:ffff"), ("2001:10::", "2001:1f:ffff::"), ("2001:20::", "2001:2f:ffff::"), ("2001:db8::", "2001:db8:ffff:ffff::1"),
+        ("fc00::", "fdff:ffff::1"), ("fe80::", "febf:ffff::1"), ("fec0::1", "feff:ffff::1"), ("ff00::", "ffff:ffff::1"),
+    ] {
+        assert is_private_web_host(lo) && is_private_web_host(hi) && is_private_web_host("[${hi}]")
     }
-    assert table.len() == RESERVED_NETS.len()
+    for host in ["1.1.1.1", "2606:4700:4700::1111", "192.0.1.0", "192.0.3.0", "198.17.255.255", "198.51.101.0", "203.0.114.0", "223.255.255.255", "64:ff9b:2::1", "100:0:0:1::1", "2001:db9::1", "fbff::1"] {
+        assert !is_private_web_host(host)
+    }
 }
 
 test "run_web_fetch cuts at max_bytes and max_chars without splitting a character" {

@@ -56,36 +56,6 @@ priv fn web_error(tool: str, message: str) -> ToolError {
 
 // ---- web_fetch ----
 
-/// Address blocks that lead to this machine, a private network or nowhere public.
-priv const RESERVED_NETS: [str; 24] = [
-    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
-    "192.0.0.0/24", "192.0.2.0/24", "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24",
-    "224.0.0.0/4", "240.0.0.0/4", "::/128", "::1/128", "100::/64", "2001:db8::/32",
-    "fc00::/7", "fe80::/10", "fec0::/10", "ff00::/8", "2001:10::/28", "2001:20::/28",
-]
-
-priv fn reserved_nets() -> trie.IpTable<()> {
-    let table = trie.IpTable.new<()>()
-    for net in RESERVED_NETS {
-        if (try trie.IpNet.parse(net)) is .Ok(n) {
-            let _ = table.insert(n, ())
-        }
-    }
-    table
-}
-
-/// Whether `host` is an address literal in one of [[RESERVED_NETS]].
-priv fn is_reserved_address(host: str) -> bool {
-    let ip: std.sys.IpAddr = if (try std.sys.Ipv4Addr.parse(host)) is .Ok(v4) {
-        .V4(v4)
-    } else if (try std.sys.Ipv6Addr.parse(host)) is .Ok(v6) {
-        .V6(v6)
-    } else {
-        return false
-    }
-    reserved_nets().longest_prefix_view(ip) is .Some(_)
-}
-
 /// Whether `host` names this machine or a private network by its spelling alone. A public name
 /// that resolves to a private address is caught when it is dialed; see `run_web_fetch_pinned`.
 pub fn is_private_web_host(host: str) -> bool {
@@ -101,7 +71,6 @@ pub fn is_private_web_host(host: str) -> bool {
         || h.ends_with(".localhost")
         || h.ends_with(".local")
         || h.ends_with(".internal")
-        || is_reserved_address(h)
         || http.is_private(h)
 }
 

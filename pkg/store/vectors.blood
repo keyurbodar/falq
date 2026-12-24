@@ -39,6 +39,7 @@ pub struct VectorCache {
     priv seeded: bool = false
     pub max_entries: u64
     priv evict_cursor: u64 = 0u64
+    priv upsert_count: u64 = 0u64
     /// Below this many entries [[VectorCache.rebuild_ivf]] builds nothing and every search is exact.
     pub ivf_min_entries: u64 = DEFAULT_IVF_MIN_ENTRIES
     /// How many IVF cells a search scans. At or above the number of cells, every search is exact.
@@ -150,13 +151,16 @@ priv const CONTENT_BLOOM_MAX_ITEMS: u64 = 1_048_576u64
 
 /// Remembers content in one cache line per lookup (`sketch.Bloom`), ignoring case and spacing. Something
 /// inserted is always found; about 1% of new content is reported too while within `expected_items`.
+/// Takes no memory for its bits until the first insert.
 pub struct ContentBloomFilter {
-    priv bloom: Option<sketch.Bloom>
+    priv bloom: Option<sketch.Bloom> = .None
+    priv expected_items: u64
+    priv used: bool = false
 }
 
 pub fn ContentBloomFilter.new(expected_items: u64) -> ContentBloomFilter {
     let items = std.num.min(std.num.max(expected_items, 1u64), CONTENT_BLOOM_MAX_ITEMS)
-    ContentBloomFilter { bloom: (try sketch.Bloom.with_fpr(items, CONTENT_BLOOM_FPR, 0u64)).ok() }
+    ContentBloomFilter { expected_items: items }
 }
 
 priv fn content_hash(content: str) -> u64 {
@@ -165,6 +169,10 @@ priv fn content_hash(content: str) -> u64 {
 }
 
 pub fn ContentBloomFilter.insert(mut f: ContentBloomFilter, content: str) {
+    if !f.used {
+        f.used = true
+        f.bloom = (try sketch.Bloom.with_fpr(f.expected_items, CONTENT_BLOOM_FPR, 0u64)).ok()
+    }
     if f.bloom.take() is .Some(bloom) {
         bloom.insert_hash(content_hash(content))
         f.bloom = .Some(move bloom)
@@ -175,7 +183,7 @@ pub fn ContentBloomFilter.insert(mut f: ContentBloomFilter, content: str) {
 pub fn ContentBloomFilter.may_contain(f: ContentBloomFilter, content: str) -> bool {
     match f.bloom {
         .Some(bloom) => bloom.contains_hash(content_hash(content))
-        .None => true
+        .None => f.used
     }
 }
 
@@ -301,6 +309,12 @@ pub fn VectorCache.len(c: VectorCache) -> u64 {
     c.entries.len()
 }
 
+/// How many upserts the cache has taken, replacements and evicted entries included. Unlike [[VectorCache.len]] it
+/// keeps growing once the cache is full, so it tells when an index has gone stale.
+pub fn VectorCache.total_upserts(c: VectorCache) -> u64 {
+    c.upsert_count
+}
+
 pub fn VectorCache.contains(c: VectorCache, id: str) -> bool {
     c.index.contains(id)
 }
@@ -320,6 +334,7 @@ pub fn VectorCache.upsert(mut c: VectorCache, rec: VectorRecord) {
     let norm = f32_norm(rec.vector.view_of())
     let entry = CachedVector { record: rec.clone(), norm: norm }
     c.seen.insert(rec.content)
+    c.upsert_count += 1u64
     if c.index.get_cloned(rec.id) is .Some(pos) && pos < c.entries.len() {
         let _ = std.mem.replace(mut c.entries[pos], move entry)
         c.ivf.place(pos, rec.vector.view_of(), norm)
@@ -343,35 +358,81 @@ pub fn VectorCache.upsert(mut c: VectorCache, rec: VectorRecord) {
     c.ivf.place(pos, rec.vector.view_of(), norm)
 }
 
-/// Groups the entries around `k` k-means centroids (0 picks the square root of the entry count) so searches
-/// scan only the nearest cells. Turns the index off below `ivf_min_entries`. Later upserts join the cell they
-/// are nearest to; rebuild once the cache has changed a lot.
-pub fn VectorCache.rebuild_ivf(mut c: VectorCache, k: u64 = 0u64, max_iters: u64 = DEFAULT_IVF_ITERS) needs { std.tasks.Tasks } fails { kmeans.Error } {
-    c.ivf = IvfIndex {}
+/// What k-means learns an index from, copied out of a cache so that training needs no lock on it.
+pub struct IvfTrainingSnapshot {
+    priv dims: u64
+    /// How many entries of the cache an index over `dims` can rank.
+    priv usable: u64
+    /// Row-major unit vectors.
+    priv rows: Vec<f32>
+}
+
+/// Row-major unit centroids of `dims` values each.
+pub struct TrainedIvfCentroids {
+    priv dims: u64
+    priv centroids: Vec<f32>
+}
+
+/// How many cells an index over `usable` vectors gets when `k` are asked for; 0 asks for the square root.
+priv fn ivf_cell_count(usable: u64, k: u64) -> u64 {
+    std.num.min(if k == 0u64 { std.u64.isqrt(usable) } else { k }, usable)
+}
+
+/// Step 1 of 3 of an index rebuild: copies a sample of the entries, enough to train `k` cells (0 = the default
+/// number). `.None` below `ivf_min_entries` or without a vector to rank. Hold the cache's lock for this step and for
+/// [[VectorCache.install_ivf]], but not for [[train_ivf_centroids]] between them.
+pub fn VectorCache.snapshot_ivf_training(c: VectorCache, k: u64 = 0u64) -> Option<IvfTrainingSnapshot> {
     if c.entries.len() < c.ivf_min_entries {
-        return
+        return .None
     }
     let lens = [e.record.vector.len() for e in c.entries]
     let dims = most_common_dims(lens.view_of())
     let usable = [i for i in 0u64..c.entries.len() if is_indexable(c.entries[i].record.vector.view_of(), c.entries[i].norm, dims)]
     if usable.is_empty() {
-        return
+        return .None
     }
-    let want = if k == 0u64 { std.u64.isqrt(usable.len()) } else { k }
-    let cells = std.num.min(want, usable.len())
-    let train = std.num.min(usable.len(), cells * IVF_TRAIN_ROWS_PER_CELL)
+    let train = std.num.min(usable.len(), ivf_cell_count(usable.len(), k).saturating_mul(IVF_TRAIN_ROWS_PER_CELL))
     let rows: Vec<f32> = Vec.with_capacity(train * dims)
     for t in 0u64..train {
         // Spread over the whole cache, which is ordered by age.
         let slot = usable[t * usable.len() / train]
         push_unit_row(mut rows, c.entries[slot].record.vector.view_of(), c.entries[slot].norm)
     }
-    let model = fit_unit_rows(rows.view_of(), dims, cells, max_iters)?
-    let ix = IvfIndex { dims: dims, centroids: unit_centroids(model), cells: [[] for _ in 0u64..cells + 1u64] }
+    .Some(IvfTrainingSnapshot { dims: dims, usable: usable.len(), rows: rows })
+}
+
+/// Step 2 of 3, the slow one: `k` k-means centroids of `snap` (0 picks the square root of the number of vectors the
+/// cache can rank). Needs no cache, so call it without a lock.
+pub fn train_ivf_centroids(snap: IvfTrainingSnapshot, k: u64 = 0u64, max_iters: u64 = 20u64) -> TrainedIvfCentroids needs { std.tasks.Tasks } fails { kmeans.Error } {
+    let cells = std.num.min(ivf_cell_count(snap.usable, k), snap.rows.len() / snap.dims)
+    let model = fit_unit_rows(snap.rows.view_of(), snap.dims, cells, max_iters)?
+    TrainedIvfCentroids { dims: snap.dims, centroids: unit_centroids(model) }
+}
+
+/// Step 3 of 3: lists every entry the cache has now, also those that came after the snapshot, under its nearest
+/// centroid and searches by that index from here on. Answers `false`, keeping the index there was, when the centroids
+/// can rank none of the entries.
+pub fn VectorCache.install_ivf(mut c: VectorCache, centroids: TrainedIvfCentroids) -> bool {
+    let cells = centroids.centroids.len() / centroids.dims
+    let ix = IvfIndex { dims: centroids.dims, centroids: centroids.centroids.clone(), cells: [[] for _ in 0u64..cells + 1u64] }
     for i in 0u64..c.entries.len() {
         ix.place(i, c.entries[i].record.vector.view_of(), c.entries[i].norm)
     }
+    if ix.cells[cells].len() == c.entries.len() {
+        return false
+    }
     c.ivf = move ix
+    true
+}
+
+/// Groups the entries around `k` k-means centroids (0 picks the square root of the entry count) so searches
+/// scan only the nearest cells. Turns the index off below `ivf_min_entries`. Later upserts join the cell they
+/// are nearest to; rebuild once the cache has changed a lot. A cache behind a lock should take the three steps
+/// itself, starting with [[VectorCache.snapshot_ivf_training]], so that recall does not wait for the training.
+pub fn VectorCache.rebuild_ivf(mut c: VectorCache, k: u64 = 0u64, max_iters: u64 = DEFAULT_IVF_ITERS) needs { std.tasks.Tasks } fails { kmeans.Error } {
+    c.ivf = IvfIndex {}
+    let .Some(snap) = c.snapshot_ivf_training(k) else { return }
+    let _ = c.install_ivf(train_ivf_centroids(snap, k, max_iters)?)
 }
 
 /// The best `cap` scores seen so far.

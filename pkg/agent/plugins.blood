@@ -393,7 +393,8 @@ pub struct BeforeToolDecision {
 
 /// Reads what a `before_tool` hook printed. Only a JSON object that says `block` stops the call: a hook that prints
 /// nothing, or anything else, allows it. New arguments come as an object in `updated_args`, or as its text in
-/// `updated_args_json`; anything but an object is ignored.
+/// `updated_args_json`; anything but an object is ignored. They are encoded afresh, so that no escape such as `\u005b`
+/// hides text from a check that reads them.
 pub fn parse_before_tool_decision(stdout: str) -> BeforeToolDecision {
     let said = std.json.Value.parse(stdout) catch { std.json.Bad { .. } => return BeforeToolDecision {} }
     let reason = json_text(said, "reason")
@@ -401,6 +402,6 @@ pub fn parse_before_tool_decision(stdout: str) -> BeforeToolDecision {
         return BeforeToolDecision { decision: "block", reason: if reason.is_empty() { "blocked by plugin hook" } else { reason } }
     }
     let updated = if said.get_view("updated_args") is .Some(args) { args.encode() } else { json_text(said, "updated_args_json") }
-    let is_object = (try std.json.Value.parse(updated)) is .Ok(v) && v.is_object()
-    BeforeToolDecision { reason: reason, updated_args_json: if is_object { updated } else { "" } }
+    let canonical = if (try std.json.Value.parse(updated)) is .Ok(v) && v.is_object() { v.encode() } else { "" }
+    BeforeToolDecision { reason: reason, updated_args_json: canonical }
 }

@@ -105,6 +105,48 @@ test "the IVF index follows updates, evictions and vectors no centroid can rank"
     }
 }
 
+test "an index trains on a snapshot while the cache goes on changing" {
+    provide { std.tasks.PoolTasks } {
+        let dims: u64 = 16u64
+        let vc = topic_cache(8u64, 10u64, dims)
+        let .Some(snap) = vc.snapshot_ivf_training() else { assert false; return }
+        // The cache is full, so each of these evicts an entry the snapshot has.
+        let probe = topic_vector(3u64, 55_555u64, dims)
+        vc.upsert(VectorRecord { id: "late", content: "late", vector: probe.clone() })
+        vc.upsert(VectorRecord { id: "small", content: "other model", vector: [1.0f32, 0.0f32] })
+        let trained = train_ivf_centroids(snap)?
+        assert vc.ivf_cells() == 0u64 && vc.install_ivf(trained) && vc.ivf_cells() == 8u64
+        vc.nprobe = 1u64
+        assert vc.search(probe.view_of(), 1u64)[0].record.id == "late"
+        let small: Vec<f32> = [1.0f32, 0.0f32]
+        assert hit_ids(vc.search(small.view_of(), 3u64).view_of()) == ["small"]
+        assert vc.search(probe.view_of(), 80u64).len() <= 79u64
+
+        // Centroids of another size rank nothing here, and leave the index as it is.
+        let other = topic_cache(2u64, 10u64, 4u64)
+        let .Some(narrow) = other.snapshot_ivf_training(2u64) else { assert false; return }
+        assert !vc.install_ivf(train_ivf_centroids(narrow, 2u64)?) && vc.ivf_cells() == 8u64
+        vc.ivf_min_entries = 81u64
+        assert vc.snapshot_ivf_training() is .None && VectorCache.new().snapshot_ivf_training() is .None
+    }
+}
+
+test "total_upserts goes on counting when a full cache evicts" {
+    provide { std.sys.Host } {
+        let vc = VectorCache.new(2u64)
+        assert vc.total_upserts() == 0u64
+        for i in 0u64..5u64 {
+            vc.upsert(VectorRecord { id: "v${i}", content: "c${i}", vector: [1.0f32] })
+        }
+        vc.upsert(VectorRecord { id: "v4", content: "again", vector: [1.0f32] })
+        assert vc.len() == 2u64 && vc.total_upserts() == 6u64
+        let db = Store.open_memory()?
+        defer { db.close() }
+        db.upsert_memory_vector(VectorRecord { id: "stored", content: "s", vector: [1.0f32] })?
+        assert vc.warm_from_store(mut db)? == 1u64 && vc.total_upserts() == 7u64
+    }
+}
+
 test "a warmed cache builds its IVF index only from ivf_min_entries on" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let db = Store.open_memory()?
@@ -149,7 +191,7 @@ test "cluster_archival_memories puts each topic in its own cluster" {
 
 test "the content Bloom filter has no false negatives and rejects nearly all unseen content" {
     let f = ContentBloomFilter.new(2_000u64)
-    assert !f.may_contain("memory 0")
+    assert !f.may_contain("memory 0") && f.bloom is .None
     for i in 0u64..2_000u64 {
         f.insert("Memory ${i} about deploys")
     }
@@ -163,7 +205,7 @@ test "the content Bloom filter has no false negatives and rejects nearly all uns
     assert false_hits < 60u64
 
     let vc = VectorCache.new(1u64)
-    assert !vc.may_contain_content("first")
+    assert !vc.may_contain_content("first") && vc.seen.bloom is .None
     vc.upsert(VectorRecord { id: "a", content: "first", vector: [1.0f32] })
     vc.upsert(VectorRecord { id: "b", content: "second", vector: [1.0f32] })
     assert !vc.contains("a") && vc.may_contain_content("first") && vc.may_contain_content("second") && !vc.may_contain_content("third")
@@ -245,13 +287,18 @@ test "PrivateIpTable covers private IPv4 and IPv6 ranges to their edges and lets
     for ip in [
         "10.0.0.0", "10.255.255.255", "172.16.0.1", "172.31.255.255", "192.168.1.1", "127.0.0.1", "127.255.0.1",
         "169.254.169.254", "100.64.0.1", "100.127.255.255", "0.0.0.0", "::", "::1", "fe80::1", "febf::1", "fc00::1",
-        "fdff::1", "::ffff:10.0.0.1", "::ffff:127.0.0.1",
+        "fdff::1", "::ffff:10.0.0.1", "::ffff:127.0.0.1", "0.255.255.255", "192.0.0.0", "192.0.0.255", "192.0.2.1",
+        "198.18.0.1", "198.19.255.255", "198.51.100.7", "203.0.113.255", "224.0.0.1", "239.255.255.255", "240.0.0.1",
+        "255.255.255.255", "::127.0.0.1", "::ffff:0:10.0.0.1", "64:ff9b::1.2.3.4", "64:ff9b:1::1", "64:ff9b:1:ffff::1",
+        "100::1", "2001:db8::1", "2001:db8:ffff::1", "fec0::1", "feff::1", "ff00::", "ff02::1", "::ffff:224.0.0.1",
     ] {
         assert t.is_private_ip(ip)
     }
     for ip in [
         "1.1.1.1", "8.8.8.8", "2606:4700:4700::1111", "9.255.255.255", "11.0.0.0", "172.15.255.255", "172.32.0.0",
-        "100.63.255.255", "100.128.0.0", "192.167.255.255", "192.169.0.0", "169.253.0.1", "fec0::1", "::ffff:8.8.8.8",
+        "100.63.255.255", "100.128.0.0", "192.167.255.255", "192.169.0.0", "169.253.0.1", "::ffff:8.8.8.8",
+        "1.0.0.0", "192.0.1.0", "192.0.3.0", "198.17.255.255", "198.20.0.0", "198.51.101.0", "203.0.114.0",
+        "223.255.255.255", "64:ff9b:2::1", "64:ff9b::1:0:0", "100:0:0:1::1", "2001:db9::1", "fbff::1", "::1:0:0:0:0",
     ] {
         assert !t.is_private_ip(ip)
     }

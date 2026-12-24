@@ -526,9 +526,9 @@ pub fn read_file(
             fail ToolError { tool: "read_file", message: "a pdf is read by page: use offset and limit" }
         }
         let data = try {
-            std.sys.Fs.read(path)?
+            std.sys.Fs.read_regular_bounded(path, PDF_MAX_FILE_BYTES)?
         } catch {
-            std.sys.IoError { .. } => fail ToolError { tool: "read_file", message: "failed to read file" }
+            std.sys.IoError { .. } => fail ToolError { tool: "read_file", message: "failed to read file (limit ${PDF_MAX_FILE_BYTES} bytes for a pdf)" }
         }
         return read_pdf_text(data.view_of(), offset, limit)?
     }
@@ -551,26 +551,24 @@ pub fn read_file(
 /// The Merkle root of the files at `paths`, as hex: the same for the same paths and contents in any order. Two equal
 /// roots prove that nothing in the set changed between them.
 pub fn checkpoint_merkle_root(paths: [str]) -> str needs { std.sys.Fs } fails { ToolError } {
-    let sorted = [p.clone() for p in paths]
-    sorted.sort()
-    let hasher = merkle.RootHasher.new(merkle.HashAlg.Sha256)
-    for i in 0u64..sorted.len() {
-        if i > 0u64 && sorted[i] == sorted[i - 1u64] {
+    let seen: Set<str> = Set.new()
+    let leaves: Vec<store.CheckpointLeaf> = []
+    for p in paths {
+        if !seen.insert(p.clone()) {
             continue
         }
         let data = try {
-            std.sys.Fs.read(sorted[i])?
+            std.sys.Fs.read(p)?
         } catch {
-            std.sys.IoError { .. } => fail ToolError { tool: "checkpoint", message: "failed to read '${sorted[i]}'" }
+            std.sys.IoError { .. } => fail ToolError { tool: "checkpoint", message: "failed to read '${p}'" }
         }
-        // No path holds a NUL, so the path and the content cannot run together.
-        let leaf = std.bytes.Bytes.new()
-        leaf.push_str(sorted[i])
-        leaf.push_byte(0u8)
-        leaf.push_bytes(data.view_of())
-        hasher.push_leaf(leaf.view_of())
+        leaves.push(store.CheckpointLeaf { path: p.clone(), digest_hex: store.sha256_hex(data.view_of()) })
     }
-    hasher.root().to_hex()
+    try {
+        store.merkle_root_hex(leaves.view_of())?
+    } catch {
+        err => fail ToolError { tool: "checkpoint", message: "cannot hash the checkpoint: ${std.text.show(err)}" }
+    }
 }
 
 priv fn run_hashline_edit_tool(a: ToolArgsCursor, grammar_dirs: [str]) -> str needs { std.sys.Fs } fails { ToolError } {

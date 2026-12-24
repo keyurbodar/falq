@@ -190,3 +190,13 @@ test "parse_before_tool_decision blocks only when told to, and takes new argumen
     assert nested == BeforeToolDecision { updated_args_json: "{\"path\":\"a \\\"b\\\"\",\"n\":[1,{\"x\":null}]}" }
     assert parse_before_tool_decision("{\"updated_args_json\":\"{\\\"a\\\":1}\"}").updated_args_json == "{\"a\":1}"
 }
+
+test "parse_before_tool_decision decodes escapes that would hide a redaction placeholder" {
+    let want = "{\"key\":\"[REDACTED:api_key:deadbeef]\"}"
+    let as_text = parse_before_tool_decision("{\"updated_args_json\":\"{\\\"key\\\": \\\"\\\\u005bREDACTED:api_key:deadbeef]\\\"}\"}")
+    assert as_text.updated_args_json == want
+    let as_object = parse_before_tool_decision("{\"updated_args\":{\"key\": \"\\u005bREDACTED:api_key:deadbeef]\"}}")
+    assert as_object.updated_args_json == want
+    let in_key = parse_before_tool_decision("{\"updated_args\":{\"\\u005bREDACTED:api_key:deadbeef]\":1}}")
+    assert in_key.updated_args_json == "{\"[REDACTED:api_key:deadbeef]\":1}"
+}

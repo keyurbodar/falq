@@ -164,19 +164,14 @@ pub fn new_sharded_api_limiter(rps: u64, burst: u64, max_keys: u64) -> ratelimit
     ratelimit.ShardedKeyedLimiter.with_capacity<str>(config, max_keys)?
 }
 
-/// RFC 1918, loopback, link-local, CGNAT, ULA and the unspecified addresses, which reach this host.
-priv const PRIVATE_CIDRS: [str; 11] = [
-    "0.0.0.0/8",
-    "10.0.0.0/8",
-    "100.64.0.0/10",
-    "127.0.0.0/8",
-    "169.254.0.0/16",
-    "172.16.0.0/12",
-    "192.168.0.0/16",
-    "::/128",
-    "::1/128",
-    "fc00::/7",
-    "fe80::/10",
+/// The RFC 6890 blocks that lead to this host, a private network or nowhere public, and the IPv6 blocks that embed
+/// an IPv4 address. IPv4-mapped addresses are not here: [[unmap_ipv4]] judges them as IPv4.
+priv const PRIVATE_CIDRS: [str; 26] = [
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
+    "192.0.0.0/24", "192.0.2.0/24", "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24",
+    "224.0.0.0/4", "240.0.0.0/4",
+    "::/128", "::1/128", "::/96", "::ffff:0:0:0/96", "64:ff9b::/96", "64:ff9b:1::/48",
+    "100::/64", "2001:db8::/32", "fc00::/7", "fe80::/10", "fec0::/10", "ff00::/8",
 ]
 
 /// Longest-prefix table of the addresses a fetch must not reach. Each value says whether its CIDR is private.

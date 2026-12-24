@@ -179,7 +179,7 @@ pub layer FalqApiLive(
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
     terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
     subagents: std.sync.Shared<std.sync.Mutex<agent.SubagentHubState>>,
-): FalqApi needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, pty.PtySys, std.os.Libc, std.tasks.Tasks, http.Call, agent.Llm, agent.ToolRunner, agent.NodeTunnel } {
+): FalqApi needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, pty.PtySys, std.os.Libc, std.tasks.Tasks, http.Call, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.AcpSessions, agent.McpTools } {
     fn health() -> HealthReply {
         HealthReply {
             status: "ok",
@@ -202,7 +202,7 @@ pub layer FalqApiLive(
                 path: "builtin",
             },
             agent.probe_harness_binary("claude", "claude-stream-json", "claude"),
-            agent.probe_harness_binary("codex", "acp-jsonrpc", "codex"),
+            agent.probe_harness_binary("codex", "acp-jsonrpc", "codex-acp"),
             agent.probe_harness_binary("opencode", "acp-jsonrpc", "opencode"),
             agent.probe_harness_binary("antigravity", "acp-jsonrpc", "antigravity-acp"),
         ]
@@ -280,6 +280,7 @@ pub layer FalqApiLive(
                 err => std.text.show(err)
             }
         })
+        agent.AcpSessions.close_thread(id)
         OkReply { ok: err_msg.is_empty(), error: err_msg }
     }
 
@@ -424,52 +425,21 @@ pub layer FalqApiLive(
             })
         }
 
-        let run_res: Result<agent.TurnOutcome, agent.LlmError> = if target_harness == "claude" {
-            let sid = if thr_opt is .Some(t) {
-                agent.get_provider_session(t.provider_session_ids_json, "claude") ?? ""
-            } else {
-                ""
-            }
-            let claude_res = try agent.run_claude_cli(agent.ClaudeRunRequest {
-                prompt: effective_prompt,
-                session_id: sid,
-                cwd: thr_cwd,
-                model: body.model.clone(),
-                timeout_ms: 120000u64,
-            })
-            match claude_res {
-                .Ok(cr) => {
-                    if !cr.provider_session_id.is_empty() {
-                        if thr_opt is .Some(t) {
-                            let updated_t = t.clone()
-                            updated_t.harness = "claude"
-                            updated_t.provider_session_ids_json = agent.set_provider_session(
-                                updated_t.provider_session_ids_json,
-                                "claude",
-                                cr.provider_session_id,
-                            )
-                            let _ = std.sync.Shared.with_mutex<store.Store, bool>(db_ref, |mut s: store.Store| -> bool {
-                                try {
-                                    s.upsert_thread(updated_t.clone())?
-                                    true
-                                } catch {
-                                    err => {
-                                        let _ = err
-                                        false
-                                    }
-                                }
-                            })
-                        }
-                    }
-                    .Ok(agent.TurnOutcome {
-                        text: cr.text,
-                        steps: 1u64,
-                        usage: cr.usage,
-                        messages: [],
-                    })
-                }
-                .Err(e) => .Err(e)
-            }
+        let run_res: Result<agent.TurnOutcome, agent.LlmError> = if is_external_harness(target_harness) {
+            try run_external_turn(
+                ExternalTurn {
+                    harness: target_harness.clone(),
+                    thread_id: id.clone(),
+                    cwd: thr_cwd,
+                    thread: thr_opt.clone(),
+                    op_id: body.op_id.clone(),
+                    prompt: effective_prompt,
+                    model: body.model.clone(),
+                    interaction_mode: body.interaction_mode.clone(),
+                },
+                db_ref,
+                hub,
+            )
         } else if !remote_machine.is_empty() {
             let now_sec = now_ms / 1000i64
             let node_tok = try {
@@ -576,7 +546,7 @@ pub layer FalqApiLive(
                             id: turn_id.clone(),
                             thread_id: id.clone(),
                             op_id: body.op_id.clone(),
-                            phase: "failed",
+                            phase: if llm_err.status == 499u64 { "cancelled" } else { "failed" },
                             prompt: body.prompt.clone(),
                             attempts: 1i64,
                             max_attempts: 3i64,

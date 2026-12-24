@@ -10,9 +10,6 @@ pub const TUNNEL_METHOD_FS_WRITE: str = "fs.write"
 pub const TUNNEL_METHOD_SCM_DIFF: str = "scm.diff"
 pub const TUNNEL_METHOD_SYS_STATS: str = "sys.stats"
 
-/// Raw bytes carried by one `pty.input` / `pty.output` frame; larger writes are split by the sender.
-pub const TUNNEL_PTY_CHUNK_BYTES: u64 = 16384u64
-
 @derive(std.Json, Eq, Show)
 pub struct TunnelRpcRequest {
     pub method: str

@@ -1,0 +1,52 @@
+/// Loads `mcp.json` and brings its servers up beside the reactor.
+namespace falq
+
+/// Reads the configured servers. A missing file means none; a broken one is logged and ignored, so
+/// a typo there cannot keep the server from starting.
+pub fn load_mcp_specs(path: str) -> Vec<(str, agent.McpServerSpec)> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind != .NotFound {
+                log_mcp(.Warn, "cannot read ${path}")
+            }
+            return []
+        }
+        _ => {
+            log_mcp(.Warn, "${path} is not valid utf-8")
+            return []
+        }
+    }
+    try {
+        agent.parse_mcp_config(text)?
+    } catch {
+        agent.McpError { message } => {
+            log_mcp(.Warn, "${path}: ${message}")
+            []
+        }
+    }
+}
+
+/// Connects every configured server and stores its tools. A server that fails is logged and tried
+/// again when one of its tools is called.
+pub fn connect_mcp_servers(
+    state: std.sync.Shared<std.sync.Mutex<agent.McpClientState>>,
+    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    vault_key: [u8],
+    fetch: http.ClientFetchConfig,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns } {
+    provide { agent.VaultSecrets(db_ref, vault_key.to_vec()), http.DnsLookup, http.ClientFetch(fetch), http.Call.FromClient } {
+        for name in std.sync.Shared.with_mutex<agent.McpClientState, Vec<str>>(state, { mut st => st.names() }) {
+            let synced: Result<u64, agent.McpError> = try agent.sync_mcp_server(state, db_ref, name)
+            match synced {
+                .Ok(n) => log_mcp(.Info, "mcp server '${name}' connected with ${n} tool(s)")
+                .Err(e) => log_mcp(.Warn, "mcp server '${name}' failed: ${e.message}")
+            }
+        }
+    }
+}
+
+priv fn log_mcp(level: std.log.Level, msg: str) needs { std.sys.Clock, std.sys.Stdio } {
+    std.sys.Stdio.eprintln(format_structured_log(level, msg, "falq.mcp", std.sys.Clock.wall().ns))
+}

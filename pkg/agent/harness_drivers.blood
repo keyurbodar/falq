@@ -1,4 +1,5 @@
-/// External harness drivers: ACP JSON-RPC 2.0 (`pkg/jsonrpc`), Claude `stream-json` subprocess runner, binary probing, and mid-session handoff.
+/// External harness drivers: the live-streaming Claude `stream-json` runner, binary probing, and mid-session handoff.
+/// ACP harnesses run through [[run_acp_turn]].
 namespace agent
 
 @derive(std.Json, Eq, Show)
@@ -55,35 +56,6 @@ pub fn probe_harness_binary(id: str, driver: str, binary: str) -> HarnessProbeRe
     }
 }
 
-pub fn acp_encode_initialize(req_id: i64) -> str fails { jsonrpc.Error } {
-    let params = "{\"protocolVersion\":1,\"clientInfo\":{\"name\":\"falq\",\"version\":\"0.1.0\"}}"
-    jsonrpc.encode_request(jsonrpc.Request {
-        id: jsonrpc.Id.Int { value: req_id },
-        method: "initialize",
-        params: .Some(params),
-    })?
-}
-
-pub fn acp_encode_session_prompt(req_id: i64, session_id: str, prompt: str) -> str fails { jsonrpc.Error } {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("sessionId", session_id)
-    w.key("prompt")
-    w.begin_array()
-    w.begin_object()
-    w.field_str("type", "text")
-    w.field_str("text", prompt)
-    w.end_object()
-    w.end_array()
-    w.end_object()
-    let params = w.finish()
-    jsonrpc.encode_request(jsonrpc.Request {
-        id: jsonrpc.Id.Int { value: req_id },
-        method: "session/prompt",
-        params: .Some(params),
-    })?
-}
-
 @derive(Eq, Show)
 pub struct ClaudeRunRequest {
     pub prompt: str
@@ -91,10 +63,98 @@ pub struct ClaudeRunRequest {
     pub cwd: str = ""
     pub model: str = ""
     pub timeout_ms: u64 = 120000u64
+    pub program: str = "claude"
 }
 
-pub fn run_claude_cli(req: ClaudeRunRequest) -> ExternalTurnResult needs { std.sys.Process } fails { LlmError } {
-    let args: Vec<str> = ["-p", req.prompt.clone(), "--output-format", "stream-json", "--verbose"]
+/// How often a running turn checks for an abort.
+priv const CLAUDE_POLL_MS: u64 = 100u64
+/// How long the CLI gets to save its session after `SIGINT` before its process group is killed.
+priv const CLAUDE_INTERRUPT_GRACE_MS: u64 = 2000u64
+priv const CLAUDE_SIGINT: i32 = 2i32
+
+/// What a Claude run has said so far.
+priv struct ClaudeRunState {
+    pub text: str = ""
+    pub session_id: str
+    pub usage: TokenUsage = TokenUsage {}
+    pub error: str = ""
+}
+
+priv fn ClaudeRunState.on_line(mut st: ClaudeRunState, line: [u8]) needs { EventSink } {
+    let .Some(ev) = parse_claude_stream_line(std.text.from_utf8_slice(line) ?? "") else { return }
+    if !ev.session_id.is_empty() {
+        st.session_id = ev.session_id.clone()
+    }
+    if !ev.thinking_delta.is_empty() {
+        EventSink.emit(.ThinkingDelta { text: ev.thinking_delta.clone() })
+    }
+    if !ev.text_delta.is_empty() {
+        st.text.push(ev.text_delta)
+        EventSink.emit(.TextDelta { text: ev.text_delta.clone() })
+    }
+    if ev.is_final {
+        st.usage = ev.usage
+        if ev.is_error {
+            st.error = if ev.final_result.is_empty() { "claude reported an error" } else { ev.final_result.clone() }
+        } else if !ev.final_result.is_empty() {
+            st.text = ev.final_result.clone()
+        }
+    }
+}
+
+/// Feeds the CLI's stdout to `st` line by line until it ends. Fails when the turn is aborted or
+/// runs past `deadline`, after asking the CLI to stop.
+priv fn stream_claude(mut child: std.sys.IoChild, mut st: ClaudeRunState, prompt: str, deadline: u64) needs { std.sys.Process, std.sys.Clock, EventSink, TurnAbort } fails { LlmError } {
+    try {
+        child.write_all(std.bytes.of_str(prompt).view_of())?
+    } catch {
+        // A CLI that exits before reading the prompt explains itself on stderr.
+        std.sys.IoError { kind, .. } => if kind != .BrokenPipe {
+            fail LlmError { status: 0u64, message: "failed to send the prompt to claude cli" }
+        }
+    }
+    child.close_stdin()
+    let lines = LineBuf.new()
+    loop {
+        let aborted = TurnAbort.requested()
+        if aborted || std.sys.Clock.now() >= deadline {
+            interrupt_claude(mut child)
+            fail if aborted {
+                LlmError { status: 499u64, message: "turn cancelled" }
+            } else {
+                LlmError { status: 504u64, message: "claude cli timed out" }
+            }
+        }
+        let n = try {
+            lines.read_from(mut child, CLAUDE_POLL_MS)?
+        } catch {
+            std.sys.IoError { kind, .. } => if kind == .TimedOut || kind == .WouldBlock {
+                continue
+            } else {
+                fail LlmError { status: 0u64, message: "lost the claude cli output stream" }
+            }
+        }
+        while lines.next_line() is .Some(line) {
+            st.on_line(line.view_of())
+        }
+        if n == 0u64 {
+            st.on_line(lines.take_rest().view_of())
+            return
+        }
+    }
+}
+
+priv fn interrupt_claude(mut child: std.sys.IoChild) needs { std.sys.Process } {
+    if (try std.sys.Process.kill(child.pid().to_u64(), CLAUDE_SIGINT)) is .Ok(_) {
+        // Either way the caller now kills whatever is left of the process group.
+        let _ = child.wait_within(CLAUDE_INTERRUPT_GRACE_MS * 1000000u64) ?? Option<std.sys.Exit>.None
+    }
+}
+
+/// Runs one Claude CLI turn, emitting text and thinking deltas as the CLI prints them. The prompt
+/// goes over stdin, so it has no argument-length limit and does not show in the process list.
+pub fn run_claude_cli(req: ClaudeRunRequest) -> ExternalTurnResult needs { std.sys.Process, std.sys.Clock, EventSink, TurnAbort } fails { LlmError } {
+    let args: Vec<str> = ["-p", "--output-format", "stream-json", "--include-partial-messages", "--verbose"]
     if !req.session_id.is_empty() {
         args.push("--resume")
         args.push(req.session_id.clone())
@@ -103,54 +163,50 @@ pub fn run_claude_cli(req: ClaudeRunRequest) -> ExternalTurnResult needs { std.s
         args.push("--model")
         args.push(req.model.clone())
     }
-    let budget_ms = if req.timeout_ms == 0u64 { 120000u64 } else { req.timeout_ms }
-    let cmd = std.sys.Command {
-        program: "claude",
-        args: args,
-        cwd: req.cwd.clone(),
-        stdout: .Capture,
-        stderr: .Capture,
-        timeout_ns: budget_ms * 1000000u64,
-    }
-    let out = try {
-        std.sys.Process.run_status(cmd)?
+    let budget_ns = (if req.timeout_ms == 0u64 { 120000u64 } else { req.timeout_ms }) * 1000000u64
+    let child = try {
+        std.sys.spawn_io(
+            std.sys.Command {
+                program: req.program.clone(),
+                args: args,
+                cwd: req.cwd.clone(),
+                stdout: .Capture,
+                stderr: .Capture,
+                // A backstop: `stream_claude` enforces the budget and interrupts politely first.
+                timeout_ns: budget_ns * 2u64,
+            },
+            std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true },
+        )?
     } catch {
         std.sys.IoError { .. } => fail LlmError { status: 0u64, message: "failed to spawn claude cli" }
     }
-    let final_text = ""
-    let sid = req.session_id.clone()
-    let in_tok: i64 = 0i64
-    let out_tok: i64 = 0i64
-    for line in out.stdout.lines() {
-        if parse_claude_stream_line(line) is .Some(ev) {
-            if !ev.session_id.is_empty() {
-                sid = ev.session_id.clone()
-            }
-            if !ev.text_delta.is_empty() {
-                final_text = "${final_text}${ev.text_delta}"
-            }
-            if !ev.final_result.is_empty() {
-                final_text = ev.final_result.clone()
-            }
-        }
+    let st = ClaudeRunState { session_id: req.session_id.clone() }
+    let streamed: Result<(), LlmError> = try stream_claude(mut child, mut st, req.prompt, std.sys.Clock.now() + budget_ns)
+    if streamed is .Err(e) {
+        std.sys.IoChild.abort(move child)
+        fail e
+    }
+    let out = try {
+        std.sys.IoChild.close(move child)?
+    } catch {
+        std.sys.IoError { .. } => fail LlmError { status: 0u64, message: "claude cli did not exit cleanly" }
+    }
+    if !st.error.is_empty() {
+        fail LlmError { status: 500u64, message: st.error }
     }
     let code: i64 = match out.status {
         .Code { code } => code.to_i64()
         .Signal { number } => 0i64 - number.to_i64()
         .Unknown => -1i64
     }
-    if code != 0i64 && final_text.is_empty() {
+    if code != 0i64 && st.text.is_empty() {
         fail LlmError { status: 500u64, message: strip_ansi(out.stderr) }
     }
+    EventSink.emit(.TurnFinished { text: st.text.clone(), steps: 1u64, usage: st.usage })
     ExternalTurnResult {
-        text: final_text,
-        provider_session_id: sid,
-        usage: TokenUsage {
-            input_tokens: in_tok,
-            output_tokens: out_tok,
-            cache_read_tokens: 0i64,
-            cost_micro_usd: 0i64,
-        },
+        text: st.text.clone(),
+        provider_session_id: st.session_id.clone(),
+        usage: st.usage,
         exit_code: code,
     }
 }

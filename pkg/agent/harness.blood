@@ -109,11 +109,22 @@ priv struct ClaudeInnerEventWire {
     pub delta: ClaudeDeltaWire = ClaudeDeltaWire {}
 }
 
+@derive(Copy, std.Json)
+priv struct ClaudeUsageWire {
+    pub input_tokens: i64 = 0i64
+    pub output_tokens: i64 = 0i64
+    pub cache_read_input_tokens: i64 = 0i64
+}
+
 @derive(std.Json)
 priv struct ClaudeLineWire {
     pub r#type: str = ""
     pub session_id: str = ""
     pub result: str = ""
+    pub is_error: bool = false
+    pub usage: ClaudeUsageWire = ClaudeUsageWire {}
+    pub total_cost_usd: f64 = 0.0f64
+    pub parent_tool_use_id: Option<str> = .None
     pub event: ClaudeInnerEventWire = ClaudeInnerEventWire {}
 }
 
@@ -123,6 +134,9 @@ pub struct ParsedStreamDelta {
     pub text_delta: str
     pub thinking_delta: str
     pub final_result: str
+    pub is_final: bool = false
+    pub is_error: bool = false
+    pub usage: TokenUsage = TokenUsage {}
 }
 
 pub fn parse_claude_stream_line(line: str) -> Option<ParsedStreamDelta> {
@@ -135,11 +149,22 @@ pub fn parse_claude_stream_line(line: str) -> Option<ParsedStreamDelta> {
     } catch {
         std.json.Bad { .. } => return .None
     }
+    let is_final = decoded.r#type == "result"
+    // Claude's own subagents stream on the same pipe; their text is not the turn's reply.
+    let from_subagent = decoded.parent_tool_use_id is .Some(_)
     .Some(ParsedStreamDelta {
         session_id: decoded.session_id,
-        text_delta: decoded.event.delta.text,
-        thinking_delta: decoded.event.delta.thinking,
-        final_result: if decoded.r#type == "result" { decoded.result } else { "" },
+        text_delta: if from_subagent { "" } else { decoded.event.delta.text },
+        thinking_delta: if from_subagent { "" } else { decoded.event.delta.thinking },
+        final_result: if is_final { decoded.result } else { "" },
+        is_final: is_final,
+        is_error: is_final && decoded.is_error,
+        usage: TokenUsage {
+            input_tokens: decoded.usage.input_tokens,
+            output_tokens: decoded.usage.output_tokens,
+            cache_read_tokens: decoded.usage.cache_read_input_tokens,
+            cost_micro_usd: (decoded.total_cost_usd * 1000000.0f64).round().to_i64(),
+        },
     })
 }
 

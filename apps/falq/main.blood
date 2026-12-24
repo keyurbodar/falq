@@ -263,6 +263,19 @@ pub fn main() -> u8 {
                     }
                     let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(6u64)?)
                     defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
+                    let acp_pool = std.sync.Shared.new_mutex<agent.AcpPoolState>(agent.AcpPoolState.new())
+                    defer {
+                        std.sync.Shared.release_mutex_with<agent.AcpPoolState>(move acp_pool, |move p: agent.AcpPoolState| {
+                            p.close_all()
+                        })
+                    }
+                    let mcp_path = std.sys.Env.var("FALQ_MCP_CONFIG") ?? "${home}/.config/kiko-preview/mcp.json"
+                    let mcp = std.sync.Shared.new_mutex<agent.McpClientState>(agent.McpClientState.new(load_mcp_specs(mcp_path)))
+                    defer {
+                        std.sync.Shared.release_mutex_with<agent.McpClientState>(move mcp, |move st: agent.McpClientState| {
+                            st.close_all()
+                        })
+                    }
                     let registry = std.sync.Shared.new_mutex<TunnelRegistry>(TunnelRegistry.new()?)
                     defer { std.sync.Shared.release_mutex<TunnelRegistry>(move registry) }
                     let ledger = std.sync.Shared.new_mutex<UpgradeLedger>(UpgradeLedger.new()?)
@@ -294,7 +307,7 @@ pub fn main() -> u8 {
                     defer { std.sync.Shared.release_atomic<u64>(move last_routine_tick) }
                     let m = FalqMetrics.new(inotify_ok)
                     defer { FalqMetrics.close(move m) }
-                    provide { std.tasks.PoolTasks, pty.PtySys, std.os.Libc, http.DnsLookup, http.ClientFetch(fetch_cfg), http.Call.FromClient, agent.OpenAiLlm(llm_ep), LocalTools, TunnelNodeLive(registry, terms), FalqApiLive(shared, vkey, jsec, hub, terms, subagents), FalqApi.App } {
+                    provide { std.sys.Env.Snapshot, std.tasks.PoolTasks, pty.PtySys, std.os.Libc, http.DnsLookup, http.ClientFetch(fetch_cfg), http.Call.FromClient, agent.OpenAiLlm(llm_ep), LocalTools, TunnelNodeLive(registry, terms), agent.AcpSessionPool(acp_pool), agent.VaultSecrets(shared, vkey), agent.McpToolsLive(mcp), FalqApiLive(shared, vkey, jsec, hub, terms, subagents), FalqApi.App } {
                         if pending_on_boot > 0u64 {
                             let rec_n = recover_incomplete_turns_on_boot(shared, hub)
                             std.sys.Stdio.eprintln(format_structured_log(
@@ -306,7 +319,11 @@ pub fn main() -> u8 {
                         }
                         provide { FalqMiddlewareApp(access_key, jsec, limiter, hub, m) } {
                             provide { FalqGateway(access_key, jsec, limiter, m, shared, ledger, lane), RoutineTicker(shared, hub, last_routine_tick), http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
-                                serve_gateway(port, lane, ledger, registry, terms, shared)?
+                                scope {
+                                    let mcp_boot = fork { connect_mcp_servers(mcp, shared, vkey.view_of(), fetch_cfg) }
+                                    defer std.tasks.Task.join_ok(move mcp_boot)
+                                    serve_gateway(port, lane, ledger, registry, terms, shared)?
+                                }
                             }
                         }
                     }

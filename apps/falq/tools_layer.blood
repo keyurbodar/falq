@@ -1,10 +1,17 @@
-/// Server-side `ToolRunner` layer wiring `mcp_tool_search`, `delegate_task`, and all native tools (zero ghost tools).
+/// Server-side `ToolRunner` layer wiring `mcp_tool_search`, `mcp_tool_call`, `delegate_task`, and all native tools (zero ghost tools).
 namespace falq
 
 @derive(std.Json)
 priv struct McpSearchToolArgs {
     pub query: str = ""
     pub limit: u64 = 10u64
+}
+
+@derive(std.Json)
+priv struct McpCallToolArgs {
+    pub server: str = ""
+    pub name: str = ""
+    pub arguments: std.json.Value = .Null
 }
 
 @derive(std.Json)
@@ -19,7 +26,7 @@ pub layer FalqServerTools(
     db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
     subagents: std.sync.Shared<std.sync.Mutex<agent.SubagentHubState>>,
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
-): agent.ToolRunner needs { std.sys.Fs, std.sys.Clock, std.sys.Process, agent.Llm, agent.ToolRunner } {
+): agent.ToolRunner needs { std.sys.Fs, std.sys.Clock, std.sys.Process, agent.Llm, agent.ToolRunner, agent.McpTools } {
     fn execute(call: agent.ToolCall) -> str fails { agent.ToolError } {
         if call.name == "mcp_tool_search" {
             let args = try {
@@ -48,6 +55,14 @@ pub layer FalqServerTools(
             }
             let found = agent.search_mcp_tools(specs.view_of(), args.query, args.limit)
             return std.json.encode(found)
+        }
+        if call.name == "mcp_tool_call" {
+            let args = try {
+                std.json.decode<McpCallToolArgs>(call.args_json)?
+            } catch {
+                std.json.Bad { .. } => fail agent.ToolError { tool: "mcp_tool_call", message: "invalid json args" }
+            }
+            return agent.McpTools.call(args.server, args.name, if args.arguments.is_null() { "{}" } else { args.arguments.encode() })?
         }
         if call.name == "delegate_task" {
             let args = try {

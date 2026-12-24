@@ -76,3 +76,71 @@ pub fn transform_context(history: [Message], budget: ContextBudget) -> Transform
         summary: summary_text,
     }
 }
+
+/// The first byte boundary at or after `at` that starts a UTF-8 character (`raw.len()` past the end).
+priv fn ceil_char_boundary(raw: str, at: u64) -> u64 {
+    let i: u64 = at
+    while i < raw.len() && !raw.is_char_boundary(i) {
+        i += 1u64
+    }
+    if i > raw.len() { raw.len() } else { i }
+}
+
+/// Keeps about 65% of the byte budget from the head and 35% from the tail of an oversized tool
+/// output, cut on UTF-8 boundaries, with a marker naming how many bytes were dropped between them.
+pub fn truncate_tool_output(raw: str, max_bytes: u64 = 24576u64) -> str {
+    if raw.len() <= max_bytes {
+        return raw.clone()
+    }
+    let head_budget = max_bytes * 65u64 / 100u64
+    let tail_budget = max_bytes - head_budget
+    let head_end = raw.floor_char_boundary(head_budget)
+    let tail_start = std.num.max(ceil_char_boundary(raw, raw.len() - tail_budget), head_end)
+    let omitted = tail_start - head_end
+    "${raw[0..head_end]}\n... [omitted ${omitted} bytes] ...\n${raw[tail_start..raw.len()]}"
+}
+
+/// A token budget checked before every turn: past `max_tokens`, history is compacted to the
+/// `keep_recent` newest messages.
+@derive(Copy, Eq, Show)
+pub struct ContextGuard {
+    pub max_tokens: u64 = 100000u64
+    pub keep_recent: u64 = 12u64
+}
+
+/// A rough token count: about four bytes per token.
+pub fn estimate_tokens(text: str) -> u64 {
+    text.len() / 4u64 + 1u64
+}
+
+priv fn estimate_history_tokens(history: [Message]) -> u64 {
+    let total: u64 = 0u64
+    for m in history {
+        total += estimate_tokens(m.content) + estimate_tokens(m.role) + 4u64
+        for tc in m.tool_calls {
+            total += estimate_tokens(tc.args_json) + estimate_tokens(tc.name)
+        }
+    }
+    total
+}
+
+pub fn guard_context(history: [Message], guard: ContextGuard) -> TransformedContext {
+    if estimate_history_tokens(history) <= guard.max_tokens {
+        let direct: Vec<Message> = Vec.with_capacity(history.len())
+        for m in history {
+            direct.push(m.clone())
+        }
+        return TransformedContext {
+            messages: direct,
+            compacted: false,
+            summary: "",
+        }
+    }
+    let kept = compact_history(history, "", guard.keep_recent)
+    let summary_text = if kept.len() > 0u64 { kept[0].content.clone() } else { "" }
+    TransformedContext {
+        messages: kept,
+        compacted: true,
+        summary: summary_text,
+    }
+}

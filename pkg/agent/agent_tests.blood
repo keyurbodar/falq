@@ -281,3 +281,176 @@ test "bash_guard classifies read-only, mutating and destructive commands" {
     assert classify_bash_command("rm -rf /").risk == .Destructive
 
 }
+
+
+test "truncate_tool_output keeps head and tail on UTF-8 boundaries and leaves short output alone" {
+    assert truncate_tool_output("short output") == "short output"
+    assert truncate_tool_output("", 0u64) == ""
+
+    let big: str = ""
+    for i in 0..200u64 {
+        big.push("é漢${i % 10u64}")
+    }
+    big.push("THE-END")
+    let cut = truncate_tool_output("HEAD-${big}", 100u64)
+    assert cut.starts_with("HEAD-")
+    assert cut.ends_with("THE-END")
+    assert cut.contains("\n... [omitted ")
+    assert cut.contains(" bytes] ...\n")
+    assert cut.len() < 160u64
+    let reparsed = std.text.from_utf8(std.bytes.of_str(cut))?
+    assert reparsed == cut
+
+    let exact = "x".repeat(64u64)
+    assert truncate_tool_output(exact, 64u64) == exact
+    let ascii = "a".repeat(100u64)
+    let ascii_cut = truncate_tool_output(ascii, 20u64)
+    assert ascii_cut.contains("[omitted 80 bytes]")
+}
+
+test "guard_context compacts proactively once history passes its token budget" {
+    assert estimate_tokens("") == 1u64
+    assert estimate_tokens("abcdefgh") == 3u64
+
+    let hist: Vec<Message> = []
+    for i in 0..20u64 {
+        hist.push(Message { role: "user", content: "${i}:${"w".repeat(400u64)}" })
+    }
+    let roomy = guard_context(hist.view_of(), ContextGuard {})
+    assert !roomy.compacted && roomy.messages.len() == 20u64
+
+    let tight = guard_context(hist.view_of(), ContextGuard { max_tokens: 1000u64, keep_recent: 3u64 })
+    assert tight.compacted
+    assert tight.messages.len() == 3u64
+    assert tight.messages[2].content.starts_with("19:")
+}
+
+/// Asks for four slow tools at once, then answers once their results are in.
+priv layer FourSlowCallsLlm: Llm {
+    fn complete(_model: str, _system_prompt: str, messages: [Message], _on_delta: LlmDelta -> bool) -> LlmReply fails { LlmError } {
+        if messages.len() == 1u64 {
+            return LlmReply {
+                text: "",
+                thinking: "",
+                tool_calls: [
+                    ToolCall { id: "c1", name: "slow", args_json: "{}" },
+                    ToolCall { id: "c2", name: "slow", args_json: "{}" },
+                    ToolCall { id: "c3", name: "slow", args_json: "{}" },
+                    ToolCall { id: "c4", name: "slow", args_json: "{}" },
+                ],
+                usage: TokenUsage {},
+            }
+        }
+        LlmReply { text: "parallel done", thinking: "", tool_calls: [], usage: TokenUsage {} }
+    }
+}
+
+/// Each call sleeps 80ms (the last-asked first finishes soonest) and counts itself.
+priv layer SlowCountingTools(ran: std.sync.Shared<std.sync.Atomic<u64>>): ToolRunner needs { std.sys.Clock } {
+    fn execute(call: ToolCall) -> str fails { ToolError } {
+        let extra: i64 = if call.id == "c1" { 30i64 } else { 0i64 }
+        std.sys.Clock.sleep(std.time.millis(80i64 + extra))
+        count_tool_run(ran)
+        "out:${call.id}"
+    }
+}
+
+priv fn count_tool_run(ran: std.sync.Shared<std.sync.Atomic<u64>>) {
+    let _ = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(ran) { (a: std.sync.Atomic<u64>) -> u64 => a.fetch_add(1u64, std.sync.Ordering.SeqCst) }
+}
+
+priv fn tool_runs(ran: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    std.sync.Shared.with<std.sync.Atomic<u64>, u64>(ran) { (a: std.sync.Atomic<u64>) -> u64 => a.load(std.sync.Ordering.SeqCst) }
+}
+
+priv struct ParallelStepRows {
+    pub rows: Map<i64, str>
+}
+
+priv layer ParallelMemSteps(rows: std.sync.Shared<std.sync.Mutex<ParallelStepRows>>): StepStore {
+    fn load_step(_workflow_id: str, step_id: i64) -> Option<str> {
+        std.sync.Shared.with_mutex<ParallelStepRows, Option<str>>(rows, { mut m: ParallelStepRows => m.rows.lookup(step_id) })
+    }
+    fn save_step(_workflow_id: str, step_id: i64, step_name: str, output_json: str) {
+        let _ = step_name
+        std.sync.Shared.with_mutex<ParallelStepRows, ()>(rows, { mut m: ParallelStepRows => m.rows.insert(step_id, output_json.clone()) })
+    }
+}
+
+priv layer ToolEventLog(seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>): EventSink {
+    fn emit(ev: Event) {
+        let line = match ev {
+            .ToolStarted { call_id, .. } => "start:${call_id}"
+            .ToolFinished { call_id, output, .. } => "done:${call_id}=${output}"
+            _ => ""
+        }
+        if !line.is_empty() {
+            std.sync.Shared.with_mutex<Vec<str>, ()>(seen, { mut v => v.push(line.clone()) })
+        }
+    }
+}
+
+priv fn tool_event_lines(seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> Vec<str> {
+    std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(seen, { mut v => std.mem.take(mut v) })
+}
+
+test "run_turn_durable_parallel runs four slow tools concurrently in call order and replays them from StepStore" {
+    let ran = std.sync.Shared.new_atomic<u64>(0u64)
+    defer { std.sync.Shared.release_atomic<u64>(move ran) }
+    let rows = std.sync.Shared.new_mutex<ParallelStepRows>(ParallelStepRows { rows: Map.new() })
+    defer std.sync.Shared.release_mutex<ParallelStepRows>(move rows)
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex<Vec<str>>(move seen)
+    let req = TurnRequest { thread_id: "thr-par", model: "m", system_prompt: "s", prompt: "fan out" }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { FourSlowCallsLlm, SlowCountingTools(ran), ToolEventLog(seen), ParallelMemSteps(rows), NoopTurnControl } {
+            let t0 = std.sys.Clock.now()
+            let out = run_turn_durable_parallel(req, "wf-par", [])?
+            let elapsed_ms = (std.sys.Clock.now() - t0) / 1000000u64
+            assert out.text == "parallel done"
+            assert out.steps == 2u64
+            assert elapsed_ms < 240u64
+            assert tool_runs(ran) == 4u64
+
+            // user, assistant(tool_calls), 4 tool results in call order, final assistant.
+            assert out.messages.len() == 7u64
+            for i in 0..4u64 {
+                let m = out.messages[i + 2u64]
+                assert m.role == "tool"
+                assert m.tool_call_id == "c${i + 1u64}"
+                assert m.content == "out:c${i + 1u64}"
+            }
+            assert tool_event_lines(seen) == [
+                "start:c1", "start:c2", "start:c3", "start:c4",
+                "done:c1=out:c1", "done:c2=out:c2", "done:c3=out:c3", "done:c4=out:c4",
+            ]
+            let saved = std.sync.Shared.with_mutex<ParallelStepRows, Vec<str>>(rows, { mut m: ParallelStepRows =>
+                [m.rows.lookup(1i64) ?? "", m.rows.lookup(2i64) ?? "", m.rows.lookup(3i64) ?? "", m.rows.lookup(4i64) ?? ""]
+            })
+            assert saved == ["out:c1", "out:c2", "out:c3", "out:c4"]
+
+            let t1 = std.sys.Clock.now()
+            let again = run_turn_durable_parallel(req, "wf-par", [])?
+            let replay_ms = (std.sys.Clock.now() - t1) / 1000000u64
+            assert again.text == "parallel done"
+            assert again.messages[5].content == "out:c4"
+            assert tool_runs(ran) == 4u64
+            assert replay_ms < 80u64
+        }
+    }
+}
+
+test "execute_tool_batch_parallel returns results and errors in call order" {
+    provide { std.tasks.PoolTasks, MockTools } {
+        let calls: Vec<ToolCall> = [
+            ToolCall { id: "a", name: "read_file", args_json: "{}" },
+            ToolCall { id: "b", name: "nope", args_json: "{}" },
+            ToolCall { id: "c", name: "read_file", args_json: "{}" },
+        ]
+        let res = execute_tool_batch_parallel(calls.view_of())
+        assert res.len() == 3u64
+        assert res[0] == .Ok("README contents")
+        assert res[1] == .Err("unknown tool")
+        assert res[2] == .Ok("README contents")
+    }
+}

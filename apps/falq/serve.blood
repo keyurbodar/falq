@@ -59,7 +59,7 @@ priv fn run_routine(
     } else if !r.machine_id.is_empty() && r.machine_id != "local" {
         try agent.run_remote_watch_probe(r.machine_id, r.watch_cmd, agent.WATCH_TIMEOUT_MS)
     } else if r.watch_cmd.starts_with(agent.LUA_WATCH_PREFIX) {
-        try agent.run_lua_watch_probe(r.watch_cmd, r.last_hash, routine_cwd(fx, r))
+        try agent.run_lua_watch_probe(r.watch_cmd, r.last_output, routine_cwd(fx, r))
     } else {
         try agent.run_watch_probe(r.watch_cmd, agent.WATCH_TIMEOUT_MS, fx.base_child_env)
     }
@@ -75,7 +75,7 @@ priv fn run_routine(
     }
     // Before the turn is queued: a turn that fails at once clears the hash again to ask for a retry.
     let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
-        (try s.set_routine_hash(r.id, "${ev.content_hash}", now_ms.to_i64())).is_ok()
+        (try s.set_routine_hash(r.id, "${ev.content_hash}", now_ms.to_i64(), output)).is_ok()
     }
     let thread_id = if r.thread_id.is_empty() { "routine:${r.id}" } else { r.thread_id.clone() }
     let prompt = if r.watch_cmd.trim().is_empty() {

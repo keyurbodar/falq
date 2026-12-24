@@ -24,9 +24,11 @@ MODELS="deepseek-v4.1-flash"
 REASONING="high"
 HARNESSES="falq,claude-code,pi,opencode,omp"
 TRIALS=1
-CONCURRENCY=16
-CHUNK_SIZE=12
+CONCURRENCY=10
+CHUNK_SIZE=8
 AGENT_TIMEOUT_MULT="1.0"
+AGENT_SETUP_TIMEOUT_MULT="2.5"
+APT_CONCURRENCY=3
 LIMIT=""
 TASK_NAMES=""
 TASK_PATH=""
@@ -213,7 +215,8 @@ run_chunk() {
   local cfg_path="$job_dir/job_config.json"
 
   python3 - "$cfg_path" "$job_dir" "$ROOT_DIR" "$suite" "$bare_model" "$effort" "$trial" \
-    "$HARNESSES" "$CONCURRENCY" "$AGENT_TIMEOUT_MULT" "$chunk_tasks_csv" "$TASK_PATH" <<'PY'
+    "$HARNESSES" "$CONCURRENCY" "$AGENT_TIMEOUT_MULT" "$AGENT_SETUP_TIMEOUT_MULT" "$APT_CONCURRENCY" \
+    "$chunk_tasks_csv" "$TASK_PATH" <<'PY'
 import json, os, sys
 
 (
@@ -227,12 +230,16 @@ import json, os, sys
     harnesses_csv,
     concurrency_s,
     timeout_mult_s,
+    setup_timeout_mult_s,
+    apt_conc_s,
     chunk_tasks_csv,
     task_path,
 ) = sys.argv[1:]
 
 use_opencode = bool(os.environ.get("OPENCODE_API_KEY"))
 harnesses = [h.strip() for h in harnesses_csv.split(",") if h.strip()]
+concurrency = int(concurrency_s)
+apt_conc = max(1, min(int(apt_conc_s), concurrency))
 agents = []
 
 for h in harnesses:
@@ -257,6 +264,8 @@ for h in harnesses:
                 "base_url": "https://opencode.ai/inference/go/anthropic",
                 "model_api_key_name": "OPENCODE_API_KEY",
                 "model_api_format": "anthropic_messages",
+                "concurrency_group": "node-apt",
+                "n_concurrent": apt_conc,
                 "env": {"ANTHROPIC_CUSTOM_HEADERS": f"x-opencode-session: {session_id}"},
                 "kwargs": {"reasoning_effort": cc_effort},
             })
@@ -265,6 +274,8 @@ for h in harnesses:
                 "name": "pi",
                 "model_name": f"opencode-go/{bare_model}",
                 "model_api_key_name": "OPENCODE_API_KEY",
+                "concurrency_group": "node-apt",
+                "n_concurrent": apt_conc,
                 "kwargs": {"reasoning_effort": effort},
             })
         elif h == "opencode":
@@ -272,6 +283,8 @@ for h in harnesses:
                 "name": "opencode",
                 "model_name": f"opencode-go/{bare_model}",
                 "model_api_key_name": "OPENCODE_API_KEY",
+                "concurrency_group": "node-apt",
+                "n_concurrent": apt_conc,
                 "kwargs": {"reasoning_effort": effort},
             })
         elif h == "omp":
@@ -307,6 +320,8 @@ for h in harnesses:
             agents.append({
                 "name": h,
                 "model_name": f"anthropic/{bare_model}",
+                "concurrency_group": "node-apt",
+                "n_concurrent": apt_conc,
                 "kwargs": {"reasoning_effort": effort},
             })
 
@@ -331,8 +346,16 @@ cfg = {
     "schema_version": 2,
     "jobs_dir": job_dir,
     "n_samples": 1,
-    "n_concurrent_trials": int(concurrency_s),
+    "n_concurrent_trials": concurrency,
     "agent_timeout_multiplier": float(timeout_mult_s),
+    "agent_setup_timeout_multiplier": float(setup_timeout_mult_s),
+    "retry": {
+        "max_retries": 2,
+        "include_exceptions": [
+            "AgentSetupTimeoutError",
+            "EnvironmentStartTimeoutError",
+        ],
+    },
     "environment": {
         "type": "docker",
         "delete": True,

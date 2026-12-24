@@ -26,6 +26,14 @@ pub struct HarnessConfig {
     pub home: str = ""
     pub models: Vec<str> = []
     pub enabled: bool = true
+    /// Where the harness runs: `auto`, `local` or `remote`.
+    pub location: str = "auto"
+    /// CLI arguments added when the thread runs in full-access mode (never in plan mode).
+    pub full_access_args: Vec<str> = []
+    /// CLI arguments added when the turn's interaction mode is `plan`.
+    pub plan_mode_args: Vec<str> = []
+    /// CLI arguments added for any other interaction mode, keyed by its name.
+    pub mode_args: Map<str, Vec<str>> = Map.new()
 }
 
 @derive(std.Json, Eq, Show)
@@ -89,6 +97,26 @@ priv fn tbl_str_vec(tbl: toml.Value, key: str) -> Vec<str> {
         for item in arr {
             if item is .Str(s) {
                 out.push(s.clone())
+            }
+        }
+    }
+    out
+}
+
+/// The string array under `key`, or `fallback` when `tbl` has no array there.
+priv fn tbl_str_vec_or(tbl: toml.Value, key: str, move fallback: Vec<str>) -> Vec<str> {
+    if tbl.get_array(key) is .Some(_) { tbl_str_vec(tbl, key) } else { fallback }
+}
+
+/// The `name = ["arg", ...]` entries of the table under `key`.
+priv fn tbl_str_vec_map(tbl: toml.Value, key: str) -> Map<str, Vec<str>> {
+    let out: Map<str, Vec<str>> = Map.new()
+    if tbl.get_table(key) is .Some(mt) {
+        if mt is .Table(entries) {
+            for e in entries {
+                if e.value is .Array(_) {
+                    out.insert(e.key.clone(), tbl_str_vec(mt, e.key))
+                }
             }
         }
     }
@@ -170,6 +198,8 @@ pub fn Config.parse_toml(src: str) -> Config fails { toml.Error } {
         if ht is .Table(entries) {
             for e in entries {
                 if e.value is .Table(_) {
+                    // A built-in harness keeps its mode flags unless the table names its own.
+                    let def = default_harness(e.key) ?? HarnessConfig {}
                     harnesses.insert(e.key.clone(), HarnessConfig {
                         driver: tbl_str(e.value, "driver", "acp"),
                         command: tbl_str(e.value, "command", ""),
@@ -178,6 +208,10 @@ pub fn Config.parse_toml(src: str) -> Config fails { toml.Error } {
                         home: tbl_str(e.value, "home", ""),
                         models: tbl_str_vec(e.value, "models"),
                         enabled: tbl_bool(e.value, "enabled", true),
+                        location: tbl_str(e.value, "location", "auto"),
+                        full_access_args: tbl_str_vec_or(e.value, "full_access_args", move def.full_access_args),
+                        plan_mode_args: tbl_str_vec_or(e.value, "plan_mode_args", move def.plan_mode_args),
+                        mode_args: tbl_str_vec_map(e.value, "mode_args"),
                     })
                 }
             }
@@ -218,11 +252,28 @@ pub fn Config.parse_toml(src: str) -> Config fails { toml.Error } {
 /// Built-in default external harnesses used only when not overridden or disabled in `config.toml`.
 pub fn default_harnesses() -> Vec<(str, HarnessConfig)> {
     [
-        ("claude", HarnessConfig { driver: "claude-stream-json", command: "claude", args: [], enabled: true }),
+        ("claude", HarnessConfig {
+            driver: "claude-stream-json",
+            command: "claude",
+            args: [],
+            enabled: true,
+            plan_mode_args: ["--permission-mode", "plan"],
+            full_access_args: ["--dangerously-skip-permissions"],
+        }),
         ("codex", HarnessConfig { driver: "acp", command: "codex-acp", args: [], enabled: true }),
         ("opencode", HarnessConfig { driver: "acp", command: "opencode", args: ["acp"], enabled: true }),
         ("antigravity", HarnessConfig { driver: "acp", command: "antigravity-acp", args: [], enabled: true }),
     ]
+}
+
+/// The built-in default for harness `id`, if there is one.
+pub fn default_harness(id: str) -> Option<HarnessConfig> {
+    for (def_id, def) in default_harnesses() {
+        if def_id == id {
+            return .Some(def.clone())
+        }
+    }
+    .None
 }
 
 /// All enabled harnesses: user-configured `[harnesses.<id>]` first, plus unmentioned built-in defaults.
@@ -249,12 +300,7 @@ pub fn Config.resolve_harness(c: Config, id: str) -> Option<HarnessConfig> {
         }
         return .None
     }
-    for (def_id, def) in default_harnesses() {
-        if def_id == id {
-            return .Some(def.clone())
-        }
-    }
-    .None
+    default_harness(id)
 }
 
 pub fn Config.load_file(path: str) -> Config needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, toml.Error } {

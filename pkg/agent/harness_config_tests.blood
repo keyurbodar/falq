@@ -1,0 +1,103 @@
+namespace agent
+
+priv fn flags(tail: [str]) -> Vec<str> {
+    let out: Vec<str> = ["-p", "--output-format", "stream-json", "--include-partial-messages", "--verbose"]
+    for a in tail {
+        out.push(a.clone())
+    }
+    out
+}
+
+priv fn claude_cfg() -> store.HarnessConfig {
+    store.Config.default_config().resolve_harness("claude") ?? store.HarnessConfig {}
+}
+
+test "harness tables parse location, mode flags and mode_args" {
+    let src = "[harnesses.mine]\ndriver = \"claude-stream-json\"\ncommand = \"my-cli\"\nlocation = \"remote\"\nplan_mode_args = [\"--mode\", \"plan\"]\nfull_access_args = [\"--yolo\"]\n\n[harnesses.mine.mode_args]\nreview = [\"--permission-mode\", \"acceptEdits\"]\nquiet = []\n"
+    let c = store.Config.parse_toml(src)?
+    let h = c.harnesses.lookup_str("mine") ?? store.HarnessConfig {}
+    assert h.command == "my-cli"
+    assert h.location == "remote"
+    assert h.plan_mode_args == ["--mode", "plan"]
+    assert h.full_access_args == ["--yolo"]
+    assert h.mode_args.len() == 2u64
+    assert (h.mode_args.lookup("review") ?? []) == ["--permission-mode", "acceptEdits"]
+    assert (h.mode_args.lookup("quiet") ?? ["missing"]).is_empty()
+}
+
+test "a harness table without the new keys gets backward-compatible defaults" {
+    let c = store.Config.parse_toml("[harnesses.mine]\ncommand = \"my-cli\"\n")?
+    let h = c.harnesses.lookup_str("mine") ?? store.HarnessConfig {}
+    assert h.location == "auto"
+    assert h.plan_mode_args.is_empty()
+    assert h.full_access_args.is_empty()
+    assert h.mode_args.is_empty()
+}
+
+test "the built-in claude harness ships plan and full-access flags" {
+    let h = claude_cfg()
+    assert h.plan_mode_args == ["--permission-mode", "plan"]
+    assert h.full_access_args == ["--dangerously-skip-permissions"]
+    assert h.location == "auto"
+}
+
+test "overriding claude keeps its built-in mode flags unless the table replaces them" {
+    let kept = store.Config.parse_toml("[harnesses.claude]\ndriver = \"claude-stream-json\"\ncommand = \"/opt/claude\"\n")?
+    let k = kept.resolve_harness("claude") ?? store.HarnessConfig {}
+    assert k.command == "/opt/claude"
+    assert k.plan_mode_args == ["--permission-mode", "plan"]
+    assert k.full_access_args == ["--dangerously-skip-permissions"]
+
+    let replaced = store.Config.parse_toml("[harnesses.claude]\ndriver = \"claude-stream-json\"\ncommand = \"claude\"\nplan_mode_args = [\"--plan\"]\nfull_access_args = []\n")?
+    let r = replaced.resolve_harness("claude") ?? store.HarnessConfig {}
+    assert r.plan_mode_args == ["--plan"]
+    assert r.full_access_args.is_empty()
+}
+
+test "merge keeps the dynamic harness fields with the overlay winning by id" {
+    let base = store.Config.parse_toml("[harnesses.a]\ncommand = \"a\"\nlocation = \"local\"\nplan_mode_args = [\"--a-plan\"]\n\n[harnesses.b]\ncommand = \"b\"\nfull_access_args = [\"--b-yolo\"]\n")?
+    let overlay = store.Config.parse_toml("[harnesses.b]\ncommand = \"b2\"\nlocation = \"remote\"\n\n[harnesses.b.mode_args]\nask = [\"--ask\"]\n")?
+    let m = store.Config.merge(base, overlay)
+    let a = m.harnesses.lookup_str("a") ?? store.HarnessConfig {}
+    assert a.location == "local"
+    assert a.plan_mode_args == ["--a-plan"]
+    let b = m.harnesses.lookup_str("b") ?? store.HarnessConfig {}
+    assert b.command == "b2"
+    assert b.location == "remote"
+    assert b.full_access_args.is_empty()
+    assert (b.mode_args.lookup("ask") ?? []) == ["--ask"]
+}
+
+test "default mode adds only the base flags, extra args, resume and model" {
+    let req = ClaudeRunRequest { prompt: "hi", session_id: "s1", model: "opus", extra_args: ["--x"] }
+    assert build_claude_cli_args(req, .Some(claude_cfg())) == flags(["--x", "--resume", "s1", "--model", "opus"])
+    assert build_claude_cli_args(req) == flags(["--x", "--resume", "s1", "--model", "opus"])
+}
+
+test "plan mode adds the configured plan flags" {
+    let req = ClaudeRunRequest { prompt: "hi", interaction_mode: "plan" }
+    assert build_claude_cli_args(req, .Some(claude_cfg())) == flags(["--permission-mode", "plan"])
+}
+
+test "full-access mode adds the configured full-access flags" {
+    let req = ClaudeRunRequest { prompt: "hi", full_access: true, model: "sonnet" }
+    assert build_claude_cli_args(req, .Some(claude_cfg())) == flags(["--dangerously-skip-permissions", "--model", "sonnet"])
+}
+
+test "a custom mode uses its mode_args, and full access still applies outside plan" {
+    let cfg = claude_cfg()
+    cfg.mode_args.insert("review", ["--permission-mode", "acceptEdits"])
+    let req = ClaudeRunRequest { prompt: "hi", interaction_mode: "review" }
+    assert build_claude_cli_args(req, .Some(cfg.clone())) == flags(["--permission-mode", "acceptEdits"])
+    let open = ClaudeRunRequest { prompt: "hi", interaction_mode: "review", full_access: true }
+    assert build_claude_cli_args(open, .Some(cfg.clone())) == flags(["--permission-mode", "acceptEdits", "--dangerously-skip-permissions"])
+    let unknown = ClaudeRunRequest { prompt: "hi", interaction_mode: "nope" }
+    assert build_claude_cli_args(unknown, .Some(cfg)) == flags([])
+}
+
+test "plan mode wins over full access and never skips permissions" {
+    let req = ClaudeRunRequest { prompt: "hi", interaction_mode: "plan", full_access: true, session_id: "s" }
+    let args = build_claude_cli_args(req, .Some(claude_cfg()))
+    assert args == flags(["--permission-mode", "plan", "--resume", "s"])
+    assert !args.contains("--dangerously-skip-permissions")
+}

@@ -74,20 +74,41 @@ pub fn run_external_turn(
         } else {
             let prog = if resolved is .Some(h) && !h.command.is_empty() { h.command.clone() } else { "claude" }
             let extra = if resolved is .Some(h) { h.args.clone() } else { [] }
-            agent.run_claude_cli(agent.ClaudeRunRequest {
-                prompt: t.prompt.clone(),
-                session_id: session_id,
-                cwd: t.cwd.clone(),
-                model: t.model.clone(),
-                program: prog,
-                extra_args: extra,
-            })?
+            let env: Option<Vec<str>> = if resolved is .Some(h) { harness_env_entries(h.env) } else { .None }
+            agent.run_claude_cli(
+                agent.ClaudeRunRequest {
+                    prompt: t.prompt.clone(),
+                    session_id: session_id,
+                    cwd: t.cwd.clone(),
+                    model: t.model.clone(),
+                    program: prog,
+                    extra_args: extra,
+                    interaction_mode: if t.interaction_mode.is_empty() { "default" } else { t.interaction_mode.clone() },
+                    full_access: full_access,
+                    env: env,
+                },
+                resolved,
+            )?
         }
     }
     if !res.provider_session_id.is_empty() {
         remember_provider_session(db_ref, t.thread_id, t.harness, res.provider_session_id)
     }
     agent.TurnOutcome { text: res.text, steps: 1u64, usage: res.usage, messages: [] }
+}
+
+/// `[harnesses.<id>.env]` as `KEY=VALUE` entries, or `.None` when it sets nothing.
+priv fn harness_env_entries(env: Map<str, str>) -> Option<Vec<str>> {
+    if env.is_empty() {
+        return .None
+    }
+    let pairs: Vec<str> = []
+    for k in env.keys_view() {
+        if env.lookup_str(k) is .Some(v) {
+            pairs.push("${k}=${v}")
+        }
+    }
+    .Some(pairs)
 }
 
 /// Stores the harness and its session on the thread. If the write fails the finished turn still

@@ -124,10 +124,15 @@ priv fn redact_json(fx: FalqRuntime, text: str) -> str {
 /// A placeholder in `after` that stands for a secret in `before`. The model only ever saw the
 /// placeholder, so writing it back would destroy the secret.
 priv fn overwritten_secret(fx: FalqRuntime, before: str, after: str) -> Option<str> {
+    restored_placeholder(before, redact(fx, before), after)
+}
+
+/// A placeholder in `after` that is in `shown`, the redacted form of `before`, but not in `before` itself.
+priv fn restored_placeholder(before: str, shown: str, after: str) -> Option<str> {
     if !after.contains(REDACTED_PREFIX) {
         return .None
     }
-    for tag in placeholders(redact(fx, before)) {
+    for tag in placeholders(shown) {
         if after.contains(tag) && !before.contains(tag) {
             return .Some(tag.clone())
         }
@@ -166,6 +171,32 @@ priv fn file_disk_hash(path: str) -> u64 needs { std.sys.Fs } {
 /// One name per file: symlinks and relative spellings of an existing file resolve to it.
 priv fn file_key(path: str) -> str needs { std.sys.Fs } {
     std.path.resolve(path) ?? std.path.normalize(path)
+}
+
+/// The absolute path that opening or creating `path` leads to, with every symlink followed; its missing part is kept
+/// as it is. `.None` when that cannot be told, as behind a dangling symlink.
+priv fn landing_path(path: str) -> Option<str> needs { std.sys.Fs } {
+    let at = path.clone()
+    let missing = ""
+    loop {
+        if (try std.path.resolve(at)) is .Ok(real) {
+            return .Some(if missing.is_empty() { real } else { std.path.join(real, missing) })
+        }
+        let name = std.path.file_name(at) ?? return .None
+        if name == ".." || (try std.sys.Fs.lstat(at)).is_ok() {
+            return .None
+        }
+        missing = if missing.is_empty() { name } else { std.path.join(name, missing) }
+        at = std.path.parent(at) ?? return .None
+    }
+}
+
+/// Fails when `path` leads out of `work_root`, the worktree a turn has to itself. An empty root allows everything.
+priv fn check_in_root(tool: str, work_root: str, path: str) needs { std.sys.Fs } fails { agent.ToolError } {
+    if work_root.is_empty() || (landing_path(path) is .Some(real) && is_in_root(real, file_key(work_root))) {
+        return
+    }
+    fail tool_error(tool, "'${path}' is outside this turn's worktree '${work_root}'")
 }
 
 priv fn note_file_read(fx: FalqRuntime, turn_id: str, key: str, hash: u64) {
@@ -223,33 +254,62 @@ priv fn guard_finish_file_write(fx: FalqRuntime, turn_id: str, key: str, written
     }
 }
 
-/// Saves the content `key` had before this turn first touched it. Undo writes a turn's checkpoints
-/// back in order, so a later snapshot of the same file would win over the first: only one is kept.
+/// Saves the content `key` had before this turn first touched it.
 priv fn checkpoint_file(fx: FalqRuntime, job: agent.TurnJob, key: str, before: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    checkpoint_files(fx, job, [(key.clone(), before.clone())]).is_some()
+}
+
+/// Saves what each `(key, content)` held before this turn first touched it: all of them, or none. Undo writes a turn's
+/// checkpoints back in order, so a later snapshot of the same file would win over the first: only one is kept. Returns
+/// the ids of the new ones, or `.None` when they could not be saved.
+priv fn checkpoint_files(fx: FalqRuntime, job: agent.TurnJob, files: [(str, str)]) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Clock } {
     let now_ms = wall_ms()
-    std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
-        let held = try s.list_checkpoints(job.turn_id)
-        match held {
-            .Err(_) => false
-            .Ok(rows) => if rows.any({ r => r.path == key }) {
-                true
-            } else {
-                (try s.save_checkpoint(store.CheckpointRow {
-                    id: "cp:${job.turn_id}:${key}",
-                    thread_id: job.thread_id.clone(),
-                    turn_id: job.turn_id.clone(),
-                    path: key.clone(),
-                    before_content: before.clone(),
-                    created_at: now_ms,
-                })).is_ok()
-            }
+    std.sync.Shared.with_mutex<store.Store, Option<Vec<str>>>(fx.db) { mut s =>
+        let saved = try save_new_checkpoints(mut s, job, files, now_ms)
+        if saved is .Err(_) {
+            let _ = (try s.db.exec("ROLLBACK")).is_ok()
         }
+        saved.ok()
+    }
+}
+
+priv fn save_new_checkpoints(mut s: store.Store, job: agent.TurnJob, files: [(str, str)], now_ms: i64) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = s.db.exec("BEGIN IMMEDIATE")?
+    let held: Set<str> = Set.new()
+    for row in s.list_checkpoints(job.turn_id)? {
+        let _ = held.insert(row.path.clone())
+    }
+    let ids: Vec<str> = []
+    for (key, before) in files {
+        if !held.insert(key.clone()) {
+            continue
+        }
+        let id = "cp:${job.turn_id}:${key}"
+        s.save_checkpoint(store.CheckpointRow {
+            id: id.clone(),
+            thread_id: job.thread_id.clone(),
+            turn_id: job.turn_id.clone(),
+            path: key.clone(),
+            before_content: before.clone(),
+            created_at: now_ms,
+        })?
+        ids.push(id)
+    }
+    let _ = s.db.exec("COMMIT")?
+    ids
+}
+
+priv fn drop_checkpoint(fx: FalqRuntime, id: str) needs { std.sys.Fs } {
+    let row: Vec<bsqlite.OwnedVal> = [.Text(std.bytes.of_str(id))]
+    let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+        (try s.db.exec_params("DELETE FROM file_checkpoints WHERE id = ?", row.view_of())).is_ok()
     }
 }
 
 /// New content for a file, and what to tell the model about it.
 priv struct PlannedWrite {
-    pub text: str
+    /// `.None` leaves the file as it is.
+    pub text: Option<str>
     pub reply: str
 }
 
@@ -259,6 +319,16 @@ priv struct WriteTarget {
     pub path: str
     /// The caller knowingly overwrites a generated file or lockfile.
     pub allow_generated: bool = false
+}
+
+/// Refuses `new_text` when it would overwrite a secret of `old` with its placeholder, then saves `old` for undo.
+priv fn prepare_overwrite(fx: FalqRuntime, job: agent.TurnJob, target: WriteTarget, key: str, old: str, new_text: str) needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+    if overwritten_secret(fx, old, new_text) is .Some(tag) {
+        fail tool_error(target.tool, "refused: the new text has ${tag} where '${target.path}' holds a real secret that was redacted from what you read; leave that line out of the edit")
+    }
+    if !checkpoint_file(fx, job, key, old) {
+        fail tool_error(target.tool, "could not save an undo checkpoint for '${target.path}'; nothing was written")
+    }
 }
 
 /// Runs `plan` on the current content (`.None` for a new file) and writes its result, under the
@@ -288,22 +358,19 @@ priv fn write_guarded(
             .Ok(w) => w
             .Err(e) => fail e
         }
-        if before is .Some(old) {
-            if overwritten_secret(fx, old, next.text) is .Some(tag) {
-                fail tool_error(tool, "refused: the new text has ${tag} where '${target.path}' holds a real secret that was redacted from what you read; leave that line out of the edit")
+        if next.text is .Some(text) {
+            if before is .Some(old) {
+                prepare_overwrite(fx, job, target, key, old, text)?
             }
-            if !checkpoint_file(fx, job, key, old) {
-                fail tool_error(tool, "could not save an undo checkpoint for '${target.path}'; nothing was written")
+            if (try std.sys.write_text(key, text)) is .Err(_) {
+                fail tool_error(tool, "failed to write '${target.path}'")
             }
-        }
-        if (try std.sys.write_text(key, next.text)) is .Err(_) {
-            fail tool_error(tool, "failed to write '${target.path}'")
         }
         next
     }
     match ran {
         .Ok(done) => {
-            guard_finish_file_write(fx, job.turn_id, key, .Some(durable.content_hash64(done.text)))
+            guard_finish_file_write(fx, job.turn_id, key, if done.text is .Some(text) { .Some(durable.content_hash64(text)) } else { .None })
             done.reply
         }
         .Err(e) => {
@@ -320,12 +387,34 @@ priv fn existing_text(target: WriteTarget, before: Option<str>) -> str fails { a
     text.clone()
 }
 
+/// What an edit that turned `before` into `after` broke in the syntax of `path`, by the user's grammars when there is one.
+priv fn syntax_warning(fx: FalqRuntime, path: str, before: str, after: str) -> Option<str> needs { std.sys.Fs } {
+    let home = ""
+    for (key, value) in agent.parse_env_entries(fx.base_child_env.view_of()) {
+        if key == "HOME" {
+            home = value.clone()
+        }
+    }
+    agent.validate_source_syntax(path, after, before, agent.default_grammar_dirs(home).view_of())
+}
+
+/// The diff from `before` to `after`, with `note` and a warning when the syntax broke.
+priv fn diff_reply(fx: FalqRuntime, target: WriteTarget, before: str, after: str, note: str = "") -> str needs { std.sys.Fs } {
+    let reply = store.unified_diff(store.DiffInput { a: before.clone(), b: after.clone(), label_a: target.path.clone(), label_b: target.path.clone() })
+    for warning in [note.clone(), syntax_warning(fx, target.path, before, after) ?? ""] {
+        if !warning.is_empty() {
+            reply.push("\nwarning: ${warning}")
+        }
+    }
+    reply
+}
+
 priv fn run_write_file(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor) -> str needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
     let target = WriteTarget { tool: a.tool.clone(), path: agent.arg_req_str(a, "path")?, allow_generated: agent.arg_bool(a, "allow_generated")? }
     let content = agent.arg_req_str(a, "content")?
     write_guarded(fx, job, target, { before =>
-        let warning: Option<str> = if before is .Some(old) { agent.check_edit_syntax_balance(target.path, old, content) } else { .None }
-        .Ok(PlannedWrite { text: content.clone(), reply: if warning is .Some(w) { "ok\nwarning: ${w}" } else { "ok" } })
+        let warning: Option<str> = if before is .Some(old) { syntax_warning(fx, target.path, old, content) } else { .None }
+        .Ok(PlannedWrite { text: .Some(content.clone()), reply: if warning is .Some(w) { "ok\nwarning: ${w}" } else { "ok" } })
     })?
 }
 
@@ -334,20 +423,14 @@ priv fn run_edit_file(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCurs
     let old_str = agent.arg_req_str(a, "old_str")?
     let new_str = agent.arg_req_str(a, "new_str")?
     let replace_all = agent.arg_bool(a, "replace_all")?
-    write_guarded(fx, job, target, { before => try plan_edit(target, before, old_str, new_str, replace_all) })?
+    write_guarded(fx, job, target, { before => try plan_edit(fx, target, before, old_str, new_str, replace_all) })?
 }
 
-priv fn plan_edit(target: WriteTarget, before: Option<str>, old_str: str, new_str: str, replace_all: bool) -> PlannedWrite fails { agent.ToolError } {
+priv fn plan_edit(fx: FalqRuntime, target: WriteTarget, before: Option<str>, old_str: str, new_str: str, replace_all: bool) -> PlannedWrite needs { std.sys.Fs } fails { agent.ToolError } {
     let text = existing_text(target, before)?
     let r = agent.apply_fuzzy_edit(text, old_str, new_str, replace_all)?
-    let reply = store.unified_diff(store.DiffInput { a: text.clone(), b: r.updated.clone(), label_a: target.path.clone(), label_b: target.path.clone() })
-    if !r.warning.is_empty() {
-        reply.push("\nwarning: lines ${r.start_line}-${r.end_line}: ${r.warning}")
-    }
-    if agent.check_edit_syntax_balance(target.path, text, r.updated) is .Some(w) {
-        reply.push("\nwarning: ${w}")
-    }
-    PlannedWrite { text: r.updated, reply: reply }
+    let note = if r.warning.is_empty() { "" } else { "lines ${r.start_line}-${r.end_line}: ${r.warning}" }
+    PlannedWrite { reply: diff_reply(fx, target, text, r.updated, note), text: .Some(r.updated) }
 }
 
 priv fn run_hashline_edit(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor) -> str needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
@@ -358,10 +441,10 @@ priv fn run_hashline_edit(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgs
     } catch {
         std.json.Bad { .. } => fail tool_error(a.tool, "invalid json args: 'edits' must be an array of {op, start_line, start_hash, ...}")
     }
-    write_guarded(fx, job, target, { before => try plan_hashline_edit(target, before, edits.view_of()) })?
+    write_guarded(fx, job, target, { before => try plan_hashline_edit(fx, target, before, edits.view_of()) })?
 }
 
-priv fn plan_hashline_edit(target: WriteTarget, before: Option<str>, edits: [agent.HashlineEditOp]) -> PlannedWrite fails { agent.ToolError } {
+priv fn plan_hashline_edit(fx: FalqRuntime, target: WriteTarget, before: Option<str>, edits: [agent.HashlineEditOp]) -> PlannedWrite needs { std.sys.Fs } fails { agent.ToolError } {
     let text = existing_text(target, before)?
     let r = agent.apply_hashline_edits(text, edits)?
     let w = std.json.Writer.new()
@@ -369,14 +452,131 @@ priv fn plan_hashline_edit(target: WriteTarget, before: Option<str>, edits: [age
     w.field_str("updated", r.updated)
     w.field_str("diff", r.diff)
     w.field_u64("applied", r.applied)
-    if agent.check_edit_syntax_balance(target.path, text, r.updated) is .Some(why) {
+    if syntax_warning(fx, target.path, text, r.updated) is .Some(why) {
         w.field_str("warning", why)
     }
     w.end_object()
-    PlannedWrite { text: r.updated, reply: w.finish() }
+    PlannedWrite { text: .Some(r.updated), reply: w.finish() }
 }
 
-/// Snapshots a file for undo before something no tool can see through, such as `bash`, changes it.
+priv fn plan_patch(fx: FalqRuntime, target: WriteTarget, old: str, patch: str) -> PlannedWrite needs { std.sys.Fs } fails { agent.ToolError } {
+    let text = agent.apply_unified_patch(old, patch)?
+    PlannedWrite { reply: diff_reply(fx, target, old, text), text: .Some(text) }
+}
+
+/// Applies `patch`, or merges `merge_theirs` when it is given. Either may create the file.
+priv fn run_apply_patch(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor) -> str needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+    let target = WriteTarget { tool: a.tool.clone(), path: agent.arg_req_str(a, "path")?, allow_generated: agent.arg_bool(a, "allow_generated")? }
+    let patch = agent.arg_str(a, "patch")?
+    let merges = !agent.arg_raw_json(a, "merge_theirs", "")?.is_empty()
+    if merges == !patch.is_empty() {
+        fail tool_error(a.tool, "invalid json args: pass either 'patch', or 'merge_base' and 'merge_theirs'")
+    }
+    if !merges {
+        return write_guarded(fx, job, target, { before => try plan_patch(fx, target, before ?? "", patch) })?
+    }
+    let base = agent.arg_req_str(a, "merge_base")?
+    let theirs = agent.arg_str(a, "merge_theirs")?
+    write_guarded(fx, job, target, { before =>
+        let ours = before ?? ""
+        let merged = agent.merge_three_way(base, ours, theirs)
+        .Ok(if merged.conflicts > 0u64 {
+            PlannedWrite { text: .None, reply: "${merged.conflicts} conflict(s); '${target.path}' was not changed. Resolve them and write the result:\n${merged.text}" }
+        } else {
+            PlannedWrite { reply: diff_reply(fx, target, ours, merged.text), text: .Some(merged.text) }
+        })
+    })?
+}
+
+/// `ast` with `replace_symbol`. The tool finds the symbol and writes the file itself, here under the turn's lease and
+/// after the same checks and checkpoint as any other edit.
+priv fn run_replace_symbol(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+    let target = WriteTarget { tool: a.tool.clone(), path: agent.arg_req_str(a, "path")? }
+    let replacement = agent.arg_req_str(a, "replacement")?
+    let key = file_key(target.path)
+    let held = guard_begin_file_write(fx, job.turn_id, target.tool, key)?
+    let ran: Result<str, agent.ToolError> = try {
+        if held is .Text { text } {
+            prepare_overwrite(fx, job, target, key, text, replacement)?
+        }
+        agent.execute_fs_tool(call, fx.base_child_env)?
+    }
+    guard_finish_file_write(fx, job.turn_id, key, if ran.is_ok() { .Some(file_disk_hash(key)) } else { .None })
+    match ran {
+        .Ok(reply) => reply
+        .Err(e) => fail e
+    }
+}
+
+/// `archive` with `extract` or `create`, which only ever make new files. All of them are leased, and checkpointed as
+/// empty, before the first is written: a checkpoint cannot say that a file was absent, so undo empties them.
+priv fn run_archive_write(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor, call: agent.ToolCall, made: [str]) -> str needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+    // Many files can be involved, so they go to a holder that lets go of them all at once.
+    let holder = "archive:${job.turn_id}:${std.sync.next_unique_id()}"
+    defer std.sync.Shared.with_mutex<durable.FileGuardState, ()>(fx.file_guard) { mut g => g.release_turn(holder) }
+    let files: Vec<(str, str)> = Vec.with_capacity(made.len())
+    for path in made {
+        let key = file_key(path)
+        if !(guard_begin_file_write(fx, holder, a.tool, key)? is .Missing) {
+            fail tool_error(a.tool, "'${path}' already exists")
+        }
+        files.push((key, ""))
+    }
+    let .Some(saved) = checkpoint_files(fx, job, files.view_of()) else {
+        fail tool_error(a.tool, "could not save undo checkpoints; nothing was written")
+    }
+    let ran = try agent.execute_fs_tool(call, fx.base_child_env)
+    match ran {
+        .Ok(reply) => reply
+        .Err(e) => {
+            // Undo must not create the files that were never made.
+            for id in saved {
+                if !(std.sys.Fs.exists(id[job.turn_id.len() + 4u64..id.len()]) ?? false) {
+                    drop_checkpoint(fx, id)
+                }
+            }
+            fail e
+        }
+    }
+}
+
+priv fn run_ast(fx: FalqRuntime, job: agent.TurnJob, work_root: str, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    for path in [agent.arg_str(a, "path")?, agent.arg_str(a, "dir")?] {
+        if !path.is_empty() {
+            check_in_root(a.tool, work_root, path)?
+        }
+    }
+    if agent.arg_req_str(a, "op")? == "replace_symbol" {
+        return run_replace_symbol(fx, job, a, call)?
+    }
+    agent.execute_fs_tool(call, fx.base_child_env)?
+}
+
+priv fn run_archive(fx: FalqRuntime, job: agent.TurnJob, work_root: str, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let archive = agent.arg_req_str(a, "archive_path")?
+    let given = agent.arg_str(a, "target_dir")?
+    let target = if given.is_empty() { "." } else { given }
+    check_in_root(a.tool, work_root, archive)?
+    match agent.arg_req_str(a, "op")? {
+        "extract" => {
+            check_in_root(a.tool, work_root, target)?
+            run_archive_write(fx, job, a, call, agent.archive_extract_paths(archive, target)?.view_of())?
+        }
+        "create" => {
+            // The entries are relative to `target_dir`, where a symlink can still lead elsewhere.
+            for entry in agent.arg_str_vec(a, "paths")? {
+                check_in_root(a.tool, work_root, std.path.join(target, entry))?
+            }
+            run_archive_write(fx, job, a, call, [archive.clone()])?
+        }
+        _ => agent.execute_fs_tool(call, fx.base_child_env)?
+    }
+}
+
+/// Snapshots a file for undo before something no tool can see through, such as `bash`, changes it. The reply has the
+/// Merkle root of all files this turn has checkpointed, so an equal root later means that none of them changed.
 priv fn run_checkpoint(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor) -> str needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
     let path = agent.arg_req_str(a, "path")?
     let key = file_key(path)
@@ -388,7 +588,10 @@ priv fn run_checkpoint(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCur
     if !checkpoint_file(fx, job, key, text) {
         fail tool_error(a.tool, "could not save the checkpoint")
     }
-    "ok: rewind restores '${path}' to its first checkpoint of this turn"
+    let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.CheckpointRow>>(fx.db) { mut s => s.list_checkpoints(job.turn_id) ?? [] }
+    let present = [cp.path.clone() for cp in rows if std.sys.Fs.exists(cp.path) ?? false]
+    let root = agent.checkpoint_merkle_root(present.view_of())?
+    "ok: rewind restores '${path}' to its first checkpoint of this turn\nmerkle_root: ${root} (${present.len()} checkpointed file(s) as they are now)"
 }
 
 /// Puts files this turn changed back to how they were before it, all of them or only `path`.
@@ -428,8 +631,8 @@ priv fn run_rewind(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor)
 }
 
 /// Runs a tool that works on this machine's files, or answers `.None` for any other. Replies are not
-/// redacted yet.
-priv fn run_file_tool(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall) -> Option<str> needs { std.sys.Fs, std.sys.Clock, agent.ToolRunner } fails { agent.ToolError } {
+/// redacted yet. In a turn with a `work_root`, the tools that take several paths refuse any that leads out of it.
+priv fn run_file_tool(fx: FalqRuntime, job: agent.TurnJob, work_root: str, call: agent.ToolCall) -> Option<str> needs { std.sys.Fs, std.sys.Clock, agent.ToolRunner } fails { agent.ToolError } {
     match call.name {
         "read_file" => {
             let key = file_key(agent.arg_req_str(tool_args(call)?, "path")?)
@@ -451,6 +654,13 @@ priv fn run_file_tool(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall)
         "write_file" => .Some(run_write_file(fx, job, tool_args(call)?)?)
         "edit_file" => .Some(run_edit_file(fx, job, tool_args(call)?)?)
         "hashline_edit" => .Some(run_hashline_edit(fx, job, tool_args(call)?)?)
+        "apply_patch" => {
+            let a = tool_args(call)?
+            check_in_root(a.tool, work_root, agent.arg_req_str(a, "path")?)?
+            .Some(run_apply_patch(fx, job, a)?)
+        }
+        "ast" => .Some(run_ast(fx, job, work_root, call)?)
+        "archive" => .Some(run_archive(fx, job, work_root, call)?)
         "checkpoint" => .Some(run_checkpoint(fx, job, tool_args(call)?)?)
         "rewind" => .Some(run_rewind(fx, job, tool_args(call)?)?)
         "syntax_search" => {
@@ -565,16 +775,22 @@ priv fn redact_reply(fx: FalqRuntime, name: str, out: str) -> str {
 
 /// The tools a codemode script or DAG calls: file tools keep the turn's guard and checkpoints, and web
 /// tools run on this server. Replies are redacted before the script sees them, since it could turn a
-/// secret into something no scrubber recognizes.
+/// secret into something no scrubber recognizes. `before_tool` hooks decide on these calls too, or a script would be a
+/// way around them.
 priv layer FalqScriptTools(
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
     job: agent.TurnJob,
     is_remote: bool,
+    work_root: str,
+    plugins: Vec<agent.PluginManifest>,
 ): agent.ToolRunner needs { std.sys.Fs, std.sys.Clock, std.sys.Process, agent.ToolRunner, WebTools } {
     fn execute(call: agent.ToolCall) -> str fails { agent.ToolError } {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
-        let ran: Result<str, agent.ToolError> = try run_script_tool(fx, job, is_remote, call)
+        let ran: Result<str, agent.ToolError> = try {
+            let allowed = run_before_tool(fx, job, plugins.view_of(), if is_remote { "" } else { work_root }, call)?
+            run_script_tool(fx, job, is_remote, work_root, allowed)?
+        }
         match ran {
             .Ok(out) => redact_reply(fx, call.name, out)
             .Err(e) => fail tool_error(e.tool, redact(fx, e.message))
@@ -582,11 +798,11 @@ priv layer FalqScriptTools(
     }
 }
 
-priv fn run_script_tool(fx: FalqRuntime, job: agent.TurnJob, is_remote: bool, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock, agent.ToolRunner, WebTools } fails { agent.ToolError } {
+priv fn run_script_tool(fx: FalqRuntime, job: agent.TurnJob, is_remote: bool, work_root: str, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock, agent.ToolRunner, WebTools } fails { agent.ToolError } {
     if is_web_tool(call.name) {
         return WebTools.call(call.name, call.args_json)?
     }
-    if !is_remote && run_file_tool(fx, job, call)? is .Some(out) {
+    if !is_remote && run_file_tool(fx, job, work_root, call)? is .Some(out) {
         return out
     }
     agent.ToolRunner.execute(call)?
@@ -594,16 +810,17 @@ priv fn run_script_tool(fx: FalqRuntime, job: agent.TurnJob, is_remote: bool, ca
 
 // ---- plugins ----
 
-/// The manifests of the installed plugins that are switched on.
-priv fn enabled_plugins(fx: FalqRuntime) -> Vec<agent.PluginManifest> needs { std.sys.Fs } {
-    let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.PluginRow>>(fx.db) { mut s => s.list_plugins() ?? [] }
-    let out: Vec<agent.PluginManifest> = []
-    for r in rows {
-        if (try std.json.decode<agent.PluginManifest>(r.manifest_json)) is .Ok(m) && m.enabled {
-            out.push(m.clone())
-        }
-    }
-    out
+/// The plugins for work in `cwd`: those of the user's and the directory's `plugin.toml` files, under the stored ones.
+/// A turn in a worktree gets the plugins of the repository, which git does not copy there when they are untracked.
+priv fn installed_plugins(fx: FalqRuntime, cwd: str) -> Vec<agent.PluginManifest> needs { std.sys.Fs, std.sys.Clock } {
+    let dir = skill_root(fx, cwd)
+    let owner = if worktree_at(dir) is .Some(w) { w.repo } else { dir }
+    agent.merge_plugins(discover_plugins_cached(fx.discovery_cache, owner, fx.home_dir).view_of(), stored_plugins(fx.db).view_of())
+}
+
+/// The [[installed_plugins]] that are switched on.
+priv fn enabled_plugins(fx: FalqRuntime, cwd: str) -> Vec<agent.PluginManifest> needs { std.sys.Fs, std.sys.Clock } {
+    [p.clone() for p in installed_plugins(fx, cwd) if p.enabled]
 }
 
 /// The vault secrets of plugin `plugin_id`, stored as `plugin:<id>:<name>`, as `<name>=<value>` entries for its
@@ -665,17 +882,61 @@ priv fn run_hooks(fx: FalqRuntime, plugins: [agent.PluginManifest], payload: Hoo
     if !plugins.any({ p => agent.plugin_subscribes_hook(p, payload.event) }) {
         return
     }
-    let sent = HookPayload {
+    let _ = dispatch_hooks(fx, plugins, payload.event, hook_json(fx, payload))
+}
+
+/// The payload as a hook gets it: without secrets, and cut to size.
+priv fn hook_json(fx: FalqRuntime, payload: HookPayload) -> str {
+    std.json.encode(HookPayload {
         args_json: agent.apply_output_budget(redact_json(fx, payload.args_json), HOOK_TEXT_MAX_BYTES, 0u64),
         output: agent.apply_output_budget(payload.output, HOOK_TEXT_MAX_BYTES, 0u64),
         ..payload.clone()
+    })
+}
+
+priv fn tool_payload(job: agent.TurnJob, event: str, call: agent.ToolCall) -> HookPayload {
+    HookPayload {
+        event: event.clone(),
+        thread_id: job.thread_id.clone(),
+        turn_id: job.turn_id.clone(),
+        call_id: call.id.clone(),
+        tool: call.name.clone(),
+        args_json: call.args_json.clone(),
     }
-    let _ = dispatch_hooks(fx, plugins, payload.event, std.json.encode(sent))
+}
+
+/// Asks the `before_tool` hooks about `call`, one after another, and returns the call to make: each hook sees the
+/// arguments the one before it left. Fails when one blocks the call. A hook that fails or times out allows it. New
+/// arguments are resolved against `work_root`, like the model's own.
+priv fn run_before_tool(fx: FalqRuntime, job: agent.TurnJob, plugins: [agent.PluginManifest], work_root: str, call: agent.ToolCall) -> agent.ToolCall needs { std.sys.Fs, std.sys.Process } fails { agent.ToolError } {
+    let next = call.clone()
+    for p in plugins {
+        let payload = hook_json(fx, tool_payload(job, "before:tool", next))
+        for d in dispatch_hooks(fx, [p.clone()], "before:tool", payload).deliveries {
+            if !d.ok {
+                continue
+            }
+            let wants = agent.parse_before_tool_decision(d.output)
+            if wants.decision == "block" {
+                fail tool_error(call.name, redact(fx, "plugin '${p.id}' blocked this call: ${wants.reason}"))
+            }
+            if wants.updated_args_json.is_empty() {
+                continue
+            }
+            // The hook saw placeholders for secrets, and running the tool with those would write them down as text.
+            if restored_placeholder(next.args_json, redact_json(fx, next.args_json), wants.updated_args_json) is .Some(tag) {
+                fail tool_error(call.name, "plugin '${p.id}' rewrote arguments that hold a redacted secret (${tag})")
+            }
+            let updated = agent.ToolCall { args_json: wants.updated_args_json, ..next }
+            next = if work_root.is_empty() { updated } else { root_tool_call(updated, work_root) }
+        }
+    }
+    next
 }
 
 /// Tools that need the server, on top of whichever `ToolRunner` runs the native ones. `job` is the calling
-/// turn and `cwd` the directory whose skills it uses, empty for the configured default. Plugins hear of
-/// every call before and after it runs, and no secret in a reply gets past this layer.
+/// turn and `cwd` the directory whose skills and plugins it uses, empty for the configured default. Plugins can
+/// change or block every call before it runs and hear of it after, and no secret in a reply gets past this layer.
 pub layer FalqServerTools(
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
     job: agent.TurnJob,
@@ -686,19 +947,11 @@ pub layer FalqServerTools(
     fn execute(call: agent.ToolCall) -> str fails { agent.ToolError } {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
-        let plugins = enabled_plugins(fx)
-        let note = HookPayload {
-            event: "before:tool",
-            thread_id: job.thread_id.clone(),
-            turn_id: job.turn_id.clone(),
-            call_id: call.id.clone(),
-            tool: call.name.clone(),
-            args_json: call.args_json.clone(),
-        }
-        run_hooks(fx, plugins.view_of(), note)
+        let plugins = enabled_plugins(fx, cwd)
+        let allowed = run_before_tool(fx, job, plugins.view_of(), if is_remote { "" } else { work_root }, call)?
         let span = fx.telemetry.start_tool(job.thread_id, call.name)
         let started_ns = std.sys.Clock.now()
-        let ran: Result<str, agent.ToolError> = try run_server_tool(fx, cell, job, is_remote, cwd, work_root, plugins.view_of(), call)
+        let ran: Result<str, agent.ToolError> = try run_server_tool(fx, cell, job, is_remote, cwd, work_root, plugins.view_of(), allowed)
         // A tool's own error text can quote what it read.
         let (ok, text) = match ran {
             .Ok(out) => (true, out.clone())
@@ -706,7 +959,7 @@ pub layer FalqServerTools(
         }
         observe_since(fx.telemetry.metrics.tool_ms, started_ns)
         fx.telemetry.finish_span(fx.db, move span, if ok { "done" } else { "failed" }, if ok { "" } else { text }, std.sys.Clock.now() - started_ns)
-        run_hooks(fx, plugins.view_of(), HookPayload { event: "after:tool", ok: ok, output: redact_json(fx, text), ..note })
+        run_hooks(fx, plugins.view_of(), HookPayload { ok: ok, output: redact_json(fx, text), ..tool_payload(job, "after:tool", allowed) })
         if !ok {
             fail tool_error(call.name, text)
         }
@@ -912,7 +1165,7 @@ priv fn run_server_tool(
             catalog: agent.build_codemode_catalog(all_specs.view_of()),
         }
         let script_root = if is_remote { "" } else { work_root.clone() }
-        let res = provide { agent.RedactingEventSink(sink_thread, fx.hub, fx.scrubber), FalqScriptTools(cell, job, is_remote) } {
+        let res = provide { agent.RedactingEventSink(sink_thread, fx.hub, fx.scrubber), FalqScriptTools(cell, job, is_remote, work_root, plugins.to_vec()) } {
             provide { RootedTools(script_root), agent.RuntimeTurnControl(fx.turns, fx.db, fx.hub, job.thread_id.clone(), job.turn_id.clone()) } {
                 fx.codemode_pool.run_js(req)?
             }
@@ -928,7 +1181,7 @@ priv fn run_server_tool(
             std.json.Bad { .. } => fail tool_error(call.name, "invalid json args: 'steps' must be an array of {id, tool, args_json, ...}")
         }
         let script_root = if is_remote { "" } else { work_root.clone() }
-        let res = provide { agent.RedactingEventSink(sink_thread, fx.hub, fx.scrubber), FalqScriptTools(cell, job, is_remote) } {
+        let res = provide { agent.RedactingEventSink(sink_thread, fx.hub, fx.scrubber), FalqScriptTools(cell, job, is_remote, work_root, plugins.to_vec()) } {
             provide { RootedTools(script_root), agent.RuntimeTurnControl(fx.turns, fx.db, fx.hub, job.thread_id.clone(), job.turn_id.clone()) } {
                 agent.run_codemode_dag(steps.view_of())?
             }
@@ -952,7 +1205,7 @@ priv fn run_server_tool(
     if is_remote && (call.name == "checkpoint" || call.name == "rewind") {
         fail tool_error(call.name, "checkpoints cover files on the server only, not on a remote machine")
     }
-    if !is_remote && run_file_tool(fx, job, call)? is .Some(out) {
+    if !is_remote && run_file_tool(fx, job, work_root, call)? is .Some(out) {
         return redact_reply(fx, call.name, out)
     }
     redact_reply(fx, call.name, agent.ToolRunner.execute(call)?)

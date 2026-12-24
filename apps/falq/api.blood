@@ -609,7 +609,11 @@ pub layer FalqApiLive(
         OkReply { ok: false, error: "oauth logins are not set up here" }
     }
 
-    fn list_plugins() -> PluginsReply { PluginsReply { plugins: stored_plugins(db_ref) } }
+    fn list_plugins() -> PluginsReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        PluginsReply { plugins: installed_plugins(fx, "") }
+    }
 
     fn register_plugin(body: agent.PluginManifest) -> OkReply {
         if body.id.trim().is_empty() || body.id.contains(":") {
@@ -636,7 +640,7 @@ pub layer FalqApiLive(
     fn dispatch_hook(body: HookDispatchRequest) -> agent.HookDispatchReport {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
-        dispatch_hooks(fx, stored_plugins(db_ref).view_of(), body.event, body.payload_json)
+        dispatch_hooks(fx, installed_plugins(fx, "").view_of(), body.event, body.payload_json)
     }
 
     fn run_pty(body: LivePtyRequest) -> agent.LivePtyResult fails { http.Answered } {

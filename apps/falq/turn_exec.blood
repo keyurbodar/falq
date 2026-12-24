@@ -14,6 +14,8 @@ pub linear struct FalqRuntime {
     pub hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>
     pub subagents: std.sync.Shared<std.sync.Mutex<agent.SubagentHubState>>
     pub vec_cache: std.sync.Shared<std.sync.Mutex<store.VectorCache>>
+    /// How many vectors `vec_cache` held when [[refresh_vector_index]] last indexed it.
+    pub indexed_vectors: std.sync.Shared<std.sync.Atomic<u64>>
     pub model_cache: std.sync.Shared<std.sync.Mutex<ModelCatalogCache>>
     pub discovery_cache: std.sync.Shared<PromptDiscoveryCache>
     pub telemetry: FalqTelemetry
@@ -76,7 +78,7 @@ pub fn FalqRuntime.open(
     })
     let vec_cache = std.sync.Shared.new_mutex<store.VectorCache>(move vc_raw)
     let model_cache = std.sync.Shared.new_mutex<ModelCatalogCache>(ModelCatalogCache {})
-    let discovery_cache = PromptDiscoveryCache.new()
+    let discovery_cache = PromptDiscoveryCache.new(DISCOVERY_MAX_AGE_MS, home_dir)
     let config_shared = std.sync.Shared.new_mutex<store.Config>(config.clone())
     let redact_key = store.derive_master_key_32("falq:redact:${jwt_secret}")
     set_subagent_limit(subagents, config)
@@ -86,6 +88,7 @@ pub fn FalqRuntime.open(
         hub: hub.share(),
         subagents: subagents.share(),
         vec_cache: move vec_cache,
+        indexed_vectors: std.sync.Shared.new_atomic<u64>(0u64),
         model_cache: move model_cache,
         discovery_cache: move discovery_cache,
         telemetry: move telemetry,
@@ -119,6 +122,7 @@ pub fn FalqRuntime.share(fx: FalqRuntime) -> FalqRuntime {
         hub: fx.hub.share(),
         subagents: fx.subagents.share(),
         vec_cache: fx.vec_cache.share(),
+        indexed_vectors: fx.indexed_vectors.share(),
         model_cache: fx.model_cache.share(),
         discovery_cache: fx.discovery_cache.share(),
         telemetry: fx.telemetry.share(),
@@ -168,7 +172,7 @@ pub fn FalqRuntime.close_cell(move cell: std.sync.Shared<std.sync.Mutex<FalqRunt
 }
 
 pub fn FalqRuntime.close(move fx: FalqRuntime) needs { std.sys.Fs, std.sys.Process } {
-    let FalqRuntime { db, readers, hub, subagents, vec_cache, model_cache, discovery_cache, telemetry, mem_sink, turns, codemode_pool, file_guard, config_shared, scrubber, mcp_callers, oauth_pending, .. } = move fx
+    let FalqRuntime { db, readers, hub, subagents, vec_cache, indexed_vectors, model_cache, discovery_cache, telemetry, mem_sink, turns, codemode_pool, file_guard, config_shared, scrubber, mcp_callers, oauth_pending, .. } = move fx
     std.sync.Shared.release_mutex<Map<str, agent.McpOAuthPending>>(move oauth_pending)
     std.sync.Shared.release_mutex<Map<u64, (str, str)>>(move mcp_callers)
     std.sync.Shared.release_mutex<agent.SecretScrubber>(move scrubber)
@@ -183,6 +187,7 @@ pub fn FalqRuntime.close(move fx: FalqRuntime) needs { std.sys.Fs, std.sys.Proce
     FalqTelemetry.close(move telemetry)
     PromptDiscoveryCache.release(move discovery_cache)
     std.sync.Shared.release_mutex<ModelCatalogCache>(move model_cache)
+    std.sync.Shared.release_atomic<u64>(move indexed_vectors)
     std.sync.Shared.release_mutex<store.VectorCache>(move vec_cache)
     std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents)
     std.sync.Shared.release_mutex<agent.EventHubState>(move hub)
@@ -729,6 +734,8 @@ pub fn execute_turn(fx: FalqRuntime, job: agent.TurnJob) needs { std.sys.Fs, std
         let options = agent.TurnOptions { interaction_mode: job.options.interaction_mode.clone(), depth: job.options.depth }
         let _ = steer_thread(fx, job.thread_id, std.text.join(unseen, "\n\n"), options, "late:${job.turn_id}")
     }
+    // Last, when nobody waits for this turn any more.
+    refresh_vector_index(fx.vec_cache, fx.indexed_vectors)
 }
 
 priv fn commit_result(
@@ -807,8 +814,16 @@ priv fn with_note(text: str, note: str) -> str {
     if note.is_empty() { text.clone() } else { "${text}\n\n[${note}]" }
 }
 
-priv fn run_turn_hooks(fx: FalqRuntime, job: agent.TurnJob, event: str) needs { std.sys.Fs, std.sys.Process } {
-    run_hooks(fx, enabled_plugins(fx).view_of(), HookPayload {
+/// The directory on this server whose plugins hear of `job`: its thread's, or its parent's for a subagent. Empty for a
+/// thread on another machine, whose path means nothing here.
+priv fn hooks_cwd(fx: FalqRuntime, job: agent.TurnJob) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let o = job.options
+    let .Some(t) = load_thread(fx, if o.parent_thread_id.is_empty() { job.thread_id } else { o.parent_thread_id }) else { return "" }
+    if t.machine_id.is_empty() || t.machine_id == "local" { t.cwd.clone() } else { "" }
+}
+
+priv fn run_turn_hooks(fx: FalqRuntime, job: agent.TurnJob, event: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    run_hooks(fx, enabled_plugins(fx, hooks_cwd(fx, job)).view_of(), HookPayload {
         event: event.clone(),
         thread_id: job.thread_id.clone(),
         turn_id: job.turn_id.clone(),
@@ -985,12 +1000,12 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob) -> agent.TurnOutcome need
     // A subagent's stream belongs to the thread that is watching it.
     let sink_thread = if is_subagent { o.parent_thread_id.clone() } else { id.clone() }
     let from_config = !fx.config_path.is_empty() && live_route(fx.config_shared, o.model) is .Some(_)
-    // A path on another machine names no skills here.
+    // A path on another machine names no skills or plugins here.
     let skills_cwd = if is_remote { "" } else { cwd }
     provide {
         agent.RedactingEventSink(sink_thread, fx.hub, fx.scrubber),
         SqliteStepStore(fx.db),
-        TurnToolSpecs(enabled_plugins(fx), has_mcp_servers(fx), is_subagent),
+        TurnToolSpecs(enabled_plugins(fx, skills_cwd), has_mcp_servers(fx), is_subagent),
     } {
         provide { agent.RuntimeTurnControl(fx.turns, fx.db, fx.hub, id, job.turn_id) } {
             provide { MachineTools(if is_remote { machine_id } else { "" }, endpoint, fx.jwt_secret, work_root) } {
@@ -1217,45 +1232,55 @@ priv fn release_turn_worktree(fx: FalqRuntime, job: agent.TurnJob) -> str needs 
 priv fn tool_dir_arg(tool: str) -> Option<str> {
     match tool {
         "bash" => .Some("cwd")
-        "glob" | "grep" | "fuzzy_find" | "syntax_search" => .Some("dir")
+        "glob" | "grep" | "fuzzy_find" | "syntax_search" | "ast" => .Some("dir")
+        "archive" => .Some("target_dir")
         _ => .None
     }
 }
 
-/// `call` with its relative file arguments resolved against `root`. Resolving twice changes nothing more.
+/// The argument that names the file a tool works on.
+priv fn tool_file_arg(tool: str) -> Option<str> {
+    match tool {
+        "read_file" | "write_file" | "edit_file" | "hashline_read" | "hashline_edit" | "checkpoint" | "rewind" | "apply_patch" | "ast" => .Some("path")
+        "archive" => .Some("archive_path")
+        _ => .None
+    }
+}
+
+/// `call` with its relative file arguments resolved against `root`. Resolving twice changes nothing more. The `paths`
+/// of `archive` stay as they are: the tool takes them relative to its `target_dir` only.
 priv fn root_tool_call(call: agent.ToolCall, root: str) -> agent.ToolCall {
     let dir_arg = tool_dir_arg(call.name)
-    let key = match call.name {
-        "read_file" | "write_file" | "edit_file" | "hashline_read" | "hashline_edit" | "checkpoint" | "rewind" => "path"
-        _ => (dir_arg ?? "").clone()
-    }
+    let file_arg = tool_file_arg(call.name)
     // Malformed arguments go through for the tool itself to refuse.
     let parsed = std.json.Value.parse(call.args_json) catch { std.json.Bad { .. } => return call.clone() }
     let .Object { keys, values } = parsed else { return call.clone() }
-    if key.is_empty() {
+    if dir_arg is .None && file_arg is .None {
         return call.clone()
     }
     let flavor = std.path.host_flavor()
     let out = std.json.ObjectBuilder { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
-    let seen = false
+    let has_dir = false
     for i in 0u64..keys.len() {
-        if keys[i] == key && values[i].as_str() is .Some(p) {
-            seen = true
-            // An empty path means every file to `rewind`.
-            let full = if p.is_empty() && call.name == "rewind" { "" } else if p.is_empty() || p == "." { root.clone() } else if std.path.is_abs_in(flavor, p) { p.clone() } else { std.path.join_in(flavor, root, p) }
-            out.push(key, .Str { value: full })
+        let is_dir = dir_arg is .Some(k) && keys[i] == k
+        let is_file = file_arg is .Some(k) && keys[i] == k
+        if (is_dir || is_file) && values[i].as_str() is .Some(p) {
+            has_dir = has_dir || is_dir
+            // An empty path means every file to `rewind`, and none to `ast`.
+            let full = if p.is_empty() && is_file && (call.name == "rewind" || call.name == "ast") { "" } else if p.is_empty() || p == "." { root.clone() } else if std.path.is_abs_in(flavor, p) { p.clone() } else { std.path.join_in(flavor, root, p) }
+            out.push(keys[i], .Str { value: full })
         } else {
             out.push(keys[i], values[i])
         }
     }
-    if !seen && dir_arg is .Some(_) {
-        out.push(key, .Str { value: root.clone() })
+    if !has_dir && dir_arg is .Some(k) {
+        out.push(k, .Str { value: root.clone() })
     }
     agent.ToolCall { args_json: std.json.ObjectBuilder.finish(move out).encode(), ..call.clone() }
 }
 
 /// Points a turn at its own worktree: relative paths resolve under `root`. A convenience and no sandbox, since
-/// absolute paths and `..` pass through. Empty changes nothing.
+/// absolute paths and `..` pass through; [[check_in_root]] is what refuses them. Empty changes nothing.
 priv layer RootedTools(root: str): agent.ToolRunner needs { agent.ToolRunner } {
     fn execute(call: agent.ToolCall) -> str fails { agent.ToolError } {
         if root.is_empty() { agent.ToolRunner.execute(call)? } else { agent.ToolRunner.execute(root_tool_call(call, root))? }

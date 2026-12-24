@@ -28,11 +28,11 @@ from harbor.agents.installed.base import (
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 
-VALID_REASONING_LEVELS = frozenset({"low", "medium", "high", "xhigh", "max"})
+VALID_REASONING_LEVELS = frozenset({"minimal", "low", "medium", "high", "xhigh", "max"})
 
 
 class FalqOptions(InstalledAgentOptions):
-    reasoning_effort: Literal["low", "medium", "high", "xhigh", "max"] | None = Field(
+    reasoning_effort: Literal["minimal", "low", "medium", "high", "xhigh", "max"] | None = Field(
         default="medium",
         validation_alias=AliasChoices("reasoning_effort", "effort", "thinking"),
         description="Reasoning effort forwarded to Falq's native LLM providers.",
@@ -115,6 +115,8 @@ def _render_falq_config(
     ]
     if wire_kind:
         lines.append(f'kind = "{wire_kind}"')
+    if prov_name.startswith("opencode") or "opencode.ai" in base_url:
+        lines.append('session_header = "x-opencode-session"')
     lines.extend(
         [
             f'base_url = "{base_url}"',
@@ -242,6 +244,13 @@ class FalqAgent(BaseInstalledAgent):
         if resolved_base_url and (wire_kind == "anthropic" or prov_name == "anthropic"):
             if not resolved_base_url.endswith("/v1"):
                 resolved_base_url = f"{resolved_base_url}/v1"
+        elif not resolved_base_url and prov_name == "opencode-go":
+            # Use each OpenCode Go model's native recommended wire format when no explicit base_url was forced.
+            if not wire_kind and bare.startswith("muse-"):
+                wire_kind = "openai-responses"
+            elif not wire_kind and bare.startswith("claude-"):
+                wire_kind = "anthropic"
+                resolved_base_url = "https://opencode.ai/inference/go/anthropic/v1"
 
         model_arg = f"{prov_name}/{bare}"
         key_env = getattr(self, "_model_api_key_name", None) or _api_key_env_name(prov_name)

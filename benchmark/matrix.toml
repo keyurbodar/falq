@@ -1,4 +1,4 @@
-# Canonical 5-Way Harbor Evaluation Matrix:
+# Canonical 5-Way Harbor Evaluation Matrix (OpenCode Go):
 # Falq (native pure-Blood) vs Claude Code vs Pi vs OpenCode vs Oh My Pi (omp)
 
 [defaults]
@@ -7,12 +7,12 @@ concurrency = 4
 trials = 3
 interleave = true
 smoke_limit = 5
-reasoning_sweep_limit = 20
 
 [endpoint.opencode_go]
-base_url = "https://opencode.ai/inference/go/anthropic"
+openai_base_url = "https://opencode.ai/inference/go/openai/v1"
+anthropic_base_url = "https://opencode.ai/inference/go/anthropic"
+session_header = "x-opencode-session"
 api_key_name = "OPENCODE_API_KEY"
-api_format = "anthropic_messages"
 
 [suites.terminal_bench]
 dataset = "terminal-bench@2.0"
@@ -23,24 +23,16 @@ path = "benchmark/datasets/deep-swe/tasks"
 repo = "https://github.com/datacurve-ai/deep-swe.git"
 description = "DeepSWE (116 contamination-free long-horizon SWE tasks across TS/Go/Python/JS/Rust)"
 
-[models]
-# Available on OpenCode Go Anthropic-compatible endpoint (https://opencode.ai/inference/go/anthropic):
-opencode_go = [
-  "anthropic/deepseek-v4-pro",
-  "anthropic/kimi-k3.1-pro",
-  "anthropic/glm-5.4",
-  "anthropic/qwen4-max",
-  "anthropic/claude-haiku-5-5",
-]
-# Direct Anthropic API models (when using ANTHROPIC_API_KEY):
-anthropic_direct = [
-  "anthropic/claude-opus-5-6",
-  "anthropic/claude-sonnet-5-6",
-]
+# Locked evaluation models & their official OpenCode Go reasoning effort levels:
+[models.deepseek_v4_1_flash]
+id = "deepseek-v4.1-flash"
+recommended_api = "chat-completions"
+reasoning_levels = ["low", "high", "max"]
 
-[reasoning]
-default = "medium"
-levels = ["low", "medium", "high", "xhigh", "max"]
+[models.muse_ember_1_1]
+id = "muse-ember-1.1"
+recommended_api = "responses"
+reasoning_levels = ["minimal", "low", "medium", "high", "xhigh", "max"]
 
 [harnesses.falq]
 kind = "custom"

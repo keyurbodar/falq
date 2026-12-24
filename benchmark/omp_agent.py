@@ -216,16 +216,15 @@ class OmpAgent(BaseInstalledAgent):
                 "id": bare_model,
                 "reasoning": effort != "off",
             }
-            models_doc = {
-                "providers": {
-                    CUSTOM_PROVIDER_ID: {
-                        "baseUrl": base_url.rstrip("/"),
-                        "apiKey": f"${api_key_name}",
-                        "api": _omp_api_kind(api_fmt_str, provider),
-                        "models": [model_entry],
-                    }
-                }
+            prov_obj: dict[str, Any] = {
+                "baseUrl": base_url.rstrip("/"),
+                "apiKey": f"${api_key_name}",
+                "api": _omp_api_kind(api_fmt_str, provider),
+                "models": [model_entry],
             }
+            if "opencode.ai" in base_url:
+                prov_obj["headers"] = {"x-opencode-session": f"harbor-omp-{int(time.time())}-{os.getpid()}"}
+            models_doc = {"providers": {CUSTOM_PROVIDER_ID: prov_obj}}
             local_models = self.logs_dir / "omp-models.json"
             local_models.write_text(json.dumps(models_doc, indent=2), encoding="utf-8")
             await environment.upload_file(

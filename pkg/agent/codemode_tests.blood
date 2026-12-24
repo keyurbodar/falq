@@ -1,0 +1,154 @@
+namespace agent
+
+/// `echo` answers its arguments, `words` answers four lines, `boom` fails, anything else names itself.
+priv layer CodemodeTools: ToolRunner {
+    fn execute(call: ToolCall) -> str fails { ToolError } {
+        if call.name == "echo" {
+            return call.args_json.clone()
+        }
+        if call.name == "words" {
+            return "alpha\nbeta\nalphabet\ngamma"
+        }
+        if call.name == "boom" {
+            fail ToolError { tool: "boom", message: "it broke" }
+        }
+        "tool:${call.name}"
+    }
+}
+
+priv layer CancelledControl: TurnControl {
+    fn is_cancelled() -> bool { true }
+    fn drain_steer() -> Vec<str> { [] }
+    fn request_confirm(call_id: str, tool: str, args_json: str) -> bool {
+        let _ = call_id
+        let _ = tool
+        let _ = args_json
+        false
+    }
+}
+
+priv fn dag_output(r: CodemodeResult, id: str) -> str {
+    let v = std.json.decode_value_bytes(std.bytes.of_str(r.value_json).view_of(), 16u64) ?? .Null
+    let field = v.get(id) ?? .Null
+    if field is .Str { value } { value.clone() } else { "" }
+}
+
+test "a dag runs independent roots together, then feeds their filtered outputs to a dependent step" {
+    let steps: Vec<CodemodeDagStep> = [
+        CodemodeDagStep { id: "a", tool: "echo", args_json: "{\"v\":\"A\"}" },
+        CodemodeDagStep { id: "b", tool: "words", filter_contains: "alpha" },
+        CodemodeDagStep { id: "c", tool: "boom" },
+        CodemodeDagStep { id: "d", tool: "echo", args_json: "{\"from\":\"{{step.a}}\",\"lines\":\"{{step.b}}\"}", depends_on: ["a", "b"] },
+    ]
+    assert codemode_dag_waves(steps)? == [[0u64, 1u64, 2u64], [3u64]]
+    let r = provide { std.sys.Host, std.tasks.PoolTasks, CodemodeTools, NoopTurnControl } { run_codemode_dag(steps)? }
+    assert dag_output(r, "a") == "{\"v\":\"A\"}"
+    assert dag_output(r, "b") == "alpha\nalphabet"
+    assert dag_output(r, "c") == "error: it broke"
+    assert dag_output(r, "d") == "{\"from\":\"{\\\"v\\\":\\\"A\\\"}\",\"lines\":\"alpha\\nalphabet\"}"
+    assert r.calls.len() == 4u64 && r.calls[2].name == "boom" && r.calls[2].status == "error"
+    assert r.calls[3].name == "echo" && r.calls[3].status == "ok"
+    assert r.output.contains("[d]\n") && !r.truncated
+}
+
+test "a dag refuses cycles and unknown dependencies, and stops when the turn is cancelled" {
+    let cycle: Vec<CodemodeDagStep> = [
+        CodemodeDagStep { id: "x", tool: "echo", depends_on: ["y"] },
+        CodemodeDagStep { id: "y", tool: "echo", depends_on: ["x"] },
+        CodemodeDagStep { id: "z", tool: "echo" },
+    ]
+    let looped: Result<Vec<Vec<u64>>, ToolError> = try codemode_dag_waves(cycle)
+    assert looped is .Err(e) && e.message.contains("cycle") && e.message.contains("x, y")
+    let lone: Vec<CodemodeDagStep> = [CodemodeDagStep { id: "x", tool: "echo", depends_on: ["nope"] }]
+    let unknown: Result<Vec<Vec<u64>>, ToolError> = try codemode_dag_waves(lone)
+    assert unknown is .Err(e) && e.message.contains("unknown step 'nope'")
+    provide { std.sys.Host, std.tasks.PoolTasks, CodemodeTools, CancelledControl } {
+        let stopped: Result<CodemodeResult, ToolError> = try run_codemode_dag(cycle.slice(2u64, 3u64).view_of())
+        assert stopped is .Err(e) && e.message == CANCELLED_TOOL_OUTPUT
+    }
+}
+
+test "a dag cuts an output past the byte cap" {
+    let big = "y".repeat(MAX_CODEMODE_OUTPUT_BYTES + 10u64)
+    let one: Vec<CodemodeDagStep> = [CodemodeDagStep { id: "big", tool: "echo", args_json: big }]
+    let r = provide { std.sys.Host, std.tasks.PoolTasks, CodemodeTools, NoopTurnControl } {
+        run_codemode_dag(one)?
+    }
+    assert r.truncated && dag_output(r, "big").len() == MAX_CODEMODE_OUTPUT_BYTES
+}
+
+priv fn run_js(code: str, timeout_ms: u64) -> Result<CodemodeResult, ToolError> needs { std.sys.Process, std.sys.Clock, ToolRunner, TurnControl } {
+    try run_codemode_js(CodemodeJsRequest {
+        code: code.clone(),
+        timeout_ms: timeout_ms,
+        store_json: "{\"seen\":1}",
+        catalog: [CodemodeToolMeta { name: "echo", description: "answers its arguments" }, CodemodeToolMeta { name: "boom" }],
+    })
+}
+
+/// True when neither bun nor node is installed, after checking that code mode then fails cleanly.
+priv fn js_missing() -> bool needs { std.sys.Process, std.sys.Clock, ToolRunner, TurnControl } {
+    if (try find_js_runtime()) is .Ok(_) {
+        return false
+    }
+    let ran = run_js("return 1;", 1000u64)
+    assert ran is .Err(e) && e.message.contains("neither is installed")
+    true
+}
+
+test "javascript awaits tools in parallel and returns its value, text, logs and store" {
+    let code = """
+        const [a, b] = await Promise.all([tools.echo({ x: 1 }), tools.echo({ x: 2 })]);
+        let failed = '';
+        try { await tools.boom({}); } catch (e) { failed = e.message; }
+        text('got', JSON.parse(a).x + JSON.parse(b).x);
+        console.log('names', ALL_TOOLS.map((t) => t.name).join(','));
+        console.warn('careful');
+        store('total', load('seen') + 2);
+        store('gone', true);
+        del('gone');
+        return { a: JSON.parse(a), b: JSON.parse(b), failed, missing: load('nope'), env: typeof process };
+        """
+    provide { std.sys.Host, CodemodeTools, NoopTurnControl } {
+        if js_missing() {
+            return
+        }
+        let r = run_js(code, 10000u64)?
+        assert r.value_json == "{\"a\":{\"x\":1},\"b\":{\"x\":2},\"failed\":\"boom: it broke\",\"missing\":null,\"env\":\"undefined\"}"
+        assert r.output == "got 3"
+        assert r.logs == ["names echo,boom", "[warn] careful"]
+        assert r.store_json == "{\"seen\":1,\"total\":3}"
+        assert r.calls.len() == 3u64 && r.calls[0].name == "echo" && r.calls[2].status == "error"
+        assert !r.truncated
+    }
+}
+
+test "javascript exit() returns early and a thrown error fails the program" {
+    provide { std.sys.Host, CodemodeTools, NoopTurnControl } {
+        if js_missing() {
+            return
+        }
+        assert run_js("exit(42); return 1;", 10000u64)?.value_json == "42"
+        let thrown = run_js("throw new Error('bad input');", 10000u64)
+        assert thrown is .Err(e) && e.message.contains("bad input")
+    }
+}
+
+test "a cancelled turn runs no javascript" {
+    provide { std.sys.Host, CodemodeTools, CancelledControl } {
+        let stopped = run_js("return 1;", 10000u64)
+        assert stopped is .Err(e) && e.message == CANCELLED_TOOL_OUTPUT
+    }
+}
+
+test "javascript that never finishes is killed at its timeout" {
+    provide { std.sys.Host, CodemodeTools, NoopTurnControl } {
+        if js_missing() {
+            return
+        }
+        let start = std.sys.Clock.now()
+        let ran = run_js("await new Promise(() => {}); return 1;", 300u64)
+        assert ran is .Err(e) && e.message.contains("timed out after 300 ms")
+        assert std.sys.Clock.now() - start < 5000000000u64
+    }
+}

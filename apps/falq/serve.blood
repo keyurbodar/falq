@@ -145,7 +145,7 @@ priv fn turn_worker_task(
 priv fn memory_worker_task(
     lane: std.sync.Channel<MemoryJob>,
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
-) needs { std.sys.Fs, agent.Embedder, agent.Llm } {
+) needs { std.sys.Fs, std.sys.Process, agent.Embedder, agent.Llm } {
     let fx = FalqRuntime.from_cell(cell)
     let db = fx.db.share()
     let vc = fx.vec_cache.share()
@@ -285,7 +285,10 @@ pub fn serve_falq(
         defer { std.sync.Channel.release<MemoryJob>(move mem_lane) }
         let mem_sink = std.sync.Channel.sink<MemoryJob>(mem_lane)
         let fx = FalqRuntime.open(shared, hub, subagents, settings.jwt_secret, turn_workers, .Some(move mem_sink), settings.config, settings.db_path, settings.config_path)?
-        defer { FalqRuntime.close(move fx) }
+        defer {
+            fx.codemode_pool.shutdown()
+            FalqRuntime.close(move fx)
+        }
         let cell = fx.to_cell()
         defer { FalqRuntime.close_cell(move cell) }
         let cfg_shared = fx.config_shared.share()

@@ -26,7 +26,7 @@ priv layer ScriptLlm: agent.Llm {
 }
 
 /// Tools that act on the thread named by their argument while its turn is running.
-priv layer ScriptTools(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>): agent.ToolRunner needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+priv layer ScriptTools(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>): agent.ToolRunner needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
     fn execute(call: agent.ToolCall) -> str fails { agent.ToolError } {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)

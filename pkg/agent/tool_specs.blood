@@ -122,13 +122,13 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "codemode",
-            description: "Execute a sandboxed JavaScript snippet (async/await, Promise.all) to call registered tools via tools.<name>(args), inspect ALL_TOOLS, emit text()/console.log, use store()/load(), and exit() early in one step.",
+            description: "Execute a hardened sandboxed JavaScript snippet (async/await, parallel Promise.all on read-only tools) on a warm pooled worker to call tools via tools.<name>(args), inspect ALL_TOOLS (with typed signatures), emit text()/console.log, use store()/load()/del(), and exit() early in one turn.",
             params_json: "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"},\"store_json\":{\"type\":\"string\"}},\"required\":[\"code\"]}",
         },
         ToolSpec {
             name: "codemode_dag",
-            description: "Execute a zero-startup native Blood parallel DAG of tool steps ({id, tool, args_json, depends_on, filter_contains}) with {{step.<id>}} substitution and wave-level concurrency.",
-            params_json: "{\"type\":\"object\",\"properties\":{\"steps\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"tool\":{\"type\":\"string\"},\"args_json\":{\"type\":\"string\"},\"depends_on\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"filter_contains\":{\"type\":\"string\"}},\"required\":[\"id\",\"tool\"]}}},\"required\":[\"steps\"]}",
+            description: "Execute a zero-startup native Blood parallel DAG of tool steps ({id, tool, args_json, depends_on, filter_contains, extract_json_field}) with {{step.<id>}} substitution and wave-level multi-core concurrency.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"steps\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"tool\":{\"type\":\"string\"},\"args_json\":{\"type\":\"string\"},\"depends_on\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"filter_contains\":{\"type\":\"string\"},\"extract_json_field\":{\"type\":\"string\"}},\"required\":[\"id\",\"tool\"]}}},\"required\":[\"steps\"]}",
         },
     ]
 }

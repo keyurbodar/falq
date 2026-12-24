@@ -390,15 +390,11 @@ pub layer FalqServerTools(
             } catch {
                 std.json.Bad { .. } => fail agent.ToolError { tool: "codemode", message: "invalid json args" }
             }
-            let catalog: Vec<agent.CodemodeToolMeta> = []
-            for t in agent.builtin_tool_specs() {
-                if t.name != "codemode" && t.name != "codemode_dag" {
-                    catalog.push(agent.CodemodeToolMeta { name: t.name.clone(), description: t.description.clone() })
-                }
-            }
+            let all_specs = agent.builtin_tool_specs()
             for t in agent.McpTools.direct_tools() {
-                catalog.push(agent.CodemodeToolMeta { name: t.name.clone(), description: t.description.clone() })
+                all_specs.push(t.clone())
             }
+            let catalog = agent.build_codemode_catalog(all_specs.view_of())
             let sink_thread = if !job.options.parent_thread_id.is_empty() {
                 job.options.parent_thread_id.clone()
             } else {
@@ -406,7 +402,7 @@ pub layer FalqServerTools(
             }
             let res = provide { agent.HubEventSink(sink_thread, fx.hub) } {
                 provide { agent.RuntimeTurnControl(fx.turns, fx.db, fx.hub, job.thread_id.clone(), job.turn_id.clone()) } {
-                    agent.run_codemode_js(agent.CodemodeJsRequest {
+                    fx.codemode_pool.run_js(agent.CodemodeJsRequest {
                         code: args.code,
                         timeout_ms: args.timeout_ms,
                         store_json: args.store_json,

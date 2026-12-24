@@ -77,7 +77,7 @@ test "a dag cuts an output past the byte cap" {
     assert r.truncated && dag_output(r, "big").len() == MAX_CODEMODE_OUTPUT_BYTES
 }
 
-priv fn run_js(code: str, timeout_ms: u64) -> Result<CodemodeResult, ToolError> needs { std.sys.Process, std.sys.Clock, ToolRunner, TurnControl } {
+priv fn run_js(code: str, timeout_ms: u64) -> Result<CodemodeResult, ToolError> needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock, ToolRunner, TurnControl } {
     try run_codemode_js(CodemodeJsRequest {
         code: code.clone(),
         timeout_ms: timeout_ms,
@@ -87,7 +87,7 @@ priv fn run_js(code: str, timeout_ms: u64) -> Result<CodemodeResult, ToolError> 
 }
 
 /// True when neither bun nor node is installed, after checking that code mode then fails cleanly.
-priv fn js_missing() -> bool needs { std.sys.Process, std.sys.Clock, ToolRunner, TurnControl } {
+priv fn js_missing() -> bool needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock, ToolRunner, TurnControl } {
     if (try find_js_runtime()) is .Ok(_) {
         return false
     }
@@ -109,7 +109,7 @@ test "javascript awaits tools in parallel and returns its value, text, logs and 
         del('gone');
         return { a: JSON.parse(a), b: JSON.parse(b), failed, missing: load('nope'), env: typeof process };
         """
-    provide { std.sys.Host, CodemodeTools, NoopTurnControl } {
+    provide { std.sys.Host, std.tasks.PoolTasks, CodemodeTools, NoopTurnControl } {
         if js_missing() {
             return
         }
@@ -124,7 +124,7 @@ test "javascript awaits tools in parallel and returns its value, text, logs and 
 }
 
 test "javascript exit() returns early and a thrown error fails the program" {
-    provide { std.sys.Host, CodemodeTools, NoopTurnControl } {
+    provide { std.sys.Host, std.tasks.PoolTasks, CodemodeTools, NoopTurnControl } {
         if js_missing() {
             return
         }
@@ -135,14 +135,14 @@ test "javascript exit() returns early and a thrown error fails the program" {
 }
 
 test "a cancelled turn runs no javascript" {
-    provide { std.sys.Host, CodemodeTools, CancelledControl } {
+    provide { std.sys.Host, std.tasks.PoolTasks, CodemodeTools, CancelledControl } {
         let stopped = run_js("return 1;", 10000u64)
         assert stopped is .Err(e) && e.message == CANCELLED_TOOL_OUTPUT
     }
 }
 
 test "javascript that never finishes is killed at its timeout" {
-    provide { std.sys.Host, CodemodeTools, NoopTurnControl } {
+    provide { std.sys.Host, std.tasks.PoolTasks, CodemodeTools, NoopTurnControl } {
         if js_missing() {
             return
         }
@@ -151,4 +151,129 @@ test "javascript that never finishes is killed at its timeout" {
         assert ran is .Err(e) && e.message.contains("timed out after 300 ms")
         assert std.sys.Clock.now() - start < 5000000000u64
     }
+}
+
+priv layer SlowReadTools: ToolRunner needs { std.sys.Clock } {
+    fn execute(call: ToolCall) -> str fails { ToolError } {
+        if call.name == "read_file" {
+            std.sys.Clock.sleep(std.time.Duration { ns: 90_000_000i64 })
+            return "{\"tool\":\"read_file\",\"args\":${call.args_json}}"
+        }
+        "ok:${call.name}:${call.args_json}"
+    }
+}
+
+test "javascript sandbox blocks all constructor and global escape vectors and isolates warm runs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, CodemodeTools, NoopTurnControl } {
+        if js_missing() {
+            return
+        }
+        let pool = CodemodePool.new(2u64)
+        defer CodemodePool.close(move pool)
+        let vectors: Vec<str> = [
+            "return ({}).constructor.constructor('return process')();",
+            "return (async () => {}).constructor('return process')();",
+            "const p = tools.echo({}); return p.constructor.constructor('return process')();",
+            "return tools.echo.constructor('return process')();",
+        ]
+        for v in vectors {
+            let res = try pool.run_js(CodemodeJsRequest { code: v.clone(), timeout_ms: 5000u64 })
+            assert res is .Err(e) && (e.message.contains("disallowed") || e.message.contains("process") || e.message.contains("EvalError"))
+        }
+        // Run 1 pollutes globalThis and store; Run 2 on the same warm worker must see a clean isolate.
+        let r1 = pool.run_js(CodemodeJsRequest {
+            code: "globalThis.leaked = 'secret123'; store('k', 'v1'); return { ok: typeof process === 'undefined' && typeof require === 'undefined' };",
+            timeout_ms: 5000u64,
+        })?
+        assert r1.value_json == "{\"ok\":true}"
+        let r2 = pool.run_js(CodemodeJsRequest {
+            code: "return { leaked: typeof globalThis.leaked, k: load('k') };",
+            timeout_ms: 5000u64,
+        })?
+        assert r2.value_json == "{\"leaked\":\"undefined\",\"k\":null}"
+        let stats = pool.stats()
+        assert stats.warm_hits >= 1u64
+    }
+}
+
+test "codemode pool reuses warm workers and discards timed-out workers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, CodemodeTools, NoopTurnControl } {
+        if js_missing() {
+            return
+        }
+        let pool = CodemodePool.new(2u64)
+        defer CodemodePool.close(move pool)
+        for i in 0u64..5u64 {
+            let r = pool.run_js(CodemodeJsRequest { code: "return ${i} * 2;", timeout_ms: 5000u64 })?
+            assert r.value_json == "${i * 2u64}"
+        }
+        let st = pool.stats()
+        assert st.cold_spawns == 1u64 && st.warm_hits == 4u64 && st.idle_workers == 1u64
+        let timed = try pool.run_js(CodemodeJsRequest { code: "await new Promise(() => {});", timeout_ms: 250u64 })
+        assert timed is .Err(e) && e.message.contains("timed out")
+        assert pool.stats().idle_workers == 0u64
+        // Pool recovers cleanly by spawning a fresh worker.
+        let after = pool.run_js(CodemodeJsRequest { code: "return 'recovered';", timeout_ms: 5000u64 })?
+        assert after.value_json == "\"recovered\""
+        assert pool.stats().cold_spawns == 2u64
+    }
+}
+
+test "javascript Promise.all executes read-only tools concurrently on Blood workers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SlowReadTools, NoopTurnControl } {
+        if js_missing() {
+            return
+        }
+        let pool = CodemodePool.new(1u64)
+        defer CodemodePool.close(move pool)
+        // Warm the worker first so startup time is excluded from the concurrency measurement.
+        let _ = pool.run_js(CodemodeJsRequest { code: "return 1;", timeout_ms: 5000u64 })?
+        let code = """
+            const res = await Promise.all([
+                tools.read_file({ p: 1 }),
+                tools.read_file({ p: 2 }),
+                tools.read_file({ p: 3 }),
+                tools.read_file({ p: 4 }),
+            ]);
+            return res.length;
+            """
+        let start = std.sys.Clock.now()
+        let r = pool.run_js(CodemodeJsRequest { code: code, timeout_ms: 5000u64 })?
+        let elapsed_ms = (std.sys.Clock.now() - start) / 1_000_000u64
+        assert r.value_json == "4" && r.calls.len() == 4u64
+        // 4 x 90ms sequential would take >= 360ms; parallel execution finishes in ~90-180ms.
+        assert elapsed_ms < 280u64
+    }
+}
+
+test "a dag extracts json fields and runs parallel waves concurrently" {
+    let steps: Vec<CodemodeDagStep> = [
+        CodemodeDagStep { id: "r1", tool: "read_file", args_json: "{\"p\":1}", extract_json_field: "tool" },
+        CodemodeDagStep { id: "r2", tool: "read_file", args_json: "{\"p\":2}", extract_json_field: "tool" },
+        CodemodeDagStep { id: "r3", tool: "read_file", args_json: "{\"p\":3}", extract_json_field: "tool" },
+        CodemodeDagStep { id: "r4", tool: "read_file", args_json: "{\"p\":4}", extract_json_field: "tool" },
+        CodemodeDagStep { id: "join", tool: "grep", args_json: "{\"got\":\"{{step.r1}}\"}", depends_on: ["r1", "r2", "r3", "r4"] },
+    ]
+    provide { std.sys.Host, std.tasks.PoolTasks, SlowReadTools, NoopTurnControl } {
+        let start = std.sys.Clock.now()
+        let r = run_codemode_dag(steps.view_of())?
+        let elapsed_ms = (std.sys.Clock.now() - start) / 1_000_000u64
+        assert dag_output(r, "r1") == "read_file"
+        assert dag_output(r, "join") == "ok:grep:{\"got\":\"read_file\"}"
+        assert elapsed_ms < 250u64
+    }
+}
+
+test "compact tool catalog keeps every tool visible at a fraction of JSON schema size" {
+    let specs = builtin_tool_specs()
+    let compact = render_compact_tool_catalog(specs.view_of())
+    let raw_bytes: u64 = 0u64
+    for s in specs {
+        assert compact.contains("${s.name}(")
+        raw_bytes += s.name.len() + s.description.len() + s.params_json.len() + 32u64
+    }
+    assert compact.contains("read_file({path: string}): string")
+    assert compact.contains("bash({command: string, cwd?: string, timeout_ms?: integer}): string")
+    // Compact typed signatures must be meaningfully smaller than raw JSON schemas.
+    assert compact.len() * 100u64 < raw_bytes * 65u64
 }

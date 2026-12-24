@@ -2,33 +2,41 @@
 set -euo pipefail
 
 # Interleaved, stock-vs-stock Harbor 0.31+ benchmark runner:
-# Falq (native pure-Blood) vs Claude Code vs Pi (oh-my-pi) vs OpenCode
+# Falq (native pure-Blood) vs Claude Code vs Pi vs OpenCode vs Oh My Pi (omp)
 # Suites: Terminal-Bench 2.0 + DeepSWE (local Docker isolation)
+# Supports direct Anthropic API OR unified OpenCode Go Anthropic-compatible endpoint
+# (`https://opencode.ai/inference/go/anthropic` + OPENCODE_API_KEY) across ALL 5 harnesses!
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 export PATH="$HOME/.local/bin:$HOME/.blood/bin:$PATH"
 
 SUITE="terminal-bench"
-MODELS="anthropic/claude-opus-5-6"
+MODELS="anthropic/deepseek-v4-pro"
 REASONING="medium"
-HARNESSES="falq,claude-code,pi,opencode"
+HARNESSES="falq,claude-code,pi,opencode,omp"
 TRIALS=3
 CONCURRENCY=4
 LIMIT=""
 OUT_DIR=""
+BASE_URL="${EVAL_BASE_URL:-}"
+API_KEY_NAME="${EVAL_API_KEY_NAME:-}"
+API_FORMAT="${EVAL_API_FORMAT:-anthropic_messages}"
 
 usage() {
   cat <<'EOF'
 Usage: ./benchmark/run_eval.sh [options]
   --suite <terminal-bench|deep-swe|all>   Benchmark suite(s) (default: terminal-bench)
-  --models <csv>                          Model IDs (default: anthropic/claude-opus-5-6)
+  --models <csv>                          Model IDs (e.g. anthropic/deepseek-v4-pro,anthropic/kimi-k3.1-pro)
   --reasoning <csv>                       low,medium,high,xhigh,max (default: medium)
-  --harnesses <csv>                       falq,claude-code,pi,opencode (default: all 4)
+  --harnesses <csv>                       falq,claude-code,pi,opencode,omp (default: all 5)
+  --base-url <url>                        Shared inference base URL (auto-defaults to OpenCode Go when OPENCODE_API_KEY is set)
+  --api-key-name <env_var>                Env var name holding API key (e.g. OPENCODE_API_KEY or ANTHROPIC_API_KEY)
+  --api-format <fmt>                      Harbor api format (default: anthropic_messages)
   --trials <N>                            Interleaved trials per task (default: 3)
   --concurrency <N>                       Parallel Docker containers (default: 4)
   --limit <N>                             Limit number of tasks per suite
-  --smoke                                 Shortcut: --trials 1 --limit 10
+  --smoke                                 Shortcut: --trials 1 --limit 5
   --full                                  Shortcut: --trials 3 --limit ""
   --out <dir>                             Output directory (default: benchmark/results/<timestamp>)
 EOF
@@ -40,16 +48,26 @@ while [[ $# -gt 0 ]]; do
     --models) MODELS="$2"; shift 2 ;;
     --reasoning) REASONING="$2"; shift 2 ;;
     --harnesses) HARNESSES="$2"; shift 2 ;;
+    --base-url) BASE_URL="$2"; shift 2 ;;
+    --api-key-name) API_KEY_NAME="$2"; shift 2 ;;
+    --api-format) API_FORMAT="$2"; shift 2 ;;
     --trials) TRIALS="$2"; shift 2 ;;
     --concurrency) CONCURRENCY="$2"; shift 2 ;;
     --limit) LIMIT="$2"; shift 2 ;;
-    --smoke) TRIALS=1; LIMIT=10; shift ;;
+    --smoke) TRIALS=1; LIMIT=5; shift ;;
     --full) TRIALS=3; LIMIT=""; shift ;;
     --out) OUT_DIR="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown arg: $1" >&2; usage; exit 2 ;;
   esac
 done
+
+# Auto-select OpenCode Go Anthropic-compatible endpoint when OPENCODE_API_KEY is set and no custom base URL was given.
+if [[ -z "$BASE_URL" && -n "${OPENCODE_API_KEY:-}" && -z "${ANTHROPIC_API_KEY:-}" ]]; then
+  BASE_URL="https://opencode.ai/inference/go/anthropic"
+  API_KEY_NAME="${API_KEY_NAME:-OPENCODE_API_KEY}"
+  API_FORMAT="${API_FORMAT:-anthropic_messages}"
+fi
 
 command -v docker >/dev/null 2>&1 || { echo "ERROR: docker is required." >&2; exit 1; }
 if ! docker info >/dev/null 2>&1; then
@@ -81,13 +99,13 @@ ln -sfn "$OUT_DIR" "$ROOT_DIR/benchmark/results/latest"
   echo "harbor_version=$(harbor --version 2>&1 | head -n1 || echo unknown)"
   echo "docker_version=$(docker version --format '{{.Server.Version}}' 2>/dev/null || echo unknown)"
   echo "falq_binary_bytes=$(stat -c %s "$ROOT_DIR/bin/falq" 2>/dev/null || echo 0)"
-  echo "claude_version=$(claude --version 2>&1 | head -n1 || echo not-installed)"
-  echo "pi_version=$(pi --version 2>&1 | head -n1 || echo not-installed)"
-  echo "opencode_version=$(opencode --version 2>&1 | head -n1 || echo not-installed)"
   echo "suites=$SUITE"
   echo "models=$MODELS"
   echo "reasoning=$REASONING"
   echo "harnesses=$HARNESSES"
+  echo "base_url=${BASE_URL:-default}"
+  echo "api_key_name=${API_KEY_NAME:-default}"
+  echo "api_format=${API_FORMAT:-default}"
   echo "trials=$TRIALS"
   echo "limit=${LIMIT:-all}"
 } > "$OUT_DIR/manifest.env"
@@ -115,7 +133,7 @@ run_one() {
   elif [[ "$suite" == "deep-swe" ]]; then
     local ds_dir="$ROOT_DIR/benchmark/datasets/deep-swe/tasks"
     if [[ ! -d "$ds_dir" ]]; then
-      echo "ERROR: DeepSWE tasks missing at $ds_dir. Clone https://github.com/datacurve-ai/deep-swe into benchmark/datasets/deep-swe" >&2
+      echo "ERROR: DeepSWE tasks missing at $ds_dir." >&2
       exit 1
     fi
     suite_args=(--path "$ds_dir")
@@ -133,6 +151,12 @@ run_one() {
         --ak "max_tool_steps=128"
       )
       ;;
+    omp)
+      agent_args=(
+        --agent "benchmark.omp_agent:OmpAgent"
+        --effort "$effort"
+      )
+      ;;
     claude-code|pi|opencode)
       agent_args=(--agent "$harness" --effort "$effort")
       ;;
@@ -140,6 +164,17 @@ run_one() {
       echo "ERROR: unknown harness '$harness'" >&2; exit 2
       ;;
   esac
+
+  local endpoint_args=()
+  if [[ -n "$BASE_URL" ]]; then
+    endpoint_args+=(--base-url "$BASE_URL")
+  fi
+  if [[ -n "$API_KEY_NAME" ]]; then
+    endpoint_args+=(--api-key-name "$API_KEY_NAME")
+  fi
+  if [[ -n "$BASE_URL" && -n "$API_FORMAT" ]]; then
+    endpoint_args+=(--api-format "$API_FORMAT")
+  fi
 
   local extra_args=()
   if [[ -n "$LIMIT" ]]; then
@@ -151,6 +186,7 @@ run_one() {
     --env docker \
     "${suite_args[@]}" \
     "${agent_args[@]}" \
+    "${endpoint_args[@]}" \
     --model "$model" \
     --n-concurrent "$CONCURRENCY" \
     --jobs-dir "$job_dir" \
@@ -158,7 +194,6 @@ run_one() {
     2>&1 | tee "$job_dir/harbor.log"
 }
 
-# Interleave across harnesses per trial so API latency/rate limits hit all 4 equally.
 for (( trial=1; trial<=TRIALS; trial++ )); do
   for suite in "${SUITES_TO_RUN[@]}"; do
     for model in "${MODEL_ARR[@]}"; do

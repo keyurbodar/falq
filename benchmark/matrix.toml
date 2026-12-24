@@ -1,12 +1,18 @@
-# Canonical Falq vs Claude Code vs Pi vs OpenCode Harbor Evaluation Matrix
+# Canonical 5-Way Harbor Evaluation Matrix:
+# Falq (native pure-Blood) vs Claude Code vs Pi vs OpenCode vs Oh My Pi (omp)
 
 [defaults]
 environment = "docker"
 concurrency = 4
 trials = 3
 interleave = true
-smoke_limit = 10
+smoke_limit = 5
 reasoning_sweep_limit = 20
+
+[endpoint.opencode_go]
+base_url = "https://opencode.ai/inference/go/anthropic"
+api_key_name = "OPENCODE_API_KEY"
+api_format = "anthropic_messages"
 
 [suites.terminal_bench]
 dataset = "terminal-bench@2.0"
@@ -15,12 +21,19 @@ description = "Terminal-Bench 2.0 (CLI, systems, debugging, build & recovery)"
 [suites.deep_swe]
 path = "benchmark/datasets/deep-swe/tasks"
 repo = "https://github.com/datacurve-ai/deep-swe.git"
-description = "DeepSWE (113 contamination-free long-horizon SWE tasks across TS/Go/Python/JS/Rust)"
+description = "DeepSWE (116 contamination-free long-horizon SWE tasks across TS/Go/Python/JS/Rust)"
 
 [models]
-primary = "anthropic/claude-opus-5-6"
-secondary = "anthropic/claude-sonnet-5-6"
-all = [
+# Available on OpenCode Go Anthropic-compatible endpoint (https://opencode.ai/inference/go/anthropic):
+opencode_go = [
+  "anthropic/deepseek-v4-pro",
+  "anthropic/kimi-k3.1-pro",
+  "anthropic/glm-5.4",
+  "anthropic/qwen4-max",
+  "anthropic/claude-haiku-5-5",
+]
+# Direct Anthropic API models (when using ANTHROPIC_API_KEY):
+anthropic_direct = [
   "anthropic/claude-opus-5-6",
   "anthropic/claude-sonnet-5-6",
 ]
@@ -46,3 +59,8 @@ harbor_agent = "pi"
 [harnesses.opencode]
 kind = "builtin"
 harbor_agent = "opencode"
+
+[harnesses.omp]
+kind = "custom"
+import_path = "benchmark.omp_agent:OmpAgent"
+repo = "https://github.com/can1357/oh-my-pi"

@@ -221,15 +221,37 @@ class FalqAgent(BaseInstalledAgent):
         effort = (self.options.reasoning_effort or "medium").strip().lower()
         provider, bare = _infer_provider(model)
         prov_name = (os.environ.get("FALQ_PROVIDER", "") or provider).strip().lower()
+
+        harbor_base_url = getattr(self, "_base_url", None) or os.environ.get("FALQ_BASE_URL", "")
+        harbor_fmt = getattr(self, "_model_api_format", None)
+        harbor_fmt_str = getattr(harbor_fmt, "value", harbor_fmt) if harbor_fmt is not None else ""
+        wire_kind = os.environ.get("FALQ_PROVIDER_KIND", "")
+        if not wire_kind:
+            if harbor_fmt_str == "anthropic_messages":
+                wire_kind = "anthropic"
+            elif harbor_fmt_str == "openai_responses":
+                wire_kind = "openai-responses"
+            elif harbor_fmt_str == "openai_chat_completions":
+                wire_kind = "openai"
+            elif harbor_fmt_str == "google_generate_content":
+                wire_kind = "gemini"
+
+        # Claude Code / Harbor pass Anthropic base URLs without trailing /v1 (e.g. .../anthropic),
+        # whereas Falq appends /messages directly to base_url (expecting .../v1).
+        resolved_base_url = harbor_base_url.rstrip("/")
+        if resolved_base_url and (wire_kind == "anthropic" or prov_name == "anthropic"):
+            if not resolved_base_url.endswith("/v1"):
+                resolved_base_url = f"{resolved_base_url}/v1"
+
         model_arg = f"{prov_name}/{bare}"
-        key_env = _api_key_env_name(prov_name)
+        key_env = getattr(self, "_model_api_key_name", None) or _api_key_env_name(prov_name)
 
         cfg_template = _render_falq_config(
             model_name=model,
             reasoning_effort=effort,
-            provider_override=os.environ.get("FALQ_PROVIDER", ""),
-            wire_kind_override=os.environ.get("FALQ_PROVIDER_KIND", ""),
-            base_url_override=os.environ.get("FALQ_BASE_URL", ""),
+            provider_override=prov_name,
+            wire_kind_override=wire_kind,
+            base_url_override=resolved_base_url,
             max_tool_steps=self.options.max_tool_steps,
         )
         local_tpl = self.logs_dir / "falq-config-template.toml"
@@ -252,6 +274,7 @@ class FalqAgent(BaseInstalledAgent):
             "GEMINI_API_KEY",
             "FALQ_API_KEY",
             "FALQ_BASE_URL",
+            key_env,
         ):
             val = os.environ.get(key)
             if val:

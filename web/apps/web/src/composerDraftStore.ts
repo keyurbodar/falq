@@ -168,9 +168,12 @@ let composerDraftPendingWrite: ComposerDraftWrite | null = null;
 // so it must not take over images another tab saved for the old one. A draft restored
 // unchanged (undo, failed send) equals the last save and is skipped like any unedited draft.
 const composerDraftClearedKeys = new Set<string>();
+/** What storage held when the pending write was serialized. */
+let composerDraftStoredText: string | null = null;
 
 function readStoredComposerDraftState(): PersistedComposerDraftStoreState | null {
   const text = composerDraftBaseStorage.getItem(COMPOSER_DRAFT_STORAGE_KEY);
+  composerDraftStoredText = typeof text === "string" ? text : null;
   if (typeof text !== "string") return null;
   if (text === composerDraftLastWrite?.text) return composerDraftLastWrite.merged;
   try {
@@ -246,7 +249,60 @@ function mergeComposerDraftStates(
   };
 }
 
+const persistedDraftTexts = new WeakMap<PersistedComposerThreadDraftState, string>();
+
+/**
+ * `JSON.stringify({ state, version })`, except that a draft unchanged since an earlier save keeps
+ * its text: attached images make a draft megabytes long.
+ */
+function stringifyComposerDraftState(
+  { draftsByThreadKey, ...state }: PersistedComposerDraftStoreState,
+  version: number | undefined,
+): string {
+  const drafts = Object.entries(draftsByThreadKey).map(([key, draft]) => {
+    let text = persistedDraftTexts.get(draft);
+    if (text === undefined) {
+      text = JSON.stringify(draft);
+      persistedDraftTexts.set(draft, text);
+    }
+    return `${JSON.stringify(key)}:${text}`;
+  });
+  // Every state has the draft session record, so there is always a field to follow the drafts.
+  const rest = JSON.stringify(state).slice(1);
+  return `{"state":{"draftsByThreadKey":{${drafts.join(",")}},${rest},"version":${JSON.stringify(version ?? COMPOSER_DRAFT_STORAGE_VERSION)}}`;
+}
+
+const COMPOSER_IDLE_SAVE_MAX_WAIT_MS = 1_000;
+let composerDraftSaveIsUrgent = false;
+let composerDraftIdleSave: number | null = null;
+
+function cancelComposerDraftIdleSave(): void {
+  if (composerDraftIdleSave !== null) cancelIdleCallback(composerDraftIdleSave);
+  composerDraftIdleSave = null;
+}
+
+/** Saves the pending drafts now. False while they are still unsaved because storage failed. */
+function flushComposerDrafts(): boolean {
+  cancelComposerDraftIdleSave();
+  composerDraftSaveIsUrgent = true;
+  try {
+    return composerDebouncedStorage.flush();
+  } finally {
+    composerDraftSaveIsUrgent = false;
+  }
+}
+
 function serializeComposerDraftState(value: StorageValue<ComposerPersistState>): string | null {
+  // The debounce ends while the person may still be typing: null keeps the write pending, and the
+  // next idle moment makes it. Without idle callbacks, as in Safari, it goes out here.
+  if (!composerDraftSaveIsUrgent && typeof requestIdleCallback === "function") {
+    cancelComposerDraftIdleSave();
+    composerDraftIdleSave = requestIdleCallback(() => void flushComposerDrafts(), {
+      timeout: COMPOSER_IDLE_SAVE_MAX_WAIT_MS,
+    });
+    return null;
+  }
+  composerDraftStoredText = null;
   if (!("capturedState" in value.state)) {
     return JSON.stringify({ state: value.state, version: value.version });
   }
@@ -270,7 +326,7 @@ function serializeComposerDraftState(value: StorageValue<ComposerPersistState>):
   );
   const merged =
     stored && baseline ? mergeComposerDraftStates(stored, local, baseline, cleared) : local;
-  const text = JSON.stringify({ state: merged, version: value.version });
+  const text = stringifyComposerDraftState(merged, value.version);
   composerDraftPendingWrite = { text, local, merged, cleared };
   return text;
 }
@@ -286,7 +342,7 @@ const composerDebouncedStorage = createDeferredStorage<StorageValue<ComposerPers
     },
     setItem: (name, text) => {
       try {
-        composerDraftBaseStorage.setItem(name, text);
+        if (text !== composerDraftStoredText) composerDraftBaseStorage.setItem(name, text);
         if (composerDraftPendingWrite?.text === text) {
           composerDraftLastWrite = composerDraftPendingWrite;
           for (const key of composerDraftPendingWrite.cleared) composerDraftClearedKeys.delete(key);
@@ -297,6 +353,7 @@ const composerDebouncedStorage = createDeferredStorage<StorageValue<ComposerPers
       }
     },
     removeItem: (name) => {
+      cancelComposerDraftIdleSave();
       try {
         composerDraftBaseStorage.removeItem(name);
       } catch {
@@ -324,9 +381,14 @@ const composerPersistStorage: PersistStorage<ComposerPersistState> = {
 };
 
 if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
-  window.addEventListener("beforeunload", () => {
-    composerDebouncedStorage.flush();
-  });
+  window.addEventListener("beforeunload", flushComposerDrafts);
+  // Phones close pages without `beforeunload`, and a hidden page can be discarded with neither.
+  window.addEventListener("pagehide", flushComposerDrafts);
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") flushComposerDrafts();
+    });
+  }
 }
 
 export const PersistedComposerImageAttachment = Schema.Struct({
@@ -2534,6 +2596,10 @@ function migratePersistedComposerDraftStoreState(
   };
 }
 
+// Drafts are replaced, never edited, so an unchanged one keeps its saved form, and comparing and
+// serializing it stay cheap.
+const persistedDrafts = new WeakMap<ComposerThreadDraftState, PersistedComposerThreadDraftState>();
+
 export function partializeComposerDraftStoreState(
   state: ComposerDraftStoreState,
   baseline?: PersistedComposerDraftStoreState | null,
@@ -2594,6 +2660,12 @@ export function partializeComposerDraftStoreState(
         const byId = new Map([...previous, ...attachments].map((item) => [item.id, item]));
         attachments = draft.images.flatMap(({ id }) => byId.get(id) ?? []);
       }
+    }
+    const savesOwnAttachments = attachments === draft.persistedAttachments;
+    const known = savesOwnAttachments ? persistedDrafts.get(draft) : undefined;
+    if (known) {
+      persistedDraftsByThreadKey[threadKey] = known as Types.DeepMutable<typeof known>;
+      continue;
     }
     const hasModelData =
       Object.keys(draft.modelSelectionByProvider).length > 0 || draft.activeProvider !== null;
@@ -2680,6 +2752,7 @@ export function partializeComposerDraftStoreState(
       ...(draft.runtimeMode ? { runtimeMode: draft.runtimeMode } : {}),
       ...(draft.interactionMode ? { interactionMode: draft.interactionMode } : {}),
     };
+    if (savesOwnAttachments) persistedDrafts.set(draft, persistedDraft);
     persistedDraftsByThreadKey[threadKey] = persistedDraft;
   }
   const persistedDraftThreadsByThreadKey: Types.DeepMutable<
@@ -2818,7 +2891,7 @@ function verifyPersistedAttachments(
   let saved: ReadonlyArray<PersistedComposerImageAttachment> = [];
   let deferred = false;
   try {
-    deferred = !composerDebouncedStorage.flush();
+    deferred = !flushComposerDrafts();
     if (!deferred) saved = readPersistedAttachmentsFromStorage(threadKey);
   } catch {}
   set((state) => {
@@ -4959,9 +5032,14 @@ export function subscribeComposerDraftModelReconciliation(input: {
   readonly pendingThreadIdsAtom: (environmentId: EnvironmentId) => Atom.Atom<ReadonlySet<ThreadId>>;
 }): () => void {
   const draftsAtom = Atom.make(composerDraftStore.getState());
-  const unsubscribeDrafts = composerDraftStore.subscribe((state) =>
-    input.registry.set(draftsAtom, state),
-  );
+  const unsubscribeDrafts = composerDraftStore.subscribe((state, previous) => {
+    if (
+      state.draftsByThreadKey !== previous.draftsByThreadKey ||
+      state.draftThreadsByThreadKey !== previous.draftThreadsByThreadKey
+    ) {
+      input.registry.set(draftsAtom, state);
+    }
+  });
   const threadKeysAtom = Atom.map(input.threadRefsAtom, lazyScopedThreadKeySet);
   const matchesAtom = Atom.make((get) => {
     const state = get(draftsAtom);
@@ -5025,9 +5103,14 @@ export function subscribeMovedComposerDrafts(
       composerDraftHasUserContent(draft) ? [key] : [],
     );
   const draftKeysAtom = Atom.make(draftKeysOf(composerDraftStore.getState().draftsByThreadKey));
-  const unsubscribeDrafts = composerDraftStore.subscribe((state) =>
-    input.registry.set(draftKeysAtom, draftKeysOf(state.draftsByThreadKey)),
-  );
+  const unsubscribeDrafts = composerDraftStore.subscribe((state, previous) => {
+    if (state.draftsByThreadKey === previous.draftsByThreadKey) return;
+    // Typing into a draft that already has content leaves the keys as they are.
+    const keys = draftKeysOf(state.draftsByThreadKey);
+    if (!Equal.equals(keys, input.registry.get(draftKeysAtom))) {
+      input.registry.set(draftKeysAtom, keys);
+    }
+  });
   const unsubscribeMoves = subscribeMovedThreadDrafts({
     ...input,
     draftKeysAtom,
@@ -5139,7 +5222,7 @@ export function clearComposerDraftsEnvironment(environmentId: EnvironmentId): vo
     removedThreadKeys.has(draftKey) || draftKeyBelongsToEnvironment(draftKey, environmentId);
   clearComposerDraftHistoryWhere(removed);
   clearPendingKeysWhere(removed);
-  composerDebouncedStorage.flush();
+  flushComposerDrafts();
 }
 
 export function useComposerThreadDraft(threadRef: ComposerThreadTarget): ComposerThreadDraftState {

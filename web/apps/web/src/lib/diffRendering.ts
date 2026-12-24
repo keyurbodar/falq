@@ -1,16 +1,13 @@
-import { parsePatchFiles } from "@pierre/diffs/utils/parsePatchFiles";
 import {
   getResolvedOrResolveTheme,
   hasResolvedThemes,
-  parseDiffFromFile,
-  processFile,
   registerCustomTheme,
   resolveTheme,
 } from "@pierre/diffs";
 import type { FileDiffMetadata } from "@pierre/diffs/types";
 import type { ThemeSyntax } from "@t3tools/shared/themePalettes";
 import { type M, mSource, msg } from "gt-react";
-import { useSyncExternalStore } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 
 import type { MessageResolver } from "../i18n/messages";
 import {
@@ -18,7 +15,19 @@ import {
   notifyThemeSyntaxListeners,
   subscribeToThemeSyntax,
 } from "../themePalette";
+import {
+  DIFF_PARSE_WORKER_NAME,
+  FNV_OFFSET_BASIS_32,
+  FNV_PRIME_32,
+  GIT_IGNORED_WHITESPACE,
+  parsePatch,
+  type DiffParseJob,
+  type DiffParseResponse,
+  type ParsedPatchFiles,
+} from "./diffParse.worker";
 import { READABLE_LIGHT_THEME_NAME } from "./readableSyntaxTheme";
+
+export { GIT_IGNORED_WHITESPACE };
 
 // Light mode uses a darker pierre-light so syntax stays readable on every code surface.
 export const DIFF_THEME_NAMES = {
@@ -85,11 +94,6 @@ export function useDiffThemeName(theme: "light" | "dark"): DiffThemeName {
   return useSyncExternalStore(subscribeToThemeSyntax, () => resolveDiffThemeName(theme));
 }
 
-const FNV_OFFSET_BASIS_32 = 0x811c9dc5;
-const FNV_PRIME_32 = 0x01000193;
-const SECONDARY_HASH_SEED = 0x9e3779b9;
-const SECONDARY_HASH_MULTIPLIER = 0x85ebca6b;
-
 export function fnv1a32(
   input: string,
   seed = FNV_OFFSET_BASIS_32,
@@ -101,17 +105,6 @@ export function fnv1a32(
     hash = Math.imul(hash, multiplier) >>> 0;
   }
   return hash >>> 0;
-}
-
-function buildPatchCacheKey(patch: string, scope = "diff-panel"): string {
-  let primary = FNV_OFFSET_BASIS_32 >>> 0;
-  let secondary = SECONDARY_HASH_SEED >>> 0;
-  for (let index = 0; index < patch.length; index += 1) {
-    const code = patch.charCodeAt(index);
-    primary = Math.imul(primary ^ code, FNV_PRIME_32) >>> 0;
-    secondary = Math.imul(secondary ^ code, SECONDARY_HASH_MULTIPLIER) >>> 0;
-  }
-  return `${scope}:${patch.length}:${primary.toString(36)}:${secondary.toString(36)}`;
 }
 
 export type RenderablePatch =
@@ -151,140 +144,12 @@ interface RenderablePatchOptions {
   compactPartialHunkOffsets?: boolean;
 }
 
-// Only what `git diff -w` ignores: Unicode spaces and the byte-order mark are real changes.
-export const GIT_IGNORED_WHITESPACE = /[ \t\r\n]/g;
-
-// A diff costs lines times edits, so a rewritten file would freeze the app. A line that only one
-// side has never matches: leaving those lines out and putting them back gives the same rows.
-function diffStrippedText(oldText: string, newText: string) {
-  const oldLines = oldText.split("\n").slice(0, -1);
-  const newLines = newText.split("\n").slice(0, -1);
-  const inOld = new Set(oldLines);
-  const inNew = new Set(newLines);
-  const oldShared = [...oldLines.keys()].filter((index) => inNew.has(oldLines[index]!));
-  const newShared = [...newLines.keys()].filter((index) => inOld.has(newLines[index]!));
-  const shared = parseDiffFromFile(
-    { name: "a", contents: oldShared.map((index) => `${oldLines[index]}\n`).join("") },
-    { name: "b", contents: newShared.map((index) => `${newLines[index]}\n`).join("") },
-    { context: Infinity, preferredDiffLib: "@pierre/patches" },
-  ).hunks[0]?.hunkContent ?? [
-    { type: "context", lines: oldShared.length, additionLineIndex: 0, deletionLineIndex: 0 },
-  ];
-  let patch = `--- a\n+++ b\n@@ -1,${oldLines.length} +1,${newLines.length} @@\n`;
-  let oldIndex = 0;
-  let newIndex = 0;
-  const addChanges = (oldEnd = oldLines.length, newEnd = newLines.length) => {
-    while (oldIndex < oldEnd) patch += `-${oldLines[oldIndex++]}\n`;
-    while (newIndex < newEnd) patch += `+${newLines[newIndex++]}\n`;
-  };
-  for (const block of shared) {
-    if (block.type === "change") continue;
-    for (let line = 0; line < block.lines; line += 1) {
-      addChanges(
-        oldShared[block.deletionLineIndex + line],
-        newShared[block.additionLineIndex + line],
-      );
-      patch += ` ${oldLines[oldIndex++]}\n`;
-      newIndex += 1;
-    }
-  }
-  addChanges();
-  return processFile(patch)?.hunks[0];
-}
-
-function hideWhitespaceChanges(file: FileDiffMetadata): FileDiffMetadata {
-  let splitDelta = 0;
-  let unifiedDelta = 0;
-  const hunks = file.hunks.map((hunk) => {
-    // Re-diffing a one-sided hunk hides nothing but can move changed lines onto repeated context.
-    if (hunk.additionLines === 0 || hunk.deletionLines === 0) {
-      return {
-        ...hunk,
-        splitLineStart: hunk.splitLineStart + splitDelta,
-        unifiedLineStart: hunk.unifiedLineStart + unifiedDelta,
-      };
-    }
-    const oldContents = file.deletionLines
-      .slice(hunk.deletionLineIndex, hunk.deletionLineIndex + hunk.deletionCount)
-      .map((line) => `${line.replace(GIT_IGNORED_WHITESPACE, "")}\n`)
-      .join("");
-    const newContents = file.additionLines
-      .slice(hunk.additionLineIndex, hunk.additionLineIndex + hunk.additionCount)
-      .map((line) => `${line.replace(GIT_IGNORED_WHITESPACE, "")}\n`)
-      .join("");
-    const filtered =
-      oldContents === newContents ? undefined : diffStrippedText(oldContents, newContents);
-    const next = {
-      ...hunk,
-      additionLines: filtered?.additionLines ?? 0,
-      deletionLines: filtered?.deletionLines ?? 0,
-      hunkContent: filtered
-        ? filtered.hunkContent.map((content) => ({
-            ...content,
-            additionLineIndex: content.additionLineIndex + hunk.additionLineIndex,
-            deletionLineIndex: content.deletionLineIndex + hunk.deletionLineIndex,
-          }))
-        : [
-            {
-              type: "context" as const,
-              lines: hunk.additionCount,
-              additionLineIndex: hunk.additionLineIndex,
-              deletionLineIndex: hunk.deletionLineIndex,
-            },
-          ],
-      splitLineStart: hunk.splitLineStart + splitDelta,
-      unifiedLineStart: hunk.unifiedLineStart + unifiedDelta,
-      splitLineCount: filtered?.splitLineCount ?? hunk.additionCount,
-      unifiedLineCount: filtered?.unifiedLineCount ?? hunk.additionCount,
-    };
-    splitDelta += next.splitLineCount - hunk.splitLineCount;
-    unifiedDelta += next.unifiedLineCount - hunk.unifiedLineCount;
-    return next;
-  });
-  return {
-    ...file,
-    hunks,
-    splitLineCount: file.splitLineCount + splitDelta,
-    unifiedLineCount: file.unifiedLineCount + unifiedDelta,
-    ...(file.cacheKey ? { cacheKey: `${file.cacheKey}:ignore-whitespace` } : {}),
-  };
-}
-
-function compactPartialHunkOffsets(file: FileDiffMetadata): FileDiffMetadata {
-  if (!file.isPartial) return file;
-
-  let splitLineStart = 0;
-  let unifiedLineStart = 0;
-  const hunks = file.hunks.map((hunk) => {
-    const compactHunk = {
-      ...hunk,
-      splitLineStart,
-      unifiedLineStart,
-    };
-    splitLineStart += hunk.splitLineCount;
-    unifiedLineStart += hunk.unifiedLineCount;
-    return compactHunk;
-  });
-
-  return {
-    ...file,
-    hunks,
-    splitLineCount: splitLineStart,
-    unifiedLineCount: unifiedLineStart,
-    ...(file.cacheKey ? { cacheKey: `${file.cacheKey}:compact-partial` } : {}),
-  };
-}
-
 // The byte budget counts patch text only; the parsed metadata each entry retains adds a multiple of it.
 const RENDERABLE_PATCH_CACHE_MAX_ENTRIES = 32;
 const RENDERABLE_PATCH_CACHE_MAX_BYTES = 8 * 1024 * 1024;
 const RENDERABLE_PATCH_CACHE_MAX_ENTRY_BYTES = RENDERABLE_PATCH_CACHE_MAX_BYTES / 4;
 
-interface CachedRenderablePatch {
-  readonly patch: string;
-  readonly cacheScope: string;
-  readonly ignoreWhitespace: boolean;
-  readonly compactPartialHunkOffsets: boolean;
+interface CachedRenderablePatch extends DiffParseJob {
   readonly result: Extract<RenderablePatch, { kind: "files" }>;
   readonly bytes: number;
 }
@@ -318,28 +183,26 @@ function cloneCachedRenderablePatch(
   };
 }
 
+function isSameJob(left: DiffParseJob, right: DiffParseJob): boolean {
+  return (
+    left.cacheScope === right.cacheScope &&
+    left.ignoreWhitespace === right.ignoreWhitespace &&
+    left.compactPartialHunkOffsets === right.compactPartialHunkOffsets &&
+    left.patch === right.patch
+  );
+}
+
 function lookupCachedRenderablePatch(
-  patch: string,
-  cacheScope: string,
-  ignoreWhitespace: boolean,
-  compactPartialHunkOffsets: boolean,
+  job: DiffParseJob,
 ): Extract<RenderablePatch, { kind: "files" }> | null {
-  for (let index = 0; index < renderablePatchCache.length; index += 1) {
-    const entry = renderablePatchCache[index]!;
-    if (
-      entry.cacheScope === cacheScope &&
-      entry.ignoreWhitespace === ignoreWhitespace &&
-      entry.compactPartialHunkOffsets === compactPartialHunkOffsets &&
-      entry.patch === patch
-    ) {
-      if (index > 0) {
-        renderablePatchCache.splice(index, 1);
-        renderablePatchCache.unshift(entry);
-      }
-      return cloneCachedRenderablePatch(entry.result);
-    }
+  const index = renderablePatchCache.findIndex((entry) => isSameJob(entry, job));
+  if (index === -1) return null;
+  const entry = renderablePatchCache[index]!;
+  if (index > 0) {
+    renderablePatchCache.splice(index, 1);
+    renderablePatchCache.unshift(entry);
   }
-  return null;
+  return cloneCachedRenderablePatch(entry.result);
 }
 
 function storeCachedRenderablePatch(entry: CachedRenderablePatch): boolean {
@@ -354,10 +217,148 @@ function storeCachedRenderablePatch(entry: CachedRenderablePatch): boolean {
   }
   renderablePatchCache.unshift(entry);
   renderablePatchCacheBytes += entry.bytes;
-  for (const file of entry.result.files) {
-    cachedTemplateByHunks.set(file.hunks, file);
-  }
+  rememberTemplates(entry.result.files);
   return true;
+}
+
+function rememberTemplates(files: ReadonlyArray<FileDiffMetadata>): void {
+  for (const file of files) cachedTemplateByHunks.set(file.hunks, file);
+}
+
+// Up to this size a patch parses within a frame, so it shows without a trip to the worker.
+const SYNC_PARSE_MAX_LENGTH = 40 * 1024;
+// Diffing again without whitespace costs lines times edits, so it leaves the page sooner.
+const SYNC_WHITESPACE_PARSE_MAX_LENGTH = 8 * 1024;
+// How long a parse nobody waits for may hold up the next one before its worker is replaced.
+const STALE_PARSE_GRACE_MS = 100;
+
+/** A parse some mounted view waits for or shows; its result outlives the cache's limits. */
+interface HeldParse {
+  readonly id: number;
+  readonly job: DiffParseJob;
+  holders: number;
+  outcome: ParsedPatchFiles | "failed" | null;
+}
+
+const heldParses: HeldParse[] = [];
+const parseListeners = new Set<() => void>();
+let parseWorker: Worker | null = null;
+let parseWorkerUnavailable = false;
+let runningParse: HeldParse | null = null;
+let nextParseId = 0;
+
+function subscribeToParses(listener: () => void): () => void {
+  parseListeners.add(listener);
+  return () => parseListeners.delete(listener);
+}
+
+function parsesInWorker(job: DiffParseJob): boolean {
+  const limit = job.ignoreWhitespace ? SYNC_WHITESPACE_PARSE_MAX_LENGTH : SYNC_PARSE_MAX_LENGTH;
+  return job.patch.length > limit && !parseWorkerUnavailable && typeof Worker === "function";
+}
+
+function findHeldParse(job: DiffParseJob): HeldParse | undefined {
+  return heldParses.find((held) => isSameJob(held.job, job));
+}
+
+/** Whether reading the job's result now would not parse a large patch on this thread. */
+function isParseReady(job: DiffParseJob): boolean {
+  if (!parsesInWorker(job)) return true;
+  const held = findHeldParse(job);
+  if (held) return held.outcome !== null;
+  return renderablePatchCache.some((entry) => isSameJob(entry, job));
+}
+
+function finishParse(held: HeldParse, outcome: ParsedPatchFiles | "failed"): void {
+  held.outcome = outcome;
+  if (outcome !== "failed" && outcome.files.length > 0) {
+    rememberTemplates(outcome.files);
+    storeCachedRenderablePatch({
+      ...held.job,
+      result: { kind: "files", files: outcome.files, sourceFiles: outcome.sourceFiles },
+      bytes: held.job.patch.length * 2,
+    });
+  }
+  for (const listener of parseListeners) listener();
+}
+
+function stopParseWorker(): void {
+  parseWorker?.terminate();
+  parseWorker = null;
+  runningParse = null;
+}
+
+function startParseWorker(): Worker | null {
+  if (parseWorker) return parseWorker;
+  try {
+    const worker = new Worker(new URL("./diffParse.worker.ts", import.meta.url), {
+      type: "module",
+      name: DIFF_PARSE_WORKER_NAME,
+    });
+    worker.addEventListener("message", ({ data }: MessageEvent<DiffParseResponse>) => {
+      const finished = runningParse;
+      if (finished?.id !== data.id) return;
+      runningParse = null;
+      finishParse(finished, "parsed" in data ? data.parsed : "failed");
+      runNextParse();
+    });
+    worker.addEventListener("error", failParseWorker);
+    parseWorker = worker;
+    return worker;
+  } catch {
+    failParseWorker();
+    return null;
+  }
+}
+
+/** Without a worker every patch counts as ready, and reading it parses it on this thread. */
+function failParseWorker(): void {
+  parseWorkerUnavailable = true;
+  stopParseWorker();
+  for (const listener of parseListeners) listener();
+}
+
+function runNextParse(): void {
+  if (parseWorkerUnavailable) return;
+  const next = heldParses.find((held) => held.outcome === null && held !== runningParse);
+  if (!next) return;
+  if (runningParse) {
+    const stale = runningParse;
+    if (stale.holders > 0) return;
+    setTimeout(() => {
+      if (runningParse !== stale || stale.holders > 0) return;
+      stopParseWorker();
+      runNextParse();
+    }, STALE_PARSE_GRACE_MS);
+    return;
+  }
+  const worker = startParseWorker();
+  if (!worker) return;
+  runningParse = next;
+  worker.postMessage({ id: next.id, job: next.job });
+}
+
+/** Parses the job in the worker unless that is done, and keeps the result until released. */
+function holdParse(job: DiffParseJob): () => void {
+  let held = findHeldParse(job);
+  if (!held) {
+    if (runningParse && isSameJob(runningParse.job, job)) {
+      held = runningParse;
+    } else {
+      const cached = renderablePatchCache.find((entry) => isSameJob(entry, job));
+      nextParseId += 1;
+      held = { id: nextParseId, job, holders: 0, outcome: cached?.result ?? null };
+    }
+    heldParses.push(held);
+  }
+  const parse = held;
+  parse.holders += 1;
+  runNextParse();
+  return () => {
+    parse.holders -= 1;
+    // A queued parse is dropped here; one already running gives way when another is waiting.
+    if (parse.holders === 0) heldParses.splice(heldParses.indexOf(parse), 1);
+  };
 }
 
 export function getRenderablePatch(
@@ -368,22 +369,16 @@ export function getRenderablePatch(
 ): RenderablePatch | null {
   if (!patch) return null;
 
-  const ignoreWhitespace = options.ignoreWhitespace === true;
-  const compactPartial = options.compactPartialHunkOffsets === true;
-  const cached = lookupCachedRenderablePatch(patch, cacheScope, ignoreWhitespace, compactPartial);
+  const job = parseJob(patch, cacheScope, options);
+  const cached = lookupCachedRenderablePatch(job);
   if (cached !== null) return cached;
 
   if (!patch.trim()) return null;
 
+  const held = findHeldParse(job)?.outcome;
   try {
-    const parsedPatches = parsePatchFiles(patch, {
-      cacheKeyPrefix: buildPatchCacheKey(patch, cacheScope),
-    });
-    const sourceFiles = parsedPatches.flatMap((parsedPatch) => parsedPatch.files);
-    const files = sourceFiles.map((file) => {
-      const filtered = ignoreWhitespace ? hideWhitespaceChanges(file) : file;
-      return compactPartial ? compactPartialHunkOffsets(filtered) : filtered;
-    });
+    if (held === "failed") throw new Error("The worker could not parse the patch");
+    const { files, sourceFiles } = held ?? parsePatch(job);
     if (files.length > 0) {
       const result: Extract<RenderablePatch, { kind: "files" }> = {
         kind: "files",
@@ -391,15 +386,8 @@ export function getRenderablePatch(
         sourceFiles,
       };
       // Only "files" results are cached; "raw" fallbacks carry locale-dependent strings from `resolve`.
-      const stored = storeCachedRenderablePatch({
-        patch,
-        cacheScope,
-        ignoreWhitespace,
-        compactPartialHunkOffsets: compactPartial,
-        result,
-        bytes: patch.length * 2,
-      });
-      return stored ? cloneCachedRenderablePatch(result) : result;
+      const stored = storeCachedRenderablePatch({ ...job, result, bytes: patch.length * 2 });
+      return stored || held ? cloneCachedRenderablePatch(result) : result;
     }
 
     return {
@@ -416,16 +404,31 @@ export function getRenderablePatch(
   }
 }
 
+function parseJob(
+  patch: string,
+  cacheScope: string,
+  options: RenderablePatchOptions,
+): DiffParseJob {
+  return {
+    patch,
+    cacheScope,
+    ignoreWhitespace: options.ignoreWhitespace === true,
+    compactPartialHunkOffsets: options.compactPartialHunkOffsets === true,
+  };
+}
+
+export interface PatchSection {
+  readonly key: string;
+  readonly relativePath: string;
+  readonly diff: string;
+}
+
 /**
  * Several patches as one file list. Each file is named from the folder the patches share, so the
  * same path in two repositories stays two files.
  */
 export function getRenderablePatchSections(
-  sections: ReadonlyArray<{
-    readonly key: string;
-    readonly relativePath: string;
-    readonly diff: string;
-  }>,
+  sections: ReadonlyArray<PatchSection>,
   cacheScope = "diff-panel",
   options: RenderablePatchOptions = {},
   m: M = mSource,
@@ -433,7 +436,12 @@ export function getRenderablePatchSections(
   const files: FileDiffMetadata[] = [];
   const sourceFiles: FileDiffMetadata[] = [];
   for (const section of sections) {
-    const patch = getRenderablePatch(section.diff, `${cacheScope}:${section.key}`, options, m);
+    const patch = getRenderablePatch(
+      section.diff,
+      sectionCacheScope(cacheScope, section),
+      options,
+      m,
+    );
     if (patch === null) continue;
     if (patch.kind === "raw") {
       return { ...patch, text: sections.map((entry) => entry.diff).join("\n") };
@@ -451,6 +459,85 @@ export function getRenderablePatchSections(
     sourceFiles.push(...patch.sourceFiles.map(inFolder));
   }
   return files.length === 0 ? null : { kind: "files", files, sourceFiles };
+}
+
+function sectionCacheScope(cacheScope: string, section: PatchSection): string {
+  return `${cacheScope}:${section.key}`;
+}
+
+/** What a view shows: one patch, or the sections of several repositories when there are any. */
+export interface PatchRequest {
+  /** Requests with the same key replace each other: the last one shows until the next is parsed. */
+  readonly viewKey: string;
+  readonly cacheScope: string;
+  readonly patch: string | undefined;
+  readonly sections: ReadonlyArray<PatchSection>;
+  readonly options: RenderablePatchOptions;
+}
+
+export function getRequestedPatch(
+  request: PatchRequest,
+  resolve: M = mSource,
+): RenderablePatch | null {
+  return request.sections.length > 0
+    ? getRenderablePatchSections(request.sections, request.cacheScope, undefined, resolve)
+    : getRenderablePatch(request.patch, request.cacheScope, request.options, resolve);
+}
+
+function requestJobs(request: PatchRequest): DiffParseJob[] {
+  if (request.sections.length > 0) {
+    return request.sections.map((section) =>
+      parseJob(section.diff, sectionCacheScope(request.cacheScope, section), {}),
+    );
+  }
+  return request.patch ? [parseJob(request.patch, request.cacheScope, request.options)] : [];
+}
+
+function isSameRequest(left: PatchRequest, right: PatchRequest): boolean {
+  if (left === right) return true;
+  if (
+    left.viewKey !== right.viewKey ||
+    left.patch !== right.patch ||
+    left.sections.length !== right.sections.length ||
+    left.sections.some(
+      (section, index) => section.relativePath !== right.sections[index]!.relativePath,
+    )
+  ) {
+    return false;
+  }
+  const rightJobs = requestJobs(right);
+  return requestJobs(left).every((job, index) => isSameJob(job, rightJobs[index]!));
+}
+
+function holdRequest(request: PatchRequest | null): (() => void) | undefined {
+  if (!request) return undefined;
+  const releases = requestJobs(request).filter(parsesInWorker).map(holdParse);
+  return () => {
+    for (const release of releases) release();
+  };
+}
+
+/**
+ * The request to show now, whose patches `getRequestedPatch` can read without parsing a large one
+ * on this thread: `next` once it is parsed, until then the last one shown under its `viewKey`, or
+ * null. Small patches are ready on the first render.
+ */
+export function useParsedPatchRequest(next: PatchRequest): PatchRequest | null {
+  const [request, setRequest] = useState(next);
+  const [shown, setShown] = useState<PatchRequest | null>(null);
+  const current = isSameRequest(request, next) ? request : next;
+  if (current !== request) setRequest(current);
+  const isReady = useSyncExternalStore(subscribeToParses, () =>
+    requestJobs(current).every(isParseReady),
+  );
+  const visible = isReady ? current : shown?.viewKey === current.viewKey ? shown : null;
+  if (visible !== shown) setShown(visible);
+  // Held apart from the current request, so what shows stays parsed while its successor is not.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps the shown patches' parsed files for as long as they show
+  useEffect(() => holdRequest(visible), [visible]);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- starts the worker parse, and drops it when another request replaces this one
+  useEffect(() => holdRequest(current), [current]);
+  return visible;
 }
 
 /** Uses the parser-decoded filename, including Git's quoted and escaped names. */

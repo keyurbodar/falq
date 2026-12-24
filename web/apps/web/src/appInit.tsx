@@ -207,7 +207,6 @@ function startDocumentTitle(router: AppRouter): void {
             write,
           );
   };
-  // The draft store changes on every keystroke; only a new open thread matters here.
   const updateOpenThread = () => {
     const next = readOpenThreadRef(router);
     if ((next && scopedThreadKey(next)) === (openThreadRef && scopedThreadKey(openThreadRef))) {
@@ -224,7 +223,10 @@ function startDocumentTitle(router: AppRouter): void {
   subscribeClientSettingsHydration(write);
   onLocaleChange(write);
   router.subscribe("onResolved", updateOpenThread);
-  useComposerDraftStore.subscribe(updateOpenThread);
+  // Prompt edits change the store on every keystroke; only draft sessions name a thread.
+  useComposerDraftStore.subscribe((next, previous) => {
+    if (next.draftThreadsByThreadKey !== previous.draftThreadsByThreadKey) updateOpenThread();
+  });
 }
 
 /**

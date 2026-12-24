@@ -122,7 +122,7 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "codemode",
-            description: "Execute a hardened sandboxed JavaScript snippet (async/await, parallel Promise.all on read-only tools) on a warm pooled worker to call tools via tools.<name>(args), inspect ALL_TOOLS (with typed signatures), emit text()/console.log, use store()/load()/del(), and exit() early in one turn.",
+            description: "Run a sandboxed Lua 5.1 program that calls many tools in one turn, and get its return value, print()/text() output and store.\nTables are 1-indexed; use ~= not !=, and .. to concat. A tool returns a string and raises on failure (catch with pcall).\ntools.<name>({...}) calls a tool; parallel({{\"read_file\", {path=\"...\"}}, ...}) runs read-only tools at once and returns their results in order.\njson.decode/encode, json.array({}) for an empty list; store(k, v)/load(k)/del(k); ALL_TOOLS lists {name, description, signature}; exit(value) ends early.",
             params_json: "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"},\"store_json\":{\"type\":\"string\"}},\"required\":[\"code\"]}",
         },
         ToolSpec {

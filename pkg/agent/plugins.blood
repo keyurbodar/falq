@@ -1,4 +1,6 @@
-/// Extensible Plugin Host & HookBus: plugin manifests, scoped Vault keys (`plugin:<id>:*`), command execution, and reactive hook dispatch.
+/// Plugin host: manifests, scoped Vault keys (`plugin:<id>:*`), hooks, and the two kinds of plugin. A `command` plugin
+/// is a process per call; a `lua` plugin is a script in a sandboxed VM of this process that [[LuaPluginPool]] keeps.
+/// Both answer a hook with the same JSON, which the `parse_*_decision` functions read.
 namespace agent
 
 @derive(std.Json, Eq, Show)
@@ -6,6 +8,7 @@ pub struct PluginToolDef {
     pub name: str
     pub description: str = ""
     pub params_json: str = "{\"type\":\"object\"}"
+    /// The shell command of a `command` plugin, or the function to call in a `lua` plugin's script.
     pub command: str
 }
 
@@ -14,7 +17,9 @@ pub struct PluginManifest {
     pub id: str
     pub name: str
     pub version: str = "0.1.0"
+    /// `command` or `lua`.
     pub kind: str = "command"
+    /// The shell command that answers hooks, or the path of the `.lua` script.
     pub entrypoint: str = ""
     pub hooks: Vec<str> = []
     pub commands: Vec<CommandInfo> = []
@@ -99,7 +104,11 @@ pub fn exec_plugin_entrypoint(
     strip_ansi(out.stdout).trim()
 }
 
-/// Every subscribed plugin gets the same `extra_env`, so pass only values all of them may see.
+priv const LUA_KIND: str = "lua"
+priv const LUA_AS_COMMAND: str = "a lua plugin runs in LuaPluginPool, not as a command"
+
+/// Every subscribed plugin gets the same `extra_env`, so pass only values all of them may see. A `lua` plugin's
+/// delivery fails: its script is not a shell command.
 pub fn dispatch_hook_event(
     plugins: [PluginManifest],
     event_name: str,
@@ -112,7 +121,11 @@ pub fn dispatch_hook_event(
         if !plugin_subscribes_hook(p, event_name) {
             continue
         }
-        let res: Result<str, CommandError> = try exec_plugin_entrypoint(p.entrypoint, payload_json, 5000u64, base_env, extra_env)
+        let res: Result<str, CommandError> = if p.kind == LUA_KIND {
+            .Err(CommandError { id: p.id.clone(), message: LUA_AS_COMMAND })
+        } else {
+            try exec_plugin_entrypoint(p.entrypoint, payload_json, 5000u64, base_env, extra_env)
+        }
         match res {
             .Ok(out) => deliveries.push(HookDelivery {
                 plugin_id: p.id.clone(),
@@ -175,6 +188,9 @@ pub fn execute_plugin_tool(
 ) -> str needs { std.sys.Process } fails { ToolError } {
     for p in plugins {
         if p.id == plugin_id && p.enabled {
+            if p.kind == LUA_KIND {
+                fail ToolError { tool: plugin_tool_name(plugin_id, tool_name), message: LUA_AS_COMMAND }
+            }
             for t in p.tools {
                 if t.name == tool_name {
                     return try {
@@ -256,11 +272,32 @@ priv fn plugin_command(command: str, plugin_dir: str) -> str fails { CommandErro
     "${shell_word(plugin_dir)}${command[1u64..command.len()]}"
 }
 
-priv fn parse_plugin_tool(t: toml.Value, plugin_id: str, plugin_dir: str) -> PluginToolDef fails { CommandError } {
+/// The path of a `lua` plugin's script, which must lie in `plugin_dir`.
+priv fn plugin_script(entrypoint: str, plugin_dir: str) -> str fails { CommandError } {
+    if !entrypoint.ends_with(".lua") || std.path.is_abs(entrypoint) || entrypoint.split("/").contains("..") {
+        fail manifest_error(plugin_dir, "'entrypoint' of a lua plugin must be a .lua file in the plugin's directory")
+    }
+    std.path.normalize(std.path.join(plugin_dir, entrypoint))
+}
+
+priv fn is_lua_name(name: str) -> bool {
+    for b in std.bytes.of_str(name) {
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+        if !plain {
+            return false
+        }
+    }
+    !name.is_empty() && !(name.byte(0u64) >= '0' && name.byte(0u64) <= '9')
+}
+
+priv fn parse_plugin_tool(t: toml.Value, plugin_id: str, kind: str, plugin_dir: str) -> PluginToolDef fails { CommandError } {
     let name = manifest_str(t, "name", "", plugin_dir)?
     let command = manifest_str(t, "command", "", plugin_dir)?
     if name.is_empty() || command.is_empty() {
         fail manifest_error(plugin_dir, "a tool needs a 'name' and a 'command'")
+    }
+    if kind == LUA_KIND && !is_lua_name(command) {
+        fail manifest_error(plugin_dir, "tool '${name}': 'command' of a lua plugin must name a function")
     }
     // A provider refuses the whole request for one tool it does not like.
     if !is_tool_name(plugin_tool_name(plugin_id, name)) {
@@ -274,7 +311,7 @@ priv fn parse_plugin_tool(t: toml.Value, plugin_id: str, plugin_dir: str) -> Plu
         name: name,
         description: manifest_str(t, "description", "", plugin_dir)?,
         params_json: params_json,
-        command: plugin_command(command, plugin_dir)?,
+        command: if kind == LUA_KIND { command } else { plugin_command(command, plugin_dir)? },
     }
 }
 
@@ -289,6 +326,11 @@ pub fn parse_plugin_toml(raw: str, plugin_dir: str) -> PluginManifest fails { Co
     if !is_plugin_id(id) {
         fail manifest_error(plugin_dir, "'id' must be non-empty, without ':', '/', '..', '=', '__' or whitespace")
     }
+    let kind = manifest_str(root, "kind", "command", plugin_dir)?
+    if kind != "command" && kind != LUA_KIND {
+        fail manifest_error(plugin_dir, "'kind' must be \"command\" or \"lua\"")
+    }
+    let entrypoint = manifest_str(root, "entrypoint", "", plugin_dir)?
     let hooks: Vec<str> = []
     match root.get("hooks") {
         .None => {}
@@ -302,7 +344,7 @@ pub fn parse_plugin_toml(raw: str, plugin_dir: str) -> PluginManifest fails { Co
     match root.get("tools") {
         .None => {}
         .Some(.Array { items }) => for item in items {
-            tools.push(parse_plugin_tool(item, id, plugin_dir)?)
+            tools.push(parse_plugin_tool(item, id, kind, plugin_dir)?)
         }
         .Some(_) => fail manifest_error(plugin_dir, "'tools' must be [[tools]] tables")
     }
@@ -315,7 +357,8 @@ pub fn parse_plugin_toml(raw: str, plugin_dir: str) -> PluginManifest fails { Co
         id: id,
         name: manifest_str(root, "name", id, plugin_dir)?,
         version: manifest_str(root, "version", "0.1.0", plugin_dir)?,
-        entrypoint: plugin_command(manifest_str(root, "entrypoint", "", plugin_dir)?, plugin_dir)?,
+        entrypoint: if kind == LUA_KIND { plugin_script(entrypoint, plugin_dir)? } else { plugin_command(entrypoint, plugin_dir)? },
+        kind: kind,
         hooks: hooks,
         tools: tools,
         enabled: enabled,
@@ -379,29 +422,274 @@ pub fn merge_plugins(dotfile: [PluginManifest], stored: [PluginManifest]) -> Vec
     out
 }
 
-// ---- before_tool ----
+// ---- hook decisions ----
 
 /// What a `before_tool` hook wants done with a tool call.
 @derive(std.Json, Eq, Show)
 pub struct BeforeToolDecision {
-    /// `allow` or `block`.
+    /// `allow`, `block`, or `confirm` to have a human approve the call first.
     pub decision: str = "allow"
     pub reason: str = ""
     /// The JSON object to call the tool with instead; empty to keep the arguments.
     pub updated_args_json: str = ""
 }
 
-/// Reads what a `before_tool` hook printed. Only a JSON object that says `block` stops the call: a hook that prints
-/// nothing, or anything else, allows it. New arguments come as an object in `updated_args`, or as its text in
-/// `updated_args_json`; anything but an object is ignored. They are encoded afresh, so that no escape such as `\u005b`
-/// hides text from a check that reads them.
+/// What an `after_tool` hook wants done with a tool's reply.
+@derive(std.Json, Eq, Show)
+pub struct AfterToolDecision {
+    /// The reply the model gets instead.
+    pub updated_output: Option<str> = .None
+}
+
+/// What a `before_model` hook adds to a model request.
+@derive(std.Json, Eq, Show)
+pub struct BeforeModelDecision {
+    pub inject_context: str = ""
+}
+
+/// What a hook printed or returned; `Null` when it is not JSON, so that it asks for nothing.
+priv fn hook_reply(stdout: str) -> std.json.Value {
+    std.json.Value.parse(stdout) ?? .Null
+}
+
+/// Reads what a `before_tool` hook answered. Only a JSON object whose `decision` (or `action`) says `block` stops the
+/// call, and only `confirm` holds it for approval: a hook that answers nothing, or anything else, allows it. New
+/// arguments come as an object in `updated_args`, or as its text in `updated_args_json`; anything but an object is
+/// ignored. They are encoded afresh, so that no escape such as `\u005b` hides text from a check that reads them.
 pub fn parse_before_tool_decision(stdout: str) -> BeforeToolDecision {
-    let said = std.json.Value.parse(stdout) catch { std.json.Bad { .. } => return BeforeToolDecision {} }
+    let said = hook_reply(stdout)
     let reason = json_text(said, "reason")
-    if json_text(said, "decision") == "block" {
+    let verbs: Vec<str> = [json_text(said, "decision"), json_text(said, "action")]
+    if verbs.contains("block") {
         return BeforeToolDecision { decision: "block", reason: if reason.is_empty() { "blocked by plugin hook" } else { reason } }
     }
     let updated = if said.get_view("updated_args") is .Some(args) { args.encode() } else { json_text(said, "updated_args_json") }
     let canonical = if (try std.json.Value.parse(updated)) is .Ok(v) && v.is_object() { v.encode() } else { "" }
-    BeforeToolDecision { reason: reason, updated_args_json: canonical }
+    BeforeToolDecision { decision: if verbs.contains("confirm") { "confirm" } else { "allow" }, reason: reason, updated_args_json: canonical }
+}
+
+/// Reads what an `after_tool` hook answered. Only a string in `updated_output`, which may be empty, replaces the reply.
+pub fn parse_after_tool_decision(stdout: str) -> AfterToolDecision {
+    let said = hook_reply(stdout)
+    AfterToolDecision { updated_output: if said.get_view("updated_output") is .Some(text) { text.as_str() } else { .None } }
+}
+
+/// Reads what a `before_model` hook answered.
+pub fn parse_before_model_decision(stdout: str) -> BeforeModelDecision {
+    BeforeModelDecision { inject_context: json_text(hook_reply(stdout), "inject_context") }
+}
+
+// ---- lua plugins ----
+
+/// What each plugin keeps between runs and restarts. A plugin reaches only the keys under its own id.
+pub shareable service PluginKv default PluginKv.None {
+    fn get(plugin_id: str, key: str) -> Option<str>
+    /// Whether the value was kept.
+    fn set(plugin_id: str, key: str, value: str) -> bool
+    /// Whether there was a value to remove.
+    fn del(plugin_id: str, key: str) -> bool
+}
+
+/// Keeps nothing.
+pub layer PluginKv.None: PluginKv {
+    fn get(_plugin_id: str, _key: str) -> Option<str> { .None }
+    fn set(_plugin_id: str, _key: str, _value: str) -> bool { false }
+    fn del(_plugin_id: str, _key: str) -> bool { false }
+}
+
+/// Keeps values in `kv`, for tests.
+pub layer PluginKv.InMemory(kv: std.sync.Shared<std.sync.Mutex<Map<str, str>>>): PluginKv {
+    fn get(plugin_id: str, key: str) -> Option<str> {
+        std.sync.Shared.with_mutex<Map<str, str>, Option<str>>(kv) { mut m => m.get_cloned(plugin_vault_key(plugin_id, key)) }
+    }
+
+    fn set(plugin_id: str, key: str, value: str) -> bool {
+        std.sync.Shared.with_mutex<Map<str, str>, ()>(kv) { mut m => m.insert(plugin_vault_key(plugin_id, key), value.clone()) }
+        true
+    }
+
+    fn del(plugin_id: str, key: str) -> bool {
+        std.sync.Shared.with_mutex<Map<str, str>, bool>(kv) { mut m => m.remove(plugin_vault_key(plugin_id, key)).is_some() }
+    }
+}
+
+/// Tight enough that a script stuck in a loop costs a turn milliseconds.
+pub const LUA_PLUGIN_LIMITS: lua.Limits = lua.Limits { max_steps: 500_000, max_depth: 128, max_tables: 32_768, max_mem_bytes: 8_388_608 }
+priv const LUA_PLUGIN_MAX_BYTES: u64 = 1048576u64
+/// Past this many scripts, the one unused longest loses its VM and starts afresh when next called.
+priv const MAX_LUA_PLUGIN_VMS: u64 = 32u64
+
+priv const LUA_PLUGIN_FUNCTIONS: [str; 6] = [
+    "falq_kv_get", "falq_kv_set", "falq_kv_del", "falq_json_decode", "falq_json_encode", "falq_secret",
+]
+
+/// What a plugin's script can reach outside its VM. `vault_env` holds that plugin's own `KEY=VALUE` secrets.
+priv layer LuaPluginHost(plugin_id: str, vault_env: Vec<str>): lua.Host needs { PluginKv } {
+    fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+        match name {
+            "falq_json_decode" => lua_json_decode(args)?
+            "falq_json_encode" => lua_json_encode(args)?
+            "falq_kv_get" => [lua_opt_str(PluginKv.get(plugin_id, lua_str_arg(name, args, 0u64)?))]
+            "falq_kv_set" => [.Bool(PluginKv.set(plugin_id, lua_str_arg(name, args, 0u64)?, lua_str_arg(name, args, 1u64)?))]
+            "falq_kv_del" => [.Bool(PluginKv.del(plugin_id, lua_str_arg(name, args, 0u64)?))]
+            "falq_secret" => {
+                let prefix = "${lua_str_arg(name, args, 0u64)?}="
+                let found: Option<str> = .None
+                for entry in vault_env {
+                    if entry.starts_with(prefix) {
+                        found = .Some(entry[prefix.len()..entry.len()].clone())
+                    }
+                }
+                [lua_opt_str(found)]
+            }
+            _ => fail lua.Error.host("unknown function '${name}'")
+        }
+    }
+
+    fn print(_line: str) {}
+}
+
+priv fn lua_opt_str(v: Option<str>) -> lua.Value {
+    if v is .Some(s) { lua.Value.from_str(s) } else { .Nil }
+}
+
+priv struct LuaPluginVm {
+    priv plugin_id: str
+    priv entrypoint: str
+    /// Of the script the VM runs.
+    priv script_hash: u64
+    priv vm: lua.Vm
+}
+
+/// The running `lua` plugins. Each script is compiled once and keeps its globals from call to call, until its file
+/// changes or a call exceeds a limit, after which it starts afresh. Calls run one at a time.
+pub linear struct LuaPluginPool {
+    /// The one used last is at the end.
+    priv vms: std.sync.Shared<std.sync.Mutex<Vec<LuaPluginVm>>>
+}
+
+pub fn LuaPluginPool.new() -> LuaPluginPool {
+    LuaPluginPool { vms: std.sync.Shared.new_mutex<Vec<LuaPluginVm>>([]) }
+}
+
+pub fn LuaPluginPool.share(pool: LuaPluginPool) -> LuaPluginPool {
+    LuaPluginPool { vms: pool.vms.share() }
+}
+
+pub fn LuaPluginPool.close(move pool: LuaPluginPool) {
+    let LuaPluginPool { vms } = move pool
+    std.sync.Shared.release_mutex<Vec<LuaPluginVm>>(move vms)
+}
+
+/// Calls the plugin's `on_<event>` function (`on_before_tool`, `on_after_tool`, `on_before_model`, `on_before_turn`,
+/// `on_after_turn`), or `on_event` when it has none, with the payload as a table. Returns what the function returned as
+/// JSON, for the `parse_*_decision` functions, or "" when it returned nothing or neither function exists.
+pub fn LuaPluginPool.call_hook(
+    pool: LuaPluginPool,
+    plugin: PluginManifest,
+    event: str,
+    payload_json: str,
+    vault_env: Vec<str>,
+) -> str needs { std.sys.Fs, std.sys.Random, PluginKv } fails { CommandError } {
+    let names = ["on_${event.replace(":", "_")}", "on_event"]
+    let answer = pool.call_first(plugin, names, payload_json, vault_env)? ?? .Nil
+    if answer is .Nil {
+        return ""
+    }
+    try {
+        lua_to_json(answer)?.encode()
+    } catch {
+        ToolError { message, .. } => fail lua_plugin_error(plugin, message)
+    }
+}
+
+/// Calls the function `fn_name` of the plugin with the tool's arguments as a table. A string is the reply as it is;
+/// any other value becomes JSON.
+pub fn LuaPluginPool.call_tool(
+    pool: LuaPluginPool,
+    plugin: PluginManifest,
+    fn_name: str,
+    args_json: str,
+    vault_env: Vec<str>,
+) -> str needs { std.sys.Fs, std.sys.Random, PluginKv } fails { ToolError } {
+    try {
+        let .Some(answer) = pool.call_first(plugin, [fn_name.clone()], args_json, vault_env)? else {
+            fail lua_plugin_error(plugin, "the script has no function '${fn_name}'")
+        }
+        lua_result_text(answer)?
+    } catch {
+        CommandError { message, .. } => fail ToolError { tool: "${plugin.id}/${fn_name}", message: message }
+        ToolError { message, .. } => fail ToolError { tool: "${plugin.id}/${fn_name}", message: message }
+    }
+}
+
+priv fn lua_plugin_error(plugin: PluginManifest, message: str) -> CommandError {
+    CommandError { id: plugin.id.clone(), message: message.clone() }
+}
+
+/// Calls the first function of `names` the script defines; `.None` when it defines none.
+priv fn LuaPluginPool.call_first(
+    pool: LuaPluginPool,
+    plugin: PluginManifest,
+    names: [str],
+    payload_json: str,
+    vault_env: Vec<str>,
+) -> Option<lua.Value> needs { std.sys.Fs, std.sys.Random, PluginKv } fails { CommandError } {
+    let (script, payload) = try {
+        (std.sys.Fs.read_regular_bounded(plugin.entrypoint, LUA_PLUGIN_MAX_BYTES)?.to_str()?, std.json.Value.parse(payload_json)?)
+    } catch {
+        std.sys.IoError { .. } => fail lua_plugin_error(plugin, "cannot read ${plugin.entrypoint}")
+        std.Malformed { .. } => fail lua_plugin_error(plugin, "${plugin.entrypoint} is not UTF-8 text")
+        std.json.Bad { .. } => fail lua_plugin_error(plugin, "the payload is not JSON")
+    }
+    let args = [json_to_lua(payload)]
+    provide { LuaPluginHost(plugin.id.clone(), vault_env.clone()) } {
+        std.sync.Shared.with_mutex<Vec<LuaPluginVm>, Option<lua.Value>>(pool.vms) { mut vms =>
+            let running = checkout_plugin_vm(mut vms, plugin, script)?
+            let ran: Result<Option<lua.Value>, lua.Error> = try call_first_defined(mut running.vm, names, args)
+            // What a call that hit a limit left behind may be half done, or be what fills the memory.
+            if !(ran is .Err(e) && e.kind == .Limit) {
+                let _ = running.vm.take_output()
+                running.vm.collect()
+                if vms.len() >= MAX_LUA_PLUGIN_VMS {
+                    vms.drop_front(1u64)
+                }
+                vms.push(running)
+            }
+            match ran {
+                .Ok(answer) => answer
+                .Err(e) => fail lua_plugin_error(plugin, e.message)
+            }
+        }
+    }
+}
+
+priv fn call_first_defined(mut vm: lua.Vm, names: [str], args: [lua.Value]) -> Option<lua.Value> needs { lua.Host } fails { lua.Error } {
+    for name in names {
+        if vm.get_global(name)? is .Function {
+            return .Some(vm.call_with_host(name, args)?)
+        }
+    }
+    .None
+}
+
+/// Takes the plugin's VM out of `vms`, or starts one when there is none running this `script`.
+priv fn checkout_plugin_vm(mut vms: Vec<LuaPluginVm>, plugin: PluginManifest, script: str) -> LuaPluginVm needs { std.sys.Random, lua.Host } fails { CommandError } {
+    let hash = std.hash.xxh64(script, 0u64)
+    if vms.find_index({ v => v.plugin_id == plugin.id && v.entrypoint == plugin.entrypoint }) is .Some(at) {
+        if (try vms.remove(at)) is .Ok(idle) && idle.script_hash == hash {
+            return idle
+        }
+    }
+    try {
+        let vm = new_sandboxed_lua_vm(LUA_PLUGIN_LIMITS)?
+        for name in LUA_PLUGIN_FUNCTIONS {
+            vm.register_fn(name)?
+        }
+        let _ = vm.run_with_host(lua.compile(script, LUA_PLUGIN_LIMITS)?)?
+        LuaPluginVm { plugin_id: plugin.id.clone(), entrypoint: plugin.entrypoint.clone(), script_hash: hash, vm: vm }
+    } catch {
+        ToolError { message, .. } => fail lua_plugin_error(plugin, message)
+        lua.Error { message, .. } => fail lua_plugin_error(plugin, message)
+    }
 }

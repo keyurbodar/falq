@@ -1,0 +1,387 @@
+namespace agent
+
+priv fn json_of(text: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(text)?
+}
+
+/// The JSON of what a script returns, by way of a real VM.
+priv fn lua_json(src: str) -> Result<str, ToolError> needs { std.sys.Random } {
+    try {
+        let vm = new_sandboxed_lua_vm(lua.Limits {})?
+        let v = vm.eval(src) catch { lua.Error { message, .. } => fail bridge_error(message) }
+        lua_to_json(v)?.encode()
+    }
+}
+
+test "JSON survives the trip through Lua" {
+    for text in ["null", "true", "-3", "1.5", "9007199254740991", "\"h\\u00e9 \\\"q\\\"\"", "[1,[2,{\"a\":[]}],null]", "{\"a\":{\"b\":[true,\"x\"]},\"c\":0.25}"] {
+        let v = json_of(text)?
+        let back = lua_to_json(json_to_lua(v))?
+        // An empty list is the one thing Lua cannot tell from an empty map.
+        assert back.encode() == v.encode().replace("[]", "{}")
+    }
+    assert json_to_lua(json_of("[\"a\"]")?) == .Table([lua.Entry { key: .Num(1.0), value: lua.Value.from_str("a") }])
+    assert json_to_lua(json_of("1e999")?) == lua.Value.from_str("1e999")
+}
+
+test "a Lua table becomes a JSON list or object by its keys, and anything else is refused" {
+    provide { std.sys.Host } {
+        assert lua_json("return {}")? == "{}"
+        assert lua_json("return {10, 20, {x = 1}}")? == "[10,20,{\"x\":1}]"
+        assert lua_json("local t = {} t[3] = 'c' t[2] = 'b' t[1] = 'a' return t")? == "[\"a\",\"b\",\"c\"]"
+        for bad in ["{1, x = 2}", "{[2] = 1}", "{[1.5] = 1}", "{[true] = 1}", "{[0] = 1}"] {
+            assert lua_json("return ${bad}") is .Err(e) && e.message.contains("only names as keys, or exactly 1..n")
+        }
+        assert lua_json("return print") is .Err(e) && e.message.contains("function")
+        assert lua_json("return '\\255'") is .Err(e) && e.message.contains("UTF-8")
+        for bad in ["0/0", "1/0", "-1/0", "{x = {1/0}}"] {
+            assert lua_json("return ${bad}") is .Err(e) && e.message.contains("NaN or infinity")
+        }
+        let nest = "local t = 1 for _ = 1, N do t = {t} end return t"
+        assert lua_json(nest.replace("N", "32"))?.starts_with("[[")
+        assert lua_json(nest.replace("N", "33")) is .Err(e) && e.message.contains("nested too deeply")
+    }
+}
+
+// ---- code mode ----
+
+priv fn run_lua(code: str) -> Result<CodemodeResult, ToolError> needs { std.tasks.Tasks, std.sys.Clock, std.sys.Random, ToolRunner, TurnControl } {
+    try run_codemode_lua(CodemodeLuaRequest {
+        code: code.clone(),
+        store_json: "{\"seen\":1,\"none\":[]}",
+        catalog: [CodemodeToolMeta { name: "echo", description: "answers its arguments", signature: "echo(): string" }, CodemodeToolMeta { name: "boom" }],
+    })
+}
+
+test "a program calls tools and returns its value, text, calls and store" {
+    let code = """
+        local a = json.decode(tools.echo({ x = 1, list = json.array(), nested = { 1, 2 } }))
+        local ok, err = pcall(tools.boom)
+        text("got", a.x + 1, { k = true }, nil)
+        print("names", ALL_TOOLS[1].name, ALL_TOOLS[1].signature, #ALL_TOOLS)
+        store("total", load("seen") + 2)
+        store("gone", true)
+        return { x = a.x, ok = ok, err = err, had = del("gone"), again = del("gone"), missing = load("nope") == nil,
+          list = json.array(), io = type(io) .. type(os) .. type(require) }
+        """
+    provide { std.sys.Host, std.tasks.PoolTasks, CodemodeTools, NoopTurnControl } {
+        let r = run_lua(code)?
+        assert json_of(r.value_json)? == json_of("{\"x\":1,\"ok\":false,\"err\":\"boom: it broke\",\"had\":true,\"again\":false,\"missing\":true,\"list\":[],\"io\":\"nilnilnil\"}")?
+        assert r.output == "got 2 {\"k\":true} nil\nnames\techo\techo(): string\t2"
+        // A value the program never loads comes back as it was given.
+        assert r.store_json == "{\"none\":[],\"seen\":1,\"total\":3}"
+        assert ["${c.name}:${c.status}" for c in r.calls] == ["echo:ok", "boom:error"]
+        assert !r.truncated
+        assert run_lua("return tools.echo({ list = json.array(), e = {} })")?.value_json == "\"{\\\"list\\\":[],\\\"e\\\":{}}\""
+    }
+}
+
+test "programs share nothing, and a mistake fails the program with its reason" {
+    provide { std.sys.Host, std.tasks.PoolTasks, CodemodeTools, NoopTurnControl } {
+        assert run_lua("leaked = 1 json.decode = nil return leaked")?.value_json == "1"
+        assert run_lua("return type(leaked) .. type(json.decode)")?.value_json == "\"nilfunction\""
+        for (code, why) in [
+            ("error('bad input')", "bad input"),
+            ("return (", "program failed: "),
+            ("return tools.boom()", "boom: it broke"),
+            ("return tools.echo({1, 2})", "echo: arguments must be a table of named values"),
+            ("return json.decode('{')", "invalid JSON"),
+            ("return 0/0", "NaN"),
+        ] {
+            assert run_lua(code) is .Err(e) && e.message.contains(why)
+        }
+        assert (try run_codemode_lua(CodemodeLuaRequest { code: "return 1", store_json: "[1]" })) is .Err(e) && e.message.contains("store_json must be")
+    }
+}
+
+/// Every call waits, up to two seconds, for a second one to be running with it, and says whether one was.
+priv layer MeetingTools(running: std.sync.Shared<std.sync.Atomic<u64>>): ToolRunner needs { std.sys.Clock } {
+    fn execute(call: ToolCall) -> str fails { ToolError } {
+        let _ = bump(running)
+        let give_up = std.sys.Clock.now() + 2_000_000_000u64
+        while tools_ran(running) < 2u64 && std.sys.Clock.now() < give_up {}
+        "${call.args_json}:${if tools_ran(running) >= 2u64 { "met" } else { "alone" }}"
+    }
+}
+
+test "parallel runs its calls at the same time and keeps their order" {
+    provide { std.sys.Host, std.tasks.PoolTasks, NoopTurnControl } {
+        let running = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic<u64>(move running)
+        provide { MeetingTools(running) } {
+            let r = run_lua("return parallel({ {'read_file', { p = 1 }}, { tool = 'grep', args = { p = 2 } } })")?
+            assert r.value_json == "[\"{\\\"p\\\":1}:met\",\"{\\\"p\\\":2}:met\"]"
+            assert [c.name.clone() for c in r.calls] == ["read_file", "grep"]
+        }
+    }
+}
+
+test "parallel refuses a call that could change something before it runs any, and raises what a call failed with" {
+    provide { std.sys.Host, std.tasks.PoolTasks, NoopTurnControl } {
+        let ran = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic<u64>(move ran)
+        provide { CountingTools(ran) } {
+            for bad in ["write_file", "bash", "plugin__a__b", "codemode"] {
+                let r = run_lua("local ok, e = pcall(parallel, { {'read_file'}, {'${bad}'} }) return e")?
+                assert r.value_json.contains("'${bad}' is not read-only") && r.calls.is_empty()
+            }
+            assert tools_ran(ran) == 0u64
+            assert run_lua("return #parallel({}) + #parallel({ {'glob'} })")?.value_json == "1"
+            for bad in ["'x'", "{ {1} }", "{ 'read_file' }", "nil"] {
+                assert run_lua("return parallel(${bad})") is .Err(e) && e.message.contains("parallel: ")
+            }
+        }
+        provide { FailingGrep } {
+            let r = run_lua("local ok, e = pcall(parallel, { {'read_file'}, {'grep'}, {'glob'} }) return { ok, e }")?
+            assert r.value_json == "[false,\"grep: no such directory\"]"
+            assert [c.status.clone() for c in r.calls] == ["ok", "error", "ok"]
+        }
+    }
+}
+
+priv layer FailingGrep: ToolRunner {
+    fn execute(call: ToolCall) -> str fails { ToolError } {
+        if call.name == "grep" {
+            fail ToolError { tool: "grep", message: "no such directory" }
+        }
+        "ok"
+    }
+}
+
+test "exit ends a program early with its value, even inside pcall" {
+    provide { std.sys.Host, std.tasks.PoolTasks, CodemodeTools, NoopTurnControl } {
+        let r = run_lua("print('before') store('k', 2) pcall(function() exit({ done = true }) end) print('after') return 1")?
+        assert r.value_json == "{\"done\":true}" && r.output == "before" && r.store_json.contains("\"k\":2")
+        assert run_lua("exit()")?.value_json == "null"
+    }
+}
+
+/// A clock that moves a second each time it is read.
+priv layer SecondsClock(reads: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { bump(reads) * 1_000_000_000u64 }
+    ..
+}
+
+test "no pcall survives a cancelled turn, a spent time or call budget, or a VM limit" {
+    let stubborn = "while true do pcall(function() tools.read_file() end) end"
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ran = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic<u64>(move ran)
+        provide { CountingTools(ran), ScriptedControl(ran, 1u64, "", ran, "") } {
+            assert run_lua(stubborn) is .Err(e) && e.message == CANCELLED_TOOL_OUTPUT
+            assert tools_ran(ran) == 1u64
+        }
+        provide { CodemodeTools, CancelledControl } {
+            assert run_lua("return 1") is .Err(e) && e.message == CANCELLED_TOOL_OUTPUT
+        }
+        provide { CodemodeTools, NoopTurnControl } {
+            assert run_lua(stubborn) is .Err(e) && e.message == "program made more than 64 tool calls"
+            assert run_lua("while true do pcall(function() while true do end end) end") is .Err(e) && e.message.contains("maximum execution steps")
+            assert run_lua("local s = 'x' while true do pcall(function() s = s .. s end) end") is .Err(e) && e.message.contains("memory limit")
+            let few = CodemodeLuaRequest { code: "for _ = 1, 1000 do end return 1", limits: lua.Limits { max_steps: 500u64, ..CODEMODE_LUA_LIMITS } }
+            assert (try run_codemode_lua(few)) is .Err(e) && e.message.contains("maximum execution steps")
+        }
+        let reads = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic<u64>(move reads)
+        provide { CodemodeTools, NoopTurnControl, SecondsClock(reads) } {
+            let slow = CodemodeLuaRequest { code: stubborn, timeout_ms: 5000u64 }
+            assert (try run_codemode_lua(slow)) is .Err(e) && e.message == "program timed out after 5000 ms"
+        }
+    }
+}
+
+test "a program cannot start another program" {
+    provide { std.sys.Host, std.tasks.PoolTasks, CodemodeTools, NoopTurnControl } {
+        for tool in ["codemode", "codemode_dag"] {
+            let r = run_lua("local ok, e = pcall(tools.${tool}, { code = 'return 1' }) return e")?
+            assert r.value_json.contains("cannot start another one") && r.calls.is_empty()
+        }
+    }
+}
+
+/// Runs `codemode` calls as the server's tool layer does, each with a control of its own.
+priv layer NestedTools: ToolRunner needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks, ToolRunner } {
+    fn execute(call: ToolCall) -> str fails { ToolError } {
+        if call.name != "codemode" {
+            return ToolRunner.execute(call)?
+        }
+        provide { NoopTurnControl } { run_codemode_lua(CodemodeLuaRequest { code: call.args_json.clone() })?.value_json }
+    }
+}
+
+test "programs run on worker threads, where the turn loop runs its tools" {
+    provide { std.sys.Host, std.tasks.PoolTasks, CodemodeTools, NestedTools } {
+        let calls: Vec<ToolCall> = [ToolCall { id: "c", name: "codemode", args_json: "return #parallel({ {'read_file'}, {'glob'} }) + ${i}" } for i in 0u64..3u64]
+        assert [o.output.clone() for o in run_calls_parallel(calls)] == ["2", "3", "4"]
+    }
+}
+
+test "output and store are capped" {
+    provide { std.sys.Host, std.tasks.PoolTasks, CodemodeTools, NoopTurnControl } {
+        let long = run_lua("for _ = 1, 60 do print(('y'):rep(1000)) end return ('z'):rep(60000)")?
+        assert long.truncated && long.output.len() <= MAX_CODEMODE_OUTPUT_BYTES && long.value_json.contains("bytes dropped")
+        assert run_lua("print('a') print() print('b')")?.output == "a\n\nb"
+        let many = run_lua("for i = 1, 100 do local ok, e = pcall(store, 'k' .. i, i) if not ok then return { i, e } end end")?
+        assert many.value_json == "[63,\"the store holds at most 64 entries and 65536 bytes\"]"
+        assert run_lua("return pcall(store, 'big', ('x'):rep(70000))")?.value_json == "false"
+    }
+}
+
+// ---- lua plugins ----
+
+priv fn lua_plugin(dir: str, script: str) -> PluginManifest needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${dir}/plugin.lua"
+    std.sys.write_text(path, script)?
+    PluginManifest { id: "p", name: "p", kind: "lua", entrypoint: path }
+}
+
+test "a lua plugin keeps its state between calls until its script changes, and its heap stays flat" {
+    provide { std.sys.Host, PluginKv.None } {
+        let td = std.r#test.TempDir.with_prefix("falq lua plugin")?
+        defer { td.close() ?? () }
+        let pool = LuaPluginPool.new()
+        defer LuaPluginPool.close(move pool)
+        let script = "local n = 0 function count(a) n = n + (a.by or 1) local junk = {} for i = 1, 200 do junk[i] = { i, 'j' .. n .. i } end print(n) return n end"
+        let p = lua_plugin(td.path(), script)?
+        // Without `collect`, 100 calls would make 20000 tables, and 200 calls would pass the limit of 32768.
+        for i in 1u64..201u64 {
+            assert pool.call_tool(p, "count", "{}", [])? == "${i}"
+        }
+        assert pool.call_tool(p, "count", "{\"by\":10}", [])? == "210"
+        let twin = pool.share()
+        defer LuaPluginPool.close(move twin)
+        assert twin.call_tool(p, "count", "{}", [])? == "211"
+        // Another plugin with the same script has its own state.
+        assert pool.call_tool(PluginManifest { id: "q", ..p.clone() }, "count", "{}", [])? == "1"
+        let edited = lua_plugin(td.path(), "${script} function name() return 'v2' end")?
+        assert pool.call_tool(edited, "count", "{}", [])? == "1" && pool.call_tool(edited, "name", "{}", [])? == "v2"
+    }
+}
+
+test "a broken lua plugin fails its call and cannot hang or poison the next one" {
+    provide { std.sys.Host, PluginKv.None } {
+        let td = std.r#test.TempDir.with_prefix("falq lua plugin")?
+        defer { td.close() ?? () }
+        let pool = LuaPluginPool.new()
+        defer LuaPluginPool.close(move pool)
+        let p = lua_plugin(td.path(), """
+            kept = {}
+            function spin() while true do pcall(function() while true do end end) end end
+            function hoard() local s = "x" while true do s = s .. s kept[#kept + 1] = s end end
+            function oops() error("no luck") end
+            function size() return #kept end
+            """)?
+        for (name, why) in [("spin", "execution steps"), ("hoard", "memory limit"), ("oops", "no luck"), ("nope", "no function 'nope'")] {
+            assert (try pool.call_tool(p, name, "{}", [])) is .Err(e) && e.tool == "p/${name}" && e.message.contains(why)
+            assert pool.call_tool(p, "size", "{}", [])? == "0"
+        }
+        assert (try pool.call_hook(p, "before:tool", "not json", [])) is .Err(e) && e.message.contains("not JSON")
+        let bad = lua_plugin(td.path(), "function (")?
+        assert (try pool.call_hook(bad, "before:tool", "{}", [])).is_err()
+        assert (try pool.call_hook(PluginManifest { entrypoint: "${td.path()}/none.lua", ..p.clone() }, "before:tool", "{}", [])) is .Err(e) && e.message.contains("cannot read")
+    }
+}
+
+test "a lua plugin reads its own keys and secrets only" {
+    provide { std.sys.Host, PluginKv.None } {
+        let td = std.r#test.TempDir.with_prefix("falq lua plugin")?
+        defer { td.close() ?? () }
+        let pool = LuaPluginPool.new()
+        defer LuaPluginPool.close(move pool)
+        let p = lua_plugin(td.path(), """
+            function put(a) return { falq_kv_set(a.k, a.v) } end
+            function get(a) return falq_kv_get(a.k) or "none" end
+            function del(a) return { falq_kv_del(a.k) } end
+            function secret(a) return falq_secret(a.k) or "none" end
+            """)?
+        let q = PluginManifest { id: "q", ..p.clone() }
+        let kv = std.sync.Shared.new_mutex<Map<str, str>>(Map.new())
+        defer std.sync.Shared.release_mutex<Map<str, str>>(move kv)
+        provide { PluginKv.InMemory(kv) } {
+            assert pool.call_tool(p, "put", "{\"k\":\"a\",\"v\":\"1\"}", [])? == "[true]"
+            assert pool.call_tool(p, "get", "{\"k\":\"a\"}", [])? == "1" && pool.call_tool(q, "get", "{\"k\":\"a\"}", [])? == "none"
+            assert pool.call_tool(q, "del", "{\"k\":\"a\"}", [])? == "[false]" && pool.call_tool(p, "del", "{\"k\":\"a\"}", [])? == "[true]"
+            assert pool.call_tool(p, "get", "{\"k\":\"a\"}", [])? == "none"
+        }
+        assert pool.call_tool(p, "put", "{\"k\":\"a\",\"v\":\"1\"}", [])? == "[false]"
+        let vault: Vec<str> = ["TOKEN=a=b", "TOKEN_2=c"]
+        assert pool.call_tool(p, "secret", "{\"k\":\"TOKEN\"}", vault)? == "a=b"
+        // Neither another plugin's secret, nor the last call's, nor this process's environment.
+        for name in ["TOKEN", "PATH", "HOME"] {
+            assert pool.call_tool(p, "secret", "{\"k\":\"${name}\"}", [])? == "none"
+        }
+    }
+}
+
+test "lua hooks decide through the same parsers as commands" {
+    provide { std.sys.Host, PluginKv.None } {
+        let td = std.r#test.TempDir.with_prefix("falq lua plugin")?
+        defer { td.close() ?? () }
+        let pool = LuaPluginPool.new()
+        defer LuaPluginPool.close(move pool)
+        let p = lua_plugin(td.path(), """
+            function on_before_tool(ctx)
+              local args = falq_json_decode(ctx.args_json)
+              if ctx.tool == "bash" then return { decision = "block", reason = "no shell" } end
+              if ctx.tool == "write_file" then return { action = "confirm", reason = "writes" } end
+              if args.path then args.path = "/safe" .. args.path return { decision = "allow", updated_args = args } end
+            end
+            function on_after_tool(ctx) return { updated_output = ctx.output:upper() } end
+            function on_before_model() return { inject_context = "be brief" } end
+            function on_event(ctx) return { seen = ctx.event } end
+            """)?
+        let ask = "{\"tool\":\"T\",\"args_json\":\"{\\\"path\\\":\\\"/a\\\",\\\"n\\\":2}\"}"
+        assert parse_before_tool_decision(pool.call_hook(p, "before:tool", ask.replace("T", "bash"), [])?) == BeforeToolDecision { decision: "block", reason: "no shell" }
+        assert parse_before_tool_decision(pool.call_hook(p, "before_tool", ask.replace("T", "write_file"), [])?) == BeforeToolDecision { decision: "confirm", reason: "writes" }
+        assert parse_before_tool_decision(pool.call_hook(p, "before:tool", ask, [])?) == BeforeToolDecision { updated_args_json: "{\"path\":\"/safe/a\",\"n\":2}" }
+        assert pool.call_hook(p, "before:tool", "{\"tool\":\"T\",\"args_json\":\"{}\"}", [])? == ""
+        assert parse_after_tool_decision(pool.call_hook(p, "after:tool", "{\"output\":\"hi\"}", [])?) == AfterToolDecision { updated_output: .Some("HI") }
+        assert parse_before_model_decision(pool.call_hook(p, "before:model", "{}", [])?) == BeforeModelDecision { inject_context: "be brief" }
+        assert pool.call_hook(p, "after:turn", "{\"event\":\"after:turn\"}", [])? == "{\"seen\":\"after:turn\"}"
+        assert pool.call_hook(lua_plugin(td.path(), "x = 1")?, "after:turn", "{}", [])? == ""
+    }
+}
+
+// ---- watch gates ----
+
+test "a lua watch gate wakes its routine only when its answer changes" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq lua watch")?
+        defer { td.close() ?? () }
+        let status = "${td.path()}/status.json"
+        let gate = "lua:if not file_exists('status.json') then return 'absent' end return json_decode(read_file('status.json')).state"
+        let st = durable.RoutineState.new(ROUTINE_MAX_FAILURES)
+        assert run_lua_watch_probe(gate, "", td.path())? == "absent"
+        let fired: Vec<bool> = []
+        for text in ["{\"state\":\"green\",\"at\":1}", "{\"state\":\"green\",\"at\":2}", "{\"state\":\"red\",\"at\":3}", "{\"state\":\"red\",\"at\":4}"] {
+            std.sys.write_text(status, text)?
+            fired.push(evaluate_routine_watch(mut st, run_lua_watch_probe(gate, "", td.path())?).should_fire)
+        }
+        assert fired == [true, false, true, false]
+        assert run_lua_watch_probe("print('a') print('b', 1)", "", td.path())? == "a\nb\t1"
+        assert run_lua_watch_probe("lua:return { was = PREV_OUTPUT }", "old", td.path())? == "{\"was\":\"old\"}"
+    }
+}
+
+test "a lua watch gate cannot leave its directory or run on" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq lua watch")?
+        defer { td.close() ?? () }
+        let cwd = "${td.path()}/work"
+        std.sys.Fs.make_dir_all("${cwd}/sub")?
+        std.sys.write_text("${td.path()}/secret", "s3cret")?
+        std.sys.write_text("${cwd}/sub/ok", "fine")?
+        std.sys.Fs.symlink("${td.path()}/secret", "${cwd}/link")?
+        assert run_lua_watch_probe("return read_file('sub/ok')", "", cwd)? == "fine"
+        assert run_lua_watch_probe("return { file_exists('sub/ok'), file_exists('none'), file_exists('no/dir') }", "", cwd)? == "[true,false,false]"
+        for path in ["../secret", "sub/../../secret", "${td.path()}/secret", "link"] {
+            for name in ["read_file", "file_exists"] {
+                assert (try run_lua_watch_probe("return ${name}('${path}')", "", cwd)) is .Err(e) && e.tool == "watch_cmd" && e.message.contains("outside the routine's directory")
+            }
+        }
+        assert (try run_lua_watch_probe("return read_file('a')", "", "")) is .Err(e) && e.message.contains("outside")
+        assert (try run_lua_watch_probe("return read_file('none')", "", cwd)) is .Err(e) && e.message.contains("cannot read 'none'")
+        assert (try run_lua_watch_probe("while true do pcall(read_file, 'none') end", "", cwd)) is .Err(e) && e.message.contains("execution steps")
+        assert run_lua_watch_probe("return type(io) .. type(os)", "", cwd)? == "nilnil"
+    }
+}

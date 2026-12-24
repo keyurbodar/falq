@@ -67,7 +67,7 @@ pub fn routine_state(r: store.RoutineRow) -> durable.RoutineState {
 pub fn run_watch_probe(watch_cmd: str, timeout_ms: u64, base_env: Vec<str> = []) -> str needs { std.sys.Process } fails { ToolError } {
     let verdict = classify_bash_command(watch_cmd)
     if verdict.risk == .Destructive {
-        fail ToolError { tool: "watch_cmd", message: "blocked by bash_guard: ${verdict.reason}" }
+        fail watch_error("blocked by bash_guard: ${verdict.reason}")
     }
     let out = try {
         std.sys.Process.run_status(std.sys.Command {
@@ -80,10 +80,81 @@ pub fn run_watch_probe(watch_cmd: str, timeout_ms: u64, base_env: Vec<str> = [])
             timeout_ns: timeout_ms * 1000000u64,
         })?
     } catch {
-        std.sys.IoError { .. } => fail ToolError { tool: "watch_cmd", message: "watch command failed to start or timed out" }
+        std.sys.IoError { .. } => fail watch_error("watch command failed to start or timed out")
     }
     if out.timed_out {
-        fail ToolError { tool: "watch_cmd", message: "watch command timed out" }
+        fail watch_error("watch command timed out")
     }
     "${std.text.show(out.status)}\n${out.stdout}\n${out.stderr}"
+}
+
+/// A `watch_cmd` that starts with this is a Lua script for [[run_lua_watch_probe]].
+pub const LUA_WATCH_PREFIX: str = "lua:"
+priv const LUA_WATCH_LIMITS: lua.Limits = lua.Limits { max_steps: 500_000, max_depth: 128, max_tables: 32_768, max_mem_bytes: 8_388_608 }
+priv const LUA_WATCH_MAX_FILE_BYTES: u64 = 1048576u64
+
+priv fn watch_error(message: str) -> ToolError {
+    ToolError { tool: "watch_cmd", message: message.clone() }
+}
+
+/// The real path of `rel`, symlinks followed, or `.None` when its directory does not exist. Fails when `rel` leads outside `cwd`.
+priv fn watch_path(cwd: str, rel: str) -> Option<str> needs { std.sys.Fs } fails { lua.Error } {
+    if cwd.is_empty() || std.path.is_abs(rel) || rel.split("/").contains("..") {
+        fail lua.Error.host("'${rel}' is outside the routine's directory")
+    }
+    let (root, full) = try {
+        (std.sys.Fs.resolve(cwd)?, std.sys.Fs.resolve(std.path.join(cwd, rel))?)
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if full != root && !std.path.is_under_in(std.path.host_flavor(), full, root) {
+        fail lua.Error.host("'${rel}' is outside the routine's directory")
+    }
+    .Some(full)
+}
+
+priv layer LuaWatchHost(cwd: str): lua.Host needs { std.sys.Fs } {
+    fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+        match name {
+            "read_file" => {
+                let rel = lua_str_arg(name, args, 0u64)?
+                let full = watch_path(cwd, rel)? ?? fail lua.Error.host("cannot read '${rel}'")
+                let bytes = std.sys.Fs.read_regular_bounded(full, LUA_WATCH_MAX_FILE_BYTES) catch {
+                    std.sys.IoError { .. } => fail lua.Error.host("cannot read '${rel}'")
+                }
+                [.Str(std.bytes.Bytes.into_vec(move bytes))]
+            }
+            "file_exists" => {
+                let full = watch_path(cwd, lua_str_arg(name, args, 0u64)?)?
+                [.Bool(if full is .Some(path) { std.sys.Fs.exists(path) ?? false } else { false })]
+            }
+            "json_decode" => lua_json_decode(args)?
+            "json_encode" => lua_json_encode(args)?
+            _ => fail lua.Error.host("unknown function '${name}'")
+        }
+    }
+
+    fn print(_line: str) {}
+}
+
+/// Runs a routine's Lua watch script, with or without its [[LUA_WATCH_PREFIX]], and returns what it returned, or
+/// what it printed when it returned nothing. The script can read files under `cwd` and the output it gave last time,
+/// `PREV_OUTPUT`, and nothing else.
+pub fn run_lua_watch_probe(script: str, prev_output: str, cwd: str) -> str needs { std.sys.Fs, std.sys.Random } fails { ToolError } {
+    let src = script.strip_prefix(LUA_WATCH_PREFIX) ?? script.clone()
+    let vm = new_sandboxed_lua_vm(LUA_WATCH_LIMITS)?
+    let ran: Result<lua.Value, lua.Error> = provide { LuaWatchHost(cwd.clone()) } {
+        try {
+            for name in ["read_file", "file_exists", "json_decode", "json_encode"] {
+                vm.register_fn(name)?
+            }
+            vm.set_global("PREV_OUTPUT", lua.Value.from_str(prev_output))?
+            vm.eval_with_host(src)?
+        }
+    }
+    match ran {
+        .Ok(.Nil) => std.text.join(vm.take_output(), "\n")
+        .Ok(v) => lua_result_text(v) catch { ToolError { message, .. } => fail watch_error(message) }
+        .Err(e) => fail watch_error(e.message)
+    }
 }

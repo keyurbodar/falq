@@ -67,26 +67,24 @@ pub fn request_token(req: http.Request) -> str {
     ""
 }
 
-priv fn token_is_valid(token: str, access_key: str, jwt_secret: str) -> bool needs { std.sys.Clock } {
-    if token.is_empty() {
-        return false
-    }
-    if std.crypto.ct_eq(token, access_key) {
-        return true
-    }
-    let claims: Result<store.FalqTokenClaims, jwt.Error> = try store.verify_falq_jwt(token, jwt_secret, std.sys.Clock.wall().ns / 1000000000i64)
-    if claims is .Ok(c) {
-        return c.scope != "node"
-    }
-    false
-}
-
-/// Whether a browser on another site is asking. Such a page can open a WebSocket to localhost, and with
-/// no access key configured nothing else would stop it.
+/// Whether a page from another site is asking. Browsers let any page open a WebSocket to localhost, and send
+/// its origin along; clients that are not browsers send none. Every WebSocket route refuses these, whatever
+/// credentials they carry.
 pub fn is_cross_origin(req: http.Request) -> bool {
     let origin = req.header("Origin") ?? return false
     let host = req.header("Host") ?? ""
-    origin != "http://${host}" && origin != "https://${host}"
+    host.is_empty() || (origin != "http://${host}" && origin != "https://${host}")
+}
+
+pub fn cross_origin_refusal() -> http.Response {
+    http.Response.error_json(403u16, "forbidden_origin", "cross-origin websocket refused")
+}
+
+/// Whether this is `POST /api/v1/webhooks/{id}`, whose handler checks the sender's signature instead.
+priv fn is_webhook_delivery(req: http.Request) -> bool {
+    let prefix = "/api/v1/webhooks/"
+    let path = std.text.from_utf8_slice(req.path()) ?? return false
+    req.method() == .Post && path.len() > prefix.len() && path.starts_with(prefix) && !path[prefix.len()..path.len()].contains("/")
 }
 
 priv fn has_token(value: Option<str>, want: str) -> bool {
@@ -141,7 +139,7 @@ priv fn refusal(
     if !within_rate(limiter, m) {
         return .Some(http.Response.error_json(429u16, "rate_limited", "too many requests"))
     }
-    if access_key.is_empty() || std.bytes.eq(req.path(), "/api/v1/health") || token_is_valid(request_token(req), access_key, jwt_secret) {
+    if access_key.is_empty() || std.bytes.eq(req.path(), "/api/v1/health") || is_webhook_delivery(req) || token_authorizes(request_token(req), access_key, jwt_secret, std.sys.Clock.wall().ns / 1000000000i64) {
         return .None
     }
     m.auth_rejected.inc()
@@ -218,8 +216,8 @@ pub layer FalqExchange(
             ROUTE_THREAD_STREAM => live_stream(hub, meta.conn_id, req, agent.thread_topic(req.param(0u64) ?? ""), true)
             ROUTE_APP_STREAM => live_stream(hub, meta.conn_id, req, agent.APP_EVENTS_TOPIC, false)
             ROUTE_METRICS => .Reply(http.Response.json(200u16, m.snapshot()))
-            ROUTE_WS => if access_key.is_empty() && is_cross_origin(req) {
-                .Reply(http.Response.error_json(403u16, "forbidden", "cross-origin websocket"))
+            ROUTE_WS => if is_cross_origin(req) {
+                .Reply(cross_origin_refusal())
             } else {
                 let outcome = ws_upgrade(req)
                 if outcome is .Upgrade { .. } {

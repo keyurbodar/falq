@@ -493,3 +493,385 @@ test "DBOS-grade SqliteStepStore replays memoized steps on crash recovery with z
         assert total_calls == 1u64
     }
 }
+
+priv const EDGE_KEY: str = "edge-access-key"
+priv const EDGE_JWT: str = "edge-test-hs256-secret-32-bytes!"
+
+priv struct EdgeFixture {
+    pub db: std.sync.Shared<std.sync.Mutex<store.Store>>
+    pub hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>
+    pub terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>
+    pub subagents: std.sync.Shared<std.sync.Mutex<agent.SubagentHubState>>
+    pub limiter: std.sync.Shared<std.sync.Mutex<ratelimit.Limiter>>
+    pub cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>
+    pub m: FalqMetrics
+}
+
+priv fn EdgeFixture.open() -> EdgeFixture needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let hub_raw = agent.EventHubState.new("epoch-edge")?
+    let terms_raw = agent.TerminalHubState.new()?
+    let subagents_raw = agent.SubagentHubState.new(2u64)?
+    let db_raw = try { store.Store.open_memory()? } catch { _ => fail std.sys.IoError { kind: .Invalid, path: "store" } }
+    let db = std.sync.Shared.new_mutex<store.Store>(move db_raw)
+    errdefer { std.sync.Shared.release_mutex_with<store.Store>(move db, |move s: store.Store| { s.close() }) }
+    let hub = std.sync.Shared.new_mutex<agent.EventHubState>(move hub_raw)
+    errdefer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
+    let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(move terms_raw)
+    errdefer { std.sync.Shared.release_mutex<agent.TerminalHubState>(move terms) }
+    let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(move subagents_raw)
+    errdefer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
+    let fx = FalqRuntime.open(db, hub, subagents, EDGE_JWT, 2u64)?
+    let cell = fx.to_cell()
+    FalqRuntime.close(move fx)
+    EdgeFixture {
+        db: move db,
+        hub: move hub,
+        terms: move terms,
+        subagents: move subagents,
+        limiter: std.sync.Shared.new_mutex<ratelimit.Limiter>(store.new_api_limiter(1000u64, 1000u64)),
+        cell: move cell,
+        m: FalqMetrics.new(),
+    }
+}
+
+priv fn EdgeFixture.close(move f: EdgeFixture) needs { std.sys.Fs, std.sys.Process, pty.PtySys, std.os.Libc } {
+    let EdgeFixture { db, hub, terms, subagents, limiter, cell, m } = move f
+    FalqRuntime.close_cell(move cell)
+    std.sync.Shared.release_mutex_with<store.Store>(move db, |move s: store.Store| { s.close() })
+    std.sync.Shared.release_mutex<agent.EventHubState>(move hub)
+    std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, |move t: agent.TerminalHubState| { t.close_all() })
+    std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents)
+    std.sync.Shared.release_mutex<ratelimit.Limiter>(move limiter)
+    FalqMetrics.close(move m)
+}
+
+test "every route that touches SQLite, disk or git runs on the worker pool, and the calls that unblock a turn do not" {
+    let inline_ops = [
+        "health", "stats", "commands", "steer_turn", "abort_turn", "confirm_turn", "answer_question", "answer_secret",
+        "mint_machine_token", "list_subagents", "cancel_subagent",
+    ]
+    let on_reactor: Vec<str> = []
+    for ep in FalqApi.contract().endpoints {
+        if !(ep.body_plan is .Worker { .. }) { on_reactor.push(ep.operation.clone()) }
+    }
+    assert std.text.join(on_reactor, " ") == std.text.join(inline_ops.to_vec(), " ")
+}
+
+/// A signed delivery of `body` to webhook `id`, the way GitHub sends it.
+priv fn github_delivery(id: str, body: str, secret: str) -> http.TestReq {
+    let bytes = std.bytes.of_str(body)
+    http.TestReq.post("/api/v1/webhooks/${id}")
+        .body_text(body)
+        .header("X-Hub-Signature-256", "sha256=${store.hmac_sha256_hex(secret, bytes.view_of())}")
+}
+
+priv fn stripe_delivery(id: str, body: str, secret: str, stamp: i64) -> http.TestReq {
+    let signed = std.bytes.of_str("${stamp}.${body}")
+    http.TestReq.post("/api/v1/webhooks/${id}")
+        .body_text(body)
+        .header("Stripe-Signature", "t=${stamp},v1=00ff,v1=${store.hmac_sha256_hex(secret, signed.view_of())}")
+}
+
+test "mint_machine_token needs the access key, and mints only node tokens for a remote machine that live at most a day" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
+            FalqApi.App, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+        } {
+            let srv = http.TestServer.new()?
+            let path = "/api/v1/machines/token"
+            assert srv.call(http.TestReq.post(path).json(MintTokenRequest { subject: "vps-1" })).status == 401u16
+            let refused = [
+                MintTokenRequest { subject: "vps-1", ttl_sec: 86_401i64 },
+                MintTokenRequest { subject: "vps-1", ttl_sec: std.i64.MAX },
+                MintTokenRequest { subject: "vps-1", ttl_sec: 0i64 },
+                MintTokenRequest { subject: "vps-1", ttl_sec: -5i64 },
+                MintTokenRequest { subject: "vps-1", scope: "admin" },
+                MintTokenRequest { subject: "vps-1", scope: "" },
+                MintTokenRequest { subject: " " },
+                MintTokenRequest { subject: "local" },
+            ]
+            for body in refused {
+                let r = srv.call(http.TestReq.post(path).json(body).bearer(EDGE_KEY)).json<MintTokenReply>()?
+                assert !r.ok && r.token.is_empty() && !r.error.is_empty()
+            }
+            for (ttl, want) in [(3600i64, 3600i64), (1i64, 1i64), (86_400i64, 86_400i64)] {
+                let r = srv.call(http.TestReq.post(path).json(MintTokenRequest { subject: "vps-1", ttl_sec: ttl }).bearer(EDGE_KEY)).json<MintTokenReply>()?
+                assert r.ok
+                let claims = store.verify_falq_jwt(r.token, EDGE_JWT, std.sys.Clock.wall().ns / 1000000000i64)?
+                assert claims.scope == "node" && claims.sub == "vps-1" && claims.exp - claims.iat == want
+                // A machine's token does not open the API, so it cannot mint others.
+                assert srv.call(http.TestReq.post(path).json(MintTokenRequest { subject: "vps-2" }).bearer(r.token)).status == 401u16
+            }
+        }
+    }
+}
+
+test "webhooks accept signed deliveries without a bearer token, refuse everything else, and never show their secret" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        let fx = FalqRuntime.from_cell(f.cell)
+        defer { FalqRuntime.close(move fx) }
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
+            FalqApi.App, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+        } {
+            let srv = http.TestServer.new()?
+            let secret = "whsec-top-secret"
+            let hook = store.WebhookRow { id: "wh1", name: "CI", thread_id: "t-ci", secret: secret.clone(), prompt_template: "Handle: {{payload}}" }
+            let hooks = "/api/v1/webhooks"
+            assert srv.call(http.TestReq.post(hooks).json(hook)).status == 401u16
+            assert srv.call(http.TestReq.post(hooks).json(hook).bearer(EDGE_KEY)).json<OkReply>()?.ok
+            let bare = hook.clone()
+            bare.id = "wh-bare"
+            for blank in ["", "***"] {
+                bare.secret = blank.clone()
+                assert !srv.call(http.TestReq.post(hooks).json(bare).bearer(EDGE_KEY)).json<OkReply>()?.ok
+            }
+
+            assert srv.get(hooks).status == 401u16
+            let listed = srv.call(http.TestReq.get(hooks).bearer(EDGE_KEY))
+            assert !listed.body_text()?.contains(secret)
+            let shown = listed.json<WebhooksReply>()?.webhooks
+            assert shown.len() == 1u64 && shown[0].secret == "***"
+            // Saving a listed webhook back must not replace its secret with the redaction.
+            let edited = shown[0].clone()
+            edited.name = "CI renamed"
+            assert srv.call(http.TestReq.post(hooks).json(edited).bearer(EDGE_KEY)).json<OkReply>()?.ok
+
+            let body = "{\"event\":\"push\"}"
+            let first = srv.call(github_delivery("wh1", body, secret).header("X-GitHub-Delivery", "d-1"))
+            assert first.status == 200u16
+            let queued = first.json<WebhookTriggerReply>()?
+            assert queued.ok && queued.turn_id == "turn:t-ci:wh:wh1:d-1"
+            assert turn_by_op(fx, "wh:wh1:d-1") is .Some(row) && row.prompt == "Handle: ${body}"
+            // The provider retries the delivery: same turn, not a second one.
+            assert srv.call(github_delivery("wh1", body, secret).header("X-GitHub-Delivery", "d-1")).json<WebhookTriggerReply>()?.turn_id == queued.turn_id
+
+            assert srv.call(github_delivery("wh1", body, "wrong")).status == 401u16
+            assert srv.call(github_delivery("nope", body, secret)).status == 401u16
+            assert srv.call(github_delivery("nope", body, "")).status == 401u16
+            assert srv.call(http.TestReq.post("${hooks}/wh1").body_text(body)).status == 401u16
+            // Only deliveries skip the bearer token.
+            assert srv.call(http.TestReq.post("${hooks}/wh1/trigger").json(WebhookTriggerRequest { payload: body.clone() })).status == 401u16
+            assert srv.call(http.TestReq.delete("${hooks}/wh1")).status == 401u16
+
+            let now_sec = std.sys.Clock.wall().ns / 1000000000i64
+            for (stamp, want) in [
+                ("${now_sec}", 200u16), ("${now_sec - 200i64}", 200u16), ("${now_sec - 400i64}", 401u16), ("${now_sec + 400i64}", 401u16),
+                ("${std.i64.MIN}", 401u16), ("soon", 401u16),
+            ] {
+                assert srv.call(github_delivery("wh1", body, secret).header("X-Falq-Timestamp", stamp)).status == want
+            }
+            assert srv.call(stripe_delivery("wh1", body, secret, now_sec)).status == 200u16
+            assert srv.call(stripe_delivery("wh1", body, secret, now_sec - 400i64)).status == 401u16
+            assert srv.call(stripe_delivery("wh1", body, "wrong", now_sec)).status == 401u16
+
+            edited.enabled = false
+            assert srv.call(http.TestReq.post(hooks).json(edited).bearer(EDGE_KEY)).json<OkReply>()?.ok
+            assert srv.call(github_delivery("wh1", body, secret)).status == 403u16
+        }
+    }
+}
+
+test "GET /threads/{id}/session reports the thread's settings, turn and plan, and /send names the harness it resolved" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
+            FalqApi.App, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+        } {
+            let srv = http.TestServer.new()?
+            let row = store.ThreadRow {
+                id: "t1", title: "T", cwd: "/repo", model: "m1", harness: "claude", machine_id: "local", interaction_mode: "plan",
+                runtime_mode: "full-access", status: "idle", brief: "", provider_session_ids_json: "{}", created_at: 1i64, updated_at: 1i64,
+            }
+            assert FalqApi.upsert_thread(row).ok
+            let path = "/api/v1/threads/t1/session"
+            assert srv.get(path).status == 401u16
+            assert !srv.call(http.TestReq.get("/api/v1/threads/none/session").bearer(EDGE_KEY)).json<ThreadSessionReply>()?.found
+            assert FalqApi.replace_todos("t1", TodoReplaceRequest { todos: [
+                store.TodoRow { thread_id: "t1", id: "a", content: "read", status: "completed" },
+                store.TodoRow { thread_id: "t1", id: "b", content: "write", status: "in_progress" },
+                store.TodoRow { thread_id: "t1", id: "c", content: "ship" },
+            ] }).ok
+            let idle = srv.call(http.TestReq.get(path).bearer(EDGE_KEY)).json<ThreadSessionReply>()?
+            assert idle.found && idle.thread_id == "t1" && idle.cwd == "/repo" && idle.runtime_mode == "full-access"
+            assert idle.harness == "claude" && idle.model == "m1" && idle.interaction_mode == "plan"
+            assert idle.turn_phase == "idle" && idle.active_turn_id.is_empty() && idle.queued_turns == 0u64
+            assert idle.todos.len() == 3u64 && idle.todos_completed == 1u64 && idle.current_todo == "write"
+
+            assert FalqApi.send_turn("t1", SendRequest { prompt: "a", op_id: "h1" }).harness == "claude"
+            assert FalqApi.send_turn("t1", SendRequest { prompt: "b", op_id: "h2", harness: "adk", model: "m2" }).harness == "adk"
+            assert FalqApi.send_turn("t1", SendRequest { prompt: "b", op_id: "h2", harness: "claude" }).harness == "adk"
+            assert FalqApi.send_turn("t1", SendRequest { prompt: "c", op_id: "h3", harness: "no-such-harness" }).harness == "adk"
+            assert FalqApi.send_turn("t9", SendRequest { prompt: "d", op_id: "h4", sync: true }).harness == "adk"
+            let waiting = FalqApi.get_thread_session("t1")
+            assert waiting.turn_phase == "queued" && waiting.queued_turns == 3u64 && waiting.active_turn_id.is_empty()
+
+            std.sync.Shared.with_mutex<store.Store, ()>(f.db, { mut s => assert s.start_durable_turn("turn:t1:h2", 1i64, 5i64) ?? false })
+            let busy = FalqApi.get_thread_session("t1")
+            assert busy.turn_phase == "running" && busy.active_turn_id == "turn:t1:h2" && busy.queued_turns == 2u64
+            assert busy.harness == "adk" && busy.model == "m2"
+        }
+    }
+}
+
+test "DELETE /threads/{id} cancels the running turn and drops the queued ones first" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        let fx = FalqRuntime.from_cell(f.cell)
+        defer { FalqRuntime.close(move fx) }
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
+            FalqApi.App, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+        } {
+            let srv = http.TestServer.new()?
+            let row = store.ThreadRow {
+                id: "t1", title: "T", cwd: "/repo", model: "m1", harness: "claude", machine_id: "local", interaction_mode: "plan",
+                runtime_mode: "full-access", status: "idle", brief: "", provider_session_ids_json: "{}", created_at: 1i64, updated_at: 1i64,
+            }
+            assert FalqApi.upsert_thread(row).ok
+            let other = FalqApi.send_turn("t2", SendRequest { prompt: "x", op_id: "o" })
+            let running = FalqApi.send_turn("t1", SendRequest { prompt: "a", op_id: "r" })
+            let queued = FalqApi.send_turn("t1", SendRequest { prompt: "b", op_id: "q" })
+            assert other.ok && running.ok && queued.ok
+            assert fx.turns.claim_turn(running.turn_id) is .Some(_)
+            assert srv.call(http.TestReq.delete("/api/v1/threads/t1").bearer(EDGE_KEY)).json<OkReply>()?.ok
+            assert fx.turns.is_cancelled("t1") && !FalqApi.get_thread("t1").found
+            for op in ["r", "q"] {
+                assert turn_by_op(fx, op) is .Some(row) && row.phase == "cancelled"
+            }
+            assert turn_by_op(fx, "o") is .Some(row) && row.phase == "queued"
+            let _ = fx.turns.finish("t1")
+            assert fx.turns.claim_turn(queued.turn_id) is .None
+        }
+    }
+}
+
+priv fn upgrade_to(path: str, origin: str) -> http.TestReq {
+    http.TestReq.get(path)
+        .host("127.0.0.1:4243")
+        .header("Origin", origin)
+        .header("Upgrade", "websocket")
+        .header("Connection", "Upgrade")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+}
+
+priv layer EdgeNoApp: http.App {
+    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {}
+    fn handle(mut _req: http.Request) -> http.Response { http.Response.text(404u16, "") }
+}
+
+test "every WebSocket route refuses other origins, whatever credentials they carry" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        let ledger = std.sync.Shared.new_mutex<UpgradeLedger>(UpgradeLedger.new()?)
+        defer { std.sync.Shared.release_mutex<UpgradeLedger>(move ledger) }
+        let lane = std.sync.Channel.new<UpgradedConn>(4u64)
+        defer { close_lane(move lane) }
+        let node = store.mint_falq_jwt(EDGE_JWT, "vps-1", "node", std.sys.Clock.wall().ns / 1000000000i64, 60i64)?
+        for access_key in [EDGE_KEY, ""] {
+            provide {
+                http.SseHub.None, WsAcceptor.None, EdgeNoApp, http.Exchange.FromApp,
+                FalqExchange(access_key, EDGE_JWT, f.limiter, f.hub, f.m),
+                FalqGateway(access_key, EDGE_JWT, f.limiter, f.m, f.db, ledger, lane),
+            } {
+                let srv = http.TestServer.new()?
+                for (path, token) in [("/ws", EDGE_KEY), ("/ws/terminals/t1", EDGE_KEY), ("/api/v1/tunnel/ws", node.clone())] {
+                    for origin in ["https://evil.example", "http://127.0.0.1:9999", "null"] {
+                        assert srv.call(upgrade_to(path, origin).bearer(token)).status == 403u16
+                    }
+                    assert srv.call(upgrade_to(path, "http://127.0.0.1:4243").bearer(token)).status == 101u16
+                }
+            }
+        }
+    }
+}
+
+priv fn numbered_span(n: u64) -> TraceSpan {
+    TraceSpan { trace_id: "t${n}", span_id: "s${n}", name: "falq.turn", thread_id: "thr", status: "done", start_ns: n.to_i64(), duration_ns: n }
+}
+
+/// Whether `spans` are exactly the spans numbered `first..end`, in order.
+priv fn are_spans(spans: [TraceSpan], first: u64, end: u64) -> bool {
+    if spans.len() != end - first {
+        return false
+    }
+    for i in 0u64..spans.len() {
+        if spans[i] != numbered_span(first + i) {
+            return false
+        }
+    }
+    true
+}
+
+test "TraceStore keeps the latest spans in order as its ring fills, wraps and wraps again" {
+    let ts = TraceStore.new()
+    assert ts.recent().is_empty()
+    for n in 0u64..1100u64 {
+        ts.record(numbered_span(n))
+        let count = n + 1u64
+        if count == 3u64 || count == 511u64 || count == 512u64 || count == 513u64 || count == 600u64 || count == 1024u64 || count == 1100u64 {
+            let held = std.num.min(count, 512u64)
+            assert are_spans(ts.recent(512u64).view_of(), count - held, count)
+            assert are_spans(ts.recent(2u64).view_of(), count - 2u64, count)
+            assert are_spans(ts.recent().view_of(), count - std.num.min(count, 100u64), count)
+        }
+    }
+}
+
+test "TraceStore.record moves 10k spans into a full ring without allocating" {
+    let ts = TraceStore.new()
+    let spans: Vec<TraceSpan> = Vec.with_capacity(10_000u64)
+    for n in 0u64..10_000u64 {
+        spans.push(numbered_span(n))
+    }
+    for n in 0u64..512u64 {
+        ts.record(numbered_span(n))
+    }
+    let allocs = std.perf.heap_allocs()
+    let started = std.perf.now_ns()
+    for span in move spans {
+        ts.record(move span)
+    }
+    let spent = std.perf.now_ns() - started
+    assert std.perf.heap_allocs() == allocs
+    assert are_spans(ts.recent(512u64).view_of(), 9_488u64, 10_000u64)
+    // Reported, not asserted: wall time depends on the machine.
+    let _ = dbg("TraceStore.record: ${spent / 10_000u64} ns/span over 10k spans")
+}
+
+/// `blood bench apps/falq/api_tests.blood`: one record into a full ring.
+pub fn bench_trace_store_record(mut b: std.perf.Bencher) -> u64 {
+    let ts = TraceStore.new()
+    let n: u64 = 0u64
+    while b.step() {
+        ts.record(numbered_span(n))
+        n += 1u64
+    }
+    ts.recent(1u64).len()
+}

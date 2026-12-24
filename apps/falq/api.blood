@@ -1,8 +1,10 @@
 /// `@derive(http.Api)` persistent service backed by `pkg/store` (`bsqlite`, W-TinyLFU, AES-256-GCM Vault, JWT, `pkg/decimal`) and `pkg/agent`.
 namespace falq
 
-/// Operations that call models, spawn processes or wait on terminals run on the worker pool; the rest
-/// answer inline on the reactor.
+/// Anything that scans or writes SQLite, touches the disk, spawns a process or calls a model runs on the
+/// worker pool. Health and in-memory reads answer inline on the reactor, and so do the calls that unblock a
+/// running turn (steer, abort, confirm, answer, secret, cancel): sent to the pool, they could queue behind the
+/// very turns that wait for them.
 @derive(http.Api)
 pub shareable service FalqApi {
     @http.get(path: "/api/v1/health")
@@ -23,22 +25,25 @@ pub shareable service FalqApi {
     @http.get(path: "/api/v1/commands")
     fn commands() -> CommandsReply
 
-    @http.post(path: "/api/v1/diff")
+    @http.post(path: "/api/v1/diff", body_plan: .Worker)
     fn diff(body: DiffRequest) -> DiffReply
 
-    @http.get(path: "/api/v1/threads")
+    @http.get(path: "/api/v1/threads", body_plan: .Worker)
     fn list_threads() -> ThreadsReply
 
-    @http.post(path: "/api/v1/threads")
+    @http.post(path: "/api/v1/threads", body_plan: .Worker)
     fn upsert_thread(body: store.ThreadRow) -> OkReply
 
-    @http.get(path: "/api/v1/threads/{id}")
+    @http.get(path: "/api/v1/threads/{id}", body_plan: .Worker)
     fn get_thread(id: str) -> ThreadDetailReply
 
-    @http.delete(path: "/api/v1/threads/{id}")
+    @http.get(path: "/api/v1/threads/{id}/session", body_plan: .Worker)
+    fn get_thread_session(id: str) -> ThreadSessionReply
+
+    @http.delete(path: "/api/v1/threads/{id}", body_plan: .Worker)
     fn delete_thread(id: str) -> OkReply
 
-    @http.post(path: "/api/v1/threads/{id}/fork")
+    @http.post(path: "/api/v1/threads/{id}/fork", body_plan: .Worker)
     fn fork_thread(id: str, body: ForkRequest) -> ForkReply
 
     @http.post(path: "/api/v1/threads/{id}/send", body_plan: .Worker)
@@ -59,73 +64,73 @@ pub shareable service FalqApi {
     @http.post(path: "/api/v1/threads/{id}/secret")
     fn answer_secret(id: str, body: SecretAnswerRequest) -> OkReply
 
-    @http.get(path: "/api/v1/turns/pending")
+    @http.get(path: "/api/v1/turns/pending", body_plan: .Worker)
     fn pending_turns() -> PendingTurnsReply
 
-    @http.get(path: "/api/v1/projects")
+    @http.get(path: "/api/v1/projects", body_plan: .Worker)
     fn list_projects() -> ProjectsReply
 
-    @http.post(path: "/api/v1/projects")
+    @http.post(path: "/api/v1/projects", body_plan: .Worker)
     fn upsert_project(body: store.ProjectRow) -> OkReply
 
-    @http.get(path: "/api/v1/machines")
+    @http.get(path: "/api/v1/machines", body_plan: .Worker)
     fn list_machines() -> MachinesReply
 
-    @http.post(path: "/api/v1/machines")
+    @http.post(path: "/api/v1/machines", body_plan: .Worker)
     fn upsert_machine(body: store.MachineRow) -> OkReply
 
     @http.post(path: "/api/v1/machines/token")
     fn mint_machine_token(body: MintTokenRequest) -> MintTokenReply
 
-    @http.get(path: "/api/v1/routines")
+    @http.get(path: "/api/v1/routines", body_plan: .Worker)
     fn list_routines() -> RoutinesReply
 
-    @http.post(path: "/api/v1/routines")
+    @http.post(path: "/api/v1/routines", body_plan: .Worker)
     fn upsert_routine(body: store.RoutineRow) -> OkReply
 
-    @http.post(path: "/api/v1/checkpoints")
+    @http.post(path: "/api/v1/checkpoints", body_plan: .Worker)
     fn save_checkpoint(body: store.CheckpointRow) -> OkReply
 
-    @http.post(path: "/api/v1/checkpoints/{turn_id}/undo")
+    @http.post(path: "/api/v1/checkpoints/{turn_id}/undo", body_plan: .Worker)
     fn undo_turn(turn_id: str) -> UndoReply
 
-    @http.post(path: "/api/v1/vault/set")
+    @http.post(path: "/api/v1/vault/set", body_plan: .Worker)
     fn vault_set(body: VaultSetRequest) -> OkReply
 
-    @http.post(path: "/api/v1/vault/get")
+    @http.post(path: "/api/v1/vault/get", body_plan: .Worker)
     fn vault_get(body: VaultGetRequest) -> VaultGetReply
 
-    @http.delete(path: "/api/v1/vault/{key}")
+    @http.delete(path: "/api/v1/vault/{key}", body_plan: .Worker)
     fn vault_del(key: str) -> OkReply
 
-    @http.get(path: "/api/v1/usage")
+    @http.get(path: "/api/v1/usage", body_plan: .Worker)
     fn usage() -> store.UsageSummary
 
-    @http.get(path: "/api/v1/memory/core")
+    @http.get(path: "/api/v1/memory/core", body_plan: .Worker)
     fn list_core_memory() -> CoreMemoryReply
 
-    @http.post(path: "/api/v1/memory/core")
+    @http.post(path: "/api/v1/memory/core", body_plan: .Worker)
     fn set_core_memory(body: store.CoreMemoryBlock) -> OkReply
 
-    @http.post(path: "/api/v1/memory/archive")
+    @http.post(path: "/api/v1/memory/archive", body_plan: .Worker)
     fn archive_memory(body: store.ArchivalMemoryRow) -> OkReply
 
-    @http.post(path: "/api/v1/memory/search")
+    @http.post(path: "/api/v1/memory/search", body_plan: .Worker)
     fn search_memory(body: MemorySearchRequest) -> ArchivalMemoryReply
 
-    @http.post(path: "/api/v1/memory/daily")
+    @http.post(path: "/api/v1/memory/daily", body_plan: .Worker)
     fn append_daily_log(body: store.DailyLogRow) -> OkReply
 
-    @http.get(path: "/api/v1/memory/daily/{day}")
+    @http.get(path: "/api/v1/memory/daily/{day}", body_plan: .Worker)
     fn list_daily_logs(day: str) -> DailyLogsReply
 
-    @http.get(path: "/api/v1/mcp/tools")
+    @http.get(path: "/api/v1/mcp/tools", body_plan: .Worker)
     fn mcp_gateway_view() -> agent.McpGatewayView
 
-    @http.post(path: "/api/v1/mcp/tools")
+    @http.post(path: "/api/v1/mcp/tools", body_plan: .Worker)
     fn register_mcp_tool(body: store.McpToolRow) -> OkReply
 
-    @http.post(path: "/api/v1/mcp/search")
+    @http.post(path: "/api/v1/mcp/search", body_plan: .Worker)
     fn search_mcp_tools(body: McpSearchRequest) -> McpSearchReply
 
     @http.get(path: "/api/v1/mcp/resources", body_plan: .Worker)
@@ -140,19 +145,19 @@ pub shareable service FalqApi {
     @http.post(path: "/api/v1/mcp/prompts/get", body_plan: .Worker)
     fn get_mcp_prompt(body: McpGetPromptRequest) -> McpTextReply
 
-    @http.get(path: "/api/v1/plugins")
+    @http.get(path: "/api/v1/plugins", body_plan: .Worker)
     fn list_plugins() -> PluginsReply
 
-    @http.post(path: "/api/v1/plugins")
+    @http.post(path: "/api/v1/plugins", body_plan: .Worker)
     fn register_plugin(body: agent.PluginManifest) -> OkReply
 
-    @http.delete(path: "/api/v1/plugins/{id}")
+    @http.delete(path: "/api/v1/plugins/{id}", body_plan: .Worker)
     fn delete_plugin(id: str) -> OkReply
 
-    @http.post(path: "/api/v1/plugins/{id}/vault/set")
+    @http.post(path: "/api/v1/plugins/{id}/vault/set", body_plan: .Worker)
     fn plugin_vault_set(id: str, body: VaultSetRequest) -> OkReply
 
-    @http.post(path: "/api/v1/plugins/{id}/vault/get")
+    @http.post(path: "/api/v1/plugins/{id}/vault/get", body_plan: .Worker)
     fn plugin_vault_get(id: str, body: VaultGetRequest) -> VaultGetReply
 
     @http.post(path: "/api/v1/hooks/dispatch", body_plan: .Worker)
@@ -194,52 +199,58 @@ pub shareable service FalqApi {
     @http.post(path: "/api/v1/subagents/{id}/cancel")
     fn cancel_subagent(id: str) -> OkReply
 
-    @http.post(path: "/api/v1/blobs")
+    @http.post(path: "/api/v1/blobs", body_plan: .Worker)
     fn upload_blob(body: BlobUploadRequest) -> BlobUploadReply
 
-    @http.get(path: "/api/v1/blobs/{id}")
+    @http.get(path: "/api/v1/blobs/{id}", body_plan: .Worker)
     fn get_blob(id: str) -> BlobGetReply
 
-    @http.delete(path: "/api/v1/blobs/{id}")
+    @http.delete(path: "/api/v1/blobs/{id}", body_plan: .Worker)
     fn delete_blob(id: str) -> OkReply
 
-    @http.get(path: "/api/v1/webhooks")
+    @http.get(path: "/api/v1/webhooks", body_plan: .Worker)
     fn list_webhooks() -> WebhooksReply
 
-    @http.post(path: "/api/v1/webhooks")
+    @http.post(path: "/api/v1/webhooks", body_plan: .Worker)
     fn upsert_webhook(body: store.WebhookRow) -> OkReply
 
-    @http.delete(path: "/api/v1/webhooks/{id}")
+    @http.delete(path: "/api/v1/webhooks/{id}", body_plan: .Worker)
     fn delete_webhook(id: str) -> OkReply
 
-    @http.post(path: "/api/v1/webhooks/{id}/trigger")
+    /// Delivery from an outside provider. The signature is its only credential, so the edge lets it through
+    /// without a bearer token.
+    @http.post(path: "/api/v1/webhooks/{id}", public: true, body_plan: .Worker)
+    @http.request(req)
+    fn receive_webhook(id: str, req: http.Request) -> WebhookTriggerReply fails { http.Answered }
+
+    @http.post(path: "/api/v1/webhooks/{id}/trigger", body_plan: .Worker)
     fn trigger_webhook(id: str, body: WebhookTriggerRequest) -> WebhookTriggerReply
 
-    @http.get(path: "/api/v1/traces")
+    @http.get(path: "/api/v1/traces", body_plan: .Worker)
     fn list_traces() -> TracesReply
 
-    @http.get(path: "/api/v1/threads/{id}/todos")
+    @http.get(path: "/api/v1/threads/{id}/todos", body_plan: .Worker)
     fn list_todos(id: str) -> TodosReply
 
-    @http.post(path: "/api/v1/threads/{id}/todos")
+    @http.post(path: "/api/v1/threads/{id}/todos", body_plan: .Worker)
     fn replace_todos(id: str, body: TodoReplaceRequest) -> OkReply
 
-    @http.post(path: "/api/v1/threads/search")
+    @http.post(path: "/api/v1/threads/search", body_plan: .Worker)
     fn search_threads(body: ThreadSearchRequest) -> ThreadsReply
 
-    @http.get(path: "/api/v1/docs")
+    @http.get(path: "/api/v1/docs", body_plan: .Worker)
     fn list_documents() -> DocumentsReply
 
-    @http.post(path: "/api/v1/docs")
+    @http.post(path: "/api/v1/docs", body_plan: .Worker)
     fn upsert_document(body: store.DocumentRow) -> DocumentReply
 
-    @http.get(path: "/api/v1/docs/{id}")
+    @http.get(path: "/api/v1/docs/{id}", body_plan: .Worker)
     fn get_document(id: str) -> DocumentReply
 
-    @http.get(path: "/api/v1/docs/{id}/revisions")
+    @http.get(path: "/api/v1/docs/{id}/revisions", body_plan: .Worker)
     fn list_document_revisions(id: str) -> DocumentRevisionsReply
 
-    @http.delete(path: "/api/v1/docs/{id}")
+    @http.delete(path: "/api/v1/docs/{id}", body_plan: .Worker)
     fn delete_document(id: str) -> OkReply
 
     @http.post(path: "/api/v1/config/reload", body_plan: .Worker)
@@ -316,87 +327,145 @@ pub fn resolve_jwt_secret() -> str needs { std.sys.Env, std.sys.Random } {
     random_secret_b64_32()
 }
 
-priv fn find_turn(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>, op_id: str) -> Option<store.DurableTurnRow> needs { std.sys.Fs } {
-    std.sync.Shared.with_mutex<store.Store, Option<store.DurableTurnRow>>(db_ref, |mut s: store.Store| -> Option<store.DurableTurnRow> {
-        try {
-            s.get_turn_by_op_id(op_id.clone())?
-        } catch {
-            err => {
-                let _ = err
-                .None
-            }
+/// Longest life of a token minted for a machine.
+priv const MAX_NODE_TOKEN_TTL_SEC: i64 = 86_400i64
+/// Oldest (or furthest ahead) a delivery's timestamp may be.
+priv const WEBHOOK_MAX_SKEW_SEC: i64 = 300i64
+/// Stands in for a stored webhook secret in every reply.
+priv const REDACTED_SECRET: str = "***"
+
+/// What a thread is configured to run and what it is doing now.
+@derive(std.Json, Eq, Show)
+pub struct ThreadSessionReply {
+    /// False when the thread has neither a row nor an unfinished turn.
+    pub found: bool
+    pub thread_id: str = ""
+    pub harness: str = "adk"
+    pub model: str = ""
+    pub interaction_mode: str = "default"
+    pub runtime_mode: str = ""
+    pub machine_id: str = "local"
+    pub cwd: str = ""
+    /// The turn that is running or waiting for a person; empty when the thread is idle.
+    pub active_turn_id: str = ""
+    /// `idle`, `queued`, `running` or `waiting_confirm`.
+    pub turn_phase: str = "idle"
+    /// The tool call an approval is wanted for.
+    pub pending_call_id: str = ""
+    pub queued_turns: u64 = 0u64
+    pub todos: Vec<store.TodoRow> = []
+    pub todos_completed: u64 = 0u64
+    /// The plan item being worked on.
+    pub current_todo: str = ""
+}
+
+/// The harness a turn on thread `id` runs in, given the one its request asked for. A harness that is not
+/// configured runs as the built-in agent.
+priv fn resolved_harness(fx: FalqRuntime, id: str, requested: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let wanted = if !requested.is_empty() {
+        requested.clone()
+    } else if load_thread(fx, id) is .Some(t) {
+        t.harness.clone()
+    } else {
+        ""
+    }
+    if is_external_harness(wanted, fx.current_config()) { wanted } else { "adk" }
+}
+
+/// Whether `stamp`, in Unix seconds, is close enough to `now_sec` for a delivery not to be a replay.
+priv fn is_fresh_timestamp(stamp: str, now_sec: i64) -> bool {
+    let sent = std.num.parse_i64(stamp.trim()) ?? return false
+    // Bounds rather than a difference, which a hostile timestamp could overflow.
+    sent >= now_sec - WEBHOOK_MAX_SKEW_SEC && sent <= now_sec + WEBHOOK_MAX_SKEW_SEC
+}
+
+/// Stripe signs `<t>.<body>` and sends `t=<unix seconds>,v1=<hex>`, with one `v1` for each live secret.
+priv fn stripe_signature_ok(secret: str, payload: [u8], header: str, now_sec: i64) -> bool {
+    let stamp = ""
+    let signatures: Vec<str> = []
+    for part in header.split(",") {
+        let item = part.trim().clone()
+        if item.starts_with("t=") {
+            stamp = item[2..item.len()].clone()
+        } else if item.starts_with("v1=") {
+            signatures.push(item[3..item.len()].clone())
         }
+    }
+    if !is_fresh_timestamp(stamp, now_sec) {
+        return false
+    }
+    let signed = std.bytes.Bytes.with_capacity(stamp.len() + 1u64 + payload.len())
+    signed.push_str(stamp)
+    signed.push_byte('.')
+    signed.push_bytes(payload)
+    for sig in signatures {
+        if store.verify_webhook_hmac_sha256(secret, signed.view_of(), sig) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether a delivery carries a valid HMAC-SHA256 of its body under `secret`, in the header its provider uses.
+///
+/// `X-Falq-Timestamp` is checked when present. The body signature does not cover it, so it stops stale
+/// retries and plain replays, not an attacker who rewrites headers.
+priv fn delivery_is_authentic(secret: str, req: http.Request, now_sec: i64) -> bool {
+    if req.header("X-Falq-Timestamp") is .Some(stamp) && !is_fresh_timestamp(stamp, now_sec) {
+        return false
+    }
+    if req.header("Stripe-Signature") is .Some(sig) {
+        return stripe_signature_ok(secret, req.body_bytes(), sig, now_sec)
+    }
+    for name in ["X-Falq-Signature", "X-Hub-Signature-256", "Linear-Signature"] {
+        if req.header(name) is .Some(sig) {
+            return store.verify_webhook_hmac_sha256(secret, req.body_bytes(), sig)
+        }
+    }
+    false
+}
+
+/// The provider's id for a delivery, which its retries repeat; empty when it sends none.
+priv fn delivery_event_id(req: http.Request) -> str {
+    for name in ["X-Falq-Event-Id", "X-GitHub-Delivery", "Linear-Delivery"] {
+        if req.header(name) is .Some(id) && !id.is_empty() {
+            return id
+        }
+    }
+    ""
+}
+
+/// Queues the turn a verified delivery asks for.
+priv fn submit_webhook_turn(fx: FalqRuntime, wh: store.WebhookRow, payload: str, event_id: str) -> WebhookTriggerReply needs { std.sys.Fs, std.sys.Clock } {
+    let prompt = if wh.prompt_template.contains("{{payload}}") {
+        wh.prompt_template.replace("{{payload}}", payload)
+    } else if wh.prompt_template.is_empty() {
+        payload.clone()
+    } else {
+        "${wh.prompt_template}\n\n[Webhook Payload]\n${payload}"
+    }
+    let op_id = if !event_id.is_empty() {
+        "wh:${wh.id}:${event_id}"
+    } else {
+        "wh:${wh.id}:${wall_ms()}:${std.sync.next_unique_id()}"
+    }
+    let thread_id = if wh.thread_id.is_empty() { "webhook:${wh.id}" } else { wh.thread_id.clone() }
+    let turn_id = "turn:${thread_id}:${op_id}"
+    let res = submit_turn(fx, agent.TurnJob {
+        turn_id: turn_id.clone(),
+        thread_id: thread_id.clone(),
+        op_id: op_id,
+        prompt: prompt,
+        options: agent.TurnOptions {
+            model: thread_model(fx, thread_id),
+            interaction_mode: thread_mode(fx, thread_id),
+        },
     })
-}
-
-priv fn deduplicated_reply(prev: store.DurableTurnRow) -> SendReply {
-    SendReply {
-        ok: prev.phase == "done",
-        turn_id: prev.id.clone(),
-        deduplicated: true,
-        text: prev.result_text.clone(),
-        steps: 0u64,
-        error: prev.error_msg.clone(),
+    match res {
+        .Queued => WebhookTriggerReply { ok: true, turn_id: turn_id }
+        .Duplicate { row } => WebhookTriggerReply { ok: true, turn_id: row.id }
+        .Rejected { error } => WebhookTriggerReply { ok: false, error: error }
     }
-}
-
-/// Claims the thread, waiting up to half a second: a client that reacts to `turn_finished` can arrive
-/// before the turn it saw finish has been written.
-priv fn begin_turn_soon(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>, thread_id: str) -> Option<u64> needs { std.sys.Clock } {
-    for _ in 0u64..20u64 {
-        if begin_turn(hub, thread_id) is .Some(ticket) {
-            return .Some(ticket)
-        }
-        std.sys.Clock.sleep(std.time.millis(25i64))
-    }
-    begin_turn(hub, thread_id)
-}
-
-pub fn begin_turn(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>, thread_id: str) -> Option<u64> {
-    std.sync.Shared.with_mutex<agent.EventHubState, Option<u64>>(hub, |mut st: agent.EventHubState| -> Option<u64> { st.begin_turn(thread_id) })
-}
-
-pub fn end_turn(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>, thread_id: str, ticket: u64) {
-    std.sync.Shared.with_mutex<agent.EventHubState, ()>(hub, |mut st: agent.EventHubState| { st.end_turn(thread_id, ticket) })
-}
-
-priv fn request_cancel(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>, thread_id: str) -> bool {
-    std.sync.Shared.with_mutex<agent.EventHubState, bool>(hub, |mut st: agent.EventHubState| -> bool { st.request_cancel(thread_id) })
-}
-
-@derive(std.Json)
-priv struct TurnLifecycleWire {
-    pub thread_id: str
-    pub turn_id: str
-    pub error: str
-}
-
-pub enum TurnEvent {
-    Started
-    Finished
-    Failed { error: str }
-    Cancelled
-}
-
-/// Announces a turn's lifecycle on `app:events`, and its failure or cancellation on its thread, whose
-/// own stream otherwise ends without a `turn_finished`.
-pub fn publish_turn(
-    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
-    ev: TurnEvent,
-    thread_id: str,
-    turn_id: str,
-) needs { std.sys.Clock, http.SseHub, agent.LiveFanout } {
-    let (name, error, on_thread) = match ev {
-        .Started => ("turn_started", "", false)
-        .Finished => ("turn_finished", "", false)
-        .Failed { error } => ("turn_failed", error.clone(), true)
-        .Cancelled => ("turn_cancelled", "", true)
-    }
-    let data = std.json.encode(TurnLifecycleWire { thread_id: thread_id.clone(), turn_id: turn_id.clone(), error: error })
-    if on_thread {
-        agent.publish_live(hub, agent.thread_topic(thread_id), name, data)
-    }
-    agent.publish_live(hub, agent.APP_EVENTS_TOPIC, name, data)
 }
 
 pub layer FalqApiLive(
@@ -567,7 +636,49 @@ pub layer FalqApiLive(
         })
     }
 
+    fn get_thread_session(id: str) -> ThreadSessionReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let (row, turns, todos) = std.sync.Shared.with_mutex<store.Store, (Option<store.ThreadRow>, Vec<store.DurableTurnRow>, Vec<store.TodoRow>)>(db_ref, { mut s =>
+            (s.get_thread(id) ?? .None, s.list_incomplete_turns() ?? [], s.list_todos(id) ?? [])
+        })
+        let out = ThreadSessionReply { found: row is .Some(_), thread_id: id.clone(), harness: resolved_harness(fx, id, "") }
+        if row is .Some(t) {
+            out.model = t.model.clone()
+            if !t.interaction_mode.is_empty() { out.interaction_mode = t.interaction_mode.clone() }
+            out.runtime_mode = t.runtime_mode.clone()
+            if !t.machine_id.is_empty() { out.machine_id = t.machine_id.clone() }
+            out.cwd = t.cwd.clone()
+        }
+        for turn in turns {
+            if turn.thread_id != id { continue }
+            out.found = true
+            if turn.phase == "queued" {
+                out.queued_turns += 1u64
+                if out.turn_phase == "idle" { out.turn_phase = "queued" }
+                continue
+            }
+            out.active_turn_id = turn.id.clone()
+            out.turn_phase = turn.phase.clone()
+            out.pending_call_id = turn.pending_call_id.clone()
+            // The turn may have asked for another harness, model or mode than the thread's own.
+            let asked = decode_options(turn.options_json)
+            out.harness = resolved_harness(fx, id, asked.harness)
+            if !asked.model.is_empty() { out.model = asked.model.clone() }
+            if !asked.interaction_mode.is_empty() { out.interaction_mode = asked.interaction_mode.clone() }
+        }
+        for todo in todos {
+            if todo.status == "completed" { out.todos_completed += 1u64 }
+            if todo.status == "in_progress" && out.current_todo.is_empty() { out.current_todo = todo.content.clone() }
+        }
+        out.todos = todos
+        out
+    }
+
     fn delete_thread(id: str) -> OkReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let _ = abort_thread(fx, id)
         let err_msg = std.sync.Shared.with_mutex<store.Store, str>(db_ref, |mut s: store.Store| -> str {
             try {
                 s.delete_thread(id)?
@@ -610,6 +721,7 @@ pub layer FalqApiLive(
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
         let turn_id = "turn:${id}:${body.op_id}"
+        let harness = resolved_harness(fx, id, body.harness)
         let res = submit_turn(fx, agent.TurnJob {
             turn_id: turn_id.clone(),
             thread_id: id.clone(),
@@ -624,18 +736,20 @@ pub layer FalqApiLive(
             },
         })
         match res {
-            .Rejected { error } => return SendReply { ok: false, turn_id: turn_id, error: error.clone() }
+            .Rejected { error } => return SendReply { ok: false, turn_id: turn_id, harness: harness, error: error.clone() }
             .Duplicate { row } => return SendReply {
                 ok: turn_phase_ok(row.phase),
                 turn_id: row.id.clone(),
                 deduplicated: true,
+                // The first request decided the harness, not this repeat of it.
+                harness: resolved_harness(fx, row.thread_id, decode_options(row.options_json).harness),
                 phase: row.phase.clone(),
                 text: row.result_text.clone(),
                 error: row.error_msg.clone(),
             }
             .Queued => {}
         }
-        // This runs on the server's event loop: a turn waiting here for /confirm would block the answer.
+        // A turn that waits for /confirm would hold this worker until a person answers.
         if body.sync && body.interaction_mode != agent.MODE_APPROVAL_REQUIRED && fx.turns.claim_turn(turn_id) is .Some(job) {
             execute_turn(fx, job)
             if turn_by_op(fx, body.op_id) is .Some(row) {
@@ -643,12 +757,13 @@ pub layer FalqApiLive(
                     ok: row.phase == "done",
                     turn_id: turn_id,
                     phase: row.phase.clone(),
+                    harness: harness,
                     text: row.result_text.clone(),
                     error: row.error_msg.clone(),
                 }
             }
         }
-        SendReply { ok: true, turn_id: turn_id, phase: "queued" }
+        SendReply { ok: true, turn_id: turn_id, phase: "queued", harness: harness }
     }
 
     fn steer_turn(id: str, body: SteerRequest) -> SteerReply {
@@ -755,6 +870,16 @@ pub layer FalqApiLive(
     }
 
     fn mint_machine_token(body: MintTokenRequest) -> MintTokenReply {
+        if body.scope != "node" {
+            return MintTokenReply { ok: false, error: "only node-scoped tokens can be minted" }
+        }
+        // The tunnel refuses "local", which names this server.
+        if body.subject.trim().is_empty() || body.subject == "local" {
+            return MintTokenReply { ok: false, error: "subject must be the id of a remote machine" }
+        }
+        if body.ttl_sec < 1i64 || body.ttl_sec > MAX_NODE_TOKEN_TTL_SEC {
+            return MintTokenReply { ok: false, error: "ttl_sec must be between 1 and ${MAX_NODE_TOKEN_TTL_SEC}" }
+        }
         let now_sec = std.sys.Clock.wall().ns / 1000000000i64
         try {
             let tok = store.mint_falq_jwt(jwt_secret, body.subject, body.scope, now_sec, body.ttl_sec)?
@@ -1334,6 +1459,9 @@ pub layer FalqApiLive(
         let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.WebhookRow>>(db_ref, { mut s =>
             (try s.list_webhooks()).ok() ?? []
         })
+        for row in mut rows {
+            if !row.secret.is_empty() { row.secret = REDACTED_SECRET }
+        }
         WebhooksReply { webhooks: rows }
     }
 
@@ -1344,6 +1472,13 @@ pub layer FalqApiLive(
         row.updated_at = now_ms
         let err_msg = std.sync.Shared.with_mutex<store.Store, str>(db_ref, { mut s =>
             try {
+                // Clients only ever see the redacted secret, so sending that back keeps the stored one.
+                if row.secret.is_empty() || row.secret == REDACTED_SECRET {
+                    row.secret = if s.get_webhook(row.id)? is .Some(prev) { prev.secret.clone() } else { "" }
+                }
+                if row.secret.is_empty() {
+                    return "a webhook needs a secret to verify deliveries with"
+                }
                 s.upsert_webhook(row)?
                 ""
             } catch {
@@ -1365,6 +1500,34 @@ pub layer FalqApiLive(
         OkReply { ok: err_msg.is_empty(), error: err_msg }
     }
 
+    fn receive_webhook(id: str, req: http.Request) -> WebhookTriggerReply fails { http.Answered } {
+        let row = std.sync.Shared.with_mutex<store.Store, Option<store.WebhookRow>>(db_ref, { mut s =>
+            (try s.get_webhook(id)).ok() ?? .None
+        })
+        // An unknown id answers like a bad signature, so callers cannot probe for webhooks.
+        let secret = if row is .Some(known) { known.secret.clone() } else { "" }
+        if !delivery_is_authentic(secret, req, wall_ms() / 1000i64) {
+            fail http.Answered { answer: http.Response.error_json(401u16, "unauthorized", "invalid or missing webhook signature") }
+        }
+        let .Some(wh) = row else {
+            fail http.Answered { answer: http.Response.error_json(401u16, "unauthorized", "invalid or missing webhook signature") }
+        }
+        if !wh.enabled {
+            fail http.Answered { answer: http.Response.error_json(403u16, "webhook_disabled", "this webhook is disabled") }
+        }
+        let payload = std.text.from_utf8_slice(req.body_bytes()) catch {
+            std.Malformed { .. } => fail http.Answered { answer: http.Response.error_json(400u16, "bad_request", "payload is not UTF-8") }
+        }
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let reply = submit_webhook_turn(fx, wh, payload, delivery_event_id(req))
+        if !reply.ok {
+            // A 5xx makes the provider deliver again later.
+            fail http.Answered { answer: http.Response.error_json(503u16, "not_queued", reply.error) }
+        }
+        reply
+    }
+
     fn trigger_webhook(id: str, body: WebhookTriggerRequest) -> WebhookTriggerReply {
         let wh_opt = std.sync.Shared.with_mutex<store.Store, Option<store.WebhookRow>>(db_ref, { mut s =>
             (try s.get_webhook(id)).ok() ?? .None
@@ -1381,35 +1544,7 @@ pub layer FalqApiLive(
         }
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
-        let prompt = if wh.prompt_template.contains("{{payload}}") {
-            wh.prompt_template.replace("{{payload}}", body.payload)
-        } else if wh.prompt_template.is_empty() {
-            body.payload.clone()
-        } else {
-            "${wh.prompt_template}\n\n[Webhook Payload]\n${body.payload}"
-        }
-        let op_id = if !body.event_id.is_empty() {
-            "wh:${wh.id}:${body.event_id}"
-        } else {
-            "wh:${wh.id}:${wall_ms()}:${std.sync.next_unique_id()}"
-        }
-        let thread_id = if wh.thread_id.is_empty() { "webhook:${wh.id}" } else { wh.thread_id.clone() }
-        let turn_id = "turn:${thread_id}:${op_id}"
-        let res = submit_turn(fx, agent.TurnJob {
-            turn_id: turn_id.clone(),
-            thread_id: thread_id.clone(),
-            op_id: op_id,
-            prompt: prompt,
-            options: agent.TurnOptions {
-                model: thread_model(fx, thread_id),
-                interaction_mode: thread_mode(fx, thread_id),
-            },
-        })
-        match res {
-            .Queued => WebhookTriggerReply { ok: true, turn_id: turn_id }
-            .Duplicate { row } => WebhookTriggerReply { ok: true, turn_id: row.id }
-            .Rejected { error } => WebhookTriggerReply { ok: false, error: error }
-        }
+        submit_webhook_turn(fx, wh, body.payload, body.event_id)
     }
 
     fn list_traces() -> TracesReply {

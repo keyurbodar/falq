@@ -80,7 +80,7 @@ priv fn authorize_node(req: http.Request, jwt_secret: str, now_sec: i64) -> Resu
 /// token may also arrive as `?access_token=`. Node tokens are refused: a node must not get a shell here.
 priv fn terminal_authorized(req: http.Request, query_token: str, access_key: str, jwt_secret: str, now_sec: i64) -> bool {
     if access_key.is_empty() {
-        return !is_cross_origin(req)
+        return true
     }
     let header_token = request_token(req)
     let token = if header_token.is_empty() { query_token } else { header_token }
@@ -143,6 +143,9 @@ pub layer FalqGateway(
         if !allowed {
             m.rate_limited.inc()
             return .Reply(http.Response.error_json(429u16, "rate_limited", "too many requests"))
+        }
+        if is_cross_origin(req) {
+            return .Reply(cross_origin_refusal())
         }
         let now_sec = now_ns / 1000000000i64
         let target: UpgradeTarget = if req.route_id == ROUTE_TUNNEL_WS {
@@ -438,23 +441,6 @@ pub fn close_lane(move lane: std.sync.Channel<UpgradedConn>) needs { std.sys.Net
         let UpgradedConn { conn, .. } = move item
         conn.close()
     })
-}
-
-/// Runs the reactor on `127.0.0.1:port` with the socket workers beside it, and stops them when it ends.
-pub fn serve_gateway(
-    port: u16,
-    lane: std.sync.Channel<UpgradedConn>,
-    ledger: std.sync.Shared<std.sync.Mutex<UpgradeLedger>>,
-    registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>,
-    terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
-    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
-) needs { http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, pty.PtySys, std.os.Libc, agent.NodeTunnel } fails { std.sys.IoError, http.RouteConflict } {
-    scope {
-        let workers = fork { run_socket_workers(lane, ledger, registry, terms, db_ref) }
-        defer std.tasks.Task.join_ok(move workers)
-        defer stop_sockets(lane, registry, terms)
-        http.serve_exchange(port)?
-    }
 }
 
 /// Ends every live socket session: tunnels by closing their outboxes, terminals by closing the shells.

@@ -1,0 +1,251 @@
+namespace agent
+
+priv fn anchor(content: str, line: u64) -> str {
+    let lines = content.split("\n")
+    line_hash_2(lines[line - 1u64])
+}
+
+priv fn edit_error(original: str, edits: [HashlineEditOp]) -> str {
+    let r = try apply_hashline_edits(original, edits)
+    if r is .Err(e) { e.message.clone() } else { "" }
+}
+
+test "line_hash_2 is a stable 2-char lowercase hex hash that ignores a trailing carriage return" {
+    let h = line_hash_2("fn main() {}")
+    assert h.len() == 2u64
+    for i in 0u64..2u64 {
+        let c = h.byte(i)
+        assert (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+    }
+    assert line_hash_2("fn main() {}") == h
+    assert line_hash_2("fn main() {}\r") == h
+    assert line_hash_2("").len() == 2u64
+    let distinct: Set<str> = Set.new()
+    for i in 0u64..64u64 {
+        let _ = distinct.insert(line_hash_2("line ${i}"))
+    }
+    assert distinct.len() > 32u64
+}
+
+test "format_hashlines numbers lines from 1 and honors start_line and limit" {
+    let src = "alpha\nbeta\r\ngamma\n"
+    let all = format_hashlines(src)
+    assert all == "1:${line_hash_2("alpha")}|alpha\n2:${line_hash_2("beta")}|beta\n3:${line_hash_2("gamma")}|gamma"
+    assert format_hashlines(src, 2u64, 1u64) == "2:${line_hash_2("beta")}|beta"
+    assert format_hashlines(src, 3u64) == "3:${line_hash_2("gamma")}|gamma"
+    assert format_hashlines(src, 9u64) == ""
+    assert format_hashlines("") == ""
+    assert format_hashlines("solo") == "1:${line_hash_2("solo")}|solo"
+}
+
+test "multiple anchored edits apply bottom-up without shifting earlier anchors" {
+    let src = "one\ntwo\nthree\nfour\nfive\nsix\n"
+    let edits: Vec<HashlineEditOp> = [
+        HashlineEditOp { op: "replace", start_line: 2u64, start_hash: anchor(src, 2u64), content: "TWO\nTWO-B" },
+        HashlineEditOp { op: "insert_after", start_line: 3u64, start_hash: anchor(src, 3u64), content: "after-three" },
+        HashlineEditOp {
+            op: "delete",
+            start_line: 4u64,
+            start_hash: anchor(src, 4u64),
+            end_line: 5u64,
+            end_hash: anchor(src, 5u64),
+        },
+        HashlineEditOp { op: "insert_after", start_line: 0u64, start_hash: "", content: "zero" },
+    ]
+    let r = apply_hashline_edits(src, edits.view_of())?
+    assert r.updated == "zero\none\nTWO\nTWO-B\nthree\nafter-three\nsix\n"
+    assert r.applied == 4u64
+    assert r.diff.contains("-two")
+    assert r.diff.contains("+TWO-B")
+    assert r.diff.contains("-four")
+    assert r.diff.contains("+after-three")
+}
+
+test "a multi-line replace checks both anchors and keeps a missing trailing newline missing" {
+    let src = "a\nb\nc\nd"
+    let edits: Vec<HashlineEditOp> = [
+        HashlineEditOp {
+            op: "replace",
+            start_line: 2u64,
+            start_hash: anchor(src, 2u64),
+            end_line: 4u64,
+            end_hash: anchor(src, 4u64),
+            content: "X\n",
+        },
+    ]
+    let r = apply_hashline_edits(src, edits.view_of())?
+    assert r.updated == "a\nX"
+}
+
+test "a stale hash is refused before any edit applies and names expected and actual anchors" {
+    let src = "alpha\nbeta\ngamma\n"
+    let good = anchor(src, 1u64)
+    let wrong = if anchor(src, 3u64) == "00" { "01" } else { "00" }
+    let edits: Vec<HashlineEditOp> = [
+        HashlineEditOp { op: "replace", start_line: 1u64, start_hash: good.clone(), content: "ALPHA" },
+        HashlineEditOp { op: "replace", start_line: 3u64, start_hash: wrong.clone(), content: "GAMMA" },
+    ]
+    let msg = edit_error(src, edits.view_of())
+    assert msg.contains("stale")
+    assert msg.contains("expected 3:${wrong}")
+    assert msg.contains("found 3:${anchor(src, 3u64)}")
+
+    let bad_end: Vec<HashlineEditOp> = [
+        HashlineEditOp {
+            op: "delete",
+            start_line: 1u64,
+            start_hash: good.clone(),
+            end_line: 2u64,
+            end_hash: wrong.clone(),
+        },
+    ]
+    assert edit_error(src, bad_end.view_of()).contains("end anchor")
+    let out_of_range: Vec<HashlineEditOp> = [HashlineEditOp { op: "delete", start_line: 7u64, start_hash: "ab" }]
+    assert edit_error(src, out_of_range.view_of()).contains("out of range")
+    let unknown: Vec<HashlineEditOp> = [HashlineEditOp { op: "rename", start_line: 1u64, start_hash: good }]
+    assert edit_error(src, unknown.view_of()).contains("unknown op")
+}
+
+test "overlapping ranges are refused" {
+    let src = "1\n2\n3\n4\n5\n"
+    let edits: Vec<HashlineEditOp> = [
+        HashlineEditOp {
+            op: "replace",
+            start_line: 1u64,
+            start_hash: anchor(src, 1u64),
+            end_line: 3u64,
+            end_hash: anchor(src, 3u64),
+            content: "x",
+        },
+        HashlineEditOp { op: "delete", start_line: 3u64, start_hash: anchor(src, 3u64) },
+    ]
+    assert edit_error(src, edits.view_of()).contains("overlapping")
+    let ins_inside: Vec<HashlineEditOp> = [
+        HashlineEditOp {
+            op: "delete",
+            start_line: 2u64,
+            start_hash: anchor(src, 2u64),
+            end_line: 4u64,
+            end_hash: anchor(src, 4u64),
+        },
+        HashlineEditOp { op: "insert_after", start_line: 3u64, start_hash: anchor(src, 3u64), content: "y" },
+    ]
+    assert edit_error(src, ins_inside.view_of()).contains("overlapping")
+    let twin_inserts: Vec<HashlineEditOp> = [
+        HashlineEditOp { op: "insert_after", start_line: 5u64, start_hash: anchor(src, 5u64), content: "a" },
+        HashlineEditOp { op: "insert_after", start_line: 5u64, start_hash: anchor(src, 5u64), content: "b" },
+    ]
+    assert edit_error(src, twin_inserts.view_of()).contains("overlapping")
+}
+
+test "hashline read and edit round-trip through a file and leave it untouched on a stale anchor" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-hashline")?
+        defer { td.close() ?? () }
+        let p = "${td.path()}/demo.txt"
+        std.sys.write_text(p, "alpha\nbeta\ngamma\n")?
+        let view = run_hashline_read(p, 2u64, 1u64)?
+        assert view == "2:${line_hash_2("beta")}|beta"
+        let edits: Vec<HashlineEditOp> = [
+            HashlineEditOp { op: "replace", start_line: 2u64, start_hash: line_hash_2("beta"), content: "BETA" },
+        ]
+        let r = run_hashline_edit(p, edits.view_of())?
+        assert r.applied == 1u64
+        assert std.sys.Fs.read_text(p)? == "alpha\nBETA\ngamma\n"
+        let again = try run_hashline_edit(p, edits.view_of())
+        assert again.is_err()
+        assert std.sys.Fs.read_text(p)? == "alpha\nBETA\ngamma\n"
+        assert (try run_hashline_read("${td.path()}/missing.txt")).is_err()
+    }
+}
+
+test "language_for_path maps extensions to syntax languages" {
+    assert language_for_path("pkg/agent/tools.blood") == "blood"
+    assert language_for_path("src/main.rs") == "rust"
+    assert language_for_path("cmd/x.go") == "c"
+    assert language_for_path("a/b.ts") == "typescript"
+    assert language_for_path("a/b.tsx") == "tsx"
+    assert language_for_path("a/b.js") == "javascript"
+    assert language_for_path("a/b.py") == "python"
+    assert language_for_path("a/b.c") == "c"
+    assert language_for_path("a/b.h") == "c"
+    assert language_for_path("run.sh") == "bash"
+    assert language_for_path("x.json") == "json"
+    assert language_for_path("Cargo.toml") == "python"
+    assert language_for_path("ci.yaml") == "python"
+    assert language_for_path("README.md") == "markdown"
+    assert language_for_path("Makefile") == ""
+    assert language_for_path("dir.d/noext") == ""
+}
+
+test "code mode skips matches in comments and strings; comment and string modes find only those" {
+    let src = "// needle in a comment\nfn find(needle: u64) -> str {\n    let s = \"needle in a string\"\n    /* needle\n       still needle */ needle + 1\n}\n"
+    let code = search_syntax_in_text("demo.rs", src, "needle")
+    assert code.len() == 2u64
+    assert code[0].line == 2u64 && code[0].col == 9u64 && code[0].kind == "code"
+    assert code[1].line == 5u64
+    assert code[0].path == "demo.rs"
+
+    let comments = search_syntax_in_text("demo.rs", src, "needle", .Comment)
+    assert comments.len() == 3u64
+    assert comments[0].line == 1u64 && comments[1].line == 4u64 && comments[2].line == 5u64
+    assert comments[0].kind == "comment"
+
+    let strings = search_syntax_in_text("demo.rs", src, "needle", .StringLit)
+    assert strings.len() == 1u64
+    assert strings[0].line == 3u64 && strings[0].text == "let s = \"needle in a string\""
+
+    assert search_syntax_in_text("demo.rs", src, "needle", .Code, 1u64).len() == 1u64
+    assert search_syntax_in_text("demo.rs", src, "").is_empty()
+}
+
+test "python comments and strings are filtered the same way" {
+    let src = "# target here\ndef target():\n    return 'target'\n"
+    let code = search_syntax_in_text("x.py", src, "target")
+    assert code.len() == 1u64 && code[0].line == 2u64
+    assert search_syntax_in_text("x.py", src, "target", .Comment).len() == 1u64
+    assert search_syntax_in_text("x.py", src, "target", .StringLit).len() == 1u64
+}
+
+test "symbol mode lists declarations outside comments and strings" {
+    let src = "// fn fake_in_comment() {}\npub fn parse_config() {}\nstruct ConfigState {}\nlet s = \"fn fake_in_string\"\npriv enum Mode { A }\n  trait Loader {}\n"
+    let all = search_syntax_in_text("demo.blood", src, "", .Symbol)
+    assert all.len() == 4u64
+    assert all[0].kind == "fn" && all[0].line == 2u64 && all[0].col == 8u64
+    assert all[1].kind == "struct" && all[1].line == 3u64
+    assert all[2].kind == "enum" && all[2].text == "priv enum Mode { A }"
+    assert all[3].kind == "trait" && all[3].col == 9u64
+    let cfg = search_syntax_in_text("demo.blood", src, "onfig", .Symbol)
+    assert cfg.len() == 2u64
+    let py = search_syntax_in_text("a.py", "class Foo:\n    def bar(self):\n        pass\n", "", .Symbol)
+    assert py.len() == 2u64 && py[0].kind == "class" && py[1].kind == "def"
+    let go = search_syntax_in_text("a.go", "func Run() {}\ntype Server struct {}\n", "", .Symbol)
+    assert go.len() == 2u64 && go[0].kind == "func" && go[1].kind == "type"
+}
+
+test "run_syntax_search walks a temp workspace and filters by syntax" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-syntax")?
+        defer { td.close() ?? () }
+        let root = td.path()
+        std.sys.write_text("${root}/a.rs", "// widget comment\nfn widget() {}\n")?
+        std.sys.write_text("${root}/b.py", "s = 'widget'\nwidget = 1\n")?
+        std.sys.write_text("${root}/notes.txt", "widget widget\n")?
+        let code = run_syntax_search(root, "widget")?
+        assert code.len() == 2u64
+        let paths: Set<str> = Set.new()
+        for m in code {
+            let _ = paths.insert(m.path.clone())
+        }
+        assert paths.contains("${root}/a.rs") && paths.contains("${root}/b.py")
+        assert run_syntax_search(root, "widget", "comment")?.len() == 1u64
+        assert run_syntax_search(root, "widget", "string")?.len() == 1u64
+        let syms = run_syntax_search(root, "widg", "symbol")?
+        assert syms.len() == 1u64 && syms[0].kind == "fn"
+        assert run_syntax_search(root, "widget", "code", 1u64)?.len() == 1u64
+        assert (try run_syntax_search(root, "widget", "bogus")).is_err()
+        assert (try run_syntax_search("${root}/nope", "widget")).is_err()
+        assert SyntaxSearchMode.parse("string") == .Some(.StringLit) && SyntaxSearchMode.parse("x") == .None
+        assert SyntaxSearchMode.Symbol.name() == "symbol"
+    }
+}

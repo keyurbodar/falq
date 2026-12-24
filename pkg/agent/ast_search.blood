@@ -1,0 +1,244 @@
+/// Syntax-aware code search on Blood's native `pkg/syntax` lexer: matches can be limited to code, comments,
+/// strings, or declarations, so a hit in a comment never passes for a hit in code.
+namespace agent
+
+@derive(std.Json, Eq, Show)
+pub struct SyntaxMatch {
+    pub path: str
+    pub line: u64
+    pub col: u64
+    pub kind: str
+    pub text: str
+}
+
+/// Which spans `search_syntax_in_text` looks in; `parse`/`name` use `code`, `comment`, `string` and `symbol`.
+@derive(std.Json, Eq, Show, Copy)
+pub enum SyntaxSearchMode {
+    Code,
+    Comment,
+    StringLit,
+    Symbol,
+}
+
+pub fn SyntaxSearchMode.parse(name: str) -> Option<SyntaxSearchMode> {
+    match name {
+        "code" => .Some(.Code),
+        "comment" => .Some(.Comment),
+        "string" => .Some(.StringLit),
+        "symbol" => .Some(.Symbol),
+        _ => .None,
+    }
+}
+
+pub fn SyntaxSearchMode.name(mode: SyntaxSearchMode) -> str {
+    match mode {
+        .Code => "code",
+        .Comment => "comment",
+        .StringLit => "string",
+        .Symbol => "symbol",
+    }
+}
+
+priv const SYNTAX_CLASS_CODE: u8 = 0u8
+priv const SYNTAX_CLASS_COMMENT: u8 = 1u8
+priv const SYNTAX_CLASS_STRING: u8 = 2u8
+
+/// The `syntax.start` language for `path`'s extension, or `""` when the extension is not searched.
+/// Go lexes as C (same comments and strings); TOML and YAML lex as Python (`#` comments, quoted strings).
+pub fn language_for_path(path: str) -> str {
+    let dot = path.len()
+    loop (i: u64 = path.len()) {
+        if i == 0u64 {
+            break
+        }
+        let c = path.byte(i - 1u64)
+        if c == '/' {
+            break
+        }
+        if c == '.' {
+            dot = i - 1u64
+            break
+        }
+        continue(i - 1u64)
+    }
+    if dot >= path.len() {
+        return ""
+    }
+    let ext = path[dot + 1u64..path.len()]
+    match ext {
+        "blood" => "blood",
+        "rs" => "rust",
+        "go" => "c",
+        "ts" => "typescript",
+        "tsx" => "tsx",
+        "js" => "javascript",
+        "py" => "python",
+        "c" => "c",
+        "h" => "c",
+        "sh" => "bash",
+        "json" => "json",
+        "toml" => "python",
+        "yaml" => "python",
+        "yml" => "python",
+        "md" => "markdown",
+        _ => "",
+    }
+}
+
+priv fn syntax_class_at(spans: [syntax.Span], pos: u64) -> u8 {
+    for s in spans {
+        if pos >= s.start && pos < s.end {
+            return match s.tone {
+                .Comment => SYNTAX_CLASS_COMMENT,
+                .StringLit => SYNTAX_CLASS_STRING,
+                _ => SYNTAX_CLASS_CODE,
+            }
+        }
+    }
+    SYNTAX_CLASS_CODE
+}
+
+priv fn syntax_range_is(spans: [syntax.Span], from: u64, to: u64, class: u8) -> bool {
+    for p in from..to {
+        if syntax_class_at(spans, p) != class {
+            return false
+        }
+    }
+    true
+}
+
+priv fn syntax_is_ident_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+/// The declaration keyword starting `line` at `at` (after visibility/async modifiers), with the offset of the
+/// declared name; `("", 0)` when the line declares nothing.
+priv fn syntax_decl_at(line: str, at: u64) -> (str, u64) {
+    let prefixes: Vec<str> = ["pub ", "priv ", "export ", "async ", "default ", "unsafe ", "linear "]
+    let kinds: Vec<str> = ["fn ", "struct ", "enum ", "class ", "def ", "func ", "type ", "interface ", "trait "]
+    let pos: u64 = at
+    loop (progress: bool = true) {
+        if !progress {
+            break
+        }
+        let moved = false
+        for p in prefixes {
+            if line[pos..line.len()].starts_with(p) {
+                pos += p.len()
+                while pos < line.len() && line.byte(pos) == ' ' {
+                    pos += 1u64
+                }
+                moved = true
+            }
+        }
+        continue(moved)
+    }
+    for k in kinds {
+        if line[pos..line.len()].starts_with(k) {
+            let name_at: u64 = pos + k.len()
+            while name_at < line.len() && line.byte(name_at) == ' ' {
+                name_at += 1u64
+            }
+            if name_at < line.len() && syntax_is_ident_byte(line.byte(name_at)) {
+                return (k.trim(), name_at)
+            }
+        }
+    }
+    ("", 0u64)
+}
+
+/// Matches of `query` in `content` (lexed as `path`'s language) by `mode`: `code` skips comments and strings,
+/// `comment` and `string` look only inside those, `symbol` lists declarations whose name contains `query`
+/// (all of them when `query` is empty). At most `limit` matches (0 = 100); lines and columns count from 1.
+pub fn search_syntax_in_text(path: str, content: str, query: str, mode: SyntaxSearchMode = .Code, limit: u64 = 100u64) -> Vec<SyntaxMatch> {
+    let lim: u64 = if limit == 0u64 { 100u64 } else { limit }
+    let out: Vec<SyntaxMatch> = []
+    let symbols = mode == .Symbol
+    let kind_name = mode.name()
+    if !symbols && query.is_empty() {
+        return out
+    }
+    let class: u8 = match mode {
+        .Comment => SYNTAX_CLASS_COMMENT,
+        .StringLit => SYNTAX_CLASS_STRING,
+        _ => SYNTAX_CLASS_CODE,
+    }
+    let lexer = syntax.start(language_for_path(path))
+    let spans: Vec<syntax.Span> = []
+    let lines = content.split("\n")
+    for li in 0u64..lines.len() {
+        if out.len() >= lim {
+            break
+        }
+        let raw = lines[li]
+        let line: str = if raw.ends_with("\r") { raw[0u64..raw.len() - 1u64].clone() } else { raw.clone() }
+        spans.clear()
+        syntax.lex_line(mut lexer, line, mut spans)
+        if symbols {
+            let at: u64 = 0u64
+            while at < line.len() && (line.byte(at) == ' ' || line.byte(at) == '\t') {
+                at += 1u64
+            }
+            if at >= line.len() || syntax_class_at(spans.view_of(), at) != SYNTAX_CLASS_CODE {
+                continue
+            }
+            let (kind, name_at) = syntax_decl_at(line, at)
+            if kind.is_empty() {
+                continue
+            }
+            let name_end: u64 = name_at
+            while name_end < line.len() && syntax_is_ident_byte(line.byte(name_end)) {
+                name_end += 1u64
+            }
+            if query.is_empty() || line[name_at..name_end].contains(query) {
+                out.push(SyntaxMatch { path: path.clone(), line: li + 1u64, col: name_at + 1u64, kind: kind, text: line.trim() })
+            }
+            continue
+        }
+        loop (from: u64 = 0u64) {
+            if from + query.len() > line.len() || out.len() >= lim {
+                break
+            }
+            let p = line.find_from(query, from) ?? line.len()
+            if p >= line.len() {
+                break
+            }
+            if syntax_range_is(spans.view_of(), p, p + query.len(), class) {
+                out.push(SyntaxMatch { path: path.clone(), line: li + 1u64, col: p + 1u64, kind: kind_name.clone(), text: line.trim() })
+            }
+            continue(p + query.len())
+        }
+    }
+    out
+}
+
+/// `search_syntax_in_text` over every searchable workspace file under `dir` (`.gitignore`-aware; an empty `dir`
+/// means `$PWD`, else `.`), up to `limit` matches in all (0 = 100). `mode` is a `SyntaxSearchMode` name.
+pub fn run_syntax_search(dir: str, query: str, mode: str = "code", limit: u64 = 100u64) -> Vec<SyntaxMatch> needs { std.sys.Fs, std.sys.Env } fails { ToolError } {
+    let .Some(parsed) = SyntaxSearchMode.parse(mode) else {
+        fail ToolError { tool: "syntax_search", message: "unknown mode `${mode}` (expected code, comment, string or symbol)" }
+    }
+    let root: str = if dir.is_empty() { std.sys.Env.var("PWD") ?? "." } else { dir.clone() }
+    let exists = std.sys.Fs.exists(root) ?? false
+    if !exists {
+        fail ToolError { tool: "syntax_search", message: "directory not found: ${root}" }
+    }
+    let lim: u64 = if limit == 0u64 { 100u64 } else { limit }
+    let out: Vec<SyntaxMatch> = []
+    for f in walk_workspace_files(root, 4000u64) {
+        if out.len() >= lim {
+            break
+        }
+        if language_for_path(f).is_empty() {
+            continue
+        }
+        let content = std.sys.Fs.read_text(f) catch {
+            std.sys.IoError { .. } => continue
+            std.Malformed { .. } => continue
+        }
+        for m in search_syntax_in_text(f, content, query, parsed, lim - out.len()) {
+            out.push(m.clone())
+        }
+    }
+    out
+}

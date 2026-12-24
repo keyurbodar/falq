@@ -1060,7 +1060,7 @@ pub layer FalqApiLive(
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
         let lim: u64 = if body.limit <= 0i64 { 20u64 } else { body.limit.to_u64() }
-        let hits = recall_memory_hybrid(fx.db, fx.vec_cache, body.query, lim)
+        let hits = recall_memory_hybrid_with_readers(fx.db, fx.readers, fx.vec_cache, body.query, lim)
         let out: Vec<store.ArchivalMemoryRow> = Vec.with_capacity(hits.len())
         for h in move hits {
             out.push(store.ArchivalMemoryRow {

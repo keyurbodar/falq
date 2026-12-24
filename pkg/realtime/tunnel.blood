@@ -1,15 +1,6 @@
 /// Pure-Blood multiplexed reverse tunnel (`TunnelMux`) replacing `hashicorp/yamux` over WebSocket (`http.ws_*`) or `pkg/quic`.
 namespace realtime
 
-@derive(Copy, Eq, Hash, Show)
-pub enum FrameKind {
-    Open
-    Data
-    Close
-    Ping
-    Pong
-}
-
 @derive(std.Json, Eq, Show)
 pub struct TunnelFrame {
     pub stream_id: u64

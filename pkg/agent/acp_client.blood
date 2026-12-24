@@ -402,8 +402,6 @@ priv fn push_new_model(mut out: Vec<str>, id: str) {
     }
 }
 
-pub fn AcpSession.id(s: AcpSession) -> str { s.session_id.clone() }
-
 pub fn AcpSession.snapshot(s: AcpSession) -> AcpSessionSnapshot {
     AcpSessionSnapshot {
         session_id: s.session_id.clone(),

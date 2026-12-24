@@ -1,14 +1,6 @@
 /// Compile-time effectful Agent SDK (`adk-blood`) — zero vtables, self-healing retries, auto-compaction, and deterministic tests.
 namespace agent
 
-@derive(Copy, Eq, Show)
-pub enum Role {
-    System
-    User
-    Assistant
-    Tool
-}
-
 @derive(std.Json, Eq, Show)
 pub struct ToolCall {
     pub id: str

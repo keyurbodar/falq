@@ -1001,7 +1001,7 @@ pub layer FalqOpsApiLive(
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
         try {
-            CommandExecReply { ok: true, output: run_extension_command(fx, active_plugins(fx, "").plugins.view_of(), id, body.args_json)? }
+            CommandExecReply { ok: true, output: run_extension_command(cell, fx, active_plugins(fx, "").plugins.view_of(), id, body.args_json)? }
         } catch {
             agent.CommandError { message, .. } => CommandExecReply { ok: false, error: message }
             agent.ToolError { message, .. } => CommandExecReply { ok: false, error: message }
@@ -1167,14 +1167,17 @@ priv fn find_command(plugins: [agent.PluginManifest], id: str) -> (agent.PluginM
 
 /// Runs a command with a JSON object of arguments: in a `lua` plugin the function of its name, with `_` for `-`, and
 /// otherwise the plugin's entrypoint with a [[CommandPayload]]. It gets the vault secrets its hooks and tools get.
-priv fn run_extension_command(fx: FalqRuntime, plugins: [agent.PluginManifest], id: str, args_json: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { agent.CommandError, agent.ToolError } {
+priv fn run_extension_command(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, fx: FalqRuntime, plugins: [agent.PluginManifest], id: str, args_json: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } fails { agent.CommandError, agent.ToolError } {
     let (p, name) = find_command(plugins, id)?
     if !((try std.json.Value.parse(args_json)) is .Ok(args) && args.is_object()) {
         fail agent.CommandError { id: id.clone(), message: "'args_json' must be a JSON object" }
     }
     let vault_env = plugin_manifest_vault_env(fx, p)
     if p.kind == "lua" {
-        return provide { StorePluginKv(fx.db) } { fx.lua_plugins.call_tool(p, name.replace("-", "_"), args_json, vault_env)? }
+        let idle_job = agent.TurnJob { turn_id: "", thread_id: "", op_id: "", prompt: "" }
+        return provide { StorePluginKv(fx.db), FalqExtensionHost(cell, idle_job, "") } {
+            fx.lua_plugins.call_tool(p, name.replace("-", "_"), args_json, vault_env)?
+        }
     }
     if p.entrypoint.is_empty() {
         fail agent.CommandError { id: id.clone(), message: "extension '${p.id}' has no entrypoint to run '${name}' with" }

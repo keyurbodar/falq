@@ -893,12 +893,8 @@ priv fn installed_extensions(fx: FalqRuntime, cwd: str) -> Vec<agent.ExtensionMa
     }
 }
 
-priv fn with_stored_plugins(extensions: [agent.ExtensionManifest], stored: [agent.PluginManifest]) -> Vec<agent.PluginManifest> needs { std.sys.Fs } {
-    let found = [agent.PluginManifest {
-        settings_json: e.settings_json.clone(),
-        fail_mode: if e.hooks.is_empty() { "open" } else { agent.extension_fail_mode(e.path) },
-        ..e.to_plugin_manifest()
-    } for e in extensions]
+priv fn with_stored_plugins(extensions: [agent.ExtensionManifest], stored: [agent.PluginManifest]) -> Vec<agent.PluginManifest> {
+    let found = [e.to_plugin_manifest() for e in extensions]
     agent.merge_plugins(found.view_of(), stored)
 }
 

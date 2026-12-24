@@ -374,17 +374,6 @@ pub fn parse_plugin_toml(raw: str, plugin_dir: str) -> PluginManifest fails { Co
     }
 }
 
-/// The `fail_mode` in the manifest of the extension at `path`; `open` for a lone script, which has none. `closed` when
-/// the manifest does not load, since what guards the tools may have asked for that.
-pub fn extension_fail_mode(path: str) -> str needs { std.sys.Fs } {
-    let .Some(file) = manifest_file(path) else { return "open" }
-    try {
-        parse_plugin_toml(std.sys.Fs.read_text(file)?, path)?.fail_mode
-    } catch {
-        std.sys.IoError { .. } | std.Malformed { .. } | CommandError { .. } => "closed"
-    }
-}
-
 /// Puts `m` in the place of the manifest with its id, or at the end.
 priv fn put_plugin(mut out: Vec<PluginManifest>, m: PluginManifest) {
     for i in 0u64..out.len() {

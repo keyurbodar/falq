@@ -251,16 +251,4 @@ test "fail_mode is open or closed, and an extension's comes from its manifest" {
     }
     // Manifests stored before there was a fail_mode still load.
     assert std.json.decode<PluginManifest>("{\"id\":\"x\",\"name\":\"x\"}")? == PluginManifest { id: "x", name: "x", fail_mode: "open", settings_json: "{}" }
-    provide { std.sys.Host } {
-        let td = std.r#test.TempDir.with_prefix("falq-fail-mode")?
-        defer { td.close() ?? () }
-        let dir = td.path()
-        assert extension_fail_mode(dir) == "open" && extension_fail_mode("${dir}/lone.lua") == "open"
-        std.sys.write_text("${dir}/plugin.toml", "id = \"x\"\nfail_mode = \"open\"")?
-        assert extension_fail_mode(dir) == "open"
-        std.sys.write_text("${dir}/extension.toml", "id = \"x\"\nfail_mode = \"closed\"")?
-        assert extension_fail_mode(dir) == "closed"
-        std.sys.write_text("${dir}/extension.toml", "id = ")?
-        assert extension_fail_mode(dir) == "closed"
-    }
 }

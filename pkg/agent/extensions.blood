@@ -59,6 +59,8 @@ pub fn ExtensionManifest.to_plugin_manifest(e: ExtensionManifest) -> PluginManif
         tools: e.tools.clone(),
         enabled: e.enabled,
         source: e.source.clone(),
+        fail_mode: e.fail_mode.clone(),
+        settings_json: e.settings_json.clone(),
     }
 }
 

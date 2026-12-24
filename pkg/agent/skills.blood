@@ -1,0 +1,402 @@
+/// Skills: `SKILL.md` files with YAML frontmatter, discovered from project and home skill
+/// directories, listed in a compact index for the model, and read in full on demand.
+namespace agent
+
+priv const SKILL_FILE: str = "SKILL.md"
+priv const SKILL_NAME_MAX: u64 = 64u64
+
+@derive(std.Json, Eq, Show)
+pub struct SkillMeta {
+    pub name: str
+    pub description: str = ""
+    /// The `SKILL.md` file this skill was read from.
+    pub path: str = ""
+    /// The directory holding `path`.
+    pub base_dir: str = ""
+    /// The skills root it was found under.
+    pub source: str = ""
+    /// Left out of the index, though still readable by name.
+    pub hide: bool = false
+    pub globs: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SkillDoc {
+    pub meta: SkillMeta
+    pub body: str
+}
+
+priv struct Frontmatter {
+    pub yaml: str
+    pub body: str
+}
+
+/// Splits `---\n...\n---\n` off the front of `raw`, or `.None` when it has no closed block.
+priv fn split_frontmatter(raw: str) -> Option<Frontmatter> {
+    let open: u64 = if raw.starts_with("---\n") { 4u64 } else if raw.starts_with("---\r\n") { 5u64 } else { return .None }
+    let rest = raw[open..raw.len()].clone()
+    // An empty block: the closing fence comes straight after the opening one.
+    if rest.starts_with("---") {
+        let after = rest[3u64..rest.len()].clone()
+        return .Some(Frontmatter { yaml: "", body: strip_fence_eol(after) })
+    }
+    let at = rest.find("\n---") catch { NotFound => return .None }
+    let yaml = rest[0u64..at].clone()
+    let after = rest[at + 4u64..rest.len()].clone()
+    .Some(Frontmatter { yaml: yaml, body: strip_fence_eol(after) })
+}
+
+/// Drops the rest of the closing fence's line.
+priv fn strip_fence_eol(after: str) -> str {
+    if after.is_empty() {
+        return ""
+    }
+    let nl = after.find("\n") catch { NotFound => return if after.trim().is_empty() { "" } else { after.clone() } }
+    if !after[0u64..nl].trim().is_empty() {
+        return after.clone()
+    }
+    after[nl + 1u64..after.len()].clone()
+}
+
+priv fn path_leaf(p: str) -> str {
+    let trimmed = p.trim()
+    let end: u64 = loop (e: u64 = trimmed.len()) {
+        if e > 0u64 && trimmed.byte(e - 1u64) == '/' {
+            continue(e - 1u64)
+        }
+        break e
+    }
+    let start: u64 = loop (s: u64 = end) {
+        if s > 0u64 && trimmed.byte(s - 1u64) != '/' {
+            continue(s - 1u64)
+        }
+        break s
+    }
+    trimmed[start..end].clone()
+}
+
+priv fn path_dir(p: str) -> str {
+    std.path.parent(p) ?? ""
+}
+
+/// The parent directory's name for a `SKILL.md`, else the file's stem.
+priv fn default_skill_name(path: str) -> str {
+    if path.is_empty() {
+        return ""
+    }
+    let leaf = path_leaf(path)
+    if leaf == SKILL_FILE {
+        let dir = path_dir(path)
+        if !dir.is_empty() {
+            return path_leaf(dir)
+        }
+        return ""
+    }
+    let dot = leaf.find(".") catch { NotFound => return leaf }
+    if dot == 0u64 {
+        return leaf
+    }
+    leaf[0u64..dot].clone()
+}
+
+priv fn yaml_str(doc: yaml.Doc, node: yaml.NodeId, key: str) -> Option<str> {
+    let .Some(id) = doc.get(node, key) else { return .None }
+    let .Some(target) = doc.resolve(id) else { return .None }
+    if doc.kind(target) != yaml.NodeKind.Scalar {
+        return .None
+    }
+    doc.as_str(target)
+}
+
+priv fn yaml_str_list(doc: yaml.Doc, node: yaml.NodeId, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(id) = doc.get(node, key) else { return out }
+    let .Some(target) = doc.resolve(id) else { return out }
+    let kind = doc.kind(target)
+    if kind == yaml.NodeKind.Scalar {
+        if doc.as_str(target) is .Some(s) {
+            let t = s.trim()
+            if !t.is_empty() {
+                out.push(t)
+            }
+        }
+        return out
+    }
+    if kind != yaml.NodeKind.Seq {
+        return out
+    }
+    let cur = doc.first_child(target)
+    while cur is .Some(child) {
+        if doc.resolve(child) is .Some(item) {
+            if doc.kind(item) == yaml.NodeKind.Scalar {
+                if doc.as_str(item) is .Some(s) {
+                    let t = s.trim()
+                    if !t.is_empty() {
+                        out.push(t)
+                    }
+                }
+            }
+        }
+        cur = doc.next_sibling(child)
+    }
+    out
+}
+
+priv fn yaml_truthy(v: str) -> bool {
+    let t = v.trim()
+    t == "true" || t == "True" || t == "TRUE" || t == "yes" || t == "on"
+}
+
+/// Reads a skill file. Frontmatter is optional; when it is missing or malformed the whole text
+/// is the body and the name comes from the path.
+pub fn parse_skill_markdown(raw: str, path: str = "", source: str = "") -> SkillDoc {
+    let meta = SkillMeta {
+        name: default_skill_name(path),
+        path: path.clone(),
+        base_dir: if path.is_empty() { "" } else { path_dir(path) },
+        source: source.clone(),
+    }
+    let .Some(fm) = split_frontmatter(raw) else { return SkillDoc { meta: meta, body: raw.clone() } }
+    if fm.yaml.trim().is_empty() {
+        return SkillDoc { meta: meta, body: fm.body }
+    }
+    let doc = yaml.Doc.parse(fm.yaml) catch { yaml.Error { .. } => return SkillDoc { meta: meta, body: raw.clone() } }
+    let .Some(root0) = doc.doc_root(0u64) else { return SkillDoc { meta: meta, body: fm.body } }
+    let root = doc.resolve(root0) ?? root0
+    if doc.kind(root) != yaml.NodeKind.Map {
+        return SkillDoc { meta: meta, body: raw.clone() }
+    }
+    if yaml_str(doc, root, "name") is .Some(n) {
+        let t = n.trim()
+        if !t.is_empty() {
+            meta.name = t
+        }
+    }
+    if yaml_str(doc, root, "description") is .Some(d) {
+        meta.description = d.trim()
+    }
+    if yaml_str(doc, root, "hide") is .Some(h) {
+        meta.hide = yaml_truthy(h)
+    }
+    meta.globs = yaml_str_list(doc, root, "globs")
+    SkillDoc { meta: meta, body: fm.body }
+}
+
+/// The skill roots in priority order: project dirs, then `extra_dirs`, then home dirs.
+priv fn skill_roots(cwd: str, extra_dirs: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+    let roots: Vec<str> = []
+    if !cwd.is_empty() {
+        roots.push(std.path.join(cwd, ".falq/skills"))
+        roots.push(std.path.join(cwd, ".agents/skills"))
+        roots.push(std.path.join(cwd, ".claude/skills"))
+    }
+    for d in extra_dirs {
+        if !d.trim().is_empty() {
+            roots.push(d.trim())
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            roots.push(std.path.join(home, ".falq/skills"))
+            roots.push(std.path.join(home, ".agents/skills"))
+        }
+    }
+    roots
+}
+
+priv fn load_skill_file(path: str, source: str) -> Option<SkillDoc> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    let d = parse_skill_markdown(raw, path, source)
+    if d.meta.name.is_empty() {
+        return .None
+    }
+    .Some(d)
+}
+
+/// The `SKILL.md` files directly inside each subdirectory of `root`, in name order.
+priv fn skill_files_in(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => return out }
+    for e in entries {
+        if e.kind == std.sys.FileKind.Dir || e.kind == std.sys.FileKind.Symlink {
+            let f = std.path.join(std.path.join(root, e.name), SKILL_FILE)
+            let present = std.sys.Fs.exists(f) ?? false
+            if present {
+                out.push(f)
+            }
+        }
+    }
+    out
+}
+
+priv fn discover_skill_docs(cwd: str, extra_dirs: Vec<str>) -> Vec<SkillDoc> needs { std.sys.Fs, std.sys.Env } {
+    let seen: Set<str> = Set.new()
+    let docs: Vec<SkillDoc> = []
+    for root in skill_roots(cwd, extra_dirs) {
+        for f in skill_files_in(root) {
+            if load_skill_file(f, root) is .Some(d) {
+                if seen.insert(d.meta.name.clone()) {
+                    docs.push(d)
+                }
+            }
+        }
+    }
+    docs
+}
+
+/// Every skill under the skill roots, one per name (the first root wins), sorted by name.
+pub fn discover_skills(cwd: str, extra_dirs: Vec<str> = []) -> Vec<SkillMeta> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<SkillMeta> = []
+    for d in discover_skill_docs(cwd, extra_dirs) {
+        out.push(d.meta.clone())
+    }
+    out.sort_by { a, b =>
+        if a.name < b.name { .Less } else if a.name > b.name { .Greater } else { .Equal }
+    }
+    out
+}
+
+/// `<skills>` with one `- name: description` line per visible skill, or `""` when none is.
+pub fn render_skills_index(skills: [SkillMeta]) -> str {
+    let s = ""
+    for k in skills {
+        if k.hide {
+            continue
+        }
+        if s.is_empty() {
+            s.push("<skills>\n")
+        }
+        let desc = k.description.replace("\n", " ").trim()
+        if desc.is_empty() {
+            s.push("- ${k.name}\n")
+        } else {
+            s.push("- ${k.name}: ${desc}\n")
+        }
+    }
+    if !s.is_empty() {
+        s.push("</skills>")
+    }
+    s
+}
+
+/// `skill://foo`, `/skill:foo`, `skill:foo` and `foo` all name `foo`.
+pub fn resolve_skill_name(name_or_uri: str) -> str {
+    let t = name_or_uri.trim()
+    let rest = if t.starts_with("skill://") {
+        t[8u64..t.len()].clone()
+    } else if t.starts_with("/skill:") {
+        t[7u64..t.len()].clone()
+    } else if t.starts_with("skill:") {
+        t[6u64..t.len()].clone()
+    } else {
+        t
+    }
+    let r = rest.trim()
+    let end: u64 = loop (e: u64 = r.len()) {
+        if e > 0u64 && r.byte(e - 1u64) == '/' {
+            continue(e - 1u64)
+        }
+        break e
+    }
+    r[0u64..end].clone()
+}
+
+/// The full skill named `name_or_uri`, hidden ones included.
+pub fn read_skill(cwd: str, name_or_uri: str, extra_dirs: Vec<str> = []) -> SkillDoc needs { std.sys.Fs, std.sys.Env } fails { ToolError } {
+    let name = resolve_skill_name(name_or_uri)
+    if name.is_empty() {
+        fail ToolError { tool: "read_skill", message: "skill name is empty" }
+    }
+    for d in discover_skill_docs(cwd, extra_dirs) {
+        if d.meta.name == name {
+            return d.clone()
+        }
+    }
+    fail ToolError { tool: "read_skill", message: "unknown skill: ${name}" }
+}
+
+priv fn skill_name_error(name: str) -> Option<str> {
+    if name.is_empty() {
+        return .Some("skill name is empty")
+    }
+    if name.len() > SKILL_NAME_MAX {
+        return .Some("skill name is longer than ${SKILL_NAME_MAX} characters")
+    }
+    if name.contains("..") || name.contains("/") || name.contains("\\") {
+        return .Some("skill name must not contain '..', '/' or '\\'")
+    }
+    for i in 0u64..name.len() {
+        let c = name.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+        if !ok {
+            return .Some("skill name may only use a-z, 0-9, '-' and '_'")
+        }
+    }
+    .None
+}
+
+/// A YAML double-quoted scalar; JSON string escapes are valid YAML.
+priv fn yaml_quote(s: str) -> str {
+    std.json.encode(s)
+}
+
+priv fn render_skill_file(name: str, description: str, body: str, hide: bool) -> str {
+    let out = "---\nname: ${name}\ndescription: ${yaml_quote(description)}\n"
+    if hide {
+        out.push("hide: true\n")
+    }
+    out.push("---\n")
+    out.push(body)
+    if !body.ends_with("\n") {
+        out.push("\n")
+    }
+    out
+}
+
+/// What [[manage_skill]] writes, or removes when `delete` is set.
+@derive(std.Json, Eq, Show)
+pub struct ManageSkillRequest {
+    pub name: str
+    pub description: str = ""
+    pub body: str = ""
+    pub hide: bool = false
+    pub delete: bool = false
+}
+
+/// Writes `<base_dir>/<name>/SKILL.md`, or deletes that skill when `req.delete` is set. Answers a
+/// one-line summary of what it did.
+pub fn manage_skill(base_dir: str, req: ManageSkillRequest) -> str needs { std.sys.Fs } fails { ToolError } {
+    let name = req.name.clone()
+    if skill_name_error(name) is .Some(why) {
+        fail ToolError { tool: "manage_skill", message: why }
+    }
+    if base_dir.trim().is_empty() {
+        fail ToolError { tool: "manage_skill", message: "skill base directory is empty" }
+    }
+    let dir = std.path.join(base_dir, name)
+    let file = std.path.join(dir, SKILL_FILE)
+    if req.delete {
+        let present = std.sys.Fs.exists(file) catch {
+            std.sys.IoError { .. } => fail ToolError { tool: "manage_skill", message: "cannot inspect ${file}" }
+        }
+        if !present {
+            fail ToolError { tool: "manage_skill", message: "unknown skill: ${name}" }
+        }
+        std.sys.Fs.remove_tree(dir) catch {
+            std.sys.IoError { .. } => fail ToolError { tool: "manage_skill", message: "cannot delete ${dir}" }
+        }
+        return "deleted skill ${name}"
+    }
+    let existed = std.sys.Fs.exists(file) ?? false
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { .. } => fail ToolError { tool: "manage_skill", message: "cannot create ${dir}" }
+    }
+    let text = render_skill_file(name, req.description, req.body, req.hide)
+    std.sys.Fs.write_atomic(file, std.bytes.of_str(text).view_of()) catch {
+        std.sys.IoError { .. } => fail ToolError { tool: "manage_skill", message: "cannot write ${file}" }
+    }
+    if existed { "updated skill ${name}" } else { "created skill ${name}" }
+}

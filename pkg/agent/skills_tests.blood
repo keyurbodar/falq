@@ -1,0 +1,242 @@
+namespace agent
+
+/// An environment whose only variable is `HOME`, so discovery never sees the real home skills.
+priv layer SkillsHomeEnv(home: str): std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        if name == "HOME" { .Some(home.clone()) } else { .None }
+    }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        if name == "HOME" {
+            let b = std.bytes.Bytes.new()
+            b.push_str(home)
+            .Some(b)
+        } else {
+            .None
+        }
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "test" }
+}
+
+priv fn put_skill(root: str, dir: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${root}/${dir}")?
+    std.sys.write_text("${root}/${dir}/SKILL.md", text)?
+}
+
+priv fn skill_names(skills: [SkillMeta]) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in skills {
+        out.push(s.name.clone())
+    }
+    out
+}
+
+test "frontmatter yields name, description, hide and globs, and the body follows the fence" {
+    let raw = "---\nname: deploy\ndescription: Ship the app to prod\nhide: true\nglobs:\n  - \"*.blood\"\n  - src/**\n---\n# Deploy\nRun it.\n"
+    let d = parse_skill_markdown(raw, "/x/skills/other/SKILL.md", "/x/skills")
+    assert d.meta.name == "deploy"
+    assert d.meta.description == "Ship the app to prod"
+    assert d.meta.hide
+    assert d.meta.globs == ["*.blood", "src/**"]
+    assert d.meta.path == "/x/skills/other/SKILL.md"
+    assert d.meta.base_dir == "/x/skills/other"
+    assert d.meta.source == "/x/skills"
+    assert d.body == "# Deploy\nRun it.\n"
+
+    let one_glob = parse_skill_markdown("---\nname: g\nglobs: \"*.md\"\nhide: false\n---\nbody", "", "")
+    assert one_glob.meta.globs == ["*.md"] && !one_glob.meta.hide && one_glob.body == "body"
+
+    let crlf = parse_skill_markdown("---\r\nname: win\r\ndescription: crlf\r\n---\r\nhello", "", "")
+    assert crlf.meta.name == "win" && crlf.meta.description == "crlf"
+}
+
+test "missing or malformed frontmatter falls back to the path for the name and keeps the text" {
+    let plain = parse_skill_markdown("# Just text\n", "/r/skills/lint-fix/SKILL.md", "")
+    assert plain.meta.name == "lint-fix"
+    assert plain.meta.description == "" && !plain.meta.hide
+    assert plain.body == "# Just text\n"
+
+    let stem = parse_skill_markdown("hello", "/r/notes/review.md", "")
+    assert stem.meta.name == "review"
+
+    let unclosed = parse_skill_markdown("---\nname: x\nno fence\n", "/r/skills/open/SKILL.md", "")
+    assert unclosed.meta.name == "open"
+    assert unclosed.body == "---\nname: x\nno fence\n"
+
+    let bad = parse_skill_markdown("---\nname: [unclosed\n---\nbody\n", "/r/skills/bad/SKILL.md", "")
+    assert bad.meta.name == "bad"
+
+    let not_map = parse_skill_markdown("---\n- a\n- b\n---\nbody\n", "/r/skills/seq/SKILL.md", "")
+    assert not_map.meta.name == "seq"
+
+    let empty = parse_skill_markdown("---\n---\nbody\n", "/r/skills/empty/SKILL.md", "")
+    assert empty.meta.name == "empty" && empty.body == "body\n"
+
+    let no_path = parse_skill_markdown("text", "", "")
+    assert no_path.meta.name == "" && no_path.body == "text"
+}
+
+test "skill names normalize from skill:// and /skill: forms" {
+    assert resolve_skill_name("skill://foo") == "foo"
+    assert resolve_skill_name("/skill:foo") == "foo"
+    assert resolve_skill_name("skill:foo") == "foo"
+    assert resolve_skill_name("  foo  ") == "foo"
+    assert resolve_skill_name("skill://foo/") == "foo"
+    assert resolve_skill_name("") == ""
+}
+
+test "the index lists visible skills only and is empty when none is visible" {
+    let skills: Vec<SkillMeta> = [
+        SkillMeta { name: "alpha", description: "First\nline" },
+        SkillMeta { name: "secret", description: "hidden", hide: true },
+        SkillMeta { name: "beta" },
+    ]
+    assert render_skills_index(skills.view_of()) == "<skills>\n- alpha: First line\n- beta\n</skills>"
+    let hidden: Vec<SkillMeta> = [SkillMeta { name: "secret", hide: true }]
+    assert render_skills_index(hidden.view_of()) == ""
+    let none: Vec<SkillMeta> = []
+    assert render_skills_index(none.view_of()) == ""
+}
+
+test "discovery walks project, extra and home dirs in priority order, dedups by name and sorts" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-skills")?
+        defer { td.close() ?? () }
+        let cwd = "${td.path()}/proj"
+        let home = "${td.path()}/home"
+        let extra = "${td.path()}/extra"
+        put_skill("${cwd}/.falq/skills", "shared", "---\nname: shared\ndescription: from falq\n---\nfalq body\n")?
+        put_skill("${cwd}/.agents/skills", "shared", "---\nname: shared\ndescription: from agents\n---\n")?
+        put_skill("${cwd}/.agents/skills", "zeta", "---\ndescription: last\n---\n")?
+        put_skill("${cwd}/.claude/skills", "claude-only", "---\nname: claude-only\ndescription: c\n---\n")?
+        put_skill("${cwd}/.claude/skills", "renamed-dir", "---\nname: shared\ndescription: from claude\n---\n")?
+        put_skill(extra, "extra-one", "---\nname: extra-one\ndescription: e\n---\n")?
+        put_skill(extra, "claude-only", "---\nname: claude-only\ndescription: from extra\n---\n")?
+        put_skill("${home}/.falq/skills", "home-falq", "---\nname: home-falq\n---\n")?
+        put_skill("${home}/.agents/skills", "home-agents", "no frontmatter\n")?
+        put_skill("${home}/.agents/skills", "extra-one", "---\nname: extra-one\ndescription: from home\n---\n")?
+        // A directory without SKILL.md, and a stray file, are ignored.
+        std.sys.Fs.make_dir_all("${cwd}/.falq/skills/empty-dir")?
+        std.sys.write_text("${cwd}/.falq/skills/README.md", "not a skill")?
+
+        provide { SkillsHomeEnv(home) } {
+            let extras: Vec<str> = [extra]
+            let found = discover_skills(cwd, extras)
+            assert skill_names(found.view_of()) == ["claude-only", "extra-one", "home-agents", "home-falq", "shared", "zeta"]
+            for s in found {
+                if s.name == "shared" {
+                    assert s.description == "from falq"
+                    assert s.source == "${cwd}/.falq/skills"
+                    assert s.path == "${cwd}/.falq/skills/shared/SKILL.md"
+                    assert s.base_dir == "${cwd}/.falq/skills/shared"
+                }
+                if s.name == "claude-only" {
+                    assert s.description == "c"
+                }
+                if s.name == "extra-one" {
+                    assert s.description == "e"
+                }
+            }
+
+            let without_extra = discover_skills(cwd)
+            assert skill_names(without_extra.view_of()) == ["claude-only", "extra-one", "home-agents", "home-falq", "shared", "zeta"]
+            for s in without_extra {
+                if s.name == "extra-one" {
+                    assert s.description == "from home"
+                }
+            }
+
+            let empty = discover_skills("${td.path()}/nowhere")
+            assert skill_names(empty.view_of()) == ["extra-one", "home-agents", "home-falq"]
+        }
+    }
+}
+
+test "hidden skills stay out of the index but read by name, skill:// and /skill:" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-skills-hide")?
+        defer { td.close() ?? () }
+        let cwd = td.path()
+        put_skill("${cwd}/.falq/skills", "visible", "---\nname: visible\ndescription: shown\n---\nseen\n")?
+        put_skill("${cwd}/.falq/skills", "quiet", "---\nname: quiet\ndescription: secret\nhide: true\n---\nhidden body\n")?
+        provide { SkillsHomeEnv("${cwd}/no-home") } {
+            let found = discover_skills(cwd)
+            assert found.len() == 2u64
+            assert render_skills_index(found.view_of()) == "<skills>\n- visible: shown\n</skills>"
+
+            let by_uri = read_skill(cwd, "skill://quiet")?
+            assert by_uri.meta.hide && by_uri.body == "hidden body\n"
+            let by_slash = read_skill(cwd, "/skill:quiet")?
+            assert by_slash.body == "hidden body\n"
+            let by_name = read_skill(cwd, "visible")?
+            assert by_name.meta.description == "shown" && by_name.body == "seen\n"
+
+            let missing: Result<SkillDoc, ToolError> = try read_skill(cwd, "skill://nope")
+            assert missing.is_err()
+            let blank: Result<SkillDoc, ToolError> = try read_skill(cwd, "skill://")
+            assert blank.is_err()
+        }
+    }
+}
+
+test "manage_skill creates, updates and deletes a skill that discovery and read_skill then see" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-skills-manage")?
+        defer { td.close() ?? () }
+        let cwd = td.path()
+        let base = "${cwd}/.falq/skills"
+        provide { SkillsHomeEnv("${cwd}/no-home") } {
+            let created = manage_skill(base, ManageSkillRequest { name: "my-skill_1", description: "Does: things \"quoted\"", body: "# Title\nStep one." })?
+            assert created == "created skill my-skill_1"
+            let raw = std.sys.Fs.read_text("${base}/my-skill_1/SKILL.md")?
+            assert raw.starts_with("---\nname: my-skill_1\n")
+            let first = read_skill(cwd, "skill://my-skill_1")?
+            assert first.meta.description == "Does: things \"quoted\""
+            assert !first.meta.hide
+            assert first.body == "# Title\nStep one.\n"
+
+            let updated = manage_skill(base, ManageSkillRequest { name: "my-skill_1", description: "Now hidden", body: "New body\n", hide: true })?
+            assert updated == "updated skill my-skill_1"
+            let second = read_skill(cwd, "/skill:my-skill_1")?
+            assert second.meta.hide && second.meta.description == "Now hidden"
+            assert second.body == "New body\n"
+            assert render_skills_index(discover_skills(cwd).view_of()) == ""
+
+            let deleted = manage_skill(base, ManageSkillRequest { name: "my-skill_1", delete: true })?
+            assert deleted == "deleted skill my-skill_1"
+            assert !std.sys.Fs.exists("${base}/my-skill_1")?
+            assert discover_skills(cwd).is_empty()
+            let gone: Result<str, ToolError> = try manage_skill(base, ManageSkillRequest { name: "my-skill_1", delete: true })
+            assert gone.is_err()
+        }
+    }
+}
+
+test "manage_skill rejects names that could escape the skills directory" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-skills-traversal")?
+        defer { td.close() ?? () }
+        let base = "${td.path()}/skills"
+        let long = ""
+        for _ in 0u64..65u64 {
+            long.push("a")
+        }
+        let bad: Vec<str> = ["", "..", "../evil", "a/b", "a\\b", "/abs", "Upper", "sp ace", "dot.name", "x..y", long.clone()]
+        for name in bad {
+            let r: Result<str, ToolError> = try manage_skill(base, ManageSkillRequest { name: name.clone(), description: "d", body: "b" })
+            assert r.is_err()
+            let r_del: Result<str, ToolError> = try manage_skill(base, ManageSkillRequest { name: name.clone(), delete: true })
+            assert r_del.is_err()
+        }
+        assert !std.sys.Fs.exists(base)?
+        assert !std.sys.Fs.exists("${td.path()}/evil")?
+
+        let max = long[0u64..64u64].clone()
+        let ok = manage_skill(base, ManageSkillRequest { name: max.clone(), description: "d", body: "b" })?
+        assert ok == "created skill ${max}"
+        let empty_base: Result<str, ToolError> = try manage_skill("", ManageSkillRequest { name: "fine", body: "b" })
+        assert empty_base.is_err()
+    }
+}

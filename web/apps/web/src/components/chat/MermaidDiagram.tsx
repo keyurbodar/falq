@@ -1,14 +1,28 @@
 import DOMPurify from "dompurify";
 import type { DiagramType, MathResolver } from "pele/lazy";
 import { T, useGT, Var } from "gt-react";
-import { use, useState } from "react";
+import { type ReactNode, use, useMemo, useState } from "react";
 
 import { serializeCodeBlockToMarkdown } from "@t3tools/shared/markdownClipboard";
-import { bloodRenderMermaidSvg } from "../../lib/falqCompute";
+import { useRenderedAppearance } from "../../hooks/useTheme";
+import { bloodRenderMermaidSvg, initFalqCompute } from "../../lib/falqCompute";
 import { Button } from "../ui/button";
 
 type Pele = typeof import("pele/lazy");
 type PeleLoad = { readonly status: "loaded"; readonly pele: Pele } | { readonly status: "failed" };
+
+// Held here because `use` needs the same promise on every render, even after a failed load.
+let bloodLoad: Promise<unknown> | null = null;
+
+/** Blood draws flowcharts; `null` leaves the other diagram types, math and errors to Pele. */
+function useFlowchartSvg(source: string): string | null {
+  const dark = useRenderedAppearance() === "dark";
+  use((bloodLoad ??= initFalqCompute()));
+  return useMemo(
+    () => (source.includes("$$") ? null : bloodRenderMermaidSvg(source, dark)),
+    [source, dark],
+  );
+}
 
 let coreLoad: Promise<PeleLoad> | null = null;
 // Each diagram type is its own chunk, so a chat with one flowchart loads only
@@ -160,12 +174,13 @@ let purifier: ReturnType<typeof DOMPurify> | null = null;
 // could navigate, run script, or fetch remote content.
 function sanitizeDiagramSvg(svg: string): Node {
   purifier ??= DOMPurify(window);
-  return purifier.sanitize(svg, {
+  const fragment = purifier.sanitize(svg, {
     FORBID_ATTR: ["href", "xlink:href", "src", "srcset"],
     FORBID_TAGS: ["a", "image", "foreignObject", "style"],
     USE_PROFILES: { svg: true, svgFilters: true },
     RETURN_DOM_FRAGMENT: true,
   });
+  return fragment ?? document.createDocumentFragment();
 }
 
 // Pele puts MathML labels in a <foreignObject> with an HTML <div> around them.
@@ -228,6 +243,28 @@ export function MermaidDiagram({
   source: string;
   onExpand: (imageUrl: string) => void;
 }) {
+  const trimmedSource = source.trim();
+  const flowchart = useFlowchartSvg(trimmedSource);
+  if (flowchart === null) return <PeleDiagram source={source} onExpand={onExpand} />;
+  return (
+    <DiagramFrame source={source} onExpand={onExpand}>
+      <span
+        ref={(container) => {
+          container?.replaceChildren(sanitizeDiagramSvg(flowchart));
+        }}
+        className="flex w-full justify-center"
+      />
+    </DiagramFrame>
+  );
+}
+
+function PeleDiagram({
+  source,
+  onExpand,
+}: {
+  source: string;
+  onExpand: (imageUrl: string) => void;
+}) {
   const gt = useGT();
   const [, setAttempt] = useState(0);
   const [renderError, setRenderError] = useState<string | null>(null);
@@ -239,17 +276,6 @@ export function MermaidDiagram({
 
   // Re-created, and so remounted, whenever the renderer, math support or source changes.
   const mountDiagram = (container: HTMLSpanElement) => {
-    if (!trimmedSource.includes("$$")) {
-      const isDark = document.documentElement.classList.contains("dark");
-      const bloodSvg = bloodRenderMermaidSvg(trimmedSource, isDark);
-      if (bloodSvg) {
-        container.innerHTML = sanitizeDiagramSvg(bloodSvg);
-        setRenderError(null);
-        return () => {
-          container.innerHTML = "";
-        };
-      }
-    }
     if (load.status !== "loaded") return;
     const mounted = load.pele.mount(container, trimmedSource, {
       links: false,
@@ -282,23 +308,42 @@ export function MermaidDiagram({
   }
 
   return (
+    <DiagramFrame source={source} onExpand={onExpand} error={renderError}>
+      <span ref={mountDiagram} className="flex w-full justify-center" />
+    </DiagramFrame>
+  );
+}
+
+function DiagramFrame({
+  source,
+  onExpand,
+  error = null,
+  children,
+}: {
+  source: string;
+  onExpand: (imageUrl: string) => void;
+  error?: string | null;
+  children: ReactNode;
+}) {
+  const gt = useGT();
+  return (
     <div
       className="chat-markdown-mermaid overflow-x-auto"
       data-markdown-mermaid=""
       data-markdown-copy={serializeCodeBlockToMarkdown(source, "mermaid")}
     >
-      {renderError ? <DiagramError message={renderError} source={source} /> : null}
+      {error ? <DiagramError message={error} source={source} /> : null}
       <button
         type="button"
         aria-label={gt`Expand diagram`}
-        hidden={renderError !== null}
+        hidden={error !== null}
         className="block w-full cursor-zoom-in rounded-md focus-visible:outline-2 focus-visible:outline-ring"
         onClick={(event) => {
           const svg = event.currentTarget.querySelector("svg");
           if (svg) onExpand(diagramImageUrl(svg));
         }}
       >
-        <span ref={mountDiagram} className="flex w-full justify-center" />
+        {children}
       </button>
     </div>
   );

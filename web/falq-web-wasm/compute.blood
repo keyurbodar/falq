@@ -1,88 +1,89 @@
+/// Compute kernels the web client calls through WebAssembly: a terminal grid with per-row dirty
+/// tracking, batched fuzzy ranking, unified diffs, Mermaid SVG and ANSI stripping.
 namespace falq_web_wasm
 
-pub const FALQ_WASM_ABI_VERSION: u32 = 1u32
+pub const FALQ_WASM_ABI_VERSION: u32 = 2u32
 pub const FALQ_ERR_OVERFLOW: i64 = -1i64
 pub const FALQ_ERR_PARSE: i64 = -2i64
 pub const FALQ_ERR_HANDLE: i64 = -3i64
 
+/// `u32` words per packed cell: `[codepoint, fg, bg, attrs_and_width]`.
+///
+/// Colors are `tag << 24 | value`: tag 0 is the theme default, 1 and 2 a palette index, 3 `0xRRGGBB`.
+/// The last word holds `vt.ATTR_*` in bits 0..16, the `vt.WIDE_*` width in bits 16..18, and `CELL_*`.
+pub const CELL_WORDS: u64 = 4u64
+/// The cell is a multi-scalar cluster; the first word is its base and `falq_vt_grapheme` has the rest.
+pub const CELL_GRAPHEME: u32 = 1u32 << 18u32
+/// On a row's first cell: the row soft-wraps onto the next one.
+pub const CELL_ROW_WRAPS: u32 = 1u32 << 19u32
+/// On a row's first cell: the row continues the one above it.
+pub const CELL_ROW_CONTINUES: u32 = 1u32 << 20u32
+
+/// `u32` words in a frame's metadata: cols, rows, cursor x, cursor y (`u32.MAX` when scrolled away),
+/// cursor visible, cursor style (0 bar, 1 block, 2 underline), scrollback rows, rows scrolled up
+/// from the bottom, and `FLAG_*` bits.
+pub const META_WORDS: u64 = 9u64
+pub const FLAG_APP_CURSOR_KEYS: u32 = 1u32
+pub const FLAG_MOUSE_TRACKING: u32 = 2u32
+pub const FLAG_BRACKETED_PASTE: u32 = 4u32
+pub const FLAG_SYNC_OUTPUT: u32 = 8u32
+pub const FLAG_ALT_SCREEN: u32 = 16u32
+pub const FLAG_DIRTY_ALL: u32 = 32u32
+pub const FLAG_MOUSE_ANY_EVENT: u32 = 64u32
+pub const FLAG_CURSOR_BLINK: u32 = 128u32
+/// `falq_vt_encode_mouse` takes pixels instead of cells (DEC mode 1016).
+pub const FLAG_MOUSE_PIXELS: u32 = 256u32
+pub const FLAG_FOCUS_EVENTS: u32 = 512u32
+
 priv struct VtHandle {
     priv term: vt.Terminal
+    /// The cells the host last read, so a row rewritten with the same content stays clean.
+    priv shown: Vec<u32>
+    priv keys: Vec<vt.RowKey>
+    priv dirty: Vec<u8>
+    priv row: Vec<u32>
+    priv shown_cols: u64
+    priv repaint: bool
+}
+
+priv fn VtHandle.new(cols: u32, rows: u32) -> VtHandle {
+    let r = if rows == 0u32 { 24u64 } else { rows.to_u64() }
+    let c = if cols == 0u32 { 80u64 } else { cols.to_u64() }
+    VtHandle {
+        term: vt.Terminal.new(r, c)
+        shown: []
+        keys: []
+        dirty: []
+        row: []
+        shown_cols: 0u64
+        repaint: true
+    }
+}
+
+// `std.hot` handles are `image_tag28 << 36 | slot_gen20 << 16 | slot16`. The tag is the same for
+// every handle of this module and wasm32 tables hold 1,024 slots, so 30 bits name a box and spare
+// the host BigInt handles. The slot generation still rejects a stale or freed handle.
+priv const HANDLE_SLOTS: u64 = 1024u64
+priv const HANDLE_GEN_MASK: u64 = 0xF_FFFFu64
+
+priv fn pack_handle(raw: u64) -> Option<u32> {
+    let slot = raw & 0xFFFFu64
+    if slot >= HANDLE_SLOTS { return .None }
+    .Some(((((raw >> 16u64) & HANDLE_GEN_MASK) << 10u64) | slot).to_u32())
+}
+
+priv fn unpack_handle(handle: u32) -> u64 {
+    if handle == 0u32 || handle >= (1u32 << 30u32) { return 0u64 }
+    let .Ok(probe) = std.hot.try_box_new<u8>(0u8) else { return 0u64 }
+    let _ = std.hot.try_box_drop<u8>(probe)
+    let h = handle.to_u64()
+    ((probe >> 36u64) << 36u64) | ((h >> 10u64) << 16u64) | (h % HANDLE_SLOTS)
 }
 
 priv fn write_bytes(src: [u8], mut out: [u8]) -> i64 {
     if src.len > std.i64.MAX.to_u64() { return FALQ_ERR_OVERFLOW }
     let _ = std.slice.copy_bytes(mut out, src)
     src.len.to_i64()
-}
-
-priv fn push_str(mut buf: std.bytes.Bytes, s: str) {
-    let b = std.bytes.of_str(s)
-    buf.push_bytes(b.view_of())
-}
-
-priv fn push_u64(mut buf: std.bytes.Bytes, v: u64) {
-    if v == 0u64 {
-        buf.push_byte(48u8)
-        return
-    }
-    let digits: Vec<u8> = []
-    let n = v
-    while n > 0u64 {
-        digits.push((48u64 + (n % 10u64)).to_u8())
-        n = n / 10u64
-    }
-    let i = digits.len()
-    while i > 0u64 {
-        i -= 1u64
-        buf.push_byte(digits[i])
-    }
-}
-
-priv fn push_json_str(mut buf: std.bytes.Bytes, s: str) {
-    buf.push_byte(34u8)
-    let bytes = std.bytes.of_str(s)
-    let v = bytes.view_of()
-    let i = 0u64
-    while i < v.len {
-        let c = v[i]
-        if c == 34u8 {
-            push_str(mut buf, "\\\"")
-        } else if c == 92u8 {
-            push_str(mut buf, "\\\\")
-        } else if c == 10u8 {
-            push_str(mut buf, "\\n")
-        } else if c == 13u8 {
-            push_str(mut buf, "\\r")
-        } else if c == 9u8 {
-            push_str(mut buf, "\\t")
-        } else if c < 32u8 {
-            buf.push_byte(32u8)
-        } else {
-            buf.push_byte(c)
-        }
-        i += 1u64
-    }
-    buf.push_byte(34u8)
-}
-
-priv fn push_vt_color(mut buf: std.bytes.Bytes, c: vt.Color) {
-    match c {
-        .Default => push_str(mut buf, "null"),
-        .Indexed(idx) => {
-            push_str(mut buf, "[1,")
-            push_u64(mut buf, idx.to_u64())
-            buf.push_byte(93u8)
-        }
-        .Rgb { r, g, b } => {
-            push_str(mut buf, "[2,")
-            push_u64(mut buf, r.to_u64())
-            buf.push_byte(44u8)
-            push_u64(mut buf, g.to_u64())
-            buf.push_byte(44u8)
-            push_u64(mut buf, b.to_u64())
-            buf.push_byte(93u8)
-        }
-    }
 }
 
 @export("falq_wasm_abi_version")
@@ -107,26 +108,16 @@ pub fn falq_diff_unified(
 
 @export("falq_mermaid_render_svg")
 pub fn falq_mermaid_render_svg(src: [u8], dark: u32, mut out: [u8]) -> i64 {
-    let raw: Vec<u8> = []
-    let i = 0u64
-    while i < src.len {
-        raw.push(src[i])
-        i += 1u64
-    }
-    let text = try { std.text.from_utf8(raw)? } catch { std.Malformed { .. } => return FALQ_ERR_PARSE }
+    let text = try { std.text.from_utf8_slice(src)? } catch { std.Malformed { .. } => return FALQ_ERR_PARSE }
     let style = if dark != 0u32 { mermaid.Style.dark() } else { mermaid.Style.light() }
-    let svg = try { mermaid.render_svg_bare(text, style)? } catch { _e => return FALQ_ERR_PARSE }
+    let svg = try { mermaid.render_svg_bare(text, style)? } catch {
+        mermaid.Error.Empty => return FALQ_ERR_PARSE,
+        mermaid.Error.UnsupportedDiagram { .. } => return FALQ_ERR_PARSE,
+        mermaid.Error.Syntax { .. } => return FALQ_ERR_PARSE,
+        mermaid.Error.LimitExceeded { .. } => return FALQ_ERR_PARSE,
+    }
     let bytes = std.bytes.of_str(svg)
     write_bytes(bytes.view_of(), mut out)
-}
-
-@export("falq_fuzzy_score")
-pub fn falq_fuzzy_score(needle: [u8], hay: [u8]) -> i64 {
-    let m = fuzzy.Matcher.new(.Smart)
-    match m.score_only(needle, hay) {
-        .Some(score) => score,
-        .None => -1i64,
-    }
 }
 
 @export("falq_ansi_strip")
@@ -137,147 +128,479 @@ pub fn falq_ansi_strip(data: [u8], mut out: [u8]) -> i64 {
     write_bytes(dst.view_of(), mut out)
 }
 
-@export("falq_pdf_page_count")
-pub fn falq_pdf_page_count(data: [u8]) -> i64 {
-    let doc = try { pdf.parse_doc(data)? } catch { _e => return FALQ_ERR_PARSE }
-    let count = try { pdf.quick_page_count(data, mut doc)? } catch { _e => return FALQ_ERR_PARSE }
-    count.to_i64()
+/// The `top_k` best matches for `needle` among the NUL-separated items of `items`, best first.
+/// Equal scores keep the items' order.
+priv fn rank_batch(needle: [u8], items: [u8], top_k: u64) -> Vec<fuzzy.Ranked> {
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let found: Vec<fuzzy.Ranked> = []
+    let start = 0u64
+    let index = 0u64
+    while start <= items.len {
+        let end = start
+        while end < items.len && items[end] != 0u8 { end += 1u64 }
+        if matcher.score_only(needle, items[start..end]) is .Some(score) {
+            found.push(fuzzy.Ranked { index, score })
+        }
+        index += 1u64
+        start = end + 1u64
+    }
+    found.sort_by({ a, b =>
+        if a.score != b.score { std.Ord.cmp(b.score, a.score) } else { std.Ord.cmp(a.index, b.index) }
+    })
+    if found.len() > top_k { found.truncate(top_k) }
+    found
 }
 
-@export("falq_pdf_extract_text")
-pub fn falq_pdf_extract_text(data: [u8], mut out: [u8]) -> i64 {
-    let doc = try { pdf.parse_doc(data)? } catch { _e => return FALQ_ERR_PARSE }
-    let pages = try { pdf.collect_pages(data, mut doc)? } catch { _e => return FALQ_ERR_PARSE }
-    let dst = std.bytes.Bytes.new()
-    try { pdf.extract_all_text(data, mut doc, pages.view_of(), mut dst)? } catch { _e => return FALQ_ERR_PARSE }
-    write_bytes(dst.view_of(), mut out)
+/// Ranks every item of `items` in one call and writes up to `top_k` item indices and scores, best
+/// first. Returns how many it wrote.
+@export("falq_fuzzy_rank_batch")
+pub fn falq_fuzzy_rank_batch(
+    needle: [u8],
+    items: [u8],
+    top_k: u32,
+    out_idx: std.ffi.MutPtr<u32>,
+    out_score: std.ffi.MutPtr<i32>,
+) -> i32 {
+    let ranked = rank_batch(needle, items, top_k.to_u64())
+    provide { std.Unsafe } {
+        for i in 0u64..ranked.len() {
+            out_idx.write_at(i, ranked[i].index.to_u32())
+            out_score.write_at(i, ranked[i].score.to_i32())
+        }
+    }
+    ranked.len().to_i32()
 }
 
 @export("falq_vt_new")
-pub fn falq_vt_new(rows: u32, cols: u32) -> u64 {
-    let r = if rows == 0u32 { 24u64 } else { rows.to_u64() }
-    let c = if cols == 0u32 { 80u64 } else { cols.to_u64() }
-    let state = VtHandle { term: vt.Terminal.new(r, c) }
-    match std.hot.try_box_new_shared<VtHandle>(move state) {
-        .Ok(h) => h,
-        .Err(_) => 0u64,
+pub fn falq_vt_new(cols: u32, rows: u32) -> u32 {
+    let .Ok(raw) = std.hot.try_box_new<VtHandle>(VtHandle.new(cols, rows)) else { return 0u32 }
+    match pack_handle(raw) {
+        .Some(handle) => handle,
+        .None => {
+            let _ = std.hot.try_box_drop<VtHandle>(raw)
+            0u32
+        }
     }
-}
-
-@export("falq_vt_feed")
-pub fn falq_vt_feed(handle: u64, data: [u8]) -> i64 {
-    let .Some(state) = std.hot.try_box_take<VtHandle>(handle) else { return FALQ_ERR_HANDLE }
-    defer { std.hot.box_put<VtHandle>(handle, move state) }
-    state.term.feed(data)
-    data.len.to_i64()
-}
-
-@export("falq_vt_resize")
-pub fn falq_vt_resize(handle: u64, rows: u32, cols: u32) -> i64 {
-    let .Some(state) = std.hot.try_box_take<VtHandle>(handle) else { return FALQ_ERR_HANDLE }
-    defer { std.hot.box_put<VtHandle>(handle, move state) }
-    let r = if rows == 0u32 { 24u64 } else { rows.to_u64() }
-    let c = if cols == 0u32 { 80u64 } else { cols.to_u64() }
-    state.term.resize(r, c)
-    0i64
-}
-
-@export("falq_vt_reset")
-pub fn falq_vt_reset(handle: u64) -> i64 {
-    let .Some(state) = std.hot.try_box_take<VtHandle>(handle) else { return FALQ_ERR_HANDLE }
-    defer { std.hot.box_put<VtHandle>(handle, move state) }
-    let r = state.term.rows()
-    let c = state.term.cols()
-    state.term = vt.Terminal.new(r, c)
-    0i64
 }
 
 @export("falq_vt_free")
-pub fn falq_vt_free(handle: u64) {
-    let _ = std.hot.try_box_drop<VtHandle>(handle)
+pub fn falq_vt_free(handle: u32) -> u32 {
+    if std.hot.try_box_drop<VtHandle>(unpack_handle(handle)) { 1u32 } else { 0u32 }
 }
 
-@export("falq_vt_snapshot_json")
-pub fn falq_vt_snapshot_json(handle: u64, mut out: [u8]) -> i64 {
-    let .Some(state) = std.hot.try_box_take<VtHandle>(handle) else { return FALQ_ERR_HANDLE }
-    defer { std.hot.box_put<VtHandle>(handle, move state) }
-    let snap = state.term.snapshot()
-    let buf = std.bytes.Bytes.new()
-    push_str(mut buf, "{\"rows\":")
-    push_u64(mut buf, snap.size.rows)
-    push_str(mut buf, ",\"cols\":")
-    push_u64(mut buf, snap.size.cols)
-    push_str(mut buf, ",\"alt\":")
-    let is_alt = match snap.screen { .Alternate => true, .Primary => false }
-    push_str(mut buf, if is_alt { "true" } else { "false" })
-    match snap.cursor {
-        .Visible { row, col, blink, .. } => {
-            push_str(mut buf, ",\"cx\":")
-            push_u64(mut buf, col)
-            push_str(mut buf, ",\"cy\":")
-            push_u64(mut buf, row)
-            push_str(mut buf, ",\"cv\":true,\"cb\":")
-            push_str(mut buf, if blink { "true" } else { "false" })
-        }
-        _ => {
-            push_str(mut buf, ",\"cx\":0,\"cy\":0,\"cv\":false,\"cb\":false")
-        }
-    }
-    push_str(mut buf, ",\"sb\":")
-    push_u64(mut buf, snap.scroll.scrollback_len)
-    push_str(mut buf, ",\"lines\":[")
-    let ri = 0u64
-    while ri < snap.rows.len() {
-        if ri > 0u64 { buf.push_byte(44u8) }
-        let row = snap.rows[ri]
-        push_str(mut buf, "{\"w\":")
-        push_str(mut buf, if row.wrapped { "true" } else { "false" })
-        push_str(mut buf, ",\"runs\":[")
-        let ci = 0u64
-        while ci < row.runs.len() {
-            if ci > 0u64 { buf.push_byte(44u8) }
-            let run = row.runs[ci]
-            push_str(mut buf, "{\"s\":")
-            push_u64(mut buf, run.start_col)
-            push_str(mut buf, ",\"e\":")
-            push_u64(mut buf, run.end_col)
-            push_str(mut buf, ",\"t\":")
-            push_json_str(mut buf, run.text)
-            push_str(mut buf, ",\"fg\":")
-            push_vt_color(mut buf, run.style.fg.to_color())
-            push_str(mut buf, ",\"bg\":")
-            push_vt_color(mut buf, run.style.bg.to_color())
-            push_str(mut buf, ",\"a\":")
-            push_u64(mut buf, run.style.attrs.to_u64())
-            buf.push_byte(125u8)
-            ci += 1u64
-        }
-        push_str(mut buf, "]}")
-        ri += 1u64
-    }
-    push_str(mut buf, "]}")
-    write_bytes(buf.view_of(), mut out)
+@export("falq_vt_feed")
+pub fn falq_vt_feed(handle: u32, data: [u8]) -> u32 {
+    let raw = unpack_handle(handle)
+    let .Some(state) = std.hot.try_box_take<VtHandle>(raw) else { return 0u32 }
+    defer { std.hot.box_put<VtHandle>(raw, move state) }
+    state.term.feed(data)
+    1u32
 }
 
-@export("falq_vt_render_plain")
-pub fn falq_vt_render_plain(rows: u32, cols: u32, data: [u8], mut out: [u8]) -> i64 {
-    let r = if rows == 0u32 { 24u64 } else { rows.to_u64() }
-    let c = if cols == 0u32 { 80u64 } else { cols.to_u64() }
-    let term = vt.Terminal.new(r, c)
-    term.feed(data)
-    let snap = term.snapshot()
-    let buf = std.bytes.Bytes.new()
-    let ri = 0u64
-    while ri < snap.rows.len() {
-        if ri > 0u64 { buf.push_byte(10u8) }
-        let row = snap.rows[ri]
-        let ci = 0u64
-        while ci < row.runs.len() {
-            let chunk = std.bytes.of_str(row.runs[ci].text)
-            buf.push_bytes(chunk.view_of())
-            ci += 1u64
-        }
-        ri += 1u64
+@export("falq_vt_resize")
+pub fn falq_vt_resize(handle: u32, cols: u32, rows: u32) -> u32 {
+    let raw = unpack_handle(handle)
+    let .Some(state) = std.hot.try_box_take<VtHandle>(raw) else { return 0u32 }
+    defer { std.hot.box_put<VtHandle>(raw, move state) }
+    state.term.resize(rows.to_u64(), cols.to_u64())
+    state.repaint = true
+    1u32
+}
+
+@export("falq_vt_reset")
+pub fn falq_vt_reset(handle: u32) -> u32 {
+    let raw = unpack_handle(handle)
+    let .Some(state) = std.hot.try_box_take<VtHandle>(raw) else { return 0u32 }
+    defer { std.hot.box_put<VtHandle>(raw, move state) }
+    state.term.reset()
+    state.repaint = true
+    1u32
+}
+
+/// Moves the viewport by `delta` rows; negative goes back into the scrollback.
+@export("falq_vt_scroll")
+pub fn falq_vt_scroll(handle: u32, delta: i32) -> u32 {
+    let raw = unpack_handle(handle)
+    let .Some(state) = std.hot.try_box_take<VtHandle>(raw) else { return 0u32 }
+    defer { std.hot.box_put<VtHandle>(raw, move state) }
+    let before = state.term.viewport_offset()
+    state.term.scroll(.Delta(0i64 - delta.to_i64()))
+    if state.term.viewport_offset() != before { state.repaint = true }
+    1u32
+}
+
+@export("falq_vt_scroll_to_bottom")
+pub fn falq_vt_scroll_to_bottom(handle: u32) -> u32 {
+    let raw = unpack_handle(handle)
+    let .Some(state) = std.hot.try_box_take<VtHandle>(raw) else { return 0u32 }
+    defer { std.hot.box_put<VtHandle>(raw, move state) }
+    if state.term.viewport_offset() != 0u64 { state.repaint = true }
+    state.term.scroll(.Bottom)
+    1u32
+}
+
+/// Ends DEC mode 2026 for a program that never closed its frame.
+@export("falq_vt_end_sync")
+pub fn falq_vt_end_sync(handle: u32) -> u32 {
+    let raw = unpack_handle(handle)
+    let .Some(state) = std.hot.try_box_take<VtHandle>(raw) else { return 0u32 }
+    defer { std.hot.box_put<VtHandle>(raw, move state) }
+    state.term.modes.sync_output = false
+    1u32
+}
+
+priv fn rgb_of(v: u32) -> vt.Rgb {
+    vt.Rgb.new(((v >> 16u32) & 0xFFu32).to_u8(), ((v >> 8u32) & 0xFFu32).to_u8(), (v & 0xFFu32).to_u8())
+}
+
+/// Sets the `0xRRGGBB` colors that OSC 10, 11 and 12 queries answer with, and repaints: the host
+/// resolves default colors as it reads a row.
+@export("falq_vt_set_theme")
+pub fn falq_vt_set_theme(handle: u32, fg: u32, bg: u32, cursor: u32) -> u32 {
+    let raw = unpack_handle(handle)
+    let .Some(state) = std.hot.try_box_take<VtHandle>(raw) else { return 0u32 }
+    defer { std.hot.box_put<VtHandle>(raw, move state) }
+    state.term.palette.base_fg = rgb_of(fg)
+    state.term.palette.base_bg = rgb_of(bg)
+    state.term.palette.base_cursor = rgb_of(cursor)
+    state.repaint = true
+    1u32
+}
+
+/// Moves the bytes the terminal owes the program (device reports, color queries) into `out`.
+/// Returns their length; when it exceeds `out`, they stay queued for a larger buffer.
+@export("falq_vt_take_replies")
+pub fn falq_vt_take_replies(handle: u32, mut out: [u8]) -> i32 {
+    let raw = unpack_handle(handle)
+    let .Some(state) = std.hot.try_box_take<VtHandle>(raw) else { return FALQ_ERR_HANDLE.to_i32() }
+    defer { std.hot.box_put<VtHandle>(raw, move state) }
+    if state.term.sink.events.len() == 0u64 { return 0i32 }
+    let replies = std.bytes.Bytes.new()
+    for ev in state.term.sink.events {
+        if ev is .Reply(bytes) { replies.push_bytes(bytes.view_of()) }
     }
-    write_bytes(buf.view_of(), mut out)
+    if replies.len() <= out.len {
+        let drained: Vec<vt.Event> = []
+        state.term.drain_events(mut drained)
+    }
+    write_bytes(replies.view_of(), mut out).to_i32()
+}
+
+priv fn button_of(button: u32) -> vt.MouseButton {
+    match button {
+        1u32 => .Left,
+        2u32 => .Right,
+        3u32 => .Middle,
+        4u32 => .WheelUp,
+        5u32 => .WheelDown,
+        6u32 => .WheelLeft,
+        7u32 => .WheelRight,
+        8u32 => .Extra(0u8),
+        9u32 => .Extra(1u8),
+        _ => .None,
+    }
+}
+
+/// Encodes a mouse event in the mode the program asked for; 0 bytes when it did not ask for it.
+///
+/// `button`: 0 none, 1 left, 2 right, 3 middle, 4..=7 wheel up, down, left, right, 8 back, 9 forward.
+/// `kind`: 0 press, 1 release, 2 motion. `mods`: 1 shift, 2 ctrl, 4 alt, 8 super.
+/// `col` and `row` are pixels while `FLAG_MOUSE_PIXELS` is set.
+@export("falq_vt_encode_mouse")
+pub fn falq_vt_encode_mouse(
+    handle: u32,
+    button: u32,
+    col: u32,
+    row: u32,
+    kind: u32,
+    mods: u32,
+    mut out: [u8],
+) -> i32 {
+    let raw = unpack_handle(handle)
+    let .Some(state) = std.hot.try_box_take<VtHandle>(raw) else { return FALQ_ERR_HANDLE.to_i32() }
+    defer { std.hot.box_put<VtHandle>(raw, move state) }
+    if state.term.modes.mouse_tracking is .None { return 0i32 }
+    let action: vt.MouseAction = if kind == 1u32 { .Release } else if kind == 2u32 { .Move } else { .Press }
+    let report = state.term.encode_mouse(vt.MouseEvent {
+        button: button_of(button)
+        action
+        mods: vt.KeyMods {
+            shift: (mods & 1u32) != 0u32
+            ctrl: (mods & 2u32) != 0u32
+            alt: (mods & 4u32) != 0u32
+            super_key: (mods & 8u32) != 0u32
+        }
+        col: col.to_u64()
+        row: row.to_u64()
+        px_x: col
+        px_y: row
+    })
+    write_bytes(report.view_of(), mut out).to_i32()
+}
+
+priv fn flag(on: bool, bit: u32) -> u32 {
+    if on { bit } else { 0u32 }
+}
+
+priv fn screen_meta(s: vt.Screen, modes: vt.Modes, repaint: bool) -> [u32; 9] {
+    let is_alt = modes.screen is .Alternate
+    let away = s.cursor.row + s.scroll_offset >= s.rows
+    let style = match s.cursor.shape {
+        .Bar => 0u32,
+        .Block => 1u32,
+        .Underline => 2u32,
+    }
+    let flags = flag(modes.app_cursor, FLAG_APP_CURSOR_KEYS)
+        | flag(!(modes.mouse_tracking is .None), FLAG_MOUSE_TRACKING)
+        | flag(modes.bracketed_paste, FLAG_BRACKETED_PASTE)
+        | flag(modes.sync_output, FLAG_SYNC_OUTPUT)
+        | flag(is_alt, FLAG_ALT_SCREEN)
+        | flag(repaint, FLAG_DIRTY_ALL)
+        | flag(modes.mouse_tracking is .Any, FLAG_MOUSE_ANY_EVENT)
+        | flag(s.cursor.blink, FLAG_CURSOR_BLINK)
+        | flag(modes.mouse_encoding is .SgrPixel, FLAG_MOUSE_PIXELS)
+        | flag(modes.focus_events, FLAG_FOCUS_EVENTS)
+    [
+        s.cols.to_u32(),
+        s.rows.to_u32(),
+        s.cursor.col.to_u32(),
+        if away { std.u32.MAX } else { (s.cursor.row + s.scroll_offset).to_u32() },
+        flag(s.cursor.visible && modes.cursor_visible && !away, 1u32),
+        style,
+        if is_alt { 0u32 } else { s.scrollback_len().to_u32() },
+        if is_alt { 0u32 } else { s.scroll_offset.to_u32() },
+        flags,
+    ]
+}
+
+priv fn frame_meta(state: VtHandle) -> [u32; 9] {
+    match state.term.modes.screen {
+        .Primary => screen_meta(state.term.primary, state.term.modes, state.repaint),
+        .Alternate => screen_meta(state.term.alt, state.term.modes, state.repaint),
+    }
+}
+
+/// Packs one row into `row`. Returns whether it holds a multi-scalar cluster.
+priv fn pack_row(s: vt.Screen, abs_row: u64, wraps: bool, continues: bool, mut row: Vec<u32>) -> bool {
+    row.clear()
+    let loc = s.pages.locate(abs_row)
+    let page = loc.page_id.to_u64()
+    let style_id = 0u16
+    let style = s.pages.pages[page].styles.get(0u16)
+    let clusters = false
+    for col in 0u64..s.cols {
+        let cell = vt.Cell.from_raw(std.buf.get<u64>(s.pages.pages[page].cells, loc.cell_off + col))
+        if cell.style_id() != style_id {
+            style_id = cell.style_id()
+            style = s.pages.pages[page].styles.get(style_id)
+        }
+        let shown = vt.resolve_cell_style(cell, style)
+        let attrs = shown.attrs.to_u32()
+            | (cell.width_bits().to_u32() << 16u32)
+            | flag(!(shown.underline is .None), vt.ATTR_UNDERLINE.to_u32())
+        let scalar = 0u32
+        if cell.tag_bits() == vt.TAG_GRAPHEME {
+            clusters = true
+            attrs |= CELL_GRAPHEME
+            let scalars = s.pages.pages[page].graphemes.get(cell.grapheme_index())
+            if scalars.len > 0u64 { scalar = scalars[0u64] }
+        } else if cell.tag_bits() == vt.TAG_CODEPOINT {
+            scalar = cell.codepoint()
+        }
+        if col == 0u64 {
+            attrs |= flag(wraps, CELL_ROW_WRAPS) | flag(continues, CELL_ROW_CONTINUES)
+        }
+        row.push(scalar)
+        row.push(shown.fg.raw())
+        row.push(shown.bg.raw())
+        row.push(attrs)
+    }
+    clusters
+}
+
+priv fn same_words(a: [u32], b: [u32]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0u64..a.len {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Copies the rows that differ from what the host last read into `cells` and marks them in `dirty`.
+priv fn read_rows(
+    s: vt.Screen,
+    repaint: bool,
+    mut shown: Vec<u32>,
+    mut keys: Vec<vt.RowKey>,
+    mut dirty: Vec<u8>,
+    mut row: Vec<u32>,
+    mut cells: [u32],
+) -> i32 {
+    let words = s.cols * CELL_WORDS
+    let count = 0i32
+    for y in 0u64..s.rows {
+        let abs_row = s.viewport_abs_row(y)
+        let meta = s.row_meta(abs_row)
+        let continues = abs_row > 0u64 && s.row_meta(abs_row - 1u64).is_wrapped()
+        let at = y * words
+        let shown_attrs = shown[at + 3u64]
+        // Rows without an id are still being recycled, so their key does not vouch for the cells.
+        let same_key = !repaint && meta.id != 0u64 && keys[y] == meta.key()
+        let same_wrap = (shown_attrs & CELL_ROW_WRAPS != 0u32) == meta.is_wrapped()
+            && (shown_attrs & CELL_ROW_CONTINUES != 0u32) == continues
+        dirty[y] = 0u8
+        if same_key && same_wrap { continue }
+        keys[y] = meta.key()
+        let clusters = pack_row(s, abs_row, meta.is_wrapped(), continues, mut row)
+        // The words hold only a cluster's base, so a rewritten row with clusters counts as changed.
+        if !repaint && !clusters && same_words(row.view_of(), shown.view_of()[at..at + words]) { continue }
+        let _ = std.slice.copy_from<u32>(mut shown.items.slice_mut(at, at + words), row.view_of())
+        let _ = std.slice.copy_from<u32>(mut cells[at..at + words], row.view_of())
+        dirty[y] = 1u8
+        count += 1i32
+    }
+    count
+}
+
+/// Fills `cells` with the rows that changed since the last read, each at `row * cols * CELL_WORDS`,
+/// and leaves their marks in `state.dirty`. Returns how many changed.
+priv fn read_changed(mut state: VtHandle, mut cells: [u32]) -> i32 {
+    let rows = state.term.rows()
+    let cols = state.term.cols()
+    let words = rows * cols * CELL_WORDS
+    if cells.len < words { return FALQ_ERR_OVERFLOW.to_i32() }
+    if state.shown.len() != words || state.shown_cols != cols {
+        state.shown = Vec.filled<u32>(words, 0u32)
+        state.keys = Vec.filled<vt.RowKey>(rows, vt.RowKey.new(vt.RowId.new(0u64), vt.RowGen.new(0u32)))
+        state.dirty = Vec.filled<u8>(rows, 0u8)
+        state.shown_cols = cols
+        state.repaint = true
+    }
+    let count = match state.term.modes.screen {
+        .Primary => read_rows(state.term.primary, state.repaint, mut state.shown, mut state.keys, mut state.dirty, mut state.row, mut cells),
+        .Alternate => read_rows(state.term.alt, state.repaint, mut state.shown, mut state.keys, mut state.dirty, mut state.row, mut cells),
+    }
+    count
+}
+
+/// Writes the metadata alone and leaves the dirty rows for the next frame. Returns 1, or 0 for a
+/// dead handle.
+@export("falq_vt_read_meta")
+pub fn falq_vt_read_meta(handle: u32, meta: std.ffi.MutPtr<u32>) -> u32 {
+    let raw = unpack_handle(handle)
+    let .Some(state) = std.hot.try_box_take<VtHandle>(raw) else { return 0u32 }
+    defer { std.hot.box_put<VtHandle>(raw, move state) }
+    let words = frame_meta(state)
+    provide { std.Unsafe } {
+        for i in 0u64..META_WORDS { meta.write_at(i, words[i]) }
+    }
+    1u32
+}
+
+/// Writes the frame: `META_WORDS` words at `meta`, one byte per row at `dirty_rows` (1 when the row
+/// changed since the last call), and only the changed rows into `cells`, each at
+/// `row * cols * CELL_WORDS`. Returns how many rows changed, or `FALQ_ERR_OVERFLOW` when `cells` is
+/// too small, which leaves the rows dirty.
+@export("falq_vt_read_frame")
+pub fn falq_vt_read_frame(
+    handle: u32,
+    mut cells: [u32],
+    dirty_rows: std.ffi.MutPtr<u8>,
+    meta: std.ffi.MutPtr<u32>,
+) -> i32 {
+    let raw = unpack_handle(handle)
+    let .Some(state) = std.hot.try_box_take<VtHandle>(raw) else { return FALQ_ERR_HANDLE.to_i32() }
+    defer { std.hot.box_put<VtHandle>(raw, move state) }
+    let count = read_changed(mut state, mut cells)
+    if count < 0i32 { return count }
+    let words = frame_meta(state)
+    state.repaint = false
+    provide { std.Unsafe } {
+        for i in 0u64..META_WORDS { meta.write_at(i, words[i]) }
+        for y in 0u64..state.dirty.len() { dirty_rows.write_at(y, state.dirty[y]) }
+    }
+    count
+}
+
+/// The full text of a viewport cell marked `CELL_GRAPHEME`.
+@export("falq_vt_grapheme")
+pub fn falq_vt_grapheme(handle: u32, col: u32, row: u32, mut out: [u8]) -> i32 {
+    let raw = unpack_handle(handle)
+    let .Some(state) = std.hot.try_box_take<VtHandle>(raw) else { return FALQ_ERR_HANDLE.to_i32() }
+    defer { std.hot.box_put<VtHandle>(raw, move state) }
+    let text = std.bytes.of_str(state.term.grapheme_at(row.to_u64(), col.to_u64()))
+    write_bytes(text.view_of(), mut out).to_i32()
+}
+
+/// Selects from one cell to another, both included. Rows count from the oldest scrollback row, and
+/// the selection follows its text through scrolling, eviction and reflow.
+@export("falq_vt_select")
+pub fn falq_vt_select(handle: u32, start_col: u32, start_row: u32, end_col: u32, end_row: u32) -> u32 {
+    let raw = unpack_handle(handle)
+    let .Some(state) = std.hot.try_box_take<VtHandle>(raw) else { return 0u32 }
+    defer { std.hot.box_put<VtHandle>(raw, move state) }
+    state.term.set_selection(vt.Selection {
+        anchor: vt.AbsPoint.new(start_row.to_u64(), start_col.to_u64())
+        focus: vt.AbsPoint.new(end_row.to_u64(), end_col.to_u64())
+        kind: .Char
+    })
+    1u32
+}
+
+@export("falq_vt_clear_selection")
+pub fn falq_vt_clear_selection(handle: u32) -> u32 {
+    let raw = unpack_handle(handle)
+    let .Some(state) = std.hot.try_box_take<VtHandle>(raw) else { return 0u32 }
+    defer { std.hot.box_put<VtHandle>(raw, move state) }
+    state.term.clear_selection()
+    1u32
+}
+
+/// Writes the selection as `[start_col, start_row, end_col, end_row]`. Returns 0 without one.
+@export("falq_vt_selection")
+pub fn falq_vt_selection(handle: u32, mut out: [u32]) -> u32 {
+    let raw = unpack_handle(handle)
+    let .Some(state) = std.hot.try_box_take<VtHandle>(raw) else { return 0u32 }
+    defer { std.hot.box_put<VtHandle>(raw, move state) }
+    let .Some(sel) = state.term.selection() else { return 0u32 }
+    if out.len < 4u64 { return 0u32 }
+    out[0u64] = sel.anchor.col.to_u32()
+    out[1u64] = sel.anchor.abs_row.to_u32()
+    out[2u64] = sel.focus.col.to_u32()
+    out[3u64] = sel.focus.abs_row.to_u32()
+    1u32
+}
+
+priv fn selection_rows(s: vt.Screen, sel: vt.Selection) -> str {
+    let (first, last) = sel.ordered()
+    let out = std.bytes.Bytes.new()
+    let end = std.num.min(last.abs_row + 1u64, s.pages.total_rows)
+    for y in first.abs_row..end {
+        if y > first.abs_row { out.push_byte('\n') }
+        let line = vt.selection_extract_text(s, vt.Selection {
+            anchor: vt.AbsPoint.new(y, if y == first.abs_row { first.col } else { 0u64 })
+            focus: vt.AbsPoint.new(y, if y == last.abs_row { last.col } else { s.cols - 1u64 })
+            kind: .Char
+        })
+        out.push_str(line)
+    }
+    out.to_str() ?? ""
+}
+
+/// The selected text. Soft-wrapped rows are joined when `unwrap` is nonzero, else one line per row.
+@export("falq_vt_selection_text")
+pub fn falq_vt_selection_text(handle: u32, unwrap: u32, mut out: [u8]) -> i32 {
+    let raw = unpack_handle(handle)
+    let .Some(state) = std.hot.try_box_take<VtHandle>(raw) else { return FALQ_ERR_HANDLE.to_i32() }
+    defer { std.hot.box_put<VtHandle>(raw, move state) }
+    let .Some(sel) = state.term.selection() else { return 0i32 }
+    let text = if unwrap != 0u32 {
+        state.term.selected_text()
+    } else if state.term.is_alt_screen() {
+        selection_rows(state.term.alt, sel)
+    } else {
+        selection_rows(state.term.primary, sel)
+    }
+    let bytes = std.bytes.of_str(text)
+    write_bytes(bytes.view_of(), mut out).to_i32()
 }

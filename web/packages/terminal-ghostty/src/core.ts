@@ -1,4 +1,4 @@
-import { GhosttyRuntime, type BloodVtSnapshotJson } from "./runtime";
+import { GhosttyRuntime, VT_CELL, VT_CELL_WORDS, VT_FLAG, VT_META } from "./runtime";
 
 export const GHOSTTY_CELL_WIDE = {
   narrow: 0,
@@ -83,17 +83,35 @@ export interface GhosttyPointInput {
 
 export interface GhosttyMouseInput {
   readonly action: "press" | "release" | "motion";
-  readonly button?: "left" | "middle" | "right" | "wheel-up" | "wheel-down";
-  readonly mods?: number;
+  /** 1 left, 2 right, 3 middle, 4 to 7 wheel up, down, left and right, 8 back, 9 forward. */
+  readonly button: number | null;
+  /** 1 shift, 2 ctrl, 4 alt, 8 super. */
+  readonly mods: number;
+  /** CSS pixels from the canvas's top left corner. */
   readonly x: number;
   readonly y: number;
+  readonly screenWidth: number;
+  readonly screenHeight: number;
   readonly cellWidth: number;
   readonly cellHeight: number;
   readonly cols: number;
   readonly rows: number;
+  readonly paddingLeft: number;
+  readonly paddingRight: number;
+  readonly paddingTop: number;
+  readonly paddingBottom: number;
+  readonly anyButtonPressed: boolean;
 }
 
-export type GhosttyMouseReport = string;
+export interface GhosttyMouseReport {
+  readonly data: string;
+  /** `data` holds raw bytes, one per character, that are not UTF-8 text. */
+  readonly binary: boolean;
+}
+
+const SYNCHRONIZED_OUTPUT_END = "\x1b[?2026l";
+const NO_MOUSE_REPORT: GhosttyMouseReport = { data: "", binary: false };
+const MOUSE_KIND = { press: 0, release: 1, motion: 2 } as const;
 
 const DEFAULT_ANSI_16: readonly GhosttyColor[] = [
   { r: 0, g: 0, b: 0 },
@@ -128,125 +146,173 @@ function indexedColor(idx: number, palette?: readonly GhosttyColor[]): GhosttyCo
   return { r: gray, g: gray, b: gray };
 }
 
-function resolveColor(
-  c: readonly [1, number] | readonly [2, number, number, number] | null,
-  fallback: GhosttyColor,
-  palette?: readonly GhosttyColor[],
-): GhosttyColor {
-  if (!c) return fallback;
-  if (c[0] === 1) return indexedColor(c[1], palette);
-  return { r: c[1], g: c[2], b: c[3] };
+function packColor(color: GhosttyColor): number {
+  return (color.r << 16) | (color.g << 8) | color.b;
 }
 
-const ATTR_BOLD = 1 << 0;
-const ATTR_ITALIC = 1 << 2;
-const ATTR_UNDERLINE = 1 << 3;
-const ATTR_REVERSE = 1 << 5;
-const ATTR_HIDDEN = 1 << 6;
-const ATTR_STRIKE = 1 << 7;
-const ATTR_OVERLINE = 1 << 9;
+/** The columns of a row that are selected, both included. */
+type SelectedSpan = readonly [start: number, end: number];
+
+function sameSpan(left: SelectedSpan | null, right: SelectedSpan | null): boolean {
+  return left?.[0] === right?.[0] && left?.[1] === right?.[1];
+}
 
 export function ghosttyColorsEqual(left: GhosttyColor, right: GhosttyColor): boolean {
   return left.r === right.r && left.g === right.g && left.b === right.b;
 }
 
+const EMPTY_ROW: GhosttyRow = {
+  cells: [],
+  text: "",
+  isWrapContinuation: false,
+  wrapsToNext: false,
+};
+
 export class GhosttyTerminalCore {
   private readonly runtime: GhosttyRuntime;
-  private handle: bigint;
+  private readonly onReply: ((data: string) => void) | undefined;
+  private handle: number;
   private cols: number;
   private rows: number;
   private theme: GhosttyTheme;
-  private disposed = false;
-  private lastAlt = false;
-  private lastScrollback = 0;
-  private selection: { start: { x: number; y: number }; end: { x: number; y: number } } | null =
-    null;
+  /** The decoded rows, without the selection. */
+  private plainRows: GhosttyRow[] = [];
+  /** `plainRows` with the selection applied; replaced, never edited, once a snapshot has it. */
+  private rowData: GhosttyRow[] = [];
+  private selectedSpans: Array<SelectedSpan | null> = [];
+  /** The end of the last write, too short to hold a whole `SYNCHRONIZED_OUTPUT_END`. */
+  private writtenTail = "";
+  private readonly colors = new Map<number, GhosttyColor>();
 
   private constructor(
     runtime: GhosttyRuntime,
     cols: number,
     rows: number,
     theme: GhosttyTheme,
+    onReply: ((data: string) => void) | undefined,
   ) {
     this.runtime = runtime;
+    this.onReply = onReply;
     this.cols = Math.max(1, cols);
     this.rows = Math.max(1, rows);
     this.theme = theme;
-    this.handle = runtime.backend ? runtime.backend.vtNew(this.rows, this.cols) : 0n;
+    this.handle = runtime.backend.create(this.cols, this.rows);
+    if (this.handle === 0) throw new Error("The terminal engine is out of memory");
+    this.setTheme(theme);
   }
 
-  static async create(options: {
-    readonly cols: number;
-    readonly rows: number;
-    readonly maxScrollback?: number;
-    readonly theme?: GhosttyTheme;
-    readonly onWritePty?: (data: string) => void;
-    readonly onTitle?: (title: string) => void;
-    readonly onBell?: () => void;
-  }): Promise<GhosttyTerminalCore> {
-    const runtime = await GhosttyRuntime.load();
-    const theme: GhosttyTheme = options.theme ?? {
-      foreground: { r: 229, g: 229, b: 229 },
-      background: { r: 12, g: 12, b: 12 },
-      cursor: { r: 229, g: 229, b: 229 },
-    };
-    return new GhosttyTerminalCore(runtime, options.cols, options.rows, theme);
+  static async create(
+    cols: number,
+    rows: number,
+    _cellWidth: number,
+    _cellHeight: number,
+    theme: GhosttyTheme,
+    onReply?: (data: string) => void,
+  ): Promise<GhosttyTerminalCore> {
+    return new GhosttyTerminalCore(await GhosttyRuntime.load(), cols, rows, theme, onReply);
   }
 
+  /** `onSynchronizedOutputEnd` runs when `data` closes a synchronized frame that was open. */
   write(data: string | Uint8Array, onSynchronizedOutputEnd?: () => void): void {
-    if (this.disposed || this.handle === 0n) return;
-    this.runtime.backend?.vtFeed(this.handle, data);
-    onSynchronizedOutputEnd?.();
+    if (this.handle === 0) return;
+    const wasSynchronized = onSynchronizedOutputEnd !== undefined && this.isSynchronizedOutput();
+    this.runtime.backend.feed(this.handle, data);
+    const text = typeof data === "string" ? this.writtenTail + data : "";
+    this.writtenTail = text.slice(1 - SYNCHRONIZED_OUTPUT_END.length);
+    if (
+      wasSynchronized &&
+      // A frame that closes and reopens within one write still ended.
+      (!this.isSynchronizedOutput() || text.includes(SYNCHRONIZED_OUTPUT_END))
+    ) {
+      onSynchronizedOutputEnd();
+    }
+    const replies = this.runtime.backend.takeReplies(this.handle);
+    if (replies.length > 0) this.onReply?.(replies);
   }
 
   resetAndWrite(data: string): void {
-    if (this.disposed || this.handle === 0n) return;
-    this.runtime.backend?.vtReset(this.handle);
-    if (data) this.runtime.backend?.vtFeed(this.handle, data);
+    if (this.handle === 0) return;
+    this.runtime.backend.reset(this.handle);
+    this.writtenTail = "";
+    if (data) this.runtime.backend.feed(this.handle, data);
+    // Replayed output holds queries that were answered when the program sent them.
+    this.runtime.backend.takeReplies(this.handle);
   }
 
   resize(cols: number, rows: number, _cellWidth = 0, _cellHeight = 0): void {
-    if (this.disposed) return;
     this.cols = Math.max(1, cols);
     this.rows = Math.max(1, rows);
-    if (this.handle !== 0n) {
-      this.runtime.backend?.vtResize(this.handle, this.rows, this.cols);
-    }
+    if (this.handle !== 0) this.runtime.backend.resize(this.handle, this.cols, this.rows);
   }
 
   setTheme(theme: GhosttyTheme): void {
     this.theme = theme;
+    this.colors.clear();
+    if (this.handle === 0) return;
+    this.runtime.backend.setTheme(
+      this.handle,
+      packColor(theme.foreground),
+      packColor(theme.background),
+      packColor(theme.cursor),
+    );
   }
 
-  scroll(_deltaRows: number): void {}
-  scrollToBottom(): void {}
+  /** Negative goes back into the scrollback. */
+  scroll(deltaRows: number): void {
+    if (this.handle !== 0) this.runtime.backend.scroll(this.handle, deltaRows);
+  }
+
+  scrollToBottom(): void {
+    if (this.handle !== 0) this.runtime.backend.scrollToBottom(this.handle);
+  }
+
+  private meta(field: keyof typeof VT_META): number {
+    if (this.handle === 0) return 0;
+    return this.runtime.backend.readMeta(this.handle)?.[VT_META[field]] ?? 0;
+  }
+
+  private hasFlag(flag: number): boolean {
+    return (this.meta("flags") & flag) !== 0;
+  }
+
   isViewportActive(): boolean {
-    return true;
+    return this.meta("scrollOffset") === 0;
   }
 
   scrollbarState(): GhosttyScrollbar | null {
+    const meta = this.handle === 0 ? null : this.runtime.backend.readMeta(this.handle);
+    if (!meta) return null;
+    const scrollback = meta[VT_META.scrollbackLength]!;
+    const rows = meta[VT_META.rows]!;
     return {
-      total: this.rows + this.lastScrollback,
-      offset: this.lastScrollback,
-      len: this.rows,
+      total: rows + scrollback,
+      offset: scrollback - meta[VT_META.scrollOffset]!,
+      len: rows,
     };
   }
 
   isMouseTracking(): boolean {
-    return false;
+    return this.hasFlag(VT_FLAG.mouseTracking);
   }
+
   isMouseAnyEventTracking(): boolean {
-    return false;
+    return this.hasFlag(VT_FLAG.mouseAnyEvent);
   }
+
   isSynchronizedOutput(): boolean {
-    return false;
+    return this.hasFlag(VT_FLAG.synchronizedOutput);
   }
-  endSynchronizedOutput(): void {}
+
+  endSynchronizedOutput(): void {
+    if (this.handle !== 0) this.runtime.backend.endSynchronizedOutput(this.handle);
+  }
+
   isAlternateScreen(): boolean {
-    return this.lastAlt;
+    return this.hasFlag(VT_FLAG.alternateScreen);
   }
+
   isApplicationCursorKeys(): boolean {
-    return false;
+    return this.hasFlag(VT_FLAG.applicationCursorKeys);
   }
 
   encodeKey(event: KeyboardEvent, action: "press" | "release" = "press"): string {
@@ -265,17 +331,17 @@ export class GhosttyTerminalCore {
       case "Escape":
         return "\x1b";
       case "ArrowUp":
-        return "\x1b[A";
+        return this.cursorKey("A");
       case "ArrowDown":
-        return "\x1b[B";
+        return this.cursorKey("B");
       case "ArrowRight":
-        return "\x1b[C";
+        return this.cursorKey("C");
       case "ArrowLeft":
-        return "\x1b[D";
+        return this.cursorKey("D");
       case "Home":
-        return "\x1b[H";
+        return this.cursorKey("H");
       case "End":
-        return "\x1b[F";
+        return this.cursorKey("F");
       case "Delete":
         return "\x1b[3~";
       case "PageUp":
@@ -287,47 +353,96 @@ export class GhosttyTerminalCore {
     }
   }
 
+  private cursorKey(final: string): string {
+    return (this.isApplicationCursorKeys() ? "\x1bO" : "\x1b[") + final;
+  }
+
   encodePaste(data: string): string {
-    return data.replace(/\r?\n/g, "\r");
+    if (!this.hasFlag(VT_FLAG.bracketedPaste)) return data.replace(/\r?\n/g, "\r");
+    // Without its escapes, pasted text cannot close the bracket early.
+    return `\x1b[200~${data.replaceAll("\x1b", "").replaceAll("\r\n", "\n")}\x1b[201~`;
   }
 
-  encodeFocus(_focused: boolean): string {
-    return "";
+  encodeFocus(focused: boolean): string {
+    if (!this.hasFlag(VT_FLAG.focusEvents)) return "";
+    return focused ? "\x1b[I" : "\x1b[O";
   }
 
-  encodeMouse(_input: GhosttyMouseInput): GhosttyMouseReport {
-    return "";
-  }
-
-  setSelection(anchor: GhosttyPointInput, end: GhosttyPointInput): void {
-    this.selection = {
-      start: { x: anchor.x, y: anchor.y },
-      end: { x: end.x, y: end.y },
+  encodeMouse(input: GhosttyMouseInput): GhosttyMouseReport {
+    if (!this.isMouseTracking()) return NO_MOUSE_REPORT;
+    const pixels = this.hasFlag(VT_FLAG.mousePixels);
+    const position = (offset: number, size: number, count: number, space: number) => {
+      // A grid shared with a wider client can reach past this canvas. The slack absorbs the
+      // rounding of fractional cell sizes.
+      const visible = Math.min(count, Math.floor(space / size + 1e-6));
+      return pixels
+        ? Math.round(Math.max(0, Math.min(offset, size * visible - 1)))
+        : Math.max(0, Math.min(Math.floor(offset / size), visible - 1));
     };
+    const bytes = this.runtime.backend.encodeMouse(
+      this.handle,
+      input.button ?? 0,
+      position(
+        input.x - input.paddingLeft,
+        input.cellWidth,
+        input.cols,
+        input.screenWidth - input.paddingLeft - input.paddingRight,
+      ),
+      position(
+        input.y - input.paddingTop,
+        input.cellHeight,
+        input.rows,
+        input.screenHeight - input.paddingTop - input.paddingBottom,
+      ),
+      MOUSE_KIND[input.action],
+      input.mods,
+    );
+    if (!bytes || bytes.length === 0) return NO_MOUSE_REPORT;
+    return {
+      data: String.fromCharCode(...bytes),
+      binary: bytes.some((byte) => byte > 0x7f),
+    };
+  }
+
+  /** The screen row of the viewport's first row. */
+  private viewportTop(): number {
+    return this.scrollbarState()?.offset ?? 0;
+  }
+
+  /** Points are in the viewport, or on the screen, scrollback included, with tag 2. */
+  setSelection(anchor: GhosttyPointInput, end: GhosttyPointInput): void {
+    if (this.handle === 0) return;
+    const top = this.viewportTop();
+    const screenRow = (point: GhosttyPointInput) => (point.tag === 2 ? point.y : point.y + top);
+    this.runtime.backend.select(this.handle, anchor.x, screenRow(anchor), end.x, screenRow(end));
   }
 
   selectAll(): GhosttySelectionRange["screen"] | null {
-    this.selection = {
-      start: { x: 0, y: 0 },
-      end: { x: Math.max(0, this.cols - 1), y: Math.max(0, this.rows - 1) },
-    };
-    return this.selection;
+    const total = this.scrollbarState()?.total;
+    if (total === undefined) return null;
+    this.setSelection({ x: 0, y: 0, tag: 2 }, { x: this.cols - 1, y: total - 1, tag: 2 });
+    return this.selectionRange();
   }
 
   selectionRange(): GhosttySelectionRange["screen"] | null {
-    return this.selection;
+    const range = this.handle === 0 ? null : this.runtime.backend.selection(this.handle);
+    if (!range) return null;
+    return { start: { x: range[0]!, y: range[1]! }, end: { x: range[2]!, y: range[3]! } };
   }
 
   selectWord(col: number, row: number): GhosttySelectionRange | null {
-    const pt = { start: { x: col, y: row }, end: { x: col, y: row } };
-    this.selection = pt;
-    return { viewport: pt, screen: pt };
+    return this.selectInRow(row, col, col);
   }
 
   selectLine(_col: number, row: number): GhosttySelectionRange | null {
-    const pt = { start: { x: 0, y: row }, end: { x: Math.max(0, this.cols - 1), y: row } };
-    this.selection = pt;
-    return { viewport: pt, screen: pt };
+    return this.selectInRow(row, 0, this.cols - 1);
+  }
+
+  private selectInRow(row: number, start: number, end: number): GhosttySelectionRange | null {
+    this.setSelection({ x: start, y: row }, { x: end, y: row });
+    const screen = this.selectionRange();
+    if (!screen) return null;
+    return { viewport: { start: { x: start, y: row }, end: { x: end, y: row } }, screen };
   }
 
   hyperlinkAt(_col: number, _row: number): string | null {
@@ -335,121 +450,223 @@ export class GhosttyTerminalCore {
   }
 
   clearSelection(): void {
-    this.selection = null;
+    if (this.handle !== 0) this.runtime.backend.clearSelection(this.handle);
   }
 
-  private emptyCell(): GhosttyCell {
+  private color(word: number, fallback: GhosttyColor): GhosttyColor {
+    const tag = word >>> 24;
+    if (tag === 0) return fallback;
+    let color = this.colors.get(word);
+    if (!color) {
+      color =
+        tag === 3
+          ? { r: (word >>> 16) & 0xff, g: (word >>> 8) & 0xff, b: word & 0xff }
+          : indexedColor(word & 0xff, this.theme.palette);
+      // Truecolor output can name millions of colors; start over instead of keeping them all.
+      if (this.colors.size >= 4096) this.colors.clear();
+      this.colors.set(word, color);
+    }
+    return color;
+  }
+
+  /** Decodes one packed row. Neighbors with the same words share a cell object. */
+  private decodeRow(words: Uint32Array, y: number, cols: number, clusters: number[]): GhosttyRow {
+    const start = y * cols * VT_CELL_WORDS;
+    const cells: GhosttyCell[] = [];
+    let text = "";
+    let cell: GhosttyCell | null = null;
+    let previousScalar = 0;
+    let previousForeground = 0;
+    let previousBackground = 0;
+    let previousAttributes = 0;
+    for (let x = 0; x < cols; x += 1) {
+      const at = start + x * VT_CELL_WORDS;
+      const scalar = words[at]!;
+      const foreground = words[at + 1]!;
+      const background = words[at + 2]!;
+      const attributes = words[at + 3]! & ~(VT_CELL.rowWraps | VT_CELL.rowContinues);
+      const width = (attributes >>> VT_CELL.widthShift) & 3;
+      const isSpacer = width >= GHOSTTY_CELL_WIDE.spacerTail;
+      if ((attributes & VT_CELL.grapheme) !== 0) clusters.push(y, x);
+      if (
+        cell === null ||
+        scalar !== previousScalar ||
+        foreground !== previousForeground ||
+        background !== previousBackground ||
+        attributes !== previousAttributes
+      ) {
+        const front = this.color(foreground, this.theme.foreground);
+        const back = this.color(background, this.theme.background);
+        const reverse = (attributes & VT_CELL.reverse) !== 0;
+        cell = {
+          text: isSpacer || scalar === 0 ? "" : String.fromCodePoint(scalar),
+          // Only a spacer reports its width; the renderer finds a wide glyph by its spacer.
+          wide: isSpacer ? width : GHOSTTY_CELL_WIDE.narrow,
+          foreground: reverse ? back : front,
+          background: reverse ? front : back,
+          bold: (attributes & VT_CELL.bold) !== 0,
+          italic: (attributes & VT_CELL.italic) !== 0,
+          invisible: (attributes & VT_CELL.hidden) !== 0,
+          strikethrough: (attributes & VT_CELL.strike) !== 0,
+          overline: (attributes & VT_CELL.overline) !== 0,
+          underline: (attributes & (VT_CELL.underline | VT_CELL.undercurl)) !== 0,
+          selected: false,
+        };
+        previousScalar = scalar;
+        previousForeground = foreground;
+        previousBackground = background;
+        previousAttributes = attributes;
+      }
+      cells.push(cell);
+      text += isSpacer ? "" : cell.text || " ";
+    }
+    const rowBits = words[start + 3]!;
     return {
-      text: " ",
-      wide: GHOSTTY_CELL_WIDE.narrow,
-      foreground: this.theme.foreground,
-      background: this.theme.background,
-      bold: false,
-      italic: false,
-      invisible: false,
-      strikethrough: false,
-      overline: false,
-      underline: false,
-      selected: false,
+      cells,
+      text: text.trimEnd(),
+      isWrapContinuation: (rowBits & VT_CELL.rowContinues) !== 0,
+      wrapsToNext: (rowBits & VT_CELL.rowWraps) !== 0,
     };
   }
 
-  snapshot(): GhosttySnapshot {
-    const raw: BloodVtSnapshotJson | null =
-      !this.disposed && this.handle !== 0n && this.runtime.backend
-        ? this.runtime.backend.vtSnapshot(this.handle)
-        : null;
-    const rows = raw?.rows ?? this.rows;
-    const cols = raw?.cols ?? this.cols;
-    this.lastAlt = raw?.alt ?? false;
-    this.lastScrollback = raw?.sb ?? 0;
-
-    const dirtyRows = new Set<number>();
-    const rowData: GhosttyRow[] = [];
-
-    for (let y = 0; y < rows; y += 1) {
-      dirtyRows.add(y);
-      const line = raw?.lines[y];
-      const cells: GhosttyCell[] = Array.from({ length: cols }, () => this.emptyCell());
-      if (line) {
-        for (const run of line.runs) {
-          let fg = resolveColor(run.fg, this.theme.foreground, this.theme.palette);
-          let bg = resolveColor(run.bg, this.theme.background, this.theme.palette);
-          if ((run.a & ATTR_REVERSE) !== 0) {
-            const tmp = fg;
-            fg = bg;
-            bg = tmp;
-          }
-          const chars = Array.from(run.t);
-          for (let i = 0; i < chars.length; i += 1) {
-            const x = run.s + i;
-            if (x >= cols) break;
-            cells[x] = {
-              text: chars[i] ?? " ",
-              wide: GHOSTTY_CELL_WIDE.narrow,
-              foreground: fg,
-              background: bg,
-              bold: (run.a & ATTR_BOLD) !== 0,
-              italic: (run.a & ATTR_ITALIC) !== 0,
-              invisible: (run.a & ATTR_HIDDEN) !== 0,
-              strikethrough: (run.a & ATTR_STRIKE) !== 0,
-              overline: (run.a & ATTR_OVERLINE) !== 0,
-              underline: (run.a & ATTR_UNDERLINE) !== 0,
-              selected: false,
-            };
-          }
-        }
-      }
-      const text = cells.map((c) => c.text).join("").trimEnd();
-      rowData.push({
-        cells,
-        text,
-        isWrapContinuation: line?.w ?? false,
-        wrapsToNext: raw?.lines[y + 1]?.w ?? false,
-      });
+  /** Fills in the cells whose text is more than one scalar; reading them invalidates the frame. */
+  private decodeClusters(clusters: readonly number[]): void {
+    const rows = new Set<number>();
+    for (let index = 0; index < clusters.length; index += 2) {
+      const y = clusters[index]!;
+      const x = clusters[index + 1]!;
+      const cells = this.plainRows[y]!.cells as GhosttyCell[];
+      cells[x] = { ...cells[x]!, text: this.runtime.backend.grapheme(this.handle, x, y) };
+      rows.add(y);
     }
+    for (const y of rows) {
+      const row = this.plainRows[y]!;
+      const text = row.cells
+        .map((cell) => (cell.wide === GHOSTTY_CELL_WIDE.narrow ? cell.text || " " : ""))
+        .join("")
+        .trimEnd();
+      this.plainRows[y] = { ...row, text };
+    }
+  }
+
+  private selectedSpan(
+    range: GhosttySelectionRange["screen"] | null,
+    screenRow: number,
+    cols: number,
+  ): SelectedSpan | null {
+    if (!range) return null;
+    const { start, end } = range;
+    const forward = start.y < end.y || (start.y === end.y && start.x <= end.x);
+    const [first, last] = forward ? [start, end] : [end, start];
+    if (screenRow < first.y || screenRow > last.y) return null;
+    return [screenRow === first.y ? first.x : 0, screenRow === last.y ? last.x : cols - 1];
+  }
+
+  snapshot(): GhosttySnapshot {
+    const { backend } = this.runtime;
+    const frame = this.handle === 0 ? null : backend.readFrame(this.handle, this.cols, this.rows);
+    const { foreground, background, cursor } = this.theme;
+    const dirtyRows = new Set<number>();
+    if (!frame) {
+      return {
+        cols: this.cols,
+        rows: this.rows,
+        foreground,
+        background,
+        cursor,
+        cursorX: 0,
+        cursorY: 0,
+        cursorVisible: false,
+        cursorBlinking: false,
+        cursorStyle: 1,
+        dirtyRows,
+        rowData: this.rowData,
+      };
+    }
+
+    // Take everything out of the views first: any other backend call may move them.
+    const { meta } = frame;
+    const cols = meta[VT_META.cols]!;
+    const rows = meta[VT_META.rows]!;
+    const cursorX = meta[VT_META.cursorX]!;
+    const cursorY = meta[VT_META.cursorY]! | 0;
+    const cursorVisible = meta[VT_META.cursorVisible]! !== 0;
+    const cursorStyle = meta[VT_META.cursorStyle]!;
+    const cursorBlinking = (meta[VT_META.flags]! & VT_FLAG.cursorBlink) !== 0;
+    const top = meta[VT_META.scrollbackLength]! - meta[VT_META.scrollOffset]!;
+    const clusters: number[] = [];
+    this.plainRows.length = rows;
+    for (let y = 0; y < rows; y += 1) {
+      if (frame.dirtyRows[y] === 0) continue;
+      this.plainRows[y] = this.decodeRow(frame.cells, y, cols, clusters);
+      dirtyRows.add(y);
+    }
+    if (clusters.length > 0) this.decodeClusters(clusters);
+
+    const range = this.selectionRange();
+    let rowData = this.rowData;
+    if (rowData.length !== rows) {
+      rowData = rowData.slice(0, rows);
+      while (rowData.length < rows) rowData.push(EMPTY_ROW);
+    }
+    for (let y = 0; y < rows; y += 1) {
+      const span = this.selectedSpan(range, top + y, cols);
+      if (!dirtyRows.has(y) && sameSpan(span, this.selectedSpans[y] ?? null)) continue;
+      dirtyRows.add(y);
+      this.selectedSpans[y] = span;
+      const row = this.plainRows[y]!;
+      if (rowData === this.rowData) rowData = rowData.slice();
+      rowData[y] =
+        span === null
+          ? row
+          : {
+              ...row,
+              cells: row.cells.map((cell, x) =>
+                x >= span[0] && x <= span[1] ? { ...cell, selected: true } : cell,
+              ),
+            };
+    }
+    this.selectedSpans.length = rows;
+    this.rowData = rowData;
 
     return {
       cols,
       rows,
-      foreground: this.theme.foreground,
-      background: this.theme.background,
-      cursor: this.theme.cursor,
-      cursorX: raw?.cx ?? 0,
-      cursorY: raw?.cy ?? 0,
-      cursorVisible: raw?.cv ?? true,
-      cursorBlinking: raw?.cb ?? true,
-      cursorStyle: 0,
+      foreground,
+      background,
+      cursor,
+      cursorX,
+      cursorY,
+      cursorVisible,
+      cursorBlinking,
+      cursorStyle,
       dirtyRows,
       rowData,
     };
   }
 
-  selectionText(_options: { unwrap?: boolean } = {}): string {
-    if (!this.selection) return "";
-    const snap = this.snapshot();
-    const y0 = Math.min(this.selection.start.y, this.selection.end.y);
-    const y1 = Math.max(this.selection.start.y, this.selection.end.y);
-    return snap.rowData
-      .slice(Math.max(0, y0), Math.min(snap.rows, y1 + 1))
-      .map((r) => r.text)
-      .join("\n");
+  /**
+   * The selected text without the blank rows that end it; `unwrap: false` keeps one line per
+   * terminal row.
+   */
+  selectionText({ unwrap = true }: { unwrap?: boolean } = {}): string {
+    if (this.handle === 0) return "";
+    return this.runtime.backend.selectionText(this.handle, unwrap).replace(/\n+$/, "");
   }
 
   viewportPointToScreen(col: number, row: number): { x: number; y: number } | null {
-    return { x: col, y: row };
+    return { x: col, y: row + this.viewportTop() };
   }
 
+  /** `null` when the row is scrolled out of view. */
   screenPointToViewport(col: number, row: number): { x: number; y: number } | null {
-    return { x: col, y: row };
+    const y = row - this.viewportTop();
+    return y >= 0 && y < this.rows ? { x: col, y } : null;
   }
 
   dispose(): void {
-    if (this.disposed) return;
-    this.disposed = true;
-    if (this.handle !== 0n) {
-      this.runtime.backend?.vtFree(this.handle);
-      this.handle = 0n;
-    }
+    if (this.handle === 0) return;
+    this.runtime.backend.free(this.handle);
+    this.handle = 0;
   }
 }

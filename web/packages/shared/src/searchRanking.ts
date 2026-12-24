@@ -55,25 +55,12 @@ function findLoneSurrogateIndex(value: string, start: number, target: number): n
   return -1;
 }
 
-let externalFuzzyScorer: ((needle: string, haystack: string) => number | null) | null = null;
-
-export function registerFuzzyScorer(
-  scorer: ((needle: string, haystack: string) => number | null) | null,
-): void {
-  externalFuzzyScorer = scorer;
-}
-
 export function scoreSubsequenceMatch(
   value: string,
   query: string,
   options?: { ignorePosition?: boolean },
 ): number | null {
   if (!query) return 0;
-  if (externalFuzzyScorer && !NON_ASCII.test(value) && !NON_ASCII.test(query)) {
-    const score = externalFuzzyScorer(query, value);
-    if (score !== null) return Math.max(0, 1000 - Math.min(1000, score));
-    return null;
-  }
 
   let queryIndex = 0;
   let searchFrom = 0;
@@ -117,6 +104,53 @@ export function scoreSubsequenceMatch(
   }
 
   return null;
+}
+
+export interface FuzzyBatchMatch {
+  /** Position in the candidates. */
+  readonly index: number;
+  /** Lower is better. Comparable only within one ranking. */
+  readonly score: number;
+}
+
+/** Ranks every candidate in one call; `null` when it cannot take them. */
+export type FuzzyBatchRanker = (
+  needle: string,
+  candidates: readonly string[],
+  topK: number,
+) => FuzzyBatchMatch[] | null;
+
+// Below this, encoding the candidates for a native ranker costs more than scoring them here.
+const MIN_NATIVE_BATCH = 64;
+
+let nativeBatchRanker: FuzzyBatchRanker | null = null;
+
+/** Sets the ranker for large batches; `null` ranks everything in JavaScript. */
+export function registerFuzzyBatchRanker(ranker: FuzzyBatchRanker | null): void {
+  nativeBatchRanker = ranker;
+}
+
+/**
+ * The up to `topK` candidates that contain `needle` as a subsequence, best first; ties keep their
+ * order. Case counts only when `needle` has an upper case letter.
+ */
+export function rankFuzzyBatch(
+  needle: string,
+  candidates: readonly string[],
+  topK: number,
+): FuzzyBatchMatch[] {
+  if (topK <= 0) return [];
+  if (candidates.length >= MIN_NATIVE_BATCH) {
+    const ranked = nativeBatchRanker?.(needle, candidates, topK);
+    if (ranked) return ranked;
+  }
+  const ignoreCase = needle === needle.toLowerCase();
+  const matches: FuzzyBatchMatch[] = [];
+  candidates.forEach((candidate, index) => {
+    const score = scoreSubsequenceMatch(ignoreCase ? candidate.toLowerCase() : candidate, needle);
+    if (score !== null) matches.push({ index, score });
+  });
+  return matches.sort((a, b) => a.score - b.score || a.index - b.index).slice(0, topK);
 }
 
 function lengthPenalty(value: string, query: string): number {

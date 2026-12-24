@@ -8,7 +8,6 @@ Package {
         Dep { name: "fuzzy", source: .Blood }
         Dep { name: "vt", source: .Blood, caps: [.Env] }
         Dep { name: "ansi", source: .Blood }
-        Dep { name: "pdf", source: .Blood }
     ]
     ffi: Ffi { symbols: ["falq_*"] }
 }

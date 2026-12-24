@@ -1,174 +1,233 @@
-import { registerFuzzyScorer } from "@t3tools/shared/searchRanking";
-import { registerBloodVtBackend, type BloodVtSnapshotJson } from "@t3tools/terminal-ghostty/runtime";
+import { registerFuzzyBatchRanker, type FuzzyBatchMatch } from "@t3tools/shared/searchRanking";
+import {
+  registerBloodVtBackend,
+  VT_CELL_WORDS,
+  VT_META_WORDS,
+  type BloodVtBackend,
+  type BloodVtFrame,
+} from "@t3tools/terminal-ghostty/runtime";
 import wasmUrl from "../wasm/falq-compute.wasm?url";
 
+/** The exports of `falq-web-wasm/compute.blood`. A slice is a pointer and a length. */
 interface FalqComputeExports {
-  memory: WebAssembly.Memory;
-  __wasm_call_ctors?: () => void;
-  blood_alloc: (size: number, align: number) => number;
-  blood_free: (ptr: number, size: number, align: number) => void;
-  falq_wasm_abi_version: () => number;
-  falq_diff_unified: (
-    faPtr: number,
-    faLen: number,
-    fbPtr: number,
-    fbLen: number,
+  readonly memory: WebAssembly.Memory;
+  readonly __wasm_call_ctors?: () => void;
+  readonly blood_alloc: (size: number, align: number) => number;
+  readonly blood_free: (ptr: number, size: number) => void;
+  readonly falq_wasm_abi_version: () => number;
+  readonly falq_diff_unified: (
+    fileAPtr: number,
+    fileALen: number,
+    fileBPtr: number,
+    fileBLen: number,
     oldPtr: number,
     oldLen: number,
     newPtr: number,
     newLen: number,
-    haPtr: number,
-    haLen: number,
-    hbPtr: number,
-    hbLen: number,
+    headerAPtr: number,
+    headerALen: number,
+    headerBPtr: number,
+    headerBLen: number,
     context: number,
     flags: number,
     outPtr: number,
     outCap: number,
   ) => bigint;
-  falq_mermaid_render_svg: (
+  readonly falq_mermaid_render_svg: (
     srcPtr: number,
     srcLen: number,
     dark: number,
     outPtr: number,
     outCap: number,
   ) => bigint;
-  falq_fuzzy_score: (
+  readonly falq_fuzzy_rank_batch: (
     needlePtr: number,
     needleLen: number,
-    hayPtr: number,
-    hayLen: number,
-  ) => bigint;
-  falq_vt_new: (rows: number, cols: number) => bigint;
-  falq_vt_feed: (handle: bigint, dataPtr: number, dataLen: number) => bigint;
-  falq_vt_resize: (handle: bigint, rows: number, cols: number) => bigint;
-  falq_vt_reset: (handle: bigint) => bigint;
-  falq_vt_snapshot_json: (handle: bigint, outPtr: number, outCap: number) => bigint;
-  falq_vt_free: (handle: bigint) => void;
-  falq_vt_render_plain: (
-    rows: number,
-    cols: number,
-    dataPtr: number,
-    dataLen: number,
+    itemsPtr: number,
+    itemsLen: number,
+    topK: number,
+    outIndexPtr: number,
+    outScorePtr: number,
+  ) => number;
+  readonly falq_vt_new: (cols: number, rows: number) => number;
+  readonly falq_vt_free: (handle: number) => number;
+  readonly falq_vt_feed: (handle: number, ptr: number, len: number) => number;
+  readonly falq_vt_resize: (handle: number, cols: number, rows: number) => number;
+  readonly falq_vt_reset: (handle: number) => number;
+  readonly falq_vt_set_theme: (handle: number, fg: number, bg: number, cursor: number) => number;
+  readonly falq_vt_scroll: (handle: number, delta: number) => number;
+  readonly falq_vt_scroll_to_bottom: (handle: number) => number;
+  readonly falq_vt_end_sync: (handle: number) => number;
+  readonly falq_vt_read_meta: (handle: number, metaPtr: number) => number;
+  readonly falq_vt_read_frame: (
+    handle: number,
+    cellsPtr: number,
+    cellsCap: number,
+    dirtyRowsPtr: number,
+    metaPtr: number,
+  ) => number;
+  readonly falq_vt_grapheme: (
+    handle: number,
+    col: number,
+    row: number,
     outPtr: number,
     outCap: number,
-  ) => bigint;
-  falq_ansi_strip: (
-    dataPtr: number,
-    dataLen: number,
+  ) => number;
+  readonly falq_vt_take_replies: (handle: number, outPtr: number, outCap: number) => number;
+  readonly falq_vt_encode_mouse: (
+    handle: number,
+    button: number,
+    col: number,
+    row: number,
+    kind: number,
+    mods: number,
     outPtr: number,
     outCap: number,
-  ) => bigint;
-  falq_pdf_page_count: (dataPtr: number, dataLen: number) => bigint;
-  falq_pdf_extract_text: (
-    dataPtr: number,
-    dataLen: number,
+  ) => number;
+  readonly falq_vt_select: (
+    handle: number,
+    startCol: number,
+    startRow: number,
+    endCol: number,
+    endRow: number,
+  ) => number;
+  readonly falq_vt_clear_selection: (handle: number) => number;
+  readonly falq_vt_selection: (handle: number, outPtr: number, outCap: number) => number;
+  readonly falq_vt_selection_text: (
+    handle: number,
+    unwrap: number,
     outPtr: number,
     outCap: number,
-  ) => bigint;
+  ) => number;
 }
 
-const enc = new TextEncoder();
-const dec = new TextDecoder();
+const ABI_VERSION = 2;
+/** jsdiff's `FILE_HEADERS_ONLY`: `---` and `+++` lines without an `Index:` line. */
+const BDIFF_FILE_HEADERS = 4;
+const MAX_RETAINED_SCRATCH_BYTES = 1 << 20;
 
-let exportsInstance: FalqComputeExports | null = null;
-let loadPromise: Promise<FalqComputeExports | null> | null = null;
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
 
-function allocBytes(ex: FalqComputeExports, bytes: Uint8Array): [number, number] {
-  if (bytes.length === 0) return [0, 0];
-  const ptr = ex.blood_alloc(bytes.length, 1);
-  new Uint8Array(ex.memory.buffer, ptr, bytes.length).set(bytes);
-  return [ptr, bytes.length];
-}
+let compute: FalqComputeExports | null = null;
+let loading: Promise<FalqComputeExports | null> | null = null;
 
-function allocStr(ex: FalqComputeExports, text: string): [number, number] {
-  if (!text) return [0, 0];
-  return allocBytes(ex, enc.encode(text));
-}
+/**
+ * A WebAssembly buffer reused across calls. Reserving can grow the memory, which detaches every
+ * view, so make views only after the last reservation and the call that fills them.
+ */
+class Scratch {
+  private ptr = 0;
+  private capacity = 0;
 
-function freeBuf(ex: FalqComputeExports, ptr: number, len: number): void {
-  if (ptr !== 0 && len > 0) ex.blood_free(ptr, len, 1);
-}
+  reserve(ex: FalqComputeExports, bytes: number): number {
+    if (bytes <= this.capacity) return this.ptr;
+    this.release(ex);
+    let capacity = 4096;
+    while (capacity < bytes) capacity *= 2;
+    const ptr = ex.blood_alloc(capacity, 16) >>> 0;
+    if (ptr === 0) throw new RangeError("Out of WebAssembly memory");
+    this.ptr = ptr;
+    this.capacity = capacity;
+    return ptr;
+  }
 
-function readSizedOutput(
-  ex: FalqComputeExports,
-  call: (outPtr: number, outCap: number) => bigint,
-  initialCap = 4096,
-): string | null {
-  let cap = initialCap;
-  let outPtr = ex.blood_alloc(cap, 1);
-  try {
-    let needed = Number(call(outPtr, cap));
-    if (needed < 0) return null;
-    if (needed === 0) return "";
-    if (needed > cap) {
-      freeBuf(ex, outPtr, cap);
-      cap = needed;
-      outPtr = ex.blood_alloc(cap, 1);
-      needed = Number(call(outPtr, cap));
-      if (needed < 0 || needed > cap) return null;
-    }
-    return dec.decode(new Uint8Array(ex.memory.buffer, outPtr, needed));
-  } finally {
-    freeBuf(ex, outPtr, cap);
+  /** Gives an unusually large buffer back, so one huge input does not hold memory for good. */
+  trim(ex: FalqComputeExports): void {
+    if (this.capacity > MAX_RETAINED_SCRATCH_BYTES) this.release(ex);
+  }
+
+  private release(ex: FalqComputeExports): void {
+    if (this.ptr !== 0) ex.blood_free(this.ptr, this.capacity);
+    this.ptr = 0;
+    this.capacity = 0;
   }
 }
 
+const input = new Scratch();
+const output = new Scratch();
+const frameBuffer = new Scratch();
+
+/** Writes `parts` back to back into the input buffer and returns a pointer and length for each. */
+function writeInput(ex: FalqComputeExports, parts: ReadonlyArray<string | Uint8Array>): number[] {
+  // One UTF-16 unit takes at most three UTF-8 bytes.
+  const capacity = parts.reduce(
+    (total, part) => total + (typeof part === "string" ? part.length * 3 : part.length),
+    0,
+  );
+  const base = input.reserve(ex, capacity);
+  const view = new Uint8Array(ex.memory.buffer, base, capacity);
+  const spans: number[] = [];
+  let used = 0;
+  for (const part of parts) {
+    let length = part.length;
+    if (typeof part === "string") length = encoder.encodeInto(part, view.subarray(used)).written;
+    else view.set(part, used);
+    spans.push(base + used, length);
+    used += length;
+  }
+  return spans;
+}
+
+/** Runs `call`, which returns the size it needs, again with a larger buffer when it did not fit. */
+function readOutput(
+  ex: FalqComputeExports,
+  call: (outPtr: number, outCap: number) => number | bigint,
+  expected = 4096,
+): Uint8Array | null {
+  let ptr = output.reserve(ex, expected);
+  let length = Number(call(ptr, expected));
+  if (length > expected) {
+    const needed = length;
+    ptr = output.reserve(ex, needed);
+    length = Number(call(ptr, needed));
+    if (length > needed) return null;
+  }
+  return length < 0 ? null : new Uint8Array(ex.memory.buffer, ptr, length);
+}
+
+function readText(
+  ex: FalqComputeExports,
+  call: (outPtr: number, outCap: number) => number | bigint,
+  expected?: number,
+): string | null {
+  const bytes = readOutput(ex, call, expected);
+  const text = bytes && decoder.decode(bytes);
+  output.trim(ex);
+  return text;
+}
+
+async function loadFalqCompute(): Promise<FalqComputeExports | null> {
+  try {
+    // Low priority: the app paints and works without this module.
+    const response = await fetch(wasmUrl, { priority: "low" });
+    if (!response.ok) return null;
+    const isWasm = response.headers.get("content-type")?.startsWith("application/wasm") ?? false;
+    const { instance } = isWasm
+      ? await WebAssembly.instantiateStreaming(response)
+      : await WebAssembly.instantiate(await response.arrayBuffer());
+    const ex = instance.exports as unknown as FalqComputeExports;
+    ex.__wasm_call_ctors?.();
+    if (ex.falq_wasm_abi_version() !== ABI_VERSION) return null;
+    compute = ex;
+    return ex;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Loads the module once, in the background; resolves to `null` when it cannot. Until then every
+ * `blood*` function returns `null` and its caller falls back. A failed load is retried by the next
+ * call.
+ */
 export function initFalqCompute(): Promise<FalqComputeExports | null> {
-  if (exportsInstance) return Promise.resolve(exportsInstance);
-  loadPromise ??= (async () => {
-    try {
-      const response = await fetch(wasmUrl);
-      const result =
-        typeof WebAssembly.instantiateStreaming === "function"
-          ? await WebAssembly.instantiateStreaming(response).catch(async () => {
-              const fallback = await fetch(wasmUrl);
-              return WebAssembly.instantiate(await fallback.arrayBuffer());
-            })
-          : await WebAssembly.instantiate(await response.arrayBuffer());
-      const ex = result.instance.exports as unknown as FalqComputeExports;
-      ex.__wasm_call_ctors?.();
-      if (ex.falq_wasm_abi_version() !== 1) return null;
-      exportsInstance = ex;
-      registerFuzzyScorer(bloodFuzzyScore);
-      registerBloodVtBackend({
-        ensureReady: async () => (await initFalqCompute()) !== null,
-        vtNew: bloodVtNew,
-        vtFeed: bloodVtFeed,
-        vtResize: bloodVtResize,
-        vtReset: bloodVtReset,
-        vtSnapshot: bloodVtSnapshot,
-        vtFree: bloodVtFree,
-      });
-      if (typeof window !== "undefined") {
-        (window as unknown as Record<string, unknown>).__falqCompute = {
-          ready: true,
-          diff: bloodUnifiedDiff,
-          mermaid: bloodRenderMermaidSvg,
-          fuzzy: bloodFuzzyScore,
-          vtPlain: bloodVtRenderPlain,
-          vtNew: bloodVtNew,
-          vtFeed: bloodVtFeed,
-          vtSnapshot: bloodVtSnapshot,
-          vtFree: bloodVtFree,
-          ansiStrip: bloodAnsiStrip,
-          pdfPageCount: bloodPdfPageCount,
-          pdfExtractText: bloodPdfExtractText,
-        };
-      }
-      return ex;
-    } catch {
-      return null;
-    }
-  })();
-  return loadPromise;
+  loading ??= loadFalqCompute().then((ex) => {
+    if (!ex) loading = null;
+    return ex;
+  });
+  return loading;
 }
-
-export function isFalqComputeReady(): boolean {
-  return exportsInstance !== null;
-}
-
-const BDIFF_FILE_HEADERS = 4;
 
 export function bloodUnifiedDiff(
   oldFileName: string,
@@ -177,178 +236,191 @@ export function bloodUnifiedDiff(
   newStr: string,
   context = 3,
 ): string | null {
-  const ex = exportsInstance;
+  const ex = compute;
   if (!ex) return null;
-  const [faP, faL] = allocStr(ex, oldFileName);
-  const [fbP, fbL] = allocStr(ex, newFileName);
-  const [oldP, oldL] = allocStr(ex, oldStr);
-  const [newP, newL] = allocStr(ex, newStr);
-  try {
-    return readSizedOutput(
-      ex,
-      (outPtr, outCap) =>
-        ex.falq_diff_unified(
-          faP,
-          faL,
-          fbP,
-          fbL,
-          oldP,
-          oldL,
-          newP,
-          newL,
-          0,
-          0,
-          0,
-          0,
-          context,
-          BDIFF_FILE_HEADERS,
-          outPtr,
-          outCap,
-        ),
-      Math.max(4096, oldL + newL + 512),
-    );
-  } finally {
-    freeBuf(ex, faP, faL);
-    freeBuf(ex, fbP, fbL);
-    freeBuf(ex, oldP, oldL);
-    freeBuf(ex, newP, newL);
-  }
-}
-
-export function bloodRenderMermaidSvg(source: string, dark: boolean): string | null {
-  const ex = exportsInstance;
-  if (!ex) return null;
-  const [srcP, srcL] = allocStr(ex, source);
-  try {
-    return readSizedOutput(
-      ex,
-      (outPtr, outCap) => ex.falq_mermaid_render_svg(srcP, srcL, dark ? 1 : 0, outPtr, outCap),
-      32768,
-    );
-  } finally {
-    freeBuf(ex, srcP, srcL);
-  }
-}
-
-export function bloodFuzzyScore(needle: string, haystack: string): number | null {
-  const ex = exportsInstance;
-  if (!ex) return null;
-  const [nP, nL] = allocStr(ex, needle);
-  const [hP, hL] = allocStr(ex, haystack);
-  try {
-    const score = Number(ex.falq_fuzzy_score(nP, nL, hP, hL));
-    return score < 0 ? null : score;
-  } finally {
-    freeBuf(ex, nP, nL);
-    freeBuf(ex, hP, hL);
-  }
-}
-
-export function bloodVtNew(rows: number, cols: number): bigint {
-  const ex = exportsInstance;
-  if (!ex) return 0n;
-  return ex.falq_vt_new(rows, cols);
-}
-
-export function bloodVtFeed(handle: bigint, data: string | Uint8Array): void {
-  const ex = exportsInstance;
-  if (!ex || handle === 0n) return;
-  const bytes = typeof data === "string" ? enc.encode(data) : data;
-  const [p, l] = allocBytes(ex, bytes);
-  try {
-    ex.falq_vt_feed(handle, p, l);
-  } finally {
-    freeBuf(ex, p, l);
-  }
-}
-
-export function bloodVtResize(handle: bigint, rows: number, cols: number): void {
-  const ex = exportsInstance;
-  if (!ex || handle === 0n) return;
-  ex.falq_vt_resize(handle, rows, cols);
-}
-
-export function bloodVtReset(handle: bigint): void {
-  const ex = exportsInstance;
-  if (!ex || handle === 0n) return;
-  ex.falq_vt_reset(handle);
-}
-
-export function bloodVtSnapshot(handle: bigint): BloodVtSnapshotJson | null {
-  const ex = exportsInstance;
-  if (!ex || handle === 0n) return null;
-  const raw = readSizedOutput(
-    ex,
-    (outPtr, outCap) => ex.falq_vt_snapshot_json(handle, outPtr, outCap),
-    16384,
+  const [aPtr, aLen, bPtr, bLen, oldPtr, oldLen, newPtr, newLen] = writeInput(ex, [
+    oldFileName,
+    newFileName,
+    oldStr,
+    newStr,
+  ]) as [number, number, number, number, number, number, number, number];
+  const patch = readText(ex, (outPtr, outCap) =>
+    ex.falq_diff_unified(
+      aPtr,
+      aLen,
+      bPtr,
+      bLen,
+      oldPtr,
+      oldLen,
+      newPtr,
+      newLen,
+      0,
+      0,
+      0,
+      0,
+      context,
+      BDIFF_FILE_HEADERS,
+      outPtr,
+      outCap,
+    ),
   );
-  if (!raw) return null;
-  try {
-    return JSON.parse(raw) as BloodVtSnapshotJson;
-  } catch {
-    return null;
-  }
+  input.trim(ex);
+  return patch;
 }
 
-export function bloodVtFree(handle: bigint): void {
-  const ex = exportsInstance;
-  if (!ex || handle === 0n) return;
-  ex.falq_vt_free(handle);
-}
-
-export function bloodVtRenderPlain(rows: number, cols: number, data: string): string | null {
-  const ex = exportsInstance;
+/** `null` for anything but a valid flowchart, the one diagram type the module draws. */
+export function bloodRenderMermaidSvg(source: string, dark: boolean): string | null {
+  const ex = compute;
   if (!ex) return null;
-  const [dP, dL] = allocStr(ex, data);
-  try {
-    return readSizedOutput(
-      ex,
-      (outPtr, outCap) => ex.falq_vt_render_plain(rows, cols, dP, dL, outPtr, outCap),
-      Math.max(4096, rows * cols * 2),
-    );
-  } finally {
-    freeBuf(ex, dP, dL);
-  }
+  const [ptr, length] = writeInput(ex, [source]) as [number, number];
+  const svg = readText(
+    ex,
+    (outPtr, outCap) => ex.falq_mermaid_render_svg(ptr, length, dark ? 1 : 0, outPtr, outCap),
+    32_768,
+  );
+  input.trim(ex);
+  return svg;
 }
 
-export function bloodAnsiStrip(data: string): string | null {
-  const ex = exportsInstance;
+/**
+ * Ranks all `candidates` in one WebAssembly call and returns up to `topK`, best first. `null` when
+ * the module is not loaded or a candidate holds the NUL that separates them.
+ */
+export function bloodFuzzyRankBatch(
+  needle: string,
+  candidates: readonly string[],
+  topK: number,
+): FuzzyBatchMatch[] | null {
+  const ex = compute;
   if (!ex) return null;
-  const [dP, dL] = allocStr(ex, data);
-  try {
-    return readSizedOutput(
-      ex,
-      (outPtr, outCap) => ex.falq_ansi_strip(dP, dL, outPtr, outCap),
-      Math.max(1024, dL + 64),
-    );
-  } finally {
-    freeBuf(ex, dP, dL);
-  }
+  const limit = Math.min(topK, candidates.length);
+  if (limit <= 0) return [];
+  const items = candidates.join("\0");
+  let separators = 0;
+  for (let at = items.indexOf("\0"); at !== -1; at = items.indexOf("\0", at + 1)) separators += 1;
+  if (separators !== candidates.length - 1) return null;
+
+  const [needlePtr, needleLen, itemsPtr, itemsLen] = writeInput(ex, [needle, items]) as [
+    number,
+    number,
+    number,
+    number,
+  ];
+  const indexPtr = output.reserve(ex, limit * 8);
+  const scorePtr = indexPtr + limit * 4;
+  const count = ex.falq_fuzzy_rank_batch(
+    needlePtr,
+    needleLen,
+    itemsPtr,
+    itemsLen,
+    limit,
+    indexPtr,
+    scorePtr,
+  );
+  const indices = new Uint32Array(ex.memory.buffer, indexPtr, count);
+  const scores = new Int32Array(ex.memory.buffer, scorePtr, count);
+  const matches: FuzzyBatchMatch[] = [];
+  // The matcher scores higher for better; the search helpers rank lower first.
+  for (let at = 0; at < count; at += 1) matches.push({ index: indices[at]!, score: -scores[at]! });
+  input.trim(ex);
+  output.trim(ex);
+  return matches;
 }
 
-export function bloodPdfPageCount(data: Uint8Array): number | null {
-  const ex = exportsInstance;
-  if (!ex) return null;
-  const [p, l] = allocBytes(ex, data);
-  try {
-    const n = Number(ex.falq_pdf_page_count(p, l));
-    return n < 0 ? null : n;
-  } finally {
-    freeBuf(ex, p, l);
-  }
+/** A terminal exists only once the module has loaded, so its handle proves `compute` is set. */
+function vt(): FalqComputeExports {
+  if (!compute) throw new Error("falq-compute.wasm is not loaded");
+  return compute;
 }
 
-export function bloodPdfExtractText(data: Uint8Array): string | null {
-  const ex = exportsInstance;
-  if (!ex) return null;
-  const [p, l] = allocBytes(ex, data);
-  try {
-    return readSizedOutput(
-      ex,
-      (outPtr, outCap) => ex.falq_pdf_extract_text(p, l, outPtr, outCap),
-      Math.max(8192, l),
-    );
-  } finally {
-    freeBuf(ex, p, l);
-  }
-}
+const META_BYTES = VT_META_WORDS * 4;
+const NO_BYTES = new Uint8Array(0);
+let frame: BloodVtFrame | null = null;
+
+const vtBackend: BloodVtBackend = {
+  ensureReady: async () => (await initFalqCompute()) !== null,
+  create: (cols, rows) => vt().falq_vt_new(cols, rows),
+  free: (handle) => {
+    vt().falq_vt_free(handle);
+  },
+  feed: (handle, data) => {
+    const ex = vt();
+    const [ptr, length] = writeInput(ex, [data]) as [number, number];
+    ex.falq_vt_feed(handle, ptr, length);
+    input.trim(ex);
+  },
+  resize: (handle, cols, rows) => {
+    vt().falq_vt_resize(handle, cols, rows);
+  },
+  reset: (handle) => {
+    vt().falq_vt_reset(handle);
+  },
+  setTheme: (handle, foreground, background, cursor) => {
+    vt().falq_vt_set_theme(handle, foreground, background, cursor);
+  },
+  scroll: (handle, deltaRows) => {
+    vt().falq_vt_scroll(handle, deltaRows);
+  },
+  scrollToBottom: (handle) => {
+    vt().falq_vt_scroll_to_bottom(handle);
+  },
+  endSynchronizedOutput: (handle) => {
+    vt().falq_vt_end_sync(handle);
+  },
+  readMeta: (handle) => {
+    const ex = vt();
+    const ptr = output.reserve(ex, META_BYTES);
+    if (ex.falq_vt_read_meta(handle, ptr) === 0) return null;
+    return new Uint32Array(ex.memory.buffer, ptr, VT_META_WORDS);
+  },
+  readFrame: (handle, cols, rows) => {
+    const ex = vt();
+    const cellWords = cols * rows * VT_CELL_WORDS;
+    const cellBytes = cellWords * 4;
+    const cellsPtr = frameBuffer.reserve(ex, cellBytes + META_BYTES + rows);
+    const metaPtr = cellsPtr + cellBytes;
+    const dirtyPtr = metaPtr + META_BYTES;
+    if (ex.falq_vt_read_frame(handle, cellsPtr, cellWords, dirtyPtr, metaPtr) < 0) return null;
+    const { buffer } = ex.memory;
+    // The same views serve every frame until the grid changes or the memory moves.
+    if (
+      frame?.cells.buffer !== buffer ||
+      frame.cells.byteOffset !== cellsPtr ||
+      frame.cells.length !== cellWords ||
+      frame.dirtyRows.length !== rows
+    ) {
+      frame = {
+        cells: new Uint32Array(buffer, cellsPtr, cellWords),
+        meta: new Uint32Array(buffer, metaPtr, VT_META_WORDS),
+        dirtyRows: new Uint8Array(buffer, dirtyPtr, rows),
+      };
+    }
+    return frame;
+  },
+  grapheme: (handle, col, row) =>
+    readText(vt(), (ptr, cap) => vt().falq_vt_grapheme(handle, col, row, ptr, cap)) ?? "",
+  takeReplies: (handle) =>
+    readText(vt(), (ptr, cap) => vt().falq_vt_take_replies(handle, ptr, cap)) ?? "",
+  encodeMouse: (handle, button, col, row, kind, mods) =>
+    readOutput(vt(), (ptr, cap) =>
+      vt().falq_vt_encode_mouse(handle, button, col, row, kind, mods, ptr, cap),
+    ) ?? NO_BYTES,
+  select: (handle, startCol, startRow, endCol, endRow) => {
+    vt().falq_vt_select(handle, startCol, startRow, endCol, endRow);
+  },
+  clearSelection: (handle) => {
+    vt().falq_vt_clear_selection(handle);
+  },
+  selection: (handle) => {
+    const ex = vt();
+    const ptr = output.reserve(ex, 16);
+    if (ex.falq_vt_selection(handle, ptr, 4) === 0) return null;
+    return new Uint32Array(ex.memory.buffer, ptr, 4);
+  },
+  selectionText: (handle, unwrap) =>
+    readText(vt(), (ptr, cap) => vt().falq_vt_selection_text(handle, unwrap ? 1 : 0, ptr, cap)) ??
+    "",
+};
+
+registerBloodVtBackend(vtBackend);
+registerFuzzyBatchRanker(bloodFuzzyRankBatch);

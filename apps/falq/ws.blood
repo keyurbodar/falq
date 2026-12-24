@@ -742,11 +742,16 @@ priv fn rpc_call(
         }
         let live_only = p.offset is .None && p.channel == agent.APP_EVENTS_TOPIC
         let missed = std.sync.Shared.with_mutex<agent.EventHubState, agent.Catchup>(hub, { mut st =>
+            if live_only {
+                // Its position alone: copying the history only to drop it would cost every page load.
+                let pos = st.broker.recover(p.channel, std.u64.MAX, "").pos
+                return agent.Catchup { epoch: pos.epoch, offset: pos.offset, recovered: true, frames: [] }
+            }
             st.catch_up(p.channel, p.offset ?? 0u64, p.epoch)
         })
         peer.channels.insert(p.channel.clone(), missed.offset)
         let reply = SubscribeReply { channel: p.channel.clone(), epoch: missed.epoch.clone(), offset: missed.offset, recovered: missed.recovered }
-        let then: Vec<agent.LiveFrame> = if live_only { [] } else { missed.frames }
+        let then: Vec<agent.LiveFrame> = missed.frames
         // Always last: whatever comes after it is live.
         then.push(agent.LiveFrame {
             topic: p.channel,

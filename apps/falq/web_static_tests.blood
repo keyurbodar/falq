@@ -33,7 +33,7 @@ priv fn write_build(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoErro
 /// Answers any API route with a body worth compressing.
 priv layer BigApp: http.App {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        for (i, path) in [(1u32, "/api/v1/health"), (2u32, "/api/v1/threads"), (3u32, "/api/v1/small"), (4u32, "/api/v1/blob")] {
+        for (i, path) in [(1u32, "/api/v1/health"), (2u32, "/api/v1/threads"), (3u32, "/api/v1/small"), (4u32, "/api/v1/blob"), (5u32, "/api/v1/tagged"), (6u32, "/api/v1/ranged")] {
             b.add(.Get, path, i)?
         }
     }
@@ -44,6 +44,8 @@ priv layer BigApp: http.App {
             2u32 => http.Response.json(200u16, big_reply())
             3u32 => http.Response.json(200u16, "small")
             4u32 => http.Response.bytes(200u16, std.bytes.of_str(big_reply()))
+            5u32 => http.Response.json(200u16, big_reply()).with_header("ETag", "\"t\"")
+            6u32 => http.Response.json(200u16, big_reply()).with_header("Accept-Ranges", "bytes")
             _ => http.unmatched_response(req) ?? http.Response.status(404u16)
         }
     }
@@ -143,6 +145,8 @@ test "files too big for the memory cache keep their encoding, type and validator
         let size = big.len()
         std.sys.Fs.write("${dist}/assets/x-9f.js", big.view_of().to_vec())?
         std.sys.Fs.write("${dist}/assets/x-9f.js.br", big.view_of().to_vec())?
+        std.sys.Fs.write("${dist}/assets/x-9f.js.gz", big.view_of().to_vec())?
+        std.sys.Fs.write("${dist}/assets/100% %41.js", big.view_of().to_vec())?
         let web = WebStatic.open(dist)?
         defer { web.close() }
         provide {
@@ -150,15 +154,24 @@ test "files too big for the memory cache keep their encoding, type and validator
             FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m), WebAppExchange(web, f.limiter, f.m),
         } {
             let srv = http.TestServer.new()?
-            for (accept, coding) in [("br", "br"), ("identity", "")] {
+            let tags: Vec<str> = []
+            for (accept, coding) in [("br", "br"), ("gzip", "gzip"), ("identity", "")] {
                 let res = srv.call(asset("/assets/x-9f.js", accept))
                 assert res.status == 200u16 && res.body.len() == size && header_of(res, "Content-Encoding") == coding
                 assert header_of(res, "Content-Type").contains("javascript") && header_of(res, "Cache-Control").contains("immutable")
                 let tag = header_of(res, "ETag")
-                assert tag.contains("-br\"") == (coding == "br")
+                assert tag.contains("-br\"") == (coding == "br") && !tags.contains(tag) && res.has_header("Accept-Ranges") == coding.is_empty()
+                // The validator of another encoding does not hold for this one.
+                for other in tags { assert srv.call(asset("/assets/x-9f.js", accept).header("If-None-Match", other)).status == 200u16 }
+                tags.push(tag.clone())
                 assert srv.call(asset("/assets/x-9f.js", accept).header("If-None-Match", tag)).status == 304u16
                 let head = srv.call(http.TestReq.head("/assets/x-9f.js").header("Accept-Encoding", accept))
                 assert head.status == 200u16 && head.body.is_empty() && header_of(head, "Content-Length") == "${size}"
+            }
+            assert srv.call(asset("/assets/x-9f.js", "br").header("Range", "bytes=0-3")).body_text()? == "1234"
+            // Names are decoded once, however the file is read.
+            for path in ["/assets/100%25%20%2541.js", "//assets//x-9f.js"] {
+                assert srv.get(path).body.len() == size
             }
         }
     }
@@ -185,10 +198,19 @@ test "app routes give the page without a token, while the API keeps its own answ
                 assert header_of(res, "Cache-Control") == "no-cache" && header_of(res, "Content-Type").starts_with("text/html")
                 assert header_of(res, "Content-Security-Policy") == "frame-ancestors 'none'"
                 assert header_of(res, "X-Frame-Options") == "DENY" && header_of(res, "X-Content-Type-Options") == "nosniff"
-                assert !res.has_header("ETag") && !res.has_header("Last-Modified")
+                assert !res.has_header("Last-Modified")
+                let tag = header_of(res, "ETag")
+                let same = srv.call(http.TestReq.get(path).header("If-None-Match", tag))
+                assert same.status == 304u16 && same.body.is_empty() && header_of(same, "ETag") == tag
+                let head = srv.call(http.TestReq.head(path))
+                assert head.status == 200u16 && head.body.is_empty() && header_of(head, "Content-Length") == "${PAGE.len()}" && header_of(head, "ETag") == tag
+                for r in [same, head] {
+                    assert header_of(r, "Cache-Control") == "no-cache" && header_of(r, "Content-Security-Policy") == "frame-ancestors 'none'" && header_of(r, "X-Frame-Options") == "DENY"
+                }
             }
+            let old = header_of(srv.get("/"), "ETag")
             std.sys.write_text("${dist}/index.html", "<title>new build</title>")?
-            assert srv.get("/threads/123").body_text()? == "<title>new build</title>"
+            assert srv.call(http.TestReq.get("/threads/123").header("If-None-Match", old)).body_text()? == "<title>new build</title>"
             for path in ["/assets/missing.js", "/robots.txt", "/.vite/manifest.json", "/.env"] {
                 assert srv.get(path).status == 404u16
             }
@@ -300,6 +322,9 @@ test "configured origins may call the API and open its socket, and none may by d
             let allowed = srv.call(preflight)
             assert allowed.status == 204u16 && header_of(allowed, "Access-Control-Allow-Origin") == DEV_ORIGIN
             assert header_of(allowed, "Access-Control-Allow-Methods").contains("POST") && header_of(allowed, "Access-Control-Allow-Headers").contains("Authorization")
+            for name in ["X-Filename", "Range", "If-None-Match", "If-Range"] {
+                assert [h.trim() for h in header_of(allowed, "Access-Control-Allow-Headers").split(",")].contains(name)
+            }
             let evil = srv.call(http.TestReq.options("/api/v1/threads").header("Origin", "https://evil.example"))
             assert !evil.has_header("Access-Control-Allow-Origin") && !evil.has_header("Access-Control-Allow-Methods")
 
@@ -308,6 +333,7 @@ test "configured origins may call the API and open its socket, and none may by d
                 let res = srv.call(req)
                 assert res.status == status && header_of(res, "Access-Control-Allow-Origin") == DEV_ORIGIN
                 assert res.headers_all("Vary").contains("Origin")
+                assert header_of(res, "Access-Control-Expose-Headers") == "X-Falq-Epoch, ETag, Content-Range"
             }
             assert !srv.call(http.TestReq.get("/api/v1/threads").header("Origin", "https://evil.example").bearer(EDGE_KEY)).has_header("Access-Control-Allow-Origin")
 
@@ -340,7 +366,7 @@ test "large text replies are gzipped for clients that take it, from the reactor 
             assert packed.body.len() < plain.body.len() && header_of(packed, "Content-Type").starts_with("application/json")
             assert std.compress.gzip.decompress(packed.body.view_of(), 1_000_000u64)? == plain.body
             assert !srv.call(get.clone().header("Accept-Encoding", "gzip;q=0, *")).has_header("Content-Encoding")
-            for path in ["/api/v1/small", "/api/v1/blob"] {
+            for path in ["/api/v1/small", "/api/v1/blob", "/api/v1/tagged", "/api/v1/ranged"] {
                 assert !srv.call(http.TestReq.get(path).bearer(EDGE_KEY).header("Accept-Encoding", "gzip")).has_header("Content-Encoding")
             }
         }

@@ -46,12 +46,22 @@ pub layer FalqEdge: http.App needs { http.App, std.sys.Fs } {
     }
 }
 
+/// Registers every operation under the id its `Routes.layout` gives it. `Routes.register` would hold the `max_body` of a
+/// `.Worker` route to that of the server, so no upload could take more than the other routes do.
+priv fn register_api_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    let id = 0u32
+    for endpoints in [FalqApi.contract().endpoints, FalqOpsApi.contract().endpoints, FalqWebApi.contract().endpoints] {
+        for ep in endpoints {
+            b.add(ep.method, ep.path, id, http.RoutePolicy { route_kind: ep.route_kind, max_body: ep.max_body, encoding: ep.encoding, body_plan: ep.body_plan })?
+            id += 1u32
+        }
+    }
+}
+
 /// Combined `http.App` adapter mounting [[FalqApi]], [[FalqOpsApi]], and [[FalqWebApi]] onto one router.
 pub layer FalqCombinedApp: http.App needs { FalqApi, FalqOpsApi, FalqWebApi } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        let (_, ops_base) = FalqApi.Routes.register(mut b, 0u32)?
-        let (_, web_base) = FalqOpsApi.Routes.register(mut b, ops_base)?
-        let _ = FalqWebApi.Routes.register(mut b, web_base)?
+        register_api_routes(mut b)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -76,9 +86,7 @@ pub layer FalqCombinedApp: http.App needs { FalqApi, FalqOpsApi, FalqWebApi } {
 /// here and [[FalqLanes]] takes it from there. A second copy of the handlers would double them in the binary.
 pub layer FalqRouteTable: http.App {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        let (_, ops_base) = FalqApi.Routes.register(mut b, 0u32)?
-        let (_, web_base) = FalqOpsApi.Routes.register(mut b, ops_base)?
-        let _ = FalqWebApi.Routes.register(mut b, web_base)?
+        register_api_routes(mut b)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -176,32 +184,95 @@ priv fn git_dir(dir: str) -> str {
     if dir.is_empty() { "." } else { dir.clone() }
 }
 
-/// Runs git for a request. The repository is not trusted: its hooks, monitors and external programs stay off, and
-/// git sees no more of the environment than `base_env`, and no terminal to prompt on.
-priv fn run_git_argv(args: Vec<str>, base_env: Vec<str> = []) -> OkReply needs { std.sys.Process } {
-    let argv: Vec<str> = [
-        "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.sshCommand=false", "-c", "diff.external=false",
-    ]
-    for a in args {
-        argv.push(a.clone())
+/// Settings that keep git from running what the config of a repository names: hooks, monitors, helpers, proxies, signers
+/// and the submodules' own. The last value of a setting wins, and these come after every file.
+priv const GIT_GUARDS: [str; 27] = [
+    "core.hooksPath=/dev/null",
+    "core.fsmonitor=false",
+    "core.askPass=",
+    "core.pager=cat",
+    "core.attributesFile=/dev/null",
+    "core.alternateRefsCommand=true",
+    "credential.helper=",
+    "diff.external=false",
+    "protocol.ext.allow=never",
+    "protocol.fd.allow=never",
+    "protocol.file.allow=user",
+    "gpg.program=gpg",
+    "gpg.openpgp.program=gpg",
+    "gpg.x509.program=gpgsm",
+    "gpg.ssh.program=ssh-keygen",
+    "gpg.ssh.defaultKeyCommand=",
+    "commit.gpgSign=false",
+    "tag.gpgSign=false",
+    "push.gpgSign=false",
+    "submodule.recurse=false",
+    "fetch.recurseSubmodules=false",
+    "push.recurseSubmodules=no",
+    "gc.auto=0",
+    "gc.recentObjectsHook=",
+    "maintenance.auto=false",
+    "core.editor=false",
+    "sequence.editor=false",
+]
+
+/// Git sees no more of the environment than the caller's, no config or attributes of the system, no proxy command and no
+/// terminal to prompt on.
+priv const GIT_ENV: [str; 4] = ["GIT_CONFIG_NOSYSTEM=1", "GIT_ATTR_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0", "GIT_PROXY_COMMAND="]
+
+priv fn git_output(args: Vec<str>, base_env: Vec<str>, allow_ssh: bool, timeout_ns: u64) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    // `ssh` works with keys that need no answer.
+    let argv: Vec<str> = ["-c", if allow_ssh { "core.sshCommand=ssh -oBatchMode=yes" } else { "core.sshCommand=false" }]
+    for setting in GIT_GUARDS {
+        argv.push("-c")
+        argv.push(setting.clone())
     }
-    let res: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(std.sys.Command {
+    argv.append_cloned(args)
+    std.sys.Process.run_status(std.sys.Command {
         program: "git",
         args: argv,
         cwd: "",
-        env: .Some(agent.merge_child_env(base_env.view_of(), ["GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0"])),
+        env: .Some(agent.merge_child_env(base_env.view_of(), GIT_ENV.to_vec().view_of())),
         stdout: .Capture,
         stderr: .Capture,
-        timeout_ns: 15_000_000_000u64,
-    })
-    match res {
-        .Ok(out) => if out.status is .Code { code } && code == 0u8 {
+        timeout_ns: timeout_ns,
+    })?
+}
+
+/// Whether the config of the repository `args` start in, rather than the user's, defines a content filter. Those are
+/// programs under names of its choosing, so no setting turns them all off.
+priv fn has_own_filters(args: Vec<str>, base_env: Vec<str>) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let argv: Vec<str> = if args.len() > 1u64 && args[0] == "-C" { ["-C", args[1].clone()] } else { [] }
+    argv.append_move(["config", "--includes", "--show-scope", "--name-only", "-z", "--get-regexp", "^filter\\..*\\.(clean|smudge|process)$"])
+    // Scopes and names take turns. Without a match, or outside a repository, there is no output.
+    let found = git_output(argv, base_env, false, 15_000_000_000u64)?.stdout.split("\0")
+    for i in 0u64..found.len() {
+        if i % 2u64 == 0u64 && (found[i] == "local" || found[i] == "worktree") { return true }
+    }
+    false
+}
+
+/// Runs git for a request. The repository is not trusted: nothing its config names is run, and one with content filters of
+/// its own is refused. `args` may start with `-C` and a directory. Only with `allow_ssh` may git reach remotes over `ssh`.
+priv fn run_guarded_git(args: Vec<str>, base_env: Vec<str>, allow_ssh: bool, timeout_ns: u64) -> OkReply needs { std.sys.Process } {
+    let ran: Result<Option<std.sys.Output>, std.sys.IoError> = try {
+        if has_own_filters(args, base_env)? { .None } else { .Some(git_output(args, base_env, allow_ssh, timeout_ns)?) }
+    }
+    match ran {
+        .Ok(.Some(out)) => if out.status is .Code { code: 0u8 } {
             OkReply { ok: true }
         } else {
-            OkReply { ok: false, error: agent.strip_ansi(out.stderr).trim() }
+            let said = agent.strip_ansi(if out.stderr.trim().is_empty() { out.stdout } else { out.stderr }).trim()
+            OkReply { ok: false, error: if said.is_empty() { "git failed" } else { said } }
         }
-        .Err(_) => OkReply { ok: false, error: "failed to spawn git" }
+        .Ok(.None) => OkReply { ok: false, error: "the config of this repository defines content filters, which are programs, so git is not run in it" }
+        .Err(_) => OkReply { ok: false, error: "git could not be run, or took too long" }
     }
+}
+
+/// [[run_guarded_git]] for work on this machine alone.
+priv fn run_git_argv(args: Vec<str>, base_env: Vec<str> = []) -> OkReply needs { std.sys.Process } {
+    run_guarded_git(args, base_env, false, 15_000_000_000u64)
 }
 
 /// An empty path is refused, and so is one git would read as an option.
@@ -510,7 +581,11 @@ priv fn stored_mcp_specs(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>) -
 }
 
 priv fn stored_plugins(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>) -> Vec<agent.PluginManifest> needs { std.sys.Fs } {
-    let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.PluginRow>>(db_ref) { mut s => s.list_plugins() ?? [] }
+    decode_plugins(std.sync.Shared.with_mutex<store.Store, Vec<store.PluginRow>>(db_ref) { mut s => s.list_plugins() ?? [] })
+}
+
+/// The manifests of `rows`, without those that do not decode.
+priv fn decode_plugins(rows: Vec<store.PluginRow>) -> Vec<agent.PluginManifest> {
     let out: Vec<agent.PluginManifest> = []
     for r in rows {
         if (try std.json.decode<agent.PluginManifest>(r.manifest_json)) is .Ok(m) { out.push(m.clone()) }

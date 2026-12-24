@@ -85,6 +85,29 @@ pub fn index_memory_record(
     saved
 }
 
+/// Indexes the cached vectors for approximate search once there are enough of them, and again each time they have
+/// doubled. `indexed` is how many there were the last time, whose index later vectors join. Recall waits while the index
+/// is built, and scans every vector when it cannot be.
+priv fn refresh_vector_index(
+    vec_cache: std.sync.Shared<std.sync.Mutex<store.VectorCache>>,
+    indexed: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { std.tasks.Tasks } {
+    let (len, min) = std.sync.Shared.with_mutex<store.VectorCache, (u64, u64)>(vec_cache) { mut vc => (vc.len(), vc.ivf_min_entries) }
+    let last = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(indexed) { a => a.load(std.sync.Ordering.Acquire) }
+    if len < std.num.max(min, last * 2u64) {
+        return
+    }
+    // Of the turns that end together, one does the work.
+    let (_, claimed) = std.sync.Shared.with<std.sync.Atomic<u64>, (u64, bool)>(indexed) { a =>
+        a.compare_exchange(last, len, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+    }
+    if claimed {
+        std.sync.Shared.with_mutex<store.VectorCache, ()>(vec_cache) { mut vc =>
+            let _ = (try vc.rebuild_ivf()).is_ok()
+        }
+    }
+}
+
 priv fn search_store_lexical(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>, query: str, limit: i64) -> Vec<store.ArchivalMemoryRow> needs { std.sys.Fs } {
     std.sync.Shared.with_mutex<store.Store, Vec<store.ArchivalMemoryRow>>(db_ref, { mut s =>
         (try s.search_archival_memory(query, limit)).ok() ?? []

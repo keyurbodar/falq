@@ -41,12 +41,17 @@ pub fn plugin_vault_key(plugin_id: str, key: str) -> str {
     "plugin:${plugin_id}:${key}"
 }
 
+/// A `plugin.toml` spells events `before_tool`; they are the `before:tool` of the stored manifests.
+priv fn hook_event(name: str) -> str {
+    name.replace("_", ":")
+}
+
 pub fn plugin_subscribes_hook(p: PluginManifest, event_name: str) -> bool {
     if !p.enabled {
         return false
     }
     for h in p.hooks {
-        if h == event_name || h == "*" {
+        if h == "*" || hook_event(h) == hook_event(event_name) {
             return true
         }
     }
@@ -180,4 +185,224 @@ pub fn execute_plugin_tool(
         }
     }
     fail ToolError { tool: plugin_tool_name(plugin_id, tool_name), message: "plugin tool '${plugin_id}/${tool_name}' not found or disabled" }
+}
+
+// ---- plugin.toml ----
+
+priv const PLUGIN_FILE: str = "plugin.toml"
+/// The longest tool name model providers take.
+priv const TOOL_NAME_MAX_BYTES: u64 = 64u64
+
+priv fn manifest_error(plugin_dir: str, message: str) -> CommandError {
+    CommandError { id: plugin_dir.clone(), message: message.clone() }
+}
+
+/// The string under `key`, or `default` when there is none. A value of another type is an error, not a default.
+priv fn manifest_str(t: toml.Value, key: str, default: str, plugin_dir: str) -> str fails { CommandError } {
+    match t.get(key) {
+        .None => default.clone()
+        .Some(.Str { v }) => v.clone()
+        .Some(_) => fail manifest_error(plugin_dir, "'${key}' must be a string")
+    }
+}
+
+/// `id` becomes part of vault keys, environment entries, paths and tool names, whose separators it must not hold.
+priv fn is_plugin_id(id: str) -> bool {
+    for bad in [":", "/", "..", "=", "__"] {
+        if id.contains(bad) {
+            return false
+        }
+    }
+    for b in std.bytes.of_str(id) {
+        if b <= 32u8 || b == 127u8 {
+            return false
+        }
+    }
+    !id.is_empty()
+}
+
+priv fn is_tool_name(name: str) -> bool {
+    for b in std.bytes.of_str(name) {
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !plain {
+            return false
+        }
+    }
+    name.len() <= TOOL_NAME_MAX_BYTES
+}
+
+/// `text` as one word of a shell command.
+priv fn shell_word(text: str) -> str {
+    for b in std.bytes.of_str(text) {
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '/' || b == '.' || b == '_' || b == '-'
+        if !plain {
+            return "'${text.replace("'", "'\\''")}'"
+        }
+    }
+    text.clone()
+}
+
+/// A command that starts with `./` runs the file of that name in `plugin_dir`; any other is left to the shell.
+priv fn plugin_command(command: str, plugin_dir: str) -> str fails { CommandError } {
+    if !command.starts_with("./") {
+        return command.clone()
+    }
+    let end = command.find(" ") ?? command.len()
+    if command[2u64..end].clone().split("/").contains("..") {
+        fail manifest_error(plugin_dir, "'${command}' leaves the plugin's directory")
+    }
+    "${shell_word(plugin_dir)}${command[1u64..command.len()]}"
+}
+
+priv fn parse_plugin_tool(t: toml.Value, plugin_id: str, plugin_dir: str) -> PluginToolDef fails { CommandError } {
+    let name = manifest_str(t, "name", "", plugin_dir)?
+    let command = manifest_str(t, "command", "", plugin_dir)?
+    if name.is_empty() || command.is_empty() {
+        fail manifest_error(plugin_dir, "a tool needs a 'name' and a 'command'")
+    }
+    // A provider refuses the whole request for one tool it does not like.
+    if !is_tool_name(plugin_tool_name(plugin_id, name)) {
+        fail manifest_error(plugin_dir, "tool '${name}': '${plugin_tool_name(plugin_id, name)}' must be at most ${TOOL_NAME_MAX_BYTES} letters, digits, '_' or '-'")
+    }
+    let params_json = manifest_str(t, "params_json", "{\"type\":\"object\"}", plugin_dir)?
+    if !((try std.json.Value.parse(params_json)) is .Ok(v) && v.is_object()) {
+        fail manifest_error(plugin_dir, "tool '${name}': 'params_json' must be a JSON object")
+    }
+    PluginToolDef {
+        name: name,
+        description: manifest_str(t, "description", "", plugin_dir)?,
+        params_json: params_json,
+        command: plugin_command(command, plugin_dir)?,
+    }
+}
+
+/// Reads the text of a `plugin.toml` that lies in `plugin_dir`.
+pub fn parse_plugin_toml(raw: str, plugin_dir: str) -> PluginManifest fails { CommandError } {
+    let root = try {
+        toml.parse(raw)?
+    } catch {
+        toml.Error { line, msg, .. } => fail manifest_error(plugin_dir, "line ${line}: ${msg}")
+    }
+    let id = manifest_str(root, "id", "", plugin_dir)?
+    if !is_plugin_id(id) {
+        fail manifest_error(plugin_dir, "'id' must be non-empty, without ':', '/', '..', '=', '__' or whitespace")
+    }
+    let hooks: Vec<str> = []
+    match root.get("hooks") {
+        .None => {}
+        .Some(.Array { items }) => for item in items {
+            let .Str { v } = item else { fail manifest_error(plugin_dir, "'hooks' must be an array of strings") }
+            hooks.push(v.clone())
+        }
+        .Some(_) => fail manifest_error(plugin_dir, "'hooks' must be an array of strings")
+    }
+    let tools: Vec<PluginToolDef> = []
+    match root.get("tools") {
+        .None => {}
+        .Some(.Array { items }) => for item in items {
+            tools.push(parse_plugin_tool(item, id, plugin_dir)?)
+        }
+        .Some(_) => fail manifest_error(plugin_dir, "'tools' must be [[tools]] tables")
+    }
+    let enabled = match root.get("enabled") {
+        .None => true
+        .Some(.Bool { v }) => v
+        .Some(_) => fail manifest_error(plugin_dir, "'enabled' must be true or false")
+    }
+    PluginManifest {
+        id: id,
+        name: manifest_str(root, "name", id, plugin_dir)?,
+        version: manifest_str(root, "version", "0.1.0", plugin_dir)?,
+        entrypoint: plugin_command(manifest_str(root, "entrypoint", "", plugin_dir)?, plugin_dir)?,
+        hooks: hooks,
+        tools: tools,
+        enabled: enabled,
+    }
+}
+
+/// Puts `m` in the place of the manifest with its id, or at the end.
+priv fn put_plugin(mut out: Vec<PluginManifest>, m: PluginManifest) {
+    for i in 0u64..out.len() {
+        if out[i].id == m.id {
+            out[i] = m.clone()
+            return
+        }
+    }
+    out.push(m.clone())
+}
+
+/// Where a user's or a workspace's plugins lie, one directory each.
+pub fn plugins_dir(root: str) -> str {
+    std.path.join(root, ".falq/plugins")
+}
+
+/// The plugins in `<home>/.falq/plugins`, then those in `<cwd>/.falq/plugins`, which replace a user's plugin of the
+/// same id. Each directory is read in name order. A file that is missing or malformed is skipped; an empty `home` or
+/// `cwd` holds none.
+pub fn discover_plugins(cwd: str, home: str) -> Vec<PluginManifest> needs { std.sys.Fs } {
+    let out: Vec<PluginManifest> = []
+    for root in [home.clone(), cwd.clone()] {
+        if root.is_empty() {
+            continue
+        }
+        let dir = plugins_dir(root)
+        let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => continue }
+        for e in entries {
+            let plugin_dir = std.path.join(dir, e.name)
+            let raw = std.sys.Fs.read_text(std.path.join(plugin_dir, PLUGIN_FILE)) catch {
+                std.sys.IoError { .. } => continue
+                std.Malformed { .. } => continue
+            }
+            if (try parse_plugin_toml(raw, plugin_dir)) is .Ok(m) {
+                put_plugin(mut out, m)
+            }
+        }
+    }
+    out
+}
+
+/// `dotfile` in its order, then the `stored` plugins it lacks. A stored plugin replaces the dotfile one of its id, so
+/// storing a disabled one switches that off.
+pub fn merge_plugins(dotfile: [PluginManifest], stored: [PluginManifest]) -> Vec<PluginManifest> {
+    let out = dotfile.to_vec()
+    for m in stored {
+        put_plugin(mut out, m)
+    }
+    out
+}
+
+// ---- before_tool ----
+
+/// What a `before_tool` hook wants done with a tool call.
+@derive(std.Json, Eq, Show)
+pub struct BeforeToolDecision {
+    /// `allow` or `block`.
+    pub decision: str = "allow"
+    pub reason: str = ""
+    /// The JSON object to call the tool with instead; empty to keep the arguments.
+    pub updated_args_json: str = ""
+}
+
+/// Reads what a `before_tool` hook printed. Only a JSON object that says `block` stops the call: a hook that prints
+/// nothing, or anything else, allows it. New arguments come as an object in `updated_args`, or as its text in
+/// `updated_args_json`; anything but an object is ignored.
+pub fn parse_before_tool_decision(stdout: str) -> BeforeToolDecision {
+    let said = std.json.Value.parse(stdout) catch { std.json.Bad { .. } => return BeforeToolDecision {} }
+    let reason = json_text(said, "reason")
+    if json_text(said, "decision") == "block" {
+        return BeforeToolDecision { decision: "block", reason: if reason.is_empty() { "blocked by plugin hook" } else { reason } }
+    }
+    let updated = if said.get_view("updated_args") is .Some(args) { args.encode() } else { json_text(said, "updated_args_json") }
+    let is_object = (try std.json.Value.parse(updated)) is .Ok(v) && v.is_object()
+    BeforeToolDecision { reason: reason, updated_args_json: if is_object { updated } else { "" } }
+}
+
+// ---- guarded extraction ----
+
+/// The files that extracting `archive_path` into `target_dir` would create. Fails when the extraction would be refused,
+/// so a caller can lease and checkpoint them before anything is written.
+pub fn archive_extract_paths(archive_path: str, target_dir: str) -> Vec<str> needs { std.sys.Fs } fails { ToolError } {
+    let members = read_archive(archive_path, false)?
+    check_extraction(target_dir, members)?
+    [std.path.join(target_dir, m.path) for m in members if m.kind == .File]
 }

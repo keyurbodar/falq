@@ -72,3 +72,121 @@ test "every built-in tool schema is valid JSON, and delegate_task offers its opt
         }
     }
 }
+
+priv const GUARD_TOML: str = r##"
+id = "my-guard"
+name = "My Guard"
+version = "0.2.0"
+entrypoint = "./hook.sh --strict"
+hooks = ["before_tool", "after_tool"]
+
+[[tools]]
+name = "check"
+description = "Run custom check"
+command = "./check.sh"
+params_json = '{"type":"object","properties":{"target":{"type":"string"}}}'
+
+[[tools]]
+name = "date"
+command = "date -u"
+"##
+
+test "parse_plugin_toml reads every field, and resolves only ./ commands against the plugin's directory" {
+    let m = parse_plugin_toml(GUARD_TOML, "/p/my-guard")?
+    assert m == PluginManifest {
+        id: "my-guard",
+        name: "My Guard",
+        version: "0.2.0",
+        entrypoint: "/p/my-guard/hook.sh --strict",
+        hooks: ["before_tool", "after_tool"],
+        tools: [
+            PluginToolDef { name: "check", description: "Run custom check", command: "/p/my-guard/check.sh", params_json: "{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"}}}" },
+            PluginToolDef { name: "date", command: "date -u" },
+        ],
+    }
+    // Both spellings of an event are one event, and only that one.
+    assert plugin_subscribes_hook(m, "before:tool") && plugin_subscribes_hook(m, "before_tool") && !plugin_subscribes_hook(m, "before:turn")
+    assert parse_plugin_toml("id = \"x\"", "/p/x")? == PluginManifest { id: "x", name: "x" }
+    assert !parse_plugin_toml("id = \"x\"\nenabled = false", "/p/x")?.enabled
+    assert parse_plugin_toml("id = \"x\"\nentrypoint = \"./run\"", "/it's/$(x)")?.entrypoint == "'/it'\\''s/$(x)'/run"
+}
+
+test "parse_plugin_toml rejects bad ids, escaping commands, and values of the wrong type" {
+    for id in ["", "a:b", "a/b", "..", "a..b", "a=b", "a b", "a\\tb", "a__b"] {
+        assert (try parse_plugin_toml("id = \"${id}\"", "/p")) is .Err(e) && e.message.contains("'id' must be")
+    }
+    for bad in [
+        "entrypoint = \"./../other/hook.sh\"",
+        "entrypoint = \"./a/../../hook.sh\"",
+        "entrypoint = 1",
+        "enabled = \"false\"",
+        "hooks = \"before_tool\"",
+        "hooks = [1]",
+        "tools = 1",
+        "[[tools]]\nname = \"t\"",
+        "[[tools]]\ncommand = \"true\"",
+        "[[tools]]\nname = \"a b\"\ncommand = \"true\"",
+        "[[tools]]\nname = \"t\"\ncommand = \"true\"\nparams_json = \"[]\"",
+        "[[tools]]\nname = \"t\"\ncommand = \"true\"\nparams_json = \"{\"",
+        "name = ",
+    ] {
+        assert (try parse_plugin_toml("id = \"x\"\n${bad}", "/p")).is_err()
+    }
+}
+
+priv fn put_plugin_file(root: str, dir: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = "${plugins_dir(root)}/${dir}"
+    std.sys.Fs.make_dir_all(at)?
+    std.sys.write_text("${at}/plugin.toml", text)?
+}
+
+test "discover_plugins finds user and workspace plugins, lets the workspace override, and survives broken files" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq plugins")?
+        defer { td.close() ?? () }
+        let home = "${td.path()}/home"
+        let cwd = "${td.path()}/work"
+        assert discover_plugins(cwd, home).is_empty() && discover_plugins("", "").is_empty()
+        put_plugin_file(home, "b-shared", "id = \"shared\"\nversion = \"1\"")?
+        put_plugin_file(home, "a-user", "id = \"user\"")?
+        put_plugin_file(home, "broken", "id = \"broken")?
+        put_plugin_file(home, "bad-id", "id = \"a:b\"")?
+        std.sys.Fs.make_dir_all("${plugins_dir(home)}/no-file")?
+        std.sys.write_text("${plugins_dir(home)}/stray.txt", "x")?
+        std.sys.Fs.make_dir_all("${plugins_dir(home)}/binary")?
+        std.sys.Fs.write_atomic("${plugins_dir(home)}/binary/plugin.toml", [255u8, 254u8])?
+        put_plugin_file(cwd, "mine", "id = \"mine\"\nentrypoint = \"./hook.sh\"")?
+        put_plugin_file(cwd, "shared", "id = \"shared\"\nversion = \"2\"")?
+
+        let found = discover_plugins(cwd, home)
+        assert ["${p.id}@${p.version}" for p in found] == ["user@0.1.0", "shared@2", "mine@0.1.0"]
+        assert ["${p.id}@${p.version}" for p in discover_plugins("", home)] == ["user@0.1.0", "shared@1"]
+
+        // The directory's name has a space, and the hook still runs.
+        let hook = "${plugins_dir(cwd)}/mine/hook.sh"
+        std.sys.write_text(hook, "#!/bin/sh\necho ran\n")?
+        assert run_bash("chmod +x '${hook}'", "", 5000u64)?.is_empty()
+        assert exec_plugin_entrypoint(found[2].entrypoint, "{}", 5000u64)? == "ran"
+    }
+}
+
+test "merge_plugins keeps the dotfile order and lets a stored plugin replace or disable one of its id" {
+    let dot = [PluginManifest { id: "a", name: "dot a" }, PluginManifest { id: "b", name: "dot b", tools: [PluginToolDef { name: "t", command: "true" }] }]
+    let stored = [PluginManifest { id: "z", name: "z" }, PluginManifest { id: "b", name: "off b", enabled: false, tools: [PluginToolDef { name: "t", command: "true" }] }]
+    let all = merge_plugins(dot, stored)
+    assert [p.name.clone() for p in all] == ["dot a", "off b", "z"]
+    assert plugin_tool_specs(dot).len() == 1u64 && plugin_tool_specs(all.view_of()).is_empty()
+    assert merge_plugins(dot, []) == dot.to_vec() && merge_plugins([], stored) == stored.to_vec()
+}
+
+test "parse_before_tool_decision blocks only when told to, and takes new arguments only as an object" {
+    let allow = BeforeToolDecision {}
+    for plain in ["", "ok", "blocked", "[1]", "\"block\"", "{\"decision\":", "{}", "{\"decision\":\"allow\"}", "{\"decision\":1}", "{\"updated_args\":[1]}", "{\"updated_args\":null}", "{\"updated_args_json\":\"nope\"}"] {
+        assert parse_before_tool_decision(plain) == allow
+    }
+    assert parse_before_tool_decision("{\"decision\":\"block\"}") == BeforeToolDecision { decision: "block", reason: "blocked by plugin hook" }
+    assert parse_before_tool_decision("{\"decision\":\"block\",\"reason\":\"no\",\"updated_args\":{}}") == BeforeToolDecision { decision: "block", reason: "no" }
+    let nested = parse_before_tool_decision("{\"decision\":\"allow\",\"updated_args\":{\"path\":\"a \\\"b\\\"\",\"n\":[1,{\"x\":null}]}}")
+    assert nested == BeforeToolDecision { updated_args_json: "{\"path\":\"a \\\"b\\\"\",\"n\":[1,{\"x\":null}]}" }
+    assert parse_before_tool_decision("{\"updated_args_json\":\"{\\\"a\\\":1}\"}").updated_args_json == "{\"a\":1}"
+}

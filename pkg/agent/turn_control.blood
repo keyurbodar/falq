@@ -8,6 +8,21 @@ pub service TurnControl default NoopTurnControl {
     fn drain_steer() -> Vec<str>
     /// Asks a human to approve one tool call and blocks until they answer. False means denied or cancelled.
     fn request_confirm(call_id: str, tool: str, args_json: str) -> bool
+    /// Asks a human a question and blocks until they answer. `.None` means nobody can answer or the turn was cancelled.
+    fn request_question(call_id: str, question: str, options: Vec<str>) -> Option<str> {
+        let _ = call_id
+        let _ = question
+        let _ = options
+        .None
+    }
+    /// Asks a human to store a secret under `key` and blocks until they do. Only whether it was saved comes
+    /// back; the value goes straight to the vault and never passes through the turn.
+    fn request_secret(call_id: str, key: str, prompt: str) -> bool {
+        let _ = call_id
+        let _ = key
+        let _ = prompt
+        false
+    }
 }
 
 /// Control for a turn nobody is watching: never cancelled, never steered. It denies approvals, because

@@ -109,6 +109,11 @@ pub fn sanitized_pty_env(extra: Vec<(str, str)> = []) -> pty.EnvPolicy needs { s
     pty.EnvPolicy.Clear(sanitized_child_env_pairs(extra))
 }
 
+/// Pure `pty.EnvPolicy.Clear(...)` built from a startup-captured `base` allowlisted env + `extra`.
+pub fn sanitized_pty_env_from(base: [str], extra: [str] = []) -> pty.EnvPolicy {
+    pty.EnvPolicy.Clear(parse_env_entries(merge_child_env(base, extra).view_of()))
+}
+
 /// Pure child-env merge for parallel worker threads that already hold a startup-captured `base`
 /// allowlisted environment: keeps only allowlisted keys from `base` and overlays `overrides`.
 pub fn merge_child_env(base: [str], overrides: [str] = []) -> Vec<str> {

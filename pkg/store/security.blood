@@ -121,6 +121,19 @@ pub fn Store.vault_del(mut s: Store, secret_key: str) needs { std.sys.Fs } fails
     let _ = s.db.exec_params("DELETE FROM vault_secrets WHERE key = ?", params.view_of())?
 }
 
+/// Lists vault keys in sorted order, filtered to those starting with `prefix` (all keys when empty).
+pub fn Store.vault_list_prefix(mut s: Store, prefix: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = s.db.query_params("SELECT key FROM vault_secrets ORDER BY key ASC", [])?
+    let out: Vec<str> = []
+    for row in rs.rows {
+        let k = val_text(row.vals[0])
+        if prefix.is_empty() || k.starts_with(prefix) {
+            out.push(k)
+        }
+    }
+    out
+}
+
 pub fn mint_falq_jwt(secret: str, subject: str, scope: str, now_sec: i64, ttl_sec: i64) -> str fails { jwt.Error } {
     let sb = std.bytes.of_str(secret)
     let sk = jwt.SigningKey.hs256(sb.view_of())?

@@ -69,6 +69,17 @@ priv fn run_routine_tick(
     }
 }
 
+priv layer RoutineTicker(
+    shared: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
+    last_routine_tick: std.sync.Shared<std.sync.Atomic<u64>>,
+): http.Ticker needs { std.sys.Fs, std.sys.Clock } {
+    fn on_tick(now_ms: u64) -> http.TickAction {
+        run_routine_tick(shared, hub, last_routine_tick, now_ms)
+        .Continue
+    }
+}
+
 priv fn recover_incomplete_turns_on_boot(
     shared: std.sync.Shared<std.sync.Mutex<store.Store>>,
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
@@ -252,6 +263,13 @@ pub fn main() -> u8 {
                     }
                     let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(6u64)?)
                     defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
+                    let registry = std.sync.Shared.new_mutex<TunnelRegistry>(TunnelRegistry.new()?)
+                    defer { std.sync.Shared.release_mutex<TunnelRegistry>(move registry) }
+                    let ledger = std.sync.Shared.new_mutex<UpgradeLedger>(UpgradeLedger.new()?)
+                    defer { std.sync.Shared.release_mutex<UpgradeLedger>(move ledger) }
+                    let lane = std.sync.Channel.new<UpgradedConn>(MAX_WS_SESSIONS)
+                    defer { close_lane(move lane) }
+                    reset_stale_tunnels(shared, registry)
                     let pending_on_boot = std.sync.Shared.with_mutex<store.Store, u64>(shared, |mut s: store.Store| -> u64 {
                         try {
                             let inc = s.list_incomplete_turns()?
@@ -276,7 +294,7 @@ pub fn main() -> u8 {
                     defer { std.sync.Shared.release_atomic<u64>(move last_routine_tick) }
                     let m = FalqMetrics.new(inotify_ok)
                     defer { FalqMetrics.close(move m) }
-                    provide { std.tasks.PoolTasks, pty.PtySys, std.os.Libc, http.DnsLookup, http.ClientFetch(fetch_cfg), http.Call.FromClient, agent.OpenAiLlm(llm_ep), LocalTools, FalqApiLive(shared, vkey, jsec, hub, terms, subagents), FalqApi.App } {
+                    provide { std.tasks.PoolTasks, pty.PtySys, std.os.Libc, http.DnsLookup, http.ClientFetch(fetch_cfg), http.Call.FromClient, agent.OpenAiLlm(llm_ep), LocalTools, TunnelNodeLive(registry, terms), FalqApiLive(shared, vkey, jsec, hub, terms, subagents), FalqApi.App } {
                         if pending_on_boot > 0u64 {
                             let rec_n = recover_incomplete_turns_on_boot(shared, hub)
                             std.sys.Stdio.eprintln(format_structured_log(
@@ -287,10 +305,9 @@ pub fn main() -> u8 {
                             ))
                         }
                         provide { FalqMiddlewareApp(access_key, jsec, limiter, hub, m) } {
-                            http.serve_with(port, http.ServeOptions {}, |now_ms: u64| -> http.TickAction {
-                                run_routine_tick(shared, hub, last_routine_tick, now_ms)
-                                http.TickAction.Continue
-                            })?
+                            provide { FalqGateway(access_key, jsec, limiter, m, shared, ledger, lane), RoutineTicker(shared, hub, last_routine_tick), http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                                serve_gateway(port, lane, ledger, registry, terms, shared)?
+                            }
                         }
                     }
                     true

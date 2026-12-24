@@ -44,7 +44,7 @@ test "FalqApi serves threads, durable /send idempotency, machines+JWT, routines,
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(6u64)?)
         defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
         provide { pty.PtySys, std.os.Libc, std.tasks.Tasks.Deterministic, MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}), http.Call.FromClient } {
-            provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents), FalqApi.App } {
+            provide { agent.NodeTunnel.None, FalqApiLive(shared, vkey, jsec, hub, terms, subagents), FalqApi.App } {
                 provide { http.Call.Loopback } {
             let h_resp = http.Call.execute(http.ClientRequest.get("http://local/api/v1/health"))?
             assert h_resp.status == 200u16
@@ -191,7 +191,7 @@ test "FalqApi serves 3-tier memory, lazy MCP gateway, plugins, plugin-scoped vau
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(6u64)?)
         defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
         provide { pty.PtySys, std.os.Libc, std.tasks.Tasks.Deterministic, MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}), http.Call.FromClient } {
-            provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents), FalqApi.App } {
+            provide { agent.NodeTunnel.None, FalqApiLive(shared, vkey, jsec, hub, terms, subagents), FalqApi.App } {
                 provide { http.Call.Loopback } {
             let _ = http.Call.execute(http.ClientRequest.post("http://local/api/v1/memory/core").with_json(store.CoreMemoryBlock {
                 key: "persona",
@@ -302,7 +302,7 @@ test "Phase R1-R4: Auth/GCRA middleware (401/200/429), live SSE stream, VT100 te
         let access_key = "falq-secret-key"
 
         provide { pty.PtySys, std.os.Libc, std.tasks.Tasks.Deterministic, MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}), http.Call.FromClient } {
-            provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents), FalqApi.App } {
+            provide { agent.NodeTunnel.None, FalqApiLive(shared, vkey, jsec, hub, terms, subagents), FalqApi.App } {
                 provide { FalqMiddlewareApp(access_key, jsec, lim, hub, m) } {
                     provide { http.Call.Loopback } {
                     let h_open = http.Call.execute(http.ClientRequest.get("http://local/api/v1/health"))?

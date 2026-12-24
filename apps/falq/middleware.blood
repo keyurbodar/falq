@@ -9,6 +9,26 @@ pub struct LivePtyRequest {
     pub cols: u16 = 80u16
 }
 
+/// The bearer token of `req`, from `Authorization` or `X-Falq-Token`; empty when it carries none.
+pub fn request_token(req: http.Request) -> str {
+    if req.header("Authorization") is .Some(auth) && auth.starts_with("Bearer ") {
+        return auth[7..auth.len()].clone()
+    }
+    req.header("X-Falq-Token") ?? ""
+}
+
+/// Whether `token` is the access key or a live JWT signed by this server.
+pub fn token_authorizes(token: str, access_key: str, jwt_secret: str, now_sec: i64) -> bool {
+    if token.is_empty() {
+        return false
+    }
+    if token == access_key {
+        return true
+    }
+    let vres: Result<store.FalqTokenClaims, jwt.Error> = try store.verify_falq_jwt(token, jwt_secret, now_sec)
+    vres.is_ok()
+}
+
 pub layer FalqMiddlewareApp(
     access_key: str,
     jwt_secret: str,
@@ -37,26 +57,7 @@ pub layer FalqMiddlewareApp(
 
         let path = std.text.from_utf8_slice(req.path()) ?? ""
         if !access_key.is_empty() && path != "/api/v1/health" {
-            let mut_tok = ""
-            if req.header("Authorization") is .Some(auth) {
-                if auth.starts_with("Bearer ") {
-                    mut_tok = auth[7..auth.len()].clone()
-                }
-            }
-            if mut_tok.is_empty() {
-                if req.header("X-Falq-Token") is .Some(xt) {
-                    mut_tok = xt
-                }
-            }
-            let auth_ok = if mut_tok == access_key {
-                true
-            } else if !mut_tok.is_empty() {
-                let now_sec = now_ns_i64 / 1000000000i64
-                let vres: Result<store.FalqTokenClaims, jwt.Error> = try store.verify_falq_jwt(mut_tok, jwt_secret, now_sec)
-                vres.is_ok()
-            } else {
-                false
-            }
+            let auth_ok = token_authorizes(request_token(req), access_key, jwt_secret, now_ns_i64 / 1000000000i64)
             if !auth_ok {
                 m.auth_rejected.inc()
                 return http.Response.error_json(401u16, "unauthorized", "invalid or missing bearer token")

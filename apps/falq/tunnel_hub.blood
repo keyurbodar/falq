@@ -1,0 +1,467 @@
+/// Primary side of the reverse tunnels: a registry of attached `falq-node` WebSockets, the `agent.NodeTunnel` layer over it, and the per-connection session.
+///
+/// A node dials out to `GET /api/v1/tunnel/ws`, so it needs no open inbound port. Each connection
+/// owns a bounded outbox drained by one writer task; its reader task routes replies to waiting
+/// callers and PTY output to the terminal hub. Every connection carries a generation, so the
+/// cleanup of a replaced connection cannot touch the one that replaced it.
+namespace falq
+
+/// Frames queued towards one node; a node this far behind is treated as gone.
+priv const TUNNEL_OUTBOX: u64 = 1024u64
+priv const TUNNEL_MAX_STREAMS: u64 = 256u64
+priv const TUNNEL_IDLE_NS: u64 = 45000000000u64
+priv const TUNNEL_PTY_OPEN_TIMEOUT_MS: u64 = 10000u64
+
+/// `outbox` and the `pending` values are `std.hot` handles to linear `std.sync.Sink`s, which map
+/// values cannot hold directly. They are only opened under the registry mutex.
+pub struct NodeTunnelHandle {
+    pub machine_id: str
+    pub generation: u64
+    pub mux: realtime.TunnelMux
+    priv outbox: u64
+    priv pending: std.SecureMap<u64, u64>
+    priv ptys: std.SecureMap<u64, str>
+}
+
+pub struct TunnelRegistry {
+    pub nodes: std.SecureMap<str, NodeTunnelHandle>
+    priv next_generation: u64 = 1u64
+}
+
+/// A terminal whose PTY went away with its tunnel.
+@derive(Eq, Show)
+pub struct OrphanedPty {
+    pub stream_id: u64
+    pub terminal_id: str
+}
+
+pub fn TunnelRegistry.new() -> TunnelRegistry needs { std.sys.Random } fails { std.sys.IoError } {
+    TunnelRegistry { nodes: std.SecureMap.new()? }
+}
+
+priv fn release_sink<T: std.Portable>(handle: u64) {
+    if std.hot.try_box_take<std.sync.Sink<T>>(handle) is .Some(s) {
+        std.sync.Sink.release<T>(move s)
+    }
+}
+
+priv fn NodeTunnelHandle.send(h: NodeTunnelHandle, stream_id: u64, msg: realtime.TunnelMsg) -> bool {
+    std.hot.try_with_box<std.sync.Sink<str>, bool>(h.outbox, { s =>
+        std.sync.Sink.try_send<str>(s, realtime.encode_tunnel_msg(stream_id, msg)).is_ok()
+    }) ?? false
+}
+
+/// Drops every sink: the writer drains and stops, and each waiting caller sees its channel close.
+priv fn NodeTunnelHandle.shut(move h: NodeTunnelHandle) -> Vec<OrphanedPty> {
+    release_sink<str>(h.outbox)
+    for reply in h.pending.values_view() {
+        release_sink<realtime.TunnelRpcReply>(reply)
+    }
+    let orphans: Vec<OrphanedPty> = []
+    h.ptys.for_each({ sid, tid => orphans.push(OrphanedPty { stream_id: sid, terminal_id: tid.clone() }) })
+    orphans
+}
+
+/// Attaches `machine_id`, replacing (and shutting) any previous connection it had.
+/// Returns the new connection's generation and the PTYs lost with the old one.
+pub fn TunnelRegistry.attach(
+    mut r: TunnelRegistry,
+    machine_id: str,
+    move outbox: std.sync.Sink<str>,
+) -> Option<(u64, Vec<OrphanedPty>)> needs { std.sys.Random } {
+    let boxed = match std.hot.try_box_new_shared<std.sync.Sink<str>>(move outbox) {
+        .Ok(h) => h
+        .Err(back) => {
+            std.sync.Sink.release<str>(move back)
+            return .None
+        }
+    }
+    let generation = r.next_generation
+    let handle: Option<NodeTunnelHandle> = try {
+        .Some(NodeTunnelHandle {
+            machine_id: machine_id.clone(),
+            generation: generation,
+            mux: realtime.TunnelMux.new(TUNNEL_MAX_STREAMS)?,
+            outbox: boxed,
+            pending: std.SecureMap.new()?,
+            ptys: std.SecureMap.new()?,
+        })
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(h) = handle else {
+        release_sink<str>(boxed)
+        return .None
+    }
+    r.next_generation += 1u64
+    let orphans = if r.nodes.remove(machine_id) is .Some(old) { old.shut() } else { [] }
+    r.nodes.insert(machine_id.clone(), move h)
+    .Some((generation, orphans))
+}
+
+/// Detaches `machine_id` if connection `generation` still owns it; `None` when it was replaced.
+pub fn TunnelRegistry.detach(mut r: TunnelRegistry, machine_id: str, generation: u64) -> Option<Vec<OrphanedPty>> {
+    let .Some(h) = r.nodes.remove(machine_id) else { return .None }
+    if h.generation != generation {
+        r.nodes.insert(machine_id.clone(), move h)
+        return .None
+    }
+    .Some(h.shut())
+}
+
+/// Shuts every connection; their sessions then clean up as if the nodes had disconnected.
+pub fn TunnelRegistry.shut_all(mut r: TunnelRegistry) {
+    for h in r.nodes.values_view() {
+        release_sink<str>(h.outbox)
+    }
+}
+
+pub fn TunnelRegistry.is_attached(r: TunnelRegistry, machine_id: str) -> bool {
+    r.nodes.contains(machine_id)
+}
+
+/// Runs `f` on the live handle of `machine_id` in place.
+priv fn TunnelRegistry.with_node<R>(mut r: TunnelRegistry, machine_id: str, f: |mut NodeTunnelHandle| -> R) -> Option<R> {
+    let .Some(h) = r.nodes.remove(machine_id) else { return .None }
+    let out = f(mut h)
+    r.nodes.insert(machine_id.clone(), move h)
+    .Some(out)
+}
+
+/// Opens a stream whose first reply goes to `reply`, without sending anything yet.
+/// Releases `reply` and returns `None` when the machine is gone or has no stream to spare.
+pub fn TunnelRegistry.open_call(
+    mut r: TunnelRegistry,
+    machine_id: str,
+    move reply: std.sync.Sink<realtime.TunnelRpcReply>,
+) -> Option<u64> {
+    let boxed = match std.hot.try_box_new_shared<std.sync.Sink<realtime.TunnelRpcReply>>(move reply) {
+        .Ok(h) => h
+        .Err(back) => {
+            std.sync.Sink.release<realtime.TunnelRpcReply>(move back)
+            return .None
+        }
+    }
+    let opened = r.with_node<Option<u64>>(machine_id, { mut h =>
+        let sid = h.mux.open_stream()
+        if sid is .Some(id) {
+            h.pending.insert(id, boxed)
+        }
+        sid
+    }) ?? .None
+    if opened is .None {
+        release_sink<realtime.TunnelRpcReply>(boxed)
+    }
+    opened
+}
+
+/// Marks `stream_id` as the PTY of `terminal_id`, so it outlives its first reply.
+pub fn TunnelRegistry.bind_pty(mut r: TunnelRegistry, machine_id: str, stream_id: u64, terminal_id: str) {
+    let _ = r.with_node<()>(machine_id, { mut h => h.ptys.insert(stream_id, terminal_id.clone()) })
+}
+
+pub fn TunnelRegistry.send(mut r: TunnelRegistry, machine_id: str, stream_id: u64, msg: realtime.TunnelMsg) -> bool {
+    r.with_node<bool>(machine_id, { mut h =>
+        if !h.mux.can_send_data(stream_id) {
+            return false
+        }
+        let sent = h.send(stream_id, msg)
+        if msg is .PtyClose { .. } {
+            h.release(stream_id)
+        }
+        sent
+    }) ?? false
+}
+
+/// Forgets `stream_id`; a reply that arrives later is ignored.
+pub fn TunnelRegistry.release_stream(mut r: TunnelRegistry, machine_id: str, stream_id: u64) {
+    let _ = r.with_node<()>(machine_id, { mut h => h.release(stream_id) })
+}
+
+priv fn NodeTunnelHandle.release(mut h: NodeTunnelHandle, stream_id: u64) {
+    if h.pending.remove(stream_id) is .Some(reply) {
+        release_sink<realtime.TunnelRpcReply>(reply)
+    }
+    let _ = h.ptys.remove(stream_id)
+    let _ = h.mux.release_stream(stream_id)
+}
+
+/// Hands `reply` to the caller waiting on `stream_id`.
+pub fn TunnelRegistry.complete(mut r: TunnelRegistry, machine_id: str, generation: u64, stream_id: u64, reply: realtime.TunnelRpcReply) {
+    let _ = r.with_node<()>(machine_id, { mut h =>
+        if h.generation == generation {
+            h.deliver(stream_id, reply)
+        }
+    })
+}
+
+priv fn NodeTunnelHandle.deliver(mut h: NodeTunnelHandle, stream_id: u64, reply: realtime.TunnelRpcReply) {
+    if h.pending.remove(stream_id) is .Some(boxed) {
+        let _ = std.hot.try_with_box<std.sync.Sink<realtime.TunnelRpcReply>, bool>(boxed, { s =>
+            std.sync.Sink.try_send<realtime.TunnelRpcReply>(s, reply.clone()).is_ok()
+        })
+        release_sink<realtime.TunnelRpcReply>(boxed)
+    }
+    if !h.ptys.contains(stream_id) {
+        let _ = h.mux.release_stream(stream_id)
+    }
+}
+
+/// The terminal fed by `stream_id` on connection `generation`.
+pub fn TunnelRegistry.pty_terminal(r: TunnelRegistry, machine_id: str, generation: u64, stream_id: u64) -> Option<str> {
+    if r.nodes.get_view(machine_id) is .Some(h) && h.generation == generation {
+        return h.ptys.get_cloned(stream_id)
+    }
+    .None
+}
+
+
+/// Reserves a stream whose reply lands in `inbox`.
+priv fn open_tunnel_stream(
+    registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>,
+    machine_id: str,
+    inbox: std.sync.Channel<realtime.TunnelRpcReply>,
+) -> u64 fails { agent.NodeTunnelError } {
+    let sink = inbox.sink()
+    let opened = std.sync.Shared.with_mutex<TunnelRegistry, Option<u64>>(registry, { mut r => r.open_call(machine_id, move sink) })
+    let .Some(stream_id) = opened else {
+        fail agent.NodeTunnelError { message: "not attached, or too many streams in flight" }
+    }
+    stream_id
+}
+
+/// Sends `first` on `stream_id` and waits for the node's reply, releasing the stream on failure.
+priv fn await_tunnel_reply(
+    registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>,
+    machine_id: str,
+    stream_id: u64,
+    first: realtime.TunnelMsg,
+    inbox: std.sync.Channel<realtime.TunnelRpcReply>,
+    timeout_ms: u64,
+) -> realtime.TunnelRpcReply fails { agent.NodeTunnelError } {
+    let sent = std.sync.Shared.with_mutex<TunnelRegistry, bool>(registry, { mut r => r.send(machine_id, stream_id, first) })
+    let why = "node outbox is full or closed"
+    if sent {
+        match inbox.recv_timeout(timeout_ms * 1000000u64) {
+            .Ok(reply) => return reply
+            .Err(e) => why = if e == .Timeout { "no reply within ${timeout_ms} ms" } else { "tunnel disconnected before replying" }
+        }
+    }
+    std.sync.Shared.with_mutex<TunnelRegistry, ()>(registry, { mut r => r.release_stream(machine_id, stream_id) })
+    fail agent.NodeTunnelError { message: why }
+}
+
+pub layer TunnelNodeLive(
+    registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>,
+    terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
+): agent.NodeTunnel needs { pty.PtySys, std.os.Libc } {
+    fn is_attached(machine_id: str) -> bool {
+        std.sync.Shared.with_mutex<TunnelRegistry, bool>(registry, { mut r => r.is_attached(machine_id) })
+    }
+
+    fn call(machine_id: str, method: str, params_json: str, timeout_ms: u64) -> str fails { agent.NodeTunnelError } {
+        let request: realtime.TunnelMsg = .RpcRequest {
+            request: realtime.TunnelRpcRequest { method: method.clone(), params_json: params_json.clone() },
+        }
+        let inbox = std.sync.Channel.new<realtime.TunnelRpcReply>(1u64)
+        defer std.sync.Channel.release<realtime.TunnelRpcReply>(move inbox)
+        let sid = open_tunnel_stream(registry, machine_id, inbox)?
+        let reply = await_tunnel_reply(registry, machine_id, sid, request, inbox, timeout_ms)?
+        if !reply.ok {
+            fail agent.NodeTunnelError { message: reply.error }
+        }
+        reply.result_json
+    }
+
+    fn open_pty(machine_id: str, terminal_id: str, open: realtime.TunnelPtyOpen) fails { agent.NodeTunnelError } {
+        let inbox = std.sync.Channel.new<realtime.TunnelRpcReply>(1u64)
+        defer std.sync.Channel.release<realtime.TunnelRpcReply>(move inbox)
+        let sid = open_tunnel_stream(registry, machine_id, inbox)?
+        // Registered before the request goes out: the shell's first output can beat the reply here.
+        std.sync.Shared.with_mutex<TunnelRegistry, ()>(registry, { mut r => r.bind_pty(machine_id, sid, terminal_id) })
+        let _ = std.sync.Shared.with_mutex<agent.TerminalHubState, agent.TerminalInfo>(terms, { mut st =>
+            st.open_remote(terminal_id, open.cwd, open.rows, open.cols, machine_id, sid)
+        })
+        let refused: str = try {
+            let reply = await_tunnel_reply(registry, machine_id, sid, .PtyOpen { open: open.clone() }, inbox, TUNNEL_PTY_OPEN_TIMEOUT_MS)?
+            if reply.ok {
+                return
+            }
+            reply.error
+        } catch {
+            agent.NodeTunnelError { message } => message
+        }
+        std.sync.Shared.with_mutex<TunnelRegistry, ()>(registry, { mut r => r.release_stream(machine_id, sid) })
+        std.sync.Shared.with_mutex<agent.TerminalHubState, ()>(terms, { mut st => st.discard_remote(terminal_id, sid) })
+        fail agent.NodeTunnelError { message: refused }
+    }
+
+    fn send(machine_id: str, stream_id: u64, msg: realtime.TunnelMsg) -> bool {
+        std.sync.Shared.with_mutex<TunnelRegistry, bool>(registry, { mut r => r.send(machine_id, stream_id, msg) })
+    }
+}
+
+/// Records whether `machine_id` has a tunnel now, keeping the name and direct endpoint it already has.
+/// The registry is read under the store mutex, so when a disconnect races a reconnect the last
+/// write still matches the registry.
+pub fn sync_machine_status(
+    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>,
+    machine_id: str,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let now_ms = std.sys.Clock.wall().ns / 1000000i64
+    let failure = std.sync.Shared.with_mutex<store.Store, str>(db_ref, { mut s =>
+        let attached = std.sync.Shared.with_mutex<TunnelRegistry, bool>(registry, { mut r => r.is_attached(machine_id) })
+        try {
+            let row = store.MachineRow {
+                id: machine_id.clone(),
+                name: machine_id.clone(),
+                endpoint: "",
+                status: if attached { "online" } else { "offline" },
+                enabled: true,
+                updated_at: now_ms,
+            }
+            for m in s.list_machines()? {
+                if m.id == machine_id {
+                    row.name = m.name.clone()
+                    row.endpoint = m.endpoint.clone()
+                    row.enabled = m.enabled
+                }
+            }
+            s.upsert_machine(row)?
+            ""
+        } catch {
+            err => std.text.show(err)
+        }
+    })
+    if !failure.is_empty() {
+        std.sys.Stdio.eprintln("falq tunnel: could not record status of ${machine_id}: ${failure}")
+    }
+}
+
+/// Clears `online` left behind by a previous process for machines reachable only through a tunnel.
+pub fn reset_stale_tunnels(
+    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let (stale, failure) = std.sync.Shared.with_mutex<store.Store, (Vec<str>, str)>(db_ref, { mut s =>
+        let ids: Vec<str> = []
+        try {
+            for m in s.list_machines()? {
+                if m.endpoint.is_empty() && m.status == "online" {
+                    ids.push(m.id.clone())
+                }
+            }
+            (ids, "")
+        } catch {
+            err => ([], std.text.show(err))
+        }
+    })
+    if !failure.is_empty() {
+        std.sys.Stdio.eprintln("falq tunnel: could not read machines: ${failure}")
+    }
+    for id in stale {
+        sync_machine_status(db_ref, registry, id)
+    }
+}
+
+priv fn finish_orphans(terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>, orphans: Vec<OrphanedPty>) needs { pty.PtySys, std.os.Libc } {
+    std.sync.Shared.with_mutex<agent.TerminalHubState, ()>(terms, { mut st =>
+        for o in orphans {
+            st.finish_remote(o.terminal_id, o.stream_id, "tunnel disconnected")
+        }
+    })
+}
+
+/// Routes one frame from the node. Returns `false` when the node breaks the wire protocol.
+pub fn route_node_frame(
+    registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>,
+    terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
+    machine_id: str,
+    generation: u64,
+    raw: str,
+) -> bool needs { pty.PtySys, std.os.Libc } {
+    let decoded: Result<(u64, realtime.TunnelMsg), realtime.TunnelWireError> = try realtime.decode_tunnel_msg(raw)
+    let .Ok((stream_id, msg)) = decoded else { return false }
+    match msg {
+        .RpcReply { reply } => {
+            std.sync.Shared.with_mutex<TunnelRegistry, ()>(registry, { mut r => r.complete(machine_id, generation, stream_id, reply) })
+        }
+        .PtyOutput { data } => {
+            if pty_owner(registry, machine_id, generation, stream_id) is .Some(tid) {
+                std.sync.Shared.with_mutex<agent.TerminalHubState, ()>(terms, { mut st => st.ingest_remote(tid, stream_id, data.view_of()) })
+            }
+        }
+        .PtyClose { reason } => {
+            if pty_owner(registry, machine_id, generation, stream_id) is .Some(tid) {
+                std.sync.Shared.with_mutex<TunnelRegistry, ()>(registry, { mut r => r.release_stream(machine_id, stream_id) })
+                std.sync.Shared.with_mutex<agent.TerminalHubState, ()>(terms, { mut st => st.finish_remote(tid, stream_id, reason) })
+            }
+        }
+        .Ping => {
+            let _ = std.sync.Shared.with_mutex<TunnelRegistry, Option<bool>>(registry, { mut r =>
+                r.with_node<bool>(machine_id, { mut h => h.send(0u64, .Pong) })
+            })
+        }
+        .Pong => {}
+        _ => return false
+    }
+    true
+}
+
+priv fn pty_owner(registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>, machine_id: str, generation: u64, stream_id: u64) -> Option<str> {
+    std.sync.Shared.with_mutex<TunnelRegistry, Option<str>>(registry, { mut r => r.pty_terminal(machine_id, generation, stream_id) })
+}
+
+priv fn write_outbox(
+    fd: std.os.Fd,
+    write_lock: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>,
+    outbox: std.sync.Channel<str>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        let next: Result<str, std.sync.ChannelClosed> = try outbox.recv()
+        let .Ok(frame) = next else { break }
+        if !ws_send(fd, write_lock, http.WS_OPCODE_TEXT, std.bytes.of_str(frame).view_of()) {
+            outbox.close()
+            return
+        }
+    }
+    ws_send_close(fd, write_lock, 1001u16, "tunnel closed")
+}
+
+/// Serves one upgraded node connection until it disconnects, then cleans up after it.
+pub fn serve_node_tunnel(
+    move conn: http.DetachedConn,
+    machine_id: str,
+    registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>,
+    terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
+    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, pty.PtySys, std.os.Libc } {
+    let (fd, buffered) = conn.into_fd()
+    defer std.sys.Net.close_quiet(move fd)
+    let outbox = std.sync.Channel.new<str>(TUNNEL_OUTBOX)
+    defer std.sync.Channel.release<str>(move outbox)
+    let write_lock = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex<std.bytes.Bytes>(move write_lock)
+    let sink = outbox.sink()
+    let attached = std.sync.Shared.with_mutex<TunnelRegistry, Option<(u64, Vec<OrphanedPty>)>>(registry, { mut r => r.attach(machine_id, move sink) })
+    let .Some((generation, replaced)) = attached else {
+        ws_send_close(fd, write_lock, 1011u16, "tunnel registry unavailable")
+        return
+    }
+    finish_orphans(terms, replaced)
+    sync_machine_status(db_ref, registry, machine_id)
+    scope {
+        let writer = fork { write_outbox(fd, write_lock, outbox) }
+        ws_read_loop(fd, write_lock, buffered.view_of(), TUNNEL_IDLE_NS, { => !outbox.is_closed() }, { msg =>
+            if msg is .Text { text } { route_node_frame(registry, terms, machine_id, generation, text) } else { false }
+        })
+        // Dropping the registry's sink closes the outbox, which ends the writer.
+        let detached = std.sync.Shared.with_mutex<TunnelRegistry, Option<Vec<OrphanedPty>>>(registry, { mut r => r.detach(machine_id, generation) })
+        if detached is .Some(orphans) {
+            finish_orphans(terms, orphans)
+            sync_machine_status(db_ref, registry, machine_id)
+        }
+        std.tasks.Task.join_ok(move writer)
+    }
+}

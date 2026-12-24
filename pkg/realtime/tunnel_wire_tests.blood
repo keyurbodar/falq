@@ -1,0 +1,33 @@
+namespace realtime
+
+priv fn assert_round_trip(stream_id: u64, move msg: TunnelMsg) fails { TunnelWireError } {
+    let (sid, back) = decode_tunnel_msg(encode_tunnel_msg(stream_id, msg))?
+    assert sid == stream_id && back == msg
+}
+
+test "tunnel wire codec round-trips every RPC, PTY, and heartbeat message" {
+    assert_round_trip(1u64, .RpcRequest { request: TunnelRpcRequest { method: TUNNEL_METHOD_TOOL_EXEC, params_json: "{\"name\":\"bash\"}" } })?
+    assert_round_trip(1u64, .RpcReply { reply: TunnelRpcReply { ok: false, error: "no \"such\" tool" } })?
+    assert_round_trip(3u64, .PtyOpen { open: TunnelPtyOpen { cwd: "/srv", rows: 40u64, cols: 120u64 } })?
+    assert_round_trip(3u64, .PtyInput { data: [0u8, 3u8, 27u8, 255u8] })?
+    assert_round_trip(3u64, .PtyOutput { data: [0xE2u8, 0x82u8] })?
+    assert_round_trip(3u64, .PtyResize { size: TunnelPtySize { rows: 50u64, cols: 200u64 } })?
+    assert_round_trip(3u64, .PtySignal { name: "SIGINT" })?
+    assert_round_trip(3u64, .PtyClose { reason: "exited" })?
+    assert_round_trip(0u64, .Ping)?
+    assert_round_trip(0u64, .Pong)?
+}
+
+test "tunnel wire codec rejects malformed frames, unknown kinds, and bad payloads" {
+    let bad: Vec<str> = [
+        "not json",
+        encode_tunnel_frame(1u64, "nope", ""),
+        encode_tunnel_frame(1u64, "pty.input", "***"),
+        encode_tunnel_frame(1u64, "rpc.request", "[]"),
+        encode_tunnel_frame(1u64, "pty.resize", "{}"),
+    ]
+    for raw in bad {
+        let res: Result<(u64, TunnelMsg), TunnelWireError> = try decode_tunnel_msg(raw)
+        assert res.is_err()
+    }
+}

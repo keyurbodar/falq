@@ -1,0 +1,465 @@
+/// `http.Exchange` front of the server: ordinary requests go to the `http.App` stack, and the two WebSocket routes are upgraded and handed to background workers.
+///
+/// The reactor is single-threaded and runs agent turns inline, so sockets that must stay live
+/// during a turn (node tunnels above all, since the turn may be waiting on one) cannot run on it.
+namespace falq
+
+priv const ROUTE_TUNNEL_WS: u32 = 9904u32
+priv const ROUTE_TERMINAL_WS: u32 = 9905u32
+/// Live WebSockets served at once, one worker each.
+pub const MAX_WS_SESSIONS: u64 = 64u64
+priv const TERMINAL_IDLE_NS: u64 = 60000000000u64
+/// How often PTYs are drained while a terminal is open, bounding output latency.
+priv const TERMINAL_PUMP_NS: u64 = 8000000u64
+priv const TERMINAL_PUMP_IDLE_NS: u64 = 50000000u64
+
+@derive(Eq, Show)
+pub enum UpgradeTarget {
+    NodeTunnel { machine_id: str }
+    Terminal { id: str, machine_id: str, open: realtime.TunnelPtyOpen }
+}
+
+/// Upgrades answered with `101` whose socket the reactor has not handed over yet, plus the number
+/// of sockets already with a worker.
+pub struct UpgradeLedger {
+    priv waiting: std.SecureMap<u64, UpgradeTarget>
+    priv next_flight: u64 = 1u64
+    priv live: u64 = 0u64
+}
+
+pub fn UpgradeLedger.new() -> UpgradeLedger needs { std.sys.Random } fails { std.sys.IoError } {
+    UpgradeLedger { waiting: std.SecureMap.new()? }
+}
+
+/// Reserves a flight for `target`, or `None` when every worker is taken.
+pub fn UpgradeLedger.reserve(mut l: UpgradeLedger, move target: UpgradeTarget) -> Option<u64> {
+    if l.live >= MAX_WS_SESSIONS {
+        return .None
+    }
+    // A client that vanishes between its request and the 101 leaves an entry behind.
+    if l.waiting.len() >= MAX_WS_SESSIONS {
+        l.waiting.clear()
+    }
+    let flight = l.next_flight
+    l.next_flight += 1u64
+    l.waiting.insert(flight, move target)
+    .Some(flight)
+}
+
+priv fn UpgradeLedger.claim(mut l: UpgradeLedger, flight: u64) -> Option<UpgradeTarget> {
+    let target = l.waiting.remove(flight)
+    if target is .Some(_) {
+        l.live += 1u64
+    }
+    target
+}
+
+pub linear struct UpgradedConn {
+    pub target: UpgradeTarget
+    pub conn: http.DetachedConn
+}
+
+/// The machine a node token authorizes, or the refusal to send.
+///
+/// The id comes from the token's subject, so a leaked node token cannot impersonate another machine.
+priv fn authorize_node(req: http.Request, jwt_secret: str, now_sec: i64) -> Result<str, http.Response> {
+    let verified: Result<store.FalqTokenClaims, jwt.Error> = try store.verify_falq_jwt(request_token(req), jwt_secret, now_sec)
+    let .Ok(claims) = verified else {
+        return .Err(http.Response.error_json(401u16, "unauthorized", "invalid or missing node JWT"))
+    }
+    if claims.scope != "node" || claims.sub.is_empty() || claims.sub == "local" {
+        return .Err(http.Response.error_json(403u16, "forbidden", "tunnel requires a node-scoped JWT whose subject is the machine id"))
+    }
+    if req.header("X-Falq-Machine") is .Some(claimed) && claimed != claims.sub {
+        return .Err(http.Response.error_json(403u16, "forbidden", "token was issued for another machine"))
+    }
+    .Ok(claims.sub)
+}
+
+/// Terminal sockets take the API credentials. Browsers cannot set headers on a WebSocket, so the
+/// token may also arrive as `?access_token=`. Node tokens are refused: a node must not get a shell here.
+priv fn terminal_authorized(req: http.Request, query_token: str, access_key: str, jwt_secret: str, now_sec: i64) -> bool {
+    if access_key.is_empty() {
+        return true
+    }
+    let header_token = request_token(req)
+    let token = if header_token.is_empty() { query_token } else { header_token }
+    let claims: Result<store.FalqTokenClaims, jwt.Error> = try store.verify_falq_jwt(token, jwt_secret, now_sec)
+    if claims is .Ok(c) && c.scope == "node" {
+        return false
+    }
+    token_authorizes(token, access_key, jwt_secret, now_sec)
+}
+
+priv fn query_value(req: http.Request, key: str) -> str {
+    let raw = std.text.from_utf8_slice(req.query()) ?? ""
+    for pair in raw.split("&") {
+        if pair.starts_with("${key}=") {
+            let encoded = std.bytes.of_str(pair[key.len() + 1u64..pair.len()])
+            let decoded = std.enc.percent_decode_form_bytes(encoded.view_of()) ?? []
+            return std.text.from_utf8_slice(decoded.view_of()) ?? ""
+        }
+    }
+    ""
+}
+
+priv fn terminal_target(req: http.Request) -> UpgradeTarget {
+    .Terminal {
+        id: req.param(0u64) ?? "",
+        machine_id: query_value(req, "machine_id"),
+        open: realtime.TunnelPtyOpen {
+            cwd: query_value(req, "cwd"),
+            rows: std.num.parse_u64(query_value(req, "rows")) ?? 24u64,
+            cols: std.num.parse_u64(query_value(req, "cols")) ?? 80u64,
+        },
+    }
+}
+
+pub layer FalqGateway(
+    access_key: str,
+    jwt_secret: str,
+    limiter: std.sync.Shared<std.sync.Mutex<ratelimit.Limiter>>,
+    m: FalqMetrics,
+    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    ledger: std.sync.Shared<std.sync.Mutex<UpgradeLedger>>,
+    lane: std.sync.Channel<UpgradedConn>,
+): http.Exchange needs { http.App, std.sys.Clock, std.sys.Net, std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+        b.add(.Get, "/api/v1/tunnel/ws", ROUTE_TUNNEL_WS, http.RoutePolicy { route_kind: .Upgrade })?
+        b.add(.Get, "/ws/terminals/{id}", ROUTE_TERMINAL_WS, http.RoutePolicy { route_kind: .Upgrade })?
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if req.route_id != ROUTE_TUNNEL_WS && req.route_id != ROUTE_TERMINAL_WS {
+            return .Reply(http.App.handle(mut req))
+        }
+        m.requests.inc()
+        let now_ns = std.sys.Clock.wall().ns
+        let allowed = std.sync.Shared.with_mutex<ratelimit.Limiter, bool>(limiter, { mut lim => lim.allow(std.num.max<i64>(now_ns, 0i64).to_u64()) })
+        if !allowed {
+            m.rate_limited.inc()
+            return .Reply(http.Response.error_json(429u16, "rate_limited", "too many requests"))
+        }
+        let now_sec = now_ns / 1000000000i64
+        let target: UpgradeTarget = if req.route_id == ROUTE_TUNNEL_WS {
+            match authorize_node(req, jwt_secret, now_sec) {
+                .Err(refusal) => {
+                    m.auth_rejected.inc()
+                    return .Reply(refusal)
+                }
+                .Ok(machine_id) => {
+                    if machine_disabled(db_ref, machine_id) {
+                        return .Reply(http.Response.error_json(403u16, "machine_disabled", "this machine is disabled"))
+                    }
+                    .NodeTunnel { machine_id: machine_id }
+                }
+            }
+        } else {
+            if !terminal_authorized(req, query_value(req, "access_token"), access_key, jwt_secret, now_sec) {
+                m.auth_rejected.inc()
+                return .Reply(http.Response.error_json(401u16, "unauthorized", "invalid or missing bearer token"))
+            }
+            terminal_target(req)
+        }
+        let head = match ws_upgrade_head(req) {
+            .Ok(h) => h
+            .Err(refusal) => return .Reply(refusal)
+        }
+        let flight = std.sync.Shared.with_mutex<UpgradeLedger, Option<u64>>(ledger, { mut l => l.reserve(target.clone()) })
+        let .Some(raw) = flight else {
+            return .Reply(http.Response.error_json(503u16, "too_many_sockets", "websocket session limit reached"))
+        }
+        .Upgrade { head: head, flight: http.FlightId.new(raw) }
+    }
+
+    fn on_upgrade(_meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        let claimed = std.sync.Shared.with_mutex<UpgradeLedger, Option<UpgradeTarget>>(ledger, { mut l => l.claim(flight.raw()) })
+        let .Some(target) = claimed else { return .Some(move detached) }
+        match lane.try_send(UpgradedConn { target: target, conn: move detached }) {
+            .Ok(_) => .None
+            .Err(e) => match move e {
+                .Full { item } | .Closed { item } => {
+                    std.sync.Shared.with_mutex<UpgradeLedger, ()>(ledger, { mut l => l.live -= 1u64 })
+                    let UpgradedConn { conn, .. } = move item
+                    .Some(move conn)
+                }
+            }
+        }
+    }
+}
+
+priv fn machine_disabled(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>, machine_id: str) -> bool needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex<store.Store, bool>(db_ref, { mut s =>
+        try {
+            for row in s.list_machines()? {
+                if row.id == machine_id {
+                    return !row.enabled
+                }
+            }
+            false
+        } catch {
+            // Fail closed: without the row there is no telling whether the machine was revoked.
+            err => {
+                let _ = err
+                true
+            }
+        }
+    })
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TerminalReady {
+    pub r#type: str = "ready"
+    pub id: str
+    pub rows: u64
+    pub cols: u64
+    pub machine_id: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TerminalNotice {
+    pub r#type: str
+    pub message: str
+}
+
+/// A text frame from a terminal client; binary frames are raw input.
+@derive(std.Json)
+priv struct TerminalClientMsg {
+    pub r#type: str
+    pub data: str = ""
+    pub rows: u64 = 0u64
+    pub cols: u64 = 0u64
+    pub signal: str = ""
+}
+
+/// Decodes one client message, or explains why it is refused.
+pub fn decode_terminal_client(msg: WsInbound) -> Result<agent.TermControl, str> {
+    let text = match msg {
+        .Binary { data } => return .Ok(.Input { data: data.clone() })
+        .Text { text } => text
+        _ => return .Err("unexpected frame")
+    }
+    let wire = try {
+        std.json.decode<TerminalClientMsg>(text)?
+    } catch {
+        std.json.Bad { .. } => return .Err("expected a JSON control message")
+    }
+    match wire.r#type {
+        "input" => .Ok(.Input { data: std.bytes.of_str(wire.data).view_of().to_vec() })
+        "resize" => if wire.rows == 0u64 || wire.cols == 0u64 { .Err("resize needs rows and cols") } else { .Ok(.Resize { rows: wire.rows, cols: wire.cols }) }
+        "signal" => if agent.parse_term_signal(wire.signal) is .Some(_) { .Ok(.Signal { name: wire.signal }) } else { .Err("unsupported signal: ${wire.signal}") }
+        _ => .Err("unknown message type: ${wire.r#type}")
+    }
+}
+
+/// Opens terminal `id` unless it is already running.
+priv fn ensure_terminal(
+    terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
+    id: str,
+    machine_id: str,
+    open: realtime.TunnelPtyOpen,
+) -> Result<(), str> needs { pty.PtySys, std.os.Libc, agent.NodeTunnel } {
+    if !machine_id.is_empty() && machine_id != "local" {
+        if std.sync.Shared.with_mutex<agent.TerminalHubState, bool>(terms, { mut st => st.contains(id) }) {
+            return .Ok(())
+        }
+        return try {
+            agent.NodeTunnel.open_pty(machine_id, id, open)?
+            .Ok(())
+        } catch {
+            agent.NodeTunnelError { message } => .Err("could not open a shell on ${machine_id}: ${message}")
+        }
+    }
+    std.sync.Shared.with_mutex<agent.TerminalHubState, Result<(), str>>(terms, { mut st =>
+        if st.contains(id) {
+            return .Ok(())
+        }
+        try {
+            let _ = st.open(id, open.cwd, open.rows, open.cols)?
+            .Ok(())
+        } catch {
+            err => .Err("could not open a shell: ${std.text.show(err)}")
+        }
+    })
+}
+
+priv fn send_json(
+    fd: std.os.Fd,
+    write_lock: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>,
+    json: str,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    ws_send(fd, write_lock, http.WS_OPCODE_TEXT, std.bytes.of_str(json).view_of())
+}
+
+priv fn write_terminal_feed(
+    fd: std.os.Fd,
+    write_lock: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>,
+    feed: std.sync.Channel<agent.TermFeed>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        let next: Result<agent.TermFeed, std.sync.ChannelClosed> = try feed.recv()
+        let .Ok(item) = next else {
+            ws_send_close(fd, write_lock, 1013u16, "client detached; reconnect to resume")
+            return
+        }
+        match item {
+            .Output { data } => {
+                if !ws_send(fd, write_lock, http.WS_OPCODE_BINARY, data.view_of()) {
+                    feed.close()
+                    return
+                }
+            }
+            .Exited { reason } => {
+                let _ = send_json(fd, write_lock, std.json.encode(TerminalNotice { r#type: "exit", message: reason }))
+                ws_send_close(fd, write_lock, 1000u16, "terminal exited")
+                feed.close()
+                return
+            }
+        }
+    }
+}
+
+/// Serves one terminal client: a `ready` message, the current screen, then live output, while its
+/// input, resizes, and signals go to the PTY. The terminal outlives the socket.
+pub fn serve_terminal(
+    move conn: http.DetachedConn,
+    id: str,
+    machine_id: str,
+    open: realtime.TunnelPtyOpen,
+    terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, pty.PtySys, std.os.Libc, agent.NodeTunnel } {
+    let (fd, buffered) = conn.into_fd()
+    defer std.sys.Net.close_quiet(move fd)
+    let write_lock = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex<std.bytes.Bytes>(move write_lock)
+    if ensure_terminal(terms, id, machine_id, open) is .Err(why) {
+        let _ = send_json(fd, write_lock, std.json.encode(TerminalNotice { r#type: "error", message: why }))
+        ws_send_close(fd, write_lock, 1011u16, "terminal unavailable")
+        return
+    }
+    let feed = agent.new_term_feed()
+    defer std.sync.Channel.release<agent.TermFeed>(move feed)
+    let sink = feed.sink()
+    let attached = std.sync.Shared.with_mutex<agent.TerminalHubState, Option<agent.TermAttachment>>(terms, { mut st => st.attach(id, move sink) })
+    let .Some(att) = attached else {
+        ws_send_close(fd, write_lock, 1011u16, "terminal closed")
+        return
+    }
+    let ready = std.json.encode(TerminalReady { id: id.clone(), rows: att.info.rows, cols: att.info.cols, machine_id: machine_id.clone() })
+    let greeted = send_json(fd, write_lock, ready) && ws_send(fd, write_lock, http.WS_OPCODE_BINARY, std.bytes.of_str(att.screen_vt).view_of())
+    if att.exited || !greeted {
+        ws_send_close(fd, write_lock, 1000u16, "terminal exited")
+        return
+    }
+    scope {
+        let writer = fork { write_terminal_feed(fd, write_lock, feed) }
+        ws_read_loop(fd, write_lock, buffered.view_of(), TERMINAL_IDLE_NS, { => !feed.is_closed() }, { msg =>
+            let outcome: Result<(), str> = match decode_terminal_client(msg) {
+                .Ok(ctl) => agent.control_terminal(terms, id, ctl)
+                .Err(why) => .Err(why)
+            }
+            match outcome {
+                .Ok(_) => true
+                .Err(why) => send_json(fd, write_lock, std.json.encode(TerminalNotice { r#type: "error", message: why }))
+            }
+        })
+        std.sync.Shared.with_mutex<agent.TerminalHubState, ()>(terms, { mut st => st.detach(id, att.subscriber_id) })
+        feed.close()
+        std.tasks.Task.join_ok(move writer)
+    }
+}
+
+/// Drains every local PTY to its screen and clients until the lane closes.
+priv fn pump_terminals(
+    terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
+    lane: std.sync.Channel<UpgradedConn>,
+) needs { std.sys.Clock, pty.PtySys, std.os.Libc } {
+    while !lane.is_closed() {
+        let idle = std.sync.Shared.with_mutex<agent.TerminalHubState, bool>(terms, { mut st =>
+            let _ = st.pump()
+            st.sessions.is_empty()
+        })
+        let nap = if idle { TERMINAL_PUMP_IDLE_NS } else { TERMINAL_PUMP_NS }
+        std.sys.Clock.sleep(std.time.Duration { ns: nap.to_i64() })
+    }
+}
+
+priv fn serve_lane(
+    lane: std.sync.Channel<UpgradedConn>,
+    ledger: std.sync.Shared<std.sync.Mutex<UpgradeLedger>>,
+    registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>,
+    terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
+    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, pty.PtySys, std.os.Libc, agent.NodeTunnel } {
+    loop {
+        let next: Result<UpgradedConn, std.sync.ChannelClosed> = try lane.recv()
+        match move next {
+            .Err(_) => return
+            .Ok(item) => {
+                let UpgradedConn { target, conn } = move item
+                match target {
+                    .NodeTunnel { machine_id } => serve_node_tunnel(move conn, machine_id, registry, terms, db_ref)
+                    .Terminal { id, machine_id, open } => serve_terminal(move conn, id, machine_id, open, terms)
+                }
+                std.sync.Shared.with_mutex<UpgradeLedger, ()>(ledger, { mut l => l.live -= 1u64 })
+            }
+        }
+    }
+}
+
+/// Serves upgraded sockets and terminal output until `lane` is closed.
+pub fn run_socket_workers(
+    lane: std.sync.Channel<UpgradedConn>,
+    ledger: std.sync.Shared<std.sync.Mutex<UpgradeLedger>>,
+    registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>,
+    terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
+    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, pty.PtySys, std.os.Libc, agent.NodeTunnel } {
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0u64..MAX_WS_SESSIONS {
+            workers.push(fork { serve_lane(lane, ledger, registry, terms, db_ref) })
+        }
+        pump_terminals(terms, lane)
+        for w in move workers {
+            std.tasks.Task.join_ok(move w)
+        }
+    }
+}
+
+/// Closes `lane`, dropping any socket no worker picked up.
+pub fn close_lane(move lane: std.sync.Channel<UpgradedConn>) needs { std.sys.Net } {
+    std.sync.Channel.close_drain<UpgradedConn>(move lane, { move item =>
+        let UpgradedConn { conn, .. } = move item
+        conn.close()
+    })
+}
+
+/// Runs the reactor on `127.0.0.1:port` with the socket workers beside it, and stops them when it ends.
+pub fn serve_gateway(
+    port: u16,
+    lane: std.sync.Channel<UpgradedConn>,
+    ledger: std.sync.Shared<std.sync.Mutex<UpgradeLedger>>,
+    registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>,
+    terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
+    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+) needs { http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, pty.PtySys, std.os.Libc, agent.NodeTunnel } fails { std.sys.IoError, http.RouteConflict } {
+    scope {
+        let workers = fork { run_socket_workers(lane, ledger, registry, terms, db_ref) }
+        defer std.tasks.Task.join_ok(move workers)
+        defer stop_sockets(lane, registry, terms)
+        http.serve_exchange(port)?
+    }
+}
+
+/// Ends every live socket session: tunnels by closing their outboxes, terminals by closing the shells.
+pub fn stop_sockets(
+    lane: std.sync.Channel<UpgradedConn>,
+    registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>,
+    terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
+) needs { pty.PtySys, std.os.Libc } {
+    lane.close()
+    std.sync.Shared.with_mutex<TunnelRegistry, ()>(registry, { mut r => r.shut_all() })
+    std.sync.Shared.with_mutex<agent.TerminalHubState, ()>(terms, { mut st => st.close_each() })
+}

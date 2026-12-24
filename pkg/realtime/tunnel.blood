@@ -70,6 +70,14 @@ pub fn TunnelMux.close_stream(mut m: TunnelMux, stream_id: u64) -> bool {
     false
 }
 
+/// Closes `stream_id` and drops its bookkeeping, so a long-lived tunnel does not keep one tombstone
+/// per finished RPC. Ids are never reused, so late frames for it are still refused.
+pub fn TunnelMux.release_stream(mut m: TunnelMux, stream_id: u64) -> bool {
+    let was_open = m.close_stream(stream_id)
+    let _ = m.streams.remove(stream_id)
+    was_open
+}
+
 pub fn encode_tunnel_frame(stream_id: u64, kind: str, payload: str) -> str {
     std.json.encode(TunnelFrame {
         stream_id: stream_id,

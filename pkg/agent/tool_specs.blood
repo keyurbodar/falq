@@ -85,5 +85,40 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
             description: "Update a compaction-proof Tier 2 core memory block (always injected into future turns; revisioned).",
             params_json: "{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"key\",\"content\"]}",
         },
+        ToolSpec {
+            name: "ask_user",
+            description: "Ask the user a question and wait for the answer, optionally offering a fixed list of options.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"question\":{\"type\":\"string\"},\"options\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"question\"]}",
+        },
+        ToolSpec {
+            name: "ask_secret",
+            description: "Ask the user for a secret (API key, token, password) in a private prompt; it is stored in the vault under key and never echoed into the transcript.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"}},\"required\":[\"key\",\"prompt\"]}",
+        },
+        ToolSpec {
+            name: "todo_write",
+            description: "Replace this thread's todo list. status is pending, in_progress or completed; priority is low, medium or high.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"status\":{\"type\":\"string\",\"enum\":[\"pending\",\"in_progress\",\"completed\"]},\"priority\":{\"type\":\"string\",\"enum\":[\"low\",\"medium\",\"high\"]}},\"required\":[\"id\",\"content\",\"status\"]}}},\"required\":[\"items\"]}",
+        },
+        ToolSpec {
+            name: "todo_read",
+            description: "Read this thread's current todo list.",
+            params_json: "{\"type\":\"object\",\"properties\":{}}",
+        },
+        ToolSpec {
+            name: "doc_write",
+            description: "Create or revise a project document (plan, spec, notes); each write keeps a revision.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"}},\"required\":[\"id\",\"title\",\"content\"]}",
+        },
+        ToolSpec {
+            name: "doc_read",
+            description: "Read the latest revision of a project document by id.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]}",
+        },
+        ToolSpec {
+            name: "doc_list",
+            description: "List the documents of a project (defaults to the current one).",
+            params_json: "{\"type\":\"object\",\"properties\":{\"project_id\":{\"type\":\"string\"}}}",
+        },
     ]
 }

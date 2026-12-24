@@ -306,7 +306,50 @@ pub fn run_turn_durable(
     workflow_id: str,
     history: [Message],
 ) -> TurnOutcome needs { Llm, ToolRunner, EventSink, StepStore, TurnControl } fails { LlmError } {
-    let transformed = transform_context(history, ContextBudget {})
+    run_turn_loop(req, workflow_id, history) { tcs, phase => run_tools_sequential(tcs, phase) }?
+}
+
+/// `run_turn_durable` that runs a step's independent tool calls concurrently. Calls in an
+/// approval-required turn still run one at a time, each after its own confirmation. Results,
+/// events, and `StepStore` sequence numbers keep the order in which the model asked for them.
+pub fn run_turn_durable_parallel(
+    req: TurnRequest,
+    workflow_id: str,
+    history: [Message],
+) -> TurnOutcome needs { std.tasks.Tasks, Llm, ToolRunner, EventSink, StepStore, TurnControl } fails { LlmError } {
+    run_turn_loop(req, workflow_id, history) { tcs, phase =>
+        if phase.approve_tools {
+            run_tools_sequential(tcs, phase)
+        } else {
+            run_tools_parallel(tcs, phase)
+        }
+    }?
+}
+
+/// What a step's tool phase needs to know about the turn so far.
+priv struct ToolPhase {
+    pub workflow_id: str
+    pub durable_seq: i64
+    pub plan_mode: bool
+    pub approve_tools: bool
+    pub cancelled: bool
+}
+
+/// The tool results of one step, in call order, and the turn state they leave behind.
+priv struct ToolPhaseResult {
+    pub messages: Vec<Message>
+    pub durable_seq: i64
+    pub cancelled: bool
+}
+
+priv fn run_turn_loop(
+    req: TurnRequest,
+    workflow_id: str,
+    history: [Message],
+    run_tools: ([ToolCall], ToolPhase) -> ToolPhaseResult,
+) -> TurnOutcome needs { Llm, EventSink, StepStore, TurnControl } fails { LlmError } {
+    let budgeted = transform_context(history, ContextBudget {})
+    let transformed = guard_context(budgeted.messages.view_of(), ContextGuard {})
     let msgs: Vec<Message> = Vec.with_capacity(transformed.messages.len() + 4u64)
     for m in transformed.messages {
         msgs.push(m.clone())
@@ -397,87 +440,17 @@ pub fn run_turn_durable(
             continue
         }
 
-        for tc in reply.tool_calls {
-            cancelled = cancelled || TurnControl.is_cancelled() || EventSink.cancelled()
-            if cancelled {
-                // Providers reject a history in which a tool call has no result.
-                msgs.push(cancelled_tool_result(tc))
-                continue
-            }
-            EventSink.emit(.ToolStarted {
-                call_id: tc.id.clone(),
-                name: tc.name.clone(),
-                args_json: tc.args_json.clone(),
-            })
-            if plan_mode && is_blocked_in_plan_mode(tc) {
-                let denied = "blocked: tool '${tc.name}' is disabled in plan (read-only) mode"
-                EventSink.emit(.ToolFinished {
-                    call_id: tc.id.clone(),
-                    name: tc.name.clone(),
-                    output: denied.clone(),
-                    blocked: true,
-                })
-                msgs.push(Message {
-                    role: "tool",
-                    content: denied,
-                    tool_call_id: tc.id.clone(),
-                    tool_name: tc.name.clone(),
-                })
-                continue
-            }
-            if approve_tools && !TurnControl.request_confirm(tc.id, tc.name, tc.args_json) {
-                if TurnControl.is_cancelled() {
-                    cancelled = true
-                    msgs.push(cancelled_tool_result(tc))
-                    continue
-                }
-                let denied = "denied: the user rejected tool '${tc.name}'"
-                EventSink.emit(.ToolFinished {
-                    call_id: tc.id.clone(),
-                    name: tc.name.clone(),
-                    output: denied.clone(),
-                    blocked: true,
-                })
-                msgs.push(Message {
-                    role: "tool",
-                    content: denied,
-                    tool_call_id: tc.id.clone(),
-                    tool_name: tc.name.clone(),
-                })
-                continue
-            }
-            let tool_seq = durable_seq
-            durable_seq += 1i64
-            let cached_tool: Option<str> = if !workflow_id.is_empty() {
-                StepStore.load_step(workflow_id, tool_seq)
-            } else {
-                Option.None
-            }
-            let out = if cached_tool is .Some(memo_out) {
-                memo_out
-            } else {
-                let fresh_out = try {
-                    ToolRunner.execute(tc)?
-                } catch {
-                    ToolError { tool: _, message } => "error: ${message}"
-                }
-                if !workflow_id.is_empty() {
-                    StepStore.save_step(workflow_id, tool_seq, tc.name, fresh_out)
-                }
-                fresh_out
-            }
-            EventSink.emit(.ToolFinished {
-                call_id: tc.id.clone(),
-                name: tc.name.clone(),
-                output: out.clone(),
-                blocked: false,
-            })
-            msgs.push(Message {
-                role: "tool",
-                content: out,
-                tool_call_id: tc.id.clone(),
-                tool_name: tc.name.clone(),
-            })
+        let phase_out = run_tools(reply.tool_calls.view_of(), ToolPhase {
+            workflow_id: workflow_id.clone(),
+            durable_seq: durable_seq,
+            plan_mode: plan_mode,
+            approve_tools: approve_tools,
+            cancelled: cancelled,
+        })
+        durable_seq = phase_out.durable_seq
+        cancelled = phase_out.cancelled
+        for m in phase_out.messages {
+            msgs.push(m.clone())
         }
     }
 
@@ -504,4 +477,204 @@ pub fn run_turn_durable(
         cancelled: cancelled,
         steered: steered,
     }
+}
+
+priv fn tool_message(tc: ToolCall, content: str) -> Message {
+    Message {
+        role: "tool",
+        content: content.clone(),
+        tool_call_id: tc.id.clone(),
+        tool_name: tc.name.clone(),
+    }
+}
+
+priv fn emit_tool_finished(tc: ToolCall, output: str, blocked: bool) needs { EventSink } {
+    EventSink.emit(.ToolFinished {
+        call_id: tc.id.clone(),
+        name: tc.name.clone(),
+        output: output.clone(),
+        blocked: blocked,
+    })
+}
+
+/// How the gate in front of a tool call let it through, or what to answer the model instead.
+priv enum ToolGate {
+    Run
+    Blocked { output: str }
+    Cancelled
+}
+
+/// Emits `ToolStarted` and applies plan mode and, in an approval-required turn, the user's verdict.
+priv fn gate_tool_call(tc: ToolCall, phase: ToolPhase) -> ToolGate needs { EventSink, TurnControl } {
+    EventSink.emit(.ToolStarted {
+        call_id: tc.id.clone(),
+        name: tc.name.clone(),
+        args_json: tc.args_json.clone(),
+    })
+    if phase.plan_mode && is_blocked_in_plan_mode(tc) {
+        return .Blocked { output: "blocked: tool '${tc.name}' is disabled in plan (read-only) mode" }
+    }
+    if phase.approve_tools && !TurnControl.request_confirm(tc.id, tc.name, tc.args_json) {
+        if TurnControl.is_cancelled() {
+            return .Cancelled
+        }
+        return .Blocked { output: "denied: the user rejected tool '${tc.name}'" }
+    }
+    .Run
+}
+
+priv fn load_tool_step(workflow_id: str, seq: i64) -> Option<str> needs { StepStore } {
+    if workflow_id.is_empty() {
+        return .None
+    }
+    StepStore.load_step(workflow_id, seq)
+}
+
+priv fn run_one_tool(tc: ToolCall) -> str needs { ToolRunner } {
+    try {
+        ToolRunner.execute(tc)?
+    } catch {
+        ToolError { tool: _, message } => "error: ${message}"
+    }
+}
+
+priv fn run_tools_sequential(tcs: [ToolCall], phase: ToolPhase) -> ToolPhaseResult needs { ToolRunner, EventSink, StepStore, TurnControl } {
+    let out: Vec<Message> = Vec.with_capacity(tcs.len())
+    let durable_seq = phase.durable_seq
+    let cancelled = phase.cancelled
+    for tc in tcs {
+        cancelled = cancelled || TurnControl.is_cancelled() || EventSink.cancelled()
+        if cancelled {
+            // Providers reject a history in which a tool call has no result.
+            out.push(cancelled_tool_result(tc))
+            continue
+        }
+        match gate_tool_call(tc, phase) {
+            .Cancelled => {
+                cancelled = true
+                out.push(cancelled_tool_result(tc))
+            }
+            .Blocked { output } => {
+                emit_tool_finished(tc, output, true)
+                out.push(tool_message(tc, output))
+            }
+            .Run => {
+                let tool_seq = durable_seq
+                durable_seq += 1i64
+                let result = if load_tool_step(phase.workflow_id, tool_seq) is .Some(memo_out) {
+                    memo_out
+                } else {
+                    let fresh_out = run_one_tool(tc)
+                    if !phase.workflow_id.is_empty() {
+                        StepStore.save_step(phase.workflow_id, tool_seq, tc.name, fresh_out)
+                    }
+                    fresh_out
+                }
+                emit_tool_finished(tc, result, false)
+                out.push(tool_message(tc, result))
+            }
+        }
+    }
+    ToolPhaseResult { messages: out, durable_seq: durable_seq, cancelled: cancelled }
+}
+
+priv fn run_into_slot(calls: [ToolCall], i: u64, slots: std.sync.Mutex<Vec<Option<Result<str, str>>>>) needs { ToolRunner } {
+    let res: Result<str, str> = try {
+        .Ok(ToolRunner.execute(calls[i])?)
+    } catch {
+        ToolError { tool: _, message } => .Err(message.clone())
+    }
+    slots.with { v => v.set(i, .Some(res.clone())) ?? () }
+}
+
+/// Runs every call at once, one worker each, and returns their results in `calls` order: worker
+/// `i` writes only slot `i`, so the order never depends on which call finishes first.
+pub fn execute_tool_batch_parallel(calls: [ToolCall]) -> Vec<Result<str, str>> needs { std.tasks.Tasks, ToolRunner } {
+    let n = calls.len()
+    let empty: Vec<Option<Result<str, str>>> = Vec.with_capacity(n)
+    for _ in 0..n {
+        empty.push(.None)
+    }
+    let slots = std.sync.Mutex.new(move empty)
+    std.tasks.parallel_for(n) { i => run_into_slot(calls, i, slots) }
+    let filled = std.sync.Mutex.into_inner(move slots)
+    let out: Vec<Result<str, str>> = Vec.with_capacity(n)
+    for slot in filled {
+        out.push(match slot {
+            .Some(r) => r.clone()
+            .None => .Err("tool did not run")
+        })
+    }
+    out
+}
+
+/// Where one call's answer comes from once the gate has run.
+priv enum ToolSlot {
+    Answered { output: str, blocked: bool }
+    Cancelled
+    Batched { seq: i64, index: u64 }
+}
+
+priv fn run_tools_parallel(tcs: [ToolCall], phase: ToolPhase) -> ToolPhaseResult needs { std.tasks.Tasks, ToolRunner, EventSink, StepStore, TurnControl } {
+    let durable_seq = phase.durable_seq
+    let cancelled = phase.cancelled
+    let slots: Vec<ToolSlot> = Vec.with_capacity(tcs.len())
+    let batch: Vec<ToolCall> = []
+    for tc in tcs {
+        cancelled = cancelled || TurnControl.is_cancelled() || EventSink.cancelled()
+        if cancelled {
+            slots.push(.Cancelled)
+            continue
+        }
+        match gate_tool_call(tc, phase) {
+            .Cancelled => {
+                cancelled = true
+                slots.push(.Cancelled)
+            }
+            .Blocked { output } => slots.push(.Answered { output: output.clone(), blocked: true })
+            .Run => {
+                let tool_seq = durable_seq
+                durable_seq += 1i64
+                if load_tool_step(phase.workflow_id, tool_seq) is .Some(memo_out) {
+                    slots.push(.Answered { output: memo_out, blocked: false })
+                } else {
+                    slots.push(.Batched { seq: tool_seq, index: batch.len() })
+                    batch.push(tc.clone())
+                }
+            }
+        }
+    }
+    let results: Vec<Result<str, str>> = if batch.len() > 1u64 {
+        execute_tool_batch_parallel(batch.view_of())
+    } else {
+        let one: Vec<Result<str, str>> = []
+        for tc in batch {
+            one.push(.Ok(run_one_tool(tc)))
+        }
+        one
+    }
+    let out: Vec<Message> = Vec.with_capacity(tcs.len())
+    for i in 0..tcs.len() {
+        let tc = tcs[i]
+        match slots[i] {
+            .Cancelled => out.push(cancelled_tool_result(tc))
+            .Answered { output, blocked } => {
+                emit_tool_finished(tc, output, blocked)
+                out.push(tool_message(tc, output))
+            }
+            .Batched { seq, index } => {
+                let raw = match results[index] {
+                    .Ok(text) => text.clone()
+                    .Err(message) => "error: ${message}"
+                }
+                let result = truncate_tool_output(raw)
+                if !phase.workflow_id.is_empty() {
+                    StepStore.save_step(phase.workflow_id, seq, tc.name, result)
+                }
+                emit_tool_finished(tc, result, false)
+                out.push(tool_message(tc, result))
+            }
+        }
+    }
+    ToolPhaseResult { messages: out, durable_seq: durable_seq, cancelled: cancelled }
 }

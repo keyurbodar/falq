@@ -67,6 +67,7 @@ pub fn run_external_turn(
                 prompt: t.prompt.clone(),
                 session_id: session_id,
                 model: t.model.clone(),
+                interaction_mode: t.interaction_mode.clone(),
                 auto_approve: full_access && !is_plan,
                 interactive_confirm: !full_access && !is_plan,
                 mcp_servers_json: mcp_json,

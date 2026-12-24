@@ -446,7 +446,7 @@ pub layer FalqApiLive(
         let now_ms = wall_ms()
         let cached: Option<Vec<agent.CatalogModel>> = std.sync.Shared.with_mutex<ModelCatalogCache, Option<Vec<agent.CatalogModel>>>(fx.model_cache, { mut mc =>
             if mc.fetched_at_ms > 0i64 && (now_ms - mc.fetched_at_ms) < 300_000i64 {
-                .Some(mc.models.clone())
+                .Some(mc.catalog.merged())
             } else {
                 .None
             }
@@ -454,24 +454,36 @@ pub layer FalqApiLive(
         if cached is .Some(models) {
             return ModelsCatalogReply { models: models }
         }
-        let fresh = agent.discover_all_models(fx.current_config())
-        std.sync.Shared.with_mutex<ModelCatalogCache, ()>(fx.model_cache, { mut mc =>
+        let fresh_prov = agent.discover_all_models(fx.current_config())
+        let fresh_dot = agent.discover_external_dotfile_models(fx.home_dir)
+        let (merged, changed) = std.sync.Shared.with_mutex<ModelCatalogCache, (Vec<agent.CatalogModel>, bool)>(fx.model_cache, { mut mc =>
             mc.fetched_at_ms = now_ms
-            mc.models = fresh.clone()
+            let c1 = mc.catalog.set_provider_models(fresh_prov)
+            let c2 = mc.catalog.set_dotfile_models(fresh_dot)
+            (mc.catalog.merged(), c1 || c2)
         })
-        ModelsCatalogReply { models: fresh }
+        if changed {
+            agent.publish_live(hub, agent.APP_EVENTS_TOPIC, "models_updated", std.json.encode(ModelsCatalogReply { models: merged.clone() }))
+        }
+        ModelsCatalogReply { models: merged }
     }
 
     fn refresh_models() -> ModelsCatalogReply {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
         let now_ms = wall_ms()
-        let fresh = agent.discover_all_models(fx.current_config())
-        std.sync.Shared.with_mutex<ModelCatalogCache, ()>(fx.model_cache, { mut mc =>
+        let fresh_prov = agent.discover_all_models(fx.current_config())
+        let fresh_dot = agent.discover_external_dotfile_models(fx.home_dir)
+        let (merged, changed) = std.sync.Shared.with_mutex<ModelCatalogCache, (Vec<agent.CatalogModel>, bool)>(fx.model_cache, { mut mc =>
             mc.fetched_at_ms = now_ms
-            mc.models = fresh.clone()
+            let c1 = mc.catalog.set_provider_models(fresh_prov)
+            let c2 = mc.catalog.set_dotfile_models(fresh_dot)
+            (mc.catalog.merged(), c1 || c2)
         })
-        ModelsCatalogReply { models: fresh }
+        if changed {
+            agent.publish_live(hub, agent.APP_EVENTS_TOPIC, "models_updated", std.json.encode(ModelsCatalogReply { models: merged.clone() }))
+        }
+        ModelsCatalogReply { models: merged }
     }
 
     fn commands() -> CommandsReply {

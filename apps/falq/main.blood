@@ -53,9 +53,10 @@ pub fn main() -> u8 {
                 }
                 try {
                     let home = std.sys.Env.var("HOME") ?? ""
+                    let cwd = std.sys.Env.var("PWD") ?? "."
                     let cfg_path = std.sys.Env.var("FALQ_CONFIG") ?? "${home}/.config/kiko-preview/config.toml"
                     let cfg_opt: Option<store.Config> = try {
-                        .Some(store.Config.load_file(cfg_path)?)
+                        .Some(store.Config.load_layered(cwd, cfg_path)?)
                     } catch {
                         std.sys.IoError { .. } => .None
                         std.Malformed { .. } => .None
@@ -279,6 +280,21 @@ pub fn main() -> u8 {
         if args.len() > 0u64 && args[0] == "doctor" {
             let as_json = args.len() > 1u64 && args[1] == "--json"
             return run_doctor(as_json)
+        }
+
+        if args.len() > 0u64 && args[0] == "config" {
+            let sub = if args.len() > 1u64 { args.slice(1u64, args.len()) } else { [] }
+            return run_cli_config(sub.view_of())
+        }
+
+        if args.len() > 0u64 && args[0] == "harnesses" {
+            let sub = if args.len() > 1u64 { args.slice(1u64, args.len()) } else { [] }
+            return run_cli_harnesses(sub.view_of())
+        }
+
+        if args.len() > 0u64 && args[0] == "skills" {
+            let sub = if args.len() > 1u64 { args.slice(1u64, args.len()) } else { [] }
+            return run_cli_skills(sub.view_of())
         }
 
         if args.len() > 0u64 && args[0] == "status" {

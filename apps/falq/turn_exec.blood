@@ -4,7 +4,7 @@ namespace falq
 
 pub struct ModelCatalogCache {
     pub fetched_at_ms: i64 = 0i64
-    pub models: Vec<agent.CatalogModel> = []
+    pub catalog: agent.LiveModelCatalog = agent.LiveModelCatalog.new()
 }
 
 /// Everything a worker needs to run a turn. HTTP handlers and workers borrow one instance.

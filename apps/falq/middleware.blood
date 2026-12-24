@@ -122,13 +122,16 @@ priv fn forwarded_for(req: http.Request) -> Vec<str> {
     out
 }
 
-/// A rate limit for each client, so that one who exhausts theirs leaves everybody else's alone.
+/// What the edge knows of its clients: a rate limit for each, so that one who exhausts theirs leaves everybody else's
+/// alone, the proxies that speak for them, and the web origins they may come from.
 pub struct ClientLimiter {
     priv rate: std.sync.Shared<ratelimit.ShardedKeyedLimiter<str>>
     priv proxies: std.sync.Shared<TrustedProxies>
+    /// Origins besides the server's own whose pages may call the API and open `/ws`; see [[CorsOrigins]].
+    pub cors_origins: Vec<str> = []
 }
 
-pub fn ClientLimiter.new(per_second: u64, burst: u64, trusted_proxies: str = "") -> ClientLimiter fails { std.sys.IoError } {
+pub fn ClientLimiter.new(per_second: u64, burst: u64, trusted_proxies: str = "", cors_origins: Vec<str> = []) -> ClientLimiter fails { std.sys.IoError } {
     let rate = match move (try store.new_sharded_api_limiter(per_second, burst, MAX_LIMITED_CLIENTS)) {
         .Ok(made) => move made
         .Err(_) => fail std.sys.IoError { kind: .Invalid, path: "rate limit" }
@@ -136,11 +139,12 @@ pub fn ClientLimiter.new(per_second: u64, burst: u64, trusted_proxies: str = "")
     ClientLimiter {
         rate: std.sync.Shared.new<ratelimit.ShardedKeyedLimiter<str>>(move rate),
         proxies: std.sync.Shared.new<TrustedProxies>(TrustedProxies.parse(trusted_proxies)),
+        cors_origins: cors_origins.clone(),
     }
 }
 
 pub fn ClientLimiter.close(move l: ClientLimiter) {
-    let ClientLimiter { rate, proxies } = move l
+    let ClientLimiter { rate, proxies, .. } = move l
     std.sync.Shared.release_with<ratelimit.ShardedKeyedLimiter<str>>(move rate) { move r => r.release() }
     std.sync.Shared.release<TrustedProxies>(move proxies)
 }
@@ -234,11 +238,135 @@ pub fn request_token(req: http.Request) -> str {
 
 /// Whether a page from another site is asking. Browsers let any page open a WebSocket to localhost, and send
 /// its origin along; clients that are not browsers send none. Every WebSocket route refuses these, whatever
-/// credentials they carry.
-pub fn is_cross_origin(req: http.Request) -> bool {
+/// credentials they carry. A page from one of `allowed` is not from another site.
+pub fn is_cross_origin(req: http.Request, allowed: Vec<str> = []) -> bool {
     let origin = req.header("Origin") ?? return false
+    if allowed.contains(origin) { return false }
     let host = req.header("Host") ?? ""
     host.is_empty() || (origin != "http://${host}" && origin != "https://${host}")
+}
+
+/// The web origins `FALQ_CORS_ORIGIN` names, whose pages may call the API from a browser.
+pub struct CorsOrigins {
+    pub allowed: Vec<str> = []
+    /// Entries that are not `http(s)://host[:port]`, which are left out. `*` is one of them: it would let every page
+    /// on the web drive a server that needs no access key.
+    pub invalid: Vec<str> = []
+}
+
+/// Whether `entry` is spelled the way browsers send an `Origin`.
+priv fn is_web_origin(entry: str) -> bool {
+    let start: u64 = if entry.starts_with("https://") { 8u64 } else if entry.starts_with("http://") { 7u64 } else { return false }
+    for b in std.bytes.of_str(entry[start..entry.len()]) {
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '-' || b == ':' || b == '[' || b == ']'
+        if !ok { return false }
+    }
+    entry.len() > start
+}
+
+pub fn CorsOrigins.parse(raw: str) -> CorsOrigins {
+    let out = CorsOrigins {}
+    for part in std.text.split(raw, ",") {
+        let entry = part.trim().clone()
+        if entry.is_empty() { continue }
+        if is_web_origin(entry) { out.allowed.push(entry) } else { out.invalid.push(entry) }
+    }
+    out
+}
+
+/// Tokens travel in headers, never in cookies, so no origin needs credentials.
+priv fn cors_config(origins: Vec<str>) -> http.CorsConfig {
+    http.CorsConfig {
+        allow_origins: origins.clone(),
+        allow_headers: "Authorization, Content-Type, Last-Event-ID, X-Falq-Epoch, X-Falq-Token",
+        max_age_secs: .Some(600u64),
+    }
+}
+
+/// Whether `req` declares a body, which nobody without a token gets to send.
+priv fn declares_body(req: http.Request) -> bool { req.head.chunked || req.head.content_length > 0u64 }
+
+/// Whether a browser asks what a page of another origin may do, which it does without credentials.
+priv fn is_preflight(req: http.Request, origins: Vec<str>) -> bool {
+    !origins.is_empty() && req.method() == .Options && !declares_body(req) && req.header("Origin") is .Some(_)
+}
+
+/// Smaller bodies gain nothing from compression.
+priv const MIN_GZIP_BYTES: u64 = 1024u64
+
+/// Whether the `Accept-Encoding` of `req` allows `coding`, by name or else by `*`.
+pub fn accepts_encoding(req: http.Request, coding: str) -> bool {
+    let any = false
+    for item in std.text.split(req.header("Accept-Encoding") ?? "", ",") {
+        let params = item.split(";")
+        let name = params[0].trim()
+        let named = std.text.eq_ignore_ascii_case(name, coding)
+        if !named && name != "*" { continue }
+        let allowed = true
+        for i in 1u64..params.len() {
+            let param = params[i].trim()
+            if param.starts_with("q=") || param.starts_with("Q=") {
+                allowed = (std.num.parse_f64(param[2u64..param.len()]) ?? 0.0) > 0.0
+            }
+        }
+        if named { return allowed }
+        any = allowed
+    }
+    any
+}
+
+/// Compresses `res` when it is a sizable text reply and `req` accepts gzip.
+pub fn gzip_reply(req: http.Request, move res: http.Response) -> http.Response {
+    let kind = res.content_type.clone()
+    let is_text = kind.starts_with("application/json") || (kind.starts_with("text/") && !kind.starts_with("text/event-stream"))
+    let size = res.body.as_bytes().len()
+    if !is_text || size < MIN_GZIP_BYTES || res.status == 206u16 || res.header("Content-Encoding") is .Some(_) {
+        return res
+    }
+    let out = res.with_added_header("Vary", "Accept-Encoding")
+    if !accepts_encoding(req, "gzip") { return out }
+    let packed = std.compress.gzip.compress(out.body.as_bytes())
+    if packed.len() >= size { return out }
+    out.body = .Bytes(move packed)
+    out.with_header("Content-Encoding", "gzip")
+}
+
+/// Lets the page of an allowed origin read `res`.
+priv fn share_with_origin(req: http.Request, move res: http.Response, origins: Vec<str>) -> http.Response {
+    if origins.is_empty() { return res }
+    req.apply_cors(mut res, cors_config(origins))
+    if res.header("Access-Control-Allow-Origin") is .Some(_) {
+        res = res.with_header("Access-Control-Expose-Headers", "X-Falq-Epoch")
+    }
+    res
+}
+
+/// What every API reply gets on its way out: compression, and the headers its origin needs.
+priv fn finish_reply(req: http.Request, move res: http.Response, origins: Vec<str>) -> http.Response {
+    share_with_origin(req, gzip_reply(req, move res), origins)
+}
+
+/// [[finish_reply]] for any outcome. The head of a live stream only gets the headers.
+priv fn finish_outcome(req: http.Request, move out: http.Outcome, origins: Vec<str>) -> http.Outcome {
+    match move out {
+        .Reply(res) => .Reply(finish_reply(req, move res, origins))
+        .Sse { head, config, flight } => {
+            let shared = share_with_origin(req, http.Response.empty(200u16), origins)
+            for name in ["Access-Control-Allow-Origin", "Access-Control-Expose-Headers", "Vary"] {
+                if shared.header(name) is .Some(value) && (try head.clone().with_added_header(name, value)) is .Ok(more) { head = more }
+            }
+            .Sse { head: move head, config: config, flight: flight }
+        }
+        other => move other
+    }
+}
+
+/// [[finish_reply]] for the replies of workers, which go straight to the socket and pass no exchange.
+pub layer FinishedWorkerReplies(cors_origins: Vec<str>): http.WorkerHandler needs { http.WorkerHandler } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        let out = http.WorkerHandler.handle(meta, mut req, body)
+        finish_outcome(req, move out, cors_origins)
+    }
 }
 
 pub fn cross_origin_refusal() -> http.Response {
@@ -289,6 +417,16 @@ priv fn ws_upgrade(req: http.Request) -> http.Outcome {
         .Upgrade { head: head }
     } catch {
         err => .Reply(http.Response.error_json(500u16, "internal", std.text.show(err)))
+    }
+}
+
+/// Counts a request that carries no credentials and spends the limit of its address; the refusal when that is used up.
+pub fn admit_anonymous(req: http.Request, limiter: ClientLimiter, m: FalqMetrics) -> Option<http.Response> needs { std.sys.Clock } {
+    m.requests.inc()
+    if within_rate(limiter, m, limiter.client_key(req, "", "", "", 0i64)) {
+        .None
+    } else {
+        .Some(http.Response.error_json(429u16, "rate_limited", "too many requests"))
     }
 }
 
@@ -368,26 +506,33 @@ pub layer FalqExchange(
     }
 
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        // `handle` limits it, since a reply from here would close the connection its request is about to use.
+        if is_preflight(req, limiter.cors_origins) {
+            return .Proceed
+        }
         // `handle` admits `/ws`, because it needs what the token proved. No body is read before it does.
         if req.route_id != ROUTE_WS && admit(req, access_key, jwt_secret, limiter, m) is .Err(res) {
-            return .Reply(res)
+            return .Reply(finish_reply(req, res, limiter.cors_origins))
         }
         http.Exchange.check_head(meta, req)
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if is_preflight(req, limiter.cors_origins) && req.cors_preflight(cors_config(limiter.cors_origins)) is .Some(allowed) {
+            return .Reply(admit_anonymous(req, limiter, m) ?? allowed)
+        }
         // `check_head` only sees matched routes.
         if req.match_status != 200u16 && admit(req, access_key, jwt_secret, limiter, m) is .Err(res) {
-            return .Reply(res)
+            return .Reply(finish_reply(req, res, limiter.cors_origins))
         }
-        match req.route_id {
+        let out: http.Outcome = match req.route_id {
             ROUTE_THREAD_STREAM => live_stream(hub, meta.conn_id, req, agent.thread_topic(req.param(0u64) ?? ""), true)
             ROUTE_APP_STREAM => live_stream(hub, meta.conn_id, req, agent.APP_EVENTS_TOPIC, false)
             ROUTE_METRICS => .Reply(http.Response.json(200u16, m.snapshot()))
             ROUTE_PROMETHEUS => .Reply(http.Response.text(200u16, m.registry.export_prometheus()).with_content_type(metrics.CONTENT_TYPE_PROMETHEUS))
             ROUTE_WS => match admit(req, access_key, jwt_secret, limiter, m) {
                 .Err(res) => .Reply(res)
-                .Ok(auth) => if is_cross_origin(req) {
+                .Ok(auth) => if is_cross_origin(req, limiter.cors_origins) {
                     .Reply(cross_origin_refusal())
                 } else {
                     let outcome = ws_upgrade(req)
@@ -399,6 +544,7 @@ pub layer FalqExchange(
             }
             _ => http.Exchange.handle(meta, mut req, body)
         }
+        finish_outcome(req, move out, limiter.cors_origins)
     }
 
     fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {

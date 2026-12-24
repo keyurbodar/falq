@@ -400,6 +400,10 @@ pub struct ServeSettings {
     pub config: store.Config = store.Config.default_config()
     pub db_path: str = ""
     pub config_path: str = ""
+    /// The built web app to serve; "" for none.
+    pub web_dir: str = ""
+    /// Comma-separated web origins whose pages may call the API.
+    pub cors_origin: str = ""
 }
 
 /// What `--tls-cert` and `--tls-key` in `args` name, `.None` without either. One alone is refused, and so is a flag
@@ -494,10 +498,19 @@ priv fn run_falq(
     for problem in otlp.problems {
         log_event(logs, .Warn, "falq.otel", problem)
     }
-    let limiter = ClientLimiter.new(200u64, 400u64, std.sys.Env.var("FALQ_TRUSTED_PROXIES") ?? "")?
+    let cors = CorsOrigins.parse(settings.cors_origin)
+    for entry in cors.invalid {
+        log_event(logs, .Warn, "falq.serve", "FALQ_CORS_ORIGIN: '${entry}' is not an origin like http://localhost:5733 and is ignored")
+    }
+    let limiter = ClientLimiter.new(200u64, 400u64, std.sys.Env.var("FALQ_TRUSTED_PROXIES") ?? "", cors.allowed)?
     defer { ClientLimiter.close(move limiter) }
     for entry in limiter.invalid_proxies() {
         log_event(logs, .Warn, "falq.serve", "FALQ_TRUSTED_PROXIES: '${entry}' is not an address or CIDR block and is ignored")
+    }
+    let web = WebStatic.open(settings.web_dir)?
+    defer { WebStatic.close(move web) }
+    if !web.problem.is_empty() {
+        log_event(logs, .Warn, "falq.serve", web.problem)
     }
     // Offsets restart with the process, so the epoch must differ for clients to notice.
     let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("falq-${std.sys.Clock.wall().ns}")?)
@@ -619,6 +632,7 @@ priv fn run_falq(
             FalqWebApiLive(shared, hub, cell),
             FalqOAuthLogins(cell, settings.vault_key, mcp_path, env_snap, public_url, oauth_cfg),
             FalqWorker,
+            FinishedWorkerReplies(cors.allowed),
         } {
             if ask is .Some(a) {
                 srv.close()
@@ -699,6 +713,7 @@ priv fn run_falq(
                     FalqExchange(settings.access_key, settings.jwt_secret, limiter, hub, m),
                     FalqGateway(settings.access_key, settings.jwt_secret, limiter, m, shared, ledger, lane),
                     OAuthCallbackGate(limiter, m),
+                    WebAppExchange(web, limiter, m),
                 } {
                     try {
                         if move tls_server is .Some(t) {

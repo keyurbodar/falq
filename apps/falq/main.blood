@@ -42,7 +42,7 @@ priv fn run_status(ran: Result<bool, str>) -> u8 needs { std.sys.Stdio } {
     }
 }
 
-/// `falq serve [port]`
+/// `falq serve [port] [--web-dir <path>] [--cors-origin <origin>,...]`
 priv fn run_serve(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, pty.PtySys, std.os.Libc } {
     let port: u16 = if args.is_empty() { 4243u16 } else { (std.num.parse_u64(args[0]) ?? 4243u64).to_u16() }
     let db_path = falq_db_path()
@@ -53,7 +53,10 @@ priv fn run_serve(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.
     run_status(try {
         let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open(db_path)?)
         defer { std.sync.Shared.release_mutex_with<store.Store>(move shared) { move s => s.close() } }
-        serve_falq(falq_settings(port, cfg, db_path), shared)?
+        let settings = falq_settings(port, cfg, db_path)
+        settings.web_dir = web_dir_setting(args)
+        settings.cors_origin = cors_origin_setting(args)
+        serve_falq(settings, shared)?
         .Ok(true)
     } catch {
         std.sys.IoError { path, .. } => .Err("cannot serve (${path})")

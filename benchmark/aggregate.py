@@ -9,8 +9,20 @@ import json
 import math
 import statistics
 from collections import defaultdict
+from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+
+def _parse_ts(val: Any) -> float | None:
+    if isinstance(val, (int, float)):
+        return float(val)
+    if isinstance(val, str) and val.strip():
+        try:
+            return datetime.fromisoformat(val.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return None
+    return None
 
 
 def _percentile(values: list[float], p: float) -> float:
@@ -87,10 +99,10 @@ def _summarize(trials: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
             total_cache += int(agent.get("n_cache_tokens") or 0)
             total_cost += float(agent.get("cost_usd") or 0.0)
 
-            started = rec.get("agent_execution", {}).get("started_at")
-            finished = rec.get("agent_execution", {}).get("finished_at")
-            if isinstance(started, (int, float)) and isinstance(finished, (int, float)) and finished >= started:
-                durations_s.append(float(finished - started))
+            started = _parse_ts((rec.get("agent_execution") or {}).get("started_at"))
+            finished = _parse_ts((rec.get("agent_execution") or {}).get("finished_at"))
+            if started is not None and finished is not None and finished >= started:
+                durations_s.append(finished - started)
 
         if t_total > 0:
             pass_rates.append(100.0 * t_solved / t_total)

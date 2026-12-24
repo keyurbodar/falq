@@ -166,6 +166,15 @@ Lock {
       caps: [.Clock]
     }
     LockedDep {
+      name: "syntax"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.19"
+      commit: "2d107f137191b2c89b36998034017627a48fbf34"
+      hash: "blake3:7a6922ea061ab20548df6008e609d02d7ab75082d73dddc3b6befc969ee70e39"
+      path: "pkg/syntax"
+    }
+    LockedDep {
       name: "tls"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -244,6 +253,15 @@ Lock {
       deps: ["walk"]
       caps: [.Clock, .Env, .Fs]
       allow_ffi: true
+    }
+    LockedDep {
+      name: "yaml"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.19"
+      commit: "2d107f137191b2c89b36998034017627a48fbf34"
+      hash: "blake3:0249d3242745dc12c2c260cfdb229b2821ca400fd64f6e3bbe8418b2ff8d9753"
+      path: "pkg/yaml"
     }
   ]
 }

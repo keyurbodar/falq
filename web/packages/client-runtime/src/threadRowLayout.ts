@@ -28,7 +28,6 @@ export const SIDEBAR_ROW_ITEMS = [
   { id: "branch", label: msg("Branch and worktree") },
   { id: "terminals", label: msg("Running terminals") },
   { id: "pullRequest", label: msg("Pull request") },
-  { id: "issues", label: msg("Linked issues") },
   {
     id: "agents",
     label: msg({ context: "the AI provider running a thread, shown as its logo" })`Provider`,
@@ -82,7 +81,7 @@ export const MOBILE_DEFAULT_STORED_LAYOUT: DefaultStoredSidebarRowLayout = {
   top: ["projectIcon", "title:wrap", "time"],
   middle: [],
   bottom: ["environment:wide", "spacer", "pullRequest", "agents"],
-  hidden: ["projectName", "branch:wide", "terminals", "subagents", "issues"],
+  hidden: ["projectName", "branch:wide", "terminals", "subagents"],
   keep: ["middle", "bottom"],
 };
 

@@ -3,7 +3,7 @@ import type { ServerProvider } from "@t3tools/contracts/server";
 import { T, useGT } from "gt-react";
 import { useId } from "react";
 import { OpenAI } from "../Icons";
-import { ChatGptUsageButton } from "../settings/ChatGptUsageButton";
+import { ChatGptUsageButton } from "./ChatGptUsageButton";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 
 export function ChatGptSharingControl({ provider }: { provider: ServerProvider | null }) {

@@ -7,7 +7,6 @@ import {
   classifyToolActivity,
   commandNotificationLabel,
   fileChangeOperation,
-  mergeToolActivityData,
   truncatedCommandNotificationPrefix,
 } from "./toolActivity.ts";
 
@@ -20,18 +19,6 @@ describe("toolActivity", () => {
       expect(classifyToolActivity({ data: { toolName } })).toBe("other");
     }
     expect(classifyToolActivity({ title: "Find", data: {} })).toBe("other");
-  });
-
-  it("keeps the previous rawInput when a later update is empty and replaces it otherwise", () => {
-    expect(
-      mergeToolActivityData({ rawInput: { path: "src/a.ts" } }, { rawInput: {}, kind: "read" }),
-    ).toEqual({
-      rawInput: { path: "src/a.ts" },
-      kind: "read",
-    });
-    expect(
-      mergeToolActivityData({ rawInput: { path: "src/a.ts" } }, { rawInput: { startLine: 4 } }),
-    ).toEqual({ rawInput: { startLine: 4 } });
   });
 
   it("parses only single-command notifications and rejects multi-command summaries", () => {

@@ -1,11 +1,8 @@
-import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
-
 import type { OpenPreviewMutation } from "./browser/openFileInPreview";
 import type { ClosedView, ClosedViewEntry } from "./closedViewStore";
 import { openPreviewSession } from "./components/preview/openPreviewSession";
 import {
   rightPanelHostRef,
-  type RightPanelSurface,
   selectThreadRightPanelState,
   type ThreadRightPanelState,
   useRightPanelStore,
@@ -50,41 +47,6 @@ export function planNextReopen(
     return { drop, restore: entry };
   }
   return { drop, restore: null };
-}
-
-export function pullRequestsSearchForRestore<S extends object>(
-  preferences: S,
-  selected: RightPanelSurface | null,
-) {
-  if (selected?.kind !== "pull-request") return preferences;
-  return {
-    ...preferences,
-    repository: selected.repository,
-    number: selected.number,
-    selectedProjectId: selected.projectId as ProjectId,
-    ...(selected.host === undefined ? {} : { selectedHost: selected.host }),
-    ...(selected.environmentId === undefined
-      ? {}
-      : { selectedEnvironmentId: selected.environmentId as EnvironmentId }),
-  };
-}
-
-export function issuesSearchForRestore<S extends object>(
-  preferences: S,
-  selected: RightPanelSurface | null,
-) {
-  if (selected?.kind !== "issue") return preferences;
-  return {
-    ...preferences,
-    ...(selected.environmentId === undefined
-      ? {}
-      : { selectedEnvironmentId: selected.environmentId as EnvironmentId }),
-    selectedProjectId: selected.projectId as ProjectId,
-    ...(selected.host === undefined ? {} : { selectedHost: selected.host }),
-    tracker: selected.tracker,
-    scope: selected.scope,
-    key: selected.key,
-  };
 }
 
 export async function reopenClosedView(
@@ -145,18 +107,6 @@ export async function reopenClosedView(
       }
       break;
     }
-    case "device":
-      if (surface.target) {
-        panels.openDevice(ref, surface.target);
-        if (surface.title) panels.renameDevice(ref, surface.id, surface.title, surface.title);
-      } else panels.open(ref, "device");
-      break;
-    case "pull-request":
-      panels.openPullRequest(ref, surface);
-      break;
-    case "issue":
-      panels.openIssue(ref, surface);
-      break;
     case "thread":
       panels.openThread(ref, surface.threadId);
       break;

@@ -8,16 +8,14 @@ import {
 } from "@t3tools/client-runtime/state/threads";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import * as Option from "effect/Option";
-import { Link, Navigate, useNavigate, useRouterState } from "@tanstack/react-router";
+import { Navigate, useNavigate, useRouterState } from "@tanstack/react-router";
 import { T, useMessages } from "gt-react";
 import { useEffect, useState } from "react";
 
 import ChatView from "./ChatView";
 import { PoppedOutThreadState } from "./ThreadPopoutHost";
 import { WorkspacePageHeader } from "./WorkspacePageHeader";
-import { BackgroundThreadContext, HiddenThreadContext } from "./chat/backgroundThread";
-import { Button } from "./ui/button";
-import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from "./ui/empty";
+import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "./ui/empty";
 import { SidebarInset } from "./ui/sidebar";
 import { useComposerDraftStore } from "../composerDraftStore";
 import { isElectron } from "../env";
@@ -81,15 +79,8 @@ export function useThreadLoadFailure(
  * Unkeyed so navigating between server threads reuses one ChatView. Rendered by the `_chat`
  * layout, since an element only survives a route swap when the same parent renders it. Draft
  * promotion runs in the draft store; this only follows the redirect it leaves behind.
- * `background` keeps the thread mounted, inert and in place under Settings or Usage.
  */
-export function ThreadRouteView({
-  target,
-  background = false,
-}: {
-  target: ThreadRouteTarget;
-  background?: boolean;
-}) {
+export function ThreadRouteView({ target }: { target: ThreadRouteTarget }) {
   const navigate = useNavigate();
   // Matches still name the thread being left while a navigation away from it loads.
   const navigating = useRouterState({ select: (state) => state.isLoading });
@@ -189,11 +180,11 @@ export function ThreadRouteView({
       const { clearPendingFileDropsForThread } = useSidebarPendingFileDropStore.getState();
       clearPendingFileDropsForThread(target.threadRef);
       // A navigation under way, such as archive opening the project's draft, is not replaced.
-      if (!background && !navigating) {
+      if (!navigating) {
         void navigate({ to: "/", replace: true });
       }
     }
-  }, [background, bootstrapComplete, navigate, navigating, renderState, target]);
+  }, [bootstrapComplete, navigate, navigating, renderState, target]);
 
   let view: React.ReactNode = null;
   let redirect: React.ReactNode = null;
@@ -277,14 +268,9 @@ export function ThreadRouteView({
   }
 
   return (
-    <SidebarInset
-      className="h-svh min-h-0 overflow-hidden overscroll-y-none md:h-dvh"
-      inert={background}
-    >
-      <BackgroundThreadContext value={background}>
-        <HiddenThreadContext value={background}>{view}</HiddenThreadContext>
-      </BackgroundThreadContext>
-      {background ? null : redirect}
+    <SidebarInset className="h-svh min-h-0 overflow-hidden overscroll-y-none md:h-dvh">
+      {view}
+      {redirect}
     </SidebarInset>
   );
 }
@@ -314,11 +300,6 @@ function UnreachableEnvironmentState() {
           <T>This thread is on an environment this app is not connected to.</T>
         </EmptyDescription>
       </EmptyHeader>
-      <EmptyContent>
-        <Button render={<Link to="/settings/connections" />} size="sm">
-          <T>Open Environments</T>
-        </Button>
-      </EmptyContent>
     </Empty>
   );
 }

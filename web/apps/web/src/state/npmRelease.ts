@@ -1,18 +1,11 @@
 import { type ServerConfig, ServerNpmReleaseError } from "@t3tools/contracts/server";
-import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
-import * as Option from "effect/Option";
-import * as Schema from "effect/Schema";
 import * as Atom from "effect/reactivity/Atom";
-import { mSource, msg } from "gt-react";
-
-import type { MessageResolver } from "../i18n/messages";
+import { msg } from "gt-react";
 
 import { environmentSummaries } from "./presentation";
 import { primaryEnvironmentIdAtom } from "./primaryEnvironment";
 import { serverEnvironment } from "./server";
-
-const isServerNpmReleaseError = Schema.is(ServerNpmReleaseError);
 
 function unsupportedLookup(config: ServerConfig | null): ServerNpmReleaseError | null {
   if (config === null) {
@@ -27,20 +20,6 @@ function unsupportedLookup(config: ServerConfig | null): ServerNpmReleaseError |
           "This server does not support registry lookups. Update it before switching tracks.",
         ),
       });
-}
-
-export function npmReleaseFailureMessage(
-  cause: Cause.Cause<unknown>,
-  resolve: MessageResolver = mSource,
-): string {
-  const error = Option.getOrUndefined(Cause.findErrorOption(cause));
-  return isServerNpmReleaseError(error)
-    ? new ServerNpmReleaseError({ reason: resolve(error.reason) }).message
-    : resolve(
-        msg(
-          "Could not check this environment's npm registry. Check the connection and registry settings.",
-        ),
-      );
 }
 
 export const npmReleaseAtom = Atom.family((spec: string) =>

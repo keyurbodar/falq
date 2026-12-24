@@ -7,7 +7,7 @@ const BinaryViewer = lazy(() => import("./BinaryViewer"));
 export function BinaryFilePreview(props: {
   readonly src: string;
   readonly name: string;
-  readonly kind: "archive" | "sqlite";
+  readonly kind: "archive";
   readonly onRetry?: () => void;
   readonly onLoad?: () => void;
   readonly isLocalFile?: boolean;

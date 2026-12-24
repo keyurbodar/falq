@@ -2,7 +2,6 @@ import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import { useAtomValue } from "@effect/atom-react";
-import { use } from "react";
 import { T, useGT, useMessages } from "gt-react";
 
 import { shortcutLabelForCommand } from "../keybindings";
@@ -13,7 +12,6 @@ import {
   useProviderRuntimeModeLimits,
 } from "../state/runtimeModeLimits";
 import { primaryServerKeybindingsAtom } from "../state/server";
-import { HiddenThreadContext } from "./chat/backgroundThread";
 import { ComposerControl } from "./chat/ComposerControl";
 import { ComposerPermissionsSection } from "./chat/ComposerFooterControls";
 import { useComposerMenuProps } from "./chat/composerEventScope";
@@ -54,7 +52,7 @@ export function ComposerContextPermissions(props: {
     useProviderRuntimeModeLimits(limitsFor),
   );
   const composerMenuProps = useComposerMenuProps();
-  const [open, setOpen] = useComposerMenuState(use(HiddenThreadContext));
+  const [open, setOpen] = useComposerMenuState();
   const { icon: Icon } = runtimeModeConfig[mode];
   const label = messages(runtimeModeConfig[mode].label);
   return (

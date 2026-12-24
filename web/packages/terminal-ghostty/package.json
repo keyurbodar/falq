@@ -2,6 +2,9 @@
   "name": "@t3tools/terminal-ghostty",
   "private": true,
   "type": "module",
+  "scripts": {
+    "typecheck": "effect-tsgo tsc --noEmit"
+  },
   "exports": {
     "./core": "./src/core.ts",
     "./host": "./src/host.ts",
@@ -11,9 +14,6 @@
     "./runtime": "./src/runtime.ts",
     "./surface": "./src/surface.ts",
     "./vendor/*": "./src/vendor/*"
-  },
-  "scripts": {
-    "typecheck": "effect-tsgo tsrs --noEmit"
   },
   "dependencies": {
     "@t3tools/shared": "workspace:*"

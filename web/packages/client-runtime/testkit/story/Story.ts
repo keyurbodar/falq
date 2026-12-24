@@ -4,7 +4,6 @@ export { Commands } from "./Commands.ts";
 export { Connection } from "./Connection.ts";
 export { HttpAuth } from "./HttpAuth.ts";
 export { Onboarding } from "./Onboarding.ts";
-export { PullRequests } from "./PullRequests.ts";
 export { Rpc } from "./Rpc.ts";
 export { Server } from "./Server.ts";
 export { Shell } from "./Shell.ts";

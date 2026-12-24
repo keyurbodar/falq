@@ -5,8 +5,8 @@ import { ArrowRightIcon } from "lucide-react";
 
 import { cn } from "~/lib/utils";
 
-import { changeRequestTermKind } from "./pullRequest/changeRequestTerm";
-import { resolvePullRequestState } from "./pullRequest/pullRequestPresentation";
+import { changeRequestTermKind } from "./git/changeRequestTerm";
+import { resolvePullRequestState } from "./git/pullRequestPresentation";
 
 export function PullRequestContextDetails({ metadata }: { metadata: PullRequestContextMetadata }) {
   const gt = useGT();

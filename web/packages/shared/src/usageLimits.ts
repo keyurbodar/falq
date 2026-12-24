@@ -222,14 +222,6 @@ export const CURSOR_USAGE_WINDOWS = [
   },
 ] as const;
 
-export function cursorUsageWindowDetails(id: string, pool: LimitPool) {
-  const details = CURSOR_USAGE_WINDOWS.find((window) => window.id === id);
-  return details &&
-    ((pool.windows.length === 1 && id === "totalPercentUsed") || hasDuplicateCursorTotal(pool))
-    ? { ...details, label: null, description: undefined }
-    : details;
-}
-
 function cursorUsageWindowRank(id: string): number {
   const rank = CURSOR_USAGE_WINDOWS.findIndex((window) => window.id === id);
   return rank < 0 ? CURSOR_USAGE_WINDOWS.length : rank;
@@ -255,42 +247,6 @@ export type LimitPresentations = ReadonlyMap<
     } | null;
   }
 >;
-
-export function collectExternalUsageLinks(
-  presentations: LimitPresentations,
-  accountLabel = (provider: string, environment: string) => `${provider} on ${environment}`,
-) {
-  const links = new Map<
-    string,
-    {
-      readonly label: string;
-      readonly url: string;
-      readonly driver: ServerProvider["driver"];
-      readonly message: string | undefined;
-      readonly accounts: readonly string[];
-    }
-  >();
-  for (const presentation of presentations.values()) {
-    for (const provider of providersWithLimits(presentation.serverConfig?.providers ?? [])) {
-      const external = provider.usageLimits?.externalUsage;
-      if (external && provider.auth.status === "authenticated") {
-        const account = accountLabel(
-          provider.displayName ?? provider.instanceId,
-          presentation.entry.target.label,
-        );
-        const key = `${provider.driver}\0${external.url}`;
-        const existing = links.get(key);
-        links.set(key, {
-          ...external,
-          driver: provider.driver,
-          message: existing?.message ?? provider.usageLimits?.unavailable?.message,
-          accounts: [...new Set([...(existing?.accounts ?? []), account])],
-        });
-      }
-    }
-  }
-  return [...links.values()];
-}
 
 function accountKey(
   driver: ServerProvider["driver"],
@@ -400,35 +356,6 @@ export interface LimitAccount {
     readonly input: ProviderConsumeResetCreditInput;
   } | null;
   readonly limits: ServerProviderUsageLimits;
-}
-
-export function collectHttpQuotaSources(presentations: Parameters<typeof collectLimitAccounts>[0]) {
-  const sources = new Map<
-    string,
-    { source: UsageLimitSourceSnapshot; environmentLabels: Set<string> }
-  >();
-  for (const [environmentId, presentation] of presentations) {
-    for (const source of presentation.serverConfig?.usageLimitSources ?? []) {
-      if (source.kind !== "http" || !source.quotaAccounts?.length) continue;
-      const key = hubIdentity(environmentId, source);
-      const seen = sources.get(key);
-      const environmentLabels = seen?.environmentLabels ?? new Set<string>();
-      environmentLabels.add(presentation.entry.target.label);
-      const freshest =
-        seen && Date.parse(seen.source.checkedAt) >= Date.parse(source.checkedAt)
-          ? seen.source
-          : source;
-      sources.set(key, { source: freshest, environmentLabels });
-    }
-  }
-  return [...sources].map(([key, { source, environmentLabels }]) => ({
-    ...source,
-    key,
-    label:
-      presentations.size > 1 && environmentLabels.size === 1
-        ? `${[...environmentLabels][0]} · ${source.label}`
-        : source.label,
-  }));
 }
 
 export function collectLimitAccounts(presentations: LimitPresentations): readonly LimitAccount[] {
@@ -958,57 +885,6 @@ export function limitsNotice(
     return limits.unavailable.message ?? copy.probeFailed();
   }
   return limits.windows.length === 0 ? copy.noLimitsReported() : null;
-}
-
-export function collectLimitNotices(
-  presentations: LimitPresentations,
-  copy: LimitNoticeCopy = DEFAULT_LIMIT_NOTICE_COPY,
-): readonly string[] {
-  const label = (environmentLabel: string, subject: string) =>
-    presentations.size > 1 ? `${environmentLabel} · ${subject}` : subject;
-  const notices = new Set<string>();
-  // A failed hub read needs no notice when another report already shows the account's row.
-  const failedAccounts = unshownFailedHubAccounts(presentations);
-  for (const presentation of presentations.values()) {
-    const environmentLabel = presentation.entry.target.label;
-    for (const provider of providersWithLimits(presentation.serverConfig?.providers ?? [])) {
-      const limits = provider.usageLimits;
-      // A bare unsupported means the account has no limits; an external usage link shows its message.
-      if (
-        limits?.unavailable?.reason === "unsupported" &&
-        (!limits.unavailable.message || limits.externalUsage)
-      ) {
-        continue;
-      }
-      const notice = limits ? limitsNotice(limits, copy) : null;
-      const name = provider.displayName?.trim() || String(provider.driver);
-      if (notice) notices.add(`${label(environmentLabel, name)}: ${notice}`);
-    }
-    for (const source of presentation.serverConfig?.usageLimitSources ?? []) {
-      if (source.error) {
-        notices.add(`${label(environmentLabel, source.label)}: ${source.error}`);
-      } else if (source.accounts.length === 0 && source.unreadProviders?.length) {
-        notices.add(
-          copy.unreadProviders(
-            label(environmentLabel, source.label),
-            source.unreadProviders.join(", "),
-          ),
-        );
-      } else if (
-        (source.kind === "http" ? (source.quotaAccounts?.length ?? 0) : source.accounts.length) ===
-        0
-      ) {
-        notices.add(copy.noAccountsReported(label(environmentLabel, source.label)));
-      }
-      for (const account of source.accounts) {
-        const name = failedAccounts.get(account);
-        if (name === undefined) continue;
-        const notice = limitsNotice(account.usageLimits, copy);
-        notices.add(`${label(environmentLabel, source.label)} · ${name}: ${notice}`);
-      }
-    }
-  }
-  return [...notices];
 }
 
 export function remainingPercent(window: ServerProviderUsageWindow): number {

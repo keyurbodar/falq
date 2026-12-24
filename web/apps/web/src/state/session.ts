@@ -6,7 +6,6 @@ import {
 import {
   type AuthEnvironmentScope,
   type AuthSessionState,
-  AuthRelayConfigureScope,
   sessionGrantsScope,
 } from "@t3tools/contracts/auth";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
@@ -37,20 +36,6 @@ export function useEnvironmentScope(
       : environmentSession.sessionStateAtom(environmentId),
     (result) => sessionHasScope(result, scope),
   );
-}
-
-export function useEnvironmentCanConfigureRelay(environmentId: EnvironmentId | null): boolean {
-  return useAtomValue(
-    environmentId === null
-      ? EMPTY_SESSION_STATE_ATOM
-      : environmentSession.sessionStateAtom(environmentId),
-    (result) => sessionHasScope(result, AuthRelayConfigureScope),
-  );
-}
-
-export function readEnvironmentCanConfigureRelay(environmentId: EnvironmentId): boolean {
-  const result = appAtomRegistry.get(environmentSession.sessionStateAtom(environmentId));
-  return sessionHasScope(result, AuthRelayConfigureScope);
 }
 
 /** This client's own session on the environment, or null until the host has said. */
@@ -137,28 +122,8 @@ export function usePreparedConnection(environmentId: EnvironmentId | null) {
   );
 }
 
-/** Each environment's prepared connection, in the order of the ids. */
-export const preparedConnectionsAtom = environmentAtomList(
-  "web-prepared-connections",
-  environmentSession.preparedConnectionValueAtom,
-);
-
 export function readPreparedConnection(environmentId: EnvironmentId) {
   return Option.getOrNull(
     appAtomRegistry.get(environmentSession.preparedConnectionValueAtom(environmentId)),
   );
-}
-
-/** data survives SWR revalidation; isPending applies only before first resolve. */
-export function useEnvironmentSessionState(environmentId: EnvironmentId | null) {
-  const result = useAtomValue(
-    environmentId === null
-      ? EMPTY_SESSION_STATE_ATOM
-      : environmentSession.sessionStateAtom(environmentId),
-  );
-  return {
-    data: AsyncResult.getOrElse(result, () => null),
-    hasError: result._tag === "Failure",
-    isPending: result.waiting,
-  };
 }

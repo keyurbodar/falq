@@ -63,7 +63,7 @@ import {
 } from "./SidebarThreadRow";
 import { Button } from "../ui/button";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
-import { PullRequestGlyph } from "../pullRequest/pullRequestIcons";
+import { PullRequestGlyph } from "../git/pullRequestIcons";
 import {
   Menu,
   MenuItem,

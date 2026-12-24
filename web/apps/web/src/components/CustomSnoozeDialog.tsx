@@ -9,7 +9,7 @@ import {
   type CustomSnoozeInput,
 } from "@t3tools/client-runtime/state/thread-settled";
 import { Button } from "./ui/button";
-import { CalendarIcon, Settings2Icon } from "lucide-react";
+import { CalendarIcon } from "lucide-react";
 import { Calendar } from "./ui/calendar";
 import { weekStartsOn } from "../timestampFormat";
 import { useNowMinute } from "../hooks/useNowMinute";
@@ -243,22 +243,6 @@ export function CustomSnoozeDialog() {
             )}
           </DialogPanel>
           <DialogFooter>
-            <Button
-              type="button"
-              size="multiline"
-              variant="ghost-muted"
-              className="sm:mr-auto"
-              onClick={() => {
-                finishCustomSnooze(null);
-                void navigate({
-                  to: "/settings/threads",
-                  hash: "snooze-options",
-                });
-              }}
-            >
-              <Settings2Icon />
-              <T>Edit snooze options</T>
-            </Button>
             <Button type="button" variant="outline" onClick={() => finishCustomSnooze(null)}>
               <T>Cancel</T>
             </Button>

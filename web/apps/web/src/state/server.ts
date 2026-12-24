@@ -14,14 +14,12 @@ import {
   type EnvironmentPresentation,
 } from "@t3tools/client-runtime/connection";
 import { createServerEnvironmentAtoms } from "@t3tools/client-runtime/state/server";
-import { createOutdatedServerUpdateCommand } from "@t3tools/client-runtime/state/outdatedServerUpdate";
 import { createEnvironmentServerConfigsAtom } from "@t3tools/client-runtime/state/shell";
 import { mergeWithDefaultKeybindings } from "@t3tools/shared/keybindings";
 import * as Option from "effect/Option";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 
-import { isConnectedWithConfig } from "../components/settings/scopedSettings";
 import { environmentCatalog } from "../connection/catalog";
 import { connectionAtomRuntime } from "../connection/runtime";
 import { environmentAtomList } from "./environmentAtomList";
@@ -33,6 +31,10 @@ import {
   type ProviderUpdateCandidate,
 } from "../components/ProviderUpdateLaunchNotification.logic";
 
+const isConnectedWithConfig = (
+  environment: Pick<EnvironmentPresentation, "connection" | "serverConfig">,
+) => environment.connection.phase === "connected" && environment.serverConfig !== null;
+
 export const serverEnvironment = createServerEnvironmentAtoms(connectionAtomRuntime, {
   initialConfigValueAtom: environmentSession.initialConfigValueAtom,
   omitRefreshedProviders: true,
@@ -41,7 +43,6 @@ export const environmentUpdateStatesAtom = environmentAtomList(
   "web-environment-update-states",
   serverEnvironment.updateStateAtom,
 );
-export const updateOutdatedServer = createOutdatedServerUpdateCommand(connectionAtomRuntime);
 export const environmentServerConfigsAtom = createEnvironmentServerConfigsAtom({
   catalogValueAtom: environmentCatalog.catalogValueAtom,
   serverConfigValueAtom: serverEnvironment.configValueAtom,
@@ -320,16 +321,6 @@ export function latestProviderCheckedAt(
   );
 }
 
-export const providerManualRefreshStampAtom = Atom.family((environmentId: EnvironmentId) =>
-  Atom.make<{
-    readonly refreshedAt: string;
-    readonly serverCheckedAt: string | null;
-  } | null>(null).pipe(
-    Atom.keepAlive,
-    Atom.withLabel(`web-provider-manual-refresh-stamp:${environmentId}`),
-  ),
-);
-
 export function createProviderLastCheckedAtAtom(
   providersAtom: Atom.Atom<ReadonlyArray<Pick<ServerProvider, "checkedAt">> | null>,
   manualRefreshStampAtom: Atom.Atom<{
@@ -348,10 +339,3 @@ export function createProviderLastCheckedAtAtom(
       : serverCheckedAt;
   });
 }
-
-export const providerLastCheckedAtAtom = Atom.family((environmentId: EnvironmentId) =>
-  createProviderLastCheckedAtAtom(
-    serverEnvironment.providersValueAtom(environmentId),
-    providerManualRefreshStampAtom(environmentId),
-  ).pipe(Atom.withLabel(`web-provider-last-checked-at:${environmentId}`)),
-);

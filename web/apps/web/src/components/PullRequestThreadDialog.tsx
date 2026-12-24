@@ -9,7 +9,7 @@ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { useDebouncedValue } from "@tanstack/react-pacer";
 import { useRef, useState } from "react";
 import { T, useGT, Var, select, part, useMessages } from "gt-react";
-import { changeRequestTermKind } from "./pullRequest/changeRequestTerm";
+import { changeRequestTermKind } from "./git/changeRequestTerm";
 
 import {
   readCachedPullRequestResolution,
@@ -27,7 +27,7 @@ import { sourceControlClients } from "@t3tools/client-runtime/source-control-cli
 import { useEnvironmentQuery } from "~/state/query";
 import { readEnvironmentScope, useEnvironmentScope } from "~/state/session";
 import { vcsEnvironment } from "~/state/vcs";
-import { offHeadPullRequestCheckoutToast } from "./pullRequest/pullRequestCheckoutToast";
+import { offHeadPullRequestCheckoutToast } from "./git/pullRequestCheckoutToast";
 import { Button } from "./ui/button";
 import {
   Dialog,

@@ -2,7 +2,6 @@
  * Translatable copies of the English labels in `@t3tools/contracts` helpers. Same ids, same
  * English; apps call these instead of the contracts helpers so the text follows the UI language.
  */
-import type { BrowserImportFailureReason } from "@t3tools/contracts/browserImport";
 import {
   managedCapabilityDenial as contractsManagedCapabilityDenial,
   managedUpdatesDenial as contractsManagedUpdatesDenial,
@@ -19,7 +18,6 @@ import {
   type WorktreeSetupStageId,
   worktreeSetupStageLabel as contractsWorktreeSetupStageLabel,
 } from "@t3tools/contracts/worktreeSetup";
-import type { IdleCompactionMode } from "@t3tools/contracts/settings";
 import { mSource, msg, type Msg } from "gt-i18n";
 import type { M } from "gt-i18n";
 
@@ -194,57 +192,6 @@ export function managedCapabilityDenial(
     contractsManagedCapabilityDenial(summary, capability) !== undefined
     ? managedCapabilityDeniedMessage(summary.organization, capability, resolve)
     : undefined;
-}
-
-export const backgroundCompactionDescription = msg`Prepare context while the agent works with ${{ providers: "Codex, Claude, Pi, OpenCode 1.x" }}. For ${{ openCode: "OpenCode 2.3.1+" }}, changes apply the next time T3 Code starts the server. In Codex tests, pauses fell from 7–8 seconds to about 20 ms. Codex requires remote compaction v2 and applies changes on the next turn.`;
-
-const IDLE_COMPACTION_MODE_LABELS: Record<IdleCompactionMode | "default", string | Msg> = {
-  default: msg("Use default"),
-  onReturn: msg("When you return"),
-  beforeCacheExpires: msg("Before the cache expires (beta)"),
-  off: msg({ context: "idle compaction mode" })`Never`,
-};
-
-/** @public Labels for `IDLE_COMPACTION_MODES` values, plus the per-instance "default". */
-export function idleCompactionModeLabel(
-  mode: IdleCompactionMode | "default",
-  resolve: M = mSource,
-): string {
-  return resolve(IDLE_COMPACTION_MODE_LABELS[mode]);
-}
-
-const BROWSER_IMPORT_FAILURE_MESSAGES: Record<BrowserImportFailureReason, string> = {
-  notInstalled: msg("Not installed on this machine."),
-  needsKeychainApproval: msg("Needs Keychain access to read its cookies."),
-  keychainItemMissing: msg(
-    "No encryption key in your Keychain. Sign in to that browser once, then retry.",
-  ),
-  needsFullDiskAccess: msg(
-    "Give T3 Code Full Disk Access in System Settings → Privacy & Security, then retry.",
-  ),
-  browserRunning: msg("Quit the browser first so its cookie database can be read."),
-  unsupportedPlatform: msg("Importing from this browser isn't possible on this platform."),
-  keychainUnavailable: msg(
-    "The system keyring could not be accessed. Make sure your desktop keyring is running and unlocked, then retry.",
-  ),
-  unknownSource: msg("That browser is no longer available to import from."),
-  unknownSourceProfile: msg("That browser profile no longer exists."),
-  sessionUnavailable: msg("The target profile could not be opened."),
-  profileNotSaved: msg(
-    "The cookies were imported, but the new profile couldn't be saved. Try again.",
-  ),
-  profileLimitReached: msg(
-    "You've reached the profile limit. Delete a profile or import into an existing one.",
-  ),
-  readFailed: msg("The browser's cookie database could not be read."),
-};
-
-/** @public `BROWSER_IMPORT_FAILURE_COPY[reason]`, translated. */
-export function browserImportFailureMessage(
-  reason: BrowserImportFailureReason,
-  resolve: M = mSource,
-): string {
-  return resolve(BROWSER_IMPORT_FAILURE_MESSAGES[reason]);
 }
 
 // The server's source-control discovery hints, in the same English; commands and URLs stay as is.

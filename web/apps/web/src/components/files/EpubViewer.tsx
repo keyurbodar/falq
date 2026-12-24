@@ -17,7 +17,7 @@ import {
   SelectValue,
 } from "~/components/ui/select";
 import { observeResize } from "~/lib/observeResize";
-import { externalUrl } from "./office/links";
+import { externalUrl } from "./externalUrl";
 import { useTheme } from "~/hooks/useTheme";
 import { FileSurfaceAction, FileSurfaceLoading } from "./fileSurfaceChrome";
 import type { EpubLocation, EpubPage, OfficeWorkerResult } from "./officePreviewProtocol";

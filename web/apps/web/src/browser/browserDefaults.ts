@@ -3,7 +3,6 @@ import {
   resolveBrowserProfiles,
   type BrowserProfile,
 } from "@t3tools/contracts/browserProfile";
-import type { DesktopPreviewTabDefaults } from "@t3tools/contracts/ipc";
 import type {
   PreviewAppearancePreference,
   PreviewViewportSetting,
@@ -62,10 +61,6 @@ export async function resolveBrowserDefaults(): Promise<BrowserDefaults> {
 
 export function useBrowserDefaults(): BrowserDefaults {
   return useClientSettings(toBrowserDefaults);
-}
-
-export function browserDefaultTabState(defaults: BrowserDefaults): DesktopPreviewTabDefaults {
-  return { zoomFactor: defaults.zoomFactor, colorScheme: defaults.appearance };
 }
 
 const FALLBACK_RESPONSIVE_VIEWPORT_SIZE = { width: 1024, height: 768 } as const;

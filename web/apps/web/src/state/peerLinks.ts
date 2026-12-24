@@ -5,33 +5,19 @@ import {
   linkedEnvironmentNames,
   offersLinkedEnvironments,
 } from "@t3tools/client-runtime/link-request";
-import { linkBackOffer, type LinkBackOffer } from "@t3tools/client-runtime/link-batch";
-import {
-  createPeerLinkEnvironmentAtoms,
-  linkThroughRoutes,
-} from "@t3tools/client-runtime/state/peerLinks";
-import { AuthAccessReadScope, AuthAccessWriteScope } from "@t3tools/contracts/auth";
+import { createPeerLinkEnvironmentAtoms } from "@t3tools/client-runtime/state/peerLinks";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import * as DateTime from "effect/DateTime";
 import * as Atom from "effect/reactivity/Atom";
 import { useContext, useEffect, useEffectEvent } from "react";
 
-import { useNowMinute } from "../hooks/useNowMinute";
 import { connectionAtomRuntime } from "../connection/runtime";
-import { environmentAtomList, environmentIdsKey } from "./environmentAtomList";
 import { useEnvironmentIdentities, useEnvironmentLabel, useEnvironments } from "./environments";
 import { environmentPresentations } from "./presentation";
 import { relayEnvironmentDiscovery } from "./relay";
 import { useEnvironmentQuery } from "./query";
-import { useEnvironmentsWithScope } from "./session";
 import { useAtomCommand } from "./use-atom-command";
 
 export const peerLinkEnvironment = createPeerLinkEnvironmentAtoms(connectionAtomRuntime);
-
-/** Each environment's link list as the settings list loads it, in the order of the ids. */
-export const peerLinkListsAtom = environmentAtomList("peer-links:lists", (environmentId) =>
-  peerLinkEnvironment.list({ environmentId, input: {} }),
-);
 
 /** Whether `environmentId` offers links, so its threads may name another machine. */
 export const offersLinkedEnvironmentsAtom = Atom.family((environmentId: EnvironmentId) =>
@@ -104,17 +90,6 @@ export function useLinkedEnvironmentLabel(
   });
 }
 
-export function usePeerLinkHosts() {
-  const { environments } = useEnvironments();
-  const supported = environments.filter(
-    (environment) =>
-      environment.connection.phase === "connected" &&
-      offersLinkedEnvironments(environment.serverConfig),
-  );
-  const readable = useEnvironmentsWithScope(supported, AuthAccessReadScope);
-  return supported.filter((environment) => readable.has(environment.environmentId));
-}
-
 /**
  * The user's other machines, for picking one to link `environmentId` to,
  * including those only on their T3 Connect account. Reads that environment's
@@ -144,96 +119,4 @@ export function useLinkableMachines(environmentId: EnvironmentId, enabled: boole
     links: links.data?.links ?? [],
     connect: discovery.environments,
   });
-}
-
-/**
- * The machines `sourceId` can link to through another environment's full-access link, by
- * environment id. Reads those environments' links only while `enabled`: listing them asks every
- * linked machine whether it answers.
- */
-export function useLinkThroughRoutes(sourceId: EnvironmentId, enabled: boolean) {
-  const { environments } = useEnvironments();
-  const writable = useEnvironmentsWithScope(environments, AuthAccessWriteScope);
-  const nowMinute = useNowMinute();
-  const hosts = environments
-    .filter(
-      (environment) =>
-        enabled &&
-        environment.environmentId !== sourceId &&
-        environment.connection.phase === "connected" &&
-        offersLinkedEnvironments(environment.serverConfig) &&
-        writable.has(environment.environmentId),
-    )
-    .map((environment) => environment.environmentId);
-  const lists = useAtomValue(peerLinkListsAtom(environmentIdsKey(hosts)));
-  return linkThroughRoutes({
-    sourceEnvironmentId: sourceId,
-    hosts: hosts.map((environmentId, index) => {
-      const list = lists[index];
-      return { environmentId, links: list?._tag === "Success" ? list.value.links : [] };
-    }),
-    now: DateTime.makeUnsafe(nowMinute),
-  });
-}
-
-const NOT_OFFERED: LinkBackOffer = { kind: "hidden" };
-
-/**
- * Whether linking `sourceId` to each of `targetIds` can also link that machine back, and the
- * source as the reverse link names it. Only machines that could link back are asked for their
- * links, and only while `enabled`: listing asks every machine they link to whether it answers.
- */
-export function useLinkBackOffers(
-  sourceId: EnvironmentId,
-  targetIds: ReadonlyArray<EnvironmentId>,
-  enabled: boolean,
-) {
-  const { environments } = useEnvironments();
-  const discovery = useAtomValue(relayEnvironmentDiscovery.stateValueAtom);
-  const writable = useEnvironmentsWithScope(environments, AuthAccessWriteScope);
-  const source = linkableMachines({
-    environments,
-    threadEnvironmentId: null,
-    links: [],
-    connect: discovery.environments,
-  }).find((machine) => machine.environmentId === sourceId);
-  const wanted = new Set(targetIds);
-  const targets = environments.filter((environment) => wanted.has(environment.environmentId));
-  const listed = targets
-    .filter(
-      (target) =>
-        enabled &&
-        target.connection.phase === "connected" &&
-        offersLinkedEnvironments(target.serverConfig) &&
-        writable.has(target.environmentId),
-    )
-    .map((target) => target.environmentId);
-  const lists = useAtomValue(peerLinkListsAtom(environmentIdsKey(listed)));
-  const offers = new Map<EnvironmentId, LinkBackOffer>();
-  for (const target of targets) {
-    if (source === undefined) break;
-    const list = lists[listed.indexOf(target.environmentId)];
-    offers.set(
-      target.environmentId,
-      linkBackOffer({
-        source: {
-          environmentId: sourceId,
-          connected: source.connected,
-          writable: writable.has(sourceId),
-          urls: source.urls,
-        },
-        target: {
-          connected: target.connection.phase === "connected",
-          offersLinks: offersLinkedEnvironments(target.serverConfig),
-          writable: writable.has(target.environmentId),
-          links: list?._tag === "Success" ? list.value.links : null,
-        },
-      }),
-    );
-  }
-  return {
-    source: source ?? null,
-    offerFor: (targetId: EnvironmentId | null): LinkBackOffer =>
-      (targetId === null ? undefined : offers.get(targetId)) ?? NOT_OFFERED,
-  };
 }

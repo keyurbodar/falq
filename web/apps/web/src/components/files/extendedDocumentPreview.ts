@@ -30,7 +30,7 @@ import { base64Bytes } from "../../lib/base64";
 import { type OfficeWorkerResult, type NotebookCell } from "./officePreviewProtocol";
 import { isPreviewError, PreviewError } from "./previewFailure";
 import { officeXmlDecoder } from "./officeArchive";
-import { isSignedNumberDisplay } from "./office/sheet-cells";
+import { isSignedNumberDisplay } from "./signedNumberDisplay";
 import {
   archivePath,
   escape,

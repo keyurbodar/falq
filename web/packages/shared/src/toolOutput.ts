@@ -1,7 +1,4 @@
-import {
-  isProviderSendTurnSupportedImageMimeType,
-  PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
-} from "@t3tools/contracts/chatAttachment";
+import { isProviderSendTurnSupportedImageMimeType } from "@t3tools/contracts/chatAttachment";
 import * as Predicate from "effect/Predicate";
 
 import {
@@ -335,26 +332,6 @@ export function previewRecordingIdFromToolItem(item: {
   return result.failed || budget.exceeded ? undefined : boundedId(result.data?.id);
 }
 
-/**
- * Compact structured result a T3 MCP tool carries on its turn item.
- * Preserves every metadata field clients, summaries, and attachment retention read.
- */
-export function compactT3McpToolOutput(
-  toolName: string | null | undefined,
-  value: unknown,
-): Record<string, unknown> | undefined {
-  const resolved = resolveT3McpToolId(toolName);
-  if (resolved === null) return undefined;
-  const compact = compactDynamicToolOutput(value, resolved);
-  if (resolved === "preview_recording_stop" && !compact?.isError) {
-    const recordingId = previewRecordingIdFromToolItem({ toolName: resolved, output: value });
-    if (recordingId !== undefined) {
-      return { ...compact, id: recordingId };
-    }
-  }
-  return compact === undefined ? undefined : { ...compact };
-}
-
 /** Accept app references only when server and tool match the item, so tools cannot impersonate another app source. */
 export function mcpAppFromToolItem(item: {
   readonly toolName: string | null | undefined;
@@ -441,9 +418,6 @@ function outputBlocks(value: unknown): ReadonlyArray<unknown> {
 
 export const MAX_TOOL_OUTPUT_IMAGES = 8;
 
-export const MAX_TOOL_OUTPUT_IMAGE_BASE64_LENGTH =
-  Math.ceil(PROVIDER_SEND_TURN_MAX_IMAGE_BYTES / 3) * 4;
-
 export function toolOutputImageBlocks(value: unknown): ReadonlyArray<unknown> {
   const blocks: unknown[] = [];
   for (const block of outputBlocks(value)) {
@@ -472,18 +446,6 @@ export function mcpToolResultOutput(result: {
     return { content: result.content, structuredContent };
   }
   return structuredContent ?? result.content;
-}
-
-export function omitToolOutputImageData(value: unknown): unknown {
-  const omit = (block: unknown) => {
-    const image = readToolOutputImage(block);
-    return image?.data === undefined ? block : { type: "image", mimeType: image.mimeType };
-  };
-  if (Array.isArray(value)) return value.map(omit);
-  if (Predicate.isObject(value) && Array.isArray(value.content)) {
-    return { ...value, content: value.content.map(omit) };
-  }
-  return omit(value);
 }
 
 /** The widget `t3_widget_set` saved, which clients show as a card the user can place. */

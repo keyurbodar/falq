@@ -122,19 +122,3 @@ it("opens an available commit in the closed Diff pane without the pane resetting
     }),
   );
 });
-
-it("opens a thread's pull request beside it when its project is a folder with no remote", async () => {
-  setup();
-  state.projects = [{ ...project, repositoryIdentity: null }];
-  await using screen = await render(
-    <AppAtomRegistryProvider>
-      <ThreadPullRequestLink />
-    </AppAtomRegistryProvider>,
-  );
-  await screen.getByRole("link", { name: "Pull request" }).click();
-  expect(useRightPanelStore.getState().byThreadKey[scopedThreadKey(threadRef)]).toMatchObject({
-    isOpen: true,
-    surfaces: [{ kind: "pull-request", projectId: "project", number: 86 }],
-  });
-  expect(state.openLink).not.toHaveBeenCalled();
-});

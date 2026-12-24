@@ -60,11 +60,7 @@ const ICONS: Record<string, LucideIcon> = {
 };
 
 // The palette has its own rows for these, and no inline title editor for rename.
-const SKIPPED: ReadonlySet<ThreadActionMenuId> = new Set([
-  "rename",
-  "project-settings",
-  "copy-thread",
-]);
+const SKIPPED: ReadonlySet<ThreadActionMenuId> = new Set(["rename", "copy-thread"]);
 
 const SEARCH_TERMS: Partial<Record<ThreadActionMenuId, ReadonlyArray<string>>> = {
   popout: ["popout", "pop out", "detach", "window", "new window", "main window"],
@@ -75,7 +71,7 @@ export function useCommandPaletteThreadActions(input: {
   readonly threadRef: ScopedThreadRef | null;
   readonly projectCwd: string | null;
 }): Array<CommandPaletteActionItem | CommandPaletteSubmenuItem> {
-  const { readMenu } = useThreadActionMenu({ ...input, canShareWithGuest: false });
+  const { readMenu } = useThreadActionMenu(input);
   const menu = readMenu();
   if (!menu) return [];
 

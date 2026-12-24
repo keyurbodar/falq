@@ -2,7 +2,7 @@ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { sourceControlInstallHintText } from "@t3tools/client-runtime/contract-labels";
 import { mSource, msg, T, useGT, useMessages, Var, select } from "gt-react";
 import type { MessageResolver } from "../i18n/messages";
-import { changeRequestTermKind } from "./pullRequest/changeRequestTerm";
+import { changeRequestTermKind } from "./git/changeRequestTerm";
 import { useDiffTotalFormat } from "./chat/DiffStatLabel";
 import { ThreadDetailsControl } from "./chat/ThreadDetailsControl";
 import { useAtomMount, useAtomValue } from "@effect/atom-react";
@@ -73,6 +73,7 @@ import {
 import { toBranchActionErrorMessage } from "./BranchToolbar.logic";
 import { WizardPopup, WizardHeader, WizardSteps, WizardPanel, WizardFooter } from "./ui/wizard";
 import { StartTruncatedPath } from "./StartTruncatedPath";
+import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { Checkbox } from "~/components/ui/checkbox";
 import {
@@ -139,7 +140,7 @@ import {
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { useFormattingLocale } from "~/i18n/I18nProvider";
-import { ChangeBreakdownGrid } from "./pullRequest/ChangeBreakdownGrid";
+import { ChangeBreakdownGrid } from "./git/ChangeBreakdownGrid";
 import { useOpenLink } from "~/browser/useOpenLink";
 
 /** The folder a Git actions control acts on: a thread's own folder or a tracked repository. */
@@ -620,11 +621,6 @@ function PublishRepositoryDialog(props: PublishRepositoryDialogProps) {
     }
   };
 
-  const openSourceControlSettings = () => {
-    handleOpenChange(false);
-    void navigate({ to: "/settings/source-control" });
-  };
-
   return (
     <Dialog open={props.open} onOpenChange={handleOpenChange}>
       <WizardPopup>
@@ -675,22 +671,11 @@ function PublishRepositoryDialog(props: PublishRepositoryDialogProps) {
                       </span>
                       <SharedTooltipTrigger
                         render={
-                          <Button
-                            variant="warning-outline"
-                            size="micro"
-                            onClick={(event) => {
-                              event.preventDefault();
-                              event.stopPropagation();
-                              openSourceControlSettings();
-                            }}
-                          >
+                          <Badge variant="warning" size="sm" tabIndex={0}>
                             <T>Setup Required</T>
-                          </Button>
+                          </Badge>
                         }
-                        label={
-                          readiness.hint ??
-                          gt`Open Settings -> Source control & issues to configure this provider.`
-                        }
+                        label={readiness.hint ?? gt`This provider is not set up on this machine.`}
                         align="end"
                       />
                     </div>

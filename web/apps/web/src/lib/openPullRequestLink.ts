@@ -1,17 +1,9 @@
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
-import { parsePullRequestAnchor } from "@t3tools/shared/pullRequestAnchor";
-import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
-import { useAtomValue } from "@effect/atom-react";
-import { useNavigate, useRouter } from "@tanstack/react-router";
+import { useRouter } from "@tanstack/react-router";
 import { type MouseEvent } from "react";
 import { useMessages, msg } from "gt-react";
-
-import {
-  resolveChangeRequestLinkTarget,
-  resolvePullRequestPreviewTarget,
-} from "@t3tools/client-runtime/change-request-links";
 
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 
@@ -20,61 +12,16 @@ import { useOpenLink } from "../browser/useOpenLink";
 import { useClientSettings } from "../hooks/useSettings";
 import { stackedThreadToast, toastManager } from "../components/ui/toast";
 
-import { PULL_REQUESTS_PANEL_REF, rightPanelHostRef, useRightPanelStore } from "../rightPanelStore";
+import { rightPanelHostRef, useRightPanelStore } from "../rightPanelStore";
 import {
   selectThreadBranchBaseRef,
   selectThreadDiffPanelSelection,
   useDiffPanelStore,
 } from "../diffPanelStore";
 
-import { appAtomRegistry } from "../rpc/atomRegistry";
-import { readProject, readProjects, readThreadShell, useProjects } from "../state/entities";
-import { environmentServerConfigsAtom, serverEnvironment } from "../state/server";
-import { usePrimaryEnvironmentId } from "../state/environments";
+import { readProject, readThreadShell } from "../state/entities";
 import { reviewEnvironment } from "../state/review";
 import { useAtomQueryRunner } from "../state/use-atom-query-runner";
-
-export function usePullRequestPreviewTarget(
-  environmentId: EnvironmentId | null,
-  url: string,
-  projectId: ProjectId | undefined,
-) {
-  const projects = useProjects();
-  const pullRequestsEnabled = useAtomValue(
-    serverEnvironment.configValueAtom(environmentId),
-    (config) => config !== null,
-  );
-  return resolvePullRequestPreviewTarget({
-    environmentId,
-    projects,
-    pullRequestsEnabled,
-    url,
-    projectId,
-  });
-}
-
-/** Where a click on this link opens the in-app panel, read at call time as the click reads it. */
-export function pullRequestLinkPanelTarget(input: {
-  readonly url: string;
-  readonly environmentId: EnvironmentId | undefined;
-  readonly projectId: ProjectId | undefined;
-  readonly primaryEnvironmentId: EnvironmentId | null;
-  readonly lendHostProject: boolean;
-}) {
-  // Read at click time: every provider status push replaces the config map, and
-  // subscribing would hand every rendered link a new handler. Projects likewise, so a
-  // link can resolve against a snapshot that arrived after this handler was built.
-  const serverConfigs = appAtomRegistry.get(environmentServerConfigsAtom);
-  return resolveChangeRequestLinkTarget({
-    url: input.url,
-    projects: readProjects(),
-    configLoaded: (environmentId) => serverConfigs.has(environmentId),
-    environmentId: input.environmentId,
-    projectId: input.projectId,
-    primaryEnvironmentId: input.primaryEnvironmentId,
-    lendHostProject: input.lendHostProject,
-  });
-}
 
 function shouldOpenPullRequestExternally(
   event: Pick<MouseEvent<HTMLElement>, "metaKey" | "ctrlKey"> &
@@ -85,8 +32,6 @@ function shouldOpenPullRequestExternally(
 
 export function useOpenChangeRequestLink(
   threadRef?: ScopedThreadRef,
-  panelRef?: ScopedThreadRef,
-  projectId?: ProjectId,
 ): (
   event: Pick<
     MouseEvent<HTMLElement>,
@@ -95,13 +40,9 @@ export function useOpenChangeRequestLink(
     Partial<Pick<MouseEvent<HTMLElement>, "button" | "shiftKey" | "altKey">>,
   targetUrl: string,
   targetThreadRef?: ScopedThreadRef,
-  targetEnvironmentId?: EnvironmentId,
-  onCommitUnavailable?: () => void,
 ) => boolean {
   const m = useMessages();
-  const navigate = useNavigate();
   const router = useRouter();
-  const primaryEnvironmentId = usePrimaryEnvironmentId();
   const openInApp = useClientSettings((settings) => settings.pullRequestLinksOpenInApp);
   const ignoreWhitespace = useClientSettings((settings) => settings.diffIgnoreWhitespace);
   const browserLinkTarget = useClientSettings((settings) => settings.browserLinkTarget);
@@ -110,73 +51,10 @@ export function useOpenChangeRequestLink(
     refresh: true,
   });
   const openLink = useOpenLink(threadRef);
-  return (event, targetUrl, targetThreadRef, targetEnvironmentId, onCommitUnavailable) => {
+  return (event, targetUrl, targetThreadRef) => {
     if (!openInApp || shouldOpenPullRequestExternally(event)) return false;
     const clickedThreadRef = targetThreadRef ?? threadRef;
     const resolvedThreadRef = clickedThreadRef ? rightPanelHostRef(clickedThreadRef) : undefined;
-    const resolvedPanelRef = panelRef ?? resolvedThreadRef;
-    const openPullRequest = () => {
-      const target = pullRequestLinkPanelTarget({
-        url: targetUrl,
-        environmentId: clickedThreadRef?.environmentId ?? targetEnvironmentId,
-        projectId:
-          (clickedThreadRef && clickedThreadRef !== resolvedThreadRef
-            ? readThreadShell(clickedThreadRef)?.projectId
-            : undefined) ??
-          projectId ??
-          commitThread?.projectId,
-        primaryEnvironmentId,
-        lendHostProject: resolvedPanelRef !== undefined,
-      });
-      if (target === null) return false;
-      const { project, repository, number, host } = target;
-      const revealUrl = parsePullRequestAnchor(targetUrl) === null ? undefined : targetUrl;
-      const pullRequestsSearch = {
-        repository,
-        number,
-        ...(host === undefined ? {} : { selectedHost: host }),
-        selectedProjectId: project.id,
-        selectedEnvironmentId: project.environmentId,
-      };
-      if (resolvedPanelRef) {
-        useRightPanelStore.getState().openPullRequest(resolvedPanelRef, {
-          // The standalone PR panel has a synthetic ref; each tab keeps its real environment.
-          ...(resolvedPanelRef.environmentId === project.environmentId
-            ? {}
-            : { environmentId: project.environmentId }),
-          projectId: project.id,
-          ...(host === undefined ? {} : { host }),
-          repository,
-          url: targetUrl,
-          ...(revealUrl === undefined ? {} : { revealUrl }),
-          number,
-        });
-        // The pull request list keeps its selection in the URL; the Issues page's panel does not.
-        if (resolvedPanelRef === PULL_REQUESTS_PANEL_REF) {
-          void navigate({
-            to: "/pull-requests",
-            search: (previous) => ({
-              ...previous,
-              involvement: previous.involvement ?? "all",
-              state: previous.state ?? "all",
-              ...pullRequestsSearch,
-            }),
-            replace: true,
-          });
-        }
-        return true;
-      }
-      void navigate({
-        to: "/pull-requests",
-        search: {
-          involvement: "all",
-          state: "all",
-          ...pullRequestsSearch,
-          ...(revealUrl === undefined ? {} : { selectedUrl: revealUrl }),
-        },
-      });
-      return true;
-    };
     const commitThread = resolvedThreadRef ? readThreadShell(resolvedThreadRef) : null;
     const commitProject =
       commitThread && resolvedThreadRef
@@ -187,14 +65,6 @@ export function useOpenChangeRequestLink(
         : null;
     const identity = commitProject?.repositoryIdentity;
     const parsedCommit = sourceControlClients.parseCommitUrl(targetUrl, identity?.provider);
-    // A plain commit link stays a workspace commit; one naming a file or line opens the PR's diff.
-    const anchor = parsePullRequestAnchor(targetUrl);
-    if (anchor !== null && anchor.kind !== "code" && openPullRequest()) {
-      event.preventDefault();
-      event.stopPropagation();
-      return true;
-    }
-
     if (
       parsedCommit !== null &&
       commitThread &&
@@ -251,8 +121,6 @@ export function useOpenChangeRequestLink(
             useRightPanelStore.getState().open(resolvedThreadRef, "diff");
             return;
           }
-          if (openPullRequest()) return;
-          if (onCommitUnavailable) return onCommitUnavailable();
           // A popup opened after the lookup has lost the click's activation, so browsers block it.
           if (
             window.desktopBridge === undefined &&
@@ -282,10 +150,7 @@ export function useOpenChangeRequestLink(
         .finally(stopWatchingRoute);
       return true;
     }
-    if (!openPullRequest()) return false;
-    event.preventDefault();
-    event.stopPropagation();
-    return true;
+    return false;
   };
 }
 
@@ -295,27 +160,6 @@ let latestDeferredLinkOpen = 0;
 function takeLatestDeferredLinkOpen(): () => boolean {
   const open = ++latestDeferredLinkOpen;
   return () => open === latestDeferredLinkOpen;
-}
-
-// A side chat's panel actions land on its host thread's panel, so watch the host.
-function panelUnchangedSinceNow(panel: ScopedThreadRef): () => boolean {
-  const host = rightPanelHostRef(panel);
-  const revision = useRightPanelStore.getState().getUserActionRevision(host);
-  return () =>
-    rightPanelHostRef(panel) === host &&
-    useRightPanelStore.getState().getUserActionRevision(host) === revision;
-}
-
-/**
- * Starts a link open that waits on a lookup. The returned check is false once the user has started
- * another such open, opened, closed or navigated somewhere else, so a slow lookup cannot take over
- * a newer destination.
- */
-export function startDeferredChangeRequestLinkOpen(panel?: ScopedThreadRef): () => boolean {
-  const isLatestOpen = takeLatestDeferredLinkOpen();
-  const isPanelUnchanged = panel === undefined ? () => true : panelUnchangedSinceNow(panel);
-  const location = window.location.href;
-  return () => isLatestOpen() && window.location.href === location && isPanelUnchanged();
 }
 
 export function useOpenPrLink(threadRef?: ScopedThreadRef) {

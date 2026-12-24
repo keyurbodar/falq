@@ -4,16 +4,8 @@ import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { EnvironmentMachineKind } from "@t3tools/contracts/environment";
 import type { ResolvedKeybindingsConfig } from "@t3tools/contracts/keybindings";
 import { part, plural, T, useGT } from "gt-react";
-import { CheckIcon, FolderIcon, FolderPlusIcon, ListFilterIcon, SettingsIcon } from "lucide-react";
-import {
-  type KeyboardEvent as ReactKeyboardEvent,
-  type MouseEvent as ReactMouseEvent,
-  type ReactNode,
-  type RefObject,
-  useReducer,
-  useRef,
-  useState,
-} from "react";
+import { CheckIcon, FolderIcon, FolderPlusIcon, ListFilterIcon } from "lucide-react";
+import { type ReactNode, type RefObject, useReducer, useState } from "react";
 
 import { useOrderWhileOpen } from "~/hooks/useOrderWhileOpen";
 import { useProjectPin } from "~/hooks/useProjectGroupUpdate";
@@ -27,7 +19,6 @@ import { ProjectFavicon } from "../ProjectFavicon";
 import { isProjectPinShortcut, ProjectPinButton } from "../ProjectPinButton";
 import { ADD_PROJECT_SCOPE_ITEM_VALUE, reduceSidebarProjectScopeMenuState } from "../Sidebar.logic";
 import { useVirtualizedCombobox, VirtualizedComboboxList } from "../VirtualizedComboboxList";
-import { Button } from "../ui/button";
 import {
   Combobox,
   ComboboxEmpty,
@@ -78,7 +69,6 @@ export interface SidebarProjectScopeMenuProps {
   readonly keybindings: ResolvedKeybindingsConfig;
   readonly onSetProjectScopeKeys: (keys: readonly string[]) => void;
   readonly onToggleProjectScopeKey: (key: string) => void;
-  readonly onOpenProjectSettings: (projectGroup: SidebarProjectSnapshot) => void;
   readonly onOpenAddProject: () => void;
 }
 
@@ -100,7 +90,6 @@ export function SidebarProjectScopeMenu({
   keybindings,
   onSetProjectScopeKeys,
   onToggleProjectScopeKey,
-  onOpenProjectSettings,
   onOpenAddProject,
 }: SidebarProjectScopeMenuProps) {
   const gt = useGT();
@@ -136,8 +125,6 @@ export function SidebarProjectScopeMenu({
   const baseFilter = ComboboxPrimitive.useFilter();
   const { canPinProjectGroup, toggleProjectGroupPin } = useProjectPin();
   const combobox = useVirtualizedCombobox();
-  // Safari may click after Ctrl+click opens settings; suppress that selection until the picker reopens.
-  const suppressNextScopeChangeRef = useRef(false);
 
   // Keeping string keys available while closed lets Base UI track selectedIndex before open
   // without allocating row maps or search sets.
@@ -191,18 +178,6 @@ export function SidebarProjectScopeMenu({
     ? shortcutLabelForCommand(keybindings, "thread.pin")
     : null;
 
-  const handleProjectSettings = (
-    event: ReactMouseEvent<HTMLElement> | ReactKeyboardEvent<HTMLInputElement>,
-    projectGroup: SidebarProjectSnapshot,
-  ) => {
-    event.preventDefault();
-    event.stopPropagation();
-    suppressNextScopeChangeRef.current = true;
-    combobox.clearHighlight();
-    dispatchMenu({ type: "project-settings-opened" });
-    onOpenProjectSettings(projectGroup);
-  };
-
   const commitKeySelection = (key: string) => {
     if (key === ADD_PROJECT_SCOPE_ITEM_VALUE) {
       dispatchMenu({ type: "open-changed", open: false });
@@ -236,7 +211,6 @@ export function SidebarProjectScopeMenu({
       onOpenChange={(open, eventDetails) => {
         if (eventDetails.isCanceled) return;
         if (open) {
-          suppressNextScopeChangeRef.current = false;
           setPopupMounted(true);
         }
         if (!open) combobox.clearHighlight();
@@ -250,10 +224,6 @@ export function SidebarProjectScopeMenu({
       }}
       value={selectedKey}
       onValueChange={(key, eventDetails) => {
-        if (suppressNextScopeChangeRef.current) {
-          suppressNextScopeChangeRef.current = false;
-          return;
-        }
         if (!key) return;
         if (
           key !== ADD_PROJECT_SCOPE_ITEM_VALUE &&
@@ -355,12 +325,7 @@ export function SidebarProjectScopeMenu({
               if (!project) return;
               event.preventDefault();
               onToggleProjectScopeKey(project.projectKey);
-              return;
             }
-            if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) {
-              return;
-            }
-            if (project) handleProjectSettings(event, project);
           }}
           onChange={(event) => {
             dispatchMenu({
@@ -416,9 +381,6 @@ export function SidebarProjectScopeMenu({
                 aria-selected={isSelected}
                 // The icon badge marks selection; Base UI's single value would shade one row.
                 data-selected={undefined}
-                onContextMenu={(event) => {
-                  if (project) handleProjectSettings(event, project);
-                }}
               >
                 <ProjectScopeRowIcon isSelected={isSelected}>
                   {project ? (
@@ -456,21 +418,6 @@ export function SidebarProjectScopeMenu({
                           onToggle={() => toggleProjectGroupPin(project)}
                         />
                       ) : null
-                    }
-                    settings={
-                      <Button
-                        size="icon-xs"
-                        variant="ghost-muted"
-                        tabIndex={-1}
-                        aria-hidden="true"
-                        title={gt`Project settings for ${{ project: project.displayName }}`}
-                        onPointerDown={(event) => event.stopPropagation()}
-                        onClick={(event) => {
-                          handleProjectSettings(event, project);
-                        }}
-                      >
-                        <SettingsIcon className="size-3.5" />
-                      </Button>
                     }
                   />
                 ) : (

@@ -64,7 +64,7 @@ import {
 import type { ReviewCommentContext } from "~/reviewCommentContext";
 import type { MessageResolver } from "~/i18n/messages";
 import { voiceMessageDuration } from "@t3tools/shared/speech";
-import { changeRequestTermKind } from "~/components/pullRequest/changeRequestTerm";
+import { changeRequestTermKind } from "~/components/git/changeRequestTerm";
 
 const PREVIEW_LABEL_MAX_CHARS = 48;
 const RESPONSE_LABEL_MAX_CHARS = 64;

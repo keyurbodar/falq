@@ -10,7 +10,6 @@ import {
   collectProviderUsageLimits,
   sameUsageLimitCommandCoverage,
   withUsageLimitsCommands,
-  collectHttpQuotaSources,
   collectLimitAccounts,
   collectLimitPools,
   elapsedShare,
@@ -624,41 +623,6 @@ describe("pools", () => {
       expect(accounts[0]?.displayName).toBe("claude-team-seat");
     },
   );
-
-  it.each([
-    ["an anonymous remote quota source once", "http://100.64.0.1:8320/quota", ["Gateway"]],
-    [
-      "a loopback quota source per environment",
-      "http://localhost:8320/quota",
-      ["Laptop · Gateway", "Desktop · Gateway"],
-    ],
-  ] as const)("shows %s", (_, endpoint, labels) => {
-    const quota = (at: string) => ({
-      ...source,
-      kind: "http" as const,
-      label: "Gateway",
-      endpoint,
-      checkedAt: at,
-      accounts: [],
-      quotaAccounts: [{ id: "a", label: at, windows: [window] }],
-    });
-    const input = new Map([
-      [
-        EnvironmentId.make("env-a"),
-        { ...laptop, serverConfig: { providers: [], usageLimitSources: [quota(checkedAt)] } },
-      ],
-      [
-        EnvironmentId.make("env-b"),
-        {
-          entry: { target: { label: "Desktop" } },
-          serverConfig: { providers: [], usageLimitSources: [quota("2026-09-03T11:30:00.000Z")] },
-        },
-      ],
-    ]);
-    const sources = collectHttpQuotaSources(input);
-    expect(sources.map((quotaSource) => quotaSource.label)).toEqual(labels);
-    expect(sources.at(-1)?.quotaAccounts?.[0]?.label).toBe("2026-09-03T11:30:00.000Z");
-  });
 
   it("names a failed account of a hub shared by two environments once", () => {
     const hub = {

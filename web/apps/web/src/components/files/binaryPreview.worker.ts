@@ -6,7 +6,6 @@ import {
   ARCHIVE_MAX_ENTRIES,
   ARCHIVE_MAX_RATIO,
   BINARY_PREVIEW_MAX_BYTES,
-  SQLITE_PAGE_SIZE,
   type ArchiveEntry,
   type BinaryWorkerRequest,
   type BinaryWorkerResult,
@@ -14,13 +13,11 @@ import {
 import { isPreviewError, previewFailure, PreviewError } from "./previewFailure";
 import { bytesSource, httpByteSource, listDiskImage, type DiskImageListing } from "./diskImage";
 
-let tables: string[] = [];
 // Entries over the preview limit keep only their size, so their payload is never copied.
 let files = new Map<string, Uint8Array<ArrayBuffer> | number>();
 let diskImage: DiskImageListing | null = null;
 let activeEntry: { readonly id: number; readonly controller: AbortController } | null = null;
 const reply = (result: BinaryWorkerResult) => self.postMessage(result, { transfer: [] });
-const quote = (name: string) => `"${name.replaceAll('"', '""')}"`;
 
 async function gunzipMember(bytes: Uint8Array<ArrayBuffer>, limit: number) {
   // A stream over the view, not a Blob, so each attempt does not copy the rest of the file.
@@ -272,9 +269,6 @@ async function handle(input: Exclude<BinaryWorkerRequest, { type: "unlock" }>, p
     }
     return;
   }
-  if (input.type === "rows") {
-    throw new PreviewError({ code: "table-unavailable" });
-  }
   if ("src" in input) {
     const source = await httpByteSource(
       input.src,
@@ -289,62 +283,57 @@ async function handle(input: Exclude<BinaryWorkerRequest, { type: "unlock" }>, p
     });
     return;
   }
-  if (input.kind === "sqlite") {
-    tables = [];
-    reply({ type: "sqlite", tables: [] });
-  } else {
-    files = new Map();
-    let entries: ArchiveEntry[];
-    if (
-      /\.(zip|jar)$/i.test(input.name) ||
-      (input.bytes.byteLength >= 4 &&
-        [0x04034b50, 0x06054b50].includes(new DataView(input.bytes).getUint32(0, true)))
-    ) {
-      const archive = await boundedZip(input.bytes, BINARY_PREVIEW_MAX_BYTES, {
-        password,
-        maxFileBytes: Infinity,
-        totalLimit: Math.max(BINARY_PREVIEW_MAX_BYTES, input.bytes.byteLength),
-      });
-      entries = [...archive].map(([path, file]) => {
-        files.set(path, file.bytes);
-        return {
-          path,
-          size: file.bytes.length,
-          directory: file.directory,
-          // ZIP stores wall-clock time without a zone, while JSZip reads those fields as UTC.
-          // Omitting "Z" marks the timestamp as wall-clock so the viewer formats its calendar date.
-          // DOS dates start in 1980; an unset (all zero) field reads as 30 Nov 1979, so it has none.
-          modified:
-            Number.isNaN(file.date.getTime()) || file.date.getUTCFullYear() < 1980
-              ? null
-              : file.date.toISOString().slice(0, -1),
-        };
-      });
-    } else if (
-      /\.(gz|tgz)$/i.test(input.name) ||
-      (input.bytes.byteLength >= 2 && new DataView(input.bytes).getUint16(0) === 0x1f8b)
-    ) {
-      const bytes = await gunzip(input.bytes);
-      if (/\.(tar\.gz|tgz)$/i.test(input.name)) entries = tarEntries(bytes);
+  files = new Map();
+  let entries: ArchiveEntry[];
+  if (
+    /\.(zip|jar)$/i.test(input.name) ||
+    (input.bytes.byteLength >= 4 &&
+      [0x04034b50, 0x06054b50].includes(new DataView(input.bytes).getUint32(0, true)))
+  ) {
+    const archive = await boundedZip(input.bytes, BINARY_PREVIEW_MAX_BYTES, {
+      password,
+      maxFileBytes: Infinity,
+      totalLimit: Math.max(BINARY_PREVIEW_MAX_BYTES, input.bytes.byteLength),
+    });
+    entries = [...archive].map(([path, file]) => {
+      files.set(path, file.bytes);
+      return {
+        path,
+        size: file.bytes.length,
+        directory: file.directory,
+        // ZIP stores wall-clock time without a zone, while JSZip reads those fields as UTC.
+        // Omitting "Z" marks the timestamp as wall-clock so the viewer formats its calendar date.
+        // DOS dates start in 1980; an unset (all zero) field reads as 30 Nov 1979, so it has none.
+        modified:
+          Number.isNaN(file.date.getTime()) || file.date.getUTCFullYear() < 1980
+            ? null
+            : file.date.toISOString().slice(0, -1),
+      };
+    });
+  } else if (
+    /\.(gz|tgz)$/i.test(input.name) ||
+    (input.bytes.byteLength >= 2 && new DataView(input.bytes).getUint16(0) === 0x1f8b)
+  ) {
+    const bytes = await gunzip(input.bytes);
+    if (/\.(tar\.gz|tgz)$/i.test(input.name)) entries = tarEntries(bytes);
+    else {
+      const path = input.name.replace(/\.gz$/i, "") || "contents";
+      if (/\.tar$/i.test(path) || startsWithTarHeader(bytes)) entries = tarEntries(bytes);
       else {
-        const path = input.name.replace(/\.gz$/i, "") || "contents";
-        if (/\.tar$/i.test(path) || startsWithTarHeader(bytes)) entries = tarEntries(bytes);
-        else {
-          files.set(path, bytes);
-          entries = [{ path, size: bytes.length, directory: false, modified: null }];
-        }
+        files.set(path, bytes);
+        entries = [{ path, size: bytes.length, directory: false, modified: null }];
       }
-    } else if (
-      input.bytes.byteLength >= 512 &&
-      new DataView(input.bytes, input.bytes.byteLength - 512).getUint32(0) === 0x6b6f6c79
-    ) {
-      // A disk image whose name did not say so ends in a UDIF "koly" trailer.
-      diskImage = await listDiskImage(bytesSource(new Uint8Array(input.bytes)));
-      reply({ type: "archive", entries: diskImage.entries, volume: diskImage.volume });
-      return;
-    } else entries = tarEntries(new Uint8Array(input.bytes));
-    reply({ type: "archive", entries });
-  }
+    }
+  } else if (
+    input.bytes.byteLength >= 512 &&
+    new DataView(input.bytes, input.bytes.byteLength - 512).getUint32(0) === 0x6b6f6c79
+  ) {
+    // A disk image whose name did not say so ends in a UDIF "koly" trailer.
+    diskImage = await listDiskImage(bytesSource(new Uint8Array(input.bytes)));
+    reply({ type: "archive", entries: diskImage.entries, volume: diskImage.volume });
+    return;
+  } else entries = tarEntries(new Uint8Array(input.bytes));
+  reply({ type: "archive", entries });
 }
 
 const receive = previewUnlock(handle, reply, "preview-failed");

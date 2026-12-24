@@ -96,7 +96,6 @@ vi.mock("../hooks/useHandleNewThread", () => ({
   }),
   useNewThreadHandler: () => async () => undefined,
 }));
-vi.mock("../hooks/useOpenPanelPullRequestUrl", () => ({ useOpenPanelPullRequestUrl: () => null }));
 vi.mock("../connection/useDesktopLocalBootstraps", () => ({ useDesktopLocalBootstraps: () => [] }));
 vi.mock("../state/use-atom-command", () => ({
   // The add-project destination step starts a clone and follows its project id.
@@ -202,10 +201,6 @@ vi.mock("../state/query", async (original) => ({
     return { data, isLoading: false, isPending: scopes.isBrowsePending };
   },
 }));
-vi.mock("./settings/useAvailableSettingsSearchItems", () => ({
-  useAvailableSettingsSearchItems: () => [],
-}));
-
 async function submitProjectAdd(source: string, input: string, draftId?: DraftId) {
   await act(() => openCommandPalette({ open: "add-project", ...(draftId && { draftId }) }));
   await page.getByText(source, { exact: true }).click();

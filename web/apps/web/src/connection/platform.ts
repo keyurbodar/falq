@@ -45,7 +45,7 @@ import * as Stream from "effect/Stream";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 
 import { APP_VERSION } from "../branding";
-import { getClientLabs, getClientTelemetryTier } from "../cloud/publicConfig";
+import { getClientLabs, getClientTelemetryTier } from "../lib/telemetryConsent";
 import { readDesktopPrimaryBearerToken } from "../environments/primary/desktopAuth";
 import * as PrimaryEnvironmentHttpLayer from "../environments/primary/httpLayer";
 import {

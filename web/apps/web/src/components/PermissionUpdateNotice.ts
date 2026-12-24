@@ -1,6 +1,5 @@
 import { sessionHasLegacyPermissions } from "@t3tools/contracts/auth";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { AnyRouter } from "@tanstack/react-router";
 import { msg } from "gt-react";
 import * as Schema from "effect/Schema";
 import * as Atom from "effect/reactivity/Atom";
@@ -42,7 +41,6 @@ const dismissalKey = (environmentId: EnvironmentId) =>
 
 /** Shows the notice and returns a withdraw that closes it without recording a dismissal. */
 function showPermissionNotice(
-  router: AnyRouter,
   { environmentId, label }: LegacyPermissionEnvironment,
   m: MessageResolver,
 ) {
@@ -67,18 +65,7 @@ function showPermissionNotice(
     ),
     timeout: 0,
     onClose: persistDismissal,
-    actionProps: {
-      children: m(msg("Open Sharing & access")),
-      onClick: () => {
-        dismiss();
-        void router.navigate({ to: "/settings/access" });
-      },
-    },
-    data: {
-      actionLayout: "stacked-end",
-      secondaryActionProps: { children: m(msg("Dismiss")), onClick: dismiss },
-      secondaryActionVariant: "ghost",
-    },
+    actionProps: { children: m(msg("Dismiss")), onClick: dismiss },
   });
   return () => {
     withdrawn = true;
@@ -90,7 +77,7 @@ function showPermissionNotice(
  * Asks once per environment, until dismissed, to re-pair a connection that predates scoped
  * permissions. Removing it, or pairing it again with scoped permissions, withdraws its notice.
  */
-export function startPermissionUpdateNotices(router: AnyRouter, m: MessageResolver): () => void {
+export function startPermissionUpdateNotices(m: MessageResolver): () => void {
   const shown = new Map<EnvironmentId, () => void>();
   const stopShowing = appAtomRegistry.subscribe(
     legacyPermissionEnvironmentsAtom,
@@ -101,7 +88,7 @@ export function startPermissionUpdateNotices(router: AnyRouter, m: MessageResolv
           if (getLocalStorageItem(dismissalKey(environment.environmentId), Schema.Boolean))
             continue;
         } catch {}
-        shown.set(environment.environmentId, showPermissionNotice(router, environment, m));
+        shown.set(environment.environmentId, showPermissionNotice(environment, m));
       }
     },
     { immediate: true },

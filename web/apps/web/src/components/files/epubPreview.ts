@@ -17,7 +17,7 @@ import {
   type XmlNode,
 } from "./documentPreviewXml";
 import { officeXmlDecoder } from "./officeArchive";
-import { externalUrl } from "./office/links";
+import { externalUrl } from "./externalUrl";
 import { mediaFragment, mediaTime, ttmlCaptions } from "./epubMedia";
 import type { EpubLocation, EpubNarrationCue, EpubPage } from "./officePreviewProtocol";
 import { isPreviewError, PreviewError } from "./previewFailure";

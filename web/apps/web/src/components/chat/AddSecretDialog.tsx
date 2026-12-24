@@ -29,8 +29,8 @@ import {
 } from "../ui/dialog";
 import { Input } from "../ui/input";
 import { Label } from "../ui/label";
-import { SecretInput } from "../settings/SecretInput";
-import { SecretSourceSelect } from "../settings/SecretSourceInput";
+import { SecretInput } from "./SecretInput";
+import { SecretSourceSelect } from "./SecretSourceInput";
 
 const EXAMPLE_KEY_NAME = "API_KEY";
 const NO_SOURCES: ReadonlyArray<SecretRequestSource> = [];

@@ -35,26 +35,33 @@ describe("workspace file previews", () => {
     expect(epubPreviewRequest(fits)?.name).toBe(`${prefix.slice(1)}📚`);
   });
 
-  it.each([
-    ["zip", "archive", "application/zip"],
-    ["sqlite", "sqlite", "application/vnd.sqlite3"],
-  ])("recognizes binary preview %s", (extension, kind, mimeType) => {
-    const name = `files#draft/sample.${extension.toUpperCase()}`;
-    for (const genericMime of [
-      "",
-      "application/octet-stream",
-      "binary/octet-stream",
-      "application/unknown",
-      " APPLICATION/UNKNOWN ; charset=utf-8",
-      "text/plain",
-    ]) {
-      expect(filePreviewKind({ name, mimeType: genericMime })).toBe(kind);
-    }
-    expect(filePreviewKind({ name: "download", mimeType })).toBe(kind);
-    expect(isWorkspacePreviewEntryPath(name)).toBe(true);
-    expect(isWorkspacePreviewEntryPath(`${name}?download=1`)).toBe(false);
-    expect(hostPreviewMimeTypeFromExtension(`.${extension}`)).toBe(mimeType);
-  });
+  it.each([["zip", "archive", "application/zip"]])(
+    "recognizes binary preview %s",
+    (extension, kind, mimeType) => {
+      const name = `files#draft/sample.${extension.toUpperCase()}`;
+      for (const genericMime of [
+        "",
+        "application/octet-stream",
+        "binary/octet-stream",
+        "application/unknown",
+        " APPLICATION/UNKNOWN ; charset=utf-8",
+        "text/plain",
+      ]) {
+        expect(filePreviewKind({ name, mimeType: genericMime })).toBe(kind);
+      }
+      expect(filePreviewKind({ name: "download", mimeType })).toBe(kind);
+      expect(isWorkspacePreviewEntryPath(name)).toBe(true);
+      expect(isWorkspacePreviewEntryPath(`${name}?download=1`)).toBe(false);
+      expect(hostPreviewMimeTypeFromExtension(`.${extension}`)).toBe(mimeType);
+    },
+  );
+  it.each(["report.docx", "plan.xlsx", "deck.pptx", "orders.sqlite"])(
+    "offers no preview for %s",
+    (name) => {
+      expect(officePreviewKind({ name })).toBeNull();
+      expect(filePreviewKind({ name, mimeType: "" })).toBe("unsupported");
+    },
+  );
   it("previews a TypeScript file the OS labels as MPEG transport stream as text", () => {
     expect(filePreviewKind({ name: "clamp.ts", mimeType: "video/mp2t" })).toBe("text");
   });
@@ -100,16 +107,8 @@ describe("workspace file previews", () => {
     ).toBe("unsupported");
   });
   it.each([
-    [
-      "quarterly-report.DOCX",
-      "docx",
-      "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    ],
-    [
-      "finance#q4/operating-plan.xlsx",
-      "xlsx",
-      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    ],
+    ["quarterly-report.ODT", "odt", "application/vnd.oasis.opendocument.text"],
+    ["finance#q4/operating-plan.ods", "ods", "application/vnd.oasis.opendocument.spreadsheet"],
   ])("recognizes Office assets at literal path %s", (name, kind, mimeType) => {
     expect(officePreviewKind({ name })).toBe(kind);
     for (const genericMime of [

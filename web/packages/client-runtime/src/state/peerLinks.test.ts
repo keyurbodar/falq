@@ -6,11 +6,10 @@ import type {
 import {
   PeerLinkThreadReadError,
   type PeerLinkSubscribeThreadInput,
-  type PeerLinkSummary,
 } from "@t3tools/contracts/peerLink";
 import { WS_METHODS } from "@t3tools/contracts/rpc";
-import { describe, expect, it } from "@effect/vitest";
-import * as DateTime from "effect/DateTime";
+import { expect, it } from "@effect/vitest";
+
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -27,7 +26,7 @@ import { EnvironmentSupervisor } from "../connection/supervisor.ts";
 import type { LinkedThreadView } from "../linkedThread.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import { v2MessageRow, v2Projection, v2ThreadId } from "./orchestrationV2TestFixtures.ts";
-import { createPeerLinkEnvironmentAtoms, linkThroughRoutes } from "./peerLinks.ts";
+import { createPeerLinkEnvironmentAtoms } from "./peerLinks.ts";
 
 // regression: #40544 earlier messages vanished when a linked thread's view opened again
 it.effect(
@@ -155,50 +154,3 @@ it.effect(
       expect(refreshed.thread.historyCursor).toBe("new-window");
     }).pipe(Effect.scoped),
 );
-
-const now = DateTime.makeUnsafe("2026-11-20T00:00:00.000Z");
-const id = (value: string) => EnvironmentId.make(value);
-
-const link = (target: string, overrides: Partial<PeerLinkSummary> = {}): PeerLinkSummary => ({
-  environmentId: id(target),
-  label: target,
-  urls: [`https://${target}.example`],
-  access: "full-access",
-  status: "reachable",
-  linkedAt: now,
-  lastReachedAt: now,
-  lastError: null,
-  expiresAt: DateTime.makeUnsafe("2026-12-20T00:00:00.000Z"),
-  ...overrides,
-});
-
-describe("linkThroughRoutes", () => {
-  it("offers only machines another environment reaches over a full-access link that answers", () => {
-    const routes = linkThroughRoutes({
-      sourceEnvironmentId: id("source"),
-      hosts: [
-        { environmentId: id("source"), links: [link("own")] },
-        {
-          environmentId: id("via"),
-          links: [
-            link("open"),
-            link("source"),
-            link("supervised", { access: "approval-required" }),
-            link("down", { status: "unreachable" }),
-            link("lapsed", { expiresAt: now }),
-          ],
-        },
-        { environmentId: id("later"), links: [link("open")] },
-      ],
-      now,
-    });
-    expect([...routes.values()]).toEqual([
-      {
-        viaEnvironmentId: id("via"),
-        environmentId: id("open"),
-        label: "open",
-        urls: ["https://open.example"],
-      },
-    ]);
-  });
-});

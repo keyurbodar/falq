@@ -8,13 +8,13 @@ import * as RelayTracing from "@t3tools/shared/relayTracing";
 import * as PrimaryEnvironmentHttpClient from "../environments/primary/httpClient";
 import * as PrimaryEnvironmentHttpLayer from "../environments/primary/httpLayer";
 
-import * as Dpop from "../cloud/dpop";
-import * as ManagedRelayLayer from "../cloud/managedRelayLayer";
+import * as Dpop from "../connection/dpop";
+import * as ManagedRelayLayer from "../connection/managedRelayLayer";
 import {
   relayTracingConsent,
   resolveCloudPublicConfig,
   resolveRelayTracingConfig,
-} from "../cloud/publicConfig";
+} from "./telemetryConsent";
 import * as ClientTracer from "../observability/clientTracer";
 
 function configuredRelayUrl(): string {

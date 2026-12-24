@@ -5,7 +5,7 @@ import type {
   ChangeRequestTerminology,
   SourceControlDefinition,
 } from "@t3tools/client-runtime/source-control-clients";
-import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
+import { PullRequestGlyph } from "~/components/git/pullRequestIcons";
 import { SourceControlIconArtwork } from "./components/SourceControlIconArtwork";
 
 export type { ChangeRequestTerminology } from "@t3tools/client-runtime/source-control-clients";

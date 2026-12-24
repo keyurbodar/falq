@@ -94,21 +94,6 @@ export function preferredMicrophoneId(
   return entry.kind === "device" ? entry.deviceId : "";
 }
 
-export function moveMicrophone(
-  order: ReadonlyArray<MicrophoneEntry>,
-  key: string,
-  steps: number,
-): ReadonlyArray<MicrophoneEntry> {
-  const from = order.findIndex((entry) => microphoneEntryKey(entry) === key);
-  const to = Math.max(0, Math.min(order.length - 1, from + steps));
-  if (from === -1 || from === to) return order;
-  const next = [...order];
-  const [entry] = next.splice(from, 1);
-  if (!entry) return order;
-  next.splice(to, 0, entry);
-  return next;
-}
-
 /** Moves an entry to the top, adding it when it is not listed yet. */
 export function preferMicrophone(
   order: ReadonlyArray<MicrophoneEntry>,
@@ -117,12 +102,4 @@ export function preferMicrophone(
   const key = microphoneEntryKey(entry);
   const existing = order.find((candidate) => microphoneEntryKey(candidate) === key);
   return [existing ?? entry, ...order.filter((candidate) => microphoneEntryKey(candidate) !== key)];
-}
-
-/** Removes a named microphone. System default stays. */
-export function forgetMicrophone(
-  order: ReadonlyArray<MicrophoneEntry>,
-  key: string,
-): ReadonlyArray<MicrophoneEntry> {
-  return key === "default" ? order : order.filter((entry) => microphoneEntryKey(entry) !== key);
 }

@@ -111,10 +111,6 @@ function formatTime(date: Date, timestampFormat: TimestampFormat, timeZone?: str
     : getTimestampFormatter(timestampFormat, false).format(wallClockAsUtc(date));
 }
 
-export function resolveHour12(timestampFormat: TimestampFormat): boolean {
-  return getTimestampFormatter(timestampFormat, false).resolvedOptions().hour12 ?? false;
-}
-
 export function parseTimestampDate(isoDate: string): Date | null {
   const date = new Date(isoDate);
   return Number.isNaN(date.getTime()) ? null : date;
@@ -172,13 +168,6 @@ export function formatChatTimestampTooltip(
   const month = monthNameFormatter.format(wallClockAsUtc(date));
   const year = date.getFullYear();
   return `${time}, ${day}${ordinalSuffix(day)} ${month} ${year}`;
-}
-
-export function formatFullTimestamp(isoDate: string, timestampFormat: TimestampFormat): string {
-  return new Date(isoDate).toLocaleString(
-    timestampLocale,
-    timestampFormat === "locale" ? undefined : { hour12: timestampFormat === "12-hour" },
-  );
 }
 
 export function formatShortTimestamp(

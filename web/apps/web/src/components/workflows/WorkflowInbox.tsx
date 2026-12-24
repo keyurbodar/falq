@@ -31,7 +31,6 @@ import {
   CheckIcon,
   CircleDotIcon,
   ExternalLinkIcon,
-  Maximize2Icon,
   PanelsTopLeftIcon,
   WorkflowIcon,
 } from "lucide-react";
@@ -55,17 +54,13 @@ import { threadShortcutContext } from "../Sidebar.logic";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Kbd } from "../ui/kbd";
-import { PullRequestGlyph } from "../pullRequest/pullRequestIcons";
+import { PullRequestGlyph } from "../git/pullRequestIcons";
 import { ScrollArea } from "../ui/scroll-area";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Spinner } from "../ui/spinner";
 import { Textarea } from "../ui/textarea";
 import type { WorkflowPaneTab } from "./workflowPane.logic";
-import {
-  useOpenReferencePage,
-  WorkflowReferenceChip,
-  WorkflowReferencePanel,
-} from "./WorkflowReferences";
+import { WorkflowReferenceChip, WorkflowReferencePanel } from "./WorkflowReferences";
 import WorkflowThreadPane from "./WorkflowThreadPane";
 import {
   RelativeLabel,
@@ -2020,11 +2015,9 @@ function LinkedViewer({
   readonly onBack: () => void;
 }) {
   const gt = useGT();
-  const openReferencePage = useOpenReferencePage(environmentId);
   // A subject read from the run list says nothing of its state; the panel only shows one it has.
   const full: WorkflowRunReference | null =
     reference === null ? null : { state: null, steps: [], origin: "step", ...reference };
-  const openPage = full === null ? null : openReferencePage(full);
   return (
     <div ref={boxRef} className="absolute inset-0 isolate z-20 flex flex-col bg-background">
       <div className="flex h-9 shrink-0 items-center gap-1 border-b px-2">
@@ -2034,16 +2027,6 @@ function LinkedViewer({
           <Kbd>Esc</Kbd>
         </Button>
         <span className="flex-1" />
-        {openPage === null ? null : (
-          <Button
-            size="icon-xs"
-            variant="ghost"
-            aria-label={gt`Open on its own page`}
-            onClick={openPage}
-          >
-            <Maximize2Icon />
-          </Button>
-        )}
         {reference?.url == null ? null : (
           <Button
             size="icon-xs"
@@ -2076,11 +2059,7 @@ function LinkedViewer({
             {problem ?? <T>Loading…</T>}
           </p>
         ) : (
-          <WorkflowReferencePanel
-            key={`${full.kind}:${full.key}`}
-            environmentId={environmentId}
-            reference={full}
-          />
+          <WorkflowReferencePanel key={`${full.kind}:${full.key}`} reference={full} />
         )}
       </div>
     </div>

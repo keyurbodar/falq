@@ -76,7 +76,6 @@ import { msg, T, useGT, useMessages, Var, plural, part, n } from "gt-react";
 
 import type { MessageResolver } from "../../i18n/messages";
 
-import { useRightPanelStore } from "../../rightPanelStore";
 import { useOpenPrLink } from "../../lib/openPullRequestLink";
 import { useUiStateStore } from "../../uiStateStore";
 import { useThreadSelectionStore } from "../../threadSelectionStore";
@@ -125,7 +124,6 @@ import {
 } from "../Sidebar.logic";
 import { resolveLocalCheckoutBranchMismatch } from "../BranchToolbar.logic";
 import {
-  ThreadLinkedIssueBadgeControl,
   ThreadPullRequestBadgeControl,
   ThreadPullRequestsMiniList,
   ThreadWorktreeIndicator,
@@ -1445,10 +1443,6 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     thread.projectId,
     supportsMultiplePullRequests ? thread.pullRequests : undefined,
   );
-  const openLinkedItems = () => {
-    useRightPanelStore.getState().open(threadRef, "pull-requests");
-    if (!props.isRouteThread) onThreadActivate(threadRef);
-  };
   const prBadge =
     prBadgeShape?.kind === "stack" || pr || currentLinkedPr ? (
       <ThreadPullRequestBadgeControl
@@ -1460,31 +1454,8 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         number={pr?.number ?? currentLinkedPr?.number}
         url={pr?.url ?? currentLinkedPr?.url}
         status={prStatus}
-        onOpenList={openLinkedItems}
         onOpenPullRequest={handlePrClick}
         side="right"
-      />
-    ) : null;
-  // The line folds on rows with no issues, so the badge must stay null outside the component.
-  const issueBadge =
-    (thread.issues?.length ?? 0) > 0 ? (
-      <ThreadLinkedIssueBadgeControl
-        render={
-          <InlineButton
-            // Starts from the old capped width (icon and 4rem of key) and grows only into room the
-            // line's text (grow-[100]) leaves over, so a long key never squeezes a label.
-            className="min-w-0 max-w-max shrink basis-[4.875rem] grow"
-          />
-        }
-        environmentId={thread.environmentId}
-        threadRef={threadRef}
-        issues={thread.issues ?? []}
-        liveStatus={leaseLiveStatus}
-        onOpenList={openLinkedItems}
-        side="right"
-        onActivate={() => {
-          if (!props.isRouteThread) onThreadActivate(threadRef);
-        }}
       />
     ) : null;
   const terminalStatusIcon = (
@@ -1705,8 +1676,6 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         return subagentsBadge;
       case "pullRequest":
         return prBadge;
-      case "issues":
-        return issueBadge;
       case "agents":
         return (
           <span aria-hidden className="pointer-events-none inline-flex shrink-0 items-center gap-1">
@@ -2017,7 +1986,6 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             {pinIndicator}
             {hostPressureIcon}
             {multiline || !shows("terminals") ? null : terminalStatusIcon}
-            {multiline || !shows("issues") ? null : issueBadge}
             {isRegeneratingTitle ? (
               <span role="status" className="sr-only">
                 <T>Regenerating title</T>

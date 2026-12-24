@@ -1,9 +1,7 @@
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedProjectRef } from "@t3tools/contracts/environment";
-import type { SidebarProjectGroupingMode } from "@t3tools/contracts/settings";
 import {
   buildProjectGroups,
-  derivePhysicalProjectKey,
   isPickableProjectMember,
   pickableProjectGroups,
   resolveScratchProjectScopeKey,
@@ -11,27 +9,10 @@ import {
   type ProjectGroupingSettings,
 } from "@t3tools/client-runtime/state/project-grouping";
 import { selectProjectWithProvider } from "@t3tools/client-runtime/state/new-thread-project";
-import { msg, mSource, type Msg } from "gt-react";
+import { mSource } from "gt-react";
 
 import type { MessageResolver } from "./i18n/messages";
 import type { Project } from "./types";
-
-export const PROJECT_GROUPING_MODE_LABELS: Record<SidebarProjectGroupingMode, string | Msg> = {
-  repository: msg({ context: "sidebar project grouping mode" })`Group by repository`,
-  repository_path: msg({ context: "sidebar project grouping mode" })`Group by repository path`,
-  separate: msg({ context: "sidebar project grouping mode" })`Keep separate`,
-};
-
-export function withProjectGroupingOverride(
-  overrides: Readonly<Record<string, SidebarProjectGroupingMode>> | undefined,
-  overrideKey: string,
-  selection: SidebarProjectGroupingMode | "inherit",
-): Record<string, SidebarProjectGroupingMode> {
-  const next = { ...overrides };
-  if (selection === "inherit") delete next[overrideKey];
-  else next[overrideKey] = selection;
-  return next;
-}
 
 export type EnvironmentPresence = "local-only" | "remote-only" | "mixed";
 
@@ -71,27 +52,6 @@ export interface SidebarProjectPickerEntry {
   group: SidebarProjectSnapshot;
   targetProject: SidebarProjectGroupMember;
   isPreferred: boolean;
-}
-
-export function getSidebarProjectSettingsKey(
-  group: SidebarProjectSnapshot,
-  settings: ProjectGroupingSettings,
-  projects: ReadonlyArray<Project>,
-  projectRef?: ScopedProjectRef,
-): string {
-  if (!group.isScratch) return group.projectKey;
-  const project =
-    group.memberProjects.find(
-      (member) =>
-        member.environmentId === projectRef?.environmentId && member.id === projectRef.projectId,
-    ) ??
-    group.memberProjects.find((member) => member.environmentId === projectRef?.environmentId) ??
-    group;
-  return (
-    buildPhysicalToLogicalProjectKeyMap({ projects, settings, primaryEnvironmentId: null }).get(
-      derivePhysicalProjectKey(project),
-    ) ?? group.projectKey
-  );
 }
 
 export function resolveSidebarProjectScopeKey(input: {

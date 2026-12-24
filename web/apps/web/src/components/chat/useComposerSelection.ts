@@ -104,14 +104,6 @@ export function useComposerSelection(input: ComposerSelectionInput) {
   };
   const handleRuntimeModeChangeStable = useStableCallback(handleRuntimeModeChange);
 
-  const openProviderSetup = (instanceId: ProviderInstanceId) => {
-    void navigate({
-      to: "/settings/providers",
-      search: { environmentId, instanceId },
-    });
-  };
-  const openProviderSetupStable = useStableCallback(openProviderSetup);
-
   // Keyed on the fields it reads: the thread and runtime objects change with
   // every streamed event, and a new function re-renders the whole model picker.
   const hasStartedSession = activeRuntime !== null;
@@ -297,6 +289,5 @@ export function useComposerSelection(input: ComposerSelectionInput) {
     onEnvModeChangeStable,
     onProviderModelSelectStable,
     onStartFromOriginChange,
-    openProviderSetupStable,
   };
 }

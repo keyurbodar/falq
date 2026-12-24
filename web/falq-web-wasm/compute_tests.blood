@@ -1,102 +1,275 @@
 namespace falq_web_wasm
 
-priv fn buf_of(n: u64) -> Vec<u8> {
-    let v: Vec<u8> = []
-    let i = 0u64
-    while i < n {
-        v.push(0u8)
-        i += 1u64
-    }
-    v
+priv fn text_of(v: Vec<u8>, n: i64) -> str {
+    std.text.from_utf8_slice(v.view_of()[0u64..n.to_u64()]) ?? ""
 }
 
-priv fn decode_prefix(v: Vec<u8>, n: i64) -> str {
-    let part: Vec<u8> = []
-    let limit = n.to_u64()
-    let i = 0u64
-    while i < limit {
-        part.push(v[i])
-        i += 1u64
-    }
-    std.text.from_utf8(part) ?? ""
+/// One frame read the way the host reads it, minus the raw pointers.
+priv struct Frame {
+    priv changed: i32
+    priv cells: Vec<u32>
+    priv dirty: Vec<u8>
+    priv meta: [u32; 9]
+}
+
+priv fn frame(h: u32, move cells: Vec<u32>) -> Frame {
+    let raw = unpack_handle(h)
+    let state = std.hot.box_take<VtHandle>(raw)
+    let changed = read_changed(mut state, mut cells)
+    let meta = frame_meta(state)
+    if changed >= 0i32 { state.repaint = false }
+    let dirty = state.dirty.clone()
+    std.hot.box_put<VtHandle>(raw, move state)
+    Frame { changed, cells, dirty, meta }
+}
+
+priv fn grid(cols: u64, rows: u64) -> Vec<u32> {
+    Vec.filled<u32>(cols * rows * CELL_WORDS, 0u32)
+}
+
+test "abi version is 2" {
+    assert falq_wasm_abi_version() == 2u32
 }
 
 test "falq_diff_unified matches jsdiff file headers" {
-    let out = buf_of(512u64)
+    let out = Vec.filled<u8>(512u64, 0u8)
     let fa = std.bytes.of_str("a.ts")
     let old = std.bytes.of_str("line1\nline2\n")
     let new = std.bytes.of_str("line1\nline3\n")
-    let empty = std.bytes.of_str("")
-    let n = falq_diff_unified(
-        fa.view_of(),
-        fa.view_of(),
-        old.view_of(),
-        new.view_of(),
-        empty.view_of(),
-        empty.view_of(),
-        3u32,
-        diff.BDIFF_FILE_HEADERS,
-        mut out,
-    )
-    assert n > 0i64
-    let s = decode_prefix(out, n)
-    assert s.contains("--- a.ts")
-    assert s.contains("+++ a.ts")
-    assert s.contains("-line2")
-    assert s.contains("+line3")
+    let n = falq_diff_unified(fa, fa, old, new, [], [], 3u32, diff.BDIFF_FILE_HEADERS, mut out)
+    assert text_of(out, n) == "--- a.ts\n+++ a.ts\n@@ -1,2 +1,2 @@\n line1\n-line2\n+line3\n"
 }
 
-test "falq_mermaid_render_svg renders flowchart to bare svg" {
-    let out = buf_of(16384u64)
+test "falq_mermaid_render_svg renders flowcharts in both themes and refuses other diagrams" {
+    let out = Vec.filled<u8>(16384u64, 0u8)
     let src = std.bytes.of_str("flowchart LR\n  A[Start] --> B[End]\n")
-    let n = falq_mermaid_render_svg(src.view_of(), 1u32, mut out)
-    assert n > 0i64
-    let s = decode_prefix(out, n)
-    assert s.contains("<svg")
-    assert s.contains("Start")
-    assert s.contains("End")
+    let dark = text_of(out, falq_mermaid_render_svg(src, 1u32, mut out))
+    let light = text_of(out, falq_mermaid_render_svg(src, 0u32, mut out))
+    assert dark.starts_with("<svg") && dark.contains("Start") && dark.contains("End")
+    assert light.starts_with("<svg") && light != dark
+    let sequence = std.bytes.of_str("sequenceDiagram\n  A->>B: hi\n")
+    assert falq_mermaid_render_svg(sequence, 1u32, mut out) == FALQ_ERR_PARSE
 }
 
-test "falq_fuzzy_score ranks matching paths" {
-    let n1 = std.bytes.of_str("tcd")
-    let n2 = std.bytes.of_str("zzz")
-    let hay = std.bytes.of_str("src/lib/toolCallDiff.ts")
-    let hit = falq_fuzzy_score(n1.view_of(), hay.view_of())
-    let miss = falq_fuzzy_score(n2.view_of(), hay.view_of())
-    assert hit > 0i64
-    assert miss == -1i64
+test "falq_ansi_strip drops escape sequences" {
+    let out = Vec.filled<u8>(64u64, 0u8)
+    let n = falq_ansi_strip(std.bytes.of_str("\x1b[31mred\x1b[0m"), mut out)
+    assert text_of(out, n) == "red"
 }
 
-test "falq_vt_render_plain and falq_ansi_strip work" {
-    let out = buf_of(256u64)
-    let vt_in = std.bytes.of_str("\x1b[32mhello\x1b[0m world")
-    let n = falq_vt_render_plain(4u32, 40u32, vt_in.view_of(), mut out)
-    assert n > 0i64
-    let s = decode_prefix(out, n)
-    assert s.contains("hello world")
-
-    let out2 = buf_of(64u64)
-    let a_in = std.bytes.of_str("\x1b[31mred\x1b[0m")
-    let n2 = falq_ansi_strip(a_in.view_of(), mut out2)
-    assert n2 == 3i64
-    let s2 = decode_prefix(out2, n2)
-    assert s2 == "red"
+test "rank_batch orders matches, keeps ties in order and honors top_k" {
+    let items = std.bytes.of_str("zzz\0src/lib/toolCallDiff.ts\0tcd\0\0tcd")
+    let needle = std.bytes.of_str("tcd")
+    let all = rank_batch(needle, items, 10u64)
+    assert all.len() == 3u64
+    assert all[0u64].index == 2u64 && all[1u64].index == 4u64 && all[2u64].index == 1u64
+    assert all[0u64].score == all[1u64].score && all[1u64].score > all[2u64].score
+    assert rank_batch(needle, items, 1u64).len() == 1u64
+    assert rank_batch(std.bytes.of_str("q"), items, 10u64).len() == 0u64
 }
 
-test "stateful vt handle lifecycle and snapshot json" {
-    let h = falq_vt_new(4u32, 40u32)
-    assert h != 0u64
-    let msg = std.bytes.of_str("\x1b[1;32mOK\x1b[0m ready")
-    assert falq_vt_feed(h, msg.view_of()) > 0i64
-    let out = buf_of(4096u64)
-    let n = falq_vt_snapshot_json(h, mut out)
-    assert n > 0i64
-    let json = decode_prefix(out, n)
-    assert json.contains("\"rows\":4")
-    assert json.contains("\"cols\":40")
-    assert json.contains("OK")
-    assert json.contains("ready")
-    assert falq_vt_resize(h, 8u32, 80u32) == 0i64
-    assert falq_vt_reset(h) == 0i64
-    falq_vt_free(h)
+test "a frame packs scalars, colors, attributes, widths and clusters" {
+    let h = falq_vt_new(12u32, 2u32)
+    assert falq_vt_feed(h, std.bytes.of_str("\x1b[1;4;31;48;2;9;8;7mA\x1b[0m界e\u{301}")) == 1u32
+    let f = frame(h, grid(12u64, 2u64))
+    assert f.changed == 2i32
+    assert f.meta[0u64] == 12u32 && f.meta[1u64] == 2u32
+    assert f.meta[2u64] == 4u32 && f.meta[3u64] == 0u32 && f.meta[4u64] == 1u32
+    assert f.meta[8u64] & FLAG_DIRTY_ALL != 0u32
+    assert f.cells[0u64] == 65u32
+    assert f.cells[1u64] == 0x0100_0001u32
+    assert f.cells[2u64] == 0x0309_0807u32
+    assert f.cells[3u64] == (vt.ATTR_BOLD | vt.ATTR_UNDERLINE).to_u32()
+    assert f.cells[4u64] == 0x754Cu32 && (f.cells[7u64] >> 16u32) & 3u32 == 1u32
+    assert (f.cells[11u64] >> 16u32) & 3u32 == 2u32
+    assert f.cells[12u64] == 101u32 && f.cells[15u64] & CELL_GRAPHEME != 0u32
+    let out = Vec.filled<u8>(16u64, 0u8)
+    assert text_of(out, falq_vt_grapheme(h, 3u32, 0u32, mut out).to_i64()) == "e\u{301}"
+    assert falq_vt_free(h) == 1u32
+}
+
+test "only rows whose cells changed are dirty" {
+    let h = falq_vt_new(10u32, 4u32)
+    assert falq_vt_feed(h, std.bytes.of_str("one\r\ntwo\r\nthree")) == 1u32
+    let f = frame(h, grid(10u64, 4u64))
+    assert f.changed == 4i32
+    f = frame(h, move f.cells)
+    assert f.changed == 0i32 && f.meta[8u64] & FLAG_DIRTY_ALL == 0u32
+    assert falq_vt_feed(h, std.bytes.of_str("\x1b[2;1HTWO")) == 1u32
+    f = frame(h, move f.cells)
+    assert f.changed == 1i32 && f.dirty[1u64] == 1u8 && f.cells[40u64] == 84u32
+    // The same text again, and a cursor move, change no cell.
+    assert falq_vt_feed(h, std.bytes.of_str("\x1b[2;1HTWO\x1b[4;2H")) == 1u32
+    f = frame(h, move f.cells)
+    assert f.changed == 0i32 && f.meta[2u64] == 1u32 && f.meta[3u64] == 3u32
+    // A cluster keeps its base scalar when only the mark changes.
+    assert falq_vt_feed(h, std.bytes.of_str("\x1b[4;1He\u{301}")) == 1u32
+    f = frame(h, move f.cells)
+    assert falq_vt_feed(h, std.bytes.of_str("\x1b[4;1He\u{300}")) == 1u32
+    f = frame(h, move f.cells)
+    assert f.changed == 1i32 && f.dirty[3u64] == 1u8
+    assert falq_vt_resize(h, 8u32, 3u32) == 1u32
+    f = frame(h, move f.cells)
+    assert f.changed == 3i32 && f.meta[0u64] == 8u32 && f.meta[1u64] == 3u32
+    assert falq_vt_reset(h) == 1u32
+    f = frame(h, move f.cells)
+    assert f.changed == 3i32 && f.cells[0u64] == 0u32
+    let small = frame(h, grid(1u64, 1u64))
+    assert small.changed == -1i32
+    let _ = falq_vt_free(h)
+}
+
+test "dirty rows rebuild the same grid as a full repaint for any output" {
+    let pieces: Vec<str> = [
+        "abc", "\r\n", "\n", "\x1b[31m", "\x1b[0m", "\x1b[H", "\x1b[2J", "\x1b[K", "\x1b[3;5H", "界", "e\u{301}",
+        "\x1b[L", "\x1b[M", "\x1b[2;4r", "\x1b[r", "\x1bM", "\x1b[S", "\x1b[T", "\x1b[?1049h", "\x1b[?1049l",
+        "a long line that wraps around", "\x1b[P", "\x1b[@", "\x1b[44m", "\x1bc", "\x1b[3J", "\x1b[4mx\x1b[24m",
+        "\x1b[X", "\x1b#8", "\x1b[7m \x1b[27m",
+    ]
+    let seed = 0x9E37_79B9u64
+    for _round in 0u64..60u64 {
+        let h = falq_vt_new(11u32, 5u32)
+        let cols = 11u64
+        let rows = 5u64
+        let mirror = grid(16u64, 8u64)
+        for _step in 0u64..60u64 {
+            for _n in 0u64..4u64 {
+                seed = (seed * 1_103_515_245u64 + 12_345u64) % 0x8000_0000u64
+                assert falq_vt_feed(h, std.bytes.of_str(pieces[(seed >> 8u64) % pieces.len()])) == 1u32
+            }
+            seed = (seed * 1_103_515_245u64 + 12_345u64) % 0x8000_0000u64
+            let action = (seed >> 8u64) % 12u64
+            if action == 0u64 { let _ = falq_vt_scroll(h, -3i32) }
+            if action == 1u64 { let _ = falq_vt_scroll_to_bottom(h) }
+            if action == 2u64 {
+                cols = 5u64 + (seed >> 12u64) % 10u64
+                rows = 2u64 + (seed >> 16u64) % 5u64
+                assert falq_vt_resize(h, cols.to_u32(), rows.to_u32()) == 1u32
+            }
+            let f = frame(h, move mirror)
+            // Everything the host holds after an incremental read must equal a full one.
+            let raw = unpack_handle(h)
+            let state = std.hot.box_take<VtHandle>(raw)
+            state.repaint = true
+            let full = grid(16u64, 8u64)
+            assert read_changed(mut state, mut full) == rows.to_i32()
+            state.repaint = false
+            std.hot.box_put<VtHandle>(raw, move state)
+            let words = cols * rows * CELL_WORDS
+            assert same_words(f.cells.view_of()[0u64..words], full.view_of()[0u64..words])
+            mirror = f.cells.clone()
+        }
+        let _ = falq_vt_free(h)
+    }
+}
+
+test "the viewport scrolls through the scrollback and hides the cursor it leaves" {
+    let h = falq_vt_new(4u32, 2u32)
+    assert falq_vt_feed(h, std.bytes.of_str("a\r\nb\r\nc\r\nd")) == 1u32
+    let f = frame(h, grid(4u64, 2u64))
+    assert f.meta[6u64] == 2u32 && f.meta[7u64] == 0u32 && f.cells[0u64] == 99u32
+    assert falq_vt_scroll(h, -1i32) == 1u32
+    f = frame(h, move f.cells)
+    assert f.changed == 2i32 && f.meta[7u64] == 1u32 && f.cells[0u64] == 98u32
+    assert falq_vt_scroll(h, -100i32) == 1u32
+    f = frame(h, move f.cells)
+    assert f.meta[7u64] == 2u32 && f.cells[0u64] == 97u32
+    assert f.meta[4u64] == 0u32 && f.meta[3u64] == std.u32.MAX
+    assert falq_vt_scroll(h, 1i32) == 1u32
+    f = frame(h, move f.cells)
+    assert f.meta[7u64] == 1u32
+    assert falq_vt_scroll_to_bottom(h) == 1u32
+    f = frame(h, move f.cells)
+    assert f.meta[7u64] == 0u32 && f.meta[4u64] == 1u32 && f.cells[0u64] == 99u32
+    let _ = falq_vt_free(h)
+}
+
+test "soft wraps are marked on both rows" {
+    let h = falq_vt_new(4u32, 3u32)
+    assert falq_vt_feed(h, std.bytes.of_str("abcdef")) == 1u32
+    let f = frame(h, grid(4u64, 3u64))
+    assert f.cells[3u64] & (CELL_ROW_WRAPS | CELL_ROW_CONTINUES) == CELL_ROW_WRAPS
+    assert f.cells[19u64] & (CELL_ROW_WRAPS | CELL_ROW_CONTINUES) == CELL_ROW_CONTINUES
+    let _ = falq_vt_free(h)
+}
+
+test "modes reach the flags and a stuck synchronized frame can be ended" {
+    let h = falq_vt_new(4u32, 2u32)
+    assert falq_vt_feed(h, std.bytes.of_str("\x1b[?1h\x1b[?1003h\x1b[?1016h\x1b[?2004h\x1b[?2026h\x1b[?1004h\x1b[?1049h\x1b[4 q")) == 1u32
+    let f = frame(h, grid(4u64, 2u64))
+    let want = FLAG_APP_CURSOR_KEYS | FLAG_MOUSE_TRACKING | FLAG_MOUSE_ANY_EVENT | FLAG_MOUSE_PIXELS
+        | FLAG_BRACKETED_PASTE | FLAG_SYNC_OUTPUT | FLAG_FOCUS_EVENTS | FLAG_ALT_SCREEN
+    assert f.meta[8u64] & want == want
+    assert f.meta[5u64] == 2u32
+    assert falq_vt_end_sync(h) == 1u32
+    f = frame(h, move f.cells)
+    assert f.meta[8u64] & FLAG_SYNC_OUTPUT == 0u32
+    let _ = falq_vt_free(h)
+}
+
+test "mouse reports follow the program's tracking and encoding modes" {
+    let h = falq_vt_new(80u32, 24u32)
+    let out = Vec.filled<u8>(32u64, 0u8)
+    assert falq_vt_encode_mouse(h, 1u32, 4u32, 2u32, 0u32, 0u32, mut out) == 0i32
+    assert falq_vt_feed(h, std.bytes.of_str("\x1b[?1000h")) == 1u32
+    let x10 = falq_vt_encode_mouse(h, 1u32, 4u32, 2u32, 0u32, 0u32, mut out)
+    assert text_of(out, x10.to_i64()) == "\x1b[M %#"
+    assert falq_vt_feed(h, std.bytes.of_str("\x1b[?1006h")) == 1u32
+    let press = falq_vt_encode_mouse(h, 1u32, 4u32, 2u32, 0u32, 0u32, mut out)
+    assert text_of(out, press.to_i64()) == "\x1b[<0;5;3M"
+    let release = falq_vt_encode_mouse(h, 2u32, 4u32, 2u32, 1u32, 0u32, mut out)
+    assert text_of(out, release.to_i64()) == "\x1b[<2;5;3m"
+    let wheel = falq_vt_encode_mouse(h, 5u32, 0u32, 0u32, 0u32, 2u32, mut out)
+    assert text_of(out, wheel.to_i64()) == "\x1b[<81;1;1M"
+    assert falq_vt_encode_mouse(h, 1u32, 4u32, 2u32, 2u32, 0u32, mut out) == 0i32
+    assert falq_vt_feed(h, std.bytes.of_str("\x1b[?1016h")) == 1u32
+    let pixels = falq_vt_encode_mouse(h, 1u32, 40u32, 20u32, 0u32, 0u32, mut out)
+    assert text_of(out, pixels.to_i64()) == "\x1b[<0;40;20M"
+    let _ = falq_vt_free(h)
+}
+
+test "selections address the scrollback and keep or join soft wraps" {
+    let h = falq_vt_new(4u32, 2u32)
+    assert falq_vt_feed(h, std.bytes.of_str("abcdef\r\nxy\r\nz")) == 1u32
+    let out = Vec.filled<u8>(64u64, 0u8)
+    let range = Vec.filled<u32>(4u64, 0u32)
+    assert falq_vt_selection(h, mut range) == 0u32
+    assert falq_vt_select(h, 1u32, 0u32, 0u32, 2u32) == 1u32
+    assert falq_vt_selection(h, mut range) == 1u32
+    assert range[0u64] == 1u32 && range[1u64] == 0u32 && range[2u64] == 0u32 && range[3u64] == 2u32
+    assert text_of(out, falq_vt_selection_text(h, 1u32, mut out).to_i64()) == "bcdef\nx"
+    assert text_of(out, falq_vt_selection_text(h, 0u32, mut out).to_i64()) == "bcd\nef\nx"
+    assert falq_vt_clear_selection(h) == 1u32
+    assert falq_vt_selection_text(h, 1u32, mut out) == 0i32
+    let _ = falq_vt_free(h)
+}
+
+test "replies are taken once and answer with the theme" {
+    let h = falq_vt_new(4u32, 2u32)
+    let out = Vec.filled<u8>(64u64, 0u8)
+    assert falq_vt_take_replies(h, mut out) == 0i32
+    assert falq_vt_set_theme(h, 0x000000u32, 0xFFFFFFu32, 0x000000u32) == 1u32
+    assert falq_vt_feed(h, std.bytes.of_str("\x1b]11;?\x1b\\\x1b[6n")) == 1u32
+    let none: Vec<u8> = []
+    let needed = falq_vt_take_replies(h, mut none)
+    let n = falq_vt_take_replies(h, mut out)
+    assert n == needed
+    assert text_of(out, n.to_i64()) == "\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[1;1R"
+    assert falq_vt_take_replies(h, mut out) == 0i32
+    let _ = falq_vt_free(h)
+}
+
+test "a freed, stale or invented handle is refused" {
+    let h = falq_vt_new(4u32, 2u32)
+    assert h != 0u32
+    assert falq_vt_free(h) == 1u32
+    assert falq_vt_free(h) == 0u32
+    let next = falq_vt_new(4u32, 2u32)
+    assert next != h
+    let none: Vec<u8> = []
+    assert falq_vt_feed(h, none) == 0u32
+    assert falq_vt_feed(0u32, none) == 0u32
+    assert falq_vt_feed(std.u32.MAX, none) == 0u32
+    assert falq_vt_feed(next, none) == 1u32
+    let _ = falq_vt_free(next)
 }

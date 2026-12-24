@@ -41,23 +41,9 @@ const NotebookPreview = lazy(() => import("./NotebookPreview"));
 
 type Workbook = Extract<OfficeWorkerResult, { type: "ods" }>;
 
-const OpenXmlOfficeViewer = lazy(() => import("./OpenXmlOfficeViewer"));
-
 export default function OfficeViewer(
-  props: OfficeFileSource & {
-    readonly kind: OfficePreviewKind;
-  },
+  props: OfficeFileSource & { readonly kind: OfficePreviewKind },
 ) {
-  if (props.kind === "docx" || props.kind === "xlsx" || props.kind === "pptx")
-    return (
-      <Suspense fallback={<FileSurfaceLoading />}>
-        <OpenXmlOfficeViewer {...props} kind={props.kind} />
-      </Suspense>
-    );
-  return <ExtendedOfficeViewer {...props} />;
-}
-
-function ExtendedOfficeViewer(props: OfficeFileSource & { readonly kind: OfficePreviewKind }) {
   const gt = useGT();
   const messages = useMessages();
   const readMessages = useEffectEvent(() => messages);

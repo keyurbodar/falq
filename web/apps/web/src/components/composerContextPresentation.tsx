@@ -33,7 +33,7 @@ import {
   type AttachmentUploadState,
 } from "~/lib/attachmentUploadState";
 import { useAttachmentUploadProgress } from "~/hooks/useAttachmentUploadProgress";
-import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
+import { PullRequestGlyph } from "~/components/git/pullRequestIcons";
 import {
   fileContextReference,
   imageContextReference,

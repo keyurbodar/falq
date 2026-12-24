@@ -1,16 +1,12 @@
-import { builtInSourceControlDefinitions } from "@t3tools/source-control-definitions/registry";
+import { builtInSourceControlDefinitions } from "@t3tools/shared/sourceControl/registry";
 import {
   HostCredentialSettings,
-  readSourceControlHostSettings,
   type SourceControlAppSignIn,
   type SourceControlDefinition,
-} from "@t3tools/source-control-core/shared/definition";
-import { PullRequestUnavailableError } from "@t3tools/contracts/pullRequest";
-import type { ServerSettings } from "@t3tools/contracts/settings";
+} from "@t3tools/shared/sourceControl/definition";
 import type {
   SourceControlAppAccessInput,
   SourceControlProviderDiscoveryItem,
-  SourceControlProviderKind,
 } from "@t3tools/contracts/sourceControl";
 import { parseGitRemoteRepository } from "@t3tools/shared/git";
 import * as Option from "effect/Option";
@@ -33,32 +29,9 @@ export {
   type SourceControlDefinition,
   type SourceControlHostCredentials,
   type SourceControlIcon,
-} from "@t3tools/source-control-core/shared/definition";
+} from "@t3tools/shared/sourceControl/definition";
 
 export const sourceControlClients = builtInSourceControlDefinitions;
-
-const isPullRequestUnavailable = Schema.is(PullRequestUnavailableError);
-
-export function pullRequestAuthenticationSettingsProvider(
-  failure: unknown,
-): SourceControlProviderKind | undefined {
-  if (
-    !isPullRequestUnavailable(failure) ||
-    failure.reason !== "cli-unauthenticated" ||
-    failure.provider !== "bitbucket"
-  ) {
-    return undefined;
-  }
-  return failure.provider;
-}
-
-/** The saved per-hostname accounts and tokens of a host whose definition has `credentials`. */
-export function readHostCredentialSettings(
-  settings: Pick<ServerSettings, "sourceControlHosts">,
-  kind: string,
-): HostCredentialSettings {
-  return readSourceControlHostSettings(HostCredentialSettings, settings.sourceControlHosts[kind]);
-}
 
 /** A host's change request term where it opens a sentence: "Merge request merged". */
 export function capitalizeTerm(term: string): string {

@@ -79,21 +79,20 @@ describe("thread find store", () => {
     detachMain();
   });
 
-  it("keeps find over Settings and Usage, and closes it on any other route", () => {
+  it("closes find when the route leaves its thread", () => {
     setup();
     openThreadFindOnQuery(threadKey, { query: "x" });
-    retainThreadFindForRoute({ modalPage: false, threadRef });
-    retainThreadFindForRoute({ modalPage: true, threadRef: null });
+    retainThreadFindForRoute(threadRef);
     expect(useThreadFindStore.getState()).toMatchObject({ threadKey, query: "x" });
 
-    retainThreadFindForRoute({ modalPage: false, threadRef: otherRef });
+    retainThreadFindForRoute(otherRef);
     expect(useThreadFindStore.getState()).toMatchObject({ threadKey: null, query: "" });
 
     setThreadFindSelection("env-1:thread-2", "unrelated");
     openThreadFindOnQuery(threadKey, { query: "x" });
-    retainThreadFindForRoute({ modalPage: false, threadRef });
+    retainThreadFindForRoute(threadRef);
     expect(useThreadFindStore.getState()).toMatchObject({ threadKey, seed: null });
-    retainThreadFindForRoute({ modalPage: false, threadRef: null });
+    retainThreadFindForRoute(null);
     expect(useThreadFindStore.getState().threadKey).toBeNull();
   });
 
@@ -120,7 +119,7 @@ describe("thread find store", () => {
     });
 
     // The route is the main window's, so leaving its thread closes its find only.
-    retainThreadFindForRoute({ modalPage: false, threadRef: null });
+    retainThreadFindForRoute(null);
     expect(useThreadFindStore.getState().threadKey).toBeNull();
     expect(threadFindStoreOf(popoutWindow).getState().query).toBe("popout");
     useThreadPopoutStore.setState({ popouts: [] });

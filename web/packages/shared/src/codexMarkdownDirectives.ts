@@ -11,7 +11,6 @@ import remarkParse from "remark-parse";
 import { unified, type Processor } from "unified";
 
 import {
-  codexArtifactTemplatePresentationLabel,
   resolveCodexArtifactTemplate,
   type CodexArtifactTemplate,
 } from "./codexArtifactTemplates.ts";
@@ -328,65 +327,6 @@ function collectDirectiveMatches(node: MarkdownAstNode, matches: DirectiveMatch[
     }
   }
   for (const child of node.children ?? []) collectDirectiveMatches(child, matches, shift);
-}
-
-function renderDirectiveMatches(
-  markdown: string,
-  replacementFor: (match: DirectiveMatch) => string | undefined,
-  renderLabel = (label: string) => label,
-  gfm = false,
-): string {
-  const matches: DirectiveMatch[] = [];
-  collectDirectiveMatches(parseCodexMarkdown(markdown, gfm), matches, bomLength(markdown));
-  const chunks: string[] = [];
-  let cursor = 0;
-  for (const match of matches.sort((left, right) => left.start - right.start)) {
-    const replacement = match.labelRange
-      ? renderLabel(markdown.slice(...match.labelRange))
-      : replacementFor(match);
-    if (replacement !== undefined) {
-      chunks.push(markdown.slice(cursor, match.start), replacement);
-      cursor = match.end;
-    }
-  }
-  chunks.push(markdown.slice(cursor));
-  return chunks.join("");
-}
-
-/**
- * `gfm` parses as chat does. Native mobile renderers read a GFM footnote's indented continuation
- * as code, so they keep CommonMark and leave a directive there as written.
- */
-export function renderCodexInlineDirectivesAsMarkdown(
-  markdown: string,
-  { gfm = false }: { gfm?: boolean } = {},
-): string {
-  if (
-    !markdown.includes(`:${CODEX_FILE_CITATION_NAME}`) &&
-    !markdown.includes(`:${CODEX_FOLLOW_UP_NAME}`)
-  ) {
-    return markdown;
-  }
-
-  return renderDirectiveMatches(
-    markdown,
-    (match) => match.markdown,
-    (label) =>
-      label
-        .replace(/^( {0,3})#(?=#{0,5}(?:[ \t\r\n]|$))/, "$1\\#")
-        .replace(/^( {0,3})([-*_])(?=(?:[ \t]*\2){2,}[ \t]*$)/, "$1\\$2"),
-    gfm,
-  );
-}
-
-export function renderCodexDirectivesForCopy(markdown: string): string {
-  if (!hasCodexDirectiveMarker(markdown)) return markdown;
-
-  return renderDirectiveMatches(markdown, (match) => {
-    if (match.markdown !== undefined) return match.markdown;
-    if (match.template === undefined) return undefined;
-    return `${match.template.displayName} (${codexArtifactTemplatePresentationLabel(match.template.artifactKind)})`;
-  });
 }
 
 export function splitCodexArtifactTemplateMarkdown(

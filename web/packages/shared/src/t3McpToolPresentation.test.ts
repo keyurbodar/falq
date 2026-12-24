@@ -1,37 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import {
-  T3_MCP_TOOL_NAMES,
-  resolveT3McpSummaryAction,
-  resolveT3McpToolPresentation,
-} from "./t3McpToolPresentation.ts";
-
-describe("resolveT3McpToolPresentation", () => {
-  it("recognizes every T3 tool across provider prefixes and completion suffixes", () => {
-    for (const tool of T3_MCP_TOOL_NAMES) {
-      const presentation = resolveT3McpToolPresentation(tool);
-      for (const prefix of [
-        "mcp__t3-code__",
-        "mcp__t3_code__",
-        "mcp__t3code__",
-        "T3-code.",
-        "t3code.",
-        "t3-code-direct.",
-        "mcp__t3_code_direct__",
-        "t3_code/",
-        "t3code:",
-        "mcp_t3-code_",
-        "T3 Code ",
-        "t3-code · ",
-      ]) {
-        expect(resolveT3McpToolPresentation(`${prefix}${tool} completed`), tool).toEqual(
-          presentation,
-        );
-      }
-      expect(resolveT3McpToolPresentation(`mcp__another-server__${tool}`), tool).toBeNull();
-    }
-  });
-});
+import { resolveT3McpSummaryAction } from "./t3McpToolPresentation.ts";
 
 describe("resolveT3McpSummaryAction", () => {
   it("summarizes an action tool by the action each call ran", () => {

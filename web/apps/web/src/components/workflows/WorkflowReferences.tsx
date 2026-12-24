@@ -3,21 +3,13 @@ import {
   workflowReferenceLabel,
   workflowReferencePullRequest,
 } from "@t3tools/client-runtime/workflows";
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { WorkflowRunReference, WorkflowRunSubject } from "@t3tools/contracts/workflow";
-import { useNavigate } from "@tanstack/react-router";
 import { T } from "gt-react";
 import { CircleCheckIcon, CircleDotIcon, ExternalLinkIcon, LinkIcon } from "lucide-react";
 
-import { isElectron } from "~/env";
-import { isTerminalFocused } from "../../lib/terminalFocus";
 import { cn } from "../../lib/utils";
-import { ISSUES_PANEL_REF, useRightPanelStore } from "../../rightPanelStore";
 import { textDirection } from "../../textDirection";
-import { IssueDetailPanel } from "../issue/IssueDetailPanel";
-import { readIssueListPreferences } from "../issue/issueListPreferences";
-import { PullRequestDetailPanel } from "../pullRequest/PullRequestDetailPanel";
-import { PULL_REQUEST_STATE_PRESENTATION } from "../pullRequest/pullRequestIcons";
+import { PULL_REQUEST_STATE_PRESENTATION } from "../git/pullRequestIcons";
 import { Button } from "../ui/button";
 
 /** A reference, or a run's subject, which says nothing of where it stands. */
@@ -94,98 +86,12 @@ export function WorkflowReferenceChip({
   );
 }
 
-const shortcutContext = () => ({
-  terminalFocus: isTerminalFocused(),
-  terminalOpen: false,
-  previewFocus: false,
-  previewOpen: false,
-  isWeb: !isElectron,
-  isDesktop: isElectron,
-});
-
-/** Opens the reference on its own page, where it has the whole window. Null for a kind with none. */
-export function useOpenReferencePage(
-  environmentId: EnvironmentId,
-): (reference: WorkflowRunReference) => (() => void) | null {
-  const navigate = useNavigate();
-  return (reference) => {
-    const issue = workflowReferenceIssue(reference);
-    if (issue !== null) {
-      return () => {
-        // The Issues page shows the issue its panel has open; the address keeps the list's place.
-        useRightPanelStore.getState().openIssue(ISSUES_PANEL_REF, {
-          environmentId,
-          projectId: issue.projectId,
-          tracker: issue.tracker,
-          ...(issue.host === undefined ? {} : { host: issue.host }),
-          scope: issue.scope,
-          key: issue.key,
-          ...(reference.url === null ? {} : { url: reference.url }),
-        });
-        void navigate({
-          to: "/issues",
-          search: {
-            ...readIssueListPreferences(),
-            selectedEnvironmentId: environmentId,
-            selectedProjectId: issue.projectId,
-            ...(issue.host === undefined ? {} : { selectedHost: issue.host }),
-            tracker: issue.tracker,
-            scope: issue.scope,
-            key: issue.key,
-          },
-        });
-      };
-    }
-    const pullRequest = workflowReferencePullRequest(reference);
-    if (pullRequest !== null) {
-      return () =>
-        void navigate({
-          to: "/pull-requests",
-          search: {
-            involvement: "all",
-            state: "all",
-            repository: pullRequest.repository,
-            number: pullRequest.number,
-            ...(pullRequest.host === undefined ? {} : { selectedHost: pullRequest.host }),
-            selectedProjectId: pullRequest.projectId,
-            selectedEnvironmentId: environmentId,
-          },
-        });
-    }
-    return null;
-  };
-}
-
-/** A reference opened beside its run: the Issues or Pull requests page's own view of it. */
+/** A reference opened beside its run: what the run knows of it, and where it lives. */
 export function WorkflowReferencePanel({
-  environmentId,
   reference,
 }: {
-  readonly environmentId: EnvironmentId;
   readonly reference: WorkflowRunReference;
 }) {
-  const issue = workflowReferenceIssue(reference);
-  if (issue !== null) {
-    return (
-      <IssueDetailPanel
-        environmentId={environmentId}
-        reference={issue}
-        url={reference.url ?? undefined}
-      />
-    );
-  }
-  const pullRequest = workflowReferencePullRequest(reference);
-  if (pullRequest !== null) {
-    return (
-      <PullRequestDetailPanel
-        environmentId={environmentId}
-        reference={pullRequest}
-        shortcutsEnabled={false}
-        getShortcutContext={shortcutContext}
-      />
-    );
-  }
-  // A kind this client does not know yet: what the run knows of it, and where it lives.
   return (
     <div className="space-y-2 p-4">
       <h3 className="text-base font-semibold break-words">

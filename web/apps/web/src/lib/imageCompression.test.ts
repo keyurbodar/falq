@@ -14,14 +14,6 @@ import { hydrateImagesFromPersisted } from "../composerDraftStore";
 import { readImageColorSpace } from "./imageCanvas";
 import { resizeSnapShotSource } from "./snapShotSource";
 
-const mocks = vi.hoisted(() => ({
-  heicTo: vi.fn(),
-}));
-
-vi.mock("./heicDecoder", () => ({
-  loadHeicDecoder: async () => ({ heicTo: mocks.heicTo }),
-}));
-
 const originalCreateImageBitmap = globalThis.createImageBitmap;
 const originalOffscreenCanvas = globalThis.OffscreenCanvas;
 
@@ -139,7 +131,6 @@ function stubCanvasPipeline(
 }
 
 afterEach(() => {
-  mocks.heicTo.mockReset();
   vi.unstubAllGlobals();
   globalThis.createImageBitmap = originalCreateImageBitmap;
   globalThis.OffscreenCanvas = originalOffscreenCanvas;
@@ -224,16 +215,10 @@ describe("HEIC attachment preparation", () => {
       type: "",
       lastModified: 123,
     });
-    const { close } = stubCanvasPipeline(() => 4);
-    vi.mocked(createImageBitmap).mockRejectedValue(new Error("HEIC is not supported natively"));
-    mocks.heicTo.mockResolvedValueOnce({ width: 4000, height: 3000, close });
+    stubCanvasPipeline(() => 4);
 
     const result = await prepareImageForAttachment(original, 1024);
 
-    expect(mocks.heicTo).toHaveBeenCalledWith({
-      blob: original,
-      type: "bitmap",
-    });
     expect(result.ok && result.file.name).toBe("IMG_1234.jpg");
     expect(result.ok && result.file.type).toBe("image/jpeg");
     expect(result.ok && result.file.size).toBe(4);

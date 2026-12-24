@@ -1,12 +1,10 @@
 import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import type { RepositoryIdentity } from "@t3tools/contracts/environment";
 import {
-  PULL_REQUEST_LIST_PROJECT_LIMIT,
   type PullRequestListCursors,
   type PullRequestListEntry,
   type PullRequestListProjectError,
   type PullRequestListResult,
-  type PullRequestProviderSummary,
 } from "@t3tools/contracts/pullRequest";
 import type { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
 
@@ -39,16 +37,6 @@ export function comparePullRequestsByRecency(
 export function compareUpdateTimestamps(left: number | null, right: number | null) {
   if (left === null || right === null) return Number(left === null) - Number(right === null);
   return right - left;
-}
-
-/** Same order as sorting with `comparePullRequestsByRecency`, parsing each row's time once. */
-export function sortPullRequestsByRecency<Entry extends PullRequestListEntry>(
-  entries: ReadonlyArray<Entry>,
-): Array<Entry> {
-  return entries
-    .map((entry) => ({ entry, updated: toSortableTimestamp(entry.updatedAt) }))
-    .sort((left, right) => compareUpdateTimestamps(left.updated, right.updated))
-    .map(({ entry }) => entry);
 }
 
 export interface MergedPullRequestList {
@@ -168,88 +156,6 @@ export type PullRequestHostAvailability = ReadonlyMap<
   Pick<PullRequestHostRead, "hosts" | "projectHosts">
 >;
 
-/** A refresh forgets what the hosts answered before it. */
-export function resetPullRequestHosts(
-  previous: ReadonlyMap<EnvironmentId, PullRequestHostRead>,
-): ReadonlyMap<EnvironmentId, PullRequestHostRead> {
-  return new Map(
-    [...previous].map(([id, read]) => [
-      id,
-      { ...read, resetAt: read.observedAt, hosts: new Map(), projectHosts: new Map() },
-    ]),
-  );
-}
-
-/** Which hosts each environment can read, newest answer wins. */
-export function rememberPullRequestHosts(
-  previous: ReadonlyMap<EnvironmentId, PullRequestHostRead>,
-  observations: ReadonlyArray<
-    readonly [
-      EnvironmentId,
-      { readonly providers: ReadonlyArray<PullRequestProviderSummary> },
-      number,
-    ]
-  >,
-): ReadonlyMap<EnvironmentId, PullRequestHostRead> {
-  const activeHosts = new Map<
-    EnvironmentId,
-    Map<string, { configured: boolean; observedAt: number }>
-  >();
-  for (const [environmentId, { providers }, observedAt] of observations) {
-    if (observedAt <= (previous.get(environmentId)?.resetAt ?? -Infinity)) continue;
-    let hosts = activeHosts.get(environmentId);
-    if (hosts === undefined) {
-      hosts = new Map();
-      activeHosts.set(environmentId, hosts);
-    }
-    for (const provider of providers) {
-      const host = provider.host.toLowerCase();
-      const held = hosts.get(host);
-      hosts.set(host, {
-        configured: provider.configured || held?.configured === true,
-        observedAt: Math.max(observedAt, held?.observedAt ?? -Infinity),
-      });
-    }
-  }
-  let next = previous;
-  for (const [environmentId, { providers }, observedAt] of observations) {
-    const before = next.get(environmentId);
-    if (observedAt <= (before?.resetAt ?? -Infinity)) continue;
-    const hosts = new Map(before?.hosts);
-    const projectHosts = new Map(before?.projectHosts);
-    let changed = false;
-    let latestObservedAt = observedAt;
-    for (const provider of providers) {
-      const host = provider.host.toLowerCase();
-      const active = activeHosts.get(environmentId)?.get(host);
-      if (active === undefined) continue;
-      const held = hosts.get(host);
-      if (
-        active.observedAt > (held?.observedAt ?? -Infinity) ||
-        (active.observedAt === held?.observedAt && active.configured && !held.configured)
-      ) {
-        hosts.set(host, active);
-        latestObservedAt = Math.max(latestObservedAt, active.observedAt);
-        changed = true;
-      }
-      for (const projectId of provider.projectIds ?? []) {
-        if (observedAt > (projectHosts.get(projectId)?.observedAt ?? -Infinity)) {
-          projectHosts.set(projectId, { host, observedAt });
-          changed = true;
-        }
-      }
-    }
-    if (!changed) continue;
-    next = new Map(next).set(environmentId, {
-      ...before,
-      observedAt: Math.max(before?.observedAt ?? -Infinity, latestObservedAt),
-      hosts,
-      projectHosts,
-    });
-  }
-  return next;
-}
-
 export const pullRequestRepositoryKey = (project: AssignableProject): string | undefined =>
   project.repositoryIdentity?.canonicalKey?.toLowerCase();
 
@@ -313,44 +219,4 @@ export function assignProjectsToEnvironments(
     else listed.push(project.id);
   }
   return assignment;
-}
-
-/**
- * The reads a list across environments makes, each project
- * on its one environment. An environment that reads all its projects asks for all of them; one
- * that reads some names them, at most a hundred per read; one that reads none is not asked.
- */
-export function pullRequestProjectQueries(
-  projects: ReadonlyArray<AssignableProject>,
-  environmentIds: ReadonlyArray<EnvironmentId>,
-  hostAvailability?: PullRequestHostAvailability,
-  unreachableEnvironmentIds?: ReadonlySet<EnvironmentId>,
-): ReadonlyArray<{
-  readonly environmentId: EnvironmentId;
-  readonly projectIds?: ReadonlyArray<ProjectId>;
-}> {
-  const assignment = assignProjectsToEnvironments(
-    projects,
-    environmentIds,
-    environmentIds[0],
-    hostAvailability,
-    unreachableEnvironmentIds,
-  );
-  const totals = new Map<EnvironmentId, number>();
-  for (const project of projects)
-    totals.set(project.environmentId, (totals.get(project.environmentId) ?? 0) + 1);
-  return environmentIds.flatMap((environmentId) => {
-    const projectIds = assignment.get(environmentId);
-    if (projectIds === undefined) return [];
-    if (projectIds.length === totals.get(environmentId)) return [{ environmentId }];
-    const queries: Array<{ environmentId: EnvironmentId; projectIds: ReadonlyArray<ProjectId> }> =
-      [];
-    for (let offset = 0; offset < projectIds.length; offset += PULL_REQUEST_LIST_PROJECT_LIMIT) {
-      queries.push({
-        environmentId,
-        projectIds: projectIds.slice(offset, offset + PULL_REQUEST_LIST_PROJECT_LIMIT),
-      });
-    }
-    return queries;
-  });
 }

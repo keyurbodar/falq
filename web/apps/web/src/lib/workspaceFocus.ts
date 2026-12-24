@@ -231,26 +231,13 @@ export function createWorkspaceFocusController(doc: Document) {
     const area =
       name === "content"
         ? (areas.find((element) => element.dataset.workspaceArea === "composer") ??
-          areas.find(
-            (element) =>
-              element.dataset.workspaceArea === "pull-requests" || element.matches("main"),
-          ) ??
+          areas.find((element) => element.matches("main")) ??
           areas.find((element) => element.dataset.workspaceArea === "conversation") ??
           areas.find((element) => element.dataset.workspaceArea === "panel"))
         : areas.find((element) => element.dataset.workspaceArea === name);
     if (!area) return false;
     const surface = area.querySelector("[data-right-panel-surface-content]");
-    // File panels sit in a wrapper, and one holding a kept document stays mounted, inert,
-    // behind the selected tab. Only the selected tab's own nodes count as its content.
-    const content = surface
-      ? Array.from(surface.childNodes).flatMap((node) =>
-          node instanceof Element && node.hasAttribute("data-right-panel-kept-surface")
-            ? node.hasAttribute("inert")
-              ? []
-              : Array.from(node.childNodes)
-            : [node],
-        )
-      : null;
+    const content = surface ? Array.from(surface.childNodes) : null;
     // A lazy surface's Suspense fallback is empty. Wait for its content instead
     // of claiming focus on the tab strip before the useful controls mount.
     if (content?.length === 0) return false;
@@ -518,13 +505,8 @@ export function startWorkspaceFocus(router: AnyRouter): () => void {
       }
     }
   });
-  const stopRoute = router.subscribe("onResolved", ({ fromLocation, toLocation }) => {
-    if (toLocation.pathname === "/pull-requests" && fromLocation?.pathname !== "/pull-requests")
-      requestWorkspaceFocus({ area: "pull-requests" });
-  });
   return () => {
     stopPanels();
-    stopRoute();
     stopController();
   };
 }

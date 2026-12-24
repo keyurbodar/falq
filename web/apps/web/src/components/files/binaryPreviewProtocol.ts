@@ -8,7 +8,6 @@ export {
   ARCHIVE_MAX_RATIO,
 } from "@t3tools/client-runtime/zip/bounded-zip";
 export const BINARY_PREVIEW_MAX_BYTES = ARCHIVE_MAX_BYTES;
-export const SQLITE_PAGE_SIZE = 50;
 
 export function createArchiveModifiedDateFormatter(locales?: Intl.LocalesArgument) {
   let zipFormat: Intl.DateTimeFormat | undefined;
@@ -124,23 +123,14 @@ export function listArchiveFolderRows(
 
 export type BinaryWorkerRequest =
   | PreviewUnlock
-  | { type: "open"; kind: "archive" | "sqlite"; name: string; bytes: ArrayBuffer }
+  | { type: "open"; kind: "archive"; name: string; bytes: ArrayBuffer }
   /** Disk images run to gigabytes, so the worker reads only the ranges it needs. */
   | { type: "open"; kind: "archive"; name: string; src: string; fullDownloadLimit?: number }
   | { type: "entry"; id: number; path: string }
-  | { type: "cancel-entry"; id: number }
-  | { type: "rows"; table: string; page: number };
+  | { type: "cancel-entry"; id: number };
 
 export type BinaryWorkerResult =
   | PreviewPassword
   | ({ type: "error"; id?: number } & PreviewFailure)
   | { type: "archive"; entries: ArchiveEntry[]; volume?: string; sizeBytes?: number }
-  | { type: "entry"; id: number; path: string; bytes: Uint8Array<ArrayBuffer> }
-  | { type: "sqlite"; tables: { name: string; count: number }[] }
-  | {
-      type: "rows";
-      table: string;
-      page: number;
-      columns: string[];
-      rows: Array<Array<string | { blob: number }>>;
-    };
+  | { type: "entry"; id: number; path: string; bytes: Uint8Array<ArrayBuffer> };

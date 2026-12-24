@@ -1,4 +1,3 @@
-import { loadHeicDecoder } from "../../lib/heicDecoder";
 import { PreviewError, previewFailure } from "./previewFailure";
 
 const MAX_PIXELS = 32_000_000;
@@ -173,8 +172,8 @@ async function validateTiffStrips(bytes: ArrayBuffer, image: import("tiff").Tiff
 async function decode(bytes: ArrayBuffer, heif: boolean) {
   if (heif) {
     validateHeif(bytes);
-    const { heicTo } = await loadHeicDecoder();
-    const bitmap = await heicTo({ blob: new Blob([bytes]), type: "bitmap" });
+    // Only browsers with a system HEIC codec can decode the file.
+    const bitmap = await createImageBitmap(new Blob([bytes]));
     try {
       const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
       const context = canvas.getContext("2d");

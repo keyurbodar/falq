@@ -1,5 +1,4 @@
 import {
-  type CustomModelSetting,
   type ProviderOptionDescriptor,
   type ProviderOptionSelection,
   MODEL_SLUG_ALIASES_BY_PROVIDER,
@@ -478,19 +477,6 @@ export function readCustomModelEntries(value: unknown): CustomModelDefinition[] 
   return entries;
 }
 
-export function toCustomModelSetting(entry: CustomModelDefinition): CustomModelSetting {
-  const descriptors = entry.capabilities?.optionDescriptors ?? [];
-  const name = entry.name !== entry.slug ? entry.name : undefined;
-  if (!name && descriptors.length === 0) return entry.slug;
-  return {
-    slug: entry.slug,
-    ...(name ? { name } : {}),
-    ...(descriptors.length > 0
-      ? { capabilities: createModelCapabilities({ optionDescriptors: descriptors }) }
-      : {}),
-  };
-}
-
 export function resolveSelectableModel(
   provider: ProviderDriverKind,
   value: string | null | undefined,
@@ -605,17 +591,6 @@ export function normalizeSelectionOptions(
   return options
     ? { ...selection, options }
     : { instanceId: selection.instanceId, model: selection.model };
-}
-
-/** A model picker's pick: re-picking the current model keeps its options, another model starts without any. */
-export function pickModelSelection(
-  current: ModelSelection | null | undefined,
-  instanceId: ProviderInstanceId,
-  model: string,
-): ModelSelection {
-  return current?.instanceId === instanceId && current.model === model
-    ? current
-    : createModelSelection(instanceId, model);
 }
 
 export function resolvePromptInjectedEffort(

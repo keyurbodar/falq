@@ -23,7 +23,6 @@ import type { ChatAttachment as ContractChatAttachment } from "@t3tools/contract
 import type { KeybindingShortcut } from "@t3tools/contracts/keybindings";
 import { parseGoalCommand } from "@t3tools/contracts/orchestrationV2";
 import { resolveUserMessagePresentation } from "@t3tools/client-runtime/user-message";
-import { Link } from "@tanstack/react-router";
 import {
   ArrowUpIcon,
   CalendarClockIcon,
@@ -729,19 +728,6 @@ function QueuedMessage(props: {
       <div className="flex items-center gap-0.5 pe-1 text-xs text-muted-foreground">
         {props.message ? (
           <span className="me-1 flex items-center gap-2 px-1 opacity-0 transition-opacity duration-200 pointer-coarse:opacity-100 focus-within:opacity-100 group-hover/queued:opacity-100">
-            {scheduledTaskId ? (
-              <InlineButton
-                tone="muted"
-                render={
-                  <Link
-                    to="/settings/scheduled-tasks"
-                    search={{ environmentId: props.environmentId, taskId: scheduledTaskId }}
-                  />
-                }
-              >
-                <T>Open automation</T>
-              </InlineButton>
-            ) : null}
             <TimelineRowTimestamp
               createdAt={DateTime.formatIso(props.message.createdAt)}
               timestampFormat={props.timestampFormat}

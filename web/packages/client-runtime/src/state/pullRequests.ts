@@ -6,7 +6,6 @@ import {
   PullRequestActivity,
   PullRequestDetail as PullRequestDetailSchema,
   PullRequestPreview,
-  PullRequestStack,
   PullRequestListResult,
   PullRequestChecks,
   PullRequestDiffResult,
@@ -242,10 +241,6 @@ export function pullRequestPendingEditsFor(
   return environmentId === null || reference === null
     ? noPendingEdits
     : pendingEditsByPullRequest(JSON.stringify([environmentId, pullRequestReference(reference)]));
-}
-
-export function pullRequestHostAnswer<A>(reader: Atom.Atom<A>): Atom.Atom<A> {
-  return (uneditedReaders.get(reader) ?? reader) as Atom.Atom<A>;
 }
 
 function loadedValue<A>(registry: AtomRegistry.AtomRegistry, atom: Atom.Atom<unknown>) {
@@ -733,20 +728,6 @@ export function editHeldPullRequestListEntries<Entry extends PullRequestListEntr
     return next;
   });
   return changed ? shown : entries;
-}
-
-export function heldPullRequestListEntriesAtom<Entry extends PullRequestListEntry>(
-  environmentId: EnvironmentId,
-  input: PullRequestListInput,
-  entries: ReadonlyArray<Entry>,
-) {
-  return actionPatchedQuery(() => Atom.make(AsyncResult.success(entries)), {
-    label: "pull-requests:held-list-entries",
-    concerns: (_input: PullRequestListInput, reference) =>
-      entries.some((entry) => samePullRequest(entry, reference)),
-    edit: editPullRequestListEntries<Entry>,
-    patch: patchPullRequestListEntries<Entry>,
-  })({ environmentId, input });
 }
 
 function patchListWithReply(
@@ -1276,21 +1257,6 @@ function refRefreshTriggerFor(refreshes: PullRequestRefreshRevisionFamily) {
   );
 }
 
-function stackRefreshTriggerFor(refreshes: PullRequestRefreshRevisionFamily) {
-  const servingProjects = servingProjectsFor(refreshes);
-  return createScopedRefreshAtom<PullRequestRef>(
-    refreshes,
-    "environment-data:pull-requests:refresh:stack",
-    refRefreshKey,
-    (environmentId, target, event) =>
-      pullRequestRefreshMatchesStack(
-        event,
-        target,
-        servingProjects.get(refRefreshKey(environmentId, target)),
-      ),
-  );
-}
-
 function listRefreshTriggerFor(refreshes: PullRequestRefreshRevisionFamily) {
   return createScopedRefreshAtom<PullRequestListInput>(
     refreshes,
@@ -1467,39 +1433,6 @@ export interface PullRequestAnswerHandlers {
   /** Once per action reply, after the loaded readers show it; unscoped references only. */
   readonly actionReply?: QueryAnswerHandler<PullRequestRef, PullRequestSummary>;
   readonly acceptedEdit?: QueryAnswerHandler<PullRequestRef, PullRequestPendingEdit>;
-}
-
-export function createPullRequestStackAtomFamily<R, E>(
-  runtime: PullRequestRefreshRuntime<R, E>,
-  refreshes = createPullRequestRefreshAtomFamily(runtime),
-) {
-  const routedRequest = createPullRequestRouter();
-  const stackRefreshTrigger = stackRefreshTriggerFor(refreshes);
-  const hostAnswers = Atom.family((_key: string) =>
-    Atom.make(false).pipe(Atom.setIdleTTL(5 * 60_000)),
-  );
-  const answeredKey = (target: {
-    readonly environmentId: EnvironmentId;
-    readonly input: PullRequestRef;
-  }) => JSON.stringify([target.environmentId, target.input]);
-  const stack = createEnvironmentRpcQueryAtomFamily(runtime, {
-    label: "environment-data:pull-requests:stack",
-    // A saved answer paints at once; `answered` stays false until the host answers.
-    persistence: persistQuery(Schema.NullOr(PullRequestStack)),
-    tag: WS_METHODS.pullRequestsStack,
-    execute: (input) => routedRequest(WS_METHODS.pullRequestsStack, input),
-    staleTimeMs: 60_000,
-    idleTtlMs: LINKED_PULL_REQUEST_IDLE_TTL_MS,
-    refreshTrigger: stackRefreshTrigger,
-    onAnswer: (target, _value, registry) =>
-      Effect.sync(() => registry.set(hostAnswers(answeredKey(target)), true)),
-  });
-  /** Whether this session has the host's own answer, which is what merging one layer alone needs. */
-  const answered = (target: {
-    readonly environmentId: EnvironmentId;
-    readonly input: PullRequestRef;
-  }) => hostAnswers(answeredKey(target));
-  return Object.assign(stack, { answered });
 }
 
 export function pullRequestDetailToVcsStatus(

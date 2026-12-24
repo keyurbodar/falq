@@ -62,7 +62,7 @@ function selectThread(threadKey: string) {
 }
 
 describe("chat route commands", () => {
-  it("stays out of the way off the chat route and under modal pages", () => {
+  it("stays out of the way off the chat route", () => {
     const { router, navigate } = routerAt([{ routeId: "__root__", pathname: "/pair" }]);
     using stack = new DisposableStack();
     stack.defer(installChatRouteCommands(router));
@@ -70,10 +70,6 @@ describe("chat route commands", () => {
     selectThread("env:thread-1");
 
     expect(pressEscape().defaultPrevented).toBe(false);
-
-    navigate([...CHAT, { routeId: "/_chat/settings", pathname: "/settings" }]);
-    expect(pressEscape().defaultPrevented).toBe(false);
-    expect(useThreadSelectionStore.getState().selectedThreadKeys.size).toBe(1);
 
     navigate(CHAT);
     expect(pressEscape().defaultPrevented).toBe(true);

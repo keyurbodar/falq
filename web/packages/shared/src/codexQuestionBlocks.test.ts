@@ -1,8 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import { blankCodexQuestionFences } from "./codexQuestionBlocks.ts";
-import { readAloudText } from "./readAloud.ts";
-import { searchableMessageSegments } from "./threadFindText.ts";
 
 const OPENER = ":::question_for_user{recommend=1}";
 const QUESTION = "### How often?\n\n1. **Weekly**\n   _Every Friday._\n\n2. **Monthly**";
@@ -40,16 +38,5 @@ describe("blankCodexQuestionFences", () => {
   it("blanks a block after a closed code fence", () => {
     const reply = `\`\`\`ts\nconst a = 1;\n\`\`\`\n\n${OPENER}\n\n${QUESTION}\n\n:::`;
     expect(blankCodexQuestionFences(reply)).not.toContain(":::");
-  });
-
-  it("is neither read aloud nor found in a reply", () => {
-    const text = `${OPENER}\n\nHow often?\n\n:::`;
-    expect(readAloudText(text, true)).toBe("How often?");
-    expect(searchableMessageSegments({ role: "assistant", text, streaming: false })).toEqual([
-      "How often?",
-    ]);
-    expect(searchableMessageSegments({ role: "user", text, streaming: false })?.join("")).toContain(
-      OPENER,
-    );
   });
 });

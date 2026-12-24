@@ -17,13 +17,8 @@ const entities = vi.hoisted(() => ({
   threads: [] as ReadonlyArray<Thread>,
   activeThread: undefined as Thread | undefined,
   handleNewThread: vi.fn(async () => undefined),
-  preloadThreadPullRequestsPanel: vi.fn(),
 }));
 vi.mock("./CommandPalette.logic", { spy: true });
-vi.mock("./chat/rightPanelSurfacePreload", async (original) => ({
-  ...(await original<typeof import("./chat/rightPanelSurfacePreload")>()),
-  preloadThreadPullRequestsPanel: entities.preloadThreadPullRequestsPanel,
-}));
 vi.mock("../state/server", async (original) => {
   const actual = await original<typeof import("../state/server")>();
   const { Atom } = await import("effect/reactivity");
@@ -67,7 +62,6 @@ function setup(state: Partial<typeof entities> = {}) {
   entities.threads = state.threads ?? [];
   entities.activeThread = state.activeThread;
   entities.handleNewThread.mockClear();
-  entities.preloadThreadPullRequestsPanel.mockClear();
 }
 
 function setupThreadWithLinkedPullRequest() {
@@ -247,33 +241,6 @@ describe("CommandPalette open intents", () => {
     const option = page.getByRole("option", { name: /Scratchpad investigation/ });
     await expect.element(option).toBeVisible();
     await expect.element(option.getByText("Remote")).toBeVisible();
-  });
-
-  it("preloads the linked items panel when hover after typing highlights its row", async () => {
-    setupThreadWithLinkedPullRequest();
-    await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
-
-    openCommandPalette({});
-    await userEvent.fill(page.getByRole("combobox"), "linked");
-    const option = page.getByRole("option", { name: /Show linked items/ });
-    await option.hover();
-
-    await expect.element(option).toHaveAttribute("data-highlighted");
-    expect(entities.preloadThreadPullRequestsPanel).toHaveBeenCalled();
-  });
-
-  it("preloads the linked items panel when ArrowDown after typing highlights its row", async () => {
-    setupThreadWithLinkedPullRequest();
-    await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
-
-    openCommandPalette({});
-    await userEvent.fill(page.getByRole("combobox"), "linked");
-    const option = page.getByRole("option", { name: /Show linked items/ });
-    await expect.element(option).toBeVisible();
-    await userEvent.keyboard("{ArrowDown}");
-
-    await expect.element(option).toHaveAttribute("data-highlighted");
-    expect(entities.preloadThreadPullRequestsPanel).toHaveBeenCalled();
   });
 
   it("moves the highlight without filtering again, and Enter opens the row it reached", async () => {

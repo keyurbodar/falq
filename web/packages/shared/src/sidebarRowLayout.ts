@@ -10,7 +10,6 @@ const SIDEBAR_ROW_ITEM_IDS = [
   "branch",
   "terminals",
   "pullRequest",
-  "issues",
   // Stored as "agents" from before it was named; it is the provider running the thread.
   "agents",
   "subagents",
@@ -49,15 +48,7 @@ export type DefaultStoredSidebarRowLayout = Readonly<
 export const DEFAULT_STORED_SIDEBAR_ROW_LAYOUT: DefaultStoredSidebarRowLayout = {
   top: ["projectIcon", "projectName", "spacer", "time"],
   middle: ["title"],
-  bottom: [
-    "environment:wide",
-    "spacer",
-    "terminals",
-    "subagents",
-    "pullRequest",
-    "issues",
-    "agents",
-  ],
+  bottom: ["environment:wide", "spacer", "terminals", "subagents", "pullRequest", "agents"],
   hidden: ["branch:wide"],
 };
 

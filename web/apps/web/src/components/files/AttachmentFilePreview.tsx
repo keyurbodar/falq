@@ -490,7 +490,7 @@ export function AttachmentFilePreview(props: {
     ) : (
       <ReadOnlySourcePreview name={props.name} text={content.text} wordWrap={wordWrap} />
     )
-  ) : kind === "archive" || kind === "sqlite" ? (
+  ) : kind === "archive" ? (
     <BinaryFilePreview
       key={revision}
       src={url}

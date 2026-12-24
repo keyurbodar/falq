@@ -1,5 +1,4 @@
 import { getMessages } from "gt-react";
-import { prepareReadAloudMath } from "./readAloudMath";
 import {
   appleSystemSpeechRate,
   createEnvironmentReadAloud,
@@ -148,7 +147,6 @@ export const readAloudController = createReadAloudController(
     };
   },
   getMessages,
-  prepareReadAloudMath,
 );
 
 function seekable(audio: HTMLAudioElement, seconds: number) {

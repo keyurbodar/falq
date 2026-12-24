@@ -105,7 +105,7 @@ export function LinkedThread(props: {
   const autoConnect = useEffectEvent(() => {
     if (props.autoConnect !== true || autoConnectTried.has(surface.environmentId)) return;
     autoConnectTried.add(surface.environmentId);
-    void connection.connect({ unasked: true });
+    void connection.connect();
   });
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- pairing starts a network exchange with another machine, once when a moved thread opens
   useEffect(() => autoConnect(), []);
@@ -140,17 +140,7 @@ export function LinkedThread(props: {
               id: "manual",
               variant: "info",
               icon: <PlugIcon />,
-              title: gt`${{ label: connectState.prefill.label }} needs a pairing code`,
-              description: gt`Create one on it, then add it to this device as an environment.`,
-              actions: (
-                <Button
-                  size="xs"
-                  variant="ghost"
-                  onClick={() => connection.addWithCode(connectState.prefill)}
-                >
-                  <T>Enter code</T>
-                </Button>
-              ),
+              title: gt`${{ label: connectState.label }} needs a pairing code`,
             }
           : null;
   const connectAction = (

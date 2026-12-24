@@ -20,13 +20,13 @@ import {
 } from "../Icons";
 
 import { cn } from "~/lib/utils";
-import { providerClients } from "../settings/providerDriverMeta";
+import { providerClients } from "./providerDriverMeta";
 import { ProviderPackageIcon } from "./ProviderPackageIcon";
 import {
   AcpRegistryAgentIcon,
   officialAcpRegistryIconUrlForAgentId,
   resolveOfficialAcpRegistryIconUrl,
-} from "../settings/AcpRegistryIcon";
+} from "./AcpRegistryIcon";
 
 const PROVIDER_ICON_BY_PROVIDER: Partial<Record<ProviderDriverKind, Icon>> = {
   [ProviderDriverKind.make("codex")]: OpenAI,

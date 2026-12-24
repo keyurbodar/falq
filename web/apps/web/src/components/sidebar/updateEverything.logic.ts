@@ -248,66 +248,6 @@ function channelSwitchBlockReason(
   }
 }
 
-function localChannelSwitchBlockReason(
-  fromVersion: string,
-  release: ChannelSwitchRelease,
-  block: ChannelSwitchBlock,
-  resolve: MessageResolver,
-): string {
-  const from = channelSwitchLabel(desktopUpdateChannelOf(fromVersion), resolve);
-  const to = channelSwitchLabel(release.channel, resolve);
-  const version = release.version;
-  switch (block) {
-    case "server-predates-checks":
-      return resolve(
-        msg`This app cannot switch: its server predates database checks; update it on ${{ from }} first.`,
-      );
-    case "release-predates-checks":
-      return resolve(
-        msg`This app cannot switch: ${{ version }} predates database checks; wait for a newer ${{ to }} release.`,
-      );
-    case "unsupported":
-      return resolve(
-        msg`This app cannot switch: its database has changes ${{ version }} does not support yet; stay on ${{ from }} until ${{ to }} has them.`,
-      );
-  }
-}
-
-/** This app's reinstall restarts every server it hosts, so each of their databases must allow the
- * switch. `backendCount` is the desktop's own inventory: a backend still starting has no client
- * entry yet. A cached config can outlive its connection, so only a connected server's head counts.
- * With Local environment off this app runs no server, so its reinstall restarts none. */
-export function localSwitchBlockReason(
-  appVersion: string,
-  release: ChannelSwitchRelease,
-  hosted: ReadonlyArray<{
-    readonly connected: boolean;
-    readonly databaseMigration: number | undefined;
-  }>,
-  backendCount: number,
-  localEnvironmentEnabled: boolean,
-  resolve: MessageResolver = mSource,
-): string | null {
-  if (!localEnvironmentEnabled || !crossesTrack(appVersion, release)) return null;
-  if (
-    hosted.length === 0 ||
-    hosted.length < backendCount ||
-    hosted.some((server) => !server.connected)
-  ) {
-    return resolve(
-      msg(
-        "This app cannot switch: its server is not connected, so its database cannot be checked.",
-      ),
-    );
-  }
-  const block = hosted
-    .map((server) => channelSwitchBlock(appVersion, release, server.databaseMigration))
-    .find((reason): reason is ChannelSwitchBlock => reason !== null);
-  return block === undefined
-    ? null
-    : localChannelSwitchBlockReason(appVersion, release, block, resolve);
-}
-
 /**
  * The server refuses these with the same message; say so before the run instead of after.
  * `targetVersion` is undefined when the server picks its own version, as desktop apps do.
@@ -416,21 +356,6 @@ export function collectChannelSwitchTargets(
     targets.push(target(move.selfUpdate, release.version));
   }
   return { targets, skipped };
-}
-
-/** A remote host on the other track that a switch can still move, for retrying a partial switch. */
-export function awaitsTrackSwitch(
-  machine: Pick<UpdateEverythingMachine, "serverConfig" | "hostedByThisApp">,
-  channel: DesktopUpdateChannel,
-  m: M,
-): boolean {
-  const config = machine.serverConfig;
-  return (
-    !machine.hostedByThisApp &&
-    config !== null &&
-    !isOnTrack(config.environment.serverVersion, channel) &&
-    !("skip" in trackSwitchMove(config, false, m))
-  );
 }
 
 function isOnTrack(version: string, channel: DesktopUpdateChannel): boolean {

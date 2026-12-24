@@ -189,30 +189,6 @@ export interface KatexRenderer {
   ) => string;
 }
 
-/**
- * Words for a TeX formula, as Speech Rule Engine's `toSpeech` says the MathML KaTeX renders for
- * it, or undefined when KaTeX cannot parse it.
- */
-export function speakTex(
-  katex: KatexRenderer,
-  toSpeech: (mathml: string) => string,
-  tex: string,
-  display: boolean,
-) {
-  try {
-    const markup = katex.renderToString(tex, {
-      output: "mathml",
-      displayMode: display,
-      throwOnError: true,
-    });
-    const math = /<math[\s\S]*<\/math>/.exec(markup)?.[0];
-    // The annotation repeats the TeX source, which would be read too.
-    return math ? toSpeech(math.replace(/<annotation[\s\S]*?<\/annotation>/, "")) : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 /** Words for an emoji, or undefined to leave it to the voice. */
 export type SpeakEmoji = (emoji: string) => string | undefined;
 

@@ -10,7 +10,6 @@ import {
   liveThoughtLine,
   resolveWorkEntryToolPresentation,
   summarizeToolGroup,
-  toolItemForDisplay,
   type WorkLogPresentationEntry,
   workEntryIndicatesToolFailure,
   workEntryDisplayIndicatesToolFailure,
@@ -122,25 +121,6 @@ describe("workEntryIndicatesToolFailure", () => {
     createdAt: "2026-01-01T00:00:00.000Z",
     label: "Read",
   };
-
-  it.each([
-    [{ exitCode: 2 }, true],
-    [{ output: "sh: missing-command: command not found" }, true],
-  ] as const)(
-    "preserves command failure state after removing displayed output: %j",
-    (fields, failed) => {
-      const structuredPayload = commandItem(fields);
-      const entry: WorkLogPresentationEntry = {
-        ...base,
-        tone: "tool",
-        itemType: "command_execution",
-        toolLifecycleStatus: "completed",
-        structuredPayload,
-      };
-      expect(workEntryDisplayIndicatesToolFailure(entry)).toBe(failed);
-      expect(JSON.stringify(toolItemForDisplay(structuredPayload))).not.toContain('"output":');
-    },
-  );
 
   it.each(["logs/app.log:12: Error: ENOENT: no such file or directory"])(
     "trusts a zero exit code over failure text in the output and command: %s",

@@ -77,8 +77,6 @@ const flowParser = unified().use(remarkParse).use(remarkGfm).freeze();
 const HTML_FLOW_MAX_CHARS = 8 * 1024;
 // Parsing is far slower than the line scan, so a whole document shares one budget.
 const HTML_PARSE_BUDGET_CHARS = 16 * 1024;
-// Charge for parser startup even when a block is only a few characters long.
-const MIN_FLOW_PARSE_COST = 512;
 const SETEXT_EQUALS = /^ {0,3}=+[ \t]*\r?$/;
 // A plain line in this position cannot be a table, link definition, or block opener.
 const PLAIN_PROSE = /^ {0,3}[\p{L}\p{N}][^|\r]*\r?$/u;
@@ -86,80 +84,6 @@ const PLAIN_PROSE = /^ {0,3}[\p{L}\p{N}][^|\r]*\r?$/u;
 // "comment" a line that starts inside an HTML comment opened on an earlier one.
 // "code-end" is the last non-blank line of a code block nested in a list item or quote.
 type FlowLineKind = "indented-code" | "paragraph" | "inline-code" | "comment" | "code-end";
-
-/** Classifies candidate lines in ascending, 1-based order, with one parse budget per document. */
-export function markdownFlowLineLookup(source: string) {
-  const knownLines = new Map<number, FlowLineKind>();
-  const chunks =
-    source.length <= HTML_PARSE_BUDGET_CHARS
-      ? [{ text: source, lines: Infinity }]
-      : splitMarkdownBlocks(source, 0, knownLines).chunks;
-  let remaining = HTML_PARSE_BUDGET_CHARS;
-  let precedingLines = 0;
-  let chunkIndex = 0;
-  let kinds: ReturnType<typeof classifyFlowLines> | undefined;
-
-  return (line: number) => {
-    const known = knownLines.get(line);
-    if (known) return known;
-    let chunk = chunks[chunkIndex];
-    while (chunk && line > precedingLines + chunk.lines) {
-      precedingLines += chunk.lines;
-      chunk = chunks[++chunkIndex];
-      kinds = undefined;
-    }
-    if (!chunk) return undefined;
-    if (kinds === undefined) {
-      const cost = Math.max(chunk.text.length, MIN_FLOW_PARSE_COST);
-      if (cost > remaining) return undefined;
-      remaining -= cost;
-      kinds = classifyFlowLines(chunk.text);
-    }
-    return kinds.get(line - precedingLines);
-  };
-}
-
-function classifyFlowLines(source: string) {
-  const kinds = new Map<number, FlowLineKind>();
-  const nodes = [...flowParser.parse(source).children];
-  const topLevelCount = nodes.length;
-  const bomOffset = source.startsWith("\uFEFF") ? 1 : 0;
-  for (let i = 0; i < nodes.length; i++) {
-    const node = nodes[i]!;
-    const position = node.position;
-    if (node.type === "paragraph" && position) {
-      for (let line = position.start.line; line <= position.end.line; line++) {
-        kinds.set(line, "paragraph");
-      }
-      if (position.end.line > position.start.line) nodes.push(...node.children);
-    } else if (node.type === "inlineCode" && position) {
-      for (let line = position.start.line + 1; line <= position.end.line; line++) {
-        kinds.set(line, "inline-code");
-      }
-    } else if (node.type === "html" && position && node.value.startsWith("<!--")) {
-      for (let line = position.start.line + 1; line <= position.end.line; line++) {
-        kinds.set(line, "comment");
-      }
-    } else if (node.type === "code" && position && i < topLevelCount) {
-      // From the line start, so a fence indented one to three spaces counts too.
-      const first = source[(position.start.offset ?? 0) - position.start.column + 1 + bomOffset];
-      if (first !== " " && first !== "\t") continue;
-      for (let line = position.start.line; line <= position.end.line; line++) {
-        kinds.set(line, "indented-code");
-      }
-    } else if (node.type === "code" && position) {
-      // Nested code ends on its last non-blank line, closer or not. A fence's first line opens it;
-      // an indented block's first line is already code.
-      const start = (position.start.offset ?? 0) + bomOffset;
-      const text = source.slice(start, (position.end.offset ?? 0) + bomOffset).trimEnd();
-      const last = position.start.line + text.split(/\r\n?|\n/u).length - 1;
-      const first = position.start.line + (source[start] === " " || source[start] === "\t" ? 0 : 1);
-      for (let at = first; at < last; at++) kinds.set(at, "indented-code");
-      kinds.set(last, "code-end");
-    } else if ("children" in node) nodes.push(...node.children);
-  }
-  return kinds;
-}
 
 function indentationColumn(whitespace: string, column = 0): number {
   for (const character of whitespace) {

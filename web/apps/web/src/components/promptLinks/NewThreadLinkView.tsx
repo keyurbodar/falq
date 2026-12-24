@@ -49,7 +49,6 @@ import { sourceControlEnvironment } from "~/state/sourceControl";
 import { pullRequestEnvironment } from "~/state/pullRequests";
 import { useAtomCommand } from "~/state/use-atom-command";
 
-import { usePullRequestHandoffs } from "../pullRequest/usePullRequestActions";
 import { sortScopedProjectsForSidebar } from "../Sidebar.logic";
 import { Button } from "../ui/button";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "../ui/empty";
@@ -58,6 +57,7 @@ import { stackedThreadToast, toastManager } from "../ui/toast";
 import { suggestAppAccessForRemote } from "../sourceControlAppAccessToast";
 import { WorkspacePageHeader } from "../WorkspacePageHeader";
 import { placeLinkedPrompt, warnAboutHiddenCharacters } from "./linkedPrompt";
+import { usePullRequestLinkCheckout } from "./usePullRequestLinkCheckout";
 
 type LinkState =
   | { readonly status: "opening" }
@@ -418,7 +418,7 @@ function PullRequestLinkCheckout({
 }) {
   const m = useMessages();
   const locationKey = useLocation({ select: (location) => location.state.__TSR_key ?? "" });
-  const { handoff, startHandoff } = usePullRequestHandoffs({
+  const { checkingOut, startCheckout } = usePullRequestLinkCheckout({
     environmentId: project.environmentId,
     detail: {
       projectId: project.id,
@@ -442,17 +442,14 @@ function PullRequestLinkCheckout({
     >
       <Button
         size="sm"
-        disabled={handoff !== null}
+        disabled={checkingOut}
         onClick={async () => {
           openedLinkKeys.add(locationKey);
-          const result = await startHandoff(
-            "prompt-link",
-            link.prompt === null ? null : { prompt: link.prompt.text },
-          );
+          const result = await startCheckout(link.prompt?.text ?? null);
           if (result === "failed") openedLinkKeys.delete(locationKey);
         }}
       >
-        {handoff !== null ? gt`Checking out...` : gt`Check out`}
+        {checkingOut ? gt`Checking out...` : gt`Check out`}
       </Button>
     </LinkPage>
   );

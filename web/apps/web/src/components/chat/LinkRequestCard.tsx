@@ -37,14 +37,10 @@ import {
 import { mintPairingCodeOn } from "../../state/peerPairingCode";
 import { peerLinkEnvironment, useLinkableMachines } from "../../state/peerLinks";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { accessConfig } from "../auth/ConnectAgentSurface";
+import { accessConfig } from "./linkAccessConfig";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
-import { LinkAccessPicker } from "../settings/LinkAccessPicker";
-import {
-  LinkAddressWarning,
-  LinkMachineBadge,
-  LinkPairingWait,
-} from "../settings/LinkMachineSelect";
+import { LinkAccessPicker } from "./LinkAccessPicker";
+import { LinkAddressWarning, LinkMachineBadge, LinkPairingWait } from "./LinkMachineSelect";
 import { Button } from "../ui/button";
 import { Dialog } from "../ui/dialog";
 import { Input } from "../ui/input";

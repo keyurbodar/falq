@@ -51,10 +51,6 @@ export type FilePreviewKind =
   | "mermaid"
   | "font"
   | "archive"
-  | "sqlite"
-  | "docx"
-  | "xlsx"
-  | "pptx"
   | "odt"
   | "ods"
   | "odp"
@@ -73,6 +69,7 @@ export function filePreviewKind(
   const extension = name.slice(name.lastIndexOf("."));
   const generic = !mime || GENERIC_MIME_TYPES.has(mime) || mime === "text/plain";
   const richDocuments = options?.richDocuments !== false;
+  if (isUnpreviewableDocument(file)) return "unsupported";
   const office = officePreviewKind(file);
   if (office) {
     if (richDocuments) return office;
@@ -115,6 +112,8 @@ export function filePreviewKind(
   return "text";
 }
 
+const SQLITE_MIME_TYPE = "application/vnd.sqlite3";
+
 const BINARY_MIME_TYPES = new Map([
   [".zip", "application/zip"],
   [".jar", "application/java-archive"],
@@ -122,18 +121,16 @@ const BINARY_MIME_TYPES = new Map([
   [".gz", "application/gzip"],
   [".tgz", "application/gzip"],
   [".dmg", "application/x-apple-diskimage"],
-  [".sqlite", "application/vnd.sqlite3"],
-  [".sqlite3", "application/vnd.sqlite3"],
-  [".db", "application/vnd.sqlite3"],
+  [".sqlite", SQLITE_MIME_TYPE],
+  [".sqlite3", SQLITE_MIME_TYPE],
+  [".db", SQLITE_MIME_TYPE],
 ]);
 
 export function binaryPreviewKind(file: {
   readonly name: string;
   readonly mimeType?: string;
-}): "archive" | "sqlite" | null {
+}): "archive" | null {
   const mime = file.mimeType?.split(";", 1)[0]?.trim().toLowerCase() ?? "";
-  if (["application/vnd.sqlite3", "application/x-sqlite3", "application/x-sqlite"].includes(mime))
-    return "sqlite";
   if (
     [
       "application/zip",
@@ -151,15 +148,41 @@ export function binaryPreviewKind(file: {
   if (mime && !GENERIC_MIME_TYPES.has(mime) && mime !== "text/plain") return null;
   const extension = file.name.slice(file.name.lastIndexOf(".")).toLowerCase();
   const inferred = BINARY_MIME_TYPES.get(extension);
-  return inferred === "application/vnd.sqlite3" ? "sqlite" : inferred ? "archive" : null;
+  return inferred && inferred !== SQLITE_MIME_TYPE ? "archive" : null;
+}
+
+const SQLITE_MIME_TYPES = new Set([
+  SQLITE_MIME_TYPE,
+  "application/x-sqlite3",
+  "application/x-sqlite",
+]);
+
+/** Office Open XML files and SQLite databases: known binary formats without a viewer. */
+function isUnpreviewableDocument(file: {
+  readonly name: string;
+  readonly mimeType?: string;
+}): boolean {
+  const mime = file.mimeType?.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+  if (SQLITE_MIME_TYPES.has(mime)) return true;
+  if (Object.values(OPEN_XML_MIME_TYPES).some((type) => type === mime)) return true;
+  const ole = mime === "application/x-ole-storage" || mime === "application/cdfv2";
+  if (mime && !GENERIC_MIME_TYPES.has(mime) && mime !== "text/plain" && !ole) return false;
+  const extension = file.name.slice(file.name.lastIndexOf(".")).toLowerCase();
+  return (
+    Object.hasOwn(OPEN_XML_MIME_TYPES, extension.slice(1)) ||
+    (!ole && BINARY_MIME_TYPES.get(extension) === SQLITE_MIME_TYPE)
+  );
 }
 
 export const FILE_TEXT_PREVIEW_MAX_BYTES = 1024 * 1024;
 
-const OFFICE_MIME_TYPES = {
+const OPEN_XML_MIME_TYPES = {
   docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
   xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
   pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+} as const;
+
+const OFFICE_MIME_TYPES = {
   odt: "application/vnd.oasis.opendocument.text",
   ods: "application/vnd.oasis.opendocument.spreadsheet",
   odp: "application/vnd.oasis.opendocument.presentation",
@@ -182,8 +205,6 @@ export function officePreviewKind(file: {
       (!mime ||
         GENERIC_MIME_TYPES.has(mime) ||
         mime === "text/plain" ||
-        ((kind === "docx" || kind === "xlsx" || kind === "pptx") &&
-          (mime === "application/x-ole-storage" || mime === "application/cdfv2")) ||
         (kind === "ipynb" && mime === "application/json")) &&
       file.name.toLowerCase().endsWith(`.${kind}`)
     )
@@ -288,9 +309,9 @@ export function hostPreviewMimeTypeFromExtension(extension: string): string | nu
     BROWSER_MIME_TYPE_BY_EXTENSION.get(extension.toLowerCase()) ??
     FONT_MIME_TYPE_BY_EXTENSION.get(extension.toLowerCase()) ??
     BINARY_MIME_TYPES.get(extension.toLowerCase()) ??
-    (Object.hasOwn(OFFICE_MIME_TYPES, extension.toLowerCase().slice(1))
-      ? OFFICE_MIME_TYPES[extension.toLowerCase().slice(1) as OfficePreviewKind]
-      : null) ??
+    new Map<string, string>(Object.entries({ ...OPEN_XML_MIME_TYPES, ...OFFICE_MIME_TYPES })).get(
+      extension.toLowerCase().slice(1),
+    ) ??
     null
   );
 }

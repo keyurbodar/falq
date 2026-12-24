@@ -11,7 +11,6 @@ import {
   createRoute,
   createRouter,
   Outlet,
-  redirect,
   RouterProvider,
 } from "@tanstack/react-router";
 import * as DateTime from "effect/DateTime";
@@ -139,22 +138,14 @@ function createTestRouter(onStash: () => void) {
     },
   });
 
-  const settingsRoute = createRoute({
+  const workflowsRoute = createRoute({
     getParentRoute: () => rootRoute,
-    path: "/settings",
-    beforeLoad: () => {
-      throw redirect({ to: "/settings/general" });
-    },
-  });
-
-  const settingsGeneralRoute = createRoute({
-    getParentRoute: () => rootRoute,
-    path: "/settings/general",
-    component: () => <div>Settings</div>,
+    path: "/workflows",
+    component: () => <div>Workflows</div>,
   });
 
   return createRouter({
-    routeTree: rootRoute.addChildren([threadRoute, settingsRoute, settingsGeneralRoute]),
+    routeTree: rootRoute.addChildren([threadRoute, workflowsRoute]),
     history: createMemoryHistory({ initialEntries: [pathOf(threadA)] }),
     disableGlobalCatchBoundary: true,
   });
@@ -208,7 +199,7 @@ async function renderAfterVisitingThreeThreads() {
         <RouterProvider router={router} />
       </RegistryContext>,
       {
-        // Test provides its own router with thread and /settings redirect routes.
+        // Test provides its own router with thread and /workflows routes.
         router: false,
       },
     ),
@@ -234,8 +225,8 @@ const recentThreads = () => page.getByRole("listbox", { name: "Recent threads" }
 it("taps back to the previous thread without drawing the list", async () => {
   const { router, app } = await renderAfterVisitingThreeThreads();
   await using _app = app;
-  // Opening Settings redirects to /settings/general; later thread visits must still be recorded.
-  await act(() => router.navigate({ to: "/settings" }));
+  // Opening Workflows leaves the threads; later thread visits must still be recorded.
+  await act(() => router.navigate({ to: "/workflows" }));
   for (const thread of [threadA, threadB]) {
     await act(() =>
       router.navigate({

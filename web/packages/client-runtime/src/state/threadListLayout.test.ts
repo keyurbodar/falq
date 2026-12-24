@@ -3,9 +3,8 @@ import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { mSource, type M } from "gt-i18n";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
-import { editedThreadGroup, groupDraft, threadGroupEdits } from "../threadGroupEditor.ts";
-import { previewThreads } from "../threadRowPreviewThreads.ts";
-import { threadGroupEditTargets } from "./threadGroups.ts";
+import { previewThreads } from "./threadListLayout.fixtures.ts";
+
 import { sortActiveThreadsByOrderKey } from "./threadSort.ts";
 // Import through the same entry as the apps so threadList.ts initializes before threadListLayout.ts.
 import {
@@ -17,7 +16,6 @@ import {
   partitionThreadList,
   resolveThreadGroupHeadingAction,
   resolveThreadSwipeButtons,
-  threadGroupHeadingsEqual,
   threadListRowsAreEqual,
   threadTitleActions,
   type ThreadListItem,
@@ -134,103 +132,6 @@ describe("buildThreadListItems", () => {
         settledOpen!.id,
       ],
     );
-  });
-
-  it("lays out collapsible group headings and shares snooze wake labels", () => {
-    const groupA = { id: "group-a", name: "Alpha" };
-    const icon = { kind: "lucide", name: "bug", color: "red" } as const;
-    const groupB = { id: "group-b", name: "Beta" };
-    const wakeAt = "2026-06-03T09:00:00.000Z";
-    const threads = [
-      {
-        ...settledOther!,
-        id: ThreadId.make("archived"),
-        archivedAt: NOW,
-        group: { ...groupA, icon: { ...icon, name: "star" } },
-      },
-      {
-        ...settledOther!,
-        id: ThreadId.make("hidden"),
-        environmentId: EnvironmentId.make("hidden"),
-        group: { ...groupA, icon },
-      },
-      { ...active!, group: groupA, pullRequests: working!.pullRequests },
-      {
-        ...working!,
-        group: groupA,
-        pullRequests: [...working!.pullRequests, ...pinned!.pullRequests],
-      },
-      { ...pinned!, pinnedAt: null, group: null },
-      {
-        ...settledOther!,
-        id: settledOpen!.id,
-        snoozedUntil: wakeAt,
-        group: groupB,
-      },
-      {
-        ...settledOther!,
-        snoozedUntil: wakeAt,
-        group: groupB,
-      },
-    ];
-    const selectedKey = `${settledOpen!.environmentId}:${settledOpen!.id}`;
-    const layout = buildThreadListItems({
-      threads,
-      environmentId: active!.environmentId,
-      searchQuery: "",
-      now: NOW,
-      snoozedShelfExpanded: true,
-      selectedThreadKey: selectedKey,
-      toggledGroupKeys: new Set([groupA.id]),
-    });
-
-    const rows = buildThreadListRowItems({
-      ...layout,
-      pendingTasks: [],
-      snoozedShelfExpanded: true,
-      snoozeLabelNow: NOW,
-    });
-
-    const heading = layout.groupHeadings![0]!.heading;
-
-    expect(heading.group.icon).toEqual(icon);
-    expect(threadGroupEditTargets(threads, groupA.id).map((thread) => thread.id)).toEqual([
-      "hidden",
-      active!.id,
-      working!.id,
-    ]);
-    const draft = groupDraft(groupA, threads);
-    expect(editedThreadGroup({ ...draft, name: "Renamed" })?.icon).toEqual(icon);
-    expect(editedThreadGroup({ ...draft, iconName: undefined })).toEqual(groupA);
-    const live = { ...groupA, name: "Remote", icon: { ...icon, name: "star" } };
-    const members = [{ ...active!, group: live }];
-    expect(threadGroupEdits({ ...draft, name: "Local" }, members)[0]?.group).toEqual({
-      ...live,
-      name: "Local",
-    });
-    expect(threadGroupEdits({ ...draft, iconName: undefined }, members)[0]?.group).toEqual({
-      id: groupA.id,
-      name: live.name,
-    });
-    expect(threadGroupHeadingsEqual(heading, { ...heading, group: groupA })).toBe(false);
-    expect(rows[0]).toMatchObject({ heading: { pullRequestCount: 2 } });
-    // Active groupA is toggled collapsed (no selected thread -> 0 rows under its heading).
-    // Snoozed groupB starts collapsed, keeping only the selected thread with groupEnd/groupActive.
-    expect(
-      rows.map((row) =>
-        row.type === "list-group"
-          ? `group:${row.heading.section}:${row.heading.group.id}:${row.heading.collapsed}:${row.sharedWakeLabelText !== undefined}`
-          : row.type === "list-thread"
-            ? `${row.item.thread.id}:end=${row.item.groupEnd === true}:active=${row.item.groupActive === true}:wake=${row.snoozeWakeLabelText !== undefined}:div=${row.showTrailingDivider}`
-            : row.type,
-      ),
-    ).toEqual([
-      "group:active:group-a:true:false",
-      `${pinned!.id}:end=false:active=false:wake=false:div=false`,
-      "list-snoozed-shelf",
-      "group:snoozed:group-b:true:true",
-      `${settledOpen!.id}:end=true:active=true:wake=false:div=false`,
-    ]);
   });
 
   it("sorts pinned and active threads once per shell update for move order and layout", () => {

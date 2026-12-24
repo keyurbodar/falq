@@ -24,17 +24,9 @@ import { onNavigationBlocked } from "../lib/navigationBlockers";
 import { isPreviewFocused } from "../lib/previewFocus";
 import { isTerminalFocused } from "../lib/terminalFocus";
 import { isModelPickerOpen } from "../modelPickerVisibility";
+import { planNextReopen, reopenClosedView } from "../reopenClosedView";
 import {
-  planNextReopen,
-  issuesSearchForRestore,
-  pullRequestsSearchForRestore,
-  reopenClosedView,
-} from "../reopenClosedView";
-import {
-  ISSUES_PANEL_REF,
-  PULL_REQUESTS_PANEL_REF,
   selectActiveRightPanel,
-  selectSelectedRightPanelSurface,
   selectThreadRightPanelState,
   useRightPanelStore,
 } from "../rightPanelStore";
@@ -54,8 +46,6 @@ import {
   resolveThreadRouteTarget,
 } from "../threadRoutes";
 import { toastManager } from "./ui/toast";
-import { readIssueListPreferences } from "./issue/issueListPreferences";
-import { readPullRequestListPreferences } from "./pullRequest/pullRequestListPreferences";
 import { readWorkflowEnvironmentIds } from "./workflows/useWorkflowEnvironmentIds";
 
 declare module "@tanstack/react-router" {
@@ -79,11 +69,6 @@ const PREVIEW_FORWARDED_COMMANDS = [
   "preview.resetZoom",
   "preview.find",
 ] as const;
-
-const isGlobalPullRequests = (ref: ScopedThreadRef) =>
-  scopedThreadKey(ref) === scopedThreadKey(PULL_REQUESTS_PANEL_REF);
-const isGlobalIssues = (ref: ScopedThreadRef) =>
-  scopedThreadKey(ref) === scopedThreadKey(ISSUES_PANEL_REF);
 
 /** The runs the Workflows page can open, or null when the list does not arrive. */
 const readWorkflowRunIds = (environmentId: EnvironmentId) =>
@@ -178,16 +163,6 @@ export function ReopenClosedViewShortcut() {
           panel,
         };
       }
-      if (isGlobalPullRequests(ref) || isGlobalIssues(ref)) {
-        return {
-          environmentKnown: true,
-          catalogReady: true,
-          ownerExists: true,
-          sideChatExists: true,
-          shellLive: true,
-          panel,
-        };
-      }
       const shellLive =
         appAtomRegistry.get(environmentShell.stateValueAtom(ref.environmentId)).status === "live";
       return {
@@ -232,8 +207,6 @@ export function ReopenClosedViewShortcut() {
         const ref = restore.threadRef;
         const key = scopedThreadKey(ref);
         if (
-          isGlobalPullRequests(ref) ||
-          isGlobalIssues(ref) ||
           ownerFamilies.has(key) ||
           readThreadShell(ref) !== null ||
           useComposerDraftStore.getState().getDraftThreadByRef(ref) !== null
@@ -253,13 +226,11 @@ export function ReopenClosedViewShortcut() {
     }
     const drafts = useComposerDraftStore.getState();
     const ref = restore.threadRef;
-    const globalPullRequests = isGlobalPullRequests(ref);
-    const globalIssues = isGlobalIssues(ref);
     const workflowRun =
       restore.kind === "panel-tab" && restore.surface.kind === "workflow-run"
         ? restore.surface
         : null;
-    const thread = globalPullRequests || globalIssues || workflowRun ? null : readThreadShell(ref);
+    const thread = workflowRun ? null : readThreadShell(ref);
     if (!workflowRun) {
       const owner = thread ?? drafts.getDraftThreadByRef(ref) ?? familyRow(ownerFamilies, ref);
       const project = owner
@@ -284,20 +255,6 @@ export function ReopenClosedViewShortcut() {
         to: "/workflows",
         search: { env: workflowRun.environmentId, run: workflowRun.runId },
       });
-    } else if (globalPullRequests || globalIssues) {
-      const selected = selectSelectedRightPanelSurface(
-        useRightPanelStore.getState().byThreadKey,
-        ref,
-      );
-      destination = globalPullRequests
-        ? linkOptions({
-            to: "/pull-requests",
-            search: pullRequestsSearchForRestore(readPullRequestListPreferences(), selected),
-          })
-        : linkOptions({
-            to: "/issues",
-            search: issuesSearchForRestore(readIssueListPreferences(), selected),
-          });
     } else {
       const draftId = thread === null ? drafts.getDraftIdByRef(ref) : null;
       destination =

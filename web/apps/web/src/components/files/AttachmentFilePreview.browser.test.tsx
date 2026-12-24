@@ -53,30 +53,6 @@ vi.mock(import("./ReadOnlySourcePreview"), () => ({
   ),
 }));
 
-// The Word engine compiles about 30 MB of WebAssembly in a fresh worker per document, which took
-// 10-17 s per test on loaded CI runners. These tests cover fetching, preparation and remounts, so
-// the stand-in shows the prepared body's text instead of laying it out.
-vi.mock(import("./office/WordDocument"), async () => {
-  const { use } = await import("react");
-  const { default: Zip } = await import("jszip");
-  const texts = new WeakMap<ArrayBuffer, Promise<string>>();
-  const read = (bytes: ArrayBuffer) =>
-    Zip.loadAsync(bytes)
-      .then((zip) => zip.file("word/document.xml")!.async("string"))
-      .then((xml) => xml.replace(/<[^>]+>/g, " "));
-  return {
-    default: ({ bytes }: { bytes: ArrayBuffer }) => {
-      let text = texts.get(bytes);
-      if (!text) texts.set(bytes, (text = read(bytes)));
-      return <pre>{use(text)}</pre>;
-    },
-  };
-});
-
-import {
-  __resetClientSettingsPersistenceForTests,
-  __setClientSettingsForTests,
-} from "~/hooks/useSettings";
 import { AttachmentFilePreview } from "./AttachmentFilePreview";
 import LargeTextViewer from "./LargeTextViewer";
 import { MermaidFilePreview } from "./MermaidFilePreview";
@@ -380,70 +356,6 @@ describe("bounded binary previews", () => {
       });
     }
   });
-
-  it.each([1280])(
-    "shows generated SQLite columns and retains picker focus at %i px",
-    async (width) => {
-      await page.viewport(width, 800);
-      const [{ default: initSqlJs }, { default: wasmUrl }] = await Promise.all([
-        import("sql.js"),
-        import("sql.js/dist/sql-wasm.wasm?url"),
-      ]);
-      const SQL = await initSqlJs({ locateFile: () => wasmUrl });
-      const database = new SQL.Database();
-      // Rewrite the index collation through writable_schema because sql.js cannot register custom collations.
-      database.run(
-        "CREATE TABLE sqliteData (price INTEGER, quantity INTEGER, total INTEGER GENERATED ALWAYS AS (price * quantity) STORED, doubled INTEGER GENERATED ALWAYS AS (price * 2) VIRTUAL); CREATE INDEX by_price ON sqliteData(price); INSERT INTO sqliteData(price, quantity) VALUES (7, 3); CREATE TABLE zzInventory (stock INTEGER); INSERT INTO zzInventory VALUES(42); PRAGMA writable_schema=ON; UPDATE sqlite_schema SET sql='CREATE INDEX by_price ON sqliteData(price COLLATE natsort)' WHERE name='by_price'; PRAGMA writable_schema=OFF;",
-      );
-      const src = URL.createObjectURL(new Blob([new Uint8Array(database.export())]));
-      database.close();
-      try {
-        await using screen = await render(
-          <BinaryViewer src={src} name="orders.sqlite" kind="sqlite" />,
-        );
-        await vi.waitFor(
-          () =>
-            expect([...screen.container.querySelectorAll("th")].map((x) => x.textContent)).toEqual([
-              "price",
-              "quantity",
-              "total",
-              "doubled",
-            ]),
-          10_000,
-        );
-        expect([...screen.container.querySelectorAll("td")].map((x) => x.textContent)).toEqual([
-          "7",
-          "3",
-          "21",
-          "14",
-        ]);
-        const trigger = screen.container.querySelector<HTMLButtonElement>('[aria-label="Table"]')!;
-        await act(() => trigger.focus());
-        await userEvent.keyboard("{Enter}");
-        await expect
-          .element(page.getByRole("option", { name: "sqliteData (1 row)" }))
-          .toBeVisible();
-        await expect
-          .element(page.getByRole("option", { name: "zzInventory (1 row)" }))
-          .toBeVisible();
-        await userEvent.keyboard("{ArrowDown}{Enter}");
-        await vi.waitFor(() =>
-          expect([...screen.container.querySelectorAll("td")].map((x) => x.textContent)).toEqual([
-            "42",
-          ]),
-        );
-        await vi.waitFor(() => expect(document.activeElement).toBe(trigger));
-        await userEvent.keyboard("{Enter}");
-        await expect
-          .element(page.getByRole("option", { name: "zzInventory (1 row)" }))
-          .toBeVisible();
-        await userEvent.keyboard("{Escape}");
-      } finally {
-        URL.revokeObjectURL(src);
-        await page.viewport(1280, 800);
-      }
-    },
-  );
 
   it("previews a draft SVG from a data URL, like archive images", async () => {
     const file = new Blob(['<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"/>'], {
@@ -966,9 +878,8 @@ it.each(["draft", "thread"] as const)(
               : { _tag: "media-file", threadId: ThreadId.make("test"), path: "/repo/binary.txt" },
         }}
       />,
-      { locale: "de" },
     );
-    await expect.element(screen.getByText("Diese Datei enthält Binärdaten.")).toBeVisible();
+    await expect.element(screen.getByText("This file contains binary data.")).toBeVisible();
     expect(fetch).toHaveBeenCalled();
   },
 );
@@ -1101,32 +1012,17 @@ it.each([
   expect(status()).toContain("2 rows · 2 columns ·");
 });
 
-it.each(["archive"] as const)("reauthorizes and retries a failed %s attachment", async (kind) => {
+it("reauthorizes and retries a failed archive attachment", async () => {
   const bad = URL.createObjectURL(new Blob(["invalid"]));
-  let bytes: Uint8Array<ArrayBuffer>;
-  if (kind === "archive")
-    bytes = new Uint8Array(
-      await new JSZip().file("recovered.txt", "ok").generateAsync({ type: "uint8array" }),
-    );
-  else {
-    const [{ default: initSqlJs }, { default: wasmUrl }] = await Promise.all([
-      import("sql.js"),
-      import("sql.js/dist/sql-wasm.wasm?url"),
-    ]);
-    const SQL = await initSqlJs({ locateFile: () => wasmUrl });
-    const database = new SQL.Database();
-    database.run(
-      "CREATE TABLE recovered (value TEXT); INSERT INTO recovered VALUES('retry succeeded')",
-    );
-    bytes = new Uint8Array(database.export());
-    database.close();
-  }
+  const bytes = new Uint8Array(
+    await new JSZip().file("recovered.txt", "ok").generateAsync({ type: "uint8array" }),
+  );
   const good = URL.createObjectURL(new Blob([bytes]));
   refresh.mockReset().mockResolvedValueOnce(bad).mockResolvedValue(good);
   try {
     await using screen = await render(
       <AttachmentFilePreview
-        name={kind === "archive" ? "retry.zip" : "retry.sqlite"}
+        name="retry.zip"
         mimeType="application/octet-stream"
         sizeBytes={bytes.length}
         asset={{ environmentId: EnvironmentId.make("test"), attachmentId: "retry" }}
@@ -1139,13 +1035,7 @@ it.each(["archive"] as const)("reauthorizes and retries a failed %s attachment",
     await act(() =>
       screen.container.querySelector<HTMLButtonElement>('[role="alert"] button')!.click(),
     );
-    await vi.waitFor(
-      () =>
-        expect(screen.container.textContent).toContain(
-          kind === "archive" ? "recovered.txt" : "retry succeeded",
-        ),
-      10_000,
-    );
+    await vi.waitFor(() => expect(screen.container.textContent).toContain("recovered.txt"), 10_000);
     expect(refresh).toHaveBeenCalledTimes(2);
   } finally {
     URL.revokeObjectURL(bad);

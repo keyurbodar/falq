@@ -78,17 +78,6 @@ const activePreviewThreadKeysAtom = Atom.make<ActivePreviewThreadIndex>({
   keys: new Set<string>(),
 }).pipe(Atom.keepAlive, Atom.withLabel("preview:active-thread-keys"));
 
-const activePreviewSessionsAtom = Atom.make((get) => {
-  const byThreadKey: Record<string, ThreadPreviewState> = {};
-  for (const threadKey of get(activePreviewThreadKeysAtom).keys) {
-    const state = get(previewStateAtom(threadKey));
-    if (Object.keys(state.sessions).length > 0) {
-      byThreadKey[threadKey] = state;
-    }
-  }
-  return byThreadKey;
-}).pipe(Atom.withLabel("preview:active-sessions"));
-
 /**
  * Every thread whose preview state has been written. Panel tabs and the mini
  * player follow those threads' states from a store this one cannot import
@@ -170,14 +159,6 @@ const removeSession = (current: ThreadPreviewState, tabId: string): ThreadPrevie
 export function useThreadPreviewState(ref: ScopedThreadRef | null | undefined): ThreadPreviewState {
   const atom = ref ? previewStateAtom(scopedThreadKey(ref)) : emptyPreviewStateAtom;
   return useAtomValue(atom);
-}
-
-export function useActivePreviewSessions(): Record<string, ThreadPreviewState> {
-  return useAtomValue(activePreviewSessionsAtom);
-}
-
-export function readActivePreviewSessions(): Record<string, ThreadPreviewState> {
-  return appAtomRegistry.get(activePreviewSessionsAtom);
 }
 
 export function readThreadPreviewState(ref: ScopedThreadRef): ThreadPreviewState {
@@ -382,48 +363,6 @@ function haveSameValues<T>(left: Record<string, T>, right: Record<string, T>): b
   return keys.length === Object.keys(right).length && keys.every((key) => left[key] === right[key]);
 }
 
-function sameDesktopNavStatus(
-  previous: DesktopPreviewOverlay["navStatus"],
-  next: DesktopPreviewOverlay["navStatus"],
-): boolean {
-  if (previous._tag === "Idle" || next._tag === "Idle") return previous._tag === next._tag;
-  return (
-    previous._tag === next._tag &&
-    previous.url === next.url &&
-    previous.title === next.title &&
-    (previous._tag !== "LoadFailed" ||
-      next._tag !== "LoadFailed" ||
-      (previous.code === next.code && previous.description === next.description))
-  );
-}
-
-function isPreviewStateEqual(
-  previous: DesktopPreviewOverlay | null,
-  next: DesktopPreviewOverlay | null,
-) {
-  return (
-    previous === next ||
-    (previous !== null &&
-      next !== null &&
-      previous.hasWebContents === next.hasWebContents &&
-      sameDesktopNavStatus(previous.navStatus, next.navStatus) &&
-      previous.canGoBack === next.canGoBack &&
-      previous.canGoForward === next.canGoForward &&
-      previous.loading === next.loading &&
-      previous.zoomFactor === next.zoomFactor &&
-      previous.pictureInPicture === next.pictureInPicture &&
-      previous.colorScheme === next.colorScheme &&
-      previous.audioMuted === next.audioMuted &&
-      previous.audible === next.audible &&
-      previous.controller === next.controller &&
-      previous.viewerSize?.width === next.viewerSize?.width &&
-      previous.viewerSize?.height === next.viewerSize?.height &&
-      previous.favicon?.dataUrl === next.favicon?.dataUrl &&
-      previous.favicon?.pageUrl === next.favicon?.pageUrl &&
-      previous.favicon?.capturedAt === next.favicon?.capturedAt)
-  );
-}
-
 // A new Electron tab is Idle until its first URL commits, while the server already has it Loading.
 export function previewNavStatus(
   snapshot: PreviewSessionSnapshot | null,
@@ -433,26 +372,6 @@ export function previewNavStatus(
     return overlay.navStatus;
   }
   return snapshot?.navStatus ?? { _tag: "Idle" };
-}
-
-export function applyPreviewDesktopState(
-  ref: ScopedThreadRef,
-  tabId: string,
-  overlay: DesktopPreviewOverlay | null,
-): void {
-  updateThreadPreviewState(ref, (current) => {
-    if (isPreviewStateEqual(current.desktopByTabId[tabId] ?? null, overlay)) {
-      return current;
-    }
-    const desktopByTabId = { ...current.desktopByTabId };
-    if (overlay) desktopByTabId[tabId] = overlay;
-    else delete desktopByTabId[tabId];
-    return {
-      ...current,
-      desktopByTabId,
-      desktopOverlay: current.activeTabId === tabId ? overlay : current.desktopOverlay,
-    };
-  });
 }
 
 export function beginPreviewSessionClose(ref: ScopedThreadRef, tabId: string): string | undefined {

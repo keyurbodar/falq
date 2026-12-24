@@ -10,8 +10,6 @@ export const COMPOSER_PULL_REQUEST_DRAG_TYPE = "application/x-t3code-pull-reques
 const PullRequestDragPayload = Schema.fromJsonString(PullRequestContextMetadata);
 const decodePullRequestPayload = Schema.decodeUnknownOption(PullRequestDragPayload);
 
-export const encodePullRequestDragPayload = Schema.encodeSync(PullRequestDragPayload);
-
 export function composerMentionFromTreePath(treePath: string): string | null {
   const relativePath = treePath.replace(/\/+$/, "");
   if (relativePath.length === 0) {

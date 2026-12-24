@@ -5,7 +5,6 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   collectChannelSwitchTargets,
-  localSwitchBlockReason,
   collectServerUpdateTargets,
   describeUpdateCapsule,
   finishMachineProviders,
@@ -232,48 +231,6 @@ describe("collectChannelSwitchTargets", () => {
         "Example Corp manages T3 Code updates. Only stable releases can be installed.",
       ],
     ]);
-  });
-});
-
-describe("localSwitchBlockReason", () => {
-  it("checks every server this app hosts, and only while connected", () => {
-    const stable = { channel: "latest" as const, version: "0.1.3", databaseMigration: 69 };
-    const nightly = "0.1.4-nightly.20261027.3796";
-
-    const windows = { connected: true, databaseMigration: 69 };
-    expect(localSwitchBlockReason(nightly, stable, [windows], 1, true)).toBeNull();
-    // A WSL server's newer migration blocks the reinstall that would restart it.
-    expect(
-      localSwitchBlockReason(
-        nightly,
-        stable,
-        [windows, { connected: true, databaseMigration: 72 }],
-        2,
-        true,
-      ),
-    ).toContain("does not support yet");
-    // A WSL backend still starting has no client entry, so its database is unchecked.
-    expect(localSwitchBlockReason(nightly, stable, [windows], 2, true)).toBe(
-      "This app cannot switch: its server is not connected, so its database cannot be checked.",
-    );
-    // A cached head from a disconnected server proves nothing.
-    expect(
-      localSwitchBlockReason(
-        nightly,
-        stable,
-        [{ connected: false, databaseMigration: 69 }],
-        1,
-        true,
-      ),
-    ).toBe(
-      "This app cannot switch: its server is not connected, so its database cannot be checked.",
-    );
-    expect(localSwitchBlockReason("0.1.3", stable, [], 1, true)).toBeNull();
-    // A primary backend still starting has no entry or bootstrap yet, unless Local environment is off.
-    expect(localSwitchBlockReason(nightly, stable, [], 0, true)).toBe(
-      "This app cannot switch: its server is not connected, so its database cannot be checked.",
-    );
-    expect(localSwitchBlockReason(nightly, stable, [], 0, false)).toBeNull();
   });
 });
 

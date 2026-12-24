@@ -3,9 +3,8 @@ function toTsv(cells: Array<Array<{ input: string }>>): string {
     .map((row) => row.map((cell) => cell.input.replace(/[\t\r\n]+/g, " ")).join("\t"))
     .join("\n");
 }
-import { isCompoundOfficeFile } from "./officeEncryptedStreams";
 import { previewUnlock } from "./previewUnlock";
-import { boundedArchive, prepareOffice } from "./officeArchive";
+import { boundedArchive } from "./officeArchive";
 import { PREVIEW_PAGE_ROWS } from "./largeTextProtocol";
 import type { OfficeWorkerRequest, OfficeWorkerResult } from "./officePreviewProtocol";
 import type { openEpub } from "./epubPreview";
@@ -18,7 +17,7 @@ let renderingEpub = false;
 let epubAssets: string[] = [];
 let workbook: ParsedOdsWorkbook["sheets"] = [];
 function reply(result: OfficeWorkerResult) {
-  self.postMessage(result, { transfer: "bytes" in result ? [result.bytes] : [] });
+  self.postMessage(result);
 }
 async function handle(input: Exclude<OfficeWorkerRequest, { type: "unlock" }>, password?: string) {
   if (input.type === "epub-page") {
@@ -79,16 +78,9 @@ async function handle(input: Exclude<OfficeWorkerRequest, { type: "unlock" }>, p
     });
     return;
   }
-  if (input.kind === "docx" || input.kind === "xlsx" || input.kind === "pptx") {
-    const bytes = isCompoundOfficeFile(input.bytes)
-      ? (await import("./officeEncryption")).decryptOffice(input.bytes, password)
-      : input.bytes;
-    reply({ type: input.kind, ...(await prepareOffice(bytes, input.kind, password)) });
-    return;
-  }
   if (input.kind === "epub") {
     const { openEpub } = await import("./epubPreview");
-    const { archive } = await boundedArchive(input, password);
+    const archive = await boundedArchive(input, password);
     const { page, ...book } = await openEpub(archive);
     epub = { page, ...book };
     reply({ type: "epub", ...book });
@@ -99,7 +91,7 @@ async function handle(input: Exclude<OfficeWorkerRequest, { type: "unlock" }>, p
     reply(input.kind === "ipynb" ? openNotebook(input.bytes) : openRtf(input.bytes));
     return;
   }
-  const { archive } = await boundedArchive(input, password);
+  const archive = await boundedArchive(input, password);
   const { unlockOpenDocument } = await import("./openDocumentEncryption");
   await unlockOpenDocument(archive, password);
   const result = await openDocument(archive, input.kind);

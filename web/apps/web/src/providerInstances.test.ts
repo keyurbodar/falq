@@ -6,7 +6,6 @@ import {
   deriveProviderInstanceEntries,
   getDefaultProviderInstanceModel,
   isProviderInstancePickerReady,
-  resolveDefaultProviderModelSelection,
   resolveProviderInstanceInitials,
   resolveSelectableProviderInstance,
 } from "./providerInstances";
@@ -241,107 +240,6 @@ describe("getDefaultProviderInstanceModel", () => {
     expect(getDefaultProviderInstanceModel(providers, ProviderInstanceId.make("claudeAgent"))).toBe(
       "claude-opus-4-8",
     );
-  });
-});
-
-describe("resolveDefaultProviderModelSelection", () => {
-  // regression: #4117 users without Codex got a broken default provider
-  it.each([["codex", "codex", "gpt-5.6"]])(
-    "uses the only available %s instance",
-    (driver, instanceId, modelSlug) => {
-      const providers = [
-        provider({
-          provider: ProviderDriverKind.make(driver),
-          instanceId,
-          models: [model(modelSlug, false, true)],
-        }),
-      ];
-
-      expect(resolveDefaultProviderModelSelection(providers, null)).toEqual({
-        instanceId,
-        model: modelSlug,
-      });
-    },
-  );
-
-  it("preserves a valid stored selection including its options", () => {
-    const providers = [
-      provider({
-        provider: ProviderDriverKind.make("claudeAgent"),
-        instanceId: "claudeAgent",
-        models: [model("claude-opus-4-8")],
-      }),
-    ];
-    const stored = {
-      instanceId: ProviderInstanceId.make("claudeAgent"),
-      model: "custom-model",
-      options: [{ id: "effort", value: "high" }],
-    };
-
-    expect(resolveDefaultProviderModelSelection(providers, stored)).toBe(stored);
-  });
-
-  it("replaces a stale stored instance with the first ready instance and its model", () => {
-    const providers = [
-      provider({
-        provider: ProviderDriverKind.make("codex"),
-        instanceId: "codex",
-        status: "warning",
-        models: [model("gpt-5.6")],
-      }),
-      provider({
-        provider: ProviderDriverKind.make("claudeAgent"),
-        instanceId: "claudeAgent",
-        models: [model("claude-opus-4-8", false, true)],
-      }),
-    ];
-
-    expect(
-      resolveDefaultProviderModelSelection(providers, {
-        instanceId: ProviderInstanceId.make("removed-provider"),
-        model: "stale-model",
-      }),
-    ).toEqual({ instanceId: "claudeAgent", model: "claude-opus-4-8" });
-  });
-
-  it("returns no selection for empty, disabled, unavailable, or error-only profiles", () => {
-    expect(resolveDefaultProviderModelSelection([], null)).toBeNull();
-    expect(
-      resolveDefaultProviderModelSelection(
-        [
-          provider({
-            provider: ProviderDriverKind.make("codex"),
-            instanceId: "codex",
-            enabled: false,
-          }),
-        ],
-        null,
-      ),
-    ).toBeNull();
-    expect(
-      resolveDefaultProviderModelSelection(
-        [
-          provider({
-            provider: ProviderDriverKind.make("codex"),
-            instanceId: "codex",
-            availability: "unavailable",
-          }),
-        ],
-        null,
-      ),
-    ).toBeNull();
-    expect(
-      resolveDefaultProviderModelSelection(
-        [
-          provider({
-            provider: ProviderDriverKind.make("codex"),
-            instanceId: "codex",
-            status: "error",
-          }),
-        ],
-        null,
-      ),
-    ).toBeNull();
   });
 });
 

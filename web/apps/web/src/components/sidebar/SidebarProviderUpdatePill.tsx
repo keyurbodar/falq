@@ -1,5 +1,4 @@
 import { Spinner } from "~/components/ui/spinner";
-import { useNavigate } from "@tanstack/react-router";
 import { useAtomValue } from "@effect/atom-react";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import { CircleCheckIcon, DownloadIcon, TriangleAlertIcon, XIcon } from "lucide-react";
@@ -20,14 +19,10 @@ import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 const PROVIDER_UPDATE_PILL_EXIT_MS = 180;
 
 const PROVIDER_UPDATE_PILL_STYLES = {
-  loading:
-    "bg-sidebar-control-surface text-sidebar-foreground group-has-[button[data-provider-update-main]:hover]/provider-update:bg-sidebar-row-hover",
-  success:
-    "bg-sidebar-control-surface text-sidebar-foreground group-has-[button[data-provider-update-main]:hover]/provider-update:bg-sidebar-row-hover",
-  warning:
-    "bg-warning/12 text-warning group-has-[button[data-provider-update-main]:hover]/provider-update:bg-warning/18",
-  error:
-    "bg-destructive/12 text-destructive group-has-[button[data-provider-update-main]:hover]/provider-update:bg-destructive/18",
+  loading: "bg-sidebar-control-surface text-sidebar-foreground",
+  success: "bg-sidebar-control-surface text-sidebar-foreground",
+  warning: "bg-warning/12 text-warning",
+  error: "bg-destructive/12 text-destructive",
 } as const;
 
 const PROVIDER_UPDATE_PILL_PROGRESS_STYLES = {
@@ -49,7 +44,6 @@ function latestProviderCheckedAt(
 export function SidebarProviderUpdatePill() {
   const gt = useGT();
   const messages = useMessages();
-  const navigate = useNavigate();
   const [dismissedKeys, setDismissedKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [renderedView, setRenderedView] = useState<ProviderUpdateSidebarPillView | null>(null);
   const [pendingView, setPendingView] = useState<ProviderUpdateSidebarPillView | null>(null);
@@ -78,9 +72,6 @@ export function SidebarProviderUpdatePill() {
     setVisibleAfterIso(effectiveVisibleAfterIso);
   }
 
-  const openProviderSettings = () => {
-    void navigate({ to: "/settings/providers" });
-  };
   const displayedView = renderedView?.key === view?.key ? view : (renderedView ?? view);
   const dismissAfterVisibleMs = displayedView?.dismissAfterVisibleMs;
   const viewKey = displayedView?.key ?? null;
@@ -182,12 +173,10 @@ export function SidebarProviderUpdatePill() {
       <div className="pointer-events-none absolute inset-0 rounded-lg transition-colors" />
       <SharedTooltipTrigger
         render={
-          <button
-            type="button"
+          <div
+            tabIndex={0}
             aria-label={displayedView.description}
-            data-provider-update-main
             className="relative z-[1] flex min-w-0 flex-1 items-center gap-2 px-2 py-1.5 text-left"
-            onClick={openProviderSettings}
           >
             {displayedView.tone === "loading" ? (
               <Spinner size="sm" className="shrink-0" />
@@ -199,7 +188,7 @@ export function SidebarProviderUpdatePill() {
               <DownloadIcon className="size-3.5 shrink-0" />
             )}
             <span className="min-w-0 wrap-break-word">{displayedView.title}</span>
-          </button>
+          </div>
         }
         label={displayedView.description}
       />

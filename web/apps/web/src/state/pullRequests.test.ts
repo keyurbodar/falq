@@ -11,7 +11,7 @@ import { it as effectIt } from "@effect/vitest";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import type { PullRequestAnswerHandlers } from "@t3tools/client-runtime/state/pull-requests";
 import * as Cause from "effect/Cause";
-import * as TestClock from "effect/testing/TestClock";
+
 import * as Effect from "effect/Effect";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
@@ -57,13 +57,10 @@ vi.mock("@t3tools/client-runtime/state/pull-requests", async (importOriginal) =>
 import { environmentProjects } from "./projects";
 import {
   deriveSavedPullRequestSummaries,
-  withObservedMergeability,
   newestPullRequestObservation,
   observedPullRequestSummary,
   observePullRequestChecks,
   observePullRequestMetadata,
-  newestPullRequestSummary,
-  newestDisplayedPullRequestSummary,
   rememberPullRequestListAnswer,
   restorePullRequestList,
   usePullRequestList,
@@ -123,25 +120,6 @@ describe("pull request summary cache", () => {
     });
     const cleared = observed(summary({ checksState: null, observedAt: 300 }), 300);
     expect(newestPullRequestObservation(list, cleared)?.summary.checksState).toBeNull();
-  });
-
-  it("treats merged as final and otherwise prefers the later host update", () => {
-    const merged = summary({ state: "merged", updatedAt: "2026-09-01T00:00:00Z" });
-    const reopened = summary({ updatedAt: "2026-09-12T00:00:00Z", observedAt: 900 });
-    expect(newestPullRequestSummary(merged, reopened)).toBe(merged);
-    expect(newestPullRequestSummary(reopened, merged)).toBe(merged);
-    const older = summary({ updatedAt: "2026-09-11T00:00:00Z", observedAt: 999 });
-    expect(newestPullRequestSummary(older, reopened)).toBe(reopened);
-    expect(newestPullRequestSummary(reopened, older)).toBe(reopened);
-    const edited = summary({ title: "Accepted title" });
-    expect(newestPullRequestSummary(summary(), edited)).toBe(edited);
-    const loaded = summary();
-    expect(newestDisplayedPullRequestSummary(loaded, false, edited, loaded, [])).toBe(loaded);
-    expect(newestDisplayedPullRequestSummary(summary(), true, edited, loaded, [])).toBe(edited);
-    const titleEdit = { reference: loaded, title: "Pending title" };
-    expect(newestDisplayedPullRequestSummary(loaded, true, null, loaded, [titleEdit])?.title).toBe(
-      "Pending title",
-    );
   });
 });
 
@@ -296,72 +274,6 @@ describe("pull request list answers across a reload", () => {
     createdAt: openMergeRequest.createdAt,
     updatedAt: openMergeRequest.updatedAt,
   };
-
-  effectIt.effect("held rows follow newer conflict verdicts for the same PR and branches", () =>
-    Effect.gen(function* () {
-      const row = { ...listEntry(42), mergeability: "unknown" as const, observedAt: 10 };
-      const read = (entry: PullRequestListEntry) =>
-        withObservedMergeability((atom) => registry.get(atom), local, entry);
-      const detail = observations.handlers!.detail!;
-      const target = { environmentId: local, input: row };
-      yield* detail(
-        target,
-        { ...openMergeRequest, ...row, observedAt: 20, mergeability: "conflicting" },
-        registry,
-      );
-      const conflicting = read(row);
-      expect(conflicting.mergeability).toBe("conflicting");
-      expect(read(row)).toBe(conflicting);
-      expect(read({ ...row, host: "other.example.com" }).mergeability).toBe("unknown");
-      expect(read({ ...row, baseBranch: "release" }).mergeability).toBe("unknown");
-      expect(read({ ...row, observedAt: 30 }).mergeability).toBe("unknown");
-      yield* detail(
-        target,
-        { ...openMergeRequest, ...row, observedAt: 40, mergeability: "mergeable" },
-        registry,
-      );
-      expect(read(conflicting).mergeability).toBe("mergeable");
-    }),
-  );
-
-  effectIt.effect("uses arrival order for an Azure checkout row without server timestamps", () =>
-    Effect.gen(function* () {
-      const provider = SourceControlProviderKind.make("azure-devops");
-      const repository = "contoso/payments/_git/checkout";
-      const row = { ...listEntry(43), provider, host: "dev.azure.com", repository: "checkout" };
-      const projectLookup = vi.spyOn(environmentProjects, "projectAtom").mockReturnValue(
-        Atom.make({
-          ...project,
-          environmentId: local,
-          repositoryIdentity: {
-            provider,
-            canonicalKey: row.host + "/" + repository,
-            displayName: repository,
-            locator: {
-              source: "git-remote",
-              remoteName: "origin",
-              remoteUrl: "https://dev.azure.com/" + repository,
-            },
-          },
-        }),
-      );
-      try {
-        const handlers = observations.handlers!;
-        yield* handlers.list!({ environmentId: local, input }, answer([row], row.host), registry);
-        yield* TestClock.adjust("1 millis");
-        yield* handlers.detail!(
-          { environmentId: local, input: { ...row, repository } },
-          { ...openMergeRequest, ...row, repository, mergeability: "conflicting" },
-          registry,
-        );
-        expect(
-          withObservedMergeability((atom) => registry.get(atom), local, row).mergeability,
-        ).toBe("conflicting");
-      } finally {
-        projectLookup.mockRestore();
-      }
-    }),
-  );
 
   effectIt.effect("shares live observations between GitLab checkout and hosted references", () =>
     Effect.gen(function* () {

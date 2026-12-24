@@ -1,6 +1,5 @@
 import { msg, useGT, useMessages } from "gt-react";
 import type { VoiceInputErrorCode } from "@t3tools/client-runtime/voice-input";
-import { useNavigate } from "@tanstack/react-router";
 import { CircleAlertIcon, XIcon } from "lucide-react";
 
 import { Button } from "../ui/button";
@@ -37,14 +36,11 @@ export function VoiceInputErrorPill(props: {
 }) {
   const gt = useGT();
   const m = useMessages();
-  const navigate = useNavigate();
   const message = props.error ?? gt`Voice input failed`;
-  const openSettings = props.errorAction === "settings";
   const compact = props.size === "compact";
   const errorLabel = props.errorCode ? VOICE_ERROR_LABELS[props.errorCode] : undefined;
-  const action = openSettings
-    ? { label: gt`Open voice settings`, text: gt`Settings` }
-    : props.errorCode === "transcription-failed"
+  const action =
+    props.errorCode === "transcription-failed"
       ? {
           label: gt`Retry transcription`,
           text: gt({ context: "verb, retries transcription" })`Retry`,
@@ -86,7 +82,7 @@ export function VoiceInputErrorPill(props: {
         <CircleAlertIcon aria-hidden className="size-3.5 shrink-0" />
         <span className="truncate">{errorLabel ? m(errorLabel) : gt`Voice input failed`}</span>
       </SharedTooltipTrigger>
-      {props.errorAction ? (
+      {props.errorAction === "retry" ? (
         <Button
           type="button"
           size={compact ? "xs-pill" : "sm-pill"}
@@ -94,14 +90,7 @@ export function VoiceInputErrorPill(props: {
           aria-label={action.label}
           disabled={props.disabled}
           onPointerDown={(event) => event.preventDefault()}
-          onClick={() => {
-            if (openSettings) {
-              props.onDismiss();
-              void navigate({ to: "/settings/voice" });
-            } else {
-              props.onRetry();
-            }
-          }}
+          onClick={() => props.onRetry()}
           className="ms-auto shrink-0"
         >
           {action.text}

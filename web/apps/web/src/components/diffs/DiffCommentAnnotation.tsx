@@ -9,7 +9,7 @@ import { Button } from "~/components/ui/button";
 import {
   PullRequestMarkdownTextarea,
   type PullRequestCompletionScope,
-} from "~/components/pullRequest/PullRequestMarkdownTextarea";
+} from "~/components/diffs/DiffCommentTextarea";
 import {
   SpeechTextField,
   TextFieldDictationCover,

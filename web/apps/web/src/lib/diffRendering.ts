@@ -467,13 +467,6 @@ export function buildFileDiffIdentityKey(fileDiff: FileDiffMetadata): string {
   return `${resolveFileDiffPreviousPath(fileDiff)}\u0000${resolveFileDiffPath(fileDiff)}\u0000${fileDiff.type}`;
 }
 
-export function buildFileDiffRenderKey(fileDiff: FileDiffMetadata): string {
-  const cacheKey = fileDiff.cacheKey;
-  if (!cacheKey) return `${fileDiff.prevName ?? "none"}:${fileDiff.name}`;
-
-  return cacheKey.endsWith(":hydrated") ? cacheKey.slice(0, -":hydrated".length) : cacheKey;
-}
-
 const HASH_TAG_UNDEFINED = 1;
 const HASH_TAG_STRING = 2;
 const HASH_TAG_NUMBER = 3;
@@ -608,10 +601,6 @@ function cachedFileMeta(fileDiff: FileDiffMetadata): FileDiffEntryMeta | undefin
     }
   }
   return meta;
-}
-
-export function buildFileDiffContentVersion(fileDiff: FileDiffMetadata): number {
-  return cachedFileMeta(fileDiff)?.fileVersion ?? computeFileDiffContentVersion(fileDiff);
 }
 
 const fileEntryCache = new WeakMap<

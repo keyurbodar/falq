@@ -1,55 +1,11 @@
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
-import { extractJsonObject, fromLenientJson } from "./schemaJson.ts";
+import { fromLenientJson } from "./schemaJson.ts";
 
 const decodeLenientJson = Schema.decodeUnknownSync(fromLenientJson(Schema.Unknown));
 
 describe("schemaJson helpers", () => {
-  it("extracts a balanced JSON object from surrounding text", () => {
-    expect(
-      extractJsonObject(`Sure, here is the JSON:
-\`\`\`json
-{
-  "subject": "Update README",
-  "body": ""
-}
-\`\`\`
-Done.`),
-    ).toBe(`{
-  "subject": "Update README",
-  "body": ""
-}`);
-    expect(
-      extractJsonObject('Here is the JSON for {subject}:\n{"subject":"fix(web): ok","body":""}'),
-    ).toBe('{"subject":"fix(web): ok","body":""}');
-    expect(extractJsonObject('Use the "{key}" placeholder, then {"subject":"x"}')).toBe(
-      '{"subject":"x"}',
-    );
-    expect(extractJsonObject('Use the "{" placeholder, then {"subject":"x"}')).toBe(
-      '{"subject":"x"}',
-    );
-    expect(extractJsonObject('Use the "{" placeholder, then {"subject":"x","body":"}"}')).toBe(
-      '{"subject":"x","body":"}"}',
-    );
-    expect(extractJsonObject('Wrap with "{" then {"subject":"x","body":"a \\"b\\" c"}')).toBe(
-      '{"subject":"x","body":"a \\"b\\" c"}',
-    );
-    expect(extractJsonObject('The 5" screen: {"subject":"x","body":"{}"}')).toBe(
-      '{"subject":"x","body":"{}"}',
-    );
-    expect(
-      extractJsonObject('The options object stays {}.\n{"subject":"fix(web): ok","body":""}'),
-    ).toBe('{"subject":"fix(web): ok","body":""}');
-    expect(extractJsonObject("loaded nvm {default}\n{oops} {")).toBe("{default}");
-  });
-
-  it("ignores braces inside strings while finding the object boundary", () => {
-    expect(
-      extractJsonObject('prefix {"message":"literal } brace","nested":{"ok":true}} suffix'),
-    ).toBe('{"message":"literal } brace","nested":{"ok":true}}');
-  });
-
   it.each(["\n", "\r\n"])("decodes comments and trailing commas with %j line endings", (eol) => {
     expect(
       decodeLenientJson(

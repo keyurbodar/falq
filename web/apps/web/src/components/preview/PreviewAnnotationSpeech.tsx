@@ -7,7 +7,6 @@ import type {
   DesktopPreviewAnnotationVoiceConfig,
   DesktopPreviewAnnotationVoiceEvent,
 } from "@t3tools/contracts/ipc";
-import { useNavigate } from "@tanstack/react-router";
 import { useGT, useMessages } from "gt-react";
 import { useEffect, useRef } from "react";
 
@@ -39,7 +38,6 @@ export function PreviewAnnotationSpeech({
 }) {
   const gt = useGT();
   const messages = useMessages();
-  const navigate = useNavigate();
   const workspace = useAtomValue(environmentThreadShells.threadWorkspaceAtom(threadRef));
   const draftThread = useComposerDraftStore((store) => store.getDraftThreadByRef(threadRef));
   const projectId = workspace?.projectId ?? draftThread?.projectId ?? null;
@@ -66,7 +64,6 @@ export function PreviewAnnotationSpeech({
     projectId,
     projectName: project?.title,
     ownerKey: JSON.stringify(["preview-annotation", threadRef, tabId, config.sessionId]),
-    offerSetup: false,
     readsLevel: true,
     readDraft: () => ({
       text: draft.current.text,
@@ -161,7 +158,6 @@ export function PreviewAnnotationSpeech({
               break;
             case "settings":
               value.cancel();
-              void navigate({ to: "/settings/voice" });
               break;
             case "skip":
               value.skipPostProcessing();
@@ -179,7 +175,7 @@ export function PreviewAnnotationSpeech({
           }
         },
       ),
-    [tabId, config.sessionId, publish, navigate],
+    [tabId, config.sessionId, publish],
   );
   return (
     <VoiceInputSetup

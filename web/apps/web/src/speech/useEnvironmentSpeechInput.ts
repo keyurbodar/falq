@@ -118,11 +118,6 @@ type HookInput = {
   readonly projectName?: string | null | undefined;
   readonly ownerKey: string;
   readonly disabled?: boolean | undefined;
-  /**
-   * Until a destination is chosen, voice input is offered and its first gesture opens Voice
-   * settings. False hides it instead, for editors whose draft would not survive the navigation.
-   */
-  readonly offerSetup?: boolean | undefined;
   /** The editor shows a first-use model download beside its mic, so setup skips the dialog. */
   readonly inlineSetup?: boolean | undefined;
   /** False for editors that do not show live text, sparing them its updates and the stream's partial text. */
@@ -198,7 +193,6 @@ export function useVoiceTranscriptionDestination() {
       ] === true,
   );
   return {
-    ...(hydrated && choice === null ? { offerFirstRunSetup: true } : {}),
     ...(hydrated && choice === null && primaryIsClientHost && primaryTranscribes
       ? { localDefaultEnvironmentId: primaryEnvironmentId }
       : {}),
@@ -628,23 +622,9 @@ export function useEnvironmentSpeechInput(input: HookInput) {
         });
         return;
       }
-      if (destination.offerFirstRunSetup && latestRef.current.input.offerSetup !== false)
-        await navigate({ to: "/settings/voice", hash: "voice-transcription-destination" });
       return;
     }
     if (!destinationSession) return;
-    if (rawAudioChoice === null && input.acceptsAudio) {
-      setRawAudioChoice(false);
-      toastManager.add({
-        type: "info",
-        title: m(msg("This model accepts audio. You can turn on raw audio in Voice settings.")),
-        timeout: 8000,
-        actionProps: {
-          children: m(msg("Voice settings")),
-          onClick: () => void navigate({ to: "/settings/voice", hash: "voice-raw-audio" }),
-        },
-      });
-    }
     const request = ++startRequestRef.current;
     const owner = latestRef.current.input.ownerKey;
     if (onDevice || cloudProvider) {
@@ -728,8 +708,7 @@ export function useEnvironmentSpeechInput(input: HookInput) {
 
   const destinationReady =
     grantId === null
-      ? Boolean(destination.localDefaultEnvironmentId) ||
-        (Boolean(destination.offerFirstRunSetup) && input.offerSetup !== false)
+      ? Boolean(destination.localDefaultEnvironmentId)
       : onDevice ||
         (prepared !== null &&
           (cloudProvider !== undefined ||

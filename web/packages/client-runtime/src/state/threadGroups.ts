@@ -341,14 +341,6 @@ export function createListedThreadGroupsCache() {
   };
 }
 
-/** A rename or ungroup covers every member, including threads a filter hides. */
-export function threadGroupEditTargets<T extends Listed>(
-  threads: readonly T[],
-  groupId: string,
-): T[] {
-  return threads.filter((thread) => thread.group?.id === groupId && thread.archivedAt === null);
-}
-
 /** A typed group name the contract accepts, or null when nothing is left. */
 export function threadGroupName(raw: string) {
   const name = raw

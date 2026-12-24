@@ -441,30 +441,3 @@ it("names the Changes row's line counts in words for screen readers", async () =
   const changes = page.getByRole("button", { name: /^Changes/ });
   await expect.element(changes).toHaveAccessibleName(/84 additions, 2 deletions/);
 });
-
-it("lists a linked issue when the project root is not a repository", async () => {
-  using fixture = setup({
-    workspaceRoot: "/work/plain",
-    folder: "/work/plain",
-    issues: [
-      decodeIssueLink({
-        tracker: "jira",
-        host: "example.atlassian.net",
-        scope: "PROJ",
-        key: "PROJ-7",
-        projectId: "project",
-        url: "https://example.atlassian.net/browse/PROJ-7",
-        source: "agent",
-        linkedAt: "2026-12-10T00:00:00.000Z",
-        displayKey: "PROJ-7",
-        title: "Linked from a plain folder",
-      }),
-    ],
-  });
-
-  await using _screen = await render(<Panel fixture={fixture} />);
-
-  await expect
-    .element(page.getByRole("link", { name: "Issue PROJ-7: Linked from a plain folder" }))
-    .toBeInTheDocument();
-});

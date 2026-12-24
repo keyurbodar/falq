@@ -5,7 +5,6 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   applyGitStatusStreamEvent,
   branchNameFromTitle,
-  formatGeneratedBranchName,
   isBareGitConfig,
   isTemporaryWorktreeBranch,
   normalizeGitRemoteUrl,
@@ -355,25 +354,5 @@ describe("branchNameFromTitle", () => {
     ["#1234", null],
   ])("names %j", (title, expected) => {
     expect(branchNameFromTitle(title)).toBe(expected);
-  });
-});
-
-describe("formatGeneratedBranchName", () => {
-  it.each([[" Team / Jules.lock/", "Team/Jules-lock/add-search"]])(
-    "normalizes invalid static prefix %s",
-    (prefix, expected) => {
-      expect(
-        formatGeneratedBranchName("Add Search", { mode: "static", prefix, instructions: "" }),
-      ).toBe(expected);
-    },
-  );
-  it("uses the model's semantic prefix without the stored static prefix", () => {
-    expect(
-      formatGeneratedBranchName("feat/Add Search", {
-        mode: "semantic",
-        prefix: "t3code",
-        instructions: "",
-      }),
-    ).toBe("feat/add-search");
   });
 });

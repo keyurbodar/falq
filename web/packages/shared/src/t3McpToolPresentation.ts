@@ -1,10 +1,3 @@
-export type T3McpToolLogo = "t3-code";
-
-export interface T3McpToolPresentation {
-  readonly displayName: string;
-  readonly logo: T3McpToolLogo;
-}
-
 export type T3McpToolSummaryAction =
   | "capabilities"
   | "delegate"
@@ -495,8 +488,6 @@ export type T3McpToolId = keyof typeof T3_MCP_TOOL_DEFINITIONS;
 
 const T3_MCP_TOOLS: Readonly<Record<string, T3McpToolDefinition>> = T3_MCP_TOOL_DEFINITIONS;
 
-export const T3_MCP_TOOL_NAMES: ReadonlySet<string> = new Set(Object.keys(T3_MCP_TOOLS));
-
 function normalizeT3McpToolLabel(value: string): string {
   return value.replace(/\s+(?:complete|completed)\s*$/i, "").trim();
 }
@@ -548,10 +539,6 @@ function parseT3McpToolName(value: string): string | null {
     if (label.endsWith(`_${tool}`) && tool.length > (longest?.length ?? 0)) longest = tool;
   }
   return longest;
-}
-
-export function isT3McpServerName(server: string): boolean {
-  return T3_MCP_SERVER_ALIASES.has(server.toLowerCase());
 }
 
 export function resolveT3McpToolId(toolName: string | null | undefined): string | null {
@@ -619,12 +606,4 @@ export function resolveT3McpSummaryAction(
   const summarize = ACTION_SUMMARIES[resolveT3McpToolName(toolName!) ?? ""];
   const fields = asSummaryInput(input);
   return (fields && summarize?.(fields)) ?? definition.summaryAction;
-}
-
-export function resolveT3McpToolPresentation(
-  toolName: string | null | undefined,
-  input?: unknown,
-): T3McpToolPresentation | null {
-  const definition = resolveT3McpToolDefinition(toolName, input);
-  return definition === null ? null : { displayName: definition.displayName, logo: "t3-code" };
 }

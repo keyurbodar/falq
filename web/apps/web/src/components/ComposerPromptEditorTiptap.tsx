@@ -155,7 +155,6 @@ import { FileTagChipContent } from "./chat/FileTagChip";
 import { SkillChipPopover, skillPopoverDescription } from "./chat/SkillInlineText";
 import { AssistantCitationChip } from "./chat/AssistantCitationChip";
 import type { AssistantCitationSpeechTarget } from "./chat/AssistantCitationCommentEditor";
-import { HiddenThreadContext } from "./chat/backgroundThread";
 import {
   restoreComposerDraftEditorState,
   saveComposerDraftEditorState,
@@ -1450,7 +1449,6 @@ function ComposerPromptEditorTiptapInner(
     setOpenCitation(null);
     setIsEmpty(value.length === 0);
   }
-  const hiddenThread = use(HiddenThreadContext);
   const appliedDraftKeyRef = useRef(draftKey);
   const draftSetAsideRef = useRef<{ key: string; state: EditorState } | null>(null);
 
@@ -2457,18 +2455,6 @@ function ComposerPromptEditorTiptapInner(
 
   // KeepAlive threads stay mounted out of sight; save and close any open citation comment before
   // another thread takes the viewport so its portal popover does not float over the active thread.
-  const closeCitationForHiddenThread = useEffectEvent((current: TiptapEditor) => {
-    // An over-limit comment cannot be saved, so it stays open rather than lose the user's text.
-    const draft = citationDraftRef.current;
-    if (draft && draft.comment.length > ASSISTANT_CITATION_MAX_COMMENT_LENGTH) return;
-    saveCitationDraft(current, snapshotRef.current.value, appliedDraftKeyRef.current, "view");
-    setOpenCitation(null);
-  });
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- saves and closes an open citation comment when its thread moves to the background
-  useLayoutEffect(() => {
-    if (hiddenThread && editor && !editor.isDestroyed) closeCitationForHiddenThread(editor);
-  }, [editor, hiddenThread]);
-
   const saveOutgoingDraftOnUnmount = useEffectEvent((current: TiptapEditor) => {
     const outgoingKey = appliedDraftKeyRef.current;
     const outgoingState = saveCitationDraft(

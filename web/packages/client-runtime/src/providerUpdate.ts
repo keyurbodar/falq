@@ -80,26 +80,6 @@ export function getProviderVersionAdvisoryPresentation(
   };
 }
 
-// npm can install a launcher without its platform package; the launcher then reports this.
-const MISSING_PLATFORM_PACKAGE = "Missing optional dependency";
-
-function getProviderReinstallCommand(provider: ServerProvider): string | null {
-  const advisory = provider.versionAdvisory;
-  if (
-    !provider.installed ||
-    provider.status !== "error" ||
-    provider.version ||
-    !provider.message?.includes(MISSING_PLATFORM_PACKAGE) ||
-    provider.compatibilityAdvisory?.latestVersionStatus === "broken" ||
-    provider.compatibilityAdvisory?.latestVersionStatus === "unsupported" ||
-    advisory?.canUpdate !== true ||
-    !advisory.updateCommand
-  ) {
-    return null;
-  }
-  return advisory.updateCommand;
-}
-
 // Only OpenCode reports an installed CLI apart from a running external server.
 export function getProviderRestartNotice(
   provider: Pick<ServerProvider, "version" | "installedVersion" | "updateState">,
@@ -136,79 +116,4 @@ export interface ProviderVersionState {
   readonly restartNotice: string | null;
   /** Null when T3 Code can't change this install itself; the command may still be known. */
   readonly run: { readonly label: string; readonly targetVersion?: string } | null;
-}
-
-/** What a provider's page says about its version, and what it can do about it. */
-export function providerVersionState(
-  provider: ServerProvider | undefined,
-  {
-    enabled,
-    dispatching,
-  }: {
-    /** On in the scope the page shows; a provider that is off isn't judged. */
-    readonly enabled: boolean;
-    /** This client asked for an update whose answer is still out. */
-    readonly dispatching: boolean;
-  },
-  resolve: M = mSource,
-): ProviderVersionState {
-  const isUpdating = dispatching || (provider !== undefined && isProviderUpdateActive(provider));
-  const updateState = provider?.updateState;
-  const update = getProviderVersionAdvisoryPresentation(
-    provider?.versionAdvisory,
-    provider?.compatibilityAdvisory,
-    enabled,
-    resolve,
-  );
-  const reinstallCommand =
-    enabled && update === null && provider !== undefined
-      ? getProviderReinstallCommand(provider)
-      : null;
-  const isReinstall = reinstallCommand !== null;
-  const advisory: ProviderVersionAdvisory | null =
-    update ??
-    (isReinstall
-      ? {
-          title: resolve(msg("Reinstall needed")),
-          detail: resolve(
-            msg("This installation is missing files it needs to start. Reinstall it to fix it."),
-          ),
-          updateCommand: reinstallCommand,
-          emphasis: "strong",
-          targetVersion: null,
-        }
-      : null);
-  const targetVersion = advisory?.targetVersion ?? null;
-  const runnable =
-    advisory !== null &&
-    provider !== undefined &&
-    (targetVersion !== null
-      ? Boolean(provider.compatibilityAdvisory?.message) &&
-        provider.versionAdvisory?.canInstallVersion === true
-      : isReinstall || canUpdateProvider(provider));
-  const progress = isUpdating
-    ? ((updateState?.status === "queued" || updateState?.status === "running"
-        ? updateState.message
-        : null) ?? resolve(msg("Starting update")))
-    : null;
-  return {
-    advisory,
-    isReinstall,
-    isUpdating,
-    progress,
-    problem:
-      !isUpdating && (updateState?.status === "failed" || updateState?.status === "unchanged")
-        ? updateState.message
-        : null,
-    restartNotice:
-      enabled && !isUpdating && provider !== undefined ? getProviderRestartNotice(provider) : null,
-    run: !runnable
-      ? null
-      : targetVersion !== null
-        ? {
-            label: resolve(msg`Install ${{ version: getProviderVersionLabel(targetVersion) }}`),
-            targetVersion,
-          }
-        : { label: isReinstall ? resolve(msg("Reinstall")) : resolve(msg("Update now")) },
-  };
 }

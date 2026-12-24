@@ -1,5 +1,4 @@
 import type * as DateTime from "effect/DateTime";
-import * as Equal from "effect/Equal";
 import * as Option from "effect/Option";
 import { msg } from "gt-react";
 import { delegatedChildIsWorking } from "@t3tools/client-runtime/state/models";
@@ -26,7 +25,6 @@ import {
 } from "@t3tools/client-runtime/state/entities";
 import type { EnvironmentId, NodeId, ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedProjectRef, ScopedThreadRef } from "@t3tools/contracts/environment";
-import type { ThreadIssueLink } from "@t3tools/contracts/issue";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type {
   OrchestrationV2ProjectedTurnItem,
@@ -181,18 +179,6 @@ export function useVisibleThreadShells(enabled = true): ReadonlyArray<Environmen
   );
 }
 
-// Only the scheduled task destination picker reads this, so it reseeds from live rows on each open.
-const destinationThreadShellsAtom = quietThreadShellList(
-  environmentThreadShells.visibleThreadShellsAtom,
-);
-
-/** Visible thread shells held through streaming ticks and recorded opens while `enabled`. */
-export function useDestinationThreadShells(
-  enabled: boolean,
-): ReadonlyArray<EnvironmentThreadShell> {
-  return useAtomValue(enabled ? destinationThreadShellsAtom : EMPTY_THREAD_SHELLS_ATOM);
-}
-
 // Only the command palette reads this, and it mounts only while open, so it reseeds from live
 // rows on each open. It ranks Recent Threads by recorded opens, so it follows them.
 const paletteThreadShellsAtom = quietThreadShellList(
@@ -271,22 +257,6 @@ export function useThreadWorkspace(ref: ScopedThreadRef | null) {
   return useAtomValue(
     ref === null ? EMPTY_THREAD_WORKSPACE_ATOM : environmentThreadShells.threadWorkspaceAtom(ref),
   );
-}
-
-const EMPTY_THREAD_ISSUES: ReadonlyArray<ThreadIssueLink> = Object.freeze([]);
-
-// Shell rebuilds can hand back an equal `issues` in a new array, so compare structurally.
-const threadIssueLinksAtom = Atom.family((key: string) =>
-  Atom.make(
-    (get) =>
-      get(environmentThreadShells.quietThreadShellAtom(parseThreadKey(key)))?.issues ??
-      EMPTY_THREAD_ISSUES,
-  ).pipe(Atom.withEquality(Equal.equals), Atom.withLabel(`web-thread-issue-links:${key}`)),
-);
-
-/** The thread's linked issues, holding through shell changes that leave them alone. */
-export function useThreadIssueLinks(ref: ScopedThreadRef): ReadonlyArray<ThreadIssueLink> {
-  return useAtomValue(threadIssueLinksAtom(threadKey(ref)));
 }
 
 /** Every thread shell, held through streaming ticks and recorded opens unless `live` is set. */

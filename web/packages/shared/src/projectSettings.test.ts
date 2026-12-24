@@ -4,7 +4,6 @@ import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import { describe, expect, it } from "vite-plus/test";
 import { createModelSelection } from "./model.ts";
 import {
-  clearProjectSettingsOverrides,
   hasProjectSettingsOverrides,
   resolveNewThreadEnvMode,
   resolveProjectSettings,
@@ -301,56 +300,6 @@ describe("projectSettingsOverrides patches", () => {
 });
 
 describe("resolveWorktreeCleanup", () => {
-  it("inherits machine rules, disables one project and keeps custom rules isolated", () => {
-    const machine = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
-      storageCleanup: {
-        worktreeAfterDays: 8,
-        worktreeSettledAfterDays: 2,
-        worktreeKeepWhen: "any-local-files",
-        worktreeOnDelete: true,
-        logsAfterDays: 3,
-      },
-    });
-    const inherited = resolveWorktreeCleanup(machine, projectId);
-    expect(inherited).toMatchObject({
-      worktreeSettledAfterDays: 2,
-      worktreeKeepWhen: "any-local-files",
-    });
-    const off = applyServerSettingsPatch(machine, {
-      projectSettingsOverrides: {
-        [projectId]: { worktreeCleanup: { mode: "off" } },
-      },
-    });
-    expect(resolveWorktreeCleanup(off, projectId)).toEqual({
-      worktreeAfterDays: null,
-      worktreeSettledAfterDays: null,
-      worktreeOnDelete: false,
-      worktreeOnMerge: false,
-      worktreeUnchanged: false,
-      worktreeKeepWhen: "any-local-files",
-    });
-    expect(resolveWorktreeCleanup(off, otherProjectId)).toEqual(inherited);
-    const custom = applyServerSettingsPatch(off, {
-      projectSettingsOverrides: {
-        [projectId]: {
-          worktreeCleanup: {
-            mode: "custom",
-            rules: { ...inherited, worktreeAfterDays: 15, worktreeSettledAfterDays: 0 },
-          },
-        },
-      },
-    });
-    expect(resolveWorktreeCleanup(custom, projectId).worktreeAfterDays).toBe(15);
-    expect(resolveWorktreeCleanup(custom, projectId).worktreeSettledAfterDays).toBe(0);
-    expect(resolveWorktreeCleanup(custom, otherProjectId)).toEqual(inherited);
-    expect(custom.storageCleanup.logsAfterDays).toBe(3);
-    const reset = applyServerSettingsPatch(custom, {
-      projectSettingsOverrides: {
-        [projectId]: clearProjectSettingsOverrides(custom, projectId, ["worktreeCleanup"]),
-      },
-    });
-    expect(resolveWorktreeCleanup(reset, projectId)).toEqual(inherited);
-  });
   it("completes partial machine custom rules and preserves them across edits", () => {
     const initial = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
       storageCleanup: { worktreeAfterDays: 8, worktreeSettledAfterDays: 0, worktreeOnDelete: true },

@@ -7,9 +7,6 @@ import {
   hostRightPanel,
   isPreviewFileSurface,
   migratePersistedRightPanelState,
-  pullRequestSurface,
-  pullRequestSurfaceId,
-  withPullRequestUrlHost,
   selectActiveRightPanel,
   selectActiveRightPanelSurface,
   selectThreadPanelOpen,
@@ -59,186 +56,7 @@ describe("rightPanelStore", () => {
     );
   });
 
-  it("records single and bulk tab closes, newest first", () => {
-    const store = useRightPanelStore.getState();
-    const pr = pullRequestSurface({
-      projectId: "project-a",
-      repository: "pingdotgg/t3code",
-      number: 42,
-    });
-    store.openFile(refA, "src/app.ts");
-    store.open(refA, "device");
-    store.openPullRequest(refA, pr);
-    store.open(refA, "diff");
-    store.closeSurface(refA, pr.id);
-    store.closeSurfacesToRight(refA, "device");
-    store.closeOtherSurfaces(refA, "file:src/app.ts");
-    expect(
-      useClosedViewStore
-        .getState()
-        .entries.map((entry) => (entry.kind === "panel-tab" ? entry.surface.id : null)),
-    ).toEqual(["device", "diff", pr.id]);
-  });
-
-  it("gives each host/device its own tab and preserves renamed tabs", () => {
-    const store = useRightPanelStore.getState();
-    const android = {
-      hostId: "nucbox",
-      deviceId: "emulator-5580",
-      name: "Pixel",
-      platform: "android",
-    } as const;
-    const ios = { hostId: "macmini", deviceId: "ios-1", name: "iPhone", platform: "ios" } as const;
-    store.open(refA, "device");
-    store.openDevice(refA, android);
-    store.open(refA, "device");
-    expect(
-      selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, refA).surfaces,
-    ).toHaveLength(2);
-    store.openDevice(refA, ios);
-    let state = selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, refA);
-    expect(state.surfaces.map((surface) => surface.id)).toEqual([
-      "device:nucbox:emulator-5580",
-      "device:macmini:ios-1",
-    ]);
-    store.renameDevice(refA, "device:nucbox:emulator-5580", "Android test", "Device");
-    store.openDevice(refA, android);
-    state = selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, refA);
-    expect(state.surfaces).toHaveLength(2);
-    expect(state.surfaces[0]).toMatchObject({ title: "Android test", target: android });
-    expect(state.activeSurfaceId).toBe("device:nucbox:emulator-5580");
-    store.closeSurface(refA, state.activeSurfaceId!);
-    expect(
-      selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, refA).surfaces,
-    ).toEqual([expect.objectContaining({ target: ios })]);
-  });
-
-  it.each(["one"])("keeps device tabs dismissed across reload after closing %s", (mode) => {
-    const store = useRightPanelStore.getState();
-    const target = {
-      hostId: "nucbox",
-      deviceId: "emulator-5580",
-      name: "Pixel",
-      platform: "android",
-    } as const;
-    store.open(refA, "files");
-    store.openDevice(refA, target);
-    if (mode === "one") store.closeSurface(refA, "device:nucbox:emulator-5580");
-    if (mode === "all") store.closeAllSurfaces(refA);
-    if (mode === "others") store.closeOtherSurfaces(refA, "files");
-    if (mode === "right") store.closeSurfacesToRight(refA, "files");
-    const persisted = JSON.parse(
-      JSON.stringify({ byThreadKey: useRightPanelStore.getState().byThreadKey }),
-    );
-    useRightPanelStore.setState(migratePersistedRightPanelState(persisted));
-    store.openDevice(refA, target, true);
-    expect(
-      selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, refA).surfaces.some(
-        (surface) => surface.kind === "device",
-      ),
-    ).toBe(false);
-    store.openDevice(refA, target);
-    expect(
-      selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, refA).surfaces.some(
-        (surface) => surface.kind === "device",
-      ),
-    ).toBe(true);
-  });
-
-  it("closes a stopped device's tabs in that environment without dismissing them", () => {
-    const store = useRightPanelStore.getState();
-    const target = {
-      hostId: "nucbox",
-      deviceId: "emulator-5580",
-      name: "Pixel",
-      platform: "android",
-    } as const;
-    const otherEnv = scopeThreadRef("env-2" as EnvironmentId, ThreadId.make("thread-A"));
-    for (const ref of [refA, refB, otherEnv]) store.openDevice(ref, target);
-    store.closeStoppedDevice("env-1", target);
-    const deviceIds = (ref: typeof refA) =>
-      selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, ref).surfaces.map(
-        (surface) => surface.id,
-      );
-    expect([deviceIds(refA), deviceIds(refB), deviceIds(otherEnv)]).toEqual([
-      [],
-      [],
-      ["device:nucbox:emulator-5580"],
-    ]);
-    store.openDevice(refA, target, true);
-    expect(deviceIds(refA)).toEqual(["device:nucbox:emulator-5580"]);
-  });
-
   const completedDiff = { kind: "diff", turnId: RunId.make("turn-1") } as const;
-  const linkedPullRequest = pullRequestSurface({
-    projectId: "project-a",
-    repository: "pingdotgg/t3code",
-    number: 42,
-  });
-
-  it.each([
-    { order: "diff-first", surface: linkedPullRequest },
-    { order: "pull-request-first", surface: linkedPullRequest },
-  ])(
-    "prioritizes $surface.kind over browser and diff with $order delivery",
-    ({ order, surface }) => {
-      const store = useRightPanelStore.getState();
-      store.openBrowser(refA, "existing-browser");
-      const revision = store.getUserActionRevision(refA);
-      const requests = order === "diff-first" ? [completedDiff, surface] : [surface, completedDiff];
-      for (const surface of requests) store.openProactive(refA, surface, revision);
-      store.reconcileBrowserSurfaces(refA, ["existing-browser", "agent-browser"]);
-
-      expect(
-        selectActiveRightPanelSurface(useRightPanelStore.getState().byThreadKey, refA),
-      ).toEqual(surface);
-
-      store.open(refA, "diff");
-      expect(selectActiveRightPanel(useRightPanelStore.getState().byThreadKey, refA)).toBe("diff");
-    },
-  );
-
-  it.each([
-    { choice: "file", choose: () => useRightPanelStore.getState().openFile(refA, "src/app.ts") },
-    { choice: "hide", choose: () => useRightPanelStore.getState().close(refA) },
-  ])("keeps a later $choice choice when automatic requests arrive", ({ choose }) => {
-    const store = useRightPanelStore.getState();
-    store.open(refA, "diff");
-    const revision = store.getUserActionRevision(refA);
-    choose();
-    const chosen = selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, refA);
-
-    expect(store.openProactive(refA, completedDiff, revision)).toBe(false);
-    expect(store.openProactive(refA, linkedPullRequest, revision)).toBe(false);
-    expect(
-      store.openProactive(refA, { id: "pull-requests", kind: "pull-requests" }, revision),
-    ).toBe(false);
-    const { isOpen, activeSurfaceId, surfaces } = selectThreadRightPanelState(
-      useRightPanelStore.getState().byThreadKey,
-      refA,
-    );
-    expect({ isOpen, activeSurfaceId, surfaces }).toEqual({
-      isOpen: chosen.isOpen,
-      activeSurfaceId: chosen.activeSurfaceId,
-      surfaces: chosen.surfaces,
-    });
-  });
-
-  it.each([
-    { name: "Linked items", surface: { id: "pull-requests", kind: "pull-requests" } as const },
-    { name: "linked pull request", surface: linkedPullRequest },
-  ])(
-    "keeps a closed proactive $name tab closed when the thread is revisited",
-    async ({ surface }) => {
-      const store = useRightPanelStore.getState();
-      expect(store.openProactive(refA, surface, store.getUserActionRevision(refA))).toBe(true);
-
-      store.closeSurface(refA, surface.id);
-      await reloadRightPanelStore();
-      expect(store.openProactive(refA, surface, store.getUserActionRevision(refA))).toBe(false);
-      expect(selectActiveRightPanel(useRightPanelStore.getState().byThreadKey, refA)).toBeNull();
-    },
-  );
 
   it("offers each completed diff once across dismissal, panel changes, and reload", async () => {
     const store = useRightPanelStore.getState();
@@ -469,55 +287,6 @@ describe("rightPanelStore", () => {
     expect(selectActiveRightPanelSurface(useRightPanelStore.getState().byThreadKey, refA)?.id).toBe(
       "subagents",
     );
-  });
-
-  // regression: a Source PR in a GitHub checkout opened as a GitHub PR "not found"
-  it("takes a host-less pull request's host from its URL", () => {
-    const sourcePullRequest = {
-      projectId: "project-a",
-      repository: "pingdotgg/t3code",
-      number: 49038,
-      url: "https://source.tanstack.com/@pingdotgg/t3code/pull/49038",
-    };
-    const hosted = pullRequestSurface({ ...sourcePullRequest, host: "source.tanstack.com" });
-    expect(withPullRequestUrlHost(sourcePullRequest)).toEqual({
-      ...sourcePullRequest,
-      host: "source.tanstack.com",
-    });
-    expect(withPullRequestUrlHost({ ...sourcePullRequest, host: "github.com" }).host).toBe(
-      "github.com",
-    );
-
-    const hostless = { ...sourcePullRequest, id: pullRequestSurfaceId(sourcePullRequest) };
-    const migrated = migratePersistedRightPanelState({
-      byThreadKey: {
-        "env-1:thread-A": {
-          isOpen: true,
-          activeSurfaceId: hostless.id,
-          surfaces: [{ ...hostless, kind: "pull-request" }],
-        },
-      },
-    });
-    const panel = selectThreadRightPanelState(migrated.byThreadKey, refA);
-    expect(panel.surfaces).toEqual([hosted]);
-    expect(panel.activeSurfaceId).toBe(hosted.id);
-
-    // Saved beside the hosted tab of the same PR, the two become one, keeping the active tab.
-    const both = migratePersistedRightPanelState({
-      byThreadKey: {
-        "env-1:thread-A": {
-          isOpen: true,
-          activeSurfaceId: hostless.id,
-          surfaces: [
-            { ...hosted, detailTab: "summary" },
-            { ...hostless, kind: "pull-request", detailTab: "code" },
-          ],
-        },
-      },
-    });
-    const merged = selectThreadRightPanelState(both.byThreadKey, refA);
-    expect(merged.surfaces).toEqual([{ ...hosted, detailTab: "code" }]);
-    expect(merged.activeSurfaceId).toBe(hosted.id);
   });
 
   it("keeps side chat tabs saved before they became thread surfaces", () => {
@@ -829,28 +598,6 @@ describe("rightPanelStore", () => {
       .getState()
       .settleFileReveal(refA, "README.md", fileSurface().revealRequestId);
     expect(fileSurface()).toMatchObject({ relativePath: "README.md", revealLine: null });
-  });
-
-  it("tracks one surface per pull request", () => {
-    const first = { projectId: "project-a", repository: "pingdotgg/t3code", number: 4909 };
-    const second = { projectId: "project-a", repository: "pingdotgg/t3code", number: 4910 };
-    useRightPanelStore.getState().openPullRequest(refA, first);
-    useRightPanelStore.getState().openPullRequest(refA, second);
-    const url = "https://gitlab.example.com/pingdotgg/t3code/-/merge_requests/4909";
-    useRightPanelStore.getState().openPullRequest(refA, { ...first, url });
-    useRightPanelStore.getState().openPullRequest(refA, first);
-
-    const state = selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, refA);
-    expect(state.surfaces.map((surface) => surface.id)).toEqual([
-      pullRequestSurfaceId(first),
-      pullRequestSurfaceId(second),
-    ]);
-    expect(state.activeSurfaceId).toBe(pullRequestSurfaceId(first));
-    expect(
-      selectActiveRightPanelSurface(useRightPanelStore.getState().byThreadKey, refA),
-    ).toMatchObject({ url });
-    expect(state.surfaces[1]).not.toHaveProperty("url");
-    expect(state.surfaces[0]).not.toHaveProperty("revealUrl");
   });
 
   it("tracks split panes and the active pane within a terminal surface", () => {

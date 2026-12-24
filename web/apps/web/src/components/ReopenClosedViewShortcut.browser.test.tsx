@@ -2,14 +2,7 @@ import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type { ResolvedKeybindingsConfig } from "@t3tools/contracts/keybindings";
 import { DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
-import {
-  createMemoryHistory,
-  createRootRoute,
-  createRoute,
-  createRouter,
-  Outlet,
-  RouterProvider,
-} from "@tanstack/react-router";
+
 import * as Cause from "effect/Cause";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import type * as Atom from "effect/reactivity/Atom";
@@ -109,9 +102,9 @@ vi.mock(import("./ui/toast"), async (original) => {
 import { useClosedViewStore } from "../closedViewStore";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { serverEnvironment } from "../state/server";
-import { PULL_REQUESTS_PANEL_REF, useRightPanelStore } from "../rightPanelStore";
+import { useRightPanelStore } from "../rightPanelStore";
 import { useTerminalUiStateStore } from "../terminalUiStateStore";
-import { writePullRequestListPreferences } from "./pullRequest/pullRequestListPreferences";
+
 import { ReopenClosedViewShortcut } from "./ReopenClosedViewShortcut";
 
 const ref = { environmentId: "remote", threadId: "thread-1" } as ScopedThreadRef;
@@ -224,67 +217,6 @@ describe("root reopen shortcut", () => {
     });
     expect(state.navigate).toHaveBeenCalledTimes(2);
     expect(useClosedViewStore.getState().entries).toEqual([]);
-  });
-
-  it("reopens a closed pull request tab from another route with saved list preferences and no foreign search params", async () => {
-    setup();
-    window.localStorage.removeItem("t3.pullRequests.preferences");
-    using _cleanup = {
-      [Symbol.dispose]: () => window.localStorage.removeItem("t3.pullRequests.preferences"),
-    };
-    writePullRequestListPreferences({ involvement: "reviewing", state: "merged" });
-    useClosedViewStore.getState().remember({
-      kind: "panel-tab",
-      threadRef: PULL_REQUESTS_PANEL_REF,
-      surface: {
-        id: "pull-request:remote:project-1:github.com:pingdotgg/t3code#42",
-        kind: "pull-request",
-        environmentId: "remote",
-        projectId: "project-1",
-        host: "github.com",
-        repository: "pingdotgg/t3code",
-        number: 42,
-      },
-    });
-
-    const history = createMemoryHistory({
-      initialEntries: [
-        "/issues?who=assigned&status=closed&q=login&host=linear.app&tracker=linear&scope=ENG&key=ENG-12",
-      ],
-    });
-    const root = createRootRoute({
-      component: () => (
-        <>
-          <ReopenClosedViewShortcut />
-          <Outlet />
-        </>
-      ),
-    });
-    const router = createRouter({
-      history,
-      routeTree: root.addChildren([
-        createRoute({ getParentRoute: () => root, path: "issues" }),
-        createRoute({ getParentRoute: () => root, path: "pull-requests" }),
-      ]),
-    });
-    state.navigate.mockImplementation(router.navigate);
-    using _platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
-    await using _view = await render(<RouterProvider router={router} />, { router: false });
-
-    await act(() => {
-      press();
-    });
-
-    expect(router.state.location.pathname).toBe("/pull-requests");
-    expect(router.state.location.search).toEqual({
-      involvement: "reviewing",
-      state: "merged",
-      repository: "pingdotgg/t3code",
-      number: 42,
-      selectedProjectId: "project-1",
-      selectedHost: "github.com",
-      selectedEnvironmentId: "remote",
-    });
   });
 
   it("forwards thread.copyReference to the desktop preview bridge", async () => {

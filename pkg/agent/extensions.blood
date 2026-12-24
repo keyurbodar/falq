@@ -169,18 +169,14 @@ priv fn manifest_bool(t: toml.Value, key: str, default: bool, dir: str) -> bool 
 /// Reads the text of an `extension.toml` or `plugin.toml` that lies in `dir`. It takes all that [[parse_plugin_toml]]
 /// takes, and `server` as another name for the `entrypoint` of a `command` extension.
 pub fn parse_extension_toml(raw: str, dir: str) -> ExtensionManifest fails { CommandError } {
-    let base = parse_plugin_toml(raw, dir)?
+    let root = parse_manifest_text(raw, dir)?
+    let base = parse_plugin_toml_value(root, dir)?
     if !is_extension_id(base.id) {
         fail manifest_error(dir, "'id' must not start with '.'")
     }
-    let root = try { toml.parse(raw)? } catch { toml.Error { line, msg, .. } => fail manifest_error(dir, "line ${line}: ${msg}") }
     let server = manifest_str(root, "server", "", dir)?
     if !server.is_empty() && !base.entrypoint.is_empty() {
         fail manifest_error(dir, "'server' and 'entrypoint' are the same setting; keep one")
-    }
-    let fail_mode = manifest_str(root, "fail_mode", "open", dir)?
-    if fail_mode != "open" && fail_mode != "closed" {
-        fail manifest_error(dir, "'fail_mode' must be \"open\" or \"closed\"")
     }
     ExtensionManifest {
         id: base.id.clone(),
@@ -200,7 +196,7 @@ pub fn parse_extension_toml(raw: str, dir: str) -> ExtensionManifest fails { Com
         tools: base.tools,
         enabled: base.enabled,
         default_off: manifest_bool(root, "default_off", false, dir)?,
-        fail_mode: fail_mode,
+        fail_mode: base.fail_mode,
         path: dir.clone(),
     }
 }
@@ -243,6 +239,38 @@ priv fn is_lua_file(path: str) -> bool needs { std.sys.Fs } {
     path.ends_with(LUA_SUFFIX) && target_kind(path) == .Some(std.sys.FileKind.File)
 }
 
+/// Fails when a symlink leads what the manifest `m` names, and what is there, out of its directory. A lua script must
+/// also pass the narrower check that [[LuaPluginPool]] makes before it reads one.
+priv fn check_links(m: ExtensionManifest) needs { std.sys.Fs } fails { CommandError } {
+    let named = bundled_scripts(m)
+    if m.kind == LUA_KIND {
+        named.push(m.entrypoint.clone())
+    }
+    for extra in [m.skills_dir.clone(), m.mcp_config.clone()] {
+        if !extra.is_empty() {
+            named.push(extra.clone())
+        }
+    }
+    let root = std.path.resolve(m.path) catch { std.sys.IoError { .. } => fail manifest_error(m.path, "cannot resolve ${m.path}") }
+    for at in named {
+        let real = std.path.resolve(at) catch {
+            std.sys.IoError { .. } => {
+                if (try std.sys.Fs.lstat(at)) is .Ok(link) && link.kind == .Symlink {
+                    fail manifest_error(m.path, "'${std.path.relative(m.path, at)}' is a symlink that leads nowhere")
+                }
+                // That it is missing is for `check_extension_files` to say.
+                continue
+            }
+        }
+        if !std.path.is_under_in(std.path.host_flavor(), real, root) {
+            fail manifest_error(m.path, "'${std.path.relative(m.path, at)}' leaves the extension's directory")
+        }
+        if m.kind == LUA_KIND && at == m.entrypoint {
+            let _ = contained_script(at)?
+        }
+    }
+}
+
 /// The path of `member` of the pack in `dir`, which no symlink may lead out of the pack.
 priv fn member_path(dir: str, member: str) -> str needs { std.sys.Fs } fails { CommandError } {
     let at = std.path.join(dir, member)
@@ -264,6 +292,7 @@ priv fn member_path(dir: str, member: str) -> str needs { std.sys.Fs } fails { C
 /// all.
 priv fn load_extension(path: str, depth: u64 = 1u64) -> Vec<ExtensionManifest> needs { std.sys.Fs } fails { CommandError } {
     if is_lua_file(path) {
+        let _ = contained_script(path)?
         return [lua_file_manifest(path)?]
     }
     let .Some(file) = manifest_file(path) else {
@@ -276,6 +305,7 @@ priv fn load_extension(path: str, depth: u64 = 1u64) -> Vec<ExtensionManifest> n
         std.Malformed { .. } => fail manifest_error(path, "${file} is not UTF-8 text")
     }
     let head = parse_extension_toml(raw, path)?
+    check_links(head)?
     if !head.members.is_empty() && depth > MAX_PACK_DEPTH {
         fail manifest_error(path, "packs nest at most ${MAX_PACK_DEPTH} deep")
     }

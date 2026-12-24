@@ -395,6 +395,45 @@ test "remove takes a broken extension by its file name, never one of another id,
     }
 }
 
+test "an extension with a symlink out of its directory does not load, check or give its secret away" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-links")?
+        defer { td.close() ?? () }
+        let secret = "${td.path()}/secret"
+        put_file("${secret}/s3cret.lua", "x = 1")?
+        // Its name starts like that of the extension's directory.
+        put_file("${extensions_dir(td.path())}/lua-more/s3cret.lua", "x = 1")?
+        let root = extensions_dir(td.path())
+        for (id, rest, link, target) in [
+            ("lua", "kind = \"lua\"\nentrypoint = \"main.lua\"", "main.lua", "${secret}/s3cret.lua"),
+            ("lua-near", "kind = \"lua\"\nentrypoint = \"main.lua\"", "main.lua", "../lua-more/s3cret.lua"),
+            ("lua-dir", "kind = \"lua\"\nentrypoint = \"lib/s3cret.lua\"", "lib", secret.clone()),
+            ("command", "entrypoint = \"./run.sh --fast\"", "run.sh", "${secret}/s3cret.lua"),
+            ("tool", "[[tools]]\nname = \"t\"\ncommand = \"./t.sh\"", "t.sh", "${secret}/s3cret.lua"),
+            ("skills", "skills_dir = \"skills\"", "skills", secret.clone()),
+            ("mcp", "mcp_config = \"mcp.json\"", "mcp.json", "${secret}/s3cret.lua"),
+            ("dangling", "mcp_config = \"mcp.json\"", "mcp.json", "${secret}/later.json"),
+        ] {
+            put_extension(root, id, "id = \"${id}\"\n${rest}")?
+            std.sys.Fs.symlink(target, "${root}/${id}/${link}")?
+            assert check_extension("${root}/${id}", td.path(), "", store.ExtensionsConfig {}) is .Err(e) && e.message.contains("leaves the extension's directory")
+        }
+        std.sys.Fs.symlink("${secret}/s3cret.lua", "${root}/single.lua")?
+        let scan = scan_extensions("", td.path(), store.ExtensionsConfig {})
+        assert scan.extensions.is_empty() && scan.skipped.len() == 9u64
+
+        // Links that stay inside are fine, and so is a link to the whole extension.
+        put_extension(td.path(), "dev", "id = \"dev\"\nkind = \"lua\"\nentrypoint = \"main.lua\"\nskills_dir = \"skills\"")?
+        put_file("${td.path()}/dev/real.lua", "x = 1")?
+        put_file("${td.path()}/dev/docs/a.md", "a")?
+        std.sys.Fs.symlink("real.lua", "${td.path()}/dev/main.lua")?
+        std.sys.Fs.symlink("docs", "${td.path()}/dev/skills")?
+        std.sys.Fs.symlink("${td.path()}/dev", "${root}/dev")?
+        assert ids_of(discover_extensions("", td.path(), store.ExtensionsConfig {})) == ["dev"]
+        assert check_extension("dev", td.path(), "", store.ExtensionsConfig {})?.id == "dev"
+    }
+}
+
 test "a tool that two extensions want goes to the later one, and one that is disabled to neither" {
     let builtin = [ToolSpec { name: n.clone(), description: n.clone(), params_json: "{}" } for n in ["bash", "read_file"]]
     let first = overriding("first", "read_file", PluginToolDef { name: "a", command: "a" })

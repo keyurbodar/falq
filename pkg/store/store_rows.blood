@@ -139,6 +139,14 @@ pub struct MachineRow {
     pub updated_at: i64 = 0i64
 }
 
+/// How much of a routine's output is kept.
+pub const ROUTINE_OUTPUT_MAX_BYTES: u64 = 8192u64
+
+/// `output` cut to [[ROUTINE_OUTPUT_MAX_BYTES]], never inside a character.
+priv fn bounded_routine_output(output: str) -> str {
+    if output.len() <= ROUTINE_OUTPUT_MAX_BYTES { output.clone() } else { output[0u64..output.floor_char_boundary(ROUTINE_OUTPUT_MAX_BYTES)].clone() }
+}
+
 @derive(std.Json, Eq, Show)
 pub struct RoutineRow {
     pub id: str
@@ -154,6 +162,8 @@ pub struct RoutineRow {
     pub thread_id: str = ""
     /// Minutes east of UTC (e.g., `-480` for PST, `330` for IST, `0` for UTC).
     pub timezone_offset_min: i64 = 0i64
+    /// The start of the output the routine last acted on, at most [[ROUTINE_OUTPUT_MAX_BYTES]].
+    pub last_output: str = ""
 }
 
 @derive(std.Json, Eq, Show)

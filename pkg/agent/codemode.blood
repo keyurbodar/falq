@@ -390,6 +390,8 @@ priv struct LuaRunState {
     priv calls: Vec<CodemodeCallRecord> = []
     /// Each value as JSON, so that one the program never touches is handed back as it came.
     priv store: std.BTreeMap<str, str>
+    /// The [[store_bytes]] of `store`.
+    priv store_bytes: u64
     /// The JSON given to `exit`, once called.
     priv exited: Option<str> = .None
 }
@@ -407,10 +409,36 @@ priv fn LuaRunState.emit(mut st: LuaRunState, line: str) {
     st.truncated = st.truncated || cut
 }
 
-priv fn store_overflow(store: std.BTreeMap<str, str>) -> bool {
+/// The size of all keys and values.
+priv fn store_bytes(store: std.BTreeMap<str, str>) -> u64 {
     let bytes = 0u64
     store.for_each { k, v => bytes += k.len() + v.len() }
-    store.len() > MAX_CODEMODE_STORE_ENTRIES || bytes > MAX_CODEMODE_STORE_BYTES
+    bytes
+}
+
+priv fn store_overflow(entries: u64, bytes: u64) -> bool {
+    entries > MAX_CODEMODE_STORE_ENTRIES || bytes > MAX_CODEMODE_STORE_BYTES
+}
+
+/// Sets `key`, unless that would overflow the store; answers whether it did.
+priv fn LuaRunState.put(mut st: LuaRunState, key: str, value: str) -> bool {
+    let (entries, bytes) = match st.store.get_view(key) {
+        .Some(old) => (st.store.len(), st.store_bytes - old.len() + value.len())
+        .None => (st.store.len() + 1u64, st.store_bytes + key.len() + value.len())
+    }
+    if store_overflow(entries, bytes) {
+        return false
+    }
+    st.store.insert(key.clone(), value.clone())
+    st.store_bytes = bytes
+    true
+}
+
+/// Removes `key`; answers whether it was there.
+priv fn LuaRunState.del(mut st: LuaRunState, key: str) -> bool {
+    let .Some(old) = st.store.remove(key) else { return false }
+    st.store_bytes -= key.len() + old.len()
+    true
 }
 
 priv fn store_overflow_message() -> str {
@@ -427,7 +455,7 @@ priv fn parse_codemode_store(store_json: str) -> std.BTreeMap<str, str> fails { 
     for i in 0u64..keys.len() {
         store.insert(keys[i].clone(), values[i].encode())
     }
-    if store_overflow(store) {
+    if store_overflow(store.len(), store_bytes(store)) {
         fail codemode_error(store_overflow_message())
     }
     store
@@ -499,13 +527,9 @@ priv layer CodemodeLuaHost(
             "__store" => {
                 let key = lua_str_arg("store", args, 0u64)?
                 let value = lua_json_encode(args[1u64..])?[0u64].to_str() ?? "null"
-                std.sync.Shared.with_mutex<LuaRunState, ()>(state) { mut st =>
-                    let next = st.store.clone()
-                    next.insert(key, value)
-                    if store_overflow(next) {
-                        fail lua.Error.host(store_overflow_message())
-                    }
-                    st.store = next
+                let kept = std.sync.Shared.with_mutex<LuaRunState, bool>(state) { mut st => st.put(key, value) }
+                if !kept {
+                    fail lua.Error.host(store_overflow_message())
                 }
                 []
             }
@@ -516,7 +540,7 @@ priv layer CodemodeLuaHost(
             }
             "__del" => {
                 let key = lua_str_arg("del", args, 0u64)?
-                [.Bool(std.sync.Shared.with_mutex<LuaRunState, bool>(state) { mut st => st.store.remove(key).is_some() })]
+                [.Bool(std.sync.Shared.with_mutex<LuaRunState, bool>(state) { mut st => st.del(key) })]
             }
             "__text" => {
                 let parts: Vec<str> = []
@@ -621,7 +645,9 @@ pub fn run_codemode_lua(req: CodemodeLuaRequest) -> CodemodeResult needs { std.t
     let budget_ms = std.num.min<u64>(asked, MAX_CODEMODE_TIMEOUT_MS)
     let deadline_ns = std.sys.Clock.now() + budget_ms * 1000000u64
     let vm = new_sandboxed_lua_vm(req.limits)?
-    let state = std.sync.Shared.new_mutex<LuaRunState>(LuaRunState { store: parse_codemode_store(req.store_json)? })
+    let held = parse_codemode_store(req.store_json)?
+    let held_bytes = store_bytes(held)
+    let state = std.sync.Shared.new_mutex<LuaRunState>(LuaRunState { store: held, store_bytes: held_bytes })
     defer std.sync.Shared.release_mutex<LuaRunState>(move state)
     let ran: Result<str, lua.Error> = provide { CodemodeLuaHost(state, deadline_ns, budget_ms, req.max_tool_calls) } {
         try eval_codemode_lua(mut vm, req)

@@ -134,42 +134,6 @@ test "parse_plugin_toml rejects bad ids, escaping commands, and values of the wr
     }
 }
 
-priv fn put_plugin_file(root: str, dir: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let at = "${plugins_dir(root)}/${dir}"
-    std.sys.Fs.make_dir_all(at)?
-    std.sys.write_text("${at}/plugin.toml", text)?
-}
-
-test "discover_plugins finds user and workspace plugins, blocks workspace shadowing of user ids, and survives broken files" {
-    provide { std.sys.Host } {
-        let td = std.r#test.TempDir.with_prefix("falq plugins")?
-        defer { td.close() ?? () }
-        let home = "${td.path()}/home"
-        let cwd = "${td.path()}/work"
-        assert discover_plugins(cwd, home).is_empty() && discover_plugins("", "").is_empty()
-        put_plugin_file(home, "b-shared", "id = \"shared\"\nversion = \"1\"")?
-        put_plugin_file(home, "a-user", "id = \"user\"")?
-        put_plugin_file(home, "broken", "id = \"broken")?
-        put_plugin_file(home, "bad-id", "id = \"a:b\"")?
-        std.sys.Fs.make_dir_all("${plugins_dir(home)}/no-file")?
-        std.sys.write_text("${plugins_dir(home)}/stray.txt", "x")?
-        std.sys.Fs.make_dir_all("${plugins_dir(home)}/binary")?
-        std.sys.Fs.write_atomic("${plugins_dir(home)}/binary/plugin.toml", [255u8, 254u8])?
-        put_plugin_file(cwd, "mine", "id = \"mine\"\nentrypoint = \"./hook.sh\"")?
-        put_plugin_file(cwd, "shared", "id = \"shared\"\nversion = \"2\"")?
-
-        let found = discover_plugins(cwd, home)
-        assert ["${p.id}@${p.version}:${p.source}" for p in found] == ["user@0.1.0:user", "shared@1:user", "mine@0.1.0:workspace"]
-        assert ["${p.id}@${p.version}:${p.source}" for p in discover_plugins("", home)] == ["user@0.1.0:user", "shared@1:user"]
-
-        // The directory's name has a space, and the hook still runs.
-        let hook = "${plugins_dir(cwd)}/mine/hook.sh"
-        std.sys.write_text(hook, "#!/bin/sh\necho ran\n")?
-        assert run_bash("chmod +x '${hook}'", "", 5000u64)?.is_empty()
-        assert exec_plugin_entrypoint(found[2].entrypoint, "{}", 5000u64)? == "ran"
-    }
-}
-
 test "merge_plugins keeps the dotfile order and lets a stored plugin replace or disable one of its id" {
     let dot = [PluginManifest { id: "a", name: "dot a" }, PluginManifest { id: "b", name: "dot b", tools: [PluginToolDef { name: "t", command: "true" }] }]
     let stored = [PluginManifest { id: "z", name: "z" }, PluginManifest { id: "b", name: "off b", enabled: false, tools: [PluginToolDef { name: "t", command: "true" }] }]

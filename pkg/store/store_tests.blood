@@ -202,10 +202,45 @@ test "opening a database from an older release adds the routine and turn columns
             let db = Store.open(path)?
             defer { db.close() }
             let rs = db.list_routines()?
-            assert rs.len() == 1u64 && rs[0].name == "nightly" && rs[0].watch_cmd.is_empty() && rs[0].thread_id.is_empty()
+            assert rs.len() == 1u64 && rs[0].name == "nightly" && rs[0].watch_cmd.is_empty() && rs[0].thread_id.is_empty() && rs[0].last_output.is_empty()
             let ts = db.list_incomplete_turns()?
             assert ts.len() == 1u64 && ts[0].options_json == "{}"
         }
+    }
+}
+
+test "a routine keeps the start of the output it last acted on, cut between characters" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-routine-output")?
+        defer { td.close() ?? () }
+        let path = "${td.path()}/r.db"
+        {
+            let db = Store.open(path)?
+            defer { db.close() }
+            db.upsert_routine(RoutineRow { id: "r", name: "nightly", prompt: "check" })?
+            assert db.list_routines()?[0].last_output == ""
+            db.set_routine_hash("r", "h1", 5i64, "it's \"green\"\n")?
+        }
+        let db = Store.open(path)?
+        defer { db.close() }
+        let kept = db.list_routines()?[0].clone()
+        assert kept == RoutineRow { id: "r", name: "nightly", prompt: "check", last_hash: "h1", updated_at: 5i64, last_output: "it's \"green\"\n" }
+        // Saving the row again keeps it, and so does a run that ends.
+        db.upsert_routine(kept)?
+        db.record_routine_result("r", true, 6i64)?
+        assert db.list_routines()?[0].last_output == kept.last_output
+        let full = "x".repeat(ROUTINE_OUTPUT_MAX_BYTES)
+        // The two bytes of the last character lie on both sides of the limit.
+        let split = "${"x".repeat(ROUTINE_OUTPUT_MAX_BYTES - 1u64)}\u{e9}"
+        for (given, want) in [(full.clone(), full.clone()), ("${full}y", full.clone()), (split, "x".repeat(ROUTINE_OUTPUT_MAX_BYTES - 1u64))] {
+            db.set_routine_hash("r", "h2", 7i64, given)?
+            assert db.list_routines()?[0].last_output == want
+            db.upsert_routine(RoutineRow { last_output: given.clone(), ..kept.clone() })?
+            assert db.list_routines()?[0].last_output == want
+        }
+        db.set_routine_hash("r", "h3", 8i64)?
+        let bare = db.list_routines()?[0].clone()
+        assert bare.last_hash == "h3" && bare.last_output == ""
     }
 }
 

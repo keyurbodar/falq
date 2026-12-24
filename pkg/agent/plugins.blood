@@ -319,13 +319,22 @@ priv fn parse_plugin_tool(t: toml.Value, plugin_id: str, kind: str, plugin_dir: 
     }
 }
 
-/// Reads the text of a `plugin.toml` that lies in `plugin_dir`.
-pub fn parse_plugin_toml(raw: str, plugin_dir: str) -> PluginManifest fails { CommandError } {
-    let root = try {
+/// The parsed text of a manifest that lies in `dir`.
+priv fn parse_manifest_text(raw: str, dir: str) -> toml.Value fails { CommandError } {
+    try {
         toml.parse(raw)?
     } catch {
-        toml.Error { line, msg, .. } => fail manifest_error(plugin_dir, "line ${line}: ${msg}")
+        toml.Error { line, msg, .. } => fail manifest_error(dir, "line ${line}: ${msg}")
     }
+}
+
+/// Reads the text of a `plugin.toml` that lies in `plugin_dir`.
+pub fn parse_plugin_toml(raw: str, plugin_dir: str) -> PluginManifest fails { CommandError } {
+    parse_plugin_toml_value(parse_manifest_text(raw, plugin_dir)?, plugin_dir)?
+}
+
+/// [[parse_plugin_toml]] for text that is parsed already.
+pub fn parse_plugin_toml_value(root: toml.Value, plugin_dir: str) -> PluginManifest fails { CommandError } {
     let id = manifest_str(root, "id", "", plugin_dir)?
     if !is_plugin_id(id) {
         fail manifest_error(plugin_dir, "'id' must be non-empty, without ':', '/', '..', '=', '__' or whitespace")
@@ -388,37 +397,6 @@ priv fn put_plugin(mut out: Vec<PluginManifest>, m: PluginManifest) {
 /// Where a user's or a workspace's plugins lie, one directory each.
 pub fn plugins_dir(root: str) -> str {
     std.path.join(root, ".falq/plugins")
-}
-
-/// The plugins in `<home>/.falq/plugins` (`source: "user"`), then those in `<cwd>/.falq/plugins` (`source: "workspace"`).
-/// A workspace plugin cannot shadow a user plugin of the same id (preventing untrusted repos from replacing user guards
-/// or inheriting user vault secrets). Each directory is read in name order; missing or malformed files are skipped.
-pub fn discover_plugins(cwd: str, home: str) -> Vec<PluginManifest> needs { std.sys.Fs } {
-    let out: Vec<PluginManifest> = []
-    let sources: Vec<(str, str)> = [(home.clone(), "user"), (cwd.clone(), "workspace")]
-    for pair in sources {
-        let (root, src) = pair
-        if root.is_empty() {
-            continue
-        }
-        let dir = plugins_dir(root)
-        let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => continue }
-        for e in entries {
-            let plugin_dir = std.path.join(dir, e.name)
-            let raw = std.sys.Fs.read_text(std.path.join(plugin_dir, PLUGIN_FILE)) catch {
-                std.sys.IoError { .. } => continue
-                std.Malformed { .. } => continue
-            }
-            if (try parse_plugin_toml(raw, plugin_dir)) is .Ok(m) {
-                let tagged = PluginManifest { source: src.clone(), ..m }
-                if src == "workspace" && out.any({ existing => existing.id == tagged.id }) {
-                    continue
-                }
-                put_plugin(mut out, tagged)
-            }
-        }
-    }
-    out
 }
 
 /// `dotfile` in its order, then the `stored` plugins it lacks. A stored plugin replaces the dotfile one of its id, so
@@ -691,9 +669,23 @@ pub struct LuaPluginHealth {
     pub last_error: str
 }
 
-/// One plugin: the last version of its script that loaded, and how its hooks fared with it. A version is a script
-/// with its settings.
+/// What tells one version of a script from the next without reading it.
+@derive(Eq, Show, Copy)
+priv struct LuaScriptStamp {
+    pub mtime_ns: i64
+    /// Also changes when an edit puts the old `mtime` back.
+    pub ctime_ns: i64
+    pub size: u64
+    pub inode: u64
+    pub dev: u64
+    pub settings_hash: u64
+}
+
+/// One plugin: the last version of its script that loaded. A version is a script with its settings. Its lock is held
+/// while the script runs.
 priv struct LuaPluginState {
+    /// Of the version tried last, as `tried_hash` is.
+    pub tried_stamp: Option<LuaScriptStamp> = .None
     /// Of the version tried last, whether or not it loaded.
     pub tried_hash: Option<u64> = .None
     pub last_good_hash: Option<u64> = .None
@@ -701,6 +693,14 @@ priv struct LuaPluginState {
     pub last_good_settings: str = ""
     /// `.None` while a call runs, and after one that hit a limit.
     pub last_good_vm: Option<lua.Vm> = .None
+}
+
+/// How the hooks of one plugin fared. Its lock is never held while a script runs, so that [[LuaPluginPool.health]] and
+/// [[LuaPluginPool.reset_breaker]] do not wait for one.
+@derive(Eq, Show)
+priv struct LuaPluginRecord {
+    /// Whether the version tried last loaded.
+    pub loaded: bool = false
     pub last_error: str = ""
     pub consecutive_failures: u64 = 0u64
     pub breaker_open: bool = false
@@ -711,6 +711,13 @@ priv linear struct LuaPluginSlot {
     pub entrypoint: str
     pub last_used: u64
     pub state: std.sync.Shared<std.sync.Mutex<LuaPluginState>>
+    pub record: std.sync.Shared<std.sync.Mutex<LuaPluginRecord>>
+}
+
+/// What one call holds of a [[LuaPluginSlot]].
+priv linear struct LuaPluginParts {
+    pub state: std.sync.Shared<std.sync.Mutex<LuaPluginState>>
+    pub record: std.sync.Shared<std.sync.Mutex<LuaPluginRecord>>
 }
 
 priv struct LuaPluginSlots {
@@ -744,57 +751,58 @@ pub fn LuaPluginPool.close(move pool: LuaPluginPool) {
 }
 
 priv fn LuaPluginSlot.close(move slot: LuaPluginSlot) {
-    let LuaPluginSlot { state, .. } = move slot
+    let LuaPluginSlot { state, record, .. } = move slot
     std.sync.Shared.release_mutex<LuaPluginState>(move state)
+    std.sync.Shared.release_mutex<LuaPluginRecord>(move record)
 }
 
-/// How the plugin fares; `.None` when it has not run yet.
+/// How the plugin fares, without waiting for a call that runs; `.None` when it has not run yet.
 pub fn LuaPluginPool.health(pool: LuaPluginPool, plugin_id: str) -> Option<LuaPluginHealth> {
-    let .Some(state) = pool.find_state(plugin_id) else { return .None }
-    defer std.sync.Shared.release_mutex<LuaPluginState>(move state)
-    .Some(std.sync.Shared.with_mutex<LuaPluginState, LuaPluginHealth>(state) { mut st =>
+    let .Some(record) = pool.find_record(plugin_id) else { return .None }
+    defer std.sync.Shared.release_mutex<LuaPluginRecord>(move record)
+    .Some(std.sync.Shared.with_mutex<LuaPluginRecord, LuaPluginHealth>(record) { mut rec =>
         LuaPluginHealth {
             plugin_id: plugin_id.clone(),
-            healthy: !st.breaker_open && st.consecutive_failures == 0u64 && st.last_good_hash.is_some() && st.tried_hash == st.last_good_hash,
-            breaker_open: st.breaker_open,
-            consecutive_failures: st.consecutive_failures,
-            last_error: st.last_error.clone(),
+            healthy: !rec.breaker_open && rec.consecutive_failures == 0u64 && rec.loaded,
+            breaker_open: rec.breaker_open,
+            consecutive_failures: rec.consecutive_failures,
+            last_error: rec.last_error.clone(),
         }
     })
 }
 
-/// Lets the hooks of a plugin whose breaker opened run again.
+/// Lets the hooks of a plugin whose breaker opened run again, without waiting for a call that runs.
 pub fn LuaPluginPool.reset_breaker(pool: LuaPluginPool, plugin_id: str) {
-    let .Some(state) = pool.find_state(plugin_id) else { return }
-    defer std.sync.Shared.release_mutex<LuaPluginState>(move state)
-    std.sync.Shared.with_mutex<LuaPluginState, ()>(state) { mut st =>
-        st.consecutive_failures = 0u64
-        st.breaker_open = false
+    let .Some(record) = pool.find_record(plugin_id) else { return }
+    defer std.sync.Shared.release_mutex<LuaPluginRecord>(move record)
+    std.sync.Shared.with_mutex<LuaPluginRecord, ()>(record) { mut rec =>
+        rec.consecutive_failures = 0u64
+        rec.breaker_open = false
     }
 }
 
-/// The plugin of that id used last.
-priv fn LuaPluginPool.find_state(pool: LuaPluginPool, plugin_id: str) -> Option<std.sync.Shared<std.sync.Mutex<LuaPluginState>>> {
-    std.sync.Shared.with_mutex<LuaPluginSlots, Option<std.sync.Shared<std.sync.Mutex<LuaPluginState>>>>(pool.plugins) { mut held =>
+/// The record of the plugin of that id used last.
+priv fn LuaPluginPool.find_record(pool: LuaPluginPool, plugin_id: str) -> Option<std.sync.Shared<std.sync.Mutex<LuaPluginRecord>>> {
+    std.sync.Shared.with_mutex<LuaPluginSlots, Option<std.sync.Shared<std.sync.Mutex<LuaPluginRecord>>>>(pool.plugins) { mut held =>
         let best: Option<u64> = .None
         for i in 0u64..held.slots.len() {
             if held.slots[i].plugin_id == plugin_id && (best is .None || best is .Some(b) && held.slots[i].last_used > held.slots[b].last_used) {
                 best = .Some(i)
             }
         }
-        if best is .Some(at) { .Some(held.slots[at].state.share()) } else { .None }
+        if best is .Some(at) { .Some(held.slots[at].record.share()) } else { .None }
     }
 }
 
-/// The state of `plugin`, made when there is none yet.
-priv fn LuaPluginPool.open_state(pool: LuaPluginPool, plugin: PluginManifest) -> std.sync.Shared<std.sync.Mutex<LuaPluginState>> {
-    std.sync.Shared.with_mutex<LuaPluginSlots, std.sync.Shared<std.sync.Mutex<LuaPluginState>>>(pool.plugins) { mut held =>
+/// The state and the record of `plugin`, made when there are none yet.
+priv fn LuaPluginPool.open_slot(pool: LuaPluginPool, plugin: PluginManifest) -> LuaPluginParts {
+    std.sync.Shared.with_mutex<LuaPluginSlots, LuaPluginParts>(pool.plugins) { mut held =>
         held.uses += 1u64
         let oldest: u64 = 0u64
         for i in 0u64..held.slots.len() {
             if held.slots[i].plugin_id == plugin.id && held.slots[i].entrypoint == plugin.entrypoint {
                 held.slots[i].last_used = held.uses
-                return held.slots[i].state.share()
+                return LuaPluginParts { state: held.slots[i].state.share(), record: held.slots[i].record.share() }
             }
             if held.slots[i].last_used < held.slots[oldest].last_used {
                 oldest = i
@@ -806,8 +814,9 @@ priv fn LuaPluginPool.open_state(pool: LuaPluginPool, plugin: PluginManifest) ->
             }
         }
         let state = std.sync.Shared.new_mutex<LuaPluginState>(LuaPluginState {})
-        let mine = state.share()
-        held.slots.push(LuaPluginSlot { plugin_id: plugin.id.clone(), entrypoint: plugin.entrypoint.clone(), last_used: held.uses, state: move state })
+        let record = std.sync.Shared.new_mutex<LuaPluginRecord>(LuaPluginRecord {})
+        let mine = LuaPluginParts { state: state.share(), record: record.share() }
+        held.slots.push(LuaPluginSlot { plugin_id: plugin.id.clone(), entrypoint: plugin.entrypoint.clone(), last_used: held.uses, state: move state, record: move record })
         move mine
     }
 }
@@ -867,19 +876,24 @@ priv fn LuaPluginPool.call_first(
     let args = [json_to_lua(payload)]
     let host_calls = std.sync.Shared.new_atomic<u64>(0u64)
     defer std.sync.Shared.release_atomic<u64>(move host_calls)
-    let state = pool.open_state(plugin)
+    let LuaPluginParts { state, record } = pool.open_slot(plugin)
     defer std.sync.Shared.release_mutex<LuaPluginState>(move state)
+    defer std.sync.Shared.release_mutex<LuaPluginRecord>(move record)
     provide { LuaPluginHost(plugin.id.clone(), vault_env.clone(), host_calls) } {
         std.sync.Shared.with_mutex<LuaPluginState, Option<str>>(state) { mut st =>
+            let skipped = false
             let ran: Result<Option<str>, CommandError> = try {
-                st.refresh(plugin, is_hook)?
-                if is_hook && st.breaker_open {
-                    fail lua_plugin_error(plugin, "skipped after ${st.consecutive_failures} failures in a row: ${st.last_error}")
+                refresh_lua_plugin(mut st, plugin, is_hook, record)?
+                let so_far = lua_plugin_record(record)
+                if is_hook && so_far.breaker_open {
+                    skipped = true
+                    fail lua_plugin_error(plugin, "skipped after ${so_far.consecutive_failures} failures in a row: ${so_far.last_error}")
                 }
                 st.call(plugin, names, args, is_hook)?
             }
-            if is_hook && !st.breaker_open {
-                st.record(ran)
+            // A skipped call is no failure, even when the breaker was reset since.
+            if is_hook && !skipped {
+                record_hook_call(record, ran)
             }
             match ran {
                 .Ok(answer) => answer
@@ -889,26 +903,71 @@ priv fn LuaPluginPool.call_first(
     }
 }
 
-/// Counts how a hook call went.
-priv fn LuaPluginState.record(mut st: LuaPluginState, ran: Result<Option<str>, CommandError>) {
-    match ran {
-        .Ok(_) => { st.consecutive_failures = 0u64 }
-        .Err(e) => {
-            st.last_error = e.message.clone()
-            st.consecutive_failures += 1u64
-            st.breaker_open = st.consecutive_failures >= PLUGIN_BREAKER_THRESHOLD
+priv fn lua_plugin_record(record: std.sync.Shared<std.sync.Mutex<LuaPluginRecord>>) -> LuaPluginRecord {
+    std.sync.Shared.with_mutex<LuaPluginRecord, LuaPluginRecord>(record) { mut rec => rec.clone() }
+}
+
+/// Counts how a hook call went, unless the breaker is open.
+priv fn record_hook_call(record: std.sync.Shared<std.sync.Mutex<LuaPluginRecord>>, ran: Result<Option<str>, CommandError>) {
+    std.sync.Shared.with_mutex<LuaPluginRecord, ()>(record) { mut rec =>
+        if !rec.breaker_open {
+            match ran {
+                .Ok(_) => { rec.consecutive_failures = 0u64 }
+                .Err(e) => {
+                    rec.last_error = e.message.clone()
+                    rec.consecutive_failures += 1u64
+                    rec.breaker_open = rec.consecutive_failures >= PLUGIN_BREAKER_THRESHOLD
+                }
+            }
         }
     }
 }
 
-/// Loads the script when it or its settings changed, or while none has loaded yet. When that fails and an earlier
-/// version did load, only `last_error` tells.
-priv fn LuaPluginState.refresh(mut st: LuaPluginState, plugin: PluginManifest, is_hook: bool) needs { std.sys.Fs, std.sys.Random, lua.Host } fails { CommandError } {
-    let script = std.sys.Fs.read_regular_bounded(plugin.entrypoint, LUA_PLUGIN_MAX_BYTES) catch {
+/// The file that the script at `path` is, links followed. Fails for a link that leads out of the directory it lies in;
+/// the directory itself may be reached through one.
+priv fn contained_script(path: str) -> str needs { std.sys.Fs } fails { CommandError } {
+    let (dir, real) = try {
+        (std.path.resolve(std.path.parent(path)?)?, std.path.resolve(path)?)
+    } catch {
+        std.sys.IoError { .. } | NotFound { .. } => fail manifest_error(path, "cannot read ${path}")
+    }
+    if !std.path.is_under_in(std.path.host_flavor(), real, dir) {
+        fail manifest_error(path, "${path} is a symlink that leaves its directory")
+    }
+    real
+}
+
+/// Loads the script when it or its settings changed, or while none has loaded yet, and reads it only when its
+/// [[LuaScriptStamp]] says it may have. When that fails and an earlier version did load, only `last_error` tells.
+priv fn refresh_lua_plugin(
+    mut st: LuaPluginState,
+    plugin: PluginManifest,
+    is_hook: bool,
+    record: std.sync.Shared<std.sync.Mutex<LuaPluginRecord>>,
+) needs { std.sys.Fs, std.sys.Random, lua.Host } fails { CommandError } {
+    let path = contained_script(plugin.entrypoint) catch { CommandError { message, .. } => fail lua_plugin_error(plugin, message) }
+    let settings_hash = std.hash.xxh64(plugin.settings_json, 0u64)
+    let given_up = st.last_good_chunk is .Some(_) || (is_hook && lua_plugin_record(record).breaker_open)
+    // Taken before the script is read, so that an edit in between is seen next time.
+    let (stamp, script) = try {
+        let at = std.sys.Fs.stat(path)?
+        let stamp = LuaScriptStamp {
+            mtime_ns: at.modified.ns,
+            ctime_ns: at.changed.ns,
+            size: at.len,
+            inode: at.inode,
+            dev: at.dev,
+            settings_hash: settings_hash,
+        }
+        if given_up && st.tried_stamp == .Some(stamp) {
+            return
+        }
+        (stamp, std.sys.Fs.read_regular_bounded_nofollow(path, LUA_PLUGIN_MAX_BYTES)?)
+    } catch {
         std.sys.IoError { .. } => fail lua_plugin_error(plugin, "cannot read ${plugin.entrypoint}")
     }
-    let hash: Option<u64> = .Some(std.hash.xxh64(script, std.hash.xxh64(plugin.settings_json, 0u64)))
-    let given_up = st.last_good_chunk is .Some(_) || (is_hook && st.breaker_open)
+    st.tried_stamp = .Some(stamp)
+    let hash: Option<u64> = .Some(std.hash.xxh64(script, settings_hash))
     if hash == st.tried_hash && given_up {
         return
     }
@@ -930,17 +989,21 @@ priv fn LuaPluginState.refresh(mut st: LuaPluginState, plugin: PluginManifest, i
                 st.last_good_hash = hash
             }
             .Err(why) => {
-                if st.last_good_chunk is .None {
+                let first = st.last_good_chunk is .None
+                std.sync.Shared.with_mutex<LuaPluginRecord, ()>(record) { mut rec =>
+                    rec.loaded = false
+                    if !first {
+                        rec.last_error = why.clone()
+                    }
+                }
+                if first {
                     fail lua_plugin_error(plugin, why)
                 }
-                st.last_error = why
                 return
             }
         }
     }
-    st.last_error = ""
-    st.consecutive_failures = 0u64
-    st.breaker_open = false
+    std.sync.Shared.with_mutex<LuaPluginRecord, ()>(record) { mut rec => rec = LuaPluginRecord { loaded: true } }
 }
 
 /// Calls the first function of `names` that the last good version defines.

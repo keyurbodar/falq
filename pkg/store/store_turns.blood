@@ -332,16 +332,17 @@ pub fn Store.upsert_routine(mut s: Store, r: RoutineRow) needs { std.sys.Fs } fa
         sql_text(r.watch_cmd),
         sql_text(r.thread_id),
         .Int(r.timezone_offset_min),
+        sql_text(bounded_routine_output(r.last_output)),
     ]
     let _ = s.db.exec_params(
-        "INSERT OR REPLACE INTO routines (id, name, schedule, machine_id, prompt, last_hash, enabled, consecutive_failures, updated_at, watch_cmd, thread_id, timezone_offset_min) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT OR REPLACE INTO routines (id, name, schedule, machine_id, prompt, last_hash, enabled, consecutive_failures, updated_at, watch_cmd, thread_id, timezone_offset_min, last_output) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         params.view_of(),
     )?
 }
 
 pub fn Store.list_routines(mut s: Store) -> Vec<RoutineRow> needs { std.sys.Fs } fails { bsqlite.Error } {
     let rs = s.db.query_params(
-        "SELECT id, name, schedule, machine_id, prompt, last_hash, enabled, consecutive_failures, updated_at, watch_cmd, thread_id, timezone_offset_min FROM routines ORDER BY updated_at DESC",
+        "SELECT id, name, schedule, machine_id, prompt, last_hash, enabled, consecutive_failures, updated_at, watch_cmd, thread_id, timezone_offset_min, last_output FROM routines ORDER BY updated_at DESC",
         [],
     )?
     let out: Vec<RoutineRow> = Vec.with_capacity(rs.rows.len())
@@ -360,15 +361,17 @@ pub fn Store.list_routines(mut s: Store) -> Vec<RoutineRow> needs { std.sys.Fs }
             watch_cmd: val_text(vals[9]),
             thread_id: val_text(vals[10]),
             timezone_offset_min: val_int(vals[11]),
+            last_output: val_text(vals[12]),
         })
     }
     out
 }
 
-/// Remembers the output a routine last acted on, leaving user-edited fields alone.
-pub fn Store.set_routine_hash(mut s: Store, id: str, last_hash: str, now_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [sql_text(last_hash), .Int(now_ms), sql_text(id)]
-    let _ = s.db.exec_params("UPDATE routines SET last_hash = ?, updated_at = ? WHERE id = ?", params.view_of())?
+/// Remembers the output a routine last acted on, as its hash and its first [[ROUTINE_OUTPUT_MAX_BYTES]], leaving
+/// user-edited fields alone. Without `last_output` the one kept before is cleared, since it is not what the hash is of.
+pub fn Store.set_routine_hash(mut s: Store, id: str, last_hash: str, now_ms: i64, last_output: str = "") needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(last_hash), sql_text(bounded_routine_output(last_output)), .Int(now_ms), sql_text(id)]
+    let _ = s.db.exec_params("UPDATE routines SET last_hash = ?, last_output = ?, updated_at = ? WHERE id = ?", params.view_of())?
 }
 
 /// Records how a routine run ended. A failure also clears `last_hash`, so the next due tick retries

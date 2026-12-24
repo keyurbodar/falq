@@ -224,6 +224,20 @@ test "output and store are capped" {
         let many = run_lua("for i = 1, 100 do local ok, e = pcall(store, 'k' .. i, i) if not ok then return { i, e } end end")?
         assert many.value_json == "[63,\"the store holds at most 64 entries and 65536 bytes\"]"
         assert run_lua("return pcall(store, 'big', ('x'):rep(70000))")?.value_json == "false"
+        // Replacing or deleting a value gives its bytes back, a refused one leaves the old, and a full store still takes a new value for a key it has.
+        let swaps = """
+            local half = ('x'):rep(32000)
+            store('a', half) store('b', half)
+            for _ = 1, 20 do store('a', half) end
+            local full = pcall(store, 'c', half)
+            local grown = pcall(store, 'a', half .. half)
+            local kept = #load('a')
+            del('b') store('c', half) del('c') del('a')
+            for i = 1, 62 do store('k' .. i, i) end
+            store('k1', 'again')
+            return { full, grown, kept, load('k1'), (pcall(store, 'k63', 1)) }
+            """
+        assert run_lua(swaps)?.value_json == "[false,false,32000,\"again\",false]"
     }
 }
 
@@ -420,6 +434,102 @@ test "failing tool calls do not switch off a plugin's hooks, and a script that n
         assert (try pool.call_hook(broken, "x", "{}", [])) is .Err(e) && e.message.contains("skipped")
         std.sys.write_text("${td.path()}/broken.lua", "function on_event() return 2 end")?
         assert pool.call_hook(broken, "x", "{}", [])? == "2"
+    }
+}
+
+test "a script is read again only when its file or its settings changed" {
+    provide { std.sys.Host, PluginKv.None, ExtensionHost.None } {
+        let td = std.r#test.TempDir.with_prefix("falq lua stat")?
+        defer { td.close() ?? () }
+        let p = lua_plugin(td.path(), "function on_event() return 1 end")?
+        let record = std.sync.Shared.new_mutex<LuaPluginRecord>(LuaPluginRecord {})
+        defer std.sync.Shared.release_mutex<LuaPluginRecord>(move record)
+        let host_calls = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic<u64>(move host_calls)
+        provide { LuaPluginHost("p", [], host_calls) } {
+            let st = LuaPluginState {}
+            refresh_lua_plugin(mut st, p, true, record)?
+            let real = st.tried_hash
+            assert real.is_some() && lua_plugin_record(record).loaded
+            // Only a script that is read has its hash taken, which would replace this one.
+            st.tried_hash = .Some(0u64)
+            refresh_lua_plugin(mut st, p, true, record)?
+            assert st.tried_hash == .Some(0u64)
+            refresh_lua_plugin(mut st, PluginManifest { settings_json: "{\"a\":1}", ..p.clone() }, true, record)?
+            assert st.tried_hash != .Some(0u64) && st.tried_hash != real
+            let _ = lua_plugin(td.path(), "function on_event() return 22 end")?
+            refresh_lua_plugin(mut st, p, true, record)?
+            assert st.tried_hash == st.last_good_hash && st.tried_hash != real
+        }
+    }
+}
+
+test "a script that is a symlink runs from its own directory only, and its target's edits are seen" {
+    provide { std.sys.Host, PluginKv.None, ExtensionHost.None } {
+        let td = std.r#test.TempDir.with_prefix("falq lua link")?
+        defer { td.close() ?? () }
+        let dir = "${td.path()}/ext"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("${td.path()}/secret.lua", "function on_event() return 's3cret' end")?
+        std.sys.Fs.symlink("${td.path()}/secret.lua", "${dir}/out.lua")?
+        std.sys.Fs.symlink("../secret.lua", "${dir}/up.lua")?
+        std.sys.write_text("${dir}/real.lua", "function on_event() return 1 end")?
+        std.sys.Fs.symlink("real.lua", "${dir}/in.lua")?
+        std.sys.Fs.symlink(dir, "${td.path()}/dev")?
+        let pool = LuaPluginPool.new()
+        defer LuaPluginPool.close(move pool)
+        for name in ["out", "up"] {
+            let p = PluginManifest { id: name.clone(), name: name.clone(), kind: "lua", entrypoint: "${dir}/${name}.lua" }
+            assert (try pool.call_hook(p, "x", "{}", [])) is .Err(e) && e.message.contains("symlink that leaves its directory")
+            assert pool.health(name) is .Some(h) && !h.healthy && h.consecutive_failures == 1u64
+        }
+        let inside = PluginManifest { id: "in", name: "in", kind: "lua", entrypoint: "${dir}/in.lua" }
+        assert pool.call_hook(inside, "x", "{}", [])? == "1"
+        std.sys.write_text("${dir}/real.lua", "function on_event() return 22 end")?
+        assert pool.call_hook(inside, "x", "{}", [])? == "22"
+        // The directory itself may be a link, as that of an extension under development is.
+        assert pool.call_hook(PluginManifest { entrypoint: "${td.path()}/dev/real.lua", ..inside.clone() }, "x", "{}", [])? == "22"
+        // A script that loaded is refused too once a link out takes its place.
+        std.sys.Fs.remove("${dir}/in.lua")?
+        std.sys.Fs.symlink("${td.path()}/secret.lua", "${dir}/in.lua")?
+        assert (try pool.call_hook(inside, "x", "{}", [])) is .Err(e) && e.message.contains("symlink that leaves its directory")
+    }
+}
+
+/// Asks for the health of plugin `p`, and closes its breaker, while a script waits for its documents.
+priv layer HealthHost(held: std.sync.Shared<std.sync.Mutex<LuaPluginPool>>): ExtensionHost {
+    fn call_tool(_plugin_id: str, _tool_name: str, _args_json: str) -> str fails { ToolError } { "" }
+    fn doc_list(_limit: i64) -> str {
+        std.sync.Shared.with_mutex<LuaPluginPool, str>(held) { mut pool =>
+            let before = if pool.health("p") is .Some(h) { h.consecutive_failures } else { 99u64 }
+            pool.reset_breaker("p")
+            let after = if pool.health("p") is .Some(h) { h.consecutive_failures } else { 99u64 }
+            "[${before},${after}]"
+        }
+    }
+    fn doc_get(_id: str) -> Option<str> { .None }
+    fn doc_save(_id: str, _title: str, _kind: str, _content: str) -> bool { false }
+    fn thread_list(_limit: i64) -> str { "[]" }
+    fn thread_get(_id: str) -> Option<str> { .None }
+    fn thread_send(_thread_id: str, _prompt: str) -> str { "{}" }
+    fn publish_event(_topic: str, _event_name: str, _payload_json: str) -> bool { false }
+}
+
+test "health and reset_breaker do not wait for a script that is running" {
+    provide { std.sys.Host, PluginKv.None } {
+        let td = std.r#test.TempDir.with_prefix("falq lua health")?
+        defer { td.close() ?? () }
+        let pool = LuaPluginPool.new()
+        defer LuaPluginPool.close(move pool)
+        let p = lua_plugin(td.path(), "function on_event(e) if e.bad then error('no') end return falq.docs.list() end")?
+        let held = std.sync.Shared.new_mutex<LuaPluginPool>(pool.share())
+        defer std.sync.Shared.release_mutex_with<LuaPluginPool>(move held) { move twin => LuaPluginPool.close(move twin) }
+        // The host is called with the script's lock held, so this would never return if they took it.
+        provide { HealthHost(held) } {
+            for _ in 0u64..3u64 { assert (try pool.call_hook(p, "x", "{\"bad\":true}", [])).is_err() }
+            assert pool.call_hook(p, "x", "{}", [])? == "[3,0]"
+        }
+        assert pool.health("p") is .Some(h) && h.healthy
     }
 }
 

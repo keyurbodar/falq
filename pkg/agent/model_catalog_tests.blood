@@ -1,0 +1,101 @@
+/// Dotfile model discovery against real temp homes, and `LiveModelCatalog` merge/version rules.
+namespace agent
+
+priv fn write_catalog_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    std.sys.write_text(path, text)?
+}
+
+priv fn cm(id: str, provider: str) -> CatalogModel {
+    CatalogModel { id: id.clone(), provider: provider.clone() }
+}
+
+priv fn catalog_ids(models: [CatalogModel]) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in models {
+        out.push(m.id.clone())
+    }
+    out
+}
+
+test "discover_external_dotfile_models reads OpenCode and Pi configs and skips bad ones" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-dotfile-models")?
+        defer { td.close() ?? () }
+        let home = td.path()
+
+        assert discover_external_dotfile_models(home).is_empty()
+        assert discover_external_dotfile_models("").is_empty()
+
+        write_catalog_file("${home}/.config/opencode/opencode.json", r#"{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "ollama": {
+      "npm": "@ai-sdk/openai-compatible",
+      "models": { "llama3.2": { "name": "Llama 3.2" }, "qwen3:8b": {} }
+    },
+    "noisy": "not an object"
+  }
+}"#)?
+        write_catalog_file("${home}/.pi/agent/models.json", r#"{
+  "providers": {
+    "lmstudio": {
+      "baseUrl": "http://localhost:1234/v1",
+      "models": [ { "id": "gemma-3", "name": "Gemma 3" }, { "name": "no id" }, "phi-4" ]
+    }
+  }
+}"#)?
+        let found = discover_external_dotfile_models(home)
+        assert catalog_ids(found.view_of()) == ["ollama/llama3.2", "ollama/qwen3:8b", "lmstudio/gemma-3", "lmstudio/phi-4"]
+        assert found[0].provider == "ollama" && found[0].display_name == "Llama 3.2" && found[0].owned_by == "opencode"
+        assert found[1].display_name == "qwen3:8b"
+        assert found[2].provider == "lmstudio" && found[2].display_name == "Gemma 3" && found[2].owned_by == "pi"
+
+        write_catalog_file("${home}/.config/opencode/opencode.json", "{ not json")?
+        let only_pi = discover_external_dotfile_models(home)
+        assert catalog_ids(only_pi.view_of()) == ["lmstudio/gemma-3", "lmstudio/phi-4"]
+    }
+}
+
+test "LiveModelCatalog merges provider, harness and dotfile models, deduplicated and sorted" {
+    let c = LiveModelCatalog.new()
+    assert c.version() == 0u64 && c.merged().is_empty()
+
+    assert c.set_provider_models([cm("openai/gpt-5", "openai"), cm("anthropic/sonnet", "anthropic")])
+    assert c.version() == 1u64
+    assert c.upsert_harness_models("codex", [cm("openai/gpt-5", "codex"), cm("codex/o4", "codex")])
+    assert c.version() == 2u64
+    assert c.set_dotfile_models([cm("ollama/llama3.2", "ollama"), cm("codex/o4", "ollama")])
+    assert c.version() == 3u64
+
+    let merged = c.merged()
+    assert catalog_ids(merged.view_of()) == ["anthropic/sonnet", "codex/o4", "ollama/llama3.2", "openai/gpt-5"]
+    assert merged[1].provider == "codex"
+    assert merged[3].provider == "openai"
+}
+
+test "LiveModelCatalog.version moves only when the merged list changes" {
+    let c = LiveModelCatalog.new()
+    assert c.set_provider_models([cm("openai/gpt-5", "openai")])
+    assert !c.set_provider_models([cm("openai/gpt-5", "openai")])
+    assert c.version() == 1u64
+
+    assert c.upsert_harness_models("claude", [cm("claude/opus", "claude")])
+    assert c.version() == 2u64
+    assert !c.upsert_harness_models("claude", [cm("claude/opus", "claude")])
+    assert c.version() == 2u64
+
+    // A model another source already supplies leaves the merged list unchanged.
+    assert !c.upsert_harness_models("gemini", [cm("openai/gpt-5", "gemini")])
+    assert !c.set_dotfile_models([cm("claude/opus", "pi")])
+    assert c.version() == 2u64
+
+    assert c.upsert_harness_models("claude", [cm("claude/opus", "claude"), cm("claude/haiku", "claude")])
+    assert c.version() == 3u64
+    assert catalog_ids(c.merged().view_of()) == ["claude/haiku", "claude/opus", "openai/gpt-5"]
+
+    assert c.upsert_harness_models("claude", [])
+    assert c.version() == 4u64
+    assert catalog_ids(c.merged().view_of()) == ["claude/opus", "openai/gpt-5"]
+    assert c.merged()[0].provider == "pi"
+}

@@ -1,0 +1,239 @@
+/// `falq config`, `falq harnesses` and `falq skills` subcommands. Each handler takes the arguments
+/// after its subcommand word and answers the process exit status.
+namespace falq
+
+priv fn cli_cwd() -> str needs { std.sys.Env } {
+    std.sys.Env.var("PWD") ?? "."
+}
+
+priv fn cli_home() -> str needs { std.sys.Env } {
+    std.sys.Env.var("HOME") ?? ""
+}
+
+priv fn cli_has_flag(args: [str], flag: str) -> bool {
+    for a in args {
+        if a == flag {
+            return true
+        }
+    }
+    false
+}
+
+/// The arguments that are not `--flags`, in order.
+priv fn cli_positionals(args: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in args {
+        if !a.starts_with("--") {
+            out.push(a.clone())
+        }
+    }
+    out
+}
+
+/// Writes `text` to stdout; `false` when stdout is gone.
+priv fn cli_print(text: str) -> bool needs { std.sys.Stdio } {
+    (try std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())).is_ok()
+}
+
+priv fn cli_status(ok: bool) -> u8 {
+    if ok { 0u8 } else { 1u8 }
+}
+
+priv fn cli_usage(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+    2u8
+}
+
+priv fn cli_pretty_json(json: str) -> str {
+    std.json.format_pretty(json) ?? json
+}
+
+priv fn redact_secret(s: str) -> str {
+    if s.is_empty() { "" } else { "<redacted>" }
+}
+
+/// `cfg` with API keys and the server access key replaced, for printing.
+priv fn redact_config(cfg: store.Config) -> store.Config {
+    let out = cfg.clone()
+    let providers: Map<str, store.ProviderConfig> = Map.new()
+    for id in cfg.providers.keys_view() {
+        if cfg.providers.lookup_str(id) is .Some(p) {
+            let q = p.clone()
+            q.api_key = redact_secret(p.api_key)
+            providers.insert(id.clone(), q)
+        }
+    }
+    out.providers = providers
+    out.server.access_key = redact_secret(cfg.server.access_key)
+    out
+}
+
+priv fn render_config_text(cfg: store.Config) -> str {
+    let s = "data_dir = ${cfg.data_dir}\n"
+    s.push("server.bind = ${cfg.server.bind}\n")
+    if !cfg.server.domain.is_empty() {
+        s.push("server.domain = ${cfg.server.domain}\n")
+    }
+    s.push("agent.default_model = ${cfg.agent.default_model}\n")
+    if !cfg.agent.fallback_models.is_empty() {
+        s.push("agent.fallback_models = ${std.text.join(cfg.agent.fallback_models, ", ")}\n")
+    }
+    s.push("agent.approval_mode = ${cfg.agent.approval_mode}\n")
+    s.push("agent.max_subagents = ${cfg.agent.max_subagents}\n")
+    s.push("agent.max_tool_steps = ${cfg.agent.max_tool_steps}\n")
+    for id in cfg.providers.keys_view() {
+        if cfg.providers.lookup_str(id) is .Some(p) {
+            let key = if p.api_key.is_empty() { "unset" } else { "set" }
+            let kind = if p.kind.is_empty() { "auto" } else { p.kind.clone() }
+            let base = if p.base_url.is_empty() { store.known_provider_base_url(id) } else { p.base_url.clone() }
+            s.push("provider ${id}: kind=${kind} base_url=${base} api_key=${key}\n")
+        }
+    }
+    for id in cfg.harnesses.keys_view() {
+        if cfg.harnesses.lookup_str(id) is .Some(h) {
+            s.push("harness ${id}: driver=${h.driver} command=${h.command} enabled=${h.enabled}\n")
+        }
+    }
+    s
+}
+
+/// The merged `~/.falq`, `<cwd>/.falq` and `$FALQ_CONFIG` config, or `.None` after reporting why it
+/// failed to load.
+priv fn cli_load_config() -> Option<store.Config> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let explicit = std.sys.Env.var("FALQ_CONFIG") ?? ""
+    try {
+        .Some(store.Config.load_layered(cli_cwd(), explicit)?)
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("falq: cannot read a config file")
+            .None
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("falq: a config file is not valid utf-8")
+            .None
+        }
+        toml.Error { .. } => {
+            std.sys.Stdio.eprintln("falq: a config file is not valid TOML")
+            .None
+        }
+    }
+}
+
+priv fn config_path_line(label: str, path: str) -> str needs { std.sys.Fs } {
+    let state = if std.sys.Fs.exists(path) ?? false { "exists" } else { "missing" }
+    "${label}: ${path} (${state})\n"
+}
+
+/// `falq config show [--json]` and `falq config path`.
+pub fn run_cli_config(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let pos = cli_positionals(args)
+    let verb = pos.get_cloned(0u64) ?? "show"
+    match verb {
+        "show" => {
+            let .Some(cfg) = cli_load_config() else { return 1u8 }
+            let shown = redact_config(cfg)
+            if cli_has_flag(args, "--json") {
+                cli_status(cli_print("${cli_pretty_json(std.json.encode(shown))}\n"))
+            } else {
+                cli_status(cli_print(render_config_text(shown)))
+            }
+        }
+        "path" => {
+            let home = cli_home()
+            let s = ""
+            if !home.is_empty() {
+                s.push(config_path_line("global", "${home}/.falq/config.toml"))
+            }
+            s.push(config_path_line("project", "${cli_cwd()}/.falq/config.toml"))
+            if std.sys.Env.var("FALQ_CONFIG") is .Some(explicit) && !explicit.is_empty() {
+                s.push(config_path_line("explicit", explicit))
+            }
+            cli_status(cli_print(s))
+        }
+        _ => cli_usage("usage: falq config show [--json] | falq config path")
+    }
+}
+
+/// `falq harnesses [--json]`: probes each configured or built-in harness binary.
+pub fn run_cli_harnesses(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if !cli_positionals(args).is_empty() {
+        return cli_usage("usage: falq harnesses [--json]")
+    }
+    let .Some(cfg) = cli_load_config() else { return 1u8 }
+    let probes: Vec<agent.HarnessProbeResult> = []
+    for (id, h) in cfg.effective_harnesses() {
+        probes.push(agent.probe_harness_binary(id, h.driver, h.command))
+    }
+    if cli_has_flag(args, "--json") {
+        return cli_status(cli_print("${cli_pretty_json(std.json.encode(probes))}\n"))
+    }
+    if probes.is_empty() {
+        return cli_status(cli_print("no harnesses configured\n"))
+    }
+    let s = ""
+    for p in probes {
+        let state = if p.installed { "installed" } else { "missing" }
+        let path = if p.path.is_empty() { "-" } else { p.path.clone() }
+        s.push("${p.id}\t${state}\tdriver=${p.driver}\tbinary=${p.binary}\tpath=${path}\n")
+    }
+    cli_status(cli_print(s))
+}
+
+/// `falq skills [list] [--json]`, `falq skills read <name>` and `falq skills rm <name>`.
+pub fn run_cli_skills(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let pos = cli_positionals(args)
+    let verb = pos.get_cloned(0u64) ?? "list"
+    let cwd = cli_cwd()
+    match verb {
+        "list" => {
+            let skills = agent.discover_skills(cwd)
+            if cli_has_flag(args, "--json") {
+                return cli_status(cli_print("${cli_pretty_json(std.json.encode(skills))}\n"))
+            }
+            if skills.is_empty() {
+                return cli_status(cli_print("no skills found\n"))
+            }
+            let s = ""
+            for k in skills {
+                let hidden = if k.hide { " (hidden)" } else { "" }
+                s.push("${k.name}${hidden}\t${k.description}\t${k.path}\n")
+            }
+            cli_status(cli_print(s))
+        }
+        "read" => {
+            let .Some(name) = pos.get_cloned(1u64) else { return cli_usage("usage: falq skills read <name>") }
+            let doc = try {
+                agent.read_skill(cwd, name)?
+            } catch {
+                agent.ToolError { message, .. } => {
+                    std.sys.Stdio.eprintln("falq: ${message}")
+                    return 1u8
+                }
+            }
+            let s = "# ${doc.meta.name}\n"
+            if !doc.meta.description.is_empty() {
+                s.push("${doc.meta.description}\n")
+            }
+            s.push("path: ${doc.meta.path}\n\n")
+            s.push(doc.body)
+            if !doc.body.ends_with("\n") {
+                s.push("\n")
+            }
+            cli_status(cli_print(s))
+        }
+        "rm" => {
+            let .Some(name) = pos.get_cloned(1u64) else { return cli_usage("usage: falq skills rm <name>") }
+            let req = agent.ManageSkillRequest { name: name, delete: true }
+            let summary = try {
+                agent.manage_skill("${cwd}/.falq/skills", req)?
+            } catch {
+                agent.ToolError { message, .. } => {
+                    std.sys.Stdio.eprintln("falq: ${message}")
+                    return 1u8
+                }
+            }
+            cli_status(cli_print("${summary}\n"))
+        }
+        _ => cli_usage("usage: falq skills [list] [--json] | falq skills read <name> | falq skills rm <name>")
+    }
+}

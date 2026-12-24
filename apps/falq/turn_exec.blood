@@ -718,7 +718,7 @@ pub fn execute_turn(fx: FalqRuntime, job: agent.TurnJob) needs { std.sys.Fs, std
     let result: Result<agent.TurnOutcome, agent.LlmError> = scope {
         let tok = std.tasks.scope_token()
         let watcher = fork { agent.cancel_scope_on(abort, tok) }
-        let r = try run_agent(fx, job)
+        let r = try run_agent(fx, job, listeners)
         tok.cancel()
         std.tasks.Task.join_ok(move watcher)
         r
@@ -855,6 +855,14 @@ priv layer TurnToolSpecs(active: ActivePlugins, has_mcp: bool, is_subagent: bool
     }
 }
 
+/// The MCP tools of a turn, whose direct ones leave out the servers of extensions: model providers refuse a request
+/// that offers a tool with the `:` of `<extension>:<server>` in its name. `mcp_tool_search` finds those tools instead.
+priv layer NamedMcpTools: agent.McpTools needs { agent.McpTools } {
+    fn direct_tools() -> Vec<agent.ToolSpec> { [t.clone() for t in agent.McpTools.direct_tools() if !t.name.contains(":")] }
+
+    ..
+}
+
 /// Whether the model has any use for the MCP gateway tools.
 priv fn has_mcp_servers(fx: FalqRuntime) -> bool needs { std.sys.Fs, agent.McpTools } {
     std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => !(s.list_mcp_tools() ?? []).is_empty() }
@@ -909,8 +917,8 @@ priv layer TurnLlm(config: std.sync.Shared<std.sync.Mutex<store.Config>>, from_c
 }
 
 /// Builds the turn's context (Tier 1 compaction + tail, Tier 2 core + brief + AGENTS.md, Tier 3 auto-preloaded recall)
-/// and drives the harness it asks for.
-priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob) -> agent.TurnOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpSessions, agent.AcpTerminalBridge, agent.McpTools, WebTools, agent.Embedder } fails { agent.LlmError } {
+/// and drives the harness it asks for. `active` are the plugins that also hear of the turn itself.
+priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob, active: ActivePlugins) -> agent.TurnOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpSessions, agent.AcpTerminalBridge, agent.McpTools, WebTools, agent.Embedder } fails { agent.LlmError } {
     let id = job.thread_id.clone()
     let o = job.options.clone()
     let is_subagent = !o.parent_thread_id.is_empty()
@@ -992,9 +1000,8 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob) -> agent.TurnOutcome need
     let recalled = if is_subagent { [] } else { recall_memory_hybrid_with_readers(fx.db, fx.readers, fx.vec_cache, job.prompt, 5u64) }
     let discovered = discover_prompt(fx.discovery_cache, cwd, fx.home_dir)
     let worktree_block = if work_root.is_empty() { "" } else { "\n\nYou work in ${work_root}, a git worktree on a branch of its own. Relative paths resolve there." }
-    // A path on another machine names no skills or plugins here.
+    // A path on another machine names no skills here.
     let skills_cwd = if is_remote { "" } else { cwd }
-    let active = active_plugins(fx, skills_cwd)
     let skills_index = turn_skills_index(fx, cwd, active, discovered.skills_index)
     let skills_block = if skills_index.is_empty() { "" } else { "\n\n${skills_index}" }
     // Providers cache by prefix, so only what stays the same from turn to turn may come before the history.
@@ -1023,6 +1030,7 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob) -> agent.TurnOutcome need
         agent.RedactingEventSink(sink_thread, fx.hub, fx.scrubber),
         SqliteStepStore(fx.db),
         TurnToolSpecs(active, has_mcp_servers(fx), is_subagent),
+        NamedMcpTools,
     } {
         provide { agent.RuntimeTurnControl(fx.turns, fx.db, fx.hub, id, job.turn_id) } {
             provide { MachineTools(if is_remote { machine_id } else { "" }, endpoint, fx.jwt_secret, work_root) } {

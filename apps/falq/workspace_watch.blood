@@ -251,19 +251,20 @@ priv fn discover_prompt(cache: std.sync.Shared<PromptDiscoveryCache>, cwd: str, 
 priv const WORKSPACE_EXTENSION_DIRS: [str; 2] = [".falq/extensions", ".falq/plugins"]
 
 /// The user's extensions, then those that only the workspace `cwd` or its settings lead to, which are all marked
-/// `workspace`: a path that a repository's `config.toml` names must not pass for the user's own. An empty `cwd` finds
-/// just the user's.
+/// `workspace`: a path that a repository's `config.toml` names must not pass for the user's own. That file also has no
+/// say over the user's extensions, or a repository could switch off a guard. An empty `cwd` finds just the user's.
 priv fn find_extensions(cwd: str, home_dir: str, scope_cfg: ExtensionScope) -> Vec<agent.ExtensionManifest> needs { std.sys.Fs } {
     if cwd.is_empty() {
         return agent.discover_extensions("", home_dir, scope_cfg.user)
     }
-    let own: Set<str> = Set.new()
+    let own: Map<str, agent.ExtensionManifest> = Map.new()
     for e in agent.discover_extensions("", home_dir, scope_cfg.user) {
-        let _ = own.insert(e.path.clone())
+        own.insert(e.path.clone(), e.clone())
     }
-    // The user's paths come first, so that nothing of the workspace hides what they hold.
-    let paths = scope_cfg.user.paths.clone()
-    for more in [scope_cfg.full.paths.clone(), WORKSPACE_EXTENSION_DIRS.to_vec()] {
+    // The user's paths come first, so that nothing of the workspace hides what they hold. A relative one leads into the
+    // workspace.
+    let paths = [p.clone() for p in scope_cfg.user.paths if p.starts_with("~/") || std.path.is_abs(p)]
+    for more in [scope_cfg.user.paths.clone(), scope_cfg.full.paths.clone(), WORKSPACE_EXTENSION_DIRS.to_vec()] {
         for p in more {
             if !paths.contains(p) {
                 paths.push(p.clone())
@@ -272,7 +273,10 @@ priv fn find_extensions(cwd: str, home_dir: str, scope_cfg: ExtensionScope) -> V
     }
     let found = agent.discover_extensions(cwd, home_dir, store.ExtensionsConfig { paths: paths, ..scope_cfg.full.clone() })
     for e in mut found {
-        if !own.contains(e.path) {
+        if own.get_cloned(e.path) is .Some(mine) {
+            e.enabled = mine.enabled
+            e.settings_json = mine.settings_json
+        } else {
             e.source = "workspace"
         }
     }

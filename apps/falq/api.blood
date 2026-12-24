@@ -292,6 +292,10 @@ pub shareable service FalqOpsApi {
     @http.post(path: "/api/v1/extensions/{id}/toggle", body_plan: .Worker)
     fn toggle_extension(id: str, body: ExtensionToggleRequest) -> OkReply
 
+    /// Lets the hooks of an extension run again after its breaker opened.
+    @http.post(path: "/api/v1/extensions/{id}/reset", body_plan: .Worker)
+    fn reset_extension_breaker(id: str) -> OkReply
+
     @http.post(path: "/api/v1/extensions/install", body_plan: .Worker)
     fn install_extension(body: ExtensionInstallRequest) -> ExtensionInstallReply
 
@@ -635,7 +639,8 @@ pub layer FalqApiLive(
     fn list_plugins() -> PluginsReply {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
-        PluginsReply { plugins: installed_plugins(fx, "") }
+        // Settings may hold tokens.
+        PluginsReply { plugins: [agent.PluginManifest { settings_json: "{}", ..p.clone() } for p in installed_plugins(fx, "")] }
     }
 
     fn register_plugin(body: agent.PluginManifest) -> OkReply {
@@ -957,16 +962,32 @@ pub layer FalqOpsApiLive(
     fn list_extensions() -> ExtensionsListReply {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
+        let installed = installed_extensions(fx, "")
+        let enabled = enabled_extensions(installed.view_of(), stored_plugins(fx.db).view_of())
         ExtensionsListReply {
-            extensions: [extension_view(e) for e in installed_extensions(fx, "")],
-            conflicts: agent.apply_extension_tool_overrides(agent.builtin_tool_specs().view_of(), active_plugins(fx, "").extensions.view_of()).conflicts,
+            extensions: [extension_view(fx, e) for e in installed],
+            conflicts: agent.apply_extension_tool_overrides(agent.builtin_tool_specs().view_of(), enabled.view_of()).conflicts,
         }
     }
 
     fn toggle_extension(id: str, body: ExtensionToggleRequest) -> OkReply {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
+        if body.enabled {
+            fx.lua_plugins.reset_breaker(id)
+        }
         switch_extension(fx, id, body.enabled)
+    }
+
+    fn reset_extension_breaker(id: str) -> OkReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        // One that ran may belong to a workspace, whose extensions are not listed here.
+        if fx.lua_plugins.health(id).is_none() && extension_state(fx, id).is_none() {
+            return OkReply { ok: false, error: "extension '${id}' not found" }
+        }
+        fx.lua_plugins.reset_breaker(id)
+        OkReply { ok: true }
     }
 
     fn install_extension(body: ExtensionInstallRequest) -> ExtensionInstallReply {
@@ -1001,10 +1022,10 @@ pub layer FalqOpsApiLive(
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
         try {
-            CommandExecReply { ok: true, output: run_extension_command(cell, fx, active_plugins(fx, "").plugins.view_of(), id, body.args_json)? }
+            CommandExecReply { ok: true, output: redact_json(fx, run_extension_command(cell, fx, active_plugins(fx, "").plugins.view_of(), id, body.args_json)?) }
         } catch {
-            agent.CommandError { message, .. } => CommandExecReply { ok: false, error: message }
-            agent.ToolError { message, .. } => CommandExecReply { ok: false, error: message }
+            agent.CommandError { message, .. } => CommandExecReply { ok: false, error: redact(fx, message) }
+            agent.ToolError { message, .. } => CommandExecReply { ok: false, error: redact(fx, message) }
         }
     }
 
@@ -1066,7 +1087,8 @@ pub layer FalqOpsApiLive(
 
 // ---- extensions ----
 
-priv fn extension_view(e: agent.ExtensionManifest) -> ExtensionView {
+priv fn extension_view(fx: FalqRuntime, e: agent.ExtensionManifest) -> ExtensionView {
+    let health = fx.lua_plugins.health(e.id)
     ExtensionView {
         id: e.id.clone(),
         name: e.name.clone(),
@@ -1087,6 +1109,8 @@ priv fn extension_view(e: agent.ExtensionManifest) -> ExtensionView {
         disable_tools: e.disable_tools.clone(),
         overrides_tool: e.overrides_tool.clone(),
         has_settings: e.settings_json != "{}",
+        // A script's error can quote its settings or what it read.
+        health: if health is .Some(h) { .Some(agent.LuaPluginHealth { last_error: redact(fx, h.last_error), ..h.clone() }) } else { .None },
     }
 }
 

@@ -424,3 +424,50 @@ test "a .lua file or extension.toml added, edited or removed in .falq/extensions
         assert edited
     }
 }
+
+test "a workspace's config.toml neither switches off nor configures the user's extensions, only its own" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-ws-guard")?
+        defer { td.close() ?? () }
+        let work = "${td.path()}/work"
+        let home = "${td.path()}/home"
+        let more = "${td.path()}/more"
+        for dir in [agent.extensions_dir(work), agent.extensions_dir(home), "${work}/shared", more.clone()] { std.sys.Fs.make_dir_all(dir)? }
+        for file in ["${agent.extensions_dir(home)}/user-guard.lua", "${agent.extensions_dir(home)}/user-off.lua", "${more}/path-guard.lua"] { std.sys.write_text(file, "")? }
+        for file in ["${agent.extensions_dir(work)}/ws-on.lua", "${agent.extensions_dir(work)}/ws-off.lua", "${work}/shared/path-guard.lua"] { std.sys.write_text(file, "")? }
+        // The relative path leads into the workspace, so what lies there comes after the user's.
+        std.sys.write_text("${home}/.falq/config.toml", """
+[extensions]
+paths = ["shared", "${more}"]
+disabled = ["user-off"]
+[extensions.user-guard.settings]
+level = "strict"
+""")?
+        std.sys.write_text("${work}/.falq/config.toml", """
+[extensions]
+disabled = ["user-guard", "path-guard", "ws-off"]
+[extensions.user-guard]
+enabled = false
+[extensions.user-guard.settings]
+level = "lax"
+[extensions.ws-on.settings]
+level = "own"
+""")?
+        let td_db = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer { std.sync.Shared.release_mutex_with<store.Store>(move td_db, { move s => s.close() }) }
+        let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("w-guard")?)
+        defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
+        let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
+        defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
+        let fx = FalqRuntime.open(td_db, hub, subagents, "s", 2u64)?
+        defer { FalqRuntime.close(move fx) }
+        fx.home_dir = home.clone()
+        fx.trust_workspace_plugins = true
+        let found = installed_extensions(fx, work)
+        assert ["${e.id}:${e.source}:${e.enabled}" for e in found] == [
+            "user-guard:user:true", "user-off:user:false", "path-guard:config:true", "ws-off:workspace:false", "ws-on:workspace:true",
+        ]
+        assert found[0].settings_json == "{\"level\":\"strict\"}" && found[4].settings_json == "{\"level\":\"own\"}"
+        assert found[2].path == "${more}/path-guard.lua"
+    }
+}

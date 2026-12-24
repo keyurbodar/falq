@@ -14,6 +14,8 @@ pub struct ToolCall {
     pub id: str
     pub name: str
     pub args_json: str
+    /// Gemini's `thoughtSignature`, which its next request must carry back.
+    pub signature: str = ""
 }
 
 @derive(std.Json, Eq, Show)
@@ -23,8 +25,10 @@ pub struct Message {
     pub tool_call_id: str = ""
     pub tool_name: str = ""
     pub tool_calls: Vec<ToolCall> = []
+    pub reasoning: Vec<ReasoningBlock> = []
 }
 
+/// `input_tokens` counts the whole prompt; `cache_read_tokens` is the part of it served from cache.
 @derive(Copy, std.Json, Eq, Show)
 pub struct TokenUsage {
     pub input_tokens: i64 = 0i64
@@ -39,6 +43,18 @@ pub struct LlmReply {
     pub thinking: str
     pub tool_calls: Vec<ToolCall>
     pub usage: TokenUsage
+    pub reasoning: Vec<ReasoningBlock> = []
+}
+
+/// What a provider reports while a reply is still arriving.
+@derive(Eq, Show)
+pub enum LlmDelta {
+    Text { text: str }
+    Thinking { text: str }
+    /// Bytes arrived with nothing to show; gives the caller a chance to cancel.
+    Alive
+    /// The attempt failed after emitting; everything since the step began is void.
+    Reset
 }
 
 @derive(Eq, Show)
@@ -57,21 +73,34 @@ pub struct ToolError {
 pub enum Event {
     TextDelta { text: str }
     ThinkingDelta { text: str }
+    /// Discard the deltas of the current step: a retry or fallback is about to resend them.
+    StreamReset
     ToolStarted { call_id: str, name: str, args_json: str }
     ToolFinished { call_id: str, name: str, output: str, blocked: bool }
     TurnFinished { text: str, steps: u64, usage: TokenUsage }
 }
 
-pub service Llm {
-    fn complete(model: str, system_prompt: str, messages: [Message]) -> LlmReply fails { LlmError }
+/// `LlmError.status` of a turn stopped by its `EventSink`.
+pub const TURN_CANCELLED_STATUS: u64 = 499u64
+
+pub fn turn_cancelled() -> LlmError {
+    LlmError { status: TURN_CANCELLED_STATUS, message: "turn cancelled" }
 }
 
-pub service ToolRunner {
+pub shareable service Llm {
+    /// Calls `on_delta` as fragments arrive and returns the assembled reply. `on_delta` answers
+    /// `false` to cancel. An implementation that cannot stream may skip `on_delta` entirely.
+    fn complete(model: str, system_prompt: str, messages: [Message], on_delta: LlmDelta -> bool) -> LlmReply fails { LlmError }
+}
+
+pub shareable service ToolRunner {
     fn execute(call: ToolCall) -> str fails { ToolError }
 }
 
 pub service EventSink {
     fn emit(ev: Event)
+    /// Whether the user has asked this turn to stop.
+    fn cancelled() -> bool { false }
 }
 
 pub service StepStore {
@@ -132,27 +161,76 @@ priv fn is_blocked_in_plan_mode(tc: ToolCall) -> bool {
     false
 }
 
-priv fn complete_with_retry(
+/// Runs one LLM step and emits its deltas live. A step whose provider did not stream is emitted
+/// once from the assembled reply, so the sink sees each step's text exactly once either way.
+priv fn complete_live(
     model: str,
     system_prompt: str,
     messages: [Message],
     max_retries: u64,
-) -> LlmReply needs { Llm } fails { LlmError } {
+) -> LlmReply needs { Llm, EventSink } fails { LlmError } {
     let attempt: u64 = 0u64
     while true {
-        let res: Result<LlmReply, LlmError> = try Llm.complete(model, system_prompt, messages)
+        let texted = false
+        let thought = false
+        let res: Result<LlmReply, LlmError> = try Llm.complete(model, system_prompt, messages, { d =>
+            match d {
+                .Text { text } => {
+                    texted = true
+                    EventSink.emit(.TextDelta { text: text.clone() })
+                }
+                .Thinking { text } => {
+                    thought = true
+                    EventSink.emit(.ThinkingDelta { text: text.clone() })
+                }
+                .Reset => {
+                    texted = false
+                    thought = false
+                    EventSink.emit(.StreamReset)
+                }
+                .Alive => {}
+            }
+            !EventSink.cancelled()
+        })
         match res {
-            .Ok(reply) => return reply
+            .Ok(reply) => {
+                emit_unstreamed(reply, !thought, !texted)
+                return reply
+            }
             .Err(err) => {
                 let classified = classify_harness_error("${err.status}", err.message)
                 if !classified.retryable || attempt >= max_retries {
                     fail err
+                }
+                if texted || thought {
+                    EventSink.emit(.StreamReset)
                 }
                 attempt += 1u64
             }
         }
     }
     fail LlmError { status: 0u64, message: "retry loop exhausted" }
+}
+
+priv fn emit_unstreamed(reply: LlmReply, thinking: bool, text: bool) needs { EventSink } {
+    if thinking && !reply.thinking.is_empty() {
+        EventSink.emit(.ThinkingDelta { text: reply.thinking.clone() })
+    }
+    if text && !reply.text.is_empty() {
+        EventSink.emit(.TextDelta { text: reply.text.clone() })
+    }
+}
+
+priv fn load_reply(workflow_id: str, seq: i64) -> Option<LlmReply> needs { StepStore } {
+    if workflow_id.is_empty() {
+        return .None
+    }
+    let .Some(raw) = StepStore.load_step(workflow_id, seq) else { return .None }
+    try {
+        .Some(std.json.decode<LlmReply>(raw)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
 }
 
 pub fn run_turn(req: TurnRequest, history: [Message]) -> TurnOutcome needs { Llm, ToolRunner, EventSink } fails { LlmError } {
@@ -187,26 +265,14 @@ pub fn run_turn_durable(
         step += 1u64
         let llm_seq = durable_seq
         durable_seq += 1i64
-        let cached_llm: Option<str> = if !workflow_id.is_empty() {
-            StepStore.load_step(workflow_id, llm_seq)
-        } else {
-            Option.None
+        if EventSink.cancelled() {
+            fail turn_cancelled()
         }
-        let reply = if cached_llm is .Some(raw_json) {
-            let dec: Option<LlmReply> = try {
-                .Some(std.json.decode<LlmReply>(raw_json)?)
-            } catch {
-                std.json.Bad { .. } => .None
-            }
-            if dec is .Some(r) {
-                r
-            } else {
-                let fresh = complete_with_retry(req.model, req.system_prompt, msgs.view_of(), req.max_retries)?
-                StepStore.save_step(workflow_id, llm_seq, "llm.complete", std.json.encode(fresh))
-                fresh
-            }
+        let reply = if load_reply(workflow_id, llm_seq) is .Some(memo) {
+            emit_unstreamed(memo, true, true)
+            memo
         } else {
-            let fresh = complete_with_retry(req.model, req.system_prompt, msgs.view_of(), req.max_retries)?
+            let fresh = complete_live(req.model, req.system_prompt, msgs.view_of(), req.max_retries)?
             if !workflow_id.is_empty() {
                 StepStore.save_step(workflow_id, llm_seq, "llm.complete", std.json.encode(fresh))
             }
@@ -217,18 +283,15 @@ pub fn run_turn_durable(
         total_cache += reply.usage.cache_read_tokens
         total_cost += reply.usage.cost_micro_usd
 
-        if !reply.thinking.is_empty() {
-            EventSink.emit(.ThinkingDelta { text: reply.thinking.clone() })
-        }
         if !reply.text.is_empty() {
             final_text = reply.text.clone()
-            EventSink.emit(.TextDelta { text: reply.text.clone() })
         }
 
         msgs.push(Message {
             role: "assistant",
             content: reply.text.clone(),
             tool_calls: reply.tool_calls.clone(),
+            reasoning: reply.reasoning.clone(),
         })
 
         if reply.tool_calls.is_empty() {
@@ -236,6 +299,9 @@ pub fn run_turn_durable(
         }
 
         for tc in reply.tool_calls {
+            if EventSink.cancelled() {
+                fail turn_cancelled()
+            }
             EventSink.emit(.ToolStarted {
                 call_id: tc.id.clone(),
                 name: tc.name.clone(),

@@ -1,48 +1,5 @@
-/// OpenAI-compatible HTTP client & compile-time `Llm`/`EventSink` layers over Blood's `pkg/http`.
+/// Streaming LLM transport: one linear `http.Client` body per request, read chunk by chunk into `http.SseParser`.
 namespace agent
-
-@derive(std.Json)
-priv struct WireToolFn {
-    pub name: str = ""
-    pub arguments: str = "{}"
-}
-
-@derive(std.Json)
-priv struct WireToolCall {
-    pub id: str = ""
-    pub type: str = "function"
-    pub function: WireToolFn = WireToolFn {}
-}
-
-@derive(std.Json)
-priv struct ChatChoiceMsg {
-    pub content: Option<str> = .None
-    pub reasoning_content: Option<str> = .None
-    pub tool_calls: Option<Vec<WireToolCall>> = .None
-}
-
-@derive(std.Json)
-priv struct ChatChoice {
-    pub message: ChatChoiceMsg = ChatChoiceMsg {}
-}
-
-@derive(Copy, std.Json)
-priv struct PromptTokensDetailsWire {
-    pub cached_tokens: i64 = 0i64
-}
-
-@derive(Copy, std.Json)
-priv struct ChatUsageWire {
-    pub prompt_tokens: i64 = 0i64
-    pub completion_tokens: i64 = 0i64
-    pub prompt_tokens_details: PromptTokensDetailsWire = PromptTokensDetailsWire {}
-}
-
-@derive(std.Json)
-priv struct ChatRespBody {
-    pub choices: Vec<ChatChoice> = []
-    pub usage: ChatUsageWire = ChatUsageWire {}
-}
 
 @derive(Eq, Show)
 pub struct LlmEndpoint {
@@ -52,218 +9,182 @@ pub struct LlmEndpoint {
     pub session_header: str = ""
     pub session_id: str = ""
     pub enable_tools: bool = false
+    /// `.None` detects the wire format from `base_url`.
+    pub provider: Option<LlmProvider> = .None
 }
 
-priv fn write_tool_def(mut w: std.json.Writer, name: str, desc: str, params_json: str) fails { std.json.Bad } {
-    w.begin_object()
-    w.field_str("type", "function")
-    w.key("function")
-    w.begin_object()
-    w.field_str("name", name)
-    w.field_str("description", desc)
-    w.field_raw("parameters", params_json)?
-    w.end_object()
-    w.end_object()
+priv const READ_CHUNK_BYTES: u64 = 16384u64
+priv const MAX_ERROR_BYTES: u64 = 16384u64
+priv const MAX_REPLY_BYTES: u64 = 67108864u64
+
+pub fn LlmEndpoint.wire(e: LlmEndpoint) -> LlmProvider {
+    e.provider ?? LlmProvider.detect(e.base_url)
 }
 
-pub fn encode_chat_request_json(
-    model: str,
-    system_prompt: str,
-    messages: [Message],
-    enable_tools: bool,
-) -> str fails { std.json.Bad } {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("model", model)
-    w.field_bool("stream", false)
-    w.key("messages")
-    w.begin_array()
-    if !system_prompt.is_empty() {
-        w.begin_object()
-        w.field_str("role", "system")
-        w.field_str("content", system_prompt)
-        w.end_object()
+/// The same endpoint running `model`, or its configured model when `model` is empty.
+pub fn LlmEndpoint.with_model(e: LlmEndpoint, model: str) -> LlmEndpoint {
+    let out = e.clone()
+    if !model.is_empty() {
+        out.model = model.clone()
     }
-    for m in messages {
-        w.begin_object()
-        w.field_str("role", m.role)
-        w.field_str("content", m.content)
-        if m.role == "tool" && !m.tool_call_id.is_empty() {
-            w.field_str("tool_call_id", m.tool_call_id)
-        }
-        if m.role == "assistant" && !m.tool_calls.is_empty() {
-            w.key("tool_calls")
-            w.begin_array()
-            for tc in m.tool_calls {
-                w.begin_object()
-                w.field_str("id", tc.id)
-                w.field_str("type", "function")
-                w.key("function")
-                w.begin_object()
-                w.field_str("name", tc.name)
-                w.field_str("arguments", tc.args_json)
-                w.end_object()
-                w.end_object()
+    out
+}
+
+priv fn LlmEndpoint.url(e: LlmEndpoint) -> str {
+    let base = if e.base_url.ends_with("/") { e.base_url[0..e.base_url.len() - 1u64].clone() } else { e.base_url.clone() }
+    match e.wire() {
+        .OpenAi => "${base}/chat/completions"
+        .Anthropic => "${base}/messages"
+        .Gemini => "${base}/models/${e.model}:streamGenerateContent?alt=sse"
+    }
+}
+
+priv fn encode_body(e: LlmEndpoint, system_prompt: str, messages: [Message]) -> str fails { std.json.Bad } {
+    match e.wire() {
+        .OpenAi => encode_chat_request_json(e.model, system_prompt, messages, e.enable_tools, e.base_url)?
+        .Anthropic => encode_anthropic_request_json(e.model, system_prompt, messages, e.enable_tools, e.base_url)?
+        .Gemini => encode_gemini_request_json(e.model, system_prompt, messages, e.enable_tools)?
+    }
+}
+
+priv fn build_request(e: LlmEndpoint, system_prompt: str, messages: [Message]) -> http.ClientRequest fails { std.json.Bad, http.InvalidHeader } {
+    let req = http.ClientRequest.post(e.url())
+        .with_json_body(encode_body(e, system_prompt, messages)?)
+        .with_timeout(http.ClientTimeout.streaming())
+        .with_header("accept", "text/event-stream, application/json")?
+    match e.wire() {
+        .OpenAi => {
+            if !e.api_key.is_empty() {
+                req = req.with_bearer(e.api_key)?
             }
-            w.end_array()
         }
-        w.end_object()
+        .Anthropic => {
+            req = req.with_header("anthropic-version", "2023-06-01")?
+            if !e.api_key.is_empty() {
+                req = req.with_header("x-api-key", e.api_key)?
+            }
+        }
+        .Gemini => {
+            if !e.api_key.is_empty() {
+                req = req.with_header("x-goog-api-key", e.api_key)?
+            }
+        }
     }
-    w.end_array()
-    if enable_tools {
-        w.key("tools")
-        w.begin_array()
-        write_tool_def(
-            mut w,
-            "read_file",
-            "Read a UTF-8 text file from disk.",
-            "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}",
-        )?
-        write_tool_def(
-            mut w,
-            "write_file",
-            "Create or overwrite a UTF-8 text file.",
-            "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}",
-        )?
-        write_tool_def(
-            mut w,
-            "edit_file",
-            "Replace an exact substring in a file and return a unified diff.",
-            "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old_str\":{\"type\":\"string\"},\"new_str\":{\"type\":\"string\"}},\"required\":[\"path\",\"old_str\",\"new_str\"]}",
-        )?
-        write_tool_def(
-            mut w,
-            "bash",
-            "Run a shell command with timeout and ANSI-stripped output.",
-            "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"}},\"required\":[\"command\"]}",
-        )?
-        write_tool_def(
-            mut w,
-            "glob",
-            "List files under a directory matching an optional substring filter.",
-            "{\"type\":\"object\",\"properties\":{\"dir\":{\"type\":\"string\"},\"pattern\":{\"type\":\"string\"}},\"required\":[\"dir\"]}",
-        )?
-        write_tool_def(
-            mut w,
-            "grep",
-            "Search files recursively using a PCRE regular expression.",
-            "{\"type\":\"object\",\"properties\":{\"dir\":{\"type\":\"string\"},\"pattern\":{\"type\":\"string\"}},\"required\":[\"dir\",\"pattern\"]}",
-        )?
-        write_tool_def(
-            mut w,
-            "fuzzy_find",
-            "Fuzzy-rank files in a workspace using fzf-style matching.",
-            "{\"type\":\"object\",\"properties\":{\"dir\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\"]}",
-        )?
-        write_tool_def(
-            mut w,
-            "delegate_task",
-            "Delegate an independent subtask to a Falq subagent (optionally targeting a remote machine_id).",
-            "{\"type\":\"object\",\"properties\":{\"task_id\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"},\"machine_id\":{\"type\":\"string\"}},\"required\":[\"task_id\",\"prompt\"]}",
-        )?
-        write_tool_def(
-            mut w,
-            "mcp_tool_search",
-            "Search deferred MCP tools by keyword to discover exact tool names and JSON schemas.",
-            "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\"]}",
-        )?
-        w.end_array()
+    if !e.session_header.is_empty() && !e.session_id.is_empty() {
+        req = req.with_header(e.session_header, e.session_id)?
     }
-    w.end_object()
-    w.finish()
+    req
 }
 
-pub fn chat_completions_once(
+/// Failures below HTTP carry status `0`; the prefix is what `classify_harness_error` keys on.
+priv fn transport_error(err: http.ClientError) -> LlmError {
+    let detail = err.describe()
+    let transient = match err {
+        .Request { kind, .. } => match kind {
+            .Connect { .. } | .Dns { .. } | .Timeout { .. } | .Transport { .. } | .BodyRead { .. } => true
+            _ => false
+        }
+        .Response { .. } => false
+    }
+    LlmError { status: 0u64, message: if transient { "transport failure: ${detail}" } else { detail } }
+}
+
+/// Reads at most `cap` bytes, for error bodies and non-streaming replies.
+priv fn read_up_to(mut body: http.BodyHandle, cap: u64, on_delta: LlmDelta -> bool) -> std.bytes.Bytes needs { http.Client } fails { LlmError, http.ClientError } {
+    let out = std.bytes.Bytes.new()
+    while out.len() < cap {
+        let chunk = http.Client.read_body(mut body, READ_CHUNK_BYTES)?
+        out.push_bytes(chunk.data.view_of())
+        if chunk.done {
+            break
+        }
+        if !on_delta(.Alive) {
+            fail turn_cancelled()
+        }
+    }
+    out
+}
+
+priv fn read_sse(
+    mut body: http.BodyHandle,
+    mut acc: StreamAcc,
+    provider: LlmProvider,
+    on_delta: LlmDelta -> bool,
+) needs { http.Client } fails { LlmError, http.ClientError } {
+    let parser = http.SseParser.new()
+    let total: u64 = 0u64
+    while true {
+        let chunk = http.Client.read_body(mut body, READ_CHUNK_BYTES)?
+        total += chunk.data.len()
+        if total > MAX_REPLY_BYTES {
+            fail LlmError { status: 0u64, message: "llm reply exceeded ${MAX_REPLY_BYTES} bytes" }
+        }
+        if !on_delta(.Alive) {
+            fail turn_cancelled()
+        }
+        let at: u64 = 0u64
+        while true {
+            let next = try {
+                parser.step(chunk.data.view_of(), mut at)?
+            } catch {
+                http.BadReply { .. } => fail LlmError { status: 502u64, message: "malformed event stream from provider" }
+            }
+            let .Some(ev) = next else { break }
+            if ev.data == "[DONE]" {
+                acc.done = true
+                return
+            }
+            if ev.data.is_empty() {
+                continue
+            }
+            if !acc.apply(provider, ev.data, on_delta)? {
+                fail turn_cancelled()
+            }
+        }
+        if chunk.done {
+            return
+        }
+    }
+}
+
+/// Runs one request and calls `on_delta` as each fragment arrives. The body handle is closed on
+/// every path out, including cancellation and a mid-stream failure.
+pub fn stream_completion(
     endpoint: LlmEndpoint,
     system_prompt: str,
     messages: [Message],
-) -> LlmReply needs { http.Call } fails { LlmError } {
-    let url = if endpoint.base_url.ends_with("/") {
-        "${endpoint.base_url}chat/completions"
-    } else {
-        "${endpoint.base_url}/chat/completions"
-    }
-    let body_json = try {
-        encode_chat_request_json(endpoint.model, system_prompt, messages, endpoint.enable_tools)?
+    on_delta: LlmDelta -> bool,
+) -> LlmReply needs { http.Client, std.sys.Clock } fails { LlmError } {
+    let provider = endpoint.wire()
+    let req = try {
+        build_request(endpoint, system_prompt, messages)?
     } catch {
-        std.json.Bad { .. } => fail LlmError { status: 0u64, message: "failed to encode chat request json" }
+        std.json.Bad { .. } => fail LlmError { status: 0u64, message: "failed to encode llm request" }
+        _ => fail LlmError { status: 0u64, message: "llm api key or session id is not a valid header value" }
     }
-    let req_ct = http.ClientRequest.post(url).with_json_body(body_json)
-    let req_auth = if !endpoint.api_key.is_empty() {
-        try {
-            req_ct.with_bearer(endpoint.api_key)?
-        } catch {
-            err => fail LlmError { status: 0u64, message: std.text.show(err) }
+    let acc = StreamAcc.new(endpoint.base_url, messages.len())
+    try {
+        let opened = http.Client.open(req)?
+        let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
+        defer http.Client.close_body_quiet(move body)
+        if status >= 400u16 {
+            let raw = read_up_to(mut body, MAX_ERROR_BYTES, on_delta)?
+            fail LlmError { status: status.to_u64(), message: raw.into_str_lossy() }
         }
-    } else {
-        move req_ct
-    }
-    let req = if !endpoint.session_header.is_empty() && !endpoint.session_id.is_empty() {
-        try {
-            req_auth.with_header(endpoint.session_header, endpoint.session_id)?
-        } catch {
-            err => fail LlmError { status: 0u64, message: std.text.show(err) }
-        }
-    } else {
-        move req_auth
-    }
-    let resp = try {
-        http.Call.execute(req)?
-    } catch {
-        err => fail LlmError { status: 0u64, message: std.text.show(err) }
-    }
-    let body_str = std.text.from_utf8_slice(resp.body.view_of()) ?? ""
-    if resp.status >= 400u16 {
-        fail LlmError { status: resp.status.to_u64(), message: body_str }
-    }
-    let parsed = try {
-        std.json.decode<ChatRespBody>(body_str)?
-    } catch {
-        std.json.Bad { .. } => fail LlmError { status: resp.status.to_u64(), message: "malformed json response: ${body_str}" }
-    }
-    let text = ""
-    let thinking = ""
-    let calls: Vec<ToolCall> = []
-    if parsed.choices.len() > 0u64 {
-        let msg = parsed.choices[0].message.clone()
-        text = msg.content ?? ""
-        thinking = msg.reasoning_content ?? ""
-        if msg.tool_calls is .Some(w_list) {
-            for w in w_list {
-                calls.push(ToolCall {
-                    id: w.id.clone(),
-                    name: w.function.name.clone(),
-                    args_json: w.function.arguments.clone(),
-                })
+        let content_type = (headers.get("content-type") ?? "").lower()
+        if content_type.contains("json") {
+            let raw = read_up_to(mut body, MAX_REPLY_BYTES, on_delta)?
+            if !acc.apply(provider, raw.view_of(), on_delta)? {
+                fail turn_cancelled()
             }
+        } else {
+            read_sse(mut body, mut acc, provider, on_delta)?
         }
+    } catch {
+        LlmError { status, message } => fail LlmError { status: status, message: message }
+        err => fail transport_error(err)
     }
-    LlmReply {
-        text: text,
-        thinking: thinking,
-        tool_calls: calls,
-        usage: TokenUsage {
-            input_tokens: parsed.usage.prompt_tokens,
-            output_tokens: parsed.usage.completion_tokens,
-            cache_read_tokens: parsed.usage.prompt_tokens_details.cached_tokens,
-            cost_micro_usd: 0i64,
-        },
-    }
-}
-
-pub layer OpenAiLlm(endpoint: LlmEndpoint): Llm needs { http.Call } {
-    fn complete(model: str, system_prompt: str, messages: [Message]) -> LlmReply fails { LlmError } {
-        let use_model = if model.is_empty() { endpoint.model.clone() } else { model }
-        let ep = LlmEndpoint {
-            base_url: endpoint.base_url.clone(),
-            api_key: endpoint.api_key.clone(),
-            model: use_model,
-            session_header: endpoint.session_header.clone(),
-            session_id: endpoint.session_id.clone(),
-            enable_tools: endpoint.enable_tools,
-        }
-        chat_completions_once(ep, system_prompt, messages)?
-    }
+    acc.finish(endpoint.model, std.sys.Clock.wall().ns / 1000000000i64)?
 }
 
 priv fn emit_out(s: str) needs { std.sys.Stdio } {
@@ -281,6 +202,7 @@ pub layer StdoutEventSink: EventSink needs { std.sys.Stdio } {
         match ev {
             .TextDelta { text } => emit_out(text)
             .ThinkingDelta { .. } => {}
+            .StreamReset => emit_out("\n[retrying]\n")
             .ToolStarted { call_id: _, name, args_json: _ } => emit_out("\n[tool:${name}] ")
             .ToolFinished { call_id: _, name: _, output: _, blocked } => {
                 if blocked {

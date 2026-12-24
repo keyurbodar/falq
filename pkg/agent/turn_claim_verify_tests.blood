@@ -1,0 +1,103 @@
+/// Model of `EventHubState`'s turn tickets: two runners race for one thread, may clean up late or twice,
+/// and an abort or shutdown can land at any point.
+namespace agent
+
+@derive(Copy, Eq, Hash, Show)
+priv enum ClaimAct {
+    Begin { runner: u64 }
+    /// Ends with the ticket the runner last held, even if it already ended.
+    End { runner: u64 }
+    Abort
+    Stop
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct ClaimState {
+    /// Ticket of the running turn, 0 for none.
+    pub claimed: u64
+    pub cancelled: bool
+    pub stopping: bool
+    pub next_ticket: u64
+    /// Last ticket of each runner, and whether it is still working.
+    pub ticket: [u64; 2]
+    pub working: [bool; 2]
+}
+
+@derive(Copy)
+priv struct ClaimModel {}
+
+impl verify.Named<ClaimAct> for ClaimModel {
+    fn action_name(_m: ClaimModel, a: ClaimAct) -> str {
+        match a {
+            .Begin { .. } => "begin"
+            .End { .. } => "end"
+            .Abort => "abort"
+            .Stop => "stop"
+        }
+    }
+}
+
+impl verify.Model<ClaimState, ClaimAct> for ClaimModel {
+    fn init(_m: ClaimModel, mut out: Vec<ClaimState>) {
+        out.push(ClaimState { claimed: 0u64, cancelled: false, stopping: false, next_ticket: 0u64, ticket: [0u64; 2], working: [false; 2] })
+    }
+
+    fn actions(_m: ClaimModel, s: ClaimState, mut out: Vec<ClaimAct>) {
+        for r in 0u64..2u64 {
+            if !s.working[r] && s.next_ticket < 4u64 {
+                out.push(.Begin { runner: r })
+            }
+            if s.ticket[r] != 0u64 {
+                out.push(.End { runner: r })
+            }
+        }
+        out.push(.Abort)
+        out.push(.Stop)
+    }
+
+    fn step(_m: ClaimModel, s: ClaimState, a: ClaimAct) -> Option<ClaimState> {
+        let next = s
+        match a {
+            .Begin { runner } => {
+                if s.stopping || s.claimed != 0u64 {
+                    return .None
+                }
+                next.next_ticket += 1u64
+                next.claimed = next.next_ticket
+                next.cancelled = false
+                next.ticket[runner] = next.next_ticket
+                next.working[runner] = true
+            }
+            .End { runner } => {
+                next.working[runner] = false
+                if s.claimed == s.ticket[runner] {
+                    next.claimed = 0u64
+                    next.cancelled = false
+                }
+            }
+            .Abort => next.cancelled = s.claimed != 0u64
+            .Stop => next.stopping = true
+        }
+        .Some(next)
+    }
+
+    fn check(_m: ClaimModel, s: ClaimState, mut bad: Vec<verify.FailureId>) {
+        if s.working[0] && s.working[1] {
+            bad.push(verify.FailureId.invariant("exclusive", .Custom("two_turns_on_one_thread")))
+        }
+        for r in 0u64..2u64 {
+            if s.working[r] && s.claimed != s.ticket[r] {
+                bad.push(verify.FailureId.invariant("claim", .Custom("running_turn_lost_its_claim")))
+            }
+        }
+        if s.cancelled && s.claimed == 0u64 {
+            bad.push(verify.FailureId.invariant("cancel", .Custom("abort_outlived_its_turn")))
+        }
+    }
+}
+
+test "pkg/verify exhaustively proves one turn per thread and that late cleanup or aborts never touch a later turn" {
+    let sp = verify.spec<ClaimModel, ClaimState, ClaimAct>(ClaimModel {})
+    let res = sp.explore(verify.ExploreOptions { deadlock: false, max_states: .Some(4096u64) })
+    assert res.is_exhausted() && res.states_len() >= 20u64
+}

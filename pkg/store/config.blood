@@ -11,7 +11,8 @@ pub struct ServerConfig {
 
 @derive(std.Json, Eq, Show)
 pub struct ProviderConfig {
-    pub kind: str = "openai"
+    /// `openai`, `anthropic`, or `gemini`; empty detects the wire format from the endpoint.
+    pub kind: str = ""
     pub base_url: str = ""
     pub api_key: str = ""
 }
@@ -29,6 +30,8 @@ pub struct HarnessConfig {
 pub struct AgentConfig {
     pub default_cwd: str = ""
     pub default_model: str = "opencode-go/kimi-k2.5"
+    /// Model specs tried in order when the default model's endpoint is rate limited or down.
+    pub fallback_models: Vec<str> = []
     pub approval_mode: str = "dangerous"
     pub max_crash_attempts: u64 = 3u64
     pub max_subagents: u64 = 6u64
@@ -95,17 +98,20 @@ pub fn Config.parse_toml(src: str) -> Config fails { toml.Error } {
         "opencode-go/kimi-k2.5"
     }
 
+    let fallback_models = if root.get_table("models") is .Some(mt) { tbl_str_vec(mt, "fallbacks") } else { [] }
+
     let ag = if root.get_table("agent") is .Some(at) {
         AgentConfig {
             default_cwd: tbl_str(at, "default_cwd", ""),
             default_model: default_model,
+            fallback_models: fallback_models,
             approval_mode: tbl_str(at, "approval_mode", "dangerous"),
             max_crash_attempts: tbl_u64(at, "max_crash_attempts", 3u64),
             max_subagents: tbl_u64(at, "max_subagents", 6u64),
             max_tool_steps: tbl_u64(at, "max_tool_steps", 24u64),
         }
     } else {
-        AgentConfig { default_model: default_model }
+        AgentConfig { default_model: default_model, fallback_models: fallback_models }
     }
 
     let providers: Map<str, ProviderConfig> = Map.new()
@@ -115,7 +121,7 @@ pub fn Config.parse_toml(src: str) -> Config fails { toml.Error } {
                 for e in entries {
                     if e.value is .Table(_) {
                         providers.insert(e.key.clone(), ProviderConfig {
-                            kind: tbl_str(e.value, "kind", "openai"),
+                            kind: tbl_str(e.value, "kind", ""),
                             base_url: tbl_str(e.value, "base_url", ""),
                             api_key: tbl_str(e.value, "api_key", ""),
                         })
@@ -159,6 +165,7 @@ pub fn Config.load_file(path: str) -> Config needs { std.sys.Fs } fails { std.sy
 @derive(Eq, Show)
 pub struct ResolvedEndpoint {
     pub provider: str
+    pub kind: str
     pub base_url: str
     pub api_key: str
     pub model: str
@@ -184,6 +191,12 @@ pub fn known_provider_base_url(provider: str) -> str {
     }
     if provider == "openai" {
         return "https://api.openai.com/v1"
+    }
+    if provider == "anthropic" {
+        return "https://api.anthropic.com/v1"
+    }
+    if provider == "gemini" || provider == "google" {
+        return "https://generativelanguage.googleapis.com/v1beta"
     }
     if provider == "ollama" {
         return "http://127.0.0.1:11434/v1"
@@ -219,9 +232,24 @@ pub fn Config.resolve_endpoint(c: Config, model_spec: str) -> Option<ResolvedEnd
     }
     .Some(ResolvedEndpoint {
         provider: provider.clone(),
+        kind: prov.kind.clone(),
         base_url: base_url,
         api_key: prov.api_key,
         model: model,
         session_header: known_provider_session_header(provider),
     })
+}
+
+/// The default model's endpoint followed by each fallback that resolves.
+pub fn Config.resolve_endpoint_chain(c: Config) -> Vec<ResolvedEndpoint> {
+    let out: Vec<ResolvedEndpoint> = []
+    if c.resolve_endpoint("") is .Some(primary) {
+        out.push(primary)
+    }
+    for spec in c.agent.fallback_models {
+        if c.resolve_endpoint(spec) is .Some(ep) {
+            out.push(ep)
+        }
+    }
+    out
 }

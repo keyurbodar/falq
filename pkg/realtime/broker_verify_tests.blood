@@ -114,8 +114,12 @@ test "Broker publish, NUL-keyed W-TinyLFU idempotency, epoch mismatch rejection,
         let bad_epoch = b.recover("thread:t1", 1u64, "old-epoch-0")
         assert !bad_epoch.recovered && bad_epoch.epoch_mismatch
 
-        let sse = format_publications_sse(rec.pubs.view_of(), "epoch-boot-1")
-        assert sse.contains("id: 2\nevent: text_delta")
-        assert sse.contains("id: 3\nevent: turn_finished")
+        // Offsets 1..=6 fit under twice the history size; the seventh trims back to the newest three.
+        for i in 4u64..8u64 {
+            assert b.publish(PublishInput { channel: "thread:t1", event: "e", data_json: "{}" }).pos.offset == i
+        }
+        let gap = b.recover("thread:t1", 1u64, "epoch-boot-1")
+        assert !gap.recovered && gap.pos.offset == 7u64
+        assert gap.pubs.len() == 4u64 && gap.pubs[0].offset == 4u64 && gap.pubs[3].offset == 7u64
     }
 }

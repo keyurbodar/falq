@@ -1,0 +1,887 @@
+/// Wire codecs for the OpenAI, Anthropic Messages, and Gemini streaming APIs, plus ordered endpoint failover.
+/// Encoders write JSON directly; decoders walk each SSE payload with `std.json.Cursor` and never build a DOM.
+namespace agent
+
+@derive(Copy, Eq, Show)
+pub enum LlmProvider {
+    OpenAi
+    Anthropic
+    Gemini
+}
+
+pub fn LlmProvider.from_kind(kind: str) -> Option<LlmProvider> {
+    match kind.lower() {
+        "openai" => .Some(.OpenAi)
+        "anthropic" => .Some(.Anthropic)
+        "gemini" | "google" => .Some(.Gemini)
+        _ => .None
+    }
+}
+
+/// Recognises the first-party hosts and gateways that mount a provider's API under its own path.
+pub fn LlmProvider.detect(base_url: str) -> LlmProvider {
+    let u = base_url.lower()
+    if u.contains("api.anthropic.com") || u.contains("/anthropic/v1") {
+        return .Anthropic
+    }
+    if u.contains("generativelanguage.googleapis.com") || u.contains("/google/v1") {
+        return .Gemini
+    }
+    .OpenAi
+}
+
+/// Reasoning the provider requires back on the next step of the same turn. `origin` is the
+/// endpoint that produced it: signatures are meaningless anywhere else, so other endpoints skip it.
+@derive(std.Json, Eq, Show)
+pub struct ReasoningBlock {
+    pub origin: str
+    pub text: str = ""
+    pub signature: str = ""
+    pub redacted: str = ""
+}
+
+priv const GEMINI_SYNTHETIC_ID: str = "gemini-call-"
+/// Google's documented stand-in for a function call that Gemini itself did not sign.
+priv const GEMINI_SKIP_SIGNATURE: str = "skip_thought_signature_validator"
+
+// ---- request encoding ----
+
+pub fn encode_chat_request_json(
+    model: str,
+    system_prompt: str,
+    messages: [Message],
+    enable_tools: bool,
+    origin: str = "",
+) -> str fails { std.json.Bad } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", model)
+    w.field_bool("stream", true)
+    w.key("stream_options")
+    w.begin_object()
+    w.field_bool("include_usage", true)
+    w.end_object()
+    w.key("messages")
+    w.begin_array()
+    if !system_prompt.is_empty() {
+        w.begin_object()
+        w.field_str("role", "system")
+        w.field_str("content", system_prompt)
+        w.end_object()
+    }
+    for m in messages {
+        w.begin_object()
+        w.field_str("role", m.role)
+        w.field_str("content", m.content)
+        if m.role == "tool" && !m.tool_call_id.is_empty() {
+            w.field_str("tool_call_id", m.tool_call_id)
+        }
+        if m.role == "assistant" && !m.tool_calls.is_empty() {
+            for r in m.reasoning {
+                if r.origin == origin && !r.text.is_empty() {
+                    w.field_str("reasoning_content", r.text)
+                    break
+                }
+            }
+            w.key("tool_calls")
+            w.begin_array()
+            for tc in m.tool_calls {
+                w.begin_object()
+                w.field_str("id", tc.id)
+                w.field_str("type", "function")
+                w.key("function")
+                w.begin_object()
+                w.field_str("name", tc.name)
+                w.field_str("arguments", tc.args_json)
+                w.end_object()
+                w.end_object()
+            }
+            w.end_array()
+        }
+        w.end_object()
+    }
+    w.end_array()
+    if enable_tools {
+        w.key("tools")
+        w.begin_array()
+        for t in builtin_tool_specs() {
+            w.begin_object()
+            w.field_str("type", "function")
+            w.key("function")
+            w.begin_object()
+            w.field_str("name", t.name)
+            w.field_str("description", t.description)
+            w.field_raw("parameters", t.params_json)?
+            w.end_object()
+            w.end_object()
+        }
+        w.end_array()
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Tool arguments as a JSON object; a model that emitted anything else replays as `{}`.
+priv fn args_object(args_json: str) -> str {
+    let is_object = try {
+        let probe = std.json.Writer.new()
+        probe.raw(args_json)?
+        std.json.Cursor.new(probe.view_of()).kind()? is .Object
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if is_object { args_json.clone() } else { "{}" }
+}
+
+/// Folds `system`-role history entries (the compaction brief) into the system prompt, where
+/// Anthropic and Gemini expect them.
+priv fn joined_system(system_prompt: str, messages: [Message]) -> str {
+    let out = system_prompt.clone()
+    for m in messages {
+        if m.role == "system" && !m.content.is_empty() {
+            out = if out.is_empty() { m.content.clone() } else { "${out}\n\n${m.content}" }
+        }
+    }
+    out
+}
+
+/// Claude 4.6 and later take adaptive thinking; older Claude models and other vendors' models
+/// served over the Messages wire reject the field.
+priv fn takes_adaptive_thinking(model: str) -> bool {
+    if !model.starts_with("claude-") {
+        return false
+    }
+    for old in ["claude-3", "-4-5", "-4-1", "-4-0", "-4-2025"] {
+        if model.contains(old) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn write_ephemeral(mut w: std.json.Writer) {
+    w.key("cache_control")
+    w.begin_object()
+    w.field_str("type", "ephemeral")
+    w.end_object()
+}
+
+priv fn anthropic_has_content(m: Message) -> bool {
+    m.role == "tool" || !m.content.is_empty() || !m.tool_calls.is_empty()
+}
+
+pub fn encode_anthropic_request_json(
+    model: str,
+    system_prompt: str,
+    messages: [Message],
+    enable_tools: bool,
+    origin: str,
+) -> str fails { std.json.Bad } {
+    let adaptive = takes_adaptive_thinking(model)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", model)
+    w.field_bool("stream", true)
+    w.field_u64("max_tokens", if adaptive { 64000u64 } else { 32000u64 })
+    if adaptive {
+        w.key("thinking")
+        w.begin_object()
+        w.field_str("type", "adaptive")
+        w.field_str("display", "summarized")
+        w.end_object()
+    }
+    if enable_tools {
+        w.key("tools")
+        w.begin_array()
+        for t in builtin_tool_specs() {
+            w.begin_object()
+            w.field_str("name", t.name)
+            w.field_str("description", t.description)
+            w.field_raw("input_schema", t.params_json)?
+            w.end_object()
+        }
+        w.end_array()
+    }
+    let system = joined_system(system_prompt, messages)
+    if !system.is_empty() {
+        w.key("system")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("type", "text")
+        w.field_str("text", system)
+        write_ephemeral(mut w)
+        w.end_object()
+        w.end_array()
+    }
+    let turns: Vec<u64> = []
+    for i in 0u64..messages.len() {
+        if messages[i].role != "system" && anthropic_has_content(messages[i]) {
+            turns.push(i)
+        }
+    }
+    w.key("messages")
+    w.begin_array()
+    let at: u64 = 0u64
+    while at < turns.len() {
+        let m = messages[turns[at]].clone()
+        let last = at + 1u64 == turns.len()
+        w.begin_object()
+        w.field_str("role", if m.role == "assistant" { "assistant" } else { "user" })
+        w.key("content")
+        w.begin_array()
+        if m.role == "tool" {
+            // Every result of one parallel tool batch belongs in a single user message.
+            while true {
+                let r = messages[turns[at]].clone()
+                let more = at + 1u64 < turns.len() && messages[turns[at + 1u64]].role == "tool"
+                w.begin_object()
+                w.field_str("type", "tool_result")
+                w.field_str("tool_use_id", r.tool_call_id)
+                w.field_str("content", r.content)
+                if at + 1u64 == turns.len() {
+                    write_ephemeral(mut w)
+                }
+                w.end_object()
+                if !more {
+                    break
+                }
+                at += 1u64
+            }
+        } else {
+            for r in m.reasoning {
+                if r.origin != origin {
+                    continue
+                }
+                if !r.redacted.is_empty() {
+                    w.begin_object()
+                    w.field_str("type", "redacted_thinking")
+                    w.field_str("data", r.redacted)
+                    w.end_object()
+                } else if !r.signature.is_empty() {
+                    w.begin_object()
+                    w.field_str("type", "thinking")
+                    w.field_str("thinking", r.text)
+                    w.field_str("signature", r.signature)
+                    w.end_object()
+                }
+            }
+            if !m.content.is_empty() {
+                w.begin_object()
+                w.field_str("type", "text")
+                w.field_str("text", m.content)
+                if last && m.tool_calls.is_empty() {
+                    write_ephemeral(mut w)
+                }
+                w.end_object()
+            }
+            for tc in m.tool_calls {
+                w.begin_object()
+                w.field_str("type", "tool_use")
+                w.field_str("id", tc.id)
+                w.field_str("name", tc.name)
+                w.field_raw("input", args_object(tc.args_json))?
+                w.end_object()
+            }
+        }
+        w.end_array()
+        w.end_object()
+        at += 1u64
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn write_gemini_text(mut w: std.json.Writer, text: str) {
+    w.begin_object()
+    w.field_str("text", text)
+    w.end_object()
+}
+
+pub fn encode_gemini_request_json(
+    model: str,
+    system_prompt: str,
+    messages: [Message],
+    enable_tools: bool,
+) -> str fails { std.json.Bad } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let system = joined_system(system_prompt, messages)
+    if !system.is_empty() {
+        w.key("systemInstruction")
+        w.begin_object()
+        w.key("parts")
+        w.begin_array()
+        write_gemini_text(mut w, system)
+        w.end_array()
+        w.end_object()
+    }
+    let turns: Vec<u64> = []
+    for i in 0u64..messages.len() {
+        if messages[i].role != "system" && anthropic_has_content(messages[i]) {
+            turns.push(i)
+        }
+    }
+    w.key("contents")
+    w.begin_array()
+    let at: u64 = 0u64
+    while at < turns.len() {
+        let m = messages[turns[at]].clone()
+        w.begin_object()
+        w.field_str("role", if m.role == "assistant" { "model" } else { "user" })
+        w.key("parts")
+        w.begin_array()
+        if m.role == "tool" {
+            while true {
+                let r = messages[turns[at]].clone()
+                w.begin_object()
+                w.key("functionResponse")
+                w.begin_object()
+                if !r.tool_call_id.starts_with(GEMINI_SYNTHETIC_ID) {
+                    w.field_str("id", r.tool_call_id)
+                }
+                w.field_str("name", r.tool_name)
+                w.key("response")
+                w.begin_object()
+                w.field_str("result", r.content)
+                w.end_object()
+                w.end_object()
+                w.end_object()
+                if at + 1u64 >= turns.len() || messages[turns[at + 1u64]].role != "tool" {
+                    break
+                }
+                at += 1u64
+            }
+        } else {
+            if !m.content.is_empty() {
+                write_gemini_text(mut w, m.content)
+            }
+            for i in 0u64..m.tool_calls.len() {
+                let tc = m.tool_calls[i].clone()
+                w.begin_object()
+                w.key("functionCall")
+                w.begin_object()
+                if !tc.id.starts_with(GEMINI_SYNTHETIC_ID) {
+                    w.field_str("id", tc.id)
+                }
+                w.field_str("name", tc.name)
+                w.field_raw("args", args_object(tc.args_json))?
+                w.end_object()
+                if !tc.signature.is_empty() {
+                    w.field_str("thoughtSignature", tc.signature)
+                } else if i == 0u64 {
+                    w.field_str("thoughtSignature", GEMINI_SKIP_SIGNATURE)
+                }
+                w.end_object()
+            }
+        }
+        w.end_array()
+        w.end_object()
+        at += 1u64
+    }
+    w.end_array()
+    if enable_tools {
+        w.key("tools")
+        w.begin_array()
+        w.begin_object()
+        w.key("functionDeclarations")
+        w.begin_array()
+        for t in builtin_tool_specs() {
+            w.begin_object()
+            w.field_str("name", t.name)
+            w.field_str("description", t.description)
+            w.field_raw("parameters", t.params_json)?
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        w.end_array()
+    }
+    if !model.starts_with("gemini-1") && !model.starts_with("gemini-2.0") {
+        w.key("generationConfig")
+        w.begin_object()
+        w.key("thinkingConfig")
+        w.begin_object()
+        w.field_bool("includeThoughts", true)
+        w.end_object()
+        w.end_object()
+    }
+    w.end_object()
+    w.finish()
+}
+
+// ---- response decoding ----
+
+/// One tool call under assembly. `index` is the provider's slot, not the position in the list.
+priv struct ToolCallAcc {
+    pub index: i64
+    pub id: str
+    pub name: str
+    pub args: std.bytes.Bytes
+    pub signature: str
+}
+
+/// Everything one streamed reply accumulates, whichever provider sent it.
+pub struct StreamAcc {
+    pub origin: str
+    /// Makes synthesized call ids unique across the steps of a turn.
+    pub id_salt: u64
+    pub text: std.bytes.Bytes
+    pub thinking: std.bytes.Bytes
+    priv calls: Vec<ToolCallAcc>
+    pub reasoning: Vec<ReasoningBlock>
+    pub tokens: BilledTokens
+    pub reported_cost: Option<i64>
+    pub finish: str
+    pub refusal: str
+    /// The provider said the reply is complete; an EOF before this is a truncated stream.
+    pub done: bool
+}
+
+pub fn StreamAcc.new(origin: str, id_salt: u64) -> StreamAcc {
+    StreamAcc {
+        origin: origin.clone(),
+        id_salt: id_salt,
+        text: std.bytes.Bytes.new(),
+        thinking: std.bytes.Bytes.new(),
+        calls: [],
+        reasoning: [],
+        tokens: BilledTokens {},
+        reported_cost: .None,
+        finish: "",
+        refusal: "",
+        done: false,
+    }
+}
+
+priv fn StreamAcc.push_text(mut a: StreamAcc, text: str, on_delta: LlmDelta -> bool) -> bool {
+    if text.is_empty() {
+        return true
+    }
+    a.text.push_str(text)
+    on_delta(.Text { text: text.clone() })
+}
+
+priv fn StreamAcc.push_thinking(mut a: StreamAcc, text: str, on_delta: LlmDelta -> bool) -> bool {
+    if text.is_empty() {
+        return true
+    }
+    a.thinking.push_str(text)
+    on_delta(.Thinking { text: text.clone() })
+}
+
+/// The position in `calls` of the provider's slot `index`, opening it on first sight.
+priv fn StreamAcc.call_slot(mut a: StreamAcc, index: i64) -> u64 {
+    for i in 0u64..a.calls.len() {
+        if a.calls[i].index == index {
+            return i
+        }
+    }
+    a.calls.push(ToolCallAcc { index: index, id: "", name: "", args: std.bytes.Bytes.new(), signature: "" })
+    a.calls.len() - 1u64
+}
+
+priv fn i64_field(c: std.json.Cursor, key: str) -> i64 fails { std.json.Bad } {
+    c.opt_i64(key)? ?? 0i64
+}
+
+/// Maps a provider's in-band `error` object to the HTTP status it would have carried.
+priv fn stream_error(e: std.json.Cursor) -> LlmError fails { std.json.Bad } {
+    let kind = if e.opt_field("type")? is .Some(t) {
+        if t.kind()? is .Str { t.as_str()? } else { "" }
+    } else {
+        ""
+    }
+    let code: u64 = if e.opt_field("code")? is .Some(cv) {
+        if cv.kind()? is .Number { cv.as_u64()? } else { 0u64 }
+    } else {
+        0u64
+    }
+    let status: u64 = match kind {
+        "overloaded_error" => 529u64
+        "rate_limit_error" => 429u64
+        "api_error" | "server_error" => 500u64
+        "timeout_error" => 504u64
+        "authentication_error" => 401u64
+        "permission_error" => 403u64
+        "invalid_request_error" => 400u64
+        _ => if code >= 400u64 && code <= 599u64 { code } else { 500u64 }
+    }
+    let msg = e.str_or("message", "provider reported an error")?
+    LlmError { status: status, message: if kind.is_empty() { msg } else { "${kind}: ${msg}" } }
+}
+
+priv fn openai_usage(mut a: StreamAcc, u: std.json.Cursor) fails { std.json.Bad } {
+    let prompt = i64_field(u, "prompt_tokens")?
+    let read: i64 = 0i64
+    let write: i64 = 0i64
+    if u.opt_field("prompt_tokens_details")? is .Some(d) {
+        read = i64_field(d, "cached_tokens")?
+        write = i64_field(d, "cache_write_tokens")?
+    }
+    let fresh = prompt - read - write
+    a.tokens = BilledTokens {
+        input: if fresh > 0i64 { fresh } else { 0i64 },
+        cache_read: read,
+        cache_write: write,
+        output: i64_field(u, "completion_tokens")?,
+    }
+    if u.opt_field("cost")? is .Some(c) {
+        if c.kind()? is .Number {
+            a.reported_cost = usd_json_to_micro(c.raw()?)
+        }
+    }
+}
+
+/// Applies a `delta` (streamed) or `message` (buffered) object: both spell their fields the same way.
+priv fn openai_message(mut a: StreamAcc, d: std.json.Cursor, on_delta: LlmDelta -> bool) -> bool fails { std.json.Bad } {
+    let go = true
+    let think = if d.opt_str("reasoning_content")? is .Some(r) { r } else { d.opt_str("reasoning")? ?? "" }
+    go = a.push_thinking(think, on_delta) && go
+    if d.opt_str("content")? is .Some(t) {
+        go = a.push_text(t, on_delta) && go
+    }
+    if d.opt_field("tool_calls")? is .Some(arr) {
+        let pos: i64 = 0i64
+        while arr.next_elem()? is .Some(tc) {
+            let slot = a.call_slot(tc.opt_i64("index")? ?? pos)
+            pos += 1i64
+            if tc.opt_str("id")? is .Some(id) {
+                if !id.is_empty() {
+                    a.calls[slot].id = id
+                }
+            }
+            if tc.opt_field("function")? is .Some(f) {
+                if f.opt_str("name")? is .Some(n) {
+                    if !n.is_empty() {
+                        a.calls[slot].name = n
+                    }
+                }
+                if f.opt_str("arguments")? is .Some(args) {
+                    a.calls[slot].args.push_str(args)
+                }
+            }
+        }
+    }
+    go
+}
+
+priv fn openai_payload(mut a: StreamAcc, c: std.json.Cursor, on_delta: LlmDelta -> bool) -> bool fails { std.json.Bad } {
+    let go = true
+    if c.opt_field("usage")? is .Some(u) {
+        openai_usage(mut a, u)?
+    }
+    if c.opt_field("choices")? is .Some(choices) {
+        if choices.next_elem()? is .Some(ch) {
+            if ch.opt_field("delta")? is .Some(d) {
+                go = openai_message(mut a, d, on_delta)?
+            } else if ch.opt_field("message")? is .Some(m) {
+                go = openai_message(mut a, m, on_delta)?
+            }
+            if ch.opt_str("finish_reason")? is .Some(r) {
+                a.finish = r
+                a.done = true
+            }
+        }
+    }
+    go
+}
+
+/// Anthropic reports `input_tokens` without cache traffic, and `message_delta` restates totals.
+priv fn anthropic_usage(mut a: StreamAcc, u: std.json.Cursor) fails { std.json.Bad } {
+    let t = a.tokens
+    a.tokens = BilledTokens {
+        input: u.opt_i64("input_tokens")? ?? t.input,
+        cache_read: u.opt_i64("cache_read_input_tokens")? ?? t.cache_read,
+        cache_write: u.opt_i64("cache_creation_input_tokens")? ?? t.cache_write,
+        output: u.opt_i64("output_tokens")? ?? t.output,
+    }
+}
+
+/// Opens a content block. A buffered reply arrives as already-complete blocks, so the same path
+/// also takes whatever text, thinking, or input the block starts with.
+priv fn anthropic_block(mut a: StreamAcc, index: i64, b: std.json.Cursor, on_delta: LlmDelta -> bool) -> bool fails { std.json.Bad } {
+    match b.str_or("type", "")? {
+        "text" => a.push_text(b.str_or("text", "")?, on_delta)
+        "thinking" => {
+            let t = b.str_or("thinking", "")?
+            a.reasoning.push(ReasoningBlock {
+                origin: a.origin.clone(),
+                text: t.clone(),
+                signature: b.str_or("signature", "")?,
+            })
+            a.push_thinking(t, on_delta)
+        }
+        "redacted_thinking" => {
+            a.reasoning.push(ReasoningBlock { origin: a.origin.clone(), redacted: b.str_or("data", "")? })
+            true
+        }
+        "tool_use" => {
+            let slot = a.call_slot(index)
+            a.calls[slot].id = b.str_or("id", "")?
+            a.calls[slot].name = b.str_or("name", "")?
+            if b.opt_field("input")? is .Some(input) {
+                let raw = input.raw()?
+                // A streamed block opens with `{}` and sends the real input as deltas.
+                if raw.len() > 2u64 {
+                    a.calls[slot].args.push_bytes(raw)
+                }
+            }
+            true
+        }
+        _ => true
+    }
+}
+
+priv fn anthropic_delta(mut a: StreamAcc, index: i64, d: std.json.Cursor, on_delta: LlmDelta -> bool) -> bool fails { std.json.Bad } {
+    match d.str_or("type", "")? {
+        "text_delta" => a.push_text(d.str_or("text", "")?, on_delta)
+        "thinking_delta" => {
+            let t = d.str_or("thinking", "")?
+            if a.reasoning.len() > 0u64 {
+                let at = a.reasoning.len() - 1u64
+                a.reasoning[at].text.push(t)
+            }
+            a.push_thinking(t, on_delta)
+        }
+        "signature_delta" => {
+            if a.reasoning.len() > 0u64 {
+                let at = a.reasoning.len() - 1u64
+                a.reasoning[at].signature.push(d.str_or("signature", "")?)
+            }
+            true
+        }
+        "input_json_delta" => {
+            let slot = a.call_slot(index)
+            a.calls[slot].args.push_str(d.str_or("partial_json", "")?)
+            true
+        }
+        _ => true
+    }
+}
+
+priv fn anthropic_stop(mut a: StreamAcc, c: std.json.Cursor) fails { std.json.Bad } {
+    if c.opt_str("stop_reason")? is .Some(r) {
+        a.finish = r
+    }
+    if c.opt_field("stop_details")? is .Some(sd) {
+        a.refusal = sd.str_or("category", "")?
+    }
+}
+
+priv fn anthropic_payload(mut a: StreamAcc, c: std.json.Cursor, on_delta: LlmDelta -> bool) -> bool fails { std.json.Bad } {
+    match c.str_or("type", "")? {
+        "message_start" => {
+            if c.opt_field("message")? is .Some(m) {
+                if m.opt_field("usage")? is .Some(u) {
+                    anthropic_usage(mut a, u)?
+                }
+            }
+            true
+        }
+        "content_block_start" => {
+            let index = i64_field(c, "index")?
+            if c.opt_field("content_block")? is .Some(b) { anthropic_block(mut a, index, b, on_delta)? } else { true }
+        }
+        "content_block_delta" => {
+            let index = i64_field(c, "index")?
+            if c.opt_field("delta")? is .Some(d) { anthropic_delta(mut a, index, d, on_delta)? } else { true }
+        }
+        "message_delta" => {
+            if c.opt_field("delta")? is .Some(d) {
+                anthropic_stop(mut a, d)?
+            }
+            if c.opt_field("usage")? is .Some(u) {
+                anthropic_usage(mut a, u)?
+            }
+            true
+        }
+        "message_stop" => {
+            a.done = true
+            true
+        }
+        "message" => {
+            let go = true
+            if c.opt_field("content")? is .Some(blocks) {
+                let index: i64 = 0i64
+                while blocks.next_elem()? is .Some(b) {
+                    go = anthropic_block(mut a, index, b, on_delta)? && go
+                    index += 1i64
+                }
+            }
+            anthropic_stop(mut a, c)?
+            if c.opt_field("usage")? is .Some(u) {
+                anthropic_usage(mut a, u)?
+            }
+            a.done = true
+            go
+        }
+        _ => true
+    }
+}
+
+priv fn gemini_part(mut a: StreamAcc, p: std.json.Cursor, on_delta: LlmDelta -> bool) -> bool fails { std.json.Bad } {
+    if p.opt_field("functionCall")? is .Some(f) {
+        let n = a.calls.len()
+        let slot = a.call_slot(n.to_i64())
+        let id = f.str_or("id", "")?
+        a.calls[slot].id = if id.is_empty() { "${GEMINI_SYNTHETIC_ID}${a.id_salt}-${n}" } else { id }
+        a.calls[slot].name = f.str_or("name", "")?
+        if f.opt_field("args")? is .Some(args) {
+            a.calls[slot].args.push_bytes(args.raw()?)
+        }
+        a.calls[slot].signature = p.str_or("thoughtSignature", "")?
+        return true
+    }
+    let text = p.str_or("text", "")?
+    if p.opt_bool("thought")? ?? false {
+        return a.push_thinking(text, on_delta)
+    }
+    a.push_text(text, on_delta)
+}
+
+priv fn gemini_payload(mut a: StreamAcc, c: std.json.Cursor, on_delta: LlmDelta -> bool) -> bool fails { std.json.Bad } {
+    let go = true
+    if c.opt_field("candidates")? is .Some(cands) {
+        if cands.next_elem()? is .Some(cand) {
+            if cand.opt_field("content")? is .Some(content) {
+                if content.opt_field("parts")? is .Some(parts) {
+                    while parts.next_elem()? is .Some(p) {
+                        go = gemini_part(mut a, p, on_delta)? && go
+                    }
+                }
+            }
+            if cand.opt_str("finishReason")? is .Some(r) {
+                a.finish = r
+                a.done = true
+            }
+        }
+    }
+    if c.opt_field("promptFeedback")? is .Some(pf) {
+        if pf.opt_str("blockReason")? is .Some(r) {
+            a.refusal = r
+            a.finish = "refusal"
+            a.done = true
+        }
+    }
+    if c.opt_field("usageMetadata")? is .Some(u) {
+        let read = i64_field(u, "cachedContentTokenCount")?
+        let fresh = i64_field(u, "promptTokenCount")? - read
+        a.tokens = BilledTokens {
+            input: if fresh > 0i64 { fresh } else { 0i64 },
+            cache_read: read,
+            output: i64_field(u, "candidatesTokenCount")? + i64_field(u, "thoughtsTokenCount")?,
+        }
+    }
+    go
+}
+
+/// Applies one SSE `data:` payload, or a whole buffered JSON reply. Returns `false` once
+/// `on_delta` asks to stop.
+pub fn StreamAcc.apply(
+    mut a: StreamAcc,
+    provider: LlmProvider,
+    payload: [u8],
+    on_delta: LlmDelta -> bool,
+) -> bool fails { LlmError } {
+    try {
+        let c = std.json.Cursor.new(payload)
+        if c.opt_field("error")? is .Some(e) {
+            fail stream_error(e)?
+        }
+        match provider {
+            .OpenAi => openai_payload(mut a, c, on_delta)?
+            .Anthropic => anthropic_payload(mut a, c, on_delta)?
+            .Gemini => gemini_payload(mut a, c, on_delta)?
+        }
+    } catch {
+        std.json.Bad { .. } => fail LlmError { status: 502u64, message: "malformed json from provider" }
+        LlmError { status, message } => fail LlmError { status: status, message: message }
+    }
+}
+
+priv fn bytes_text(move b: std.bytes.Bytes) -> str {
+    b.into_str_lossy()
+}
+
+/// Turns a completed stream into a reply, or reports why it is not one.
+pub fn StreamAcc.finish(move a: StreamAcc, model: str, unix_sec: i64) -> LlmReply fails { LlmError } {
+    let StreamAcc { origin, id_salt: _, text, thinking, calls, reasoning, tokens, reported_cost, finish, refusal, done } = move a
+    if !done {
+        fail LlmError { status: 502u64, message: "unexpected eof before the provider finished its reply" }
+    }
+    if finish == "refusal" || finish == "content_filter" {
+        fail LlmError { status: 0u64, message: "the model declined this request (${if refusal.is_empty() { finish } else { refusal }})" }
+    }
+    let truncated = finish == "length" || finish == "max_tokens" || finish == "MAX_TOKENS"
+    let out_calls: Vec<ToolCall> = Vec.with_capacity(calls.len())
+    for tc in move calls {
+        let ToolCallAcc { index: _, id, name, args, signature } = move tc
+        let args_json = bytes_text(move args)
+        if truncated {
+            fail LlmError { status: 0u64, message: "output limit reached inside tool call '${name}'" }
+        }
+        out_calls.push(ToolCall {
+            id: id,
+            name: name,
+            args_json: if args_json.is_empty() { "{}" } else { args_json },
+            signature: signature,
+        })
+    }
+    let think = bytes_text(move thinking)
+    // OpenAI-compatible servers have no signed blocks; thinking models still want the text back.
+    let blocks = move reasoning
+    if blocks.is_empty() && !think.is_empty() {
+        blocks.push(ReasoningBlock { origin: origin, text: think.clone() })
+    }
+    LlmReply {
+        text: bytes_text(move text),
+        thinking: think,
+        tool_calls: out_calls,
+        usage: TokenUsage {
+            input_tokens: tokens.prompt_total(),
+            output_tokens: tokens.output,
+            cache_read_tokens: tokens.cache_read,
+            cost_micro_usd: reported_cost ?? cost_micro_usd(model, tokens, unix_sec),
+        },
+        reasoning: blocks,
+    }
+}
+
+// ---- failover ----
+
+/// Whether a failure belongs to the endpoint rather than the request, so another may succeed.
+priv fn should_fail_over(err: LlmError) -> bool {
+    err.status == 429u64 || err.status >= 500u64 || classify_harness_error("${err.status}", err.message).retryable
+}
+
+/// Tries `endpoints` in order. A model chosen by the caller replaces only the first endpoint's;
+/// fallbacks always run the model they were configured with.
+pub layer FallbackLlm(endpoints: Vec<LlmEndpoint>): Llm needs { http.Client, std.sys.Clock } {
+    fn complete(model: str, system_prompt: str, messages: [Message], on_delta: LlmDelta -> bool) -> LlmReply fails { LlmError } {
+        let last = LlmError { status: 0u64, message: "no llm endpoint is configured" }
+        for i in 0u64..endpoints.len() {
+            let ep = if i == 0u64 { endpoints[i].with_model(model) } else { endpoints[i].clone() }
+            let emitted = false
+            let res: Result<LlmReply, LlmError> = try stream_completion(ep, system_prompt, messages, { d =>
+                if d is .Text { .. } || d is .Thinking { .. } {
+                    emitted = true
+                }
+                on_delta(d)
+            })
+            match res {
+                .Ok(reply) => return reply
+                .Err(err) => {
+                    if !should_fail_over(err) || i + 1u64 == endpoints.len() {
+                        fail err
+                    }
+                    if emitted {
+                        let _ = on_delta(.Reset)
+                    }
+                    last = err
+                }
+            }
+        }
+        fail last
+    }
+}

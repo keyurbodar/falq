@@ -1,105 +1,221 @@
-/// Global `http.App` middleware enforcing HS256 JWT / `access_key` auth, GCRA rate limiting, and `text/event-stream` SSE streaming.
+/// The HTTP edge: `FalqExchange` wraps the app's `http.Exchange` with rate limiting, auth and metrics,
+/// and serves the live SSE streams and the `/ws` upgrade.
 namespace falq
 
-@derive(std.Json, Eq, Show)
-pub struct LivePtyRequest {
-    pub command: str
-    pub cwd: str = "."
-    pub rows: u16 = 24u16
-    pub cols: u16 = 80u16
+priv const ROUTE_THREAD_STREAM: u32 = 9901u32
+priv const ROUTE_METRICS: u32 = 9902u32
+priv const ROUTE_APP_STREAM: u32 = 9903u32
+priv const ROUTE_WS: u32 = 9904u32
+
+/// Subprotocol the server speaks on `/ws`.
+pub const WS_PROTOCOL: str = "falq.v1"
+/// Browsers cannot set headers on a WebSocket, so they offer their token as a second subprotocol.
+priv const WS_BEARER_PROTOCOL: str = "falq.bearer."
+
+priv const LIVE_SSE: http.SseConfig = http.SseConfig {
+    max_queue_bytes: 16_777_216u64,
+    heartbeat_ms: 15_000u64,
+    write_timeout_ms: 30_000u64,
 }
 
-pub layer FalqMiddlewareApp(
+/// Takes over sockets whose `/ws` upgrade completed. Returning the connection declines it.
+pub shareable service WsAcceptor default WsAcceptor.None {
+    fn accept(move conn: http.DetachedConn) -> Option<http.DetachedConn>
+}
+
+pub layer WsAcceptor.None: WsAcceptor {
+    fn accept(move conn: http.DetachedConn) -> Option<http.DetachedConn> { .Some(move conn) }
+}
+
+/// Spends one unit of the global rate limit.
+pub fn within_rate(limiter: std.sync.Shared<std.sync.Mutex<ratelimit.Limiter>>, m: FalqMetrics) -> bool needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall().ns
+    let now_ns = if wall > 0i64 { wall.to_u64() } else { 0u64 }
+    let allowed = std.sync.Shared.with_mutex<ratelimit.Limiter, bool>(limiter, |mut lim: ratelimit.Limiter| -> bool {
+        lim.allow(now_ns)
+    })
+    if !allowed {
+        m.rate_limited.inc()
+    }
+    allowed
+}
+
+/// Comma-separated subprotocols offered by a WebSocket client.
+priv fn offered_protocols(req: http.Request) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in std.text.split(req.header("Sec-WebSocket-Protocol") ?? "", ",") {
+        out.push(p.trim().clone())
+    }
+    out
+}
+
+priv fn request_token(req: http.Request) -> str {
+    if req.header("Authorization") is .Some(auth) && auth.starts_with("Bearer ") {
+        return auth[7..auth.len()].clone()
+    }
+    if req.header("X-Falq-Token") is .Some(tok) {
+        return tok
+    }
+    if req.route_id == ROUTE_WS {
+        for p in offered_protocols(req) {
+            if p.starts_with(WS_BEARER_PROTOCOL) {
+                return p[WS_BEARER_PROTOCOL.len()..p.len()].clone()
+            }
+        }
+    }
+    ""
+}
+
+priv fn token_is_valid(token: str, access_key: str, jwt_secret: str) -> bool needs { std.sys.Clock } {
+    if token.is_empty() {
+        return false
+    }
+    if std.crypto.ct_eq(token, access_key) {
+        return true
+    }
+    let claims: Result<store.FalqTokenClaims, jwt.Error> = try store.verify_falq_jwt(token, jwt_secret, std.sys.Clock.wall().ns / 1000000000i64)
+    claims.is_ok()
+}
+
+/// Whether a browser on another site is asking. Such a page can open a WebSocket to localhost, and with
+/// no access key configured nothing else would stop it.
+priv fn is_cross_origin(req: http.Request) -> bool {
+    let origin = req.header("Origin") ?? return false
+    let host = req.header("Host") ?? ""
+    origin != "http://${host}" && origin != "https://${host}"
+}
+
+priv fn has_token(value: Option<str>, want: str) -> bool {
+    for part in std.text.split(value ?? "", ",") {
+        if std.text.eq_ignore_ascii_case(part.trim(), want) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ws_upgrade(req: http.Request) -> http.Outcome {
+    if !has_token(req.header("Upgrade"), "websocket") || !has_token(req.header("Connection"), "upgrade") {
+        return .Reply(http.Response.error_json(426u16, "upgrade_required", "expected a websocket upgrade").with_header("Upgrade", "websocket"))
+    }
+    if (req.header("Sec-WebSocket-Version") ?? "").trim() != "13" {
+        return .Reply(http.Response.error_json(426u16, "unsupported_version", "websocket version 13 is required").with_header("Sec-WebSocket-Version", "13"))
+    }
+    let accept = http.websocket_accept_key((req.header("Sec-WebSocket-Key") ?? "").trim())
+    if accept.is_empty() {
+        return .Reply(http.Response.error_json(400u16, "bad_request", "invalid Sec-WebSocket-Key"))
+    }
+    let speaks_ours = false
+    for p in offered_protocols(req) {
+        if p == WS_PROTOCOL {
+            speaks_ours = true
+        }
+    }
+    try {
+        let head = http.ResponseHead.new(101u16)
+            .with_header("Upgrade", "websocket")?
+            .with_header("Connection", "Upgrade")?
+            .with_header("Sec-WebSocket-Accept", accept)?
+        if speaks_ours {
+            head = head.with_header("Sec-WebSocket-Protocol", WS_PROTOCOL)?
+        }
+        .Upgrade { head: head }
+    } catch {
+        err => .Reply(http.Response.error_json(500u16, "internal", std.text.show(err)))
+    }
+}
+
+/// The answer for a request that may not proceed.
+priv fn refusal(
+    req: http.Request,
+    access_key: str,
+    jwt_secret: str,
+    limiter: std.sync.Shared<std.sync.Mutex<ratelimit.Limiter>>,
+    m: FalqMetrics,
+) -> Option<http.Response> needs { std.sys.Clock } {
+    m.requests.inc()
+    if !within_rate(limiter, m) {
+        return .Some(http.Response.error_json(429u16, "rate_limited", "too many requests"))
+    }
+    if access_key.is_empty() || std.bytes.eq(req.path(), "/api/v1/health") || token_is_valid(request_token(req), access_key, jwt_secret) {
+        return .None
+    }
+    m.auth_rejected.inc()
+    .Some(http.Response.error_json(401u16, "unauthorized", "invalid or missing bearer token"))
+}
+
+/// Opens a live stream of `topic`, resuming from the client's `Last-Event-ID` and `X-Falq-Epoch`.
+priv fn live_stream(
+    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
+    conn: http.ConnId,
+    req: http.Request,
+    topic: str,
+    replay: bool,
+) -> http.Outcome needs { http.SseHub } {
+    let last_id: Option<u64> = if req.header("Last-Event-ID") is .Some(raw) {
+        try { .Some(std.num.parse_u64(raw.trim())?) } catch {
+            std.Malformed { .. } => .None
+            std.Overflow { .. } => .None
+        }
+    } else {
+        .None
+    }
+    let client_epoch = req.header("X-Falq-Epoch") ?? ""
+    let epoch = agent.subscribe_sse(hub, conn, topic, last_id, client_epoch, replay) ?? return .Reply(
+        http.Response.error_json(503u16, "stream_unavailable", "too many live subscriptions"),
+    )
+    let head = http.ResponseHead.sse().with_header("X-Falq-Epoch", epoch) ?? http.ResponseHead.sse()
+    .Sse { head: head, config: LIVE_SSE }
+}
+
+pub layer FalqExchange(
     access_key: str,
     jwt_secret: str,
     limiter: std.sync.Shared<std.sync.Mutex<ratelimit.Limiter>>,
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
     m: FalqMetrics,
-): http.App needs { http.App, std.sys.Clock, pty.PtySys, std.os.Libc } {
+): http.Exchange needs { http.Exchange, http.SseHub, WsAcceptor, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        http.App.routes(mut b)?
-        b.add(.Get, "/api/v1/threads/{id}/stream", 9901u32)?
-        b.add(.Get, "/api/v1/metrics", 9902u32)?
-        b.add(.Post, "/api/v1/terminals/pty", 9903u32)?
+        http.Exchange.routes(mut b)?
+        b.add(.Get, "/api/v1/threads/{id}/stream", ROUTE_THREAD_STREAM)?
+        b.add(.Get, "/api/v1/metrics", ROUTE_METRICS)?
+        b.add(.Get, "/api/v1/events/stream", ROUTE_APP_STREAM)?
+        b.add(.Get, "/ws", ROUTE_WS)?
     }
 
-    fn handle(mut req: http.Request) -> http.Response {
-        m.requests.inc()
-        let now_ns_i64 = std.sys.Clock.wall().ns
-        let now_ns = if now_ns_i64 > 0i64 { now_ns_i64.to_u64() } else { 0u64 }
-        let allowed = std.sync.Shared.with_mutex<ratelimit.Limiter, bool>(limiter, |mut lim: ratelimit.Limiter| -> bool {
-            lim.allow(now_ns)
-        })
-        if !allowed {
-            m.rate_limited.inc()
-            return http.Response.error_json(429u16, "rate_limited", "too many requests")
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if refusal(req, access_key, jwt_secret, limiter, m) is .Some(res) {
+            return .Reply(res)
         }
-
-        let path = std.text.from_utf8_slice(req.path()) ?? ""
-        if !access_key.is_empty() && path != "/api/v1/health" {
-            let mut_tok = ""
-            if req.header("Authorization") is .Some(auth) {
-                if auth.starts_with("Bearer ") {
-                    mut_tok = auth[7..auth.len()].clone()
-                }
-            }
-            if mut_tok.is_empty() {
-                if req.header("X-Falq-Token") is .Some(xt) {
-                    mut_tok = xt
-                }
-            }
-            let auth_ok = if mut_tok == access_key {
-                true
-            } else if !mut_tok.is_empty() {
-                let now_sec = now_ns_i64 / 1000000000i64
-                let vres: Result<store.FalqTokenClaims, jwt.Error> = try store.verify_falq_jwt(mut_tok, jwt_secret, now_sec)
-                vres.is_ok()
-            } else {
-                false
-            }
-            if !auth_ok {
-                m.auth_rejected.inc()
-                return http.Response.error_json(401u16, "unauthorized", "invalid or missing bearer token")
-            }
-        }
-
-        if req.route_id == 9901u32 {
-            let tid = if req.param_count > 0u8 {
-                let sp = req.params[0]
-                std.text.from_utf8_slice(req.rx.view_range(sp.off.to_u64(), (sp.off + sp.len).to_u64())) ?? ""
-            } else {
-                ""
-            }
-            let after_seq: u64 = if req.header("Last-Event-ID") is .Some(id_hdr) {
-                std.num.parse_u64(id_hdr.trim()) ?? 0u64
-            } else {
-                0u64
-            }
-            let client_epoch = req.header("X-Falq-Epoch") ?? ""
-            let (epoch, sse_body) = std.sync.Shared.with_mutex<agent.EventHubState, (str, str)>(hub, |mut st: agent.EventHubState| -> (str, str) {
-                st.render_sse_recover(tid, after_seq, client_epoch)
-            })
-            return http.Response.text(200u16, sse_body)
-                .with_content_type("text/event-stream")
-                .with_header("X-Falq-Epoch", epoch)
-        }
-
-        if req.route_id == 9902u32 {
-            return http.Response.json(200u16, m.snapshot())
-        }
-
-        if req.route_id == 9903u32 {
-            let body_s = std.text.from_utf8_slice(req.body_bytes()) ?? "{}"
-            return try {
-                let pr = std.json.decode<LivePtyRequest>(body_s)?
-                let out = agent.run_live_pty(pr.command, pr.cwd, pr.rows, pr.cols)?
-                http.Response.json(200u16, out)
-            } catch {
-                std.sys.IoError { .. } => http.Response.error_json(500u16, "pty_error", "failed to run live OS PTY")
-                err => http.Response.error_json(400u16, "bad_request", std.text.show(err))
-            }
-        }
-
-        http.App.handle(mut req)
+        http.Exchange.check_head(meta, req)
     }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        // `check_head` only sees matched routes.
+        if req.match_status != 200u16 && refusal(req, access_key, jwt_secret, limiter, m) is .Some(res) {
+            return .Reply(res)
+        }
+        match req.route_id {
+            ROUTE_THREAD_STREAM => live_stream(hub, meta.conn_id, req, agent.thread_topic(req.param(0u64) ?? ""), true)
+            ROUTE_APP_STREAM => live_stream(hub, meta.conn_id, req, agent.APP_EVENTS_TOPIC, false)
+            ROUTE_METRICS => .Reply(http.Response.json(200u16, m.snapshot()))
+            ROUTE_WS => if access_key.is_empty() && is_cross_origin(req) {
+                .Reply(http.Response.error_json(403u16, "forbidden", "cross-origin websocket"))
+            } else {
+                ws_upgrade(req)
+            }
+            _ => http.Exchange.handle(meta, mut req, body)
+        }
+    }
+
+    fn on_upgrade(_meta: http.RequestMeta, _flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        WsAcceptor.accept(move detached)
+    }
+
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        http.SseHub.unsubscribe_all(meta.conn_id)
+        http.Exchange.on_close(meta, reason)
+    }
+
+    ..
 }

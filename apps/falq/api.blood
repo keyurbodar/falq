@@ -1,15 +1,17 @@
 /// `@derive(http.Api)` persistent service backed by `pkg/store` (`bsqlite`, W-TinyLFU, AES-256-GCM Vault, JWT, `pkg/decimal`) and `pkg/agent`.
 namespace falq
 
+/// Operations that call models, spawn processes or wait on terminals run on the worker pool; the rest
+/// answer inline on the reactor.
 @derive(http.Api)
-pub service FalqApi {
+pub shareable service FalqApi {
     @http.get(path: "/api/v1/health")
     fn health() -> HealthReply
 
     @http.get(path: "/api/v1/stats")
     fn stats() -> store.SysStats
 
-    @http.get(path: "/api/v1/harnesses")
+    @http.get(path: "/api/v1/harnesses", body_plan: .Worker)
     fn harnesses() -> HarnessesReply
 
     @http.get(path: "/api/v1/commands")
@@ -33,7 +35,7 @@ pub service FalqApi {
     @http.post(path: "/api/v1/threads/{id}/fork")
     fn fork_thread(id: str, body: ForkRequest) -> ForkReply
 
-    @http.post(path: "/api/v1/threads/{id}/send")
+    @http.post(path: "/api/v1/threads/{id}/send", body_plan: .Worker)
     fn send_turn(id: str, body: SendRequest) -> SendReply
 
     @http.post(path: "/api/v1/threads/{id}/abort")
@@ -126,37 +128,40 @@ pub service FalqApi {
     @http.post(path: "/api/v1/plugins/{id}/vault/get")
     fn plugin_vault_get(id: str, body: VaultGetRequest) -> VaultGetReply
 
-    @http.post(path: "/api/v1/hooks/dispatch")
+    @http.post(path: "/api/v1/hooks/dispatch", body_plan: .Worker)
     fn dispatch_hook(body: HookDispatchRequest) -> agent.HookDispatchReport
 
-    @http.get(path: "/api/v1/terminals")
+    @http.post(path: "/api/v1/terminals/pty", body_plan: .Worker)
+    fn run_pty(body: LivePtyRequest) -> agent.LivePtyResult fails { http.Answered }
+
+    @http.get(path: "/api/v1/terminals", body_plan: .Worker)
     fn list_terminals() -> TerminalsReply
 
-    @http.post(path: "/api/v1/terminals/open")
+    @http.post(path: "/api/v1/terminals/open", body_plan: .Worker)
     fn open_terminal(body: TerminalOpenRequest) -> agent.TerminalInfo
 
-    @http.post(path: "/api/v1/terminals/{id}/exec")
+    @http.post(path: "/api/v1/terminals/{id}/exec", body_plan: .Worker)
     fn exec_terminal(id: str, body: TerminalExecRequest) -> TerminalScreenReply
 
-    @http.post(path: "/api/v1/terminals/{id}/resize")
+    @http.post(path: "/api/v1/terminals/{id}/resize", body_plan: .Worker)
     fn resize_terminal(id: str, body: TerminalResizeRequest) -> OkReply
 
-    @http.get(path: "/api/v1/terminals/{id}/screen")
+    @http.get(path: "/api/v1/terminals/{id}/screen", body_plan: .Worker)
     fn screen_terminal(id: str) -> TerminalScreenReply
 
-    @http.delete(path: "/api/v1/terminals/{id}")
+    @http.delete(path: "/api/v1/terminals/{id}", body_plan: .Worker)
     fn close_terminal(id: str) -> OkReply
 
-    @http.post(path: "/api/v1/git/worktree/create")
+    @http.post(path: "/api/v1/git/worktree/create", body_plan: .Worker)
     fn worktree_create(body: WorktreeRequest) -> OkReply
 
-    @http.post(path: "/api/v1/git/worktree/remove")
+    @http.post(path: "/api/v1/git/worktree/remove", body_plan: .Worker)
     fn worktree_remove(body: WorktreeRequest) -> OkReply
 
     @http.get(path: "/api/v1/subagents")
     fn list_subagents() -> SubagentsReply
 
-    @http.post(path: "/api/v1/subagents/delegate")
+    @http.post(path: "/api/v1/subagents/delegate", body_plan: .Worker)
     fn delegate_subagent(body: SubagentDelegateRequest) -> SubagentDelegateReply
 
     @http.post(path: "/api/v1/subagents/{id}/cancel")
@@ -172,6 +177,89 @@ pub fn resolve_jwt_secret() -> str needs { std.sys.Env } {
     std.sys.Env.var("FALQ_JWT_SECRET") ?? "falq-dev-jwt-hs256-secret-key-32b!"
 }
 
+priv fn find_turn(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>, op_id: str) -> Option<store.DurableTurnRow> needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex<store.Store, Option<store.DurableTurnRow>>(db_ref, |mut s: store.Store| -> Option<store.DurableTurnRow> {
+        try {
+            s.get_turn_by_op_id(op_id.clone())?
+        } catch {
+            err => {
+                let _ = err
+                .None
+            }
+        }
+    })
+}
+
+priv fn deduplicated_reply(prev: store.DurableTurnRow) -> SendReply {
+    SendReply {
+        ok: prev.phase == "done",
+        turn_id: prev.id.clone(),
+        deduplicated: true,
+        text: prev.result_text.clone(),
+        steps: 0u64,
+        error: prev.error_msg.clone(),
+    }
+}
+
+/// Claims the thread, waiting up to half a second: a client that reacts to `turn_finished` can arrive
+/// before the turn it saw finish has been written.
+priv fn begin_turn_soon(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>, thread_id: str) -> Option<u64> needs { std.sys.Clock } {
+    for _ in 0u64..20u64 {
+        if begin_turn(hub, thread_id) is .Some(ticket) {
+            return .Some(ticket)
+        }
+        std.sys.Clock.sleep(std.time.millis(25i64))
+    }
+    begin_turn(hub, thread_id)
+}
+
+pub fn begin_turn(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>, thread_id: str) -> Option<u64> {
+    std.sync.Shared.with_mutex<agent.EventHubState, Option<u64>>(hub, |mut st: agent.EventHubState| -> Option<u64> { st.begin_turn(thread_id) })
+}
+
+pub fn end_turn(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>, thread_id: str, ticket: u64) {
+    std.sync.Shared.with_mutex<agent.EventHubState, ()>(hub, |mut st: agent.EventHubState| { st.end_turn(thread_id, ticket) })
+}
+
+priv fn request_cancel(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>, thread_id: str) -> bool {
+    std.sync.Shared.with_mutex<agent.EventHubState, bool>(hub, |mut st: agent.EventHubState| -> bool { st.request_cancel(thread_id) })
+}
+
+@derive(std.Json)
+priv struct TurnLifecycleWire {
+    pub thread_id: str
+    pub turn_id: str
+    pub error: str
+}
+
+pub enum TurnEvent {
+    Started
+    Finished
+    Failed { error: str }
+    Cancelled
+}
+
+/// Announces a turn's lifecycle on `app:events`, and its failure or cancellation on its thread, whose
+/// own stream otherwise ends without a `turn_finished`.
+pub fn publish_turn(
+    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
+    ev: TurnEvent,
+    thread_id: str,
+    turn_id: str,
+) needs { std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let (name, error, on_thread) = match ev {
+        .Started => ("turn_started", "", false)
+        .Finished => ("turn_finished", "", false)
+        .Failed { error } => ("turn_failed", error.clone(), true)
+        .Cancelled => ("turn_cancelled", "", true)
+    }
+    let data = std.json.encode(TurnLifecycleWire { thread_id: thread_id.clone(), turn_id: turn_id.clone(), error: error })
+    if on_thread {
+        agent.publish_live(hub, agent.thread_topic(thread_id), name, data)
+    }
+    agent.publish_live(hub, agent.APP_EVENTS_TOPIC, name, data)
+}
+
 pub layer FalqApiLive(
     db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
     vault_key: Vec<u8>,
@@ -179,7 +267,7 @@ pub layer FalqApiLive(
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
     terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
     subagents: std.sync.Shared<std.sync.Mutex<agent.SubagentHubState>>,
-): FalqApi needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, pty.PtySys, std.os.Libc, std.tasks.Tasks, http.Call, agent.Llm, agent.ToolRunner } {
+): FalqApi needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, pty.PtySys, std.os.Libc, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner } {
     fn health() -> HealthReply {
         HealthReply {
             status: "ok",
@@ -311,30 +399,19 @@ pub layer FalqApiLive(
 
     fn send_turn(id: str, body: SendRequest) -> SendReply {
         let now_ms = std.sys.Clock.wall().ns / 1000000i64
-        let existing = std.sync.Shared.with_mutex<store.Store, Option<store.DurableTurnRow>>(db_ref, |mut s: store.Store| -> Option<store.DurableTurnRow> {
-            try {
-                s.get_turn_by_op_id(body.op_id.clone())?
-            } catch {
-                err => {
-                    let _ = err
-                    .None
-                }
-            }
-        })
-        if existing is .Some(prev) {
-            return SendReply {
-                ok: prev.phase == "done",
-                turn_id: prev.id,
-                deduplicated: true,
-                text: prev.result_text,
-                steps: 0u64,
-                error: prev.error_msg,
-            }
+        if find_turn(db_ref, body.op_id) is .Some(prev) {
+            return deduplicated_reply(prev)
         }
+        let ticket = begin_turn_soon(hub, id) ?? return SendReply { ok: false, error: "thread already has a running turn" }
+        defer { end_turn(hub, id, ticket) }
 
         let turn_id = "turn:${id}:${body.op_id}"
-        let history_events = std.sync.Shared.with_mutex<store.Store, Vec<store.EventRow>>(db_ref, |mut s: store.Store| -> Vec<store.EventRow> {
+        // The lookup is repeated under the lock that claims the op, so two threads cannot run one op.
+        let claimed = std.sync.Shared.with_mutex<store.Store, Result<Vec<store.EventRow>, store.DurableTurnRow>>(db_ref, |mut s: store.Store| -> Result<Vec<store.EventRow>, store.DurableTurnRow> {
             try {
+                if s.get_turn_by_op_id(body.op_id.clone())? is .Some(prev) {
+                    return .Err(prev)
+                }
                 s.upsert_durable_turn(store.DurableTurnRow {
                     id: turn_id.clone(),
                     thread_id: id.clone(),
@@ -346,14 +423,19 @@ pub layer FalqApiLive(
                     created_at: now_ms,
                     updated_at: now_ms,
                 })?
-                s.list_events(id.clone(), 50i64)?
+                .Ok(s.list_events(id.clone(), 50i64)?)
             } catch {
                 err => {
                     let _ = err
-                    []
+                    .Ok([])
                 }
             }
         })
+        let history_events: Vec<store.EventRow> = match claimed {
+            .Ok(events) => events
+            .Err(prev) => return deduplicated_reply(prev)
+        }
+        publish_turn(hub, .Started, id, turn_id)
 
         let hist_msgs: Vec<agent.Message> = []
         for ev in history_events {
@@ -443,6 +525,10 @@ pub layer FalqApiLive(
             })
             match claude_res {
                 .Ok(cr) => {
+                    provide { agent.HubEventSink(id.clone(), hub) } {
+                        agent.EventSink.emit(.TextDelta { text: cr.text.clone() })
+                        agent.EventSink.emit(.TurnFinished { text: cr.text.clone(), steps: 1u64, usage: cr.usage })
+                    }
                     if !cr.provider_session_id.is_empty() {
                         if thr_opt is .Some(t) {
                             let updated_t = t.clone()
@@ -541,6 +627,8 @@ pub layer FalqApiLive(
                         }
                     }
                 })
+                end_turn(hub, id, ticket)
+                publish_turn(hub, .Finished, id, turn_id)
                 let hook_rows = std.sync.Shared.with_mutex<store.Store, Vec<store.PluginRow>>(db_ref, |mut s: store.Store| -> Vec<store.PluginRow> {
                     try {
                         s.list_plugins()?
@@ -574,13 +662,19 @@ pub layer FalqApiLive(
                 }
             }
             .Err(llm_err) => {
+                let cancelled = llm_err.status == agent.TURN_CANCELLED_STATUS
+                let stopping = std.sync.Shared.with_mutex<agent.EventHubState, bool>(hub, |mut st: agent.EventHubState| -> bool { st.is_stopping() })
+                if cancelled && stopping {
+                    // Left "running" so the next boot resumes it from its saved steps.
+                    return SendReply { ok: false, turn_id: turn_id, error: "server is shutting down" }
+                }
                 let _ = std.sync.Shared.with_mutex<store.Store, bool>(db_ref, |mut s: store.Store| -> bool {
                     try {
                         s.upsert_durable_turn(store.DurableTurnRow {
                             id: turn_id.clone(),
                             thread_id: id.clone(),
                             op_id: body.op_id.clone(),
-                            phase: "failed",
+                            phase: if cancelled { "cancelled" } else { "failed" },
                             prompt: body.prompt.clone(),
                             attempts: 1i64,
                             max_attempts: 3i64,
@@ -596,6 +690,8 @@ pub layer FalqApiLive(
                         }
                     }
                 })
+                end_turn(hub, id, ticket)
+                publish_turn(hub, if cancelled { .Cancelled } else { .Failed { error: llm_err.message.clone() } }, id, turn_id)
                 SendReply {
                     ok: false,
                     turn_id: turn_id,
@@ -617,7 +713,7 @@ pub layer FalqApiLive(
                 }
             }
         })
-        OkReply { ok: updated }
+        OkReply { ok: request_cancel(hub, id) || updated }
     }
 
     fn confirm_turn(id: str, body: ConfirmRequest) -> OkReply {
@@ -633,7 +729,8 @@ pub layer FalqApiLive(
                 }
             }
         })
-        OkReply { ok: updated }
+        let stopped = !body.approved && request_cancel(hub, id)
+        OkReply { ok: stopped || updated }
     }
 
     fn pending_turns() -> PendingTurnsReply {
@@ -1098,6 +1195,14 @@ pub layer FalqApiLive(
         agent.dispatch_hook_event(plugins.view_of(), body.event, body.payload_json)
     }
 
+    fn run_pty(body: LivePtyRequest) -> agent.LivePtyResult fails { http.Answered } {
+        try {
+            agent.run_live_pty(body.command, body.cwd, body.rows, body.cols)?
+        } catch {
+            std.sys.IoError { .. } => fail http.Answered { answer: http.Response.error_json(500u16, "pty_error", "failed to run live OS PTY") }
+        }
+    }
+
     fn list_terminals() -> TerminalsReply {
         let out = std.sync.Shared.with_mutex<agent.TerminalHubState, Vec<agent.TerminalInfo>>(terms, |mut st: agent.TerminalHubState| -> Vec<agent.TerminalInfo> {
             st.list()
@@ -1206,13 +1311,8 @@ pub layer FalqApiLive(
             interaction_mode: "default",
             max_steps: 8u64,
         }
-        let res: Result<agent.TurnOutcome, agent.LlmError> = scope(max_concurrency = 4u64) {
-            let task = fork {
-                provide { agent.HubEventSink(body.parent_thread_id.clone(), hub), SqliteStepStore(db_ref) } {
-                    try agent.run_turn_durable(req, "sub:${body.task_id}", empty_hist.view_of())
-                }
-            }
-            std.tasks.Task.join_ok(move task)
+        let res: Result<agent.TurnOutcome, agent.LlmError> = provide { agent.HubEventSink(body.parent_thread_id.clone(), hub), SqliteStepStore(db_ref) } {
+            try agent.run_turn_durable(req, "sub:${body.task_id}", empty_hist.view_of())
         }
         let final_rec = std.sync.Shared.with_mutex<agent.SubagentHubState, Option<agent.SubagentTaskRecord>>(subagents, |mut st: agent.SubagentHubState| -> Option<agent.SubagentTaskRecord> {
             match res {

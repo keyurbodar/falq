@@ -15,7 +15,7 @@ priv struct RemoteToolResp {
     pub error: str = ""
 }
 
-pub layer RemoteNodeTools(endpoint: str, jwt_token: str): ToolRunner needs { http.Call } {
+pub layer RemoteNodeTools(endpoint: str, jwt_token: str): ToolRunner needs { http.Client } {
     fn execute(call: ToolCall) -> str fails { ToolError } {
         let url = if endpoint.ends_with("/") {
             "${endpoint}node/v1/tool/exec"
@@ -37,7 +37,7 @@ pub layer RemoteNodeTools(endpoint: str, jwt_token: str): ToolRunner needs { htt
             move req_base
         }
         let resp = try {
-            http.Call.execute(req)?
+            provide { http.Call.FromClient } { http.Call.execute(req)? }
         } catch {
             err => fail ToolError { tool: call.name.clone(), message: std.text.show(err) }
         }

@@ -19,7 +19,7 @@ pub layer FalqServerTools(
     db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
     subagents: std.sync.Shared<std.sync.Mutex<agent.SubagentHubState>>,
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
-): agent.ToolRunner needs { std.sys.Fs, std.sys.Clock, std.sys.Process, agent.Llm, agent.ToolRunner } {
+): agent.ToolRunner needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner } {
     fn execute(call: agent.ToolCall) -> str fails { agent.ToolError } {
         if call.name == "mcp_tool_search" {
             let args = try {

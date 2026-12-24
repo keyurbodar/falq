@@ -1,4 +1,4 @@
-/// Centrifuge-grade pure-Blood Realtime Broker: `std.SecureMap` channels, `(epoch, offset)` recovery, NUL-keyed W-TinyLFU idempotency, and SSE formatting.
+/// Centrifuge-grade pure-Blood Realtime Broker: `std.SecureMap` channels, `(epoch, offset)` recovery, and NUL-keyed W-TinyLFU idempotency.
 namespace realtime
 
 @derive(std.Json, Eq, Show)
@@ -36,6 +36,7 @@ pub struct ChannelStream {
 
 pub struct Broker {
     pub epoch: str
+    /// Publications always kept per channel; up to twice as many are held between trims.
     pub history_size: u64
     pub channels: std.SecureMap<str, ChannelStream>
     pub idempotency: cache.Cache<str, u64>
@@ -86,35 +87,24 @@ pub fn Broker.publish(
         }
     }
 
-    let st = if b.channels.remove(inp.channel) is .Some(existing) {
-        existing
-    } else {
-        ChannelStream { top_offset: 0u64, history: Vec.with_capacity(16u64) }
-    }
-
-    let next_off = st.top_offset + 1u64
-    let pub_item = Publication {
-        offset: next_off,
-        event: inp.event.clone(),
-        data_json: inp.data_json.clone(),
-        time_ms: now_ms,
-    }
-    let hist = st.history
-    if hist.len() >= b.history_size {
-        hist.reverse()
-        let popped = try {
-            hist.pop()?
-            true
-        } catch {
-            std.NotFound { .. } => false
+    let keep = b.history_size
+    let next_off: u64 = 0u64
+    let slot = b.channels.ensure_str(inp.channel[..], ChannelStream { top_offset: 0u64, history: [] })
+    b.channels.with_value_mut(slot, |mut st: ChannelStream| {
+        // Trimming at twice the size keeps the drop amortised O(1) per publish.
+        if st.history.len() >= keep * 2u64 {
+            st.history.reverse()
+            st.history.truncate(keep)
+            st.history.reverse()
         }
-        let _ = popped
-        hist.reverse()
-    }
-    hist.push(pub_item)
-    b.channels.insert(inp.channel.clone(), ChannelStream {
-        top_offset: next_off,
-        history: hist,
+        next_off = st.top_offset + 1u64
+        st.top_offset = next_off
+        st.history.push(Publication {
+            offset: next_off,
+            event: inp.event.clone(),
+            data_json: inp.data_json.clone(),
+            time_ms: now_ms,
+        })
     })
 
     if !inp.idempotency_key.is_empty() {
@@ -160,15 +150,4 @@ pub fn Broker.recover(b: Broker, channel: str, since_offset: u64, client_epoch: 
         pos: StreamPosition { offset: 0u64, epoch: b.epoch.clone() },
         pubs: [],
     }
-}
-
-pub fn format_publications_sse(pubs: [Publication], epoch: str) -> str {
-    if pubs.len() == 0u64 {
-        return ": connected epoch=${epoch}\n\n"
-    }
-    let out: Vec<str> = Vec.with_capacity(pubs.len())
-    for p in pubs {
-        out.push("id: ${p.offset}\nevent: ${p.event}\ndata: ${p.data_json}\n\n")
-    }
-    std.text.join(out, "")
 }

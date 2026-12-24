@@ -1,0 +1,365 @@
+/// The long-running server: boot recovery, the routine scheduler, and the wiring of reactor, workers and WebSocket tasks.
+namespace falq
+
+@derive(std.Json)
+priv struct RoutineWire {
+    pub routine_id: str
+    pub fired: bool
+}
+
+priv fn run_routine_tick(
+    shared: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
+    last_routine_tick: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let now_ms = (std.sys.Clock.wall().ns / 1000000i64).to_u64()
+    let prev = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(last_routine_tick, |a: std.sync.Atomic<u64>| -> u64 {
+        a.load(std.sync.Ordering.Relaxed)
+    })
+    if now_ms < prev + 60000u64 {
+        return
+    }
+    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(last_routine_tick, |a: std.sync.Atomic<u64>| {
+        a.store(now_ms, std.sync.Ordering.Relaxed)
+    })
+    let rs = std.sync.Shared.with_mutex<store.Store, Vec<store.RoutineRow>>(shared, |mut s: store.Store| -> Vec<store.RoutineRow> {
+        try {
+            s.list_routines()?
+        } catch {
+            err => {
+                let _ = err
+                []
+            }
+        }
+    })
+    for r in rs {
+        if r.enabled && agent.routine_is_due(r.schedule, now_ms) {
+            let rst = durable.RoutineState.new(3u64)
+            if !r.last_hash.is_empty() {
+                let prev_h = std.num.parse_u64(r.last_hash) ?? 0u64
+                rst.last_hash = prev_h
+            }
+            let ev = agent.evaluate_routine_watch(mut rst, r.prompt)
+            let next_hash = "${ev.content_hash}"
+            let ev_name = if ev.should_fire { "routine_fired" } else { "routine_quiet" }
+            let data = std.json.encode(RoutineWire { routine_id: r.id.clone(), fired: ev.should_fire })
+            agent.publish_live(hub, "routine:${r.id}", ev_name, data)
+            if ev.should_fire {
+                agent.publish_live(hub, agent.APP_EVENTS_TOPIC, ev_name, data)
+            }
+            let _ = std.sync.Shared.with_mutex<store.Store, bool>(shared, |mut s: store.Store| -> bool {
+                try {
+                    s.upsert_routine(store.RoutineRow {
+                        id: r.id.clone(),
+                        name: r.name.clone(),
+                        schedule: r.schedule.clone(),
+                        machine_id: r.machine_id.clone(),
+                        prompt: r.prompt.clone(),
+                        last_hash: next_hash.clone(),
+                        enabled: r.enabled,
+                        consecutive_failures: r.consecutive_failures,
+                        updated_at: now_ms.to_i64(),
+                    })?
+                    true
+                } catch {
+                    err => {
+                        let _ = err
+                        false
+                    }
+                }
+            })
+        }
+    }
+}
+
+/// A turn a previous process left unfinished, and the claim that keeps new turns off its thread.
+priv struct InterruptedTurn {
+    pub row: store.DurableTurnRow
+    pub ticket: Option<u64>
+}
+
+/// Lists the unfinished turns and claims their threads. Runs before the server accepts requests.
+priv fn claim_interrupted_turns(
+    shared: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
+) -> Vec<InterruptedTurn> needs { std.sys.Fs } {
+    let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.DurableTurnRow>>(shared, |mut s: store.Store| -> Vec<store.DurableTurnRow> {
+        try {
+            s.list_incomplete_turns()?
+        } catch {
+            err => {
+                let _ = err
+                []
+            }
+        }
+    })
+    let out: Vec<InterruptedTurn> = Vec.with_capacity(rows.len())
+    // Two rows can share a thread: the last one carries the claim, and is recovered last.
+    let i = rows.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push(InterruptedTurn { row: rows[i].clone(), ticket: begin_turn(hub, rows[i].thread_id) })
+    }
+    out.reverse()
+    out
+}
+
+/// Replays interrupted turns from their saved steps, one after the other. Stops early on shutdown.
+priv fn recover_turns(
+    shared: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
+    interrupted: [InterruptedTurn],
+) -> u64 needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner } {
+    let recovered: u64 = 0u64
+    for t in interrupted {
+        if recover_turn(shared, hub, t.row) {
+            recovered += 1u64
+        }
+        if t.ticket is .Some(ticket) {
+            end_turn(hub, t.row.thread_id, ticket)
+        }
+    }
+    recovered
+}
+
+priv fn set_turn_phase(
+    shared: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    row: store.DurableTurnRow,
+    phase: str,
+    attempts: i64,
+    result_text: str,
+    error_msg: str,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = std.sys.Clock.wall().ns / 1000000i64
+    let _ = std.sync.Shared.with_mutex<store.Store, bool>(shared, |mut s: store.Store| -> bool {
+        try {
+            s.upsert_durable_turn(store.DurableTurnRow {
+                id: row.id.clone(),
+                thread_id: row.thread_id.clone(),
+                op_id: row.op_id.clone(),
+                phase: phase.clone(),
+                prompt: row.prompt.clone(),
+                attempts: attempts,
+                max_attempts: row.max_attempts,
+                result_text: result_text.clone(),
+                error_msg: error_msg.clone(),
+                created_at: row.created_at,
+                updated_at: now_ms,
+            })?
+            true
+        } catch {
+            err => {
+                let _ = err
+                false
+            }
+        }
+    })
+}
+
+priv fn recover_turn(
+    shared: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
+    row: store.DurableTurnRow,
+) -> bool needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner } {
+    let wf = durable.Workflow.new(row.id.clone(), if row.max_attempts > 0i64 { row.max_attempts.to_u64() } else { 3u64 })
+    wf.recovery_attempts = if row.attempts > 0i64 { row.attempts.to_u64() } else { 0u64 }
+    if !wf.recover_after_crash() {
+        set_turn_phase(shared, row, "max_recovery_exceeded", row.attempts, "", "exceeded max crash recovery attempts")
+        return false
+    }
+    let attempts = wf.recovery_attempts.to_i64()
+    let req = agent.TurnRequest {
+        thread_id: row.thread_id.clone(),
+        model: "",
+        system_prompt: "You are Falq, recovering an interrupted durable turn.",
+        prompt: row.prompt.clone(),
+        interaction_mode: "default",
+        max_steps: 8u64,
+    }
+    let empty_hist: Vec<agent.Message> = []
+    let outcome: Result<agent.TurnOutcome, agent.LlmError> = provide { agent.HubEventSink(row.thread_id.clone(), hub), SqliteStepStore(shared) } {
+        try agent.run_turn_durable(req, row.id, empty_hist.view_of())
+    }
+    match outcome {
+        .Ok(out) => {
+            set_turn_phase(shared, row, "done", attempts, out.text, "")
+            publish_turn(hub, .Finished, row.thread_id, row.id)
+            true
+        }
+        .Err(err) => {
+            let cancelled = err.status == agent.TURN_CANCELLED_STATUS
+            let stopping = std.sync.Shared.with_mutex<agent.EventHubState, bool>(hub, |mut st: agent.EventHubState| -> bool { st.is_stopping() })
+            if cancelled && stopping {
+                // Still "running", so the next boot tries again.
+                return false
+            }
+            set_turn_phase(shared, row, if cancelled { "cancelled" } else { "failed" }, attempts, "", err.message)
+            publish_turn(hub, if cancelled { .Cancelled } else { .Failed { error: err.message.clone() } }, row.thread_id, row.id)
+            false
+        }
+    }
+}
+
+priv layer FalqTicker(
+    shared: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
+    last_routine_tick: std.sync.Shared<std.sync.Atomic<u64>>,
+): http.Ticker needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        run_routine_tick(shared, hub, last_routine_tick)
+        .Continue
+    }
+}
+
+priv fn stop_turns(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>) {
+    std.sync.Shared.with_mutex<agent.EventHubState, ()>(hub, |mut st: agent.EventHubState| { st.stop() })
+}
+
+/// Answers the routes `FalqApi` marks `.Worker`, off the reactor thread.
+pub layer FalqWorker: http.WorkerHandler needs { FalqApi } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        provide { FalqApi.App } { .Reply(http.App.handle(mut req)) }
+    }
+}
+
+/// Waits for SIGTERM or SIGINT, then ends turns and sockets before the HTTP drain, which would otherwise
+/// wait for them. Returns early when the server is already done.
+priv fn stop_on_signal(
+    server: http.ServerHandle,
+    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
+    port: WsPort,
+) needs { std.sys.Net, std.sys.Process } fails { std.sys.IoError } {
+    provide { std.sys.Signals.Live } {
+        let signals = std.sys.Signals.open([.Term, .Int])?
+        defer { signals.close() ?? () }
+        while !server.is_done() {
+            if std.sys.Signals.wait(signals, .Some(1_000_000_000u64))? is .Some(_) {
+                stop_turns(hub)
+                port.stop()
+                server.shutdown()
+                return
+            }
+        }
+    }
+}
+
+/// Model providers and remote nodes may be local, plain-HTTP servers named in the config.
+pub fn provider_client() -> http.ClientReactorConfig {
+    http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
+}
+
+pub struct ServeSettings {
+    pub port: u16
+    pub access_key: str
+    pub jwt_secret: str
+    pub vault_key: Vec<u8>
+    pub endpoints: Vec<agent.LlmEndpoint>
+}
+
+priv fn log_line(level: std.log.Level, message: str, component: str) needs { std.sys.Clock, std.sys.Stdio } {
+    std.sys.Stdio.eprintln(format_structured_log(level, message, component, std.sys.Clock.wall().ns))
+}
+
+/// Serves HTTP, SSE and WebSocket traffic until SIGTERM or SIGINT, then drains.
+///
+/// The reactor thread answers the quick routes and owns every SSE stream; a worker pool runs turns,
+/// terminals and subprocesses; one task owns the WebSocket connections, with a few more for `chat.send`.
+pub fn serve_falq(
+    settings: ServeSettings,
+    shared: std.sync.Shared<std.sync.Mutex<store.Store>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, pty.PtySys, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError, http.WorkerLimitExceeded } {
+    // Held only to block the signals before any thread starts, so that `stop_on_signal` alone sees them.
+    let signals = std.sys.Signals.open([.Term, .Int])?
+    defer { signals.close() ?? () }
+    let limiter = std.sync.Shared.new_mutex<ratelimit.Limiter>(store.new_api_limiter(200u64, 400u64))
+    defer { std.sync.Shared.release_mutex<ratelimit.Limiter>(move limiter) }
+    // Offsets restart with the process, so the epoch must differ for clients to notice.
+    let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("falq-${std.sys.Clock.wall().ns}")?)
+    defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
+    let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new()?)
+    defer {
+        std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, |move t: agent.TerminalHubState| {
+            t.close_all()
+        })
+    }
+    let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(6u64)?)
+    defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
+    let last_routine_tick = std.sync.Shared.new_atomic<u64>(0u64)
+    defer { std.sync.Shared.release_atomic<u64>(move last_routine_tick) }
+    let inotify_ok = check_linux_inotify_ready()
+    let m = FalqMetrics.new(inotify_ok)
+    defer { FalqMetrics.close(move m) }
+    let interrupted = claim_interrupted_turns(shared, hub)
+
+    provide { http.DnsLookup, http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 8192u64 }) } {
+        let spare = http.WorkerPool.max_workers()
+        let ws_workers = if spare >= 16u64 { 4u64 } else { 1u64 + spare / 8u64 }
+        let pool = http.WorkerPool.new(http.WorkerConfig { workers: if spare >= 16u64 { 8u64 } else { 1u64 + spare / 3u64 } })?
+        defer { pool.release() }
+        let (srv, server) = http.BoundServer.bind(http.ServerConfig { port: settings.port, tick_ms: .Some(1000u64) })?
+        defer { server.release() }
+        let port = WsPort.new()
+        defer { port.close() }
+        log_line(.Info, "falq server listening on port ${srv.port()} (pending_turns=${interrupted.len()}, inotify=${inotify_ok})", "falq.serve")
+        provide {
+            http.Client.Reactor(provider_client()),
+            FalqFanout(server, port),
+            agent.FallbackLlm(settings.endpoints),
+            LocalTools,
+            FalqApiLive(shared, settings.vault_key, settings.jwt_secret, hub, terms, subagents),
+            FalqWorker,
+        } {
+            scope {
+                let t_pool = fork { pool.run() }
+                let t_ws = fork {
+                    if (try run_ws_loop(port, hub, limiter, m)) is .Err(_) {
+                        log_line(.Error, "websocket loop failed; /ws is unavailable until restart", "falq.ws")
+                    }
+                }
+                let t_jobs = fork { std.tasks.for_n_unordered(ws_workers, ws_workers, |_i: u64| { run_ws_jobs(port) }) }
+                let t_recover = fork {
+                    if !interrupted.is_empty() {
+                        let n = recover_turns(shared, hub, interrupted.view_of())
+                        log_line(.Info, "falq boot recovery finished ${n}/${interrupted.len()} interrupted turn(s)", "falq.recovery")
+                    }
+                }
+                // Turns and sockets are told first, so the HTTP drain that follows has little to wait for.
+                let t_signal = fork {
+                    // The signals are blocked, so a server that cannot watch them could not be stopped.
+                    if (try stop_on_signal(server, hub, port)) is .Err(_) {
+                        log_line(.Error, "cannot watch for SIGTERM; shutting down", "falq.serve")
+                        server.shutdown()
+                    }
+                }
+                let ran: Result<(), str> = provide {
+                    http.WorkerLane.FromPool(pool),
+                    http.PipeLane.None,
+                    WsAcceptor.Port(port),
+                    FalqTicker(shared, hub, last_routine_tick),
+                    FalqApi.App,
+                    http.Exchange.FromApp,
+                    FalqExchange(settings.access_key, settings.jwt_secret, limiter, hub, m),
+                } {
+                    try {
+                        .Ok(srv.run()?)
+                    } catch {
+                        std.sys.IoError { path, .. } => .Err("io error ${path}")
+                        _ => .Err("route conflict")
+                    }
+                }
+                stop_turns(hub)
+                port.stop()
+                pool.close()
+                std.tasks.Task.join_ok(move t_signal)
+                std.tasks.Task.join_ok(move t_pool)
+                std.tasks.Task.join_ok(move t_jobs)
+                std.tasks.Task.join_ok(move t_ws)
+                std.tasks.Task.join_ok(move t_recover)
+                if ran is .Err(why) {
+                    log_line(.Error, "falq server failed: ${why}", "falq.serve")
+                    fail std.sys.IoError { kind: .Other { code: 0i32 }, path: "falq.serve" }
+                }
+            }
+        }
+    }
+}

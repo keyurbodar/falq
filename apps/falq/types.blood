@@ -252,3 +252,11 @@ pub struct SubagentsReply {
     pub parent_woken: bool
     pub tasks: Vec<agent.SubagentTaskRecord>
 }
+
+@derive(std.Json, Eq, Show)
+pub struct LivePtyRequest {
+    pub command: str
+    pub cwd: str = "."
+    pub rows: u16 = 24u16
+    pub cols: u16 = 80u16
+}

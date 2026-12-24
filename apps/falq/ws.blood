@@ -1,0 +1,597 @@
+/// The `/ws` endpoint after its upgrade: one task owns every socket, its subscriptions and its unsent
+/// bytes, and the rest of the server talks to it only through `WsPort`'s inbox. JSON-RPC 2.0 over text
+/// messages; live events arrive as `event` notifications carrying `(channel, epoch, offset)`.
+namespace falq
+
+/// Unsent bytes a connection may hold before it is dropped. The client reconnects and recovers from
+/// its last offset.
+priv const WS_MAX_PENDING: u64 = 16_777_216u64
+priv const WS_MAX_CONNS: u64 = 256u64
+priv const WS_MAX_CHANNELS: u64 = 64u64
+priv const WS_PING_EVERY_NS: u64 = 30_000_000_000u64
+priv const WS_SILENCE_LIMIT_NS: u64 = 90_000_000_000u64
+priv const WS_SWEEP_NS: u64 = 5_000_000_000u64
+priv const WS_READ_CHUNK: u64 = 65_536u64
+/// `chat.send` calls waiting for a worker.
+priv const WS_JOB_QUEUE: u64 = 64u64
+/// JSON-RPC server-defined errors.
+priv const RPC_BUSY: i32 = -32000i32
+priv const RPC_RATE_LIMITED: i32 = -32001i32
+/// RFC 6455 registry: try again later.
+priv const WS_CLOSE_TRY_AGAIN: u16 = 1013u16
+
+priv const TOKEN_WAKER: u64 = 0u64
+
+priv linear enum WsCommand {
+    Accept { conn: http.DetachedConn }
+    Frame { frame: agent.LiveFrame }
+    /// A finished `chat.send`, already encoded.
+    Reply { conn: u64, message: std.bytes.Bytes }
+    Stop
+}
+
+priv struct WsJob {
+    pub conn: u64
+    /// `.None` for a notification, which gets no reply.
+    pub id: Option<jsonrpc.Id>
+    pub thread_id: str
+    pub request: SendRequest
+}
+
+/// How the rest of the server reaches the socket loop.
+pub struct WsPort {
+    priv inbox: std.sync.Channel<WsCommand>
+    priv jobs: std.sync.Channel<WsJob>
+    /// Set once `run_ws_loop` is polling.
+    priv waker: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>
+}
+
+pub fn WsPort.new() -> WsPort {
+    WsPort {
+        inbox: std.sync.Channel.unbounded<WsCommand>(),
+        jobs: std.sync.Channel.new<WsJob>(WS_JOB_QUEUE),
+        waker: std.sync.Shared.new_mutex<Option<std.sys.Waker>>(.None),
+    }
+}
+
+/// Says goodbye to every client and ends `run_ws_loop` and `run_ws_jobs`.
+pub fn WsPort.stop(p: WsPort) needs { std.sys.Net } {
+    p.jobs.close()
+    p.post(.Stop)
+    p.wake()
+}
+
+pub fn WsPort.close(move p: WsPort) needs { std.sys.Net } {
+    let WsPort { inbox, jobs, waker } = move p
+    std.sync.Channel.close_drain<WsCommand>(move inbox, |move c: WsCommand| { discard_command(move c) })
+    std.sync.Channel.release<WsJob>(move jobs)
+    std.sync.Shared.release_mutex_with<Option<std.sys.Waker>>(move waker, |move held: Option<std.sys.Waker>| {
+        if move held is .Some(w) { w.release() }
+    })
+}
+
+priv fn WsPort.wake(p: WsPort) {
+    std.sync.Shared.with_mutex<Option<std.sys.Waker>, ()>(p.waker, |mut held: Option<std.sys.Waker>| {
+        if held is .Some(w) { w.wake() }
+    })
+}
+
+priv fn discard_command(move c: WsCommand) needs { std.sys.Net } {
+    match move c {
+        .Accept { conn } => conn.close()
+        .Frame { frame: _ } => ()
+        .Reply { conn: _, message: _ } => ()
+        .Stop => ()
+    }
+}
+
+/// Queues `c`; once the loop is gone the command is dropped.
+priv fn WsPort.post(p: WsPort, move c: WsCommand) needs { std.sys.Net } {
+    match move p.inbox.send(move c) {
+        .Ok(_) => ()
+        .Err(e) => match move e {
+            .Full { item } => discard_command(move item)
+            .Closed { item } => discard_command(move item)
+        }
+    }
+}
+
+pub layer WsAcceptor.Port(port: WsPort): WsAcceptor needs { std.sys.Net } {
+    fn accept(move conn: http.DetachedConn) -> Option<http.DetachedConn> {
+        port.post(.Accept { conn: move conn })
+        port.wake()
+        .None
+    }
+}
+
+/// Fans live frames out to WebSocket subscribers and wakes the HTTP reactor for the SSE ones.
+pub layer FalqFanout(server: http.ServerHandle, port: WsPort): agent.LiveFanout needs { std.sys.Net } {
+    fn publish(frame: agent.LiveFrame) {
+        port.post(.Frame { frame: frame.clone() })
+    }
+
+    fn wake() {
+        server.wake()
+        port.wake()
+    }
+}
+
+priv linear struct WsSocket {
+    pub id: u64
+    pub fd: std.os.Fd
+}
+
+priv struct WsPeer {
+    pub session: WsSession
+    /// Channel -> last offset delivered on it.
+    pub channels: std.Map<str, u64>
+    pub tx: std.bytes.Bytes
+    pub sent: u64
+    pub waits_writable: bool
+    pub last_heard_ns: u64
+    pub last_ping_ns: u64
+    pub dead: bool
+}
+
+/// `sockets[i]` and `peers[i]` describe one connection.
+priv struct WsTable {
+    pub sockets: Vec<WsSocket>
+    pub peers: Vec<WsPeer>
+    pub next_id: u64
+}
+
+priv fn WsTable.index_of(t: WsTable, id: u64) -> Option<u64> {
+    let sockets = t.sockets.view_linear()
+    for i in 0u64..sockets.len() {
+        if sockets[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+@derive(std.Json)
+priv struct ChannelParams {
+    pub channel: str
+    /// Resume after this offset; absent means all held history of a thread, or live events only.
+    pub offset: Option<u64> = .None
+    pub epoch: str = ""
+}
+
+@derive(std.Json)
+priv struct ChatSendParams {
+    pub thread_id: str
+    pub prompt: str
+    pub op_id: str
+    pub model: str = ""
+    pub harness: str = ""
+    pub interaction_mode: str = "default"
+}
+
+@derive(std.Json)
+priv struct ThreadParams {
+    pub thread_id: str
+}
+
+@derive(std.Json)
+priv struct AskAnswerParams {
+    pub thread_id: str
+    pub approved: bool
+}
+
+@derive(Copy, std.Json)
+priv struct PongReply {
+    pub pong: bool
+}
+
+@derive(std.Json)
+priv struct SubscribeReply {
+    pub channel: str
+    pub epoch: str
+    pub offset: u64
+    pub recovered: bool
+}
+
+@derive(std.Json)
+priv struct UnsubscribeReply {
+    pub channel: str
+    pub was_subscribed: bool
+}
+
+priv fn send_text(mut tx: std.bytes.Bytes, message: std.bytes.Bytes) {
+    http.ws_encode_frame_into(mut tx, true, http.WS_OPCODE_TEXT, message.view_of(), .None)
+}
+
+priv fn result_message<R: std.Json>(id: jsonrpc.Id, result: R) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_result_into<R>(id, result, mut out)
+    out
+}
+
+priv fn error_message(id: jsonrpc.Id, err: jsonrpc.RpcError) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_error_into(id, err, mut out)
+    out
+}
+
+/// `f` as an `event` notification. `f.data` is JSON the server encoded itself, so it is embedded raw.
+pub fn event_message(f: agent.LiveFrame) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(128u64 + f.data.len())
+    out.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"channel\":")
+    out.push_str(std.json.encode(f.topic))
+    out.push_str(",\"epoch\":")
+    out.push_str(std.json.encode(f.epoch))
+    out.push_str(",\"offset\":")
+    out.push_u64(f.offset)
+    out.push_str(",\"event\":")
+    out.push_str(std.json.encode(f.event))
+    out.push_str(",\"data\":")
+    out.push_str(f.data)
+    out.push_str("}}")
+    out
+}
+
+priv fn is_live_channel(channel: str) -> bool {
+    channel == agent.APP_EVENTS_TOPIC || (channel.starts_with("thread:") && channel.len() > 7u64) || (channel.starts_with("routine:") && channel.len() > 8u64)
+}
+
+/// Runs `chat.send` calls until the port stops. Turns take minutes, so they never run on the socket
+/// loop; run several of these side by side.
+pub fn run_ws_jobs(port: WsPort) needs { FalqApi, std.sys.Net } {
+    loop {
+        let job = try { port.jobs.recv()? } catch { std.sync.ChannelClosed => return }
+        let reply = FalqApi.send_turn(job.thread_id, job.request)
+        if job.id is .Some(id) {
+            port.post(.Reply { conn: job.conn, message: result_message<SendReply>(id, reply) })
+            port.wake()
+        }
+    }
+}
+
+/// Owns the WebSocket connections until the port stops.
+pub fn run_ws_loop(
+    port: WsPort,
+    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
+    limiter: std.sync.Shared<std.sync.Mutex<ratelimit.Limiter>>,
+    m: FalqMetrics,
+) needs { FalqApi, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    // Without a loop nobody would take what is posted; closed, the inbox discards it instead.
+    defer { port.inbox.close() }
+    let poll = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    let waker = poll.waker(std.sys.Token { raw: TOKEN_WAKER })?
+    std.sync.Shared.with_mutex<Option<std.sys.Waker>, ()>(port.waker, |mut held: Option<std.sys.Waker>| {
+        if move std.mem.replace(mut held, .Some(waker.share())) is .Some(old) { old.release() }
+    })
+    waker.release()
+
+    let table = WsTable { sockets: Vec.new_linear<WsSocket>(), peers: [], next_id: TOKEN_WAKER + 1u64 }
+    let events: Vec<std.sys.PollEvent> = []
+    // Due at once: commands posted before the waker was set must not wait for a sweep.
+    let next_sweep = std.sys.Clock.now()
+    let running = true
+    let failure: Option<std.sys.IoError> = .None
+    let chunk = std.bytes.Bytes.with_capacity(WS_READ_CHUNK)
+    while running {
+        events.clear()
+        let now = std.sys.Clock.now()
+        let wait_ns = if next_sweep > now { next_sweep - now } else { 0u64 }
+        // Interrupted waits are not errors, so one here means the poller is gone.
+        let wait_failure: Option<std.sys.IoError> = try {
+            let _ = std.sys.Poll.wait(mut poll, mut events, .Some(wait_ns))?
+            .None
+        } catch {
+            std.sys.IoError { kind, path } => .Some(std.sys.IoError { kind: kind, path: path })
+        }
+        if wait_failure is .Some(_) {
+            failure = wait_failure
+            running = false
+        }
+        now = std.sys.Clock.now()
+
+        while running {
+            match move port.inbox.try_recv() {
+                .Err(_) => break
+                .Ok(c) => match move c {
+                    .Accept { conn } => table.accept(move conn, mut poll, now)
+                    .Frame { frame } => table.deliver(frame)
+                    .Reply { conn, message } => {
+                        if table.index_of(conn) is .Some(i) {
+                            send_text(mut table.peers[i].tx, message)
+                        }
+                    }
+                    .Stop => running = false
+                }
+            }
+        }
+
+        for ev in events.view_of() {
+            if table.index_of(ev.token.raw) is .Some(i) {
+                if ev.readable || ev.hangup || ev.error {
+                    table.read(i, mut chunk, now)
+                }
+            }
+        }
+        // Bytes sent right behind an upgrade request are already buffered, so every peer is drained,
+        // not only the readable ones.
+        for i in 0u64..table.peers.len() {
+            for text in table.peers[i].session.drain(mut table.peers[i].tx) {
+                table.answer(i, text, port, hub, limiter, m)
+            }
+        }
+        if now >= next_sweep {
+            next_sweep = now + WS_SWEEP_NS
+            table.keep_alive(now)
+        }
+        if !running {
+            for p in mut table.peers {
+                p.session.close(http.WS_CLOSE_GOING_AWAY, "server shutting down", mut p.tx)
+            }
+        }
+        table.flush(mut poll)
+    }
+    let WsTable { sockets, peers: _, next_id: _ } = move table
+    for s in move sockets {
+        close_socket(move s, mut poll)
+    }
+    if failure is .Some(err) {
+        fail err
+    }
+}
+
+priv fn close_socket(move s: WsSocket, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let WsSocket { id: _, fd } = move s
+    std.sys.Poll.deregister_fd(mut poll, fd.borrow()) ?? ()
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn WsTable.accept(mut t: WsTable, move conn: http.DetachedConn, mut poll: std.sys.Poller, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let (fd, early) = conn.into_fd()
+    let id = t.next_id
+    t.next_id += 1u64
+    let ready = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: id }, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !ready {
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    let full = t.peers.len() >= WS_MAX_CONNS
+    t.sockets.push_linear(WsSocket { id: id, fd: move fd })
+    t.peers.push(WsPeer {
+        session: WsSession.new(move early),
+        channels: std.Map.new(),
+        tx: std.bytes.Bytes.new(),
+        sent: 0u64,
+        waits_writable: false,
+        last_heard_ns: now,
+        last_ping_ns: now,
+        dead: false,
+    })
+    if full {
+        let i = t.peers.len() - 1u64
+        t.peers[i].session.close(WS_CLOSE_TRY_AGAIN, "too many connections", mut t.peers[i].tx)
+    }
+}
+
+/// Queues `f` for every subscriber that has not had its offset yet.
+priv fn WsTable.deliver(mut t: WsTable, f: agent.LiveFrame) {
+    let encoded = std.bytes.Bytes.new()
+    for i in 0u64..t.peers.len() {
+        if t.peers[i].session.is_closing() {
+            continue
+        }
+        if t.peers[i].channels.get_cloned_str(f.topic) is .Some(last) && f.offset > last {
+            if encoded.is_empty() {
+                encoded = event_message(f)
+            }
+            t.peers[i].channels.insert(f.topic.clone(), f.offset)
+            send_text(mut t.peers[i].tx, encoded)
+            if t.peers[i].tx.len() - t.peers[i].sent > WS_MAX_PENDING {
+                t.peers[i].dead = true
+            }
+        }
+    }
+}
+
+/// Reads one chunk; level-triggered polling brings the loop back for the rest.
+priv fn WsTable.read(mut t: WsTable, i: u64, mut chunk: std.bytes.Bytes, now: u64) needs { std.sys.Net } {
+    if t.peers[i].session.is_closing() {
+        return
+    }
+    chunk.clear()
+    let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(t.sockets.view_linear()[i].fd, mut chunk, WS_READ_CHUNK)
+    match got {
+        .Ok(0u64) => t.peers[i].dead = true
+        .Ok(_) => {
+            t.peers[i].session.receive(chunk.view_of())
+            t.peers[i].last_heard_ns = now
+        }
+        .Err(e) => if !is_retryable(e) { t.peers[i].dead = true }
+    }
+}
+
+priv fn is_retryable(e: std.sys.IoError) -> bool {
+    let code = http.errno_of(e)
+    code == std.os.EAGAIN || code == std.os.EINTR
+}
+
+priv fn WsTable.keep_alive(mut t: WsTable, now: u64) {
+    for i in 0u64..t.peers.len() {
+        if now - t.peers[i].last_heard_ns > WS_SILENCE_LIMIT_NS {
+            t.peers[i].dead = true
+        } else if now - t.peers[i].last_ping_ns >= WS_PING_EVERY_NS && !t.peers[i].session.is_closing() {
+            t.peers[i].last_ping_ns = now
+            http.ws_encode_frame_into(mut t.peers[i].tx, true, http.WS_OPCODE_PING, "", .None)
+        }
+    }
+}
+
+/// Writes what each socket takes and drops the connections that are finished.
+priv fn WsTable.flush(mut t: WsTable, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let i = t.peers.len()
+    while i > 0u64 {
+        i -= 1u64
+        t.write(i, mut poll)
+        let drained = t.peers[i].tx.is_empty()
+        if t.peers[i].dead || (t.peers[i].session.is_closing() && drained) {
+            t.drop_at(i, mut poll)
+        }
+    }
+}
+
+priv fn WsTable.write(mut t: WsTable, i: u64, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let blocked = false
+    while !t.peers[i].dead && !blocked && t.peers[i].sent < t.peers[i].tx.len() {
+        let put: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(t.sockets.view_linear()[i].fd, t.peers[i].tx, t.peers[i].sent)
+        match put {
+            .Ok(n) => t.peers[i].sent += n
+            .Err(e) => if is_retryable(e) { blocked = true } else { t.peers[i].dead = true }
+        }
+    }
+    if !blocked {
+        t.peers[i].tx.clear()
+        t.peers[i].sent = 0u64
+    }
+    if blocked != t.peers[i].waits_writable && !t.peers[i].dead {
+        t.peers[i].waits_writable = blocked
+        let want = if blocked { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+        let socket = t.sockets.view_linear()[i]
+        if (try std.sys.Poll.modify_fd(mut poll, socket.fd.borrow(), std.sys.Token { raw: socket.id }, want)) is .Err(_) {
+            t.peers[i].dead = true
+        }
+    }
+}
+
+priv fn WsTable.drop_at(mut t: WsTable, i: u64, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let last = t.peers.len() - 1u64
+    t.peers.swap(i, last)
+    t.peers.truncate(last)
+    match move (try t.sockets.pop_linear()) {
+        .Ok(tail) => {
+            let gone = if i == last { move tail } else { std.mem.replace(mut t.sockets[i], move tail) }
+            close_socket(move gone, mut poll)
+        }
+        .Err(_) => ()
+    }
+}
+
+/// Handles one JSON-RPC message from connection `i`.
+priv fn WsTable.answer(
+    mut t: WsTable,
+    i: u64,
+    text: str,
+    port: WsPort,
+    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
+    limiter: std.sync.Shared<std.sync.Mutex<ratelimit.Limiter>>,
+    m: FalqMetrics,
+) needs { FalqApi, std.sys.Clock } {
+    m.requests.inc()
+    let req = try {
+        jsonrpc.parse_request_view(text)?
+    } catch {
+        jsonrpc.Error { kind, .. } => {
+            let err = if kind is .ParseError { jsonrpc.RpcError.parse_error() } else { jsonrpc.RpcError.invalid_request() }
+            send_text(mut t.peers[i].tx, error_message(.Null, err))
+            return
+        }
+    }
+    let id: Option<jsonrpc.Id> = try {
+        if req.id is .Some(raw) { .Some(raw.to_id()?) } else { .None }
+    } catch {
+        jsonrpc.Error { .. } => {
+            send_text(mut t.peers[i].tx, error_message(.Null, jsonrpc.RpcError.invalid_request()))
+            return
+        }
+    }
+    let conn = t.sockets.view_linear()[i].id
+    let outcome: Result<RpcAnswer, jsonrpc.RpcError> = if within_rate(limiter, m) {
+        try rpc_call(mut t.peers[i], conn, req, id, port, hub)
+    } else {
+        .Err(jsonrpc.RpcError.new(RPC_RATE_LIMITED, "too many requests"))
+    }
+    match outcome {
+        .Ok(a) => {
+            if id is .Some(_) && a.reply is .Some(message) {
+                send_text(mut t.peers[i].tx, message)
+            }
+            for f in a.then.view_of() {
+                send_text(mut t.peers[i].tx, event_message(f))
+            }
+        }
+        .Err(err) => if id is .Some(reply_to) {
+            send_text(mut t.peers[i].tx, error_message(reply_to, err))
+        }
+    }
+}
+
+priv struct RpcAnswer {
+    /// `.None` when the reply comes later, from a worker.
+    pub reply: Option<std.bytes.Bytes> = .None
+    /// Events to send right after the reply.
+    pub then: Vec<agent.LiveFrame> = []
+}
+
+priv fn rpc_call(
+    mut peer: WsPeer,
+    conn: u64,
+    req: jsonrpc.RequestView,
+    id: Option<jsonrpc.Id>,
+    port: WsPort,
+    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
+) -> RpcAnswer needs { FalqApi } fails { jsonrpc.RpcError } {
+    let reply_to = id ?? .Null
+    if req.method_eq("ping") {
+        return RpcAnswer { reply: .Some(result_message<PongReply>(reply_to, PongReply { pong: true })) }
+    }
+    if req.method_eq("subscribe") {
+        let p = req.decode_params<ChannelParams>()?
+        if !is_live_channel(p.channel) {
+            fail jsonrpc.RpcError.invalid_params("unknown channel")
+        }
+        if peer.channels.len() >= WS_MAX_CHANNELS && !peer.channels.contains_str(p.channel) {
+            fail jsonrpc.RpcError.new(RPC_BUSY, "too many subscriptions on this connection")
+        }
+        let live_only = p.offset is .None && p.channel == agent.APP_EVENTS_TOPIC
+        let missed = std.sync.Shared.with_mutex<agent.EventHubState, agent.Catchup>(hub, |mut st: agent.EventHubState| -> agent.Catchup {
+            st.catch_up(p.channel, p.offset ?? 0u64, p.epoch)
+        })
+        peer.channels.insert(p.channel.clone(), missed.offset)
+        let reply = SubscribeReply { channel: p.channel, epoch: missed.epoch, offset: missed.offset, recovered: missed.recovered }
+        return RpcAnswer {
+            reply: .Some(result_message<SubscribeReply>(reply_to, reply)),
+            then: if live_only { [] } else { missed.frames },
+        }
+    }
+    if req.method_eq("unsubscribe") {
+        let p = req.decode_params<ChannelParams>()?
+        let was = peer.channels.remove(p.channel) is .Some(_)
+        return RpcAnswer { reply: .Some(result_message<UnsubscribeReply>(reply_to, UnsubscribeReply { channel: p.channel, was_subscribed: was })) }
+    }
+    if req.method_eq("chat.send") {
+        let p = req.decode_params<ChatSendParams>()?
+        let job = WsJob {
+            conn: conn,
+            id: id.clone(),
+            thread_id: p.thread_id,
+            request: SendRequest { prompt: p.prompt, op_id: p.op_id, model: p.model, harness: p.harness, interaction_mode: p.interaction_mode },
+        }
+        if port.jobs.try_send(job) is .Err(_) {
+            fail jsonrpc.RpcError.new(RPC_BUSY, "too many turns are waiting")
+        }
+        return RpcAnswer {}
+    }
+    if req.method_eq("chat.abort") {
+        let p = req.decode_params<ThreadParams>()?
+        return RpcAnswer { reply: .Some(result_message<OkReply>(reply_to, FalqApi.abort_turn(p.thread_id))) }
+    }
+    if req.method_eq("ask.answer") {
+        let p = req.decode_params<AskAnswerParams>()?
+        return RpcAnswer { reply: .Some(result_message<OkReply>(reply_to, FalqApi.confirm_turn(p.thread_id, ConfirmRequest { approved: p.approved }))) }
+    }
+    fail jsonrpc.RpcError.method_not_found()
+}

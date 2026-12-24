@@ -31,6 +31,12 @@ priv fn contains_any(hay: str, needles: [str]) -> bool {
     false
 }
 
+/// A bare `408` or `5xx` status, as opposed to one of those numbers inside a message.
+priv fn is_retryable_status(err_msg: str) -> bool {
+    let s = err_msg.trim()
+    s == "408" || (s.len() == 3u64 && s.starts_with("5"))
+}
+
 pub fn classify_harness_error(err_msg: str, stderr_tail: str) -> ClassifiedError {
     let combined = "${err_msg} ${stderr_tail}".lower()
     if contains_any(combined, ["enospc", "no space left on device", "database or disk is full"]) {
@@ -81,7 +87,7 @@ pub fn classify_harness_error(err_msg: str, stderr_tail: str) -> ClassifiedError
             message: "Provider rate limited; eligible for jittered retry.",
         }
     }
-    if contains_any(combined, ["connection reset", "broken pipe", "eof", "502", "503", "504", "timed out"]) {
+    if is_retryable_status(err_msg) || contains_any(combined, ["connection reset", "broken pipe", "eof", "502", "503", "504", "timed out", "transport failure"]) {
         return ClassifiedError {
             class: .Transient,
             retryable: true,
@@ -180,46 +186,6 @@ pub fn compact_history(history: [Message], brief: str, keep_recent: u64) -> Vec<
     let start: u64 = if total > keep_recent { total - keep_recent } else { 0u64 }
     for i in start..total {
         out.push(history[i].clone())
-    }
-    out
-}
-
-/// Parses an OpenAI-compatible SSE payload stream via Blood's native `http.SseParser` (zero 64 KiB cap).
-@derive(std.Json)
-priv struct SseChoiceDelta {
-    pub content: str = ""
-}
-
-@derive(std.Json)
-priv struct SseChoiceItem {
-    pub delta: SseChoiceDelta = SseChoiceDelta {}
-}
-
-@derive(std.Json)
-priv struct SseChunkWire {
-    pub choices: Vec<SseChoiceItem> = []
-}
-
-pub fn extract_openai_sse_text(raw_sse: [u8]) -> str {
-    let parser = http.SseParser.new()
-    let at: u64 = 0u64
-    let out: str = ""
-    while at < raw_sse.len() {
-        let ev_opt = try {
-            parser.step(raw_sse, mut at)?
-        } catch {
-            http.BadReply { .. } => break
-        }
-        let .Some(ev) = ev_opt else { break }
-        let payload = ev.data.trim()
-        if payload == "[DONE]" || payload.is_empty() {
-            continue
-        }
-        if (try std.json.decode<SseChunkWire>(payload)) is .Ok(chunk) {
-            if chunk.choices.len() > 0u64 && !chunk.choices[0].delta.content.is_empty() {
-                out.push(chunk.choices[0].delta.content)
-            }
-        }
     }
     out
 }

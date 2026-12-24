@@ -1,0 +1,59 @@
+/// The built-in tool surface offered to every provider, described once and rendered per wire format.
+namespace agent
+
+@derive(Eq, Show)
+pub struct ToolSpec {
+    pub name: str
+    pub description: str
+    pub params_json: str
+}
+
+pub fn builtin_tool_specs() -> Vec<ToolSpec> {
+    [
+        ToolSpec {
+            name: "read_file",
+            description: "Read a UTF-8 text file from disk.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}",
+        },
+        ToolSpec {
+            name: "write_file",
+            description: "Create or overwrite a UTF-8 text file.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}",
+        },
+        ToolSpec {
+            name: "edit_file",
+            description: "Replace an exact substring in a file and return a unified diff.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old_str\":{\"type\":\"string\"},\"new_str\":{\"type\":\"string\"}},\"required\":[\"path\",\"old_str\",\"new_str\"]}",
+        },
+        ToolSpec {
+            name: "bash",
+            description: "Run a shell command with timeout and ANSI-stripped output.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"}},\"required\":[\"command\"]}",
+        },
+        ToolSpec {
+            name: "glob",
+            description: "List files under a directory matching an optional substring filter.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"dir\":{\"type\":\"string\"},\"pattern\":{\"type\":\"string\"}},\"required\":[\"dir\"]}",
+        },
+        ToolSpec {
+            name: "grep",
+            description: "Search files recursively using a PCRE regular expression.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"dir\":{\"type\":\"string\"},\"pattern\":{\"type\":\"string\"}},\"required\":[\"dir\",\"pattern\"]}",
+        },
+        ToolSpec {
+            name: "fuzzy_find",
+            description: "Fuzzy-rank files in a workspace using fzf-style matching.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"dir\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\"]}",
+        },
+        ToolSpec {
+            name: "delegate_task",
+            description: "Delegate an independent subtask to a Falq subagent (optionally targeting a remote machine_id).",
+            params_json: "{\"type\":\"object\",\"properties\":{\"task_id\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"},\"machine_id\":{\"type\":\"string\"}},\"required\":[\"task_id\",\"prompt\"]}",
+        },
+        ToolSpec {
+            name: "mcp_tool_search",
+            description: "Search deferred MCP tools by keyword to discover exact tool names and JSON schemas.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\"]}",
+        },
+    ]
+}

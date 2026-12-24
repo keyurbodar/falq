@@ -1,4 +1,6 @@
-/// Thread-safe SSE EventHub backed by `pkg/realtime.Broker` (`std.SecureMap`, `(epoch, offset)` recovery, and W-TinyLFU idempotency).
+/// Live event hub: every publish lands in `pkg/realtime.Broker` (monotonic `(epoch, offset)` history)
+/// and is pushed to `http.SseHub` and `LiveFanout` subscribers under the same lock, so a subscriber
+/// that recovers history and then goes live sees each offset once and in order.
 namespace agent
 
 @derive(std.Json)
@@ -26,55 +28,211 @@ priv struct TurnDoneWire {
     pub input_tokens: i64
     pub output_tokens: i64
     pub cache_read_tokens: i64
+    pub cost_micro_usd: i64
+}
+
+/// Topic carrying app-wide lifecycle events.
+pub const APP_EVENTS_TOPIC: str = "app:events"
+
+priv const HUB_HISTORY: u64 = 2048u64
+
+pub fn thread_topic(thread_id: str) -> str {
+    "thread:${thread_id}"
+}
+
+/// One event as subscribers receive it. Control frames (`epoch_reset`, `history_gap`) have offset 0.
+@derive(Eq, Show)
+pub struct LiveFrame {
+    pub topic: str
+    pub epoch: str
+    pub offset: u64
+    pub event: str
+    pub data: str
+}
+
+/// Where live frames go besides `http.SseHub`. `publish` runs with the hub locked and must not block
+/// or call back into the hub; `wake` runs after the lock is released.
+pub shareable service LiveFanout default LiveFanout.None {
+    fn publish(frame: LiveFrame)
+    fn wake()
+}
+
+pub layer LiveFanout.None: LiveFanout {
+    fn publish(_frame: LiveFrame) {}
+    fn wake() {}
+}
+
+@derive(Copy)
+priv struct RunningTurn {
+    pub ticket: u64
+    pub cancelled: bool
 }
 
 pub struct EventHubState {
     pub broker: realtime.Broker
+    /// The running turn of each thread.
+    priv turns: std.SecureMap<str, RunningTurn>
+    priv next_ticket: u64
+    priv stopping: bool
 }
 
 pub fn EventHubState.new(epoch: str = "falq-epoch-1") -> EventHubState needs { std.sys.Random } fails { std.sys.IoError } {
-    let b_res = try {
-        realtime.Broker.new(epoch, 256u64)?
+    let broker = try {
+        realtime.Broker.new(epoch, HUB_HISTORY)?
     } catch {
         std.sys.IoError { kind, path } => fail std.sys.IoError { kind: kind, path: path }
         _ => fail std.sys.IoError { kind: .Other { code: 0i32 }, path: "realtime.broker" }
     }
-    EventHubState { broker: move b_res }
+    EventHubState { broker: move broker, turns: std.SecureMap.new()?, next_ticket: 0u64, stopping: false }
 }
 
-pub fn EventHubState.push_frame(mut st: EventHubState, thread_id: str, event_name: str, data_json: str) needs { std.sys.Clock } {
-    let _ = st.broker.publish(realtime.PublishInput {
-        channel: thread_id.clone(),
-        event: event_name.clone(),
-        data_json: data_json.clone(),
-    })
-}
-
-pub fn EventHubState.render_sse_recover(st: EventHubState, thread_id: str, after_seq: u64, client_epoch: str) -> (str, str) {
-    let rec = st.broker.recover(thread_id, after_seq, client_epoch)
-    if rec.epoch_mismatch {
-        return (rec.pos.epoch.clone(), "event: epoch_reset\ndata: {\"epoch\":\"${rec.pos.epoch}\"}\n\n")
+/// Claims `thread_id` for one turn, answering the ticket that ends it; `.None` when the thread already
+/// has a turn or the server is stopping.
+pub fn EventHubState.begin_turn(mut st: EventHubState, thread_id: str) -> Option<u64> {
+    if st.stopping || st.turns.contains_str(thread_id) {
+        return .None
     }
-    (rec.pos.epoch.clone(), realtime.format_publications_sse(rec.pubs.view_of(), rec.pos.epoch))
+    st.next_ticket += 1u64
+    st.turns.insert(thread_id.clone(), RunningTurn { ticket: st.next_ticket, cancelled: false })
+    .Some(st.next_ticket)
 }
 
-pub fn EventHubState.render_sse_since(st: EventHubState, thread_id: str, after_seq: u64) -> str {
-    let (_, body) = st.render_sse_recover(thread_id, after_seq, "")
-    body
+/// Releases the claim `ticket` holds; a stale ticket leaves a later turn's claim alone.
+pub fn EventHubState.end_turn(mut st: EventHubState, thread_id: str, ticket: u64) {
+    if st.turns.get_cloned_str(thread_id) is .Some(t) && t.ticket == ticket {
+        let _ = st.turns.remove(thread_id)
+    }
 }
 
-pub fn EventHubState.render_sse(st: EventHubState, thread_id: str) -> str {
-    st.render_sse_since(thread_id, 0u64)
+/// Asks the running turn of `thread_id` to stop; false when there is none.
+pub fn EventHubState.request_cancel(mut st: EventHubState, thread_id: str) -> bool {
+    if st.turns.get_cloned_str(thread_id) is .Some(t) {
+        st.turns.insert(thread_id.clone(), RunningTurn { ticket: t.ticket, cancelled: true })
+        return true
+    }
+    false
+}
+
+/// Refuses new turns and stops every running one, for shutdown.
+pub fn EventHubState.stop(mut st: EventHubState) {
+    st.stopping = true
+}
+
+pub fn EventHubState.is_stopping(st: EventHubState) -> bool {
+    st.stopping
+}
+
+pub fn EventHubState.is_cancelled(st: EventHubState, thread_id: str) -> bool {
+    if st.stopping {
+        return true
+    }
+    if st.turns.get_cloned_str(thread_id) is .Some(t) { t.cancelled } else { false }
+}
+
+/// What a subscriber must be sent before it goes live, and the position it then resumes from.
+pub struct Catchup {
+    pub epoch: str
+    pub offset: u64
+    /// False when some events the client asked for are gone.
+    pub recovered: bool
+    pub frames: Vec<LiveFrame>
+}
+
+/// History after `since`. A client from another epoch gets an `epoch_reset` frame and then everything
+/// still held; one whose position was trimmed gets a `history_gap` frame first.
+pub fn EventHubState.catch_up(st: EventHubState, topic: str, since: u64, client_epoch: str) -> Catchup {
+    let rec = st.broker.recover(topic, since, client_epoch)
+    let reset = rec.epoch_mismatch || since > rec.pos.offset
+    if reset {
+        rec = st.broker.recover(topic, 0u64, "")
+    }
+    let epoch = rec.pos.epoch
+    let frames: Vec<LiveFrame> = Vec.with_capacity(rec.pubs.len() + 1u64)
+    if reset {
+        frames.push(LiveFrame { topic: topic.clone(), epoch: epoch.clone(), offset: 0u64, event: "epoch_reset", data: "{\"epoch\":\"${epoch}\"}" })
+    } else if !rec.recovered {
+        let oldest = if rec.pubs.is_empty() { rec.pos.offset } else { rec.pubs[0].offset }
+        frames.push(LiveFrame { topic: topic.clone(), epoch: epoch.clone(), offset: 0u64, event: "history_gap", data: "{\"after\":${since},\"resumes_at\":${oldest}}" })
+    }
+    for p in rec.pubs.view_of() {
+        frames.push(LiveFrame { topic: topic.clone(), epoch: epoch.clone(), offset: p.offset, event: p.event.clone(), data: p.data_json.clone() })
+    }
+    Catchup { epoch: epoch, offset: rec.pos.offset, recovered: !reset && rec.recovered, frames: frames }
+}
+
+priv fn sse_frame(f: LiveFrame) -> http.SseFrame {
+    http.SseFrame {
+        event: f.event.clone(),
+        id: if f.offset == 0u64 { "" } else { "${f.offset}" },
+        data: f.data.clone(),
+    }
+}
+
+/// Records one event and pushes it to every live subscriber of `topic`.
+pub fn publish_live(
+    hub: std.sync.Shared<std.sync.Mutex<EventHubState>>,
+    topic: str,
+    event: str,
+    data_json: str,
+) needs { std.sys.Clock, http.SseHub, LiveFanout } {
+    std.sync.Shared.with_mutex<EventHubState, ()>(hub, |mut st: EventHubState| {
+        let res = st.broker.publish(realtime.PublishInput {
+            channel: topic.clone(),
+            event: event.clone(),
+            data_json: data_json.clone(),
+        })
+        let frame = LiveFrame {
+            topic: topic.clone(),
+            epoch: res.pos.epoch,
+            offset: res.pos.offset,
+            event: event.clone(),
+            data: data_json.clone(),
+        }
+        let _ = http.SseHub.publish(topic, sse_frame(frame))
+        LiveFanout.publish(frame)
+    })
+    LiveFanout.wake()
+}
+
+/// Subscribes one SSE connection to `topic` and queues what it missed. `.None` when the SSE hub
+/// refuses the subscription or cannot hold the catch-up; otherwise the current epoch.
+///
+/// Without `last_id` a subscriber gets the held history when `replay` is set, else only live events.
+pub fn subscribe_sse(
+    hub: std.sync.Shared<std.sync.Mutex<EventHubState>>,
+    conn: http.ConnId,
+    topic: str,
+    last_id: Option<u64>,
+    client_epoch: str,
+    replay: bool,
+) -> Option<str> needs { http.SseHub } {
+    std.sync.Shared.with_mutex<EventHubState, Option<str>>(hub, |mut st: EventHubState| -> Option<str> {
+        if !http.SseHub.subscribe(conn, topic) {
+            return .None
+        }
+        if last_id is .None && !replay {
+            return .Some(st.broker.epoch.clone())
+        }
+        let missed = st.catch_up(topic, last_id ?? 0u64, client_epoch)
+        for f in missed.frames.view_of() {
+            if !http.SseHub.push_to(conn, sse_frame(f)) {
+                http.SseHub.unsubscribe_all(conn)
+                return .None
+            }
+        }
+        .Some(missed.epoch)
+    })
 }
 
 pub layer HubEventSink(
     thread_id: str,
     hub: std.sync.Shared<std.sync.Mutex<EventHubState>>,
-): EventSink needs { std.sys.Clock } {
+): EventSink needs { std.sys.Clock, http.SseHub, LiveFanout } {
     fn emit(ev: Event) {
         let (ev_name, payload) = match ev {
             .TextDelta { text } => ("text_delta", std.json.encode(TextDeltaWire { text: text.clone() }))
             .ThinkingDelta { text } => ("thinking_delta", std.json.encode(TextDeltaWire { text: text.clone() }))
+            .StreamReset => ("stream_reset", "{}")
             .ToolStarted { call_id, name, args_json } => (
                 "tool_started",
                 std.json.encode(ToolStartWire {
@@ -98,11 +256,16 @@ pub layer HubEventSink(
                     input_tokens: usage.input_tokens,
                     output_tokens: usage.output_tokens,
                     cache_read_tokens: usage.cache_read_tokens,
+                    cost_micro_usd: usage.cost_micro_usd,
                 }),
             )
         }
-        std.sync.Shared.with_mutex<EventHubState, ()>(hub, |mut st: EventHubState| {
-            st.push_frame(thread_id, ev_name, payload)
+        publish_live(hub, thread_topic(thread_id), ev_name, payload)
+    }
+
+    fn cancelled() -> bool {
+        std.sync.Shared.with_mutex<EventHubState, bool>(hub, |mut st: EventHubState| -> bool {
+            st.is_cancelled(thread_id)
         })
     }
 }

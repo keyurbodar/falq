@@ -1,7 +1,7 @@
 namespace falq
 
 priv layer MockTurnLlm: agent.Llm {
-    fn complete(model: str, system_prompt: str, messages: [agent.Message]) -> agent.LlmReply fails { agent.LlmError } {
+    fn complete(model: str, system_prompt: str, messages: [agent.Message], _on_delta: agent.LlmDelta -> bool) -> agent.LlmReply fails { agent.LlmError } {
         let _ = model
         let _ = system_prompt
         let _ = messages
@@ -43,7 +43,7 @@ test "FalqApi serves threads, durable /send idempotency, machines+JWT, routines,
         }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(6u64)?)
         defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
-        provide { pty.PtySys, std.os.Libc, std.tasks.Tasks.Deterministic, MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}), http.Call.FromClient } {
+        provide { pty.PtySys, std.os.Libc, http.SseHub.None, agent.LiveFanout.None, MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}) } {
             provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents), FalqApi.App } {
                 provide { http.Call.Loopback } {
             let h_resp = http.Call.execute(http.ClientRequest.get("http://local/api/v1/health"))?
@@ -190,7 +190,7 @@ test "FalqApi serves 3-tier memory, lazy MCP gateway, plugins, plugin-scoped vau
         }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(6u64)?)
         defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
-        provide { pty.PtySys, std.os.Libc, std.tasks.Tasks.Deterministic, MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}), http.Call.FromClient } {
+        provide { pty.PtySys, std.os.Libc, http.SseHub.None, agent.LiveFanout.None, MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}) } {
             provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents), FalqApi.App } {
                 provide { http.Call.Loopback } {
             let _ = http.Call.execute(http.ClientRequest.post("http://local/api/v1/memory/core").with_json(store.CoreMemoryBlock {
@@ -272,7 +272,7 @@ test "FalqApi serves 3-tier memory, lazy MCP gateway, plugins, plugin-scoped vau
 }
 
 
-test "Phase R1-R4: Auth/GCRA middleware (401/200/429), live SSE stream, VT100 terminal hub, subagent delegate, and routine quiet-gate" {
+test "Phase R1-R4: Auth/GCRA middleware (401/200/429), VT100 terminal hub, subagent delegate, and routine quiet-gate" {
     provide { std.sys.Host } {
         let db = store.Store.open_memory()?
         let shared = std.sync.Shared.new_mutex<store.Store>(move db)
@@ -301,101 +301,82 @@ test "Phase R1-R4: Auth/GCRA middleware (401/200/429), live SSE stream, VT100 te
         defer { FalqMetrics.close(move m) }
         let access_key = "falq-secret-key"
 
-        provide { pty.PtySys, std.os.Libc, std.tasks.Tasks.Deterministic, MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}), http.Call.FromClient } {
+        provide { pty.PtySys, std.os.Libc, http.SseHub.Memory(http.SseHubConfig {}), agent.LiveFanout.None, MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}) } {
             provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents), FalqApi.App } {
-                provide { FalqMiddlewareApp(access_key, jsec, lim, hub, m) } {
-                    provide { http.Call.Loopback } {
-                    let h_open = http.Call.execute(http.ClientRequest.get("http://local/api/v1/health"))?
+                provide { WsAcceptor.None, http.Exchange.FromApp, FalqExchange(access_key, jsec, lim, hub, m) } {
+                    let srv = http.TestServer.new()?
+                    let h_open = srv.call(http.TestReq.get("/api/v1/health"))
                     assert h_open.status == 200u16
 
-                    let unauth = http.Call.execute(http.ClientRequest.get("http://local/api/v1/threads"))?
+                    let unauth = srv.call(http.TestReq.get("/api/v1/threads"))
                     assert unauth.status == 401u16
 
-                    let authed_send = http.Call.execute(
-                        http.ClientRequest.post("http://local/api/v1/threads/thr-sse/send")
-                            .with_json(SendRequest { prompt: "hi", op_id: "op-sse-1" })
-                            .with_bearer(access_key)?,
-                    )?
+                    let authed_send = srv.call(
+                        http.TestReq.post("/api/v1/threads/thr-sse/send")
+                            .json(SendRequest { prompt: "hi", op_id: "op-sse-1" })
+                            .bearer(access_key),
+                    )
                     assert authed_send.status == 200u16
 
-                    let sse_resp = http.Call.execute(
-                        http.ClientRequest.get("http://local/api/v1/threads/thr-sse/stream").with_bearer(access_key)?,
-                    )?
-                    assert sse_resp.status == 200u16
-                    let sse_text = std.text.from_utf8_slice(sse_resp.body.view_of()) ?? ""
-                    assert sse_text.contains("event: text_delta")
-                    assert sse_text.contains("mock-turn-reply")
-                    assert sse_text.contains("event: turn_finished")
-
-                    let _ = http.Call.execute(
-                        http.ClientRequest.post("http://local/api/v1/terminals/open")
-                            .with_json(TerminalOpenRequest { id: "term-1", cwd: ".", rows: 12u64, cols: 60u64 })
-                            .with_bearer(access_key)?,
-                    )?
-                    let t_exec = http.Call.execute(
-                        http.ClientRequest.post("http://local/api/v1/terminals/term-1/exec")
-                            .with_json(TerminalExecRequest { command: "export FALQ_PTY_VAR=PERSIST_OK; printf '\\033[32mVT-TERM-OK\\033[0m\\n'" })
-                            .with_bearer(access_key)?,
-                    )?
+                    let _ = srv.call(
+                        http.TestReq.post("/api/v1/terminals/open")
+                            .json(TerminalOpenRequest { id: "term-1", cwd: ".", rows: 12u64, cols: 60u64 })
+                            .bearer(access_key),
+                    )
+                    let t_exec = srv.call(
+                        http.TestReq.post("/api/v1/terminals/term-1/exec")
+                            .json(TerminalExecRequest { command: "export FALQ_PTY_VAR=PERSIST_OK; printf '\\033[32mVT-TERM-OK\\033[0m\\n'" })
+                            .bearer(access_key),
+                    )
                     let scr = std.json.decode<TerminalScreenReply>(std.text.from_utf8_slice(t_exec.body.view_of()) ?? "")?
                     assert scr.found && scr.screen.contains("VT-TERM-OK")
 
-                    let t_exec2 = http.Call.execute(
-                        http.ClientRequest.post("http://local/api/v1/terminals/term-1/exec")
-                            .with_json(TerminalExecRequest { command: "echo STATE:$$FALQ_PTY_VAR" })
-                            .with_bearer(access_key)?,
-                    )?
+                    let t_exec2 = srv.call(
+                        http.TestReq.post("/api/v1/terminals/term-1/exec")
+                            .json(TerminalExecRequest { command: "echo STATE:$$FALQ_PTY_VAR" })
+                            .bearer(access_key),
+                    )
                     let scr2 = std.json.decode<TerminalScreenReply>(std.text.from_utf8_slice(t_exec2.body.view_of()) ?? "")?
                     assert scr2.found && scr2.screen.contains("STATE:PERSIST_OK")
 
-                    let stale_sse = http.Call.execute(
-                        http.ClientRequest.get("http://local/api/v1/threads/thr-sse/stream")
-                            .with_header("X-Falq-Epoch", "old-stale-epoch")
-                            .with_bearer(access_key)?,
-                    )?
-                    assert stale_sse.status == 200u16
-                    let stale_text = std.text.from_utf8_slice(stale_sse.body.view_of()) ?? ""
-                    assert stale_text.contains("event: epoch_reset")
-
-                    let sub_resp = http.Call.execute(
-                        http.ClientRequest.post("http://local/api/v1/subagents/delegate")
-                            .with_json(SubagentDelegateRequest {
+                    let sub_resp = srv.call(
+                        http.TestReq.post("/api/v1/subagents/delegate")
+                            .json(SubagentDelegateRequest {
                                 task_id: "sub-1",
                                 parent_thread_id: "thr-sse",
                                 prompt: "audit module",
                             })
-                            .with_bearer(access_key)?,
-                    )?
+                            .bearer(access_key),
+                    )
                     let sub = std.json.decode<SubagentDelegateReply>(std.text.from_utf8_slice(sub_resp.body.view_of()) ?? "")?
                     assert sub.ok
                     let subs = std.json.decode<SubagentsReply>(
                         std.text.from_utf8_slice(
-                            http.Call.execute(http.ClientRequest.get("http://local/api/v1/subagents").with_bearer(access_key)?)?.body.view_of(),
+                            srv.call(http.TestReq.get("/api/v1/subagents").bearer(access_key)).body.view_of(),
                         ) ?? "",
                     )?
                     assert subs.active == 0u64 && subs.parent_woken && subs.tasks.len() == 1u64
 
-                    let met_resp = http.Call.execute(
-                        http.ClientRequest.get("http://local/api/v1/metrics").with_bearer(access_key)?,
-                    )?
+                    let met_resp = srv.call(
+                        http.TestReq.get("/api/v1/metrics").bearer(access_key),
+                    )
                     assert met_resp.status == 200u16
                     let met = std.json.decode<MetricsSnapshot>(std.text.from_utf8_slice(met_resp.body.view_of()) ?? "")?
-                    assert met.requests_total >= 8u64 && met.auth_rejected_total == 1u64 && met.inotify_ready
+                    assert met.requests_total >= 6u64 && met.auth_rejected_total == 1u64 && met.inotify_ready
 
-                    let pty_resp = http.Call.execute(
-                        http.ClientRequest.post("http://local/api/v1/terminals/pty")
-                            .with_json(LivePtyRequest {
+                    let pty_resp = srv.call(
+                        http.TestReq.post("/api/v1/terminals/pty")
+                            .json(LivePtyRequest {
                                 command: "printf '\\033[35mHTTP-LIVE-PTY-OK\\033[0m\\n'",
                                 cwd: ".",
                                 rows: 10u16,
                                 cols: 60u16,
                             })
-                            .with_bearer(access_key)?,
-                    )?
+                            .bearer(access_key),
+                    )
                     assert pty_resp.status == 200u16
                     let pty_out = std.json.decode<agent.LivePtyResult>(std.text.from_utf8_slice(pty_resp.body.view_of()) ?? "")?
                     assert pty_out.exit_code == 0i64 && pty_out.screen.contains("HTTP-LIVE-PTY-OK")
-                    }
                 }
             }
         }
@@ -447,7 +428,7 @@ test "real OS pkg/pty spawns live Linux shell feeding pkg/vt.Terminal and cleans
 }
 
 priv layer CountingLlm(calls: std.sync.Shared<std.sync.Atomic<u64>>): agent.Llm {
-    fn complete(model: str, system_prompt: str, messages: [agent.Message]) -> agent.LlmReply fails { agent.LlmError } {
+    fn complete(model: str, system_prompt: str, messages: [agent.Message], _on_delta: agent.LlmDelta -> bool) -> agent.LlmReply fails { agent.LlmError } {
         let _ = model
         let _ = system_prompt
         let _ = messages
@@ -485,7 +466,7 @@ test "DBOS-grade SqliteStepStore replays memoized steps on crash recovery with z
             prompt: "hello",
             max_steps: 4u64,
         }
-        provide { CountingLlm(calls), MockTurnTools, agent.HubEventSink("thr-durable", hub), SqliteStepStore(shared) } {
+        provide { http.SseHub.None, agent.LiveFanout.None, CountingLlm(calls), MockTurnTools, agent.HubEventSink("thr-durable", hub), SqliteStepStore(shared) } {
             let r1 = agent.run_turn_durable(req, "wf-crash-1", empty_hist.view_of())?
             assert r1.text == "durable-step-reply-1"
             let r2 = agent.run_turn_durable(req, "wf-crash-1", empty_hist.view_of())?

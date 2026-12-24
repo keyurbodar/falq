@@ -201,6 +201,19 @@ priv fn WebStatic.describe(w: WebStatic, move res: http.Response, rel: str, enc:
     if enc == .Identity { out } else { out.with_header("Content-Encoding", enc.token()) }
 }
 
+/// What `HEAD` gets of a body of `len` bytes.
+priv fn sized_empty(len: u64) -> http.Body { if len == 0u64 { .Empty } else { .SizedEmpty(len) } }
+
+/// The path that [[http.serve_file]], which decodes it, takes for `rel`.
+priv fn encoded_path(rel: str) -> str {
+    let out = ""
+    for part in rel.split("/") {
+        out.push("/")
+        std.url.encode_component(mut out, part)
+    }
+    out
+}
+
 /// The reply that `req`'s preconditions call for instead of the file.
 priv fn WebStatic.precondition_reply(w: WebStatic, req: http.Request, rel: str, enc: WebEncoding, etag: str, modified: std.time.Timestamp) -> Option<http.Response> {
     match http.check_conditions(req.wire(), req.rx.view_of(), .Some(modified), .Some(etag.clone())) {
@@ -214,11 +227,15 @@ priv fn WebStatic.precondition_reply(w: WebStatic, req: http.Request, rel: str, 
 priv fn WebStatic.entry_reply(w: WebStatic, req: http.Request, rel: str, enc: WebEncoding, entry: WebEntry) -> Option<http.Response> {
     let .File { etag, modified, body } = entry else { return .None }
     if w.precondition_reply(req, rel, enc, etag, modified) is .Some(res) { return .Some(res) }
-    let sent: http.Body = if req.method() == .Head && !body.is_empty() { .SizedEmpty(body.len()) } else { .Bytes(body.clone()) }
+    .Some(w.file_reply(rel, enc, etag, modified, if req.method() == .Head { sized_empty(body.len()) } else { .Bytes(body.clone()) }))
+}
+
+/// The whole of file `rel` in encoding `enc`.
+priv fn WebStatic.file_reply(w: WebStatic, rel: str, enc: WebEncoding, etag: str, modified: std.time.Timestamp, move sent: http.Body) -> http.Response {
     let res = http.Response { status: 200u16, content_type: web_content_type(rel), headers: "", body: move sent }
         .with_header("Last-Modified", http.format_date(modified))
     if enc == .Identity { res = res.with_header("Accept-Ranges", "bytes") }
-    .Some(w.describe(move res, rel, enc, etag))
+    w.describe(move res, rel, enc, etag)
 }
 
 /// The answer from memory: `.None` when it does not know, `.Some(.None)` when it knows that there is no such file.
@@ -233,19 +250,23 @@ priv fn WebStatic.shard_reply(w: WebStatic, shard: std.sync.Mutex<cache.Cache<st
     }
 }
 
-priv fn WebStatic.remember(w: WebStatic, rel: str, enc: WebEncoding, entry: WebEntry, now_ns: u64) {
+priv fn WebStatic.remember(w: WebStatic, rel: str, enc: WebEncoding, move entry: WebEntry, now_ns: u64) {
     let key = "${enc.token()} ${rel}"
     let weight = WEB_ENTRY_OVERHEAD + key.len() + (if entry is .File { body, .. } { body.len() } else { 0u64 })
     let lasting = w.hashed.contains(rel)
-    std.sync.Shared.with<cache.ShardedCache<str, WebEntry>, ()>(w.files) { c => shard_put(c.shard_for_str(key), key, entry, weight, lasting, now_ns) }
+    let held: Option<WebEntry> = .Some(move entry)
+    std.sync.Shared.with<cache.ShardedCache<str, WebEntry>, ()>(w.files) { c => shard_put(c.shard_for_str(key), key, mut held, weight, lasting, now_ns) }
 }
 
-priv fn shard_put(shard: std.sync.Mutex<cache.Cache<str, WebEntry>>, key: str, entry: WebEntry, weight: u64, lasting: bool, now_ns: u64) {
+/// Moves what `slot` holds into the cache; a closure cannot give away an entry it was not handed.
+priv fn shard_put(shard: std.sync.Mutex<cache.Cache<str, WebEntry>>, key: str, mut slot: Option<WebEntry>, weight: u64, lasting: bool, now_ns: u64) {
     std.sync.Mutex.with<cache.Cache<str, WebEntry>, ()>(shard) { mut held =>
-        let _ = if lasting {
-            held.put_weighted_at(key.clone(), entry.clone(), weight, now_ns)
-        } else {
-            held.put_weighted_with_ttl(key.clone(), entry.clone(), weight, WEB_REVALIDATE_NS, now_ns)
+        if std.mem.replace(mut slot, .None) is .Some(entry) {
+            let _ = if lasting {
+                held.put_weighted_at(key.clone(), move entry, weight, now_ns)
+            } else {
+                held.put_weighted_with_ttl(key.clone(), move entry, weight, WEB_REVALIDATE_NS, now_ns)
+            }
         }
     }
 }
@@ -258,13 +279,21 @@ priv fn WebStatic.disk_reply(w: WebStatic, req: http.Request, rel: str, enc: Web
         let body = std.sys.Fs.read_regular_bounded_nofollow(real, MAX_CACHED_FILE_BYTES) ?? return .Some(http.Response.status(500u16))
         let entry = WebEntry.File { etag: etag, modified: st.modified, body: body.into_vec() }
         let res = w.entry_reply(req, rel, enc, entry)
-        w.remember(rel, enc, entry, now_ns)
+        w.remember(rel, enc, move entry, now_ns)
         return res
     }
     if w.precondition_reply(req, rel, enc, etag, st.modified) is .Some(res) { return .Some(res) }
-    let raw = std.text.from_utf8_slice(req.path()) ?? return .None
+    if enc != .Identity {
+        // Ranges are of the file as it is, and `http.serve_file` would give this one the validator of another.
+        if st.len > MAX_WEB_FILE_BYTES { return .None }
+        let sent = if req.method() == .Head { sized_empty(st.len) } else {
+            let body = std.sys.Fs.read_regular_bounded_nofollow(real, MAX_WEB_FILE_BYTES) ?? return .Some(http.Response.status(500u16))
+            http.Body.Bytes(body.into_vec())
+        }
+        return .Some(w.file_reply(rel, enc, etag, st.modified, move sent))
+    }
     let options = http.FileOptions { index: .None, symlinks: .WithinRoot, max_buffered_bytes: MAX_WEB_FILE_BYTES }
-    let res = http.serve_file(std.path.OsPath.from_str(w.root), "${raw}${enc.suffix()}", req, options)
+    let res = http.serve_file(std.path.OsPath.from_str(w.root), encoded_path(rel), req, options)
     if res.status != 200u16 && res.status != 206u16 { return .Some(res) }
     .Some(w.describe(res.with_content_type(web_content_type(rel)), rel, enc, etag))
 }
@@ -288,12 +317,23 @@ priv fn WebStatic.asset_reply(w: WebStatic, req: http.Request, rel: str, now_ns:
     .None
 }
 
-/// The page itself, read anew each time and never validated, so that a new build shows at the next load.
-priv fn WebStatic.index_reply(w: WebStatic) -> http.Response needs { std.sys.Fs } {
+/// The page itself, read anew each time and validated by its content alone, so that a new build shows at the next load.
+priv fn WebStatic.index_reply(w: WebStatic, req: http.Request) -> http.Response needs { std.sys.Fs } {
     let .Some((real, _)) = web_file(w.root, WEB_INDEX) else { return http.Response.status(404u16) }
     let page = std.sys.Fs.read_regular_bounded_nofollow(real, MAX_INDEX_BYTES) ?? return http.Response.status(500u16)
-    http.Response.bytes(200u16, page.into_vec())
-        .with_content_type("text/html; charset=utf-8")
+    let etag = "\"${store.sha256_hex(page.view_of())}\""
+    let res = match http.check_conditions(req.wire(), req.rx.view_of(), .None, .Some(etag.clone())) {
+        .NotModified => http.Response.empty(304u16)
+        .PreconditionFailed => return http.Response.status(412u16)
+        .Proceed => http.Response {
+            status: 200u16,
+            content_type: "text/html; charset=utf-8",
+            headers: "",
+            body: if req.method() == .Head { sized_empty(page.len()) } else { .Bytes(page.into_vec()) },
+        }
+    }
+    res
+        .with_header("ETag", etag)
         .with_header("Cache-Control", "no-cache")
         .with_header("Content-Security-Policy", "frame-ancestors 'none'")
         .with_header("X-Frame-Options", "DENY")
@@ -302,9 +342,9 @@ priv fn WebStatic.index_reply(w: WebStatic) -> http.Response needs { std.sys.Fs 
 
 priv fn WebStatic.reply(w: WebStatic, req: http.Request, path: WebPath, now_ns: u64) -> http.Response needs { std.sys.Fs } {
     if path.hidden { return http.Response.status(404u16) }
-    if path.rel.is_empty() || path.rel == WEB_INDEX { return w.index_reply() }
+    if path.rel.is_empty() || path.rel == WEB_INDEX { return w.index_reply(req) }
     if !path.trailing_slash && w.asset_reply(req, path.rel, now_ns) is .Some(res) { return res }
-    if path.last.contains(".") { http.Response.status(404u16) } else { w.index_reply() }
+    if path.last.contains(".") { http.Response.status(404u16) } else { w.index_reply(req) }
 }
 
 /// Whether `req` is for the web app `w` rather than the API. A malformed path is; it gets a 400.

@@ -577,7 +577,7 @@ priv fn run_falq(
         defer { pool.release() }
         let control_pool = http.WorkerPool.new(http.WorkerConfig { workers: CONTROL_WORKERS })?
         defer { control_pool.release() }
-        let (srv, server) = http.BoundServer.bind(http.ServerConfig { port: settings.port, tick_ms: .Some(1000u64), config: http.Config { max_body: 26_214_400u64 } })?
+        let (srv, server) = http.BoundServer.bind(http.ServerConfig { port: settings.port, tick_ms: .Some(1000u64), config: HTTP_LIMITS })?
         defer { server.release() }
         // Nothing is accepted before `run`, so a bad certificate never leads to an answer in the clear.
         let tls_server: Option<tls.TlsServer> = if tls_files is .Some((cert, key)) {

@@ -229,7 +229,7 @@ pub shareable service FalqOpsApi {
     @http.post(path: "/api/v1/subagents/{id}/cancel", body_plan: .Worker)
     fn cancel_subagent(id: str) -> OkReply
 
-    @http.post(path: "/api/v1/blobs", body_plan: .Worker)
+    @http.post(path: "/api/v1/blobs", body_plan: .Worker, max_body: 26214400)
     fn upload_blob(body: BlobUploadRequest) -> BlobUploadReply
 
     @http.get(path: "/api/v1/blobs/{id}", body_plan: .Worker)
@@ -336,22 +336,8 @@ pub layer FalqApiLive(
 ): FalqApi needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, pty.PtySys, std.os.Libc, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpSessions, agent.AcpTerminalBridge, agent.McpTools, WebTools, agent.Embedder } {
     fn harnesses() -> HarnessesReply {
         let fx = FalqRuntime.from_cell(cell)
-        let configured = fx.current_config().effective_harnesses()
-        FalqRuntime.close(move fx)
-        let out: Vec<agent.HarnessProbeResult> = [
-            agent.HarnessProbeResult {
-                id: "adk",
-                driver: "adk-blood",
-                binary: "falq",
-                installed: true,
-                path: "builtin",
-            },
-        ]
-        for (id, h) in configured {
-            let drv = if h.driver == "acp" { "acp-jsonrpc" } else { h.driver.clone() }
-            out.push(agent.probe_harness_binary(id, drv, h.command))
-        }
-        HarnessesReply { harnesses: out }
+        defer FalqRuntime.close(move fx)
+        HarnessesReply { harnesses: installed_harnesses(fx) }
     }
 
     fn list_models() -> ModelsCatalogReply {

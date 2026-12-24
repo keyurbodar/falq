@@ -107,3 +107,146 @@ pub fn ReaderPool.search_threads(p: ReaderPool, query: str, limit: i64) -> Vec<T
 pub fn ReaderPool.search_archival_lexical(p: ReaderPool, query: str, limit: i64) -> Vec<ArchivalMemoryRow> needs { std.sys.Fs } fails { bsqlite.Error } {
     std.sync.Shared.with_mutex<bsqlite.Database, Vec<ArchivalMemoryRow>>(p.next_reader()) { mut db => db_search_archival_lexical(mut db, query, limit)? }
 }
+
+/// Lock-free twin of [[Store.workspace_snapshot]]: every row as of one moment.
+pub fn ReaderPool.workspace_snapshot(p: ReaderPool, thread_limit: i64) -> WorkspaceSnapshot needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.sync.Shared.with_mutex<bsqlite.Database, WorkspaceSnapshot>(p.next_reader()) { mut db => db_workspace_snapshot(mut db, thread_limit)? }
+}
+
+priv fn db_workspace_snapshot(mut db: bsqlite.Database, thread_limit: i64) -> WorkspaceSnapshot needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction { mut tx =>
+        WorkspaceSnapshot {
+            projects: db_list_projects(mut tx)?,
+            threads: db_list_threads(mut tx, thread_limit)?,
+            machines: db_list_machines(mut tx)?,
+        }
+    }?
+}
+
+/// Lock-free twin of [[Store.get_project]].
+pub fn ReaderPool.get_project(p: ReaderPool, id: str) -> Option<ProjectRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.sync.Shared.with_mutex<bsqlite.Database, Option<ProjectRow>>(p.next_reader()) { mut db => db_get_project(mut db, id)? }
+}
+
+priv fn db_get_project(mut db: bsqlite.Database, id: str) -> Option<ProjectRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
+    let rs = db.query_params(
+        "SELECT id, name, cwd, machine_id, setup_script, created_at, updated_at, default_model FROM projects WHERE id = ?",
+        params.view_of(),
+    )?
+    if rs.rows.is_empty() { .None } else { .Some(decode_project_row(rs.rows[0].vals.view_of())) }
+}
+
+/// Lock-free twin of [[Store.get_blob]].
+pub fn ReaderPool.get_blob(p: ReaderPool, id: str) -> Option<BlobRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.sync.Shared.with_mutex<bsqlite.Database, Option<BlobRow>>(p.next_reader()) { mut db => db_get_blob(mut db, id)? }
+}
+
+priv fn db_get_blob(mut db: bsqlite.Database, id: str) -> Option<BlobRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
+    let rs = db.query_params(
+        "SELECT id, mime_type, filename, size_bytes, data, created_at FROM blobs WHERE id = ? LIMIT 1",
+        params.view_of(),
+    )?
+    if rs.rows.is_empty() {
+        return .None
+    }
+    let vals = rs.rows[0].vals.view_of()
+    .Some(BlobRow {
+        meta: BlobMeta {
+            id: val_text(vals[0]),
+            mime_type: val_text(vals[1]),
+            filename: val_text(vals[2]),
+            size_bytes: val_int(vals[3]),
+            created_at: val_int(vals[5]),
+        },
+        data: val_blob(vals[4]),
+    })
+}
+
+/// Lock-free twin of [[Store.list_plugins]].
+pub fn ReaderPool.list_plugins(p: ReaderPool) -> Vec<PluginRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.sync.Shared.with_mutex<bsqlite.Database, Vec<PluginRow>>(p.next_reader()) { mut db => db_list_plugins(mut db)? }
+}
+
+priv fn db_list_plugins(mut db: bsqlite.Database) -> Vec<PluginRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params("SELECT id, manifest_json, updated_at FROM plugins ORDER BY updated_at DESC", [])?
+    let out: Vec<PluginRow> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows {
+        let vals = r.vals.view_of()
+        out.push(PluginRow { id: val_text(vals[0]), manifest_json: val_text(vals[1]), updated_at: val_int(vals[2]) })
+    }
+    out
+}
+
+/// One file as it was before a change and as it was left.
+@derive(Eq, Show)
+pub struct CheckpointSpan {
+    pub path: str
+    pub before: str
+    /// What the next turn found there; `.None` when no later turn touched the file, so the disk has it.
+    pub after: Option<str> = .None
+}
+
+/// The files a thread or a turn changed, oldest first, and the directory of the thread.
+@derive(Eq, Show)
+pub struct CheckpointSpans {
+    /// Empty when the thread is gone.
+    pub cwd: str = ""
+    pub spans: Vec<CheckpointSpan> = []
+}
+
+/// What a turn left behind is what the next turn, of any thread, found when it was about to change the same file.
+priv const TURN_SPANS_SQL: str = "SELECT c.path, c.before_content, t.cwd, (SELECT n.before_content FROM file_checkpoints n WHERE n.path = c.path AND n.turn_id != c.turn_id AND n.rowid > c.rowid ORDER BY n.rowid ASC LIMIT 1) FROM file_checkpoints c LEFT JOIN threads t ON t.id = c.thread_id WHERE c.turn_id = ? ORDER BY c.created_at ASC, c.rowid ASC"
+priv const THREAD_SPANS_SQL: str = "SELECT c.path, c.before_content, t.cwd FROM file_checkpoints c LEFT JOIN threads t ON t.id = c.thread_id WHERE c.thread_id = ? ORDER BY c.created_at ASC, c.rowid ASC"
+
+/// The changes of turn `turn_id`, up to the next turn that changed the same file.
+pub fn ReaderPool.turn_checkpoint_spans(p: ReaderPool, turn_id: str) -> CheckpointSpans needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.sync.Shared.with_mutex<bsqlite.Database, CheckpointSpans>(p.next_reader()) { mut db => db_turn_checkpoint_spans(mut db, turn_id)? }
+}
+
+/// [[ReaderPool.turn_checkpoint_spans]] over the writer's connection.
+pub fn Store.turn_checkpoint_spans(mut s: Store, turn_id: str) -> CheckpointSpans needs { std.sys.Fs } fails { bsqlite.Error } {
+    db_turn_checkpoint_spans(mut s.db, turn_id)?
+}
+
+priv fn db_turn_checkpoint_spans(mut db: bsqlite.Database, turn_id: str) -> CheckpointSpans needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(turn_id)]
+    let rs = db.query_params(TURN_SPANS_SQL, params.view_of())?
+    let out = CheckpointSpans { spans: Vec.with_capacity(rs.rows.len()) }
+    for r in rs.rows {
+        let vals = r.vals.view_of()
+        if out.spans.is_empty() { out.cwd = val_text(vals[2]) }
+        out.spans.push(CheckpointSpan {
+            path: val_text(vals[0]),
+            before: val_text(vals[1]),
+            after: if vals[3] is .Null { .None } else { .Some(val_text(vals[3])) },
+        })
+    }
+    out
+}
+
+/// Each file thread `thread_id` changed, as it was before the first change, up to the disk.
+pub fn ReaderPool.thread_checkpoint_spans(p: ReaderPool, thread_id: str) -> CheckpointSpans needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.sync.Shared.with_mutex<bsqlite.Database, CheckpointSpans>(p.next_reader()) { mut db => db_thread_checkpoint_spans(mut db, thread_id)? }
+}
+
+/// [[ReaderPool.thread_checkpoint_spans]] over the writer's connection.
+pub fn Store.thread_checkpoint_spans(mut s: Store, thread_id: str) -> CheckpointSpans needs { std.sys.Fs } fails { bsqlite.Error } {
+    db_thread_checkpoint_spans(mut s.db, thread_id)?
+}
+
+priv fn db_thread_checkpoint_spans(mut db: bsqlite.Database, thread_id: str) -> CheckpointSpans needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
+    let rs = db.query_params(THREAD_SPANS_SQL, params.view_of())?
+    let seen: Set<str> = Set.new()
+    let out = CheckpointSpans {}
+    for r in rs.rows {
+        let vals = r.vals.view_of()
+        let path = val_text(vals[0])
+        if !seen.insert(path.clone()) { continue }
+        if out.spans.is_empty() { out.cwd = val_text(vals[2]) }
+        out.spans.push(CheckpointSpan { path: path, before: val_text(vals[1]) })
+    }
+    out
+}

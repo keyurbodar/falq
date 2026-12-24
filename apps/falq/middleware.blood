@@ -13,6 +13,10 @@ pub const WS_PROTOCOL: str = "falq.v1"
 /// Browsers cannot set headers on a WebSocket, so they offer their token as a second subprotocol.
 priv const WS_BEARER_PROTOCOL: str = "falq.bearer."
 
+/// What the server takes of a request, chunked or not, before it reads the body. Only the routes that name a larger
+/// `max_body` themselves, which are the uploads, take more.
+priv const HTTP_LIMITS: http.Config = http.Config { max_body: 1_048_576u64 }
+
 priv const LIVE_SSE: http.SseConfig = http.SseConfig {
     max_queue_bytes: 16_777_216u64,
     heartbeat_ms: 15_000u64,
@@ -278,7 +282,7 @@ pub fn CorsOrigins.parse(raw: str) -> CorsOrigins {
 priv fn cors_config(origins: Vec<str>) -> http.CorsConfig {
     http.CorsConfig {
         allow_origins: origins.clone(),
-        allow_headers: "Authorization, Content-Type, Last-Event-ID, X-Falq-Epoch, X-Falq-Token",
+        allow_headers: "Authorization, Content-Type, Last-Event-ID, X-Falq-Epoch, X-Falq-Token, X-Filename, Range, If-None-Match, If-Range",
         max_age_secs: .Some(600u64),
     }
 }
@@ -315,12 +319,16 @@ pub fn accepts_encoding(req: http.Request, coding: str) -> bool {
     any
 }
 
-/// Compresses `res` when it is a sizable text reply and `req` accepts gzip.
+/// Compresses `res` when it is a sizable text reply and `req` accepts gzip. Leaves one alone that names its exact bytes, by
+/// a validator or by serving ranges of them: compressed, they would be others.
 pub fn gzip_reply(req: http.Request, move res: http.Response) -> http.Response {
     let kind = res.content_type.clone()
     let is_text = kind.starts_with("application/json") || (kind.starts_with("text/") && !kind.starts_with("text/event-stream"))
     let size = res.body.as_bytes().len()
     if !is_text || size < MIN_GZIP_BYTES || res.status == 206u16 || res.header("Content-Encoding") is .Some(_) {
+        return res
+    }
+    if res.header("ETag") is .Some(_) || res.header("Accept-Ranges") is .Some(_) {
         return res
     }
     let out = res.with_added_header("Vary", "Accept-Encoding")
@@ -336,7 +344,7 @@ priv fn share_with_origin(req: http.Request, move res: http.Response, origins: V
     if origins.is_empty() { return res }
     req.apply_cors(mut res, cors_config(origins))
     if res.header("Access-Control-Allow-Origin") is .Some(_) {
-        res = res.with_header("Access-Control-Expose-Headers", "X-Falq-Epoch")
+        res = res.with_header("Access-Control-Expose-Headers", "X-Falq-Epoch, ETag, Content-Range")
     }
     res
 }
@@ -489,35 +497,6 @@ pub fn token_authorizes(token: str, access_key: str, jwt_secret: str, now_sec: i
     false
 }
 
-priv const STANDARD_MAX_BODY: u64 = 1_048_576u64
-
-priv fn allows_large_body(req: http.Request) -> bool {
-    let path = req.path()
-    (req.method() == .Post && (std.bytes.eq(path, "/api/v1/blobs/raw") || std.bytes.eq(path, "/api/v1/blobs")))
-        || (req.method() == .Put && std.bytes.eq(path, "/api/v1/workspace/file"))
-}
-
-priv fn body_too_large_head(req: http.Request) -> bool {
-    if allows_large_body(req) { return false }
-    let .Some(raw) = req.header("Content-Length") else { return false }
-    try {
-        std.num.parse_u64(raw.trim())? > STANDARD_MAX_BODY
-    } catch {
-        std.Malformed { .. } => false
-        std.Overflow { .. } => true
-    }
-}
-
-priv fn body_too_large_received(req: http.Request, body: http.CompletedBody) -> bool {
-    if allows_large_body(req) { return false }
-    let len = match body {
-        .Empty => 0u64
-        .Buffered => req.body_bytes().len()
-        .Spooled { len, .. } => len
-    }
-    len > STANDARD_MAX_BODY
-}
-
 pub layer FalqExchange(
     access_key: str,
     jwt_secret: str,
@@ -543,9 +522,6 @@ pub layer FalqExchange(
         if req.route_id != ROUTE_WS && admit(req, access_key, jwt_secret, limiter, m) is .Err(res) {
             return .Reply(finish_reply(req, res, limiter.cors_origins))
         }
-        if body_too_large_head(req) {
-            return .Reply(finish_reply(req, http.Response.error_json(413u16, "payload_too_large", "request body exceeds 1 MiB limit"), limiter.cors_origins))
-        }
         http.Exchange.check_head(meta, req)
     }
 
@@ -556,9 +532,6 @@ pub layer FalqExchange(
         // `check_head` only sees matched routes.
         if req.match_status != 200u16 && admit(req, access_key, jwt_secret, limiter, m) is .Err(res) {
             return .Reply(finish_reply(req, res, limiter.cors_origins))
-        }
-        if body_too_large_received(req, body) {
-            return .Reply(finish_reply(req, http.Response.error_json(413u16, "payload_too_large", "request body exceeds 1 MiB limit"), limiter.cors_origins))
         }
         let out: http.Outcome = match req.route_id {
             ROUTE_THREAD_STREAM => live_stream(hub, meta.conn_id, req, agent.thread_topic(req.param(0u64) ?? ""), true)

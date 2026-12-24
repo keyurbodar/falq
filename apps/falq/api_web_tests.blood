@@ -349,12 +349,20 @@ test "raw workspace files are never run by the browser, and are sent again only 
 
             let txt = srv.call(http.TestReq.get("${raw}a.txt").bearer(EDGE_KEY))
             let etag = "${txt.header("ETag") ?? ""}"
-            assert !txt.has_header("Content-Security-Policy") && !etag.is_empty()
+            assert (txt.header("Content-Security-Policy") ?? "") == "sandbox" && !etag.is_empty()
             let same = srv.call(http.TestReq.get("${raw}a.txt").header("If-None-Match", etag).bearer(EDGE_KEY))
             assert same.status == 304u16 && same.body_text()? == ""
             let part = srv.call(http.TestReq.get("${raw}a.txt").header("Range", "bytes=2-4").bearer(EDGE_KEY))
             assert part.status == 206u16 && part.body_text()? == "234" && (part.header("Content-Range") ?? "") == "bytes 2-4/10"
-            assert srv.call(http.TestReq.get("${raw}a.txt").header("Range", "bytes=10-").bearer(EDGE_KEY)).status == 416u16
+            let past = srv.call(http.TestReq.get("${raw}a.txt").header("Range", "bytes=10-").bearer(EDGE_KEY))
+            assert past.status == 416u16 && (past.header("Content-Range") ?? "") == "bytes */10"
+            let huge = std.sys.Fs.open("${td.path()}/huge.bin", .ReadWriteCreate)?
+            let grown = try std.sys.Fs.truncate(huge, MAX_RAW_REPLY_BYTES + 1u64)
+            std.sys.Fs.close(move huge)?
+            assert grown is .Ok(_)
+            let large = srv.call(http.TestReq.get("${raw}huge.bin").bearer(EDGE_KEY))
+            assert large.status == 413u16
+            for h in ["Cache-Control", "ETag", "Accept-Ranges", "Content-Security-Policy"] { assert !past.has_header(h) && !large.has_header(h) }
             std.sys.write_text("${td.path()}/a.txt", "changed")?
             let fresh = srv.call(http.TestReq.get("${raw}a.txt").header("If-None-Match", etag).bearer(EDGE_KEY))
             assert fresh.status == 200u16 && fresh.body_text()? == "changed"
@@ -451,8 +459,7 @@ test "raw blobs come back byte for byte, may be cached for good, and are never r
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
             FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
         } {
-            // A worker route takes no more than the server does, whatever `max_body` it names.
-            let srv = http.TestServer.new(http.Config { max_body: 26_214_400u64 })?
+            let srv = http.TestServer.new(HTTP_LIMITS)?
             let path = "/api/v1/blobs/raw"
             let bytes: Vec<u8> = []
             for i in 0u64..2_000_000u64 { bytes.push((i % 251u64).to_u8()) }
@@ -464,11 +471,17 @@ test "raw blobs come back byte for byte, may be cached for good, and are never r
 
             let down = srv.call(http.TestReq.get(up.url).bearer(EDGE_KEY))
             assert down.status == 200u16 && down.body == bytes && (down.header("Content-Type") ?? "") == "image/png"
-            assert (down.header("ETag") ?? "") == "\"${up.sha256}\"" && (down.header("Cache-Control") ?? "") == "public, max-age=31536000, immutable"
-            assert (down.header("X-Content-Type-Options") ?? "") == "nosniff" && !down.has_header("Content-Security-Policy")
-            assert srv.call(http.TestReq.get(up.url).header("If-None-Match", "\"${up.sha256}\"").bearer(EDGE_KEY)).status == 304u16
+            assert (down.header("ETag") ?? "") == "\"${up.sha256}\"" && (down.header("Cache-Control") ?? "") == "private, max-age=31536000, immutable"
+            assert (down.header("X-Content-Type-Options") ?? "") == "nosniff" && (down.header("Content-Security-Policy") ?? "") == "sandbox"
+            let same = srv.call(http.TestReq.get(up.url).header("If-None-Match", "\"${up.sha256}\"").bearer(EDGE_KEY))
+            assert same.status == 304u16 && (same.header("Cache-Control") ?? "") == "private, max-age=31536000, immutable"
+            for (name, value, status) in [("If-Match", "\"other\"", 412u16), ("Range", "bytes=2000000-", 416u16)] {
+                let refused = srv.call(http.TestReq.get(up.url).header(name, value).bearer(EDGE_KEY))
+                assert refused.status == status
+                for h in ["Cache-Control", "ETag", "Accept-Ranges", "Content-Security-Policy"] { assert !refused.has_header(h) }
+            }
 
-            for (mime, content) in [("image/svg+xml", "<svg/>"), ("text/html", "<p>")] {
+            for (mime, content) in [("image/svg+xml", "<svg/>"), ("text/html", "<p>"), ("application/pdf", "%PDF-"), ("multipart/related", "--a")] {
                 let active = srv.call(http.TestReq.post(path).header("Content-Type", mime).body_text(content).bearer(EDGE_KEY)).json<RawBlobReply>()?
                 assert (srv.call(http.TestReq.get(active.url).bearer(EDGE_KEY)).header("Content-Security-Policy") ?? "") == "sandbox"
             }
@@ -511,6 +524,310 @@ test "a subscription ends its catch-up with one synchronized frame, also when it
                 let last = answer.then[answer.then.len() - 1u64].clone()
                 assert last.topic == agent.APP_EVENTS_TOPIC && last.epoch == "epoch-edge" && last.offset == 3u64
                 assert last.data == "{\"offset\":3,\"recovered\":${recovered}}"
+            }
+        }
+    }
+}
+
+/// `data` as one chunk of a chunked body that says it is `size` bytes long.
+priv fn chunk_of(size: u64, data: [u8]) -> Vec<u8> {
+    let digits: str = "0123456789abcdef"
+    let hex = ""
+    for i in 0u64..8u64 {
+        let d = (size >> (28u64 - i * 4u64)) & 15u64
+        hex.push(digits[d..d + 1u64])
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("${hex}\r\n")
+    out.push_bytes(data)
+    out.into_vec()
+}
+
+test "only the uploads take more than 1 MiB, chunked or not, and the rest is refused before it is read" {
+    let large: Vec<str> = []
+    for eps in [FalqApi.contract().endpoints, FalqOpsApi.contract().endpoints, FalqWebApi.contract().endpoints] {
+        for ep in eps {
+            if ep.max_body is .Some(n) && n > HTTP_LIMITS.max_body { large.push(ep.path.clone()) }
+        }
+    }
+    large.sort()
+    assert HTTP_LIMITS.max_body == 1_048_576u64 && std.text.join(large, " ") == "/api/v1/blobs /api/v1/blobs/raw /api/v1/workspace/file"
+    let (_, ops_base) = FalqApi.Routes.layout(0u32, 0u8)
+    let (_, web_base) = FalqOpsApi.Routes.layout(ops_base, 0u8)
+    let (_, end) = FalqWebApi.Routes.layout(web_base, 0u8)
+    assert ops_base.to_u64() == FalqApi.contract().endpoints.len()
+    assert (web_base - ops_base).to_u64() == FalqOpsApi.contract().endpoints.len() && (end - web_base).to_u64() == FalqWebApi.contract().endpoints.len()
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.cell),
+            FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+        } {
+            let srv = http.TestServer.new(HTTP_LIMITS)?
+            let big: Vec<u8> = []
+            for _ in 0u64..1_500_000u64 { big.push('a') }
+            let whole = std.bytes.Bytes.from_vec(chunk_of(big.len(), big.view_of()))
+            whole.push_str("\r\n0\r\n\r\n")
+            // Webhooks need no token to get this far.
+            for path in ["/api/v1/webhooks/w", "/api/v1/threads/t/send", "/api/v1/git/stage"] {
+                let post = http.TestReq.post(path).bearer(EDGE_KEY)
+                assert srv.call(post.clone().body_bytes(big.view_of())).status == 413u16
+                let chunked = post.clone().header("Transfer-Encoding", "chunked")
+                assert srv.call(chunked.clone().body_bytes(whole.view_of())).status == 413u16
+                // Refused for the size alone: most of either body never came.
+                assert srv.call(chunked.clone().body_bytes(chunk_of(25_000_000u64, std.bytes.of_str("abc")).view_of())).status == 413u16
+                assert srv.call(post.header("Content-Length", "25000000").body_text("abc")).status == 413u16
+                assert srv.call(chunked.body_text("2\r\n{}\r\n0\r\n\r\n")).status != 413u16
+            }
+            assert srv.call(http.TestReq.post("/api/v1/webhooks/w").header("Transfer-Encoding", "chunked").body_bytes(whole.view_of())).status == 413u16
+            let up = srv.call(http.TestReq.post("/api/v1/blobs/raw").header("Transfer-Encoding", "chunked").body_bytes(whole.view_of()).bearer(EDGE_KEY)).json<RawBlobReply>()?
+            assert up.ok && up.size_bytes == 1_500_000i64
+            assert srv.call(http.TestReq.post("/api/v1/blobs").body_bytes(big.view_of()).bearer(EDGE_KEY)).status != 413u16
+            assert srv.call(http.TestReq.put("/api/v1/workspace/file").body_bytes(big.view_of()).bearer(EDGE_KEY)).status != 413u16
+        }
+    }
+}
+
+test "a file that turns into a symlink after its path was checked is not written through" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        let fx = FalqRuntime.from_cell(f.cell)
+        defer { FalqRuntime.close(move fx) }
+        let td = std.r#test.TempDir.with_prefix("falq-web-swap")?
+        defer { let _ = try td.close() }
+        let base = std.sys.Fs.resolve(td.path())?
+        let root = "${base}/in"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all("${base}/out")?
+        std.sys.write_text("${base}/out/secret", "secret")?
+        std.sys.Fs.symlink("${base}/out/secret", "${root}/link")?
+        std.sys.Fs.symlink("${base}/out/none", "${root}/dangling")?
+        std.sys.Fs.symlink("${base}/out", "${root}/dir")?
+        // Each as it would be had the link come after `resolve_project_path`.
+        for rel in ["link", "dangling", "dir/secret", "dir/fresh", "dir/sub/fresh"] {
+            assert !write_project_file(fx, ProjectPath { root: root.clone(), real: "${root}/${rel}" }, "x").ok
+        }
+        assert std.sys.Fs.read_text("${base}/out/secret")? == "secret"
+        assert [e.name.clone() for e in std.sys.Fs.list("${base}/out")?] == ["secret"]
+        assert std.sys.Fs.stat("${root}/link")?.kind == .Symlink
+
+        let own = ProjectPath { root: root.clone(), real: "${root}/run.sh" }
+        std.sys.write_text(own.real, "old and longer")?
+        std.sys.Process.run_status(std.sys.Command { program: "chmod", args: ["755", own.real.clone()], cwd: "", stdout: .Inherit, stderr: .Inherit, timeout_ns: 5_000_000_000u64 })?
+        assert write_project_file(fx, own, "new").ok && std.sys.Fs.read_text(own.real)? == "new"
+        assert std.sys.Fs.stat(own.real)?.mode & 511u16 == 493u16
+    }
+}
+
+test "git runs no program that the config of a repository names" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        let fx = FalqRuntime.from_cell(f.cell)
+        defer { FalqRuntime.close(move fx) }
+        let td = std.r#test.TempDir.with_prefix("falq-web-evil")?
+        defer { let _ = try td.close() }
+        let repo = "${td.path()}/repo"
+        let ran = "${td.path()}/ran"
+        let _ = git_in(td.path(), ["init", "-q", "--bare", "-b", "main", "bare"])?
+        let _ = git_in(td.path(), ["init", "-q", "-b", "main", "repo"])?
+        let _ = git_in(repo, ["commit", "-q", "--allow-empty", "-m", "first"])?
+        let _ = git_in(repo, ["remote", "add", "origin", "${td.path()}/bare"])?
+        for (name, value) in [
+            ("remote.origin.receivepack", "touch '${ran}'; git-receive-pack"), ("remote.origin.uploadpack", "touch '${ran}'; git-upload-pack"),
+            ("core.fsmonitor", "touch '${ran}'"), ("core.gitProxy", "touch '${ran}'"), ("core.askPass", "touch '${ran}'"),
+            ("credential.helper", "!touch '${ran}'"), ("push.gpgSign", "if-asked"), ("gpg.program", "touch '${ran}'"),
+            ("branch.main.remote", "origin"), ("branch.main.merge", "refs/heads/main"),
+        ] {
+            let _ = git_in(repo, ["config", name.clone(), value.clone()])?
+        }
+        assert push_branch(fx, GitPushRequest { cwd: repo.clone(), branch: "main" }).ok
+        assert push_branch(fx, GitPushRequest { cwd: repo.clone() }).ok
+        assert run_web_git(fx, repo, ["pull", "--ff-only", "--quiet", UPLOAD_PACK]).ok
+        for url in ["git://127.0.0.1:1/x", "http://127.0.0.1:1/x", "ext::touch ${ran}", "fd::0"] {
+            let _ = git_in(repo, ["remote", "set-url", "origin", url.clone()])?
+            assert !run_web_git(fx, repo, ["pull", "--ff-only", "--quiet", UPLOAD_PACK]).ok
+        }
+        assert !std.sys.Fs.exists(ran)?
+
+        std.sys.write_text("${repo}/.gitattributes", "* filter=evil\n")?
+        for part in ["clean", "smudge", "process"] {
+            let _ = git_in(repo, ["config", "filter.evil.${part}", "touch '${ran}'"])?
+            let staged = git_on_paths(fx, GitPathsRequest { cwd: repo.clone(), all: true }, [], ["add", "--all", "--", ":/"])
+            assert !staged.ok && staged.error.contains("content filters")
+            assert !run_git_argv(["-C", repo.clone(), "worktree", "add", "--detach", "--", "${td.path()}/side"]).ok
+            let _ = git_in(repo, ["config", "--remove-section", "filter.evil"])?
+        }
+        // An included file is as much the repository's as its config.
+        std.sys.write_text("${repo}/more", "[filter \"a.b\"]\n\tclean = touch '${ran}'\n")?
+        let _ = git_in(repo, ["config", "include.path", "../more"])?
+        assert !run_git_argv(["-C", repo.clone(), "add", "--all"]).ok
+        let _ = git_in(repo, ["config", "--unset", "include.path"])?
+        assert run_git_argv(["-C", repo.clone(), "add", "--all"]).ok && !std.sys.Fs.exists(ran)?
+    }
+}
+
+test "the web client reads through the reader pool, and finds harnesses and commands without a shell" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        let td = std.r#test.TempDir.with_prefix("falq-web-readers")?
+        defer { let _ = try td.close() }
+        let home = "${td.path()}/home"
+        let bin = "${td.path()}/bin"
+        std.sys.Fs.make_dir_all("${home}/.falq/skills/one")?
+        std.sys.Fs.make_dir_all(bin)?
+        std.sys.write_text("${home}/.falq/skills/one/SKILL.md", "---\nname: one\ndescription: first\n---\nbody\n")?
+        std.sys.write_text("${bin}/tool", "not even a program")?
+        std.sys.Process.run_status(std.sys.Command { program: "chmod", args: ["755", "${bin}/tool"], cwd: "", stdout: .Inherit, stderr: .Inherit, timeout_ns: 5_000_000_000u64 })?
+        // The readers see this file, while the writer's store is another, empty one: every answer below is a reader's.
+        let path = "${td.path()}/falq.db"
+        let disk = store.Store.open(path)?
+        defer { disk.close() }
+        disk.upsert_project(store.ProjectRow { id: "p", name: "P", cwd: td.path(), setup_script: "", machine_id: "local", created_at: 1i64, updated_at: 1i64 })?
+        disk.save_checkpoint(store.CheckpointRow { id: "c", thread_id: "t", turn_id: "u", path: "${td.path()}/gone", before_content: "old\n", created_at: 1i64 })?
+        let blob = disk.put_blob("text/plain", "a", std.bytes.of_str("blob").view_of(), 1i64)?
+        let cfg = store.Config.default_config()
+        cfg.agent.default_cwd = "${td.path()}/none"
+        cfg.harnesses.insert("mine", store.HarnessConfig { driver: "acp", command: "tool" })
+        cfg.harnesses.insert("absent", store.HarnessConfig { driver: "acp", command: "no-such-tool" })
+        let fx = FalqRuntime.open(f.db, f.hub, f.subagents, EDGE_JWT, 2u64, .None, cfg, path, "", home)?
+        defer { FalqRuntime.close(move fx) }
+        assert fx.readers is .Some(_)
+        fx.base_child_env = ["PATH=${bin}"]
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, cell),
+            FalqWebApiLive(f.db, f.hub, cell),
+            FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+        } {
+            let srv = http.TestServer.new()?
+            let ask = http.TestReq.get("/api/v1/bootstrap").bearer(EDGE_KEY)
+            let first = srv.call(ask).json<BootstrapReply>()?
+            assert first.projects.len() == 1u64 && first.projects[0].id == "p"
+            assert first.harnesses.any({ h => h.id == "mine" && h.installed && h.path == "${bin}/tool" && h.driver == "acp-jsonrpc" })
+            assert first.harnesses.any({ h => h.id == "absent" && !h.installed })
+            assert srv.call(http.TestReq.get("/api/v1/harnesses").bearer(EDGE_KEY)).json<HarnessesReply>()?.harnesses == first.harnesses
+
+            assert srv.call(http.TestReq.get("/api/v1/workspace/entries?project_id=p").bearer(EDGE_KEY)).status == 200u16
+            assert srv.call(http.TestReq.get("/api/v1/blobs/${blob.id}/raw").bearer(EDGE_KEY)).body_text()? == "blob"
+            for diff in ["/api/v1/threads/t/diff", "/api/v1/checkpoints/u/diff"] {
+                assert srv.call(http.TestReq.get(diff).bearer(EDGE_KEY)).json<DiffReply>()?.patch.contains("-old\n")
+            }
+
+            // A second page load looks at no skill directory; stored plugins are always as they are now.
+            assert first.commands.any({ c => c.id == "skill:one" })
+            std.sys.Fs.make_dir_all("${home}/.falq/skills/two")?
+            std.sys.write_text("${home}/.falq/skills/two/SKILL.md", "---\nname: two\ndescription: second\n---\nbody\n")?
+            assert srv.call(ask).json<BootstrapReply>()?.commands == first.commands
+            forget_extensions(fx)
+            assert srv.call(ask).json<BootstrapReply>()?.commands.any({ c => c.id == "skill:two" })
+            disk.upsert_plugin(store.PluginRow { id: "g", manifest_json: std.json.encode(agent.PluginManifest { id: "g", name: "G", commands: [agent.CommandInfo { id: "go", description: "d", owner: "g" }] }), updated_at: 1i64 })?
+            assert srv.call(ask).json<BootstrapReply>()?.commands.any({ c => c.id == "g:go" })
+        }
+    }
+}
+
+test "grep stops at the first file past its limits instead of listing the project first" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-web-grep")?
+        defer { let _ = try td.close() }
+        for (name, text) in [("a.txt", "hit\n"), ("b.txt", "no\n"), ("c.txt", "hit\n")] {
+            std.sys.write_text("${td.path()}/${name}", text)?
+        }
+        let m = regex.Matcher.compile("hit", regex.CompileOptions { budget: .Runtime })?
+        let all = grep_files(td.path(), m, 10u64)
+        assert std.text.join([h.path.clone() for h in all.matches], " ") == "a.txt c.txt" && !all.truncated
+        // `b.txt` has no match, so only a search that ended before it calls itself cut.
+        let one = grep_files(td.path(), m, 1u64)
+        assert one.matches.len() == 1u64 && one.truncated
+        let two = grep_files(td.path(), m, 10u64, 2u64)
+        assert two.matches.len() == 1u64 && two.truncated
+        assert !grep_files(td.path(), m, 2u64, 3u64).truncated
+    }
+}
+
+/// Counts how often the file `path` is opened.
+priv layer CountOpens(path: str, opens: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn open(p: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if p == path {
+            let _ = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(opens) { a => a.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+        }
+        std.sys.Fs.open(p, how)?
+    }
+
+    ..
+}
+
+/// Answers every request with the raw file `at`.
+priv layer OneRawFile(at: ProjectPath): http.App needs { std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/", 1u32)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        try { serve_project_file(at, req)? } catch { http.Answered { answer } => answer }
+    }
+}
+
+test "a small raw file is read once, and a part of it or a large one twice" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-web-once")?
+        defer { let _ = try td.close() }
+        let file = "${td.path()}/f.txt"
+        let opens = std.sync.Shared.new_atomic<u64>(0u64)
+        defer { std.sync.Shared.release_atomic<u64>(move opens) }
+        let seen: u64 = 0u64
+        for (size, range, want) in [(0u64, "", 1u64), (10u64, "", 1u64), (SNIFF_BYTES, "", 1u64), (10u64, "bytes=2-4", 2u64), (SNIFF_BYTES + 1u64, "", 2u64)] {
+            let text = std.text.repeat("x", size)
+            std.sys.write_text(file, text)?
+            provide { CountOpens(file, opens) } {
+                provide { OneRawFile(ProjectPath { root: td.path(), real: file.clone() }) } {
+                    let res = http.call_req(if range.is_empty() { http.TestReq.get("/") } else { http.TestReq.get("/").header("Range", range) })
+                    assert res.body_text()? == (if range.is_empty() { text } else { "xxx" })
+                }
+            }
+            let now = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(opens) { a => a.load(std.sync.Ordering.Relaxed) }
+            assert now - seen == want
+            seen = now
+        }
+    }
+}
+
+test "a subscription to only what is new misses nothing, however much history was dropped" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.cell),
+            FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+        } {
+            for _ in 0u64..5000u64 { agent.publish_live(f.hub, agent.APP_EVENTS_TOPIC, "e", "{}") }
+            let port = WsPort.new()
+            defer { WsPort.close(move port) }
+            for (params, first, recovered) in [("{\"channel\":\"app:events\"}", "synchronized", true), ("{\"channel\":\"app:events\",\"offset\":1,\"epoch\":\"epoch-edge\"}", "history_gap", false)] {
+                let peer = test_peer()
+                let text = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"subscribe\",\"params\":${params}}"
+                let answer = rpc_call(mut peer, 1u64, jsonrpc.parse_request_view(text)?, .Some(.Int(1i64)), port, f.hub)?
+                assert answer.then[0].event == first && (answer.then.len() == 1u64) == recovered
+                assert answer.then[answer.then.len() - 1u64].data == "{\"offset\":5000,\"recovered\":${recovered}}"
             }
         }
     }

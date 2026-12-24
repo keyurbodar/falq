@@ -1235,3 +1235,65 @@ test "a blob keeps the type it was first stored with, and storing it again says 
         assert db.get_blob(first.id)? is .Some(b) && b.meta == first && b.data == data
     }
 }
+
+test "ReaderPool answers the web client's queries as Store does, while the writer is locked" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-pool-web")?
+        defer { td.close() ?? () }
+        let path = "${td.path()}/web.db"
+        let db = Store.open(path)?
+        defer { db.close() }
+        seed_thread(mut db, "a", 1u64)?
+        db.upsert_project(ProjectRow { id: "p", name: "One", cwd: "/one", machine_id: "local", setup_script: "make", created_at: 1i64, updated_at: 1i64 })?
+        db.upsert_machine(MachineRow { id: "up", name: "up", endpoint: "http://10.0.0.2" })?
+        db.upsert_plugin(PluginRow { id: "g", manifest_json: "{}", updated_at: 3i64 })?
+        let blob = db.put_blob("text/plain", "a.txt", std.bytes.of_str("bytes").view_of(), 1i64)?
+
+        let pool = ReaderPool.open(path, 2u64)?
+        defer { pool.close() }
+        let snap = pool.workspace_snapshot(10i64)?
+        let want = db.workspace_snapshot(10i64)?
+        assert snap.projects == want.projects && snap.threads == want.threads && snap.machines == want.machines
+        assert snap.projects.len() == 1u64 && snap.threads.len() == 1u64 && snap.machines.len() == 1u64
+        assert pool.get_project("p")? == db.get_project("p")? && pool.get_project("p")? is .Some(_) && pool.get_project("nope")? is .None
+        assert pool.list_plugins()? == db.list_plugins()? && pool.list_plugins()?.len() == 1u64
+        assert pool.get_blob(blob.id)? is .Some(b) && b.meta == blob && b.data == std.bytes.of_str("bytes")
+        assert pool.get_blob("nope")? is .None
+
+        // A write that is under way neither blocks the readers nor shows.
+        let _ = db.db.exec("BEGIN IMMEDIATE")?
+        let _ = db.db.exec("DELETE FROM projects")?
+        assert pool.workspace_snapshot(10i64)?.projects == want.projects && pool.get_project("p")? is .Some(_)
+        let _ = db.db.exec("COMMIT")?
+        assert pool.workspace_snapshot(10i64)?.projects.is_empty() && pool.get_project("p")? is .None
+    }
+}
+
+test "checkpoint spans come with their end and their directory in one query" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-spans")?
+        defer { td.close() ?? () }
+        let path = "${td.path()}/spans.db"
+        let db = Store.open(path)?
+        defer { db.close() }
+        db.upsert_thread(ThreadRow { cwd: "/work", ..plain_thread("a", 1i64) })?
+        for cp in [
+            CheckpointRow { id: "c1", thread_id: "a", turn_id: "t1", path: "/f", before_content: "one", created_at: 1i64 },
+            CheckpointRow { id: "c2", thread_id: "a", turn_id: "t1", path: "/g", before_content: "g", created_at: 1i64 },
+            CheckpointRow { id: "c3", thread_id: "b", turn_id: "t2", path: "/f", before_content: "", created_at: 1i64 },
+            CheckpointRow { id: "c4", thread_id: "a", turn_id: "t3", path: "/f", before_content: "three", created_at: 1i64 },
+        ] { db.save_checkpoint(cp)? }
+        let pool = ReaderPool.open(path, 1u64)?
+        defer { pool.close() }
+
+        // The next turn found an empty file, which is not the same as no next turn.
+        let first = pool.turn_checkpoint_spans("t1")?
+        assert first == CheckpointSpans { cwd: "/work", spans: [CheckpointSpan { path: "/f", before: "one", after: .Some("") }, CheckpointSpan { path: "/g", before: "g" }] }
+        assert pool.turn_checkpoint_spans("t2")? == CheckpointSpans { spans: [CheckpointSpan { path: "/f", before: "", after: .Some("three") }] }
+        assert pool.turn_checkpoint_spans("t3")?.spans == [CheckpointSpan { path: "/f", before: "three" }]
+        assert pool.thread_checkpoint_spans("a")? == CheckpointSpans { cwd: "/work", spans: [CheckpointSpan { path: "/f", before: "one" }, CheckpointSpan { path: "/g", before: "g" }] }
+        for id in ["t1", "t2", "t3", "none"] { assert db.turn_checkpoint_spans(id)? == pool.turn_checkpoint_spans(id)? }
+        for id in ["a", "b", "none"] { assert db.thread_checkpoint_spans(id)? == pool.thread_checkpoint_spans(id)? }
+        assert pool.turn_checkpoint_spans("none")? == CheckpointSpans {} && pool.thread_checkpoint_spans("none")? == CheckpointSpans {}
+    }
+}

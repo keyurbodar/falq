@@ -70,9 +70,9 @@ import { useStableCallback } from "../hooks/useStableCallback";
 import {
   buildFileDiffEntries,
   getDiffLineStat,
-  getRenderablePatch,
-  getRenderablePatchSections,
+  getRequestedPatch,
   useDiffThemeName,
+  useParsedPatchRequest,
   resolveFileDiffPath,
 } from "../lib/diffRendering";
 import { PREFERRED_HIGHLIGHTER } from "../lib/syntaxHighlighting";
@@ -836,23 +836,19 @@ export default function DiffPanel({
     selectedGitSource.files?.length
       ? selectedGitSource
       : null;
-  const renderablePatch =
-    shownSections.length > 0
-      ? getRenderablePatchSections(
-          shownSections,
-          `diff-panel:${resolvedTheme}`,
-          undefined,
-          messages,
-        )
-      : getRenderablePatch(
-          lazySource ? undefined : selectedPatch,
-          `diff-panel:${resolvedTheme}`,
-          {
-            compactPartialHunkOffsets: isGitSelection,
-            ...(toolCallSelection ? { ignoreWhitespace: diffIgnoreWhitespace } : {}),
-          },
-          messages,
-        );
+  const patchRequest = useParsedPatchRequest({
+    viewKey: JSON.stringify([codeViewMountKey, repositoryFilter, resolvedTheme]),
+    cacheScope: `diff-panel:${resolvedTheme}`,
+    patch: lazySource ? undefined : selectedPatch,
+    sections: shownSections,
+    options: {
+      compactPartialHunkOffsets: isGitSelection,
+      ignoreWhitespace: toolCallSelection !== null && diffIgnoreWhitespace,
+    },
+  });
+  // A large patch parses in a worker; with nothing shown before it, the panel is still loading.
+  const isParsingPatch = patchRequest === null;
+  const renderablePatch = patchRequest ? getRequestedPatch(patchRequest, messages) : null;
   const recordedToolCallFileCount =
     toolCallSelection && toolCallItem?.type === "file_change"
       ? (toolCallItem.changes?.length ?? 0)
@@ -1996,7 +1992,10 @@ export default function DiffPanel({
                 <p className="mb-2 text-2xs text-error/80">{selectedPatchError}</p>
               </div>
             )}
-            {!renderablePatch && toolCallPreview && toolCallPreview.content.length > 0 ? (
+            {!renderablePatch &&
+            !isParsingPatch &&
+            toolCallPreview &&
+            toolCallPreview.content.length > 0 ? (
               <div className="min-h-0 flex-1 space-y-3 overflow-auto p-3 text-xs">
                 <p className="text-muted-foreground">
                   <T>The provider recorded file content without a diff.</T>
@@ -2016,7 +2015,7 @@ export default function DiffPanel({
                 ))}
               </div>
             ) : !renderablePatch && !lazySource ? (
-              isLoadingSelectedPatch ? (
+              isLoadingSelectedPatch || isParsingPatch ? (
                 <DiffPanelLoadingState label={selectedPatchLoadingLabel} />
               ) : (
                 <div className="flex h-full items-center justify-center px-3 py-2 text-xs text-muted-foreground/70">

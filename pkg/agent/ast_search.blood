@@ -46,26 +46,7 @@ priv const SYNTAX_CLASS_STRING: u8 = 2u8
 /// The `syntax.start` language for `path`'s extension, or `""` when the extension is not searched.
 /// Go lexes as C (same comments and strings); TOML and YAML lex as Python (`#` comments, quoted strings).
 pub fn language_for_path(path: str) -> str {
-    let dot = path.len()
-    loop (i: u64 = path.len()) {
-        if i == 0u64 {
-            break
-        }
-        let c = path.byte(i - 1u64)
-        if c == '/' {
-            break
-        }
-        if c == '.' {
-            dot = i - 1u64
-            break
-        }
-        continue(i - 1u64)
-    }
-    if dot >= path.len() {
-        return ""
-    }
-    let ext = path[dot + 1u64..path.len()]
-    match ext {
+    match std.path.extension(path) ?? "" {
         "blood" => "blood",
         "rs" => "rust",
         "go" => "c",
@@ -212,7 +193,8 @@ pub fn search_syntax_in_text(path: str, content: str, query: str, mode: SyntaxSe
     out
 }
 
-/// Thread-safe `search_syntax_in_text` over every searchable workspace file under `dir` (no `std.sys.Env`).
+/// `search_syntax_in_text` over every searchable workspace file under `dir` (`.gitignore`-aware; an empty `dir`
+/// means `.`), up to `limit` matches in all (0 = 100). `mode` is a `SyntaxSearchMode` name.
 pub fn run_syntax_search_in(dir: str, query: str, mode: str = "code", limit: u64 = 100u64) -> Vec<SyntaxMatch> needs { std.sys.Fs } fails { ToolError } {
     let .Some(parsed) = SyntaxSearchMode.parse(mode) else {
         fail ToolError { tool: "syntax_search", message: "unknown mode `${mode}` (expected code, comment, string or symbol)" }
@@ -240,11 +222,4 @@ pub fn run_syntax_search_in(dir: str, query: str, mode: str = "code", limit: u64
         }
     }
     out
-}
-
-/// `search_syntax_in_text` over every searchable workspace file under `dir` (`.gitignore`-aware; an empty `dir`
-/// means `$PWD`, else `.`), up to `limit` matches in all (0 = 100). `mode` is a `SyntaxSearchMode` name.
-pub fn run_syntax_search(dir: str, query: str, mode: str = "code", limit: u64 = 100u64) -> Vec<SyntaxMatch> needs { std.sys.Fs, std.sys.Env } fails { ToolError } {
-    let root: str = if dir.is_empty() { std.sys.Env.var("PWD") ?? "." } else { dir.clone() }
-    run_syntax_search_in(root, query, mode, limit)?
 }

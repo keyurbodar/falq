@@ -55,26 +55,155 @@ priv fn estimate_history_chars(history: [Message]) -> u64 {
     total
 }
 
-pub fn transform_context(history: [Message], budget: ContextBudget) -> TransformedContext {
-    let total_chars = estimate_history_chars(history)
-    if history.len() <= budget.max_messages && total_chars <= budget.max_chars {
+/// `history` whole when `fits`; else shaken, if that is enough; else cut to the `keep_recent` newest.
+priv fn fit_history(history: [Message], keep_recent: u64, fits: [Message] -> bool) -> TransformedContext {
+    if fits(history) {
         let direct: Vec<Message> = Vec.with_capacity(history.len())
         for m in history {
             direct.push(m.clone())
         }
-        return TransformedContext {
-            messages: direct,
-            compacted: false,
-            summary: "",
+        return TransformedContext { messages: direct, compacted: false, summary: "" }
+    }
+    let shaken = shake_context(history, keep_recent)
+    if fits(shaken.messages.view_of()) {
+        let summary = "shaken: ${shaken.dropped_reads} superseded reads and ${shaken.pruned_tool_outputs} stale tool outputs, ${shaken.chars_saved} bytes saved"
+        return TransformedContext { messages: shaken.messages, compacted: true, summary: summary }
+    }
+    let kept = compact_history(history, "", keep_recent)
+    let summary = if kept.len() > 0u64 { kept[0].content.clone() } else { "" }
+    TransformedContext { messages: kept, compacted: true, summary: summary }
+}
+
+pub fn transform_context(history: [Message], budget: ContextBudget) -> TransformedContext {
+    fit_history(history, budget.keep_recent) { h =>
+        h.len() <= budget.max_messages && estimate_history_chars(h) <= budget.max_chars
+    }
+}
+
+/// What [[shake_context]] kept, and what it took out.
+@derive(Eq, Show)
+pub struct ShakeReport {
+    pub messages: Vec<Message>
+    pub dropped_reads: u64
+    pub pruned_tool_outputs: u64
+    /// Bytes of message content removed, net of the stubs left behind.
+    pub chars_saved: u64
+}
+
+/// The arguments of `read_file` and `hashline_read`; `read_file` has no range.
+@derive(std.Json)
+priv struct ShakeReadArgs {
+    pub path: str = ""
+    pub start_line: u64 = 1u64
+    pub limit: u64 = 200u64
+}
+
+/// Lines `from..to` of `path`; a whole-file read is `0..MAX`, and `cut` when its middle was omitted.
+priv struct ReadSpan {
+    pub path: str
+    pub from: u64
+    pub to: u64
+    pub cut: bool = false
+}
+
+/// Whether the read `later` shows every line that `earlier` showed.
+priv fn repeats_read(later: ReadSpan, earlier: ReadSpan) -> bool {
+    later.path == earlier.path && later.from <= earlier.from && later.to >= earlier.to && (!later.cut || earlier.from == 0u64)
+}
+
+priv fn read_span(call: ToolCall) -> Option<ReadSpan> {
+    let whole = call.name == "read_file"
+    if !whole && call.name != "hashline_read" {
+        return .None
+    }
+    let args = std.json.decode<ShakeReadArgs>(call.args_json) catch { std.json.Bad { .. } => return .None }
+    if args.path.is_empty() {
+        return .None
+    }
+    let path = std.path.normalize(args.path)
+    if whole {
+        return .Some(ReadSpan { path: path, from: 0u64, to: std.u64.MAX })
+    }
+    let from = std.num.max(args.start_line, 1u64)
+    let to = if args.limit == 0u64 || args.limit > std.u64.MAX - from { std.u64.MAX } else { from + args.limit }
+    .Some(ReadSpan { path: path, from: from, to: to })
+}
+
+/// Whether a tool result is a report that the tool did not run, rather than its output.
+priv fn is_failed_output(text: str) -> bool {
+    text.starts_with("error: ") || text.starts_with("blocked: ") || text.starts_with("denied: ") || text == CANCELLED_TOOL_OUTPUT
+}
+
+/// A message holding a `<plan>`, `<skills>` or `<memory>` block that opens its own line.
+priv fn is_pinned(text: str) -> bool {
+    for tag in ["<plan>", "<skills>", "<memory>"] {
+        if text.starts_with(tag) || text.contains("\n${tag}") {
+            return true
         }
     }
-    let compacted_msgs = compact_history(history, "", budget.keep_recent)
-    let summary_text = if compacted_msgs.len() > 0u64 { compacted_msgs[0].content.clone() } else { "" }
-    TransformedContext {
-        messages: compacted_msgs,
-        compacted: true,
-        summary: summary_text,
+    false
+}
+
+/// Shrinks old tool results without a model call. Outside the `keep_recent` newest messages, a file
+/// read that a later read of the same lines repeats becomes a one-line stub, and any other tool
+/// result over `max_stale_tool_chars` bytes keeps only its head and tail. Every other role, pinned
+/// blocks and the newest messages come back unchanged, and so does any result a stub would not
+/// shorten, which makes a second shake a no-op.
+pub fn shake_context(messages: [Message], keep_recent: u64 = 6u64, max_stale_tool_chars: u64 = 400u64) -> ShakeReport {
+    // Call ids may repeat across turns, so each result takes the latest call before it.
+    let calls: Map<str, ReadSpan> = Map.new()
+    let spans: Vec<Option<ReadSpan>> = Vec.with_capacity(messages.len())
+    for m in messages {
+        for tc in m.tool_calls {
+            let _ = calls.remove(tc.id)
+            if read_span(tc) is .Some(span) {
+                calls.insert(tc.id.clone(), span)
+            }
+        }
+        let known: Option<ReadSpan> = if m.role == "tool" && !is_failed_output(m.content) { calls.lookup(m.tool_call_id) } else { .None }
+        spans.push(known)
     }
+
+    let old: u64 = if messages.len() > keep_recent { messages.len() - keep_recent } else { 0u64 }
+    let superseded: Vec<bool> = Vec.with_capacity(messages.len())
+    for _ in messages {
+        superseded.push(false)
+    }
+    let later: Vec<ReadSpan> = []
+    for r in 0u64..messages.len() {
+        let i = messages.len() - 1u64 - r
+        let .Some(span) = spans[i] else { continue }
+        if later.any({ l => repeats_read(l, span) }) {
+            superseded[i] = i < old
+        } else {
+            later.push(ReadSpan { cut: messages[i].content.contains("\n... [omitted "), ..span.clone() })
+        }
+    }
+
+    let report = ShakeReport { messages: Vec.with_capacity(messages.len()), dropped_reads: 0u64, pruned_tool_outputs: 0u64, chars_saved: 0u64 }
+    for i in 0u64..messages.len() {
+        let m = messages[i].clone()
+        if i < old && m.role == "tool" && !is_pinned(m.content) {
+            let stub = m.content.clone()
+            if superseded[i] && spans[i] is .Some(span) {
+                stub = "[superseded read of ${span.path}; latest content is later in thread]"
+            } else if m.content.len() > max_stale_tool_chars {
+                let marker_room: u64 = 48u64
+                stub = truncate_tool_output(m.content, if max_stale_tool_chars > marker_room { max_stale_tool_chars - marker_room } else { 0u64 })
+            }
+            if stub.len() < m.content.len() {
+                report.chars_saved += m.content.len() - stub.len()
+                if superseded[i] {
+                    report.dropped_reads += 1u64
+                } else {
+                    report.pruned_tool_outputs += 1u64
+                }
+                m.content = stub
+            }
+        }
+        report.messages.push(m)
+    }
+    report
 }
 
 /// The first byte boundary at or after `at` that starts a UTF-8 character (`raw.len()` past the end).
@@ -100,8 +229,8 @@ pub fn truncate_tool_output(raw: str, max_bytes: u64 = 24576u64) -> str {
     "${raw[0..head_end]}\n... [omitted ${omitted} bytes] ...\n${raw[tail_start..raw.len()]}"
 }
 
-/// A token budget checked before every turn: past `max_tokens`, history is compacted to the
-/// `keep_recent` newest messages.
+/// A token budget checked before every turn: past `max_tokens`, history is shaken and, if that is not
+/// enough, compacted to the `keep_recent` newest messages.
 @derive(Copy, Eq, Show)
 pub struct ContextGuard {
     pub max_tokens: u64 = 100000u64
@@ -125,22 +254,5 @@ priv fn estimate_history_tokens(history: [Message]) -> u64 {
 }
 
 pub fn guard_context(history: [Message], guard: ContextGuard) -> TransformedContext {
-    if estimate_history_tokens(history) <= guard.max_tokens {
-        let direct: Vec<Message> = Vec.with_capacity(history.len())
-        for m in history {
-            direct.push(m.clone())
-        }
-        return TransformedContext {
-            messages: direct,
-            compacted: false,
-            summary: "",
-        }
-    }
-    let kept = compact_history(history, "", guard.keep_recent)
-    let summary_text = if kept.len() > 0u64 { kept[0].content.clone() } else { "" }
-    TransformedContext {
-        messages: kept,
-        compacted: true,
-        summary: summary_text,
-    }
+    fit_history(history, guard.keep_recent) { h => estimate_history_tokens(h) <= guard.max_tokens }
 }

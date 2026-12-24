@@ -226,3 +226,18 @@ test "mcp.json layers merge in order and later layers override or disable by nam
         assert bad is .Err(e) && e.message.contains(".mcp.json")
     } }
 }
+
+test "a rule file with CRLF endings or broken frontmatter still yields its body" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-rules-odd")?
+        defer { td.close() ?? () }
+        write_file("${td.path()}/.falq/rules/a.md", "---\r\nglobs: \"*.{ts,tsx}\"\r\n---\r\nONE\r\nTWO\r\n")?
+        write_file("${td.path()}/.falq/rules/b.md", "---\nglobs: [oops\n---\nBROKEN")?
+        write_file("${td.path()}/.falq/rules/c.md", "---\nnever closed")?
+        let rules = discover_rules(td.path())
+        assert rules.len() == 3u64
+        assert rules[0].globs == ["*.{ts,tsx}"] && rules[0].body == "ONE\nTWO"
+        assert rules[1].globs.is_empty() && rules[1].body == "BROKEN"
+        assert rules[2].body == "---\nnever closed"
+    }
+}

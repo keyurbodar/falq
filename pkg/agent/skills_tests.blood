@@ -240,3 +240,21 @@ test "manage_skill rejects names that could escape the skills directory" {
         assert empty_base.is_err()
     }
 }
+
+test "split_frontmatter needs a line of its own to close, and takes CRLF" {
+    assert split_frontmatter("---\na: 1\n---\nbody\n") == FrontmatterSplit { yaml_block: .Some("a: 1\n"), body: "body\n" }
+    assert split_frontmatter("---\r\na: 1\r\n---\r\nbody") == FrontmatterSplit { yaml_block: .Some("a: 1\r\n"), body: "body" }
+    assert split_frontmatter("---\n---") == FrontmatterSplit { yaml_block: .Some(""), body: "" }
+    assert split_frontmatter("---\na: 1\n--- x\n----\n---\nb").body == "b"
+    for whole in ["", "---", "text", "---\nnever closed", "\n---\na: 1\n---\n", "----\na\n---\n"] {
+        assert split_frontmatter(whole) == FrontmatterSplit { yaml_block: .None, body: whole.clone() }
+    }
+}
+
+test "yaml_str_list reads sequences and comma lists without splitting glob braces" {
+    let doc = yaml.Doc.parse("seq: [\" a \", \"\", b]\ncsv: \"*.{ts,tsx}, src/** ,\"\nmap: {x: 1}\n")?
+    assert yaml_str_list(doc, "seq") == ["a", "b"]
+    assert yaml_str_list(doc, "csv") == ["*.{ts,tsx}", "src/**"]
+    assert yaml_str_list(doc, "map").is_empty() && yaml_str_list(doc, "absent").is_empty()
+    assert yaml_str_list(yaml.Doc.parse("- a\n")?, "a").is_empty()
+}

@@ -26,55 +26,6 @@ pub struct SkillDoc {
     pub body: str
 }
 
-priv struct Frontmatter {
-    pub yaml: str
-    pub body: str
-}
-
-/// Splits `---\n...\n---\n` off the front of `raw`, or `.None` when it has no closed block.
-priv fn split_frontmatter(raw: str) -> Option<Frontmatter> {
-    let open: u64 = if raw.starts_with("---\n") { 4u64 } else if raw.starts_with("---\r\n") { 5u64 } else { return .None }
-    let rest = raw[open..raw.len()].clone()
-    // An empty block: the closing fence comes straight after the opening one.
-    if rest.starts_with("---") {
-        let after = rest[3u64..rest.len()].clone()
-        return .Some(Frontmatter { yaml: "", body: strip_fence_eol(after) })
-    }
-    let at = rest.find("\n---") catch { NotFound => return .None }
-    let yaml = rest[0u64..at].clone()
-    let after = rest[at + 4u64..rest.len()].clone()
-    .Some(Frontmatter { yaml: yaml, body: strip_fence_eol(after) })
-}
-
-/// Drops the rest of the closing fence's line.
-priv fn strip_fence_eol(after: str) -> str {
-    if after.is_empty() {
-        return ""
-    }
-    let nl = after.find("\n") catch { NotFound => return if after.trim().is_empty() { "" } else { after.clone() } }
-    if !after[0u64..nl].trim().is_empty() {
-        return after.clone()
-    }
-    after[nl + 1u64..after.len()].clone()
-}
-
-priv fn path_leaf(p: str) -> str {
-    let trimmed = p.trim()
-    let end: u64 = loop (e: u64 = trimmed.len()) {
-        if e > 0u64 && trimmed.byte(e - 1u64) == '/' {
-            continue(e - 1u64)
-        }
-        break e
-    }
-    let start: u64 = loop (s: u64 = end) {
-        if s > 0u64 && trimmed.byte(s - 1u64) != '/' {
-            continue(s - 1u64)
-        }
-        break s
-    }
-    trimmed[start..end].clone()
-}
-
 priv fn path_dir(p: str) -> str {
     std.path.parent(p) ?? ""
 }
@@ -84,19 +35,12 @@ priv fn default_skill_name(path: str) -> str {
     if path.is_empty() {
         return ""
     }
-    let leaf = path_leaf(path)
+    let leaf = std.path.file_name(path) ?? ""
     if leaf == SKILL_FILE {
-        let dir = path_dir(path)
-        if !dir.is_empty() {
-            return path_leaf(dir)
-        }
-        return ""
+        return std.path.file_name(path_dir(path)) ?? ""
     }
-    let dot = leaf.find(".") catch { NotFound => return leaf }
-    if dot == 0u64 {
-        return leaf
-    }
-    leaf[0u64..dot].clone()
+    let ext = std.path.extension(leaf) catch { NotFound => return leaf }
+    leaf[0u64..leaf.len() - ext.len() - 1u64].clone()
 }
 
 priv fn yaml_str(doc: yaml.Doc, node: yaml.NodeId, key: str) -> Option<str> {
@@ -106,40 +50,6 @@ priv fn yaml_str(doc: yaml.Doc, node: yaml.NodeId, key: str) -> Option<str> {
         return .None
     }
     doc.as_str(target)
-}
-
-priv fn skill_yaml_str_list(doc: yaml.Doc, node: yaml.NodeId, key: str) -> Vec<str> {
-    let out: Vec<str> = []
-    let .Some(id) = doc.get(node, key) else { return out }
-    let .Some(target) = doc.resolve(id) else { return out }
-    let kind = doc.kind(target)
-    if kind == yaml.NodeKind.Scalar {
-        if doc.as_str(target) is .Some(s) {
-            let t = s.trim()
-            if !t.is_empty() {
-                out.push(t)
-            }
-        }
-        return out
-    }
-    if kind != yaml.NodeKind.Seq {
-        return out
-    }
-    let cur = doc.first_child(target)
-    while cur is .Some(child) {
-        if doc.resolve(child) is .Some(item) {
-            if doc.kind(item) == yaml.NodeKind.Scalar {
-                if doc.as_str(item) is .Some(s) {
-                    let t = s.trim()
-                    if !t.is_empty() {
-                        out.push(t)
-                    }
-                }
-            }
-        }
-        cur = doc.next_sibling(child)
-    }
-    out
 }
 
 priv fn yaml_truthy(v: str) -> bool {
@@ -156,11 +66,12 @@ pub fn parse_skill_markdown(raw: str, path: str = "", source: str = "") -> Skill
         base_dir: if path.is_empty() { "" } else { path_dir(path) },
         source: source.clone(),
     }
-    let .Some(fm) = split_frontmatter(raw) else { return SkillDoc { meta: meta, body: raw.clone() } }
-    if fm.yaml.trim().is_empty() {
+    let fm = split_frontmatter(raw)
+    let .Some(block) = fm.yaml_block else { return SkillDoc { meta: meta, body: fm.body } }
+    if block.trim().is_empty() {
         return SkillDoc { meta: meta, body: fm.body }
     }
-    let doc = yaml.Doc.parse(fm.yaml) catch { yaml.Error { .. } => return SkillDoc { meta: meta, body: raw.clone() } }
+    let doc = yaml.Doc.parse(block) catch { yaml.Error { .. } => return SkillDoc { meta: meta, body: raw.clone() } }
     let .Some(root0) = doc.doc_root(0u64) else { return SkillDoc { meta: meta, body: fm.body } }
     let root = doc.resolve(root0) ?? root0
     if doc.kind(root) != yaml.NodeKind.Map {
@@ -178,7 +89,7 @@ pub fn parse_skill_markdown(raw: str, path: str = "", source: str = "") -> Skill
     if yaml_str(doc, root, "hide") is .Some(h) {
         meta.hide = yaml_truthy(h)
     }
-    meta.globs = skill_yaml_str_list(doc, root, "globs")
+    meta.globs = yaml_str_list(doc, "globs")
     SkillDoc { meta: meta, body: fm.body }
 }
 
@@ -200,10 +111,6 @@ priv fn skill_roots_with_home(cwd: str, home: str, extra_dirs: Vec<str>) -> Vec<
         roots.push(std.path.join(home, ".agents/skills"))
     }
     roots
-}
-
-priv fn skill_roots(cwd: str, extra_dirs: Vec<str>) -> Vec<str> needs { std.sys.Env } {
-    skill_roots_with_home(cwd, std.sys.Env.var("HOME") ?? "", extra_dirs)
 }
 
 priv fn load_skill_file(path: str, source: str) -> Option<SkillDoc> needs { std.sys.Fs } {

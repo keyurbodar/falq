@@ -25,6 +25,7 @@ pub struct HashlineEditResult {
 
 /// The 2-char lowercase hex FNV-1a hash of `line`, ignoring one trailing `\r`.
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn line_hash_2(line: str) -> str {
     let n: u64 = if line.ends_with("\r") { line.len() - 1u64 } else { line.len() }
     let h: u64 = 2166136261u64

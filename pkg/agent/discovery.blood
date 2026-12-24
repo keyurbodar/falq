@@ -41,10 +41,7 @@ priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
 
 /// Whether normalized `p` is `root` or lies beneath it.
 priv fn is_within(root: str, p: str) -> bool {
-    if p == root || root == "/" {
-        return p.starts_with("/") || p == root
-    }
-    p.starts_with("${root}/")
+    p == root || std.path.is_under_in(std.path.host_flavor(), p, root)
 }
 
 priv fn expand_imports_rec(content: str, base_dir: str, root: str, depth: u64, max_depth: u64, mut visited: Set<str>) -> str needs { std.sys.Fs } {
@@ -98,71 +95,24 @@ pub fn expand_at_imports(content: str, base_dir: str, root_dir: str, max_depth: 
     expand_imports_rec(content, std.path.normalize(base_dir), root, 0u64, max_depth, mut visited)
 }
 
-priv fn yaml_str_list(doc: yaml.Doc, node: yaml.NodeId) -> Vec<str> {
-    let out: Vec<str> = []
-    let .Some(id) = doc.resolve(node) else { return out }
-    match doc.kind(id) {
-        .Seq => {
-            for i in 0u64..doc.child_count(id) {
-                if doc.at(id, i) is .Some(item) && doc.as_str(item) is .Some(s) && !s.trim().is_empty() {
-                    out.push(s.trim())
-                }
-            }
-        }
-        .Scalar => {
-            // `globs: "*.ts, *.tsx"` is accepted as a comma-separated list.
-            if doc.as_str(id) is .Some(s) {
-                for part in s.split(",") {
-                    if !part.trim().is_empty() {
-                        out.push(part.trim())
-                    }
-                }
-            }
-        }
-        _ => {}
-    }
-    out
-}
-
-/// Splits `---` YAML frontmatter from a rule file: `(globs, always, body)`.
+/// A rule file as `(globs, always, body)`; frontmatter that is not valid YAML scopes nothing.
 priv fn parse_rule_text(text: str) -> (Vec<str>, bool, str) {
-    let src = text.replace("\r\n", "\n")
-    if !src.starts_with("---\n") {
-        return ([], false, src.trim())
-    }
-    let rest = src[4u64..src.len()].clone()
-    let close = if rest.starts_with("---") { 0u64 } else { (rest.find("\n---") ?? std.u64.MAX) }
-    if close == std.u64.MAX {
-        return ([], false, src.trim())
-    }
-    let front = rest[0u64..close].clone()
-    let after_marker = if close == 0u64 { 3u64 } else { close + 4u64 }
-    let body = if after_marker < rest.len() { rest[after_marker..rest.len()].trim() } else { "" }
-    let globs: Vec<str> = []
+    let fm = split_frontmatter(text.replace("\r\n", "\n"))
+    let body = fm.body.trim()
+    let .Some(block) = fm.yaml_block else { return ([], false, body) }
+    let doc = yaml.Doc.parse(block) catch { yaml.Error { .. } => return ([], false, body) }
     let always = false
-    let parsed: Option<yaml.Doc> = try {
-        .Some(yaml.Doc.parse(front)?)
-    } catch {
-        yaml.Error { .. } => .None
+    if doc.root_id() is .Some(root) && doc.resolve(root) is .Some(map) && doc.get(map, "always") is .Some(a) && doc.as_str(a) is .Some(v) {
+        always = v.trim() == "true"
     }
-    if parsed is .Some(doc) {
-        if doc.root_id() is .Some(root) && doc.resolve(root) is .Some(map) {
-            if doc.get(map, "globs") is .Some(g) {
-                globs = yaml_str_list(doc, g)
-            }
-            if doc.get(map, "always") is .Some(a) && doc.as_str(a) is .Some(v) {
-                always = v.trim() == "true"
-            }
-        }
-    }
-    (globs, always, body)
+    (yaml_str_list(doc, "globs"), always, body)
 }
 
 priv fn rules_in_dir(dir: str, root: str, mut out: Vec<WorkspaceRule>) needs { std.sys.Fs } {
     let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) ?? []
     let names: Vec<str> = []
     for e in entries {
-        if e.kind != .Dir && e.name.ends_with(".md") {
+        if e.kind != .Dir && (std.path.extension(e.name) ?? "") == "md" {
             names.push(e.name.clone())
         }
     }

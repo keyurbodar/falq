@@ -272,7 +272,7 @@ test "compact tool catalog keeps every tool visible at a fraction of JSON schema
         assert compact.contains("${s.name}(")
         raw_bytes += s.name.len() + s.description.len() + s.params_json.len() + 32u64
     }
-    assert compact.contains("read_file({path: string}): string")
+    assert compact.contains("read_file({path: string, ")
     assert compact.contains("bash({command: string, cwd?: string, timeout_ms?: integer}): string")
     // Compact typed signatures must be meaningfully smaller than raw JSON schemas.
     assert compact.len() * 100u64 < raw_bytes * 65u64

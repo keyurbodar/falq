@@ -92,7 +92,8 @@ hermetic() {
   cd "$dir" && exec env -i PATH="$PATH" HOME="$TMP/home" PWD="$dir" TMPDIR="$TMP/tmp" LANG=C.UTF-8 \
     FALQ_E2E_RUN="$RUN_ID" FALQ_DB="$TMP/falq.db" FALQ_CONFIG="$TMP/config.toml" \
     FALQ_MCP_CONFIG="$TMP/mcp.json" FALQ_NODE_ROOT="$NODE_ROOT" \
-    FALQ_ACCESS_KEY="$ACCESS_KEY" FALQ_JWT_SECRET="$JWT_SECRET" FALQ_VAULT_KEY="e2e-vault-key" "$@"
+    FALQ_ACCESS_KEY="$ACCESS_KEY" FALQ_JWT_SECRET="$JWT_SECRET" FALQ_VAULT_KEY="e2e-vault-key" \
+    FALQ_ALLOW_PRIVATE_IPS=1 "$@"
 }
 
 # ---- assertions ----

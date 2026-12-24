@@ -695,7 +695,7 @@ pub layer FalqServerTools(
         }
         if call.name == "memory_search" {
             let a = parse_args_obj(call)?
-            return std.json.encode(recall_memory_hybrid(fx.db, fx.vec_cache, arg_req_str(a, "query")?, arg_u64(a, "limit", 5u64)?))
+            return std.json.encode(recall_memory_hybrid_with_readers(fx.db, fx.readers, fx.vec_cache, arg_req_str(a, "query")?, arg_u64(a, "limit", 5u64)?))
         }
         if call.name == "memory_save" {
             let a = parse_args_obj(call)?

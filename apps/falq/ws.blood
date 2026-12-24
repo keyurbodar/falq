@@ -745,11 +745,17 @@ priv fn rpc_call(
             st.catch_up(p.channel, p.offset ?? 0u64, p.epoch)
         })
         peer.channels.insert(p.channel.clone(), missed.offset)
-        let reply = SubscribeReply { channel: p.channel, epoch: missed.epoch, offset: missed.offset, recovered: missed.recovered }
-        return RpcAnswer {
-            reply: .Some(result_message<SubscribeReply>(reply_to, reply)),
-            then: if live_only { [] } else { missed.frames },
-        }
+        let reply = SubscribeReply { channel: p.channel.clone(), epoch: missed.epoch.clone(), offset: missed.offset, recovered: missed.recovered }
+        let then: Vec<agent.LiveFrame> = if live_only { [] } else { missed.frames }
+        // Always last: whatever comes after it is live.
+        then.push(agent.LiveFrame {
+            topic: p.channel,
+            epoch: missed.epoch,
+            offset: missed.offset,
+            event: "synchronized",
+            data: "{\"offset\":${missed.offset},\"recovered\":${missed.recovered}}",
+        })
+        return RpcAnswer { reply: .Some(result_message<SubscribeReply>(reply_to, reply)), then: then }
     }
     if req.method_eq("unsubscribe") {
         let p = req.decode_params<ChannelParams>()?

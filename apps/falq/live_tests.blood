@@ -327,6 +327,12 @@ priv fn ws_script(port: u16) -> str needs { std.sys.Net, std.sys.Poll, std.sys.C
             if got != want {
                 return "sent ${say} got ${got}"
             }
+            if say.contains("\"channel\":\"thread:w\"") {
+                let synced = next_text(mut c, dl)?
+                if !synced.contains("\"offset\":0,\"event\":\"synchronized\",\"data\":{\"offset\":0,\"recovered\":true}") {
+                    return "after the subscribe reply got ${synced}"
+                }
+            }
         }
         // The turn runs on a worker until it is aborted, so chat.send replies "queued" at once and deltas arrive live.
         c.send_text("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"chat.send\",\"params\":{\"thread_id\":\"w\",\"prompt\":\"go\",\"op_id\":\"w1\"}}", dl)?

@@ -26,6 +26,7 @@ pub fn Store.open(path: str) -> Store needs { std.sys.Clock, std.sys.Fs } fails 
     let _ = db.exec("PRAGMA journal_mode=WAL")?
     let _ = db.exec("PRAGMA synchronous=NORMAL")?
     apply_schema(mut db)?
+    converge_web_schema(mut db)?
     let tc = new_thread_cache()?
     Store { db: move db, thread_cache: move tc }
 }
@@ -35,8 +36,35 @@ pub fn Store.open_memory() -> Store needs { std.sys.Clock, std.sys.Fs } fails { 
     errdefer bsqlite.Database.close(move db)
     db.set_clock_wall_ns(std.sys.Clock.wall().ns)
     apply_schema(mut db)?
+    converge_web_schema(mut db)?
     let tc = new_thread_cache()?
     Store { db: move db, thread_cache: move tc }
+}
+
+/// Adds the columns and indexes the web client needs to a database an older release made. Safe to repeat.
+priv fn converge_web_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for column in ["pinned", "archived", "settled", "snoozed_until_ms", "unread"] {
+        ensure_int_column(mut db, "threads", column, 0i64)?
+    }
+    ensure_text_column(mut db, "threads", "interaction_mode", "default")?
+    ensure_text_column(mut db, "threads", "runtime_mode", "auto")?
+    ensure_text_column(mut db, "threads", "tags_json", "[]")?
+    ensure_text_column(mut db, "projects", "default_model", "")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_checkpoints_thread ON file_checkpoints(thread_id, created_at)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_checkpoints_path ON file_checkpoints(path)")?
+}
+
+priv fn sql_bool(b: bool) -> bsqlite.OwnedVal {
+    .Int(if b { 1i64 } else { 0i64 })
+}
+
+/// `NULL` for a field a patch leaves alone, which `COALESCE` turns into the stored value.
+priv fn sql_opt_text(v: Option<str>) -> bsqlite.OwnedVal {
+    if v is .Some(t) { sql_text(t) } else { .Null }
+}
+
+priv fn sql_opt_bool(v: Option<bool>) -> bsqlite.OwnedVal {
+    if v is .Some(b) { sql_bool(b) } else { .Null }
 }
 
 pub fn Store.close(move s: Store) needs { std.sys.Fs } {
@@ -66,9 +94,15 @@ priv fn db_upsert_thread(mut db: bsqlite.Database, row: ThreadRow) needs { std.s
         sql_text(row.provider_session_ids_json),
         .Int(row.created_at),
         .Int(row.updated_at),
+        sql_bool(row.pinned),
+        sql_bool(row.archived),
+        sql_bool(row.settled),
+        .Int(row.snoozed_until_ms),
+        sql_bool(row.unread),
+        sql_text(row.tags_json),
     ]
     let _ = db.exec_params(
-        "INSERT OR REPLACE INTO threads (id, title, cwd, model, harness, machine_id, interaction_mode, runtime_mode, status, brief, provider_session_ids_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT OR REPLACE INTO threads (id, title, cwd, model, harness, machine_id, interaction_mode, runtime_mode, status, brief, provider_session_ids_json, created_at, updated_at, pinned, archived, settled, snoozed_until_ms, unread, tags_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         params.view_of(),
     )?
 }
@@ -87,7 +121,7 @@ pub fn Store.get_thread(mut s: Store, id: str) -> Option<ThreadRow> needs { std.
 priv fn db_get_thread(mut db: bsqlite.Database, id: str) -> Option<ThreadRow> needs { std.sys.Fs } fails { bsqlite.Error } {
     let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
     let rs = db.query_params(
-        "SELECT id, title, cwd, model, harness, machine_id, interaction_mode, runtime_mode, status, brief, provider_session_ids_json, created_at, updated_at FROM threads WHERE id = ?",
+        "SELECT id, title, cwd, model, harness, machine_id, interaction_mode, runtime_mode, status, brief, provider_session_ids_json, created_at, updated_at, pinned, archived, settled, snoozed_until_ms, unread, tags_json FROM threads WHERE id = ?",
         params.view_of(),
     )?
     if rs.rows.is_empty() {
@@ -101,10 +135,10 @@ pub fn Store.list_threads(mut s: Store, limit: i64) -> Vec<ThreadRow> needs { st
 }
 
 /// Without the hint `bsqlite` scans and sorts the whole table, because the query has no `WHERE`.
-priv const LIST_THREADS_SQL: str = "SELECT id, title, cwd, model, harness, machine_id, interaction_mode, runtime_mode, status, brief, provider_session_ids_json, created_at, updated_at FROM threads INDEXED BY idx_threads_updated ORDER BY updated_at DESC LIMIT ?"
+priv const LIST_THREADS_SQL: str = "SELECT id, title, cwd, model, harness, machine_id, interaction_mode, runtime_mode, status, brief, provider_session_ids_json, created_at, updated_at, pinned, archived, settled, snoozed_until_ms, unread, tags_json FROM threads INDEXED BY idx_threads_updated ORDER BY updated_at DESC LIMIT ?"
 
 priv fn db_list_threads(mut db: bsqlite.Database, limit: i64) -> Vec<ThreadRow> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let lim: i64 = if limit <= 0i64 || limit > 200i64 { 50i64 } else { limit }
+    let lim: i64 = if limit <= 0i64 || limit > 500i64 { 50i64 } else { limit }
     let params: Vec<bsqlite.OwnedVal> = [.Int(lim)]
     let rs = db.query_params(LIST_THREADS_SQL, params.view_of())?
     let out: Vec<ThreadRow> = Vec.with_capacity(rs.rows.len())
@@ -112,6 +146,47 @@ priv fn db_list_threads(mut db: bsqlite.Database, limit: i64) -> Vec<ThreadRow> 
         out.push(decode_thread_row(r.vals.view_of()))
     }
     out
+}
+
+/// Sets the fields `patch` holds, leaves the others alone, and moves `updated_at` forward, in one statement. Answers
+/// the thread as it is afterwards; `.None` when there is none.
+pub fn Store.update_thread_meta(mut s: Store, id: str, patch: ThreadPatch) -> Option<ThreadRow> needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let now_ns = std.sys.Clock.wall().ns
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_opt_text(patch.title),
+        sql_opt_text(patch.model),
+        sql_opt_text(patch.harness),
+        sql_opt_text(patch.brief),
+        sql_opt_text(patch.interaction_mode),
+        sql_opt_text(patch.runtime_mode),
+        sql_opt_bool(patch.pinned),
+        sql_opt_bool(patch.archived),
+        sql_opt_bool(patch.settled),
+        if patch.snoozed_until_ms is .Some(until) { .Int(until) } else { .Null },
+        sql_opt_bool(patch.unread),
+        sql_opt_text(patch.tags_json),
+        .Int(now_ns / 1_000_000i64),
+        sql_text(id),
+    ]
+    let _ = s.db.exec_params(
+        "UPDATE threads SET title = COALESCE(?, title), model = COALESCE(?, model), harness = COALESCE(?, harness), brief = COALESCE(?, brief), interaction_mode = COALESCE(?, interaction_mode), runtime_mode = COALESCE(?, runtime_mode), pinned = COALESCE(?, pinned), archived = COALESCE(?, archived), settled = COALESCE(?, settled), snoozed_until_ms = COALESCE(?, snoozed_until_ms), unread = COALESCE(?, unread), tags_json = COALESCE(?, tags_json), updated_at = MAX(updated_at + 1, ?) WHERE id = ?",
+        params.view_of(),
+    )?
+    let _ = s.thread_cache.remove(id.clone())
+    let .Some(row) = db_get_thread(mut s.db, id)? else { return .None }
+    let _ = s.thread_cache.put_at(id.clone(), row.clone(), std.num.max(now_ns, 0i64).to_u64())
+    .Some(row)
+}
+
+/// Every project and machine and the `thread_limit` latest threads, read as of one moment.
+pub fn Store.workspace_snapshot(mut s: Store, thread_limit: i64) -> WorkspaceSnapshot needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.db.transaction { mut db =>
+        WorkspaceSnapshot {
+            projects: db_list_projects(mut db)?,
+            threads: db_list_threads(mut db, thread_limit)?,
+            machines: db_list_machines(mut db)?,
+        }
+    }?
 }
 
 pub fn Store.delete_thread(mut s: Store, id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -207,9 +282,10 @@ pub fn Store.upsert_project(mut s: Store, p: ProjectRow) needs { std.sys.Fs } fa
         sql_text(p.setup_script),
         .Int(p.created_at),
         .Int(p.updated_at),
+        sql_text(p.default_model),
     ]
     let _ = s.db.exec_params(
-        "INSERT OR REPLACE INTO projects (id, name, cwd, machine_id, setup_script, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "INSERT OR REPLACE INTO projects (id, name, cwd, machine_id, setup_script, created_at, updated_at, default_model) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         params.view_of(),
     )?
 }
@@ -220,7 +296,7 @@ pub fn Store.list_projects(mut s: Store) -> Vec<ProjectRow> needs { std.sys.Fs }
 
 priv fn db_list_projects(mut db: bsqlite.Database) -> Vec<ProjectRow> needs { std.sys.Fs } fails { bsqlite.Error } {
     let rs = db.query_params(
-        "SELECT id, name, cwd, machine_id, setup_script, created_at, updated_at FROM projects ORDER BY updated_at DESC",
+        "SELECT id, name, cwd, machine_id, setup_script, created_at, updated_at, default_model FROM projects ORDER BY updated_at DESC",
         [],
     )?
     let out: Vec<ProjectRow> = Vec.with_capacity(rs.rows.len())
@@ -239,7 +315,46 @@ priv fn decode_project_row(vals: [bsqlite.OwnedVal]) -> ProjectRow {
         setup_script: val_text(vals[4]),
         created_at: val_int(vals[5]),
         updated_at: val_int(vals[6]),
+        default_model: val_text(vals[7]),
     }
+}
+
+pub fn Store.get_project(mut s: Store, id: str) -> Option<ProjectRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
+    let rs = s.db.query_params(
+        "SELECT id, name, cwd, machine_id, setup_script, created_at, updated_at, default_model FROM projects WHERE id = ?",
+        params.view_of(),
+    )?
+    if rs.rows.is_empty() { .None } else { .Some(decode_project_row(rs.rows[0].vals.view_of())) }
+}
+
+/// Sets the given fields of a project, `root_path` being its `cwd`, and moves `updated_at` forward. Answers the
+/// project as it is afterwards; `.None` when there is none.
+pub fn Store.update_project(
+    mut s: Store,
+    id: str,
+    name: Option<str> = .None,
+    root_path: Option<str> = .None,
+    default_model: Option<str> = .None,
+) -> Option<ProjectRow> needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_opt_text(name),
+        sql_opt_text(root_path),
+        sql_opt_text(default_model),
+        .Int(std.sys.Clock.wall().ns / 1_000_000i64),
+        sql_text(id),
+    ]
+    let _ = s.db.exec_params(
+        "UPDATE projects SET name = COALESCE(?, name), cwd = COALESCE(?, cwd), default_model = COALESCE(?, default_model), updated_at = MAX(updated_at + 1, ?) WHERE id = ?",
+        params.view_of(),
+    )?
+    s.get_project(id)?
+}
+
+/// Forgets a project, leaving its files and threads alone; false when there is none.
+pub fn Store.delete_project(mut s: Store, id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
+    s.db.exec_params("DELETE FROM projects WHERE id = ?", params.view_of())? > 0i64
 }
 
 pub fn Store.record_usage(mut s: Store, rec: UsageRecord) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -309,6 +424,7 @@ pub fn Store.fork_thread(mut s: Store, req: ForkThreadInput) -> Option<ThreadRow
             provider_session_ids_json: "{}",
             created_at: req.now_ms,
             updated_at: req.now_ms,
+            tags_json: src.tags_json.clone(),
         }
         let copy: Vec<bsqlite.OwnedVal> = [
             sql_text("${req.new_id}:ev:"),
@@ -552,6 +668,12 @@ priv fn decode_thread_row(vals: [bsqlite.OwnedVal]) -> ThreadRow {
         provider_session_ids_json: val_text(vals[10]),
         created_at: val_int(vals[11]),
         updated_at: val_int(vals[12]),
+        pinned: val_int(vals[13]) != 0i64,
+        archived: val_int(vals[14]) != 0i64,
+        settled: val_int(vals[15]) != 0i64,
+        snoozed_until_ms: val_int(vals[16]),
+        unread: val_int(vals[17]) != 0i64,
+        tags_json: val_text(vals[18]),
     }
 }
 
@@ -586,7 +708,11 @@ pub fn Store.put_blob(mut s: Store, mime_type: str, filename: str, data: [u8], n
         "INSERT OR IGNORE INTO blobs (id, mime_type, filename, size_bytes, data, created_at) VALUES (?, ?, ?, ?, ?, ?)",
         params.view_of(),
     )?
-    BlobMeta { id: id, mime_type: mime_type.clone(), filename: filename.clone(), size_bytes: size, created_at: now_ms }
+    // Content stored before keeps the type and name it came with.
+    let key: Vec<bsqlite.OwnedVal> = [sql_text(id)]
+    let rs = s.db.query_params("SELECT mime_type, filename, created_at FROM blobs WHERE id = ?", key.view_of())?
+    let vals = rs.rows[0].vals.view_of()
+    BlobMeta { id: id, mime_type: val_text(vals[0]), filename: val_text(vals[1]), size_bytes: size, created_at: val_int(vals[2]) }
 }
 
 pub fn Store.get_blob(mut s: Store, id: str) -> Option<BlobRow> needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -922,7 +1048,7 @@ priv fn db_search_threads(mut db: bsqlite.Database, query: str, limit: i64) -> V
     let like = sql_text("%${query.trim()}%")
     let params: Vec<bsqlite.OwnedVal> = [like.clone(), like.clone(), like, .Int(lim)]
     let rs = db.query_params(
-        "SELECT t.id, t.title, t.cwd, t.model, t.harness, t.machine_id, t.interaction_mode, t.runtime_mode, t.status, t.brief, t.provider_session_ids_json, t.created_at, t.updated_at FROM threads t WHERE t.title LIKE ? OR t.brief LIKE ? OR EXISTS (SELECT 1 FROM session_events e WHERE e.thread_id = t.id AND e.text LIKE ?) ORDER BY t.updated_at DESC LIMIT ?",
+        "SELECT t.id, t.title, t.cwd, t.model, t.harness, t.machine_id, t.interaction_mode, t.runtime_mode, t.status, t.brief, t.provider_session_ids_json, t.created_at, t.updated_at, t.pinned, t.archived, t.settled, t.snoozed_until_ms, t.unread, t.tags_json FROM threads t WHERE t.title LIKE ? OR t.brief LIKE ? OR EXISTS (SELECT 1 FROM session_events e WHERE e.thread_id = t.id AND e.text LIKE ?) ORDER BY t.updated_at DESC LIMIT ?",
         params.view_of(),
     )?
     let out: Vec<ThreadRow> = Vec.with_capacity(rs.rows.len())

@@ -20,8 +20,8 @@ from typing import Annotated, Any, Literal
 
 from pydantic import AliasChoices, Field
 
+from harbor.agents.capabilities import AgentCapabilities
 from harbor.agents.installed.base import (
-    AgentCapabilities,
     BaseInstalledAgent,
     InstalledAgentOptions,
 )

@@ -51,6 +51,27 @@ priv struct PrimaryLog {
     pub slow_output: str = ""
     pub pty: str = ""
     pub pty_closed: bool = false
+    pub proc: ProcLog = ProcLog {}
+}
+
+/// What the process script saw. Streams are named after the script's constants.
+priv struct ProcLog {
+    pub replies: Vec<(u64, realtime.TunnelRpcReply)> = []
+    pub echo_out: str = ""
+    pub echo_err: str = ""
+    pub sleep_out: str = ""
+    pub pwd_out: str = ""
+    pub exits: Vec<(u64, realtime.TunnelProcExit)> = []
+    pub alive_before_kill: Vec<bool> = []
+    pub gone_after_kill: bool = false
+    pub kill_ms: u64 = 0u64
+}
+
+/// What the scripted primary sends on the node's first connection.
+@derive(Copy, Eq)
+priv enum Script {
+    RpcAndPty
+    Procs
 }
 
 /// Stops a run that never completes, so a regression fails the assertions instead of hanging.
@@ -63,7 +84,7 @@ priv layer GiveUpAfter(deadline_ms: u64, stop: std.sync.Shared<std.sync.Atomic<b
     }
 }
 
-priv layer ScriptedPrimary(log: std.sync.Shared<std.sync.Mutex<PrimaryLog>>, stop: std.sync.Shared<std.sync.Atomic<bool>>): http.Exchange needs { std.sys.Net, std.sys.Poll } {
+priv layer ScriptedPrimary(script: Script, log: std.sync.Shared<std.sync.Mutex<PrimaryLog>>, stop: std.sync.Shared<std.sync.Atomic<bool>>): http.Exchange needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/api/v1/tunnel/ws", 1u32, http.RoutePolicy { route_kind: .Upgrade })?
     }
@@ -91,7 +112,12 @@ priv layer ScriptedPrimary(log: std.sync.Shared<std.sync.Mutex<PrimaryLog>>, sto
         defer std.sys.Net.close_quiet(move fd)
         let nth = std.sync.Shared.with_mutex<PrimaryLog, u64>(log, { mut l => l.connections })
         if nth == 1u64 {
-            let ran: Result<(), std.sys.IoError> = try run_script(fd, buffered, log)
+            let ran: Result<(), std.sys.IoError> = try {
+                match script {
+                    .RpcAndPty => run_script(fd, buffered, log)?
+                    .Procs => run_proc_script(fd, buffered, log)?
+                }
+            }
             if ran is .Err(e) {
                 std.sync.Shared.with_mutex<PrimaryLog, ()>(log, { mut l => l.pty = "${l.pty}[io ${std.text.show(e)}]" })
             }
@@ -119,24 +145,29 @@ priv fn run_script(fd: std.os.Fd, buffered: std.bytes.Bytes, log: std.sync.Share
     send_script(fd, 5u64, .PtyInput { data: std.bytes.of_str("stty size; echo pty-$$((6*7))\n").view_of().to_vec() })?
     let rx = std.bytes.Bytes.new()
     rx.push_bytes(buffered.view_of())
-    let finished = false
-    while !finished {
+    while next_msg(fd, mut rx)? is .Some((sid, msg)) {
+        let (marker, finished) = std.sync.Shared.with_mutex<PrimaryLog, (bool, bool)>(log, { mut l => l.record(sid, msg) })
+        if marker {
+            send_script(fd, 5u64, .PtyInput { data: std.bytes.of_str("exit\n").view_of().to_vec() })?
+        }
+        if finished { return }
+    }
+}
+
+/// The node's next tunnel message, or `.None` once it hung up. `rx` holds what is not decoded yet.
+priv fn next_msg(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> Option<(u64, realtime.TunnelMsg)> needs { std.sys.Net } fails { std.sys.IoError } {
+    loop {
         match http.ws_decode_frame(rx.view_of(), 1048576u64) {
             .Frame { frame, consumed } => {
                 rx.consume(consumed)
                 let raw = std.text.from_utf8_slice(frame.payload.view_of()) ?? ""
                 let decoded: Result<(u64, realtime.TunnelMsg), realtime.TunnelWireError> = try realtime.decode_tunnel_msg(raw)
-                let .Ok((sid, msg)) = decoded else { continue }
-                let done = std.sync.Shared.with_mutex<PrimaryLog, (bool, bool)>(log, { mut l => l.record(sid, msg) })
-                if done.0 {
-                    send_script(fd, 5u64, .PtyInput { data: std.bytes.of_str("exit\n").view_of().to_vec() })?
-                }
-                finished = done.1
+                if decoded is .Ok(got) { return .Some(got) }
             }
             .Incomplete => {
-                if std.sys.Net.recv_upto(fd, mut rx, 65536u64)? == 0u64 { return }
+                if std.sys.Net.recv_upto(fd, mut rx, 65536u64)? == 0u64 { return .None }
             }
-            _ => return
+            _ => return .None
         }
     }
 }
@@ -156,46 +187,170 @@ priv fn PrimaryLog.record(mut l: PrimaryLog, stream_id: u64, msg: realtime.Tunne
     (!had && l.pty.contains("pty-42"), l.pty_closed && l.reply_order.len() == 3u64)
 }
 
-priv fn run_node(port: u16, stop: std.sync.Shared<std.sync.Atomic<bool>>, server: http.ServerHandle) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, pty.PtySys, std.os.Libc } {
+priv const ECHO: u64 = 1u64
+priv const SLEEPER: u64 = 3u64
+priv const ESCAPE: u64 = 5u64
+priv const PWD: u64 = 7u64
+
+priv fn sh(command: str, cwd: str) -> realtime.TunnelMsg {
+    .ProcOpen { open: realtime.TunnelProcOpen { program: "/bin/sh", args: ["-c", command.clone()], cwd: cwd.clone() } }
+}
+
+priv fn stdin_line(line: str) -> realtime.TunnelMsg {
+    .ProcStdin { data: std.bytes.of_str(line) }
+}
+
+/// Talks to an echo process line by line, has a cwd outside the root refused, and kills a sleeping
+/// process group. The kill is judged while the tunnel is up, since a drop would kill it anyway.
+priv fn run_proc_script(fd: std.os.Fd, buffered: std.bytes.Bytes, log: std.sync.Shared<std.sync.Mutex<PrimaryLog>>) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, false)?
+    send_script(fd, ECHO, sh("while read -r l; do echo \"got:$$l\"; done; echo eof >&2", ""))?
+    send_script(fd, ECHO, stdin_line("one\n"))?
+    send_script(fd, ESCAPE, sh("pwd", "out"))?
+    send_script(fd, SLEEPER, sh("sleep 30 & echo \"$$$$ $$!\"; wait", ""))?
+    let rx = std.bytes.Bytes.new()
+    rx.push_bytes(buffered.view_of())
+    let seen = ProcLog {}
+    let answered = false
+    let killed_at: Option<u64> = .None
+    while !(seen.has_exit(ECHO) && seen.has_exit(PWD)) && next_msg(fd, mut rx)? is .Some((sid, msg)) {
+        seen.record(sid, msg)
+        // The second line goes out only after the first came back, so stdin is live, not batched.
+        if !answered && seen.echo_out == "got:one\n" {
+            answered = true
+            send_script(fd, ECHO, stdin_line("two\n"))?
+            send_script(fd, ECHO, .ProcEof)?
+        }
+        if killed_at.is_none() && seen.sleep_out.ends_with("\n") {
+            for pid in seen.sleep_out.trim().split(" ") {
+                seen.alive_before_kill.push(is_running(pid))
+            }
+            killed_at = .Some(std.sys.Clock.now())
+            send_script(fd, SLEEPER, .ProcKill { reason: "test" })?
+            // Frames are handled in order, so an answer to this one means the kill was handled.
+            send_script(fd, PWD, sh("pwd", "sub"))?
+        }
+        if sid == PWD && msg is .RpcReply { .. } && killed_at is .Some(at) {
+            seen.gone_after_kill = wait_until_gone(seen.sleep_out.trim().split(" "))
+            seen.kill_ms = (std.sys.Clock.now() - at) / 1000000u64
+        }
+    }
+    std.sync.Shared.with_mutex<PrimaryLog, ()>(log, { mut l => l.proc = seen.clone() })
+}
+
+priv fn ProcLog.has_exit(l: ProcLog, stream_id: u64) -> bool {
+    for (sid, _) in l.exits {
+        if sid == stream_id { return true }
+    }
+    false
+}
+
+priv fn ProcLog.reply(l: ProcLog, stream_id: u64) -> Option<realtime.TunnelRpcReply> {
+    for (sid, reply) in l.replies {
+        if sid == stream_id { return .Some(reply.clone()) }
+    }
+    .None
+}
+
+priv fn ProcLog.record(mut l: ProcLog, stream_id: u64, msg: realtime.TunnelMsg) {
+    match msg {
+        .RpcReply { reply } => l.replies.push((stream_id, reply.clone()))
+        .ProcStdout { data, is_stderr } => {
+            let text = std.text.from_utf8_slice(data.view_of()) ?? "?"
+            match stream_id {
+                ECHO => if is_stderr { l.echo_err.push(text) } else { l.echo_out.push(text) }
+                SLEEPER => l.sleep_out.push(text)
+                _ => l.pwd_out.push(text)
+            }
+        }
+        .ProcExit { exit } => l.exits.push((stream_id, exit.clone()))
+        _ => {}
+    }
+}
+
+/// Whether `pid` still runs. A zombie does not: it only waits for its parent to collect it.
+priv fn is_running(pid: str) -> bool needs { std.sys.Fs } {
+    let stat = std.sys.Fs.read_text("/proc/${pid}/stat") ?? ""
+    !stat.is_empty() && !stat.contains(") Z ")
+}
+
+/// Gives the kernel up to two seconds to tear down `pids`.
+priv fn wait_until_gone(pids: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0u64..200u64 {
+        let running = false
+        for pid in pids {
+            running = running || is_running(pid)
+        }
+        if !running { return true }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+    false
+}
+
+priv fn run_node(port: u16, root: str, stop: std.sync.Shared<std.sync.Atomic<bool>>, server: http.ServerHandle) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, pty.PtySys, std.os.Libc } {
     defer server.shutdown()
-    let cfg = ConnectConfig { url: "ws://127.0.0.1:${port}/api/v1/tunnel/ws", machine_id: "vps-1", token: "tok-1" }
+    let cfg = ConnectConfig { url: "ws://127.0.0.1:${port}/api/v1/tunnel/ws", machine_id: "vps-1", token: "tok-1", root: root.clone() }
     let ran: Result<(), schedule.Error> = try run_connect(cfg, stop)
     ran.is_ok()
 }
 
+/// Runs the real client against a primary playing `script` until the node redials, and returns what
+/// the primary saw. `.None` when either side failed.
+priv fn play(script: Script, root: str) -> Option<PrimaryLog> needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let log = std.sync.Shared.new_mutex<PrimaryLog>(PrimaryLog {})
+    defer std.sync.Shared.release_mutex<PrimaryLog>(move log)
+    let stop = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic<bool>(move stop)
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 200u64, tick_ms: .Some(250u64) })?
+    defer http.ServerHandle.release(move handle)
+    let port = server.port()
+    let node_ok = scope {
+        let node = fork { provide { std.sys.Env.Empty } { run_node(port, root, stop, handle) } }
+        let served = provide { ScriptedPrimary(script, log, stop), GiveUpAfter(std.sys.Clock.now() / 1000000u64 + 15000u64, stop), http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+            let ran: Option<()> = try server.run()
+            ran.is_some()
+        }
+        std.tasks.Task.join_ok(move node) && served
+    }
+    if !node_ok { return .None }
+    .Some(std.sync.Shared.with_mutex<PrimaryLog, PrimaryLog>(log, { mut l => l.clone() }))
+}
+
 test "run_connect multiplexes RPCs with a live PTY on one socket and redials after a drop" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, pty.PtySys, std.os.Libc } {
-        let log = std.sync.Shared.new_mutex<PrimaryLog>(PrimaryLog {})
-        defer std.sync.Shared.release_mutex<PrimaryLog>(move log)
-        let stop = std.sync.Shared.new_atomic<bool>(false)
-        defer std.sync.Shared.release_atomic<bool>(move stop)
-        let (server, handle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 200u64, tick_ms: .Some(250u64) })?
-        defer http.ServerHandle.release(move handle)
-        let port = server.port()
-        let node_ok = scope {
-            let node = fork { provide { std.sys.Env.Empty } { run_node(port, stop, handle) } }
-            let served = provide { ScriptedPrimary(log, stop), GiveUpAfter(std.sys.Clock.now() / 1000000u64 + 15000u64, stop), http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
-                try {
-                    server.run()?
-                    true
-                } catch {
-                    std.sys.IoError { .. } => false
-                    err => {
-                        let _ = err
-                        false
-                    }
-                }
-            }
-            std.tasks.Task.join_ok(move node) && served
-        }
-        assert node_ok
-        std.sync.Shared.with_mutex<PrimaryLog, ()>(log, { mut l =>
-            assert l.connections == 2u64
-            assert l.auth == "Bearer tok-1"
-            // The slow tool call started first and must not hold up the other two streams.
-            assert l.reply_order.len() == 3u64 && l.reply_order[2] == 1u64
-            assert l.slow_output.contains("slow-done")
-            assert l.pty.contains("33 101") && l.pty.contains("pty-42") && l.pty_closed
-        })
+        let .Some(l) = play(.RpcAndPty, "")? else { assert false }
+        assert l.connections == 2u64
+        assert l.auth == "Bearer tok-1"
+        // The slow tool call started first and must not hold up the other two streams.
+        assert l.reply_order.len() == 3u64 && l.reply_order[2] == 1u64
+        assert l.slow_output.contains("slow-done")
+        assert l.pty.contains("33 101") && l.pty.contains("pty-42") && l.pty_closed
+    }
+}
+
+test "run_connect pipes a process's stdio, kills process groups, and refuses a cwd outside the root" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, pty.PtySys, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("falq-node-proc")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("root")?
+        std.sys.Fs.make_dir_all("${root}/sub")?
+        std.sys.Fs.make_dir_all(tmp.join("root2")?)?
+        std.sys.Fs.symlink(tmp.join("root2")?, "${root}/out")?
+        let .Some(played) = play(.Procs, root)? else { assert false }
+        let l = played.proc
+
+        assert l.reply(ECHO) == .Some(realtime.TunnelRpcReply { ok: true })
+        assert l.echo_out == "got:one\ngot:two\n" && l.echo_err == "eof\n"
+        assert l.exits.contains((ECHO, realtime.TunnelProcExit { code: 0i64, reason: "exited" }))
+
+        // The shell and the sleep it started ran, and both were gone long before the 30 s were up.
+        assert l.reply(SLEEPER) == .Some(realtime.TunnelRpcReply { ok: true })
+        assert l.alive_before_kill == [true, true]
+        assert l.gone_after_kill && l.kill_ms < 5000u64
+
+        assert l.reply(ESCAPE) is .Some(refused) && !refused.ok && refused.error.contains("outside")
+        assert !l.has_exit(ESCAPE)
+        // The same directory setting inside the root works.
+        assert l.pwd_out == "${std.sys.Fs.resolve(root)?}/sub\n"
     }
 }

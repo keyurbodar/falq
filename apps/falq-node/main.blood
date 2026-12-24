@@ -1,9 +1,11 @@
 namespace falq_node
 
 priv const USAGE: str = """
-    usage: falq-node [port] [--join <primary_url> <machine_id>] [--insecure-no-auth]
+    usage: falq-node [port] [--join <primary_url> <machine_id>] [--machine-id <id>] [--insecure-no-auth]
            falq-node --connect <primary_url> <machine_id>
     node token: --token-file <path>, or FALQ_NODE_TOKEN (--token <jwt> is deprecated)
+    machine id: --machine-id <id>, or FALQ_NODE_MACHINE_ID; tokens issued to it are accepted over
+    HTTP besides the primary's own
     """
 
 /// The command line with its options taken out. `rest` keeps the positional arguments, with
@@ -13,6 +15,7 @@ priv struct NodeArgs {
     pub rest: Vec<str> = []
     pub token: str = ""
     pub token_file: str = ""
+    pub machine_id: str = ""
     pub insecure_no_auth: bool = false
 }
 
@@ -25,12 +28,14 @@ priv fn parse_node_args(args: [str]) -> Result<NodeArgs, str> {
         i += 1
         if arg == "--insecure-no-auth" {
             out.insecure_no_auth = true
-        } else if arg == "--token" || arg == "--token-file" {
+        } else if arg == "--token" || arg == "--token-file" || arg == "--machine-id" {
             if i >= args.len() || args[i].is_empty() || args[i].starts_with("--") {
                 return .Err("${arg} needs a value")
             }
             if arg == "--token" {
                 out.token = args[i].clone()
+            } else if arg == "--machine-id" {
+                out.machine_id = args[i].clone()
             } else {
                 out.token_file = args[i].clone()
             }
@@ -68,6 +73,12 @@ priv fn resolve_node_token(args: NodeArgs, positional: str) -> Result<str, str> 
     }
     let from_env = (std.sys.Env.var("FALQ_NODE_TOKEN") ?? "").trim()
     .Ok(if from_env.is_empty() { argv_token.clone() } else { from_env })
+}
+
+/// The machine id whose tokens the HTTP endpoints accept: `--machine-id`, else `FALQ_NODE_MACHINE_ID`.
+/// Empty when neither is set, and then only the primary's tokens pass.
+priv fn resolve_machine_id(args: NodeArgs) -> str needs { std.sys.Env } {
+    if args.machine_id.is_empty() { (std.sys.Env.var("FALQ_NODE_MACHINE_ID") ?? "").trim() } else { args.machine_id.clone() }
 }
 
 priv fn arg_or_empty(args: [str], i: u64) -> str {
@@ -215,7 +226,7 @@ pub fn main() -> u8 {
             }
             let _ = std.sys.Stdio.write_out("falq-node listening on 127.0.0.1:${port}\n")?
             provide { NodeApiLive(root, agent.sanitized_child_env()), NodeApi.App } {
-                provide { NodeAuthMiddlewareApp(jwt_secret, opts.insecure_no_auth) } {
+                provide { NodeAuthMiddlewareApp.ForMachine(jwt_secret, opts.insecure_no_auth, resolve_machine_id(opts)) } {
                     http.serve(port)?
                 }
             }
@@ -231,5 +242,18 @@ pub fn main() -> u8 {
             }
         }
         if ok { 0u8 } else { 1u8 }
+    }
+}
+
+test "the machine id comes from --machine-id, then FALQ_NODE_MACHINE_ID, and is empty by default" {
+    provide { std.sys.Env.Test } {
+        let flagged = parse_node_args(["4244", "--machine-id", "vps-1"])
+        assert flagged == .Ok(NodeArgs { rest: ["4244"], machine_id: "vps-1" })
+        assert parse_node_args(["--machine-id"]).is_err()
+        assert parse_node_args(["--machine-id", "--insecure-no-auth"]).is_err()
+        assert resolve_machine_id(NodeArgs {}) == ""
+        std.sys.Env.Test.set("FALQ_NODE_MACHINE_ID", " vps-2 ")
+        assert resolve_machine_id(NodeArgs {}) == "vps-2"
+        assert resolve_machine_id(NodeArgs { machine_id: "vps-1" }) == "vps-1"
     }
 }

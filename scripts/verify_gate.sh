@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# falq continuous verification gate (see docs/goal.md §1).
+# Usage:
+#   scripts/verify_gate.sh          # fast wave gate (check, lint, uncached tests)
+#   scripts/verify_gate.sh --full   # full release gate (+ size-opt LTO build, size budget, benches, CLI smoke)
+#   scripts/verify_gate.sh --dead   # also print dead-code audit via `blood lint --dead`
+
+export PATH="$HOME/.blood/bin:$PATH"
+if command -v clang-20 >/dev/null 2>&1; then
+  export BLOOD_CC="${BLOOD_CC:-clang-20}"
+fi
+
+MODE="fast"
+SHOW_DEAD=0
+for arg in "$@"; do
+  case "$arg" in
+    --full) MODE="full" ;;
+    --fast) MODE="fast" ;;
+    --dead) SHOW_DEAD=1 ;;
+    *) echo "Unknown flag: $arg" >&2; exit 2 ;;
+  esac
+done
+
+FALQ_MAX_MIB="${FALQ_MAX_MIB:-13}"
+NODE_MAX_MIB="${NODE_MAX_MIB:-3}"
+
+echo "==> [Stage 1] blood check --all-errors"
+blood check --all-errors
+
+echo "==> [Stage 2] blood lint (0 findings required)"
+blood lint pkg/durable pkg/realtime pkg/store pkg/agent apps/falq apps/falq-node
+
+if [[ "$SHOW_DEAD" -eq 1 ]]; then
+  echo "==> [Stage 2b] blood lint --dead audit"
+  blood lint --dead --entry falq.main --entry falq_node.main pkg/ apps/ || true
+fi
+
+echo "==> [Stage 3] uncached tests & pkg/verify formal proofs"
+BLOOD_NO_VERDICT_CACHE=1 blood test
+
+if [[ "$MODE" == "full" ]]; then
+  echo "==> [Stage 4] size-optimized LTO release builds (--opt z --lto full)"
+  mkdir -p bin
+  blood build falq.main --release --opt z --lto full -o bin/falq
+  blood build falq_node.main --release --opt z --lto full -o bin/falq-node
+
+  falq_bytes=$(stat -c%s bin/falq)
+  node_bytes=$(stat -c%s bin/falq-node)
+  falq_max=$((FALQ_MAX_MIB * 1024 * 1024))
+  node_max=$((NODE_MAX_MIB * 1024 * 1024))
+  echo "    bin/falq:      $((falq_bytes / 1024)) KiB (budget <= ${FALQ_MAX_MIB} MiB)"
+  echo "    bin/falq-node: $((node_bytes / 1024)) KiB (budget <= ${NODE_MAX_MIB} MiB)"
+  if (( falq_bytes > falq_max )); then
+    echo "FAIL: bin/falq exceeds ${FALQ_MAX_MIB} MiB budget" >&2
+    exit 1
+  fi
+  if (( node_bytes > node_max )); then
+    echo "FAIL: bin/falq-node exceeds ${NODE_MAX_MIB} MiB budget" >&2
+    exit 1
+  fi
+
+  echo "==> [Stage 5] official blood bench"
+  blood bench --samples 15
+
+  echo "==> [Stage 6] macro bench & CLI smoke on release binary"
+  ./bin/falq bench .
+  ./bin/falq config >/dev/null
+  ./bin/falq harnesses >/dev/null
+  ./bin/falq skills >/dev/null
+  ./bin/falq doctor >/dev/null
+fi
+
+echo "==> VERIFY GATE PASSED ($MODE)"

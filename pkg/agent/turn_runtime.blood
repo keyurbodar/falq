@@ -74,7 +74,8 @@ pub struct TurnRuntimeState {
     priv stopping: bool
 }
 
-pub linear struct TurnRuntime {
+/// Shared turn runtime handles (`linear` fields keep cleanup mandatory while letting `TurnRuntime` cross threads).
+pub struct TurnRuntime {
     /// Behind `Shared` because workers borrow the runtime across threads.
     priv state: std.sync.Shared<std.sync.Mutex<TurnRuntimeState>>
     /// One token per event that can make a turn runnable: a submit or a finish.

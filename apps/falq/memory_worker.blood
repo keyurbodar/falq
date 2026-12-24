@@ -6,6 +6,8 @@ pub const COMPACT_MIN_EVENTS: u64 = 40u64
 pub const COMPACT_MIN_CHARS: u64 = 100_000u64
 pub const COMPACT_KEEP_TAIL: u64 = 12u64
 pub const MEMORY_QUEUE_CAP: u64 = 256u64
+pub const EPISODIC_MAX_BYTES: u64 = 800u64
+pub const EPISODIC_MIN_CHARS: u64 = 20u64
 
 @derive(Eq, Show)
 pub struct MemoryJob {
@@ -92,12 +94,74 @@ pub fn recall_memory_hybrid(
     if q.is_empty() {
         return []
     }
+    let lim = if limit == 0u64 { 10u64 } else { limit }
     let qvec: Vec<f32> = (try agent.Embedder.embed(q)).ok() ?? []
-    std.sync.Shared.with_mutex<store.Store, Vec<store.HybridHit>>(db_ref, { mut s =>
-        std.sync.Shared.with_mutex<store.VectorCache, Vec<store.HybridHit>>(vec_cache, { mut vc =>
-            (try s.search_memory_hybrid_cached(vc, q, qvec.view_of(), limit)).ok() ?? []
-        })
+    // Each lock is held only for its own search; fusion runs with no locks held.
+    let lex_rows = std.sync.Shared.with_mutex<store.Store, Vec<store.ArchivalMemoryRow>>(db_ref, { mut s =>
+        (try s.search_archival_memory(q, (lim * 3u64).to_i64())).ok() ?? []
     })
+    let vec_hits: Vec<store.ScoredVector> = if qvec.is_empty() {
+        []
+    } else {
+        std.sync.Shared.with_mutex<store.VectorCache, Vec<store.ScoredVector>>(vec_cache, { mut vc =>
+            vc.search(qvec.view_of(), lim * 3u64)
+        })
+    }
+    store.fuse_rrf_hits(lex_rows.view_of(), vec_hits.view_of(), lim)
+}
+
+priv fn strip_fenced_code(text: str) -> str {
+    let out = ""
+    let in_fence = false
+    for line in text.lines() {
+        if line.trim().starts_with("```") {
+            if !in_fence {
+                out.push("[code omitted]\n")
+            }
+            in_fence = !in_fence
+            continue
+        }
+        if !in_fence {
+            out.push(line)
+            out.push("\n")
+        }
+    }
+    out
+}
+
+priv fn collapse_blank_lines(text: str) -> str {
+    let out = ""
+    for line in text.lines() {
+        let t = line.trim()
+        if t.is_empty() {
+            continue
+        }
+        if !out.is_empty() {
+            out.push("\n")
+        }
+        out.push(t)
+    }
+    out
+}
+
+/// Distills one settled turn into compact episodic memory: fenced code blocks become `[code omitted]`,
+/// blank lines are dropped, and the result is capped at `EPISODIC_MAX_BYTES` on a UTF-8 char boundary.
+/// Returns "" for trivial turns (combined trimmed text under `EPISODIC_MIN_CHARS`) so they are not indexed.
+pub fn distill_episodic_turn(user_prompt: str, assistant_text: str) -> str {
+    let u = collapse_blank_lines(strip_fenced_code(user_prompt))
+    let a = collapse_blank_lines(strip_fenced_code(assistant_text))
+    if u.len() + a.len() < EPISODIC_MIN_CHARS {
+        return ""
+    }
+    let out = "User: "
+    out.push(u)
+    out.push("\nAssistant: ")
+    out.push(a)
+    if out.len() <= EPISODIC_MAX_BYTES {
+        return out
+    }
+    let cut = out.floor_char_boundary(EPISODIC_MAX_BYTES)
+    out[0u64..cut].clone()
 }
 
 /// Runs LLM rolling compaction for `thread_id` when uncompacted events cross `min_events` or `min_chars`.
@@ -131,7 +195,10 @@ pub fn maybe_compact_thread(
     let transcript = if prev_summary.is_empty() { "" } else { "Prior summary:\n${prev_summary}\n\nNew messages:\n" }
     for i in 0u64..cut {
         let ev = events[i].clone()
-        transcript = "${transcript}${ev.author}: ${ev.text}\n"
+        transcript.push(ev.author)
+        transcript.push(": ")
+        transcript.push(ev.text)
+        transcript.push("\n")
     }
     let prompt_msgs: Vec<agent.Message> = [agent.Message {
         role: "user",
@@ -164,7 +231,11 @@ pub fn run_memory_worker(
     vec_cache: std.sync.Shared<std.sync.Mutex<store.VectorCache>>,
 ) needs { std.sys.Fs, agent.Embedder, agent.Llm } {
     while (try lane.recv()).ok() is .Some(job) {
-        let content = "User: ${job.user_prompt}\nAssistant: ${job.assistant_text}"
+        let content = distill_episodic_turn(job.user_prompt, job.assistant_text)
+        if content.is_empty() {
+            let _ = maybe_compact_thread(db_ref, job.thread_id, job.created_at)
+            continue
+        }
         let _ = index_memory_record(db_ref, vec_cache, MemoryRecordInput {
             id: "turn:${job.turn_id}",
             thread_id: job.thread_id.clone(),

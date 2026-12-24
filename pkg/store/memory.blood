@@ -55,17 +55,34 @@ pub fn Store.list_core_memory(mut s: Store) -> Vec<CoreMemoryBlock> needs { std.
     out
 }
 
-pub fn render_core_memory_prompt(blocks: [CoreMemoryBlock]) -> str {
+/// Renders Core Memory blocks within `max_chars` bytes (0 means the 4000-byte default); blocks that
+/// would overflow the budget are skipped whole.
+pub fn render_core_memory_prompt(blocks: [CoreMemoryBlock], max_chars: u64 = 4000u64) -> str {
     if blocks.len() == 0u64 {
         return ""
     }
-    let out = "\n\n[Core Memory]\n"
+    let cap = if max_chars == 0u64 { 4000u64 } else { max_chars }
+    let header = "\n\n[Core Memory]\n"
+    let out = header.clone()
+    let used: u64 = 0u64
     for b in blocks {
-        if !b.content.is_empty() {
-            out = "${out}<${b.key}>\n${b.content}\n</${b.key}>\n"
+        if b.content.is_empty() {
+            continue
         }
+        let piece_len = 2u64 * b.key.len() + b.content.len() + 7u64
+        if header.len() + used + piece_len > cap {
+            continue
+        }
+        out.push("<")
+        out.push(b.key)
+        out.push(">\n")
+        out.push(b.content)
+        out.push("\n</")
+        out.push(b.key)
+        out.push(">\n")
+        used += piece_len
     }
-    out
+    if used == 0u64 { "" } else { out }
 }
 
 pub fn render_thread_brief_prompt(brief: str) -> str {
@@ -86,44 +103,50 @@ pub struct HybridHit {
     pub created_at: i64 = 0i64
 }
 
-pub fn render_recalled_memory_prompt(hits: [HybridHit], max_chars: u64 = 4000u64) -> str {
+/// Renders recalled hits within `max_chars` bytes (0 means the 2400-byte, ~600-token default),
+/// skipping hits with `score <= 0.0`.
+pub fn render_recalled_memory_prompt(hits: [HybridHit], max_chars: u64 = 2400u64) -> str {
     if hits.len() == 0u64 {
         return ""
     }
-    let cap = if max_chars == 0u64 { 4000u64 } else { max_chars }
-    let out = "\n\n[Recalled Memory]\n"
+    let cap = if max_chars == 0u64 { 2400u64 } else { max_chars }
+    let header = "\n\n[Recalled Memory]\n"
+    let out = header.clone()
     let used: u64 = 0u64
     for h in hits {
-        let tag_s = if h.tags.is_empty() { "" } else { " [${h.tags}]" }
-        let line = "-${tag_s} ${h.content}\n"
-        if used + line.len() > cap {
+        if h.score <= 0.0 {
+            continue
+        }
+        let tag_len = if h.tags.is_empty() { 0u64 } else { h.tags.len() + 3u64 }
+        let line_len = 1u64 + tag_len + 1u64 + h.content.len() + 1u64
+        if header.len() + used + line_len > cap {
             break
         }
-        out = "${out}${line}"
-        used += line.len()
+        out.push("-")
+        if !h.tags.is_empty() {
+            out.push(" [")
+            out.push(h.tags)
+            out.push("]")
+        }
+        out.push(" ")
+        out.push(h.content)
+        out.push("\n")
+        used += line_len
     }
     if used == 0u64 { "" } else { out }
 }
 
-/// Fuses lexical archival recall and in-RAM `VectorCache` semantic recall via RRF (`k = 60`).
-pub fn Store.search_memory_hybrid_cached(
-    mut s: Store,
-    vec_cache: VectorCache,
-    query: str,
-    query_vec: [f32],
-    limit: u64,
-) -> Vec<HybridHit> needs { std.sys.Fs } fails { bsqlite.Error } {
+/// Fuses ranked lexical rows and ranked vector hits via Reciprocal Rank Fusion (`k = 60`).
+/// Pure and lock-free: callers gather both lists first, release their locks, then fuse.
+pub fn fuse_rrf_hits(lex_rows: [ArchivalMemoryRow], vec_hits: [ScoredVector], limit: u64) -> Vec<HybridHit> {
     let lim = if limit == 0u64 { 10u64 } else { limit }
-    let lex_rows = s.search_archival_memory(query, (lim * 3u64).to_i64())?
-    let vec_hits = if query_vec.len() > 0u64 {
-        vec_cache.search(query_vec, lim * 3u64)
-    } else {
-        []
-    }
     let merged: Map<str, HybridHit> = Map.new()
     for i in 0u64..lex_rows.len() {
         let r = lex_rows[i].clone()
         let add = 1.0 / (60.0 + (i + 1u64).to_f64())
+        if merged.contains(r.id) {
+            continue
+        }
         merged.insert(r.id.clone(), HybridHit {
             id: r.id,
             thread_id: "",
@@ -156,7 +179,7 @@ pub fn Store.search_memory_hybrid_cached(
             })
         }
     }
-    let ranked: Vec<HybridHit> = []
+    let ranked: Vec<HybridHit> = Vec.with_capacity(merged.len())
     merged.for_each({ _k, v => ranked.push(v.clone()) })
     ranked.sort_by { a, b =>
         if b.score > a.score { .Greater } else if b.score < a.score { .Less } else { .Equal }
@@ -169,6 +192,24 @@ pub fn Store.search_memory_hybrid_cached(
         return trimmed
     }
     ranked
+}
+
+/// Fuses lexical archival recall and in-RAM `VectorCache` semantic recall via RRF (`k = 60`).
+pub fn Store.search_memory_hybrid_cached(
+    mut s: Store,
+    vec_cache: VectorCache,
+    query: str,
+    query_vec: [f32],
+    limit: u64,
+) -> Vec<HybridHit> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lim = if limit == 0u64 { 10u64 } else { limit }
+    let lex_rows = s.search_archival_memory(query, (lim * 3u64).to_i64())?
+    let vec_hits = if query_vec.len() > 0u64 {
+        vec_cache.search(query_vec, lim * 3u64)
+    } else {
+        []
+    }
+    fuse_rrf_hits(lex_rows.view_of(), vec_hits.view_of(), lim)
 }
 
 pub fn Store.archive_memory(mut s: Store, row: ArchivalMemoryRow) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -274,29 +315,46 @@ pub fn Store.search_archival_hybrid(
     limit: i64,
 ) -> Vec<ArchivalMemoryRow> needs { std.sys.Fs } fails { bsqlite.Error } {
     let lim: u64 = if limit <= 0i64 { 20u64 } else { limit.to_u64() }
-    let rs = s.db.query_params(
-        "SELECT id, tags, content, created_at, embedding_json FROM archival_memory ORDER BY created_at DESC LIMIT 2000",
-        [],
-    )?
-    let rows: Vec<ArchivalMemoryRow> = Vec.with_capacity(rs.rows.len())
-    for r in rs.rows {
-        let vals = r.vals.view_of()
-        let emb_raw = val_text(vals[4])
-        let emb: Vec<f32> = if emb_raw.is_empty() {
-            []
-        } else {
-            (try std.json.decode<Vec<f32>>(emb_raw)).ok() ?? []
+    let has_vec = query_vec.len() > 0u64
+    let rows: Vec<ArchivalMemoryRow> = []
+    if has_vec {
+        let rs = s.db.query_params(
+            "SELECT id, tags, content, created_at, embedding_json FROM archival_memory ORDER BY created_at DESC LIMIT 2000",
+            [],
+        )?
+        for r in rs.rows {
+            let vals = r.vals.view_of()
+            let emb_raw = val_text(vals[4])
+            let emb: Vec<f32> = if emb_raw.is_empty() {
+                []
+            } else {
+                (try std.json.decode<Vec<f32>>(emb_raw)).ok() ?? []
+            }
+            rows.push(ArchivalMemoryRow {
+                id: val_text(vals[0]),
+                tags: val_text(vals[1]),
+                content: val_text(vals[2]),
+                created_at: val_int(vals[3]),
+                embedding: emb,
+            })
         }
-        rows.push(ArchivalMemoryRow {
-            id: val_text(vals[0]),
-            tags: val_text(vals[1]),
-            content: val_text(vals[2]),
-            created_at: val_int(vals[3]),
-            embedding: emb,
-        })
+    } else {
+        // Lexical-only recall never touches `embedding_json`: no column fetch, no JSON decode.
+        let rs = s.db.query_params(
+            "SELECT id, tags, content, created_at FROM archival_memory ORDER BY created_at DESC LIMIT 500",
+            [],
+        )?
+        for r in rs.rows {
+            let vals = r.vals.view_of()
+            rows.push(ArchivalMemoryRow {
+                id: val_text(vals[0]),
+                tags: val_text(vals[1]),
+                content: val_text(vals[2]),
+                created_at: val_int(vals[3]),
+            })
+        }
     }
     let tokens = tokenize_query(query)
-    let has_vec = query_vec.len() > 0u64
     let cands: Vec<ScoredCandidate> = []
     for i in 0u64..rows.len() {
         let lex = lexical_score(tokens.view_of(), rows[i].content, rows[i].tags)

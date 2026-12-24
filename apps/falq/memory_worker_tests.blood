@@ -182,3 +182,96 @@ test "run_agent injects Tier 2 core+brief and Tier 3 auto-preloaded recall, exec
         }
     }
 }
+
+test "VectorCache ring eviction keeps the newest N entries instead of clobbering slot 0" {
+    let vc = store.VectorCache.new(3u64)
+    for i in 0u64..7u64 {
+        vc.upsert(store.VectorRecord { id: "r${i}", content: "mem ${i}", vector: [1.0f32, i.to_f32()] })
+    }
+    assert vc.len() == 3u64
+    assert !vc.contains("r0") && !vc.contains("r1") && !vc.contains("r2") && !vc.contains("r3")
+    assert vc.contains("r4") && vc.contains("r5") && vc.contains("r6")
+    // Updating an existing id in place does not evict anything.
+    vc.upsert(store.VectorRecord { id: "r5", content: "mem 5 updated", vector: [1.0f32, 5.0f32] })
+    assert vc.len() == 3u64 && vc.contains("r4") && vc.contains("r5") && vc.contains("r6")
+    let q: Vec<f32> = [1.0f32, 0.0f32]
+    let hits = vc.search(q.view_of(), 10u64)
+    assert hits.len() == 3u64
+}
+
+test "distill_episodic_turn strips fenced code, collapses blank lines, skips trivial turns, and caps at 800 bytes on a char boundary" {
+    let code = "Here is the fix:\n```rust\nfn main() {\n    println!(\"hi\");\n}\n```\n\n\n\nDone with the patch."
+    let d = distill_episodic_turn("Please fix the build script", code)
+    assert d.contains("[code omitted]") && !d.contains("println") && !d.contains("```")
+    assert !d.contains("\n\n") && d.starts_with("User: Please fix the build script")
+    assert d.contains("Done with the patch.")
+
+    assert distill_episodic_turn("ok", "sure") == ""
+    assert distill_episodic_turn("", "```\nhuge code\n```") == ""
+
+    let big = ""
+    for _i in 0u64..400u64 {
+        big.push("é")
+    }
+    let capped = distill_episodic_turn("Tell me a long story please", big)
+    assert capped.len() <= 800u64 && capped.len() >= 798u64
+    assert capped.ends_with("é")
+}
+
+test "render_core_memory_prompt and render_recalled_memory_prompt enforce char budgets and skip zero-score hits" {
+    let blocks: Vec<store.CoreMemoryBlock> = [
+        store.CoreMemoryBlock { key: "goal", content: "Ship it" },
+        store.CoreMemoryBlock { key: "empty", content: "" },
+        store.CoreMemoryBlock { key: "huge", content: "x".repeat(5000u64) },
+    ]
+    let core = store.render_core_memory_prompt(blocks.view_of())
+    assert core.contains("<goal>\nShip it\n</goal>") && !core.contains("<huge>") && !core.contains("<empty>")
+    assert core.len() <= 4000u64
+    let tight = store.render_core_memory_prompt(blocks.view_of(), 64u64)
+    assert tight.len() <= 64u64 && tight.contains("Ship it")
+    assert store.render_core_memory_prompt(blocks.view_of(), 10u64) == ""
+
+    let hits: Vec<store.HybridHit> = []
+    for i in 0u64..100u64 {
+        hits.push(store.HybridHit { id: "h${i}", tags: "t", content: "memory line number ${i} with padding text", score: 0.5 })
+    }
+    let rec = store.render_recalled_memory_prompt(hits.view_of())
+    assert rec.len() <= 2400u64 && rec.contains("[Recalled Memory]") && rec.contains("memory line number 0 ")
+    let small = store.render_recalled_memory_prompt(hits.view_of(), 120u64)
+    assert small.len() <= 120u64
+
+    let zero: Vec<store.HybridHit> = [
+        store.HybridHit { id: "z", content: "irrelevant noise", score: 0.0 },
+        store.HybridHit { id: "p", content: "relevant fact", score: 0.1 },
+    ]
+    let zr = store.render_recalled_memory_prompt(zero.view_of())
+    assert zr.contains("relevant fact") && !zr.contains("irrelevant noise")
+    let only_zero: Vec<store.HybridHit> = [store.HybridHit { id: "z", content: "noise", score: 0.0 }]
+    assert store.render_recalled_memory_prompt(only_zero.view_of()) == ""
+}
+
+test "fuse_rrf_hits fuses lexical and vector ranks lock-free and recall_memory_hybrid uses it" {
+    let lex: Vec<store.ArchivalMemoryRow> = [
+        store.ArchivalMemoryRow { id: "a", tags: "db", content: "sqlite wal", created_at: 1i64 },
+        store.ArchivalMemoryRow { id: "b", content: "auth tokens", created_at: 2i64 },
+    ]
+    let vh: Vec<store.ScoredVector> = [
+        store.ScoredVector { record: store.VectorRecord { id: "b", thread_id: "t9", content: "auth tokens" }, score: 0.9 },
+        store.ScoredVector { record: store.VectorRecord { id: "c", content: "deploy steps" }, score: 0.5 },
+    ]
+    let fused = store.fuse_rrf_hits(lex.view_of(), vh.view_of(), 2u64)
+    assert fused.len() == 2u64 && fused[0].id == "b" && fused[0].thread_id == "t9"
+    assert fused[0].score > fused[1].score
+
+    provide { std.sys.Host, TopicEmbedder } {
+        let db = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer { std.sync.Shared.release_mutex_with<store.Store>(move db) { move s => s.close() } }
+        let vc = std.sync.Shared.new_mutex<store.VectorCache>(store.VectorCache.new())
+        defer { std.sync.Shared.release_mutex<store.VectorCache>(move vc) }
+        assert index_memory_record(db, vc, MemoryRecordInput { id: "m1", tags: "auth", content: "Rotate jwt signing keys weekly", created_at: 1i64 })
+        assert index_memory_record(db, vc, MemoryRecordInput { id: "m2", tags: "db", content: "Enable sqlite wal mode", created_at: 2i64 })
+        let hits = recall_memory_hybrid(db, vc, "token", 1u64)
+        assert hits.len() == 1u64 && hits[0].id == "m1" && hits[0].score > 0.0
+        assert recall_memory_hybrid(db, vc, "   ", 3u64).is_empty()
+    }
+}

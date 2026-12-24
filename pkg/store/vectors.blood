@@ -30,6 +30,7 @@ pub struct VectorCache {
     priv entries: Vec<CachedVector>
     priv index: Map<str, u64>
     pub max_entries: u64
+    priv evict_cursor: u64 = 0u64
 }
 
 pub fn encode_f32_le(vec: [f32]) -> Vec<u8> {
@@ -101,11 +102,16 @@ pub fn VectorCache.new(max_entries: u64 = DEFAULT_VECTOR_CACHE_MAX) -> VectorCac
         entries: Vec.with_capacity(64u64),
         index: Map.new(),
         max_entries: cap,
+        evict_cursor: 0u64,
     }
 }
 
 pub fn VectorCache.len(c: VectorCache) -> u64 {
     c.entries.len()
+}
+
+pub fn VectorCache.contains(c: VectorCache, id: str) -> bool {
+    c.index.contains(id)
 }
 
 pub fn VectorCache.upsert(mut c: VectorCache, rec: VectorRecord) {
@@ -116,11 +122,14 @@ pub fn VectorCache.upsert(mut c: VectorCache, rec: VectorRecord) {
         return
     }
     if c.entries.len() >= c.max_entries && c.entries.len() > 0u64 {
-        // Evict oldest entry (slot 0) via O(1) in-place replace.
-        let old_id = c.entries[0].record.id.clone()
+        // FIFO ring eviction: overwrite the oldest slot and advance the cursor, so the cache keeps
+        // the newest `max_entries` records instead of clobbering slot 0 forever.
+        let slot = if c.evict_cursor < c.entries.len() { c.evict_cursor } else { 0u64 }
+        let old_id = c.entries[slot].record.id.clone()
         let _ = c.index.remove(old_id)
-        let _ = std.mem.replace(mut c.entries[0], move entry)
-        c.index.insert(rec.id.clone(), 0u64)
+        let _ = std.mem.replace(mut c.entries[slot], move entry)
+        c.index.insert(rec.id.clone(), slot)
+        c.evict_cursor = (slot + 1u64) % c.entries.len()
         return
     }
     let pos = c.entries.len()

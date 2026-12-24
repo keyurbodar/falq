@@ -141,8 +141,13 @@ priv fn TermEntry.info(e: TermEntry) -> TerminalInfo {
 }
 
 /// Spawns `/bin/sh` on a new PTY and boxes it, so it can sit in a map. Close it with [[close_pty]].
-pub fn open_pty(cwd: str, size: pty.WinSize) -> u64 needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
-    let p = pty.Pty.spawn("/bin/sh", sanitized_shell_args([]), pty.SpawnOptions { cwd: cwd.clone(), size: size })?
+/// The shell's environment is the allowlisted part of `base_env` and a default `PATH`.
+pub fn open_pty(cwd: str, size: pty.WinSize, base_env: Vec<str> = []) -> u64 needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let p = pty.Pty.spawn("/bin/sh", [], pty.SpawnOptions {
+        cwd: cwd.clone(),
+        size: size,
+        env: sanitized_pty_env_from(base_env.view_of(), []),
+    })?
     match std.hot.try_box_new_shared<pty.Pty>(move p) {
         .Ok(h) => h
         .Err(p_back) => {
@@ -213,16 +218,18 @@ priv fn drain_local(mut e: TermEntry, max_reads: u64, wait_ms: i64) -> u64 needs
     moved
 }
 
+/// Opens a local shell as session `id`, replacing any session of that name. `base_env` is as in [[open_pty]].
 pub fn TerminalHubState.open(
     mut st: TerminalHubState,
     id: str,
     cwd: str,
     rows: u64,
     cols: u64,
+    base_env: Vec<str> = [],
 ) -> TerminalInfo needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
     let size = pty_win_size(rows, cols)
     let _ = st.close(id)
-    let handle = open_pty(cwd, size)?
+    let handle = open_pty(cwd, size, base_env)?
     let entry = new_term_entry(id, cwd, size, .Local { pty_handle: handle })
     let _ = drain_local(mut entry, 4u64, 50i64)
     let info = entry.info()

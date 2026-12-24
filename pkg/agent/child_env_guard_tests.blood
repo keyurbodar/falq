@@ -40,7 +40,8 @@ test "a child of a process holding secrets sees PATH and quoted values but no se
         }
         assert std.sys.Process.run_status(run)?.stdout.contains("FALQ_VAULT_KEY=secret123")
 
-        run.args = sanitized_shell_args(["-c", "env; exit 7"])
+        run.args = ["-c", "env; exit 7"]
+        run.env = .Some(merge_child_env(parent.view_of(), []))
         let out = std.sys.Process.run_status(run)?
         assert out.status == .Code { code: 7 }
         assert !out.stdout.contains("secret123")
@@ -57,13 +58,14 @@ test "a child of a process holding secrets sees PATH and quoted values but no se
 
 test "bash, streaming bash and routine probes run in the sanitized environment" {
     provide { std.sys.Host, QuietSink, NoopTurnControl } {
-        let plain = run_bash("env", "", 5000u64)?
+        let base = sanitized_child_env()
+        let plain = run_bash("env", "", 5000u64, base)?
         assert plain.contains("PATH=")
         assert leaked_names(plain) == []
-        let streamed = run_bash_streaming("c", "env", "", 5000u64)?
+        let streamed = run_bash_streaming("c", "env", "", 5000u64, base)?
         assert streamed.contains("PATH=")
         assert leaked_names(streamed) == []
-        let probe = run_watch_probe("env | sed 's/^/ENV:/'", 5000u64)?
+        let probe = run_watch_probe("env | sed 's/^/ENV:/'", 5000u64, base)?
         let probe_env: str = ""
         for line in probe.lines() {
             if line.starts_with("ENV:") {
@@ -78,14 +80,21 @@ test "bash, streaming bash and routine probes run in the sanitized environment" 
 test "bash runs in the allowlisted part of the environment it is handed, with a PATH either way" {
     provide { std.sys.Host, QuietSink, NoopTurnControl } {
         let base: Vec<str> = ["HOME=/tmp/a b", "PATH=/usr/bin:/bin", "FALQ_VAULT_KEY=secret123", "EDITOR="]
-        for out in [run_bash("env", "", 5000u64, base)?, run_bash_streaming("c", "env", "", 5000u64, base)?] {
+        for out in [run_bash("env", "", 5000u64, base)?, run_bash_streaming("c", "env", "", 5000u64, base)?, run_watch_probe("env", 5000u64, base)?] {
             let lines = out.lines()
             assert lines.contains("HOME=/tmp/a b") && lines.contains("PATH=/usr/bin:/bin") && lines.contains("EDITOR=")
             assert !out.contains("FALQ_VAULT_KEY") && !out.contains("secret123")
         }
-        let bare = run_bash_streaming("c", "env", "", 5000u64)?
-        assert bare.lines().contains("PATH=/usr/local/bin:/usr/bin:/bin") && !bare.contains("HOME=")
+        for bare in [run_bash("env", "", 5000u64)?, run_bash_streaming("c", "env", "", 5000u64)?, run_watch_probe("env", 5000u64)?] {
+            assert bare.lines().contains("PATH=/usr/local/bin:/usr/bin:/bin") && !bare.contains("HOME=")
+        }
     }
+}
+
+test "a PTY environment is the allowlisted part of what it is handed, with a PATH either way" {
+    let base: Vec<str> = ["HOME=/tmp/a b", "PATH=/usr/bin:/bin", "FALQ_VAULT_KEY=secret123"]
+    assert sanitized_pty_env_from(base.view_of(), []) == pty.EnvPolicy.Clear([("HOME", "/tmp/a b"), ("PATH", "/usr/bin:/bin")])
+    assert sanitized_pty_env_from([], []) == pty.EnvPolicy.Clear([("PATH", "/usr/local/bin:/usr/bin:/bin")])
 }
 
 test "tool argument helpers read every kind, tolerate quoted scalars and name what is wrong" {

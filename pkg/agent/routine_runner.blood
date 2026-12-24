@@ -63,8 +63,8 @@ pub fn routine_state(r: store.RoutineRow) -> durable.RoutineState {
 
 /// Runs a routine's watch command and returns what it printed. The exit status is part of the observation:
 /// commands like `git diff --exit-code` signal through it. A command that cannot start, is destructive, or
-/// outlives `timeout_ms` fails.
-pub fn run_watch_probe(watch_cmd: str, timeout_ms: u64) -> str needs { std.sys.Process } fails { ToolError } {
+/// outlives `timeout_ms` fails. The command sees only the allowlisted part of `base_env` and a default `PATH`.
+pub fn run_watch_probe(watch_cmd: str, timeout_ms: u64, base_env: Vec<str> = []) -> str needs { std.sys.Process } fails { ToolError } {
     let verdict = classify_bash_command(watch_cmd)
     if verdict.risk == .Destructive {
         fail ToolError { tool: "watch_cmd", message: "blocked by bash_guard: ${verdict.reason}" }
@@ -72,8 +72,9 @@ pub fn run_watch_probe(watch_cmd: str, timeout_ms: u64) -> str needs { std.sys.P
     let out = try {
         std.sys.Process.run_status(std.sys.Command {
             program: "/bin/sh",
-            args: sanitized_shell_args(["-c", watch_cmd.clone()]),
+            args: ["-c", watch_cmd.clone()],
             cwd: "",
+            env: .Some(merge_child_env(base_env.view_of(), [])),
             stdout: .Capture,
             stderr: .Capture,
             timeout_ns: timeout_ms * 1000000u64,

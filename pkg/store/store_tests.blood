@@ -867,6 +867,26 @@ test "get_durable_turn finds one turn by id and misses cleanly" {
 }
 
 // `bsqlite` has no `EXPLAIN QUERY PLAN`; every result carries the plan that ran, which is stronger.
+test "list_trace_spans walks the start index, newest first, up to its limit" {
+    provide { std.sys.Host } {
+        let db = Store.open_memory()?
+        defer { db.close() }
+        assert db.list_trace_spans(5i64)?.is_empty()
+        for start in [30i64, 10i64, 40i64, 20i64] {
+            db.insert_trace_span(TraceSpanRow { trace_id: "tr", span_id: "s${start}", name: "turn", thread_id: "t1", status: "ok", start_ns: start, duration_ns: 1u64 })?
+        }
+        let lim: Vec<bsqlite.OwnedVal> = [.Int(3i64)]
+        let rs = db.db.query_params(LIST_TRACE_SPANS_SQL, lim.view_of())?
+        assert rs.outcome.plan is .IndexScan && rs.rows.len() == 3u64
+        let ids: Vec<str> = []
+        for s in db.list_trace_spans(3i64)? {
+            ids.push(s.span_id.clone())
+        }
+        assert ids == ["s40", "s30", "s20"]
+        assert db.list_trace_spans(0i64)?.len() == 4u64
+    }
+}
+
 test "turn, thread and compaction lookups run on indexes, never a full table scan" {
     provide { std.sys.Host } {
         let db = Store.open_memory()?

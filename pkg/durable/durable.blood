@@ -52,7 +52,7 @@ pub fn TurnPhase.is_terminal(p: TurnPhase) -> bool {
     p == .Completed || p == .Failed || p == .Cancelled
 }
 
-/// Wire/DB representation of a turn phase.
+/// The canonical name of a turn phase. The database and API spell it as [[TurnPhase.wire_str]] does.
 pub fn TurnPhase.as_str(p: TurnPhase) -> str {
     match p {
         .Queued => "queued"
@@ -64,12 +64,17 @@ pub fn TurnPhase.as_str(p: TurnPhase) -> str {
     }
 }
 
-/// Parses a wire/DB turn phase string into a typed [[TurnPhase]].
+/// The database and API spelling of a turn phase: `as_str`, except that a completed turn is `"done"`.
+pub fn TurnPhase.wire_str(p: TurnPhase) -> str {
+    if p == .Completed { "done" } else { p.as_str() }
+}
+
+/// Parses either spelling of a turn phase, [[TurnPhase.as_str]] or [[TurnPhase.wire_str]].
 pub fn TurnPhase.parse(s: str) -> Option<TurnPhase> {
     if s == "queued" { return .Some(.Queued) }
     if s == "running" { return .Some(.Running) }
     if s == "waiting_confirm" { return .Some(.WaitingConfirm) }
-    if s == "completed" { return .Some(.Completed) }
+    if s == "done" || s == "completed" { return .Some(.Completed) }
     if s == "failed" { return .Some(.Failed) }
     if s == "cancelled" { return .Some(.Cancelled) }
     .None

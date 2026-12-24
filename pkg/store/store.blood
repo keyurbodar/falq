@@ -815,13 +815,13 @@ pub fn Store.list_trace_spans(mut s: Store, limit: i64) -> Vec<TraceSpanRow> nee
     db_list_trace_spans(mut s.db, limit)?
 }
 
+/// Hinted for the same reason as [[LIST_THREADS_SQL]].
+priv const LIST_TRACE_SPANS_SQL: str = "SELECT span_id, trace_id, name, thread_id, status, start_ns, duration_ns, error FROM trace_spans INDEXED BY idx_trace_spans_start ORDER BY start_ns DESC LIMIT ?"
+
 priv fn db_list_trace_spans(mut db: bsqlite.Database, limit: i64) -> Vec<TraceSpanRow> needs { std.sys.Fs } fails { bsqlite.Error } {
     let lim: i64 = if limit <= 0i64 || limit > 500i64 { 100i64 } else { limit }
     let params: Vec<bsqlite.OwnedVal> = [.Int(lim)]
-    let rs = db.query_params(
-        "SELECT span_id, trace_id, name, thread_id, status, start_ns, duration_ns, error FROM trace_spans ORDER BY start_ns DESC LIMIT ?",
-        params.view_of(),
-    )?
+    let rs = db.query_params(LIST_TRACE_SPANS_SQL, params.view_of())?
     let out: Vec<TraceSpanRow> = Vec.with_capacity(rs.rows.len())
     for r in rs.rows {
         out.push(decode_trace_span_row(r.vals.view_of()))

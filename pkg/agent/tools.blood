@@ -252,25 +252,6 @@ pub fn clamp_tool_timeout(requested_ms: u64, default_ms: u64 = 120000u64, max_ms
     std.num.min(if requested_ms == 0u64 { default_ms } else { requested_ms }, max_ms)
 }
 
-/// Arguments for `/bin/sh` that replace it with a fresh `/bin/sh` run on `args`, whose environment holds only the
-/// inherited variables named by [[safe_child_env_keys]]. For callers with no captured environment to hand to
-/// [[merge_child_env]].
-priv fn sanitized_shell_args(args: [str]) -> Vec<str> {
-    let script = "exec /usr/bin/env -i"
-    for key in safe_child_env_keys() {
-        script.push(" $${${key}+\"${key}=$$${key}\"}")
-    }
-    script.push(" /bin/sh \"$$@\"")
-    let out: Vec<str> = Vec.with_capacity(3u64 + args.len())
-    out.push("-c")
-    out.push(move script)
-    out.push("sh")
-    for a in args {
-        out.push(a.clone())
-    }
-    out
-}
-
 /// 32 random hex digits.
 priv fn random_hex_name() -> str needs { std.sys.Random } fails { std.sys.IoError } {
     let raw = try {
@@ -431,8 +412,8 @@ pub fn run_bash_streaming(
     }
 }
 
-/// Runs a shell command to completion. The shell gets the allowlisted variables of `base_env`; without one it keeps
-/// the allowlisted variables it inherits, which `falq-node` supplies by wrapping `std.sys.Process`.
+/// Runs a shell command to completion. The shell gets only the allowlisted variables of `base_env`, normally a
+/// `sanitized_child_env()` captured at startup, and a default `PATH`.
 pub fn run_bash(command: str, cwd: str, timeout_ms: u64, base_env: Vec<str> = []) -> str needs { std.sys.Process } fails { ToolError } {
     let verdict = classify_bash_command(command)
     if verdict.risk == .Destructive {
@@ -441,9 +422,9 @@ pub fn run_bash(command: str, cwd: str, timeout_ms: u64, base_env: Vec<str> = []
     let budget_ms = clamp_tool_timeout(timeout_ms)
     let cmd = std.sys.Command {
         program: "/bin/sh",
-        args: if base_env.is_empty() { sanitized_shell_args(["-c", command.clone()]) } else { ["-c", command.clone()] },
+        args: ["-c", command.clone()],
         cwd: cwd.clone(),
-        env: if base_env.is_empty() { .None } else { .Some(merge_child_env(base_env, [])) },
+        env: .Some(merge_child_env(base_env.view_of(), [])),
         stdout: .Capture,
         stderr: .Capture,
         timeout_ns: budget_ms * 1000000u64,

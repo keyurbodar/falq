@@ -340,18 +340,50 @@ priv layer FourSlowCallsLlm: Llm {
     }
 }
 
-/// Each call sleeps 80ms (the last-asked first finishes soonest) and counts itself.
-priv layer SlowCountingTools(ran: std.sync.Shared<std.sync.Atomic<u64>>): ToolRunner needs { std.sys.Clock } {
+/// Holds each call until two have been inside at once, and the first-asked until another has finished, then counts it.
+/// `peak` is the most calls ever inside together.
+priv layer OverlappingTools(ran: std.sync.Shared<std.sync.Atomic<u64>>, active: std.sync.Shared<std.sync.Atomic<u64>>, peak: std.sync.Shared<std.sync.Atomic<u64>>): ToolRunner needs { std.sys.Clock } {
     fn execute(call: ToolCall) -> str fails { ToolError } {
-        let extra: i64 = if call.id == "c1" { 30i64 } else { 0i64 }
-        std.sys.Clock.sleep(std.time.millis(80i64 + extra))
+        count_tool_run(active)
+        raise_to(peak, tool_runs(active))
+        await_count(peak, 2u64)
+        if call.id == "c1" {
+            await_count(ran, 1u64)
+        }
         count_tool_run(ran)
+        uncount_tool_run(active)
         "out:${call.id}"
+    }
+}
+
+/// Waits until `count` reaches `want`. Gives up after 10 s, so that calls that never overlap fail an assertion
+/// instead of hanging.
+priv fn await_count(count: std.sync.Shared<std.sync.Atomic<u64>>, want: u64) needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 10000000000u64
+    while tool_runs(count) < want && std.sys.Clock.now() < deadline {
+        std.sys.Clock.sleep(std.time.millis(1i64))
+    }
+}
+
+priv fn raise_to(peak: std.sync.Shared<std.sync.Atomic<u64>>, value: u64) {
+    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(peak) { (a: std.sync.Atomic<u64>) -> () =>
+        let seen = a.load(std.sync.Ordering.SeqCst)
+        while seen < value {
+            let (now, swapped) = a.compare_exchange(seen, value, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+            if swapped {
+                break
+            }
+            seen = now
+        }
     }
 }
 
 priv fn count_tool_run(ran: std.sync.Shared<std.sync.Atomic<u64>>) {
     let _ = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(ran) { (a: std.sync.Atomic<u64>) -> u64 => a.fetch_add(1u64, std.sync.Ordering.SeqCst) }
+}
+
+priv fn uncount_tool_run(active: std.sync.Shared<std.sync.Atomic<u64>>) {
+    let _ = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(active) { (a: std.sync.Atomic<u64>) -> u64 => a.fetch_sub(1u64, std.sync.Ordering.SeqCst) }
 }
 
 priv fn tool_runs(ran: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
@@ -389,22 +421,24 @@ priv fn tool_event_lines(seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> Vec
     std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(seen, { mut v => std.mem.take(mut v) })
 }
 
-test "run_turn_durable_parallel runs four slow tools concurrently in call order and replays them from StepStore" {
+test "run_turn_durable_parallel overlaps four tools, keeps call order and replays them from StepStore" {
     let ran = std.sync.Shared.new_atomic<u64>(0u64)
     defer { std.sync.Shared.release_atomic<u64>(move ran) }
+    let active = std.sync.Shared.new_atomic<u64>(0u64)
+    defer { std.sync.Shared.release_atomic<u64>(move active) }
+    let peak = std.sync.Shared.new_atomic<u64>(0u64)
+    defer { std.sync.Shared.release_atomic<u64>(move peak) }
     let rows = std.sync.Shared.new_mutex<ParallelStepRows>(ParallelStepRows { rows: Map.new() })
     defer std.sync.Shared.release_mutex<ParallelStepRows>(move rows)
     let seen = std.sync.Shared.new_mutex<Vec<str>>([])
     defer std.sync.Shared.release_mutex<Vec<str>>(move seen)
     let req = TurnRequest { thread_id: "thr-par", model: "m", system_prompt: "s", prompt: "fan out" }
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        provide { FourSlowCallsLlm, SlowCountingTools(ran), ToolEventLog(seen), ParallelMemSteps(rows), NoopTurnControl } {
-            let t0 = std.sys.Clock.now()
+        provide { FourSlowCallsLlm, OverlappingTools(ran, active, peak), ToolEventLog(seen), ParallelMemSteps(rows), NoopTurnControl } {
             let out = run_turn_durable_parallel(req, "wf-par", [])?
-            let elapsed_ms = (std.sys.Clock.now() - t0) / 1000000u64
             assert out.text == "parallel done"
             assert out.steps == 2u64
-            assert elapsed_ms < 240u64
+            assert tool_runs(peak) >= 2u64
             assert tool_runs(ran) == 4u64
 
             // user, assistant(tool_calls), 4 tool results in call order, final assistant.
@@ -424,13 +458,12 @@ test "run_turn_durable_parallel runs four slow tools concurrently in call order 
             })
             assert saved == ["out:c1", "out:c2", "out:c3", "out:c4"]
 
-            let t1 = std.sys.Clock.now()
+            let ran_before = tool_runs(ran)
             let again = run_turn_durable_parallel(req, "wf-par", [])?
-            let replay_ms = (std.sys.Clock.now() - t1) / 1000000u64
+            let tool_calls_executed = tool_runs(ran) - ran_before
             assert again.text == "parallel done"
             assert again.messages[5].content == "out:c4"
-            assert tool_runs(ran) == 4u64
-            assert replay_ms < 80u64
+            assert tool_calls_executed == 0u64
         }
     }
 }
@@ -474,11 +507,21 @@ priv layer MixedCallsLlm: Llm {
     }
 }
 
-/// Logs when each call begins and ends, with a sleep between so that concurrent calls overlap.
-priv layer SpanTools(spans: std.sync.Shared<std.sync.Mutex<Vec<str>>>): ToolRunner needs { std.sys.Clock } {
+/// Logs when each call begins and ends. A call ends only once every call of its own run in [[MixedCallsLlm]]'s step
+/// has begun, which `entered` counts.
+priv layer SpanTools(spans: std.sync.Shared<std.sync.Mutex<Vec<str>>>, entered: std.sync.Shared<std.sync.Atomic<u64>>): ToolRunner needs { std.sys.Clock } {
     fn execute(call: ToolCall) -> str fails { ToolError } {
         log_span(spans, "begin")
-        std.sys.Clock.sleep(std.time.millis(60i64))
+        count_tool_run(entered)
+        await_count(entered, match call.id {
+            "r1" | "r2" => 2u64
+            "w1" => 3u64
+            "r3" | "r4" | "r5" => 6u64
+            "w2" => 7u64
+            _ => 8u64
+        })
+        // Lets a call that wrongly crossed a barrier show up in the log. Correct runs never depend on it.
+        std.sys.Clock.sleep(std.time.millis(10i64))
         log_span(spans, "end")
         "out:${call.id}"
     }
@@ -495,10 +538,12 @@ test "a mixed step runs each contiguous read-only run in parallel and treats wri
     defer std.sync.Shared.release_mutex<Vec<str>>(move seen)
     let rows = std.sync.Shared.new_mutex<ParallelStepRows>(ParallelStepRows { rows: Map.new() })
     defer std.sync.Shared.release_mutex<ParallelStepRows>(move rows)
+    let entered = std.sync.Shared.new_atomic<u64>(0u64)
+    defer { std.sync.Shared.release_atomic<u64>(move entered) }
     let ids: Vec<str> = ["r1", "r2", "w1", "r3", "r4", "r5", "w2", "r6"]
     let req = TurnRequest { thread_id: "thr-mixed", model: "m", system_prompt: "s", prompt: "mix" }
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        provide { MixedCallsLlm, SpanTools(spans), ToolEventLog(seen), ParallelMemSteps(rows), NoopTurnControl } {
+        provide { MixedCallsLlm, SpanTools(spans, entered), ToolEventLog(seen), ParallelMemSteps(rows), NoopTurnControl } {
             let out = run_turn_durable_parallel(req, "wf-mixed", [])?
             // Overlap inside a run, none across a barrier: 2 reads, write, 3 reads, bash, 1 read.
             assert tool_event_lines(spans) == [

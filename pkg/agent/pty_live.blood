@@ -7,19 +7,22 @@ pub struct LivePtyResult {
     pub exit_code: i64
 }
 
+/// Runs `command` on a new PTY. Its environment is the allowlisted part of `base_env` and a default `PATH`.
 pub fn run_live_pty(
     command: str,
     cwd: str,
     rows: u16,
     cols: u16,
+    base_env: Vec<str> = [],
 ) -> LivePtyResult needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
     let r = if rows == 0u16 { 24u16 } else { rows }
     let c = if cols == 0u16 { 80u16 } else { cols }
     let opts = pty.SpawnOptions {
         cwd: cwd.clone(),
         size: pty.WinSize.new(r, c),
+        env: sanitized_pty_env_from(base_env.view_of(), []),
     }
-    let p: pty.Pty = pty.Pty.spawn("/bin/sh", sanitized_shell_args(["-c", command.clone()]), opts)?
+    let p: pty.Pty = pty.Pty.spawn("/bin/sh", ["-c", command.clone()], opts)?
     let buf = std.bytes.Bytes.with_capacity(4096u64)
     let term = vt.Terminal.new(r.to_u64(), c.to_u64())
     let reads: u64 = 0u64

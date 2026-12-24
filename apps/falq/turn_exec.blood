@@ -291,6 +291,41 @@ pub fn abort_thread(fx: FalqRuntime, thread_id: str) -> bool needs { std.sys.Fs,
     running || updated
 }
 
+/// Records a human answer to an `ask_user` prompt and resumes the waiting turn.
+pub fn answer_question_thread(fx: FalqRuntime, thread_id: str, body: QuestionAnswerRequest) -> OkReply needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(turn_id) = fx.turns.active_turn(thread_id) else {
+        return OkReply { ok: false, error: "no active turn on thread '${thread_id}'" }
+    }
+    let ok = agent.deliver_question_answer(fx.turns, fx.db, agent.parked_call(thread_id, turn_id, body.call_id), body.answer, wall_ms())
+    if ok {
+        OkReply { ok: true }
+    } else {
+        OkReply { ok: false, error: "no matching question is waiting for an answer" }
+    }
+}
+
+/// Seals a human-supplied secret into AES-256-GCM Vault and resumes the waiting `ask_secret` turn.
+pub fn answer_secret_thread(
+    fx: FalqRuntime,
+    vault_key: [u8],
+    thread_id: str,
+    body: SecretAnswerRequest,
+) -> OkReply needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let .Some(turn_id) = fx.turns.active_turn(thread_id) else {
+        return OkReply { ok: false, error: "no active turn on thread '${thread_id}'" }
+    }
+    let ok = if body.value.is_empty() {
+        agent.decline_secret(fx.turns, fx.db, agent.parked_call(thread_id, turn_id, body.call_id), wall_ms())
+    } else {
+        agent.deliver_secret_value(fx.turns, fx.db, vault_key, agent.parked_call(thread_id, turn_id, body.call_id), body.key, body.value, wall_ms())
+    }
+    if ok {
+        OkReply { ok: true }
+    } else {
+        OkReply { ok: false, error: "no matching secret request is waiting" }
+    }
+}
+
 /// Records a human decision and resumes the waiting turn.
 pub fn confirm_thread(fx: FalqRuntime, thread_id: str, body: ConfirmRequest) -> OkReply needs { std.sys.Fs, std.sys.Clock } {
     let now_ms = wall_ms()
@@ -685,7 +720,7 @@ priv struct AfterTurnPayload {
 
 /// Builds the turn's context (Tier 1 compaction + tail, Tier 2 core + brief + AGENTS.md, Tier 3 auto-preloaded recall)
 /// and drives the harness it asks for.
-priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob) -> agent.TurnOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.AcpSessions, agent.McpTools, agent.Embedder } fails { agent.LlmError } {
+priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob) -> agent.TurnOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.AcpSessions, agent.McpTools, agent.Embedder } fails { agent.LlmError } {
     let id = job.thread_id.clone()
     let o = job.options.clone()
     let is_subagent = !o.parent_thread_id.is_empty()
@@ -799,13 +834,13 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob) -> agent.TurnOutcome need
         provide { agent.RuntimeTurnControl(fx.turns, fx.db, fx.hub, id, job.turn_id) } {
             if !is_remote {
                 provide { FalqServerTools(cell, job, false) } {
-                    agent.run_turn_durable(req, job.turn_id, hist_msgs.view_of())?
+                    agent.run_turn_durable_parallel(req, job.turn_id, hist_msgs.view_of())?
                 }
             } else {
                 let token = store.mint_falq_jwt(fx.jwt_secret, "falq-primary", "node", wall_ms() / 1000i64, 300i64) ?? ""
                 provide { agent.RemoteNodeTools(machine_id, endpoint, token) } {
                     provide { FalqServerTools(cell, job, true) } {
-                        agent.run_turn_durable(req, job.turn_id, hist_msgs.view_of())?
+                        agent.run_turn_durable_parallel(req, job.turn_id, hist_msgs.view_of())?
                     }
                 }
             }

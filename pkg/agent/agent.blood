@@ -615,7 +615,35 @@ priv enum ToolSlot {
     Batched { seq: i64, index: u64 }
 }
 
+/// Tools that are read-only and safe to execute concurrently in a multi-tool batch.
+/// Mutating, interactive, or side-effecting tools run sequentially so they never race and so abort skips remaining calls.
+pub fn is_parallel_safe_tool(name: str) -> bool {
+    name == "read_file"
+        || name == "glob"
+        || name == "grep"
+        || name == "fuzzy_find"
+        || name == "unified_diff"
+        || name == "git_summary"
+        || name == "memory_search"
+        || name == "todo_read"
+        || name == "doc_read"
+        || name == "doc_list"
+        || name == "mcp_tool_search"
+}
+
+priv fn all_parallel_safe(tcs: [ToolCall]) -> bool {
+    for tc in tcs {
+        if !is_parallel_safe_tool(tc.name) {
+            return false
+        }
+    }
+    tcs.len() > 1u64
+}
+
 priv fn run_tools_parallel(tcs: [ToolCall], phase: ToolPhase) -> ToolPhaseResult needs { std.tasks.Tasks, ToolRunner, EventSink, StepStore, TurnControl } {
+    if !all_parallel_safe(tcs) {
+        return run_tools_sequential(tcs, phase)
+    }
     let durable_seq = phase.durable_seq
     let cancelled = phase.cancelled
     let slots: Vec<ToolSlot> = Vec.with_capacity(tcs.len())

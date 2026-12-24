@@ -173,7 +173,7 @@ priv fn mcp_file_hash(path: str) -> u64 needs { std.sys.Fs } {
     agent.hash_watch_content(text)
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 priv struct ConfigReloadedEvent {
     pub providers: u64
     pub harnesses: u64

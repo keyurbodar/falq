@@ -29,6 +29,15 @@ pub struct DiffInput {
     pub label_b: str = "b"
 }
 
+pub fn git_summary_safe(dir: str) -> GitSummary needs { std.sys.Fs } fails { ScmError } {
+    try {
+        git_summary(dir)?
+    } catch {
+        std.sys.IoError { path, .. } => fail ScmError { op: "status", message: "io error at ${path}" }
+        err => fail ScmError { op: "status", message: std.text.show(err) }
+    }
+}
+
 pub fn git_summary(dir: str) -> GitSummary needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
     let repo = git.open(dir)?
     let obj_store = git.object.Store.open(repo)?

@@ -204,6 +204,21 @@ priv struct AskAnswerParams {
     pub approved: bool
 }
 
+@derive(std.Json)
+priv struct AskQuestionParams {
+    pub thread_id: str
+    pub call_id: str
+    pub answer: str
+}
+
+@derive(std.Json)
+priv struct AskSecretParams {
+    pub thread_id: str
+    pub call_id: str
+    pub key: str
+    pub value: str
+}
+
 @derive(Copy, std.Json)
 priv struct PongReply {
     pub pong: bool
@@ -636,6 +651,14 @@ priv fn rpc_call(
     if req.method_eq("ask.answer") {
         let p = req.decode_params<AskAnswerParams>()?
         return RpcAnswer { reply: .Some(result_message<OkReply>(reply_to, FalqApi.confirm_turn(p.thread_id, ConfirmRequest { call_id: p.call_id, approved: p.approved }))) }
+    }
+    if req.method_eq("ask.question") {
+        let p = req.decode_params<AskQuestionParams>()?
+        return RpcAnswer { reply: .Some(result_message<OkReply>(reply_to, FalqApi.answer_question(p.thread_id, QuestionAnswerRequest { call_id: p.call_id, answer: p.answer }))) }
+    }
+    if req.method_eq("ask.secret") {
+        let p = req.decode_params<AskSecretParams>()?
+        return RpcAnswer { reply: .Some(result_message<OkReply>(reply_to, FalqApi.answer_secret(p.thread_id, SecretAnswerRequest { call_id: p.call_id, key: p.key, value: p.value }))) }
     }
     fail jsonrpc.RpcError.method_not_found()
 }

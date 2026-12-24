@@ -53,6 +53,12 @@ pub shareable service FalqApi {
     @http.post(path: "/api/v1/threads/{id}/confirm")
     fn confirm_turn(id: str, body: ConfirmRequest) -> OkReply
 
+    @http.post(path: "/api/v1/threads/{id}/answer")
+    fn answer_question(id: str, body: QuestionAnswerRequest) -> OkReply
+
+    @http.post(path: "/api/v1/threads/{id}/secret")
+    fn answer_secret(id: str, body: SecretAnswerRequest) -> OkReply
+
     @http.get(path: "/api/v1/turns/pending")
     fn pending_turns() -> PendingTurnsReply
 
@@ -632,6 +638,18 @@ pub layer FalqApiLive(
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
         confirm_thread(fx, id, body)
+    }
+
+    fn answer_question(id: str, body: QuestionAnswerRequest) -> OkReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        answer_question_thread(fx, id, body)
+    }
+
+    fn answer_secret(id: str, body: SecretAnswerRequest) -> OkReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        answer_secret_thread(fx, vault_key.view_of(), id, body)
     }
 
     fn pending_turns() -> PendingTurnsReply {
@@ -1506,10 +1524,9 @@ pub layer FalqApiLive(
     fn git_status(body: GitDirRequest) -> GitStatusReply {
         let dir = if body.dir.is_empty() { "." } else { body.dir }
         try {
-            GitStatusReply { ok: true, summary: .Some(store.git_summary(dir)?) }
+            GitStatusReply { ok: true, summary: .Some(store.git_summary_safe(dir)?) }
         } catch {
-            std.sys.IoError { .. } => GitStatusReply { ok: false, error: "io error reading git repository" }
-            _ => GitStatusReply { ok: false, error: "failed to read git status" }
+            store.ScmError { message, .. } => GitStatusReply { ok: false, error: message }
         }
     }
 

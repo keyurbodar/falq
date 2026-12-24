@@ -77,6 +77,18 @@ priv struct DocListToolArgs {
 }
 
 @derive(std.Json)
+priv struct AskUserToolArgs {
+    pub question: str
+    pub options: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct AskSecretToolArgs {
+    pub key: str
+    pub prompt: str
+}
+
+@derive(std.Json)
 priv struct BashStreamToolArgs {
     pub command: str
     pub cwd: str = ""
@@ -317,6 +329,48 @@ pub layer FalqServerTools(
                 (try s.list_documents(args.project_id, 50i64)).ok() ?? []
             })
             return std.json.encode(docs)
+        }
+        if call.name == "ask_user" {
+            let args = try {
+                std.json.decode<AskUserToolArgs>(call.args_json)?
+            } catch {
+                std.json.Bad { .. } => fail agent.ToolError { tool: "ask_user", message: "invalid json args" }
+            }
+            let sink_thread = if !job.options.parent_thread_id.is_empty() {
+                job.options.parent_thread_id.clone()
+            } else {
+                job.thread_id.clone()
+            }
+            let ans = provide { agent.HubEventSink(sink_thread, fx.hub) } {
+                provide { agent.RuntimeTurnControl(fx.turns, fx.db, fx.hub, job.thread_id.clone(), job.turn_id.clone()) } {
+                    agent.TurnControl.request_question(call.id, args.question, args.options)
+                }
+            }
+            let .Some(answer) = ans else {
+                fail agent.ToolError { tool: "ask_user", message: agent.CANCELLED_TOOL_OUTPUT }
+            }
+            return answer
+        }
+        if call.name == "ask_secret" {
+            let args = try {
+                std.json.decode<AskSecretToolArgs>(call.args_json)?
+            } catch {
+                std.json.Bad { .. } => fail agent.ToolError { tool: "ask_secret", message: "invalid json args" }
+            }
+            let sink_thread = if !job.options.parent_thread_id.is_empty() {
+                job.options.parent_thread_id.clone()
+            } else {
+                job.thread_id.clone()
+            }
+            let saved = provide { agent.HubEventSink(sink_thread, fx.hub) } {
+                provide { agent.RuntimeTurnControl(fx.turns, fx.db, fx.hub, job.thread_id.clone(), job.turn_id.clone()) } {
+                    agent.TurnControl.request_secret(call.id, args.key, args.prompt)
+                }
+            }
+            if !saved {
+                fail agent.ToolError { tool: "ask_secret", message: "secret '${args.key}' was declined or cancelled" }
+            }
+            return "{\"ok\":true,\"saved_to_vault\":\"${args.key}\"}"
         }
         agent.ToolRunner.execute(call)?
     }

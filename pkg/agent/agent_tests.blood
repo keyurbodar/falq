@@ -333,10 +333,10 @@ priv layer FourSlowCallsLlm: Llm {
                 text: "",
                 thinking: "",
                 tool_calls: [
-                    ToolCall { id: "c1", name: "slow", args_json: "{}" },
-                    ToolCall { id: "c2", name: "slow", args_json: "{}" },
-                    ToolCall { id: "c3", name: "slow", args_json: "{}" },
-                    ToolCall { id: "c4", name: "slow", args_json: "{}" },
+                    ToolCall { id: "c1", name: "read_file", args_json: "{}" },
+                    ToolCall { id: "c2", name: "read_file", args_json: "{}" },
+                    ToolCall { id: "c3", name: "read_file", args_json: "{}" },
+                    ToolCall { id: "c4", name: "read_file", args_json: "{}" },
                 ],
                 usage: TokenUsage {},
             }

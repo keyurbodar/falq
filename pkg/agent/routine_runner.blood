@@ -9,41 +9,31 @@ pub struct RoutineEvalResult {
     pub breaker_open: bool
 }
 
-@overflow(wrap)
+/// Never 0, which `RoutineState.last_hash` uses for "nothing observed yet".
 pub fn hash_watch_content(content: str) -> u64 {
-    let h: u64 = 14695981039346656037u64
-    let i: u64 = 0u64
-    while i < content.len() {
-        h = (h ^ content.byte(i).to_u64()) * 1099511628211u64
-        i += 1u64
-    }
+    let h = std.hash.xxh64(content, 0u64)
     if h == 0u64 { 1u64 } else { h }
 }
 
 pub fn utc_cron_time_from_ms(now_ms: u64) -> durable.CronTime {
-    let total_sec = now_ms / 1000u64
-    let total_min = total_sec / 60u64
-    let minute = total_min % 60u64
-    let total_hr = total_min / 60u64
-    let hour = total_hr % 24u64
-    let total_days = total_hr / 24u64
-    let dow = (total_days + 4u64) % 7u64
-    let dom = (total_days % 28u64) + 1u64
-    let month = ((total_days / 30u64) % 12u64) + 1u64
+    let dt = std.time.utc(std.time.Timestamp { ns: now_ms.to_i64() * 1000000i64 })
     durable.CronTime {
-        minute: minute,
-        hour: hour,
-        day_of_month: dom,
-        month: month,
-        day_of_week: dow,
+        minute: dt.time.minute.to_u64(),
+        hour: dt.time.hour.to_u64(),
+        day_of_month: dt.date.day.to_u64(),
+        month: dt.date.month.to_u64(),
+        // 1970-01-01 was a Thursday; cron counts from Sunday = 0.
+        day_of_week: (now_ms / 86400000u64 + 4u64) % 7u64,
     }
 }
 
-pub fn routine_is_due(schedule_expr: str, now_ms: u64) -> bool {
+pub fn routine_is_due(schedule_expr: str, now_ms: u64, timezone_offset_min: i64 = 0i64) -> bool {
     if schedule_expr.trim().is_empty() {
         return false
     }
-    durable.cron_matches(schedule_expr, utc_cron_time_from_ms(now_ms))
+    let shifted_i64 = now_ms.to_i64() + timezone_offset_min * 60000i64
+    let effective_ms = if shifted_i64 > 0i64 { shifted_i64.to_u64() } else { 0u64 }
+    durable.cron_matches(schedule_expr, utc_cron_time_from_ms(effective_ms))
 }
 
 pub fn evaluate_routine_watch(mut st: durable.RoutineState, observed_output: str) -> RoutineEvalResult {
@@ -55,5 +45,116 @@ pub fn evaluate_routine_watch(mut st: durable.RoutineState, observed_output: str
         content_hash: h,
         skipped_quiet: st.skipped_quiet > before_skipped,
         breaker_open: st.breaker_open,
+    }
+}
+
+pub const ROUTINE_MAX_FAILURES: u64 = 3u64
+pub const WATCH_TIMEOUT_MS: u64 = 15000u64
+
+/// The state machine for a stored routine, with its breaker open once it failed too often in a row.
+pub fn routine_state(r: store.RoutineRow) -> durable.RoutineState {
+    let st = durable.RoutineState.new(ROUTINE_MAX_FAILURES)
+    st.enabled = r.enabled
+    st.last_hash = std.num.parse_u64(r.last_hash) ?? 0u64
+    st.consecutive_failures = if r.consecutive_failures > 0i64 { r.consecutive_failures.to_u64() } else { 0u64 }
+    st.breaker_open = st.consecutive_failures >= st.max_failures
+    st
+}
+
+/// Runs a routine's watch command and returns what it printed. The exit status is part of the observation:
+/// commands like `git diff --exit-code` signal through it. A command that cannot start, is destructive, or
+/// outlives `timeout_ms` fails. The command sees only the allowlisted part of `base_env` and a default `PATH`.
+pub fn run_watch_probe(watch_cmd: str, timeout_ms: u64, base_env: Vec<str> = []) -> str needs { std.sys.Process } fails { ToolError } {
+    let verdict = classify_bash_command(watch_cmd)
+    if verdict.risk == .Destructive {
+        fail watch_error("blocked by bash_guard: ${verdict.reason}")
+    }
+    let out = try {
+        std.sys.Process.run_status(std.sys.Command {
+            program: "/bin/sh",
+            args: ["-c", watch_cmd.clone()],
+            cwd: "",
+            env: .Some(merge_child_env(base_env.view_of(), [])),
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: timeout_ms * 1000000u64,
+        })?
+    } catch {
+        std.sys.IoError { .. } => fail watch_error("watch command failed to start or timed out")
+    }
+    if out.timed_out {
+        fail watch_error("watch command timed out")
+    }
+    "${std.text.show(out.status)}\n${out.stdout}\n${out.stderr}"
+}
+
+/// A `watch_cmd` that starts with this is a Lua script for [[run_lua_watch_probe]].
+pub const LUA_WATCH_PREFIX: str = "lua:"
+priv const LUA_WATCH_LIMITS: lua.Limits = lua.Limits { max_steps: 500_000, max_depth: 128, max_tables: 32_768, max_mem_bytes: 8_388_608 }
+priv const LUA_WATCH_MAX_FILE_BYTES: u64 = 1048576u64
+
+priv fn watch_error(message: str) -> ToolError {
+    ToolError { tool: "watch_cmd", message: message.clone() }
+}
+
+/// The real path of `rel`, symlinks followed, or `.None` when its directory does not exist. Fails when `rel` leads outside `cwd`.
+priv fn watch_path(cwd: str, rel: str) -> Option<str> needs { std.sys.Fs } fails { lua.Error } {
+    if cwd.is_empty() || std.path.is_abs(rel) || rel.split("/").contains("..") {
+        fail lua.Error.host("'${rel}' is outside the routine's directory")
+    }
+    let (root, full) = try {
+        (std.sys.Fs.resolve(cwd)?, std.sys.Fs.resolve(std.path.join(cwd, rel))?)
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if full != root && !std.path.is_under_in(std.path.host_flavor(), full, root) {
+        fail lua.Error.host("'${rel}' is outside the routine's directory")
+    }
+    .Some(full)
+}
+
+priv layer LuaWatchHost(cwd: str): lua.Host needs { std.sys.Fs } {
+    fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+        match name {
+            "read_file" => {
+                let rel = lua_str_arg(name, args, 0u64)?
+                let full = watch_path(cwd, rel)? ?? fail lua.Error.host("cannot read '${rel}'")
+                let bytes = std.sys.Fs.read_regular_bounded(full, LUA_WATCH_MAX_FILE_BYTES) catch {
+                    std.sys.IoError { .. } => fail lua.Error.host("cannot read '${rel}'")
+                }
+                [.Str(std.bytes.Bytes.into_vec(move bytes))]
+            }
+            "file_exists" => {
+                let full = watch_path(cwd, lua_str_arg(name, args, 0u64)?)?
+                [.Bool(if full is .Some(path) { std.sys.Fs.exists(path) ?? false } else { false })]
+            }
+            "json_decode" => lua_json_decode(args)?
+            "json_encode" => lua_json_encode(args)?
+            _ => fail lua.Error.host("unknown function '${name}'")
+        }
+    }
+
+    fn print(_line: str) {}
+}
+
+/// Runs a routine's Lua watch script, with or without its [[LUA_WATCH_PREFIX]], and returns what it returned, or
+/// what it printed when it returned nothing. The script can read files under `cwd` and the output it gave last time,
+/// `PREV_OUTPUT`, and nothing else.
+pub fn run_lua_watch_probe(script: str, prev_output: str, cwd: str) -> str needs { std.sys.Fs, std.sys.Random } fails { ToolError } {
+    let src = script.strip_prefix(LUA_WATCH_PREFIX) ?? script.clone()
+    let vm = new_sandboxed_lua_vm(LUA_WATCH_LIMITS)?
+    let ran: Result<lua.Value, lua.Error> = provide { LuaWatchHost(cwd.clone()) } {
+        try {
+            for name in ["read_file", "file_exists", "json_decode", "json_encode"] {
+                vm.register_fn(name)?
+            }
+            vm.set_global("PREV_OUTPUT", lua.Value.from_str(prev_output))?
+            vm.eval_with_host(src)?
+        }
+    }
+    match ran {
+        .Ok(.Nil) => std.text.join(vm.take_output(), "\n")
+        .Ok(v) => lua_result_text(v) catch { ToolError { message, .. } => fail watch_error(message) }
+        .Err(e) => fail watch_error(e.message)
     }
 }

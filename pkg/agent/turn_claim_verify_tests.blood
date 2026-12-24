@@ -1,0 +1,364 @@
+/// Model check of `EventHubState`'s turn tickets, every step of it taken by a real `EventHubState`: two
+/// runners race for one thread, may clean up late or twice, and an abort or shutdown can land at any
+/// point, while a turn on another thread must notice nothing but the shutdown. Then the live path: how
+/// deltas are merged, and that nothing overtakes or loses them.
+namespace agent
+
+priv const CONTESTED: str = "t"
+priv const BYSTANDER: str = "other"
+
+@derive(Copy, Eq, Hash, Show)
+priv enum ClaimAct {
+    Begin { runner: u64 }
+    /// Ends with the ticket the runner last held, even if it already ended.
+    End { runner: u64 }
+    /// Ends the contested thread's turn with the bystander's ticket.
+    EndForeign
+    Abort
+    Stop
+}
+
+/// What a hub method did against its contract.
+@derive(Copy, Eq, Hash, Show)
+priv enum ClaimFault {
+    None
+    BeginAnswer
+    TicketReused
+    EndLeftOwnClaim
+    CancelAnswer
+    CancelledAnswer
+}
+
+/// The claim of one thread, ticket 0 for none.
+@derive(Copy, Eq, Hash, Show)
+priv struct Claim {
+    pub ticket: u64
+    pub cancelled: bool
+}
+
+/// The hub's whole turn state, read back from a real hub, and what the runners believe.
+@derive(Eq, Hash, Show)
+priv struct ClaimState {
+    pub contested: Claim
+    pub bystander: Claim
+    pub claims: u64
+    pub stopping: bool
+    pub next_ticket: u64
+    /// Last ticket of each runner, and whether it is still working.
+    pub ticket: [u64; 2]
+    pub working: [bool; 2]
+    pub fault: ClaimFault
+}
+
+priv fn claim_of(st: EventHubState, thread_id: str) -> Claim {
+    if st.turns.get_cloned_str(thread_id) is .Some(t) {
+        return Claim { ticket: t.ticket, cancelled: t.cancelled }
+    }
+    Claim { ticket: 0u64, cancelled: false }
+}
+
+priv fn ClaimState.read_back(mut s: ClaimState, st: EventHubState) {
+    s.contested = claim_of(st, CONTESTED)
+    s.bystander = claim_of(st, BYSTANDER)
+    s.claims = st.turns.len()
+    s.stopping = st.stopping
+    s.next_ticket = st.next_ticket
+    for (thread_id, c) in [(CONTESTED, s.contested), (BYSTANDER, s.bystander)] {
+        if st.is_cancelled(thread_id) != (s.stopping || c.cancelled) {
+            s.fault = .CancelledAnswer
+        }
+    }
+}
+
+/// A real hub in the turn state `s` was read from.
+priv fn ClaimState.to_hub(s: ClaimState) -> EventHubState fails { std.sys.IoError } {
+    let st = provide { std.sys.Random.Fixed } { EventHubState.new("model")? }
+    for (thread_id, c) in [(CONTESTED, s.contested), (BYSTANDER, s.bystander)] {
+        if c.ticket != 0u64 {
+            st.turns.insert(thread_id.clone(), RunningTurn { ticket: c.ticket, cancelled: c.cancelled })
+        }
+    }
+    st.next_ticket = s.next_ticket
+    st.stopping = s.stopping
+    st
+}
+
+@derive(Copy)
+priv struct ClaimModel {}
+
+impl verify.Named<ClaimAct> for ClaimModel {
+    fn action_name(_m: ClaimModel, a: ClaimAct) -> str {
+        match a {
+            .Begin { .. } => "begin"
+            .End { .. } => "end"
+            .EndForeign => "end_foreign"
+            .Abort => "abort"
+            .Stop => "stop"
+        }
+    }
+}
+
+impl verify.Model<ClaimState, ClaimAct> for ClaimModel {
+    fn init(_m: ClaimModel, mut out: Vec<ClaimState>) {
+        let none = Claim { ticket: 0u64, cancelled: false }
+        let s = ClaimState { contested: none, bystander: none, claims: 0u64, stopping: false, next_ticket: 0u64, ticket: [0u64; 2], working: [false; 2], fault: .None }
+        let st = s.to_hub() catch { std.sys.IoError { .. } => return }
+        if st.begin_turn(BYSTANDER) is .None {
+            s.fault = .BeginAnswer
+        }
+        s.read_back(st)
+        out.push(s)
+    }
+
+    fn actions(_m: ClaimModel, s: ClaimState, mut out: Vec<ClaimAct>) {
+        for r in 0u64..2u64 {
+            if !s.working[r] && s.next_ticket < 5u64 {
+                out.push(.Begin { runner: r })
+            }
+            if s.ticket[r] != 0u64 {
+                out.push(.End { runner: r })
+            }
+        }
+        out.push(.EndForeign)
+        out.push(.Abort)
+        out.push(.Stop)
+    }
+
+    fn step(_m: ClaimModel, s: ClaimState, a: ClaimAct) -> Option<ClaimState> {
+        let next = s.clone()
+        let st = s.to_hub() catch { std.sys.IoError { .. } => return .None }
+        match a {
+            .Begin { runner } => {
+                let got = st.begin_turn(CONTESTED)
+                if got.is_some() != (!s.stopping && !s.working[0] && !s.working[1]) {
+                    next.fault = .BeginAnswer
+                }
+                if got is .Some(ticket) {
+                    if ticket <= s.next_ticket {
+                        next.fault = .TicketReused
+                    }
+                    next.ticket[runner] = ticket
+                    next.working[runner] = true
+                }
+            }
+            .End { runner } => {
+                st.end_turn(CONTESTED, s.ticket[runner])
+                next.working[runner] = false
+                if claim_of(st, CONTESTED).ticket == s.ticket[runner] {
+                    next.fault = .EndLeftOwnClaim
+                }
+            }
+            .EndForeign => st.end_turn(CONTESTED, s.bystander.ticket)
+            .Abort => if st.request_cancel(CONTESTED) != (s.working[0] || s.working[1]) {
+                next.fault = .CancelAnswer
+            }
+            .Stop => st.stop()
+        }
+        next.read_back(st)
+        .Some(next)
+    }
+
+    fn check(_m: ClaimModel, s: ClaimState, mut bad: Vec<verify.FailureId>) {
+        if s.fault is .None {} else {
+            bad.push(verify.FailureId.invariant("contract", .Custom("a_hub_method_broke_its_contract")))
+        }
+        if s.working[0] && s.working[1] {
+            bad.push(verify.FailureId.invariant("exclusive", .Custom("two_turns_on_one_thread")))
+        }
+        for r in 0u64..2u64 {
+            if s.working[r] && s.contested.ticket != s.ticket[r] {
+                bad.push(verify.FailureId.invariant("claim", .Custom("running_turn_lost_its_claim")))
+            }
+        }
+        if s.contested.ticket != 0u64 && !s.working[0] && !s.working[1] {
+            bad.push(verify.FailureId.invariant("claim", .Custom("claim_outlived_its_turn")))
+        }
+        if s.contested.cancelled && s.contested.ticket == 0u64 {
+            bad.push(verify.FailureId.invariant("cancel", .Custom("abort_outlived_its_turn")))
+        }
+        if s.bystander.ticket != 1u64 || s.bystander.cancelled {
+            bad.push(verify.FailureId.invariant("isolation", .Custom("another_thread_was_touched")))
+        }
+        let expected = if s.contested.ticket == 0u64 { 1u64 } else { 2u64 }
+        if s.claims != expected {
+            bad.push(verify.FailureId.invariant("isolation", .Custom("stray_claim")))
+        }
+    }
+}
+
+test "pkg/verify exhaustively proves on a real EventHubState one turn per thread, and that late cleanup or aborts never touch another turn" {
+    let sp = verify.spec<ClaimModel, ClaimState, ClaimAct>(ClaimModel {})
+    let res = sp.explore(verify.ExploreOptions { deadlock: false, max_states: .Some(4096u64) })
+    assert res.is_exhausted() && res.states_len() >= 40u64
+}
+
+test "a cancelled turn's flag goes with it, and a new turn starts clean" {
+    provide { std.sys.Random.Fixed } {
+        let st = EventHubState.new()?
+        assert !st.request_cancel("t")
+        let a = st.begin_turn("t") ?? 0u64
+        assert !st.is_cancelled("t") && st.request_cancel("t") && st.is_cancelled("t")
+        st.end_turn("t", a + 1u64)
+        assert st.is_cancelled("t") && st.begin_turn("t") is .None
+        st.end_turn("t", a)
+        assert !st.is_cancelled("t") && st.begin_turn("t") is .Some(_) && !st.is_cancelled("t")
+    }
+}
+
+/// Records what live subscribers are sent as `topic#offset event data`, and each wake as `wake`.
+priv layer TapeFanout(tape: std.sync.Shared<std.sync.Mutex<Vec<str>>>): LiveFanout {
+    fn publish(frame: LiveFrame) {
+        std.sync.Shared.with_mutex<Vec<str>, ()>(tape) { mut t => t.push("${frame.topic}#${frame.offset} ${frame.event} ${frame.data}") }
+    }
+
+    fn wake() {
+        std.sync.Shared.with_mutex<Vec<str>, ()>(tape) { mut t => t.push("wake") }
+    }
+}
+
+priv fn take_tape(tape: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> Vec<str> {
+    std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(tape) { mut t => std.mem.take(mut t) }
+}
+
+priv fn held(hub: std.sync.Shared<std.sync.Mutex<EventHubState>>, topic: str) -> Vec<str> {
+    let up = std.sync.Shared.with_mutex<EventHubState, Catchup>(hub) { mut st => st.catch_up(topic, 0u64, "") }
+    let out: Vec<str> = []
+    for f in up.frames.view_of() { out.push("${topic}#${f.offset} ${f.event} ${f.data}") }
+    out
+}
+
+test "100 rapid text_delta calls reach subscribers as two frames, whole and ahead of turn_completed" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Test, http.SseHub.None } {
+        let hub = std.sync.Shared.new_mutex<EventHubState>(EventHubState.new("e")?)
+        defer { std.sync.Shared.release_mutex<EventHubState>(move hub) }
+        let tape = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer { std.sync.Shared.release_mutex<Vec<str>>(move tape) }
+        provide { TapeFanout(tape) } {
+            let rest = ""
+            for i in 0u64..100u64 {
+                publish_live(hub, "thread:t", "text_delta", "{\"text\":\"${i},\"}")
+                if i > 0u64 { rest.push("${i},") }
+                std.sys.Clock.Test.advance(std.time.Duration { ns: 100_000i64 })
+            }
+            publish_live(hub, "thread:t", "turn_completed", "{}")
+            let want = [
+                "thread:t#1 text_delta {\"text\":\"0,\"}",
+                "thread:t#2 text_delta {\"text\":\"${rest}\"}",
+                "thread:t#3 turn_completed {}",
+            ]
+            assert held(hub, "thread:t") == want
+            // Only the first delta, the opened buffer and the barrier woke anybody.
+            assert take_tape(tape) == [want[0].clone(), "wake", "wake", want[1].clone(), want[2].clone(), "wake"]
+        }
+    }
+}
+
+test "deltas merge only within one topic, event and tool stream, and every barrier follows them" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.SseHub.None, LiveFanout.None } {
+        let hub = std.sync.Shared.new_mutex<EventHubState>(EventHubState.new("e")?)
+        defer { std.sync.Shared.release_mutex<EventHubState>(move hub) }
+        let last: u64 = 0u64
+        for barrier in ["turn_completed", "turn_failed", "tool_call", "tool_result", "approval_required", "question_required", "models_updated", "stream_reset"] {
+            for part in ["a", "b", "\"\n"] {
+                publish_live(hub, "thread:b", "text_delta", std.json.encode(TextDeltaWire { text: part.clone() }))
+            }
+            publish_live(hub, "thread:b", barrier, "{}")
+            let seen = held(hub, "thread:b")
+            assert seen.len() == last + 3u64
+            assert seen[last].ends_with("text_delta {\"text\":\"a\"}")
+            assert seen[last + 1u64].ends_with("text_delta {\"text\":\"b\\\"\\n\"}")
+            assert seen[last + 2u64].ends_with("${barrier} {}")
+            last += 3u64
+        }
+
+        provide { HubEventSink("s", hub) } {
+            EventSink.emit(.ThinkingDelta { text: "hm" })
+            EventSink.emit(.TextDelta { text: "x" })
+            EventSink.emit(.TextDelta { text: "y" })
+            for (id, chunk, is_stderr) in [("c1", "1", false), ("c1", "2", false), ("c1", "3", true), ("c2", "4", true)] {
+                EventSink.emit(.ToolOutputDelta { call_id: id.clone(), name: "bash", chunk: chunk.clone(), is_stderr: is_stderr })
+            }
+            // An event elsewhere is no barrier here.
+            publish_live(hub, APP_EVENTS_TOPIC, "models_updated", "{}")
+            EventSink.emit(.StreamReset)
+        }
+        assert held(hub, "thread:s") == [
+            "thread:s#1 thinking_delta {\"text\":\"hm\"}",
+            "thread:s#2 text_delta {\"text\":\"xy\"}",
+            "thread:s#3 tool_output_delta {\"call_id\":\"c1\",\"name\":\"bash\",\"is_stderr\":false,\"chunk\":\"12\"}",
+            "thread:s#4 tool_output_delta {\"call_id\":\"c1\",\"name\":\"bash\",\"is_stderr\":true,\"chunk\":\"3\"}",
+            "thread:s#5 tool_output_delta {\"call_id\":\"c2\",\"name\":\"bash\",\"is_stderr\":true,\"chunk\":\"4\"}",
+            "thread:s#6 stream_reset {}",
+        ]
+
+        // A payload with more than its text cannot be merged, so it passes whole and in order.
+        for data in ["{\"text\":\"a\"}", "{\"text\":\"b\"}", "{\"text\":\"c\",\"extra\":1}", "not json"] {
+            publish_live(hub, "thread:odd", "text_delta", data)
+        }
+        assert held(hub, "thread:odd") == [
+            "thread:odd#1 text_delta {\"text\":\"a\"}",
+            "thread:odd#2 text_delta {\"text\":\"b\"}",
+            "thread:odd#3 text_delta {\"text\":\"c\",\"extra\":1}",
+            "thread:odd#4 text_delta not json",
+        ]
+    }
+}
+
+test "a buffered tail goes out when its window ends, on stop, and to a late subscriber, once each" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Test, http.SseHub.None } {
+        let hub = std.sync.Shared.new_mutex<EventHubState>(EventHubState.new("e")?)
+        defer { std.sync.Shared.release_mutex<EventHubState>(move hub) }
+        let tape = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer { std.sync.Shared.release_mutex<Vec<str>>(move tape) }
+        provide { TapeFanout(tape) } {
+            assert flush_live(hub) is .None
+            for t in ["1", "2", "3"] { publish_live(hub, "thread:w", "text_delta", "{\"text\":\"${t}\"}") }
+            let _ = take_tape(tape)
+            std.sys.Clock.Test.advance(std.time.millis(15i64))
+            assert flush_live(hub) == .Some(16_000_000u64) && take_tape(tape).is_empty()
+            std.sys.Clock.Test.advance(std.time.millis(1i64))
+            assert flush_live(hub) is .None
+            assert take_tape(tape) == ["thread:w#2 text_delta {\"text\":\"23\"}", "wake"]
+
+            // A late subscriber's catch-up includes the tail; those already live get it with the next flush.
+            publish_live(hub, "thread:w", "text_delta", "{\"text\":\"4\"}")
+            assert held(hub, "thread:w").len() == 3u64 && take_tape(tape) == ["wake"]
+            assert flush_live(hub) is .None
+            assert take_tape(tape) == ["thread:w#3 text_delta {\"text\":\"4\"}", "wake"]
+
+            publish_live(hub, "thread:w", "text_delta", "{\"text\":\"5\"}")
+            std.sync.Shared.with_mutex<EventHubState, ()>(hub) { mut st => st.stop() }
+            let _ = take_tape(tape)
+            assert flush_live(hub) is .None && take_tape(tape) == ["thread:w#4 text_delta {\"text\":\"5\"}", "wake"]
+
+            publish_live(hub, "thread:w", "text_delta", "{\"text\":\"6\"}")
+            std.sync.Shared.with_mutex<EventHubState, ()>(hub) { mut st =>
+                st.flush_due_deltas(31u64)
+                assert st.outbox.is_empty() && st.deltas.pending.len() == 1u64
+                st.flush_due_deltas(32u64)
+                assert st.outbox.len() == 1u64 && st.deltas.pending.is_empty()
+            }
+        }
+    }
+}
+
+test "an SSE stream that joins mid-buffer and one already open each get the tail exactly once" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Test, LiveFanout.None } {
+        let hub = std.sync.Shared.new_mutex<EventHubState>(EventHubState.new("e")?)
+        defer { std.sync.Shared.release_mutex<EventHubState>(move hub) }
+        provide { http.SseHub.Memory(http.SseHubConfig {}) } {
+            let early = http.ConnId { slot: 1u32, gen: 1u32 }
+            let late = http.ConnId { slot: 2u32, gen: 1u32 }
+            assert subscribe_sse(hub, early, "thread:j", .None, "", false) is .Some(_)
+            for t in ["1", "2", "3"] { publish_live(hub, "thread:j", "text_delta", "{\"text\":\"${t}\"}") }
+            assert subscribe_sse(hub, late, "thread:j", .Some(1u64), "e", true) is .Some(_)
+            publish_live(hub, "thread:j", "turn_completed", "{}")
+            let got: Vec<str> = ["", "", ""]
+            for d in http.SseHub.drain_pending() {
+                got[d.conn.slot.to_u64()].push("${d.frame.id}${d.frame.data} ")
+            }
+            assert got[1] == "1{\"text\":\"1\"} 2{\"text\":\"23\"} 3{} "
+            assert got[2] == "2{\"text\":\"23\"} 3{} "
+        }
+    }
+}

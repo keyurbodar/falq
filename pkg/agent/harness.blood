@@ -31,6 +31,12 @@ priv fn contains_any(hay: str, needles: [str]) -> bool {
     false
 }
 
+/// A bare `408` or `5xx` status, as opposed to one of those numbers inside a message.
+priv fn is_retryable_status(err_msg: str) -> bool {
+    let s = err_msg.trim()
+    s == "408" || (s.len() == 3u64 && s.starts_with("5"))
+}
+
 pub fn classify_harness_error(err_msg: str, stderr_tail: str) -> ClassifiedError {
     let combined = "${err_msg} ${stderr_tail}".lower()
     if contains_any(combined, ["enospc", "no space left on device", "database or disk is full"]) {
@@ -81,7 +87,7 @@ pub fn classify_harness_error(err_msg: str, stderr_tail: str) -> ClassifiedError
             message: "Provider rate limited; eligible for jittered retry.",
         }
     }
-    if contains_any(combined, ["connection reset", "broken pipe", "eof", "502", "503", "504", "timed out"]) {
+    if is_retryable_status(err_msg) || contains_any(combined, ["connection reset", "broken pipe", "eof", "502", "503", "504", "timed out", "transport failure"]) {
         return ClassifiedError {
             class: .Transient,
             retryable: true,
@@ -97,50 +103,81 @@ pub fn classify_harness_error(err_msg: str, stderr_tail: str) -> ClassifiedError
     }
 }
 
-/// Parses one NDJSON line emitted by `claude -p --output-format stream-json --include-partial-messages`.
-@derive(std.Json)
-priv struct ClaudeDeltaWire {
-    pub text: str = ""
-    pub thinking: str = ""
-}
-
-@derive(std.Json)
-priv struct ClaudeInnerEventWire {
-    pub delta: ClaudeDeltaWire = ClaudeDeltaWire {}
-}
-
-@derive(std.Json)
-priv struct ClaudeLineWire {
-    pub r#type: str = ""
-    pub session_id: str = ""
-    pub result: str = ""
-    pub event: ClaudeInnerEventWire = ClaudeInnerEventWire {}
-}
-
 @derive(Eq, Show)
 pub struct ParsedStreamDelta {
     pub session_id: str
     pub text_delta: str
     pub thinking_delta: str
     pub final_result: str
+    pub is_final: bool = false
+    pub is_error: bool = false
+    pub usage: TokenUsage = TokenUsage {}
 }
 
+priv fn cursor_opt_str(c: std.json.Cursor, key: str) -> Option<str> fails { std.json.Bad } {
+    if c.opt_field(key)? is .Some(v) && v.kind()? is .Str {
+        return .Some(v.as_str()?)
+    }
+    .None
+}
+
+priv fn parse_claude_stream_cursor(c: std.json.Cursor) -> Option<ParsedStreamDelta> fails { std.json.Bad } {
+    if !(c.kind()? is .Object) {
+        return .None
+    }
+    let kind = cursor_opt_str(c, "type")? ?? ""
+    let session_id = cursor_opt_str(c, "session_id")? ?? ""
+    let is_final = kind == "result"
+    let from_subagent = cursor_opt_str(c, "parent_tool_use_id")? is .Some(_)
+    let text_delta = ""
+    let thinking_delta = ""
+    if !from_subagent {
+        if c.opt_field("event")? is .Some(ev) && ev.kind()? is .Object {
+            if ev.opt_field("delta")? is .Some(d) && d.kind()? is .Object {
+                text_delta = cursor_opt_str(d, "text")? ?? ""
+                thinking_delta = cursor_opt_str(d, "thinking")? ?? ""
+            }
+        }
+    }
+    let final_result = if is_final { cursor_opt_str(c, "result")? ?? "" } else { "" }
+    let is_error = is_final && (c.opt_bool("is_error")? ?? false)
+    let input_tokens = 0i64
+    let output_tokens = 0i64
+    let cache_read_tokens = 0i64
+    if c.opt_field("usage")? is .Some(u) && u.kind()? is .Object {
+        input_tokens = u.opt_i64("input_tokens")? ?? 0i64
+        output_tokens = u.opt_i64("output_tokens")? ?? 0i64
+        cache_read_tokens = u.opt_i64("cache_read_input_tokens")? ?? 0i64
+    }
+    let total_cost_usd = c.opt_f64("total_cost_usd")? ?? 0.0f64
+    .Some(ParsedStreamDelta {
+        session_id: session_id,
+        text_delta: text_delta,
+        thinking_delta: thinking_delta,
+        final_result: final_result,
+        is_final: is_final,
+        is_error: is_error,
+        usage: TokenUsage {
+            input_tokens: input_tokens,
+            output_tokens: output_tokens,
+            cache_read_tokens: cache_read_tokens,
+            cost_micro_usd: (total_cost_usd * 1000000.0f64).round().to_i64(),
+        },
+    })
+}
+
+/// Parses one NDJSON line emitted by `claude -p --output-format stream-json --include-partial-messages`
+/// using zero-DOM `std.json.Cursor` (no decode-only `@derive(std.Json)` bloat).
 pub fn parse_claude_stream_line(line: str) -> Option<ParsedStreamDelta> {
     let trimmed = line.trim()
     if trimmed.is_empty() {
         return .None
     }
-    let decoded = try {
-        std.json.decode<ClaudeLineWire>(trimmed)?
+    try {
+        parse_claude_stream_cursor(std.json.Cursor.new(std.bytes.of_str(trimmed)))?
     } catch {
-        std.json.Bad { .. } => return .None
+        std.json.Bad { .. } => .None
     }
-    .Some(ParsedStreamDelta {
-        session_id: decoded.session_id,
-        text_delta: decoded.event.delta.text,
-        thinking_delta: decoded.event.delta.thinking,
-        final_result: if decoded.r#type == "result" { decoded.result } else { "" },
-    })
 }
 
 /// Lossless per-harness provider session ID map (`{"claude":"s1","antigravity":"s2"}`).
@@ -180,46 +217,6 @@ pub fn compact_history(history: [Message], brief: str, keep_recent: u64) -> Vec<
     let start: u64 = if total > keep_recent { total - keep_recent } else { 0u64 }
     for i in start..total {
         out.push(history[i].clone())
-    }
-    out
-}
-
-/// Parses an OpenAI-compatible SSE payload stream via Blood's native `http.SseParser` (zero 64 KiB cap).
-@derive(std.Json)
-priv struct SseChoiceDelta {
-    pub content: str = ""
-}
-
-@derive(std.Json)
-priv struct SseChoiceItem {
-    pub delta: SseChoiceDelta = SseChoiceDelta {}
-}
-
-@derive(std.Json)
-priv struct SseChunkWire {
-    pub choices: Vec<SseChoiceItem> = []
-}
-
-pub fn extract_openai_sse_text(raw_sse: [u8]) -> str {
-    let parser = http.SseParser.new()
-    let at: u64 = 0u64
-    let out: str = ""
-    while at < raw_sse.len() {
-        let ev_opt = try {
-            parser.step(raw_sse, mut at)?
-        } catch {
-            http.BadReply { .. } => break
-        }
-        let .Some(ev) = ev_opt else { break }
-        let payload = ev.data.trim()
-        if payload == "[DONE]" || payload.is_empty() {
-            continue
-        }
-        if (try std.json.decode<SseChunkWire>(payload)) is .Ok(chunk) {
-            if chunk.choices.len() > 0u64 && !chunk.choices[0].delta.content.is_empty() {
-                out.push(chunk.choices[0].delta.content)
-            }
-        }
     }
     out
 }

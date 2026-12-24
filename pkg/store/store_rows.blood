@@ -1,0 +1,292 @@
+/// Plain row and request types of [[Store]]. Their field names and defaults are the JSON the API and the
+/// event stream carry.
+namespace store
+
+/// Typed thread interaction mode parsed at API/DB boundaries.
+@derive(Copy, Eq, Hash, Show)
+pub enum InteractionMode {
+    Default
+    Plan
+}
+
+pub fn InteractionMode.as_str(m: InteractionMode) -> str {
+    match m {
+        .Default => "default"
+        .Plan => "plan"
+    }
+}
+
+pub fn InteractionMode.parse(s: str) -> Option<InteractionMode> {
+    if s == "default" || s.is_empty() { return .Some(.Default) }
+    if s == "plan" { return .Some(.Plan) }
+    .None
+}
+
+/// Typed thread execution permission mode parsed at API/DB boundaries.
+@derive(Copy, Eq, Hash, Show)
+pub enum RuntimeMode {
+    ApprovalRequired
+    Auto
+    FullAccess
+}
+
+pub fn RuntimeMode.as_str(m: RuntimeMode) -> str {
+    match m {
+        .ApprovalRequired => "approval-required"
+        .Auto => "auto"
+        .FullAccess => "full-access"
+    }
+}
+
+pub fn RuntimeMode.parse(s: str) -> Option<RuntimeMode> {
+    if s == "approval-required" || s == "supervised" || s == "dangerous" { return .Some(.ApprovalRequired) }
+    if s == "auto" || s == "auto-accept-edits" || s.is_empty() { return .Some(.Auto) }
+    if s == "full-access" { return .Some(.FullAccess) }
+    .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ThreadRow {
+    pub id: str
+    pub title: str
+    pub cwd: str
+    pub model: str
+    pub harness: str
+    pub machine_id: str
+    pub interaction_mode: str
+    pub runtime_mode: str
+    pub status: str
+    pub brief: str
+    pub provider_session_ids_json: str
+    pub created_at: i64
+    pub updated_at: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct EventRow {
+    pub id: str
+    pub thread_id: str
+    pub author: str
+    pub text: str
+    pub created_at: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ProjectRow {
+    pub id: str
+    pub name: str
+    pub cwd: str
+    pub machine_id: str
+    pub setup_script: str
+    pub created_at: i64
+    pub updated_at: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UsageRecord {
+    pub id: str
+    pub thread_id: str
+    pub model: str
+    pub input_tokens: i64
+    pub output_tokens: i64
+    pub cache_read_tokens: i64
+    pub cost_micro_usd: i64
+    pub created_at: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UsageSummary {
+    pub input_tokens: i64
+    pub output_tokens: i64
+    pub cache_read_tokens: i64
+    pub cost_usd: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DurableTurnRow {
+    pub id: str
+    pub thread_id: str
+    pub op_id: str
+    pub phase: str
+    pub prompt: str
+    pub pending_call_id: str = ""
+    pub attempts: i64 = 0i64
+    pub max_attempts: i64 = 3i64
+    pub result_text: str = ""
+    pub error_msg: str = ""
+    pub created_at: i64 = 0i64
+    pub updated_at: i64 = 0i64
+    pub options_json: str = "{}"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MailRow {
+    pub id: i64
+    pub workflow_id: str
+    pub topic: str
+    pub payload_json: str
+    pub consumed: bool = false
+    pub created_at: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MachineRow {
+    pub id: str
+    pub name: str
+    pub endpoint: str = ""
+    pub status: str = "online"
+    pub enabled: bool = true
+    pub updated_at: i64 = 0i64
+}
+
+/// How much of a routine's output is kept.
+pub const ROUTINE_OUTPUT_MAX_BYTES: u64 = 8192u64
+
+/// `output` cut to [[ROUTINE_OUTPUT_MAX_BYTES]], never inside a character.
+priv fn bounded_routine_output(output: str) -> str {
+    if output.len() <= ROUTINE_OUTPUT_MAX_BYTES { output.clone() } else { output[0u64..output.floor_char_boundary(ROUTINE_OUTPUT_MAX_BYTES)].clone() }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RoutineRow {
+    pub id: str
+    pub name: str
+    pub schedule: str = ""
+    pub machine_id: str = "local"
+    pub prompt: str = ""
+    pub last_hash: str = ""
+    pub enabled: bool = true
+    pub consecutive_failures: i64 = 0i64
+    pub updated_at: i64 = 0i64
+    pub watch_cmd: str = ""
+    pub thread_id: str = ""
+    /// Minutes east of UTC (e.g., `-480` for PST, `330` for IST, `0` for UTC).
+    pub timezone_offset_min: i64 = 0i64
+    /// The start of the output the routine last acted on, at most [[ROUTINE_OUTPUT_MAX_BYTES]].
+    pub last_output: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BlobMeta {
+    pub id: str
+    pub mime_type: str
+    pub filename: str = ""
+    pub size_bytes: i64 = 0i64
+    pub created_at: i64 = 0i64
+}
+
+@derive(Eq, Show)
+pub struct BlobRow {
+    pub meta: BlobMeta
+    pub data: Vec<u8>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WebhookRow {
+    pub id: str
+    pub name: str
+    pub thread_id: str
+    pub secret: str
+    pub prompt_template: str
+    pub enabled: bool = true
+    pub created_at: i64 = 0i64
+    pub updated_at: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TodoRow {
+    pub thread_id: str
+    pub id: str
+    pub content: str
+    pub status: str = "pending"
+    pub priority: str = "medium"
+    pub updated_at: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DocumentRow {
+    pub id: str
+    pub project_id: str = ""
+    pub thread_id: str = ""
+    pub title: str
+    pub content: str
+    pub kind: str = "markdown"
+    pub version: i64 = 1i64
+    pub created_at: i64 = 0i64
+    pub updated_at: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DocumentRevisionRow {
+    pub id: i64 = 0i64
+    pub doc_id: str
+    pub version: i64
+    pub content: str
+    pub created_at: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TraceSpanRow {
+    pub trace_id: str
+    pub span_id: str
+    pub name: str
+    pub thread_id: str
+    pub status: str
+    pub start_ns: i64
+    pub duration_ns: u64
+    pub error: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CheckpointRow {
+    pub id: str
+    pub thread_id: str
+    pub turn_id: str
+    pub path: str
+    pub before_content: str
+    pub created_at: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PluginRow {
+    pub id: str
+    pub manifest_json: str
+    pub updated_at: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ThreadCompaction {
+    pub id: str
+    pub thread_id: str
+    pub through_seq: i64
+    pub summary_text: str
+    pub created_at: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MemoryRevision {
+    pub id: i64 = 0i64
+    pub doc_kind: str
+    pub doc_key: str
+    pub content: str
+    pub created_at: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct McpToolRow {
+    pub id: str
+    pub server: str
+    pub name: str
+    pub description: str
+    pub input_schema_json: str = "{}"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ForkThreadInput {
+    pub source_id: str
+    pub new_id: str
+    pub title: str = ""
+    pub machine_id: str = ""
+    pub cwd: str = ""
+    pub now_ms: i64 = 0i64
+}

@@ -1,7 +1,7 @@
 namespace falq_node
 
 test "falq-node serves health, diff, and remote tool execution (bash) over zero-socket Loopback" {
-    provide { std.sys.Host, NodeApiLive(""), NodeApi.App, http.Call.Loopback } {
+    provide { std.sys.Host, NodeApiLive("", []), NodeApi.App, http.Call.Loopback } {
         let h_resp = http.Call.execute(http.ClientRequest.get("http://local/node/v1/health"))?
         assert h_resp.status == 200u16
         let h = std.json.decode<NodeHealth>(std.text.from_utf8_slice(h_resp.body.view_of()) ?? "")?
@@ -37,8 +37,8 @@ test "NodeAuthMiddlewareApp rejects unauthenticated tool/exec (401) and accepts 
         let secret = "node-test-hs256-secret-32-bytes!"
         let now_sec = std.sys.Clock.wall().ns / 1000000000i64
         let valid_jwt = store.mint_falq_jwt(secret, "falq-primary", "node", now_sec, 300i64)?
-        provide { NodeApiLive(""), NodeApi.App } {
-            provide { NodeAuthMiddlewareApp(secret) } {
+        provide { NodeApiLive("", agent.sanitized_child_env()), NodeApi.App } {
+            provide { NodeAuthMiddlewareApp(secret, true) } {
                 provide { http.Call.Loopback } {
                     let h = http.Call.execute(http.ClientRequest.get("http://local/node/v1/health"))?
                     assert h.status == 200u16
@@ -65,5 +65,270 @@ test "NodeAuthMiddlewareApp rejects unauthenticated tool/exec (401) and accepts 
                 }
             }
         }
+    }
+}
+
+/// Statuses of a `/node/v1/stats` call without a token, one with `token`, and a health check. A
+/// call that fails outright counts as 0.
+priv fn statuses(token: str) -> (u16, u16, u16) needs { http.Call } fails { http.InvalidHeader } {
+    let anonymous: Option<u16> = (try http.Call.execute(http.ClientRequest.get("http://local/node/v1/stats"))).ok().map({ move r => r.status })
+    let with_token: Option<u16> = (try http.Call.execute(http.ClientRequest.get("http://local/node/v1/stats").with_header("X-Falq-Token", token)?)).ok().map({ move r => r.status })
+    let health: Option<u16> = (try http.Call.execute(http.ClientRequest.get("http://local/node/v1/health"))).ok().map({ move r => r.status })
+    (anonymous ?? 0u16, with_token ?? 0u16, health ?? 0u16)
+}
+
+test "NodeAuthMiddlewareApp fails closed without a secret unless --insecure-no-auth is given" {
+    provide { std.sys.Host, NodeApiLive("", []), NodeApi.App } {
+        let now_sec = std.sys.Clock.wall().ns / 1000000000i64
+        let forged = store.mint_falq_jwt("some-other-secret-32-bytes-long!", "falq-primary", "node", now_sec, 300i64)?
+        provide { NodeAuthMiddlewareApp("", false) } {
+            provide { http.Call.Loopback } {
+                assert statuses(forged)? == (401u16, 401u16, 200u16)
+            }
+        }
+        provide { NodeAuthMiddlewareApp("", true) } {
+            provide { http.Call.Loopback } {
+                assert statuses(forged)? == (200u16, 200u16, 200u16)
+            }
+        }
+    }
+}
+
+priv fn run_tool(name: str, args_json: str) -> ToolExecReply needs { NodeApi } {
+    NodeApi.tool_exec(ToolExecReq { id: "t", name: name.clone(), args_json: args_json.clone() })
+}
+
+test "file endpoints and tools refuse symlink, prefix and '..' escapes from the node root" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("falq-node-root")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("root")?
+        let sibling = tmp.join("root2")?
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all(sibling)?
+        std.sys.write_text("${root}/in.txt", "inside")?
+        std.sys.write_text("${sibling}/secret.txt", "TOPSECRET")?
+        std.sys.Fs.symlink("${sibling}/secret.txt", "${root}/link")?
+        std.sys.Fs.symlink("${sibling}/planted.txt", "${root}/dangling")?
+        std.sys.Fs.symlink(sibling, "${root}/dirlink")?
+        provide { NodeApiLive(root, agent.sanitized_child_env()) } {
+            let escapes = [
+                "${root}/link",
+                "link",
+                "${root}/dangling",
+                "${root}/dirlink/secret.txt",
+                "${root}/dirlink/new.txt",
+                "${sibling}/secret.txt",
+                "${root}/../root2/secret.txt",
+                "../root2/secret.txt",
+                "/etc/passwd",
+            ]
+            for p in escapes {
+                let read = NodeApi.fs_read(ReadReq { path: p.clone() })
+                assert !read.ok && read.content.is_empty() && read.error.contains("outside")
+                let write = NodeApi.fs_write(WriteReq { path: p.clone(), content: "pwned" })
+                assert !write.ok && write.error.contains("outside")
+                assert run_tool("read_file", "{\"path\":\"${p}\"}").error.contains("outside")
+                assert run_tool("write_file", "{\"path\":\"${p}\",\"content\":\"pwned\"}").error.contains("outside")
+                assert run_tool("edit_file", "{\"path\":\"${p}\",\"old_str\":\"TOP\",\"new_str\":\"x\"}").error.contains("outside")
+            }
+            for d in ["dirlink", "..", "/etc", sibling.clone()] {
+                assert run_tool("bash", "{\"command\":\"pwd\",\"cwd\":\"${d}\"}").error.contains("outside")
+                assert run_tool("glob", "{\"dir\":\"${d}\"}").error.contains("outside")
+                assert run_tool("grep", "{\"dir\":\"${d}\",\"pattern\":\"TOP\"}").error.contains("outside")
+                assert run_tool("fuzzy_find", "{\"dir\":\"${d}\",\"query\":\"s\"}").error.contains("outside")
+            }
+            // Neither a repeated key, a mistyped argument nor an unreadable one gets around the check.
+            assert run_tool("read_file", "{\"path\":\"in.txt\",\"path\":\"/etc/passwd\"}").error.contains("outside")
+            assert run_tool("read_file", "{\"path\":\"/etc/passwd\",\"path\":\"in.txt\"}").error.contains("outside")
+            assert !run_tool("glob", "{\"dir\":7}").ok
+            assert !run_tool("glob", "{\"max_results\":\"x\"}").ok
+            assert !run_tool("glob", "nope").ok
+            assert std.sys.Fs.read_text("${sibling}/secret.txt")? == "TOPSECRET"
+            assert !std.sys.Fs.exists("${sibling}/planted.txt")? && !std.sys.Fs.exists("${sibling}/new.txt")?
+
+            // Inside the root, relative paths and new files work, and tools start in the root.
+            let real_root = std.sys.Fs.resolve(root)?
+            assert NodeApi.fs_read(ReadReq { path: "in.txt" }).content == "inside"
+            assert NodeApi.fs_write(WriteReq { path: "${root}/fresh.txt", content: "new" }).ok
+            assert run_tool("read_file", "{\"path\":\"fresh.txt\"}").output == "new"
+            assert run_tool("bash", "{\"command\":\"pwd\"}").output.trim() == real_root
+            assert run_tool("glob", "{}").output == "${real_root}/fresh.txt\n${real_root}/in.txt"
+            let hits = run_tool("grep", "{\"pattern\":\"inside|TOPSECRET\",\"max_matches\":5}")
+            assert hits.output == "${real_root}/in.txt:1:inside"
+        }
+    }
+}
+
+test "tool_exec bash does not see the daemon's secrets" {
+    provide { std.sys.Host } {
+        provide { NodeApiLive("", agent.sanitized_child_env()) } {
+            let out = run_tool("bash", "{\"command\":\"env\"}").output
+            assert out.contains("PATH=") && out.contains("HOME=") && foreign_env_names(out).is_empty()
+        }
+    }
+}
+
+test "parse_node_args separates options from positional arguments and refuses unknown ones" {
+    let ok = parse_node_args(["--token-file", "/run/tok", "--connect", "https://p", "m1", "--insecure-no-auth"])
+    assert ok == .Ok(NodeArgs { rest: ["--connect", "https://p", "m1"], token_file: "/run/tok", insecure_no_auth: true })
+    assert parse_node_args(["4244", "--join", "https://p", "m1", "legacy"]) == .Ok(NodeArgs { rest: ["4244", "--join", "https://p", "m1", "legacy"] })
+    assert parse_node_args(["--token"]).is_err()
+    assert parse_node_args(["--token-file", "--connect"]).is_err()
+    assert parse_node_args(["--insecure-noauth"]) == .Err("unknown option --insecure-noauth")
+}
+
+test "resolve_node_token prefers --token-file, then FALQ_NODE_TOKEN, then argv" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null } {
+        std.sys.write_text("/tok", "  from-file\n")?
+        std.sys.write_text("/empty", "\n")?
+        assert resolve_node_token(NodeArgs {}, "") == .Ok("")
+        assert resolve_node_token(NodeArgs {}, "positional") == .Ok("positional")
+        assert resolve_node_token(NodeArgs { token: "flag" }, "positional") == .Ok("flag")
+        std.sys.Env.Test.set("FALQ_NODE_TOKEN", "from-env")
+        assert resolve_node_token(NodeArgs { token: "flag" }, "") == .Ok("from-env")
+        assert resolve_node_token(NodeArgs { token: "flag", token_file: "/tok" }, "") == .Ok("from-file")
+        assert resolve_node_token(NodeArgs { token_file: "/empty" }, "") == .Err("token file /empty is empty")
+        assert resolve_node_token(NodeArgs { token_file: "/missing" }, "") == .Err("cannot read token file /missing")
+    }
+}
+
+test "NodeAuthMiddlewareApp accepts only node-scoped tokens of the primary or this machine" {
+    provide { std.sys.Host, NodeApiLive("", []), NodeApi.App } {
+        let secret = "node-test-hs256-secret-32-bytes!"
+        let now_sec = std.sys.Clock.wall().ns / 1000000000i64
+        // Subject, scope, status on a node named vps-1, status on a node without a machine id.
+        let cases: Vec<(str, str, u16, u16)> = [
+            ("falq-primary", "node", 200u16, 200u16),
+            ("vps-1", "node", 200u16, 403u16),
+            ("other-machine", "node", 403u16, 403u16),
+            ("", "node", 403u16, 403u16),
+            ("falq-primary", "api", 403u16, 403u16),
+            ("falq-primary", "", 403u16, 403u16),
+            ("vps-1", "api", 403u16, 403u16),
+        ]
+        for (sub, scope_name, named, unnamed) in cases {
+            let token = store.mint_falq_jwt(secret, sub, scope_name, now_sec, 300i64)?
+            provide { NodeAuthMiddlewareApp.ForMachine(secret, false, "vps-1"), http.Call.Loopback } {
+                assert statuses(token)? == (401u16, named, 200u16)
+            }
+            provide { NodeAuthMiddlewareApp(secret, false), http.Call.Loopback } {
+                assert statuses(token)? == (401u16, unnamed, 200u16)
+            }
+            provide { NodeAuthMiddlewareApp.ForMachine(secret, false, ""), http.Call.Loopback } {
+                assert statuses(token)? == (401u16, unnamed, 200u16)
+            }
+        }
+        let expired = store.mint_falq_jwt(secret, "falq-primary", "node", now_sec - 600i64, 300i64)?
+        provide { NodeAuthMiddlewareApp.ForMachine(secret, false, "vps-1"), http.Call.Loopback } {
+            assert statuses(expired)?.1 == 401u16
+        }
+    }
+}
+
+test "parse_node_args takes --tls-cert and --tls-key only together and only with a listener" {
+    let tls_cfg = NodeTlsConfig { cert_pem_path: "/c.pem", key_pem_path: "/k.pem" }
+    assert parse_node_args(["4244", "--tls-cert", "/c.pem", "--tls-key", "/k.pem"]) == .Ok(NodeArgs { rest: ["4244"], tls: .Some(tls_cfg) })
+    assert parse_node_args(["--tls-cert", "/c.pem"]) == .Err("--tls-cert and --tls-key must be given together")
+    assert parse_node_args(["--tls-key", "/k.pem"]) == .Err("--tls-cert and --tls-key must be given together")
+    assert parse_node_args(["--tls-cert", "--tls-key", "/k.pem"]) == .Err("--tls-cert needs a value")
+    assert parse_node_args(["--connect", "https://p", "m1", "--tls-cert", "/c.pem", "--tls-key", "/k.pem"]).is_err()
+}
+
+/// PEM text of a throwaway authority and of a leaf it issued for 127.0.0.1.
+priv struct TestCerts {
+    pub ca: Vec<u8>
+    pub leaf: Vec<u8>
+    pub leaf_key: Vec<u8>
+}
+
+priv fn test_certs() -> TestCerts needs { std.sys.Clock } fails { tls.CertWriteError } {
+    let now = std.sys.Clock.wall().ns
+    let day: i64 = 86400000000000i64
+    let validity = tls.CertValidity { not_before: std.time.Timestamp { ns: now - day }, not_after: std.time.Timestamp { ns: now + day } }
+    let ca_key: [u8; 32] = [7u8; 32]
+    let leaf_key: [u8; 32] = [9u8; 32]
+    let ca = tls.cert_ca_p256(tls.CertAuthority { common_name: "falq-node test root", key: ca_key, serial: [1u8; 16], validity: validity })?
+    let leaf = tls.cert_leaf_p256("127.0.0.1", validity, ca.view_of(), ca_key, leaf_key, [2u8; 16])?
+    TestCerts { ca: tls.cert_pem(ca.view_of()), leaf: tls.cert_pem(leaf.view_of()), leaf_key: tls.p256_pkcs8_pem(leaf_key)? }
+}
+
+/// Why the pair is refused, or "" when it loads.
+priv fn tls_refusal(cert: str, key: str) -> str needs { std.sys.Fs } {
+    try {
+        let cfg = load_node_tls_config(cert, key)?
+        tls.ServerConfig.wipe(move cfg)
+        ""
+    } catch {
+        NodeTlsError { message } => message
+    }
+}
+
+test "load_node_tls_config takes a matching pair and names what is wrong with any other" {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
+        let certs = test_certs()?
+        std.sys.Fs.write("/cert.pem", certs.leaf)?
+        std.sys.Fs.write("/key.pem", certs.leaf_key)?
+        std.sys.Fs.write("/other-key.pem", tls.p256_pkcs8_pem([3u8; 32])?)?
+        std.sys.write_text("/junk.pem", "not pem")?
+        assert tls_refusal("/cert.pem", "/key.pem") == ""
+        assert tls_refusal("/missing.pem", "/key.pem").starts_with("cannot read TLS certificate /missing.pem")
+        assert tls_refusal("/cert.pem", "/missing.pem").starts_with("cannot read TLS private key /missing.pem")
+        assert tls_refusal("/junk.pem", "/key.pem").contains("/junk.pem")
+        assert tls_refusal("/cert.pem", "/junk.pem").contains("BadPem")
+        assert tls_refusal("/cert.pem", "/other-key.pem").contains("KeyMismatch")
+        assert tls_refusal("/cert.pem", "/cert.pem") != ""
+    }
+}
+
+/// Status of a GET, or 0 when no answer came back.
+priv fn https_status(url: str, token: str) -> u16 needs { http.Call } fails { http.InvalidHeader } {
+    let req = http.ClientRequest.get(url)
+    let sent = if token.is_empty() { move req } else { req.with_header("X-Falq-Token", token)? }
+    (try http.Call.execute(sent)).ok().map({ move r => r.status }) ?? 0u16
+}
+
+test "falq-node serves its authenticated API over TLS 1.3 to a client that trusts the issuer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let tmp = std.r#test.TempDir.with_prefix("falq-node-tls")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cfg = NodeTlsConfig { cert_pem_path: tmp.join("cert.pem")?, key_pem_path: tmp.join("key.pem")? }
+        let certs = test_certs()?
+        std.sys.Fs.write(cfg.cert_pem_path, certs.leaf)?
+        std.sys.Fs.write(cfg.key_pem_path, certs.leaf_key)?
+        let secret = "node-test-hs256-secret-32-bytes!"
+        let token = store.mint_falq_jwt(secret, "falq-primary", "node", std.sys.Clock.wall().ns / 1000000000i64, 300i64)?
+
+        let (bound, handle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 200u64 })?
+        defer http.ServerHandle.release(move handle)
+        let port = bound.port()
+        let opened: Result<tls.TlsServer, NodeTlsError> = try open_node_tls(cfg)
+        let .Ok(server) = move opened else {
+            http.BoundServer.close(move bound)
+            assert false
+        }
+        let (statuses, served) = scope {
+            let client = fork {
+                defer handle.shutdown()
+                let fetch_cfg = http.ClientFetchConfig { allow_private_ips: true }
+                let base = "https://127.0.0.1:${port}/node/v1"
+                let trusted: (u16, u16, u16) = provide { std.sys.TlsRoots.Test } {
+                    std.sys.TlsRoots.Test.set_pem(certs.ca.view_of())
+                    provide { http.ClientFetch(fetch_cfg), http.Call.FromClient } {
+                        (https_status("${base}/health", "") ?? 0u16, https_status("${base}/stats", "") ?? 0u16, https_status("${base}/stats", token) ?? 0u16)
+                    }
+                }
+                let untrusted: u16 = provide { std.sys.TlsRoots.Empty } {
+                    provide { http.ClientFetch(fetch_cfg), http.Call.FromClient } { https_status("${base}/health", "") ?? 0u16 }
+                }
+                (trusted.0, trusted.1, trusted.2, untrusted)
+            }
+            let ran: Option<()> = provide { NodeApiLive("", []), NodeApi.App } {
+                provide { NodeAuthMiddlewareApp(secret, false) } { try serve_node_tls(move bound, move server) }
+            }
+            (std.tasks.Task.join_ok(move client), ran.is_some())
+        }
+        assert served
+        assert statuses == (200u16, 401u16, 200u16, 0u16)
     }
 }

@@ -1,0 +1,428 @@
+/// DPOR check of what a turn holds. Runners claim a thread on a real `EventHubState`, take an agent session
+/// from an `AcpPoolState`, lease one file on a real `FileGuardState`, and give everything back, while a
+/// shutdown empties the pool at any point.
+///
+/// Each step is one critical section, so interleaving steps covers every order the locks allow. Sessions are
+/// live `std.hot` boxes without a process behind them, so a second owner, a use after close and a leak all show.
+///
+/// The explorer's closure cannot wire `AcpSessionPool`, which needs `Process`. [[SessionPoolSteps]] repeats its
+/// critical sections on the real state, and the last test holds them to the real code.
+namespace agent
+
+priv const DPOR_HARNESS: str = "h"
+priv const DPOR_THREADS: u64 = 2u64
+priv const DPOR_FILE: str = "shared.txt"
+@derive(Copy, Eq, Show)
+priv enum HoldPc { Claim, OpenSession, Lease, Commit, CloseSession, Settle, End, Done }
+
+/// A mistake in how the caller drives the real state.
+@derive(Copy, Eq, Show)
+priv enum HoldBug {
+    None
+    /// Runs the turn although `begin_turn` refused it.
+    IgnoreRefusal
+    /// Never ends its turn.
+    KeepClaim
+    /// Uses a session it left in the pool.
+    PeekSession
+    /// Returns its session a second time.
+    ReturnTwice
+    /// Forgets its session instead of returning it.
+    DropSession
+}
+
+priv struct HoldPlan {
+    /// The thread each runner works on.
+    pub threads: Vec<u64>
+    /// Whether runners claim their thread first. Without, the pool alone must keep owners apart.
+    pub claims: bool = true
+    pub leases: bool = false
+    pub shutdown: bool = false
+    pub bug: HoldBug = .None
+}
+
+@derive(Copy)
+priv struct Holder {
+    pub pc: HoldPc
+    pub thread: u64
+    pub ticket: u64 = 0u64
+    /// `std.hot` handle of the held `AcpSession`, 0 for none.
+    pub session: u64 = 0u64
+    /// Set when that session never left the pool.
+    pub peeked: bool = false
+}
+
+priv linear struct HoldWorld {
+    priv hub: EventHubState
+    priv guard: durable.FileGuardState
+    /// Every session ever made.
+    priv made_sessions: Vec<u64>
+    /// First broken invariant, empty for none.
+    priv fault: str
+}
+
+priv fn hold_thread(t: u64) -> str { "t$t" }
+
+priv fn hold_turn(actor: u64) -> str { "turn:$actor" }
+
+/// A connection whose far end is already gone.
+priv fn idle_rpc() -> StdioRpc fails { NodeTunnelError } {
+    let (link, peer) = remote_proc_pipe(1u64)
+    RemoteProcPeer.close(move peer)
+    StdioRpc.from_channel("idle", move link)?
+}
+
+/// The critical sections of [[AcpSessionPool]], with every session closed at once.
+priv layer SessionPoolSteps(pool: std.sync.Shared<std.sync.Mutex<AcpPoolState>>): AcpSessions {
+    fn checkout(thread_id: str, harness: str) -> Option<u64> {
+        std.sync.Shared.with_mutex<AcpPoolState, Option<u64>>(pool) { mut p => take_idle(mut p, thread_id, harness) }
+    }
+
+    fn checkin(thread_id: str, harness: str, handle: u64) {
+        let evicted = std.sync.Shared.with_mutex<AcpPoolState, Option<u64>>(pool) { mut p =>
+            let replaced = take_idle(mut p, thread_id, harness)
+            p.idle.push(AcpIdle { thread_id: thread_id.clone(), harness: harness.clone(), handle: handle })
+            if replaced is .None && p.idle.len() > ACP_MAX_SESSIONS { remove_idle(mut p, 0u64) } else { replaced }
+        }
+        if evicted is .Some(old) {
+            close_session(old)
+        }
+    }
+
+    fn close_thread(thread_id: str) {
+        let taken = std.sync.Shared.with_mutex<AcpPoolState, Vec<u64>>(pool) { mut p =>
+            let out: Vec<u64> = []
+            while take_idle(mut p, thread_id, "") is .Some(h) { out.push(h) }
+            out
+        }
+        for h in taken { close_session(h) }
+    }
+}
+
+/// Removes the idle session of `thread_id` and `harness`; an empty `harness` matches any.
+priv fn take_idle(mut p: AcpPoolState, thread_id: str, harness: str) -> Option<u64> {
+    for i in 0u64..p.idle.len() {
+        if p.idle[i].thread_id == thread_id && (harness.is_empty() || p.idle[i].harness == harness) {
+            return remove_idle(mut p, i)
+        }
+    }
+    .None
+}
+
+priv fn remove_idle(mut p: AcpPoolState, i: u64) -> Option<u64> {
+    if (try p.idle.remove(i)) is .Ok(it) { .Some(it.handle) } else { .None }
+}
+
+priv fn close_session(h: u64) {
+    provide { std.sys.Process.Test } { close_acp_session(h) }
+}
+
+priv fn session_live(h: u64) -> bool { std.hot.try_with_box<AcpSession, bool>(h, { _ => true }) ?? false }
+
+priv fn HoldWorld.new() -> HoldWorld needs { AcpSessions } fails { std.sys.IoError, NodeTunnelError } {
+    let hub = provide { std.sys.Random.Fixed } { EventHubState.new("dpor")? }
+    let w = HoldWorld {
+        hub: move hub,
+        guard: durable.FileGuardState.new(),
+        made_sessions: [],
+        fault: "",
+    }
+    errdefer HoldWorld.close(move w)
+    // The pool starts warm, so the first two takers already compete for one entry.
+    let session = w.make_session()?
+    AcpSessions.checkin(hold_thread(0u64), DPOR_HARNESS, session)
+    move w
+}
+
+priv fn HoldWorld.make_session(mut w: HoldWorld) -> u64 fails { NodeTunnelError } {
+    let h = make_session()?
+    w.made_sessions.push(h)
+    h
+}
+
+priv fn make_session() -> u64 fails { NodeTunnelError } {
+    let s = AcpSession { rpc: idle_rpc()?, session_id: "", cwd: "", running: std.BTreeMap.new() }
+    match std.hot.try_box_new_shared<AcpSession>(move s) {
+        .Ok(h) => h
+        .Err(back) => {
+            provide { std.sys.Process.Test } { AcpSession.close(move back) }
+            fail NodeTunnelError { message: "no slot for a session" }
+        }
+    }
+}
+
+/// Keeps the first fault only: later ones follow from it.
+priv fn HoldWorld.require(mut w: HoldWorld, ok: bool, fault: str) {
+    if !ok && w.fault.is_empty() {
+        w.fault = fault.clone()
+    }
+}
+
+priv fn HoldWorld.close(move w: HoldWorld) needs { AcpSessions } {
+    let HoldWorld { .. } = move w
+    for t in 0u64..DPOR_THREADS { AcpSessions.close_thread(hold_thread(t)) }
+}
+
+/// The shared object a step touches. Threads have separate turns and separate idle sessions, so only
+/// the file is contended across threads. (The session cap, which spans threads, is out of reach.)
+priv fn Holder.object(h: Holder) -> u64 {
+    match h.pc {
+        .Claim | .End => 10u64 + h.thread
+        .OpenSession | .CloseSession => 20u64 + h.thread
+        .Lease | .Commit | .Settle => 2u64
+        .Done => 0u64
+    }
+}
+
+/// Runs the next step of `actor` against the real state.
+priv fn HoldWorld.advance(mut w: HoldWorld, mut hs: Vec<Holder>, actor: u64, plan: HoldPlan) needs { AcpSessions } fails { NodeTunnelError } {
+    let h = hs[actor]
+    let thread = hold_thread(h.thread)
+    let turn = hold_turn(actor)
+    match h.pc {
+        .Claim => {
+            let got = w.hub.begin_turn(thread)
+            w.require(got.is_some() || plan.bug == .IgnoreRefusal, "refused_free_thread")
+            h.ticket = got ?? 0u64
+            for i in 0u64..hs.len() {
+                let o = hs[i]
+                w.require(i == actor || o.thread != h.thread || o.pc == .Claim || o.pc == .Done, "two_turns_on_one_thread")
+            }
+            h.pc = .OpenSession
+        }
+        .OpenSession => {
+            let idle = AcpSessions.checkout(thread, DPOR_HARNESS)
+            if plan.bug == .PeekSession && idle is .Some(s) {
+                AcpSessions.checkin(thread, DPOR_HARNESS, s)
+                h.peeked = true
+            }
+            h.session = if idle is .Some(s) { s } else { w.make_session()? }
+            w.require(session_live(h.session), "closed_session_checked_out")
+            for i in 0u64..hs.len() {
+                w.require(i == actor || hs[i].session != h.session, "session_checked_out_twice")
+            }
+            h.pc = if plan.leases { .Lease } else { .CloseSession }
+        }
+        .Lease => {
+            // A refused write fails its tool call; the turn goes on without waiting for the file.
+            let leased = (try w.guard.begin_write(turn, DPOR_FILE, 0u64)).is_ok()
+            w.require(w.guard.writer_count(DPOR_FILE) == 1u64, "two_writers_on_one_file")
+            h.pc = if leased { .Commit } else { .CloseSession }
+        }
+        .Commit => {
+            w.require((try w.guard.commit_write(turn, DPOR_FILE, 0u64)).is_ok(), "lease_lost")
+            h.pc = .CloseSession
+        }
+        .CloseSession => {
+            w.require(session_live(h.session), "session_closed_in_use")
+            if !h.peeked && plan.bug != .DropSession {
+                AcpSessions.checkin(thread, DPOR_HARNESS, h.session)
+            }
+            if plan.bug == .ReturnTwice {
+                AcpSessions.checkin(thread, DPOR_HARNESS, h.session)
+            }
+            h.session = 0u64
+            h.pc = if plan.leases { .Settle } else if plan.claims { .End } else { .Done }
+        }
+        .Settle => {
+            w.guard.release_turn(turn)
+            h.pc = if plan.claims { .End } else { .Done }
+        }
+        .End => {
+            if plan.bug != .KeepClaim {
+                w.hub.end_turn(thread, h.ticket)
+            }
+            h.pc = .Done
+        }
+        .Done => {}
+    }
+    hs[actor] = h
+}
+
+/// What a shutdown touches: it ends the idle sessions of thread 0.
+priv const SHUTDOWN_OBJECT: u64 = 20u64
+
+priv fn hold_event(actor: u16, obj: u64) -> verify.ConcEvent {
+    verify.ConcEvent { actor: actor, obj: obj, access: .Rmw, site: 0u32, value: 0u64, progress: 0u64 }
+}
+
+/// Replays one schedule of `plan` on fresh state. `AcpSessions` has to start empty and ends empty.
+priv fn hold_run(plan: HoldPlan, prefix: Vec<u16>) -> verify.ConcRunResult needs { AcpSessions } {
+    let out = verify.ConcRunResult { events: [], choices: [], enabled_at: [], end: .Ok }
+    let broke = try {
+        hold_schedule(plan, prefix, mut out)?
+        ""
+    } catch {
+        std.sys.IoError { .. } => "no randomness for the hub"
+        NodeTunnelError { message } => message
+    }
+    if !broke.is_empty() {
+        out.end = .Failed { tag: "harness", message: broke }
+    }
+    out
+}
+
+priv fn hold_schedule(plan: HoldPlan, prefix: Vec<u16>, mut out: verify.ConcRunResult) needs { AcpSessions } fails { std.sys.IoError, NodeTunnelError } {
+    let w = HoldWorld.new()?
+    let hs: Vec<Holder> = []
+    for t in plan.threads {
+        hs.push(Holder { pc: if plan.claims { .Claim } else { .OpenSession }, thread: t })
+    }
+    let sweeper = hs.len().to_u16()
+    let sweeping = plan.shutdown
+    let broke: Option<NodeTunnelError> = .None
+    while w.fault.is_empty() && broke is .None {
+        let enabled: Vec<u16> = []
+        let blocked: Vec<verify.ConcEvent> = []
+        for i in 0u64..hs.len() {
+            let h = hs[i]
+            if h.pc == .Claim && plan.bug != .IgnoreRefusal && claim_of(w.hub, hold_thread(h.thread)).ticket != 0u64 {
+                blocked.push(hold_event(i.to_u16(), h.object()))
+            } else if h.pc != .Done {
+                enabled.push(i.to_u16())
+            }
+        }
+        if sweeping {
+            enabled.push(sweeper)
+        }
+        if enabled.is_empty() {
+            w.require(blocked.is_empty(), "deadlock")
+            out.pending = blocked
+            break
+        }
+        let n = out.choices.len()
+        let actor = if n < prefix.len() && enabled.contains(prefix[n]) {
+            prefix[n]
+        } else if n > 0u64 && enabled.contains(out.choices[n - 1u64]) {
+            out.choices[n - 1u64]
+        } else {
+            enabled[0]
+        }
+        out.choices.push(actor)
+        out.enabled_at.push(enabled)
+        if actor == sweeper {
+            out.events.push(hold_event(actor, SHUTDOWN_OBJECT))
+            AcpSessions.close_thread(hold_thread(0u64))
+            sweeping = false
+        } else {
+            out.events.push(hold_event(actor, hs[actor.to_u64()].object()))
+            broke = (try w.advance(mut hs, actor.to_u64(), plan)).err()
+        }
+    }
+    w.require(w.hub.turns.is_empty(), "turn_left_claimed")
+    w.require(w.guard.lease_count() == 0u64, "lease_left_held")
+    // A finished run left everything with the pool, so closing it must close all that was ever made.
+    let fault = w.fault.clone()
+    let sessions = w.made_sessions.clone()
+    HoldWorld.close(move w)
+    if fault.is_empty() {
+        for s in sessions { if session_live(s) { fault = "session_leaked" } }
+    }
+    // What a runner still holds when a schedule stops early.
+    for h in hs { close_session(h.session) }
+    if broke is .Some(e) { fail e }
+    if !fault.is_empty() {
+        out.end = .Failed { tag: fault.clone(), message: "after ${out.choices.len()} steps" }
+    }
+}
+
+priv fn hold_verdict(plan: HoldPlan) -> verify.ConcVerdict {
+    let bounds = verify.ConcConfig { max_actors: 4u16, max_preemptions: 64u32, max_schedules: 100000u64, max_steps: 64u64 }
+    verify.explore_dpor(bounds) { p =>
+        let pool = std.sync.Shared.new_mutex<AcpPoolState>(AcpPoolState.new())
+        defer { std.sync.Shared.release_mutex_with<AcpPoolState>(move pool, { move st => st.drop_empty() }) }
+        provide { SessionPoolSteps(pool) } { hold_run(plan, p) }
+    }
+}
+
+test "DPOR proves turns on one thread exclude each other and never deadlock, share or leak what they hold" {
+    let v = hold_verdict(HoldPlan { threads: [0u64, 0u64, 1u64], leases: true })
+    assert v is .Proved { schedules, .. } && schedules > 10u64
+}
+
+test "DPOR proves two threads racing for one file, with a shutdown at any point, close everything once" {
+    let v = hold_verdict(HoldPlan { threads: [0u64, 1u64], leases: true, shutdown: true })
+    assert v is .Proved { schedules, .. } && schedules > 10u64
+}
+
+test "DPOR proves the pool alone never checks a session out twice, even when no turn claim guards them" {
+    let v = hold_verdict(HoldPlan { threads: [0u64, 0u64], claims: false, shutdown: true })
+    assert v is .Proved { schedules, .. } && schedules > 10u64
+}
+
+test "the DPOR harness finds each kind of misuse" {
+    let same: Vec<u64> = [0u64, 0u64]
+    let cases: Vec<(HoldPlan, str)> = [
+        (HoldPlan { threads: same.clone(), bug: .IgnoreRefusal }, "two_turns_on_one_thread"),
+        (HoldPlan { threads: same.clone(), bug: .KeepClaim }, "deadlock"),
+        (HoldPlan { threads: same.clone(), claims: false, bug: .PeekSession }, "session_checked_out_twice"),
+        (HoldPlan { threads: same.clone(), shutdown: true, bug: .PeekSession }, "session_closed_in_use"),
+        (HoldPlan { threads: same.clone(), bug: .ReturnTwice }, "closed_session_checked_out"),
+        (HoldPlan { threads: same.clone(), bug: .DropSession }, "session_leaked"),
+    ]
+    for (plan, tag) in cases {
+        let v = hold_verdict(plan)
+        assert v is .Failed { failure } && failure.tag == tag
+    }
+}
+
+/// Runs the operations `code` spells in base 6 and records, after each, the answer, who is idle and who is
+/// alive. Sessions are named by the order they were made in, so two pools compare.
+priv fn session_trace(pool: std.sync.Shared<std.sync.Mutex<AcpPoolState>>, code: u64, crowd: u64) -> Vec<str> needs { AcpSessions } fails { NodeTunnelError } {
+    let made: Vec<u64> = []
+    let held: Vec<u64> = []
+    let out: Vec<str> = []
+    for i in 0u64..crowd {
+        made.push(make_session()?)
+        AcpSessions.checkin("crowd$i", DPOR_HARNESS, made[i])
+    }
+    let rest = code
+    for _ in 0u64..4u64 {
+        let thread = hold_thread(rest % 2u64)
+        let answer = ""
+        match rest / 2u64 % 3u64 {
+            0 => if AcpSessions.checkout(thread, DPOR_HARNESS) is .Some(h) {
+                answer = "${made.index_of(h) ?? 99u64}"
+                held.push(h)
+            }
+            1 => {
+                let h = held.pop() ?? 0u64
+                if h == 0u64 {
+                    h = make_session()?
+                    made.push(h)
+                }
+                AcpSessions.checkin(thread, DPOR_HARNESS, h)
+            }
+            _ => AcpSessions.close_thread(thread)
+        }
+        rest /= 6u64
+        let line = "got $answer idle"
+        let idle = std.sync.Shared.with_mutex<AcpPoolState, Vec<u64>>(pool) { mut p => p.idle.map { it => it.handle } }
+        for h in idle {
+            line.push(" ${made.index_of(h) ?? 99u64}")
+        }
+        line.push(" live")
+        for i in 0u64..made.len() {
+            if session_live(made[i]) { line.push(" $i") }
+        }
+        out.push(line)
+    }
+    for h in held { close_session(h) }
+    std.sync.Shared.with_mutex<AcpPoolState, ()>(pool) { mut p =>
+        for it in p.idle { close_session(it.handle) }
+        p.idle.clear()
+    }
+    out
+}
+
+test "SessionPoolSteps does what AcpSessionPool does in every sequence of four operations, also at the session cap" {
+    let pool = std.sync.Shared.new_mutex<AcpPoolState>(AcpPoolState.new())
+    defer { std.sync.Shared.release_mutex_with<AcpPoolState>(move pool, { move st => st.drop_empty() }) }
+    for crowd in [0u64, ACP_MAX_SESSIONS - 1u64] {
+        for code in 0u64..1296u64 {
+            let real = provide { std.sys.Process.Test } { provide { AcpSessionPool(pool) } { session_trace(pool, code, crowd)? } }
+            let steps = provide { SessionPoolSteps(pool) } { session_trace(pool, code, crowd)? }
+            assert real == steps
+        }
+    }
+}

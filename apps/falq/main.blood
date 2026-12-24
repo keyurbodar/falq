@@ -1,3 +1,4 @@
+/// The `falq` command: `main` picks the subcommand.
 namespace falq
 
 priv layer LocalTools: agent.ToolRunner needs { std.sys.Fs, std.sys.Process } {
@@ -6,555 +7,106 @@ priv layer LocalTools: agent.ToolRunner needs { std.sys.Fs, std.sys.Process } {
     }
 }
 
-priv fn run_routine_tick(
-    shared: std.sync.Shared<std.sync.Mutex<store.Store>>,
-    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
-    last_routine_tick: std.sync.Shared<std.sync.Atomic<u64>>,
-    now_ms: u64,
-) needs { std.sys.Fs, std.sys.Clock } {
-    let prev = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(last_routine_tick, |a: std.sync.Atomic<u64>| -> u64 {
-        a.load(std.sync.Ordering.Relaxed)
-    })
-    if now_ms < prev + 60000u64 {
-        return
+/// The configured model chain, primary first.
+priv fn llm_endpoints(cfg: store.Config, session_id: str) -> Vec<agent.LlmEndpoint> {
+    let out: Vec<agent.LlmEndpoint> = []
+    for ep in cfg.resolve_endpoint_chain() {
+        let built = agent.endpoint_from_resolved(ep, session_id, cfg.agent.reasoning_effort)
+        built.pricing_overrides = cfg.pricing.clone()
+        out.push(built)
     }
-    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(last_routine_tick, |a: std.sync.Atomic<u64>| {
-        a.store(now_ms, std.sync.Ordering.Relaxed)
-    })
-    let rs = std.sync.Shared.with_mutex<store.Store, Vec<store.RoutineRow>>(shared, |mut s: store.Store| -> Vec<store.RoutineRow> {
-        try {
-            s.list_routines()?
-        } catch {
-            err => {
-                let _ = err
-                []
-            }
-        }
-    })
-    for r in rs {
-        if r.enabled && agent.routine_is_due(r.schedule, now_ms) {
-            let rst = durable.RoutineState.new(3u64)
-            if !r.last_hash.is_empty() {
-                let prev_h = std.num.parse_u64(r.last_hash) ?? 0u64
-                rst.last_hash = prev_h
-            }
-            let ev = agent.evaluate_routine_watch(mut rst, r.prompt)
-            let next_hash = "${ev.content_hash}"
-            let ev_name = if ev.should_fire { "routine_fired" } else { "routine_quiet" }
-            std.sync.Shared.with_mutex<agent.EventHubState, ()>(hub, |mut st: agent.EventHubState| {
-                st.push_frame("routine:${r.id}", ev_name, "{\"routine_id\":\"${r.id}\",\"fired\":${ev.should_fire}}")
-            })
-            let _ = std.sync.Shared.with_mutex<store.Store, bool>(shared, |mut s: store.Store| -> bool {
-                try {
-                    s.upsert_routine(store.RoutineRow {
-                        id: r.id.clone(),
-                        name: r.name.clone(),
-                        schedule: r.schedule.clone(),
-                        machine_id: r.machine_id.clone(),
-                        prompt: r.prompt.clone(),
-                        last_hash: next_hash.clone(),
-                        enabled: r.enabled,
-                        consecutive_failures: r.consecutive_failures,
-                        updated_at: now_ms.to_i64(),
-                    })?
-                    true
-                } catch {
-                    err => {
-                        let _ = err
-                        false
-                    }
-                }
-            })
+    out
+}
+
+/// The configured database, vault and secrets of a server or an ask on `port`.
+priv fn falq_settings(port: u16, cfg: store.Config, db_path: str) -> ServeSettings needs { std.sys.Env, std.sys.Random } {
+    ServeSettings {
+        port: port,
+        access_key: std.sys.Env.var("FALQ_ACCESS_KEY") ?? "",
+        jwt_secret: resolve_jwt_secret(),
+        vault_key: resolve_vault_key_bytes(),
+        config: cfg.clone(),
+        db_path: db_path.clone(),
+        config_path: falq_config_path(),
+    }
+}
+
+/// Says why a run on `run_falq` ended early, and answers the exit status.
+priv fn run_status(ran: Result<bool, str>) -> u8 needs { std.sys.Stdio } {
+    match ran {
+        .Ok(ok) => cli_status(ok)
+        .Err(why) => {
+            std.sys.Stdio.eprintln("falq: ${why}")
+            1u8
         }
     }
 }
 
-priv fn recover_incomplete_turns_on_boot(
-    shared: std.sync.Shared<std.sync.Mutex<store.Store>>,
-    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
-) -> u64 needs { std.sys.Fs, std.sys.Clock, agent.Llm, agent.ToolRunner } {
-    let incomplete = std.sync.Shared.with_mutex<store.Store, Vec<store.DurableTurnRow>>(shared, |mut s: store.Store| -> Vec<store.DurableTurnRow> {
-        try {
-            s.list_incomplete_turns()?
-        } catch {
-            err => {
-                let _ = err
-                []
-            }
-        }
-    })
-    let recovered: u64 = 0u64
-    for row in incomplete {
-        let now_ms = std.sys.Clock.wall().ns / 1000000i64
-        let wf = durable.Workflow.new(row.id.clone(), if row.max_attempts > 0i64 { row.max_attempts.to_u64() } else { 3u64 })
-        wf.recovery_attempts = if row.attempts > 0i64 { row.attempts.to_u64() } else { 0u64 }
-        if !wf.recover_after_crash() {
-            let _ = std.sync.Shared.with_mutex<store.Store, bool>(shared, |mut s: store.Store| -> bool {
-                try {
-                    s.upsert_durable_turn(store.DurableTurnRow {
-                        id: row.id.clone(),
-                        thread_id: row.thread_id.clone(),
-                        op_id: row.op_id.clone(),
-                        phase: "max_recovery_exceeded",
-                        prompt: row.prompt.clone(),
-                        attempts: row.attempts,
-                        max_attempts: row.max_attempts,
-                        error_msg: "exceeded max crash recovery attempts",
-                        created_at: row.created_at,
-                        updated_at: now_ms,
-                    })?
-                    true
-                } catch {
-                    err => {
-                        let _ = err
-                        false
-                    }
-                }
-            })
-            continue
-        }
-        let next_attempts = wf.recovery_attempts.to_i64()
-        let req = agent.TurnRequest {
-            thread_id: row.thread_id.clone(),
-            model: "",
-            system_prompt: "You are Falq, recovering an interrupted durable turn.",
-            prompt: row.prompt.clone(),
-            interaction_mode: "default",
-            max_steps: 8u64,
-        }
-        let empty_hist: Vec<agent.Message> = []
-        let replay_res: Result<agent.TurnOutcome, agent.LlmError> = provide { agent.HubEventSink(row.thread_id.clone(), hub), SqliteStepStore(shared) } {
-            try agent.run_turn_durable(req, row.id.clone(), empty_hist.view_of())
-        }
-        let end_ms = std.sys.Clock.wall().ns / 1000000i64
-        match replay_res {
-            .Ok(out) => {
-                recovered += 1u64
-                let _ = std.sync.Shared.with_mutex<store.Store, bool>(shared, |mut s: store.Store| -> bool {
-                    try {
-                        s.upsert_durable_turn(store.DurableTurnRow {
-                            id: row.id.clone(),
-                            thread_id: row.thread_id.clone(),
-                            op_id: row.op_id.clone(),
-                            phase: "done",
-                            prompt: row.prompt.clone(),
-                            attempts: next_attempts,
-                            max_attempts: row.max_attempts,
-                            result_text: out.text.clone(),
-                            created_at: row.created_at,
-                            updated_at: end_ms,
-                        })?
-                        true
-                    } catch {
-                        err => {
-                            let _ = err
-                            false
-                        }
-                    }
-                })
-            }
-            .Err(err) => {
-                let _ = std.sync.Shared.with_mutex<store.Store, bool>(shared, |mut s: store.Store| -> bool {
-                    try {
-                        s.upsert_durable_turn(store.DurableTurnRow {
-                            id: row.id.clone(),
-                            thread_id: row.thread_id.clone(),
-                            op_id: row.op_id.clone(),
-                            phase: "failed",
-                            prompt: row.prompt.clone(),
-                            attempts: next_attempts,
-                            max_attempts: row.max_attempts,
-                            error_msg: err.message.clone(),
-                            created_at: row.created_at,
-                            updated_at: end_ms,
-                        })?
-                        true
-                    } catch {
-                        err2 => {
-                            let _ = err2
-                            false
-                        }
-                    }
-                })
-            }
-        }
+/// `falq serve [port]`
+priv fn run_serve(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, pty.PtySys, std.os.Libc } {
+    let port: u16 = if args.is_empty() { 4243u16 } else { (std.num.parse_u64(args[0]) ?? 4243u64).to_u16() }
+    let db_path = falq_db_path()
+    if !cli_print("falq serving on 127.0.0.1:${port} (db=${db_path})\n") {
+        return 1u8
     }
-    recovered
+    let .Some(cfg) = cli_load_config() else { return 1u8 }
+    run_status(try {
+        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open(db_path)?)
+        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared) { move s => s.close() } }
+        serve_falq(falq_settings(port, cfg, db_path), shared)?
+        .Ok(true)
+    } catch {
+        std.sys.IoError { path, .. } => .Err("cannot serve (${path})")
+        http.WorkerLimitExceeded { requested, limit } => .Err("not enough worker threads: need ${requested}, have ${limit}")
+        _ => .Err("cannot open the database ${db_path}")
+    })
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, pty.PtySys, std.os.Libc } {
         let args = std.os.args()
-        if args.len() > 0u64 && args[0] == "serve" {
-            let port: u16 = if args.len() > 1u64 {
-                let parsed = std.num.parse_u64(args[1]) ?? 4243u64
-                parsed.to_u16()
-            } else {
-                4243u16
-            }
-            let db_path = std.sys.Env.var("FALQ_DB") ?? ".falq.db"
-            try {
-                let _ = std.sys.Stdio.write_out("falq serving on 127.0.0.1:${port} (db=${db_path})\n")?
+        let rest = if args.len() > 1u64 { args.slice(1u64, args.len()) } else { [] }
+        if args.is_empty() {
+            return boot_check()
+        }
+        match args[0] {
+            "serve" => run_serve(rest.view_of())
+            "ask" => run_cli_ask(rest.view_of())
+            "bench" => run_bench(if rest.is_empty() { "." } else { rest[0] })
+            "doctor" => run_doctor(cli_has_flag(rest.view_of(), "--json"))
+            "config" => run_cli_config(rest.view_of())
+            "harnesses" => run_cli_harnesses(rest.view_of())
+            "skills" => run_cli_skills(rest.view_of())
+            "ext" => run_cli_ext(rest.view_of())
+            "models" => run_cli_models(rest.view_of())
+            "mcp" => run_cli_mcp(rest.view_of())
+            "vault" => run_cli_vault(rest.view_of())
+            "status" => run_status(try {
+                .Ok(cli_print("${std.json.encode(store.git_summary(if rest.is_empty() { "." } else { rest[0] })?)}\n"))
             } catch {
-                std.sys.IoError { .. } => {
-                    std.sys.Stdio.eprintln("stdio write error")
-                    return 1u8
-                }
-            }
-            let db_res = try {
-                let db = store.Store.open(db_path)?
-                let shared = std.sync.Shared.new_mutex<store.Store>(move db)
-                defer {
-                    std.sync.Shared.release_mutex_with<store.Store>(move shared, |move s: store.Store| {
-                        s.close()
-                    })
-                }
-                try {
-                    let home = std.sys.Env.var("HOME") ?? ""
-                    let cfg_path = std.sys.Env.var("FALQ_CONFIG") ?? "${home}/.config/kiko-preview/config.toml"
-                    let cfg_opt: Option<store.Config> = try {
-                        .Some(store.Config.load_file(cfg_path)?)
-                    } catch {
-                        std.sys.IoError { .. } => .None
-                        std.Malformed { .. } => .None
-                        toml.Error { .. } => .None
-                    }
-                    let llm_ep = if cfg_opt is .Some(c) {
-                        if c.resolve_endpoint("") is .Some(ep) {
-                            agent.LlmEndpoint {
-                                base_url: ep.base_url,
-                                api_key: ep.api_key,
-                                model: ep.model,
-                                session_header: ep.session_header,
-                                session_id: "falq-server-session",
-                                enable_tools: true,
-                            }
-                        } else {
-                            agent.LlmEndpoint { base_url: "", api_key: "", model: "" }
-                        }
-                    } else {
-                        agent.LlmEndpoint { base_url: "", api_key: "", model: "" }
-                    }
-                    let vkey = resolve_vault_key_bytes()
-                    let jsec = resolve_jwt_secret()
-                    let access_key = std.sys.Env.var("FALQ_ACCESS_KEY") ?? ""
-                    let limiter = std.sync.Shared.new_mutex<ratelimit.Limiter>(store.new_api_limiter(200u64, 400u64))
-                    defer { std.sync.Shared.release_mutex<ratelimit.Limiter>(move limiter) }
-                    let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new()?)
-                    defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
-                    let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new()?)
-                    defer {
-                        provide { pty.PtySys, std.os.Libc } {
-                            std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, |move t: agent.TerminalHubState| {
-                                t.close_all()
-                            })
-                        }
-                    }
-                    let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(6u64)?)
-                    defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
-                    let pending_on_boot = std.sync.Shared.with_mutex<store.Store, u64>(shared, |mut s: store.Store| -> u64 {
-                        try {
-                            let inc = s.list_incomplete_turns()?
-                            inc.len()
-                        } catch {
-                            err => {
-                                let _ = err
-                                0u64
-                            }
-                        }
-                    })
-                    let boot_ns = std.sys.Clock.wall().ns
-                    let inotify_ok = check_linux_inotify_ready()
-                    std.sys.Stdio.eprintln(format_structured_log(
-                        .Info,
-                        "falq server starting on port ${port} (pending_turns=${pending_on_boot}, inotify=${inotify_ok})",
-                        "falq.serve",
-                        boot_ns,
-                    ))
-                    let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
-                    let last_routine_tick = std.sync.Shared.new_atomic<u64>(0u64)
-                    defer { std.sync.Shared.release_atomic<u64>(move last_routine_tick) }
-                    let m = FalqMetrics.new(inotify_ok)
-                    defer { FalqMetrics.close(move m) }
-                    provide { std.tasks.PoolTasks, pty.PtySys, std.os.Libc, http.DnsLookup, http.ClientFetch(fetch_cfg), http.Call.FromClient, agent.OpenAiLlm(llm_ep), LocalTools, FalqApiLive(shared, vkey, jsec, hub, terms, subagents), FalqApi.App } {
-                        if pending_on_boot > 0u64 {
-                            let rec_n = recover_incomplete_turns_on_boot(shared, hub)
-                            std.sys.Stdio.eprintln(format_structured_log(
-                                .Info,
-                                "falq boot crash recovery replayed ${rec_n}/${pending_on_boot} durable turn(s)",
-                                "falq.recovery",
-                                std.sys.Clock.wall().ns,
-                            ))
-                        }
-                        provide { FalqMiddlewareApp(access_key, jsec, limiter, hub, m) } {
-                            http.serve_with(port, http.ServeOptions {}, |now_ms: u64| -> http.TickAction {
-                                run_routine_tick(shared, hub, last_routine_tick, now_ms)
-                                http.TickAction.Continue
-                            })?
-                        }
-                    }
-                    true
-                } catch {
-                    std.sys.IoError { .. } => {
-                        std.sys.Stdio.eprintln("http serve io error")
-                        false
-                    }
-                    rc => {
-                        std.sys.Stdio.eprintln(std.text.show(rc))
-                        false
-                    }
-                }
+                std.sys.IoError { path, .. } => .Err("cannot run git (${path})")
+                err => .Err(std.text.show(err))
+            })
+            "branches" | "log" => run_status(try {
+                let cmd_id = if args[0] == "branches" { "core:git.branches" } else { "core:git.log" }
+                .Ok(cli_print("${agent.exec_builtin_command(cmd_id, if rest.is_empty() { "." } else { rest[0] })?}\n"))
             } catch {
-                e => {
-                    let _ = e
-                    std.sys.Stdio.eprintln("falq store open error")
-                    false
-                }
-            }
-            if db_res { return 0u8 } else { return 1u8 }
+                agent.CommandError { id: _, message } => .Err(message)
+            })
+            _ => boot_check()
         }
+    }
+}
 
-        if args.len() > 0u64 && args[0] == "ask" {
-            let prompt = if args.len() > 1u64 { args[1].clone() } else { "Say hi in 5 words." }
-            let home = std.sys.Env.var("HOME") ?? ""
-            let cfg_path = std.sys.Env.var("FALQ_CONFIG") ?? "${home}/.config/kiko-preview/config.toml"
-            let ok_ask = provide { http.Client.Host, http.Call.FromClient } {
-                try {
-                    let cfg = store.Config.load_file(cfg_path)?
-                    let ep_opt = cfg.resolve_endpoint("")
-                    if ep_opt is .Some(ep) {
-                        let llm_ep = agent.LlmEndpoint {
-                            base_url: ep.base_url.clone(),
-                            api_key: ep.api_key.clone(),
-                            model: ep.model.clone(),
-                            session_header: ep.session_header.clone(),
-                            session_id: "falq-cli-session",
-                            enable_tools: true,
-                        }
-                        let req = agent.TurnRequest {
-                            thread_id: "cli-ask",
-                            model: ep.model.clone(),
-                            system_prompt: "You are Falq, a concise AI assistant running natively on Blood.",
-                            prompt: prompt,
-                            interaction_mode: "default",
-                            max_steps: 4u64,
-                        }
-                        let empty_hist: Vec<agent.Message> = []
-                        let out = provide { agent.OpenAiLlm(llm_ep), LocalTools, agent.StdoutEventSink } {
-                            agent.run_turn(req, empty_hist.view_of())?
-                        }
-                        let _ = std.sys.Stdio.write_out("usage: in=${out.usage.input_tokens} out=${out.usage.output_tokens} cache=${out.usage.cache_read_tokens} steps=${out.steps}\n")?
-                        true
-                    } else {
-                        std.sys.Stdio.eprintln("no provider endpoint resolved from ${cfg_path}")
-                        false
-                    }
-                } catch {
-                    std.sys.IoError { .. } => {
-                        std.sys.Stdio.eprintln("io error loading config or writing output")
-                        false
-                    }
-                    std.Malformed { .. } => {
-                        std.sys.Stdio.eprintln("config file is not valid utf-8")
-                        false
-                    }
-                    agent.LlmError { status, message } => {
-                        std.sys.Stdio.eprintln("llm error (${status}): ${message}")
-                        false
-                    }
-                    err => {
-                        std.sys.Stdio.eprintln(std.text.show(err))
-                        false
-                    }
-                }
-            }
-            if ok_ask { return 0u8 } else { return 1u8 }
-        }
-
-        if args.len() > 0u64 && args[0] == "bench" {
-            let repo_dir = if args.len() > 1u64 { args[1].clone() } else { "." }
-            let ok_bench = try {
-                let db = store.Store.open_memory()?
-                defer { db.close() }
-                db.upsert_thread(store.ThreadRow {
-                    id: "bench-thr",
-                    title: "Bench",
-                    cwd: repo_dir.clone(),
-                    model: "opencode-go/muse-ember-1.1",
-                    harness: "adk",
-                    machine_id: "local",
-                    interaction_mode: "default",
-                    runtime_mode: "full-access",
-                    status: "idle",
-                    brief: "",
-                    provider_session_ids_json: "{}",
-                    created_at: 1i64,
-                    updated_at: 1i64,
-                })?
-                let _ = db.get_thread("bench-thr")?
-
-                let n_fast: u64 = 10000u64
-                let t0 = std.sys.Clock.wall().ns
-                let i: u64 = 0u64
-                while i < n_fast {
-                    let _ = db.get_thread("bench-thr")?
-                    i += 1u64
-                }
-                let cache_ns = (std.sys.Clock.wall().ns - t0) / n_fast.to_i64()
-
-                let t1 = std.sys.Clock.wall().ns
-                let j: u64 = 0u64
-                while j < n_fast {
-                    let _ = agent.classify_harness_error("429", "rate limit exceeded")
-                    j += 1u64
-                }
-                let err_ns = (std.sys.Clock.wall().ns - t1) / n_fast.to_i64()
-
-                let ansi_sample = "\x1b[32mPASS\x1b[0m \x1b[1mpkg/agent\x1b[0m \x1b[90m(12ms)\x1b[0m\n"
-                let t2 = std.sys.Clock.wall().ns
-                let k: u64 = 0u64
-                while k < n_fast {
-                    let _ = agent.strip_ansi(ansi_sample)
-                    k += 1u64
-                }
-                let ansi_ns = (std.sys.Clock.wall().ns - t2) / n_fast.to_i64()
-
-                let n_med: u64 = 1000u64
-                let t3 = std.sys.Clock.wall().ns
-                let m: u64 = 0u64
-                while m < n_med {
-                    let _ = store.unified_diff(store.DiffInput {
-                        a: "line1\nline2\nline3\nline4\n",
-                        b: "line1\nline2-mod\nline3\nline4\nline5\n",
-                        label_a: "a.blood",
-                        label_b: "b.blood",
-                    })
-                    m += 1u64
-                }
-                let diff_ns = (std.sys.Clock.wall().ns - t3) / n_med.to_i64()
-
-                let t4 = std.sys.Clock.wall().ns
-                let v: u64 = 0u64
-                while v < n_med {
-                    let _ = agent.render_vt_screen("hello\r\n\x1b[31mworld\x1b[0m", 24u64, 80u64)
-                    v += 1u64
-                }
-                let vt_ns = (std.sys.Clock.wall().ns - t4) / n_med.to_i64()
-
-                let n_git: u64 = 100u64
-                let t5 = std.sys.Clock.wall().ns
-                let g: u64 = 0u64
-                while g < n_git {
-                    let _ = store.git_summary(repo_dir)?
-                    g += 1u64
-                }
-                let git_ns = (std.sys.Clock.wall().ns - t5) / n_git.to_i64()
-
-                let n_crypto: u64 = 1000u64
-                let vkey = store.derive_master_key_32("bench-master-key")
-                let vnonce = std.bytes.of_str("benchNonce12")
-                let t6 = std.sys.Clock.wall().ns
-                let c: u64 = 0u64
-                while c < n_crypto {
-                    let sealed = store.vault_seal_hex(vkey.view_of(), vnonce.view_of(), "k", "secret-token-value")?
-                    let _ = store.vault_open_hex(vkey.view_of(), vnonce.view_of(), "k", sealed)?
-                    c += 1u64
-                }
-                let vault_ns = (std.sys.Clock.wall().ns - t6) / n_crypto.to_i64()
-
-                let t7 = std.sys.Clock.wall().ns
-                let jw: u64 = 0u64
-                while jw < n_crypto {
-                    let tok = store.mint_falq_jwt("bench-jwt-secret-32-bytes-long!!", "node-1", "node", 1000i64, 600i64)?
-                    let _ = store.verify_falq_jwt(tok, "bench-jwt-secret-32-bytes-long!!", 1200i64)?
-                    jw += 1u64
-                }
-                let jwt_ns = (std.sys.Clock.wall().ns - t7) / n_crypto.to_i64()
-
-                let _ = std.sys.Stdio.write_out("BENCH_IN_PROCESS (ns/op):\n")?
-                let _ = std.sys.Stdio.write_out("  store.get_thread (W-TinyLFU hit): ${cache_ns} ns/op\n")?
-                let _ = std.sys.Stdio.write_out("  agent.classify_harness_error:     ${err_ns} ns/op\n")?
-                let _ = std.sys.Stdio.write_out("  agent.strip_ansi (pkg/ansi):      ${ansi_ns} ns/op\n")?
-                let _ = std.sys.Stdio.write_out("  store.unified_diff (pkg/diff):    ${diff_ns} ns/op\n")?
-                let _ = std.sys.Stdio.write_out("  agent.render_vt_screen (24x80):   ${vt_ns} ns/op\n")?
-                let _ = std.sys.Stdio.write_out("  store.vault AES-256-GCM rt:       ${vault_ns} ns/op\n")?
-                let _ = std.sys.Stdio.write_out("  store.jwt HS256 sign+verify:      ${jwt_ns} ns/op\n")?
-                let _ = std.sys.Stdio.write_out("  store.git_summary (pkg/git):      ${git_ns} ns/op\n")?
-                true
-            } catch {
-                std.sys.IoError { .. } => {
-                    std.sys.Stdio.eprintln("bench io error")
-                    false
-                }
-                err => {
-                    let _ = err
-                    std.sys.Stdio.eprintln("bench error")
-                    false
-                }
-            }
-            if ok_bench { return 0u8 } else { return 1u8 }
-        }
-
-        if args.len() > 0u64 && args[0] == "status" {
-            let dir = if args.len() > 1u64 { args[1].clone() } else { "." }
-            let sum_res = try {
-                let s = store.git_summary(dir)?
-                let line = std.json.encode(s)
-                let _ = std.sys.Stdio.write_out("${line}\n")?
-                true
-            } catch {
-                std.sys.IoError { .. } => {
-                    std.sys.Stdio.eprintln("git summary io error")
-                    false
-                }
-                err => {
-                    std.sys.Stdio.eprintln(std.text.show(err))
-                    false
-                }
-            }
-            if sum_res { return 0u8 } else { return 1u8 }
-        }
-
-        if args.len() > 0u64 && (args[0] == "branches" || args[0] == "log") {
-            let dir = if args.len() > 1u64 { args[1].clone() } else { "." }
-            let cmd_id = if args[0] == "branches" { "core:git.branches" } else { "core:git.log" }
-            let ok_cmd = try {
-                let out = agent.exec_builtin_command(cmd_id, dir)?
-                let _ = std.sys.Stdio.write_out("${out}\n")?
-                true
-            } catch {
-                std.sys.IoError { .. } => {
-                    std.sys.Stdio.eprintln("io error")
-                    false
-                }
-                agent.CommandError { id: _, message } => {
-                    std.sys.Stdio.eprintln(message)
-                    false
-                }
-            }
-            if ok_cmd { return 0u8 } else { return 1u8 }
-        }
-
-        let q = durable.TurnQueue.new()
-        let ok = try {
-            let _ = q.enqueue("turn:boot", "thr-main", "op-boot", 3u64)?
-            let _ = q.start_turn("turn:boot")?
-            let _ = q.complete("turn:boot")?
-            true
-        } catch {
-            err => {
-                std.sys.Stdio.eprintln(std.text.show(err))
-                false
-            }
-        }
-        if ok {
-            if (try std.sys.Stdio.write_out("falq ready\n")).is_ok() {
-                0u8
-            } else {
-                1u8
-            }
-        } else {
-            1u8
-        }
+/// Runs one turn through the durable queue and says that falq is ready.
+priv fn boot_check() -> u8 needs { std.sys.Stdio } {
+    let q = durable.TurnQueue.new()
+    try {
+        let _ = q.enqueue("turn:boot", "thr-main", "op-boot", 3u64)?
+        let _ = q.start_turn("turn:boot")?
+        let _ = q.complete("turn:boot")?
+        cli_status(cli_print("falq ready\n"))
+    } catch {
+        err => run_status(.Err(std.text.show(err)))
     }
 }

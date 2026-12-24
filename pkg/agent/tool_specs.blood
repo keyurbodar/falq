@@ -1,0 +1,225 @@
+/// The built-in tool surface offered to every provider, described once and rendered per wire format.
+namespace agent
+
+@derive(Eq, Show)
+pub struct ToolSpec {
+    pub name: str
+    pub description: str
+    pub params_json: str
+}
+
+pub fn builtin_tool_specs() -> Vec<ToolSpec> {
+    [
+        ToolSpec {
+            name: "read_file",
+            description: "Read a UTF-8 text file from disk: all of it, limit lines from 1-indexed line offset, or the last tail lines. A .pdf is read as text and offset and limit count its pages; for a .csv they count rows below the header. Secrets are shown as [REDACTED:...] placeholders.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"},\"tail\":{\"type\":\"integer\"}},\"required\":[\"path\"]}",
+        },
+        ToolSpec {
+            name: "write_file",
+            description: "Create or overwrite a UTF-8 text file. Overwriting a generated file or lockfile needs allow_generated.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"allow_generated\":{\"type\":\"boolean\"}},\"required\":[\"path\",\"content\"]}",
+        },
+        ToolSpec {
+            name: "edit_file",
+            description: "Replace old_str in a file and return a unified diff. Falls back to whitespace-insensitive and close matches; several matches need more context or replace_all. Generated files and lockfiles need allow_generated.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old_str\":{\"type\":\"string\"},\"new_str\":{\"type\":\"string\"},\"replace_all\":{\"type\":\"boolean\"},\"allow_generated\":{\"type\":\"boolean\"}},\"required\":[\"path\",\"old_str\",\"new_str\"]}",
+        },
+        ToolSpec {
+            name: "bash",
+            description: "Run a shell command with timeout and ANSI-stripped output.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"}},\"required\":[\"command\"]}",
+        },
+        ToolSpec {
+            name: "glob",
+            description: "List files under a directory matching an optional substring filter.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"dir\":{\"type\":\"string\"},\"pattern\":{\"type\":\"string\"}},\"required\":[\"dir\"]}",
+        },
+        ToolSpec {
+            name: "grep",
+            description: "Search files recursively using a PCRE regular expression.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"dir\":{\"type\":\"string\"},\"pattern\":{\"type\":\"string\"}},\"required\":[\"dir\",\"pattern\"]}",
+        },
+        ToolSpec {
+            name: "fuzzy_find",
+            description: "Fuzzy-rank files in a workspace using fzf-style matching.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"dir\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\"]}",
+        },
+        ToolSpec {
+            name: "delegate_task",
+            description: "Start a Falq subagent on an independent subtask and return at once (optionally on a remote machine_id). Its result arrives later as a message. task_id must be unused. model and harness default to this turn's. interaction_mode plan makes it propose without changing files. isolation worktree gives it its own git worktree and branch, so its edits do not touch your checkout; shared (the default) works in the same directory.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"task_id\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"},\"machine_id\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"harness\":{\"type\":\"string\"},\"interaction_mode\":{\"type\":\"string\",\"enum\":[\"default\",\"plan\"]},\"isolation\":{\"type\":\"string\",\"enum\":[\"shared\",\"worktree\"]}},\"required\":[\"task_id\",\"prompt\"]}",
+        },
+        ToolSpec {
+            name: "send_to_thread",
+            description: "Send a message to another Falq thread as a new turn. Set wait_for_reply to block until that turn answers.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"target_thread_id\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"wait_for_reply\":{\"type\":\"boolean\"}},\"required\":[\"target_thread_id\",\"message\"]}",
+        },
+        ToolSpec {
+            name: "mcp_tool_search",
+            description: "Search deferred MCP tools by keyword to discover exact tool names and JSON schemas.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\"]}",
+        },
+        ToolSpec {
+            name: "mcp_tool_call",
+            description: "Invoke an MCP tool discovered via mcp_tool_search by server name, tool name, and JSON arguments.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"server\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"arguments\":{\"type\":\"object\"}},\"required\":[\"name\"]}",
+        },
+        ToolSpec {
+            name: "mcp_resource_read",
+            description: "Read a resource exposed by an MCP server by server name and resource URI.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"server\":{\"type\":\"string\"},\"uri\":{\"type\":\"string\"}},\"required\":[\"server\",\"uri\"]}",
+        },
+        ToolSpec {
+            name: "memory_search",
+            description: "Search episodic and archival memory across past turns and saved facts using hybrid lexical + semantic recall.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\"]}",
+        },
+        ToolSpec {
+            name: "memory_save",
+            description: "Save a durable fact, decision, or preference into archival episodic memory (indexed for future semantic recall).",
+            params_json: "{\"type\":\"object\",\"properties\":{\"content\":{\"type\":\"string\"},\"tags\":{\"type\":\"string\"}},\"required\":[\"content\"]}",
+        },
+        ToolSpec {
+            name: "core_memory_set",
+            description: "Update a compaction-proof Tier 2 core memory block (always injected into future turns; revisioned).",
+            params_json: "{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"key\",\"content\"]}",
+        },
+        ToolSpec {
+            name: "ask_user",
+            description: "Ask the user a question and wait for the answer, optionally offering a fixed list of options.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"question\":{\"type\":\"string\"},\"options\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"question\"]}",
+        },
+        ToolSpec {
+            name: "ask_secret",
+            description: "Ask the user for a secret (API key, token, password) in a private prompt; it is stored in the vault under key and never echoed into the transcript.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"}},\"required\":[\"key\",\"prompt\"]}",
+        },
+        ToolSpec {
+            name: "todo_write",
+            description: "Replace this thread's todo list. status is pending, in_progress or completed; priority is low, medium or high.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"status\":{\"type\":\"string\",\"enum\":[\"pending\",\"in_progress\",\"completed\"]},\"priority\":{\"type\":\"string\",\"enum\":[\"low\",\"medium\",\"high\"]}},\"required\":[\"id\",\"content\",\"status\"]}}},\"required\":[\"items\"]}",
+        },
+        ToolSpec {
+            name: "todo_read",
+            description: "Read this thread's current todo list.",
+            params_json: "{\"type\":\"object\",\"properties\":{}}",
+        },
+        ToolSpec {
+            name: "doc_write",
+            description: "Create or revise a project document (plan, spec, notes); each write keeps a revision.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"}},\"required\":[\"id\",\"title\",\"content\"]}",
+        },
+        ToolSpec {
+            name: "doc_read",
+            description: "Read the latest revision of a project document by id.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]}",
+        },
+        ToolSpec {
+            name: "doc_list",
+            description: "List the documents of a project (defaults to the current one).",
+            params_json: "{\"type\":\"object\",\"properties\":{\"project_id\":{\"type\":\"string\"}}}",
+        },
+        ToolSpec {
+            name: "codemode",
+            description: "Run a sandboxed Lua 5.1 program that calls many tools in one turn, and get its return value, print()/text() output and store.\nTables are 1-indexed; use ~= not !=, and .. to concat. A tool returns a string and raises on failure (catch with pcall).\ntools.<name>({...}) calls a tool; parallel({{\"read_file\", {path=\"...\"}}, ...}) runs read-only tools at once and returns their results in order.\njson.decode/encode, json.array({}) for an empty list; store(k, v)/load(k)/del(k); ALL_TOOLS lists {name, description, signature}; exit(value) ends early.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"},\"store_json\":{\"type\":\"string\"}},\"required\":[\"code\"]}",
+        },
+        ToolSpec {
+            name: "codemode_dag",
+            description: "Execute a zero-startup native Blood parallel DAG of tool steps ({id, tool, args_json, depends_on, filter_contains, extract_json_field}) with {{step.<id>}} substitution and wave-level multi-core concurrency.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"steps\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"tool\":{\"type\":\"string\"},\"args_json\":{\"type\":\"string\"},\"depends_on\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"filter_contains\":{\"type\":\"string\"},\"extract_json_field\":{\"type\":\"string\"}},\"required\":[\"id\",\"tool\"]}}},\"required\":[\"steps\"]}",
+        },
+        ToolSpec {
+            name: "read_skill",
+            description: "Load the full instructions of an available skill by name, skill://<name>, or /skill:<name>.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"]}",
+        },
+        ToolSpec {
+            name: "manage_skill",
+            description: "Create, update, or delete a local SKILL.md under .falq/skills/<name>/SKILL.md.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"},\"body\":{\"type\":\"string\"},\"hide\":{\"type\":\"boolean\"},\"delete\":{\"type\":\"boolean\"}},\"required\":[\"name\"]}",
+        },
+        ToolSpec {
+            name: "hashline_read",
+            description: "Read a file with per-line content hashes (<line>:<hash>|<text>) for safe anchored edits.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"start_line\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"path\"]}",
+        },
+        ToolSpec {
+            name: "hashline_edit",
+            description: "Apply anchored edits ({op: replace|insert_after|delete, start_line, start_hash, end_line?, end_hash?, content?}) verifying every line hash before writing.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"edits\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"enum\":[\"replace\",\"insert_after\",\"delete\"]},\"start_line\":{\"type\":\"integer\"},\"start_hash\":{\"type\":\"string\"},\"end_line\":{\"type\":\"integer\"},\"end_hash\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"op\",\"start_line\",\"start_hash\"]}},\"allow_generated\":{\"type\":\"boolean\"}},\"required\":[\"path\",\"edits\"]}",
+        },
+        ToolSpec {
+            name: "syntax_search",
+            description: "Syntax-aware code search using Blood's pkg/syntax lexer (modes: code, comment, string, symbol).",
+            params_json: "{\"type\":\"object\",\"properties\":{\"dir\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\",\"enum\":[\"code\",\"comment\",\"string\",\"symbol\"]},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\"]}",
+        },
+        ToolSpec {
+            name: "ast",
+            description: "Work with a file's declarations instead of its lines. outline lists them with line ranges; read_symbol shows one; replace_symbol rewrites all its lines with replacement and returns a diff; query runs a tree-sitter query (needs an installed grammar); deps reports the imports, cycles and build order of the files under dir. symbol is a name, Parent.name, or name@line when the name is ambiguous.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"enum\":[\"outline\",\"read_symbol\",\"replace_symbol\",\"query\",\"deps\"]},\"path\":{\"type\":\"string\"},\"symbol\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"},\"replacement\":{\"type\":\"string\"},\"dir\":{\"type\":\"string\"},\"allow_generated\":{\"type\":\"boolean\"}},\"required\":[\"op\"]}",
+        },
+        ToolSpec {
+            name: "apply_patch",
+            description: "Apply a unified diff to one file; every context line must match or nothing is written. Or pass merge_base and merge_theirs, two full texts, to merge three ways into the file; conflicts are returned, not written. Generated files and lockfiles need allow_generated.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"patch\":{\"type\":\"string\"},\"merge_base\":{\"type\":\"string\"},\"merge_theirs\":{\"type\":\"string\"},\"allow_generated\":{\"type\":\"boolean\"}},\"required\":[\"path\"]}",
+        },
+        ToolSpec {
+            name: "archive",
+            description: "List, extract or create a .zip, .tar, .tar.gz or .tgz file. extract writes into target_dir and refuses links, paths that leave it and files that exist; create packs paths, relative to target_dir, into a new archive.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"enum\":[\"list\",\"extract\",\"create\"]},\"archive_path\":{\"type\":\"string\"},\"target_dir\":{\"type\":\"string\"},\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"op\",\"archive_path\"]}",
+        },
+        ToolSpec {
+            name: "render_mermaid",
+            description: "Render a Mermaid flowchart as SVG, or report where its syntax is wrong.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"diagram\":{\"type\":\"string\"}},\"required\":[\"diagram\"]}",
+        },
+        ToolSpec {
+            name: "checkpoint",
+            description: "Save a file's current content for rewind and undo before changing it with bash. File edit tools do this by themselves.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}",
+        },
+        ToolSpec {
+            name: "rewind",
+            description: "Restore the files this turn changed to their content before the turn: all of them, or only path.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}",
+        },
+        ToolSpec {
+            name: "web_fetch",
+            description: "Fetch a public http(s) page as text, with HTML converted to Markdown. Private and loopback addresses are refused.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"max_chars\":{\"type\":\"integer\"}},\"required\":[\"url\"]}",
+        },
+        ToolSpec {
+            name: "web_search",
+            description: "Search the web and return titles, urls and snippets.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\"]}",
+        },
+    ]
+}
+
+priv fn is_mcp_gateway_tool(name: str) -> bool {
+    name == "mcp_tool_search" || name == "mcp_tool_call" || name == "mcp_resource_read"
+}
+
+/// Tools that talk to the user, or change state only the parent turn should own.
+priv fn is_top_level_only_tool(name: str) -> bool {
+    match name {
+        "ask_user" | "ask_secret" | "todo_write" | "todo_read" | "manage_skill" | "core_memory_set" | "delegate_task" => true
+        _ => false
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ToolSpecFilter {
+    pub has_mcp: bool = true
+    pub is_subagent: bool = false
+}
+
+/// [[builtin_tool_specs]] without the MCP gateway tools when no MCP server is configured, and without the
+/// interactive and top-level tools for a subagent.
+pub fn builtin_tool_specs_filtered(filter: ToolSpecFilter) -> Vec<ToolSpec> {
+    let specs = builtin_tool_specs()
+    specs.retain { s => (filter.has_mcp || !is_mcp_gateway_tool(s.name)) && !(filter.is_subagent && is_top_level_only_tool(s.name)) }
+    specs
+}

@@ -1,0 +1,651 @@
+/// Tests for `extensions`, and for `[extensions]` of `config.toml` as far as discovery uses it.
+namespace agent
+
+priv fn put_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    std.sys.write_text(path, text)?
+}
+
+/// Writes `<root>/<dir>/extension.toml`.
+priv fn put_extension(root: str, dir: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    put_file("${root}/${dir}/extension.toml", text)?
+}
+
+priv fn found_as(exts: [ExtensionManifest]) -> Vec<str> {
+    ["${e.id}@${e.version}:${e.source}" for e in exts]
+}
+
+priv fn ids_of(exts: [ExtensionManifest]) -> Vec<str> {
+    [e.id.clone() for e in exts]
+}
+
+priv fn failure<T>(r: Result<T, CommandError>) -> str {
+    if r is .Err(e) { e.message.clone() } else { "" }
+}
+
+priv fn ext(id: str, needed: Vec<str> = [], offered: Vec<str> = []) -> ExtensionManifest {
+    ExtensionManifest { id: id.clone(), name: id.clone(), r#requires: needed.clone(), provides: offered.clone() }
+}
+
+test "parse_extension_toml reads every field and resolves paths against its directory" {
+    let m = parse_extension_toml("""
+id = "guard"
+name = "Guard"
+version = "2.0.0"
+server = "./serve.sh --stdio"
+hooks = ["before_tool"]
+requires = ["storage"]
+provides = ["policy", "audit"]
+disable_tools = ["bash"]
+members = ["./a", "b.lua"]
+skills_dir = "./skills"
+mcp_config = "mcp.json"
+
+[overrides_tool]
+read_file = "read"
+
+[[tools]]
+name = "read"
+command = "./read.sh"
+
+[[commands]]
+id = "guard:report"
+description = "Show the report"
+""", "/x/guard")?
+    assert m == ExtensionManifest {
+        id: "guard",
+        name: "Guard",
+        version: "2.0.0",
+        entrypoint: "/x/guard/serve.sh --stdio",
+        hooks: ["before_tool"],
+        tools: [PluginToolDef { name: "read", command: "/x/guard/read.sh" }],
+        commands: [CommandInfo { id: "guard:report", description: "Show the report", owner: "guard" }],
+        r#requires: ["storage"],
+        provides: ["policy", "audit"],
+        disable_tools: ["bash"],
+        overrides_tool: m.overrides_tool.clone(),
+        members: ["a", "b.lua"],
+        skills_dir: "/x/guard/skills",
+        mcp_config: "/x/guard/mcp.json",
+        path: "/x/guard",
+    }
+    assert m.overrides_tool.len() == 1u64 && m.overrides_tool.get("read_file")? == "read"
+}
+
+test "parse_extension_toml rejects paths that leave the directory and values of the wrong type" {
+    for bad in [
+        "requires = \"a\"",
+        "provides = [1]",
+        "disable_tools = [\"\"]",
+        "members = [\"../b\"]",
+        "members = [\"a/../../b\"]",
+        "members = [\"/etc\"]",
+        "members = [\".\"]",
+        "skills_dir = \"../skills\"",
+        "mcp_config = \"/etc/mcp.json\"",
+        "overrides_tool = [\"bash\"]",
+        "[overrides_tool]\nbash = \"missing\"",
+        "commands = 1",
+        "[[commands]]\ndescription = \"no id\"",
+        "server = \"a\"\nentrypoint = \"b\"",
+    ] {
+        assert (try parse_extension_toml("id = \"x\"\n${bad}", "/x")).is_err()
+    }
+    assert failure(try parse_extension_toml("id = \".x\"", "/x")).contains("must not start with '.'")
+}
+
+test "discovery finds a single lua file, a folder of either manifest name, and the members of a nested pack" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq ext")?
+        defer { td.close() ?? () }
+        let home = td.path()
+        let root = extensions_dir(home)
+        assert discover_extensions("", home, store.ExtensionsConfig {}).is_empty()
+        put_file("${root}/quick.lua", "function on_before_tool() end")?
+        put_file("${root}/bad__id.lua", "")?
+        put_extension(root, "folder", "id = \"folder\"\nversion = \"1.2.3\"\nkind = \"lua\"\nentrypoint = \"main.lua\"")?
+        put_file("${root}/legacy/plugin.toml", "id = \"legacy\"")?
+        put_extension(root, "pack", "id = \"pack\"\nmembers = [\"./a\", \"./b\", \"c.lua\"]")?
+        put_extension(root, "pack/a", "id = \"a\"")?
+        put_extension(root, "pack/b", "id = \"b\"\nmembers = [\"./deep\"]")?
+        put_extension(root, "pack/b/deep", "id = \"deep\"")?
+        put_file("${root}/pack/c.lua", "")?
+        // Neither of these is listed, or directly in the root.
+        put_extension(root, "pack/unlisted", "id = \"unlisted\"")?
+        put_extension(root, "node_modules/dep", "id = \"dep\"")?
+        put_extension(root, ".hidden", "id = \"hidden\"")?
+
+        let scan = scan_extensions("", home, store.ExtensionsConfig {})
+        assert ids_of(scan.extensions) == ["folder", "legacy", "pack", "a", "b", "deep", "c", "quick"]
+        assert [e.pack.clone() for e in scan.extensions] == ["", "", "", "pack", "pack", "b", "pack", ""]
+        assert [s.path.clone() for s in scan.skipped] == ["${root}/bad__id.lua"]
+        assert scan.extensions[0].entrypoint == "${root}/folder/main.lua" && scan.extensions[0].version == "1.2.3"
+        let quick = scan.extensions[7].clone()
+        assert quick.kind == "lua" && quick.entrypoint == "${root}/quick.lua" && quick.hooks == ["before_tool", "after_tool", "before_model", "before_turn", "after_turn"]
+    }
+}
+
+test "a pack that names something outside itself, nests too deep or holds an id twice does not load" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-pack")?
+        defer { td.close() ?? () }
+        let root = extensions_dir(td.path())
+        put_extension(root, "dots", "id = \"dots\"\nmembers = [\"../outside\"]")?
+        put_extension(td.path(), "outside", "id = \"outside\"")?
+        put_extension(root, "link", "id = \"link\"\nmembers = [\"out\"]")?
+        std.sys.Fs.symlink("${td.path()}/outside", "${root}/link/out")?
+        put_extension(root, "gone", "id = \"gone\"\nmembers = [\"nothing\"]")?
+        put_extension(root, "twice", "id = \"twice\"\nmembers = [\"m\"]")?
+        put_extension(root, "twice/m", "id = \"twice\"")?
+        put_extension(root, "deep", "id = \"deep\"\nmembers = [\"m\"]")?
+        put_extension(root, "deep/m", "id = \"d2\"\nmembers = [\"m\"]")?
+        put_extension(root, "deep/m/m", "id = \"d3\"\nmembers = [\"m\"]")?
+        put_extension(root, "deep/m/m/m", "id = \"d4\"")?
+        let scan = scan_extensions("", td.path(), store.ExtensionsConfig {})
+        assert scan.extensions.is_empty()
+        let reasons = [s.reason.clone() for s in scan.skipped]
+        assert reasons.len() == 5u64
+        assert reasons[0].contains("packs nest at most 2 deep") && reasons[1].contains("'..' leaves") && reasons[2].contains("does not exist")
+        assert reasons[3].contains("leaves the pack's directory") && reasons[4].contains("'twice' twice")
+    }
+}
+
+test "the first root wins an id and notes what it hides, and a workspace never replaces a user's extension" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-roots")?
+        defer { td.close() ?? () }
+        let home = "${td.path()}/home"
+        let cwd = "${td.path()}/work"
+        put_extension(extensions_dir(home), "one", "id = \"one\"\nversion = \"1\"")?
+        put_file("${plugins_dir(home)}/plug/plugin.toml", "id = \"plug\"\nversion = \"1\"")?
+        put_extension("${home}/more", "one", "id = \"one\"\nversion = \"2\"")?
+        put_extension("${home}/more", "two", "id = \"two\"\nversion = \"2\"")?
+        // This pack loses to `two`, so its member goes with it.
+        put_extension("${cwd}/local", "p", "id = \"two\"\nversion = \"3\"\nmembers = [\"m\"]")?
+        put_extension("${cwd}/local", "p/m", "id = \"m\"")?
+        for id in ["one", "two", "plug", "mine"] {
+            put_extension(extensions_dir(cwd), id, "id = \"${id}\"\nversion = \"4\"")?
+        }
+        let cfg = store.ExtensionsConfig { paths: ["~/more", "local", "~/more/"] }
+        let all = discover_extensions(cwd, home, cfg)
+        assert found_as(all) == ["one@1:user", "plug@1:user", "two@2:config", "mine@4:workspace"]
+        assert [e.shadowed_from.clone() for e in all] == ["config:${home}/more/one", "workspace:${extensions_dir(cwd)}/plug", "config:${cwd}/local/p", ""]
+        // Without a trusted workspace neither its extensions nor a relative path count.
+        assert found_as(discover_extensions("", home, cfg)) == ["one@1:user", "plug@1:user", "two@2:config"]
+    }
+}
+
+test "config.toml switches extensions on and off and hands them their settings" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-cfg")?
+        defer { td.close() ?? () }
+        let home = td.path()
+        let more = "${home}/more"
+        put_extension(more, "listed", "id = \"listed\"")?
+        put_extension(more, "off", "id = \"off\"\nenabled = false")?
+        put_extension(more, "own", "id = \"own\"")?
+        put_extension(more, "pack", "id = \"pack\"\nmembers = [\"m\"]")?
+        put_extension(more, "pack/m", "id = \"m\"")?
+        let base = store.Config.parse_toml("""
+[extensions]
+paths = ["~/more"]
+disabled = ["listed", "pack"]
+
+[extensions.listed]
+enabled = true
+
+[extensions.m]
+enabled = true
+
+[extensions.off]
+enabled = true
+
+[extensions.own.settings]
+z = 1
+a = { on = true, list = [1.5, "x"], at = 2026-01-02 }
+""")?
+        let over = store.Config.parse_toml("[extensions]\npaths = [\"/none\", \"~/more\"]\ndisabled = [\"other\"]\n[extensions.own]\nenabled = false")?
+        assert over.extensions.per_extension.get("own")? == store.ExtensionSettingsConfig { enabled: .Some(false) }
+        let settings = "{\"a\":{\"at\":\"2026-01-02\",\"list\":[1.5,\"x\"],\"on\":true},\"z\":1}"
+
+        let alone = discover_extensions("", home, base.extensions)
+        assert ids_of(alone) == ["listed", "off", "own", "pack", "m"]
+        assert [e.enabled for e in alone] == [false, true, true, false, false]
+        assert alone[2].settings_json == settings && alone[1].settings_json == "{}"
+
+        // A later layer adds to the lists, and switches one off without losing its settings.
+        let both = store.Config.merge(base, over).extensions
+        assert both.paths == ["~/more", "/none"] && both.disabled == ["listed", "pack", "other"]
+        let own = discover_extensions("", home, both)[2].clone()
+        assert !own.enabled && own.settings_json == settings
+        assert store.Config.merge(over, base).extensions.per_extension.get("own")? == store.ExtensionSettingsConfig { enabled: .Some(false), settings_json: settings }
+    }
+}
+
+test "order_extensions puts providers first, by capability or id" {
+    let exts = [ext("ui", ["db", "log"]), ext("db-impl", ["log"], ["db"]), ext("log"), ext("solo", ["solo"])]
+    let ids = ids_of(order_extensions(exts)?)
+    let at = [ids.find_index({ i => i == name }) ?? 99u64 for name in ["log", "db-impl", "ui", "solo"]]
+    assert ids.len() == 4u64 && at[0] < at[1] && at[1] < at[2] && at[3] < 4u64
+    assert order_extensions([])?.is_empty()
+    // Two ways to the same provider are one dependency.
+    assert ids_of(order_extensions([ext("b", ["a", "cap"]), ext("a", [], ["cap"])])?) == ["a", "b"]
+}
+
+test "order_extensions names the cycle, or what nothing provides" {
+    let cyclic = [ext("free"), ext("a", ["cap-c"]), ext("b", ["a"]), ext("c", ["b"], ["cap-c"]), ext("after", ["c"])]
+    let why = failure(try order_extensions(cyclic))
+    let ring = ["a requires c requires b requires a", "b requires a requires c requires b", "c requires b requires a requires c"]
+    assert ring.any({ r => why == "extension dependency cycle: ${r}" })
+    assert failure(try order_extensions([ext("x", ["gone"])])) == "extension 'x' requires 'gone', which no enabled extension provides"
+
+    // A disabled extension breaks the cycle, and leaves what required it without a provider.
+    let off = [ExtensionManifest { enabled: false, ..ext("a", ["b"]) }, ext("b", ["a"])]
+    assert failure(try order_extensions(off)).contains("'b' requires 'a'")
+    assert order_extensions([ExtensionManifest { enabled: false, ..ext("a", ["gone"]) }])?.len() == 1u64
+}
+
+priv fn overriding(id: str, builtin: str, tool: PluginToolDef) -> ExtensionManifest {
+    let over: Map<str, str> = Map.new()
+    over.insert(builtin.clone(), tool.name.clone())
+    ExtensionManifest { id: id.clone(), name: id.clone(), tools: [tool.clone()], overrides_tool: over }
+}
+
+test "extensions hide built-in tools and take their place under the same name" {
+    let schema = "{\"type\":\"object\",\"properties\":{}}"
+    let builtin = [ToolSpec { name: n.clone(), description: "built-in ${n}", params_json: schema.clone() } for n in ["bash", "read_file", "write_file"]]
+    let no_bash = ExtensionManifest { id: "no-bash", name: "no-bash", disable_tools: ["bash", "unknown"] }
+    let plain = overriding("plain", "read_file", PluginToolDef { name: "read", command: "r" })
+    let full = overriding("full", "read_file", PluginToolDef { name: "cat", command: "c", description: "Mine", params_json: "{\"type\":\"object\",\"required\":[]}" })
+    let shell = overriding("shell", "bash", PluginToolDef { name: "sh", command: "s" })
+
+    let kept = apply_extension_tool_overrides(builtin, [no_bash.clone(), plain.clone(), shell])
+    // Hiding a tool outranks replacing it, and without its own text the replacement keeps the built-in's.
+    assert kept.specs == [builtin[1].clone(), builtin[2].clone()]
+    assert kept.routes.len() == 1u64 && parse_plugin_tool_name(kept.routes.get("read_file")?) == .Some(("plain", "read"))
+
+    let last = apply_extension_tool_overrides(builtin, [plain, full])
+    assert last.specs[1] == ToolSpec { name: "read_file", description: "Mine", params_json: "{\"type\":\"object\",\"required\":[]}" }
+    assert last.routes.get("read_file")? == "plugin__full__cat"
+
+    let off = apply_extension_tool_overrides(builtin, [ExtensionManifest { enabled: false, ..no_bash }])
+    assert off.specs == builtin && off.routes.len() == 0u64
+}
+
+test "the hook mask holds the events of enabled extensions, in either spelling" {
+    let bits = [HOOK_BEFORE_TOOL, HOOK_AFTER_TOOL, HOOK_BEFORE_MODEL, HOOK_BEFORE_TURN, HOOK_AFTER_TURN, HOOK_THREAD_CREATED, HOOK_DOC_SAVED, HOOK_WORKSPACE_CHANGED]
+    let events = ["before_tool", "after:tool", "before_model", "before:turn", "after_turn", "thread_created", "doc:saved", "workspace_changed"]
+    for i in 0u64..events.len() {
+        let mask = compute_hook_mask([ExtensionManifest { id: "x", name: "x", hooks: [events[i].clone()] }])
+        assert mask == bits[i] && [has_hook(mask, b) for b in bits] == [b == bits[i] for b in bits]
+    }
+    let some = [
+        ExtensionManifest { id: "a", name: "a", hooks: ["before_tool", "typo"] },
+        ExtensionManifest { id: "b", name: "b", hooks: ["doc_saved", "before_tool"] },
+        ExtensionManifest { id: "c", name: "c", hooks: ["*"], enabled: false },
+    ]
+    assert compute_hook_mask(some) == HOOK_BEFORE_TOOL | HOOK_DOC_SAVED && compute_hook_mask([]) == 0u64
+    assert compute_hook_mask([ExtensionManifest { id: "all", name: "all", hooks: ["*"] }]) == 255u64
+}
+
+/// What lies in the extensions directory of `home`, hidden entries included.
+priv fn installed_names(home: str) -> Vec<str> needs { std.sys.Fs } {
+    [e.name.clone() for e in std.sys.Fs.list(extensions_dir(home)) ?? []]
+}
+
+test "an archive installs, runs, upgrades in place and is removed" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq arc")?
+        defer { td.close() ?? () }
+        let home = "${td.path()}/home"
+        let src = "${td.path()}/src"
+        put_extension(src, "tool-1.0", "id = \"tool\"\nversion = \"1\"\nentrypoint = \"./bin/hook.sh now\"\nmembers = [\"m.lua\"]")?
+        put_file("${src}/tool-1.0/bin/hook.sh", "#!/bin/sh\necho \"ran $1\"\n")?
+        put_file("${src}/tool-1.0/m.lua", "function on_before_tool() end")?
+        let version: u64 = 1u64
+        for name in ["one.zip", "two.tar.gz", "three.tar"] {
+            put_extension(src, "tool-1.0", "id = \"tool\"\nversion = \"${version}\"\nentrypoint = \"./bin/hook.sh now\"\nmembers = [\"m.lua\"]")?
+            // The zip holds one directory, the others the extension's files themselves.
+            let (from, what) = if version == 1u64 { (src.clone(), "tool-1.0") } else { ("${src}/tool-1.0", ".") }
+            let _ = run_archive_tool("create", "${td.path()}/${name}", from, [what])?
+            let done = install_extension(home, "${td.path()}/${name}")?
+            assert done.id == "tool" && done.version == "${version}" && done.path == "${extensions_dir(home)}/tool"
+            let found = discover_extensions("", home, store.ExtensionsConfig {})
+            assert found_as(found) == ["tool@${version}:user", "m@0.1.0:user"] && installed_names(home) == ["tool"]
+            // An archive carries no execute permission, and the hook runs all the same.
+            assert exec_plugin_entrypoint(found[0].entrypoint, "{}", 5000u64)? == "ran now"
+            version += 1u64
+        }
+        assert failure(try remove_extension(home, "m")).contains("part of the pack 'tool'")
+        assert remove_extension(home, "tool")? == "${extensions_dir(home)}/tool"
+        assert installed_names(home).is_empty() && failure(try remove_extension(home, "tool")).contains("is not installed")
+    }
+}
+
+test "a bad archive changes nothing" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-bad")?
+        defer { td.close() ?? () }
+        let home = "${td.path()}/home"
+        put_extension(extensions_dir(home), "good", "id = \"good\"\nversion = \"1\"")?
+        let bad = "${td.path()}/bad"
+        put_extension(bad, "toml", "id = \"good")?
+        put_extension(bad, "script", "id = \"good\"\nkind = \"lua\"\nentrypoint = \"main.lua\"")?
+        put_file("${bad}/script/main.lua", "function (")?
+        put_extension(bad, "missing", "id = \"good\"\nentrypoint = \"./gone.sh\"")?
+        put_extension(bad, "skills", "id = \"good\"\nskills_dir = \"skills\"")?
+        put_extension(bad, "escape", "id = \"good\"\nmembers = [\"../x\"]")?
+        put_file("${bad}/empty/a.txt", "a")?
+        put_file("${bad}/empty/b.txt", "b")?
+        for name in ["toml", "script", "missing", "skills", "escape", "empty"] {
+            let file = "${td.path()}/${name}.zip"
+            let _ = run_archive_tool("create", file, "${bad}/${name}", ["."])?
+            assert (try install_extension_from_archive(home, file)).is_err()
+        }
+        put_file("${td.path()}/junk.tar.gz", "not an archive")?
+        assert failure(try install_extension(home, "${td.path()}/junk.tar.gz")).contains("cannot unpack")
+        put_file("${td.path()}/some.rar", "x")?
+        assert failure(try install_extension(home, "${td.path()}/some.rar")).contains("unsupported archive")
+        assert found_as(discover_extensions("", home, store.ExtensionsConfig {})) == ["good@1:user"] && installed_names(home) == ["good"]
+    }
+}
+
+test "a lua file and a directory install from disk, one id only once" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-path")?
+        defer { td.close() ?? () }
+        let home = "${td.path()}/home"
+        let root = extensions_dir(home)
+        let script = "${td.path()}/note.lua"
+        put_file(script, "x = 1")?
+        assert install_extension(home, script)?.path == "${root}/note.lua"
+        put_file(script, "x = 2")?
+        assert install_extension(home, script)?.id == "note" && std.sys.Fs.read_text("${root}/note.lua")? == "x = 2"
+        put_file(script, "x = = 3")?
+        assert failure(try install_extension(home, script)).contains("does not compile") && std.sys.Fs.read_text("${root}/note.lua")? == "x = 2"
+
+        let dir = "${td.path()}/dir"
+        put_extension(td.path(), "dir", "id = \"note\"")?
+        assert failure(try install_extension(home, dir)).contains("already installed at ${root}/note.lua")
+        assert remove_extension(home, "note")? == "${root}/note.lua"
+        assert install_extension(home, dir)?.path == "${root}/note" && installed_names(home) == ["note"]
+        assert failure(try install_extension("", dir)).contains("no home directory")
+        std.sys.Fs.symlink(script, "${dir}/link")?
+        assert failure(try install_extension(home, dir)).contains("1 links")
+        assert failure(try install_extension(home, "${td.path()}/gone.lua")).contains("does not exist")
+    }
+}
+
+test "remove takes a broken extension by its file name, never one of another id, and only the link of a linked one" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-rm")?
+        defer { td.close() ?? () }
+        let home = "${td.path()}/home"
+        let root = extensions_dir(home)
+        put_extension(root, "broken", "id = ")?
+        put_extension(root, "folder", "id = \"other\"")?
+        put_file("${root}/notes/readme.txt", "mine")?
+        put_extension(td.path(), "dev", "id = \"dev\"")?
+        std.sys.Fs.symlink("${td.path()}/dev", "${root}/dev")?
+        for id in ["folder", "notes", "..", ".", "a/b", ""] {
+            assert (try remove_extension(home, id)).is_err()
+        }
+        assert remove_extension(home, "broken")? == "${root}/broken" && remove_extension(home, "dev")? == "${root}/dev"
+        assert installed_names(home) == ["folder", "notes"] && std.sys.Fs.exists("${td.path()}/dev/extension.toml")?
+    }
+}
+
+test "an extension with a symlink out of its directory does not load, check or give its secret away" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-links")?
+        defer { td.close() ?? () }
+        let secret = "${td.path()}/secret"
+        put_file("${secret}/s3cret.lua", "x = 1")?
+        // Its name starts like that of the extension's directory.
+        put_file("${extensions_dir(td.path())}/lua-more/s3cret.lua", "x = 1")?
+        let root = extensions_dir(td.path())
+        for (id, rest, link, target) in [
+            ("lua", "kind = \"lua\"\nentrypoint = \"main.lua\"", "main.lua", "${secret}/s3cret.lua"),
+            ("lua-near", "kind = \"lua\"\nentrypoint = \"main.lua\"", "main.lua", "../lua-more/s3cret.lua"),
+            ("lua-dir", "kind = \"lua\"\nentrypoint = \"lib/s3cret.lua\"", "lib", secret.clone()),
+            ("command", "entrypoint = \"./run.sh --fast\"", "run.sh", "${secret}/s3cret.lua"),
+            ("tool", "[[tools]]\nname = \"t\"\ncommand = \"./t.sh\"", "t.sh", "${secret}/s3cret.lua"),
+            ("skills", "skills_dir = \"skills\"", "skills", secret.clone()),
+            ("mcp", "mcp_config = \"mcp.json\"", "mcp.json", "${secret}/s3cret.lua"),
+            ("dangling", "mcp_config = \"mcp.json\"", "mcp.json", "${secret}/later.json"),
+        ] {
+            put_extension(root, id, "id = \"${id}\"\n${rest}")?
+            std.sys.Fs.symlink(target, "${root}/${id}/${link}")?
+            assert check_extension("${root}/${id}", td.path(), "", store.ExtensionsConfig {}) is .Err(e) && e.message.contains("leaves the extension's directory")
+        }
+        std.sys.Fs.symlink("${secret}/s3cret.lua", "${root}/single.lua")?
+        let scan = scan_extensions("", td.path(), store.ExtensionsConfig {})
+        assert scan.extensions.is_empty() && scan.skipped.len() == 9u64
+
+        // Links that stay inside are fine, and so is a link to the whole extension.
+        put_extension(td.path(), "dev", "id = \"dev\"\nkind = \"lua\"\nentrypoint = \"main.lua\"\nskills_dir = \"skills\"")?
+        put_file("${td.path()}/dev/real.lua", "x = 1")?
+        put_file("${td.path()}/dev/docs/a.md", "a")?
+        std.sys.Fs.symlink("real.lua", "${td.path()}/dev/main.lua")?
+        std.sys.Fs.symlink("docs", "${td.path()}/dev/skills")?
+        std.sys.Fs.symlink("${td.path()}/dev", "${root}/dev")?
+        assert ids_of(discover_extensions("", td.path(), store.ExtensionsConfig {})) == ["dev"]
+        assert check_extension("dev", td.path(), "", store.ExtensionsConfig {})?.id == "dev"
+    }
+}
+
+test "a tool that two extensions want goes to the later one, and one that is disabled to neither" {
+    let builtin = [ToolSpec { name: n.clone(), description: n.clone(), params_json: "{}" } for n in ["bash", "read_file"]]
+    let first = overriding("first", "read_file", PluginToolDef { name: "a", command: "a" })
+    let second = overriding("second", "read_file", PluginToolDef { name: "b", command: "b" })
+    let third = overriding("third", "read_file", PluginToolDef { name: "c", command: "c" })
+    let set = apply_extension_tool_overrides(builtin, [first.clone(), second.clone(), third.clone()])
+    assert set.routes.get("read_file")? == "plugin__third__c"
+    assert set.conflicts == ["tool 'read_file' override by 'first' shadowed by 'third'", "tool 'read_file' override by 'second' shadowed by 'third'"]
+
+    let off = ExtensionManifest { id: "off", name: "off", disable_tools: ["read_file", "bash"] }
+    let disabled = apply_extension_tool_overrides(builtin, [first.clone(), off.clone(), second.clone()])
+    assert disabled.conflicts == ["tool 'read_file' disabled by 'off' (overrides ignored)"] && disabled.specs.is_empty()
+
+    // An extension is not in conflict with itself, nor with one that is switched off.
+    let own = ExtensionManifest { disable_tools: ["read_file"], ..first.clone() }
+    assert apply_extension_tool_overrides(builtin, [own]).conflicts.is_empty()
+    assert apply_extension_tool_overrides(builtin, [first, ExtensionManifest { enabled: false, ..second }, ExtensionManifest { enabled: false, ..off }]).conflicts.is_empty()
+}
+
+test "an extension that is off by default waits for the config, and fail_mode is open or closed" {
+    let shy = parse_extension_toml("id = \"shy\"\ndefault_off = true\nfail_mode = \"closed\"", "/x")?
+    assert shy.default_off && shy.fail_mode == "closed"
+    let plain = parse_extension_toml("id = \"plain\"", "/x")?
+    assert !plain.default_off && plain.fail_mode == "open"
+    for bad in ["default_off = \"yes\"", "fail_mode = \"ajar\"", "fail_mode = true"] {
+        assert (try parse_extension_toml("id = \"x\"\n${bad}", "/x")).is_err()
+    }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-shy")?
+        defer { td.close() ?? () }
+        let home = td.path()
+        put_extension(extensions_dir(home), "shy", "id = \"shy\"\ndefault_off = true")?
+        let config = "${home}/.falq/config.toml"
+        assert !discover_extensions("", home, store.ExtensionsConfig {})[0].enabled
+        // Enabling it takes more than not being in `disabled`.
+        for on in [true, false, true] {
+            assert set_extension_enabled_in_config(config, "shy", on)?
+            assert !set_extension_enabled_in_config(config, "shy", on)?
+            assert discover_extensions("", home, store.Config.load_file(config)?.extensions)[0].enabled == on
+        }
+    }
+}
+
+test "switching an extension on and off leaves the rest of config.toml alone" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-toggle")?
+        defer { td.close() ?? () }
+        let real = "${td.path()}/dotfiles/falq.toml"
+        let before = """
+# mine
+[agent] # the agent
+max_subagents = 3
+
+[extensions]
+paths = ["~/more"] # extra
+disabled = [
+  "one", # too noisy
+  "two" # for now
+]
+
+[extensions.one.settings]
+token = "t" # secret
+"""
+        std.sys.Fs.make_dir_all("${td.path()}/dotfiles")?
+        replace_file(real, std.bytes.of_str(before), 0o600u32)?
+        let config = "${td.path()}/config.toml"
+        std.sys.Fs.symlink(real, config)?
+
+        assert set_extension_enabled_in_config(config, "a.b", false)?
+        let off = std.sys.Fs.read_text(config)?
+        assert off == before.replace("\"one\",", "\"a.b\", \"one\",")
+        assert store.Config.parse_toml(off)?.extensions.disabled == ["a.b", "one", "two"]
+        assert !set_extension_enabled_in_config(config, "a.b", false)? && std.sys.Fs.read_text(config)? == off
+
+        assert set_extension_enabled_in_config(config, "one", true)? && set_extension_enabled_in_config(config, "a.b", true)?
+        let on = store.Config.parse_toml(std.sys.Fs.read_text(config)?)?
+        assert on.extensions.disabled == ["two"] && on.extensions.paths == ["~/more"] && on.agent.max_subagents == 3u64
+        assert on.extensions.per_extension.get("one")? == store.ExtensionSettingsConfig { enabled: .Some(true), settings_json: "{\"token\":\"t\"}" }
+        assert on.extensions.per_extension.get("a.b")?.enabled == .Some(true)
+        for kept in ["# mine", "[agent] # the agent", "# extra", "# for now", "token = \"t\" # secret"] {
+            assert std.sys.Fs.read_text(config)?.contains(kept)
+        }
+        // It may hold API keys, so nobody else gets to read it now, and the link still leads to it.
+        assert (std.sys.Fs.lstat(real)?.mode & 0o777u16) == 0o600u16 && std.sys.Fs.lstat(config)?.kind == .Symlink
+
+        let fresh = "${td.path()}/new/.falq/config.toml"
+        assert set_extension_enabled_in_config(fresh, "x", false)? && std.sys.Fs.read_text(fresh)? == "[extensions]\ndisabled = [\"x\"]\n"
+        for broken in ["[extensions", "[extensions]\ndisabled = \"x\"\n"] {
+            std.sys.write_text(fresh, broken)?
+            assert (try set_extension_enabled_in_config(fresh, "x", false)).is_err() && std.sys.Fs.read_text(fresh)? == broken
+        }
+        std.sys.write_text(fresh, "extensions = { disabled = [\"a\"] }\n")?
+        assert set_extension_enabled_in_config(fresh, "x", false)? && store.Config.load_file(fresh)?.extensions.disabled == ["a", "x"]
+        assert (try set_extension_enabled_in_config(fresh, "../x", false)).is_err()
+    }
+}
+
+test "check looks at a path or an installed id, members included, and changes nothing" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-check")?
+        defer { td.close() ?? () }
+        let home = "${td.path()}/home"
+        let cfg = store.ExtensionsConfig { disabled: ["good"] }
+        put_extension(td.path(), "dev", "id = \"dev\"\nentrypoint = \"./run.sh\"")?
+        put_file("${td.path()}/dev/run.sh", "#!/bin/sh\n")?
+        assert check_extension("dev", home, td.path(), cfg) is .Ok(dev) && dev.id == "dev"
+        // Installing would make it executable.
+        assert (std.sys.Fs.lstat("${td.path()}/dev/run.sh")?.mode & 0o111u16) == 0u16 && !std.sys.Fs.exists(home)?
+
+        put_extension(extensions_dir(home), "good", "id = \"good\"")?
+        assert check_extension("good", home, "", cfg) is .Ok(good) && good.source == "user" && !good.enabled
+        put_extension(extensions_dir(home), "broken", "id = ")?
+        put_extension(td.path(), "pack", "id = \"pack\"\nmembers = [\"m.lua\"]")?
+        put_file("${td.path()}/pack/m.lua", "function (")?
+        put_extension(td.path(), "gone", "id = \"gone\"\nentrypoint = \"./gone.sh\"")?
+        for (what, why) in [("broken", "line 1"), ("pack", "does not compile"), ("gone", "has no file 'gone.sh'"), ("nothing", "neither an extension's path nor the id")] {
+            assert check_extension(what, home, td.path(), cfg) is .Err(e) && e.message.contains(why)
+        }
+    }
+}
+
+test "github sources name a repository, a ref and a directory" {
+    let at = GithubSource { owner: "acme", repo: "tools", at: "HEAD", subpath: "" }
+    assert github_source("git:acme/tools")? == .Some(at.clone())
+    assert github_source("git:acme/tools@v1.2")? == .Some(GithubSource { at: "v1.2", ..at.clone() })
+    assert github_source("git:acme/tools/a/b@feat/x")? == .Some(GithubSource { at: "feat/x", subpath: "a/b", ..at.clone() })
+    assert github_source("https://github.com/acme/tools/tree/main/a/b/")? == .Some(GithubSource { at: "main", subpath: "a/b", ..at })
+    assert github_source("https://github.com/acme/tools/releases/download/v1/x.zip")? == .None && github_source("./tools")? == .None
+    for bad in ["git:", "git:acme", "git:acme/tools@", "git:acme/../x", "git:acme/tools@../..", "git:acme/to ols", "git:acme/tools?x", "git:acme/tools/../../x", "git:/acme/tools"] {
+        assert (try github_source(bad)).is_err()
+    }
+}
+
+priv fn bytes_route(url: str, body: [u8]) -> http.StubRoute {
+    http.StubRoute.ok(.Get, .Url { url: url.clone() }, 200u16, http.ClientHeaders.new(), body.to_vec())
+}
+
+/// Packs `what` in `from` into `<dir>/<name>` and returns the archive.
+priv fn packed(dir: str, name: str, from: str, what: str) -> Vec<u8> needs { std.sys.Fs } fails { ToolError, std.sys.IoError } {
+    let _ = run_archive_tool("create", "${dir}/${name}", from, [what.clone()])?
+    std.sys.Fs.read("${dir}/${name}")?
+}
+
+test "extensions install from an https archive or script and from a directory of a github repository" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-remote")?
+        defer { td.close() ?? () }
+        let home = "${td.path()}/home"
+        let src = "${td.path()}/src"
+        put_extension(src, "bundle", "id = \"bundle\"\nentrypoint = \"./run.sh\"")?
+        put_file("${src}/bundle/run.sh", "#!/bin/sh\necho ran\n")?
+        put_extension(src, "tools-abc/sub", "id = \"sub\"\nversion = \"3\"")?
+        put_file("${src}/tools-abc/one.lua", "x = 1")?
+        put_file("${src}/tools-abc/README.md", "tools")?
+        let repo = packed(td.path(), "repo.tar.gz", src, "tools-abc")?
+        let config = http.ClientStubConfig.empty()
+            .with_route(redirect_route("https://a.test/dl/bundle.tar.gz?v=1", "https://cdn.test/blob")?)
+            .with_route(bytes_route("https://cdn.test/blob", packed(td.path(), "b.tar.gz", src, "bundle")?))
+            .with_route(bytes_route("https://a.test/note.lua", b"function on_before_tool() end"))
+            .with_route(bytes_route("https://a.test/bad.lua", b"function ("))
+            .with_route(bytes_route("https://a.test/junk.zip", b"junk"))
+            .with_route(bytes_route("https://codeload.github.com/acme/tools/tar.gz/HEAD", repo))
+            .with_route(bytes_route("https://codeload.github.com/acme/tools/tar.gz/v2", repo))
+            .with_default_reply(.Ok { status: 404u16 })
+        provide { http.Client.Stub(config) } {
+            let bundle = install_extension_from_source("https://a.test/dl/bundle.tar.gz?v=1", home)?
+            assert bundle.id == "bundle" && exec_plugin_entrypoint(bundle.entrypoint, "{}", 5000u64)? == "ran"
+            assert install_extension_from_source("https://a.test/note.lua", home)?.path == "${extensions_dir(home)}/note.lua"
+            assert install_extension_from_source("git:acme/tools/sub", home)?.version == "3"
+            assert install_extension_from_source("https://github.com/acme/tools/tree/v2/one.lua", home)?.id == "one"
+            assert install_extension_from_source("${src}/tools-abc/sub", home)?.path == "${extensions_dir(home)}/sub"
+            let names = installed_names(home)
+            assert names == ["bundle", "note.lua", "one.lua", "sub"]
+            for (source, why) in [
+                ("https://a.test/bad.lua", "does not compile"),
+                ("https://a.test/junk.zip", "zip"),
+                ("https://a.test/gone.zip", "HTTP 404"),
+                ("https://a.test/page.html", "must end in"),
+                ("git:acme/tools/nothing", "no extension at 'nothing'"),
+                ("git:acme/tools", "there is no extension.toml"),
+                ("${src}/gone", "does not exist"),
+            ] {
+                assert (try install_extension_from_source(source, home)) is .Err(e) && e.message.contains(why)
+            }
+            assert installed_names(home) == names && http.ClientStubCtrl.open_body_count() == 0u64
+        }
+    }
+}
+
+test "a download never goes to a private address or over plain http, whatever redirects there" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-ssrf")?
+        defer { td.close() ?? () }
+        let home = td.path()
+        let config = http.ClientStubConfig.empty()
+            .with_route(redirect_route("https://a.test/in.lua", "https://169.254.169.254/x.lua")?)
+            .with_route(redirect_route("https://a.test/down.lua", "http://b.test/x.lua")?)
+            .with_route(redirect_route("https://a.test/loop.lua", "https://a.test/loop.lua")?)
+            .with_default_reply(.Ok { status: 200u16 })
+        provide { http.Client.Stub(config) } {
+            for source in ["http://127.0.0.1/x.lua", "https://127.0.0.1/x.lua", "https://localhost/x.zip", "https://10.0.0.1/x.zip", "https://[::1]/x.lua", "http://a.test/x.lua", "file:///x.lua", "https://u:p@a.test/x.lua"] {
+                assert (try install_extension_from_source(source, home)).is_err()
+            }
+            assert (try install_extension_from_source("http://a.test/x.lua", home, true)).is_err()
+            assert http.ClientStubCtrl.request_count() == 0u64
+            assert (try install_extension_from_source("https://a.test/in.lua", home)) is .Err(e) && e.message.contains("private or loopback")
+            assert (try install_extension_from_source("https://a.test/down.lua", home)) is .Err(e) && e.message.contains("over https")
+            assert http.ClientStubCtrl.request_count() == 2u64
+            assert (try install_extension_from_source("https://a.test/loop.lua", home)) is .Err(e) && e.message.contains("redirects")
+            assert installed_names(home).is_empty()
+            // A server on this machine is fine when the caller says so.
+            assert install_extension_from_source("http://127.0.0.1/x.lua", home, true)?.id == "x"
+        }
+    }
+}

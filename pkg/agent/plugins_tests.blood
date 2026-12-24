@@ -1,0 +1,218 @@
+namespace agent
+
+priv fn env_plugin() -> PluginManifest {
+    PluginManifest {
+        id: "envy",
+        name: "Envy",
+        entrypoint: "env",
+        hooks: ["after:turn"],
+        tools: [PluginToolDef { name: "env", command: "env" }],
+    }
+}
+
+test "a plugin gets PATH, its payload and its own variables, but no server secret" {
+    let base: Vec<str> = ["PATH=/usr/bin:/bin", "HOME=/tmp/h", "FALQ_VAULT_KEY=secret123", "OPENAI_API_KEY=secret123"]
+    // The payload wins over an entry of the same name.
+    let extra: Vec<str> = ["CALC_TOKEN=tok=1", "FALQ_PAYLOAD=forged"]
+    let payload = "{\"x\":\"a b\"}"
+    let plugins: Vec<PluginManifest> = [env_plugin()]
+    provide { std.sys.Host } {
+        let ran = exec_plugin_entrypoint("env", payload, 5000u64, base, extra)?
+        let tool = execute_plugin_tool(plugins.view_of(), "envy", "env", payload, base, extra)?
+        let hook = dispatch_hook_event(plugins.view_of(), "after:turn", payload, base, extra)
+        assert hook.matched == 1u64 && hook.deliveries[0].ok
+        for out in [ran, tool, hook.deliveries[0].output.clone()] {
+            let lines = out.lines()
+            assert lines.contains("PATH=/usr/bin:/bin") && lines.contains("HOME=/tmp/h")
+            assert lines.contains("FALQ_PAYLOAD=${payload}") && lines.contains("CALC_TOKEN=tok=1")
+            assert !out.contains("secret123") && !out.contains("forged")
+        }
+    }
+}
+
+test "a plugin run without a base environment still finds programs on PATH" {
+    provide { std.sys.Host } {
+        let out = exec_plugin_entrypoint("env", "{}", 5000u64)?
+        assert out.lines().contains("PATH=/usr/local/bin:/usr/bin:/bin") && !out.contains("HOME=")
+    }
+}
+
+priv fn spec_names(filter: ToolSpecFilter) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in builtin_tool_specs_filtered(filter) {
+        out.push(s.name.clone())
+    }
+    out
+}
+
+test "filtered tool specs drop MCP tools without a server and top-level tools for a subagent" {
+    let mcp = ["mcp_tool_search", "mcp_tool_call", "mcp_resource_read"]
+    let top = ["ask_user", "ask_secret", "todo_write", "todo_read", "manage_skill", "core_memory_set", "delegate_task"]
+    let all = builtin_tool_specs().len()
+    assert builtin_tool_specs_filtered(ToolSpecFilter { has_mcp: true, is_subagent: false }) == builtin_tool_specs()
+    assert spec_names(ToolSpecFilter { has_mcp: false, is_subagent: false }).len() == all - mcp.len()
+    assert spec_names(ToolSpecFilter { has_mcp: true, is_subagent: true }).len() == all - top.len()
+    let least = spec_names(ToolSpecFilter { has_mcp: false, is_subagent: true })
+    assert least.len() == all - mcp.len() - top.len() && least.contains("bash")
+    for name in mcp {
+        assert !least.contains(name) && spec_names(ToolSpecFilter { has_mcp: true, is_subagent: true }).contains(name)
+    }
+    for name in top {
+        assert !least.contains(name) && spec_names(ToolSpecFilter { has_mcp: false, is_subagent: false }).contains(name)
+    }
+}
+
+test "every built-in tool schema is valid JSON, and delegate_task offers its options" {
+    for s in builtin_tool_specs() {
+        assert parse_tool_args_object(s.name, s.params_json)?.tool == s.name
+        if s.name == "delegate_task" {
+            let sig = render_compact_tool_signature(s)
+            assert sig.contains("model?: string") && sig.contains("harness?: string")
+            assert sig.contains("interaction_mode?: \"default\"|\"plan\"") && sig.contains("isolation?: \"shared\"|\"worktree\"")
+        }
+    }
+}
+
+priv const GUARD_TOML: str = r##"
+id = "my-guard"
+name = "My Guard"
+version = "0.2.0"
+entrypoint = "./hook.sh --strict"
+hooks = ["before_tool", "after_tool"]
+
+[[tools]]
+name = "check"
+description = "Run custom check"
+command = "./check.sh"
+params_json = '{"type":"object","properties":{"target":{"type":"string"}}}'
+
+[[tools]]
+name = "date"
+command = "date -u"
+"##
+
+test "parse_plugin_toml reads every field, and resolves only ./ commands against the plugin's directory" {
+    let m = parse_plugin_toml(GUARD_TOML, "/p/my-guard")?
+    assert m == PluginManifest {
+        id: "my-guard",
+        name: "My Guard",
+        version: "0.2.0",
+        entrypoint: "/p/my-guard/hook.sh --strict",
+        hooks: ["before_tool", "after_tool"],
+        tools: [
+            PluginToolDef { name: "check", description: "Run custom check", command: "/p/my-guard/check.sh", params_json: "{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"}}}" },
+            PluginToolDef { name: "date", command: "date -u" },
+        ],
+    }
+    // Both spellings of an event are one event, and only that one.
+    assert plugin_subscribes_hook(m, "before:tool") && plugin_subscribes_hook(m, "before_tool") && !plugin_subscribes_hook(m, "before:turn")
+    assert parse_plugin_toml("id = \"x\"", "/p/x")? == PluginManifest { id: "x", name: "x" }
+    assert !parse_plugin_toml("id = \"x\"\nenabled = false", "/p/x")?.enabled
+    assert parse_plugin_toml("id = \"x\"\nentrypoint = \"./run\"", "/it's/$(x)")?.entrypoint == "'/it'\\''s/$(x)'/run"
+}
+
+test "parse_plugin_toml rejects bad ids, escaping commands, and values of the wrong type" {
+    for id in ["", "a:b", "a/b", "..", "a..b", "a=b", "a b", "a\\tb", "a__b"] {
+        assert (try parse_plugin_toml("id = \"${id}\"", "/p")) is .Err(e) && e.message.contains("'id' must be")
+    }
+    for bad in [
+        "entrypoint = \"./../other/hook.sh\"",
+        "entrypoint = \"./a/../../hook.sh\"",
+        "entrypoint = 1",
+        "enabled = \"false\"",
+        "hooks = \"before_tool\"",
+        "hooks = [1]",
+        "tools = 1",
+        "[[tools]]\nname = \"t\"",
+        "[[tools]]\ncommand = \"true\"",
+        "[[tools]]\nname = \"a b\"\ncommand = \"true\"",
+        "[[tools]]\nname = \"t\"\ncommand = \"true\"\nparams_json = \"[]\"",
+        "[[tools]]\nname = \"t\"\ncommand = \"true\"\nparams_json = \"{\"",
+        "name = ",
+    ] {
+        assert (try parse_plugin_toml("id = \"x\"\n${bad}", "/p")).is_err()
+    }
+}
+
+test "merge_plugins keeps the dotfile order and lets a stored plugin replace or disable one of its id" {
+    let dot = [PluginManifest { id: "a", name: "dot a" }, PluginManifest { id: "b", name: "dot b", tools: [PluginToolDef { name: "t", command: "true" }] }]
+    let stored = [PluginManifest { id: "z", name: "z" }, PluginManifest { id: "b", name: "off b", enabled: false, tools: [PluginToolDef { name: "t", command: "true" }] }]
+    let all = merge_plugins(dot, stored)
+    assert [p.name.clone() for p in all] == ["dot a", "off b", "z"]
+    assert plugin_tool_specs(dot).len() == 1u64 && plugin_tool_specs(all.view_of()).is_empty()
+    assert merge_plugins(dot, []) == dot.to_vec() && merge_plugins([], stored) == stored.to_vec()
+}
+
+test "parse_before_tool_decision blocks only when told to, and takes new arguments only as an object" {
+    let allow = BeforeToolDecision {}
+    for plain in ["", "ok", "blocked", "[1]", "\"block\"", "{\"decision\":", "{}", "{\"decision\":\"allow\"}", "{\"decision\":1}", "{\"updated_args\":[1]}", "{\"updated_args\":null}", "{\"updated_args_json\":\"nope\"}"] {
+        assert parse_before_tool_decision(plain) == allow
+    }
+    assert parse_before_tool_decision("{\"decision\":\"block\"}") == BeforeToolDecision { decision: "block", reason: "blocked by plugin hook" }
+    assert parse_before_tool_decision("{\"decision\":\"block\",\"reason\":\"no\",\"updated_args\":{}}") == BeforeToolDecision { decision: "block", reason: "no" }
+    let nested = parse_before_tool_decision("{\"decision\":\"allow\",\"updated_args\":{\"path\":\"a \\\"b\\\"\",\"n\":[1,{\"x\":null}]}}")
+    assert nested == BeforeToolDecision { updated_args_json: "{\"path\":\"a \\\"b\\\"\",\"n\":[1,{\"x\":null}]}" }
+    assert parse_before_tool_decision("{\"updated_args_json\":\"{\\\"a\\\":1}\"}").updated_args_json == "{\"a\":1}"
+}
+
+test "parse_before_tool_decision decodes escapes that would hide a redaction placeholder" {
+    let want = "{\"key\":\"[REDACTED:api_key:deadbeef]\"}"
+    let as_text = parse_before_tool_decision("{\"updated_args_json\":\"{\\\"key\\\": \\\"\\\\u005bREDACTED:api_key:deadbeef]\\\"}\"}")
+    assert as_text.updated_args_json == want
+    let as_object = parse_before_tool_decision("{\"updated_args\":{\"key\": \"\\u005bREDACTED:api_key:deadbeef]\"}}")
+    assert as_object.updated_args_json == want
+    let in_key = parse_before_tool_decision("{\"updated_args\":{\"\\u005bREDACTED:api_key:deadbeef]\":1}}")
+    assert in_key.updated_args_json == "{\"[REDACTED:api_key:deadbeef]\":1}"
+}
+
+test "a before_tool hook can ask for approval, under either name, and block outranks it" {
+    assert parse_before_tool_decision("{\"decision\":\"confirm\",\"reason\":\"risky\",\"updated_args\":{\"a\":1}}") == BeforeToolDecision { decision: "confirm", reason: "risky", updated_args_json: "{\"a\":1}" }
+    assert parse_before_tool_decision("{\"action\":\"confirm\"}").decision == "confirm"
+    assert parse_before_tool_decision("{\"action\":\"block\",\"decision\":\"confirm\"}").decision == "block"
+}
+
+test "after_tool and before_model answers change something only through their own string field" {
+    assert parse_after_tool_decision("{\"updated_output\":\"new\"}") == AfterToolDecision { updated_output: .Some("new") }
+    assert parse_after_tool_decision("{\"updated_output\":\"\"}") == AfterToolDecision { updated_output: .Some("") }
+    assert parse_before_model_decision("{\"inject_context\":\"note\"}") == BeforeModelDecision { inject_context: "note" }
+    for plain in ["", "ok", "[1]", "{}", "{\"updated_output\":1,\"inject_context\":1}", "{\"updated_output\":null}"] {
+        assert parse_after_tool_decision(plain) == AfterToolDecision {} && parse_before_model_decision(plain) == BeforeModelDecision {}
+    }
+}
+
+test "parse_plugin_toml resolves a lua plugin's script inside its directory, and its tools to functions" {
+    let m = parse_plugin_toml("id = \"x\"\nkind = \"lua\"\nentrypoint = \"./main.lua\"\n[[tools]]\nname = \"check\"\ncommand = \"tool_check\"", "/it's/x")?
+    assert m.kind == "lua" && m.entrypoint == "/it's/x/main.lua" && m.tools[0].command == "tool_check"
+    for bad in [
+        "kind = \"wasm\"",
+        "kind = \"lua\"",
+        "kind = \"lua\"\nentrypoint = \"main.sh\"",
+        "kind = \"lua\"\nentrypoint = \"../other/main.lua\"",
+        "kind = \"lua\"\nentrypoint = \"/etc/main.lua\"",
+        "kind = \"lua\"\nentrypoint = \"main.lua\"\n[[tools]]\nname = \"t\"\ncommand = \"./t.sh\"",
+        "kind = \"lua\"\nentrypoint = \"main.lua\"\n[[tools]]\nname = \"t\"\ncommand = \"1t\"",
+    ] {
+        assert (try parse_plugin_toml("id = \"x\"\n${bad}", "/p")).is_err()
+    }
+}
+
+test "a lua plugin's script never reaches a shell" {
+    let ps: Vec<PluginManifest> = [PluginManifest { id: "l", name: "l", kind: "lua", entrypoint: "echo ran", hooks: ["*"], tools: [PluginToolDef { name: "t", command: "echo ran" }] }]
+    provide { std.sys.Host } {
+        let d = dispatch_hook_event(ps.view_of(), "after:turn", "{}").deliveries
+        assert d.len() == 1u64 && !d[0].ok && !d[0].output.contains("ran\n") && d[0].output.contains("LuaPluginPool")
+        assert (try execute_plugin_tool(ps.view_of(), "l", "t", "{}")) is .Err(e) && e.message.contains("LuaPluginPool")
+    }
+}
+
+test "fail_mode is open or closed, and an extension's comes from its manifest" {
+    assert parse_plugin_toml("id = \"x\"", "/p")?.fail_mode == "open"
+    for mode in ["open", "closed"] {
+        assert parse_plugin_toml("id = \"x\"\nfail_mode = \"${mode}\"", "/p")?.fail_mode == mode
+    }
+    for bad in ["\"Closed\"", "\"\"", "true"] {
+        assert (try parse_plugin_toml("id = \"x\"\nfail_mode = ${bad}", "/p")) is .Err(e) && e.message.contains("fail_mode")
+    }
+    // Manifests stored before there was a fail_mode still load.
+    assert std.json.decode<PluginManifest>("{\"id\":\"x\",\"name\":\"x\"}")? == PluginManifest { id: "x", name: "x", fail_mode: "open", settings_json: "{}" }
+}

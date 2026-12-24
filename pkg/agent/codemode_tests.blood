@@ -1,0 +1,130 @@
+namespace agent
+
+/// `echo` answers its arguments, `words` answers four lines, `boom` fails, anything else names itself.
+priv layer CodemodeTools: ToolRunner {
+    fn execute(call: ToolCall) -> str fails { ToolError } {
+        if call.name == "echo" {
+            return call.args_json.clone()
+        }
+        if call.name == "words" {
+            return "alpha\nbeta\nalphabet\ngamma"
+        }
+        if call.name == "boom" {
+            fail ToolError { tool: "boom", message: "it broke" }
+        }
+        "tool:${call.name}"
+    }
+}
+
+priv layer CancelledControl: TurnControl {
+    fn is_cancelled() -> bool { true }
+    fn drain_steer() -> Vec<str> { [] }
+    fn request_confirm(call_id: str, tool: str, args_json: str) -> bool {
+        let _ = call_id
+        let _ = tool
+        let _ = args_json
+        false
+    }
+}
+
+priv fn dag_output(r: CodemodeResult, id: str) -> str {
+    let v = std.json.decode_value_bytes(std.bytes.of_str(r.value_json).view_of(), 16u64) ?? .Null
+    let field = v.get(id) ?? .Null
+    if field is .Str { value } { value.clone() } else { "" }
+}
+
+test "a dag runs independent roots together, then feeds their filtered outputs to a dependent step" {
+    let steps: Vec<CodemodeDagStep> = [
+        CodemodeDagStep { id: "a", tool: "echo", args_json: "{\"v\":\"A\"}" },
+        CodemodeDagStep { id: "b", tool: "words", filter_contains: "alpha" },
+        CodemodeDagStep { id: "c", tool: "boom" },
+        CodemodeDagStep { id: "d", tool: "echo", args_json: "{\"from\":\"{{step.a}}\",\"lines\":\"{{step.b}}\"}", depends_on: ["a", "b"] },
+    ]
+    assert codemode_dag_waves(steps)? == [[0u64, 1u64, 2u64], [3u64]]
+    let r = provide { std.sys.Host, std.tasks.PoolTasks, CodemodeTools, NoopTurnControl } { run_codemode_dag(steps)? }
+    assert dag_output(r, "a") == "{\"v\":\"A\"}"
+    assert dag_output(r, "b") == "alpha\nalphabet"
+    assert dag_output(r, "c") == "error: it broke"
+    assert dag_output(r, "d") == "{\"from\":\"{\\\"v\\\":\\\"A\\\"}\",\"lines\":\"alpha\\nalphabet\"}"
+    assert r.calls.len() == 4u64 && r.calls[2].name == "boom" && r.calls[2].status == "error"
+    assert r.calls[3].name == "echo" && r.calls[3].status == "ok"
+    assert r.output.contains("[d]\n") && !r.truncated
+}
+
+test "a dag refuses cycles and unknown dependencies, and stops when the turn is cancelled" {
+    let cycle: Vec<CodemodeDagStep> = [
+        CodemodeDagStep { id: "x", tool: "echo", depends_on: ["y"] },
+        CodemodeDagStep { id: "y", tool: "echo", depends_on: ["x"] },
+        CodemodeDagStep { id: "z", tool: "echo" },
+    ]
+    let looped: Result<Vec<Vec<u64>>, ToolError> = try codemode_dag_waves(cycle)
+    assert looped is .Err(e) && e.message.contains("dependency cycle among steps: x, y (found at '")
+    // Steps that only wait on a cycle, or feed it, are not blamed for it.
+    let around: Vec<CodemodeDagStep> = [
+        CodemodeDagStep { id: "before", tool: "echo" },
+        CodemodeDagStep { id: "p", tool: "echo", depends_on: ["r", "before"] },
+        CodemodeDagStep { id: "q", tool: "echo", depends_on: ["p"] },
+        CodemodeDagStep { id: "r", tool: "echo", depends_on: ["q"] },
+        CodemodeDagStep { id: "after", tool: "echo", depends_on: ["r"] },
+    ]
+    let ring: Result<Vec<Vec<u64>>, ToolError> = try codemode_dag_waves(around)
+    assert ring is .Err(e) && e.message.contains("among steps: p, q, r (")
+    let lone: Vec<CodemodeDagStep> = [CodemodeDagStep { id: "x", tool: "echo", depends_on: ["nope"] }]
+    let unknown: Result<Vec<Vec<u64>>, ToolError> = try codemode_dag_waves(lone)
+    assert unknown is .Err(e) && e.message.contains("unknown step 'nope'")
+    provide { std.sys.Host, std.tasks.PoolTasks, CodemodeTools, CancelledControl } {
+        let stopped: Result<CodemodeResult, ToolError> = try run_codemode_dag(cycle.slice(2u64, 3u64).view_of())
+        assert stopped is .Err(e) && e.message == CANCELLED_TOOL_OUTPUT
+    }
+}
+
+test "a dag cuts an output past the byte cap" {
+    let big = "y".repeat(MAX_CODEMODE_OUTPUT_BYTES + 10u64)
+    let one: Vec<CodemodeDagStep> = [CodemodeDagStep { id: "big", tool: "echo", args_json: big }]
+    let r = provide { std.sys.Host, std.tasks.PoolTasks, CodemodeTools, NoopTurnControl } {
+        run_codemode_dag(one)?
+    }
+    assert r.truncated && dag_output(r, "big").len() == MAX_CODEMODE_OUTPUT_BYTES
+}
+
+priv layer SlowReadTools: ToolRunner needs { std.sys.Clock } {
+    fn execute(call: ToolCall) -> str fails { ToolError } {
+        if call.name == "read_file" {
+            std.sys.Clock.sleep(std.time.Duration { ns: 90_000_000i64 })
+            return "{\"tool\":\"read_file\",\"args\":${call.args_json}}"
+        }
+        "ok:${call.name}:${call.args_json}"
+    }
+}
+
+test "a dag extracts json fields and runs parallel waves concurrently" {
+    let steps: Vec<CodemodeDagStep> = [
+        CodemodeDagStep { id: "r1", tool: "read_file", args_json: "{\"p\":1}", extract_json_field: "tool" },
+        CodemodeDagStep { id: "r2", tool: "read_file", args_json: "{\"p\":2}", extract_json_field: "tool" },
+        CodemodeDagStep { id: "r3", tool: "read_file", args_json: "{\"p\":3}", extract_json_field: "tool" },
+        CodemodeDagStep { id: "r4", tool: "read_file", args_json: "{\"p\":4}", extract_json_field: "tool" },
+        CodemodeDagStep { id: "join", tool: "grep", args_json: "{\"got\":\"{{step.r1}}\"}", depends_on: ["r1", "r2", "r3", "r4"] },
+    ]
+    provide { std.sys.Host, std.tasks.PoolTasks, SlowReadTools, NoopTurnControl } {
+        let start = std.sys.Clock.now()
+        let r = run_codemode_dag(steps.view_of())?
+        let elapsed_ms = (std.sys.Clock.now() - start) / 1_000_000u64
+        assert dag_output(r, "r1") == "read_file"
+        assert dag_output(r, "join") == "ok:grep:{\"got\":\"read_file\"}"
+        assert elapsed_ms < 250u64
+    }
+}
+
+test "compact tool catalog keeps every tool visible at a fraction of JSON schema size" {
+    let specs = builtin_tool_specs()
+    let compact = render_compact_tool_catalog(specs.view_of())
+    let raw_bytes: u64 = 0u64
+    for s in specs {
+        assert compact.contains("${s.name}(")
+        raw_bytes += s.name.len() + s.description.len() + s.params_json.len() + 32u64
+    }
+    assert compact.contains("read_file({path: string, ")
+    assert compact.contains("bash({command: string, cwd?: string, timeout_ms?: integer}): string")
+    // Compact typed signatures must be meaningfully smaller than raw JSON schemas.
+    assert compact.len() * 100u64 < raw_bytes * 65u64
+}

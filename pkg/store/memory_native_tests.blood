@@ -1,0 +1,333 @@
+/// Behavior of the store's vector index, content filter, latency quantiles, checkpoint proofs, private
+/// address table and keyed limiter.
+namespace store
+
+priv fn near(got: f32, want: f32) -> bool {
+    let d = got - want
+    d < 0.00001f32 && d > -0.00001f32
+}
+
+/// A vector close to axis `topic` of a `dims`-sized space; `i` moves it a little, differently for each `i`.
+priv fn topic_vector(topic: u64, i: u64, dims: u64) -> Vec<f32> {
+    let rng = std.rand.seeded(topic * 100_003u64 + i)
+    [((if d == topic { 1.0f64 } else { 0.0f64 }) + (rng.unit() - 0.5) * 0.2).to_f32() for d in 0u64..dims]
+}
+
+priv fn topic_cache(topics: u64, per_topic: u64, dims: u64) -> VectorCache {
+    let vc = VectorCache.new(topics * per_topic)
+    vc.ivf_min_entries = 16u64
+    for i in 0u64..topics * per_topic {
+        vc.upsert(VectorRecord { id: "t${i % topics}-${i}", content: "note ${i}", vector: topic_vector(i % topics, i, dims) })
+    }
+    vc
+}
+
+priv fn hit_ids(hits: [ScoredVector]) -> Vec<str> {
+    [h.record.id.clone() for h in hits]
+}
+
+test "blas.Ref dot products and matrix scores match exact values and the SIMD kernel" {
+    provide { blas.Ref } {
+        let a: Vec<f32> = [1.0f32, -2.0f32, 3.5f32]
+        let b: Vec<f32> = [4.0f32, 0.5f32, 2.0f32]
+        assert near(dot_f32_blas(a.view_of(), b.view_of()), 10.0f32)
+        assert dot_f32_blas(a.view_of(), []) == 0.0f32 && dot_f32_blas([], []) == 0.0f32
+
+        let matrix: Vec<f32> = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, -1.0f32, 2.0f32, 0.25f32]
+        let scores = score_matrix_blas(matrix.view_of(), 3u64, b.view_of())?
+        assert scores.len() == 3u64 && near(scores[0], 4.0f32) && near(scores[1], 2.5f32) && near(scores[2], -2.5f32)
+        assert (try score_matrix_blas(matrix.view_of(), 4u64, b.view_of())) is .Err(.BufferTooSmall { .. })
+        assert score_matrix_blas([], 0u64, b.view_of())?.is_empty()
+
+        // Every tail length of the 16- and 8-wide loops.
+        for n in 1u64..40u64 {
+            let x = [(i + 1u64).to_f32() * 0.125f32 for i in 0u64..n]
+            let y = [(n - i).to_f32() * 0.25f32 for i in 0u64..n]
+            assert near(dot_f32_unrolled(x.view_of(), y.view_of()), dot_f32_blas(x.view_of(), y.view_of()))
+        }
+    }
+}
+
+test "IVF search finds the exact top-k of clustered vectors while scanning one cell" {
+    provide { std.tasks.PoolTasks } {
+        let dims: u64 = 16u64
+        let vc = topic_cache(8u64, 40u64, dims)
+        let exact: Vec<Vec<str>> = []
+        for topic in 0u64..8u64 {
+            exact.push(hit_ids(vc.search(topic_vector(topic, 9_999u64, dims).view_of(), 5u64).view_of()))
+        }
+        assert vc.ivf_cells() == 0u64
+        vc.rebuild_ivf(8u64, 25u64)?
+        assert vc.ivf_cells() == 8u64
+        for probes in [1u64, 3u64, 8u64] {
+            vc.nprobe = probes
+            for topic in 0u64..8u64 {
+                let hits = vc.search(topic_vector(topic, 9_999u64, dims).view_of(), 5u64)
+                assert hit_ids(hits.view_of()) == exact[topic] && hits[0].record.id.starts_with("t${topic}-")
+            }
+        }
+        // One cell holds 40 entries, so a larger request has to reach into more of them.
+        vc.nprobe = 1u64
+        let q = [1.0f32 for _ in 0u64..dims]
+        assert vc.search(q.view_of(), 100u64).len() == 100u64
+        assert vc.search(q.view_of(), 1_000u64).len() == 320u64
+    }
+}
+
+test "the IVF index follows updates, evictions and vectors no centroid can rank" {
+    provide { std.tasks.PoolTasks } {
+        let dims: u64 = 16u64
+        let vc = topic_cache(8u64, 10u64, dims)
+        vc.rebuild_ivf(8u64)?
+        vc.nprobe = 1u64
+        // The cache is full: "fresh" evicts slot 0 ("t0-0") and joins topic 5's cell.
+        let probe = topic_vector(5u64, 77_777u64, dims)
+        vc.upsert(VectorRecord { id: "fresh", content: "fresh", vector: probe.clone() })
+        assert !vc.contains("t0-0") && vc.len() == 80u64
+        assert vc.search(probe.view_of(), 1u64)[0].record.id == "fresh"
+        // Rewriting an entry moves it to another topic's cell and leaves nothing behind.
+        let moved = topic_vector(2u64, 88_888u64, dims)
+        vc.upsert(VectorRecord { id: "fresh", content: "moved", vector: moved.clone() })
+        assert vc.search(moved.view_of(), 1u64)[0].record.id == "fresh"
+        assert !hit_ids(vc.search(probe.view_of(), 5u64).view_of()).contains("fresh")
+        // Another model's vectors stay searchable, before and after a rebuild.
+        vc.upsert(VectorRecord { id: "small", content: "other model", vector: [1.0f32, 0.0f32] })
+        vc.upsert(VectorRecord { id: "zero", content: "no direction", vector: [0.0f32 for _ in 0u64..dims] })
+        let small: Vec<f32> = [1.0f32, 0.0f32]
+        assert hit_ids(vc.search(small.view_of(), 3u64).view_of()) == ["small"]
+        vc.rebuild_ivf(8u64)?
+        assert vc.ivf_cells() == 8u64 && hit_ids(vc.search(small.view_of(), 3u64).view_of()) == ["small"]
+        assert vc.search(moved.view_of(), 80u64).len() <= 78u64
+
+        vc.ivf_min_entries = 81u64
+        vc.rebuild_ivf(8u64)?
+        assert vc.ivf_cells() == 0u64
+    }
+}
+
+test "an index trains on a snapshot while the cache goes on changing" {
+    provide { std.tasks.PoolTasks } {
+        let dims: u64 = 16u64
+        let vc = topic_cache(8u64, 10u64, dims)
+        let .Some(snap) = vc.snapshot_ivf_training() else { assert false; return }
+        // The cache is full, so each of these evicts an entry the snapshot has.
+        let probe = topic_vector(3u64, 55_555u64, dims)
+        vc.upsert(VectorRecord { id: "late", content: "late", vector: probe.clone() })
+        vc.upsert(VectorRecord { id: "small", content: "other model", vector: [1.0f32, 0.0f32] })
+        let trained = train_ivf_centroids(snap)?
+        assert vc.ivf_cells() == 0u64 && vc.install_ivf(trained) && vc.ivf_cells() == 8u64
+        vc.nprobe = 1u64
+        assert vc.search(probe.view_of(), 1u64)[0].record.id == "late"
+        let small: Vec<f32> = [1.0f32, 0.0f32]
+        assert hit_ids(vc.search(small.view_of(), 3u64).view_of()) == ["small"]
+        assert vc.search(probe.view_of(), 80u64).len() <= 79u64
+
+        // Centroids of another size rank nothing here, and leave the index as it is.
+        let other = topic_cache(2u64, 10u64, 4u64)
+        let .Some(narrow) = other.snapshot_ivf_training(2u64) else { assert false; return }
+        assert !vc.install_ivf(train_ivf_centroids(narrow, 2u64)?) && vc.ivf_cells() == 8u64
+        vc.ivf_min_entries = 81u64
+        assert vc.snapshot_ivf_training() is .None && VectorCache.new().snapshot_ivf_training() is .None
+    }
+}
+
+test "total_upserts goes on counting when a full cache evicts" {
+    provide { std.sys.Host } {
+        let vc = VectorCache.new(2u64)
+        assert vc.total_upserts() == 0u64
+        for i in 0u64..5u64 {
+            vc.upsert(VectorRecord { id: "v${i}", content: "c${i}", vector: [1.0f32] })
+        }
+        vc.upsert(VectorRecord { id: "v4", content: "again", vector: [1.0f32] })
+        assert vc.len() == 2u64 && vc.total_upserts() == 6u64
+        let db = Store.open_memory()?
+        defer { db.close() }
+        db.upsert_memory_vector(VectorRecord { id: "stored", content: "s", vector: [1.0f32] })?
+        assert vc.warm_from_store(mut db)? == 1u64 && vc.total_upserts() == 7u64
+    }
+}
+
+test "a warmed cache builds its IVF index only from ivf_min_entries on" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let db = Store.open_memory()?
+        defer { db.close() }
+        for i in 0u64..36u64 {
+            db.upsert_memory_vector(VectorRecord { id: "m${i}", content: "memory ${i}", vector: topic_vector(i % 4u64, i, 8u64), created_at: i.to_i64() })?
+        }
+        let vc = VectorCache.new()
+        assert vc.warm_from_store(mut db)? == 36u64
+        vc.rebuild_ivf()?
+        assert vc.ivf_cells() == 0u64
+        vc.ivf_min_entries = 36u64
+        vc.rebuild_ivf()?
+        assert vc.ivf_cells() == 6u64
+    }
+}
+
+test "cluster_archival_memories puts each topic in its own cluster" {
+    provide { std.tasks.PoolTasks } {
+        let dims: u64 = 12u64
+        // Lengths differ inside a topic; only direction counts.
+        let records = [VectorRecord { id: "${i % 3u64}:${i}", content: "c", vector: [v * (1u64 + i % 5u64).to_f32() for v in topic_vector(i % 3u64, i, dims)] } for i in 0u64..60u64]
+        records.push(VectorRecord { id: "unembedded", content: "c" })
+        records.push(VectorRecord { id: "other-model", content: "c", vector: [1.0f32, 2.0f32] })
+        let clusters = cluster_archival_memories(records.view_of(), 3u64)?
+        assert clusters.len() == 3u64
+        let topics: Set<str> = Set.new()
+        for c in clusters {
+            let topic = c.records[0].id[0u64..1u64].clone()
+            assert c.records.len() == 20u64 && c.centroid.len() == dims && near(f32_norm(c.centroid.view_of()), 1.0f32)
+            for r in c.records {
+                assert r.id.starts_with(topic)
+            }
+            assert topics.insert(topic)
+        }
+        assert cluster_archival_memories(records.view_of(), 3u64)? == clusters
+        assert cluster_archival_memories([], 3u64)?.is_empty() && cluster_archival_memories(records.view_of(), 0u64)?.is_empty()
+        let few: Vec<VectorRecord> = [records[0].clone(), records[1].clone()]
+        assert cluster_archival_memories(few.view_of(), 9u64)?.len() == 2u64
+    }
+}
+
+test "the content Bloom filter has no false negatives and rejects nearly all unseen content" {
+    let f = ContentBloomFilter.new(2_000u64)
+    assert !f.may_contain("memory 0") && f.bloom is .None
+    for i in 0u64..2_000u64 {
+        f.insert("Memory ${i} about deploys")
+    }
+    let false_hits: u64 = 0u64
+    for i in 0u64..2_000u64 {
+        assert f.may_contain("Memory ${i} about deploys") && f.may_contain("  memory ${i}\n ABOUT deploys ")
+        if f.may_contain("unseen ${i}") {
+            false_hits += 1u64
+        }
+    }
+    assert false_hits < 60u64
+
+    let vc = VectorCache.new(1u64)
+    assert !vc.may_contain_content("first") && vc.seen.bloom is .None
+    vc.upsert(VectorRecord { id: "a", content: "first", vector: [1.0f32] })
+    vc.upsert(VectorRecord { id: "b", content: "second", vector: [1.0f32] })
+    assert !vc.contains("a") && vc.may_contain_content("first") && vc.may_contain_content("second") && !vc.may_contain_content("third")
+}
+
+test "LatencyQuantiles is exact for a short stream and within its rank error on 1,000 shuffled samples" {
+    let q = LatencyQuantiles.new()?
+    assert q.summary()? == QuantileSummary {}
+    for i in 1u64..101u64 {
+        q.observe(i.to_f64())?
+    }
+    q.observe(std.f64.NAN)?
+    assert q.summary()? == QuantileSummary { count: 100u64, p50: 50.0, p95: 95.0, p99: 99.0 }
+
+    let big = LatencyQuantiles.new()?
+    for i in 0u64..1_000u64 {
+        // 617 is coprime to 1000, so this visits 1..=1000 once each, out of order.
+        big.observe((i * 617u64 % 1_000u64 + 1u64).to_f64())?
+    }
+    let s = big.summary()?
+    assert s.count == 1_000u64
+    assert s.p50 >= 480.0 && s.p50 <= 520.0
+    assert s.p95 >= 930.0 && s.p95 <= 970.0
+    assert s.p99 >= 970.0 && s.p99 <= 1_000.0
+}
+
+priv fn checkpoint(n: u64) -> Vec<CheckpointLeaf> {
+    [CheckpointLeaf { path: "src/file${i}.blood", digest_hex: sha256_hex("body ${i}") } for i in 0u64..n]
+}
+
+test "the checkpoint root ignores leaf order and changes with any path or digest" {
+    let leaves = checkpoint(7u64)
+    let root = merkle_root_hex(leaves.view_of())?
+    let shuffled = [leaves[i * 3u64 % 7u64].clone() for i in 0u64..7u64]
+    assert root.len() == 64u64 && merkle_root_hex(shuffled.view_of())? == root
+    assert !(diff_checkpoint_roots(root, root)?)
+    let renamed = leaves.clone()
+    renamed[2].path = "src/other.blood"
+    let edited = leaves.clone()
+    edited[2].digest_hex = sha256_hex("tampered")
+    assert diff_checkpoint_roots(root, merkle_root_hex(renamed.view_of())?)?
+    assert diff_checkpoint_roots(root, merkle_root_hex(edited.view_of())?)?
+    assert (try diff_checkpoint_roots(root, "beef")).is_err()
+    // RFC 6962: the root of no leaves is the hash of nothing.
+    assert merkle_root_hex([])? == sha256_hex([])
+
+    leaves.push(leaves[0].clone())
+    assert (try merkle_root_hex(leaves.view_of())) == .Err(.DuplicatePath { path: "src/file0.blood" })
+    let bad: Vec<CheckpointLeaf> = [CheckpointLeaf { path: "a", digest_hex: "b\0c" }]
+    assert (try merkle_root_hex(bad.view_of())) == .Err(.InvalidDigest { path: "a" })
+}
+
+test "every leaf's inclusion proof verifies, and tampering with root, leaf or proof breaks it" {
+    for n in [1u64, 2u64, 5u64, 8u64, 13u64] {
+        let leaves = checkpoint(n)
+        let tree = CheckpointTree.new(leaves.view_of())?
+        let root = tree.root_hex()
+        assert tree.len() == n && root == merkle_root_hex(leaves.view_of())?
+        for leaf in leaves {
+            let proof = tree.proof(leaf.path)?
+            assert verify_checkpoint_inclusion(root, leaf, proof)
+            assert !verify_checkpoint_inclusion(sha256_hex("other root"), leaf, proof)
+            assert !verify_checkpoint_inclusion("", leaf, proof)
+            assert !verify_checkpoint_inclusion(root, CheckpointLeaf { digest_hex: sha256_hex("tampered"), ..leaf.clone() }, proof)
+            assert !verify_checkpoint_inclusion(root, CheckpointLeaf { path: "src/evil.blood", ..leaf.clone() }, proof)
+        }
+    }
+    let leaves = checkpoint(5u64)
+    let root = merkle_root_hex(leaves.view_of())?
+    let proof = merkle_inclusion_proof(leaves.view_of(), "src/file3.blood")?
+    assert verify_checkpoint_inclusion(root, leaves[3], proof) && !verify_checkpoint_inclusion(root, leaves[2], proof)
+    let _ = proof.siblings.pop()?
+    assert !verify_checkpoint_inclusion(root, leaves[3], proof)
+    assert (try merkle_inclusion_proof(leaves.view_of(), "nope")) is .Err(.UnknownPath { .. })
+}
+
+test "PrivateIpTable covers private IPv4 and IPv6 ranges to their edges and lets public addresses through" {
+    let t = PrivateIpTable.new([], [])?
+    for ip in [
+        "10.0.0.0", "10.255.255.255", "172.16.0.1", "172.31.255.255", "192.168.1.1", "127.0.0.1", "127.255.0.1",
+        "169.254.169.254", "100.64.0.1", "100.127.255.255", "0.0.0.0", "::", "::1", "fe80::1", "febf::1", "fc00::1",
+        "fdff::1", "::ffff:10.0.0.1", "::ffff:127.0.0.1", "0.255.255.255", "192.0.0.0", "192.0.0.255", "192.0.2.1",
+        "198.18.0.1", "198.19.255.255", "198.51.100.7", "203.0.113.255", "224.0.0.1", "239.255.255.255", "240.0.0.1",
+        "255.255.255.255", "::127.0.0.1", "::ffff:0:10.0.0.1", "64:ff9b::1.2.3.4", "64:ff9b:1::1", "64:ff9b:1:ffff::1",
+        "100::1", "2001:db8::1", "2001:db8:ffff::1", "fec0::1", "feff::1", "ff00::", "ff02::1", "::ffff:224.0.0.1",
+    ] {
+        assert t.is_private_ip(ip)
+    }
+    for ip in [
+        "1.1.1.1", "8.8.8.8", "2606:4700:4700::1111", "9.255.255.255", "11.0.0.0", "172.15.255.255", "172.32.0.0",
+        "100.63.255.255", "100.128.0.0", "192.167.255.255", "192.169.0.0", "169.253.0.1", "::ffff:8.8.8.8",
+        "1.0.0.0", "192.0.1.0", "192.0.3.0", "198.17.255.255", "198.20.0.0", "198.51.101.0", "203.0.114.0",
+        "223.255.255.255", "64:ff9b:2::1", "64:ff9b::1:0:0", "100:0:0:1::1", "2001:db9::1", "fbff::1", "::1:0:0:0:0",
+    ] {
+        assert !t.is_private_ip(ip)
+    }
+    // Not an address: refuse.
+    for text in ["", "example.com", "10.0.0.256", "fe80::1%eth0"] {
+        assert t.is_private_ip(text)
+    }
+}
+
+test "PrivateIpTable lets the most specific extra CIDR decide, and deny win a tie" {
+    let t = PrivateIpTable.new(["10.1.0.0/16", "203.0.113.0/24"], ["10.1.2.0/24", "203.0.113.0/24", "2001:db8::/32"])?
+    assert t.is_private_ip("10.0.0.1") && !t.is_private_ip("10.1.0.1") && t.is_private_ip("10.1.2.3")
+    assert t.is_private_ip("203.0.113.9") && t.is_private_ip("2001:db8::1") && !t.is_private_ip("2001:db9::1")
+    assert (try PrivateIpTable.new(["10.0.0.0/33"], [])).is_err()
+}
+
+test "the sharded limiter gives each key its own bucket and caps how many it tracks" {
+    let lim = new_sharded_api_limiter(10u64, 3u64, 2u64)?
+    defer { lim.release() }
+    let now: u64 = 1_000_000_000u64
+    for _ in 0u64..3u64 {
+        assert lim.allow_str("ip:a", now)?
+    }
+    assert !(lim.allow_str("ip:a", now)?)
+    for _ in 0u64..3u64 {
+        assert lim.allow_str("ip:b", now)?
+    }
+    assert !(lim.allow_str("ip:b", now)?)
+    assert (try lim.allow_str("ip:c", now)) == .Err(.KeyLimitReached)
+    // 10 per second refills one token in 100 ms.
+    assert lim.allow_str("ip:a", now + 100_000_000u64)? && !(lim.allow_str("ip:a", now + 100_000_000u64)?)
+}

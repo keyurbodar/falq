@@ -1,7 +1,7 @@
 namespace falq
 
 priv layer MockTurnLlm: agent.Llm {
-    fn complete(model: str, system_prompt: str, messages: [agent.Message]) -> agent.LlmReply fails { agent.LlmError } {
+    fn complete(model: str, system_prompt: str, messages: [agent.Message], _on_delta: agent.LlmDelta -> bool) -> agent.LlmReply fails { agent.LlmError } {
         let _ = model
         let _ = system_prompt
         let _ = messages
@@ -25,7 +25,7 @@ test "FalqApi serves threads, durable /send idempotency, machines+JWT, routines,
         let db = store.Store.open_memory()?
         let shared = std.sync.Shared.new_mutex<store.Store>(move db)
         defer {
-            std.sync.Shared.release_mutex_with<store.Store>(move shared, |move s: store.Store| {
+            std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s =>
                 s.close()
             })
         }
@@ -36,15 +36,19 @@ test "FalqApi serves threads, durable /send idempotency, machines+JWT, routines,
         let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new()?)
         defer {
             provide { pty.PtySys, std.os.Libc } {
-                std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, |move t: agent.TerminalHubState| {
+                std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, { move t =>
                     t.close_all()
                 })
             }
         }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(6u64)?)
         defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
-        provide { pty.PtySys, std.os.Libc, std.tasks.Tasks.Deterministic, MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}), http.Call.FromClient } {
-            provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents), FalqApi.App } {
+        let fx = FalqRuntime.open(shared, hub, subagents, jsec)?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        provide { pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}) } {
+            provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents, cell), FalqOpsApiLive(shared, terms, subagents, cell), FalqCombinedApp, FalqEdge } {
                 provide { http.Call.Loopback } {
             let h_resp = http.Call.execute(http.ClientRequest.get("http://local/api/v1/health"))?
             assert h_resp.status == 200u16
@@ -73,6 +77,7 @@ test "FalqApi serves threads, durable /send idempotency, machines+JWT, routines,
                         prompt: "hello",
                         op_id: "op-idemp-1",
                         model: "opencode-go/muse-ember-1.1",
+                        sync: true,
                     }))?.body.view_of(),
                 ) ?? "",
             )?
@@ -84,6 +89,7 @@ test "FalqApi serves threads, durable /send idempotency, machines+JWT, routines,
                         prompt: "hello",
                         op_id: "op-idemp-1",
                         model: "opencode-go/muse-ember-1.1",
+                        sync: true,
                     }))?.body.view_of(),
                 ) ?? "",
             )?
@@ -172,7 +178,7 @@ test "FalqApi serves 3-tier memory, lazy MCP gateway, plugins, plugin-scoped vau
         let db = store.Store.open_memory()?
         let shared = std.sync.Shared.new_mutex<store.Store>(move db)
         defer {
-            std.sync.Shared.release_mutex_with<store.Store>(move shared, |move s: store.Store| {
+            std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s =>
                 s.close()
             })
         }
@@ -183,15 +189,19 @@ test "FalqApi serves 3-tier memory, lazy MCP gateway, plugins, plugin-scoped vau
         let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new()?)
         defer {
             provide { pty.PtySys, std.os.Libc } {
-                std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, |move t: agent.TerminalHubState| {
+                std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, { move t =>
                     t.close_all()
                 })
             }
         }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(6u64)?)
         defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
-        provide { pty.PtySys, std.os.Libc, std.tasks.Tasks.Deterministic, MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}), http.Call.FromClient } {
-            provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents), FalqApi.App } {
+        let fx = FalqRuntime.open(shared, hub, subagents, jsec)?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        provide { pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}) } {
+            provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents, cell), FalqOpsApiLive(shared, terms, subagents, cell), FalqCombinedApp, FalqEdge } {
                 provide { http.Call.Loopback } {
             let _ = http.Call.execute(http.ClientRequest.post("http://local/api/v1/memory/core").with_json(store.CoreMemoryBlock {
                 key: "persona",
@@ -272,12 +282,12 @@ test "FalqApi serves 3-tier memory, lazy MCP gateway, plugins, plugin-scoped vau
 }
 
 
-test "Phase R1-R4: Auth/GCRA middleware (401/200/429), live SSE stream, VT100 terminal hub, subagent delegate, and routine quiet-gate" {
+test "Phase R1-R4: Auth/GCRA middleware (401/200/429), VT100 terminal hub, subagent delegate, and routine quiet-gate" {
     provide { std.sys.Host } {
         let db = store.Store.open_memory()?
         let shared = std.sync.Shared.new_mutex<store.Store>(move db)
         defer {
-            std.sync.Shared.release_mutex_with<store.Store>(move shared, |move s: store.Store| {
+            std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s =>
                 s.close()
             })
         }
@@ -288,114 +298,100 @@ test "Phase R1-R4: Auth/GCRA middleware (401/200/429), live SSE stream, VT100 te
         let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new()?)
         defer {
             provide { pty.PtySys, std.os.Libc } {
-                std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, |move t: agent.TerminalHubState| {
+                std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, { move t =>
                     t.close_all()
                 })
             }
         }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(4u64)?)
         defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
-        let lim = std.sync.Shared.new_mutex<ratelimit.Limiter>(store.new_api_limiter(50u64, 50u64))
-        defer { std.sync.Shared.release_mutex<ratelimit.Limiter>(move lim) }
+        let fx = FalqRuntime.open(shared, hub, subagents, jsec)?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        let lim = ClientLimiter.new(50u64, 50u64)?
+        defer { ClientLimiter.close(move lim) }
         let m = FalqMetrics.new(check_linux_inotify_ready())
         defer { FalqMetrics.close(move m) }
         let access_key = "falq-secret-key"
 
-        provide { pty.PtySys, std.os.Libc, std.tasks.Tasks.Deterministic, MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}), http.Call.FromClient } {
-            provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents), FalqApi.App } {
-                provide { FalqMiddlewareApp(access_key, jsec, lim, hub, m) } {
-                    provide { http.Call.Loopback } {
-                    let h_open = http.Call.execute(http.ClientRequest.get("http://local/api/v1/health"))?
+        provide { pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.Memory(http.SseHubConfig {}), agent.LiveFanout.None, agent.NodeTunnel.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}) } {
+            provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents, cell), FalqOpsApiLive(shared, terms, subagents, cell), FalqCombinedApp, FalqEdge } {
+                provide { WsAcceptor.None, http.Exchange.FromApp, FalqExchange(access_key, jsec, lim, hub, m) } {
+                    let srv = http.TestServer.new()?
+                    let h_open = srv.call(http.TestReq.get("/api/v1/health"))
                     assert h_open.status == 200u16
 
-                    let unauth = http.Call.execute(http.ClientRequest.get("http://local/api/v1/threads"))?
+                    let unauth = srv.call(http.TestReq.get("/api/v1/threads"))
                     assert unauth.status == 401u16
 
-                    let authed_send = http.Call.execute(
-                        http.ClientRequest.post("http://local/api/v1/threads/thr-sse/send")
-                            .with_json(SendRequest { prompt: "hi", op_id: "op-sse-1" })
-                            .with_bearer(access_key)?,
-                    )?
+                    let authed_send = srv.call(
+                        http.TestReq.post("/api/v1/threads/thr-sse/send")
+                            .json(SendRequest { prompt: "hi", op_id: "op-sse-1", sync: true })
+                            .bearer(access_key),
+                    )
                     assert authed_send.status == 200u16
 
-                    let sse_resp = http.Call.execute(
-                        http.ClientRequest.get("http://local/api/v1/threads/thr-sse/stream").with_bearer(access_key)?,
-                    )?
-                    assert sse_resp.status == 200u16
-                    let sse_text = std.text.from_utf8_slice(sse_resp.body.view_of()) ?? ""
-                    assert sse_text.contains("event: text_delta")
-                    assert sse_text.contains("mock-turn-reply")
-                    assert sse_text.contains("event: turn_finished")
-
-                    let _ = http.Call.execute(
-                        http.ClientRequest.post("http://local/api/v1/terminals/open")
-                            .with_json(TerminalOpenRequest { id: "term-1", cwd: ".", rows: 12u64, cols: 60u64 })
-                            .with_bearer(access_key)?,
-                    )?
-                    let t_exec = http.Call.execute(
-                        http.ClientRequest.post("http://local/api/v1/terminals/term-1/exec")
-                            .with_json(TerminalExecRequest { command: "export FALQ_PTY_VAR=PERSIST_OK; printf '\\033[32mVT-TERM-OK\\033[0m\\n'" })
-                            .with_bearer(access_key)?,
-                    )?
+                    let _ = srv.call(
+                        http.TestReq.post("/api/v1/terminals/open")
+                            .json(TerminalOpenRequest { id: "term-1", cwd: ".", rows: 12u64, cols: 60u64 })
+                            .bearer(access_key),
+                    )
+                    let t_exec = srv.call(
+                        http.TestReq.post("/api/v1/terminals/term-1/exec")
+                            .json(TerminalExecRequest { command: "export FALQ_PTY_VAR=PERSIST_OK; printf '\\033[32mVT-TERM-OK\\033[0m\\n'" })
+                            .bearer(access_key),
+                    )
                     let scr = std.json.decode<TerminalScreenReply>(std.text.from_utf8_slice(t_exec.body.view_of()) ?? "")?
                     assert scr.found && scr.screen.contains("VT-TERM-OK")
 
-                    let t_exec2 = http.Call.execute(
-                        http.ClientRequest.post("http://local/api/v1/terminals/term-1/exec")
-                            .with_json(TerminalExecRequest { command: "echo STATE:$$FALQ_PTY_VAR" })
-                            .with_bearer(access_key)?,
-                    )?
+                    let t_exec2 = srv.call(
+                        http.TestReq.post("/api/v1/terminals/term-1/exec")
+                            .json(TerminalExecRequest { command: "echo STATE:$$FALQ_PTY_VAR" })
+                            .bearer(access_key),
+                    )
                     let scr2 = std.json.decode<TerminalScreenReply>(std.text.from_utf8_slice(t_exec2.body.view_of()) ?? "")?
                     assert scr2.found && scr2.screen.contains("STATE:PERSIST_OK")
 
-                    let stale_sse = http.Call.execute(
-                        http.ClientRequest.get("http://local/api/v1/threads/thr-sse/stream")
-                            .with_header("X-Falq-Epoch", "old-stale-epoch")
-                            .with_bearer(access_key)?,
-                    )?
-                    assert stale_sse.status == 200u16
-                    let stale_text = std.text.from_utf8_slice(stale_sse.body.view_of()) ?? ""
-                    assert stale_text.contains("event: epoch_reset")
-
-                    let sub_resp = http.Call.execute(
-                        http.ClientRequest.post("http://local/api/v1/subagents/delegate")
-                            .with_json(SubagentDelegateRequest {
+                    let sub_resp = srv.call(
+                        http.TestReq.post("/api/v1/subagents/delegate")
+                            .json(SubagentDelegateRequest {
                                 task_id: "sub-1",
                                 parent_thread_id: "thr-sse",
                                 prompt: "audit module",
                             })
-                            .with_bearer(access_key)?,
-                    )?
+                            .bearer(access_key),
+                    )
                     let sub = std.json.decode<SubagentDelegateReply>(std.text.from_utf8_slice(sub_resp.body.view_of()) ?? "")?
-                    assert sub.ok
+                    assert sub.ok && (sub.task is .Some(t) && t.status == "running")
+                    assert fx.turns.work_available({ job => execute_turn(fx, job) }) == 1u64
                     let subs = std.json.decode<SubagentsReply>(
                         std.text.from_utf8_slice(
-                            http.Call.execute(http.ClientRequest.get("http://local/api/v1/subagents").with_bearer(access_key)?)?.body.view_of(),
+                            srv.call(http.TestReq.get("/api/v1/subagents").bearer(access_key)).body.view_of(),
                         ) ?? "",
                     )?
                     assert subs.active == 0u64 && subs.parent_woken && subs.tasks.len() == 1u64
 
-                    let met_resp = http.Call.execute(
-                        http.ClientRequest.get("http://local/api/v1/metrics").with_bearer(access_key)?,
-                    )?
+                    let met_resp = srv.call(
+                        http.TestReq.get("/api/v1/metrics").bearer(access_key),
+                    )
                     assert met_resp.status == 200u16
                     let met = std.json.decode<MetricsSnapshot>(std.text.from_utf8_slice(met_resp.body.view_of()) ?? "")?
-                    assert met.requests_total >= 8u64 && met.auth_rejected_total == 1u64 && met.inotify_ready
+                    assert met.requests_total >= 6u64 && met.auth_rejected_total == 1u64 && met.inotify_ready
 
-                    let pty_resp = http.Call.execute(
-                        http.ClientRequest.post("http://local/api/v1/terminals/pty")
-                            .with_json(LivePtyRequest {
+                    let pty_resp = srv.call(
+                        http.TestReq.post("/api/v1/terminals/pty")
+                            .json(LivePtyRequest {
                                 command: "printf '\\033[35mHTTP-LIVE-PTY-OK\\033[0m\\n'",
                                 cwd: ".",
                                 rows: 10u16,
                                 cols: 60u16,
                             })
-                            .with_bearer(access_key)?,
-                    )?
+                            .bearer(access_key),
+                    )
                     assert pty_resp.status == 200u16
                     let pty_out = std.json.decode<agent.LivePtyResult>(std.text.from_utf8_slice(pty_resp.body.view_of()) ?? "")?
                     assert pty_out.exit_code == 0i64 && pty_out.screen.contains("HTTP-LIVE-PTY-OK")
-                    }
                 }
             }
         }
@@ -411,7 +407,7 @@ test "Phase R1-R4: Auth/GCRA middleware (401/200/429), live SSE stream, VT100 te
 }
 
 
-test "pkg/metrics counters, pkg/log JSONL formatting, pkg/watch Linux inotify, and std.tasks scoped fork" {
+test "pkg/metrics counters, pkg/log ring capture, pkg/watch Linux inotify, and std.tasks scoped fork" {
     provide { std.sys.Host } {
         let m = FalqMetrics.new()
         defer { FalqMetrics.close(move m) }
@@ -421,8 +417,10 @@ test "pkg/metrics counters, pkg/log JSONL formatting, pkg/watch Linux inotify, a
         let snap = m.snapshot()
         assert snap.requests_total == 5u64 && snap.auth_rejected_total == 1u64 && snap.rate_limited_total == 0u64
 
-        let line = format_structured_log(std.log.Level.Info, "falq booted", "falq.main", 1000i64)
-        assert line.contains("\"falq booted\"") && line.contains("\"falq\"")
+        let logs: Option<FalqLogs> = .Some(FalqLogs.new())
+        defer { release_logs(move logs) }
+        log_event(logs, .Info, "falq.main", "falq booted")
+        assert logs is .Some(kept) && kept.recent(1u64)[0].message == "falq booted"
 
         assert check_linux_inotify_ready()
 
@@ -447,11 +445,11 @@ test "real OS pkg/pty spawns live Linux shell feeding pkg/vt.Terminal and cleans
 }
 
 priv layer CountingLlm(calls: std.sync.Shared<std.sync.Atomic<u64>>): agent.Llm {
-    fn complete(model: str, system_prompt: str, messages: [agent.Message]) -> agent.LlmReply fails { agent.LlmError } {
+    fn complete(model: str, system_prompt: str, messages: [agent.Message], _on_delta: agent.LlmDelta -> bool) -> agent.LlmReply fails { agent.LlmError } {
         let _ = model
         let _ = system_prompt
         let _ = messages
-        let n = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(calls, |a: std.sync.Atomic<u64>| -> u64 {
+        let n = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(calls, { a =>
             a.fetch_add(1u64, std.sync.Ordering.Relaxed) + 1u64
         })
         agent.LlmReply {
@@ -468,7 +466,7 @@ test "DBOS-grade SqliteStepStore replays memoized steps on crash recovery with z
         let db = store.Store.open_memory()?
         let shared = std.sync.Shared.new_mutex<store.Store>(move db)
         defer {
-            std.sync.Shared.release_mutex_with<store.Store>(move shared, |move s: store.Store| {
+            std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s =>
                 s.close()
             })
         }
@@ -485,15 +483,750 @@ test "DBOS-grade SqliteStepStore replays memoized steps on crash recovery with z
             prompt: "hello",
             max_steps: 4u64,
         }
-        provide { CountingLlm(calls), MockTurnTools, agent.HubEventSink("thr-durable", hub), SqliteStepStore(shared) } {
+        provide { http.SseHub.None, agent.LiveFanout.None, CountingLlm(calls), MockTurnTools, agent.HubEventSink("thr-durable", hub), SqliteStepStore(shared), agent.NoopTurnControl } {
             let r1 = agent.run_turn_durable(req, "wf-crash-1", empty_hist.view_of())?
             assert r1.text == "durable-step-reply-1"
             let r2 = agent.run_turn_durable(req, "wf-crash-1", empty_hist.view_of())?
             assert r2.text == "durable-step-reply-1"
         }
-        let total_calls = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(calls, |a: std.sync.Atomic<u64>| -> u64 {
+        let total_calls = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(calls, { a =>
             a.load(std.sync.Ordering.Relaxed)
         })
         assert total_calls == 1u64
+    }
+}
+
+priv const EDGE_KEY: str = "edge-access-key"
+priv const EDGE_JWT: str = "edge-test-hs256-secret-32-bytes!"
+
+pub struct EdgeFixture {
+    pub db: std.sync.Shared<std.sync.Mutex<store.Store>>
+    pub hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>
+    pub terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>
+    pub subagents: std.sync.Shared<std.sync.Mutex<agent.SubagentHubState>>
+    pub limiter: ClientLimiter
+    pub cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>
+    pub m: FalqMetrics
+}
+
+pub fn EdgeFixture.open() -> EdgeFixture needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
+    let limiter = ClientLimiter.new(1000u64, 1000u64)?
+    errdefer { ClientLimiter.close(move limiter) }
+    let hub_raw = agent.EventHubState.new("epoch-edge")?
+    let terms_raw = agent.TerminalHubState.new()?
+    let subagents_raw = agent.SubagentHubState.new(2u64)?
+    let db_raw = try { store.Store.open_memory()? } catch { _ => fail std.sys.IoError { kind: .Invalid, path: "store" } }
+    let db = std.sync.Shared.new_mutex<store.Store>(move db_raw)
+    errdefer { std.sync.Shared.release_mutex_with<store.Store>(move db, { move s => s.close() }) }
+    let hub = std.sync.Shared.new_mutex<agent.EventHubState>(move hub_raw)
+    errdefer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
+    let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(move terms_raw)
+    errdefer { std.sync.Shared.release_mutex<agent.TerminalHubState>(move terms) }
+    let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(move subagents_raw)
+    errdefer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
+    let fx = FalqRuntime.open(db, hub, subagents, EDGE_JWT, 2u64)?
+    let cell = fx.to_cell()
+    FalqRuntime.close(move fx)
+    EdgeFixture {
+        db: move db,
+        hub: move hub,
+        terms: move terms,
+        subagents: move subagents,
+        limiter: move limiter,
+        cell: move cell,
+        m: FalqMetrics.new(),
+    }
+}
+
+pub fn EdgeFixture.close(move f: EdgeFixture) needs { std.sys.Fs, pty.PtySys, std.os.Libc } {
+    let EdgeFixture { db, hub, terms, subagents, limiter, cell, m } = move f
+    FalqRuntime.close_cell(move cell)
+    std.sync.Shared.release_mutex_with<store.Store>(move db, { move s => s.close() })
+    std.sync.Shared.release_mutex<agent.EventHubState>(move hub)
+    std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, { move t => t.close_all() })
+    std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents)
+    ClientLimiter.close(move limiter)
+    FalqMetrics.close(move m)
+}
+
+test "every API route runs on a worker, and exactly the calls that unblock a turn take the control lane" {
+    let control: Vec<str> = []
+    for ep in FalqApi.contract().endpoints {
+        assert ep.body_plan is .Worker { .. }
+        if is_control_route(ep.method, ep.path) { control.push(ep.operation.clone()) }
+    }
+    for ep in FalqOpsApi.contract().endpoints {
+        assert ep.body_plan is .Worker { .. }
+        if is_control_route(ep.method, ep.path) { control.push(ep.operation.clone()) }
+    }
+    control.sort()
+    let want = CONTROL_OPERATIONS.to_vec()
+    want.sort()
+    assert std.text.join(control, " ") == std.text.join(want, " ")
+}
+
+priv fn read_file(path: str) -> str needs { std.sys.Fs } {
+    if read_disk_text(path) is .Text { text } { text.clone() } else { "" }
+}
+
+test "undo refuses, and restores nothing, while another turn is writing one of the files" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        let fx = FalqRuntime.from_cell(f.cell)
+        defer { FalqRuntime.close(move fx) }
+        let td = std.r#test.TempDir.with_prefix("falq-undo-lease")?
+        defer { let _ = try td.close() }
+        let paths = ["${td.path()}/a.txt", "${td.path()}/b.txt"]
+        for p in paths {
+            std.sys.write_text(p, "after")?
+            std.sync.Shared.with_mutex<store.Store, ()>(f.db) { mut s =>
+                assert (try s.save_checkpoint(store.CheckpointRow { id: "cp:${p}", thread_id: "t1", turn_id: "turn:old", path: p.clone(), before_content: "before", created_at: 1i64 })).is_ok()
+            }
+        }
+        let _ = guard_begin_file_write(fx, "turn:busy", "write", file_key(paths[1]))?
+        let refused = undo_turn_files(fx, "turn:old")
+        assert !refused.ok && refused.restored_files == 0u64 && !refused.error.is_empty()
+        assert read_file(paths[0]) == "after" && read_file(paths[1]) == "after"
+
+        guard_finish_file_write(fx, "turn:busy", file_key(paths[1]), .None)
+        let done = undo_turn_files(fx, "turn:old")
+        assert done.ok && done.restored_files == 2u64
+        assert read_file(paths[0]) == "before" && read_file(paths[1]) == "before"
+        // The undo keeps no lease.
+        let _ = guard_begin_file_write(fx, "turn:next", "write", file_key(paths[0]))?
+    }
+}
+
+test "git runs for the API without the repository's hooks or a changed environment" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-git")?
+        defer { let _ = try td.close() }
+        let repo = "${td.path()}/repo"
+        assert run_git_argv(["init", "-q", repo.clone()]).ok
+        assert run_git_argv(["-C", repo.clone(), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "one"]).ok
+        let ran = "${td.path()}/hook-ran"
+        let hook = "${repo}/.git/hooks/post-checkout"
+        std.sys.write_text(hook, "#!/bin/sh\ntouch '${ran}'\n")?
+        assert std.sys.Process.run_status(std.sys.Command { program: "chmod", args: ["+x", hook.clone()], cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 0u64 })?.status is .Code { code: 0u8 }
+        assert run_git_argv(["-C", repo.clone(), "worktree", "add", "-b", "side", "--", "${td.path()}/side"]).ok
+        assert std.sys.Fs.exists("${td.path()}/side/.git")? && !std.sys.Fs.exists(ran)?
+        // A `GIT_DIR` in the server's environment would point git at another repository.
+        assert run_git_argv(["-C", repo.clone(), "rev-parse", "--verify", "side"], ["PATH=/usr/bin:/bin", "GIT_DIR=/nonexistent"]).ok
+    }
+}
+
+test "a project's config wins over the user's, and `$$FALQ_CONFIG` over both" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-config")?
+        defer { let _ = try td.close() }
+        for dir in ["home", "proj"] {
+            std.sys.Fs.make_dir_all("${td.path()}/${dir}/.falq")?
+            std.sys.write_text("${td.path()}/${dir}/.falq/config.toml", "[models]\ndefault = \"p/${dir}\"\n")?
+        }
+        let named = "${td.path()}/named.toml"
+        std.sys.write_text(named, "[models]\ndefault = \"p/named\"\n")?
+        let vars = [("HOME", "${td.path()}/home"), ("PWD", "${td.path()}/proj")]
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from(vars)?) } {
+            assert cli_load_config() is .Some(cfg) && cfg.agent.default_model == "p/proj"
+        }
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "${td.path()}/home"), ("PWD", "${td.path()}/proj"), ("FALQ_CONFIG", named)])?) } {
+            assert cli_load_config() is .Some(cfg) && cfg.agent.default_model == "p/named"
+        }
+    }
+}
+
+priv const OAUTH_META: str = "{\"issuer\":\"https://auth.test\",\"authorization_endpoint\":\"https://auth.test/authorize\",\"token_endpoint\":\"https://auth.test/token\",\"code_challenge_methods_supported\":[\"S256\"]}"
+
+test "an MCP login comes back without a bearer token, works once, and seals its token in the vault" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        let td = std.r#test.TempDir.with_prefix("falq-oauth")?
+        defer { let _ = try td.close() }
+        let mcp_path = "${td.path()}/mcp.json"
+        std.sys.write_text(mcp_path, "{\"mcpServers\":{\"web\":{\"url\":\"https://mcp.test/mcp\",\"oauth_client_id\":\"falq\"},\"cmd\":{\"command\":\"true\"}}}")?
+        let key = store.derive_master_key_32("oauth-test")
+        let stub = http.ClientStubConfig {}
+            .with_route(http.StubRoute.text(.Get, .Url { url: "https://mcp.test/.well-known/oauth-protected-resource" }, 200u16, "{\"authorization_servers\":[\"https://auth.test\"]}"))
+            .with_route(http.StubRoute.text(.Get, .Url { url: "https://auth.test/.well-known/oauth-authorization-server" }, 200u16, OAUTH_META))
+            .with_route(http.StubRoute.text(.Post, .Url { url: "https://auth.test/token" }, 200u16, "{\"access_token\":\"at-1\",\"refresh_token\":\"rt-1\",\"expires_in\":60}"))
+        let env = std.sys.EnvMap.from([("HOME", td.path())])?
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(stub),
+            FalqApiLive(f.db, key, EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
+            FalqOAuthLogins(f.cell, key, mcp_path, env, "https://falq.test", http.ClientFetchConfig {}),
+            FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            OAuthCallbackGate(f.limiter, f.m),
+        } {
+            let srv = http.TestServer.new()?
+            let start = "/api/v1/mcp/web/oauth/start"
+            assert srv.call(http.TestReq.post(start).json(McpOAuthStartBody {})).status == 401u16
+            let begun = srv.call(http.TestReq.post(start).json(McpOAuthStartBody {}).bearer(EDGE_KEY)).json<McpOAuthStartReply>()?
+            assert begun.ok && begun.state.len() == 43u64
+            assert begun.authorize_url.contains("redirect_uri=https%3A%2F%2Ffalq.test%2Fapi%2Fv1%2Fmcp%2Fweb%2Foauth%2Fcallback")
+            for name in ["cmd", "nope"] {
+                assert !srv.call(http.TestReq.post("/api/v1/mcp/${name}/oauth/start").json(McpOAuthStartBody {}).bearer(EDGE_KEY)).json<McpOAuthStartReply>()?.ok
+            }
+
+            let back = "/api/v1/mcp/web/oauth/callback"
+            assert !srv.get("${back}?code=c1&state=forged").json<OkReply>()?.ok
+            assert srv.get("${back}?code=c1&state=${begun.state}").json<OkReply>()?.ok
+            assert !srv.get("${back}?code=c1&state=${begun.state}").json<OkReply>()?.ok
+            let sealed = open_secret(f.db, key.view_of(), agent.mcp_oauth_vault_key("web"))
+            assert std.json.decode<agent.McpOAuthToken>(sealed.value)?.access_token == "at-1"
+
+            // A login started for one server cannot finish as another's.
+            let again = srv.call(http.TestReq.post(start).json(McpOAuthStartBody {}).bearer(EDGE_KEY)).json<McpOAuthStartReply>()?
+            assert !srv.get("/api/v1/mcp/cmd/oauth/callback?code=c1&state=${again.state}").json<OkReply>()?.ok
+            // Only the callback is open.
+            assert srv.get("/api/v1/mcp/web/oauth/start").status != 200u16
+            assert srv.get("/api/v1/threads").status == 401u16
+        }
+    }
+}
+
+test "commands of ACP agents run in the terminal hub and report their output and exit code" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        provide { HubAcpTerminals(f.terms) } {
+            let long = ""
+            for i in 0u64..600u64 { long.push("word${i} ") }
+            let runs: Vec<(str, Vec<str>, str, i64)> = [
+                ("echo one; echo two >&2; exit 7", [], "one\ntwo", 7i64),
+                ("printf", ["%s|", "it's", "a b", "$$HOME"], "it's|a b|$$HOME|", 0i64),
+                ("test '${long}' = '${long}' && echo same", [], "same", 0i64),
+                ("sh", ["-c", "kill -TERM $$$$"], "Terminated", -15i64),
+            ]
+            for (command, args, want, code) in runs {
+                let id = agent.AcpTerminalBridge.create(command, args.view_of(), "/tmp").ok() ?? ""
+                assert !id.is_empty()
+                assert (agent.AcpTerminalBridge.wait_for_exit(id, 10_000u64).ok() ?? .None) == .Some(code)
+                let (text, cut, exit) = agent.AcpTerminalBridge.output(id).ok() ?? ("no output", true, .None)
+                assert text.trim() == want
+                assert !cut && exit == .Some(code)
+                assert agent.AcpTerminalBridge.release(id).is_ok() && agent.AcpTerminalBridge.output(id).is_err()
+            }
+            let slow = agent.AcpTerminalBridge.create("sleep", ["30"], "/tmp").ok() ?? ""
+            assert agent.AcpTerminalBridge.wait_for_exit(slow, 50u64) == .Ok(.None)
+            assert agent.AcpTerminalBridge.kill(slow).is_ok()
+            let killed_code = (agent.AcpTerminalBridge.wait_for_exit(slow, 5_000u64).ok() ?? .None) ?? 0i64
+            assert killed_code < 0i64
+            assert agent.AcpTerminalBridge.release(slow).is_ok() && agent.AcpTerminalBridge.kill(slow).is_err()
+        }
+    }
+}
+
+/// A signed delivery of `body` to webhook `id`, the way GitHub sends it.
+priv fn github_delivery(id: str, body: str, secret: str) -> http.TestReq {
+    let bytes = std.bytes.of_str(body)
+    http.TestReq.post("/api/v1/webhooks/${id}")
+        .body_text(body)
+        .header("X-Hub-Signature-256", "sha256=${store.hmac_sha256_hex(secret, bytes.view_of())}")
+}
+
+priv fn stripe_delivery(id: str, body: str, secret: str, stamp: i64) -> http.TestReq {
+    let signed = std.bytes.of_str("${stamp}.${body}")
+    http.TestReq.post("/api/v1/webhooks/${id}")
+        .body_text(body)
+        .header("Stripe-Signature", "t=${stamp},v1=00ff,v1=${store.hmac_sha256_hex(secret, signed.view_of())}")
+}
+
+test "mint_machine_token needs the access key, and mints only node tokens for a remote machine that live at most a day" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
+            FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+        } {
+            let srv = http.TestServer.new()?
+            let path = "/api/v1/machines/token"
+            assert srv.call(http.TestReq.post(path).json(MintTokenRequest { subject: "vps-1" })).status == 401u16
+            let refused = [
+                MintTokenRequest { subject: "vps-1", ttl_sec: 86_401i64 },
+                MintTokenRequest { subject: "vps-1", ttl_sec: std.i64.MAX },
+                MintTokenRequest { subject: "vps-1", ttl_sec: 0i64 },
+                MintTokenRequest { subject: "vps-1", ttl_sec: -5i64 },
+                MintTokenRequest { subject: "vps-1", scope: "admin" },
+                MintTokenRequest { subject: "vps-1", scope: "" },
+                MintTokenRequest { subject: " " },
+                MintTokenRequest { subject: "local" },
+            ]
+            for body in refused {
+                let r = srv.call(http.TestReq.post(path).json(body).bearer(EDGE_KEY)).json<MintTokenReply>()?
+                assert !r.ok && r.token.is_empty() && !r.error.is_empty()
+            }
+            for (ttl, want) in [(3600i64, 3600i64), (1i64, 1i64), (86_400i64, 86_400i64)] {
+                let r = srv.call(http.TestReq.post(path).json(MintTokenRequest { subject: "vps-1", ttl_sec: ttl }).bearer(EDGE_KEY)).json<MintTokenReply>()?
+                assert r.ok
+                let claims = store.verify_falq_jwt(r.token, EDGE_JWT, std.sys.Clock.wall().ns / 1000000000i64)?
+                assert claims.scope == "node" && claims.sub == "vps-1" && claims.exp - claims.iat == want
+                // A machine's token does not open the API, so it cannot mint others.
+                assert srv.call(http.TestReq.post(path).json(MintTokenRequest { subject: "vps-2" }).bearer(r.token)).status == 401u16
+            }
+        }
+    }
+}
+
+test "webhooks accept signed deliveries without a bearer token, refuse everything else, and never show their secret" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        let fx = FalqRuntime.from_cell(f.cell)
+        defer { FalqRuntime.close(move fx) }
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
+            FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+        } {
+            let srv = http.TestServer.new()?
+            let secret = "whsec-top-secret"
+            let hook = store.WebhookRow { id: "wh1", name: "CI", thread_id: "t-ci", secret: secret.clone(), prompt_template: "Handle: {{payload}}" }
+            let hooks = "/api/v1/webhooks"
+            assert srv.call(http.TestReq.post(hooks).json(hook)).status == 401u16
+            assert srv.call(http.TestReq.post(hooks).json(hook).bearer(EDGE_KEY)).json<OkReply>()?.ok
+            let bare = hook.clone()
+            bare.id = "wh-bare"
+            for blank in ["", "***"] {
+                bare.secret = blank.clone()
+                assert !srv.call(http.TestReq.post(hooks).json(bare).bearer(EDGE_KEY)).json<OkReply>()?.ok
+            }
+
+            assert srv.get(hooks).status == 401u16
+            let listed = srv.call(http.TestReq.get(hooks).bearer(EDGE_KEY))
+            assert !listed.body_text()?.contains(secret)
+            let shown = listed.json<WebhooksReply>()?.webhooks
+            assert shown.len() == 1u64 && shown[0].secret == "***"
+            // Saving a listed webhook back must not replace its secret with the redaction.
+            let edited = shown[0].clone()
+            edited.name = "CI renamed"
+            assert srv.call(http.TestReq.post(hooks).json(edited).bearer(EDGE_KEY)).json<OkReply>()?.ok
+
+            let body = "{\"event\":\"push\"}"
+            let first = srv.call(github_delivery("wh1", body, secret).header("X-GitHub-Delivery", "d-1"))
+            assert first.status == 200u16
+            let queued = first.json<WebhookTriggerReply>()?
+            assert queued.ok && queued.turn_id == "turn:t-ci:wh:wh1:d-1"
+            assert turn_by_op(fx, "wh:wh1:d-1") is .Some(row) && row.prompt == "Handle: ${body}"
+            // The provider retries the delivery: same turn, not a second one.
+            assert srv.call(github_delivery("wh1", body, secret).header("X-GitHub-Delivery", "d-1")).json<WebhookTriggerReply>()?.turn_id == queued.turn_id
+
+            assert srv.call(github_delivery("wh1", body, "wrong")).status == 401u16
+            assert srv.call(github_delivery("nope", body, secret)).status == 401u16
+            assert srv.call(github_delivery("nope", body, "")).status == 401u16
+            assert srv.call(http.TestReq.post("${hooks}/wh1").body_text(body)).status == 401u16
+            // Only deliveries skip the bearer token.
+            assert srv.call(http.TestReq.post("${hooks}/wh1/trigger").json(WebhookTriggerRequest { payload: body.clone() })).status == 401u16
+            assert srv.call(http.TestReq.delete("${hooks}/wh1")).status == 401u16
+
+            let now_sec = std.sys.Clock.wall().ns / 1000000000i64
+            for (stamp, want) in [
+                ("${now_sec}", 200u16), ("${now_sec - 200i64}", 200u16), ("${now_sec - 400i64}", 401u16), ("${now_sec + 400i64}", 401u16),
+                ("${std.i64.MIN}", 401u16), ("soon", 401u16),
+            ] {
+                assert srv.call(github_delivery("wh1", body, secret).header("X-Falq-Timestamp", stamp)).status == want
+            }
+            assert srv.call(stripe_delivery("wh1", body, secret, now_sec)).status == 200u16
+            assert srv.call(stripe_delivery("wh1", body, secret, now_sec - 400i64)).status == 401u16
+            assert srv.call(stripe_delivery("wh1", body, "wrong", now_sec)).status == 401u16
+
+            edited.enabled = false
+            assert srv.call(http.TestReq.post(hooks).json(edited).bearer(EDGE_KEY)).json<OkReply>()?.ok
+            assert srv.call(github_delivery("wh1", body, secret)).status == 403u16
+        }
+    }
+}
+
+test "GET /threads/{id}/session reports the thread's settings, turn and plan, and /send names the harness it resolved" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
+            FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+        } {
+            let srv = http.TestServer.new()?
+            let row = store.ThreadRow {
+                id: "t1", title: "T", cwd: "/repo", model: "m1", harness: "claude", machine_id: "local", interaction_mode: "plan",
+                runtime_mode: "full-access", status: "idle", brief: "", provider_session_ids_json: "{}", created_at: 1i64, updated_at: 1i64,
+            }
+            assert FalqApi.upsert_thread(row).ok
+            let path = "/api/v1/threads/t1/session"
+            assert srv.get(path).status == 401u16
+            assert !srv.call(http.TestReq.get("/api/v1/threads/none/session").bearer(EDGE_KEY)).json<ThreadSessionReply>()?.found
+            assert FalqApi.replace_todos("t1", TodoReplaceRequest { todos: [
+                store.TodoRow { thread_id: "t1", id: "a", content: "read", status: "completed" },
+                store.TodoRow { thread_id: "t1", id: "b", content: "write", status: "in_progress" },
+                store.TodoRow { thread_id: "t1", id: "c", content: "ship" },
+            ] }).ok
+            let idle = srv.call(http.TestReq.get(path).bearer(EDGE_KEY)).json<ThreadSessionReply>()?
+            assert idle.found && idle.thread_id == "t1" && idle.cwd == "/repo" && idle.runtime_mode == "full-access"
+            assert idle.harness == "claude" && idle.model == "m1" && idle.interaction_mode == "plan"
+            assert idle.turn_phase == "idle" && idle.active_turn_id.is_empty() && idle.queued_turns == 0u64
+            assert idle.todos.len() == 3u64 && idle.todos_completed == 1u64 && idle.current_todo == "write"
+
+            assert FalqApi.send_turn("t1", SendRequest { prompt: "a", op_id: "h1" }, .None, .None).harness == "claude"
+            assert FalqApi.send_turn("t1", SendRequest { prompt: "b", op_id: "h2", harness: "adk", model: "m2" }, .None, .None).harness == "adk"
+            assert FalqApi.send_turn("t1", SendRequest { prompt: "b", op_id: "h2", harness: "claude" }, .None, .None).harness == "adk"
+            assert FalqApi.send_turn("t1", SendRequest { prompt: "c", op_id: "h3", harness: "no-such-harness" }, .None, .None).harness == "adk"
+            assert FalqApi.send_turn("t9", SendRequest { prompt: "d", op_id: "h4", sync: true }, .None, .None).harness == "adk"
+            let typo = FalqApi.send_turn("t1", SendRequest { prompt: "e", op_id: "h5", interaction_mode: "paln" }, .None, .None)
+            assert !typo.ok && typo.error.contains("interaction_mode")
+            for (op, mode, stored) in [("m1", "", "default"), ("m2", "plan", "plan"), ("m3", agent.MODE_APPROVAL_REQUIRED, agent.MODE_APPROVAL_REQUIRED)] {
+                assert FalqApi.send_turn("t8", SendRequest { prompt: "e", op_id: op.clone(), interaction_mode: mode.clone() }, .None, .None).ok
+                let queued = std.sync.Shared.with_mutex<store.Store, Option<store.DurableTurnRow>>(f.db) { mut s => s.get_turn_by_op_id(op) ?? .None }
+                assert queued is .Some(q) && decode_options(q.options_json).interaction_mode == stored
+            }
+            let waiting = FalqApi.get_thread_session("t1")
+            assert waiting.turn_phase == "queued" && waiting.queued_turns == 3u64 && waiting.active_turn_id.is_empty()
+
+            std.sync.Shared.with_mutex<store.Store, ()>(f.db, { mut s => assert s.start_durable_turn("turn:t1:h2", 1i64, 5i64) ?? false })
+            let busy = FalqApi.get_thread_session("t1")
+            assert busy.turn_phase == "running" && busy.active_turn_id == "turn:t1:h2" && busy.queued_turns == 2u64
+            assert busy.harness == "adk" && busy.model == "m2"
+        }
+    }
+}
+
+test "DELETE /threads/{id} cancels the running turn and drops the queued ones first" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        let fx = FalqRuntime.from_cell(f.cell)
+        defer { FalqRuntime.close(move fx) }
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
+            FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+        } {
+            let srv = http.TestServer.new()?
+            let row = store.ThreadRow {
+                id: "t1", title: "T", cwd: "/repo", model: "m1", harness: "claude", machine_id: "local", interaction_mode: "plan",
+                runtime_mode: "full-access", status: "idle", brief: "", provider_session_ids_json: "{}", created_at: 1i64, updated_at: 1i64,
+            }
+            assert FalqApi.upsert_thread(row).ok
+            let other = FalqApi.send_turn("t2", SendRequest { prompt: "x", op_id: "o" }, .None, .None)
+            let running = FalqApi.send_turn("t1", SendRequest { prompt: "a", op_id: "r" }, .None, .None)
+            let queued = FalqApi.send_turn("t1", SendRequest { prompt: "b", op_id: "q" }, .None, .None)
+            assert other.ok && running.ok && queued.ok
+            assert fx.turns.claim_turn(running.turn_id) is .Some(_)
+            assert srv.call(http.TestReq.delete("/api/v1/threads/t1").bearer(EDGE_KEY)).json<OkReply>()?.ok
+            assert fx.turns.is_cancelled("t1") && !FalqApi.get_thread("t1").found
+            for op in ["r", "q"] {
+                assert turn_by_op(fx, op) is .Some(row) && row.phase == "cancelled"
+            }
+            assert turn_by_op(fx, "o") is .Some(row) && row.phase == "queued"
+            let _ = fx.turns.finish("t1")
+            assert fx.turns.claim_turn(queued.turn_id) is .None
+        }
+    }
+}
+
+priv fn upgrade_to(path: str, origin: str) -> http.TestReq {
+    http.TestReq.get(path)
+        .host("127.0.0.1:4243")
+        .header("Origin", origin)
+        .header("Upgrade", "websocket")
+        .header("Connection", "Upgrade")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+}
+
+priv layer EdgeNoApp: http.App {
+    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {}
+    fn handle(mut _req: http.Request) -> http.Response { http.Response.text(404u16, "") }
+}
+
+test "every WebSocket route refuses other origins, whatever credentials they carry" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        let ledger = std.sync.Shared.new_mutex<UpgradeLedger>(UpgradeLedger.new()?)
+        defer { std.sync.Shared.release_mutex<UpgradeLedger>(move ledger) }
+        let lane = std.sync.Channel.new<UpgradedConn>(4u64)
+        defer { close_lane(move lane) }
+        let node = store.mint_falq_jwt(EDGE_JWT, "vps-1", "node", std.sys.Clock.wall().ns / 1000000000i64, 60i64)?
+        for access_key in [EDGE_KEY, ""] {
+            provide {
+                http.SseHub.None, WsAcceptor.None, EdgeNoApp, http.Exchange.FromApp,
+                FalqExchange(access_key, EDGE_JWT, f.limiter, f.hub, f.m),
+                FalqGateway(access_key, EDGE_JWT, f.limiter, f.m, f.db, ledger, lane),
+            } {
+                let srv = http.TestServer.new()?
+                for (path, token) in [("/ws", EDGE_KEY), ("/ws/terminals/t1", EDGE_KEY), ("/api/v1/tunnel/ws", node.clone())] {
+                    for origin in ["https://evil.example", "http://127.0.0.1:9999", "null"] {
+                        assert srv.call(upgrade_to(path, origin).bearer(token)).status == 403u16
+                    }
+                    assert srv.call(upgrade_to(path, "http://127.0.0.1:4243").bearer(token)).status == 101u16
+                }
+            }
+        }
+    }
+}
+
+test "falq ask takes a known mode, and an explicit model where no default is configured" {
+    assert parse_ask(["hi", "--mode", "plan"]) is .Some(a) && a.interaction_mode == "plan"
+    assert parse_ask(["hi"]) is .Some(b) && b.interaction_mode == "default"
+    assert parse_ask(["hi", "--mode=yolo"]) is .None
+
+    let cfg = store.Config {}
+    cfg.agent.default_model = ""
+    cfg.agent.fallback_models = []
+    cfg.providers.insert("openai", store.ProviderConfig { api_key: "k" })
+    for (model, harness, want) in [("openai/gpt-5.4", "", true), ("openai/gpt-5.4", "adk", true), ("", "", false), ("bare", "", false), ("", "claude", true)] {
+        assert can_ask(cfg, AskRequest { prompt: "hi", model: model.clone(), harness: harness.clone() }) == want
+    }
+    cfg.agent.default_model = "openai/gpt-5.4"
+    assert can_ask(cfg, AskRequest { prompt: "hi" }) && can_ask(cfg, AskRequest { prompt: "hi", model: "bare" })
+}
+
+priv fn post_command(srv: http.TestServer, id: str, args_json: str) -> CommandExecReply needs { http.Exchange } fails { std.json.Bad, std.Malformed } {
+    srv.call(http.TestReq.post("/api/v1/commands/${id}").json(CommandExecRequest { args_json: args_json.clone() }).bearer(EDGE_KEY)).json<CommandExecReply>()?
+}
+
+priv fn post_toggle(srv: http.TestServer, id: str, on: bool) -> OkReply needs { http.Exchange } fails { std.json.Bad, std.Malformed } {
+    srv.call(http.TestReq.post("/api/v1/extensions/${id}/toggle").json(ExtensionToggleRequest { enabled: on }).bearer(EDGE_KEY)).json<OkReply>()?
+}
+
+priv fn get_extensions(srv: http.TestServer) -> ExtensionsListReply needs { http.Exchange } fails { std.json.Bad, std.Malformed } {
+    srv.call(http.TestReq.get("/api/v1/extensions").bearer(EDGE_KEY)).json<ExtensionsListReply>()?
+}
+
+test "the extensions API lists without settings, switches, installs, removes and runs commands" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        let td = std.r#test.TempDir.with_prefix("falq-ext-api")?
+        defer { let _ = try td.close() }
+        let home = "${td.path()}/home"
+        let work = "${td.path()}/work"
+        let config = "${home}/.falq/config.toml"
+        let root = agent.extensions_dir(home)
+        let mine = agent.extensions_dir(work)
+        for (dir, manifest) in [
+            ("${root}/notes", "id = \"notes\"\nkind = \"lua\"\nentrypoint = \"main.lua\"\n[overrides_tool]\nread_file = \"r\"\n[[tools]]\nname = \"r\"\ncommand = \"r\"\n[[commands]]\nid = \"notes:add-note\"\n[[commands]]\nid = \"same\""),
+            ("${root}/shell", "id = \"shell\"\nrequires = [\"notes\"]\nentrypoint = \"echo \\\"$$FALQ_PAYLOAD $$token\\\"\"\n[overrides_tool]\nread_file = \"r\"\n[[tools]]\nname = \"r\"\ncommand = \"r\"\n[[commands]]\nid = \"run\"\n[[commands]]\nid = \"same\""),
+            ("${root}/idle", "id = \"idle\"\n[[commands]]\nid = \"idle:go\""),
+            ("${root}/pack", "id = \"pack\"\nmembers = [\"m\"]"),
+            ("${root}/pack/m", "id = \"m\""),
+            ("${mine}/local", "id = \"local\"\nentrypoint = \"echo \\\"local[$$token]\\\"\"\n[[commands]]\nid = \"here\""),
+        ] {
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.write_text("${dir}/extension.toml", manifest)?
+        }
+        std.sys.write_text("${root}/notes/main.lua", "function add_note(a) return a.text .. ':' .. tostring(falq_secret('token')) .. ':' .. tostring(falq_secret('other')) end")?
+        std.sys.write_text(config, "[extensions.notes.settings]\nkey = \"hush-hush\" # mine\n")?
+        std.sys.write_text("${td.path()}/extra.lua", "x = 1")?
+
+        let key = store.derive_master_key_32("ext-api")
+        for id in ["notes", "shell", "local"] {
+            assert seal_secret(f.db, key.view_of(), agent.plugin_vault_key(id, "token"), "sealed-${id}").ok
+        }
+        let cfg = store.Config { agent: store.AgentConfig { default_cwd: work.clone() } }
+        let source = ConfigSource { path: "", home: home.clone() }.encode()
+        let fx = FalqRuntime.open(f.db, f.hub, f.subagents, EDGE_JWT, 2u64, .None, cfg, "", source, home, [], key, .None, true)?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        provide {
+            std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, key, EDGE_JWT, f.hub, f.terms, f.subagents, cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, cell),
+            FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+        } {
+            let srv = http.TestServer.new()?
+            assert srv.get("/api/v1/extensions").status == 401u16
+            assert srv.call(http.TestReq.post("/api/v1/commands/run").json(CommandExecRequest {})).status == 401u16
+            let raw = srv.call(http.TestReq.get("/api/v1/extensions").bearer(EDGE_KEY)).body_text()?
+            assert !raw.contains("hush-hush") && !raw.contains("settings_json")
+            let all = get_extensions(srv)?
+            let notes = all.extensions[all.extensions.find_index({ e => e.id == "notes" }) ?? 99u64].clone()
+            assert notes.enabled && notes.has_settings && notes.kind == "lua" && notes.tools == ["r"] && notes.fail_mode == "open"
+            assert all.extensions.len() == 6u64 && all.conflicts == ["tool 'read_file' override by 'notes' shadowed by 'shell'"]
+
+            // Each runs with its own secrets, and one that a workspace brought with none.
+            assert post_command(srv, "notes:add-note", "{\"text\":\"hi\"}")?.output == "hi:sealed-notes:nil"
+            assert post_command(srv, "add-note", "{\"text\":\"yo\"}")?.output == "yo:sealed-notes:nil"
+            let ran = post_command(srv, "shell:run", "{\"n\":1}")?
+            assert ran.ok && ran.output == "{\"event\":\"command\",\"command\":\"run\",\"args_json\":\"{\\\"n\\\":1}\"} sealed-shell"
+            assert post_command(srv, "here", "{}")?.output == "local[]"
+            for (id, args, why) in [
+                ("same", "{}", "any of notes:same, shell:same"),
+                ("notes:gone", "{}", "no enabled extension has"),
+                ("idle:go", "{}", "no entrypoint"),
+                ("run", "[]", "must be a JSON object"),
+                ("notes:same", "{}", "no function 'same'"),
+            ] {
+                let reply = post_command(srv, id, args)?
+                assert !reply.ok && reply.error.contains(why)
+            }
+
+            assert post_toggle(srv, "notes", false)?.ok && !post_toggle(srv, "nope", false)?.ok
+            assert std.sys.Fs.read_text(config)?.contains("key = \"hush-hush\" # mine")
+            let off = get_extensions(srv)?
+            assert !off.extensions[off.extensions.find_index({ e => e.id == "notes" }) ?? 99u64].enabled && off.conflicts.is_empty()
+            assert !post_command(srv, "add-note", "{}")?.ok && fx.current_config().extensions.disabled == ["notes"]
+            assert post_toggle(srv, "notes", true)?.ok && post_command(srv, "add-note", "{\"text\":\"back\"}")?.ok
+            // A member stays off with its pack, which the reply does not hide.
+            assert post_toggle(srv, "pack", false)?.ok
+            let member = post_toggle(srv, "m", true)?
+            assert !member.ok && member.error.contains("stays off")
+
+            let install = "/api/v1/extensions/install"
+            let done = srv.call(http.TestReq.post(install).json(ExtensionInstallRequest { source: "${td.path()}/extra.lua" }).bearer(EDGE_KEY)).json<ExtensionInstallReply>()?
+            assert done.ok && done.id == "extra" && done.path == "${root}/extra.lua" && get_extensions(srv)?.extensions.any({ e => e.id == "extra" })
+            let private = srv.call(http.TestReq.post(install).json(ExtensionInstallRequest { source: "http://127.0.0.1/x.lua" }).bearer(EDGE_KEY)).json<ExtensionInstallReply>()?
+            assert !private.ok && private.error.contains("private or loopback")
+
+            let gone = srv.call(http.TestReq.delete("/api/v1/extensions/extra").bearer(EDGE_KEY)).json<OkReply>()?
+            assert gone.ok && !get_extensions(srv)?.extensions.any({ e => e.id == "extra" }) && !std.sys.Fs.exists("${root}/extra.lua")?
+            assert !srv.call(http.TestReq.delete("/api/v1/extensions/extra").bearer(EDGE_KEY)).json<OkReply>()?.ok
+        }
+    }
+}
+
+test "falq ext checks, switches, installs and removes, and fails for what it cannot do" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-ext-cli")?
+        defer { let _ = try td.close() }
+        let home = "${td.path()}/home"
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.write_text("${td.path()}/note.lua", "x = 1")?
+        std.sys.write_text("${td.path()}/bad.lua", "x = = 1")?
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone()), ("PWD", td.path())])?) } {
+            assert run_cli_ext(["check", "note.lua"]) == 0u8 && run_cli_ext(["check", "bad.lua"]) == 1u8
+            assert run_cli_ext(["enable", "note"]) == 1u8
+            assert run_cli_ext(["install", "${td.path()}/note.lua"]) == 0u8 && run_cli_ext(["check", "note"]) == 0u8
+            assert run_cli_ext(["disable", "note"]) == 0u8
+            assert cli_load_config() is .Some(off) && off.extensions.disabled == ["note"]
+            assert run_cli_ext(["enable", "note"]) == 0u8
+            assert cli_load_config() is .Some(on) && on.extensions.disabled.is_empty()
+            // Another layer has its own say.
+            std.sys.Fs.make_dir_all("${td.path()}/.falq")?
+            std.sys.write_text("${td.path()}/.falq/config.toml", "[extensions]\ndisabled = [\"note\"]\n")?
+            assert run_cli_ext(["enable", "note"]) == 1u8 && run_cli_ext(["list"]) == 0u8
+            assert run_cli_ext(["install", "http://127.0.0.1/x.lua"]) == 1u8
+            assert run_cli_ext(["remove", "note"]) == 0u8 && run_cli_ext(["remove", "note"]) == 1u8
+            assert run_cli_ext(["enable"]) == 2u8 && run_cli_ext(["frobnicate", "x"]) == 2u8
+        }
+    }
+}
+
+priv fn fail_hooks(srv: http.TestServer, times: u64) needs { http.Exchange } {
+    for _ in 0u64..times {
+        let _ = srv.call(http.TestReq.post("/api/v1/hooks/dispatch").json(HookDispatchRequest { event: "before:tool", payload_json: "{}" }).bearer(EDGE_KEY))
+    }
+}
+
+/// The health that the API lists for the extension `id`.
+priv fn listed_health(srv: http.TestServer, id: str) -> Option<agent.LuaPluginHealth> needs { http.Exchange } fails { std.json.Bad, std.Malformed } {
+    for e in get_extensions(srv)?.extensions {
+        if e.id == id { return e.health.clone() }
+    }
+    .None
+}
+
+test "the API shows and resets an extension's breaker, hides plugin settings and redacts what commands answer" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        let td = std.r#test.TempDir.with_prefix("falq-ext-health")?
+        defer { let _ = try td.close() }
+        let home = td.path()
+        put_extension_file(home, "crash/extension.toml", """
+id = "crash"
+kind = "lua"
+entrypoint = "main.lua"
+hooks = ["before_tool"]
+[[commands]]
+id = "leak"
+[[commands]]
+id = "leak-json"
+[[commands]]
+id = "fail"
+""")?
+        put_extension_file(home, "crash/main.lua", r##"
+local key = "sk-proj-" .. "abcdefghijklmnopqrstuvwxyz0123"
+function on_before_tool() error("boom " .. key) end
+function leak() return "key " .. key end
+function leak_json() return {key = key} end
+function fail() error("no " .. key) end
+"##)?
+        put_extension_file(home, "sh/extension.toml", "id = \"sh\"\nentrypoint = \"echo ${TEST_API_KEY}\"\n[[commands]]\nid = \"print\"")?
+        std.sys.write_text("${home}/.falq/config.toml", "[extensions.crash.settings]\ntoken = \"hush-hush\"\n")?
+
+        let key = store.derive_master_key_32("ext-health")
+        let source = ConfigSource { path: "", home: home.clone() }.encode()
+        let fx = FalqRuntime.open(f.db, f.hub, f.subagents, EDGE_JWT, 2u64, .None, store.Config {}, "", source, home, [], key)?
+        defer { FalqRuntime.close(move fx) }
+        assert add_plugin(fx, agent.PluginManifest { id: "stored", name: "stored", settings_json: "{\"token\":\"hush-too\"}" })
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        provide {
+            std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, key, EDGE_JWT, f.hub, f.terms, f.subagents, cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, cell),
+            FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+        } {
+            let srv = http.TestServer.new()?
+            assert listed_health(srv, "crash")?.is_none()
+            fail_hooks(srv, 4u64)
+            assert listed_health(srv, "crash")? is .Some(h) && !h.healthy && !h.breaker_open && h.consecutive_failures == 4u64
+            fail_hooks(srv, 1u64)
+            assert listed_health(srv, "crash")? is .Some(h) && h.breaker_open && h.last_error.contains("boom [REDACTED:openai_key:")
+            assert !srv.call(http.TestReq.get("/api/v1/extensions").bearer(EDGE_KEY)).body_text()?.contains(TEST_API_KEY)
+
+            let reset = "/api/v1/extensions/crash/reset"
+            assert srv.call(http.TestReq.post(reset)).status == 401u16
+            assert srv.call(http.TestReq.post(reset).bearer(EDGE_KEY)).json<OkReply>()?.ok
+            assert listed_health(srv, "crash")? is .Some(h) && !h.breaker_open && h.consecutive_failures == 0u64
+            assert !srv.call(http.TestReq.post("/api/v1/extensions/nope/reset").bearer(EDGE_KEY)).json<OkReply>()?.ok
+            // Switching it on resets it too.
+            fail_hooks(srv, 5u64)
+            assert listed_health(srv, "crash")? is .Some(h) && h.breaker_open
+            assert post_toggle(srv, "crash", true)?.ok && listed_health(srv, "crash")? is .Some(h) && !h.breaker_open
+
+            let plugins = srv.call(http.TestReq.get("/api/v1/plugins").bearer(EDGE_KEY)).body_text()?
+            assert plugins.contains("\"crash\"") && plugins.contains("\"stored\"") && !plugins.contains("hush")
+            // Only the reply leaves them out.
+            assert installed_plugins(fx, "").any({ p => p.id == "crash" && p.settings_json.contains("hush-hush") })
+
+            for id in ["leak", "leak-json", "print"] {
+                let said = post_command(srv, id, "{}")?
+                assert said.ok && said.output.contains("[REDACTED:openai_key:") && !said.output.contains(TEST_API_KEY)
+            }
+            let failed = post_command(srv, "fail", "{}")?
+            assert !failed.ok && failed.error.contains("no [REDACTED:openai_key:") && !failed.error.contains(TEST_API_KEY)
+        }
     }
 }

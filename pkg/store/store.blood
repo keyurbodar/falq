@@ -1,128 +1,6 @@
 /// Pure-Blood SQLite (`bsqlite`) store with declarative schema convergence and W-TinyLFU TTL caching (`pkg/cache`).
 namespace store
 
-@derive(std.Json, Eq, Show)
-pub struct ThreadRow {
-    pub id: str
-    pub title: str
-    pub cwd: str
-    pub model: str
-    pub harness: str
-    pub machine_id: str
-    pub interaction_mode: str
-    pub runtime_mode: str
-    pub status: str
-    pub brief: str
-    pub provider_session_ids_json: str
-    pub created_at: i64
-    pub updated_at: i64
-}
-
-@derive(std.Json, Eq, Show)
-pub struct EventRow {
-    pub id: str
-    pub thread_id: str
-    pub author: str
-    pub text: str
-    pub created_at: i64
-}
-
-@derive(std.Json, Eq, Show)
-pub struct ProjectRow {
-    pub id: str
-    pub name: str
-    pub cwd: str
-    pub machine_id: str
-    pub setup_script: str
-    pub created_at: i64
-    pub updated_at: i64
-}
-
-@derive(std.Json, Eq, Show)
-pub struct UsageRecord {
-    pub id: str
-    pub thread_id: str
-    pub model: str
-    pub input_tokens: i64
-    pub output_tokens: i64
-    pub cache_read_tokens: i64
-    pub cost_micro_usd: i64
-    pub created_at: i64
-}
-
-@derive(std.Json, Eq, Show)
-pub struct UsageSummary {
-    pub input_tokens: i64
-    pub output_tokens: i64
-    pub cache_read_tokens: i64
-    pub cost_usd: str
-}
-
-@derive(std.Json, Eq, Show)
-pub struct DurableTurnRow {
-    pub id: str
-    pub thread_id: str
-    pub op_id: str
-    pub phase: str
-    pub prompt: str
-    pub pending_call_id: str = ""
-    pub attempts: i64 = 0i64
-    pub max_attempts: i64 = 3i64
-    pub result_text: str = ""
-    pub error_msg: str = ""
-    pub created_at: i64 = 0i64
-    pub updated_at: i64 = 0i64
-}
-
-@derive(std.Json, Eq, Show)
-pub struct MachineRow {
-    pub id: str
-    pub name: str
-    pub endpoint: str = ""
-    pub status: str = "online"
-    pub enabled: bool = true
-    pub updated_at: i64 = 0i64
-}
-
-@derive(std.Json, Eq, Show)
-pub struct RoutineRow {
-    pub id: str
-    pub name: str
-    pub schedule: str = ""
-    pub machine_id: str = "local"
-    pub prompt: str = ""
-    pub last_hash: str = ""
-    pub enabled: bool = true
-    pub consecutive_failures: i64 = 0i64
-    pub updated_at: i64 = 0i64
-}
-
-@derive(std.Json, Eq, Show)
-pub struct CheckpointRow {
-    pub id: str
-    pub thread_id: str
-    pub turn_id: str
-    pub path: str
-    pub before_content: str
-    pub created_at: i64 = 0i64
-}
-
-@derive(std.Json, Eq, Show)
-pub struct PluginRow {
-    pub id: str
-    pub manifest_json: str
-    pub updated_at: i64 = 0i64
-}
-
-@derive(std.Json, Eq, Show)
-pub struct McpToolRow {
-    pub id: str
-    pub server: str
-    pub name: str
-    pub description: str
-    pub input_schema_json: str = "{}"
-}
-
 pub struct Store {
     pub db: bsqlite.Database
     pub thread_cache: cache.Cache<str, ThreadRow>
@@ -130,25 +8,6 @@ pub struct Store {
 
 priv fn sql_text(s: str) -> bsqlite.OwnedVal {
     .Text(std.bytes.of_str(s))
-}
-
-priv fn apply_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = db.exec("CREATE TABLE IF NOT EXISTS threads (id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', cwd TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '', harness TEXT NOT NULL DEFAULT 'adk', machine_id TEXT NOT NULL DEFAULT 'local', interaction_mode TEXT NOT NULL DEFAULT 'default', runtime_mode TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'idle', brief TEXT NOT NULL DEFAULT '', provider_session_ids_json TEXT NOT NULL DEFAULT '{}', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)")?
-    let _ = db.exec("CREATE TABLE IF NOT EXISTS session_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, thread_id TEXT NOT NULL, author TEXT NOT NULL, text TEXT NOT NULL, created_at INTEGER NOT NULL)")?
-    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_events_thread ON session_events(thread_id, seq)")?
-    let _ = db.exec("CREATE TABLE IF NOT EXISTS usage_events (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, model TEXT NOT NULL, input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, cache_read_tokens INTEGER NOT NULL DEFAULT 0, cost_micro_usd INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)")?
-    let _ = db.exec("CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, cwd TEXT NOT NULL, machine_id TEXT NOT NULL DEFAULT 'local', setup_script TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)")?
-    let _ = db.exec("CREATE TABLE IF NOT EXISTS machines (id TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', endpoint TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'offline', enabled INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL)")?
-    let _ = db.exec("CREATE TABLE IF NOT EXISTS routines (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, schedule TEXT NOT NULL DEFAULT '', machine_id TEXT NOT NULL DEFAULT 'local', prompt TEXT NOT NULL DEFAULT '', last_hash TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1, consecutive_failures INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL)")?
-    let _ = db.exec("CREATE TABLE IF NOT EXISTS durable_turns (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, op_id TEXT NOT NULL UNIQUE, phase TEXT NOT NULL, prompt TEXT NOT NULL, pending_call_id TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 3, result_text TEXT NOT NULL DEFAULT '', error_msg TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)")?
-    let _ = db.exec("CREATE TABLE IF NOT EXISTS vault_secrets (key TEXT PRIMARY KEY, nonce_hex TEXT NOT NULL, sealed_hex TEXT NOT NULL, updated_at INTEGER NOT NULL)")?
-    let _ = db.exec("CREATE TABLE IF NOT EXISTS file_checkpoints (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, path TEXT NOT NULL, before_content TEXT NOT NULL, created_at INTEGER NOT NULL)")?
-    let _ = db.exec("CREATE TABLE IF NOT EXISTS core_memory (key TEXT PRIMARY KEY, content TEXT NOT NULL, updated_at INTEGER NOT NULL)")?
-    let _ = db.exec("CREATE TABLE IF NOT EXISTS archival_memory (id TEXT PRIMARY KEY, tags TEXT NOT NULL DEFAULT '', content TEXT NOT NULL, created_at INTEGER NOT NULL)")?
-    let _ = db.exec("CREATE TABLE IF NOT EXISTS daily_logs (id TEXT PRIMARY KEY, day TEXT NOT NULL, entry TEXT NOT NULL, created_at INTEGER NOT NULL)")?
-    let _ = db.exec("CREATE TABLE IF NOT EXISTS mcp_tools (id TEXT PRIMARY KEY, server TEXT NOT NULL, name TEXT NOT NULL, description TEXT NOT NULL, input_schema_json TEXT NOT NULL DEFAULT '{}')")?
-    let _ = db.exec("CREATE TABLE IF NOT EXISTS plugins (id TEXT PRIMARY KEY, manifest_json TEXT NOT NULL, updated_at INTEGER NOT NULL)")?
-    let _ = db.exec("CREATE TABLE IF NOT EXISTS durable_steps (workflow_id TEXT NOT NULL, step_id INTEGER NOT NULL, step_name TEXT NOT NULL, output_json TEXT NOT NULL, error_msg TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, PRIMARY KEY (workflow_id, step_id))")?
 }
 
 priv fn new_thread_cache() -> cache.Cache<str, ThreadRow> fails { cache.Error } {
@@ -163,6 +22,9 @@ pub fn Store.open(path: str) -> Store needs { std.sys.Clock, std.sys.Fs } fails 
     let db = bsqlite.Database.open_rw(path)?
     errdefer bsqlite.Database.close(move db)
     db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    db.set_busy_timeout(std.time.millis(5000i64))
+    let _ = db.exec("PRAGMA journal_mode=WAL")?
+    let _ = db.exec("PRAGMA synchronous=NORMAL")?
     apply_schema(mut db)?
     let tc = new_thread_cache()?
     Store { db: move db, thread_cache: move tc }
@@ -184,6 +46,12 @@ pub fn Store.close(move s: Store) needs { std.sys.Fs } {
 pub fn Store.upsert_thread(mut s: Store, row: ThreadRow) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let now_ns = std.sys.Clock.wall().ns
     s.db.set_clock_wall_ns(now_ns)
+    db_upsert_thread(mut s.db, row)?
+    let now_u64: u64 = if now_ns > 0i64 { now_ns.to_u64() } else { 0u64 }
+    let _ = s.thread_cache.put_at(row.id.clone(), row.clone(), now_u64)
+}
+
+priv fn db_upsert_thread(mut db: bsqlite.Database, row: ThreadRow) needs { std.sys.Fs } fails { bsqlite.Error } {
     let params: Vec<bsqlite.OwnedVal> = [
         sql_text(row.id),
         sql_text(row.title),
@@ -199,12 +67,10 @@ pub fn Store.upsert_thread(mut s: Store, row: ThreadRow) needs { std.sys.Clock, 
         .Int(row.created_at),
         .Int(row.updated_at),
     ]
-    let _ = s.db.exec_params(
+    let _ = db.exec_params(
         "INSERT OR REPLACE INTO threads (id, title, cwd, model, harness, machine_id, interaction_mode, runtime_mode, status, brief, provider_session_ids_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         params.view_of(),
     )?
-    let now_u64: u64 = if now_ns > 0i64 { now_ns.to_u64() } else { 0u64 }
-    let _ = s.thread_cache.put_at(row.id.clone(), row.clone(), now_u64)
 }
 
 pub fn Store.get_thread(mut s: Store, id: str) -> Option<ThreadRow> needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
@@ -213,26 +79,34 @@ pub fn Store.get_thread(mut s: Store, id: str) -> Option<ThreadRow> needs { std.
     if s.thread_cache.get_at(id.clone(), now_u64) is .Some(hit) {
         return .Some(hit)
     }
-    let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
-    let rs = s.db.query_params(
-        "SELECT id, title, cwd, model, harness, machine_id, interaction_mode, runtime_mode, status, brief, provider_session_ids_json, created_at, updated_at FROM threads WHERE id = ?",
-        params.view_of(),
-    )?
-    if rs.rows.len() == 0u64 {
-        return .None
-    }
-    let row = decode_thread_row(rs.rows[0].vals.view_of())
+    let .Some(row) = db_get_thread(mut s.db, id)? else { return .None }
     let _ = s.thread_cache.put_at(id.clone(), row.clone(), now_u64)
     .Some(row)
 }
 
-pub fn Store.list_threads(mut s: Store, limit: i64) -> Vec<ThreadRow> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let lim: i64 = if limit <= 0i64 || limit > 200i64 { 50i64 } else { limit }
-    let params: Vec<bsqlite.OwnedVal> = [.Int(lim)]
-    let rs = s.db.query_params(
-        "SELECT id, title, cwd, model, harness, machine_id, interaction_mode, runtime_mode, status, brief, provider_session_ids_json, created_at, updated_at FROM threads ORDER BY updated_at DESC LIMIT ?",
+priv fn db_get_thread(mut db: bsqlite.Database, id: str) -> Option<ThreadRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
+    let rs = db.query_params(
+        "SELECT id, title, cwd, model, harness, machine_id, interaction_mode, runtime_mode, status, brief, provider_session_ids_json, created_at, updated_at FROM threads WHERE id = ?",
         params.view_of(),
     )?
+    if rs.rows.is_empty() {
+        return .None
+    }
+    .Some(decode_thread_row(rs.rows[0].vals.view_of()))
+}
+
+pub fn Store.list_threads(mut s: Store, limit: i64) -> Vec<ThreadRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    db_list_threads(mut s.db, limit)?
+}
+
+/// Without the hint `bsqlite` scans and sorts the whole table, because the query has no `WHERE`.
+priv const LIST_THREADS_SQL: str = "SELECT id, title, cwd, model, harness, machine_id, interaction_mode, runtime_mode, status, brief, provider_session_ids_json, created_at, updated_at FROM threads INDEXED BY idx_threads_updated ORDER BY updated_at DESC LIMIT ?"
+
+priv fn db_list_threads(mut db: bsqlite.Database, limit: i64) -> Vec<ThreadRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lim: i64 = if limit <= 0i64 || limit > 200i64 { 50i64 } else { limit }
+    let params: Vec<bsqlite.OwnedVal> = [.Int(lim)]
+    let rs = db.query_params(LIST_THREADS_SQL, params.view_of())?
     let out: Vec<ThreadRow> = Vec.with_capacity(rs.rows.len())
     for r in rs.rows {
         out.push(decode_thread_row(r.vals.view_of()))
@@ -261,24 +135,67 @@ pub fn Store.append_event(mut s: Store, ev: EventRow) needs { std.sys.Fs } fails
 }
 
 pub fn Store.list_events(mut s: Store, thread_id: str, limit: i64) -> Vec<EventRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let (rows, _top) = db_list_events_after_seq(mut s.db, thread_id, 0i64, limit)?
+    rows
+}
+
+/// Returns the newest `limit` events for `thread_id` with `seq > after_seq` in chronological order plus the max `seq` seen.
+pub fn Store.list_events_after_seq(
+    mut s: Store,
+    thread_id: str,
+    after_seq: i64,
+    limit: i64,
+) -> (Vec<EventRow>, i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db_list_events_after_seq(mut s.db, thread_id, after_seq, limit)?
+}
+
+priv fn db_list_events_after_seq(
+    mut db: bsqlite.Database,
+    thread_id: str,
+    after_seq: i64,
+    limit: i64,
+) -> (Vec<EventRow>, i64) needs { std.sys.Fs } fails { bsqlite.Error } {
     let lim: i64 = if limit <= 0i64 || limit > 500i64 { 200i64 } else { limit }
-    let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), .Int(lim)]
-    let rs = s.db.query_params(
-        "SELECT id, thread_id, author, text, created_at FROM session_events WHERE thread_id = ? ORDER BY seq ASC LIMIT ?",
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), .Int(after_seq), .Int(lim)]
+    let rs = db.query_params(
+        "SELECT seq, id, thread_id, author, text, created_at FROM session_events WHERE thread_id = ? AND seq > ? ORDER BY seq DESC LIMIT ?",
         params.view_of(),
     )?
+    let max_seq = if rs.rows.is_empty() { after_seq } else { val_int(rs.rows[0].vals[0]) }
     let out: Vec<EventRow> = Vec.with_capacity(rs.rows.len())
     for r in rs.rows {
         let vals = r.vals.view_of()
         out.push(EventRow {
-            id: val_text(vals[0]),
-            thread_id: val_text(vals[1]),
-            author: val_text(vals[2]),
-            text: val_text(vals[3]),
-            created_at: val_int(vals[4]),
+            id: val_text(vals[1]),
+            thread_id: val_text(vals[2]),
+            author: val_text(vals[3]),
+            text: val_text(vals[4]),
+            created_at: val_int(vals[5]),
         })
     }
-    out
+    out.reverse()
+    (out, max_seq)
+}
+
+/// Removes MCP tools belonging to servers that are no longer in `active_servers`.
+pub fn Store.prune_mcp_tools_not_in(mut s: Store, active_servers: [str]) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let all = s.list_mcp_tools()?
+    let removed: u64 = 0u64
+    for row in all {
+        let keep = for srv in active_servers {
+            if srv == row.server {
+                break true
+            }
+        } else {
+            false
+        }
+        if !keep {
+            let params: Vec<bsqlite.OwnedVal> = [sql_text(row.id)]
+            let _ = s.db.exec_params("DELETE FROM mcp_tools WHERE id = ?", params.view_of())?
+            removed += 1u64
+        }
+    }
+    removed
 }
 
 pub fn Store.upsert_project(mut s: Store, p: ProjectRow) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -298,24 +215,31 @@ pub fn Store.upsert_project(mut s: Store, p: ProjectRow) needs { std.sys.Fs } fa
 }
 
 pub fn Store.list_projects(mut s: Store) -> Vec<ProjectRow> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rs = s.db.query_params(
+    db_list_projects(mut s.db)?
+}
+
+priv fn db_list_projects(mut db: bsqlite.Database) -> Vec<ProjectRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params(
         "SELECT id, name, cwd, machine_id, setup_script, created_at, updated_at FROM projects ORDER BY updated_at DESC",
         [],
     )?
     let out: Vec<ProjectRow> = Vec.with_capacity(rs.rows.len())
     for r in rs.rows {
-        let vals = r.vals.view_of()
-        out.push(ProjectRow {
-            id: val_text(vals[0]),
-            name: val_text(vals[1]),
-            cwd: val_text(vals[2]),
-            machine_id: val_text(vals[3]),
-            setup_script: val_text(vals[4]),
-            created_at: val_int(vals[5]),
-            updated_at: val_int(vals[6]),
-        })
+        out.push(decode_project_row(r.vals.view_of()))
     }
     out
+}
+
+priv fn decode_project_row(vals: [bsqlite.OwnedVal]) -> ProjectRow {
+    ProjectRow {
+        id: val_text(vals[0]),
+        name: val_text(vals[1]),
+        cwd: val_text(vals[2]),
+        machine_id: val_text(vals[3]),
+        setup_script: val_text(vals[4]),
+        created_at: val_int(vals[5]),
+        updated_at: val_int(vals[6]),
+    }
 }
 
 pub fn Store.record_usage(mut s: Store, rec: UsageRecord) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -341,6 +265,10 @@ pub fn Store.usage_summary(mut s: Store, thread_id: str) -> UsageSummary needs {
         "SELECT COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(cost_micro_usd), 0) FROM usage_events WHERE thread_id = ?",
         params.view_of(),
     )?
+    decode_usage_summary(rs)
+}
+
+priv fn decode_usage_summary(rs: bsqlite.RowSet) -> UsageSummary {
     if rs.rows.len() == 0u64 {
         return UsageSummary { input_tokens: 0i64, output_tokens: 0i64, cache_read_tokens: 0i64, cost_usd: "0.000000" }
     }
@@ -360,16 +288,10 @@ pub fn Store.usage_summary(mut s: Store, thread_id: str) -> UsageSummary needs {
     }
 }
 
-@derive(std.Json, Eq, Show)
-pub struct ForkThreadInput {
-    pub source_id: str
-    pub new_id: str
-    pub title: str = ""
-    pub machine_id: str = ""
-    pub cwd: str = ""
-    pub now_ms: i64 = 0i64
-}
+/// Newest events a fork carries over.
+priv const FORK_MAX_EVENTS: i64 = 1000i64
 
+/// Copies a thread and its newest `FORK_MAX_EVENTS` events in one transaction: a failure leaves no partial fork.
 pub fn Store.fork_thread(mut s: Store, req: ForkThreadInput) -> Option<ThreadRow> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let src_opt = s.get_thread(req.source_id)?
     if src_opt is .Some(src) {
@@ -388,19 +310,21 @@ pub fn Store.fork_thread(mut s: Store, req: ForkThreadInput) -> Option<ThreadRow
             created_at: req.now_ms,
             updated_at: req.now_ms,
         }
-        s.upsert_thread(forked)?
-        let events = s.list_events(req.source_id, 1000i64)?
-        let idx: u64 = 0u64
-        for ev in events {
-            idx += 1u64
-            s.append_event(EventRow {
-                id: "${req.new_id}:ev:${idx}",
-                thread_id: req.new_id.clone(),
-                author: ev.author.clone(),
-                text: ev.text.clone(),
-                created_at: ev.created_at,
-            })?
-        }
+        let copy: Vec<bsqlite.OwnedVal> = [
+            sql_text("${req.new_id}:ev:"),
+            sql_text(req.new_id),
+            sql_text(req.source_id),
+            .Int(FORK_MAX_EVENTS),
+        ]
+        s.db.transaction_immediate { mut db =>
+            db_upsert_thread(mut db, forked)?
+            let _ = db.exec_params(
+                "INSERT INTO session_events (id, thread_id, author, text, created_at) SELECT ? || ROW_NUMBER() OVER (ORDER BY seq ASC), ?, author, text, created_at FROM (SELECT seq, author, text, created_at FROM session_events WHERE thread_id = ? ORDER BY seq DESC LIMIT ?) ORDER BY seq ASC",
+                copy.view_of(),
+            )?
+        }?
+        let now_ns = std.sys.Clock.wall().ns
+        let _ = s.thread_cache.put_at(req.new_id.clone(), forked.clone(), std.num.max(now_ns, 0i64).to_u64())
         return .Some(forked)
     }
     .None
@@ -411,77 +335,7 @@ pub fn Store.total_usage_summary(mut s: Store) -> UsageSummary needs { std.sys.F
         "SELECT COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(cost_micro_usd), 0) FROM usage_events",
         [],
     )?
-    if rs.rows.len() == 0u64 {
-        return UsageSummary { input_tokens: 0i64, output_tokens: 0i64, cache_read_tokens: 0i64, cost_usd: "0.000000" }
-    }
-    let vals = rs.rows[0].vals.view_of()
-    let micro: i64 = val_int(vals[3])
-    let cost_str = try {
-        let dec = decimal.Decimal.from_i64_scale(micro, 6u8)?
-        std.text.show(dec)
-    } catch {
-        decimal.InvalidScale { .. } => "0.000000"
-    }
-    UsageSummary {
-        input_tokens: val_int(vals[0]),
-        output_tokens: val_int(vals[1]),
-        cache_read_tokens: val_int(vals[2]),
-        cost_usd: cost_str,
-    }
-}
-
-pub fn Store.upsert_durable_turn(mut s: Store, t: DurableTurnRow) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [
-        sql_text(t.id),
-        sql_text(t.thread_id),
-        sql_text(t.op_id),
-        sql_text(t.phase),
-        sql_text(t.prompt),
-        sql_text(t.pending_call_id),
-        .Int(t.attempts),
-        .Int(t.max_attempts),
-        sql_text(t.result_text),
-        sql_text(t.error_msg),
-        .Int(t.created_at),
-        .Int(t.updated_at),
-    ]
-    let _ = s.db.exec_params(
-        "INSERT OR REPLACE INTO durable_turns (id, thread_id, op_id, phase, prompt, pending_call_id, attempts, max_attempts, result_text, error_msg, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        params.view_of(),
-    )?
-}
-
-pub fn Store.get_turn_by_op_id(mut s: Store, op_id: str) -> Option<DurableTurnRow> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [sql_text(op_id)]
-    let rs = s.db.query_params(
-        "SELECT id, thread_id, op_id, phase, prompt, pending_call_id, attempts, max_attempts, result_text, error_msg, created_at, updated_at FROM durable_turns WHERE op_id = ? LIMIT 1",
-        params.view_of(),
-    )?
-    if rs.rows.len() == 0u64 {
-        return .None
-    }
-    .Some(decode_durable_turn(rs.rows[0].vals.view_of()))
-}
-
-pub fn Store.list_incomplete_turns(mut s: Store) -> Vec<DurableTurnRow> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rs = s.db.query_params(
-        "SELECT id, thread_id, op_id, phase, prompt, pending_call_id, attempts, max_attempts, result_text, error_msg, created_at, updated_at FROM durable_turns WHERE phase IN ('queued', 'running', 'waiting_confirm') ORDER BY created_at ASC",
-        [],
-    )?
-    let out: Vec<DurableTurnRow> = Vec.with_capacity(rs.rows.len())
-    for r in rs.rows {
-        out.push(decode_durable_turn(r.vals.view_of()))
-    }
-    out
-}
-
-pub fn Store.update_thread_active_turn_phase(mut s: Store, thread_id: str, new_phase: str, now_ms: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [sql_text(new_phase), .Int(now_ms), sql_text(thread_id)]
-    let n = s.db.exec_params(
-        "UPDATE durable_turns SET phase = ?, updated_at = ? WHERE thread_id = ? AND phase IN ('queued', 'running', 'waiting_confirm')",
-        params.view_of(),
-    )?
-    n > 0i64
+    decode_usage_summary(rs)
 }
 
 pub fn Store.upsert_machine(mut s: Store, m: MachineRow) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -500,100 +354,37 @@ pub fn Store.upsert_machine(mut s: Store, m: MachineRow) needs { std.sys.Fs } fa
 }
 
 pub fn Store.list_machines(mut s: Store) -> Vec<MachineRow> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rs = s.db.query_params(
+    db_list_machines(mut s.db)?
+}
+
+priv fn db_list_machines(mut db: bsqlite.Database) -> Vec<MachineRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params(
         "SELECT id, name, endpoint, status, enabled, updated_at FROM machines ORDER BY updated_at DESC",
         [],
     )?
     let out: Vec<MachineRow> = Vec.with_capacity(rs.rows.len())
     for r in rs.rows {
-        let vals = r.vals.view_of()
-        out.push(MachineRow {
-            id: val_text(vals[0]),
-            name: val_text(vals[1]),
-            endpoint: val_text(vals[2]),
-            status: val_text(vals[3]),
-            enabled: val_int(vals[4]) != 0i64,
-            updated_at: val_int(vals[5]),
-        })
+        out.push(decode_machine_row(r.vals.view_of()))
     }
     out
 }
 
-pub fn Store.upsert_routine(mut s: Store, r: RoutineRow) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [
-        sql_text(r.id),
-        sql_text(r.name),
-        sql_text(r.schedule),
-        sql_text(r.machine_id),
-        sql_text(r.prompt),
-        sql_text(r.last_hash),
-        .Int(if r.enabled { 1i64 } else { 0i64 }),
-        .Int(r.consecutive_failures),
-        .Int(r.updated_at),
-    ]
-    let _ = s.db.exec_params(
-        "INSERT OR REPLACE INTO routines (id, name, schedule, machine_id, prompt, last_hash, enabled, consecutive_failures, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        params.view_of(),
-    )?
-}
-
-pub fn Store.list_routines(mut s: Store) -> Vec<RoutineRow> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rs = s.db.query_params(
-        "SELECT id, name, schedule, machine_id, prompt, last_hash, enabled, consecutive_failures, updated_at FROM routines ORDER BY updated_at DESC",
-        [],
-    )?
-    let out: Vec<RoutineRow> = Vec.with_capacity(rs.rows.len())
-    for r in rs.rows {
-        let vals = r.vals.view_of()
-        out.push(RoutineRow {
-            id: val_text(vals[0]),
-            name: val_text(vals[1]),
-            schedule: val_text(vals[2]),
-            machine_id: val_text(vals[3]),
-            prompt: val_text(vals[4]),
-            last_hash: val_text(vals[5]),
-            enabled: val_int(vals[6]) != 0i64,
-            consecutive_failures: val_int(vals[7]),
-            updated_at: val_int(vals[8]),
-        })
+priv fn decode_machine_row(vals: [bsqlite.OwnedVal]) -> MachineRow {
+    MachineRow {
+        id: val_text(vals[0]),
+        name: val_text(vals[1]),
+        endpoint: val_text(vals[2]),
+        status: val_text(vals[3]),
+        enabled: val_int(vals[4]) != 0i64,
+        updated_at: val_int(vals[5]),
     }
-    out
 }
 
-pub fn Store.save_checkpoint(mut s: Store, cp: CheckpointRow) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [
-        sql_text(cp.id),
-        sql_text(cp.thread_id),
-        sql_text(cp.turn_id),
-        sql_text(cp.path),
-        sql_text(cp.before_content),
-        .Int(cp.created_at),
-    ]
-    let _ = s.db.exec_params(
-        "INSERT OR REPLACE INTO file_checkpoints (id, thread_id, turn_id, path, before_content, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-        params.view_of(),
-    )?
-}
-
-pub fn Store.list_checkpoints(mut s: Store, turn_id: str) -> Vec<CheckpointRow> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [sql_text(turn_id)]
-    let rs = s.db.query_params(
-        "SELECT id, thread_id, turn_id, path, before_content, created_at FROM file_checkpoints WHERE turn_id = ? ORDER BY created_at ASC",
-        params.view_of(),
-    )?
-    let out: Vec<CheckpointRow> = Vec.with_capacity(rs.rows.len())
-    for r in rs.rows {
-        let vals = r.vals.view_of()
-        out.push(CheckpointRow {
-            id: val_text(vals[0]),
-            thread_id: val_text(vals[1]),
-            turn_id: val_text(vals[2]),
-            path: val_text(vals[3]),
-            before_content: val_text(vals[4]),
-            created_at: val_int(vals[5]),
-        })
-    }
-    out
+/// Endpoint of an enabled machine; `.None` when it is unknown, disabled or has no endpoint.
+priv fn db_get_machine_endpoint(mut db: bsqlite.Database, machine_id: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(machine_id)]
+    let rs = db.query_params("SELECT endpoint FROM machines WHERE id = ? AND enabled != 0 AND endpoint != ''", params.view_of())?
+    if rs.rows.is_empty() { .None } else { .Some(val_text(rs.rows[0].vals[0])) }
 }
 
 pub fn Store.upsert_mcp_tool(mut s: Store, t: McpToolRow) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -608,6 +399,26 @@ pub fn Store.upsert_mcp_tool(mut s: Store, t: McpToolRow) needs { std.sys.Fs } f
         "INSERT OR REPLACE INTO mcp_tools (id, server, name, description, input_schema_json) VALUES (?, ?, ?, ?, ?)",
         params.view_of(),
     )?
+}
+
+/// Makes `rows` the only tools stored for `server`, atomically.
+pub fn Store.replace_mcp_tools(mut s: Store, server: str, rows: [McpToolRow]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = s.db.exec("BEGIN IMMEDIATE")?
+    try {
+        let gone: Vec<bsqlite.OwnedVal> = [sql_text(server)]
+        let _ = s.db.exec_params("DELETE FROM mcp_tools WHERE server = ?", gone.view_of())?
+        for t in rows {
+            s.upsert_mcp_tool(t)?
+        }
+        let _ = s.db.exec("COMMIT")?
+    } catch {
+        err => {
+            if (try s.db.exec("ROLLBACK")) is .Err(rollback_err) {
+                fail rollback_err
+            }
+            fail err
+        }
+    }
 }
 
 pub fn Store.list_mcp_tools(mut s: Store) -> Vec<McpToolRow> needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -654,61 +465,76 @@ pub fn Store.list_plugins(mut s: Store) -> Vec<PluginRow> needs { std.sys.Fs } f
     out
 }
 
-pub fn Store.save_durable_step(
-    mut s: Store,
-    workflow_id: str,
-    step_id: i64,
-    step_name: str,
-    output_json: str,
-    error_msg: str,
-    now_ms: i64,
-) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [
-        sql_text(workflow_id),
-        .Int(step_id),
-        sql_text(step_name),
-        sql_text(output_json),
-        sql_text(error_msg),
-        .Int(now_ms),
-    ]
-    let _ = s.db.exec_params(
-        "INSERT OR IGNORE INTO durable_steps (workflow_id, step_id, step_name, output_json, error_msg, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-        params.view_of(),
-    )?
-}
-
-pub fn Store.get_durable_step(mut s: Store, workflow_id: str, step_id: i64) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [sql_text(workflow_id), .Int(step_id)]
-    let rs = s.db.query_params(
-        "SELECT output_json FROM durable_steps WHERE workflow_id = ? AND step_id = ? LIMIT 1",
-        params.view_of(),
-    )?
-    if rs.rows.len() == 0u64 {
-        return .None
-    }
-    .Some(val_text(rs.rows[0].vals.view_of()[0]))
-}
-
 pub fn Store.delete_plugin(mut s: Store, id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
     let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
     let _ = s.db.exec_params("DELETE FROM plugins WHERE id = ?", params.view_of())?
 }
 
-priv fn decode_durable_turn(vals: [bsqlite.OwnedVal]) -> DurableTurnRow {
-    DurableTurnRow {
-        id: val_text(vals[0]),
-        thread_id: val_text(vals[1]),
-        op_id: val_text(vals[2]),
-        phase: val_text(vals[3]),
-        prompt: val_text(vals[4]),
-        pending_call_id: val_text(vals[5]),
-        attempts: val_int(vals[6]),
-        max_attempts: val_int(vals[7]),
-        result_text: val_text(vals[8]),
-        error_msg: val_text(vals[9]),
-        created_at: val_int(vals[10]),
-        updated_at: val_int(vals[11]),
+// ---- per-plugin key/value state ----
+
+pub const PLUGIN_KV_MAX_KEY_BYTES: u64 = 256u64
+pub const PLUGIN_KV_MAX_VALUE_BYTES: u64 = 65_536u64
+pub const PLUGIN_KV_MAX_KEYS_PER_PLUGIN: i64 = 256i64
+
+pub fn Store.plugin_kv_get(mut s: Store, plugin_id: str, key: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(plugin_id), sql_text(key)]
+    let rs = s.db.query_params("SELECT value FROM plugin_kv WHERE plugin_id = ? AND key = ?", params.view_of())?
+    if rs.rows.is_empty() { .None } else { .Some(val_text(rs.rows[0].vals[0])) }
+}
+
+/// Stores `value` under `key`; false, with nothing written, when an argument is out of bounds or a new key
+/// would exceed `PLUGIN_KV_MAX_KEYS_PER_PLUGIN`. The count and the write share one write lock, so concurrent
+/// writers cannot pass the cap together.
+pub fn Store.plugin_kv_set(mut s: Store, plugin_id: str, key: str, value: str, now_ms: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if plugin_id.is_empty() || key.is_empty() || key.len() > PLUGIN_KV_MAX_KEY_BYTES || value.len() > PLUGIN_KV_MAX_VALUE_BYTES {
+        return false
     }
+    let others: Vec<bsqlite.OwnedVal> = [sql_text(plugin_id), sql_text(key)]
+    let row: Vec<bsqlite.OwnedVal> = [sql_text(plugin_id), sql_text(key), sql_text(value), .Int(now_ms)]
+    s.db.transaction_immediate { mut db =>
+        // Counting the plugin's other keys lets an existing key be updated at the cap.
+        let rs = db.query_params("SELECT COUNT(*) FROM plugin_kv WHERE plugin_id = ? AND key != ?", others.view_of())?
+        let fits = val_int(rs.rows[0].vals[0]) < PLUGIN_KV_MAX_KEYS_PER_PLUGIN
+        if fits {
+            let _ = db.exec_params(
+                "INSERT OR REPLACE INTO plugin_kv (plugin_id, key, value, updated_at) VALUES (?, ?, ?, ?)",
+                row.view_of(),
+            )?
+        }
+        fits
+    }?
+}
+
+/// Removes `key`; false when the plugin has no such key.
+pub fn Store.plugin_kv_delete(mut s: Store, plugin_id: str, key: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(plugin_id), sql_text(key)]
+    let n = s.db.exec_params("DELETE FROM plugin_kv WHERE plugin_id = ? AND key = ?", params.view_of())?
+    n > 0i64
+}
+
+/// Up to `limit` of the plugin's `(key, value)` pairs whose key starts with `prefix`, in key order.
+pub fn Store.plugin_kv_list(
+    mut s: Store,
+    plugin_id: str,
+    prefix: str = "",
+    limit: i64 = 100i64,
+) -> Vec<(str, str)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lim: i64 = if limit <= 0i64 { 100i64 } else { std.num.min(limit, PLUGIN_KV_MAX_KEYS_PER_PLUGIN) }
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(plugin_id), sql_text(prefix), .Int(lim)]
+    let rs = s.db.query_params(
+        "SELECT key, value FROM plugin_kv WHERE plugin_id = ? AND key >= ? ORDER BY key ASC LIMIT ?",
+        params.view_of(),
+    )?
+    let out: Vec<(str, str)> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows {
+        let key = val_text(r.vals[0])
+        // Keys sort bytewise, so every match comes before the first key without the prefix.
+        if !key.starts_with(prefix) {
+            break
+        }
+        out.push((key, val_text(r.vals[1])))
+    }
+    out
 }
 
 priv fn decode_thread_row(vals: [bsqlite.OwnedVal]) -> ThreadRow {
@@ -741,4 +567,367 @@ priv fn val_int(v: bsqlite.OwnedVal) -> i64 {
         .Int(n) => n
         _ => 0i64
     }
+}
+
+// ---- content-addressed blobs ----
+
+pub fn Store.put_blob(mut s: Store, mime_type: str, filename: str, data: [u8], now_ms: i64) -> BlobMeta needs { std.sys.Fs } fails { bsqlite.Error } {
+    let id = sha256_hex(data)
+    let size = data.len().to_i64()
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(id),
+        sql_text(mime_type),
+        sql_text(filename),
+        .Int(size),
+        .Blob(data.to_vec()),
+        .Int(now_ms),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT OR IGNORE INTO blobs (id, mime_type, filename, size_bytes, data, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+    )?
+    BlobMeta { id: id, mime_type: mime_type.clone(), filename: filename.clone(), size_bytes: size, created_at: now_ms }
+}
+
+pub fn Store.get_blob(mut s: Store, id: str) -> Option<BlobRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
+    let rs = s.db.query_params(
+        "SELECT id, mime_type, filename, size_bytes, data, created_at FROM blobs WHERE id = ? LIMIT 1",
+        params.view_of(),
+    )?
+    if rs.rows.is_empty() {
+        return .None
+    }
+    let vals = rs.rows[0].vals.view_of()
+    .Some(BlobRow {
+        meta: BlobMeta {
+            id: val_text(vals[0]),
+            mime_type: val_text(vals[1]),
+            filename: val_text(vals[2]),
+            size_bytes: val_int(vals[3]),
+            created_at: val_int(vals[5]),
+        },
+        data: val_blob(vals[4]),
+    })
+}
+
+pub fn Store.delete_blob(mut s: Store, id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
+    let _ = s.db.exec_params("DELETE FROM blobs WHERE id = ?", params.view_of())?
+}
+
+// ---- inbound HMAC webhooks ----
+
+pub fn Store.upsert_webhook(mut s: Store, w: WebhookRow) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(w.id),
+        sql_text(w.name),
+        sql_text(w.thread_id),
+        sql_text(w.secret),
+        sql_text(w.prompt_template),
+        .Int(if w.enabled { 1i64 } else { 0i64 }),
+        .Int(w.created_at),
+        .Int(w.updated_at),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT OR REPLACE INTO webhooks (id, name, thread_id, secret, prompt_template, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+    )?
+}
+
+pub fn Store.get_webhook(mut s: Store, id: str) -> Option<WebhookRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
+    let rs = s.db.query_params(
+        "SELECT id, name, thread_id, secret, prompt_template, enabled, created_at, updated_at FROM webhooks WHERE id = ? LIMIT 1",
+        params.view_of(),
+    )?
+    if rs.rows.is_empty() {
+        return .None
+    }
+    let vals = rs.rows[0].vals.view_of()
+    .Some(WebhookRow {
+        id: val_text(vals[0]),
+        name: val_text(vals[1]),
+        thread_id: val_text(vals[2]),
+        secret: val_text(vals[3]),
+        prompt_template: val_text(vals[4]),
+        enabled: val_int(vals[5]) != 0i64,
+        created_at: val_int(vals[6]),
+        updated_at: val_int(vals[7]),
+    })
+}
+
+pub fn Store.list_webhooks(mut s: Store) -> Vec<WebhookRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = s.db.query_params(
+        "SELECT id, name, thread_id, secret, prompt_template, enabled, created_at, updated_at FROM webhooks ORDER BY updated_at DESC",
+        [],
+    )?
+    let out: Vec<WebhookRow> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows {
+        let vals = r.vals.view_of()
+        out.push(WebhookRow {
+            id: val_text(vals[0]),
+            name: val_text(vals[1]),
+            thread_id: val_text(vals[2]),
+            secret: val_text(vals[3]),
+            prompt_template: val_text(vals[4]),
+            enabled: val_int(vals[5]) != 0i64,
+            created_at: val_int(vals[6]),
+            updated_at: val_int(vals[7]),
+        })
+    }
+    out
+}
+
+pub fn Store.delete_webhook(mut s: Store, id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
+    let _ = s.db.exec_params("DELETE FROM webhooks WHERE id = ?", params.view_of())?
+}
+
+// ---- per-thread todos ----
+
+/// Makes `items` the only todos of `thread_id`, atomically.
+pub fn Store.replace_todos(mut s: Store, thread_id: str, items: [TodoRow], now_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.db.transaction_immediate { mut db =>
+        let del_params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
+        let _ = db.exec_params("DELETE FROM thread_todos WHERE thread_id = ?", del_params.view_of())?
+        for it in items {
+            let params: Vec<bsqlite.OwnedVal> = [
+                sql_text(thread_id),
+                sql_text(it.id),
+                sql_text(it.content),
+                sql_text(if it.status.is_empty() { "pending" } else { it.status }),
+                sql_text(if it.priority.is_empty() { "medium" } else { it.priority }),
+                .Int(if it.updated_at == 0i64 { now_ms } else { it.updated_at }),
+            ]
+            let _ = db.exec_params(
+                "INSERT OR REPLACE INTO thread_todos (thread_id, id, content, status, priority, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                params.view_of(),
+            )?
+        }
+    }?
+}
+
+pub fn Store.list_todos(mut s: Store, thread_id: str) -> Vec<TodoRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    db_list_todos(mut s.db, thread_id)?
+}
+
+priv fn db_list_todos(mut db: bsqlite.Database, thread_id: str) -> Vec<TodoRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
+    let rs = db.query_params(
+        "SELECT thread_id, id, content, status, priority, updated_at FROM thread_todos WHERE thread_id = ? ORDER BY rowid ASC",
+        params.view_of(),
+    )?
+    let out: Vec<TodoRow> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows {
+        out.push(decode_todo_row(r.vals.view_of()))
+    }
+    out
+}
+
+priv fn decode_todo_row(vals: [bsqlite.OwnedVal]) -> TodoRow {
+    TodoRow {
+        thread_id: val_text(vals[0]),
+        id: val_text(vals[1]),
+        content: val_text(vals[2]),
+        status: val_text(vals[3]),
+        priority: val_text(vals[4]),
+        updated_at: val_int(vals[5]),
+    }
+}
+
+// ---- versioned documents & artifacts ----
+
+pub fn Store.upsert_document(mut s: Store, doc: DocumentRow, now_ms: i64) -> DocumentRow needs { std.sys.Fs } fails { bsqlite.Error } {
+    let prev = s.get_document(doc.id)?
+    let next_ver = if prev is .Some(p) { p.version + 1i64 } else { 1i64 }
+    let created = if prev is .Some(p) { p.created_at } else if doc.created_at > 0i64 { doc.created_at } else { now_ms }
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(doc.id),
+        sql_text(doc.project_id),
+        sql_text(doc.thread_id),
+        sql_text(doc.title),
+        sql_text(doc.content),
+        sql_text(if doc.kind.is_empty() { "markdown" } else { doc.kind }),
+        .Int(next_ver),
+        .Int(created),
+        .Int(now_ms),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT OR REPLACE INTO documents (id, project_id, thread_id, title, content, kind, version, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+    )?
+    let rev_params: Vec<bsqlite.OwnedVal> = [
+        sql_text(doc.id),
+        .Int(next_ver),
+        sql_text(doc.content),
+        .Int(now_ms),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT INTO document_revisions (doc_id, version, content, created_at) VALUES (?, ?, ?, ?)",
+        rev_params.view_of(),
+    )?
+    DocumentRow {
+        id: doc.id.clone(),
+        project_id: doc.project_id.clone(),
+        thread_id: doc.thread_id.clone(),
+        title: doc.title.clone(),
+        content: doc.content.clone(),
+        kind: if doc.kind.is_empty() { "markdown" } else { doc.kind.clone() },
+        version: next_ver,
+        created_at: created,
+        updated_at: now_ms,
+    }
+}
+
+pub fn Store.get_document(mut s: Store, id: str) -> Option<DocumentRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
+    let rs = s.db.query_params(
+        "SELECT id, project_id, thread_id, title, content, kind, version, created_at, updated_at FROM documents WHERE id = ? LIMIT 1",
+        params.view_of(),
+    )?
+    if rs.rows.is_empty() {
+        return .None
+    }
+    .Some(decode_document_row(rs.rows[0].vals.view_of()))
+}
+
+pub fn Store.list_documents(mut s: Store, project_id: str, limit: i64) -> Vec<DocumentRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    db_list_documents(mut s.db, project_id, limit)?
+}
+
+priv fn db_list_documents(mut db: bsqlite.Database, project_id: str, limit: i64) -> Vec<DocumentRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lim = if limit <= 0i64 || limit > 200i64 { 50i64 } else { limit }
+    let rs = if project_id.is_empty() {
+        let params: Vec<bsqlite.OwnedVal> = [.Int(lim)]
+        db.query_params(
+            "SELECT id, project_id, thread_id, title, content, kind, version, created_at, updated_at FROM documents ORDER BY updated_at DESC LIMIT ?",
+            params.view_of(),
+        )?
+    } else {
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(project_id), .Int(lim)]
+        db.query_params(
+            "SELECT id, project_id, thread_id, title, content, kind, version, created_at, updated_at FROM documents WHERE project_id = ? ORDER BY updated_at DESC LIMIT ?",
+            params.view_of(),
+        )?
+    }
+    let out: Vec<DocumentRow> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows {
+        out.push(decode_document_row(r.vals.view_of()))
+    }
+    out
+}
+
+pub fn Store.list_document_revisions(mut s: Store, doc_id: str, limit: i64) -> Vec<DocumentRevisionRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lim = if limit <= 0i64 || limit > 100i64 { 25i64 } else { limit }
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(doc_id), .Int(lim)]
+    let rs = s.db.query_params(
+        "SELECT id, doc_id, version, content, created_at FROM document_revisions WHERE doc_id = ? ORDER BY version DESC LIMIT ?",
+        params.view_of(),
+    )?
+    let out: Vec<DocumentRevisionRow> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows {
+        let vals = r.vals.view_of()
+        out.push(DocumentRevisionRow {
+            id: val_int(vals[0]),
+            doc_id: val_text(vals[1]),
+            version: val_int(vals[2]),
+            content: val_text(vals[3]),
+            created_at: val_int(vals[4]),
+        })
+    }
+    out
+}
+
+pub fn Store.delete_document(mut s: Store, id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
+    let _ = s.db.exec_params("DELETE FROM document_revisions WHERE doc_id = ?", params.view_of())?
+    let _ = s.db.exec_params("DELETE FROM documents WHERE id = ?", params.view_of())?
+}
+
+priv fn decode_document_row(vals: [bsqlite.OwnedVal]) -> DocumentRow {
+    DocumentRow {
+        id: val_text(vals[0]),
+        project_id: val_text(vals[1]),
+        thread_id: val_text(vals[2]),
+        title: val_text(vals[3]),
+        content: val_text(vals[4]),
+        kind: val_text(vals[5]),
+        version: val_int(vals[6]),
+        created_at: val_int(vals[7]),
+        updated_at: val_int(vals[8]),
+    }
+}
+
+// ---- persisted telemetry trace spans ----
+
+pub fn Store.insert_trace_span(mut s: Store, span: TraceSpanRow) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(span.span_id),
+        sql_text(span.trace_id),
+        sql_text(span.name),
+        sql_text(span.thread_id),
+        sql_text(span.status),
+        .Int(span.start_ns),
+        .Int(span.duration_ns.to_i64()),
+        sql_text(span.error),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT OR REPLACE INTO trace_spans (span_id, trace_id, name, thread_id, status, start_ns, duration_ns, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+    )?
+}
+
+pub fn Store.list_trace_spans(mut s: Store, limit: i64) -> Vec<TraceSpanRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    db_list_trace_spans(mut s.db, limit)?
+}
+
+/// Hinted for the same reason as [[LIST_THREADS_SQL]].
+priv const LIST_TRACE_SPANS_SQL: str = "SELECT span_id, trace_id, name, thread_id, status, start_ns, duration_ns, error FROM trace_spans INDEXED BY idx_trace_spans_start ORDER BY start_ns DESC LIMIT ?"
+
+priv fn db_list_trace_spans(mut db: bsqlite.Database, limit: i64) -> Vec<TraceSpanRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lim: i64 = if limit <= 0i64 || limit > 500i64 { 100i64 } else { limit }
+    let params: Vec<bsqlite.OwnedVal> = [.Int(lim)]
+    let rs = db.query_params(LIST_TRACE_SPANS_SQL, params.view_of())?
+    let out: Vec<TraceSpanRow> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows {
+        out.push(decode_trace_span_row(r.vals.view_of()))
+    }
+    out
+}
+
+priv fn decode_trace_span_row(vals: [bsqlite.OwnedVal]) -> TraceSpanRow {
+    TraceSpanRow {
+        span_id: val_text(vals[0]),
+        trace_id: val_text(vals[1]),
+        name: val_text(vals[2]),
+        thread_id: val_text(vals[3]),
+        status: val_text(vals[4]),
+        start_ns: val_int(vals[5]),
+        duration_ns: std.num.max(val_int(vals[6]), 0i64).to_u64(),
+        error: val_text(vals[7]),
+    }
+}
+
+// ---- thread search ----
+
+pub fn Store.search_threads(mut s: Store, query: str, limit: i64) -> Vec<ThreadRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    db_search_threads(mut s.db, query, limit)?
+}
+
+/// Threads whose title, brief or any event contains `query`, newest first. `EXISTS` stops at a thread's first
+/// matching event through `idx_events_thread`, where joining would read and deduplicate every event.
+priv fn db_search_threads(mut db: bsqlite.Database, query: str, limit: i64) -> Vec<ThreadRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lim: i64 = if limit <= 0i64 || limit > 100i64 { 25i64 } else { limit }
+    let like = sql_text("%${query.trim()}%")
+    let params: Vec<bsqlite.OwnedVal> = [like.clone(), like.clone(), like, .Int(lim)]
+    let rs = db.query_params(
+        "SELECT t.id, t.title, t.cwd, t.model, t.harness, t.machine_id, t.interaction_mode, t.runtime_mode, t.status, t.brief, t.provider_session_ids_json, t.created_at, t.updated_at FROM threads t WHERE t.title LIKE ? OR t.brief LIKE ? OR EXISTS (SELECT 1 FROM session_events e WHERE e.thread_id = t.id AND e.text LIKE ?) ORDER BY t.updated_at DESC LIMIT ?",
+        params.view_of(),
+    )?
+    let out: Vec<ThreadRow> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows {
+        out.push(decode_thread_row(r.vals.view_of()))
+    }
+    out
 }

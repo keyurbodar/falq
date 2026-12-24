@@ -1,0 +1,228 @@
+/// Tests for `docs_archives` and for what `read_file` does with documents.
+namespace agent
+
+/// A PDF with one page for each of `texts`.
+priv fn tiny_pdf(texts: [str]) -> Vec<u8> {
+    let kids = ["${3u64 + i * 2u64} 0 R" for i in 0u64..texts.len()]
+    let font = 3u64 + texts.len() * 2u64
+    let objs: Vec<str> = ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [${std.text.join(kids, " ")}] /Count ${texts.len()} >>"]
+    for i in 0u64..texts.len() {
+        let content = "BT /F1 12 Tf 72 720 Td (${texts[i]}) Tj ET"
+        objs.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 ${font} 0 R >> >> /Contents ${4u64 + i * 2u64} 0 R >>")
+        objs.push("<< /Length ${content.len()} >>\nstream\n${content}\nendstream")
+    }
+    objs.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+    let out = "%PDF-1.4\n"
+    let table = "0000000000 65535 f \n"
+    for i in 0u64..objs.len() {
+        let at = "${out.len()}"
+        table.push("${"0".repeat(10u64 - at.len())}${at} 00000 n \n")
+        out.push("${i + 1u64} 0 obj\n${objs[i]}\nendobj\n")
+    }
+    let start = out.len()
+    out.push("xref\n0 ${objs.len() + 1u64}\n${table}trailer\n<< /Size ${objs.len() + 1u64} /Root 1 0 R >>\nstartxref\n${start}\n%%EOF\n")
+    std.bytes.of_str(out)
+}
+
+priv fn doc_message(r: Result<str, ToolError>) -> str {
+    if r is .Err(e) { e.message.clone() } else { "" }
+}
+
+test "a pdf reads as text, page by page" {
+    let data = tiny_pdf(["Hello falq", "Second page", "Third"])
+    let all = read_pdf_text(data)?
+    assert all.starts_with("[pdf: pages 1-3 of 3]\n--- page 1 ---\n") && all.contains("Hello falq") && all.contains("--- page 3 ---\nThird")
+    let one = read_pdf_text(data, 2u64, 1u64)?
+    assert one == "[pdf: pages 2-2 of 3]\n--- page 2 ---\nSecond page"
+    assert read_pdf_text(data, 9u64)? == "[pdf: 3 pages; page 9 is past the end]"
+    assert doc_message(try read_pdf_text(std.bytes.of_str("plain text"))).contains("cannot read the pdf")
+}
+
+test "a pdf read takes at most 100 pages and one decode budget for all of them" {
+    let texts = ["p${i}" for i in 1u64..=101u64]
+    let many = tiny_pdf(texts.view_of())
+    let capped = read_pdf_text(many, 1u64, 5000u64)?
+    assert capped.starts_with("[pdf: pages 1-100 of 101]\n") && capped.ends_with("--- page 100 ---\np100") && !capped.contains("page 101")
+    assert read_pdf_text(many, 101u64, 5000u64)? == "[pdf: pages 101-101 of 101]\n--- page 101 ---\np101"
+
+    // Each page's content is 37 bytes: any one fits in 80, three do not.
+    let data = tiny_pdf(["aaaa", "bbbb", "cccc"])
+    let cut = read_pdf_within(data, 1u64, 0u64, 80u64)?
+    assert cut.contains("aaaa") && cut.contains("--- page 2 ---\nbbbb\n[stopped on page 3: ") && !cut.contains("cccc")
+    assert read_pdf_within(data, 3u64, 1u64, 80u64)?.ends_with("--- page 3 ---\ncccc")
+    assert doc_message(try read_pdf_within(data, 1u64, 0u64, 10u64)).contains("cannot read the pdf")
+}
+
+test "a form feed in a pdf's text does not shift page numbers" {
+    let out = read_pdf_text(tiny_pdf(["one\x0cmore", "two"]))?
+    assert out == "[pdf: pages 1-2 of 2]\n--- pages 1-2 ---\none\nmore\n\ntwo"
+}
+
+test "read_tar keeps contents only when asked, and checks the same either way" {
+    let w = tar.Writer.new()
+    let t: Vec<u8> = []
+    w.write_entry(tar.Header.file("a.txt", 5u64), std.bytes.of_str("hello"), mut t)?
+    w.write_entry(tar.Header.dir("d"), [], mut t)?
+    tar.Writer.finish(move w, mut t)?
+    let listed = read_tar(t, false)?
+    let full = read_tar(t, true)?
+    assert listed.len() == 2u64 && listed[0].path == "a.txt" && listed[0].size == 5u64 && listed[0].data.is_empty()
+    assert full.len() == 2u64 && full[0].size == 5u64 && full[0].data == std.bytes.of_str("hello")
+    assert (try read_tar(t.view_of()[0u64..514u64], false)).is_err()
+}
+
+test "a csv preview keeps the header, counts every row and quotes fields" {
+    let text = "name,note\nann,\"a, b\"\n\nbob,\"line\nbreak\"\ncid,x\n"
+    assert read_csv_preview(text)?.starts_with("[csv: 3 rows, 2 columns; header and rows 1-3]\nname,note")
+    let two = read_csv_preview(text, 2u64, 1u64)?.replace("\r\n", "\n")
+    assert two == "[csv: 3 rows, 2 columns; header and rows 2-2]\nname,note\nbob,\"line\nbreak\"\n"
+    assert read_csv_preview(text, 9u64)?.contains("no row at or after 9")
+    assert read_csv_preview("")? == "[csv: empty]"
+    assert doc_message(try read_csv_preview("a,\"b\n")).contains("malformed csv")
+}
+
+test "read_file previews documents and leaves other files as they were" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-docs")?
+        defer { td.close() ?? () }
+        let pdf_path = "${td.path()}/A.PDF"
+        std.sys.Fs.write(pdf_path, tiny_pdf(["First", "Second"]))?
+        assert read_file(pdf_path)?.contains("First") && !read_file(pdf_path, 2u64, 1u64)?.contains("First")
+        assert doc_message(try read_file(pdf_path, 0u64, 0u64, 5u64)).contains("by page")
+
+        let table = "${td.path()}/t.csv"
+        std.sys.write_text(table, "h\n1\n2\n3\n")?
+        assert read_file(table)? == "h\n1\n2\n3\n"
+        assert read_file(table, 2u64, 1u64)?.replace("\r\n", "\n") == "[csv: 3 rows, 1 columns; header and rows 2-2]\nh\n2\n"
+        assert read_file(table, 0u64, 0u64, 1u64)? == "3\n"
+        std.sys.write_text(table, "h\n\"open\n2\n")?
+        assert read_file(table, 2u64, 1u64)? == "\"open\n"
+    }
+}
+
+test "markdown renders for a terminal and as html" {
+    let html = render_markdown_html("# Title\n\nsome **bold** text\n")
+    assert html.contains("<h1") && html.contains("Title</h1>") && html.contains("<strong>bold</strong>")
+    let ansi = render_markdown_ansi("# Title\n\nsome **bold** text\n")
+    assert ansi.contains("\x1b[") && ansi.contains("Title") && !ansi.contains("**")
+}
+
+test "render_mermaid answers svg or says where the syntax is wrong" {
+    let svg = render_mermaid_svg("flowchart TD\n    A[Start] --> B[End]\n")?
+    assert svg.contains("<svg") && svg.contains("Start") && svg.contains("</svg>")
+    assert doc_message(try render_mermaid_svg("flowchart TD\n    A[Start --> \n")).contains("line 2")
+    assert doc_message(try render_mermaid_svg("  ")).contains("empty")
+    assert doc_message(try render_mermaid_svg("sequenceDiagram\n  A->>B: hi\n")).contains("not supported")
+    let call = ToolCall { id: "1", name: "render_mermaid", args_json: "{\"diagram\":\"graph LR\\n A-->B\"}" }
+    assert provide { std.sys.Host } { execute_fs_tool(call)? }.contains("<svg")
+}
+
+priv fn seed_tree(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${root}/in/sub/empty")?
+    std.sys.write_text("${root}/in/a.txt", "alpha\n".repeat(200u64))?
+    std.sys.write_text("${root}/in/sub/b.txt", "beta")?
+}
+
+test "every archive format survives create, list and extract" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-arc")?
+        defer { td.close() ?? () }
+        let root = td.path()
+        seed_tree(root)?
+        for ext in ["zip", "tar", "tar.gz", "tgz"] {
+            let file = "${root}/x.${ext}"
+            let made = run_archive_tool("create", file, "${root}/in", ["a.txt", "./sub"])?
+            assert made.contains("4 entries") && !made.contains("left out")
+            let listed = run_archive_tool("list", file)?
+            assert listed == "4 entries\nfile 1200 a.txt\ndir  0 sub\nfile 4 sub/b.txt\ndir  0 sub/empty"
+            let out = "${root}/out-${ext}"
+            assert run_archive_tool("extract", file, out)?.contains("2 files (1204 bytes)")
+            assert std.sys.Fs.read_text("${out}/a.txt")? == "alpha\n".repeat(200u64)
+            assert std.sys.Fs.read_text("${out}/sub/b.txt")? == "beta" && std.sys.Fs.exists("${out}/sub/empty")?
+            // Neither direction replaces what is already there.
+            assert doc_message(try run_archive_tool("extract", file, out)).contains("already exists")
+            assert doc_message(try run_archive_tool("create", file, "${root}/in", ["a.txt"])).contains("already exists")
+        }
+        let whole = run_archive_tool("create", "${root}/all.zip", "${root}/in", ["."])?
+        assert whole.contains("4 entries")
+        assert doc_message(try run_archive_tool("create", "${root}/d.zip", "${root}/in", ["sub", "sub/b.txt"])).contains("twice")
+        assert doc_message(try run_archive_tool("create", "${root}/d.zip", "${root}/in", [])).contains("'paths' is required")
+        assert doc_message(try run_archive_tool("create", "${root}/d.zip", "${root}/in", ["../x.zip"])).contains("leaves the target directory")
+        assert doc_message(try run_archive_tool("list", "${root}/in/a.txt")).contains("unsupported archive")
+        std.sys.write_text("${root}/bad.zip", "not a zip")?
+        std.sys.write_text("${root}/bad.tgz", "not gzip")?
+        assert (try run_archive_tool("list", "${root}/bad.zip")).is_err() && (try run_archive_tool("list", "${root}/bad.tgz")).is_err()
+        assert doc_message(try run_archive_tool("shred", "${root}/x.zip")).contains("unknown op")
+    }
+}
+
+/// `data` with every `from` replaced by the equally long `to`.
+priv fn patched(data: [u8], from: str, to: str) -> Vec<u8> {
+    let out = data.to_vec()
+    let at: u64 = 0u64
+    while at + from.len() <= out.len() {
+        if std.bytes.find(out.view_of(), at, at + from.len(), std.bytes.of_str(from)) == at {
+            for i in 0u64..to.len() {
+                out[at + i] = to.byte(i)
+            }
+        }
+        at += 1u64
+    }
+    out
+}
+
+test "archives cannot write outside the target directory" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-slip")?
+        defer { td.close() ?? () }
+        let root = td.path()
+        let out = "${root}/deep/out"
+        for name in ["../escape", "a/../../escape", "/tmp/falq-abs-escape", "..\\escape", "C:/escape"] {
+            // The writers refuse these names themselves, so the archives are patched after the fact.
+            let safe = "x".repeat(name.len())
+            let z = zip.Archive.new()
+            z.put("ok.txt", std.bytes.of_str("fine"), .Stored)?
+            z.put(safe, std.bytes.of_str("evil"), .Stored)?
+            std.sys.Fs.write("${root}/slip.zip", patched(z.to_bytes(), safe, name))?
+            assert (try run_archive_tool("extract", "${root}/slip.zip", out)).is_err()
+
+            let w = tar.Writer.with_options(tar.Options.raw())
+            let t: Vec<u8> = []
+            w.write_entry(tar.Header.file("ok.txt", 4u64), std.bytes.of_str("fine"), mut t)?
+            w.write_entry(tar.Header.file(name, 4u64), std.bytes.of_str("evil"), mut t)?
+            tar.Writer.finish(move w, mut t)?
+            std.sys.Fs.write("${root}/slip.tar", t)?
+            assert (try run_archive_tool("extract", "${root}/slip.tar", out)).is_err()
+            // Every entry is checked before the first is written.
+            assert !std.sys.Fs.exists(out)?
+        }
+        assert !std.sys.Fs.exists("${root}/deep/escape")? && !std.sys.Fs.exists("${root}/escape")?
+    }
+}
+
+test "archives cannot write through links, and never pack them" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-link")?
+        defer { td.close() ?? () }
+        let root = td.path()
+        let w = tar.Writer.new()
+        let t: Vec<u8> = []
+        w.write_entry(tar.Header.symlink("link", "ok"), [], mut t)?
+        tar.Writer.finish(move w, mut t)?
+        std.sys.Fs.write("${root}/link.tar", t)?
+        assert run_archive_tool("list", "${root}/link.tar")?.contains("link 0 link")
+        assert doc_message(try run_archive_tool("extract", "${root}/link.tar", "${root}/out")).contains("links are not extracted")
+
+        // A symlink already in the target would lead the write elsewhere.
+        seed_tree(root)?
+        let _ = run_archive_tool("create", "${root}/a.zip", "${root}/in", ["sub"])?
+        std.sys.Fs.make_dir_all("${root}/victim")?
+        std.sys.Fs.make_dir_all("${root}/target")?
+        std.sys.Fs.symlink("${root}/victim", "${root}/target/sub")?
+        assert doc_message(try run_archive_tool("extract", "${root}/a.zip", "${root}/target")).contains("is a symlink")
+        assert std.sys.Fs.list("${root}/victim")?.is_empty()
+
+        std.sys.Fs.symlink("${root}/victim", "${root}/in/ln")?
+        assert run_archive_tool("create", "${root}/b.zip", "${root}/in", ["."])?.contains("left out 1 links")
+    }
+}

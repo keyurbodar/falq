@@ -1,0 +1,250 @@
+/// Hashline-anchored reads and edits: every line carries a 2-hex-digit content hash so an edit can name
+/// the exact lines it expects (`<line>:<hash>`) and is refused when the file moved underneath it.
+namespace agent
+
+priv const HASHLINE_HEX: str = "0123456789abcdef"
+
+/// One anchored edit. `end_line` 0 means `start_line`; `end_hash` is checked when `end_line > start_line`.
+/// `insert_after` with `start_line` 0 inserts before the first line and checks no hash.
+@derive(std.Json, Eq, Show)
+pub struct HashlineEditOp {
+    pub op: str
+    pub start_line: u64
+    pub start_hash: str
+    pub end_line: u64 = 0u64
+    pub end_hash: str = ""
+    pub content: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HashlineEditResult {
+    pub updated: str
+    pub diff: str
+    pub applied: u64
+}
+
+/// The 2-char lowercase hex FNV-1a hash of `line`, ignoring one trailing `\r`.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn line_hash_2(line: str) -> str {
+    let n: u64 = if line.ends_with("\r") { line.len() - 1u64 } else { line.len() }
+    let h: u64 = 2166136261u64
+    for i in 0u64..n {
+        h = ((h ^ line.byte(i).to_u64()) * 16777619u64) & 4294967295u64
+    }
+    let folded: u64 = (h ^ (h >> 8u64) ^ (h >> 16u64) ^ (h >> 24u64)) & 255u64
+    let hi: u64 = folded >> 4u64
+    let lo: u64 = folded & 15u64
+    let out = ""
+    out.push(HASHLINE_HEX[hi..hi + 1u64])
+    out.push(HASHLINE_HEX[lo..lo + 1u64])
+    out
+}
+
+/// Lines of `content` without their `\n`; a final newline does not open an extra empty line.
+priv fn hashline_split(content: str) -> Vec<str> {
+    if content.is_empty() {
+        return []
+    }
+    let lines = content.split("\n")
+    if content.ends_with("\n") && lines.len() > 0u64 {
+        let _ = lines.pop() ?? ""
+    }
+    lines
+}
+
+priv fn hashline_strip_cr(line: str) -> str {
+    if line.ends_with("\r") { line[0u64..line.len() - 1u64].clone() } else { line.clone() }
+}
+
+/// `<line>:<hash>|<text>` for each line from `start_line` (1-indexed), at most `limit` lines (0 = all),
+/// joined by `\n`.
+pub fn format_hashlines(content: str, start_line: u64 = 1u64, limit: u64 = 0u64) -> str {
+    let lines = hashline_split(content)
+    let first: u64 = if start_line == 0u64 { 1u64 } else { start_line }
+    let out = ""
+    let emitted: u64 = 0u64
+    let no: u64 = first
+    while no <= lines.len() {
+        if limit > 0u64 && emitted >= limit {
+            break
+        }
+        let line = lines[no - 1u64].clone()
+        if emitted > 0u64 {
+            out.push("\n")
+        }
+        std.text.push_u64(mut out, no)
+        out.push(":")
+        out.push(line_hash_2(line))
+        out.push("|")
+        out.push(hashline_strip_cr(line))
+        emitted += 1u64
+        no += 1u64
+    }
+    out
+}
+
+priv fn hashline_fail(message: str) -> () fails { ToolError } {
+    fail ToolError { tool: "hashline_edit", message: message.clone() }
+}
+
+priv fn hashline_end(e: HashlineEditOp) -> u64 {
+    if e.end_line == 0u64 { e.start_line } else { e.end_line }
+}
+
+priv fn hashline_check_anchor(lines: [str], line: u64, expected: str, which: str) -> () fails { ToolError } {
+    if line == 0u64 || line > lines.len() {
+        hashline_fail("${which} anchor ${line}:${expected} is out of range (file has ${lines.len()} lines)")?
+        return
+    }
+    let actual = line_hash_2(lines[line - 1u64])
+    if actual != expected {
+        hashline_fail("stale ${which} anchor: expected ${line}:${expected} but found ${line}:${actual}; re-read the file")?
+    }
+}
+
+priv fn hashline_validate(lines: [str], edits: [HashlineEditOp]) -> () fails { ToolError } {
+    for e in edits {
+        let end = hashline_end(e)
+        if e.op == "insert_after" {
+            if e.end_line != 0u64 && e.end_line != e.start_line {
+                hashline_fail("insert_after takes a single anchor line, got ${e.start_line}..${e.end_line}")?
+            }
+            if e.start_line > 0u64 {
+                hashline_check_anchor(lines, e.start_line, e.start_hash, "start")?
+            }
+        } else if e.op == "replace" || e.op == "delete" {
+            if end < e.start_line {
+                hashline_fail("end_line ${end} is before start_line ${e.start_line}")?
+            }
+            hashline_check_anchor(lines, e.start_line, e.start_hash, "start")?
+            if end > e.start_line {
+                hashline_check_anchor(lines, end, e.end_hash, "end")?
+            }
+        } else {
+            hashline_fail("unknown op `${e.op}` (expected replace, insert_after or delete)")?
+        }
+    }
+    for i in 0u64..edits.len() {
+        for j in (i + 1u64)..edits.len() {
+            if hashline_overlaps(edits[i], edits[j]) {
+                let a = edits[i]
+                let b = edits[j]
+                hashline_fail("overlapping edits: ${a.op} ${a.start_line}..${hashline_end(a)} and ${b.op} ${b.start_line}..${hashline_end(b)}")?
+            }
+        }
+    }
+}
+
+priv fn hashline_overlaps(a: HashlineEditOp, b: HashlineEditOp) -> bool {
+    let a_ins = a.op == "insert_after"
+    let b_ins = b.op == "insert_after"
+    if a_ins && b_ins {
+        return a.start_line == b.start_line
+    }
+    if a_ins {
+        return a.start_line >= b.start_line && a.start_line <= hashline_end(b)
+    }
+    if b_ins {
+        return b.start_line >= a.start_line && b.start_line <= hashline_end(a)
+    }
+    a.start_line <= hashline_end(b) && b.start_line <= hashline_end(a)
+}
+
+priv fn hashline_join(lines: [str], trailing_newline: bool) -> str {
+    let out = ""
+    for i in 0u64..lines.len() {
+        if i > 0u64 {
+            out.push("\n")
+        }
+        out.push(lines[i])
+    }
+    if trailing_newline && lines.len() > 0u64 {
+        out.push("\n")
+    }
+    out
+}
+
+/// Applies `edits` to `original` after validating every anchor and range up front; edits run from the
+/// highest `start_line` down so earlier line numbers never shift.
+pub fn apply_hashline_edits(original: str, edits: [HashlineEditOp]) -> HashlineEditResult fails { ToolError } {
+    let lines = hashline_split(original)
+    hashline_validate(lines.view_of(), edits)?
+    let order: Vec<u64> = Vec.with_capacity(edits.len())
+    for i in 0u64..edits.len() {
+        order.push(i)
+    }
+    order.sort_by { a, b =>
+        let sa = edits[a].start_line
+        let sb = edits[b].start_line
+        if sa > sb { .Less } else if sa < sb { .Greater } else { .Equal }
+    }
+    for idx in order {
+        let e = edits[idx]
+        let body = hashline_split(e.content)
+        if body.is_empty() && e.op != "delete" {
+            body.push("")
+        }
+        let cut_from: u64 = if e.op == "insert_after" { e.start_line } else { e.start_line - 1u64 }
+        let cut_to: u64 = if e.op == "insert_after" { e.start_line } else { hashline_end(e) }
+        let next: Vec<str> = Vec.with_capacity(lines.len() + body.len())
+        for k in 0u64..cut_from {
+            next.push(lines[k].clone())
+        }
+        if e.op != "delete" {
+            for line in body {
+                next.push(line.clone())
+            }
+        }
+        for k in cut_to..lines.len() {
+            next.push(lines[k].clone())
+        }
+        lines = next
+    }
+    let trailing = original.is_empty() || original.ends_with("\n")
+    let updated = hashline_join(lines.view_of(), trailing)
+    let diff = store.unified_diff(store.DiffInput { a: original.clone(), b: updated.clone() })
+    HashlineEditResult { updated: updated, diff: diff, applied: edits.len() }
+}
+
+priv fn hashline_read_file(path: str, tool: str) -> str needs { std.sys.Fs } fails { ToolError } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail ToolError { tool: tool.clone(), message: "failed to read ${path}" }
+        std.Malformed { .. } => fail ToolError { tool: tool.clone(), message: "${path} is not valid utf-8" }
+    }
+}
+
+/// The hashline view of `path`: up to `limit` lines from `start_line`.
+pub fn run_hashline_read(path: str, start_line: u64 = 1u64, limit: u64 = 200u64) -> str needs { std.sys.Fs } fails { ToolError } {
+    let content = hashline_read_file(path, "hashline_read")?
+    format_hashlines(content, start_line, limit)
+}
+
+/// Applies anchored `edits` to the file at `path` and writes it back; nothing is written when any anchor is stale.
+pub fn run_hashline_edit(path: str, edits: [HashlineEditOp]) -> HashlineEditResult needs { std.sys.Fs } fails { ToolError } {
+    let original = hashline_read_file(path, "hashline_edit")?
+    let r = apply_hashline_edits(original, edits)?
+    try {
+        std.sys.write_text(path, r.updated)?
+    } catch {
+        std.sys.IoError { .. } => fail ToolError { tool: "hashline_edit", message: "failed to write ${path}" }
+    }
+    r
+}
+
+/// Official `blood bench` micro-benchmark: formatting a 1,000-line file as hashlines.
+pub fn bench_hashline_format_1k(mut b: std.perf.Bencher) -> u64 {
+    let src = ""
+    for i in 0u64..1000u64 {
+        src.push("    let value_")
+        std.text.push_u64(mut src, i)
+        src.push(" = compute(value_prev, 42) // line\n")
+    }
+    let acc: u64 = 0u64
+    while b.step() {
+        acc += format_hashlines(src).len()
+    }
+    acc
+}

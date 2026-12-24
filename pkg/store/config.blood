@@ -11,9 +11,12 @@ pub struct ServerConfig {
 
 @derive(std.Json, Eq, Show)
 pub struct ProviderConfig {
-    pub kind: str = "openai"
+    /// `openai`, `openai-responses`, `anthropic`, or `gemini`; empty detects the wire format from the endpoint.
+    pub kind: str = ""
     pub base_url: str = ""
     pub api_key: str = ""
+    pub headers: Map<str, str> = Map.new()
+    pub session_header: str = ""
 }
 
 @derive(std.Json, Eq, Show)
@@ -21,18 +24,62 @@ pub struct HarnessConfig {
     pub driver: str = "acp"
     pub command: str = ""
     pub args: Vec<str> = []
+    pub env: Map<str, str> = Map.new()
     pub home: str = ""
     pub models: Vec<str> = []
+    pub enabled: bool = true
+    /// Where the harness runs: `auto`, `local` or `remote`.
+    pub location: str = "auto"
+    /// CLI arguments added when the thread runs in full-access mode (never in plan mode).
+    pub full_access_args: Vec<str> = []
+    /// CLI arguments added when the turn's interaction mode is `plan`.
+    pub plan_mode_args: Vec<str> = []
+    /// CLI arguments added for any other interaction mode, keyed by its name.
+    pub mode_args: Map<str, Vec<str>> = Map.new()
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ModelPriceConfig {
+    pub input: str = "0"
+    pub cache_read: str = "0"
+    pub cache_write: str = "0"
+    pub output: str = "0"
+    pub tier_over: i64 = 0i64
+    pub long_input: str = "0"
+    pub long_cache_read: str = "0"
+    pub long_cache_write: str = "0"
+    pub long_output: str = "0"
 }
 
 @derive(std.Json, Eq, Show)
 pub struct AgentConfig {
     pub default_cwd: str = ""
     pub default_model: str = "opencode-go/kimi-k2.5"
+    /// Model specs tried in order when the default model's endpoint is rate limited or down.
+    pub fallback_models: Vec<str> = []
     pub approval_mode: str = "dangerous"
+    pub reasoning_effort: str = ""
     pub max_crash_attempts: u64 = 3u64
     pub max_subagents: u64 = 6u64
     pub max_tool_steps: u64 = 24u64
+}
+
+/// `[extensions.<id>]`: what the user sets for one extension.
+@derive(std.Json, Eq, Show)
+pub struct ExtensionSettingsConfig {
+    /// Overrides the manifest's `enabled` when set.
+    pub enabled: Option<bool> = .None
+    /// `[extensions.<id>.settings]` as a JSON object with sorted keys.
+    pub settings_json: str = "{}"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ExtensionsConfig {
+    /// Directories to look for extensions in, besides the built-in ones.
+    pub paths: Vec<str> = []
+    /// The ids of extensions to switch off, whatever else enables them.
+    pub disabled: Vec<str> = []
+    pub per_extension: Map<str, ExtensionSettingsConfig> = Map.new()
 }
 
 @derive(std.Json, Eq, Show)
@@ -42,6 +89,8 @@ pub struct Config {
     pub agent: AgentConfig = AgentConfig {}
     pub providers: Map<str, ProviderConfig> = Map.new()
     pub harnesses: Map<str, HarnessConfig> = Map.new()
+    pub pricing: Map<str, ModelPriceConfig> = Map.new()
+    pub extensions: ExtensionsConfig = ExtensionsConfig {}
 }
 
 pub fn Config.default_config() -> Config {
@@ -76,6 +125,86 @@ priv fn tbl_str_vec(tbl: toml.Value, key: str) -> Vec<str> {
     out
 }
 
+/// The string array under `key`, or `fallback` when `tbl` has no array there.
+priv fn tbl_str_vec_or(tbl: toml.Value, key: str, move fallback: Vec<str>) -> Vec<str> {
+    if tbl.get_array(key) is .Some(_) { tbl_str_vec(tbl, key) } else { fallback }
+}
+
+/// The `name = ["arg", ...]` entries of the table under `key`.
+priv fn tbl_str_vec_map(tbl: toml.Value, key: str) -> Map<str, Vec<str>> {
+    let out: Map<str, Vec<str>> = Map.new()
+    if tbl.get_table(key) is .Some(mt) {
+        if mt is .Table(entries) {
+            for e in entries {
+                if e.value is .Array(_) {
+                    out.insert(e.key.clone(), tbl_str_vec(mt, e.key))
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn tbl_str_map(tbl: toml.Value, key: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    if tbl.get_table(key) is .Some(mt) {
+        if mt is .Table(entries) {
+            for e in entries {
+                if e.value is .Str(s) {
+                    out.insert(e.key.clone(), s.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn tbl_i64(tbl: toml.Value, key: str, fallback: i64) -> i64 {
+    if tbl.get_int(key) is .Some(v) { v } else { fallback }
+}
+
+/// `v` as JSON, the keys of every table sorted so that equal settings are equal text. A date keeps its TOML spelling, and
+/// `nan` and `inf` become `null`.
+priv fn toml_to_json(v: toml.Value) -> std.json.Value {
+    match v {
+        .Str { v: text } => .Str { value: text.clone() }
+        .Int { v: n } => std.json.Value.from_i64(n)
+        .Float { v: n } => std.json.Value.from_f64(n)
+        .Bool { v: b } => .Bool { value: b }
+        .DateTime { raw, .. } => .Str { value: raw.clone() }
+        .Array { items } => {
+            let out: Vec<std.json.Value> = [toml_to_json(item) for item in items]
+            .List { items: move out.items }
+        }
+        .Table { entries } => {
+            let keys = [e.key.clone() for e in entries]
+            keys.sort()
+            let out = std.json.object()
+            for k in keys {
+                if v.get(k) is .Some(member) {
+                    out.push(k, toml_to_json(member))
+                }
+            }
+            out.finish()
+        }
+    }
+}
+
+priv fn parse_extensions(t: toml.Value) -> ExtensionsConfig {
+    let per_extension: Map<str, ExtensionSettingsConfig> = Map.new()
+    if t is .Table(entries) {
+        for e in entries {
+            if e.value is .Table(_) {
+                per_extension.insert(e.key.clone(), ExtensionSettingsConfig {
+                    enabled: e.value.get_bool("enabled"),
+                    settings_json: if e.value.get_table("settings") is .Some(st) { toml_to_json(st).encode() } else { "{}" },
+                })
+            }
+        }
+    }
+    ExtensionsConfig { paths: tbl_str_vec(t, "paths"), disabled: tbl_str_vec(t, "disabled"), per_extension: per_extension }
+}
+
 pub fn Config.parse_toml(src: str) -> Config fails { toml.Error } {
     let root = toml.parse(src)?
     let srv = if root.get_table("server") is .Some(st) {
@@ -95,17 +224,21 @@ pub fn Config.parse_toml(src: str) -> Config fails { toml.Error } {
         "opencode-go/kimi-k2.5"
     }
 
+    let fallback_models = if root.get_table("models") is .Some(mt) { tbl_str_vec(mt, "fallbacks") } else { [] }
+
     let ag = if root.get_table("agent") is .Some(at) {
         AgentConfig {
             default_cwd: tbl_str(at, "default_cwd", ""),
             default_model: default_model,
+            fallback_models: fallback_models,
             approval_mode: tbl_str(at, "approval_mode", "dangerous"),
+            reasoning_effort: tbl_str(at, "reasoning_effort", ""),
             max_crash_attempts: tbl_u64(at, "max_crash_attempts", 3u64),
             max_subagents: tbl_u64(at, "max_subagents", 6u64),
             max_tool_steps: tbl_u64(at, "max_tool_steps", 24u64),
         }
     } else {
-        AgentConfig { default_model: default_model }
+        AgentConfig { default_model: default_model, fallback_models: fallback_models }
     }
 
     let providers: Map<str, ProviderConfig> = Map.new()
@@ -115,9 +248,11 @@ pub fn Config.parse_toml(src: str) -> Config fails { toml.Error } {
                 for e in entries {
                     if e.value is .Table(_) {
                         providers.insert(e.key.clone(), ProviderConfig {
-                            kind: tbl_str(e.value, "kind", "openai"),
+                            kind: tbl_str(e.value, "kind", ""),
                             base_url: tbl_str(e.value, "base_url", ""),
                             api_key: tbl_str(e.value, "api_key", ""),
+                            headers: tbl_str_map(e.value, "headers"),
+                            session_header: tbl_str(e.value, "session_header", ""),
                         })
                     }
                 }
@@ -130,12 +265,41 @@ pub fn Config.parse_toml(src: str) -> Config fails { toml.Error } {
         if ht is .Table(entries) {
             for e in entries {
                 if e.value is .Table(_) {
+                    // A built-in harness keeps its mode flags unless the table names its own.
+                    let def = default_harness(e.key) ?? HarnessConfig {}
                     harnesses.insert(e.key.clone(), HarnessConfig {
                         driver: tbl_str(e.value, "driver", "acp"),
                         command: tbl_str(e.value, "command", ""),
                         args: tbl_str_vec(e.value, "args"),
+                        env: tbl_str_map(e.value, "env"),
                         home: tbl_str(e.value, "home", ""),
                         models: tbl_str_vec(e.value, "models"),
+                        enabled: tbl_bool(e.value, "enabled", true),
+                        location: tbl_str(e.value, "location", "auto"),
+                        full_access_args: tbl_str_vec_or(e.value, "full_access_args", move def.full_access_args),
+                        plan_mode_args: tbl_str_vec_or(e.value, "plan_mode_args", move def.plan_mode_args),
+                        mode_args: tbl_str_vec_map(e.value, "mode_args"),
+                    })
+                }
+            }
+        }
+    }
+
+    let pricing: Map<str, ModelPriceConfig> = Map.new()
+    if root.get_table("pricing") is .Some(pt) {
+        if pt is .Table(entries) {
+            for e in entries {
+                if e.value is .Table(_) {
+                    pricing.insert(e.key.clone(), ModelPriceConfig {
+                        input: tbl_str(e.value, "input", "0"),
+                        cache_read: tbl_str(e.value, "cache_read", "0"),
+                        cache_write: tbl_str(e.value, "cache_write", "0"),
+                        output: tbl_str(e.value, "output", "0"),
+                        tier_over: tbl_i64(e.value, "tier_over", 0i64),
+                        long_input: tbl_str(e.value, "long_input", "0"),
+                        long_cache_read: tbl_str(e.value, "long_cache_read", "0"),
+                        long_cache_write: tbl_str(e.value, "long_cache_write", "0"),
+                        long_output: tbl_str(e.value, "long_output", "0"),
                     })
                 }
             }
@@ -148,7 +312,63 @@ pub fn Config.parse_toml(src: str) -> Config fails { toml.Error } {
         agent: ag,
         providers: providers,
         harnesses: harnesses,
+        pricing: pricing,
+        extensions: if root.get_table("extensions") is .Some(et) { parse_extensions(et) } else { ExtensionsConfig {} },
     }
+}
+
+/// Built-in default external harnesses used only when not overridden or disabled in `config.toml`.
+pub fn default_harnesses() -> Vec<(str, HarnessConfig)> {
+    [
+        ("claude", HarnessConfig {
+            driver: "claude-stream-json",
+            command: "claude",
+            args: [],
+            enabled: true,
+            plan_mode_args: ["--permission-mode", "plan"],
+            full_access_args: ["--dangerously-skip-permissions"],
+        }),
+        ("codex", HarnessConfig { driver: "acp", command: "codex-acp", args: [], enabled: true }),
+        ("opencode", HarnessConfig { driver: "acp", command: "opencode", args: ["acp"], enabled: true }),
+        ("antigravity", HarnessConfig { driver: "acp", command: "antigravity-acp", args: [], enabled: true }),
+    ]
+}
+
+/// The built-in default for harness `id`, if there is one.
+pub fn default_harness(id: str) -> Option<HarnessConfig> {
+    for (def_id, def) in default_harnesses() {
+        if def_id == id {
+            return .Some(def.clone())
+        }
+    }
+    .None
+}
+
+/// All enabled harnesses: user-configured `[harnesses.<id>]` first, plus unmentioned built-in defaults.
+pub fn Config.effective_harnesses(c: Config) -> Vec<(str, HarnessConfig)> {
+    let out: Vec<(str, HarnessConfig)> = []
+    for k in c.harnesses.keys_view() {
+        if c.harnesses.lookup_str(k) is .Some(h) && h.enabled && !h.command.is_empty() {
+            out.push((k.clone(), h.clone()))
+        }
+    }
+    for (id, def) in default_harnesses() {
+        if c.harnesses.lookup_str(id) is .None {
+            out.push((id.clone(), def.clone()))
+        }
+    }
+    out
+}
+
+/// Resolves one harness by id: explicit `[harnesses.<id>]` wins (including `enabled = false`), else built-in default.
+pub fn Config.resolve_harness(c: Config, id: str) -> Option<HarnessConfig> {
+    if c.harnesses.lookup_str(id) is .Some(h) {
+        if h.enabled && !h.command.is_empty() {
+            return .Some(h.clone())
+        }
+        return .None
+    }
+    default_harness(id)
 }
 
 pub fn Config.load_file(path: str) -> Config needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, toml.Error } {
@@ -159,10 +379,12 @@ pub fn Config.load_file(path: str) -> Config needs { std.sys.Fs } fails { std.sy
 @derive(Eq, Show)
 pub struct ResolvedEndpoint {
     pub provider: str
+    pub kind: str
     pub base_url: str
     pub api_key: str
     pub model: str
     pub session_header: str = ""
+    pub headers: Map<str, str> = Map.new()
 }
 
 pub fn known_provider_session_header(provider: str) -> str {
@@ -184,6 +406,12 @@ pub fn known_provider_base_url(provider: str) -> str {
     }
     if provider == "openai" {
         return "https://api.openai.com/v1"
+    }
+    if provider == "anthropic" {
+        return "https://api.anthropic.com/v1"
+    }
+    if provider == "gemini" || provider == "google" {
+        return "https://generativelanguage.googleapis.com/v1beta"
     }
     if provider == "ollama" {
         return "http://127.0.0.1:11434/v1"
@@ -219,9 +447,141 @@ pub fn Config.resolve_endpoint(c: Config, model_spec: str) -> Option<ResolvedEnd
     }
     .Some(ResolvedEndpoint {
         provider: provider.clone(),
+        kind: prov.kind.clone(),
         base_url: base_url,
         api_key: prov.api_key,
         model: model,
-        session_header: known_provider_session_header(provider),
+        session_header: if !prov.session_header.is_empty() { prov.session_header.clone() } else { known_provider_session_header(provider) },
+        headers: prov.headers.clone(),
     })
+}
+
+/// The default model's endpoint followed by each fallback that resolves.
+pub fn Config.resolve_endpoint_chain(c: Config) -> Vec<ResolvedEndpoint> {
+    let out: Vec<ResolvedEndpoint> = []
+    if c.resolve_endpoint("") is .Some(primary) {
+        out.push(primary)
+    }
+    for spec in c.agent.fallback_models {
+        if c.resolve_endpoint(spec) is .Some(ep) {
+            out.push(ep)
+        }
+    }
+    out
+}
+
+priv fn pick_str(base: str, overlay: str, default: str) -> str {
+    if overlay != default { overlay.clone() } else { base.clone() }
+}
+
+priv fn pick_u64(base: u64, overlay: u64, default: u64) -> u64 {
+    if overlay != default { overlay } else { base }
+}
+
+/// `base` followed by what only `overlay` has.
+priv fn union_strs(base: Vec<str>, overlay: Vec<str>) -> Vec<str> {
+    let out = base.clone()
+    for s in overlay {
+        if !out.contains(s) {
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+/// Adds the paths and disabled ids of `overlay` to those of `base`. For one extension, `overlay` wins only with what it
+/// sets, so that switching an extension off in one layer keeps the settings of another.
+priv fn merge_extensions(base: ExtensionsConfig, overlay: ExtensionsConfig) -> ExtensionsConfig {
+    let per_extension = base.per_extension.clone()
+    for id in overlay.per_extension.keys_view() {
+        if overlay.per_extension.lookup_str(id) is .Some(over) {
+            let under = base.per_extension.get_cloned(id) ?? ExtensionSettingsConfig {}
+            per_extension.insert(id.clone(), ExtensionSettingsConfig {
+                enabled: if over.enabled.is_some() { over.enabled } else { under.enabled },
+                settings_json: pick_str(under.settings_json, over.settings_json, "{}"),
+            })
+        }
+    }
+    ExtensionsConfig {
+        paths: union_strs(base.paths, overlay.paths),
+        disabled: union_strs(base.disabled, overlay.disabled),
+        per_extension: per_extension,
+    }
+}
+
+/// Layers `overlay` on `base`: a scalar in `overlay` that differs from its default wins, the
+/// `providers`, `harnesses` and `pricing` maps merge by key with `overlay` winning a collision, and
+/// a non-empty `overlay.agent.fallback_models` replaces the base list. See [[merge_extensions]] for `extensions`.
+pub fn Config.merge(base: Config, overlay: Config) -> Config {
+    let ds = ServerConfig {}
+    let da = AgentConfig {}
+    let server = ServerConfig {
+        bind: pick_str(base.server.bind, overlay.server.bind, ds.bind),
+        domain: pick_str(base.server.domain, overlay.server.domain, ds.domain),
+        access_key: pick_str(base.server.access_key, overlay.server.access_key, ds.access_key),
+        dev_allow_anon: base.server.dev_allow_anon || overlay.server.dev_allow_anon,
+    }
+    let agent = AgentConfig {
+        default_cwd: pick_str(base.agent.default_cwd, overlay.agent.default_cwd, da.default_cwd),
+        default_model: pick_str(base.agent.default_model, overlay.agent.default_model, da.default_model),
+        fallback_models: if overlay.agent.fallback_models.is_empty() {
+            base.agent.fallback_models.clone()
+        } else {
+            overlay.agent.fallback_models.clone()
+        },
+        approval_mode: pick_str(base.agent.approval_mode, overlay.agent.approval_mode, da.approval_mode),
+        reasoning_effort: pick_str(base.agent.reasoning_effort, overlay.agent.reasoning_effort, da.reasoning_effort),
+        max_crash_attempts: pick_u64(base.agent.max_crash_attempts, overlay.agent.max_crash_attempts, da.max_crash_attempts),
+        max_subagents: pick_u64(base.agent.max_subagents, overlay.agent.max_subagents, da.max_subagents),
+        max_tool_steps: pick_u64(base.agent.max_tool_steps, overlay.agent.max_tool_steps, da.max_tool_steps),
+    }
+    let providers = base.providers.clone()
+    for k in overlay.providers.keys_view() {
+        if overlay.providers.lookup_str(k) is .Some(v) {
+            providers.insert(k.clone(), v)
+        }
+    }
+    let harnesses = base.harnesses.clone()
+    for k in overlay.harnesses.keys_view() {
+        if overlay.harnesses.lookup_str(k) is .Some(v) {
+            harnesses.insert(k.clone(), v)
+        }
+    }
+    let pricing = base.pricing.clone()
+    for k in overlay.pricing.keys_view() {
+        if overlay.pricing.lookup_str(k) is .Some(v) {
+            pricing.insert(k.clone(), v)
+        }
+    }
+    Config {
+        data_dir: pick_str(base.data_dir, overlay.data_dir, Config {}.data_dir),
+        server: server,
+        agent: agent,
+        providers: providers,
+        harnesses: harnesses,
+        pricing: pricing,
+        extensions: merge_extensions(base.extensions, overlay.extensions),
+    }
+}
+
+/// Merges `$HOME/.falq/config.toml`, `<cwd>/.falq/config.toml` and `explicit_path`, later layers
+/// winning. A missing file is skipped; a file that exists but does not parse is an error.
+pub fn Config.load_layered(cwd: str, explicit_path: str = "") -> Config needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, toml.Error } {
+    let paths: Vec<str> = []
+    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+        paths.push("${home}/.falq/config.toml")
+    }
+    if !cwd.is_empty() {
+        paths.push("${cwd}/.falq/config.toml")
+    }
+    if !explicit_path.is_empty() {
+        paths.push(explicit_path.clone())
+    }
+    let merged = Config {}
+    for p in paths {
+        if std.sys.Fs.exists(p) ?? false {
+            merged = Config.merge(merged, Config.load_file(p)?)
+        }
+    }
+    merged
 }

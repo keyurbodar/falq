@@ -1,4 +1,4 @@
-/// 3-tier persistent memory in `bsqlite`: Core Memory blocks, Archival Memory with ranked recall, and Daily Logs.
+/// 3-tier persistent memory in `bsqlite`: Core Memory blocks, Hybrid BM25 + Cosine RRF Archival Memory, and Daily Logs.
 namespace store
 
 @derive(std.Json, Eq, Show)
@@ -14,6 +14,7 @@ pub struct ArchivalMemoryRow {
     pub tags: str = ""
     pub content: str
     pub created_at: i64 = 0i64
+    pub embedding: Vec<f32> = []
 }
 
 @derive(std.Json, Eq, Show)
@@ -34,6 +35,7 @@ pub fn Store.set_core_memory(mut s: Store, block: CoreMemoryBlock) needs { std.s
         "INSERT OR REPLACE INTO core_memory (key, content, updated_at) VALUES (?, ?, ?)",
         params.view_of(),
     )?
+    s.record_memory_revision("core_memory", block.key, block.content, block.updated_at)?
 }
 
 pub fn Store.list_core_memory(mut s: Store) -> Vec<CoreMemoryBlock> needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -53,51 +55,450 @@ pub fn Store.list_core_memory(mut s: Store) -> Vec<CoreMemoryBlock> needs { std.
     out
 }
 
-pub fn render_core_memory_prompt(blocks: [CoreMemoryBlock]) -> str {
+/// Renders Core Memory blocks within `max_chars` bytes (0 means the 4000-byte default); blocks that
+/// would overflow the budget are skipped whole.
+pub fn render_core_memory_prompt(blocks: [CoreMemoryBlock], max_chars: u64 = 4000u64) -> str {
     if blocks.len() == 0u64 {
         return ""
     }
-    let out = "\n\n[Core Memory]\n"
+    let cap = if max_chars == 0u64 { 4000u64 } else { max_chars }
+    let header = "\n\n[Core Memory]\n"
+    let out = header.clone()
+    let used: u64 = 0u64
     for b in blocks {
-        if !b.content.is_empty() {
-            out = "${out}<${b.key}>\n${b.content}\n</${b.key}>\n"
+        if b.content.is_empty() {
+            continue
         }
+        let piece_len = 2u64 * b.key.len() + b.content.len() + 7u64
+        if header.len() + used + piece_len > cap {
+            continue
+        }
+        out.push("<")
+        out.push(b.key)
+        out.push(">\n")
+        out.push(b.content)
+        out.push("\n</")
+        out.push(b.key)
+        out.push(">\n")
+        used += piece_len
+    }
+    if used == 0u64 { "" } else { out }
+}
+
+pub fn render_thread_brief_prompt(brief: str) -> str {
+    let trimmed = brief.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    "\n\n[Thread Brief]\n${trimmed}\n"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HybridHit {
+    pub id: str
+    pub thread_id: str = ""
+    pub tags: str = ""
+    pub content: str
+    pub score: f64 = 0.0
+    pub created_at: i64 = 0i64
+}
+
+/// Renders recalled hits within `max_chars` bytes (0 means the 2400-byte, ~600-token default),
+/// skipping hits with `score <= 0.0`.
+pub fn render_recalled_memory_prompt(hits: [HybridHit], max_chars: u64 = 2400u64) -> str {
+    if hits.len() == 0u64 {
+        return ""
+    }
+    let cap = if max_chars == 0u64 { 2400u64 } else { max_chars }
+    let header = "\n\n[Recalled Memory]\n"
+    let out = header.clone()
+    let used: u64 = 0u64
+    for h in hits {
+        if h.score <= 0.0 {
+            continue
+        }
+        let tag_len = if h.tags.is_empty() { 0u64 } else { h.tags.len() + 3u64 }
+        let line_len = 1u64 + tag_len + 1u64 + h.content.len() + 1u64
+        if header.len() + used + line_len > cap {
+            break
+        }
+        out.push("-")
+        if !h.tags.is_empty() {
+            out.push(" [")
+            out.push(h.tags)
+            out.push("]")
+        }
+        out.push(" ")
+        out.push(h.content)
+        out.push("\n")
+        used += line_len
+    }
+    if used == 0u64 { "" } else { out }
+}
+
+/// Fuses ranked lexical rows and ranked vector hits via Reciprocal Rank Fusion (`k = 60`).
+/// Pure and lock-free: callers gather both lists first, release their locks, then fuse.
+pub fn fuse_rrf_hits(lex_rows: [ArchivalMemoryRow], vec_hits: [ScoredVector], limit: u64) -> Vec<HybridHit> {
+    let lim = if limit == 0u64 { 10u64 } else { limit }
+    let merged: Map<str, HybridHit> = Map.new()
+    for i in 0u64..lex_rows.len() {
+        let r = lex_rows[i].clone()
+        let add = 1.0 / (60.0 + (i + 1u64).to_f64())
+        if merged.contains(r.id) {
+            continue
+        }
+        merged.insert(r.id.clone(), HybridHit {
+            id: r.id,
+            thread_id: "",
+            tags: r.tags,
+            content: r.content,
+            score: add,
+            created_at: r.created_at,
+        })
+    }
+    for i in 0u64..vec_hits.len() {
+        let vh = vec_hits[i].clone()
+        let add = 1.0 / (60.0 + (i + 1u64).to_f64())
+        if merged.remove(vh.record.id) is .Some(prev) {
+            merged.insert(vh.record.id.clone(), HybridHit {
+                id: prev.id,
+                thread_id: if prev.thread_id.is_empty() { vh.record.thread_id } else { prev.thread_id },
+                tags: if prev.tags.is_empty() { vh.record.tags } else { prev.tags },
+                content: prev.content,
+                score: prev.score + add,
+                created_at: prev.created_at,
+            })
+        } else {
+            merged.insert(vh.record.id.clone(), HybridHit {
+                id: vh.record.id,
+                thread_id: vh.record.thread_id,
+                tags: vh.record.tags,
+                content: vh.record.content,
+                score: add,
+                created_at: vh.record.created_at,
+            })
+        }
+    }
+    let all: Vec<HybridHit> = Vec.with_capacity(merged.len())
+    let order: Vec<RankedIdx> = Vec.with_capacity(merged.len())
+    merged.for_each({ _k, v =>
+        order.push(RankedIdx { idx: all.len(), score: v.score })
+        all.push(v.clone())
+    })
+    sort_ranked(mut order)
+    let out: Vec<HybridHit> = Vec.with_capacity(std.num.min(lim, order.len()))
+    for r in order {
+        if out.len() >= lim {
+            break
+        }
+        out.push(all[r.idx].clone())
     }
     out
 }
 
+/// Stores or updates a memory. An upsert, because `INSERT OR REPLACE` deletes the old row without firing the
+/// trigger that keeps `archival_memory_fts` in step.
 pub fn Store.archive_memory(mut s: Store, row: ArchivalMemoryRow) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let emb_json = if row.embedding.is_empty() { "" } else { std.json.encode(row.embedding) }
     let params: Vec<bsqlite.OwnedVal> = [
         sql_text(row.id),
         sql_text(row.tags),
         sql_text(row.content),
         .Int(row.created_at),
+        sql_text(emb_json),
     ]
     let _ = s.db.exec_params(
-        "INSERT OR REPLACE INTO archival_memory (id, tags, content, created_at) VALUES (?, ?, ?, ?)",
+        "INSERT INTO archival_memory (id, tags, content, created_at, embedding_json) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET tags = excluded.tags, content = excluded.content, created_at = excluded.created_at, embedding_json = excluded.embedding_json",
         params.view_of(),
     )?
 }
 
-pub fn Store.search_archival_memory(mut s: Store, query: str, limit: i64) -> Vec<ArchivalMemoryRow> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let lim = if limit <= 0i64 { 20i64 } else { limit }
-    let like_pat = "%${query.trim()}%"
-    let params: Vec<bsqlite.OwnedVal> = [sql_text(like_pat), sql_text(like_pat), .Int(lim)]
+/// 4-wide unrolled float32 cosine similarity in [-1.0, 1.0]; returns 0.0 on empty or mismatched dimensions.
+pub fn cosine_similarity_f32(a: [f32], b: [f32]) -> f64 {
+    let n = a.len()
+    if n == 0u64 || n != b.len() {
+        return 0.0
+    }
+    let dot0: f64 = 0.0
+    let dot1: f64 = 0.0
+    let dot2: f64 = 0.0
+    let dot3: f64 = 0.0
+    let na: f64 = 0.0
+    let nb: f64 = 0.0
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let a0 = a[i].to_f64()
+        let a1 = a[i + 1u64].to_f64()
+        let a2 = a[i + 2u64].to_f64()
+        let a3 = a[i + 3u64].to_f64()
+        let b0 = b[i].to_f64()
+        let b1 = b[i + 1u64].to_f64()
+        let b2 = b[i + 2u64].to_f64()
+        let b3 = b[i + 3u64].to_f64()
+        dot0 += a0 * b0
+        dot1 += a1 * b1
+        dot2 += a2 * b2
+        dot3 += a3 * b3
+        na += a0 * a0 + a1 * a1 + a2 * a2 + a3 * a3
+        nb += b0 * b0 + b1 * b1 + b2 * b2 + b3 * b3
+        i += 4u64
+    }
+    let dot = dot0 + dot1 + dot2 + dot3
+    while i < n {
+        let av = a[i].to_f64()
+        let bv = b[i].to_f64()
+        dot += av * bv
+        na += av * av
+        nb += bv * bv
+        i += 1u64
+    }
+    let denom = std.f64.sqrt(na) * std.f64.sqrt(nb)
+    if denom <= 0.0 { 0.0 } else { dot / denom }
+}
+
+/// A row's position in some other list, and the score to order it by.
+@derive(Copy)
+priv struct RankedIdx {
+    pub idx: u64
+    pub score: f64
+}
+
+/// Highest score first; ties keep their order. The package's only float sort: each closure passed to
+/// `sort_by` compiles its own copy of the sort, so every ranking goes through here.
+priv fn sort_ranked(mut v: Vec<RankedIdx>) {
+    v.sort_by { a, b =>
+        if b.score > a.score { .Greater } else if b.score < a.score { .Less } else { .Equal }
+    }
+}
+
+priv const MAX_QUERY_TERMS: u64 = 16u64
+priv const FTS_TERM_ROWS: i64 = 500i64
+priv const SCAN_ROWS: i64 = 500i64
+
+/// A byte FTS5 can index, in text that is already lowercase.
+priv fn is_word_byte(b: u8) -> bool {
+    b >= 128u8 || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z')
+}
+
+/// Lowercased distinct words of `q` without quotes or sentence punctuation at their ends. A long query keeps
+/// its longest `MAX_QUERY_TERMS` words, which are the least likely to be stopwords.
+priv fn query_terms(q: str) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    for raw in std.text.split_whitespace(q.lower().replace("\"", " ").replace("\0", " ")) {
+        let b: [u8] = raw
+        let lo: u64 = 0u64
+        let hi = b.len()
+        while lo < hi && is_edge_punct(b[lo]) {
+            lo += 1u64
+        }
+        while hi > lo && is_edge_punct(b[hi - 1u64]) {
+            hi -= 1u64
+        }
+        let _ = seen.insert(if lo < hi { raw[lo..hi].clone() } else { raw.clone() })
+    }
+    let words = seen.items_view()
+    if words.len() <= MAX_QUERY_TERMS {
+        return words.to_vec()
+    }
+    let by_len: Vec<RankedIdx> = Vec.with_capacity(words.len())
+    for i in 0u64..words.len() {
+        by_len.push(RankedIdx { idx: i, score: words[i].len().to_f64() })
+    }
+    sort_ranked(mut by_len)
+    let out: Vec<str> = Vec.with_capacity(MAX_QUERY_TERMS)
+    for i in 0u64..MAX_QUERY_TERMS {
+        out.push(words[by_len[i].idx].clone())
+    }
+    out
+}
+
+priv fn is_edge_punct(b: u8) -> bool {
+    match b {
+        '.' | ',' | ';' | ':' | '!' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '\'' | '`' => true
+        _ => false
+    }
+}
+
+/// `term` as an FTS5 phrase prefix, or `.None` when it holds nothing the index stores. Quoting makes every
+/// other character literal, so `foo-bar`, `a/b:c` or `NOT` cannot become query syntax.
+priv fn fts_phrase(term: str) -> Option<str> {
+    let b: [u8] = term
+    let has_word = for c in b {
+        if is_word_byte(c) {
+            break true
+        }
+    } else {
+        false
+    }
+    if has_word { .Some("\"${term}\"*") } else { .None }
+}
+
+priv fn lexical_score(terms: [str], row: ArchivalMemoryRow) -> f64 {
+    let lc = row.content.lower()
+    let lt = row.tags.lower()
+    let score: f64 = 0.0
+    for t in terms {
+        if lt.contains(t) {
+            score += 2.5
+        }
+        if lc.contains(t) {
+            score += 1.0
+        }
+    }
+    score
+}
+
+priv fn decode_archival_row(vals: [bsqlite.OwnedVal]) -> ArchivalMemoryRow {
+    ArchivalMemoryRow {
+        id: val_text(vals[0]),
+        tags: val_text(vals[1]),
+        content: val_text(vals[2]),
+        created_at: val_int(vals[3]),
+    }
+}
+
+/// Lexical archival recall: rows matching any term of `query`, best first and newest first among equals.
+/// An empty query lists the newest rows. The FTS5 index covers the whole table; when it finds nothing, the
+/// newest rows are scanned for substrings, which catches what tokens cannot (`++`, infixes, unspaced CJK).
+priv fn db_search_archival_lexical(mut db: bsqlite.Database, query: str, limit: i64) -> Vec<ArchivalMemoryRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lim: u64 = if limit <= 0i64 { 20u64 } else { limit.to_u64() }
+    let terms = query_terms(query)
+    // An FTS5 index this connection cannot use also means the scan.
+    let rows = db_fts_candidates(mut db, terms.view_of(), lim) ?? []
+    let from_index = !rows.is_empty()
+    if !from_index {
+        let params: Vec<bsqlite.OwnedVal> = [.Int(SCAN_ROWS)]
+        let rs = db.query_params("SELECT id, tags, content, created_at FROM archival_memory INDEXED BY idx_archival_created ORDER BY created_at DESC LIMIT ?", params.view_of())?
+        for r in rs.rows {
+            rows.push(decode_archival_row(r.vals.view_of()))
+        }
+    }
+    // Newest first, then a stable sort by score.
+    let order: Vec<RankedIdx> = Vec.with_capacity(rows.len())
+    for i in 0u64..rows.len() {
+        order.push(RankedIdx { idx: i, score: rows[i].created_at.to_f64() })
+    }
+    sort_ranked(mut order)
+    let ranked: Vec<RankedIdx> = Vec.with_capacity(rows.len())
+    for o in order {
+        let score = lexical_score(terms.view_of(), rows[o.idx])
+        if score > 0.0 || terms.is_empty() {
+            ranked.push(RankedIdx { idx: o.idx, score: score })
+        } else if from_index {
+            // The index matched across punctuation or accents that a substring test cannot see.
+            ranked.push(RankedIdx { idx: o.idx, score: 0.5 })
+        }
+    }
+    sort_ranked(mut ranked)
+    let out: Vec<ArchivalMemoryRow> = Vec.with_capacity(std.num.min(lim, ranked.len()))
+    for r in ranked {
+        if out.len() >= lim {
+            break
+        }
+        out.push(rows[r.idx].clone())
+    }
+    out
+}
+
+/// Rows the FTS5 index matches for the most terms, enough of them to rank the best `lim`.
+/// `bsqlite` FTS5 has no `OR`, so each term is its own `MATCH` and the rowids are tallied here.
+priv fn db_fts_candidates(mut db: bsqlite.Database, terms: [str], lim: u64) -> Vec<ArchivalMemoryRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let keep = std.num.max(lim.saturating_mul(3u64), 32u64)
+    let tally: Map<i64, f64> = Map.new()
+    for t in terms {
+        let .Some(phrase) = fts_phrase(t) else { continue }
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(phrase), .Int(FTS_TERM_ROWS)]
+        let hits = db.query_params("SELECT rowid FROM archival_memory_fts WHERE archival_memory_fts MATCH ? ORDER BY rowid DESC LIMIT ?", params.view_of())?
+        for r in hits.rows {
+            add_score(mut tally, val_int(r.vals[0]), 1.0)
+        }
+        if hits.rows.len() > keep {
+            // Too many hits to rank them all: count tag hits by the weight `lexical_score` gives them.
+            let tagged = db.query_params("SELECT rowid FROM archival_memory_fts WHERE tags MATCH ? ORDER BY rowid DESC LIMIT ?", params.view_of())?
+            for r in tagged.rows {
+                add_score(mut tally, val_int(r.vals[0]), 2.5)
+            }
+        }
+    }
+    let rowids = tally.keys_view()
+    let order: Vec<RankedIdx> = Vec.with_capacity(rowids.len())
+    for i in 0u64..rowids.len() {
+        order.push(RankedIdx { idx: i, score: tally.lookup(rowids[i]) ?? 0.0 })
+    }
+    sort_ranked(mut order)
+    let out: Vec<ArchivalMemoryRow> = Vec.with_capacity(std.num.min(keep, order.len()))
+    // One seek per row on purpose: `bsqlite` answers `rowid IN (...)` with a full table scan.
+    for o in order {
+        if out.len() >= keep {
+            break
+        }
+        let params: Vec<bsqlite.OwnedVal> = [.Int(rowids[o.idx])]
+        let rs = db.query_params("SELECT id, tags, content, created_at FROM archival_memory WHERE rowid = ?", params.view_of())?
+        for r in rs.rows {
+            out.push(decode_archival_row(r.vals.view_of()))
+        }
+    }
+    out
+}
+
+priv fn add_score(mut tally: Map<i64, f64>, rowid: i64, add: f64) {
+    tally.insert(rowid, (tally.lookup(rowid) ?? 0.0) + add)
+}
+
+/// Hybrid archival memory recall fusing lexical recall and float32 cosine similarity via RRF.
+pub fn Store.search_archival_hybrid(
+    mut s: Store,
+    query: str,
+    query_vec: [f32],
+    limit: i64,
+) -> Vec<ArchivalMemoryRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if query_vec.is_empty() {
+        return db_search_archival_lexical(mut s.db, query, limit)?
+    }
+    let lim: u64 = if limit <= 0i64 { 20u64 } else { limit.to_u64() }
+    let lex = db_search_archival_lexical(mut s.db, query, lim.saturating_mul(3u64).to_i64())?
     let rs = s.db.query_params(
-        "SELECT id, tags, content, created_at FROM archival_memory WHERE content LIKE ? OR tags LIKE ? ORDER BY created_at DESC LIMIT ?",
-        params.view_of(),
+        "SELECT id, tags, content, created_at, embedding_json FROM archival_memory INDEXED BY idx_archival_created WHERE embedding_json != '' ORDER BY created_at DESC LIMIT 2000",
+        [],
     )?
-    let out: Vec<ArchivalMemoryRow> = Vec.with_capacity(rs.rows.len())
+    let sem: Vec<ScoredVector> = []
     for r in rs.rows {
         let vals = r.vals.view_of()
+        let emb = (try std.json.decode<Vec<f32>>(val_text(vals[4]))).ok() ?? []
+        let score = cosine_similarity_f32(query_vec, emb.view_of())
+        if score > 0.0 {
+            sem.push(ScoredVector {
+                record: VectorRecord { id: val_text(vals[0]), tags: val_text(vals[1]), content: val_text(vals[2]), vector: emb, created_at: val_int(vals[3]) },
+                score: score,
+            })
+        }
+    }
+    let order: Vec<RankedIdx> = Vec.with_capacity(sem.len())
+    for i in 0u64..sem.len() {
+        order.push(RankedIdx { idx: i, score: sem[i].score })
+    }
+    sort_ranked(mut order)
+    let ranked: Vec<ScoredVector> = Vec.with_capacity(sem.len())
+    let embeddings: Map<str, Vec<f32>> = Map.new()
+    for o in order {
+        ranked.push(sem[o.idx].clone())
+        embeddings.insert(sem[o.idx].record.id.clone(), sem[o.idx].record.vector.clone())
+    }
+    let out: Vec<ArchivalMemoryRow> = []
+    for h in fuse_rrf_hits(lex.view_of(), ranked.view_of(), lim) {
         out.push(ArchivalMemoryRow {
-            id: val_text(vals[0]),
-            tags: val_text(vals[1]),
-            content: val_text(vals[2]),
-            created_at: val_int(vals[3]),
+            embedding: embeddings.lookup(h.id) ?? [],
+            id: h.id.clone(),
+            tags: h.tags.clone(),
+            content: h.content.clone(),
+            created_at: h.created_at,
         })
     }
     out
+}
+
+pub fn Store.search_archival_memory(mut s: Store, query: str, limit: i64) -> Vec<ArchivalMemoryRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    db_search_archival_lexical(mut s.db, query, limit)?
 }
 
 pub fn Store.append_daily_log(mut s: Store, row: DailyLogRow) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -130,4 +531,122 @@ pub fn Store.list_daily_logs(mut s: Store, day: str) -> Vec<DailyLogRow> needs {
         })
     }
     out
+}
+
+pub fn Store.record_memory_revision(
+    mut s: Store,
+    doc_kind: str,
+    doc_key: str,
+    content: str,
+    created_at: i64,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(doc_kind),
+        sql_text(doc_key),
+        sql_text(content),
+        .Int(created_at),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT INTO memory_revisions (doc_kind, doc_key, content, created_at) VALUES (?, ?, ?, ?)",
+        params.view_of(),
+    )?
+}
+
+pub fn Store.list_memory_revisions(
+    mut s: Store,
+    doc_kind: str,
+    doc_key: str,
+    limit: i64,
+) -> Vec<MemoryRevision> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lim = if limit <= 0i64 || limit > 100i64 { 20i64 } else { limit }
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(doc_kind), sql_text(doc_key), .Int(lim)]
+    let rs = s.db.query_params(
+        "SELECT id, doc_kind, doc_key, content, created_at FROM memory_revisions WHERE doc_kind = ? AND doc_key = ? ORDER BY id DESC LIMIT ?",
+        params.view_of(),
+    )?
+    let out: Vec<MemoryRevision> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows {
+        let vals = r.vals.view_of()
+        out.push(MemoryRevision {
+            id: val_int(vals[0]),
+            doc_kind: val_text(vals[1]),
+            doc_key: val_text(vals[2]),
+            content: val_text(vals[3]),
+            created_at: val_int(vals[4]),
+        })
+    }
+    out
+}
+
+/// Related memories found by [[cluster_archival_memories]].
+@derive(Eq, Show)
+pub struct MemoryCluster {
+    /// The topic's direction in embedding space, scaled to length 1.
+    pub centroid: Vec<f32>
+    pub records: Vec<VectorRecord>
+}
+
+priv const TOPIC_MAX_ITERS: u64 = 50u64
+
+/// Groups `records` into at most `k` topics by the direction of their embeddings (`pkg/kmeans`). Only
+/// records with the most common embedding size take part, since other sizes come from another model and
+/// cannot be compared; records without a usable embedding are left out. The same input gives the same topics.
+pub fn cluster_archival_memories(records: [VectorRecord], k: u64) -> Vec<MemoryCluster> needs { std.tasks.Tasks } fails { kmeans.Error } {
+    let lens = [r.vector.len() for r in records]
+    let dims = most_common_dims(lens.view_of())
+    let rows: Vec<f32> = []
+    let used: Vec<u64> = []
+    for i in 0u64..records.len() {
+        let norm = f32_norm(records[i].vector.view_of())
+        if is_indexable(records[i].vector.view_of(), norm, dims) {
+            push_unit_row(mut rows, records[i].vector.view_of(), norm)
+            used.push(i)
+        }
+    }
+    if k == 0u64 || used.is_empty() {
+        return []
+    }
+    let topics = std.num.min(k, used.len())
+    let model = fit_unit_rows(rows.view_of(), dims, topics, TOPIC_MAX_ITERS)?
+    let centroids = unit_centroids(model)
+    let out: Vec<MemoryCluster> = Vec.with_capacity(topics)
+    for t in 0u64..topics {
+        let members = [records[used[i]].clone() for i in 0u64..used.len() if model.labels[i].to_u64() == t]
+        if !members.is_empty() {
+            out.push(MemoryCluster { centroid: centroids.view_of()[t * dims..(t + 1u64) * dims].to_vec(), records: members })
+        }
+    }
+    out
+}
+
+@derive(std.Json, Eq, Show, Copy)
+pub struct QuantileSummary {
+    pub count: u64 = 0u64
+    pub p50: f64 = 0.0
+    pub p95: f64 = 0.0
+    pub p99: f64 = 0.0
+}
+
+/// Streaming latency quantiles in a few KiB, however many values it sees (`sketch.Kll`). Exact for the
+/// first 200 values; after that a quantile's rank is off by about 1.3% of the count.
+pub struct LatencyQuantiles {
+    priv kll: sketch.Kll
+}
+
+pub fn LatencyQuantiles.new() -> LatencyQuantiles fails { sketch.Error } {
+    LatencyQuantiles { kll: sketch.Kll.new(sketch.KLL_DEFAULT_K, 0u64)? }
+}
+
+/// Records one value; NaN is ignored.
+pub fn LatencyQuantiles.observe(mut q: LatencyQuantiles, val: f64) fails { sketch.Error } {
+    q.kll.add(val)?
+}
+
+/// All zero before the first value.
+pub fn LatencyQuantiles.summary(q: LatencyQuantiles) -> QuantileSummary fails { sketch.Error } {
+    if q.kll.is_empty() {
+        return QuantileSummary {}
+    }
+    let ps = q.kll.quantiles([0.50, 0.95, 0.99])?
+    QuantileSummary { count: q.kll.count(), p50: ps[0], p95: ps[1], p99: ps[2] }
 }

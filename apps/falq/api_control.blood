@@ -1,0 +1,825 @@
+/// What the handlers of [[FalqApi]] do, and the lanes that carry them off the reactor: control calls on
+/// workers of their own, everything else on the shared pool.
+namespace falq
+
+/// The operations that unblock a running turn; [[is_control_request]] is their routes.
+priv const CONTROL_OPERATIONS: [str; 6] = ["steer_turn", "abort_turn", "confirm_turn", "answer_question", "answer_secret", "cancel_subagent"]
+
+priv const ROUTE_HEALTH: u32 = 9905u32
+priv const ROUTE_STATS: u32 = 9906u32
+
+/// Whether `method path` is the route of one of [[CONTROL_OPERATIONS]].
+priv fn is_control_route(method: http.Method, path: str) -> bool {
+    if method != .Post {
+        return false
+    }
+    if path.starts_with("/api/v1/subagents/") {
+        return path.ends_with("/cancel")
+    }
+    if !path.starts_with("/api/v1/threads/") {
+        return false
+    }
+    for tail in ["/steer", "/abort", "/confirm", "/answer", "/secret"] {
+        if path.ends_with(tail) { return true }
+    }
+    false
+}
+
+priv fn is_control_request(req: http.Request) -> bool {
+    is_control_route(req.method(), std.text.from_utf8_slice(req.path()) ?? "")
+}
+
+/// Adds the routes the reactor answers itself, health and stats, to the app below.
+pub layer FalqEdge: http.App needs { http.App, std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+        b.add(.Get, "/api/v1/health", ROUTE_HEALTH)?
+        b.add(.Get, "/api/v1/stats", ROUTE_STATS)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        match req.route_id {
+            ROUTE_HEALTH => http.Response.json(200u16, HealthReply { status: "ok", engine: "falq-blood", version: "0.1.0" })
+            ROUTE_STATS => http.Response.json(200u16, store.read_sys_stats())
+            _ => http.App.handle(mut req)
+        }
+    }
+}
+
+/// Combined `http.App` adapter mounting both [[FalqApi]] and [[FalqOpsApi]] onto one router.
+pub layer FalqCombinedApp: http.App needs { FalqApi, FalqOpsApi } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let (_, ops_base) = FalqApi.Routes.register(mut b, 0u32)?
+        let _ = FalqOpsApi.Routes.register(mut b, ops_base)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let (_, ops_base) = FalqApi.Routes.layout(0u32, 0u8)
+        if req.route_id < ops_base {
+            return provide { FalqApi.App } { http.App.handle(mut req) }
+        }
+        if req.route_id != http.NO_ROUTE {
+            req.route_id -= ops_base
+            return provide { FalqOpsApi.App } { http.App.handle(mut req) }
+        }
+        http.unmatched_response(req) ?? http.Response.error_json(404u16, "not_found", "not found")
+    }
+}
+
+/// The routes of [[FalqApi]] and [[FalqOpsApi]] without their handlers, which only the workers hold: the reactor matches a request
+/// here and [[FalqLanes]] takes it from there. A second copy of the handlers would double them in the binary.
+pub layer FalqRouteTable: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let (_, ops_base) = FalqApi.Routes.register(mut b, 0u32)?
+        let _ = FalqOpsApi.Routes.register(mut b, ops_base)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        http.unmatched_response(req) ?? http.Response.error_json(503u16, "no_worker", "no worker took this request")
+    }
+}
+
+/// Sends control calls to `control` and all other requests to `work`, so that turns, git and terminals holding
+/// every worker of `work` cannot delay the calls that end or unblock them.
+pub layer FalqLanes(control: http.WorkerPool, work: http.WorkerPool): http.WorkerLane needs { http.SseHub } {
+    fn is_active() -> bool { true }
+
+    fn is_closed() -> bool {
+        provide { http.WorkerLane.FromPool(work) } { http.WorkerLane.is_closed() }
+    }
+
+    fn max_response_bytes() -> u64 {
+        provide { http.WorkerLane.FromPool(work) } { http.WorkerLane.max_response_bytes() }
+    }
+
+    fn claim_reactor(reactor_id: u64, move wake: http.OffloadWake) -> bool {
+        let first = provide { http.WorkerLane.FromPool(control) } { http.WorkerLane.claim_reactor(reactor_id, wake.share()) }
+        if !first {
+            wake.release()
+            return false
+        }
+        let both = provide { http.WorkerLane.FromPool(work) } { http.WorkerLane.claim_reactor(reactor_id, move wake) }
+        if !both {
+            provide { http.WorkerLane.FromPool(control) } { http.WorkerLane.release_reactor(reactor_id) }
+        }
+        both
+    }
+
+    fn release_reactor(reactor_id: u64) {
+        provide { http.WorkerLane.FromPool(control) } { http.WorkerLane.release_reactor(reactor_id) }
+        provide { http.WorkerLane.FromPool(work) } { http.WorkerLane.release_reactor(reactor_id) }
+    }
+
+    fn try_submit(
+        reactor_id: u64,
+        conn: http.ConnId,
+        meta: http.RequestMeta,
+        move req: http.Request,
+        move body: http.CompletedBody,
+    ) -> Result<(), (http.Overloaded, http.Request)> {
+        let pool = if is_control_request(req) { control.share() } else { work.share() }
+        defer pool.release()
+        provide { http.WorkerLane.FromPool(pool) } { http.WorkerLane.try_submit(reactor_id, conn, meta, move req, move body) }
+    }
+
+    fn drain_into(reactor_id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+        let first = provide { http.WorkerLane.FromPool(control) } { http.WorkerLane.drain_into(reactor_id, mut out) }
+        first + provide { http.WorkerLane.FromPool(work) } { http.WorkerLane.drain_into(reactor_id, mut out) }
+    }
+
+    fn in_flight() -> u64 { control.in_flight() + work.in_flight() }
+}
+
+/// Whether this is the page an authorization server sends the user back to. A browser arrives there without a
+/// bearer token; its `state`, 256 random bits good for one use, is the credential.
+priv fn is_oauth_callback(req: http.Request) -> bool {
+    let path = std.text.from_utf8_slice(req.path()) ?? return false
+    req.method() == .Get && req.match_status == 200u16 && path.starts_with("/api/v1/mcp/") && path.ends_with("/oauth/callback")
+}
+
+/// Lets [[is_oauth_callback]] requests past the bearer check of the exchange below, still rate limited.
+pub layer OAuthCallbackGate(limiter: ClientLimiter, m: FalqMetrics): http.Exchange needs { http.Exchange, std.sys.Clock } {
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if !is_oauth_callback(req) {
+            return http.Exchange.check_head(meta, req)
+        }
+        m.requests.inc()
+        if !within_rate(limiter, m, limiter.client_key(req, "", "", "", 0i64)) {
+            return .Reply(http.Response.error_json(429u16, "rate_limited", "too many requests"))
+        }
+        .ProceedNoContinue
+    }
+
+    ..
+}
+
+/// The reply for a write, with what stopped it.
+priv fn ok_reply(done: Result<(), bsqlite.Error>) -> OkReply {
+    match done {
+        .Ok(_) => OkReply { ok: true }
+        .Err(e) => OkReply { ok: false, error: std.text.show(e) }
+    }
+}
+
+priv fn no_usage() -> store.UsageSummary {
+    store.UsageSummary { input_tokens: 0i64, output_tokens: 0i64, cache_read_tokens: 0i64, cost_usd: "0.000000" }
+}
+
+priv fn git_dir(dir: str) -> str {
+    if dir.is_empty() { "." } else { dir.clone() }
+}
+
+/// Runs git for a request. The repository is not trusted: its hooks, monitors and external programs stay off, and
+/// git sees no more of the environment than `base_env`, and no terminal to prompt on.
+priv fn run_git_argv(args: Vec<str>, base_env: Vec<str> = []) -> OkReply needs { std.sys.Process } {
+    let argv: Vec<str> = [
+        "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.sshCommand=false", "-c", "diff.external=false",
+    ]
+    for a in args {
+        argv.push(a.clone())
+    }
+    let res: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(std.sys.Command {
+        program: "git",
+        args: argv,
+        cwd: "",
+        env: .Some(agent.merge_child_env(base_env.view_of(), ["GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0"])),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 15_000_000_000u64,
+    })
+    match res {
+        .Ok(out) => if out.status is .Code { code } && code == 0u8 {
+            OkReply { ok: true }
+        } else {
+            OkReply { ok: false, error: agent.strip_ansi(out.stderr).trim() }
+        }
+        .Err(_) => OkReply { ok: false, error: "failed to spawn git" }
+    }
+}
+
+/// An empty path is refused, and so is one git would read as an option.
+priv fn worktree_args_ok(body: WorktreeRequest) -> bool {
+    !body.repo_dir.is_empty() && !body.path.is_empty() && !body.repo_dir.starts_with("-") && !body.path.starts_with("-") && !body.branch.starts_with("-")
+}
+
+priv fn add_worktree(fx: FalqRuntime, body: WorktreeRequest) -> OkReply needs { std.sys.Process } {
+    if !worktree_args_ok(body) {
+        return OkReply { ok: false, error: "invalid worktree arguments" }
+    }
+    if body.branch.is_empty() {
+        run_git_argv(["-C", body.repo_dir.clone(), "worktree", "add", "--detach", "--", body.path.clone()], fx.base_child_env)
+    } else {
+        run_git_argv(["-C", body.repo_dir.clone(), "worktree", "add", "-B", body.branch.clone(), "--", body.path.clone()], fx.base_child_env)
+    }
+}
+
+priv fn drop_worktree(fx: FalqRuntime, body: WorktreeRequest) -> OkReply needs { std.sys.Process } {
+    if !worktree_args_ok(body) {
+        return OkReply { ok: false, error: "invalid worktree arguments" }
+    }
+    run_git_argv(["-C", body.repo_dir.clone(), "worktree", "remove", "--force", "--", body.path.clone()], fx.base_child_env)
+}
+
+/// Writes checkpoints back under write leases held by `holder`. Every file is leased before the first is written,
+/// so a file some turn is writing refuses the whole restore instead of leaving half of it done.
+priv fn restore_checkpoints(fx: FalqRuntime, holder: str, tool: str, rows: [store.CheckpointRow]) -> UndoReply needs { std.sys.Fs } {
+    let held: Vec<str> = []
+    defer {
+        for key in held.clone() {
+            drop_file_lease(fx, holder, key)
+        }
+    }
+    for cp in rows {
+        let key = file_key(cp.path)
+        let leased = try guard_begin_file_write(fx, holder, tool, key)
+        if leased is .Err(e) {
+            return UndoReply { ok: false, error: e.message }
+        }
+        held.push(key)
+    }
+    let restored: u64 = 0u64
+    for i in 0u64..rows.len() {
+        let cp = rows[i]
+        if (try std.sys.write_text(held[i], cp.before_content)).is_err() {
+            return UndoReply { ok: false, restored_files: restored, error: "failed restoring ${cp.path}" }
+        }
+        guard_finish_file_write(fx, holder, held[i], .Some(durable.content_hash64(cp.before_content)))
+        restored += 1u64
+    }
+    UndoReply { ok: true, restored_files: restored }
+}
+
+/// Puts back every file `turn_id` changed. The undo holds its leases under a name of its own, not the turn's: a turn
+/// still running must read the restored files again before it edits them.
+priv fn undo_turn_files(fx: FalqRuntime, turn_id: str) -> UndoReply needs { std.sys.Fs } {
+    let listed = std.sync.Shared.with_mutex<store.Store, Option<Vec<store.CheckpointRow>>>(fx.db) { mut s => (try s.list_checkpoints(turn_id)).ok() }
+    let .Some(rows) = listed else {
+        return UndoReply { ok: false, error: "cannot read the turn's checkpoints" }
+    }
+    let holder = "undo:${turn_id}:${std.sync.next_unique_id()}"
+    defer std.sync.Shared.with_mutex<durable.FileGuardState, ()>(fx.file_guard) { mut g => g.release_turn(holder) }
+    restore_checkpoints(fx, holder, "undo", rows.view_of())
+}
+
+/// The live catalog when it was fetched less than five minutes ago.
+priv fn cached_models(fx: FalqRuntime) -> Option<Vec<agent.CatalogModel>> needs { std.sys.Clock } {
+    let now_ms = wall_ms()
+    std.sync.Shared.with_mutex<ModelCatalogCache, Option<Vec<agent.CatalogModel>>>(fx.model_cache) { mut mc =>
+        if mc.fetched_at_ms > 0i64 && now_ms - mc.fetched_at_ms < 300_000i64 { .Some(mc.catalog.merged()) } else { .None }
+    }
+}
+
+/// Asks every provider for its models again.
+priv fn discover_models(fx: FalqRuntime) -> Vec<agent.CatalogModel> needs { std.sys.Fs, std.sys.Clock, http.Client, http.SseHub, agent.LiveFanout } {
+    let _ = refresh_live_catalog(fx)
+    std.sync.Shared.with_mutex<ModelCatalogCache, Vec<agent.CatalogModel>>(fx.model_cache) { mut mc => mc.catalog.merged() }
+}
+
+priv fn thread_detail(row: Option<store.ThreadRow>, events: Vec<store.EventRow>) -> ThreadDetailReply {
+    ThreadDetailReply { found: row is .Some(_), thread: row.clone(), events: events.clone() }
+}
+
+priv fn random_secret_b64_32() -> str needs { std.sys.Random } {
+    let raw: Vec<u8> = std.sys.Random.bytes(32u64) catch {
+        _ => {
+            assert false
+            []
+        }
+    }
+    store.base64_encode(raw.view_of())
+}
+
+pub fn resolve_vault_key_bytes() -> Vec<u8> needs { std.sys.Env, std.sys.Random } {
+    let seed = std.sys.Env.var("FALQ_VAULT_KEY") ?? ""
+    if !seed.is_empty() {
+        return store.derive_master_key_32(seed)
+    }
+    store.derive_master_key_32(random_secret_b64_32())
+}
+
+pub fn resolve_jwt_secret() -> str needs { std.sys.Env, std.sys.Random } {
+    let secret = std.sys.Env.var("FALQ_JWT_SECRET") ?? ""
+    if !secret.is_empty() {
+        return secret
+    }
+    random_secret_b64_32()
+}
+
+/// Longest life of a token minted for a machine.
+priv const MAX_NODE_TOKEN_TTL_SEC: i64 = 86_400i64
+/// Oldest (or furthest ahead) a delivery's timestamp may be.
+priv const WEBHOOK_MAX_SKEW_SEC: i64 = 300i64
+/// Stands in for a stored webhook secret in every reply.
+priv const REDACTED_SECRET: str = "***"
+
+/// What a thread is configured to run and what it is doing now.
+@derive(std.Json)
+pub struct ThreadSessionReply {
+    /// False when the thread has neither a row nor an unfinished turn.
+    pub found: bool
+    pub thread_id: str = ""
+    pub harness: str = "adk"
+    pub model: str = ""
+    pub interaction_mode: str = "default"
+    pub runtime_mode: str = ""
+    pub machine_id: str = "local"
+    pub cwd: str = ""
+    /// The turn that is running or waiting for a person; empty when the thread is idle.
+    pub active_turn_id: str = ""
+    /// `idle`, `queued`, `running` or `waiting_confirm`.
+    pub turn_phase: str = "idle"
+    /// The tool call an approval is wanted for.
+    pub pending_call_id: str = ""
+    pub queued_turns: u64 = 0u64
+    pub todos: Vec<store.TodoRow> = []
+    pub todos_completed: u64 = 0u64
+    /// The plan item being worked on.
+    pub current_todo: str = ""
+    /// What each idle ACP session of the thread last heard from its agent, longest idle first.
+    pub acp_sessions: Vec<agent.AcpSessionSnapshot> = []
+}
+
+/// The harness a turn on thread `id` runs in, given the one its request asked for. A harness that is not
+/// configured runs as the built-in agent.
+priv fn resolved_harness(fx: FalqRuntime, id: str, requested: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let wanted = if !requested.is_empty() {
+        requested.clone()
+    } else if load_thread(fx, id) is .Some(t) {
+        t.harness.clone()
+    } else {
+        ""
+    }
+    if is_external_harness(wanted, fx.current_config()) { wanted } else { "adk" }
+}
+
+/// The live session of thread `id`: its settings, the turn it runs, its plan and its idle ACP sessions.
+priv fn thread_session(fx: FalqRuntime, id: str) -> ThreadSessionReply needs { std.sys.Fs, std.sys.Clock, agent.AcpSessions } {
+    let (row, turns, todos) = std.sync.Shared.with_mutex<store.Store, (Option<store.ThreadRow>, Vec<store.DurableTurnRow>, Vec<store.TodoRow>)>(fx.db, { mut s =>
+        (s.get_thread(id) ?? .None, s.list_incomplete_turns() ?? [], s.list_todos(id) ?? [])
+    })
+    let out = ThreadSessionReply { found: row is .Some(_), thread_id: id.clone(), harness: resolved_harness(fx, id, "") }
+    if row is .Some(t) {
+        out.model = t.model.clone()
+        if !t.interaction_mode.is_empty() { out.interaction_mode = t.interaction_mode.clone() }
+        out.runtime_mode = t.runtime_mode.clone()
+        if !t.machine_id.is_empty() { out.machine_id = t.machine_id.clone() }
+        out.cwd = t.cwd.clone()
+    }
+    for turn in turns {
+        if turn.thread_id != id { continue }
+        out.found = true
+        if turn.phase == "queued" {
+            out.queued_turns += 1u64
+            if out.turn_phase == "idle" { out.turn_phase = "queued" }
+            continue
+        }
+        out.active_turn_id = turn.id.clone()
+        out.turn_phase = turn.phase.clone()
+        out.pending_call_id = turn.pending_call_id.clone()
+        // The turn may have asked for another harness, model or mode than the thread's own.
+        let asked = decode_options(turn.options_json)
+        out.harness = resolved_harness(fx, id, asked.harness)
+        if !asked.model.is_empty() { out.model = asked.model.clone() }
+        if !asked.interaction_mode.is_empty() { out.interaction_mode = asked.interaction_mode.clone() }
+    }
+    for todo in todos {
+        if todo.status == "completed" { out.todos_completed += 1u64 }
+        if todo.status == "in_progress" && out.current_todo.is_empty() { out.current_todo = todo.content.clone() }
+    }
+    out.todos = todos
+    out.acp_sessions = agent.AcpSessions.list_snapshots(id)
+    out
+}
+
+/// Queues a client's turn, or runs it here when the request asks to wait for it.
+priv fn send_from_client(fx: FalqRuntime, id: str, body: SendRequest, parent: otel.SpanContext) -> SendReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpSessions, agent.AcpTerminalBridge, agent.McpTools, WebTools, agent.Embedder } {
+    let turn_id = "turn:${id}:${body.op_id}"
+    let harness = resolved_harness(fx, id, body.harness)
+    let mode = if body.interaction_mode == agent.MODE_APPROVAL_REQUIRED {
+        agent.MODE_APPROVAL_REQUIRED
+    } else if store.InteractionMode.parse(body.interaction_mode) is .Some(m) {
+        m.as_str()
+    } else {
+        return SendReply { ok: false, turn_id: turn_id, harness: harness, error: "interaction_mode must be default, plan or ${agent.MODE_APPROVAL_REQUIRED}" }
+    }
+    let res = submit_turn(fx, agent.TurnJob {
+        turn_id: turn_id.clone(),
+        thread_id: id.clone(),
+        op_id: body.op_id.clone(),
+        prompt: body.prompt.clone(),
+        options: agent.TurnOptions {
+            model: body.model.clone(),
+            harness: body.harness.clone(),
+            interaction_mode: mode.clone(),
+            attachment_ids: body.attachment_ids.clone(),
+            response_schema_json: body.response_schema_json.clone(),
+            config_overrides: body.config_overrides.clone(),
+        },
+    }, parent)
+    match res {
+        .Rejected { error } => return SendReply { ok: false, turn_id: turn_id, harness: harness, error: error.clone() }
+        .Duplicate { row } => return SendReply {
+            ok: turn_phase_ok(row.phase),
+            turn_id: row.id.clone(),
+            deduplicated: true,
+            // The first request decided the harness, not this repeat of it.
+            harness: resolved_harness(fx, row.thread_id, decode_options(row.options_json).harness),
+            phase: row.phase.clone(),
+            text: row.result_text.clone(),
+            error: row.error_msg.clone(),
+        }
+        .Queued => {}
+    }
+    // A turn that waits for /confirm would hold this worker until a person answers.
+    if body.sync && mode != agent.MODE_APPROVAL_REQUIRED && fx.turns.claim_turn(turn_id) is .Some(job) {
+        execute_turn(fx, job)
+        if turn_by_op(fx, body.op_id) is .Some(row) {
+            return SendReply {
+                ok: parse_turn_phase(row.phase) == .Some(.Completed),
+                turn_id: turn_id,
+                phase: row.phase.clone(),
+                harness: harness,
+                text: row.result_text.clone(),
+                error: row.error_msg.clone(),
+            }
+        }
+    }
+    SendReply { ok: true, turn_id: turn_id, phase: "queued", harness: harness }
+}
+
+priv fn mint_node_token(jwt_secret: str, body: MintTokenRequest) -> MintTokenReply needs { std.sys.Clock } {
+    if body.scope != "node" {
+        return MintTokenReply { ok: false, error: "only node-scoped tokens can be minted" }
+    }
+    let subject = body.subject.trim()
+    // The tunnel refuses "local" (this server) and nodes treat "falq-primary" as the wildcard primary subject.
+    if subject.is_empty() || subject == "local" || subject == "falq-primary" {
+        return MintTokenReply { ok: false, error: "subject must be the id of a remote machine" }
+    }
+    if body.ttl_sec < 1i64 || body.ttl_sec > MAX_NODE_TOKEN_TTL_SEC {
+        return MintTokenReply { ok: false, error: "ttl_sec must be between 1 and ${MAX_NODE_TOKEN_TTL_SEC}" }
+    }
+    let now_sec = wall_ms() / 1000i64
+    try {
+        let tok = store.mint_falq_jwt(jwt_secret, subject, body.scope, now_sec, body.ttl_sec)?
+        MintTokenReply { ok: true, token: tok }
+    } catch {
+        err => MintTokenReply { ok: false, error: std.text.show(err) }
+    }
+}
+
+priv fn seal_secret(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>, vault_key: [u8], key: str, value: str) -> OkReply needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let now_ms = wall_ms()
+    std.sync.Shared.with_mutex<store.Store, OkReply>(db_ref) { mut s =>
+        try {
+            s.vault_set_secure(vault_key, key, value, now_ms)?
+            OkReply { ok: true }
+        } catch {
+            store.VaultError { message } => OkReply { ok: false, error: message }
+            err => OkReply { ok: false, error: std.text.show(err) }
+        }
+    }
+}
+
+priv fn open_secret(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>, vault_key: [u8], key: str) -> VaultGetReply needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex<store.Store, VaultGetReply>(db_ref) { mut s =>
+        try {
+            let held = s.vault_get(vault_key, key)?
+            VaultGetReply { found: held is .Some(_), value: held ?? "" }
+        } catch {
+            store.VaultError { message } => VaultGetReply { found: false, error: message }
+            err => VaultGetReply { found: false, error: std.text.show(err) }
+        }
+    }
+}
+
+priv fn stored_mcp_specs(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>) -> Vec<agent.McpToolSpec> needs { std.sys.Fs } {
+    let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.McpToolRow>>(db_ref) { mut s => s.list_mcp_tools() ?? [] }
+    let specs: Vec<agent.McpToolSpec> = Vec.with_capacity(rows.len())
+    for r in rows {
+        specs.push(agent.McpToolSpec { server: r.server.clone(), name: r.name.clone(), description: r.description.clone(), input_schema_json: r.input_schema_json.clone() })
+    }
+    specs
+}
+
+priv fn stored_plugins(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>) -> Vec<agent.PluginManifest> needs { std.sys.Fs } {
+    let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.PluginRow>>(db_ref) { mut s => s.list_plugins() ?? [] }
+    let out: Vec<agent.PluginManifest> = []
+    for r in rows {
+        if (try std.json.decode<agent.PluginManifest>(r.manifest_json)) is .Ok(m) { out.push(m.clone()) }
+    }
+    out
+}
+
+/// What the callback route received.
+priv struct McpOAuthReturn {
+    pub server: str
+    pub code: str
+    pub state: str
+}
+
+/// How long a login may take before its `state` is refused.
+priv const OAUTH_LOGIN_MS: i64 = 600_000i64
+
+/// Where OAuth logins of MCP servers go, and what the server itself may call for them.
+priv struct OAuthRoute {
+    /// Scheme and host a browser finds this server at, without a trailing slash.
+    pub public_url: str
+    pub fetch_cfg: http.ClientFetchConfig
+}
+
+/// Finds the authorization server of the HTTP server `server` among `specs` and draws up the login the user has to
+/// complete.
+priv fn plan_mcp_oauth(specs: [(str, agent.McpServerSpec)], server: str, body: McpOAuthStartBody, fetch_cfg: http.ClientFetchConfig) -> agent.McpOAuthPending needs { std.sys.Clock, std.sys.Random, http.Client } fails { agent.McpError } {
+    for (name, spec) in specs {
+        if name != server {
+            continue
+        }
+        let .Http { url, oauth_client_id, .. } = spec else {
+            fail agent.McpError { message: "mcp server '${server}' is not an http server" }
+        }
+        return agent.start_mcp_oauth_flow(agent.McpOAuthStartRequest {
+            server: server.clone(),
+            resource_url: url.clone(),
+            client_id: if body.client_id.is_empty() { oauth_client_id.clone() } else { body.client_id.clone() },
+            redirect_uri: body.redirect_uri.clone(),
+            scope: body.scope.clone(),
+            now_ms: wall_ms(),
+        }, fetch_cfg)?
+    }
+    fail agent.McpError { message: "no mcp server '${server}' is configured" }
+}
+
+/// Trades the code of a finished login for a token and seals it where the MCP client looks for it.
+priv fn seal_mcp_oauth(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>, vault_key: [u8], p: agent.McpOAuthPending, code: str, fetch_cfg: http.ClientFetchConfig) -> OkReply needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
+    let traded: Result<agent.McpOAuthToken, agent.McpError> = try agent.exchange_mcp_oauth_code(agent.McpOAuthExchangeRequest {
+        token_endpoint: p.token_endpoint.clone(),
+        client_id: p.client_id.clone(),
+        code: code.clone(),
+        redirect_uri: p.redirect_uri.clone(),
+        code_verifier: p.verifier.clone(),
+        now_ms: wall_ms(),
+    }, fetch_cfg)
+    match traded {
+        .Ok(token) => seal_secret(db_ref, vault_key, agent.mcp_oauth_vault_key(p.server), std.json.encode(token))
+        .Err(e) => OkReply { ok: false, error: e.message.clone() }
+    }
+}
+
+/// The user comes back to this server's callback route unless the request names another place.
+priv fn begin_mcp_oauth(fx: FalqRuntime, specs: [(str, agent.McpServerSpec)], server: str, body: McpOAuthStartBody, route: OAuthRoute) -> McpOAuthStartReply needs { std.sys.Clock, std.sys.Random, http.Client } {
+    let asked = body.clone()
+    if asked.redirect_uri.is_empty() {
+        asked.redirect_uri = "${route.public_url}/api/v1/mcp/${server}/oauth/callback"
+    }
+    let planned: Result<agent.McpOAuthPending, agent.McpError> = try plan_mcp_oauth(specs, server, asked, route.fetch_cfg)
+    let pending = match planned {
+        .Ok(p) => p
+        .Err(e) => return McpOAuthStartReply { ok: false, error: e.message.clone() }
+    }
+    let reply = McpOAuthStartReply { ok: true, authorize_url: pending.authorize_url.clone(), state: pending.state.clone() }
+    let oldest = wall_ms() - OAUTH_LOGIN_MS
+    std.sync.Shared.with_mutex<Map<str, agent.McpOAuthPending>, ()>(fx.oauth_pending) { mut held =>
+        for state in held.keys() {
+            if held.get_cloned(state) is .Some(p) && p.created_at_ms < oldest { let _ = held.remove(state) }
+        }
+        held.insert(pending.state.clone(), pending.clone())
+    }
+    reply
+}
+
+/// A `state` is good once, for the server and within the time it was made for.
+priv fn complete_mcp_oauth(fx: FalqRuntime, vault_key: [u8], back: McpOAuthReturn, route: OAuthRoute) -> OkReply needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
+    let taken = std.sync.Shared.with_mutex<Map<str, agent.McpOAuthPending>, Option<agent.McpOAuthPending>>(fx.oauth_pending) { mut held => held.remove(back.state) }
+    let .Some(p) = taken else {
+        return OkReply { ok: false, error: "unknown or used login state; start the login again" }
+    }
+    if p.server != back.server || wall_ms() - p.created_at_ms > OAUTH_LOGIN_MS {
+        return OkReply { ok: false, error: "this login is for another server or has expired; start it again" }
+    }
+    seal_mcp_oauth(fx.db, vault_key, p, back.code, route.fetch_cfg)
+}
+
+/// The OAuth logins of [[FalqApi]], for the servers `mcp_path` and the layers beside it name in the environment
+/// `env_map`. [[FalqApiLive]] below, which knows neither, refuses them.
+pub layer FalqOAuthLogins(
+    cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
+    vault_key: Vec<u8>,
+    mcp_path: str,
+    env_map: std.sys.EnvMap,
+    public_url: str,
+    fetch_cfg: http.ClientFetchConfig,
+): FalqApi needs { FalqApi, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client } {
+    fn start_mcp_oauth(server: str, body: McpOAuthStartBody) -> McpOAuthStartReply {
+        let specs = provide { std.sys.Env.Fixed(env_map.clone()) } { configured_mcp_specs(mcp_path) }
+        match specs {
+            .Ok(known) => {
+                let fx = FalqRuntime.from_cell(cell)
+                defer FalqRuntime.close(move fx)
+                begin_mcp_oauth(fx, known.view_of(), server, body, OAuthRoute { public_url: public_url.clone(), fetch_cfg: fetch_cfg })
+            }
+            .Err(e) => McpOAuthStartReply { ok: false, error: e.message.clone() }
+        }
+    }
+
+    fn finish_mcp_oauth(server: str, code: str, state: str) -> OkReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let back = McpOAuthReturn { server: server.clone(), code: code.clone(), state: state.clone() }
+        complete_mcp_oauth(fx, vault_key.view_of(), back, OAuthRoute { public_url: public_url.clone(), fetch_cfg: fetch_cfg })
+    }
+
+    ..
+}
+
+/// The servers [[load_mcp_specs]] would load, with what is wrong with their files.
+priv fn configured_mcp_specs(path: str) -> Result<Vec<(str, agent.McpServerSpec)>, agent.McpError> needs { std.sys.Fs, std.sys.Env } {
+    let trusted = (std.sys.Env.var("FALQ_TRUST_WORKSPACE_MCP") ?? "") == "1"
+    let specs = match try agent.discover_layered_mcp_configs(if trusted { std.sys.Env.var("PWD") ?? "." } else { "" }, path) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let (ext_specs, _) = read_extension_mcp_specs()
+    append_extension_mcp_specs(mut specs, ext_specs.view_of())
+    .Ok(specs)
+}
+
+/// Whether `stamp`, in Unix seconds, is close enough to `now_sec` for a delivery not to be a replay.
+priv fn is_fresh_timestamp(stamp: str, now_sec: i64) -> bool {
+    let sent = std.num.parse_i64(stamp.trim()) ?? return false
+    // Bounds rather than a difference, which a hostile timestamp could overflow.
+    sent >= now_sec - WEBHOOK_MAX_SKEW_SEC && sent <= now_sec + WEBHOOK_MAX_SKEW_SEC
+}
+
+/// Stripe signs `<t>.<body>` and sends `t=<unix seconds>,v1=<hex>`, with one `v1` for each live secret.
+priv fn stripe_signature_ok(secret: str, payload: [u8], header: str, now_sec: i64) -> bool {
+    let stamp = ""
+    let signatures: Vec<str> = []
+    for part in header.split(",") {
+        let item = part.trim().clone()
+        if item.starts_with("t=") {
+            stamp = item[2..item.len()].clone()
+        } else if item.starts_with("v1=") {
+            signatures.push(item[3..item.len()].clone())
+        }
+    }
+    if !is_fresh_timestamp(stamp, now_sec) {
+        return false
+    }
+    let signed = std.bytes.Bytes.with_capacity(stamp.len() + 1u64 + payload.len())
+    signed.push_str(stamp)
+    signed.push_byte('.')
+    signed.push_bytes(payload)
+    for sig in signatures {
+        if store.verify_webhook_hmac_sha256(secret, signed.view_of(), sig) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether a delivery carries a valid HMAC-SHA256 of its body under `secret`, in the header its provider uses.
+///
+/// `X-Falq-Timestamp` is checked when present. The body signature does not cover it, so it stops stale
+/// retries and plain replays, not an attacker who rewrites headers.
+priv fn delivery_is_authentic(secret: str, req: http.Request, now_sec: i64) -> bool {
+    if req.header("X-Falq-Timestamp") is .Some(stamp) && !is_fresh_timestamp(stamp, now_sec) {
+        return false
+    }
+    if req.header("Stripe-Signature") is .Some(sig) {
+        return stripe_signature_ok(secret, req.body_bytes(), sig, now_sec)
+    }
+    for name in ["X-Falq-Signature", "X-Hub-Signature-256", "Linear-Signature"] {
+        if req.header(name) is .Some(sig) {
+            return store.verify_webhook_hmac_sha256(secret, req.body_bytes(), sig)
+        }
+    }
+    false
+}
+
+/// The provider's id for a delivery, which its retries repeat; empty when it sends none.
+priv fn delivery_event_id(req: http.Request) -> str {
+    for name in ["X-Falq-Event-Id", "X-GitHub-Delivery", "Linear-Delivery"] {
+        if req.header(name) is .Some(id) && !id.is_empty() {
+            return id
+        }
+    }
+    ""
+}
+
+/// Queues the turn a verified delivery asks for.
+priv fn submit_webhook_turn(fx: FalqRuntime, wh: store.WebhookRow, payload: str, event_id: str, parent: otel.SpanContext = otel.SpanContext.invalid()) -> WebhookTriggerReply needs { std.sys.Fs, std.sys.Clock } {
+    let prompt = if wh.prompt_template.contains("{{payload}}") {
+        wh.prompt_template.replace("{{payload}}", payload)
+    } else if wh.prompt_template.is_empty() {
+        payload.clone()
+    } else {
+        "${wh.prompt_template}\n\n[Webhook Payload]\n${payload}"
+    }
+    let op_id = if !event_id.is_empty() {
+        "wh:${wh.id}:${event_id}"
+    } else {
+        "wh:${wh.id}:${wall_ms()}:${std.sync.next_unique_id()}"
+    }
+    let thread_id = if wh.thread_id.is_empty() { "webhook:${wh.id}" } else { wh.thread_id.clone() }
+    let turn_id = "turn:${thread_id}:${op_id}"
+    let res = submit_turn(fx, agent.TurnJob {
+        turn_id: turn_id.clone(),
+        thread_id: thread_id.clone(),
+        op_id: op_id,
+        prompt: prompt,
+        options: agent.TurnOptions {
+            model: thread_model(fx, thread_id),
+            interaction_mode: thread_mode(fx, thread_id),
+        },
+    }, parent)
+    match res {
+        .Queued => WebhookTriggerReply { ok: true, turn_id: turn_id }
+        .Duplicate { row } => WebhookTriggerReply { ok: true, turn_id: row.id }
+        .Rejected { error } => WebhookTriggerReply { ok: false, error: error }
+    }
+}
+
+priv fn save_webhook(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>, body: store.WebhookRow) -> OkReply needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = wall_ms()
+    let row = body.clone()
+    if row.created_at == 0i64 { row.created_at = now_ms }
+    row.updated_at = now_ms
+    let err_msg = std.sync.Shared.with_mutex<store.Store, str>(db_ref, { mut s =>
+        try {
+            // Clients only ever see the redacted secret, so sending that back keeps the stored one.
+            if row.secret.is_empty() || row.secret == REDACTED_SECRET {
+                row.secret = if s.get_webhook(row.id)? is .Some(prev) { prev.secret.clone() } else { "" }
+            }
+            if row.secret.is_empty() {
+                return "a webhook needs a secret to verify deliveries with"
+            }
+            s.upsert_webhook(row)?
+            ""
+        } catch {
+            err => std.text.show(err)
+        }
+    })
+    OkReply { ok: err_msg.is_empty(), error: err_msg }
+}
+
+/// Queues the turn of a delivery whose signature holds.
+priv fn accept_delivery(fx: FalqRuntime, id: str, req: http.Request) -> WebhookTriggerReply needs { std.sys.Fs, std.sys.Clock } fails { http.Answered } {
+    let row = std.sync.Shared.with_mutex<store.Store, Option<store.WebhookRow>>(fx.db, { mut s =>
+        s.get_webhook(id) ?? .None
+    })
+    // An unknown id answers like a bad signature, so callers cannot probe for webhooks.
+    let secret = if row is .Some(known) { known.secret.clone() } else { "" }
+    if !delivery_is_authentic(secret, req, wall_ms() / 1000i64) {
+        fail http.Answered { answer: http.Response.error_json(401u16, "unauthorized", "invalid or missing webhook signature") }
+    }
+    let .Some(wh) = row else {
+        fail http.Answered { answer: http.Response.error_json(401u16, "unauthorized", "invalid or missing webhook signature") }
+    }
+    if !wh.enabled {
+        fail http.Answered { answer: http.Response.error_json(403u16, "webhook_disabled", "this webhook is disabled") }
+    }
+    let payload = std.text.from_utf8_slice(req.body_bytes()) catch {
+        std.Malformed { .. } => fail http.Answered { answer: http.Response.error_json(400u16, "bad_request", "payload is not UTF-8") }
+    }
+    let reply = submit_webhook_turn(fx, wh, payload, delivery_event_id(req), trace_parent(req.header("traceparent"), req.header("tracestate")))
+    if !reply.ok {
+        // A 5xx makes the provider deliver again later.
+        fail http.Answered { answer: http.Response.error_json(503u16, "not_queued", reply.error) }
+    }
+    reply
+}
+
+/// The latest spans, from the database or, before any was stored, from memory.
+priv fn recent_traces(fx: FalqRuntime) -> Vec<TraceSpan> needs { std.sys.Fs } {
+    let persisted: Option<Vec<store.TraceSpanRow>> = if fx.readers is .Some(rp) {
+        (try rp.list_trace_spans(100i64)).ok()
+    } else {
+        std.sync.Shared.with_mutex<store.Store, Option<Vec<store.TraceSpanRow>>>(fx.db, { mut s =>
+            (try s.list_trace_spans(100i64)).ok()
+        })
+    }
+    let rows = if persisted is .Some(kept) && !kept.is_empty() { kept } else { fx.telemetry.recent_spans(100u64) }
+    let out: Vec<TraceSpan> = Vec.with_capacity(rows.len())
+    for r in move rows {
+        out.push(TraceSpan {
+            trace_id: r.trace_id,
+            span_id: r.span_id,
+            name: r.name,
+            thread_id: r.thread_id,
+            status: r.status,
+            start_ns: r.start_ns,
+            duration_ns: r.duration_ns,
+            error: r.error,
+        })
+    }
+    out
+}
+
+/// Draws a Mermaid diagram as a standalone SVG, or says what is wrong with its source.
+priv fn draw_mermaid(diagram: str) -> Result<MermaidReply, str> {
+    match (try agent.render_mermaid_svg(diagram)) {
+        .Ok(svg) => .Ok(MermaidReply { ok: true, svg: svg })
+        .Err(e) => .Err(e.message.clone())
+    }
+}

@@ -1,4 +1,4 @@
-/// Remote VPS tool routing layer: forwards `ToolRunner` calls to a remote `falq-node` over HTTP/QUIC with JWT auth.
+/// Remote VPS tool routing layer: forwards `ToolRunner` calls through the machine's reverse tunnel, or to a direct `falq-node` HTTP endpoint when no tunnel is attached.
 namespace agent
 
 @derive(std.Json)
@@ -15,44 +15,199 @@ priv struct RemoteToolResp {
     pub error: str = ""
 }
 
-pub layer RemoteNodeTools(endpoint: str, jwt_token: str): ToolRunner needs { http.Call } {
-    fn execute(call: ToolCall) -> str fails { ToolError } {
-        let url = if endpoint.ends_with("/") {
-            "${endpoint}node/v1/tool/exec"
-        } else {
-            "${endpoint}/node/v1/tool/exec"
-        }
-        let req_base = http.ClientRequest.post(url).with_json(RemoteToolReq {
-            id: call.id.clone(),
-            name: call.name.clone(),
-            args_json: call.args_json.clone(),
-        })
-        let req = if !jwt_token.is_empty() {
-            try {
-                req_base.with_header("X-Falq-Token", jwt_token)?
-            } catch {
-                err => fail ToolError { tool: call.name.clone(), message: std.text.show(err) }
-            }
-        } else {
-            move req_base
-        }
-        let resp = try {
-            http.Call.execute(req)?
+@derive(Eq, Show)
+pub struct NodeTunnelError {
+    pub message: str
+}
+
+/// How long the primary waits for a tunnelled tool result before cancelling its stream.
+pub const NODE_TOOL_TIMEOUT_MS: u64 = 120000u64
+
+/// Reverse tunnels attached by `falq-node --connect`, addressed by machine id.
+pub shareable service NodeTunnel {
+    fn is_attached(machine_id: str) -> bool
+    fn call(machine_id: str, method: str, params_json: str, timeout_ms: u64) -> str fails { NodeTunnelError }
+    /// Opens a shell on the node and registers it as terminal `terminal_id`.
+    fn open_pty(machine_id: str, terminal_id: str, open: realtime.TunnelPtyOpen) fails { NodeTunnelError }
+    fn send(machine_id: str, stream_id: u64, msg: realtime.TunnelMsg) -> bool
+}
+
+pub layer NodeTunnel.None: NodeTunnel {
+    fn is_attached(_machine_id: str) -> bool { false }
+    fn call(machine_id: str, _method: str, _params_json: str, _timeout_ms: u64) -> str fails { NodeTunnelError } {
+        fail NodeTunnelError { message: "no reverse tunnel attached for ${machine_id}" }
+    }
+    fn open_pty(machine_id: str, _terminal_id: str, _open: realtime.TunnelPtyOpen) fails { NodeTunnelError } {
+        fail NodeTunnelError { message: "no reverse tunnel attached for ${machine_id}" }
+    }
+    fn send(_machine_id: str, _stream_id: u64, _msg: realtime.TunnelMsg) -> bool { false }
+}
+
+/// What a process on another machine delivers, in order. Nothing follows `Exit`; a channel that
+/// closes without one means the connection to the machine was lost.
+@derive(Eq, Show)
+pub enum RemoteProcChunk {
+    Stdout { data: Vec<u8> }
+    Stderr { data: Vec<u8> }
+    /// `code` is the exit code, or a negative signal number.
+    Exit { code: i64, reason: str }
+}
+
+/// The primary's end of a remote process: raw stdin out, output in. Give it to
+/// [[StdioRpc.from_channel]], or end it with [[RemoteProcLink.close]].
+pub linear struct RemoteProcLink {
+    pub tx_stdin: std.sync.Sink<Vec<u8>>
+    pub rx_stdout: std.sync.Channel<RemoteProcChunk>
+    /// Set once nobody wants the process any more.
+    pub cancel: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+/// The tunnel's end of a [[RemoteProcLink]]: what it takes from `rx_stdin` goes out as `proc.stdin`,
+/// and `proc.stdout` and `proc.exit` frames go into `tx_stdout`. The process has to be killed once
+/// `rx_stdin` closes or [[RemoteProcPeer.is_cancelled]].
+pub linear struct RemoteProcPeer {
+    pub rx_stdin: std.sync.Channel<Vec<u8>>
+    pub tx_stdout: std.sync.Sink<RemoteProcChunk>
+    pub cancel: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+/// Both ends of one remote process, each direction holding up to `depth` chunks. The reading end owns
+/// each channel, so letting go of it closes the channel for the writer.
+pub fn remote_proc_pipe(depth: u64) -> (RemoteProcLink, RemoteProcPeer) {
+    let stdin = std.sync.Channel.new<Vec<u8>>(depth)
+    let stdout = std.sync.Channel.new<RemoteProcChunk>(depth)
+    let cancel = std.sync.Shared.new_atomic<bool>(false)
+    let tx_stdin = stdin.sink()
+    let tx_stdout = stdout.sink()
+    let peer = RemoteProcPeer { rx_stdin: move stdin, tx_stdout: move tx_stdout, cancel: cancel.share() }
+    let link = RemoteProcLink { tx_stdin: move tx_stdin, rx_stdout: move stdout, cancel: move cancel }
+    (move link, move peer)
+}
+
+/// Tells the other end to kill the process and lets go of the link.
+pub fn RemoteProcLink.close(move l: RemoteProcLink) {
+    let RemoteProcLink { tx_stdin, rx_stdout, cancel } = move l
+    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(cancel, { a => a.store(true, std.sync.Ordering.Release) })
+    std.sync.Shared.release_atomic<bool>(move cancel)
+    tx_stdin.close()
+    std.sync.Sink.release<Vec<u8>>(move tx_stdin)
+    std.sync.Channel.release<RemoteProcChunk>(move rx_stdout)
+}
+
+pub fn RemoteProcPeer.is_cancelled(p: RemoteProcPeer) -> bool {
+    std.sync.Shared.with<std.sync.Atomic<bool>, bool>(p.cancel, { a => a.load(std.sync.Ordering.Acquire) })
+}
+
+/// Lets go of the tunnel's end; the primary sees the process as lost unless `Exit` was sent.
+pub fn RemoteProcPeer.close(move p: RemoteProcPeer) {
+    let RemoteProcPeer { rx_stdin, tx_stdout, cancel } = move p
+    std.sync.Shared.release_atomic<bool>(move cancel)
+    tx_stdout.close()
+    std.sync.Sink.release<RemoteProcChunk>(move tx_stdout)
+    std.sync.Channel.release<Vec<u8>>(move rx_stdin)
+}
+
+/// Starts processes on other machines with their stdio carried over the tunnel (`proc.*` frames).
+pub shareable service RemoteProcTransport default RemoteProcTransport.None {
+    /// Runs `launch` on `machine_id`. Its `env` entries are all the primary sends: the primary's own
+    /// environment must never reach the node.
+    fn open(machine_id: str, launch: StdioLaunch) -> RemoteProcLink fails { NodeTunnelError }
+}
+
+pub layer RemoteProcTransport.None: RemoteProcTransport {
+    fn open(machine_id: str, _launch: StdioLaunch) -> RemoteProcLink fails { NodeTunnelError } {
+        fail NodeTunnelError { message: "machine ${machine_id} cannot run remote processes" }
+    }
+}
+
+priv fn decode_remote_tool_resp(tool: str, raw: str) -> str fails { ToolError } {
+    let parsed = try {
+        std.json.decode<RemoteToolResp>(raw)?
+    } catch {
+        std.json.Bad { .. } => fail ToolError { tool: tool.clone(), message: "invalid json from remote node" }
+    }
+    if !parsed.ok {
+        fail ToolError { tool: tool.clone(), message: parsed.error }
+    }
+    parsed.output
+}
+
+/// Runs a routine `watch_cmd` on a connected remote `falq-node` over its reverse tunnel.
+pub fn run_remote_watch_probe(machine_id: str, command: str, timeout_ms: u64) -> str needs { NodeTunnel } fails { ToolError } {
+    if !NodeTunnel.is_attached(machine_id) {
+        fail ToolError { tool: "watch_cmd", message: "remote machine '${machine_id}' is not connected over tunnel" }
+    }
+    let budget_ms = if timeout_ms == 0u64 { WATCH_TIMEOUT_MS } else { timeout_ms }
+    let aw = std.json.Writer.new()
+    aw.begin_object()
+    aw.field_str("command", command)
+    aw.field_i64("timeout_ms", budget_ms.to_i64())
+    aw.end_object()
+    let req_json = std.json.encode(RemoteToolReq {
+        id: "watch:${machine_id}",
+        name: "bash",
+        args_json: aw.finish(),
+    })
+    let raw = try {
+        NodeTunnel.call(machine_id, "tool.exec", req_json, budget_ms)?
+    } catch {
+        NodeTunnelError { message } => fail ToolError { tool: "watch_cmd", message: message }
+    }
+    decode_remote_tool_resp("watch_cmd", raw)?
+}
+
+priv fn exec_over_http(endpoint: str, jwt_token: str, call: ToolCall) -> str needs { http.Client } fails { ToolError } {
+    let url = if endpoint.ends_with("/") {
+        "${endpoint}node/v1/tool/exec"
+    } else {
+        "${endpoint}/node/v1/tool/exec"
+    }
+    let req_base = http.ClientRequest.post(url).with_json(RemoteToolReq {
+        id: call.id.clone(),
+        name: call.name.clone(),
+        args_json: call.args_json.clone(),
+    })
+    let req = if !jwt_token.is_empty() {
+        try {
+            req_base.with_header("X-Falq-Token", jwt_token)?
         } catch {
             err => fail ToolError { tool: call.name.clone(), message: std.text.show(err) }
         }
-        let body_str = std.text.from_utf8_slice(resp.body.view_of()) ?? ""
-        if resp.status >= 400u16 {
-            fail ToolError { tool: call.name.clone(), message: "remote node error (${resp.status}): ${body_str}" }
+    } else {
+        move req_base
+    }
+    let resp = try {
+        provide { http.Call.FromClient } { http.Call.execute(req)? }
+    } catch {
+        err => fail ToolError { tool: call.name.clone(), message: std.text.show(err) }
+    }
+    let body_str = std.text.from_utf8_slice(resp.body.view_of()) ?? ""
+    if resp.status >= 400u16 {
+        fail ToolError { tool: call.name.clone(), message: "remote node error (${resp.status}): ${body_str}" }
+    }
+    decode_remote_tool_resp(call.name, body_str)?
+}
+
+/// A tunnel that is attached but fails mid-call reports the failure instead of retrying over HTTP:
+/// the tool may already have run on the node, and a second run is not safe for writes or `bash`.
+pub layer RemoteNodeTools(machine_id: str, endpoint: str, jwt_token: str): ToolRunner needs { http.Client, NodeTunnel } {
+    fn execute(call: ToolCall) -> str fails { ToolError } {
+        if NodeTunnel.is_attached(machine_id) {
+            let params = std.json.encode(RemoteToolReq {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                args_json: call.args_json.clone(),
+            })
+            let raw = try {
+                NodeTunnel.call(machine_id, realtime.TUNNEL_METHOD_TOOL_EXEC, params, NODE_TOOL_TIMEOUT_MS)?
+            } catch {
+                NodeTunnelError { message } => fail ToolError { tool: call.name.clone(), message: "tunnel to ${machine_id}: ${message}" }
+            }
+            return decode_remote_tool_resp(call.name, raw)?
         }
-        let parsed = try {
-            std.json.decode<RemoteToolResp>(body_str)?
-        } catch {
-            std.json.Bad { .. } => fail ToolError { tool: call.name.clone(), message: "invalid json from remote node" }
+        if endpoint.is_empty() {
+            fail ToolError { tool: call.name.clone(), message: "machine ${machine_id} is offline: no reverse tunnel attached and no direct endpoint" }
         }
-        if !parsed.ok {
-            fail ToolError { tool: call.name.clone(), message: parsed.error }
-        }
-        parsed.output
+        exec_over_http(endpoint, jwt_token, call)?
     }
 }

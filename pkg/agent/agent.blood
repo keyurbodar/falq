@@ -1,7 +1,25 @@
 /// Compile-time effectful Agent SDK (`adk-blood`) — zero vtables, self-healing retries, auto-compaction, and deterministic tests.
 namespace agent
 
-@derive(Copy, Eq, Show)
+@derive(std.Json, Eq, Show)
+pub struct ToolCall {
+    pub id: str
+    pub name: str
+    pub args_json: str
+    /// Gemini's `thoughtSignature`, which its next request must carry back.
+    pub signature: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Attachment {
+    pub blob_id: str = ""
+    pub mime_type: str
+    pub filename: str = ""
+    pub base64_data: str = ""
+}
+
+/// Who a message speaks for. `Message.role` keeps the wire spelling.
+@derive(Copy, Eq, Hash, Show)
 pub enum Role {
     System
     User
@@ -9,11 +27,23 @@ pub enum Role {
     Tool
 }
 
-@derive(std.Json, Eq, Show)
-pub struct ToolCall {
-    pub id: str
-    pub name: str
-    pub args_json: str
+pub fn Role.as_str(r: Role) -> str {
+    match r {
+        .System => "system"
+        .User => "user"
+        .Assistant => "assistant"
+        .Tool => "tool"
+    }
+}
+
+pub fn Role.parse(raw: str) -> Option<Role> {
+    match raw {
+        "system" => .Some(.System)
+        "user" => .Some(.User)
+        "assistant" => .Some(.Assistant)
+        "tool" => .Some(.Tool)
+        _ => .None
+    }
 }
 
 @derive(std.Json, Eq, Show)
@@ -23,8 +53,15 @@ pub struct Message {
     pub tool_call_id: str = ""
     pub tool_name: str = ""
     pub tool_calls: Vec<ToolCall> = []
+    pub reasoning: Vec<ReasoningBlock> = []
+    pub attachments: Vec<Attachment> = []
 }
 
+pub fn Message.has_role(m: Message, role: Role) -> bool {
+    Role.parse(m.role) == .Some(role)
+}
+
+/// `input_tokens` counts the whole prompt; `cache_read_tokens` is the part of it served from cache.
 @derive(Copy, std.Json, Eq, Show)
 pub struct TokenUsage {
     pub input_tokens: i64 = 0i64
@@ -39,6 +76,18 @@ pub struct LlmReply {
     pub thinking: str
     pub tool_calls: Vec<ToolCall>
     pub usage: TokenUsage
+    pub reasoning: Vec<ReasoningBlock> = []
+}
+
+/// What a provider reports while a reply is still arriving.
+@derive(Eq, Show)
+pub enum LlmDelta {
+    Text { text: str }
+    Thinking { text: str }
+    /// Bytes arrived with nothing to show; gives the caller a chance to cancel.
+    Alive
+    /// The attempt failed after emitting; everything since the step began is void.
+    Reset
 }
 
 @derive(Eq, Show)
@@ -57,25 +106,59 @@ pub struct ToolError {
 pub enum Event {
     TextDelta { text: str }
     ThinkingDelta { text: str }
+    /// Discard the deltas of the current step: a retry or fallback is about to resend them.
+    StreamReset
     ToolStarted { call_id: str, name: str, args_json: str }
+    ToolOutputDelta { call_id: str, name: str, chunk: str, is_stderr: bool }
     ToolFinished { call_id: str, name: str, output: str, blocked: bool }
     TurnFinished { text: str, steps: u64, usage: TokenUsage }
+    ConfirmRequested { call_id: str, tool: str, args_json: str }
+    TurnCancelled { steps: u64 }
 }
 
-pub service Llm {
-    fn complete(model: str, system_prompt: str, messages: [Message]) -> LlmReply fails { LlmError }
+/// `LlmError.status` of a turn stopped by its `EventSink`.
+pub const TURN_CANCELLED_STATUS: u64 = 499u64
+
+pub fn turn_cancelled() -> LlmError {
+    LlmError { status: TURN_CANCELLED_STATUS, message: "turn cancelled" }
 }
 
-pub service ToolRunner {
+pub shareable service Llm {
+    /// Calls `on_delta` as fragments arrive and returns the assembled reply. `on_delta` answers
+    /// `false` to cancel. An implementation that cannot stream may skip `on_delta` entirely.
+    fn complete(model: str, system_prompt: str, messages: [Message], on_delta: LlmDelta -> bool) -> LlmReply fails { LlmError }
+    /// Structured-output variant with a JSON Schema constraint (`response_format` / `responseSchema`).
+    fn complete_structured(
+        model: str,
+        system_prompt: str,
+        messages: [Message],
+        response_schema_json: str,
+        on_delta: LlmDelta -> bool,
+    ) -> LlmReply fails { LlmError } {
+        let _ = response_schema_json
+        Llm.complete(model, system_prompt, messages, on_delta)?
+    }
+}
+
+pub shareable service ToolRunner {
     fn execute(call: ToolCall) -> str fails { ToolError }
 }
 
 pub service EventSink {
     fn emit(ev: Event)
+    /// Whether the user has asked this turn to stop.
+    fn cancelled() -> bool { false }
 }
 
 pub service StepStore {
     fn load_step(workflow_id: str, step_id: i64) -> Option<str>
+    /// The name `step_id` was saved under. A store that answers lets a replay notice that the turn
+    /// took another path than the journal; `.None` skips that check.
+    fn load_step_name(workflow_id: str, step_id: i64) -> Option<str> {
+        let _ = workflow_id
+        let _ = step_id
+        .None
+    }
     fn save_step(workflow_id: str, step_id: i64, step_name: str, output_json: str)
 }
 
@@ -102,6 +185,8 @@ pub struct TurnRequest {
     pub interaction_mode: str = "default"
     pub max_steps: u64 = 16u64
     pub max_retries: u64 = 2u64
+    pub attachments: Vec<Attachment> = []
+    pub response_schema_json: str = ""
 }
 
 @derive(Eq, Show)
@@ -110,6 +195,8 @@ pub struct TurnOutcome {
     pub steps: u64
     pub usage: TokenUsage
     pub messages: Vec<Message>
+    pub cancelled: bool = false
+    pub steered: Vec<str> = []
 }
 
 @derive(std.Json)
@@ -117,8 +204,9 @@ priv struct BashPlanCheckArgs {
     pub command: str = ""
 }
 
-priv fn is_blocked_in_plan_mode(tc: ToolCall) -> bool {
-    if tc.name == "write_file" || tc.name == "edit_file" || tc.name == "bash_write" {
+pub fn is_blocked_in_plan_mode(tc: ToolCall) -> bool {
+    // An MCP tool can do anything on the far side, so plan mode cannot allow it.
+    if tc.name == "write_file" || tc.name == "edit_file" || tc.name == "hashline_edit" || tc.name == "apply_patch" || tc.name == "manage_skill" || tc.name == "bash_write" || tc.name == "mcp_tool_call" || tc.name == "codemode" || tc.name == "codemode_dag" || tc.name.starts_with("mcp__") || tc.name.starts_with("plugin__") {
         return true
     }
     if tc.name == "bash" {
@@ -129,24 +217,86 @@ priv fn is_blocked_in_plan_mode(tc: ToolCall) -> bool {
         }
         return classify_bash_command(parsed.command).risk != .ReadOnly
     }
+    if tc.name == "archive" || tc.name == "ast" {
+        // Read as the tool itself reads it, so the two cannot disagree on what runs.
+        let op = try {
+            arg_req_str(parse_tool_args_object(tc.name, tc.args_json)?, "op")?
+        } catch {
+            ToolError { .. } => return true
+        }
+        return if tc.name == "archive" { op != "list" } else { op == "replace_symbol" }
+    }
     false
 }
 
-priv fn complete_with_retry(
+/// Runs one LLM step and emits its deltas live. A step whose provider did not stream is emitted
+/// once from the assembled reply, so the sink sees each step's text exactly once either way.
+priv fn complete_live(
     model: str,
     system_prompt: str,
     messages: [Message],
     max_retries: u64,
-) -> LlmReply needs { Llm } fails { LlmError } {
+    response_schema_json: str = "",
+) -> LlmReply needs { Llm, EventSink, TurnControl } fails { LlmError } {
     let attempt: u64 = 0u64
     while true {
-        let res: Result<LlmReply, LlmError> = try Llm.complete(model, system_prompt, messages)
+        let texted = false
+        let thought = false
+        let res: Result<LlmReply, LlmError> = try {
+            if response_schema_json.trim().is_empty() {
+                Llm.complete(model, system_prompt, messages, { d =>
+                    match d {
+                        .Text { text } => {
+                            texted = true
+                            EventSink.emit(.TextDelta { text: text.clone() })
+                        }
+                        .Thinking { text } => {
+                            thought = true
+                            EventSink.emit(.ThinkingDelta { text: text.clone() })
+                        }
+                        .Reset => {
+                            texted = false
+                            thought = false
+                            EventSink.emit(.StreamReset)
+                        }
+                        .Alive => {}
+                    }
+                    !EventSink.cancelled() && !TurnControl.is_cancelled()
+                })?
+            } else {
+                Llm.complete_structured(model, system_prompt, messages, response_schema_json, { d =>
+                    match d {
+                        .Text { text } => {
+                            texted = true
+                            EventSink.emit(.TextDelta { text: text.clone() })
+                        }
+                        .Thinking { text } => {
+                            thought = true
+                            EventSink.emit(.ThinkingDelta { text: text.clone() })
+                        }
+                        .Reset => {
+                            texted = false
+                            thought = false
+                            EventSink.emit(.StreamReset)
+                        }
+                        .Alive => {}
+                    }
+                    !EventSink.cancelled() && !TurnControl.is_cancelled()
+                })?
+            }
+        }
         match res {
-            .Ok(reply) => return reply
+            .Ok(reply) => {
+                emit_unstreamed(reply, !thought, !texted)
+                return reply
+            }
             .Err(err) => {
                 let classified = classify_harness_error("${err.status}", err.message)
-                if !classified.retryable || attempt >= max_retries {
+                if !classified.retryable || attempt >= max_retries || TurnControl.is_cancelled() {
                     fail err
+                }
+                if texted || thought {
+                    EventSink.emit(.StreamReset)
                 }
                 attempt += 1u64
             }
@@ -155,8 +305,52 @@ priv fn complete_with_retry(
     fail LlmError { status: 0u64, message: "retry loop exhausted" }
 }
 
+priv fn emit_unstreamed(reply: LlmReply, thinking: bool, text: bool) needs { EventSink } {
+    if thinking && !reply.thinking.is_empty() {
+        EventSink.emit(.ThinkingDelta { text: reply.thinking.clone() })
+    }
+    if text && !reply.text.is_empty() {
+        EventSink.emit(.TextDelta { text: reply.text.clone() })
+    }
+}
+
+priv const LLM_STEP: str = "llm.complete"
+
+/// The saved output of step `seq`, if it was saved as `name`. Any other name means this run no longer
+/// follows the journal: that sets `diverged`, and no later step
+/// of this run trusts the journal either.
+priv fn load_memo(workflow_id: str, seq: i64, name: str, mut diverged: bool) -> Option<str> needs { StepStore } {
+    if workflow_id.is_empty() || diverged {
+        return .None
+    }
+    let .Some(raw) = StepStore.load_step(workflow_id, seq) else { return .None }
+    if StepStore.load_step_name(workflow_id, seq) is .Some(saved) && saved != name {
+        diverged = true
+        return .None
+    }
+    .Some(raw)
+}
+
+priv fn load_reply(workflow_id: str, seq: i64, mut diverged: bool) -> Option<LlmReply> needs { StepStore } {
+    let .Some(raw) = load_memo(workflow_id, seq, LLM_STEP, mut diverged) else { return .None }
+    try {
+        .Some(std.json.decode<LlmReply>(raw)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv fn cancelled_tool_result(tc: ToolCall) -> Message {
+    Message {
+        role: Role.Tool.as_str(),
+        content: CANCELLED_TOOL_OUTPUT,
+        tool_call_id: tc.id.clone(),
+        tool_name: tc.name.clone(),
+    }
+}
+
 pub fn run_turn(req: TurnRequest, history: [Message]) -> TurnOutcome needs { Llm, ToolRunner, EventSink } fails { LlmError } {
-    provide { NoopStepStore } {
+    provide { NoopStepStore, NoopTurnControl } {
         run_turn_durable(req, "", history)?
     }
 }
@@ -165,13 +359,58 @@ pub fn run_turn_durable(
     req: TurnRequest,
     workflow_id: str,
     history: [Message],
-) -> TurnOutcome needs { Llm, ToolRunner, EventSink, StepStore } fails { LlmError } {
-    let transformed = transform_context(history, ContextBudget {})
+) -> TurnOutcome needs { Llm, ToolRunner, EventSink, StepStore, TurnControl } fails { LlmError } {
+    run_turn_loop(req, workflow_id, history) { tcs, phase => run_tools_sequential(tcs, phase) }?
+}
+
+/// `run_turn_durable` that runs a step's independent tool calls concurrently. Calls in an
+/// approval-required turn still run one at a time, each after its own confirmation. Results,
+/// events, and `StepStore` sequence numbers keep the order in which the model asked for them.
+pub fn run_turn_durable_parallel(
+    req: TurnRequest,
+    workflow_id: str,
+    history: [Message],
+) -> TurnOutcome needs { std.tasks.Tasks, Llm, ToolRunner, EventSink, StepStore, TurnControl } fails { LlmError } {
+    run_turn_loop(req, workflow_id, history) { tcs, phase =>
+        if phase.approve_tools {
+            run_tools_sequential(tcs, phase)
+        } else {
+            run_tools_parallel(tcs, phase)
+        }
+    }?
+}
+
+/// What a step's tool phase needs to know about the turn so far.
+priv struct ToolPhase {
+    pub workflow_id: str
+    pub durable_seq: i64
+    pub plan_mode: bool
+    pub approve_tools: bool
+    pub cancelled: bool
+    pub diverged: bool
+}
+
+/// The tool results of one step, in call order, and the turn state they leave behind.
+priv struct ToolPhaseResult {
+    pub messages: Vec<Message>
+    pub durable_seq: i64
+    pub cancelled: bool
+    pub diverged: bool
+}
+
+priv fn run_turn_loop(
+    req: TurnRequest,
+    workflow_id: str,
+    history: [Message],
+    run_tools: ([ToolCall], ToolPhase) -> ToolPhaseResult,
+) -> TurnOutcome needs { Llm, EventSink, StepStore, TurnControl } fails { LlmError } {
+    let guard = ContextGuard {}
+    let transformed = transform_context(history, ContextBudget { max_tokens: guard.max_tokens, keep_recent: guard.keep_recent })
     let msgs: Vec<Message> = Vec.with_capacity(transformed.messages.len() + 4u64)
     for m in transformed.messages {
         msgs.push(m.clone())
     }
-    msgs.push(Message { role: "user", content: req.prompt.clone() })
+    msgs.push(Message { role: Role.User.as_str(), content: req.prompt.clone(), attachments: req.attachments.clone() })
 
     let max_steps: u64 = if req.max_steps == 0u64 { 16u64 } else { req.max_steps }
     let plan_mode: bool = req.interaction_mode == "plan"
@@ -182,114 +421,97 @@ pub fn run_turn_durable(
     let final_text: str = ""
     let step: u64 = 0u64
     let durable_seq: i64 = 0i64
+    let approve_tools: bool = req.interaction_mode == MODE_APPROVAL_REQUIRED
+    let cancelled: bool = false
+    let diverged: bool = false
+    let steered: Vec<str> = []
+    let next_steer: Vec<str> = []
 
     while step < max_steps {
+        if TurnControl.is_cancelled() {
+            cancelled = true
+            break
+        }
         step += 1u64
         let llm_seq = durable_seq
         durable_seq += 1i64
-        let cached_llm: Option<str> = if !workflow_id.is_empty() {
-            StepStore.load_step(workflow_id, llm_seq)
-        } else {
-            Option.None
+        if EventSink.cancelled() {
+            fail turn_cancelled()
         }
-        let reply = if cached_llm is .Some(raw_json) {
-            let dec: Option<LlmReply> = try {
-                .Some(std.json.decode<LlmReply>(raw_json)?)
-            } catch {
-                std.json.Bad { .. } => .None
-            }
-            if dec is .Some(r) {
-                r
+        let memo_opt = load_reply(workflow_id, llm_seq, mut diverged)
+        let steer = if next_steer.is_empty() {
+            take_steer(workflow_id, step, memo_opt is .None)
+        } else {
+            std.mem.take(mut next_steer)
+        }
+        for text in steer {
+            msgs.push(Message { role: Role.User.as_str(), content: text.clone() })
+            steered.push(text.clone())
+        }
+        let reply_res: Result<LlmReply, LlmError> = try {
+            if memo_opt is .Some(memo) {
+                emit_unstreamed(memo, true, true)
+                memo
             } else {
-                let fresh = complete_with_retry(req.model, req.system_prompt, msgs.view_of(), req.max_retries)?
-                StepStore.save_step(workflow_id, llm_seq, "llm.complete", std.json.encode(fresh))
+                let fresh = complete_live(req.model, req.system_prompt, msgs.view_of(), req.max_retries, req.response_schema_json)?
+                if !workflow_id.is_empty() {
+                    StepStore.save_step(workflow_id, llm_seq, LLM_STEP, std.json.encode(fresh))
+                }
                 fresh
             }
-        } else {
-            let fresh = complete_with_retry(req.model, req.system_prompt, msgs.view_of(), req.max_retries)?
-            if !workflow_id.is_empty() {
-                StepStore.save_step(workflow_id, llm_seq, "llm.complete", std.json.encode(fresh))
+        }
+        let reply = match reply_res {
+            .Ok(r) => r.clone()
+            .Err(err) => {
+                if TurnControl.is_cancelled() {
+                    cancelled = true
+                    break
+                }
+                fail err
             }
-            fresh
         }
         total_in += reply.usage.input_tokens
         total_out += reply.usage.output_tokens
         total_cache += reply.usage.cache_read_tokens
         total_cost += reply.usage.cost_micro_usd
 
-        if !reply.thinking.is_empty() {
-            EventSink.emit(.ThinkingDelta { text: reply.thinking.clone() })
-        }
         if !reply.text.is_empty() {
             final_text = reply.text.clone()
-            EventSink.emit(.TextDelta { text: reply.text.clone() })
         }
 
         msgs.push(Message {
-            role: "assistant",
+            role: Role.Assistant.as_str(),
             content: reply.text.clone(),
             tool_calls: reply.tool_calls.clone(),
+            reasoning: reply.reasoning.clone(),
         })
 
         if reply.tool_calls.is_empty() {
-            break
+            if step >= max_steps || TurnControl.is_cancelled() {
+                break
+            }
+            next_steer = take_steer(workflow_id, step + 1u64, true)
+            if next_steer.is_empty() {
+                break
+            }
+            continue
         }
 
-        for tc in reply.tool_calls {
-            EventSink.emit(.ToolStarted {
-                call_id: tc.id.clone(),
-                name: tc.name.clone(),
-                args_json: tc.args_json.clone(),
-            })
-            if plan_mode && is_blocked_in_plan_mode(tc) {
-                let denied = "blocked: tool '${tc.name}' is disabled in plan (read-only) mode"
-                EventSink.emit(.ToolFinished {
-                    call_id: tc.id.clone(),
-                    name: tc.name.clone(),
-                    output: denied.clone(),
-                    blocked: true,
-                })
-                msgs.push(Message {
-                    role: "tool",
-                    content: denied,
-                    tool_call_id: tc.id.clone(),
-                    tool_name: tc.name.clone(),
-                })
-                continue
-            }
-            let tool_seq = durable_seq
-            durable_seq += 1i64
-            let cached_tool: Option<str> = if !workflow_id.is_empty() {
-                StepStore.load_step(workflow_id, tool_seq)
-            } else {
-                Option.None
-            }
-            let out = if cached_tool is .Some(memo_out) {
-                memo_out
-            } else {
-                let fresh_out = try {
-                    ToolRunner.execute(tc)?
-                } catch {
-                    ToolError { tool: _, message } => "error: ${message}"
-                }
-                if !workflow_id.is_empty() {
-                    StepStore.save_step(workflow_id, tool_seq, tc.name, fresh_out)
-                }
-                fresh_out
-            }
-            EventSink.emit(.ToolFinished {
-                call_id: tc.id.clone(),
-                name: tc.name.clone(),
-                output: out.clone(),
-                blocked: false,
-            })
-            msgs.push(Message {
-                role: "tool",
-                content: out,
-                tool_call_id: tc.id.clone(),
-                tool_name: tc.name.clone(),
-            })
+        let phase_out = run_tools(reply.tool_calls.view_of(), ToolPhase {
+            workflow_id: workflow_id.clone(),
+            durable_seq: durable_seq,
+            plan_mode: plan_mode,
+            approve_tools: approve_tools,
+            cancelled: cancelled,
+            diverged: diverged,
+        })
+        durable_seq = phase_out.durable_seq
+        cancelled = phase_out.cancelled
+        diverged = phase_out.diverged
+        for m in phase_out.messages {
+            msgs.push(m.clone())
         }
+        let _ = shake_running_turn(mut msgs, guard)
     }
 
     let usage = TokenUsage {
@@ -298,15 +520,365 @@ pub fn run_turn_durable(
         cache_read_tokens: total_cache,
         cost_micro_usd: total_cost,
     }
-    EventSink.emit(.TurnFinished {
-        text: final_text.clone(),
-        steps: step,
-        usage: usage,
-    })
+    if cancelled {
+        EventSink.emit(.TurnCancelled { steps: step })
+    } else {
+        EventSink.emit(.TurnFinished {
+            text: final_text.clone(),
+            steps: step,
+            usage: usage,
+        })
+    }
     TurnOutcome {
         text: final_text,
         steps: step,
         usage: usage,
         messages: msgs,
+        cancelled: cancelled,
+        steered: steered,
     }
+}
+
+priv fn tool_message(tc: ToolCall, content: str) -> Message {
+    Message {
+        role: Role.Tool.as_str(),
+        content: content.clone(),
+        tool_call_id: tc.id.clone(),
+        tool_name: tc.name.clone(),
+    }
+}
+
+priv fn emit_tool_finished(tc: ToolCall, output: str, blocked: bool) needs { EventSink } {
+    EventSink.emit(.ToolFinished {
+        call_id: tc.id.clone(),
+        name: tc.name.clone(),
+        output: output.clone(),
+        blocked: blocked,
+    })
+}
+
+/// How the gate in front of a tool call let it through, or what to answer the model instead.
+priv enum ToolGate {
+    Run
+    Blocked { output: str }
+    Cancelled
+}
+
+/// Emits `ToolStarted` and applies plan mode and, in an approval-required turn, the user's verdict.
+priv fn gate_tool_call(tc: ToolCall, phase: ToolPhase) -> ToolGate needs { EventSink, TurnControl } {
+    EventSink.emit(.ToolStarted {
+        call_id: tc.id.clone(),
+        name: tc.name.clone(),
+        args_json: tc.args_json.clone(),
+    })
+    if phase.plan_mode && is_blocked_in_plan_mode(tc) {
+        return .Blocked { output: "blocked: tool '${tc.name}' is disabled in plan (read-only) mode" }
+    }
+    if phase.approve_tools && !TurnControl.request_confirm(tc.id, tc.name, tc.args_json) {
+        if TurnControl.is_cancelled() {
+            return .Cancelled
+        }
+        return .Blocked { output: "denied: the user rejected tool '${tc.name}'" }
+    }
+    .Run
+}
+
+/// The most bytes one tool output may add to the model context.
+priv const TOOL_OUTPUT_MAX_BYTES: u64 = 12000u64
+/// Room set aside for an omission marker, so that a cut text still fits its budget.
+priv const OMISSION_MARKER_BYTES: u64 = 48u64
+
+/// `line` within `max_bytes`, keeping its start and end around a marker when there is room for one.
+priv fn push_capped_line(mut out: std.bytes.Bytes, line: view str, max_bytes: u64) {
+    if line.len() <= max_bytes {
+        out.push_str(line)
+        return
+    }
+    if max_bytes < OMISSION_MARKER_BYTES * 2u64 {
+        out.push_str(line[0u64..line.floor_char_boundary(max_bytes)])
+        return
+    }
+    let kept = max_bytes - OMISSION_MARKER_BYTES
+    let head_end = line.floor_char_boundary(kept * 65u64 / 100u64)
+    let tail_start = ceil_char_boundary(line, line.len() - (kept - kept * 65u64 / 100u64))
+    out.push_str(line[0u64..head_end])
+    out.push_str(" ...[omitted ")
+    out.push_u64(tail_start - head_end)
+    out.push_str(" bytes]... ")
+    out.push_str(line[tail_start..line.len()])
+}
+
+/// Cuts every line of `text` to `max_line_bytes`; `0` leaves lines alone.
+priv fn cap_line_widths(text: str, max_line_bytes: u64) -> str {
+    if max_line_bytes == 0u64 || text.len() <= max_line_bytes {
+        return text.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let at = 0u64
+    while at < text.len() {
+        let end = text.find_from("\n", at) ?? text.len()
+        push_capped_line(mut out, text[at..end], max_line_bytes)
+        if end < text.len() {
+            out.push_byte('\n')
+        }
+        at = end + 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Cuts lines to `max_line_bytes`, then drops the middle of what remains to fit `max_bytes`,
+/// markers included. Applying it again changes nothing.
+pub fn apply_output_budget(text: str, max_bytes: u64 = TOOL_OUTPUT_MAX_BYTES, max_line_bytes: u64 = 512u64) -> str {
+    let capped = cap_line_widths(text, max_line_bytes)
+    if capped.len() <= max_bytes {
+        return capped
+    }
+    if max_bytes < OMISSION_MARKER_BYTES * 2u64 {
+        return capped[0u64..capped.floor_char_boundary(max_bytes)].clone()
+    }
+    truncate_tool_output(capped, max_bytes - OMISSION_MARKER_BYTES)
+}
+
+/// The budget every fresh tool output passes, sequential or parallel, before the model, the event
+/// stream or a `StepStore` sees it. Many tools answer with one line of JSON (`doc_read`,
+/// `codemode`), where the line is the whole result, so only the total size limits those.
+priv fn budget_tool_output(raw: str) -> str {
+    let body = raw.trim()
+    let one_line_json = (body.starts_with("{") || body.starts_with("[")) && !body.contains("\n")
+    if one_line_json {
+        return apply_output_budget(raw, TOOL_OUTPUT_MAX_BYTES, 0u64)
+    }
+    apply_output_budget(raw)
+}
+
+/// Bounds a step saved before outputs had a budget, and leaves one saved since then unchanged.
+priv fn budget_replayed_output(saved: str) -> str {
+    apply_output_budget(saved, TOOL_OUTPUT_MAX_BYTES, 0u64)
+}
+
+priv fn run_one_tool(tc: ToolCall) -> str needs { ToolRunner } {
+    try {
+        ToolRunner.execute(tc)?
+    } catch {
+        ToolError { tool: _, message } => "error: ${message}"
+    }
+}
+
+priv fn run_tools_sequential(tcs: [ToolCall], phase: ToolPhase) -> ToolPhaseResult needs { ToolRunner, EventSink, StepStore, TurnControl } {
+    let out: Vec<Message> = Vec.with_capacity(tcs.len())
+    let durable_seq = phase.durable_seq
+    let cancelled = phase.cancelled
+    let diverged = phase.diverged
+    for tc in tcs {
+        cancelled = cancelled || TurnControl.is_cancelled() || EventSink.cancelled()
+        if cancelled {
+            // Providers reject a history in which a tool call has no result.
+            out.push(cancelled_tool_result(tc))
+            continue
+        }
+        match gate_tool_call(tc, phase) {
+            .Cancelled => {
+                cancelled = true
+                out.push(cancelled_tool_result(tc))
+            }
+            .Blocked { output } => {
+                emit_tool_finished(tc, output, true)
+                out.push(tool_message(tc, output))
+            }
+            .Run => {
+                let tool_seq = durable_seq
+                durable_seq += 1i64
+                let result = if load_memo(phase.workflow_id, tool_seq, tc.name, mut diverged) is .Some(memo_out) {
+                    budget_replayed_output(memo_out)
+                } else {
+                    let fresh_out = budget_tool_output(run_one_tool(tc))
+                    if !phase.workflow_id.is_empty() {
+                        StepStore.save_step(phase.workflow_id, tool_seq, tc.name, fresh_out)
+                    }
+                    fresh_out
+                }
+                emit_tool_finished(tc, result, false)
+                out.push(tool_message(tc, result))
+            }
+        }
+    }
+    ToolPhaseResult { messages: out, durable_seq: durable_seq, cancelled: cancelled, diverged: diverged }
+}
+
+priv fn run_into_slot(calls: [ToolCall], i: u64, slots: std.sync.Mutex<Vec<Option<Result<str, str>>>>) needs { ToolRunner } {
+    let res: Result<str, str> = try {
+        .Ok(ToolRunner.execute(calls[i])?)
+    } catch {
+        ToolError { tool: _, message } => .Err(message.clone())
+    }
+    slots.with { v => v.set(i, .Some(res.clone())) ?? () }
+}
+
+/// Runs every call at once, one worker each, and returns their results in `calls` order: worker
+/// `i` writes only slot `i`, so the order never depends on which call finishes first.
+pub fn execute_tool_batch_parallel(calls: [ToolCall]) -> Vec<Result<str, str>> needs { std.tasks.Tasks, ToolRunner } {
+    let n = calls.len()
+    let empty: Vec<Option<Result<str, str>>> = Vec.with_capacity(n)
+    for _ in 0..n {
+        empty.push(.None)
+    }
+    let slots = std.sync.Mutex.new(move empty)
+    std.tasks.parallel_for(n) { i => run_into_slot(calls, i, slots) }
+    let filled = std.sync.Mutex.into_inner(move slots)
+    let out: Vec<Result<str, str>> = Vec.with_capacity(n)
+    for slot in filled {
+        out.push(match slot {
+            .Some(r) => r.clone()
+            .None => .Err("tool did not run")
+        })
+    }
+    out
+}
+
+/// Where one call's answer comes from once the gate has run.
+priv enum ToolSlot {
+    Answered { output: str, blocked: bool }
+    Cancelled
+    Batched { seq: i64, index: u64 }
+}
+
+/// Tools that are read-only and safe to execute concurrently in a multi-tool batch.
+/// Mutating, interactive, or side-effecting tools run sequentially so they never race and so abort skips remaining calls.
+pub fn is_parallel_safe_tool(name: str) -> bool {
+    name == "read_file"
+        || name == "glob"
+        || name == "grep"
+        || name == "fuzzy_find"
+        || name == "unified_diff"
+        || name == "git_summary"
+        || name == "memory_search"
+        || name == "todo_read"
+        || name == "doc_read"
+        || name == "doc_list"
+        || name == "mcp_tool_search"
+        || name == "read_skill"
+        || name == "hashline_read"
+        || name == "syntax_search"
+        || name == "web_fetch"
+        || name == "web_search"
+}
+
+/// The end of the run of parallel-safe calls that starts at `from` (`from` itself when that call is a barrier).
+priv fn parallel_run_end(tcs: [ToolCall], from: u64) -> u64 {
+    let end = from
+    while end < tcs.len() && is_parallel_safe_tool(tcs[end].name) {
+        end += 1u64
+    }
+    end
+}
+
+/// Splits a step into maximal runs of read-only calls, each run concurrent, with every other call
+/// a barrier: it starts after all calls before it have finished and ends before any after it starts.
+priv fn run_tools_parallel(tcs: [ToolCall], phase: ToolPhase) -> ToolPhaseResult needs { std.tasks.Tasks, ToolRunner, EventSink, StepStore, TurnControl } {
+    let messages: Vec<Message> = Vec.with_capacity(tcs.len())
+    let at = 0u64
+    let durable_seq = phase.durable_seq
+    let cancelled = phase.cancelled
+    let diverged = phase.diverged
+    while at < tcs.len() {
+        let run_end = parallel_run_end(tcs, at)
+        let concurrent = run_end - at > 1u64
+        let end = if concurrent { run_end } else { at + 1u64 }
+        let segment = ToolPhase {
+            workflow_id: phase.workflow_id.clone(),
+            durable_seq: durable_seq,
+            plan_mode: phase.plan_mode,
+            approve_tools: phase.approve_tools,
+            cancelled: cancelled,
+            diverged: diverged,
+        }
+        let done = if concurrent {
+            run_read_only_batch(tcs[at..end], segment)
+        } else {
+            run_tools_sequential(tcs[at..end], segment)
+        }
+        durable_seq = done.durable_seq
+        cancelled = done.cancelled
+        diverged = done.diverged
+        messages.append_move(move done.messages)
+        at = end
+    }
+    ToolPhaseResult { messages: messages, durable_seq: durable_seq, cancelled: cancelled, diverged: diverged }
+}
+
+priv fn run_read_only_batch(tcs: [ToolCall], phase: ToolPhase) -> ToolPhaseResult needs { std.tasks.Tasks, ToolRunner, EventSink, StepStore, TurnControl } {
+    let durable_seq = phase.durable_seq
+    let cancelled = phase.cancelled
+    let diverged = phase.diverged
+    let slots: Vec<ToolSlot> = Vec.with_capacity(tcs.len())
+    let batch: Vec<ToolCall> = []
+    for tc in tcs {
+        cancelled = cancelled || TurnControl.is_cancelled() || EventSink.cancelled()
+        if cancelled {
+            slots.push(.Cancelled)
+            continue
+        }
+        match gate_tool_call(tc, phase) {
+            .Cancelled => {
+                cancelled = true
+                slots.push(.Cancelled)
+            }
+            .Blocked { output } => slots.push(.Answered { output: output.clone(), blocked: true })
+            .Run => {
+                let tool_seq = durable_seq
+                durable_seq += 1i64
+                if load_memo(phase.workflow_id, tool_seq, tc.name, mut diverged) is .Some(memo_out) {
+                    slots.push(.Answered { output: budget_replayed_output(memo_out), blocked: false })
+                } else {
+                    slots.push(.Batched { seq: tool_seq, index: batch.len() })
+                    batch.push(tc.clone())
+                }
+            }
+        }
+    }
+    let results: Vec<Result<str, str>> = if batch.len() > 1u64 {
+        execute_tool_batch_parallel(batch.view_of())
+    } else {
+        let one: Vec<Result<str, str>> = []
+        for tc in batch {
+            one.push(.Ok(run_one_tool(tc)))
+        }
+        one
+    }
+    let out: Vec<Message> = Vec.with_capacity(tcs.len())
+    for i in 0..tcs.len() {
+        let tc = tcs[i]
+        match slots[i] {
+            .Cancelled => out.push(cancelled_tool_result(tc))
+            .Answered { output, blocked } => {
+                emit_tool_finished(tc, output, blocked)
+                out.push(tool_message(tc, output))
+            }
+            .Batched { seq, index } => {
+                let raw = match results[index] {
+                    .Ok(text) => text.clone()
+                    .Err(message) => "error: ${message}"
+                }
+                let result = budget_tool_output(raw)
+                if !phase.workflow_id.is_empty() {
+                    StepStore.save_step(phase.workflow_id, seq, tc.name, result)
+                }
+                emit_tool_finished(tc, result, false)
+                out.push(tool_message(tc, result))
+            }
+        }
+    }
+    ToolPhaseResult { messages: out, durable_seq: durable_seq, cancelled: cancelled, diverged: diverged }
+}
+
+/// Official `blood bench` micro-benchmark: a 200 KiB log with some over-wide lines cut to budget.
+pub fn bench_apply_output_budget(mut b: std.perf.Bencher) -> u64 {
+    let short = "src/main.blood:42: let value = compute(input)\n"
+    let wide = "${"x".repeat(2000u64)}\n"
+    let log = "${short.repeat(40u64)}${wide}".repeat(50u64)
+    let acc = 0u64
+    while b.step() {
+        acc = acc.wrapping_add(apply_output_budget(log).len())
+    }
+    acc
 }

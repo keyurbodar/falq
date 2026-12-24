@@ -1,6 +1,7 @@
 .blood/
 target/
 bin/
+apps/falq-web/dist/
 *.md
 !README.md
 docs/

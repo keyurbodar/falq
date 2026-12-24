@@ -1,0 +1,516 @@
+/// Live delivery: SSE through `FalqExchange`, WebSocket framing, and `/ws` over a loopback socket.
+namespace falq
+
+priv struct LiveFixture {
+    pub db: std.sync.Shared<std.sync.Mutex<store.Store>>
+    pub hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>
+    pub terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>
+    pub subagents: std.sync.Shared<std.sync.Mutex<agent.SubagentHubState>>
+    pub limiter: ClientLimiter
+    pub cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>
+    pub m: FalqMetrics
+}
+
+priv fn LiveFixture.open() -> LiveFixture needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
+    let limiter = ClientLimiter.new(1000u64, 1000u64)?
+    errdefer { ClientLimiter.close(move limiter) }
+    let hub_raw = agent.EventHubState.new("epoch-live")?
+    let terms_raw = agent.TerminalHubState.new()?
+    let subagents_raw = agent.SubagentHubState.new(2u64)?
+    let db_raw = try { store.Store.open_memory()? } catch { _ => fail std.sys.IoError { kind: .Invalid, path: "store" } }
+    let db = std.sync.Shared.new_mutex<store.Store>(move db_raw)
+    errdefer { std.sync.Shared.release_mutex_with<store.Store>(move db, { move s => s.close() }) }
+    let hub = std.sync.Shared.new_mutex<agent.EventHubState>(move hub_raw)
+    errdefer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
+    let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(move terms_raw)
+    errdefer { std.sync.Shared.release_mutex<agent.TerminalHubState>(move terms) }
+    let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(move subagents_raw)
+    errdefer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
+    let fx = FalqRuntime.open(db, hub, subagents, "jwt", 2u64)?
+    let cell = fx.to_cell()
+    FalqRuntime.close(move fx)
+    LiveFixture {
+        db: move db,
+        hub: move hub,
+        terms: move terms,
+        subagents: move subagents,
+        limiter: move limiter,
+        cell: move cell,
+        m: FalqMetrics.new(),
+    }
+}
+
+priv fn LiveFixture.close(move f: LiveFixture) needs { std.sys.Fs, pty.PtySys, std.os.Libc } {
+    let LiveFixture { db, hub, terms, subagents, limiter, cell, m } = move f
+    FalqRuntime.close_cell(move cell)
+    std.sync.Shared.release_mutex_with<store.Store>(move db, { move s => s.close() })
+    std.sync.Shared.release_mutex<agent.EventHubState>(move hub)
+    std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, { move t => t.close_all() })
+    std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents)
+    ClientLimiter.close(move limiter)
+    FalqMetrics.close(move m)
+}
+
+/// Streams two text deltas, the way a live provider does.
+priv layer TwoDeltaLlm: agent.Llm {
+    fn complete(_model: str, _system_prompt: str, _messages: [agent.Message], on_delta: agent.LlmDelta -> bool) -> agent.LlmReply fails { agent.LlmError } {
+        for part in ["hel", "lo"] {
+            if !on_delta(.Text(part.clone())) {
+                fail agent.turn_cancelled()
+            }
+        }
+        agent.LlmReply { text: "hello", thinking: "", tool_calls: [], usage: agent.TokenUsage { input_tokens: 3i64, output_tokens: 2i64, cost_micro_usd: 7i64 } }
+    }
+}
+
+/// Streams until its turn is cancelled.
+priv layer EndlessLlm: agent.Llm needs { std.sys.Clock } {
+    fn complete(_model: str, _system_prompt: str, _messages: [agent.Message], on_delta: agent.LlmDelta -> bool) -> agent.LlmReply fails { agent.LlmError } {
+        while on_delta(.Text("x")) {
+            std.sys.Clock.sleep(std.time.millis(5i64))
+        }
+        fail agent.turn_cancelled()
+    }
+}
+
+/// The queued SSE frames as `event#id`, in order.
+priv fn drained() -> str needs { http.SseHub } {
+    let out: Vec<str> = []
+    for d in http.SseHub.drain_pending() {
+        out.push("${d.frame.event}#${d.frame.id}")
+    }
+    std.text.join(out, " ")
+}
+
+priv fn stream_req(target: str) -> http.TestReq {
+    http.TestReq.get(target).bearer("key")
+}
+
+test "FalqExchange streams live turns over SSE, resumes from Last-Event-ID, resets stale epochs, and unsubscribes on close" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks } {
+        let f = LiveFixture.open()?
+        defer { f.close() }
+        provide {
+            http.SseHub.Memory(http.SseHubConfig {}),
+            agent.LiveFanout.None,
+            agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None,
+            agent.McpTools.None,
+            agent.Embedder.None,
+            TwoDeltaLlm,
+            MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), "jwt", f.hub, f.terms, f.subagents, f.cell),
+            FalqApi.App,
+            WsAcceptor.None,
+            http.Exchange.FromApp,
+            FalqExchange("key", "jwt", f.limiter, f.hub, f.m),
+        } {
+            let srv = http.TestServer.new()?
+            let closed = http.RequestMeta {}
+            assert srv.get("/api/v1/threads/t1/stream").status == 401u16
+            assert srv.get("/no/such/route").status == 401u16
+            assert srv.call(stream_req("/no/such/route")).status == 404u16
+            assert http.SseHub.subscriber_count("thread:t1") == 0u64
+
+            // Both streams are open before the turn runs, so every frame arrives live.
+            let opened = srv.call(stream_req("/api/v1/threads/t1/stream"))
+            assert opened.status == 200u16
+            assert opened.content_type() == .Some("text/event-stream")
+            assert opened.header("X-Falq-Epoch") == .Some("epoch-live")
+            assert srv.call(stream_req("/api/v1/events/stream")).status == 200u16
+            assert http.SseHub.subscriber_count("thread:t1") == 1u64
+            assert drained() == ""
+            let sent = FalqApi.send_turn("t1", SendRequest { prompt: "hi", op_id: "op-1", sync: true }, .None, .None)
+            assert sent.ok && sent.text == "hello"
+            assert drained() == "text_delta#1 text_delta#2 turn_finished#3 turn_settled#4 turn_settled#1"
+
+            http.Exchange.on_close(closed, .PeerClosed)
+            assert http.SseHub.subscriber_count("thread:t1") == 0u64
+            assert http.SseHub.subscriber_count("app:events") == 0u64
+
+            // Resuming replays only what was missed; app events go live only unless asked to resume.
+            let _ = srv.call(stream_req("/api/v1/threads/t1/stream").header("Last-Event-ID", "2").header("X-Falq-Epoch", "epoch-live"))
+            assert drained() == "turn_finished#3 turn_settled#4"
+            http.Exchange.on_close(closed, .PeerClosed)
+            let _ = srv.call(stream_req("/api/v1/events/stream"))
+            assert drained() == ""
+            http.Exchange.on_close(closed, .PeerClosed)
+            let _ = srv.call(stream_req("/api/v1/events/stream").header("Last-Event-ID", "0"))
+            assert drained() == "turn_settled#1"
+            http.Exchange.on_close(closed, .PeerClosed)
+
+            // A position from another process, named by epoch or by an impossible offset, starts over.
+            for (id, epoch) in [("2", "epoch-old"), ("99", "")] {
+                let _ = srv.call(stream_req("/api/v1/threads/t1/stream").header("Last-Event-ID", id).header("X-Falq-Epoch", epoch))
+                assert drained() == "epoch_reset# text_delta#1 text_delta#2 turn_finished#3 turn_settled#4"
+                http.Exchange.on_close(closed, .PeerClosed)
+            }
+        }
+    }
+}
+
+priv fn ws_req(token: str) -> http.TestReq {
+    http.TestReq.get("/ws")
+        .header("Upgrade", "websocket")
+        .header("Connection", "keep-alive, Upgrade")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .header("Sec-WebSocket-Protocol", "falq.v1, falq.bearer.${token}")
+}
+
+test "/ws answers the RFC 6455 handshake, and refuses bad tokens, plain requests and cross-origin pages" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks } {
+        let f = LiveFixture.open()?
+        defer { f.close() }
+        provide {
+            http.SseHub.None,
+            agent.LiveFanout.None,
+            agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None,
+            agent.McpTools.None,
+            agent.Embedder.None,
+            TwoDeltaLlm,
+            MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), "jwt", f.hub, f.terms, f.subagents, f.cell),
+            FalqApi.App,
+            WsAcceptor.None,
+            http.Exchange.FromApp,
+        } {
+            provide { FalqExchange("key", "jwt", f.limiter, f.hub, f.m) } {
+                let srv = http.TestServer.new()?
+                let ok = srv.call(ws_req("key"))
+                assert ok.status == 101u16
+                assert ok.header("Sec-WebSocket-Accept") == .Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+                assert ok.header("Sec-WebSocket-Protocol") == .Some("falq.v1")
+                assert srv.call(ws_req("wrong")).status == 401u16
+                // The subprotocol token is only for sockets.
+                assert srv.call(http.TestReq.get("/api/v1/threads").header("Sec-WebSocket-Protocol", "falq.bearer.key")).status == 401u16
+                assert srv.call(stream_req("/ws")).status == 426u16
+            }
+            provide { FalqExchange("", "jwt", f.limiter, f.hub, f.m) } {
+                let srv = http.TestServer.new()?
+                assert srv.call(ws_req("").host("127.0.0.1:4243").header("Origin", "https://evil.example")).status == 403u16
+                assert srv.call(ws_req("").host("127.0.0.1:4243").header("Origin", "http://127.0.0.1:4243")).status == 101u16
+            }
+        }
+    }
+}
+
+priv const MASK: [u8; 4] = [7u8, 1u8, 9u8, 3u8]
+
+priv fn client_frame(mut into: std.bytes.Bytes, fin: bool, opcode: u8, payload: [u8]) {
+    http.ws_encode_frame_into(mut into, fin, opcode, payload, .Some(MASK))
+}
+
+/// The close code queued in `tx`, or 0.
+priv fn close_code(tx: std.bytes.Bytes) -> u16 {
+    if http.ws_decode_frame(tx.view_of(), 1024u64) is .Frame { frame, .. } && frame.opcode == http.WS_OPCODE_CLOSE {
+        return frame.payload[0].to_u16() * 256u16 + frame.payload[1].to_u16()
+    }
+    0u16
+}
+
+test "WsSession joins fragments byte by byte, answers pings in between, and closes on protocol errors" {
+    let wire = std.bytes.Bytes.new()
+    client_frame(mut wire, false, http.WS_OPCODE_TEXT, b"h\xc3")
+    client_frame(mut wire, true, http.WS_OPCODE_PING, "p")
+    client_frame(mut wire, true, http.WS_OPCODE_CONTINUATION, b"\xa9!")
+    client_frame(mut wire, true, http.WS_OPCODE_TEXT, "two")
+    let s = WsSession.new(std.bytes.Bytes.new())
+    let tx = std.bytes.Bytes.new()
+    let got: Vec<str> = []
+    for i in 0u64..wire.len() {
+        s.receive(wire.view_range(i, i + 1u64))
+        for m in s.drain(mut tx) {
+            got.push(m.clone())
+        }
+    }
+    assert got == ["hé!", "two"]
+    assert tx.view_of() == http.ws_encode_frame(true, http.WS_OPCODE_PONG, "p", .None).view_of()
+    assert !s.is_closing()
+
+    let big = Vec.filled<u8>(WS_MAX_MESSAGE / 2u64 + 1u64, 97u8)
+    let cases: Vec<(u16, std.bytes.Bytes)> = []
+    let unmasked = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, "x", .None)
+    cases.push((http.WS_CLOSE_PROTOCOL_ERROR, unmasked))
+    let orphan = std.bytes.Bytes.new()
+    client_frame(mut orphan, true, http.WS_OPCODE_CONTINUATION, "x")
+    cases.push((http.WS_CLOSE_PROTOCOL_ERROR, orphan))
+    let interleaved = std.bytes.Bytes.new()
+    client_frame(mut interleaved, false, http.WS_OPCODE_TEXT, "x")
+    client_frame(mut interleaved, true, http.WS_OPCODE_TEXT, "y")
+    cases.push((http.WS_CLOSE_PROTOCOL_ERROR, interleaved))
+    let binary = std.bytes.Bytes.new()
+    client_frame(mut binary, true, http.WS_OPCODE_BINARY, "x")
+    cases.push((http.WS_CLOSE_UNSUPPORTED_DATA, binary))
+    let bad_text = std.bytes.Bytes.new()
+    client_frame(mut bad_text, false, http.WS_OPCODE_TEXT, b"\xc3")
+    client_frame(mut bad_text, true, http.WS_OPCODE_CONTINUATION, "x")
+    cases.push((http.WS_CLOSE_INVALID_PAYLOAD, bad_text))
+    let too_big = std.bytes.Bytes.new()
+    client_frame(mut too_big, false, http.WS_OPCODE_TEXT, big.view_of())
+    client_frame(mut too_big, true, http.WS_OPCODE_CONTINUATION, big.view_of())
+    cases.push((http.WS_CLOSE_MESSAGE_TOO_BIG, too_big))
+    let goodbye = std.bytes.Bytes.new()
+    client_frame(mut goodbye, true, http.WS_OPCODE_CLOSE, b"\x0f\xa0")
+    client_frame(mut goodbye, true, http.WS_OPCODE_TEXT, "ignored after close")
+    cases.push((4000u16, goodbye))
+    for (want, bytes) in cases {
+        let one = WsSession.new(bytes.clone())
+        let out = std.bytes.Bytes.new()
+        assert one.drain(mut out).is_empty()
+        assert one.is_closing()
+        assert close_code(out) == want
+    }
+}
+
+test "EventHubState gives a thread one turn at a time, ignores stale tickets, and reports trimmed history" {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None } {
+        let st = agent.EventHubState.new("e")?
+        let first = st.begin_turn("t") ?? 0u64
+        assert first != 0u64 && st.begin_turn("t") is .None
+        assert !st.request_cancel("other") && st.request_cancel("t") && st.is_cancelled("t")
+        st.end_turn("t", first)
+        let second = st.begin_turn("t") ?? 0u64
+        assert second != first && !st.is_cancelled("t")
+        // The first turn's late cleanup must not release the second turn's claim.
+        st.end_turn("t", first)
+        assert st.begin_turn("t") is .None
+        st.stop()
+        assert st.is_cancelled("t") && st.begin_turn("new") is .None
+
+        let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e")?)
+        defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
+        for _ in 0u64..4097u64 {
+            agent.publish_live(hub, "thread:g", "e", "{}")
+        }
+        let missed = std.sync.Shared.with_mutex<agent.EventHubState, agent.Catchup>(hub, { mut s =>
+            s.catch_up("thread:g", 5u64, "e")
+        })
+        assert !missed.recovered && missed.offset == 4097u64
+        assert missed.frames[0].event == "history_gap" && missed.frames[0].data == "{\"after\":5,\"resumes_at\":2049}"
+        assert missed.frames.len() == 2050u64 && missed.frames[2049].offset == 4097u64
+    }
+}
+
+/// The next text message, skipping keep-alives.
+priv fn next_text(mut c: http.WsConn, deadline: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { http.WsConnError } {
+    loop {
+        match c.next_event(deadline)? {
+            .Some(.Message(.Text(t))) => return t
+            .Some(.Closed(_)) | .None => return "closed"
+            _ => ()
+        }
+    }
+}
+
+/// One `/ws` client session against the server on `port`; answers what went wrong, or "".
+priv fn ws_script(port: u16) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let dl = http.read_deadline(std.sys.Clock.now(), 10_000u64)
+    let cfg = http.WsDialConfig { allow_insecure: true, allow_private_ips: true, connect_timeout_ms: 5_000u64 }
+    try {
+        let c = http.WsConn.connect("ws://127.0.0.1:${port}/ws", [("X-Falq-Token", "key")], .Some("falq.v1"), cfg)?
+        defer { c.close(http.WsClose.normal(), 1_000u64) }
+        let steps: Vec<(str, str)> = [
+            ("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}", "{\"jsonrpc\":\"2.0\",\"result\":{\"pong\":true},\"id\":1}"),
+            ("{\"jsonrpc\":\"2.0\",\"id\":\"s\",\"method\":\"subscribe\",\"params\":{\"channel\":\"thread:w\"}}", "{\"jsonrpc\":\"2.0\",\"result\":{\"channel\":\"thread:w\",\"epoch\":\"epoch-live\",\"offset\":0,\"recovered\":true},\"id\":\"s\"}"),
+            ("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"subscribe\",\"params\":{\"channel\":\"secrets\"}}", "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32602,\"message\":\"unknown channel\"},\"id\":2}"),
+            ("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"nope\"}", "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32601,\"message\":\"Method not found\"},\"id\":3}"),
+            ("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"session.snapshot\",\"params\":{\"thread_id\":\"none\"}}", "{\"jsonrpc\":\"2.0\",\"result\":${std.json.encode(ThreadSessionReply { found: false, thread_id: "none" })},\"id\":6}"),
+            ("not json", "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32700,\"message\":\"Parse error\"},\"id\":null}"),
+        ]
+        for (say, want) in steps {
+            c.send_text(say, dl)?
+            let got = next_text(mut c, dl)?
+            if got != want {
+                return "sent ${say} got ${got}"
+            }
+        }
+        // The turn runs on a worker until it is aborted, so chat.send replies "queued" at once and deltas arrive live.
+        c.send_text("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"chat.send\",\"params\":{\"thread_id\":\"w\",\"prompt\":\"go\",\"op_id\":\"w1\"}}", dl)?
+        let queued = false
+        let saw_d1 = false
+        let saw_d2 = false
+        while !(queued && saw_d1 && saw_d2) {
+            let got = next_text(mut c, dl)?
+            if got == "closed" {
+                return "closed before live deltas arrived"
+            }
+            queued = queued || (got.contains("\"phase\":\"queued\"") && got.ends_with("\"id\":4}"))
+            saw_d1 = saw_d1 || got.contains("\"offset\":1,\"event\":\"text_delta\",\"data\":{\"text\":\"x\"}")
+            saw_d2 = saw_d2 || got.contains("\"offset\":2,\"event\":\"text_delta\"")
+        }
+        c.send_text("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"chat.abort\",\"params\":{\"thread_id\":\"w\"}}", dl)?
+        let aborted = false
+        let settled = false
+        while !(aborted && settled) {
+            let got = next_text(mut c, dl)?
+            if got == "closed" {
+                return "closed before the turn ended"
+            }
+            aborted = aborted || (got.contains("\"ok\":true") && got.ends_with("\"id\":5}"))
+            settled = settled || (got.contains("\"event\":\"turn_settled\"") && got.contains("\"phase\":\"cancelled\""))
+        }
+        // Another connection resumes in the middle of the same channel.
+        let c2 = http.WsConn.connect("ws://127.0.0.1:${port}/ws", [("X-Falq-Token", "key")], .None, cfg)?
+        defer { c2.close(http.WsClose.normal(), 1_000u64) }
+        c2.send_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"subscribe\",\"params\":{\"channel\":\"thread:w\",\"offset\":1,\"epoch\":\"epoch-live\"}}", dl)?
+        let head = next_text(mut c2, dl)?
+        let resumed = next_text(mut c2, dl)?
+        if !head.contains("\"recovered\":true") || !resumed.contains("\"offset\":2,") {
+            return "resume got ${head} then ${resumed}"
+        }
+        ""
+    } catch {
+        err => {
+            let msg = ""
+            err.show(mut msg)
+            msg
+        }
+    }
+}
+
+test "/ws serves JSON-RPC, live turns, abort and offset recovery over a loopback socket" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks, http.LiteralLookup } {
+        let f = LiveFixture.open()?
+        defer { f.close() }
+        let port = WsPort.new()
+        defer { port.close() }
+        let (srv, server) = http.BoundServer.bind(http.ServerConfig { drain_ms: 500u64 })?
+        defer { server.release() }
+        let tcp_port = srv.port()
+        provide {
+            http.SseHub.None,
+            FalqFanout(server, port),
+            agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None,
+            agent.McpTools.None,
+            agent.Embedder.None,
+            EndlessLlm,
+            MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), "jwt", f.hub, f.terms, f.subagents, f.cell),
+        } {
+            let problem = scope {
+                let t_turns = fork { turn_worker_task(f.cell, 2u64) }
+                let t_ws = fork { (try run_ws_loop(port, f.hub, f.limiter, f.m)).is_ok() }
+                let t_job = fork { run_ws_jobs(port) }
+                let t_client = fork {
+                    let out = ws_script(tcp_port)
+                    let fx = FalqRuntime.from_cell(f.cell)
+                    fx.turns.stop()
+                    FalqRuntime.close(move fx)
+                    port.stop()
+                    server.shutdown()
+                    out
+                }
+                let served = provide {
+                    http.WorkerLane.None,
+                    http.PipeLane.None,
+                    http.Ticker.None,
+                    FalqApi.App,
+                    http.Exchange.FromApp,
+                    WsAcceptor.Port(port),
+                    FalqExchange("key", "jwt", f.limiter, f.hub, f.m),
+                } {
+                    let ran: Option<()> = try srv.run()
+                    ran is .Some(_)
+                }
+                let said = std.tasks.Task.join_ok(move t_client)
+                std.tasks.Task.join_ok(move t_turns)
+                std.tasks.Task.join_ok(move t_job)
+                let looped = std.tasks.Task.join_ok(move t_ws)
+                if served && looped { said } else { "server or socket loop failed; client said: ${said}" }
+            }
+            assert problem == ""
+        }
+    }
+}
+
+/// Has one idle session for every thread it is asked about.
+priv layer OneIdleSession: agent.AcpSessions {
+    fn checkout(_thread_id: str, _harness: str) -> Option<u64> { .None }
+    fn checkin(_thread_id: str, _harness: str, _handle: u64) {}
+    fn close_thread(_thread_id: str) {}
+    fn list_snapshots(thread_id: str) -> Vec<agent.AcpSessionSnapshot> {
+        [agent.AcpSessionSnapshot { session_id: "acp-${thread_id}", mode: "plan" }]
+    }
+}
+
+priv fn answer_text(req: http.ClientRequest) -> str needs { http.Client } {
+    let r = try http.Client.execute(req)
+    if r is .Ok(resp) { std.text.from_utf8_slice(resp.body.view_of()) ?? "" } else { "no answer" }
+}
+
+/// Starts a turn that never ends and holds the only shared worker until it is aborted; answers what went wrong, or "".
+priv fn abort_while_busy(port: u16) -> str needs { std.sys.Clock, std.tasks.Tasks, http.Client } fails { http.InvalidHeader } {
+    let base = "http://127.0.0.1:${port}/api/v1/threads/w"
+    let send = http.ClientRequest.post("${base}/send").with_header("X-Falq-Token", "key")?.with_json(SendRequest { prompt: "go", op_id: "b1", sync: true })
+    let abort = http.ClientRequest.post("${base}/abort").with_header("X-Falq-Token", "key")?
+    scope {
+        let t_send = fork { answer_text(send) }
+        let aborted = ""
+        let tries: u64 = 0u64
+        while !aborted.contains("\"ok\":true") && tries < 300u64 {
+            std.sys.Clock.sleep(std.time.millis(10i64))
+            aborted = answer_text(abort)
+            tries += 1u64
+        }
+        let sent = std.tasks.Task.join_ok(move t_send)
+        if tries < 300u64 && sent.contains("cancelled") { "" } else { "abort: ${aborted}; send: ${sent}" }
+    }
+}
+
+test "an abort gets through while turns hold every shared worker, and the reactor holds no handlers" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks, http.LiteralLookup } {
+        let f = LiveFixture.open()?
+        defer { f.close() }
+        let work = http.WorkerPool.new(http.WorkerConfig { workers: 1u64 })?
+        defer { work.release() }
+        let control = http.WorkerPool.new(http.WorkerConfig { workers: 1u64 })?
+        defer { control.release() }
+        let (srv, server) = http.BoundServer.bind(http.ServerConfig { drain_ms: 500u64 })?
+        defer { server.release() }
+        let tcp_port = srv.port()
+        provide {
+            http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, OneIdleSession, agent.AcpTerminalBridge.None, agent.McpTools.None, WebTools.None, agent.Embedder.None,
+            EndlessLlm, MockTurnTools, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), "jwt", f.hub, f.terms, f.subagents, f.cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
+            FalqWorker,
+        } {
+            let problem = scope {
+                let t_work = fork { work.run() }
+                let t_control = fork { control.run() }
+                let t_turns = fork { turn_worker_task(f.cell, 1u64) }
+                let t_client = fork {
+                    let out = abort_while_busy(tcp_port) ?? "bad header"
+                    if !answer_text(http.ClientRequest.get("http://127.0.0.1:${tcp_port}/api/v1/health")).contains("falq-blood") {
+                        out = "${out}; no health"
+                    }
+                    let fx = FalqRuntime.from_cell(f.cell)
+                    fx.turns.stop()
+                    FalqRuntime.close(move fx)
+                    server.shutdown()
+                    out
+                }
+                let ran: Option<()> = provide {
+                    FalqLanes(control, work), http.PipeLane.None, http.Ticker.None, FalqRouteTable, FalqEdge,
+                    http.Exchange.FromApp, WsAcceptor.None, FalqExchange("key", "jwt", f.limiter, f.hub, f.m),
+                } { try srv.run() }
+                let said = std.tasks.Task.join_ok(move t_client)
+                work.close()
+                control.close()
+                std.tasks.Task.join_ok(move t_work)
+                std.tasks.Task.join_ok(move t_control)
+                std.tasks.Task.join_ok(move t_turns)
+                if ran is .Some(_) { said } else { "server failed; client said: ${said}" }
+            }
+            assert problem == ""
+            let held = FalqApi.get_thread_session("w").acp_sessions
+            assert held.len() == 1u64 && held[0].session_id == "acp-w"
+        }
+    }
+}

@@ -1,0 +1,200 @@
+/// Syntax-aware code search on Blood's native `pkg/syntax` lexer: matches can be limited to code, comments,
+/// strings, or declarations, so a hit in a comment never passes for a hit in code.
+namespace agent
+
+@derive(std.Json, Eq, Show)
+pub struct SyntaxMatch {
+    pub path: str
+    pub line: u64
+    pub col: u64
+    pub kind: str
+    pub text: str
+}
+
+/// Which spans `search_syntax_in_text` looks in; `parse`/`name` use `code`, `comment`, `string` and `symbol`.
+@derive(std.Json, Eq, Show, Copy)
+pub enum SyntaxSearchMode {
+    Code,
+    Comment,
+    StringLit,
+    Symbol,
+}
+
+pub fn SyntaxSearchMode.parse(name: str) -> Option<SyntaxSearchMode> {
+    match name {
+        "code" => .Some(.Code),
+        "comment" => .Some(.Comment),
+        "string" => .Some(.StringLit),
+        "symbol" => .Some(.Symbol),
+        _ => .None,
+    }
+}
+
+pub fn SyntaxSearchMode.name(mode: SyntaxSearchMode) -> str {
+    match mode {
+        .Code => "code",
+        .Comment => "comment",
+        .StringLit => "string",
+        .Symbol => "symbol",
+    }
+}
+
+priv const SYNTAX_CLASS_CODE: u8 = 0u8
+priv const SYNTAX_CLASS_COMMENT: u8 = 1u8
+priv const SYNTAX_CLASS_STRING: u8 = 2u8
+
+/// The `syntax.start` language for `path`'s extension, or `""` when the extension is not searched.
+/// Go lexes as C (same comments and strings); TOML and YAML lex as Python (`#` comments, quoted strings).
+pub fn language_for_path(path: str) -> str {
+    match std.path.extension(path) ?? "" {
+        "blood" => "blood",
+        "rs" => "rust",
+        "go" => "c",
+        "ts" | "mts" | "cts" => "typescript",
+        "tsx" | "jsx" => "tsx",
+        "js" | "mjs" | "cjs" => "javascript",
+        "py" => "python",
+        "c" => "c",
+        "h" => "c",
+        "sh" => "bash",
+        "json" => "json",
+        "toml" => "python",
+        "yaml" => "python",
+        "yml" => "python",
+        "md" => "markdown",
+        _ => "",
+    }
+}
+
+priv fn syntax_class_at(spans: [syntax.Span], pos: u64) -> u8 {
+    for s in spans {
+        if pos >= s.start && pos < s.end {
+            return match s.tone {
+                .Comment => SYNTAX_CLASS_COMMENT,
+                .StringLit => SYNTAX_CLASS_STRING,
+                _ => SYNTAX_CLASS_CODE,
+            }
+        }
+    }
+    SYNTAX_CLASS_CODE
+}
+
+priv fn syntax_range_is(spans: [syntax.Span], from: u64, to: u64, class: u8) -> bool {
+    for p in from..to {
+        if syntax_class_at(spans, p) != class {
+            return false
+        }
+    }
+    true
+}
+
+priv fn syntax_is_ident_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+/// Matches of `query` in `content` (lexed as `path`'s language) by `mode`: `code` skips comments and strings,
+/// `comment` and `string` look only inside those, `symbol` lists declarations whose name contains `query`
+/// (all of them when `query` is empty). At most `limit` matches (0 = 100); lines and columns count from 1.
+pub fn search_syntax_in_text(path: str, content: str, query: str, mode: SyntaxSearchMode = .Code, limit: u64 = 100u64) -> Vec<SyntaxMatch> {
+    let lim: u64 = if limit == 0u64 { 100u64 } else { limit }
+    let out: Vec<SyntaxMatch> = []
+    if mode == .Symbol {
+        return matching_symbols(path, content, query, outline_source(path, content), lim)
+    }
+    let kind_name = mode.name()
+    if query.is_empty() {
+        return out
+    }
+    let class: u8 = match mode {
+        .Comment => SYNTAX_CLASS_COMMENT,
+        .StringLit => SYNTAX_CLASS_STRING,
+        _ => SYNTAX_CLASS_CODE,
+    }
+    let lexer = syntax.start(language_for_path(path))
+    let spans: Vec<syntax.Span> = []
+    let lines = content.split("\n")
+    for li in 0u64..lines.len() {
+        if out.len() >= lim {
+            break
+        }
+        let raw = lines[li]
+        let line: str = if raw.ends_with("\r") { raw[0u64..raw.len() - 1u64].clone() } else { raw.clone() }
+        spans.clear()
+        syntax.lex_line(mut lexer, line, mut spans)
+        loop (from: u64 = 0u64) {
+            if from + query.len() > line.len() || out.len() >= lim {
+                break
+            }
+            let p = line.find_from(query, from) ?? line.len()
+            if p >= line.len() {
+                break
+            }
+            if syntax_range_is(spans.view_of(), p, p + query.len(), class) {
+                out.push(SyntaxMatch { path: path.clone(), line: li + 1u64, col: p + 1u64, kind: kind_name.clone(), text: line.trim() })
+            }
+            continue(p + query.len())
+        }
+    }
+    out
+}
+
+/// The first `limit` of `symbols` whose name contains `query`, each with its line of `content`.
+priv fn matching_symbols(path: str, content: str, query: str, symbols: [AstSymbol], limit: u64) -> Vec<SyntaxMatch> {
+    let lines = content.split("\n")
+    let out: Vec<SyntaxMatch> = []
+    for s in symbols {
+        if out.len() >= limit {
+            break
+        }
+        if s.name.contains(query) {
+            out.push(SyntaxMatch { path: path.clone(), line: s.start_line, col: s.col, kind: s.kind.clone(), text: lines[s.start_line - 1u64].trim() })
+        }
+    }
+    out
+}
+
+/// `search_syntax_in_text` over every searchable workspace file under `dir` (`.gitignore`-aware; an empty `dir`
+/// means `.`), up to `limit` matches in all (0 = 100). `mode` is a `SyntaxSearchMode` name; `symbol` parses the
+/// languages whose grammar is installed under `dir` or the working directory.
+pub fn run_syntax_search_in(dir: str, query: str, mode: str = "code", limit: u64 = 100u64) -> Vec<SyntaxMatch> needs { std.sys.Fs } fails { ToolError } {
+    let .Some(parsed) = SyntaxSearchMode.parse(mode) else {
+        fail ToolError { tool: "syntax_search", message: "unknown mode `${mode}` (expected code, comment, string or symbol)" }
+    }
+    let root: str = if dir.is_empty() { "." } else { dir.clone() }
+    let exists = std.sys.Fs.exists(root) ?? false
+    if !exists {
+        fail ToolError { tool: "syntax_search", message: "directory not found: ${root}" }
+    }
+    let lim: u64 = if limit == 0u64 { 100u64 } else { limit }
+    let out: Vec<SyntaxMatch> = []
+    let grammar_dirs = default_grammar_dirs()
+    grammar_dirs.push("${root}/.falq/grammars")
+    let grammars: Map<str, Option<tree_sitter.Language>> = Map.new()
+    for f in walk_workspace_files(root, 4000u64) {
+        if out.len() >= lim {
+            break
+        }
+        if language_for_path(f).is_empty() {
+            continue
+        }
+        let content = std.sys.Fs.read_text(f) catch {
+            std.sys.IoError { .. } => continue
+            std.Malformed { .. } => continue
+        }
+        if parsed == .Symbol {
+            let ext = std.path.extension(f) ?? ""
+            if !grammars.contains(ext) {
+                grammars.insert(ext.clone(), find_grammar(f, grammar_dirs)?)
+            }
+            if grammars.get_view(ext) is .Some(grammar) {
+                let symbols = source_symbols(f, content, grammar)
+                out.append_move(matching_symbols(f, content, query, symbols, lim - out.len()))
+            }
+            continue
+        }
+        for m in search_syntax_in_text(f, content, query, parsed, lim - out.len()) {
+            out.push(m.clone())
+        }
+    }
+    out
+}

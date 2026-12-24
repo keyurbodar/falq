@@ -1,0 +1,717 @@
+/// The subcommands of `falq` besides `serve`, `bench` and `doctor`. Each handler takes the arguments
+/// after its subcommand word and answers the process exit status.
+namespace falq
+
+priv fn cli_cwd() -> str needs { std.sys.Env } {
+    std.sys.Env.var("PWD") ?? "."
+}
+
+priv fn cli_home() -> str needs { std.sys.Env } {
+    std.sys.Env.var("HOME") ?? ""
+}
+
+priv fn cli_has_flag(args: [str], flag: str) -> bool {
+    for a in args {
+        if a == flag {
+            return true
+        }
+    }
+    false
+}
+
+/// The arguments that are not `--flags`, in order.
+priv fn cli_positionals(args: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in args {
+        if !a.starts_with("--") {
+            out.push(a.clone())
+        }
+    }
+    out
+}
+
+/// Writes `text` to stdout; `false` when stdout is gone.
+priv fn cli_print(text: str) -> bool needs { std.sys.Stdio } {
+    (try std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())).is_ok()
+}
+
+priv fn cli_status(ok: bool) -> u8 {
+    if ok { 0u8 } else { 1u8 }
+}
+
+priv fn cli_usage(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+    2u8
+}
+
+priv fn cli_pretty_json(json: str) -> str {
+    std.json.format_pretty(json) ?? json
+}
+
+priv fn redact_secret(s: str) -> str {
+    if s.is_empty() { "" } else { "<redacted>" }
+}
+
+/// Settings may hold tokens, so only whether there are any is shown.
+priv fn redact_settings(settings_json: str) -> str {
+    if settings_json == "{}" { "{}" } else { "<redacted>" }
+}
+
+/// `cfg` with API keys, extension settings and the server access key replaced, for printing.
+priv fn redact_config(cfg: store.Config) -> store.Config {
+    let out = cfg.clone()
+    let providers: Map<str, store.ProviderConfig> = Map.new()
+    for id in cfg.providers.keys_view() {
+        if cfg.providers.lookup_str(id) is .Some(p) {
+            let q = p.clone()
+            q.api_key = redact_secret(p.api_key)
+            providers.insert(id.clone(), q)
+        }
+    }
+    out.providers = providers
+    let settings: Map<str, store.ExtensionSettingsConfig> = Map.new()
+    for id in cfg.extensions.per_extension.keys_view() {
+        if cfg.extensions.per_extension.lookup_str(id) is .Some(e) {
+            settings.insert(id.clone(), store.ExtensionSettingsConfig { enabled: e.enabled, settings_json: redact_settings(e.settings_json) })
+        }
+    }
+    out.extensions.per_extension = settings
+    out.server.access_key = redact_secret(cfg.server.access_key)
+    out
+}
+
+priv fn render_config_text(cfg: store.Config) -> str {
+    let s = "data_dir = ${cfg.data_dir}\n"
+    s.push("server.bind = ${cfg.server.bind}\n")
+    if !cfg.server.domain.is_empty() {
+        s.push("server.domain = ${cfg.server.domain}\n")
+    }
+    s.push("agent.default_model = ${cfg.agent.default_model}\n")
+    if !cfg.agent.fallback_models.is_empty() {
+        s.push("agent.fallback_models = ${std.text.join(cfg.agent.fallback_models, ", ")}\n")
+    }
+    s.push("agent.approval_mode = ${cfg.agent.approval_mode}\n")
+    s.push("agent.max_subagents = ${cfg.agent.max_subagents}\n")
+    s.push("agent.max_tool_steps = ${cfg.agent.max_tool_steps}\n")
+    for id in cfg.providers.keys_view() {
+        if cfg.providers.lookup_str(id) is .Some(p) {
+            let key = if p.api_key.is_empty() { "unset" } else { "set" }
+            let kind = if p.kind.is_empty() { "auto" } else { p.kind.clone() }
+            let base = if p.base_url.is_empty() { store.known_provider_base_url(id) } else { p.base_url.clone() }
+            s.push("provider ${id}: kind=${kind} base_url=${base} api_key=${key}\n")
+        }
+    }
+    for id in cfg.harnesses.keys_view() {
+        if cfg.harnesses.lookup_str(id) is .Some(h) {
+            s.push("harness ${id}: driver=${h.driver} command=${h.command} enabled=${h.enabled}\n")
+        }
+    }
+    s
+}
+
+/// The merged `~/.falq`, `<cwd>/.falq` and `$FALQ_CONFIG` config, or `.None` after reporting why it
+/// failed to load.
+priv fn cli_load_config() -> Option<store.Config> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    try {
+        .Some(store.Config.load_layered(cli_cwd(), falq_config_path())?)
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("falq: cannot read a config file")
+            .None
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("falq: a config file is not valid utf-8")
+            .None
+        }
+        toml.Error { .. } => {
+            std.sys.Stdio.eprintln("falq: a config file is not valid TOML")
+            .None
+        }
+    }
+}
+
+priv fn config_path_line(label: str, path: str) -> str needs { std.sys.Fs } {
+    let state = if std.sys.Fs.exists(path) ?? false { "exists" } else { "missing" }
+    "${label}: ${path} (${state})\n"
+}
+
+/// `falq config show [--json]` and `falq config path`.
+pub fn run_cli_config(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let pos = cli_positionals(args)
+    let verb = pos.get_cloned(0u64) ?? "show"
+    match verb {
+        "show" => {
+            let .Some(cfg) = cli_load_config() else { return 1u8 }
+            let shown = redact_config(cfg)
+            if cli_has_flag(args, "--json") {
+                cli_status(cli_print("${cli_pretty_json(std.json.encode(shown))}\n"))
+            } else {
+                cli_status(cli_print(render_config_text(shown)))
+            }
+        }
+        "path" => {
+            let home = cli_home()
+            let s = ""
+            if !home.is_empty() {
+                s.push(config_path_line("global", "${home}/.falq/config.toml"))
+            }
+            s.push(config_path_line("project", "${cli_cwd()}/.falq/config.toml"))
+            if std.sys.Env.var("FALQ_CONFIG") is .Some(explicit) && !explicit.is_empty() {
+                s.push(config_path_line("explicit", explicit))
+            }
+            cli_status(cli_print(s))
+        }
+        _ => cli_usage("usage: falq config show [--json] | falq config path")
+    }
+}
+
+/// `falq harnesses [--json]`: probes each configured or built-in harness binary.
+pub fn run_cli_harnesses(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if !cli_positionals(args).is_empty() {
+        return cli_usage("usage: falq harnesses [--json]")
+    }
+    let .Some(cfg) = cli_load_config() else { return 1u8 }
+    let probes: Vec<agent.HarnessProbeResult> = []
+    for (id, h) in cfg.effective_harnesses() {
+        probes.push(agent.probe_harness_binary(id, h.driver, h.command))
+    }
+    if cli_has_flag(args, "--json") {
+        return cli_status(cli_print("${cli_pretty_json(std.json.encode(probes))}\n"))
+    }
+    if probes.is_empty() {
+        return cli_status(cli_print("no harnesses configured\n"))
+    }
+    let s = ""
+    for p in probes {
+        let state = if p.installed { "installed" } else { "missing" }
+        let path = if p.path.is_empty() { "-" } else { p.path.clone() }
+        s.push("${p.id}\t${state}\tdriver=${p.driver}\tbinary=${p.binary}\tpath=${path}\n")
+    }
+    cli_status(cli_print(s))
+}
+
+/// `falq skills [list] [--json]`, `falq skills read <name>` and `falq skills rm <name>`.
+pub fn run_cli_skills(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let pos = cli_positionals(args)
+    let verb = pos.get_cloned(0u64) ?? "list"
+    let cwd = cli_cwd()
+    match verb {
+        "list" => {
+            let skills = agent.discover_skills(cwd)
+            if cli_has_flag(args, "--json") {
+                return cli_status(cli_print("${cli_pretty_json(std.json.encode(skills))}\n"))
+            }
+            if skills.is_empty() {
+                return cli_status(cli_print("no skills found\n"))
+            }
+            let s = ""
+            for k in skills {
+                let hidden = if k.hide { " (hidden)" } else { "" }
+                s.push("${k.name}${hidden}\t${k.description}\t${k.path}\n")
+            }
+            cli_status(cli_print(s))
+        }
+        "read" => {
+            let .Some(name) = pos.get_cloned(1u64) else { return cli_usage("usage: falq skills read <name>") }
+            let doc = try {
+                agent.read_skill(cwd, name)?
+            } catch {
+                agent.ToolError { message, .. } => {
+                    std.sys.Stdio.eprintln("falq: ${message}")
+                    return 1u8
+                }
+            }
+            let s = "# ${doc.meta.name}\n"
+            if !doc.meta.description.is_empty() {
+                s.push("${doc.meta.description}\n")
+            }
+            s.push("path: ${doc.meta.path}\n\n")
+            s.push(doc.body)
+            if !doc.body.ends_with("\n") {
+                s.push("\n")
+            }
+            cli_status(cli_print(s))
+        }
+        "rm" => {
+            let .Some(name) = pos.get_cloned(1u64) else { return cli_usage("usage: falq skills rm <name>") }
+            let req = agent.ManageSkillRequest { name: name, delete: true }
+            let summary = try {
+                agent.manage_skill("${cwd}/.falq/skills", req)?
+            } catch {
+                agent.ToolError { message, .. } => {
+                    std.sys.Stdio.eprintln("falq: ${message}")
+                    return 1u8
+                }
+            }
+            cli_status(cli_print("${summary}\n"))
+        }
+        _ => cli_usage("usage: falq skills [list] [--json] | falq skills read <name> | falq skills rm <name>")
+    }
+}
+
+priv const EXT_USAGE: str = "usage: falq ext [list] [--json] | falq ext check <path | id> | falq ext enable <id> | falq ext disable <id> | falq ext install <file.lua | directory | archive | https URL | git:owner/repo[/path][@ref]> | falq ext remove <id>"
+
+/// The `config.toml` of the user whose home directory is `home`.
+priv fn user_config_path(home: str) -> str {
+    std.path.join(home, ".falq/config.toml")
+}
+
+/// One line per extension in load order, tab-separated.
+priv fn render_extensions(ordered: [agent.ExtensionManifest]) -> str {
+    let s = ""
+    for i in 0u64..ordered.len() {
+        let e = ordered[i].clone()
+        let hooks = if e.hooks.is_empty() { "-" } else { std.text.join(e.hooks, ",") }
+        let tools = if e.tools.is_empty() { "-" } else { std.text.join([t.name.clone() for t in e.tools], ",") }
+        let state = if e.enabled { "enabled" } else { "disabled" }
+        let pack = if e.pack.is_empty() { "" } else { "\tpack=${e.pack}" }
+        let shadows = if e.shadowed_from.is_empty() { "" } else { "\tshadows=${e.shadowed_from}" }
+        s.push("${i + 1u64}\t${e.id}\t${e.version}\t${e.source}\t${state}\thooks=${hooks}\ttools=${tools}${pack}${shadows}\n")
+    }
+    s
+}
+
+/// Lists what is found for the current directory, its own extensions included, which a server loads only when it trusts
+/// the directory. Says what does not load, which extensions get in each other's way, and why there is no load order when
+/// there is none.
+priv fn list_extensions(as_json: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let .Some(cfg) = cli_load_config() else { return 1u8 }
+    let scan = agent.scan_extensions(cli_cwd(), cli_home(), cfg.extensions)
+    for s in scan.skipped {
+        std.sys.Stdio.eprintln("falq: skipped ${s.path}: ${s.reason}")
+    }
+    let ordered: Result<Vec<agent.ExtensionManifest>, agent.CommandError> = try agent.order_extensions(scan.extensions)
+    let rows = match ordered {
+        .Ok(v) => v.clone()
+        .Err(e) => {
+            std.sys.Stdio.eprintln("falq: ${e.message}")
+            scan.extensions.clone()
+        }
+    }
+    for c in agent.apply_extension_tool_overrides(agent.builtin_tool_specs().view_of(), rows.view_of()).conflicts {
+        std.sys.Stdio.eprintln("falq: conflict: ${c}")
+    }
+    let shown = [agent.ExtensionManifest { settings_json: redact_settings(e.settings_json), ..e.clone() } for e in rows]
+    let text = if as_json {
+        "${cli_pretty_json(std.json.encode(shown))}\n"
+    } else if shown.is_empty() {
+        "no extensions found\n"
+    } else {
+        render_extensions(shown)
+    }
+    cli_status(cli_print(text) && ordered.is_ok())
+}
+
+/// Checks an extension without installing it.
+priv fn check_extension_cli(what: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let .Some(cfg) = cli_load_config() else { return 1u8 }
+    match agent.check_extension(what, cli_home(), cli_cwd(), cfg.extensions) {
+        .Ok(e) => cli_status(cli_print("ok ${e.id} ${e.version} (${e.kind}) at ${e.path}\n"))
+        .Err(e) => {
+            std.sys.Stdio.eprintln("falq: ${e.message}")
+            1u8
+        }
+    }
+}
+
+/// Whether the extension `id` is on for the current directory; `.None` when there is none.
+priv fn cli_extension_state(id: str) -> Option<bool> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let .Some(cfg) = cli_load_config() else { return .None }
+    for e in agent.discover_extensions(cli_cwd(), cli_home(), cfg.extensions) {
+        if e.id == id {
+            return .Some(e.enabled)
+        }
+    }
+    .None
+}
+
+/// Switches an extension on or off in the user's `config.toml`, which a running server notices by itself.
+priv fn switch_extension_cli(id: str, enabled: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let home = cli_home()
+    let why = if home.is_empty() {
+        "there is no home directory with a config.toml"
+    } else if cli_extension_state(id).is_none() {
+        "extension '${id}' not found"
+    } else if (try agent.set_extension_enabled_in_config(user_config_path(home), id, enabled)) is .Err(e) {
+        e.message.clone()
+    } else if cli_extension_state(id) != .Some(enabled) {
+        "saved, but '${id}' stays off: its pack or another config.toml switches it off"
+    } else {
+        ""
+    }
+    if !why.is_empty() {
+        std.sys.Stdio.eprintln("falq: ${why}")
+        return 1u8
+    }
+    cli_status(cli_print("${if enabled { "enabled" } else { "disabled" }} ${id} in ${user_config_path(home)}\n"))
+}
+
+priv fn install_extension_cli(source: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns } {
+    let private = allow_private_ips()
+    try {
+        let e = provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: private, allow_private_ips: private }) } {
+            agent.install_extension_from_source(source, cli_home(), private)?
+        }
+        cli_status(cli_print("installed ${e.id} ${e.version} to ${e.path}\n"))
+    } catch {
+        agent.ToolError { message, .. } => {
+            std.sys.Stdio.eprintln("falq: ${message}")
+            1u8
+        }
+    }
+}
+
+priv fn remove_extension_cli(id: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    try {
+        cli_status(cli_print("removed ${agent.remove_extension(cli_home(), id)?}\n"))
+    } catch {
+        agent.CommandError { message, .. } => {
+            std.sys.Stdio.eprintln("falq: ${message}")
+            1u8
+        }
+    }
+}
+
+/// `falq ext [list] [--json]`, and `check`, `enable`, `disable`, `install` and `remove` of one extension.
+pub fn run_cli_ext(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns } {
+    let pos = cli_positionals(args)
+    let verb = pos.get_cloned(0u64) ?? "list"
+    if verb == "list" && pos.len() <= 1u64 {
+        return list_extensions(cli_has_flag(args, "--json"))
+    }
+    if pos.len() != 2u64 {
+        return cli_usage(EXT_USAGE)
+    }
+    match verb {
+        "check" => check_extension_cli(pos[1])
+        "enable" => switch_extension_cli(pos[1], true)
+        "disable" => switch_extension_cli(pos[1], false)
+        "install" => install_extension_cli(pos[1])
+        "remove" => remove_extension_cli(pos[1])
+        _ => cli_usage(EXT_USAGE)
+    }
+}
+
+/// A flag's value, given as `--name value` or `--name=value`.
+priv fn cli_flag_value(args: [str], name: str) -> Option<str> {
+    for i in 0u64..args.len() {
+        if args[i] == name && i + 1u64 < args.len() {
+            return .Some(args[i + 1u64].clone())
+        }
+        if args[i].starts_with("${name}=") {
+            return .Some(args[i][name.len() + 1u64..args[i].len()].clone())
+        }
+    }
+    .None
+}
+
+priv const ASK_USAGE: str = "usage: falq ask <prompt> [--model <m>] [--harness <h>] [--cwd <dir>] [--mode default|plan] [--json]"
+
+/// The request `args` ask for, or `.None` when they do not parse. Everything after `--` is the prompt.
+priv fn parse_ask(args: [str]) -> Option<AskRequest> {
+    let out = AskRequest { prompt: "" }
+    let words: Vec<str> = []
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1u64
+        if a == "--" {
+            while i < args.len() {
+                words.push(args[i].clone())
+                i += 1u64
+            }
+            break
+        }
+        if a == "--json" {
+            out.as_json = true
+            continue
+        }
+        if !a.starts_with("--") {
+            words.push(a)
+            continue
+        }
+        let name = a.split("=")[0].clone()
+        let value = if name.len() < a.len() {
+            a[name.len() + 1u64..a.len()].clone()
+        } else if i < args.len() {
+            i += 1u64
+            args[i - 1u64].clone()
+        } else {
+            return .None
+        }
+        match name {
+            "--model" => { out.model = value }
+            "--harness" => { out.harness = value }
+            "--cwd" => { out.cwd = value }
+            "--mode" => {
+                let .Some(mode) = store.InteractionMode.parse(value) else { return .None }
+                out.interaction_mode = mode.as_str()
+            }
+            _ => return .None
+        }
+    }
+    out.prompt = std.text.join(words, " ")
+    if out.prompt.trim().is_empty() { .None } else { .Some(out) }
+}
+
+/// Runs this program again in `dir`, where config layers, tools and git then all look. There is no way to change the
+/// directory of a running process that every one of them would follow.
+priv fn ask_in_dir(a: AskRequest, dir: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let there = std.path.resolve(dir) ?? ""
+    let program = std.sys.Process.self_path() ?? ""
+    if there.is_empty() || program.is_empty() {
+        std.sys.Stdio.eprintln("falq: cannot run in '${dir}'")
+        return 1u8
+    }
+    let args: Vec<str> = ["PWD=${there}", program, "ask", "--model=${a.model}", "--harness=${a.harness}", "--mode=${a.interaction_mode}"]
+    if a.as_json { args.push("--json") }
+    args.push("--")
+    args.push(a.prompt.clone())
+    let ran = try std.sys.Process.run_status(std.sys.Command { program: "/usr/bin/env", args: args, cwd: there, stdout: .Inherit, stderr: .Inherit, timeout_ns: 0u64 })
+    if ran is .Ok(out) && out.status is .Code { code } { code } else { 1u8 }
+}
+
+/// Whether `cfg` names an endpoint for the turn, or the turn runs in a harness that brings its own.
+priv fn can_ask(cfg: store.Config, ask: AskRequest) -> bool {
+    let own_loop = ask.harness.is_empty() || ask.harness == "adk"
+    !own_loop || !(cfg.resolve_endpoint(ask.model).is_none() && cfg.resolve_endpoint_chain().is_empty())
+}
+
+/// `falq ask <prompt>`: one turn with the configured models, tools and MCP servers, without a server.
+///
+/// The turn lives in a database in memory: one on disk would leave a turn that was interrupted for the next
+/// `falq serve` to resume. The vault and the MCP tools come from the usual database when there is one.
+pub fn run_cli_ask(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, pty.PtySys, std.os.Libc } {
+    let .Some(ask) = parse_ask(args) else { return cli_usage(ASK_USAGE) }
+    if ask.cwd != "." {
+        return ask_in_dir(ask, ask.cwd)
+    }
+    let .Some(cfg) = cli_load_config() else { return 1u8 }
+    ask.cwd = cli_cwd()
+    if !can_ask(cfg, ask) {
+        std.sys.Stdio.eprintln("falq: no provider endpoint is configured in ${cli_home()}/.falq/config.toml")
+        return 1u8
+    }
+    let path = falq_db_path()
+    let has_db = std.sys.Fs.exists(path) ?? false
+    run_status(try {
+        let turns = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer { std.sync.Shared.release_mutex_with<store.Store>(move turns) { move s => s.close() } }
+        let secrets = std.sync.Shared.new_mutex<store.Store>(if has_db { store.Store.open(path)? } else { store.Store.open_memory()? })
+        defer { std.sync.Shared.release_mutex_with<store.Store>(move secrets) { move s => s.close() } }
+        .Ok(ask_falq(falq_settings(0u16, cfg, ""), turns, secrets, ask)?)
+    } catch {
+        std.sys.IoError { path: at, .. } => .Err("cannot run the turn (${at})")
+        http.WorkerLimitExceeded { requested, limit } => .Err("not enough worker threads: need ${requested}, have ${limit}")
+        _ => .Err("cannot open the database ${path}")
+    })
+}
+
+/// `falq models [--json]`: what the configured providers offer now, and what the OpenCode and Pi dotfiles name.
+pub fn run_cli_models(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns } {
+    if !cli_positionals(args).is_empty() {
+        return cli_usage("usage: falq models [--json]")
+    }
+    let .Some(cfg) = cli_load_config() else { return 1u8 }
+    let catalog = agent.LiveModelCatalog.new()
+    let _ = provide { http.DnsLookup, http.ClientFetch(cli_fetch_config()) } { catalog.set_provider_models(agent.discover_all_models(cfg)) }
+    let _ = catalog.set_dotfile_models(agent.discover_external_dotfile_models(cli_home()))
+    let models = catalog.merged()
+    if cli_has_flag(args, "--json") {
+        return cli_status(cli_print("${cli_pretty_json(std.json.encode(models))}\n"))
+    }
+    if models.is_empty() {
+        return cli_status(cli_print("no models found\n"))
+    }
+    let s = ""
+    for m in models {
+        s.push("${m.id}\t${m.provider}\t${m.display_name}\n")
+    }
+    cli_status(cli_print(s))
+}
+
+priv fn cli_fetch_config() -> http.ClientFetchConfig needs { std.sys.Env } {
+    http.ClientFetchConfig { allow_http: true, allow_private_ips: allow_private_ips() }
+}
+
+/// The key `falq serve` seals secrets with. Without `FALQ_VAULT_KEY` each process makes up its own, so nothing sealed
+/// here could be opened again.
+priv fn cli_vault_key() -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Random, std.sys.Stdio } {
+    if (std.sys.Env.var("FALQ_VAULT_KEY") ?? "").is_empty() {
+        std.sys.Stdio.eprintln("falq: set FALQ_VAULT_KEY, the key the server opens the vault with")
+        return .None
+    }
+    .Some(resolve_vault_key_bytes())
+}
+
+/// The database of `falq serve`, or `.None` after saying why it does not open.
+priv fn cli_open_db() -> Option<std.sync.Shared<std.sync.Mutex<store.Store>>> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let path = falq_db_path()
+    let opened: Option<store.Store> = try store.Store.open(path)
+    match move opened {
+        .Some(db) => .Some(std.sync.Shared.new_mutex<store.Store>(move db))
+        .None => {
+            std.sys.Stdio.eprintln("falq: cannot open ${path}")
+            .None
+        }
+    }
+}
+
+/// `falq mcp [list] [--json]`, `falq mcp reload` and `falq mcp auth <server>`.
+pub fn run_cli_mcp(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns } {
+    let pos = cli_positionals(args)
+    let specs = match configured_mcp_specs(falq_mcp_path()) {
+        .Ok(v) => v
+        .Err(e) => {
+            std.sys.Stdio.eprintln("falq: ${e.message}")
+            return 1u8
+        }
+    }
+    match pos.get_view(0u64) ?? "list" {
+        "list" => {
+            let rows: Vec<McpServerLine> = []
+            for (name, spec) in specs {
+                rows.push(match spec {
+                    .Stdio { command, .. } => McpServerLine { name: name.clone(), transport: "stdio", target: command.clone() }
+                    .Http { url, .. } => McpServerLine { name: name.clone(), transport: "http", target: url.clone() }
+                })
+            }
+            if cli_has_flag(args, "--json") {
+                return cli_status(cli_print("${cli_pretty_json(std.json.encode(rows))}\n"))
+            }
+            let s = if rows.is_empty() { "no mcp servers configured in ${falq_mcp_path()}\n" } else { "" }
+            for r in rows {
+                s.push("${r.name}\t${r.transport}\t${r.target}\n")
+            }
+            cli_status(cli_print(s))
+        }
+        "reload" => mcp_reload(specs)
+        "auth" => {
+            let .Some(server) = pos.get_view(1u64) else { return cli_usage(MCP_USAGE) }
+            mcp_auth(specs, server, args)
+        }
+        _ => cli_usage(MCP_USAGE)
+    }
+}
+
+priv const MCP_USAGE: str = "usage: falq mcp [list] [--json] | falq mcp reload | falq mcp auth <server> [--client-id=<id>] [--redirect-uri=<url>] [--scope=<s>]"
+
+@derive(std.Json)
+priv struct McpServerLine {
+    pub name: str
+    pub transport: str
+    pub target: str
+}
+
+/// Connects every server now and stores its tools. A running server notices changes of `mcp.json` by itself.
+priv fn mcp_reload(specs: Vec<(str, agent.McpServerSpec)>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns } {
+    let .Some(db) = move cli_open_db() else { return 1u8 }
+    defer { std.sync.Shared.release_mutex_with<store.Store>(move db) { move s => s.close() } }
+    let servers = specs.len()
+    let state = std.sync.Shared.new_mutex<agent.McpClientState>(agent.McpClientState.new(specs.clone()))
+    defer { std.sync.Shared.release_mutex_with<agent.McpClientState>(move state) { move st => st.close_all() } }
+    connect_mcp_servers(state, db, resolve_vault_key_bytes().view_of(), cli_fetch_config())
+    let tools = std.sync.Shared.with_mutex<agent.McpClientState, u64>(state) { mut st => st.all_synced_tools().len() }
+    cli_status(cli_print("${servers} server(s), ${tools} tool(s)\n"))
+}
+
+/// Logs in to an HTTP server. The browser may be on another machine and no server need run here, so the user pastes
+/// the address the login ended at, or just its code.
+priv fn mcp_auth(specs: Vec<(str, agent.McpServerSpec)>, server: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns } {
+    let .Some(key) = cli_vault_key() else { return 1u8 }
+    let private = allow_private_ips()
+    let fetch = http.ClientFetchConfig { allow_http: private, allow_private_ips: private }
+    let body = McpOAuthStartBody {
+        client_id: cli_flag_value(args, "--client-id") ?? "",
+        redirect_uri: cli_flag_value(args, "--redirect-uri") ?? "http://127.0.0.1:4243/api/v1/mcp/${server}/oauth/callback",
+        scope: cli_flag_value(args, "--scope") ?? "",
+    }
+    let .Some(db) = move cli_open_db() else { return 1u8 }
+    defer { std.sync.Shared.release_mutex_with<store.Store>(move db) { move s => s.close() } }
+    provide { http.DnsLookup, http.ClientFetch(fetch) } {
+        let planned: Result<agent.McpOAuthPending, agent.McpError> = try plan_mcp_oauth(specs.view_of(), server, body, fetch)
+        let p = match planned {
+            .Ok(p) => p
+            .Err(e) => {
+                std.sys.Stdio.eprintln("falq: ${e.message}")
+                return 1u8
+            }
+        }
+        std.sys.Stdio.eprintln("Open this page and log in:\n\n  ${p.authorize_url}\n\nThe page it ends at need not load. Paste its address here:")
+        let code = match pasted_oauth_code(cli_read_line(), p.state) {
+            .Ok(c) => c
+            .Err(why) => {
+                std.sys.Stdio.eprintln("falq: ${why}")
+                return 1u8
+            }
+        }
+        let sealed = seal_mcp_oauth(db, key.view_of(), p, code, fetch)
+        if !sealed.ok {
+            std.sys.Stdio.eprintln("falq: ${sealed.error}")
+            return 1u8
+        }
+        cli_status(cli_print("logged in to ${server}\n"))
+    }
+}
+
+/// The authorization code in what the user pasted: the redirect's address, whose `state` must be ours, or a bare code.
+priv fn pasted_oauth_code(pasted: str, state: str) -> Result<str, str> {
+    let text = pasted.trim().clone()
+    if text.is_empty() {
+        return .Err("no code was pasted")
+    }
+    if !text.contains("?") {
+        return .Ok(text)
+    }
+    let query = text.split("#")[0].split("?")[1].clone()
+    let code = std.url.query_param(query, "code") ?? ""
+    let got = std.url.query_param(query, "state") ?? ""
+    if got != state {
+        return .Err("the address belongs to another login; start again")
+    }
+    if code.is_empty() { .Err("the address has no code: the login was refused") } else { .Ok(code) }
+}
+
+/// One line from stdin, without its end; empty when there is none.
+priv fn cli_read_line() -> str needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    while !(buf.to_str() ?? "").contains("\n") && (std.sys.Stdio.read_in(mut buf) ?? 0u64) > 0u64 {}
+    let text = buf.to_str() ?? ""
+    text.split("\n")[0].trim().clone()
+}
+
+/// `falq vault [list]`, `falq vault set <key>` with the value on stdin, and `falq vault delete <key>`. Values are never
+/// printed, and never taken from the command line, which other users can see.
+pub fn run_cli_vault(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let usage = "usage: falq vault [list] | falq vault set <key> < value | falq vault delete <key>"
+    let pos = cli_positionals(args)
+    let verb = pos.get_cloned(0u64) ?? "list"
+    let name = pos.get_cloned(1u64) ?? ""
+    if (verb != "list" && verb != "set" && verb != "delete") || (verb != "list" && name.is_empty()) {
+        return cli_usage(usage)
+    }
+    let key: Vec<u8> = if verb == "set" { cli_vault_key() ?? return 1u8 } else { [] }
+    let .Some(db) = move cli_open_db() else { return 1u8 }
+    defer { std.sync.Shared.release_mutex_with<store.Store>(move db) { move s => s.close() } }
+    match verb {
+        "set" => {
+            let value = cli_read_line()
+            if value.is_empty() {
+                return cli_usage(usage)
+            }
+            let r = seal_secret(db, key.view_of(), name, value)
+            if !r.ok { std.sys.Stdio.eprintln("falq: ${r.error}") }
+            cli_status(r.ok)
+        }
+        "delete" => {
+            let done = std.sync.Shared.with_mutex<store.Store, bool>(db) { mut s => (try s.vault_del(name)).is_ok() }
+            cli_status(done)
+        }
+        _ => {
+            let names = std.sync.Shared.with_mutex<store.Store, Vec<str>>(db) { mut s => s.vault_list_prefix("") ?? [] }
+            let text = ""
+            for n in names { text.push("${n}\n") }
+            cli_status(cli_print(text))
+        }
+    }
+}

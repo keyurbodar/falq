@@ -1,102 +1,178 @@
-/// Built-in native Blood tools for `adk-blood` (`read_file`, `write_file`, `edit_file`, `bash`, `glob`, `grep`, `unified_diff`, `git_summary`).
+/// Built-in native Blood tools for `adk-blood` (files, patches, search, syntax trees, archives and `bash`).
 namespace agent
 
-@derive(std.Json)
-priv struct ReadFileArgs {
-    pub path: str
+/// The argument object of one tool call, read in place without building a DOM. It borrows the call's
+/// `args_json`. `tool` names the tool in the errors.
+pub struct ToolArgsCursor {
+    pub tool: str
+    pub cursor: std.json.Cursor
 }
 
-@derive(std.Json)
-priv struct WriteFileArgs {
-    pub path: str
-    pub content: str
+priv fn arg_error(a: ToolArgsCursor, detail: str) -> ToolError {
+    ToolError { tool: a.tool.clone(), message: "invalid json args: ${detail}" }
 }
 
-@derive(std.Json)
-priv struct EditFileArgs {
-    pub path: str
-    pub old_str: str
-    pub new_str: str
-    pub replace_all: bool = false
-}
-
-@derive(std.Json)
-priv struct FuzzyFindArgs {
-    pub dir: str = "."
-    pub query: str
-    pub limit: u64 = 25u64
-}
-
-@derive(std.Json)
-priv struct BashArgs {
-    pub command: str
-    pub cwd: str = ""
-    pub timeout_ms: u64 = 15000u64
-}
-
-@derive(std.Json)
-priv struct GlobArgs {
-    pub dir: str = "."
-    pub pattern: str = ""
-    pub max_results: u64 = 200u64
-}
-
-@derive(std.Json)
-priv struct GrepArgs {
-    pub dir: str = "."
-    pub pattern: str
-    pub max_matches: u64 = 100u64
-}
-
-@derive(std.Json)
-priv struct GitSummaryArgs {
-    pub dir: str = "."
-}
-
-@derive(std.Json)
-priv struct DiffArgs {
-    pub a: str
-    pub b: str
-    pub label_a: str = "a"
-    pub label_b: str = "b"
-}
-
-priv fn should_skip_dir(name: str) -> bool {
-    name == ".git" || name == ".blood" || name == "node_modules" || name == "target" || name == "bin"
-}
-
-priv fn walk_files_rec(dir: str, mut out: Vec<str>, limit: u64) needs { std.sys.Fs } {
-    if out.len() >= limit {
-        return
-    }
-    let entries = try {
-        std.sys.Fs.list(dir)?
+/// Opens `args_json` as the arguments of `tool`; an empty string counts as `{}`. Fails unless the whole text is
+/// one valid JSON object.
+pub fn parse_tool_args_object(tool: str, args_json: str) -> ToolArgsCursor fails { ToolError } {
+    let src: view str = if args_json.trim_view().is_empty() { "{}" } else { args_json }
+    let c = std.json.Cursor.new(src)
+    let is_object = try {
+        let rest = c
+        rest.skip_value()?
+        rest.at_end() && c.kind()? is .Object
     } catch {
-        std.sys.IoError { .. } => []
+        std.json.Bad { .. } => fail ToolError { tool: tool.clone(), message: "invalid json args" }
     }
-    for e in entries {
-        if out.len() >= limit {
-            return
+    if !is_object {
+        fail ToolError { tool: tool.clone(), message: "invalid json args: expected an object" }
+    }
+    ToolArgsCursor { tool: tool.clone(), cursor: c }
+}
+
+/// The argument `key`; `.None` when it is absent or null.
+priv fn arg_cursor(a: ToolArgsCursor, key: str) -> Option<std.json.Cursor> fails { ToolError } {
+    try {
+        let .Some(v) = a.cursor.opt_field(key)? else { return .None }
+        if v.kind()? is .Null { .None } else { .Some(v) }
+    } catch {
+        std.json.Bad { .. } => fail arg_error(a, "'${key}' is malformed")
+    }
+}
+
+pub fn arg_str(a: ToolArgsCursor, key: str, default: str = "") -> str fails { ToolError } {
+    let .Some(v) = arg_cursor(a, key)? else { return default.clone() }
+    try {
+        v.as_str()?
+    } catch {
+        std.json.Bad { .. } => fail arg_error(a, "'${key}' must be a string")
+    }
+}
+
+pub fn arg_req_str(a: ToolArgsCursor, key: str) -> str fails { ToolError } {
+    if arg_cursor(a, key)? is .None {
+        fail arg_error(a, "'${key}' is required")
+    }
+    arg_str(a, key)?
+}
+
+/// Models sometimes quote a boolean, so `"true"` reads as `true`.
+pub fn arg_bool(a: ToolArgsCursor, key: str, default: bool = false) -> bool fails { ToolError } {
+    let .Some(v) = arg_cursor(a, key)? else { return default }
+    if (try v.as_bool()) is .Ok(b) {
+        return b
+    }
+    let quoted = (try v.as_str()).ok() ?? ""
+    if quoted != "true" && quoted != "false" {
+        fail arg_error(a, "'${key}' must be a boolean")
+    }
+    quoted == "true"
+}
+
+/// Models sometimes quote a number, so `"10"` reads as `10`.
+pub fn arg_u64(a: ToolArgsCursor, key: str, default: u64 = 0u64) -> u64 fails { ToolError } {
+    let .Some(v) = arg_cursor(a, key)? else { return default }
+    if (try v.as_u64()) is .Ok(n) {
+        return n
+    }
+    let quoted = (try v.as_str()).ok() ?? ""
+    let parsed: Option<u64> = try std.num.parse_u64(quoted.trim())
+    let .Some(n) = parsed else {
+        fail arg_error(a, "'${key}' must be a non-negative integer")
+    }
+    n
+}
+
+/// As [[arg_u64]], for a number that may be negative.
+pub fn arg_i64(a: ToolArgsCursor, key: str, default: i64 = 0i64) -> i64 fails { ToolError } {
+    let .Some(v) = arg_cursor(a, key)? else { return default }
+    if (try v.as_i64()) is .Ok(n) {
+        return n
+    }
+    let quoted = (try v.as_str()).ok() ?? ""
+    let parsed: Option<i64> = try std.num.parse_i64(quoted.trim())
+    let .Some(n) = parsed else {
+        fail arg_error(a, "'${key}' must be an integer")
+    }
+    n
+}
+
+/// Empty when the argument is absent or null.
+pub fn arg_str_vec(a: ToolArgsCursor, key: str) -> Vec<str> fails { ToolError } {
+    let out: Vec<str> = []
+    let .Some(v) = arg_cursor(a, key)? else { return out }
+    try {
+        while v.next_elem()? is .Some(item) {
+            out.push(item.as_str()?)
         }
-        let child = if dir == "." {
-            e.name.clone()
-        } else {
-            "${dir}/${e.name}"
+    } catch {
+        std.json.Bad { .. } => fail arg_error(a, "'${key}' must be an array of strings")
+    }
+    out
+}
+
+/// The JSON text of an argument, for a nested object or array the caller decodes.
+pub fn arg_raw_json(a: ToolArgsCursor, key: str, default: str = "null") -> str fails { ToolError } {
+    let .Some(v) = arg_cursor(a, key)? else { return default.clone() }
+    try {
+        std.text.from_utf8_slice(v.raw()?)?
+    } catch {
+        std.json.Bad { .. } => fail arg_error(a, "'${key}' is malformed")
+        std.Malformed { .. } => fail arg_error(a, "'${key}' is not valid utf-8")
+    }
+}
+
+priv enum FileFilter {
+    All,
+    Substring { needle: str },
+    Pattern { glob: walk.Glob },
+}
+
+priv fn has_glob_meta(pattern: str) -> bool {
+    pattern.contains("*") || pattern.contains("?") || pattern.contains("[")
+}
+
+/// Walks `dir` with `pkg/walk` (honoring `.gitignore`, `.ignore`, `.git/info/exclude`, skipping hidden
+/// entries, `.git` and heavy build dirs) and keeps up to `limit` files that pass `filter`.
+priv fn collect_workspace_files(dir: str, limit: u64, filter: FileFilter) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if limit == 0u64 {
+        return out
+    }
+    let root = if dir.is_empty() { "." } else { dir.clone() }
+    let opts = walk.Options.new([root.clone()])
+    opts.gitignore = .Always
+    opts.excludes = [walk.Glob.parse("node_modules/"), walk.Glob.parse("target/"), walk.Glob.parse(".blood/")]
+    let w = walk.Walk.new(opts)
+    while walk.Walk.next(mut w) is .Some(e) {
+        if e.kind != .File || e.rel.is_empty() {
+            continue
         }
-        if e.kind == .Dir {
-            if !should_skip_dir(e.name) {
-                walk_files_rec(child, mut out, limit)
+        let path = if root == "." { e.rel.clone() } else { "${root}/${e.rel}" }
+        let keep = match filter {
+            .All => true
+            .Substring { needle } => path.contains(needle)
+            .Pattern { glob } => glob.matches(e.rel, .File)
+        }
+        if keep {
+            out.push(path)
+            if out.len() >= limit {
+                break
             }
-        } else if e.kind == .File {
-            out.push(child)
         }
     }
+    out
+}
+
+/// Up to `limit` files under `dir`, `.gitignore`-aware (see `collect_workspace_files`); paths keep the
+/// `dir/` prefix and are bare when `dir` is `.`.
+pub fn walk_workspace_files(dir: str, limit: u64) -> Vec<str> needs { std.sys.Fs } {
+    collect_workspace_files(dir, limit, .All)
 }
 
 pub fn run_fuzzy_find(dir: str, query: str, limit: u64) -> Vec<str> needs { std.sys.Fs } {
     let lim = if limit == 0u64 { 25u64 } else { limit }
-    let files: Vec<str> = []
-    walk_files_rec(dir, mut files, 4000u64)
+    let files = walk_workspace_files(dir, 4000u64)
     if query.trim().is_empty() {
         let out: Vec<str> = []
         for f in files {
@@ -118,42 +194,18 @@ pub fn run_fuzzy_find(dir: str, query: str, limit: u64) -> Vec<str> needs { std.
     out
 }
 
-priv fn count_occurrences(hay: str, needle: str) -> u64 {
-    if needle.is_empty() {
-        return 0u64
-    }
-    let count: u64 = 0u64
-    let pos: u64 = 0u64
-    while pos < hay.len() {
-        let hit: Option<u64> = try {
-            .Some(hay.find_from(needle, pos)?)
-        } catch {
-            std.NotFound { .. } => .None
-        }
-        if hit is .Some(idx) {
-            count += 1u64
-            pos = idx + needle.len()
-        } else {
-            break
-        }
-    }
-    count
-}
-
+/// Files under `dir` matching `pattern`: a real glob (`**/*.blood`, `src/*.rs`, `[ab].txt`) when it has
+/// `*`, `?` or `[`, otherwise a substring of the path; empty matches everything.
 pub fn run_glob(dir: str, pattern: str, max_results: u64) -> Vec<str> needs { std.sys.Fs } {
     let lim = if max_results == 0u64 { 200u64 } else { max_results }
-    let all_files: Vec<str> = []
-    walk_files_rec(dir, mut all_files, lim * 4u64)
-    let matched: Vec<str> = []
-    for f in all_files {
-        if matched.len() >= lim {
-            break
-        }
-        if pattern.is_empty() || f.contains(pattern) {
-            matched.push(f.clone())
-        }
+    let filter = if pattern.is_empty() {
+        FileFilter.All
+    } else if has_glob_meta(pattern) {
+        FileFilter.Pattern { glob: walk.Glob.parse(pattern) }
+    } else {
+        FileFilter.Substring { needle: pattern.clone() }
     }
-    matched
+    collect_workspace_files(dir, lim, filter)
 }
 
 pub fn run_grep(dir: str, pattern: str, max_matches: u64) -> Vec<str> needs { std.sys.Fs } fails { ToolError } {
@@ -163,8 +215,7 @@ pub fn run_grep(dir: str, pattern: str, max_matches: u64) -> Vec<str> needs { st
         err => fail ToolError { tool: "grep", message: std.text.show(err) }
     }
     let lim = if max_matches == 0u64 { 100u64 } else { max_matches }
-    let files: Vec<str> = []
-    walk_files_rec(dir, mut files, 1000u64)
+    let files = walk_workspace_files(dir, 1000u64)
     let hits: Vec<str> = []
     for f in files {
         if hits.len() >= lim {
@@ -192,16 +243,188 @@ pub fn run_grep(dir: str, pattern: str, max_matches: u64) -> Vec<str> needs { st
     hits
 }
 
-pub fn run_bash(command: str, cwd: str, timeout_ms: u64) -> str needs { std.sys.Process } fails { ToolError } {
+priv const BASH_STREAM_POLL_MS: u64 = 50u64
+priv const BASH_SPILL_THRESHOLD: u64 = 65536u64
+priv const BASH_PREVIEW_BYTES: u64 = 32768u64
+
+/// The time a tool may run: `default_ms` when none was requested, and never more than `max_ms`.
+pub fn clamp_tool_timeout(requested_ms: u64, default_ms: u64 = 120000u64, max_ms: u64 = 600000u64) -> u64 {
+    std.num.min(if requested_ms == 0u64 { default_ms } else { requested_ms }, max_ms)
+}
+
+/// 32 random hex digits.
+priv fn random_hex_name() -> str needs { std.sys.Random } fails { std.sys.IoError } {
+    let raw = try {
+        std.sys.Random.bytes(16u64)?
+    } catch {
+        std.os.Errno { .. } => fail std.sys.IoError { kind: .Other { code: 0i32 }, path: "std.sys.Random" }
+    }
+    std.enc.hex_str(raw.view_of())
+}
+
+/// Writes `text` to a new file only this user can read, in a new directory only this user can enter. Creating both
+/// fails if the name exists, so a planted file or symlink is never followed.
+priv fn write_private_spill(text: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let dir = "/tmp/falq-bash-${random_hex_name()?}"
+    std.sys.Fs.create_dir_mode(dir, 448u32)?
+    let path = "${dir}/${random_hex_name()?}.log"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384u32)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, text)?
+    path
+}
+
+/// Spills oversized output (> 64 KiB) to a private temp file and returns a truncated preview with the path.
+priv fn cap_or_spill_bash_output(combined: str) -> str needs { std.sys.Fs, std.sys.Random } {
+    if combined.len() <= BASH_SPILL_THRESHOLD {
+        return combined.clone()
+    }
+    let end = combined.floor_char_boundary(BASH_PREVIEW_BYTES)
+    if (try write_private_spill(combined)) is .Ok(spill_path) {
+        return "${combined[0..end]}\n... (output ${combined.len()} bytes spilled to ${spill_path}; use read_file to inspect)"
+    }
+    "${combined[0..end]}\n... (truncated at 32KB)"
+}
+
+/// Runs a shell command with live line-by-line `ToolOutputDelta` streaming, mid-command abort via
+/// `TurnControl` / `EventSink`, and automatic spill-to-file for outputs over 64 KiB. The shell gets only the
+/// allowlisted variables of `base_env`, normally a `sanitized_child_env()` captured at startup, and a default `PATH`.
+pub fn run_bash_streaming(
+    call_id: str,
+    command: str,
+    cwd: str,
+    timeout_ms: u64,
+    base_env: Vec<str> = [],
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, EventSink, TurnControl } fails { ToolError } {
     let verdict = classify_bash_command(command)
     if verdict.risk == .Destructive {
         fail ToolError { tool: "bash", message: "blocked by bash_guard: ${verdict.reason}" }
     }
-    let budget_ms = if timeout_ms == 0u64 { 15000u64 } else { timeout_ms }
+    let budget_ms = clamp_tool_timeout(timeout_ms)
+    let budget_ns = budget_ms * 1000000u64
+    let child = try {
+        std.sys.spawn_io(
+            std.sys.Command {
+                program: "/bin/sh",
+                args: ["-c", command.clone()],
+                cwd: cwd.clone(),
+                env: .Some(merge_child_env(base_env, [])),
+                stdout: .Capture,
+                stderr: .Capture,
+                timeout_ns: budget_ns * 2u64,
+            },
+            std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true },
+        )?
+    } catch {
+        std.sys.IoError { .. } => fail ToolError { tool: "bash", message: "failed to spawn shell process" }
+    }
+    let deadline = std.sys.Clock.now() + budget_ns
+    let lines = LineBuf.new()
+    let stdout_acc = ""
+    let cancelled = false
+    let timed_out = false
+    loop {
+        if TurnControl.is_cancelled() || EventSink.cancelled() {
+            cancelled = true
+            break
+        }
+        if std.sys.Clock.now() >= deadline {
+            timed_out = true
+            break
+        }
+        let n_res: Result<u64, std.sys.IoError> = try lines.read_from(mut child, BASH_STREAM_POLL_MS)
+        let n = match n_res {
+            .Ok(count) => count
+            .Err(std.sys.IoError { kind, .. }) => if kind == .TimedOut || kind == .WouldBlock {
+                continue
+            } else {
+                0u64
+            }
+        }
+        while lines.next_line() is .Some(line) {
+            let clean = strip_ansi(std.text.from_utf8_slice(line.view_of()) ?? "")
+            let chunk = "${clean}\n"
+            stdout_acc.push(chunk)
+            EventSink.emit(.ToolOutputDelta {
+                call_id: call_id.clone(),
+                name: "bash",
+                chunk: chunk,
+                is_stderr: false,
+            })
+        }
+        if n == 0u64 {
+            let rest = lines.take_rest()
+            if !rest.is_empty() {
+                let clean = strip_ansi(std.text.from_utf8_slice(rest.view_of()) ?? "")
+                if !clean.is_empty() {
+                    stdout_acc.push(clean)
+                    EventSink.emit(.ToolOutputDelta {
+                        call_id: call_id.clone(),
+                        name: "bash",
+                        chunk: clean,
+                        is_stderr: false,
+                    })
+                }
+            }
+            break
+        }
+    }
+    if cancelled {
+        std.sys.IoChild.abort(move child)
+        return CANCELLED_TOOL_OUTPUT
+    }
+    if timed_out {
+        std.sys.IoChild.abort(move child)
+        let capped = cap_or_spill_bash_output(stdout_acc)
+        return "[timed_out after ${budget_ms}ms]\n${capped}"
+    }
+    let out = try {
+        std.sys.IoChild.close(move child)?
+    } catch {
+        std.sys.IoError { .. } => fail ToolError { tool: "bash", message: "shell process did not exit cleanly" }
+    }
+    let clean_err = strip_ansi(out.stderr)
+    if !clean_err.is_empty() {
+        EventSink.emit(.ToolOutputDelta {
+            call_id: call_id.clone(),
+            name: "bash",
+            chunk: clean_err.clone(),
+            is_stderr: true,
+        })
+    }
+    let combined = if clean_err.is_empty() {
+        stdout_acc
+    } else if stdout_acc.is_empty() {
+        clean_err
+    } else {
+        "${stdout_acc}\n[stderr]\n${clean_err}"
+    }
+    let capped = cap_or_spill_bash_output(combined)
+    let code_str = match out.status {
+        .Code { code } => "${code}"
+        .Signal { number } => "signal:${number}"
+        .Unknown => "unknown"
+    }
+    if code_str == "0" {
+        capped
+    } else {
+        "[exit=${code_str}]\n${capped}"
+    }
+}
+
+/// Runs a shell command to completion. The shell gets only the allowlisted variables of `base_env`, normally a
+/// `sanitized_child_env()` captured at startup, and a default `PATH`.
+pub fn run_bash(command: str, cwd: str, timeout_ms: u64, base_env: Vec<str> = []) -> str needs { std.sys.Process } fails { ToolError } {
+    let verdict = classify_bash_command(command)
+    if verdict.risk == .Destructive {
+        fail ToolError { tool: "bash", message: "blocked by bash_guard: ${verdict.reason}" }
+    }
+    let budget_ms = clamp_tool_timeout(timeout_ms)
     let cmd = std.sys.Command {
         program: "/bin/sh",
         args: ["-c", command.clone()],
         cwd: cwd.clone(),
+        env: .Some(merge_child_env(base_env.view_of(), [])),
         stdout: .Capture,
         stderr: .Capture,
         timeout_ns: budget_ms * 1000000u64,
@@ -241,134 +464,308 @@ pub fn run_bash(command: str, cwd: str, timeout_ms: u64) -> str needs { std.sys.
     }
 }
 
-pub fn execute_fs_tool(call: ToolCall) -> str needs { std.sys.Fs } fails { ToolError } {
-    if call.name == "read_file" {
-        let args = try {
-            std.json.decode<ReadFileArgs>(call.args_json)?
-        } catch {
-            std.json.Bad { .. } => fail ToolError { tool: "read_file", message: "invalid json args" }
+/// The part of `text` holding at most `limit` lines from 1-indexed line `offset`, or its last `tail` lines. Zero
+/// means unset. Line endings are kept, so consecutive windows join back into the text.
+priv fn line_window(text: str, offset: u64, limit: u64, tail: u64) -> str fails { ToolError } {
+    let b: [u8] = text
+    if tail > 0u64 {
+        // A final newline ends the last line rather than starting another.
+        let start = if b.len() > 0u64 { b.len() - 1u64 } else { 0u64 }
+        let left = tail
+        while start > 0u64 {
+            if b[start - 1u64] == '\n' {
+                left -= 1u64
+                if left == 0u64 {
+                    break
+                }
+            }
+            start -= 1u64
         }
-        return try {
-            std.sys.Fs.read_text(args.path)?
+        return text[start..text.len()]
+    }
+    let first = if offset == 0u64 { 1u64 } else { offset }
+    let line: u64 = 1u64
+    let start: u64 = 0u64
+    while line < first && start < b.len() {
+        if b[start] == '\n' {
+            line += 1u64
+        }
+        start += 1u64
+    }
+    if start == b.len() && first > 1u64 {
+        fail ToolError { tool: "read_file", message: "offset ${offset} is past the end of the file" }
+    }
+    if limit == 0u64 {
+        return text[start..text.len()]
+    }
+    let end = start
+    let left = limit
+    while end < b.len() && left > 0u64 {
+        if b[end] == '\n' {
+            left -= 1u64
+        }
+        end += 1u64
+    }
+    text[start..end]
+}
+
+/// Reads a UTF-8 file: all of it, `limit` lines from 1-indexed line `offset`, or the last `tail` lines. In a `.pdf`,
+/// read as text, `offset` and `limit` count pages; in a `.csv` they count rows and the header is always shown.
+pub fn read_file(
+    path: str,
+    offset: u64 = 0u64,
+    limit: u64 = 0u64,
+    tail: u64 = 0u64,
+) -> str needs { std.sys.Fs } fails { ToolError } {
+    if tail > 0u64 && (offset > 0u64 || limit > 0u64) {
+        fail ToolError { tool: "read_file", message: "tail cannot be combined with offset or limit" }
+    }
+    let ext = std.text.ascii_lower_str(std.path.extension(path) ?? "")
+    if ext == "pdf" {
+        if tail > 0u64 {
+            fail ToolError { tool: "read_file", message: "a pdf is read by page: use offset and limit" }
+        }
+        let data = try {
+            std.sys.Fs.read_regular_bounded(path, PDF_MAX_FILE_BYTES)?
         } catch {
-            std.sys.IoError { .. } => fail ToolError { tool: "read_file", message: "failed to read file" }
-            std.Malformed { .. } => fail ToolError { tool: "read_file", message: "file is not valid utf-8" }
+            std.sys.IoError { .. } => fail ToolError { tool: "read_file", message: "failed to read file (limit ${PDF_MAX_FILE_BYTES} bytes for a pdf)" }
+        }
+        return read_pdf_text(data.view_of(), offset, limit)?
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail ToolError { tool: "read_file", message: "failed to read file" }
+        std.Malformed { .. } => fail ToolError { tool: "read_file", message: "file is not valid utf-8" }
+    }
+    if offset == 0u64 && limit == 0u64 && tail == 0u64 {
+        return text
+    }
+    // A malformed table is still readable as lines.
+    if ext == "csv" && tail == 0u64 && (try read_csv_preview(text, offset, limit)) is .Ok(table) {
+        return table
+    }
+    line_window(text, offset, limit, tail)?.clone()
+}
+
+/// The Merkle root of the files at `paths`, as hex: the same for the same paths and contents in any order. Two equal
+/// roots prove that nothing in the set changed between them.
+pub fn checkpoint_merkle_root(paths: [str]) -> str needs { std.sys.Fs } fails { ToolError } {
+    let seen: Set<str> = Set.new()
+    let leaves: Vec<store.CheckpointLeaf> = []
+    for p in paths {
+        if !seen.insert(p.clone()) {
+            continue
+        }
+        let data = try {
+            std.sys.Fs.read(p)?
+        } catch {
+            std.sys.IoError { .. } => fail ToolError { tool: "checkpoint", message: "failed to read '${p}'" }
+        }
+        leaves.push(store.CheckpointLeaf { path: p.clone(), digest_hex: store.sha256_hex(data.view_of()) })
+    }
+    try {
+        store.merkle_root_hex(leaves.view_of())?
+    } catch {
+        err => fail ToolError { tool: "checkpoint", message: "cannot hash the checkpoint: ${std.text.show(err)}" }
+    }
+}
+
+priv fn run_hashline_edit_tool(a: ToolArgsCursor, grammar_dirs: [str]) -> str needs { std.sys.Fs } fails { ToolError } {
+    let path = arg_req_str(a, "path")?
+    let edits = try {
+        std.json.decode<Vec<HashlineEditOp>>(arg_raw_json(a, "edits", "[]")?)?
+    } catch {
+        std.json.Bad { .. } => fail arg_error(a, "'edits' must be an array of {op, start_line, start_hash, ...}")
+        _ => ?
+    }
+    let before = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail ToolError { tool: a.tool.clone(), message: "failed to read file" }
+        std.Malformed { .. } => fail ToolError { tool: a.tool.clone(), message: "file is not valid utf-8" }
+    }
+    if !arg_bool(a, "allow_generated")? && check_generated_file(path, before) is .Some(why) {
+        fail ToolError { tool: a.tool.clone(), message: "refused to edit '${path}': ${why} (set allow_generated: true to override)" }
+    }
+    let r = run_hashline_edit(path, edits.view_of())?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("updated", r.updated)
+    w.field_str("diff", r.diff)
+    w.field_u64("applied", r.applied)
+    if validate_source_syntax(path, r.updated, before, grammar_dirs) is .Some(why) {
+        w.field_str("warning", why)
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Applies `patch`, or merges `merge_theirs` when it is given.
+priv fn run_apply_patch_tool(a: ToolArgsCursor, grammar_dirs: Vec<str>) -> str needs { std.sys.Fs } fails { ToolError } {
+    let path = arg_req_str(a, "path")?
+    let allow_generated = arg_bool(a, "allow_generated")?
+    let patch = arg_str(a, "patch")?
+    let merges = arg_cursor(a, "merge_theirs")? is .Some(_)
+    if merges == !patch.is_empty() {
+        fail arg_error(a, "pass either 'patch', or 'merge_base' and 'merge_theirs'")
+    }
+    if merges {
+        return merge_into_file(path, arg_req_str(a, "merge_base")?, arg_str(a, "merge_theirs")?, allow_generated, grammar_dirs)?
+    }
+    apply_unified_patch_file(path, patch, allow_generated, grammar_dirs)?
+}
+
+/// Where the tools of a process with environment `env` look for grammars.
+priv fn grammar_dirs_of(env: [str]) -> Vec<str> {
+    for (key, value) in parse_env_entries(env) {
+        if key == "HOME" {
+            return default_grammar_dirs(value)
         }
     }
+    default_grammar_dirs()
+}
+
+/// Runs a tool that needs only the file system. `base_env` tells where the user's grammars are.
+pub fn execute_fs_tool(call: ToolCall, base_env: Vec<str> = []) -> str needs { std.sys.Fs } fails { ToolError } {
+    if call.name == "read_file" {
+        let a = parse_tool_args_object(call.name, call.args_json)?
+        let path = arg_req_str(a, "path")?
+        let offset = arg_u64(a, "offset", 0u64)?
+        let limit = arg_u64(a, "limit", 0u64)?
+        let tail = arg_u64(a, "tail", 0u64)?
+        return read_file(path, offset, limit, tail)?
+    }
     if call.name == "write_file" {
-        let args = try {
-            std.json.decode<WriteFileArgs>(call.args_json)?
-        } catch {
-            std.json.Bad { .. } => fail ToolError { tool: "write_file", message: "invalid json args" }
+        let a = parse_tool_args_object(call.name, call.args_json)?
+        let path = arg_req_str(a, "path")?
+        let content = arg_req_str(a, "content")?
+        let allow_generated = arg_bool(a, "allow_generated")?
+        if !allow_generated {
+            let existing = (try std.sys.Fs.read_text(path)).ok() ?? ""
+            if check_generated_file(path, existing) is .Some(why) {
+                fail ToolError { tool: "write_file", message: "refused to overwrite generated/lockfile '${path}': ${why} (set allow_generated: true to override)" }
+            }
         }
         try {
-            std.sys.write_text(args.path, args.content)?
+            std.sys.write_text(path, content)?
         } catch {
             std.sys.IoError { .. } => fail ToolError { tool: "write_file", message: "failed to write file" }
         }
         return "ok"
     }
     if call.name == "edit_file" {
-        let args = try {
-            std.json.decode<EditFileArgs>(call.args_json)?
-        } catch {
-            std.json.Bad { .. } => fail ToolError { tool: "edit_file", message: "invalid json args" }
-        }
+        let a = parse_tool_args_object(call.name, call.args_json)?
+        let path = arg_req_str(a, "path")?
+        let old_str = arg_req_str(a, "old_str")?
+        let new_str = arg_req_str(a, "new_str")?
+        let replace_all = arg_bool(a, "replace_all", false)?
+        let allow_generated = arg_bool(a, "allow_generated")?
         let before = try {
-            std.sys.Fs.read_text(args.path)?
+            std.sys.Fs.read_text(path)?
         } catch {
             std.sys.IoError { .. } => fail ToolError { tool: "edit_file", message: "failed to read file" }
             std.Malformed { .. } => fail ToolError { tool: "edit_file", message: "file is not valid utf-8" }
         }
-        let occ = count_occurrences(before, args.old_str)
-        if occ == 0u64 {
-            fail ToolError { tool: "edit_file", message: "old_str not found in ${args.path}" }
+        if !allow_generated {
+            if check_generated_file(path, before) is .Some(why) {
+                fail ToolError { tool: "edit_file", message: "refused to edit generated/lockfile '${path}': ${why} (set allow_generated: true to override)" }
+            }
         }
-        if occ > 1u64 && !args.replace_all {
-            fail ToolError { tool: "edit_file", message: "ambiguous: old_str matched ${occ} times in ${args.path}; provide more context or set replace_all: true" }
-        }
-        let after = before.replace(args.old_str, args.new_str)
+        let edited = apply_fuzzy_edit(before, old_str, new_str, replace_all)?
         try {
-            std.sys.write_text(args.path, after)?
+            std.sys.write_text(path, edited.updated)?
         } catch {
             std.sys.IoError { .. } => fail ToolError { tool: "edit_file", message: "failed to write edited file" }
         }
-        return store.unified_diff(store.DiffInput {
-            a: before,
-            b: after,
-            label_a: args.path.clone(),
-            label_b: args.path,
-        })
+        return edit_reply(FileChange { path: path, before: before, after: edited.updated, note: edited.warning }, grammar_dirs_of(base_env).view_of())
+    }
+    if call.name == "hashline_read" {
+        let a = parse_tool_args_object(call.name, call.args_json)?
+        return run_hashline_read(arg_req_str(a, "path")?, arg_u64(a, "start_line", 1u64)?, arg_u64(a, "limit", 200u64)?)?
+    }
+    if call.name == "hashline_edit" {
+        return run_hashline_edit_tool(parse_tool_args_object(call.name, call.args_json)?, grammar_dirs_of(base_env).view_of())?
+    }
+    if call.name == "apply_patch" {
+        return run_apply_patch_tool(parse_tool_args_object(call.name, call.args_json)?, grammar_dirs_of(base_env))?
+    }
+    if call.name == "ast" {
+        let a = parse_tool_args_object(call.name, call.args_json)?
+        let op = arg_req_str(a, "op")?
+        // An absent replacement must not delete the symbol.
+        let replacement = if op == "replace_symbol" { arg_req_str(a, "replacement")? } else { "" }
+        return run_ast_tool(AstRequest {
+            op: op,
+            path: arg_str(a, "path")?,
+            symbol: arg_str(a, "symbol")?,
+            query: arg_str(a, "query")?,
+            replacement: replacement,
+            dir: arg_str(a, "dir", ".")?,
+            allow_generated: arg_bool(a, "allow_generated")?,
+            grammar_dirs: grammar_dirs_of(base_env),
+        })?
+    }
+    if call.name == "archive" {
+        let a = parse_tool_args_object(call.name, call.args_json)?
+        return run_archive_tool(arg_req_str(a, "op")?, arg_req_str(a, "archive_path")?, arg_str(a, "target_dir", ".")?, arg_str_vec(a, "paths")?)?
+    }
+    if call.name == "render_mermaid" {
+        let a = parse_tool_args_object(call.name, call.args_json)?
+        return render_mermaid_svg(arg_req_str(a, "diagram")?)?
     }
     if call.name == "fuzzy_find" {
-        let args = try {
-            std.json.decode<FuzzyFindArgs>(call.args_json)?
-        } catch {
-            std.json.Bad { .. } => fail ToolError { tool: "fuzzy_find", message: "invalid json args" }
-        }
-        let hits = run_fuzzy_find(args.dir, args.query, args.limit)
+        let a = parse_tool_args_object(call.name, call.args_json)?
+        let dir = arg_str(a, "dir", ".")?
+        let query = arg_req_str(a, "query")?
+        let limit = arg_u64(a, "limit", 25u64)?
+        let hits = run_fuzzy_find(dir, query, limit)
         return std.text.join(hits, "\n")
     }
     if call.name == "glob" {
-        let args = try {
-            std.json.decode<GlobArgs>(call.args_json)?
-        } catch {
-            std.json.Bad { .. } => GlobArgs {}
+        let dir = "."
+        let pattern = ""
+        let max_results = 200u64
+        if (try parse_tool_args_object("glob", call.args_json)) is .Ok(a) {
+            dir = (try arg_str(a, "dir", ".")).ok() ?? "."
+            pattern = (try arg_str(a, "pattern", "")).ok() ?? ""
+            max_results = (try arg_u64(a, "max_results", 200u64)).ok() ?? 200u64
         }
-        let files = run_glob(args.dir, args.pattern, args.max_results)
+        let files = run_glob(dir, pattern, max_results)
         return std.text.join(files, "\n")
     }
     if call.name == "grep" {
-        let args = try {
-            std.json.decode<GrepArgs>(call.args_json)?
-        } catch {
-            std.json.Bad { .. } => fail ToolError { tool: "grep", message: "invalid json args" }
-        }
-        let hits = run_grep(args.dir, args.pattern, args.max_matches)?
+        let a = parse_tool_args_object(call.name, call.args_json)?
+        let dir = arg_str(a, "dir", ".")?
+        let pattern = arg_req_str(a, "pattern")?
+        let max_matches = arg_u64(a, "max_matches", 100u64)?
+        let hits = run_grep(dir, pattern, max_matches)?
         return std.text.join(hits, "\n")
     }
     if call.name == "unified_diff" {
-        let args = try {
-            std.json.decode<DiffArgs>(call.args_json)?
-        } catch {
-            std.json.Bad { .. } => fail ToolError { tool: "unified_diff", message: "invalid json args" }
-        }
+        let a = parse_tool_args_object(call.name, call.args_json)?
+        let before = arg_req_str(a, "a")?
+        let after = arg_req_str(a, "b")?
+        let label_a = arg_str(a, "label_a", "a")?
+        let label_b = arg_str(a, "label_b", "b")?
         return store.unified_diff(store.DiffInput {
-            a: args.a,
-            b: args.b,
-            label_a: args.label_a,
-            label_b: args.label_b,
+            a: before,
+            b: after,
+            label_a: label_a,
+            label_b: label_b,
         })
     }
     fail ToolError { tool: call.name.clone(), message: "unknown tool" }
 }
 
-pub fn execute_agent_tool(call: ToolCall) -> str needs { std.sys.Fs, std.sys.Process } fails { ToolError } {
+/// `base_env` is the environment `bash` starts from, as in [[run_bash]], and [[execute_fs_tool]] reads.
+pub fn execute_agent_tool(call: ToolCall, base_env: Vec<str> = []) -> str needs { std.sys.Fs, std.sys.Process } fails { ToolError } {
     if call.name == "bash" {
-        let args = try {
-            std.json.decode<BashArgs>(call.args_json)?
-        } catch {
-            std.json.Bad { .. } => fail ToolError { tool: "bash", message: "invalid json args" }
-        }
-        return run_bash(args.command, args.cwd, args.timeout_ms)?
+        let a = parse_tool_args_object(call.name, call.args_json)?
+        let command = arg_req_str(a, "command")?
+        let cwd = arg_str(a, "cwd", "")?
+        let timeout_ms = arg_u64(a, "timeout_ms", 15000u64)?
+        return run_bash(command, cwd, timeout_ms, base_env)?
     }
-    execute_fs_tool(call)?
-}
-
-pub fn execute_native_tool(call: ToolCall) -> str needs { std.sys.Fs, std.sys.Process } fails { ToolError } {
-    if call.name == "git_summary" {
-        let args = try {
-            std.json.decode<GitSummaryArgs>(call.args_json)?
-        } catch {
-            std.json.Bad { .. } => GitSummaryArgs {}
-        }
-        let sum = try {
-            store.git_summary(args.dir)?
-        } catch {
-            std.sys.IoError { .. } => fail ToolError { tool: "git_summary", message: "io error reading git repo" }
-            err => fail ToolError { tool: "git_summary", message: std.text.show(err) }
-        }
-        return std.json.encode(sum)
-    }
-    execute_agent_tool(call)?
+    execute_fs_tool(call, base_env)?
 }

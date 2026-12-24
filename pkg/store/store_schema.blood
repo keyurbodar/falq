@@ -1,0 +1,98 @@
+/// Schema of the [[Store]] database: idempotent DDL and the migrations that converge older files to it.
+namespace store
+
+priv fn apply_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS threads (id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', cwd TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '', harness TEXT NOT NULL DEFAULT 'adk', machine_id TEXT NOT NULL DEFAULT 'local', interaction_mode TEXT NOT NULL DEFAULT 'default', runtime_mode TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'idle', brief TEXT NOT NULL DEFAULT '', provider_session_ids_json TEXT NOT NULL DEFAULT '{}', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS session_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, thread_id TEXT NOT NULL, author TEXT NOT NULL, text TEXT NOT NULL, created_at INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_events_thread ON session_events(thread_id, seq)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS usage_events (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, model TEXT NOT NULL, input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, cache_read_tokens INTEGER NOT NULL DEFAULT 0, cost_micro_usd INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, cwd TEXT NOT NULL, machine_id TEXT NOT NULL DEFAULT 'local', setup_script TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS machines (id TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', endpoint TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'offline', enabled INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS routines (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, schedule TEXT NOT NULL DEFAULT '', machine_id TEXT NOT NULL DEFAULT 'local', prompt TEXT NOT NULL DEFAULT '', last_hash TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1, consecutive_failures INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, watch_cmd TEXT NOT NULL DEFAULT '', thread_id TEXT NOT NULL DEFAULT '', last_output TEXT NOT NULL DEFAULT '')")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS durable_turns (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, op_id TEXT NOT NULL UNIQUE, phase TEXT NOT NULL, prompt TEXT NOT NULL, pending_call_id TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 3, result_text TEXT NOT NULL DEFAULT '', error_msg TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, options_json TEXT NOT NULL DEFAULT '{}')")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS vault_secrets (key TEXT PRIMARY KEY, nonce_hex TEXT NOT NULL, sealed_hex TEXT NOT NULL, updated_at INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS file_checkpoints (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, path TEXT NOT NULL, before_content TEXT NOT NULL, created_at INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS core_memory (key TEXT PRIMARY KEY, content TEXT NOT NULL, updated_at INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS archival_memory (id TEXT PRIMARY KEY, tags TEXT NOT NULL DEFAULT '', content TEXT NOT NULL, created_at INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS daily_logs (id TEXT PRIMARY KEY, day TEXT NOT NULL, entry TEXT NOT NULL, created_at INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS mcp_tools (id TEXT PRIMARY KEY, server TEXT NOT NULL, name TEXT NOT NULL, description TEXT NOT NULL, input_schema_json TEXT NOT NULL DEFAULT '{}')")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS plugins (id TEXT PRIMARY KEY, manifest_json TEXT NOT NULL, updated_at INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS plugin_kv (plugin_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (plugin_id, key))")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS durable_steps (workflow_id TEXT NOT NULL, step_id INTEGER NOT NULL, step_name TEXT NOT NULL, output_json TEXT NOT NULL, error_msg TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, PRIMARY KEY (workflow_id, step_id))")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS workflow_mail (id INTEGER PRIMARY KEY AUTOINCREMENT, workflow_id TEXT NOT NULL, topic TEXT NOT NULL, payload_json TEXT NOT NULL, consumed INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_workflow_mail ON workflow_mail(workflow_id, topic, id)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS memory_vectors (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL DEFAULT '', tags TEXT NOT NULL DEFAULT '', content TEXT NOT NULL, model TEXT NOT NULL DEFAULT '', vec_blob BLOB NOT NULL, created_at INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS thread_compactions (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, through_seq INTEGER NOT NULL, summary_text TEXT NOT NULL, created_at INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_compactions_thread ON thread_compactions(thread_id, through_seq DESC)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS memory_revisions (id INTEGER PRIMARY KEY AUTOINCREMENT, doc_kind TEXT NOT NULL, doc_key TEXT NOT NULL, content TEXT NOT NULL, created_at INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_revisions_doc ON memory_revisions(doc_kind, doc_key, id DESC)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS blobs (id TEXT PRIMARY KEY, mime_type TEXT NOT NULL, filename TEXT NOT NULL DEFAULT '', size_bytes INTEGER NOT NULL, data BLOB NOT NULL, created_at INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS webhooks (id TEXT PRIMARY KEY, name TEXT NOT NULL, thread_id TEXT NOT NULL, secret TEXT NOT NULL, prompt_template TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS thread_todos (thread_id TEXT NOT NULL, id TEXT NOT NULL, content TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', priority TEXT NOT NULL DEFAULT 'medium', updated_at INTEGER NOT NULL, PRIMARY KEY (thread_id, id))")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS documents (id TEXT PRIMARY KEY, project_id TEXT NOT NULL DEFAULT '', thread_id TEXT NOT NULL DEFAULT '', title TEXT NOT NULL, content TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'markdown', version INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS document_revisions (id INTEGER PRIMARY KEY AUTOINCREMENT, doc_id TEXT NOT NULL, version INTEGER NOT NULL, content TEXT NOT NULL, created_at INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS trace_spans (span_id TEXT PRIMARY KEY, trace_id TEXT NOT NULL, name TEXT NOT NULL, thread_id TEXT NOT NULL, status TEXT NOT NULL, start_ns INTEGER NOT NULL, duration_ns INTEGER NOT NULL, error TEXT NOT NULL DEFAULT '')")?
+    // `idx_events_thread` already serves both scan directions; the DESC twin only slowed every append.
+    let _ = db.exec("DROP INDEX IF EXISTS idx_events_thread_seq")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_turns_thread_phase ON durable_turns(thread_id, phase)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_docs_project ON documents(project_id, updated_at DESC)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_doc_revs ON document_revisions(doc_id, version DESC)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_trace_spans_start ON trace_spans(start_ns DESC)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_turns_incomplete ON durable_turns(created_at) WHERE phase IN ('queued', 'running', 'waiting_confirm')")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_threads_updated ON threads(updated_at DESC)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_archival_created ON archival_memory(created_at DESC)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_checkpoints_turn ON file_checkpoints(turn_id, created_at)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_daily_logs_day ON daily_logs(day, created_at)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_usage_thread ON usage_events(thread_id)")?
+    ensure_text_column(mut db, "routines", "watch_cmd", "")?
+    ensure_text_column(mut db, "routines", "thread_id", "")?
+    ensure_text_column(mut db, "routines", "last_output", "")?
+    ensure_int_column(mut db, "routines", "timezone_offset_min", 0i64)?
+    ensure_text_column(mut db, "durable_turns", "options_json", "{}")?
+    ensure_text_column(mut db, "archival_memory", "embedding_json", "")?
+    ensure_archival_fts(mut db)?
+}
+
+priv fn has_rows(mut db: bsqlite.Database, sql: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    !db.query(sql)?.rows.is_empty()
+}
+
+/// Converges the `archival_memory_fts` index: creates it with its sync triggers, and backfills it when the
+/// table already holds rows the index has never seen. Everything commits together or not at all.
+priv fn ensure_archival_fts(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let has_index = has_rows(mut db, "SELECT 1 FROM sqlite_schema WHERE type = 'trigger' AND name = 'archival_memory_fts_au' LIMIT 1")?
+    if has_index && !archival_fts_unfilled(mut db)? {
+        return
+    }
+    db.transaction_immediate { mut tx =>
+        let _ = tx.exec("CREATE VIRTUAL TABLE IF NOT EXISTS archival_memory_fts USING fts5(content, tags, content='archival_memory', content_rowid='rowid')")?
+        let _ = tx.exec("CREATE TRIGGER IF NOT EXISTS archival_memory_fts_ai AFTER INSERT ON archival_memory BEGIN INSERT INTO archival_memory_fts(rowid, content, tags) VALUES (new.rowid, new.content, new.tags); END")?
+        let _ = tx.exec("CREATE TRIGGER IF NOT EXISTS archival_memory_fts_ad AFTER DELETE ON archival_memory BEGIN INSERT INTO archival_memory_fts(archival_memory_fts, rowid, content, tags) VALUES ('delete', old.rowid, old.content, old.tags); END")?
+        let _ = tx.exec("CREATE TRIGGER IF NOT EXISTS archival_memory_fts_au AFTER UPDATE ON archival_memory BEGIN INSERT INTO archival_memory_fts(archival_memory_fts, rowid, content, tags) VALUES ('delete', old.rowid, old.content, old.tags); INSERT INTO archival_memory_fts(rowid, content, tags) VALUES (new.rowid, new.content, new.tags); END")?
+        if archival_fts_unfilled(mut tx)? {
+            let _ = tx.exec("INSERT INTO archival_memory_fts(rowid, content, tags) SELECT rowid, content, tags FROM archival_memory")?
+        }
+    }?
+}
+
+/// True when `archival_memory` has rows but its index has none. An external-content table answers plain
+/// reads from its base table, so only the `_docsize` shadow shows what is really indexed.
+priv fn archival_fts_unfilled(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    has_rows(mut db, "SELECT 1 FROM archival_memory LIMIT 1")? && !has_rows(mut db, "SELECT id FROM archival_memory_fts_docsize LIMIT 1")?
+}
+
+/// Converges a table created by an older release: adds `column` when the table cannot select it.
+/// (`bsqlite` has no queryable `PRAGMA table_info`.)
+priv fn ensure_text_column(mut db: bsqlite.Database, table: str, column: str, default_text: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if (try db.query("SELECT ${column} FROM ${table} LIMIT 0")).is_ok() {
+        return
+    }
+    let _ = db.exec("ALTER TABLE ${table} ADD COLUMN ${column} TEXT NOT NULL DEFAULT '${default_text}'")?
+}
+
+priv fn ensure_int_column(mut db: bsqlite.Database, table: str, column: str, default_int: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if (try db.query("SELECT ${column} FROM ${table} LIMIT 0")).is_ok() {
+        return
+    }
+    let _ = db.exec("ALTER TABLE ${table} ADD COLUMN ${column} INTEGER NOT NULL DEFAULT ${default_int}")?
+}

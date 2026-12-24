@@ -1,105 +1,419 @@
-/// Global `http.App` middleware enforcing HS256 JWT / `access_key` auth, GCRA rate limiting, and `text/event-stream` SSE streaming.
+/// The HTTP edge: `FalqExchange` wraps the app's `http.Exchange` with rate limiting, auth and metrics,
+/// and serves the live SSE streams and the `/ws` upgrade.
 namespace falq
 
-@derive(std.Json, Eq, Show)
-pub struct LivePtyRequest {
-    pub command: str
-    pub cwd: str = "."
-    pub rows: u16 = 24u16
-    pub cols: u16 = 80u16
+priv const ROUTE_THREAD_STREAM: u32 = 9901u32
+priv const ROUTE_METRICS: u32 = 9902u32
+priv const ROUTE_APP_STREAM: u32 = 9903u32
+priv const ROUTE_WS: u32 = 9904u32
+priv const ROUTE_PROMETHEUS: u32 = 9907u32
+
+/// Subprotocol the server speaks on `/ws`.
+pub const WS_PROTOCOL: str = "falq.v1"
+/// Browsers cannot set headers on a WebSocket, so they offer their token as a second subprotocol.
+priv const WS_BEARER_PROTOCOL: str = "falq.bearer."
+
+priv const LIVE_SSE: http.SseConfig = http.SseConfig {
+    max_queue_bytes: 16_777_216u64,
+    heartbeat_ms: 15_000u64,
+    write_timeout_ms: 30_000u64,
 }
 
-pub layer FalqMiddlewareApp(
+/// Takes over sockets whose `/ws` upgrade completed. Returning the connection declines it.
+pub shareable service WsAcceptor default WsAcceptor.None {
+    /// Says who opens connection `conn_key`: the key of their rate limit, and when their token expires, or 0.
+    fn note_client(conn_key: str, client: str, exp_sec: i64) {}
+    fn accept(conn_key: str, move conn: http.DetachedConn) -> Option<http.DetachedConn>
+}
+
+pub layer WsAcceptor.None: WsAcceptor {
+    fn accept(_conn_key: str, move conn: http.DetachedConn) -> Option<http.DetachedConn> { .Some(move conn) }
+}
+
+/// Clients tracked at once. Idle ones are forgotten to make room; past that, newcomers are refused.
+priv const MAX_LIMITED_CLIENTS: u64 = 65_536u64
+
+/// The networks `FALQ_TRUSTED_PROXIES` names (comma-separated addresses and CIDR blocks), whose `X-Forwarded-For` is believed.
+pub struct TrustedProxies {
+    priv nets: trie.IpTable<bool>
+    /// Entries that are no network, which are left out.
+    pub invalid: Vec<str> = []
+}
+
+/// The IPv4 address inside an IPv4-mapped IPv6 one (`::ffff:203.0.113.5`), as a dual-stack proxy writes it.
+priv fn unmap_ipv4(ip: std.sys.IpAddr) -> std.sys.IpAddr {
+    let .V6(v6) = ip else { return ip }
+    let o = v6.octets()
+    for i in 0u64..12u64 {
+        if o[i] != (if i < 10u64 { 0u8 } else { 255u8 }) {
+            return ip
+        }
+    }
+    .V4(std.sys.Ipv4Addr.from_octets([o[12], o[13], o[14], o[15]]))
+}
+
+/// The network `entry` names; an IPv4-mapped one as the IPv4 network it holds, since it is compared with unmapped addresses.
+priv fn parse_net(entry: str) -> trie.IpNet fails { trie.Error } {
+    // `trie` takes no address without a prefix length.
+    let net = trie.IpNet.parse(if entry.contains("/") { entry } else if entry.contains(":") { "${entry}/128" } else { "${entry}/32" })?
+    if net is .V6(v6) && v6.prefix_len() >= 96u8 && unmap_ipv4(.V6(v6.addr())) is .V4(v4) {
+        return .V4(trie.Ipv4Net.new(v4, v6.prefix_len() - 96u8)?)
+    }
+    net
+}
+
+pub fn TrustedProxies.parse(raw: str) -> TrustedProxies {
+    let out = TrustedProxies { nets: trie.IpTable.new() }
+    for part in std.text.split(raw, ",") {
+        let entry = part.trim().clone()
+        if entry.is_empty() { continue }
+        match (try parse_net(entry)) {
+            .Ok(net) => out.nets.insert(net, true)
+            .Err(_) => out.invalid.push(entry)
+        }
+    }
+    out
+}
+
+pub fn TrustedProxies.contains(p: TrustedProxies, ip: std.sys.IpAddr) -> bool {
+    p.nets.longest_prefix_view(ip) is .Some(_)
+}
+
+/// The server listens on loopback only, so that is where every connection comes from.
+priv const PEER: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.LOCALHOST)
+
+/// The address of whoever sent a request with these `X-Forwarded-For` values, in header order.
+///
+/// Each proxy appends the address it heard from, so the list is read from its end for as long as the speaker is
+/// trusted; what a client wrote itself is never reached. `proxied` stands for everyone behind a proxy that is not
+/// trusted, which keeps them apart from callers on this machine.
+pub fn TrustedProxies.client_of(p: TrustedProxies, forwarded: Vec<str>) -> str {
+    if forwarded.is_empty() {
+        return PEER.text()
+    }
+    if !p.contains(PEER) {
+        return "proxied"
+    }
+    let hops = std.text.split(std.text.join(forwarded, ","), ",")
+    let client = PEER
+    for i in 0u64..hops.len() {
+        client = unmap_ipv4(std.sys.IpAddr.parse(hops[hops.len() - 1u64 - i].trim()) ?? return "proxied")
+        if !p.contains(client) { break }
+    }
+    // One IPv6 customer holds a whole /64.
+    if client is .V6(v6) && (try trie.Ipv6Net.new(v6, 64u8)) is .Ok(net) { net.text() } else { client.text() }
+}
+
+/// Every `X-Forwarded-For` header of `req`: a client may send one of its own ahead of the proxy's. Only their values
+/// are decoded, so the bytes of another header cannot hide them; one that is not UTF-8 names no address.
+priv fn forwarded_for(req: http.Request) -> Vec<str> {
+    let out: Vec<str> = []
+    let rx = req.rx.view_of()
+    let at = req.head.headers.off.to_u64()
+    let end = at + req.head.headers.len.to_u64()
+    while at < end {
+        let eol = std.bytes.find_byte(rx, at, end, '\n')
+        let colon = std.bytes.find_byte(rx, at, eol, ':')
+        if colon < eol && std.bytes.eq_ignore_ascii_case(rx, at, colon, "X-Forwarded-For") {
+            out.push(std.text.from_utf8_slice(std.bytes.trim_ascii(rx[colon + 1u64..eol])) ?? "unreadable")
+        }
+        at = eol + 1u64
+    }
+    out
+}
+
+/// A rate limit for each client, so that one who exhausts theirs leaves everybody else's alone.
+pub struct ClientLimiter {
+    priv rate: std.sync.Shared<ratelimit.ShardedKeyedLimiter<str>>
+    priv proxies: std.sync.Shared<TrustedProxies>
+}
+
+pub fn ClientLimiter.new(per_second: u64, burst: u64, trusted_proxies: str = "") -> ClientLimiter fails { std.sys.IoError } {
+    let rate = match move (try store.new_sharded_api_limiter(per_second, burst, MAX_LIMITED_CLIENTS)) {
+        .Ok(made) => move made
+        .Err(_) => fail std.sys.IoError { kind: .Invalid, path: "rate limit" }
+    }
+    ClientLimiter {
+        rate: std.sync.Shared.new<ratelimit.ShardedKeyedLimiter<str>>(move rate),
+        proxies: std.sync.Shared.new<TrustedProxies>(TrustedProxies.parse(trusted_proxies)),
+    }
+}
+
+pub fn ClientLimiter.close(move l: ClientLimiter) {
+    let ClientLimiter { rate, proxies } = move l
+    std.sync.Shared.release_with<ratelimit.ShardedKeyedLimiter<str>>(move rate) { move r => r.release() }
+    std.sync.Shared.release<TrustedProxies>(move proxies)
+}
+
+pub fn ClientLimiter.invalid_proxies(l: ClientLimiter) -> Vec<str> {
+    std.sync.Shared.with<TrustedProxies, Vec<str>>(l.proxies) { p => p.invalid.clone() }
+}
+
+/// Spends one unit of `client`'s limit. False once it is used up, or when no more clients can be tracked.
+pub fn ClientLimiter.allow(l: ClientLimiter, client: str, now_ns: u64) -> bool {
+    std.sync.Shared.with<ratelimit.ShardedKeyedLimiter<str>, bool>(l.rate) { r => r.allow_str(client, now_ns) ?? false }
+}
+
+/// What the token of one request proves. Checked once, then used for its rate limit, its access and its socket.
+pub struct VerifiedAuth {
+    pub token: str
+    /// Whose limit the request counts against: the subject of its JWT, the owner at an address for the access key,
+    /// else the address. An invalid token names nobody, so guessing tokens yields no fresh limits.
+    pub client_key: str
+    /// Whether the token is the access key or a live non-node JWT signed by this server.
+    pub authorized: bool
+    /// When its JWT expires, in seconds; 0 without one.
+    pub jwt_exp: i64 = 0i64
+}
+
+/// Checks `token`, which came with `req`.
+pub fn ClientLimiter.verify(l: ClientLimiter, req: http.Request, token: str, access_key: str, jwt_secret: str, now_sec: i64) -> VerifiedAuth {
+    let is_owner = !token.is_empty() && std.crypto.ct_eq(token, access_key)
+    if !token.is_empty() && !is_owner {
+        let claims: Result<store.FalqTokenClaims, jwt.Error> = try store.verify_falq_jwt(token, jwt_secret, now_sec)
+        if claims is .Ok(c) {
+            return VerifiedAuth { token: token.clone(), client_key: "${c.scope}:${c.sub}", authorized: c.scope != "node", jwt_exp: std.num.max(c.exp, 0i64) }
+        }
+    }
+    VerifiedAuth { token: token.clone(), client_key: l.address_key(req, is_owner), authorized: is_owner }
+}
+
+/// Whose limit a request with `token` counts against; see [[VerifiedAuth]].
+pub fn ClientLimiter.client_key(l: ClientLimiter, req: http.Request, token: str, access_key: str, jwt_secret: str, now_sec: i64) -> str {
+    l.verify(req, token, access_key, jwt_secret, now_sec).client_key
+}
+
+priv fn ClientLimiter.address_key(l: ClientLimiter, req: http.Request, is_owner: bool) -> str {
+    let forwarded = forwarded_for(req)
+    let ip = std.sync.Shared.with<TrustedProxies, str>(l.proxies) { p => p.client_of(forwarded) }
+    // Health checks have their own, so nothing else from the same address can fail them.
+    let class = if std.bytes.eq(req.path(), "/api/v1/health") {
+        "health"
+    } else if is_owner {
+        "owner"
+    } else {
+        "ip"
+    }
+    "${class}@${ip}"
+}
+
+/// Spends one unit of `client`'s rate limit.
+pub fn within_rate(limiter: ClientLimiter, m: FalqMetrics, client: str) -> bool needs { std.sys.Clock } {
+    let allowed = limiter.allow(client, std.sys.Clock.now())
+    if !allowed {
+        m.rate_limited.inc()
+    }
+    allowed
+}
+
+/// Comma-separated subprotocols offered by a WebSocket client.
+priv fn offered_protocols(req: http.Request) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in std.text.split(req.header("Sec-WebSocket-Protocol") ?? "", ",") {
+        out.push(p.trim().clone())
+    }
+    out
+}
+
+pub fn request_token(req: http.Request) -> str {
+    if req.header("Authorization") is .Some(auth) && auth.starts_with("Bearer ") {
+        return auth[7..auth.len()].clone()
+    }
+    if req.header("X-Falq-Token") is .Some(tok) {
+        return tok
+    }
+    if req.route_id == ROUTE_WS {
+        for p in offered_protocols(req) {
+            if p.starts_with(WS_BEARER_PROTOCOL) {
+                return p[WS_BEARER_PROTOCOL.len()..p.len()].clone()
+            }
+        }
+    }
+    ""
+}
+
+/// Whether a page from another site is asking. Browsers let any page open a WebSocket to localhost, and send
+/// its origin along; clients that are not browsers send none. Every WebSocket route refuses these, whatever
+/// credentials they carry.
+pub fn is_cross_origin(req: http.Request) -> bool {
+    let origin = req.header("Origin") ?? return false
+    let host = req.header("Host") ?? ""
+    host.is_empty() || (origin != "http://${host}" && origin != "https://${host}")
+}
+
+pub fn cross_origin_refusal() -> http.Response {
+    http.Response.error_json(403u16, "forbidden_origin", "cross-origin websocket refused")
+}
+
+/// Whether this is `POST /api/v1/webhooks/{id}`, whose handler checks the sender's signature instead.
+priv fn is_webhook_delivery(req: http.Request) -> bool {
+    let prefix = "/api/v1/webhooks/"
+    let path = std.text.from_utf8_slice(req.path()) ?? return false
+    req.method() == .Post && path.len() > prefix.len() && path.starts_with(prefix) && !path[prefix.len()..path.len()].contains("/")
+}
+
+priv fn has_token(value: Option<str>, want: str) -> bool {
+    for part in std.text.split(value ?? "", ",") {
+        if std.text.eq_ignore_ascii_case(part.trim(), want) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ws_upgrade(req: http.Request) -> http.Outcome {
+    if !has_token(req.header("Upgrade"), "websocket") || !has_token(req.header("Connection"), "upgrade") {
+        return .Reply(http.Response.error_json(426u16, "upgrade_required", "expected a websocket upgrade").with_header("Upgrade", "websocket"))
+    }
+    if (req.header("Sec-WebSocket-Version") ?? "").trim() != "13" {
+        return .Reply(http.Response.error_json(426u16, "unsupported_version", "websocket version 13 is required").with_header("Sec-WebSocket-Version", "13"))
+    }
+    let accept = http.websocket_accept_key((req.header("Sec-WebSocket-Key") ?? "").trim())
+    if accept.is_empty() {
+        return .Reply(http.Response.error_json(400u16, "bad_request", "invalid Sec-WebSocket-Key"))
+    }
+    let speaks_ours = false
+    for p in offered_protocols(req) {
+        if p == WS_PROTOCOL {
+            speaks_ours = true
+        }
+    }
+    try {
+        let head = http.ResponseHead.new(101u16)
+            .with_header("Upgrade", "websocket")?
+            .with_header("Connection", "Upgrade")?
+            .with_header("Sec-WebSocket-Accept", accept)?
+        if speaks_ours {
+            head = head.with_header("Sec-WebSocket-Protocol", WS_PROTOCOL)?
+        }
+        .Upgrade { head: head }
+    } catch {
+        err => .Reply(http.Response.error_json(500u16, "internal", std.text.show(err)))
+    }
+}
+
+/// Counts a request and checks who sent it: what its token proved, or the answer when it may not proceed.
+priv fn admit(
+    req: http.Request,
     access_key: str,
     jwt_secret: str,
-    limiter: std.sync.Shared<std.sync.Mutex<ratelimit.Limiter>>,
+    limiter: ClientLimiter,
+    m: FalqMetrics,
+) -> Result<VerifiedAuth, http.Response> needs { std.sys.Clock } {
+    m.requests.inc()
+    let auth = limiter.verify(req, request_token(req), access_key, jwt_secret, std.sys.Clock.wall().ns / 1000000000i64)
+    if !within_rate(limiter, m, auth.client_key) {
+        return .Err(http.Response.error_json(429u16, "rate_limited", "too many requests"))
+    }
+    if access_key.is_empty() || std.bytes.eq(req.path(), "/api/v1/health") || is_webhook_delivery(req) || auth.authorized {
+        return .Ok(auth)
+    }
+    m.auth_rejected.inc()
+    .Err(http.Response.error_json(401u16, "unauthorized", "invalid or missing bearer token"))
+}
+
+/// Opens a live stream of `topic`, resuming from the client's `Last-Event-ID` and `X-Falq-Epoch`.
+priv fn live_stream(
+    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
+    conn: http.ConnId,
+    req: http.Request,
+    topic: str,
+    replay: bool,
+) -> http.Outcome needs { http.SseHub } {
+    let last_id: Option<u64> = if req.header("Last-Event-ID") is .Some(raw) {
+        try { .Some(std.num.parse_u64(raw.trim())?) } catch {
+            std.Malformed { .. } => .None
+            std.Overflow { .. } => .None
+        }
+    } else {
+        .None
+    }
+    let client_epoch = req.header("X-Falq-Epoch") ?? ""
+    let epoch = agent.subscribe_sse(hub, conn, topic, last_id, client_epoch, replay) ?? return .Reply(
+        http.Response.error_json(503u16, "stream_unavailable", "too many live subscriptions"),
+    )
+    let head = http.ResponseHead.sse().with_header("X-Falq-Epoch", epoch) ?? http.ResponseHead.sse()
+    .Sse { head: head, config: LIVE_SSE }
+}
+
+/// Whether `token` is the access key or a live non-node JWT signed by this server.
+pub fn token_authorizes(token: str, access_key: str, jwt_secret: str, now_sec: i64) -> bool {
+    if token.is_empty() {
+        return false
+    }
+    if std.crypto.ct_eq(token, access_key) {
+        return true
+    }
+    let vres: Result<store.FalqTokenClaims, jwt.Error> = try store.verify_falq_jwt(token, jwt_secret, now_sec)
+    if vres is .Ok(c) {
+        return c.scope != "node"
+    }
+    false
+}
+
+pub layer FalqExchange(
+    access_key: str,
+    jwt_secret: str,
+    limiter: ClientLimiter,
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
     m: FalqMetrics,
-): http.App needs { http.App, std.sys.Clock, pty.PtySys, std.os.Libc } {
+): http.Exchange needs { http.Exchange, http.SseHub, WsAcceptor, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        http.App.routes(mut b)?
-        b.add(.Get, "/api/v1/threads/{id}/stream", 9901u32)?
-        b.add(.Get, "/api/v1/metrics", 9902u32)?
-        b.add(.Post, "/api/v1/terminals/pty", 9903u32)?
+        http.Exchange.routes(mut b)?
+        b.add(.Get, "/api/v1/threads/{id}/stream", ROUTE_THREAD_STREAM)?
+        b.add(.Get, "/api/v1/metrics", ROUTE_METRICS)?
+        b.add(.Get, "/metrics", ROUTE_PROMETHEUS)?
+        b.add(.Get, "/api/v1/events/stream", ROUTE_APP_STREAM)?
+        b.add(.Get, "/ws", ROUTE_WS, http.RoutePolicy { max_body: .Some(0u64) })?
     }
 
-    fn handle(mut req: http.Request) -> http.Response {
-        m.requests.inc()
-        let now_ns_i64 = std.sys.Clock.wall().ns
-        let now_ns = if now_ns_i64 > 0i64 { now_ns_i64.to_u64() } else { 0u64 }
-        let allowed = std.sync.Shared.with_mutex<ratelimit.Limiter, bool>(limiter, |mut lim: ratelimit.Limiter| -> bool {
-            lim.allow(now_ns)
-        })
-        if !allowed {
-            m.rate_limited.inc()
-            return http.Response.error_json(429u16, "rate_limited", "too many requests")
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        // `handle` admits `/ws`, because it needs what the token proved. No body is read before it does.
+        if req.route_id != ROUTE_WS && admit(req, access_key, jwt_secret, limiter, m) is .Err(res) {
+            return .Reply(res)
         }
-
-        let path = std.text.from_utf8_slice(req.path()) ?? ""
-        if !access_key.is_empty() && path != "/api/v1/health" {
-            let mut_tok = ""
-            if req.header("Authorization") is .Some(auth) {
-                if auth.starts_with("Bearer ") {
-                    mut_tok = auth[7..auth.len()].clone()
-                }
-            }
-            if mut_tok.is_empty() {
-                if req.header("X-Falq-Token") is .Some(xt) {
-                    mut_tok = xt
-                }
-            }
-            let auth_ok = if mut_tok == access_key {
-                true
-            } else if !mut_tok.is_empty() {
-                let now_sec = now_ns_i64 / 1000000000i64
-                let vres: Result<store.FalqTokenClaims, jwt.Error> = try store.verify_falq_jwt(mut_tok, jwt_secret, now_sec)
-                vres.is_ok()
-            } else {
-                false
-            }
-            if !auth_ok {
-                m.auth_rejected.inc()
-                return http.Response.error_json(401u16, "unauthorized", "invalid or missing bearer token")
-            }
-        }
-
-        if req.route_id == 9901u32 {
-            let tid = if req.param_count > 0u8 {
-                let sp = req.params[0]
-                std.text.from_utf8_slice(req.rx.view_range(sp.off.to_u64(), (sp.off + sp.len).to_u64())) ?? ""
-            } else {
-                ""
-            }
-            let after_seq: u64 = if req.header("Last-Event-ID") is .Some(id_hdr) {
-                std.num.parse_u64(id_hdr.trim()) ?? 0u64
-            } else {
-                0u64
-            }
-            let client_epoch = req.header("X-Falq-Epoch") ?? ""
-            let (epoch, sse_body) = std.sync.Shared.with_mutex<agent.EventHubState, (str, str)>(hub, |mut st: agent.EventHubState| -> (str, str) {
-                st.render_sse_recover(tid, after_seq, client_epoch)
-            })
-            return http.Response.text(200u16, sse_body)
-                .with_content_type("text/event-stream")
-                .with_header("X-Falq-Epoch", epoch)
-        }
-
-        if req.route_id == 9902u32 {
-            return http.Response.json(200u16, m.snapshot())
-        }
-
-        if req.route_id == 9903u32 {
-            let body_s = std.text.from_utf8_slice(req.body_bytes()) ?? "{}"
-            return try {
-                let pr = std.json.decode<LivePtyRequest>(body_s)?
-                let out = agent.run_live_pty(pr.command, pr.cwd, pr.rows, pr.cols)?
-                http.Response.json(200u16, out)
-            } catch {
-                std.sys.IoError { .. } => http.Response.error_json(500u16, "pty_error", "failed to run live OS PTY")
-                err => http.Response.error_json(400u16, "bad_request", std.text.show(err))
-            }
-        }
-
-        http.App.handle(mut req)
+        http.Exchange.check_head(meta, req)
     }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        // `check_head` only sees matched routes.
+        if req.match_status != 200u16 && admit(req, access_key, jwt_secret, limiter, m) is .Err(res) {
+            return .Reply(res)
+        }
+        match req.route_id {
+            ROUTE_THREAD_STREAM => live_stream(hub, meta.conn_id, req, agent.thread_topic(req.param(0u64) ?? ""), true)
+            ROUTE_APP_STREAM => live_stream(hub, meta.conn_id, req, agent.APP_EVENTS_TOPIC, false)
+            ROUTE_METRICS => .Reply(http.Response.json(200u16, m.snapshot()))
+            ROUTE_PROMETHEUS => .Reply(http.Response.text(200u16, m.registry.export_prometheus()).with_content_type(metrics.CONTENT_TYPE_PROMETHEUS))
+            ROUTE_WS => match admit(req, access_key, jwt_secret, limiter, m) {
+                .Err(res) => .Reply(res)
+                .Ok(auth) => if is_cross_origin(req) {
+                    .Reply(cross_origin_refusal())
+                } else {
+                    let outcome = ws_upgrade(req)
+                    if outcome is .Upgrade { .. } {
+                        WsAcceptor.note_client(std.text.show(meta.conn_id), auth.client_key, auth.jwt_exp)
+                    }
+                    outcome
+                }
+            }
+            _ => http.Exchange.handle(meta, mut req, body)
+        }
+    }
+
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        observe_since(m.request_ms, meta.start_ns)
+        http.Exchange.on_send(meta, mut head)
+    }
+
+    fn on_upgrade(meta: http.RequestMeta, _flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        WsAcceptor.accept(std.text.show(meta.conn_id), move detached)
+    }
+
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        http.SseHub.unsubscribe_all(meta.conn_id)
+        http.Exchange.on_close(meta, reason)
+    }
+
+    ..
 }

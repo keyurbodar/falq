@@ -1,5 +1,13 @@
-/// Multi-terminal session manager backed by DoS-proof `std.SecureMap`, persistent live OS `pkg/pty.Pty` shells, and incremental `pkg/vt.Terminal` rendering.
+/// Multi-terminal session manager backed by DoS-proof `std.SecureMap`, persistent live OS `pkg/pty.Pty` shells, incremental `pkg/vt.Terminal` rendering, and live subscriber fan-out.
+///
+/// Every byte a session produces passes through `ingest`, which updates the headless screen and
+/// forwards the raw chunk to each attached client. A client that connects later starts from
+/// `vt.format_terminal_vt` of that screen, so it never needs the byte history.
 namespace agent
+
+/// Chunks queued per attached client; one that falls this far behind is detached and reconnects.
+priv const SUBSCRIBER_QUEUE: u64 = 1024u64
+pub const PTY_READ_CHUNK: u64 = 4096u64
 
 @derive(std.Json, Eq, Show)
 pub struct TerminalInfo {
@@ -9,117 +17,387 @@ pub struct TerminalInfo {
     pub cols: u64
 }
 
+@derive(Eq, Show)
+pub enum TermBackend {
+    Local { pty_handle: u64 }
+    Remote { machine_id: str, stream_id: u64 }
+    Exited
+}
+
+/// What an attached client receives, in order.
+@derive(Eq, Show)
+pub enum TermFeed {
+    Output { data: Vec<u8> }
+    Exited { reason: str }
+}
+
+/// A client-side action on a session.
+@derive(Eq, Show)
+pub enum TermControl {
+    Input { data: Vec<u8> }
+    Resize { rows: u64, cols: u64 }
+    Signal { name: str }
+}
+
+/// Where a `TermControl` went: applied here, or to be forwarded to the machine that owns the PTY.
+@derive(Eq, Show)
+pub enum TermRoute {
+    Applied
+    Forward { machine_id: str, stream_id: u64 }
+    Refused { reason: str }
+}
+
+/// `sink` is a `std.hot` handle: map values cannot hold a linear `std.sync.Sink` directly. Handles
+/// are only opened under the hub mutex.
+@derive(Copy)
+priv struct TermSubscriber {
+    pub id: u64
+    pub sink: u64
+}
+
 pub struct TermEntry {
     pub id: str
     pub cwd: str
     pub rows: u64
     pub cols: u64
     pub term: vt.Terminal
-    pub pty_handle: u64
+    pub backend: TermBackend
+    priv subscribers: Vec<TermSubscriber>
 }
 
 pub struct TerminalHubState {
     pub sessions: std.SecureMap<str, TermEntry>
+    pub base_env: Vec<str> = []
+    priv next_subscriber: u64 = 1u64
 }
 
-pub fn TerminalHubState.new() -> TerminalHubState needs { std.sys.Random } fails { std.sys.IoError } {
-    TerminalHubState { sessions: std.SecureMap.new()? }
+pub struct TermAttachment {
+    pub subscriber_id: u64
+    pub info: TerminalInfo
+    pub screen_vt: str
+    pub exited: bool
 }
 
-priv fn drain_pty_into_vt(mut p: pty.Pty, mut t: vt.Terminal, max_reads: u64) needs { pty.PtySys, std.os.Libc } {
-    let buf = std.bytes.Bytes.with_capacity(4096u64)
-    let i: u64 = 0u64
-    while i < max_reads {
-        buf.clear()
-        let n = try {
-            p.read_within(mut buf, std.time.millis(50i64))?
-        } catch {
-            std.sys.IoError { .. } => 0u64
-        }
-        if n == 0u64 {
-            break
-        }
-        let chunk = std.text.from_utf8_slice(buf.view_of()) ?? ""
-        t.feed_str(chunk)
-        i += 1u64
+pub fn TerminalHubState.new(base_env: Vec<str> = []) -> TerminalHubState needs { std.sys.Random } fails { std.sys.IoError } {
+    TerminalHubState { sessions: std.SecureMap.new()?, base_env: base_env.clone() }
+}
+
+/// Maps a client-supplied signal name onto the signals a terminal client may send.
+pub fn parse_term_signal(name: str) -> Option<pty.Signal> {
+    match name {
+        "SIGINT" => .Some(pty.Signal.Interrupt)
+        "SIGTERM" => .Some(pty.Signal.Terminate)
+        "SIGHUP" => .Some(pty.Signal.Hangup)
+        "SIGQUIT" => .Some(pty.Signal.Quit)
+        "SIGKILL" => .Some(pty.Signal.Kill)
+        _ => .None
     }
 }
 
-priv fn close_pty_handle(h: u64) needs { pty.PtySys, std.os.Libc } {
-    if h != 0u64 {
-        if std.hot.try_box_take<pty.Pty>(h) is .Some(p) {
-            let _ = pty.Pty.kill_and_close(move p)
-        }
+priv fn release_subscriber(sub: TermSubscriber) {
+    if std.hot.try_box_take<std.sync.Sink<TermFeed>>(sub.sink) is .Some(s) {
+        std.sync.Sink.release<TermFeed>(move s)
     }
 }
 
-pub fn TerminalHubState.open(
-    mut st: TerminalHubState,
-    id: str,
-    cwd: str,
-    rows: u64,
-    cols: u64,
-) -> TerminalInfo needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
-    let r = if rows == 0u64 { 24u64 } else { rows }
-    let c = if cols == 0u64 { 80u64 } else { cols }
-    if st.sessions.remove(id) is .Some(old) {
-        close_pty_handle(old.pty_handle)
+priv fn send_to_subscriber(sub: TermSubscriber, feed: TermFeed) -> bool {
+    std.hot.try_with_box<std.sync.Sink<TermFeed>, bool>(sub.sink, { s =>
+        std.sync.Sink.try_send<TermFeed>(s, feed.clone()).is_ok()
+    }) ?? false
+}
+
+priv fn TermEntry.broadcast(mut e: TermEntry, feed: TermFeed) {
+    let kept: Vec<TermSubscriber> = Vec.with_capacity(e.subscribers.len())
+    for sub in e.subscribers {
+        if send_to_subscriber(sub, feed) {
+            kept.push(sub)
+        } else {
+            release_subscriber(sub)
+        }
     }
-    let opts = pty.SpawnOptions {
+    e.subscribers = kept
+}
+
+priv fn TermEntry.ingest(mut e: TermEntry, data: [u8]) {
+    e.term.feed(data)
+    if !e.subscribers.is_empty() {
+        e.broadcast(.Output { data: data.to_vec() })
+    }
+}
+
+priv fn TermEntry.finish(mut e: TermEntry, reason: str) needs { pty.PtySys, std.os.Libc } {
+    if e.backend is .Local { pty_handle } {
+        close_pty(pty_handle)
+    }
+    e.backend = .Exited
+    e.broadcast(.Exited { reason: reason.clone() })
+    for sub in e.subscribers {
+        release_subscriber(sub)
+    }
+    e.subscribers = []
+}
+
+priv fn TermEntry.info(e: TermEntry) -> TerminalInfo {
+    TerminalInfo { id: e.id.clone(), cwd: e.cwd.clone(), rows: e.rows, cols: e.cols }
+}
+
+/// Spawns `/bin/sh` on a new PTY and boxes it, so it can sit in a map. Close it with [[close_pty]].
+/// The shell's environment is the allowlisted part of `base_env` and a default `PATH`.
+pub fn open_pty(cwd: str, size: pty.WinSize, base_env: Vec<str> = []) -> u64 needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let p = pty.Pty.spawn("/bin/sh", [], pty.SpawnOptions {
         cwd: cwd.clone(),
-        size: pty.WinSize.new(r.to_u16(), c.to_u16()),
-    }
-    let p = pty.Pty.spawn("/bin/sh", [], opts)?
-    let t = vt.Terminal.new(r, c)
-    drain_pty_into_vt(mut p, mut t, 4u64)
-    let handle = match std.hot.try_box_new_shared<pty.Pty>(move p) {
+        size: size,
+        env: sanitized_pty_env_from(base_env.view_of(), []),
+    })?
+    match std.hot.try_box_new_shared<pty.Pty>(move p) {
         .Ok(h) => h
         .Err(p_back) => {
             let _ = pty.Pty.kill_and_close(move p_back)
             fail std.sys.IoError { kind: .Other { code: 0i32 }, path: "pty.box_full" }
         }
     }
-    st.sessions.insert(id.clone(), TermEntry {
+}
+
+pub fn close_pty(h: u64) needs { pty.PtySys, std.os.Libc } {
+    if std.hot.try_box_take<pty.Pty>(h) is .Some(p) {
+        let _ = pty.Pty.kill_and_close(move p)
+    }
+}
+
+/// Reads one chunk into `buf`, waiting at most `wait_ms`. Returns `true` once the child is gone.
+pub fn read_pty(h: u64, mut buf: std.bytes.Bytes, wait_ms: i64) -> bool needs { pty.PtySys, std.os.Libc } {
+    buf.clear()
+    std.hot.try_with_box_mut<pty.Pty, bool>(h, { mut p =>
+        try {
+            let _ = p.read_within(mut buf, std.time.millis(wait_ms))?
+            p.is_eof()
+        } catch {
+            std.sys.IoError { kind, .. } => kind != .TimedOut && kind != .WouldBlock
+        }
+    }) ?? true
+}
+
+pub fn control_pty(h: u64, ctl: TermControl) -> Result<(), str> needs { pty.PtySys, std.os.Libc } {
+    std.hot.try_with_box_mut<pty.Pty, Result<(), str>>(h, { mut p =>
+        try {
+            match ctl {
+                .Input { data } => p.write_all(data.view_of())?
+                .Resize { rows, cols } => p.resize(pty_win_size(rows, cols))?
+                .Signal { name } => {
+                    let .Some(sig) = parse_term_signal(name) else {
+                        return .Err("unsupported signal")
+                    }
+                    p.signal(sig)?
+                }
+            }
+            .Ok(())
+        } catch {
+            err => .Err(std.text.show(err))
+        }
+    }) ?? .Err("terminal is closed")
+}
+
+/// Moves pending PTY output of `e` to its screen and clients. Returns how many bytes moved.
+priv fn drain_local(mut e: TermEntry, max_reads: u64, wait_ms: i64) -> u64 needs { pty.PtySys, std.os.Libc } {
+    let moved: u64 = 0u64
+    let buf = std.bytes.Bytes.with_capacity(PTY_READ_CHUNK)
+    for _ in 0u64..max_reads {
+        let handle = if e.backend is .Local { pty_handle } { pty_handle } else { break }
+        let gone = read_pty(handle, mut buf, wait_ms)
+        let n = buf.len()
+        if n > 0u64 {
+            e.ingest(buf.view_of())
+            moved += n
+        }
+        if gone {
+            e.finish("process exited")
+        }
+        if n == 0u64 {
+            break
+        }
+    }
+    moved
+}
+
+/// Opens a local shell as session `id`, replacing any session of that name. `base_env` is as in [[open_pty]].
+pub fn TerminalHubState.open(
+    mut st: TerminalHubState,
+    id: str,
+    cwd: str,
+    rows: u64,
+    cols: u64,
+    base_env: Vec<str> = [],
+) -> TerminalInfo needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let size = pty_win_size(rows, cols)
+    let _ = st.close(id)
+    let effective_env = if base_env.is_empty() { st.base_env.clone() } else { base_env.clone() }
+    let handle = open_pty(cwd, size, effective_env)?
+    let entry = new_term_entry(id, cwd, size, .Local { pty_handle: handle })
+    let _ = drain_local(mut entry, 4u64, 50i64)
+    let info = entry.info()
+    st.sessions.insert(id.clone(), move entry)
+    info
+}
+
+/// Registers a session whose PTY lives on `machine_id` behind tunnel stream `stream_id`.
+pub fn TerminalHubState.open_remote(
+    mut st: TerminalHubState,
+    id: str,
+    cwd: str,
+    rows: u64,
+    cols: u64,
+    machine_id: str,
+    stream_id: u64,
+) -> TerminalInfo needs { pty.PtySys, std.os.Libc } {
+    let _ = st.close(id)
+    let entry = new_term_entry(id, cwd, pty_win_size(rows, cols), .Remote { machine_id: machine_id.clone(), stream_id: stream_id })
+    let info = entry.info()
+    st.sessions.insert(id.clone(), move entry)
+    info
+}
+
+priv fn new_term_entry(id: str, cwd: str, size: pty.WinSize, move backend: TermBackend) -> TermEntry {
+    let r = size.rows.to_u64()
+    let c = size.cols.to_u64()
+    TermEntry {
         id: id.clone(),
         cwd: cwd.clone(),
         rows: r,
         cols: c,
-        term: t,
-        pty_handle: handle,
-    })
-    TerminalInfo { id: id.clone(), cwd: cwd.clone(), rows: r, cols: c }
+        term: vt.Terminal.new(r, c),
+        backend: backend,
+        subscribers: [],
+    }
 }
 
-pub fn TerminalHubState.resize(
+/// Clamps client-supplied dimensions: `0` means the 24x80 default, and the cap bounds screen memory.
+pub fn pty_win_size(rows: u64, cols: u64) -> pty.WinSize {
+    let r = if rows == 0u64 { 24u64 } else { std.num.min<u64>(rows, 500u64) }
+    let c = if cols == 0u64 { 80u64 } else { std.num.min<u64>(cols, 1000u64) }
+    pty.WinSize.new(r.to_u16(), c.to_u16())
+}
+
+/// Runs `f` on session `id` in place, returning `None` when there is no such session.
+priv fn TerminalHubState.with_entry<R>(mut st: TerminalHubState, id: str, f: (mut TermEntry) -> R fails E) -> Option<R> fails E {
+    let .Some(entry) = st.sessions.remove(id) else { return .None }
+    defer st.sessions.insert(id.clone(), move entry)
+    .Some(f(mut entry)?)
+}
+
+pub fn TerminalHubState.contains(st: TerminalHubState, id: str) -> bool {
+    st.sessions.get_view(id) is .Some(e) && e.backend != .Exited
+}
+
+/// Subscribes `sink` to session `id`. The returned screen and the first queued chunk are contiguous:
+/// both are taken under the hub mutex. Hands `sink` back when the session does not exist.
+pub fn TerminalHubState.attach(
     mut st: TerminalHubState,
     id: str,
-    rows: u64,
-    cols: u64,
-) -> bool needs { pty.PtySys } {
-    if st.sessions.remove(id) is .Some(entry) {
-        let r = if rows == 0u64 { entry.rows } else { rows }
-        let c = if cols == 0u64 { entry.cols } else { cols }
-        let t = entry.term
-        t.resize(r, c)
-        let _ = std.hot.try_with_box_mut<pty.Pty, bool>(entry.pty_handle, |mut p: pty.Pty| -> bool {
-            try {
-                p.resize(pty.WinSize.new(r.to_u16(), c.to_u16()))?
-                true
-            } catch {
-                std.sys.IoError { .. } => false
-            }
-        })
-        st.sessions.insert(id.clone(), TermEntry {
-            id: entry.id,
-            cwd: entry.cwd,
-            rows: r,
-            cols: c,
-            term: t,
-            pty_handle: entry.pty_handle,
-        })
-        return true
+    move sink: std.sync.Sink<TermFeed>,
+) -> Option<TermAttachment> needs { pty.PtySys, std.os.Libc } {
+    let sub_id = st.next_subscriber
+    let boxed = match std.hot.try_box_new_shared<std.sync.Sink<TermFeed>>(move sink) {
+        .Ok(h) => h
+        .Err(back) => {
+            std.sync.Sink.release<TermFeed>(move back)
+            return .None
+        }
     }
-    false
+    let sub = TermSubscriber { id: sub_id, sink: boxed }
+    let attached = st.with_entry<TermAttachment>(id, { mut e =>
+        let _ = drain_local(mut e, 64u64, 0i64)
+        let exited = e.backend == .Exited
+        if !exited {
+            e.subscribers.push(sub)
+        }
+        TermAttachment {
+            subscriber_id: sub_id,
+            info: e.info(),
+            screen_vt: vt.format_terminal_vt(e.term, 0u64),
+            exited: exited,
+        }
+    })
+    if attached is .Some(a) && !a.exited {
+        st.next_subscriber += 1u64
+    } else {
+        release_subscriber(sub)
+    }
+    attached
+}
+
+pub fn TerminalHubState.detach(mut st: TerminalHubState, id: str, subscriber_id: u64) {
+    let _ = st.with_entry<()>(id, { mut e =>
+        let kept: Vec<TermSubscriber> = []
+        for sub in e.subscribers {
+            if sub.id == subscriber_id {
+                release_subscriber(sub)
+            } else {
+                kept.push(sub)
+            }
+        }
+        e.subscribers = kept
+    })
+}
+
+/// Applies `ctl` to a local PTY, or says which tunnel stream must carry it.
+pub fn TerminalHubState.control(mut st: TerminalHubState, id: str, ctl: TermControl) -> TermRoute needs { pty.PtySys, std.os.Libc } {
+    st.with_entry<TermRoute>(id, { mut e =>
+        let route: TermRoute = match e.backend {
+            .Local { pty_handle } => match control_pty(pty_handle, ctl) {
+                .Ok(_) => .Applied
+                .Err(reason) => .Refused { reason: reason }
+            }
+            .Remote { machine_id, stream_id } => .Forward { machine_id: machine_id.clone(), stream_id: stream_id }
+            .Exited => .Refused { reason: "terminal process has exited" }
+        }
+        if ctl is .Resize { rows, cols } && !(route is .Refused { .. }) {
+            let size = pty_win_size(rows, cols)
+            e.rows = size.rows.to_u64()
+            e.cols = size.cols.to_u64()
+            e.term.resize(e.rows, e.cols)
+        }
+        route
+    }) ?? .Refused { reason: "terminal session not found" }
+}
+
+/// Feeds output that arrived over a tunnel into the remote session `id`.
+pub fn TerminalHubState.ingest_remote(mut st: TerminalHubState, id: str, stream_id: u64, data: [u8]) {
+    let _ = st.with_entry<()>(id, { mut e =>
+        if e.backend is .Remote { stream_id: owner, .. } && owner == stream_id {
+            e.ingest(data)
+        }
+    })
+}
+
+/// Marks remote session `id` exited, unless it has since been reopened on another stream.
+pub fn TerminalHubState.finish_remote(mut st: TerminalHubState, id: str, stream_id: u64, reason: str) needs { pty.PtySys, std.os.Libc } {
+    let _ = st.with_entry<()>(id, { mut e =>
+        if e.backend is .Remote { stream_id: owner, .. } && owner == stream_id {
+            e.finish(reason)
+        }
+    })
+}
+
+/// Removes remote session `id` after its open failed, unless it was reopened on another stream.
+pub fn TerminalHubState.discard_remote(mut st: TerminalHubState, id: str, stream_id: u64) needs { pty.PtySys, std.os.Libc } {
+    if st.sessions.get_view(id) is .Some(e) && e.backend is .Remote { stream_id: owner, .. } && owner == stream_id {
+        let _ = st.close(id)
+    }
+}
+
+/// Moves whatever every local PTY has ready to its screen and clients, without waiting.
+pub fn TerminalHubState.pump(mut st: TerminalHubState) -> u64 needs { pty.PtySys, std.os.Libc } {
+    let ids: Vec<str> = []
+    for e in st.sessions.values_view() {
+        if e.backend is .Local { .. } {
+            ids.push(e.id.clone())
+        }
+    }
+    let moved: u64 = 0u64
+    for id in ids {
+        moved += st.with_entry<u64>(id, { mut e => drain_local(mut e, 16u64, 0i64) }) ?? 0u64
+    }
+    moved
 }
 
 pub fn TerminalHubState.exec_in(
@@ -128,43 +406,17 @@ pub fn TerminalHubState.exec_in(
     command: str,
     timeout_ms: u64,
 ) -> str needs { pty.PtySys, std.os.Libc } fails { ToolError } {
-    let entry_opt = st.sessions.remove(id)
-    let entry = if entry_opt is .Some(e) {
-        e
-    } else {
-        fail ToolError { tool: "terminal", message: "terminal session not found: ${id}" }
+    let line: TermControl = .Input { data: std.bytes.of_str("${command}\n").view_of().to_vec() }
+    match st.control(id, line) {
+        .Applied => {}
+        .Forward { .. } => fail ToolError { tool: "terminal", message: "terminal ${id} is remote: attach to /ws/terminals/${id}" }
+        .Refused { reason } => fail ToolError { tool: "terminal", message: "${reason}: ${id}" }
     }
-    let line = "${command}\n"
-    let payload = std.bytes.of_str(line)
-    let t = entry.term
     let max_reads: u64 = if timeout_ms > 0u64 && timeout_ms < 2000u64 { 12u64 } else { 24u64 }
-    let exec_res = std.hot.try_with_box_mut<pty.Pty, bool>(entry.pty_handle, |mut p: pty.Pty| -> bool {
-        let wrote = try {
-            p.write_all(payload.view_of())?
-            true
-        } catch {
-            std.sys.IoError { .. } => false
-        }
-        if !wrote {
-            return false
-        }
-        drain_pty_into_vt(mut p, mut t, max_reads)
-        true
-    })
-    let ok = if exec_res is .Some(v) { v } else { false }
-    let screen = vt.format_terminal_plain(t, 0u64)
-    st.sessions.insert(id.clone(), TermEntry {
-        id: entry.id,
-        cwd: entry.cwd,
-        rows: entry.rows,
-        cols: entry.cols,
-        term: t,
-        pty_handle: entry.pty_handle,
-    })
-    if !ok {
-        fail ToolError { tool: "terminal", message: "failed writing to live PTY" }
-    }
-    screen
+    st.with_entry<str>(id, { mut e =>
+        let _ = drain_local(mut e, max_reads, 50i64)
+        vt.format_terminal_plain(e.term, 0u64)
+    }) ?? ""
 }
 
 pub fn TerminalHubState.screen_plain(st: TerminalHubState, id: str) -> Option<str> {
@@ -174,37 +426,76 @@ pub fn TerminalHubState.screen_plain(st: TerminalHubState, id: str) -> Option<st
     .None
 }
 
-pub fn TerminalHubState.close(mut st: TerminalHubState, id: str) -> bool needs { pty.PtySys, std.os.Libc } {
-    if st.sessions.remove(id) is .Some(entry) {
-        close_pty_handle(entry.pty_handle)
-        return true
+/// Closes session `id`. A remote one returns its tunnel stream so the caller can close it there too.
+pub fn TerminalHubState.close(mut st: TerminalHubState, id: str) -> TermRoute needs { pty.PtySys, std.os.Libc } {
+    let .Some(entry) = st.sessions.remove(id) else {
+        return .Refused { reason: "terminal session not found" }
     }
-    false
+    let route: TermRoute = if entry.backend is .Remote { machine_id, stream_id } {
+        .Forward { machine_id: machine_id.clone(), stream_id: stream_id }
+    } else {
+        .Applied
+    }
+    entry.finish("terminal closed")
+    route
 }
 
 pub fn TerminalHubState.close_all(move st: TerminalHubState) needs { pty.PtySys, std.os.Libc } {
-    let keys: Vec<str> = []
-    for k in st.sessions.keys_view() {
-        keys.push(k.clone())
-    }
-    for k in keys {
-        if st.sessions.remove(k) is .Some(entry) {
-            close_pty_handle(entry.pty_handle)
-        }
+    st.close_each()
+}
+
+/// Closes every session, leaving the hub usable.
+pub fn TerminalHubState.close_each(mut st: TerminalHubState) needs { pty.PtySys, std.os.Libc } {
+    for id in st.sessions.keys() {
+        let _ = st.close(id)
     }
 }
 
 pub fn TerminalHubState.list(st: TerminalHubState) -> Vec<TerminalInfo> {
     let out: Vec<TerminalInfo> = []
-    for k in st.sessions.keys_view() {
-        if st.sessions.get_view(k) is .Some(e) {
-            out.push(TerminalInfo {
-                id: e.id.clone(),
-                cwd: e.cwd.clone(),
-                rows: e.rows,
-                cols: e.cols,
-            })
-        }
+    for e in st.sessions.values_view() {
+        out.push(e.info())
     }
     out
+}
+
+/// Queue for one client's [[TermFeed]]s; pass its `sink()` to [[TerminalHubState.attach]].
+pub fn new_term_feed() -> std.sync.Channel<TermFeed> {
+    std.sync.Channel.new<TermFeed>(SUBSCRIBER_QUEUE)
+}
+
+/// Applies `ctl` to terminal `id` wherever its PTY lives.
+pub fn control_terminal(
+    terms: std.sync.Shared<std.sync.Mutex<TerminalHubState>>,
+    id: str,
+    ctl: TermControl,
+) -> Result<(), str> needs { pty.PtySys, std.os.Libc, NodeTunnel } {
+    let route = std.sync.Shared.with_mutex<TerminalHubState, TermRoute>(terms, { mut st => st.control(id, ctl) })
+    match route {
+        .Applied => .Ok(())
+        .Refused { reason } => .Err(reason)
+        .Forward { machine_id, stream_id } => {
+            let msg: realtime.TunnelMsg = match ctl {
+                .Input { data } => .PtyInput { data: data.clone() }
+                .Resize { rows, cols } => .PtyResize { size: realtime.TunnelPtySize { rows: rows, cols: cols } }
+                .Signal { name } => .PtySignal { name: name.clone() }
+            }
+            if NodeTunnel.send(machine_id, stream_id, msg) { .Ok(()) } else { .Err("tunnel to ${machine_id} is gone") }
+        }
+    }
+}
+
+/// Closes terminal `id`, telling the owning node when it is remote. Returns whether it existed.
+pub fn close_terminal(
+    terms: std.sync.Shared<std.sync.Mutex<TerminalHubState>>,
+    id: str,
+) -> bool needs { pty.PtySys, std.os.Libc, NodeTunnel } {
+    match std.sync.Shared.with_mutex<TerminalHubState, TermRoute>(terms, { mut st => st.close(id) }) {
+        .Applied => true
+        .Refused { .. } => false
+        .Forward { machine_id, stream_id } => {
+            let _ = NodeTunnel.send(machine_id, stream_id, .PtyClose { reason: "terminal closed" })
+            true
+        }
+    }
 }

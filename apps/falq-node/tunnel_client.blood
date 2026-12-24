@@ -1,0 +1,745 @@
+/// Outbound side of the reverse tunnel (`falq-node --connect`): dials the primary, serves multiplexed RPC, live PTY streams and raw process streams over one WebSocket, and reconnects with jittered backoff.
+///
+/// One task owns the socket. RPCs run on a small worker pool, so a long `bash` call never holds up
+/// heartbeats or terminal traffic; their replies come back through `results`.
+namespace falq_node
+
+priv const RPC_WORKERS: u64 = 8u64
+/// RPCs queued behind the workers before new ones are refused as busy.
+priv const RPC_QUEUE: u64 = 64u64
+priv const MAX_NODE_PTYS: u64 = 32u64
+priv const MAX_NODE_PROCS: u64 = 32u64
+priv const PROC_READ_CHUNK: u64 = 65536u64
+/// Reads per pipe and pump while a process runs; once it has exited, its pipes are drained whole.
+priv const PROC_READS_PER_PUMP: u64 = 8u64
+priv const PROC_DRAIN_READS: u64 = 4096u64
+/// Stdin a process has not taken yet; a process this far behind is killed rather than buffered without bound.
+priv const PROC_STDIN_BACKLOG: u64 = 8388608u64
+/// Receive wait while a PTY or RPC may produce something to send, bounding its latency.
+priv const BUSY_WAIT_NS: u64 = 8000000u64
+priv const IDLE_WAIT_NS: u64 = 250000000u64
+priv const SEND_TIMEOUT_NS: u64 = 10000000000u64
+priv const PING_EVERY_NS: u64 = 15000000000u64
+priv const PEER_SILENCE_NS: u64 = 45000000000u64
+/// A connection that lasted this long counts as healthy, so the next failure starts backoff afresh.
+priv const HEALTHY_NS: u64 = 30000000000u64
+
+@derive(Eq, Show)
+pub struct ConnectConfig {
+    pub url: str
+    pub machine_id: str
+    pub token: str
+    pub root: str = ""
+}
+
+/// Parses the primary's base URL. Credentials, a query or a fragment in it are refused rather than
+/// dropped: none of them can reach the endpoints built from it.
+pub fn parse_primary(primary: str) -> Result<std.url.Url, str> {
+    let parsed: Result<std.url.Url, std.Malformed> = try std.url.parse(primary)
+    let .Ok(url) = parsed else { return .Err("primary is not a valid URL") }
+    match url.scheme {
+        "http" | "https" | "ws" | "wss" => {}
+        _ => return .Err("primary must be an http(s):// or ws(s):// URL")
+    }
+    if !url.userinfo.is_empty() || url.query.is_some() || url.fragment.is_some() {
+        return .Err("primary URL must not carry credentials, a query or a fragment")
+    }
+    .Ok(url)
+}
+
+/// `path` on the primary, below any path prefix its base URL has.
+pub fn primary_endpoint(primary: std.url.Url, scheme: str, path: str) -> str {
+    let port = if primary.port is .Some(p) { ":${p}" } else { "" }
+    let prefix = if primary.path.ends_with("/") { primary.path[0u64..primary.path.len() - 1u64].clone() } else { primary.path.clone() }
+    "${scheme}://${primary.host}${port}${prefix}${path}"
+}
+
+pub fn is_loopback_url(url: std.url.Url) -> bool {
+    url.host == "127.0.0.1" || url.host == "localhost" || url.host == "[::1]"
+}
+
+/// Turns the primary's base URL into its tunnel endpoint. Cleartext is accepted only for loopback
+/// unless `allow_insecure`: the token and every shell keystroke cross this connection.
+pub fn tunnel_url(primary: str, allow_insecure: bool) -> Result<str, str> {
+    let url = parse_primary(primary)?
+    let secure = url.scheme == "https" || url.scheme == "wss"
+    if !secure && !allow_insecure && !is_loopback_url(url) {
+        return .Err("refusing cleartext tunnel to a non-loopback primary; use https:// (or FALQ_ALLOW_INSECURE_TUNNEL=1 on a trusted private network)")
+    }
+    .Ok(primary_endpoint(url, if secure { "wss" } else { "ws" }, "/api/v1/tunnel/ws"))
+}
+
+/// 500 ms doubling to a 30 s ceiling, with equal jitter so nodes do not redial in lockstep.
+pub fn reconnect_schedule() -> schedule.Schedule fails { schedule.Error } {
+    schedule.exponential(schedule.ms(500u64)).capped(schedule.ms(30000u64))?.jittered(.Equal)?
+}
+
+pub struct RpcJob {
+    pub generation: u64
+    pub stream_id: u64
+    pub request: realtime.TunnelRpcRequest
+}
+
+pub struct RpcResult {
+    pub generation: u64
+    pub stream_id: u64
+    pub reply: realtime.TunnelRpcReply
+}
+
+priv fn decode_params<T: std.Json>(method: str, params_json: str) -> T fails { realtime.TunnelWireError } {
+    try {
+        std.json.decode<T>(params_json)?
+    } catch {
+        std.json.Bad { .. } => fail realtime.TunnelWireError { message: "invalid params for ${method}" }
+    }
+}
+
+/// Runs one RPC against the same `NodeApi` the HTTP routes use.
+pub fn dispatch_rpc(request: realtime.TunnelRpcRequest) -> realtime.TunnelRpcReply needs { NodeApi } {
+    let method = request.method
+    let params = request.params_json
+    try {
+        let result = if method == realtime.TUNNEL_METHOD_TOOL_EXEC {
+            std.json.encode(NodeApi.tool_exec(decode_params<ToolExecReq>(method, params)?))
+        } else if method == realtime.TUNNEL_METHOD_FS_READ {
+            std.json.encode(NodeApi.fs_read(decode_params<ReadReq>(method, params)?))
+        } else if method == realtime.TUNNEL_METHOD_FS_WRITE {
+            std.json.encode(NodeApi.fs_write(decode_params<WriteReq>(method, params)?))
+        } else if method == realtime.TUNNEL_METHOD_SCM_DIFF {
+            std.json.encode(NodeApi.diff(decode_params<NodeDiffReq>(method, params)?))
+        } else if method == realtime.TUNNEL_METHOD_SYS_STATS {
+            std.json.encode(NodeApi.stats())
+        } else {
+            fail realtime.TunnelWireError { message: "unknown method: ${method}" }
+        }
+        realtime.TunnelRpcReply { ok: true, result_json: result }
+    } catch {
+        realtime.TunnelWireError { message } => realtime.TunnelRpcReply { ok: false, error: message }
+    }
+}
+
+priv fn rpc_worker(
+    jobs: std.sync.Channel<RpcJob>,
+    results: std.sync.Channel<RpcResult>,
+    root: str,
+    child_env: Vec<str>,
+) needs { std.sys.Fs, std.sys.Process } {
+    provide { NodeApiLive(root, child_env) } {
+        loop {
+            let next: Result<RpcJob, std.sync.ChannelClosed> = try jobs.recv()
+            let .Ok(job) = next else { return }
+            let done = RpcResult { generation: job.generation, stream_id: job.stream_id, reply: dispatch_rpc(job.request) }
+            if results.send(move done).is_err() {
+                return
+            }
+        }
+    }
+}
+
+/// State of one connection. `ptys` and `procs` map a stream to its boxed PTY or `NodeProc`.
+priv struct NodeSession {
+    pub generation: u64
+    pub ptys: std.SecureMap<u64, u64>
+    pub procs: std.SecureMap<u64, u64>
+    pub in_flight: u64 = 0u64
+}
+
+/// A raw process behind a `proc.*` stream: plain pipes, no terminal, so nothing is echoed or
+/// line-edited. `tx` holds the stdin the process has not taken yet.
+priv struct NodeProc {
+    pub child: std.sys.IoChild
+    pub tx: std.bytes.Bytes
+    pub eof_pending: bool = false
+    pub stdin_closed: bool = false
+}
+
+/// A frame for the primary, produced while the socket is not at hand.
+priv struct Outgoing {
+    pub stream_id: u64
+    pub msg: realtime.TunnelMsg
+}
+
+priv fn send_tunnel(mut conn: http.WsConn, stream_id: u64, msg: realtime.TunnelMsg) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { http.WsConnError } {
+    conn.send_binary(realtime.encode_tunnel_cbor(stream_id, msg).view_of(), std.sys.Clock.now() + SEND_TIMEOUT_NS)?
+}
+
+priv fn NodeSession.close_stream(mut s: NodeSession, stream_id: u64) needs { pty.PtySys, std.os.Libc } {
+    if s.ptys.remove(stream_id) is .Some(h) {
+        agent.close_pty(h)
+    }
+}
+
+/// `agent.open_pty` with the sanitized environment in place of the daemon's own. The handle works
+/// with the other `agent` PTY functions.
+priv fn spawn_shell_pty(cwd: str, size: pty.WinSize) -> u64 needs { std.sys.Env, pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let shell = pty.Pty.spawn("/bin/sh", [], pty.SpawnOptions { cwd: cwd.clone(), size: size, env: agent.sanitized_pty_env() })?
+    match std.hot.try_box_new_shared<pty.Pty>(move shell) {
+        .Ok(h) => h
+        .Err(back) => {
+            let _ = pty.Pty.kill_and_close(move back)
+            fail std.sys.IoError { kind: .Other { code: 0i32 }, path: "pty.box_full" }
+        }
+    }
+}
+
+priv fn NodeSession.open_stream(mut s: NodeSession, stream_id: u64, open: realtime.TunnelPtyOpen, root: str) -> realtime.TunnelRpcReply needs { std.sys.Fs, std.sys.Env, pty.PtySys, std.os.Libc } {
+    if s.ptys.len() >= MAX_NODE_PTYS || s.ptys.contains(stream_id) || s.procs.contains(stream_id) {
+        return realtime.TunnelRpcReply { ok: false, error: "too many terminals on this node" }
+    }
+    try {
+        let cwd = resolve_confined_path(root, open.cwd)?
+        s.ptys.insert(stream_id, spawn_shell_pty(cwd, agent.pty_win_size(open.rows, open.cols))?)
+        realtime.TunnelRpcReply { ok: true }
+    } catch {
+        ConfinementError { message } => rpc_error(message)
+        err => realtime.TunnelRpcReply { ok: false, error: std.text.show(err) }
+    }
+}
+
+priv fn NodeSession.control(s: NodeSession, stream_id: u64, ctl: agent.TermControl) needs { pty.PtySys, std.os.Libc } {
+    if s.ptys.get_view(stream_id) is .Some(h) {
+        // A refused write means the shell is exiting; the next read reports that to the primary.
+        let _ = agent.control_pty(h, ctl)
+    }
+}
+
+priv fn rpc_error(message: str) -> realtime.TunnelRpcReply {
+    realtime.TunnelRpcReply { ok: false, error: message.clone() }
+}
+
+/// Starts the process `open` names on `stream_id`, with `cwd` confined to `root` like a terminal's.
+priv fn NodeSession.open_proc(mut s: NodeSession, stream_id: u64, open: realtime.TunnelProcOpen, root: str) -> realtime.TunnelRpcReply needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if s.procs.len() >= MAX_NODE_PROCS || s.procs.contains(stream_id) || s.ptys.contains(stream_id) {
+        return rpc_error("too many processes on this node")
+    }
+    if open.program.is_empty() {
+        return rpc_error("proc.open needs a program")
+    }
+    let cwd = try {
+        resolve_confined_path(root, open.cwd)?
+    } catch {
+        ConfinementError { message } => return rpc_error(message)
+    }
+    let env = agent.sanitized_child_env(agent.parse_env_entries(open.env.view_of()))
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(
+        std.sys.Command { program: open.program.clone(), args: open.args.clone(), cwd: cwd, env: .Some(env), stdout: .Capture, stderr: .Capture, timeout_ns: 0u64 },
+        std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true },
+    )
+    let child = match move spawned {
+        .Ok(c) => c
+        .Err(err) => return rpc_error("could not start ${open.program}: ${std.text.show(err)}")
+    }
+    match std.hot.try_box_new<NodeProc>(NodeProc { child: move child, tx: std.bytes.Bytes.new() }) {
+        .Ok(h) => s.procs.insert(stream_id, h)
+        .Err(back) => {
+            let NodeProc { child, .. } = move back
+            std.sys.IoChild.abort(move child)
+            return rpc_error("process table is full")
+        }
+    }
+    realtime.TunnelRpcReply { ok: true }
+}
+
+/// Kills the process group of `stream_id`, if it still has one, and reaps it.
+priv fn NodeSession.kill_proc(mut s: NodeSession, stream_id: u64) needs { std.sys.Process } {
+    if s.procs.remove(stream_id) is .Some(h) {
+        abort_proc(h)
+    }
+}
+
+priv fn abort_proc(h: u64) needs { std.sys.Process } {
+    if std.hot.try_box_take<NodeProc>(h) is .Some(p) {
+        let NodeProc { child, .. } = move p
+        std.sys.IoChild.abort(move child)
+    }
+}
+
+/// Queues `data` for the stdin of `stream_id`. Returns `true` when the process fell too far behind
+/// and was killed for it.
+priv fn NodeSession.feed_proc(mut s: NodeSession, stream_id: u64, data: Vec<u8>, eof: bool) -> bool needs { std.sys.Process } {
+    let .Some(h) = s.procs.get_cloned(stream_id) else { return false }
+    let overflow = std.hot.try_with_box_mut<NodeProc, bool>(h, { mut p =>
+        if !p.stdin_closed && !p.eof_pending {
+            p.tx.push_bytes(data.view_of())
+            p.eof_pending = eof
+        }
+        p.flush_stdin()
+        p.tx.len() > PROC_STDIN_BACKLOG
+    }) ?? false
+    if overflow {
+        s.kill_proc(stream_id)
+    }
+    overflow
+}
+
+/// Writes as much queued stdin as the pipe takes now, then closes it if the primary asked to.
+priv fn NodeProc.flush_stdin(mut p: NodeProc) needs { std.sys.Process } {
+    while !p.tx.is_empty() {
+        let n = try {
+            p.child.write_some(p.tx.view_of())?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                // A dead pipe drops the backlog; the exit shows up on the next poll.
+                if kind != .WouldBlock {
+                    p.tx.clear()
+                }
+                return
+            }
+        }
+        if n == 0u64 {
+            return
+        }
+        p.tx.consume(n)
+    }
+    if p.eof_pending && !p.stdin_closed {
+        p.child.close_stdin()
+        p.stdin_closed = true
+    }
+}
+
+/// Moves up to `rounds` chunks of one pipe into `out`.
+priv fn NodeProc.drain(mut p: NodeProc, stream_id: u64, is_stderr: bool, rounds: u64, mut buf: std.bytes.Bytes, mut out: Vec<Outgoing>) {
+    for _ in 0u64..rounds {
+        buf.clear()
+        let n = try {
+            if is_stderr { p.child.read_stderr_within(mut buf, 0u64)? } else { p.child.read_stdout_within(mut buf, 0u64)? }
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if n == 0u64 || buf.is_empty() {
+            return
+        }
+        out.push(Outgoing { stream_id: stream_id, msg: .ProcStdout { data: buf.view_of().to_vec(), is_stderr: is_stderr } })
+    }
+}
+
+priv fn proc_exit(exit: std.sys.Exit) -> realtime.TunnelProcExit {
+    match exit {
+        .Code { code } => realtime.TunnelProcExit { code: code.to_i64(), reason: "exited" }
+        .Signal { number } => realtime.TunnelProcExit { code: 0i64 - number.to_i64(), reason: "killed by signal ${number}" }
+        .Unknown => realtime.TunnelProcExit { code: -1i64, reason: "ended" }
+    }
+}
+
+/// Moves what one process has ready into `out`. Returns its exit once it has ended; the exit is
+/// read before the pipes, so the output it wrote before exiting is all sent ahead of `proc.exit`.
+priv fn NodeProc.poll(mut p: NodeProc, stream_id: u64, mut buf: std.bytes.Bytes, mut out: Vec<Outgoing>) -> Option<realtime.TunnelProcExit> needs { std.sys.Process } {
+    p.flush_stdin()
+    let waited: Result<Option<std.sys.Exit>, std.sys.IoError> = try p.child.try_wait()
+    let exited: Option<std.sys.Exit> = match waited {
+        .Ok(e) => e
+        .Err(_) => .Some(.Unknown)
+    }
+    let rounds = if exited.is_some() { PROC_DRAIN_READS } else { PROC_READS_PER_PUMP }
+    p.drain(stream_id, false, rounds, mut buf, mut out)
+    p.drain(stream_id, true, rounds, mut buf, mut out)
+    if exited is .Some(e) { .Some(proc_exit(e)) } else { .None }
+}
+
+/// Collects what every process has ready. A process that ended leaves the table with a `proc.exit`.
+priv fn NodeSession.poll_procs(mut s: NodeSession) -> Vec<Outgoing> needs { std.sys.Process } {
+    let out: Vec<Outgoing> = []
+    if s.procs.is_empty() {
+        return out
+    }
+    let buf = std.bytes.Bytes.with_capacity(PROC_READ_CHUNK)
+    for stream_id in s.procs.keys() {
+        let .Some(h) = s.procs.get_cloned(stream_id) else { continue }
+        let polled = std.hot.try_with_box_mut<NodeProc, Option<realtime.TunnelProcExit>>(h, { mut p => p.poll(stream_id, mut buf, mut out) })
+        let ended = polled ?? .Some(realtime.TunnelProcExit { code: -1i64, reason: "process handle lost" })
+        if ended is .Some(exit) {
+            s.kill_proc(stream_id)
+            out.push(Outgoing { stream_id: stream_id, msg: .ProcExit { exit: exit } })
+        }
+    }
+    out
+}
+
+priv fn NodeSession.pump_procs(mut s: NodeSession, mut conn: http.WsConn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } fails { http.WsConnError } {
+    for o in s.poll_procs() {
+        send_tunnel(mut conn, o.stream_id, o.msg)?
+    }
+}
+
+/// Handles one message from the primary. Returns `false` for one that only a node may send.
+priv fn NodeSession.on_frame(
+    mut s: NodeSession,
+    mut conn: http.WsConn,
+    jobs: std.sync.Channel<RpcJob>,
+    stream_id: u64,
+    move msg: realtime.TunnelMsg,
+    root: str,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Env, pty.PtySys, std.os.Libc } fails { http.WsConnError } {
+    match move msg {
+        .RpcRequest { request } => {
+            if jobs.try_send(RpcJob { generation: s.generation, stream_id: stream_id, request: request }).is_ok() {
+                s.in_flight += 1u64
+            } else {
+                send_tunnel(mut conn, stream_id, .RpcReply { reply: realtime.TunnelRpcReply { ok: false, error: "node is busy" } })?
+            }
+        }
+        .PtyOpen { open } => {
+            let reply = s.open_stream(stream_id, open, root)
+            send_tunnel(mut conn, stream_id, .RpcReply { reply: reply })?
+        }
+        .PtyInput { data } => s.control(stream_id, .Input { data: data })
+        .PtyResize { size } => s.control(stream_id, .Resize { rows: size.rows, cols: size.cols })
+        .PtySignal { name } => s.control(stream_id, .Signal { name: name })
+        .PtyClose { .. } => s.close_stream(stream_id)
+        .ProcOpen { open } => {
+            let reply = s.open_proc(stream_id, open, root)
+            send_tunnel(mut conn, stream_id, .RpcReply { reply: reply })?
+        }
+        .ProcStdin { data } => {
+            if s.feed_proc(stream_id, data, false) {
+                send_tunnel(mut conn, stream_id, .ProcExit { exit: realtime.TunnelProcExit { code: -1i64, reason: "stdin backlog overflow" } })?
+            }
+        }
+        .ProcEof => {
+            let _ = s.feed_proc(stream_id, [], true)
+        }
+        .ProcKill { .. } => s.kill_proc(stream_id)
+        .Ping => send_tunnel(mut conn, 0u64, .Pong)?
+        .Pong => {}
+        _ => return false
+    }
+    true
+}
+
+/// Sends what every PTY has ready. A shell that ended closes its stream.
+priv fn NodeSession.pump_ptys(mut s: NodeSession, mut conn: http.WsConn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, pty.PtySys, std.os.Libc } fails { http.WsConnError } {
+    if s.ptys.is_empty() {
+        return
+    }
+    let buf = std.bytes.Bytes.with_capacity(agent.PTY_READ_CHUNK)
+    for stream_id in s.ptys.keys() {
+        let .Some(handle) = s.ptys.get_cloned(stream_id) else { continue }
+        for _ in 0u64..8u64 {
+            let gone = agent.read_pty(handle, mut buf, 0i64)
+            if buf.len() > 0u64 {
+                send_tunnel(mut conn, stream_id, .PtyOutput { data: buf.view_of().to_vec() })?
+            }
+            if gone {
+                s.close_stream(stream_id)
+                send_tunnel(mut conn, stream_id, .PtyClose { reason: "process exited" })?
+            }
+            if gone || buf.len() == 0u64 {
+                break
+            }
+        }
+    }
+}
+
+priv fn NodeSession.flush_results(mut s: NodeSession, mut conn: http.WsConn, results: std.sync.Channel<RpcResult>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { http.WsConnError } {
+    while results.try_recv() is .Ok(done) {
+        // Results of an earlier connection have no stream here to go to.
+        if done.generation == s.generation {
+            s.in_flight -= 1u64
+            send_tunnel(mut conn, done.stream_id, .RpcReply { reply: done.reply })?
+        }
+    }
+}
+
+priv fn is_set(flag: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with<std.sync.Atomic<bool>, bool>(flag, { a => a.load(.Acquire) })
+}
+
+priv fn is_receive_timeout(err: http.WsConnError) -> bool {
+    err is .Transport(.Timeout { .. })
+}
+
+/// Waits until `deadline` for one event and handles it. Returns why the session must end, if it must.
+priv fn NodeSession.receive(
+    mut s: NodeSession,
+    mut conn: http.WsConn,
+    jobs: std.sync.Channel<RpcJob>,
+    root: str,
+    deadline: u64,
+    mut last_rx: u64,
+) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Env, pty.PtySys, std.os.Libc } fails { http.WsConnError } {
+    let received: Result<Option<http.WsEvent>, http.WsConnError> = try conn.next_event(deadline)
+    let event = match move received {
+        .Ok(ev) => ev
+        .Err(err) => {
+            if is_receive_timeout(err) {
+                return .None
+            }
+            fail err
+        }
+    }
+    last_rx = std.sys.Clock.now()
+    let decoded: Result<(u64, realtime.TunnelMsg), realtime.TunnelWireError> = match move event {
+        .None | .Some(.Closed(_)) => return .Some("primary closed the tunnel")
+        .Some(.Message(.Binary(raw))) => try realtime.decode_tunnel_cbor(raw.view_of())
+        .Some(.Message(.Text(_))) => return .Some("primary sent a text frame, not binary CBOR")
+        .Some(_) => return .None
+    }
+    match move decoded {
+        .Ok((stream_id, msg)) => if s.on_frame(mut conn, jobs, stream_id, move msg, root)? { .None } else { .Some("primary sent a frame only a node may send") }
+        .Err(err) => .Some("primary sent an invalid frame: ${err.message}")
+    }
+}
+
+priv fn NodeSession.run(
+    mut s: NodeSession,
+    mut conn: http.WsConn,
+    jobs: std.sync.Channel<RpcJob>,
+    results: std.sync.Channel<RpcResult>,
+    root: str,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Env, pty.PtySys, std.os.Libc } fails { http.WsConnError } {
+    let last_rx = std.sys.Clock.now()
+    let next_ping = last_rx + PING_EVERY_NS
+    while !is_set(stop) {
+        let now = std.sys.Clock.now()
+        if now >= last_rx + PEER_SILENCE_NS {
+            return "primary went silent"
+        }
+        if now >= next_ping {
+            next_ping = now + PING_EVERY_NS
+            conn.send_ping([], now + SEND_TIMEOUT_NS)?
+        }
+        let wait = if s.in_flight > 0u64 || !s.ptys.is_empty() || !s.procs.is_empty() { BUSY_WAIT_NS } else { IDLE_WAIT_NS }
+        if s.receive(mut conn, jobs, root, now + wait, mut last_rx)? is .Some(why) {
+            return why
+        }
+        s.flush_results(mut conn, results)?
+        s.pump_ptys(mut conn)?
+        s.pump_procs(mut conn)?
+    }
+    "stopped"
+}
+
+/// Dials once and serves until the connection ends. Returns why it ended.
+priv fn serve_connection(
+    cfg: ConnectConfig,
+    generation: u64,
+    jobs: std.sync.Channel<RpcJob>,
+    results: std.sync.Channel<RpcResult>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup, pty.PtySys, std.os.Libc } {
+    let parsed: Result<std.url.Url, std.Malformed> = try std.url.parse(cfg.url)
+    let .Ok(target) = parsed else { return "tunnel URL is not valid" }
+    let cleartext = target.scheme == "ws"
+    let dialed: Result<http.WsConn, http.WsConnError> = try http.WsConn.connect(
+        cfg.url,
+        [("Authorization", "Bearer ${cfg.token}"), ("X-Falq-Machine", cfg.machine_id.clone())],
+        .None,
+        http.WsDialConfig { allow_insecure: cleartext, allow_private_ips: cleartext },
+    )
+    let conn = match move dialed {
+        .Ok(c) => c
+        .Err(err) => return "dial failed: ${std.text.show(err)}"
+    }
+    std.sys.Stdio.eprintln("falq-node: tunnel up as ${cfg.machine_id}")
+    let tables: Option<(std.SecureMap<u64, u64>, std.SecureMap<u64, u64>)> = try {
+        .Some((std.SecureMap.new()?, std.SecureMap.new()?))
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some((ptys, procs)) = tables else {
+        http.WsConn.abort(move conn)
+        return "no entropy for the stream table"
+    }
+    let session = NodeSession { generation: generation, ptys: ptys, procs: procs }
+    let why = try {
+        session.run(mut conn, jobs, results, cfg.root, stop)?
+    } catch {
+        err => std.text.show(err)
+    }
+    for h in session.ptys.values_view() {
+        agent.close_pty(h)
+    }
+    // Remote processes die with the tunnel: nobody is left to read them or to stop them.
+    for h in session.procs.values_view() {
+        abort_proc(h)
+    }
+    http.WsConn.abort(move conn)
+    why
+}
+
+/// Entropy only spreads redials out, so a failed read falls back to the clock instead of giving up.
+priv fn next_delay(mut backoff: schedule.Driver, now: u64) -> u64 needs { std.sys.Random } {
+    let entropy = try {
+        std.bytes.load_u64_le(std.sys.Random.bytes(8u64)?.view_of(), 0u64)
+    } catch {
+        std.os.Errno { .. } => now
+    }
+    match backoff.step(now, entropy, .None) {
+        .Continue { delay_ns, .. } => delay_ns
+        .Done => schedule.ms(30000u64)
+    }
+}
+
+priv fn redial_loop(
+    cfg: ConnectConfig,
+    mut backoff: schedule.Driver,
+    jobs: std.sync.Channel<RpcJob>,
+    results: std.sync.Channel<RpcResult>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup, pty.PtySys, std.os.Libc } {
+    let generation: u64 = 0u64
+    while !is_set(stop) {
+        generation += 1u64
+        let started = std.sys.Clock.now()
+        let why = serve_connection(cfg, generation, jobs, results, stop)
+        if is_set(stop) {
+            return
+        }
+        let now = std.sys.Clock.now()
+        if now - started >= HEALTHY_NS {
+            backoff.reset_at(now)
+        }
+        let delay = next_delay(mut backoff, now)
+        std.sys.Stdio.eprintln("falq-node: tunnel down (${why}); retrying in ${delay / 1000000u64} ms")
+        std.sys.Clock.sleep(std.time.Duration { ns: delay.to_i64() })
+    }
+}
+
+/// Keeps the tunnel to the primary up until `stop` is set.
+pub fn run_connect(cfg: ConnectConfig, stop: std.sync.Shared<std.sync.Atomic<bool>>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, pty.PtySys, std.os.Libc } fails { schedule.Error } {
+    let backoff = schedule.Driver.new_at(reconnect_schedule()?, std.sys.Clock.now())
+    let jobs = std.sync.Channel.new<RpcJob>(RPC_QUEUE)
+    defer std.sync.Channel.release<RpcJob>(move jobs)
+    let results = std.sync.Channel.unbounded<RpcResult>()
+    defer std.sync.Channel.release<RpcResult>(move results)
+    // Read once, here: a forked worker cannot reach the live environment.
+    let child_env = agent.sanitized_child_env()
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0u64..RPC_WORKERS {
+            workers.push(fork { rpc_worker(jobs, results, cfg.root, child_env) })
+        }
+        redial_loop(cfg, mut backoff, jobs, results, stop)
+        jobs.close()
+        for w in move workers {
+            std.tasks.Task.join_ok(move w)
+        }
+    }
+}
+
+/// Polls the processes of `s` until `stream_id` reports its exit, collecting its stdout.
+priv fn poll_until_exit(mut s: NodeSession, stream_id: u64) -> (str, Option<realtime.TunnelProcExit>) needs { std.sys.Process, std.sys.Clock } {
+    let seen = ""
+    for _ in 0u64..1000u64 {
+        for o in s.poll_procs() {
+            if o.stream_id != stream_id { continue }
+            match o.msg {
+                .ProcStdout { data, is_stderr } => if !is_stderr { seen.push(std.text.from_utf8_slice(data.view_of()) ?? "?") }
+                .ProcExit { exit } => return (seen, .Some(exit.clone()))
+                _ => {}
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+    (seen, .None)
+}
+
+test "node proc streams confine cwd to the root, pipe raw stdin without echo, and kill process groups" {
+    provide { std.sys.Host } {
+        let s = NodeSession { generation: 1u64, ptys: std.SecureMap.new()?, procs: std.SecureMap.new()? }
+        assert s.open_proc(1u64, realtime.TunnelProcOpen { program: "/bin/sh", cwd: "/tmp/../etc" }, "/tmp").error.contains("outside")
+        assert !s.open_proc(3u64, realtime.TunnelProcOpen { program: "/bin/sh", cwd: "/etc" }, "/tmp").ok
+        assert !s.open_proc(5u64, realtime.TunnelProcOpen { program: "" }, "/tmp").ok
+        assert s.procs.is_empty()
+
+        let echo = realtime.TunnelProcOpen { program: "/bin/sh", args: ["-c", "read line; echo \"got:$$line in $$(pwd)\""] }
+        assert s.open_proc(7u64, echo, "/tmp").ok
+        assert !s.open_proc(7u64, realtime.TunnelProcOpen { program: "/bin/cat" }, "/tmp").ok
+        assert !s.feed_proc(7u64, std.bytes.of_str("hi\n"), false)
+        let (out, exit) = poll_until_exit(mut s, 7u64)
+        assert out == "got:hi in /tmp\n"
+        assert exit == .Some(realtime.TunnelProcExit { code: 0i64, reason: "exited" })
+        assert !s.procs.contains(7u64)
+
+        assert s.open_proc(9u64, realtime.TunnelProcOpen { program: "/bin/cat" }, "/tmp").ok
+        assert !s.feed_proc(9u64, std.bytes.of_str("raw"), true)
+        let (cat_out, cat_exit) = poll_until_exit(mut s, 9u64)
+        assert cat_out == "raw" && cat_exit == .Some(realtime.TunnelProcExit { code: 0i64, reason: "exited" })
+
+        assert s.open_proc(11u64, realtime.TunnelProcOpen { program: "/bin/sh", args: ["-c", "sleep 30 & sleep 30"] }, "/tmp").ok
+        s.kill_proc(11u64)
+        assert s.procs.is_empty()
+    }
+}
+
+/// Names in the output of `env` that are neither on the child allowlist nor set by the shell itself.
+priv fn foreign_env_names(env_output: str) -> Vec<str> {
+    let known: Vec<str> = [
+        "HOME", "PATH", "USER", "LOGNAME", "SHELL", "TERM", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR",
+        "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "NO_COLOR",
+        "COLORTERM", "EDITOR", "VISUAL", "PWD", "OLDPWD", "SHLVL", "_",
+    ]
+    let out: Vec<str> = []
+    for raw_line in env_output.lines() {
+        let trimmed = raw_line.trim()
+        let line = if trimmed.starts_with("$ ") {
+            trimmed[2u64..trimmed.len()].clone()
+        } else if trimmed.starts_with("# ") {
+            trimmed[2u64..trimmed.len()].clone()
+        } else {
+            trimmed
+        }
+        let at = line.find("=") ?? 0u64
+        if at > 0u64 && !known.contains(line[0u64..at]) {
+            out.push(line[0u64..at].clone())
+        }
+    }
+    out
+}
+
+/// Polls PTY `stream_id` until `marker` shows up in its output, and returns everything read.
+priv fn read_pty_until(s: NodeSession, stream_id: u64, marker: str) -> str needs { pty.PtySys, std.os.Libc } {
+    let seen = ""
+    let buf = std.bytes.Bytes.new()
+    let .Some(h) = s.ptys.get_cloned(stream_id) else { return seen }
+    for _ in 0u64..100u64 {
+        let gone = agent.read_pty(h, mut buf, 100i64)
+        seen.push(std.text.from_utf8_slice(buf.view_of()) ?? "?")
+        if gone || seen.contains(marker) {
+            break
+        }
+    }
+    seen
+}
+
+test "open_proc and open_stream refuse a cwd that leaves the root through a symlink or a shared prefix" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("falq-node-cwd")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("root")?
+        let sibling = tmp.join("root2")?
+        std.sys.Fs.make_dir_all("${root}/sub")?
+        std.sys.Fs.make_dir_all(sibling)?
+        std.sys.Fs.symlink(sibling, "${root}/out")?
+        let s = NodeSession { generation: 1u64, ptys: std.SecureMap.new()?, procs: std.SecureMap.new()? }
+        for cwd in ["${root}/out", "out", sibling.clone(), "../root2", "/etc"] {
+            let proc = s.open_proc(1u64, realtime.TunnelProcOpen { program: "/bin/pwd", cwd: cwd.clone() }, root)
+            assert !proc.ok && proc.error.contains("outside")
+            let term = s.open_stream(1u64, realtime.TunnelPtyOpen { cwd: cwd.clone() }, root)
+            assert !term.ok && term.error.contains("outside")
+        }
+        assert s.procs.is_empty() && s.ptys.is_empty()
+        assert s.open_proc(1u64, realtime.TunnelProcOpen { program: "/bin/pwd", cwd: "sub" }, root).ok
+        assert poll_until_exit(mut s, 1u64).0 == "${std.sys.Fs.resolve(root)?}/sub\n"
+    }
+}
+
+test "tunneled processes and terminals get the sanitized environment, not the daemon's" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let s = NodeSession { generation: 1u64, ptys: std.SecureMap.new()?, procs: std.SecureMap.new()? }
+        let open = realtime.TunnelProcOpen { program: "/usr/bin/env", env: ["FALQ_TASK=a=b", "HOME=/nowhere"] }
+        assert s.open_proc(1u64, open, "/tmp").ok
+        let (out, _) = poll_until_exit(mut s, 1u64)
+        assert out.contains("FALQ_TASK=a=b\n") && out.contains("HOME=/nowhere\n") && out.contains("PATH=")
+        assert foreign_env_names(out) == ["FALQ_TASK"]
+
+        assert s.open_stream(3u64, realtime.TunnelPtyOpen {}, "/tmp").ok
+        assert !s.open_proc(3u64, realtime.TunnelProcOpen { program: "/bin/cat" }, "/tmp").ok
+        s.control(3u64, .Input { data: std.bytes.of_str("env; echo done-$$((6*7))\n") })
+        let term = read_pty_until(s, 3u64, "done-42")
+        s.close_stream(3u64)
+        assert term.contains("PATH=") && term.contains("done-42")
+        assert foreign_env_names(term).is_empty()
+    }
+}

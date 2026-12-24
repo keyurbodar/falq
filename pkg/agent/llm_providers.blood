@@ -1,0 +1,1578 @@
+/// Wire codecs for the OpenAI, Anthropic Messages, and Gemini streaming APIs, plus ordered endpoint failover.
+/// Encoders write JSON directly; decoders walk each SSE payload with `std.json.Cursor` and never build a DOM.
+namespace agent
+
+@derive(Copy, Eq, Show)
+pub enum LlmProvider {
+    OpenAi
+    Anthropic
+    Gemini
+}
+
+pub fn LlmProvider.from_kind(kind: str) -> Option<LlmProvider> {
+    match kind.lower() {
+        "openai" | "openai-responses" => .Some(.OpenAi)
+        "anthropic" => .Some(.Anthropic)
+        "gemini" | "google" => .Some(.Gemini)
+        _ => .None
+    }
+}
+
+/// Recognises the first-party hosts and gateways that mount a provider's API under its own path.
+pub fn LlmProvider.detect(base_url: str) -> LlmProvider {
+    let u = base_url.lower()
+    if u.contains("api.anthropic.com") || u.contains("/anthropic/v1") {
+        return .Anthropic
+    }
+    if u.contains("generativelanguage.googleapis.com") || u.contains("/google/v1") {
+        return .Gemini
+    }
+    .OpenAi
+}
+
+/// The request and stream format spoken to an endpoint. One provider may serve several.
+@derive(Copy, Eq, Show)
+pub enum LlmWire {
+    ChatCompletions
+    Responses
+    Anthropic
+    Gemini
+}
+
+/// The wire a `ProviderConfig.kind` names; `openai` alone means Chat Completions.
+pub fn LlmWire.from_kind(kind: str) -> Option<LlmWire> {
+    if kind.lower() == "openai-responses" {
+        return .Some(.Responses)
+    }
+    let .Some(provider) = LlmProvider.from_kind(kind) else { return .None }
+    .Some(LlmWire.from_provider(provider))
+}
+
+pub fn LlmWire.from_provider(provider: LlmProvider) -> LlmWire {
+    match provider {
+        .OpenAi => .ChatCompletions
+        .Anthropic => .Anthropic
+        .Gemini => .Gemini
+    }
+}
+
+/// How hard a model should think, folded onto the steps every provider shares.
+@derive(Copy, Eq, Show)
+priv enum Effort {
+    Low
+    Medium
+    High
+    XHigh
+    Max
+}
+
+priv fn Effort.parse(raw: str) -> Option<Effort> {
+    match raw.trim().lower() {
+        "none" | "minimal" | "low" => .Some(.Low)
+        "medium" => .Some(.Medium)
+        "high" => .Some(.High)
+        "xhigh" => .Some(.XHigh)
+        "max" => .Some(.Max)
+        _ => .None
+    }
+}
+
+/// Reasoning the provider requires back on the next step of the same turn. `origin` is the
+/// endpoint that produced it: signatures are meaningless anywhere else, so other endpoints skip it.
+@derive(std.Json, Eq, Show)
+pub struct ReasoningBlock {
+    pub origin: str
+    pub text: str = ""
+    pub signature: str = ""
+    pub redacted: str = ""
+}
+
+/// Whether the provider signed this block, so it is only valid where it was produced.
+pub fn ReasoningBlock.is_bound(b: ReasoningBlock) -> bool {
+    !b.signature.is_empty() || !b.redacted.is_empty()
+}
+
+priv const GEMINI_SYNTHETIC_ID: str = "gemini-call-"
+/// Google's documented stand-in for a function call that Gemini itself did not sign.
+priv const GEMINI_SKIP_SIGNATURE: str = "skip_thought_signature_validator"
+
+// ---- request encoding ----
+
+/// Everything a request body needs besides its messages. No `tools` means tools are off.
+priv struct BodyShape {
+    pub model: str
+    pub system_prompt: str
+    pub tools: Vec<ToolSpec> = []
+    pub origin: str = ""
+    pub response_schema_json: str = ""
+    pub reasoning_effort: str = ""
+    pub prompt_cache_key: str = ""
+}
+
+priv fn combined_tool_specs(enable_tools: bool, extra: Vec<ToolSpec>) -> Vec<ToolSpec> {
+    if !enable_tools {
+        return []
+    }
+    let all = builtin_tool_specs()
+    all.append_move(extra.clone())
+    all
+}
+
+pub fn encode_chat_request_json(
+    model: str,
+    system_prompt: str,
+    messages: [Message],
+    enable_tools: bool,
+    origin: str = "",
+    extra_tools: Vec<ToolSpec> = [],
+    response_schema_json: str = "",
+    reasoning_effort: str = "",
+    prompt_cache_key: str = "",
+) -> str fails { std.json.Bad } {
+    chat_body(BodyShape {
+        model: model.clone(),
+        system_prompt: system_prompt.clone(),
+        tools: combined_tool_specs(enable_tools, extra_tools),
+        origin: origin.clone(),
+        response_schema_json: response_schema_json.clone(),
+        reasoning_effort: reasoning_effort.clone(),
+        prompt_cache_key: prompt_cache_key.clone(),
+    }, messages)?
+}
+
+priv fn chat_body(r: BodyShape, messages: [Message]) -> str fails { std.json.Bad } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", r.model)
+    w.field_bool("stream", true)
+    w.key("stream_options")
+    w.begin_object()
+    w.field_bool("include_usage", true)
+    w.end_object()
+    if !r.reasoning_effort.is_empty() {
+        w.field_str("reasoning_effort", r.reasoning_effort)
+    }
+    if !r.prompt_cache_key.is_empty() {
+        w.field_str("prompt_cache_key", r.prompt_cache_key)
+    }
+    w.key("messages")
+    w.begin_array()
+    if !r.system_prompt.is_empty() {
+        w.begin_object()
+        w.field_str("role", Role.System.as_str())
+        w.field_str("content", r.system_prompt)
+        w.end_object()
+    }
+    for m in messages {
+        w.begin_object()
+        w.field_str("role", m.role)
+        if m.has_role(.User) && !m.attachments.is_empty() {
+            w.key("content")
+            w.begin_array()
+            if !m.content.is_empty() {
+                w.begin_object()
+                w.field_str("type", "text")
+                w.field_str("text", m.content)
+                w.end_object()
+            }
+            for att in m.attachments {
+                if att.mime_type.starts_with("image/") && !att.base64_data.is_empty() {
+                    w.begin_object()
+                    w.field_str("type", "image_url")
+                    w.key("image_url")
+                    w.begin_object()
+                    w.field_str("url", "data:${att.mime_type};base64,${att.base64_data}")
+                    w.end_object()
+                    w.end_object()
+                } else {
+                    w.begin_object()
+                    w.field_str("type", "text")
+                    w.field_str("text", "[Attachment: ${att.filename} (${att.mime_type})]")
+                    w.end_object()
+                }
+            }
+            w.end_array()
+        } else {
+            w.field_str("content", m.content)
+        }
+        if m.has_role(.Tool) && !m.tool_call_id.is_empty() {
+            w.field_str("tool_call_id", m.tool_call_id)
+        }
+        if m.has_role(.Assistant) && !m.tool_calls.is_empty() {
+            for block in m.reasoning {
+                if block.origin == r.origin && !block.text.is_empty() {
+                    w.field_str("reasoning_content", block.text)
+                    break
+                }
+            }
+            w.key("tool_calls")
+            w.begin_array()
+            for tc in m.tool_calls {
+                w.begin_object()
+                w.field_str("id", tc.id)
+                w.field_str("type", "function")
+                w.key("function")
+                w.begin_object()
+                w.field_str("name", tc.name)
+                w.field_str("arguments", tc.args_json)
+                w.end_object()
+                w.end_object()
+            }
+            w.end_array()
+        }
+        w.end_object()
+    }
+    w.end_array()
+    if !r.tools.is_empty() {
+        w.key("tools")
+        w.begin_array()
+        for t in r.tools {
+            w.begin_object()
+            w.field_str("type", "function")
+            w.key("function")
+            w.begin_object()
+            w.field_str("name", t.name)
+            w.field_str("description", t.description)
+            w.field_raw("parameters", t.params_json)?
+            w.end_object()
+            w.end_object()
+        }
+        w.end_array()
+    }
+    if !r.response_schema_json.trim().is_empty() {
+        w.key("response_format")
+        w.begin_object()
+        w.field_str("type", "json_schema")
+        w.key("json_schema")
+        w.begin_object()
+        w.field_str("name", "falq_structured_output")
+        w.field_bool("strict", true)
+        w.field_raw("schema", r.response_schema_json)?
+        w.end_object()
+        w.end_object()
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// OpenAI models that reason; the others reject `reasoning` and encrypted reasoning items.
+priv fn takes_openai_reasoning(model: str) -> bool {
+    let parts = model.lower().split("/")
+    let base = parts[parts.len() - 1u64]
+    base.starts_with("gpt-5") || base.starts_with("o1") || base.starts_with("o3") || base.starts_with("o4") || base.contains("codex")
+}
+
+priv fn write_responses_user(mut w: std.json.Writer, m: Message) {
+    w.begin_object()
+    w.field_str("role", Role.User.as_str())
+    w.key("content")
+    w.begin_array()
+    if !m.content.is_empty() || m.attachments.is_empty() {
+        w.begin_object()
+        w.field_str("type", "input_text")
+        w.field_str("text", m.content)
+        w.end_object()
+    }
+    for att in m.attachments {
+        w.begin_object()
+        if att.mime_type.starts_with("image/") && !att.base64_data.is_empty() {
+            w.field_str("type", "input_image")
+            w.field_str("image_url", "data:${att.mime_type};base64,${att.base64_data}")
+        } else {
+            w.field_str("type", "input_text")
+            w.field_str("text", "[Attachment: ${att.filename} (${att.mime_type})]")
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+priv fn write_responses_assistant(mut w: std.json.Writer, m: Message, origin: str) {
+    for block in m.reasoning {
+        if block.origin != origin || block.signature.is_empty() {
+            continue
+        }
+        w.begin_object()
+        w.field_str("type", "reasoning")
+        w.key("summary")
+        w.begin_array()
+        if !block.text.is_empty() {
+            w.begin_object()
+            w.field_str("type", "summary_text")
+            w.field_str("text", block.text)
+            w.end_object()
+        }
+        w.end_array()
+        w.field_str("encrypted_content", block.signature)
+        w.end_object()
+    }
+    if !m.content.is_empty() {
+        w.begin_object()
+        w.field_str("role", Role.Assistant.as_str())
+        w.field_str("content", m.content)
+        w.end_object()
+    }
+    for tc in m.tool_calls {
+        w.begin_object()
+        w.field_str("type", "function_call")
+        w.field_str("call_id", tc.id)
+        w.field_str("name", tc.name)
+        w.field_str("arguments", tc.args_json)
+        w.end_object()
+    }
+}
+
+/// Encodes an OpenAI Responses API request. Nothing is stored server-side, so a reasoning model's
+/// encrypted reasoning items travel with the history instead.
+pub fn encode_responses_request_json(
+    model: str,
+    system_prompt: str,
+    messages: [Message],
+    enable_tools: bool,
+    origin: str = "",
+    extra_tools: Vec<ToolSpec> = [],
+    response_schema_json: str = "",
+    reasoning_effort: str = "",
+    prompt_cache_key: str = "",
+) -> str fails { std.json.Bad } {
+    responses_body(BodyShape {
+        model: model.clone(),
+        system_prompt: system_prompt.clone(),
+        tools: combined_tool_specs(enable_tools, extra_tools),
+        origin: origin.clone(),
+        response_schema_json: response_schema_json.clone(),
+        reasoning_effort: reasoning_effort.clone(),
+        prompt_cache_key: prompt_cache_key.clone(),
+    }, messages)?
+}
+
+priv fn responses_body(r: BodyShape, messages: [Message]) -> str fails { std.json.Bad } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", r.model)
+    w.field_bool("stream", true)
+    w.field_bool("store", false)
+    let instructions = joined_system(r.system_prompt, messages)
+    if !instructions.is_empty() {
+        w.field_str("instructions", instructions)
+    }
+    if !r.prompt_cache_key.is_empty() {
+        w.field_str("prompt_cache_key", r.prompt_cache_key)
+    }
+    if !r.reasoning_effort.is_empty() || takes_openai_reasoning(r.model) {
+        w.key("reasoning")
+        w.begin_object()
+        if !r.reasoning_effort.is_empty() {
+            w.field_str("effort", r.reasoning_effort)
+        }
+        w.field_str("summary", "auto")
+        w.end_object()
+        w.field<Vec<str>>("include", ["reasoning.encrypted_content"])
+    }
+    w.key("input")
+    w.begin_array()
+    for m in messages {
+        match Role.parse(m.role) {
+            .Some(.System) => {}
+            .Some(.Assistant) => write_responses_assistant(mut w, m, r.origin)
+            .Some(.Tool) => {
+                w.begin_object()
+                w.field_str("type", "function_call_output")
+                w.field_str("call_id", m.tool_call_id)
+                w.field_str("output", m.content)
+                w.end_object()
+            }
+            _ => write_responses_user(mut w, m)
+        }
+    }
+    w.end_array()
+    if !r.tools.is_empty() {
+        w.key("tools")
+        w.begin_array()
+        for t in r.tools {
+            w.begin_object()
+            w.field_str("type", "function")
+            w.field_str("name", t.name)
+            w.field_str("description", t.description)
+            w.field_raw("parameters", t.params_json)?
+            // The Responses API defaults to strict schemas, which these are not.
+            w.field_bool("strict", false)
+            w.end_object()
+        }
+        w.end_array()
+    }
+    if !r.response_schema_json.trim().is_empty() {
+        w.key("text")
+        w.begin_object()
+        w.key("format")
+        w.begin_object()
+        w.field_str("type", "json_schema")
+        w.field_str("name", "falq_structured_output")
+        w.field_bool("strict", true)
+        w.field_raw("schema", r.response_schema_json)?
+        w.end_object()
+        w.end_object()
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Tool arguments as a JSON object; a model that emitted anything else replays as `{}`.
+priv fn args_object(args_json: str) -> str {
+    let is_object = try {
+        let probe = std.json.Writer.new()
+        probe.raw(args_json)?
+        std.json.Cursor.new(probe.view_of()).kind()? is .Object
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if is_object { args_json.clone() } else { "{}" }
+}
+
+/// Folds `system`-role history entries (the compaction brief) into the system prompt, where
+/// Anthropic and Gemini expect them.
+priv fn joined_system(system_prompt: str, messages: [Message]) -> str {
+    let out = system_prompt.clone()
+    for m in messages {
+        if m.has_role(.System) && !m.content.is_empty() {
+            out = if out.is_empty() { m.content.clone() } else { "${out}\n\n${m.content}" }
+        }
+    }
+    out
+}
+
+/// Claude 4.6 and later take adaptive thinking; older Claude models and other vendors' models
+/// served over the Messages wire reject the field.
+priv fn takes_adaptive_thinking(model: str) -> bool {
+    if !model.starts_with("claude-") {
+        return false
+    }
+    for old in ["claude-3", "-4-5", "-4-1", "-4-0", "-4-2025"] {
+        if model.contains(old) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn write_ephemeral(mut w: std.json.Writer) {
+    w.key("cache_control")
+    w.begin_object()
+    w.field_str("type", "ephemeral")
+    w.end_object()
+}
+
+priv fn anthropic_has_content(m: Message) -> bool {
+    m.has_role(.Tool) || !m.content.is_empty() || !m.tool_calls.is_empty() || !m.attachments.is_empty()
+}
+
+priv fn anthropic_effort(model: str, effort: Effort) -> str {
+    match effort {
+        .Low => "low"
+        .Medium => "medium"
+        .High => "high"
+        // Claude 4.6 has no step between `high` and `max`.
+        .XHigh => if model.contains("-4-6") { "high" } else { "xhigh" }
+        .Max => "max"
+    }
+}
+
+/// Claude models before 4.6 that think only when given a token budget.
+priv fn takes_thinking_budget(model: str) -> bool {
+    model.starts_with("claude-") && !takes_adaptive_thinking(model) && (!model.contains("claude-3") || model.contains("claude-3-7"))
+}
+
+/// Tokens to think with; always below the 32000 `max_tokens` those models are sent.
+priv fn thinking_budget(effort: Effort) -> u64 {
+    match effort {
+        .Low => 4096u64
+        .Medium => 10000u64
+        .High => 20000u64
+        .XHigh | .Max => 28000u64
+    }
+}
+
+/// Budgeted thinking needs the assistant turn of an open tool loop to still open with its signed
+/// thinking, which is gone after a failover from another endpoint or a context shake.
+priv fn can_think_manually(messages: [Message], origin: str) -> bool {
+    let i = messages.len()
+    let in_tool_loop = false
+    while i > 0u64 {
+        i -= 1u64
+        let m = messages[i]
+        match Role.parse(m.role) {
+            .Some(.Tool) => in_tool_loop = true
+            .Some(.Assistant) => return !in_tool_loop || m.reasoning.any({ b => b.origin == origin && b.is_bound() })
+            .Some(.User) => return true
+            _ => {}
+        }
+    }
+    true
+}
+
+pub fn encode_anthropic_request_json(
+    model: str,
+    system_prompt: str,
+    messages: [Message],
+    enable_tools: bool,
+    origin: str,
+    extra_tools: Vec<ToolSpec> = [],
+    response_schema_json: str = "",
+    reasoning_effort: str = "",
+) -> str fails { std.json.Bad } {
+    anthropic_body(BodyShape {
+        model: model.clone(),
+        system_prompt: system_prompt.clone(),
+        tools: combined_tool_specs(enable_tools, extra_tools),
+        origin: origin.clone(),
+        response_schema_json: response_schema_json.clone(),
+        reasoning_effort: reasoning_effort.clone(),
+    }, messages)?
+}
+
+priv fn anthropic_body(r: BodyShape, messages: [Message]) -> str fails { std.json.Bad } {
+    let adaptive = takes_adaptive_thinking(r.model)
+    let effort = Effort.parse(r.reasoning_effort)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", r.model)
+    w.field_bool("stream", true)
+    w.field_u64("max_tokens", if adaptive { 64000u64 } else { 32000u64 })
+    if adaptive {
+        w.key("thinking")
+        w.begin_object()
+        w.field_str("type", "adaptive")
+        w.field_str("display", "summarized")
+        w.end_object()
+    } else if effort is .Some(e) && takes_thinking_budget(r.model) && can_think_manually(messages, r.origin) {
+        w.key("thinking")
+        w.begin_object()
+        w.field_str("type", "enabled")
+        w.field_u64("budget_tokens", thinking_budget(e))
+        w.end_object()
+    }
+    if !r.tools.is_empty() {
+        w.key("tools")
+        w.begin_array()
+        for i in 0u64..r.tools.len() {
+            let t = r.tools[i]
+            w.begin_object()
+            w.field_str("name", t.name)
+            w.field_str("description", t.description)
+            w.field_raw("input_schema", t.params_json)?
+            if i + 1u64 == r.tools.len() {
+                write_ephemeral(mut w)
+            }
+            w.end_object()
+        }
+        w.end_array()
+    }
+    let has_schema = !r.response_schema_json.trim().is_empty()
+    let has_effort = adaptive && effort.is_some()
+    if has_schema || has_effort {
+        w.key("output_config")
+        w.begin_object()
+        if has_effort && effort is .Some(e) {
+            w.field_str("effort", anthropic_effort(r.model, e))
+        }
+        if has_schema {
+            w.key("format")
+            w.begin_object()
+            w.field_str("type", "json_schema")
+            w.field_raw("schema", r.response_schema_json)?
+            w.end_object()
+        }
+        w.end_object()
+    }
+    let system = joined_system(r.system_prompt, messages)
+    if !system.is_empty() {
+        w.key("system")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("type", "text")
+        w.field_str("text", system)
+        write_ephemeral(mut w)
+        w.end_object()
+        w.end_array()
+    }
+    let turns: Vec<u64> = []
+    for i in 0u64..messages.len() {
+        if !messages[i].has_role(.System) && anthropic_has_content(messages[i]) {
+            turns.push(i)
+        }
+    }
+    w.key("messages")
+    w.begin_array()
+    let at: u64 = 0u64
+    while at < turns.len() {
+        let m = messages[turns[at]].clone()
+        let last = at + 1u64 == turns.len()
+        w.begin_object()
+        w.field_str("role", if m.has_role(.Assistant) { Role.Assistant.as_str() } else { Role.User.as_str() })
+        w.key("content")
+        w.begin_array()
+        if m.has_role(.Tool) {
+            // Every result of one parallel tool batch belongs in a single user message.
+            while true {
+                let result = messages[turns[at]].clone()
+                let more = at + 1u64 < turns.len() && messages[turns[at + 1u64]].has_role(.Tool)
+                w.begin_object()
+                w.field_str("type", "tool_result")
+                w.field_str("tool_use_id", result.tool_call_id)
+                w.field_str("content", result.content)
+                if at + 1u64 == turns.len() {
+                    write_ephemeral(mut w)
+                }
+                w.end_object()
+                if !more {
+                    break
+                }
+                at += 1u64
+            }
+        } else {
+            for block in m.reasoning {
+                if block.origin != r.origin {
+                    continue
+                }
+                if !block.redacted.is_empty() {
+                    w.begin_object()
+                    w.field_str("type", "redacted_thinking")
+                    w.field_str("data", block.redacted)
+                    w.end_object()
+                } else if !block.signature.is_empty() {
+                    w.begin_object()
+                    w.field_str("type", "thinking")
+                    w.field_str("thinking", block.text)
+                    w.field_str("signature", block.signature)
+                    w.end_object()
+                }
+            }
+            for att in m.attachments {
+                if !att.base64_data.is_empty() && (att.mime_type.starts_with("image/") || att.mime_type == "application/pdf") {
+                    w.begin_object()
+                    w.field_str("type", if att.mime_type == "application/pdf" { "document" } else { "image" })
+                    w.key("source")
+                    w.begin_object()
+                    w.field_str("type", "base64")
+                    w.field_str("media_type", att.mime_type)
+                    w.field_str("data", att.base64_data)
+                    w.end_object()
+                    w.end_object()
+                }
+            }
+            if !m.content.is_empty() {
+                w.begin_object()
+                w.field_str("type", "text")
+                w.field_str("text", m.content)
+                if last && m.tool_calls.is_empty() {
+                    write_ephemeral(mut w)
+                }
+                w.end_object()
+            }
+            for tc in m.tool_calls {
+                w.begin_object()
+                w.field_str("type", "tool_use")
+                w.field_str("id", tc.id)
+                w.field_str("name", tc.name)
+                w.field_raw("input", args_object(tc.args_json))?
+                w.end_object()
+            }
+        }
+        w.end_array()
+        w.end_object()
+        at += 1u64
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn write_gemini_text(mut w: std.json.Writer, text: str) {
+    w.begin_object()
+    w.field_str("text", text)
+    w.end_object()
+}
+
+pub fn encode_gemini_request_json(
+    model: str,
+    system_prompt: str,
+    messages: [Message],
+    enable_tools: bool,
+    extra_tools: Vec<ToolSpec> = [],
+    response_schema_json: str = "",
+    reasoning_effort: str = "",
+) -> str fails { std.json.Bad } {
+    gemini_body(BodyShape {
+        model: model.clone(),
+        system_prompt: system_prompt.clone(),
+        tools: combined_tool_specs(enable_tools, extra_tools),
+        response_schema_json: response_schema_json.clone(),
+        reasoning_effort: reasoning_effort.clone(),
+    }, messages)?
+}
+
+priv fn gemini_body(r: BodyShape, messages: [Message]) -> str fails { std.json.Bad } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let system = joined_system(r.system_prompt, messages)
+    if !system.is_empty() {
+        w.key("systemInstruction")
+        w.begin_object()
+        w.key("parts")
+        w.begin_array()
+        write_gemini_text(mut w, system)
+        w.end_array()
+        w.end_object()
+    }
+    let turns: Vec<u64> = []
+    for i in 0u64..messages.len() {
+        if !messages[i].has_role(.System) && anthropic_has_content(messages[i]) {
+            turns.push(i)
+        }
+    }
+    w.key("contents")
+    w.begin_array()
+    let at: u64 = 0u64
+    while at < turns.len() {
+        let m = messages[turns[at]].clone()
+        w.begin_object()
+        w.field_str("role", if m.has_role(.Assistant) { "model" } else { Role.User.as_str() })
+        w.key("parts")
+        w.begin_array()
+        if m.has_role(.Tool) {
+            while true {
+                let result = messages[turns[at]].clone()
+                w.begin_object()
+                w.key("functionResponse")
+                w.begin_object()
+                if !result.tool_call_id.starts_with(GEMINI_SYNTHETIC_ID) {
+                    w.field_str("id", result.tool_call_id)
+                }
+                w.field_str("name", result.tool_name)
+                w.key("response")
+                w.begin_object()
+                w.field_str("result", result.content)
+                w.end_object()
+                w.end_object()
+                w.end_object()
+                if at + 1u64 >= turns.len() || !messages[turns[at + 1u64]].has_role(.Tool) {
+                    break
+                }
+                at += 1u64
+            }
+        } else {
+            for att in m.attachments {
+                if !att.base64_data.is_empty() {
+                    w.begin_object()
+                    w.key("inlineData")
+                    w.begin_object()
+                    w.field_str("mimeType", att.mime_type)
+                    w.field_str("data", att.base64_data)
+                    w.end_object()
+                    w.end_object()
+                }
+            }
+            if !m.content.is_empty() {
+                write_gemini_text(mut w, m.content)
+            }
+            for i in 0u64..m.tool_calls.len() {
+                let tc = m.tool_calls[i].clone()
+                w.begin_object()
+                w.key("functionCall")
+                w.begin_object()
+                if !tc.id.starts_with(GEMINI_SYNTHETIC_ID) {
+                    w.field_str("id", tc.id)
+                }
+                w.field_str("name", tc.name)
+                w.field_raw("args", args_object(tc.args_json))?
+                w.end_object()
+                if !tc.signature.is_empty() {
+                    w.field_str("thoughtSignature", tc.signature)
+                } else if i == 0u64 {
+                    w.field_str("thoughtSignature", GEMINI_SKIP_SIGNATURE)
+                }
+                w.end_object()
+            }
+        }
+        w.end_array()
+        w.end_object()
+        at += 1u64
+    }
+    w.end_array()
+    if !r.tools.is_empty() {
+        w.key("tools")
+        w.begin_array()
+        w.begin_object()
+        w.key("functionDeclarations")
+        w.begin_array()
+        for t in r.tools {
+            w.begin_object()
+            w.field_str("name", t.name)
+            w.field_str("description", t.description)
+            w.field_raw("parameters", t.params_json)?
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        w.end_array()
+    }
+    let has_schema = !r.response_schema_json.trim().is_empty()
+    let has_thinking = !r.model.starts_with("gemini-1") && !r.model.starts_with("gemini-2.0")
+    if has_schema || has_thinking {
+        w.key("generationConfig")
+        w.begin_object()
+        if has_schema {
+            w.field_str("responseMimeType", "application/json")
+            w.field_raw("responseSchema", r.response_schema_json)?
+        }
+        if has_thinking {
+            w.key("thinkingConfig")
+            w.begin_object()
+            w.field_bool("includeThoughts", true)
+            if Effort.parse(r.reasoning_effort) is .Some(e) {
+                if r.model.starts_with("gemini-2") {
+                    w.field_u64("thinkingBudget", match e {
+                        .Low => 2048u64
+                        .Medium => 8192u64
+                        _ => 24576u64
+                    })
+                } else {
+                    w.field_str("thinkingLevel", match e {
+                        .Low => "low"
+                        .Medium => "medium"
+                        _ => "high"
+                    })
+                }
+            }
+            w.end_object()
+        }
+        w.end_object()
+    }
+    w.end_object()
+    w.finish()
+}
+
+// ---- response decoding ----
+
+/// One tool call under assembly. `index` is the provider's slot, not the position in the list.
+priv struct ToolCallAcc {
+    pub index: i64
+    pub id: str
+    pub name: str
+    pub args: std.bytes.Bytes
+    pub signature: str
+}
+
+/// Everything one streamed reply accumulates, whichever provider sent it.
+pub struct StreamAcc {
+    pub origin: str
+    /// Makes synthesized call ids unique across the steps of a turn.
+    pub id_salt: u64
+    pub text: std.bytes.Bytes
+    pub thinking: std.bytes.Bytes
+    priv calls: Vec<ToolCallAcc>
+    pub reasoning: Vec<ReasoningBlock>
+    pub tokens: BilledTokens
+    pub reported_cost: Option<i64>
+    pub finish: str
+    pub refusal: str
+    /// The provider said the reply is complete; an EOF before this is a truncated stream.
+    pub done: bool
+}
+
+pub fn StreamAcc.new(origin: str, id_salt: u64) -> StreamAcc {
+    StreamAcc {
+        origin: origin.clone(),
+        id_salt: id_salt,
+        text: std.bytes.Bytes.new(),
+        thinking: std.bytes.Bytes.new(),
+        calls: [],
+        reasoning: [],
+        tokens: BilledTokens {},
+        reported_cost: .None,
+        finish: "",
+        refusal: "",
+        done: false,
+    }
+}
+
+priv fn StreamAcc.push_text(mut a: StreamAcc, text: str, on_delta: LlmDelta -> bool) -> bool {
+    if text.is_empty() {
+        return true
+    }
+    a.text.push_str(text)
+    on_delta(.Text { text: text.clone() })
+}
+
+priv fn StreamAcc.push_thinking(mut a: StreamAcc, text: str, on_delta: LlmDelta -> bool) -> bool {
+    if text.is_empty() {
+        return true
+    }
+    a.thinking.push_str(text)
+    on_delta(.Thinking { text: text.clone() })
+}
+
+/// The position in `calls` of the provider's slot `index`, opening it on first sight.
+priv fn StreamAcc.call_slot(mut a: StreamAcc, index: i64) -> u64 {
+    for i in 0u64..a.calls.len() {
+        if a.calls[i].index == index {
+            return i
+        }
+    }
+    a.calls.push(ToolCallAcc { index: index, id: "", name: "", args: std.bytes.Bytes.new(), signature: "" })
+    a.calls.len() - 1u64
+}
+
+priv fn i64_field(c: std.json.Cursor, key: str) -> i64 fails { std.json.Bad } {
+    c.opt_i64(key)? ?? 0i64
+}
+
+/// Maps a provider's in-band `error` object to the HTTP status it would have carried.
+priv fn stream_error(e: std.json.Cursor) -> LlmError fails { std.json.Bad } {
+    let kind = if e.opt_field("type")? is .Some(t) {
+        if t.kind()? is .Str { t.as_str()? } else { "" }
+    } else {
+        ""
+    }
+    let code: u64 = if e.opt_field("code")? is .Some(cv) {
+        if cv.kind()? is .Number { cv.as_u64()? } else { 0u64 }
+    } else {
+        0u64
+    }
+    let status: u64 = match kind {
+        "overloaded_error" => 529u64
+        "rate_limit_error" => 429u64
+        "api_error" | "server_error" => 500u64
+        "timeout_error" => 504u64
+        "authentication_error" => 401u64
+        "permission_error" => 403u64
+        "invalid_request_error" => 400u64
+        _ => if code >= 400u64 && code <= 599u64 { code } else { 500u64 }
+    }
+    let msg = e.str_or("message", "provider reported an error")?
+    LlmError { status: status, message: if kind.is_empty() { msg } else { "${kind}: ${msg}" } }
+}
+
+priv fn openai_usage(mut a: StreamAcc, u: std.json.Cursor) fails { std.json.Bad } {
+    let prompt = i64_field(u, "prompt_tokens")?
+    let read: i64 = 0i64
+    let write: i64 = 0i64
+    if u.opt_field("prompt_tokens_details")? is .Some(d) {
+        read = i64_field(d, "cached_tokens")?
+        write = i64_field(d, "cache_write_tokens")?
+    }
+    let fresh = prompt - read - write
+    a.tokens = BilledTokens {
+        input: if fresh > 0i64 { fresh } else { 0i64 },
+        cache_read: read,
+        cache_write: write,
+        output: i64_field(u, "completion_tokens")?,
+    }
+    if u.opt_field("cost")? is .Some(c) {
+        if c.kind()? is .Number {
+            a.reported_cost = usd_json_to_micro(c.raw()?)
+        }
+    }
+}
+
+/// Applies a `delta` (streamed) or `message` (buffered) object: both spell their fields the same way.
+priv fn openai_message(mut a: StreamAcc, d: std.json.Cursor, on_delta: LlmDelta -> bool) -> bool fails { std.json.Bad } {
+    let go = true
+    let think = if d.opt_str("reasoning_content")? is .Some(r) { r } else { d.opt_str("reasoning")? ?? "" }
+    go = a.push_thinking(think, on_delta) && go
+    if d.opt_str("content")? is .Some(t) {
+        go = a.push_text(t, on_delta) && go
+    }
+    if d.opt_field("tool_calls")? is .Some(arr_v) {
+        let arr = arr_v
+        let pos: i64 = 0i64
+        while arr.next_elem()? is .Some(tc) {
+            let slot = a.call_slot(tc.opt_i64("index")? ?? pos)
+            pos += 1i64
+            if tc.opt_str("id")? is .Some(id) {
+                if !id.is_empty() {
+                    a.calls[slot].id = id
+                }
+            }
+            if tc.opt_field("function")? is .Some(f) {
+                if f.opt_str("name")? is .Some(n) {
+                    if !n.is_empty() {
+                        a.calls[slot].name = n
+                    }
+                }
+                if f.opt_str("arguments")? is .Some(args) {
+                    a.calls[slot].args.push_str(args)
+                }
+            }
+        }
+    }
+    go
+}
+
+priv fn openai_payload(mut a: StreamAcc, c: std.json.Cursor, on_delta: LlmDelta -> bool) -> bool fails { std.json.Bad } {
+    let go = true
+    if c.opt_field("usage")? is .Some(u) {
+        openai_usage(mut a, u)?
+    }
+    if c.opt_field("choices")? is .Some(choices_v) {
+        let choices = choices_v
+        if choices.next_elem()? is .Some(ch) {
+            if ch.opt_field("delta")? is .Some(d) {
+                go = openai_message(mut a, d, on_delta)?
+            } else if ch.opt_field("message")? is .Some(m) {
+                go = openai_message(mut a, m, on_delta)?
+            }
+            if ch.opt_str("finish_reason")? is .Some(r) {
+                a.finish = r
+                a.done = true
+            }
+        }
+    }
+    go
+}
+
+/// Anthropic reports `input_tokens` without cache traffic, and `message_delta` restates totals.
+priv fn anthropic_usage(mut a: StreamAcc, u: std.json.Cursor) fails { std.json.Bad } {
+    let t = a.tokens
+    a.tokens = BilledTokens {
+        input: u.opt_i64("input_tokens")? ?? t.input,
+        cache_read: u.opt_i64("cache_read_input_tokens")? ?? t.cache_read,
+        cache_write: u.opt_i64("cache_creation_input_tokens")? ?? t.cache_write,
+        output: u.opt_i64("output_tokens")? ?? t.output,
+    }
+}
+
+/// Opens a content block. A buffered reply arrives as already-complete blocks, so the same path
+/// also takes whatever text, thinking, or input the block starts with.
+priv fn anthropic_block(mut a: StreamAcc, index: i64, b: std.json.Cursor, on_delta: LlmDelta -> bool) -> bool fails { std.json.Bad } {
+    match b.str_or("type", "")? {
+        "text" => a.push_text(b.str_or("text", "")?, on_delta)
+        "thinking" => {
+            let t = b.str_or("thinking", "")?
+            a.reasoning.push(ReasoningBlock {
+                origin: a.origin.clone(),
+                text: t.clone(),
+                signature: b.str_or("signature", "")?,
+            })
+            a.push_thinking(t, on_delta)
+        }
+        "redacted_thinking" => {
+            a.reasoning.push(ReasoningBlock { origin: a.origin.clone(), redacted: b.str_or("data", "")? })
+            true
+        }
+        "tool_use" => {
+            let slot = a.call_slot(index)
+            a.calls[slot].id = b.str_or("id", "")?
+            a.calls[slot].name = b.str_or("name", "")?
+            if b.opt_field("input")? is .Some(input) {
+                let raw = input.raw()?
+                // A streamed block opens with `{}` and sends the real input as deltas.
+                if raw.len() > 2u64 {
+                    a.calls[slot].args.push_bytes(raw)
+                }
+            }
+            true
+        }
+        _ => true
+    }
+}
+
+priv fn anthropic_delta(mut a: StreamAcc, index: i64, d: std.json.Cursor, on_delta: LlmDelta -> bool) -> bool fails { std.json.Bad } {
+    match d.str_or("type", "")? {
+        "text_delta" => a.push_text(d.str_or("text", "")?, on_delta)
+        "thinking_delta" => {
+            let t = d.str_or("thinking", "")?
+            if a.reasoning.len() > 0u64 {
+                let at = a.reasoning.len() - 1u64
+                a.reasoning[at].text.push(t)
+            }
+            a.push_thinking(t, on_delta)
+        }
+        "signature_delta" => {
+            if a.reasoning.len() > 0u64 {
+                let at = a.reasoning.len() - 1u64
+                a.reasoning[at].signature.push(d.str_or("signature", "")?)
+            }
+            true
+        }
+        "input_json_delta" => {
+            let slot = a.call_slot(index)
+            a.calls[slot].args.push_str(d.str_or("partial_json", "")?)
+            true
+        }
+        _ => true
+    }
+}
+
+priv fn anthropic_stop(mut a: StreamAcc, c: std.json.Cursor) fails { std.json.Bad } {
+    if c.opt_str("stop_reason")? is .Some(r) {
+        a.finish = r
+    }
+    if c.opt_field("stop_details")? is .Some(sd) {
+        a.refusal = sd.str_or("category", "")?
+    }
+}
+
+priv fn anthropic_payload(mut a: StreamAcc, c: std.json.Cursor, on_delta: LlmDelta -> bool) -> bool fails { std.json.Bad } {
+    match c.str_or("type", "")? {
+        "message_start" => {
+            if c.opt_field("message")? is .Some(m) {
+                if m.opt_field("usage")? is .Some(u) {
+                    anthropic_usage(mut a, u)?
+                }
+            }
+            true
+        }
+        "content_block_start" => {
+            let index = i64_field(c, "index")?
+            if c.opt_field("content_block")? is .Some(b) { anthropic_block(mut a, index, b, on_delta)? } else { true }
+        }
+        "content_block_delta" => {
+            let index = i64_field(c, "index")?
+            if c.opt_field("delta")? is .Some(d) { anthropic_delta(mut a, index, d, on_delta)? } else { true }
+        }
+        "message_delta" => {
+            if c.opt_field("delta")? is .Some(d) {
+                anthropic_stop(mut a, d)?
+            }
+            if c.opt_field("usage")? is .Some(u) {
+                anthropic_usage(mut a, u)?
+            }
+            true
+        }
+        "message_stop" => {
+            a.done = true
+            true
+        }
+        "message" => {
+            let go = true
+            if c.opt_field("content")? is .Some(blocks_v) {
+                let blocks = blocks_v
+                let index: i64 = 0i64
+                while blocks.next_elem()? is .Some(b) {
+                    go = anthropic_block(mut a, index, b, on_delta)? && go
+                    index += 1i64
+                }
+            }
+            anthropic_stop(mut a, c)?
+            if c.opt_field("usage")? is .Some(u) {
+                anthropic_usage(mut a, u)?
+            }
+            a.done = true
+            go
+        }
+        _ => true
+    }
+}
+
+priv fn gemini_part(mut a: StreamAcc, p: std.json.Cursor, on_delta: LlmDelta -> bool) -> bool fails { std.json.Bad } {
+    if p.opt_field("functionCall")? is .Some(f) {
+        let n = a.calls.len()
+        let slot = a.call_slot(n.to_i64())
+        let id = f.str_or("id", "")?
+        a.calls[slot].id = if id.is_empty() { "${GEMINI_SYNTHETIC_ID}${a.id_salt}-${n}" } else { id }
+        a.calls[slot].name = f.str_or("name", "")?
+        if f.opt_field("args")? is .Some(args) {
+            a.calls[slot].args.push_bytes(args.raw()?)
+        }
+        a.calls[slot].signature = p.str_or("thoughtSignature", "")?
+        return true
+    }
+    let text = p.str_or("text", "")?
+    if p.opt_bool("thought")? ?? false {
+        return a.push_thinking(text, on_delta)
+    }
+    a.push_text(text, on_delta)
+}
+
+priv fn gemini_payload(mut a: StreamAcc, c: std.json.Cursor, on_delta: LlmDelta -> bool) -> bool fails { std.json.Bad } {
+    let go = true
+    if c.opt_field("candidates")? is .Some(cands_v) {
+        let cands = cands_v
+        if cands.next_elem()? is .Some(cand) {
+            if cand.opt_field("content")? is .Some(content) {
+                if content.opt_field("parts")? is .Some(parts_v) {
+                    let parts = parts_v
+                    while parts.next_elem()? is .Some(p) {
+                        go = gemini_part(mut a, p, on_delta)? && go
+                    }
+                }
+            }
+            if cand.opt_str("finishReason")? is .Some(r) {
+                a.finish = r
+                a.done = true
+            }
+        }
+    }
+    if c.opt_field("promptFeedback")? is .Some(pf) {
+        if pf.opt_str("blockReason")? is .Some(r) {
+            a.refusal = r
+            a.finish = "refusal"
+            a.done = true
+        }
+    }
+    if c.opt_field("usageMetadata")? is .Some(u) {
+        let read = i64_field(u, "cachedContentTokenCount")?
+        let fresh = i64_field(u, "promptTokenCount")? - read
+        a.tokens = BilledTokens {
+            input: if fresh > 0i64 { fresh } else { 0i64 },
+            cache_read: read,
+            output: i64_field(u, "candidatesTokenCount")? + i64_field(u, "thoughtsTokenCount")?,
+        }
+    }
+    go
+}
+
+priv fn responses_error(e: std.json.Cursor) -> LlmError fails { std.json.Bad } {
+    let code = e.str_or("code", "")?
+    let status: u64 = match code {
+        "rate_limit_exceeded" | "insufficient_quota" => 429u64
+        "server_is_overloaded" | "slow_down" => 503u64
+        "" | "server_error" => 500u64
+        _ => 400u64
+    }
+    let msg = e.str_or("message", "provider reported an error")?
+    LlmError { status: status, message: if code.is_empty() { msg } else { "${code}: ${msg}" } }
+}
+
+/// Joins the `text` of each part of a reasoning item's `summary`.
+priv fn responses_summary(item: std.json.Cursor) -> str fails { std.json.Bad } {
+    let parts: Vec<str> = []
+    if item.opt_field("summary")? is .Some(summary_v) {
+        let summary = summary_v
+        while summary.next_elem()? is .Some(part) {
+            parts.push(part.str_or("text", "")?)
+        }
+    }
+    std.text.join(parts, "\n\n")
+}
+
+/// Takes a finished output item. Streamed text and summaries already arrived as deltas, so only a
+/// `buffered` reply reads them from here; a call's arguments are always replaced by the final ones.
+priv fn responses_item(
+    mut a: StreamAcc,
+    index: i64,
+    item: std.json.Cursor,
+    buffered: bool,
+    on_delta: LlmDelta -> bool,
+) -> bool fails { std.json.Bad } {
+    let go = true
+    match item.str_or("type", "")? {
+        "function_call" => {
+            let slot = a.call_slot(index)
+            a.calls[slot].id = item.str_or("call_id", "")?
+            a.calls[slot].name = item.str_or("name", "")?
+            let args = item.str_or("arguments", "")?
+            if !args.is_empty() {
+                a.calls[slot].args = std.bytes.Bytes.new()
+                a.calls[slot].args.push_str(args)
+            }
+        }
+        "reasoning" => {
+            let summary = responses_summary(item)?
+            let sealed = item.str_or("encrypted_content", "")?
+            if !sealed.is_empty() {
+                a.reasoning.push(ReasoningBlock { origin: a.origin.clone(), text: summary.clone(), signature: sealed })
+            }
+            if buffered {
+                go = a.push_thinking(summary, on_delta)
+            }
+        }
+        "message" => {
+            if item.opt_field("content")? is .Some(parts_v) {
+                let parts = parts_v
+                while parts.next_elem()? is .Some(part) {
+                    if part.str_or("type", "")? == "refusal" {
+                        a.refusal = part.str_or("refusal", "")?
+                    } else if buffered {
+                        go = a.push_text(part.str_or("text", "")?, on_delta) && go
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    go
+}
+
+/// Reads the status and usage of a finished `response` object.
+priv fn responses_finish(mut a: StreamAcc, r: std.json.Cursor) fails { std.json.Bad } {
+    a.done = true
+    a.finish = if a.refusal.is_empty() { "stop" } else { "refusal" }
+    if r.opt_field("incomplete_details")? is .Some(why) {
+        let reason = why.str_or("reason", "")?
+        a.finish = if reason == "max_output_tokens" { "length" } else { reason }
+    }
+    if r.opt_field("usage")? is .Some(u) {
+        let read: i64 = if u.opt_field("input_tokens_details")? is .Some(d) { i64_field(d, "cached_tokens")? } else { 0i64 }
+        let fresh = i64_field(u, "input_tokens")? - read
+        a.tokens = BilledTokens {
+            input: if fresh > 0i64 { fresh } else { 0i64 },
+            cache_read: read,
+            output: i64_field(u, "output_tokens")?,
+        }
+        if u.opt_field("cost")? is .Some(c) {
+            if c.kind()? is .Number {
+                a.reported_cost = usd_json_to_micro(c.raw()?)
+            }
+        }
+    }
+}
+
+priv fn responses_payload(mut a: StreamAcc, c: std.json.Cursor, on_delta: LlmDelta -> bool) -> bool fails { std.json.Bad, LlmError } {
+    match c.str_or("type", "")? {
+        "response.output_text.delta" => a.push_text(c.str_or("delta", "")?, on_delta)
+        "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => a.push_thinking(c.str_or("delta", "")?, on_delta)
+        "response.reasoning_summary_part.added" => {
+            if a.thinking.is_empty() { true } else { a.push_thinking("\n\n", on_delta) }
+        }
+        "response.output_item.added" | "response.output_item.done" => {
+            let index = i64_field(c, "output_index")?
+            let .Some(item) = c.opt_field("item")? else { return true }
+            // An item that has only been opened is empty, except that a call already has its name.
+            if c.str_or("type", "")? == "response.output_item.added" && item.str_or("type", "")? != "function_call" {
+                return true
+            }
+            responses_item(mut a, index, item, false, on_delta)?
+        }
+        "response.function_call_arguments.delta" => {
+            let slot = a.call_slot(i64_field(c, "output_index")?)
+            a.calls[slot].args.push_str(c.str_or("delta", "")?)
+            true
+        }
+        "response.completed" | "response.incomplete" => {
+            if c.opt_field("response")? is .Some(r) {
+                responses_finish(mut a, r)?
+            }
+            true
+        }
+        "response.failed" => {
+            if c.opt_field("response")? is .Some(r) && r.opt_field("error")? is .Some(e) {
+                fail responses_error(e)?
+            }
+            fail LlmError { status: 500u64, message: "provider reported a failed response" }
+        }
+        "error" => fail responses_error(c)?
+        "" => {
+            // A buffered reply is the bare `response` object.
+            let go = true
+            if c.opt_field("output")? is .Some(items_v) {
+                let items = items_v
+                let index: i64 = 0i64
+                while items.next_elem()? is .Some(item) {
+                    go = responses_item(mut a, index, item, true, on_delta)? && go
+                    index += 1i64
+                }
+                responses_finish(mut a, c)?
+            }
+            go
+        }
+        _ => true
+    }
+}
+
+/// Applies one SSE `data:` payload, or a whole buffered JSON reply. Returns `false` once
+/// `on_delta` asks to stop.
+pub fn StreamAcc.apply(
+    mut a: StreamAcc,
+    wire: LlmWire,
+    payload: [u8],
+    on_delta: LlmDelta -> bool,
+) -> bool fails { LlmError } {
+    try {
+        let c = std.json.Cursor.new(payload)
+        if c.opt_field("error")? is .Some(e) {
+            fail if wire == .Responses { responses_error(e)? } else { stream_error(e)? }
+        }
+        match wire {
+            .ChatCompletions => openai_payload(mut a, c, on_delta)?
+            .Responses => responses_payload(mut a, c, on_delta)?
+            .Anthropic => anthropic_payload(mut a, c, on_delta)?
+            .Gemini => gemini_payload(mut a, c, on_delta)?
+        }
+    } catch {
+        std.json.Bad { .. } => fail LlmError { status: 502u64, message: "malformed json from provider" }
+        LlmError { status, message } => fail LlmError { status: status, message: message }
+    }
+}
+
+priv fn bytes_text(move b: std.bytes.Bytes) -> str {
+    b.into_str_lossy()
+}
+
+/// Turns a completed stream into a reply, or reports why it is not one.
+pub fn StreamAcc.finish(move a: StreamAcc, model: str, unix_sec: i64, overrides: Map<str, store.ModelPriceConfig> = Map.new()) -> LlmReply fails { LlmError } {
+    let StreamAcc { origin, id_salt: _, text, thinking, calls, reasoning, tokens, reported_cost, finish, refusal, done } = move a
+    if !done {
+        fail LlmError { status: 502u64, message: "unexpected eof before the provider finished its reply" }
+    }
+    if finish == "refusal" || finish == "content_filter" {
+        fail LlmError { status: 0u64, message: "the model declined this request (${if refusal.is_empty() { finish } else { refusal }})" }
+    }
+    let truncated = finish == "length" || finish == "max_tokens" || finish == "MAX_TOKENS"
+    let out_calls: Vec<ToolCall> = Vec.with_capacity(calls.len())
+    for tc in move calls {
+        let ToolCallAcc { index: _, id, name, args, signature } = move tc
+        let args_json = bytes_text(move args)
+        if truncated {
+            fail LlmError { status: 0u64, message: "output limit reached inside tool call '${name}'" }
+        }
+        out_calls.push(ToolCall {
+            id: id,
+            name: name,
+            args_json: if args_json.is_empty() { "{}" } else { args_json },
+            signature: signature,
+        })
+    }
+    let think = bytes_text(move thinking)
+    // OpenAI-compatible servers have no signed blocks; thinking models still want the text back.
+    let blocks = move reasoning
+    if blocks.is_empty() && !think.is_empty() {
+        blocks.push(ReasoningBlock { origin: origin, text: think.clone() })
+    }
+    LlmReply {
+        text: bytes_text(move text),
+        thinking: think,
+        tool_calls: out_calls,
+        usage: TokenUsage {
+            input_tokens: tokens.prompt_total(),
+            output_tokens: tokens.output,
+            cache_read_tokens: tokens.cache_read,
+            cost_micro_usd: reported_cost ?? cost_micro_usd_with_overrides(model, tokens, unix_sec, overrides),
+        },
+        reasoning: blocks,
+    }
+}
+
+// ---- failover ----
+
+/// Whether a failure belongs to the endpoint rather than the request, so another may succeed.
+priv fn should_fail_over(err: LlmError) -> bool {
+    err.status == 429u64 || err.status >= 500u64 || classify_harness_error("${err.status}", err.message).retryable
+}
+
+/// Tries `endpoints` in order. A model chosen by the caller replaces only the first endpoint's;
+/// fallbacks always run the model they were configured with. Only `ConfigFallbackLlm` reads
+/// `ExtraToolSpecs`.
+pub layer FallbackLlm(endpoints: Vec<LlmEndpoint>): Llm needs { http.Client, std.sys.Clock, McpTools } {
+    fn complete(model: str, system_prompt: str, messages: [Message], on_delta: LlmDelta -> bool) -> LlmReply fails { LlmError } {
+        provide { ExtraToolSpecs.None } { fallback_complete(endpoints.view_of(), model, system_prompt, messages, "", on_delta)? }
+    }
+
+    fn complete_structured(
+        model: str,
+        system_prompt: str,
+        messages: [Message],
+        response_schema_json: str,
+        on_delta: LlmDelta -> bool,
+    ) -> LlmReply fails { LlmError } {
+        provide { ExtraToolSpecs.None } { fallback_complete(endpoints.view_of(), model, system_prompt, messages, response_schema_json, on_delta)? }
+    }
+}
+
+/// Routes every call from the live config: a `<provider>/<model>` spec goes to that provider's own
+/// endpoint, key and wire format, and then down the configured fallback chain.
+pub layer ConfigFallbackLlm(
+    config: std.sync.Shared<std.sync.Mutex<store.Config>>,
+    session_id: str,
+): Llm needs { http.Client, std.sys.Clock, McpTools, ExtraToolSpecs } {
+    fn complete(model: str, system_prompt: str, messages: [Message], on_delta: LlmDelta -> bool) -> LlmReply fails { LlmError } {
+        let endpoints = config_endpoints(config, model, session_id)
+        fallback_complete(endpoints.view_of(), "", system_prompt, messages, "", on_delta)?
+    }
+
+    fn complete_structured(
+        model: str,
+        system_prompt: str,
+        messages: [Message],
+        response_schema_json: str,
+        on_delta: LlmDelta -> bool,
+    ) -> LlmReply fails { LlmError } {
+        let endpoints = config_endpoints(config, model, session_id)
+        fallback_complete(endpoints.view_of(), "", system_prompt, messages, response_schema_json, on_delta)?
+    }
+}
+
+priv fn config_endpoints(config: std.sync.Shared<std.sync.Mutex<store.Config>>, model: str, session_id: str) -> Vec<LlmEndpoint> {
+    let cfg = std.sync.Shared.with_mutex<store.Config, store.Config>(config, { mut c => c.clone() })
+    let chain: Vec<LlmEndpoint> = []
+    for ep in cfg.resolve_endpoint_chain() {
+        chain.push(configured_endpoint(cfg, ep, session_id))
+    }
+    resolve_endpoints_for_model(cfg, model, chain.view_of(), session_id)
+}
+
+/// The endpoint that `store.Config.resolve_endpoint` found, with tools on.
+pub fn endpoint_from_resolved(ep: store.ResolvedEndpoint, session_id: str = "", reasoning_effort: str = "") -> LlmEndpoint {
+    LlmEndpoint {
+        base_url: ep.base_url.clone(),
+        api_key: ep.api_key.clone(),
+        model: ep.model.clone(),
+        session_header: ep.session_header.clone(),
+        session_id: session_id.clone(),
+        enable_tools: true,
+        provider: LlmProvider.from_kind(ep.kind),
+        wire_kind: ep.kind.clone(),
+        headers: ep.headers.clone(),
+        reasoning_effort: reasoning_effort.clone(),
+    }
+}
+
+priv fn configured_endpoint(cfg: store.Config, ep: store.ResolvedEndpoint, session_id: str) -> LlmEndpoint {
+    let out = endpoint_from_resolved(ep, session_id, cfg.agent.reasoning_effort)
+    out.pricing_overrides = cfg.pricing.clone()
+    out
+}
+
+/// The endpoints to try for `model`, in order and without repeats. A `<provider>/<model>` spec that
+/// `config` resolves goes first, ahead of the whole chain. Any other non-empty `model` replaces only
+/// that of the chain's first endpoint.
+pub fn resolve_endpoints_for_model(config: store.Config, model: str, fallback_chain: [LlmEndpoint], session_id: str = "") -> Vec<LlmEndpoint> {
+    let out: Vec<LlmEndpoint> = []
+    let target: Option<store.ResolvedEndpoint> = if model.contains("/") { config.resolve_endpoint(model) } else { .None }
+    if target is .Some(ep) {
+        out.push(configured_endpoint(config, ep, session_id))
+    }
+    for i in 0u64..fallback_chain.len() {
+        let next = if i == 0u64 && target is .None { fallback_chain[i].with_model(model) } else { fallback_chain[i].clone() }
+        if !out.any({ seen => seen.base_url == next.base_url && seen.model == next.model && seen.api_key == next.api_key }) {
+            out.push(next)
+        }
+    }
+    out
+}
+
+priv fn fallback_complete(
+    endpoints: [LlmEndpoint],
+    model: str,
+    system_prompt: str,
+    messages: [Message],
+    response_schema_json: str,
+    on_delta: LlmDelta -> bool,
+) -> LlmReply needs { http.Client, std.sys.Clock, McpTools, ExtraToolSpecs } fails { LlmError } {
+    let last = LlmError { status: 0u64, message: "no llm endpoint is configured" }
+    for i in 0u64..endpoints.len() {
+        let ep = if i == 0u64 { endpoints[i].with_model(model) } else { endpoints[i].clone() }
+        let emitted = false
+        let res: Result<LlmReply, LlmError> = try stream_with_extra_tools(ep, system_prompt, messages, { d =>
+            if d is .Text { .. } || d is .Thinking { .. } {
+                emitted = true
+            }
+            on_delta(d)
+        }, response_schema_json)
+        match res {
+            .Ok(reply) => return reply
+            .Err(err) => {
+                if !should_fail_over(err) || i + 1u64 == endpoints.len() {
+                    fail err
+                }
+                if emitted {
+                    let _ = on_delta(.Reset)
+                }
+                last = err
+            }
+        }
+    }
+    fail last
+}

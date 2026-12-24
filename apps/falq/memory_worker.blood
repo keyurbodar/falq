@@ -1,0 +1,365 @@
+/// 3-Tier Memory runtime: hybrid recall (BM25 + in-RAM `VectorCache` RRF), Tier 3 post-turn
+/// async embedding/indexing, and Tier 1 LLM rolling compaction (keeping raw events intact).
+namespace falq
+
+pub const COMPACT_MIN_EVENTS: u64 = 40u64
+pub const COMPACT_MIN_CHARS: u64 = 100_000u64
+pub const COMPACT_KEEP_TAIL: u64 = 12u64
+pub const MEMORY_QUEUE_CAP: u64 = 256u64
+pub const EPISODIC_MAX_BYTES: u64 = 800u64
+/// Longest recall query searched for; a longer one, such as a pasted log, is cut on a character boundary.
+pub const RECALL_QUERY_MAX_BYTES: u64 = 1000u64
+pub const EPISODIC_MIN_CHARS: u64 = 20u64
+
+@derive(Eq, Show)
+pub struct MemoryJob {
+    pub turn_id: str
+    pub thread_id: str
+    pub user_prompt: str
+    pub assistant_text: str
+    pub created_at: i64
+}
+
+@derive(Eq, Show)
+pub struct MemoryRecordInput {
+    pub id: str
+    pub thread_id: str = ""
+    pub tags: str = ""
+    pub content: str
+    pub created_at: i64 = 0i64
+}
+
+/// Persists `rec.content` into `archival_memory` and, when an `Embedder` is configured, computes its
+/// binary `f32` embedding and updates both `memory_vectors` and the in-RAM `VectorCache`.
+pub fn index_memory_record(
+    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    vec_cache: std.sync.Shared<std.sync.Mutex<store.VectorCache>>,
+    rec: MemoryRecordInput,
+) -> bool needs { std.sys.Fs, agent.Embedder } {
+    let trimmed = rec.content.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    let vec: Vec<f32> = (try agent.Embedder.embed(trimmed)).ok() ?? []
+    let model = agent.Embedder.model_name()
+    let saved = std.sync.Shared.with_mutex<store.Store, bool>(db_ref, { mut s =>
+        try {
+            s.archive_memory(store.ArchivalMemoryRow {
+                id: rec.id.clone(),
+                tags: rec.tags.clone(),
+                content: trimmed.clone(),
+                created_at: rec.created_at,
+            })?
+            if !vec.is_empty() {
+                s.upsert_memory_vector(store.VectorRecord {
+                    id: rec.id.clone(),
+                    thread_id: rec.thread_id.clone(),
+                    tags: rec.tags.clone(),
+                    content: trimmed.clone(),
+                    model: model.clone(),
+                    vector: vec.clone(),
+                    created_at: rec.created_at,
+                })?
+            }
+            true
+        } catch {
+            err => {
+                let _ = err
+                false
+            }
+        }
+    })
+    if saved && !vec.is_empty() {
+        std.sync.Shared.with_mutex<store.VectorCache, ()>(vec_cache, { mut vc =>
+            vc.upsert(store.VectorRecord {
+                id: rec.id.clone(),
+                thread_id: rec.thread_id.clone(),
+                tags: rec.tags.clone(),
+                content: trimmed.clone(),
+                model: model,
+                vector: vec,
+                created_at: rec.created_at,
+            })
+        })
+    }
+    saved
+}
+
+/// Indexes the cached vectors for approximate search once there are enough of them, and again each time monotonic
+/// upserts have doubled. `indexed` records the monotonic upsert count of the last build (so FIFO eviction at
+/// `max_entries` still triggers rebuilds). Training runs without holding the cache lock, so recall never stalls.
+priv fn refresh_vector_index(
+    vec_cache: std.sync.Shared<std.sync.Mutex<store.VectorCache>>,
+    indexed: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { std.tasks.Tasks } {
+    let (upserts, len, min) = std.sync.Shared.with_mutex<store.VectorCache, (u64, u64, u64)>(vec_cache) { mut vc =>
+        (vc.total_upserts(), vc.len(), vc.ivf_min_entries)
+    }
+    let last = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(indexed) { a => a.load(std.sync.Ordering.Acquire) }
+    if len < min || upserts < std.num.max(min, last * 2u64) {
+        return
+    }
+    // Of the turns that end together, one does the work.
+    let (_, claimed) = std.sync.Shared.with<std.sync.Atomic<u64>, (u64, bool)>(indexed) { a =>
+        a.compare_exchange(last, upserts, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+    }
+    if !claimed {
+        return
+    }
+    let snap = std.sync.Shared.with_mutex<store.VectorCache, Option<store.IvfTrainingSnapshot>>(vec_cache) { mut vc =>
+        vc.snapshot_ivf_training()
+    }
+    let .Some(s) = snap else {
+        let _ = std.sync.Shared.with<std.sync.Atomic<u64>, (u64, bool)>(indexed) { a =>
+            a.compare_exchange(upserts, last, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+        }
+        return
+    }
+    let trained = try store.train_ivf_centroids(s)
+    match trained {
+        .Ok(centroids) => {
+            let installed = std.sync.Shared.with_mutex<store.VectorCache, bool>(vec_cache) { mut vc =>
+                vc.install_ivf(centroids)
+            }
+            if !installed {
+                let _ = std.sync.Shared.with<std.sync.Atomic<u64>, (u64, bool)>(indexed) { a =>
+                    a.compare_exchange(upserts, last, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+                }
+            }
+        }
+        .Err(_) => {
+            let _ = std.sync.Shared.with<std.sync.Atomic<u64>, (u64, bool)>(indexed) { a =>
+                a.compare_exchange(upserts, last, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+            }
+        }
+    }
+}
+
+priv fn search_store_lexical(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>, query: str, limit: i64) -> Vec<store.ArchivalMemoryRow> needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex<store.Store, Vec<store.ArchivalMemoryRow>>(db_ref, { mut s =>
+        (try s.search_archival_memory(query, limit)).ok() ?? []
+    })
+}
+
+/// Fuses the rows `lexical` finds with the vector hits. No lock is held during embedding or fusion, and
+/// nothing is embedded while there are no vectors to compare with.
+priv fn recall_with(
+    vec_cache: std.sync.Shared<std.sync.Mutex<store.VectorCache>>,
+    query: str,
+    limit: u64,
+    lexical: (str, i64) -> Vec<store.ArchivalMemoryRow>,
+) -> Vec<store.HybridHit> needs { agent.Embedder } {
+    let trimmed = query.trim()
+    if trimmed.is_empty() {
+        return []
+    }
+    let q = trimmed[0u64..trimmed.floor_char_boundary(RECALL_QUERY_MAX_BYTES)].clone()
+    let lim = if limit == 0u64 { 10u64 } else { limit }
+    let has_vectors = std.sync.Shared.with_mutex<store.VectorCache, bool>(vec_cache, { mut vc => vc.len() > 0u64 })
+    let qvec: Vec<f32> = if has_vectors { (try agent.Embedder.embed(q)).ok() ?? [] } else { [] }
+    let lex_rows = lexical(q, (lim * 3u64).to_i64())
+    let vec_hits: Vec<store.ScoredVector> = if qvec.is_empty() {
+        []
+    } else {
+        std.sync.Shared.with_mutex<store.VectorCache, Vec<store.ScoredVector>>(vec_cache, { mut vc =>
+            vc.search(qvec.view_of(), lim * 3u64)
+        })
+    }
+    store.fuse_rrf_hits(lex_rows.view_of(), vec_hits.view_of(), lim)
+}
+
+/// Hybrid FTS5 + in-RAM `VectorCache` RRF recall for `query`. The lexical search runs on a WAL reader, so it
+/// never waits for the writer: `db_ref` is locked only when there are no `readers` or the reader's query fails.
+priv fn recall_memory_hybrid_with_readers(
+    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    readers: Option<store.ReaderPool>,
+    vec_cache: std.sync.Shared<std.sync.Mutex<store.VectorCache>>,
+    query: str,
+    limit: u64,
+) -> Vec<store.HybridHit> needs { std.sys.Fs, agent.Embedder } {
+    recall_with(vec_cache, query, limit) { q, depth =>
+        if readers is .Some(rp) && (try rp.search_archival_lexical(q, depth)) is .Ok(rows) {
+            rows
+        } else {
+            search_store_lexical(db_ref, q, depth)
+        }
+    }
+}
+
+priv fn strip_fenced_code(text: str) -> str {
+    let out = ""
+    let in_fence = false
+    for line in text.lines() {
+        if line.trim().starts_with("```") {
+            if !in_fence {
+                out.push("[code omitted]\n")
+            }
+            in_fence = !in_fence
+            continue
+        }
+        if !in_fence {
+            out.push(line)
+            out.push("\n")
+        }
+    }
+    out
+}
+
+priv fn collapse_blank_lines(text: str) -> str {
+    let out = ""
+    for line in text.lines() {
+        let t = line.trim()
+        if t.is_empty() {
+            continue
+        }
+        if !out.is_empty() {
+            out.push("\n")
+        }
+        out.push(t)
+    }
+    out
+}
+
+/// Distills one settled turn into compact episodic memory: fenced code blocks become `[code omitted]`,
+/// blank lines are dropped, and the result is capped at `EPISODIC_MAX_BYTES` on a UTF-8 char boundary.
+/// Returns "" for trivial turns (combined trimmed text under `EPISODIC_MIN_CHARS`) so they are not indexed.
+pub fn distill_episodic_turn(user_prompt: str, assistant_text: str) -> str {
+    let u = collapse_blank_lines(strip_fenced_code(user_prompt))
+    let a = collapse_blank_lines(strip_fenced_code(assistant_text))
+    if u.len() + a.len() < EPISODIC_MIN_CHARS {
+        return ""
+    }
+    let out = "User: "
+    out.push(u)
+    out.push("\nAssistant: ")
+    out.push(a)
+    if out.len() <= EPISODIC_MAX_BYTES {
+        return out
+    }
+    let cut = out.floor_char_boundary(EPISODIC_MAX_BYTES)
+    out[0u64..cut].clone()
+}
+
+/// The model message a session event stands for. A `tool` or `assistant` event whose text is an encoded
+/// `agent.Message` keeps its tool calls and call id; any other event is plain text from its author.
+pub fn session_event_message(ev: store.EventRow) -> agent.Message {
+    if (ev.author == "tool" || ev.author == "assistant") && ev.text.starts_with("{") {
+        if (try std.json.decode<agent.Message>(ev.text)) is .Ok(m) && m.role == ev.author {
+            return m
+        }
+    }
+    agent.Message { role: ev.author.clone(), content: ev.text.clone() }
+}
+
+/// What a compaction works on: `events` are the uncompacted ones and `through_seq` is the `seq` of the newest
+/// one outside the kept tail.
+priv struct CompactionInput {
+    pub prev_summary: str
+    pub events: Vec<store.EventRow>
+    pub raw_chars: u64
+    pub through_seq: i64
+}
+
+/// Reads the uncompacted events of `thread_id`, or `.None` when they are under both limits or all in the tail.
+priv fn load_compaction_input(
+    mut s: store.Store,
+    thread_id: str,
+    min_events: u64,
+    min_chars: u64,
+    keep_tail: u64,
+) -> Option<CompactionInput> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let prev = s.latest_compaction(thread_id)?
+    let after_seq = if prev is .Some(c) { c.through_seq } else { 0i64 }
+    let (events, _max_seq) = s.list_events_after_seq(thread_id, after_seq, 250i64)?
+    let raw_chars: u64 = 0u64
+    for ev in events {
+        raw_chars += ev.text.len()
+    }
+    if (events.len() < min_events && raw_chars < min_chars) || events.len() <= keep_tail {
+        return .None
+    }
+    let .Some(through_seq) = s.get_compaction_cutoff_seq(thread_id, after_seq, keep_tail.to_i64())? else { return .None }
+    .Some(CompactionInput {
+        prev_summary: if prev is .Some(c) { c.summary_text.clone() } else { "" },
+        events: events,
+        raw_chars: raw_chars,
+        through_seq: through_seq,
+    })
+}
+
+/// Runs LLM rolling compaction for `thread_id` when uncompacted events cross `min_events` or `min_chars`.
+/// The events are shaken first: when only their size was over the limit and shaking brings them to three
+/// quarters of it or less, no model is called. Otherwise the model summarizes the shaken text.
+/// Raw `session_events` are never deleted; only a new `thread_compactions` row is appended.
+pub fn maybe_compact_thread(
+    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    thread_id: str,
+    now_ms: i64,
+    min_events: u64 = COMPACT_MIN_EVENTS,
+    min_chars: u64 = COMPACT_MIN_CHARS,
+    keep_tail: u64 = COMPACT_KEEP_TAIL,
+) -> bool needs { std.sys.Fs, agent.Llm } {
+    let loaded = std.sync.Shared.with_mutex<store.Store, Option<CompactionInput>>(db_ref, { mut s =>
+        (try load_compaction_input(mut s, thread_id, min_events, min_chars, keep_tail)).ok() ?? .None
+    })
+    let .Some(input) = loaded else { return false }
+    let msgs = [session_event_message(ev) for ev in input.events]
+    let shaken = agent.shake_context(msgs.view_of(), keep_tail)
+    // Too many events still need a summary, because a turn loads only the newest ones.
+    if input.events.len() < min_events && input.raw_chars - shaken.chars_saved <= min_chars / 4u64 * 3u64 {
+        return false
+    }
+    let cut = input.events.len() - keep_tail
+    let transcript = if input.prev_summary.is_empty() { "" } else { "Prior summary:\n${input.prev_summary}\n\nNew messages:\n" }
+    for i in 0u64..cut {
+        let m = shaken.messages[i]
+        transcript.push(m.role)
+        transcript.push(": ")
+        transcript.push(m.content)
+        for tc in m.tool_calls {
+            transcript.push("[called ${tc.name} ${tc.args_json}]")
+        }
+        transcript.push("\n")
+    }
+    let prompt_msgs: Vec<agent.Message> = [agent.Message {
+        role: "user",
+        content: "Summarize the key facts, decisions, file paths, and open tasks from this conversation concisely:\n\n${transcript}",
+    }]
+    let llm_res = try agent.Llm.complete("", "You produce concise, factual conversation compaction summaries.", prompt_msgs.view_of(), { _ => true })
+    let summary = match llm_res {
+        .Ok(reply) => if reply.text.trim().is_empty() { "Compacted ${cut} messages." } else { reply.text.trim() }
+        .Err(_) => "Compacted ${cut} messages."
+    }
+    std.sync.Shared.with_mutex<store.Store, bool>(db_ref, { mut s =>
+        (try s.save_compaction(store.ThreadCompaction {
+            id: "cmp:${thread_id}:${input.through_seq}",
+            thread_id: thread_id.clone(),
+            through_seq: input.through_seq,
+            summary_text: summary,
+            created_at: now_ms,
+        })).is_ok()
+    })
+}
+
+/// Drains `lane` until closed, indexing settled turns into episodic memory and triggering rolling compaction.
+pub fn run_memory_worker(
+    lane: std.sync.Channel<MemoryJob>,
+    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    vec_cache: std.sync.Shared<std.sync.Mutex<store.VectorCache>>,
+) needs { std.sys.Fs, agent.Embedder, agent.Llm } {
+    while (try lane.recv()).ok() is .Some(job) {
+        let content = distill_episodic_turn(job.user_prompt, job.assistant_text)
+        if content.is_empty() {
+            let _ = maybe_compact_thread(db_ref, job.thread_id, job.created_at)
+            continue
+        }
+        let _ = index_memory_record(db_ref, vec_cache, MemoryRecordInput {
+            id: "turn:${job.turn_id}",
+            thread_id: job.thread_id.clone(),
+            tags: "turn,thread:${job.thread_id}",
+            content: content,
+            created_at: job.created_at,
+        })
+        let _ = maybe_compact_thread(db_ref, job.thread_id, job.created_at)
+    }
+}

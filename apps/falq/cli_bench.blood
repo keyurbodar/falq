@@ -1,0 +1,362 @@
+/// `falq bench`: the benchmark harness behind the CLI. `blood bench` runs the per-function ones.
+namespace falq
+
+/// `falq bench [DIR]`: in-process micro benchmarks (`git_summary` runs on `repo_dir`), then the macro ones.
+priv fn run_bench(repo_dir: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let t_all = std.sys.Clock.wall().ns
+    let ok_bench = try {
+        let db = store.Store.open_memory()?
+        defer { db.close() }
+        db.upsert_thread(store.ThreadRow {
+            id: "bench-thr",
+            title: "Bench",
+            cwd: repo_dir.clone(),
+            model: "opencode-go/muse-ember-1.1",
+            harness: "adk",
+            machine_id: "local",
+            interaction_mode: "default",
+            runtime_mode: "full-access",
+            status: "idle",
+            brief: "",
+            provider_session_ids_json: "{}",
+            created_at: 1i64,
+            updated_at: 1i64,
+        })?
+        let _ = db.get_thread("bench-thr")?
+
+        let n_fast: u64 = 10000u64
+        let t0 = std.sys.Clock.wall().ns
+        let i: u64 = 0u64
+        while i < n_fast {
+            let _ = db.get_thread("bench-thr")?
+            i += 1u64
+        }
+        let cache_ns = (std.sys.Clock.wall().ns - t0) / n_fast.to_i64()
+
+        let t1 = std.sys.Clock.wall().ns
+        let j: u64 = 0u64
+        while j < n_fast {
+            let _ = agent.classify_harness_error("429", "rate limit exceeded")
+            j += 1u64
+        }
+        let err_ns = (std.sys.Clock.wall().ns - t1) / n_fast.to_i64()
+
+        let ansi_sample = "\x1b[32mPASS\x1b[0m \x1b[1mpkg/agent\x1b[0m \x1b[90m(12ms)\x1b[0m\n"
+        let t2 = std.sys.Clock.wall().ns
+        let k: u64 = 0u64
+        while k < n_fast {
+            let _ = agent.strip_ansi(ansi_sample)
+            k += 1u64
+        }
+        let ansi_ns = (std.sys.Clock.wall().ns - t2) / n_fast.to_i64()
+
+        let n_med: u64 = 1000u64
+        let t3 = std.sys.Clock.wall().ns
+        let m: u64 = 0u64
+        while m < n_med {
+            let _ = store.unified_diff(store.DiffInput {
+                a: "line1\nline2\nline3\nline4\n",
+                b: "line1\nline2-mod\nline3\nline4\nline5\n",
+                label_a: "a.blood",
+                label_b: "b.blood",
+            })
+            m += 1u64
+        }
+        let diff_ns = (std.sys.Clock.wall().ns - t3) / n_med.to_i64()
+
+        let t4 = std.sys.Clock.wall().ns
+        let v: u64 = 0u64
+        while v < n_med {
+            let _ = agent.render_vt_screen("hello\r\n\x1b[31mworld\x1b[0m", 24u64, 80u64)
+            v += 1u64
+        }
+        let vt_ns = (std.sys.Clock.wall().ns - t4) / n_med.to_i64()
+
+        let n_git: u64 = 100u64
+        let t5 = std.sys.Clock.wall().ns
+        let g: u64 = 0u64
+        while g < n_git {
+            let _ = store.git_summary(repo_dir)?
+            g += 1u64
+        }
+        let git_ns = (std.sys.Clock.wall().ns - t5) / n_git.to_i64()
+
+        let n_crypto: u64 = 1000u64
+        let vkey = store.derive_master_key_32("bench-master-key")
+        let vnonce = std.bytes.of_str("benchNonce12")
+        let t6 = std.sys.Clock.wall().ns
+        let c: u64 = 0u64
+        while c < n_crypto {
+            let sealed = store.vault_seal_hex(vkey.view_of(), vnonce.view_of(), "k", "secret-token-value")?
+            let _ = store.vault_open_hex(vkey.view_of(), vnonce.view_of(), "k", sealed)?
+            c += 1u64
+        }
+        let vault_ns = (std.sys.Clock.wall().ns - t6) / n_crypto.to_i64()
+
+        let t7 = std.sys.Clock.wall().ns
+        let jw: u64 = 0u64
+        while jw < n_crypto {
+            let tok = store.mint_falq_jwt("bench-jwt-secret-32-bytes-long!!", "node-1", "node", 1000i64, 600i64)?
+            let _ = store.verify_falq_jwt(tok, "bench-jwt-secret-32-bytes-long!!", 1200i64)?
+            jw += 1u64
+        }
+        let jwt_ns = (std.sys.Clock.wall().ns - t7) / n_crypto.to_i64()
+
+        let _ = std.sys.Stdio.write_out("BENCH_IN_PROCESS (ns/op):\n")?
+        let _ = std.sys.Stdio.write_out("  store.get_thread (W-TinyLFU hit): ${cache_ns} ns/op\n")?
+        let _ = std.sys.Stdio.write_out("  agent.classify_harness_error:     ${err_ns} ns/op\n")?
+        let _ = std.sys.Stdio.write_out("  agent.strip_ansi (pkg/ansi):      ${ansi_ns} ns/op\n")?
+        let _ = std.sys.Stdio.write_out("  store.unified_diff (pkg/diff):    ${diff_ns} ns/op\n")?
+        let _ = std.sys.Stdio.write_out("  agent.render_vt_screen (24x80):   ${vt_ns} ns/op\n")?
+        let _ = std.sys.Stdio.write_out("  store.vault AES-256-GCM rt:       ${vault_ns} ns/op\n")?
+        let _ = std.sys.Stdio.write_out("  store.jwt HS256 sign+verify:      ${jwt_ns} ns/op\n")?
+        let _ = std.sys.Stdio.write_out("  store.git_summary (pkg/git):      ${git_ns} ns/op\n")?
+        let macro_out = run_macro_benches()
+        let _ = std.sys.Stdio.write_out(macro_out)?
+        let total_ms = (std.sys.Clock.wall().ns - t_all) / 1_000_000i64
+        let _ = std.sys.Stdio.write_out("BENCH_TOTAL: ${total_ms} ms\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("bench io error")
+            false
+        }
+        err => {
+            let _ = err
+            std.sys.Stdio.eprintln("bench error")
+            false
+        }
+    }
+    if ok_bench { return 0u8 } else { return 1u8 }
+}
+
+priv fn now_ns() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns
+}
+
+priv fn elapsed_ns(t0: i64) -> u64 needs { std.sys.Clock } {
+    let d = now_ns() - t0
+    if d > 0i64 { d.to_u64() } else { 1u64 }
+}
+
+/// `num / den` as a decimal with two places, e.g. `3.47`.
+priv fn ratio2(num: u64, den: u64) -> str {
+    let d = if den == 0u64 { 1u64 } else { den }
+    let x100 = num * 100u64 / d
+    let frac = x100 % 100u64
+    let pad = if frac < 10u64 { "0" } else { "" }
+    "${x100 / 100u64}.${pad}${frac}"
+}
+
+priv fn atomic_add(c: std.sync.Shared<std.sync.Atomic<u64>>, n: u64) {
+    let _ = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(c, { a => a.fetch_add(n, std.sync.Ordering.Relaxed) })
+}
+
+priv fn atomic_get(c: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    std.sync.Shared.with<std.sync.Atomic<u64>, u64>(c, { a => a.load(std.sync.Ordering.Relaxed) })
+}
+
+/// Deterministic pseudo-random component in [-1, 1) for vector `i`, dimension `d`.
+priv fn synth_f32(i: u64, d: u64) -> f32 {
+    let h = i * 131u64 + d + 1u64
+    let h2 = (h * h + 7u64) % 1_000_003u64
+    let h3 = (h2 * h2 + 13u64) % 999_983u64
+    (h3 % 2000u64).to_f32() / 1000.0f32 - 1.0f32
+}
+
+priv fn synth_vector(i: u64, dim: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(dim)
+    for d in 0u64..dim {
+        v.push(synth_f32(i, d))
+    }
+    v
+}
+
+priv fn bench_vector_recall(mut out: str) needs { std.sys.Clock } {
+    let n: u64 = 10_000u64
+    let dim: u64 = 128u64
+    let vc = store.VectorCache.new(n)
+    let t0 = now_ns()
+    for i in 0u64..n {
+        vc.upsert(store.VectorRecord { id: "v$i", content: "", vector: synth_vector(i, dim) })
+    }
+    let insert_ns = elapsed_ns(t0)
+    let queries: u64 = 32u64
+    let qvecs: Vec<Vec<f32>> = Vec.with_capacity(queries)
+    for q in 0u64..queries {
+        qvecs.push(synth_vector(q * 311u64, dim))
+    }
+    let hits: u64 = 0u64
+    let t1 = now_ns()
+    for q in 0u64..queries {
+        let top = vc.search(qvecs[q].view_of(), 10u64)
+        if top.len() > 0u64 && top[0].record.id == "v${q * 311u64}" {
+            hits += 1u64
+        }
+    }
+    let search_ns = elapsed_ns(t1)
+    out.push("  [M1] VectorCache 10k x 128d upsert:     ${insert_ns / n} ns/op (${insert_ns / 1_000_000u64} ms total)\n")
+    out.push("  [M1] VectorCache cosine top-10 (10k):   ${search_ns / queries / 1000u64} us/op (self-recall@1 ${hits}/${queries})\n")
+}
+
+/// CPU-bound integer mixing loop, the unit of work for the parallel scaling benchmark.
+priv fn spin_work(seed: u64, iters: u64) -> u64 {
+    let x = seed + 1u64
+    for i in 0u64..iters {
+        x = (x * 31u64 + i) % 1_000_000_007u64
+    }
+    x
+}
+
+priv fn bench_parallel_scaling(mut out: str) needs { std.sys.Clock, std.tasks.Tasks } {
+    let lanes: u64 = 4u64
+    let iters: u64 = 2_000_000u64
+    let t0 = now_ns()
+    let serial_sum: u64 = 0u64
+    for t in 0u64..lanes {
+        serial_sum += spin_work(t, iters)
+    }
+    let serial_ns = elapsed_ns(t0)
+    let acc = std.sync.Shared.new_atomic<u64>(0u64)
+    let t1 = now_ns()
+    std.tasks.parallel_for(lanes) { t => atomic_add(acc, spin_work(t, iters)) }
+    let par_ns = elapsed_ns(t1)
+    let par_sum = atomic_get(acc)
+    std.sync.Shared.release_atomic<u64>(move acc)
+    let agree = if par_sum == serial_sum { "results match" } else { "RESULT MISMATCH" }
+    out.push("  [M3] spin work 4 x ${iters}, serial:   ${serial_ns / 1000u64} us\n")
+    out.push("  [M3] spin work, parallel_for 4-way:     ${par_ns / 1000u64} us (speedup ${ratio2(serial_ns, par_ns)}x, ${agree})\n")
+}
+
+priv fn bench_seed_row(i: u64) -> store.ThreadRow {
+    store.ThreadRow {
+        id: "bench-thr-$i",
+        title: if i % 4u64 == 0u64 { "bench refactor $i" } else { "thread $i" },
+        cwd: ".",
+        model: "opencode-go/muse-ember-1.1",
+        harness: "adk",
+        machine_id: "local",
+        interaction_mode: "default",
+        runtime_mode: "full-access",
+        status: "idle",
+        brief: "",
+        provider_session_ids_json: "{}",
+        created_at: i.to_i64() + 1i64,
+        updated_at: i.to_i64() + 1i64,
+    }
+}
+
+/// Macro 4: seeds the store, then times search and versioned document writes/reads.
+priv fn bench_store_ops(mut db: store.Store, mut out: str) needs { std.sys.Fs, std.sys.Clock } {
+    let ok = try {
+        let seeded: u64 = 200u64
+        for i in 0u64..seeded {
+            db.upsert_thread(bench_seed_row(i))?
+        }
+
+        let n_ops: u64 = 200u64
+        let t0 = now_ns()
+        let found: u64 = 0u64
+        for _ in 0u64..n_ops {
+            found += db.search_threads("refactor", 25i64)?.len()
+        }
+        let search_ns = elapsed_ns(t0)
+        let t1 = now_ns()
+        for i in 0u64..n_ops {
+            let _ = db.upsert_document(store.DocumentRow {
+                id: "bench-doc-${i % 20u64}",
+                project_id: "bench-proj",
+                title: "Doc ${i % 20u64}",
+                content: "# Bench\nrevision $i\n",
+            }, i.to_i64() + 1i64)?
+        }
+        let upsert_ns = elapsed_ns(t1)
+        let t2 = now_ns()
+        let listed: u64 = 0u64
+        for _ in 0u64..n_ops {
+            listed += db.list_documents("bench-proj", 50i64)?.len()
+        }
+        let list_ns = elapsed_ns(t2)
+        out.push("  [M4] Store.search_threads (200 rows):   ${search_ns / n_ops / 1000u64} us/op (${found / n_ops} hits)\n")
+        out.push("  [M4] Store.upsert_document (versioned): ${upsert_ns / n_ops / 1000u64} us/op\n")
+        out.push("  [M4] Store.list_documents (20 docs):    ${list_ns / n_ops / 1000u64} us/op (${listed / n_ops} rows)\n")
+        true
+    } catch {
+        err => {
+            let _ = err
+            out.push("  [M4] store macro bench error\n")
+            false
+        }
+    }
+    let _ = ok
+}
+
+/// Macros 2 and 4 against a temporary file-backed WAL database.
+priv fn bench_sqlite(mut out: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let path = "${tmp}/falq-bench-${now_ns()}.db"
+    defer {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = (try std.sys.Fs.remove("${path}${suffix}")).is_ok()
+        }
+    }
+    let res = try {
+        let db = store.Store.open(path)?
+        bench_store_ops(mut db, mut out)
+
+        let lanes: u64 = 4u64
+        let per_lane: u64 = 400u64
+        let shared = std.sync.Shared.new_mutex<store.Store>(move db)
+        defer {
+            std.sync.Shared.release_mutex_with<store.Store>(move shared) { move s => s.close() }
+        }
+        let mutex_ok = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic<u64>(move mutex_ok)
+        let t3 = now_ns()
+        std.tasks.parallel_for(lanes) { _ =>
+            for _ in 0u64..per_lane {
+                let ok = std.sync.Shared.with_mutex<store.Store, bool>(shared) { mut s => (try s.list_threads(20i64)).is_ok() }
+                if ok {
+                    atomic_add(mutex_ok, 1u64)
+                }
+            }
+        }
+        let mutex_ns = elapsed_ns(t3)
+
+        let pool = store.ReaderPool.open(path, lanes)?
+        defer pool.close()
+        let pool_ok = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic<u64>(move pool_ok)
+        let t4 = now_ns()
+        std.tasks.parallel_for(lanes) { _ =>
+            for _ in 0u64..per_lane {
+                if (try pool.list_threads(20i64)).is_ok() {
+                    atomic_add(pool_ok, 1u64)
+                }
+            }
+        }
+        let pool_ns = elapsed_ns(t4)
+        let m_reads = atomic_get(mutex_ok)
+        let p_reads = atomic_get(pool_ok)
+        let m_rps = m_reads * 1_000_000_000u64 / mutex_ns
+        let p_rps = p_reads * 1_000_000_000u64 / pool_ns
+        out.push("  [M2] Mutex<Store>, 4 tasks:             ${m_rps} reads/s (${m_reads} reads, ${mutex_ns / 1000u64} us)\n")
+        out.push("  [M2] WAL ReaderPool(4), 4 tasks:        ${p_rps} reads/s (${p_reads} reads, ${pool_ns / 1000u64} us, speedup ${ratio2(mutex_ns, pool_ns)}x)\n")
+        true
+    } catch {
+        err => {
+            let _ = err
+            out.push("  [M2/M4] sqlite macro bench error at ${path}\n")
+            false
+        }
+    }
+    let _ = res
+}
+
+priv fn run_macro_benches() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    let out = "BENCH_MACRO (temp WAL db, list_threads(20) reads for M2):\n"
+    bench_vector_recall(mut out)
+    bench_sqlite(mut out)
+    bench_parallel_scaling(mut out)
+    out
+}

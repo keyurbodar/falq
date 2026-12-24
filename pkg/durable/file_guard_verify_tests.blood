@@ -1,0 +1,483 @@
+namespace durable
+
+@derive(Copy, Eq, Hash, Show)
+priv enum GuardAct {
+    Read { turn: u64, file: u64 }
+    Begin { turn: u64, file: u64 }
+    Commit { turn: u64, file: u64 }
+    Abort { turn: u64, file: u64 }
+    Release { turn: u64 }
+    External { file: u64 }
+}
+
+/// Compact snapshot of a 2-turn x 2-file `FileGuardState` plus the disk.
+/// `lease_*`: 0 = free, 1 + turn = holder. `stamp_*`: 0 = no stamp, 1 + v = read hash `guard_hash(v)`.
+/// `disk_*`: hash index currently on disk. The `*_broken` flags are ghost violation witnesses.
+@derive(Copy, Eq, Hash, Show)
+priv struct GuardModelState {
+    pub lease_a: u8
+    pub lease_b: u8
+    pub disk_a: u8
+    pub disk_b: u8
+    pub stamp_0a: u8
+    pub stamp_0b: u8
+    pub stamp_1a: u8
+    pub stamp_1b: u8
+    pub mutex_broken: bool
+    pub lost_update: bool
+    pub cleanup_broken: bool
+    pub self_write_broken: bool
+}
+
+priv fn guard_turn(t: u64) -> str {
+    if t == 0u64 { "turn:0" } else { "turn:1" }
+}
+
+priv fn guard_path(f: u64) -> str {
+    if f == 0u64 { "a.txt" } else { "b.txt" }
+}
+
+priv fn guard_hash(v: u64) -> u64 {
+    if v == 0u64 { content_hash64("version-0") } else { content_hash64("version-1") }
+}
+
+priv fn guard_hash_index(h: u64) -> u64 {
+    if h == guard_hash(0u64) { 0u64 } else { 1u64 }
+}
+
+priv fn GuardModelState.disk(s: GuardModelState, f: u64) -> u64 {
+    if f == 0u64 { s.disk_a.to_u64() } else { s.disk_b.to_u64() }
+}
+
+priv fn GuardModelState.stamp(s: GuardModelState, t: u64, f: u64) -> u64 {
+    if t == 0u64 {
+        if f == 0u64 { s.stamp_0a.to_u64() } else { s.stamp_0b.to_u64() }
+    } else {
+        if f == 0u64 { s.stamp_1a.to_u64() } else { s.stamp_1b.to_u64() }
+    }
+}
+
+priv fn guard_rebuild(s: GuardModelState) -> FileGuardState {
+    let g = FileGuardState.new()
+    if s.lease_a > 0u8 {
+        g.leases.push(WriteLease { path: guard_path(0u64), turn_id: guard_turn(s.lease_a.to_u64() - 1u64) })
+    }
+    if s.lease_b > 0u8 {
+        g.leases.push(WriteLease { path: guard_path(1u64), turn_id: guard_turn(s.lease_b.to_u64() - 1u64) })
+    }
+    for t in 0u64..2u64 {
+        for f in 0u64..2u64 {
+            let st = s.stamp(t, f)
+            if st > 0u64 {
+                g.record_read(guard_turn(t), guard_path(f), guard_hash(st - 1u64))
+            }
+        }
+    }
+    g
+}
+
+priv fn guard_lease_code(g: FileGuardState, f: u64) -> u64 {
+    if g.active_writer(guard_path(f)) is .Some(holder) {
+        if holder == guard_turn(0u64) { 1u64 } else { 2u64 }
+    } else {
+        0u64
+    }
+}
+
+priv fn guard_stamp_code(g: FileGuardState, t: u64, f: u64) -> u64 {
+    if g.read_stamp(guard_turn(t), guard_path(f)) is .Some(h) {
+        1u64 + guard_hash_index(h)
+    } else {
+        0u64
+    }
+}
+
+priv fn guard_turn_holds_any(g: FileGuardState, t: u64) -> bool {
+    let tid = guard_turn(t)
+    for l in g.leases {
+        if l.turn_id == tid {
+            return true
+        }
+    }
+    false
+}
+
+@derive(Copy)
+priv struct FileGuardModel {}
+
+impl verify.Named<GuardAct> for FileGuardModel {
+    fn action_name(_m: FileGuardModel, a: GuardAct) -> str {
+        match a {
+            .Read { turn, file } => "read_t${turn}_f${file}"
+            .Begin { turn, file } => "begin_t${turn}_f${file}"
+            .Commit { turn, file } => "commit_t${turn}_f${file}"
+            .Abort { turn, file } => "abort_t${turn}_f${file}"
+            .Release { turn } => "release_t$turn"
+            .External { file } => "external_f$file"
+        }
+    }
+}
+
+impl verify.Model<GuardModelState, GuardAct> for FileGuardModel {
+    fn init(_m: FileGuardModel, mut out: Vec<GuardModelState>) {
+        out.push(GuardModelState {
+            lease_a: 0u8,
+            lease_b: 0u8,
+            disk_a: 0u8,
+            disk_b: 0u8,
+            stamp_0a: 0u8,
+            stamp_0b: 0u8,
+            stamp_1a: 0u8,
+            stamp_1b: 0u8,
+            mutex_broken: false,
+            lost_update: false,
+            cleanup_broken: false,
+            self_write_broken: false,
+        })
+    }
+
+    fn actions(_m: FileGuardModel, _s: GuardModelState, mut out: Vec<GuardAct>) {
+        for t in 0u64..2u64 {
+            for f in 0u64..2u64 {
+                out.push(.Read { turn: t, file: f })
+                out.push(.Begin { turn: t, file: f })
+                out.push(.Commit { turn: t, file: f })
+                out.push(.Abort { turn: t, file: f })
+            }
+            out.push(.Release { turn: t })
+        }
+        out.push(.External { file: 0u64 })
+        out.push(.External { file: 1u64 })
+    }
+
+    fn step(_m: FileGuardModel, s: GuardModelState, a: GuardAct) -> Option<GuardModelState> {
+        let g = guard_rebuild(s)
+        let disk_a = s.disk_a.to_u64()
+        let disk_b = s.disk_b.to_u64()
+        let mutex_broken = s.mutex_broken
+        let lost_update = s.lost_update
+        let cleanup_broken = s.cleanup_broken
+        let self_write_broken = s.self_write_broken
+
+        match a {
+            .Read { turn, file } => {
+                g.record_read(guard_turn(turn), guard_path(file), guard_hash(s.disk(file)))
+            }
+            .Begin { turn, file } => {
+                let st = s.stamp(turn, file)
+                let stale = st > 0u64 && st - 1u64 != s.disk(file)
+                let r = try g.begin_write(guard_turn(turn), guard_path(file), guard_hash(s.disk(file)))
+                if stale && r.is_ok() {
+                    lost_update = true
+                }
+            }
+            .Commit { turn, file } => {
+                let next = 1u64 - s.disk(file)
+                let r = try g.commit_write(guard_turn(turn), guard_path(file), guard_hash(next))
+                if r.is_ok() {
+                    if file == 0u64 {
+                        disk_a = next
+                    } else {
+                        disk_b = next
+                    }
+                    let again = try g.begin_write(guard_turn(turn), guard_path(file), guard_hash(next))
+                    if again.is_err() {
+                        self_write_broken = true
+                    }
+                    g.abort_write(guard_turn(turn), guard_path(file))
+                }
+            }
+            .Abort { turn, file } => {
+                g.abort_write(guard_turn(turn), guard_path(file))
+            }
+            .Release { turn } => {
+                g.release_turn(guard_turn(turn))
+                if guard_turn_holds_any(g, turn) || guard_stamp_code(g, turn, 0u64) != 0u64 || guard_stamp_code(g, turn, 1u64) != 0u64 {
+                    cleanup_broken = true
+                }
+            }
+            .External { file } => {
+                if file == 0u64 {
+                    disk_a = 1u64 - disk_a
+                } else {
+                    disk_b = 1u64 - disk_b
+                }
+            }
+        }
+
+        if g.writer_count(guard_path(0u64)) > 1u64 || g.writer_count(guard_path(1u64)) > 1u64 {
+            mutex_broken = true
+        }
+
+        .Some(GuardModelState {
+            lease_a: guard_lease_code(g, 0u64).to_u8(),
+            lease_b: guard_lease_code(g, 1u64).to_u8(),
+            disk_a: disk_a.to_u8(),
+            disk_b: disk_b.to_u8(),
+            stamp_0a: guard_stamp_code(g, 0u64, 0u64).to_u8(),
+            stamp_0b: guard_stamp_code(g, 0u64, 1u64).to_u8(),
+            stamp_1a: guard_stamp_code(g, 1u64, 0u64).to_u8(),
+            stamp_1b: guard_stamp_code(g, 1u64, 1u64).to_u8(),
+            mutex_broken: mutex_broken,
+            lost_update: lost_update,
+            cleanup_broken: cleanup_broken,
+            self_write_broken: self_write_broken,
+        })
+    }
+
+    fn check(_m: FileGuardModel, s: GuardModelState, mut bad: Vec<verify.FailureId>) {
+        if s.mutex_broken {
+            bad.push(verify.FailureId.invariant("mutex", .Custom("two_writers_on_one_path")))
+        }
+        if s.lost_update {
+            bad.push(verify.FailureId.invariant("lost_update", .Custom("stale_reader_acquired_lease")))
+        }
+        if s.cleanup_broken {
+            bad.push(verify.FailureId.invariant("cleanup", .Custom("release_turn_left_lease_or_stamp")))
+        }
+        if s.self_write_broken {
+            bad.push(verify.FailureId.invariant("self_write", .Custom("rewrite_after_commit_refused")))
+        }
+    }
+}
+
+test "pkg/verify exhaustively proves file guard mutual exclusion, no lost updates, lease cleanup and self-rewrites" {
+    let sp = verify.spec<FileGuardModel, GuardModelState, GuardAct>(FileGuardModel {})
+    let res = sp.explore(verify.ExploreOptions { deadlock: false, max_states: .Some(20000u64) })
+    assert res.is_exhausted() && res.states_len() >= 500u64
+}
+
+test "content_hash64 is XXH64 with seed 0: deterministic and sensitive to every byte" {
+    // Reference vectors from the xxHash specification, plus one input long enough for the four-lane path.
+    assert content_hash64("") == 17241709254077376921u64
+    assert content_hash64("a") == 15154266338359012955u64
+    assert content_hash64("abc") == 4952883123889572249u64
+    let base = "0123456789abcdef0123456789abcdef0123456789abcdef"
+    let seen: Set<u64> = Set.new()
+    assert seen.insert(content_hash64(base))
+    assert !seen.insert(content_hash64(base))
+    for i in 0u64..base.len() {
+        assert seen.insert(content_hash64("${base[0u64..i]}#${base[i + 1u64..base.len()]}"))
+        assert seen.insert(content_hash64(base[0u64..i]))
+    }
+}
+
+// DPOR check of the real `FileGuardState`: two turns each add one to the same two files, in opposite
+// orders, with every step interleaved. The guard's entry for a file and that file on disk are one shared
+// object, so steps on different files commute and the explorer can skip their reorderings.
+
+priv const EDIT_TRIES: u64 = 2u64
+
+@derive(Copy, Eq, Show)
+priv enum EditPc { Read, Stamp, Begin, Write, Commit }
+
+/// A mistake in how the caller drives the real guard.
+@derive(Copy, Eq, Show)
+priv enum EditBug {
+    None
+    /// Never stamps its reads.
+    SkipStamp
+    /// Hashes the file when stamping it instead of when beginning the write.
+    HashEarly
+    /// Writes although `begin_write` refused.
+    IgnoreRefusal
+}
+
+@derive(Copy, Eq, Show)
+priv struct Editor {
+    pub pc: EditPc
+    /// Files finished so far.
+    pub at: u64
+    pub tries: u64
+    pub local: u64
+}
+
+priv fn edit_file_of(turn: u64, at: u64) -> u64 {
+    if turn == 0u64 { at } else { 1u64 - at }
+}
+
+priv fn edit_hash(v: u64) -> u64 {
+    content_hash64("count ${v}")
+}
+
+/// Runs the next step of `e` against the real guard.
+priv fn Editor.advance(mut e: Editor, turn: u64, bug: EditBug, mut g: FileGuardState, mut disk: Vec<u64>, mut commits: Vec<u64>) {
+    let f = edit_file_of(turn, e.at)
+    let id = guard_turn(turn)
+    let path = guard_path(f)
+    match e.pc {
+        .Read => {
+            e.local = disk[f]
+            e.pc = .Stamp
+        }
+        .Stamp => {
+            if bug != .SkipStamp {
+                g.record_read(id, path, edit_hash(e.local))
+            }
+            e.pc = .Begin
+        }
+        .Begin => {
+            let seen = if bug == .HashEarly { e.local } else { disk[f] }
+            if (try g.begin_write(id, path, edit_hash(seen))).is_ok() || bug == .IgnoreRefusal {
+                e.pc = .Write
+            } else {
+                e.tries += 1u64
+                e.pc = .Read
+                if e.tries == EDIT_TRIES {
+                    e.tries = 0u64
+                    e.at += 1u64
+                }
+            }
+        }
+        .Write => {
+            disk[f] = e.local + 1u64
+            e.pc = .Commit
+        }
+        .Commit => {
+            let _ = try g.commit_write(id, path, edit_hash(disk[f]))
+            commits[f] += 1u64
+            e.tries = 0u64
+            e.pc = .Read
+            e.at += 1u64
+        }
+    }
+}
+
+priv fn edit_run(bug: EditBug, prefix: Vec<u16>) -> verify.ConcRunResult {
+    let g = FileGuardState.new()
+    let disk: Vec<u64> = [0u64, 0u64]
+    let commits: Vec<u64> = [0u64, 0u64]
+    let start = Editor { pc: .Read, at: 0u64, tries: 0u64, local: 0u64 }
+    let editors: Vec<Editor> = [start, start]
+    let events: Vec<verify.ConcEvent> = []
+    let choices: Vec<u16> = []
+    let enabled_at: Vec<Vec<u16>> = []
+    loop {
+        let enabled: Vec<u16> = []
+        for t in 0u64..2u64 {
+            if editors[t].at < 2u64 {
+                enabled.push(t.to_u16())
+            }
+        }
+        if enabled.is_empty() {
+            break
+        }
+        let n = choices.len()
+        let actor = if n < prefix.len() && enabled.contains(prefix[n]) {
+            prefix[n]
+        } else if n > 0u64 && enabled.contains(choices[n - 1u64]) {
+            choices[n - 1u64]
+        } else {
+            enabled[0]
+        }
+        let turn = actor.to_u64()
+        let e = editors[turn]
+        events.push(verify.ConcEvent {
+            actor: actor,
+            obj: 1u64 + edit_file_of(turn, e.at),
+            access: if e.pc == .Read { .Read } else { .Rmw },
+            site: 0u32,
+            value: e.local,
+            progress: 0u64,
+        })
+        choices.push(actor)
+        enabled_at.push(enabled)
+        e.advance(turn, bug, mut g, mut disk, mut commits)
+        editors[turn] = e
+    }
+    let end: verify.ConcRunEnd = if disk != commits {
+        .Failed { tag: "lost_update", message: "disk ${disk} after ${commits} commits" }
+    } else if commits.contains(0u64) {
+        .Failed { tag: "no_progress", message: "both turns gave up on one file" }
+    } else if g.lease_count() != 0u64 {
+        .Failed { tag: "lease_leak", message: "${g.lease_count()} leases left" }
+    } else {
+        .Ok
+    }
+    verify.ConcRunResult { events: events, choices: choices, enabled_at: enabled_at, end: end }
+}
+
+priv fn edit_config() -> verify.ConcConfig {
+    verify.ConcConfig { max_actors: 2u16, max_preemptions: 64u32, max_schedules: 100000u64, max_steps: 64u64 }
+}
+
+test "pkg/verify DPOR proves two concurrent turns never lose an update, leak a lease or both give up" {
+    let v = verify.explore_dpor(edit_config(), { p => edit_run(.None, p) })
+    assert v is .Proved { schedules, .. } && schedules > 10u64
+}
+
+test "the DPOR harness finds the lost update when a caller misuses the guard" {
+    let bugs: Vec<EditBug> = [.SkipStamp, .HashEarly, .IgnoreRefusal]
+    for bug in bugs {
+        let v = verify.explore_dpor(edit_config(), { p => edit_run(bug, p) })
+        assert v is .Failed { failure } && failure.tag == "lost_update"
+    }
+}
+
+test "begin_write fails WriteLocked while another turn holds the lease" {
+    let g = FileGuardState.new()
+    g.begin_write("t1", "a.txt", 7u64)?
+    let r = try g.begin_write("t2", "a.txt", 7u64)
+    assert r.err() == .Some(FileConflictError.WriteLocked { path: "a.txt", holder_turn_id: "t1" })
+    assert g.active_writer("a.txt") == .Some("t1")
+    assert g.lease_count() == 1u64
+    g.begin_write("t1", "a.txt", 7u64)?
+    assert g.lease_count() == 1u64
+}
+
+test "begin_write fails StaleRead after another turn commits a different hash" {
+    let g = FileGuardState.new()
+    g.record_read("t1", "a.txt", 1u64)
+    g.record_read("t2", "a.txt", 1u64)
+    g.begin_write("t2", "a.txt", 1u64)?
+    g.commit_write("t2", "a.txt", 2u64)?
+    assert g.latest("a.txt") == .Some(2u64)
+    let r = try g.begin_write("t1", "a.txt", 2u64)
+    assert r.err() == .Some(FileConflictError.StaleRead { path: "a.txt", expected_hash: 1u64, actual_hash: 2u64 })
+    assert g.active_writer("a.txt").is_none()
+    g.record_read("t1", "a.txt", 2u64)
+    g.begin_write("t1", "a.txt", 2u64)?
+    assert g.active_writer("a.txt") == .Some("t1")
+}
+
+test "commit_write fails LeaseNotHeld without a lease and self-rewrites succeed after commit" {
+    let g = FileGuardState.new()
+    let r = try g.commit_write("t1", "a.txt", 5u64)
+    assert r.err() == .Some(FileConflictError.LeaseNotHeld { path: "a.txt", turn_id: "t1" })
+    g.record_read("t1", "a.txt", 4u64)
+    g.begin_write("t1", "a.txt", 4u64)?
+    g.commit_write("t1", "a.txt", 5u64)?
+    assert g.read_stamp("t1", "a.txt") == .Some(5u64)
+    assert g.lease_count() == 0u64
+    g.begin_write("t1", "a.txt", 5u64)?
+    assert g.active_writer("a.txt") == .Some("t1")
+}
+
+test "abort_write releases only the caller's lease" {
+    let g = FileGuardState.new()
+    g.begin_write("t1", "a.txt", 1u64)?
+    g.abort_write("t2", "a.txt")
+    assert g.active_writer("a.txt") == .Some("t1")
+    g.abort_write("t1", "a.txt")
+    assert g.active_writer("a.txt").is_none()
+    assert g.lease_count() == 0u64
+    g.begin_write("t2", "a.txt", 1u64)?
+    assert g.active_writer("a.txt") == .Some("t2")
+}
+
+test "release_turn drops every lease and read stamp of that turn only" {
+    let g = FileGuardState.new()
+    g.record_read("t1", "a.txt", 1u64)
+    g.record_read("t1", "b.txt", 2u64)
+    g.record_read("t2", "c.txt", 3u64)
+    g.begin_write("t1", "a.txt", 1u64)?
+    g.begin_write("t1", "b.txt", 2u64)?
+    g.begin_write("t2", "c.txt", 3u64)?
+    assert g.lease_count() == 3u64
+    g.release_turn("t1")
+    assert g.lease_count() == 1u64
+    assert g.active_writer("a.txt").is_none() && g.active_writer("b.txt").is_none()
+    assert g.read_stamp("t1", "a.txt").is_none() && g.read_stamp("t1", "b.txt").is_none()
+    assert g.active_writer("c.txt") == .Some("t2")
+    assert g.read_stamp("t2", "c.txt") == .Some(3u64)
+}

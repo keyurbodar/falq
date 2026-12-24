@@ -1,0 +1,272 @@
+/// Server side of one upgraded WebSocket: frame reassembly, heartbeat, and serialized writes over a detached reactor socket.
+///
+/// One task reads ([[ws_read_loop]]) while others write ([[ws_send]]); the write mutex keeps frames
+/// from interleaving. The reader answers pings and closes itself, so callers see only messages.
+namespace falq
+
+pub const WS_MAX_MESSAGE_BYTES: u64 = 4194304u64
+priv const GW_WS_READ_CHUNK: u64 = 65536u64
+priv const WS_SEND_TIMEOUT_NS: u64 = 10000000000u64
+/// Longest single wait of the reader, bounding how late it notices `keep_going` turning false.
+priv const WS_WAIT_SLICE_NS: u64 = 500000000u64
+
+@derive(Eq, Show)
+pub enum WsInbound {
+    Text { text: str }
+    Binary { data: Vec<u8> }
+    Ping { data: Vec<u8> }
+    Pong
+    Close { code: u16 }
+}
+
+@derive(Eq, Show)
+pub struct WsProtocolError {
+    pub code: u16
+    pub message: str
+}
+
+/// Reassembles client frames into messages, enforcing masking, fragmentation, and size rules.
+pub struct WsAssembler {
+    priv rx: std.bytes.Bytes
+    priv message: std.bytes.Bytes
+    /// Opcode of the fragmented message in progress, `WS_OPCODE_CONTINUATION` when there is none.
+    priv opcode: u8
+    priv max_message: u64
+}
+
+pub fn WsAssembler.new(max_message: u64) -> WsAssembler {
+    WsAssembler {
+        rx: std.bytes.Bytes.new(),
+        message: std.bytes.Bytes.new(),
+        opcode: http.WS_OPCODE_CONTINUATION,
+        max_message: max_message,
+    }
+}
+
+pub fn WsAssembler.push(mut a: WsAssembler, bytes: [u8]) {
+    a.rx.push_bytes(bytes)
+}
+
+priv fn ws_data_message(opcode: u8, data: [u8]) -> WsInbound fails { WsProtocolError } {
+    if opcode == http.WS_OPCODE_BINARY {
+        return .Binary { data: data.to_vec() }
+    }
+    try {
+        .Text { text: std.text.from_utf8_slice(data)? }
+    } catch {
+        std.Malformed { .. } => fail WsProtocolError { code: 1007u16, message: "text message is not valid UTF-8" }
+    }
+}
+
+/// The next complete message or control frame, or `None` until more bytes arrive.
+pub fn WsAssembler.next(mut a: WsAssembler) -> Option<WsInbound> fails { WsProtocolError } {
+    loop {
+        let (frame, consumed) = match http.ws_decode_frame(a.rx.view_of(), a.max_message) {
+            .Incomplete => return .None
+            .Malformed => fail WsProtocolError { code: 1002u16, message: "malformed frame" }
+            .TooLarge { .. } => fail WsProtocolError { code: 1009u16, message: "frame too large" }
+            .Frame { frame, consumed } => (frame, consumed)
+        }
+        a.rx.consume(consumed)
+        if !frame.masked {
+            fail WsProtocolError { code: 1002u16, message: "client frames must be masked" }
+        }
+        let payload = frame.payload.view_of()
+        if frame.opcode == http.WS_OPCODE_PING {
+            return .Some(.Ping { data: payload.to_vec() })
+        }
+        if frame.opcode == http.WS_OPCODE_PONG {
+            return .Some(.Pong)
+        }
+        if frame.opcode == http.WS_OPCODE_CLOSE {
+            let code: u16 = if payload.len() >= 2u64 { payload[0].to_u16() * 256u16 + payload[1].to_u16() } else { 1000u16 }
+            return .Some(.Close { code: code })
+        }
+        let continuing = frame.opcode == http.WS_OPCODE_CONTINUATION
+        let in_message = a.opcode != http.WS_OPCODE_CONTINUATION
+        if continuing != in_message {
+            fail WsProtocolError { code: 1002u16, message: "unexpected fragment" }
+        }
+        if !in_message && frame.fin {
+            return .Some(ws_data_message(frame.opcode, payload)?)
+        }
+        if a.message.len() + payload.len() > a.max_message {
+            fail WsProtocolError { code: 1009u16, message: "message too large" }
+        }
+        if !in_message {
+            a.opcode = frame.opcode
+        }
+        a.message.push_bytes(payload)
+        if frame.fin {
+            let msg = ws_data_message(a.opcode, a.message.view_of())?
+            a.message.clear()
+            a.opcode = http.WS_OPCODE_CONTINUATION
+            return .Some(msg)
+        }
+    }
+}
+
+priv fn wait_fd(fd: std.os.Fd, interest: std.sys.InterestFlag, timeout_ns: u64) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    let ready: Vec<std.sys.PollEvent> = []
+    let waited: Result<u64, std.sys.IoError> = try {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(interest))?
+        .Ok(std.sys.Poll.wait(mut poller, mut ready, .Some(timeout_ns))?)
+    } catch {
+        err => .Err(err)
+    }
+    std.sys.Poll.close(mut poller)?
+    match waited {
+        .Ok(n) => n > 0u64
+        .Err(err) => fail err
+    }
+}
+
+/// Sends one unfragmented frame, waiting for a slow peer. Returns `false` once the peer is unreachable.
+pub fn ws_send(
+    fd: std.os.Fd,
+    write_lock: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>,
+    opcode: u8,
+    payload: [u8],
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    std.sync.Shared.with_mutex<std.bytes.Bytes, bool>(write_lock, { mut buf =>
+        buf.clear()
+        http.ws_encode_frame_into(mut buf, true, opcode, payload, .None)
+        let deadline = std.sys.Clock.now() + WS_SEND_TIMEOUT_NS
+        let at: u64 = 0u64
+        while at < buf.len() {
+            let sent: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(fd, buf, at)
+            match sent {
+                .Ok(n) => at += n
+                .Err(e) => {
+                    let now = std.sys.Clock.now()
+                    if e.kind != .WouldBlock || now >= deadline {
+                        return false
+                    }
+                    let waited: Result<bool, std.sys.IoError> = try wait_fd(fd, .Writable, deadline - now)
+                    if waited.is_err() {
+                        return false
+                    }
+                }
+            }
+        }
+        true
+    })
+}
+
+priv fn ws_close_payload(code: u16, reason: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([(code / 256u16).to_u8(), (code % 256u16).to_u8()])
+    out.push_str(reason)
+    out
+}
+
+/// Ends the session politely; the reader sees the peer's reply or its disconnect.
+pub fn ws_send_close(
+    fd: std.os.Fd,
+    write_lock: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>,
+    code: u16,
+    reason: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = ws_send(fd, write_lock, http.WS_OPCODE_CLOSE, ws_close_payload(code, reason).view_of())
+}
+
+/// Delivers client messages to `on_message` until the peer closes, breaks protocol, goes silent for
+/// `idle_ns`, or either closure returns `false`. Sends a ping every third of `idle_ns`.
+/// `buffered` holds bytes the reactor had already read past the upgrade request.
+pub fn ws_read_loop(
+    fd: std.os.Fd,
+    write_lock: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>,
+    buffered: [u8],
+    idle_ns: u64,
+    keep_going: () -> bool,
+    on_message: (WsInbound) -> bool,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let asm = WsAssembler.new(WS_MAX_MESSAGE_BYTES)
+    asm.push(buffered)
+    let chunk = std.bytes.Bytes.with_capacity(GW_WS_READ_CHUNK)
+    let last_rx = std.sys.Clock.now()
+    let next_ping = last_rx + idle_ns / 3u64
+    while keep_going() && !std.tasks.scope_cancelled() {
+        loop {
+            let step: Result<Option<WsInbound>, WsProtocolError> = try asm.next()
+            match step {
+                .Err(e) => {
+                    ws_send_close(fd, write_lock, e.code, e.message)
+                    return
+                }
+                .Ok(.None) => break
+                .Ok(.Some(.Pong)) => {}
+                .Ok(.Some(.Ping { data })) => {
+                    if !ws_send(fd, write_lock, http.WS_OPCODE_PONG, data.view_of()) { return }
+                }
+                .Ok(.Some(.Close { code })) => {
+                    ws_send_close(fd, write_lock, code, "")
+                    return
+                }
+                .Ok(.Some(msg)) => if !on_message(msg) { return }
+            }
+        }
+        let now = std.sys.Clock.now()
+        if now >= last_rx + idle_ns {
+            ws_send_close(fd, write_lock, 1001u16, "heartbeat timeout")
+            return
+        }
+        if now >= next_ping {
+            next_ping = now + idle_ns / 3u64
+            if !ws_send(fd, write_lock, http.WS_OPCODE_PING, []) { return }
+        }
+        let alive: Result<bool, std.sys.IoError> = try {
+            if !wait_fd(fd, .Readable, WS_WAIT_SLICE_NS)? {
+                .Ok(true)
+            } else {
+                chunk.clear()
+                .Ok(std.sys.Net.recv_upto(fd, mut chunk, GW_WS_READ_CHUNK)? > 0u64)
+            }
+        } catch {
+            err => .Err(err)
+        }
+        match alive {
+            .Ok(true) => {
+                if chunk.len() > 0u64 {
+                    last_rx = std.sys.Clock.now()
+                    asm.push(chunk.view_of())
+                    chunk.clear()
+                }
+            }
+            .Ok(false) => return
+            .Err(e) => if e.kind != .WouldBlock { return }
+        }
+    }
+}
+
+/// Validates a WebSocket upgrade request and builds its `101` head, or the refusal to send instead.
+/// `protocol` is the subprotocol selected from the client's offers, "" for none.
+///
+/// Browsers send `Origin` and let any page open a WebSocket to localhost, so an `Origin` that is
+/// not this server's own host is refused.
+pub fn ws_upgrade_head(req: http.Request, protocol: str = "") -> Result<http.ResponseHead, http.Response> {
+    if req.header("Origin") is .Some(origin) {
+        let host = req.header("Host") ?? ""
+        if host.is_empty() || !(origin == "http://${host}" || origin == "https://${host}") {
+            return .Err(http.Response.error_json(403u16, "forbidden_origin", "cross-origin websocket refused"))
+        }
+    }
+    let accept = http.websocket_accept_key(req.header("Sec-WebSocket-Key") ?? "")
+    let upgrade = (req.header("Upgrade") ?? "").lower()
+    if accept.is_empty() || upgrade != "websocket" || (req.header("Sec-WebSocket-Version") ?? "") != "13" {
+        return .Err(http.Response.error_json(426u16, "upgrade_required", "expected a version 13 websocket upgrade"))
+    }
+    try {
+        let head = http.ResponseHead.new(101u16)
+            .with_header("Upgrade", "websocket")?
+            .with_header("Connection", "Upgrade")?
+            .with_header("Sec-WebSocket-Accept", accept)?
+        if !protocol.is_empty() {
+            head = head.with_header("Sec-WebSocket-Protocol", protocol)?
+        }
+        .Ok(head)
+    } catch {
+        err => .Err(http.Response.error_json(400u16, "bad_request", std.text.show(err)))
+    }
+}

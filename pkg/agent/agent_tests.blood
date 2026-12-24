@@ -1,7 +1,7 @@
 namespace agent
 
 priv layer MockLlmOnce: Llm {
-    fn complete(_model: str, _system_prompt: str, messages: [Message]) -> LlmReply fails { LlmError } {
+    fn complete(_model: str, _system_prompt: str, messages: [Message], _on_delta: LlmDelta -> bool) -> LlmReply fails { LlmError } {
         if messages.len() == 1u64 {
             return LlmReply {
                 text: "",
@@ -20,7 +20,7 @@ priv layer MockLlmOnce: Llm {
 }
 
 priv layer MockLlmMutate: Llm {
-    fn complete(_model: str, _system_prompt: str, messages: [Message]) -> LlmReply fails { LlmError } {
+    fn complete(_model: str, _system_prompt: str, messages: [Message], _on_delta: LlmDelta -> bool) -> LlmReply fails { LlmError } {
         if messages.len() == 1u64 {
             return LlmReply {
                 text: "",
@@ -98,7 +98,7 @@ test "classify_harness_error covers all 7 self-healing classes" {
     assert tr.class == .Transient && tr.retryable
 }
 
-test "claude stream-json parser, lossless provider session map, history compaction, and OpenAI SSE parser" {
+test "claude stream-json parser, lossless provider session map, and history compaction" {
     let delta_line = "{\"type\":\"stream_event\",\"session_id\":\"s-1\",\"event\":{\"delta\":{\"text\":\"Hello Blood\"}}}"
     if parse_claude_stream_line(delta_line) is .Some(d) {
         assert d.session_id == "s-1" && d.text_delta == "Hello Blood"
@@ -120,9 +120,6 @@ test "claude stream-json parser, lossless provider session map, history compacti
     assert compacted.len() == 2u64
     assert compacted[0].content.contains("summary here")
     assert compacted[1].content == "recent"
-
-    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Hi \"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"Blood!\"}}]}\n\ndata: [DONE]\n\n"
-    assert extract_openai_sse_text(sse) == "Hi Blood!"
 }
 
 
@@ -138,11 +135,6 @@ test "ansi strip, headless VT100 screen/HTML render, and composable backoff sche
 
     let html = render_vt_html("\x1b[32mok\x1b[0m", 2u64, 20u64)
     assert html.contains("ok")
-
-    let sched = build_backoff_schedule(100u64, 5000u64, 4u64)?
-    assert sched.node_count() >= 1u64
-    let interval = build_interval_schedule(60000u64)
-    assert interval.node_count() >= 1u64
 }
 
 
@@ -191,15 +183,7 @@ test "OpenAI tools JSON writer, glob, grep, bash, and edit_file work end to end"
 }
 
 
-test "ACP JSON-RPC 2.0 encoding and mid-session harness handoff prompt" {
-    let init_req = acp_encode_initialize(1i64)?
-    assert init_req.contains("\"jsonrpc\":\"2.0\"")
-    assert init_req.contains("\"method\":\"initialize\"")
-
-    let prompt_req = acp_encode_session_prompt(2i64, "sess-99", "fix tests")?
-    assert prompt_req.contains("\"method\":\"session/prompt\"")
-    assert prompt_req.contains("\"sessionId\":\"sess-99\"")
-
+test "mid-session harness handoff prompt carries the brief and recent turns" {
     let evs: Vec<store.EventRow> = [
         store.EventRow { id: "e1", thread_id: "t1", author: "user", text: "build falq", created_at: 1i64 },
         store.EventRow { id: "e2", thread_id: "t1", author: "assistant", text: "done", created_at: 2i64 },
@@ -229,9 +213,6 @@ test "Lazy MCP gateway collapses >10 tools into tool_search/tool_call and plugin
     let found = search_mcp_tools(tools.view_of(), "pull request", 5u64)
     assert found.len() == 1u64 && found[0].name == "gh_tool_7"
 
-    let call_wire = mcp_encode_tools_call(9i64, "gh_tool_7", "{\"title\":\"feat\"}")?
-    assert call_wire.contains("\"method\":\"tools/call\"") && call_wire.contains("\"gh_tool_7\"")
-
     provide { std.sys.Host } {
         let plugins: Vec<PluginManifest> = [
             PluginManifest {
@@ -254,7 +235,7 @@ test "edit_file rejects ambiguous multi-match, fuzzy_find ranks with pkg/fuzzy, 
         let td = std.r#test.TempDir.with_prefix("falq-ctx")?
         defer { td.close() ?? () }
         std.sys.write_text("${td.path()}/AGENTS.md", "Always use Blood std.SecureMap.")?
-        let ws = discover_workspace_instructions(td.path())
+        let ws = discover_layered_instructions(td.path())
         assert ws.contains("Always use Blood std.SecureMap.")
 
         let dup_file = "${td.path()}/dup.txt"
@@ -288,16 +269,682 @@ test "edit_file rejects ambiguous multi-match, fuzzy_find ranks with pkg/fuzzy, 
 }
 
 
-test "bash_guard blocks destructive commands and unified ACP/MCP JSON-RPC codecs round-trip" {
+test "bash_guard classifies read-only, mutating and destructive commands" {
     assert classify_bash_command("git status").risk == .ReadOnly
     assert classify_bash_command("ls -la").risk == .ReadOnly
     assert classify_bash_command("echo hi > out.txt").risk == .Mutating
     assert classify_bash_command("rm -rf /").risk == .Destructive
 
-    let snew = acp_encode_session_new(10i64, "/repo")?
-    assert snew.contains("\"method\":\"session/new\"")
-    let perm = acp_encode_permission_response(11i64, "allow_once")?
-    assert perm.contains("\"optionId\":\"allow_once\"")
-    let parsed = parse_jsonrpc_response(perm)
-    assert parsed.ok && parsed.result_json.contains("allow_once")
+}
+
+
+test "truncate_tool_output keeps head and tail on UTF-8 boundaries and leaves short output alone" {
+    assert truncate_tool_output("short output") == "short output"
+    assert truncate_tool_output("", 0u64) == ""
+
+    let big: str = ""
+    for i in 0..200u64 {
+        big.push("é漢${i % 10u64}")
+    }
+    big.push("THE-END")
+    let cut = truncate_tool_output("HEAD-${big}", 100u64)
+    assert cut.starts_with("HEAD-")
+    assert cut.ends_with("THE-END")
+    assert cut.contains("\n... [omitted ")
+    assert cut.contains(" bytes] ...\n")
+    assert cut.len() < 160u64
+    let reparsed = std.text.from_utf8(std.bytes.of_str(cut))?
+    assert reparsed == cut
+
+    let exact = "x".repeat(64u64)
+    assert truncate_tool_output(exact, 64u64) == exact
+    let ascii = "a".repeat(100u64)
+    let ascii_cut = truncate_tool_output(ascii, 20u64)
+    assert ascii_cut.contains("[omitted 80 bytes]")
+}
+
+test "guard_context compacts proactively once history passes its token budget" {
+    assert estimate_tokens("") == 1u64
+    assert estimate_tokens("abcdefgh") == 3u64
+
+    let hist: Vec<Message> = []
+    for i in 0..20u64 {
+        hist.push(Message { role: "user", content: "${i}:${"w".repeat(400u64)}" })
+    }
+    let roomy = guard_context(hist.view_of(), ContextGuard {})
+    assert !roomy.compacted && roomy.messages.len() == 20u64
+
+    let tight = guard_context(hist.view_of(), ContextGuard { max_tokens: 1000u64, keep_recent: 3u64 })
+    assert tight.compacted
+    assert tight.messages.len() == 3u64
+    assert tight.messages[2].content.starts_with("19:")
+}
+
+/// Asks for four slow tools at once, then answers once their results are in.
+priv layer FourSlowCallsLlm: Llm {
+    fn complete(_model: str, _system_prompt: str, messages: [Message], _on_delta: LlmDelta -> bool) -> LlmReply fails { LlmError } {
+        if messages.len() == 1u64 {
+            return LlmReply {
+                text: "",
+                thinking: "",
+                tool_calls: [
+                    ToolCall { id: "c1", name: "read_file", args_json: "{}" },
+                    ToolCall { id: "c2", name: "read_file", args_json: "{}" },
+                    ToolCall { id: "c3", name: "read_file", args_json: "{}" },
+                    ToolCall { id: "c4", name: "read_file", args_json: "{}" },
+                ],
+                usage: TokenUsage {},
+            }
+        }
+        LlmReply { text: "parallel done", thinking: "", tool_calls: [], usage: TokenUsage {} }
+    }
+}
+
+/// Holds each call until two have been inside at once, and the first-asked until another has finished, then counts it.
+/// `peak` is the most calls ever inside together.
+priv layer OverlappingTools(ran: std.sync.Shared<std.sync.Atomic<u64>>, active: std.sync.Shared<std.sync.Atomic<u64>>, peak: std.sync.Shared<std.sync.Atomic<u64>>): ToolRunner needs { std.sys.Clock } {
+    fn execute(call: ToolCall) -> str fails { ToolError } {
+        count_tool_run(active)
+        raise_to(peak, tool_runs(active))
+        await_count(peak, 2u64)
+        if call.id == "c1" {
+            await_count(ran, 1u64)
+        }
+        count_tool_run(ran)
+        uncount_tool_run(active)
+        "out:${call.id}"
+    }
+}
+
+/// Waits until `count` reaches `want`. Gives up after 10 s, so that calls that never overlap fail an assertion
+/// instead of hanging.
+priv fn await_count(count: std.sync.Shared<std.sync.Atomic<u64>>, want: u64) needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 10000000000u64
+    while tool_runs(count) < want && std.sys.Clock.now() < deadline {
+        std.sys.Clock.sleep(std.time.millis(1i64))
+    }
+}
+
+priv fn raise_to(peak: std.sync.Shared<std.sync.Atomic<u64>>, value: u64) {
+    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(peak) { (a: std.sync.Atomic<u64>) -> () =>
+        let seen = a.load(std.sync.Ordering.SeqCst)
+        while seen < value {
+            let (now, swapped) = a.compare_exchange(seen, value, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+            if swapped {
+                break
+            }
+            seen = now
+        }
+    }
+}
+
+priv fn count_tool_run(ran: std.sync.Shared<std.sync.Atomic<u64>>) {
+    let _ = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(ran) { (a: std.sync.Atomic<u64>) -> u64 => a.fetch_add(1u64, std.sync.Ordering.SeqCst) }
+}
+
+priv fn uncount_tool_run(active: std.sync.Shared<std.sync.Atomic<u64>>) {
+    let _ = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(active) { (a: std.sync.Atomic<u64>) -> u64 => a.fetch_sub(1u64, std.sync.Ordering.SeqCst) }
+}
+
+priv fn tool_runs(ran: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    std.sync.Shared.with<std.sync.Atomic<u64>, u64>(ran) { (a: std.sync.Atomic<u64>) -> u64 => a.load(std.sync.Ordering.SeqCst) }
+}
+
+priv struct ParallelStepRows {
+    pub rows: Map<i64, str>
+}
+
+priv layer ParallelMemSteps(rows: std.sync.Shared<std.sync.Mutex<ParallelStepRows>>): StepStore {
+    fn load_step(_workflow_id: str, step_id: i64) -> Option<str> {
+        std.sync.Shared.with_mutex<ParallelStepRows, Option<str>>(rows, { mut m: ParallelStepRows => m.rows.lookup(step_id) })
+    }
+    fn save_step(_workflow_id: str, step_id: i64, step_name: str, output_json: str) {
+        let _ = step_name
+        std.sync.Shared.with_mutex<ParallelStepRows, ()>(rows, { mut m: ParallelStepRows => m.rows.insert(step_id, output_json.clone()) })
+    }
+}
+
+priv layer ToolEventLog(seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>): EventSink {
+    fn emit(ev: Event) {
+        let line = match ev {
+            .ToolStarted { call_id, .. } => "start:${call_id}"
+            .ToolFinished { call_id, output, .. } => "done:${call_id}=${output}"
+            _ => ""
+        }
+        if !line.is_empty() {
+            std.sync.Shared.with_mutex<Vec<str>, ()>(seen, { mut v => v.push(line.clone()) })
+        }
+    }
+}
+
+priv fn tool_event_lines(seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> Vec<str> {
+    std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(seen, { mut v => std.mem.take(mut v) })
+}
+
+test "run_turn_durable_parallel overlaps four tools, keeps call order and replays them from StepStore" {
+    let ran = std.sync.Shared.new_atomic<u64>(0u64)
+    defer { std.sync.Shared.release_atomic<u64>(move ran) }
+    let active = std.sync.Shared.new_atomic<u64>(0u64)
+    defer { std.sync.Shared.release_atomic<u64>(move active) }
+    let peak = std.sync.Shared.new_atomic<u64>(0u64)
+    defer { std.sync.Shared.release_atomic<u64>(move peak) }
+    let rows = std.sync.Shared.new_mutex<ParallelStepRows>(ParallelStepRows { rows: Map.new() })
+    defer std.sync.Shared.release_mutex<ParallelStepRows>(move rows)
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex<Vec<str>>(move seen)
+    let req = TurnRequest { thread_id: "thr-par", model: "m", system_prompt: "s", prompt: "fan out" }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { FourSlowCallsLlm, OverlappingTools(ran, active, peak), ToolEventLog(seen), ParallelMemSteps(rows), NoopTurnControl } {
+            let out = run_turn_durable_parallel(req, "wf-par", [])?
+            assert out.text == "parallel done"
+            assert out.steps == 2u64
+            assert tool_runs(peak) >= 2u64
+            assert tool_runs(ran) == 4u64
+
+            // user, assistant(tool_calls), 4 tool results in call order, final assistant.
+            assert out.messages.len() == 7u64
+            for i in 0..4u64 {
+                let m = out.messages[i + 2u64]
+                assert m.role == "tool"
+                assert m.tool_call_id == "c${i + 1u64}"
+                assert m.content == "out:c${i + 1u64}"
+            }
+            assert tool_event_lines(seen) == [
+                "start:c1", "start:c2", "start:c3", "start:c4",
+                "done:c1=out:c1", "done:c2=out:c2", "done:c3=out:c3", "done:c4=out:c4",
+            ]
+            let saved = std.sync.Shared.with_mutex<ParallelStepRows, Vec<str>>(rows, { mut m: ParallelStepRows =>
+                [m.rows.lookup(1i64) ?? "", m.rows.lookup(2i64) ?? "", m.rows.lookup(3i64) ?? "", m.rows.lookup(4i64) ?? ""]
+            })
+            assert saved == ["out:c1", "out:c2", "out:c3", "out:c4"]
+
+            let ran_before = tool_runs(ran)
+            let again = run_turn_durable_parallel(req, "wf-par", [])?
+            let tool_calls_executed = tool_runs(ran) - ran_before
+            assert again.text == "parallel done"
+            assert again.messages[5].content == "out:c4"
+            assert tool_calls_executed == 0u64
+        }
+    }
+}
+
+test "execute_tool_batch_parallel returns results and errors in call order" {
+    provide { std.tasks.PoolTasks, MockTools } {
+        let calls: Vec<ToolCall> = [
+            ToolCall { id: "a", name: "read_file", args_json: "{}" },
+            ToolCall { id: "b", name: "nope", args_json: "{}" },
+            ToolCall { id: "c", name: "read_file", args_json: "{}" },
+        ]
+        let res = execute_tool_batch_parallel(calls.view_of())
+        assert res.len() == 3u64
+        assert res[0] == .Ok("README contents")
+        assert res[1] == .Err("unknown tool")
+        assert res[2] == .Ok("README contents")
+    }
+}
+
+/// Asks for reads around one write, so the step holds two parallel runs and a barrier.
+priv layer MixedCallsLlm: Llm {
+    fn complete(_model: str, _system_prompt: str, messages: [Message], _on_delta: LlmDelta -> bool) -> LlmReply fails { LlmError } {
+        if messages.len() == 1u64 {
+            return LlmReply {
+                text: "",
+                thinking: "",
+                tool_calls: [
+                    ToolCall { id: "r1", name: "read_file", args_json: "{}" },
+                    ToolCall { id: "r2", name: "grep", args_json: "{}" },
+                    ToolCall { id: "w1", name: "write_file", args_json: "{}" },
+                    ToolCall { id: "r3", name: "read_file", args_json: "{}" },
+                    ToolCall { id: "r4", name: "web_fetch", args_json: "{}" },
+                    ToolCall { id: "r5", name: "glob", args_json: "{}" },
+                    ToolCall { id: "w2", name: "bash", args_json: "{}" },
+                    ToolCall { id: "r6", name: "read_file", args_json: "{}" },
+                ],
+                usage: TokenUsage {},
+            }
+        }
+        LlmReply { text: "mixed done", thinking: "", tool_calls: [], usage: TokenUsage {} }
+    }
+}
+
+/// Logs when each call begins and ends. A call ends only once every call of its own run in [[MixedCallsLlm]]'s step
+/// has begun, which `entered` counts.
+priv layer SpanTools(spans: std.sync.Shared<std.sync.Mutex<Vec<str>>>, entered: std.sync.Shared<std.sync.Atomic<u64>>): ToolRunner needs { std.sys.Clock } {
+    fn execute(call: ToolCall) -> str fails { ToolError } {
+        log_span(spans, "begin")
+        count_tool_run(entered)
+        await_count(entered, match call.id {
+            "r1" | "r2" => 2u64
+            "w1" => 3u64
+            "r3" | "r4" | "r5" => 6u64
+            "w2" => 7u64
+            _ => 8u64
+        })
+        // Lets a call that wrongly crossed a barrier show up in the log. Correct runs never depend on it.
+        std.sys.Clock.sleep(std.time.millis(10i64))
+        log_span(spans, "end")
+        "out:${call.id}"
+    }
+}
+
+priv fn log_span(spans: std.sync.Shared<std.sync.Mutex<Vec<str>>>, edge: str) {
+    std.sync.Shared.with_mutex<Vec<str>, ()>(spans, { mut v => v.push(edge.clone()) })
+}
+
+test "a mixed step runs each contiguous read-only run in parallel and treats writes as barriers" {
+    let spans = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex<Vec<str>>(move spans)
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex<Vec<str>>(move seen)
+    let rows = std.sync.Shared.new_mutex<ParallelStepRows>(ParallelStepRows { rows: Map.new() })
+    defer std.sync.Shared.release_mutex<ParallelStepRows>(move rows)
+    let entered = std.sync.Shared.new_atomic<u64>(0u64)
+    defer { std.sync.Shared.release_atomic<u64>(move entered) }
+    let ids: Vec<str> = ["r1", "r2", "w1", "r3", "r4", "r5", "w2", "r6"]
+    let req = TurnRequest { thread_id: "thr-mixed", model: "m", system_prompt: "s", prompt: "mix" }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { MixedCallsLlm, SpanTools(spans, entered), ToolEventLog(seen), ParallelMemSteps(rows), NoopTurnControl } {
+            let out = run_turn_durable_parallel(req, "wf-mixed", [])?
+            // Overlap inside a run, none across a barrier: 2 reads, write, 3 reads, bash, 1 read.
+            assert tool_event_lines(spans) == [
+                "begin", "begin", "end", "end",
+                "begin", "end",
+                "begin", "begin", "begin", "end", "end", "end",
+                "begin", "end",
+                "begin", "end",
+            ]
+            assert out.text == "mixed done" && out.messages.len() == 11u64
+            for i in 0..ids.len() {
+                assert out.messages[i + 2u64].tool_call_id == ids[i]
+                assert out.messages[i + 2u64].content == "out:${ids[i]}"
+                let saved = std.sync.Shared.with_mutex<ParallelStepRows, str>(rows, { mut m: ParallelStepRows => m.rows.lookup(i.to_i64() + 1i64) ?? "" })
+                assert saved == "out:${ids[i]}"
+            }
+            let done: Vec<str> = []
+            for line in tool_event_lines(seen) {
+                if line.starts_with("done:") {
+                    done.push(line.clone())
+                }
+            }
+            assert done.len() == ids.len()
+            for i in 0..ids.len() {
+                assert done[i] == "done:${ids[i]}=out:${ids[i]}"
+            }
+        }
+    }
+}
+
+test "apply_output_budget caps wide lines and total size, keeps both ends, and is idempotent" {
+    assert apply_output_budget("a\nb\n") == "a\nb\n"
+    assert apply_output_budget("") == ""
+    let wide = apply_output_budget("top\nHEAD${"é漢".repeat(500u64)}TAIL\nend\n")
+    let lines = wide.lines()
+    assert lines[0] == "top" && lines[2] == "end" && wide.ends_with("end\n")
+    assert lines[1].starts_with("HEAD") && lines[1].ends_with("TAIL") && lines[1].contains(" bytes]... ")
+    assert lines[1].len() <= 512u64
+    assert std.text.from_utf8(std.bytes.of_str(wide))? == wide
+
+    let log = "FIRST\n${"some 漢 log line\n".repeat(5000u64)}LAST"
+    let cut = apply_output_budget(log)
+    assert cut.starts_with("FIRST\n") && cut.ends_with("LAST") && cut.contains("[omitted ")
+    assert cut.len() <= 12000u64 && cut.len() > 11000u64
+    assert apply_output_budget(cut) == cut && apply_output_budget(wide) == wide
+    for cap in 0u64..200u64 {
+        assert apply_output_budget(log, cap, 0u64).len() <= cap
+        assert apply_output_budget("é漢".repeat(100u64), 12000u64, cap + 1u64).len() <= cap + 1u64
+    }
+}
+
+test "one-line json results keep their full width, and a saved output replays unchanged" {
+    let doc = "{\"content\":\"${"word ".repeat(1000u64)}\"}"
+    assert budget_tool_output(doc) == doc
+    assert budget_tool_output("log\n${doc}").len() < 600u64
+    let giant = budget_tool_output("[\"${"x".repeat(50000u64)}\"]")
+    assert giant.len() <= 12000u64 && giant.ends_with("\"]")
+    assert budget_replayed_output(giant) == giant && budget_replayed_output(doc) == doc
+}
+
+priv layer GiantTools: ToolRunner {
+    fn execute(call: ToolCall) -> str fails { ToolError } {
+        "${call.id}\n${"a line of output\n".repeat(20000u64)}"
+    }
+}
+
+test "sequential and parallel tool outputs pass the same budget before the model and StepStore see them" {
+    let rows = std.sync.Shared.new_mutex<ParallelStepRows>(ParallelStepRows { rows: Map.new() })
+    defer std.sync.Shared.release_mutex<ParallelStepRows>(move rows)
+    let req = TurnRequest { thread_id: "thr-big", model: "m", system_prompt: "s", prompt: "big" }
+    provide { std.sys.Host, std.tasks.PoolTasks, FourSlowCallsLlm, GiantTools, NoopSink, NoopTurnControl } {
+        let sequential = run_turn(req, [])?
+        provide { ParallelMemSteps(rows) } {
+            let parallel = run_turn_durable_parallel(req, "wf-big", [])?
+            for i in 2u64..6u64 {
+                let content = sequential.messages[i].content
+                assert content.len() <= 12000u64 && content.starts_with("c${i - 1u64}\n") && content.contains("[omitted ")
+                assert parallel.messages[i].content == content
+                let saved = std.sync.Shared.with_mutex<ParallelStepRows, str>(rows, { mut m: ParallelStepRows => m.rows.lookup(i.to_i64() - 1i64) ?? "" })
+                assert saved == content
+            }
+        }
+    }
+}
+
+priv fn routing_config() -> store.Config {
+    let cfg = store.Config {}
+    cfg.agent.default_model = "main/kimi"
+    cfg.agent.fallback_models = ["openai/gpt-5.4"]
+    cfg.agent.reasoning_effort = "high"
+    let headers: Map<str, str> = Map.new()
+    headers.insert("x-team", "falq")
+    cfg.providers.insert("main", store.ProviderConfig { base_url: "https://main.test/v1", api_key: "k-main" })
+    cfg.providers.insert("anthropic", store.ProviderConfig { api_key: "k-ant", headers: headers })
+    cfg.providers.insert("openai", store.ProviderConfig { kind: "openai-responses", base_url: "https://oa.test/v1", api_key: "k-oa" })
+    cfg
+}
+
+priv fn routing_chain(cfg: store.Config) -> Vec<LlmEndpoint> {
+    let chain: Vec<LlmEndpoint> = []
+    for ep in cfg.resolve_endpoint_chain() {
+        chain.push(endpoint_from_resolved(ep))
+    }
+    chain
+}
+
+test "resolve_endpoints_for_model sends a qualified model to its own provider, then down the chain" {
+    let cfg = routing_config()
+    let chain = routing_chain(cfg)
+    let eps = resolve_endpoints_for_model(cfg, "anthropic/claude-opus-4-6", chain.view_of(), "s1")
+    assert eps.len() == 3u64
+    assert eps[0].base_url == "https://api.anthropic.com/v1" && eps[0].api_key == "k-ant"
+    assert eps[0].model == "claude-opus-4-6" && eps[0].wire() == .Anthropic
+    assert eps[0].session_id == "s1" && eps[0].reasoning_effort == "high" && eps[0].enable_tools
+    assert eps[0].headers.lookup("x-team") == .Some("falq")
+    assert eps[1].model == "kimi" && eps[2].model == "gpt-5.4" && eps[2].wire() == .Responses
+
+    // A target that is already in the chain is tried once.
+    let same = resolve_endpoints_for_model(cfg, "openai/gpt-5.4", chain.view_of())
+    assert same.len() == 2u64 && same[0].base_url == "https://oa.test/v1" && same[1].model == "kimi"
+
+    for (spec, want) in [("", "kimi"), ("other", "other"), ("nobody/m", "nobody/m")] {
+        let kept = resolve_endpoints_for_model(cfg, spec, chain.view_of())
+        assert kept.len() == 2u64 && kept[0].base_url == "https://main.test/v1" && kept[0].model == want
+    }
+}
+
+priv fn stub_sse(path: str, body: str) -> http.StubRoute fails { http.InvalidHeader } {
+    let headers = http.ResponseHead.new(200u16).with_header("content-type", "text/event-stream")?.headers
+    http.StubRoute.ok(.Post, .Exact { path: path.clone() }, 200u16, headers, std.bytes.of_str(body))
+}
+
+priv const RESPONSES_STREAM: str = r#"data: {"type":"response.created","response":{"id":"r1","error":null}}
+
+data: {"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","summary":[]}}
+
+data: {"type":"response.reasoning_summary_text.delta","output_index":0,"delta":"Look "}
+
+data: {"type":"response.reasoning_summary_text.delta","output_index":0,"delta":"first."}
+
+data: {"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","summary":[{"type":"summary_text","text":"Look first."}],"encrypted_content":"ENC"}}
+
+data: {"type":"response.output_text.delta","output_index":1,"delta":"Reading "}
+
+data: {"type":"response.output_text.delta","output_index":1,"delta":"it."}
+
+data: {"type":"response.output_item.done","output_index":1,"item":{"type":"message","content":[{"type":"output_text","text":"Reading it."}]}}
+
+data: {"type":"response.output_item.added","output_index":2,"item":{"type":"function_call","call_id":"call_1","name":"read_file","arguments":""}}
+
+data: {"type":"response.function_call_arguments.delta","output_index":2,"delta":"{\"path\":"}
+
+data: {"type":"response.function_call_arguments.delta","output_index":2,"delta":"\"a.md\"}"}
+
+data: {"type":"response.output_item.done","output_index":2,"item":{"type":"function_call","call_id":"call_1","name":"read_file","arguments":"{\"path\":\"a.md\"}"}}
+
+data: {"type":"response.completed","response":{"status":"completed","error":null,"incomplete_details":null,"usage":{"input_tokens":1000,"input_tokens_details":{"cached_tokens":400},"output_tokens":50}}}
+
+"#
+
+test "ConfigFallbackLlm speaks the Responses API and streams text, reasoning, a tool call and usage" {
+    let config = std.sync.Shared.new_mutex<store.Config>(routing_config())
+    defer std.sync.Shared.release_mutex<store.Config>(move config)
+    let stub = http.ClientStubConfig.empty().with_route(stub_sse("/v1/responses", RESPONSES_STREAM)?).with_chunk_size(9u64)
+    provide { std.sys.Host, McpTools.None, ExtraToolSpecs.None, http.Client.Stub(stub) } {
+        provide { ConfigFallbackLlm(config, "sess-1") } {
+            let seen: Vec<str> = []
+            let ask: Vec<Message> = [Message { role: "user", content: "hi" }]
+            let reply = Llm.complete("openai/gpt-5.4", "sys", ask.view_of(), { d =>
+                match d {
+                    .Text { text } => seen.push("t:${text}")
+                    .Thinking { text } => seen.push("r:${text}")
+                    _ => {}
+                }
+                true
+            })?
+            assert seen == ["r:Look ", "r:first.", "t:Reading ", "t:it."]
+            assert reply.text == "Reading it." && reply.thinking == "Look first."
+            assert reply.tool_calls == [ToolCall { id: "call_1", name: "read_file", args_json: "{\"path\":\"a.md\"}" }]
+            assert reply.reasoning == [ReasoningBlock { origin: "https://oa.test/v1", text: "Look first.", signature: "ENC" }]
+            assert reply.usage.input_tokens == 1000i64 && reply.usage.cache_read_tokens == 400i64 && reply.usage.output_tokens == 50i64
+
+            let sent = http.ClientStubCtrl.requests()
+            assert sent.len() == 1u64 && sent[0].url == "https://oa.test/v1/responses"
+            assert sent[0].headers.get("authorization") == .Some("Bearer k-oa")
+            assert sent[0].body is .Json { data }
+                && data.contains("\"model\":\"gpt-5.4\"")
+                && data.contains("\"reasoning\":{\"effort\":\"high\",\"summary\":\"auto\"}")
+                && data.contains("\"prompt_cache_key\":\"sess-1\"")
+        }
+    }
+}
+
+test "Responses requests carry history as input items, and failures keep their status" {
+    let origin = "https://oa.test/v1"
+    let msgs: Vec<Message> = [
+        Message { role: "system", content: "brief" },
+        Message { role: "user", content: "go" },
+        Message {
+            role: "assistant",
+            content: "ok",
+            tool_calls: [ToolCall { id: "c1", name: "glob", args_json: "{}" }],
+            reasoning: [ReasoningBlock { origin: origin.clone(), text: "why", signature: "ENC" }, ReasoningBlock { origin: "https://else.test", signature: "NO" }],
+        },
+        Message { role: "tool", content: "r1", tool_call_id: "c1", tool_name: "glob" },
+    ]
+    let body = encode_responses_request_json("gpt-5.4", "sys", msgs.view_of(), true, origin, [], "{\"type\":\"object\"}")?
+    assert body.contains("\"store\":false,\"instructions\":\"sys\\n\\nbrief\"")
+    assert body.contains("\"include\":[\"reasoning.encrypted_content\"]")
+    assert body.contains("\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"go\"}]},{\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"why\"}],\"encrypted_content\":\"ENC\"},{\"role\":\"assistant\",\"content\":\"ok\"},{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"glob\",\"arguments\":\"{}\"},{\"type\":\"function_call_output\",\"call_id\":\"c1\",\"output\":\"r1\"}]")
+    assert body.contains("{\"type\":\"function\",\"name\":\"read_file\"") && body.contains("\"text\":{\"format\":{\"type\":\"json_schema\"")
+    let probe = std.json.Writer.new()
+    probe.raw(body)?
+    assert !encode_responses_request_json("gpt-4.1", "", msgs.view_of(), false)?.contains("\"include\"")
+
+    let failed = StreamAcc.new(origin, 1u64)
+    let res: Result<bool, LlmError> = try failed.apply(.Responses, std.bytes.of_str(r#"{"type":"response.failed","response":{"error":{"code":"rate_limit_exceeded","message":"slow"}}}"#), { _d => true })
+    assert res is .Err(e) && e.status == 429u64 && e.message == "rate_limit_exceeded: slow"
+
+    let cut = StreamAcc.new(origin, 1u64)
+    let _ = cut.apply(.Responses, std.bytes.of_str(r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"content_filter"}}}"#), { _d => true })?
+    let declined: Result<LlmReply, LlmError> = try StreamAcc.finish(move cut, "gpt-5.4", 0i64)
+    assert declined is .Err(e) && e.message.contains("content_filter")
+
+    let whole = StreamAcc.new(origin, 1u64)
+    let _ = whole.apply(.Responses, std.bytes.of_str(r#"{"object":"response","error":null,"output":[{"type":"message","content":[{"type":"output_text","text":"plain"}]},{"type":"function_call","call_id":"c","name":"glob","arguments":"{}"}],"usage":{"input_tokens":3,"output_tokens":1}}"#), { _d => true })?
+    let reply = StreamAcc.finish(move whole, "gpt-5.4", 0i64)?
+    assert reply.text == "plain" && reply.tool_calls.len() == 1u64 && reply.usage.input_tokens == 3i64
+}
+
+test "reasoning effort takes each provider's own shape" {
+    let msgs: Vec<Message> = [Message { role: "user", content: "hi" }]
+    let oa = encode_chat_request_json("gpt-5.4", "", msgs.view_of(), false, "", [], "", "low", "cache-1")?
+    assert oa.contains("\"reasoning_effort\":\"low\"") && oa.contains("\"prompt_cache_key\":\"cache-1\"")
+    let plain = encode_chat_request_json("gpt-5.4", "", msgs.view_of(), false)?
+    assert !plain.contains("reasoning_effort") && !plain.contains("prompt_cache_key")
+
+    let origin = "https://api.anthropic.com/v1"
+    let new = encode_anthropic_request_json("claude-opus-5-6", "", msgs.view_of(), false, origin, [], "{\"type\":\"object\"}", "xhigh")?
+    assert new.contains("\"output_config\":{\"effort\":\"xhigh\",\"format\":{") && !new.contains("budget_tokens")
+    assert encode_anthropic_request_json("claude-opus-4-6", "", msgs.view_of(), false, origin, [], "", "xhigh")?.contains("\"effort\":\"high\"")
+    let old = encode_anthropic_request_json("claude-haiku-4-5", "", msgs.view_of(), false, origin, [], "", "low")?
+    assert old.contains("\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":4096}") && !old.contains("output_config")
+    // An open tool loop whose signed thinking is gone cannot turn budgeted thinking on.
+    msgs.push(Message { role: "assistant", content: "", tool_calls: [ToolCall { id: "c", name: "glob", args_json: "{}" }] })
+    msgs.push(Message { role: "tool", content: "r", tool_call_id: "c", tool_name: "glob" })
+    assert !encode_anthropic_request_json("claude-haiku-4-5", "", msgs.view_of(), false, origin, [], "", "low")?.contains("\"thinking\"")
+
+    assert encode_gemini_request_json("gemini-3.5-flash", "", msgs.view_of(), false, [], "", "max")?.contains("\"thinkingLevel\":\"high\"")
+    assert encode_gemini_request_json("gemini-2.5-pro", "", msgs.view_of(), false, [], "", "low")?.contains("\"thinkingBudget\":2048")
+}
+
+priv layer PluginToolSpecs: ExtraToolSpecs {
+    fn specs() -> Vec<ToolSpec> {
+        [ToolSpec { name: "plugin__calc__add", description: "Add", params_json: "{\"type\":\"object\"}" }]
+    }
+    fn filter_builtin(_specs: Vec<ToolSpec>) -> Vec<ToolSpec> {
+        builtin_tool_specs_filtered(ToolSpecFilter { has_mcp: false, is_subagent: false })
+    }
+}
+
+test "custom headers, the cache key and a host's extra tools reach the request" {
+    let body = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+    let headers: Map<str, str> = Map.new()
+    headers.insert("x-team", "falq")
+    headers.insert("Authorization", "Token t")
+    let ep = LlmEndpoint { base_url: "https://x.test/v1", api_key: "k", model: "m", enable_tools: true, session_id: "s-9", headers: headers }
+    let msgs: Vec<Message> = [Message { role: "user", content: "hi" }]
+    provide { std.sys.Host, McpTools.None, http.Client.Stub(http.ClientStubConfig.empty().with_route(stub_sse("/v1/chat/completions", body)?)) } {
+        let _ = provide { PluginToolSpecs } { stream_with_extra_tools(ep, "", msgs.view_of(), { _d => true })? }
+        let _ = stream_completion(ep, "", msgs.view_of(), { _d => true })?
+        ep.prompt_cache_key = "own-key"
+        let _ = stream_completion(ep, "", msgs.view_of(), { _d => true })?
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].headers.get("x-team") == .Some("falq") && sent[0].headers.get("authorization") == .Some("Token t")
+        assert sent[0].body is .Json { data }
+            && data.contains("\"plugin__calc__add\"")
+            && data.contains("\"read_file\"")
+            && !data.contains("\"mcp_tool_call\"")
+            && data.contains("\"prompt_cache_key\":\"s-9\"")
+        assert sent[1].body is .Json { data } && data.contains("\"mcp_tool_call\"") && !data.contains("plugin__")
+        assert sent[2].body is .Json { data } && data.contains("\"prompt_cache_key\":\"own-key\"")
+    }
+}
+
+test "the byte limit follows the token limit, and compaction keeps an earlier summary" {
+    assert ContextBudget {}.char_limit() == 400000u64
+    assert ContextBudget { max_chars: 9u64 }.char_limit() == 9u64
+    assert ContextBudget { max_tokens: 0u64 }.char_limit() == std.u64.MAX
+
+    let hist: Vec<Message> = [Message { role: "system", content: "[Prior Conversation Summary]\nbuilt the parser" }]
+    for i in 0u64..20u64 {
+        hist.push(Message { role: "user", content: "${i}:${"w".repeat(10000u64)}" })
+    }
+    // 200 KB is over the old 120 KB cut but within 100k tokens.
+    assert !transform_context(hist.view_of(), ContextBudget {}).compacted
+
+    let cut = transform_context(hist.view_of(), ContextBudget { max_tokens: 10000u64, keep_recent: 3u64 })
+    assert cut.compacted && cut.messages.len() == 4u64
+    assert cut.messages[0] == hist[0] && cut.summary == hist[0].content && cut.messages[1].content.starts_with("17:")
+    let guarded = guard_context(hist.view_of(), ContextGuard { max_tokens: 10000u64, keep_recent: 3u64 })
+    assert guarded.messages == cut.messages
+    // A summary already among the newest messages is not repeated.
+    assert transform_context(hist[0u64..3u64], ContextBudget { max_tokens: 10u64, keep_recent: 5u64 }).messages.len() == 3u64
+}
+
+/// Asks for one large listing per step until `steps` are done, noting the biggest prompt it was sent.
+priv layer LongLoopLlm(peak: std.sync.Shared<std.sync.Mutex<u64>>, steps: u64): Llm {
+    fn complete(_model: str, _system_prompt: str, messages: [Message], _on_delta: LlmDelta -> bool) -> LlmReply fails { LlmError } {
+        let size = estimate_history_tokens(messages)
+        std.sync.Shared.with_mutex<u64, ()>(peak, { mut p => p = std.num.max(p, size) })
+        let done = messages.len() / 2u64
+        if done >= steps {
+            return LlmReply { text: "done", thinking: "", tool_calls: [], usage: TokenUsage {} }
+        }
+        LlmReply {
+            text: "",
+            thinking: "",
+            tool_calls: [ToolCall { id: "c${done}", name: "bash", args_json: "{}" }],
+            usage: TokenUsage {},
+            reasoning: [ReasoningBlock { origin: "o", signature: "S${done}" }],
+        }
+    }
+}
+
+test "a long tool loop shakes old outputs in place and drops the signed reasoning that outlived them" {
+    let peak = std.sync.Shared.new_mutex<u64>(0u64)
+    defer std.sync.Shared.release_mutex<u64>(move peak)
+    provide { LongLoopLlm(peak, 60u64), GiantTools, NoopSink } {
+        let out = run_turn(TurnRequest { thread_id: "t", model: "m", system_prompt: "", prompt: "go", max_steps: 80u64 }, [])?
+        assert out.text == "done" && out.messages.len() == 122u64
+        // 60 outputs of 12 KB are about 180k tokens; the loop never sends more than its budget.
+        let seen = std.sync.Shared.with_mutex<u64, u64>(peak, { mut p => p })
+        assert seen > 70000u64 && seen < 80000u64
+        assert out.messages[2].content.len() <= 400u64 && out.messages[2].content.contains("[omitted ")
+        assert out.messages[120].content.len() > 11000u64
+        // The first call precedes every edit; the third followed one.
+        assert out.messages[1].reasoning.len() == 1u64 && out.messages[5].reasoning.is_empty()
+    }
+}
+
+test "Role round-trips its wire spelling and rejects anything else" {
+    for r in [Role.System, Role.User, Role.Assistant, Role.Tool] {
+        assert Role.parse(r.as_str()) == .Some(r)
+    }
+    assert Role.parse("Tool") is .None && Role.parse("") is .None
+    assert Message { role: "tool", content: "" }.has_role(.Tool)
+}
+
+priv struct NamedStep {
+    pub name: str
+    pub output: str
+}
+
+/// A `StepStore` that also remembers step names.
+priv layer NamedSteps(rows: std.sync.Shared<std.sync.Mutex<Map<i64, NamedStep>>>): StepStore {
+    fn load_step(_workflow_id: str, step_id: i64) -> Option<str> {
+        std.sync.Shared.with_mutex<Map<i64, NamedStep>, Option<str>>(rows, { mut m =>
+            if m.get_view(step_id) is .Some(s) { .Some(s.output.clone()) } else { .None }
+        })
+    }
+    fn load_step_name(_workflow_id: str, step_id: i64) -> Option<str> {
+        std.sync.Shared.with_mutex<Map<i64, NamedStep>, Option<str>>(rows, { mut m =>
+            if m.get_view(step_id) is .Some(s) { .Some(s.name.clone()) } else { .None }
+        })
+    }
+    fn save_step(_workflow_id: str, step_id: i64, step_name: str, output_json: str) {
+        std.sync.Shared.with_mutex<Map<i64, NamedStep>, ()>(rows, { mut m =>
+            m.insert(step_id, NamedStep { name: step_name.clone(), output: output_json.clone() })
+        })
+    }
+}
+
+priv layer CountedTools(ran: std.sync.Shared<std.sync.Atomic<u64>>): ToolRunner {
+    fn execute(call: ToolCall) -> str fails { ToolError } {
+        count_tool_run(ran)
+        "out:${call.id}"
+    }
+}
+
+test "replaying a StepStore reruns no tool, and a step saved under another name is not trusted" {
+    let ran = std.sync.Shared.new_atomic<u64>(0u64)
+    defer { std.sync.Shared.release_atomic<u64>(move ran) }
+    let rows = std.sync.Shared.new_mutex<Map<i64, NamedStep>>(Map.new())
+    defer std.sync.Shared.release_mutex<Map<i64, NamedStep>>(move rows)
+    let req = TurnRequest { thread_id: "t", model: "m", system_prompt: "s", prompt: "fan out" }
+    provide { std.sys.Host, std.tasks.PoolTasks, FourSlowCallsLlm, CountedTools(ran), NoopSink, NamedSteps(rows), NoopTurnControl } {
+        let first = run_turn_durable(req, "wf", [])?
+        assert tool_runs(ran) == 4u64
+        let again = run_turn_durable(req, "wf", [])?
+        let parallel = run_turn_durable_parallel(req, "wf", [])?
+        assert again == first && parallel == first && tool_runs(ran) == 4u64
+
+        // Step 2 was journaled by some other tool: it and everything after it run again.
+        for sequential in [true, false] {
+            std.sync.Shared.with_mutex<Map<i64, NamedStep>, ()>(rows, { mut m =>
+                m.insert(2i64, NamedStep { name: "write_file", output: "stale" })
+            })
+            let before = tool_runs(ran)
+            let out = if sequential { run_turn_durable(req, "wf", [])? } else { run_turn_durable_parallel(req, "wf", [])? }
+            assert out == first && tool_runs(ran) == before + 3u64
+        }
+    }
 }

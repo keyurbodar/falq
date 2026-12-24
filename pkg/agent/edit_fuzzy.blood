@@ -1,0 +1,776 @@
+/// Resilient text edits: a ladder of ever looser matches for the text an edit replaces (`pkg/diff`'s, then a
+/// different indent, then a similar block), unified patches, three-way merges, a guard for generated files, and a
+/// delimiter check on the result. Only [[apply_unified_patch_file]] and [[merge_into_file]] touch the disk.
+namespace agent
+
+/// Similarity a fuzzy window needs, in thousandths.
+priv const FUZZY_ACCEPT: u64 = 850u64
+/// How far the best fuzzy window must beat every other one, in thousandths.
+priv const FUZZY_MARGIN: u64 = 50u64
+/// Below this many normalized bytes one changed character is too much of the text to guess at.
+priv const FUZZY_MIN_BYTES: u64 = 12u64
+/// Edit-distance cells one fuzzy search may fill before it gives up.
+priv const FUZZY_MAX_CELLS: u64 = 32000000u64
+priv const LINE_ALIGN_MAX_CELLS: u64 = 1000000u64
+priv const AMBIGUITY_FIX: str = "add surrounding lines to pick one, or set replace_all"
+priv const PREVIEW_MAX_MATCHES: u64 = 8u64
+priv const PREVIEW_LINE_BYTES: u64 = 160u64
+priv const GENERATED_HEAD_LINES: u64 = 15u64
+
+/// The rung of the ladder that found the text, strictest first.
+@derive(std.Json, Eq, Show, Copy)
+pub enum EditMatchKind {
+    /// Equal, though the line endings may differ (CRLF against LF).
+    Exact,
+    /// Equal but for typographic quotes, dashes and spaces.
+    Unicode,
+    /// Equal but for trailing whitespace.
+    TrimTrailing,
+    /// Equal but for whitespace around each line, indented irregularly.
+    TrimBoth,
+    /// Equal but for one indent added to, or removed from, every line.
+    IndentAdjusted,
+    Fuzzy,
+}
+
+/// `start_line` and `end_line` count from 1 in the original text; with `replace_all` they run from the
+/// first replaced match to the last. `warning` is empty for an exact match.
+@derive(std.Json, Eq, Show)
+pub struct FuzzyEditResult {
+    pub updated: str
+    pub match_kind: EditMatchKind
+    pub start_line: u64
+    pub end_line: u64
+    pub warning: str
+}
+
+priv fn fuzzy_edit_error(message: str) -> ToolError {
+    ToolError { tool: "edit_file", message: message.clone() }
+}
+
+priv fn count_newlines(text: str, from: u64, to: u64) -> u64 {
+    let n: u64 = 0u64
+    for i in from..to {
+        if text.byte(i) == '\n' {
+            n += 1u64
+        }
+    }
+    n
+}
+
+/// Two lines either side of each match's first line, so one look tells the matches apart.
+priv fn ambiguity_message(content: str, starts: [u64], how: str, fix: str) -> str {
+    let lines = content.split("\n")
+    let out = "ambiguous: old_text has ${starts.len()} ${how} matches; ${fix}"
+    for k in 0u64..std.num.min(starts.len(), PREVIEW_MAX_MATCHES) {
+        let at = starts[k]
+        out.push("\n\nmatch ${k + 1u64} at line ${at}:")
+        let first: u64 = if at > 2u64 { at - 2u64 } else { 1u64 }
+        for no in first..=std.num.min(at + 2u64, lines.len()) {
+            let line = hashline_strip_cr(lines[no - 1u64])
+            let mark = if no == at { ">" } else { " " }
+            if line.len() > PREVIEW_LINE_BYTES {
+                out.push("\n${mark} ${no} | ${line[0u64..line.floor_char_boundary(PREVIEW_LINE_BYTES)]}...")
+            } else {
+                out.push("\n${mark} ${no} | ${line}")
+            }
+        }
+    }
+    if starts.len() > PREVIEW_MAX_MATCHES {
+        out.push("\n\n... and ${starts.len() - PREVIEW_MAX_MATCHES} more")
+    }
+    out
+}
+
+priv fn same_untrailed(a: str, b: str) -> bool {
+    a.trim_end_view() == b.trim_end_view()
+}
+
+priv fn same_trimmed(a: str, b: str) -> bool {
+    a.trim_view() == b.trim_view()
+}
+
+/// The leading whitespace of `line`, or `""` when the line is blank.
+priv fn indent_of(line: str) -> str {
+    if line.trim_view().is_empty() {
+        return ""
+    }
+    line[0u64..line.len() - line.trim_start_view().len()].clone()
+}
+
+/// The old line each new line repeats (compared trimmed), from a longest common subsequence;
+/// `old_lines.len()` marks a new line that repeats none.
+priv fn align_lines(old_lines: [str], new_lines: [str]) -> Vec<u64> {
+    let n = old_lines.len()
+    let m = new_lines.len()
+    let out: Vec<u64> = []
+    if (n + 1u64) * (m + 1u64) > LINE_ALIGN_MAX_CELLS {
+        for i in 0u64..m {
+            out.push(if i < n && same_trimmed(old_lines[i], new_lines[i]) { i } else { n })
+        }
+        return out
+    }
+    let w = m + 1u64
+    let best: Vec<u64> = []
+    for _ in 0u64..(n + 1u64) * w {
+        best.push(0u64)
+    }
+    for ri in 0u64..n {
+        let i = n - 1u64 - ri
+        for rj in 0u64..m {
+            let j = m - 1u64 - rj
+            best[i * w + j] = if same_trimmed(old_lines[i], new_lines[j]) {
+                best[(i + 1u64) * w + j + 1u64] + 1u64
+            } else {
+                std.num.max(best[(i + 1u64) * w + j], best[i * w + j + 1u64])
+            }
+        }
+    }
+    let i: u64 = 0u64
+    for j in 0u64..m {
+        while i < n && !same_trimmed(old_lines[i], new_lines[j]) && best[i * w + j] > best[i * w + j + 1u64] {
+            i += 1u64
+        }
+        if i < n && same_trimmed(old_lines[i], new_lines[j]) {
+            out.push(i)
+            i += 1u64
+        } else {
+            out.push(n)
+        }
+    }
+    out
+}
+
+/// `new_indent` moved the way `old_indent` moved to become `file_indent`.
+priv fn shift_indent(new_indent: str, old_indent: str, file_indent: str) -> str {
+    if new_indent.starts_with(old_indent) {
+        return "${file_indent}${new_indent[old_indent.len()..new_indent.len()]}"
+    }
+    let less = if old_indent.len() > new_indent.len() { old_indent.len() - new_indent.len() } else { 0u64 }
+    if less >= file_indent.len() { "" } else { file_indent[0u64..file_indent.len() - less].clone() }
+}
+
+/// `new_lines` as they belong in the file: a line repeated from `old_lines` keeps the file's own
+/// text, so a loose match never rewrites context, and any other line is moved by the indent
+/// difference of the old line nearest to it.
+priv fn fit_new_lines(old_lines: [str], file_lines: [str], new_lines: [str]) -> str {
+    let out = ""
+    let n = old_lines.len()
+    let next: u64 = 0u64
+    let map = align_lines(old_lines, new_lines)
+    let crlf = file_lines[0u64].ends_with("\r")
+    let last_crlf = file_lines[n - 1u64].ends_with("\r")
+    for i in 0u64..new_lines.len() {
+        let last = i + 1u64 == new_lines.len()
+        let line = new_lines[i]
+        let kept = map[i] < n
+        if kept {
+            next = map[i]
+        }
+        // The nearest old line that has an indent: at or after `next`, else before it.
+        let anchor = std.num.min(next, n - 1u64)
+        while anchor + 1u64 < n && old_lines[anchor].trim_view().is_empty() {
+            anchor += 1u64
+        }
+        while anchor > 0u64 && old_lines[anchor].trim_view().is_empty() {
+            anchor -= 1u64
+        }
+        if kept {
+            next += 1u64
+        }
+        if kept && same_untrailed(line, old_lines[map[i]]) {
+            out.push(hashline_strip_cr(file_lines[map[i]]))
+        } else if !line.trim_view().is_empty() {
+            let text: view str = if kept { file_lines[map[i]].trim_view() } else { line.trim_view() }
+            out.push(shift_indent(indent_of(line), indent_of(old_lines[anchor]), indent_of(file_lines[anchor])))
+            out.push(text)
+        }
+        let cr = if last { last_crlf } else { crlf }
+        if cr {
+            out.push("\r")
+        }
+        if !last {
+            out.push("\n")
+        }
+    }
+    out
+}
+
+/// How `file_lines` differ from `old_lines`, which they equal once trimmed: not at the start of any line, by one
+/// indent added to or removed from every non-blank line, or irregularly.
+priv fn indent_match_kind(old_lines: [str], file_lines: [str]) -> EditMatchKind {
+    let shift: Option<(str, bool)> = .None
+    for i in 0u64..old_lines.len() {
+        if old_lines[i].trim_view().is_empty() {
+            continue
+        }
+        let a = indent_of(old_lines[i])
+        let b = indent_of(file_lines[i])
+        let added = b.len() >= a.len()
+        let (long, short) = if added { (b, a) } else { (a, b) }
+        if !long.ends_with(short) {
+            return .TrimBoth
+        }
+        let extra = long[0u64..long.len() - short.len()].clone()
+        if shift is .Some(s) {
+            if s.0 != extra || s.1 != added {
+                return .TrimBoth
+            }
+        } else {
+            shift = .Some((extra, added))
+        }
+    }
+    if shift is .Some(s) && !s.0.is_empty() { .IndentAdjusted } else { .TrimTrailing }
+}
+
+/// 0-based first lines of the non-overlapping windows equal to `old_lines` but for whitespace around each line.
+priv fn trimmed_windows(lines: [str], old_lines: [str]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at: u64 = 0u64
+    while at + old_lines.len() <= lines.len() {
+        let same = for i in 0u64..old_lines.len() {
+            if !same_trimmed(lines[at + i], old_lines[i]) {
+                break false
+            }
+        } else {
+            true
+        }
+        if same {
+            out.push(at)
+            at += old_lines.len()
+        } else {
+            at += 1u64
+        }
+    }
+    out
+}
+
+/// Trimmed, with each inner run of whitespace as one space.
+priv fn normalize_line(line: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(line.len())
+    let text: view str = line.trim_view()
+    let gap = false
+    for i in 0u64..text.len() {
+        let c = text.byte(i)
+        if c == ' ' || c == '\t' {
+            gap = true
+            continue
+        }
+        if gap {
+            out.push_byte(' ')
+            gap = false
+        }
+        out.push_byte(c)
+    }
+    out.to_str() ?? line.trim()
+}
+
+/// Similarity of the window at `at` in thousandths, or 0 once it cannot come within
+/// `FUZZY_MARGIN` of being accepted. Spends `cells` on the lines it compares.
+priv fn window_score(hay: [str], at: u64, needle: [str], mut cells: u64) -> u64 {
+    let total: u64 = 0u64
+    let floor: u64 = 0u64
+    for i in 0u64..needle.len() {
+        let a = hay[at + i].len()
+        let b = needle[i].len()
+        total += std.num.max(a, b)
+        floor += if a > b { a - b } else { b - a }
+    }
+    let budget = total * (1000u64 - FUZZY_ACCEPT + FUZZY_MARGIN) / 1000u64
+    if total == 0u64 || floor > budget {
+        return 0u64
+    }
+    let spent: u64 = 0u64
+    for i in 0u64..needle.len() {
+        if hay[at + i] == needle[i] {
+            continue
+        }
+        let work = (hay[at + i].len() + 1u64) * (needle[i].len() + 1u64)
+        if work > cells {
+            cells = 0u64
+            return 0u64
+        }
+        cells -= work
+        let .Some(d) = std.text.damerau_levenshtein(hay[at + i], needle[i], budget - spent) else { return 0u64 }
+        spent += d
+        if spent > budget {
+            return 0u64
+        }
+    }
+    1000u64 - (spent * 1000u64 + total - 1u64) / total
+}
+
+/// The one window at least `FUZZY_ACCEPT` similar to `old_lines` and clearly ahead of every other,
+/// as `(0-based first line, score)`; `.None` when nothing is similar enough.
+priv fn best_fuzzy_window(content: str, lines: [str], old_lines: [str]) -> Option<(u64, u64)> fails { ToolError } {
+    let needle: Vec<str> = []
+    let needle_bytes: u64 = 0u64
+    for l in old_lines {
+        let n = normalize_line(l)
+        needle_bytes += n.len()
+        needle.push(n)
+    }
+    if needle_bytes < FUZZY_MIN_BYTES || lines.len() < old_lines.len() {
+        return .None
+    }
+    let hay: Vec<str> = Vec.with_capacity(lines.len())
+    for l in lines {
+        hay.push(normalize_line(l))
+    }
+    let cells = FUZZY_MAX_CELLS
+    let scores: Vec<(u64, u64)> = []
+    let best: (u64, u64) = (0u64, 0u64)
+    for at in 0u64..=lines.len() - old_lines.len() {
+        let score = window_score(hay.view_of(), at, needle.view_of(), mut cells)
+        if cells == 0u64 {
+            fail fuzzy_edit_error("old_text not found, and it is too large to search for a similar block; re-read the file and copy the exact text")
+        }
+        if score > 0u64 {
+            scores.push((at, score))
+        }
+        if score > best.1 {
+            best = (at, score)
+        }
+    }
+    if best.1 < FUZZY_ACCEPT {
+        return .None
+    }
+    let close: Vec<u64> = []
+    for (at, score) in scores {
+        if score + FUZZY_MARGIN > best.1 {
+            close.push(at + 1u64)
+        }
+    }
+    if close.len() > 1u64 {
+        fail fuzzy_edit_error(ambiguity_message(content, close.view_of(), "similar", "copy the exact text of the one you mean"))
+    }
+    .Some(best)
+}
+
+/// Replaces the line windows at `hits` with `new_text`, fitted to each window.
+priv fn replace_windows(lines: [str], hits: [u64], old_lines: [str], new_text: str, old_ends_line: bool) -> str {
+    let n = old_lines.len()
+    // Both texts ending in a newline name whole lines; that newline is the file's to keep.
+    let drop_block = old_ends_line && new_text.is_empty()
+    let new_lines = if old_ends_line { hashline_split(new_text) } else { new_text.split("\n") }
+    let pieces: Vec<str> = []
+    let at: u64 = 0u64
+    for h in hits {
+        while at < h {
+            pieces.push(lines[at].clone())
+            at += 1u64
+        }
+        if !drop_block {
+            pieces.push(fit_new_lines(old_lines, lines[h..h + n], new_lines.view_of()))
+        }
+        at = h + n
+    }
+    while at < lines.len() {
+        pieces.push(lines[at].clone())
+        at += 1u64
+    }
+    std.text.join(pieces, "\n")
+}
+
+priv fn ambiguous_unless_all(content: str, starts: [u64], how: str, replace_all: bool) fails { ToolError } {
+    if starts.len() > 1u64 && !replace_all {
+        fail fuzzy_edit_error(ambiguity_message(content, starts, how, AMBIGUITY_FIX))
+    }
+}
+
+/// Whether every span starts at the start of a line and ends at the end of one.
+priv fn spans_whole_lines(content: str, spans: [diff.MatchSpan]) -> bool {
+    for m in spans {
+        let starts = m.start == 0u64 || content.byte(m.start - 1u64) == '\n'
+        let ends = m.end == content.len() || content.byte(m.end) == '\n' || content.byte(m.end) == '\r' || content.byte(m.end - 1u64) == '\n'
+        if !starts || !ends {
+            return false
+        }
+    }
+    true
+}
+
+/// The edit at the matches `pkg/diff` finds: exact, typographic or trailing-whitespace; `.None` when it finds none.
+priv fn apply_diff_match(content: str, old_text: str, new_text: str, replace_all: bool) -> Option<FuzzyEditResult> fails { ToolError } {
+    let found = diff.edit_matches(content, old_text)
+    let (kind, how, warning) = match found.tier {
+        .None => return .None
+        .Exact => (EditMatchKind.Exact, "exact", "")
+        .Unicode => (EditMatchKind.Unicode, "typographic", "matched ignoring typographic quotes, dashes and spaces")
+        .Trailing => (EditMatchKind.TrimTrailing, "whitespace-insensitive", "matched ignoring trailing whitespace")
+    }
+    if kind != .Exact && old_text.trim_view().is_empty() {
+        return .None
+    }
+    let starts: Vec<u64> = Vec.with_capacity(found.spans.len())
+    let line: u64 = 1u64
+    let from: u64 = 0u64
+    for m in found.spans {
+        line += count_newlines(content, from, m.start)
+        from = m.start
+        starts.push(line)
+    }
+    ambiguous_unless_all(content, starts.view_of(), how, replace_all)?
+    let last = found.spans[found.spans.len() - 1u64]
+    // A loose match of whole lines is fitted line by line, so the context it repeats keeps the file's own text.
+    let updated = if kind != .Exact && spans_whole_lines(content, found.spans.view_of()) {
+        let hits = [no - 1u64 for no in starts]
+        let old_lines = hashline_split(old_text)
+        replace_windows(content.split("\n").view_of(), hits.view_of(), old_lines.view_of(), new_text, old_text.ends_with("\n"))
+    } else {
+        std.bytes.Bytes.into_str_lossy(diff.edit_apply(content, old_text, new_text, replace_all))
+    }
+    .Some(FuzzyEditResult {
+        updated: updated,
+        match_kind: kind,
+        start_line: starts[0u64],
+        end_line: line + count_newlines(content, last.start, last.end - 1u64),
+        warning: warning,
+    })
+}
+
+/// Replaces `old_text` in `content` with `new_text`, trying each [[EditMatchKind]] in turn and
+/// stopping at the first that matches. Several matches fail with a preview of each, unless
+/// `replace_all` is set; a fuzzy match must always be the only close one. A loose match of whole lines
+/// keeps the file's own text on unchanged context lines, and the file's indent and line endings are
+/// applied to the new lines.
+pub fn apply_fuzzy_edit(content: str, old_text: str, new_text: str, replace_all: bool = false) -> FuzzyEditResult fails { ToolError } {
+    if old_text.is_empty() {
+        fail fuzzy_edit_error("old_text is empty")
+    }
+    if apply_diff_match(content, old_text, new_text, replace_all)? is .Some(r) {
+        return r
+    }
+    if old_text.trim_view().is_empty() {
+        fail fuzzy_edit_error("old_text is only whitespace and is not in the file")
+    }
+    let lines = content.split("\n")
+    let old_lines = hashline_split(old_text)
+    let hits = trimmed_windows(lines.view_of(), old_lines.view_of())
+    let kind: EditMatchKind = .TrimTrailing
+    let warning = "matched ignoring trailing whitespace"
+    for h in hits {
+        match indent_match_kind(old_lines.view_of(), lines.view_of()[h..h + old_lines.len()]) {
+            .TrimBoth => {
+                kind = .TrimBoth
+                warning = "matched ignoring leading and trailing whitespace; the file's indent was kept"
+                break
+            }
+            .IndentAdjusted => {
+                kind = .IndentAdjusted
+                warning = "matched with a different indent; new_text was re-indented to fit the file"
+            }
+            _ => {}
+        }
+    }
+    let starts = [h + 1u64 for h in hits]
+    ambiguous_unless_all(content, starts.view_of(), "whitespace-insensitive", replace_all)?
+    if hits.is_empty() {
+        let .Some((at, score)) = best_fuzzy_window(content, lines.view_of(), old_lines.view_of())? else {
+            fail fuzzy_edit_error("old_text not found, and no block is at least ${FUZZY_ACCEPT / 10u64}% similar; re-read the file and copy the exact text")
+        }
+        hits.push(at)
+        kind = .Fuzzy
+        warning = "old_text was not in the file; replaced the only similar block (${score / 10u64}% alike). Check the result"
+    }
+    FuzzyEditResult {
+        updated: replace_windows(lines.view_of(), hits.view_of(), old_lines.view_of(), new_text, old_text.ends_with("\n")),
+        match_kind: kind,
+        start_line: hits[0u64] + 1u64,
+        end_line: hits[hits.len() - 1u64] + old_lines.len(),
+        warning: warning,
+    }
+}
+
+priv const PATCH_TOOL: str = "apply_patch"
+
+priv fn patch_error(message: str) -> ToolError {
+    ToolError { tool: PATCH_TOOL, message: message.clone() }
+}
+
+/// `base` with the unified `patch` applied. Every context and deleted line must match the file at the line its hunk
+/// names, or nothing is applied.
+pub fn apply_unified_patch(base: str, patch: str) -> str fails { ToolError } {
+    let out = try {
+        diff.apply_unified(base, patch)?
+    } catch {
+        diff.PatchError.NotAPatch => fail patch_error("the patch has no @@ hunk")
+        diff.PatchError.BadHunk { at } => fail patch_error("patch line ${at + 1u64}: malformed hunk, or its line counts do not match its header")
+        diff.PatchError.Mismatch { at } => fail patch_error("patch line ${at + 1u64} does not match the file at the line its hunk names; re-read the file and rebuild the patch")
+        diff.PatchError.MultiFile { at } => fail patch_error("patch line ${at + 1u64} starts a second file; send one patch per file")
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// The text of a file a patch or merge rewrites, refusing generated files and lockfiles. A missing file reads as
+/// empty, so a patch can create one.
+priv fn read_patch_target(path: str, allow_generated: bool) -> str needs { std.sys.Fs } fails { ToolError } {
+    let text = try {
+        if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path)? } else { "" }
+    } catch {
+        std.sys.IoError { .. } => fail patch_error("failed to read '${path}'")
+        std.Malformed { .. } => fail patch_error("'${path}' is not valid utf-8")
+    }
+    if !allow_generated && check_generated_file(path, text) is .Some(why) {
+        fail patch_error("refused to patch '${path}': ${why} (set allow_generated: true to override)")
+    }
+    text
+}
+
+/// Writes `after` and answers the diff from `before`, with a warning when the change broke the syntax.
+priv fn write_patched(path: str, before: str, after: str, grammar_dirs: [str]) -> str needs { std.sys.Fs } fails { ToolError } {
+    if (try std.sys.write_text(path, after)) is .Err(_) {
+        fail patch_error("failed to write '${path}'")
+    }
+    edit_reply(FileChange { path: path.clone(), before: before.clone(), after: after.clone() }, grammar_dirs)
+}
+
+/// A file's text around an edit, and what the model should know about how the edit was made.
+priv struct FileChange {
+    priv path: str
+    priv before: str
+    priv after: str
+    priv note: str = ""
+}
+
+/// What an edit tool answers: the diff, then the note and any syntax the edit broke.
+priv fn edit_reply(c: FileChange, grammar_dirs: [str]) -> str needs { std.sys.Fs } {
+    let out = store.unified_diff(store.DiffInput { a: c.before.clone(), b: c.after.clone(), label_a: c.path.clone(), label_b: c.path.clone() })
+    if !c.note.is_empty() {
+        out.push("\n[note: ${c.note}]")
+    }
+    if validate_source_syntax(c.path, c.after, c.before, grammar_dirs) is .Some(w) {
+        out.push("\n[syntax: ${w}]")
+    }
+    out
+}
+
+/// Applies the unified `patch` to the file at `path` and answers the diff; see [[apply_unified_patch]].
+pub fn apply_unified_patch_file(path: str, patch: str, allow_generated: bool = false, grammar_dirs: Vec<str> = []) -> str needs { std.sys.Fs } fails { ToolError } {
+    let before = read_patch_target(path, allow_generated)?
+    let after = apply_unified_patch(before, patch)?
+    write_patched(path, before, after, grammar_dirs.view_of())?
+}
+
+/// A three-way merge. When `conflicts` is not zero, `text` holds that many `<<<<<<<` / `|||||||` / `=======` /
+/// `>>>>>>>` blocks.
+@derive(std.Json, Eq, Show)
+pub struct MergeResult {
+    pub text: str
+    pub conflicts: u64
+}
+
+/// Merges the changes from `base` to `ours` with those from `base` to `theirs`.
+pub fn merge_three_way(base: str, ours: str, theirs: str) -> MergeResult {
+    let opts = diff.Merge3Options { style: .Diff3, base_label: "base", ours_label: "ours", theirs_label: "theirs" }
+    let merged = diff.merge_lines_3way(base, ours, theirs, opts)
+    let diff.Merge3Out { bytes, conflicts } = move merged
+    MergeResult { text: std.bytes.Bytes.into_str_lossy(move bytes), conflicts: conflicts }
+}
+
+/// Merges `theirs` into the file at `path`, both descended from `base`. A conflicting merge writes nothing and
+/// answers the text with its conflict markers.
+pub fn merge_into_file(path: str, base: str, theirs: str, allow_generated: bool = false, grammar_dirs: Vec<str> = []) -> str needs { std.sys.Fs } fails { ToolError } {
+    let ours = read_patch_target(path, allow_generated)?
+    let merged = merge_three_way(base, ours, theirs)
+    if merged.conflicts > 0u64 {
+        return "${merged.conflicts} conflict(s); '${path}' was not changed. Resolve them and write the result:\n${merged.text}"
+    }
+    write_patched(path, ours, merged.text, grammar_dirs.view_of())?
+}
+
+/// Why `path` should not be edited by hand: it is a package lockfile, or one of its first 15 lines
+/// says it was generated.
+pub fn check_generated_file(path: str, content: str) -> Option<str> {
+    let name = std.path.file_name(path) ?? ""
+    let locks: Vec<str> = ["package-lock.json", "Cargo.lock", "bun.lock", "package.lock", "go.sum", "yarn.lock", "pnpm-lock.yaml"]
+    if locks.contains(name) {
+        return .Some("${name} is a lockfile; change it with its package manager")
+    }
+    let markers: Vec<str> = ["@generated", "DO NOT EDIT", "Code generated by", "AUTO-GENERATED"]
+    let from: u64 = 0u64
+    for no in 1u64..=GENERATED_HEAD_LINES {
+        let end = content.find_from("\n", from) ?? content.len()
+        let line: view str = content[from..end]
+        for m in markers {
+            if line.contains(m) {
+                return .Some("${path} is generated (line ${no} says `${m}`); edit its source instead")
+            }
+        }
+        if end >= content.len() {
+            break
+        }
+        from = end + 1u64
+    }
+    .None
+}
+
+/// The lexer for a balance check, or `""` for a file whose prose would read as open quotes and
+/// brackets. Go borrows TypeScript's lexer, the one that knows backquoted strings.
+priv fn balance_language(path: str) -> str {
+    let ext = std.path.extension(path) ?? ""
+    if ext == "go" {
+        return "typescript"
+    }
+    let lang = language_for_path(path)
+    if lang == "markdown" || ext == "yaml" || ext == "yml" { "" } else { lang }
+}
+
+/// Whether the string or comment in progress runs on into the next line.
+priv fn lexer_stays_open(lexer: syntax.Lexer) -> bool {
+    let probe = lexer
+    let run = syntax.next(mut probe, "a", 0u64)
+    run.tone is .StringLit | .Comment
+}
+
+/// Whether `token`, a string that ends its line, lacks its closing quote.
+priv fn is_unclosed_string(token: str) -> bool {
+    let open: u64 = 0u64
+    while open < token.len() && syntax_is_ident_byte(token.byte(open)) {
+        open += 1u64
+    }
+    if open == token.len() || (token.byte(open) != '"' && token.byte(open) != '\'') || token.ends_with("\\") {
+        return false
+    }
+    let last = token.len() - 1u64
+    let slashes: u64 = 0u64
+    while last > open + slashes + 1u64 && token.byte(last - slashes - 1u64) == '\\' {
+        slashes += 1u64
+    }
+    let raw = open > 0u64 && token[0u64..open].contains("r")
+    last == open || token.byte(last) != token.byte(open) || (slashes % 2u64 == 1u64 && !raw)
+}
+
+priv struct OpenDelimiter {
+    pub close: u8
+    pub text: str
+    pub line: u64
+}
+
+/// The first unbalanced delimiter or unclosed literal of `content`, skipping comments and strings.
+priv fn find_imbalance(lang: str, content: str) -> Option<str> {
+    let lexer = syntax.start(lang)
+    let spans: Vec<syntax.Span> = []
+    let stack: Vec<OpenDelimiter> = []
+    let open_since: u64 = 0u64
+    let no: u64 = 0u64
+    for raw in content.split("\n") {
+        no += 1u64
+        let line = hashline_strip_cr(raw)
+        spans.clear()
+        syntax.lex_line(mut lexer, line, mut spans)
+        for s in spans {
+            // `don't` in JSX text: a quote right after a letter opens no JavaScript string.
+            let apostrophe = lang.ends_with("x") && s.start > 0u64 && line.byte(s.start) == '\'' && syntax_is_ident_byte(line.byte(s.start - 1u64))
+            if s.tone is .Comment || (s.tone is .StringLit && !apostrophe) {
+                if s.end < line.len() {
+                    continue
+                }
+                if lexer_stays_open(lexer) {
+                    if open_since == 0u64 || s.start > 0u64 {
+                        open_since = no
+                    }
+                    continue
+                }
+                if s.tone is .StringLit && (open_since == 0u64 || s.start > 0u64) && is_unclosed_string(line[s.start..s.end]) {
+                    return .Some("unclosed string on line ${no}")
+                }
+                open_since = 0u64
+                continue
+            }
+            open_since = 0u64
+            for i in s.start..s.end {
+                let c = line.byte(i)
+                // A shell `case` arm closes a paren it never opened.
+                if lang == "bash" && (c == '(' || c == ')') {
+                    continue
+                }
+                if c == '(' {
+                    stack.push(OpenDelimiter { close: ')', text: "(", line: no })
+                } else if c == '[' {
+                    stack.push(OpenDelimiter { close: ']', text: "[", line: no })
+                } else if c == '{' {
+                    stack.push(OpenDelimiter { close: '}', text: "{", line: no })
+                } else if c == ')' || c == ']' || c == '}' {
+                    let found = line[i..i + 1u64].clone()
+                    let .Some(top) = (try stack.pop()).ok() else { return .Some("unmatched `${found}` on line ${no}") }
+                    if top.close != c {
+                        return .Some("`${top.text}` from line ${top.line} is closed by `${found}` on line ${no}")
+                    }
+                }
+            }
+        }
+    }
+    if open_since > 0u64 {
+        return .Some("string or comment opened on line ${open_since} never closes")
+    }
+    if (try stack.pop()).ok() is .Some(top) {
+        return .Some("`${top.text}` on line ${top.line} never closes")
+    }
+    .None
+}
+
+/// A warning when an edit turned balanced code into unbalanced code: a stray or missing `()`, `[]`
+/// or `{}`, or a string or comment left open. `.None` when `after` is balanced, when `before`
+/// already was not, and for languages it cannot lex.
+pub fn check_edit_syntax_balance(path: str, before: str, after: str) -> Option<str> {
+    let lang = balance_language(path)
+    if lang.is_empty() {
+        return .None
+    }
+    let .Some(problem) = find_imbalance(lang, after) else { return .None }
+    if find_imbalance(lang, before) is .Some(_) {
+        return .None
+    }
+    .Some("${path}: this edit left the code unbalanced: ${problem}")
+}
+
+/// A 1,000-line source file whose block at line 500 is `value_500` and `value_501`.
+priv fn bench_source() -> str {
+    let src = ""
+    for i in 0u64..1000u64 {
+        src.push("    let value_")
+        std.text.push_u64(mut src, i)
+        src.push(" = compute(value_prev, 42) // line\n")
+    }
+    src
+}
+
+/// `blood bench`: an exact edit in a 1,000-line file.
+pub fn bench_fuzzy_edit_exact_1k(mut b: std.perf.Bencher) -> u64 {
+    let src = bench_source()
+    let acc: u64 = 0u64
+    while b.step() {
+        let r = try apply_fuzzy_edit(src, "let value_500 = compute(value_prev, 42)", "let value_500 = 7")
+        acc += if r is .Ok(v) { v.updated.len() } else { 0u64 }
+    }
+    acc
+}
+
+/// `blood bench`: a two-line edit in a 1,000-line file that only matches once re-indented.
+pub fn bench_fuzzy_edit_indent_1k(mut b: std.perf.Bencher) -> u64 {
+    let src = bench_source()
+    let old = "let value_500 = compute(value_prev, 42) // line\nlet value_501 = compute(value_prev, 42) // line"
+    let acc: u64 = 0u64
+    while b.step() {
+        let r = try apply_fuzzy_edit(src, old, "let value_500 = 7")
+        acc += if r is .Ok(v) { v.updated.len() } else { 0u64 }
+    }
+    acc
+}
+
+/// `blood bench`: shaking 200 messages, half of them 2 KB reads of ten files.
+pub fn bench_shake_context_200(mut b: std.perf.Bencher) -> u64 {
+    let msgs: Vec<Message> = []
+    let body = "let x = compute(1)\n".repeat(108u64)
+    for i in 0u64..100u64 {
+        let call = ToolCall { id: "c${i}", name: "read_file", args_json: "{\"path\":\"src/f${i % 10u64}.blood\"}" }
+        msgs.push(Message { role: "assistant", content: "", tool_calls: [call] })
+        msgs.push(Message { role: "tool", content: body.clone(), tool_call_id: "c${i}", tool_name: "read_file" })
+    }
+    let acc: u64 = 0u64
+    while b.step() {
+        acc += shake_context(msgs.view_of()).chars_saved
+    }
+    acc
+}

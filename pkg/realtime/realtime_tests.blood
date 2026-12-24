@@ -1,0 +1,295 @@
+namespace realtime
+
+// Model-check of the real `DeltaCoalescer`: two channels, four delta streams each, barriers, clock ticks and both flushes.
+priv const COAL_CHANNELS: u64 = 2u64
+priv const COAL_KINDS: u64 = 4u64
+priv const COAL_MAX_DELTAS: u64 = 3u64
+priv const COAL_MAX_BARRIERS: u64 = 2u64
+priv const COAL_MAX_NOW: u64 = 3u64
+priv const COAL_MAX_BYTES: u64 = 2u64
+priv const COAL_WINDOW_NS: u64 = 2u64
+
+@derive(Copy, Eq, Hash, Show)
+priv enum CoalAct {
+    Delta { ch: u64, kind: u64 }
+    Barrier { ch: u64 }
+    Tick
+    FlushDue
+    FlushAll
+}
+
+@derive(Eq, Hash, Show)
+priv struct CoalState {
+    pub co: DeltaCoalescer
+    pub now: u64
+    pub deltas: u64
+    pub barriers: u64
+    /// Every delta text pushed, concatenated per stream `ch * COAL_KINDS + kind`.
+    pub pushed: Vec<str>
+    /// Every delta text flushed, concatenated per stream.
+    pub emitted: Vec<str>
+    pub barrier_ok: bool
+}
+
+@derive(Copy)
+priv struct CoalModel {}
+
+priv fn coal_channel(ch: u64) -> str {
+    if ch == 0u64 { "thread:a" } else { "thread:b" }
+}
+
+priv fn coal_event(kind: u64) -> str {
+    match kind {
+        0u64 => "text_delta"
+        1u64 => "thinking_delta"
+        _ => "tool_output_delta"
+    }
+}
+
+priv fn coal_key(kind: u64) -> str {
+    match kind {
+        2u64 => "call-1"
+        3u64 => "call-2"
+        _ => ""
+    }
+}
+
+priv fn coal_stream(channel: str, event: str, key: str) -> u64 {
+    let ch = if channel == coal_channel(0u64) { 0u64 } else { 1u64 }
+    let kind = if event == "text_delta" {
+        0u64
+    } else if event == "thinking_delta" {
+        1u64
+    } else if key == coal_key(2u64) {
+        2u64
+    } else {
+        3u64
+    }
+    ch * COAL_KINDS + kind
+}
+
+priv fn coal_append(mut v: Vec<str>, i: u64, text: str) {
+    let .Some(cur) = v.get_cloned(i) else { return }
+    cur.push(text)
+    let _ = try v.set(i, move cur)
+}
+
+priv fn coal_record(mut s: CoalState, outs: Vec<CoalesceOut>) {
+    for o in outs.view_of() {
+        if is_delta_event(o.event) {
+            coal_append(mut s.emitted, coal_stream(o.channel, o.event, o.key), o.data)
+        }
+    }
+}
+
+impl verify.Named<CoalAct> for CoalModel {
+    fn action_name(_m: CoalModel, a: CoalAct) -> str {
+        match a {
+            .Delta { ch, kind } => "delta_${ch}_${kind}"
+            .Barrier { ch } => "barrier_${ch}"
+            .Tick => "tick"
+            .FlushDue => "flush_due"
+            .FlushAll => "flush_all"
+        }
+    }
+}
+
+impl verify.Model<CoalState, CoalAct> for CoalModel {
+    fn init(_m: CoalModel, mut out: Vec<CoalState>) {
+        let streams: Vec<str> = []
+        for _ in 0u64..COAL_CHANNELS * COAL_KINDS {
+            streams.push("")
+        }
+        out.push(CoalState {
+            co: DeltaCoalescer.new(CoalesceConfig { max_bytes: COAL_MAX_BYTES, window_ns: COAL_WINDOW_NS }),
+            now: 0u64,
+            deltas: 0u64,
+            barriers: 0u64,
+            pushed: streams.clone(),
+            emitted: streams,
+            barrier_ok: true,
+        })
+    }
+
+    fn actions(_m: CoalModel, s: CoalState, mut out: Vec<CoalAct>) {
+        if s.deltas < COAL_MAX_DELTAS {
+            for ch in 0u64..COAL_CHANNELS {
+                for kind in 0u64..COAL_KINDS {
+                    out.push(.Delta { ch: ch, kind: kind })
+                }
+            }
+        }
+        if s.barriers < COAL_MAX_BARRIERS {
+            for ch in 0u64..COAL_CHANNELS {
+                out.push(.Barrier { ch: ch })
+            }
+        }
+        if s.now < COAL_MAX_NOW {
+            out.push(.Tick)
+        }
+        out.push(.FlushDue)
+        out.push(.FlushAll)
+    }
+
+    fn step(_m: CoalModel, s: CoalState, a: CoalAct) -> Option<CoalState> {
+        let next = s.clone()
+        match a {
+            .Delta { ch, kind } => {
+                // Each delta carries its own sequence digit, so a reorder or a drop changes the concatenation.
+                let text = "${next.deltas}"
+                coal_append(mut next.pushed, ch * COAL_KINDS + kind, text)
+                next.deltas += 1u64
+                let outs = next.co.push(CoalesceInput { channel: coal_channel(ch), event: coal_event(kind), key: coal_key(kind), data: text }, next.now)
+                coal_record(mut next, outs)
+            }
+            .Barrier { ch } => {
+                next.barriers += 1u64
+                let outs = next.co.push(CoalesceInput { channel: coal_channel(ch), event: "tool_finished", data: "{}" }, next.now)
+                coal_record(mut next, outs)
+                let last_is_barrier = outs.len() > 0u64 && outs[outs.len() - 1u64].event == "tool_finished"
+                let drained = true
+                for kind in 0u64..COAL_KINDS {
+                    let i = ch * COAL_KINDS + kind
+                    if next.emitted[i] != next.pushed[i] {
+                        drained = false
+                    }
+                }
+                if !last_is_barrier || !drained || next.co.has_pending(coal_channel(ch)) {
+                    next.barrier_ok = false
+                }
+            }
+            .Tick => {
+                next.now += 1u64
+            }
+            .FlushDue => {
+                let outs = next.co.flush_due(next.now)
+                coal_record(mut next, outs)
+            }
+            .FlushAll => {
+                let outs = next.co.flush_all()
+                coal_record(mut next, outs)
+            }
+        }
+        .Some(next)
+    }
+
+    fn check(_m: CoalModel, s: CoalState, mut bad: Vec<verify.FailureId>) {
+        for i in 0u64..COAL_CHANNELS * COAL_KINDS {
+            let seen = s.emitted[i].clone()
+            for p in s.co.pending.view_of() {
+                if coal_stream(p.channel, p.event, p.key) == i {
+                    seen.push(p.text)
+                }
+            }
+            if seen != s.pushed[i] {
+                bad.push(verify.FailureId.invariant("bytes", .Custom("delta_bytes_lost_or_reordered")))
+            }
+        }
+        if !s.barrier_ok {
+            bad.push(verify.FailureId.invariant("barrier", .Custom("barrier_overtook_delta")))
+        }
+        for p in s.co.pending.view_of() {
+            if p.text.len() > COAL_MAX_BYTES {
+                bad.push(verify.FailureId.invariant("memory", .Custom("pending_exceeds_max_bytes")))
+            }
+        }
+        for ch in 0u64..COAL_CHANNELS {
+            let per_channel: u64 = 0u64
+            for p in s.co.pending.view_of() {
+                if p.channel == coal_channel(ch) {
+                    per_channel += 1u64
+                }
+            }
+            if per_channel > 1u64 {
+                bad.push(verify.FailureId.invariant("memory", .Custom("two_buffers_on_one_channel")))
+            }
+        }
+    }
+}
+
+test "pkg/verify exhaustively proves DeltaCoalescer zero byte loss, barrier ordering, and bounded pending memory" {
+    let sp = verify.spec<CoalModel, CoalState, CoalAct>(CoalModel {})
+    let res = sp.explore(verify.ExploreOptions { deadlock: false, max_states: .Some(2_000_000u64) })
+    assert res.is_exhausted() && res.states_len() >= 50_000u64
+}
+
+priv fn delta(channel: str, text: str) -> CoalesceInput {
+    CoalesceInput { channel: channel.clone(), event: "text_delta", data: text.clone() }
+}
+
+priv fn joined(outs: Vec<CoalesceOut>) -> str {
+    let all = ""
+    for o in outs.view_of() {
+        all.push(o.data)
+    }
+    all
+}
+
+test "100 rapid 1-char text_delta frames coalesce into at most 2 frames with zero lost bytes" {
+    let c = DeltaCoalescer.new(CoalesceConfig {})
+    let outs: Vec<CoalesceOut> = []
+    let want = ""
+    for i in 0u64..100u64 {
+        let ch = "${i % 10u64}"
+        want.push(ch)
+        outs.append_move(c.push(delta("thread:t1", ch), 1_000u64 + i * 10u64))
+    }
+    assert outs.is_empty() && c.pending_bytes() == 100u64
+    outs.append_move(c.flush_all())
+    assert outs.len() >= 1u64 && outs.len() <= 2u64
+    assert joined(outs) == want && outs[0].frames == 100u64
+}
+
+test "byte cap splits a burst into frames of at most max_bytes" {
+    let c = DeltaCoalescer.new(CoalesceConfig { max_bytes: 4u64 })
+    let outs: Vec<CoalesceOut> = []
+    for _ in 0u64..10u64 {
+        outs.append_move(c.push(delta("thread:t1", "ab"), 0u64))
+        assert c.pending_bytes() < 4u64
+    }
+    outs.append_move(c.flush_all())
+    assert outs.len() == 5u64 && joined(outs) == "abababababababababab"
+    for o in outs.view_of() {
+        assert o.data.len() <= 4u64
+    }
+}
+
+test "a non-delta barrier flushes its channel's buffer first and never overtakes a delta" {
+    let c = DeltaCoalescer.new(CoalesceConfig {})
+    assert c.push(delta("thread:t1", "hel"), 0u64).is_empty()
+    assert c.push(delta("thread:t1", "lo"), 1u64).is_empty()
+    assert c.push(delta("thread:t2", "other"), 2u64).is_empty()
+    let outs = c.push(CoalesceInput { channel: "thread:t1", event: "tool_started", data: "{\"name\":\"bash\"}" }, 3u64)
+    assert outs.len() == 2u64
+    assert outs[0].event == "text_delta" && outs[0].data == "hello" && outs[0].frames == 2u64
+    assert outs[1].event == "tool_started" && outs[1].data == "{\"name\":\"bash\"}"
+    assert !c.has_pending("thread:t1") && c.has_pending("thread:t2")
+
+    // A different (event, key) on the same channel flushes the previous delta before buffering.
+    assert c.push(CoalesceInput { channel: "thread:t1", event: "tool_output_delta", key: "call-1", data: "a" }, 4u64).is_empty()
+    let swap = c.push(CoalesceInput { channel: "thread:t1", event: "tool_output_delta", key: "call-2", data: "b" }, 5u64)
+    assert swap.len() == 1u64 && swap[0].key == "call-1" && swap[0].data == "a"
+    let think = c.push(CoalesceInput { channel: "thread:t1", event: "thinking_delta", data: "hm" }, 6u64)
+    assert think.len() == 1u64 && think[0].key == "call-2"
+
+    let rest = c.flush_all()
+    assert rest.len() == 2u64 && rest[0].channel == "thread:t2" && rest[1].event == "thinking_delta"
+    assert c.pending_bytes() == 0u64
+}
+
+test "flush_due releases only buffers whose window has elapsed" {
+    let c = DeltaCoalescer.new(CoalesceConfig { window_ns: 100u64 })
+    assert c.push(delta("thread:t1", "a"), 0u64).is_empty()
+    assert c.push(delta("thread:t2", "b"), 50u64).is_empty()
+    assert c.flush_due(99u64).is_empty()
+    let first = c.flush_due(120u64)
+    assert first.len() == 1u64 && first[0].channel == "thread:t1" && first[0].data == "a"
+    let second = c.flush_due(150u64)
+    assert second.len() == 1u64 && second[0].channel == "thread:t2"
+    assert c.flush_all().is_empty()
+
+    // A push past the window flushes immediately, merged text included.
+    assert c.push(delta("thread:t1", "x"), 1_000u64).is_empty()
+    let late = c.push(delta("thread:t1", "y"), 1_100u64)
+    assert late.len() == 1u64 && late[0].data == "xy" && late[0].frames == 2u64
+}

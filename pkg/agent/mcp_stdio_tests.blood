@@ -1,0 +1,112 @@
+/// How a stdio MCP call waits: for another caller's lease, for a silent server, and for a human.
+namespace agent
+
+/// Logs every line it reads to `$1`. `hang` is never answered, `ask` elicits first, the rest answers at once.
+priv const MOCK_WAITING_MCP: str = r##"
+say() { printf '%s\n' "$1"; }
+req_id() { rest=${1##*\"id\":}; printf '%s' "${rest%%[,\}]*}"; }
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$1"
+  id=$(req_id "$line")
+  case "$line" in
+    *'"method":"initialize"'*) say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{}}}" ;;
+    *'"method":"tools/list"'*) say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[]}}" ;;
+    *'"name":"ask"'*)
+      say '{"jsonrpc":"2.0","id":"q","method":"elicitation/create","params":{"message":"Go on?"}}'
+      IFS= read -r answer
+      printf '%s\n' "$answer" >> "$1"
+      say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"asked\"}]}}" ;;
+  esac
+done
+"##
+
+/// Reports the turn cancelled once `polls_left` checks have been made. A question takes the human ten
+/// minutes, and with `cancel_on_ask` they cancel the turn instead of answering.
+priv layer ScriptedTurn(polls_left: std.sync.Shared<std.sync.Mutex<u64>>, cancel_on_ask: bool): McpInteraction needs { std.sys.Clock } {
+    fn elicit(server: str, message: str, options: Vec<str>) -> Option<str> {
+        let _ = server
+        let _ = message
+        let _ = options
+        std.sys.Clock.sleep(std.time.millis(600000i64))
+        if cancel_on_ask {
+            set_polls(polls_left, 0u64)
+            return .None
+        }
+        .Some("yes")
+    }
+    fn is_cancelled() -> bool {
+        std.sync.Shared.with_mutex<u64, bool>(polls_left, { mut n =>
+            if n > 0u64 {
+                n -= 1u64
+                false
+            } else {
+                true
+            }
+        })
+    }
+}
+
+priv fn set_polls(polls_left: std.sync.Shared<std.sync.Mutex<u64>>, to: u64) {
+    std.sync.Shared.with_mutex<u64, ()>(polls_left, { mut n => n = to })
+}
+
+priv const PLENTY: u64 = 1000000u64
+
+priv fn call_named(state: std.sync.Shared<std.sync.Mutex<McpClientState>>, name: str) -> Result<str, McpError> needs { std.sys.Process, std.sys.Env, std.sys.Clock, http.Call, http.Client, SecretSource, McpInteraction } {
+    try call_mcp_tool(state, "mock", "{\"name\":\"${name}\",\"arguments\":{}}")
+}
+
+test "a cancelled turn stops waiting for a busy server, a silent server and a human, and slow humans do not time a call out" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-mcp-wait")?
+        defer { td.close() ?? () }
+        let script = "${td.path()}/server.sh"
+        let log = "${td.path()}/seen.log"
+        std.sys.Fs.write_atomic(script, std.bytes.of_str(MOCK_WAITING_MCP).view_of())?
+        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() })
+        let specs: Vec<(str, McpServerSpec)> = [("mock", .Stdio { command: "/bin/sh", args: [script.clone(), log.clone()], env: [], cwd: "" })]
+        let state = std.sync.Shared.new_mutex<McpClientState>(McpClientState.new(specs))
+        defer std.sync.Shared.release_mutex_with<McpClientState>(move state, { move st => st.close_all() })
+        let polls = std.sync.Shared.new_mutex<u64>(PLENTY)
+        defer std.sync.Shared.release_mutex<u64>(move polls)
+        let key = store.derive_master_key_32("mcp-wait")
+
+        // Only sleeps move this clock, so it reads how long each wait would have taken.
+        provide { std.sys.Clock.Test } {
+            provide { VaultSecrets(shared, key), http.Client.Stub(http.ClientStubConfig {}), http.Call.FromClient, ScriptedTurn(polls, false) } {
+                // Ten minutes of thinking outlast the call's own two-minute limit without ending it.
+                assert call_named(state, "ask")?.contains("asked")
+                assert std.sys.Clock.Test.reading() >= 600000000000u64
+
+                // Another caller holds the connection; without a cancel this wait lasts MCP_CALL_MS.
+                let before = std.sys.Clock.Test.reading()
+                let blocked = with_mcp_link<Result<str, McpError>>(state, "mock", { mut link, spec, mut notifs =>
+                    let _ = link
+                    let _ = spec
+                    let _ = notifs
+                    set_polls(polls, 3u64)
+                    call_named(state, "list")
+                })?
+                assert blocked is .Err(e) && e.message == "cancelled while waiting for mcp server 'mock'"
+                assert std.sys.Clock.Test.reading() - before == 60000000u64
+
+                // The test clock stands still while the server says nothing, so only the cancel ends this.
+                set_polls(polls, 3u64)
+                assert call_named(state, "hang") is .Err(h) && h.message == "tools/call was cancelled"
+            }
+            provide { VaultSecrets(shared, key), http.Client.Stub(http.ClientStubConfig {}), http.Call.FromClient, ScriptedTurn(polls, true) } {
+                set_polls(polls, PLENTY)
+                assert call_named(state, "ask") is .Err(a) && a.message == "tools/call was cancelled"
+            }
+            // The connection survived every cancel, and the server was told about each.
+            provide { VaultSecrets(shared, key), http.Client.Stub(http.ClientStubConfig {}), http.Call.FromClient } {
+                assert sync_mcp_server(state, shared, "mock")? == 0u64
+            }
+        }
+        let seen = std.sys.Fs.read_text(log)?
+        assert seen.contains("\"action\":\"accept\"") && seen.contains("\"result\":{\"action\":\"cancel\"}")
+        assert seen.split("\"method\":\"initialize\"").len() == 2u64
+        assert seen.split("\"reason\":\"cancelled\"").len() == 3u64
+    }
+}

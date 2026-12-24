@@ -1,0 +1,116 @@
+/// Server side of one RFC 6455 connection as a pure state machine: bytes in, text messages and reply
+/// frames out. No sockets, clocks or JSON.
+namespace falq
+
+/// Largest message accepted, across all its fragments.
+pub const WS_MAX_MESSAGE: u64 = 1_048_576u64
+
+pub struct WsSession {
+    priv rx: std.bytes.Bytes
+    /// Payload so far of a fragmented text message.
+    priv parts: std.bytes.Bytes
+    priv in_message: bool
+    priv closing: bool
+}
+
+/// `early` holds the bytes the client sent right behind its upgrade request.
+pub fn WsSession.new(move early: std.bytes.Bytes) -> WsSession {
+    WsSession { rx: move early, parts: std.bytes.Bytes.new(), in_message: false, closing: false }
+}
+
+/// Adds bytes read from the socket; `drain` then takes the messages out.
+pub fn WsSession.receive(mut s: WsSession, bytes: [u8]) {
+    s.rx.push_bytes(bytes)
+}
+
+/// Whether a close frame was queued: flush what is pending, then drop the socket.
+pub fn WsSession.is_closing(s: WsSession) -> bool {
+    s.closing
+}
+
+/// Queues a close frame and stops reading. Only the first close is sent.
+pub fn WsSession.close(mut s: WsSession, code: u16, reason: str, mut tx: std.bytes.Bytes) {
+    if s.closing {
+        return
+    }
+    s.closing = true
+    let payload = std.bytes.Bytes.with_capacity(2u64 + reason.len())
+    payload.push_u16_be(code)
+    payload.push_str(reason)
+    http.ws_encode_frame_into(mut tx, true, http.WS_OPCODE_CLOSE, payload.view_of(), .None)
+}
+
+/// Takes every complete frame out of the receive buffer. Answers the text messages they complete and
+/// appends pongs and close frames to `tx`.
+pub fn WsSession.drain(mut s: WsSession, mut tx: std.bytes.Bytes) -> Vec<str> {
+    let messages: Vec<str> = []
+    let at: u64 = 0u64
+    while !s.closing {
+        match http.ws_decode_frame(s.rx.view_range(at, s.rx.len()), WS_MAX_MESSAGE) {
+            .Incomplete => break
+            .TooLarge { .. } => s.close(http.WS_CLOSE_MESSAGE_TOO_BIG, "message too big", mut tx)
+            .Malformed => s.close(http.WS_CLOSE_PROTOCOL_ERROR, "malformed frame", mut tx)
+            .Frame { frame, consumed } => {
+                at += consumed
+                if s.accept(frame, mut tx) is .Some(text) {
+                    messages.push(text)
+                }
+            }
+        }
+    }
+    s.rx.consume(at)
+    messages
+}
+
+priv fn WsSession.accept(mut s: WsSession, frame: http.WsFrame, mut tx: std.bytes.Bytes) -> Option<str> {
+    if !frame.masked {
+        s.close(http.WS_CLOSE_PROTOCOL_ERROR, "client frames must be masked", mut tx)
+        return .None
+    }
+    let op = frame.opcode
+    if op == http.WS_OPCODE_PING {
+        http.ws_encode_frame_into(mut tx, true, http.WS_OPCODE_PONG, frame.payload.view_of(), .None)
+        return .None
+    }
+    if op == http.WS_OPCODE_PONG {
+        return .None
+    }
+    if op == http.WS_OPCODE_CLOSE {
+        // The decoder has already refused one-byte payloads and codes a client may not send.
+        let code = if frame.payload.len() < 2u64 {
+            http.WS_CLOSE_NORMAL
+        } else {
+            frame.payload[0].to_u16() * 256u16 + frame.payload[1].to_u16()
+        }
+        s.close(code, "", mut tx)
+        return .None
+    }
+    if op == http.WS_OPCODE_BINARY {
+        s.close(http.WS_CLOSE_UNSUPPORTED_DATA, "only text messages are supported", mut tx)
+        return .None
+    }
+    // A text frame starts a message and a continuation extends one; anything else is out of order.
+    if (op == http.WS_OPCODE_TEXT) == s.in_message {
+        s.close(http.WS_CLOSE_PROTOCOL_ERROR, "fragment out of order", mut tx)
+        return .None
+    }
+    if s.parts.len() + frame.payload.len() > WS_MAX_MESSAGE {
+        s.close(http.WS_CLOSE_MESSAGE_TOO_BIG, "message too big", mut tx)
+        return .None
+    }
+    s.parts.push_bytes(frame.payload.view_of())
+    s.in_message = !frame.fin
+    if s.in_message {
+        return .None
+    }
+    let text: Option<str> = try {
+        .Some(s.parts.to_str()?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    s.parts.clear()
+    if text is .None {
+        s.close(http.WS_CLOSE_INVALID_PAYLOAD, "text is not utf-8", mut tx)
+    }
+    text
+}

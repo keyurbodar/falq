@@ -1,0 +1,109 @@
+/// Dual-pool WAL SQLite read pool: N concurrent read-only `bsqlite.Database` handles round-robined
+/// via an atomic cursor so read endpoints never block behind the single writer `Mutex<Store>`.
+namespace store
+
+pub linear struct ReaderPool {
+    priv readers: Vec<std.sync.Shared<std.sync.Mutex<bsqlite.Database>>>
+    priv cursor: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+pub fn ReaderPool.open(path: str, size: u64 = 4u64) -> ReaderPool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let n = if size == 0u64 { 4u64 } else if size > 16u64 { 16u64 } else { size }
+    let readers: Vec<std.sync.Shared<std.sync.Mutex<bsqlite.Database>>> = Vec.with_capacity(n)
+    errdefer {
+        for r in move readers {
+            std.sync.Shared.release_mutex_with<bsqlite.Database>(move r) { move db => bsqlite.Database.close(move db) }
+        }
+    }
+    for _ in 0u64..n {
+        let db = bsqlite.Database.open(path)?
+        db.set_busy_timeout(std.time.millis(5000i64))
+        readers.push(std.sync.Shared.new_mutex<bsqlite.Database>(move db))
+    }
+    ReaderPool {
+        readers: move readers,
+        cursor: std.sync.Shared.new_atomic<u64>(0u64),
+    }
+}
+
+/// Another handle to the same concurrent WAL reader pool. Every handle needs its own `close`.
+pub fn ReaderPool.share(p: ReaderPool) -> ReaderPool {
+    let cloned: Vec<std.sync.Shared<std.sync.Mutex<bsqlite.Database>>> = Vec.with_capacity(p.readers.len())
+    for r in p.readers {
+        cloned.push(r.share())
+    }
+    ReaderPool {
+        readers: move cloned,
+        cursor: p.cursor.share(),
+    }
+}
+
+pub fn ReaderPool.len(p: ReaderPool) -> u64 {
+    p.readers.len()
+}
+
+pub fn ReaderPool.close(move p: ReaderPool) needs { std.sys.Fs } {
+    let ReaderPool { readers, cursor } = move p
+    std.sync.Shared.release_atomic<u64>(move cursor)
+    for r in move readers {
+        std.sync.Shared.release_mutex_with<bsqlite.Database>(move r) { move db => bsqlite.Database.close(move db) }
+    }
+}
+
+/// The next connection in turn, so concurrent reads rarely share a lock.
+priv fn ReaderPool.next_reader(p: ReaderPool) -> view std.sync.Shared<std.sync.Mutex<bsqlite.Database>> from { p } {
+    let idx = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(p.cursor, { a => a.fetch_add(1u64, std.sync.Ordering.Relaxed) })
+    p.readers[idx % p.readers.len()]
+}
+
+pub fn ReaderPool.get_thread(p: ReaderPool, id: str) -> Option<ThreadRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.sync.Shared.with_mutex<bsqlite.Database, Option<ThreadRow>>(p.next_reader()) { mut db => db_get_thread(mut db, id)? }
+}
+
+pub fn ReaderPool.list_threads(p: ReaderPool, limit: i64) -> Vec<ThreadRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.sync.Shared.with_mutex<bsqlite.Database, Vec<ThreadRow>>(p.next_reader()) { mut db => db_list_threads(mut db, limit)? }
+}
+
+pub fn ReaderPool.list_events(p: ReaderPool, thread_id: str, limit: i64) -> Vec<EventRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let (rows, _top) = p.list_thread_events(thread_id, 0i64, limit)?
+    rows
+}
+
+/// Lock-free twin of [[Store.list_events_after_seq]]: the newest events past `after_seq`, oldest first, and the last `seq`.
+pub fn ReaderPool.list_thread_events(p: ReaderPool, thread_id: str, after_seq: i64, limit: i64) -> (Vec<EventRow>, i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.sync.Shared.with_mutex<bsqlite.Database, (Vec<EventRow>, i64)>(p.next_reader()) { mut db => db_list_events_after_seq(mut db, thread_id, after_seq, limit)? }
+}
+
+pub fn ReaderPool.list_projects(p: ReaderPool) -> Vec<ProjectRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.sync.Shared.with_mutex<bsqlite.Database, Vec<ProjectRow>>(p.next_reader()) { mut db => db_list_projects(mut db)? }
+}
+
+pub fn ReaderPool.list_machines(p: ReaderPool) -> Vec<MachineRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.sync.Shared.with_mutex<bsqlite.Database, Vec<MachineRow>>(p.next_reader()) { mut db => db_list_machines(mut db)? }
+}
+
+/// Endpoint of an enabled machine; `.None` when it is unknown, disabled or has no endpoint.
+pub fn ReaderPool.get_machine_endpoint(p: ReaderPool, machine_id: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.sync.Shared.with_mutex<bsqlite.Database, Option<str>>(p.next_reader()) { mut db => db_get_machine_endpoint(mut db, machine_id)? }
+}
+
+pub fn ReaderPool.list_todos(p: ReaderPool, thread_id: str) -> Vec<TodoRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.sync.Shared.with_mutex<bsqlite.Database, Vec<TodoRow>>(p.next_reader()) { mut db => db_list_todos(mut db, thread_id)? }
+}
+
+pub fn ReaderPool.list_documents(p: ReaderPool, project_id: str, limit: i64) -> Vec<DocumentRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.sync.Shared.with_mutex<bsqlite.Database, Vec<DocumentRow>>(p.next_reader()) { mut db => db_list_documents(mut db, project_id, limit)? }
+}
+
+pub fn ReaderPool.list_trace_spans(p: ReaderPool, limit: i64) -> Vec<TraceSpanRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.sync.Shared.with_mutex<bsqlite.Database, Vec<TraceSpanRow>>(p.next_reader()) { mut db => db_list_trace_spans(mut db, limit)? }
+}
+
+pub fn ReaderPool.search_threads(p: ReaderPool, query: str, limit: i64) -> Vec<ThreadRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.sync.Shared.with_mutex<bsqlite.Database, Vec<ThreadRow>>(p.next_reader()) { mut db => db_search_threads(mut db, query, limit)? }
+}
+
+/// Lock-free twin of [[Store.search_archival_memory]].
+pub fn ReaderPool.search_archival_lexical(p: ReaderPool, query: str, limit: i64) -> Vec<ArchivalMemoryRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.sync.Shared.with_mutex<bsqlite.Database, Vec<ArchivalMemoryRow>>(p.next_reader()) { mut db => db_search_archival_lexical(mut db, query, limit)? }
+}

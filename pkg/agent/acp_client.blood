@@ -1,0 +1,1667 @@
+/// Live Agent Client Protocol sessions: one persistent agent process per thread and harness, driven over [[StdioRpc]].
+///
+/// A turn is `session/prompt` in, `session/update` notifications out, and one final response. The
+/// agent may ask for permission in between; it is answered from the thread's runtime mode.
+namespace agent
+
+priv const ACP_PROTOCOL_VERSION: i64 = 1i64
+priv const ACP_START_MS: u64 = 60000u64
+/// How often a waiting turn checks for an abort.
+priv const ACP_POLL_MS: u64 = 100u64
+/// How long an agent gets to acknowledge `session/cancel` before its process is killed.
+priv const ACP_CANCEL_GRACE_MS: u64 = 5000u64
+pub const ACP_MAX_SESSIONS: u64 = 8u64
+/// How long one look at an awaited terminal may take, so the turn keeps hearing its agent.
+priv const ACP_TERMINAL_SLICE_MS: u64 = 20u64
+/// How long another machine gets for one `fs/*` request.
+priv const ACP_REMOTE_FS_MS: u64 = 30000u64
+
+/// Whether the turn running now has been asked to stop.
+pub service TurnAbort {
+    fn requested() -> bool
+}
+
+pub layer TurnAbort.None: TurnAbort {
+    fn requested() -> bool { false }
+}
+
+/// Runs the commands an ACP agent asks its client for through `terminal/*`, on this machine. Exit codes
+/// are negative for a signal.
+pub shareable service AcpTerminalBridge default AcpTerminalBridge.None {
+    fn is_enabled() -> bool
+    /// Starts `command` in `cwd` and returns its terminal id.
+    fn create(command: str, args: [str], cwd: str) -> Result<str, str>
+    /// What the terminal printed, whether the start of it was dropped, and the exit code once it ended.
+    fn output(terminal_id: str) -> Result<(str, bool, Option<i64>), str>
+    /// The exit code, or an error when the command still runs after `timeout_ms`.
+    fn wait_for_exit(terminal_id: str, timeout_ms: u64) -> Result<Option<i64>, str>
+    /// Ends the command; the terminal keeps its output until it is released.
+    fn kill(terminal_id: str) -> Result<(), str>
+    fn release(terminal_id: str) -> Result<(), str>
+}
+
+/// Offers no terminals.
+pub layer AcpTerminalBridge.None: AcpTerminalBridge {
+    fn is_enabled() -> bool { false }
+    fn create(_command: str, _args: [str], _cwd: str) -> Result<str, str> { .Err("terminals are not available") }
+    fn output(terminal_id: str) -> Result<(str, bool, Option<i64>), str> { .Err("no terminal ${terminal_id}") }
+    fn wait_for_exit(terminal_id: str, _timeout_ms: u64) -> Result<Option<i64>, str> { .Err("no terminal ${terminal_id}") }
+    fn kill(terminal_id: str) -> Result<(), str> { .Err("no terminal ${terminal_id}") }
+    fn release(terminal_id: str) -> Result<(), str> { .Err("no terminal ${terminal_id}") }
+}
+
+/// Idle ACP sessions kept between turns, as `std.hot` handles of `AcpSession`. A handle has exactly
+/// one owner: `checkout` gives it to the caller, and `checkin` takes it back.
+pub shareable service AcpSessions {
+    fn checkout(thread_id: str, harness: str) -> Option<u64>
+    fn checkin(thread_id: str, harness: str, handle: u64)
+    /// Ends the idle sessions of `thread_id`.
+    fn close_thread(thread_id: str)
+    /// The models the idle session of `thread_id` and `harness` offers (see [[AcpSession.discovered_models]]).
+    fn discovered_models(thread_id: str, harness: str) -> Vec<str> {
+        let _ = thread_id
+        let _ = harness
+        []
+    }
+    /// What the idle session of `thread_id` and `harness` last heard from its agent, or `.None` when none is idle.
+    fn snapshot(thread_id: str, harness: str) -> Option<AcpSessionSnapshot> {
+        let _ = thread_id
+        let _ = harness
+        .None
+    }
+    /// One snapshot per idle session of `thread_id`, longest idle first.
+    fn list_snapshots(thread_id: str) -> Vec<AcpSessionSnapshot> {
+        let _ = thread_id
+        []
+    }
+}
+
+/// Keeps nothing: every turn starts its own agent process.
+pub layer AcpSessions.None: AcpSessions needs { std.sys.Process } {
+    fn checkout(_thread_id: str, _harness: str) -> Option<u64> { .None }
+    fn checkin(_thread_id: str, _harness: str, handle: u64) { close_acp_session(handle) }
+    fn close_thread(_thread_id: str) {}
+}
+
+priv struct AcpIdle {
+    pub thread_id: str
+    pub harness: str
+    pub handle: u64
+}
+
+/// Oldest first.
+pub linear struct AcpPoolState { priv idle: Vec<AcpIdle> = [] }
+
+pub fn AcpPoolState.new() -> AcpPoolState { AcpPoolState {} }
+
+/// Releases a pool known to hold no live handles (used by pure concurrency models).
+pub fn AcpPoolState.drop_empty(move p: AcpPoolState) {
+    let AcpPoolState { idle } = move p
+    assert idle.is_empty()
+}
+
+priv fn AcpPoolState.take(mut p: AcpPoolState, thread_id: str, harness: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let kept: Vec<AcpIdle> = Vec.with_capacity(p.idle.len())
+    for it in p.idle {
+        if it.thread_id == thread_id && it.harness == harness {
+            found = .Some(it.handle)
+        } else {
+            kept.push(it.clone())
+        }
+    }
+    p.idle = kept
+    found
+}
+
+/// Removes the longest-idle session when there are more than `ACP_MAX_SESSIONS`.
+priv fn AcpPoolState.pop_over_cap(mut p: AcpPoolState) -> Option<u64> {
+    if p.idle.len() <= ACP_MAX_SESSIONS {
+        return .None
+    }
+    let oldest = p.idle[0].handle
+    let _ = p.take(p.idle[0].thread_id.clone(), p.idle[0].harness.clone())
+    .Some(oldest)
+}
+
+/// Removes the idle sessions of `thread_id`. The caller closes them once it has let go of the pool.
+priv fn AcpPoolState.take_thread(mut p: AcpPoolState, thread_id: str) -> Vec<u64> {
+    let taken: Vec<u64> = []
+    let kept: Vec<AcpIdle> = Vec.with_capacity(p.idle.len())
+    for it in p.idle {
+        if it.thread_id == thread_id {
+            taken.push(it.handle)
+        } else {
+            kept.push(it.clone())
+        }
+    }
+    p.idle = kept
+    taken
+}
+
+pub fn AcpPoolState.close_all(move p: AcpPoolState) needs { std.sys.Process } {
+    let AcpPoolState { idle } = move p
+    for it in idle {
+        close_acp_session(it.handle)
+    }
+}
+
+priv fn AcpPoolState.find(p: AcpPoolState, thread_id: str, harness: str) -> Option<u64> {
+    for it in p.idle {
+        if it.thread_id == thread_id && it.harness == harness {
+            return .Some(it.handle)
+        }
+    }
+    .None
+}
+
+priv fn acp_handle_snapshot(handle: u64) -> Option<AcpSessionSnapshot> {
+    std.hot.try_with_box<AcpSession, AcpSessionSnapshot>(handle, { s => s.snapshot() })
+}
+
+pub layer AcpSessionPool(pool: std.sync.Shared<std.sync.Mutex<AcpPoolState>>): AcpSessions needs { std.sys.Process } {
+    fn checkout(thread_id: str, harness: str) -> Option<u64> {
+        std.sync.Shared.with_mutex<AcpPoolState, Option<u64>>(pool, { mut p => p.take(thread_id, harness) })
+    }
+
+    fn checkin(thread_id: str, harness: str, handle: u64) {
+        let evicted = std.sync.Shared.with_mutex<AcpPoolState, Option<u64>>(pool, { mut p =>
+            let replaced = p.take(thread_id, harness)
+            p.idle.push(AcpIdle { thread_id: thread_id.clone(), harness: harness.clone(), handle: handle })
+            if replaced is .Some(_) { replaced } else { p.pop_over_cap() }
+        })
+        if evicted is .Some(old) {
+            close_acp_session(old)
+        }
+    }
+
+    fn close_thread(thread_id: str) {
+        // Ending a process can take a while, so the pool is unlocked first.
+        for h in std.sync.Shared.with_mutex<AcpPoolState, Vec<u64>>(pool, { mut p => p.take_thread(thread_id) }) {
+            close_acp_session(h)
+        }
+    }
+
+    // These read under the pool's lock, so no turn can check the session out and close it meanwhile.
+    fn discovered_models(thread_id: str, harness: str) -> Vec<str> {
+        std.sync.Shared.with_mutex<AcpPoolState, Vec<str>>(pool, { mut p =>
+            let .Some(h) = p.find(thread_id, harness) else { return [] }
+            std.hot.try_with_box<AcpSession, Vec<str>>(h, { s => s.discovered_models() }) ?? []
+        })
+    }
+
+    fn snapshot(thread_id: str, harness: str) -> Option<AcpSessionSnapshot> {
+        std.sync.Shared.with_mutex<AcpPoolState, Option<AcpSessionSnapshot>>(pool, { mut p =>
+            let .Some(h) = p.find(thread_id, harness) else { return .None }
+            acp_handle_snapshot(h)
+        })
+    }
+
+    fn list_snapshots(thread_id: str) -> Vec<AcpSessionSnapshot> {
+        std.sync.Shared.with_mutex<AcpPoolState, Vec<AcpSessionSnapshot>>(pool, { mut p =>
+            let out: Vec<AcpSessionSnapshot> = []
+            for it in p.idle {
+                if it.thread_id == thread_id && acp_handle_snapshot(it.handle) is .Some(snap) {
+                    out.push(snap)
+                }
+            }
+            out
+        })
+    }
+}
+
+@derive(Eq, Show)
+pub struct AcpTurnRequest {
+    pub thread_id: str
+    pub harness: str
+    /// `env` entries are layered over the allowlisted environment, never over this process's whole one.
+    pub launch: StdioLaunch
+    pub prompt: str
+    /// Provider session to resume when no live process holds one.
+    pub session_id: str = ""
+    pub model: str = ""
+    /// Grants permission requests; otherwise they are refused unless `interactive_confirm` asks the human.
+    pub auto_approve: bool = false
+    /// When true and `auto_approve` is false, bridges `session/request_permission` to `TurnControl.request_confirm`.
+    pub interactive_confirm: bool = false
+    /// Pre-serialized ACP `mcpServers` JSON array forwarded into `session/new` and `session/load`.
+    pub mcp_servers_json: str = "[]"
+    pub timeout_ms: u64 = 600000u64
+    /// Session mode to switch to before prompting, such as `plan` or `default`; matched against what the agent offers.
+    pub interaction_mode: str = ""
+    /// Session config values to apply before prompting, keyed by ACP `configId` or `category`.
+    pub config_overrides: Map<str, str> = Map.new()
+    /// Sent as ACP `image` or `resource` content blocks after the text prompt.
+    pub attachments: Vec<Attachment> = []
+    /// Lets the agent read and write files under the launch `cwd` through `fs/*` requests.
+    pub allow_client_fs: bool = true
+    /// The environment captured at startup; only its allowlisted entries reach a local agent, and none a remote one.
+    pub base_env: Vec<str> = []
+}
+
+/// Resolves an ACP launch from `[harnesses.<id>]` in `config.toml` (falling back to built-in defaults).
+/// Its `env` holds the harness's own entries only; [[AcpSession.start]] adds the allowlisted rest.
+pub fn acp_launch_from_config(harness: str, cwd: str, config: store.Config) -> Option<StdioLaunch> {
+    let .Some(h) = config.resolve_harness(harness) else { return .None }
+    if h.driver != "acp" && h.driver != "acp-jsonrpc" {
+        return .None
+    }
+    .Some(StdioLaunch {
+        program: h.command.clone(),
+        args: h.args.clone(),
+        cwd: cwd.clone(),
+        env: if h.env.is_empty() { .None } else { .Some(config_env_entries(h.env)) },
+    })
+}
+
+/// What `initialize` told us about the agent.
+@derive(Copy)
+priv struct AcpAgentInfo {
+    pub protocol_version: i64
+    pub load_session: bool = false
+    pub images: bool = false
+}
+
+priv fn acp_parse_initialize(raw: str) -> AcpAgentInfo fails { std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(raw))
+    let info = AcpAgentInfo { protocol_version: c.i64_or("protocolVersion", 0i64)? }
+    if c.opt_field("agentCapabilities")? is .Some(caps) {
+        info.load_session = caps.bool_or("loadSession", false)?
+        if caps.opt_field("promptCapabilities")? is .Some(prompt) {
+            info.images = prompt.bool_or("image", false)?
+        }
+    }
+    info
+}
+
+/// One `session/update`. The `_json` fields hold the agent's own JSON, empty when it sent none.
+priv struct AcpUpdate {
+    pub kind: str
+    /// Plain text of `content`.
+    pub text: str
+    pub call_id: str
+    pub title: str
+    pub status: str
+    pub input_json: str
+    pub entries_json: str
+    pub commands_json: str
+    pub config_options: std.json.Value
+    pub mode_id: str
+    pub model_id: str
+}
+
+priv fn acp_raw_field(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    if c.opt_field(key)? is .Some(v) { std.text.from_utf8_slice(v.raw()?) ?? "" } else { "" }
+}
+
+priv fn acp_value_field(c: std.json.Cursor, key: str) -> std.json.Value fails { std.json.Bad } {
+    if c.opt_field(key)? is .Some(v) { v.decode<std.json.Value>()? } else { .Null }
+}
+
+/// The session a `session/update` names, and the update.
+priv fn acp_parse_update(params_json: str) -> (str, AcpUpdate) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(params_json))
+    let u = c.field("update")?
+    let update = AcpUpdate {
+        kind: u.str_or("sessionUpdate", "")?,
+        text: acp_content_text(acp_value_field(u, "content")?),
+        call_id: u.str_or("toolCallId", "")?,
+        title: u.str_or("title", "")?,
+        status: u.str_or("status", "")?,
+        input_json: acp_raw_field(u, "rawInput")?,
+        entries_json: acp_raw_field(u, "entries")?,
+        commands_json: acp_raw_field(u, "availableCommands")?,
+        config_options: acp_value_field(u, "configOptions")?,
+        mode_id: u.str_or("currentModeId", "")?,
+        model_id: u.str_or("currentModelId", "")?,
+    }
+    (c.str_or("sessionId", "")?, update)
+}
+
+/// The agent's stop reason and what the turn used.
+priv fn acp_parse_prompt_result(raw: str) -> (str, TokenUsage) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(raw))
+    let usage = TokenUsage {}
+    if c.opt_field("usage")? is .Some(u) {
+        usage.input_tokens = u.i64_or("inputTokens", 0i64)?
+        usage.output_tokens = u.i64_or("outputTokens", 0i64)?
+        usage.cache_read_tokens = u.i64_or("cachedReadTokens", 0i64)?
+    }
+    (c.str_or("stopReason", "")?, usage)
+}
+
+priv struct AcpFsParams {
+    pub path: str
+    pub content: str
+    pub line: Option<i64>
+    pub limit: Option<i64>
+}
+
+priv struct AcpTerminalParams {
+    pub terminal_id: str
+    pub command: str
+    pub args: Vec<str> = []
+    pub cwd: str
+}
+
+/// A `terminal/wait_for_exit` still to be answered.
+priv struct AcpTerminalWait {
+    pub request: jsonrpc.Id
+    pub terminal_id: str
+}
+
+/// Largest file an agent may read through `fs/read_text_file`.
+priv const ACP_FS_MAX_BYTES: u64 = 16777216u64
+
+/// One session setting the agent advertises, such as its model, mode, or reasoning depth.
+@derive(std.Json, Eq, Show)
+pub struct AcpConfigOptionState {
+    pub id: str
+    pub name: str = ""
+    pub category: str = ""
+    /// The ACP option type, such as `select` or `boolean`.
+    pub kind: str = ""
+    pub current_value: str = ""
+    /// Allowed values, flattened out of any option groups; empty means any value.
+    pub values: Vec<str> = []
+    /// Display names, one per entry of `values`.
+    pub value_names: Vec<str> = []
+}
+
+/// What a session last heard from its agent about its settings, plan, and commands.
+@derive(std.Json, Eq, Show)
+pub struct AcpSessionSnapshot {
+    pub session_id: str
+    pub mode: str = ""
+    pub model: str = ""
+    /// The `AcpConfigOptionState` list as JSON.
+    pub config_options_json: str = "[]"
+    /// The entries of the agent's latest `plan` update, as JSON; empty before the first one.
+    pub plan_json: str = ""
+    /// The agent's latest `availableCommands`, as JSON.
+    pub commands_json: str = "[]"
+    pub available_modes: Vec<str> = []
+    pub available_models: Vec<str> = []
+    pub supports_images: bool = false
+}
+
+/// Holds a live agent process; consume it with [[AcpSession.close]].
+pub struct AcpSession {
+    priv rpc: StdioRpc
+    priv session_id: str
+    priv cwd: str
+    /// The machine the agent runs on; empty for this one.
+    priv machine_id: str = ""
+    priv healthy: bool = true
+    /// Titles of tool calls still running, by call id. The agent picks the ids, so the map is ordered
+    /// rather than hashed: no choice of ids degrades it.
+    priv running: std.BTreeMap<str, str>
+    /// State changes heard outside a turn, reported when the next one starts.
+    priv unreported: Vec<AcpStateChange> = []
+    /// Whether `initialize` offered the agent `fs/*` access.
+    priv client_fs: bool = false
+    /// Whether `initialize` offered the agent `terminal/*`.
+    priv client_terminal: bool = false
+    /// Terminals the agent created and has not released. It can name no others.
+    priv terminals: Vec<str> = []
+    priv waits: Vec<AcpTerminalWait> = []
+    priv config_options: Vec<AcpConfigOptionState> = []
+    priv current_mode: str = ""
+    priv available_modes: Vec<str> = []
+    priv mode_names: Vec<str> = []
+    priv current_model: str = ""
+    priv available_models: Vec<str> = []
+    /// Whether the agent answered with a `models` block, so `session/set_model` applies.
+    priv models_api: bool = false
+    priv agent_supports_images: bool = false
+    priv last_plan_json: str = ""
+    priv available_commands_json: str = "[]"
+}
+
+/// Which part of the session's state an update changed.
+@derive(Copy, Eq)
+priv enum AcpStateChange {
+    Plan
+    Mode
+    Commands
+    Settings
+}
+
+/// Names of the [[Event.ToolOutputDelta]]s that carry an ACP session's state to live clients. The
+/// event's `call_id` is `acp:<session id>` and its `chunk` one whole JSON object.
+/// `{session_id, entries}`: the agent's whole plan.
+pub const ACP_EVENT_PLAN: str = "plan_updated"
+/// `{session_id, mode}`.
+pub const ACP_EVENT_MODE: str = "mode_updated"
+/// `{session_id, commands}`: every slash command the agent offers.
+pub const ACP_EVENT_COMMANDS: str = "commands_updated"
+/// An [[AcpSessionSnapshot]], after a model or config option changed.
+pub const ACP_EVENT_SESSION: str = "acp_session_update"
+
+priv fn acp_state_payload(session_id: str, key: str, raw_json: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("session_id", session_id)
+    if (try w.field_raw(key, raw_json)) is .Err(_) {
+        w.key(key)
+        w.begin_array()
+        w.end_array()
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Streams the state `change` names to the turn's sink, as it is now.
+priv fn AcpSession.report(s: AcpSession, change: AcpStateChange) needs { EventSink } {
+    let (name, payload) = match change {
+        .Plan => (ACP_EVENT_PLAN, acp_state_payload(s.session_id, "entries", s.last_plan_json))
+        .Mode => (ACP_EVENT_MODE, acp_state_payload(s.session_id, "mode", std.json.encode<str>(s.current_mode)))
+        .Commands => (ACP_EVENT_COMMANDS, acp_state_payload(s.session_id, "commands", s.available_commands_json))
+        .Settings => (ACP_EVENT_SESSION, std.json.encode(s.snapshot()))
+    }
+    EventSink.emit(.ToolOutputDelta { call_id: "acp:${s.session_id}", name: name.clone(), chunk: payload, is_stderr: false })
+}
+
+priv fn AcpSession.report_unreported(mut s: AcpSession) needs { EventSink } {
+    for change in std.mem.take(mut s.unreported) {
+        s.report(change)
+    }
+}
+
+/// [[AcpSession.absorb_state]] for an update no turn is there to report.
+priv fn AcpSession.absorb_quietly(mut s: AcpSession, u: AcpUpdate) {
+    if s.absorb_state(u) is .Some(change) && !s.unreported.contains(change) {
+        s.unreported.push(change)
+    }
+}
+
+/// Every model the agent offers, from its `models` block and its `model` config options, in the
+/// agent's order without repeats. Empty when the agent names none.
+pub fn AcpSession.discovered_models(s: AcpSession) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in s.available_models {
+        push_new_model(mut out, m)
+    }
+    for o in s.config_options {
+        if o.category == "model" {
+            for v in o.values {
+                push_new_model(mut out, v)
+            }
+        }
+    }
+    out
+}
+
+priv fn push_new_model(mut out: Vec<str>, id: str) {
+    if !id.is_empty() && !out.contains(id) {
+        out.push(id.clone())
+    }
+}
+
+pub fn AcpSession.snapshot(s: AcpSession) -> AcpSessionSnapshot {
+    AcpSessionSnapshot {
+        session_id: s.session_id.clone(),
+        mode: s.current_mode.clone(),
+        model: s.current_model.clone(),
+        config_options_json: std.json.encode(s.config_options),
+        plan_json: s.last_plan_json.clone(),
+        commands_json: s.available_commands_json.clone(),
+        available_modes: s.available_modes.clone(),
+        available_models: s.available_models.clone(),
+        supports_images: s.agent_supports_images,
+    }
+}
+
+pub fn AcpSession.close(move s: AcpSession) needs { std.sys.Process } {
+    let AcpSession { rpc, .. } = move s
+    StdioRpc.close(move rpc)
+}
+
+pub fn close_acp_session(handle: u64) needs { std.sys.Process } {
+    if std.hot.try_box_take<AcpSession>(handle) is .Some(s) {
+        AcpSession.close(move s)
+    }
+}
+
+/// Picks the answer to a `session/request_permission`: the narrowest grant when `approve`, the
+/// narrowest refusal otherwise, and `cancelled` when the agent offers neither.
+priv fn acp_permission_result(params_json: str, approve: bool) -> str {
+    let wanted: Vec<str> = if approve { ["allow_once", "allow_always"] } else { ["reject_once", "reject_always"] }
+    let picked = try {
+        acp_permission_option(params_json, wanted)?
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let .Some(option_id) = picked else { return ACP_PERMISSION_CANCELLED }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("outcome")
+    w.begin_object()
+    w.field_str("outcome", "selected")
+    w.field_str("optionId", option_id)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv const ACP_PERMISSION_CANCELLED: str = "{\"outcome\":{\"outcome\":\"cancelled\"}}"
+
+/// The id of the offered option whose kind comes first in `wanted`.
+priv fn acp_permission_option(params_json: str, wanted: Vec<str>) -> Option<str> fails { std.json.Bad } {
+    let options = std.json.Cursor.new(std.bytes.of_str(params_json)).field("options")?
+    let best = wanted.len()
+    let picked = ""
+    while options.next_elem()? is .Some(o) {
+        let kind = o.str_or("kind", "")?
+        for i in 0u64..best {
+            if wanted[i] == kind {
+                best = i
+                picked = o.str_or("optionId", "")?
+                break
+            }
+        }
+    }
+    if best == wanted.len() { .None } else { .Some(picked) }
+}
+
+/// Asks a human about the tool call a `session/request_permission` describes.
+priv fn acp_confirm_permission(params_json: str) -> bool needs { TurnControl } {
+    let (call_id, title, input) = try {
+        let c = std.json.Cursor.new(std.bytes.of_str(params_json))
+        if c.opt_field("toolCall")? is .Some(tc) {
+            (tc.str_or("toolCallId", "")?, tc.str_or("title", "")?, acp_raw_field(tc, "rawInput")?)
+        } else {
+            ("", "", "")
+        }
+    } catch {
+        std.json.Bad { .. } => ("", "", "")
+    }
+    TurnControl.request_confirm(
+        if call_id.is_empty() { "acp-perm-${std.sync.next_unique_id()}" } else { call_id },
+        if title.is_empty() { "acp_permission" } else { title },
+        if input.is_empty() { params_json.clone() } else { input },
+    )
+}
+
+/// Plain text of an ACP content block, or of a list of blocks and tool-call contents.
+priv fn acp_content_text(v: std.json.Value) -> str {
+    if v.get_view("text") is .Some(t) {
+        return t.as_str() ?? ""
+    }
+    if v.get_view("content") is .Some(inner) {
+        return acp_content_text(inner)
+    }
+    let out = ""
+    for i in 0u64..(if v.is_array() { v.len() } else { 0u64 }) {
+        if v.at_view(i) is .Some(item) {
+            let t = acp_content_text(item)
+            if !out.is_empty() && !t.is_empty() {
+                out.push("\n")
+            }
+            out.push(t)
+        }
+    }
+    out
+}
+
+priv fn acp_field_str(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" }
+}
+
+/// A config value as text: strings as they are, anything else as its JSON.
+priv fn acp_value_text(v: std.json.Value) -> str {
+    if v.as_str() is .Some(t) {
+        return t
+    }
+    if v.is_null() { "" } else { v.encode() }
+}
+
+/// Flattens a select option's values, descending into option groups.
+priv fn acp_collect_values(v: std.json.Value, mut values: Vec<str>, mut names: Vec<str>) {
+    for i in 0u64..(if v.is_array() { v.len() } else { 0u64 }) {
+        if v.at_view(i) is .Some(item) {
+            if item.get_view("options") is .Some(group) {
+                acp_collect_values(group, mut values, mut names)
+            } else {
+                let value = if item.get_view("value") is .Some(x) { acp_value_text(x) } else { acp_value_text(item) }
+                let name = acp_field_str(item, "name")
+                names.push(if name.is_empty() { value.clone() } else { name })
+                values.push(value)
+            }
+        }
+    }
+}
+
+/// Reads an ACP `configOptions` array without assuming which options exist.
+priv fn acp_parse_config_options(v: std.json.Value) -> Vec<AcpConfigOptionState> {
+    let out: Vec<AcpConfigOptionState> = []
+    for i in 0u64..(if v.is_array() { v.len() } else { 0u64 }) {
+        if v.at_view(i) is .Some(o) {
+            let id = acp_field_str(o, "id")
+            if !id.is_empty() {
+                let st = AcpConfigOptionState {
+                    id: id,
+                    name: acp_field_str(o, "name"),
+                    category: acp_field_str(o, "category"),
+                    kind: acp_field_str(o, "type"),
+                    current_value: if o.get_view("currentValue") is .Some(c) { acp_value_text(c) } else { "" },
+                }
+                if o.get_view("options") is .Some(opts) {
+                    acp_collect_values(opts, mut st.values, mut st.value_names)
+                }
+                out.push(st)
+            }
+        }
+    }
+    out
+}
+
+/// The offered value `wanted` names, by value or by display name ignoring ASCII case. With nothing
+/// offered, `wanted` itself; `.None` when values are offered and none matches.
+priv fn acp_pick(wanted: str, values: Vec<str>, names: Vec<str>) -> Option<str> {
+    if values.is_empty() || values.contains(wanted) {
+        return .Some(wanted.clone())
+    }
+    for i in 0u64..values.len() {
+        let named = names.get_view(i) is .Some(n) && std.text.eq_ignore_ascii_case(n, wanted)
+        if named || std.text.eq_ignore_ascii_case(values[i], wanted) {
+            return .Some(values[i].clone())
+        }
+    }
+    .None
+}
+
+/// `path` made absolute against `root` and normalized, when it stays strictly inside `root`.
+priv fn acp_fs_path(root: str, path: str) -> Option<str> {
+    if root.is_empty() || path.is_empty() {
+        return .None
+    }
+    let flavor = std.path.host_flavor()
+    let base = std.path.normalize(root)
+    let joined = if std.path.is_abs_in(flavor, path) { path.clone() } else { std.path.join_in(flavor, base, path) }
+    let full = std.path.normalize(joined)
+    if std.path.is_under_in(flavor, full, base) { .Some(full) } else { .None }
+}
+
+/// Whether any existing component of `full` below `base` is a symlink that could lead outside it.
+priv fn acp_fs_crosses_symlink(base: str, full: str) -> bool needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let root = std.path.normalize(base)
+    loop (p: str = full.clone()) {
+        if !std.path.is_under_in(flavor, p, root) {
+            return false
+        }
+        let st: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(p)
+        if st is .Ok(x) && x.kind == .Symlink {
+            return true
+        }
+        let up: Result<str, NotFound> = try std.path.parent_in(flavor, p)
+        match up {
+            .Ok(q) => continue(q)
+            .Err(_) => return false
+        }
+    }
+}
+
+priv fn acp_outside(path: str) -> jsonrpc.RpcError {
+    jsonrpc.RpcError { code: -32602i32, message: "path is outside the session directory: ${path}" }
+}
+
+/// The guarded absolute path an `fs/*` request names, or the error to answer it with.
+priv fn acp_fs_target(root: str, path: str) -> str needs { std.sys.Fs } fails { jsonrpc.RpcError } {
+    let .Some(full) = acp_fs_path(root, path) else {
+        fail acp_outside(path)
+    }
+    if acp_fs_crosses_symlink(root, full) {
+        fail jsonrpc.RpcError { code: -32602i32, message: "path goes through a symlink: ${path}" }
+    }
+    full
+}
+
+priv fn acp_bad_params(what: str) -> jsonrpc.RpcError {
+    jsonrpc.RpcError { code: -32602i32, message: "malformed ${what} params" }
+}
+
+priv fn acp_fs_params(params_json: str) -> AcpFsParams fails { jsonrpc.RpcError } {
+    try {
+        let c = std.json.Cursor.new(std.bytes.of_str(params_json))
+        AcpFsParams {
+            path: c.str_or("path", "")?,
+            content: c.str_or("content", "")?,
+            line: c.opt_i64("line")?,
+            limit: c.opt_i64("limit")?,
+        }
+    } catch {
+        std.json.Bad { .. } => fail acp_bad_params("fs")
+    }
+}
+
+priv fn acp_terminal_params(params_json: str) -> AcpTerminalParams fails { jsonrpc.RpcError } {
+    try {
+        let c = std.json.Cursor.new(std.bytes.of_str(params_json))
+        let p = AcpTerminalParams {
+            terminal_id: c.str_or("terminalId", "")?,
+            command: c.str_or("command", "")?,
+            cwd: c.str_or("cwd", "")?,
+        }
+        if c.opt_field("args")? is .Some(args_v) {
+            let args = args_v
+            while args.next_elem()? is .Some(a) {
+                p.args.push(a.as_str()?)
+            }
+        }
+        p
+    } catch {
+        std.json.Bad { .. } => fail acp_bad_params("terminal")
+    }
+}
+
+priv fn acp_content_result(content: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("content", content)
+    w.end_object()
+    w.finish()
+}
+
+/// Whether the agent may act: when `turn` approves everything, or a human grants it.
+priv fn acp_granted(turn: AcpTurnRequest, method: str, params_json: str) -> bool needs { TurnControl } {
+    turn.auto_approve || (turn.interactive_confirm && TurnControl.request_confirm("acp-${std.sync.next_unique_id()}", method, params_json))
+}
+
+/// Runs a file tool on `machine_id` for the `fs/*` request that named `path`.
+priv fn acp_remote_tool(machine_id: str, tool: str, args_json: str) -> str needs { NodeTunnel } fails { jsonrpc.RpcError } {
+    let params = std.json.encode(RemoteToolReq { id: "acp-fs-${std.sync.next_unique_id()}", name: tool.clone(), args_json: args_json.clone() })
+    try {
+        decode_remote_tool_resp(tool, NodeTunnel.call(machine_id, realtime.TUNNEL_METHOD_TOOL_EXEC, params, ACP_REMOTE_FS_MS)?)?
+    } catch {
+        NodeTunnelError { message } => fail jsonrpc.RpcError { code: -32603i32, message: "tunnel to ${machine_id}: ${message}" }
+        ToolError { message, .. } => fail jsonrpc.RpcError { code: -32603i32, message: "${tool} on ${machine_id}: ${message}" }
+    }
+}
+
+/// The path an `fs/*` request names on another machine, kept inside `root` by its spelling. Symlinks
+/// there are for the node's own confinement to judge.
+priv fn acp_remote_fs_target(root: str, path: str) -> str fails { jsonrpc.RpcError } {
+    let .Some(full) = acp_fs_path(root, path) else { fail acp_outside(path) }
+    full
+}
+
+/// [[acp_fs_read]] of a file on `machine_id`.
+priv fn acp_remote_fs_read(machine_id: str, root: str, params_json: str) -> str needs { NodeTunnel } fails { jsonrpc.RpcError } {
+    let p = acp_fs_params(params_json)?
+    let full = acp_remote_fs_target(root, p.path)?
+    let limit = p.limit ?? 0i64
+    if p.limit is .Some(_) && limit <= 0i64 {
+        return acp_content_result("")
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("path", full)
+    if p.line is .Some(line) && line > 1i64 {
+        w.field_i64("offset", line)
+    }
+    if limit > 0i64 {
+        w.field_i64("limit", limit)
+    }
+    w.end_object()
+    let text = acp_remote_tool(machine_id, "read_file", w.finish())?
+    // The tool keeps the newline that ends a window; ACP counts it as between lines.
+    if limit > 0i64 && text.ends_with("\n") && text.split("\n").len() - 1u64 == limit.to_u64() {
+        text = text[0u64..text.len() - 1u64].clone()
+    }
+    acp_content_result(text)
+}
+
+/// Answers `fs/read_text_file`: the whole file, or `limit` lines from the 1-based `line`.
+priv fn acp_fs_read(root: str, params_json: str) -> str needs { std.sys.Fs } fails { jsonrpc.RpcError } {
+    let p = acp_fs_params(params_json)?
+    let full = acp_fs_target(root, p.path)?
+    let text = try {
+        std.sys.Fs.read_regular_bounded_nofollow(full, ACP_FS_MAX_BYTES)?.to_str()?
+    } catch {
+        std.sys.IoError { .. } => fail jsonrpc.RpcError { code: -32002i32, message: "cannot read ${p.path}" }
+        std.Malformed { .. } => fail jsonrpc.RpcError { code: -32603i32, message: "${p.path} is not UTF-8 text" }
+    }
+    let content = if p.line is .None && p.limit is .None {
+        text
+    } else {
+        let lines = text.split("\n")
+        let first = std.num.max(p.line ?? 1i64, 1i64).to_u64() - 1u64
+        let start = std.num.min(first, lines.len())
+        let want = p.limit ?? std.i64.MAX
+        let end = if want <= 0i64 { start } else { std.num.min(start + std.num.min(want.to_u64(), lines.len()), lines.len()) }
+        std.text.join(lines.slice(start, end), "\n")
+    }
+    acp_content_result(content)
+}
+
+/// Answers `fs/write_text_file` once `turn` grants the write. `machine_id` empty writes here.
+priv fn acp_fs_write(machine_id: str, root: str, params_json: str, turn: AcpTurnRequest) -> str needs { std.sys.Fs, TurnControl, NodeTunnel } fails { jsonrpc.RpcError } {
+    let p = acp_fs_params(params_json)?
+    let full = if machine_id.is_empty() { acp_fs_target(root, p.path)? } else { acp_remote_fs_target(root, p.path)? }
+    if !acp_granted(turn, "fs/write_text_file", params_json) {
+        fail jsonrpc.RpcError { code: -32000i32, message: "write refused: ${p.path}" }
+    }
+    if !machine_id.is_empty() {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("path", full)
+        w.field_str("content", p.content)
+        w.end_object()
+        let _ = acp_remote_tool(machine_id, "write_file", w.finish())?
+        return "null"
+    }
+    let wrote = try {
+        let dir: Result<str, NotFound> = try std.path.parent_in(std.path.host_flavor(), full)
+        if dir is .Ok(d) {
+            std.sys.Fs.make_dir_all(d)?
+        }
+        std.sys.Fs.write_atomic(full, std.bytes.of_str(p.content).view_of())?
+    } catch {
+        std.sys.IoError { .. } => fail jsonrpc.RpcError { code: -32603i32, message: "cannot write ${p.path}" }
+    }
+    let _ = wrote
+    "null"
+}
+
+/// `{exitCode, signal}` for an exit code of [[AcpTerminalBridge]].
+priv fn acp_exit_fields(mut w: std.json.Writer, code: i64) {
+    if code >= 0i64 {
+        w.field_i64("exitCode", code)
+        w.field_null("signal")
+    } else {
+        w.field_null("exitCode")
+        w.field_str("signal", "${0i64 - code}")
+    }
+}
+
+/// The exit code of `terminal_id` if it ended within a moment, `.None` while it runs.
+priv fn acp_terminal_exit(terminal_id: str) -> Option<i64> needs { AcpTerminalBridge } fails { jsonrpc.RpcError } {
+    acp_bridged<Option<i64>>(AcpTerminalBridge.wait_for_exit(terminal_id, ACP_TERMINAL_SLICE_MS))?
+}
+
+priv fn acp_bridged<T>(move res: Result<T, str>) -> T fails { jsonrpc.RpcError } {
+    match move res {
+        .Ok(v) => v
+        .Err(message) => fail jsonrpc.RpcError { code: -32000i32, message: message }
+    }
+}
+
+/// Runs one `terminal/*` request. `.None` means the answer comes later, from [[AcpSession.answer_waits]].
+/// Starting a command needs the same grant as writing a file. The bridge has no place for the agent's
+/// `env` and `outputByteLimit`, so those are ignored.
+priv fn AcpSession.serve_terminal(mut s: AcpSession, req: jsonrpc.Request, params: str, turn: AcpTurnRequest) -> Option<str> needs { TurnControl, AcpTerminalBridge } fails { jsonrpc.RpcError } {
+    let p = acp_terminal_params(params)?
+    if req.method == "terminal/create" {
+        if p.command.is_empty() {
+            fail acp_bad_params("terminal")
+        }
+        if !acp_granted(turn, req.method, params) {
+            fail jsonrpc.RpcError { code: -32000i32, message: "command refused: ${p.command}" }
+        }
+        let id = acp_bridged<str>(AcpTerminalBridge.create(p.command, p.args.view_of(), if p.cwd.is_empty() { s.cwd } else { p.cwd }))?
+        s.terminals.push(id.clone())
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("terminalId", id)
+        w.end_object()
+        return .Some(w.finish())
+    }
+    if !s.terminals.contains(p.terminal_id) {
+        fail jsonrpc.RpcError { code: -32602i32, message: "no terminal ${p.terminal_id} in this session" }
+    }
+    match req.method {
+        "terminal/output" => {
+            let (output, truncated, exit) = acp_bridged<(str, bool, Option<i64>)>(AcpTerminalBridge.output(p.terminal_id))?
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("output", output)
+            w.field_bool("truncated", truncated)
+            if exit is .Some(code) {
+                w.key("exitStatus")
+                w.begin_object()
+                acp_exit_fields(mut w, code)
+                w.end_object()
+            }
+            w.end_object()
+            .Some(w.finish())
+        }
+        "terminal/wait_for_exit" => {
+            s.waits.push(AcpTerminalWait { request: req.id.clone(), terminal_id: p.terminal_id })
+            .None
+        }
+        "terminal/kill" => {
+            acp_bridged<()>(AcpTerminalBridge.kill(p.terminal_id))?
+            .Some("{}")
+        }
+        "terminal/release" => {
+            acp_bridged<()>(AcpTerminalBridge.release(p.terminal_id))?
+            s.terminals.retain({ id => id != p.terminal_id })
+            .Some("{}")
+        }
+        _ => fail acp_unsupported(req.method)
+    }
+}
+
+/// Answers the waits whose terminal has ended. The turn calls this between messages, so the agent can
+/// still kill a command it waits for, and an abort is still seen.
+priv fn AcpSession.answer_waits(mut s: AcpSession) needs { AcpTerminalBridge } {
+    for wait in std.mem.take(mut s.waits) {
+        let ended: Result<Option<i64>, jsonrpc.RpcError> = try acp_terminal_exit(wait.terminal_id)
+        match ended {
+            .Ok(.Some(code)) => {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                acp_exit_fields(mut w, code)
+                w.end_object()
+                s.rpc.reply(wait.request, w.finish())
+            }
+            .Ok(.None) => s.waits.push(AcpTerminalWait { request: wait.request.clone(), terminal_id: wait.terminal_id.clone() })
+            .Err(e) => s.rpc.reply_error(wait.request, e.code, e.message)
+        }
+    }
+}
+
+/// Releases what the agent left open, so no command outlives the turn that approved it.
+priv fn AcpSession.end_terminals(mut s: AcpSession) needs { AcpTerminalBridge } {
+    for wait in std.mem.take(mut s.waits) {
+        s.rpc.reply_error(wait.request, -32000i32, "the turn ended")
+    }
+    for id in std.mem.take(mut s.terminals) {
+        // A terminal the bridge no longer knows is already gone.
+        let _ = AcpTerminalBridge.release(id)
+    }
+}
+
+priv fn acp_unsupported(method: str) -> jsonrpc.RpcError {
+    jsonrpc.RpcError { code: -32601i32, message: "method not supported by falq: ${method}" }
+}
+
+/// Runs an agent-to-client request of the turn `turn`. Whatever changes something needs its approval, or
+/// that of a human when it is interactive.
+priv fn AcpSession.serve(mut s: AcpSession, req: jsonrpc.Request, turn: AcpTurnRequest) -> Option<str> needs { std.sys.Fs, TurnControl, NodeTunnel, AcpTerminalBridge } fails { jsonrpc.RpcError } {
+    let params = req.params ?? "{}"
+    if req.method == "session/request_permission" {
+        return .Some(acp_permission_result(params, turn.auto_approve || (turn.interactive_confirm && acp_confirm_permission(params))))
+    }
+    if s.client_terminal && AcpTerminalBridge.is_enabled() && req.method.starts_with("terminal/") {
+        return s.serve_terminal(req, params, turn)?
+    }
+    if s.client_fs && turn.allow_client_fs {
+        if req.method == "fs/read_text_file" {
+            return .Some(if s.machine_id.is_empty() { acp_fs_read(s.cwd, params)? } else { acp_remote_fs_read(s.machine_id, s.cwd, params)? })
+        }
+        if req.method == "fs/write_text_file" {
+            return .Some(acp_fs_write(s.machine_id, s.cwd, params, turn)?)
+        }
+    }
+    fail acp_unsupported(req.method)
+}
+
+/// Answers a request that came in while a turn runs.
+priv fn AcpSession.answer(mut s: AcpSession, req: jsonrpc.Request, turn: AcpTurnRequest) needs { std.sys.Fs, TurnControl, NodeTunnel, AcpTerminalBridge } {
+    let served: Result<Option<str>, jsonrpc.RpcError> = try s.serve(req, turn)
+    match served {
+        .Ok(.Some(result)) => s.rpc.reply(req.id, result)
+        .Ok(.None) => {}
+        .Err(e) => s.rpc.reply_error(req.id, e.code, e.message)
+    }
+}
+
+/// Answers a request no turn is there to approve.
+priv fn refuse_agent_request(mut rpc: StdioRpc, req: jsonrpc.Request) {
+    if req.method == "session/request_permission" {
+        rpc.reply(req.id, acp_permission_result(req.params ?? "{}", false))
+    } else {
+        let e = acp_unsupported(req.method)
+        rpc.reply_error(req.id, e.code, e.message)
+    }
+}
+
+priv fn acp_request(mut rpc: StdioRpc, method: str, params_json: str) -> jsonrpc.Id fails { LlmError } {
+    try {
+        rpc.request(method, params_json)?
+    } catch {
+        jsonrpc.Error { message, .. } => fail LlmError { status: 0u64, message: "acp ${method}: ${message}" }
+    }
+}
+
+priv fn acp_session_params(cwd: str, session_id: str, mcp_servers_json: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if !session_id.is_empty() {
+        w.field_str("sessionId", session_id)
+    }
+    w.field_str("cwd", cwd)
+    let raw_mcp = if mcp_servers_json.trim().starts_with("[") { mcp_servers_json.clone() } else { "[]" }
+    if (try w.field_raw("mcpServers", raw_mcp)) is .Err(_) {
+        w.key("mcpServers")
+        w.begin_array()
+        w.end_array()
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Waits for the response to `id` while setting up or reconfiguring the session. Settings, plan, and
+/// command updates are kept; any other notification is dropped.
+priv fn AcpSession.await_setup(mut s: AcpSession, id: jsonrpc.Id, deadline: u64) -> str needs { std.sys.Clock, TurnAbort, TurnControl } fails { LlmError } {
+    loop {
+        if std.sys.Clock.now() >= deadline {
+            s.healthy = false
+            fail LlmError { status: 504u64, message: "acp agent timed out while starting: ${s.rpc.log_tail()}" }
+        }
+        if TurnAbort.requested() || TurnControl.is_cancelled() {
+            fail LlmError { status: 499u64, message: "turn cancelled" }
+        }
+        match s.rpc.poll(ACP_POLL_MS) {
+            .Idle => {}
+            .Closed { reason } => {
+                s.healthy = false
+                fail LlmError { status: 502u64, message: "acp agent closed: ${reason}" }
+            }
+            .Message { message } => match message {
+                .Request { request } => refuse_agent_request(mut s.rpc, request)
+                .Notification { notification } => if notification.method == "session/update" {
+                    if s.decode_update(notification.params ?? "{}", true) is .Some(u) {
+                        s.absorb_quietly(u)
+                    }
+                }
+                .Response { response } => if response.id == id {
+                    match response.outcome {
+                        .Result { raw } => return raw
+                        .Error { error } => fail LlmError { status: 500u64, message: "acp ${error.code}: ${error.message}" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Sends one setup request and waits for its result.
+priv fn AcpSession.call(mut s: AcpSession, method: str, params_json: str, deadline: u64) -> str needs { std.sys.Clock, TurnAbort, TurnControl } fails { LlmError } {
+    let id = acp_request(mut s.rpc, method, params_json)?
+    s.await_setup(id, deadline)?
+}
+
+/// Initializes the agent and opens a session, resuming `req.session_id` when the agent still has it.
+priv fn AcpSession.handshake(mut s: AcpSession, req: AcpTurnRequest) needs { std.sys.Clock, TurnAbort, TurnControl, NodeTunnel, AcpTerminalBridge } fails { LlmError } {
+    let deadline = std.sys.Clock.now() + ACP_START_MS * 1000000u64
+    s.client_fs = req.allow_client_fs && !req.launch.cwd.is_empty() && (s.machine_id.is_empty() || NodeTunnel.is_attached(s.machine_id))
+    s.client_terminal = AcpTerminalBridge.is_enabled()
+    let init_raw = s.call(
+        "initialize",
+        "{\"protocolVersion\":${ACP_PROTOCOL_VERSION},\"clientCapabilities\":{\"fs\":{\"readTextFile\":${s.client_fs},\"writeTextFile\":${s.client_fs}},\"terminal\":${s.client_terminal}},\"clientInfo\":{\"name\":\"falq\",\"title\":\"Falq\",\"version\":\"0.1.0\"}}",
+        deadline,
+    )?
+    let init = try {
+        acp_parse_initialize(init_raw)?
+    } catch {
+        std.json.Bad { .. } => fail LlmError { status: 502u64, message: "acp agent sent a malformed initialize result" }
+    }
+    if init.protocol_version < ACP_PROTOCOL_VERSION {
+        fail LlmError { status: 502u64, message: "acp agent speaks protocol ${init.protocol_version}, falq requires >= ${ACP_PROTOCOL_VERSION}" }
+    }
+    s.agent_supports_images = init.images
+    if init.load_session && !req.session_id.is_empty() {
+        s.session_id = req.session_id.clone()
+        let loaded: Result<str, LlmError> = try s.call("session/load", acp_session_params(req.launch.cwd, req.session_id, req.mcp_servers_json), deadline)
+        match loaded {
+            .Ok(raw) => {
+                s.absorb_session(raw)
+                return
+            }
+            .Err(e) => if e.status != 500u64 {
+                fail e
+            }
+        }
+        s.session_id = ""
+    }
+    let raw = s.call("session/new", acp_session_params(req.launch.cwd, "", req.mcp_servers_json), deadline)?
+    let opened = try {
+        std.json.Value.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => fail LlmError { status: 502u64, message: "acp agent sent a malformed session/new result" }
+    }
+    let sid = acp_field_str(opened, "sessionId")
+    if sid.is_empty() {
+        fail LlmError { status: 502u64, message: "acp agent returned no session id" }
+    }
+    s.session_id = sid
+    s.absorb_session(raw)
+}
+
+/// Takes the modes, models, and config options a `session/new` or `session/load` result advertises.
+priv fn AcpSession.absorb_session(mut s: AcpSession, raw: str) {
+    let v = try {
+        std.json.Value.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => return
+    }
+    if v.get_view("modes") is .Some(m) && m.is_object() {
+        let ids: Vec<str> = []
+        let names: Vec<str> = []
+        if m.get_view("availableModes") is .Some(list) {
+            for i in 0u64..(if list.is_array() { list.len() } else { 0u64 }) {
+                if list.at_view(i) is .Some(it) {
+                    ids.push(acp_field_str(it, "id"))
+                    names.push(acp_field_str(it, "name"))
+                }
+            }
+        }
+        s.available_modes = ids
+        s.mode_names = names
+        s.current_mode = acp_field_str(m, "currentModeId")
+    }
+    if v.get_view("models") is .Some(m) && m.is_object() {
+        s.models_api = true
+        let ids: Vec<str> = []
+        if m.get_view("availableModels") is .Some(list) {
+            for i in 0u64..(if list.is_array() { list.len() } else { 0u64 }) {
+                if list.at_view(i) is .Some(it) {
+                    ids.push(acp_field_str(it, "modelId"))
+                }
+            }
+        }
+        s.available_models = ids
+        s.current_model = acp_field_str(m, "currentModelId")
+    }
+    if v.get_view("configOptions") is .Some(opts) && opts.is_array() {
+        s.replace_config_options(acp_parse_config_options(opts))
+    }
+}
+
+/// Adopts the agent's full option list, and the model and mode its `model` and `mode` options hold.
+priv fn AcpSession.replace_config_options(mut s: AcpSession, move opts: Vec<AcpConfigOptionState>) {
+    for o in opts {
+        if o.category == "model" {
+            s.current_model = o.current_value.clone()
+        } else if o.category == "mode" {
+            s.current_mode = o.current_value.clone()
+        }
+    }
+    s.config_options = opts
+}
+
+/// Records that the option `id` now holds `value`.
+priv fn AcpSession.note_value(mut s: AcpSession, id: str, value: str) {
+    for o in mut s.config_options {
+        if o.id == id {
+            o.current_value = value.clone()
+            if o.category == "model" {
+                s.current_model = value.clone()
+            } else if o.category == "mode" {
+                s.current_mode = value.clone()
+            }
+        }
+    }
+}
+
+/// Records a mode or model change the agent announced, in its option list too.
+priv fn AcpSession.note_category(mut s: AcpSession, category: str, value: str) {
+    for o in mut s.config_options {
+        if o.category == category {
+            o.current_value = value.clone()
+        }
+    }
+    if category == "model" {
+        s.current_model = value.clone()
+    } else {
+        s.current_mode = value.clone()
+    }
+}
+
+/// The option whose id is `key`, else the first whose category is `key`.
+priv fn AcpSession.find_option(s: AcpSession, key: str) -> Option<AcpConfigOptionState> {
+    for o in s.config_options {
+        if o.id == key {
+            return .Some(o.clone())
+        }
+    }
+    for o in s.config_options {
+        if o.category == key {
+            return .Some(o.clone())
+        }
+    }
+    .None
+}
+
+/// Sets option `o` to `value` through `session/set_config_option`, unless it already holds it.
+priv fn AcpSession.set_config(mut s: AcpSession, o: AcpConfigOptionState, value: str, deadline: u64) needs { std.sys.Clock, TurnAbort, TurnControl } fails { LlmError } {
+    if o.current_value == value {
+        return
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("sessionId", s.session_id)
+    w.field_str("configId", o.id)
+    if o.kind == "boolean" && (value == "true" || value == "false") {
+        w.field_bool("value", value == "true")
+    } else {
+        w.field_str("value", value)
+    }
+    w.end_object()
+    let raw = s.call("session/set_config_option", w.finish(), deadline)?
+    s.note_value(o.id, value)
+    let echoed = try {
+        std.json.Value.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => return
+    }
+    if echoed.get_view("configOptions") is .Some(opts) && opts.is_array() {
+        s.replace_config_options(acp_parse_config_options(opts))
+    }
+}
+
+/// Calls an optional setter such as `session/set_mode`; false when the agent refused or lacks it.
+priv fn AcpSession.call_optional(mut s: AcpSession, method: str, key: str, value: str, deadline: u64) -> bool needs { std.sys.Clock, TurnAbort, TurnControl } fails { LlmError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("sessionId", s.session_id)
+    w.field_str(key, value)
+    w.end_object()
+    let res: Result<str, LlmError> = try s.call(method, w.finish(), deadline)
+    match res {
+        .Ok(_) => true
+        .Err(e) => if e.status == 500u64 { false } else { fail e }
+    }
+}
+
+/// Brings the live session to the turn's model, mode, and config overrides, sending only what differs
+/// from what the agent last reported. Runs on every turn, fresh or reused.
+priv fn AcpSession.sync_options(mut s: AcpSession, req: AcpTurnRequest, deadline: u64) needs { std.sys.Clock, TurnAbort, TurnControl } fails { LlmError } {
+    if !req.model.is_empty() {
+        if s.find_option("model") is .Some(o) {
+            let value = acp_pick(req.model, o.values, o.value_names) ?? req.model.clone()
+            s.set_config(o, value, deadline)?
+        } else if s.models_api && s.current_model != req.model {
+            if s.call_optional("session/set_model", "modelId", req.model, deadline)? {
+                s.current_model = req.model.clone()
+            }
+        }
+    }
+    if !req.interaction_mode.is_empty() {
+        if s.find_option("mode") is .Some(o) {
+            if acp_pick(req.interaction_mode, o.values, o.value_names) is .Some(value) {
+                s.set_config(o, value, deadline)?
+            }
+        } else if !s.available_modes.is_empty() {
+            if acp_pick(req.interaction_mode, s.available_modes, s.mode_names) is .Some(mode) && mode != s.current_mode {
+                if s.call_optional("session/set_mode", "modeId", mode, deadline)? {
+                    s.current_mode = mode
+                }
+            }
+        }
+    }
+    for key in req.config_overrides.keys_view() {
+        let wanted = req.config_overrides.get_cloned_str(key) ?? ""
+        if s.find_option(key) is .Some(o) && acp_pick(wanted, o.values, o.value_names) is .Some(value) {
+            s.set_config(o, value, deadline)?
+        }
+    }
+}
+
+/// Starts `req.launch` on this machine and opens a session with it.
+pub fn AcpSession.start(req: AcpTurnRequest) -> AcpSession needs { std.sys.Process, std.sys.Clock, TurnAbort, TurnControl, NodeTunnel, AcpTerminalBridge } fails { LlmError } {
+    let launch = req.launch.clone()
+    let overrides = launch.env ?? []
+    launch.env = .Some(merge_child_env(req.base_env.view_of(), overrides.view_of()))
+    let rpc = try {
+        StdioRpc.spawn(launch)?
+    } catch {
+        std.sys.IoError { .. } => fail LlmError { status: 0u64, message: "failed to start acp agent '${req.launch.program}'; is it installed and on PATH?" }
+    }
+    AcpSession.start_on(move rpc, req)?
+}
+
+/// Opens a session with the agent already running behind `rpc`, wherever that is. Closes `rpc` when
+/// the agent refuses. `machine_id` names another machine the agent runs on; its `fs/*` requests go to that
+/// machine through [[NodeTunnel]], and are not offered while no tunnel is attached.
+pub fn AcpSession.start_on(move rpc: StdioRpc, req: AcpTurnRequest, machine_id: str = "") -> AcpSession needs { std.sys.Process, std.sys.Clock, TurnAbort, TurnControl, NodeTunnel, AcpTerminalBridge } fails { LlmError } {
+    let s = AcpSession {
+        rpc: move rpc,
+        session_id: "",
+        cwd: req.launch.cwd.clone(),
+        machine_id: machine_id.clone(),
+        running: std.BTreeMap.new(),
+    }
+    let opened: Result<(), LlmError> = try s.handshake(req)
+    if opened is .Err(e) {
+        AcpSession.close(move s)
+        fail e
+    }
+    s
+}
+
+/// Whether the agent can take another prompt in `cwd` on `machine_id`.
+priv fn AcpSession.usable(mut s: AcpSession, cwd: str, machine_id: str) -> bool {
+    if !s.healthy || s.cwd != cwd || s.machine_id != machine_id {
+        return false
+    }
+    // Whatever arrived between turns belongs to no turn, except the agent's settings and plan; a
+    // closed pipe means the process is gone.
+    loop {
+        match s.rpc.poll(0u64) {
+            .Idle => return true
+            .Closed { .. } => return false
+            .Message { message } => match message {
+                .Request { request } => refuse_agent_request(mut s.rpc, request)
+                .Notification { notification } => if notification.method == "session/update" {
+                    if s.decode_update(notification.params ?? "{}", false) is .Some(u) {
+                        s.absorb_quietly(u)
+                    }
+                }
+                .Response { .. } => {}
+            }
+        }
+    }
+}
+
+/// The update in `params_json` when it is for this session; `any_session` also takes one sent before
+/// the session id is known.
+priv fn AcpSession.decode_update(s: AcpSession, params_json: str, any_session: bool) -> Option<AcpUpdate> {
+    let (session_id, update) = try {
+        acp_parse_update(params_json)?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    if session_id != s.session_id && !(any_session && s.session_id.is_empty()) {
+        return .None
+    }
+    .Some(update)
+}
+
+/// Keeps a settings, plan, or commands update on the session and says what it changed. `.None` for
+/// any other kind.
+priv fn AcpSession.absorb_state(mut s: AcpSession, u: AcpUpdate) -> Option<AcpStateChange> {
+    match u.kind {
+        "plan" => {
+            s.last_plan_json = if u.entries_json.is_empty() { "[]" } else { u.entries_json.clone() }
+            .Some(.Plan)
+        }
+        "available_commands_update" => {
+            s.available_commands_json = if u.commands_json.is_empty() { "[]" } else { u.commands_json.clone() }
+            .Some(.Commands)
+        }
+        "current_mode_update" => {
+            if !u.mode_id.is_empty() {
+                s.note_category("mode", u.mode_id)
+            }
+            .Some(.Mode)
+        }
+        "current_model_update" => {
+            if !u.model_id.is_empty() {
+                s.note_category("model", u.model_id)
+            }
+            .Some(.Settings)
+        }
+        "config_option_update" => {
+            if u.config_options.is_array() {
+                s.replace_config_options(acp_parse_config_options(u.config_options))
+            }
+            .Some(.Settings)
+        }
+        _ => .None
+    }
+}
+
+priv fn AcpSession.on_update(mut s: AcpSession, params_json: str, mut text: str) needs { EventSink } {
+    let .Some(u) = s.decode_update(params_json, false) else { return }
+    if s.absorb_state(u) is .Some(change) {
+        s.report(change)
+        return
+    }
+    match u.kind {
+        "agent_message_chunk" => {
+            if !u.text.is_empty() {
+                text.push(u.text)
+                EventSink.emit(.TextDelta { text: u.text.clone() })
+            }
+        }
+        "agent_thought_chunk" => {
+            if !u.text.is_empty() {
+                EventSink.emit(.ThinkingDelta { text: u.text.clone() })
+            }
+        }
+        "tool_call" => {
+            let name = if u.title.is_empty() { "tool" } else { u.title.clone() }
+            if !text.is_empty() && !text.ends_with("\n") {
+                text.push("\n\n")
+            }
+            s.running.insert(u.call_id.clone(), name.clone())
+            EventSink.emit(.ToolStarted {
+                call_id: u.call_id.clone(),
+                name: name.clone(),
+                args_json: if u.input_json.is_empty() { "{}" } else { u.input_json.clone() },
+            })
+            s.finish_tool(u)
+        }
+        "tool_call_update" => s.finish_tool(u)
+        _ => {}
+    }
+}
+
+priv fn AcpSession.finish_tool(mut s: AcpSession, u: AcpUpdate) needs { EventSink } {
+    if u.status != "completed" && u.status != "failed" {
+        return
+    }
+    if s.running.get_cloned(u.call_id) is .Some(name) {
+        let _ = s.running.remove(u.call_id)
+        EventSink.emit(.ToolFinished {
+            call_id: u.call_id.clone(),
+            name: name,
+            output: u.text.clone(),
+            blocked: false,
+        })
+    }
+}
+
+/// The `session/prompt` params: the text, then one content block per attachment.
+priv fn AcpSession.prompt_params(s: AcpSession, req: AcpTurnRequest) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("sessionId", s.session_id)
+    w.key("prompt")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", req.prompt)
+    w.end_object()
+    for a in req.attachments {
+        let name = if a.blob_id.is_empty() { a.filename.clone() } else { a.blob_id.clone() }
+        let uri = "blob://${name}"
+        w.begin_object()
+        if a.base64_data.is_empty() {
+            w.field_str("type", "resource_link")
+            w.field_str("uri", uri)
+            w.field_str("name", if a.filename.is_empty() { name } else { a.filename.clone() })
+            w.field_str("mimeType", a.mime_type)
+        } else if a.mime_type.starts_with("image/") && s.agent_supports_images {
+            w.field_str("type", "image")
+            w.field_str("data", a.base64_data)
+            w.field_str("mimeType", a.mime_type)
+        } else {
+            w.field_str("type", "resource")
+            w.key("resource")
+            w.begin_object()
+            w.field_str("uri", uri)
+            w.field_str("mimeType", a.mime_type)
+            w.field_str("blob", a.base64_data)
+            w.end_object()
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Runs one turn. On abort or timeout the agent gets `session/cancel` and a short grace period;
+/// if it does not finish in time the session is left unusable. Terminals the agent left open end with the turn.
+pub fn AcpSession.prompt(mut s: AcpSession, req: AcpTurnRequest) -> ExternalTurnResult needs { std.sys.Clock, std.sys.Fs, EventSink, TurnAbort, TurnControl, NodeTunnel, AcpTerminalBridge } fails { LlmError } {
+    let ran: Result<ExternalTurnResult, LlmError> = try s.run_prompt(req)
+    s.end_terminals()
+    match ran {
+        .Ok(out) => out
+        .Err(e) => fail e
+    }
+}
+
+priv fn AcpSession.run_prompt(mut s: AcpSession, req: AcpTurnRequest) -> ExternalTurnResult needs { std.sys.Clock, std.sys.Fs, EventSink, TurnAbort, TurnControl, NodeTunnel, AcpTerminalBridge } fails { LlmError } {
+    s.sync_options(req, std.sys.Clock.now() + ACP_START_MS * 1000000u64)?
+    s.report_unreported()
+    s.running.clear()
+    let id = acp_request(mut s.rpc, "session/prompt", s.prompt_params(req))?
+    let text = ""
+    let deadline = std.sys.Clock.now() + req.timeout_ms * 1000000u64
+    let stopping: Option<LlmError> = .None
+    let grace_end = 0u64
+    loop {
+        let now = std.sys.Clock.now()
+        if stopping is .Some(why) {
+            if now >= grace_end {
+                s.healthy = false
+                fail why.clone()
+            }
+        } else {
+            let aborted = TurnAbort.requested() || TurnControl.is_cancelled()
+            if aborted || now >= deadline {
+                stopping = .Some(if aborted {
+                    LlmError { status: 499u64, message: "turn cancelled" }
+                } else {
+                    LlmError { status: 504u64, message: "acp turn timed out after ${req.timeout_ms} ms" }
+                })
+                grace_end = now + ACP_CANCEL_GRACE_MS * 1000000u64
+                let cancel = std.json.Writer.new()
+                cancel.begin_object()
+                cancel.field_str("sessionId", s.session_id)
+                cancel.end_object()
+                if (try s.rpc.notify("session/cancel", cancel.finish())) is .Err(_) {
+                    grace_end = now
+                }
+            }
+        }
+        s.answer_waits()
+        match s.rpc.poll(if s.waits.is_empty() { ACP_POLL_MS } else { ACP_TERMINAL_SLICE_MS }) {
+            .Idle => {}
+            .Closed { reason } => {
+                s.healthy = false
+                fail stopping ?? LlmError { status: 502u64, message: "acp agent closed: ${reason}" }
+            }
+            .Message { message } => match message {
+                .Notification { notification } => if notification.method == "session/update" {
+                    s.on_update(notification.params ?? "{}", mut text)
+                }
+                .Request { request } => if stopping is .Some(_) && request.method == "session/request_permission" {
+                    s.rpc.reply(request.id, ACP_PERMISSION_CANCELLED)
+                } else if stopping is .Some(_) && request.method == "terminal/create" {
+                    s.rpc.reply_error(request.id, -32000i32, "the turn was cancelled")
+                } else {
+                    s.answer(request, req)
+                }
+                .Response { response } => if response.id == id {
+                    return s.finish_turn(response, text, stopping)?
+                }
+            }
+        }
+    }
+}
+
+priv fn AcpSession.finish_turn(s: AcpSession, resp: jsonrpc.Response, text: str, stopping: Option<LlmError>) -> ExternalTurnResult needs { EventSink } fails { LlmError } {
+    if stopping is .Some(why) {
+        fail why.clone()
+    }
+    let raw = match resp.outcome {
+        .Result { raw } => raw.clone()
+        .Error { error } => fail LlmError { status: 500u64, message: "acp ${error.code}: ${error.message}" }
+    }
+    let (stop_reason, usage) = try {
+        acp_parse_prompt_result(raw)?
+    } catch {
+        std.json.Bad { .. } => ("", TokenUsage {})
+    }
+    if stop_reason == "cancelled" {
+        fail LlmError { status: 499u64, message: "turn cancelled" }
+    }
+    if stop_reason == "refusal" && text.is_empty() {
+        fail LlmError { status: 500u64, message: "acp agent refused the prompt" }
+    }
+    EventSink.emit(.TurnFinished { text: text.clone(), steps: 1u64, usage: usage })
+    ExternalTurnResult {
+        text: text.clone(),
+        provider_session_id: s.session_id.clone(),
+        usage: usage,
+        exit_code: 0i64,
+    }
+}
+
+/// Runs one turn on the thread's live agent, starting or restarting the process when needed, and
+/// keeps a healthy session for the next turn. A reused session is first brought to the turn's model,
+/// mode, and config overrides. The agent is offered no terminals; see [[run_acp_turn_with_terminals]].
+pub fn run_acp_turn(req: AcpTurnRequest) -> ExternalTurnResult needs { std.sys.Process, std.sys.Clock, std.sys.Fs, EventSink, TurnAbort, TurnControl, AcpSessions } fails { LlmError } {
+    provide { AcpTerminalBridge.None } { run_acp_turn_with_terminals(req)? }
+}
+
+/// [[run_acp_turn]] whose agent may also run commands through [[AcpTerminalBridge]].
+pub fn run_acp_turn_with_terminals(req: AcpTurnRequest) -> ExternalTurnResult needs { std.sys.Process, std.sys.Clock, std.sys.Fs, EventSink, TurnAbort, TurnControl, AcpSessions, AcpTerminalBridge } fails { LlmError } {
+    provide { NodeTunnel.None } { run_acp_turn_on(req, "", { => AcpSession.start(req)? })? }
+}
+
+/// [[run_acp_turn]] with the agent running on `machine_id`, its stdio carried by
+/// [[RemoteProcTransport]] and its file requests by [[NodeTunnel]]. `req.launch.cwd` is a path on that
+/// machine. It is offered no terminals: [[AcpTerminalBridge]] would run its commands on this one.
+pub fn run_remote_acp_turn(machine_id: str, req: AcpTurnRequest) -> ExternalTurnResult needs { std.sys.Process, std.sys.Clock, std.sys.Fs, EventSink, TurnAbort, TurnControl, AcpSessions, RemoteProcTransport, NodeTunnel } fails { LlmError } {
+    provide { AcpTerminalBridge.None } {
+        run_acp_turn_on(req, machine_id, { =>
+            let rpc = try {
+                StdioRpc.from_channel(req.launch.program, RemoteProcTransport.open(machine_id, req.launch)?)?
+            } catch {
+                NodeTunnelError { message } => fail LlmError { status: 0u64, message: "failed to start acp agent '${req.launch.program}' on '${machine_id}': ${message}" }
+            }
+            AcpSession.start_on(move rpc, req, machine_id)?
+        })?
+    }
+}
+
+priv fn run_acp_turn_on(
+    req: AcpTurnRequest,
+    machine_id: str,
+    start: () -> AcpSession fails E,
+) -> ExternalTurnResult needs { std.sys.Process, std.sys.Clock, std.sys.Fs, EventSink, TurnAbort, TurnControl, AcpSessions, NodeTunnel, AcpTerminalBridge } fails { LlmError, E } {
+    let held = AcpSessions.checkout(req.thread_id, req.harness)
+    if held is .Some(h) {
+        let ok = std.hot.try_with_box_mut<AcpSession, bool>(h, { mut s => s.usable(req.launch.cwd, machine_id) }) ?? false
+        if !ok {
+            close_acp_session(h)
+            held = .None
+        }
+    }
+    let handle = match held {
+        .Some(h) => h
+        .None => {
+            let started = start()?
+            match std.hot.try_box_new_shared<AcpSession>(move started) {
+                .Ok(h) => h
+                .Err(back) => {
+                    AcpSession.close(move back)
+                    fail LlmError { status: 0u64, message: "too many live acp sessions" }
+                }
+            }
+        }
+    }
+    let ran = std.hot.try_with_box_mut<AcpSession, (Result<ExternalTurnResult, LlmError>, bool)>(handle, { mut s =>
+        let res: Result<ExternalTurnResult, LlmError> = try s.prompt(req)
+        (res, s.healthy)
+    })
+    let (res, healthy) = ran ?? (.Err(LlmError { status: 0u64, message: "acp session is gone" }), false)
+    if healthy {
+        AcpSessions.checkin(req.thread_id, req.harness, handle)
+    } else {
+        close_acp_session(handle)
+    }
+    match res {
+        .Ok(out) => out
+        .Err(e) => fail e
+    }
+}

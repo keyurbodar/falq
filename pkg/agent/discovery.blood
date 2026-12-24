@@ -1,0 +1,326 @@
+/// Layered workspace discovery: `AGENTS.md`/`CLAUDE.md` from the repo root down to the working
+/// directory with `@import` expansion, glob-scoped `.falq/rules` / `.agents/rules`, and `mcp.json`
+/// merged across the home, project and explicit layers.
+namespace agent
+
+/// Upper bound on the instructions text handed to the model, in bytes.
+priv const LAYERED_INSTRUCTIONS_CAP: u64 = 24576u64
+/// How many directories the walk up from `cwd` visits when no `.git` stops it sooner.
+priv const MAX_WALK_UP_LEVELS: u64 = 8u64
+priv const TRUNCATION_MARKER: str = "\n... (truncated)"
+
+/// One rule file from `.falq/rules` or `.agents/rules`. `globs` scopes it to matching files;
+/// `always` (or no globs at all) includes it unconditionally.
+@derive(std.Json, Eq, Show)
+pub struct WorkspaceRule {
+    pub name: str
+    pub path: str
+    pub globs: Vec<str> = []
+    pub always: bool = false
+    pub body: str
+}
+
+@derive(Copy, std.Json)
+priv struct McpDisabledWire { pub disabled: bool = false }
+
+@derive(std.Json)
+priv struct McpLayerWire { pub mcpServers: Map<str, McpDisabledWire> = Map.new() }
+
+priv fn read_discovery_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+/// Whether normalized `p` is `root` or lies beneath it.
+priv fn is_within(root: str, p: str) -> bool {
+    p == root || std.path.is_under_in(std.path.host_flavor(), p, root)
+}
+
+priv fn expand_imports_rec(content: str, base_dir: str, root: str, depth: u64, max_depth: u64, mut visited: Set<str>) -> str needs { std.sys.Fs } {
+    let out = ""
+    let first = true
+    for line in content.split("\n") {
+        if !first {
+            out.push("\n")
+        }
+        first = false
+        let trimmed = line.trim()
+        if !trimmed.starts_with("@import ") {
+            out.push(line)
+            continue
+        }
+        let rel = trimmed[8u64..trimmed.len()].trim()
+        if rel.is_empty() {
+            out.push(line)
+            continue
+        }
+        let target = std.path.normalize(std.path.join(base_dir, rel))
+        if !is_within(root, target) {
+            out.push("<!-- @import ${rel}: outside the workspace -->")
+            continue
+        }
+        if depth >= max_depth {
+            out.push("<!-- @import ${rel}: too deeply nested -->")
+            continue
+        }
+        if visited.contains(target) {
+            out.push("<!-- @import ${rel}: already included -->")
+            continue
+        }
+        let .Some(text) = read_discovery_text(target) else {
+            out.push("<!-- @import ${rel}: not found -->")
+            continue
+        }
+        visited.insert(target.clone())
+        let dir = std.path.parent(target) ?? ""
+        out.push(expand_imports_rec(text.trim(), dir, root, depth + 1u64, max_depth, mut visited))
+    }
+    out
+}
+
+/// Replaces each standalone `@import <rel_path>` line with the file at `<base_dir>/<rel_path>`,
+/// recursively up to `max_depth`. An import that escapes `root_dir`, repeats a file already
+/// included, or is missing becomes an HTML comment saying why.
+pub fn expand_at_imports(content: str, base_dir: str, root_dir: str, max_depth: u64 = 3u64) -> str needs { std.sys.Fs } {
+    let root = std.path.normalize(root_dir)
+    let visited: Set<str> = Set.new()
+    expand_imports_rec(content, std.path.normalize(base_dir), root, 0u64, max_depth, mut visited)
+}
+
+/// A rule file as `(globs, always, body)`; frontmatter that is not valid YAML scopes nothing.
+priv fn parse_rule_text(text: str) -> (Vec<str>, bool, str) {
+    let fm = split_frontmatter(text.replace("\r\n", "\n"))
+    let body = fm.body.trim()
+    let .Some(block) = fm.yaml_block else { return ([], false, body) }
+    let doc = yaml.Doc.parse(block) catch { yaml.Error { .. } => return ([], false, body) }
+    let always = false
+    if doc.root_id() is .Some(root) && doc.resolve(root) is .Some(map) && doc.get(map, "always") is .Some(a) && doc.as_str(a) is .Some(v) {
+        always = v.trim() == "true"
+    }
+    (yaml_str_list(doc, "globs"), always, body)
+}
+
+priv fn rules_in_dir(dir: str, root: str, mut out: Vec<WorkspaceRule>) needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) ?? []
+    let names: Vec<str> = []
+    for e in entries {
+        if e.kind != .Dir && (std.path.extension(e.name) ?? "") == "md" {
+            names.push(e.name.clone())
+        }
+    }
+    names.sort()
+    for n in names {
+        let path = "${dir}/${n}"
+        let .Some(text) = read_discovery_text(path) else { continue }
+        let (globs, always, body) = parse_rule_text(text)
+        out.push(WorkspaceRule {
+            name: n[0u64..(n.len() - 3u64)].clone(),
+            path: path,
+            globs: globs,
+            always: always,
+            body: expand_at_imports(body, dir, root),
+        })
+    }
+}
+
+/// The `.md` rules in `<root_dir>/.falq/rules` then `<root_dir>/.agents/rules`, each directory in
+/// file-name order, with optional `globs:` / `always:` YAML frontmatter.
+pub fn discover_rules(root_dir: str) -> Vec<WorkspaceRule> needs { std.sys.Fs } {
+    let out: Vec<WorkspaceRule> = []
+    if root_dir.is_empty() {
+        return out
+    }
+    let root = std.path.normalize(root_dir)
+    rules_in_dir("${root}/.falq/rules", root, mut out)
+    rules_in_dir("${root}/.agents/rules", root, mut out)
+    out
+}
+
+priv fn glob_matches_any(g: walk.Glob, files: [str]) -> bool {
+    for f in files {
+        let p = if f.starts_with("./") { f[2u64..f.len()].clone() } else { f.clone() }
+        if g.matches(p, walk.EntryKind.File) {
+            return true
+        }
+    }
+    false
+}
+
+/// Rules that apply to `active_files`: `always` rules, rules without globs, and rules with a glob
+/// matching one of the files.
+pub fn filter_rules_for_files(rules: [WorkspaceRule], active_files: [str]) -> Vec<WorkspaceRule> {
+    let out: Vec<WorkspaceRule> = []
+    for r in rules {
+        let keep = r.always || r.globs.is_empty() || r.globs.any { g => glob_matches_any(walk.Glob.parse(g), active_files) }
+        if keep {
+            out.push(r.clone())
+        }
+    }
+    out
+}
+
+/// Directories from the repository root down to `cwd`: the walk stops at the first directory
+/// holding `.git`, or after `MAX_WALK_UP_LEVELS` directories.
+priv fn layered_dirs(cwd: str) -> Vec<str> needs { std.sys.Fs } {
+    let up: Vec<str> = []
+    let dir = std.path.normalize(cwd)
+    loop (level: u64 = 0u64) {
+        if level >= MAX_WALK_UP_LEVELS {
+            break
+        }
+        up.push(dir.clone())
+        if path_exists("${dir}/.git") {
+            break
+        }
+        let .Some(parent) = (try std.path.parent(dir)).ok() else { break }
+        if parent.is_empty() || parent == dir {
+            break
+        }
+        dir = parent
+        continue(level + 1u64)
+    }
+    let down: Vec<str> = Vec.with_capacity(up.len())
+    let i = up.len()
+    while i > 0u64 {
+        i -= 1u64
+        down.push(up[i].clone())
+    }
+    down
+}
+
+/// Caps `text` at `cap` bytes on a UTF-8 boundary, marking the cut.
+priv fn cap_instructions(text: str, cap: u64) -> str {
+    if text.len() <= cap {
+        return text.clone()
+    }
+    let keep = if cap > TRUNCATION_MARKER.len() { cap - TRUNCATION_MARKER.len() } else { 0u64 }
+    let end = text.floor_char_boundary(keep)
+    "${text[0u64..end]}${TRUNCATION_MARKER}"
+}
+
+/// `AGENTS.md`, `.agents/AGENTS.md` and `CLAUDE.md` from the repository root down to `cwd` (root
+/// first, `@import`s expanded), followed by the workspace rules that apply to `active_files`,
+/// capped at 24 KiB.
+pub fn discover_layered_instructions(cwd: str, active_files: Vec<str> = []) -> str needs { std.sys.Fs } {
+    if cwd.is_empty() {
+        return ""
+    }
+    let dirs = layered_dirs(cwd)
+    let root = dirs.get_cloned(0u64) ?? std.path.normalize(cwd)
+    let out = ""
+    for dir in dirs {
+        let seen_bodies: Vec<str> = []
+        for name in ["AGENTS.md", ".agents/AGENTS.md", "CLAUDE.md"] {
+            let path = "${dir}/${name}"
+            let .Some(text) = read_discovery_text(path) else { continue }
+            let trimmed = text.trim()
+            if trimmed.is_empty() || seen_bodies.contains(trimmed) {
+                continue
+            }
+            seen_bodies.push(trimmed.clone())
+            let base = std.path.parent(path) ?? ""
+            out.push("\n\n[Workspace Instructions (${path})]\n${expand_at_imports(trimmed, base, root)}")
+        }
+    }
+
+    let rules = discover_rules(root)
+    let leaf = std.path.normalize(cwd)
+    if leaf != root {
+        for r in discover_rules(leaf) {
+            rules.push(r.clone())
+        }
+    }
+    let rel_files: Vec<str> = []
+    for f in active_files {
+        if f.starts_with("/") {
+            rel_files.push(std.path.relative(root, std.path.normalize(f)))
+        } else {
+            rel_files.push(f.clone())
+        }
+    }
+    for r in filter_rules_for_files(rules.view_of(), rel_files.view_of()) {
+        if !r.body.is_empty() {
+            out.push("\n\n[Workspace Rule ${r.name} (${r.path})]\n${r.body}")
+        }
+    }
+    cap_instructions(out, LAYERED_INSTRUCTIONS_CAP)
+}
+
+/// Server names a layer marks `"disabled": true`, so a later layer can switch an earlier one off.
+priv fn disabled_servers(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let wire: McpLayerWire = std.json.decode<McpLayerWire>(text) ?? McpLayerWire {}
+    for name in wire.mcpServers.keys_view() {
+        if wire.mcpServers.lookup_str(name) is .Some(w) && w.disabled {
+            out.push(name.clone())
+        }
+    }
+    out
+}
+
+priv fn remove_server(mut merged: Vec<(str, McpServerSpec)>, name: str) {
+    let kept: Vec<(str, McpServerSpec)> = Vec.with_capacity(merged.len())
+    for (n, s) in merged {
+        if n != name {
+            kept.push((n.clone(), s.clone()))
+        }
+    }
+    merged = kept
+}
+
+priv fn upsert_server(mut merged: Vec<(str, McpServerSpec)>, name: str, spec: McpServerSpec) {
+    for i in 0u64..merged.len() {
+        if merged[i].0 == name {
+            merged[i] = (name.clone(), spec.clone())
+            return
+        }
+    }
+    merged.push((name.clone(), spec.clone()))
+}
+
+/// `mcpServers` merged from `$HOME/.falq/mcp.json`, `<cwd>/.mcp.json`, `<cwd>/.claude/mcp.json`,
+/// `<cwd>/.falq/mcp.json` and `explicit_path`, in that order. A later layer replaces a server of
+/// the same name, and `"disabled": true` removes it. Missing files are skipped.
+pub fn discover_layered_mcp_configs(cwd: str, explicit_path: str = "") -> Vec<(str, McpServerSpec)> needs { std.sys.Fs, std.sys.Env } fails { McpError } {
+    let paths: Vec<str> = []
+    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+        paths.push("${home}/.falq/mcp.json")
+    }
+    if !cwd.is_empty() {
+        paths.push("${cwd}/.mcp.json")
+        paths.push("${cwd}/.claude/mcp.json")
+        paths.push("${cwd}/.falq/mcp.json")
+    }
+    if !explicit_path.is_empty() {
+        paths.push(explicit_path.clone())
+    }
+    let merged: Vec<(str, McpServerSpec)> = []
+    for p in paths {
+        if !path_exists(p) {
+            continue
+        }
+        let .Some(text) = read_discovery_text(p) else {
+            fail McpError { message: "could not read mcp config '${p}'" }
+        }
+        let specs = try {
+            parse_mcp_config(text)?
+        } catch {
+            McpError { message } => fail McpError { message: "${p}: ${message}" }
+        }
+        for name in disabled_servers(text) {
+            remove_server(mut merged, name)
+        }
+        for (name, spec) in specs {
+            upsert_server(mut merged, name, spec)
+        }
+    }
+    merged
+}

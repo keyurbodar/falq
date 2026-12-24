@@ -1,0 +1,373 @@
+/// OAuth 2.1 for HTTP MCP servers: RFC 9728 protected-resource discovery, RFC 8414 server metadata,
+/// PKCE S256 (RFC 7636), and the authorization-code and refresh-token grants. Tokens live in the vault as JSON under
+/// [[mcp_oauth_vault_key]], where [[http_target]] finds them.
+namespace agent
+
+priv const OAUTH_FETCH_MS: u64 = 15000u64
+priv const OAUTH_MAX_REPLY_BYTES: u64 = 1048576u64
+/// The client id a refresh sends when neither the server's entry nor its token names one.
+priv const MCP_OAUTH_CLIENT_ID: str = "falq"
+
+/// RFC 9728 `/.well-known/oauth-protected-resource`.
+@derive(std.Json, Eq, Show)
+pub struct McpOAuthProtectedResource {
+    pub resource: str = ""
+    pub authorization_servers: Vec<str> = []
+    pub scopes_supported: Vec<str> = []
+}
+
+/// RFC 8414 `/.well-known/oauth-authorization-server`.
+@derive(std.Json, Eq, Show)
+pub struct McpOAuthServerMeta {
+    pub issuer: str = ""
+    pub authorization_endpoint: str = ""
+    pub token_endpoint: str = ""
+    pub registration_endpoint: str = ""
+    pub code_challenge_methods_supported: Vec<str> = []
+}
+
+/// A stored token. `expires_at_ms` is wall-clock milliseconds; 0 means the server named no lifetime.
+/// `client_id` and `token_endpoint` say what to refresh it with; empty when unknown.
+@derive(std.Json, Eq, Show)
+pub struct McpOAuthToken {
+    pub access_token: str
+    pub refresh_token: str = ""
+    pub token_type: str = "Bearer"
+    pub scope: str = ""
+    pub expires_at_ms: i64 = 0i64
+    pub client_id: str = ""
+    pub token_endpoint: str = ""
+}
+
+/// A login waiting for the browser to come back. Check the callback's `state` against this one, then
+/// pass the rest to [[exchange_mcp_oauth_code]]. `verifier` is a secret: keep it on this side.
+@derive(std.Json, Eq, Show)
+pub struct McpOAuthPending {
+    pub server: str
+    pub state: str
+    pub verifier: str
+    pub client_id: str
+    pub redirect_uri: str
+    pub token_endpoint: str
+    pub authorize_url: str
+    pub created_at_ms: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PkcePair {
+    pub verifier: str
+    pub challenge: str
+    pub method: str = "S256"
+}
+
+@derive(std.Json)
+priv struct OAuthTokenWire {
+    pub access_token: str = ""
+    pub refresh_token: str = ""
+    pub token_type: str = ""
+    pub scope: str = ""
+    pub expires_in: i64 = 0i64
+    pub error: str = ""
+    pub error_description: str = ""
+}
+
+/// The vault key a server's token is stored under.
+pub fn mcp_oauth_vault_key(server: str) -> str {
+    "mcp:oauth:${server}"
+}
+
+/// The S256 challenge of `verifier`: base64url (no padding) of its SHA-256.
+pub fn pkce_s256_challenge(verifier: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(verifier).view_of())
+    std.enc.base64_str(digest, .UrlNoPad)
+}
+
+/// 32 random bytes as 43 base64url characters.
+priv fn random_token() -> str needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(32u64) ?? []
+    // Without entropy there is no safe secret to hand out.
+    assert raw.len() == 32u64
+    std.enc.base64_str(raw.view_of(), .UrlNoPad)
+}
+
+/// A fresh random verifier and its S256 challenge.
+pub fn generate_pkce_s256() -> PkcePair needs { std.sys.Random } {
+    let verifier = random_token()
+    PkcePair { verifier: verifier.clone(), challenge: pkce_s256_challenge(verifier), method: "S256" }
+}
+
+priv fn push_query_pair(mut out: str, mut first: bool, key: str, value: str) {
+    out.push(if first { "" } else { "&" })
+    out.push(key)
+    out.push("=")
+    std.url.encode_component(mut out, value)
+    first = false
+}
+
+/// The authorization-code URL the user opens in a browser. An empty `scope` is left out. `pkce` sits
+/// between the string pairs so `scope` and `state` cannot be mistaken for the client fields.
+pub fn build_oauth_authorize_url(meta: McpOAuthServerMeta, client_id: str, redirect_uri: str, pkce: PkcePair, scope: str, state: str) -> str {
+    let out = meta.authorization_endpoint.clone()
+    out.push(if out.contains("?") { "&" } else { "?" })
+    let first = true
+    push_query_pair(mut out, mut first, "response_type", "code")
+    push_query_pair(mut out, mut first, "client_id", client_id)
+    push_query_pair(mut out, mut first, "redirect_uri", redirect_uri)
+    if !scope.is_empty() {
+        push_query_pair(mut out, mut first, "scope", scope)
+    }
+    push_query_pair(mut out, mut first, "state", state)
+    push_query_pair(mut out, mut first, "code_challenge", pkce.challenge)
+    push_query_pair(mut out, mut first, "code_challenge_method", pkce.method)
+    out
+}
+
+/// True once `tok` is within `skew_ms` of expiring. A token without an access token is always expired;
+/// one without a lifetime never is.
+pub fn is_oauth_token_expired(tok: McpOAuthToken, now_ms: i64, skew_ms: i64 = 60000i64) -> bool {
+    if tok.access_token.is_empty() {
+        return true
+    }
+    if tok.expires_at_ms <= 0i64 {
+        return false
+    }
+    now_ms + skew_ms >= tok.expires_at_ms
+}
+
+pub fn parse_protected_resource_meta(json_str: str) -> McpOAuthProtectedResource fails { McpError } {
+    let meta = try {
+        std.json.decode<McpOAuthProtectedResource>(json_str)?
+    } catch {
+        std.json.Bad { .. } => fail McpError { message: "protected resource metadata is not valid JSON" }
+    }
+    if meta.authorization_servers.is_empty() {
+        fail McpError { message: "protected resource metadata names no authorization server" }
+    }
+    meta
+}
+
+pub fn parse_auth_server_meta(json_str: str) -> McpOAuthServerMeta fails { McpError } {
+    let meta = try {
+        std.json.decode<McpOAuthServerMeta>(json_str)?
+    } catch {
+        std.json.Bad { .. } => fail McpError { message: "authorization server metadata is not valid JSON" }
+    }
+    if meta.authorization_endpoint.is_empty() || meta.token_endpoint.is_empty() {
+        fail McpError { message: "authorization server metadata lacks authorization_endpoint or token_endpoint" }
+    }
+    // OAuth 2.1 makes PKCE mandatory; a server that lists methods must offer S256.
+    if !meta.code_challenge_methods_supported.is_empty() && !meta.code_challenge_methods_supported.contains("S256") {
+        fail McpError { message: "authorization server does not support PKCE S256" }
+    }
+    meta
+}
+
+/// Reads a token endpoint reply. `expires_in` becomes an absolute `expires_at_ms` from `now_ms`.
+pub fn parse_oauth_token_response(json_str: str, now_ms: i64) -> McpOAuthToken fails { McpError } {
+    let w = try {
+        std.json.decode<OAuthTokenWire>(json_str)?
+    } catch {
+        std.json.Bad { .. } => fail McpError { message: "token response is not valid JSON" }
+    }
+    if !w.error.is_empty() {
+        let why = if w.error_description.is_empty() { w.error.clone() } else { "${w.error}: ${w.error_description}" }
+        fail McpError { message: "token endpoint refused: ${why}" }
+    }
+    if w.access_token.is_empty() {
+        fail McpError { message: "token response has no access_token" }
+    }
+    McpOAuthToken {
+        access_token: w.access_token.clone(),
+        refresh_token: w.refresh_token.clone(),
+        token_type: if w.token_type.is_empty() { "Bearer" } else { w.token_type.clone() },
+        scope: w.scope.clone(),
+        expires_at_ms: if w.expires_in > 0i64 { now_ms + w.expires_in * 1000i64 } else { 0i64 },
+    }
+}
+
+/// Whether `u` names this machine or a non-global address. The parser has already brought an IPv4
+/// host in hex, octal or shorthand to dotted decimal. A public name that resolves to a private
+/// address is the transport's to refuse, through its own `allow_private_ips`.
+priv fn names_private_host(u: std.url.Url) -> bool {
+    let host = u.host.lower()
+    while host.ends_with(".") {
+        host = host[0..host.len() - 1u64].clone()
+    }
+    if host.starts_with("[") && host.ends_with("]") {
+        host = host[1..host.len() - 1u64].clone()
+    }
+    host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || http.is_private(host)
+}
+
+/// Parses `url` and refuses what `fetch_cfg` does not allow. Metadata documents choose most of these
+/// URLs, so every hop is checked, not just the first.
+priv fn oauth_url(url: str, fetch_cfg: http.ClientFetchConfig) -> std.url.Url fails { McpError } {
+    let u = try {
+        std.url.parse(url)?
+    } catch {
+        std.Malformed { .. } => fail McpError { message: "not an absolute URL: ${url}" }
+    }
+    if u.scheme != "https" && !(fetch_cfg.allow_http && u.scheme == "http") {
+        fail McpError { message: "oauth endpoints must use https" }
+    }
+    if !u.userinfo.is_empty() {
+        fail McpError { message: "oauth endpoint must not contain userinfo" }
+    }
+    if !fetch_cfg.allow_private_ips && names_private_host(u) {
+        fail McpError { message: "oauth endpoint is at a private address: ${u.host}" }
+    }
+    u
+}
+
+priv fn oauth_get_json(url: str, fetch_cfg: http.ClientFetchConfig) -> (u16, str) needs { http.Client } fails { McpError } {
+    let _ = oauth_url(url, fetch_cfg)?
+    let resp = try {
+        let req = http.ClientRequest.get(url).with_header("Accept", "application/json")?
+        http.Client.execute(req.with_timeout(http.ClientTimeout { headers_ms: OAUTH_FETCH_MS, total_ms: OAUTH_FETCH_MS, idle_ms: OAUTH_FETCH_MS }).with_max_response_bytes(OAUTH_MAX_REPLY_BYTES))?
+    } catch {
+        http.ClientError.Request { .. } => fail McpError { message: "could not reach the oauth server" }
+        _ => fail McpError { message: "the oauth server's reply could not be read" }
+    }
+    (resp.status, std.text.from_utf8_slice(resp.body.view_of()) ?? "")
+}
+
+/// The RFC 8414 metadata URL of `issuer`: the well-known segment goes between host and path.
+priv fn auth_server_meta_url(issuer: std.url.Url) -> str {
+    let path = issuer.path.clone()
+    while path.ends_with("/") {
+        path = path[0..path.len() - 1u64].clone()
+    }
+    "${issuer.origin()}/.well-known/oauth-authorization-server${path}"
+}
+
+/// Finds the authorization server of the MCP server at `resource_url`. A server without RFC 9728
+/// metadata is taken to be its own authorization server, as in MCP 2025-03-26. Private addresses are
+/// refused at every hop unless `fetch_cfg.allow_private_ips`.
+pub fn discover_mcp_oauth(resource_url: str, fetch_cfg: http.ClientFetchConfig = http.ClientFetchConfig {}) -> McpOAuthServerMeta needs { http.Client } fails { McpError } {
+    let origin = oauth_url(resource_url, fetch_cfg)?.origin()
+    let (status, body) = oauth_get_json("${origin}/.well-known/oauth-protected-resource", fetch_cfg)?
+    let issuer = if status == 200u16 {
+        parse_protected_resource_meta(body)?.authorization_servers[0].clone()
+    } else {
+        origin.clone()
+    }
+    let (meta_status, meta_body) = oauth_get_json(auth_server_meta_url(oauth_url(issuer, fetch_cfg)?), fetch_cfg)?
+    if meta_status != 200u16 {
+        fail McpError { message: "authorization server metadata answered HTTP ${meta_status}" }
+    }
+    let meta = parse_auth_server_meta(meta_body)?
+    if !meta.authorization_endpoint.is_empty() {
+        let _ = oauth_url(meta.authorization_endpoint, fetch_cfg)?
+    }
+    if !meta.token_endpoint.is_empty() {
+        let _ = oauth_url(meta.token_endpoint, fetch_cfg)?
+    }
+    if meta.issuer.is_empty() {
+        meta.issuer = issuer
+    }
+    meta
+}
+
+pub struct McpOAuthStartRequest {
+    pub server: str
+    pub resource_url: str
+    pub client_id: str
+    pub redirect_uri: str
+    pub scope: str = ""
+    pub now_ms: i64 = 0i64
+}
+
+pub struct McpOAuthExchangeRequest {
+    pub token_endpoint: str
+    pub client_id: str
+    pub code: str
+    pub redirect_uri: str
+    pub code_verifier: str
+    pub now_ms: i64 = 0i64
+}
+
+/// Starts an authorization-code login to the MCP server at `req.resource_url`: finds its
+/// authorization server and builds the URL the user opens. An empty `scope` is left out.
+pub fn start_mcp_oauth_flow(
+    req: McpOAuthStartRequest,
+    fetch_cfg: http.ClientFetchConfig = http.ClientFetchConfig {},
+) -> McpOAuthPending needs { http.Client, std.sys.Random } fails { McpError } {
+    if req.client_id.is_empty() || req.redirect_uri.is_empty() {
+        fail McpError { message: "an oauth login needs a client_id and a redirect_uri" }
+    }
+    let meta = discover_mcp_oauth(req.resource_url, fetch_cfg)?
+    let pkce = generate_pkce_s256()
+    let state = random_token()
+    let url = build_oauth_authorize_url(meta, req.client_id, req.redirect_uri, pkce, req.scope, state)
+    McpOAuthPending {
+        server: req.server.clone(),
+        state: state,
+        verifier: pkce.verifier.clone(),
+        client_id: req.client_id.clone(),
+        redirect_uri: req.redirect_uri.clone(),
+        token_endpoint: meta.token_endpoint.clone(),
+        authorize_url: url,
+        created_at_ms: req.now_ms,
+    }
+}
+
+/// Trades the `code` of a finished login for a token that knows how to refresh itself. Everything
+/// but `code` comes from the login's [[McpOAuthPending]].
+pub fn exchange_mcp_oauth_code(
+    req: McpOAuthExchangeRequest,
+    fetch_cfg: http.ClientFetchConfig = http.ClientFetchConfig {},
+) -> McpOAuthToken needs { http.Client } fails { McpError } {
+    let form = ""
+    let first = true
+    push_query_pair(mut form, mut first, "grant_type", "authorization_code")
+    push_query_pair(mut form, mut first, "code", req.code)
+    push_query_pair(mut form, mut first, "redirect_uri", req.redirect_uri)
+    push_query_pair(mut form, mut first, "client_id", req.client_id)
+    push_query_pair(mut form, mut first, "code_verifier", req.code_verifier)
+    let tok = request_oauth_token(req.token_endpoint, form, req.now_ms, fetch_cfg)?
+    tok.client_id = req.client_id.clone()
+    tok.token_endpoint = req.token_endpoint.clone()
+    tok
+}
+
+/// Trades `refresh_token` for a new token. A reply without a new refresh token keeps the old one.
+pub fn refresh_mcp_oauth_token(
+    token_endpoint: str,
+    client_id: str,
+    refresh_token: str,
+    now_ms: i64,
+    fetch_cfg: http.ClientFetchConfig = http.ClientFetchConfig {},
+) -> McpOAuthToken needs { http.Client } fails { McpError } {
+    let form = ""
+    let first = true
+    push_query_pair(mut form, mut first, "grant_type", "refresh_token")
+    push_query_pair(mut form, mut first, "refresh_token", refresh_token)
+    push_query_pair(mut form, mut first, "client_id", client_id)
+    let tok = request_oauth_token(token_endpoint, form, now_ms, fetch_cfg)?
+    if tok.refresh_token.is_empty() {
+        tok.refresh_token = refresh_token.clone()
+    }
+    tok
+}
+
+/// Posts a url-encoded grant to the token endpoint.
+priv fn request_oauth_token(token_endpoint: str, form: str, now_ms: i64, fetch_cfg: http.ClientFetchConfig) -> McpOAuthToken needs { http.Client } fails { McpError } {
+    let _ = oauth_url(token_endpoint, fetch_cfg)?
+    let resp = try {
+        let req = http.ClientRequest.post(token_endpoint)
+            .with_bytes_body(std.bytes.of_str(form))
+            .with_header("Content-Type", "application/x-www-form-urlencoded")?
+            .with_header("Accept", "application/json")?
+        http.Client.execute(req.with_timeout(http.ClientTimeout { headers_ms: OAUTH_FETCH_MS, total_ms: OAUTH_FETCH_MS, idle_ms: OAUTH_FETCH_MS }).with_max_response_bytes(OAUTH_MAX_REPLY_BYTES))?
+    } catch {
+        http.ClientError.Request { .. } => fail McpError { message: "could not reach the token endpoint" }
+        _ => fail McpError { message: "the token endpoint's reply could not be read" }
+    }
+    let body = std.text.from_utf8_slice(resp.body.view_of()) ?? ""
+    parse_oauth_token_response(body, now_ms)?
+}

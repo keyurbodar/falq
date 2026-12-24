@@ -1,175 +1,328 @@
 /// `@derive(http.Api)` persistent service backed by `pkg/store` (`bsqlite`, W-TinyLFU, AES-256-GCM Vault, JWT, `pkg/decimal`) and `pkg/agent`.
 namespace falq
 
+@derive(std.Json)
+pub struct MermaidRequest {
+    pub diagram: str
+}
+
+@derive(std.Json)
+pub struct MermaidReply {
+    pub ok: bool
+    pub svg: str
+}
+
+/// Every route runs on a worker pool, never on the reactor. The calls that unblock a running turn
+/// ([[CONTROL_OPERATIONS]]) have workers of their own: behind the others they could queue behind the very turns
+/// that wait for them. [[FalqEdge]] answers health and stats on the reactor.
 @derive(http.Api)
-pub service FalqApi {
-    @http.get(path: "/api/v1/health")
-    fn health() -> HealthReply
-
-    @http.get(path: "/api/v1/stats")
-    fn stats() -> store.SysStats
-
-    @http.get(path: "/api/v1/harnesses")
+pub shareable service FalqApi {
+    @http.get(path: "/api/v1/harnesses", body_plan: .Worker)
     fn harnesses() -> HarnessesReply
 
-    @http.get(path: "/api/v1/commands")
+    @http.get(path: "/api/v1/models", body_plan: .Worker)
+    fn list_models() -> ModelsCatalogReply
+
+    @http.post(path: "/api/v1/models/refresh", body_plan: .Worker)
+    fn refresh_models() -> ModelsCatalogReply
+
+    @http.get(path: "/api/v1/commands", body_plan: .Worker)
     fn commands() -> CommandsReply
 
-    @http.post(path: "/api/v1/diff")
+    @http.post(path: "/api/v1/diff", body_plan: .Worker)
     fn diff(body: DiffRequest) -> DiffReply
 
-    @http.get(path: "/api/v1/threads")
+    @http.get(path: "/api/v1/threads", body_plan: .Worker)
     fn list_threads() -> ThreadsReply
 
-    @http.post(path: "/api/v1/threads")
+    @http.post(path: "/api/v1/threads", body_plan: .Worker)
     fn upsert_thread(body: store.ThreadRow) -> OkReply
 
-    @http.get(path: "/api/v1/threads/{id}")
+    @http.get(path: "/api/v1/threads/{id}", body_plan: .Worker)
     fn get_thread(id: str) -> ThreadDetailReply
 
-    @http.delete(path: "/api/v1/threads/{id}")
+    @http.get(path: "/api/v1/threads/{id}/session", body_plan: .Worker)
+    fn get_thread_session(id: str) -> ThreadSessionReply
+
+    @http.delete(path: "/api/v1/threads/{id}", body_plan: .Worker)
     fn delete_thread(id: str) -> OkReply
 
-    @http.post(path: "/api/v1/threads/{id}/fork")
+    @http.post(path: "/api/v1/threads/{id}/fork", body_plan: .Worker)
     fn fork_thread(id: str, body: ForkRequest) -> ForkReply
 
-    @http.post(path: "/api/v1/threads/{id}/send")
-    fn send_turn(id: str, body: SendRequest) -> SendReply
+    @http.post(path: "/api/v1/threads/{id}/send", body_plan: .Worker)
+    @http.headers(traceparent: "traceparent", tracestate: "tracestate")
+    fn send_turn(id: str, body: SendRequest, traceparent: Option<str>, tracestate: Option<str>) -> SendReply
 
-    @http.post(path: "/api/v1/threads/{id}/abort")
+    @http.post(path: "/api/v1/threads/{id}/steer", body_plan: .Worker)
+    @http.headers(traceparent: "traceparent", tracestate: "tracestate")
+    fn steer_turn(id: str, body: SteerRequest, traceparent: Option<str>, tracestate: Option<str>) -> SteerReply
+
+    @http.post(path: "/api/v1/threads/{id}/abort", body_plan: .Worker)
     fn abort_turn(id: str) -> OkReply
 
-    @http.post(path: "/api/v1/threads/{id}/confirm")
+    @http.post(path: "/api/v1/threads/{id}/confirm", body_plan: .Worker)
     fn confirm_turn(id: str, body: ConfirmRequest) -> OkReply
 
-    @http.get(path: "/api/v1/turns/pending")
+    @http.post(path: "/api/v1/threads/{id}/answer", body_plan: .Worker)
+    fn answer_question(id: str, body: QuestionAnswerRequest) -> OkReply
+
+    @http.post(path: "/api/v1/threads/{id}/secret", body_plan: .Worker)
+    fn answer_secret(id: str, body: SecretAnswerRequest) -> OkReply
+
+    @http.get(path: "/api/v1/turns/pending", body_plan: .Worker)
     fn pending_turns() -> PendingTurnsReply
 
-    @http.get(path: "/api/v1/projects")
+    @http.get(path: "/api/v1/projects", body_plan: .Worker)
     fn list_projects() -> ProjectsReply
 
-    @http.post(path: "/api/v1/projects")
+    @http.post(path: "/api/v1/projects", body_plan: .Worker)
     fn upsert_project(body: store.ProjectRow) -> OkReply
 
-    @http.get(path: "/api/v1/machines")
+    @http.get(path: "/api/v1/machines", body_plan: .Worker)
     fn list_machines() -> MachinesReply
 
-    @http.post(path: "/api/v1/machines")
+    @http.post(path: "/api/v1/machines", body_plan: .Worker)
     fn upsert_machine(body: store.MachineRow) -> OkReply
 
-    @http.post(path: "/api/v1/machines/token")
+    @http.post(path: "/api/v1/machines/token", body_plan: .Worker)
     fn mint_machine_token(body: MintTokenRequest) -> MintTokenReply
 
-    @http.get(path: "/api/v1/routines")
+    @http.get(path: "/api/v1/routines", body_plan: .Worker)
     fn list_routines() -> RoutinesReply
 
-    @http.post(path: "/api/v1/routines")
+    @http.post(path: "/api/v1/routines", body_plan: .Worker)
     fn upsert_routine(body: store.RoutineRow) -> OkReply
 
-    @http.post(path: "/api/v1/checkpoints")
+    @http.post(path: "/api/v1/checkpoints", body_plan: .Worker)
     fn save_checkpoint(body: store.CheckpointRow) -> OkReply
 
-    @http.post(path: "/api/v1/checkpoints/{turn_id}/undo")
+    @http.post(path: "/api/v1/checkpoints/{turn_id}/undo", body_plan: .Worker)
     fn undo_turn(turn_id: str) -> UndoReply
 
-    @http.post(path: "/api/v1/vault/set")
+    @http.post(path: "/api/v1/vault/set", body_plan: .Worker)
     fn vault_set(body: VaultSetRequest) -> OkReply
 
-    @http.post(path: "/api/v1/vault/get")
+    @http.post(path: "/api/v1/vault/get", body_plan: .Worker)
     fn vault_get(body: VaultGetRequest) -> VaultGetReply
 
-    @http.delete(path: "/api/v1/vault/{key}")
+    @http.delete(path: "/api/v1/vault/{key}", body_plan: .Worker)
     fn vault_del(key: str) -> OkReply
 
-    @http.get(path: "/api/v1/usage")
+    @http.get(path: "/api/v1/usage", body_plan: .Worker)
     fn usage() -> store.UsageSummary
 
-    @http.get(path: "/api/v1/memory/core")
+    @http.get(path: "/api/v1/memory/core", body_plan: .Worker)
     fn list_core_memory() -> CoreMemoryReply
 
-    @http.post(path: "/api/v1/memory/core")
+    @http.post(path: "/api/v1/memory/core", body_plan: .Worker)
     fn set_core_memory(body: store.CoreMemoryBlock) -> OkReply
 
-    @http.post(path: "/api/v1/memory/archive")
+    @http.post(path: "/api/v1/memory/archive", body_plan: .Worker)
     fn archive_memory(body: store.ArchivalMemoryRow) -> OkReply
 
-    @http.post(path: "/api/v1/memory/search")
+    @http.post(path: "/api/v1/memory/search", body_plan: .Worker)
     fn search_memory(body: MemorySearchRequest) -> ArchivalMemoryReply
 
-    @http.post(path: "/api/v1/memory/daily")
+    @http.post(path: "/api/v1/memory/daily", body_plan: .Worker)
     fn append_daily_log(body: store.DailyLogRow) -> OkReply
 
-    @http.get(path: "/api/v1/memory/daily/{day}")
+    @http.get(path: "/api/v1/memory/daily/{day}", body_plan: .Worker)
     fn list_daily_logs(day: str) -> DailyLogsReply
 
-    @http.get(path: "/api/v1/mcp/tools")
+    @http.get(path: "/api/v1/mcp/tools", body_plan: .Worker)
     fn mcp_gateway_view() -> agent.McpGatewayView
 
-    @http.post(path: "/api/v1/mcp/tools")
+    @http.post(path: "/api/v1/mcp/tools", body_plan: .Worker)
     fn register_mcp_tool(body: store.McpToolRow) -> OkReply
 
-    @http.post(path: "/api/v1/mcp/search")
+    @http.post(path: "/api/v1/mcp/search", body_plan: .Worker)
     fn search_mcp_tools(body: McpSearchRequest) -> McpSearchReply
 
-    @http.get(path: "/api/v1/plugins")
+    @http.get(path: "/api/v1/mcp/resources", body_plan: .Worker)
+    fn list_mcp_resources() -> McpResourcesReply
+
+    @http.post(path: "/api/v1/mcp/resources/read", body_plan: .Worker)
+    fn read_mcp_resource(body: McpReadResourceRequest) -> McpTextReply
+
+    @http.get(path: "/api/v1/mcp/prompts", body_plan: .Worker)
+    fn list_mcp_prompts() -> McpPromptsReply
+
+    @http.post(path: "/api/v1/mcp/prompts/get", body_plan: .Worker)
+    fn get_mcp_prompt(body: McpGetPromptRequest) -> McpTextReply
+
+    /// Begins an OAuth login to an HTTP MCP server; the user opens the `authorize_url` it answers.
+    @http.post(path: "/api/v1/mcp/{server}/oauth/start", body_plan: .Worker)
+    fn start_mcp_oauth(server: str, body: McpOAuthStartBody) -> McpOAuthStartReply
+
+    /// Where the authorization server sends the user back. The token it is traded for goes to the vault.
+    @http.get(path: "/api/v1/mcp/{server}/oauth/callback", body_plan: .Worker)
+    @http.query_params(code: "code", state: "state")
+    fn finish_mcp_oauth(server: str, code: str, state: str) -> OkReply
+
+    @http.get(path: "/api/v1/plugins", body_plan: .Worker)
     fn list_plugins() -> PluginsReply
 
-    @http.post(path: "/api/v1/plugins")
+    @http.post(path: "/api/v1/plugins", body_plan: .Worker)
     fn register_plugin(body: agent.PluginManifest) -> OkReply
 
-    @http.delete(path: "/api/v1/plugins/{id}")
+    @http.delete(path: "/api/v1/plugins/{id}", body_plan: .Worker)
     fn delete_plugin(id: str) -> OkReply
 
-    @http.post(path: "/api/v1/plugins/{id}/vault/set")
+    @http.post(path: "/api/v1/plugins/{id}/vault/set", body_plan: .Worker)
     fn plugin_vault_set(id: str, body: VaultSetRequest) -> OkReply
 
-    @http.post(path: "/api/v1/plugins/{id}/vault/get")
+    @http.post(path: "/api/v1/plugins/{id}/vault/get", body_plan: .Worker)
     fn plugin_vault_get(id: str, body: VaultGetRequest) -> VaultGetReply
 
-    @http.post(path: "/api/v1/hooks/dispatch")
+    @http.post(path: "/api/v1/hooks/dispatch", body_plan: .Worker)
     fn dispatch_hook(body: HookDispatchRequest) -> agent.HookDispatchReport
 
-    @http.get(path: "/api/v1/terminals")
+    @http.get(path: "/api/v1/threads/{id}/todos", body_plan: .Worker)
+    fn list_todos(id: str) -> TodosReply
+
+    @http.post(path: "/api/v1/threads/{id}/todos", body_plan: .Worker)
+    fn replace_todos(id: str, body: TodoReplaceRequest) -> OkReply
+
+    @http.post(path: "/api/v1/threads/search", body_plan: .Worker)
+    fn search_threads(body: ThreadSearchRequest) -> ThreadsReply
+}
+
+/// Secondary operational routes (terminals, worktrees, subagents, blobs, webhooks, traces, logs,
+/// mermaid, docs, config reload, extensions, and git), split from [[FalqApi]] to keep each `@derive(http.Api)`
+/// expansion compact and composable.
+@derive(http.Api)
+pub shareable service FalqOpsApi {
+    @http.post(path: "/api/v1/terminals/pty", body_plan: .Worker)
+    fn run_pty(body: LivePtyRequest) -> agent.LivePtyResult fails { http.Answered }
+
+    @http.get(path: "/api/v1/terminals", body_plan: .Worker)
     fn list_terminals() -> TerminalsReply
 
-    @http.post(path: "/api/v1/terminals/open")
+    @http.post(path: "/api/v1/terminals/open", body_plan: .Worker)
     fn open_terminal(body: TerminalOpenRequest) -> agent.TerminalInfo
 
-    @http.post(path: "/api/v1/terminals/{id}/exec")
+    @http.post(path: "/api/v1/terminals/{id}/exec", body_plan: .Worker)
     fn exec_terminal(id: str, body: TerminalExecRequest) -> TerminalScreenReply
 
-    @http.post(path: "/api/v1/terminals/{id}/resize")
+    @http.post(path: "/api/v1/terminals/{id}/resize", body_plan: .Worker)
     fn resize_terminal(id: str, body: TerminalResizeRequest) -> OkReply
 
-    @http.get(path: "/api/v1/terminals/{id}/screen")
+    @http.get(path: "/api/v1/terminals/{id}/screen", body_plan: .Worker)
     fn screen_terminal(id: str) -> TerminalScreenReply
 
-    @http.delete(path: "/api/v1/terminals/{id}")
+    @http.delete(path: "/api/v1/terminals/{id}", body_plan: .Worker)
     fn close_terminal(id: str) -> OkReply
 
-    @http.post(path: "/api/v1/git/worktree/create")
+    @http.post(path: "/api/v1/git/worktree/create", body_plan: .Worker)
     fn worktree_create(body: WorktreeRequest) -> OkReply
 
-    @http.post(path: "/api/v1/git/worktree/remove")
+    @http.post(path: "/api/v1/git/worktree/remove", body_plan: .Worker)
     fn worktree_remove(body: WorktreeRequest) -> OkReply
 
-    @http.get(path: "/api/v1/subagents")
+    @http.get(path: "/api/v1/subagents", body_plan: .Worker)
     fn list_subagents() -> SubagentsReply
 
-    @http.post(path: "/api/v1/subagents/delegate")
+    @http.post(path: "/api/v1/subagents/delegate", body_plan: .Worker)
     fn delegate_subagent(body: SubagentDelegateRequest) -> SubagentDelegateReply
 
-    @http.post(path: "/api/v1/subagents/{id}/cancel")
+    @http.post(path: "/api/v1/subagents/{id}/cancel", body_plan: .Worker)
     fn cancel_subagent(id: str) -> OkReply
-}
 
-pub fn resolve_vault_key_bytes() -> Vec<u8> needs { std.sys.Env } {
-    let seed = std.sys.Env.var("FALQ_VAULT_KEY") ?? "falq-dev-vault-key-change-in-prod"
-    store.derive_master_key_32(seed)
-}
+    @http.post(path: "/api/v1/blobs", body_plan: .Worker)
+    fn upload_blob(body: BlobUploadRequest) -> BlobUploadReply
 
-pub fn resolve_jwt_secret() -> str needs { std.sys.Env } {
-    std.sys.Env.var("FALQ_JWT_SECRET") ?? "falq-dev-jwt-hs256-secret-key-32b!"
+    @http.get(path: "/api/v1/blobs/{id}", body_plan: .Worker)
+    fn get_blob(id: str) -> BlobGetReply
+
+    @http.delete(path: "/api/v1/blobs/{id}", body_plan: .Worker)
+    fn delete_blob(id: str) -> OkReply
+
+    @http.get(path: "/api/v1/webhooks", body_plan: .Worker)
+    fn list_webhooks() -> WebhooksReply
+
+    @http.post(path: "/api/v1/webhooks", body_plan: .Worker)
+    fn upsert_webhook(body: store.WebhookRow) -> OkReply
+
+    @http.delete(path: "/api/v1/webhooks/{id}", body_plan: .Worker)
+    fn delete_webhook(id: str) -> OkReply
+
+    /// Delivery from an outside provider. The signature is its only credential, so the edge lets it through
+    /// without a bearer token.
+    @http.post(path: "/api/v1/webhooks/{id}", public: true, body_plan: .Worker)
+    @http.request(req)
+    fn receive_webhook(id: str, req: http.Request) -> WebhookTriggerReply fails { http.Answered }
+
+    @http.post(path: "/api/v1/webhooks/{id}/trigger", body_plan: .Worker)
+    fn trigger_webhook(id: str, body: WebhookTriggerRequest) -> WebhookTriggerReply
+
+    @http.get(path: "/api/v1/traces", body_plan: .Worker)
+    fn list_traces() -> TracesReply
+
+    /// The latest log records, oldest first; 100 of them unless `limit` says otherwise.
+    @http.get(path: "/api/v1/logs", body_plan: .Worker)
+    @http.query_params(limit: "limit")
+    fn list_logs(limit: Option<u64>) -> LogsReply
+
+    @http.post(path: "/api/v1/mermaid/render", body_plan: .Worker)
+    fn render_mermaid(body: MermaidRequest) -> MermaidReply fails { http.Answered }
+
+    @http.get(path: "/api/v1/docs", body_plan: .Worker)
+    fn list_documents() -> DocumentsReply
+
+    @http.post(path: "/api/v1/docs", body_plan: .Worker)
+    fn upsert_document(body: store.DocumentRow) -> DocumentReply
+
+    @http.get(path: "/api/v1/docs/{id}", body_plan: .Worker)
+    fn get_document(id: str) -> DocumentReply
+
+    @http.get(path: "/api/v1/docs/{id}/revisions", body_plan: .Worker)
+    fn list_document_revisions(id: str) -> DocumentRevisionsReply
+
+    @http.delete(path: "/api/v1/docs/{id}", body_plan: .Worker)
+    fn delete_document(id: str) -> OkReply
+
+    @http.post(path: "/api/v1/config/reload", body_plan: .Worker)
+    fn reload_config() -> ConfigReloadReply
+
+    @http.get(path: "/api/v1/extensions", body_plan: .Worker)
+    fn list_extensions() -> ExtensionsListReply
+
+    /// Switches an extension on or off in the user's `config.toml`.
+    @http.post(path: "/api/v1/extensions/{id}/toggle", body_plan: .Worker)
+    fn toggle_extension(id: str, body: ExtensionToggleRequest) -> OkReply
+
+    /// Lets the hooks of an extension run again after its breaker opened.
+    @http.post(path: "/api/v1/extensions/{id}/reset", body_plan: .Worker)
+    fn reset_extension_breaker(id: str) -> OkReply
+
+    @http.post(path: "/api/v1/extensions/install", body_plan: .Worker)
+    fn install_extension(body: ExtensionInstallRequest) -> ExtensionInstallReply
+
+    @http.delete(path: "/api/v1/extensions/{id}", body_plan: .Worker)
+    fn delete_extension(id: str) -> OkReply
+
+    /// Runs a command of an extension, named `<extension>:<command>`, or just `<command>` when only one has it.
+    @http.post(path: "/api/v1/commands/{id}", body_plan: .Worker)
+    fn exec_command(id: str, body: CommandExecRequest) -> CommandExecReply
+
+    @http.post(path: "/api/v1/git/status", body_plan: .Worker)
+    fn git_status(body: GitDirRequest) -> GitStatusReply
+
+    @http.post(path: "/api/v1/git/branches", body_plan: .Worker)
+    fn git_branches(body: GitDirRequest) -> GitBranchesReply
+
+    @http.post(path: "/api/v1/git/log", body_plan: .Worker)
+    fn git_log(body: GitDirRequest) -> GitLogReply
+
+    @http.post(path: "/api/v1/git/diff", body_plan: .Worker)
+    fn git_diff(body: GitDirRequest) -> GitDiffReply
+
+    @http.post(path: "/api/v1/git/worktrees", body_plan: .Worker)
+    fn git_worktrees(body: GitDirRequest) -> GitWorktreesReply
+
+    @http.post(path: "/api/v1/git/commit", body_plan: .Worker)
+    fn git_commit(body: GitCommitRequest) -> OkReply
 }
 
 pub layer FalqApiLive(
@@ -179,20 +332,12 @@ pub layer FalqApiLive(
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
     terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
     subagents: std.sync.Shared<std.sync.Mutex<agent.SubagentHubState>>,
-): FalqApi needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, pty.PtySys, std.os.Libc, std.tasks.Tasks, http.Call, agent.Llm, agent.ToolRunner } {
-    fn health() -> HealthReply {
-        HealthReply {
-            status: "ok",
-            engine: "falq-blood",
-            version: "0.1.0",
-        }
-    }
-
-    fn stats() -> store.SysStats {
-        store.read_sys_stats()
-    }
-
+    cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
+): FalqApi needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, pty.PtySys, std.os.Libc, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpSessions, agent.AcpTerminalBridge, agent.McpTools, WebTools, agent.Embedder } {
     fn harnesses() -> HarnessesReply {
+        let fx = FalqRuntime.from_cell(cell)
+        let configured = fx.current_config().effective_harnesses()
+        FalqRuntime.close(move fx)
         let out: Vec<agent.HarnessProbeResult> = [
             agent.HarnessProbeResult {
                 id: "adk",
@@ -201,19 +346,27 @@ pub layer FalqApiLive(
                 installed: true,
                 path: "builtin",
             },
-            agent.probe_harness_binary("claude", "claude-stream-json", "claude"),
-            agent.probe_harness_binary("codex", "acp-jsonrpc", "codex"),
-            agent.probe_harness_binary("opencode", "acp-jsonrpc", "opencode"),
-            agent.probe_harness_binary("antigravity", "acp-jsonrpc", "antigravity-acp"),
         ]
+        for (id, h) in configured {
+            let drv = if h.driver == "acp" { "acp-jsonrpc" } else { h.driver.clone() }
+            out.push(agent.probe_harness_binary(id, drv, h.command))
+        }
         HarnessesReply { harnesses: out }
     }
 
-    fn commands() -> CommandsReply {
-        CommandsReply {
-            commands: agent.builtin_commands(),
-        }
+    fn list_models() -> ModelsCatalogReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        ModelsCatalogReply { models: cached_models(fx) ?? discover_models(fx) }
     }
+
+    fn refresh_models() -> ModelsCatalogReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        ModelsCatalogReply { models: discover_models(fx) }
+    }
+
+    fn commands() -> CommandsReply { CommandsReply { commands: agent.builtin_commands() } }
 
     fn diff(body: DiffRequest) -> DiffReply {
         DiffReply {
@@ -227,896 +380,355 @@ pub layer FalqApiLive(
     }
 
     fn list_threads() -> ThreadsReply {
-        let out = std.sync.Shared.with_mutex<store.Store, Vec<store.ThreadRow>>(db_ref, |mut s: store.Store| -> Vec<store.ThreadRow> {
-            try {
-                s.list_threads(200i64)?
-            } catch {
-                err => {
-                    let _ = err
-                    []
-                }
-            }
-        })
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        if fx.readers is .Some(rp) && (try rp.list_threads(200i64)) is .Ok(rows) {
+            return ThreadsReply { threads: rows }
+        }
+        let out = std.sync.Shared.with_mutex<store.Store, Vec<store.ThreadRow>>(db_ref) { mut s => s.list_threads(200i64) ?? [] }
         ThreadsReply { threads: out }
     }
 
     fn upsert_thread(body: store.ThreadRow) -> OkReply {
-        let err_msg = std.sync.Shared.with_mutex<store.Store, str>(db_ref, |mut s: store.Store| -> str {
-            try {
-                s.upsert_thread(body.clone())?
-                ""
-            } catch {
-                err => std.text.show(err)
-            }
-        })
-        OkReply { ok: err_msg.is_empty(), error: err_msg }
+        ok_reply(std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db_ref) { mut s => try s.upsert_thread(body.clone()) })
     }
 
     fn get_thread(id: str) -> ThreadDetailReply {
-        std.sync.Shared.with_mutex<store.Store, ThreadDetailReply>(db_ref, |mut s: store.Store| -> ThreadDetailReply {
-            try {
-                let row = s.get_thread(id.clone())?
-                if row is .Some(t) {
-                    let evs = s.list_events(id, 500i64)?
-                    ThreadDetailReply { found: true, thread: .Some(t), events: evs }
-                } else {
-                    ThreadDetailReply { found: false }
-                }
-            } catch {
-                err => {
-                    let _ = err
-                    ThreadDetailReply { found: false }
-                }
-            }
-        })
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        if fx.readers is .Some(rp) && (try rp.get_thread(id)) is .Ok(row) {
+            return thread_detail(row, if row is .Some(_) { rp.list_events(id, 500i64) ?? [] } else { [] })
+        }
+        std.sync.Shared.with_mutex<store.Store, ThreadDetailReply>(db_ref) { mut s =>
+            let row = s.get_thread(id) ?? .None
+            thread_detail(row, if row is .Some(_) { s.list_events(id, 500i64) ?? [] } else { [] })
+        }
+    }
+
+    fn get_thread_session(id: str) -> ThreadSessionReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        thread_session(fx, id)
     }
 
     fn delete_thread(id: str) -> OkReply {
-        let err_msg = std.sync.Shared.with_mutex<store.Store, str>(db_ref, |mut s: store.Store| -> str {
-            try {
-                s.delete_thread(id)?
-                ""
-            } catch {
-                err => std.text.show(err)
-            }
-        })
-        OkReply { ok: err_msg.is_empty(), error: err_msg }
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let _ = abort_thread(fx, id)
+        let deleted = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db_ref) { mut s => try s.delete_thread(id) }
+        agent.AcpSessions.close_thread(id)
+        ok_reply(deleted)
     }
 
     fn fork_thread(id: str, body: ForkRequest) -> ForkReply {
-        let now_ms = std.sys.Clock.wall().ns / 1000000i64
-        std.sync.Shared.with_mutex<store.Store, ForkReply>(db_ref, |mut s: store.Store| -> ForkReply {
-            try {
-                let res = s.fork_thread(store.ForkThreadInput {
-                    source_id: id.clone(),
-                    new_id: body.new_id.clone(),
-                    title: body.title.clone(),
-                    machine_id: body.machine_id.clone(),
-                    cwd: body.cwd.clone(),
-                    now_ms: now_ms,
-                })?
-                if res is .Some(t) {
-                    ForkReply { ok: true, thread: .Some(t) }
-                } else {
-                    ForkReply { ok: false }
-                }
-            } catch {
-                err => {
-                    let _ = err
-                    ForkReply { ok: false }
-                }
-            }
-        })
+        let input = store.ForkThreadInput {
+            source_id: id.clone(),
+            new_id: body.new_id.clone(),
+            title: body.title.clone(),
+            machine_id: body.machine_id.clone(),
+            cwd: body.cwd.clone(),
+            now_ms: wall_ms(),
+        }
+        let forked = std.sync.Shared.with_mutex<store.Store, Option<store.ThreadRow>>(db_ref) { mut s => s.fork_thread(input) ?? .None }
+        ForkReply { ok: forked is .Some(_), thread: forked }
     }
 
-    fn send_turn(id: str, body: SendRequest) -> SendReply {
-        let now_ms = std.sys.Clock.wall().ns / 1000000i64
-        let existing = std.sync.Shared.with_mutex<store.Store, Option<store.DurableTurnRow>>(db_ref, |mut s: store.Store| -> Option<store.DurableTurnRow> {
-            try {
-                s.get_turn_by_op_id(body.op_id.clone())?
-            } catch {
-                err => {
-                    let _ = err
-                    .None
-                }
-            }
-        })
-        if existing is .Some(prev) {
-            return SendReply {
-                ok: prev.phase == "done",
-                turn_id: prev.id,
-                deduplicated: true,
-                text: prev.result_text,
-                steps: 0u64,
-                error: prev.error_msg,
-            }
-        }
+    fn send_turn(id: str, body: SendRequest, traceparent: Option<str>, tracestate: Option<str>) -> SendReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        send_from_client(fx, id, body, trace_parent(traceparent, tracestate))
+    }
 
-        let turn_id = "turn:${id}:${body.op_id}"
-        let history_events = std.sync.Shared.with_mutex<store.Store, Vec<store.EventRow>>(db_ref, |mut s: store.Store| -> Vec<store.EventRow> {
-            try {
-                s.upsert_durable_turn(store.DurableTurnRow {
-                    id: turn_id.clone(),
-                    thread_id: id.clone(),
-                    op_id: body.op_id.clone(),
-                    phase: "running",
-                    prompt: body.prompt.clone(),
-                    attempts: 1i64,
-                    max_attempts: 3i64,
-                    created_at: now_ms,
-                    updated_at: now_ms,
-                })?
-                s.list_events(id.clone(), 50i64)?
-            } catch {
-                err => {
-                    let _ = err
-                    []
-                }
-            }
-        })
-
-        let hist_msgs: Vec<agent.Message> = []
-        for ev in history_events {
-            hist_msgs.push(agent.Message { role: ev.author.clone(), content: ev.text.clone() })
-        }
-
-        let core_blocks = std.sync.Shared.with_mutex<store.Store, Vec<store.CoreMemoryBlock>>(db_ref, |mut s: store.Store| -> Vec<store.CoreMemoryBlock> {
-            try {
-                s.list_core_memory()?
-            } catch {
-                err => {
-                    let _ = err
-                    []
-                }
-            }
-        })
-        let thr_opt = std.sync.Shared.with_mutex<store.Store, Option<store.ThreadRow>>(db_ref, |mut s: store.Store| -> Option<store.ThreadRow> {
-            try {
-                s.get_thread(id.clone())?
-            } catch {
-                err => {
-                    let _ = err
-                    .None
-                }
-            }
-        })
-        let prev_harness = if thr_opt is .Some(t) { t.harness.clone() } else { "adk" }
-        let target_harness = if !body.harness.is_empty() { body.harness.clone() } else { prev_harness.clone() }
-        let thr_brief = if thr_opt is .Some(t) { t.brief.clone() } else { "" }
-        let thr_cwd = if thr_opt is .Some(t) { t.cwd.clone() } else { "." }
-        let switched_harness = target_harness != prev_harness && !history_events.is_empty()
-        let effective_prompt = if switched_harness {
-            agent.build_handoff_prompt(thr_brief, history_events.view_of(), body.prompt)
-        } else {
-            body.prompt.clone()
-        }
-
-        let core_suffix = store.render_core_memory_prompt(core_blocks.view_of())
-        let ws_suffix = agent.discover_workspace_instructions(thr_cwd)
-
-        let req = agent.TurnRequest {
-            thread_id: id.clone(),
-            model: body.model.clone(),
-            system_prompt: "You are Falq, an autonomous AI agent running natively on Blood.${core_suffix}${ws_suffix}",
-            prompt: effective_prompt.clone(),
-            interaction_mode: body.interaction_mode.clone(),
-            max_steps: 12u64,
-        }
-
-        let remote_ep = if thr_opt is .Some(thr) {
-            if !thr.machine_id.is_empty() && thr.machine_id != "local" {
-                std.sync.Shared.with_mutex<store.Store, str>(db_ref, |mut s: store.Store| -> str {
-                    try {
-                        let ms = s.list_machines()?
-                        for m in ms {
-                            if m.id == thr.machine_id && m.enabled && !m.endpoint.is_empty() {
-                                return m.endpoint.clone()
-                            }
-                        }
-                        ""
-                    } catch {
-                        err => {
-                            let _ = err
-                            ""
-                        }
-                    }
-                })
-            } else {
-                ""
-            }
-        } else {
-            ""
-        }
-
-        let run_res: Result<agent.TurnOutcome, agent.LlmError> = if target_harness == "claude" {
-            let sid = if thr_opt is .Some(t) {
-                agent.get_provider_session(t.provider_session_ids_json, "claude") ?? ""
-            } else {
-                ""
-            }
-            let claude_res = try agent.run_claude_cli(agent.ClaudeRunRequest {
-                prompt: effective_prompt,
-                session_id: sid,
-                cwd: thr_cwd,
-                model: body.model.clone(),
-                timeout_ms: 120000u64,
-            })
-            match claude_res {
-                .Ok(cr) => {
-                    if !cr.provider_session_id.is_empty() {
-                        if thr_opt is .Some(t) {
-                            let updated_t = t.clone()
-                            updated_t.harness = "claude"
-                            updated_t.provider_session_ids_json = agent.set_provider_session(
-                                updated_t.provider_session_ids_json,
-                                "claude",
-                                cr.provider_session_id,
-                            )
-                            let _ = std.sync.Shared.with_mutex<store.Store, bool>(db_ref, |mut s: store.Store| -> bool {
-                                try {
-                                    s.upsert_thread(updated_t.clone())?
-                                    true
-                                } catch {
-                                    err => {
-                                        let _ = err
-                                        false
-                                    }
-                                }
-                            })
-                        }
-                    }
-                    .Ok(agent.TurnOutcome {
-                        text: cr.text,
-                        steps: 1u64,
-                        usage: cr.usage,
-                        messages: [],
-                    })
-                }
-                .Err(e) => .Err(e)
-            }
-        } else if !remote_ep.is_empty() {
-            let now_sec = now_ms / 1000i64
-            let node_tok = try {
-                store.mint_falq_jwt(jwt_secret, "falq-primary", "node", now_sec, 300i64)?
-            } catch {
-                err => {
-                    let _ = err
-                    ""
-                }
-            }
-            provide { agent.RemoteNodeTools(remote_ep, node_tok), agent.HubEventSink(id.clone(), hub), SqliteStepStore(db_ref) } {
-                try agent.run_turn_durable(req, turn_id, hist_msgs.view_of())
-            }
-        } else {
-            provide { FalqServerTools(id.clone(), db_ref, subagents, hub), agent.HubEventSink(id.clone(), hub), SqliteStepStore(db_ref) } {
-                try agent.run_turn_durable(req, turn_id, hist_msgs.view_of())
-            }
-        }
-        let end_ms = std.sys.Clock.wall().ns / 1000000i64
-        match run_res {
-            .Ok(outcome) => {
-                let _ = std.sync.Shared.with_mutex<store.Store, bool>(db_ref, |mut s: store.Store| -> bool {
-                    try {
-                        s.append_event(store.EventRow {
-                            id: "${turn_id}:u",
-                            thread_id: id.clone(),
-                            author: "user",
-                            text: body.prompt.clone(),
-                            created_at: now_ms,
-                        })?
-                        s.append_event(store.EventRow {
-                            id: "${turn_id}:a",
-                            thread_id: id.clone(),
-                            author: "assistant",
-                            text: outcome.text.clone(),
-                            created_at: end_ms,
-                        })?
-                        s.record_usage(store.UsageRecord {
-                            id: "${turn_id}:usage",
-                            thread_id: id.clone(),
-                            model: body.model.clone(),
-                            input_tokens: outcome.usage.input_tokens,
-                            output_tokens: outcome.usage.output_tokens,
-                            cache_read_tokens: outcome.usage.cache_read_tokens,
-                            cost_micro_usd: outcome.usage.cost_micro_usd,
-                            created_at: end_ms,
-                        })?
-                        s.upsert_durable_turn(store.DurableTurnRow {
-                            id: turn_id.clone(),
-                            thread_id: id.clone(),
-                            op_id: body.op_id.clone(),
-                            phase: "done",
-                            prompt: body.prompt.clone(),
-                            attempts: 1i64,
-                            max_attempts: 3i64,
-                            result_text: outcome.text.clone(),
-                            created_at: now_ms,
-                            updated_at: end_ms,
-                        })?
-                        true
-                    } catch {
-                        err => {
-                            let _ = err
-                            false
-                        }
-                    }
-                })
-                let hook_rows = std.sync.Shared.with_mutex<store.Store, Vec<store.PluginRow>>(db_ref, |mut s: store.Store| -> Vec<store.PluginRow> {
-                    try {
-                        s.list_plugins()?
-                    } catch {
-                        err => {
-                            let _ = err
-                            []
-                        }
-                    }
-                })
-                if !hook_rows.is_empty() {
-                    let plugins: Vec<agent.PluginManifest> = []
-                    for r in hook_rows {
-                        let dec: Option<agent.PluginManifest> = try {
-                            .Some(std.json.decode<agent.PluginManifest>(r.manifest_json)?)
-                        } catch {
-                            std.json.Bad { .. } => .None
-                        }
-                        if dec is .Some(m) {
-                            plugins.push(m)
-                        }
-                    }
-                    let _ = agent.dispatch_hook_event(plugins.view_of(), "after:turn", "{\"thread_id\":\"${id}\",\"turn_id\":\"${turn_id}\"}")
-                }
-                SendReply {
-                    ok: true,
-                    turn_id: turn_id,
-                    deduplicated: false,
-                    text: outcome.text,
-                    steps: outcome.steps,
-                }
-            }
-            .Err(llm_err) => {
-                let _ = std.sync.Shared.with_mutex<store.Store, bool>(db_ref, |mut s: store.Store| -> bool {
-                    try {
-                        s.upsert_durable_turn(store.DurableTurnRow {
-                            id: turn_id.clone(),
-                            thread_id: id.clone(),
-                            op_id: body.op_id.clone(),
-                            phase: "failed",
-                            prompt: body.prompt.clone(),
-                            attempts: 1i64,
-                            max_attempts: 3i64,
-                            error_msg: llm_err.message.clone(),
-                            created_at: now_ms,
-                            updated_at: end_ms,
-                        })?
-                        true
-                    } catch {
-                        err => {
-                            let _ = err
-                            false
-                        }
-                    }
-                })
-                SendReply {
-                    ok: false,
-                    turn_id: turn_id,
-                    error: llm_err.message,
-                }
-            }
-        }
+    fn steer_turn(id: str, body: SteerRequest, traceparent: Option<str>, tracestate: Option<str>) -> SteerReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        steer_from_user(fx, id, body.prompt, trace_parent(traceparent, tracestate))
     }
 
     fn abort_turn(id: str) -> OkReply {
-        let now_ms = std.sys.Clock.wall().ns / 1000000i64
-        let updated = std.sync.Shared.with_mutex<store.Store, bool>(db_ref, |mut s: store.Store| -> bool {
-            try {
-                s.update_thread_active_turn_phase(id.clone(), "cancelled", now_ms)?
-            } catch {
-                err => {
-                    let _ = err
-                    false
-                }
-            }
-        })
-        OkReply { ok: updated }
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        OkReply { ok: abort_thread(fx, id) }
     }
 
     fn confirm_turn(id: str, body: ConfirmRequest) -> OkReply {
-        let now_ms = std.sys.Clock.wall().ns / 1000000i64
-        let target_phase = if body.approved { "running" } else { "cancelled" }
-        let updated = std.sync.Shared.with_mutex<store.Store, bool>(db_ref, |mut s: store.Store| -> bool {
-            try {
-                s.update_thread_active_turn_phase(id.clone(), target_phase, now_ms)?
-            } catch {
-                err => {
-                    let _ = err
-                    false
-                }
-            }
-        })
-        OkReply { ok: updated }
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        confirm_thread(fx, id, body)
+    }
+
+    fn answer_question(id: str, body: QuestionAnswerRequest) -> OkReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        answer_question_thread(fx, id, body)
+    }
+
+    fn answer_secret(id: str, body: SecretAnswerRequest) -> OkReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        answer_secret_thread(fx, vault_key.view_of(), id, body)
     }
 
     fn pending_turns() -> PendingTurnsReply {
-        let out = std.sync.Shared.with_mutex<store.Store, Vec<store.DurableTurnRow>>(db_ref, |mut s: store.Store| -> Vec<store.DurableTurnRow> {
-            try {
-                s.list_incomplete_turns()?
-            } catch {
-                err => {
-                    let _ = err
-                    []
-                }
-            }
-        })
+        let out = std.sync.Shared.with_mutex<store.Store, Vec<store.DurableTurnRow>>(db_ref) { mut s => s.list_incomplete_turns() ?? [] }
         PendingTurnsReply { turns: out }
     }
 
     fn list_projects() -> ProjectsReply {
-        let out = std.sync.Shared.with_mutex<store.Store, Vec<store.ProjectRow>>(db_ref, |mut s: store.Store| -> Vec<store.ProjectRow> {
-            try {
-                s.list_projects()?
-            } catch {
-                err => {
-                    let _ = err
-                    []
-                }
-            }
-        })
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        if fx.readers is .Some(rp) && (try rp.list_projects()) is .Ok(rows) {
+            return ProjectsReply { projects: rows }
+        }
+        let out = std.sync.Shared.with_mutex<store.Store, Vec<store.ProjectRow>>(db_ref) { mut s => s.list_projects() ?? [] }
         ProjectsReply { projects: out }
     }
 
     fn upsert_project(body: store.ProjectRow) -> OkReply {
-        let err_msg = std.sync.Shared.with_mutex<store.Store, str>(db_ref, |mut s: store.Store| -> str {
-            try {
-                s.upsert_project(body.clone())?
-                ""
-            } catch {
-                err => std.text.show(err)
-            }
-        })
-        OkReply { ok: err_msg.is_empty(), error: err_msg }
+        ok_reply(std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db_ref) { mut s => try s.upsert_project(body.clone()) })
     }
 
     fn list_machines() -> MachinesReply {
-        let out = std.sync.Shared.with_mutex<store.Store, Vec<store.MachineRow>>(db_ref, |mut s: store.Store| -> Vec<store.MachineRow> {
-            try {
-                s.list_machines()?
-            } catch {
-                err => {
-                    let _ = err
-                    []
-                }
-            }
-        })
+        let out = std.sync.Shared.with_mutex<store.Store, Vec<store.MachineRow>>(db_ref) { mut s => s.list_machines() ?? [] }
         MachinesReply { machines: out }
     }
 
     fn upsert_machine(body: store.MachineRow) -> OkReply {
-        let err_msg = std.sync.Shared.with_mutex<store.Store, str>(db_ref, |mut s: store.Store| -> str {
-            try {
-                s.upsert_machine(body.clone())?
-                ""
-            } catch {
-                err => std.text.show(err)
-            }
-        })
-        OkReply { ok: err_msg.is_empty(), error: err_msg }
+        ok_reply(std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db_ref) { mut s => try s.upsert_machine(body.clone()) })
     }
 
-    fn mint_machine_token(body: MintTokenRequest) -> MintTokenReply {
-        let now_sec = std.sys.Clock.wall().ns / 1000000000i64
-        try {
-            let tok = store.mint_falq_jwt(jwt_secret, body.subject, body.scope, now_sec, body.ttl_sec)?
-            MintTokenReply { ok: true, token: tok }
-        } catch {
-            err => MintTokenReply { ok: false, error: std.text.show(err) }
-        }
-    }
+    fn mint_machine_token(body: MintTokenRequest) -> MintTokenReply { mint_node_token(jwt_secret, body) }
 
     fn list_routines() -> RoutinesReply {
-        let out = std.sync.Shared.with_mutex<store.Store, Vec<store.RoutineRow>>(db_ref, |mut s: store.Store| -> Vec<store.RoutineRow> {
-            try {
-                s.list_routines()?
-            } catch {
-                err => {
-                    let _ = err
-                    []
-                }
-            }
-        })
+        let out = std.sync.Shared.with_mutex<store.Store, Vec<store.RoutineRow>>(db_ref) { mut s => s.list_routines() ?? [] }
         RoutinesReply { routines: out }
     }
 
     fn upsert_routine(body: store.RoutineRow) -> OkReply {
-        let err_msg = std.sync.Shared.with_mutex<store.Store, str>(db_ref, |mut s: store.Store| -> str {
-            try {
-                s.upsert_routine(body.clone())?
-                ""
-            } catch {
-                err => std.text.show(err)
-            }
-        })
-        OkReply { ok: err_msg.is_empty(), error: err_msg }
+        ok_reply(std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db_ref) { mut s => try s.upsert_routine(body.clone()) })
     }
 
     fn save_checkpoint(body: store.CheckpointRow) -> OkReply {
-        let err_msg = std.sync.Shared.with_mutex<store.Store, str>(db_ref, |mut s: store.Store| -> str {
-            try {
-                s.save_checkpoint(body.clone())?
-                ""
-            } catch {
-                err => std.text.show(err)
-            }
-        })
-        OkReply { ok: err_msg.is_empty(), error: err_msg }
+        ok_reply(std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db_ref) { mut s => try s.save_checkpoint(body.clone()) })
     }
 
     fn undo_turn(turn_id: str) -> UndoReply {
-        let cps = std.sync.Shared.with_mutex<store.Store, Vec<store.CheckpointRow>>(db_ref, |mut s: store.Store| -> Vec<store.CheckpointRow> {
-            try {
-                s.list_checkpoints(turn_id.clone())?
-            } catch {
-                err => {
-                    let _ = err
-                    []
-                }
-            }
-        })
-        let restored: u64 = 0u64
-        for cp in cps {
-            try {
-                std.sys.write_text(cp.path, cp.before_content)?
-                restored += 1u64
-            } catch {
-                std.sys.IoError { .. } => return UndoReply { ok: false, restored_files: restored, error: "failed restoring ${cp.path}" }
-            }
-        }
-        UndoReply { ok: true, restored_files: restored }
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        undo_turn_files(fx, turn_id)
     }
 
-    fn vault_set(body: VaultSetRequest) -> OkReply {
-        let now_ms = std.sys.Clock.wall().ns / 1000000i64
-        let err_msg = std.sync.Shared.with_mutex<store.Store, str>(db_ref, |mut s: store.Store| -> str {
-            try {
-                s.vault_set_secure(vault_key.view_of(), body.key.clone(), body.value.clone(), now_ms)?
-                ""
-            } catch {
-                store.VaultError { message } => message
-                err => std.text.show(err)
-            }
-        })
-        OkReply { ok: err_msg.is_empty(), error: err_msg }
-    }
+    fn vault_set(body: VaultSetRequest) -> OkReply { seal_secret(db_ref, vault_key.view_of(), body.key, body.value) }
 
-    fn vault_get(body: VaultGetRequest) -> VaultGetReply {
-        std.sync.Shared.with_mutex<store.Store, VaultGetReply>(db_ref, |mut s: store.Store| -> VaultGetReply {
-            try {
-                let res = s.vault_get(vault_key.view_of(), body.key.clone())?
-                if res is .Some(v) {
-                    VaultGetReply { found: true, value: v }
-                } else {
-                    VaultGetReply { found: false }
-                }
-            } catch {
-                store.VaultError { message } => VaultGetReply { found: false, error: message }
-                err => VaultGetReply { found: false, error: std.text.show(err) }
-            }
-        })
-    }
+    fn vault_get(body: VaultGetRequest) -> VaultGetReply { open_secret(db_ref, vault_key.view_of(), body.key) }
 
     fn vault_del(key: str) -> OkReply {
-        let err_msg = std.sync.Shared.with_mutex<store.Store, str>(db_ref, |mut s: store.Store| -> str {
-            try {
-                s.vault_del(key)?
-                ""
-            } catch {
-                err => std.text.show(err)
-            }
-        })
-        OkReply { ok: err_msg.is_empty(), error: err_msg }
+        ok_reply(std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db_ref) { mut s => try s.vault_del(key) })
     }
 
     fn usage() -> store.UsageSummary {
-        std.sync.Shared.with_mutex<store.Store, store.UsageSummary>(db_ref, |mut s: store.Store| -> store.UsageSummary {
-            try {
-                s.total_usage_summary()?
-            } catch {
-                err => {
-                    let _ = err
-                    store.UsageSummary {
-                        input_tokens: 0i64,
-                        output_tokens: 0i64,
-                        cache_read_tokens: 0i64,
-                        cost_usd: "0.000000",
-                    }
-                }
-            }
-        })
+        std.sync.Shared.with_mutex<store.Store, store.UsageSummary>(db_ref) { mut s => s.total_usage_summary() ?? no_usage() }
     }
 
     fn list_core_memory() -> CoreMemoryReply {
-        let out = std.sync.Shared.with_mutex<store.Store, Vec<store.CoreMemoryBlock>>(db_ref, |mut s: store.Store| -> Vec<store.CoreMemoryBlock> {
-            try {
-                s.list_core_memory()?
-            } catch {
-                err => {
-                    let _ = err
-                    []
-                }
-            }
-        })
+        let out = std.sync.Shared.with_mutex<store.Store, Vec<store.CoreMemoryBlock>>(db_ref) { mut s => s.list_core_memory() ?? [] }
         CoreMemoryReply { blocks: out }
     }
 
     fn set_core_memory(body: store.CoreMemoryBlock) -> OkReply {
-        let now_ms = std.sys.Clock.wall().ns / 1000000i64
+        let now_ms = wall_ms()
         let blk = store.CoreMemoryBlock {
             key: body.key.clone(),
             content: body.content.clone(),
             updated_at: if body.updated_at == 0i64 { now_ms } else { body.updated_at },
         }
-        let err_msg = std.sync.Shared.with_mutex<store.Store, str>(db_ref, |mut s: store.Store| -> str {
-            try {
-                s.set_core_memory(blk)?
-                ""
-            } catch {
-                err => std.text.show(err)
-            }
-        })
-        OkReply { ok: err_msg.is_empty(), error: err_msg }
+        ok_reply(std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db_ref) { mut s => try s.set_core_memory(blk) })
     }
 
     fn archive_memory(body: store.ArchivalMemoryRow) -> OkReply {
-        let now_ms = std.sys.Clock.wall().ns / 1000000i64
-        let row = store.ArchivalMemoryRow {
+        let now_ms = wall_ms()
+        let ts = if body.created_at == 0i64 { now_ms } else { body.created_at }
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let ok = index_memory_record(fx.db, fx.vec_cache, MemoryRecordInput {
             id: body.id.clone(),
             tags: body.tags.clone(),
             content: body.content.clone(),
-            created_at: if body.created_at == 0i64 { now_ms } else { body.created_at },
-        }
-        let err_msg = std.sync.Shared.with_mutex<store.Store, str>(db_ref, |mut s: store.Store| -> str {
-            try {
-                s.archive_memory(row)?
-                ""
-            } catch {
-                err => std.text.show(err)
-            }
+            created_at: ts,
         })
-        OkReply { ok: err_msg.is_empty(), error: err_msg }
+        OkReply { ok: ok, error: if ok { "" } else { "failed to archive memory" } }
     }
 
     fn search_memory(body: MemorySearchRequest) -> ArchivalMemoryReply {
-        let out = std.sync.Shared.with_mutex<store.Store, Vec<store.ArchivalMemoryRow>>(db_ref, |mut s: store.Store| -> Vec<store.ArchivalMemoryRow> {
-            try {
-                s.search_archival_memory(body.query.clone(), body.limit)?
-            } catch {
-                err => {
-                    let _ = err
-                    []
-                }
-            }
-        })
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let lim: u64 = if body.limit <= 0i64 { 20u64 } else { body.limit.to_u64() }
+        let hits = recall_memory_hybrid_with_readers(fx.db, fx.readers, fx.vec_cache, body.query, lim)
+        let out: Vec<store.ArchivalMemoryRow> = Vec.with_capacity(hits.len())
+        for h in move hits {
+            out.push(store.ArchivalMemoryRow {
+                id: h.id,
+                tags: h.tags,
+                content: h.content,
+                created_at: h.created_at,
+            })
+        }
         ArchivalMemoryReply { items: out }
     }
 
     fn append_daily_log(body: store.DailyLogRow) -> OkReply {
-        let now_ms = std.sys.Clock.wall().ns / 1000000i64
+        let now_ms = wall_ms()
         let row = store.DailyLogRow {
             id: body.id.clone(),
             day: body.day.clone(),
             entry: body.entry.clone(),
             created_at: if body.created_at == 0i64 { now_ms } else { body.created_at },
         }
-        let err_msg = std.sync.Shared.with_mutex<store.Store, str>(db_ref, |mut s: store.Store| -> str {
-            try {
-                s.append_daily_log(row)?
-                ""
-            } catch {
-                err => std.text.show(err)
-            }
-        })
-        OkReply { ok: err_msg.is_empty(), error: err_msg }
+        ok_reply(std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db_ref) { mut s => try s.append_daily_log(row) })
     }
 
     fn list_daily_logs(day: str) -> DailyLogsReply {
-        let out = std.sync.Shared.with_mutex<store.Store, Vec<store.DailyLogRow>>(db_ref, |mut s: store.Store| -> Vec<store.DailyLogRow> {
-            try {
-                s.list_daily_logs(day.clone())?
-            } catch {
-                err => {
-                    let _ = err
-                    []
-                }
-            }
-        })
+        let out = std.sync.Shared.with_mutex<store.Store, Vec<store.DailyLogRow>>(db_ref) { mut s => s.list_daily_logs(day.clone()) ?? [] }
         DailyLogsReply { logs: out }
     }
 
     fn mcp_gateway_view() -> agent.McpGatewayView {
-        let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.McpToolRow>>(db_ref, |mut s: store.Store| -> Vec<store.McpToolRow> {
-            try {
-                s.list_mcp_tools()?
-            } catch {
-                err => {
-                    let _ = err
-                    []
-                }
-            }
-        })
-        let specs: Vec<agent.McpToolSpec> = Vec.with_capacity(rows.len())
-        for r in rows {
-            specs.push(agent.McpToolSpec {
-                server: r.server.clone(),
-                name: r.name.clone(),
-                description: r.description.clone(),
-                input_schema_json: r.input_schema_json.clone(),
-            })
-        }
-        agent.build_lazy_mcp_view(specs.view_of(), 10u64)
+        agent.build_lazy_mcp_view(stored_mcp_specs(db_ref).view_of(), 10u64)
     }
 
     fn register_mcp_tool(body: store.McpToolRow) -> OkReply {
-        let err_msg = std.sync.Shared.with_mutex<store.Store, str>(db_ref, |mut s: store.Store| -> str {
-            try {
-                s.upsert_mcp_tool(body.clone())?
-                ""
-            } catch {
-                err => std.text.show(err)
-            }
-        })
-        OkReply { ok: err_msg.is_empty(), error: err_msg }
+        ok_reply(std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db_ref) { mut s => try s.upsert_mcp_tool(body.clone()) })
     }
 
     fn search_mcp_tools(body: McpSearchRequest) -> McpSearchReply {
-        let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.McpToolRow>>(db_ref, |mut s: store.Store| -> Vec<store.McpToolRow> {
-            try {
-                s.list_mcp_tools()?
-            } catch {
-                err => {
-                    let _ = err
-                    []
-                }
-            }
-        })
-        let specs: Vec<agent.McpToolSpec> = Vec.with_capacity(rows.len())
-        for r in rows {
-            specs.push(agent.McpToolSpec {
-                server: r.server.clone(),
-                name: r.name.clone(),
-                description: r.description.clone(),
-                input_schema_json: r.input_schema_json.clone(),
-            })
+        McpSearchReply { tools: agent.search_mcp_tools(stored_mcp_specs(db_ref).view_of(), body.query, body.limit) }
+    }
+
+    fn list_mcp_resources() -> McpResourcesReply {
+        McpResourcesReply { resources: agent.McpTools.list_resources() }
+    }
+
+    fn read_mcp_resource(body: McpReadResourceRequest) -> McpTextReply {
+        try {
+            McpTextReply { ok: true, content: agent.McpTools.read_resource(body.server, body.uri)? }
+        } catch {
+            agent.ToolError { message, .. } => McpTextReply { ok: false, error: message }
         }
-        McpSearchReply { tools: agent.search_mcp_tools(specs.view_of(), body.query, body.limit) }
+    }
+
+    fn list_mcp_prompts() -> McpPromptsReply {
+        McpPromptsReply { prompts: agent.McpTools.list_prompts() }
+    }
+
+    fn get_mcp_prompt(body: McpGetPromptRequest) -> McpTextReply {
+        try {
+            McpTextReply { ok: true, content: agent.McpTools.get_prompt(body.server, body.name, body.args_json)? }
+        } catch {
+            agent.ToolError { message, .. } => McpTextReply { ok: false, error: message }
+        }
+    }
+
+    fn start_mcp_oauth(_server: str, _body: McpOAuthStartBody) -> McpOAuthStartReply {
+        McpOAuthStartReply { ok: false, error: "oauth logins are not set up here" }
+    }
+
+    fn finish_mcp_oauth(_server: str, _code: str, _state: str) -> OkReply {
+        OkReply { ok: false, error: "oauth logins are not set up here" }
     }
 
     fn list_plugins() -> PluginsReply {
-        let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.PluginRow>>(db_ref, |mut s: store.Store| -> Vec<store.PluginRow> {
-            try {
-                s.list_plugins()?
-            } catch {
-                err => {
-                    let _ = err
-                    []
-                }
-            }
-        })
-        let out: Vec<agent.PluginManifest> = []
-        for r in rows {
-            let decoded: Option<agent.PluginManifest> = try {
-                .Some(std.json.decode<agent.PluginManifest>(r.manifest_json)?)
-            } catch {
-                std.json.Bad { .. } => .None
-            }
-            if decoded is .Some(m) {
-                out.push(m)
-            }
-        }
-        PluginsReply { plugins: out }
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        // Settings may hold tokens.
+        PluginsReply { plugins: [agent.PluginManifest { settings_json: "{}", ..p.clone() } for p in installed_plugins(fx, "")] }
     }
 
     fn register_plugin(body: agent.PluginManifest) -> OkReply {
-        let now_ms = std.sys.Clock.wall().ns / 1000000i64
+        if body.id.trim().is_empty() || body.id.contains(":") {
+            return OkReply { ok: false, error: "plugin id must be non-empty and must not contain ':'" }
+        }
+        let now_ms = wall_ms()
         let raw = std.json.encode(body.clone())
         let row = store.PluginRow { id: body.id.clone(), manifest_json: raw, updated_at: now_ms }
-        let err_msg = std.sync.Shared.with_mutex<store.Store, str>(db_ref, |mut s: store.Store| -> str {
-            try {
-                s.upsert_plugin(row)?
-                ""
-            } catch {
-                err => std.text.show(err)
-            }
-        })
-        OkReply { ok: err_msg.is_empty(), error: err_msg }
+        ok_reply(std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db_ref) { mut s => try s.upsert_plugin(row) })
     }
 
     fn delete_plugin(id: str) -> OkReply {
-        let err_msg = std.sync.Shared.with_mutex<store.Store, str>(db_ref, |mut s: store.Store| -> str {
-            try {
-                s.delete_plugin(id)?
-                ""
-            } catch {
-                err => std.text.show(err)
-            }
-        })
-        OkReply { ok: err_msg.is_empty(), error: err_msg }
+        ok_reply(std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db_ref) { mut s => try s.delete_plugin(id) })
     }
 
     fn plugin_vault_set(id: str, body: VaultSetRequest) -> OkReply {
-        let now_ms = std.sys.Clock.wall().ns / 1000000i64
-        let scoped = agent.plugin_vault_key(id, body.key)
-        let err_msg = std.sync.Shared.with_mutex<store.Store, str>(db_ref, |mut s: store.Store| -> str {
-            try {
-                s.vault_set_secure(vault_key.view_of(), scoped.clone(), body.value.clone(), now_ms)?
-                ""
-            } catch {
-                store.VaultError { message } => message
-                err => std.text.show(err)
-            }
-        })
-        OkReply { ok: err_msg.is_empty(), error: err_msg }
+        seal_secret(db_ref, vault_key.view_of(), agent.plugin_vault_key(id, body.key), body.value)
     }
 
     fn plugin_vault_get(id: str, body: VaultGetRequest) -> VaultGetReply {
-        let scoped = agent.plugin_vault_key(id, body.key)
-        std.sync.Shared.with_mutex<store.Store, VaultGetReply>(db_ref, |mut s: store.Store| -> VaultGetReply {
-            try {
-                let res = s.vault_get(vault_key.view_of(), scoped.clone())?
-                if res is .Some(v) {
-                    VaultGetReply { found: true, value: v }
-                } else {
-                    VaultGetReply { found: false }
-                }
-            } catch {
-                store.VaultError { message } => VaultGetReply { found: false, error: message }
-                err => VaultGetReply { found: false, error: std.text.show(err) }
-            }
-        })
+        open_secret(db_ref, vault_key.view_of(), agent.plugin_vault_key(id, body.key))
     }
 
     fn dispatch_hook(body: HookDispatchRequest) -> agent.HookDispatchReport {
-        let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.PluginRow>>(db_ref, |mut s: store.Store| -> Vec<store.PluginRow> {
-            try {
-                s.list_plugins()?
-            } catch {
-                err => {
-                    let _ = err
-                    []
-                }
-            }
-        })
-        let plugins: Vec<agent.PluginManifest> = []
-        for r in rows {
-            let decoded: Option<agent.PluginManifest> = try {
-                .Some(std.json.decode<agent.PluginManifest>(r.manifest_json)?)
-            } catch {
-                std.json.Bad { .. } => .None
-            }
-            if decoded is .Some(m) {
-                plugins.push(m)
-            }
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        dispatch_hooks(fx, installed_plugins(fx, "").view_of(), body.event, body.payload_json)
+    }
+
+    fn list_todos(id: str) -> TodosReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        if fx.readers is .Some(rp) && (try rp.list_todos(id)) is .Ok(rows) {
+            return TodosReply { todos: rows }
         }
-        agent.dispatch_hook_event(plugins.view_of(), body.event, body.payload_json)
+        let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.TodoRow>>(db_ref, { mut s =>
+            s.list_todos(id) ?? []
+        })
+        TodosReply { todos: rows }
+    }
+
+    fn replace_todos(id: str, body: TodoReplaceRequest) -> OkReply {
+        let now_ms = wall_ms()
+        ok_reply(std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db_ref) { mut s => try s.replace_todos(id, body.todos.view_of(), now_ms) })
+    }
+
+    fn search_threads(body: ThreadSearchRequest) -> ThreadsReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        if fx.readers is .Some(rp) && (try rp.search_threads(body.query, body.limit)) is .Ok(rows) {
+            return ThreadsReply { threads: rows }
+        }
+        let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.ThreadRow>>(db_ref, { mut s =>
+            s.search_threads(body.query, body.limit) ?? []
+        })
+        ThreadsReply { threads: rows }
+    }
+}
+
+pub layer FalqOpsApiLive(
+    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
+    subagents: std.sync.Shared<std.sync.Mutex<agent.SubagentHubState>>,
+    cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
+): FalqOpsApi needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, pty.PtySys, std.os.Libc, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpSessions, agent.AcpTerminalBridge, agent.McpTools, WebTools, agent.Embedder } {
+    fn run_pty(body: LivePtyRequest) -> agent.LivePtyResult fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        try {
+            agent.run_live_pty(body.command, body.cwd, body.rows, body.cols, fx.base_child_env)?
+        } catch {
+            std.sys.IoError { .. } => fail http.Answered { answer: http.Response.error_json(500u16, "pty_error", "failed to run live OS PTY") }
+        }
     }
 
     fn list_terminals() -> TerminalsReply {
-        let out = std.sync.Shared.with_mutex<agent.TerminalHubState, Vec<agent.TerminalInfo>>(terms, |mut st: agent.TerminalHubState| -> Vec<agent.TerminalInfo> {
-            st.list()
-        })
-        TerminalsReply { terminals: out }
+        TerminalsReply { terminals: std.sync.Shared.with_mutex<agent.TerminalHubState, Vec<agent.TerminalInfo>>(terms) { mut st => st.list() } }
     }
 
     fn open_terminal(body: TerminalOpenRequest) -> agent.TerminalInfo {
-        std.sync.Shared.with_mutex<agent.TerminalHubState, agent.TerminalInfo>(terms, |mut st: agent.TerminalHubState| -> agent.TerminalInfo {
-            try {
-                st.open(body.id.clone(), body.cwd.clone(), body.rows, body.cols)?
-            } catch {
-                std.sys.IoError { .. } => agent.TerminalInfo { id: body.id.clone(), cwd: body.cwd.clone(), rows: body.rows, cols: body.cols }
-            }
-        })
+        std.sync.Shared.with_mutex<agent.TerminalHubState, agent.TerminalInfo>(terms) { mut st =>
+            st.open(body.id, body.cwd, body.rows, body.cols) ?? agent.TerminalInfo { id: body.id.clone(), cwd: body.cwd.clone(), rows: body.rows, cols: body.cols }
+        }
     }
 
     fn exec_terminal(id: str, body: TerminalExecRequest) -> TerminalScreenReply {
-        std.sync.Shared.with_mutex<agent.TerminalHubState, TerminalScreenReply>(terms, |mut st: agent.TerminalHubState| -> TerminalScreenReply {
+        std.sync.Shared.with_mutex<agent.TerminalHubState, TerminalScreenReply>(terms, { mut st =>
             try {
                 let scr = st.exec_in(id, body.command, body.timeout_ms)?
                 TerminalScreenReply { found: true, screen: scr }
@@ -1127,14 +739,14 @@ pub layer FalqApiLive(
     }
 
     fn resize_terminal(id: str, body: TerminalResizeRequest) -> OkReply {
-        let ok = std.sync.Shared.with_mutex<agent.TerminalHubState, bool>(terms, |mut st: agent.TerminalHubState| -> bool {
-            st.resize(id, body.rows, body.cols)
-        })
-        OkReply { ok: ok }
+        match agent.control_terminal(terms, id, .Resize { rows: body.rows, cols: body.cols }) {
+            .Ok(_) => OkReply { ok: true }
+            .Err(reason) => OkReply { ok: false, error: reason }
+        }
     }
 
     fn screen_terminal(id: str) -> TerminalScreenReply {
-        std.sync.Shared.with_mutex<agent.TerminalHubState, TerminalScreenReply>(terms, |mut st: agent.TerminalHubState| -> TerminalScreenReply {
+        std.sync.Shared.with_mutex<agent.TerminalHubState, TerminalScreenReply>(terms, { mut st =>
             if st.screen_plain(id) is .Some(scr) {
                 TerminalScreenReply { found: true, screen: scr }
             } else {
@@ -1144,38 +756,23 @@ pub layer FalqApiLive(
     }
 
     fn close_terminal(id: str) -> OkReply {
-        let ok = std.sync.Shared.with_mutex<agent.TerminalHubState, bool>(terms, |mut st: agent.TerminalHubState| -> bool {
-            st.close(id)
-        })
-        OkReply { ok: ok }
+        OkReply { ok: agent.close_terminal(terms, id) }
     }
 
     fn worktree_create(body: WorktreeRequest) -> OkReply {
-        let cmd_str = if body.branch.is_empty() {
-            "git -C '${body.repo_dir}' worktree add --detach '${body.path}'"
-        } else {
-            "git -C '${body.repo_dir}' worktree add -B '${body.branch}' '${body.path}'"
-        }
-        try {
-            let _ = agent.run_bash(cmd_str, "", 15000u64)?
-            OkReply { ok: true }
-        } catch {
-            agent.ToolError { tool: _, message } => OkReply { ok: false, error: message }
-        }
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        add_worktree(fx, body)
     }
 
     fn worktree_remove(body: WorktreeRequest) -> OkReply {
-        let cmd_str = "git -C '${body.repo_dir}' worktree remove --force '${body.path}'"
-        try {
-            let _ = agent.run_bash(cmd_str, "", 15000u64)?
-            OkReply { ok: true }
-        } catch {
-            agent.ToolError { tool: _, message } => OkReply { ok: false, error: message }
-        }
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        drop_worktree(fx, body)
     }
 
     fn list_subagents() -> SubagentsReply {
-        std.sync.Shared.with_mutex<agent.SubagentHubState, SubagentsReply>(subagents, |mut st: agent.SubagentHubState| -> SubagentsReply {
+        std.sync.Shared.with_mutex<agent.SubagentHubState, SubagentsReply>(subagents, { mut st =>
             SubagentsReply {
                 active: st.pool.active,
                 max_concurrent: st.pool.max_concurrent,
@@ -1186,52 +783,429 @@ pub layer FalqApiLive(
     }
 
     fn delegate_subagent(body: SubagentDelegateRequest) -> SubagentDelegateReply {
-        let spawned = std.sync.Shared.with_mutex<agent.SubagentHubState, Option<agent.SubagentTaskRecord>>(subagents, |mut st: agent.SubagentHubState| -> Option<agent.SubagentTaskRecord> {
-            st.delegate(agent.DelegateInput {
-                task_id: body.task_id.clone(),
-                parent_thread_id: body.parent_thread_id.clone(),
-                machine_id: body.machine_id.clone(),
-                prompt: body.prompt.clone(),
-            })
-        })
-        if spawned is .None {
-            return SubagentDelegateReply { ok: false, error: "subagent concurrency limit reached" }
-        }
-        let empty_hist: Vec<agent.Message> = []
-        let req = agent.TurnRequest {
-            thread_id: body.task_id.clone(),
-            model: body.model.clone(),
-            system_prompt: "You are a Falq subagent. Complete the delegated task concisely.",
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let inp = agent.DelegateInput {
+            task_id: body.task_id.clone(),
+            parent_thread_id: body.parent_thread_id.clone(),
+            machine_id: body.machine_id.clone(),
             prompt: body.prompt.clone(),
-            interaction_mode: "default",
-            max_steps: 8u64,
         }
-        let res: Result<agent.TurnOutcome, agent.LlmError> = scope(max_concurrency = 4u64) {
-            let task = fork {
-                provide { agent.HubEventSink(body.parent_thread_id.clone(), hub), SqliteStepStore(db_ref) } {
-                    try agent.run_turn_durable(req, "sub:${body.task_id}", empty_hist.view_of())
-                }
-            }
-            std.tasks.Task.join_ok(move task)
+        let origin = agent.TurnOptions { interaction_mode: thread_mode(fx, body.parent_thread_id) }
+        try {
+            SubagentDelegateReply { ok: true, task: .Some(start_subagent(fx, inp, origin, body.model, false)?) }
+        } catch {
+            agent.ToolError { tool: _, message } => SubagentDelegateReply { ok: false, error: message }
         }
-        let final_rec = std.sync.Shared.with_mutex<agent.SubagentHubState, Option<agent.SubagentTaskRecord>>(subagents, |mut st: agent.SubagentHubState| -> Option<agent.SubagentTaskRecord> {
-            match res {
-                .Ok(out) => {
-                    let _ = st.finish(body.task_id, true, out.text)
-                }
-                .Err(err) => {
-                    let _ = st.finish(body.task_id, false, err.message)
-                }
-            }
-            st.tasks.get_cloned(body.task_id)
-        })
-        SubagentDelegateReply { ok: true, task: final_rec }
     }
 
     fn cancel_subagent(id: str) -> OkReply {
-        let ok = std.sync.Shared.with_mutex<agent.SubagentHubState, bool>(subagents, |mut st: agent.SubagentHubState| -> bool {
-            st.cancel(id)
-        })
-        OkReply { ok: ok }
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        OkReply { ok: stop_subagent(fx, id) }
     }
+
+    fn upload_blob(body: BlobUploadRequest) -> BlobUploadReply {
+        let decoded: Result<Vec<u8>, store.VaultError> = try store.base64_decode(body.base64_data)
+        let bytes = match decoded {
+            .Ok(b) => b
+            .Err(e) => return BlobUploadReply { ok: false, error: e.message }
+        }
+        let now_ms = wall_ms()
+        let saved: Result<store.BlobMeta, str> = std.sync.Shared.with_mutex<store.Store, Result<store.BlobMeta, str>>(db_ref, { mut s =>
+            try {
+                .Ok(s.put_blob(body.mime_type, body.filename, bytes.view_of(), now_ms)?)
+            } catch {
+                err => .Err(std.text.show(err))
+            }
+        })
+        match saved {
+            .Ok(meta) => BlobUploadReply { ok: true, meta: .Some(meta) }
+            .Err(e) => BlobUploadReply { ok: false, error: e }
+        }
+    }
+
+    fn get_blob(id: str) -> BlobGetReply {
+        let found = std.sync.Shared.with_mutex<store.Store, Option<store.BlobRow>>(db_ref, { mut s =>
+            s.get_blob(id) ?? .None
+        })
+        if found is .Some(b) {
+            BlobGetReply {
+                found: true,
+                meta: .Some(b.meta),
+                base64_data: store.base64_encode(b.data.view_of()),
+            }
+        } else {
+            BlobGetReply { found: false }
+        }
+    }
+
+    fn delete_blob(id: str) -> OkReply {
+        ok_reply(std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db_ref) { mut s => try s.delete_blob(id) })
+    }
+
+    fn list_webhooks() -> WebhooksReply {
+        let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.WebhookRow>>(db_ref, { mut s =>
+            s.list_webhooks() ?? []
+        })
+        for row in mut rows {
+            if !row.secret.is_empty() { row.secret = REDACTED_SECRET }
+        }
+        WebhooksReply { webhooks: rows }
+    }
+
+    fn upsert_webhook(body: store.WebhookRow) -> OkReply { save_webhook(db_ref, body) }
+
+    fn delete_webhook(id: str) -> OkReply {
+        ok_reply(std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db_ref) { mut s => try s.delete_webhook(id) })
+    }
+
+    fn receive_webhook(id: str, req: http.Request) -> WebhookTriggerReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        accept_delivery(fx, id, req)?
+    }
+
+    fn trigger_webhook(id: str, body: WebhookTriggerRequest) -> WebhookTriggerReply {
+        let wh_opt = std.sync.Shared.with_mutex<store.Store, Option<store.WebhookRow>>(db_ref, { mut s =>
+            s.get_webhook(id) ?? .None
+        })
+        let .Some(wh) = wh_opt else {
+            return WebhookTriggerReply { ok: false, error: "webhook '${id}' not found" }
+        }
+        if !wh.enabled {
+            return WebhookTriggerReply { ok: false, error: "webhook '${id}' is disabled" }
+        }
+        let payload_bytes = std.bytes.of_str(body.payload)
+        if !store.verify_webhook_hmac_sha256(wh.secret, payload_bytes.view_of(), body.signature) {
+            return WebhookTriggerReply { ok: false, error: "invalid webhook HMAC-SHA256 signature" }
+        }
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        submit_webhook_turn(fx, wh, body.payload, body.event_id)
+    }
+
+    fn list_traces() -> TracesReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        TracesReply { spans: recent_traces(fx) }
+    }
+
+    fn list_logs(limit: Option<u64>) -> LogsReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        LogsReply { logs: fx.telemetry.logs.recent(limit ?? 100u64) }
+    }
+
+    fn render_mermaid(body: MermaidRequest) -> MermaidReply fails { http.Answered } {
+        match draw_mermaid(body.diagram) {
+            .Ok(reply) => reply
+            .Err(why) => fail http.Answered { answer: http.Response.error_json(400u16, "invalid_diagram", why) }
+        }
+    }
+
+    fn list_documents() -> DocumentsReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        if fx.readers is .Some(rp) && (try rp.list_documents("", 100i64)) is .Ok(rows) {
+            return DocumentsReply { documents: rows }
+        }
+        let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.DocumentRow>>(db_ref, { mut s =>
+            s.list_documents("", 100i64) ?? []
+        })
+        DocumentsReply { documents: rows }
+    }
+
+    fn upsert_document(body: store.DocumentRow) -> DocumentReply {
+        let now_ms = wall_ms()
+        let saved: Result<store.DocumentRow, str> = std.sync.Shared.with_mutex<store.Store, Result<store.DocumentRow, str>>(db_ref, { mut s =>
+            try {
+                .Ok(s.upsert_document(body, now_ms)?)
+            } catch {
+                err => .Err(std.text.show(err))
+            }
+        })
+        match saved {
+            .Ok(doc) => DocumentReply { found: true, document: .Some(doc) }
+            .Err(e) => DocumentReply { found: false, error: e }
+        }
+    }
+
+    fn get_document(id: str) -> DocumentReply {
+        let found = std.sync.Shared.with_mutex<store.Store, Option<store.DocumentRow>>(db_ref, { mut s =>
+            s.get_document(id) ?? .None
+        })
+        if found is .Some(doc) {
+            DocumentReply { found: true, document: .Some(doc) }
+        } else {
+            DocumentReply { found: false }
+        }
+    }
+
+    fn list_document_revisions(id: str) -> DocumentRevisionsReply {
+        let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.DocumentRevisionRow>>(db_ref, { mut s =>
+            s.list_document_revisions(id, 50i64) ?? []
+        })
+        DocumentRevisionsReply { revisions: rows }
+    }
+
+    fn delete_document(id: str) -> OkReply {
+        ok_reply(std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db_ref) { mut s => try s.delete_document(id) })
+    }
+
+    fn reload_config() -> ConfigReloadReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        reload_falq_config(fx.config_path, fx.config_shared, fx.hub)
+    }
+
+    fn list_extensions() -> ExtensionsListReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let installed = installed_extensions(fx, "")
+        let enabled = enabled_extensions(installed.view_of(), stored_plugins(fx.db).view_of())
+        ExtensionsListReply {
+            extensions: [extension_view(fx, e) for e in installed],
+            conflicts: agent.apply_extension_tool_overrides(agent.builtin_tool_specs().view_of(), enabled.view_of()).conflicts,
+        }
+    }
+
+    fn toggle_extension(id: str, body: ExtensionToggleRequest) -> OkReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        if body.enabled {
+            fx.lua_plugins.reset_breaker(id)
+        }
+        switch_extension(fx, id, body.enabled)
+    }
+
+    fn reset_extension_breaker(id: str) -> OkReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        // One that ran may belong to a workspace, whose extensions are not listed here.
+        if fx.lua_plugins.health(id).is_none() && extension_state(fx, id).is_none() {
+            return OkReply { ok: false, error: "extension '${id}' not found" }
+        }
+        fx.lua_plugins.reset_breaker(id)
+        OkReply { ok: true }
+    }
+
+    fn install_extension(body: ExtensionInstallRequest) -> ExtensionInstallReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        // Not the client in scope: that one may reach private hosts, for local model servers.
+        let done: Result<agent.ExtensionManifest, agent.ToolError> = provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig {}) } {
+            try agent.install_extension_from_source(body.source, fx.home_dir)
+        }
+        match done {
+            .Ok(e) => {
+                forget_extensions(fx)
+                ExtensionInstallReply { ok: true, id: e.id.clone(), version: e.version.clone(), path: e.path.clone() }
+            }
+            .Err(e) => ExtensionInstallReply { ok: false, error: e.message.clone() }
+        }
+    }
+
+    fn delete_extension(id: str) -> OkReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        try {
+            let _ = agent.remove_extension(fx.home_dir, id)?
+            forget_extensions(fx)
+            OkReply { ok: true }
+        } catch {
+            agent.CommandError { message, .. } => OkReply { ok: false, error: message }
+        }
+    }
+
+    fn exec_command(id: str, body: CommandExecRequest) -> CommandExecReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        try {
+            CommandExecReply { ok: true, output: redact_json(fx, run_extension_command(cell, fx, active_plugins(fx, "").plugins.view_of(), id, body.args_json)?) }
+        } catch {
+            agent.CommandError { message, .. } => CommandExecReply { ok: false, error: redact(fx, message) }
+            agent.ToolError { message, .. } => CommandExecReply { ok: false, error: redact(fx, message) }
+        }
+    }
+
+    fn git_status(body: GitDirRequest) -> GitStatusReply {
+        let dir = git_dir(body.dir)
+        try {
+            GitStatusReply { ok: true, summary: .Some(store.git_summary_safe(dir)?) }
+        } catch {
+            store.ScmError { message, .. } => GitStatusReply { ok: false, error: message }
+        }
+    }
+
+    fn git_branches(body: GitDirRequest) -> GitBranchesReply {
+        let dir = git_dir(body.dir)
+        try {
+            GitBranchesReply { ok: true, branches: store.git_list_branches(dir)? }
+        } catch {
+            store.ScmError { message, .. } => GitBranchesReply { ok: false, error: message }
+        }
+    }
+
+    fn git_log(body: GitDirRequest) -> GitLogReply {
+        let dir = git_dir(body.dir)
+        try {
+            GitLogReply { ok: true, commits: store.git_recent_log(dir, body.limit)? }
+        } catch {
+            store.ScmError { message, .. } => GitLogReply { ok: false, error: message }
+        }
+    }
+
+    fn git_diff(body: GitDirRequest) -> GitDiffReply {
+        let dir = git_dir(body.dir)
+        try {
+            GitDiffReply { ok: true, patch: store.git_worktree_diff(dir, body.staged)? }
+        } catch {
+            store.ScmError { message, .. } => GitDiffReply { ok: false, error: message }
+        }
+    }
+
+    fn git_worktrees(body: GitDirRequest) -> GitWorktreesReply {
+        let dir = git_dir(body.dir)
+        try {
+            GitWorktreesReply { ok: true, worktrees: store.git_list_worktrees(dir)? }
+        } catch {
+            store.ScmError { message, .. } => GitWorktreesReply { ok: false, error: message }
+        }
+    }
+
+    fn git_commit(body: GitCommitRequest) -> OkReply {
+        let dir = git_dir(body.dir)
+        try {
+            let hash = store.git_commit_all(dir, body.message, body.paths)?
+            OkReply { ok: true, error: hash }
+        } catch {
+            store.ScmError { message, .. } => OkReply { ok: false, error: message }
+        }
+    }
+}
+
+// ---- extensions ----
+
+priv fn extension_view(fx: FalqRuntime, e: agent.ExtensionManifest) -> ExtensionView {
+    let health = fx.lua_plugins.health(e.id)
+    ExtensionView {
+        id: e.id.clone(),
+        name: e.name.clone(),
+        version: e.version.clone(),
+        kind: e.kind.clone(),
+        enabled: e.enabled,
+        default_off: e.default_off,
+        fail_mode: e.fail_mode.clone(),
+        source: e.source.clone(),
+        path: e.path.clone(),
+        pack: e.pack.clone(),
+        shadowed_from: e.shadowed_from.clone(),
+        hooks: e.hooks.clone(),
+        tools: [t.name.clone() for t in e.tools],
+        commands: e.commands.clone(),
+        r#requires: e.r#requires.clone(),
+        provides: e.provides.clone(),
+        disable_tools: e.disable_tools.clone(),
+        overrides_tool: e.overrides_tool.clone(),
+        has_settings: e.settings_json != "{}",
+        // A script's error can quote its settings or what it read.
+        health: if health is .Some(h) { .Some(agent.LuaPluginHealth { last_error: redact(fx, h.last_error), ..h.clone() }) } else { .None },
+    }
+}
+
+/// Makes the next turn look for extensions again instead of waiting for the file watcher.
+priv fn forget_extensions(fx: FalqRuntime) {
+    std.sync.Shared.with<PromptDiscoveryCache, ()>(fx.discovery_cache) { c => c.invalidate() }
+}
+
+/// Whether the extension `id` is on; `.None` when there is none.
+priv fn extension_state(fx: FalqRuntime, id: str) -> Option<bool> needs { std.sys.Fs, std.sys.Clock } {
+    for e in installed_extensions(fx, "") {
+        if e.id == id {
+            return .Some(e.enabled)
+        }
+    }
+    .None
+}
+
+priv fn switch_extension(fx: FalqRuntime, id: str, enabled: bool) -> OkReply needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    if fx.home_dir.is_empty() {
+        return OkReply { ok: false, error: "there is no home directory with a config.toml" }
+    }
+    if extension_state(fx, id).is_none() {
+        return OkReply { ok: false, error: "extension '${id}' not found" }
+    }
+    // One at a time: each call writes back the whole file it read.
+    let saved: Result<bool, agent.ToolError> = std.sync.Shared.with_mutex<store.Config, Result<bool, agent.ToolError>>(fx.config_shared) { mut _cfg =>
+        try agent.set_extension_enabled_in_config(user_config_path(fx.home_dir), id, enabled)
+    }
+    if saved is .Err(e) {
+        return OkReply { ok: false, error: e.message.clone() }
+    }
+    forget_extensions(fx)
+    // Extensions are read from the files themselves, so a reload that fails over another setting does not hold this up.
+    let _ = reload_falq_config(fx.config_path, fx.config_shared, fx.hub)
+    if extension_state(fx, id) != .Some(enabled) {
+        return OkReply { ok: false, error: "saved, but '${id}' stays off: its pack or another config.toml switches it off" }
+    }
+    OkReply { ok: true }
+}
+
+/// How long the process of a `command` extension may take to answer a command.
+priv const COMMAND_TIMEOUT_MS: u64 = 15000u64
+
+/// What the entrypoint of a `command` extension gets in `FALQ_PAYLOAD` for a command.
+@derive(std.Json)
+priv struct CommandPayload {
+    pub event: str = "command"
+    pub command: str
+    pub args_json: str
+}
+
+/// The plugin that has the command `id`, and the command's name without the plugin's. A full `<plugin>:<command>` goes
+/// before a short name, which must be the only one of its kind.
+priv fn find_command(plugins: [agent.PluginManifest], id: str) -> (agent.PluginManifest, str) fails { agent.CommandError } {
+    let short: Vec<(agent.PluginManifest, str)> = []
+    for p in plugins {
+        for c in p.commands {
+            // A manifest may spell its own commands either way.
+            let name = c.id.strip_prefix("${p.id}:") ?? c.id.clone()
+            if id == "${p.id}:${name}" {
+                return (p.clone(), name)
+            }
+            if id == name && !name.contains(":") {
+                short.push((p.clone(), name))
+            }
+        }
+    }
+    if short.is_empty() {
+        fail agent.CommandError { id: id.clone(), message: "no enabled extension has a command '${id}'" }
+    }
+    if short.len() > 1u64 {
+        let full = ["${p.id}:${name}" for (p, name) in short]
+        fail agent.CommandError { id: id.clone(), message: "'${id}' could be any of ${std.text.join(full, ", ")}" }
+    }
+    short[0].clone()
+}
+
+/// Runs a command with a JSON object of arguments: in a `lua` plugin the function of its name, with `_` for `-`, and
+/// otherwise the plugin's entrypoint with a [[CommandPayload]]. It gets the vault secrets its hooks and tools get.
+priv fn run_extension_command(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, fx: FalqRuntime, plugins: [agent.PluginManifest], id: str, args_json: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } fails { agent.CommandError, agent.ToolError } {
+    let (p, name) = find_command(plugins, id)?
+    if !((try std.json.Value.parse(args_json)) is .Ok(args) && args.is_object()) {
+        fail agent.CommandError { id: id.clone(), message: "'args_json' must be a JSON object" }
+    }
+    let vault_env = plugin_manifest_vault_env(fx, p)
+    if p.kind == "lua" {
+        let idle_job = agent.TurnJob { turn_id: "", thread_id: "", op_id: "", prompt: "" }
+        return provide { StorePluginKv(fx.db), FalqExtensionHost(cell, idle_job, "") } {
+            fx.lua_plugins.call_tool(p, name.replace("-", "_"), args_json, vault_env)?
+        }
+    }
+    if p.entrypoint.is_empty() {
+        fail agent.CommandError { id: id.clone(), message: "extension '${p.id}' has no entrypoint to run '${name}' with" }
+    }
+    let payload = std.json.encode(CommandPayload { command: name, args_json: args_json.clone() })
+    agent.exec_plugin_entrypoint(p.entrypoint, payload, COMMAND_TIMEOUT_MS, fx.base_child_env, vault_env)?
 }

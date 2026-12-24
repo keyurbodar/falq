@@ -1,0 +1,290 @@
+/// The live model catalog: provider `/models` lists, models reported by running harnesses, and
+/// models declared in other tools' dotfiles (OpenCode, Pi), merged without a restart.
+namespace agent
+
+/// `<id>` as `<provider>/<id>` unless it already names a provider.
+priv fn qualified_model_id(provider: str, id: str) -> str {
+    if id.contains("/") { id.clone() } else { "${provider}/${id}" }
+}
+
+/// One model entry as a dotfile spells it: its bare or qualified id and optional display name.
+priv struct DotfileModel {
+    pub id: str
+    pub name: str = ""
+}
+
+priv fn push_dotfile_model(mut out: Vec<CatalogModel>, provider: str, m: DotfileModel, owner: str) {
+    if provider.is_empty() || m.id.is_empty() {
+        return
+    }
+    out.push(CatalogModel {
+        id: qualified_model_id(provider, m.id),
+        provider: provider.clone(),
+        display_name: if m.name.is_empty() { m.id.clone() } else { m.name.clone() },
+        owned_by: owner.clone(),
+    })
+}
+
+/// The models under one provider entry: an object keyed by model id (OpenCode), an array of
+/// `{ "id", "name" }` objects (Pi), or an array of id strings.
+priv fn collect_provider_models(mut out: Vec<CatalogModel>, provider: str, models: std.json.Cursor, owner: str) fails { std.json.Bad } {
+    match models.kind()? {
+        .Object => {
+            let it = models
+            while it.next_field()? is .Some(f) {
+                let id = std.text.from_utf8_slice(f.key_raw) ?? ""
+                let name = if f.value.kind()? == .Object { f.value.str_or("name", "")? } else { "" }
+                push_dotfile_model(mut out, provider, DotfileModel { id: id, name: name }, owner)
+            }
+        }
+        .Array => {
+            let it = models
+            while it.next_elem()? is .Some(e) {
+                match e.kind()? {
+                    .Str => push_dotfile_model(mut out, provider, DotfileModel { id: e.as_str()? }, owner)
+                    .Object => push_dotfile_model(mut out, provider, DotfileModel { id: e.str_or("id", "")?, name: e.str_or("name", "")? }, owner)
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Every `<root_key>.<provider>.models` entry of the JSON document `text`.
+priv fn parse_dotfile_providers(text: str, root_key: str, owner: str) -> Vec<CatalogModel> fails { std.json.Bad } {
+    let out: Vec<CatalogModel> = []
+    let doc = std.json.Cursor.new(std.bytes.of_str(text).view_of())
+    let .Some(providers) = doc.opt_field(root_key)? else { return out }
+    if providers.kind()? != .Object {
+        return out
+    }
+    let it = providers
+    while it.next_field()? is .Some(f) {
+        let provider = std.text.from_utf8_slice(f.key_raw) ?? ""
+        if f.value.kind()? != .Object {
+            continue
+        }
+        if f.value.opt_field("models")? is .Some(models) {
+            collect_provider_models(mut out, provider, models, owner)?
+        }
+    }
+    out
+}
+
+/// The models of one dotfile, or none when it is missing, unreadable or malformed.
+priv fn read_dotfile_models(path: str, root_key: str, owner: str) -> Vec<CatalogModel> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return []
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return []
+        std.Malformed { .. } => return []
+    }
+    try {
+        parse_dotfile_providers(text, root_key, owner)?
+    } catch {
+        std.json.Bad { .. } => []
+    }
+}
+
+/// Models declared in `<home>/.config/opencode/opencode.json` (`provider.<id>.models`) and
+/// `<home>/.pi/agent/models.json` (`providers.<id>.models`). A missing or malformed file adds none.
+pub fn discover_external_dotfile_models(home: str) -> Vec<CatalogModel> needs { std.sys.Fs } {
+    let out: Vec<CatalogModel> = []
+    if home.is_empty() {
+        return out
+    }
+    for m in read_dotfile_models("${home}/.config/opencode/opencode.json", "provider", "opencode") {
+        out.push(m.clone())
+    }
+    for m in read_dotfile_models("${home}/.pi/agent/models.json", "providers", "pi") {
+        out.push(m.clone())
+    }
+    out
+}
+
+/// The merged model catalog, updated in place as providers, harness sessions and dotfiles report
+/// models. A plain value: share it across tasks behind `Shared<LiveModelCatalog>`.
+@derive(Eq, Show)
+pub struct LiveModelCatalog {
+    /// From live provider `/models` endpoints and `config.toml`.
+    pub provider_models: Vec<CatalogModel> = []
+    /// Keyed by harness id, from live ACP sessions or `[harnesses.<id>]`.
+    pub harness_models: Map<str, Vec<CatalogModel>> = Map.new()
+    /// From OpenCode and Pi dotfiles.
+    pub dotfile_models: Vec<CatalogModel> = []
+    /// Bumped each time [[LiveModelCatalog.merged]] changes.
+    pub version: u64 = 0u64
+}
+
+pub fn LiveModelCatalog.new() -> LiveModelCatalog {
+    LiveModelCatalog {}
+}
+
+priv fn push_unseen(mut out: Vec<CatalogModel>, mut seen: Set<str>, models: [CatalogModel]) {
+    for m in models {
+        if !m.id.is_empty() && seen.insert(m.id.clone()) {
+            out.push(m.clone())
+        }
+    }
+}
+
+/// Every model once by `id`, sorted by `id`. On a duplicate id the provider entry wins, then the
+/// harness entry (harness ids in order), then the dotfile entry.
+pub fn LiveModelCatalog.merged(c: LiveModelCatalog) -> Vec<CatalogModel> {
+    let out: Vec<CatalogModel> = []
+    let seen: Set<str> = Set.new()
+    push_unseen(mut out, mut seen, c.provider_models.view_of())
+    let harness_ids: Vec<str> = []
+    for k in c.harness_models.keys_view() {
+        harness_ids.push(k.clone())
+    }
+    harness_ids.sort()
+    for h in harness_ids {
+        if c.harness_models.get_view(h) is .Some(models) {
+            push_unseen(mut out, mut seen, models.view_of())
+        }
+    }
+    push_unseen(mut out, mut seen, c.dotfile_models.view_of())
+    out.sort_by { a, b =>
+        if a.id < b.id { .Less } else if a.id > b.id { .Greater } else { .Equal }
+    }
+    out
+}
+
+pub fn LiveModelCatalog.version(c: LiveModelCatalog) -> u64 {
+    c.version
+}
+
+/// Bumps `version` when the merged list differs from `before`, and says whether it did.
+priv fn LiveModelCatalog.bump_if_changed(mut c: LiveModelCatalog, before: Vec<CatalogModel>) -> bool {
+    if c.merged() == before {
+        return false
+    }
+    c.version += 1u64
+    true
+}
+
+/// Replaces the provider models; `true` when the merged catalog changed (push `models_updated`).
+pub fn LiveModelCatalog.set_provider_models(mut c: LiveModelCatalog, move models: Vec<CatalogModel>) -> bool {
+    let before = c.merged()
+    c.provider_models = models
+    c.bump_if_changed(before)
+}
+
+/// Replaces one harness's models; `true` when the merged catalog changed.
+pub fn LiveModelCatalog.upsert_harness_models(mut c: LiveModelCatalog, harness_id: str, move models: Vec<CatalogModel>) -> bool {
+    let before = c.merged()
+    c.harness_models.insert(harness_id.clone(), models)
+    c.bump_if_changed(before)
+}
+
+/// Replaces the dotfile models; `true` when the merged catalog changed.
+pub fn LiveModelCatalog.set_dotfile_models(mut c: LiveModelCatalog, move models: Vec<CatalogModel>) -> bool {
+    let before = c.merged()
+    c.dotfile_models = models
+    c.bump_if_changed(before)
+}
+
+/// A catalog entry with the price and context window its provider's `/models` list reported. Prices
+/// are USD per token as decimal text; what the provider left out is `""` or `0`.
+@derive(std.Json, Eq, Show)
+pub struct PricedModel {
+    pub model: CatalogModel
+    pub context_length: u64 = 0u64
+    pub prompt_price: str = ""
+    pub completion_price: str = ""
+    pub cache_read_price: str = ""
+    pub cache_write_price: str = ""
+}
+
+/// A price under `key`, spelled as a string (OpenRouter) or a number.
+priv fn price_text(pricing: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    let .Some(v) = pricing.opt_field(key)? else { return "" }
+    match v.kind()? {
+        .Str => v.as_str()?
+        .Number => std.text.from_utf8_slice(v.raw()?) ?? ""
+        _ => ""
+    }
+}
+
+/// Parses an OpenAI-shaped `/models` body (`{ "data": [..] }`), with OpenRouter's `pricing` and
+/// `context_length` where present.
+pub fn parse_priced_models(provider: str, body: str) -> Vec<PricedModel> fails { std.json.Bad } {
+    let out: Vec<PricedModel> = []
+    let raw = std.bytes.of_str(body)
+    let .Some(data) = std.json.Cursor.new(raw.view_of()).opt_field("data")? else { return out }
+    while data.next_elem()? is .Some(e) {
+        let id = e.str_or("id", "")?
+        if id.is_empty() {
+            continue
+        }
+        let name = e.str_or("display_name", "")?
+        if name.is_empty() {
+            name = e.str_or("name", "")?
+        }
+        let row = PricedModel {
+            model: CatalogModel {
+                id: qualified_model_id(provider, id),
+                provider: provider.clone(),
+                display_name: if name.is_empty() { id } else { name },
+                owned_by: e.str_or("owned_by", "")?,
+            },
+            context_length: e.u64_or("context_length", 0u64)?,
+        }
+        if e.opt_field("pricing")? is .Some(p) {
+            row.prompt_price = price_text(p, "prompt")?
+            row.completion_price = price_text(p, "completion")?
+            row.cache_read_price = price_text(p, "input_cache_read")?
+            row.cache_write_price = price_text(p, "input_cache_write")?
+        }
+        out.push(row)
+    }
+    out
+}
+
+/// USD per token as USD per million tokens. `.None` for a price that is missing, malformed, or
+/// negative, which is how OpenRouter marks a price that varies.
+priv fn per_million(price: str) -> Option<str> {
+    if price.is_empty() {
+        return .None
+    }
+    try {
+        let usd = decimal.Decimal.parse_exact(price)?
+        if usd.is_negative() {
+            return .None
+        }
+        .Some(usd.checked_mul(decimal.Decimal.from_i64(1000000i64))?.normalize().to_str())
+    } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+        decimal.Inexact { .. } => .None
+    }
+}
+
+/// `[pricing.<model>]` entries for every model with a known input and output price, keyed both by
+/// catalog id and by the bare id the provider itself is sent. The first model to claim a key keeps
+/// it. An unlisted cache rate is billed as plain input.
+pub fn pricing_from_catalog(models: [PricedModel]) -> Map<str, store.ModelPriceConfig> {
+    let out: Map<str, store.ModelPriceConfig> = Map.new()
+    for m in models {
+        let .Some(input) = per_million(m.prompt_price) else { continue }
+        let .Some(output) = per_million(m.completion_price) else { continue }
+        let price = store.ModelPriceConfig {
+            input: input.clone(),
+            cache_read: per_million(m.cache_read_price) ?? input.clone(),
+            cache_write: per_million(m.cache_write_price) ?? input,
+            output: output,
+        }
+        let id = m.model.id
+        for key in [id.clone(), id.strip_prefix("${m.model.provider}/") ?? id.clone()] {
+            if !out.contains(key) {
+                out.insert(key.clone(), price.clone())
+            }
+        }
+    }
+    out
+}

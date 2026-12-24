@@ -1,0 +1,169 @@
+/// What every sandboxed Lua runner here shares: `std.json` conversion, a VM with a random hash key, and the JSON
+/// functions a script gets.
+///
+/// Lua has one table for lists and maps and no value for "absent", so two things do not survive a script: an empty
+/// JSON array reads as `{}` and is written as `{}` unless [[lua_json_array]] marks it, and a `null` member disappears.
+namespace agent
+
+/// A true member of this name makes a table a JSON array even when it is empty.
+priv const JSON_ARRAY_MARK: str = "__json_array"
+
+/// Names the functions of [[CodemodeLuaHost]] as a program sees them. `exit` ends the program without failing it.
+pub const CODEMODE_LUA_PRELUDE: str = r#"
+tools = setmetatable({}, {
+  __index = function(_, name)
+    return function(args) return __call_tool(name, args or {}) end
+  end,
+})
+json = { decode = __json_decode, encode = __json_encode, array = __json_array }
+-- parallel({{"read_file", {path = "a"}}, {tool = "grep", args = {...}}}) runs read-only tools at once and returns
+-- their results as strings, in order. If one fails, it raises that error once all have finished.
+parallel = __parallel
+store, load, del = __store, __load, __del
+text = __text
+exit = __exit
+"#
+
+priv fn bridge_error(message: str) -> ToolError {
+    ToolError { tool: "lua", message: message.clone() }
+}
+
+/// A number too large for a double keeps its text.
+pub fn json_to_lua(v: std.json.Value) -> lua.Value {
+    match v {
+        .Null => .Nil
+        .Bool { value } => .Bool(value)
+        .Number { .. } => if v.as_f64() is .Some(n) { .Num(n) } else { lua.Value.from_str(v.encode()) }
+        .Str { value } => lua.Value.from_str(value)
+        .List { items } => {
+            let entries: Vec<lua.Entry> = Vec.with_capacity(items.len())
+            for i in 0u64..items.len() {
+                entries.push(lua.Entry { key: .Num((i + 1u64).to_f64()), value: json_to_lua(items[i]) })
+            }
+            .Table(entries)
+        }
+        .Object { keys, values } => {
+            let entries: Vec<lua.Entry> = Vec.with_capacity(keys.len())
+            for i in 0u64..keys.len() {
+                entries.push(lua.Entry { key: lua.Value.from_str(keys[i]), value: json_to_lua(values[i]) })
+            }
+            .Table(entries)
+        }
+    }
+}
+
+/// Fails on what JSON cannot hold: functions, NaN and infinities, text that is not UTF-8, tables nested deeper than
+/// `max_depth`, and tables whose keys are neither all names nor exactly `1..n`.
+pub fn lua_to_json(v: lua.Value, max_depth: u64 = 32u64) -> std.json.Value fails { ToolError } {
+    match v {
+        .Nil => .Null
+        .Bool(b) => .Bool { value: b }
+        .Num(n) => {
+            if !std.f64.is_finite(n) {
+                fail bridge_error("JSON has no NaN or infinity")
+            }
+            if v.as_i64() is .Some(i) { std.json.Value.from_i64(i) } else { std.json.Value.from_f64(n) }
+        }
+        .Str(_) => .Str { value: lua_utf8(v)? }
+        .Table(entries) => {
+            if max_depth == 0u64 {
+                fail bridge_error("table is nested too deeply for JSON")
+            }
+            lua_table_to_json(entries, max_depth - 1u64)?
+        }
+        .Function => fail bridge_error("JSON cannot hold a function")
+    }
+}
+
+priv fn lua_utf8(v: lua.Value) -> str fails { ToolError } {
+    v.to_str() ?? fail bridge_error("a string is not valid UTF-8")
+}
+
+priv fn is_json_array_mark(e: lua.Entry) -> bool {
+    e.key.to_str() == .Some(JSON_ARRAY_MARK) && e.value == .Bool(true)
+}
+
+priv fn lua_table_to_json(entries: [lua.Entry], depth_left: u64) -> std.json.Value fails { ToolError } {
+    let marked = entries.any({ e => is_json_array_mark(e) })
+    let count = if marked { entries.len() - 1u64 } else { entries.len() }
+    if marked || entries.any({ e => e.key is .Num(_) }) {
+        let items: Vec<std.json.Value> = [.Null for _ in 0u64..count]
+        for e in entries {
+            if is_json_array_mark(e) {
+                continue
+            }
+            let at = e.key.as_i64() ?? 0i64
+            if at < 1i64 || at.to_u64() > count {
+                fail bridge_error("a table must have only names as keys, or exactly 1..n")
+            }
+            items[at.to_u64() - 1u64] = lua_to_json(e.value, depth_left)?
+        }
+        return .List { items: move items.items }
+    }
+    let out = std.json.object()
+    for e in entries {
+        if !(e.key is .Str(_)) {
+            fail bridge_error("a table must have only names as keys, or exactly 1..n")
+        }
+        out.push(lua_utf8(e.key)?, lua_to_json(e.value, depth_left)?)
+    }
+    out.finish()
+}
+
+/// A VM whose table hashing a script cannot predict, and so cannot slow down with chosen keys.
+pub fn new_sandboxed_lua_vm(limits: lua.Limits) -> lua.Vm needs { std.sys.Random } fails { ToolError } {
+    try {
+        lua.Vm.with_hash_key(std.crypto.SipKey.random()?, limits)?
+    } catch {
+        std.os.Errno { .. } => fail bridge_error("no randomness for the VM's hash key")
+        lua.Error { message, .. } => fail bridge_error(message)
+    }
+}
+
+// ---- host functions ----
+
+/// An error a script can catch with `pcall`.
+priv fn script_error(e: ToolError) -> lua.Error {
+    lua.Error.host(e.message)
+}
+
+/// Argument `at` (from 0) of the function `name`, which must be a string.
+priv fn lua_str_arg(name: str, args: [lua.Value], at: u64) -> str fails { lua.Error } {
+    if at < args.len() && args[at].to_str() is .Some(s) {
+        return s
+    }
+    fail lua.Error.host("${name}: argument ${at + 1u64} must be a UTF-8 string")
+}
+
+priv fn lua_json_decode(args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+    let text = lua_str_arg("json decode", args, 0u64)?
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => fail lua.Error.host("invalid JSON") }
+    [json_to_lua(v)]
+}
+
+priv fn lua_json_encode(args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+    let v = if args.is_empty() { std.json.Value.Null } else { lua_arg_to_json(args[0u64])? }
+    [lua.Value.from_str(v.encode())]
+}
+
+priv fn lua_arg_to_json(v: lua.Value) -> std.json.Value fails { lua.Error } {
+    lua_to_json(v) catch { e => fail script_error(e) }
+}
+
+/// A copy of the list given, or a new one, that stays a JSON array when empty.
+priv fn lua_json_array(args: [lua.Value]) -> Vec<lua.Value> {
+    let entries: Vec<lua.Entry> = if args.len() > 0u64 && args[0u64] is .Table(given) { given.clone() } else { [] }
+    if !entries.any({ e => is_json_array_mark(e) }) {
+        entries.push(lua.Entry { key: lua.Value.from_str(JSON_ARRAY_MARK), value: .Bool(true) })
+    }
+    [.Table(entries)]
+}
+
+/// A string as it is, nothing for `nil`, and any other value as JSON.
+priv fn lua_result_text(v: lua.Value) -> str fails { ToolError } {
+    match v {
+        .Nil => ""
+        .Str(_) => lua_utf8(v)?
+        _ => lua_to_json(v)?.encode()
+    }
+}

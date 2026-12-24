@@ -1,14 +1,14 @@
 /// Request/response DTOs for `FalqApi` (kept separate from service routing & handlers).
 namespace falq
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json)
 pub struct HealthReply {
     pub status: str
     pub engine: str
     pub version: str
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json)
 pub struct DiffRequest {
     pub a: str
     pub b: str
@@ -16,34 +16,34 @@ pub struct DiffRequest {
     pub label_b: str = "b"
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json)
 pub struct DiffReply {
     pub patch: str
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json)
 pub struct HarnessesReply {
     pub harnesses: Vec<agent.HarnessProbeResult>
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json)
 pub struct CommandsReply {
     pub commands: Vec<agent.CommandInfo>
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json)
 pub struct ThreadsReply {
     pub threads: Vec<store.ThreadRow>
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json)
 pub struct ThreadDetailReply {
     pub found: bool
     pub thread: Option<store.ThreadRow> = .None
     pub events: Vec<store.EventRow> = []
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json)
 pub struct ForkRequest {
     pub new_id: str
     pub title: str = ""
@@ -51,146 +51,355 @@ pub struct ForkRequest {
     pub cwd: str = ""
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json)
 pub struct ForkReply {
     pub ok: bool
     pub thread: Option<store.ThreadRow> = .None
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json)
 pub struct SendRequest {
     pub prompt: str
     pub op_id: str
     pub model: str = ""
     pub harness: str = ""
     pub interaction_mode: str = "default"
+    /// Run the turn before replying instead of queueing it. The server handles no other request meanwhile, so
+    /// this is meant for scripts and tests. A turn that needs approvals, or whose thread is busy, is queued anyway.
+    pub sync: bool = false
+    /// Content-addressed blob IDs uploaded via `POST /api/v1/blobs` (images, PDFs, etc.).
+    pub attachment_ids: Vec<str> = []
+    /// Optional JSON Schema string to constrain the model's final output (`response_format`).
+    pub response_schema_json: str = ""
+    /// Settings for an ACP harness session, keyed by the agent's config option id or category, such as `thought_level`.
+    pub config_overrides: Map<str, str> = Map.new()
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json)
 pub struct SendReply {
     pub ok: bool
     pub turn_id: str = ""
     pub deduplicated: bool = false
+    pub phase: str = ""
     pub harness: str = "adk"
     pub text: str = ""
     pub steps: u64 = 0u64
     pub error: str = ""
 }
 
-@derive(Copy, std.Json, Eq, Show)
+@derive(std.Json)
 pub struct ConfirmRequest {
     pub approved: bool
+    /// The call being answered. When set, an answer to any other call is refused.
+    pub call_id: str = ""
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json)
+pub struct SteerRequest {
+    pub prompt: str
+}
+
+@derive(std.Json)
+pub struct SteerReply {
+    pub ok: bool
+    /// True when a running turn took the message; false when it became a new turn.
+    pub steered: bool = false
+    pub turn_id: str = ""
+    pub error: str = ""
+}
+
+@derive(std.Json)
 pub struct PendingTurnsReply {
     pub turns: Vec<store.DurableTurnRow>
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json)
 pub struct ProjectsReply {
     pub projects: Vec<store.ProjectRow>
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json)
 pub struct MachinesReply {
     pub machines: Vec<store.MachineRow>
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json)
 pub struct MintTokenRequest {
     pub subject: str
     pub scope: str = "node"
     pub ttl_sec: i64 = 3600i64
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json)
 pub struct MintTokenReply {
     pub ok: bool
     pub token: str = ""
     pub error: str = ""
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json)
 pub struct RoutinesReply {
     pub routines: Vec<store.RoutineRow>
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json)
 pub struct UndoReply {
     pub ok: bool
     pub restored_files: u64 = 0u64
     pub error: str = ""
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json)
 pub struct VaultSetRequest {
     pub key: str
     pub value: str
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json)
 pub struct VaultGetRequest {
     pub key: str
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json)
 pub struct VaultGetReply {
     pub found: bool
     pub value: str = ""
     pub error: str = ""
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json)
 pub struct OkReply {
     pub ok: bool
     pub error: str = ""
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json)
 pub struct CoreMemoryReply {
     pub blocks: Vec<store.CoreMemoryBlock>
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json)
 pub struct MemorySearchRequest {
     pub query: str
     pub limit: i64 = 20i64
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json)
 pub struct ArchivalMemoryReply {
     pub items: Vec<store.ArchivalMemoryRow>
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json)
 pub struct DailyLogsReply {
     pub logs: Vec<store.DailyLogRow>
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json)
 pub struct McpSearchRequest {
     pub query: str
     pub limit: u64 = 10u64
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json)
 pub struct McpSearchReply {
     pub tools: Vec<agent.McpToolSpec>
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json)
+pub struct McpResourcesReply {
+    pub resources: Vec<agent.McpResource>
+}
+
+@derive(std.Json)
+pub struct McpReadResourceRequest {
+    pub server: str
+    pub uri: str
+}
+
+@derive(std.Json)
+pub struct McpPromptsReply {
+    pub prompts: Vec<agent.McpPrompt>
+}
+
+@derive(std.Json)
+pub struct McpGetPromptRequest {
+    pub server: str
+    pub name: str
+    pub args_json: str = "{}"
+}
+
+@derive(std.Json)
+pub struct McpTextReply {
+    pub ok: bool
+    pub content: str = ""
+    pub error: str = ""
+}
+
+@derive(std.Json)
+pub struct ModelsCatalogReply {
+    pub models: Vec<agent.CatalogModel>
+}
+
+@derive(std.Json)
+pub struct BlobUploadRequest {
+    pub mime_type: str
+    pub filename: str = ""
+    pub base64_data: str
+}
+
+@derive(std.Json)
+pub struct BlobUploadReply {
+    pub ok: bool
+    pub meta: Option<store.BlobMeta> = .None
+    pub error: str = ""
+}
+
+@derive(std.Json)
+pub struct BlobGetReply {
+    pub found: bool
+    pub meta: Option<store.BlobMeta> = .None
+    pub base64_data: str = ""
+}
+
+@derive(std.Json)
+pub struct WebhooksReply {
+    pub webhooks: Vec<store.WebhookRow>
+}
+
+@derive(std.Json)
+pub struct WebhookTriggerRequest {
+    pub signature: str = ""
+    pub payload: str = ""
+    pub event_id: str = ""
+}
+
+@derive(std.Json)
+pub struct WebhookTriggerReply {
+    pub ok: bool
+    pub turn_id: str = ""
+    pub error: str = ""
+}
+
+@derive(std.Json)
+pub struct TracesReply {
+    pub spans: Vec<TraceSpan>
+}
+
+@derive(std.Json)
+pub struct TodosReply {
+    pub todos: Vec<store.TodoRow>
+}
+
+@derive(std.Json)
+pub struct TodoReplaceRequest {
+    pub todos: Vec<store.TodoRow>
+}
+
+@derive(std.Json)
+pub struct DocumentsReply {
+    pub documents: Vec<store.DocumentRow>
+}
+
+@derive(std.Json)
+pub struct DocumentReply {
+    pub found: bool
+    pub document: Option<store.DocumentRow> = .None
+    pub error: str = ""
+}
+
+@derive(std.Json)
+pub struct DocumentRevisionsReply {
+    pub revisions: Vec<store.DocumentRevisionRow>
+}
+
+@derive(std.Json)
+pub struct ThreadSearchRequest {
+    pub query: str
+    pub limit: i64 = 25i64
+}
+
+@derive(std.Json)
+pub struct QuestionAnswerRequest {
+    pub call_id: str
+    pub answer: str
+}
+
+@derive(std.Json)
+pub struct SecretAnswerRequest {
+    pub call_id: str
+    pub key: str
+    pub value: str
+}
+
+@derive(std.Json)
+pub struct GitDirRequest {
+    pub dir: str = "."
+    pub limit: u64 = 20u64
+    pub staged: bool = false
+}
+
+@derive(std.Json)
+pub struct GitCommitRequest {
+    pub dir: str = "."
+    pub message: str
+    pub paths: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct GitDiffReply {
+    pub ok: bool
+    pub patch: str = ""
+    pub error: str = ""
+}
+
+@derive(std.Json)
+pub struct GitBranchesReply {
+    pub ok: bool
+    pub branches: Vec<store.GitBranchInfo> = []
+    pub error: str = ""
+}
+
+@derive(std.Json)
+pub struct GitLogReply {
+    pub ok: bool
+    pub commits: Vec<store.GitCommitInfo> = []
+    pub error: str = ""
+}
+
+@derive(std.Json)
+pub struct GitWorktreesReply {
+    pub ok: bool
+    pub worktrees: Vec<store.GitWorktreeInfo> = []
+    pub error: str = ""
+}
+
+@derive(std.Json)
+pub struct GitStatusReply {
+    pub ok: bool
+    pub summary: Option<store.GitSummary> = .None
+    pub error: str = ""
+}
+
+@derive(std.Json)
+pub struct ConfigReloadReply {
+    pub ok: bool
+    pub providers: u64 = 0u64
+    pub harnesses: u64 = 0u64
+    pub error: str = ""
+}
+
+@derive(std.Json)
 pub struct PluginsReply {
     pub plugins: Vec<agent.PluginManifest>
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json)
 pub struct HookDispatchRequest {
     pub event: str
     pub payload_json: str = "{}"
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json)
 pub struct TerminalOpenRequest {
     pub id: str
     pub cwd: str = "."
@@ -198,57 +407,157 @@ pub struct TerminalOpenRequest {
     pub cols: u64 = 80u64
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json)
 pub struct TerminalExecRequest {
     pub command: str
     pub timeout_ms: u64 = 15000u64
 }
 
-@derive(Copy, std.Json, Eq, Show)
+@derive(Copy, std.Json)
 pub struct TerminalResizeRequest {
     pub rows: u64
     pub cols: u64
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json)
 pub struct TerminalScreenReply {
     pub found: bool
     pub screen: str = ""
     pub error: str = ""
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json)
 pub struct TerminalsReply {
     pub terminals: Vec<agent.TerminalInfo>
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json)
 pub struct WorktreeRequest {
     pub repo_dir: str
     pub path: str
     pub branch: str = ""
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json)
 pub struct SubagentDelegateRequest {
     pub task_id: str
     pub parent_thread_id: str
+    /// A machine id, `local`, or `worktree` for a git worktree of the parent's repository made for this task alone.
     pub machine_id: str = "local"
     pub prompt: str
     pub model: str = ""
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json)
 pub struct SubagentDelegateReply {
     pub ok: bool
     pub task: Option<agent.SubagentTaskRecord> = .None
     pub error: str = ""
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json)
 pub struct SubagentsReply {
     pub active: u64
     pub max_concurrent: u64
     pub parent_woken: bool
     pub tasks: Vec<agent.SubagentTaskRecord>
+}
+
+@derive(std.Json)
+pub struct LivePtyRequest {
+    pub command: str
+    pub cwd: str = "."
+    pub rows: u16 = 24u16
+    pub cols: u16 = 80u16
+}
+
+/// What starting an OAuth login needs beyond the server's entry in `mcp.json`. Anything left empty has a default:
+/// the entry's own `oauth_client_id`, and this server's callback route.
+@derive(std.Json)
+pub struct McpOAuthStartBody {
+    pub client_id: str = ""
+    pub redirect_uri: str = ""
+    pub scope: str = ""
+}
+
+@derive(std.Json)
+pub struct McpOAuthStartReply {
+    pub ok: bool
+    /// The page the user opens to log in.
+    pub authorize_url: str = ""
+    pub state: str = ""
+    pub error: str = ""
+}
+
+/// An extension as a client may see it. Settings may hold tokens, so only whether there are any is told.
+@derive(std.Json)
+pub struct ExtensionView {
+    pub id: str
+    pub name: str
+    pub version: str
+    /// `lua` or `command`.
+    pub kind: str
+    pub enabled: bool
+    pub default_off: bool
+    /// `open` or `closed`.
+    pub fail_mode: str
+    /// `user`, `config` or `workspace`.
+    pub source: str
+    pub path: str
+    /// The id of the pack it belongs to, if any.
+    pub pack: str = ""
+    /// `<source>:<path>` of the extension of the same id that this one hides, if any.
+    pub shadowed_from: str = ""
+    pub hooks: Vec<str> = []
+    /// The names of its own tools.
+    pub tools: Vec<str> = []
+    pub commands: Vec<agent.CommandInfo> = []
+    pub r#requires: Vec<str> = []
+    pub provides: Vec<str> = []
+    pub disable_tools: Vec<str> = []
+    pub overrides_tool: Map<str, str> = Map.new()
+    pub has_settings: bool = false
+    /// How its hooks fare; none until a `lua` extension has run.
+    pub health: Option<agent.LuaPluginHealth> = .None
+}
+
+@derive(std.Json)
+pub struct ExtensionsListReply {
+    /// In load order, disabled ones included.
+    pub extensions: Vec<ExtensionView>
+    /// Which extensions keep others from replacing a built-in tool.
+    pub conflicts: Vec<str>
+}
+
+@derive(Copy, std.Json)
+pub struct ExtensionToggleRequest {
+    pub enabled: bool
+}
+
+@derive(std.Json)
+pub struct ExtensionInstallRequest {
+    /// Anything `agent.install_extension_from_source` takes; a path is one on the server.
+    pub source: str
+}
+
+@derive(std.Json)
+pub struct ExtensionInstallReply {
+    pub ok: bool
+    pub id: str = ""
+    pub version: str = ""
+    pub path: str = ""
+    pub error: str = ""
+}
+
+@derive(std.Json)
+pub struct CommandExecRequest {
+    /// A JSON object.
+    pub args_json: str = "{}"
+}
+
+@derive(std.Json)
+pub struct CommandExecReply {
+    pub ok: bool
+    pub output: str = ""
+    pub error: str = ""
 }

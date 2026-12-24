@@ -1,0 +1,754 @@
+/// Live turn runtime: per-thread serialization (`durable.TurnQueue`), a bounded worker pool, and handles that
+/// let HTTP requests cancel, steer, or answer a turn while a worker runs it.
+///
+/// The database stays the source of truth. Everything here is rebuilt from `durable_turns` and
+/// `workflow_mail` after a restart.
+namespace agent
+
+pub const TURN_WORKERS: u64 = 16
+pub const MAX_QUEUED_TURNS: u64 = 1024
+
+/// How a turn runs and who hears about it. Persisted in `durable_turns.options_json`, so a recovered turn
+/// keeps its approval mode and its place in a delegation chain.
+@derive(std.Json, Eq, Show)
+pub struct TurnOptions {
+    pub model: str = ""
+    pub harness: str = ""
+    pub interaction_mode: str = "default"
+    pub machine_id: str = ""
+    /// Set on a subagent's turn: the thread that delegated it.
+    pub parent_thread_id: str = ""
+    /// Also hand a subagent's result to the parent thread as a message.
+    pub notify_parent: bool = false
+    pub routine_id: str = ""
+    /// The turn and thread blocked on this turn's reply.
+    pub reply_to_turn: str = ""
+    pub reply_to_thread: str = ""
+    /// Agent-to-agent hops since a human or a routine started the work.
+    pub depth: u64 = 0u64
+    /// Threads whose turns led to this one.
+    pub chain: Vec<str> = []
+    pub attachment_ids: Vec<str> = []
+    pub response_schema_json: str = ""
+    pub config_overrides: Map<str, str> = Map.new()
+}
+
+@derive(Eq, Show)
+pub struct TurnJob {
+    pub turn_id: str
+    pub thread_id: str
+    pub op_id: str
+    pub prompt: str
+    pub options: TurnOptions = TurnOptions {}
+    /// Runs already spent on this turn before a restart.
+    pub attempts: u64 = 0u64
+    pub max_attempts: u64 = 3u64
+    pub created_at: i64 = 0i64
+    /// Steering accepted before a restart and not yet seen by the model.
+    pub pending_steer: Vec<str> = []
+}
+
+/// Control surface of one running turn. Workers and HTTP requests share it under the runtime's mutex.
+pub struct ActiveTurnHandle {
+    priv turn_id: str
+    priv cancel: std.tasks.CancelSource
+    /// Set once on cancel; ends the turn's task scope, which interrupts blocked I/O.
+    priv abort: std.sync.Shared<std.sync.WaitFlag>
+    /// Replaced before every wait (`WaitFlag` is one-shot).
+    priv wake: std.sync.Shared<std.sync.WaitFlag>
+    priv steer: Vec<str>
+    priv confirm_ids: Vec<str>
+    priv awaiting_thread: str
+    priv on_worker: bool
+    priv aborted: bool
+}
+
+pub struct TurnRuntimeState {
+    priv queue: durable.TurnQueue
+    priv jobs: std.SecureMap<str, TurnJob>
+    /// Thread id to its slot in `slots`. Handles own linear resources, which a map cannot hold.
+    priv active: std.SecureMap<str, u64>
+    priv slots: Vec<ActiveTurnHandle>
+    priv free_slots: Vec<u64>
+    priv workers: u64
+    priv stopping: bool
+}
+
+/// Shared turn runtime handles (`linear` fields keep cleanup mandatory while letting `TurnRuntime` cross threads).
+pub struct TurnRuntime {
+    /// Behind `Shared` because workers borrow the runtime across threads.
+    priv state: std.sync.Shared<std.sync.Mutex<TurnRuntimeState>>
+    /// One token per event that can make a turn runnable: a submit or a finish.
+    priv ready: std.sync.Shared<std.sync.Channel<u64>>
+}
+
+priv fn new_flag() -> std.sync.Shared<std.sync.WaitFlag> {
+    std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+}
+
+priv fn notify_flag(f: std.sync.Shared<std.sync.WaitFlag>) {
+    std.sync.Shared.with<std.sync.WaitFlag, ()>(f) { (w: std.sync.WaitFlag) -> () => w.notify_all() }
+}
+
+/// Waits for `f`, then releases it. False on timeout or when the enclosing task scope is cancelled.
+pub fn wait_turn_flag(move f: std.sync.Shared<std.sync.WaitFlag>, timeout_ns: Option<u64>) -> bool {
+    let set = std.sync.Shared.with<std.sync.WaitFlag, bool>(f) { (w: std.sync.WaitFlag) -> bool => w.wait_cancel(timeout_ns) }
+    std.sync.Shared.release<std.sync.WaitFlag>(move f)
+    set
+}
+
+priv fn new_handle(turn_id: str, move steer: Vec<str>, on_worker: bool) -> ActiveTurnHandle {
+    ActiveTurnHandle {
+        turn_id: turn_id.clone(),
+        cancel: std.tasks.CancelSource.new(),
+        abort: new_flag(),
+        wake: new_flag(),
+        steer: move steer,
+        confirm_ids: [],
+        awaiting_thread: "",
+        on_worker: on_worker,
+        aborted: false,
+    }
+}
+
+priv fn close_handle(move h: ActiveTurnHandle) {
+    let ActiveTurnHandle { cancel, abort, wake, .. } = move h
+    std.tasks.CancelSource.close(move cancel)
+    std.sync.Shared.release<std.sync.WaitFlag>(move abort)
+    std.sync.Shared.release<std.sync.WaitFlag>(move wake)
+}
+
+priv fn cancel_handle(h: ActiveTurnHandle) {
+    h.cancel.cancel()
+    notify_flag(h.abort)
+    notify_flag(h.wake)
+}
+
+pub fn TurnRuntime.new(workers: u64 = TURN_WORKERS) -> TurnRuntime needs { std.sys.Random } fails { std.sys.IoError } {
+    let jobs = std.SecureMap.new<str, TurnJob>()?
+    let active = std.SecureMap.new<str, u64>()?
+    TurnRuntime {
+        state: std.sync.Shared.new_mutex<TurnRuntimeState>(TurnRuntimeState {
+            queue: durable.TurnQueue.new(),
+            jobs: jobs,
+            active: active,
+            slots: Vec.new_linear<ActiveTurnHandle>(),
+            free_slots: [],
+            workers: workers,
+            stopping: false,
+        }),
+        ready: std.sync.Shared.new<std.sync.Channel<u64>>(std.sync.Channel.new<u64>(0u64)),
+    }
+}
+
+priv fn close_state(move st: TurnRuntimeState) {
+    let TurnRuntimeState { slots, .. } = move st
+    std.Vec.drain_with(move slots) { move h => close_handle(move h) }
+}
+
+/// Another handle to the same runtime. Every handle needs its own `close`.
+pub fn TurnRuntime.share(rt: TurnRuntime) -> TurnRuntime {
+    TurnRuntime { state: rt.state.share(), ready: rt.ready.share() }
+}
+
+pub fn TurnRuntime.close(move rt: TurnRuntime) {
+    let TurnRuntime { state, ready } = move rt
+    std.sync.Shared.release_with<std.sync.Channel<u64>>(move ready) { move ch => std.sync.Channel.release(move ch) }
+    std.sync.Shared.release_mutex_with<TurnRuntimeState>(move state) { move st => close_state(move st) }
+}
+
+priv fn post_ready(rt: TurnRuntime) {
+    // The channel is unbounded, so this only fails once `stop` closed it, when no worker needs waking.
+    std.sync.Shared.with<std.sync.Channel<u64>, ()>(rt.ready) { (ch: std.sync.Channel<u64>) -> () =>
+        let _ = ch.try_send(1u64)
+    }
+}
+
+/// Queues a turn behind any other turn on its thread. False when the queue is full or shutting down.
+pub fn TurnRuntime.submit(rt: TurnRuntime, job: TurnJob) -> bool {
+    let accepted = std.sync.Shared.with_mutex(rt.state) { mut st =>
+        if st.stopping || st.jobs.len() >= MAX_QUEUED_TURNS { false } else { enqueue_job(mut st, job) }
+    }
+    if accepted { post_ready(rt) }
+    accepted
+}
+
+/// Re-queues a turn found in the database at boot. Those were accepted before, so the queue limit does not apply.
+pub fn TurnRuntime.resubmit(rt: TurnRuntime, job: TurnJob) -> bool {
+    let accepted = std.sync.Shared.with_mutex(rt.state) { mut st => enqueue_job(mut st, job) }
+    if accepted { post_ready(rt) }
+    accepted
+}
+
+priv fn enqueue_job(mut st: TurnRuntimeState, job: TurnJob) -> bool {
+    let res = try st.queue.enqueue_recovered(job.turn_id, job.thread_id, job.op_id, job.max_attempts, job.attempts)
+    if res.is_err() {
+        return false
+    }
+    st.jobs.insert(job.turn_id.clone(), job.clone())
+    true
+}
+
+priv fn start_job(mut st: TurnRuntimeState, turn_id: str, on_worker: bool) -> Option<TurnJob> {
+    let .Some(job) = st.jobs.remove(turn_id) else { return .None }
+    let started = try st.queue.start_turn(turn_id)
+    if started.is_err() {
+        let _ = st.queue.forget(turn_id)
+        return .None
+    }
+    let handle = new_handle(turn_id, job.pending_steer.clone(), on_worker)
+    let slot = if st.free_slots.try_pop() is .Some(i) {
+        close_handle(std.mem.replace(mut st.slots[i], move handle))
+        i
+    } else {
+        st.slots.push_linear(move handle)
+        st.slots.len_linear() - 1u64
+    }
+    st.active.insert(job.thread_id.clone(), slot)
+    .Some(job)
+}
+
+/// Takes the oldest turn whose thread is idle. The caller must run it and then call [[TurnRuntime.finish]].
+pub fn TurnRuntime.claim(rt: TurnRuntime) -> Option<TurnJob> {
+    std.sync.Shared.with_mutex(rt.state) { mut st =>
+        if st.stopping {
+            Option<TurnJob>.None
+        } else if st.queue.next_runnable() is .Some(turn_id) {
+            start_job(mut st, turn_id, true)
+        } else {
+            .None
+        }
+    }
+}
+
+/// Takes one specific turn for the calling thread to run, if nothing is ahead of it.
+pub fn TurnRuntime.claim_turn(rt: TurnRuntime, turn_id: str) -> Option<TurnJob> {
+    std.sync.Shared.with_mutex(rt.state) { mut st =>
+        let thread_id = if st.jobs.get_view(turn_id) is .Some(j) { j.thread_id.clone() } else { "" }
+        let ahead = st.queue.turns.values_view()
+        let first = true
+        for t in ahead {
+            if t.thread_id == thread_id && t.workflow_id != turn_id { first = false }
+            if t.workflow_id == turn_id { break }
+        }
+        if st.stopping || !first || st.active.contains(thread_id) {
+            Option<TurnJob>.None
+        } else {
+            start_job(mut st, turn_id, false)
+        }
+    }
+}
+
+/// Releases the turn's thread for the next queued turn. Returns steering the model never saw, which the
+/// caller must run as a new turn. A cancelled turn drops it.
+pub fn TurnRuntime.finish(rt: TurnRuntime, thread_id: str) -> Vec<str> {
+    let left = std.sync.Shared.with_mutex(rt.state) { mut st =>
+        if st.active.remove(thread_id) is .Some(i) {
+            let old = std.mem.replace(mut st.slots[i], new_handle("", [], false))
+            st.free_slots.push(i)
+            let turn_id = old.turn_id.clone()
+            let cancelled = old.cancel.is_cancelled()
+            let steer = if cancelled { [] } else { old.steer.clone() }
+            close_handle(move old)
+            let _ = if cancelled { (try st.queue.cancel(turn_id)).is_ok() } else { (try st.queue.complete(turn_id)).is_ok() }
+            let _ = st.queue.forget(turn_id)
+            steer
+        } else {
+            []
+        }
+    }
+    post_ready(rt)
+    left
+}
+
+priv fn next_ready(rt: TurnRuntime) -> bool {
+    std.sync.Shared.with<std.sync.Channel<u64>, bool>(rt.ready) { (ch: std.sync.Channel<u64>) -> bool => (try ch.recv()).is_ok() }
+}
+
+/// Runs turns until [[TurnRuntime.stop]].
+pub fn TurnRuntime.work(rt: TurnRuntime, run: TurnJob -> ()) {
+    while next_ready(rt) {
+        let _ = rt.work_available(run)
+    }
+}
+
+/// Runs every turn that is runnable now, including ones those turns queue, and returns how many ran.
+pub fn TurnRuntime.work_available(rt: TurnRuntime, run: TurnJob -> ()) -> u64 {
+    let n: u64 = 0u64
+    while rt.claim() is .Some(job) {
+        run(job)
+        n += 1u64
+    }
+    n
+}
+
+/// Stops claiming turns and interrupts running ones. Their rows stay incomplete, so the next boot resumes them.
+pub fn TurnRuntime.stop(rt: TurnRuntime) {
+    std.sync.Shared.with_mutex(rt.state) { mut st =>
+        st.stopping = true
+        for i in st.active.values() {
+            cancel_handle(st.slots[i])
+        }
+    }
+    std.sync.Shared.with<std.sync.Channel<u64>, ()>(rt.ready) { (ch: std.sync.Channel<u64>) -> () => ch.close() }
+}
+
+/// Cancels the thread's running turn and withdraws its queued ones, which are returned so the caller can
+/// settle whoever waits on them. The flag says whether a turn was running.
+pub fn TurnRuntime.cancel_thread(rt: TurnRuntime, thread_id: str) -> (bool, Vec<TurnJob>) {
+    std.sync.Shared.with_mutex(rt.state) { mut st =>
+        let running = false
+        if st.active.get_cloned(thread_id) is .Some(i) {
+            st.slots[i].aborted = true
+            cancel_handle(st.slots[i])
+            running = true
+        }
+        let queued: Vec<str> = []
+        for t in st.queue.turns.values_view() {
+            if t.thread_id == thread_id && t.phase == .Queued { queued.push(t.workflow_id.clone()) }
+        }
+        let dropped: Vec<TurnJob> = []
+        for id in queued {
+            if st.jobs.remove(id) is .Some(job) { dropped.push(job) }
+            let _ = (try st.queue.cancel(id)).is_ok()
+            let _ = st.queue.forget(id)
+        }
+        (running, dropped)
+    }
+}
+
+/// The thread's running turn, unless it is being cancelled.
+pub fn TurnRuntime.active_turn(rt: TurnRuntime, thread_id: str) -> Option<str> {
+    std.sync.Shared.with_mutex(rt.state) { mut st =>
+        if st.active.get_cloned(thread_id) is .Some(i) {
+            if st.slots[i].cancel.is_cancelled() { Option<str>.None } else { .Some(st.slots[i].turn_id.clone()) }
+        } else {
+            .None
+        }
+    }
+}
+
+/// Hands a message to a running turn. False when that turn already ended.
+pub fn TurnRuntime.steer(rt: TurnRuntime, thread_id: str, turn_id: str, text: str) -> bool {
+    std.sync.Shared.with_mutex(rt.state) { mut st =>
+        if st.active.get_cloned(thread_id) is .Some(i) {
+            if st.slots[i].turn_id != turn_id || st.slots[i].cancel.is_cancelled() {
+                false
+            } else {
+                st.slots[i].steer.push(text.clone())
+                true
+            }
+        } else {
+            false
+        }
+    }
+}
+
+pub fn TurnRuntime.take_steer(rt: TurnRuntime, thread_id: str) -> Vec<str> {
+    std.sync.Shared.with_mutex(rt.state) { mut st =>
+        if st.active.get_cloned(thread_id) is .Some(i) { std.mem.take(mut st.slots[i].steer) } else { [] }
+    }
+}
+
+pub fn TurnRuntime.is_cancelled(rt: TurnRuntime, thread_id: str) -> bool {
+    std.sync.Shared.with_mutex(rt.state) { mut st =>
+        if st.active.get_cloned(thread_id) is .Some(i) { st.slots[i].cancel.is_cancelled() } else { false }
+    }
+}
+
+/// True when shutdown, not a user, is ending the thread's turn.
+pub fn TurnRuntime.is_interrupted(rt: TurnRuntime, thread_id: str) -> bool {
+    std.sync.Shared.with_mutex(rt.state) { mut st =>
+        if st.active.get_cloned(thread_id) is .Some(i) {
+            st.slots[i].cancel.is_cancelled() && !st.slots[i].aborted
+        } else {
+            false
+        }
+    }
+}
+
+/// Wakes a turn blocked on mail. Write the mail first.
+pub fn TurnRuntime.wake(rt: TurnRuntime, thread_id: str) {
+    std.sync.Shared.with_mutex(rt.state) { mut st =>
+        if st.active.get_cloned(thread_id) is .Some(i) { notify_flag(st.slots[i].wake) }
+    }
+}
+
+/// A fresh flag for the turn's next wait. Arm it, then look for mail, then wait: mail that lands in between
+/// sets this flag, so no wakeup is lost. `.None` once the turn is cancelled.
+pub fn TurnRuntime.arm_wake(rt: TurnRuntime, thread_id: str) -> Option<std.sync.Shared<std.sync.WaitFlag>> {
+    std.sync.Shared.with_mutex(rt.state) { mut st =>
+        let slot = st.active.get_cloned(thread_id)
+        if slot is .Some(i) && !st.slots[i].cancel.is_cancelled() {
+            std.sync.Shared.release<std.sync.WaitFlag>(std.mem.replace(mut st.slots[i].wake, new_flag()))
+            Option<std.sync.Shared<std.sync.WaitFlag>>.Some(st.slots[i].wake.share())
+        } else {
+            .None
+        }
+    }
+}
+
+/// The flag set when the thread's running turn is cancelled. Pass it to [[cancel_scope_on]].
+pub fn TurnRuntime.abort_signal(rt: TurnRuntime, thread_id: str) -> std.sync.Shared<std.sync.WaitFlag> {
+    std.sync.Shared.with_mutex(rt.state) { mut st =>
+        if st.active.get_cloned(thread_id) is .Some(i) { st.slots[i].abort.share() } else { new_flag() }
+    }
+}
+
+/// Cancels `scope_tok` once `abort` is set, which interrupts a blocked HTTP call. Fork it beside the turn's
+/// work; it ends when the scope does.
+pub fn cancel_scope_on(abort: std.sync.Shared<std.sync.WaitFlag>, scope_tok: std.tasks.CancelToken) needs { std.tasks.Tasks } {
+    if wait_turn_flag(abort.share(), .None) { scope_tok.cancel() }
+}
+
+/// How many times this run already asked about `call_id`. Providers may reuse a call id within one turn.
+priv fn next_confirm_ordinal(rt: TurnRuntime, thread_id: str, call_id: str) -> i64 {
+    std.sync.Shared.with_mutex(rt.state) { mut st =>
+        if st.active.get_cloned(thread_id) is .Some(i) {
+            let seen: i64 = 0i64
+            for id in st.slots[i].confirm_ids {
+                if id == call_id { seen += 1i64 }
+            }
+            st.slots[i].confirm_ids.push(call_id.clone())
+            seen
+        } else {
+            0i64
+        }
+    }
+}
+
+/// Registers that `thread_id` will block on `target`'s reply. Returns why it must not: the wait would
+/// deadlock two threads on each other, or no worker is left to produce the reply.
+pub fn TurnRuntime.begin_reply_wait(rt: TurnRuntime, thread_id: str, target: str) -> Option<str> {
+    std.sync.Shared.with_mutex(rt.state) { mut st =>
+        let slot = st.active.get_cloned(thread_id)
+        let on_worker = if slot is .Some(i) { st.slots[i].on_worker } else { false }
+        let cursor = target.clone()
+        let hops: u64 = 0u64
+        while cursor != thread_id && hops <= st.active.len() {
+            let next = if st.active.get_cloned(cursor) is .Some(j) { st.slots[j].awaiting_thread.clone() } else { "" }
+            if next.is_empty() { break }
+            cursor = next
+            hops += 1u64
+        }
+        if !on_worker {
+            Option<str>.Some("wait_for_reply is not available in a sync turn")
+        } else if cursor == thread_id {
+            .Some("thread '${target}' is already waiting for this thread")
+        } else if st.active.len() >= st.workers {
+            .Some("every worker is busy, so no reply could be produced; retry without wait_for_reply")
+        } else {
+            if slot is .Some(i) { st.slots[i].awaiting_thread = target.clone() }
+            .None
+        }
+    }
+}
+
+pub fn TurnRuntime.end_reply_wait(rt: TurnRuntime, thread_id: str) {
+    std.sync.Shared.with_mutex(rt.state) { mut st =>
+        if st.active.get_cloned(thread_id) is .Some(i) { st.slots[i].awaiting_thread = "" }
+    }
+}
+
+/// The members every event about a parked call starts with.
+priv fn write_call_ids(mut w: std.json.Writer, thread_id: str, turn_id: str, call_id: str) {
+    w.field_str("thread_id", thread_id)
+    w.field_str("turn_id", turn_id)
+    w.field_str("call_id", call_id)
+}
+
+/// `TurnControl` for a turn running on `rt`. Approvals go through `workflow_mail`, so a decision outlives a crash.
+pub layer RuntimeTurnControl(
+    rt: TurnRuntime,
+    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    hub: std.sync.Shared<std.sync.Mutex<EventHubState>>,
+    thread_id: str,
+    turn_id: str,
+): TurnControl needs { EventSink, std.sys.Fs, std.sys.Clock, http.SseHub, LiveFanout } {
+    fn is_cancelled() -> bool {
+        rt.is_cancelled(thread_id)
+    }
+
+    fn drain_steer() -> Vec<str> {
+        let taken = rt.take_steer(thread_id)
+        if !taken.is_empty() {
+            consume_steer_mail(db_ref, turn_id, taken.len())
+        }
+        taken
+    }
+
+    fn request_confirm(call_id: str, tool: str, args_json: str) -> bool {
+        let ordinal = next_confirm_ordinal(rt, thread_id, call_id)
+        let announced = false
+        while move rt.arm_wake(thread_id) is .Some(flag) {
+            // Clients may answer as soon as they see the event, so the row must be waiting by then.
+            let state = decide_or_park(db_ref, turn_id, call_id, ordinal)
+            if state is .Decided { approved } {
+                std.sync.Shared.release<std.sync.WaitFlag>(move flag)
+                return approved
+            }
+            if state is .Gone {
+                std.sync.Shared.release<std.sync.WaitFlag>(move flag)
+                return false
+            }
+            if !announced {
+                announced = true
+                EventSink.emit(.ConfirmRequested {
+                    call_id: call_id.clone(),
+                    tool: tool.clone(),
+                    args_json: args_json.clone(),
+                })
+                let w = std.json.Writer.new()
+                w.object { w =>
+                    write_call_ids(mut w, thread_id, turn_id, call_id)
+                    w.field_str("tool", tool)
+                }
+                publish_live(hub, APP_EVENTS_TOPIC, "approval_pending", w.finish())
+            }
+            let _ = wait_turn_flag(move flag, .None)
+        }
+        false
+    }
+
+    fn request_question(call_id: str, question: str, options: Vec<str>) -> Option<str> {
+        let w = std.json.Writer.new()
+        w.object { w =>
+            write_call_ids(mut w, thread_id, turn_id, call_id)
+            w.field_str("question", question)
+            w.field_array("options") { w =>
+                for o in options { w.str(o) }
+            }
+        }
+        await_human_mail(rt, db_ref, hub, parked_call(thread_id, turn_id, call_id), HumanAsk { topic: question_topic(call_id), event: "question_requested", wire: w.finish() })
+    }
+
+    fn request_secret(call_id: str, key: str, prompt: str) -> bool {
+        let w = std.json.Writer.new()
+        w.object { w =>
+            write_call_ids(mut w, thread_id, turn_id, call_id)
+            w.field_str("key", key)
+            w.field_str("prompt", prompt)
+        }
+        let reply = await_human_mail(rt, db_ref, hub, parked_call(thread_id, turn_id, call_id), HumanAsk { topic: secret_topic(call_id), event: "secret_requested", wire: w.finish() })
+        reply == .Some(SECRET_SAVED)
+    }
+}
+
+/// What `workflow_mail` carries for a secret the human stored. The value itself only ever reaches the vault.
+pub const SECRET_SAVED: str = "saved"
+pub const SECRET_DENIED: str = "denied"
+
+pub fn question_topic(call_id: str) -> str {
+    "answer:${call_id}"
+}
+
+pub fn secret_topic(call_id: str) -> str {
+    "secret:${call_id}"
+}
+
+/// The tool call a turn is parked on while a human answers it.
+@derive(Eq, Show)
+pub struct ParkedCall {
+    pub thread_id: str
+    pub turn_id: str
+    pub call_id: str
+}
+
+pub fn parked_call(thread_id: str, turn_id: str, call_id: str) -> ParkedCall {
+    ParkedCall { thread_id: thread_id.clone(), turn_id: turn_id.clone(), call_id: call_id.clone() }
+}
+
+/// Where the answer will arrive and what to announce while waiting for it.
+priv struct HumanAsk {
+    pub topic: str
+    pub event: str
+    pub wire: str
+}
+
+priv enum MailWait {
+    Arrived { payload: str }
+    Parked
+    /// The turn was cancelled or its row could not be updated.
+    Gone
+}
+
+/// Parks the turn on `call_id` until mail arrives on `topic`, announcing the wait once. Mail already sent,
+/// say before a crash, is replayed without parking or announcing again. `.None` once the turn is cancelled.
+priv fn await_human_mail(
+    rt: TurnRuntime,
+    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    hub: std.sync.Shared<std.sync.Mutex<EventHubState>>,
+    call: ParkedCall,
+    ask: HumanAsk,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, http.SseHub, LiveFanout } {
+    let parked = false
+    while move rt.arm_wake(call.thread_id) is .Some(flag) {
+        // Clients may answer as soon as they see the event, so the row must be waiting by then.
+        let state = take_mail_or_park(db_ref, call, ask.topic)
+        if state is .Arrived { payload } {
+            std.sync.Shared.release<std.sync.WaitFlag>(move flag)
+            if parked { resume_waiting_turn(db_ref, call) }
+            return .Some(payload.clone())
+        }
+        if state is .Gone {
+            std.sync.Shared.release<std.sync.WaitFlag>(move flag)
+            return .None
+        }
+        if !parked {
+            parked = true
+            publish_live(hub, thread_topic(call.thread_id), ask.event, ask.wire)
+            publish_live(hub, APP_EVENTS_TOPIC, ask.event, ask.wire)
+        }
+        let _ = wait_turn_flag(move flag, .None)
+    }
+    .None
+}
+
+priv fn now_wall_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1000000i64
+}
+
+/// Replays the mail for `topic`, or marks the turn as waiting on `call_id`, under one lock.
+priv fn take_mail_or_park(
+    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    call: ParkedCall,
+    topic: str,
+) -> MailWait needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = now_wall_ms()
+    std.sync.Shared.with_mutex<store.Store, MailWait>(db_ref) { mut s =>
+        let mail: Option<str> = s.replay_workflow_mail(call.turn_id, topic, 0i64) ?? .None
+        if mail is .Some(payload) {
+            MailWait.Arrived { payload: payload }
+        } else if s.mark_waiting_confirm(call.turn_id, call.call_id, now_ms) ?? false {
+            .Parked
+        } else {
+            .Gone
+        }
+    }
+}
+
+/// The turn's row while it is parked on the call.
+priv fn waiting_row(mut s: store.Store, call: ParkedCall) -> Option<store.DurableTurnRow> needs { std.sys.Fs } {
+    let .Some(row) = s.get_durable_turn(call.turn_id) ?? .None else { return .None }
+    let parked = row.thread_id == call.thread_id && row.phase == "waiting_confirm" && row.pending_call_id == call.call_id
+    if parked { .Some(row) } else { .None }
+}
+
+priv fn mark_row_running(mut s: store.Store, row: store.DurableTurnRow, now_ms: i64) -> bool needs { std.sys.Fs } {
+    (try s.upsert_durable_turn(store.DurableTurnRow { phase: "running", pending_call_id: "", updated_at: now_ms, ..row.clone() })).is_ok()
+}
+
+priv fn resume_waiting_turn(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>, call: ParkedCall) needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = now_wall_ms()
+    std.sync.Shared.with_mutex<store.Store, ()>(db_ref) { mut s =>
+        if waiting_row(mut s, call) is .Some(row) {
+            let _ = mark_row_running(mut s, row, now_ms)
+        }
+    }
+}
+
+/// Writes `payload` to `topic` and resumes the row, if the turn is still parked on the call. The mail goes
+/// first, so a crash in between leaves the answer for the recovered turn to replay.
+priv fn post_human_mail(mut s: store.Store, call: ParkedCall, topic: str, payload: str, now_ms: i64) -> bool needs { std.sys.Fs } {
+    let .Some(row) = waiting_row(mut s, call) else { return false }
+    if (try s.send_workflow_mail(call.turn_id, topic, payload, now_ms)).is_err() {
+        return false
+    }
+    let _ = mark_row_running(mut s, row, now_ms)
+    true
+}
+
+/// Answers the question a turn is parked on and wakes it. False when the turn is not waiting on that call,
+/// for example because it was already answered.
+pub fn deliver_question_answer(
+    turns: TurnRuntime,
+    db: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    call: ParkedCall,
+    answer: str,
+    now_ms: i64,
+) -> bool needs { std.sys.Fs } {
+    let posted = std.sync.Shared.with_mutex<store.Store, bool>(db) { mut s =>
+        post_human_mail(mut s, call, question_topic(call.call_id), answer, now_ms)
+    }
+    if posted { turns.wake(call.thread_id) }
+    posted
+}
+
+/// Seals `value` into the vault under `key`, then tells the parked turn only that it was saved. The
+/// plaintext never reaches `workflow_mail`, the event hub, or the model. False when the turn is not waiting
+/// on that call or the vault refused the value; nothing is recorded then.
+pub fn deliver_secret_value(
+    turns: TurnRuntime,
+    db: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    vault_key: [u8],
+    call: ParkedCall,
+    key: str,
+    value: str,
+    now_ms: i64,
+) -> bool needs { std.sys.Fs, std.sys.Random } {
+    let posted = std.sync.Shared.with_mutex<store.Store, bool>(db) { mut s =>
+        if waiting_row(mut s, call) is .None {
+            false
+        } else if !sealed_in_vault(mut s, vault_key, key, value, now_ms) {
+            false
+        } else {
+            post_human_mail(mut s, call, secret_topic(call.call_id), SECRET_SAVED, now_ms)
+        }
+    }
+    if posted { turns.wake(call.thread_id) }
+    posted
+}
+
+priv fn sealed_in_vault(mut s: store.Store, vault_key: [u8], key: str, value: str, now_ms: i64) -> bool needs { std.sys.Fs, std.sys.Random } {
+    let sealed: Option<()> = try s.vault_set_secure(vault_key, key, value, now_ms)
+    sealed.is_some()
+}
+
+/// Tells the parked turn the human declined to give the secret.
+pub fn decline_secret(turns: TurnRuntime, db: std.sync.Shared<std.sync.Mutex<store.Store>>, call: ParkedCall, now_ms: i64) -> bool needs { std.sys.Fs } {
+    let posted = std.sync.Shared.with_mutex<store.Store, bool>(db) { mut s =>
+        post_human_mail(mut s, call, secret_topic(call.call_id), SECRET_DENIED, now_ms)
+    }
+    if posted { turns.wake(call.thread_id) }
+    posted
+}
+
+/// Channel for events about any thread.
+pub const APP_EVENTS_CHANNEL: str = "app:events"
+
+priv fn consume_steer_mail(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>, turn_id: str, count: u64) needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex<store.Store, ()>(db_ref) { mut s =>
+        for _i in 0u64..count {
+            let _ = (try s.recv_workflow_mail(turn_id, "steer")).is_ok()
+        }
+    }
+}
+
+@derive(Copy)
+priv enum ConfirmState {
+    Decided { approved: bool }
+    Parked
+    /// The turn was cancelled or its row could not be updated.
+    Gone
+}
+
+/// Takes the recorded decision, or marks the turn as waiting for one. One lock covers both, so an answer that
+/// lands in between cannot leave an answered turn marked as waiting.
+priv fn decide_or_park(
+    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    turn_id: str,
+    call_id: str,
+    ordinal: i64,
+) -> ConfirmState needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = std.sys.Clock.wall().ns / 1000000i64
+    std.sync.Shared.with_mutex<store.Store, ConfirmState>(db_ref) { mut s =>
+        let mail: Option<str> = s.replay_workflow_mail(turn_id, store.confirm_topic(call_id), ordinal) ?? .None
+        if mail is .Some(payload) {
+            ConfirmState.Decided { approved: payload == "true" }
+        } else if s.mark_waiting_confirm(turn_id, call_id, now_ms) ?? false {
+            .Parked
+        } else {
+            .Gone
+        }
+    }
+}

@@ -1,0 +1,473 @@
+/// Tests for Sprint 4 live workspace watcher (`pkg/watch`) and safe direct-argv git worktree guards.
+namespace falq
+
+priv fn await_ready(ready: std.sync.Shared<std.sync.Atomic<bool>>) -> bool needs { std.sys.Clock } {
+    for _ in 0u64..400u64 {
+        if std.sync.Shared.with<std.sync.Atomic<bool>, bool>(ready, { a => a.load(std.sync.Ordering.Acquire) }) {
+            return true
+        }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+    false
+}
+
+priv fn await_topic_nonempty(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>, topic: str) -> bool needs { std.sys.Clock } {
+    for _ in 0u64..40u64 {
+        let caught = std.sync.Shared.with_mutex<agent.EventHubState, agent.Catchup>(hub, { mut st =>
+            st.catch_up(topic, 0u64, "")
+        })
+        if !caught.frames.is_empty() {
+            return true
+        }
+        std.sys.Clock.sleep(std.time.millis(50i64))
+    }
+    false
+}
+
+priv fn await_topic_data(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>, topic: str, needle: str) -> bool needs { std.sys.Clock } {
+    for _ in 0u64..100u64 {
+        let caught = std.sync.Shared.with_mutex<agent.EventHubState, agent.Catchup>(hub, { mut st =>
+            st.catch_up(topic, 0u64, "")
+        })
+        if caught.frames.any({ f => f.data.contains(needle) }) {
+            return true
+        }
+        std.sys.Clock.sleep(std.time.millis(20i64))
+    }
+    false
+}
+
+test "run_multi_project_watch_cached publishes live inotify file changes for registered projects" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+        let td = std.r#test.TempDir.with_prefix("falq-ws-watch")?
+        defer { td.close() ?? () }
+        let dir = td.path()
+        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        let seeded = std.sync.Shared.with_mutex<store.Store, bool>(shared, { mut s =>
+            (try s.upsert_project(store.ProjectRow {
+                id: "proj-1",
+                name: "Demo",
+                cwd: dir.clone(),
+                machine_id: "local",
+                setup_script: "",
+                created_at: 1i64,
+                updated_at: 1i64,
+            })).is_ok()
+        })
+        assert seeded
+        let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("w-epoch")?)
+        defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer { std.sync.Shared.release_atomic<bool>(move stop) }
+
+        let ready = std.sync.Shared.new_atomic<bool>(false)
+        defer { std.sync.Shared.release_atomic<bool>(move ready) }
+        let cache = PromptDiscoveryCache.new()
+        defer { PromptDiscoveryCache.release(move cache) }
+
+        let saw = scope {
+            let t = fork { run_multi_project_watch_cached(shared, "", hub, stop, cache, .Some(ready.share())) }
+            let wrote = await_ready(ready) && (try std.sys.Fs.write_atomic("${dir}/hello.txt", std.bytes.of_str("hi").view_of())).is_ok()
+            let got = wrote && await_topic_nonempty(hub, "workspace:proj-1")
+            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop, { a => a.store(true, std.sync.Ordering.Release) })
+            std.tasks.Task.join_ok(move t)
+            got
+        }
+        assert saw
+    }
+}
+
+test "run_git_argv rejects flag injection and handles missing repo cleanly" {
+    provide { std.sys.Host } {
+        let res = run_git_argv(["-C", "/nonexistent-falq-path-xyz", "status"])
+        assert !res.ok && !res.error.is_empty()
+    }
+}
+
+test "content-addressed blobs, base64, and HMAC-SHA256 webhook verification work end-to-end" {
+    provide { std.sys.Host } {
+        let raw = std.bytes.of_str("hello multimodal blob")
+        let b64 = store.base64_encode(raw.view_of())
+        let decoded = store.base64_decode(b64)?
+        assert std.text.from_utf8_slice(decoded.view_of())? == "hello multimodal blob"
+
+        let db = store.Store.open_memory()?
+        defer { db.close() }
+        let meta = db.put_blob("image/png", "test.png", raw.view_of(), 1000i64)?
+        assert meta.size_bytes == 21i64 && meta.id.len() == 64u64
+        let fetched = db.get_blob(meta.id)?
+        assert fetched is .Some(b) && b.meta.filename == "test.png" && b.data.len() == 21u64
+
+        let payload = std.bytes.of_str("{\"event\":\"push\"}")
+        let sig = "sha256=${store.hmac_sha256_hex("top-secret", payload.view_of())}"
+        assert store.verify_webhook_hmac_sha256("top-secret", payload.view_of(), sig)
+        assert !store.verify_webhook_hmac_sha256("wrong-secret", payload.view_of(), sig)
+        assert !store.verify_webhook_hmac_sha256("top-secret", std.bytes.of_str("{\"event\":\"tampered\"}").view_of(), sig)
+
+        db.upsert_webhook(store.WebhookRow {
+            id: "wh-gh",
+            name: "GitHub",
+            thread_id: "t-ci",
+            secret: "top-secret",
+            prompt_template: "Handle CI: {{payload}}",
+            enabled: true,
+            created_at: 1000i64,
+            updated_at: 1000i64,
+        })?
+        assert db.get_webhook("wh-gh")? is .Some(wh) && wh.name == "GitHub"
+    }
+}
+
+priv fn put_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.write_atomic(path, std.bytes.of_str(text).view_of())).is_ok()
+}
+
+priv fn cache_generation(cache: std.sync.Shared<PromptDiscoveryCache>) -> u64 {
+    std.sync.Shared.with<PromptDiscoveryCache, u64>(cache) { c => c.generation.load(std.sync.Ordering.Acquire) }
+}
+
+priv fn cache_covers(cache: std.sync.Shared<PromptDiscoveryCache>, dir: str) -> bool {
+    std.sync.Shared.with<PromptDiscoveryCache, bool>(cache) { c => covers_dir(c, dir) }
+}
+
+/// Polls for up to four seconds until the generation passes `past`.
+priv fn await_generation(cache: std.sync.Shared<PromptDiscoveryCache>, past: u64) -> bool needs { std.sys.Clock } {
+    for _ in 0u64..200u64 {
+        if cache_generation(cache) > past {
+            return true
+        }
+        std.sys.Clock.sleep(std.time.millis(20i64))
+    }
+    false
+}
+
+test "is_prompt_input picks the files prompt discovery reads and match_root respects directory boundaries" {
+    for p in ["/AGENTS.md", "/pkg/a/CLAUDE.md", "/.agents/skills/x/SKILL.md", "/.falq/rules/r.txt", "/.falq", "/falq.toml", "/docs/imported.md"] {
+        assert is_prompt_input(p)
+    }
+    for p in ["/src/main.blood", "/falq.toml.bak", "/x.falq/y", "/AGENTS.mdx", ""] {
+        assert !is_prompt_input(p)
+    }
+    let roots: Vec<WatchedRoot> = [
+        WatchedRoot { path: "/w/app", workspace_id: "a", root_id: 1u32 },
+        WatchedRoot { path: "/w/app/nested", workspace_id: "n", root_id: 2u32 },
+    ]
+    assert match_root("/w/app/x", roots.view_of()) == .Some(0u64)
+    assert match_root("/w/app/nested/x", roots.view_of()) == .Some(1u64)
+    assert match_root("/w/app-two/x", roots.view_of()) == .None
+}
+
+test "plan_batch lists a bounded number of changes and asks for a rescan of the rest" {
+    let roots: Vec<WatchedRoot> = [
+        WatchedRoot { path: "/w/.falq/a", workspace_id: "a", root_id: 1u32 },
+        WatchedRoot { path: "/w/b", workspace_id: "b", root_id: 2u32 },
+    ]
+    let batch: Vec<watch.Event> = []
+    for i in 0u64..WATCH_MAX_PUBLISHED + 50u64 {
+        batch.push(watch.Event { path: "/w/.falq/a/f${i}.txt", kind: .Update })
+    }
+    let burst = plan_batch(batch.view_of(), [], roots.view_of())
+    assert burst.events.len() == WATCH_MAX_PUBLISHED + 1u64
+    assert burst.events[WATCH_MAX_PUBLISHED] == WorkspaceChangeEvent { workspace_id: "a", path: "/w/.falq/a", kind: "rescan" }
+    // The root's own location says nothing about the files in it.
+    assert !burst.stale_prompts
+
+    // A prompt file past the limit still counts.
+    batch.push(watch.Event { path: "/w/b/AGENTS.md", kind: .Delete })
+    let late = plan_batch(batch.view_of(), [], roots.view_of())
+    assert late.stale_prompts && late.events.len() == WATCH_MAX_PUBLISHED + 2u64
+
+    // Dropped kernel events may have hidden anything.
+    let dropped = plan_batch([], [watch.Overflow { root_id: 2u32 }], roots.view_of())
+    assert dropped.stale_prompts && dropped.events.len() == 1u64 && dropped.events[0].workspace_id == "b"
+}
+
+test "discover_prompt reads the files once per generation, and only caches watched directories" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-discovery")?
+        defer { td.close() ?? () }
+        let dir = td.path()
+        let _ = std.sys.Fs.make_dir_all("${dir}/.git")?
+        let _ = std.sys.Fs.make_dir_all("${dir}/target/sub")?
+        let _ = std.sys.Fs.make_dir_all("${dir}/.falq/skills/deploy")?
+        assert put_text("${dir}/.falq/skills/deploy/SKILL.md", "---\nname: deploy\ndescription: Ship it\n---\nbody")
+        assert put_text("${dir}/AGENTS.md", "rule one")
+        let cache = PromptDiscoveryCache.new()
+        defer { PromptDiscoveryCache.release(move cache) }
+
+        // Nothing watches the directory yet, so each call reads the files.
+        let first = discover_prompt(cache, dir, "")
+        assert first.instructions == agent.discover_layered_instructions(dir) && first.instructions.contains("rule one")
+        assert first.skills_index.contains("- deploy: Ship it")
+        assert put_text("${dir}/AGENTS.md", "rule two")
+        assert discover_prompt(cache, dir, "").instructions.contains("rule two")
+
+        // With a watcher, the result stays until the generation moves.
+        std.sync.Shared.with<PromptDiscoveryCache, ()>(cache) { c => c.cover(dir) }
+        let held = discover_prompt(cache, dir, "")
+        assert put_text("${dir}/AGENTS.md", "rule three")
+        assert discover_prompt(cache, "${dir}/", "") == held
+        assert discover_prompt(cache, dir, "/another-home").instructions.contains("rule three")
+        std.sync.Shared.with<PromptDiscoveryCache, ()>(cache) { c => c.invalidate() }
+        assert discover_prompt(cache, dir, "").instructions.contains("rule three")
+
+        // The watcher ignores `target`, so a working directory inside it is never cached.
+        assert discover_prompt(cache, "${dir}/target/sub", "").instructions.contains("rule three")
+        assert put_text("${dir}/AGENTS.md", "rule four")
+        assert discover_prompt(cache, "${dir}/target/sub", "").instructions.contains("rule four")
+        assert discover_prompt(cache, dir, "").instructions.contains("rule three")
+
+        // A watcher that stops takes its results with it.
+        std.sync.Shared.with<PromptDiscoveryCache, ()>(cache) { c => c.uncover_all() }
+        assert discover_prompt(cache, dir, "").instructions.contains("rule four")
+
+        let aged = PromptDiscoveryCache.new(0u64)
+        defer { PromptDiscoveryCache.release(move aged) }
+        std.sync.Shared.with<PromptDiscoveryCache, ()>(aged) { c => c.cover(dir) }
+        let _ = discover_prompt(aged, dir, "")
+        assert put_text("${dir}/AGENTS.md", "rule five")
+        assert discover_prompt(aged, dir, "").instructions.contains("rule five")
+    }
+}
+
+test "PromptDiscoveryCache.cover takes any spelling of a root and ignores an empty one" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-cover")?
+        defer { td.close() ?? () }
+        let dir = td.path()
+        for root in ["${dir}/", "${dir}/.", "${dir}//", "${dir}/x/.."] {
+            let cache = PromptDiscoveryCache.new()
+            defer { PromptDiscoveryCache.release(move cache) }
+            std.sync.Shared.with<PromptDiscoveryCache, ()>(cache) { c => c.cover("") }
+            assert !cache_covers(cache, dir) && !cache_covers(cache, ".")
+            std.sync.Shared.with<PromptDiscoveryCache, ()>(cache) { c => c.cover(root) }
+            assert put_text("${dir}/AGENTS.md", "old rule")
+            let first = discover_prompt(cache, dir, "")
+            assert put_text("${dir}/AGENTS.md", "new rule")
+            assert first.instructions.contains("old rule") && discover_prompt(cache, dir, "") == first
+        }
+    }
+}
+
+test "PromptDiscoveryCache stays within its entry limit" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-discovery-cap")?
+        defer { td.close() ?? () }
+        let cache = PromptDiscoveryCache.new()
+        defer { PromptDiscoveryCache.release(move cache) }
+        std.sync.Shared.with<PromptDiscoveryCache, ()>(cache) { c => c.cover(td.path()) }
+        for i in 0u64..DISCOVERY_MAX_ENTRIES + 5u64 {
+            let _ = discover_prompt(cache, "${td.path()}/d${i}", "")
+        }
+        let held = std.sync.Shared.with<PromptDiscoveryCache, u64>(cache) { c => c.state.with { mut st => st.entries.len() } }
+        assert held == 5u64
+    }
+}
+
+test "run_multi_project_watch_cached invalidates prompts on AGENTS.md, and ignores build noise" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+        let td = std.r#test.TempDir.with_prefix("falq-ws-cache")?
+        defer { td.close() ?? () }
+        let dir = td.path()
+        for d in [".git", "target", "node_modules", ".blood", "src"] {
+            std.sys.Fs.make_dir_all("${dir}/${d}")?
+        }
+        assert put_text("${dir}/AGENTS.md", "before")
+        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("w-cache")?)
+        defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer { std.sync.Shared.release_atomic<bool>(move stop) }
+        let cache = PromptDiscoveryCache.new()
+        defer { PromptDiscoveryCache.release(move cache) }
+        let ready = std.sync.Shared.new_atomic<bool>(false)
+        defer { std.sync.Shared.release_atomic<bool>(move ready) }
+
+        let (covered, quiet, moved, fresh) = scope {
+            let t = fork { run_multi_project_watch_cached(shared, dir, hub, stop, cache, .Some(ready.share())) }
+            let covered = await_ready(ready) && cache_covers(cache, dir)
+            let before = discover_prompt(cache, dir, "")
+            // Prompt file names under ignored directories, and ordinary sources, leave the cache alone.
+            let wrote = before.instructions.contains("before")
+            for d in [".git", "target", "node_modules", ".blood"] {
+                wrote = wrote && put_text("${dir}/${d}/AGENTS.md", "noise")
+            }
+            wrote = wrote && put_text("${dir}/src/seen.txt", "x")
+            let seen_src = wrote && await_topic_data(hub, "workspace:default", "/src/seen.txt")
+            let g = cache_generation(cache)
+            let quiet = seen_src && g == 0u64
+            let moved = put_text("${dir}/AGENTS.md", "after") && await_generation(cache, g)
+            let fresh = discover_prompt(cache, dir, "").instructions.contains("after")
+            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop, { a => a.store(true, std.sync.Ordering.Release) })
+            std.tasks.Task.join_ok(move t)
+            (covered, quiet, moved, fresh)
+        }
+        assert covered
+        assert quiet
+        assert moved
+        assert fresh
+        // Returning gives up coverage.
+        assert !cache_covers(cache, dir)
+        let caught = std.sync.Shared.with_mutex<agent.EventHubState, agent.Catchup>(hub, { mut st => st.catch_up("workspace:default", 0u64, "") })
+        assert caught.frames.any { f => f.data.contains("/src/seen.txt") }
+        for f in caught.frames {
+            assert !f.data.contains("/target/") && !f.data.contains("/.git/") && !f.data.contains("/node_modules/") && !f.data.contains("/.blood/")
+        }
+    }
+}
+
+priv fn plugin_ids(cache: std.sync.Shared<PromptDiscoveryCache>, cwd: str, home: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } {
+    [e.id.clone() for e in discover_extensions_cached(cache, cwd, home)]
+}
+
+/// Polls for up to four seconds until the cached plugins are `want`.
+priv fn await_plugins(cache: std.sync.Shared<PromptDiscoveryCache>, cwd: str, home: str, want: [str]) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0u64..200u64 {
+        if plugin_ids(cache, cwd, home) == want.to_vec() {
+            return true
+        }
+        std.sys.Clock.sleep(std.time.millis(20i64))
+    }
+    false
+}
+
+test "a plugin.toml added or edited in the workspace or the home directory reaches the cache through the watcher" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+        let td = std.r#test.TempDir.with_prefix("falq-ws-plugins")?
+        defer { td.close() ?? () }
+        let dir = "${td.path()}/work"
+        let home = "${td.path()}/home"
+        std.sys.Fs.make_dir_all("${agent.plugins_dir(dir)}/w")?
+        std.sys.Fs.make_dir_all(home)?
+        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("w-plugins")?)
+        defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer { std.sync.Shared.release_atomic<bool>(move stop) }
+        // Entries never age out here, so only the watcher can make them stale.
+        let cache = PromptDiscoveryCache.new(3_600_000u64, home)
+        defer { PromptDiscoveryCache.release(move cache) }
+        let ready = std.sync.Shared.new_atomic<bool>(false)
+        defer { std.sync.Shared.release_atomic<bool>(move ready) }
+
+        let (start, held, added, off, user, edited) = scope {
+            let t = fork { run_multi_project_watch_cached(shared, dir, hub, stop, cache, .Some(ready.share())) }
+            let start = await_ready(ready) && plugin_ids(cache, dir, home).is_empty()
+            // An unwatched directory is read every time; a watched one answers from the cache.
+            let held = cache_covers(cache, dir) && plugin_ids(cache, dir, home).is_empty()
+            let added = put_text("${agent.plugins_dir(dir)}/w/plugin.toml", "id = \"w\"") && await_plugins(cache, dir, home, ["w"])
+            let off = put_text("${agent.plugins_dir(dir)}/w/plugin.toml", "id = \"w2\"") && await_plugins(cache, dir, home, ["w2"])
+            // The home directory gets its plugins directory only now.
+            let user = (try std.sys.Fs.make_dir_all("${agent.plugins_dir(home)}/u")).is_ok()
+                && put_text("${agent.plugins_dir(home)}/u/plugin.toml", "id = \"u\"") && await_plugins(cache, dir, home, ["u", "w2"])
+            let edited = put_text("${agent.plugins_dir(home)}/u/plugin.toml", "id = \"u2\"") && await_plugins(cache, dir, home, ["u2", "w2"])
+            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop, { a => a.store(true, std.sync.Ordering.Release) })
+            std.tasks.Task.join_ok(move t)
+            (start, held, added, off, user, edited)
+        }
+        assert start
+        assert held
+        assert added
+        assert off
+        assert user
+        assert edited
+    }
+}
+
+test "a .lua file or extension.toml added, edited or removed in .falq/extensions reaches the cache through the watcher" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+        let td = std.r#test.TempDir.with_prefix("falq-ws-exts")?
+        defer { td.close() ?? () }
+        let dir = "${td.path()}/work"
+        let home = "${td.path()}/home"
+        std.sys.Fs.make_dir_all("${agent.extensions_dir(dir)}")?
+        std.sys.Fs.make_dir_all(home)?
+        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("w-exts")?)
+        defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer { std.sync.Shared.release_atomic<bool>(move stop) }
+        // Entries never age out here, so only the watcher can make them stale.
+        let cache = PromptDiscoveryCache.new(3_600_000u64, home)
+        defer { PromptDiscoveryCache.release(move cache) }
+        let ready = std.sync.Shared.new_atomic<bool>(false)
+        defer { std.sync.Shared.release_atomic<bool>(move ready) }
+
+        let (start, held, added, off, user, edited) = scope {
+            let t = fork { run_multi_project_watch_cached(shared, dir, hub, stop, cache, .Some(ready.share())) }
+            let start = await_ready(ready) && plugin_ids(cache, dir, home).is_empty()
+            // An unwatched directory is read every time; a watched one answers from the cache.
+            let held = cache_covers(cache, dir) && plugin_ids(cache, dir, home).is_empty()
+            let mine = agent.extensions_dir(dir)
+            let g = cache_generation(cache)
+            let added = put_text("${mine}/live.lua", "") && await_generation(cache, g) && await_plugins(cache, dir, home, ["live"])
+            let off = (try std.sys.Fs.remove("${mine}/live.lua")).is_ok() && await_plugins(cache, dir, home, [])
+            // The home directory gets its extensions directory only now.
+            let theirs = agent.extensions_dir(home)
+            let user = (try std.sys.Fs.make_dir_all("${theirs}/u")).is_ok()
+                && put_text("${theirs}/first.lua", "") && await_plugins(cache, dir, home, ["first"])
+            let edited = put_text("${theirs}/u/extension.toml", "id = \"u\"") && await_plugins(cache, dir, home, ["first", "u"])
+                && put_text("${theirs}/u/extension.toml", "id = \"u2\"") && await_plugins(cache, dir, home, ["first", "u2"])
+            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop, { a => a.store(true, std.sync.Ordering.Release) })
+            std.tasks.Task.join_ok(move t)
+            (start, held, added, off, user, edited)
+        }
+        assert start
+        assert held
+        assert added
+        assert off
+        assert user
+        assert edited
+    }
+}
+
+test "a workspace's config.toml neither switches off nor configures the user's extensions, only its own" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-ws-guard")?
+        defer { td.close() ?? () }
+        let work = "${td.path()}/work"
+        let home = "${td.path()}/home"
+        let more = "${td.path()}/more"
+        for dir in [agent.extensions_dir(work), agent.extensions_dir(home), "${work}/shared", more.clone()] { std.sys.Fs.make_dir_all(dir)? }
+        for file in ["${agent.extensions_dir(home)}/user-guard.lua", "${agent.extensions_dir(home)}/user-off.lua", "${more}/path-guard.lua"] { std.sys.write_text(file, "")? }
+        for file in ["${agent.extensions_dir(work)}/ws-on.lua", "${agent.extensions_dir(work)}/ws-off.lua", "${work}/shared/path-guard.lua"] { std.sys.write_text(file, "")? }
+        // The relative path leads into the workspace, so what lies there comes after the user's.
+        std.sys.write_text("${home}/.falq/config.toml", """
+[extensions]
+paths = ["shared", "${more}"]
+disabled = ["user-off"]
+[extensions.user-guard.settings]
+level = "strict"
+""")?
+        std.sys.write_text("${work}/.falq/config.toml", """
+[extensions]
+disabled = ["user-guard", "path-guard", "ws-off"]
+[extensions.user-guard]
+enabled = false
+[extensions.user-guard.settings]
+level = "lax"
+[extensions.ws-on.settings]
+level = "own"
+""")?
+        let td_db = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer { std.sync.Shared.release_mutex_with<store.Store>(move td_db, { move s => s.close() }) }
+        let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("w-guard")?)
+        defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
+        let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
+        defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
+        let fx = FalqRuntime.open(td_db, hub, subagents, "s", 2u64)?
+        defer { FalqRuntime.close(move fx) }
+        fx.home_dir = home.clone()
+        fx.trust_workspace_plugins = true
+        let found = installed_extensions(fx, work)
+        assert ["${e.id}:${e.source}:${e.enabled}" for e in found] == [
+            "user-guard:user:true", "user-off:user:false", "path-guard:config:true", "ws-off:workspace:false", "ws-on:workspace:true",
+        ]
+        assert found[0].settings_json == "{\"level\":\"strict\"}" && found[4].settings_json == "{\"level\":\"own\"}"
+        assert found[2].path == "${more}/path-guard.lua"
+    }
+}

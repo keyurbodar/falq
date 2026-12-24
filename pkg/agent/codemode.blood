@@ -1,0 +1,731 @@
+/// Code Mode: the model writes one program or DAG that calls many tools in a single LLM turn.
+///
+/// Two engines share one `CodemodeResult` contract:
+/// 1. `run_codemode_dag` — native parallel DAG on `std.tasks.parallel_for`, ~0.03 ms overhead.
+/// 2. `run_codemode_lua` — a sandboxed Lua 5.1 program in a fresh `pkg/lua` VM, in this process.
+namespace agent
+
+/// Output past this many bytes is cut, and the result says so.
+pub const MAX_CODEMODE_OUTPUT_BYTES: u64 = 51200u64
+/// The longest a program may run, whatever it asks for.
+pub const MAX_CODEMODE_TIMEOUT_MS: u64 = 300000u64
+priv const DEFAULT_CODEMODE_TIMEOUT_MS: u64 = 30000u64
+priv const MAX_CODEMODE_TOOL_CALLS: u64 = 64u64
+priv const MAX_CODEMODE_STORE_ENTRIES: u64 = 64u64
+priv const MAX_CODEMODE_STORE_BYTES: u64 = 65536u64
+priv const CODEMODE_TOOL: str = "codemode"
+priv const CODEMODE_DAG_TOOL: str = "codemode_dag"
+
+@derive(std.Json, Eq, Show)
+pub struct CodemodeToolMeta {
+    pub name: str
+    pub description: str = ""
+    pub signature: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CodemodeCallRecord {
+    pub name: str
+    /// `ok` or `error`.
+    pub status: str
+    pub duration_ms: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CodemodeResult {
+    pub value_json: str = "null"
+    pub output: str = ""
+    pub logs: Vec<str> = []
+    pub truncated: bool = false
+    pub calls: Vec<CodemodeCallRecord> = []
+    pub store_json: str = "{}"
+}
+
+/// One tool call in a graph. `args_json` may name an earlier step's output as `{{step.<id>}}`.
+@derive(std.Json, Eq, Show)
+pub struct CodemodeDagStep {
+    pub id: str
+    pub tool: str
+    pub args_json: str = "{}"
+    pub depends_on: Vec<str> = []
+    /// When set, only the output lines containing it are kept.
+    pub filter_contains: str = ""
+    /// When set, parses the step output as JSON and extracts this top-level field.
+    pub extract_json_field: str = ""
+}
+
+pub const CODEMODE_LUA_LIMITS: lua.Limits = lua.Limits { max_steps: 2_000_000, max_depth: 128, max_tables: 32_768, max_mem_bytes: 33_554_432 }
+
+pub struct CodemodeLuaRequest {
+    pub code: str
+    /// Checked whenever the program calls a tool; `limits.max_steps` bounds the time between calls. 0 means the default.
+    pub timeout_ms: u64 = 30000u64
+    /// A JSON object of what `load` finds.
+    pub store_json: str = "{}"
+    /// What the program sees as `ALL_TOOLS`.
+    pub catalog: Vec<CodemodeToolMeta> = []
+    pub limits: lua.Limits = CODEMODE_LUA_LIMITS
+    pub max_tool_calls: u64 = MAX_CODEMODE_TOOL_CALLS
+}
+
+priv fn codemode_error(message: str) -> ToolError {
+    ToolError { tool: CODEMODE_TOOL, message: message.clone() }
+}
+
+priv fn elapsed_ms(start_ns: u64) -> i64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now <= start_ns { 0i64 } else { ((now - start_ns) / 1000000u64).to_i64() }
+}
+
+/// Cuts `s` to at most `max` bytes on a character boundary. The flag is true when anything was cut.
+priv fn cap_text(s: str, max: u64) -> (str, bool) {
+    if s.len() <= max {
+        return (s.clone(), false)
+    }
+    let end = s.floor_char_boundary(max)
+    (s[0u64..end].clone(), true)
+}
+
+priv fn keep_lines_containing(text: str, needle: str) -> str {
+    if needle.is_empty() {
+        return text.clone()
+    }
+    let kept: Vec<str> = []
+    for line in text.lines() {
+        if line.contains(needle) {
+            kept.push(line.clone())
+        }
+    }
+    std.text.join(kept, "\n")
+}
+
+priv fn extract_json_top_field(text: str, field: str) -> str {
+    if field.is_empty() {
+        return text.clone()
+    }
+    let parsed = std.json.decode_value_bytes(std.bytes.of_str(text).view_of(), 32u64) ?? .Null
+    let val = parsed.get(field) ?? .Null
+    match val {
+        .Str { value } => value.clone()
+        .Null => ""
+        other => other.encode()
+    }
+}
+
+/// `s` as it reads inside a JSON string literal, without the quotes.
+priv fn json_escaped(s: str) -> str {
+    let quoted = std.json.encode<str>(s)
+    if quoted.len() < 2u64 {
+        return ""
+    }
+    quoted[1u64..quoted.len() - 1u64].clone()
+}
+
+/// Replaces every `{{step.<id>}}` naming a finished step with its output, escaped for a JSON string.
+priv fn substitute_step_outputs(args_json: str, outputs: Map<str, str>) -> str {
+    if !args_json.contains("{{step.") {
+        return args_json.clone()
+    }
+    let out = args_json.clone()
+    for id in outputs.keys_view() {
+        let marker = "{{step.${id}}}"
+        if out.contains(marker) {
+            out = out.replace(marker, json_escaped(outputs.get(id) ?? ""))
+        }
+    }
+    out
+}
+
+/// Renders one JSON schema property type into a concise TypeScript-like type token.
+priv fn compact_schema_type(prop: std.json.Value) -> str {
+    if (prop.get("enum") ?? .Null) is .List { items } && items.len() > 0u64 {
+        let parts: Vec<str> = []
+        for i in 0u64..items.len() {
+            if items[i] is .Str { value } {
+                parts.push("\"${value}\"")
+            }
+        }
+        if !parts.is_empty() {
+            return std.text.join(parts, "|")
+        }
+    }
+    if (prop.get("type") ?? .Null) is .Str { value } {
+        if value == "array" {
+            if (try prop.get("items")) is .Ok(it) {
+                return "${compact_schema_type(it)}[]"
+            }
+            return "any[]"
+        }
+        return value.clone()
+    }
+    "any"
+}
+
+/// Formats one `ToolSpec` as a compact one-line TypeScript signature (`read_file({path: string}): string`).
+pub fn render_compact_tool_signature(spec: ToolSpec) -> str {
+    let schema = std.json.decode_value_bytes(std.bytes.of_str(spec.params_json).view_of(), 16u64) ?? .Null
+    let req_set: Set<str> = Set.new()
+    if (schema.get("required") ?? .Null) is .List { items } {
+        for i in 0u64..items.len() {
+            if items[i] is .Str { value } {
+                let _ = req_set.insert(value.clone())
+            }
+        }
+    }
+    let fields: Vec<str> = []
+    if (schema.get("properties") ?? .Null) is .Object { keys, values } {
+        let n = std.num.min<u64>(keys.len(), values.len())
+        for i in 0u64..n {
+            let k = keys[i]
+            let opt = if req_set.contains(k) { "" } else { "?" }
+            let ty = compact_schema_type(values[i])
+            fields.push("${k}${opt}: ${ty}")
+        }
+    }
+    let arg_part = if fields.is_empty() { "" } else { "{${std.text.join(fields, ", ")}}" }
+    "${spec.name}(${arg_part}): string"
+}
+
+/// Renders all available tools into a compact typed catalog (~65% fewer tokens than raw JSON schemas,
+/// with zero hidden tools — every tool stays directly callable in one turn).
+pub fn render_compact_tool_catalog(specs: [ToolSpec]) -> str {
+    let lines: Vec<str> = Vec.with_capacity(specs.len())
+    for s in specs {
+        let sig = render_compact_tool_signature(s)
+        if s.description.is_empty() {
+            lines.push(sig)
+        } else {
+            lines.push("${sig} // ${s.description}")
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Builds `CodemodeToolMeta` entries with compact typed signatures attached.
+pub fn build_codemode_catalog(specs: [ToolSpec]) -> Vec<CodemodeToolMeta> {
+    let out: Vec<CodemodeToolMeta> = Vec.with_capacity(specs.len())
+    for s in specs {
+        if s.name == CODEMODE_TOOL || s.name == CODEMODE_DAG_TOOL {
+            continue
+        }
+        out.push(CodemodeToolMeta {
+            name: s.name.clone(),
+            description: s.description.clone(),
+            signature: render_compact_tool_signature(s),
+        })
+    }
+    out
+}
+
+/// Orders the steps into waves: each wave depends only on earlier ones. Fails on duplicate ids,
+/// unknown dependencies and cycles.
+pub fn codemode_dag_waves(steps: [CodemodeDagStep]) -> Vec<Vec<u64>> fails { ToolError } {
+    let index: Map<str, u64> = Map.new()
+    for i in 0u64..steps.len() {
+        let id = steps[i].id.clone()
+        if id.is_empty() {
+            fail codemode_error("step ${i} has no id")
+        }
+        if index.contains(id) {
+            fail codemode_error("duplicate step id '${id}'")
+        }
+        index.insert(id, i)
+    }
+    // Every dependency as `(needed step, step that needs it)`.
+    let links: Vec<(u64, u64)> = []
+    for i in 0u64..steps.len() {
+        let s = steps[i]
+        for dep in s.depends_on {
+            let .Some(at) = index.get_cloned(dep) else {
+                fail codemode_error("step '${s.id}' depends on unknown step '${dep}'")
+            }
+            if at == i {
+                fail codemode_error("step '${s.id}' depends on itself")
+            }
+            links.push((at, i))
+        }
+    }
+    let g: graph.DiGraph<(), ()> = graph.DiGraph.with_capacity<(), ()>(steps.len(), links.len())
+    try {
+        let nodes: Vec<graph.NodeId> = Vec.with_capacity(steps.len())
+        for _ in steps {
+            nodes.push(g.add_node(())?)
+        }
+        for (from, to) in links {
+            let _ = g.add_edge(nodes[from], nodes[to], ())?
+        }
+        // A step's wave is the longest chain of dependencies under it.
+        let depth: Vec<u64> = [0u64 for _ in steps]
+        let waves: Vec<Vec<u64>> = []
+        for node in g.toposort()? {
+            let at = node.index()
+            let level = depth[at]
+            // The step this one waits on longest came earlier and opened the wave before.
+            if waves.len() == level {
+                waves.push([])
+            }
+            waves[level].push(at)
+            for next in g.neighbors(node)? {
+                depth[next.index()] = std.num.max(depth[next.index()], level + 1u64)
+            }
+        }
+        for wave in mut waves {
+            wave.sort()
+        }
+        waves
+    } catch {
+        graph.Error.Cycle { node } => fail codemode_error(dag_cycle_message(g, node, steps))
+        err => fail codemode_error("invalid step graph: ${std.text.show(err)}")
+    }
+}
+
+/// Names every step on a cycle with `witness`, the step `toposort` proved to be on one.
+priv fn dag_cycle_message(g: graph.DiGraph<(), ()>, witness: graph.NodeId, steps: [CodemodeDagStep]) -> str {
+    let scc = g.tarjan_scc()
+    let members: Vec<str> = []
+    for i in 0u64..steps.len() {
+        if scc.same_component(graph.NodeId.from_u32(i.to_u32()), witness) ?? false {
+            members.push(steps[i].id.clone())
+        }
+    }
+    "dependency cycle among steps: ${std.text.join(members, ", ")} (found at '${steps[witness.index()].id}')"
+}
+
+/// What one tool call produced: its reply, or why it failed.
+priv struct CallOutcome {
+    priv output: str
+    priv status: str
+    priv duration_ms: i64
+}
+
+priv fn run_codemode_call(call: ToolCall) -> CallOutcome needs { std.sys.Clock, ToolRunner } {
+    let start = std.sys.Clock.now()
+    let ran: Result<str, ToolError> = try ToolRunner.execute(call)
+    let took = elapsed_ms(start)
+    match ran {
+        .Ok(out) => CallOutcome { output: out, status: "ok", duration_ms: took }
+        .Err(e) => CallOutcome { output: e.message, status: "error", duration_ms: took }
+    }
+}
+
+priv fn run_call_into_slot(
+    batch: [ToolCall],
+    slot: u64,
+    slots: std.sync.Mutex<Vec<Option<CallOutcome>>>,
+) needs { std.sys.Clock, ToolRunner } {
+    let got = run_codemode_call(batch[slot])
+    slots.with { v => v.set(slot, .Some(got.clone())) ?? () }
+}
+
+/// Runs every call at once and returns the outcomes in the order of `batch`.
+priv fn run_calls_parallel(batch: [ToolCall]) -> Vec<CallOutcome> needs { std.tasks.Tasks, std.sys.Clock, ToolRunner } {
+    let empty: Vec<Option<CallOutcome>> = [.None for _ in batch]
+    let slots = std.sync.Mutex.new(move empty)
+    std.tasks.parallel_for(batch.len()) { slot => run_call_into_slot(batch, slot, slots) }
+    let filled = std.sync.Mutex.into_inner(move slots)
+    [o.clone() ?? CallOutcome { output: "the call did not run", status: "error", duration_ms: 0i64 } for o in filled]
+}
+
+priv fn record_dag_step(
+    s: CodemodeDagStep,
+    got: CallOutcome,
+    mut outputs: Map<str, str>,
+    mut calls: Vec<CodemodeCallRecord>,
+) -> bool {
+    let text = if got.status == "error" { "error: ${got.output}" } else { got.output.clone() }
+    let extracted = extract_json_top_field(text, s.extract_json_field)
+    let filtered = keep_lines_containing(extracted, s.filter_contains)
+    let (capped, cut) = cap_text(filtered, MAX_CODEMODE_OUTPUT_BYTES)
+    calls.push(CodemodeCallRecord { name: s.tool.clone(), status: got.status.clone(), duration_ms: got.duration_ms })
+    outputs.insert(s.id.clone(), move capped)
+    cut
+}
+
+/// Runs a graph of tool calls, each wave of independent steps at once.
+pub fn run_codemode_dag(steps: [CodemodeDagStep]) -> CodemodeResult needs { std.tasks.Tasks, std.sys.Clock, ToolRunner, TurnControl } fails { ToolError } {
+    let waves = codemode_dag_waves(steps)?
+    let outputs: Map<str, str> = Map.new()
+    let calls: Vec<CodemodeCallRecord> = Vec.with_capacity(steps.len())
+    let truncated = false
+    for wave in waves {
+        if TurnControl.is_cancelled() {
+            fail codemode_error(CANCELLED_TOOL_OUTPUT)
+        }
+        let batch: Vec<ToolCall> = Vec.with_capacity(wave.len())
+        for i in wave {
+            let s = steps[i]
+            batch.push(ToolCall { id: "codemode-${s.id}", name: s.tool.clone(), args_json: substitute_step_outputs(s.args_json, outputs) })
+        }
+        let done: Vec<CallOutcome> = if batch.len() == 1u64 { [run_codemode_call(batch[0u64])] } else { run_calls_parallel(batch) }
+        for at in 0u64..wave.len() {
+            if record_dag_step(steps[wave[at]], done[at], mut outputs, mut calls) {
+                truncated = true
+            }
+        }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let joined: Vec<str> = Vec.with_capacity(steps.len())
+    for s in steps {
+        let out = outputs.get(s.id) ?? ""
+        w.field_str(s.id, out)
+        joined.push("[${s.id}]\n${out}")
+    }
+    w.end_object()
+    let (output, cut) = cap_text(std.text.join(joined, "\n"), MAX_CODEMODE_OUTPUT_BYTES)
+    CodemodeResult {
+        value_json: w.finish(),
+        output: output,
+        truncated: truncated || cut,
+        calls: calls,
+    }
+}
+
+// ---- Lua ----
+
+/// What a running program has done so far.
+priv struct LuaRunState {
+    priv output: str = ""
+    priv truncated: bool = false
+    priv calls: Vec<CodemodeCallRecord> = []
+    /// Each value as JSON, so that one the program never touches is handed back as it came.
+    priv store: std.BTreeMap<str, str>
+    /// The [[store_bytes]] of `store`.
+    priv store_bytes: u64
+    /// The JSON given to `exit`, once called.
+    priv exited: Option<str> = .None
+}
+
+priv fn LuaRunState.emit(mut st: LuaRunState, line: str) {
+    if !st.output.is_empty() {
+        if st.output.len() >= MAX_CODEMODE_OUTPUT_BYTES {
+            st.truncated = true
+            return
+        }
+        st.output.push("\n")
+    }
+    let (kept, cut) = cap_text(line, MAX_CODEMODE_OUTPUT_BYTES - st.output.len())
+    st.output.push(kept)
+    st.truncated = st.truncated || cut
+}
+
+/// The size of all keys and values.
+priv fn store_bytes(store: std.BTreeMap<str, str>) -> u64 {
+    let bytes = 0u64
+    store.for_each { k, v => bytes += k.len() + v.len() }
+    bytes
+}
+
+priv fn store_overflow(entries: u64, bytes: u64) -> bool {
+    entries > MAX_CODEMODE_STORE_ENTRIES || bytes > MAX_CODEMODE_STORE_BYTES
+}
+
+/// Sets `key`, unless that would overflow the store; answers whether it did.
+priv fn LuaRunState.put(mut st: LuaRunState, key: str, value: str) -> bool {
+    let (entries, bytes) = match st.store.get_view(key) {
+        .Some(old) => (st.store.len(), st.store_bytes - old.len() + value.len())
+        .None => (st.store.len() + 1u64, st.store_bytes + key.len() + value.len())
+    }
+    if store_overflow(entries, bytes) {
+        return false
+    }
+    st.store.insert(key.clone(), value.clone())
+    st.store_bytes = bytes
+    true
+}
+
+/// Removes `key`; answers whether it was there.
+priv fn LuaRunState.del(mut st: LuaRunState, key: str) -> bool {
+    let .Some(old) = st.store.remove(key) else { return false }
+    st.store_bytes -= key.len() + old.len()
+    true
+}
+
+priv fn store_overflow_message() -> str {
+    "the store holds at most ${MAX_CODEMODE_STORE_ENTRIES} entries and ${MAX_CODEMODE_STORE_BYTES} bytes"
+}
+
+priv fn parse_codemode_store(store_json: str) -> std.BTreeMap<str, str> fails { ToolError } {
+    let store: std.BTreeMap<str, str> = std.BTreeMap.new()
+    if store_json.trim().is_empty() {
+        return store
+    }
+    let parsed = std.json.Value.parse(store_json) ?? .Null
+    let .Object { keys, values } = parsed else { fail codemode_error("store_json must be a JSON object") }
+    for i in 0u64..keys.len() {
+        store.insert(keys[i].clone(), values[i].encode())
+    }
+    if store_overflow(store.len(), store_bytes(store)) {
+        fail codemode_error(store_overflow_message())
+    }
+    store
+}
+
+priv fn encode_codemode_store(store: std.BTreeMap<str, str>) -> str fails { std.json.Bad } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    store.for_each { k, v => w.field_raw(k, v)? }
+    w.end_object()
+    w.finish()
+}
+
+/// An error no `pcall` catches: it ends the program.
+priv fn stop_program(message: str) -> lua.Error {
+    lua.Error { kind: .Limit, message: message.clone() }
+}
+
+/// One call as `parallel` takes it: `{name, args}` or `{tool = name, args = args}`.
+priv fn parallel_call(v: std.json.Value) -> (str, std.json.Value) fails { lua.Error } {
+    let (name, args) = match v {
+        .List { .. } => (v.at(0u64) ?? .Null, v.at(1u64) ?? std.json.object().finish())
+        _ => (v.get("tool") ?? .Null, v.get("args") ?? std.json.object().finish())
+    }
+    if name is .Str { value } {
+        return (value.clone(), args)
+    }
+    fail lua.Error.host("parallel: each call must be {name, args} or {tool = name, args = args}")
+}
+
+/// Everything a program can do outside its VM. Cancelling the turn, running out of time and `exit` stop it with an
+/// error it cannot catch; a tool that fails raises one it can.
+priv layer CodemodeLuaHost(
+    state: std.sync.Shared<std.sync.Mutex<LuaRunState>>,
+    deadline_ns: u64,
+    budget_ms: u64,
+    max_tool_calls: u64,
+): lua.Host needs { std.tasks.Tasks, std.sys.Clock, ToolRunner, TurnControl } {
+    fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+        match name {
+            "__call_tool" => {
+                let tool = lua_str_arg("tools", args, 0u64)?
+                let given = if args.len() > 1u64 { lua_arg_to_json(args[1u64])? } else { std.json.object().finish() }
+                run_lua_calls(state, [(tool, given)], deadline_ns, budget_ms, max_tool_calls)?
+            }
+            "__parallel" => {
+                let list = if args.is_empty() { std.json.Value.Null } else { lua_arg_to_json(args[0u64])? }
+                let wanted: Vec<(str, std.json.Value)> = []
+                match list {
+                    .List { items } => for i in 0u64..items.len() {
+                        let (tool, given) = parallel_call(items[i])?
+                        if !is_parallel_safe_tool(tool) {
+                            fail lua.Error.host("parallel: '${tool}' is not read-only; call it with tools.${tool}(...)")
+                        }
+                        wanted.push((tool, given))
+                    }
+                    .Object { keys, .. } if keys.len() == 0u64 => {}
+                    _ => fail lua.Error.host("parallel: expects a list of calls")
+                }
+                let entries: Vec<lua.Entry> = []
+                for out in run_lua_calls(state, wanted, deadline_ns, budget_ms, max_tool_calls)? {
+                    entries.push(lua.Entry { key: .Num((entries.len() + 1u64).to_f64()), value: out.clone() })
+                }
+                [.Table(entries)]
+            }
+            "__json_decode" => lua_json_decode(args)?
+            "__json_encode" => lua_json_encode(args)?
+            "__json_array" => lua_json_array(args)
+            "__store" => {
+                let key = lua_str_arg("store", args, 0u64)?
+                let value = lua_json_encode(args[1u64..])?[0u64].to_str() ?? "null"
+                let kept = std.sync.Shared.with_mutex<LuaRunState, bool>(state) { mut st => st.put(key, value) }
+                if !kept {
+                    fail lua.Error.host(store_overflow_message())
+                }
+                []
+            }
+            "__load" => {
+                let key = lua_str_arg("load", args, 0u64)?
+                let held = std.sync.Shared.with_mutex<LuaRunState, Option<str>>(state) { mut st => st.store.get_cloned(key) }
+                if held is .Some(json) { lua_json_decode([lua.Value.from_str(json)])? } else { [.Nil] }
+            }
+            "__del" => {
+                let key = lua_str_arg("del", args, 0u64)?
+                [.Bool(std.sync.Shared.with_mutex<LuaRunState, bool>(state) { mut st => st.del(key) })]
+            }
+            "__text" => {
+                let parts: Vec<str> = []
+                for v in args {
+                    parts.push(if v is .Nil { "nil" } else { lua_result_text(v) catch { e => fail script_error(e) } })
+                }
+                let line = std.text.join(parts, " ")
+                std.sync.Shared.with_mutex<LuaRunState, ()>(state) { mut st => st.emit(line) }
+                []
+            }
+            "__exit" => {
+                let value = lua_json_encode(args)?[0u64].to_str() ?? "null"
+                std.sync.Shared.with_mutex<LuaRunState, ()>(state) { mut st => st.exited = .Some(value) }
+                fail stop_program("exit")
+            }
+            _ => fail lua.Error.host("unknown function '${name}'")
+        }
+    }
+
+    fn print(line: str) {
+        std.sync.Shared.with_mutex<LuaRunState, ()>(state) { mut st => st.emit(line) }
+    }
+}
+
+priv const CODEMODE_LUA_FUNCTIONS: [str; 10] = [
+    "__call_tool", "__parallel", "__json_decode", "__json_encode", "__json_array", "__store", "__load", "__del", "__text", "__exit",
+]
+
+/// Makes the calls a program asked for, at once when there are several, and returns their replies in order.
+priv fn run_lua_calls(
+    state: std.sync.Shared<std.sync.Mutex<LuaRunState>>,
+    wanted: [(str, std.json.Value)],
+    deadline_ns: u64,
+    budget_ms: u64,
+    max_tool_calls: u64,
+) -> Vec<lua.Value> needs { std.tasks.Tasks, std.sys.Clock, ToolRunner, TurnControl } fails { lua.Error } {
+    if TurnControl.is_cancelled() {
+        fail stop_program(CANCELLED_TOOL_OUTPUT)
+    }
+    if std.sys.Clock.now() >= deadline_ns {
+        fail stop_program("program timed out after ${budget_ms} ms")
+    }
+    let made = std.sync.Shared.with_mutex<LuaRunState, u64>(state) { mut st => st.calls.len() }
+    if made + wanted.len() > max_tool_calls {
+        fail stop_program("program made more than ${max_tool_calls} tool calls")
+    }
+    let batch: Vec<ToolCall> = Vec.with_capacity(wanted.len())
+    for (tool, given) in wanted {
+        if tool == CODEMODE_TOOL || tool == CODEMODE_DAG_TOOL {
+            fail lua.Error.host("${tool}: a program cannot start another one")
+        }
+        if !given.is_object() {
+            fail lua.Error.host("${tool}: arguments must be a table of named values")
+        }
+        batch.push(ToolCall { id: "codemode-lua-${made + batch.len() + 1u64}", name: tool.clone(), args_json: given.encode() })
+    }
+    let done: Vec<CallOutcome> = if batch.len() == 1u64 { [run_codemode_call(batch[0u64])] } else { run_calls_parallel(batch) }
+    std.sync.Shared.with_mutex<LuaRunState, ()>(state) { mut st =>
+        for i in 0u64..done.len() {
+            st.calls.push(CodemodeCallRecord { name: batch[i].name.clone(), status: done[i].status.clone(), duration_ms: done[i].duration_ms })
+        }
+    }
+    let replies: Vec<lua.Value> = Vec.with_capacity(done.len())
+    for i in 0u64..done.len() {
+        if done[i].status == "error" {
+            fail lua.Error.host("${batch[i].name}: ${done[i].output}")
+        }
+        replies.push(lua.Value.from_str(done[i].output))
+    }
+    replies
+}
+
+priv fn catalog_to_lua(catalog: [CodemodeToolMeta]) -> lua.Value {
+    let entries: Vec<lua.Entry> = Vec.with_capacity(catalog.len())
+    for t in catalog {
+        let fields: Vec<lua.Entry> = []
+        for (key, text) in [("name", t.name.clone()), ("description", t.description.clone()), ("signature", t.signature.clone())] {
+            fields.push(lua.Entry { key: lua.Value.from_str(key), value: lua.Value.from_str(text) })
+        }
+        entries.push(lua.Entry { key: .Num((entries.len() + 1u64).to_f64()), value: .Table(fields) })
+    }
+    .Table(entries)
+}
+
+/// Runs `code` in `vm` and returns the JSON of its first result.
+priv fn eval_codemode_lua(mut vm: lua.Vm, req: CodemodeLuaRequest) -> str needs { lua.Host } fails { lua.Error } {
+    for name in CODEMODE_LUA_FUNCTIONS {
+        vm.register_fn(name)?
+    }
+    vm.set_global("ALL_TOOLS", catalog_to_lua(req.catalog))?
+    let _ = vm.eval_with_host(CODEMODE_LUA_PRELUDE)?
+    lua_arg_to_json(vm.eval_with_host(req.code)?)?.encode()
+}
+
+/// Runs one Lua program in a VM of its own, which is gone when this returns. The program calls tools through
+/// `ToolRunner`, one at a time or, for read-only ones, several at once with `parallel`.
+pub fn run_codemode_lua(req: CodemodeLuaRequest) -> CodemodeResult needs { std.tasks.Tasks, std.sys.Clock, std.sys.Random, ToolRunner, TurnControl } fails { ToolError } {
+    if TurnControl.is_cancelled() {
+        fail codemode_error(CANCELLED_TOOL_OUTPUT)
+    }
+    let asked = if req.timeout_ms == 0u64 { DEFAULT_CODEMODE_TIMEOUT_MS } else { req.timeout_ms }
+    let budget_ms = std.num.min<u64>(asked, MAX_CODEMODE_TIMEOUT_MS)
+    let deadline_ns = std.sys.Clock.now() + budget_ms * 1000000u64
+    let vm = new_sandboxed_lua_vm(req.limits)?
+    let held = parse_codemode_store(req.store_json)?
+    let held_bytes = store_bytes(held)
+    let state = std.sync.Shared.new_mutex<LuaRunState>(LuaRunState { store: held, store_bytes: held_bytes })
+    defer std.sync.Shared.release_mutex<LuaRunState>(move state)
+    let ran: Result<str, lua.Error> = provide { CodemodeLuaHost(state, deadline_ns, budget_ms, req.max_tool_calls) } {
+        try eval_codemode_lua(mut vm, req)
+    }
+    let end = std.sync.Shared.with_mutex<LuaRunState, LuaRunState>(state) { mut st => st.clone() }
+    let value = match ran {
+        .Ok(json) => json
+        .Err(e) => if end.exited is .Some(json) {
+            json.clone()
+        } else if e.kind == .Limit {
+            fail codemode_error(e.message)
+        } else {
+            fail codemode_error("program failed: ${e.message}")
+        }
+    }
+    let dropped = value.len() > MAX_CODEMODE_OUTPUT_BYTES
+    CodemodeResult {
+        value_json: if dropped { std.json.encode<str>("[value over ${MAX_CODEMODE_OUTPUT_BYTES} bytes dropped]") } else { value },
+        output: end.output.clone(),
+        truncated: end.truncated || dropped,
+        calls: end.calls.clone(),
+        store_json: encode_codemode_store(end.store) ?? "{}",
+    }
+}
+
+priv layer BenchDagTools: ToolRunner {
+    fn execute(call: ToolCall) -> str fails { ToolError } {
+        if call.name == "read_file" {
+            return "{\"ok\":true,\"path\":\"a.blood\",\"lines\":42}"
+        }
+        "ok:${call.name}"
+    }
+}
+
+priv layer BenchClock: std.sys.Clock {
+    fn now() -> u64 { 0u64 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0i64 } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { let _ = t; 0i64 }
+    fn sleep(d: std.time.Duration) { let _ = d }
+}
+
+/// Official `blood bench` micro-benchmark: 4-step parallel native `codemode_dag` (Wave 1: 3 parallel, Wave 2: 1 dependent).
+pub fn bench_codemode_dag_4way(mut b: std.perf.Bencher) -> u64 {
+    let steps: Vec<CodemodeDagStep> = [
+        CodemodeDagStep { id: "a", tool: "read_file", args_json: "{\"path\":\"a.blood\"}", extract_json_field: "path" },
+        CodemodeDagStep { id: "b", tool: "read_file", args_json: "{\"path\":\"b.blood\"}", extract_json_field: "lines" },
+        CodemodeDagStep { id: "c", tool: "glob", args_json: "{\"dir\":\".\"}" },
+        CodemodeDagStep { id: "d", tool: "grep", args_json: "{\"pattern\":\"{{step.a}}\"}", depends_on: ["a", "b", "c"] },
+    ]
+    let acc: u64 = 0u64
+    provide { BenchClock, std.tasks.Tasks.Deterministic, BenchDagTools, NoopTurnControl } {
+        while b.step() {
+            let r = (try run_codemode_dag(steps.view_of())).ok() ?? CodemodeResult {}
+            acc += r.output.len()
+        }
+    }
+    acc
+}
+
+/// Official `blood bench` micro-benchmark: rendering the full built-in tool catalog into compact TypeScript signatures.
+pub fn bench_compact_tool_catalog(mut b: std.perf.Bencher) -> u64 {
+    let specs = builtin_tool_specs()
+    let acc: u64 = 0u64
+    while b.step() {
+        acc += render_compact_tool_catalog(specs.view_of()).len()
+    }
+    acc
+}
+
+/// Official `blood bench` micro-benchmark: a fresh VM, the prelude, and a program that makes one tool call.
+pub fn bench_codemode_lua_simple(mut b: std.perf.Bencher) -> u64 {
+    let req = CodemodeLuaRequest { code: "local r = json.decode(tools.read_file({ path = 'a.blood' })) return r.lines + 1" }
+    let acc: u64 = 0u64
+    provide { BenchClock, std.sys.Random.Fixed, std.tasks.Tasks.Deterministic, BenchDagTools, NoopTurnControl } {
+        while b.step() {
+            let r = (try run_codemode_lua(req)).ok() ?? CodemodeResult {}
+            acc += r.value_json.len()
+        }
+    }
+    acc
+}

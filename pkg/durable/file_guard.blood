@@ -1,0 +1,176 @@
+/// Pure durable file mutation guard: exclusive per-path write leases plus per-turn read stamps
+/// that reject writes based on a stale read (no lost updates). Model-checked with `pkg/verify`.
+namespace durable
+
+/// XXH64 (seed 0) of `text`'s bytes. In-memory only: never persist it or compare it across versions.
+pub fn content_hash64(text: str) -> u64 {
+    std.hash.xxh64(text, 0u64)
+}
+
+@derive(std.Json, Eq, Show)
+pub enum FileConflictError {
+    WriteLocked { path: str, holder_turn_id: str }
+    StaleRead { path: str, expected_hash: u64, actual_hash: u64 }
+    LeaseNotHeld { path: str, turn_id: str }
+}
+
+@derive(Eq, Show)
+pub struct WriteLease {
+    pub path: str
+    pub turn_id: str
+}
+
+@derive(Eq, Show)
+pub struct ReadStamp {
+    pub turn_id: str
+    pub path: str
+    pub hash: u64
+}
+
+pub struct FileGuardState {
+    pub leases: Vec<WriteLease>
+    pub read_stamps: Vec<ReadStamp>
+    pub latest_hash: Map<str, u64>
+}
+
+pub fn FileGuardState.new() -> FileGuardState {
+    FileGuardState { leases: [], read_stamps: [], latest_hash: Map.new() }
+}
+
+priv fn FileGuardState.stamp_index(g: FileGuardState, turn_id: str, path: str) -> Option<u64> {
+    for i in 0..g.read_stamps.len() {
+        if g.read_stamps.get_view(i) is .Some(s) {
+            if s.turn_id == turn_id && s.path == path {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+priv fn FileGuardState.set_stamp(mut g: FileGuardState, turn_id: str, path: str, hash: u64) {
+    let stamp = ReadStamp { turn_id: turn_id.clone(), path: path.clone(), hash: hash }
+    if g.stamp_index(turn_id, path) is .Some(i) {
+        let _ = std.Vec.replace(mut g.read_stamps, i, stamp) catch {
+            std.NotFound { .. } => return
+        }
+        return
+    }
+    g.read_stamps.push(stamp)
+}
+
+priv fn FileGuardState.remove_lease(mut g: FileGuardState, path: str, turn_id: str) -> bool {
+    let kept: Vec<WriteLease> = []
+    let removed = false
+    for l in g.leases {
+        if l.path == path && l.turn_id == turn_id {
+            removed = true
+        } else {
+            kept.push(l.clone())
+        }
+    }
+    g.leases = kept
+    removed
+}
+
+pub fn FileGuardState.record_read(mut g: FileGuardState, turn_id: str, path: str, disk_hash: u64) {
+    g.set_stamp(turn_id, path, disk_hash)
+}
+
+/// Leases `path` to `turn_id`. Compute `current_disk_hash` in the same critical section as this call:
+/// a hash taken earlier can match the turn's stamp although another turn has committed since.
+pub fn FileGuardState.begin_write(
+    mut g: FileGuardState,
+    turn_id: str,
+    path: str,
+    current_disk_hash: u64,
+) fails { FileConflictError } {
+    if g.active_writer(path) is .Some(holder) {
+        if holder != turn_id {
+            fail FileConflictError.WriteLocked { path: path.clone(), holder_turn_id: holder }
+        }
+    }
+    if g.read_stamp(turn_id, path) is .Some(expected) {
+        if expected != current_disk_hash {
+            fail FileConflictError.StaleRead {
+                path: path.clone(),
+                expected_hash: expected,
+                actual_hash: current_disk_hash,
+            }
+        }
+    }
+    if g.active_writer(path).is_none() {
+        g.leases.push(WriteLease { path: path.clone(), turn_id: turn_id.clone() })
+    }
+}
+
+pub fn FileGuardState.commit_write(
+    mut g: FileGuardState,
+    turn_id: str,
+    path: str,
+    new_disk_hash: u64,
+) fails { FileConflictError } {
+    if !g.remove_lease(path, turn_id) {
+        fail FileConflictError.LeaseNotHeld { path: path.clone(), turn_id: turn_id.clone() }
+    }
+    g.set_stamp(turn_id, path, new_disk_hash)
+    g.latest_hash.insert(path.clone(), new_disk_hash)
+}
+
+pub fn FileGuardState.abort_write(mut g: FileGuardState, turn_id: str, path: str) {
+    let _ = g.remove_lease(path, turn_id)
+}
+
+pub fn FileGuardState.release_turn(mut g: FileGuardState, turn_id: str) {
+    let leases: Vec<WriteLease> = []
+    for l in g.leases {
+        if l.turn_id != turn_id {
+            leases.push(l.clone())
+        }
+    }
+    g.leases = leases
+    let stamps: Vec<ReadStamp> = []
+    for s in g.read_stamps {
+        if s.turn_id != turn_id {
+            stamps.push(s.clone())
+        }
+    }
+    g.read_stamps = stamps
+}
+
+pub fn FileGuardState.active_writer(g: FileGuardState, path: str) -> Option<str> {
+    for l in g.leases {
+        if l.path == path {
+            return .Some(l.turn_id.clone())
+        }
+    }
+    .None
+}
+
+/// Number of leases on `path`; mutual exclusion keeps this at most 1.
+pub fn FileGuardState.writer_count(g: FileGuardState, path: str) -> u64 {
+    let n: u64 = 0u64
+    for l in g.leases {
+        if l.path == path {
+            n += 1u64
+        }
+    }
+    n
+}
+
+pub fn FileGuardState.lease_count(g: FileGuardState) -> u64 {
+    g.leases.len()
+}
+
+pub fn FileGuardState.read_stamp(g: FileGuardState, turn_id: str, path: str) -> Option<u64> {
+    if g.stamp_index(turn_id, path) is .Some(i) {
+        if g.read_stamps.get_view(i) is .Some(s) {
+            return .Some(s.hash)
+        }
+    }
+    .None
+}
+
+pub fn FileGuardState.latest(g: FileGuardState, path: str) -> Option<u64> {
+    g.latest_hash.lookup(path)
+}

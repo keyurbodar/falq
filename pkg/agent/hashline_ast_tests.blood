@@ -1,0 +1,506 @@
+namespace agent
+
+priv fn anchor(content: str, line: u64) -> str {
+    let lines = content.split("\n")
+    line_hash_2(lines[line - 1u64])
+}
+
+priv fn edit_error(original: str, edits: [HashlineEditOp]) -> str {
+    let r = try apply_hashline_edits(original, edits)
+    if r is .Err(e) { e.message.clone() } else { "" }
+}
+
+test "line_hash_2 is a stable 2-char lowercase hex hash that ignores a trailing carriage return" {
+    let h = line_hash_2("fn main() {}")
+    assert h.len() == 2u64
+    for i in 0u64..2u64 {
+        let c = h.byte(i)
+        assert (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+    }
+    assert line_hash_2("fn main() {}") == h
+    assert line_hash_2("fn main() {}\r") == h
+    assert line_hash_2("").len() == 2u64
+    let distinct: Set<str> = Set.new()
+    for i in 0u64..64u64 {
+        let _ = distinct.insert(line_hash_2("line ${i}"))
+    }
+    assert distinct.len() > 32u64
+}
+
+test "format_hashlines numbers lines from 1 and honors start_line and limit" {
+    let src = "alpha\nbeta\r\ngamma\n"
+    let all = format_hashlines(src)
+    assert all == "1:${line_hash_2("alpha")}|alpha\n2:${line_hash_2("beta")}|beta\n3:${line_hash_2("gamma")}|gamma"
+    assert format_hashlines(src, 2u64, 1u64) == "2:${line_hash_2("beta")}|beta"
+    assert format_hashlines(src, 3u64) == "3:${line_hash_2("gamma")}|gamma"
+    assert format_hashlines(src, 9u64) == ""
+    assert format_hashlines("") == ""
+    assert format_hashlines("solo") == "1:${line_hash_2("solo")}|solo"
+}
+
+test "multiple anchored edits apply bottom-up without shifting earlier anchors" {
+    let src = "one\ntwo\nthree\nfour\nfive\nsix\n"
+    let edits: Vec<HashlineEditOp> = [
+        HashlineEditOp { op: "replace", start_line: 2u64, start_hash: anchor(src, 2u64), content: "TWO\nTWO-B" },
+        HashlineEditOp { op: "insert_after", start_line: 3u64, start_hash: anchor(src, 3u64), content: "after-three" },
+        HashlineEditOp {
+            op: "delete",
+            start_line: 4u64,
+            start_hash: anchor(src, 4u64),
+            end_line: 5u64,
+            end_hash: anchor(src, 5u64),
+        },
+        HashlineEditOp { op: "insert_after", start_line: 0u64, start_hash: "", content: "zero" },
+    ]
+    let r = apply_hashline_edits(src, edits.view_of())?
+    assert r.updated == "zero\none\nTWO\nTWO-B\nthree\nafter-three\nsix\n"
+    assert r.applied == 4u64
+    assert r.diff.contains("-two")
+    assert r.diff.contains("+TWO-B")
+    assert r.diff.contains("-four")
+    assert r.diff.contains("+after-three")
+}
+
+test "a multi-line replace checks both anchors and keeps a missing trailing newline missing" {
+    let src = "a\nb\nc\nd"
+    let edits: Vec<HashlineEditOp> = [
+        HashlineEditOp {
+            op: "replace",
+            start_line: 2u64,
+            start_hash: anchor(src, 2u64),
+            end_line: 4u64,
+            end_hash: anchor(src, 4u64),
+            content: "X\n",
+        },
+    ]
+    let r = apply_hashline_edits(src, edits.view_of())?
+    assert r.updated == "a\nX"
+}
+
+test "a stale hash is refused before any edit applies and names expected and actual anchors" {
+    let src = "alpha\nbeta\ngamma\n"
+    let good = anchor(src, 1u64)
+    let wrong = if anchor(src, 3u64) == "00" { "01" } else { "00" }
+    let edits: Vec<HashlineEditOp> = [
+        HashlineEditOp { op: "replace", start_line: 1u64, start_hash: good.clone(), content: "ALPHA" },
+        HashlineEditOp { op: "replace", start_line: 3u64, start_hash: wrong.clone(), content: "GAMMA" },
+    ]
+    let msg = edit_error(src, edits.view_of())
+    assert msg.contains("stale")
+    assert msg.contains("expected 3:${wrong}")
+    assert msg.contains("found 3:${anchor(src, 3u64)}")
+
+    let bad_end: Vec<HashlineEditOp> = [
+        HashlineEditOp {
+            op: "delete",
+            start_line: 1u64,
+            start_hash: good.clone(),
+            end_line: 2u64,
+            end_hash: wrong.clone(),
+        },
+    ]
+    assert edit_error(src, bad_end.view_of()).contains("end anchor")
+    let out_of_range: Vec<HashlineEditOp> = [HashlineEditOp { op: "delete", start_line: 7u64, start_hash: "ab" }]
+    assert edit_error(src, out_of_range.view_of()).contains("out of range")
+    let unknown: Vec<HashlineEditOp> = [HashlineEditOp { op: "rename", start_line: 1u64, start_hash: good }]
+    assert edit_error(src, unknown.view_of()).contains("unknown op")
+}
+
+test "overlapping ranges are refused" {
+    let src = "1\n2\n3\n4\n5\n"
+    let edits: Vec<HashlineEditOp> = [
+        HashlineEditOp {
+            op: "replace",
+            start_line: 1u64,
+            start_hash: anchor(src, 1u64),
+            end_line: 3u64,
+            end_hash: anchor(src, 3u64),
+            content: "x",
+        },
+        HashlineEditOp { op: "delete", start_line: 3u64, start_hash: anchor(src, 3u64) },
+    ]
+    assert edit_error(src, edits.view_of()).contains("overlapping")
+    let ins_inside: Vec<HashlineEditOp> = [
+        HashlineEditOp {
+            op: "delete",
+            start_line: 2u64,
+            start_hash: anchor(src, 2u64),
+            end_line: 4u64,
+            end_hash: anchor(src, 4u64),
+        },
+        HashlineEditOp { op: "insert_after", start_line: 3u64, start_hash: anchor(src, 3u64), content: "y" },
+    ]
+    assert edit_error(src, ins_inside.view_of()).contains("overlapping")
+    let twin_inserts: Vec<HashlineEditOp> = [
+        HashlineEditOp { op: "insert_after", start_line: 5u64, start_hash: anchor(src, 5u64), content: "a" },
+        HashlineEditOp { op: "insert_after", start_line: 5u64, start_hash: anchor(src, 5u64), content: "b" },
+    ]
+    assert edit_error(src, twin_inserts.view_of()).contains("overlapping")
+}
+
+test "hashline read and edit round-trip through a file and leave it untouched on a stale anchor" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-hashline")?
+        defer { td.close() ?? () }
+        let p = "${td.path()}/demo.txt"
+        std.sys.write_text(p, "alpha\nbeta\ngamma\n")?
+        let view = run_hashline_read(p, 2u64, 1u64)?
+        assert view == "2:${line_hash_2("beta")}|beta"
+        let edits: Vec<HashlineEditOp> = [
+            HashlineEditOp { op: "replace", start_line: 2u64, start_hash: line_hash_2("beta"), content: "BETA" },
+        ]
+        let r = run_hashline_edit(p, edits.view_of())?
+        assert r.applied == 1u64
+        assert std.sys.Fs.read_text(p)? == "alpha\nBETA\ngamma\n"
+        let again = try run_hashline_edit(p, edits.view_of())
+        assert again.is_err()
+        assert std.sys.Fs.read_text(p)? == "alpha\nBETA\ngamma\n"
+        assert (try run_hashline_read("${td.path()}/missing.txt")).is_err()
+    }
+}
+
+test "language_for_path maps extensions to syntax languages" {
+    assert language_for_path("pkg/agent/tools.blood") == "blood"
+    assert language_for_path("src/main.rs") == "rust"
+    assert language_for_path("cmd/x.go") == "c"
+    assert language_for_path("a/b.ts") == "typescript"
+    assert language_for_path("a/b.tsx") == "tsx"
+    assert language_for_path("a/b.js") == "javascript"
+    assert language_for_path("a/b.py") == "python"
+    assert language_for_path("a/b.c") == "c"
+    assert language_for_path("a/b.h") == "c"
+    assert language_for_path("run.sh") == "bash"
+    assert language_for_path("x.json") == "json"
+    assert language_for_path("Cargo.toml") == "python"
+    assert language_for_path("ci.yaml") == "python"
+    assert language_for_path("README.md") == "markdown"
+    assert language_for_path("Makefile") == ""
+    assert language_for_path("dir.d/noext") == ""
+}
+
+test "code mode skips matches in comments and strings; comment and string modes find only those" {
+    let src = "// needle in a comment\nfn find(needle: u64) -> str {\n    let s = \"needle in a string\"\n    /* needle\n       still needle */ needle + 1\n}\n"
+    let code = search_syntax_in_text("demo.rs", src, "needle")
+    assert code.len() == 2u64
+    assert code[0].line == 2u64 && code[0].col == 9u64 && code[0].kind == "code"
+    assert code[1].line == 5u64
+    assert code[0].path == "demo.rs"
+
+    let comments = search_syntax_in_text("demo.rs", src, "needle", .Comment)
+    assert comments.len() == 3u64
+    assert comments[0].line == 1u64 && comments[1].line == 4u64 && comments[2].line == 5u64
+    assert comments[0].kind == "comment"
+
+    let strings = search_syntax_in_text("demo.rs", src, "needle", .StringLit)
+    assert strings.len() == 1u64
+    assert strings[0].line == 3u64 && strings[0].text == "let s = \"needle in a string\""
+
+    assert search_syntax_in_text("demo.rs", src, "needle", .Code, 1u64).len() == 1u64
+    assert search_syntax_in_text("demo.rs", src, "").is_empty()
+}
+
+test "python comments and strings are filtered the same way" {
+    let src = "# target here\ndef target():\n    return 'target'\n"
+    let code = search_syntax_in_text("x.py", src, "target")
+    assert code.len() == 1u64 && code[0].line == 2u64
+    assert search_syntax_in_text("x.py", src, "target", .Comment).len() == 1u64
+    assert search_syntax_in_text("x.py", src, "target", .StringLit).len() == 1u64
+}
+
+test "symbol mode lists declarations outside comments and strings" {
+    let src = "// fn fake_in_comment() {}\npub fn parse_config() {}\nstruct ConfigState {}\nlet s = \"fn fake_in_string\"\npriv enum Mode { A }\n  trait Loader {}\n"
+    let all = search_syntax_in_text("demo.blood", src, "", .Symbol)
+    assert all.len() == 4u64
+    assert all[0].kind == "fn" && all[0].line == 2u64 && all[0].col == 8u64
+    assert all[1].kind == "struct" && all[1].line == 3u64
+    assert all[2].kind == "enum" && all[2].text == "priv enum Mode { A }"
+    assert all[3].kind == "trait" && all[3].col == 9u64
+    let cfg = search_syntax_in_text("demo.blood", src, "onfig", .Symbol)
+    assert cfg.len() == 2u64
+    let py = search_syntax_in_text("a.py", "class Foo:\n    def bar(self):\n        pass\n", "", .Symbol)
+    assert py.len() == 2u64 && py[0].kind == "class" && py[1].kind == "def"
+    let go = search_syntax_in_text("a.go", "func Run() {}\ntype Server struct {}\n", "", .Symbol)
+    assert go.len() == 2u64 && go[0].kind == "func" && go[1].kind == "type"
+}
+
+test "run_syntax_search_in walks a temp workspace and filters by syntax" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-syntax")?
+        defer { td.close() ?? () }
+        let root = td.path()
+        std.sys.write_text("${root}/a.rs", "// widget comment\nfn widget() {}\n")?
+        std.sys.write_text("${root}/b.py", "s = 'widget'\nwidget = 1\n")?
+        std.sys.write_text("${root}/notes.txt", "widget widget\n")?
+        let code = run_syntax_search_in(root, "widget")?
+        assert code.len() == 2u64
+        let paths: Set<str> = Set.new()
+        for m in code {
+            let _ = paths.insert(m.path.clone())
+        }
+        assert paths.contains("${root}/a.rs") && paths.contains("${root}/b.py")
+        assert run_syntax_search_in(root, "widget", "comment")?.len() == 1u64
+        assert run_syntax_search_in(root, "widget", "string")?.len() == 1u64
+        let syms = run_syntax_search_in(root, "widg", "symbol")?
+        assert syms.len() == 1u64 && syms[0].kind == "fn"
+        assert run_syntax_search_in(root, "widget", "code", 1u64)?.len() == 1u64
+        assert (try run_syntax_search_in(root, "widget", "bogus")).is_err()
+        assert (try run_syntax_search_in("${root}/nope", "widget")).is_err()
+        assert SyntaxSearchMode.parse("string") == .Some(.StringLit) && SyntaxSearchMode.parse("x") == .None
+        assert SyntaxSearchMode.Symbol.name() == "symbol"
+    }
+}
+
+priv fn fuzzy_error(content: str, old_text: str, replace_all: bool = false) -> str {
+    let r = try apply_fuzzy_edit(content, old_text, "NEW", replace_all)
+    if r is .Err(e) { e.message.clone() } else { "" }
+}
+
+test "line_hash_2 allocates nothing" {
+    let line = "    let value = compute(previous, 42) // long enough to live on the heap"
+    let before = std.perf.heap_allocs()
+    let h = line_hash_2(line)
+    let after = std.perf.heap_allocs()
+    assert after == before && h.len() == 2u64
+}
+
+test "fuzzy edit: exact text replaces inside a line, or everywhere with replace_all" {
+    let r = apply_fuzzy_edit("a\nlet x = 1;\nb\n", "x = 1", "y = 2")?
+    assert r == FuzzyEditResult { updated: "a\nlet y = 2;\nb\n", match_kind: .Exact, start_line: 2u64, end_line: 2u64, warning: "" }
+    let all = apply_fuzzy_edit("foo\nbar\nfoo\n", "foo\n", "baz\n", true)?
+    assert all.updated == "baz\nbar\nbaz\n" && all.start_line == 1u64 && all.end_line == 3u64
+    let gone = apply_fuzzy_edit("a\nb\nc\n", "b\n", "")?
+    assert gone.updated == "a\nc\n" && gone.start_line == 2u64 && gone.end_line == 2u64
+}
+
+test "fuzzy edit: several matches fail with five numbered lines around each" {
+    let src = "l1\nl2\nl3\ndup()\nl5\nl6\nl7\nl8\nl9\ndup()\nl11\nl12\nl13\n"
+    let msg = fuzzy_error(src, "dup()")
+    assert msg.contains("2 exact matches") && msg.contains("replace_all")
+    assert msg.contains("match 1 at line 4:\n  2 | l2\n  3 | l3\n> 4 | dup()\n  5 | l5\n  6 | l6\n")
+    assert msg.contains("match 2 at line 10:\n  8 | l8\n  9 | l9\n> 10 | dup()\n  11 | l11\n  12 | l12")
+    assert !msg.contains("| l1\n") && !msg.contains("| l7") && !msg.contains("| l13")
+
+    // The looser rungs preview the same way, and honor replace_all.
+    let spaced = "  dup();\nx\n    dup();\n"
+    assert fuzzy_error(spaced, "\tdup();").contains("match 2 at line 3:")
+    let both = apply_fuzzy_edit(spaced, "\tdup();", "\tone();", true)?
+    assert both.updated == "  one();\nx\n    one();\n"
+    let many = fuzzy_error("dup()\n".repeat(20u64), "dup()")
+    assert many.contains("match 8 at") && !many.contains("match 9 at") && many.contains("... and 12 more")
+}
+
+test "fuzzy edit: trailing whitespace and CRLF differences match, and the file keeps its line endings" {
+    let r = apply_fuzzy_edit("a  \nb\t\nc\n", "a\nb\n", "a\nB\n")?
+    assert r.match_kind == .TrimTrailing && r.updated == "a  \nB\nc\n"
+    assert r.start_line == 1u64 && r.end_line == 2u64 && !r.warning.is_empty()
+
+    let crlf = apply_fuzzy_edit("one\r\ntwo\r\nthree\r\n", "one\ntwo", "one\nTWO\nextra")?
+    assert crlf.match_kind == .Exact && crlf.updated == "one\r\nTWO\r\nextra\r\nthree\r\n"
+    let at_end = apply_fuzzy_edit("one\r\ntwo", "one\ntwo", "one\n2")?
+    assert at_end.updated == "one\r\n2"
+    let cut = apply_fuzzy_edit("a \nb \nc\n", "a\nb\n", "")?
+    assert cut.updated == "c\n"
+}
+
+test "fuzzy edit: typographic characters match their plain forms" {
+    let r = apply_fuzzy_edit("say(\u{201C}hi\u{201D})\nend\n", "say(\"hi\")", "say(\"bye\")")?
+    assert r.match_kind == .Unicode && r.updated == "say(\"bye\")\nend\n"
+    assert r.start_line == 1u64 && r.end_line == 1u64 && !r.warning.is_empty()
+}
+
+test "fuzzy edit: irregular indentation keeps each line's own indent" {
+    let src = "fn f() {\n\tif a {\n\t    go()\n\t}\n}\n"
+    let r = apply_fuzzy_edit(src, "  if a {\n    go()\n  }\n", "  if a {\n    stop()\n  }\n")?
+    assert r.match_kind == .TrimBoth
+    assert r.updated == "fn f() {\n\tif a {\n\t    stop()\n\t}\n}\n"
+    assert r.start_line == 2u64 && r.end_line == 4u64
+}
+
+test "fuzzy edit: a uniform indent shift is applied to new_text both ways" {
+    let src = "class A:\n    def f(self):\n        return 1\n\n    x = 2\n"
+    let r = apply_fuzzy_edit(src, "def f(self):\n    return 1", "def f(self):\n    if ok:\n        return 2\n\n    return 1")?
+    assert r.match_kind == .IndentAdjusted
+    assert r.updated == "class A:\n    def f(self):\n        if ok:\n            return 2\n\n        return 1\n\n    x = 2\n"
+    assert r.start_line == 2u64 && r.end_line == 3u64
+
+    let out = apply_fuzzy_edit("if a {\n    b()\n}\n", "    if a {\n        b()\n    }", "    if a {\n        c()\n    }")?
+    assert out.match_kind == .IndentAdjusted && out.updated == "if a {\n    c()\n}\n"
+
+    // Wrapping a line indents it even though its text is unchanged.
+    let wrap = apply_fuzzy_edit("\trun()\n", "    run()\n", "    if x {\n        run()\n    }\n")?
+    assert wrap.updated == "\tif x {\n\t    run()\n\t}\n"
+}
+
+test "fuzzy edit: a similar block matches, and lines the edit repeats keep the file's text" {
+    let src = "alpha()\nlet total = compute_total(items, tax_rate)\nprint(total)\nomega()\n"
+    let r = apply_fuzzy_edit(src, "let total = compute_totl(items, tax_rate)\nprint(total)", "let total = compute_totl(items, tax_rate)\nlog(total)")?
+    assert r.match_kind == .Fuzzy
+    assert r.updated == "alpha()\nlet total = compute_total(items, tax_rate)\nlog(total)\nomega()\n"
+    assert r.start_line == 2u64 && r.end_line == 3u64 && r.warning.contains("alike")
+
+    // Two near-equal candidates are refused, even with replace_all.
+    let twins = "send_message(alpha_user, body)\nx\nsend_message(alpha_usor, body)\n"
+    let msg = fuzzy_error(twins, "send_message(alpha_usar, body)", true)
+    assert msg.contains("2 similar matches") && msg.contains("> 3 | send_message(alpha_usor, body)")
+
+    assert fuzzy_error(src, "something else entirely, not here").contains("not found")
+    assert fuzzy_error("x = 10;\n", "x = 20;").contains("not found")
+    assert fuzzy_error(src, "").contains("empty")
+    assert fuzzy_error("a\nb", "   ").contains("only whitespace")
+    assert fuzzy_error("", "missing text here").contains("not found")
+}
+
+test "check_generated_file flags markers near the top and lockfiles" {
+    assert check_generated_file("a/api.pb.go", "// Code generated by protoc. DO NOT EDIT.\n") is .Some(_)
+    assert check_generated_file("a.ts", "/**\n * @generated by x\n */\n") is .Some(why) && why.contains("line 2")
+    assert check_generated_file("a.c", "/* DO NOT EDIT */") is .Some(_)
+    assert check_generated_file("a.sh", "# AUTO-GENERATED\n") is .Some(_)
+    for lock in ["package-lock.json", "Cargo.lock", "bun.lock", "package.lock", "go.sum", "yarn.lock", "pnpm-lock.yaml"] {
+        assert check_generated_file("sub/dir/${lock}", "") is .Some(_)
+    }
+    assert check_generated_file("src/main.rs", "fn main() {}\n") == .None
+    assert check_generated_file("src/Cargo.lock.rs", "") == .None
+    assert check_generated_file("a.rs", "${"\n".repeat(14u64)}// @generated") is .Some(_)
+    assert check_generated_file("a.rs", "${"\n".repeat(15u64)}// @generated") == .None
+}
+
+priv fn unbalances(path: str, before: str, after: str) -> bool {
+    check_edit_syntax_balance(path, before, after) is .Some(_)
+}
+
+test "check_edit_syntax_balance reports delimiters broken in code, not in strings or comments" {
+    let ok = "fn main() {\n    go([1, 2])\n}\n"
+    let extra = check_edit_syntax_balance("m.rs", ok, "fn main() {\n    if x {\n    go([1, 2])\n}\n") ?? ""
+    assert extra.contains("m.rs") && extra.contains("`{` on line 1 never closes")
+    assert (check_edit_syntax_balance("m.rs", ok, "fn main() {\n    go([1, 2)]\n}\n") ?? "").contains("`[` from line 2 is closed by `)`")
+    assert (check_edit_syntax_balance("m.rs", ok, "${ok}}\n") ?? "").contains("unmatched `}` on line 4")
+
+    assert !unbalances("m.rs", ok, "fn main() {\n    // {\n    go(\"{\", '{') /* ( [\n } */\n}\n")
+    assert !unbalances("m.blood", "fn f() {}\n", "fn f() { g(\"a } \") } // }\n")
+    assert !unbalances("m.py", "x = 1\n", "x = \"\"\"\n{ (\n\"\"\"\n")
+
+    // Already unbalanced before, an unknown language, and prose are left alone.
+    assert !unbalances("m.rs", "fn main() {\n", "fn main() {{\n")
+    assert !unbalances("notes.txt", "", "(")
+    assert !unbalances("notes.md", "", "it's (")
+    assert !unbalances("ci.yaml", "", "a: don't (")
+}
+
+test "check_edit_syntax_balance reports strings and comments left open" {
+    assert (check_edit_syntax_balance("m.js", "f(1)\n", "f(1)\nlet s = 'abc\n") ?? "").contains("unclosed string on line 2")
+    assert (check_edit_syntax_balance("m.rs", "a\n", "a\n/* open\nb\n") ?? "").contains("opened on line 2")
+    assert unbalances("m.py", "x = 1\n", "x = '''a\nb\n")
+    assert unbalances("m.c", "int a;\n", "char *s = \"a\\\"\n;\n")
+    assert !unbalances("m.c", "int a;\n", "char *s = \"a\\\\\"\n;\n")
+    assert !unbalances("m.js", "f(1)\n", "let s = \"don't\"\nlet t = `a\n{ $${x} b`\n")
+    assert !unbalances("m.tsx", "let a = 1\n", "const a = <p>don't {x}</p>\n")
+    assert !unbalances("m.go", "package a\n", "for i := 0; i < n; i++ {\n\ts := `{ it's\n(`\n\tr := '{'\n}\n")
+    assert !unbalances("m.sh", "ls\n", "case x in\na) echo \"{\" ;;\nesac\n")
+}
+
+priv fn call_msg(id: str, tool: str, args: str) -> Message {
+    Message { role: "assistant", content: "", tool_calls: [ToolCall { id: id.clone(), name: tool.clone(), args_json: args.clone() }] }
+}
+
+priv fn result_msg(id: str, tool: str, content: str) -> Message {
+    Message { role: "tool", content: content.clone(), tool_call_id: id.clone(), tool_name: tool.clone() }
+}
+
+test "shake_context stubs superseded reads and stale output, and counts the bytes it saves" {
+    let first = "old body ".repeat(30u64)
+    let last = "new body ".repeat(30u64)
+    let grep = "HEAD${"x".repeat(2000u64)}TAIL"
+    let msgs: Vec<Message> = [
+        Message { role: "system", content: "s".repeat(900u64) },
+        Message { role: "user", content: "u".repeat(900u64) },
+        call_msg("r1", "read_file", "{\"path\":\"src/a.rs\"}"),
+        result_msg("r1", "read_file", first),
+        call_msg("r2", "read_file", "{\"path\":\"src/b.rs\"}"),
+        result_msg("r2", "read_file", first),
+        call_msg("g", "grep", "{\"pattern\":\"x\"}"),
+        result_msg("g", "grep", grep),
+        result_msg("p", "plan", "<plan>\n${grep}\n</plan>"),
+        result_msg("k", "skills", "note\n<skills>\n${grep}\n</skills>"),
+        call_msg("r3", "read_file", "{\"path\":\"./src/a.rs\"}"),
+        result_msg("r3", "read_file", last),
+        result_msg("g2", "grep", grep),
+    ]
+    let r = shake_context(msgs.view_of(), 2u64)
+    assert r.dropped_reads == 1u64 && r.pruned_tool_outputs == 1u64
+    assert r.messages.len() == msgs.len()
+    let stub = "[superseded read of src/a.rs; latest content is later in thread]"
+    assert r.messages[3].content == stub && r.messages[3].tool_call_id == "r1"
+    let cut = r.messages[7].content.clone()
+    assert cut.starts_with("HEAD") && cut.ends_with("TAIL") && cut.contains("omitted") && cut.len() <= 400u64
+    assert r.chars_saved == (first.len() - stub.len()) + (grep.len() - cut.len())
+    for i in 0u64..msgs.len() {
+        if i != 3u64 && i != 7u64 {
+            assert r.messages[i] == msgs[i]
+        }
+    }
+
+    let again = shake_context(r.messages.view_of(), 2u64)
+    assert again.chars_saved == 0u64 && again.messages == r.messages
+    let none: Vec<Message> = []
+    assert shake_context(none.view_of()).messages.is_empty()
+    assert shake_context(msgs.view_of(), 99u64).chars_saved == 0u64
+}
+
+test "shake_context keeps a read until a later one shows the same lines" {
+    let body = "line of text ".repeat(20u64)
+    let msgs: Vec<Message> = [
+        call_msg("1", "hashline_read", "{\"path\":\"a\",\"start_line\":1,\"limit\":50}"),
+        result_msg("1", "hashline_read", body),
+        call_msg("2", "hashline_read", "{\"path\":\"a\",\"start_line\":300,\"limit\":50}"),
+        result_msg("2", "hashline_read", body),
+    ]
+    assert shake_context(msgs.view_of(), 0u64).dropped_reads == 0u64
+    // A failed read replaces nothing.
+    msgs.push(call_msg("3", "read_file", "{\"path\":\"a\"}"))
+    msgs.push(result_msg("3", "read_file", "error: failed to read file"))
+    assert shake_context(msgs.view_of(), 0u64).dropped_reads == 0u64
+    msgs.push(call_msg("4", "hashline_read", "{\"path\":\"a\",\"start_line\":1,\"limit\":0}"))
+    msgs.push(result_msg("4", "hashline_read", body))
+    assert shake_context(msgs.view_of(), 0u64).dropped_reads == 2u64
+
+    // Non-overlapping ranged read_file slices and tail reads must not be dropped as duplicates.
+    let ranged: Vec<Message> = [
+        call_msg("r1", "read_file", "{\"path\":\"b\",\"offset\":1,\"limit\":50}"),
+        result_msg("r1", "read_file", body),
+        call_msg("r2", "read_file", "{\"path\":\"b\",\"offset\":200,\"limit\":50}"),
+        result_msg("r2", "read_file", body),
+        call_msg("r3", "read_file", "{\"path\":\"b\",\"tail\":20}"),
+        result_msg("r3", "read_file", body),
+    ]
+    assert shake_context(ranged.view_of(), 0u64).dropped_reads == 0u64
+}
+
+test "shake_context lets a truncated whole-file read replace only another whole-file read" {
+    let cut = truncate_tool_output("0123456789".repeat(60u64), 300u64)
+    let msgs: Vec<Message> = [
+        call_msg("1", "read_file", "{\"path\":\"a\"}"),
+        result_msg("1", "read_file", cut),
+        call_msg("2", "hashline_read", "{\"path\":\"a\",\"start_line\":90,\"limit\":9}"),
+        result_msg("2", "hashline_read", cut),
+        call_msg("3", "read_file", "{\"path\":\"a\"}"),
+        result_msg("3", "read_file", cut),
+    ]
+    let r = shake_context(msgs.view_of(), 0u64)
+    assert r.dropped_reads == 1u64 && r.messages[1].content.starts_with("[superseded read of a;")
+    assert r.messages[3].content == cut
+}
+
+test "transform_context shakes before it drops messages" {
+    let msgs: Vec<Message> = [Message { role: "user", content: "the task" }]
+    for i in 0u64..4u64 {
+        msgs.push(call_msg("c${i}", "bash", "{}"))
+        msgs.push(result_msg("c${i}", "bash", "o".repeat(5000u64)))
+    }
+    let t = transform_context(msgs.view_of(), ContextBudget { max_chars: 8000u64, keep_recent: 2u64 })
+    assert t.compacted && t.messages.len() == msgs.len() && t.messages[0].content == "the task"
+    assert t.messages[8] == msgs[8] && t.summary.contains("3 stale tool outputs")
+    let g = guard_context(msgs.view_of(), ContextGuard { max_tokens: 2000u64, keep_recent: 2u64 })
+    assert g.compacted && g.messages.len() == msgs.len()
+    let tiny = transform_context(msgs.view_of(), ContextBudget { max_chars: 100u64, keep_recent: 2u64 })
+    assert tiny.compacted && tiny.messages.len() == 2u64
+}

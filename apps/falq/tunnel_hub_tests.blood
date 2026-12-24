@@ -1,0 +1,573 @@
+/// Tunnel and terminal sockets end to end: a real loopback server, real WebSocket clients, real PTYs.
+namespace falq
+
+priv const TEST_JWT_SECRET: str = "tunnel-test-hs256-secret-32-byte"
+priv const TEST_ACCESS_KEY: str = "tunnel-test-access-key"
+
+priv layer NoRoutesApp: http.App {
+    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {}
+    fn handle(mut _req: http.Request) -> http.Response { http.Response.text(404u16, "") }
+}
+
+priv fn run_server(
+    move server: http.BoundServer,
+    lane: std.sync.Channel<UpgradedConn>,
+    ledger: std.sync.Shared<std.sync.Mutex<UpgradeLedger>>,
+    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let limiter = match move (try ClientLimiter.new(1000u64, 1000u64)) {
+        .Ok(made) => move made
+        .Err(_) => {
+            server.close()
+            return false
+        }
+    }
+    defer ClientLimiter.close(move limiter)
+    let m = FalqMetrics.new(false)
+    defer FalqMetrics.close(move m)
+    provide { NoRoutesApp, http.Exchange.FromApp } {
+        provide { FalqGateway(TEST_ACCESS_KEY, TEST_JWT_SECRET, limiter, m, db_ref, ledger, lane), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+            try {
+                server.run()?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+                err => {
+                    let _ = err
+                    false
+                }
+            }
+        }
+    }
+}
+
+priv fn deadline_in(ms: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + ms * 1000000u64 }
+
+priv fn dial(port: u16, path: str, token: str) -> http.WsConn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { http.WsConnError } {
+    http.WsConn.connect(
+        "ws://127.0.0.1:${port}${path}",
+        [("Authorization", "Bearer ${token}")],
+        .None,
+        http.WsDialConfig { allow_insecure: true, allow_private_ips: true },
+    )?
+}
+
+/// A node that answers every RPC with its method name, and every PTY with an upper-case echo.
+priv fn fake_node(port: u16, token: str, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let dialed: Result<http.WsConn, http.WsConnError> = try dial(port, "/api/v1/tunnel/ws", token)
+    let conn = match move dialed {
+        .Ok(c) => c
+        .Err(_) => return false
+    }
+    let clean = try {
+        while !std.sync.Shared.with<std.sync.Atomic<bool>, bool>(stop, { a => a.load(.Acquire) }) {
+            let ev: Result<Option<http.WsEvent>, http.WsConnError> = try conn.next_event(deadline_in(20u64))
+            if ev is .Ok(.Some(.Message(.Binary(raw)))) {
+                let (sid, msg) = realtime.decode_tunnel_cbor(raw.view_of())?
+                let reply: Option<realtime.TunnelMsg> = match msg {
+                    .RpcRequest { request } => {
+                        let out = std.json.encode(NodeToolReply { ok: request.method == "tool.exec", output: request.params_json })
+                        .Some(.RpcReply { reply: realtime.TunnelRpcReply { ok: true, result_json: out } })
+                    }
+                    .PtyOpen { .. } => .Some(.RpcReply { reply: realtime.TunnelRpcReply { ok: true } })
+                    .PtyInput { data } => .Some(.PtyOutput { data: std.bytes.of_str((std.text.from_utf8_slice(data.view_of()) ?? "").upper()).view_of().to_vec() })
+                    .PtyResize { size } => .Some(.PtyOutput { data: std.bytes.of_str("size=${size.rows}x${size.cols}").view_of().to_vec() })
+                    .PtySignal { name } => .Some(.PtyOutput { data: std.bytes.of_str("got ${name}").view_of().to_vec() })
+                    _ => .None
+                }
+                if reply is .Some(r) {
+                    conn.send_binary(realtime.encode_tunnel_cbor(sid, r).view_of(), deadline_in(2000u64))?
+                }
+            }
+        }
+        true
+    } catch {
+        err => {
+            let _ = err
+            false
+        }
+    }
+    http.WsConn.abort(move conn)
+    clean
+}
+
+@derive(std.Json)
+priv struct NodeToolReply {
+    pub ok: bool
+    pub output: str
+}
+
+/// Reads terminal output until it contains `want`, returning everything seen.
+priv fn read_until(mut c: http.WsConn, want: str, ms: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let deadline = deadline_in(ms)
+    let seen = ""
+    while !seen.contains(want) {
+        let ev: Result<Option<http.WsEvent>, http.WsConnError> = try c.next_event(deadline)
+        match ev {
+            .Ok(.Some(.Message(.Text(t)))) => seen = "${seen}${t}"
+            .Ok(.Some(.Message(.Binary(b)))) => seen = "${seen}${std.text.from_utf8_slice(b.view_of()) ?? ""}"
+            .Ok(.Some(.Closed(_))) | .Ok(.None) | .Err(_) => return seen
+            _ => {}
+        }
+    }
+    seen
+}
+
+priv fn wait_attached(registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>, machine_id: str, want: bool) -> bool needs { std.sys.Clock } {
+    for _ in 0u64..400u64 {
+        if std.sync.Shared.with_mutex<TunnelRegistry, bool>(registry, { mut r => r.is_attached(machine_id) }) == want {
+            return true
+        }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+    false
+}
+
+priv fn wait_status(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>, machine_id: str, want: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0u64..400u64 {
+        let hit = std.sync.Shared.with_mutex<store.Store, bool>(db_ref, { mut s =>
+            let rows: Result<Vec<store.MachineRow>, bsqlite.Error> = try s.list_machines()
+            (rows.ok() ?? []).view_of().any({ m => m.id == machine_id && m.status == want })
+        })
+        if hit { return true }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+    false
+}
+
+/// What the client side of the test observed; asserted once every task has stopped.
+@derive(Eq, Show)
+priv struct TunnelReport {
+    pub refused_unauthenticated: bool = false
+    pub refused_scope: bool = false
+    pub went_online: bool = false
+    pub tool_output: str = ""
+    pub remote_terminal: str = ""
+    pub went_offline: bool = false
+    pub offline_tool: str = ""
+    /// How the primary ended a tunnel whose node sent a text frame.
+    pub text_frame_end: str = ""
+}
+
+priv fn exec_remote(name: str) -> str needs { agent.NodeTunnel } {
+    provide { http.Client.Stub(http.ClientStubConfig {}), http.Call.FromClient, agent.RemoteNodeTools("vps-1", "", "") } {
+        try {
+            agent.ToolRunner.execute(agent.ToolCall { id: "c1", name: name.clone(), args_json: "{\"command\":\"id\"}" })?
+        } catch {
+            agent.ToolError { message, .. } => "error: ${message}"
+        }
+    }
+}
+
+/// Opens a tunnel, sends one text frame, and returns the event that ends the connection.
+priv fn send_text_frame(port: u16, token: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let dialed: Result<http.WsConn, http.WsConnError> = try dial(port, "/api/v1/tunnel/ws", token)
+    let conn = match move dialed {
+        .Ok(c) => c
+        .Err(e) => return "dial: ${std.text.show(e)}"
+    }
+    let end = try {
+        conn.send_text("{\"stream_id\":0,\"kind\":\"ping\"}", deadline_in(2000u64))?
+        std.text.show(conn.next_event(deadline_in(5000u64))?)
+    } catch {
+        e => std.text.show(e)
+    }
+    http.WsConn.abort(move conn)
+    end
+}
+
+priv fn drive_tunnel(
+    port: u16,
+    node_token: str,
+    user_token: str,
+    registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>,
+    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    server: http.ServerHandle,
+) -> TunnelReport needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, agent.NodeTunnel } {
+    defer server.shutdown()
+    let report = TunnelReport {}
+    report.refused_unauthenticated = is_refused(port, "/api/v1/tunnel/ws", "")
+    report.refused_scope = is_refused(port, "/api/v1/tunnel/ws", user_token) && is_refused(port, "/ws/terminals/t9", node_token)
+    report.went_online = wait_attached(registry, "vps-1", true) && wait_status(db_ref, "vps-1", "online")
+    report.tool_output = exec_remote("bash")
+    report.remote_terminal = drive_remote_terminal(port)
+    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop, { a => a.store(true, .Release) })
+    report.went_offline = wait_attached(registry, "vps-1", false) && wait_status(db_ref, "vps-1", "offline")
+    report.offline_tool = exec_remote("bash")
+    report.text_frame_end = send_text_frame(port, node_token)
+    report
+}
+
+test "node tunnel: scoped JWT upgrade, multiplexed tool RPC, remote terminal stream, and disconnect cleanup" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, pty.PtySys, std.os.Libc } {
+        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() })
+        let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new()?)
+        defer std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, { move t => t.close_all() })
+        let registry = std.sync.Shared.new_mutex<TunnelRegistry>(TunnelRegistry.new()?)
+        defer std.sync.Shared.release_mutex<TunnelRegistry>(move registry)
+        let ledger = std.sync.Shared.new_mutex<UpgradeLedger>(UpgradeLedger.new()?)
+        defer std.sync.Shared.release_mutex<UpgradeLedger>(move ledger)
+        let lane = std.sync.Channel.new<UpgradedConn>(8u64)
+        defer close_lane(move lane)
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic<bool>(move stop)
+
+        let now_sec = std.sys.Clock.wall().ns / 1000000000i64
+        let node_token = store.mint_falq_jwt(TEST_JWT_SECRET, "vps-1", "node", now_sec, 300i64)?
+        let user_token = store.mint_falq_jwt(TEST_JWT_SECRET, "vps-1", "user", now_sec, 300i64)?
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 200u64 })?
+        defer http.ServerHandle.release(move handle)
+        let port = server.port()
+
+        let report = provide { TunnelNodeLive(registry, terms) } {
+            scope {
+                let t_workers = fork { run_socket_workers(lane, ledger, registry, terms, shared) }
+                let t_node = fork { fake_node(port, node_token, stop) }
+                let t_client = fork { drive_tunnel(port, node_token, user_token, registry, shared, stop, handle) }
+                let served = run_server(move server, lane, ledger, shared)
+                stop_sockets(lane, registry, terms)
+                std.tasks.Task.join_ok(move t_workers)
+                assert std.tasks.Task.join_ok(move t_node) && served
+                std.tasks.Task.join_ok(move t_client)
+            }
+        }
+        assert report.refused_unauthenticated && report.refused_scope
+        assert report.went_online
+        assert report.tool_output.contains("\"name\":\"bash\"") && report.tool_output.contains("command")
+        assert report.remote_terminal.contains("HELLO") && report.remote_terminal.contains("size=30x90") && report.remote_terminal.contains("got SIGINT")
+        assert report.went_offline
+        assert report.offline_tool.contains("offline")
+        assert report.text_frame_end.contains("Closed") && report.text_frame_end.contains("1003")
+    }
+}
+
+priv fn is_refused(port: u16, path: str, token: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let dialed: Result<http.WsConn, http.WsConnError> = try dial(port, path, token)
+    match move dialed {
+        .Ok(c) => {
+            http.WsConn.abort(move c)
+            false
+        }
+        .Err(_) => true
+    }
+}
+
+/// Upgrades `/ws` the way `FalqExchange` does, with flight 0, and `/stray` with a flight no ledger issued.
+priv layer ForeignUpgrades(taken: std.sync.Shared<std.sync.Atomic<u64>>): http.Exchange needs { std.sys.Net } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/ws", 1u32)?
+        b.add(.Get, "/stray", 2u32)?
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        match ws_upgrade_head(req) {
+            .Ok(head) => .Upgrade { head: head, flight: if req.route_id == 1u32 { http.FlightId.new() } else { http.FlightId.new(77u64) } }
+            .Err(refusal) => .Reply(refusal)
+        }
+    }
+
+    fn on_upgrade(_meta: http.RequestMeta, _flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        let _ = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(taken, { a => a.fetch_add(1u64, .AcqRel) })
+        detached.close()
+        .None
+    }
+}
+
+/// Dials `path` and waits for the server to drop the socket.
+priv fn is_dropped(port: u16, path: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let dialed: Result<http.WsConn, http.WsConnError> = try dial(port, path, TEST_ACCESS_KEY)
+    let conn = match move dialed {
+        .Ok(c) => c
+        .Err(_) => return false
+    }
+    let deadline = deadline_in(5000u64)
+    let ev: Result<Option<http.WsEvent>, http.WsConnError> = try conn.next_event(deadline)
+    http.WsConn.abort(move conn)
+    !(ev is .Ok(.Some(.Message(_)))) && std.sys.Clock.now() < deadline
+}
+
+/// `(both sockets were dropped, how many of them the inner exchange took over)`
+priv fn drive_strays(
+    port: u16,
+    taken: std.sync.Shared<std.sync.Atomic<u64>>,
+    server: http.ServerHandle,
+) -> (bool, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    defer server.shutdown()
+    let dropped = is_dropped(port, "/stray")
+    let after_stray = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(taken, { a => a.load(.Acquire) })
+    dropped = dropped && is_dropped(port, "/ws")
+    let after_ws = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(taken, { a => a.load(.Acquire) })
+    (dropped, after_stray * 10u64 + after_ws)
+}
+
+test "an upgrade whose flight the ledger does not know is closed, and only flight 0 reaches the inner exchange" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() })
+        let ledger = std.sync.Shared.new_mutex<UpgradeLedger>(UpgradeLedger.new()?)
+        defer std.sync.Shared.release_mutex<UpgradeLedger>(move ledger)
+        let lane = std.sync.Channel.new<UpgradedConn>(8u64)
+        defer close_lane(move lane)
+        let limiter = ClientLimiter.new(1000u64, 1000u64)?
+        defer ClientLimiter.close(move limiter)
+        let m = FalqMetrics.new(false)
+        defer FalqMetrics.close(move m)
+        let taken = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic<u64>(move taken)
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 200u64 })?
+        defer http.ServerHandle.release(move handle)
+        let port = server.port()
+        let (dropped, takes) = scope {
+            let t_client = fork { drive_strays(port, taken, handle) }
+            provide {
+                ForeignUpgrades(taken), FalqGateway(TEST_ACCESS_KEY, TEST_JWT_SECRET, limiter, m, shared, ledger, lane),
+                http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None,
+            } {
+                server.run() ?? ()
+            }
+            std.tasks.Task.join_ok(move t_client)
+        }
+        assert dropped
+        // None after `/stray`, one after `/ws`.
+        assert takes == 1u64
+    }
+}
+
+test "UpgradeLedger.reserve counts pending flights against the limit and evicts only expired ones" {
+    provide { std.sys.Host } {
+        let ledger = UpgradeLedger.new()?
+        let first = ledger.reserve(.NodeTunnel { machine_id: "m0" }, 0u64)
+        assert first is .Some(f) && f != 0u64
+        let late = UPGRADE_HANDOVER_NS - 1u64
+        for i in 1u64..MAX_WS_SESSIONS {
+            assert ledger.reserve(.NodeTunnel { machine_id: "m${i}" }, late) is .Some(_)
+        }
+        // Full of flights that are still on their way: a newcomer is refused, and none of them is lost.
+        assert ledger.reserve(.NodeTunnel { machine_id: "x" }, late) is .None
+        assert ledger.waiting.len() == MAX_WS_SESSIONS
+        assert ledger.claim(2u64) == .Some(.NodeTunnel { machine_id: "m1" })
+        // Claimed ones are live, so they still count.
+        assert ledger.reserve(.NodeTunnel { machine_id: "x" }, late) is .None
+
+        // Only the first is old enough to give up on.
+        let next = ledger.reserve(.NodeTunnel { machine_id: "x" }, UPGRADE_HANDOVER_NS)
+        assert next is .Some(n) && ledger.claim(n) == .Some(.NodeTunnel { machine_id: "x" })
+        assert ledger.claim(first ?? 0u64) is .None
+        assert ledger.claim(3u64) == .Some(.NodeTunnel { machine_id: "m2" })
+    }
+}
+
+priv fn terminal_upgrade(target: str) -> http.TestReq {
+    http.TestReq.get(target)
+        .header("Upgrade", "websocket")
+        .header("Connection", "Upgrade")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+}
+
+test "a terminal socket takes its token as a subprotocol, never from the URL, and the tunnel refuses the primary's own ids" {
+    provide { std.sys.Host } {
+        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() })
+        let ledger = std.sync.Shared.new_mutex<UpgradeLedger>(UpgradeLedger.new()?)
+        defer std.sync.Shared.release_mutex<UpgradeLedger>(move ledger)
+        let lane = std.sync.Channel.new<UpgradedConn>(8u64)
+        defer close_lane(move lane)
+        let limiter = ClientLimiter.new(1000u64, 1000u64)?
+        defer ClientLimiter.close(move limiter)
+        let m = FalqMetrics.new(false)
+        defer FalqMetrics.close(move m)
+        let now_sec = std.sys.Clock.wall().ns / 1000000000i64
+        let user = store.mint_falq_jwt(TEST_JWT_SECRET, "me", "user", now_sec, 300i64)?
+        let node = store.mint_falq_jwt(TEST_JWT_SECRET, "vps-1", "node", now_sec, 300i64)?
+        provide { NoRoutesApp, http.Exchange.FromApp, FalqGateway(TEST_ACCESS_KEY, TEST_JWT_SECRET, limiter, m, shared, ledger, lane) } {
+            let srv = http.TestServer.new()?
+            for token in [TEST_ACCESS_KEY, user] {
+                let alone = srv.call(terminal_upgrade("/ws/terminals/t1").header("Sec-WebSocket-Protocol", "falq.bearer.${token}"))
+                assert alone.status == 101u16 && alone.headers_all("Sec-WebSocket-Protocol") == ["falq.bearer.${token}"]
+                let named = srv.call(terminal_upgrade("/ws/terminals/t1").header("Sec-WebSocket-Protocol", "falq.bearer.${token}, falq.v1"))
+                assert named.status == 101u16 && named.headers_all("Sec-WebSocket-Protocol") == ["falq.v1"]
+                assert srv.call(terminal_upgrade("/ws/terminals/t1?access_token=${token}")).status == 401u16
+            }
+            for bad in ["falq.bearer.", "falq.bearer.wrong", "falq.bearer.${node}", "falq.v1"] {
+                assert srv.call(terminal_upgrade("/ws/terminals/t1").header("Sec-WebSocket-Protocol", bad)).status == 401u16
+            }
+            let plain = srv.call(terminal_upgrade("/ws/terminals/t1").bearer(TEST_ACCESS_KEY))
+            assert plain.status == 101u16 && !plain.has_header("Sec-WebSocket-Protocol")
+            // A node token opens the tunnel only for the machine it names, and these two name none.
+            for (machine, status) in [("vps-1", 101u16), ("falq-primary", 403u16), ("local", 403u16)] {
+                let token = store.mint_falq_jwt(TEST_JWT_SECRET, machine, "node", now_sec, 300i64)?
+                assert srv.call(terminal_upgrade("/api/v1/tunnel/ws").bearer(token)).status == status
+            }
+            // The node tunnel authenticates by header only.
+            assert srv.call(terminal_upgrade("/api/v1/tunnel/ws").header("Sec-WebSocket-Protocol", "falq.bearer.${node}")).status == 401u16
+        }
+    }
+}
+
+priv fn drive_remote_terminal(port: u16) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let dialed: Result<http.WsConn, http.WsConnError> = try dial(port, "/ws/terminals/r1?machine_id=vps-1&cwd=%2Ftmp", TEST_ACCESS_KEY)
+    let conn = match move dialed {
+        .Ok(c) => c
+        .Err(e) => return "dial: ${std.text.show(e)}"
+    }
+    let seen = try {
+        conn.send_binary(std.bytes.of_str("hello").view_of(), deadline_in(2000u64))?
+        conn.send_text("{\"type\":\"resize\",\"rows\":30,\"cols\":90}", deadline_in(2000u64))?
+        conn.send_text("{\"type\":\"signal\",\"signal\":\"SIGINT\"}", deadline_in(2000u64))?
+        read_until(mut conn, "got SIGINT", 5000u64)
+    } catch {
+        e => std.text.show(e)
+    }
+    http.WsConn.abort(move conn)
+    seen
+}
+
+priv struct LocalReport {
+    pub first: str
+    pub second: str
+    pub interrupted: str
+}
+
+/// Two clients in turn on one local shell. The second must see the first one's output on connect.
+priv fn drive_local_terminal(port: u16, server: http.ServerHandle) -> LocalReport needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    defer server.shutdown()
+    let first = local_client(port, ["{\"type\":\"resize\",\"rows\":31,\"cols\":97}", "{\"type\":\"input\",\"data\":\"stty size; echo mark-$$((40+2))\\n\"}"], "mark-42")
+    let second = local_client(port, [], "mark-42")
+    let interrupted = local_client(
+        port,
+        ["{\"type\":\"input\",\"data\":\"trap 'echo trapped-$$((1+1)); got=1' INT; echo ready-$$((3+3)); while [ -z $$got ]; do sleep 0.05; done; echo after-$$((2+2))\\n\"}", "{\"type\":\"signal\",\"signal\":\"SIGSTOP\"}", "await ready-6", "{\"type\":\"signal\",\"signal\":\"SIGINT\"}"],
+        "after-4",
+    )
+    LocalReport { first: first, second: second, interrupted: interrupted }
+}
+
+/// Sends each of `sends`, where `await <token>` instead reads until the shell prints the token, and then reads until
+/// `want`. Returns everything it read.
+priv fn local_client(port: u16, sends: [str], want: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let dialed: Result<http.WsConn, http.WsConnError> = try dial(port, "/ws/terminals/local-1?cwd=%2Ftmp", TEST_ACCESS_KEY)
+    let conn = match move dialed {
+        .Ok(c) => c
+        .Err(e) => return "dial: ${std.text.show(e)}"
+    }
+    let seen = try {
+        let before = ""
+        for text in sends {
+            if text.starts_with("await ") {
+                before.push(read_until(mut conn, text["await ".len()..text.len()], 5000u64))
+            } else {
+                conn.send_text(text, deadline_in(2000u64))?
+            }
+        }
+        "${before}${read_until(mut conn, want, 5000u64)}"
+    } catch {
+        e => std.text.show(e)
+    }
+    http.WsConn.abort(move conn)
+    seen
+}
+
+test "local terminal socket: input, resize, signal, and an immediate screen for a reconnecting client" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, pty.PtySys, std.os.Libc, agent.NodeTunnel.None } {
+        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() })
+        let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new()?)
+        defer std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, { move t => t.close_all() })
+        let registry = std.sync.Shared.new_mutex<TunnelRegistry>(TunnelRegistry.new()?)
+        defer std.sync.Shared.release_mutex<TunnelRegistry>(move registry)
+        let ledger = std.sync.Shared.new_mutex<UpgradeLedger>(UpgradeLedger.new()?)
+        defer std.sync.Shared.release_mutex<UpgradeLedger>(move ledger)
+        let lane = std.sync.Channel.new<UpgradedConn>(8u64)
+        defer close_lane(move lane)
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 200u64 })?
+        defer http.ServerHandle.release(move handle)
+        let port = server.port()
+        let report = scope {
+            let t_workers = fork { run_socket_workers(lane, ledger, registry, terms, shared) }
+            let t_client = fork { drive_local_terminal(port, handle) }
+            let served = run_server(move server, lane, ledger, shared)
+            stop_sockets(lane, registry, terms)
+            std.tasks.Task.join_ok(move t_workers)
+            assert served
+            std.tasks.Task.join_ok(move t_client)
+        }
+        assert report.first.contains("\"type\":\"ready\"") && report.first.contains("31 97") && report.first.contains("mark-42")
+        assert report.second.contains("mark-42")
+        assert report.interrupted.contains("unsupported signal: SIGSTOP")
+        assert report.interrupted.contains("trapped-2") && report.interrupted.contains("after-4")
+    }
+}
+
+priv fn tunnel_client_frame(fin: bool, opcode: u8, payload: str) -> std.bytes.Bytes {
+    http.ws_encode_frame(fin, opcode, std.bytes.of_str(payload).view_of(), .Some([1u8, 2u8, 3u8, 4u8]))
+}
+
+test "websocket assembler joins fragments around control frames and refuses protocol violations" {
+    let asm = WsAssembler.new(16u64)
+    let first = tunnel_client_frame(false, http.WS_OPCODE_TEXT, "hel")
+    asm.push(first.view_of()[0u64..4u64])
+    assert asm.next()? == .None
+    asm.push(first.view_of()[4u64..first.len()])
+    asm.push(tunnel_client_frame(true, http.WS_OPCODE_PING, "p").view_of())
+    asm.push(tunnel_client_frame(true, http.WS_OPCODE_CONTINUATION, "lo").view_of())
+    assert asm.next()? == .Some(.Ping { data: [112u8] })
+    assert asm.next()? == .Some(.Text { text: "hello" })
+    assert asm.next()? == .None
+
+    let unmasked = WsAssembler.new(16u64)
+    unmasked.push(http.ws_encode_frame(true, http.WS_OPCODE_TEXT, [104u8], .None).view_of())
+    assert assembler_code(mut unmasked) == 1002u16
+    let orphan = WsAssembler.new(16u64)
+    orphan.push(tunnel_client_frame(true, http.WS_OPCODE_CONTINUATION, "x").view_of())
+    assert assembler_code(mut orphan) == 1002u16
+    let oversized = WsAssembler.new(4u64)
+    oversized.push(tunnel_client_frame(false, http.WS_OPCODE_TEXT, "abc").view_of())
+    oversized.push(tunnel_client_frame(true, http.WS_OPCODE_CONTINUATION, "de").view_of())
+    assert assembler_code(mut oversized) == 1009u16
+}
+
+priv fn assembler_code(mut asm: WsAssembler) -> u16 {
+    let res: Result<Option<WsInbound>, WsProtocolError> = try asm.next()
+    if res is .Err(e) { e.code } else { 0u16 }
+}
+
+/// Attaches a connection of the node `vps` and opens a PTY stream for `terminal` on it: its generation and stream id.
+priv fn attach_pty(
+    registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>,
+    outbox: std.sync.Channel<Vec<u8>>,
+    replies: std.sync.Channel<realtime.TunnelRpcReply>,
+    terminal: str,
+) -> (u64, u64) needs { std.sys.Random } {
+    std.sync.Shared.with_mutex<TunnelRegistry, (u64, u64)>(registry) { mut r =>
+        let (generation, _) = r.attach("vps", outbox.sink()) ?? return (0u64, 0u64)
+        let sid = r.open_call("vps", replies.sink()) ?? return (0u64, 0u64)
+        r.bind_pty("vps", sid, terminal)
+        (generation, sid)
+    }
+}
+
+test "a replaced connection cannot close a stream of the new one, or answer a ping on it" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new()?)
+        defer { std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, { move t => t.close_all() }) }
+        let registry = std.sync.Shared.new_mutex<TunnelRegistry>(TunnelRegistry.new()?)
+        defer { std.sync.Shared.release_mutex<TunnelRegistry>(move registry) }
+        let outbox = std.sync.Channel.new<Vec<u8>>(8u64)
+        defer { std.sync.Channel.release<Vec<u8>>(move outbox) }
+        let replies = std.sync.Channel.new<realtime.TunnelRpcReply>(8u64)
+        defer { std.sync.Channel.release<realtime.TunnelRpcReply>(move replies) }
+        // Both connections give their first stream the same id.
+        let (old, old_sid) = attach_pty(registry, outbox, replies, "t-old")
+        let (new, sid) = attach_pty(registry, outbox, replies, "t-new")
+        assert old != new && old_sid == sid && sid != 0u64
+        let close = realtime.encode_tunnel_cbor(sid, .PtyClose { reason: "bye" })
+        let ping = realtime.encode_tunnel_cbor(0u64, .Ping)
+        assert route_node_frame(registry, terms, "vps", old, close.view_of()) && pty_owner(registry, "vps", new, sid) == .Some("t-new")
+        assert route_node_frame(registry, terms, "vps", old, ping.view_of()) && outbox.try_recv().is_err()
+        assert route_node_frame(registry, terms, "vps", new, ping.view_of()) && outbox.try_recv() is .Ok(pong) && realtime.decode_tunnel_cbor(pong.view_of())? == (0u64, .Pong)
+        assert route_node_frame(registry, terms, "vps", new, close.view_of()) && pty_owner(registry, "vps", new, sid) is .None
+        let _ = std.sync.Shared.with_mutex<TunnelRegistry, Option<Vec<OrphanedPty>>>(registry) { mut r => r.detach("vps", new) }
+    }
+}

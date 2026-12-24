@@ -1,36 +1,72 @@
 /// HS256 JWT enforcement middleware for `falq-node` protecting `/node/v1/tool/exec` and `/node/v1/fs/*`.
 namespace falq_node
 
-pub layer NodeAuthMiddlewareApp(jwt_secret: str): http.App needs { http.App, std.sys.Clock } {
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        http.App.routes(mut b)?
-    }
+/// The subject of the tokens the primary mints for its own calls to a node.
+priv const PRIMARY_SUBJECT: str = "falq-primary"
 
+priv fn claims_allowed(claims: store.FalqTokenClaims, machine_id: str) -> bool {
+    claims.scope == "node" && (claims.sub == PRIMARY_SUBJECT || (!machine_id.is_empty() && claims.sub == machine_id))
+}
+
+priv fn unauthorized() -> http.Response {
+    http.Response.error_json(401u16, "unauthorized", "invalid or missing node JWT")
+}
+
+/// The token of `req`: `X-Falq-Token`, else an `Authorization: Bearer` header. Empty without one.
+priv fn request_token(req: http.Request) -> str {
+    let direct = req.header("X-Falq-Token") ?? ""
+    if !direct.is_empty() {
+        return direct
+    }
+    let auth = req.header("Authorization") ?? ""
+    if auth.starts_with("Bearer ") { auth[7..auth.len()].clone() } else { "" }
+}
+
+/// The answer to a request that may not pass, or `.None` for one that may.
+///
+/// Every route but `/node/v1/health` needs a valid token. Without a `jwt_secret` no token can be
+/// valid, so all of them answer 401, unless the operator passed `--insecure-no-auth`. A configured
+/// secret is enforced either way.
+///
+/// A valid token must also be meant for this node, or it is answered 403: its scope has to be
+/// `node` and its subject the primary or `machine_id`. With an empty `machine_id` only the
+/// primary's tokens pass, so one issued to another machine cannot be replayed here.
+priv fn refuse_request(req: http.Request, jwt_secret: str, insecure_no_auth: bool, machine_id: str) -> Option<http.Response> needs { std.sys.Clock } {
+    let path = std.text.from_utf8_slice(req.path()) ?? ""
+    if path == "/node/v1/health" || (jwt_secret.is_empty() && insecure_no_auth) {
+        return .None
+    }
+    let token = request_token(req)
+    if token.is_empty() || jwt_secret.is_empty() {
+        return .Some(unauthorized())
+    }
+    let now_sec = std.sys.Clock.wall().ns / 1000000000i64
+    let verified: Result<store.FalqTokenClaims, jwt.Error> = try store.verify_falq_jwt(token, jwt_secret, now_sec)
+    let .Ok(claims) = verified else { return .Some(unauthorized()) }
+    if !claims_allowed(claims, machine_id) {
+        return .Some(http.Response.error_json(403u16, "forbidden", "token is not valid for this node"))
+    }
+    .None
+}
+
+/// [[refuse_request]] on a node without a machine id: only the primary's tokens pass.
+pub layer NodeAuthMiddlewareApp(jwt_secret: str, insecure_no_auth: bool): http.App needs { http.App, std.sys.Clock } {
     fn handle(mut req: http.Request) -> http.Response {
-        let path = std.text.from_utf8_slice(req.path()) ?? ""
-        if !jwt_secret.is_empty() && path != "/node/v1/health" {
-            let tok = ""
-            if req.header("X-Falq-Token") is .Some(xt) {
-                tok = xt
-            }
-            if tok.is_empty() {
-                if req.header("Authorization") is .Some(auth) {
-                    if auth.starts_with("Bearer ") {
-                        tok = auth[7..auth.len()].clone()
-                    }
-                }
-            }
-            let now_sec = std.sys.Clock.wall().ns / 1000000000i64
-            let ok = if !tok.is_empty() {
-                let vres: Result<store.FalqTokenClaims, jwt.Error> = try store.verify_falq_jwt(tok, jwt_secret, now_sec)
-                vres.is_ok()
-            } else {
-                false
-            }
-            if !ok {
-                return http.Response.error_json(401u16, "unauthorized", "invalid or missing node JWT")
-            }
+        if refuse_request(req, jwt_secret, insecure_no_auth, "") is .Some(refusal) {
+            return refusal
         }
         http.App.handle(mut req)
     }
+    ..
+}
+
+/// [[refuse_request]] on the node named `machine_id`: tokens issued to that machine pass too.
+pub layer NodeAuthMiddlewareApp.ForMachine(jwt_secret: str, insecure_no_auth: bool, machine_id: str): http.App needs { http.App, std.sys.Clock } {
+    fn handle(mut req: http.Request) -> http.Response {
+        if refuse_request(req, jwt_secret, insecure_no_auth, machine_id) is .Some(refusal) {
+            return refusal
+        }
+        http.App.handle(mut req)
+    }
+    ..
 }

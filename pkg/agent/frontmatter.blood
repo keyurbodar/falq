@@ -1,0 +1,82 @@
+/// The one `---` YAML frontmatter reader, shared by skills and workspace rules.
+namespace agent
+
+/// `yaml_block` is `.None` when the text has no closed frontmatter block; `body` is then the whole text.
+@derive(Eq, Show)
+pub struct FrontmatterSplit {
+    pub yaml_block: Option<str>
+    pub body: str
+}
+
+priv fn is_fence_line(line: str) -> bool {
+    line.starts_with("---") && line[3u64..line.len()].trim().is_empty()
+}
+
+/// Splits a leading block fenced by two `---` lines (LF or CRLF) off `raw`. Only a line holding
+/// nothing but `---` closes the block, so `----` or `--- x` inside it does not.
+pub fn split_frontmatter(raw: str) -> FrontmatterSplit {
+    let open = raw.find("\n") ?? raw.len()
+    if open == raw.len() || !is_fence_line(raw[0u64..open]) {
+        return FrontmatterSplit { yaml_block: .None, body: raw.clone() }
+    }
+    let first = open + 1u64
+    loop (at: u64 = first) {
+        let end = raw.find_from("\n", at) ?? raw.len()
+        if is_fence_line(raw[at..end]) {
+            let body = if end < raw.len() { raw[end + 1u64..raw.len()].clone() } else { "" }
+            return FrontmatterSplit { yaml_block: .Some(raw[first..at].clone()), body: body }
+        }
+        if end >= raw.len() {
+            break
+        }
+        continue(end + 1u64)
+    }
+    FrontmatterSplit { yaml_block: .None, body: raw.clone() }
+}
+
+/// Comma-separated items of `s`; a comma inside `{..}` belongs to the glob, as in `*.{ts,tsx}`.
+priv fn push_comma_items(s: str, mut out: Vec<str>) {
+    let depth: u64 = 0u64
+    let from: u64 = 0u64
+    for i in 0u64..=s.len() {
+        let c: u8 = if i < s.len() { s.byte(i) } else { ',' }
+        if c == '{' {
+            depth += 1u64
+        } else if c == '}' && depth > 0u64 {
+            depth -= 1u64
+        }
+        if i == s.len() || (c == ',' && depth == 0u64) {
+            let item = s[from..i].trim()
+            if !item.is_empty() {
+                out.push(item)
+            }
+            from = i + 1u64
+        }
+    }
+}
+
+/// The non-empty strings under `key` of `doc`'s root map: a sequence of scalars, or one scalar
+/// read as a comma-separated list.
+pub fn yaml_str_list(doc: yaml.Doc, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(root) = doc.root_id() else { return out }
+    let .Some(map) = doc.resolve(root) else { return out }
+    let .Some(id) = doc.get(map, key) else { return out }
+    let .Some(node) = doc.resolve(id) else { return out }
+    match doc.kind(node) {
+        .Seq => {
+            for i in 0u64..doc.child_count(node) {
+                if doc.at(node, i) is .Some(raw) && doc.resolve(raw) is .Some(item) && doc.as_str(item) is .Some(s) && !s.trim().is_empty() {
+                    out.push(s.trim())
+                }
+            }
+        }
+        .Scalar => {
+            if doc.as_str(node) is .Some(s) {
+                push_comma_items(s, mut out)
+            }
+        }
+        _ => {}
+    }
+    out
+}

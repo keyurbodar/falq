@@ -1,4 +1,5 @@
-/// AES-256-GCM encrypted SQLite Vault (`std.crypto`), signed JWT tokens (`pkg/jwt`), and GCRA rate limiting (`pkg/ratelimit`).
+/// AES-256-GCM encrypted SQLite Vault (`std.crypto`), signed JWT tokens (`pkg/jwt`), GCRA rate limiting (`pkg/ratelimit`),
+/// and a longest-prefix private address table (`pkg/trie`).
 namespace store
 
 @derive(std.Json, Eq, Show)
@@ -14,47 +15,14 @@ pub struct VaultError {
     pub message: str
 }
 
-priv fn hex_digit(n: u8) -> u8 {
-    if n < 10u8 { 48u8 + n } else { 87u8 + n }
-}
-
-priv fn hex_val(c: u8) -> Option<u8> {
-    if c >= 48u8 && c <= 57u8 { return .Some(c - 48u8) }
-    if c >= 97u8 && c <= 102u8 { return .Some(c - 87u8) }
-    if c >= 65u8 && c <= 70u8 { return .Some(c - 55u8) }
-    .None
-}
-
 pub fn bytes_to_hex(data: [u8]) -> str {
-    let out = std.bytes.Bytes.with_capacity(data.len() * 2u64)
-    for b in data {
-        out.push_byte(hex_digit((b >> 4u8) & 15u8))
-        out.push_byte(hex_digit(b & 15u8))
-    }
-    std.text.from_utf8_slice(out.view_of()) ?? ""
+    std.enc.hex_str(data)
 }
 
 pub fn hex_to_bytes(hex: str) -> Vec<u8> fails { VaultError } {
-    if (hex.len() % 2u64) != 0u64 {
-        fail VaultError { message: "odd hex length" }
+    try { std.enc.hex_decode_vec(hex)? } catch {
+        std.Malformed { at } => fail VaultError { message: "invalid hex at byte ${at}" }
     }
-    let out: Vec<u8> = Vec.with_capacity(hex.len() / 2u64)
-    let i: u64 = 0u64
-    while i < hex.len() {
-        let hi_opt = hex_val(hex.byte(i))
-        let lo_opt = hex_val(hex.byte(i + 1u64))
-        if hi_opt is .Some(hi) {
-            if lo_opt is .Some(lo) {
-                out.push((hi << 4u8) | lo)
-            } else {
-                fail VaultError { message: "invalid hex digit" }
-            }
-        } else {
-            fail VaultError { message: "invalid hex digit" }
-        }
-        i += 2u64
-    }
-    out
 }
 
 pub fn vault_seal_hex(key_32: [u8], nonce_12: [u8], aad: str, plaintext: str) -> str fails { VaultError } {
@@ -154,6 +122,19 @@ pub fn Store.vault_del(mut s: Store, secret_key: str) needs { std.sys.Fs } fails
     let _ = s.db.exec_params("DELETE FROM vault_secrets WHERE key = ?", params.view_of())?
 }
 
+/// Lists vault keys in sorted order, filtered to those starting with `prefix` (all keys when empty).
+pub fn Store.vault_list_prefix(mut s: Store, prefix: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = s.db.query_params("SELECT key FROM vault_secrets ORDER BY key ASC", [])?
+    let out: Vec<str> = []
+    for row in rs.rows {
+        let k = val_text(row.vals[0])
+        if prefix.is_empty() || k.starts_with(prefix) {
+            out.push(k)
+        }
+    }
+    out
+}
+
 pub fn mint_falq_jwt(secret: str, subject: str, scope: str, now_sec: i64, ttl_sec: i64) -> str fails { jwt.Error } {
     let sb = std.bytes.of_str(secret)
     let sk = jwt.SigningKey.hs256(sb.view_of())?
@@ -175,6 +156,108 @@ pub fn verify_falq_jwt(token: str, secret: str, now_sec: i64) -> FalqTokenClaims
     decoded.payload
 }
 
-pub fn new_api_limiter(rps: u64, burst: u64) -> ratelimit.Limiter {
-    ratelimit.Limiter.new(ratelimit.Config.per_second(rps, burst))
+/// A thread-safe limiter that gives every key (client IP, JWT subject) its own bucket. A new key fails with
+/// `KeyLimitReached` while `max_keys` others are active; 0 means no cap, which untrusted keys can abuse.
+/// The caller owns it and must `release()` it.
+pub fn new_sharded_api_limiter(rps: u64, burst: u64, max_keys: u64) -> ratelimit.ShardedKeyedLimiter<str> fails { ratelimit.Error } {
+    let config = ratelimit.KeyedConfig { rate: ratelimit.Rate.per_second(rps), burst: burst, max_keys: max_keys }
+    ratelimit.ShardedKeyedLimiter.with_capacity<str>(config, max_keys)?
+}
+
+/// The RFC 6890 blocks that lead to this host, a private network or nowhere public, and the IPv6 blocks that embed
+/// an IPv4 address. IPv4-mapped addresses are not here: [[unmap_ipv4]] judges them as IPv4.
+priv const PRIVATE_CIDRS: [str; 26] = [
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
+    "192.0.0.0/24", "192.0.2.0/24", "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24",
+    "224.0.0.0/4", "240.0.0.0/4",
+    "::/128", "::1/128", "::/96", "::ffff:0:0:0/96", "64:ff9b::/96", "64:ff9b:1::/48",
+    "100::/64", "2001:db8::/32", "fc00::/7", "fe80::/10", "fec0::/10", "ff00::/8",
+]
+
+/// Longest-prefix table of the addresses a fetch must not reach. Each value says whether its CIDR is private.
+pub struct PrivateIpTable {
+    priv nets: trie.IpTable<bool>
+}
+
+/// The built-in private ranges, with `allow` CIDRs made public and `deny` CIDRs made private. The most
+/// specific CIDR decides; for the same CIDR in both lists, `deny` does.
+pub fn PrivateIpTable.new(allow: [str], deny: [str]) -> PrivateIpTable fails { trie.Error } {
+    let nets: trie.IpTable<bool> = trie.IpTable.new()
+    for cidr in PRIVATE_CIDRS {
+        nets.insert(trie.IpNet.parse(cidr)?, true)
+    }
+    for cidr in allow {
+        nets.insert(trie.IpNet.parse(cidr)?, false)
+    }
+    for cidr in deny {
+        nets.insert(trie.IpNet.parse(cidr)?, true)
+    }
+    PrivateIpTable { nets: nets }
+}
+
+/// The IPv4 address inside an IPv4-mapped IPv6 one (`::ffff:10.0.0.1`), which the kernel dials as IPv4.
+priv fn unmap_ipv4(ip: std.sys.IpAddr) -> std.sys.IpAddr {
+    let .V6(v6) = ip else { return ip }
+    let o = v6.octets()
+    for i in 0u64..10u64 {
+        if o[i] != 0u8 {
+            return ip
+        }
+    }
+    if o[10] != 255u8 || o[11] != 255u8 {
+        return ip
+    }
+    .V4(std.sys.Ipv4Addr.from_octets([o[12], o[13], o[14], o[15]]))
+}
+
+/// Whether the address literal `ip` is private. Text that is not an address (a hostname, a zone id) answers
+/// `true`, so a guard that asks this fails closed.
+pub fn PrivateIpTable.is_private_ip(t: PrivateIpTable, ip: str) -> bool {
+    let .Ok(addr) = try std.sys.IpAddr.parse(ip) else { return true }
+    t.nets.longest_prefix_view(unmap_ipv4(addr)) is .Some(private) && private.to_owned()
+}
+
+/// SHA-256 hex digest of `data` (used for content-addressed blob IDs).
+pub fn sha256_hex(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+/// RFC 2104 HMAC-SHA256 hex digest.
+pub fn hmac_sha256_hex(secret: str, payload: [u8]) -> str {
+    std.enc.hex_32(std.crypto.hmac_sha256(std.bytes.of_str(secret).view_of(), payload))
+}
+
+/// Constant-time verification of a `sha256=<hex>` (GitHub/Stripe style) or raw `<hex>` webhook signature.
+pub fn verify_webhook_hmac_sha256(secret: str, payload: [u8], signature_header: str) -> bool {
+    if secret.is_empty() {
+        return false
+    }
+    let sig = signature_header.trim().lower()
+    let hex = if sig.starts_with("sha256=") { sig[7u64..sig.len()].clone() } else { sig }
+    let .Ok(tag) = try std.enc.hex_decode_vec(hex) else { return false }
+    std.crypto.hmac_sha256_verify(std.bytes.of_str(secret).view_of(), payload, tag.view_of())
+}
+
+pub fn base64_encode(data: [u8]) -> str {
+    std.enc.base64_str(data, .Standard)
+}
+
+/// Decodes padded base64 in the standard or URL-safe alphabet, ignoring ASCII whitespace.
+pub fn base64_decode(encoded: str) -> Vec<u8> fails { VaultError } {
+    let raw: [u8] = encoded
+    if (try std.enc.base64_decode_vec(raw, .Standard)) is .Ok(plain) {
+        return plain
+    }
+    let cleaned: Vec<u8> = Vec.with_capacity(raw.len())
+    for c in raw {
+        match c {
+            ' ' | '\n' | '\r' | '\t' => {}
+            '-' => cleaned.push('+')
+            '_' => cleaned.push('/')
+            _ => cleaned.push(c)
+        }
+    }
+    try { std.enc.base64_decode_vec(cleaned.view_of(), .Standard)? } catch {
+        std.Malformed { at } => fail VaultError { message: "invalid base64 at byte ${at}" }
+    }
 }

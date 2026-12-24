@@ -1,8 +1,270 @@
 namespace falq_node
 
+priv const USAGE: str = """
+    usage: falq-node [port] [--join <primary_url> <machine_id>] [--machine-id <id>] [--insecure-no-auth]
+                     [--tls-cert <pem> --tls-key <pem>]
+           falq-node --connect <primary_url> <machine_id>
+    node token: --token-file <path>, or FALQ_NODE_TOKEN (--token <jwt> is deprecated)
+    machine id: --machine-id <id>, or FALQ_NODE_MACHINE_ID; tokens issued to it are accepted over
+    HTTP besides the primary's own
+    tls: --tls-cert and --tls-key serve HTTPS (TLS 1.3) in place of HTTP. The TLS stack is unaudited:
+    for trusted networks and testing only
+    """
+
+/// The command line with its options taken out. `rest` keeps the positional arguments, with
+/// `--connect` and `--join` still in place.
+@derive(Eq, Show)
+priv struct NodeArgs {
+    pub rest: Vec<str> = []
+    pub token: str = ""
+    pub token_file: str = ""
+    pub machine_id: str = ""
+    pub insecure_no_auth: bool = false
+    /// Serve HTTPS with this certificate instead of cleartext HTTP.
+    pub tls: Option<NodeTlsConfig> = .None
+}
+
+/// Unknown options are refused: a misspelled one could otherwise pass for a machine id or a token.
+priv fn parse_node_args(args: [str]) -> Result<NodeArgs, str> {
+    let out = NodeArgs {}
+    let tls = NodeTlsConfig { cert_pem_path: "", key_pem_path: "" }
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if arg == "--insecure-no-auth" {
+            out.insecure_no_auth = true
+        } else if arg == "--token" || arg == "--token-file" || arg == "--machine-id" || arg == "--tls-cert" || arg == "--tls-key" {
+            if i >= args.len() || args[i].is_empty() || args[i].starts_with("--") {
+                return .Err("${arg} needs a value")
+            }
+            if arg == "--token" {
+                out.token = args[i].clone()
+            } else if arg == "--machine-id" {
+                out.machine_id = args[i].clone()
+            } else if arg == "--tls-cert" {
+                tls.cert_pem_path = args[i].clone()
+            } else if arg == "--tls-key" {
+                tls.key_pem_path = args[i].clone()
+            } else {
+                out.token_file = args[i].clone()
+            }
+            i += 1
+        } else if arg.starts_with("--") && arg != "--connect" && arg != "--join" {
+            return .Err("unknown option ${arg}")
+        } else {
+            out.rest.push(arg.clone())
+        }
+    }
+    if tls.cert_pem_path.is_empty() != tls.key_pem_path.is_empty() {
+        return .Err("--tls-cert and --tls-key must be given together")
+    }
+    if !tls.cert_pem_path.is_empty() {
+        if out.rest.contains("--connect") {
+            return .Err("--tls-cert and --tls-key need a listener, which --connect does not open")
+        }
+        out.tls = .Some(tls)
+    }
+    .Ok(out)
+}
+
+/// The node token from the safest source given: `--token-file`, then `FALQ_NODE_TOKEN`, then the
+/// command line (`--token`, or the older `positional` form), which any local user can read in
+/// `/proc/<pid>/cmdline`. A token file that cannot be used is an error, never a reason to try the
+/// next source. Empty when no source has one.
+priv fn resolve_node_token(args: NodeArgs, positional: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let argv_token = if args.token.is_empty() { positional } else { args.token }
+    if !argv_token.is_empty() {
+        std.sys.Stdio.eprintln("falq-node: warning: a token on the command line is deprecated and visible to other local users; use --token-file or FALQ_NODE_TOKEN")
+    }
+    if !args.token_file.is_empty() {
+        let text = try {
+            std.sys.Fs.read_text(args.token_file)?
+        } catch {
+            std.sys.IoError { .. } => return .Err("cannot read token file ${args.token_file}")
+            std.Malformed { .. } => return .Err("token file ${args.token_file} is not valid utf-8")
+        }
+        let token = text.trim()
+        if token.is_empty() {
+            return .Err("token file ${args.token_file} is empty")
+        }
+        return .Ok(token)
+    }
+    let from_env = (std.sys.Env.var("FALQ_NODE_TOKEN") ?? "").trim()
+    .Ok(if from_env.is_empty() { argv_token.clone() } else { from_env })
+}
+
+/// The machine id whose tokens the HTTP endpoints accept: `--machine-id`, else `FALQ_NODE_MACHINE_ID`.
+/// Empty when neither is set, and then only the primary's tokens pass.
+priv fn resolve_machine_id(args: NodeArgs) -> str needs { std.sys.Env } {
+    if args.machine_id.is_empty() { (std.sys.Env.var("FALQ_NODE_MACHINE_ID") ?? "").trim() } else { args.machine_id.clone() }
+}
+
+priv fn arg_or_empty(args: [str], i: u64) -> str {
+    if i < args.len() { args[i].clone() } else { "" }
+}
+
+/// `falq-node --connect <primary_url> <machine_id>`: no listener, one outbound tunnel.
+priv fn connect_main(args: NodeArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup, pty.PtySys, std.os.Libc } {
+    if args.rest.len() < 3u64 {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2u8
+    }
+    let allow_insecure = (std.sys.Env.var("FALQ_ALLOW_INSECURE_TUNNEL") ?? "") == "1"
+    let url = match tunnel_url(args.rest[1], allow_insecure) {
+        .Ok(u) => u
+        .Err(why) => {
+            std.sys.Stdio.eprintln("falq-node: ${why}")
+            return 2u8
+        }
+    }
+    let token = match resolve_node_token(args, arg_or_empty(args.rest.view_of(), 3u64)) {
+        .Ok(t) => t
+        .Err(why) => {
+            std.sys.Stdio.eprintln("falq-node: ${why}")
+            return 2u8
+        }
+    }
+    if token.is_empty() {
+        std.sys.Stdio.eprintln("falq-node: --connect needs a node token\n${USAGE}")
+        return 2u8
+    }
+    let cfg = ConnectConfig {
+        url: url,
+        machine_id: args.rest[2].clone(),
+        token: token,
+        root: std.sys.Env.var("FALQ_NODE_ROOT") ?? "",
+    }
+    let stop = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic<bool>(move stop)
+    try {
+        run_connect(cfg, stop)?
+        0u8
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("falq-node connect error: ${std.text.show(err)}")
+            1u8
+        }
+    }
+}
+
+priv fn node_scheme(opts: NodeArgs) -> str {
+    if opts.tls.is_some() { "https" } else { "http" }
+}
+
+/// Registers this node with the primary when the command line says `--join`. Returns the exit status
+/// of a command line that cannot work; a primary that merely refuses is reported and not fatal.
+priv fn join_primary(opts: NodeArgs, port: u16) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { std.sys.IoError } {
+    let args = opts.rest
+    if args.len() < 4u64 || args[1] != "--join" {
+        return .None
+    }
+    let primary = args[2].clone()
+    let mach_id = args[3].clone()
+    let tok = match resolve_node_token(opts, arg_or_empty(args.view_of(), 4u64)) {
+        .Ok(t) => t
+        .Err(why) => {
+            std.sys.Stdio.eprintln("falq-node: ${why}")
+            return .Some(2u8)
+        }
+    }
+    let base = match parse_primary(primary) {
+        .Ok(u) => u
+        .Err(why) => {
+            std.sys.Stdio.eprintln("falq-node: ${why}")
+            return .Some(2u8)
+        }
+    }
+    let reg_url = primary_endpoint(base, base.scheme, "/api/v1/machines")
+    let is_loopback = is_loopback_url(base)
+    let fetch_cfg = http.ClientFetchConfig {
+        allow_http: is_loopback,
+        allow_private_ips: is_loopback,
+    }
+    let reg_ok = provide { http.ClientFetch(fetch_cfg), http.Call.FromClient } {
+        try {
+            let req0 = http.ClientRequest.post(reg_url).with_json(store.MachineRow {
+                id: mach_id.clone(),
+                name: mach_id.clone(),
+                endpoint: "${node_scheme(opts)}://127.0.0.1:${port}",
+                status: "online",
+                enabled: true,
+                updated_at: std.sys.Clock.wall().ns / 1000000i64,
+            })
+            let req = if !tok.is_empty() {
+                try {
+                    req0.with_bearer(tok)?
+                } catch {
+                    h_err => {
+                        std.sys.Stdio.eprintln("falq-node join header err: ${std.text.show(h_err)}")
+                        return .Some(1u8)
+                    }
+                }
+            } else {
+                move req0
+            }
+            let resp = http.Call.execute(req)?
+            if resp.status >= 400u16 {
+                let body_s = std.text.from_utf8_slice(resp.body.view_of()) ?? ""
+                std.sys.Stdio.eprintln("falq-node join http ${resp.status}: ${body_s}")
+                false
+            } else {
+                true
+            }
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("falq-node join err: ${std.text.show(err)}")
+                false
+            }
+        }
+    }
+    if reg_ok {
+        let _ = std.sys.Stdio.write_out("falq-node joined ${primary} as ${mach_id}\n")?
+    }
+    .None
+}
+
+/// Serves the node API on `port` until the server fails, over TLS when `opts` has a certificate.
+priv fn serve_node(opts: NodeArgs, port: u16) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, http.RouteConflict, NodeTlsError } {
+    let root = std.sys.Env.var("FALQ_NODE_ROOT") ?? ""
+    let jwt_secret = std.sys.Env.var("FALQ_JWT_SECRET") ?? ""
+    provide { NodeApiLive(root, agent.sanitized_child_env()), NodeApi.App } {
+        provide { NodeAuthMiddlewareApp.ForMachine(jwt_secret, opts.insecure_no_auth, resolve_machine_id(opts)) } {
+            match opts.tls {
+                .None => http.serve(port)?
+                .Some(cfg) => {
+                    let server = open_node_tls(cfg)?
+                    let (bound, handle) = try {
+                        http.BoundServer.bind(http.ServerConfig { port: port })?
+                    } catch {
+                        err => {
+                            tls.TlsServer.close(move server)
+                            fail err
+                        }
+                    }
+                    defer http.ServerHandle.release(move handle)
+                    serve_node_tls(move bound, move server)?
+                }
+            }
+        }
+    }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        let args = std.os.args()
+        let opts = match parse_node_args(std.os.args().view_of()) {
+            .Ok(o) => o
+            .Err(why) => {
+                std.sys.Stdio.eprintln("falq-node: ${why}\n${USAGE}")
+                return 2u8
+            }
+        }
+        let args = opts.rest.clone()
+        if args.len() > 0u64 && args[0] == "--connect" {
+            return provide { std.tasks.PoolTasks, http.DnsLookup, pty.PtySys, std.os.Libc } {
+                connect_main(opts)
+            }
+        }
         let port: u16 = if args.len() > 0u64 {
             let parsed = std.num.parse_u64(args[0]) ?? 4244u64
             parsed.to_u16()
@@ -10,73 +272,31 @@ pub fn main() -> u8 {
             4244u16
         }
         let ok = try {
-            let root = std.sys.Env.var("FALQ_NODE_ROOT") ?? ""
-            if args.len() >= 4u64 && args[1] == "--join" {
-                let primary = args[2].clone()
-                let mach_id = args[3].clone()
-                let tok = if args.len() >= 5u64 { args[4].clone() } else { "" }
-                let reg_url = if primary.ends_with("/") {
-                    "${primary}api/v1/machines"
+            // A trial load, so a node whose certificate cannot be used never registers.
+            if opts.tls is .Some(cfg) {
+                tls.TlsServer.close(open_node_tls(cfg)?)
+            }
+            let refused = provide { http.DnsLookup } { join_primary(opts, port)? }
+            if refused is .Some(status) {
+                return status
+            }
+            if (std.sys.Env.var("FALQ_JWT_SECRET") ?? "").is_empty() {
+                std.sys.Stdio.eprintln(if opts.insecure_no_auth {
+                    "falq-node: warning: --insecure-no-auth: every local user can run commands through this node"
                 } else {
-                    "${primary}/api/v1/machines"
-                }
-                let is_loopback = primary.starts_with("http://127.0.0.1") || primary.starts_with("http://localhost")
-                let fetch_cfg = http.ClientFetchConfig {
-                    allow_http: is_loopback,
-                    allow_private_ips: is_loopback,
-                }
-                let reg_ok = provide { std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(fetch_cfg), http.Call.FromClient } {
-                    try {
-                        let req0 = http.ClientRequest.post(reg_url).with_json(store.MachineRow {
-                            id: mach_id.clone(),
-                            name: mach_id.clone(),
-                            endpoint: "http://127.0.0.1:${port}",
-                            status: "online",
-                            enabled: true,
-                            updated_at: std.sys.Clock.wall().ns / 1000000i64,
-                        })
-                        let req = if !tok.is_empty() {
-                            try {
-                                req0.with_bearer(tok)?
-                            } catch {
-                                h_err => {
-                                    std.sys.Stdio.eprintln("falq-node join header err: ${std.text.show(h_err)}")
-                                    return 1u8
-                                }
-                            }
-                        } else {
-                            move req0
-                        }
-                        let resp = http.Call.execute(req)?
-                        if resp.status >= 400u16 {
-                            let body_s = std.text.from_utf8_slice(resp.body.view_of()) ?? ""
-                            std.sys.Stdio.eprintln("falq-node join http ${resp.status}: ${body_s}")
-                            false
-                        } else {
-                            true
-                        }
-                    } catch {
-                        err => {
-                            std.sys.Stdio.eprintln("falq-node join err: ${std.text.show(err)}")
-                            false
-                        }
-                    }
-                }
-                if reg_ok {
-                    let _ = std.sys.Stdio.write_out("falq-node joined ${primary} as ${mach_id}\n")?
-                }
+                    "falq-node: FALQ_JWT_SECRET is not set; every request but /node/v1/health gets 401 (--insecure-no-auth turns this off for local development)"
+                })
             }
-            let jwt_secret = std.sys.Env.var("FALQ_JWT_SECRET") ?? ""
-            let _ = std.sys.Stdio.write_out("falq-node listening on 127.0.0.1:${port}\n")?
-            provide { NodeApiLive(root), NodeApi.App } {
-                provide { NodeAuthMiddlewareApp(jwt_secret) } {
-                    http.serve(port)?
-                }
-            }
+            let _ = std.sys.Stdio.write_out("falq-node listening on ${node_scheme(opts)}://127.0.0.1:${port}\n")?
+            serve_node(opts, port)?
             true
         } catch {
             std.sys.IoError { .. } => {
                 std.sys.Stdio.eprintln("falq-node io error")
+                false
+            }
+            NodeTlsError { message } => {
+                std.sys.Stdio.eprintln("falq-node: ${message}")
                 false
             }
             err => {
@@ -85,5 +305,18 @@ pub fn main() -> u8 {
             }
         }
         if ok { 0u8 } else { 1u8 }
+    }
+}
+
+test "the machine id comes from --machine-id, then FALQ_NODE_MACHINE_ID, and is empty by default" {
+    provide { std.sys.Env.Test } {
+        let flagged = parse_node_args(["4244", "--machine-id", "vps-1"])
+        assert flagged == .Ok(NodeArgs { rest: ["4244"], machine_id: "vps-1" })
+        assert parse_node_args(["--machine-id"]).is_err()
+        assert parse_node_args(["--machine-id", "--insecure-no-auth"]).is_err()
+        assert resolve_machine_id(NodeArgs {}) == ""
+        std.sys.Env.Test.set("FALQ_NODE_MACHINE_ID", " vps-2 ")
+        assert resolve_machine_id(NodeArgs {}) == "vps-2"
+        assert resolve_machine_id(NodeArgs { machine_id: "vps-1" }) == "vps-1"
     }
 }

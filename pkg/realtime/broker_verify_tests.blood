@@ -1,97 +1,637 @@
 namespace realtime
 
+// Model check of the real `Broker`: two channels sharing one idempotency key, a subscriber on channel 0,
+// and a restart under a new epoch. Every edge rebuilds a broker from the compact state, calls the
+// production method and reads the broker back.
+
+priv const BROKER_KEEP: u64 = 2u64
+/// Enough publishes on channel 0 to trim its history twice.
+priv const BROKER_MAX_TOP: u64 = 7u64
+priv const BROKER_KEY: str = "k"
+
 @derive(Copy, Eq, Hash, Show)
 priv enum BrokerAct {
-    PubNew
-    PubIdemRepeat
-    RecoverCurrent
-    RecoverStaleEpoch
+    Publish { ch: u64 }
+    PublishKeyed { ch: u64 }
+    CatchUp
+    Restart
 }
 
 @derive(Copy, Eq, Hash, Show)
+priv struct BrokerChan {
+    pub top: u64
+    /// Publications still held; they are the newest ones, up to `top`.
+    pub held: u64
+    /// Offset stored for `BROKER_KEY`, or 0.
+    pub key_offset: u64
+}
+
+@derive(Eq, Hash, Show)
 priv struct BrokerModelState {
-    pub offset: u64
-    pub unique_pubs: u64
-    pub idem_seen: bool
-    pub stale_epoch_rejected: bool
-    pub monotonic_ok: bool
+    pub c0: BrokerChan
+    pub c1: BrokerChan
+    pub boot: u64
+    /// Last offset the subscriber saw, and the boot it saw it in.
+    pub cursor: u64
+    pub cursor_boot: u64
+    pub publish_broken: bool
+    pub history_broken: bool
+    pub delivery_broken: bool
+}
+
+/// A defect put back by tampering with the broker or the call.
+@derive(Copy, Eq, Show)
+priv enum BrokerBug {
+    None
+    /// A retry carries no idempotency key, so the broker cannot suppress it.
+    LoseKey
+    /// Publishing drops one publication more than the trim allows.
+    OverTrim
+    /// A stale epoch reaches `recover` as an unknown one.
+    HideEpoch
 }
 
 @derive(Copy)
-priv struct BrokerModel {}
+priv struct BrokerModel {
+    pub bug: BrokerBug
+}
+
+priv fn broker_channel(ch: u64) -> str {
+    if ch == 0u64 { "thread:0" } else { "thread:1" }
+}
+
+priv fn broker_epoch(boot: u64) -> str {
+    "boot-${boot}"
+}
+
+/// Names the channel and the offset, so a publication that lands in the wrong place shows.
+priv fn broker_payload(ch: u64, offset: u64) -> str {
+    "${ch}#${offset}"
+}
+
+priv fn BrokerModelState.chan(s: BrokerModelState, ch: u64) -> BrokerChan {
+    if ch == 0u64 { s.c0 } else { s.c1 }
+}
+
+priv fn broker_rebuild(s: BrokerModelState) -> Broker needs { std.sys.Random } fails { std.sys.IoError, cache.Error } {
+    let b = Broker.new(broker_epoch(s.boot), BROKER_KEEP)?
+    for ch in 0u64..2u64 {
+        let c = s.chan(ch)
+        if c.top > 0u64 {
+            let st = ChannelStream { top_offset: c.top, history: [] }
+            for off in c.top - c.held + 1u64..c.top + 1u64 {
+                st.history.push(Publication { offset: off, event: "e", data_json: broker_payload(ch, off), time_ms: 0i64 })
+            }
+            b.channels.insert(broker_channel(ch), st)
+        }
+        if c.key_offset > 0u64 {
+            let _ = b.idempotency.put_at(idem_cache_key(broker_channel(ch), BROKER_KEY), c.key_offset, 0u64)
+        }
+    }
+    b
+}
+
+/// Whether `pubs` are exactly the offsets `from..=to` of `ch`, in order, each with its own payload.
+priv fn broker_run_is(pubs: [Publication], ch: u64, from: u64, to: u64) -> bool {
+    if pubs.len + from != to + 1u64 {
+        return false
+    }
+    for i in 0u64..pubs.len {
+        if pubs[i].offset != from + i || pubs[i].data_json != broker_payload(ch, from + i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn broker_read_chan(b: Broker, ch: u64) -> BrokerChan {
+    let key_offset = b.idempotency.peek_at(idem_cache_key(broker_channel(ch), BROKER_KEY), 0u64) ?? 0u64
+    if b.channels.get_view(broker_channel(ch)) is .Some(st) {
+        return BrokerChan { top: st.top_offset, held: st.history.len(), key_offset: key_offset }
+    }
+    BrokerChan { top: 0u64, held: 0u64, key_offset: key_offset }
+}
+
+/// Whether the history of `ch` is the unbroken newest run, within its retention bounds.
+priv fn broker_history_ok(b: Broker, ch: u64) -> bool {
+    let .Some(st) = b.channels.get_view(broker_channel(ch)) else { return true }
+    let held = st.history.len()
+    let least = std.num.min<u64>(st.top_offset, BROKER_KEEP)
+    held >= least && held <= BROKER_KEEP * 2u64 && held <= st.top_offset
+        && broker_run_is(st.history.view_of(), ch, st.top_offset - held + 1u64, st.top_offset)
+}
+
+/// Checks one `recover` answer against what the channel is known to hold. Offset 0 means "from the
+/// oldest you have", so only a positive `since` can be owed a gap report.
+priv fn broker_recovery_ok(s: BrokerModelState, ch: u64, since: u64, boot: u64, r: RecoveryResult) -> bool {
+    let c = s.chan(ch)
+    if r.pos.epoch != broker_epoch(s.boot) {
+        return false
+    }
+    if boot != s.boot {
+        return r.epoch_mismatch && !r.recovered && r.pubs.is_empty()
+    }
+    let oldest = c.top - c.held + 1u64
+    let lost = since > 0u64 && since + 1u64 < oldest
+    let from = if since + 1u64 < oldest { oldest } else { since + 1u64 }
+    !r.epoch_mismatch && r.recovered == !lost && r.pos.offset == c.top && broker_run_is(r.pubs.view_of(), ch, from, c.top)
+}
+
+priv fn broker_publish(m: BrokerModel, mut b: Broker, s: BrokerModelState, ch: u64, keyed: bool) -> bool needs { std.sys.Clock } {
+    let c = s.chan(ch)
+    if m.bug == .OverTrim && c.held == BROKER_KEEP {
+        let st = ChannelStream { top_offset: c.top, history: [] }
+        st.history.push(Publication { offset: c.top, event: "e", data_json: broker_payload(ch, c.top), time_ms: 0i64 })
+        b.channels.insert(broker_channel(ch), st)
+    }
+    let is_retry = keyed && c.key_offset > 0u64
+    let r = b.publish(PublishInput {
+        channel: broker_channel(ch),
+        event: "e",
+        data_json: broker_payload(ch, c.top + 1u64),
+        idempotency_key: if keyed && !(m.bug == .LoseKey && is_retry) { BROKER_KEY.clone() } else { "" },
+    })
+    let want = if is_retry { c.key_offset } else { c.top + 1u64 }
+    let now = broker_read_chan(b, ch)
+    r.suppressed == is_retry && r.pos.offset == want && r.pos.epoch == broker_epoch(s.boot)
+        && now.top == std.num.max<u64>(c.top, want)
+        && now.key_offset == if keyed { want } else { c.key_offset }
+        && broker_read_chan(b, 1u64 - ch) == s.chan(1u64 - ch)
+}
+
+priv fn broker_step(m: BrokerModel, s: BrokerModelState, a: BrokerAct) -> BrokerModelState needs { std.sys.Random, std.sys.Clock } fails { std.sys.IoError, cache.Error } {
+    let next = s.clone()
+    if a == .Restart {
+        next.boot += 1u64
+        next.c0 = BrokerChan { top: 0u64, held: 0u64, key_offset: 0u64 }
+        next.c1 = next.c0
+    }
+    let b = broker_rebuild(next)?
+    match a {
+        .Publish { ch } => {
+            next.publish_broken = !broker_publish(m, mut b, s, ch, false)
+        }
+        .PublishKeyed { ch } => {
+            next.publish_broken = !broker_publish(m, mut b, s, ch, true)
+        }
+        .CatchUp => {
+            let r = b.recover(broker_channel(0u64), s.cursor, broker_epoch(s.cursor_boot))
+            next.delivery_broken = !broker_recovery_ok(s, 0u64, s.cursor, s.cursor_boot, r)
+            // As `EventHubState.catch_up` does: a new epoch restarts the subscriber from the oldest event held.
+            if r.epoch_mismatch {
+                let fresh = b.recover(broker_channel(0u64), 0u64, "")
+                next.delivery_broken = next.delivery_broken || !broker_recovery_ok(s, 0u64, 0u64, s.boot, fresh)
+                r = fresh
+            }
+            next.cursor = r.pos.offset
+            next.cursor_boot = s.boot
+        }
+        .Restart => {}
+    }
+    next.c0 = broker_read_chan(b, 0u64)
+    next.c1 = broker_read_chan(b, 1u64)
+    next.history_broken = !broker_history_ok(b, 0u64) || !broker_history_ok(b, 1u64)
+    next
+}
+
+/// Asks the real broker for every position either channel could be asked for, in this boot and the last.
+priv fn broker_sweep_ok(m: BrokerModel, s: BrokerModelState) -> bool needs { std.sys.Random } fails { std.sys.IoError, cache.Error } {
+    let b = broker_rebuild(s)?
+    for ch in 0u64..2u64 {
+        for since in 0u64..s.chan(ch).top + 1u64 {
+            for boot in 0u64..s.boot + 1u64 {
+                let epoch = if m.bug == .HideEpoch && boot != s.boot { "" } else { broker_epoch(boot) }
+                if !broker_recovery_ok(s, ch, since, boot, b.recover(broker_channel(ch), since, epoch)) {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
 
 impl verify.Named<BrokerAct> for BrokerModel {
     fn action_name(_m: BrokerModel, a: BrokerAct) -> str {
         match a {
-            .PubNew => "pub_new"
-            .PubIdemRepeat => "pub_idem_repeat"
-            .RecoverCurrent => "recover_current"
-            .RecoverStaleEpoch => "recover_stale_epoch"
+            .Publish { ch } => "publish_${ch}"
+            .PublishKeyed { ch } => "publish_keyed_${ch}"
+            .CatchUp => "catch_up"
+            .Restart => "restart"
         }
     }
 }
 
 impl verify.Model<BrokerModelState, BrokerAct> for BrokerModel {
     fn init(_m: BrokerModel, mut out: Vec<BrokerModelState>) {
+        let empty = BrokerChan { top: 0u64, held: 0u64, key_offset: 0u64 }
         out.push(BrokerModelState {
-            offset: 0u64,
-            unique_pubs: 0u64,
-            idem_seen: false,
-            stale_epoch_rejected: true,
-            monotonic_ok: true,
+            c0: empty,
+            c1: empty,
+            boot: 0u64,
+            cursor: 0u64,
+            cursor_boot: 0u64,
+            publish_broken: false,
+            history_broken: false,
+            delivery_broken: false,
         })
     }
 
     fn actions(_m: BrokerModel, s: BrokerModelState, mut out: Vec<BrokerAct>) {
-        if s.offset < 4u64 {
-            out.push(.PubNew)
-            out.push(.PubIdemRepeat)
+        for ch in 0u64..2u64 {
+            let c = s.chan(ch)
+            let more = c.top < if ch == 0u64 { BROKER_MAX_TOP } else { 2u64 }
+            if more {
+                out.push(.Publish { ch: ch })
+            }
+            if more || c.key_offset > 0u64 {
+                out.push(.PublishKeyed { ch: ch })
+            }
         }
-        out.push(.RecoverCurrent)
-        out.push(.RecoverStaleEpoch)
+        out.push(.CatchUp)
+        if s.boot == 0u64 {
+            out.push(.Restart)
+        }
     }
 
-    fn step(_m: BrokerModel, s: BrokerModelState, a: BrokerAct) -> Option<BrokerModelState> {
-        let next = s
-        match a {
-            .PubNew => {
-                next.offset += 1u64
-                next.unique_pubs += 1u64
-            }
-            .PubIdemRepeat => {
-                if !next.idem_seen {
-                    next.idem_seen = true
-                    next.offset += 1u64
-                    next.unique_pubs += 1u64
-                }
-            }
-            .RecoverCurrent => {
-                next.monotonic_ok = next.offset == next.unique_pubs
-            }
-            .RecoverStaleEpoch => {
-                next.stale_epoch_rejected = true
-            }
+    fn step(m: BrokerModel, s: BrokerModelState, a: BrokerAct) -> Option<BrokerModelState> {
+        provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+            (try broker_step(m, s, a)).ok()
         }
-        .Some(next)
     }
 
-    fn check(_m: BrokerModel, s: BrokerModelState, mut bad: Vec<verify.FailureId>) {
-        if s.offset != s.unique_pubs {
-            bad.push(verify.FailureId.invariant("offset", .Custom("idempotent_pub_corrupted_offset")))
+    fn check(m: BrokerModel, s: BrokerModelState, mut bad: Vec<verify.FailureId>) {
+        if s.publish_broken {
+            bad.push(verify.FailureId.invariant("publish", .Custom("wrong_offset_or_retry_not_suppressed")))
         }
-        if !s.stale_epoch_rejected {
-            bad.push(verify.FailureId.invariant("epoch", .Custom("stale_epoch_not_rejected")))
+        if s.history_broken {
+            bad.push(verify.FailureId.invariant("history", .Custom("retained_run_broken")))
         }
-        if !s.monotonic_ok {
-            bad.push(verify.FailureId.invariant("monotonic", .Custom("non_monotonic_stream")))
+        let swept = s.history_broken || provide { std.sys.Random.Fixed } { (try broker_sweep_ok(m, s)).ok() ?? false }
+        if s.delivery_broken || !swept {
+            bad.push(verify.FailureId.invariant("recover", .Custom("gap_duplicate_or_stale_epoch")))
         }
     }
 }
 
-test "pkg/verify exhaustively proves Realtime Broker monotonic offset, idempotency, and epoch invariants" {
-    let sp = verify.spec<BrokerModel, BrokerModelState, BrokerAct>(BrokerModel {})
-    let res = sp.explore(verify.ExploreOptions { deadlock: false, max_states: .Some(1024u64) })
-    assert res.is_exhausted() && res.states_len() >= 8u64
+test "pkg/verify proves the real Broker's offsets, retention, idempotency, epoch resets and gap-free recovery" {
+    let sp = verify.spec<BrokerModel, BrokerModelState, BrokerAct>(BrokerModel { bug: .None })
+    let res = sp.explore(verify.ExploreOptions { name: "broker", deadlock: true, max_states: .Some(20000u64) })
+    assert res.is_exhausted() && res.states_len() >= 4000u64
+}
+
+priv fn broker_mutant(bug: BrokerBug, op: str, why: str) -> verify.BreakVerdict {
+    let sp = verify.spec<BrokerModel, BrokerModelState, BrokerAct>(BrokerModel { bug: bug })
+    let found = sp.try_explore(verify.ExploreOptions { name: "broker", max_states: .Some(20000u64) })
+    verify.breaks(std.text.show(bug), found.verdict, op: .Some(op.clone()), kind: .Some(.Custom(why.clone())))
+}
+
+test "the Broker model catches a lost idempotency key, an early trim and a hidden epoch change" {
+    verify.assert_all_break([
+        broker_mutant(.LoseKey, "publish", "wrong_offset_or_retry_not_suppressed"),
+        broker_mutant(.OverTrim, "history", "retained_run_broken"),
+        broker_mutant(.HideEpoch, "recover", "gap_duplicate_or_stale_epoch"),
+    ])
+}
+
+// Model check of channel eviction in the real `Broker`: three channels share room for two. The broker
+// keeps no list of subscribers and evicts by last publish alone, so a subscriber here is what the event
+// hub makes of one: a channel and a cursor, live or away.
+
+priv const EVICT_ROOM: u64 = 2u64
+priv const EVICT_KEEP: u64 = 1u64
+/// Enough offsets to evict a channel, bring it back, and evict it again.
+priv const EVICT_MAX_TOP: u64 = 5u64
+/// Stands for "no channel".
+priv const EVICT_NOBODY: u64 = 3u64
+
+@derive(Copy, Eq, Hash, Show)
+priv enum EvictAct {
+    Publish { ch: u64 }
+    /// Joins with no position, taking whatever is held.
+    Subscribe { ch: u64 }
+    /// Goes away and keeps its cursor.
+    Leave
+    /// Comes back from its cursor.
+    Resume
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct EvictChan {
+    pub present: bool
+    pub top: u64
+    pub held: u64
+    /// Highest offset ever handed out on this channel; unlike `top` it outlives an eviction.
+    pub issued: u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct EvictSub {
+    /// `EVICT_NOBODY` before the first subscription.
+    pub ch: u64
+    pub live: bool
+    pub cursor: u64
+    /// Publications on `ch` since it left.
+    pub missed: u64
+}
+
+@derive(Eq, Hash, Show)
+priv struct EvictState {
+    pub c0: EvictChan
+    pub c1: EvictChan
+    pub c2: EvictChan
+    /// The channel published to last. With room for two, the other one present is the longest idle.
+    pub newest: u64
+    /// The channel in the map's first slot when the map is full, since eviction scans in slot order.
+    pub first: u64
+    pub evicted_top: u64
+    pub sub: EvictSub
+    pub room_broken: bool
+    pub offset_broken: bool
+    pub choice_broken: bool
+    pub delivery_broken: bool
+}
+
+/// A defect put back by tampering with the broker just before the real call.
+@derive(Copy, Eq, Show)
+priv enum EvictBug {
+    None
+    /// A channel that comes back does not know what was evicted before.
+    PublishForgetsTop
+    /// `recover` does not know what was evicted before.
+    RecoverForgetsTop
+    /// The busiest channel goes instead of the longest idle one.
+    EvictNewest
+    /// The limit is one channel too high.
+    ExtraRoom
+}
+
+@derive(Copy)
+priv struct EvictModel {
+    pub bug: EvictBug
+}
+
+priv fn evict_channel(ch: u64) -> str {
+    "c${ch}"
+}
+
+priv fn EvictState.chan(s: EvictState, ch: u64) -> EvictChan {
+    match ch {
+        0 => s.c0
+        1 => s.c1
+        _ => s.c2
+    }
+}
+
+priv fn EvictState.present_count(s: EvictState) -> u64 {
+    let n: u64 = 0
+    for ch in 0u64..3u64 {
+        if s.chan(ch).present {
+            n += 1u64
+        }
+    }
+    n
+}
+
+/// The channel that must make way for a publish to `ch`, or `EVICT_NOBODY`.
+priv fn EvictState.victim(s: EvictState, ch: u64) -> u64 {
+    if s.chan(ch).present || s.present_count() < EVICT_ROOM {
+        return EVICT_NOBODY
+    }
+    for v in 0u64..3u64 {
+        if s.chan(v).present && v != s.newest {
+            return v
+        }
+    }
+    EVICT_NOBODY
+}
+
+/// The offset the next publish to `ch` would follow.
+priv fn EvictState.base(s: EvictState, ch: u64) -> u64 {
+    let v = s.victim(ch)
+    if s.chan(ch).present {
+        s.chan(ch).top
+    } else if v == EVICT_NOBODY {
+        s.evicted_top
+    } else {
+        std.num.max<u64>(s.evicted_top, s.chan(v).top)
+    }
+}
+
+priv fn evict_insert(mut b: Broker, s: EvictState, ch: u64) {
+    let c = s.chan(ch)
+    if !c.present {
+        return
+    }
+    let st = ChannelStream { top_offset: c.top, history: [], touched: if ch == s.newest { 2u64 } else { 1u64 } }
+    for off in c.top - c.held + 1u64..c.top + 1u64 {
+        st.history.push(Publication { offset: off, event: "e", data_json: broker_payload(ch, off), time_ms: 0i64 })
+    }
+    b.channels.insert(evict_channel(ch), st)
+}
+
+priv fn evict_rebuild(s: EvictState) -> Broker needs { std.sys.Random } fails { std.sys.IoError, cache.Error } {
+    let b = Broker.new(broker_epoch(0u64), EVICT_KEEP, EVICT_ROOM)?
+    if s.first != EVICT_NOBODY {
+        evict_insert(mut b, s, s.first)
+    }
+    for ch in 0u64..3u64 {
+        if ch != s.first {
+            evict_insert(mut b, s, ch)
+        }
+    }
+    b.ticks = 2u64
+    b.evicted_top = s.evicted_top
+    b
+}
+
+priv fn evict_read_chan(b: Broker, ch: u64, issued: u64) -> EvictChan {
+    if b.channels.get_view(evict_channel(ch)) is .Some(st) {
+        return EvictChan { present: true, top: st.top_offset, held: st.history.len(), issued: issued }
+    }
+    EvictChan { present: false, top: 0u64, held: 0u64, issued: issued }
+}
+
+priv fn evict_history_ok(b: Broker, ch: u64) -> bool {
+    let .Some(st) = b.channels.get_view(evict_channel(ch)) else { return true }
+    let held = st.history.len()
+    held >= 1u64 && held <= EVICT_KEEP * 2u64 && broker_run_is(st.history.view_of(), ch, st.top_offset - held + 1u64, st.top_offset)
+}
+
+priv fn evict_publish(m: EvictModel, mut b: Broker, s: EvictState, ch: u64) -> EvictState {
+    if m.bug == .PublishForgetsTop {
+        b.evicted_top = 0u64
+    }
+    if m.bug == .ExtraRoom {
+        b.max_channels = EVICT_ROOM + 1u64
+    }
+    if m.bug == .EvictNewest && s.newest != EVICT_NOBODY {
+        let st = b.channels.remove(evict_channel(s.newest)) ?? ChannelStream { top_offset: 0u64, history: [] }
+        st.touched = 0u64
+        b.channels.insert(evict_channel(s.newest), st)
+    }
+    let victim = s.victim(ch)
+    let r = b.publish_at(PublishInput { channel: evict_channel(ch), event: "e", data_json: broker_payload(ch, s.base(ch) + 1u64) }, 0i64)
+    let off = r.pos.offset
+    let next = s.clone()
+    // Never an offset this channel has used, and exactly the next one after everything it may follow.
+    next.offset_broken = r.suppressed || off <= s.chan(ch).issued || off != s.base(ch) + 1u64
+    next.c0 = evict_read_chan(b, 0u64, if ch == 0u64 { off } else { s.c0.issued })
+    next.c1 = evict_read_chan(b, 1u64, if ch == 1u64 { off } else { s.c1.issued })
+    next.c2 = evict_read_chan(b, 2u64, if ch == 2u64 { off } else { s.c2.issued })
+    next.newest = ch
+    next.evicted_top = b.evicted_top
+    next.first = EVICT_NOBODY
+    if b.channels.len() == EVICT_ROOM {
+        for v in 0u64..3u64 {
+            if b.channels.keys_view()[0] == evict_channel(v) {
+                next.first = v
+            }
+        }
+    }
+    next.room_broken = b.channels.len() > EVICT_ROOM || !next.chan(ch).present
+    for v in 0u64..3u64 {
+        // A bystander keeps its stream untouched unless it was the longest idle and room was needed.
+        let left_alone = next.chan(v) == s.chan(v)
+        let gone = s.chan(v).present && !next.chan(v).present
+        if v != ch && (if v == victim { !gone } else { !left_alone }) || !evict_history_ok(b, v) {
+            next.choice_broken = true
+        }
+    }
+    if s.sub.ch == ch {
+        if s.sub.live {
+            next.delivery_broken = off <= s.sub.cursor
+            next.sub.cursor = off
+        } else {
+            next.sub.missed += 1u64
+        }
+    }
+    next
+}
+
+/// Joins `ch` after `since`. `missed` is how much a returning subscriber is owed, `.None` for a new one.
+priv fn evict_join(m: EvictModel, mut b: Broker, s: EvictState, ch: u64, since: u64, missed: Option<u64>) -> EvictState {
+    if m.bug == .RecoverForgetsTop {
+        b.evicted_top = 0u64
+    }
+    let r = b.recover(evict_channel(ch), since, broker_epoch(0u64))
+    let c = s.chan(ch)
+    let got = r.pubs.len()
+    let top = if c.present { c.top } else { s.evicted_top }
+    let oldest = top - c.held + 1u64
+    let from = std.num.max<u64>(oldest, since + 1u64)
+    // A position behind the cursor would make the hub announce a restart that never happened.
+    let ok = !r.epoch_mismatch && r.pos.offset == top && top >= since && broker_run_is(r.pubs.view_of(), ch, from, top)
+    if missed is .Some(n) && since > 0u64 {
+        // Anything lost is owned up to; a false alarm is allowed only where the history has a hole.
+        ok = ok && got <= n && (!r.recovered || got == n) && (r.recovered || since + 1u64 < oldest)
+    }
+    let next = s.clone()
+    next.delivery_broken = !ok
+    next.sub = EvictSub { ch: ch, live: true, cursor: r.pos.offset, missed: 0u64 }
+    next
+}
+
+priv fn evict_step(m: EvictModel, s: EvictState, a: EvictAct) -> EvictState needs { std.sys.Random } fails { std.sys.IoError, cache.Error } {
+    if a == .Leave {
+        let next = s.clone()
+        next.sub.live = false
+        return next
+    }
+    let b = evict_rebuild(s)?
+    match a {
+        .Publish { ch } => evict_publish(m, mut b, s, ch)
+        .Subscribe { ch } => evict_join(m, mut b, s, ch, 0u64, .None)
+        .Resume => evict_join(m, mut b, s, s.sub.ch, s.sub.cursor, .Some(s.sub.missed))
+        .Leave => s.clone()
+    }
+}
+
+impl verify.Named<EvictAct> for EvictModel {
+    fn action_name(_m: EvictModel, a: EvictAct) -> str {
+        match a {
+            .Publish { ch } => "publish_${ch}"
+            .Subscribe { ch } => "subscribe_${ch}"
+            .Leave => "leave"
+            .Resume => "resume"
+        }
+    }
+}
+
+impl verify.Model<EvictState, EvictAct> for EvictModel {
+    fn init(_m: EvictModel, mut out: Vec<EvictState>) {
+        let empty = EvictChan { present: false, top: 0u64, held: 0u64, issued: 0u64 }
+        out.push(EvictState {
+            c0: empty,
+            c1: empty,
+            c2: empty,
+            newest: EVICT_NOBODY,
+            first: EVICT_NOBODY,
+            evicted_top: 0u64,
+            sub: EvictSub { ch: EVICT_NOBODY, live: false, cursor: 0u64, missed: 0u64 },
+            room_broken: false,
+            offset_broken: false,
+            choice_broken: false,
+            delivery_broken: false,
+        })
+    }
+
+    fn actions(_m: EvictModel, s: EvictState, mut out: Vec<EvictAct>) {
+        for ch in 0u64..3u64 {
+            if s.base(ch) < EVICT_MAX_TOP {
+                out.push(.Publish { ch: ch })
+            }
+            if !s.sub.live {
+                out.push(.Subscribe { ch: ch })
+            }
+        }
+        if s.sub.live {
+            out.push(.Leave)
+        } else if s.sub.ch != EVICT_NOBODY {
+            out.push(.Resume)
+        }
+    }
+
+    fn step(m: EvictModel, s: EvictState, a: EvictAct) -> Option<EvictState> {
+        provide { std.sys.Random.Fixed } {
+            (try evict_step(m, s, a)).ok()
+        }
+    }
+
+    fn check(_m: EvictModel, s: EvictState, mut bad: Vec<verify.FailureId>) {
+        if s.room_broken {
+            bad.push(verify.FailureId.invariant("room", .Custom("more_channels_than_max")))
+        }
+        if s.offset_broken {
+            bad.push(verify.FailureId.invariant("offset", .Custom("offset_reused_or_skipped")))
+        }
+        if s.choice_broken {
+            bad.push(verify.FailureId.invariant("choice", .Custom("evicted_a_channel_still_in_use")))
+        }
+        if s.delivery_broken {
+            bad.push(verify.FailureId.invariant("delivery", .Custom("silent_loss_or_replay")))
+        }
+    }
+}
+
+test "pkg/verify proves Broker eviction keeps its limit, drops only the longest idle channel, never reuses an offset and never loses events silently" {
+    let sp = verify.spec<EvictModel, EvictState, EvictAct>(EvictModel { bug: .None })
+    let res = sp.explore(verify.ExploreOptions { name: "broker_evict", deadlock: true, max_states: .Some(200000u64) })
+    assert res.is_exhausted() && res.states_len() >= 20000u64
+}
+
+priv fn evict_mutant(bug: EvictBug, op: str, why: str) -> verify.BreakVerdict {
+    let sp = verify.spec<EvictModel, EvictState, EvictAct>(EvictModel { bug: bug })
+    let found = sp.try_explore(verify.ExploreOptions { name: "broker_evict", max_states: .Some(200000u64) })
+    verify.breaks(std.text.show(bug), found.verdict, op: .Some(op.clone()), kind: .Some(.Custom(why.clone())))
+}
+
+test "the eviction model catches a reused offset, a hidden gap, a wrong victim and a limit off by one" {
+    verify.assert_all_break([
+        evict_mutant(.PublishForgetsTop, "offset", "offset_reused_or_skipped"),
+        evict_mutant(.RecoverForgetsTop, "delivery", "silent_loss_or_replay"),
+        evict_mutant(.EvictNewest, "choice", "evicted_a_channel_still_in_use"),
+        evict_mutant(.ExtraRoom, "room", "more_channels_than_max"),
+    ])
 }
 
 test "Broker publish, NUL-keyed W-TinyLFU idempotency, epoch mismatch rejection, and cursor recovery" {
@@ -114,8 +654,12 @@ test "Broker publish, NUL-keyed W-TinyLFU idempotency, epoch mismatch rejection,
         let bad_epoch = b.recover("thread:t1", 1u64, "old-epoch-0")
         assert !bad_epoch.recovered && bad_epoch.epoch_mismatch
 
-        let sse = format_publications_sse(rec.pubs.view_of(), "epoch-boot-1")
-        assert sse.contains("id: 2\nevent: text_delta")
-        assert sse.contains("id: 3\nevent: turn_finished")
+        // Offsets 1..=6 fit under twice the history size; the seventh trims back to the newest three.
+        for i in 4u64..8u64 {
+            assert b.publish(PublishInput { channel: "thread:t1", event: "e", data_json: "{}" }).pos.offset == i
+        }
+        let gap = b.recover("thread:t1", 1u64, "epoch-boot-1")
+        assert !gap.recovered && gap.pos.offset == 7u64
+        assert gap.pubs.len() == 4u64 && gap.pubs[0].offset == 4u64 && gap.pubs[3].offset == 7u64
     }
 }

@@ -1,0 +1,149 @@
+/// Turns that run in an external coding agent (Claude CLI or an ACP agent) instead of Falq's own loop.
+namespace falq
+
+/// Reports a turn as aborted once `POST /threads/{id}/abort` has marked its durable row.
+pub layer SqliteTurnAbort(
+    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    op_id: str,
+): agent.TurnAbort needs { std.sys.Fs } {
+    fn requested() -> bool {
+        std.sync.Shared.with_mutex<store.Store, bool>(db_ref, { mut s =>
+            try {
+                s.get_turn_by_op_id(op_id)? is .Some(t) && t.phase == "cancelled"
+            } catch {
+                // A failed read is not a request to stop; the turn still ends at its own deadline.
+                err => {
+                    let _ = err
+                    false
+                }
+            }
+        })
+    }
+}
+
+pub struct ExternalTurn {
+    pub harness: str
+    pub thread_id: str
+    pub turn_id: str = ""
+    pub cwd: str
+    /// Where the harness runs; `local` is this machine.
+    pub machine_id: str = "local"
+    /// `.None` for a turn on a thread that was never saved.
+    pub thread: Option<store.ThreadRow>
+    pub op_id: str
+    pub prompt: str
+    pub model: str
+    pub interaction_mode: str
+    /// ACP agents only: the Claude CLI takes neither these nor `config_overrides`.
+    pub attachments: Vec<agent.Attachment> = []
+    pub config_overrides: Map<str, str> = Map.new()
+    pub config: store.Config = store.Config.default_config()
+    /// The environment captured at startup, for harnesses on this machine; see `FalqRuntime.base_child_env`.
+    pub base_env: Vec<str> = []
+}
+
+pub fn is_external_harness(harness: str, cfg: store.Config = store.Config.default_config()) -> bool {
+    if harness.is_empty() || harness == "adk" {
+        return false
+    }
+    cfg.resolve_harness(harness) is .Some(_)
+}
+
+/// Runs `t` in its harness, streaming into the thread's event hub (with live secret redaction),
+/// and remembers the provider session so the next turn resumes it.
+pub fn run_external_turn(
+    t: ExternalTurn,
+    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
+    scrubber: std.sync.Shared<std.sync.Mutex<agent.SecretScrubber>>,
+) -> agent.TurnOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.SseHub, agent.LiveFanout, agent.AcpSessions, agent.McpTools, agent.TurnControl, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpTerminalBridge } fails { agent.LlmError } {
+    let session_id = if t.thread is .Some(row) { agent.get_provider_session(row.provider_session_ids_json, t.harness) ?? "" } else { "" }
+    let is_remote = !t.machine_id.is_empty() && t.machine_id != "local"
+    let full_access = t.thread is .Some(row) && store.RuntimeMode.parse(row.runtime_mode) == .Some(.FullAccess)
+    let is_plan = store.InteractionMode.parse(t.interaction_mode) == .Some(.Plan)
+    let resolved = t.config.resolve_harness(t.harness)
+    let res = provide { agent.RedactingEventSink(t.thread_id.clone(), hub, scrubber), SqliteTurnAbort(db_ref, t.op_id.clone()) } {
+        if is_remote {
+            require_remote_harness(t, resolved)?
+        }
+        if agent.acp_launch_from_config(t.harness, t.cwd, t.config) is .Some(launch) {
+            let req = agent.AcpTurnRequest {
+                thread_id: t.thread_id.clone(),
+                harness: t.harness.clone(),
+                launch: launch,
+                prompt: t.prompt.clone(),
+                session_id: session_id,
+                model: t.model.clone(),
+                interaction_mode: t.interaction_mode.clone(),
+                auto_approve: full_access && !is_plan,
+                interactive_confirm: !full_access && !is_plan,
+                // The configured MCP servers name this machine's programs and secrets, so another machine gets none.
+                mcp_servers_json: if is_remote { "[]" } else { agent.McpTools.acp_servers_json() },
+                config_overrides: t.config_overrides.clone(),
+                attachments: t.attachments.clone(),
+                base_env: t.base_env.clone(),
+            }
+            if is_remote {
+                agent.run_remote_acp_turn(t.machine_id, req)?
+            } else {
+                agent.run_acp_turn_with_terminals(req)?
+            }
+        } else {
+            let prog = if resolved is .Some(h) && !h.command.is_empty() { h.command.clone() } else { "claude" }
+            let extra = if resolved is .Some(h) { h.args.clone() } else { [] }
+            let req = agent.ClaudeRunRequest {
+                prompt: t.prompt.clone(),
+                session_id: session_id,
+                cwd: t.cwd.clone(),
+                model: t.model.clone(),
+                program: prog,
+                extra_args: extra,
+                interaction_mode: if t.interaction_mode.is_empty() { "default" } else { t.interaction_mode.clone() },
+                full_access: full_access,
+                base_env: t.base_env.clone(),
+            }
+            if is_remote {
+                agent.run_remote_claude_cli(t.machine_id, req, resolved)?
+            } else {
+                agent.run_claude_cli(req, resolved)?
+            }
+        }
+    }
+    if !res.provider_session_id.is_empty() {
+        remember_provider_session(db_ref, t.thread_id, t.harness, res.provider_session_id)
+    }
+    agent.TurnOutcome { text: res.text, steps: 1u64, usage: res.usage, messages: [] }
+}
+
+/// Refuses a turn on another machine that its harness may not, or cannot now, run on.
+priv fn require_remote_harness(t: ExternalTurn, h: Option<store.HarnessConfig>) needs { agent.NodeTunnel } fails { agent.LlmError } {
+    if h is .Some(cfg) && cfg.location == "local" {
+        fail agent.LlmError { status: 0u64, message: "harness '${t.harness}' is configured to run only on the primary (location = \"local\"); this thread belongs to machine '${t.machine_id}'" }
+    }
+    if !agent.NodeTunnel.is_attached(t.machine_id) {
+        fail agent.LlmError { status: 0u64, message: "machine '${t.machine_id}' is offline: harness '${t.harness}' needs its reverse tunnel" }
+    }
+}
+
+/// Stores the harness and its session on the thread. If the write fails the finished turn still
+/// stands, and the next one starts a fresh provider session.
+priv fn remember_provider_session(
+    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    thread_id: str,
+    harness: str,
+    session_id: str,
+) needs { std.sys.Fs, std.sys.Clock } {
+    std.sync.Shared.with_mutex<store.Store, ()>(db_ref, { mut s =>
+        try {
+            if s.get_thread(thread_id)? is .Some(row) {
+                row.harness = harness.clone()
+                row.provider_session_ids_json = agent.set_provider_session(row.provider_session_ids_json, harness, session_id)
+                s.upsert_thread(row)?
+            }
+        } catch {
+            err => {
+                let _ = err
+            }
+        }
+    })
+}

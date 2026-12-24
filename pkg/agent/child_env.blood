@@ -1,0 +1,142 @@
+// Allowlisted child-process environment construction.
+//
+// Prevents server secrets (`FALQ_VAULT_KEY`, `FALQ_JWT_SECRET`, `FALQ_ACCESS_KEY`,
+// provider API keys, cloud tokens) from leaking into agent `bash`, PTY, routine,
+// remote node, or external harness child processes.
+namespace agent
+
+/// Canonical allowlist of environment variable names safe to forward to child processes.
+pub fn safe_child_env_keys() -> Vec<str> {
+    [
+        "HOME",
+        "PATH",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "TERM",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TMPDIR",
+        "XDG_RUNTIME_DIR",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "NO_COLOR",
+        "COLORTERM",
+        "EDITOR",
+        "VISUAL",
+    ]
+}
+
+priv fn valid_env_key(key: str) -> bool {
+    if key.is_empty() {
+        return false
+    }
+    for b in std.bytes.of_str(key) {
+        if b == 0u8 || b == 61u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_env_value(val: str) -> bool {
+    for b in std.bytes.of_str(val) {
+        if b == 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn upsert_env_pair(mut pairs: Vec<(str, str)>, key: str, value: str) {
+    if !valid_env_key(key) || !valid_env_value(value) {
+        return
+    }
+    for i in 0u64..pairs.len() {
+        if pairs[i].0 == key {
+            pairs[i] = (key.clone(), value.clone())
+            return
+        }
+    }
+    pairs.push((key.clone(), value.clone()))
+}
+
+/// Parse `"KEY=VALUE"` entries into `(key, value)` pairs, ignoring malformed items.
+pub fn parse_env_entries(raw: [str]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for entry in raw {
+        let parsed: Option<std.text.Pair> = try {
+            .Some(std.text.split_once(entry, "=")?)
+        } catch {
+            std.NotFound {} => .None
+        }
+        if parsed is .Some(pair) {
+            upsert_env_pair(mut out, pair.before, pair.after)
+        }
+    }
+    out
+}
+
+/// Build an allowlisted child environment as `(key, value)` pairs, with `extra` overlaid last.
+pub fn sanitized_child_env_pairs(extra: Vec<(str, str)> = []) -> Vec<(str, str)> needs { std.sys.Env } {
+    let keys = safe_child_env_keys()
+    let out: Vec<(str, str)> = Vec.with_capacity(keys.len() + extra.len())
+    for key in keys {
+        if std.sys.Env.var(key) is .Some(v) && valid_env_value(v) {
+            out.push((key.clone(), v))
+        }
+    }
+    for pair in extra {
+        upsert_env_pair(mut out, pair.0, pair.1)
+    }
+    out
+}
+
+/// Build an allowlisted `"KEY=VALUE"` environment vector for `std.sys.Command.env = .Some(...)`.
+pub fn sanitized_child_env(extra: Vec<(str, str)> = []) -> Vec<str> needs { std.sys.Env } {
+    let pairs = sanitized_child_env_pairs(extra)
+    let out: Vec<str> = Vec.with_capacity(pairs.len())
+    for pair in pairs {
+        out.push("${pair.0}=${pair.1}")
+    }
+    out
+}
+
+/// Build an allowlisted `pty.EnvPolicy.Clear(...)` for `pty.SpawnOptions.env`.
+pub fn sanitized_pty_env(extra: Vec<(str, str)> = []) -> pty.EnvPolicy needs { std.sys.Env } {
+    pty.EnvPolicy.Clear(sanitized_child_env_pairs(extra))
+}
+
+/// Pure `pty.EnvPolicy.Clear(...)` built from a startup-captured `base` allowlisted env + `extra`.
+pub fn sanitized_pty_env_from(base: [str], extra: [str] = []) -> pty.EnvPolicy {
+    pty.EnvPolicy.Clear(parse_env_entries(merge_child_env(base, extra).view_of()))
+}
+
+/// Pure child-env merge for parallel worker threads that already hold a startup-captured `base`
+/// allowlisted environment: keeps only allowlisted keys from `base` and overlays `overrides`.
+pub fn merge_child_env(base: [str], overrides: [str] = []) -> Vec<str> {
+    let allow = safe_child_env_keys()
+    let pairs: Vec<(str, str)> = []
+    for p in parse_env_entries(base) {
+        if allow.contains(p.0) {
+            upsert_env_pair(mut pairs, p.0, p.1)
+        }
+    }
+    for p in parse_env_entries(overrides) {
+        upsert_env_pair(mut pairs, p.0, p.1)
+    }
+    let has_path = false
+    for p in pairs {
+        if p.0 == "PATH" { has_path = true }
+    }
+    if !has_path {
+        pairs.push(("PATH", "/usr/local/bin:/usr/bin:/bin"))
+    }
+    let out: Vec<str> = Vec.with_capacity(pairs.len())
+    for p in pairs {
+        out.push("${p.0}=${p.1}")
+    }
+    out
+}

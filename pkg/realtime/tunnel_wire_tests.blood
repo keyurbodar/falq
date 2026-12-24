@@ -1,0 +1,119 @@
+namespace realtime
+
+/// Bytes no text encoding carries unescaped: NUL, invalid UTF-8 and a lone continuation byte.
+priv const RAW: [u8; 4] = [0x00u8, 0xFFu8, 0x80u8, 0xFEu8]
+
+/// Every `TunnelMsg` variant at least once, with the edge values of its fields.
+priv fn every_msg() -> Vec<TunnelMsg> {
+    [
+        .RpcRequest { request: TunnelRpcRequest { method: TUNNEL_METHOD_TOOL_EXEC, params_json: "{\"name\":\"bash\"}" } },
+        .RpcReply { reply: TunnelRpcReply { ok: true, result_json: "{\"é\":1}" } },
+        .RpcReply { reply: TunnelRpcReply { ok: false, error: "no \"such\" tool" } },
+        .PtyOpen { open: TunnelPtyOpen { cwd: "/srv", rows: 40u64, cols: 120u64 } },
+        .PtyInput { data: RAW.to_vec() },
+        .PtyInput { data: [] },
+        .PtyOutput { data: RAW.to_vec() },
+        .PtyResize { size: TunnelPtySize { rows: 50u64, cols: std.u64.MAX } },
+        .PtySignal { name: "SIGINT" },
+        .PtyClose { reason: "exited" },
+        .ProcOpen { open: TunnelProcOpen { program: "/bin/sh", args: ["-c", "echo \"$$A\"", ""], cwd: "sub", env: ["A=b=c"] } },
+        .ProcOpen { open: TunnelProcOpen { program: "cat" } },
+        .ProcStdin { data: RAW.to_vec() },
+        .ProcEof,
+        .ProcStdout { data: RAW.to_vec(), is_stderr: true },
+        .ProcStdout { data: RAW.to_vec(), is_stderr: false },
+        .ProcKill { reason: "user" },
+        .ProcExit { exit: TunnelProcExit { code: 0i64, reason: "exited" } },
+        .ProcExit { exit: TunnelProcExit { code: std.i64.MIN, reason: "killed by signal 9" } },
+        .Ping,
+        .Pong,
+    ]
+}
+
+priv fn is_refused(raw: [u8]) -> bool {
+    let res: Result<(u64, TunnelMsg), TunnelWireError> = try decode_tunnel_cbor(raw)
+    res.is_err()
+}
+
+test "CBOR tunnel frames round-trip all 16 message kinds, raw bytes included" {
+    let tags: Set<u64> = Set.new()
+    for msg in every_msg() {
+        tags.insert(tunnel_tag(msg))
+        for stream_id in [0u64, 1u64, 23u64, 24u64, 65536u64, std.u64.MAX] {
+            let (sid, back) = decode_tunnel_cbor(encode_tunnel_cbor(stream_id, msg).view_of())?
+            assert sid == stream_id && back == msg
+        }
+    }
+    assert tags.len() == 16u64
+}
+
+test "a CBOR tunnel frame is a versioned array holding stream bytes as a native byte string" {
+    assert encode_tunnel_cbor(3u64, .PtyInput { data: RAW.to_vec() }) == [0x84u8, 0x01u8, 0x03u8, 0x03u8, 0x44u8, 0x00u8, 0xFFu8, 0x80u8, 0xFEu8]
+    assert encode_tunnel_cbor(0u64, .Ping) == [0x83u8, 0x01u8, 0x00u8, 0x0Eu8]
+}
+
+priv fn stream_bytes(len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0u64..len {
+        out.push((i % 256u64).to_u8())
+    }
+    out
+}
+
+test "CBOR stream frames add at most 12 bytes to the data" {
+    // Payload bytes, frame bytes.
+    let sizes: Vec<(u64, u64)> = [(4u64, 9u64), (64u64, 70u64), (4096u64, 4103u64), (65536u64, 65545u64)]
+    for (len, frame_len) in sizes {
+        let data = stream_bytes(len)
+        for msg in [TunnelMsg.PtyInput { data: data.clone() }, .PtyOutput { data: data.clone() }, .ProcStdin { data: data.clone() }, .ProcStdout { data: data.clone(), is_stderr: false }] {
+            assert encode_tunnel_cbor(3u64, msg).len() <= len + 12u64
+        }
+        assert (len, encode_tunnel_cbor(3u64, .PtyOutput { data: data }).len()) == (len, frame_len)
+    }
+}
+
+test "CBOR tunnel decoding refuses every truncation and any trailing byte" {
+    for msg in every_msg() {
+        let raw = encode_tunnel_cbor(300u64, msg)
+        for end in 0u64..raw.len() {
+            assert is_refused(raw.view_of()[0u64..end])
+        }
+        raw.push(0u8)
+        assert is_refused(raw.view_of())
+    }
+}
+
+test "CBOR tunnel decoding refuses other versions, tags, types, layouts and oversized claims" {
+    let bad: Vec<Vec<u8>> = [
+        // Not an array, a JSON text frame, version 2, tag 16, a ping with a field, a pty.input without one.
+        [0xA0u8],
+        std.bytes.of_str("{\"stream_id\":1,\"kind\":\"ping\"}"),
+        [0x83u8, 0x02u8, 0x00u8, 0x0Eu8],
+        [0x83u8, 0x01u8, 0x00u8, 0x10u8],
+        [0x84u8, 0x01u8, 0x00u8, 0x0Eu8, 0x00u8],
+        [0x83u8, 0x01u8, 0x01u8, 0x03u8],
+        // pty.input with text for bytes, pty.signal with invalid UTF-8, a negative stream id.
+        [0x84u8, 0x01u8, 0x01u8, 0x03u8, 0x61u8, 0x61u8],
+        [0x84u8, 0x01u8, 0x01u8, 0x06u8, 0x61u8, 0xFFu8],
+        [0x83u8, 0x01u8, 0x20u8, 0x0Eu8],
+        // Indefinite array, indefinite byte string, non-shortest stream id.
+        [0x9Fu8, 0x01u8, 0x00u8, 0x0Eu8, 0xFFu8],
+        [0x84u8, 0x01u8, 0x01u8, 0x03u8, 0x5Fu8, 0x41u8, 0x61u8, 0xFFu8],
+        [0x83u8, 0x01u8, 0x18u8, 0x00u8, 0x0Eu8],
+        // A byte string, an argument list and a frame that claim 2^64-1 items.
+        [0x84u8, 0x01u8, 0x01u8, 0x03u8, 0x5Bu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8],
+        [0x87u8, 0x01u8, 0x01u8, 0x08u8, 0x61u8, 0x61u8, 0x9Bu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8],
+        [0x9Bu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8],
+        // Arrays nested where the argument list holds text.
+        [0x87u8, 0x01u8, 0x01u8, 0x08u8, 0x61u8, 0x61u8, 0x81u8, 0x81u8, 0x81u8, 0x80u8, 0x60u8, 0x80u8],
+    ]
+    for raw in bad {
+        assert is_refused(raw.view_of())
+    }
+    let nested: Vec<u8> = []
+    for _ in 0u64..100000u64 {
+        nested.push(0x81u8)
+    }
+    assert is_refused(nested.view_of())
+    assert is_refused(encode_tunnel_cbor(1u64, .PtyInput { data: stream_bytes(TUNNEL_MAX_FRAME_BYTES) }).view_of())
+}

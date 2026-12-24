@@ -4,15 +4,33 @@ Package {
     deps: [
         Dep { name: "durable" }
         Dep { name: "realtime", caps: [.Clock, .Random] }
-        Dep { name: "store", caps: [.Clock, .Fs, .Env, .Random, .Stdio], allow_ffi: true }
+        Dep { name: "store", caps: [.Clock, .Fs, .Env, .Random, .Stdio, .Process, .Scheduler], allow_ffi: true }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "cache", source: .Blood }
         Dep { name: "jsonrpc", source: .Blood }
         Dep { name: "decimal", source: .Blood }
         Dep { name: "ansi", source: .Blood }
         Dep { name: "vt", source: .Blood, caps: [.Env] }
-        Dep { name: "schedule", source: .Blood, caps: [.Clock] }
         Dep { name: "regex", source: .Blood }
         Dep { name: "fuzzy", source: .Blood }
+        Dep { name: "yaml", source: .Blood }
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "syntax", source: .Blood }
+        Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
         Dep { name: "pty", source: .Blood, caps: [.Fs, .Process, .Env], allow_ffi: true }
+        Dep { name: "diff", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_diff_abi_version", "blood_diff_lines", "blood_diff_patch", "blood_diff_unified", "blood_differ_free", "blood_differ_lines", "blood_differ_new", "blood_differ_unified", "blood_edit_find", "blood_edit_replace"] }
+        Dep { name: "graph", source: .Blood }
+        Dep { name: "tree_sitter", source: .Blood, caps: [.Random] }
+        Dep { name: "pdf", source: .Blood }
+        Dep { name: "csv", source: .Blood }
+        Dep { name: "md", source: .Blood }
+        Dep { name: "mermaid", source: .Blood }
+        Dep { name: "zip", source: .Blood }
+        Dep { name: "tar", source: .Blood }
+        Dep { name: "brotli", source: .Blood }
+        Dep { name: "lua", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
     ]
 }

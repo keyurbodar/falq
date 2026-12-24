@@ -1,0 +1,166 @@
+/// Pure-Blood streaming delta coalescer: merges bursty `*_delta` frames per `(channel, event, key)` under a byte cap and a time window, while every other event acts as an ordering barrier for its channel.
+namespace realtime
+
+/// Whether `event` names a streaming delta whose payload text may be merged with its neighbours.
+pub fn is_delta_event(event: str) -> bool {
+    event == "text_delta" || event == "thinking_delta" || event == "tool_output_delta"
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct CoalesceConfig {
+    /// A buffer that reaches this many bytes is flushed at once; a delta that would overflow it starts a new frame.
+    pub max_bytes: u64 = 4096u64
+    /// A buffer this old (from its first delta) is flushed.
+    pub window_ns: u64 = 16_000_000u64
+}
+
+@derive(Eq, Hash, Show)
+pub struct CoalesceInput {
+    pub channel: str
+    pub event: str
+    pub key: str = ""
+    /// The delta text for a delta event, the opaque payload otherwise.
+    pub data: str
+}
+
+@derive(Eq, Hash, Show)
+pub struct CoalesceOut {
+    pub channel: str
+    pub event: str
+    pub key: str
+    pub data: str
+    /// How many input frames were merged into this one (1 for a non-delta event).
+    pub frames: u64
+}
+
+@derive(Eq, Hash, Show)
+pub struct PendingDelta {
+    pub channel: str
+    pub event: str
+    pub key: str
+    pub text: str
+    pub first_ns: u64
+    pub frames: u64
+}
+
+@derive(Eq, Hash, Show)
+pub struct DeltaCoalescer {
+    pub config: CoalesceConfig
+    /// At most one buffered delta per channel, in the order the buffers were opened.
+    pub pending: Vec<PendingDelta>
+}
+
+pub fn DeltaCoalescer.new(config: CoalesceConfig) -> DeltaCoalescer {
+    DeltaCoalescer { config: config, pending: [] }
+}
+
+priv fn DeltaCoalescer.find(c: DeltaCoalescer, channel: str) -> Option<u64> {
+    for i in 0u64..c.pending.len() {
+        if c.pending[i].channel == channel {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Whether `channel` holds a buffered delta.
+pub fn DeltaCoalescer.has_pending(c: DeltaCoalescer, channel: str) -> bool {
+    c.find(channel).is_some()
+}
+
+/// Bytes buffered across every channel.
+pub fn DeltaCoalescer.pending_bytes(c: DeltaCoalescer) -> u64 {
+    let total: u64 = 0u64
+    for p in c.pending.view_of() {
+        total += p.text.len()
+    }
+    total
+}
+
+priv fn DeltaCoalescer.is_due(c: DeltaCoalescer, i: u64, now_ns: u64) -> bool {
+    let p = c.pending[i]
+    p.text.len() >= c.config.max_bytes || now_ns.saturating_sub(p.first_ns) >= c.config.window_ns
+}
+
+priv fn DeltaCoalescer.take_into(mut c: DeltaCoalescer, i: u64, mut out: Vec<CoalesceOut>) {
+    let .Some(p) = c.pending.try_remove(i) else { return }
+    out.push(CoalesceOut {
+        channel: p.channel.clone(),
+        event: p.event.clone(),
+        key: p.key.clone(),
+        data: p.text.clone(),
+        frames: p.frames,
+    })
+}
+
+/// Feeds one event in. A non-delta event first flushes its channel's buffer, then passes through, so it never overtakes an earlier delta.
+pub fn DeltaCoalescer.push(mut c: DeltaCoalescer, move ev: CoalesceInput, now_ns: u64) -> Vec<CoalesceOut> {
+    let out: Vec<CoalesceOut> = []
+    let found = c.find(ev.channel)
+    if !is_delta_event(ev.event) {
+        if found is .Some(i) {
+            c.take_into(i, mut out)
+        }
+        out.push(CoalesceOut { channel: ev.channel, event: ev.event, key: ev.key, data: ev.data, frames: 1u64 })
+        return out
+    }
+    if found is .Some(i) {
+        let p = c.pending[i]
+        let fits = p.text.len() + ev.data.len() <= c.config.max_bytes
+        if p.event == ev.event && p.key == ev.key && fits {
+            let merged = c.pending.remove(i) catch { NotFound { .. } => return out }
+            merged.text.push(ev.data)
+            merged.frames += 1u64
+            c.pending.insert(i, move merged) catch { NotFound { .. } => return out }
+            if c.is_due(i, now_ns) {
+                c.take_into(i, mut out)
+            }
+            return out
+        }
+        c.take_into(i, mut out)
+    }
+    c.pending.push(PendingDelta { channel: ev.channel, event: ev.event, key: ev.key, text: ev.data, first_ns: now_ns, frames: 1u64 })
+    let last = c.pending.len() - 1u64
+    if c.is_due(last, now_ns) {
+        c.take_into(last, mut out)
+    }
+    out
+}
+
+/// Flushes every buffer whose window has elapsed by `now_ns`, oldest first.
+pub fn DeltaCoalescer.flush_due(mut c: DeltaCoalescer, now_ns: u64) -> Vec<CoalesceOut> {
+    let out: Vec<CoalesceOut> = []
+    let i: u64 = 0u64
+    while i < c.pending.len() {
+        if c.is_due(i, now_ns) {
+            c.take_into(i, mut out)
+        } else {
+            i += 1u64
+        }
+    }
+    out
+}
+
+/// Flushes every buffer, oldest first.
+pub fn DeltaCoalescer.flush_all(mut c: DeltaCoalescer) -> Vec<CoalesceOut> {
+    let out: Vec<CoalesceOut> = []
+    while !c.pending.is_empty() {
+        c.take_into(0u64, mut out)
+    }
+    out
+}
+
+pub fn bench_delta_coalescer_1k(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        let c = DeltaCoalescer.new(CoalesceConfig {})
+        let flushed: u64 = 0u64
+        for i in 0u64..1000u64 {
+            let out = c.push(CoalesceInput { channel: "thread:t1", event: "text_delta", data: "tok " }, i * 1000u64)
+            flushed += out.len()
+        }
+        flushed += c.flush_all().len()
+        acc = acc.wrapping_add(flushed)
+    }
+    acc
+}

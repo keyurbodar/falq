@@ -43,12 +43,6 @@ priv fn todo_items(a: agent.ToolArgsCursor) -> Vec<store.TodoRow> fails { agent.
 
 // ---- secret redaction ----
 
-/// The key of this install's redaction tags. It is derived from the runtime's own secret, so the
-/// vault's encryption key never leaves the vault.
-priv fn redaction_key(fx: FalqRuntime) -> Vec<u8> {
-    store.derive_master_key_32("falq:redact:${fx.jwt_secret}")
-}
-
 /// Every whole placeholder in `text`, in order.
 priv fn placeholders(text: str) -> Vec<str> {
     let out: Vec<str> = []
@@ -78,16 +72,22 @@ priv fn redact_with(key: [u8], text: str) -> str {
 
 /// `text` as the model may see it. Applying it again changes nothing.
 priv fn redact(fx: FalqRuntime, text: str) -> str {
-    redact_with(redaction_key(fx).view_of(), text)
+    redact_with(fx.redact_key.view_of(), text)
 }
 
-priv fn write_redacted(mut w: std.json.Writer, v: std.json.Value, key: [u8]) {
+priv fn write_redacted(mut w: std.json.Writer, v: std.json.Value, key: [u8], mut changed: bool) {
     match v {
-        .Str { value } => w.str(redact_with(key, value))
+        .Str { value } => {
+            let scrubbed = redact_with(key, value)
+            if scrubbed != value {
+                changed = true
+            }
+            w.str(scrubbed)
+        }
         .List { items } => {
             w.begin_array()
             for i in 0u64..items.len() {
-                write_redacted(mut w, items[i], key)
+                write_redacted(mut w, items[i], key, mut changed)
             }
             w.end_array()
         }
@@ -95,7 +95,7 @@ priv fn write_redacted(mut w: std.json.Writer, v: std.json.Value, key: [u8]) {
             w.begin_object()
             for i in 0u64..std.num.min<u64>(keys.len(), values.len()) {
                 w.key(keys[i])
-                write_redacted(mut w, values[i], key)
+                write_redacted(mut w, values[i], key, mut changed)
             }
             w.end_object()
         }
@@ -116,9 +116,9 @@ priv fn redact_json(fx: FalqRuntime, text: str) -> str {
         return redact(fx, text)
     }
     let w = std.json.Writer.with_capacity(text.len())
-    write_redacted(mut w, v, redaction_key(fx).view_of())
-    let out = w.finish()
-    if out == v.encode() { text.clone() } else { out }
+    let changed = false
+    write_redacted(mut w, v, fx.redact_key.view_of(), mut changed)
+    if changed { w.finish() } else { text.clone() }
 }
 
 /// A placeholder in `after` that stands for a secret in `before`. The model only ever saw the
@@ -411,9 +411,18 @@ priv fn run_rewind(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor)
     if selected.is_empty() {
         return "nothing to rewind: no checkpoint of this turn matches"
     }
-    let res = restore_checkpoints(fx, job.turn_id, a.tool, selected.view_of())
+    // Lease under an ephemeral holder so a file modified via `bash` after `read_file` does not fail
+    // `StaleRead`, then refresh `job.turn_id`'s read stamps on the restored contents.
+    let holder = "rewind:${job.turn_id}:${std.sync.next_unique_id()}"
+    defer std.sync.Shared.with_mutex<durable.FileGuardState, ()>(fx.file_guard) { mut g => g.release_turn(holder) }
+    let res = restore_checkpoints(fx, holder, a.tool, selected.view_of())
     if !res.ok {
         fail tool_error(a.tool, res.error)
+    }
+    std.sync.Shared.with_mutex<durable.FileGuardState, ()>(fx.file_guard) { mut g =>
+        for cp in selected {
+            g.record_read(job.turn_id, file_key(cp.path), durable.content_hash64(cp.before_content))
+        }
     }
     "restored ${names.len()} file(s):\n${std.text.join(names, "\n")}"
 }
@@ -635,6 +644,7 @@ pub layer FalqServerTools(
     job: agent.TurnJob,
     is_remote: bool,
     cwd: str,
+    work_root: str,
 ): agent.ToolRunner needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.SseHub, agent.LiveFanout, agent.ToolRunner, agent.McpTools, WebTools, agent.Embedder } {
     fn execute(call: agent.ToolCall) -> str fails { agent.ToolError } {
         let fx = FalqRuntime.from_cell(cell)
@@ -649,7 +659,7 @@ pub layer FalqServerTools(
             args_json: call.args_json.clone(),
         }
         run_hooks(fx, plugins.view_of(), note)
-        let ran: Result<str, agent.ToolError> = try run_server_tool(fx, cell, job, is_remote, cwd, plugins.view_of(), call)
+        let ran: Result<str, agent.ToolError> = try run_server_tool(fx, cell, job, is_remote, cwd, work_root, plugins.view_of(), call)
         // A tool's own error text can quote what it read.
         let (ok, text) = match ran {
             .Ok(out) => (true, out.clone())
@@ -669,6 +679,7 @@ priv fn run_server_tool(
     job: agent.TurnJob,
     is_remote: bool,
     cwd: str,
+    work_root: str,
     plugins: [agent.PluginManifest],
     call: agent.ToolCall,
 ) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.SseHub, agent.LiveFanout, agent.ToolRunner, agent.McpTools, WebTools, agent.Embedder } fails { agent.ToolError } {
@@ -859,8 +870,9 @@ priv fn run_server_tool(
             store_json: agent.arg_str(a, "store_json", "{}")?,
             catalog: agent.build_codemode_catalog(all_specs.view_of()),
         }
+        let script_root = if is_remote { "" } else { work_root.clone() }
         let res = provide { agent.RedactingEventSink(sink_thread, fx.hub, fx.scrubber), FalqScriptTools(cell, job, is_remote) } {
-            provide { agent.RuntimeTurnControl(fx.turns, fx.db, fx.hub, job.thread_id.clone(), job.turn_id.clone()) } {
+            provide { RootedTools(script_root), agent.RuntimeTurnControl(fx.turns, fx.db, fx.hub, job.thread_id.clone(), job.turn_id.clone()) } {
                 fx.codemode_pool.run_js(req)?
             }
         }
@@ -874,8 +886,9 @@ priv fn run_server_tool(
         } catch {
             std.json.Bad { .. } => fail tool_error(call.name, "invalid json args: 'steps' must be an array of {id, tool, args_json, ...}")
         }
+        let script_root = if is_remote { "" } else { work_root.clone() }
         let res = provide { agent.RedactingEventSink(sink_thread, fx.hub, fx.scrubber), FalqScriptTools(cell, job, is_remote) } {
-            provide { agent.RuntimeTurnControl(fx.turns, fx.db, fx.hub, job.thread_id.clone(), job.turn_id.clone()) } {
+            provide { RootedTools(script_root), agent.RuntimeTurnControl(fx.turns, fx.db, fx.hub, job.thread_id.clone(), job.turn_id.clone()) } {
                 agent.run_codemode_dag(steps.view_of())?
             }
         }

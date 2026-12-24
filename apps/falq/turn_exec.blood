@@ -26,6 +26,7 @@ pub linear struct FalqRuntime {
     pub config_path: str
     pub home_dir: str
     pub base_child_env: Vec<str>
+    pub redact_key: Vec<u8>
     pub scrubber: std.sync.Shared<std.sync.Mutex<agent.SecretScrubber>>
     pub mcp_callers: std.sync.Shared<std.sync.Mutex<Map<u64, (str, str)>>>
     pub oauth_pending: std.sync.Shared<std.sync.Mutex<Map<str, agent.McpOAuthPending>>>
@@ -69,6 +70,7 @@ pub fn FalqRuntime.open(
     let discovery_cache = PromptDiscoveryCache.new()
     let traces = std.sync.Shared.new_mutex<TraceStore>(TraceStore.new())
     let config_shared = std.sync.Shared.new_mutex<store.Config>(config.clone())
+    let redact_key = store.derive_master_key_32("falq:redact:${jwt_secret}")
     set_subagent_limit(subagents, config)
     FalqRuntime {
         db: db.share(),
@@ -88,7 +90,8 @@ pub fn FalqRuntime.open(
         config_path: config_path.clone(),
         home_dir: home_dir.clone(),
         base_child_env: base_child_env.clone(),
-        scrubber: std.sync.Shared.new_mutex<agent.SecretScrubber>(agent.SecretScrubber.new(jwt_secret)),
+        redact_key: redact_key.clone(),
+        scrubber: std.sync.Shared.new_mutex<agent.SecretScrubber>(agent.SecretScrubber.new(redact_key.view_of())),
         mcp_callers: std.sync.Shared.new_mutex<Map<u64, (str, str)>>(Map.new()),
         oauth_pending: std.sync.Shared.new_mutex<Map<str, agent.McpOAuthPending>>(Map.new()),
     }
@@ -119,6 +122,7 @@ pub fn FalqRuntime.share(fx: FalqRuntime) -> FalqRuntime {
         config_path: fx.config_path.clone(),
         home_dir: fx.home_dir.clone(),
         base_child_env: fx.base_child_env.clone(),
+        redact_key: fx.redact_key.clone(),
         scrubber: fx.scrubber.share(),
         mcp_callers: fx.mcp_callers.share(),
         oauth_pending: fx.oauth_pending.share(),
@@ -937,7 +941,6 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob) -> agent.TurnOutcome need
     for ev in history {
         hist_msgs.push(agent.Message { role: ev.author.clone(), content: ev.text.clone() })
     }
-    let shaken = agent.shake_context(hist_msgs.view_of()).messages
     let recalled = if is_subagent { [] } else { recall_memory_hybrid_with_readers(fx.db, fx.readers, fx.vec_cache, job.prompt, 5u64) }
     let discovered = discover_prompt(fx.discovery_cache, cwd, fx.home_dir)
     let skills_block = if discovered.skills_index.is_empty() { "" } else { "\n\n${discovered.skills_index}" }
@@ -973,9 +976,9 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob) -> agent.TurnOutcome need
     } {
         provide { agent.RuntimeTurnControl(fx.turns, fx.db, fx.hub, id, job.turn_id) } {
             provide { MachineTools(if is_remote { machine_id } else { "" }, endpoint, fx.jwt_secret, work_root) } {
-                provide { FalqServerTools(cell, job, is_remote, skills_cwd) } {
+                provide { FalqServerTools(cell, job, is_remote, skills_cwd, work_root) } {
                     provide { RootedTools(work_root), TurnLlm(fx.config_shared, from_config) } {
-                        agent.run_turn_durable_parallel(req, job.turn_id, shaken.view_of())?
+                        agent.run_turn_durable_parallel(req, job.turn_id, hist_msgs.view_of())?
                     }
                 }
             }

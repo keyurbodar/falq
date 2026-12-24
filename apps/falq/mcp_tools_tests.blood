@@ -75,7 +75,7 @@ test "the model finds an external MCP tool with mcp_tool_search and runs it with
         let env_snap = std.sys.Env.snapshot()
         provide { std.tasks.PoolTasks, agent.VaultSecrets(shared, key), http.Client.Stub(http.ClientStubConfig {}), http.Call.FromClient, http.SseHub.Memory(http.SseHubConfig {}), agent.LiveFanout.None, DiscoveringLlm, LocalTools, agent.SilentEventSink, agent.Embedder.None, WebTools.None } {
             provide { agent.McpToolsLive(state, env_snap) } {
-                provide { FalqServerTools(cell, job, false, "") } {
+                provide { FalqServerTools(cell, job, false, "", "") } {
                     let out = agent.run_turn(req, [])?
                     assert out.text == "Oslo: snow" && out.steps == 3u64
 
@@ -227,7 +227,7 @@ test "file tools: a ranged read does not go stale, edits are checkpointed once, 
             http.Client.Stub(http.ClientStubConfig {}),
             FalqApiLive(f.db, resolve_vault_key_bytes(), "jwt", f.hub, f.terms, f.subagents, f.cell),
         } {
-            provide { FalqServerTools(f.cell, job, false, "") } {
+            provide { FalqServerTools(f.cell, job, false, "", "") } {
                 assert run_tool("read_file", "{\"path\":\"${path}\",\"offset\":2,\"limit\":1}") == "    one()\n"
                 // The stamp covers the whole file, so the partial read above is not a stale one.
                 let diff = run_tool("edit_file", "{\"path\":\"${path}\",\"old_str\":\"one()\",\"new_str\":\"uno()\"}")
@@ -277,7 +277,7 @@ test "file tools: generated files need an override, and secrets reach the model 
         let env = "${td.path()}/app.env"
         std.sys.write_text(lock, "a = 1\n")?
         std.sys.write_text(env, "PORT=1\nKEY=${TEST_API_KEY}\n")?
-        provide { FalqServerTools(f.cell, job, false, "") } {
+        provide { FalqServerTools(f.cell, job, false, "", "") } {
             assert run_tool("edit_file", "{\"path\":\"${lock}\",\"old_str\":\"a = 1\",\"new_str\":\"a = 2\"}").contains("lockfile")
             assert run_tool("write_file", "{\"path\":\"${lock}\",\"content\":\"x\"}").contains("lockfile")
             assert turn_checkpoints(f.db, job.turn_id).is_empty() && std.sys.Fs.read_text(lock)? == "a = 1\n"
@@ -373,7 +373,7 @@ test "a close but inexact edit applies, says which lines it took, and undoes fro
             http.Client.Stub(http.ClientStubConfig {}),
             FalqApiLive(f.db, resolve_vault_key_bytes(), "jwt", f.hub, f.terms, f.subagents, f.cell),
         } {
-            provide { FalqServerTools(f.cell, job, false, "") } {
+            provide { FalqServerTools(f.cell, job, false, "", "") } {
                 let diff = run_tool("edit_file", typo)
                 assert diff.contains("+    report(0)") && diff.contains("warning: lines 2-3: old_text was not in the file")
                 assert std.sys.Fs.read_text(path)? == "start\n    report(0)\nend\n"
@@ -400,12 +400,12 @@ test "skills are read from and written to the turn's own directory" {
         let f = ToolFixture.open()?
         defer { f.close() }
         let job = agent.TurnJob { turn_id: "turn:t:skills", thread_id: "t", op_id: "skills", prompt: "" }
-        provide { FalqServerTools(f.cell, job, false, td.path()) } {
+        provide { FalqServerTools(f.cell, job, false, td.path(), "") } {
             assert run_tool("manage_skill", "{\"name\":\"ship\",\"description\":\"d\",\"body\":\"tag it\"}") == "created skill ship"
             assert std.sys.Fs.read_text("${td.path()}/.falq/skills/ship/SKILL.md")?.contains("tag it")
             assert run_tool("read_skill", "{\"name\":\"ship\"}").contains("tag it")
         }
-        provide { FalqServerTools(f.cell, job, false, "") } {
+        provide { FalqServerTools(f.cell, job, false, "", "") } {
             assert run_tool("read_skill", "{\"name\":\"ship\"}").contains("not found")
         }
     }
@@ -421,7 +421,7 @@ test "web tools run on the server, refuse private addresses, and leave other MCP
         provide { agent.McpTools.None, FalqWebToolsLive(cooldowns, "", "") } {
             // A remote thread's web tools do not go to its machine either.
             for is_remote in [false, true] {
-                provide { FalqServerTools(f.cell, job, is_remote, "") } { check_web_tools() }
+                provide { FalqServerTools(f.cell, job, is_remote, "", "") } { check_web_tools() }
                 provide { FalqScriptTools(f.cell, job, is_remote) } {
                     assert run_tool("web_fetch", "{\"url\":\"http://127.0.0.1:9/\"}").contains("private or loopback")
                 }
@@ -444,7 +444,7 @@ priv fn pick_color(
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
     job: agent.TurnJob,
 ) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.SseHub, agent.LiveFanout, agent.ToolRunner, agent.McpTools, agent.Embedder } {
-    provide { WebTools.None, FalqServerTools(cell, job, false, "") } {
+    provide { WebTools.None, FalqServerTools(cell, job, false, "", "") } {
         run_tool("mcp_tool_call", "{\"server\":\"asker\",\"name\":\"pick\"}")
     }
 }

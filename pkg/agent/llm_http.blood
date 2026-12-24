@@ -205,11 +205,6 @@ pub shareable service ExtraToolSpecs default ExtraToolSpecs.None {
 
 pub layer ExtraToolSpecs.None: ExtraToolSpecs {}
 
-/// `specs` without the tools that only reach MCP servers, for a host that has none configured.
-pub fn without_mcp_tools(specs: Vec<ToolSpec>) -> Vec<ToolSpec> {
-    specs.filter { t => !t.name.starts_with("mcp_") }
-}
-
 /// [[stream_with_extra_tools]] with the built-in and MCP tools only.
 pub fn stream_completion(
     endpoint: LlmEndpoint,

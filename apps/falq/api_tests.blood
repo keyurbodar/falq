@@ -697,16 +697,17 @@ test "commands of ACP agents run in the terminal hub and report their output and
             for (command, args, want, code) in runs {
                 let id = agent.AcpTerminalBridge.create(command, args.view_of(), "/tmp").ok() ?? ""
                 assert !id.is_empty()
-                assert (agent.AcpTerminalBridge.wait_for_exit(id, 10_000u64).ok() ?? 999i64) == code
+                assert (agent.AcpTerminalBridge.wait_for_exit(id, 10_000u64).ok() ?? .None) == .Some(code)
                 let (text, cut, exit) = agent.AcpTerminalBridge.output(id).ok() ?? ("no output", true, .None)
                 assert text.trim() == want
                 assert !cut && exit == .Some(code)
                 assert agent.AcpTerminalBridge.release(id).is_ok() && agent.AcpTerminalBridge.output(id).is_err()
             }
             let slow = agent.AcpTerminalBridge.create("sleep", ["30"], "/tmp").ok() ?? ""
-            assert agent.AcpTerminalBridge.wait_for_exit(slow, 50u64).is_err()
+            assert agent.AcpTerminalBridge.wait_for_exit(slow, 50u64) == .Ok(.None)
             assert agent.AcpTerminalBridge.kill(slow).is_ok()
-            assert (agent.AcpTerminalBridge.wait_for_exit(slow, 5_000u64).ok() ?? 0i64) < 0i64
+            let killed_code = (agent.AcpTerminalBridge.wait_for_exit(slow, 5_000u64).ok() ?? .None) ?? 0i64
+            assert killed_code < 0i64
             assert agent.AcpTerminalBridge.release(slow).is_ok() && agent.AcpTerminalBridge.kill(slow).is_err()
         }
     }

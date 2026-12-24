@@ -290,7 +290,7 @@ pub layer HubAcpTerminals(terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHu
         }
     }
 
-    fn wait_for_exit(terminal_id: str, timeout_ms: u64) -> Result<i64, str> {
+    fn wait_for_exit(terminal_id: str, timeout_ms: u64) -> Result<Option<i64>, str> {
         let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
         loop {
             let seen = std.sync.Shared.with_mutex<agent.TerminalHubState, Result<Option<i64>, str>>(terms) { mut st =>
@@ -300,11 +300,11 @@ pub layer HubAcpTerminals(terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHu
             }
             match seen {
                 .Err(why) => return .Err(why.clone())
-                .Ok(.Some(code)) => return .Ok(code)
+                .Ok(.Some(code)) => return .Ok(.Some(code))
                 .Ok(.None) => ()
             }
             if std.sys.Clock.now() >= deadline {
-                return .Err("terminal ${terminal_id} is still running")
+                return .Ok(.None)
             }
             std.sys.Clock.sleep(std.time.millis(5i64))
         }

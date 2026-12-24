@@ -618,8 +618,8 @@ priv layer DynTerminals(state: std.sync.Shared<std.sync.Mutex<DynTerminal>>): Ac
         let killed = std.sync.Shared.with_mutex<DynTerminal, bool>(state, { mut t => t.killed })
         .Ok(("building", killed, if killed { .Some(-9i64) } else { .None }))
     }
-    fn wait_for_exit(_terminal_id: str, _timeout_ms: u64) -> Result<i64, str> {
-        if std.sync.Shared.with_mutex<DynTerminal, bool>(state, { mut t => t.killed }) { .Ok(-9i64) } else { .Err("still running") }
+    fn wait_for_exit(_terminal_id: str, _timeout_ms: u64) -> Result<Option<i64>, str> {
+        if std.sync.Shared.with_mutex<DynTerminal, bool>(state, { mut t => t.killed }) { .Ok(.Some(-9i64)) } else { .Ok(.None) }
     }
     fn kill(terminal_id: str) -> Result<(), str> {
         std.sync.Shared.with_mutex<DynTerminal, ()>(state, { mut t =>

@@ -11,16 +11,9 @@ priv layer LocalTools: agent.ToolRunner needs { std.sys.Fs, std.sys.Process } {
 priv fn llm_endpoints(cfg: store.Config, session_id: str) -> Vec<agent.LlmEndpoint> {
     let out: Vec<agent.LlmEndpoint> = []
     for ep in cfg.resolve_endpoint_chain() {
-        out.push(agent.LlmEndpoint {
-            base_url: ep.base_url.clone(),
-            api_key: ep.api_key.clone(),
-            model: ep.model.clone(),
-            session_header: ep.session_header.clone(),
-            session_id: session_id.clone(),
-            enable_tools: true,
-            provider: agent.LlmProvider.from_kind(ep.kind),
-            pricing_overrides: cfg.pricing.clone(),
-        })
+        let built = agent.endpoint_from_resolved(ep, session_id, cfg.agent.reasoning_effort)
+        built.pricing_overrides = cfg.pricing.clone()
+        out.push(built)
     }
     out
 }

@@ -34,7 +34,7 @@ pub shareable service AcpTerminalBridge default AcpTerminalBridge.None {
     /// What the terminal printed, whether the start of it was dropped, and the exit code once it ended.
     fn output(terminal_id: str) -> Result<(str, bool, Option<i64>), str>
     /// The exit code, or an error when the command still runs after `timeout_ms`.
-    fn wait_for_exit(terminal_id: str, timeout_ms: u64) -> Result<i64, str>
+    fn wait_for_exit(terminal_id: str, timeout_ms: u64) -> Result<Option<i64>, str>
     /// Ends the command; the terminal keeps its output until it is released.
     fn kill(terminal_id: str) -> Result<(), str>
     fn release(terminal_id: str) -> Result<(), str>
@@ -45,7 +45,7 @@ pub layer AcpTerminalBridge.None: AcpTerminalBridge {
     fn is_enabled() -> bool { false }
     fn create(_command: str, _args: [str], _cwd: str) -> Result<str, str> { .Err("terminals are not available") }
     fn output(terminal_id: str) -> Result<(str, bool, Option<i64>), str> { .Err("no terminal ${terminal_id}") }
-    fn wait_for_exit(terminal_id: str, _timeout_ms: u64) -> Result<i64, str> { .Err("no terminal ${terminal_id}") }
+    fn wait_for_exit(terminal_id: str, _timeout_ms: u64) -> Result<Option<i64>, str> { .Err("no terminal ${terminal_id}") }
     fn kill(terminal_id: str) -> Result<(), str> { .Err("no terminal ${terminal_id}") }
     fn release(terminal_id: str) -> Result<(), str> { .Err("no terminal ${terminal_id}") }
 }
@@ -877,11 +877,7 @@ priv fn acp_exit_fields(mut w: std.json.Writer, code: i64) {
 
 /// The exit code of `terminal_id` if it ended within a moment, `.None` while it runs.
 priv fn acp_terminal_exit(terminal_id: str) -> Option<i64> needs { AcpTerminalBridge } fails { jsonrpc.RpcError } {
-    if AcpTerminalBridge.wait_for_exit(terminal_id, ACP_TERMINAL_SLICE_MS) is .Ok(code) {
-        return .Some(code)
-    }
-    // A wait that ran out and one that cannot succeed look alike; the terminal itself tells them apart.
-    acp_bridged<(str, bool, Option<i64>)>(AcpTerminalBridge.output(terminal_id))?.2
+    acp_bridged<Option<i64>>(AcpTerminalBridge.wait_for_exit(terminal_id, ACP_TERMINAL_SLICE_MS))?
 }
 
 priv fn acp_bridged<T>(move res: Result<T, str>) -> T fails { jsonrpc.RpcError } {

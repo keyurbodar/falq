@@ -423,8 +423,9 @@ priv fn mint_node_token(jwt_secret: str, body: MintTokenRequest) -> MintTokenRep
     if body.scope != "node" {
         return MintTokenReply { ok: false, error: "only node-scoped tokens can be minted" }
     }
-    // The tunnel refuses "local", which names this server.
-    if body.subject.trim().is_empty() || body.subject == "local" {
+    let subject = body.subject.trim()
+    // The tunnel refuses "local" (this server) and nodes treat "falq-primary" as the wildcard primary subject.
+    if subject.is_empty() || subject == "local" || subject == "falq-primary" {
         return MintTokenReply { ok: false, error: "subject must be the id of a remote machine" }
     }
     if body.ttl_sec < 1i64 || body.ttl_sec > MAX_NODE_TOKEN_TTL_SEC {
@@ -432,7 +433,7 @@ priv fn mint_node_token(jwt_secret: str, body: MintTokenRequest) -> MintTokenRep
     }
     let now_sec = wall_ms() / 1000i64
     try {
-        let tok = store.mint_falq_jwt(jwt_secret, body.subject, body.scope, now_sec, body.ttl_sec)?
+        let tok = store.mint_falq_jwt(jwt_secret, subject, body.scope, now_sec, body.ttl_sec)?
         MintTokenReply { ok: true, token: tok }
     } catch {
         err => MintTokenReply { ok: false, error: std.text.show(err) }

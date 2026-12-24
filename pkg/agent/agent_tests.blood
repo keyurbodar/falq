@@ -755,8 +755,8 @@ priv layer PluginToolSpecs: ExtraToolSpecs {
     fn specs() -> Vec<ToolSpec> {
         [ToolSpec { name: "plugin__calc__add", description: "Add", params_json: "{\"type\":\"object\"}" }]
     }
-    fn filter_builtin(specs: Vec<ToolSpec>) -> Vec<ToolSpec> {
-        without_mcp_tools(specs)
+    fn filter_builtin(_specs: Vec<ToolSpec>) -> Vec<ToolSpec> {
+        builtin_tool_specs_filtered(ToolSpecFilter { has_mcp: false, is_subagent: false })
     }
 }
 

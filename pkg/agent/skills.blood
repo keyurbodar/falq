@@ -108,7 +108,7 @@ priv fn yaml_str(doc: yaml.Doc, node: yaml.NodeId, key: str) -> Option<str> {
     doc.as_str(target)
 }
 
-priv fn yaml_str_list(doc: yaml.Doc, node: yaml.NodeId, key: str) -> Vec<str> {
+priv fn skill_yaml_str_list(doc: yaml.Doc, node: yaml.NodeId, key: str) -> Vec<str> {
     let out: Vec<str> = []
     let .Some(id) = doc.get(node, key) else { return out }
     let .Some(target) = doc.resolve(id) else { return out }
@@ -178,12 +178,12 @@ pub fn parse_skill_markdown(raw: str, path: str = "", source: str = "") -> Skill
     if yaml_str(doc, root, "hide") is .Some(h) {
         meta.hide = yaml_truthy(h)
     }
-    meta.globs = yaml_str_list(doc, root, "globs")
+    meta.globs = skill_yaml_str_list(doc, root, "globs")
     SkillDoc { meta: meta, body: fm.body }
 }
 
 /// The skill roots in priority order: project dirs, then `extra_dirs`, then home dirs.
-priv fn skill_roots(cwd: str, extra_dirs: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+priv fn skill_roots_with_home(cwd: str, home: str, extra_dirs: Vec<str>) -> Vec<str> {
     let roots: Vec<str> = []
     if !cwd.is_empty() {
         roots.push(std.path.join(cwd, ".falq/skills"))
@@ -195,13 +195,15 @@ priv fn skill_roots(cwd: str, extra_dirs: Vec<str>) -> Vec<str> needs { std.sys.
             roots.push(d.trim())
         }
     }
-    if std.sys.Env.var("HOME") is .Some(home) {
-        if !home.is_empty() {
-            roots.push(std.path.join(home, ".falq/skills"))
-            roots.push(std.path.join(home, ".agents/skills"))
-        }
+    if !home.is_empty() {
+        roots.push(std.path.join(home, ".falq/skills"))
+        roots.push(std.path.join(home, ".agents/skills"))
     }
     roots
+}
+
+priv fn skill_roots(cwd: str, extra_dirs: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+    skill_roots_with_home(cwd, std.sys.Env.var("HOME") ?? "", extra_dirs)
 }
 
 priv fn load_skill_file(path: str, source: str) -> Option<SkillDoc> needs { std.sys.Fs } {
@@ -232,10 +234,10 @@ priv fn skill_files_in(root: str) -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
-priv fn discover_skill_docs(cwd: str, extra_dirs: Vec<str>) -> Vec<SkillDoc> needs { std.sys.Fs, std.sys.Env } {
+priv fn discover_skill_docs_with_home(cwd: str, home: str, extra_dirs: Vec<str>) -> Vec<SkillDoc> needs { std.sys.Fs } {
     let seen: Set<str> = Set.new()
     let docs: Vec<SkillDoc> = []
-    for root in skill_roots(cwd, extra_dirs) {
+    for root in skill_roots_with_home(cwd, home, extra_dirs) {
         for f in skill_files_in(root) {
             if load_skill_file(f, root) is .Some(d) {
                 if seen.insert(d.meta.name.clone()) {
@@ -247,16 +249,39 @@ priv fn discover_skill_docs(cwd: str, extra_dirs: Vec<str>) -> Vec<SkillDoc> nee
     docs
 }
 
-/// Every skill under the skill roots, one per name (the first root wins), sorted by name.
-pub fn discover_skills(cwd: str, extra_dirs: Vec<str> = []) -> Vec<SkillMeta> needs { std.sys.Fs, std.sys.Env } {
+priv fn discover_skill_docs(cwd: str, extra_dirs: Vec<str>) -> Vec<SkillDoc> needs { std.sys.Fs, std.sys.Env } {
+    discover_skill_docs_with_home(cwd, std.sys.Env.var("HOME") ?? "", extra_dirs)
+}
+
+/// Thread-safe skill discovery using an explicit `home` directory (no `std.sys.Env` call).
+pub fn discover_skills_in(cwd: str, home: str = "", extra_dirs: Vec<str> = []) -> Vec<SkillMeta> needs { std.sys.Fs } {
     let out: Vec<SkillMeta> = []
-    for d in discover_skill_docs(cwd, extra_dirs) {
+    for d in discover_skill_docs_with_home(cwd, home, extra_dirs) {
         out.push(d.meta.clone())
     }
     out.sort_by { a, b =>
         if a.name < b.name { .Less } else if a.name > b.name { .Greater } else { .Equal }
     }
     out
+}
+
+/// Thread-safe skill lookup using an explicit `home` directory (no `std.sys.Env` call).
+pub fn read_skill_in(cwd: str, home: str, name_or_uri: str, extra_dirs: Vec<str> = []) -> SkillDoc needs { std.sys.Fs } fails { ToolError } {
+    let want = resolve_skill_name(name_or_uri)
+    if want.is_empty() {
+        fail ToolError { tool: "read_skill", message: "empty skill name" }
+    }
+    for d in discover_skill_docs_with_home(cwd, home, extra_dirs) {
+        if d.meta.name == want {
+            return d.clone()
+        }
+    }
+    fail ToolError { tool: "read_skill", message: "skill '${want}' not found" }
+}
+
+/// Every skill under the skill roots, one per name (the first root wins), sorted by name.
+pub fn discover_skills(cwd: str, extra_dirs: Vec<str> = []) -> Vec<SkillMeta> needs { std.sys.Fs, std.sys.Env } {
+    discover_skills_in(cwd, std.sys.Env.var("HOME") ?? "", extra_dirs)
 }
 
 /// `<skills>` with one `- name: description` line per visible skill, or `""` when none is.

@@ -107,6 +107,96 @@ priv struct CodemodeDagToolArgs {
     pub steps: Vec<agent.CodemodeDagStep> = []
 }
 
+@derive(std.Json)
+priv struct ReadSkillToolArgs {
+    pub name: str
+}
+
+@derive(std.Json)
+priv struct ManageSkillToolArgs {
+    pub name: str
+    pub description: str = ""
+    pub body: str = ""
+    pub hide: bool = false
+    pub delete: bool = false
+}
+
+@derive(std.Json)
+priv struct HashlineReadToolArgs {
+    pub path: str
+    pub start_line: u64 = 1u64
+    pub limit: u64 = 200u64
+}
+
+@derive(std.Json)
+priv struct HashlineEditToolArgs {
+    pub path: str
+    pub edits: Vec<agent.HashlineEditOp> = []
+}
+
+@derive(std.Json)
+priv struct SyntaxSearchToolArgs {
+    pub dir: str = ""
+    pub query: str
+    pub mode: str = "code"
+    pub limit: u64 = 100u64
+}
+
+@derive(std.Json)
+priv struct FilePathToolArg {
+    pub path: str = ""
+}
+
+priv fn file_disk_hash(path: str) -> u64 needs { std.sys.Fs } {
+    let txt = (try std.sys.Fs.read_text(path)).ok() ?? ""
+    durable.content_hash64(txt)
+}
+
+priv fn guard_begin_file_write(
+    fg: std.sync.Shared<std.sync.Mutex<durable.FileGuardState>>,
+    turn_id: str,
+    tool: str,
+    path: str,
+) needs { std.sys.Fs } fails { agent.ToolError } {
+    if path.is_empty() {
+        return
+    }
+    let disk_h = file_disk_hash(path)
+    let res: Result<(), durable.FileConflictError> = std.sync.Shared.with_mutex<durable.FileGuardState, Result<(), durable.FileConflictError>>(fg) { mut g =>
+        try g.begin_write(turn_id, path, disk_h)
+    }
+    if res is .Err(err) {
+        match err {
+            .WriteLocked { path: p, holder_turn_id } => fail agent.ToolError { tool: tool.clone(), message: "file '${p}' is currently being edited by turn '${holder_turn_id}'; retry shortly" }
+            .StaleRead { path: p, .. } => fail agent.ToolError { tool: tool.clone(), message: "stale read conflict on '${p}': file changed on disk since you last read it; re-read before editing" }
+            .LeaseNotHeld { path: p, .. } => fail agent.ToolError { tool: tool.clone(), message: "write lease not held for '${p}'" }
+        }
+    }
+}
+
+priv fn guard_finish_file_write(
+    fg: std.sync.Shared<std.sync.Mutex<durable.FileGuardState>>,
+    turn_id: str,
+    path: str,
+    ok: bool,
+) needs { std.sys.Fs } {
+    if path.is_empty() {
+        return
+    }
+    if ok {
+        let new_h = file_disk_hash(path)
+        std.sync.Shared.with_mutex<durable.FileGuardState, ()>(fg) { mut g =>
+            if (try g.commit_write(turn_id, path, new_h)) is .Err(_) {
+                g.abort_write(turn_id, path)
+            }
+        }
+    } else {
+        std.sync.Shared.with_mutex<durable.FileGuardState, ()>(fg) { mut g =>
+            g.abort_write(turn_id, path)
+        }
+    }
+}
+
 /// Tools that need the server, on top of whichever `ToolRunner` runs the native ones. `job` is the calling turn.
 pub layer FalqServerTools(
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
@@ -429,6 +519,89 @@ pub layer FalqServerTools(
                 }
             }
             return std.json.encode(res)
+        }
+        if call.name == "read_skill" {
+            let args = try {
+                std.json.decode<ReadSkillToolArgs>(call.args_json)?
+            } catch {
+                std.json.Bad { .. } => fail agent.ToolError { tool: "read_skill", message: "invalid json args" }
+            }
+            let cwd = fx.current_config().agent.default_cwd
+            let dir = if cwd.is_empty() { "." } else { cwd }
+            let doc = agent.read_skill_in(dir, "", args.name)?
+            return std.json.encode(doc)
+        }
+        if call.name == "manage_skill" {
+            let args = try {
+                std.json.decode<ManageSkillToolArgs>(call.args_json)?
+            } catch {
+                std.json.Bad { .. } => fail agent.ToolError { tool: "manage_skill", message: "invalid json args" }
+            }
+            let cwd = fx.current_config().agent.default_cwd
+            let base = if cwd.is_empty() { ".falq/skills" } else { "${cwd}/.falq/skills" }
+            return agent.manage_skill(base, agent.ManageSkillRequest {
+                name: args.name,
+                description: args.description,
+                body: args.body,
+                hide: args.hide,
+                delete: args.delete,
+            })?
+        }
+        if call.name == "hashline_read" && !is_remote {
+            let args = try {
+                std.json.decode<HashlineReadToolArgs>(call.args_json)?
+            } catch {
+                std.json.Bad { .. } => fail agent.ToolError { tool: "hashline_read", message: "invalid json args" }
+            }
+            let out = agent.run_hashline_read(args.path, args.start_line, args.limit)?
+            let h = file_disk_hash(args.path)
+            std.sync.Shared.with_mutex<durable.FileGuardState, ()>(fx.file_guard) { mut g =>
+                g.record_read(job.turn_id, args.path, h)
+            }
+            return out
+        }
+        if call.name == "hashline_edit" && !is_remote {
+            let args = try {
+                std.json.decode<HashlineEditToolArgs>(call.args_json)?
+            } catch {
+                std.json.Bad { .. } => fail agent.ToolError { tool: "hashline_edit", message: "invalid json args" }
+            }
+            guard_begin_file_write(fx.file_guard, job.turn_id, "hashline_edit", args.path)?
+            let ran: Result<agent.HashlineEditResult, agent.ToolError> = try agent.run_hashline_edit(args.path, args.edits.view_of())
+            guard_finish_file_write(fx.file_guard, job.turn_id, args.path, ran.is_ok())
+            match ran {
+                .Ok(r) => return std.json.encode(r)
+                .Err(e) => fail e
+            }
+        }
+        if call.name == "syntax_search" && !is_remote {
+            let args = try {
+                std.json.decode<SyntaxSearchToolArgs>(call.args_json)?
+            } catch {
+                std.json.Bad { .. } => fail agent.ToolError { tool: "syntax_search", message: "invalid json args" }
+            }
+            let found = agent.run_syntax_search_in(args.dir, args.query, args.mode, args.limit)?
+            return std.json.encode(found)
+        }
+        if !is_remote && call.name == "read_file" {
+            let out = agent.ToolRunner.execute(call)?
+            if (try std.json.decode<FilePathToolArg>(call.args_json)) is .Ok(a) && !a.path.is_empty() {
+                let h = durable.content_hash64(out)
+                std.sync.Shared.with_mutex<durable.FileGuardState, ()>(fx.file_guard) { mut g =>
+                    g.record_read(job.turn_id, a.path, h)
+                }
+            }
+            return out
+        }
+        if !is_remote && (call.name == "write_file" || call.name == "edit_file") {
+            let p = if (try std.json.decode<FilePathToolArg>(call.args_json)) is .Ok(a) { a.path } else { "" }
+            guard_begin_file_write(fx.file_guard, job.turn_id, call.name, p)?
+            let ran: Result<str, agent.ToolError> = try agent.ToolRunner.execute(call)
+            guard_finish_file_write(fx.file_guard, job.turn_id, p, ran.is_ok())
+            match ran {
+                .Ok(out) => return out
+                .Err(e) => fail e
+            }
         }
         agent.ToolRunner.execute(call)?
     }

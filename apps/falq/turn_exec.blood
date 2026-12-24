@@ -19,6 +19,7 @@ pub linear struct FalqRuntime {
     pub mem_sink: std.sync.Sink<MemoryJob>
     pub turns: agent.TurnRuntime
     pub codemode_pool: agent.CodemodePool
+    pub file_guard: std.sync.Shared<std.sync.Mutex<durable.FileGuardState>>
     pub jwt_secret: str
     pub config: store.Config
     pub config_shared: std.sync.Shared<std.sync.Mutex<store.Config>>
@@ -71,6 +72,7 @@ pub fn FalqRuntime.open(
         mem_sink: move mem_sink,
         turns: move turns,
         codemode_pool: agent.CodemodePool.new(),
+        file_guard: std.sync.Shared.new_mutex<durable.FileGuardState>(durable.FileGuardState.new()),
         jwt_secret: jwt_secret.clone(),
         config: config.clone(),
         config_shared: move config_shared,
@@ -96,6 +98,7 @@ pub fn FalqRuntime.share(fx: FalqRuntime) -> FalqRuntime {
         mem_sink: std.sync.Sink.share<MemoryJob>(fx.mem_sink),
         turns: fx.turns.share(),
         codemode_pool: fx.codemode_pool.share(),
+        file_guard: fx.file_guard.share(),
         jwt_secret: fx.jwt_secret.clone(),
         config: fx.config.clone(),
         config_shared: fx.config_shared.share(),
@@ -122,8 +125,9 @@ pub fn FalqRuntime.close_cell(move cell: std.sync.Shared<std.sync.Mutex<FalqRunt
 }
 
 pub fn FalqRuntime.close(move fx: FalqRuntime) needs { std.sys.Fs, std.sys.Process } {
-    let FalqRuntime { db, readers, hub, subagents, vec_cache, model_cache, traces, mem_sink, turns, codemode_pool, config_shared, .. } = move fx
+    let FalqRuntime { db, readers, hub, subagents, vec_cache, model_cache, traces, mem_sink, turns, codemode_pool, file_guard, config_shared, .. } = move fx
     agent.CodemodePool.close(move codemode_pool)
+    std.sync.Shared.release_mutex<durable.FileGuardState>(move file_guard)
     agent.TurnRuntime.close(move turns)
     if move readers is .Some(rp) {
         store.ReaderPool.close(move rp)
@@ -501,6 +505,7 @@ priv fn find_reply(fx: FalqRuntime, from_turn: str, turn_id: str, op_id: str) ->
 
 /// Tells everyone waiting on a turn how it ended. Runs once per run of a turn, after its row is final.
 priv fn settle_turn(fx: FalqRuntime, job: agent.TurnJob, end: ThreadReply) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    std.sync.Shared.with_mutex<durable.FileGuardState, ()>(fx.file_guard) { mut fg => fg.release_turn(job.turn_id) }
     let o = job.options.clone()
     let now_ms = wall_ms()
     let end_json = std.json.encode(end)
@@ -806,10 +811,12 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob) -> agent.TurnOutcome need
             }
         }
     }
+    let skills_idx = agent.render_skills_index(agent.discover_skills_in(cwd).view_of())
+    let skills_block = if skills_idx.is_empty() { "" } else { "\n\n${skills_idx}" }
     let req = agent.TurnRequest {
         thread_id: id.clone(),
         model: o.model.clone(),
-        system_prompt: "${role}${store.render_core_memory_prompt(core_blocks.view_of())}${store.render_thread_brief_prompt(brief)}${store.render_recalled_memory_prompt(recalled.view_of())}${agent.discover_workspace_instructions(cwd)}",
+        system_prompt: "${role}${store.render_core_memory_prompt(core_blocks.view_of())}${store.render_thread_brief_prompt(brief)}${store.render_recalled_memory_prompt(recalled.view_of())}${agent.discover_layered_instructions(cwd)}${skills_block}",
         prompt: prompt,
         interaction_mode: o.interaction_mode.clone(),
         max_steps: if is_subagent { 8u64 } else { 12u64 },

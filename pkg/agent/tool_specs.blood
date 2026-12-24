@@ -130,5 +130,30 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
             description: "Execute a zero-startup native Blood parallel DAG of tool steps ({id, tool, args_json, depends_on, filter_contains, extract_json_field}) with {{step.<id>}} substitution and wave-level multi-core concurrency.",
             params_json: "{\"type\":\"object\",\"properties\":{\"steps\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"tool\":{\"type\":\"string\"},\"args_json\":{\"type\":\"string\"},\"depends_on\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"filter_contains\":{\"type\":\"string\"},\"extract_json_field\":{\"type\":\"string\"}},\"required\":[\"id\",\"tool\"]}}},\"required\":[\"steps\"]}",
         },
+        ToolSpec {
+            name: "read_skill",
+            description: "Load the full instructions of an available skill by name, skill://<name>, or /skill:<name>.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"]}",
+        },
+        ToolSpec {
+            name: "manage_skill",
+            description: "Create, update, or delete a local SKILL.md under .falq/skills/<name>/SKILL.md.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"},\"body\":{\"type\":\"string\"},\"hide\":{\"type\":\"boolean\"},\"delete\":{\"type\":\"boolean\"}},\"required\":[\"name\"]}",
+        },
+        ToolSpec {
+            name: "hashline_read",
+            description: "Read a file with per-line content hashes (<line>:<hash>|<text>) for safe anchored edits.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"start_line\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"path\"]}",
+        },
+        ToolSpec {
+            name: "hashline_edit",
+            description: "Apply anchored edits ({op: replace|insert_after|delete, start_line, start_hash, end_line?, end_hash?, content?}) verifying every line hash before writing.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"edits\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"enum\":[\"replace\",\"insert_after\",\"delete\"]},\"start_line\":{\"type\":\"integer\"},\"start_hash\":{\"type\":\"string\"},\"end_line\":{\"type\":\"integer\"},\"end_hash\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"op\",\"start_line\",\"start_hash\"]}}},\"required\":[\"path\",\"edits\"]}",
+        },
+        ToolSpec {
+            name: "syntax_search",
+            description: "Syntax-aware code search using Blood's pkg/syntax lexer (modes: code, comment, string, symbol).",
+            params_json: "{\"type\":\"object\",\"properties\":{\"dir\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\",\"enum\":[\"code\",\"comment\",\"string\",\"symbol\"]},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\"]}",
+        },
     ]
 }

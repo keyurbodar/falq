@@ -1,28 +1,31 @@
 /// Loads `mcp.json` and brings its servers up beside the reactor.
 namespace falq
 
-/// Reads the configured servers. A missing file means none; a broken one is logged and ignored, so
-/// a typo there cannot keep the server from starting.
-pub fn load_mcp_specs(path: str) -> Vec<(str, agent.McpServerSpec)> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let text = try {
-        std.sys.Fs.read_text(path)?
-    } catch {
-        std.sys.IoError { kind, .. } => {
-            if kind != .NotFound {
-                log_mcp(.Warn, "cannot read ${path}")
-            }
-            return []
-        }
-        _ => {
-            log_mcp(.Warn, "${path} is not valid utf-8")
-            return []
-        }
+/// Live MCP interaction layer: forwards `notifications/progress` to SSE/WS (`app:events`).
+pub layer FalqMcpInteraction(
+    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
+): agent.McpInteraction needs { std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    fn on_progress(ev: agent.McpProgressEvent) {
+        agent.publish_live(hub, agent.APP_EVENTS_TOPIC, "mcp_progress", std.json.encode(ev))
     }
+
+    fn elicit(server: str, message: str, options: Vec<str>) -> Option<str> {
+        let _ = server
+        let _ = message
+        let _ = options
+        .None
+    }
+}
+
+/// Reads configured MCP servers across global/project/explicit `mcp.json` layers.
+/// A missing file means none; a broken one is logged and ignored so startup never blocks.
+pub fn load_mcp_specs(path: str) -> Vec<(str, agent.McpServerSpec)> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let cwd = std.sys.Env.var("PWD") ?? "."
     try {
-        agent.parse_mcp_config(text)?
+        agent.discover_layered_mcp_configs(cwd, path)?
     } catch {
         agent.McpError { message } => {
-            log_mcp(.Warn, "${path}: ${message}")
+            log_mcp(.Warn, "${message}")
             []
         }
     }

@@ -59,8 +59,8 @@ pub fn run_external_turn(
 ) -> agent.TurnOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.SseHub, agent.LiveFanout, agent.AcpSessions, agent.McpTools, agent.TurnControl, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpTerminalBridge } fails { agent.LlmError } {
     let session_id = if t.thread is .Some(row) { agent.get_provider_session(row.provider_session_ids_json, t.harness) ?? "" } else { "" }
     let is_remote = !t.machine_id.is_empty() && t.machine_id != "local"
-    let full_access = t.thread is .Some(row) && row.runtime_mode == "full-access"
-    let is_plan = t.interaction_mode == "plan"
+    let full_access = t.thread is .Some(row) && store.RuntimeMode.parse(row.runtime_mode) == .Some(.FullAccess)
+    let is_plan = store.InteractionMode.parse(t.interaction_mode) == .Some(.Plan)
     let resolved = t.config.resolve_harness(t.harness)
     let res = provide { agent.RedactingEventSink(t.thread_id.clone(), hub, scrubber), SqliteTurnAbort(db_ref, t.op_id.clone()) } {
         if is_remote {

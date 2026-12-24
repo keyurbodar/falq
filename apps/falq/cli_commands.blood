@@ -288,12 +288,15 @@ priv fn parse_ask(args: [str]) -> Option<AskRequest> {
             "--model" => { out.model = value }
             "--harness" => { out.harness = value }
             "--cwd" => { out.cwd = value }
-            "--mode" => { out.interaction_mode = value }
+            "--mode" => {
+                let .Some(mode) = store.InteractionMode.parse(value) else { return .None }
+                out.interaction_mode = mode.as_str()
+            }
             _ => return .None
         }
     }
     out.prompt = std.text.join(words, " ")
-    if out.prompt.trim().is_empty() || (out.interaction_mode != "default" && out.interaction_mode != "plan") { .None } else { .Some(out) }
+    if out.prompt.trim().is_empty() { .None } else { .Some(out) }
 }
 
 /// Runs this program again in `dir`, where config layers, tools and git then all look. There is no way to change the
@@ -313,6 +316,12 @@ priv fn ask_in_dir(a: AskRequest, dir: str) -> u8 needs { std.sys.Fs, std.sys.Pr
     if ran is .Ok(out) && out.status is .Code { code } { code } else { 1u8 }
 }
 
+/// Whether `cfg` names an endpoint for the turn, or the turn runs in a harness that brings its own.
+priv fn can_ask(cfg: store.Config, ask: AskRequest) -> bool {
+    let own_loop = ask.harness.is_empty() || ask.harness == "adk"
+    !own_loop || !(cfg.resolve_endpoint(ask.model).is_none() && cfg.resolve_endpoint_chain().is_empty())
+}
+
 /// `falq ask <prompt>`: one turn with the configured models, tools and MCP servers, without a server.
 ///
 /// The turn lives in a database in memory: one on disk would leave a turn that was interrupted for the next
@@ -324,7 +333,7 @@ pub fn run_cli_ask(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys
     }
     let .Some(cfg) = cli_load_config() else { return 1u8 }
     ask.cwd = cli_cwd()
-    if cfg.resolve_endpoint_chain().is_empty() && (ask.harness.is_empty() || ask.harness == "adk") {
+    if !can_ask(cfg, ask) {
         std.sys.Stdio.eprintln("falq: no provider endpoint is configured in ${cli_home()}/.falq/config.toml")
         return 1u8
     }
@@ -544,22 +553,10 @@ pub fn run_cli_vault(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
             cli_status(done)
         }
         _ => {
-            let names = std.sync.Shared.with_mutex<store.Store, Vec<str>>(db) { mut s => vault_names(mut s) }
+            let names = std.sync.Shared.with_mutex<store.Store, Vec<str>>(db) { mut s => s.vault_list_prefix("") ?? [] }
             let text = ""
             for n in names { text.push("${n}\n") }
             cli_status(cli_print(text))
         }
     }
-}
-
-priv fn vault_names(mut s: store.Store) -> Vec<str> needs { std.sys.Fs } {
-    let out: Vec<str> = []
-    let none: Vec<bsqlite.OwnedVal> = []
-    let read = try s.db.query_params("SELECT key FROM vault_secrets ORDER BY key", none.view_of())
-    if read is .Ok(rs) {
-        for row in rs.rows {
-            if row.vals[0] is .Text(raw) { out.push(std.text.from_utf8_slice(raw.view_of()) ?? "") }
-        }
-    }
-    out
 }

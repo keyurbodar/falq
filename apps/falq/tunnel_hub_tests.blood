@@ -340,7 +340,7 @@ priv fn terminal_upgrade(target: str) -> http.TestReq {
         .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
 }
 
-test "a terminal socket takes its token as a subprotocol and never from the URL" {
+test "a terminal socket takes its token as a subprotocol, never from the URL, and the tunnel refuses the primary's own ids" {
     provide { std.sys.Host } {
         let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
         defer std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() })
@@ -369,6 +369,11 @@ test "a terminal socket takes its token as a subprotocol and never from the URL"
             }
             let plain = srv.call(terminal_upgrade("/ws/terminals/t1").bearer(TEST_ACCESS_KEY))
             assert plain.status == 101u16 && !plain.has_header("Sec-WebSocket-Protocol")
+            // A node token opens the tunnel only for the machine it names, and these two name none.
+            for (machine, status) in [("vps-1", 101u16), ("falq-primary", 403u16), ("local", 403u16)] {
+                let token = store.mint_falq_jwt(TEST_JWT_SECRET, machine, "node", now_sec, 300i64)?
+                assert srv.call(terminal_upgrade("/api/v1/tunnel/ws").bearer(token)).status == status
+            }
             // The node tunnel authenticates by header only.
             assert srv.call(terminal_upgrade("/api/v1/tunnel/ws").header("Sec-WebSocket-Protocol", "falq.bearer.${node}")).status == 401u16
         }
@@ -406,12 +411,14 @@ priv fn drive_local_terminal(port: u16, server: http.ServerHandle) -> LocalRepor
     let second = local_client(port, [], "mark-42")
     let interrupted = local_client(
         port,
-        ["{\"type\":\"input\",\"data\":\"trap 'echo trapped-$$((1+1))' INT; sleep 20; echo after-$$((2+2))\\n\"}", "{\"type\":\"signal\",\"signal\":\"SIGSTOP\"}", "wait", "{\"type\":\"signal\",\"signal\":\"SIGINT\"}"],
+        ["{\"type\":\"input\",\"data\":\"trap 'echo trapped-$$((1+1)); got=1' INT; echo ready-$$((3+3)); while [ -z $$got ]; do sleep 0.05; done; echo after-$$((2+2))\\n\"}", "{\"type\":\"signal\",\"signal\":\"SIGSTOP\"}", "await ready-6", "{\"type\":\"signal\",\"signal\":\"SIGINT\"}"],
         "after-4",
     )
     LocalReport { first: first, second: second, interrupted: interrupted }
 }
 
+/// Sends each of `sends`, where `await <token>` instead reads until the shell prints the token, and then reads until
+/// `want`. Returns everything it read.
 priv fn local_client(port: u16, sends: [str], want: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
     let dialed: Result<http.WsConn, http.WsConnError> = try dial(port, "/ws/terminals/local-1?cwd=%2Ftmp", TEST_ACCESS_KEY)
     let conn = match move dialed {
@@ -419,14 +426,15 @@ priv fn local_client(port: u16, sends: [str], want: str) -> str needs { std.sys.
         .Err(e) => return "dial: ${std.text.show(e)}"
     }
     let seen = try {
+        let before = ""
         for text in sends {
-            if text == "wait" {
-                std.sys.Clock.sleep(std.time.millis(400i64))
+            if text.starts_with("await ") {
+                before.push(read_until(mut conn, text["await ".len()..text.len()], 5000u64))
             } else {
                 conn.send_text(text, deadline_in(2000u64))?
             }
         }
-        read_until(mut conn, want, 5000u64)
+        "${before}${read_until(mut conn, want, 5000u64)}"
     } catch {
         e => std.text.show(e)
     }

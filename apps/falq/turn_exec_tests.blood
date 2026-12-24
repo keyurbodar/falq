@@ -740,6 +740,11 @@ test "isolation outside a repository fails the turn, and paths resolve against t
         ("bash", "{\"command\":\"ls\"}", "{\"command\":\"ls\",\"cwd\":\"/w\"}"),
         ("grep", "{\"dir\":\".\",\"pattern\":\"x\"}", "{\"dir\":\"/w\",\"pattern\":\"x\"}"),
         ("memory_search", "{\"query\":\"path\"}", "{\"query\":\"path\"}"),
+        ("checkpoint", "{\"path\":\"a/b\"}", "{\"path\":\"/w/a/b\"}"),
+        ("rewind", "{\"path\":\"a/b\"}", "{\"path\":\"/w/a/b\"}"),
+        // Without a path, `rewind` restores every file.
+        ("rewind", "{\"path\":\"\"}", "{\"path\":\"\"}"),
+        ("rewind", "{}", "{}"),
         ("bash", "not json", "not json"),
     ] {
         let once = root_tool_call(agent.ToolCall { id: "c", name: tool.clone(), args_json: args.clone() }, "/w")
@@ -915,5 +920,71 @@ test "delegate_task passes on the model, harness, mode and isolation it was give
             assert (try run_delegate(fx, job, agent.parse_tool_args_object("delegate_task", "{\"task_id\":\"bad\",\"prompt\":\"x\",${extra}}")?)).is_err()
         }
         assert turn_by_op(fx, "sub:bad") is .None
+    }
+}
+
+test "a turn that names its model needs no default_model, keeps its tools, and caches under its own thread" {
+    let body = "data: {\"choices\":[{\"delta\":{\"content\":\"from the wire\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+    let headers = http.ResponseHead.new(200u16).with_header("content-type", "text/event-stream")?.headers
+    for (provider, url, sent_model) in [
+        ("openai", "https://api.openai.com/v1/chat/completions", "gpt-5.4"),
+        ("openrouter", "https://openrouter.ai/api/v1/chat/completions", "openai/gpt-5.4"),
+    ] {
+        let route = http.StubRoute.ok(.Post, .Url { url: url.clone() }, 200u16, headers.clone(), std.bytes.of_str(body))
+        provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.McpTools.None, WebTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig.empty().with_route(route)), ScriptLlm, LocalTools } {
+            let cfg = store.Config {}
+            cfg.agent.default_model = ""
+            cfg.agent.fallback_models = []
+            cfg.providers.insert(provider.clone(), store.ProviderConfig { api_key: "k" })
+            assert cfg.resolve_endpoint_chain().is_empty()
+            let fx = test_runtime("", cfg, "/etc/falq.toml")?
+            defer { FalqRuntime.close(move fx) }
+            assert add_plugin(fx, agent.PluginManifest { id: "calc", name: "calc", tools: [agent.PluginToolDef { name: "add", command: "true" }] })
+            for thread_id in ["a", "b"] {
+                add_thread(fx, thread_id)
+                assert submit_turn(fx, agent.TurnJob {
+                    turn_id: "turn:${thread_id}", thread_id: thread_id.clone(), op_id: "${thread_id}-op", prompt: "hi",
+                    options: agent.TurnOptions { model: "openai/gpt-5.4" },
+                }) is .Queued
+                assert fx.turns.work_available({ job => execute_turn(fx, job) }) == 1u64
+                assert texts(fx, thread_id) == "user=hi|assistant=from the wire"
+            }
+            let sent = http.ClientStubCtrl.requests()
+            assert sent.len() == 2u64
+            for (i, thread_id) in [(0u64, "a"), (1u64, "b")] {
+                assert sent[i].body is .Json { data }
+                    && data.contains("\"model\":\"${sent_model}\"") && data.contains("\"plugin__calc__add\"")
+                    && data.contains("\"prompt_cache_key\":\"falq:${thread_id}\"")
+            }
+
+            // Without a model of its own a turn still has nowhere to go but the outer model.
+            add_thread(fx, "c")
+            assert queue_turn(fx, "c", "hi") is .Queued
+            assert fx.turns.work_available({ job => execute_turn(fx, job) }) == 1u64
+            assert texts(fx, "c") == "user=hi|assistant=echo:hi"
+        }
+    }
+}
+
+test "a thread's session key fits a header and OpenAI's 64 characters, whatever the thread is called" {
+    assert thread_session_key("t-1") == "falq:t-1"
+    for id in ["a\nb", "caf\u{e9}", "x".repeat(60u64)] {
+        let key = thread_session_key(id)
+        assert key.starts_with("falq:") && key.len() <= 64u64 && !key.contains(id)
+        assert key == thread_session_key(id) && key != thread_session_key("${id}2")
+    }
+}
+
+test "turn phases read a stored `done` as completed, and only known unfinished phases are live" {
+    for (phase, ok, live, subagent) in [
+        ("done", true, false, "completed"),
+        ("queued", true, true, "running"),
+        ("running", true, true, "running"),
+        ("waiting_confirm", true, true, "running"),
+        ("cancelled", false, false, "cancelled"),
+        ("failed", false, false, "failed"),
+        ("bogus", false, false, "failed"),
+    ] {
+        assert turn_phase_ok(phase) == ok && turn_phase_live(phase) == live && subagent_status(phase) == subagent
     }
 }

@@ -74,7 +74,8 @@ priv fn authorize_node(req: http.Request, jwt_secret: str, now_sec: i64) -> Resu
     let .Ok(claims) = verified else {
         return .Err(http.Response.error_json(401u16, "unauthorized", "invalid or missing node JWT"))
     }
-    if claims.scope != "node" || claims.sub.is_empty() || claims.sub == "local" {
+    // "local" is this server, and nodes take "falq-primary" for the server that calls them.
+    if claims.scope != "node" || claims.sub.is_empty() || claims.sub == "local" || claims.sub == "falq-primary" {
         return .Err(http.Response.error_json(403u16, "forbidden", "tunnel requires a node-scoped JWT whose subject is the machine id"))
     }
     if req.header("X-Falq-Machine") is .Some(claimed) && claimed != claims.sub {

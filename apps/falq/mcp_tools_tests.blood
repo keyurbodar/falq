@@ -570,3 +570,70 @@ test "private addresses are reachable only when FALQ_ALLOW_PRIVATE_IPS is 1" {
         }
     }
 }
+
+/// Sets what `serve` gives a runtime for its plugins, and stores `secrets` in the vault.
+priv fn give_plugin_secrets(f: ToolFixture, secrets: [(str, str)]) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let key = store.derive_master_key_32("plugin-test")
+    std.sync.Shared.with_mutex<FalqRuntime, ()>(f.cell) { mut fx =>
+        fx.vault_key = key.clone()
+        fx.base_child_env = ["PATH=/usr/bin:/bin:/startup-path", "FALQ_JWT_SECRET=hidden"]
+    }
+    secrets.all({ s => seal_secret(f.db, key.view_of(), s.0, s.1).ok })
+}
+
+test "plugin tools and hooks get their own vault secrets with the startup PATH, and never another plugin's" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("falq-plugin-env")?
+        defer { td.close() ?? () }
+        let f = ToolFixture.open()?
+        defer { f.close() }
+        assert give_plugin_secrets(f, [
+            ("plugin:a:API_TOKEN", "for-a"), ("plugin:b:API_TOKEN", "for-b"), ("plugin:b:ONLY_B", "b-only"),
+            // The plugin `a:x`, whose keys start like those of `a`.
+            ("plugin:a:x:NESTED", "for-ax"), ("SERVER_KEY", "server-only"),
+        ])
+        let show = "/usr/bin/env | /usr/bin/grep -E 'for-|b-only|server-only|hidden|^PATH=' | LC_ALL=C /usr/bin/sort"
+        let fx = FalqRuntime.from_cell(f.cell)
+        defer { FalqRuntime.close(move fx) }
+        for id in ["a", "b", "a:x"] {
+            assert add_plugin(fx, agent.PluginManifest {
+                id: id.clone(), name: id.clone(), entrypoint: "${show} | /usr/bin/tee -a '${td.path()}/${id}.log'",
+                hooks: ["custom", "before:tool"], tools: [agent.PluginToolDef { name: "env", command: show.clone() }],
+            })
+        }
+        let path_line = "PATH=/usr/bin:/bin:/startup-path"
+        let env_a = "API_TOKEN=for-a\n${path_line}"
+        let env_b = "API_TOKEN=for-b\nONLY_B=b-only\n${path_line}"
+        let env_ax = "NESTED=for-ax\n${path_line}"
+        assert plugin_vault_env(fx, "a") == ["API_TOKEN=for-a"] && plugin_vault_env(fx, "").is_empty()
+        provide {
+            http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None,
+            agent.RemoteProcTransport.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, IdleLlm, LocalTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), "jwt", f.hub, f.terms, f.subagents, f.cell),
+        } {
+            let report = FalqApi.dispatch_hook(HookDispatchRequest { event: "custom", payload_json: "{}" })
+            assert report.event == "custom" && report.matched == 3u64 && report.deliveries.len() == 3u64
+            for d in report.deliveries {
+                assert d.ok && match d.plugin_id {
+                    "a" => d.output == env_a
+                    "b" => d.output == env_b
+                    _ => d.output == env_ax
+                }
+            }
+            for id in ["a", "b", "a:x"] { std.sys.Fs.remove("${td.path()}/${id}.log")? }
+
+            let job = agent.TurnJob { turn_id: "turn:t:env", thread_id: "t", op_id: "env", prompt: "" }
+            provide { FalqServerTools(f.cell, job, false, "", "") } {
+                assert run_tool("plugin__a__env", "{}") == env_a
+                for (id, want) in [("a", env_a.clone()), ("b", env_b.clone()), ("a:x", env_ax.clone())] {
+                    assert std.sys.Fs.read_text("${td.path()}/${id}.log")?.trim() == want
+                }
+                assert run_tool("plugin__b__env", "{}") == env_b
+            }
+        }
+        // A runtime without the vault key gives out nothing.
+        fx.vault_key = []
+        assert plugin_vault_env(fx, "a").is_empty()
+    }
+}

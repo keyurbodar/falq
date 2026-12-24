@@ -26,6 +26,8 @@ pub linear struct FalqRuntime {
     pub config_path: str
     pub home_dir: str
     pub base_child_env: Vec<str>
+    /// Opens the vault for the plugins' own secrets; empty when this runtime has none to give out.
+    pub vault_key: Vec<u8>
     pub redact_key: Vec<u8>
     pub scrubber: std.sync.Shared<std.sync.Mutex<agent.SecretScrubber>>
     pub mcp_callers: std.sync.Shared<std.sync.Mutex<Map<u64, (str, str)>>>
@@ -44,6 +46,7 @@ pub fn FalqRuntime.open(
     config_path: str = "",
     home_dir: str = "",
     base_child_env: Vec<str> = [],
+    vault_key: Vec<u8> = [],
 ) -> FalqRuntime needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
     let mem_sink = match move sink_opt {
         .Some(s) => move s
@@ -90,6 +93,7 @@ pub fn FalqRuntime.open(
         config_path: config_path.clone(),
         home_dir: home_dir.clone(),
         base_child_env: base_child_env.clone(),
+        vault_key: vault_key.clone(),
         redact_key: redact_key.clone(),
         scrubber: std.sync.Shared.new_mutex<agent.SecretScrubber>(agent.SecretScrubber.new(redact_key.view_of())),
         mcp_callers: std.sync.Shared.new_mutex<Map<u64, (str, str)>>(Map.new()),
@@ -122,6 +126,7 @@ pub fn FalqRuntime.share(fx: FalqRuntime) -> FalqRuntime {
         config_path: fx.config_path.clone(),
         home_dir: fx.home_dir.clone(),
         base_child_env: fx.base_child_env.clone(),
+        vault_key: fx.vault_key.clone(),
         redact_key: fx.redact_key.clone(),
         scrubber: fx.scrubber.share(),
         mcp_callers: fx.mcp_callers.share(),
@@ -215,12 +220,17 @@ priv fn fresh_op_id(prefix: str) -> str needs { std.sys.Clock } {
     "${prefix}:${std.sys.Clock.wall().ns}:${std.sync.next_unique_id()}"
 }
 
+/// The phase a turn row or reply names. Those say `done` for a completed turn.
+priv fn parse_turn_phase(phase: str) -> Option<durable.TurnPhase> {
+    if phase == "done" { .Some(.Completed) } else { durable.TurnPhase.parse(phase) }
+}
+
 pub fn turn_phase_ok(phase: str) -> bool {
-    phase == "done" || phase == "queued" || phase == "running" || phase == "waiting_confirm"
+    parse_turn_phase(phase) is .Some(p) && (p == .Completed || !p.is_terminal())
 }
 
 priv fn turn_phase_live(phase: str) -> bool {
-    phase == "queued" || phase == "running" || phase == "waiting_confirm"
+    parse_turn_phase(phase) is .Some(p) && !p.is_terminal()
 }
 
 pub fn turn_by_op(fx: FalqRuntime, op_id: str) -> Option<store.DurableTurnRow> needs { std.sys.Fs } {
@@ -475,14 +485,14 @@ pub fn stop_subagent(fx: FalqRuntime, task_id: str) -> bool needs { std.sys.Fs, 
 }
 
 priv fn subagent_status(phase: str) -> str {
-    if phase == "done" {
-        "completed"
-    } else if turn_phase_live(phase) {
-        "running"
-    } else if phase == "cancelled" {
-        "cancelled"
-    } else {
-        "failed"
+    match parse_turn_phase(phase) {
+        .Some(.Completed) => "completed"
+        .Some(.Queued) => "running"
+        .Some(.Running) => "running"
+        .Some(.WaitingConfirm) => "running"
+        .Some(.Cancelled) => "cancelled"
+        .Some(.Failed) => "failed"
+        .None => "failed"
     }
 }
 
@@ -809,12 +819,8 @@ priv fn run_turn_hooks(fx: FalqRuntime, job: agent.TurnJob, event: str) needs { 
 priv layer TurnToolSpecs(plugins: Vec<agent.PluginManifest>, has_mcp: bool, is_subagent: bool): agent.ExtraToolSpecs {
     fn specs() -> Vec<agent.ToolSpec> { agent.plugin_tool_specs(plugins.view_of()) }
 
-    fn filter_builtin(specs: Vec<agent.ToolSpec>) -> Vec<agent.ToolSpec> {
-        let kept: Vec<str> = []
-        for t in agent.builtin_tool_specs_filtered(agent.ToolSpecFilter { has_mcp: has_mcp, is_subagent: is_subagent }) {
-            kept.push(t.name.clone())
-        }
-        specs.filter { t => kept.contains(t.name) }
+    fn filter_builtin(_specs: Vec<agent.ToolSpec>) -> Vec<agent.ToolSpec> {
+        agent.builtin_tool_specs_filtered(agent.ToolSpecFilter { has_mcp: has_mcp, is_subagent: is_subagent })
     }
 }
 
@@ -824,9 +830,20 @@ priv fn has_mcp_servers(fx: FalqRuntime) -> bool needs { std.sys.Fs, agent.McpTo
         || agent.McpTools.acp_servers_json() != "[]"
 }
 
+/// The provider session header and prompt cache key of the turns on `thread_id`. An id that no header can carry, or
+/// that is over the 64 characters OpenAI takes, is hashed.
+priv fn thread_session_key(thread_id: str) -> str {
+    let key = "falq:${thread_id}"
+    let plain = key.len() <= 64u64
+    for b in std.bytes.of_str(key) {
+        if b <= 32u8 || b >= 127u8 { plain = false }
+    }
+    if plain { key } else { "falq:${agent.hash_watch_content(thread_id)}" }
+}
+
 /// The turn's model. Routes per-turn `<provider>/<model>` (with OpenRouter fallback and live pricing)
 /// while seeing this turn's [[TurnToolSpecs]]. Falls back to the outer `Llm` when config has no usable endpoint.
-priv layer TurnLlm(config: std.sync.Shared<std.sync.Mutex<store.Config>>, from_config: bool): agent.Llm needs { agent.Llm, http.Client, std.sys.Clock, agent.McpTools, agent.ExtraToolSpecs } {
+priv layer TurnLlm(config: std.sync.Shared<std.sync.Mutex<store.Config>>, from_config: bool, session_id: str): agent.Llm needs { agent.Llm, http.Client, std.sys.Clock, agent.McpTools, agent.ExtraToolSpecs } {
     fn complete(model: str, system_prompt: str, messages: [agent.Message], on_delta: agent.LlmDelta -> bool) -> agent.LlmReply fails { agent.LlmError } {
         if !from_config {
             return agent.Llm.complete(model, system_prompt, messages, on_delta)?
@@ -836,7 +853,7 @@ priv layer TurnLlm(config: std.sync.Shared<std.sync.Mutex<store.Config>>, from_c
         }
         let live = std.sync.Shared.new_mutex<store.Config>(routed_cfg)
         defer std.sync.Shared.release_mutex<store.Config>(move live)
-        provide { agent.ConfigFallbackLlm(live, LIVE_SESSION) } { agent.Llm.complete(wanted, system_prompt, messages, on_delta)? }
+        provide { agent.ConfigFallbackLlm(live, session_id) } { agent.Llm.complete(wanted, system_prompt, messages, on_delta)? }
     }
 
     fn complete_structured(
@@ -854,7 +871,7 @@ priv layer TurnLlm(config: std.sync.Shared<std.sync.Mutex<store.Config>>, from_c
         }
         let live = std.sync.Shared.new_mutex<store.Config>(routed_cfg)
         defer std.sync.Shared.release_mutex<store.Config>(move live)
-        provide { agent.ConfigFallbackLlm(live, LIVE_SESSION) } {
+        provide { agent.ConfigFallbackLlm(live, session_id) } {
             agent.Llm.complete_structured(wanted, system_prompt, messages, response_schema_json, on_delta)?
         }
     }
@@ -966,7 +983,7 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob) -> agent.TurnOutcome need
     defer FalqRuntime.close_cell(move cell)
     // A subagent's stream belongs to the thread that is watching it.
     let sink_thread = if is_subagent { o.parent_thread_id.clone() } else { id.clone() }
-    let from_config = !fx.config_path.is_empty() && !live_cfg.resolve_endpoint_chain().is_empty()
+    let from_config = !fx.config_path.is_empty() && live_route(fx.config_shared, o.model) is .Some(_)
     // A path on another machine names no skills here.
     let skills_cwd = if is_remote { "" } else { cwd }
     provide {
@@ -977,7 +994,7 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob) -> agent.TurnOutcome need
         provide { agent.RuntimeTurnControl(fx.turns, fx.db, fx.hub, id, job.turn_id) } {
             provide { MachineTools(if is_remote { machine_id } else { "" }, endpoint, fx.jwt_secret, work_root) } {
                 provide { FalqServerTools(cell, job, is_remote, skills_cwd, work_root) } {
-                    provide { RootedTools(work_root), TurnLlm(fx.config_shared, from_config) } {
+                    provide { RootedTools(work_root), TurnLlm(fx.config_shared, from_config, thread_session_key(id)) } {
                         agent.run_turn_durable_parallel(req, job.turn_id, hist_msgs.view_of())?
                     }
                 }
@@ -1208,7 +1225,7 @@ priv fn tool_dir_arg(tool: str) -> Option<str> {
 priv fn root_tool_call(call: agent.ToolCall, root: str) -> agent.ToolCall {
     let dir_arg = tool_dir_arg(call.name)
     let key = match call.name {
-        "read_file" | "write_file" | "edit_file" | "hashline_read" | "hashline_edit" => "path"
+        "read_file" | "write_file" | "edit_file" | "hashline_read" | "hashline_edit" | "checkpoint" | "rewind" => "path"
         _ => (dir_arg ?? "").clone()
     }
     // Malformed arguments go through for the tool itself to refuse.
@@ -1223,7 +1240,8 @@ priv fn root_tool_call(call: agent.ToolCall, root: str) -> agent.ToolCall {
     for i in 0u64..keys.len() {
         if keys[i] == key && values[i].as_str() is .Some(p) {
             seen = true
-            let full = if p.is_empty() || p == "." { root.clone() } else if std.path.is_abs_in(flavor, p) { p.clone() } else { std.path.join_in(flavor, root, p) }
+            // An empty path means every file to `rewind`.
+            let full = if p.is_empty() && call.name == "rewind" { "" } else if p.is_empty() || p == "." { root.clone() } else if std.path.is_abs_in(flavor, p) { p.clone() } else { std.path.join_in(flavor, root, p) }
             out.push(key, .Str { value: full })
         } else {
             out.push(keys[i], values[i])

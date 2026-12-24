@@ -393,7 +393,7 @@ priv fn run_checkpoint(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCur
 
 /// Puts files this turn changed back to how they were before it, all of them or only `path`.
 priv fn run_rewind(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor) -> str needs { std.sys.Fs } fails { agent.ToolError } {
-    if job.options.interaction_mode == "plan" {
+    if store.InteractionMode.parse(job.options.interaction_mode) == .Some(.Plan) {
         fail tool_error(a.tool, "disabled in plan (read-only) mode")
     }
     let path = agent.arg_str(a, "path")?
@@ -606,6 +606,43 @@ priv fn enabled_plugins(fx: FalqRuntime) -> Vec<agent.PluginManifest> needs { st
     out
 }
 
+/// The vault secrets of plugin `plugin_id`, stored as `plugin:<id>:<name>`, as `<name>=<value>` entries for its
+/// processes. One that does not open is left out.
+priv fn plugin_vault_env(fx: FalqRuntime, plugin_id: str) -> Vec<str> needs { std.sys.Fs } {
+    if fx.vault_key.is_empty() || plugin_id.is_empty() {
+        return []
+    }
+    let pref = agent.plugin_vault_key(plugin_id, "")
+    std.sync.Shared.with_mutex<store.Store, Vec<str>>(fx.db) { mut s =>
+        let out: Vec<str> = []
+        for k in s.vault_list_prefix(pref) ?? [] {
+            let short = k[pref.len()..k.len()].clone()
+            // With a colon it is the secret of another plugin, whose id starts with this one's.
+            if short.is_empty() || short.contains(":") || short.contains("=") {
+                continue
+            }
+            if (s.vault_get(fx.vault_key.view_of(), k) ?? .None) is .Some(val) {
+                out.push("${short}=${val}")
+            }
+        }
+        out
+    }
+}
+
+/// Tells the subscribed plugins of an event one at a time, so that each gets only its own vault secrets.
+priv fn dispatch_hooks(fx: FalqRuntime, plugins: [agent.PluginManifest], event: str, payload_json: str) -> agent.HookDispatchReport needs { std.sys.Fs, std.sys.Process } {
+    let deliveries: Vec<agent.HookDelivery> = []
+    for p in plugins {
+        if agent.plugin_subscribes_hook(p, event) {
+            let one: Vec<agent.PluginManifest> = [p.clone()]
+            for d in agent.dispatch_hook_event(one.view_of(), event, payload_json, fx.base_child_env, plugin_vault_env(fx, p.id)).deliveries {
+                deliveries.push(d.clone())
+            }
+        }
+    }
+    agent.HookDispatchReport { event: event.clone(), matched: deliveries.len(), deliveries: deliveries }
+}
+
 /// What a plugin gets in `FALQ_PAYLOAD`. The fields from `call_id` on are for the tool events only.
 @derive(std.Json)
 priv struct HookPayload {
@@ -624,7 +661,7 @@ priv struct HookPayload {
 priv const HOOK_TEXT_MAX_BYTES: u64 = 8192u64
 
 /// Tells the subscribed plugins and waits for them. A hook that fails changes nothing for the turn.
-priv fn run_hooks(fx: FalqRuntime, plugins: [agent.PluginManifest], payload: HookPayload) needs { std.sys.Process } {
+priv fn run_hooks(fx: FalqRuntime, plugins: [agent.PluginManifest], payload: HookPayload) needs { std.sys.Fs, std.sys.Process } {
     if !plugins.any({ p => agent.plugin_subscribes_hook(p, payload.event) }) {
         return
     }
@@ -633,7 +670,7 @@ priv fn run_hooks(fx: FalqRuntime, plugins: [agent.PluginManifest], payload: Hoo
         output: agent.apply_output_budget(payload.output, HOOK_TEXT_MAX_BYTES, 0u64),
         ..payload.clone()
     }
-    let _ = agent.dispatch_hook_event(plugins, payload.event, std.json.encode(sent), fx.base_child_env)
+    let _ = dispatch_hooks(fx, plugins, payload.event, std.json.encode(sent))
 }
 
 /// Tools that need the server, on top of whichever `ToolRunner` runs the native ones. `job` is the calling
@@ -727,7 +764,7 @@ priv fn run_server_tool(
         return redact_json(fx, call_mcp(fx, job, srv, tool, call.args_json)?)
     }
     if agent.parse_plugin_tool_name(call.name) is .Some((pid, tname)) {
-        return redact_json(fx, agent.execute_plugin_tool(plugins, pid, tname, call.args_json, fx.base_child_env)?)
+        return redact_json(fx, agent.execute_plugin_tool(plugins, pid, tname, call.args_json, fx.base_child_env, plugin_vault_env(fx, pid))?)
     }
     if call.name == "delegate_task" {
         return std.json.encode(run_delegate(fx, job, tool_args(call)?)?)
@@ -938,7 +975,7 @@ priv fn run_delegate(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCurso
     if !own_loop && !is_external_harness(harness, fx.current_config()) {
         fail tool_error(a.tool, "unknown harness '${harness}'")
     }
-    if !mode.is_empty() && mode != "default" && mode != "plan" {
+    if store.InteractionMode.parse(mode) is .None {
         fail tool_error(a.tool, "invalid json args: 'interaction_mode' must be default or plan")
     }
     match isolation {

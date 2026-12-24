@@ -610,7 +610,9 @@ pub layer FalqApiLive(
     }
 
     fn dispatch_hook(body: HookDispatchRequest) -> agent.HookDispatchReport {
-        agent.dispatch_hook_event(stored_plugins(db_ref).view_of(), body.event, body.payload_json)
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        dispatch_hooks(fx, stored_plugins(db_ref).view_of(), body.event, body.payload_json)
     }
 
     fn run_pty(body: LivePtyRequest) -> agent.LivePtyResult fails { http.Answered } {

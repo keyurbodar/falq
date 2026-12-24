@@ -483,7 +483,7 @@ priv fn run_falq(
         let mem_sink = std.sync.Channel.sink<MemoryJob>(mem_lane)
         let home_dir = std.sys.Env.var("HOME") ?? ""
         let config_source = ConfigSource { path: settings.config_path.clone(), home: home_dir.clone(), cwd: std.sys.Env.var("PWD") ?? "." }
-        let fx = FalqRuntime.open(shared, hub, subagents, settings.jwt_secret, turn_workers, .Some(move mem_sink), settings.config, settings.db_path, config_source.encode(), home_dir, agent.sanitized_child_env())?
+        let fx = FalqRuntime.open(shared, hub, subagents, settings.jwt_secret, turn_workers, .Some(move mem_sink), settings.config, settings.db_path, config_source.encode(), home_dir, agent.sanitized_child_env(), settings.vault_key)?
         defer {
             fx.codemode_pool.shutdown()
             FalqRuntime.close(move fx)

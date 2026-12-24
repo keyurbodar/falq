@@ -878,6 +878,13 @@ test "GET /threads/{id}/session reports the thread's settings, turn and plan, an
             assert FalqApi.send_turn("t1", SendRequest { prompt: "b", op_id: "h2", harness: "claude" }).harness == "adk"
             assert FalqApi.send_turn("t1", SendRequest { prompt: "c", op_id: "h3", harness: "no-such-harness" }).harness == "adk"
             assert FalqApi.send_turn("t9", SendRequest { prompt: "d", op_id: "h4", sync: true }).harness == "adk"
+            let typo = FalqApi.send_turn("t1", SendRequest { prompt: "e", op_id: "h5", interaction_mode: "paln" })
+            assert !typo.ok && typo.error.contains("interaction_mode")
+            for (op, mode, stored) in [("m1", "", "default"), ("m2", "plan", "plan"), ("m3", agent.MODE_APPROVAL_REQUIRED, agent.MODE_APPROVAL_REQUIRED)] {
+                assert FalqApi.send_turn("t8", SendRequest { prompt: "e", op_id: op.clone(), interaction_mode: mode.clone() }).ok
+                let queued = std.sync.Shared.with_mutex<store.Store, Option<store.DurableTurnRow>>(f.db) { mut s => s.get_turn_by_op_id(op) ?? .None }
+                assert queued is .Some(q) && decode_options(q.options_json).interaction_mode == stored
+            }
             let waiting = FalqApi.get_thread_session("t1")
             assert waiting.turn_phase == "queued" && waiting.queued_turns == 3u64 && waiting.active_turn_id.is_empty()
 
@@ -1030,4 +1037,20 @@ pub fn bench_trace_store_record(mut b: std.perf.Bencher) -> u64 {
         n += 1u64
     }
     ts.recent(1u64).len()
+}
+
+test "falq ask takes a known mode, and an explicit model where no default is configured" {
+    assert parse_ask(["hi", "--mode", "plan"]) is .Some(a) && a.interaction_mode == "plan"
+    assert parse_ask(["hi"]) is .Some(b) && b.interaction_mode == "default"
+    assert parse_ask(["hi", "--mode=yolo"]) is .None
+
+    let cfg = store.Config {}
+    cfg.agent.default_model = ""
+    cfg.agent.fallback_models = []
+    cfg.providers.insert("openai", store.ProviderConfig { api_key: "k" })
+    for (model, harness, want) in [("openai/gpt-5.4", "", true), ("openai/gpt-5.4", "adk", true), ("", "", false), ("bare", "", false), ("", "claude", true)] {
+        assert can_ask(cfg, AskRequest { prompt: "hi", model: model.clone(), harness: harness.clone() }) == want
+    }
+    cfg.agent.default_model = "openai/gpt-5.4"
+    assert can_ask(cfg, AskRequest { prompt: "hi" }) && can_ask(cfg, AskRequest { prompt: "hi", model: "bare" })
 }

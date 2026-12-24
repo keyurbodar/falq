@@ -444,7 +444,7 @@ priv fn route_model(cfg: store.Config, model: str) -> str {
     if own_provider == main.provider || cfg.agent.fallback_models.contains(spec) { spec } else { "${main.provider}/${spec}" }
 }
 
-/// The provider session header and prompt cache key every model call of the server shares.
+/// The provider session header and prompt cache key of model calls outside a turn; see [[thread_session_key]].
 priv const LIVE_SESSION: str = "falq-server-session"
 
 /// The config to serve a call for `model` from, its chain routed by [[route_model]], and the spec to ask it
@@ -655,7 +655,7 @@ test "TurnLlm sends each call to the provider its model names, at that provider'
         .with_route(chat_stub("https://main.test/v1/chat/completions", "from main")?)
         .with_route(chat_stub("https://api.openai.com/v1/chat/completions", "from openai")?)
         .with_route(chat_stub("https://openrouter.ai/api/v1/chat/completions", "from openrouter")?)
-    provide { std.sys.Host, agent.McpTools.None, agent.ExtraToolSpecs.None, http.Client.Stub(stub), LastChainLlm, TurnLlm(config, true) } {
+    provide { std.sys.Host, agent.McpTools.None, agent.ExtraToolSpecs.None, http.Client.Stub(stub), LastChainLlm, TurnLlm(config, true, LIVE_SESSION) } {
         let ask: Vec<agent.Message> = [agent.Message { role: "user", content: "hi" }]
         for (model, text, key, sent_model) in [
             ("", "from main", "k-main", "kimi"),

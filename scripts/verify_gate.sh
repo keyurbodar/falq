@@ -118,7 +118,7 @@ if [[ "$MODE" == "full" ]]; then
   ./bin/falq models >/dev/null
   ./bin/falq mcp list >/dev/null
 
-  echo "==> [Stage 8] live end-to-end on the release binaries"
+  echo "==> [Stage 7] live end-to-end on the release binaries"
   ./scripts/e2e_live.sh
 fi
 

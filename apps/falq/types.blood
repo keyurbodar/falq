@@ -71,6 +71,8 @@ pub struct SendRequest {
     pub attachment_ids: Vec<str> = []
     /// Optional JSON Schema string to constrain the model's final output (`response_format`).
     pub response_schema_json: str = ""
+    /// Settings for an ACP harness session, keyed by the agent's config option id or category, such as `thought_level`.
+    pub config_overrides: Map<str, str> = Map.new()
 }
 
 @derive(std.Json, Eq, Show)
@@ -440,6 +442,7 @@ pub struct WorktreeRequest {
 pub struct SubagentDelegateRequest {
     pub task_id: str
     pub parent_thread_id: str
+    /// A machine id, `local`, or `worktree` for a git worktree of the parent's repository made for this task alone.
     pub machine_id: str = "local"
     pub prompt: str
     pub model: str = ""

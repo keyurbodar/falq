@@ -243,13 +243,18 @@ pub fn encode_anthropic_request_json(
         w.end_object()
     }
     if enable_tools {
+        let all_tools = combined_tool_specs(extra_tools.view_of())
         w.key("tools")
         w.begin_array()
-        for t in combined_tool_specs(extra_tools.view_of()) {
+        for i in 0u64..all_tools.len() {
+            let t = all_tools[i]
             w.begin_object()
             w.field_str("name", t.name)
             w.field_str("description", t.description)
             w.field_raw("input_schema", t.params_json)?
+            if i + 1u64 == all_tools.len() {
+                write_ephemeral(mut w)
+            }
             w.end_object()
         }
         w.end_array()
@@ -965,6 +970,26 @@ pub layer FallbackLlm(endpoints: Vec<LlmEndpoint>): Llm needs { http.Client, std
         on_delta: LlmDelta -> bool,
     ) -> LlmReply fails { LlmError } {
         fallback_complete(endpoints.view_of(), model, system_prompt, messages, response_schema_json, on_delta)?
+    }
+}
+
+/// Same as `FallbackLlm`, but reads endpoints from a live shared mutex so `/config/reload`
+/// updates provider endpoints without restarting the server.
+pub layer DynamicFallbackLlm(endpoints: std.sync.Shared<std.sync.Mutex<Vec<LlmEndpoint>>>): Llm needs { http.Client, std.sys.Clock, McpTools } {
+    fn complete(model: str, system_prompt: str, messages: [Message], on_delta: LlmDelta -> bool) -> LlmReply fails { LlmError } {
+        let snap = std.sync.Shared.with_mutex<Vec<LlmEndpoint>, Vec<LlmEndpoint>>(endpoints, { mut eps => eps.clone() })
+        fallback_complete(snap.view_of(), model, system_prompt, messages, "", on_delta)?
+    }
+
+    fn complete_structured(
+        model: str,
+        system_prompt: str,
+        messages: [Message],
+        response_schema_json: str,
+        on_delta: LlmDelta -> bool,
+    ) -> LlmReply fails { LlmError } {
+        let snap = std.sync.Shared.with_mutex<Vec<LlmEndpoint>, Vec<LlmEndpoint>>(endpoints, { mut eps => eps.clone() })
+        fallback_complete(snap.view_of(), model, system_prompt, messages, response_schema_json, on_delta)?
     }
 }
 

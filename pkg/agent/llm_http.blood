@@ -18,6 +18,41 @@ pub struct LlmEndpoint {
 priv const READ_CHUNK_BYTES: u64 = 16384u64
 priv const MAX_ERROR_BYTES: u64 = 16384u64
 priv const MAX_REPLY_BYTES: u64 = 67108864u64
+priv const MAX_RETRY_AFTER_MS: u64 = 15000u64
+
+/// Parses a numeric `Retry-After` header (seconds) into milliseconds, clamped to `MAX_RETRY_AFTER_MS`.
+pub fn parse_retry_after_ms(raw: str) -> u64 {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return 0u64
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let secs = 0u64
+    for b in bytes {
+        if b < 48u8 || b > 57u8 {
+            return 0u64
+        }
+        secs = secs * 10u64 + (b - 48u8).to_u64()
+        if secs >= 15u64 {
+            return MAX_RETRY_AFTER_MS
+        }
+    }
+    let ms = secs * 1000u64
+    if ms > MAX_RETRY_AFTER_MS { MAX_RETRY_AFTER_MS } else { ms }
+}
+
+priv fn sleep_cancellable_ms(total_ms: u64, on_delta: LlmDelta -> bool) -> bool needs { std.sys.Clock } {
+    let remaining = total_ms
+    while remaining > 0u64 {
+        if !on_delta(.Alive) {
+            return false
+        }
+        let step = if remaining > 200u64 { 200u64 } else { remaining }
+        std.sys.Clock.sleep(std.time.millis(step.to_i64()))
+        remaining -= step
+    }
+    on_delta(.Alive)
+}
 
 pub fn LlmEndpoint.wire(e: LlmEndpoint) -> LlmProvider {
     e.provider ?? LlmProvider.detect(e.base_url)
@@ -166,29 +201,48 @@ pub fn stream_completion(
         std.json.Bad { .. } => fail LlmError { status: 0u64, message: "failed to encode llm request" }
         _ => fail LlmError { status: 0u64, message: "llm api key or session id is not a valid header value" }
     }
-    let acc = StreamAcc.new(endpoint.base_url, messages.len())
-    try {
-        let opened = http.Client.open(req)?
-        let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
-        defer http.Client.close_body_quiet(move body)
-        if status >= 400u16 {
-            let raw = read_up_to(mut body, MAX_ERROR_BYTES, on_delta)?
-            fail LlmError { status: status.to_u64(), message: raw.into_str_lossy() }
-        }
-        let content_type = (headers.get("content-type") ?? "").lower()
-        if content_type.contains("json") {
-            let raw = read_up_to(mut body, MAX_REPLY_BYTES, on_delta)?
-            if !acc.apply(provider, raw.view_of(), on_delta)? {
-                fail turn_cancelled()
+    let attempt = 0u64
+    while true {
+        let acc = StreamAcc.new(endpoint.base_url, messages.len())
+        let retry_wait_ms = 0u64
+        try {
+            let opened = http.Client.open(req)?
+            let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
+            defer http.Client.close_body_quiet(move body)
+            if status >= 400u16 {
+                let raw = read_up_to(mut body, MAX_ERROR_BYTES, on_delta)?
+                if attempt == 0u64 && (status == 429u16 || status == 503u16) {
+                    let parsed = parse_retry_after_ms(headers.get("retry-after") ?? "")
+                    if parsed > 0u64 {
+                        retry_wait_ms = parsed
+                    } else {
+                        fail LlmError { status: status.to_u64(), message: raw.into_str_lossy() }
+                    }
+                } else {
+                    fail LlmError { status: status.to_u64(), message: raw.into_str_lossy() }
+                }
+            } else {
+                let content_type = (headers.get("content-type") ?? "").lower()
+                if content_type.contains("json") {
+                    let raw = read_up_to(mut body, MAX_REPLY_BYTES, on_delta)?
+                    if !acc.apply(provider, raw.view_of(), on_delta)? {
+                        fail turn_cancelled()
+                    }
+                } else {
+                    read_sse(mut body, mut acc, provider, on_delta)?
+                }
+                return acc.finish(endpoint.model, std.sys.Clock.wall().ns / 1000000000i64, endpoint.pricing_overrides)?
             }
-        } else {
-            read_sse(mut body, mut acc, provider, on_delta)?
+        } catch {
+            LlmError { status, message } => fail LlmError { status: status, message: message }
+            err => fail transport_error(err)
         }
-    } catch {
-        LlmError { status, message } => fail LlmError { status: status, message: message }
-        err => fail transport_error(err)
+        if !sleep_cancellable_ms(retry_wait_ms, on_delta) {
+            fail turn_cancelled()
+        }
+        attempt += 1u64
     }
-    acc.finish(endpoint.model, std.sys.Clock.wall().ns / 1000000000i64, endpoint.pricing_overrides)?
+    fail LlmError { status: 0u64, message: "unreachable llm retry exit" }
 }
 
 priv fn emit_out(s: str) needs { std.sys.Stdio } {

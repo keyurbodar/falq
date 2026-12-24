@@ -23,7 +23,7 @@ for arg in "$@"; do
   esac
 done
 
-FALQ_MAX_MIB="${FALQ_MAX_MIB:-13}"
+FALQ_MAX_MIB="${FALQ_MAX_MIB:-14}"
 NODE_MAX_MIB="${NODE_MAX_MIB:-3}"
 
 echo "==> [Stage 1] blood check --all-errors"
@@ -41,9 +41,9 @@ echo "==> [Stage 3] uncached tests & pkg/verify formal proofs"
 BLOOD_NO_VERDICT_CACHE=1 blood test
 
 if [[ "$MODE" == "full" ]]; then
-  echo "==> [Stage 4] size-optimized LTO release builds (--opt z --lto full)"
+  echo "==> [Stage 4] size/perf-optimal LTO release builds (falq: --opt s, falq-node: --opt z)"
   mkdir -p bin
-  blood build falq.main --release --opt z --lto full -o bin/falq
+  blood build falq.main --release --opt s --lto full -o bin/falq
   blood build falq_node.main --release --opt z --lto full -o bin/falq-node
 
   falq_bytes=$(stat -c%s bin/falq)

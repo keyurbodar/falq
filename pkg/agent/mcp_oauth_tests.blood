@@ -1,0 +1,292 @@
+/// OAuth discovery, PKCE and token handling, OAuth bearer injection for HTTP servers, and live stdio
+/// `elicitation/create` and `notifications/progress`.
+namespace agent
+
+test "PKCE S256 matches the RFC 7636 vector and fresh pairs are well-formed" {
+    // RFC 7636 appendix B.
+    assert pkce_s256_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    let fixed = provide { std.sys.Random.Fixed } { generate_pkce_s256() }
+    assert fixed.verifier.len() == 43u64 && fixed.method == "S256"
+    assert fixed.challenge == pkce_s256_challenge(fixed.verifier) && fixed.challenge.len() == 43u64
+    for i in 0u64..fixed.verifier.len() {
+        let b = fixed.verifier.byte(i)
+        assert (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+    }
+    provide { std.sys.Host } {
+        let a = generate_pkce_s256()
+        let b = generate_pkce_s256()
+        assert a.verifier != b.verifier && a.challenge != b.challenge
+    }
+}
+
+test "RFC 9728 protected resource metadata parses and must name an authorization server" {
+    let meta = parse_protected_resource_meta("{\"resource\":\"https://mcp.test/mcp\",\"authorization_servers\":[\"https://auth.test\"],\"scopes_supported\":[\"files:read\",\"files:write\"],\"bearer_methods_supported\":[\"header\"]}")?
+    assert meta == McpOAuthProtectedResource {
+        resource: "https://mcp.test/mcp",
+        authorization_servers: ["https://auth.test"],
+        scopes_supported: ["files:read", "files:write"],
+    }
+    let none: Result<McpOAuthProtectedResource, McpError> = try parse_protected_resource_meta("{\"resource\":\"https://mcp.test/mcp\"}")
+    assert none is .Err(e) && e.message.contains("no authorization server")
+    assert (try parse_protected_resource_meta("not json")).is_err()
+}
+
+test "RFC 8414 authorization server metadata needs both endpoints and PKCE S256" {
+    let meta = parse_auth_server_meta("{\"issuer\":\"https://auth.test\",\"authorization_endpoint\":\"https://auth.test/authorize\",\"token_endpoint\":\"https://auth.test/token\",\"registration_endpoint\":\"https://auth.test/register\",\"code_challenge_methods_supported\":[\"plain\",\"S256\"],\"grant_types_supported\":[\"authorization_code\"]}")?
+    assert meta.issuer == "https://auth.test" && meta.token_endpoint == "https://auth.test/token"
+    assert meta.registration_endpoint == "https://auth.test/register" && meta.code_challenge_methods_supported == ["plain", "S256"]
+    // Methods left out: PKCE is assumed, as OAuth 2.1 requires it.
+    assert parse_auth_server_meta("{\"authorization_endpoint\":\"https://a/x\",\"token_endpoint\":\"https://a/t\"}")?.issuer == ""
+    let no_token: Result<McpOAuthServerMeta, McpError> = try parse_auth_server_meta("{\"authorization_endpoint\":\"https://a/x\"}")
+    assert no_token is .Err(e) && e.message.contains("token_endpoint")
+    let plain_only: Result<McpOAuthServerMeta, McpError> = try parse_auth_server_meta("{\"authorization_endpoint\":\"https://a/x\",\"token_endpoint\":\"https://a/t\",\"code_challenge_methods_supported\":[\"plain\"]}")
+    assert plain_only is .Err(e) && e.message.contains("S256")
+    assert (try parse_auth_server_meta("[1,2]")).is_err()
+}
+
+test "token responses become absolute expiries and errors are reported" {
+    let tok = parse_oauth_token_response("{\"access_token\":\"at\",\"refresh_token\":\"rt\",\"token_type\":\"bearer\",\"expires_in\":3600,\"scope\":\"files:read\"}", 1000i64)?
+    assert tok == McpOAuthToken { access_token: "at", refresh_token: "rt", token_type: "bearer", scope: "files:read", expires_at_ms: 3601000i64 }
+    let bare = parse_oauth_token_response("{\"access_token\":\"at\"}", 1000i64)?
+    assert bare.token_type == "Bearer" && bare.expires_at_ms == 0i64 && bare.refresh_token == ""
+    let refused: Result<McpOAuthToken, McpError> = try parse_oauth_token_response("{\"error\":\"invalid_grant\",\"error_description\":\"refresh token revoked\"}", 0i64)
+    assert refused is .Err(e) && e.message == "token endpoint refused: invalid_grant: refresh token revoked"
+    assert (try parse_oauth_token_response("{\"token_type\":\"Bearer\"}", 0i64)).is_err()
+    assert (try parse_oauth_token_response("<html>", 0i64)).is_err()
+
+    // A stored token round-trips through the vault's JSON.
+    assert std.json.decode<McpOAuthToken>(std.json.encode(tok))? == tok
+    assert std.json.decode<McpOAuthToken>("{\"access_token\":\"x\"}")? == McpOAuthToken { access_token: "x" }
+    assert mcp_oauth_vault_key("web") == "mcp:oauth:web"
+}
+
+test "token expiry honours the skew and tokens without a lifetime" {
+    let tok = McpOAuthToken { access_token: "at", expires_at_ms: 100000i64 }
+    assert !is_oauth_token_expired(tok, 39999i64)
+    assert is_oauth_token_expired(tok, 40000i64)
+    assert !is_oauth_token_expired(tok, 99999i64, 0i64)
+    assert is_oauth_token_expired(tok, 100000i64, 0i64)
+    assert !is_oauth_token_expired(McpOAuthToken { access_token: "at" }, std.i64.MAX - 60000i64)
+    assert is_oauth_token_expired(McpOAuthToken { access_token: "" }, 0i64)
+}
+
+test "the authorize URL carries PKCE, state and escaped parameters" {
+    let meta = McpOAuthServerMeta { authorization_endpoint: "https://auth.test/authorize", token_endpoint: "https://auth.test/token" }
+    let pkce = PkcePair { verifier: "v", challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM" }
+    let url = build_oauth_authorize_url(meta, "falq cli", "http://127.0.0.1:8765/callback", pkce, "files:read files:write", "st/1")
+    assert url == "https://auth.test/authorize?response_type=code&client_id=falq%20cli&redirect_uri=http%3A%2F%2F127.0.0.1%3A8765%2Fcallback&scope=files%3Aread%20files%3Awrite&state=st%2F1&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256"
+    let with_query = McpOAuthServerMeta { authorization_endpoint: "https://auth.test/authorize?tenant=a", token_endpoint: "t" }
+    let u2 = build_oauth_authorize_url(with_query, "c", "r", pkce, "", "s")
+    assert u2 == "https://auth.test/authorize?tenant=a&response_type=code&client_id=c&redirect_uri=r&state=s&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256"
+}
+
+priv const AUTH_META_JSON: str = "{\"issuer\":\"https://auth.test/tenant1\",\"authorization_endpoint\":\"https://auth.test/tenant1/authorize\",\"token_endpoint\":\"https://auth.test/tenant1/token\",\"code_challenge_methods_supported\":[\"S256\"]}"
+
+priv fn not_found() -> http.StubReply {
+    .Ok { status: 404u16, body: std.bytes.of_str("not found") }
+}
+
+test "discovery follows protected resource metadata to the issuer's RFC 8414 document" {
+    let cfg = http.ClientStubConfig {}
+        .with_route(http.StubRoute.text(.Get, .Url { url: "https://mcp.test/.well-known/oauth-protected-resource" }, 200u16, "{\"resource\":\"https://mcp.test/mcp\",\"authorization_servers\":[\"https://auth.test/tenant1/\"]}"))
+        .with_route(http.StubRoute.text(.Get, .Url { url: "https://auth.test/.well-known/oauth-authorization-server/tenant1" }, 200u16, AUTH_META_JSON))
+        .with_default_reply(not_found())
+    provide { http.Client.Stub(cfg) } {
+        let meta = discover_mcp_oauth("https://mcp.test/mcp?x=1")?
+        assert meta.token_endpoint == "https://auth.test/tenant1/token" && meta.issuer == "https://auth.test/tenant1"
+        assert http.ClientStubCtrl.request_count() == 2u64
+    }
+}
+
+test "a server without protected resource metadata is its own authorization server" {
+    let cfg = http.ClientStubConfig {}
+        .with_route(http.StubRoute.text(.Get, .Url { url: "http://localhost:9000/.well-known/oauth-authorization-server" }, 200u16, "{\"authorization_endpoint\":\"http://localhost:9000/authorize\",\"token_endpoint\":\"http://localhost:9000/token\"}"))
+        .with_default_reply(not_found())
+    provide { http.Client.Stub(cfg) } {
+        // Plain http is refused unless the fetch config allows it.
+        let refused: Result<McpOAuthServerMeta, McpError> = try discover_mcp_oauth("http://localhost:9000/mcp")
+        assert refused is .Err(e) && e.message.contains("https")
+        let meta = discover_mcp_oauth("http://localhost:9000/mcp", http.ClientFetchConfig { allow_http: true })?
+        assert meta.issuer == "http://localhost:9000" && meta.authorization_endpoint == "http://localhost:9000/authorize"
+    }
+    let broken = http.ClientStubConfig {}.with_default_reply(not_found())
+    provide { http.Client.Stub(broken) } {
+        let missing: Result<McpOAuthServerMeta, McpError> = try discover_mcp_oauth("https://mcp.test/mcp")
+        assert missing is .Err(e) && e.message.contains("404")
+    }
+}
+
+test "refreshing posts a form grant and keeps the old refresh token when none comes back" {
+    let cfg = http.ClientStubConfig {}
+        .with_route(http.StubRoute.text(.Post, .Url { url: "https://auth.test/token" }, 200u16, "{\"access_token\":\"fresh\",\"token_type\":\"Bearer\",\"expires_in\":60}"))
+        .with_route(http.StubRoute.text(.Post, .Url { url: "https://auth.test/revoked" }, 400u16, "{\"error\":\"invalid_grant\"}"))
+    provide { http.Client.Stub(cfg) } {
+        let tok = refresh_mcp_oauth_token("https://auth.test/token", "falq", "r/1", 5000i64)?
+        assert tok == McpOAuthToken { access_token: "fresh", refresh_token: "r/1", token_type: "Bearer", expires_at_ms: 65000i64 }
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1u64
+        assert (sent[0].headers.get("Content-Type") ?? "") == "application/x-www-form-urlencoded"
+        let body = match sent[0].body {
+            .Bytes { data } => std.text.from_utf8_slice(data.view_of()) ?? ""
+            .Text { data } => data.clone()
+            _ => ""
+        }
+        assert body == "grant_type=refresh_token&refresh_token=r%2F1&client_id=falq"
+        let revoked: Result<McpOAuthToken, McpError> = try refresh_mcp_oauth_token("https://auth.test/revoked", "falq", "r", 0i64)
+        assert revoked is .Err(e) && e.message.contains("invalid_grant")
+        assert (try refresh_mcp_oauth_token("http://auth.test/token", "falq", "r", 0i64)).is_err()
+    }
+}
+
+/// Stores `secrets` in a fresh vault.
+priv fn seed_vault(shared: std.sync.Shared<std.sync.Mutex<store.Store>>, key: [u8], secrets: [(str, str)]) -> bool needs { std.sys.Fs, std.sys.Random } {
+    std.sync.Shared.with_mutex<store.Store, bool>(shared, { mut s =>
+        try {
+            for (k, v) in secrets {
+                s.vault_set_secure(key, k, v, 1i64)?
+            }
+            true
+        } catch {
+            err => {
+                let _ = err
+                false
+            }
+        }
+    })
+}
+
+/// Whether every request the stub saw carried `Authorization: want`.
+priv fn all_authorized(want: str) -> bool needs { http.ClientStubCtrl } {
+    let sent = http.ClientStubCtrl.requests()
+    let ok = !sent.is_empty()
+    for r in sent {
+        ok = ok && (r.headers.get("Authorization") ?? "") == want
+    }
+    ok
+}
+
+test "a stored OAuth token becomes the bearer of an HTTP server without its own Authorization" {
+    provide { std.sys.Host } {
+        let key = store.derive_master_key_32("mcp-oauth")
+        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() })
+        let tok = std.json.encode(McpOAuthToken { access_token: "oauth-tok", refresh_token: "r" })
+        assert seed_vault(shared, key.view_of(), [(mcp_oauth_vault_key("web"), tok.clone()), (mcp_oauth_vault_key("own"), tok), ("STATIC", "static-tok")])
+        let specs = parse_mcp_config("{\"mcpServers\":{\"web\":{\"url\":\"https://mcp.test/mcp\"},\"own\":{\"url\":\"https://mcp.test/mcp\",\"headers\":{\"authorization\":\"Bearer $${vault:STATIC}\"}}}}")?
+        let state = std.sync.Shared.new_mutex<McpClientState>(McpClientState.new(specs))
+        defer std.sync.Shared.release_mutex_with<McpClientState>(move state, { move st => st.close_all() })
+        // Every reply answers request id 1: each HTTP exchange starts a fresh JSON-RPC client.
+        let reply = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\",\"tools\":[{\"name\":\"add\"}]}}"
+        let cfg = http.ClientStubConfig {}.with_route(http.StubRoute.ok(.Post, .Url { url: "https://mcp.test/mcp" }, 200u16, http.ClientHeaders.new(), std.bytes.of_str(reply)))
+        provide { VaultSecrets(shared, key), http.Client.Stub(cfg), http.Call.FromClient } {
+            assert sync_mcp_server(state, shared, "web")? == 1u64
+            assert all_authorized("Bearer oauth-tok")
+            http.ClientStubCtrl.clear_requests()
+            // A configured header wins over the stored token.
+            assert sync_mcp_server(state, shared, "own")? == 1u64
+            assert all_authorized("Bearer static-tok")
+        }
+    }
+}
+
+/// Reports progress twice, asks one elicitation, and answers with the line it got back. `cap` says
+/// whether the client declared elicitation; the progress token is echoed only when one was sent.
+priv const MOCK_ELICIT_MCP: str = r##"
+say() { printf '%s\n' "$1"; }
+req_id() { rest=${1##*\"id\":}; printf '%s' "${rest%%[,\}]*}"; }
+cap=no
+while IFS= read -r line; do
+  id=$(req_id "$line")
+  case "$line" in
+    *'"method":"initialize"'*)
+      case "$line" in *'"elicitation":{}'*) cap=yes ;; esac
+      say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}}}}" ;;
+    *'"method":"notifications/initialized"'*) ;;
+    *'"method":"tools/list"'*)
+      say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"ask\"}]}}" ;;
+    *'"method":"tools/call"'*'"name":"ask"'*)
+      tok=none
+      case "$line" in *'"progressToken":"mock/ask"'*) tok=mock/ask ;; esac
+      say "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":\"$tok\",\"progress\":1,\"total\":3,\"message\":\"starting\"}}"
+      say "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":\"$tok\",\"progress\":2.5}}"
+      say "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{\"level\":\"info\",\"data\":\"hi\"}}"
+      say '{"jsonrpc":"2.0","id":"elicit-1","method":"elicitation/create","params":{"message":"Pick a color","requestedSchema":{"type":"object","properties":{"color":{"type":"string","enum":["red","blue"]}},"required":["color"]}}}'
+      IFS= read -r answer
+      esc=$(printf '%s' "$answer" | sed 's/\\/\\\\/g; s/"/\\"/g')
+      say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"cap=$cap tok=$tok answer=$esc\"}]}}" ;;
+  esac
+done
+"##
+
+/// Records every progress event and question, and answers each question with `answer`.
+priv layer RecordingInteraction(
+    progress: std.sync.Shared<std.sync.Mutex<Vec<McpProgressEvent>>>,
+    asked: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    answer: Option<str>,
+): McpInteraction {
+    fn on_progress(ev: McpProgressEvent) {
+        std.sync.Shared.with_mutex<Vec<McpProgressEvent>, ()>(progress, { mut v => v.push(ev.clone()) })
+    }
+    fn elicit(server: str, message: str, options: Vec<str>) -> Option<str> {
+        let q = "${server}|${message}|${std.text.join(options, ",")}"
+        std.sync.Shared.with_mutex<Vec<str>, ()>(asked, { mut v => v.push(q) })
+        answer.clone()
+    }
+}
+
+priv fn elicit_state(script: str) -> std.sync.Shared<std.sync.Mutex<McpClientState>> {
+    let specs: Vec<(str, McpServerSpec)> = [("mock", .Stdio { command: "/bin/sh", args: [script.clone()], env: [], cwd: "" })]
+    std.sync.Shared.new_mutex<McpClientState>(McpClientState.new(specs))
+}
+
+test "a stdio tool call delivers progress and answers elicitation/create, accepting or declining" {
+    provide { std.sys.Host } { provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+        let td = std.r#test.TempDir.with_prefix("falq-mcp-elicit")?
+        defer { td.close() ?? () }
+        let script = "${td.path()}/elicit.sh"
+        std.sys.Fs.write_atomic(script, std.bytes.of_str(MOCK_ELICIT_MCP).view_of())?
+        let key = store.derive_master_key_32("mcp-elicit")
+        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() })
+        let progress = std.sync.Shared.new_mutex<Vec<McpProgressEvent>>([])
+        defer std.sync.Shared.release_mutex<Vec<McpProgressEvent>>(move progress)
+        let asked = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex<Vec<str>>(move asked)
+        let env_snap = std.sys.Env.snapshot()
+
+        let state = elicit_state(script)
+        defer std.sync.Shared.release_mutex_with<McpClientState>(move state, { move st => st.close_all() })
+        provide { VaultSecrets(shared, key), http.Client.Stub(http.ClientStubConfig {}), RecordingInteraction(progress, asked, .Some("blue")), McpToolsInteractive(state, env_snap) } {
+            let out = McpTools.call("mock", "ask", "{}")?
+            assert out.starts_with("cap=yes tok=mock/ask answer=")
+            assert out.contains("\"id\":\"elicit-1\"") && out.contains("\"result\":{\"action\":\"accept\",\"content\":{\"color\":\"blue\"}}")
+        }
+        let got = std.sync.Shared.with_mutex<Vec<McpProgressEvent>, Vec<McpProgressEvent>>(progress, { mut v => std.mem.take(mut v) })
+        assert got == [
+            McpProgressEvent { server: "mock", token: "mock/ask", progress: 1.0, total: .Some(3.0), message: "starting" },
+            McpProgressEvent { server: "mock", token: "mock/ask", progress: 2.5 },
+        ]
+        let questions = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(asked, { mut v => std.mem.take(mut v) })
+        assert questions == ["mock|Pick a color|red,blue"]
+        // Progress went to the callback; other notifications are still buffered.
+        let notifs = std.sync.Shared.with_mutex<McpClientState, Vec<McpNotification>>(state, { mut st => st.poll_notifications() })
+        assert notifs.len() == 1u64 && notifs[0].method == "notifications/message"
+
+        let declining = elicit_state(script)
+        defer std.sync.Shared.release_mutex_with<McpClientState>(move declining, { move st => st.close_all() })
+        provide { VaultSecrets(shared, key), http.Client.Stub(http.ClientStubConfig {}), RecordingInteraction(progress, asked, .None), McpToolsInteractive(declining, env_snap) } {
+            let out = McpTools.call("mock", "ask", "{}")?
+            assert out.contains("\"result\":{\"action\":\"decline\"}") && !out.contains("accept")
+        }
+        assert std.sync.Shared.with_mutex<Vec<str>, u64>(asked, { mut v => v.len() }) == 1u64
+
+        // The plain live layer asks for no progress and declines on the user's behalf.
+        let silent = elicit_state(script)
+        defer std.sync.Shared.release_mutex_with<McpClientState>(move silent, { move st => st.close_all() })
+        provide { VaultSecrets(shared, key), http.Client.Stub(http.ClientStubConfig {}), McpToolsLive(silent, env_snap) } {
+            let out = McpTools.call("mock", "ask", "{}")?
+            assert out.starts_with("cap=yes tok=none answer=") && out.contains("\"action\":\"decline\"")
+        }
+    } }
+}

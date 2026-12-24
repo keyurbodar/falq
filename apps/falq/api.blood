@@ -238,6 +238,24 @@ pub shareable service FalqApi {
 
     @http.post(path: "/api/v1/config/reload", body_plan: .Worker)
     fn reload_config() -> ConfigReloadReply
+
+    @http.post(path: "/api/v1/git/status", body_plan: .Worker)
+    fn git_status(body: GitDirRequest) -> GitStatusReply
+
+    @http.post(path: "/api/v1/git/branches", body_plan: .Worker)
+    fn git_branches(body: GitDirRequest) -> GitBranchesReply
+
+    @http.post(path: "/api/v1/git/log", body_plan: .Worker)
+    fn git_log(body: GitDirRequest) -> GitLogReply
+
+    @http.post(path: "/api/v1/git/diff", body_plan: .Worker)
+    fn git_diff(body: GitDirRequest) -> GitDiffReply
+
+    @http.post(path: "/api/v1/git/worktrees", body_plan: .Worker)
+    fn git_worktrees(body: GitDirRequest) -> GitWorktreesReply
+
+    @http.post(path: "/api/v1/git/commit", body_plan: .Worker)
+    fn git_commit(body: GitCommitRequest) -> OkReply
 }
 
 priv fn run_git_argv(args: Vec<str>) -> OkReply needs { std.sys.Process } {
@@ -1483,5 +1501,61 @@ pub layer FalqApiLive(
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
         reload_falq_config(fx.config_path, fx.config_shared, hub)
+    }
+
+    fn git_status(body: GitDirRequest) -> GitStatusReply {
+        let dir = if body.dir.is_empty() { "." } else { body.dir }
+        try {
+            GitStatusReply { ok: true, summary: .Some(store.git_summary(dir)?) }
+        } catch {
+            std.sys.IoError { .. } => GitStatusReply { ok: false, error: "io error reading git repository" }
+            _ => GitStatusReply { ok: false, error: "failed to read git status" }
+        }
+    }
+
+    fn git_branches(body: GitDirRequest) -> GitBranchesReply {
+        let dir = if body.dir.is_empty() { "." } else { body.dir }
+        try {
+            GitBranchesReply { ok: true, branches: store.git_list_branches(dir)? }
+        } catch {
+            store.ScmError { message, .. } => GitBranchesReply { ok: false, error: message }
+        }
+    }
+
+    fn git_log(body: GitDirRequest) -> GitLogReply {
+        let dir = if body.dir.is_empty() { "." } else { body.dir }
+        try {
+            GitLogReply { ok: true, commits: store.git_recent_log(dir, body.limit)? }
+        } catch {
+            store.ScmError { message, .. } => GitLogReply { ok: false, error: message }
+        }
+    }
+
+    fn git_diff(body: GitDirRequest) -> GitDiffReply {
+        let dir = if body.dir.is_empty() { "." } else { body.dir }
+        try {
+            GitDiffReply { ok: true, patch: store.git_worktree_diff(dir, body.staged)? }
+        } catch {
+            store.ScmError { message, .. } => GitDiffReply { ok: false, error: message }
+        }
+    }
+
+    fn git_worktrees(body: GitDirRequest) -> GitWorktreesReply {
+        let dir = if body.dir.is_empty() { "." } else { body.dir }
+        try {
+            GitWorktreesReply { ok: true, worktrees: store.git_list_worktrees(dir)? }
+        } catch {
+            store.ScmError { message, .. } => GitWorktreesReply { ok: false, error: message }
+        }
+    }
+
+    fn git_commit(body: GitCommitRequest) -> OkReply {
+        let dir = if body.dir.is_empty() { "." } else { body.dir }
+        try {
+            let hash = store.git_commit_all(dir, body.message, body.paths)?
+            OkReply { ok: true, error: hash }
+        } catch {
+            store.ScmError { message, .. } => OkReply { ok: false, error: message }
+        }
     }
 }

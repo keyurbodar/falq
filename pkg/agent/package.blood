@@ -4,7 +4,7 @@ Package {
     deps: [
         Dep { name: "durable" }
         Dep { name: "realtime", caps: [.Clock, .Random] }
-        Dep { name: "store", caps: [.Clock, .Fs, .Env, .Random, .Stdio], allow_ffi: true }
+        Dep { name: "store", caps: [.Clock, .Fs, .Env, .Random, .Stdio, .Process], allow_ffi: true }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "jsonrpc", source: .Blood }
         Dep { name: "decimal", source: .Blood }

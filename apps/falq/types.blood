@@ -351,6 +351,34 @@ pub struct GitDiffReply {
 }
 
 @derive(std.Json, Eq, Show)
+pub struct GitBranchesReply {
+    pub ok: bool
+    pub branches: Vec<store.GitBranchInfo> = []
+    pub error: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GitLogReply {
+    pub ok: bool
+    pub commits: Vec<store.GitCommitInfo> = []
+    pub error: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GitWorktreesReply {
+    pub ok: bool
+    pub worktrees: Vec<store.GitWorktreeInfo> = []
+    pub error: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GitStatusReply {
+    pub ok: bool
+    pub summary: Option<store.GitSummary> = .None
+    pub error: str = ""
+}
+
+@derive(std.Json, Eq, Show)
 pub struct ConfigReloadReply {
     pub ok: bool
     pub providers: u64 = 0u64

@@ -3,7 +3,7 @@ Package {
     entry: "falq_node.main"
     ffi: .Some { value: Ffi { symbols: [] } }
     deps: [
-        Dep { name: "store", caps: [.Clock, .Fs, .Env, .Random, .Stdio], allow_ffi: true }
+        Dep { name: "store", caps: [.Clock, .Fs, .Env, .Random, .Stdio, .Process], allow_ffi: true }
         Dep { name: "agent", caps: [.Clock, .Fs, .Net, .Process, .Env, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "realtime", caps: [.Clock, .Random] }
         Dep { name: "schedule", source: .Blood, caps: [.Clock] }

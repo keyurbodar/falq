@@ -72,6 +72,7 @@ pub fn main() -> u8 {
                                 endpoints: llm_endpoints(loaded_cfg, "falq-server-session"),
                                 config: loaded_cfg,
                                 db_path: db_path,
+                                config_path: cfg_path,
                             },
                             shared,
                         )?

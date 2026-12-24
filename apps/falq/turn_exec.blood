@@ -16,7 +16,7 @@ pub linear struct FalqRuntime {
     pub vec_cache: std.sync.Shared<std.sync.Mutex<store.VectorCache>>
     pub model_cache: std.sync.Shared<std.sync.Mutex<ModelCatalogCache>>
     pub discovery_cache: std.sync.Shared<PromptDiscoveryCache>
-    pub traces: std.sync.Shared<std.sync.Mutex<TraceStore>>
+    pub telemetry: FalqTelemetry
     pub mem_sink: std.sync.Sink<MemoryJob>
     pub turns: agent.TurnRuntime
     pub codemode_pool: agent.CodemodePool
@@ -47,6 +47,7 @@ pub fn FalqRuntime.open(
     home_dir: str = "",
     base_child_env: Vec<str> = [],
     vault_key: Vec<u8> = [],
+    move telemetry_opt: Option<FalqTelemetry> = .None,
 ) -> FalqRuntime needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
     let mem_sink = match move sink_opt {
         .Some(s) => move s
@@ -58,6 +59,11 @@ pub fn FalqRuntime.open(
         }
     }
     errdefer { std.sync.Sink.release<MemoryJob>(move mem_sink) }
+    let telemetry = match move telemetry_opt {
+        .Some(t) => move t
+        .None => FalqTelemetry.new()?
+    }
+    errdefer { FalqTelemetry.close(move telemetry) }
     let turns = agent.TurnRuntime.new(workers)?
     let readers: Option<store.ReaderPool> = if !db_path.is_empty() && db_path != ":memory:" {
         (try store.ReaderPool.open(db_path, 4u64)).ok()
@@ -71,7 +77,6 @@ pub fn FalqRuntime.open(
     let vec_cache = std.sync.Shared.new_mutex<store.VectorCache>(move vc_raw)
     let model_cache = std.sync.Shared.new_mutex<ModelCatalogCache>(ModelCatalogCache {})
     let discovery_cache = PromptDiscoveryCache.new()
-    let traces = std.sync.Shared.new_mutex<TraceStore>(TraceStore.new())
     let config_shared = std.sync.Shared.new_mutex<store.Config>(config.clone())
     let redact_key = store.derive_master_key_32("falq:redact:${jwt_secret}")
     set_subagent_limit(subagents, config)
@@ -83,7 +88,7 @@ pub fn FalqRuntime.open(
         vec_cache: move vec_cache,
         model_cache: move model_cache,
         discovery_cache: move discovery_cache,
-        traces: move traces,
+        telemetry: move telemetry,
         mem_sink: move mem_sink,
         turns: move turns,
         codemode_pool: agent.CodemodePool.new(),
@@ -116,7 +121,7 @@ pub fn FalqRuntime.share(fx: FalqRuntime) -> FalqRuntime {
         vec_cache: fx.vec_cache.share(),
         model_cache: fx.model_cache.share(),
         discovery_cache: fx.discovery_cache.share(),
-        traces: fx.traces.share(),
+        telemetry: fx.telemetry.share(),
         mem_sink: std.sync.Sink.share<MemoryJob>(fx.mem_sink),
         turns: fx.turns.share(),
         codemode_pool: fx.codemode_pool.share(),
@@ -163,7 +168,7 @@ pub fn FalqRuntime.close_cell(move cell: std.sync.Shared<std.sync.Mutex<FalqRunt
 }
 
 pub fn FalqRuntime.close(move fx: FalqRuntime) needs { std.sys.Fs, std.sys.Process } {
-    let FalqRuntime { db, readers, hub, subagents, vec_cache, model_cache, discovery_cache, traces, mem_sink, turns, codemode_pool, file_guard, config_shared, scrubber, mcp_callers, oauth_pending, .. } = move fx
+    let FalqRuntime { db, readers, hub, subagents, vec_cache, model_cache, discovery_cache, telemetry, mem_sink, turns, codemode_pool, file_guard, config_shared, scrubber, mcp_callers, oauth_pending, .. } = move fx
     std.sync.Shared.release_mutex<Map<str, agent.McpOAuthPending>>(move oauth_pending)
     std.sync.Shared.release_mutex<Map<u64, (str, str)>>(move mcp_callers)
     std.sync.Shared.release_mutex<agent.SecretScrubber>(move scrubber)
@@ -175,7 +180,7 @@ pub fn FalqRuntime.close(move fx: FalqRuntime) needs { std.sys.Fs, std.sys.Proce
     }
     std.sync.Sink.release<MemoryJob>(move mem_sink)
     std.sync.Shared.release_mutex<store.Config>(move config_shared)
-    std.sync.Shared.release_mutex<TraceStore>(move traces)
+    FalqTelemetry.close(move telemetry)
     PromptDiscoveryCache.release(move discovery_cache)
     std.sync.Shared.release_mutex<ModelCatalogCache>(move model_cache)
     std.sync.Shared.release_mutex<store.VectorCache>(move vec_cache)
@@ -267,7 +272,8 @@ pub fn thread_model(fx: FalqRuntime, id: str) -> str needs { std.sys.Fs, std.sys
 }
 
 /// Persists a turn, then queues it. The row comes first, so an accepted turn survives a crash.
-pub fn submit_turn(fx: FalqRuntime, job: agent.TurnJob) -> SubmitResult needs { std.sys.Fs, std.sys.Clock } {
+/// Its span becomes a child of `parent`, else of the turn that delegated it.
+pub fn submit_turn(fx: FalqRuntime, job: agent.TurnJob, parent: otel.SpanContext = otel.SpanContext.invalid()) -> SubmitResult needs { std.sys.Fs, std.sys.Clock } {
     let now_ms = wall_ms()
     let queued = job.clone()
     queued.created_at = now_ms
@@ -298,6 +304,7 @@ pub fn submit_turn(fx: FalqRuntime, job: agent.TurnJob) -> SubmitResult needs { 
             }
         }
     }
+    fx.telemetry.link_turn(job.turn_id, parent, job.options.parent_thread_id)
     if !fx.turns.submit(queued) {
         let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => (try s.withdraw_queued_turn(job.turn_id)).is_ok() }
         return .Rejected { error: "turn queue is full" }
@@ -313,6 +320,7 @@ pub fn steer_thread(
     text: str,
     options: agent.TurnOptions,
     op_id: str,
+    parent: otel.SpanContext = otel.SpanContext.invalid(),
 ) -> SteerReply needs { std.sys.Fs, std.sys.Clock } {
     if fx.turns.active_turn(thread_id) is .Some(turn_id) {
         let now_ms = wall_ms()
@@ -334,7 +342,7 @@ pub fn steer_thread(
         op_id: op_id.clone(),
         prompt: text.clone(),
         options: options.clone(),
-    })
+    }, parent)
     match res {
         .Queued => SteerReply { ok: true, turn_id: new_id }
         .Duplicate { row } => SteerReply { ok: true, turn_id: row.id.clone() }
@@ -343,11 +351,11 @@ pub fn steer_thread(
 }
 
 /// Steering from a person, who carries no delegation chain. Preserves the thread's configured model.
-pub fn steer_from_user(fx: FalqRuntime, thread_id: str, text: str) -> SteerReply needs { std.sys.Fs, std.sys.Clock } {
+pub fn steer_from_user(fx: FalqRuntime, thread_id: str, text: str, parent: otel.SpanContext = otel.SpanContext.invalid()) -> SteerReply needs { std.sys.Fs, std.sys.Clock } {
     steer_thread(fx, thread_id, text, agent.TurnOptions {
         model: thread_model(fx, thread_id),
         interaction_mode: thread_mode(fx, thread_id),
-    }, fresh_op_id("steer"))
+    }, fresh_op_id("steer"), parent)
 }
 
 /// Cancels a thread's running turn and every queued one. False when there was nothing to cancel.
@@ -686,8 +694,8 @@ pub fn execute_turn(fx: FalqRuntime, job: agent.TurnJob) needs { std.sys.Fs, std
         agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "turn_started", frame)
     }
     run_turn_hooks(fx, job, "before:turn")
-    let span_start_mono = std.sys.Clock.now()
-    let span_start_wall = std.sys.Clock.wall().ns
+    let span = fx.telemetry.start_turn(job.turn_id, job.thread_id)
+    let started_ns = std.sys.Clock.now()
     let abort = fx.turns.abort_signal(job.thread_id)
     defer std.sync.Shared.release<std.sync.WaitFlag>(move abort)
     let result: Result<agent.TurnOutcome, agent.LlmError> = scope {
@@ -698,7 +706,9 @@ pub fn execute_turn(fx: FalqRuntime, job: agent.TurnJob) needs { std.sys.Fs, std
         std.tasks.Task.join_ok(move watcher)
         r
     }
-    let span_dur = std.sys.Clock.now() - span_start_mono
+    let ran_ns = std.sys.Clock.now() - started_ns
+    observe_since(fx.telemetry.metrics.turn_ms, started_ns)
+    fx.telemetry.end_turn(job.thread_id)
     if fx.turns.is_interrupted(job.thread_id) {
         // Shutdown: the row stays incomplete and the next boot resumes this turn from its journal.
         let _ = fx.turns.finish(job.thread_id)
@@ -708,16 +718,7 @@ pub fn execute_turn(fx: FalqRuntime, job: agent.TurnJob) needs { std.sys.Fs, std
     // Outside the turn's scope, where a cancelled turn can still run git.
     let left_behind = release_turn_worktree(fx, job)
     let end = commit_result(fx, job, result, cancelled, left_behind)
-    record_trace_span(fx.db, fx.traces, TraceSpan {
-        trace_id: job.turn_id.clone(),
-        span_id: "turn:${std.sync.next_unique_id()}",
-        name: "falq.turn",
-        thread_id: job.thread_id.clone(),
-        status: end.phase.clone(),
-        start_ns: span_start_wall,
-        duration_ns: span_dur,
-        error: end.error.clone(),
-    })
+    fx.telemetry.finish_span(fx.db, move span, end.phase, end.error, ran_ns)
     // Free the thread before telling anyone, so a waiter can message it again at once.
     let unseen = fx.turns.finish(job.thread_id)
     settle_turn(fx, job, end)

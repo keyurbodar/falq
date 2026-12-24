@@ -309,8 +309,8 @@ test "Phase R1-R4: Auth/GCRA middleware (401/200/429), VT100 terminal hub, subag
         defer { FalqRuntime.close(move fx) }
         let cell = fx.to_cell()
         defer { FalqRuntime.close_cell(move cell) }
-        let lim = std.sync.Shared.new_mutex<ratelimit.Limiter>(store.new_api_limiter(50u64, 50u64))
-        defer { std.sync.Shared.release_mutex<ratelimit.Limiter>(move lim) }
+        let lim = ClientLimiter.new(50u64, 50u64)?
+        defer { ClientLimiter.close(move lim) }
         let m = FalqMetrics.new(check_linux_inotify_ready())
         defer { FalqMetrics.close(move m) }
         let access_key = "falq-secret-key"
@@ -407,7 +407,7 @@ test "Phase R1-R4: Auth/GCRA middleware (401/200/429), VT100 terminal hub, subag
 }
 
 
-test "pkg/metrics counters, pkg/log JSONL formatting, pkg/watch Linux inotify, and std.tasks scoped fork" {
+test "pkg/metrics counters, pkg/log ring capture, pkg/watch Linux inotify, and std.tasks scoped fork" {
     provide { std.sys.Host } {
         let m = FalqMetrics.new()
         defer { FalqMetrics.close(move m) }
@@ -417,8 +417,10 @@ test "pkg/metrics counters, pkg/log JSONL formatting, pkg/watch Linux inotify, a
         let snap = m.snapshot()
         assert snap.requests_total == 5u64 && snap.auth_rejected_total == 1u64 && snap.rate_limited_total == 0u64
 
-        let line = format_structured_log(std.log.Level.Info, "falq booted", "falq.main", 1000i64)
-        assert line.contains("\"falq booted\"") && line.contains("\"falq\"")
+        let logs: Option<FalqLogs> = .Some(FalqLogs.new())
+        defer { release_logs(move logs) }
+        log_event(logs, .Info, "falq.main", "falq booted")
+        assert logs is .Some(kept) && kept.recent(1u64)[0].message == "falq booted"
 
         assert check_linux_inotify_ready()
 
@@ -497,17 +499,19 @@ test "DBOS-grade SqliteStepStore replays memoized steps on crash recovery with z
 priv const EDGE_KEY: str = "edge-access-key"
 priv const EDGE_JWT: str = "edge-test-hs256-secret-32-bytes!"
 
-priv struct EdgeFixture {
+pub struct EdgeFixture {
     pub db: std.sync.Shared<std.sync.Mutex<store.Store>>
     pub hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>
     pub terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>
     pub subagents: std.sync.Shared<std.sync.Mutex<agent.SubagentHubState>>
-    pub limiter: std.sync.Shared<std.sync.Mutex<ratelimit.Limiter>>
+    pub limiter: ClientLimiter
     pub cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>
     pub m: FalqMetrics
 }
 
-priv fn EdgeFixture.open() -> EdgeFixture needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+pub fn EdgeFixture.open() -> EdgeFixture needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let limiter = ClientLimiter.new(1000u64, 1000u64)?
+    errdefer { ClientLimiter.close(move limiter) }
     let hub_raw = agent.EventHubState.new("epoch-edge")?
     let terms_raw = agent.TerminalHubState.new()?
     let subagents_raw = agent.SubagentHubState.new(2u64)?
@@ -528,20 +532,20 @@ priv fn EdgeFixture.open() -> EdgeFixture needs { std.sys.Fs, std.sys.Random, st
         hub: move hub,
         terms: move terms,
         subagents: move subagents,
-        limiter: std.sync.Shared.new_mutex<ratelimit.Limiter>(store.new_api_limiter(1000u64, 1000u64)),
+        limiter: move limiter,
         cell: move cell,
         m: FalqMetrics.new(),
     }
 }
 
-priv fn EdgeFixture.close(move f: EdgeFixture) needs { std.sys.Fs, std.sys.Process, pty.PtySys, std.os.Libc } {
+pub fn EdgeFixture.close(move f: EdgeFixture) needs { std.sys.Fs, std.sys.Process, pty.PtySys, std.os.Libc } {
     let EdgeFixture { db, hub, terms, subagents, limiter, cell, m } = move f
     FalqRuntime.close_cell(move cell)
     std.sync.Shared.release_mutex_with<store.Store>(move db, { move s => s.close() })
     std.sync.Shared.release_mutex<agent.EventHubState>(move hub)
     std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, { move t => t.close_all() })
     std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents)
-    std.sync.Shared.release_mutex<ratelimit.Limiter>(move limiter)
+    ClientLimiter.close(move limiter)
     FalqMetrics.close(move m)
 }
 
@@ -873,15 +877,15 @@ test "GET /threads/{id}/session reports the thread's settings, turn and plan, an
             assert idle.turn_phase == "idle" && idle.active_turn_id.is_empty() && idle.queued_turns == 0u64
             assert idle.todos.len() == 3u64 && idle.todos_completed == 1u64 && idle.current_todo == "write"
 
-            assert FalqApi.send_turn("t1", SendRequest { prompt: "a", op_id: "h1" }).harness == "claude"
-            assert FalqApi.send_turn("t1", SendRequest { prompt: "b", op_id: "h2", harness: "adk", model: "m2" }).harness == "adk"
-            assert FalqApi.send_turn("t1", SendRequest { prompt: "b", op_id: "h2", harness: "claude" }).harness == "adk"
-            assert FalqApi.send_turn("t1", SendRequest { prompt: "c", op_id: "h3", harness: "no-such-harness" }).harness == "adk"
-            assert FalqApi.send_turn("t9", SendRequest { prompt: "d", op_id: "h4", sync: true }).harness == "adk"
-            let typo = FalqApi.send_turn("t1", SendRequest { prompt: "e", op_id: "h5", interaction_mode: "paln" })
+            assert FalqApi.send_turn("t1", SendRequest { prompt: "a", op_id: "h1" }, .None, .None).harness == "claude"
+            assert FalqApi.send_turn("t1", SendRequest { prompt: "b", op_id: "h2", harness: "adk", model: "m2" }, .None, .None).harness == "adk"
+            assert FalqApi.send_turn("t1", SendRequest { prompt: "b", op_id: "h2", harness: "claude" }, .None, .None).harness == "adk"
+            assert FalqApi.send_turn("t1", SendRequest { prompt: "c", op_id: "h3", harness: "no-such-harness" }, .None, .None).harness == "adk"
+            assert FalqApi.send_turn("t9", SendRequest { prompt: "d", op_id: "h4", sync: true }, .None, .None).harness == "adk"
+            let typo = FalqApi.send_turn("t1", SendRequest { prompt: "e", op_id: "h5", interaction_mode: "paln" }, .None, .None)
             assert !typo.ok && typo.error.contains("interaction_mode")
             for (op, mode, stored) in [("m1", "", "default"), ("m2", "plan", "plan"), ("m3", agent.MODE_APPROVAL_REQUIRED, agent.MODE_APPROVAL_REQUIRED)] {
-                assert FalqApi.send_turn("t8", SendRequest { prompt: "e", op_id: op.clone(), interaction_mode: mode.clone() }).ok
+                assert FalqApi.send_turn("t8", SendRequest { prompt: "e", op_id: op.clone(), interaction_mode: mode.clone() }, .None, .None).ok
                 let queued = std.sync.Shared.with_mutex<store.Store, Option<store.DurableTurnRow>>(f.db) { mut s => s.get_turn_by_op_id(op) ?? .None }
                 assert queued is .Some(q) && decode_options(q.options_json).interaction_mode == stored
             }
@@ -916,9 +920,9 @@ test "DELETE /threads/{id} cancels the running turn and drops the queued ones fi
                 runtime_mode: "full-access", status: "idle", brief: "", provider_session_ids_json: "{}", created_at: 1i64, updated_at: 1i64,
             }
             assert FalqApi.upsert_thread(row).ok
-            let other = FalqApi.send_turn("t2", SendRequest { prompt: "x", op_id: "o" })
-            let running = FalqApi.send_turn("t1", SendRequest { prompt: "a", op_id: "r" })
-            let queued = FalqApi.send_turn("t1", SendRequest { prompt: "b", op_id: "q" })
+            let other = FalqApi.send_turn("t2", SendRequest { prompt: "x", op_id: "o" }, .None, .None)
+            let running = FalqApi.send_turn("t1", SendRequest { prompt: "a", op_id: "r" }, .None, .None)
+            let queued = FalqApi.send_turn("t1", SendRequest { prompt: "b", op_id: "q" }, .None, .None)
             assert other.ok && running.ok && queued.ok
             assert fx.turns.claim_turn(running.turn_id) is .Some(_)
             assert srv.call(http.TestReq.delete("/api/v1/threads/t1").bearer(EDGE_KEY)).json<OkReply>()?.ok
@@ -973,70 +977,6 @@ test "every WebSocket route refuses other origins, whatever credentials they car
             }
         }
     }
-}
-
-priv fn numbered_span(n: u64) -> TraceSpan {
-    TraceSpan { trace_id: "t${n}", span_id: "s${n}", name: "falq.turn", thread_id: "thr", status: "done", start_ns: n.to_i64(), duration_ns: n }
-}
-
-/// Whether `spans` are exactly the spans numbered `first..end`, in order.
-priv fn are_spans(spans: [TraceSpan], first: u64, end: u64) -> bool {
-    if spans.len() != end - first {
-        return false
-    }
-    for i in 0u64..spans.len() {
-        if spans[i] != numbered_span(first + i) {
-            return false
-        }
-    }
-    true
-}
-
-test "TraceStore keeps the latest spans in order as its ring fills, wraps and wraps again" {
-    let ts = TraceStore.new()
-    assert ts.recent().is_empty()
-    for n in 0u64..1100u64 {
-        ts.record(numbered_span(n))
-        let count = n + 1u64
-        if count == 3u64 || count == 511u64 || count == 512u64 || count == 513u64 || count == 600u64 || count == 1024u64 || count == 1100u64 {
-            let held = std.num.min(count, 512u64)
-            assert are_spans(ts.recent(512u64).view_of(), count - held, count)
-            assert are_spans(ts.recent(2u64).view_of(), count - 2u64, count)
-            assert are_spans(ts.recent().view_of(), count - std.num.min(count, 100u64), count)
-        }
-    }
-}
-
-test "TraceStore.record moves 10k spans into a full ring without allocating" {
-    let ts = TraceStore.new()
-    let spans: Vec<TraceSpan> = Vec.with_capacity(10_000u64)
-    for n in 0u64..10_000u64 {
-        spans.push(numbered_span(n))
-    }
-    for n in 0u64..512u64 {
-        ts.record(numbered_span(n))
-    }
-    let allocs = std.perf.heap_allocs()
-    let started = std.perf.now_ns()
-    for span in move spans {
-        ts.record(move span)
-    }
-    let spent = std.perf.now_ns() - started
-    assert std.perf.heap_allocs() == allocs
-    assert are_spans(ts.recent(512u64).view_of(), 9_488u64, 10_000u64)
-    // Reported, not asserted: wall time depends on the machine.
-    let _ = dbg("TraceStore.record: ${spent / 10_000u64} ns/span over 10k spans")
-}
-
-/// `blood bench apps/falq/api_tests.blood`: one record into a full ring.
-pub fn bench_trace_store_record(mut b: std.perf.Bencher) -> u64 {
-    let ts = TraceStore.new()
-    let n: u64 = 0u64
-    while b.step() {
-        ts.record(numbered_span(n))
-        n += 1u64
-    }
-    ts.recent(1u64).len()
 }
 
 test "falq ask takes a known mode, and an explicit model where no default is configured" {

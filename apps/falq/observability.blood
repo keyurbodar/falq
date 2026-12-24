@@ -1,27 +1,108 @@
-/// Structured JSONL logging (`pkg/log`), lock-free atomic counters (`pkg/metrics`), Linux `inotify` (`pkg/watch`), and `std.tasks` structured concurrency.
+/// The server's one view of itself: metrics (`pkg/metrics`), traces (`pkg/otel`) and logs (`std.Log` through `pkg/log`),
+/// with optional OTLP export of the last two.
 namespace falq
 
-@derive(Copy, std.Json, Eq, Show)
+/// Upper bounds of the latency histograms, in milliseconds. Turns may run for many minutes.
+priv const LATENCY_BUCKETS_MS: [f64; 14] = [1.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 5000.0, 15000.0, 60000.0, 300000.0, 1800000.0]
+
+/// `GET /api/v1/metrics`; `GET /metrics` serves the whole registry in the Prometheus text format.
+@derive(std.Json, Eq, Show)
 pub struct MetricsSnapshot {
     pub requests_total: u64
     pub auth_rejected_total: u64
     pub rate_limited_total: u64
     pub inotify_ready: bool
+    pub turns_total: u64 = 0u64
+    pub tool_calls_total: u64 = 0u64
+    pub active_turns: i64 = 0i64
+    pub ws_clients: i64 = 0i64
+    pub connected_nodes: i64 = 0i64
 }
 
+/// Lock-free handles to the series of `registry`.
 pub struct FalqMetrics {
+    pub registry: metrics.Registry
     pub requests: metrics.Counter
     pub auth_rejected: metrics.Counter
     pub rate_limited: metrics.Counter
-    pub inotify_ready: bool
+    pub turns: metrics.Counter
+    pub tool_calls: metrics.Counter
+    pub active_turns: metrics.Gauge
+    pub ws_clients: metrics.Gauge
+    pub connected_nodes: metrics.Gauge
+    pub inotify_ready: metrics.Gauge
+    pub request_ms: metrics.Histogram
+    pub turn_ms: metrics.Histogram
+    pub tool_ms: metrics.Histogram
 }
 
+/// `assert`, for a function that holds a linear value.
+priv fn must(ok: bool) {
+    assert ok
+}
+
+priv fn new_counter(r: metrics.Registry, name: str, help: str) -> metrics.Counter {
+    let c = metrics.Counter.new()
+    must((try r.register_counter(name, help, c)).is_ok())
+    c
+}
+
+priv fn new_gauge(r: metrics.Registry, name: str, help: str) -> metrics.Gauge {
+    let g = metrics.Gauge.new()
+    must((try r.register_gauge(name, help, g)).is_ok())
+    g
+}
+
+priv fn new_latency(r: metrics.Registry, name: str, help: str) -> metrics.Histogram {
+    let h = match move (try metrics.Histogram.new(LATENCY_BUCKETS_MS)) {
+        .Ok(made) => move made
+        .Err(_) => {
+            must(false)
+            metrics.Histogram.with_default_buckets()
+        }
+    }
+    must((try r.register_histogram(name, help, h)).is_ok())
+    h
+}
+
+/// Traps on a bad or repeated name, which only a mistake in this function can cause.
 pub fn FalqMetrics.new(inotify_ready: bool = false) -> FalqMetrics {
+    let r = metrics.Registry.new()
+    let m = FalqMetrics {
+        requests: new_counter(r, "falq_http_requests_total", "HTTP requests and WebSocket calls received."),
+        auth_rejected: new_counter(r, "falq_auth_rejected_total", "Requests refused for a missing or invalid credential."),
+        rate_limited: new_counter(r, "falq_rate_limited_total", "Requests refused by the per-client rate limit."),
+        turns: new_counter(r, "falq_turns_total", "Turns started."),
+        tool_calls: new_counter(r, "falq_tool_calls_total", "Tool calls started by turns."),
+        active_turns: new_gauge(r, "falq_active_turns", "Turns running now."),
+        ws_clients: new_gauge(r, "falq_ws_clients", "Open /ws connections."),
+        connected_nodes: new_gauge(r, "falq_connected_nodes", "Remote nodes with a live tunnel."),
+        inotify_ready: new_gauge(r, "falq_inotify_ready", "Whether this system lets falq watch files."),
+        request_ms: new_latency(r, "falq_http_request_duration_ms", "Time from a request's arrival to its response head, in milliseconds."),
+        turn_ms: new_latency(r, "falq_turn_duration_ms", "Time a turn ran, in milliseconds."),
+        tool_ms: new_latency(r, "falq_tool_duration_ms", "Time a tool call ran, in milliseconds."),
+        registry: move r,
+    }
+    m.inotify_ready.set(if inotify_ready { 1i64 } else { 0i64 })
+    m
+}
+
+/// Another handle to the same series. Every handle needs its own `close`.
+pub fn FalqMetrics.share(m: FalqMetrics) -> FalqMetrics {
     FalqMetrics {
-        requests: metrics.Counter.new(),
-        auth_rejected: metrics.Counter.new(),
-        rate_limited: metrics.Counter.new(),
-        inotify_ready: inotify_ready,
+        registry: m.registry.share(),
+        requests: m.requests.share(),
+        auth_rejected: m.auth_rejected.share(),
+        rate_limited: m.rate_limited.share(),
+        turns: m.turns.share(),
+        tool_calls: m.tool_calls.share(),
+        active_turns: m.active_turns.share(),
+        ws_clients: m.ws_clients.share(),
+        connected_nodes: m.connected_nodes.share(),
+        inotify_ready: m.inotify_ready.share(),
+        request_ms: m.request_ms.share(),
+        turn_ms: m.turn_ms.share(),
+        tool_ms: m.tool_ms.share(),
     }
 }
 
@@ -30,30 +111,35 @@ pub fn FalqMetrics.snapshot(m: FalqMetrics) -> MetricsSnapshot {
         requests_total: m.requests.get(),
         auth_rejected_total: m.auth_rejected.get(),
         rate_limited_total: m.rate_limited.get(),
-        inotify_ready: m.inotify_ready,
+        inotify_ready: m.inotify_ready.get() == 1i64,
+        turns_total: m.turns.get(),
+        tool_calls_total: m.tool_calls.get(),
+        active_turns: m.active_turns.get(),
+        ws_clients: m.ws_clients.get(),
+        connected_nodes: m.connected_nodes.get(),
     }
 }
 
 pub fn FalqMetrics.close(move m: FalqMetrics) {
-    metrics.Counter.close(move m.requests)
-    metrics.Counter.close(move m.auth_rejected)
-    metrics.Counter.close(move m.rate_limited)
+    let FalqMetrics { registry, requests, auth_rejected, rate_limited, turns, tool_calls, active_turns, ws_clients, connected_nodes, inotify_ready, request_ms, turn_ms, tool_ms } = move m
+    metrics.Registry.close(move registry)
+    metrics.Counter.close(move requests)
+    metrics.Counter.close(move auth_rejected)
+    metrics.Counter.close(move rate_limited)
+    metrics.Counter.close(move turns)
+    metrics.Counter.close(move tool_calls)
+    metrics.Gauge.close(move active_turns)
+    metrics.Gauge.close(move ws_clients)
+    metrics.Gauge.close(move connected_nodes)
+    metrics.Gauge.close(move inotify_ready)
+    metrics.Histogram.close(move request_ms)
+    metrics.Histogram.close(move turn_ms)
+    metrics.Histogram.close(move tool_ms)
 }
 
-pub fn format_structured_log(level: std.log.Level, message: str, component: str, now_ns: i64) -> str {
-    let rec = log.OwnedRecord {
-        kind: .Event,
-        level: level,
-        target: component.clone(),
-        ts_ns: now_ns,
-        ctx: .None,
-        parent_id: .None,
-        msg: message.clone(),
-        fields: [log.OwnedField.str("service", "falq")],
-        duration_ns: 0u64,
-        status: .Unset,
-    }
-    log.format_jsonl(rec)
+/// Records the time since `start_ns` on the monotonic clock.
+pub fn observe_since(h: metrics.Histogram, start_ns: u64) needs { std.sys.Clock } {
+    h.observe(std.sys.Clock.now().saturating_sub(start_ns).to_f64() / 1000000.0)
 }
 
 pub fn check_linux_inotify_ready() -> bool needs { std.sys.Fs } {
@@ -66,8 +152,119 @@ pub fn check_linux_inotify_ready() -> bool needs { std.sys.Fs } {
     }
 }
 
-priv const TRACE_STORE_CAP: u64 = 512u64
+// ---- logs ----
 
+/// Records `GET /api/v1/logs` can look back on.
+priv const LOG_RING_CAP: u64 = 1024u64
+
+/// One JSON object per line, for whatever collects the server's stderr.
+priv const STDERR_LOG: log.Stderr.Config = log.Stderr.Config { format: .Json, min_level: .Info }
+
+@derive(std.Json, Eq, Show)
+pub struct LogField {
+    pub key: str
+    pub value: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LogEntry {
+    pub ts_ns: i64
+    pub level: str
+    pub target: str
+    pub message: str
+    pub fields: Vec<LogField>
+}
+
+@derive(std.Json)
+pub struct LogsReply {
+    pub logs: Vec<LogEntry>
+}
+
+/// Where the server's records go besides stderr: a bounded ring, and a queue for the OTLP exporter.
+pub struct FalqLogs {
+    priv ring: std.sync.Shared<log.Ring.Buffer>
+    priv queue: std.sync.Shared<log.otlp.Queue>
+}
+
+/// Without a `queue_cap` nothing is kept for export.
+pub fn FalqLogs.new(queue_cap: u64 = 0u64) -> FalqLogs {
+    let queue = log.otlp.Queue.new(std.num.max(queue_cap, 1u64))
+    if queue_cap == 0u64 {
+        queue.shutdown()
+    }
+    FalqLogs {
+        ring: std.sync.Shared.new<log.Ring.Buffer>(log.Ring.Buffer.with_min_level(LOG_RING_CAP, .Info)),
+        queue: std.sync.Shared.new<log.otlp.Queue>(move queue),
+    }
+}
+
+pub fn FalqLogs.share(l: FalqLogs) -> FalqLogs {
+    FalqLogs { ring: l.ring.share(), queue: l.queue.share() }
+}
+
+pub fn FalqLogs.close(move l: FalqLogs) {
+    let FalqLogs { ring, queue } = move l
+    std.sync.Shared.release_with<log.Ring.Buffer>(move ring) { move b => log.Ring.Buffer.close(move b) }
+    std.sync.Shared.release_with<log.otlp.Queue>(move queue) { move q => log.otlp.Queue.close(move q) }
+}
+
+/// Sends one record through the `std.Log` sinks: stderr, and with `logs` its ring and export queue too.
+pub fn log_event(
+    logs: Option<FalqLogs>,
+    level: std.log.Level,
+    target: str,
+    message: str,
+    fields: Vec<std.log.Field> = [],
+) needs { std.sys.Clock, std.sys.Stdio } {
+    provide { std.Log.Null, log.Stderr(STDERR_LOG) } {
+        let .Some(l) = logs else {
+            std.Log.log(level, target, message, fields.view_of())
+            return
+        }
+        std.sync.Shared.with<log.Ring.Buffer, ()>(l.ring) { ring =>
+            std.sync.Shared.with<log.otlp.Queue, ()>(l.queue) { queue =>
+                provide { log.Ring(ring), log.otlp.Exporter(queue, .Info) } {
+                    std.Log.log(level, target, message, fields.view_of())
+                }
+            }
+        }
+    }
+}
+
+/// The latest `limit` records, oldest first.
+pub fn FalqLogs.recent(l: FalqLogs, limit: u64) -> Vec<LogEntry> {
+    let kept = std.sync.Shared.with<log.Ring.Buffer, Vec<log.OwnedRecord>>(l.ring) { b => b.snapshot() }
+    let n = std.num.min(kept.len(), limit)
+    let out: Vec<LogEntry> = Vec.with_capacity(n)
+    for i in (kept.len() - n)..kept.len() {
+        out.push(log_entry(kept[i]))
+    }
+    out
+}
+
+priv fn log_entry(r: log.OwnedRecord) -> LogEntry {
+    let fields: Vec<LogField> = Vec.with_capacity(r.fields.len())
+    for f in r.fields {
+        let value = match f.value {
+            .Str(v) => v.clone()
+            .Int(v) => "${v}"
+            .Uint(v) => "${v}"
+            .Float(v) => "${v}"
+            .Bool(v) => "${v}"
+        }
+        fields.push(LogField { key: f.key.clone(), value: value })
+    }
+    LogEntry { ts_ns: r.ts_ns, level: r.level.as_str(), target: r.target.clone(), message: r.msg.clone(), fields: fields }
+}
+
+// ---- traces ----
+
+/// Finished spans kept in memory, and queued turns whose request's trace context is remembered.
+priv const SPAN_RING_CAP: u64 = 512u64
+priv const ATTR_THREAD: str = "falq.thread_id"
+priv const ATTR_PHASE: str = "falq.phase"
+
+/// One span as `GET /api/v1/traces` shows it.
 @derive(std.Json, Eq, Show)
 pub struct TraceSpan {
     pub trace_id: str
@@ -80,55 +277,281 @@ pub struct TraceSpan {
     pub error: str = ""
 }
 
-/// The latest `TRACE_STORE_CAP` spans, in a ring that overwrites its oldest span in place.
-pub struct TraceStore {
-    priv spans: Vec<TraceSpan> = []
-    /// Slot of the oldest span, which the next one replaces. Stays 0 until the ring is full.
-    priv head: u64 = 0u64
+priv struct SpanState {
+    pub tracer: otel.Tracer
+    pub recent: std.VecDeque<otel.SpanData>
+    /// Turn id -> the span that asked for the turn, until the turn starts.
+    pub parents: std.VecDeque<(str, otel.SpanContext)>
+    /// Thread id -> the span of the turn it is running.
+    pub active: Map<str, otel.SpanContext>
 }
 
-pub fn TraceStore.new() -> TraceStore {
-    TraceStore { spans: Vec.with_capacity(TRACE_STORE_CAP) }
+/// Which signals `OTEL_EXPORTER_OTLP_*` asks to export, and what is wrong with the rest.
+pub struct OtlpSettings {
+    pub traces: Option<otel.OtlpHttpConfig> = .None
+    pub logs: Option<log.otlp.Config> = .None
+    pub resource: otel.Resource = otel.Resource.with_service_name("falq")
+    pub problems: Vec<str> = []
 }
 
-pub fn TraceStore.record(mut ts: TraceStore, move span: TraceSpan) {
-    if ts.spans.len() < TRACE_STORE_CAP {
-        ts.spans.push(move span)
-        return
+/// Metrics, spans and logs of one server. Every span is kept, whatever its caller samples: `GET /api/v1/traces` lists them.
+pub struct FalqTelemetry {
+    pub metrics: FalqMetrics
+    pub logs: FalqLogs
+    priv spans: std.sync.Shared<std.sync.Mutex<SpanState>>
+    priv export: Option<otel.SharedBatchProcessor>
+}
+
+pub fn FalqTelemetry.new(inotify_ready: bool = false, otlp: OtlpSettings = OtlpSettings {}) -> FalqTelemetry needs { std.sys.Random } fails { std.sys.IoError } {
+    let made: Result<otel.Tracer, std.os.Errno> = try otel.Tracer.new(otel.TracerConfig { scope: otel.Scope.new("falq"), sampler: otel.Sampler.always_on() })
+    let .Ok(tracer) = move made else {
+        fail std.sys.IoError { kind: .Other { code: 0i32 }, path: "trace ids" }
     }
-    ts.spans[ts.head] = move span
-    ts.head = (ts.head + 1u64) % TRACE_STORE_CAP
+    let export: Option<otel.SharedBatchProcessor> = if otlp.traces is .Some(_) {
+        .Some(otel.SharedBatchProcessor.new(otlp.resource.clone()))
+    } else {
+        .None
+    }
+    FalqTelemetry {
+        metrics: FalqMetrics.new(inotify_ready),
+        logs: FalqLogs.new(if otlp.logs is .Some(c) { c.max_queue } else { 0u64 }),
+        spans: std.sync.Shared.new_mutex<SpanState>(SpanState {
+            tracer: move tracer,
+            recent: std.VecDeque.new<otel.SpanData>(),
+            parents: std.VecDeque.new<(str, otel.SpanContext)>(),
+            active: Map.new(),
+        }),
+        export: move export,
+    }
 }
 
-/// The latest `limit` spans, oldest first.
-pub fn TraceStore.recent(ts: TraceStore, limit: u64 = 100u64) -> Vec<TraceSpan> {
-    let lim = if limit == 0u64 || limit > TRACE_STORE_CAP { 100u64 } else { limit }
-    let count = ts.spans.len()
-    let n = std.num.min(count, lim)
-    let out: Vec<TraceSpan> = Vec.with_capacity(n)
-    for i in (count - n)..count {
-        out.push(ts.spans[(ts.head + i) % count].clone())
+/// Another handle to the same telemetry. Every handle needs its own `close`.
+pub fn FalqTelemetry.share(t: FalqTelemetry) -> FalqTelemetry {
+    let export: Option<otel.SharedBatchProcessor> = if t.export is .Some(e) { .Some(e.share()) } else { .None }
+    FalqTelemetry { metrics: t.metrics.share(), logs: t.logs.share(), spans: t.spans.share(), export: move export }
+}
+
+pub fn FalqTelemetry.close(move t: FalqTelemetry) {
+    let FalqTelemetry { metrics: m, logs, spans, export } = move t
+    FalqMetrics.close(move m)
+    FalqLogs.close(move logs)
+    std.sync.Shared.release_mutex<SpanState>(move spans)
+    if move export is .Some(e) {
+        otel.SharedBatchProcessor.release(move e)
+    }
+}
+
+/// The W3C trace context a request carries; invalid when it has none.
+pub fn trace_parent(traceparent: Option<str>, tracestate: Option<str>) -> otel.SpanContext {
+    otel.extract_trace_context_from_str(traceparent ?? "", tracestate ?? "") ?? otel.SpanContext.invalid()
+}
+
+priv fn wall_u64() -> u64 needs { std.sys.Clock } {
+    std.num.max(std.sys.Clock.wall().ns, 0i64).to_u64()
+}
+
+/// Remembers which span asked for the queued turn `turn_id`: `parent`, or without one the turn now running on
+/// `from_thread`. A turn resumed after a restart starts a trace of its own.
+pub fn FalqTelemetry.link_turn(t: FalqTelemetry, turn_id: str, parent: otel.SpanContext, from_thread: str) {
+    std.sync.Shared.with_mutex<SpanState, ()>(t.spans) { mut st =>
+        let asked_by = if parent.is_valid() { parent.clone() } else { st.active.get_cloned(from_thread) ?? return }
+        if st.parents.len() >= SPAN_RING_CAP {
+            let _ = st.parents.pop_front()
+        }
+        st.parents.push_back((turn_id.clone(), asked_by))
+    }
+}
+
+/// Takes the context [[FalqTelemetry.link_turn]] left for `turn_id`.
+priv fn SpanState.take_parent(mut st: SpanState, turn_id: str) -> otel.SpanContext {
+    let found = otel.SpanContext.invalid()
+    let rest: std.VecDeque<(str, otel.SpanContext)> = std.VecDeque.new()
+    while st.parents.pop_front() is .Some((id, ctx)) {
+        if id == turn_id { found = ctx } else { rest.push_back((id, ctx)) }
+    }
+    st.parents = move rest
+    found
+}
+
+/// Opens the span of a turn, which its tool calls and subagents then have as their parent.
+pub fn FalqTelemetry.start_turn(t: FalqTelemetry, turn_id: str, thread_id: str) -> otel.Span needs { std.sys.Clock } {
+    t.metrics.turns.inc()
+    t.metrics.active_turns.inc()
+    let now = wall_u64()
+    let span = std.sync.Shared.with_mutex<SpanState, otel.Span>(t.spans) { mut st =>
+        let parent = st.take_parent(turn_id)
+        let opened = st.tracer.start_span("falq.turn", .Consumer, parent, now)
+        st.active.insert(thread_id.clone(), opened.context.clone())
+        opened
+    }
+    span.set_str(ATTR_THREAD, thread_id)
+    span.set_str("falq.turn_id", turn_id)
+    span
+}
+
+/// The turn on `thread_id` runs no more. Comes before the thread is free for its next turn.
+pub fn FalqTelemetry.end_turn(t: FalqTelemetry, thread_id: str) {
+    t.metrics.active_turns.dec()
+    std.sync.Shared.with_mutex<SpanState, ()>(t.spans) { mut st =>
+        let _ = st.active.remove(thread_id)
+    }
+}
+
+/// Opens the span of a tool call by the turn running on `thread_id`.
+pub fn FalqTelemetry.start_tool(t: FalqTelemetry, thread_id: str, tool: str) -> otel.Span needs { std.sys.Clock } {
+    t.metrics.tool_calls.inc()
+    let now = wall_u64()
+    let span = std.sync.Shared.with_mutex<SpanState, otel.Span>(t.spans) { mut st =>
+        let parent = st.active.get_cloned(thread_id) ?? otel.SpanContext.invalid()
+        st.tracer.start_span("falq.tool.${tool}", .Internal, parent, now)
+    }
+    span.set_str(ATTR_THREAD, thread_id)
+    span
+}
+
+/// Ends a span `duration_ns` after its start: into the ring, SQLite `trace_spans`, and the export queue when there is one.
+pub fn FalqTelemetry.finish_span(
+    t: FalqTelemetry,
+    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    move span: otel.Span,
+    phase: str,
+    error: str,
+    duration_ns: u64,
+) needs { std.sys.Fs } {
+    span.set_str(ATTR_PHASE, phase)
+    span.set_status(if error.is_empty() { .Ok } else { .Error }, error)
+    let end_ns = span.start_time_unix_nano + duration_ns
+    let .Some(data) = span.finish(end_ns) else { return }
+    let row = span_row(data)
+    let _ = std.sync.Shared.with_mutex<store.Store, bool>(db_ref) { mut s => (try s.insert_trace_span(row)).is_ok() }
+    if t.export is .Some(e) {
+        let _ = e.on_end(data.clone())
+    }
+    std.sync.Shared.with_mutex<SpanState, ()>(t.spans) { mut st =>
+        if st.recent.len() >= SPAN_RING_CAP {
+            let _ = st.recent.pop_front()
+        }
+        st.recent.push_back(data)
+    }
+}
+
+priv fn span_attr(s: otel.SpanData, key: str) -> str {
+    for a in s.attributes {
+        if a.key == key && a.value is .Str(v) { return v.clone() }
+    }
+    ""
+}
+
+priv fn span_row(s: otel.SpanData) -> store.TraceSpanRow {
+    store.TraceSpanRow {
+        trace_id: s.context.trace_id.to_hex(),
+        span_id: s.context.span_id.to_hex(),
+        name: s.name.clone(),
+        thread_id: span_attr(s, ATTR_THREAD),
+        status: span_attr(s, ATTR_PHASE),
+        start_ns: s.start_time_unix_nano.to_i64(),
+        duration_ns: s.duration_ns(),
+        error: s.status.message.clone(),
+    }
+}
+
+/// The latest `limit` finished spans in memory, newest first like the stored ones.
+pub fn FalqTelemetry.recent_spans(t: FalqTelemetry, limit: u64) -> Vec<store.TraceSpanRow> {
+    std.sync.Shared.with_mutex<SpanState, Vec<store.TraceSpanRow>>(t.spans) { mut st =>
+        let held = st.recent.len()
+        let n = std.num.min(held, limit)
+        let out: Vec<store.TraceSpanRow> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            if st.recent.get(held - 1u64 - i) is .Some(s) { out.push(span_row(s)) }
+        }
+        out
+    }
+}
+
+// ---- OTLP export ----
+
+priv const EXPORT_POLL_NS: u64 = 500_000_000u64
+/// A collector that does not answer may hold back shutdown for about two of these.
+priv const EXPORT_TIMEOUT_MS: u64 = 3_000u64
+
+priv fn env_set(name: str) -> Option<str> needs { std.sys.Env } {
+    let raw = (std.sys.Env.var(name) ?? "").trim().clone()
+    if raw.is_empty() { .None } else { .Some(raw) }
+}
+
+/// Reads the standard `OTEL_*` variables. Nothing is exported unless an endpoint is named, and a bad setting turns
+/// off its signal rather than the server.
+pub fn OtlpSettings.from_env() -> OtlpSettings needs { std.sys.Env } {
+    let out = OtlpSettings {}
+    let shared = env_set("OTEL_EXPORTER_OTLP_ENDPOINT")
+    if env_set("OTEL_SERVICE_NAME") is .Some(_) || env_set("OTEL_RESOURCE_ATTRIBUTES") is .Some(_) {
+        out.resource = otel.resource_from_env()
+    }
+    if shared is .Some(_) || env_set("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") is .Some(_) {
+        match (try otel.OtlpHttpConfig.from_env()) {
+            .Ok(c) => {
+                let bounded = c.clone()
+                bounded.timeout_ms = std.num.min(c.timeout_ms, EXPORT_TIMEOUT_MS)
+                bounded.max_retries = 1u32
+                out.traces = .Some(bounded)
+            }
+            .Err(e) => out.problems.push("traces are not exported: ${std.text.show(e)}")
+        }
+    }
+    let own = env_set("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT")
+    if shared is .Some(_) || own is .Some(_) {
+        let c = log.otlp.Config.from_env("falq")
+        // This variable names the signal's full URL, to which `pkg/log.otlp` adds the path itself.
+        if own is .Some(url) {
+            c.endpoint = if url.ends_with("/v1/logs") { url[0u64..url.len() - 8u64].clone() } else { url.clone() }
+        }
+        let checked: Result<(), log.otlp.ConfigError> = try c.validate()
+        if checked is .Err(e) {
+            out.problems.push("logs are not exported: ${std.text.show(e)}")
+        } else {
+            out.logs = .Some(c)
+        }
     }
     out
 }
 
-/// Records a span in both the in-RAM ring buffer and SQLite `trace_spans` so traces survive restarts.
-pub fn record_trace_span(
-    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
-    traces: std.sync.Shared<std.sync.Mutex<TraceStore>>,
-    span: TraceSpan,
-) needs { std.sys.Fs } {
-    std.sync.Shared.with_mutex<TraceStore, ()>(traces, { mut ts => ts.record(span.clone()) })
-    let _ = std.sync.Shared.with_mutex<store.Store, bool>(db_ref, { mut s =>
-        (try s.insert_trace_span(store.TraceSpanRow {
-            trace_id: span.trace_id.clone(),
-            span_id: span.span_id.clone(),
-            name: span.name.clone(),
-            thread_id: span.thread_id.clone(),
-            status: span.status.clone(),
-            start_ns: span.start_ns,
-            duration_ns: span.duration_ns,
-            error: span.error.clone(),
-        })).is_ok()
-    })
+/// Sends finished spans to the collector until `stop`, then what is left. Runs on a task of its own; a collector that
+/// cannot be reached costs its spans, never a turn or a request.
+pub fn run_span_export(t: FalqTelemetry, config: otel.OtlpHttpConfig, stop: std.sync.WaitFlag) needs { http.Client, std.sys.Clock, std.sys.Stdio } {
+    let .Some(queue) = t.export else { return }
+    let logs: Option<FalqLogs> = .Some(t.logs.share())
+    defer { release_logs(move logs) }
+    let exporter = otel.OtlpHttpExporter.new(config.clone())
+    let failing = false
+    let running = true
+    while running {
+        running = !stop.wait_timeout(EXPORT_POLL_NS)
+        if running && !queue.should_flush(wall_u64() / 1000000u64) {
+            continue
+        }
+        let sent: Result<otel.BatchStats, otel.Error> = try exporter.flush_shared_all(queue)
+        if sent is .Err(e) && !failing {
+            log_event(logs, .Warn, "falq.otel", "cannot export spans: ${std.text.show(e)}")
+        }
+        failing = sent.is_err()
+    }
+}
+
+/// Sends log records to the collector until [[FalqLogs.stop_export]].
+pub fn run_log_export(l: FalqLogs, config: log.otlp.Config) needs { http.Client, std.sys.Clock } {
+    std.sync.Shared.with<log.otlp.Queue, ()>(l.queue) { q => log.otlp.run_worker(q, config) }
+}
+
+pub fn FalqLogs.stop_export(l: FalqLogs) {
+    std.sync.Shared.with<log.otlp.Queue, ()>(l.queue) { q => q.shutdown() }
+}
+
+pub fn share_logs(logs: Option<FalqLogs>) -> Option<FalqLogs> {
+    if logs is .Some(l) { .Some(l.share()) } else { .None }
+}
+
+pub fn release_logs(move logs: Option<FalqLogs>) {
+    if move logs is .Some(l) {
+        FalqLogs.close(move l)
+    }
 }

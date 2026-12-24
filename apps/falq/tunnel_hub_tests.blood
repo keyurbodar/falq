@@ -15,8 +15,14 @@ priv fn run_server(
     ledger: std.sync.Shared<std.sync.Mutex<UpgradeLedger>>,
     db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
 ) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let limiter = std.sync.Shared.new_mutex<ratelimit.Limiter>(store.new_api_limiter(1000u64, 1000u64))
-    defer std.sync.Shared.release_mutex<ratelimit.Limiter>(move limiter)
+    let limiter = match move (try ClientLimiter.new(1000u64, 1000u64)) {
+        .Ok(made) => move made
+        .Err(_) => {
+            server.close()
+            return false
+        }
+    }
+    defer ClientLimiter.close(move limiter)
     let m = FalqMetrics.new(false)
     defer FalqMetrics.close(move m)
     provide { NoRoutesApp, http.Exchange.FromApp } {
@@ -283,8 +289,8 @@ test "an upgrade whose flight the ledger does not know is closed, and only fligh
         defer std.sync.Shared.release_mutex<UpgradeLedger>(move ledger)
         let lane = std.sync.Channel.new<UpgradedConn>(8u64)
         defer close_lane(move lane)
-        let limiter = std.sync.Shared.new_mutex<ratelimit.Limiter>(store.new_api_limiter(1000u64, 1000u64))
-        defer std.sync.Shared.release_mutex<ratelimit.Limiter>(move limiter)
+        let limiter = ClientLimiter.new(1000u64, 1000u64)?
+        defer ClientLimiter.close(move limiter)
         let m = FalqMetrics.new(false)
         defer FalqMetrics.close(move m)
         let taken = std.sync.Shared.new_atomic<u64>(0u64)
@@ -348,8 +354,8 @@ test "a terminal socket takes its token as a subprotocol, never from the URL, an
         defer std.sync.Shared.release_mutex<UpgradeLedger>(move ledger)
         let lane = std.sync.Channel.new<UpgradedConn>(8u64)
         defer close_lane(move lane)
-        let limiter = std.sync.Shared.new_mutex<ratelimit.Limiter>(store.new_api_limiter(1000u64, 1000u64))
-        defer std.sync.Shared.release_mutex<ratelimit.Limiter>(move limiter)
+        let limiter = ClientLimiter.new(1000u64, 1000u64)?
+        defer ClientLimiter.close(move limiter)
         let m = FalqMetrics.new(false)
         defer FalqMetrics.close(move m)
         let now_sec = std.sys.Clock.wall().ns / 1000000000i64

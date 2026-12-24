@@ -1,6 +1,17 @@
 /// `@derive(http.Api)` persistent service backed by `pkg/store` (`bsqlite`, W-TinyLFU, AES-256-GCM Vault, JWT, `pkg/decimal`) and `pkg/agent`.
 namespace falq
 
+@derive(std.Json)
+pub struct MermaidRequest {
+    pub diagram: str
+}
+
+@derive(std.Json)
+pub struct MermaidReply {
+    pub ok: bool
+    pub svg: str
+}
+
 /// Every route runs on a worker pool, never on the reactor. The calls that unblock a running turn
 /// ([[CONTROL_OPERATIONS]]) have workers of their own: behind the others they could queue behind the very turns
 /// that wait for them. [[FalqEdge]] answers health and stats on the reactor.
@@ -40,10 +51,12 @@ pub shareable service FalqApi {
     fn fork_thread(id: str, body: ForkRequest) -> ForkReply
 
     @http.post(path: "/api/v1/threads/{id}/send", body_plan: .Worker)
-    fn send_turn(id: str, body: SendRequest) -> SendReply
+    @http.headers(traceparent: "traceparent", tracestate: "tracestate")
+    fn send_turn(id: str, body: SendRequest, traceparent: Option<str>, tracestate: Option<str>) -> SendReply
 
     @http.post(path: "/api/v1/threads/{id}/steer", body_plan: .Worker)
-    fn steer_turn(id: str, body: SteerRequest) -> SteerReply
+    @http.headers(traceparent: "traceparent", tracestate: "tracestate")
+    fn steer_turn(id: str, body: SteerRequest, traceparent: Option<str>, tracestate: Option<str>) -> SteerReply
 
     @http.post(path: "/api/v1/threads/{id}/abort", body_plan: .Worker)
     fn abort_turn(id: str) -> OkReply
@@ -231,6 +244,14 @@ pub shareable service FalqApi {
     @http.get(path: "/api/v1/traces", body_plan: .Worker)
     fn list_traces() -> TracesReply
 
+    /// The latest log records, oldest first; 100 of them unless `limit` says otherwise.
+    @http.get(path: "/api/v1/logs", body_plan: .Worker)
+    @http.query_params(limit: "limit")
+    fn list_logs(limit: Option<u64>) -> LogsReply
+
+    @http.post(path: "/api/v1/mermaid/render", body_plan: .Worker)
+    fn render_mermaid(body: MermaidRequest) -> MermaidReply fails { http.Answered }
+
     @http.get(path: "/api/v1/threads/{id}/todos", body_plan: .Worker)
     fn list_todos(id: str) -> TodosReply
 
@@ -385,16 +406,16 @@ pub layer FalqApiLive(
         ForkReply { ok: forked is .Some(_), thread: forked }
     }
 
-    fn send_turn(id: str, body: SendRequest) -> SendReply {
+    fn send_turn(id: str, body: SendRequest, traceparent: Option<str>, tracestate: Option<str>) -> SendReply {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
-        send_from_client(fx, id, body)
+        send_from_client(fx, id, body, trace_parent(traceparent, tracestate))
     }
 
-    fn steer_turn(id: str, body: SteerRequest) -> SteerReply {
+    fn steer_turn(id: str, body: SteerRequest, traceparent: Option<str>, tracestate: Option<str>) -> SteerReply {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
-        steer_from_user(fx, id, body.prompt)
+        steer_from_user(fx, id, body.prompt, trace_parent(traceparent, tracestate))
     }
 
     fn abort_turn(id: str) -> OkReply {
@@ -800,6 +821,19 @@ pub layer FalqApiLive(
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
         TracesReply { spans: recent_traces(fx) }
+    }
+
+    fn list_logs(limit: Option<u64>) -> LogsReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        LogsReply { logs: fx.telemetry.logs.recent(limit ?? 100u64) }
+    }
+
+    fn render_mermaid(body: MermaidRequest) -> MermaidReply fails { http.Answered } {
+        match draw_mermaid(body.diagram) {
+            .Ok(reply) => reply
+            .Err(why) => fail http.Answered { answer: http.Response.error_json(400u16, "invalid_diagram", why) }
+        }
     }
 
     fn list_todos(id: str) -> TodosReply {

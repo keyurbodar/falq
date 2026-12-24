@@ -31,27 +31,32 @@ priv const WS_CLOSE_TOKEN_EXPIRED: u16 = 4001u16
 priv const TOKEN_WAKER: u64 = 0u64
 
 priv linear enum WsCommand {
-    Accept { conn: http.DetachedConn, jwt_exp_sec: i64 }
+    Accept { conn: http.DetachedConn, by: WsClient }
     Frame { frame: agent.LiveFrame }
     /// A finished `chat.send`, already encoded.
     Reply { conn: u64, message: std.bytes.Bytes }
     Stop
 }
 
-@derive(Copy)
-priv struct NotedExp {
-    pub exp_sec: i64
+/// Who a connection belongs to: the key of their rate limit, and when their token expires, 0 for never.
+priv struct WsClient {
+    pub key: str = "ws"
+    pub jwt_exp_sec: i64 = 0i64
+}
+
+priv struct NotedClient {
+    pub client: WsClient
     pub seq: u64
 }
 
-/// Token expiries by connection key, from the upgrade request until its socket is accepted.
-priv struct NotedExps {
-    pub by_conn: std.SecureMap<str, NotedExp>
+/// Clients by connection key, from the upgrade request until its socket is accepted.
+priv struct NotedClients {
+    pub by_conn: std.SecureMap<str, NotedClient>
     pub next_seq: u64
 }
 
 /// An upgrade that dies before its socket arrives leaves its note behind; when full, the oldest note goes.
-priv fn NotedExps.note(mut n: NotedExps, conn_key: str, exp_sec: i64) {
+priv fn NotedClients.note(mut n: NotedClients, conn_key: str, client: WsClient) {
     if n.by_conn.len() >= WS_MAX_NOTED && !n.by_conn.contains_str(conn_key) {
         let notes = n.by_conn.values_view()
         let oldest: u64 = 0u64
@@ -64,11 +69,11 @@ priv fn NotedExps.note(mut n: NotedExps, conn_key: str, exp_sec: i64) {
         let _ = n.by_conn.remove(gone)
     }
     n.next_seq += 1u64
-    n.by_conn.insert(conn_key.clone(), NotedExp { exp_sec: exp_sec, seq: n.next_seq })
+    n.by_conn.insert(conn_key.clone(), NotedClient { client: client.clone(), seq: n.next_seq })
 }
 
-priv fn NotedExps.take(mut n: NotedExps, conn_key: str) -> i64 {
-    if n.by_conn.remove(conn_key) is .Some(e) { e.exp_sec } else { 0i64 }
+priv fn NotedClients.take(mut n: NotedClients, conn_key: str) -> WsClient {
+    if n.by_conn.remove(conn_key) is .Some(e) { e.client } else { WsClient {} }
 }
 
 priv struct WsJob {
@@ -85,7 +90,7 @@ pub struct WsPort {
     priv jobs: std.sync.Channel<WsJob>
     /// Set once `run_ws_loop` is polling.
     priv waker: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>
-    priv jwt_exps: std.sync.Shared<std.sync.Mutex<NotedExps>>
+    priv clients: std.sync.Shared<std.sync.Mutex<NotedClients>>
     /// Set when a live frame did not fit in `inbox`; no more are queued until the loop has caught up.
     priv lagged: std.sync.Shared<std.sync.Atomic<bool>>
 }
@@ -105,7 +110,7 @@ pub fn WsPort.new() -> WsPort needs { std.sys.Random } {
         inbox: std.sync.Channel.new<WsCommand>(WS_INBOX_CAP),
         jobs: std.sync.Channel.new<WsJob>(WS_JOB_QUEUE),
         waker: std.sync.Shared.new_mutex<Option<std.sys.Waker>>(.None),
-        jwt_exps: std.sync.Shared.new_mutex<NotedExps>(NotedExps { by_conn: std.SecureMap.with_key(ws_map_key()), next_seq: 0u64 }),
+        clients: std.sync.Shared.new_mutex<NotedClients>(NotedClients { by_conn: std.SecureMap.with_key(ws_map_key()), next_seq: 0u64 }),
         lagged: std.sync.Shared.new_atomic<bool>(false),
     }
 }
@@ -118,10 +123,10 @@ pub fn WsPort.stop(p: WsPort) needs { std.sys.Net } {
 }
 
 pub fn WsPort.close(move p: WsPort) needs { std.sys.Net } {
-    let WsPort { inbox, jobs, waker, jwt_exps, lagged } = move p
+    let WsPort { inbox, jobs, waker, clients, lagged } = move p
     std.sync.Channel.close_drain<WsCommand>(move inbox, { move c => discard_command(move c) })
     std.sync.Channel.release<WsJob>(move jobs)
-    std.sync.Shared.release_mutex<NotedExps>(move jwt_exps)
+    std.sync.Shared.release_mutex<NotedClients>(move clients)
     std.sync.Shared.release_atomic<bool>(move lagged)
     std.sync.Shared.release_mutex_with<Option<std.sys.Waker>>(move waker, { move held =>
         if move held is .Some(w) { w.release() }
@@ -136,7 +141,7 @@ priv fn WsPort.wake(p: WsPort) {
 
 priv fn discard_command(move c: WsCommand) needs { std.sys.Net } {
     match move c {
-        .Accept { conn, jwt_exp_sec: _ } => conn.close()
+        .Accept { conn, by: _ } => conn.close()
         .Frame { frame: _ } => ()
         .Reply { conn: _, message: _ } => ()
         .Stop => ()
@@ -181,13 +186,14 @@ priv fn WsPort.take_lagged(p: WsPort) -> bool {
 }
 
 pub layer WsAcceptor.Port(port: WsPort): WsAcceptor needs { std.sys.Net } {
-    fn note_jwt_exp(conn_key: str, exp_sec: i64) {
-        std.sync.Shared.with_mutex<NotedExps, ()>(port.jwt_exps, { mut n => n.note(conn_key, exp_sec) })
+    fn note_client(conn_key: str, client: str, exp_sec: i64) {
+        let by = WsClient { key: client.clone(), jwt_exp_sec: exp_sec }
+        std.sync.Shared.with_mutex<NotedClients, ()>(port.clients, { mut n => n.note(conn_key, by) })
     }
 
     fn accept(conn_key: str, move conn: http.DetachedConn) -> Option<http.DetachedConn> {
-        let exp = std.sync.Shared.with_mutex<NotedExps, i64>(port.jwt_exps, { mut n => n.take(conn_key) })
-        let _ = port.offer(.Accept { conn: move conn, jwt_exp_sec: exp })
+        let by = std.sync.Shared.with_mutex<NotedClients, WsClient>(port.clients, { mut n => n.take(conn_key) })
+        let _ = port.offer(.Accept { conn: move conn, by: by })
         port.wake()
         .None
     }
@@ -219,7 +225,7 @@ priv struct WsPeer {
     pub waits_writable: bool
     pub last_heard_ns: u64
     pub last_ping_ns: u64
-    pub jwt_exp_sec: i64 = 0i64
+    pub client: WsClient
     pub dead: bool
 }
 
@@ -381,7 +387,7 @@ priv fn is_live_channel(channel: str) -> bool {
 pub fn run_ws_jobs(port: WsPort) needs { FalqApi, std.sys.Net } {
     loop {
         let job = try { port.jobs.recv()? } catch { std.sync.ChannelClosed => return }
-        let reply = FalqApi.send_turn(job.thread_id, job.request)
+        let reply = FalqApi.send_turn(job.thread_id, job.request, .None, .None)
         if job.id is .Some(id) {
             port.post(.Reply { conn: job.conn, message: result_message<SendReply>(id, reply) })
             port.wake()
@@ -393,7 +399,7 @@ pub fn run_ws_jobs(port: WsPort) needs { FalqApi, std.sys.Net } {
 pub fn run_ws_loop(
     port: WsPort,
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
-    limiter: std.sync.Shared<std.sync.Mutex<ratelimit.Limiter>>,
+    limiter: ClientLimiter,
     m: FalqMetrics,
 ) needs { FalqApi, http.SseHub, agent.LiveFanout, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
     // Without a loop nobody would take what is posted; closed, the inbox discards it instead.
@@ -439,7 +445,7 @@ pub fn run_ws_loop(
             match move port.inbox.try_recv() {
                 .Err(_) => break
                 .Ok(c) => match move c {
-                    .Accept { conn, jwt_exp_sec } => table.accept(move conn, jwt_exp_sec, mut poll, now)
+                    .Accept { conn, by } => table.accept(move conn, by, mut poll, now)
                     .Frame { frame } => table.deliver(frame)
                     .Reply { conn, message } => {
                         if table.index_of(conn) is .Some(i) {
@@ -485,7 +491,9 @@ pub fn run_ws_loop(
             }
         }
         table.flush(mut poll)
+        m.ws_clients.set(table.peers.len().to_i64())
     }
+    m.ws_clients.set(0i64)
     let WsTable { sockets, peers: _, next_id: _, key: _ } = move table
     for s in move sockets {
         close_socket(move s, mut poll)
@@ -501,7 +509,7 @@ priv fn close_socket(move s: WsSocket, mut poll: std.sys.Poller) needs { std.sys
     std.sys.Net.close_quiet(move fd)
 }
 
-priv fn WsTable.accept(mut t: WsTable, move conn: http.DetachedConn, jwt_exp_sec: i64, mut poll: std.sys.Poller, now: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn WsTable.accept(mut t: WsTable, move conn: http.DetachedConn, by: WsClient, mut poll: std.sys.Poller, now: u64) needs { std.sys.Net, std.sys.Poll } {
     let (fd, early) = conn.into_fd()
     let id = t.next_id
     t.next_id += 1u64
@@ -526,7 +534,7 @@ priv fn WsTable.accept(mut t: WsTable, move conn: http.DetachedConn, jwt_exp_sec
         waits_writable: false,
         last_heard_ns: now,
         last_ping_ns: now,
-        jwt_exp_sec: jwt_exp_sec,
+        client: by.clone(),
         dead: false,
     })
     if full {
@@ -591,7 +599,7 @@ priv fn is_retryable(e: std.sys.IoError) -> bool {
 
 priv fn WsTable.keep_alive(mut t: WsTable, now: u64, wall_sec: i64) {
     for i in 0u64..t.peers.len() {
-        if t.peers[i].jwt_exp_sec > 0i64 && wall_sec >= t.peers[i].jwt_exp_sec && !t.peers[i].session.is_closing() {
+        if t.peers[i].client.jwt_exp_sec > 0i64 && wall_sec >= t.peers[i].client.jwt_exp_sec && !t.peers[i].session.is_closing() {
             t.peers[i].session.close(WS_CLOSE_TOKEN_EXPIRED, "token expired", mut t.peers[i].tx)
         } else if now - t.peers[i].last_heard_ns > WS_SILENCE_LIMIT_NS {
             t.peers[i].dead = true
@@ -663,7 +671,7 @@ priv fn WsTable.answer(
     text: str,
     port: WsPort,
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
-    limiter: std.sync.Shared<std.sync.Mutex<ratelimit.Limiter>>,
+    limiter: ClientLimiter,
     m: FalqMetrics,
 ) needs { FalqApi, std.sys.Clock } {
     m.requests.inc()
@@ -685,7 +693,7 @@ priv fn WsTable.answer(
         }
     }
     let conn = t.sockets.view_linear()[i].id
-    let outcome: Result<RpcAnswer, jsonrpc.RpcError> = if within_rate(limiter, m) {
+    let outcome: Result<RpcAnswer, jsonrpc.RpcError> = if within_rate(limiter, m, t.peers[i].client.key) {
         try rpc_call(mut t.peers[i], conn, req, id, port, hub)
     } else {
         .Err(jsonrpc.RpcError.new(RPC_RATE_LIMITED, "too many requests"))
@@ -781,7 +789,7 @@ priv fn rpc_call(
     if req.method_eq("chat.steer") {
         let p = req.decode_params<ChatSteerParams>()?
         let msg = if !p.prompt.is_empty() { p.prompt } else { p.text }
-        return RpcAnswer { reply: .Some(result_message<SteerReply>(reply_to, FalqApi.steer_turn(p.thread_id, SteerRequest { prompt: msg }))) }
+        return RpcAnswer { reply: .Some(result_message<SteerReply>(reply_to, FalqApi.steer_turn(p.thread_id, SteerRequest { prompt: msg }, .None, .None))) }
     }
     if req.method_eq("ask.answer") {
         let p = req.decode_params<AskAnswerParams>()?
@@ -807,6 +815,7 @@ priv fn test_peer() -> WsPeer needs { std.sys.Random } {
         waits_writable: false,
         last_heard_ns: 0u64,
         last_ping_ns: 0u64,
+        client: WsClient {},
         dead: false,
     }
 }
@@ -880,15 +889,18 @@ test "a client that stops reading gets a close frame and nothing after it" {
     }
 }
 
-test "token expiries are taken once, and abandoned ones are forgotten oldest first" {
+test "noted clients are taken once, and abandoned ones are forgotten oldest first" {
     provide { std.sys.Host } {
-        let n = NotedExps { by_conn: std.SecureMap.with_key(ws_map_key()), next_seq: 0u64 }
+        let n = NotedClients { by_conn: std.SecureMap.with_key(ws_map_key()), next_seq: 0u64 }
         for i in 0u64..WS_MAX_NOTED {
-            n.note("c${i}", 100i64)
+            n.note("c${i}", WsClient { key: "user:a", jwt_exp_sec: 100i64 })
         }
-        n.note("c0", 200i64)
-        n.note("fresh", 300i64)
+        n.note("c0", WsClient { key: "user:b", jwt_exp_sec: 200i64 })
+        n.note("fresh", WsClient { key: "user:c", jwt_exp_sec: 300i64 })
         assert n.by_conn.len() == WS_MAX_NOTED
-        assert n.take("c1") == 0i64 && n.take("c0") == 200i64 && n.take("c0") == 0i64 && n.take("fresh") == 300i64
+        assert n.take("c1").jwt_exp_sec == 0i64
+        let renoted = n.take("c0")
+        assert renoted.key == "user:b" && renoted.jwt_exp_sec == 200i64
+        assert n.take("c0").jwt_exp_sec == 0i64 && n.take("fresh").jwt_exp_sec == 300i64
     }
 }

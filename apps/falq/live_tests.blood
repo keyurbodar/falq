@@ -6,12 +6,14 @@ priv struct LiveFixture {
     pub hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>
     pub terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>
     pub subagents: std.sync.Shared<std.sync.Mutex<agent.SubagentHubState>>
-    pub limiter: std.sync.Shared<std.sync.Mutex<ratelimit.Limiter>>
+    pub limiter: ClientLimiter
     pub cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>
     pub m: FalqMetrics
 }
 
 priv fn LiveFixture.open() -> LiveFixture needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let limiter = ClientLimiter.new(1000u64, 1000u64)?
+    errdefer { ClientLimiter.close(move limiter) }
     let hub_raw = agent.EventHubState.new("epoch-live")?
     let terms_raw = agent.TerminalHubState.new()?
     let subagents_raw = agent.SubagentHubState.new(2u64)?
@@ -32,7 +34,7 @@ priv fn LiveFixture.open() -> LiveFixture needs { std.sys.Fs, std.sys.Random, st
         hub: move hub,
         terms: move terms,
         subagents: move subagents,
-        limiter: std.sync.Shared.new_mutex<ratelimit.Limiter>(store.new_api_limiter(1000u64, 1000u64)),
+        limiter: move limiter,
         cell: move cell,
         m: FalqMetrics.new(),
     }
@@ -45,7 +47,7 @@ priv fn LiveFixture.close(move f: LiveFixture) needs { std.sys.Fs, std.sys.Proce
     std.sync.Shared.release_mutex<agent.EventHubState>(move hub)
     std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, { move t => t.close_all() })
     std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents)
-    std.sync.Shared.release_mutex<ratelimit.Limiter>(move limiter)
+    ClientLimiter.close(move limiter)
     FalqMetrics.close(move m)
 }
 
@@ -119,7 +121,7 @@ test "FalqExchange streams live turns over SSE, resumes from Last-Event-ID, rese
             assert srv.call(stream_req("/api/v1/events/stream")).status == 200u16
             assert http.SseHub.subscriber_count("thread:t1") == 1u64
             assert drained() == ""
-            let sent = FalqApi.send_turn("t1", SendRequest { prompt: "hi", op_id: "op-1", sync: true })
+            let sent = FalqApi.send_turn("t1", SendRequest { prompt: "hi", op_id: "op-1", sync: true }, .None, .None)
             assert sent.ok && sent.text == "hello"
             assert drained() == "text_delta#1 text_delta#2 turn_finished#3 turn_settled#4 turn_settled#1"
 

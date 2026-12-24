@@ -71,7 +71,7 @@ test "run_git_argv rejects flag injection and handles missing repo cleanly" {
     }
 }
 
-test "content-addressed blobs, base64, HMAC-SHA256 webhook verification, and TraceStore work end-to-end" {
+test "content-addressed blobs, base64, and HMAC-SHA256 webhook verification work end-to-end" {
     provide { std.sys.Host } {
         let raw = std.bytes.of_str("hello multimodal blob")
         let b64 = store.base64_encode(raw.view_of())
@@ -102,18 +102,6 @@ test "content-addressed blobs, base64, HMAC-SHA256 webhook verification, and Tra
             updated_at: 1000i64,
         })?
         assert db.get_webhook("wh-gh")? is .Some(wh) && wh.name == "GitHub"
-
-        let ts = TraceStore.new()
-        ts.record(TraceSpan {
-            trace_id: "t1",
-            span_id: "s1",
-            name: "falq.turn",
-            thread_id: "thr-1",
-            status: "done",
-            start_ns: 100i64,
-            duration_ns: 5000u64,
-        })
-        assert ts.recent(10u64).len() == 1u64
     }
 }
 

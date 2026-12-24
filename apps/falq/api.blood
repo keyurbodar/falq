@@ -271,7 +271,7 @@ pub layer FalqApiLive(
     terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
     subagents: std.sync.Shared<std.sync.Mutex<agent.SubagentHubState>>,
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
-): FalqApi needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, pty.PtySys, std.os.Libc, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner } {
+): FalqApi needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, pty.PtySys, std.os.Libc, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.AcpSessions, agent.McpTools } {
     fn health() -> HealthReply {
         HealthReply {
             status: "ok",
@@ -294,7 +294,7 @@ pub layer FalqApiLive(
                 path: "builtin",
             },
             agent.probe_harness_binary("claude", "claude-stream-json", "claude"),
-            agent.probe_harness_binary("codex", "acp-jsonrpc", "codex"),
+            agent.probe_harness_binary("codex", "acp-jsonrpc", "codex-acp"),
             agent.probe_harness_binary("opencode", "acp-jsonrpc", "opencode"),
             agent.probe_harness_binary("antigravity", "acp-jsonrpc", "antigravity-acp"),
         ]
@@ -372,6 +372,7 @@ pub layer FalqApiLive(
                 err => std.text.show(err)
             }
         })
+        agent.AcpSessions.close_thread(id)
         OkReply { ok: err_msg.is_empty(), error: err_msg }
     }
 
@@ -961,10 +962,10 @@ pub layer FalqApiLive(
     }
 
     fn resize_terminal(id: str, body: TerminalResizeRequest) -> OkReply {
-        let ok = std.sync.Shared.with_mutex<agent.TerminalHubState, bool>(terms, |mut st: agent.TerminalHubState| -> bool {
-            st.resize(id, body.rows, body.cols)
-        })
-        OkReply { ok: ok }
+        match agent.control_terminal(terms, id, .Resize { rows: body.rows, cols: body.cols }) {
+            .Ok(_) => OkReply { ok: true }
+            .Err(reason) => OkReply { ok: false, error: reason }
+        }
     }
 
     fn screen_terminal(id: str) -> TerminalScreenReply {
@@ -978,10 +979,7 @@ pub layer FalqApiLive(
     }
 
     fn close_terminal(id: str) -> OkReply {
-        let ok = std.sync.Shared.with_mutex<agent.TerminalHubState, bool>(terms, |mut st: agent.TerminalHubState| -> bool {
-            st.close(id)
-        })
-        OkReply { ok: ok }
+        OkReply { ok: agent.close_terminal(terms, id) }
     }
 
     fn worktree_create(body: WorktreeRequest) -> OkReply {

@@ -1,0 +1,225 @@
+/// ACP sessions and the Claude CLI runner against real scripted child processes.
+namespace agent
+
+/// Speaks just enough ACP to script one agent. Every reply is keyed on the prompt's words.
+priv const MOCK_ACP: str = r##"
+say() { printf '%s\n' "$1"; }
+req_id() { rest=${1#*\"id\":}; printf '%s' "${rest%%[,\}]*}"; }
+update() { say "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"$sid\",\"update\":$1}}"; }
+sid=sess-1
+echo 'mock agent starting'
+while IFS= read -r line; do
+  id=$(req_id "$line")
+  case "$line" in
+    *'"method":"initialize"'*)
+      say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true}}}" ;;
+    *'"method":"session/load"'*'"sessionId":"sess-lost"'*)
+      say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32602,\"message\":\"unknown session\"}}" ;;
+    *'"method":"session/load"'*)
+      sid=sess-old
+      update '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"REPLAYED"}}'
+      say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
+    *'"method":"session/new"'*)
+      say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"sess-1\",\"configOptions\":[{\"id\":\"model\",\"category\":\"model\",\"currentValue\":\"small\"}]}}" ;;
+    *'"method":"session/set_config_option"'*)
+      model=big
+      say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
+    *'"method":"session/prompt"'*crash*)
+      echo 'agent blew up' >&2
+      exit 3 ;;
+    *'"method":"session/prompt"'*slow*)
+      update '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"working"}}'
+      IFS= read -r line
+      case "$line" in
+        *'"method":"session/cancel"'*) say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"cancelled\"}}" ;;
+      esac ;;
+    *'"method":"session/prompt"'*)
+      update '{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"hmm"}}'
+      update '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hel"}}'
+      update '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"lo"}}'
+      update '{"sessionUpdate":"tool_call","toolCallId":"t1","title":"edit main","status":"pending","rawInput":{"path":"a.txt"}}'
+      say "{\"jsonrpc\":\"2.0\",\"id\":\"perm-1\",\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"$sid\",\"options\":[{\"optionId\":\"always\",\"name\":\"a\",\"kind\":\"allow_always\"},{\"optionId\":\"once\",\"name\":\"o\",\"kind\":\"allow_once\"},{\"optionId\":\"no\",\"name\":\"n\",\"kind\":\"reject_once\"}]}}"
+      IFS= read -r answer
+      picked=none
+      case "$answer" in
+        *'"optionId":"once"'*'"id":"perm-1"'*) picked=once ;;
+        *'"optionId":"no"'*'"id":"perm-1"'*) picked=no ;;
+      esac
+      update "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"t1\",\"status\":\"completed\",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":\"picked=$picked\"}}]}"
+      update "{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"pid=$$ model=$model\"}}"
+      say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\",\"usage\":{\"inputTokens\":7,\"outputTokens\":3,\"totalTokens\":10}}}" ;;
+  esac
+done
+"##
+
+priv layer RecordingSink(seen: std.sync.Shared<std.sync.Mutex<Vec<Event>>>): EventSink {
+    fn emit(ev: Event) {
+        std.sync.Shared.with_mutex<Vec<Event>, ()>(seen, { mut v => v.push(ev.clone()) })
+    }
+}
+
+/// Asks the turn to stop as soon as it has streamed any text.
+priv layer AbortOnText(seen: std.sync.Shared<std.sync.Mutex<Vec<Event>>>): TurnAbort {
+    fn requested() -> bool {
+        std.sync.Shared.with_mutex<Vec<Event>, bool>(seen, { mut v =>
+            for ev in v {
+                if ev is .TextDelta { .. } {
+                    return true
+                }
+            }
+            false
+        })
+    }
+}
+
+priv fn take_events(seen: std.sync.Shared<std.sync.Mutex<Vec<Event>>>) -> Vec<Event> {
+    std.sync.Shared.with_mutex<Vec<Event>, Vec<Event>>(seen, { mut v =>
+        let out = v.clone()
+        v.clear()
+        out
+    })
+}
+
+priv fn mock_turn(prompt: str) -> AcpTurnRequest {
+    AcpTurnRequest {
+        thread_id: "thr",
+        harness: "mock",
+        launch: StdioLaunch { program: "/bin/sh", args: ["-c", MOCK_ACP], cwd: "/" },
+        prompt: prompt.clone(),
+        timeout_ms: 20000u64,
+    }
+}
+
+test "an ACP session streams deltas, answers permission requests, and stays alive between turns" {
+    let seen = std.sync.Shared.new_mutex<Vec<Event>>([])
+    defer std.sync.Shared.release_mutex<Vec<Event>>(move seen)
+    let pool = std.sync.Shared.new_mutex<AcpPoolState>(AcpPoolState.new())
+    provide { std.sys.Host } {
+        defer std.sync.Shared.release_mutex_with<AcpPoolState>(move pool, { move p => p.close_all() })
+        provide { RecordingSink(seen), TurnAbort.None, AcpSessionPool(pool) } {
+            let req = mock_turn("hello")
+            req.auto_approve = true
+            req.model = "big"
+            let first = run_acp_turn(req)?
+            assert first.provider_session_id == "sess-1"
+            assert first.text.starts_with("Hello\n\npid=") && first.text.ends_with("model=big")
+            assert first.usage.input_tokens == 7i64 && first.usage.output_tokens == 3i64
+            let evs = take_events(seen)
+            assert evs[0] == .ThinkingDelta { text: "hmm" }
+            assert evs[1] == .TextDelta { text: "Hel" }
+            assert evs[2] == .TextDelta { text: "lo" }
+            assert evs[3] == .ToolStarted { call_id: "t1", name: "edit main", args_json: "{\"path\":\"a.txt\"}" }
+            assert evs[4] == .ToolFinished { call_id: "t1", name: "edit main", output: "picked=once", blocked: false }
+            assert evs.len() == 7u64
+
+            // The same process answers again, and without approval the refusal option is chosen.
+            req.auto_approve = false
+            let second = run_acp_turn(req)?
+            assert second.text == first.text
+            assert take_events(seen)[4] == .ToolFinished { call_id: "t1", name: "edit main", output: "picked=no", blocked: false }
+
+            // A dead agent fails its turn with its own words, and the next turn starts a new one.
+            let crashed: Result<ExternalTurnResult, LlmError> = try run_acp_turn(mock_turn("crash"))
+            assert crashed is .Err(e) && e.message.contains("agent blew up")
+            let _ = take_events(seen)
+            let third = run_acp_turn(req)?
+            assert third.text != first.text
+        }
+    }
+}
+
+test "an aborted ACP turn sends session/cancel and keeps the session" {
+    let seen = std.sync.Shared.new_mutex<Vec<Event>>([])
+    defer std.sync.Shared.release_mutex<Vec<Event>>(move seen)
+    provide { std.sys.Host, RecordingSink(seen) } {
+        let started = provide { TurnAbort.None } { AcpSession.start(mock_turn("slow"))? }
+        let s = move started
+        let stopped: Result<ExternalTurnResult, LlmError> = provide { AbortOnText(seen) } { try s.prompt(mock_turn("slow")) }
+        let again: Result<ExternalTurnResult, LlmError> = provide { TurnAbort.None } { try s.prompt(mock_turn("hello")) }
+        AcpSession.close(move s)
+        assert stopped is .Err(e) && e.status == 499u64
+        assert again is .Ok(r) && r.text.starts_with("Hello")
+    }
+}
+
+test "an ACP session resumes a stored session id and opens a new one when it is gone" {
+    let seen = std.sync.Shared.new_mutex<Vec<Event>>([])
+    defer std.sync.Shared.release_mutex<Vec<Event>>(move seen)
+    provide { std.sys.Host, RecordingSink(seen), TurnAbort.None, AcpSessions.None } {
+        let req = mock_turn("hello")
+        req.session_id = "sess-old"
+        let resumed = run_acp_turn(req)?
+        assert resumed.provider_session_id == "sess-old" && !resumed.text.contains("REPLAYED")
+        req.session_id = "sess-lost"
+        assert run_acp_turn(req)?.provider_session_id == "sess-1"
+
+        let missing = mock_turn("hello")
+        missing.launch = StdioLaunch { program: "falq-no-such-agent" }
+        let failed: Result<ExternalTurnResult, LlmError> = try run_acp_turn(missing)
+        assert failed is .Err(e) && e.message.contains("falq-no-such-agent")
+    }
+}
+
+/// Prints one delta, then waits for `$dir/go` before finishing, so a buffered reader never returns.
+/// `env` undoes an ignored SIGINT inherited from a background test run; a shell cannot trap one.
+priv const MOCK_CLAUDE: str = r##"#!/usr/bin/env -S --default-signal=INT sh
+dir=$(dirname "$0")
+prompt=$(cat)
+trap 'echo stopped > "$dir/stopped"; exit 130' INT
+delta() { printf '%s\n' "{\"type\":\"stream_event\",\"session_id\":\"c-1\",\"parent_tool_use_id\":$3,\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"$1_delta\",\"$1\":\"$2\"}}}"; }
+delta thinking pondering null
+delta text "got $prompt" null
+delta text subagent-noise '"toolu_1"'
+case "$prompt" in
+  denied) printf '%s\n' '{"type":"result","is_error":true,"result":"not logged in"}'; exit 1 ;;
+  forever) while :; do sleep 0.05; done ;;
+esac
+while [ ! -e "$dir/go" ]; do sleep 0.02; done
+printf '%s' '{"type":"result","session_id":"c-1","result":"final answer","usage":{"input_tokens":5,"output_tokens":2,"cache_read_input_tokens":4},"total_cost_usd":0.25}'
+"##
+
+/// Lets the mock finish only once its first text delta has been delivered.
+priv layer ReleaseOnText(seen: std.sync.Shared<std.sync.Mutex<Vec<Event>>>, dir: str): EventSink needs { std.sys.Fs } {
+    fn emit(ev: Event) {
+        std.sync.Shared.with_mutex<Vec<Event>, ()>(seen, { mut v => v.push(ev.clone()) })
+        if ev is .TextDelta { .. } {
+            let _ = try std.sys.Fs.write_atomic("${dir}/go", b"")
+        }
+    }
+}
+
+test "run_claude_cli streams deltas while the CLI is still running and interrupts it on abort" {
+    let seen = std.sync.Shared.new_mutex<Vec<Event>>([])
+    defer std.sync.Shared.release_mutex<Vec<Event>>(move seen)
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-claude")?
+        defer { td.close() ?? () }
+        let program = "${td.path()}/claude"
+        std.sys.Fs.write_atomic(program, std.bytes.of_str(MOCK_CLAUDE).view_of())?
+        let _ = run_bash("chmod +x '${program}'", "", 5000u64)?
+        let req = ClaudeRunRequest { prompt: "hi", program: program.clone(), timeout_ms: 20000u64 }
+        let out = provide { ReleaseOnText(seen, td.path()), TurnAbort.None } { run_claude_cli(req)? }
+        assert out.text == "final answer" && out.provider_session_id == "c-1"
+        assert out.usage == TokenUsage { input_tokens: 5i64, output_tokens: 2i64, cache_read_tokens: 4i64, cost_micro_usd: 250000i64 }
+        let evs = take_events(seen)
+        assert evs.len() == 3u64
+        assert evs[0] == .ThinkingDelta { text: "pondering" }
+        assert evs[1] == .TextDelta { text: "got hi" }
+
+        provide { RecordingSink(seen) } {
+            req.prompt = "denied"
+            let denied: Result<ExternalTurnResult, LlmError> = provide { TurnAbort.None } { try run_claude_cli(req) }
+            assert denied is .Err(e) && e.message == "not logged in"
+            let _ = take_events(seen)
+
+            req.prompt = "forever"
+            let stopped: Result<ExternalTurnResult, LlmError> = provide { AbortOnText(seen) } { try run_claude_cli(req) }
+            assert stopped is .Err(e) && e.status == 499u64
+            assert std.sys.Fs.read_text("${td.path()}/stopped")?.trim() == "stopped"
+
+            req.timeout_ms = 300u64
+            let late: Result<ExternalTurnResult, LlmError> = provide { TurnAbort.None } { try run_claude_cli(req) }
+            assert late is .Err(e) && e.status == 504u64
+        }
+    }
+}

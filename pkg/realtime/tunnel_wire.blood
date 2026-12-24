@@ -1,0 +1,120 @@
+/// Typed frame codec over `TunnelFrame`: multiplexed request/response RPC plus long-lived bidirectional PTY byte streams.
+///
+/// PTY bytes travel base64-encoded, so chunks that split a UTF-8 sequence or carry raw control
+/// bytes survive the JSON text frames unchanged.
+namespace realtime
+
+pub const TUNNEL_METHOD_TOOL_EXEC: str = "tool.exec"
+pub const TUNNEL_METHOD_FS_READ: str = "fs.read"
+pub const TUNNEL_METHOD_FS_WRITE: str = "fs.write"
+pub const TUNNEL_METHOD_SCM_DIFF: str = "scm.diff"
+pub const TUNNEL_METHOD_SYS_STATS: str = "sys.stats"
+
+@derive(std.Json, Eq, Show)
+pub struct TunnelRpcRequest {
+    pub method: str
+    pub params_json: str = "{}"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TunnelRpcReply {
+    pub ok: bool
+    pub result_json: str = ""
+    pub error: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TunnelPtyOpen {
+    pub cwd: str = ""
+    pub rows: u64 = 24u64
+    pub cols: u64 = 80u64
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub struct TunnelPtySize {
+    pub rows: u64
+    pub cols: u64
+}
+
+@derive(Eq, Show)
+pub enum TunnelMsg {
+    RpcRequest { request: TunnelRpcRequest }
+    RpcReply { reply: TunnelRpcReply }
+    PtyOpen { open: TunnelPtyOpen }
+    PtyInput { data: Vec<u8> }
+    PtyOutput { data: Vec<u8> }
+    PtyResize { size: TunnelPtySize }
+    PtySignal { name: str }
+    PtyClose { reason: str }
+    Ping
+    Pong
+}
+
+@derive(Eq, Show)
+pub struct TunnelWireError {
+    pub message: str
+}
+
+/// Encodes `msg` for `stream_id`. Heartbeats use the reserved stream `0`.
+pub fn encode_tunnel_msg(stream_id: u64, msg: TunnelMsg) -> str {
+    match msg {
+        .RpcRequest { request } => encode_tunnel_frame(stream_id, "rpc.request", std.json.encode(request))
+        .RpcReply { reply } => encode_tunnel_frame(stream_id, "rpc.reply", std.json.encode(reply))
+        .PtyOpen { open } => encode_tunnel_frame(stream_id, "pty.open", std.json.encode(open))
+        .PtyInput { data } => encode_tunnel_frame(stream_id, "pty.input", std.enc.base64_str(data.view_of(), .Standard))
+        .PtyOutput { data } => encode_tunnel_frame(stream_id, "pty.output", std.enc.base64_str(data.view_of(), .Standard))
+        .PtyResize { size } => encode_tunnel_frame(stream_id, "pty.resize", std.json.encode(size))
+        .PtySignal { name } => encode_tunnel_frame(stream_id, "pty.signal", name)
+        .PtyClose { reason } => encode_tunnel_frame(stream_id, "pty.close", reason)
+        .Ping => encode_tunnel_frame(stream_id, "ping", "")
+        .Pong => encode_tunnel_frame(stream_id, "pong", "")
+    }
+}
+
+priv fn decode_pty_bytes(payload: str) -> Vec<u8> fails { TunnelWireError } {
+    try {
+        std.enc.base64_decode_vec(std.bytes.of_str(payload).view_of(), .Standard)?
+    } catch {
+        std.Malformed { .. } => fail TunnelWireError { message: "pty payload is not valid base64" }
+    }
+}
+
+priv fn decode_tunnel_payload<T: std.Json>(kind: str, payload: str) -> T fails { TunnelWireError } {
+    try {
+        std.json.decode<T>(payload)?
+    } catch {
+        std.json.Bad { .. } => fail TunnelWireError { message: "invalid ${kind} payload" }
+    }
+}
+
+pub fn decode_tunnel_msg(raw: str) -> (u64, TunnelMsg) fails { TunnelWireError } {
+    let .Some(frame) = decode_tunnel_frame(raw) else {
+        fail TunnelWireError { message: "malformed tunnel frame" }
+    }
+    let kind = frame.kind
+    let payload = frame.payload
+    let msg: TunnelMsg = if kind == "rpc.request" {
+        .RpcRequest { request: decode_tunnel_payload<TunnelRpcRequest>(kind, payload)? }
+    } else if kind == "rpc.reply" {
+        .RpcReply { reply: decode_tunnel_payload<TunnelRpcReply>(kind, payload)? }
+    } else if kind == "pty.open" {
+        .PtyOpen { open: decode_tunnel_payload<TunnelPtyOpen>(kind, payload)? }
+    } else if kind == "pty.input" {
+        .PtyInput { data: decode_pty_bytes(payload)? }
+    } else if kind == "pty.output" {
+        .PtyOutput { data: decode_pty_bytes(payload)? }
+    } else if kind == "pty.resize" {
+        .PtyResize { size: decode_tunnel_payload<TunnelPtySize>(kind, payload)? }
+    } else if kind == "pty.signal" {
+        .PtySignal { name: payload }
+    } else if kind == "pty.close" {
+        .PtyClose { reason: payload }
+    } else if kind == "ping" {
+        .Ping
+    } else if kind == "pong" {
+        .Pong
+    } else {
+        fail TunnelWireError { message: "unknown tunnel frame kind: ${kind}" }
+    }
+    (frame.stream_id, msg)
+}

@@ -47,7 +47,7 @@ test "FalqApi serves threads, durable /send idempotency, machines+JWT, routines,
         defer { FalqRuntime.close(move fx) }
         let cell = fx.to_cell()
         defer { FalqRuntime.close_cell(move cell) }
-        provide { pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}) } {
+        provide { pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.AcpSessions.None, agent.McpTools.None, MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}) } {
             provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents, cell), FalqApi.App } {
                 provide { http.Call.Loopback } {
             let h_resp = http.Call.execute(http.ClientRequest.get("http://local/api/v1/health"))?
@@ -200,7 +200,7 @@ test "FalqApi serves 3-tier memory, lazy MCP gateway, plugins, plugin-scoped vau
         defer { FalqRuntime.close(move fx) }
         let cell = fx.to_cell()
         defer { FalqRuntime.close_cell(move cell) }
-        provide { pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}) } {
+        provide { pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.AcpSessions.None, agent.McpTools.None, MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}) } {
             provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents, cell), FalqApi.App } {
                 provide { http.Call.Loopback } {
             let _ = http.Call.execute(http.ClientRequest.post("http://local/api/v1/memory/core").with_json(store.CoreMemoryBlock {
@@ -315,7 +315,7 @@ test "Phase R1-R4: Auth/GCRA middleware (401/200/429), VT100 terminal hub, subag
         defer { FalqMetrics.close(move m) }
         let access_key = "falq-secret-key"
 
-        provide { pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.Memory(http.SseHubConfig {}), agent.LiveFanout.None, MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}) } {
+        provide { pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.Memory(http.SseHubConfig {}), agent.LiveFanout.None, agent.NodeTunnel.None, agent.AcpSessions.None, agent.McpTools.None, MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}) } {
             provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents, cell), FalqApi.App } {
                 provide { WsAcceptor.None, http.Exchange.FromApp, FalqExchange(access_key, jsec, lim, hub, m) } {
                     let srv = http.TestServer.new()?

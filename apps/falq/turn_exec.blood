@@ -450,7 +450,7 @@ priv fn machine_endpoint(fx: FalqRuntime, machine_id: str) -> Option<str> needs 
 
 /// Runs a claimed turn to its end, settles it, and frees its thread.
 /// Needs real threads: native `Tasks.Deterministic` runs a fork inline, so the cancel watcher would never return.
-pub fn execute_turn(fx: FalqRuntime, job: agent.TurnJob) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner } {
+pub fn execute_turn(fx: FalqRuntime, job: agent.TurnJob) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.AcpSessions, agent.McpTools } {
     let started = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
         s.start_durable_turn(job.turn_id, job.attempts.to_i64() + 1i64, wall_ms()) ?? false
     }
@@ -581,7 +581,7 @@ priv struct AfterTurnPayload {
 }
 
 /// Builds the turn's context and drives the harness it asks for.
-priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob) -> agent.TurnOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner } fails { agent.LlmError } {
+priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob) -> agent.TurnOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.AcpSessions, agent.McpTools } fails { agent.LlmError } {
     let id = job.thread_id.clone()
     let o = job.options.clone()
     let is_subagent = !o.parent_thread_id.is_empty()
@@ -598,8 +598,21 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob) -> agent.TurnOutcome need
         job.prompt.clone()
     }
 
-    if harness == "claude" {
-        return run_claude_turn(fx, job, thr, prompt, cwd)?
+    if is_external_harness(harness) {
+        return run_external_turn(
+            ExternalTurn {
+                harness: harness,
+                thread_id: id,
+                cwd: cwd,
+                thread: thr,
+                op_id: job.op_id.clone(),
+                prompt: prompt,
+                model: o.model.clone(),
+                interaction_mode: o.interaction_mode.clone(),
+            },
+            fx.db,
+            fx.hub,
+        )?
     }
 
     let role = if is_subagent {
@@ -628,8 +641,9 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob) -> agent.TurnOutcome need
     } else {
         "local"
     }
-    let endpoint = if machine_id.is_empty() || machine_id == "local" { "" } else { machine_endpoint(fx, machine_id) ?? "" }
-    if explicit_machine && endpoint.is_empty() {
+    let is_remote = !machine_id.is_empty() && machine_id != "local"
+    let endpoint = if !is_remote { "" } else { machine_endpoint(fx, machine_id) ?? "" }
+    if explicit_machine && endpoint.is_empty() && !agent.NodeTunnel.is_attached(machine_id) {
         fail agent.LlmError { status: 0u64, message: "machine '${machine_id}' is not available" }
     }
     let cell = fx.to_cell()
@@ -638,13 +652,13 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob) -> agent.TurnOutcome need
     let sink_thread = if is_subagent { o.parent_thread_id.clone() } else { id.clone() }
     provide { agent.HubEventSink(sink_thread, fx.hub), SqliteStepStore(fx.db) } {
         provide { agent.RuntimeTurnControl(fx.turns, fx.db, fx.hub, id, job.turn_id) } {
-            if endpoint.is_empty() {
+            if !is_remote {
                 provide { FalqServerTools(cell, job) } {
                     agent.run_turn_durable(req, job.turn_id, hist_msgs.view_of())?
                 }
             } else {
                 let token = store.mint_falq_jwt(fx.jwt_secret, "falq-primary", "node", wall_ms() / 1000i64, 300i64) ?? ""
-                provide { agent.RemoteNodeTools(endpoint, token) } {
+                provide { agent.RemoteNodeTools(machine_id, endpoint, token) } {
                     provide { FalqServerTools(cell, job) } {
                         agent.run_turn_durable(req, job.turn_id, hist_msgs.view_of())?
                     }
@@ -652,30 +666,6 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob) -> agent.TurnOutcome need
             }
         }
     }
-}
-
-priv fn run_claude_turn(
-    fx: FalqRuntime,
-    job: agent.TurnJob,
-    thr: Option<store.ThreadRow>,
-    prompt: str,
-    cwd: str,
-) -> agent.TurnOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { agent.LlmError } {
-    let session = if thr is .Some(t) { agent.get_provider_session(t.provider_session_ids_json, "claude") ?? "" } else { "" }
-    let cr = agent.run_claude_cli(agent.ClaudeRunRequest {
-        prompt: prompt.clone(),
-        session_id: session,
-        cwd: cwd.clone(),
-        model: job.options.model.clone(),
-        timeout_ms: 120000u64,
-    })?
-    if !cr.provider_session_id.is_empty() && thr is .Some(t) {
-        let updated = t.clone()
-        updated.harness = "claude"
-        updated.provider_session_ids_json = agent.set_provider_session(updated.provider_session_ids_json, "claude", cr.provider_session_id)
-        let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => (try s.upsert_thread(updated)).is_ok() }
-    }
-    agent.TurnOutcome { text: cr.text, steps: 1u64, usage: cr.usage, messages: [] }
 }
 
 /// Queues every turn a previous process left unfinished and returns how many. A turn that keeps crashing the

@@ -867,6 +867,26 @@ pub fn Store.upsert_mcp_tool(mut s: Store, t: McpToolRow) needs { std.sys.Fs } f
     )?
 }
 
+/// Makes `rows` the only tools stored for `server`, atomically.
+pub fn Store.replace_mcp_tools(mut s: Store, server: str, rows: [McpToolRow]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = s.db.exec("BEGIN IMMEDIATE")?
+    try {
+        let gone: Vec<bsqlite.OwnedVal> = [sql_text(server)]
+        let _ = s.db.exec_params("DELETE FROM mcp_tools WHERE server = ?", gone.view_of())?
+        for t in rows {
+            s.upsert_mcp_tool(t)?
+        }
+        let _ = s.db.exec("COMMIT")?
+    } catch {
+        err => {
+            if (try s.db.exec("ROLLBACK")) is .Err(rollback_err) {
+                fail rollback_err
+            }
+            fail err
+        }
+    }
+}
+
 pub fn Store.list_mcp_tools(mut s: Store) -> Vec<McpToolRow> needs { std.sys.Fs } fails { bsqlite.Error } {
     let rs = s.db.query_params(
         "SELECT id, server, name, description, input_schema_json FROM mcp_tools ORDER BY server ASC, name ASC",

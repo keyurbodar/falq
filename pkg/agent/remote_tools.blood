@@ -1,4 +1,4 @@
-/// Remote VPS tool routing layer: forwards `ToolRunner` calls to a remote `falq-node` over HTTP/QUIC with JWT auth.
+/// Remote VPS tool routing layer: forwards `ToolRunner` calls through the machine's reverse tunnel, or to a direct `falq-node` HTTP endpoint when no tunnel is attached.
 namespace agent
 
 @derive(std.Json)
@@ -15,44 +15,98 @@ priv struct RemoteToolResp {
     pub error: str = ""
 }
 
-pub layer RemoteNodeTools(endpoint: str, jwt_token: str): ToolRunner needs { http.Client } {
-    fn execute(call: ToolCall) -> str fails { ToolError } {
-        let url = if endpoint.ends_with("/") {
-            "${endpoint}node/v1/tool/exec"
-        } else {
-            "${endpoint}/node/v1/tool/exec"
-        }
-        let req_base = http.ClientRequest.post(url).with_json(RemoteToolReq {
-            id: call.id.clone(),
-            name: call.name.clone(),
-            args_json: call.args_json.clone(),
-        })
-        let req = if !jwt_token.is_empty() {
-            try {
-                req_base.with_header("X-Falq-Token", jwt_token)?
-            } catch {
-                err => fail ToolError { tool: call.name.clone(), message: std.text.show(err) }
-            }
-        } else {
-            move req_base
-        }
-        let resp = try {
-            provide { http.Call.FromClient } { http.Call.execute(req)? }
+@derive(Eq, Show)
+pub struct NodeTunnelError {
+    pub message: str
+}
+
+/// How long the primary waits for a tunnelled tool result before cancelling its stream.
+pub const NODE_TOOL_TIMEOUT_MS: u64 = 120000u64
+
+/// Reverse tunnels attached by `falq-node --connect`, addressed by machine id.
+pub shareable service NodeTunnel {
+    fn is_attached(machine_id: str) -> bool
+    fn call(machine_id: str, method: str, params_json: str, timeout_ms: u64) -> str fails { NodeTunnelError }
+    /// Opens a shell on the node and registers it as terminal `terminal_id`.
+    fn open_pty(machine_id: str, terminal_id: str, open: realtime.TunnelPtyOpen) fails { NodeTunnelError }
+    fn send(machine_id: str, stream_id: u64, msg: realtime.TunnelMsg) -> bool
+}
+
+pub layer NodeTunnel.None: NodeTunnel {
+    fn is_attached(_machine_id: str) -> bool { false }
+    fn call(machine_id: str, _method: str, _params_json: str, _timeout_ms: u64) -> str fails { NodeTunnelError } {
+        fail NodeTunnelError { message: "no reverse tunnel attached for ${machine_id}" }
+    }
+    fn open_pty(machine_id: str, _terminal_id: str, _open: realtime.TunnelPtyOpen) fails { NodeTunnelError } {
+        fail NodeTunnelError { message: "no reverse tunnel attached for ${machine_id}" }
+    }
+    fn send(_machine_id: str, _stream_id: u64, _msg: realtime.TunnelMsg) -> bool { false }
+}
+
+priv fn decode_remote_tool_resp(tool: str, raw: str) -> str fails { ToolError } {
+    let parsed = try {
+        std.json.decode<RemoteToolResp>(raw)?
+    } catch {
+        std.json.Bad { .. } => fail ToolError { tool: tool.clone(), message: "invalid json from remote node" }
+    }
+    if !parsed.ok {
+        fail ToolError { tool: tool.clone(), message: parsed.error }
+    }
+    parsed.output
+}
+
+priv fn exec_over_http(endpoint: str, jwt_token: str, call: ToolCall) -> str needs { http.Client } fails { ToolError } {
+    let url = if endpoint.ends_with("/") {
+        "${endpoint}node/v1/tool/exec"
+    } else {
+        "${endpoint}/node/v1/tool/exec"
+    }
+    let req_base = http.ClientRequest.post(url).with_json(RemoteToolReq {
+        id: call.id.clone(),
+        name: call.name.clone(),
+        args_json: call.args_json.clone(),
+    })
+    let req = if !jwt_token.is_empty() {
+        try {
+            req_base.with_header("X-Falq-Token", jwt_token)?
         } catch {
             err => fail ToolError { tool: call.name.clone(), message: std.text.show(err) }
         }
-        let body_str = std.text.from_utf8_slice(resp.body.view_of()) ?? ""
-        if resp.status >= 400u16 {
-            fail ToolError { tool: call.name.clone(), message: "remote node error (${resp.status}): ${body_str}" }
+    } else {
+        move req_base
+    }
+    let resp = try {
+        provide { http.Call.FromClient } { http.Call.execute(req)? }
+    } catch {
+        err => fail ToolError { tool: call.name.clone(), message: std.text.show(err) }
+    }
+    let body_str = std.text.from_utf8_slice(resp.body.view_of()) ?? ""
+    if resp.status >= 400u16 {
+        fail ToolError { tool: call.name.clone(), message: "remote node error (${resp.status}): ${body_str}" }
+    }
+    decode_remote_tool_resp(call.name, body_str)?
+}
+
+/// A tunnel that is attached but fails mid-call reports the failure instead of retrying over HTTP:
+/// the tool may already have run on the node, and a second run is not safe for writes or `bash`.
+pub layer RemoteNodeTools(machine_id: str, endpoint: str, jwt_token: str): ToolRunner needs { http.Client, NodeTunnel } {
+    fn execute(call: ToolCall) -> str fails { ToolError } {
+        if NodeTunnel.is_attached(machine_id) {
+            let params = std.json.encode(RemoteToolReq {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                args_json: call.args_json.clone(),
+            })
+            let raw = try {
+                NodeTunnel.call(machine_id, realtime.TUNNEL_METHOD_TOOL_EXEC, params, NODE_TOOL_TIMEOUT_MS)?
+            } catch {
+                NodeTunnelError { message } => fail ToolError { tool: call.name.clone(), message: "tunnel to ${machine_id}: ${message}" }
+            }
+            return decode_remote_tool_resp(call.name, raw)?
         }
-        let parsed = try {
-            std.json.decode<RemoteToolResp>(body_str)?
-        } catch {
-            std.json.Bad { .. } => fail ToolError { tool: call.name.clone(), message: "invalid json from remote node" }
+        if endpoint.is_empty() {
+            fail ToolError { tool: call.name.clone(), message: "machine ${machine_id} is offline: no reverse tunnel attached and no direct endpoint" }
         }
-        if !parsed.ok {
-            fail ToolError { tool: call.name.clone(), message: parsed.error }
-        }
-        parsed.output
+        exec_over_http(endpoint, jwt_token, call)?
     }
 }

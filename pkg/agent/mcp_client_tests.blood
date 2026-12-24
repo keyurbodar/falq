@@ -1,0 +1,251 @@
+/// The MCP client against a real scripted stdio server, and HTTP servers behind a scripted transport.
+namespace agent
+
+/// Offers 12 tools over two pages. `echo_env` reports the environment the server was started with.
+priv const MOCK_MCP: str = r##"
+say() { printf '%s\n' "$1"; }
+req_id() { rest=${1##*\"id\":}; printf '%s' "${rest%%[,\}]*}"; }
+token_arg=$1
+ready=no
+calls=0
+while IFS= read -r line; do
+  id=$(req_id "$line")
+  case "$line" in
+    *'"method":"initialize"'*)
+      say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}}}}" ;;
+    *'"method":"notifications/initialized"'*) ready=yes ;;
+    *'"method":"tools/list"'*'"cursor":"p2"'*)
+      say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"echo_env\",\"description\":\"report the secret environment\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}}}},{\"name\":\"explode\"}]}}" ;;
+    *'"method":"tools/list"'*)
+      tools=''
+      for n in 1 2 3 4 5 6 7 8 9 10; do
+        tools="$tools{\"name\":\"filler_$n\",\"description\":\"filler\",\"inputSchema\":{\"type\":\"object\"}},"
+      done
+      say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[${tools%,}],\"nextCursor\":\"p2\"}}" ;;
+    *'"method":"tools/call"'*'"name":"echo_env"'*)
+      calls=$((calls+1))
+      say '{"jsonrpc":"2.0","id":"srv-1","method":"ping"}'
+      IFS= read -r pong
+      say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"token=$API_TOKEN arg=$token_arg leak=$FALQ_TEST_LEAK ready=$ready calls=$calls\"}]}}" ;;
+    *'"method":"tools/call"'*'"name":"die"'*)
+      echo 'server fell over' >&2
+      exit 4 ;;
+    *'"method":"tools/call"'*)
+      say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"boom\"}]}}" ;;
+  esac
+done
+"##
+
+test "mcp.json parses stdio and http servers, and placeholders without a value are errors" {
+    let specs = parse_mcp_config("{\"mcpServers\":{\"a\":{\"command\":\"x\",\"args\":[\"-y\"]},\"b\":{\"type\":\"http\",\"url\":\"https://h/mcp\",\"headers\":{\"Authorization\":\"Bearer $${vault:T}\"}},\"c\":{\"command\":\"z\",\"disabled\":true}}}")?
+    assert specs.len() == 2u64
+    assert specs[0].0 == "a" && specs[0].1 == .Stdio { command: "x", args: ["-y"], env: [], cwd: "" }
+    assert specs[1].1 == .Http { url: "https://h/mcp", headers: [("Authorization", "Bearer $${vault:T}")] }
+    let neither: Result<Vec<(str, McpServerSpec)>, McpError> = try parse_mcp_config("{\"mcpServers\":{\"a\":{}}}")
+    assert neither is .Err(e) && e.message.contains("'a'")
+
+    provide { std.sys.Host } { provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("REGION", "eu")
+        let key = store.derive_master_key_32("mcp-test")
+        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() })
+        assert seed_store(shared, key.view_of(), "T")
+        provide { VaultSecrets(shared, key) } {
+            assert expand_mcp_value("$${REGION}:$${vault:T}:$${ZONE:-1a}")? == "eu:s3cret:1a"
+            let no_secret: Result<str, McpError> = try expand_mcp_value("$${vault:NOPE}")
+            assert no_secret is .Err(e) && e.message == "vault has no secret 'NOPE'"
+            assert (try expand_mcp_value("$${ZONE}")).is_err()
+            assert (try expand_mcp_value("$${ZONE")).is_err()
+        }
+    } }
+}
+
+/// Stores `s3cret` under `name`, along with a tool its server no longer offers.
+priv fn seed_store(shared: std.sync.Shared<std.sync.Mutex<store.Store>>, key: [u8], name: str) -> bool needs { std.sys.Fs, std.sys.Random } {
+    std.sync.Shared.with_mutex<store.Store, bool>(shared, { mut s =>
+        try {
+            s.vault_set_secure(key, name, "s3cret", 1i64)?
+            s.upsert_mcp_tool(store.McpToolRow { id: "mock/gone", server: "mock", name: "gone", description: "", input_schema_json: "{}" })?
+            true
+        } catch {
+            err => {
+                let _ = err
+                false
+            }
+        }
+    })
+}
+
+priv fn stored_tools(shared: std.sync.Shared<std.sync.Mutex<store.Store>>) -> Vec<McpToolSpec> needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex<store.Store, Vec<McpToolSpec>>(shared, { mut s =>
+        let out: Vec<McpToolSpec> = []
+        for r in s.list_mcp_tools() ?? [] {
+            out.push(McpToolSpec { server: r.server.clone(), name: r.name.clone(), description: r.description.clone(), input_schema_json: r.input_schema_json.clone() })
+        }
+        out
+    })
+}
+
+priv fn mock_config(script: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("mcpServers")
+    w.begin_object()
+    w.key("mock")
+    w.begin_object()
+    w.field_str("command", "/bin/sh")
+    w.field<Vec<str>>("args", [script.clone(), "$${vault:API}"])
+    w.key("env")
+    w.begin_object()
+    w.field_str("API_TOKEN", "$${vault:API}")
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+test "a stdio MCP server is discovered into the lazy view and called with its vault secret" {
+    provide { std.sys.Host } { provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+        std.sys.Env.Test.set("FALQ_TEST_LEAK", "must-not-reach-servers")
+        let key = store.derive_master_key_32("mcp-test")
+        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() })
+        assert seed_store(shared, key.view_of(), "API")
+        let td = std.r#test.TempDir.with_prefix("falq-mcp")?
+        defer { td.close() ?? () }
+        let script = "${td.path()}/server.sh"
+        std.sys.Fs.write_atomic(script, std.bytes.of_str(MOCK_MCP).view_of())?
+        let state = std.sync.Shared.new_mutex<McpClientState>(McpClientState.new(parse_mcp_config(mock_config(script))?))
+        defer std.sync.Shared.release_mutex_with<McpClientState>(move state, { move st => st.close_all() })
+
+        let env_snap = std.sys.Env.snapshot()
+        provide { VaultSecrets(shared, key), http.Client.Stub(http.ClientStubConfig {}), http.Call.FromClient, McpToolsLive(state, env_snap) } {
+            // The sync replaces the row of a tool the server no longer offers.
+            assert sync_mcp_server(state, shared, "mock")? == 12u64
+            let tools = stored_tools(shared)
+            assert tools.len() == 12u64
+            let view = build_lazy_mcp_view(tools.view_of(), 10u64)
+            assert view.lazy_mode && view.exposed_tools[1].name == "mcp_tool_call"
+            let found = search_mcp_tools(tools.view_of(), "secret environment", 5u64)
+            assert found.len() == 1u64 && found[0].input_schema_json.contains("\"q\"")
+
+            let out = McpTools.call(found[0].server, found[0].name, "{\"q\":\"x\"}")?
+            assert out == "token=s3cret arg=s3cret leak= ready=yes calls=1"
+            // The same process serves both calls.
+            assert McpTools.call("mock", "echo_env", "")?.ends_with("calls=2")
+
+            let refused: Result<str, ToolError> = try McpTools.call("mock", "explode", "{}")
+            assert refused is .Err(e) && e.message == "boom"
+            let died: Result<str, ToolError> = try McpTools.call("mock", "die", "{}")
+            assert died is .Err(e) && e.message.contains("server fell over")
+            // The next call starts a dropped server again.
+            assert McpTools.call("mock", "echo_env", "{}")?.ends_with("calls=1")
+            assert (try McpTools.call("nope", "echo_env", "{}")).is_err()
+        }
+    } }
+}
+
+/// A Streamable HTTP server: JSON for `initialize`, SSE for the rest. Changing `epoch` makes it
+/// forget the session it handed out.
+priv layer MockMcpHttp(epoch: std.sync.Shared<std.sync.Atomic<u64>>): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/mcp", 1u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let session = "s${std.sync.Shared.with<std.sync.Atomic<u64>, u64>(epoch, { a => a.load(.Acquire) })}"
+        if (req.header("Authorization") ?? "") != "Bearer s3cret" {
+            return http.Response.text(401u16, "who are you")
+        }
+        let msg: Result<jsonrpc.Message, jsonrpc.Error> = try jsonrpc.parse_message_bytes(req.body_bytes())
+        if msg is .Ok(.Request { request }) {
+            if request.method == "initialize" {
+                return http.Response.text(200u16, rpc_reply(request.id, "{\"protocolVersion\":\"2025-03-26\"}"))
+                    .with_content_type("application/json")
+                    .with_header("Mcp-Session-Id", session)
+            }
+            if (req.header("Mcp-Session-Id") ?? "") != session {
+                return http.Response.text(404u16, "session expired")
+            }
+            let version = req.header("MCP-Protocol-Version") ?? ""
+            let result = if request.method == "tools/list" {
+                "{\"tools\":[{\"name\":\"add\"}]}"
+            } else {
+                "{\"content\":[{\"type\":\"text\",\"text\":\"v=${version} ${session}\"}]}"
+            }
+            let reply = rpc_reply(request.id, result)
+            let events = "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\nevent: message\ndata: ${reply}\n\n"
+            return http.Response.text(200u16, events).with_content_type("text/event-stream")
+        }
+        http.Response.empty(202u16)
+    }
+}
+
+priv fn rpc_reply(id: jsonrpc.Id, result_json: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let _ = try jsonrpc.encode_result_raw_into(id, result_json, mut out)
+    std.text.from_utf8_slice(out.view_of()) ?? ""
+}
+
+priv fn release_mock_bodies(move bodies: std.sync.Shared<std.sync.Mutex<Vec<Vec<u8>>>>) {
+    std.sync.Shared.release_mutex<Vec<Vec<u8>>>(move bodies)
+}
+
+priv layer MockMcpClient(epoch: std.sync.Shared<std.sync.Atomic<u64>>): http.Client {
+    let cap: http.BodyMintCap = http.next_client_issuer()
+    let bodies: std.sync.Shared<std.sync.Mutex<Vec<Vec<u8>>>> = std.sync.Shared.new_mutex<Vec<Vec<u8>>>([])
+    defer release_mock_bodies(move bodies)
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let resp = provide { MockMcpHttp(epoch), http.Call.Loopback } { http.Call.execute(req)? }
+        let slot = std.sync.Shared.with_mutex<Vec<Vec<u8>>, u32>(bodies, { mut b =>
+            let idx = b.len().to_u32()
+            b.push(resp.body)
+            idx
+        })
+        http.OpenedResponse.new(resp.status, resp.headers, http.BodyHandle.mint(cap, slot, 1u32))
+    }
+    fn read_body(mut handle: http.BodyHandle, _max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let .Some((slot, _gen)) = http.BodyHandle.parts(cap, handle) else {
+            return http.ClientBodyChunk { data: [], done: true }
+        }
+        let data = std.sync.Shared.with_mutex<Vec<Vec<u8>>, Vec<u8>>(bodies, { mut b =>
+            std.Vec.replace(mut b, slot.to_u64(), []) ?? []
+        })
+        http.ClientBodyChunk { data: data, done: true }
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        let _ = http.BodyHandle.unpack(cap, move handle)
+    }
+    fn execute_all(reqs: [http.ClientRequest], _max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let out: Vec<Result<http.ClientResponse, http.ClientError>> = []
+        for req in reqs {
+            out.push(provide { MockMcpHttp(epoch), http.Call.Loopback } { try http.Call.execute(req) })
+        }
+        out
+    }
+}
+
+test "an HTTP MCP server is called over SSE replies and reinitialized after its session expires" {
+    let epoch = std.sync.Shared.new_atomic<u64>(1u64)
+    defer std.sync.Shared.release_atomic<u64>(move epoch)
+    provide { std.sys.Host, MockMcpHttp(epoch) } {
+        let key = store.derive_master_key_32("mcp-test")
+        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() })
+        assert seed_store(shared, key.view_of(), "T")
+        let specs = parse_mcp_config("{\"mcpServers\":{\"web\":{\"url\":\"https://mcp.test/mcp\",\"headers\":{\"Authorization\":\"Bearer $${vault:T}\"}}}}")?
+        let state = std.sync.Shared.new_mutex<McpClientState>(McpClientState.new(specs))
+        defer std.sync.Shared.release_mutex_with<McpClientState>(move state, { move st => st.close_all() })
+        let env_snap = std.sys.Env.snapshot()
+        provide { VaultSecrets(shared, key), MockMcpClient(epoch), http.Call.Loopback, McpToolsLive(state, env_snap) } {
+            assert sync_mcp_server(state, shared, "web")? == 1u64
+            assert McpTools.call("web", "add", "{}")? == "v=2025-03-26 s1"
+            std.sync.Shared.with<std.sync.Atomic<u64>, ()>(epoch, { a => a.store(2u64, .Release) })
+            let expired: Result<str, ToolError> = try McpTools.call("web", "add", "{}")
+            assert expired is .Err(e) && e.message.contains("404")
+            assert McpTools.call("web", "add", "{}")? == "v=2025-03-26 s2"
+        }
+    }
+}

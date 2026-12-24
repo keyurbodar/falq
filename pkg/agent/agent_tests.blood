@@ -188,15 +188,7 @@ test "OpenAI tools JSON writer, glob, grep, bash, and edit_file work end to end"
 }
 
 
-test "ACP JSON-RPC 2.0 encoding and mid-session harness handoff prompt" {
-    let init_req = acp_encode_initialize(1i64)?
-    assert init_req.contains("\"jsonrpc\":\"2.0\"")
-    assert init_req.contains("\"method\":\"initialize\"")
-
-    let prompt_req = acp_encode_session_prompt(2i64, "sess-99", "fix tests")?
-    assert prompt_req.contains("\"method\":\"session/prompt\"")
-    assert prompt_req.contains("\"sessionId\":\"sess-99\"")
-
+test "mid-session harness handoff prompt carries the brief and recent turns" {
     let evs: Vec<store.EventRow> = [
         store.EventRow { id: "e1", thread_id: "t1", author: "user", text: "build falq", created_at: 1i64 },
         store.EventRow { id: "e2", thread_id: "t1", author: "assistant", text: "done", created_at: 2i64 },
@@ -225,9 +217,6 @@ test "Lazy MCP gateway collapses >10 tools into tool_search/tool_call and plugin
 
     let found = search_mcp_tools(tools.view_of(), "pull request", 5u64)
     assert found.len() == 1u64 && found[0].name == "gh_tool_7"
-
-    let call_wire = mcp_encode_tools_call(9i64, "gh_tool_7", "{\"title\":\"feat\"}")?
-    assert call_wire.contains("\"method\":\"tools/call\"") && call_wire.contains("\"gh_tool_7\"")
 
     provide { std.sys.Host } {
         let plugins: Vec<PluginManifest> = [
@@ -285,16 +274,10 @@ test "edit_file rejects ambiguous multi-match, fuzzy_find ranks with pkg/fuzzy, 
 }
 
 
-test "bash_guard blocks destructive commands and unified ACP/MCP JSON-RPC codecs round-trip" {
+test "bash_guard classifies read-only, mutating and destructive commands" {
     assert classify_bash_command("git status").risk == .ReadOnly
     assert classify_bash_command("ls -la").risk == .ReadOnly
     assert classify_bash_command("echo hi > out.txt").risk == .Mutating
     assert classify_bash_command("rm -rf /").risk == .Destructive
 
-    let snew = acp_encode_session_new(10i64, "/repo")?
-    assert snew.contains("\"method\":\"session/new\"")
-    let perm = acp_encode_permission_response(11i64, "allow_once")?
-    assert perm.contains("\"optionId\":\"allow_once\"")
-    let parsed = parse_jsonrpc_response(perm)
-    assert parsed.ok && parsed.result_json.contains("allow_once")
 }

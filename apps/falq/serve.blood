@@ -130,7 +130,7 @@ priv fn routine_task(
 priv fn turn_worker_task(
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
     workers: u64,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.AcpSessions, agent.McpTools } {
     let fx = FalqRuntime.from_cell(cell)
     defer FalqRuntime.close(move fx)
     std.tasks.parallel_for(workers) { _ =>
@@ -207,7 +207,7 @@ priv fn log_line(level: std.log.Level, message: str, component: str) needs { std
 pub fn serve_falq(
     settings: ServeSettings,
     shared: std.sync.Shared<std.sync.Mutex<store.Store>>,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, pty.PtySys, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError, http.WorkerLimitExceeded } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, pty.PtySys, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError, http.WorkerLimitExceeded } {
     // Held only to block the signals before any thread starts, so that `stop_on_signal` alone sees them.
     let signals = std.sys.Signals.open([.Term, .Int])?
     defer { signals.close() ?? () }
@@ -226,10 +226,32 @@ pub fn serve_falq(
     }
     let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(6u64)?)
     defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
+    let acp_pool = std.sync.Shared.new_mutex<agent.AcpPoolState>(agent.AcpPoolState.new())
+    defer {
+        std.sync.Shared.release_mutex_with<agent.AcpPoolState>(move acp_pool, |move p: agent.AcpPoolState| {
+            p.close_all()
+        })
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let mcp_path = std.sys.Env.var("FALQ_MCP_CONFIG") ?? "${home}/.config/kiko-preview/mcp.json"
+    let mcp = std.sync.Shared.new_mutex<agent.McpClientState>(agent.McpClientState.new(load_mcp_specs(mcp_path)))
+    defer {
+        std.sync.Shared.release_mutex_with<agent.McpClientState>(move mcp, |move st: agent.McpClientState| {
+            st.close_all()
+        })
+    }
+    let registry = std.sync.Shared.new_mutex<TunnelRegistry>(TunnelRegistry.new()?)
+    defer { std.sync.Shared.release_mutex<TunnelRegistry>(move registry) }
+    let ledger = std.sync.Shared.new_mutex<UpgradeLedger>(UpgradeLedger.new()?)
+    defer { std.sync.Shared.release_mutex<UpgradeLedger>(move ledger) }
+    let lane = std.sync.Channel.new<UpgradedConn>(MAX_WS_SESSIONS)
+    defer { close_lane(move lane) }
+    reset_stale_tunnels(shared, registry)
     let inotify_ok = check_linux_inotify_ready()
     let m = FalqMetrics.new(inotify_ok)
     defer { FalqMetrics.close(move m) }
 
+    let env_snap = std.sys.Env.snapshot()
     provide { http.DnsLookup, http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 8192u64 }) } {
         let spare = http.WorkerPool.max_workers()
         let ws_workers = if spare >= 16u64 { 4u64 } else { 1u64 + spare / 8u64 }
@@ -246,11 +268,16 @@ pub fn serve_falq(
         defer { server.release() }
         let port = WsPort.new()
         defer { port.close() }
+        let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
         provide {
             http.Client.Reactor(provider_client()),
             FalqFanout(server, port),
             agent.FallbackLlm(settings.endpoints),
             LocalTools,
+            TunnelNodeLive(registry, terms),
+            agent.AcpSessionPool(acp_pool),
+            agent.VaultSecrets(shared, settings.vault_key),
+            agent.McpToolsLive(mcp, env_snap),
             FalqApiLive(shared, settings.vault_key, settings.jwt_secret, hub, terms, subagents, cell),
             FalqWorker,
         } {
@@ -260,6 +287,12 @@ pub fn serve_falq(
                 let t_pool = fork { pool.run() }
                 let t_turns = fork { turn_worker_task(cell, turn_workers) }
                 let t_routines = fork { routine_task(cell, routine_stop) }
+                let t_sockets = fork { run_socket_workers(lane, ledger, registry, terms, shared) }
+                let t_mcp = fork {
+                    provide { std.sys.Env.Fixed(env_snap.clone()) } {
+                        connect_mcp_servers(mcp, shared, settings.vault_key.view_of(), fetch_cfg)
+                    }
+                }
                 let t_ws = fork {
                     if (try run_ws_loop(port, hub, limiter, m)) is .Err(_) {
                         log_line(.Error, "websocket loop failed; /ws is unavailable until restart", "falq.ws")
@@ -282,6 +315,7 @@ pub fn serve_falq(
                     FalqApi.App,
                     http.Exchange.FromApp,
                     FalqExchange(settings.access_key, settings.jwt_secret, limiter, hub, m),
+                    FalqGateway(settings.access_key, settings.jwt_secret, limiter, m, shared, ledger, lane),
                 } {
                     try {
                         .Ok(srv.run()?)
@@ -293,12 +327,15 @@ pub fn serve_falq(
                 fx.turns.stop()
                 routine_stop.notify_all()
                 stop_turns(hub)
+                stop_sockets(lane, registry, terms)
                 port.stop()
                 pool.close()
                 std.tasks.Task.join_ok(move t_signal)
                 std.tasks.Task.join_ok(move t_pool)
                 std.tasks.Task.join_ok(move t_turns)
                 std.tasks.Task.join_ok(move t_routines)
+                std.tasks.Task.join_ok(move t_sockets)
+                std.tasks.Task.join_ok(move t_mcp)
                 std.tasks.Task.join_ok(move t_jobs)
                 std.tasks.Task.join_ok(move t_ws)
                 if ran is .Err(why) {

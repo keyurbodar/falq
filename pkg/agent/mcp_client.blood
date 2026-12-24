@@ -1,0 +1,680 @@
+/// Live MCP client: servers from `mcp.json`, held open over stdio or Streamable HTTP, with their tools synced to `pkg/store`.
+///
+/// A stdio server is one persistent child process. An HTTP server is a session id. Either is
+/// opened on first use, reopened after it drops, and used by one caller at a time.
+namespace agent
+
+priv const MCP_PROTOCOL_VERSION: str = "2025-06-18"
+priv const MCP_CONNECT_MS: u64 = 20000u64
+priv const MCP_CALL_MS: u64 = 120000u64
+priv const MCP_POLL_MS: u64 = 100u64
+/// Bounds a server that keeps returning a `nextCursor`.
+priv const MCP_MAX_TOOL_PAGES: u64 = 64u64
+priv const MCP_MAX_REPLY_BYTES: u64 = 16777216u64
+/// Variables a stdio server inherits. Everything else, Falq's own secrets included, has to be named
+/// in its `env`.
+priv const MCP_INHERITED_ENV: [str; 9] = ["HOME", "PATH", "USER", "LOGNAME", "SHELL", "TERM", "LANG", "TMPDIR", "XDG_RUNTIME_DIR"]
+
+@derive(Eq, Show)
+pub struct McpError { pub message: str }
+
+@derive(std.Json, Eq, Show)
+priv struct McpServerWire {
+    pub command: str = ""
+    pub args: Vec<str> = []
+    pub env: Map<str, str> = Map.new()
+    pub cwd: str = ""
+    pub url: str = ""
+    pub headers: Map<str, str> = Map.new()
+    pub disabled: bool = false
+}
+
+@derive(std.Json)
+priv struct McpConfigWire { pub mcpServers: Map<str, McpServerWire> = Map.new() }
+
+/// One `mcpServers` entry, with its placeholders still unexpanded.
+@derive(Eq, Show)
+pub enum McpServerSpec {
+    Stdio { command: str, args: Vec<str>, env: Vec<(str, str)>, cwd: str }
+    Http { url: str, headers: Vec<(str, str)> }
+}
+
+/// Where `${vault:KEY}` placeholders are looked up.
+pub shareable service SecretSource {
+    fn secret(key: str) -> Option<str>
+}
+
+pub layer VaultSecrets(
+    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    vault_key: Vec<u8>,
+): SecretSource needs { std.sys.Fs } {
+    fn secret(key: str) -> Option<str> {
+        std.sync.Shared.with_mutex<store.Store, Option<str>>(db_ref, { mut s =>
+            try {
+                s.vault_get(vault_key.view_of(), key)?
+            } catch {
+                // The caller reports the placeholder it could not resolve.
+                err => {
+                    let _ = err
+                    .None
+                }
+            }
+        })
+    }
+}
+
+priv fn map_pairs(m: Map<str, str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.with_capacity(m.len())
+    for k in m.keys_view() {
+        out.push((k.clone(), m.lookup_str(k) ?? ""))
+    }
+    out
+}
+
+/// Parses the standard `mcp.json` shape, skipping servers marked `disabled`.
+pub fn parse_mcp_config(text: str) -> Vec<(str, McpServerSpec)> fails { McpError } {
+    let cfg = try {
+        std.json.decode<McpConfigWire>(text)?
+    } catch {
+        std.json.Bad { .. } => fail McpError { message: "mcp config is not valid JSON of the form {\"mcpServers\": {...}}" }
+    }
+    let out: Vec<(str, McpServerSpec)> = []
+    for name in cfg.mcpServers.keys_view() {
+        let w = cfg.mcpServers.lookup_str(name) ?? McpServerWire {}
+        if w.disabled {
+            continue
+        }
+        if w.command.is_empty() == w.url.is_empty() {
+            fail McpError { message: "mcp server '${name}' needs exactly one of `command` and `url`" }
+        }
+        let spec: McpServerSpec = if w.url.is_empty() {
+            .Stdio { command: w.command.clone(), args: w.args.clone(), env: map_pairs(w.env), cwd: w.cwd.clone() }
+        } else {
+            .Http { url: w.url.clone(), headers: map_pairs(w.headers) }
+        }
+        out.push((name.clone(), spec))
+    }
+    out
+}
+
+/// Expands `${VAR}`, `${VAR:-default}` and `${vault:KEY}`. A placeholder with no value is an
+/// error, so a server never starts with an empty credential.
+pub fn expand_mcp_value(raw: str) -> str needs { std.sys.Env, SecretSource } fails { McpError } {
+    let out = ""
+    let rest = raw.clone()
+    loop {
+        let .Ok(head) = (try rest.split_once("$${")) else {
+            out.push(rest)
+            return out
+        }
+        let .Ok(slot) = (try head.after.split_once("}")) else {
+            fail McpError { message: "unterminated placeholder in mcp config" }
+        }
+        out.push(head.before)
+        let name = slot.before
+        if name.starts_with("vault:") {
+            let key = name.strip_prefix("vault:") ?? ""
+            let .Some(v) = SecretSource.secret(key) else {
+                fail McpError { message: "vault has no secret '${key}'" }
+            }
+            out.push(v)
+        } else {
+            let var = name.clone()
+            let fallback: Option<str> = .None
+            if (try name.split_once(":-")) is .Ok(p) {
+                var = p.before.clone()
+                fallback = .Some(p.after.clone())
+            }
+            match std.sys.Env.var(var) {
+                .Some(v) => out.push(v)
+                .None => {
+                    let .Some(d) = fallback else {
+                        fail McpError { message: "environment variable '${var}' is not set" }
+                    }
+                    out.push(d)
+                }
+            }
+        }
+        rest = slot.after.clone()
+    }
+}
+
+/// An open connection. `Stdio` owns a `std.hot` handle of a `StdioRpc`.
+@derive(Eq, Show)
+priv enum McpLink {
+    Closed
+    Stdio { handle: u64 }
+    Http { session_id: str, version: str }
+}
+
+priv struct McpServer {
+    pub name: str
+    pub spec: McpServerSpec
+    pub link: McpLink = .Closed
+    pub busy: bool = false
+}
+
+pub struct McpClientState {
+    priv servers: Vec<McpServer> = []
+}
+
+pub fn McpClientState.new(move specs: Vec<(str, McpServerSpec)>) -> McpClientState {
+    let servers: Vec<McpServer> = Vec.with_capacity(specs.len())
+    for (name, spec) in specs {
+        servers.push(McpServer { name: name.clone(), spec: spec.clone() })
+    }
+    McpClientState { servers: servers }
+}
+
+pub fn McpClientState.names(st: McpClientState) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in st.servers {
+        out.push(s.name.clone())
+    }
+    out
+}
+
+pub fn McpClientState.close_all(move st: McpClientState) needs { std.sys.Process } {
+    for s in st.servers {
+        close_mcp_link(s.link)
+    }
+}
+
+priv fn close_mcp_link(link: McpLink) needs { std.sys.Process } {
+    if link is .Stdio { handle } {
+        if std.hot.try_box_take<StdioRpc>(handle) is .Some(rpc) {
+            StdioRpc.close(move rpc)
+        }
+    }
+}
+
+priv enum McpLease {
+    Granted { spec: McpServerSpec, link: McpLink }
+    Busy
+    Unknown
+}
+
+/// Takes exclusive use of server `name`. Pair with [[McpClientState.release]].
+priv fn McpClientState.lease(mut st: McpClientState, name: str) -> McpLease {
+    for i in 0u64..st.servers.len() {
+        if st.servers[i].name == name {
+            if st.servers[i].busy {
+                return .Busy
+            }
+            st.servers[i].busy = true
+            return .Granted { spec: st.servers[i].spec.clone(), link: st.servers[i].link.clone() }
+        }
+    }
+    .Unknown
+}
+
+priv fn McpClientState.release(mut st: McpClientState, name: str, link: McpLink) {
+    for i in 0u64..st.servers.len() {
+        if st.servers[i].name == name {
+            st.servers[i].busy = false
+            st.servers[i].link = link.clone()
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct McpInitializeWire { pub protocolVersion: str = "" }
+
+@derive(std.Json)
+priv struct McpToolWire {
+    pub name: str = ""
+    pub description: Option<str> = .None
+    pub inputSchema: std.json.Value = .Null
+}
+
+@derive(std.Json)
+priv struct McpToolsWire {
+    pub tools: Vec<McpToolWire> = []
+    pub nextCursor: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct McpCallWire {
+    pub content: Vec<std.json.Value> = []
+    pub isError: bool = false
+    pub structuredContent: std.json.Value = .Null
+}
+
+/// How a request ended without a result. `Refused` came from a live server, so the link stays usable.
+priv enum McpFault {
+    Refused { message: str }
+    Broken { message: str }
+}
+
+priv fn outcome_json(resp: jsonrpc.Response) -> Result<str, McpFault> {
+    match resp.outcome {
+        .Result { raw } => .Ok(raw.clone())
+        .Error { error } => .Err(.Refused { message: "${error.message} (${error.code})" })
+    }
+}
+
+/// Answers a server-to-client request. Falq declares no client capabilities, so only `ping` has an answer.
+priv fn answer_mcp_request(mut rpc: StdioRpc, req: jsonrpc.Request) {
+    if req.method == "ping" {
+        rpc.reply(req.id, "{}")
+    } else {
+        rpc.reply_error(req.id, -32601i32, "method not supported by falq: ${req.method}")
+    }
+}
+
+priv fn stdio_exchange(mut rpc: StdioRpc, method: str, params_json: str, timeout_ms: u64) -> Result<str, McpFault> needs { std.sys.Clock } {
+    let sent: Result<jsonrpc.Id, jsonrpc.Error> = try rpc.request(method, params_json)
+    let id = match sent {
+        .Ok(id) => id
+        .Err(e) => return .Err(.Refused { message: e.message })
+    }
+    let deadline = std.sys.Clock.now() + timeout_ms * 1000000u64
+    loop {
+        if std.sys.Clock.now() >= deadline {
+            rpc.forget(id)
+            if id is .Int { value } {
+                if (try rpc.notify("notifications/cancelled", "{\"requestId\":${value},\"reason\":\"timeout\"}")) is .Err(e) {
+                    return .Err(.Refused { message: e.message })
+                }
+            }
+            return .Err(.Refused { message: "${method} timed out after ${timeout_ms} ms" })
+        }
+        match rpc.poll(MCP_POLL_MS) {
+            .Idle => {}
+            .Closed { reason } => return .Err(.Broken { message: reason })
+            .Message { message } => match message {
+                .Request { request } => answer_mcp_request(mut rpc, request)
+                .Notification { .. } => {}
+                .Response { response } => if response.id == id {
+                    return outcome_json(response)
+                }
+            }
+        }
+    }
+}
+
+/// The response to `id` in an HTTP reply body: the body itself, or one event of an SSE stream.
+priv fn http_reply_for(mut client: jsonrpc.Client, id: jsonrpc.Id, content_type: str, body: [u8]) -> Option<jsonrpc.Response> {
+    if !content_type.lower().starts_with("text/event-stream") {
+        return matching_response(mut client, id, body)
+    }
+    // A stream may end without the blank line that dispatches its last event.
+    let stream = std.bytes.Bytes.with_capacity(body.len() + 2u64)
+    stream.push_bytes(body)
+    stream.push_str("\n\n")
+    let parser = http.SseParser.new()
+    let at: u64 = 0u64
+    while at < stream.len() {
+        let ev = try {
+            parser.step(stream.view_of(), mut at)?
+        } catch {
+            http.BadReply { .. } => return .None
+        }
+        let .Some(e) = ev else { return .None }
+        if matching_response(mut client, id, std.bytes.of_str(e.data).view_of()) is .Some(r) {
+            return .Some(r)
+        }
+    }
+    .None
+}
+
+priv fn matching_response(mut client: jsonrpc.Client, id: jsonrpc.Id, payload: [u8]) -> Option<jsonrpc.Response> {
+    // Requests and notifications may share the stream; `receive` refuses those and unknown ids.
+    let got: Result<Vec<jsonrpc.Response>, jsonrpc.Error> = try client.receive(payload)
+    if got is .Ok(list) {
+        for r in list {
+            if r.id == id {
+                return .Some(r.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv struct McpHttpTarget {
+    pub url: str
+    pub headers: Vec<(str, str)>
+    pub session_id: str
+    pub version: str
+}
+
+priv fn mcp_http_post(t: McpHttpTarget, body: str, timeout_ms: u64) -> http.ClientResponse needs { http.Call } fails { McpError } {
+    let headers = t.headers.clone()
+    headers.push(("Accept", "application/json, text/event-stream"))
+    if !t.session_id.is_empty() {
+        headers.push(("Mcp-Session-Id", t.session_id.clone()))
+    }
+    if !t.version.is_empty() {
+        headers.push(("MCP-Protocol-Version", t.version.clone()))
+    }
+    try {
+        let req = http.ClientRequest.post(t.url).with_json_body(body).with_options(http.RequestOptions {
+            headers: headers,
+            timeout: .Some(http.ClientTimeout { headers_ms: timeout_ms, total_ms: timeout_ms, idle_ms: timeout_ms }),
+            max_response_bytes: .Some(MCP_MAX_REPLY_BYTES),
+        })?
+        http.Call.execute(req)?
+    } catch {
+        // Names the failure only: the error's own text would repeat the URL, which may hold a key.
+        http.ClientError.Request { .. } => fail McpError { message: "could not reach the mcp server" }
+        http.ClientError.Response { .. } => fail McpError { message: "the mcp server's reply could not be read" }
+        _ => fail McpError { message: "mcp server headers are not valid HTTP headers" }
+    }
+}
+
+/// Sends one request over HTTP. Returns its result and the session id the reply assigned, if any.
+priv fn http_exchange(t: McpHttpTarget, method: str, params_json: str, timeout_ms: u64) -> (Result<str, McpFault>, str) needs { http.Call } {
+    let client = jsonrpc.Client.new()
+    let body = std.bytes.Bytes.new()
+    let sent: Result<jsonrpc.Id, jsonrpc.Error> = try client.call_raw_into(method, .Some(params_json.clone()), mut body)
+    let id = match sent {
+        .Ok(id) => id
+        .Err(e) => return (.Err(.Refused { message: e.message }), "")
+    }
+    let posted: Result<http.ClientResponse, McpError> = try mcp_http_post(t, std.text.from_utf8_slice(body.view_of()) ?? "", timeout_ms)
+    let resp = match move posted {
+        .Ok(r) => r
+        .Err(e) => return (.Err(.Broken { message: e.message }), "")
+    }
+    let session = resp.headers.get("Mcp-Session-Id") ?? ""
+    if http_reply_for(mut client, id, resp.headers.get("Content-Type") ?? "", resp.body.view_of()) is .Some(r) {
+        return (outcome_json(r), session)
+    }
+    (.Err(.Broken { message: "mcp server answered HTTP ${resp.status} without a JSON-RPC response" }), session)
+}
+
+priv fn expand_pairs(pairs: [(str, str)]) -> Vec<(str, str)> needs { std.sys.Env, SecretSource } fails { McpError } {
+    let out: Vec<(str, str)> = Vec.with_capacity(pairs.len())
+    for (k, v) in pairs {
+        out.push((k.clone(), expand_mcp_value(v)?))
+    }
+    out
+}
+
+/// The environment of a stdio server: the inherited basics, then its own entries over them.
+priv fn stdio_env(own: [(str, str)]) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for name in MCP_INHERITED_ENV {
+        let overridden = false
+        for (k, _) in own {
+            overridden = overridden || k == name
+        }
+        if !overridden {
+            if std.sys.Env.var(name) is .Some(v) {
+                out.push("${name}=${v}")
+            }
+        }
+    }
+    for (k, v) in own {
+        out.push("${k}=${v}")
+    }
+    out
+}
+
+priv fn initialize_params() -> str {
+    "{\"protocolVersion\":\"${MCP_PROTOCOL_VERSION}\",\"capabilities\":{},\"clientInfo\":{\"name\":\"falq\",\"version\":\"0.1.0\"}}"
+}
+
+priv fn negotiated_version(init_json: str) -> str {
+    let got = try {
+        std.json.decode<McpInitializeWire>(init_json)?.protocolVersion
+    } catch {
+        std.json.Bad { .. } => MCP_PROTOCOL_VERSION.clone()
+    }
+    if got.is_empty() { MCP_PROTOCOL_VERSION.clone() } else { got }
+}
+
+priv fn http_target(spec_url: str, spec_headers: [(str, str)], session_id: str, version: str) -> McpHttpTarget needs { std.sys.Env, SecretSource } fails { McpError } {
+    McpHttpTarget {
+        url: expand_mcp_value(spec_url)?,
+        headers: expand_pairs(spec_headers)?,
+        session_id: session_id.clone(),
+        version: version.clone(),
+    }
+}
+
+/// Starts or dials the server and runs the `initialize` handshake.
+priv fn open_mcp_link(spec: McpServerSpec) -> McpLink needs { std.sys.Process, std.sys.Env, std.sys.Clock, http.Call, SecretSource } fails { McpError } {
+    match spec {
+        .Stdio { command, args, env, cwd } => {
+            let full_args: Vec<str> = Vec.with_capacity(args.len())
+            for a in args {
+                full_args.push(expand_mcp_value(a)?)
+            }
+            let launch = StdioLaunch {
+                program: expand_mcp_value(command)?,
+                args: full_args,
+                cwd: expand_mcp_value(cwd)?,
+                env: .Some(stdio_env(expand_pairs(env.view_of())?.view_of())),
+            }
+            let rpc = try {
+                StdioRpc.spawn(launch)?
+            } catch {
+                std.sys.IoError { .. } => fail McpError { message: "could not start '${launch.program}'" }
+            }
+            let ready = start_stdio_session(mut rpc)
+            if ready is .Err(why) {
+                StdioRpc.close(move rpc)
+                fail McpError { message: why }
+            }
+            match std.hot.try_box_new_shared<StdioRpc>(move rpc) {
+                .Ok(h) => .Stdio { handle: h }
+                .Err(back) => {
+                    StdioRpc.close(move back)
+                    fail McpError { message: "too many live mcp servers" }
+                }
+            }
+        }
+        .Http { url, headers } => {
+            let t = http_target(url, headers.view_of(), "", "")?
+            let (res, session) = http_exchange(t, "initialize", initialize_params(), MCP_CONNECT_MS)
+            let raw = mcp_result(res)?
+            t.session_id = session.clone()
+            t.version = negotiated_version(raw)
+            let _ = mcp_http_post(t, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", MCP_CONNECT_MS)?
+            .Http { session_id: session, version: t.version }
+        }
+    }
+}
+
+priv fn start_stdio_session(mut rpc: StdioRpc) -> Result<(), str> needs { std.sys.Clock } {
+    match stdio_exchange(mut rpc, "initialize", initialize_params(), MCP_CONNECT_MS) {
+        .Ok(_) => match (try rpc.notify("notifications/initialized", "{}")) {
+            .Ok(_) => .Ok(())
+            .Err(e) => .Err(e.message)
+        }
+        .Err(.Refused { message }) => .Err(message)
+        .Err(.Broken { message }) => .Err(message)
+    }
+}
+
+priv fn mcp_result(res: Result<str, McpFault>) -> str fails { McpError } {
+    match res {
+        .Ok(raw) => raw.clone()
+        .Err(.Refused { message }) => fail McpError { message: message.clone() }
+        .Err(.Broken { message }) => fail McpError { message: message.clone() }
+    }
+}
+
+/// Sends one request on `link`, closing it when the connection turned out to be gone.
+priv fn exchange_on(mut link: McpLink, spec: McpServerSpec, method: str, params_json: str, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, http.Call, SecretSource } fails { McpError } {
+    let res: Result<str, McpFault> = match link {
+        .Closed => .Err(.Broken { message: "mcp server is not connected" })
+        .Stdio { handle } => std.hot.try_with_box_mut<StdioRpc, Result<str, McpFault>>(handle, { mut rpc =>
+            stdio_exchange(mut rpc, method, params_json, timeout_ms)
+        }) ?? .Err(.Broken { message: "mcp server is gone" })
+        .Http { session_id, version } => match spec {
+            .Http { url, headers } => {
+                let (r, _) = http_exchange(http_target(url, headers.view_of(), session_id, version)?, method, params_json, timeout_ms)
+                r
+            }
+            .Stdio { .. } => .Err(.Broken { message: "mcp server is not an http server" })
+        }
+    }
+    if res is .Err(.Broken { .. }) {
+        close_mcp_link(link)
+        link = .Closed
+    }
+    mcp_result(res)?
+}
+
+/// Runs `f` with exclusive use of server `name`'s link, waiting for another caller to finish first.
+priv fn with_mcp_link<R>(
+    state: std.sync.Shared<std.sync.Mutex<McpClientState>>,
+    name: str,
+    f: |mut McpLink, McpServerSpec| -> R fails E,
+) -> R needs { std.sys.Clock } fails { McpError, E } {
+    let deadline = std.sys.Clock.now() + MCP_CALL_MS * 1000000u64
+    loop {
+        match std.sync.Shared.with_mutex<McpClientState, McpLease>(state, { mut st => st.lease(name) }) {
+            .Unknown => fail McpError { message: "no mcp server named '${name}'" }
+            .Busy => {
+                if std.sys.Clock.now() >= deadline {
+                    fail McpError { message: "mcp server '${name}' is busy" }
+                }
+                std.sys.Clock.sleep(std.time.millis(20i64))
+            }
+            .Granted { spec, link } => {
+                let live = link.clone()
+                defer std.sync.Shared.with_mutex<McpClientState, ()>(state, { mut st => st.release(name, live) })
+                return f(mut live, spec)?
+            }
+        }
+    }
+}
+
+priv fn list_mcp_tools(mut link: McpLink, spec: McpServerSpec, server: str) -> Vec<store.McpToolRow> needs { std.sys.Process, std.sys.Env, std.sys.Clock, http.Call, SecretSource } fails { McpError } {
+    let out: Vec<store.McpToolRow> = []
+    let cursor = ""
+    for _ in 0u64..MCP_MAX_TOOL_PAGES {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        if !cursor.is_empty() {
+            w.field_str("cursor", cursor)
+        }
+        w.end_object()
+        let raw = exchange_on(mut link, spec, "tools/list", w.finish(), MCP_CONNECT_MS)?
+        let page = try {
+            std.json.decode<McpToolsWire>(raw)?
+        } catch {
+            std.json.Bad { .. } => fail McpError { message: "malformed tools/list result" }
+        }
+        for t in page.tools {
+            out.push(store.McpToolRow {
+                id: "${server}/${t.name}",
+                server: server.clone(),
+                name: t.name.clone(),
+                description: (t.description ?? "").clone(),
+                input_schema_json: if t.inputSchema.is_object() { t.inputSchema.encode() } else { "{}" },
+            })
+        }
+        cursor = (page.nextCursor ?? "").clone()
+        if cursor.is_empty() {
+            return out
+        }
+    }
+    out
+}
+
+/// Connects server `name` if needed, lists its tools, and replaces its rows in the store. Returns
+/// how many tools it offers.
+pub fn sync_mcp_server(
+    state: std.sync.Shared<std.sync.Mutex<McpClientState>>,
+    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    name: str,
+) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, http.Call, SecretSource } fails { McpError } {
+    let rows = with_mcp_link<Vec<store.McpToolRow>>(state, name, { mut link, spec =>
+        if link == .Closed {
+            link = open_mcp_link(spec)?
+        }
+        list_mcp_tools(mut link, spec, name)?
+    })?
+    let failed = std.sync.Shared.with_mutex<store.Store, str>(db_ref, { mut s =>
+        try {
+            s.replace_mcp_tools(name, rows.view_of())?
+            ""
+        } catch {
+            err => std.text.show(err)
+        }
+    })
+    if !failed.is_empty() {
+        fail McpError { message: "could not store the tools: ${failed}" }
+    }
+    rows.len()
+}
+
+/// Text of a `tools/call` result; content that is not text is kept as JSON.
+priv fn mcp_call_text(raw: str) -> (str, bool) {
+    let res = try {
+        std.json.decode<McpCallWire>(raw)?
+    } catch {
+        std.json.Bad { .. } => return (raw.clone(), false)
+    }
+    let out = ""
+    for part in res.content {
+        if !out.is_empty() {
+            out.push("\n")
+        }
+        if part.get_view("text") is .Some(t) && t.is_str() {
+            out.push(t.as_str() ?? "")
+        } else {
+            out.push(part.encode())
+        }
+    }
+    if out.is_empty() && !res.structuredContent.is_null() {
+        out = res.structuredContent.encode()
+    }
+    (out, res.isError)
+}
+
+/// Calls real external MCP tools.
+pub shareable service McpTools {
+    fn call(server: str, name: str, args_json: str) -> str fails { ToolError }
+}
+
+pub layer McpTools.None: McpTools {
+    fn call(server: str, name: str, _args_json: str) -> str fails { ToolError } {
+        fail ToolError { tool: name.clone(), message: "no mcp server named '${server}'" }
+    }
+}
+
+/// Runs one `tools/call`, connecting first if needed. A failed call is never repeated: the server
+/// may already have run it.
+priv fn call_mcp_tool(
+    state: std.sync.Shared<std.sync.Mutex<McpClientState>>,
+    server: str,
+    params_json: str,
+) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, http.Call, SecretSource } fails { McpError } {
+    with_mcp_link<str>(state, server, { mut link, spec =>
+        if link == .Closed {
+            link = open_mcp_link(spec)?
+        }
+        exchange_on(mut link, spec, "tools/call", params_json, MCP_CALL_MS)?
+    })?
+}
+
+pub layer McpToolsLive(
+    state: std.sync.Shared<std.sync.Mutex<McpClientState>>,
+    env_map: std.sys.EnvMap,
+): McpTools needs { std.sys.Process, std.sys.Clock, http.Client, SecretSource } {
+    fn call(server: str, name: str, args_json: str) -> str fails { ToolError } {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("name", name)
+        if (try w.field_raw("arguments", if args_json.is_empty() { "{}" } else { args_json })) is .Err(_) {
+            fail ToolError { tool: name.clone(), message: "tool arguments are not valid JSON" }
+        }
+        w.end_object()
+        let params = w.finish()
+        let raw = try {
+            provide { std.sys.Env.Fixed(env_map.clone()), http.Call.FromClient } { call_mcp_tool(state, server, params)? }
+        } catch {
+            McpError { message } => fail ToolError { tool: "${server}/${name}", message: message }
+        }
+        let (text, is_error) = mcp_call_text(raw)
+        if is_error {
+            fail ToolError { tool: "${server}/${name}", message: text }
+        }
+        text
+    }
+}

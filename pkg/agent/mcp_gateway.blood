@@ -1,4 +1,4 @@
-/// Shared Lazy MCP Gateway (`pkg/jsonrpc` + `pkg/http`) with deferred `tool_search` collapsing >10 tools.
+/// Lazy MCP tool view: more than `threshold` tools collapse behind `mcp_tool_search` and `mcp_tool_call`. The live connections are in [[McpToolsLive]].
 namespace agent
 
 @derive(std.Json, Eq, Show)
@@ -17,28 +17,7 @@ pub struct McpGatewayView {
     pub exposed_tools: Vec<McpToolSpec>
 }
 
-pub fn mcp_encode_tools_list(req_id: i64) -> str fails { jsonrpc.Error } {
-    jsonrpc.encode_request(jsonrpc.Request {
-        id: jsonrpc.Id.Int { value: req_id },
-        method: "tools/list",
-        params: .Some("{}"),
-    })?
-}
-
-pub fn mcp_encode_tools_call(req_id: i64, name: str, args_json: str) -> str fails { jsonrpc.Error, std.json.Bad } {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("name", name)
-    let raw_args = if args_json.is_empty() { "{}" } else { args_json }
-    w.field_raw("arguments", raw_args)?
-    w.end_object()
-    let params = w.finish()
-    jsonrpc.encode_request(jsonrpc.Request {
-        id: jsonrpc.Id.Int { value: req_id },
-        method: "tools/call",
-        params: .Some(params),
-    })?
-}
+pub const MCP_TOOL_CALL_SCHEMA: str = "{\"type\":\"object\",\"properties\":{\"server\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"arguments\":{\"type\":\"object\"}},\"required\":[\"server\",\"name\"]}"
 
 pub fn build_lazy_mcp_view(all_tools: [McpToolSpec], threshold: u64) -> McpGatewayView {
     let cap = if threshold == 0u64 { 10u64 } else { threshold }
@@ -64,8 +43,8 @@ pub fn build_lazy_mcp_view(all_tools: [McpToolSpec], threshold: u64) -> McpGatew
         McpToolSpec {
             server: "falq-mcp-gateway",
             name: "mcp_tool_call",
-            description: "Invoke a discovered MCP tool by exact server/name with JSON arguments.",
-            input_schema_json: "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"arguments\":{\"type\":\"object\"}},\"required\":[\"name\"]}",
+            description: "Invoke a discovered MCP tool by exact server and name with JSON arguments.",
+            input_schema_json: MCP_TOOL_CALL_SCHEMA.clone(),
         },
     ]
     McpGatewayView {
@@ -89,24 +68,4 @@ pub fn search_mcp_tools(all_tools: [McpToolSpec], query: str, limit: u64) -> Vec
         }
     }
     out
-}
-
-pub fn call_mcp_http_tool(endpoint: str, req_id: i64, name: str, args_json: str) -> str needs { http.Call } fails { ToolError } {
-    let body = try {
-        mcp_encode_tools_call(req_id, name, args_json)?
-    } catch {
-        std.json.Bad { .. } => fail ToolError { tool: name.clone(), message: "invalid mcp tool args json" }
-        err => fail ToolError { tool: name.clone(), message: std.text.show(err) }
-    }
-    let req = http.ClientRequest.post(endpoint).with_json_body(body)
-    let resp = try {
-        http.Call.execute(req)?
-    } catch {
-        err => fail ToolError { tool: name.clone(), message: std.text.show(err) }
-    }
-    let resp_str = std.text.from_utf8_slice(resp.body.view_of()) ?? ""
-    if resp.status >= 400u16 {
-        fail ToolError { tool: name.clone(), message: "mcp http error (${resp.status}): ${resp_str}" }
-    }
-    resp_str
 }

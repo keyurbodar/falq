@@ -60,5 +60,10 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
             description: "Search deferred MCP tools by keyword to discover exact tool names and JSON schemas.",
             params_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\"]}",
         },
+        ToolSpec {
+            name: "mcp_tool_call",
+            description: "Invoke an MCP tool discovered via mcp_tool_search by server name, tool name, and JSON arguments.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"server\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"arguments\":{\"type\":\"object\"}},\"required\":[\"name\"]}",
+        },
     ]
 }

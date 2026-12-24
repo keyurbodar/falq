@@ -1,0 +1,89 @@
+/// A model discovering and calling a real external MCP tool through the server's own tool layer.
+namespace falq
+
+priv const WEATHER_MCP: str = r##"
+req_id() { rest=${1##*\"id\":}; printf '%s' "${rest%%[,\}]*}"; }
+while IFS= read -r line; do
+  id=$(req_id "$line")
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18"}}\n' "$id" ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"forecast","description":"weather forecast for a city","inputSchema":{"type":"object"}}]}}\n' "$id" ;;
+    *'"method":"tools/call"'*'"city":"Oslo"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"Oslo: snow"}]}}\n' "$id" ;;
+  esac
+done
+"##
+
+/// Searches for a tool, calls the one it found, then answers with that call's output.
+priv layer DiscoveringLlm: agent.Llm {
+    fn complete(_model: str, _system_prompt: str, messages: [agent.Message], _on_delta: agent.LlmDelta -> bool) -> agent.LlmReply fails { agent.LlmError } {
+        let last = messages[messages.len() - 1u64].content.clone()
+        let call: Option<agent.ToolCall> = match messages.len() {
+            1u64 => .Some(agent.ToolCall { id: "c1", name: "mcp_tool_search", args_json: "{\"query\":\"weather\"}" })
+            3u64 => {
+                let found = std.json.decode<Vec<agent.McpToolSpec>>(last) ?? []
+                if found.len() == 1u64 {
+                    .Some(agent.ToolCall {
+                        id: "c2",
+                        name: "mcp_tool_call",
+                        args_json: "{\"server\":\"${found[0].server}\",\"name\":\"${found[0].name}\",\"arguments\":{\"city\":\"Oslo\"}}",
+                    })
+                } else {
+                    .None
+                }
+            }
+            _ => .None
+        }
+        agent.LlmReply {
+            text: if call is .None { last } else { "" },
+            thinking: "",
+            tool_calls: if call is .Some(c) { [c.clone()] } else { [] },
+            usage: agent.TokenUsage {},
+        }
+    }
+}
+
+test "the model finds an external MCP tool with mcp_tool_search and runs it with mcp_tool_call" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-mcp-e2e")?
+        defer { td.close() ?? () }
+        let script = "${td.path()}/server.sh"
+        std.sys.Fs.write_atomic(script, std.bytes.of_str(WEATHER_MCP).view_of())?
+        let config = "${td.path()}/mcp.json"
+        std.sys.Fs.write_atomic(config, std.bytes.of_str("{\"mcpServers\":{\"weather\":{\"command\":\"/bin/sh\",\"args\":[\"${script}\"]}}}").view_of())?
+
+        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() })
+        let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new()?)
+        defer std.sync.Shared.release_mutex<agent.EventHubState>(move hub)
+        let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
+        defer std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents)
+        assert load_mcp_specs("${td.path()}/absent.json").is_empty()
+        let state = std.sync.Shared.new_mutex<agent.McpClientState>(agent.McpClientState.new(load_mcp_specs(config)))
+        defer std.sync.Shared.release_mutex_with<agent.McpClientState>(move state, { move st => st.close_all() })
+        let key = store.derive_master_key_32("mcp-e2e")
+        connect_mcp_servers(state, shared, key.view_of(), http.ClientFetchConfig {})
+
+        let fx = FalqRuntime.open(shared, hub, subagents, "mcp-secret", 2u64)?
+        defer FalqRuntime.close(move fx)
+        let cell = fx.to_cell()
+        defer FalqRuntime.close_cell(move cell)
+        let job = agent.TurnJob { turn_id: "turn:t:mcp", thread_id: "t", op_id: "mcp", prompt: "weather in Oslo?" }
+        let req = agent.TurnRequest { thread_id: "t", model: "", system_prompt: "", prompt: "weather in Oslo?" }
+        let env_snap = std.sys.Env.snapshot()
+        provide { agent.VaultSecrets(shared, key), http.Client.Stub(http.ClientStubConfig {}), http.Call.FromClient, DiscoveringLlm, LocalTools, agent.SilentEventSink } {
+            provide { agent.McpToolsLive(state, env_snap) } {
+                provide { FalqServerTools(cell, job) } {
+                    let out = agent.run_turn(req, [])?
+                    assert out.text == "Oslo: snow" && out.steps == 3u64
+
+                    // Plan mode is read-only, and an MCP tool's effects are unknown.
+                    req.interaction_mode = "plan"
+                    assert agent.run_turn(req, [])?.text.contains("disabled in plan")
+                }
+            }
+        }
+    }
+}

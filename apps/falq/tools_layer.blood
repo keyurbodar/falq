@@ -1,10 +1,17 @@
-/// Server-side `ToolRunner` layer wiring `mcp_tool_search`, `delegate_task`, `send_to_thread`, and all native tools (zero ghost tools).
+/// Server-side `ToolRunner` layer wiring `mcp_tool_search`, `mcp_tool_call`, `delegate_task`, `send_to_thread`, and all native tools (zero ghost tools).
 namespace falq
 
 @derive(std.Json)
 priv struct McpSearchToolArgs {
     pub query: str = ""
     pub limit: u64 = 10u64
+}
+
+@derive(std.Json)
+priv struct McpCallToolArgs {
+    pub server: str = ""
+    pub name: str = ""
+    pub arguments: std.json.Value = .Null
 }
 
 @derive(std.Json)
@@ -22,7 +29,7 @@ priv struct SendToThreadArgs {
 }
 
 /// Tools that need the server, on top of whichever `ToolRunner` runs the native ones. `job` is the calling turn.
-pub layer FalqServerTools(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, job: agent.TurnJob): agent.ToolRunner needs { std.sys.Fs, std.sys.Clock, agent.ToolRunner } {
+pub layer FalqServerTools(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, job: agent.TurnJob): agent.ToolRunner needs { std.sys.Fs, std.sys.Clock, agent.ToolRunner, agent.McpTools } {
     fn execute(call: agent.ToolCall) -> str fails { agent.ToolError } {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
@@ -53,6 +60,14 @@ pub layer FalqServerTools(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, jo
             }
             let found = agent.search_mcp_tools(specs.view_of(), args.query, args.limit)
             return std.json.encode(found)
+        }
+        if call.name == "mcp_tool_call" {
+            let args = try {
+                std.json.decode<McpCallToolArgs>(call.args_json)?
+            } catch {
+                std.json.Bad { .. } => fail agent.ToolError { tool: "mcp_tool_call", message: "invalid json args" }
+            }
+            return agent.McpTools.call(args.server, args.name, if args.arguments.is_null() { "{}" } else { args.arguments.encode() })?
         }
         if call.name == "delegate_task" {
             let args = try {

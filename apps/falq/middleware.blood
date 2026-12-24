@@ -49,7 +49,7 @@ priv fn offered_protocols(req: http.Request) -> Vec<str> {
     out
 }
 
-priv fn request_token(req: http.Request) -> str {
+pub fn request_token(req: http.Request) -> str {
     if req.header("Authorization") is .Some(auth) && auth.starts_with("Bearer ") {
         return auth[7..auth.len()].clone()
     }
@@ -166,6 +166,18 @@ priv fn live_stream(
     )
     let head = http.ResponseHead.sse().with_header("X-Falq-Epoch", epoch) ?? http.ResponseHead.sse()
     .Sse { head: head, config: LIVE_SSE }
+}
+
+/// Whether `token` is the access key or a live JWT signed by this server.
+pub fn token_authorizes(token: str, access_key: str, jwt_secret: str, now_sec: i64) -> bool {
+    if token.is_empty() {
+        return false
+    }
+    if token == access_key {
+        return true
+    }
+    let vres: Result<store.FalqTokenClaims, jwt.Error> = try store.verify_falq_jwt(token, jwt_secret, now_sec)
+    vres.is_ok()
 }
 
 pub layer FalqExchange(

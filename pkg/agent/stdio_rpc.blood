@@ -1,0 +1,247 @@
+/// Newline-delimited JSON-RPC 2.0 over a persistent child process: the stdio transport ACP agents and MCP servers share.
+///
+/// Reads and writes are both incremental. Output waits in `tx` until the pipe takes it, so a child
+/// that stops reading its stdin delays its own replies instead of blocking the caller.
+namespace agent
+
+/// One message may carry a whole file; anything longer means the peer is not framing lines.
+priv const RPC_MAX_LINE_BYTES: u64 = 16777216u64
+priv const RPC_LOG_TAIL_BYTES: u64 = 4096u64
+/// How long a read waits while output is still queued, so writes keep moving.
+priv const RPC_FLUSH_SLICE_MS: u64 = 5u64
+
+/// Splits a byte stream into lines.
+pub struct LineBuf {
+    priv data: std.bytes.Bytes
+    priv scanned: u64 = 0u64
+}
+
+pub fn LineBuf.new() -> LineBuf { LineBuf { data: std.bytes.Bytes.new() } }
+
+pub fn LineBuf.len(b: LineBuf) -> u64 { b.data.len() }
+
+/// Appends what `child` prints next, waiting at most `wait_ms`. Returns 0 at end of stream.
+pub fn LineBuf.read_from(mut b: LineBuf, mut child: std.sys.IoChild, wait_ms: u64) -> u64 fails { std.sys.IoError } {
+    child.read_stdout_within(mut b.data, wait_ms * 1000000u64)?
+}
+
+/// Removes and returns the next complete line, without its newline.
+pub fn LineBuf.next_line(mut b: LineBuf) -> Option<Vec<u8>> {
+    let end = b.data.len()
+    let at = std.bytes.find_byte(b.data.view_of(), b.scanned, end, 10u8)
+    if at >= end {
+        b.scanned = end
+        return .None
+    }
+    let line = b.data.view_range(0u64, at).to_vec()
+    b.data.consume(at + 1u64)
+    b.scanned = 0u64
+    .Some(line)
+}
+
+/// Removes and returns a final line the stream ended without terminating.
+pub fn LineBuf.take_rest(mut b: LineBuf) -> Vec<u8> {
+    let rest = b.data.view_of().to_vec()
+    b.data.clear()
+    b.scanned = 0u64
+    rest
+}
+
+/// Keeps the last `RPC_LOG_TAIL_BYTES` of a child's log output, for error messages.
+priv fn push_tail(mut tail: std.bytes.Bytes, chunk: [u8]) {
+    tail.push_bytes(chunk)
+    if tail.len() > RPC_LOG_TAIL_BYTES {
+        tail.consume(tail.len() - RPC_LOG_TAIL_BYTES)
+    }
+}
+
+@derive(Eq, Show)
+pub struct StdioLaunch {
+    pub program: str
+    pub args: Vec<str> = []
+    pub cwd: str = ""
+    /// `.None` inherits this process's environment; `.Some` replaces it with `KEY=VALUE` entries.
+    pub env: Option<Vec<str>> = .None
+}
+
+@derive(Eq, Show)
+pub enum StdioRpcEvent {
+    Idle
+    Message { message: jsonrpc.Message }
+    Closed { reason: str }
+}
+
+/// Holds a live child; consume it with [[StdioRpc.close]].
+pub struct StdioRpc {
+    priv child: std.sys.IoChild
+    priv client: jsonrpc.Client
+    priv rx: LineBuf
+    priv tx: std.bytes.Bytes
+    priv log: std.bytes.Bytes
+    priv program: str
+}
+
+pub fn StdioRpc.spawn(launch: StdioLaunch) -> StdioRpc needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(
+        std.sys.Command {
+            program: launch.program.clone(),
+            args: launch.args.clone(),
+            cwd: launch.cwd.clone(),
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 0u64,
+            env: launch.env.clone(),
+        },
+        std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true },
+    )?
+    StdioRpc {
+        child: move child,
+        client: jsonrpc.Client.new(),
+        rx: LineBuf.new(),
+        tx: std.bytes.Bytes.new(),
+        log: std.bytes.Bytes.new(),
+        program: launch.program.clone(),
+    }
+}
+
+/// Kills the child with its process group and reaps it.
+pub fn StdioRpc.close(move r: StdioRpc) needs { std.sys.Process } {
+    let StdioRpc { child, .. } = move r
+    std.sys.IoChild.abort(move child)
+}
+
+priv fn StdioRpc.end_line(mut r: StdioRpc) {
+    r.tx.push_byte(10u8)
+    r.flush()
+}
+
+pub fn StdioRpc.request(mut r: StdioRpc, method: str, params_json: str) -> jsonrpc.Id fails { jsonrpc.Error } {
+    let id = r.client.call_raw_into(method, .Some(params_json.clone()), mut r.tx)?
+    r.end_line()
+    id
+}
+
+pub fn StdioRpc.notify(mut r: StdioRpc, method: str, params_json: str) fails { jsonrpc.Error } {
+    jsonrpc.encode_notification_raw_into(method, .Some(params_json.clone()), mut r.tx)?
+    r.end_line()
+}
+
+/// Answers a request from the child. A result that is not valid JSON becomes an error reply, so the
+/// child never waits forever.
+pub fn StdioRpc.reply(mut r: StdioRpc, id: jsonrpc.Id, result_json: str) {
+    if (try jsonrpc.encode_result_raw_into(id, result_json, mut r.tx)) is .Err(e) {
+        r.reply_error(id, -32603i32, e.message)
+        return
+    }
+    r.end_line()
+}
+
+pub fn StdioRpc.reply_error(mut r: StdioRpc, id: jsonrpc.Id, code: i32, message: str) {
+    jsonrpc.encode_error_into(id, jsonrpc.RpcError { code: code, message: message.clone() }, mut r.tx)
+    r.end_line()
+}
+
+/// Stops waiting for `id`; a late response to it is dropped.
+pub fn StdioRpc.forget(mut r: StdioRpc, id: jsonrpc.Id) {
+    let _ = r.client.cancel(id)
+}
+
+/// Writes as much queued output as the pipe takes now. A dead pipe is reported by the next read.
+priv fn StdioRpc.flush(mut r: StdioRpc) {
+    while !r.tx.is_empty() {
+        let n = try {
+            r.child.write_some(r.tx.view_of())?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind != .WouldBlock {
+                    r.tx.clear()
+                }
+                return
+            }
+        }
+        r.tx.consume(n)
+    }
+}
+
+/// What the child last logged: its stderr plus any non-JSON stdout.
+pub fn StdioRpc.log_tail(r: StdioRpc) -> str {
+    strip_ansi(std.text.from_utf8_slice(r.log.view_of()) ?? "").trim()
+}
+
+priv fn StdioRpc.drain_log(mut r: StdioRpc) {
+    let chunk = std.bytes.Bytes.new()
+    for _ in 0u64..16u64 {
+        chunk.clear()
+        let n = try {
+            r.child.read_stderr_within(mut chunk, 0u64)?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if n == 0u64 {
+            return
+        }
+        push_tail(mut r.log, chunk.view_of())
+    }
+}
+
+priv fn StdioRpc.closed(mut r: StdioRpc, why: str) -> StdioRpcEvent {
+    r.drain_log()
+    let tail = r.log_tail()
+    .Closed { reason: if tail.is_empty() { "${r.program} ${why}" } else { "${r.program} ${why}: ${tail}" } }
+}
+
+/// The next message already buffered. Responses nobody is waiting for are dropped.
+priv fn StdioRpc.next_buffered(mut r: StdioRpc) -> Option<jsonrpc.Message> {
+    while r.rx.next_line() is .Some(line) {
+        let parsed: Result<jsonrpc.Message, jsonrpc.Error> = try jsonrpc.parse_message_bytes_with(
+            line.view_of(),
+            jsonrpc.Options { max_payload_bytes: RPC_MAX_LINE_BYTES },
+        )
+        match parsed {
+            .Ok(msg) => {
+                if msg is .Response { response } {
+                    if !r.client.is_pending(response.id) {
+                        continue
+                    }
+                    let _ = r.client.cancel(response.id)
+                }
+                return .Some(msg)
+            }
+            .Err(_) => {
+                push_tail(mut r.log, line.view_of())
+                r.log.push_byte(10u8)
+            }
+        }
+    }
+    .None
+}
+
+/// Waits up to `wait_ms` for the next message. Call it again after `Idle`.
+pub fn StdioRpc.poll(mut r: StdioRpc, wait_ms: u64) -> StdioRpcEvent {
+    if r.next_buffered() is .Some(m) {
+        return .Message { message: m }
+    }
+    if r.rx.len() > RPC_MAX_LINE_BYTES {
+        return r.closed("sent a line over ${RPC_MAX_LINE_BYTES} bytes")
+    }
+    r.flush()
+    r.drain_log()
+    let slice = if r.tx.is_empty() { wait_ms } else { std.num.min<u64>(wait_ms, RPC_FLUSH_SLICE_MS) }
+    let n = try {
+        r.rx.read_from(mut r.child, slice)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .TimedOut || kind == .WouldBlock {
+                return .Idle
+            }
+            return r.closed("stopped responding")
+        }
+    }
+    if n == 0u64 {
+        return r.closed("exited")
+    }
+    match r.next_buffered() {
+        .Some(m) => .Message { message: m }
+        .None => .Idle
+    }
+}

@@ -91,6 +91,9 @@ test "FalqExchange streams live turns over SSE, resumes from Last-Event-ID, rese
         provide {
             http.SseHub.Memory(http.SseHubConfig {}),
             agent.LiveFanout.None,
+            agent.NodeTunnel.None,
+            agent.AcpSessions.None,
+            agent.McpTools.None,
             TwoDeltaLlm,
             MockTurnTools,
             http.Client.Stub(http.ClientStubConfig {}),
@@ -160,6 +163,9 @@ test "/ws answers the RFC 6455 handshake, and refuses bad tokens, plain requests
         provide {
             http.SseHub.None,
             agent.LiveFanout.None,
+            agent.NodeTunnel.None,
+            agent.AcpSessions.None,
+            agent.McpTools.None,
             TwoDeltaLlm,
             MockTurnTools,
             http.Client.Stub(http.ClientStubConfig {}),
@@ -373,6 +379,9 @@ test "/ws serves JSON-RPC, live turns, abort and offset recovery over a loopback
         provide {
             http.SseHub.None,
             FalqFanout(server, port),
+            agent.NodeTunnel.None,
+            agent.AcpSessions.None,
+            agent.McpTools.None,
             EndlessLlm,
             MockTurnTools,
             http.Client.Stub(http.ClientStubConfig {}),

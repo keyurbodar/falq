@@ -211,6 +211,33 @@ pub shareable service FalqApi {
 
     @http.get(path: "/api/v1/traces")
     fn list_traces() -> TracesReply
+
+    @http.get(path: "/api/v1/threads/{id}/todos")
+    fn list_todos(id: str) -> TodosReply
+
+    @http.post(path: "/api/v1/threads/{id}/todos")
+    fn replace_todos(id: str, body: TodoReplaceRequest) -> OkReply
+
+    @http.post(path: "/api/v1/threads/search")
+    fn search_threads(body: ThreadSearchRequest) -> ThreadsReply
+
+    @http.get(path: "/api/v1/docs")
+    fn list_documents() -> DocumentsReply
+
+    @http.post(path: "/api/v1/docs")
+    fn upsert_document(body: store.DocumentRow) -> DocumentReply
+
+    @http.get(path: "/api/v1/docs/{id}")
+    fn get_document(id: str) -> DocumentReply
+
+    @http.get(path: "/api/v1/docs/{id}/revisions")
+    fn list_document_revisions(id: str) -> DocumentRevisionsReply
+
+    @http.delete(path: "/api/v1/docs/{id}")
+    fn delete_document(id: str) -> OkReply
+
+    @http.post(path: "/api/v1/config/reload", body_plan: .Worker)
+    fn reload_config() -> ConfigReloadReply
 }
 
 priv fn run_git_argv(args: Vec<str>) -> OkReply needs { std.sys.Process } {
@@ -354,7 +381,7 @@ pub layer FalqApiLive(
 
     fn harnesses() -> HarnessesReply {
         let fx = FalqRuntime.from_cell(cell)
-        let configured = fx.config.effective_harnesses()
+        let configured = fx.current_config().effective_harnesses()
         FalqRuntime.close(move fx)
         let out: Vec<agent.HarnessProbeResult> = [
             agent.HarnessProbeResult {
@@ -386,7 +413,7 @@ pub layer FalqApiLive(
         if cached is .Some(models) {
             return ModelsCatalogReply { models: models }
         }
-        let fresh = agent.discover_all_models(fx.config)
+        let fresh = agent.discover_all_models(fx.current_config())
         std.sync.Shared.with_mutex<ModelCatalogCache, ()>(fx.model_cache, { mut mc =>
             mc.fetched_at_ms = now_ms
             mc.models = fresh.clone()
@@ -398,7 +425,7 @@ pub layer FalqApiLive(
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
         let now_ms = wall_ms()
-        let fresh = agent.discover_all_models(fx.config)
+        let fresh = agent.discover_all_models(fx.current_config())
         std.sync.Shared.with_mutex<ModelCatalogCache, ()>(fx.model_cache, { mut mc =>
             mc.fetched_at_ms = now_ms
             mc.models = fresh.clone()
@@ -604,6 +631,13 @@ pub layer FalqApiLive(
     }
 
     fn list_projects() -> ProjectsReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        if fx.readers is .Some(rp) {
+            if (try rp.list_projects()) is .Ok(rows) {
+                return ProjectsReply { projects: rows }
+            }
+        }
         let out = std.sync.Shared.with_mutex<store.Store, Vec<store.ProjectRow>>(db_ref, |mut s: store.Store| -> Vec<store.ProjectRow> {
             try {
                 s.list_projects()?
@@ -1316,9 +1350,138 @@ pub layer FalqApiLive(
     fn list_traces() -> TracesReply {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
+        let persisted: Option<Vec<store.TraceSpanRow>> = if fx.readers is .Some(rp) {
+            (try rp.list_trace_spans(100i64)).ok()
+        } else {
+            std.sync.Shared.with_mutex<store.Store, Option<Vec<store.TraceSpanRow>>>(db_ref, { mut s =>
+                (try s.list_trace_spans(100i64)).ok()
+            })
+        }
+        if persisted is .Some(rows) && !rows.is_empty() {
+            let out: Vec<TraceSpan> = Vec.with_capacity(rows.len())
+            for r in rows {
+                out.push(TraceSpan {
+                    trace_id: r.trace_id.clone(),
+                    span_id: r.span_id.clone(),
+                    name: r.name.clone(),
+                    thread_id: r.thread_id.clone(),
+                    status: r.status.clone(),
+                    start_ns: r.start_ns,
+                    duration_ns: r.duration_ns,
+                    error: r.error.clone(),
+                })
+            }
+            return TracesReply { spans: out }
+        }
         let spans = std.sync.Shared.with_mutex<TraceStore, Vec<TraceSpan>>(fx.traces, { mut ts =>
             ts.recent(100u64)
         })
         TracesReply { spans: spans }
+    }
+
+    fn list_todos(id: str) -> TodosReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        if fx.readers is .Some(rp) {
+            if (try rp.list_todos(id)) is .Ok(rows) {
+                return TodosReply { todos: rows }
+            }
+        }
+        let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.TodoRow>>(db_ref, { mut s =>
+            (try s.list_todos(id)).ok() ?? []
+        })
+        TodosReply { todos: rows }
+    }
+
+    fn replace_todos(id: str, body: TodoReplaceRequest) -> OkReply {
+        let now_ms = wall_ms()
+        let err_msg = std.sync.Shared.with_mutex<store.Store, str>(db_ref, { mut s =>
+            try {
+                s.replace_todos(id, body.todos.view_of(), now_ms)?
+                ""
+            } catch {
+                err => std.text.show(err)
+            }
+        })
+        OkReply { ok: err_msg.is_empty(), error: err_msg }
+    }
+
+    fn search_threads(body: ThreadSearchRequest) -> ThreadsReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        if fx.readers is .Some(rp) {
+            if (try rp.search_threads(body.query, body.limit)) is .Ok(rows) {
+                return ThreadsReply { threads: rows }
+            }
+        }
+        let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.ThreadRow>>(db_ref, { mut s =>
+            (try s.search_threads(body.query, body.limit)).ok() ?? []
+        })
+        ThreadsReply { threads: rows }
+    }
+
+    fn list_documents() -> DocumentsReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        if fx.readers is .Some(rp) {
+            if (try rp.list_documents("", 100i64)) is .Ok(rows) {
+                return DocumentsReply { documents: rows }
+            }
+        }
+        let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.DocumentRow>>(db_ref, { mut s =>
+            (try s.list_documents("", 100i64)).ok() ?? []
+        })
+        DocumentsReply { documents: rows }
+    }
+
+    fn upsert_document(body: store.DocumentRow) -> DocumentReply {
+        let now_ms = wall_ms()
+        let saved: Result<store.DocumentRow, str> = std.sync.Shared.with_mutex<store.Store, Result<store.DocumentRow, str>>(db_ref, { mut s =>
+            try {
+                .Ok(s.upsert_document(body, now_ms)?)
+            } catch {
+                err => .Err(std.text.show(err))
+            }
+        })
+        match saved {
+            .Ok(doc) => DocumentReply { found: true, document: .Some(doc) }
+            .Err(e) => DocumentReply { found: false, error: e }
+        }
+    }
+
+    fn get_document(id: str) -> DocumentReply {
+        let found = std.sync.Shared.with_mutex<store.Store, Option<store.DocumentRow>>(db_ref, { mut s =>
+            (try s.get_document(id)).ok() ?? .None
+        })
+        if found is .Some(doc) {
+            DocumentReply { found: true, document: .Some(doc) }
+        } else {
+            DocumentReply { found: false }
+        }
+    }
+
+    fn list_document_revisions(id: str) -> DocumentRevisionsReply {
+        let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.DocumentRevisionRow>>(db_ref, { mut s =>
+            (try s.list_document_revisions(id, 50i64)).ok() ?? []
+        })
+        DocumentRevisionsReply { revisions: rows }
+    }
+
+    fn delete_document(id: str) -> OkReply {
+        let err_msg = std.sync.Shared.with_mutex<store.Store, str>(db_ref, { mut s =>
+            try {
+                s.delete_document(id)?
+                ""
+            } catch {
+                err => std.text.show(err)
+            }
+        })
+        OkReply { ok: err_msg.is_empty(), error: err_msg }
+    }
+
+    fn reload_config() -> ConfigReloadReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        reload_falq_config(fx.config_path, fx.config_shared, hub)
     }
 }

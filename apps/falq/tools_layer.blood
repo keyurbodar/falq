@@ -53,6 +53,30 @@ priv struct CoreMemorySetToolArgs {
 }
 
 @derive(std.Json)
+priv struct TodoWriteToolArgs {
+    pub items: Vec<store.TodoRow> = []
+}
+
+@derive(std.Json)
+priv struct DocWriteToolArgs {
+    pub id: str
+    pub title: str
+    pub content: str
+    pub kind: str = "markdown"
+    pub project_id: str = ""
+}
+
+@derive(std.Json)
+priv struct DocReadToolArgs {
+    pub id: str
+}
+
+@derive(std.Json)
+priv struct DocListToolArgs {
+    pub project_id: str = ""
+}
+
+@derive(std.Json)
 priv struct BashStreamToolArgs {
     pub command: str
     pub cwd: str = ""
@@ -225,6 +249,74 @@ pub layer FalqServerTools(
                 fail agent.ToolError { tool: "core_memory_set", message: "failed to update core memory" }
             }
             return "{\"ok\":true,\"key\":\"${args.key}\"}"
+        }
+        if call.name == "todo_write" {
+            let args = try {
+                std.json.decode<TodoWriteToolArgs>(call.args_json)?
+            } catch {
+                std.json.Bad { .. } => fail agent.ToolError { tool: "todo_write", message: "invalid json args" }
+            }
+            let now_ms = wall_ms()
+            let ok = std.sync.Shared.with_mutex<store.Store, bool>(fx.db, { mut s =>
+                (try s.replace_todos(job.thread_id, args.items.view_of(), now_ms)).is_ok()
+            })
+            if !ok {
+                fail agent.ToolError { tool: "todo_write", message: "failed to update thread todos" }
+            }
+            return "{\"ok\":true,\"count\":${args.items.len()}}"
+        }
+        if call.name == "todo_read" {
+            let items = std.sync.Shared.with_mutex<store.Store, Vec<store.TodoRow>>(fx.db, { mut s =>
+                (try s.list_todos(job.thread_id)).ok() ?? []
+            })
+            return std.json.encode(items)
+        }
+        if call.name == "doc_write" {
+            let args = try {
+                std.json.decode<DocWriteToolArgs>(call.args_json)?
+            } catch {
+                std.json.Bad { .. } => fail agent.ToolError { tool: "doc_write", message: "invalid json args" }
+            }
+            let now_ms = wall_ms()
+            let saved = std.sync.Shared.with_mutex<store.Store, Option<store.DocumentRow>>(fx.db, { mut s =>
+                (try s.upsert_document(store.DocumentRow {
+                    id: args.id.clone(),
+                    project_id: args.project_id.clone(),
+                    thread_id: job.thread_id.clone(),
+                    title: args.title.clone(),
+                    content: args.content.clone(),
+                    kind: args.kind.clone(),
+                }, now_ms)).ok()
+            })
+            let .Some(doc) = saved else {
+                fail agent.ToolError { tool: "doc_write", message: "failed to save document" }
+            }
+            return std.json.encode(doc)
+        }
+        if call.name == "doc_read" {
+            let args = try {
+                std.json.decode<DocReadToolArgs>(call.args_json)?
+            } catch {
+                std.json.Bad { .. } => fail agent.ToolError { tool: "doc_read", message: "invalid json args" }
+            }
+            let found = std.sync.Shared.with_mutex<store.Store, Option<store.DocumentRow>>(fx.db, { mut s =>
+                (try s.get_document(args.id)).ok() ?? .None
+            })
+            let .Some(doc) = found else {
+                fail agent.ToolError { tool: "doc_read", message: "document '${args.id}' not found" }
+            }
+            return std.json.encode(doc)
+        }
+        if call.name == "doc_list" {
+            let args = try {
+                std.json.decode<DocListToolArgs>(call.args_json)?
+            } catch {
+                std.json.Bad { .. } => DocListToolArgs {}
+            }
+            let docs = std.sync.Shared.with_mutex<store.Store, Vec<store.DocumentRow>>(fx.db, { mut s =>
+                (try s.list_documents(args.project_id, 50i64)).ok() ?? []
+            })
+            return std.json.encode(docs)
         }
         agent.ToolRunner.execute(call)?
     }

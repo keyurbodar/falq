@@ -214,6 +214,7 @@ pub struct ServeSettings {
     pub endpoints: Vec<agent.LlmEndpoint>
     pub config: store.Config = store.Config.default_config()
     pub db_path: str = ""
+    pub config_path: str = ""
 }
 
 priv fn log_line(level: std.log.Level, message: str, component: str) needs { std.sys.Clock, std.sys.Stdio } {
@@ -283,10 +284,12 @@ pub fn serve_falq(
         let mem_lane = std.sync.Channel.new<MemoryJob>(MEMORY_QUEUE_CAP)
         defer { std.sync.Channel.release<MemoryJob>(move mem_lane) }
         let mem_sink = std.sync.Channel.sink<MemoryJob>(mem_lane)
-        let fx = FalqRuntime.open(shared, hub, subagents, settings.jwt_secret, turn_workers, .Some(move mem_sink), settings.config, settings.db_path)?
+        let fx = FalqRuntime.open(shared, hub, subagents, settings.jwt_secret, turn_workers, .Some(move mem_sink), settings.config, settings.db_path, settings.config_path)?
         defer { FalqRuntime.close(move fx) }
         let cell = fx.to_cell()
         defer { FalqRuntime.close_cell(move cell) }
+        let cfg_shared = fx.config_shared.share()
+        defer { std.sync.Shared.release_mutex<store.Config>(move cfg_shared) }
         let routine_stop = std.sync.WaitFlag.new()
         defer { std.sync.WaitFlag.close(move routine_stop) }
         let pool = http.WorkerPool.new(http.WorkerConfig { workers: if spare >= 16u64 { 8u64 } else { 1u64 + spare / 3u64 } })?
@@ -336,6 +339,9 @@ pub fn serve_falq(
                 let t_watch = fork {
                     run_multi_project_watch(shared, watch_dir, hub, watch_stop)
                 }
+                let t_cfg_watch = fork {
+                    run_config_watcher(settings.config_path, cfg_shared, hub, watch_stop)
+                }
                 let t_ws = fork {
                     if (try run_ws_loop(port, hub, limiter, m)) is .Err(_) {
                         log_line(.Error, "websocket loop failed; /ws is unavailable until restart", "falq.ws")
@@ -383,6 +389,7 @@ pub fn serve_falq(
                 std.tasks.Task.join_ok(move t_sockets)
                 std.tasks.Task.join_ok(move t_mcp)
                 std.tasks.Task.join_ok(move t_watch)
+                std.tasks.Task.join_ok(move t_cfg_watch)
                 std.tasks.Task.join_ok(move t_jobs)
                 std.tasks.Task.join_ok(move t_ws)
                 if ran is .Err(why) {

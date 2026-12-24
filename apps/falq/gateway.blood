@@ -4,8 +4,8 @@
 /// during a turn (node tunnels above all, since the turn may be waiting on one) cannot run on it.
 namespace falq
 
-priv const ROUTE_TUNNEL_WS: u32 = 9904u32
-priv const ROUTE_TERMINAL_WS: u32 = 9905u32
+priv const ROUTE_TUNNEL_WS: u32 = 9910u32
+priv const ROUTE_TERMINAL_WS: u32 = 9911u32
 /// Live WebSockets served at once, one worker each.
 pub const MAX_WS_SESSIONS: u64 = 64u64
 priv const TERMINAL_IDLE_NS: u64 = 60000000000u64

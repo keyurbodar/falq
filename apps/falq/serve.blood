@@ -364,7 +364,7 @@ pub fn serve_falq(
                         .Ok(srv.run()?)
                     } catch {
                         std.sys.IoError { path, .. } => .Err("io error ${path}")
-                        _ => .Err("route conflict")
+                        err => .Err(std.text.show(err))
                     }
                 }
                 fx.turns.stop()

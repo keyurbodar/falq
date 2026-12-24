@@ -1,0 +1,188 @@
+/// `falq doctor`: checks the config, database, watcher, harnesses and MCP file, and reports them as text or
+/// JSON. Only a failed core check makes it exit non-zero.
+namespace falq
+
+@derive(std.Json, Eq, Show)
+priv struct DoctorCheck {
+    pub name: str
+    pub status: str
+    pub core: bool
+    pub detail: str
+}
+
+@derive(std.Json, Eq, Show)
+priv struct DoctorReport {
+    pub ok: bool
+    pub checks: Vec<DoctorCheck>
+    pub harnesses: Vec<agent.HarnessProbeResult>
+}
+
+priv fn falq_config_path() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    std.sys.Env.var("FALQ_CONFIG") ?? "${home}/.config/kiko-preview/config.toml"
+}
+
+priv fn falq_mcp_path() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    std.sys.Env.var("FALQ_MCP_CONFIG") ?? "${home}/.config/kiko-preview/mcp.json"
+}
+
+priv fn check(name: str, status: str, core: bool, detail: str) -> DoctorCheck {
+    DoctorCheck { name: name.clone(), status: status.clone(), core: core, detail: detail.clone() }
+}
+
+/// Opens the configured SQLite file, confirms WAL journaling, and opens a concurrent reader pool on it.
+priv fn doctor_db(db_path: str) -> DoctorCheck needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        let db = store.Store.open(db_path)?
+        let wal = std.sys.Fs.exists("${db_path}-wal") ?? false
+        db.close()
+        let pool = store.ReaderPool.open(db_path, 2u64)?
+        let readers = pool.len()
+        pool.close()
+        if wal {
+            check("sqlite", "ok", true, "${db_path} open, journal_mode=WAL, ${readers} concurrent readers")
+        } else {
+            check("sqlite", "fail", true, "${db_path} opened but no WAL file (${db_path}-wal) was created")
+        }
+    } catch {
+        err => {
+            let _ = err
+            check("sqlite", "fail", true, "cannot open ${db_path} as a WAL SQLite database")
+        }
+    }
+}
+
+priv fn doctor_mcp(path: str) -> DoctorCheck needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return check("mcp", "ok", false, "${path} not found (0 MCP servers)")
+    }
+    try {
+        let text = std.sys.Fs.read_text(path)?
+        let specs = agent.parse_mcp_config(text)?
+        check("mcp", "ok", false, "${path} loaded (${specs.len()} MCP servers)")
+    } catch {
+        std.sys.IoError { .. } => check("mcp", "fail", false, "cannot read ${path}")
+        std.Malformed { .. } => check("mcp", "fail", false, "${path} is not valid utf-8")
+        agent.McpError { message } => check("mcp", "fail", false, "${path}: ${message}")
+    }
+}
+
+priv fn doctor_harnesses(cfg: store.Config) -> Vec<agent.HarnessProbeResult> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<agent.HarnessProbeResult> = []
+    for (id, h) in cfg.effective_harnesses() {
+        out.push(agent.probe_harness_on_path(id, h.driver, h.command))
+    }
+    out
+}
+
+priv fn doctor_report() -> DoctorReport needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let checks: Vec<DoctorCheck> = []
+    let cfg_path = falq_config_path()
+    let cfg_exists = std.sys.Fs.exists(cfg_path) ?? false
+    let cfg_err: str = ""
+    let cfg_opt: Option<store.Config> = if cfg_exists {
+        try {
+            .Some(store.Config.load_file(cfg_path)?)
+        } catch {
+            std.sys.IoError { .. } => {
+                cfg_err = "cannot read file"
+                .None
+            }
+            std.Malformed { .. } => {
+                cfg_err = "not valid utf-8"
+                .None
+            }
+            toml.Error { .. } => {
+                cfg_err = "invalid TOML"
+                .None
+            }
+        }
+    } else {
+        .None
+    }
+    let cfg_loaded = cfg_opt.is_some()
+    let cfg = cfg_opt ?? store.Config.default_config()
+    if cfg_loaded {
+        checks.push(check("config", "ok", true, "${cfg_path} loaded"))
+    } else if cfg_exists {
+        checks.push(check("config", "fail", true, "${cfg_path}: ${cfg_err}"))
+    } else {
+        checks.push(check("config", "warn", true, "${cfg_path} not found, using built-in defaults"))
+    }
+
+    let chain = cfg.resolve_endpoint_chain()
+    if chain.len() > 0u64 {
+        let fallbacks = chain.len() - 1u64
+        checks.push(check("endpoints", "ok", false, "${chain.len()} resolved (primary=${chain[0].model}, ${fallbacks} fallback)"))
+    } else {
+        checks.push(check("endpoints", "warn", false, "no LLM endpoint resolved; set [agent] model and a provider API key"))
+    }
+
+    let db_path = std.sys.Env.var("FALQ_DB") ?? ".falq.db"
+    checks.push(doctor_db(db_path))
+
+    if check_linux_inotify_ready() {
+        checks.push(check("inotify", "ok", false, "Linux inotify watcher available"))
+    } else {
+        checks.push(check("inotify", "warn", false, "inotify unavailable; workspace watching falls back to polling"))
+    }
+
+    let probes = doctor_harnesses(cfg)
+    let missing: Vec<str> = []
+    for p in probes {
+        if !p.installed {
+            missing.push(p.id.clone())
+        }
+    }
+    let installed = probes.len() - missing.len()
+    if missing.is_empty() {
+        checks.push(check("harnesses", "ok", false, "${installed}/${probes.len()} installed"))
+    } else {
+        checks.push(check("harnesses", "warn", false, "${installed}/${probes.len()} installed; missing: ${std.text.join(missing, ", ")}"))
+    }
+
+    checks.push(doctor_mcp(falq_mcp_path()))
+
+    let ok = true
+    for c in checks {
+        if c.core && c.status == "fail" {
+            ok = false
+        }
+    }
+    DoctorReport { ok: ok, checks: move checks, harnesses: move probes }
+}
+
+priv fn render_doctor(r: DoctorReport) -> str {
+    let out = "falq doctor\n"
+    for c in r.checks {
+        let tag = if c.status == "ok" { "[ok]  " } else if c.status == "warn" { "[warn]" } else { "[FAIL]" }
+        let name = c.name.clone()
+        while name.len() < 10u64 {
+            name.push(" ")
+        }
+        out.push("  ${tag} ${name} ${c.detail}\n")
+        if c.name == "harnesses" {
+            for p in r.harnesses {
+                let mark = if p.installed { "+" } else { "-" }
+                let where_ = if p.installed { p.path.clone() } else { "not found" }
+                out.push("           ${mark} ${p.id} (${p.driver}: ${p.binary}) ${where_}\n")
+            }
+        }
+    }
+    if r.ok {
+        out.push("result: ok (core checks passed)\n")
+    } else {
+        out.push("result: FAILED (a core check failed)\n")
+    }
+    out
+}
+
+priv fn run_doctor(as_json: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let r = doctor_report()
+    let text = if as_json { "${std.json.encode(r)}\n" } else { render_doctor(r) }
+    if (try std.sys.Stdio.write_out(text)).is_err() {
+        return 1u8
+    }
+    if r.ok { 0u8 } else { 1u8 }
+}

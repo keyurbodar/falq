@@ -293,19 +293,24 @@ test "hybrid archival memory fuses lexical BM25 and float32 cosine RRF and prune
     }
 }
 
-fn scm_test_git(dir: str, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+/// The user's own git, without the overrides `run_git` adds.
+fn cli_git(dir: str, args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
     let argv: Vec<str> = ["-C", dir.clone()]
     for a in args {
         argv.push(a.clone())
     }
-    let _ = std.sys.Process.run(std.sys.Command {
+    std.sys.Process.run(std.sys.Command {
         program: "git",
         args: argv,
         cwd: "",
         stdout: .Capture,
         stderr: .Capture,
         timeout_ns: 30_000_000_000u64,
-    })?
+    })?.stdout
+}
+
+fn scm_test_git(dir: str, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let _ = cli_git(dir, args)?
 }
 
 test "native git SCM suite lists branches, log, diffs, worktrees and commits safely" {
@@ -595,7 +600,7 @@ test "VectorCache keeps its SecureMap index right through eviction and the resee
         vc.upsert(VectorRecord { id: "early", content: "before warm-up", vector: [0.0f32, 1.0f32] })
         assert !vc.seeded
         assert vc.warm_from_store(mut db)? == 3u64
-        assert vc.seeded == std.sys.Fs.exists("/proc/sys/kernel/random/uuid")?
+        assert vc.seeded
         assert vc.len() == 4u64 && vc.contains("early") && vc.contains("db0") && vc.contains("db2")
         for i in 0u64..6u64 {
             vc.upsert(VectorRecord { id: "new${i}", content: "n", vector: [1.0f32, 1.0f32] })
@@ -639,10 +644,6 @@ test "unified_diff keeps every hunk of a large change and is empty for equal inp
     assert patch.starts_with("--- a/x\n+++ b/x\n@@ -1,4 +1,4 @@\n-line 0\n+edited 0\n")
     assert patch.contains("-line 390\n+edited 390\n") && patch.ends_with(" line 393\n")
     assert unified_diff(DiffInput { a: a.clone(), b: a }) == ""
-}
-
-fn cli_git(dir: str, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Fs } fails { ScmError } {
-    run_git(dir, "test", args)?
 }
 
 test "native branches, log and diff agree with the git CLI, and cases it cannot render go to the CLI" {
@@ -748,5 +749,222 @@ test "measures forking 500 events against one commit per event and indexed recal
             std.sys.Stdio.eprintln("recall '${q}' over 2000 rows: ${(s1 - s0) / 10_000u64} us scan of newest 500, ${(s2 - s1) / 10_000u64} us index, ${(s3 - s2) / 10_000u64} us whole search")
         }
         assert db.search_archival_memory("token77", 20i64)?.len() == 10u64
+    }
+}
+
+test "provider headers, session header and reasoning effort parse, merge by layer and reach the resolved endpoint" {
+    let base = Config.parse_toml("""
+[models]
+default = "acme/large/v2"
+fallbacks = ["opencode-go/kimi-k2.5", "unknown/x"]
+
+[agent]
+reasoning_effort = "high"
+
+[models.providers.acme]
+base_url = "https://acme.invalid/v1"
+api_key = "k1"
+session_header = "x-acme-session"
+
+[models.providers.acme.headers]
+x-team = "core"
+x-retry = 3
+""")?
+    assert base.agent.reasoning_effort == "high"
+    let acme = base.providers.get("acme")?
+    // Only string values are headers.
+    assert acme.session_header == "x-acme-session" && acme.headers.len() == 1u64 && acme.headers.get("x-team")? == "core"
+
+    let .Some(ep) = base.resolve_endpoint("") else { assert false; return }
+    assert ep.provider == "acme" && ep.model == "large/v2" && ep.base_url == "https://acme.invalid/v1" && ep.api_key == "k1"
+    assert ep.session_header == "x-acme-session" && ep.headers == acme.headers
+    // A provider the file never mentions gets its known session header and no others.
+    let .Some(known) = base.resolve_endpoint("opencode-go/kimi-k2.5") else { assert false; return }
+    assert known.session_header == "x-opencode-session" && known.headers.len() == 0u64
+    assert base.resolve_endpoint("unknown/x") == .None && base.resolve_endpoint("no-provider") == .None
+    assert base.resolve_endpoint_chain().len() == 2u64
+
+    let kept = Config.merge(base, Config.parse_toml("[server]\nbind = \"0.0.0.0:1\"")?)
+    assert kept.agent.reasoning_effort == "high" && kept.providers.get("acme")? == acme
+    let over = Config.merge(base, Config.parse_toml("""
+[agent]
+reasoning_effort = "low"
+
+[models.providers.acme]
+base_url = "https://acme.invalid/v2"
+
+[models.providers.acme.headers]
+x-other = "1"
+""")?)
+    // An overlay provider replaces the whole entry.
+    let replaced = over.providers.get("acme")?
+    assert over.agent.reasoning_effort == "low" && replaced.session_header.is_empty()
+    assert replaced.headers.len() == 1u64 && replaced.headers.get("x-other")? == "1"
+}
+
+test "interaction and runtime modes round-trip, accept their aliases and refuse anything else" {
+    for m in [InteractionMode.Default, InteractionMode.Plan] {
+        assert InteractionMode.parse(InteractionMode.as_str(m)) == .Some(m)
+    }
+    for m in [RuntimeMode.ApprovalRequired, RuntimeMode.Auto, RuntimeMode.FullAccess] {
+        assert RuntimeMode.parse(RuntimeMode.as_str(m)) == .Some(m)
+    }
+    assert InteractionMode.parse("") == .Some(.Default) && RuntimeMode.parse("") == .Some(.Auto)
+    assert RuntimeMode.parse("supervised") == .Some(.ApprovalRequired) && RuntimeMode.parse("dangerous") == .Some(.ApprovalRequired)
+    assert RuntimeMode.parse("auto-accept-edits") == .Some(.Auto)
+    assert InteractionMode.parse("Plan") == .None && RuntimeMode.parse("full_access") == .None
+}
+
+test "the compaction cutoff leaves exactly keep_tail events and ignores other threads" {
+    provide { std.sys.Host } {
+        let db = Store.open_memory()?
+        defer { db.close() }
+        let keep = 4i64
+        assert db.get_compaction_cutoff_seq("empty", 0i64, keep)? == .None
+        // Interleaved writes, so one thread's events are not consecutive in `seq`.
+        for i in 1u64..=50u64 {
+            for (id, n) in [("tail", 4u64), ("one", 5u64), ("many", 50u64)] {
+                if i <= n {
+                    db.append_event(EventRow { id: "${id}-${i}", thread_id: id.clone(), author: "user", text: "e${i}", created_at: i.to_i64() })?
+                }
+            }
+        }
+        assert db.get_compaction_cutoff_seq("tail", 0i64, keep)? == .None
+        for (id, compacted) in [("one", 1u64), ("many", 46u64)] {
+            let .Some(cut) = db.get_compaction_cutoff_seq(id, 0i64, keep)? else { assert false; return }
+            let at = db.db.query("SELECT text FROM session_events WHERE seq = ${cut}")?
+            assert val_text(at.rows[0].vals[0]) == "e${compacted}"
+            let (tail, top) = db.list_events_after_seq(id, cut, 100i64)?
+            assert tail.len() == 4u64 && tail[0].text == "e${compacted + 1u64}"
+            // Compacting again right away finds nothing more to compact.
+            assert db.get_compaction_cutoff_seq(id, cut, keep)? == .None
+            assert db.get_compaction_cutoff_seq(id, 0i64, 0i64)? == .Some(top)
+        }
+    }
+}
+
+test "get_durable_turn finds one turn by id and misses cleanly" {
+    provide { std.sys.Host } {
+        let db = Store.open_memory()?
+        defer { db.close() }
+        for i in 0i64..20i64 {
+            let phase = if i % 2i64 == 0i64 { "running" } else { "done" }
+            assert db.insert_durable_turn(DurableTurnRow { id: "t${i}", thread_id: "thr", op_id: "op${i}", phase: phase, prompt: "p${i}", created_at: 100i64 - i, options_json: "{\"n\":${i}}" })?
+        }
+        let got = db.get_durable_turn("t7")?
+        assert got is .Some(t) && t.prompt == "p7" && t.op_id == "op7" && t.phase == "done" && t.options_json == "{\"n\":7}"
+        assert db.get_turn_by_op_id("op7")? == got
+        assert db.get_durable_turn("t")? == .None && db.get_durable_turn("")? == .None
+
+        // The partial index follows phase changes and keeps creation order.
+        let open = db.list_incomplete_turns()?
+        assert open.len() == 10u64 && open[0].id == "t18" && open[9].id == "t0"
+        let _ = db.commit_turn(TurnCommit { turn_id: "t18", phase: "done", now_ms: 200i64 })?
+        assert db.start_durable_turn("t16", 1i64, 200i64)?
+        let left = db.list_incomplete_turns()?
+        assert left.len() == 9u64 && left[0].id == "t16"
+    }
+}
+
+// `bsqlite` has no `EXPLAIN QUERY PLAN`; every result carries the plan that ran, which is stronger.
+test "turn, thread and compaction lookups run on indexes, never a full table scan" {
+    provide { std.sys.Host } {
+        let db = Store.open_memory()?
+        defer { db.close() }
+        seed_thread(mut db, "t1", 6u64)?
+        seed_thread(mut db, "t2", 2u64)?
+        db.upsert_durable_turn(DurableTurnRow { id: "a", thread_id: "t1", op_id: "a", phase: "queued", prompt: "" })?
+
+        let incomplete = db.db.query(INCOMPLETE_TURNS_SQL)?
+        assert incomplete.outcome.plan is .IndexScan && incomplete.rows.len() == 1u64
+        let lim: Vec<bsqlite.OwnedVal> = [.Int(1i64)]
+        let threads = db.db.query_params(LIST_THREADS_SQL, lim.view_of())?
+        assert threads.outcome.plan is .IndexScan && threads.rows.len() == 1u64
+        let id: Vec<bsqlite.OwnedVal> = [sql_text("a")]
+        let turn = db.db.query_params(GET_TURN_SQL, id.view_of())?
+        assert turn.outcome.plan is .IndexEq && turn.rows.len() == 1u64
+
+        for (sql, want) in [
+            ("SELECT seq FROM session_events WHERE thread_id = 't1' AND seq > 0 ORDER BY seq DESC LIMIT 1 OFFSET 2", "secondary index range"),
+            ("SELECT id FROM file_checkpoints WHERE turn_id = 'a' ORDER BY created_at ASC", "secondary index equality probe"),
+            ("SELECT id FROM daily_logs WHERE day = '2026-01-01' ORDER BY created_at ASC", "secondary index equality probe"),
+            ("SELECT SUM(input_tokens) FROM usage_events WHERE thread_id = 't1'", "secondary index equality probe"),
+        ] {
+            assert bsqlite.plan_text(db.db.query(sql)?.outcome.plan) == want
+        }
+        let names = db.db.query("SELECT name FROM sqlite_schema WHERE type = 'index' AND name IN ('idx_turns_incomplete', 'idx_threads_updated', 'idx_archival_created', 'idx_checkpoints_turn', 'idx_daily_logs_day', 'idx_usage_thread')")?
+        assert names.rows.len() == 6u64
+    }
+}
+
+test "FTS candidates come back whole, once each, and in rank order" {
+    provide { std.sys.Host } {
+        let db = Store.open_memory()?
+        defer { db.close() }
+        db.archive_memory(ArchivalMemoryRow { id: "one", tags: "x", content: "alpha only", created_at: 5i64 })?
+        db.archive_memory(ArchivalMemoryRow { id: "three", tags: "y", content: "alpha beta gamma", created_at: 1i64 })?
+        db.archive_memory(ArchivalMemoryRow { id: "none", content: "delta", created_at: 9i64 })?
+        db.archive_memory(ArchivalMemoryRow { id: "two", tags: "z", content: "beta gamma", created_at: 3i64 })?
+        let terms: Vec<str> = ["alpha", "beta", "gamma"]
+        let rows = db_fts_candidates(mut db.db, terms.view_of(), 5u64)?
+        // Rank order here is neither insertion, rowid nor creation order.
+        assert ids_of(rows) == "three two one"
+        assert rows[1].tags == "z" && rows[1].content == "beta gamma" && rows[1].created_at == 3i64
+
+        // More matches than are kept: the cut takes the best, not the first.
+        for i in 0i64..80i64 {
+            db.archive_memory(ArchivalMemoryRow { id: "f${i}", content: "alpha filler", created_at: 10i64 + i })?
+        }
+        let many = db_fts_candidates(mut db.db, terms.view_of(), 5u64)?
+        assert many.len() == 32u64 && many[0].id == "three" && many[1].id == "two" && many[2].id == "f79"
+    }
+}
+
+test "git runs without the process's secrets and ignores programs named by a repository's config" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-scm-hostile")?
+        defer { td.close() ?? () }
+        let repo = "${td.path()}/re po"
+        let marker = "${td.path()}/pwned"
+        std.sys.Fs.make_dir_all("${repo}/evil")?
+        scm_test_git(repo, ["init", "--quiet", "--initial-branch=main"])?
+        for (k, v) in [("user.name", "T"), ("user.email", "t@example.invalid"), ("commit.gpgsign", "false")] {
+            scm_test_git(repo, ["config", k.clone(), v.clone()])?
+        }
+        std.sys.write_text("${repo}/a.txt", "one\n")?
+        let _ = git_commit_all(repo, "first")?
+
+        std.sys.write_text("${repo}/evil/pre-commit", "#!/bin/sh\necho \"$0\" >> '${marker}'\n")?
+        let _ = std.sys.Process.run(std.sys.Command { program: "chmod", args: ["+x", "${repo}/evil/pre-commit"], cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 10_000_000_000u64 })?
+        for k in ["core.fsmonitor", "diff.external", "core.sshCommand", "diff.evil.textconv"] {
+            scm_test_git(repo, ["config", k.clone(), "'${repo}/evil/pre-commit'"])?
+        }
+        scm_test_git(repo, ["config", "core.hooksPath", "${repo}/evil"])?
+        // Attributes send the diff to the git CLI and name the hostile driver.
+        std.sys.write_text("${repo}/.gitattributes", "*.txt diff=evil\n")?
+        std.sys.write_text("${repo}/a.txt", "one\ntwo\n")?
+
+        // Plain git does run it, so the config is live.
+        let _ = cli_git(repo, ["status", "--short"])?
+        assert std.sys.Fs.exists(marker)?
+        std.sys.Fs.remove(marker)?
+
+        assert (native_diff(repo, false)).is_none()
+        assert git_worktree_diff(repo)?.contains("+two")
+        assert git_list_worktrees(repo)?.len() == 1u64
+        let hash = git_commit_all(repo, "it's \"$$HOME\" & `id`; done", ["a.txt"])?
+        assert hash.len() == 40u64 && git_recent_log(repo)?[0].subject == "it's \"$$HOME\" & `id`; done"
+        assert git_worktree_diff(repo, true)?.is_empty()
+        assert !std.sys.Fs.exists(marker)?
+
+        // An alias prints the environment git hands to the programs it starts.
+        let show: Vec<str> = ["-c", "alias.showenv=!env", "showenv"]
+        let cmd = git_command(repo, show.view_of())
+        cmd.env = .Some(["PATH=${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}", "HOME=/ho me/*", "LANG=C", "FALQ_ACCESS_KEY=leak", "FALQ_JWT_SECRET=leak", "FALQ_VAULT_KEY=leak", "OPENAI_API_KEY=leak", "GIT_SSH_COMMAND=leak"])
+        let env = std.sys.Process.run(cmd)?.stdout
+        assert !env.contains("leak") && !env.contains("FALQ_") && !env.contains("OPENAI")
+        let vars = env.lines()
+        assert vars.contains("HOME=/ho me/*") && vars.contains("LANG=C") && vars.contains("GIT_CONFIG_NOSYSTEM=1") && vars.contains("GIT_TERMINAL_PROMPT=0")
+        assert !env.contains("TMPDIR=")
     }
 }

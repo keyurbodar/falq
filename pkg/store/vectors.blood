@@ -118,25 +118,13 @@ pub fn VectorCache.with_key(key: std.crypto.SipKey, max_entries: u64 = DEFAULT_V
     }
 }
 
-/// Moves the index to a random key read through `Fs`, the only capability its production caller grants.
-/// Where the kernel offers no such file (not Linux) the fixed key stays.
-priv fn VectorCache.reseed(mut c: VectorCache) needs { std.sys.Fs } {
+/// Moves the index to a random key. The fixed key stays if the system has no entropy to give.
+priv fn VectorCache.reseed(mut c: VectorCache) needs { std.sys.Random } {
     if c.seeded {
         return
     }
-    let entropy: Result<str, std.sys.IoError> = try {
-        .Ok(std.sys.Fs.read_text("/proc/sys/kernel/random/uuid")?)
-    } catch {
-        std.sys.IoError { .. } => return
-        std.Malformed { .. } => return
-    }
-    let .Ok(text) = entropy else { return }
-    let digest = std.crypto.sha256(std.bytes.of_str(text).view_of())
-    let key: [u8; 16] = [0u8; 16]
-    for i in 0u64..16u64 {
-        key[i] = digest[i]
-    }
-    let index: std.SecureMap<str, u64> = std.SecureMap.with_key_and_capacity(std.crypto.SipKey.from_bytes(key), c.entries.len())
+    let .Some(key) = (try std.crypto.SipKey.random()).ok() else { return }
+    let index: std.SecureMap<str, u64> = std.SecureMap.with_key_and_capacity(key, c.entries.len())
     for i in 0u64..c.entries.len() {
         index.insert(c.entries[i].record.id.clone(), i)
     }
@@ -230,7 +218,7 @@ pub fn VectorCache.search(c: VectorCache, query_vec: [f32], top_k: u64) -> Vec<S
     out
 }
 
-pub fn VectorCache.warm_from_store(mut c: VectorCache, mut s: Store, limit: i64 = 50_000i64) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn VectorCache.warm_from_store(mut c: VectorCache, mut s: Store, limit: i64 = 50_000i64) -> u64 needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
     c.reseed()
     let rows = s.list_memory_vectors(limit)?
     let count: u64 = 0u64
@@ -276,4 +264,53 @@ pub fn bench_vector_cache_10k_128d(mut b: std.perf.Bencher) -> u64 {
         acc = acc.wrapping_add(hits.len())
     }
     acc
+}
+
+priv fn val_blob(v: bsqlite.OwnedVal) -> Vec<u8> {
+    match v {
+        .Blob(b) => b.clone()
+        _ => []
+    }
+}
+
+pub fn Store.upsert_memory_vector(mut s: Store, rec: VectorRecord) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let blob = encode_f32_le(rec.vector.view_of())
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(rec.id),
+        sql_text(rec.thread_id),
+        sql_text(rec.tags),
+        sql_text(rec.content),
+        sql_text(rec.model),
+        .Blob(blob),
+        .Int(rec.created_at),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT OR REPLACE INTO memory_vectors (id, thread_id, tags, content, model, vec_blob, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+    )?
+}
+
+pub fn Store.list_memory_vectors(mut s: Store, limit: i64) -> Vec<VectorRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lim = if limit <= 0i64 { 50_000i64 } else { limit }
+    let params: Vec<bsqlite.OwnedVal> = [.Int(lim)]
+    let rs = s.db.query_params(
+        "SELECT id, thread_id, tags, content, model, vec_blob, created_at FROM memory_vectors ORDER BY created_at DESC LIMIT ?",
+        params.view_of(),
+    )?
+    let out: Vec<VectorRecord> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows {
+        let vals = r.vals.view_of()
+        let blob = val_blob(vals[5])
+        let vec = decode_f32_le(blob.view_of()) ?? []
+        out.push(VectorRecord {
+            id: val_text(vals[0]),
+            thread_id: val_text(vals[1]),
+            tags: val_text(vals[2]),
+            content: val_text(vals[3]),
+            model: val_text(vals[4]),
+            vector: vec,
+            created_at: val_int(vals[6]),
+        })
+    }
+    out
 }

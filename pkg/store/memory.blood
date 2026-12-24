@@ -363,12 +363,12 @@ priv fn decode_archival_row(vals: [bsqlite.OwnedVal]) -> ArchivalMemoryRow {
 priv fn db_search_archival_lexical(mut db: bsqlite.Database, query: str, limit: i64) -> Vec<ArchivalMemoryRow> needs { std.sys.Fs } fails { bsqlite.Error } {
     let lim: u64 = if limit <= 0i64 { 20u64 } else { limit.to_u64() }
     let terms = query_terms(query)
-    // An index this connection cannot use (say, a database no writer has migrated) also means the scan.
+    // An FTS5 index this connection cannot use also means the scan.
     let rows = db_fts_candidates(mut db, terms.view_of(), lim) ?? []
     let from_index = !rows.is_empty()
     if !from_index {
         let params: Vec<bsqlite.OwnedVal> = [.Int(SCAN_ROWS)]
-        let rs = db.query_params("SELECT id, tags, content, created_at FROM archival_memory ORDER BY created_at DESC LIMIT ?", params.view_of())?
+        let rs = db.query_params("SELECT id, tags, content, created_at FROM archival_memory INDEXED BY idx_archival_created ORDER BY created_at DESC LIMIT ?", params.view_of())?
         for r in rs.rows {
             rows.push(decode_archival_row(r.vals.view_of()))
         }
@@ -427,6 +427,7 @@ priv fn db_fts_candidates(mut db: bsqlite.Database, terms: [str], lim: u64) -> V
     }
     sort_ranked(mut order)
     let out: Vec<ArchivalMemoryRow> = Vec.with_capacity(std.num.min(keep, order.len()))
+    // One seek per row on purpose: `bsqlite` answers `rowid IN (...)` with a full table scan.
     for o in order {
         if out.len() >= keep {
             break
@@ -457,7 +458,7 @@ pub fn Store.search_archival_hybrid(
     let lim: u64 = if limit <= 0i64 { 20u64 } else { limit.to_u64() }
     let lex = db_search_archival_lexical(mut s.db, query, lim.saturating_mul(3u64).to_i64())?
     let rs = s.db.query_params(
-        "SELECT id, tags, content, created_at, embedding_json FROM archival_memory WHERE embedding_json != '' ORDER BY created_at DESC LIMIT 2000",
+        "SELECT id, tags, content, created_at, embedding_json FROM archival_memory INDEXED BY idx_archival_created WHERE embedding_json != '' ORDER BY created_at DESC LIMIT 2000",
         [],
     )?
     let sem: Vec<ScoredVector> = []
@@ -527,6 +528,51 @@ pub fn Store.list_daily_logs(mut s: Store, day: str) -> Vec<DailyLogRow> needs {
             day: val_text(vals[1]),
             entry: val_text(vals[2]),
             created_at: val_int(vals[3]),
+        })
+    }
+    out
+}
+
+pub fn Store.record_memory_revision(
+    mut s: Store,
+    doc_kind: str,
+    doc_key: str,
+    content: str,
+    created_at: i64,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(doc_kind),
+        sql_text(doc_key),
+        sql_text(content),
+        .Int(created_at),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT INTO memory_revisions (doc_kind, doc_key, content, created_at) VALUES (?, ?, ?, ?)",
+        params.view_of(),
+    )?
+}
+
+pub fn Store.list_memory_revisions(
+    mut s: Store,
+    doc_kind: str,
+    doc_key: str,
+    limit: i64,
+) -> Vec<MemoryRevision> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lim = if limit <= 0i64 || limit > 100i64 { 20i64 } else { limit }
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(doc_kind), sql_text(doc_key), .Int(lim)]
+    let rs = s.db.query_params(
+        "SELECT id, doc_kind, doc_key, content, created_at FROM memory_revisions WHERE doc_kind = ? AND doc_key = ? ORDER BY id DESC LIMIT ?",
+        params.view_of(),
+    )?
+    let out: Vec<MemoryRevision> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows {
+        let vals = r.vals.view_of()
+        out.push(MemoryRevision {
+            id: val_int(vals[0]),
+            doc_kind: val_text(vals[1]),
+            doc_key: val_text(vals[2]),
+            content: val_text(vals[3]),
+            created_at: val_int(vals[4]),
         })
     }
     out

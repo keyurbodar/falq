@@ -37,6 +37,12 @@ priv fn apply_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsql
     let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_docs_project ON documents(project_id, updated_at DESC)")?
     let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_doc_revs ON document_revisions(doc_id, version DESC)")?
     let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_trace_spans_start ON trace_spans(start_ns DESC)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_turns_incomplete ON durable_turns(created_at) WHERE phase IN ('queued', 'running', 'waiting_confirm')")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_threads_updated ON threads(updated_at DESC)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_archival_created ON archival_memory(created_at DESC)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_checkpoints_turn ON file_checkpoints(turn_id, created_at)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_daily_logs_day ON daily_logs(day, created_at)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_usage_thread ON usage_events(thread_id)")?
     ensure_text_column(mut db, "routines", "watch_cmd", "")?
     ensure_text_column(mut db, "routines", "thread_id", "")?
     ensure_int_column(mut db, "routines", "timezone_offset_min", 0i64)?

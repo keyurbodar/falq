@@ -1,0 +1,473 @@
+/// Turn lifecycle queries of [[Store]]: durable turns and steps, workflow mail, routines, checkpoints and compactions.
+namespace store
+
+pub fn Store.save_compaction(mut s: Store, c: ThreadCompaction) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(c.id),
+        sql_text(c.thread_id),
+        .Int(c.through_seq),
+        sql_text(c.summary_text),
+        .Int(c.created_at),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT OR REPLACE INTO thread_compactions (id, thread_id, through_seq, summary_text, created_at) VALUES (?, ?, ?, ?, ?)",
+        params.view_of(),
+    )?
+}
+
+/// The `seq` of the last event to compact so that exactly the newest `keep_tail` events after `after_seq`
+/// stay out of the summary; `.None` when no more than `keep_tail` events follow `after_seq`.
+pub fn Store.get_compaction_cutoff_seq(mut s: Store, thread_id: str, after_seq: i64, keep_tail: i64) -> Option<i64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), .Int(after_seq), .Int(std.num.max(keep_tail, 0i64))]
+    let rs = s.db.query_params(
+        "SELECT seq FROM session_events WHERE thread_id = ? AND seq > ? ORDER BY seq DESC LIMIT 1 OFFSET ?",
+        params.view_of(),
+    )?
+    if rs.rows.is_empty() { .None } else { .Some(val_int(rs.rows[0].vals[0])) }
+}
+
+pub fn Store.latest_compaction(mut s: Store, thread_id: str) -> Option<ThreadCompaction> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
+    let rs = s.db.query_params(
+        "SELECT id, thread_id, through_seq, summary_text, created_at FROM thread_compactions WHERE thread_id = ? ORDER BY through_seq DESC LIMIT 1",
+        params.view_of(),
+    )?
+    if rs.rows.is_empty() {
+        return .None
+    }
+    let vals = rs.rows[0].vals.view_of()
+    .Some(ThreadCompaction {
+        id: val_text(vals[0]),
+        thread_id: val_text(vals[1]),
+        through_seq: val_int(vals[2]),
+        summary_text: val_text(vals[3]),
+        created_at: val_int(vals[4]),
+    })
+}
+
+priv fn durable_turn_params(t: DurableTurnRow) -> Vec<bsqlite.OwnedVal> {
+    [
+        sql_text(t.id),
+        sql_text(t.thread_id),
+        sql_text(t.op_id),
+        sql_text(t.phase),
+        sql_text(t.prompt),
+        sql_text(t.pending_call_id),
+        .Int(t.attempts),
+        .Int(t.max_attempts),
+        sql_text(t.result_text),
+        sql_text(t.error_msg),
+        .Int(t.created_at),
+        .Int(t.updated_at),
+        sql_text(t.options_json),
+    ]
+}
+
+pub fn Store.upsert_durable_turn(mut s: Store, t: DurableTurnRow) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params = durable_turn_params(t)
+    let _ = s.db.exec_params(
+        "INSERT OR REPLACE INTO durable_turns (id, thread_id, op_id, phase, prompt, pending_call_id, attempts, max_attempts, result_text, error_msg, created_at, updated_at, options_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+    )?
+}
+
+/// Inserts a turn once per `op_id`; returns false when another request already owns that `op_id`.
+pub fn Store.insert_durable_turn(mut s: Store, t: DurableTurnRow) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params = durable_turn_params(t)
+    let n = s.db.exec_params(
+        "INSERT OR IGNORE INTO durable_turns (id, thread_id, op_id, phase, prompt, pending_call_id, attempts, max_attempts, result_text, error_msg, created_at, updated_at, options_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+    )?
+    n > 0i64
+}
+
+/// Withdraws a turn that was never dispatched, so its `op_id` can be retried.
+pub fn Store.withdraw_queued_turn(mut s: Store, turn_id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(turn_id)]
+    let _ = s.db.exec_params("DELETE FROM durable_turns WHERE id = ? AND phase = 'queued'", params.view_of())?
+}
+
+/// Marks a queued or recovered turn running; false when it was cancelled first. A turn that was waiting for
+/// approval keeps its pending call, so an answer that arrives before it parks again is still accepted.
+pub fn Store.start_durable_turn(mut s: Store, turn_id: str, attempts: i64, now_ms: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [.Int(attempts), .Int(now_ms), sql_text(turn_id)]
+    let n = s.db.exec_params(
+        "UPDATE durable_turns SET phase = 'running', attempts = ?, updated_at = ? WHERE id = ? AND phase IN ('queued', 'running', 'waiting_confirm')",
+        params.view_of(),
+    )?
+    n > 0i64
+}
+
+pub struct TurnCommit {
+    pub turn_id: str
+    pub phase: str
+    pub result_text: str = ""
+    pub error_msg: str = ""
+    pub events: Vec<EventRow> = []
+    pub usage: Option<UsageRecord> = .None
+    pub now_ms: i64
+}
+
+/// Commits a turn's outcome, history and usage in one transaction. A turn already `cancelled` stays cancelled.
+/// Returns the phase the turn ended in.
+pub fn Store.commit_turn(mut s: Store, c: TurnCommit) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.db.transaction_immediate { mut db =>
+        let cur_params: Vec<bsqlite.OwnedVal> = [sql_text(c.turn_id)]
+        let cur = db.query_params("SELECT phase FROM durable_turns WHERE id = ?", cur_params.view_of())?
+        let was = if cur.rows.len() > 0u64 { val_text(cur.rows[0].vals.view_of()[0]) } else { "" }
+        let phase = if was == "cancelled" { was } else { c.phase.clone() }
+        for ev in c.events {
+            let ev_params: Vec<bsqlite.OwnedVal> = [
+                sql_text(ev.id),
+                sql_text(ev.thread_id),
+                sql_text(ev.author),
+                sql_text(ev.text),
+                .Int(ev.created_at),
+            ]
+            let _ = db.exec_params(
+                "INSERT INTO session_events (id, thread_id, author, text, created_at) VALUES (?, ?, ?, ?, ?)",
+                ev_params.view_of(),
+            )?
+        }
+        if c.usage is .Some(u) {
+            let u_params: Vec<bsqlite.OwnedVal> = [
+                sql_text(u.id),
+                sql_text(u.thread_id),
+                sql_text(u.model),
+                .Int(u.input_tokens),
+                .Int(u.output_tokens),
+                .Int(u.cache_read_tokens),
+                .Int(u.cost_micro_usd),
+                .Int(u.created_at),
+            ]
+            let _ = db.exec_params(
+                "INSERT INTO usage_events (id, thread_id, model, input_tokens, output_tokens, cache_read_tokens, cost_micro_usd, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                u_params.view_of(),
+            )?
+        }
+        let params: Vec<bsqlite.OwnedVal> = [
+            sql_text(phase),
+            sql_text(c.result_text),
+            sql_text(c.error_msg),
+            .Int(c.now_ms),
+            sql_text(c.turn_id),
+        ]
+        let _ = db.exec_params(
+            "UPDATE durable_turns SET phase = ?, pending_call_id = '', result_text = ?, error_msg = ?, updated_at = ? WHERE id = ?",
+            params.view_of(),
+        )?
+        phase
+    }?
+}
+
+/// Parks a running turn, again if it is already parked, on `call_id` until [[Store.answer_confirm]] resolves it.
+pub fn Store.mark_waiting_confirm(mut s: Store, turn_id: str, call_id: str, now_ms: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(call_id), .Int(now_ms), sql_text(turn_id)]
+    let n = s.db.exec_params(
+        "UPDATE durable_turns SET phase = 'waiting_confirm', pending_call_id = ?, updated_at = ? WHERE id = ? AND phase IN ('running', 'waiting_confirm')",
+        params.view_of(),
+    )?
+    n > 0i64
+}
+
+pub fn confirm_topic(call_id: str) -> str {
+    "confirm:${call_id}"
+}
+
+/// Records a human decision for the call `thread_id` is waiting on and returns the turn it resumes.
+/// The mail row and the phase change commit together, so a second answer finds nothing waiting.
+/// A non-empty `call_id` must name the pending call.
+pub fn Store.answer_confirm(mut s: Store, thread_id: str, call_id: str, approved: bool, now_ms: i64) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.db.transaction_immediate { mut db =>
+        let find: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
+        let rs = db.query_params(
+            "SELECT id, pending_call_id FROM durable_turns WHERE thread_id = ? AND phase IN ('waiting_confirm', 'running') AND pending_call_id != '' ORDER BY created_at ASC LIMIT 1",
+            find.view_of(),
+        )?
+        let turn_id = if rs.rows.len() > 0u64 { val_text(rs.rows[0].vals.view_of()[0]) } else { "" }
+        let pending = if rs.rows.len() > 0u64 { val_text(rs.rows[0].vals.view_of()[1]) } else { "" }
+        if turn_id.is_empty() || (!call_id.is_empty() && call_id != pending) {
+            Option<str>.None
+        } else {
+            let mail: Vec<bsqlite.OwnedVal> = [
+                sql_text(turn_id),
+                sql_text(confirm_topic(pending)),
+                sql_text(if approved { "true" } else { "false" }),
+                .Int(now_ms),
+            ]
+            let _ = db.exec_params(
+                "INSERT INTO workflow_mail (workflow_id, topic, payload_json, consumed, created_at) VALUES (?, ?, ?, 0, ?)",
+                mail.view_of(),
+            )?
+            let resume: Vec<bsqlite.OwnedVal> = [.Int(now_ms), sql_text(turn_id)]
+            let _ = db.exec_params(
+                "UPDATE durable_turns SET phase = 'running', pending_call_id = '', updated_at = ? WHERE id = ?",
+                resume.view_of(),
+            )?
+            .Some(turn_id)
+        }
+    }?
+}
+
+pub fn Store.send_workflow_mail(mut s: Store, workflow_id: str, topic: str, payload_json: str, now_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(workflow_id), sql_text(topic), sql_text(payload_json), .Int(now_ms)]
+    let _ = s.db.exec_params(
+        "INSERT INTO workflow_mail (workflow_id, topic, payload_json, consumed, created_at) VALUES (?, ?, ?, 0, ?)",
+        params.view_of(),
+    )?
+}
+
+/// Takes the oldest unread message on a topic; each message is delivered to one caller only.
+pub fn Store.recv_workflow_mail(mut s: Store, workflow_id: str, topic: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.db.transaction_immediate { mut db =>
+        let find: Vec<bsqlite.OwnedVal> = [sql_text(workflow_id), sql_text(topic)]
+        let rs = db.query_params(
+            "SELECT id, payload_json FROM workflow_mail WHERE workflow_id = ? AND topic = ? AND consumed = 0 ORDER BY id ASC LIMIT 1",
+            find.view_of(),
+        )?
+        take_mail(mut db, rs)?
+    }?
+}
+
+/// Reads the `ordinal`-th message ever sent on a topic, read or not, and marks it consumed.
+/// A replayed turn asks the same question in the same order, so it gets the same answer after a crash.
+pub fn Store.replay_workflow_mail(mut s: Store, workflow_id: str, topic: str, ordinal: i64) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.db.transaction_immediate { mut db =>
+        let find: Vec<bsqlite.OwnedVal> = [sql_text(workflow_id), sql_text(topic), .Int(ordinal)]
+        let rs = db.query_params(
+            "SELECT id, payload_json FROM workflow_mail WHERE workflow_id = ? AND topic = ? ORDER BY id ASC LIMIT 1 OFFSET ?",
+            find.view_of(),
+        )?
+        take_mail(mut db, rs)?
+    }?
+}
+
+priv fn take_mail(mut db: bsqlite.Database, rs: bsqlite.RowSet) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if rs.rows.len() == 0u64 {
+        return .None
+    }
+    let vals = rs.rows[0].vals.view_of()
+    let mark: Vec<bsqlite.OwnedVal> = [.Int(val_int(vals[0]))]
+    let _ = db.exec_params("UPDATE workflow_mail SET consumed = 1 WHERE id = ?", mark.view_of())?
+    .Some(val_text(vals[1]))
+}
+
+/// Unread messages on a topic, left unread.
+pub fn Store.pending_workflow_mail(mut s: Store, workflow_id: str, topic: str) -> Vec<MailRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(workflow_id), sql_text(topic)]
+    let rs = s.db.query_params(
+        "SELECT id, workflow_id, topic, payload_json, consumed, created_at FROM workflow_mail WHERE workflow_id = ? AND topic = ? AND consumed = 0 ORDER BY id ASC",
+        params.view_of(),
+    )?
+    let out: Vec<MailRow> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows {
+        let vals = r.vals.view_of()
+        out.push(MailRow {
+            id: val_int(vals[0]),
+            workflow_id: val_text(vals[1]),
+            topic: val_text(vals[2]),
+            payload_json: val_text(vals[3]),
+            consumed: val_int(vals[4]) != 0i64,
+            created_at: val_int(vals[5]),
+        })
+    }
+    out
+}
+
+priv const GET_TURN_SQL: str = "SELECT id, thread_id, op_id, phase, prompt, pending_call_id, attempts, max_attempts, result_text, error_msg, created_at, updated_at, options_json FROM durable_turns WHERE id = ? LIMIT 1"
+
+pub fn Store.get_durable_turn(mut s: Store, id: str) -> Option<DurableTurnRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
+    let rs = s.db.query_params(GET_TURN_SQL, params.view_of())?
+    if rs.rows.len() == 0u64 {
+        return .None
+    }
+    .Some(decode_durable_turn(rs.rows[0].vals.view_of()))
+}
+
+pub fn Store.get_turn_by_op_id(mut s: Store, op_id: str) -> Option<DurableTurnRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(op_id)]
+    let rs = s.db.query_params(
+        "SELECT id, thread_id, op_id, phase, prompt, pending_call_id, attempts, max_attempts, result_text, error_msg, created_at, updated_at, options_json FROM durable_turns WHERE op_id = ? LIMIT 1",
+        params.view_of(),
+    )?
+    if rs.rows.len() == 0u64 {
+        return .None
+    }
+    .Some(decode_durable_turn(rs.rows[0].vals.view_of()))
+}
+
+/// `bsqlite` uses a partial index only when the query names it and repeats its predicate word for word.
+priv const INCOMPLETE_TURNS_SQL: str = "SELECT id, thread_id, op_id, phase, prompt, pending_call_id, attempts, max_attempts, result_text, error_msg, created_at, updated_at, options_json FROM durable_turns INDEXED BY idx_turns_incomplete WHERE phase IN ('queued', 'running', 'waiting_confirm') ORDER BY created_at ASC"
+
+pub fn Store.list_incomplete_turns(mut s: Store) -> Vec<DurableTurnRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = s.db.query_params(INCOMPLETE_TURNS_SQL, [])?
+    let out: Vec<DurableTurnRow> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows {
+        out.push(decode_durable_turn(r.vals.view_of()))
+    }
+    out
+}
+
+pub fn Store.update_thread_active_turn_phase(mut s: Store, thread_id: str, new_phase: str, now_ms: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(new_phase), .Int(now_ms), sql_text(thread_id)]
+    let n = s.db.exec_params(
+        "UPDATE durable_turns SET phase = ?, updated_at = ? WHERE thread_id = ? AND phase IN ('queued', 'running', 'waiting_confirm')",
+        params.view_of(),
+    )?
+    n > 0i64
+}
+
+pub fn Store.upsert_routine(mut s: Store, r: RoutineRow) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(r.id),
+        sql_text(r.name),
+        sql_text(r.schedule),
+        sql_text(r.machine_id),
+        sql_text(r.prompt),
+        sql_text(r.last_hash),
+        .Int(if r.enabled { 1i64 } else { 0i64 }),
+        .Int(r.consecutive_failures),
+        .Int(r.updated_at),
+        sql_text(r.watch_cmd),
+        sql_text(r.thread_id),
+        .Int(r.timezone_offset_min),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT OR REPLACE INTO routines (id, name, schedule, machine_id, prompt, last_hash, enabled, consecutive_failures, updated_at, watch_cmd, thread_id, timezone_offset_min) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+    )?
+}
+
+pub fn Store.list_routines(mut s: Store) -> Vec<RoutineRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = s.db.query_params(
+        "SELECT id, name, schedule, machine_id, prompt, last_hash, enabled, consecutive_failures, updated_at, watch_cmd, thread_id, timezone_offset_min FROM routines ORDER BY updated_at DESC",
+        [],
+    )?
+    let out: Vec<RoutineRow> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows {
+        let vals = r.vals.view_of()
+        out.push(RoutineRow {
+            id: val_text(vals[0]),
+            name: val_text(vals[1]),
+            schedule: val_text(vals[2]),
+            machine_id: val_text(vals[3]),
+            prompt: val_text(vals[4]),
+            last_hash: val_text(vals[5]),
+            enabled: val_int(vals[6]) != 0i64,
+            consecutive_failures: val_int(vals[7]),
+            updated_at: val_int(vals[8]),
+            watch_cmd: val_text(vals[9]),
+            thread_id: val_text(vals[10]),
+            timezone_offset_min: val_int(vals[11]),
+        })
+    }
+    out
+}
+
+/// Remembers the output a routine last acted on, leaving user-edited fields alone.
+pub fn Store.set_routine_hash(mut s: Store, id: str, last_hash: str, now_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(last_hash), .Int(now_ms), sql_text(id)]
+    let _ = s.db.exec_params("UPDATE routines SET last_hash = ?, updated_at = ? WHERE id = ?", params.view_of())?
+}
+
+/// Records how a routine run ended. A failure also clears `last_hash`, so the next due tick retries
+/// the same output until the circuit breaker opens.
+pub fn Store.record_routine_result(mut s: Store, id: str, ok: bool, now_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [.Int(now_ms), sql_text(id)]
+    let sql = if ok {
+        "UPDATE routines SET consecutive_failures = 0, updated_at = ? WHERE id = ?"
+    } else {
+        "UPDATE routines SET consecutive_failures = consecutive_failures + 1, last_hash = '', updated_at = ? WHERE id = ?"
+    }
+    let _ = s.db.exec_params(sql, params.view_of())?
+}
+
+pub fn Store.save_checkpoint(mut s: Store, cp: CheckpointRow) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(cp.id),
+        sql_text(cp.thread_id),
+        sql_text(cp.turn_id),
+        sql_text(cp.path),
+        sql_text(cp.before_content),
+        .Int(cp.created_at),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT OR REPLACE INTO file_checkpoints (id, thread_id, turn_id, path, before_content, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+    )?
+}
+
+pub fn Store.list_checkpoints(mut s: Store, turn_id: str) -> Vec<CheckpointRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(turn_id)]
+    let rs = s.db.query_params(
+        "SELECT id, thread_id, turn_id, path, before_content, created_at FROM file_checkpoints WHERE turn_id = ? ORDER BY created_at ASC",
+        params.view_of(),
+    )?
+    let out: Vec<CheckpointRow> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows {
+        let vals = r.vals.view_of()
+        out.push(CheckpointRow {
+            id: val_text(vals[0]),
+            thread_id: val_text(vals[1]),
+            turn_id: val_text(vals[2]),
+            path: val_text(vals[3]),
+            before_content: val_text(vals[4]),
+            created_at: val_int(vals[5]),
+        })
+    }
+    out
+}
+
+pub fn Store.save_durable_step(
+    mut s: Store,
+    workflow_id: str,
+    step_id: i64,
+    step_name: str,
+    output_json: str,
+    error_msg: str,
+    now_ms: i64,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(workflow_id),
+        .Int(step_id),
+        sql_text(step_name),
+        sql_text(output_json),
+        sql_text(error_msg),
+        .Int(now_ms),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT OR IGNORE INTO durable_steps (workflow_id, step_id, step_name, output_json, error_msg, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+    )?
+}
+
+pub fn Store.get_durable_step(mut s: Store, workflow_id: str, step_id: i64) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(workflow_id), .Int(step_id)]
+    let rs = s.db.query_params(
+        "SELECT output_json FROM durable_steps WHERE workflow_id = ? AND step_id = ? LIMIT 1",
+        params.view_of(),
+    )?
+    if rs.rows.len() == 0u64 {
+        return .None
+    }
+    .Some(val_text(rs.rows[0].vals.view_of()[0]))
+}
+
+priv fn decode_durable_turn(vals: [bsqlite.OwnedVal]) -> DurableTurnRow {
+    DurableTurnRow {
+        id: val_text(vals[0]),
+        thread_id: val_text(vals[1]),
+        op_id: val_text(vals[2]),
+        phase: val_text(vals[3]),
+        prompt: val_text(vals[4]),
+        pending_call_id: val_text(vals[5]),
+        attempts: val_int(vals[6]),
+        max_attempts: val_int(vals[7]),
+        result_text: val_text(vals[8]),
+        error_msg: val_text(vals[9]),
+        created_at: val_int(vals[10]),
+        updated_at: val_int(vals[11]),
+        options_json: val_text(vals[12]),
+    }
+}

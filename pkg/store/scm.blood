@@ -150,7 +150,38 @@ pub struct ScmError {
 priv const GIT_TIMEOUT_NS: u64 = 30_000_000_000u64
 priv const GIT_MAX_LOG: u64 = 500u64
 
-/// Runs `git -C dir args...` as a direct argv (no shell) and returns its stdout, failing with git's stderr on a non-zero exit.
+/// Execs git with only these variables, so no `FALQ_*` or provider key reaches it or a program it starts.
+/// The API service holds no `Env`, so the child process narrows the environment it inherits.
+/// The script is constant: git's arguments arrive as `"$@"` and are never parsed by the shell.
+priv const GIT_CLEAN_ENV: str = r#"IFS=; set -f; exec env -i ${HOME+HOME=$HOME} ${PATH+PATH=$PATH} ${USER+USER=$USER} ${LOGNAME+LOGNAME=$LOGNAME} ${TERM+TERM=$TERM} ${LANG+LANG=$LANG} ${LC_ALL+LC_ALL=$LC_ALL} ${LC_CTYPE+LC_CTYPE=$LC_CTYPE} ${TMPDIR+TMPDIR=$TMPDIR} GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 git "$@""#
+
+/// `git -C dir args...` with a clean environment, overriding the hooks, fsmonitor, ssh and external diff
+/// programs a repository's own `.git/config` may name. Its content filters and signing program still run.
+priv fn git_command(dir: str, args: [str]) -> std.sys.Command {
+    let argv: Vec<str> = [
+        "-c", GIT_CLEAN_ENV, "sh",
+        "-C", dir.clone(),
+        "-c", "core.hooksPath=/dev/null",
+        "-c", "core.fsmonitor=false",
+        "-c", "core.sshCommand=false",
+        "-c", "diff.external=false",
+        "-c", "core.quotepath=off",
+        "--no-pager",
+    ]
+    for a in args {
+        argv.push(a.clone())
+    }
+    std.sys.Command {
+        program: "/bin/sh",
+        args: argv,
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: GIT_TIMEOUT_NS,
+    }
+}
+
+/// Runs [[git_command]] and returns its stdout, failing with git's stderr on a non-zero exit.
 priv fn run_git(dir: str, op: str, args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process } fails { ScmError } {
     if dir.is_empty() {
         fail ScmError { op: op.clone(), message: "repository dir is empty" }
@@ -158,24 +189,8 @@ priv fn run_git(dir: str, op: str, args: Vec<str>) -> str needs { std.sys.Fs, st
     if !(std.sys.Fs.exists(dir) ?? false) {
         fail ScmError { op: op.clone(), message: "repository dir does not exist: ${dir}" }
     }
-    let argv: Vec<str> = Vec.with_capacity(args.len() + 6u64)
-    argv.push("-C")
-    argv.push(dir.clone())
-    argv.push("-c")
-    argv.push("core.quotepath=off")
-    argv.push("--no-pager")
-    for a in args {
-        argv.push(a.clone())
-    }
     let out = try {
-        std.sys.Process.run_status(std.sys.Command {
-            program: "git",
-            args: argv,
-            cwd: "",
-            stdout: .Capture,
-            stderr: .Capture,
-            timeout_ns: GIT_TIMEOUT_NS,
-        })?
+        std.sys.Process.run_status(git_command(dir, args.view_of()))?
     } catch {
         std.sys.IoError { .. } => fail ScmError { op: op.clone(), message: "failed to run git (missing binary or timed out)" }
     }
@@ -247,7 +262,7 @@ pub fn git_worktree_diff(dir: str, staged: bool = false) -> str needs { std.sys.
     if native_diff(dir, staged) is .Some(patch) {
         return patch
     }
-    let args: Vec<str> = ["diff", "--no-color", "--no-ext-diff"]
+    let args: Vec<str> = ["diff", "--no-color", "--no-ext-diff", "--no-textconv"]
     if staged {
         args.push("--cached")
     }

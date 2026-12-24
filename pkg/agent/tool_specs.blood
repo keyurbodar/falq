@@ -190,10 +190,16 @@ priv fn is_top_level_only_tool(name: str) -> bool {
     }
 }
 
+@derive(Copy, Eq, Show)
+pub struct ToolSpecFilter {
+    pub has_mcp: bool = true
+    pub is_subagent: bool = false
+}
+
 /// [[builtin_tool_specs]] without the MCP gateway tools when no MCP server is configured, and without the
 /// interactive and top-level tools for a subagent.
-pub fn builtin_tool_specs_filtered(has_mcp: bool, is_subagent: bool) -> Vec<ToolSpec> {
+pub fn builtin_tool_specs_filtered(filter: ToolSpecFilter) -> Vec<ToolSpec> {
     let specs = builtin_tool_specs()
-    specs.retain { s => (has_mcp || !is_mcp_gateway_tool(s.name)) && !(is_subagent && is_top_level_only_tool(s.name)) }
+    specs.retain { s => (filter.has_mcp || !is_mcp_gateway_tool(s.name)) && !(filter.is_subagent && is_top_level_only_tool(s.name)) }
     specs
 }

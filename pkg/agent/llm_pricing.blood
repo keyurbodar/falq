@@ -266,29 +266,11 @@ pub struct CatalogModel {
     pub provider: str
     pub display_name: str = ""
     pub owned_by: str = ""
-}
-
-@derive(std.Json)
-priv struct OpenAiModelItemWire {
-    pub id: str = ""
-    pub owned_by: str = ""
-    pub display_name: str = ""
-}
-
-@derive(std.Json)
-priv struct OpenAiModelsWire {
-    pub data: Vec<OpenAiModelItemWire> = []
-}
-
-@derive(std.Json)
-priv struct GeminiModelItemWire {
-    pub name: str = ""
-    pub displayName: str = ""
-}
-
-@derive(std.Json)
-priv struct GeminiModelsWire {
-    pub models: Vec<GeminiModelItemWire> = []
+    pub context_length: u64 = 0u64
+    pub prompt_price: str = ""
+    pub completion_price: str = ""
+    pub cache_read_price: str = ""
+    pub cache_write_price: str = ""
 }
 
 priv const MODELS_TIMEOUT_MS: u64 = 8000u64
@@ -330,6 +312,11 @@ pub fn discover_provider_models(provider: str, config: store.ProviderConfig) -> 
             }
         }
     }
+    for k in config.headers.keys_view() {
+        if config.headers.lookup_str(k) is .Some(v) {
+            headers.push((k.clone(), v))
+        }
+    }
     let resp = try {
         let req = http.ClientRequest.get(url).with_options(http.RequestOptions {
             headers: headers,
@@ -349,39 +336,46 @@ pub fn discover_provider_models(provider: str, config: store.ProviderConfig) -> 
     let out: Vec<CatalogModel> = []
     match wire {
         .Gemini => {
-            let parsed = try {
-                std.json.decode<GeminiModelsWire>(body)?
-            } catch {
-                std.json.Bad { .. } => fail LlmError { status: 502u64, message: "malformed gemini models response" }
-            }
-            for m in parsed.models {
-                let id = m.name.strip_prefix("models/") ?? m.name.clone()
-                if !id.is_empty() {
-                    out.push(CatalogModel {
-                        id: "${provider}/${id}",
-                        provider: provider.clone(),
-                        display_name: if m.displayName.is_empty() { id } else { m.displayName.clone() },
-                        owned_by: "google",
-                    })
+            let raw = std.bytes.of_str(body)
+            let ok_parse = try {
+                let c = std.json.Cursor.new(raw.view_of())
+                if c.opt_field("models")? is .Some(arr) {
+                    while arr.next_elem()? is .Some(e) {
+                        let raw_name = e.str_or("name", "")?
+                        let id = raw_name.strip_prefix("models/") ?? raw_name
+                        if !id.is_empty() {
+                            let disp = e.str_or("displayName", "")?
+                            out.push(CatalogModel {
+                                id: "${provider}/${id}",
+                                provider: provider.clone(),
+                                display_name: if disp.is_empty() { id } else { disp },
+                                owned_by: "google",
+                            })
+                        }
+                    }
                 }
+                true
+            } catch {
+                std.json.Bad { .. } => false
+            }
+            if !ok_parse {
+                fail LlmError { status: 502u64, message: "malformed gemini models response" }
             }
         }
         .OpenAi | .Anthropic => {
-            let parsed = try {
-                std.json.decode<OpenAiModelsWire>(body)?
+            let priced = try {
+                parse_priced_models(provider, body)?
             } catch {
                 std.json.Bad { .. } => fail LlmError { status: 502u64, message: "malformed models response from '${provider}'" }
             }
-            for m in parsed.data {
-                if !m.id.is_empty() {
-                    let full_id = if m.id.contains("/") { m.id.clone() } else { "${provider}/${m.id}" }
-                    out.push(CatalogModel {
-                        id: full_id,
-                        provider: provider.clone(),
-                        display_name: if m.display_name.is_empty() { m.id.clone() } else { m.display_name.clone() },
-                        owned_by: m.owned_by.clone(),
-                    })
-                }
+            for pm in priced {
+                let m = pm.model.clone()
+                m.context_length = pm.context_length
+                m.prompt_price = pm.prompt_price.clone()
+                m.completion_price = pm.completion_price.clone()
+                m.cache_read_price = pm.cache_read_price.clone()
+                m.cache_write_price = pm.cache_write_price.clone()
+                out.push(m)
             }
         }
     }

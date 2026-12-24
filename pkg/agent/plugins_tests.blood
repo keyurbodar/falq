@@ -37,9 +37,9 @@ test "a plugin run without a base environment still finds programs on PATH" {
     }
 }
 
-priv fn spec_names(has_mcp: bool, is_subagent: bool) -> Vec<str> {
+priv fn spec_names(filter: ToolSpecFilter) -> Vec<str> {
     let out: Vec<str> = []
-    for s in builtin_tool_specs_filtered(has_mcp, is_subagent) {
+    for s in builtin_tool_specs_filtered(filter) {
         out.push(s.name.clone())
     }
     out
@@ -49,15 +49,16 @@ test "filtered tool specs drop MCP tools without a server and top-level tools fo
     let mcp = ["mcp_tool_search", "mcp_tool_call", "mcp_resource_read"]
     let top = ["ask_user", "ask_secret", "todo_write", "todo_read", "manage_skill", "core_memory_set", "delegate_task"]
     let all = builtin_tool_specs().len()
-    assert builtin_tool_specs_filtered(true, false) == builtin_tool_specs()
-    assert spec_names(false, false).len() == all - mcp.len() && spec_names(true, true).len() == all - top.len()
-    let least = spec_names(false, true)
+    assert builtin_tool_specs_filtered(ToolSpecFilter { has_mcp: true, is_subagent: false }) == builtin_tool_specs()
+    assert spec_names(ToolSpecFilter { has_mcp: false, is_subagent: false }).len() == all - mcp.len()
+    assert spec_names(ToolSpecFilter { has_mcp: true, is_subagent: true }).len() == all - top.len()
+    let least = spec_names(ToolSpecFilter { has_mcp: false, is_subagent: true })
     assert least.len() == all - mcp.len() - top.len() && least.contains("bash")
     for name in mcp {
-        assert !least.contains(name) && spec_names(true, true).contains(name)
+        assert !least.contains(name) && spec_names(ToolSpecFilter { has_mcp: true, is_subagent: true }).contains(name)
     }
     for name in top {
-        assert !least.contains(name) && spec_names(false, false).contains(name)
+        assert !least.contains(name) && spec_names(ToolSpecFilter { has_mcp: false, is_subagent: false }).contains(name)
     }
 }
 

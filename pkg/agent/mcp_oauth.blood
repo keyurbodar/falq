@@ -273,60 +273,65 @@ pub fn discover_mcp_oauth(resource_url: str, fetch_cfg: http.ClientFetchConfig =
     meta
 }
 
-/// Starts an authorization-code login to the MCP server at `resource_url`: finds its authorization
-/// server and builds the URL the user opens. An empty `scope` is left out. `client_id` is a `str`; it
-/// is generic only so that no more than three `str` parameters are adjacent.
-pub fn start_mcp_oauth_flow<C: std.Show>(
-    server: str,
-    resource_url: str,
-    client_id: C,
-    redirect_uri: str,
-    scope: str,
-    now_ms: i64,
+pub struct McpOAuthStartRequest {
+    pub server: str
+    pub resource_url: str
+    pub client_id: str
+    pub redirect_uri: str
+    pub scope: str = ""
+    pub now_ms: i64 = 0i64
+}
+
+pub struct McpOAuthExchangeRequest {
+    pub token_endpoint: str
+    pub client_id: str
+    pub code: str
+    pub redirect_uri: str
+    pub code_verifier: str
+    pub now_ms: i64 = 0i64
+}
+
+/// Starts an authorization-code login to the MCP server at `req.resource_url`: finds its
+/// authorization server and builds the URL the user opens. An empty `scope` is left out.
+pub fn start_mcp_oauth_flow(
+    req: McpOAuthStartRequest,
     fetch_cfg: http.ClientFetchConfig = http.ClientFetchConfig {},
 ) -> McpOAuthPending needs { http.Client, std.sys.Random } fails { McpError } {
-    let client = std.text.show(client_id)
-    if client.is_empty() || redirect_uri.is_empty() {
+    if req.client_id.is_empty() || req.redirect_uri.is_empty() {
         fail McpError { message: "an oauth login needs a client_id and a redirect_uri" }
     }
-    let meta = discover_mcp_oauth(resource_url, fetch_cfg)?
+    let meta = discover_mcp_oauth(req.resource_url, fetch_cfg)?
     let pkce = generate_pkce_s256()
     let state = random_token()
-    let url = build_oauth_authorize_url(meta, client, redirect_uri, pkce, scope, state)
+    let url = build_oauth_authorize_url(meta, req.client_id, req.redirect_uri, pkce, req.scope, state)
     McpOAuthPending {
-        server: server.clone(),
+        server: req.server.clone(),
         state: state,
         verifier: pkce.verifier.clone(),
-        client_id: client,
-        redirect_uri: redirect_uri.clone(),
+        client_id: req.client_id.clone(),
+        redirect_uri: req.redirect_uri.clone(),
         token_endpoint: meta.token_endpoint.clone(),
         authorize_url: url,
-        created_at_ms: now_ms,
+        created_at_ms: req.now_ms,
     }
 }
 
 /// Trades the `code` of a finished login for a token that knows how to refresh itself. Everything
-/// but `code` comes from the login's [[McpOAuthPending]]. `code` is a `str`, generic for the reason
-/// given on [[start_mcp_oauth_flow]].
-pub fn exchange_mcp_oauth_code<C: std.Show>(
-    token_endpoint: str,
-    client_id: str,
-    code: C,
-    redirect_uri: str,
-    code_verifier: str,
-    now_ms: i64,
+/// but `code` comes from the login's [[McpOAuthPending]].
+pub fn exchange_mcp_oauth_code(
+    req: McpOAuthExchangeRequest,
     fetch_cfg: http.ClientFetchConfig = http.ClientFetchConfig {},
 ) -> McpOAuthToken needs { http.Client } fails { McpError } {
     let form = ""
     let first = true
     push_query_pair(mut form, mut first, "grant_type", "authorization_code")
-    push_query_pair(mut form, mut first, "code", std.text.show(code))
-    push_query_pair(mut form, mut first, "redirect_uri", redirect_uri)
-    push_query_pair(mut form, mut first, "client_id", client_id)
-    push_query_pair(mut form, mut first, "code_verifier", code_verifier)
-    let tok = request_oauth_token(token_endpoint, form, now_ms, fetch_cfg)?
-    tok.client_id = client_id.clone()
-    tok.token_endpoint = token_endpoint.clone()
+    push_query_pair(mut form, mut first, "code", req.code)
+    push_query_pair(mut form, mut first, "redirect_uri", req.redirect_uri)
+    push_query_pair(mut form, mut first, "client_id", req.client_id)
+    push_query_pair(mut form, mut first, "code_verifier", req.code_verifier)
+    let tok = request_oauth_token(req.token_endpoint, form, req.now_ms, fetch_cfg)?
+    tok.client_id = req.client_id.clone()
+    tok.token_endpoint = req.token_endpoint.clone()
     tok
 }
 

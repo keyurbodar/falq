@@ -1,4 +1,4 @@
-/// Pure-Blood POSIX shell command safety guard (`ReadOnly` vs `Mutating` vs `Destructive`), replacing `mvdan.cc/sh` AST checks in <1 µs.
+/// Quote- and redirect-aware POSIX shell safety guard (`ReadOnly` vs `Mutating` vs `Destructive`): one pass, no heap.
 namespace agent
 
 @derive(Copy, Eq, Show)
@@ -14,45 +14,404 @@ pub struct BashGuardVerdict {
     pub reason: str
 }
 
-priv fn is_readonly_head(cmd: str) -> bool {
-    cmd == "ls" || cmd == "cat" || cmd == "head" || cmd == "tail" || cmd == "pwd"
-        || cmd == "echo" || cmd == "printf" || cmd == "uname" || cmd == "whoami"
-        || cmd == "wc" || cmd == "grep" || cmd == "rg" || cmd == "fd" || cmd == "find"
-        || cmd == "stat" || cmd == "df" || cmd == "free" || cmd == "ps" || cmd == "env"
+/// What the scan found. Later variants never replace earlier ones, except `Destroys`, which wins.
+@derive(Copy, Eq, Show)
+priv enum ShellFinding {
+    Clean
+    Unparsed
+    Redirect
+    Substitution
+    InPlaceEdit
+    GitWrites
+    UnsafeOption
+    UnknownCommand
+    Destroys
 }
 
-pub fn classify_bash_command(command: str) -> BashGuardVerdict {
-    let trimmed = command.trim()
-    if trimmed.is_empty() {
-        return BashGuardVerdict { risk: .ReadOnly, reason: "empty command" }
+/// The rules for the arguments of the command being scanned.
+@derive(Copy, Eq, Show)
+priv enum ShellHead {
+    /// The next word names the command.
+    Pending
+    Plain
+    Find
+    Fd
+    Ripgrep
+    Ps
+    /// `git` whose subcommand has not been read yet.
+    Git
+    GitRead
+    GitBranch
+    Editor
+    Other
+}
+
+priv const WORD_CAP: u64 = 32u64
+
+/// The word being read, with quotes and escapes removed. Bytes past `WORD_CAP` are only counted.
+@derive(Copy)
+priv struct ShellWord {
+    buf: [u8; 32]
+    len: u64
+    open: bool
+    /// Holds `$` or `{`, so its value is known only to the shell.
+    dynamic: bool
+}
+
+@derive(Copy)
+priv struct ShellScan {
+    finding: ShellFinding
+    head: ShellHead
+    word: ShellWord
+    list_branches: bool
+    saw_rm: bool
+    recursive: bool
+    force: bool
+}
+
+priv fn empty_word() -> ShellWord {
+    ShellWord { buf: [0u8; 32], len: 0u64, open: false, dynamic: false }
+}
+
+priv fn word_push(mut w: ShellWord, c: u8) {
+    if w.len < WORD_CAP {
+        w.buf[w.len] = c
     }
-    if trimmed.contains("rm -rf /")
-        || trimmed.contains("rm -fr /")
-        || trimmed.contains("mkfs.")
-        || trimmed.contains(":(){:|:&};:")
-        || trimmed.contains("dd if=")
-        || trimmed.contains("> /dev/sd")
-        || trimmed.contains("chmod -R 777 /")
-    {
-        return BashGuardVerdict { risk: .Destructive, reason: "destructive system command blocked" }
+    w.len += 1u64
+    w.open = true
+}
+
+priv fn word_starts(w: ShellWord, prefix: [u8]) -> bool {
+    if w.len < prefix.len() || prefix.len() > WORD_CAP {
+        return false
     }
-    if trimmed.contains(">") || trimmed.contains(";") || trimmed.contains("&&") || trimmed.contains("$(") || trimmed.contains("`") {
-        return BashGuardVerdict { risk: .Mutating, reason: "redirection, chaining, or subshell" }
-    }
-    let parts = trimmed.split(" ")
-    if parts.len() == 0u64 {
-        return BashGuardVerdict { risk: .ReadOnly, reason: "empty" }
-    }
-    let head = parts[0].trim()
-    if head == "git" && parts.len() >= 2u64 {
-        let sub = parts[1].trim()
-        if sub == "status" || sub == "log" || sub == "diff" || sub == "branch" || sub == "show" || sub == "rev-parse" {
-            return BashGuardVerdict { risk: .ReadOnly, reason: "read-only git subcommand" }
+    for i in 0u64..prefix.len() {
+        if w.buf[i] != prefix[i] {
+            return false
         }
-        return BashGuardVerdict { risk: .Mutating, reason: "mutating git subcommand" }
     }
-    if is_readonly_head(head) {
+    true
+}
+
+priv fn word_is(w: ShellWord, text: [u8]) -> bool {
+    w.len == text.len() && word_starts(w, text)
+}
+
+priv fn word_has(w: ShellWord, c: u8) -> bool {
+    let n = if w.len < WORD_CAP { w.len } else { WORD_CAP }
+    for i in 0u64..n {
+        if w.buf[i] == c {
+            return true
+        }
+    }
+    false
+}
+
+priv fn note(mut s: ShellScan, f: ShellFinding) {
+    if f == .Destroys || s.finding == .Clean {
+        s.finding = f
+    }
+}
+
+priv fn head_of(w: ShellWord) -> ShellHead {
+    if word_is(w, "ls") || word_is(w, "cat") || word_is(w, "head") || word_is(w, "tail") || word_is(w, "pwd")
+        || word_is(w, "echo") || word_is(w, "printf") || word_is(w, "uname") || word_is(w, "whoami")
+        || word_is(w, "wc") || word_is(w, "grep") || word_is(w, "stat") || word_is(w, "df") || word_is(w, "free")
+    {
+        return .Plain
+    }
+    if word_is(w, "git") {
+        return .Git
+    }
+    if word_is(w, "rg") {
+        return .Ripgrep
+    }
+    if word_is(w, "find") {
+        return .Find
+    }
+    if word_is(w, "fd") {
+        return .Fd
+    }
+    if word_is(w, "ps") {
+        return .Ps
+    }
+    if word_is(w, "sed") || word_is(w, "perl") || word_is(w, "tee") {
+        return .Editor
+    }
+    .Other
+}
+
+priv fn git_head(w: ShellWord) -> ShellHead {
+    if word_is(w, "status") || word_is(w, "log") || word_is(w, "diff") || word_is(w, "show") || word_is(w, "rev-parse") {
+        return .GitRead
+    }
+    if word_is(w, "branch") { .GitBranch } else { .Other }
+}
+
+/// Whether `w` makes an otherwise read-only command write a file, run a program, or print process environments.
+priv fn is_unsafe_arg(head: ShellHead, w: ShellWord) -> bool {
+    let dash = word_starts(w, "-")
+    match head {
+        .Find => w.dynamic || word_starts(w, "-exec") || word_starts(w, "-ok") || word_starts(w, "-delete")
+            || word_starts(w, "-fprint") || word_starts(w, "-fls")
+        .Fd => w.dynamic || word_starts(w, "--exe")
+            || (dash && !word_starts(w, "--") && (word_has(w, 'x') || word_has(w, 'X') || w.len > WORD_CAP))
+        .Ripgrep => w.dynamic || word_is(w, "--pre") || word_starts(w, "--pre=") || word_starts(w, "--hostname-bin")
+        // BSD-style `ps e` prints the environment of every listed process.
+        .Ps => w.dynamic || (!dash && (word_has(w, 'e') || w.len > WORD_CAP))
+        // Git accepts any unambiguous prefix of `--output` and `--ext-diff`.
+        .GitRead => w.dynamic || word_starts(w, "--ou") || word_starts(w, "--ext")
+        _ => false
+    }
+}
+
+priv fn is_branch_listing_flag(w: ShellWord) -> bool {
+    word_is(w, "-a") || word_is(w, "-r") || word_is(w, "-v") || word_is(w, "-vv") || word_is(w, "--all")
+        || word_is(w, "--remotes") || word_is(w, "--verbose") || word_is(w, "--show-current") || word_is(w, "--no-color")
+}
+
+/// Flags `rm -rf` of an absolute path however it is spelled, and `rm -r` of the root itself.
+priv fn track_rm(mut s: ShellScan, w: ShellWord) {
+    if !s.saw_rm {
+        s.saw_rm = word_is(w, "rm") || word_is(w, "/bin/rm") || word_is(w, "/usr/bin/rm")
+        return
+    }
+    if word_starts(w, "--") {
+        s.recursive = s.recursive || word_is(w, "--recursive")
+        s.force = s.force || word_is(w, "--force")
+    } else if word_starts(w, "-") {
+        s.recursive = s.recursive || word_has(w, 'r') || word_has(w, 'R')
+        s.force = s.force || word_has(w, 'f')
+    } else if s.recursive && ((s.force && word_starts(w, "/")) || word_is(w, "/") || word_is(w, "/*")) {
+        note(mut s, .Destroys)
+    }
+}
+
+priv fn end_word(mut s: ShellScan) {
+    if !s.word.open {
+        return
+    }
+    let w = s.word
+    s.word = empty_word()
+    match s.head {
+        .Pending => {
+            s.head = head_of(w)
+            if s.head == .Editor {
+                note(mut s, .InPlaceEdit)
+            } else if s.head == .Other {
+                note(mut s, if word_starts(w, "mkfs") { .Destroys } else { .UnknownCommand })
+                track_rm(mut s, w)
+            }
+        }
+        .Git => {
+            s.head = git_head(w)
+            if s.head == .Other {
+                note(mut s, .GitWrites)
+            }
+        }
+        .GitBranch => {
+            if word_is(w, "--list") {
+                s.list_branches = true
+            } else if w.dynamic || !(is_branch_listing_flag(w) || (s.list_branches && !word_starts(w, "-"))) {
+                note(mut s, .GitWrites)
+            }
+        }
+        .Other => track_rm(mut s, w)
+        _ => if is_unsafe_arg(s.head, w) {
+            note(mut s, .UnsafeOption)
+        }
+    }
+}
+
+priv fn end_command(mut s: ShellScan) {
+    end_word(mut s)
+    if s.head == .Git {
+        note(mut s, .GitWrites)
+    }
+    s.head = .Pending
+    s.list_branches = false
+    s.saw_rm = false
+    s.recursive = false
+    s.force = false
+}
+
+/// Whether `b[at..]` is a plain `${NAME}`. Any other expansion can hold quotes, defaults or assignments.
+priv fn is_plain_braced_param(b: [u8], at: u64) -> bool {
+    let i = at + 2u64
+    while i < b.len() {
+        let c = b[i]
+        if c == '}' {
+            return i > at + 2u64
+        }
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+            return false
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Reads `b` once, tracking quotes, escapes, comments, separators and nested substitutions. Input it cannot
+/// follow exactly as `sh` would is `Unparsed`, never `Clean`.
+@budget(max_heap_allocs: 0)
+priv fn scan_shell(b: [u8]) -> ShellFinding {
+    let s = ShellScan {
+        finding: .Clean,
+        head: .Pending,
+        word: empty_word(),
+        list_branches: false,
+        saw_rm: false,
+        recursive: false,
+        force: false,
+    }
+    let i: u64 = 0u64
+    let dq = false
+    // One bit per open `(`: whether it was opened inside double quotes.
+    let outer_dq: u64 = 0u64
+    let depth: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        let next = if i + 1u64 < b.len() { b[i + 1u64] } else { 0u8 }
+        i += 1u64
+        if c == 0u8 {
+            note(mut s, .Unparsed)
+        } else if c == '\\' {
+            if i >= b.len() {
+                note(mut s, .Unparsed)
+            } else if next == '\n' {
+                i += 1u64
+            } else {
+                if dq && next != '$' && next != '`' && next != '"' && next != '\\' {
+                    word_push(mut s.word, c)
+                }
+                word_push(mut s.word, next)
+                i += 1u64
+            }
+        } else if c == '`' {
+            note(mut s, .Substitution)
+            end_command(mut s)
+        } else if c == '$' && next == '(' {
+            note(mut s, .Substitution)
+            end_command(mut s)
+            if depth >= 63u64 {
+                note(mut s, .Unparsed)
+                break
+            }
+            outer_dq = outer_dq * 2u64 + (if dq { 1u64 } else { 0u64 })
+            depth += 1u64
+            dq = false
+            i += 1u64
+        } else if c == '$' {
+            if (next == '{' && !is_plain_braced_param(b, i - 1u64)) || (next == '\'' && !dq) {
+                note(mut s, .Unparsed)
+            }
+            word_push(mut s.word, c)
+            s.word.dynamic = true
+        } else if c == '"' {
+            dq = !dq
+            s.word.open = true
+        } else if dq {
+            word_push(mut s.word, c)
+        } else if c == '\'' {
+            s.word.open = true
+            while i < b.len() && b[i] != '\'' {
+                word_push(mut s.word, b[i])
+                i += 1u64
+            }
+            if i >= b.len() {
+                note(mut s, .Unparsed)
+            }
+            i += 1u64
+        } else if c == ' ' || c == '\t' {
+            end_word(mut s)
+        } else if c == '\n' || c == ';' || c == '&' || c == '|' {
+            end_command(mut s)
+        } else if c == '#' && !s.word.open {
+            while i < b.len() && b[i] != '\n' {
+                i += 1u64
+            }
+        } else if c == '>' {
+            note(mut s, .Redirect)
+            end_word(mut s)
+        } else if c == '<' {
+            // `<>` creates its file, `<<` starts text the shell parses by other rules, `<(` runs a command.
+            if next == '>' || next == '<' || next == '(' {
+                note(mut s, .Redirect)
+            }
+            end_word(mut s)
+        } else if c == '(' {
+            // After a word this defines a function, which can rename any command.
+            if s.word.open || s.head != .Pending || depth >= 63u64 {
+                note(mut s, .Unparsed)
+            }
+            if depth >= 63u64 {
+                break
+            }
+            end_command(mut s)
+            outer_dq = outer_dq * 2u64
+            depth += 1u64
+        } else if c == ')' {
+            end_command(mut s)
+            if depth == 0u64 {
+                note(mut s, .Unparsed)
+            } else {
+                dq = outer_dq % 2u64 == 1u64
+                outer_dq = outer_dq / 2u64
+                depth -= 1u64
+            }
+        } else {
+            word_push(mut s.word, c)
+            if c == '{' {
+                s.word.dynamic = true
+            }
+        }
+    }
+    end_command(mut s)
+    if dq || depth > 0u64 {
+        note(mut s, .Unparsed)
+    }
+    s.finding
+}
+
+/// Text that blocks any command not proved read-only, so `sh -c 'rm -rf /'` is caught inside its quotes too.
+priv fn names_destruction(command: str) -> bool {
+    command.contains("rm -rf /")
+        || command.contains("rm -fr /")
+        || command.contains("mkfs.")
+        || command.contains(":(){:|:&};:")
+        || command.contains("dd if=")
+        || command.contains("> /dev/sd")
+        || command.contains("chmod -R 777 /")
+}
+
+/// `ReadOnly` only when every command in `command` is known not to write, run another program, or redirect
+/// output. Quoted text is inert there: `echo "a > b"` reads, `echo a > b` does not.
+pub fn classify_bash_command(command: str) -> BashGuardVerdict {
+    let finding = scan_shell(command)
+    if finding == .Clean {
         return BashGuardVerdict { risk: .ReadOnly, reason: "read-only command" }
     }
-    BashGuardVerdict { risk: .Mutating, reason: "mutating command" }
+    if finding == .Destroys || names_destruction(command) {
+        return BashGuardVerdict { risk: .Destructive, reason: "destructive system command blocked" }
+    }
+    let reason = match finding {
+        .Redirect => "redirection"
+        .Substitution => "command substitution"
+        .InPlaceEdit => "command that can write files"
+        .GitWrites => "mutating git subcommand"
+        .UnsafeOption => "option that writes files or runs programs"
+        .Unparsed => "shell syntax the guard cannot verify"
+        _ => "mutating command"
+    }
+    BashGuardVerdict { risk: .Mutating, reason: reason }
+}
+
+/// Official `blood bench` micro-benchmark: classifying a chained, quoted, piped command.
+pub fn bench_classify_bash_command(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        let v = classify_bash_command("git status && grep -rn \"a > b\" src | head -n 20; ls -la")
+        acc += if v.risk == .ReadOnly { 1u64 } else { 0u64 }
+    }
+    acc
 }

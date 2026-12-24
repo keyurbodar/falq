@@ -1,0 +1,208 @@
+namespace agent
+
+/// An environment where every variable is set, so `sanitized_child_env` returns its whole allowlist.
+priv layer EveryVarSet: std.sys.Env {
+    fn var(_name: str) -> Option<str> { .Some("set") }
+    fn var_bytes(_name: str) -> Option<std.bytes.Bytes> { .None }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg0_bytes() -> Option<std.bytes.Bytes> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "test" }
+}
+
+priv layer QuietSink: EventSink {
+    fn emit(_ev: Event) {}
+}
+
+priv fn risk_of(command: str) -> BashRisk {
+    classify_bash_command(command).risk
+}
+
+/// Names in `text`, the output of `env`, that are neither allowlisted nor set by the shell itself.
+priv fn leaked_names(text: str) -> Vec<str> {
+    let allowed = shell_env_keys()
+    let out: Vec<str> = []
+    for line in text.lines() {
+        let name = line.trim().split("=")[0].clone()
+        if name.is_empty() || allowed.contains(name) || name == "PWD" || name == "OLDPWD" || name == "SHLVL" || name == "_" {
+            continue
+        }
+        out.push(name)
+    }
+    out
+}
+
+test "the spawn-time allowlist is the sanitized_child_env allowlist" {
+    provide { EveryVarSet } {
+        let want: Vec<str> = []
+        for key in shell_env_keys() {
+            want.push("${key}=set")
+        }
+        assert sanitized_child_env() == want
+    }
+}
+
+test "a child of a process holding secrets sees PATH and quoted values but no secret" {
+    provide { std.sys.Host } {
+        let secrets = ["FALQ_VAULT_KEY", "FALQ_JWT_SECRET", "FALQ_ACCESS_KEY", "OPENAI_API_KEY"]
+        let parent: Vec<str> = ["PATH=/usr/bin:/bin", "HOME=/tmp/a b \"$$(echo x)\"", "EDITOR="]
+        for name in secrets {
+            parent.push("${name}=secret123")
+        }
+        let run = std.sys.Command {
+            program: "/bin/sh",
+            args: ["-c", "env"],
+            cwd: "",
+            env: .Some(parent.clone()),
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 5000000000u64,
+        }
+        assert std.sys.Process.run_status(run)?.stdout.contains("FALQ_VAULT_KEY=secret123")
+
+        run.args = sanitized_shell_args(["-c", "env; exit 7"])
+        let out = std.sys.Process.run_status(run)?
+        assert out.status == .Code { code: 7 }
+        assert !out.stdout.contains("secret123")
+        for name in secrets {
+            assert !out.stdout.contains(name)
+        }
+        let lines = out.stdout.lines()
+        assert lines.contains("PATH=/usr/bin:/bin")
+        assert lines.contains("HOME=/tmp/a b \"$$(echo x)\"")
+        assert lines.contains("EDITOR=")
+        assert !out.stdout.contains("VISUAL")
+    }
+}
+
+test "bash, streaming bash and routine probes run in the sanitized environment" {
+    provide { std.sys.Host, QuietSink, NoopTurnControl } {
+        let plain = run_bash("env", "", 5000u64)?
+        assert plain.contains("PATH=")
+        assert leaked_names(plain) == []
+        let streamed = run_bash_streaming("c", "env", "", 5000u64)?
+        assert streamed.contains("PATH=")
+        assert leaked_names(streamed) == []
+        let probe = run_watch_probe("env | sed 's/^/ENV:/'", 5000u64)?
+        let probe_env: str = ""
+        for line in probe.lines() {
+            if line.starts_with("ENV:") {
+                probe_env.push("${line.replace("ENV:", "")}\n")
+            }
+        }
+        assert probe_env.contains("PATH=")
+        assert leaked_names(probe_env) == []
+    }
+}
+
+test "bash_guard: reading commands stay read-only, alone, chained and quoted" {
+    let cases = [
+        "", "  # just a comment", "git status && ls -la", "git status; git log --oneline | head -n 5", "echo \"a > b\"",
+        "echo 'a > b; rm x'", "echo a \\> b", "echo \"rm -rf /\"", "echo \"it's\" | grep s", "cat < in.txt", "l\\s -la",
+        "echo $$HOME $${USER}", "(git diff)", "ls # don't\npwd", "find . -name '*.blood'", "fd -e blood", "ps -ef", "ps aux",
+        "git branch", "git branch -a", "git branch --list 'feat/*'", "rg --pretty foo", "git diff \\\n --stat", "ls 'a\nb'",
+    ]
+    for c in cases {
+        assert (c.clone(), risk_of(c)) == (c.clone(), BashRisk.ReadOnly)
+    }
+}
+
+test "bash_guard: anything that can write, run a program or leak the environment is mutating" {
+    let cases = [
+        "env", "printenv", "env | grep KEY", "ps auxe", "echo hi > /tmp/x", "echo hi>x", "echo hi >> x", "echo hi 1> x",
+        "ls 2> x", "ls &> x", "ls >| x", "cat <> x", "ls 2>&1", "echo \"a\">b", "cat f | tee out.txt", "sed -i 's/a/b/' f",
+        "perl -i -pe 's/a/b/' f", "echo $$(touch x)", "echo \"$$(touch x)\"", "echo `touch x`", "echo \"`touch x`\"",
+        "cat <(touch x)", "cat <<X\nrm f\nX", "ls\ntouch x", "ls & touch x", "ls || touch x", "ls # don't\ntouch x '",
+        "PATH=. ls", "ls() { touch x; }; ls", "$$CMD x", "/tmp/ls", "sh -c ls", "ls | xargs touch", "echo 'open", "echo \"open",
+        "find . -delete", "find . '-del'ete", "find . -exec touch x ;", "find . $${x:--delete}", "find . $$X", "find . -fprintf x a",
+        "fd -Hx touch", "fd --exec touch", "rg --pre ./x foo", "git diff --output=x", "git log --outp x", "git diff --ext-diff",
+        "git", "git push", "git -c a=b status", "git branch new", "git branch -D old", "git branch --list -D old", "echo $$'a\\'b'",
+        "ls )", "ls \\",
+    ]
+    for c in cases {
+        assert (c.clone(), risk_of(c)) == (c.clone(), BashRisk.Mutating)
+    }
+}
+
+test "bash_guard: destruction is caught however it is spelled, and still inside a nested shell" {
+    let cases = [
+        "rm -rf /", "git status; rm -rf /", "rm  -r -f  /", "rm --recursive --force /etc", "\"rm\" -fr '/'", "sudo /bin/rm -r /",
+        "sh -c 'rm -rf /'", "echo 'rm -rf /' | sh", "echo $$(rm -r -f /)", "mkfs -t ext4 /dev/sda1", "dd if=/dev/zero of=/dev/sda",
+        ":(){:|:&};:", "chmod -R 777 /",
+    ]
+    for c in cases {
+        assert (c.clone(), risk_of(c)) == (c.clone(), BashRisk.Destructive)
+    }
+    assert risk_of("rm -rf ./build") == .Mutating
+    assert risk_of("rm /tmp/one") == .Mutating
+}
+
+test "bash_guard never trusts a write appended to any quoting of a read" {
+    verify.property(seed: 7, trials: 500) { mut t =>
+        let pieces = ["ls", " ", "'a > b'", "\"c ; d\"", "\\>", " | cat", "; pwd", " && ls", "$$HOME", "\n", " # x\n", "\"it's\""]
+        let cmd = "echo "
+        for _ in 0u64..t.pick(12u64) {
+            cmd.push(pieces[t.pick(pieces.len())])
+        }
+        risk_of("${cmd}\ntouch x") == .Mutating && risk_of("${cmd} >x") == .Mutating
+    }
+}
+
+test "clamp_tool_timeout defaults zero and caps huge requests" {
+    assert clamp_tool_timeout(0u64) == 120000u64
+    assert clamp_tool_timeout(5000u64) == 5000u64
+    assert clamp_tool_timeout(600001u64) == 600000u64
+    assert clamp_tool_timeout(std.u64.MAX) == 600000u64
+    assert clamp_tool_timeout(0u64, 50u64, 10u64) == 10u64
+    provide { std.sys.Host, QuietSink, NoopTurnControl } {
+        assert run_bash("echo ok", "", std.u64.MAX)? == "ok\n"
+        assert run_bash_streaming("c", "echo ok", "", std.u64.MAX)? == "ok\n"
+    }
+}
+
+test "oversized bash output spills whole into a private file under an unpredictable name" {
+    provide { std.sys.Host, QuietSink, NoopTurnControl } {
+        let paths: Vec<str> = []
+        for _ in 0u64..2u64 {
+            let out = run_bash_streaming("c", "head -c 70000 /dev/zero | tr '\\0' 'A'", "", 5000u64)?
+            let path = std.text.split_once(std.text.split_once(out, "spilled to ")?.after, ";")?.before
+            let dir = std.path.parent(path)?
+            assert std.sys.Fs.read_text(path)?.len() == 70000u64
+            assert std.sys.Fs.lstat(path)?.mode % 512u16 == 384u16
+            assert std.sys.Fs.lstat(dir)?.mode % 512u16 == 448u16
+            assert dir.len() == "/tmp/falq-bash-".len() + 32u64
+            std.sys.Fs.remove_tree(dir)?
+            paths.push(path)
+        }
+        assert paths[0] != paths[1]
+    }
+}
+
+test "read_file returns whole files, line windows and tails" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-read")?
+        defer { td.close() ?? () }
+        let p = "${td.path()}/f.txt"
+        std.sys.write_text(p, "one\ntwo\né3\nfour\nfive")?
+        assert read_file(p)? == "one\ntwo\né3\nfour\nfive"
+        assert read_file(p, 2u64, 2u64)? == "two\né3\n"
+        assert read_file(p, 0u64, 1u64)? == "one\n"
+        assert read_file(p, 4u64)? == "four\nfive"
+        assert read_file(p, 5u64, std.u64.MAX)? == "five"
+        assert read_file(p, 0u64, 0u64, 2u64)? == "four\nfive"
+        assert read_file(p, 0u64, 0u64, 99u64)? == read_file(p)?
+        assert "${read_file(p, 0u64, 3u64)?}${read_file(p, 4u64)?}" == read_file(p)?
+        assert (try read_file(p, 6u64)).is_err()
+        assert (try read_file(p, 1u64, 0u64, 1u64)).is_err()
+
+        std.sys.write_text(p, "a\nb\n")?
+        assert read_file(p, 0u64, 0u64, 1u64)? == "b\n"
+        assert (try read_file(p, 3u64)).is_err()
+        assert execute_fs_tool(ToolCall { id: "r", name: "read_file", args_json: "{\"path\":\"${p}\",\"offset\":2,\"limit\":1}" })? == "b\n"
+        assert execute_fs_tool(ToolCall { id: "r", name: "read_file", args_json: "{\"path\":\"${p}\"}" })? == "a\nb\n"
+
+        std.sys.write_text(p, "")?
+        assert read_file(p, 0u64, 0u64, 3u64)? == "" && read_file(p, 1u64, 5u64)? == ""
+    }
+}

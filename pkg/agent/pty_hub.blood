@@ -142,7 +142,7 @@ priv fn TermEntry.info(e: TermEntry) -> TerminalInfo {
 
 /// Spawns `/bin/sh` on a new PTY and boxes it, so it can sit in a map. Close it with [[close_pty]].
 pub fn open_pty(cwd: str, size: pty.WinSize) -> u64 needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
-    let p = pty.Pty.spawn("/bin/sh", [], pty.SpawnOptions { cwd: cwd.clone(), size: size })?
+    let p = pty.Pty.spawn("/bin/sh", sanitized_shell_args([]), pty.SpawnOptions { cwd: cwd.clone(), size: size })?
     match std.hot.try_box_new_shared<pty.Pty>(move p) {
         .Ok(h) => h
         .Err(p_back) => {

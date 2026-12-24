@@ -9,14 +9,9 @@ pub struct RoutineEvalResult {
     pub breaker_open: bool
 }
 
-@overflow(wrap)
+/// Never 0, which `RoutineState.last_hash` uses for "nothing observed yet".
 pub fn hash_watch_content(content: str) -> u64 {
-    let h: u64 = 14695981039346656037u64
-    let i: u64 = 0u64
-    while i < content.len() {
-        h = (h ^ content.byte(i).to_u64()) * 1099511628211u64
-        i += 1u64
-    }
+    let h = std.hash.xxh64(content, 0u64)
     if h == 0u64 { 1u64 } else { h }
 }
 
@@ -77,7 +72,7 @@ pub fn run_watch_probe(watch_cmd: str, timeout_ms: u64) -> str needs { std.sys.P
     let out = try {
         std.sys.Process.run_status(std.sys.Command {
             program: "/bin/sh",
-            args: ["-c", watch_cmd.clone()],
+            args: sanitized_shell_args(["-c", watch_cmd.clone()]),
             cwd: "",
             stdout: .Capture,
             stderr: .Capture,

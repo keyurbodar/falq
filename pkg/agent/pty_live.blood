@@ -19,7 +19,7 @@ pub fn run_live_pty(
         cwd: cwd.clone(),
         size: pty.WinSize.new(r, c),
     }
-    let p: pty.Pty = pty.Pty.spawn("/bin/sh", ["-c", command.clone()], opts)?
+    let p: pty.Pty = pty.Pty.spawn("/bin/sh", sanitized_shell_args(["-c", command.clone()]), opts)?
     let buf = std.bytes.Bytes.with_capacity(4096u64)
     let term = vt.Terminal.new(r.to_u64(), c.to_u64())
     let reads: u64 = 0u64

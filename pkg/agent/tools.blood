@@ -1,9 +1,12 @@
-/// Built-in native Blood tools for `adk-blood` (`read_file`, `write_file`, `edit_file`, `bash`, `glob`, `grep`, `unified_diff`, `git_summary`).
+/// Built-in native Blood tools for `adk-blood` (`read_file`, `write_file`, `edit_file`, `bash`, `glob`, `grep`, `unified_diff`).
 namespace agent
 
 @derive(std.Json)
 priv struct ReadFileArgs {
     pub path: str
+    pub offset: u64 = 0u64
+    pub limit: u64 = 0u64
+    pub tail: u64 = 0u64
 }
 
 @derive(std.Json)
@@ -46,11 +49,6 @@ priv struct GrepArgs {
     pub dir: str = "."
     pub pattern: str
     pub max_matches: u64 = 100u64
-}
-
-@derive(std.Json)
-priv struct GitSummaryArgs {
-    pub dir: str = "."
 }
 
 @derive(std.Json)
@@ -208,14 +206,68 @@ priv const BASH_STREAM_POLL_MS: u64 = 50u64
 priv const BASH_SPILL_THRESHOLD: u64 = 65536u64
 priv const BASH_PREVIEW_BYTES: u64 = 32768u64
 
-/// Spills oversized output (> 64 KiB) to a temp file and returns a truncated preview with the path.
+/// The time a tool may run: `default_ms` when none was requested, and never more than `max_ms`.
+pub fn clamp_tool_timeout(requested_ms: u64, default_ms: u64 = 120000u64, max_ms: u64 = 600000u64) -> u64 {
+    std.num.min(if requested_ms == 0u64 { default_ms } else { requested_ms }, max_ms)
+}
+
+/// The variables a child keeps. Must equal the allowlist behind `sanitized_child_env`, which is private to its own
+/// namespace; `child_env_guard_tests.blood` compares the two.
+priv fn shell_env_keys() -> Vec<str> {
+    [
+        "HOME", "PATH", "USER", "LOGNAME", "SHELL", "TERM", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "XDG_RUNTIME_DIR",
+        "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "NO_COLOR", "COLORTERM", "EDITOR", "VISUAL",
+    ]
+}
+
+/// Arguments for `/bin/sh` that replace it with a fresh `/bin/sh` run on `args`, whose environment holds only the
+/// allowlisted variables of `sanitized_child_env`. The outer shell copies them itself, so callers need no
+/// `std.sys.Env`; without `/usr/bin/env` the command fails instead of running with the full environment.
+priv fn sanitized_shell_args(args: [str]) -> Vec<str> {
+    let script = "exec /usr/bin/env -i"
+    for key in shell_env_keys() {
+        script.push(" $${${key}+\"${key}=$$${key}\"}")
+    }
+    script.push(" /bin/sh \"$$@\"")
+    let out: Vec<str> = ["-c", script, "sh"]
+    for a in args {
+        out.push(a.clone())
+    }
+    out
+}
+
+/// 32 random hex digits from the kernel's generator.
+priv fn random_hex_name() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open("/dev/urandom", .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let raw = std.bytes.Bytes.with_capacity(16u64)
+    while raw.len() < 16u64 {
+        if std.sys.Fs.read_some_max(fd, mut raw, 16u64 - raw.len())? == 0u64 {
+            fail std.sys.IoError { kind: .Other { code: 0i32 }, path: "/dev/urandom" }
+        }
+    }
+    std.enc.hex_str(raw.view_of())
+}
+
+/// Writes `text` to a new file only this user can read, in a new directory only this user can enter. Creating both
+/// fails if the name exists, so a planted file or symlink is never followed.
+priv fn write_private_spill(text: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = "/tmp/falq-bash-${random_hex_name()?}"
+    std.sys.Fs.create_dir_mode(dir, 448u32)?
+    let path = "${dir}/${random_hex_name()?}.log"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384u32)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, text)?
+    path
+}
+
+/// Spills oversized output (> 64 KiB) to a private temp file and returns a truncated preview with the path.
 priv fn cap_or_spill_bash_output(combined: str) -> str needs { std.sys.Fs } {
     if combined.len() <= BASH_SPILL_THRESHOLD {
         return combined.clone()
     }
     let end = combined.floor_char_boundary(BASH_PREVIEW_BYTES)
-    let spill_path = "/tmp/falq-bash-${std.sync.next_unique_id()}.log"
-    if (try std.sys.write_text(spill_path, combined)).is_ok() {
+    if (try write_private_spill(combined)) is .Ok(spill_path) {
         return "${combined[0..end]}\n... (output ${combined.len()} bytes spilled to ${spill_path}; use read_file to inspect)"
     }
     "${combined[0..end]}\n... (truncated at 32KB)"
@@ -233,13 +285,13 @@ pub fn run_bash_streaming(
     if verdict.risk == .Destructive {
         fail ToolError { tool: "bash", message: "blocked by bash_guard: ${verdict.reason}" }
     }
-    let budget_ms = if timeout_ms == 0u64 { 15000u64 } else { timeout_ms }
+    let budget_ms = clamp_tool_timeout(timeout_ms)
     let budget_ns = budget_ms * 1000000u64
     let child = try {
         std.sys.spawn_io(
             std.sys.Command {
                 program: "/bin/sh",
-                args: ["-c", command.clone()],
+                args: sanitized_shell_args(["-c", command.clone()]),
                 cwd: cwd.clone(),
                 stdout: .Capture,
                 stderr: .Capture,
@@ -349,10 +401,10 @@ pub fn run_bash(command: str, cwd: str, timeout_ms: u64) -> str needs { std.sys.
     if verdict.risk == .Destructive {
         fail ToolError { tool: "bash", message: "blocked by bash_guard: ${verdict.reason}" }
     }
-    let budget_ms = if timeout_ms == 0u64 { 15000u64 } else { timeout_ms }
+    let budget_ms = clamp_tool_timeout(timeout_ms)
     let cmd = std.sys.Command {
         program: "/bin/sh",
-        args: ["-c", command.clone()],
+        args: sanitized_shell_args(["-c", command.clone()]),
         cwd: cwd.clone(),
         stdout: .Capture,
         stderr: .Capture,
@@ -393,6 +445,73 @@ pub fn run_bash(command: str, cwd: str, timeout_ms: u64) -> str needs { std.sys.
     }
 }
 
+/// The part of `text` holding at most `limit` lines from 1-indexed line `offset`, or its last `tail` lines. Zero
+/// means unset. Line endings are kept, so consecutive windows join back into the text.
+priv fn line_window(text: str, offset: u64, limit: u64, tail: u64) -> str fails { ToolError } {
+    let b: [u8] = text
+    if tail > 0u64 {
+        // A final newline ends the last line rather than starting another.
+        let start = if b.len() > 0u64 { b.len() - 1u64 } else { 0u64 }
+        let left = tail
+        while start > 0u64 {
+            if b[start - 1u64] == '\n' {
+                left -= 1u64
+                if left == 0u64 {
+                    break
+                }
+            }
+            start -= 1u64
+        }
+        return text[start..text.len()]
+    }
+    let first = if offset == 0u64 { 1u64 } else { offset }
+    let line: u64 = 1u64
+    let start: u64 = 0u64
+    while line < first && start < b.len() {
+        if b[start] == '\n' {
+            line += 1u64
+        }
+        start += 1u64
+    }
+    if start == b.len() && first > 1u64 {
+        fail ToolError { tool: "read_file", message: "offset ${offset} is past the end of the file" }
+    }
+    if limit == 0u64 {
+        return text[start..text.len()]
+    }
+    let end = start
+    let left = limit
+    while end < b.len() && left > 0u64 {
+        if b[end] == '\n' {
+            left -= 1u64
+        }
+        end += 1u64
+    }
+    text[start..end]
+}
+
+/// Reads a UTF-8 file: all of it, `limit` lines from 1-indexed line `offset`, or the last `tail` lines.
+pub fn read_file(
+    path: str,
+    offset: u64 = 0u64,
+    limit: u64 = 0u64,
+    tail: u64 = 0u64,
+) -> str needs { std.sys.Fs } fails { ToolError } {
+    if tail > 0u64 && (offset > 0u64 || limit > 0u64) {
+        fail ToolError { tool: "read_file", message: "tail cannot be combined with offset or limit" }
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail ToolError { tool: "read_file", message: "failed to read file" }
+        std.Malformed { .. } => fail ToolError { tool: "read_file", message: "file is not valid utf-8" }
+    }
+    if offset == 0u64 && limit == 0u64 && tail == 0u64 {
+        return text
+    }
+    line_window(text, offset, limit, tail)?.clone()
+}
+
 pub fn execute_fs_tool(call: ToolCall) -> str needs { std.sys.Fs } fails { ToolError } {
     if call.name == "read_file" {
         let args = try {
@@ -400,12 +519,7 @@ pub fn execute_fs_tool(call: ToolCall) -> str needs { std.sys.Fs } fails { ToolE
         } catch {
             std.json.Bad { .. } => fail ToolError { tool: "read_file", message: "invalid json args" }
         }
-        return try {
-            std.sys.Fs.read_text(args.path)?
-        } catch {
-            std.sys.IoError { .. } => fail ToolError { tool: "read_file", message: "failed to read file" }
-            std.Malformed { .. } => fail ToolError { tool: "read_file", message: "file is not valid utf-8" }
-        }
+        return read_file(args.path, args.offset, args.limit, args.tail)?
     }
     if call.name == "write_file" {
         let args = try {
@@ -505,22 +619,4 @@ pub fn execute_agent_tool(call: ToolCall) -> str needs { std.sys.Fs, std.sys.Pro
         return run_bash(args.command, args.cwd, args.timeout_ms)?
     }
     execute_fs_tool(call)?
-}
-
-pub fn execute_native_tool(call: ToolCall) -> str needs { std.sys.Fs, std.sys.Process } fails { ToolError } {
-    if call.name == "git_summary" {
-        let args = try {
-            std.json.decode<GitSummaryArgs>(call.args_json)?
-        } catch {
-            std.json.Bad { .. } => GitSummaryArgs {}
-        }
-        let sum = try {
-            store.git_summary(args.dir)?
-        } catch {
-            std.sys.IoError { .. } => fail ToolError { tool: "git_summary", message: "io error reading git repo" }
-            err => fail ToolError { tool: "git_summary", message: std.text.show(err) }
-        }
-        return std.json.encode(sum)
-    }
-    execute_agent_tool(call)?
 }

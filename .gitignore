@@ -6,6 +6,11 @@ web/apps/web/dist/
 web/bun.lock
 *.md
 !README.md
+!benchmark/README.md
+benchmark/datasets/
+benchmark/results/
+__pycache__/
+*.pyc
 docs/
 *.db
 *.db-wal

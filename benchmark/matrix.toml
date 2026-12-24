@@ -1,0 +1,48 @@
+# Canonical Falq vs Claude Code vs Pi vs OpenCode Harbor Evaluation Matrix
+
+[defaults]
+environment = "docker"
+concurrency = 4
+trials = 3
+interleave = true
+smoke_limit = 10
+reasoning_sweep_limit = 20
+
+[suites.terminal_bench]
+dataset = "terminal-bench@2.0"
+description = "Terminal-Bench 2.0 (CLI, systems, debugging, build & recovery)"
+
+[suites.deep_swe]
+path = "benchmark/datasets/deep-swe/tasks"
+repo = "https://github.com/datacurve-ai/deep-swe.git"
+description = "DeepSWE (113 contamination-free long-horizon SWE tasks across TS/Go/Python/JS/Rust)"
+
+[models]
+primary = "anthropic/claude-opus-5-6"
+secondary = "anthropic/claude-sonnet-5-6"
+all = [
+  "anthropic/claude-opus-5-6",
+  "anthropic/claude-sonnet-5-6",
+]
+
+[reasoning]
+default = "medium"
+levels = ["low", "medium", "high", "xhigh", "max"]
+
+[harnesses.falq]
+kind = "custom"
+import_path = "benchmark.falq_agent:FalqAgent"
+binary = "bin/falq"
+mode = "adk"
+
+[harnesses.claude_code]
+kind = "builtin"
+harbor_agent = "claude-code"
+
+[harnesses.pi]
+kind = "builtin"
+harbor_agent = "pi"
+
+[harnesses.opencode]
+kind = "builtin"
+harbor_agent = "opencode"

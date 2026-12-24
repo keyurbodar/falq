@@ -87,3 +87,370 @@ test "the model finds an external MCP tool with mcp_tool_search and runs it with
         }
     }
 }
+
+/// Asks which color during a `pick` call and answers with the line it got back.
+priv const ASKING_MCP: str = r##"
+req_id() { rest=${1##*\"id\":}; printf '%s' "${rest%%[,\}]*}"; }
+while IFS= read -r line; do
+  id=$(req_id "$line")
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18"}}\n' "$id" ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"pick","description":"asks","inputSchema":{"type":"object"}}]}}\n' "$id" ;;
+    *'"method":"tools/call"'*)
+      printf '{"jsonrpc":"2.0","id":"q1","method":"elicitation/create","params":{"message":"Which color?","requestedSchema":{"type":"object","properties":{"color":{"type":"string","enum":["red","blue"]}}}}}\n'
+      IFS= read -r answer
+      case "$answer" in *'"color":"blue"'*) got=blue ;; *decline*) got=declined ;; *) got=other ;; esac
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"got %s"}]}}\n' "$id" "$got" ;;
+  esac
+done
+"##
+
+/// A server's shared state, as the tools and the API see it.
+priv struct ToolFixture {
+    pub db: std.sync.Shared<std.sync.Mutex<store.Store>>
+    pub hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>
+    pub terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>
+    pub subagents: std.sync.Shared<std.sync.Mutex<agent.SubagentHubState>>
+    pub cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>
+}
+
+priv fn ToolFixture.open() -> ToolFixture needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let hub_raw = agent.EventHubState.new("epoch-tools")?
+    let terms_raw = agent.TerminalHubState.new()?
+    let subagents_raw = agent.SubagentHubState.new(2u64)?
+    let db_raw = try { store.Store.open_memory()? } catch { _ => fail std.sys.IoError { kind: .Invalid, path: "store" } }
+    let db = std.sync.Shared.new_mutex<store.Store>(move db_raw)
+    errdefer std.sync.Shared.release_mutex_with<store.Store>(move db, { move s => s.close() })
+    let hub = std.sync.Shared.new_mutex<agent.EventHubState>(move hub_raw)
+    errdefer std.sync.Shared.release_mutex<agent.EventHubState>(move hub)
+    let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(move terms_raw)
+    errdefer std.sync.Shared.release_mutex<agent.TerminalHubState>(move terms)
+    let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(move subagents_raw)
+    errdefer std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents)
+    let fx = FalqRuntime.open(db, hub, subagents, "jwt", 2u64)?
+    let cell = fx.to_cell()
+    FalqRuntime.close(move fx)
+    ToolFixture { db: move db, hub: move hub, terms: move terms, subagents: move subagents, cell: move cell }
+}
+
+priv fn ToolFixture.close(move f: ToolFixture) needs { std.sys.Fs, std.sys.Process, pty.PtySys, std.os.Libc } {
+    let ToolFixture { db, hub, terms, subagents, cell } = move f
+    FalqRuntime.close_cell(move cell)
+    std.sync.Shared.release_mutex_with<store.Store>(move db, { move s => s.close() })
+    std.sync.Shared.release_mutex<agent.EventHubState>(move hub)
+    std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, { move t => t.close_all() })
+    std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents)
+}
+
+/// For routes that never reach a model.
+priv layer IdleLlm: agent.Llm {
+    fn complete(_model: str, _system_prompt: str, _messages: [agent.Message], _on_delta: agent.LlmDelta -> bool) -> agent.LlmReply fails { agent.LlmError } {
+        fail agent.turn_cancelled()
+    }
+}
+
+priv fn tool_call(name: str, args_json: str) -> agent.ToolCall {
+    agent.ToolCall { id: "c1", name: name.clone(), args_json: args_json.clone() }
+}
+
+/// The tool's output, or `error: <message>`.
+priv fn run_tool(name: str, args_json: str) -> str needs { agent.ToolRunner } {
+    try {
+        agent.ToolRunner.execute(tool_call(name, args_json))?
+    } catch {
+        agent.ToolError { message, .. } => "error: ${message}"
+    }
+}
+
+priv fn topic_text(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>, topic: str) -> str {
+    let out = ""
+    let seen = std.sync.Shared.with_mutex<agent.EventHubState, agent.Catchup>(hub) { mut st => st.catch_up(topic, 0u64, "") }
+    for f in seen.frames {
+        out.push("${f.event} ${f.data}\n")
+    }
+    out
+}
+
+/// Waits up to five seconds for `needle` on `topic`; the frames seen last.
+priv fn await_topic(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>, topic: str, needle: str) -> str needs { std.sys.Clock } {
+    for _ in 0u64..250u64 {
+        let text = topic_text(hub, topic)
+        if text.contains(needle) {
+            return text
+        }
+        std.sys.Clock.sleep(std.time.millis(20i64))
+    }
+    topic_text(hub, topic)
+}
+
+priv fn turn_checkpoints(db: std.sync.Shared<std.sync.Mutex<store.Store>>, turn_id: str) -> Vec<store.CheckpointRow> needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex<store.Store, Vec<store.CheckpointRow>>(db) { mut s => s.list_checkpoints(turn_id) ?? [] }
+}
+
+priv const TEST_API_KEY: str = "sk-proj-abcdefghijklmnopqrstuvwxyz0123"
+
+test "file tools: a ranged read does not go stale, edits are checkpointed once, and undo restores the pre-turn file" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("falq-file-tools")?
+        defer { td.close() ?? () }
+        let f = ToolFixture.open()?
+        defer { f.close() }
+        let job = agent.TurnJob { turn_id: "turn:t:files", thread_id: "t", op_id: "files", prompt: "" }
+        let path = "${td.path()}/a.blood"
+        let original = "fn a() {\n    one()\n    two()\n    two()\n}\n"
+        std.sys.write_text(path, original)?
+        provide {
+            http.SseHub.Memory(http.SseHubConfig {}),
+            agent.LiveFanout.None,
+            agent.NodeTunnel.None,
+            agent.AcpSessions.None,
+            agent.McpTools.None,
+            agent.Embedder.None,
+            IdleLlm,
+            LocalTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), "jwt", f.hub, f.terms, f.subagents, f.cell),
+        } {
+            provide { FalqServerTools(f.cell, job, false) } {
+                assert run_tool("read_file", "{\"path\":\"${path}\",\"offset\":2,\"limit\":1}") == "    one()\n"
+                // The stamp covers the whole file, so the partial read above is not a stale one.
+                let diff = run_tool("edit_file", "{\"path\":\"${path}\",\"old_str\":\"one()\",\"new_str\":\"uno()\"}")
+                assert diff.contains("+    uno()") && !diff.contains("warning")
+                assert run_tool("edit_file", "{\"path\":\"${path}\",\"old_str\":\"two()\",\"new_str\":\"dos()\"}").contains("ambiguous")
+                assert run_tool("edit_file", "{\"path\":\"${path}\",\"old_str\":\"two()\",\"new_str\":\"dos()\",\"replace_all\":true}").contains("+    dos()")
+                assert run_tool("edit_file", "{\"path\":\"${path}\",\"old_str\":\"uno()\",\"new_str\":\"uno(\"}").contains("warning: ")
+                let hashed = run_tool("hashline_read", "{\"path\":\"${path}\",\"start_line\":2,\"limit\":1}")
+                let edited = run_tool("hashline_edit", "{\"path\":\"${path}\",\"edits\":[{\"op\":\"delete\",\"start_line\":2,\"start_hash\":\"${hashed[2u64..4u64]}\"}]}")
+                assert edited.contains("\"applied\":1")
+
+                let saved = turn_checkpoints(f.db, job.turn_id)
+                assert saved.len() == 1u64 && saved[0].before_content == original && saved[0].thread_id == "t"
+                assert run_tool("rewind", "{}").contains("restored 1 file")
+                assert std.sys.Fs.read_text(path)? == original
+
+                // A script's writes go through the same guard and checkpoints.
+                let other = "${td.path()}/b.txt"
+                std.sys.write_text(other, "before")?
+                let dag = run_tool("codemode_dag", "{\"steps\":[{\"id\":\"w\",\"tool\":\"write_file\",\"args_json\":\"{\\\"path\\\":\\\"${other}\\\",\\\"content\\\":\\\"after\\\"}\"}]}")
+                assert !dag.starts_with("error") && std.sys.Fs.read_text(other)? == "after"
+                assert !run_tool("write_file", "{\"path\":\"${path}\",\"content\":\"gone\"}").starts_with("error")
+                assert std.sys.Fs.read_text(path)? == "gone"
+                let undone = FalqApi.undo_turn(job.turn_id)
+                assert undone.ok && undone.restored_files == 2u64
+                assert std.sys.Fs.read_text(path)? == original && std.sys.Fs.read_text(other)? == "before"
+
+                // Undo ran behind the turn's back, as another process would.
+                assert run_tool("edit_file", "{\"path\":\"${path}\",\"old_str\":\"one()\",\"new_str\":\"uno()\"}").contains("stale read conflict")
+                assert std.sys.Fs.read_text(path)? == original
+                assert run_tool("edit_file", "{\"path\":\"${path}\"}") == "error: invalid json args: 'old_str' is required"
+                assert run_tool("edit_file", "[1]").contains("expected an object")
+                assert run_tool("todo_write", "{\"items\":[{\"id\":\"1\",\"content\":\"x\",\"status\":\"pending\"}]}") == "{\"ok\":true,\"count\":1}"
+            }
+        }
+    }
+}
+
+test "file tools: generated files need an override, and secrets reach the model only as placeholders it cannot write back" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, LocalTools } {
+        let td = std.r#test.TempDir.with_prefix("falq-guard-tools")?
+        defer { td.close() ?? () }
+        let f = ToolFixture.open()?
+        defer { f.close() }
+        let job = agent.TurnJob { turn_id: "turn:t:guard", thread_id: "t", op_id: "guard", prompt: "" }
+        let lock = "${td.path()}/Cargo.lock"
+        let env = "${td.path()}/app.env"
+        std.sys.write_text(lock, "a = 1\n")?
+        std.sys.write_text(env, "PORT=1\nKEY=${TEST_API_KEY}\n")?
+        provide { FalqServerTools(f.cell, job, false) } {
+            assert run_tool("edit_file", "{\"path\":\"${lock}\",\"old_str\":\"a = 1\",\"new_str\":\"a = 2\"}").contains("lockfile")
+            assert run_tool("write_file", "{\"path\":\"${lock}\",\"content\":\"x\"}").contains("lockfile")
+            assert turn_checkpoints(f.db, job.turn_id).is_empty() && std.sys.Fs.read_text(lock)? == "a = 1\n"
+            assert !run_tool("edit_file", "{\"path\":\"${lock}\",\"old_str\":\"a = 1\",\"new_str\":\"a = 2\",\"allow_generated\":true}").starts_with("error")
+
+            let seen = run_tool("read_file", "{\"path\":\"${env}\"}")
+            assert seen.contains("PORT=1\nKEY=[REDACTED:openai_key:") && !seen.contains(TEST_API_KEY)
+            for (name, args) in [
+                ("bash", "{\"command\":\"cat ${env}\"}"),
+                ("grep", "{\"dir\":\"${td.path()}\",\"pattern\":\"KEY\"}"),
+                ("hashline_read", "{\"path\":\"${env}\"}"),
+                ("codemode_dag", "{\"steps\":[{\"id\":\"r\",\"tool\":\"read_file\",\"args_json\":\"{\\\"path\\\":\\\"${env}\\\"}\"}]}"),
+            ] {
+                let out = run_tool(name, args)
+                assert out.contains("[REDACTED:openai_key:") && !out.contains(TEST_API_KEY)
+            }
+            let copied = "{\"path\":\"${env}\",\"content\":${std.json.encode(seen.replace("PORT=1", "PORT=2"))}}"
+            assert run_tool("write_file", copied).contains("real secret")
+            let diff = run_tool("edit_file", "{\"path\":\"${env}\",\"old_str\":\"PORT=1\",\"new_str\":\"PORT=2\"}")
+            assert diff.contains("+PORT=2") && !diff.contains(TEST_API_KEY)
+            assert std.sys.Fs.read_text(env)? == "PORT=2\nKEY=${TEST_API_KEY}\n"
+        }
+    }
+}
+
+test "web tools run on the server, refuse private addresses, and leave other MCP servers alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.SseHub.None, agent.LiveFanout.None, agent.Embedder.None, LocalTools } {
+        let f = ToolFixture.open()?
+        defer { provide { pty.PtySys, std.os.Libc } { f.close() } }
+        let cooldowns = open_search_cooldowns()?
+        defer { close_search_cooldowns(move cooldowns) }
+        let job = agent.TurnJob { turn_id: "turn:t:web", thread_id: "t", op_id: "web", prompt: "" }
+        provide { agent.McpTools.None, FalqWebTools(cooldowns, "", "") } {
+            // A remote thread's web tools do not go to its machine either.
+            for is_remote in [false, true] {
+                provide { FalqServerTools(f.cell, job, is_remote) } {
+                    assert run_tool("web_fetch", "{\"url\":\"http://127.0.0.1:9/\"}").contains("private or loopback")
+                    assert run_tool("web_fetch", "{}") == "error: invalid json args: 'url' is required"
+                    assert run_tool("web_search", "{\"query\":\" \"}") == "error: query is empty"
+                    assert run_tool("mcp_tool_call", "{\"server\":\"x\",\"name\":\"y\"}").contains("no mcp server named 'x'")
+                }
+            }
+        }
+        let names: Vec<str> = []
+        for s in agent.builtin_tool_specs() {
+            assert (try std.json.Value.parse(s.params_json)).is_ok()
+            names.push(s.name.clone())
+        }
+        assert names.contains("web_fetch") && names.contains("web_search") && names.contains("rewind")
+        provide { http.Client.Stub(http.ClientStubConfig {}), ConfiguredEmbedder(.None) } {
+            assert agent.Embedder.model_name() == "" && agent.Embedder.embed("text")?.is_empty()
+        }
+    }
+}
+
+/// Runs `pick` for a turn on this thread, as a turn worker does.
+priv fn pick_color(
+    cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
+    job: agent.TurnJob,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, http.SseHub, agent.LiveFanout, agent.ToolRunner, agent.McpTools, agent.Embedder } {
+    provide { FalqServerTools(cell, job, false) } {
+        run_tool("mcp_tool_call", "{\"server\":\"asker\",\"name\":\"pick\"}")
+    }
+}
+
+test "an MCP elicitation becomes a question of the calling turn and gets the user's answer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.Embedder.None, LocalTools, http.Client.Stub(http.ClientStubConfig {}) } {
+        let td = std.r#test.TempDir.with_prefix("falq-elicit")?
+        defer { td.close() ?? () }
+        let f = ToolFixture.open()?
+        defer { provide { pty.PtySys, std.os.Libc } { f.close() } }
+        std.sys.write_text("${td.path()}/server.sh", ASKING_MCP)?
+        std.sys.write_text("${td.path()}/mcp.json", "{\"mcpServers\":{\"asker\":{\"command\":\"/bin/sh\",\"args\":[\"${td.path()}/server.sh\"]}}}")?
+        let state = std.sync.Shared.new_mutex<agent.McpClientState>(agent.McpClientState.new(load_mcp_specs("${td.path()}/mcp.json")))
+        defer std.sync.Shared.release_mutex_with<agent.McpClientState>(move state, { move st => st.close_all() })
+        let fx = FalqRuntime.from_cell(f.cell)
+        defer FalqRuntime.close(move fx)
+        let job = agent.TurnJob { turn_id: "turn:t:ask", thread_id: "t", op_id: "ask", prompt: "p" }
+        assert submit_turn(fx, job) is .Queued
+        assert fx.turns.claim() is .Some(_)
+        assert std.sync.Shared.with_mutex<store.Store, bool>(f.db) { mut s => s.start_durable_turn(job.turn_id, 1i64, 1i64) ?? false }
+
+        provide { agent.VaultSecrets(f.db, store.derive_master_key_32("elicit")), FalqMcpInteraction(f.hub, f.cell), agent.McpToolsInteractive(state, std.sys.Env.snapshot()) } {
+            for (answer, want) in [("blue", "got blue"), ("green", "got declined")] {
+                let before = topic_text(f.hub, "thread:t")
+                let (asked, delivered, out) = scope {
+                    let t = fork { pick_color(f.cell, job) }
+                    let call_id = ""
+                    for _ in 0u64..250u64 {
+                        let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.DurableTurnRow>>(f.db) { mut s => s.list_incomplete_turns() ?? [] }
+                        if !rows.is_empty() && rows[0].phase == "waiting_confirm" {
+                            call_id = rows[0].pending_call_id.clone()
+                            break
+                        }
+                        std.sys.Clock.sleep(std.time.millis(20i64))
+                    }
+                    let asked = await_topic(f.hub, "thread:t", call_id)
+                    let reply = answer_question_thread(fx, "t", QuestionAnswerRequest { call_id: call_id, answer: answer.clone() })
+                    if !reply.ok {
+                        let _ = fx.turns.cancel_thread("t")
+                    }
+                    let out = std.tasks.Task.join_ok(move t)
+                    (asked, reply.ok, out)
+                }
+                assert delivered && out == want
+                assert asked.len() > before.len() && asked.contains("question_requested") && asked.contains("[asker] Which color?") && asked.contains("[\"red\",\"blue\"]")
+            }
+            // With no turn behind the call there is nobody to ask, so the server gets a decline.
+            assert agent.McpTools.call("asker", "pick", "{}")? == "got declined"
+        }
+    }
+}
+
+test "config, dotfile and MCP edits apply live through the watchers" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.DnsLookup, http.SseHub.None, agent.LiveFanout.None, http.Client.Stub(http.ClientStubConfig {}) } {
+        let td = std.r#test.TempDir.with_prefix("falq-reload")?
+        defer { td.close() ?? () }
+        let home = "${td.path()}/home"
+        std.sys.Fs.make_dir_all("${home}/.falq")?
+        std.sys.Fs.make_dir_all("${home}/.pi/agent")?
+        std.sys.write_text("${home}/.falq/config.toml", "[models]\ndefault = \"openai/one\"\n")?
+        let source = ConfigSource { path: "${td.path()}/config.toml", home: home.clone() }
+        assert ConfigSource.decode(source.encode()).files() == source.files() && ConfigSource.decode("/x/c.toml").files() == ["/x/c.toml"]
+
+        let db = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer std.sync.Shared.release_mutex_with<store.Store>(move db, { move s => s.close() })
+        let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new()?)
+        defer std.sync.Shared.release_mutex<agent.EventHubState>(move hub)
+        let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
+        defer std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents)
+        let fx = FalqRuntime.open(db, hub, subagents, "s", 2u64, .None, store.Config.default_config(), "", source.encode(), home)?
+        defer FalqRuntime.close(move fx)
+        let cell = fx.to_cell()
+        defer FalqRuntime.close_cell(move cell)
+        let endpoints = std.sync.Shared.new_mutex<Vec<agent.LlmEndpoint>>([])
+        defer std.sync.Shared.release_mutex<Vec<agent.LlmEndpoint>>(move endpoints)
+        let mcp = std.sync.Shared.new_mutex<agent.McpClientState>(agent.McpClientState.new([]))
+        defer std.sync.Shared.release_mutex_with<agent.McpClientState>(move mcp, { move st => st.close_all() })
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic<bool>(move stop)
+        let mcp_path = "${td.path()}/mcp.json"
+        let key = store.derive_master_key_32("reload")
+        std.sys.write_text("${td.path()}/server.sh", WEATHER_MCP)?
+
+        let env_snap = std.sys.Env.snapshot()
+        let (reloaded, models, dotfile, servers) = scope {
+            let t_cfg = fork { run_config_watcher(cell, stop) }
+            let t_mcp = fork {
+                provide { std.sys.Env.Fixed(env_snap.clone()) } {
+                    run_mcp_watcher(mcp_path, mcp, db, hub, key.view_of(), http.ClientFetchConfig {}, stop)
+                }
+            }
+            std.sys.Clock.sleep(std.time.millis(100i64))
+            // Written whole, so no watcher sees half a file.
+            let _ = (try std.sys.Fs.write_atomic(source.path, "[models]\ndefault = \"openai/two\"\n")).is_ok()
+            let reloaded = await_topic(hub, agent.APP_EVENTS_TOPIC, "config_reloaded")
+            let _ = (try std.sys.Fs.write_atomic("${home}/.pi/agent/models.json", "{\"providers\":{\"p\":{\"models\":[{\"id\":\"m1\"}]}}}")).is_ok()
+            let models = await_topic(hub, agent.APP_EVENTS_TOPIC, "p/m1")
+            let dotfile = reload_falq_config(fx.config_path, fx.config_shared, hub)
+            let _ = (try std.sys.Fs.write_atomic(mcp_path, "{\"mcpServers\":{\"weather\":{\"command\":\"/bin/sh\",\"args\":[\"${td.path()}/server.sh\"]}}}")).is_ok()
+            let servers = await_topic(hub, agent.APP_EVENTS_TOPIC, "mcp_reloaded")
+            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop, { a => a.store(true, std.sync.Ordering.Release) })
+            std.tasks.Task.join_ok(move t_cfg)
+            std.tasks.Task.join_ok(move t_mcp)
+            (reloaded, models, dotfile, servers)
+        }
+        assert reloaded.contains("config_reloaded")
+        assert models.contains("models_updated") && models.contains("p/m1")
+        assert dotfile.ok
+        assert servers.contains("\"servers\":[\"weather\"],\"synced\":1")
+
+        sync_live_endpoints(fx.config_shared, endpoints)
+        let model = std.sync.Shared.with_mutex<Vec<agent.LlmEndpoint>, str>(endpoints) { mut eps => if eps.is_empty() { "" } else { eps[0].model.clone() } }
+        assert model == "two"
+        std.sys.write_text(source.path, "[models\n")?
+        let bad = reload_falq_config(fx.config_path, fx.config_shared, hub)
+        assert !bad.ok && bad.error.contains("invalid TOML") && fx.current_config().agent.default_model == "openai/two"
+        assert !reload_falq_config("${td.path()}/absent.toml", fx.config_shared, hub).ok
+    }
+}
+
+test "private addresses are reachable only when FALQ_ALLOW_PRIVATE_IPS is 1" {
+    provide { std.sys.Host } {
+        for (value, want) in [("", false), ("0", false), ("true", false), ("1", true)] {
+            provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("FALQ_ALLOW_PRIVATE_IPS", value.clone())])?) } {
+                assert allow_private_ips() == want
+            }
+        }
+    }
+}

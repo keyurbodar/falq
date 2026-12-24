@@ -1,201 +1,606 @@
 /// Server-side `ToolRunner` layer wiring `mcp_tool_search`, `mcp_tool_call`, `delegate_task`, `send_to_thread`, and all native tools (zero ghost tools).
 namespace falq
 
-@derive(std.Json)
-priv struct McpSearchToolArgs {
-    pub query: str = ""
-    pub limit: u64 = 10u64
+/// The server name under which [[FalqWebTools]] answers `web_fetch` and `web_search`.
+pub const WEB_TOOLS_SERVER: str = "falq:web"
+/// How every placeholder of `agent.scrub_secrets` starts.
+priv const REDACTED_PREFIX: str = "[REDACTED:"
+
+// ---- tool arguments ----
+
+/// The decoded argument object of one call. `tool` names the tool in the errors.
+priv struct ToolArgs {
+    pub tool: str
+    pub value: std.json.Value
 }
 
-@derive(std.Json)
-priv struct McpCallToolArgs {
-    pub server: str = ""
-    pub name: str = ""
-    pub arguments: std.json.Value = .Null
+priv fn tool_error(tool: str, message: str) -> agent.ToolError {
+    agent.ToolError { tool: tool.clone(), message: message.clone() }
 }
 
-@derive(std.Json)
-priv struct McpResourceReadArgs {
-    pub server: str
-    pub uri: str
-}
-
-@derive(std.Json)
-priv struct DelegateToolArgs {
-    pub task_id: str
-    pub prompt: str
-    pub machine_id: str = "local"
-}
-
-@derive(std.Json)
-priv struct SendToThreadArgs {
-    pub target_thread_id: str
-    pub message: str
-    pub wait_for_reply: bool = false
-}
-
-@derive(std.Json)
-priv struct MemorySearchToolArgs {
-    pub query: str
-    pub limit: u64 = 5u64
-}
-
-@derive(std.Json)
-priv struct MemorySaveToolArgs {
-    pub content: str
-    pub tags: str = ""
-}
-
-@derive(std.Json)
-priv struct CoreMemorySetToolArgs {
-    pub key: str
-    pub content: str
-}
-
-@derive(std.Json)
-priv struct TodoWriteToolArgs {
-    pub items: Vec<store.TodoRow> = []
-}
-
-@derive(std.Json)
-priv struct DocWriteToolArgs {
-    pub id: str
-    pub title: str
-    pub content: str
-    pub kind: str = "markdown"
-    pub project_id: str = ""
-}
-
-@derive(std.Json)
-priv struct DocReadToolArgs {
-    pub id: str
-}
-
-@derive(std.Json)
-priv struct DocListToolArgs {
-    pub project_id: str = ""
-}
-
-@derive(std.Json)
-priv struct AskUserToolArgs {
-    pub question: str
-    pub options: Vec<str> = []
-}
-
-@derive(std.Json)
-priv struct AskSecretToolArgs {
-    pub key: str
-    pub prompt: str
-}
-
-@derive(std.Json)
-priv struct BashStreamToolArgs {
-    pub command: str
-    pub cwd: str = ""
-    pub timeout_ms: u64 = 15000u64
-}
-
-@derive(std.Json)
-priv struct CodemodeJsToolArgs {
-    pub code: str
-    pub timeout_ms: u64 = 30000u64
-    pub store_json: str = "{}"
-}
-
-@derive(std.Json)
-priv struct CodemodeDagToolArgs {
-    pub steps: Vec<agent.CodemodeDagStep> = []
-}
-
-@derive(std.Json)
-priv struct ReadSkillToolArgs {
-    pub name: str
-}
-
-@derive(std.Json)
-priv struct ManageSkillToolArgs {
-    pub name: str
-    pub description: str = ""
-    pub body: str = ""
-    pub hide: bool = false
-    pub delete: bool = false
-}
-
-@derive(std.Json)
-priv struct HashlineReadToolArgs {
-    pub path: str
-    pub start_line: u64 = 1u64
-    pub limit: u64 = 200u64
-}
-
-@derive(std.Json)
-priv struct HashlineEditToolArgs {
-    pub path: str
-    pub edits: Vec<agent.HashlineEditOp> = []
-}
-
-@derive(std.Json)
-priv struct SyntaxSearchToolArgs {
-    pub dir: str = ""
-    pub query: str
-    pub mode: str = "code"
-    pub limit: u64 = 100u64
-}
-
-@derive(std.Json)
-priv struct FilePathToolArg {
-    pub path: str = ""
-}
-
-priv fn file_disk_hash(path: str) -> u64 needs { std.sys.Fs } {
-    let txt = (try std.sys.Fs.read_text(path)).ok() ?? ""
-    durable.content_hash64(txt)
-}
-
-priv fn guard_begin_file_write(
-    fg: std.sync.Shared<std.sync.Mutex<durable.FileGuardState>>,
-    turn_id: str,
-    tool: str,
-    path: str,
-) needs { std.sys.Fs } fails { agent.ToolError } {
-    if path.is_empty() {
-        return
+/// The call's arguments; an empty string counts as `{}`.
+priv fn parse_args_obj(call: agent.ToolCall) -> ToolArgs fails { agent.ToolError } {
+    let v = try {
+        std.json.Value.parse(if call.args_json.trim_view().is_empty() { "{}" } else { call.args_json })?
+    } catch {
+        std.json.Bad { .. } => fail tool_error(call.name, "invalid json args")
     }
-    let key = std.path.normalize(path)
-    let res: Result<(), durable.FileConflictError> = std.sync.Shared.with_mutex<durable.FileGuardState, Result<(), durable.FileConflictError>>(fg) { mut g =>
-        let disk_h = file_disk_hash(key)
-        try g.begin_write(turn_id, key, disk_h)
+    if !v.is_object() {
+        fail tool_error(call.name, "invalid json args: expected an object")
+    }
+    ToolArgs { tool: call.name.clone(), value: v }
+}
+
+/// The argument `key`; `.Null` when it is absent.
+priv fn arg_val(a: ToolArgs, key: str) -> std.json.Value {
+    if a.value.get_view(key) is .Some(v) { v.to_owned() } else { .Null }
+}
+
+priv fn arg_type_error(a: ToolArgs, key: str, want: str) -> agent.ToolError {
+    tool_error(a.tool, "invalid json args: '${key}' must be ${want}")
+}
+
+priv fn arg_str(a: ToolArgs, key: str, default: str = "") -> str fails { agent.ToolError } {
+    match arg_val(a, key) {
+        .Null => default.clone()
+        .Str { value } => value.clone()
+        _ => fail arg_type_error(a, key, "a string")
+    }
+}
+
+priv fn arg_req_str(a: ToolArgs, key: str) -> str fails { agent.ToolError } {
+    if arg_val(a, key).is_null() {
+        fail tool_error(a.tool, "invalid json args: '${key}' is required")
+    }
+    arg_str(a, key)?
+}
+
+/// Models sometimes quote a number, so `"10"` reads as `10`.
+priv fn arg_u64(a: ToolArgs, key: str, default: u64 = 0u64) -> u64 fails { agent.ToolError } {
+    let v = arg_val(a, key)
+    if v.is_null() {
+        return default
+    }
+    let quoted: Option<u64> = if v is .Str { value } { (try std.num.parse_u64(value.trim())).ok() } else { .None }
+    let .Some(n) = if quoted.is_some() { quoted } else { v.as_u64() } else {
+        fail arg_type_error(a, key, "a non-negative integer")
+    }
+    n
+}
+
+priv fn arg_bool(a: ToolArgs, key: str, default: bool = false) -> bool fails { agent.ToolError } {
+    match arg_val(a, key) {
+        .Null => default
+        .Bool { value } => value
+        .Str { value } if value == "true" => true
+        .Str { value } if value == "false" => false
+        _ => fail arg_type_error(a, key, "a boolean")
+    }
+}
+
+priv fn arg_str_vec(a: ToolArgs, key: str) -> Vec<str> fails { agent.ToolError } {
+    let v = arg_val(a, key)
+    let out: Vec<str> = []
+    if v.is_null() {
+        return out
+    }
+    if !v.is_array() {
+        fail arg_type_error(a, key, "an array of strings")
+    }
+    for i in 0u64..v.len() {
+        let item: Option<str> = if v.at_view(i) is .Some(e) { e.as_str() } else { .None }
+        let .Some(text) = item else {
+            fail arg_type_error(a, key, "an array of strings")
+        }
+        out.push(text)
+    }
+    out
+}
+
+/// The todo items; only `id` and `content` are required, as the tool's schema says.
+priv fn todo_items(a: ToolArgs) -> Vec<store.TodoRow> fails { agent.ToolError } {
+    let v = arg_val(a, "items")
+    let out: Vec<store.TodoRow> = []
+    if v.is_null() {
+        return out
+    }
+    if !v.is_array() {
+        fail arg_type_error(a, "items", "an array of todo items")
+    }
+    for i in 0u64..v.len() {
+        let item = ToolArgs { tool: a.tool.clone(), value: v.at(i) ?? .Null }
+        out.push(store.TodoRow {
+            thread_id: "",
+            id: arg_req_str(item, "id")?,
+            content: arg_req_str(item, "content")?,
+            status: arg_str(item, "status", "pending")?,
+            priority: arg_str(item, "priority", "medium")?,
+        })
+    }
+    out
+}
+
+// ---- secret redaction ----
+
+/// The key of this install's redaction tags. It is derived from the runtime's own secret, so the
+/// vault's encryption key never leaves the vault.
+priv fn redaction_key(fx: FalqRuntime) -> Vec<u8> {
+    store.derive_master_key_32("falq:redact:${fx.jwt_secret}")
+}
+
+/// `text` as the model may see it.
+priv fn redact(fx: FalqRuntime, text: str) -> str {
+    agent.scrub_secrets(text, redaction_key(fx).view_of()).text
+}
+
+priv fn write_redacted(mut w: std.json.Writer, v: std.json.Value, key: [u8]) {
+    match v {
+        .Str { value } => w.str(agent.scrub_secrets(value, key).text)
+        .List { items } => {
+            w.begin_array()
+            for i in 0u64..items.len() {
+                write_redacted(mut w, items[i], key)
+            }
+            w.end_array()
+        }
+        .Object { keys, values } => {
+            w.begin_object()
+            for i in 0u64..std.num.min<u64>(keys.len(), values.len()) {
+                w.key(keys[i])
+                write_redacted(mut w, values[i], key)
+            }
+            w.end_object()
+        }
+        _ => w.value<std.json.Value>(v)
+    }
+}
+
+/// [[redact]] for a JSON reply: each string is scrubbed unescaped, where `\n` before a key cannot
+/// hide it and a redacted PEM block cannot swallow the rest of the document.
+priv fn redact_json(fx: FalqRuntime, text: str) -> str {
+    let v = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return redact(fx, text)
+    }
+    let w = std.json.Writer.with_capacity(text.len())
+    write_redacted(mut w, v, redaction_key(fx).view_of())
+    w.finish()
+}
+
+/// A placeholder in `after` that stands for a secret in `before`. The model only ever saw the
+/// placeholder, so writing it back would destroy the secret.
+priv fn overwritten_secret(fx: FalqRuntime, before: str, after: str) -> Option<str> {
+    if !after.contains(REDACTED_PREFIX) {
+        return .None
+    }
+    let seen = redact(fx, before)
+    let from: u64 = 0u64
+    while (try seen.find_from(REDACTED_PREFIX, from)).ok() is .Some(at) {
+        let end = seen.find_from("]", at) ?? seen.len() - 1u64
+        let tag = seen[at..end + 1u64].clone()
+        if after.contains(tag) && !before.contains(tag) {
+            return .Some(tag)
+        }
+        from = end + 1u64
+    }
+    .None
+}
+
+// ---- guarded file writes ----
+
+/// What a path holds now.
+priv enum DiskText {
+    Missing
+    Text { text: str }
+    /// It exists but is not readable UTF-8.
+    Opaque
+}
+
+priv fn read_disk_text(path: str) -> DiskText needs { std.sys.Fs } {
+    try {
+        DiskText.Text { text: std.sys.Fs.read_text(path)? }
+    } catch {
+        std.sys.IoError { kind, .. } => if kind == .NotFound || kind == .NotDir { .Missing } else { .Opaque }
+        std.Malformed { .. } => .Opaque
+    }
+}
+
+priv fn DiskText.hash(d: DiskText) -> u64 {
+    durable.content_hash64(if d is .Text { text } { text } else { "" })
+}
+
+/// Hash of the whole file on disk, however little of it a tool returned.
+priv fn file_disk_hash(path: str) -> u64 needs { std.sys.Fs } {
+    read_disk_text(path).hash()
+}
+
+/// One name per file: symlinks and relative spellings of an existing file resolve to it.
+priv fn file_key(path: str) -> str needs { std.sys.Fs } {
+    std.path.resolve(path) ?? std.path.normalize(path)
+}
+
+priv fn note_file_read(fx: FalqRuntime, turn_id: str, key: str, hash: u64) {
+    std.sync.Shared.with_mutex<durable.FileGuardState, ()>(fx.file_guard) { mut g =>
+        g.record_read(turn_id, key, hash)
+    }
+}
+
+priv fn lease_file(fx: FalqRuntime, turn_id: str, tool: str, key: str, disk_hash: u64) fails { agent.ToolError } {
+    let res = std.sync.Shared.with_mutex<durable.FileGuardState, Result<(), durable.FileConflictError>>(fx.file_guard) { mut g =>
+        try g.begin_write(turn_id, key, disk_hash)
     }
     if res is .Err(err) {
         match err {
-            .WriteLocked { path: p, holder_turn_id } => fail agent.ToolError { tool: tool.clone(), message: "file '${p}' is currently being edited by turn '${holder_turn_id}'; retry shortly" }
-            .StaleRead { path: p, .. } => fail agent.ToolError { tool: tool.clone(), message: "stale read conflict on '${p}': file changed on disk since you last read it; re-read before editing" }
-            .LeaseNotHeld { path: p, .. } => fail agent.ToolError { tool: tool.clone(), message: "write lease not held for '${p}'" }
+            .WriteLocked { path: p, holder_turn_id } => fail tool_error(tool, "file '${p}' is currently being edited by turn '${holder_turn_id}'; retry shortly")
+            .StaleRead { path: p, .. } => fail tool_error(tool, "stale read conflict on '${p}': file changed on disk since you last read it; re-read before editing")
+            .LeaseNotHeld { path: p, .. } => fail tool_error(tool, "write lease not held for '${p}'")
         }
     }
 }
 
-priv fn guard_finish_file_write(
-    fg: std.sync.Shared<std.sync.Mutex<durable.FileGuardState>>,
-    turn_id: str,
-    path: str,
-    ok: bool,
-) needs { std.sys.Fs } {
-    if path.is_empty() {
+priv fn drop_file_lease(fx: FalqRuntime, turn_id: str, key: str) {
+    std.sync.Shared.with_mutex<durable.FileGuardState, ()>(fx.file_guard) { mut g =>
+        g.abort_write(turn_id, key)
+    }
+}
+
+/// Leases `key` to the turn and returns what the file holds. The guard's lock never covers disk I/O:
+/// another turn may therefore commit between the first read and the lease, so the file is read again
+/// once the lease keeps other turns out, and its hash is checked again if it moved.
+priv fn guard_begin_file_write(fx: FalqRuntime, turn_id: str, tool: str, key: str) -> DiskText needs { std.sys.Fs } fails { agent.ToolError } {
+    let seen = file_disk_hash(key)
+    lease_file(fx, turn_id, tool, key, seen)?
+    let now = read_disk_text(key)
+    let hash = now.hash()
+    if hash != seen {
+        if (try lease_file(fx, turn_id, tool, key, hash)) is .Err(e) {
+            drop_file_lease(fx, turn_id, key)
+            fail e
+        }
+    }
+    now
+}
+
+/// Ends the lease. `written` is the hash of the new content, or `.None` when nothing was written.
+priv fn guard_finish_file_write(fx: FalqRuntime, turn_id: str, key: str, written: Option<u64>) {
+    let .Some(hash) = written else {
+        drop_file_lease(fx, turn_id, key)
         return
     }
-    let key = std.path.normalize(path)
-    if ok {
-        let new_h = file_disk_hash(key)
-        std.sync.Shared.with_mutex<durable.FileGuardState, ()>(fg) { mut g =>
-            if (try g.commit_write(turn_id, key, new_h)) is .Err(_) {
-                g.abort_write(turn_id, key)
-            }
-        }
-    } else {
-        std.sync.Shared.with_mutex<durable.FileGuardState, ()>(fg) { mut g =>
+    std.sync.Shared.with_mutex<durable.FileGuardState, ()>(fx.file_guard) { mut g =>
+        if (try g.commit_write(turn_id, key, hash)) is .Err(_) {
             g.abort_write(turn_id, key)
         }
+    }
+}
+
+/// Saves the content `key` had before this turn first touched it. Undo writes a turn's checkpoints
+/// back in order, so a later snapshot of the same file would win over the first: only one is kept.
+priv fn checkpoint_file(fx: FalqRuntime, job: agent.TurnJob, key: str, before: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = wall_ms()
+    std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+        let held = try s.list_checkpoints(job.turn_id)
+        match held {
+            .Err(_) => false
+            .Ok(rows) => if rows.any({ r => r.path == key }) {
+                true
+            } else {
+                (try s.save_checkpoint(store.CheckpointRow {
+                    id: "cp:${job.turn_id}:${key}",
+                    thread_id: job.thread_id.clone(),
+                    turn_id: job.turn_id.clone(),
+                    path: key.clone(),
+                    before_content: before.clone(),
+                    created_at: now_ms,
+                })).is_ok()
+            }
+        }
+    }
+}
+
+/// New content for a file, and what to tell the model about it.
+priv struct PlannedWrite {
+    pub text: str
+    pub reply: str
+}
+
+/// Everything about one guarded write but its content.
+priv struct WriteTarget {
+    pub tool: str
+    pub path: str
+    /// The caller knowingly overwrites a generated file or lockfile.
+    pub allow_generated: bool = false
+}
+
+/// Runs `plan` on the current content (`.None` for a new file) and writes its result, under the
+/// turn's lease and after a checkpoint. Nothing is written when any step fails.
+priv fn write_guarded(
+    fx: FalqRuntime,
+    job: agent.TurnJob,
+    target: WriteTarget,
+    plan: Option<str> -> Result<PlannedWrite, agent.ToolError>,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+    let tool = target.tool
+    if target.path.is_empty() {
+        fail tool_error(tool, "path is empty")
+    }
+    let key = file_key(target.path)
+    let held = guard_begin_file_write(fx, job.turn_id, tool, key)?
+    let ran: Result<PlannedWrite, agent.ToolError> = try {
+        let before: Option<str> = match held {
+            .Missing => .None
+            .Text { text } => .Some(text.clone())
+            .Opaque => fail tool_error(tool, "'${target.path}' is not readable UTF-8 text, so it cannot be checkpointed; use bash to replace it")
+        }
+        if before is .Some(old) && !target.allow_generated && agent.check_generated_file(target.path, old) is .Some(why) {
+            fail tool_error(tool, "refused: ${why}. Set allow_generated to true to write it anyway")
+        }
+        let next = match plan(before) {
+            .Ok(w) => w
+            .Err(e) => fail e
+        }
+        if before is .Some(old) {
+            if overwritten_secret(fx, old, next.text) is .Some(tag) {
+                fail tool_error(tool, "refused: the new text has ${tag} where '${target.path}' holds a real secret that was redacted from what you read; leave that line out of the edit")
+            }
+            if !checkpoint_file(fx, job, key, old) {
+                fail tool_error(tool, "could not save an undo checkpoint for '${target.path}'; nothing was written")
+            }
+        }
+        if (try std.sys.write_text(key, next.text)) is .Err(_) {
+            fail tool_error(tool, "failed to write '${target.path}'")
+        }
+        next
+    }
+    match ran {
+        .Ok(done) => {
+            guard_finish_file_write(fx, job.turn_id, key, .Some(durable.content_hash64(done.text)))
+            done.reply
+        }
+        .Err(e) => {
+            guard_finish_file_write(fx, job.turn_id, key, .None)
+            fail e
+        }
+    }
+}
+
+priv fn existing_text(target: WriteTarget, before: Option<str>) -> str fails { agent.ToolError } {
+    let .Some(text) = before else {
+        fail tool_error(target.tool, "failed to read '${target.path}': no such file")
+    }
+    text.clone()
+}
+
+priv fn run_write_file(fx: FalqRuntime, job: agent.TurnJob, a: ToolArgs) -> str needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+    let target = WriteTarget { tool: a.tool.clone(), path: arg_req_str(a, "path")?, allow_generated: arg_bool(a, "allow_generated")? }
+    let content = arg_req_str(a, "content")?
+    write_guarded(fx, job, target, { before =>
+        let warning: Option<str> = if before is .Some(old) { agent.check_edit_syntax_balance(target.path, old, content) } else { .None }
+        .Ok(PlannedWrite { text: content.clone(), reply: if warning is .Some(w) { "ok\nwarning: ${w}" } else { "ok" } })
+    })?
+}
+
+priv fn run_edit_file(fx: FalqRuntime, job: agent.TurnJob, a: ToolArgs) -> str needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+    let target = WriteTarget { tool: a.tool.clone(), path: arg_req_str(a, "path")?, allow_generated: arg_bool(a, "allow_generated")? }
+    let old_str = arg_req_str(a, "old_str")?
+    let new_str = arg_req_str(a, "new_str")?
+    let replace_all = arg_bool(a, "replace_all")?
+    write_guarded(fx, job, target, { before => try plan_edit(target, before, old_str, new_str, replace_all) })?
+}
+
+priv fn plan_edit(target: WriteTarget, before: Option<str>, old_str: str, new_str: str, replace_all: bool) -> PlannedWrite fails { agent.ToolError } {
+    let text = existing_text(target, before)?
+    let r = agent.apply_fuzzy_edit(text, old_str, new_str, replace_all)?
+    let reply = store.unified_diff(store.DiffInput { a: text.clone(), b: r.updated.clone(), label_a: target.path.clone(), label_b: target.path.clone() })
+    if !r.warning.is_empty() {
+        reply.push("\nwarning: lines ${r.start_line}-${r.end_line}: ${r.warning}")
+    }
+    if agent.check_edit_syntax_balance(target.path, text, r.updated) is .Some(w) {
+        reply.push("\nwarning: ${w}")
+    }
+    PlannedWrite { text: r.updated, reply: reply }
+}
+
+priv fn run_hashline_edit(fx: FalqRuntime, job: agent.TurnJob, a: ToolArgs) -> str needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+    let target = WriteTarget { tool: a.tool.clone(), path: arg_req_str(a, "path")?, allow_generated: arg_bool(a, "allow_generated")? }
+    let raw = arg_val(a, "edits")
+    let edits = try {
+        std.json.decode<Vec<agent.HashlineEditOp>>(if raw.is_null() { "[]" } else { raw.encode() })?
+    } catch {
+        std.json.Bad { .. } => fail arg_type_error(a, "edits", "an array of {op, start_line, start_hash, ...}")
+    }
+    write_guarded(fx, job, target, { before => try plan_hashline_edit(target, before, edits.view_of()) })?
+}
+
+priv fn plan_hashline_edit(target: WriteTarget, before: Option<str>, edits: [agent.HashlineEditOp]) -> PlannedWrite fails { agent.ToolError } {
+    let text = existing_text(target, before)?
+    let r = agent.apply_hashline_edits(text, edits)?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("updated", r.updated)
+    w.field_str("diff", r.diff)
+    w.field_u64("applied", r.applied)
+    if agent.check_edit_syntax_balance(target.path, text, r.updated) is .Some(why) {
+        w.field_str("warning", why)
+    }
+    w.end_object()
+    PlannedWrite { text: r.updated, reply: w.finish() }
+}
+
+/// Snapshots a file for undo before something no tool can see through, such as `bash`, changes it.
+priv fn run_checkpoint(fx: FalqRuntime, job: agent.TurnJob, a: ToolArgs) -> str needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+    let path = arg_req_str(a, "path")?
+    let key = file_key(path)
+    let text = match read_disk_text(key) {
+        .Text { text } => text.clone()
+        .Missing => fail tool_error(a.tool, "'${path}' does not exist")
+        .Opaque => fail tool_error(a.tool, "'${path}' is not readable UTF-8 text")
+    }
+    if !checkpoint_file(fx, job, key, text) {
+        fail tool_error(a.tool, "could not save the checkpoint")
+    }
+    "ok: rewind restores '${path}' to its first checkpoint of this turn"
+}
+
+/// Puts files this turn changed back to how they were before it, all of them or only `path`.
+priv fn run_rewind(fx: FalqRuntime, job: agent.TurnJob, a: ToolArgs) -> str needs { std.sys.Fs } fails { agent.ToolError } {
+    if job.options.interaction_mode == "plan" {
+        fail tool_error(a.tool, "disabled in plan (read-only) mode")
+    }
+    let path = arg_str(a, "path")?
+    let only = if path.is_empty() { "" } else { file_key(path) }
+    let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.CheckpointRow>>(fx.db) { mut s => s.list_checkpoints(job.turn_id) ?? [] }
+    let restored: Vec<str> = []
+    for cp in rows {
+        if !only.is_empty() && cp.path != only {
+            continue
+        }
+        let _ = guard_begin_file_write(fx, job.turn_id, a.tool, cp.path)?
+        let wrote = (try std.sys.write_text(cp.path, cp.before_content)).is_ok()
+        guard_finish_file_write(fx, job.turn_id, cp.path, if wrote { .Some(durable.content_hash64(cp.before_content)) } else { .None })
+        if !wrote {
+            fail tool_error(a.tool, "failed to restore '${cp.path}'")
+        }
+        restored.push(cp.path.clone())
+    }
+    if restored.is_empty() {
+        return "nothing to rewind: no checkpoint of this turn matches"
+    }
+    "restored ${restored.len()} file(s):\n${std.text.join(restored, "\n")}"
+}
+
+/// Runs a tool that works on this machine's files, or answers `.None` for any other. Replies are not
+/// redacted yet.
+priv fn run_file_tool(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall) -> Option<str> needs { std.sys.Fs, std.sys.Clock, agent.ToolRunner } fails { agent.ToolError } {
+    match call.name {
+        "read_file" => {
+            let key = file_key(arg_req_str(parse_args_obj(call)?, "path")?)
+            // Hashed before the read: a change in between makes the stamp too old, never too new.
+            let h = file_disk_hash(key)
+            let out = agent.ToolRunner.execute(call)?
+            note_file_read(fx, job.turn_id, key, h)
+            .Some(out)
+        }
+        "hashline_read" => {
+            let a = parse_args_obj(call)?
+            let path = arg_req_str(a, "path")?
+            let key = file_key(path)
+            let h = file_disk_hash(key)
+            let out = agent.run_hashline_read(path, arg_u64(a, "start_line", 1u64)?, arg_u64(a, "limit", 200u64)?)?
+            note_file_read(fx, job.turn_id, key, h)
+            .Some(out)
+        }
+        "write_file" => .Some(run_write_file(fx, job, parse_args_obj(call)?)?)
+        "edit_file" => .Some(run_edit_file(fx, job, parse_args_obj(call)?)?)
+        "hashline_edit" => .Some(run_hashline_edit(fx, job, parse_args_obj(call)?)?)
+        "checkpoint" => .Some(run_checkpoint(fx, job, parse_args_obj(call)?)?)
+        "rewind" => .Some(run_rewind(fx, job, parse_args_obj(call)?)?)
+        "syntax_search" => {
+            let a = parse_args_obj(call)?
+            let found = agent.run_syntax_search_in(arg_str(a, "dir")?, arg_req_str(a, "query")?, arg_str(a, "mode", "code")?, arg_u64(a, "limit", 100u64)?)?
+            .Some(std.json.encode(found))
+        }
+        _ => .None
+    }
+}
+
+// ---- web and MCP ----
+
+/// Answers `web_fetch` and `web_search` for the reserved server [[WEB_TOOLS_SERVER]] and passes every
+/// other call on. Living in `McpTools` lets the tools run on this server, with its network access, for
+/// local and remote threads and scripts alike. `cooldowns` is one table for the whole process.
+///
+/// `web_fetch` dials the address it checked and never a private one, whatever `http.Client` allows.
+pub layer FalqWebTools(
+    cooldowns: std.sync.Shared<std.sync.Mutex<agent.WebSearchCooldowns>>,
+    search_url: str,
+    search_api_key: str,
+): agent.McpTools needs { agent.McpTools, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    fn call(server: str, name: str, args_json: str) -> str fails { agent.ToolError } {
+        if server != WEB_TOOLS_SERVER {
+            return agent.McpTools.call(server, name, args_json)?
+        }
+        let a = parse_args_obj(agent.ToolCall { id: "", name: name.clone(), args_json: args_json.clone() })?
+        if name == "web_fetch" {
+            return std.json.encode(agent.run_web_fetch_pinned(agent.WebFetchRequest {
+                url: arg_req_str(a, "url")?,
+                max_chars: arg_u64(a, "max_chars", 16000u64)?,
+            })?)
+        }
+        if name != "web_search" {
+            fail tool_error(name, "unknown web tool")
+        }
+        let req = agent.WebSearchRequest {
+            query: arg_req_str(a, "query")?,
+            limit: arg_u64(a, "limit", 5u64)?,
+            provider_url: search_url.clone(),
+            api_key: search_api_key.clone(),
+        }
+        let table = std.sync.Shared.with_mutex<agent.WebSearchCooldowns, agent.WebSearchCooldowns>(cooldowns) { mut c => c.share() }
+        defer agent.WebSearchCooldowns.close(move table)
+        // The operator names the provider, and a self-hosted SearXNG usually is on a private address.
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: !search_url.is_empty() }) } {
+            std.json.encode(table.search(req)?)
+        }
+    }
+
+    ..
+}
+
+/// The process's [[agent.WebSearchCooldowns]], in the form a layer shared between threads can hold.
+pub fn open_search_cooldowns() -> std.sync.Shared<std.sync.Mutex<agent.WebSearchCooldowns>> fails { std.sys.IoError } {
+    let table = try {
+        agent.WebSearchCooldowns.new()?
+    } catch {
+        agent.ToolError { .. } => fail std.sys.IoError { kind: .Invalid, path: "web_search.cooldowns" }
+    }
+    std.sync.Shared.new_mutex<agent.WebSearchCooldowns>(move table)
+}
+
+pub fn close_search_cooldowns(move cooldowns: std.sync.Shared<std.sync.Mutex<agent.WebSearchCooldowns>>) {
+    std.sync.Shared.release_mutex_with<agent.WebSearchCooldowns>(move cooldowns) { move c => agent.WebSearchCooldowns.close(move c) }
+}
+
+priv fn is_web_tool(name: str) -> bool {
+    name == "web_fetch" || name == "web_search"
+}
+
+/// The file guard entry that says which turn the calling thread runs an MCP call for. An MCP client
+/// asks its questions on the thread that made the call, which is how [[FalqMcpInteraction]] finds
+/// the turn to ask.
+pub fn mcp_caller_key() -> str {
+    "mcp-caller:${std.perf.thread_id()}"
+}
+
+priv fn call_mcp(fx: FalqRuntime, job: agent.TurnJob, server: str, name: str, args_json: str) -> str needs { agent.McpTools } fails { agent.ToolError } {
+    let key = mcp_caller_key()
+    let _ = std.sync.Shared.with_mutex<durable.FileGuardState, bool>(fx.file_guard) { mut g =>
+        (try g.begin_write(job.turn_id, key, 0u64)).is_ok()
+    }
+    defer drop_file_lease(fx, job.turn_id, key)
+    agent.McpTools.call(server, name, args_json)?
+}
+
+/// The tools a codemode script or DAG calls: file tools keep the turn's guard and checkpoints, and web
+/// tools run on this server. Replies reach the script unredacted; what it returns is redacted.
+priv layer FalqScriptTools(
+    cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
+    job: agent.TurnJob,
+    is_remote: bool,
+): agent.ToolRunner needs { std.sys.Fs, std.sys.Clock, std.sys.Process, agent.ToolRunner, agent.McpTools } {
+    fn execute(call: agent.ToolCall) -> str fails { agent.ToolError } {
+        if is_web_tool(call.name) {
+            return agent.McpTools.call(WEB_TOOLS_SERVER, call.name, call.args_json)?
+        }
+        if !is_remote {
+            let fx = FalqRuntime.from_cell(cell)
+            defer FalqRuntime.close(move fx)
+            if run_file_tool(fx, job, call)? is .Some(out) {
+                return out
+            }
+        }
+        agent.ToolRunner.execute(call)?
     }
 }
 
@@ -208,39 +613,27 @@ pub layer FalqServerTools(
     fn execute(call: agent.ToolCall) -> str fails { agent.ToolError } {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
+        // A subagent's stream belongs to the thread that is watching it.
+        let sink_thread = if !job.options.parent_thread_id.is_empty() {
+            job.options.parent_thread_id.clone()
+        } else {
+            job.thread_id.clone()
+        }
         if call.name == "bash" && !is_remote {
-            let args = try {
-                std.json.decode<BashStreamToolArgs>(call.args_json)?
-            } catch {
-                std.json.Bad { .. } => fail agent.ToolError { tool: "bash", message: "invalid json args" }
-            }
-            let sink_thread = if !job.options.parent_thread_id.is_empty() {
-                job.options.parent_thread_id.clone()
-            } else {
-                job.thread_id.clone()
-            }
-            return provide { agent.HubEventSink(sink_thread, fx.hub) } {
+            let a = parse_args_obj(call)?
+            let out = provide { agent.HubEventSink(sink_thread, fx.hub) } {
                 provide { agent.RuntimeTurnControl(fx.turns, fx.db, fx.hub, job.thread_id.clone(), job.turn_id.clone()) } {
-                    agent.run_bash_streaming(call.id, args.command, args.cwd, args.timeout_ms)?
+                    agent.run_bash_streaming(call.id, arg_req_str(a, "command")?, arg_str(a, "cwd")?, arg_u64(a, "timeout_ms", 15000u64)?)?
                 }
             }
+            return redact(fx, out)
+        }
+        if is_web_tool(call.name) {
+            return agent.McpTools.call(WEB_TOOLS_SERVER, call.name, call.args_json)?
         }
         if call.name == "mcp_tool_search" {
-            let args = try {
-                std.json.decode<McpSearchToolArgs>(call.args_json)?
-            } catch {
-                std.json.Bad { .. } => McpSearchToolArgs {}
-            }
-            let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.McpToolRow>>(fx.db, |mut s: store.Store| -> Vec<store.McpToolRow> {
-                try {
-                    s.list_mcp_tools()?
-                } catch {
-                    err => {
-                        let _ = err
-                        []
-                    }
-                }
-            })
+            let a = parse_args_obj(call)?
+            let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.McpToolRow>>(fx.db) { mut s => s.list_mcp_tools() ?? [] }
             let specs: Vec<agent.McpToolSpec> = Vec.with_capacity(rows.len())
             for r in rows {
                 specs.push(agent.McpToolSpec {
@@ -250,32 +643,22 @@ pub layer FalqServerTools(
                     input_schema_json: r.input_schema_json.clone(),
                 })
             }
-            let found = agent.search_mcp_tools(specs.view_of(), args.query, args.limit)
-            return std.json.encode(found)
+            return std.json.encode(agent.search_mcp_tools(specs.view_of(), arg_str(a, "query")?, arg_u64(a, "limit", 10u64)?))
         }
         if call.name == "mcp_tool_call" {
-            let args = try {
-                std.json.decode<McpCallToolArgs>(call.args_json)?
-            } catch {
-                std.json.Bad { .. } => fail agent.ToolError { tool: "mcp_tool_call", message: "invalid json args" }
-            }
-            return agent.McpTools.call(args.server, args.name, if args.arguments.is_null() { "{}" } else { args.arguments.encode() })?
+            let a = parse_args_obj(call)?
+            let arguments = arg_val(a, "arguments")
+            return call_mcp(fx, job, arg_str(a, "server")?, arg_str(a, "name")?, if arguments.is_null() { "{}" } else { arguments.encode() })?
         }
         if call.name == "mcp_resource_read" {
-            let args = try {
-                std.json.decode<McpResourceReadArgs>(call.args_json)?
-            } catch {
-                std.json.Bad { .. } => fail agent.ToolError { tool: "mcp_resource_read", message: "invalid json args" }
-            }
-            return agent.McpTools.read_resource(args.server, args.uri)?
+            let a = parse_args_obj(call)?
+            return agent.McpTools.read_resource(arg_req_str(a, "server")?, arg_req_str(a, "uri")?)?
         }
         if agent.parse_direct_mcp_tool_name(call.name) is .Some((srv, tool)) {
-            return agent.McpTools.call(srv, tool, call.args_json)?
+            return call_mcp(fx, job, srv, tool, call.args_json)?
         }
         if agent.parse_plugin_tool_name(call.name) is .Some((pid, tname)) {
-            let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.PluginRow>>(fx.db, { mut s =>
-                (try s.list_plugins()).ok() ?? []
-            })
+            let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.PluginRow>>(fx.db) { mut s => s.list_plugins() ?? [] }
             let manifests: Vec<agent.PluginManifest> = []
             for r in rows {
                 if (try std.json.decode<agent.PluginManifest>(r.manifest_json)) is .Ok(m) {
@@ -285,25 +668,17 @@ pub layer FalqServerTools(
             return agent.execute_plugin_tool(manifests.view_of(), pid, tname, call.args_json)?
         }
         if call.name == "delegate_task" {
-            let args = try {
-                std.json.decode<DelegateToolArgs>(call.args_json)?
-            } catch {
-                std.json.Bad { .. } => fail agent.ToolError { tool: "delegate_task", message: "invalid json args" }
-            }
+            let a = parse_args_obj(call)?
             let rec = start_subagent(fx, agent.DelegateInput {
-                task_id: args.task_id,
+                task_id: arg_req_str(a, "task_id")?,
                 parent_thread_id: job.thread_id.clone(),
-                machine_id: args.machine_id,
-                prompt: args.prompt,
+                machine_id: arg_str(a, "machine_id", "local")?,
+                prompt: arg_req_str(a, "prompt")?,
             }, job.options, "", true)?
             return std.json.encode(rec)
         }
         if call.name == "send_to_thread" {
-            let args = try {
-                std.json.decode<SendToThreadArgs>(call.args_json)?
-            } catch {
-                std.json.Bad { .. } => fail agent.ToolError { tool: "send_to_thread", message: "invalid json args" }
-            }
+            let a = parse_args_obj(call)?
             // Stable across a replay of this call, and distinct when a provider reuses a call id for other arguments.
             let op_id = "msg:${job.turn_id}:${call.id}:${agent.hash_watch_content(call.args_json)}"
             let reply = send_to_thread(
@@ -311,303 +686,186 @@ pub layer FalqServerTools(
                 job.thread_id,
                 job.turn_id,
                 job.options,
-                args.target_thread_id,
-                args.message,
-                args.wait_for_reply,
+                arg_req_str(a, "target_thread_id")?,
+                arg_req_str(a, "message")?,
+                arg_bool(a, "wait_for_reply")?,
                 op_id,
             )?
             return std.json.encode(reply)
         }
         if call.name == "memory_search" {
-            let args = try {
-                std.json.decode<MemorySearchToolArgs>(call.args_json)?
-            } catch {
-                std.json.Bad { .. } => fail agent.ToolError { tool: "memory_search", message: "invalid json args" }
-            }
-            let hits = recall_memory_hybrid(fx.db, fx.vec_cache, args.query, args.limit)
-            return std.json.encode(hits)
+            let a = parse_args_obj(call)?
+            return std.json.encode(recall_memory_hybrid(fx.db, fx.vec_cache, arg_req_str(a, "query")?, arg_u64(a, "limit", 5u64)?))
         }
         if call.name == "memory_save" {
-            let args = try {
-                std.json.decode<MemorySaveToolArgs>(call.args_json)?
-            } catch {
-                std.json.Bad { .. } => fail agent.ToolError { tool: "memory_save", message: "invalid json args" }
-            }
+            let a = parse_args_obj(call)?
             let now_ms = wall_ms()
             let mem_id = "mem:${job.thread_id}:${now_ms}:${std.sync.next_unique_id()}"
             let ok = index_memory_record(fx.db, fx.vec_cache, MemoryRecordInput {
                 id: mem_id.clone(),
                 thread_id: job.thread_id.clone(),
-                tags: args.tags,
-                content: args.content,
+                tags: arg_str(a, "tags")?,
+                content: arg_req_str(a, "content")?,
                 created_at: now_ms,
             })
             if !ok {
-                fail agent.ToolError { tool: "memory_save", message: "failed to save memory record" }
+                fail tool_error(call.name, "failed to save memory record")
             }
-            return "{\"ok\":true,\"id\":\"${mem_id}\"}"
+            return "{\"ok\":true,\"id\":${std.json.encode(mem_id)}}"
         }
         if call.name == "core_memory_set" {
-            let args = try {
-                std.json.decode<CoreMemorySetToolArgs>(call.args_json)?
-            } catch {
-                std.json.Bad { .. } => fail agent.ToolError { tool: "core_memory_set", message: "invalid json args" }
+            let a = parse_args_obj(call)?
+            let block = store.CoreMemoryBlock {
+                key: arg_req_str(a, "key")?,
+                content: arg_req_str(a, "content")?,
+                updated_at: wall_ms(),
             }
-            let now_ms = wall_ms()
-            let ok = std.sync.Shared.with_mutex<store.Store, bool>(fx.db, { mut s =>
-                (try s.set_core_memory(store.CoreMemoryBlock {
-                    key: args.key.clone(),
-                    content: args.content.clone(),
-                    updated_at: now_ms,
-                })).is_ok()
-            })
+            let ok = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => (try s.set_core_memory(block.clone())).is_ok() }
             if !ok {
-                fail agent.ToolError { tool: "core_memory_set", message: "failed to update core memory" }
+                fail tool_error(call.name, "failed to update core memory")
             }
-            return "{\"ok\":true,\"key\":\"${args.key}\"}"
+            return "{\"ok\":true,\"key\":${std.json.encode(block.key)}}"
         }
         if call.name == "todo_write" {
-            let args = try {
-                std.json.decode<TodoWriteToolArgs>(call.args_json)?
-            } catch {
-                std.json.Bad { .. } => fail agent.ToolError { tool: "todo_write", message: "invalid json args" }
-            }
+            let items = todo_items(parse_args_obj(call)?)?
             let now_ms = wall_ms()
-            let ok = std.sync.Shared.with_mutex<store.Store, bool>(fx.db, { mut s =>
-                (try s.replace_todos(job.thread_id, args.items.view_of(), now_ms)).is_ok()
-            })
-            if !ok {
-                fail agent.ToolError { tool: "todo_write", message: "failed to update thread todos" }
+            let ok = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+                (try s.replace_todos(job.thread_id, items.view_of(), now_ms)).is_ok()
             }
-            return "{\"ok\":true,\"count\":${args.items.len()}}"
+            if !ok {
+                fail tool_error(call.name, "failed to update thread todos")
+            }
+            return "{\"ok\":true,\"count\":${items.len()}}"
         }
         if call.name == "todo_read" {
-            let items = std.sync.Shared.with_mutex<store.Store, Vec<store.TodoRow>>(fx.db, { mut s =>
-                (try s.list_todos(job.thread_id)).ok() ?? []
-            })
-            return std.json.encode(items)
+            return std.json.encode(std.sync.Shared.with_mutex<store.Store, Vec<store.TodoRow>>(fx.db) { mut s => s.list_todos(job.thread_id) ?? [] })
         }
         if call.name == "doc_write" {
-            let args = try {
-                std.json.decode<DocWriteToolArgs>(call.args_json)?
-            } catch {
-                std.json.Bad { .. } => fail agent.ToolError { tool: "doc_write", message: "invalid json args" }
+            let a = parse_args_obj(call)?
+            let row = store.DocumentRow {
+                id: arg_req_str(a, "id")?,
+                project_id: arg_str(a, "project_id")?,
+                thread_id: job.thread_id.clone(),
+                title: arg_req_str(a, "title")?,
+                content: arg_req_str(a, "content")?,
+                kind: arg_str(a, "kind", "markdown")?,
             }
             let now_ms = wall_ms()
-            let saved = std.sync.Shared.with_mutex<store.Store, Option<store.DocumentRow>>(fx.db, { mut s =>
-                (try s.upsert_document(store.DocumentRow {
-                    id: args.id.clone(),
-                    project_id: args.project_id.clone(),
-                    thread_id: job.thread_id.clone(),
-                    title: args.title.clone(),
-                    content: args.content.clone(),
-                    kind: args.kind.clone(),
-                }, now_ms)).ok()
-            })
+            let saved = std.sync.Shared.with_mutex<store.Store, Option<store.DocumentRow>>(fx.db) { mut s =>
+                (try s.upsert_document(row.clone(), now_ms)).ok()
+            }
             let .Some(doc) = saved else {
-                fail agent.ToolError { tool: "doc_write", message: "failed to save document" }
+                fail tool_error(call.name, "failed to save document")
             }
             return std.json.encode(doc)
         }
         if call.name == "doc_read" {
-            let args = try {
-                std.json.decode<DocReadToolArgs>(call.args_json)?
-            } catch {
-                std.json.Bad { .. } => fail agent.ToolError { tool: "doc_read", message: "invalid json args" }
+            let id = arg_req_str(parse_args_obj(call)?, "id")?
+            let found = std.sync.Shared.with_mutex<store.Store, Option<store.DocumentRow>>(fx.db) { mut s =>
+                (try s.get_document(id)).ok() ?? .None
             }
-            let found = std.sync.Shared.with_mutex<store.Store, Option<store.DocumentRow>>(fx.db, { mut s =>
-                (try s.get_document(args.id)).ok() ?? .None
-            })
             let .Some(doc) = found else {
-                fail agent.ToolError { tool: "doc_read", message: "document '${args.id}' not found" }
+                fail tool_error(call.name, "document '${id}' not found")
             }
             return std.json.encode(doc)
         }
         if call.name == "doc_list" {
-            let args = try {
-                std.json.decode<DocListToolArgs>(call.args_json)?
-            } catch {
-                std.json.Bad { .. } => DocListToolArgs {}
-            }
-            let docs = std.sync.Shared.with_mutex<store.Store, Vec<store.DocumentRow>>(fx.db, { mut s =>
-                (try s.list_documents(args.project_id, 50i64)).ok() ?? []
+            let project_id = arg_str(parse_args_obj(call)?, "project_id")?
+            return std.json.encode(std.sync.Shared.with_mutex<store.Store, Vec<store.DocumentRow>>(fx.db) { mut s =>
+                s.list_documents(project_id, 50i64) ?? []
             })
-            return std.json.encode(docs)
         }
         if call.name == "ask_user" {
-            let args = try {
-                std.json.decode<AskUserToolArgs>(call.args_json)?
-            } catch {
-                std.json.Bad { .. } => fail agent.ToolError { tool: "ask_user", message: "invalid json args" }
-            }
-            let sink_thread = if !job.options.parent_thread_id.is_empty() {
-                job.options.parent_thread_id.clone()
-            } else {
-                job.thread_id.clone()
-            }
+            let a = parse_args_obj(call)?
+            let question = arg_req_str(a, "question")?
+            let options = arg_str_vec(a, "options")?
             let ans = provide { agent.HubEventSink(sink_thread, fx.hub) } {
                 provide { agent.RuntimeTurnControl(fx.turns, fx.db, fx.hub, job.thread_id.clone(), job.turn_id.clone()) } {
-                    agent.TurnControl.request_question(call.id, args.question, args.options)
+                    agent.TurnControl.request_question(call.id, question, options)
                 }
             }
             let .Some(answer) = ans else {
-                fail agent.ToolError { tool: "ask_user", message: agent.CANCELLED_TOOL_OUTPUT }
+                fail tool_error(call.name, agent.CANCELLED_TOOL_OUTPUT)
             }
             return answer
         }
         if call.name == "ask_secret" {
-            let args = try {
-                std.json.decode<AskSecretToolArgs>(call.args_json)?
-            } catch {
-                std.json.Bad { .. } => fail agent.ToolError { tool: "ask_secret", message: "invalid json args" }
-            }
-            let sink_thread = if !job.options.parent_thread_id.is_empty() {
-                job.options.parent_thread_id.clone()
-            } else {
-                job.thread_id.clone()
-            }
+            let a = parse_args_obj(call)?
+            let key = arg_req_str(a, "key")?
+            let prompt = arg_req_str(a, "prompt")?
             let saved = provide { agent.HubEventSink(sink_thread, fx.hub) } {
                 provide { agent.RuntimeTurnControl(fx.turns, fx.db, fx.hub, job.thread_id.clone(), job.turn_id.clone()) } {
-                    agent.TurnControl.request_secret(call.id, args.key, args.prompt)
+                    agent.TurnControl.request_secret(call.id, key, prompt)
                 }
             }
             if !saved {
-                fail agent.ToolError { tool: "ask_secret", message: "secret '${args.key}' was declined or cancelled" }
+                fail tool_error(call.name, "secret '${key}' was declined or cancelled")
             }
-            return "{\"ok\":true,\"saved_to_vault\":\"${args.key}\"}"
+            return "{\"ok\":true,\"saved_to_vault\":${std.json.encode(key)}}"
         }
         if call.name == "codemode" {
-            let args = try {
-                std.json.decode<CodemodeJsToolArgs>(call.args_json)?
-            } catch {
-                std.json.Bad { .. } => fail agent.ToolError { tool: "codemode", message: "invalid json args" }
-            }
+            let a = parse_args_obj(call)?
             let all_specs = agent.builtin_tool_specs()
             for t in agent.McpTools.direct_tools() {
                 all_specs.push(t.clone())
             }
-            let catalog = agent.build_codemode_catalog(all_specs.view_of())
-            let sink_thread = if !job.options.parent_thread_id.is_empty() {
-                job.options.parent_thread_id.clone()
-            } else {
-                job.thread_id.clone()
+            let req = agent.CodemodeJsRequest {
+                code: arg_req_str(a, "code")?,
+                timeout_ms: arg_u64(a, "timeout_ms", 30000u64)?,
+                store_json: arg_str(a, "store_json", "{}")?,
+                catalog: agent.build_codemode_catalog(all_specs.view_of()),
             }
-            let res = provide { agent.HubEventSink(sink_thread, fx.hub) } {
+            let res = provide { agent.HubEventSink(sink_thread, fx.hub), FalqScriptTools(cell, job, is_remote) } {
                 provide { agent.RuntimeTurnControl(fx.turns, fx.db, fx.hub, job.thread_id.clone(), job.turn_id.clone()) } {
-                    fx.codemode_pool.run_js(agent.CodemodeJsRequest {
-                        code: args.code,
-                        timeout_ms: args.timeout_ms,
-                        store_json: args.store_json,
-                        catalog: catalog,
-                    })?
+                    fx.codemode_pool.run_js(req)?
                 }
             }
-            return std.json.encode(res)
+            return redact_json(fx, std.json.encode(res))
         }
         if call.name == "codemode_dag" {
-            let args = try {
-                std.json.decode<CodemodeDagToolArgs>(call.args_json)?
+            let a = parse_args_obj(call)?
+            let raw = arg_val(a, "steps")
+            let steps = try {
+                std.json.decode<Vec<agent.CodemodeDagStep>>(if raw.is_null() { "[]" } else { raw.encode() })?
             } catch {
-                std.json.Bad { .. } => fail agent.ToolError { tool: "codemode_dag", message: "invalid json args" }
+                std.json.Bad { .. } => fail arg_type_error(a, "steps", "an array of {id, tool, args_json, ...}")
             }
-            let sink_thread = if !job.options.parent_thread_id.is_empty() {
-                job.options.parent_thread_id.clone()
-            } else {
-                job.thread_id.clone()
-            }
-            let res = provide { agent.HubEventSink(sink_thread, fx.hub) } {
+            let res = provide { agent.HubEventSink(sink_thread, fx.hub), FalqScriptTools(cell, job, is_remote) } {
                 provide { agent.RuntimeTurnControl(fx.turns, fx.db, fx.hub, job.thread_id.clone(), job.turn_id.clone()) } {
-                    agent.run_codemode_dag(args.steps.view_of())?
+                    agent.run_codemode_dag(steps.view_of())?
                 }
             }
-            return std.json.encode(res)
+            return redact_json(fx, std.json.encode(res))
         }
         if call.name == "read_skill" {
-            let args = try {
-                std.json.decode<ReadSkillToolArgs>(call.args_json)?
-            } catch {
-                std.json.Bad { .. } => fail agent.ToolError { tool: "read_skill", message: "invalid json args" }
-            }
+            let name = arg_req_str(parse_args_obj(call)?, "name")?
             let cwd = fx.current_config().agent.default_cwd
-            let dir = if cwd.is_empty() { "." } else { cwd }
-            let doc = agent.read_skill_in(dir, fx.home_dir, args.name)?
-            return std.json.encode(doc)
+            return std.json.encode(agent.read_skill_in(if cwd.is_empty() { "." } else { cwd }, fx.home_dir, name)?)
         }
         if call.name == "manage_skill" {
-            let args = try {
-                std.json.decode<ManageSkillToolArgs>(call.args_json)?
-            } catch {
-                std.json.Bad { .. } => fail agent.ToolError { tool: "manage_skill", message: "invalid json args" }
-            }
+            let a = parse_args_obj(call)?
             let cwd = fx.current_config().agent.default_cwd
             let base = if cwd.is_empty() { ".falq/skills" } else { "${cwd}/.falq/skills" }
             return agent.manage_skill(base, agent.ManageSkillRequest {
-                name: args.name,
-                description: args.description,
-                body: args.body,
-                hide: args.hide,
-                delete: args.delete,
+                name: arg_req_str(a, "name")?,
+                description: arg_str(a, "description")?,
+                body: arg_str(a, "body")?,
+                hide: arg_bool(a, "hide")?,
+                delete: arg_bool(a, "delete")?,
             })?
         }
-        if call.name == "hashline_read" && !is_remote {
-            let args = try {
-                std.json.decode<HashlineReadToolArgs>(call.args_json)?
-            } catch {
-                std.json.Bad { .. } => fail agent.ToolError { tool: "hashline_read", message: "invalid json args" }
-            }
-            let out = agent.run_hashline_read(args.path, args.start_line, args.limit)?
-            let key = std.path.normalize(args.path)
-            let h = file_disk_hash(key)
-            std.sync.Shared.with_mutex<durable.FileGuardState, ()>(fx.file_guard) { mut g =>
-                g.record_read(job.turn_id, key, h)
-            }
-            return out
+        if is_remote && (call.name == "checkpoint" || call.name == "rewind") {
+            fail tool_error(call.name, "checkpoints cover files on the server only, not on a remote machine")
         }
-        if call.name == "hashline_edit" && !is_remote {
-            let args = try {
-                std.json.decode<HashlineEditToolArgs>(call.args_json)?
-            } catch {
-                std.json.Bad { .. } => fail agent.ToolError { tool: "hashline_edit", message: "invalid json args" }
-            }
-            guard_begin_file_write(fx.file_guard, job.turn_id, "hashline_edit", args.path)?
-            let ran: Result<agent.HashlineEditResult, agent.ToolError> = try agent.run_hashline_edit(args.path, args.edits.view_of())
-            guard_finish_file_write(fx.file_guard, job.turn_id, args.path, ran.is_ok())
-            match ran {
-                .Ok(r) => return std.json.encode(r)
-                .Err(e) => fail e
-            }
+        if !is_remote && run_file_tool(fx, job, call)? is .Some(out) {
+            let is_json = call.name == "hashline_edit" || call.name == "syntax_search"
+            return if is_json { redact_json(fx, out) } else { redact(fx, out) }
         }
-        if call.name == "syntax_search" && !is_remote {
-            let args = try {
-                std.json.decode<SyntaxSearchToolArgs>(call.args_json)?
-            } catch {
-                std.json.Bad { .. } => fail agent.ToolError { tool: "syntax_search", message: "invalid json args" }
-            }
-            let found = agent.run_syntax_search_in(args.dir, args.query, args.mode, args.limit)?
-            return std.json.encode(found)
+        let out = agent.ToolRunner.execute(call)?
+        if call.name == "grep" || call.name == "bash" || call.name == "read_file" || call.name == "hashline_read" {
+            return redact(fx, out)
         }
-        if !is_remote && call.name == "read_file" {
-            let out = agent.ToolRunner.execute(call)?
-            if (try std.json.decode<FilePathToolArg>(call.args_json)) is .Ok(a) && !a.path.is_empty() {
-                let key = std.path.normalize(a.path)
-                let h = durable.content_hash64(out)
-                std.sync.Shared.with_mutex<durable.FileGuardState, ()>(fx.file_guard) { mut g =>
-                    g.record_read(job.turn_id, key, h)
-                }
-            }
-            return out
-        }
-        if !is_remote && (call.name == "write_file" || call.name == "edit_file") {
-            let p = if (try std.json.decode<FilePathToolArg>(call.args_json)) is .Ok(a) { a.path } else { "" }
-            guard_begin_file_write(fx.file_guard, job.turn_id, call.name, p)?
-            let ran: Result<str, agent.ToolError> = try agent.ToolRunner.execute(call)
-            guard_finish_file_write(fx.file_guard, job.turn_id, p, ran.is_ok())
-            match ran {
-                .Ok(out) => return out
-                .Err(e) => fail e
-            }
-        }
-        agent.ToolRunner.execute(call)?
+        out
     }
 }
 

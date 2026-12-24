@@ -201,9 +201,60 @@ priv fn stop_on_signal(
     }
 }
 
-/// Model providers and remote nodes may be local, plain-HTTP servers named in the config.
-pub fn provider_client() -> http.ClientReactorConfig {
-    http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
+/// Whether outbound clients may dial private and loopback addresses. Off unless
+/// `FALQ_ALLOW_PRIVATE_IPS=1`, which a local model server, a node on the LAN or a local MCP server needs.
+/// `web_fetch`, whose URLs the model picks, never may.
+pub fn allow_private_ips() -> bool needs { std.sys.Env } {
+    (std.sys.Env.var("FALQ_ALLOW_PRIVATE_IPS") ?? "") == "1"
+}
+
+/// Model providers and remote nodes may be plain-HTTP servers named in the config.
+pub fn provider_client() -> http.ClientReactorConfig needs { std.sys.Env } {
+    http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(allow_private_ips())
+}
+
+/// The endpoints the private address rule will refuse, so the log can say so before a turn fails.
+priv fn blocked_endpoints(endpoints: [agent.LlmEndpoint]) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in endpoints {
+        let parsed = try std.url.parse(e.base_url)
+        if parsed is .Ok(u) && agent.is_private_web_host(u.host) {
+            out.push(e.base_url.clone())
+        }
+    }
+    out
+}
+
+/// `OpenAiEmbedder` when an embedding endpoint is configured, else `Embedder.None`: recall is then
+/// lexical only and nothing is sent anywhere.
+priv layer ConfiguredEmbedder(config: Option<agent.EmbedConfig>): agent.Embedder needs { http.Client } {
+    fn embed(text: str) -> Vec<f32> fails { agent.EmbedError } {
+        if config is .Some(c) {
+            provide { agent.OpenAiEmbedder(c.clone()) } { agent.Embedder.embed(text)? }
+        } else {
+            provide { agent.Embedder.None } { agent.Embedder.embed(text)? }
+        }
+    }
+
+    fn model_name() -> str {
+        if config is .Some(c) {
+            provide { agent.OpenAiEmbedder(c.clone()) } { agent.Embedder.model_name() }
+        } else {
+            provide { agent.Embedder.None } { agent.Embedder.model_name() }
+        }
+    }
+}
+
+/// Ends the event hub's coalescing windows. The WebSocket loop does this at each window's exact end;
+/// this takes over when that loop has failed, so SSE clients still get the last delta of a burst.
+priv fn run_delta_flusher(
+    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    while !is_stopped(stop) {
+        let _ = agent.flush_live(hub)
+        std.sys.Clock.sleep(std.time.millis(20i64))
+    }
 }
 
 pub struct ServeSettings {
@@ -285,7 +336,8 @@ pub fn serve_falq(
         defer { std.sync.Channel.release<MemoryJob>(move mem_lane) }
         let mem_sink = std.sync.Channel.sink<MemoryJob>(mem_lane)
         let home_dir = std.sys.Env.var("HOME") ?? ""
-        let fx = FalqRuntime.open(shared, hub, subagents, settings.jwt_secret, turn_workers, .Some(move mem_sink), settings.config, settings.db_path, settings.config_path, home_dir)?
+        let config_source = ConfigSource { path: settings.config_path.clone(), home: home_dir.clone(), cwd: std.sys.Env.var("PWD") ?? "." }
+        let fx = FalqRuntime.open(shared, hub, subagents, settings.jwt_secret, turn_workers, .Some(move mem_sink), settings.config, settings.db_path, config_source.encode(), home_dir)?
         defer {
             fx.codemode_pool.shutdown()
             FalqRuntime.close(move fx)
@@ -296,37 +348,48 @@ pub fn serve_falq(
         defer { std.sync.Shared.release_mutex<store.Config>(move cfg_shared) }
         let routine_stop = std.sync.WaitFlag.new()
         defer { std.sync.WaitFlag.close(move routine_stop) }
+        let cooldowns = open_search_cooldowns()?
+        defer { close_search_cooldowns(move cooldowns) }
         let pool = http.WorkerPool.new(http.WorkerConfig { workers: if spare >= 16u64 { 8u64 } else { 1u64 + spare / 3u64 } })?
         defer { pool.release() }
         let (srv, server) = http.BoundServer.bind(http.ServerConfig { port: settings.port, tick_ms: .Some(1000u64) })?
         defer { server.release() }
         let port = WsPort.new()
         defer { port.close() }
-        let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+        let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: allow_private_ips() }
         let embed_url = std.sys.Env.var("FALQ_EMBED_URL") ?? ""
         let embed_key = std.sys.Env.var("FALQ_EMBED_API_KEY") ?? (std.sys.Env.var("OPENAI_API_KEY") ?? "")
         let embed_model = std.sys.Env.var("FALQ_EMBED_MODEL") ?? "text-embedding-3-small"
-        let use_embedder = !embed_url.is_empty() || !embed_key.is_empty()
-        let embed_cfg = agent.EmbedConfig {
-            base_url: embed_url,
-            api_key: embed_key,
-            model: embed_model,
+        let embed_cfg: Option<agent.EmbedConfig> = if embed_url.is_empty() && embed_key.is_empty() {
+            .None
+        } else {
+            .Some(agent.EmbedConfig { base_url: embed_url, api_key: embed_key, model: embed_model })
+        }
+        let endpoints = std.sync.Shared.new_mutex<Vec<agent.LlmEndpoint>>(settings.endpoints.clone())
+        defer { std.sync.Shared.release_mutex<Vec<agent.LlmEndpoint>>(move endpoints) }
+        let search_url = std.sys.Env.var("FALQ_WEB_SEARCH_URL") ?? ""
+        let search_key = std.sys.Env.var("FALQ_WEB_SEARCH_API_KEY") ?? ""
+        if !allow_private_ips() {
+            for url in blocked_endpoints(settings.endpoints.view_of()) {
+                log_line(.Warn, "model endpoint ${url} is at a private address and will be refused; set FALQ_ALLOW_PRIVATE_IPS=1 to allow it", "falq.serve")
+            }
         }
         provide {
             http.Client.Reactor(provider_client()),
             FalqFanout(server, port),
-            agent.FallbackLlm(settings.endpoints),
+            agent.DynamicFallbackLlm(endpoints),
+            FalqLiveLlm(cfg_shared, endpoints),
             LocalTools,
             TunnelNodeLive(registry, terms),
             agent.AcpSessionPool(acp_pool),
             agent.VaultSecrets(shared, settings.vault_key),
-            FalqMcpInteraction(hub),
+            FalqMcpInteraction(hub, cell),
             agent.McpToolsInteractive(mcp, env_snap),
-            agent.OpenAiEmbedder(embed_cfg),
+            FalqWebTools(cooldowns, search_url, search_key),
+            ConfiguredEmbedder(embed_cfg),
             FalqApiLive(shared, settings.vault_key, settings.jwt_secret, hub, terms, subagents, cell),
             FalqWorker,
         } {
-            let _ = use_embedder
             let resumed = resume_incomplete_turns(fx)
             log_line(.Info, "falq server listening on port ${srv.port()} (resumed_turns=${resumed}, inotify=${inotify_ok})", "falq.serve")
             scope {
@@ -345,11 +408,12 @@ pub fn serve_falq(
                     run_multi_project_watch(shared, watch_dir, hub, watch_stop)
                 }
                 let t_cfg_watch = fork {
-                    run_config_watcher(settings.config_path, cfg_shared, hub, watch_stop)
+                    run_config_watcher(cell, watch_stop)
                 }
                 let t_ws = fork {
                     if (try run_ws_loop(port, hub, limiter, m)) is .Err(_) {
                         log_line(.Error, "websocket loop failed; /ws is unavailable until restart", "falq.ws")
+                        run_delta_flusher(hub, watch_stop)
                     }
                 }
                 let t_jobs = fork { std.tasks.for_n_unordered(ws_workers, ws_workers, |_i: u64| { run_ws_jobs(port) }) }

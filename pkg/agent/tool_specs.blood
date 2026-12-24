@@ -12,18 +12,18 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
     [
         ToolSpec {
             name: "read_file",
-            description: "Read a UTF-8 text file from disk.",
-            params_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}",
+            description: "Read a UTF-8 text file from disk: all of it, limit lines from 1-indexed line offset, or the last tail lines. Secrets are shown as [REDACTED:...] placeholders.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"},\"tail\":{\"type\":\"integer\"}},\"required\":[\"path\"]}",
         },
         ToolSpec {
             name: "write_file",
-            description: "Create or overwrite a UTF-8 text file.",
-            params_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}",
+            description: "Create or overwrite a UTF-8 text file. Overwriting a generated file or lockfile needs allow_generated.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"allow_generated\":{\"type\":\"boolean\"}},\"required\":[\"path\",\"content\"]}",
         },
         ToolSpec {
             name: "edit_file",
-            description: "Replace an exact substring in a file and return a unified diff.",
-            params_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old_str\":{\"type\":\"string\"},\"new_str\":{\"type\":\"string\"}},\"required\":[\"path\",\"old_str\",\"new_str\"]}",
+            description: "Replace old_str in a file and return a unified diff. Falls back to whitespace-insensitive and close matches; several matches need more context or replace_all. Generated files and lockfiles need allow_generated.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old_str\":{\"type\":\"string\"},\"new_str\":{\"type\":\"string\"},\"replace_all\":{\"type\":\"boolean\"},\"allow_generated\":{\"type\":\"boolean\"}},\"required\":[\"path\",\"old_str\",\"new_str\"]}",
         },
         ToolSpec {
             name: "bash",
@@ -148,12 +148,32 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
         ToolSpec {
             name: "hashline_edit",
             description: "Apply anchored edits ({op: replace|insert_after|delete, start_line, start_hash, end_line?, end_hash?, content?}) verifying every line hash before writing.",
-            params_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"edits\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"enum\":[\"replace\",\"insert_after\",\"delete\"]},\"start_line\":{\"type\":\"integer\"},\"start_hash\":{\"type\":\"string\"},\"end_line\":{\"type\":\"integer\"},\"end_hash\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"op\",\"start_line\",\"start_hash\"]}}},\"required\":[\"path\",\"edits\"]}",
+            params_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"edits\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"enum\":[\"replace\",\"insert_after\",\"delete\"]},\"start_line\":{\"type\":\"integer\"},\"start_hash\":{\"type\":\"string\"},\"end_line\":{\"type\":\"integer\"},\"end_hash\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"op\",\"start_line\",\"start_hash\"]}},\"allow_generated\":{\"type\":\"boolean\"}},\"required\":[\"path\",\"edits\"]}",
         },
         ToolSpec {
             name: "syntax_search",
             description: "Syntax-aware code search using Blood's pkg/syntax lexer (modes: code, comment, string, symbol).",
             params_json: "{\"type\":\"object\",\"properties\":{\"dir\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\",\"enum\":[\"code\",\"comment\",\"string\",\"symbol\"]},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\"]}",
+        },
+        ToolSpec {
+            name: "checkpoint",
+            description: "Save a file's current content for rewind and undo before changing it with bash. File edit tools do this by themselves.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}",
+        },
+        ToolSpec {
+            name: "rewind",
+            description: "Restore the files this turn changed to their content before the turn: all of them, or only path.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}",
+        },
+        ToolSpec {
+            name: "web_fetch",
+            description: "Fetch a public http(s) page as text, with HTML converted to Markdown. Private and loopback addresses are refused.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"max_chars\":{\"type\":\"integer\"}},\"required\":[\"url\"]}",
+        },
+        ToolSpec {
+            name: "web_search",
+            description: "Search the web and return titles, urls and snippets.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\"]}",
         },
     ]
 }

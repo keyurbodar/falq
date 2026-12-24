@@ -1003,3 +1003,138 @@ test "falq ask takes a known mode, and an explicit model where no default is con
     cfg.agent.default_model = "openai/gpt-5.4"
     assert can_ask(cfg, AskRequest { prompt: "hi" }) && can_ask(cfg, AskRequest { prompt: "hi", model: "bare" })
 }
+
+priv fn post_command(srv: http.TestServer, id: str, args_json: str) -> CommandExecReply needs { http.Exchange } fails { std.json.Bad, std.Malformed } {
+    srv.call(http.TestReq.post("/api/v1/commands/${id}").json(CommandExecRequest { args_json: args_json.clone() }).bearer(EDGE_KEY)).json<CommandExecReply>()?
+}
+
+priv fn post_toggle(srv: http.TestServer, id: str, on: bool) -> OkReply needs { http.Exchange } fails { std.json.Bad, std.Malformed } {
+    srv.call(http.TestReq.post("/api/v1/extensions/${id}/toggle").json(ExtensionToggleRequest { enabled: on }).bearer(EDGE_KEY)).json<OkReply>()?
+}
+
+priv fn get_extensions(srv: http.TestServer) -> ExtensionsListReply needs { http.Exchange } fails { std.json.Bad, std.Malformed } {
+    srv.call(http.TestReq.get("/api/v1/extensions").bearer(EDGE_KEY)).json<ExtensionsListReply>()?
+}
+
+test "the extensions API lists without settings, switches, installs, removes and runs commands" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        let td = std.r#test.TempDir.with_prefix("falq-ext-api")?
+        defer { let _ = try td.close() }
+        let home = "${td.path()}/home"
+        let work = "${td.path()}/work"
+        let config = "${home}/.falq/config.toml"
+        let root = agent.extensions_dir(home)
+        let mine = agent.extensions_dir(work)
+        for (dir, manifest) in [
+            ("${root}/notes", "id = \"notes\"\nkind = \"lua\"\nentrypoint = \"main.lua\"\n[overrides_tool]\nread_file = \"r\"\n[[tools]]\nname = \"r\"\ncommand = \"r\"\n[[commands]]\nid = \"notes:add-note\"\n[[commands]]\nid = \"same\""),
+            ("${root}/shell", "id = \"shell\"\nrequires = [\"notes\"]\nentrypoint = \"echo \\\"$$FALQ_PAYLOAD $$token\\\"\"\n[overrides_tool]\nread_file = \"r\"\n[[tools]]\nname = \"r\"\ncommand = \"r\"\n[[commands]]\nid = \"run\"\n[[commands]]\nid = \"same\""),
+            ("${root}/idle", "id = \"idle\"\n[[commands]]\nid = \"idle:go\""),
+            ("${root}/pack", "id = \"pack\"\nmembers = [\"m\"]"),
+            ("${root}/pack/m", "id = \"m\""),
+            ("${mine}/local", "id = \"local\"\nentrypoint = \"echo \\\"local[$$token]\\\"\"\n[[commands]]\nid = \"here\""),
+        ] {
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.write_text("${dir}/extension.toml", manifest)?
+        }
+        std.sys.write_text("${root}/notes/main.lua", "function add_note(a) return a.text .. ':' .. tostring(falq_secret('token')) .. ':' .. tostring(falq_secret('other')) end")?
+        std.sys.write_text(config, "[extensions.notes.settings]\nkey = \"hush-hush\" # mine\n")?
+        std.sys.write_text("${td.path()}/extra.lua", "x = 1")?
+
+        let key = store.derive_master_key_32("ext-api")
+        for id in ["notes", "shell", "local"] {
+            assert seal_secret(f.db, key.view_of(), agent.plugin_vault_key(id, "token"), "sealed-${id}").ok
+        }
+        let cfg = store.Config { agent: store.AgentConfig { default_cwd: work.clone() } }
+        let source = ConfigSource { path: "", home: home.clone() }.encode()
+        let fx = FalqRuntime.open(f.db, f.hub, f.subagents, EDGE_JWT, 2u64, .None, cfg, "", source, home, [], key, .None, true)?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        provide {
+            std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, key, EDGE_JWT, f.hub, f.terms, f.subagents, cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, cell),
+            FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+        } {
+            let srv = http.TestServer.new()?
+            assert srv.get("/api/v1/extensions").status == 401u16
+            assert srv.call(http.TestReq.post("/api/v1/commands/run").json(CommandExecRequest {})).status == 401u16
+            let raw = srv.call(http.TestReq.get("/api/v1/extensions").bearer(EDGE_KEY)).body_text()?
+            assert !raw.contains("hush-hush") && !raw.contains("settings_json")
+            let all = get_extensions(srv)?
+            let notes = all.extensions[all.extensions.find_index({ e => e.id == "notes" }) ?? 99u64].clone()
+            assert notes.enabled && notes.has_settings && notes.kind == "lua" && notes.tools == ["r"] && notes.fail_mode == "open"
+            assert all.extensions.len() == 6u64 && all.conflicts == ["tool 'read_file' override by 'notes' shadowed by 'shell'"]
+
+            // Each runs with its own secrets, and one that a workspace brought with none.
+            assert post_command(srv, "notes:add-note", "{\"text\":\"hi\"}")?.output == "hi:sealed-notes:nil"
+            assert post_command(srv, "add-note", "{\"text\":\"yo\"}")?.output == "yo:sealed-notes:nil"
+            let ran = post_command(srv, "shell:run", "{\"n\":1}")?
+            assert ran.ok && ran.output == "{\"event\":\"command\",\"command\":\"run\",\"args_json\":\"{\\\"n\\\":1}\"} sealed-shell"
+            assert post_command(srv, "here", "{}")?.output == "local[]"
+            for (id, args, why) in [
+                ("same", "{}", "any of notes:same, shell:same"),
+                ("notes:gone", "{}", "no enabled extension has"),
+                ("idle:go", "{}", "no entrypoint"),
+                ("run", "[]", "must be a JSON object"),
+                ("notes:same", "{}", "no function 'same'"),
+            ] {
+                let reply = post_command(srv, id, args)?
+                assert !reply.ok && reply.error.contains(why)
+            }
+
+            assert post_toggle(srv, "notes", false)?.ok && !post_toggle(srv, "nope", false)?.ok
+            assert std.sys.Fs.read_text(config)?.contains("key = \"hush-hush\" # mine")
+            let off = get_extensions(srv)?
+            assert !off.extensions[off.extensions.find_index({ e => e.id == "notes" }) ?? 99u64].enabled && off.conflicts.is_empty()
+            assert !post_command(srv, "add-note", "{}")?.ok && fx.current_config().extensions.disabled == ["notes"]
+            assert post_toggle(srv, "notes", true)?.ok && post_command(srv, "add-note", "{\"text\":\"back\"}")?.ok
+            // A member stays off with its pack, which the reply does not hide.
+            assert post_toggle(srv, "pack", false)?.ok
+            let member = post_toggle(srv, "m", true)?
+            assert !member.ok && member.error.contains("stays off")
+
+            let install = "/api/v1/extensions/install"
+            let done = srv.call(http.TestReq.post(install).json(ExtensionInstallRequest { source: "${td.path()}/extra.lua" }).bearer(EDGE_KEY)).json<ExtensionInstallReply>()?
+            assert done.ok && done.id == "extra" && done.path == "${root}/extra.lua" && get_extensions(srv)?.extensions.any({ e => e.id == "extra" })
+            let private = srv.call(http.TestReq.post(install).json(ExtensionInstallRequest { source: "http://127.0.0.1/x.lua" }).bearer(EDGE_KEY)).json<ExtensionInstallReply>()?
+            assert !private.ok && private.error.contains("private or loopback")
+
+            let gone = srv.call(http.TestReq.delete("/api/v1/extensions/extra").bearer(EDGE_KEY)).json<OkReply>()?
+            assert gone.ok && !get_extensions(srv)?.extensions.any({ e => e.id == "extra" }) && !std.sys.Fs.exists("${root}/extra.lua")?
+            assert !srv.call(http.TestReq.delete("/api/v1/extensions/extra").bearer(EDGE_KEY)).json<OkReply>()?.ok
+        }
+    }
+}
+
+test "falq ext checks, switches, installs and removes, and fails for what it cannot do" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-ext-cli")?
+        defer { let _ = try td.close() }
+        let home = "${td.path()}/home"
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.write_text("${td.path()}/note.lua", "x = 1")?
+        std.sys.write_text("${td.path()}/bad.lua", "x = = 1")?
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone()), ("PWD", td.path())])?) } {
+            assert run_cli_ext(["check", "note.lua"]) == 0u8 && run_cli_ext(["check", "bad.lua"]) == 1u8
+            assert run_cli_ext(["enable", "note"]) == 1u8
+            assert run_cli_ext(["install", "${td.path()}/note.lua"]) == 0u8 && run_cli_ext(["check", "note"]) == 0u8
+            assert run_cli_ext(["disable", "note"]) == 0u8
+            assert cli_load_config() is .Some(off) && off.extensions.disabled == ["note"]
+            assert run_cli_ext(["enable", "note"]) == 0u8
+            assert cli_load_config() is .Some(on) && on.extensions.disabled.is_empty()
+            // Another layer has its own say.
+            std.sys.Fs.make_dir_all("${td.path()}/.falq")?
+            std.sys.write_text("${td.path()}/.falq/config.toml", "[extensions]\ndisabled = [\"note\"]\n")?
+            assert run_cli_ext(["enable", "note"]) == 1u8 && run_cli_ext(["list"]) == 0u8
+            assert run_cli_ext(["install", "http://127.0.0.1/x.lua"]) == 1u8
+            assert run_cli_ext(["remove", "note"]) == 0u8 && run_cli_ext(["remove", "note"]) == 1u8
+            assert run_cli_ext(["enable"]) == 2u8 && run_cli_ext(["frobnicate", "x"]) == 2u8
+        }
+    }
+}

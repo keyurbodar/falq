@@ -189,7 +189,7 @@ pub shareable service FalqApi {
 }
 
 /// Secondary operational routes (terminals, worktrees, subagents, blobs, webhooks, traces, logs,
-/// mermaid, docs, config reload, and git), split from [[FalqApi]] to keep each `@derive(http.Api)`
+/// mermaid, docs, config reload, extensions, and git), split from [[FalqApi]] to keep each `@derive(http.Api)`
 /// expansion compact and composable.
 @derive(http.Api)
 pub shareable service FalqOpsApi {
@@ -284,6 +284,23 @@ pub shareable service FalqOpsApi {
 
     @http.post(path: "/api/v1/config/reload", body_plan: .Worker)
     fn reload_config() -> ConfigReloadReply
+
+    @http.get(path: "/api/v1/extensions", body_plan: .Worker)
+    fn list_extensions() -> ExtensionsListReply
+
+    /// Switches an extension on or off in the user's `config.toml`.
+    @http.post(path: "/api/v1/extensions/{id}/toggle", body_plan: .Worker)
+    fn toggle_extension(id: str, body: ExtensionToggleRequest) -> OkReply
+
+    @http.post(path: "/api/v1/extensions/install", body_plan: .Worker)
+    fn install_extension(body: ExtensionInstallRequest) -> ExtensionInstallReply
+
+    @http.delete(path: "/api/v1/extensions/{id}", body_plan: .Worker)
+    fn delete_extension(id: str) -> OkReply
+
+    /// Runs a command of an extension, named `<extension>:<command>`, or just `<command>` when only one has it.
+    @http.post(path: "/api/v1/commands/{id}", body_plan: .Worker)
+    fn exec_command(id: str, body: CommandExecRequest) -> CommandExecReply
 
     @http.post(path: "/api/v1/git/status", body_plan: .Worker)
     fn git_status(body: GitDirRequest) -> GitStatusReply
@@ -684,7 +701,7 @@ pub layer FalqOpsApiLive(
     terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
     subagents: std.sync.Shared<std.sync.Mutex<agent.SubagentHubState>>,
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
-): FalqOpsApi needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, pty.PtySys, std.os.Libc, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpSessions, agent.AcpTerminalBridge, agent.McpTools, WebTools, agent.Embedder } {
+): FalqOpsApi needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, pty.PtySys, std.os.Libc, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpSessions, agent.AcpTerminalBridge, agent.McpTools, WebTools, agent.Embedder } {
     fn run_pty(body: LivePtyRequest) -> agent.LivePtyResult fails { http.Answered } {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
@@ -937,6 +954,60 @@ pub layer FalqOpsApiLive(
         reload_falq_config(fx.config_path, fx.config_shared, fx.hub)
     }
 
+    fn list_extensions() -> ExtensionsListReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        ExtensionsListReply {
+            extensions: [extension_view(e) for e in installed_extensions(fx, "")],
+            conflicts: agent.apply_extension_tool_overrides(agent.builtin_tool_specs().view_of(), active_plugins(fx, "").extensions.view_of()).conflicts,
+        }
+    }
+
+    fn toggle_extension(id: str, body: ExtensionToggleRequest) -> OkReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        switch_extension(fx, id, body.enabled)
+    }
+
+    fn install_extension(body: ExtensionInstallRequest) -> ExtensionInstallReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        // Not the client in scope: that one may reach private hosts, for local model servers.
+        let done: Result<agent.ExtensionManifest, agent.ToolError> = provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig {}) } {
+            try agent.install_extension_from_source(body.source, fx.home_dir)
+        }
+        match done {
+            .Ok(e) => {
+                forget_extensions(fx)
+                ExtensionInstallReply { ok: true, id: e.id.clone(), version: e.version.clone(), path: e.path.clone() }
+            }
+            .Err(e) => ExtensionInstallReply { ok: false, error: e.message.clone() }
+        }
+    }
+
+    fn delete_extension(id: str) -> OkReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        try {
+            let _ = agent.remove_extension(fx.home_dir, id)?
+            forget_extensions(fx)
+            OkReply { ok: true }
+        } catch {
+            agent.CommandError { message, .. } => OkReply { ok: false, error: message }
+        }
+    }
+
+    fn exec_command(id: str, body: CommandExecRequest) -> CommandExecReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        try {
+            CommandExecReply { ok: true, output: run_extension_command(fx, active_plugins(fx, "").plugins.view_of(), id, body.args_json)? }
+        } catch {
+            agent.CommandError { message, .. } => CommandExecReply { ok: false, error: message }
+            agent.ToolError { message, .. } => CommandExecReply { ok: false, error: message }
+        }
+    }
+
     fn git_status(body: GitDirRequest) -> GitStatusReply {
         let dir = git_dir(body.dir)
         try {
@@ -991,4 +1062,123 @@ pub layer FalqOpsApiLive(
             store.ScmError { message, .. } => OkReply { ok: false, error: message }
         }
     }
+}
+
+// ---- extensions ----
+
+priv fn extension_view(e: agent.ExtensionManifest) -> ExtensionView {
+    ExtensionView {
+        id: e.id.clone(),
+        name: e.name.clone(),
+        version: e.version.clone(),
+        kind: e.kind.clone(),
+        enabled: e.enabled,
+        default_off: e.default_off,
+        fail_mode: e.fail_mode.clone(),
+        source: e.source.clone(),
+        path: e.path.clone(),
+        pack: e.pack.clone(),
+        shadowed_from: e.shadowed_from.clone(),
+        hooks: e.hooks.clone(),
+        tools: [t.name.clone() for t in e.tools],
+        commands: e.commands.clone(),
+        r#requires: e.r#requires.clone(),
+        provides: e.provides.clone(),
+        disable_tools: e.disable_tools.clone(),
+        overrides_tool: e.overrides_tool.clone(),
+        has_settings: e.settings_json != "{}",
+    }
+}
+
+/// Makes the next turn look for extensions again instead of waiting for the file watcher.
+priv fn forget_extensions(fx: FalqRuntime) {
+    std.sync.Shared.with<PromptDiscoveryCache, ()>(fx.discovery_cache) { c => c.invalidate() }
+}
+
+/// Whether the extension `id` is on; `.None` when there is none.
+priv fn extension_state(fx: FalqRuntime, id: str) -> Option<bool> needs { std.sys.Fs, std.sys.Clock } {
+    for e in installed_extensions(fx, "") {
+        if e.id == id {
+            return .Some(e.enabled)
+        }
+    }
+    .None
+}
+
+priv fn switch_extension(fx: FalqRuntime, id: str, enabled: bool) -> OkReply needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    if fx.home_dir.is_empty() {
+        return OkReply { ok: false, error: "there is no home directory with a config.toml" }
+    }
+    if extension_state(fx, id).is_none() {
+        return OkReply { ok: false, error: "extension '${id}' not found" }
+    }
+    // One at a time: each call writes back the whole file it read.
+    let saved: Result<bool, agent.ToolError> = std.sync.Shared.with_mutex<store.Config, Result<bool, agent.ToolError>>(fx.config_shared) { mut _cfg =>
+        try agent.set_extension_enabled_in_config(user_config_path(fx.home_dir), id, enabled)
+    }
+    if saved is .Err(e) {
+        return OkReply { ok: false, error: e.message.clone() }
+    }
+    forget_extensions(fx)
+    // Extensions are read from the files themselves, so a reload that fails over another setting does not hold this up.
+    let _ = reload_falq_config(fx.config_path, fx.config_shared, fx.hub)
+    if extension_state(fx, id) != .Some(enabled) {
+        return OkReply { ok: false, error: "saved, but '${id}' stays off: its pack or another config.toml switches it off" }
+    }
+    OkReply { ok: true }
+}
+
+/// How long the process of a `command` extension may take to answer a command.
+priv const COMMAND_TIMEOUT_MS: u64 = 15000u64
+
+/// What the entrypoint of a `command` extension gets in `FALQ_PAYLOAD` for a command.
+@derive(std.Json)
+priv struct CommandPayload {
+    pub event: str = "command"
+    pub command: str
+    pub args_json: str
+}
+
+/// The plugin that has the command `id`, and the command's name without the plugin's. A full `<plugin>:<command>` goes
+/// before a short name, which must be the only one of its kind.
+priv fn find_command(plugins: [agent.PluginManifest], id: str) -> (agent.PluginManifest, str) fails { agent.CommandError } {
+    let short: Vec<(agent.PluginManifest, str)> = []
+    for p in plugins {
+        for c in p.commands {
+            // A manifest may spell its own commands either way.
+            let name = c.id.strip_prefix("${p.id}:") ?? c.id.clone()
+            if id == "${p.id}:${name}" {
+                return (p.clone(), name)
+            }
+            if id == name && !name.contains(":") {
+                short.push((p.clone(), name))
+            }
+        }
+    }
+    if short.is_empty() {
+        fail agent.CommandError { id: id.clone(), message: "no enabled extension has a command '${id}'" }
+    }
+    if short.len() > 1u64 {
+        let full = ["${p.id}:${name}" for (p, name) in short]
+        fail agent.CommandError { id: id.clone(), message: "'${id}' could be any of ${std.text.join(full, ", ")}" }
+    }
+    short[0].clone()
+}
+
+/// Runs a command with a JSON object of arguments: in a `lua` plugin the function of its name, with `_` for `-`, and
+/// otherwise the plugin's entrypoint with a [[CommandPayload]]. It gets the vault secrets its hooks and tools get.
+priv fn run_extension_command(fx: FalqRuntime, plugins: [agent.PluginManifest], id: str, args_json: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { agent.CommandError, agent.ToolError } {
+    let (p, name) = find_command(plugins, id)?
+    if !((try std.json.Value.parse(args_json)) is .Ok(args) && args.is_object()) {
+        fail agent.CommandError { id: id.clone(), message: "'args_json' must be a JSON object" }
+    }
+    let vault_env = plugin_manifest_vault_env(fx, p)
+    if p.kind == "lua" {
+        return provide { StorePluginKv(fx.db) } { fx.lua_plugins.call_tool(p, name.replace("-", "_"), args_json, vault_env)? }
+    }
+    if p.entrypoint.is_empty() {
+        fail agent.CommandError { id: id.clone(), message: "extension '${p.id}' has no entrypoint to run '${name}' with" }
+    }
+    let payload = std.json.encode(CommandPayload { command: name, args_json: args_json.clone() })
+    agent.exec_plugin_entrypoint(p.entrypoint, payload, COMMAND_TIMEOUT_MS, fx.base_child_env, vault_env)?
 }

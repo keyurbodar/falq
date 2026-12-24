@@ -488,3 +488,74 @@ pub struct McpOAuthStartReply {
     pub state: str = ""
     pub error: str = ""
 }
+
+/// An extension as a client may see it. Settings may hold tokens, so only whether there are any is told.
+@derive(std.Json)
+pub struct ExtensionView {
+    pub id: str
+    pub name: str
+    pub version: str
+    /// `lua` or `command`.
+    pub kind: str
+    pub enabled: bool
+    pub default_off: bool
+    /// `open` or `closed`.
+    pub fail_mode: str
+    /// `user`, `config` or `workspace`.
+    pub source: str
+    pub path: str
+    /// The id of the pack it belongs to, if any.
+    pub pack: str = ""
+    /// `<source>:<path>` of the extension of the same id that this one hides, if any.
+    pub shadowed_from: str = ""
+    pub hooks: Vec<str> = []
+    /// The names of its own tools.
+    pub tools: Vec<str> = []
+    pub commands: Vec<agent.CommandInfo> = []
+    pub r#requires: Vec<str> = []
+    pub provides: Vec<str> = []
+    pub disable_tools: Vec<str> = []
+    pub overrides_tool: Map<str, str> = Map.new()
+    pub has_settings: bool = false
+}
+
+@derive(std.Json)
+pub struct ExtensionsListReply {
+    /// In load order, disabled ones included.
+    pub extensions: Vec<ExtensionView>
+    /// Which extensions keep others from replacing a built-in tool.
+    pub conflicts: Vec<str>
+}
+
+@derive(Copy, std.Json)
+pub struct ExtensionToggleRequest {
+    pub enabled: bool
+}
+
+@derive(std.Json)
+pub struct ExtensionInstallRequest {
+    /// Anything `agent.install_extension_from_source` takes; a path is one on the server.
+    pub source: str
+}
+
+@derive(std.Json)
+pub struct ExtensionInstallReply {
+    pub ok: bool
+    pub id: str = ""
+    pub version: str = ""
+    pub path: str = ""
+    pub error: str = ""
+}
+
+@derive(std.Json)
+pub struct CommandExecRequest {
+    /// A JSON object.
+    pub args_json: str = "{}"
+}
+
+@derive(std.Json)
+pub struct CommandExecReply {
+    pub ok: bool
+    pub output: str = ""
+    pub error: str = ""
+}

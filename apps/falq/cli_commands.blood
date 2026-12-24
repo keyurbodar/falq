@@ -249,7 +249,12 @@ pub fn run_cli_skills(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
     }
 }
 
-priv const EXT_USAGE: str = "usage: falq ext [list] [--json] | falq ext install <file.lua | directory | archive> | falq ext remove <id>"
+priv const EXT_USAGE: str = "usage: falq ext [list] [--json] | falq ext check <path | id> | falq ext enable <id> | falq ext disable <id> | falq ext install <file.lua | directory | archive | https URL | git:owner/repo[/path][@ref]> | falq ext remove <id>"
+
+/// The `config.toml` of the user whose home directory is `home`.
+priv fn user_config_path(home: str) -> str {
+    std.path.join(home, ".falq/config.toml")
+}
 
 /// One line per extension in load order, tab-separated.
 priv fn render_extensions(ordered: [agent.ExtensionManifest]) -> str {
@@ -267,7 +272,8 @@ priv fn render_extensions(ordered: [agent.ExtensionManifest]) -> str {
 }
 
 /// Lists what is found for the current directory, its own extensions included, which a server loads only when it trusts
-/// the directory. Says what does not load, and why there is no load order when there is none.
+/// the directory. Says what does not load, which extensions get in each other's way, and why there is no load order when
+/// there is none.
 priv fn list_extensions(as_json: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let .Some(cfg) = cli_load_config() else { return 1u8 }
     let scan = agent.scan_extensions(cli_cwd(), cli_home(), cfg.extensions)
@@ -282,6 +288,9 @@ priv fn list_extensions(as_json: bool) -> u8 needs { std.sys.Fs, std.sys.Env, st
             scan.extensions.clone()
         }
     }
+    for c in agent.apply_extension_tool_overrides(agent.builtin_tool_specs().view_of(), rows.view_of()).conflicts {
+        std.sys.Stdio.eprintln("falq: conflict: ${c}")
+    }
     let shown = [agent.ExtensionManifest { settings_json: redact_settings(e.settings_json), ..e.clone() } for e in rows]
     let text = if as_json {
         "${cli_pretty_json(std.json.encode(shown))}\n"
@@ -293,29 +302,93 @@ priv fn list_extensions(as_json: bool) -> u8 needs { std.sys.Fs, std.sys.Env, st
     cli_status(cli_print(text) && ordered.is_ok())
 }
 
-/// `falq ext [list] [--json]`, `falq ext install <path>` and `falq ext remove <id>`.
-pub fn run_cli_ext(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    let pos = cli_positionals(args)
-    let verb = pos.get_cloned(0u64) ?? "list"
-    if verb == "list" && pos.len() <= 1u64 {
-        return list_extensions(cli_has_flag(args, "--json"))
-    }
-    if (verb != "install" && verb != "remove") || pos.len() != 2u64 {
-        return cli_usage(EXT_USAGE)
-    }
-    try {
-        let done = if verb == "install" {
-            let e = agent.install_extension(cli_home(), pos[1])?
-            "installed ${e.id} ${e.version} to ${e.path}\n"
-        } else {
-            "removed ${agent.remove_extension(cli_home(), pos[1])?}\n"
+/// Checks an extension without installing it.
+priv fn check_extension_cli(what: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let .Some(cfg) = cli_load_config() else { return 1u8 }
+    match agent.check_extension(what, cli_home(), cli_cwd(), cfg.extensions) {
+        .Ok(e) => cli_status(cli_print("ok ${e.id} ${e.version} (${e.kind}) at ${e.path}\n"))
+        .Err(e) => {
+            std.sys.Stdio.eprintln("falq: ${e.message}")
+            1u8
         }
-        cli_status(cli_print(done))
+    }
+}
+
+/// Whether the extension `id` is on for the current directory; `.None` when there is none.
+priv fn cli_extension_state(id: str) -> Option<bool> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let .Some(cfg) = cli_load_config() else { return .None }
+    for e in agent.discover_extensions(cli_cwd(), cli_home(), cfg.extensions) {
+        if e.id == id {
+            return .Some(e.enabled)
+        }
+    }
+    .None
+}
+
+/// Switches an extension on or off in the user's `config.toml`, which a running server notices by itself.
+priv fn switch_extension_cli(id: str, enabled: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let home = cli_home()
+    let why = if home.is_empty() {
+        "there is no home directory with a config.toml"
+    } else if cli_extension_state(id).is_none() {
+        "extension '${id}' not found"
+    } else if (try agent.set_extension_enabled_in_config(user_config_path(home), id, enabled)) is .Err(e) {
+        e.message.clone()
+    } else if cli_extension_state(id) != .Some(enabled) {
+        "saved, but '${id}' stays off: its pack or another config.toml switches it off"
+    } else {
+        ""
+    }
+    if !why.is_empty() {
+        std.sys.Stdio.eprintln("falq: ${why}")
+        return 1u8
+    }
+    cli_status(cli_print("${if enabled { "enabled" } else { "disabled" }} ${id} in ${user_config_path(home)}\n"))
+}
+
+priv fn install_extension_cli(source: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns } {
+    let private = allow_private_ips()
+    try {
+        let e = provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: private, allow_private_ips: private }) } {
+            agent.install_extension_from_source(source, cli_home(), private)?
+        }
+        cli_status(cli_print("installed ${e.id} ${e.version} to ${e.path}\n"))
+    } catch {
+        agent.ToolError { message, .. } => {
+            std.sys.Stdio.eprintln("falq: ${message}")
+            1u8
+        }
+    }
+}
+
+priv fn remove_extension_cli(id: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    try {
+        cli_status(cli_print("removed ${agent.remove_extension(cli_home(), id)?}\n"))
     } catch {
         agent.CommandError { message, .. } => {
             std.sys.Stdio.eprintln("falq: ${message}")
             1u8
         }
+    }
+}
+
+/// `falq ext [list] [--json]`, and `check`, `enable`, `disable`, `install` and `remove` of one extension.
+pub fn run_cli_ext(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns } {
+    let pos = cli_positionals(args)
+    let verb = pos.get_cloned(0u64) ?? "list"
+    if verb == "list" && pos.len() <= 1u64 {
+        return list_extensions(cli_has_flag(args, "--json"))
+    }
+    if pos.len() != 2u64 {
+        return cli_usage(EXT_USAGE)
+    }
+    match verb {
+        "check" => check_extension_cli(pos[1])
+        "enable" => switch_extension_cli(pos[1], true)
+        "disable" => switch_extension_cli(pos[1], false)
+        "install" => install_extension_cli(pos[1])
+        "remove" => remove_extension_cli(pos[1])
+        _ => cli_usage(EXT_USAGE)
     }
 }
 

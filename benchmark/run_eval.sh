@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Interleaved, stock-vs-stock Harbor benchmark runner:
+# Interleaved, stock-vs-stock Harbor 0.31+ benchmark runner:
 # Falq (native pure-Blood) vs Claude Code vs Pi (oh-my-pi) vs OpenCode
-# Suites: Terminal-Bench 2.0 + DeepSWE (Docker isolation)
+# Suites: Terminal-Bench 2.0 + DeepSWE (local Docker isolation)
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
+export PATH="$HOME/.local/bin:$HOME/.blood/bin:$PATH"
 
 SUITE="terminal-bench"
 MODELS="anthropic/claude-opus-5-6"
@@ -50,14 +51,20 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# Preflight checks
-command -v docker >/dev/null 2>&1 || { echo "ERROR: docker is required (run on a Linux Docker host)." >&2; exit 1; }
-docker info >/dev/null 2>&1 || { echo "ERROR: docker daemon is not reachable." >&2; exit 1; }
+command -v docker >/dev/null 2>&1 || { echo "ERROR: docker is required." >&2; exit 1; }
+if ! docker info >/dev/null 2>&1; then
+  if sudo -n docker info >/dev/null 2>&1; then
+    echo "NOTE: current shell lacks docker group; re-execing under 'sg docker'..."
+    exec sg docker -c "$(printf '%q ' "$0" "$@")"
+  fi
+  echo "ERROR: docker daemon is not reachable." >&2
+  exit 1
+fi
 command -v harbor >/dev/null 2>&1 || { echo "ERROR: harbor CLI not found (install with: uv tool install harbor)." >&2; exit 1; }
 
 if [[ ",$HARNESSES," == *",falq,"* && ! -x "$ROOT_DIR/bin/falq" ]]; then
   echo "Building release bin/falq..."
-  PATH="$HOME/.blood/bin:$PATH" BLOOD_CC="${BLOOD_CC:-clang-20}" \
+  BLOOD_CC="${BLOOD_CC:-clang-20}" \
     blood build falq.main --release --opt z --lto full -o "$ROOT_DIR/bin/falq"
 fi
 
@@ -66,13 +73,13 @@ OUT_DIR="${OUT_DIR:-$ROOT_DIR/benchmark/results/$STAMP}"
 mkdir -p "$OUT_DIR"
 ln -sfn "$OUT_DIR" "$ROOT_DIR/benchmark/results/latest"
 
-# Capture exact reproducibility manifest
 {
   echo "timestamp_utc=$STAMP"
   echo "git_head=$(git rev-parse HEAD 2>/dev/null || echo unknown)"
   echo "uname=$(uname -a)"
   echo "nproc=$(nproc)"
   echo "harbor_version=$(harbor --version 2>&1 | head -n1 || echo unknown)"
+  echo "docker_version=$(docker version --format '{{.Server.Version}}' 2>/dev/null || echo unknown)"
   echo "falq_binary_bytes=$(stat -c %s "$ROOT_DIR/bin/falq" 2>/dev/null || echo 0)"
   echo "claude_version=$(claude --version 2>&1 | head -n1 || echo not-installed)"
   echo "pi_version=$(pi --version 2>&1 | head -n1 || echo not-installed)"
@@ -120,19 +127,14 @@ run_one() {
   case "$harness" in
     falq)
       agent_args=(
-        --agent-import-path "benchmark.falq_agent:FalqAgent"
-        --agent-kwarg "reasoning_effort=${effort}"
-        --agent-kwarg "falq_binary=${ROOT_DIR}/bin/falq"
+        --agent "benchmark.falq_agent:FalqAgent"
+        --effort "$effort"
+        --ak "falq_binary=${ROOT_DIR}/bin/falq"
+        --ak "max_tool_steps=128"
       )
       ;;
-    claude-code)
-      agent_args=(--agent claude-code --agent-kwarg "reasoning_effort=${effort}")
-      ;;
-    pi)
-      agent_args=(--agent pi --agent-kwarg "thinking=${effort}")
-      ;;
-    opencode)
-      agent_args=(--agent opencode --agent-kwarg "variant=${effort}")
+    claude-code|pi|opencode)
+      agent_args=(--agent "$harness" --effort "$effort")
       ;;
     *)
       echo "ERROR: unknown harness '$harness'" >&2; exit 2

@@ -1,12 +1,12 @@
-"""Harbor BaseInstalledAgent adapter for Falq's native pure-Blood harness (`bin/falq`).
+"""Harbor 0.31+ BaseInstalledAgent adapter for Falq's native pure-Blood harness (`bin/falq`).
 
 Usage with Harbor CLI (from repository root with PYTHONPATH=.):
     PYTHONPATH=. harbor run \\
       --env docker \\
       --dataset terminal-bench@2.0 \\
-      --agent-import-path benchmark.falq_agent:FalqAgent \\
+      --agent benchmark.falq_agent:FalqAgent \\
       --model anthropic/claude-opus-5-6 \\
-      --agent-kwarg reasoning_effort=medium
+      --effort medium
 """
 
 from __future__ import annotations
@@ -16,28 +16,35 @@ import os
 import shlex
 import time
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any, Literal
 
-try:
-    from harbor.agents.installed.base import BaseInstalledAgent, ExecInput
-    from harbor.environments.base import BaseEnvironment
-    from harbor.models.agent.context import AgentContext
-except ImportError:  # Allows syntax checks and unit tests without Harbor installed.
-    class BaseInstalledAgent:  # type: ignore[no-redef]
-        def __init__(self, logs_dir: Path, model_name: str | None = None, **kwargs: Any) -> None:
-            self.logs_dir = logs_dir
-            self.model_name = model_name
+from pydantic import AliasChoices, Field
 
-    class ExecInput:  # type: ignore[no-redef]
-        def __init__(self, command: str, env: dict[str, str] | None = None) -> None:
-            self.command = command
-            self.env = env or {}
-
-    BaseEnvironment = Any  # type: ignore[misc, assignment]
-    AgentContext = Any  # type: ignore[misc, assignment]
-
+from harbor.agents.installed.base import (
+    AgentCapabilities,
+    BaseInstalledAgent,
+    InstalledAgentOptions,
+)
+from harbor.environments.base import BaseEnvironment
+from harbor.models.agent.context import AgentContext
 
 VALID_REASONING_LEVELS = frozenset({"low", "medium", "high", "xhigh", "max"})
+
+
+class FalqOptions(InstalledAgentOptions):
+    reasoning_effort: Literal["low", "medium", "high", "xhigh", "max"] | None = Field(
+        default="medium",
+        validation_alias=AliasChoices("reasoning_effort", "effort", "thinking"),
+        description="Reasoning effort forwarded to Falq's native LLM providers.",
+    )
+    max_tool_steps: Annotated[int, Field(ge=16, le=512)] = Field(
+        default=128,
+        description="Maximum tool loop steps per turn inside the sandbox.",
+    )
+    falq_binary: str | None = Field(
+        default=None,
+        description="Path to compiled Linux bin/falq binary on the host.",
+    )
 
 
 def _infer_provider(model_name: str) -> tuple[str, str]:
@@ -136,26 +143,19 @@ def parse_falq_ask_output(raw_stdout: str) -> dict[str, Any]:
 class FalqAgent(BaseInstalledAgent):
     """Runs Falq's pure-Blood native agent (`falq ask --harness adk --json`) inside a Harbor container."""
 
-    def __init__(
-        self,
-        logs_dir: Path,
-        model_name: str | None = None,
-        reasoning_effort: str = "medium",
-        max_tool_steps: int = 128,
-        falq_binary: str | None = None,
-        **kwargs: Any,
-    ) -> None:
+    capabilities = AgentCapabilities(
+        base_url=True,
+        reasoning_effort=True,
+    )
+    options_model = FalqOptions
+    options: FalqOptions
+
+    def __init__(self, logs_dir: Path, model_name: str | None = None, **kwargs: Any) -> None:
         super().__init__(logs_dir=logs_dir, model_name=model_name, **kwargs)
-        effort = (reasoning_effort or "medium").strip().lower()
-        if effort not in VALID_REASONING_LEVELS:
-            raise ValueError(
-                f"Invalid reasoning_effort={effort!r}; expected one of {sorted(VALID_REASONING_LEVELS)}"
-            )
-        self.reasoning_effort = effort
-        self.max_tool_steps = max(16, int(max_tool_steps))
         repo_root = Path(__file__).resolve().parent.parent
-        self.falq_binary = Path(
-            falq_binary or os.environ.get("FALQ_BINARY", str(repo_root / "bin" / "falq"))
+        self._falq_binary = Path(
+            self.options.falq_binary
+            or os.environ.get("FALQ_BINARY", str(repo_root / "bin" / "falq"))
         )
         self._setup_ms: float = 0.0
 
@@ -166,41 +166,44 @@ class FalqAgent(BaseInstalledAgent):
     def version(self) -> str | None:
         return os.environ.get("FALQ_VERSION", "v2-blood-0.0.22")
 
-    @property
-    def _install_agent_template_path(self) -> Path:
-        return Path(__file__).resolve()
-
-    async def setup(self, environment: BaseEnvironment) -> None:
-        if not self.falq_binary.is_file():
+    async def install(self, environment: BaseEnvironment) -> None:
+        if not self._falq_binary.is_file():
             raise FileNotFoundError(
-                f"Missing compiled Falq binary at {self.falq_binary}. "
+                f"Missing compiled Falq binary at {self._falq_binary}. "
                 "Build it with: blood build falq.main --release --opt z --lto full -o bin/falq"
             )
         t0 = time.monotonic()
-        await environment.upload_file(str(self.falq_binary), "/usr/local/bin/falq")
-        await environment.exec("chmod +x /usr/local/bin/falq && mkdir -p /tmp/falq-eval/home")
-
-        # Upload secret-free template; the container fills api_key from env with mode 600 at run time.
-        model = self.model_name or "anthropic/claude-opus-5-6"
-        cfg_template = _render_falq_config(
-            model_name=model,
-            reasoning_effort=self.reasoning_effort,
-            provider_override=os.environ.get("FALQ_PROVIDER", ""),
-            wire_kind_override=os.environ.get("FALQ_PROVIDER_KIND", ""),
-            base_url_override=os.environ.get("FALQ_BASE_URL", ""),
-            max_tool_steps=self.max_tool_steps,
+        await environment.upload_file(str(self._falq_binary), "/usr/local/bin/falq")
+        await self.exec_as_root(
+            environment,
+            "chmod 0755 /usr/local/bin/falq && mkdir -p /tmp/falq-eval/home && chmod -R 0777 /tmp/falq-eval",
         )
-        local_tpl = self.logs_dir / "falq-config-template.toml"
-        local_tpl.write_text(cfg_template, encoding="utf-8")
-        await environment.upload_file(str(local_tpl), "/tmp/falq-eval/config.template.toml")
         self._setup_ms = (time.monotonic() - t0) * 1000.0
 
-    def create_run_agent_commands(self, instruction: str) -> list[ExecInput]:
+    async def run(
+        self,
+        instruction: str,
+        environment: BaseEnvironment,
+        context: AgentContext,
+    ) -> None:
         model = self.model_name or "anthropic/claude-opus-5-6"
+        effort = (self.options.reasoning_effort or "medium").strip().lower()
         provider, bare = _infer_provider(model)
         prov_name = (os.environ.get("FALQ_PROVIDER", "") or provider).strip().lower()
         model_arg = f"{prov_name}/{bare}"
         key_env = _api_key_env_name(prov_name)
+
+        cfg_template = _render_falq_config(
+            model_name=model,
+            reasoning_effort=effort,
+            provider_override=os.environ.get("FALQ_PROVIDER", ""),
+            wire_kind_override=os.environ.get("FALQ_PROVIDER_KIND", ""),
+            base_url_override=os.environ.get("FALQ_BASE_URL", ""),
+            max_tool_steps=self.options.max_tool_steps,
+        )
+        local_tpl = self.logs_dir / "falq-config-template.toml"
+        local_tpl.write_text(cfg_template, encoding="utf-8")
+        await environment.upload_file(str(local_tpl), "/tmp/falq-eval/config.template.toml")
 
         env: dict[str, str] = {
             "FALQ_CONFIG": "/tmp/falq-eval/config.toml",
@@ -225,7 +228,6 @@ class FalqAgent(BaseInstalledAgent):
 
         quoted_model = shlex.quote(model_arg)
         quoted_prompt = shlex.quote(instruction)
-        # Materialize config.toml inside the container from env without logging the key.
         materialize = (
             'python3 -c \'import os, pathlib; '
             'tpl = pathlib.Path("/tmp/falq-eval/config.template.toml").read_text(); '
@@ -236,28 +238,21 @@ class FalqAgent(BaseInstalledAgent):
         )
         cmd = (
             f"mkdir -p /tmp/falq-eval/home && {materialize} && "
-            f"if command -v /usr/bin/time >/dev/null 2>&1; then "
-            f"/usr/bin/time -f 'FALQ_TIME_WALL=%e FALQ_TIME_RSS_KB=%M' -o /tmp/falq-eval/metrics.txt "
-            f"falq ask --harness adk --model {quoted_model} --json -- {quoted_prompt} "
-            f"| tee /tmp/falq-eval/ask.json; "
-            f"else "
-            f"falq ask --harness adk --model {quoted_model} --json -- {quoted_prompt} "
-            f"| tee /tmp/falq-eval/ask.json; "
-            f"fi"
+            f"falq ask --harness adk --model {quoted_model} --json -- {quoted_prompt}"
         )
-        return [ExecInput(command=cmd, env=env)]
 
-    def populate_context_post_run(self, context: AgentContext) -> None:
-        raw = ""
-        for candidate in (
-            self.logs_dir / "agent" / "command-0" / "stdout.txt",
-            self.logs_dir / "command-0" / "stdout.txt",
-        ):
-            if candidate.is_file():
-                raw = candidate.read_text(encoding="utf-8", errors="replace")
-                break
+        t0 = time.monotonic()
+        result = await self.exec_as_agent(environment, cmd, env=env)
+        wall_ms = (time.monotonic() - t0) * 1000.0
 
-        reply = parse_falq_ask_output(raw)
+        stdout = getattr(result, "stdout", "") or ""
+        stderr = getattr(result, "stderr", "") or ""
+        return_code = getattr(result, "return_code", None)
+        (self.logs_dir / "falq-stdout.txt").write_text(stdout, encoding="utf-8")
+        if stderr:
+            (self.logs_dir / "falq-stderr.txt").write_text(stderr, encoding="utf-8")
+
+        reply = parse_falq_ask_output(stdout)
         usage = reply.get("usage") if isinstance(reply.get("usage"), dict) else {}
         if usage:
             context.n_input_tokens = int(usage.get("input_tokens", 0))
@@ -268,17 +263,13 @@ class FalqAgent(BaseInstalledAgent):
             except (TypeError, ValueError):
                 context.cost_usd = 0.0
 
-        meta = getattr(context, "metadata", None)
-        if not isinstance(meta, dict):
-            meta = {}
-        meta.update(
-            {
-                "falq_phase": reply.get("phase", ""),
-                "falq_error": reply.get("error", ""),
-                "falq_harness": reply.get("harness", "adk"),
-                "falq_reasoning_effort": self.reasoning_effort,
-                "falq_max_tool_steps": self.max_tool_steps,
-                "falq_setup_ms": round(self._setup_ms, 2),
-            }
-        )
-        context.metadata = meta
+        context.metadata = {
+            "falq_phase": reply.get("phase", ""),
+            "falq_error": reply.get("error", ""),
+            "falq_harness": reply.get("harness", "adk"),
+            "falq_reasoning_effort": effort,
+            "falq_max_tool_steps": self.options.max_tool_steps,
+            "falq_setup_ms": round(self._setup_ms, 2),
+            "falq_wall_ms": round(wall_ms, 2),
+            "falq_return_code": return_code,
+        }

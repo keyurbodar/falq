@@ -555,12 +555,6 @@ priv fn is_web_tool(name: str) -> bool {
     name == "web_fetch" || name == "web_search"
 }
 
-/// The file guard entry in which `calling_turn` still looks for the turn behind an MCP call.
-/// [[FalqRuntime]]'s `mcp_callers` holds the same fact; this goes once that reader uses the map.
-pub fn mcp_caller_key() -> str {
-    "mcp-caller:${std.perf.thread_id()}"
-}
-
 /// Runs an MCP call with its turn on record. An MCP client asks its questions on the thread that made
 /// the call, which is how [[FalqMcpInteraction]] finds the turn to ask.
 priv fn call_mcp(fx: FalqRuntime, job: agent.TurnJob, server: str, name: str, args_json: str) -> str needs { agent.McpTools } fails { agent.ToolError } {
@@ -569,11 +563,6 @@ priv fn call_mcp(fx: FalqRuntime, job: agent.TurnJob, server: str, name: str, ar
     defer {
         let _ = std.sync.Shared.with_mutex<Map<u64, (str, str)>, Option<(str, str)>>(fx.mcp_callers) { mut m => m.remove(caller) }
     }
-    let key = mcp_caller_key()
-    let _ = std.sync.Shared.with_mutex<durable.FileGuardState, bool>(fx.file_guard) { mut g =>
-        (try g.begin_write(job.turn_id, key, 0u64)).is_ok()
-    }
-    defer drop_file_lease(fx, job.turn_id, key)
     agent.McpTools.call(server, name, args_json)?
 }
 

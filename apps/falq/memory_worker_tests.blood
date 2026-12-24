@@ -15,10 +15,11 @@ priv layer TopicEmbedder: agent.Embedder {
     fn model_name() -> str { "mock-topic-v1" }
 }
 
-/// Captures the exact system prompt & messages sent to the LLM, and answers summarization prompts cleanly.
-priv layer MemoryCaptureLlm(seen_sys: std.sync.Shared<std.sync.Mutex<Vec<str>>>): agent.Llm {
+/// Captures the exact system prompt & last user message sent to the LLM, and answers summarization prompts cleanly.
+priv layer MemoryCaptureLlm(seen_sys: std.sync.Shared<std.sync.Mutex<Vec<(str, str)>>>): agent.Llm {
     fn complete(_model: str, system_prompt: str, messages: [agent.Message], _on_delta: agent.LlmDelta -> bool) -> agent.LlmReply fails { agent.LlmError } {
-        std.sync.Shared.with_mutex<Vec<str>, ()>(seen_sys, { mut v => v.push(system_prompt.clone()) })
+        let last = if messages.is_empty() { "" } else { messages[messages.len() - 1u64].content.clone() }
+        std.sync.Shared.with_mutex<Vec<(str, str)>, ()>(seen_sys, { mut v => v.push((system_prompt.clone(), last.clone())) })
         if system_prompt.contains("compaction summaries") {
             return agent.LlmReply {
                 text: "Summary: user discussed WAL pooling and auth tokens.",
@@ -27,7 +28,6 @@ priv layer MemoryCaptureLlm(seen_sys: std.sync.Shared<std.sync.Mutex<Vec<str>>>)
                 usage: agent.TokenUsage {},
             }
         }
-        let last = messages[messages.len() - 1u64].content.clone()
         if last == "save_and_recall" && messages.len() == 1u64 {
             return agent.LlmReply {
                 text: "",
@@ -170,8 +170,8 @@ test "run_agent injects Tier 2 core+brief and Tier 3 auto-preloaded recall, exec
                 updated_at: 1i64,
             })).is_ok()
         })
-        let seen_sys = std.sync.Shared.new_mutex<Vec<str>>([])
-        defer { std.sync.Shared.release_mutex<Vec<str>>(move seen_sys) }
+        let seen_sys = std.sync.Shared.new_mutex<Vec<(str, str)>>([])
+        defer { std.sync.Shared.release_mutex<Vec<(str, str)>>(move seen_sys) }
 
         provide { http.Client.Stub(http.ClientStubConfig {}), MemoryCaptureLlm(seen_sys), LocalTools } {
             // Turn 1: agent calls core_memory_set + memory_save
@@ -200,11 +200,13 @@ test "run_agent injects Tier 2 core+brief and Tier 3 auto-preloaded recall, exec
             let ran2 = fx.turns.work_available { job => execute_turn(fx, job) }
             assert ran2 == 1u64
 
-            let prompts = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(seen_sys, { mut v => v.clone() })
-            let last_sys = prompts[prompts.len() - 1u64].clone()
+            let prompts = std.sync.Shared.with_mutex<Vec<(str, str)>, Vec<(str, str)>>(seen_sys, { mut v => v.clone() })
+            let (last_sys, last_user) = prompts[prompts.len() - 1u64].clone()
             assert last_sys.contains("Ship Blood native backend")
             assert last_sys.contains("Focus on zero-downtime releases.")
-            assert last_sys.contains("[Recalled Memory]") && last_sys.contains("WAL mode on sqlite")
+            // Prefix-cache stability: dynamic per-turn recall stays out of system_prompt and attaches to user prompt.
+            assert !last_sys.contains("[Recalled Memory]")
+            assert last_user.contains("[Recalled Memory]") && last_user.contains("WAL mode on sqlite")
 
             // Tier 1 LLM rolling compaction (keep raw session_events intact!)
             std.sync.Shared.with_mutex<store.Store, ()>(fx.db, { mut s =>

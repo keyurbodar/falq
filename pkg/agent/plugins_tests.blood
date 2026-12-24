@@ -1,0 +1,73 @@
+namespace agent
+
+priv fn env_plugin() -> PluginManifest {
+    PluginManifest {
+        id: "envy",
+        name: "Envy",
+        entrypoint: "env",
+        hooks: ["after:turn"],
+        tools: [PluginToolDef { name: "env", command: "env" }],
+    }
+}
+
+test "a plugin gets PATH, its payload and its own variables, but no server secret" {
+    let base: Vec<str> = ["PATH=/usr/bin:/bin", "HOME=/tmp/h", "FALQ_VAULT_KEY=secret123", "OPENAI_API_KEY=secret123"]
+    // The payload wins over an entry of the same name.
+    let extra: Vec<str> = ["CALC_TOKEN=tok=1", "FALQ_PAYLOAD=forged"]
+    let payload = "{\"x\":\"a b\"}"
+    let plugins: Vec<PluginManifest> = [env_plugin()]
+    provide { std.sys.Host } {
+        let ran = exec_plugin_entrypoint("env", payload, 5000u64, base, extra)?
+        let tool = execute_plugin_tool(plugins.view_of(), "envy", "env", payload, base, extra)?
+        let hook = dispatch_hook_event(plugins.view_of(), "after:turn", payload, base, extra)
+        assert hook.matched == 1u64 && hook.deliveries[0].ok
+        for out in [ran, tool, hook.deliveries[0].output.clone()] {
+            let lines = out.lines()
+            assert lines.contains("PATH=/usr/bin:/bin") && lines.contains("HOME=/tmp/h")
+            assert lines.contains("FALQ_PAYLOAD=${payload}") && lines.contains("CALC_TOKEN=tok=1")
+            assert !out.contains("secret123") && !out.contains("forged")
+        }
+    }
+}
+
+test "a plugin run without a base environment still finds programs on PATH" {
+    provide { std.sys.Host } {
+        let out = exec_plugin_entrypoint("env", "{}", 5000u64)?
+        assert out.lines().contains("PATH=/usr/local/bin:/usr/bin:/bin") && !out.contains("HOME=")
+    }
+}
+
+priv fn spec_names(has_mcp: bool, is_subagent: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in builtin_tool_specs_filtered(has_mcp, is_subagent) {
+        out.push(s.name.clone())
+    }
+    out
+}
+
+test "filtered tool specs drop MCP tools without a server and top-level tools for a subagent" {
+    let mcp = ["mcp_tool_search", "mcp_tool_call", "mcp_resource_read"]
+    let top = ["ask_user", "ask_secret", "todo_write", "todo_read", "manage_skill", "core_memory_set", "delegate_task"]
+    let all = builtin_tool_specs().len()
+    assert builtin_tool_specs_filtered(true, false) == builtin_tool_specs()
+    assert spec_names(false, false).len() == all - mcp.len() && spec_names(true, true).len() == all - top.len()
+    let least = spec_names(false, true)
+    assert least.len() == all - mcp.len() - top.len() && least.contains("bash")
+    for name in mcp {
+        assert !least.contains(name) && spec_names(true, true).contains(name)
+    }
+    for name in top {
+        assert !least.contains(name) && spec_names(false, false).contains(name)
+    }
+}
+
+test "every built-in tool schema is valid JSON, and delegate_task offers its options" {
+    for s in builtin_tool_specs() {
+        assert parse_tool_args_object(s.name, s.params_json)?.tool == s.name
+        if s.name == "delegate_task" {
+            let sig = render_compact_tool_signature(s)
+            assert sig.contains("model?: string") && sig.contains("harness?: string")
+            assert sig.contains("interaction_mode?: \"default\"|\"plan\"") && sig.contains("isolation?: \"shared\"|\"worktree\"")
+        }
+    }
+}

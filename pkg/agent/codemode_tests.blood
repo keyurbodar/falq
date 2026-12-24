@@ -86,13 +86,13 @@ priv fn run_js(code: str, timeout_ms: u64) -> Result<CodemodeResult, ToolError> 
     })
 }
 
-/// True when neither bun nor node is installed, after checking that code mode then fails cleanly.
+/// True when no node with `--permission` is installed, after checking that code mode then fails cleanly.
 priv fn js_missing() -> bool needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock, ToolRunner, TurnControl } {
     if (try detect_js_runtime()) is .Ok(_) {
         return false
     }
     let ran = run_js("return 1;", 1000u64)
-    assert ran is .Err(e) && e.message.contains("neither is installed")
+    assert ran is .Err(e) && e.message.contains("needs node with --permission")
     true
 }
 
@@ -349,5 +349,103 @@ test "catalog_fingerprint sees every field and where its text sits" {
     assert catalog_fingerprint(one.view_of()) == catalog_fingerprint(one.clone().view_of())
     for i in 0u64..variants.len() {
         assert catalog_fingerprint(one.view_of()) != catalog_fingerprint(variants.slice(i, i + 1u64).view_of())
+    }
+}
+
+/// A machine with the named runtimes installed; its node knows `--permission` when `permission` is set.
+priv layer FakeRuntimes(installed: Vec<str>, permission: bool): std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let safe = cmd.clone()
+        safe.program = "/bin/sh"
+        safe.args = ["-c", "exit 1"]
+        for name in installed {
+            if cmd.args.contains("command -v ${name}") {
+                safe.args = ["-c", "echo /fake/${name}"]
+            }
+        }
+        if permission && cmd.program == "/fake/node" && cmd.args.contains("--permission") {
+            safe.args = ["-c", "exit 0"]
+        }
+        std.sys.Process.run_status(safe)?
+    }
+    ..
+}
+
+test "node with --permission wins over bun, and nothing else runs unless unsandboxed runs are allowed" {
+    provide { std.sys.Host } {
+        provide { FakeRuntimes(["bun", "node"], true) } {
+            for allow in [false, true] {
+                let rt = detect_js_runtime(allow)?
+                assert rt.kind == .Node && rt.node_permission_flag && rt.program == "/fake/node"
+            }
+        }
+        let cases: Vec<(Vec<str>, CodemodeRuntimeKind)> = [(["bun", "node"], .Bun), (["bun"], .Bun), (["node"], .Node)]
+        for (installed, kind) in cases {
+            provide { FakeRuntimes(installed.clone(), false) } {
+                assert (try detect_js_runtime()) is .Err(e) && e.message.contains("--permission") && e.message.contains("allow_unsandboxed")
+                let rt = detect_js_runtime(true)?
+                assert rt.kind == kind && !rt.node_permission_flag
+            }
+        }
+        provide { FakeRuntimes([], false) } {
+            assert (try detect_js_runtime(true)) is .Err(e) && e.message.contains("not installed")
+        }
+    }
+}
+
+test "a program sees no host hooks and cannot import a module or reach the host through the refusal" {
+    provide { std.sys.Host, std.tasks.PoolTasks, CodemodeTools, NoopTurnControl } {
+        if js_missing() {
+            return
+        }
+        let pool = CodemodePool.new(1u64)
+        defer CodemodePool.close(move pool)
+        let hooks = "return [globalThis.__runUser === undefined, Object.getOwnPropertyNames(globalThis).filter((k) => k.startsWith('__')).length];"
+        assert pool.run_js(CodemodeJsRequest { code: hooks, timeout_ms: 5000u64 })?.value_json == "[true,0]"
+
+        for spec in ["fs", "node:fs", "data:text/javascript,export default 1"] {
+            let refused = try pool.run_js(CodemodeJsRequest { code: "await import('${spec}'); return 'loaded';", timeout_ms: 5000u64 })
+            assert refused is .Err(e) && e.message.contains("dynamic import")
+        }
+        // The refusal is a host object: it must not yield `process`, nor let this run change the next one.
+        let escape = """
+            let e;
+            try { await import('fs'); } catch (x) { e = x; }
+            let got = 'blocked';
+            try { got = typeof e.constructor.constructor('return process')(); } catch (_) {}
+            const root = Object.getPrototypeOf(Object.getPrototypeOf(Object.getPrototypeOf(e)));
+            try { root.planted = 1; } catch (_) {}
+            const p = import('fs');
+            p.catch(() => {});
+            try { p.constructor.prototype.then = () => {}; } catch (_) {}
+            return [typeof e, got, e.planted === undefined];
+            """
+        assert pool.run_js(CodemodeJsRequest { code: escape, timeout_ms: 5000u64 })?.value_json == "[\"object\",\"blocked\",true]"
+        let next = pool.run_js(CodemodeJsRequest { code: "return await tools.echo({ ok: 1 });", timeout_ms: 5000u64 })?
+        assert next.value_json == "\"{\\\"ok\\\":1}\""
+    }
+}
+
+test "hostile thrown values fail the program without running in the host or hanging it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, CodemodeTools, NoopTurnControl } {
+        if js_missing() {
+            return
+        }
+        let trap = "{ get stack() { throw new Error('t'); }, get message() { throw new Error('t'); }, toString() { throw new Error('t'); } }"
+        let pool = CodemodePool.new(1u64)
+        defer CodemodePool.close(move pool)
+        // Thrown from the program, from its top level before it starts, and as a result that cannot be encoded.
+        for code in ["throw ${trap};", "}); throw ${trap}; (async () => {", "return { toJSON() { throw 1; }, toString() { throw 1; } };"] {
+            let ran = try pool.run_js(CodemodeJsRequest { code: code.clone(), timeout_ms: 5000u64 })
+            assert ran is .Err(e) && e.message.contains("program failed: ") && !e.message.contains("timed out")
+        }
+        let unread = try pool.run_js(CodemodeJsRequest { code: "throw ${trap};", timeout_ms: 5000u64 })
+        assert unread is .Err(e) && e.message == "program failed: the program threw an unreadable value"
+        let forged = try pool.run_js(CodemodeJsRequest { code: "globalThis.String = () => ({}); throw 1;", timeout_ms: 5000u64 })
+        assert forged is .Err(e) && e.message == "program failed: the program threw an unreadable value"
+        let syntax = try pool.run_js(CodemodeJsRequest { code: "return (;", timeout_ms: 5000u64 })
+        assert syntax is .Err(e) && e.message.contains("SyntaxError")
+        // A rejection nobody awaits is never inspected by the host.
+        assert pool.run_js(CodemodeJsRequest { code: "Promise.reject(${trap}); await tools.echo({}); return 5;", timeout_ms: 5000u64 })?.value_json == "5"
     }
 }

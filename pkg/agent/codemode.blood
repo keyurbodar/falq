@@ -2,7 +2,7 @@
 ///
 /// Two engines share one `CodemodeResult` contract:
 /// 1. `run_codemode_dag` — zero-startup native Blood parallel DAG (`std.tasks.parallel_for`), ~0.03 ms overhead.
-/// 2. `CodemodePool.run_js` / `run_codemode_js` — hardened sandboxed JS (`qjs` -> warm `bun` -> warm `node --permission`)
+/// 2. `CodemodePool.run_js` / `run_codemode_js` — sandboxed JS on warm `node --permission` workers
 ///    with guest-realm `vm.createContext` isolation, warm worker reuse, and parallel `Promise.all` tool dispatch.
 namespace agent
 
@@ -425,8 +425,20 @@ pub fn run_codemode_dag(steps: [CodemodeDagStep]) -> CodemodeResult needs { std.
 /// codeGeneration: { strings: false, wasm: false } })` isolate. All `Proxy`, `Promise`, `Error`,
 /// `console`, `store/load/del`, `text`, and `exit` objects are created INSIDE the guest realm so
 /// zero host-realm references ever enter the sandbox (blocking `constructor.constructor` escapes).
+///
+/// The exception is a refused `import()`: V8 hands out its promise and error itself. `NODE_SANDBOX_FLAGS`
+/// turns off host code generation so that they do not lead to `process`, and the prototypes they reach are
+/// frozen so that a program cannot alter them for the worker's next run.
 pub const CODEMODE_JS_BOOTSTRAP: str = r#"'use strict';
 const vm = require('vm');
+for (const c of [Function, Object, Promise, Error, TypeError]) { Object.freeze(c.prototype); Object.freeze(c); }
+// Reporting these would inspect the guest's value, running its getters in this realm.
+process.on('unhandledRejection', () => {});
+process.on('uncaughtException', () => process.exit(1));
+const noImport = () => { throw new Error('dynamic import is disabled'); };
+// Text from the guest: only a real string is used, since converting anything else would run guest code.
+const guestText = (x, fallback) => typeof x === 'string' ? x : fallback;
+const MAX_ERROR_CHARS = 16384;
 const send = (m) => process.stdout.write(JSON.stringify(m) + '\n');
 const pending = new Map();
 let nextId = 1;
@@ -471,6 +483,10 @@ const GUEST_INIT = `(() => {
     }
     return cat;
   };
+  // The program may have thrown anything, so its getters and conversions run here, in its own realm.
+  const describe = (e) => {
+    try { return String((e && e.stack) || e); } catch (_) { return 'the program threw an unreadable value'; }
+  };
   class ExitSignal { constructor(v) { this.v = v; } }
   Object.defineProperty(globalThis, 'ALL_TOOLS', { get: readCatalog, enumerable: true });
   globalThis.console = Object.freeze({
@@ -491,31 +507,36 @@ const GUEST_INIT = `(() => {
       return (args) => new Promise((resolve, reject) => {
         let encoded = '{}';
         try { encoded = JSON.stringify(args === undefined ? {} : args); } catch (e) { reject(new Error(String(e))); return; }
-        callHost(name, encoded, (val) => resolve(val), (msg) => reject(new Error(msg)));
+        // A host error, such as a stack overflow inside the call, must not reach the program.
+        try { callHost(name, encoded, (val) => resolve(val), (msg) => reject(new Error(msg))); } catch (_) { reject(new Error('tool call failed')); }
       });
     },
   });
-  globalThis.__runUser = async (fn) => {
-    let value = null;
+  // Returned to the host rather than stored on globalThis, where the program could replace or call it.
+  return async (start) => {
     try {
-      const r = await fn();
-      value = r === undefined ? null : r;
-    } catch (e) {
-      if (e instanceof ExitSignal) {
+      let value = null;
+      try {
+        const r = await start()();
+        value = r === undefined ? null : r;
+      } catch (e) {
+        if (!(e instanceof ExitSignal)) {
+          finishHost(false, describe(e));
+          return;
+        }
         value = e.v === undefined ? null : e.v;
-      } else {
-        finishHost(false, String((e && e.stack) || e));
-        return;
       }
+      let valueJson = 'null';
+      try { const s = JSON.stringify(value); if (s !== undefined) valueJson = s; } catch (_) { valueJson = JSON.stringify(String(value)); }
+      const storePlain = {};
+      for (const k of Object.keys(st)) storePlain[k] = st[k];
+      finishHost(true, JSON.stringify({ value_json: valueJson, output: out.join('\\n'), logs, store_json: JSON.stringify(storePlain) }));
+    } catch (e) {
+      finishHost(false, describe(e));
     }
-    let valueJson = 'null';
-    try { const s = JSON.stringify(value); if (s !== undefined) valueJson = s; } catch (_) { valueJson = JSON.stringify(String(value)); }
-    const storePlain = {};
-    for (const k of Object.keys(st)) storePlain[k] = st[k];
-    finishHost(true, JSON.stringify({ value_json: valueJson, output: out.join('\\n'), logs, store_json: JSON.stringify(storePlain) }));
   };
 })();`;
-const GUEST_INIT_SCRIPT = new vm.Script(GUEST_INIT);
+const GUEST_INIT_SCRIPT = new vm.Script(GUEST_INIT, { importModuleDynamically: noImport });
 // The host sends the catalog only when it differs from the one this worker already holds.
 let catalogJson = '[]';
 const run = (id, p) => {
@@ -523,6 +544,11 @@ const run = (id, p) => {
   const ctx = vm.createContext(Object.create(null), { codeGeneration: { strings: false, wasm: false } });
   let done = false;
   let inFlight = 0;
+  const fail = (message) => {
+    if (done) return;
+    done = true;
+    send({ jsonrpc: '2.0', id, error: { code: -32000, message: message.slice(0, MAX_ERROR_CHARS) } });
+  };
   ctx.__callHost = (name, argsJson, onOk, onErr) => {
     if (done) {
       try { onErr('run already finished'); } catch (_) {}
@@ -530,38 +556,42 @@ const run = (id, p) => {
     }
     inFlight++;
     let parsed = {};
-    try { parsed = JSON.parse(String(argsJson)); } catch (_) {}
-    rpcCall('tool.call', { name: String(name), args: parsed }).then(
+    try { parsed = JSON.parse(guestText(argsJson, '{}')); } catch (_) {}
+    rpcCall('tool.call', { name: guestText(name, ''), args: parsed }).then(
       (v) => { inFlight = Math.max(0, inFlight - 1); try { onOk(typeof v === 'string' ? v : JSON.stringify(v)); } catch (_) {} },
       (e) => { inFlight = Math.max(0, inFlight - 1); try { onErr(String((e && e.message) || e)); } catch (_) {} }
     );
   };
   ctx.__finishHost = (ok, payload) => {
     if (done) return;
-    done = true;
-    if (ok) {
-      try {
-        const res = JSON.parse(String(payload));
-        res.pending_calls = inFlight;
-        send({ jsonrpc: '2.0', id, result: res });
-      } catch (e) {
-        send({ jsonrpc: '2.0', id, error: { code: -32000, message: String(e) } });
-      }
-    } else {
-      send({ jsonrpc: '2.0', id, error: { code: -32000, message: String(payload) } });
+    if (ok !== true) {
+      fail(guestText(payload, 'the program threw an unreadable value'));
+      return;
+    }
+    try {
+      const res = JSON.parse(guestText(payload, ''));
+      res.pending_calls = inFlight;
+      done = true;
+      send({ jsonrpc: '2.0', id, result: res });
+    } catch (_) {
+      fail('the program returned a malformed result');
     }
   };
   ctx.__storeInit = JSON.stringify((p.store && typeof p.store === 'object' && !Array.isArray(p.store)) ? p.store : {});
   ctx.__catalogInit = catalogJson;
+  let script;
   try {
-    GUEST_INIT_SCRIPT.runInContext(ctx);
-    const runner = vm.runInContext('(async () => {\n' + String(p.code || '') + '\n})', ctx);
-    ctx.__runUser(runner);
+    script = new vm.Script('(async () => {\n' + String(p.code || '') + '\n})', { importModuleDynamically: noImport });
   } catch (e) {
-    if (!done) {
-      done = true;
-      send({ jsonrpc: '2.0', id, error: { code: -32000, message: String((e && e.stack) || e) } });
-    }
+    // Only compiled, not run: this is Node's own SyntaxError.
+    fail(String(e));
+    return;
+  }
+  try {
+    // The program's top level runs inside the guest runner, so whatever it throws is caught and read there.
+    GUEST_INIT_SCRIPT.runInContext(ctx)(() => script.runInContext(ctx));
+  } catch (_) {
+    fail('the program could not be started');
   }
 };
 let buf = '';
@@ -663,20 +693,8 @@ while (true) {
 }
 "#
 
-@derive(std.Json)
-priv struct CodemodeToolCallWire {
-    pub name: str = ""
-    pub args: std.json.Value = .Null
-}
-
-@derive(std.Json)
-priv struct CodemodeRunWire {
-    pub value_json: str = "null"
-    pub output: str = ""
-    pub logs: Vec<str> = []
-    pub store_json: str = "{}"
-    pub pending_calls: u64 = 0u64
-}
+/// Denies the worker files, the network, child processes and threads, and host-side `eval`.
+priv const NODE_SANDBOX_FLAGS: [str; 2] = ["--permission", "--disallow-code-generation-from-strings"]
 
 priv fn probe_binary(cmd: str) -> Option<str> needs { std.sys.Process } {
     let probe = std.sys.Command {
@@ -698,10 +716,14 @@ priv fn probe_binary(cmd: str) -> Option<str> needs { std.sys.Process } {
     .None
 }
 
+priv fn node_sandbox_args(script: str) -> Vec<str> {
+    [NODE_SANDBOX_FLAGS[0].clone(), NODE_SANDBOX_FLAGS[1].clone(), "-e", script.clone()]
+}
+
 priv fn probe_node_permission(node_path: str) -> bool needs { std.sys.Process } {
     let probe = std.sys.Command {
         program: node_path.clone(),
-        args: ["--permission", "-e", ""],
+        args: node_sandbox_args(""),
         cwd: "",
         stdout: .Capture,
         stderr: .Capture,
@@ -718,17 +740,26 @@ priv fn build_runtime_path(program: str) -> str {
     if dir.is_empty() { CODEMODE_BASE_PATH.clone() } else { "${dir}:${CODEMODE_BASE_PATH}" }
 }
 
-/// Detects the best available hardened JS engine: `bun` -> `node` (with `--permission` when supported).
+/// The JS engine code mode runs on: `node` when it supports `--permission`. Any other engine leaves the program with
+/// this process's file and network access, so `bun`, then an older `node`, is used only with `allow_unsandboxed`.
 /// Stock `qjs --module` is intentionally skipped because it exposes `import('os')` / `import('std')`.
-pub fn detect_js_runtime() -> CodemodeRuntimeInfo needs { std.sys.Process } fails { ToolError } {
-    if probe_binary("bun") is .Some(p) {
+pub fn detect_js_runtime(allow_unsandboxed: bool = false) -> CodemodeRuntimeInfo needs { std.sys.Process } fails { ToolError } {
+    let node = probe_binary("node")
+    if node is .Some(p) && probe_node_permission(p) {
+        return CodemodeRuntimeInfo { kind: .Node, program: p.clone(), path_env: build_runtime_path(p), node_permission_flag: true }
+    }
+    let bun = probe_binary("bun")
+    if bun is .None && node is .None {
+        fail codemode_error("code mode needs node with --permission support on PATH; node is not installed")
+    }
+    if !allow_unsandboxed {
+        fail codemode_error("code mode needs node with --permission support on PATH; the installed runtime cannot sandbox a program (set allow_unsandboxed to run it anyway)")
+    }
+    if bun is .Some(p) {
         return CodemodeRuntimeInfo { kind: .Bun, program: p.clone(), path_env: build_runtime_path(p) }
     }
-    if probe_binary("node") is .Some(p) {
-        let perm = probe_node_permission(p)
-        return CodemodeRuntimeInfo { kind: .Node, program: p.clone(), path_env: build_runtime_path(p), node_permission_flag: perm }
-    }
-    fail codemode_error("code mode needs bun or node on PATH; neither is installed")
+    let program = node ?? ""
+    CodemodeRuntimeInfo { kind: .Node, program: program.clone(), path_env: build_runtime_path(program) }
 }
 
 priv fn spawn_codemode_worker(rt: CodemodeRuntimeInfo) -> StdioRpc needs { std.sys.Process } fails { ToolError } {
@@ -736,7 +767,7 @@ priv fn spawn_codemode_worker(rt: CodemodeRuntimeInfo) -> StdioRpc needs { std.s
         .QuickJs => ["--module", "-e", CODEMODE_QJS_BOOTSTRAP]
         .Bun => ["-e", CODEMODE_JS_BOOTSTRAP]
         .Node => if rt.node_permission_flag {
-            ["--permission", "-e", CODEMODE_JS_BOOTSTRAP]
+            node_sandbox_args(CODEMODE_JS_BOOTSTRAP)
         } else {
             ["-e", CODEMODE_JS_BOOTSTRAP]
         }
@@ -797,19 +828,16 @@ priv struct ToolRpcOutcome {
     priv duration_ms: i64
 }
 
+/// A call without a readable name keeps an empty one, which [[answer_tool_batch]] refuses.
 priv fn decode_tool_rpc(req: jsonrpc.Request, seq: u64) -> DecodedToolRpc {
-    let wire = try {
-        std.json.decode<CodemodeToolCallWire>(req.params ?? "{}")?
+    let params = req.params ?? "{}"
+    let (name, args_json) = try {
+        let a = parse_tool_args_object(CODEMODE_TOOL, params)?
+        (arg_str(a, "name")?, arg_raw_json(a, "args", "{}")?)
     } catch {
-        std.json.Bad { .. } => CodemodeToolCallWire {}
+        ToolError { .. } => ("", "{}")
     }
-    let args_json = if wire.args.is_null() { "{}" } else { wire.args.encode() }
-    DecodedToolRpc {
-        req_id: req.id.clone(),
-        seq: seq,
-        name: wire.name.clone(),
-        args_json: args_json,
-    }
+    DecodedToolRpc { req_id: req.id.clone(), seq: seq, name: name, args_json: args_json }
 }
 
 priv fn exec_one_tool_rpc(item: DecodedToolRpc) -> ToolRpcOutcome needs { std.sys.Clock, ToolRunner } {
@@ -899,16 +927,17 @@ priv fn answer_tool_batch(
 /// Turns the program's answer into a result, cutting output and logs to the byte cap.
 /// Returns `(result, reusable)` where `reusable` is false if the guest left dangling in-flight calls.
 priv fn codemode_finish(raw: str, calls: Vec<CodemodeCallRecord>) -> (CodemodeResult, bool) fails { ToolError } {
-    let wire = try {
-        std.json.decode<CodemodeRunWire>(raw)?
+    let (full_value, full_output, all_logs, store_json, pending_calls) = try {
+        let a = parse_tool_args_object(CODEMODE_TOOL, raw)?
+        (arg_str(a, "value_json", "null")?, arg_str(a, "output")?, arg_str_vec(a, "logs")?, arg_str(a, "store_json", "{}")?, arg_u64(a, "pending_calls")?)
     } catch {
-        std.json.Bad { .. } => fail codemode_error("the program sent a malformed result")
+        ToolError { .. } => fail codemode_error("the program sent a malformed result")
     }
-    let (output, cut) = cap_text(wire.output, MAX_CODEMODE_OUTPUT_BYTES)
+    let (output, cut) = cap_text(full_output, MAX_CODEMODE_OUTPUT_BYTES)
     let truncated = cut
     let room = MAX_CODEMODE_OUTPUT_BYTES
     let logs: Vec<str> = []
-    for line in wire.logs {
+    for line in all_logs {
         if room == 0u64 {
             truncated = true
             break
@@ -920,10 +949,10 @@ priv fn codemode_finish(raw: str, calls: Vec<CodemodeCallRecord>) -> (CodemodeRe
         room -= kept.len()
         logs.push(move kept)
     }
-    let (value_json, value_cut) = if wire.value_json.len() > MAX_CODEMODE_OUTPUT_BYTES {
+    let (value_json, value_cut) = if full_value.len() > MAX_CODEMODE_OUTPUT_BYTES {
         (std.json.encode<str>("[value over ${MAX_CODEMODE_OUTPUT_BYTES} bytes dropped]"), true)
     } else {
-        (wire.value_json.clone(), false)
+        (full_value, false)
     }
     (CodemodeResult {
         value_json: value_json,
@@ -931,8 +960,8 @@ priv fn codemode_finish(raw: str, calls: Vec<CodemodeCallRecord>) -> (CodemodeRe
         logs: logs,
         truncated: truncated || value_cut,
         calls: calls.clone(),
-        store_json: wire.store_json.clone(),
-    }, wire.pending_calls == 0u64)
+        store_json: store_json,
+    }, pending_calls == 0u64)
 }
 
 /// Sends the program and serves its tool calls (batching `Promise.all` read-only calls in parallel)
@@ -1015,11 +1044,12 @@ priv fn drive_codemode_js(
 }
 
 /// One-shot execution (cold spawn, killed on exit). Prefer `CodemodePool.run_js` for warm <1 ms reuse.
-pub fn run_codemode_js(req: CodemodeJsRequest) -> CodemodeResult needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock, ToolRunner, TurnControl } fails { ToolError } {
+/// `allow_unsandboxed` is as in [[detect_js_runtime]].
+pub fn run_codemode_js(req: CodemodeJsRequest, allow_unsandboxed: bool = false) -> CodemodeResult needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock, ToolRunner, TurnControl } fails { ToolError } {
     if TurnControl.is_cancelled() {
         fail codemode_error(CANCELLED_TOOL_OUTPUT)
     }
-    let rt = detect_js_runtime()?
+    let rt = detect_js_runtime(allow_unsandboxed)?
     let asked = if req.timeout_ms == 0u64 { DEFAULT_CODEMODE_TIMEOUT_MS } else { req.timeout_ms }
     let budget_ms = std.num.min<u64>(asked, MAX_CODEMODE_TIMEOUT_MS)
     let rpc = spawn_codemode_worker(rt)?
@@ -1047,6 +1077,7 @@ priv struct SerializedCatalog {
 
 priv linear struct CodemodePoolState {
     priv max_idle: u64
+    priv allow_unsandboxed: bool = false
     priv runtime: Option<CodemodeRuntimeInfo> = .None
     priv idle: Vec<PooledWorker>
     priv total_runs: u64 = 0u64
@@ -1064,10 +1095,12 @@ pub linear struct CodemodePool {
     priv inner: std.sync.Shared<std.sync.Mutex<CodemodePoolState>>
 }
 
-pub fn CodemodePool.new(max_idle: u64 = DEFAULT_CODEMODE_POOL_IDLE) -> CodemodePool {
+/// `allow_unsandboxed` is as in [[detect_js_runtime]].
+pub fn CodemodePool.new(max_idle: u64 = DEFAULT_CODEMODE_POOL_IDLE, allow_unsandboxed: bool = false) -> CodemodePool {
     CodemodePool {
         inner: std.sync.Shared.new_mutex<CodemodePoolState>(CodemodePoolState {
             max_idle: max_idle,
+            allow_unsandboxed: allow_unsandboxed,
             idle: Vec.new_linear<PooledWorker>(),
         }),
     }
@@ -1147,13 +1180,13 @@ priv fn CodemodePool.checkout(p: CodemodePool) -> PooledWorker needs { std.sys.P
     if move popped is .Some(w) {
         return move w
     }
-    let cached_rt: Option<CodemodeRuntimeInfo> = std.sync.Shared.with_mutex<CodemodePoolState, Option<CodemodeRuntimeInfo>>(p.inner) { mut st =>
-        st.runtime.clone()
+    let (cached_rt, allow_unsandboxed) = std.sync.Shared.with_mutex<CodemodePoolState, (Option<CodemodeRuntimeInfo>, bool)>(p.inner) { mut st =>
+        (st.runtime.clone(), st.allow_unsandboxed)
     }
     let rt = match cached_rt {
         .Some(r) => r
         .None => {
-            let detected = detect_js_runtime()?
+            let detected = detect_js_runtime(allow_unsandboxed)?
             std.sync.Shared.with_mutex<CodemodePoolState, ()>(p.inner) { mut st =>
                 if st.runtime is .None {
                     st.runtime = .Some(detected.clone())

@@ -1,68 +1,124 @@
 /// Built-in native Blood tools for `adk-blood` (`read_file`, `write_file`, `edit_file`, `bash`, `glob`, `grep`, `unified_diff`).
 namespace agent
 
-priv fn check_args_object(tool: str, c: std.json.Cursor) fails { ToolError } {
-    let ok = try {
-        c.kind()? is .Object
+/// The argument object of one tool call, read in place without building a DOM. It borrows the call's
+/// `args_json`. `tool` names the tool in the errors.
+pub struct ToolArgsCursor {
+    pub tool: str
+    pub cursor: std.json.Cursor
+}
+
+priv fn arg_error(a: ToolArgsCursor, detail: str) -> ToolError {
+    ToolError { tool: a.tool.clone(), message: "invalid json args: ${detail}" }
+}
+
+/// Opens `args_json` as the arguments of `tool`; an empty string counts as `{}`. Fails unless the whole text is
+/// one valid JSON object.
+pub fn parse_tool_args_object(tool: str, args_json: str) -> ToolArgsCursor fails { ToolError } {
+    let src: view str = if args_json.trim_view().is_empty() { "{}" } else { args_json }
+    let c = std.json.Cursor.new(src)
+    let is_object = try {
+        let rest = c
+        rest.skip_value()?
+        rest.at_end() && c.kind()? is .Object
     } catch {
-        std.json.Bad { .. } => false
+        std.json.Bad { .. } => fail ToolError { tool: tool.clone(), message: "invalid json args" }
     }
-    if !ok {
-        fail ToolError { tool: tool.clone(), message: "invalid json args" }
+    if !is_object {
+        fail ToolError { tool: tool.clone(), message: "invalid json args: expected an object" }
+    }
+    ToolArgsCursor { tool: tool.clone(), cursor: c }
+}
+
+/// The argument `key`; `.None` when it is absent or null.
+priv fn arg_cursor(a: ToolArgsCursor, key: str) -> Option<std.json.Cursor> fails { ToolError } {
+    try {
+        let .Some(v) = a.cursor.opt_field(key)? else { return .None }
+        if v.kind()? is .Null { .None } else { .Some(v) }
+    } catch {
+        std.json.Bad { .. } => fail arg_error(a, "'${key}' is malformed")
     }
 }
 
-priv fn arg_req_str(c: std.json.Cursor, tool: str, key: str) -> str fails { ToolError } {
+pub fn arg_str(a: ToolArgsCursor, key: str, default: str = "") -> str fails { ToolError } {
+    let .Some(v) = arg_cursor(a, key)? else { return default.clone() }
     try {
-        let .Some(v) = c.opt_field(key)? else {
-            fail ToolError { tool: tool.clone(), message: "invalid json args: missing ${key}" }
-        }
         v.as_str()?
     } catch {
-        ToolError { tool: t, message } => fail ToolError { tool: t, message: message }
-        std.json.Bad { .. } => fail ToolError { tool: tool.clone(), message: "invalid json args" }
+        std.json.Bad { .. } => fail arg_error(a, "'${key}' must be a string")
     }
 }
 
-priv fn arg_str(c: std.json.Cursor, tool: str, key: str, default_val: str) -> str fails { ToolError } {
-    try {
-        match c.opt_field(key)? {
-            .Some(v) => match v.kind()? {
-                .Null => default_val.clone()
-                _ => v.as_str()?
-            }
-            .None => default_val.clone()
-        }
-    } catch {
-        std.json.Bad { .. } => fail ToolError { tool: tool.clone(), message: "invalid json args" }
+pub fn arg_req_str(a: ToolArgsCursor, key: str) -> str fails { ToolError } {
+    if arg_cursor(a, key)? is .None {
+        fail arg_error(a, "'${key}' is required")
     }
+    arg_str(a, key)?
 }
 
-priv fn arg_u64(c: std.json.Cursor, tool: str, key: str, default_val: u64) -> u64 fails { ToolError } {
-    try {
-        match c.opt_field(key)? {
-            .Some(v) => match v.kind()? {
-                .Null => default_val
-                _ => v.as_u64()?
-            }
-            .None => default_val
-        }
-    } catch {
-        std.json.Bad { .. } => fail ToolError { tool: tool.clone(), message: "invalid json args" }
+/// Models sometimes quote a boolean, so `"true"` reads as `true`.
+pub fn arg_bool(a: ToolArgsCursor, key: str, default: bool = false) -> bool fails { ToolError } {
+    let .Some(v) = arg_cursor(a, key)? else { return default }
+    if (try v.as_bool()) is .Ok(b) {
+        return b
     }
+    let quoted = (try v.as_str()).ok() ?? ""
+    if quoted != "true" && quoted != "false" {
+        fail arg_error(a, "'${key}' must be a boolean")
+    }
+    quoted == "true"
 }
 
-priv fn arg_bool(c: std.json.Cursor, tool: str, key: str, default_val: bool) -> bool fails { ToolError } {
+/// Models sometimes quote a number, so `"10"` reads as `10`.
+pub fn arg_u64(a: ToolArgsCursor, key: str, default: u64 = 0u64) -> u64 fails { ToolError } {
+    let .Some(v) = arg_cursor(a, key)? else { return default }
+    if (try v.as_u64()) is .Ok(n) {
+        return n
+    }
+    let quoted = (try v.as_str()).ok() ?? ""
+    let parsed: Option<u64> = try std.num.parse_u64(quoted.trim())
+    let .Some(n) = parsed else {
+        fail arg_error(a, "'${key}' must be a non-negative integer")
+    }
+    n
+}
+
+/// As [[arg_u64]], for a number that may be negative.
+pub fn arg_i64(a: ToolArgsCursor, key: str, default: i64 = 0i64) -> i64 fails { ToolError } {
+    let .Some(v) = arg_cursor(a, key)? else { return default }
+    if (try v.as_i64()) is .Ok(n) {
+        return n
+    }
+    let quoted = (try v.as_str()).ok() ?? ""
+    let parsed: Option<i64> = try std.num.parse_i64(quoted.trim())
+    let .Some(n) = parsed else {
+        fail arg_error(a, "'${key}' must be an integer")
+    }
+    n
+}
+
+/// Empty when the argument is absent or null.
+pub fn arg_str_vec(a: ToolArgsCursor, key: str) -> Vec<str> fails { ToolError } {
+    let out: Vec<str> = []
+    let .Some(v) = arg_cursor(a, key)? else { return out }
     try {
-        match c.opt_field(key)? {
-            .Some(v) => match v.kind()? {
-                .Null => default_val
-                _ => v.as_bool()?
-            }
-            .None => default_val
+        while v.next_elem()? is .Some(item) {
+            out.push(item.as_str()?)
         }
     } catch {
-        std.json.Bad { .. } => fail ToolError { tool: tool.clone(), message: "invalid json args" }
+        std.json.Bad { .. } => fail arg_error(a, "'${key}' must be an array of strings")
+    }
+    out
+}
+
+/// The JSON text of an argument, for a nested object or array the caller decodes.
+pub fn arg_raw_json(a: ToolArgsCursor, key: str, default: str = "null") -> str fails { ToolError } {
+    let .Some(v) = arg_cursor(a, key)? else { return default.clone() }
+    try {
+        std.text.from_utf8_slice(v.raw()?)?
+    } catch {
+        std.json.Bad { .. } => fail arg_error(a, "'${key}' is malformed")
+        std.Malformed { .. } => fail arg_error(a, "'${key}' is not valid utf-8")
     }
 }
 
@@ -196,20 +252,18 @@ pub fn clamp_tool_timeout(requested_ms: u64, default_ms: u64 = 120000u64, max_ms
     std.num.min(if requested_ms == 0u64 { default_ms } else { requested_ms }, max_ms)
 }
 
-/// Static shell wrapper that replaces `/bin/sh` with a clean environment holding only the
-/// allowlisted variables from [[safe_child_env_keys]], with zero per-call string building.
-priv const SANITIZED_SHELL_SCRIPT: str = "exec /usr/bin/env -i $${HOME+\"HOME=$$HOME\"} $${PATH+\"PATH=$$PATH\"} $${USER+\"USER=$$USER\"} $${LOGNAME+\"LOGNAME=$$LOGNAME\"} $${SHELL+\"SHELL=$$SHELL\"} $${TERM+\"TERM=$$TERM\"} $${LANG+\"LANG=$$LANG\"} $${LC_ALL+\"LC_ALL=$$LC_ALL\"} $${LC_CTYPE+\"LC_CTYPE=$$LC_CTYPE\"} $${TMPDIR+\"TMPDIR=$$TMPDIR\"} $${XDG_RUNTIME_DIR+\"XDG_RUNTIME_DIR=$$XDG_RUNTIME_DIR\"} $${XDG_CONFIG_HOME+\"XDG_CONFIG_HOME=$$XDG_CONFIG_HOME\"} $${XDG_DATA_HOME+\"XDG_DATA_HOME=$$XDG_DATA_HOME\"} $${XDG_CACHE_HOME+\"XDG_CACHE_HOME=$$XDG_CACHE_HOME\"} $${NO_COLOR+\"NO_COLOR=$$NO_COLOR\"} $${COLORTERM+\"COLORTERM=$$COLORTERM\"} $${EDITOR+\"EDITOR=$$EDITOR\"} $${VISUAL+\"VISUAL=$$VISUAL\"} /bin/sh \"$$@\""
-
-priv fn shell_env_keys() -> Vec<str> {
-    safe_child_env_keys()
-}
-
 /// Arguments for `/bin/sh` that replace it with a fresh `/bin/sh` run on `args`, whose environment holds only the
-/// allowlisted variables of `sanitized_child_env`.
+/// inherited variables named by [[safe_child_env_keys]]. For callers with no captured environment to hand to
+/// [[merge_child_env]].
 priv fn sanitized_shell_args(args: [str]) -> Vec<str> {
+    let script = "exec /usr/bin/env -i"
+    for key in safe_child_env_keys() {
+        script.push(" $${${key}+\"${key}=$$${key}\"}")
+    }
+    script.push(" /bin/sh \"$$@\"")
     let out: Vec<str> = Vec.with_capacity(3u64 + args.len())
     out.push("-c")
-    out.push(SANITIZED_SHELL_SCRIPT.clone())
+    out.push(move script)
     out.push("sh")
     for a in args {
         out.push(a.clone())
@@ -217,22 +271,19 @@ priv fn sanitized_shell_args(args: [str]) -> Vec<str> {
     out
 }
 
-/// 32 random hex digits from the kernel's generator.
-priv fn random_hex_name() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open("/dev/urandom", .Read)?
-    defer std.sys.Fs.close_quiet(move fd)
-    let raw = std.bytes.Bytes.with_capacity(16u64)
-    while raw.len() < 16u64 {
-        if std.sys.Fs.read_some_max(fd, mut raw, 16u64 - raw.len())? == 0u64 {
-            fail std.sys.IoError { kind: .Other { code: 0i32 }, path: "/dev/urandom" }
-        }
+/// 32 random hex digits.
+priv fn random_hex_name() -> str needs { std.sys.Random } fails { std.sys.IoError } {
+    let raw = try {
+        std.sys.Random.bytes(16u64)?
+    } catch {
+        std.os.Errno { .. } => fail std.sys.IoError { kind: .Other { code: 0i32 }, path: "std.sys.Random" }
     }
     std.enc.hex_str(raw.view_of())
 }
 
 /// Writes `text` to a new file only this user can read, in a new directory only this user can enter. Creating both
 /// fails if the name exists, so a planted file or symlink is never followed.
-priv fn write_private_spill(text: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn write_private_spill(text: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
     let dir = "/tmp/falq-bash-${random_hex_name()?}"
     std.sys.Fs.create_dir_mode(dir, 448u32)?
     let path = "${dir}/${random_hex_name()?}.log"
@@ -243,7 +294,7 @@ priv fn write_private_spill(text: str) -> str needs { std.sys.Fs } fails { std.s
 }
 
 /// Spills oversized output (> 64 KiB) to a private temp file and returns a truncated preview with the path.
-priv fn cap_or_spill_bash_output(combined: str) -> str needs { std.sys.Fs } {
+priv fn cap_or_spill_bash_output(combined: str) -> str needs { std.sys.Fs, std.sys.Random } {
     if combined.len() <= BASH_SPILL_THRESHOLD {
         return combined.clone()
     }
@@ -255,13 +306,15 @@ priv fn cap_or_spill_bash_output(combined: str) -> str needs { std.sys.Fs } {
 }
 
 /// Runs a shell command with live line-by-line `ToolOutputDelta` streaming, mid-command abort via
-/// `TurnControl` / `EventSink`, and automatic spill-to-file for outputs over 64 KiB.
+/// `TurnControl` / `EventSink`, and automatic spill-to-file for outputs over 64 KiB. The shell gets only the
+/// allowlisted variables of `base_env`, normally a `sanitized_child_env()` captured at startup, and a default `PATH`.
 pub fn run_bash_streaming(
     call_id: str,
     command: str,
     cwd: str,
     timeout_ms: u64,
-) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, EventSink, TurnControl } fails { ToolError } {
+    base_env: Vec<str> = [],
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, EventSink, TurnControl } fails { ToolError } {
     let verdict = classify_bash_command(command)
     if verdict.risk == .Destructive {
         fail ToolError { tool: "bash", message: "blocked by bash_guard: ${verdict.reason}" }
@@ -272,8 +325,9 @@ pub fn run_bash_streaming(
         std.sys.spawn_io(
             std.sys.Command {
                 program: "/bin/sh",
-                args: sanitized_shell_args(["-c", command.clone()]),
+                args: ["-c", command.clone()],
                 cwd: cwd.clone(),
+                env: .Some(merge_child_env(base_env, [])),
                 stdout: .Capture,
                 stderr: .Capture,
                 timeout_ns: budget_ns * 2u64,
@@ -377,7 +431,9 @@ pub fn run_bash_streaming(
     }
 }
 
-pub fn run_bash(command: str, cwd: str, timeout_ms: u64) -> str needs { std.sys.Process } fails { ToolError } {
+/// Runs a shell command to completion. The shell gets the allowlisted variables of `base_env`; without one it keeps
+/// the allowlisted variables it inherits, which `falq-node` supplies by wrapping `std.sys.Process`.
+pub fn run_bash(command: str, cwd: str, timeout_ms: u64, base_env: Vec<str> = []) -> str needs { std.sys.Process } fails { ToolError } {
     let verdict = classify_bash_command(command)
     if verdict.risk == .Destructive {
         fail ToolError { tool: "bash", message: "blocked by bash_guard: ${verdict.reason}" }
@@ -385,8 +441,9 @@ pub fn run_bash(command: str, cwd: str, timeout_ms: u64) -> str needs { std.sys.
     let budget_ms = clamp_tool_timeout(timeout_ms)
     let cmd = std.sys.Command {
         program: "/bin/sh",
-        args: sanitized_shell_args(["-c", command.clone()]),
+        args: if base_env.is_empty() { sanitized_shell_args(["-c", command.clone()]) } else { ["-c", command.clone()] },
         cwd: cwd.clone(),
+        env: if base_env.is_empty() { .None } else { .Some(merge_child_env(base_env, [])) },
         stdout: .Capture,
         stderr: .Capture,
         timeout_ns: budget_ms * 1000000u64,
@@ -494,24 +551,23 @@ pub fn read_file(
 }
 
 pub fn execute_fs_tool(call: ToolCall) -> str needs { std.sys.Fs } fails { ToolError } {
-    let c = std.json.Cursor.new(std.bytes.of_str(call.args_json))
     if call.name == "read_file" {
-        check_args_object("read_file", c)?
-        let path = arg_req_str(c, "read_file", "path")?
-        let offset = arg_u64(c, "read_file", "offset", 0u64)?
-        let limit = arg_u64(c, "read_file", "limit", 0u64)?
-        let tail = arg_u64(c, "read_file", "tail", 0u64)?
+        let a = parse_tool_args_object(call.name, call.args_json)?
+        let path = arg_req_str(a, "path")?
+        let offset = arg_u64(a, "offset", 0u64)?
+        let limit = arg_u64(a, "limit", 0u64)?
+        let tail = arg_u64(a, "tail", 0u64)?
         return read_file(path, offset, limit, tail)?
     }
     if call.name == "write_file" {
-        check_args_object("write_file", c)?
-        let path = arg_req_str(c, "write_file", "path")?
-        let content = arg_req_str(c, "write_file", "content")?
-        let force = arg_bool(c, "write_file", "force", false)?
-        if !force {
+        let a = parse_tool_args_object(call.name, call.args_json)?
+        let path = arg_req_str(a, "path")?
+        let content = arg_req_str(a, "content")?
+        let allow_generated = arg_bool(a, "allow_generated")?
+        if !allow_generated {
             let existing = (try std.sys.Fs.read_text(path)).ok() ?? ""
             if check_generated_file(path, existing) is .Some(why) {
-                fail ToolError { tool: "write_file", message: "refused to overwrite generated/lockfile '${path}': ${why} (set force: true to override)" }
+                fail ToolError { tool: "write_file", message: "refused to overwrite generated/lockfile '${path}': ${why} (set allow_generated: true to override)" }
             }
         }
         try {
@@ -522,21 +578,21 @@ pub fn execute_fs_tool(call: ToolCall) -> str needs { std.sys.Fs } fails { ToolE
         return "ok"
     }
     if call.name == "edit_file" {
-        check_args_object("edit_file", c)?
-        let path = arg_req_str(c, "edit_file", "path")?
-        let old_str = arg_req_str(c, "edit_file", "old_str")?
-        let new_str = arg_req_str(c, "edit_file", "new_str")?
-        let replace_all = arg_bool(c, "edit_file", "replace_all", false)?
-        let force = arg_bool(c, "edit_file", "force", false)?
+        let a = parse_tool_args_object(call.name, call.args_json)?
+        let path = arg_req_str(a, "path")?
+        let old_str = arg_req_str(a, "old_str")?
+        let new_str = arg_req_str(a, "new_str")?
+        let replace_all = arg_bool(a, "replace_all", false)?
+        let allow_generated = arg_bool(a, "allow_generated")?
         let before = try {
             std.sys.Fs.read_text(path)?
         } catch {
             std.sys.IoError { .. } => fail ToolError { tool: "edit_file", message: "failed to read file" }
             std.Malformed { .. } => fail ToolError { tool: "edit_file", message: "file is not valid utf-8" }
         }
-        if !force {
+        if !allow_generated {
             if check_generated_file(path, before) is .Some(why) {
-                fail ToolError { tool: "edit_file", message: "refused to edit generated/lockfile '${path}': ${why} (set force: true to override)" }
+                fail ToolError { tool: "edit_file", message: "refused to edit generated/lockfile '${path}': ${why} (set allow_generated: true to override)" }
             }
         }
         let edited = apply_fuzzy_edit(before, old_str, new_str, replace_all)?
@@ -557,10 +613,10 @@ pub fn execute_fs_tool(call: ToolCall) -> str needs { std.sys.Fs } fails { ToolE
         return diff
     }
     if call.name == "fuzzy_find" {
-        check_args_object("fuzzy_find", c)?
-        let dir = arg_str(c, "fuzzy_find", "dir", ".")?
-        let query = arg_req_str(c, "fuzzy_find", "query")?
-        let limit = arg_u64(c, "fuzzy_find", "limit", 25u64)?
+        let a = parse_tool_args_object(call.name, call.args_json)?
+        let dir = arg_str(a, "dir", ".")?
+        let query = arg_req_str(a, "query")?
+        let limit = arg_u64(a, "limit", 25u64)?
         let hits = run_fuzzy_find(dir, query, limit)
         return std.text.join(hits, "\n")
     }
@@ -568,31 +624,31 @@ pub fn execute_fs_tool(call: ToolCall) -> str needs { std.sys.Fs } fails { ToolE
         let dir = "."
         let pattern = ""
         let max_results = 200u64
-        if (try check_args_object("glob", c)) is .Ok(_) {
-            dir = (try arg_str(c, "glob", "dir", ".")).ok() ?? "."
-            pattern = (try arg_str(c, "glob", "pattern", "")).ok() ?? ""
-            max_results = (try arg_u64(c, "glob", "max_results", 200u64)).ok() ?? 200u64
+        if (try parse_tool_args_object("glob", call.args_json)) is .Ok(a) {
+            dir = (try arg_str(a, "dir", ".")).ok() ?? "."
+            pattern = (try arg_str(a, "pattern", "")).ok() ?? ""
+            max_results = (try arg_u64(a, "max_results", 200u64)).ok() ?? 200u64
         }
         let files = run_glob(dir, pattern, max_results)
         return std.text.join(files, "\n")
     }
     if call.name == "grep" {
-        check_args_object("grep", c)?
-        let dir = arg_str(c, "grep", "dir", ".")?
-        let pattern = arg_req_str(c, "grep", "pattern")?
-        let max_matches = arg_u64(c, "grep", "max_matches", 100u64)?
+        let a = parse_tool_args_object(call.name, call.args_json)?
+        let dir = arg_str(a, "dir", ".")?
+        let pattern = arg_req_str(a, "pattern")?
+        let max_matches = arg_u64(a, "max_matches", 100u64)?
         let hits = run_grep(dir, pattern, max_matches)?
         return std.text.join(hits, "\n")
     }
     if call.name == "unified_diff" {
-        check_args_object("unified_diff", c)?
-        let a = arg_req_str(c, "unified_diff", "a")?
-        let b = arg_req_str(c, "unified_diff", "b")?
-        let label_a = arg_str(c, "unified_diff", "label_a", "a")?
-        let label_b = arg_str(c, "unified_diff", "label_b", "b")?
+        let a = parse_tool_args_object(call.name, call.args_json)?
+        let before = arg_req_str(a, "a")?
+        let after = arg_req_str(a, "b")?
+        let label_a = arg_str(a, "label_a", "a")?
+        let label_b = arg_str(a, "label_b", "b")?
         return store.unified_diff(store.DiffInput {
-            a: a,
-            b: b,
+            a: before,
+            b: after,
             label_a: label_a,
             label_b: label_b,
         })
@@ -600,14 +656,14 @@ pub fn execute_fs_tool(call: ToolCall) -> str needs { std.sys.Fs } fails { ToolE
     fail ToolError { tool: call.name.clone(), message: "unknown tool" }
 }
 
-pub fn execute_agent_tool(call: ToolCall) -> str needs { std.sys.Fs, std.sys.Process } fails { ToolError } {
+/// `base_env` is the environment `bash` starts from, as in [[run_bash]].
+pub fn execute_agent_tool(call: ToolCall, base_env: Vec<str> = []) -> str needs { std.sys.Fs, std.sys.Process } fails { ToolError } {
     if call.name == "bash" {
-        let c = std.json.Cursor.new(std.bytes.of_str(call.args_json))
-        check_args_object("bash", c)?
-        let command = arg_req_str(c, "bash", "command")?
-        let cwd = arg_str(c, "bash", "cwd", "")?
-        let timeout_ms = arg_u64(c, "bash", "timeout_ms", 15000u64)?
-        return run_bash(command, cwd, timeout_ms)?
+        let a = parse_tool_args_object(call.name, call.args_json)?
+        let command = arg_req_str(a, "command")?
+        let cwd = arg_str(a, "cwd", "")?
+        let timeout_ms = arg_u64(a, "timeout_ms", 15000u64)?
+        return run_bash(command, cwd, timeout_ms, base_env)?
     }
     execute_fs_tool(call)?
 }

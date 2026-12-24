@@ -53,16 +53,26 @@ pub fn plugin_subscribes_hook(p: PluginManifest, event_name: str) -> bool {
     false
 }
 
-pub fn exec_plugin_entrypoint(entrypoint: str, payload_json: str, timeout_ms: u64) -> str needs { std.sys.Process } fails { CommandError } {
+/// Runs a plugin command with `payload_json` in `FALQ_PAYLOAD`. Its environment is the allowlisted part of `base_env`,
+/// then `extra_env`: `KEY=VALUE` entries such as the plugin's own vault values, which no allowlist filters.
+pub fn exec_plugin_entrypoint(
+    entrypoint: str,
+    payload_json: str,
+    timeout_ms: u64,
+    base_env: Vec<str> = [],
+    extra_env: Vec<str> = [],
+) -> str needs { std.sys.Process } fails { CommandError } {
     if entrypoint.is_empty() {
         return "ok"
     }
     let budget_ms = if timeout_ms == 0u64 { 10000u64 } else { timeout_ms }
+    let overrides = extra_env.clone()
+    overrides.push("FALQ_PAYLOAD=${payload_json}")
     let cmd = std.sys.Command {
         program: "/bin/sh",
         args: ["-c", entrypoint.clone()],
         cwd: "",
-        env: .Some(["FALQ_PAYLOAD=${payload_json}"]),
+        env: .Some(merge_child_env(base_env, overrides)),
         stdout: .Capture,
         stderr: .Capture,
         timeout_ns: budget_ms * 1000000u64,
@@ -82,13 +92,20 @@ pub fn exec_plugin_entrypoint(entrypoint: str, payload_json: str, timeout_ms: u6
     strip_ansi(out.stdout).trim()
 }
 
-pub fn dispatch_hook_event(plugins: [PluginManifest], event_name: str, payload_json: str) -> HookDispatchReport needs { std.sys.Process } {
+/// Every subscribed plugin gets the same `extra_env`, so pass only values all of them may see.
+pub fn dispatch_hook_event(
+    plugins: [PluginManifest],
+    event_name: str,
+    payload_json: str,
+    base_env: Vec<str> = [],
+    extra_env: Vec<str> = [],
+) -> HookDispatchReport needs { std.sys.Process } {
     let deliveries: Vec<HookDelivery> = []
     for p in plugins {
         if !plugin_subscribes_hook(p, event_name) {
             continue
         }
-        let res: Result<str, CommandError> = try exec_plugin_entrypoint(p.entrypoint, payload_json, 5000u64)
+        let res: Result<str, CommandError> = try exec_plugin_entrypoint(p.entrypoint, payload_json, 5000u64, base_env, extra_env)
         match res {
             .Ok(out) => deliveries.push(HookDelivery {
                 plugin_id: p.id.clone(),
@@ -141,13 +158,20 @@ pub fn plugin_tool_specs(plugins: [PluginManifest]) -> Vec<ToolSpec> {
     out
 }
 
-pub fn execute_plugin_tool(plugins: [PluginManifest], plugin_id: str, tool_name: str, args_json: str) -> str needs { std.sys.Process } fails { ToolError } {
+pub fn execute_plugin_tool(
+    plugins: [PluginManifest],
+    plugin_id: str,
+    tool_name: str,
+    args_json: str,
+    base_env: Vec<str> = [],
+    extra_env: Vec<str> = [],
+) -> str needs { std.sys.Process } fails { ToolError } {
     for p in plugins {
         if p.id == plugin_id && p.enabled {
             for t in p.tools {
                 if t.name == tool_name {
                     return try {
-                        exec_plugin_entrypoint(t.command, args_json, 15000u64)?
+                        exec_plugin_entrypoint(t.command, args_json, 15000u64, base_env, extra_env)?
                     } catch {
                         CommandError { message, .. } => fail ToolError { tool: plugin_tool_name(plugin_id, tool_name), message: message }
                     }

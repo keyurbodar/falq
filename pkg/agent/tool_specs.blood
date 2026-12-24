@@ -47,8 +47,8 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "delegate_task",
-            description: "Start a Falq subagent on an independent subtask and return at once (optionally on a remote machine_id). Its result arrives later as a message. task_id must be unused.",
-            params_json: "{\"type\":\"object\",\"properties\":{\"task_id\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"},\"machine_id\":{\"type\":\"string\"}},\"required\":[\"task_id\",\"prompt\"]}",
+            description: "Start a Falq subagent on an independent subtask and return at once (optionally on a remote machine_id). Its result arrives later as a message. task_id must be unused. model and harness default to this turn's. interaction_mode plan makes it propose without changing files. isolation worktree gives it its own git worktree and branch, so its edits do not touch your checkout; shared (the default) works in the same directory.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"task_id\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"},\"machine_id\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"harness\":{\"type\":\"string\"},\"interaction_mode\":{\"type\":\"string\",\"enum\":[\"default\",\"plan\"]},\"isolation\":{\"type\":\"string\",\"enum\":[\"shared\",\"worktree\"]}},\"required\":[\"task_id\",\"prompt\"]}",
         },
         ToolSpec {
             name: "send_to_thread",
@@ -176,4 +176,24 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
             params_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\"]}",
         },
     ]
+}
+
+priv fn is_mcp_gateway_tool(name: str) -> bool {
+    name == "mcp_tool_search" || name == "mcp_tool_call" || name == "mcp_resource_read"
+}
+
+/// Tools that talk to the user, or change state only the parent turn should own.
+priv fn is_top_level_only_tool(name: str) -> bool {
+    match name {
+        "ask_user" | "ask_secret" | "todo_write" | "todo_read" | "manage_skill" | "core_memory_set" | "delegate_task" => true
+        _ => false
+    }
+}
+
+/// [[builtin_tool_specs]] without the MCP gateway tools when no MCP server is configured, and without the
+/// interactive and top-level tools for a subagent.
+pub fn builtin_tool_specs_filtered(has_mcp: bool, is_subagent: bool) -> Vec<ToolSpec> {
+    let specs = builtin_tool_specs()
+    specs.retain { s => (has_mcp || !is_mcp_gateway_tool(s.name)) && !(is_subagent && is_top_level_only_tool(s.name)) }
+    specs
 }

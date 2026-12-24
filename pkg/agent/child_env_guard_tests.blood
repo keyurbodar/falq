@@ -1,16 +1,5 @@
 namespace agent
 
-/// An environment where every variable is set, so `sanitized_child_env` returns its whole allowlist.
-priv layer EveryVarSet: std.sys.Env {
-    fn var(_name: str) -> Option<str> { .Some("set") }
-    fn var_bytes(_name: str) -> Option<std.bytes.Bytes> { .None }
-    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
-    fn arg(_i: u64) -> Option<str> { .None }
-    fn arg0_bytes() -> Option<std.bytes.Bytes> { .None }
-    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
-    fn hostname() -> str fails { std.sys.IoError } { "test" }
-}
-
 priv layer QuietSink: EventSink {
     fn emit(_ev: Event) {}
 }
@@ -21,7 +10,7 @@ priv fn risk_of(command: str) -> BashRisk {
 
 /// Names in `text`, the output of `env`, that are neither allowlisted nor set by the shell itself.
 priv fn leaked_names(text: str) -> Vec<str> {
-    let allowed = shell_env_keys()
+    let allowed = safe_child_env_keys()
     let out: Vec<str> = []
     for line in text.lines() {
         let name = line.trim().split("=")[0].clone()
@@ -31,16 +20,6 @@ priv fn leaked_names(text: str) -> Vec<str> {
         out.push(name)
     }
     out
-}
-
-test "the spawn-time allowlist is the sanitized_child_env allowlist" {
-    provide { EveryVarSet } {
-        let want: Vec<str> = []
-        for key in shell_env_keys() {
-            want.push("${key}=set")
-        }
-        assert sanitized_child_env() == want
-    }
 }
 
 test "a child of a process holding secrets sees PATH and quoted values but no secret" {
@@ -93,6 +72,63 @@ test "bash, streaming bash and routine probes run in the sanitized environment" 
         }
         assert probe_env.contains("PATH=")
         assert leaked_names(probe_env) == []
+    }
+}
+
+test "bash runs in the allowlisted part of the environment it is handed, with a PATH either way" {
+    provide { std.sys.Host, QuietSink, NoopTurnControl } {
+        let base: Vec<str> = ["HOME=/tmp/a b", "PATH=/usr/bin:/bin", "FALQ_VAULT_KEY=secret123", "EDITOR="]
+        for out in [run_bash("env", "", 5000u64, base)?, run_bash_streaming("c", "env", "", 5000u64, base)?] {
+            let lines = out.lines()
+            assert lines.contains("HOME=/tmp/a b") && lines.contains("PATH=/usr/bin:/bin") && lines.contains("EDITOR=")
+            assert !out.contains("FALQ_VAULT_KEY") && !out.contains("secret123")
+        }
+        let bare = run_bash_streaming("c", "env", "", 5000u64)?
+        assert bare.lines().contains("PATH=/usr/local/bin:/usr/bin:/bin") && !bare.contains("HOME=")
+    }
+}
+
+test "tool argument helpers read every kind, tolerate quoted scalars and name what is wrong" {
+    let json = """
+        {"s":"a\\nb","n":7,"q":"8","neg":-3,"t":true,"qt":"false","list":["x","y"],"obj":{"k":[1, 2]},"nil":null}
+        """
+    let a = parse_tool_args_object("demo", json)?
+    assert arg_req_str(a, "s")? == "a\nb" && arg_str(a, "gone", "dflt")? == "dflt" && arg_str(a, "nil")? == ""
+    assert arg_u64(a, "n")? == 7u64 && arg_u64(a, "q")? == 8u64 && arg_u64(a, "nil", 9u64)? == 9u64
+    assert arg_i64(a, "neg")? == -3i64 && arg_i64(a, "q")? == 8i64 && arg_i64(a, "gone", -1i64)? == -1i64
+    assert arg_bool(a, "t")? && !arg_bool(a, "qt", true)? && arg_bool(a, "gone", true)?
+    assert arg_str_vec(a, "list")? == ["x", "y"] && arg_str_vec(a, "gone")?.is_empty()
+    assert arg_raw_json(a, "obj")? == "{\"k\":[1, 2]}" && arg_raw_json(a, "nil", "[]")? == "[]"
+
+    assert (try arg_req_str(a, "nil")) == .Err(ToolError { tool: "demo", message: "invalid json args: 'nil' is required" })
+    assert (try arg_str(a, "n")) == .Err(ToolError { tool: "demo", message: "invalid json args: 'n' must be a string" })
+    assert (try arg_u64(a, "neg")).is_err() && (try arg_i64(a, "s")).is_err() && (try arg_bool(a, "n")).is_err()
+    assert (try arg_str_vec(a, "obj")).is_err() && (try arg_str_vec(a, "s")).is_err()
+
+    assert arg_str(parse_tool_args_object("demo", " ")?, "s")? == ""
+    for bad in ["[]", "null", "{", "{\"a\":1} x", "{\"a\":}", "nope"] {
+        assert (try parse_tool_args_object("demo", bad)).is_err()
+    }
+}
+
+test "write_file and edit_file touch a lockfile only with allow_generated" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-gen")?
+        defer { td.close() ?? () }
+        let p = "${td.path()}/package-lock.json"
+        std.sys.write_text(p, "a = 1\n")?
+        let edit = "\"path\":\"${p}\",\"old_str\":\"a = 1\",\"new_str\":\"a = 2\""
+        let write = "\"path\":\"${p}\",\"content\":\"new\""
+        for (name, args) in [("edit_file", edit), ("write_file", write)] {
+            let before = std.sys.Fs.read_text(p)?
+            for refused in ["{${args}}", "{${args},\"force\":true}"] {
+                let res = try execute_fs_tool(ToolCall { id: "g", name: name.clone(), args_json: refused.clone() })
+                assert res is .Err(e) && e.message.contains("set allow_generated: true to override")
+            }
+            assert std.sys.Fs.read_text(p)? == before
+            let _ = execute_fs_tool(ToolCall { id: "g", name: name.clone(), args_json: "{${args},\"allow_generated\":true}" })?
+            assert std.sys.Fs.read_text(p)? != before
+        }
     }
 }
 

@@ -61,42 +61,57 @@ priv struct DiffArgs {
     pub label_b: str = "b"
 }
 
-priv fn should_skip_dir(name: str) -> bool {
-    name == ".git" || name == ".blood" || name == "node_modules" || name == "target" || name == "bin"
+priv enum FileFilter {
+    All,
+    Substring { needle: str },
+    Pattern { glob: walk.Glob },
 }
 
-priv fn walk_files_rec(dir: str, mut out: Vec<str>, limit: u64) needs { std.sys.Fs } {
-    if out.len() >= limit {
-        return
+priv fn has_glob_meta(pattern: str) -> bool {
+    pattern.contains("*") || pattern.contains("?") || pattern.contains("[")
+}
+
+/// Walks `dir` with `pkg/walk` (honoring `.gitignore`, `.ignore`, `.git/info/exclude`, skipping hidden
+/// entries, `.git` and heavy build dirs) and keeps up to `limit` files that pass `filter`.
+priv fn collect_workspace_files(dir: str, limit: u64, filter: FileFilter) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if limit == 0u64 {
+        return out
     }
-    let entries = try {
-        std.sys.Fs.list(dir)?
-    } catch {
-        std.sys.IoError { .. } => []
-    }
-    for e in entries {
-        if out.len() >= limit {
-            return
+    let root = if dir.is_empty() { "." } else { dir.clone() }
+    let opts = walk.Options.new([root.clone()])
+    opts.gitignore = .Always
+    opts.excludes = [walk.Glob.parse("node_modules/"), walk.Glob.parse("target/"), walk.Glob.parse(".blood/")]
+    let w = walk.Walk.new(opts)
+    while walk.Walk.next(mut w) is .Some(e) {
+        if e.kind != .File || e.rel.is_empty() {
+            continue
         }
-        let child = if dir == "." {
-            e.name.clone()
-        } else {
-            "${dir}/${e.name}"
+        let path = if root == "." { e.rel.clone() } else { "${root}/${e.rel}" }
+        let keep = match filter {
+            .All => true
+            .Substring { needle } => path.contains(needle)
+            .Pattern { glob } => glob.matches(e.rel, .File)
         }
-        if e.kind == .Dir {
-            if !should_skip_dir(e.name) {
-                walk_files_rec(child, mut out, limit)
+        if keep {
+            out.push(path)
+            if out.len() >= limit {
+                break
             }
-        } else if e.kind == .File {
-            out.push(child)
         }
     }
+    out
+}
+
+/// Up to `limit` files under `dir`, `.gitignore`-aware (see `collect_workspace_files`); paths keep the
+/// `dir/` prefix and are bare when `dir` is `.`.
+pub fn walk_workspace_files(dir: str, limit: u64) -> Vec<str> needs { std.sys.Fs } {
+    collect_workspace_files(dir, limit, .All)
 }
 
 pub fn run_fuzzy_find(dir: str, query: str, limit: u64) -> Vec<str> needs { std.sys.Fs } {
     let lim = if limit == 0u64 { 25u64 } else { limit }
-    let files: Vec<str> = []
-    walk_files_rec(dir, mut files, 4000u64)
+    let files = walk_workspace_files(dir, 4000u64)
     if query.trim().is_empty() {
         let out: Vec<str> = []
         for f in files {
@@ -140,20 +155,18 @@ priv fn count_occurrences(hay: str, needle: str) -> u64 {
     count
 }
 
+/// Files under `dir` matching `pattern`: a real glob (`**/*.blood`, `src/*.rs`, `[ab].txt`) when it has
+/// `*`, `?` or `[`, otherwise a substring of the path; empty matches everything.
 pub fn run_glob(dir: str, pattern: str, max_results: u64) -> Vec<str> needs { std.sys.Fs } {
     let lim = if max_results == 0u64 { 200u64 } else { max_results }
-    let all_files: Vec<str> = []
-    walk_files_rec(dir, mut all_files, lim * 4u64)
-    let matched: Vec<str> = []
-    for f in all_files {
-        if matched.len() >= lim {
-            break
-        }
-        if pattern.is_empty() || f.contains(pattern) {
-            matched.push(f.clone())
-        }
+    let filter = if pattern.is_empty() {
+        FileFilter.All
+    } else if has_glob_meta(pattern) {
+        FileFilter.Pattern { glob: walk.Glob.parse(pattern) }
+    } else {
+        FileFilter.Substring { needle: pattern.clone() }
     }
-    matched
+    collect_workspace_files(dir, lim, filter)
 }
 
 pub fn run_grep(dir: str, pattern: str, max_matches: u64) -> Vec<str> needs { std.sys.Fs } fails { ToolError } {
@@ -163,8 +176,7 @@ pub fn run_grep(dir: str, pattern: str, max_matches: u64) -> Vec<str> needs { st
         err => fail ToolError { tool: "grep", message: std.text.show(err) }
     }
     let lim = if max_matches == 0u64 { 100u64 } else { max_matches }
-    let files: Vec<str> = []
-    walk_files_rec(dir, mut files, 1000u64)
+    let files = walk_workspace_files(dir, 1000u64)
     let hits: Vec<str> = []
     for f in files {
         if hits.len() >= lim {

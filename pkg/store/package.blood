@@ -1,6 +1,7 @@
 Package {
     name: "store"
     caps: [.Clock, .Fs, .Env, .Random, .Stdio]
+    test_caps: [.Clock, .Fs, .Env, .Random, .Stdio, .Process]
     deps: [
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "cache", source: .Blood }

@@ -109,3 +109,24 @@ pub fn TraceStore.recent(ts: TraceStore, limit: u64 = 100u64) -> Vec<TraceSpan> 
     }
     out
 }
+
+/// Records a span in both the in-RAM ring buffer and SQLite `trace_spans` so traces survive restarts.
+pub fn record_trace_span(
+    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    traces: std.sync.Shared<std.sync.Mutex<TraceStore>>,
+    span: TraceSpan,
+) needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex<TraceStore, ()>(traces, { mut ts => ts.record(span.clone()) })
+    let _ = std.sync.Shared.with_mutex<store.Store, bool>(db_ref, { mut s =>
+        (try s.insert_trace_span(store.TraceSpanRow {
+            trace_id: span.trace_id.clone(),
+            span_id: span.span_id.clone(),
+            name: span.name.clone(),
+            thread_id: span.thread_id.clone(),
+            status: span.status.clone(),
+            start_ns: span.start_ns,
+            duration_ns: span.duration_ns,
+            error: span.error.clone(),
+        })).is_ok()
+    })
+}

@@ -284,6 +284,81 @@ pub struct TracesReply {
 }
 
 @derive(std.Json, Eq, Show)
+pub struct TodosReply {
+    pub todos: Vec<store.TodoRow>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TodoReplaceRequest {
+    pub todos: Vec<store.TodoRow>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DocumentsReply {
+    pub documents: Vec<store.DocumentRow>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DocumentReply {
+    pub found: bool
+    pub document: Option<store.DocumentRow> = .None
+    pub error: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DocumentRevisionsReply {
+    pub revisions: Vec<store.DocumentRevisionRow>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ThreadSearchRequest {
+    pub query: str
+    pub limit: i64 = 25i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct QuestionAnswerRequest {
+    pub call_id: str
+    pub answer: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SecretAnswerRequest {
+    pub call_id: str
+    pub key: str
+    pub value: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GitDirRequest {
+    pub dir: str = "."
+    pub limit: u64 = 20u64
+    pub staged: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GitCommitRequest {
+    pub dir: str = "."
+    pub message: str
+    pub paths: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GitDiffReply {
+    pub ok: bool
+    pub patch: str = ""
+    pub error: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ConfigReloadReply {
+    pub ok: bool
+    pub providers: u64 = 0u64
+    pub harnesses: u64 = 0u64
+    pub error: str = ""
+}
+
+@derive(std.Json, Eq, Show)
 pub struct PluginsReply {
     pub plugins: Vec<agent.PluginManifest>
 }

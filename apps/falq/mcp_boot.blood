@@ -173,6 +173,64 @@ priv fn mcp_file_hash(path: str) -> u64 needs { std.sys.Fs } {
     agent.hash_watch_content(text)
 }
 
+@derive(std.Json)
+priv struct ConfigReloadedEvent {
+    pub providers: u64
+    pub harnesses: u64
+}
+
+/// Reloads `config.toml` live into `config_shared` and broadcasts `config_reloaded` on `app:events`.
+pub fn reload_falq_config(
+    config_path: str,
+    config_shared: std.sync.Shared<std.sync.Mutex<store.Config>>,
+    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
+) -> ConfigReloadReply needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    if config_path.is_empty() {
+        return ConfigReloadReply { ok: false, error: "no config path configured" }
+    }
+    let loaded: Result<store.Config, str> = try {
+        .Ok(store.Config.load_file(config_path)?)
+    } catch {
+        std.sys.IoError { .. } => .Err("cannot read ${config_path}")
+        std.Malformed { .. } => .Err("${config_path} is not valid utf-8")
+        toml.Error { .. } => .Err("${config_path} has invalid TOML syntax")
+    }
+    match loaded {
+        .Ok(cfg) => {
+            let p_count = cfg.providers.len()
+            let h_count = cfg.harnesses.len()
+            std.sync.Shared.with_mutex<store.Config, ()>(config_shared, { mut c => c = cfg })
+            agent.publish_live(hub, agent.APP_EVENTS_TOPIC, "config_reloaded", std.json.encode(ConfigReloadedEvent {
+                providers: p_count,
+                harnesses: h_count,
+            }))
+            ConfigReloadReply { ok: true, providers: p_count, harnesses: h_count }
+        }
+        .Err(why) => ConfigReloadReply { ok: false, error: why }
+    }
+}
+
+/// Polls `config_path` for changes and hot-reloads `config_shared` without restarting the server.
+pub fn run_config_watcher(
+    config_path: str,
+    config_shared: std.sync.Shared<std.sync.Mutex<store.Config>>,
+    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    if config_path.is_empty() {
+        return
+    }
+    let last_hash = mcp_file_hash(config_path)
+    while !std.sync.Shared.with<std.sync.Atomic<bool>, bool>(stop, { a => a.load(std.sync.Ordering.Acquire) }) {
+        let cur_hash = mcp_file_hash(config_path)
+        if cur_hash != 0u64 && cur_hash != last_hash {
+            last_hash = cur_hash
+            let _ = reload_falq_config(config_path, config_shared, hub)
+        }
+        std.sys.Clock.sleep(std.time.millis(1000i64))
+    }
+}
+
 priv fn log_mcp(level: std.log.Level, msg: str) needs { std.sys.Clock, std.sys.Stdio } {
     std.sys.Stdio.eprintln(format_structured_log(level, msg, "falq.mcp", std.sys.Clock.wall().ns))
 }

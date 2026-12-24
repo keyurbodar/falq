@@ -59,24 +59,31 @@ pub fn decode_f32_le(blob: [u8]) -> Option<Vec<f32>> {
     .Some(out)
 }
 
+/// Hardware AVX2 FMA `f32x8` dot product (dual 8-wide accumulators = 16 floats/iter) with scalar tail.
 pub fn dot_f32_unrolled(a: [f32], b: [f32]) -> f32 {
     let n = a.len()
     if n == 0u64 || n != b.len() {
         return 0.0f32
     }
-    let s0: f32 = 0.0f32
-    let s1: f32 = 0.0f32
-    let s2: f32 = 0.0f32
-    let s3: f32 = 0.0f32
+    let acc0 = std.simd.f32x8.splat(0.0f32)
+    let acc1 = std.simd.f32x8.splat(0.0f32)
     let i: u64 = 0u64
-    while i + 4u64 <= n {
-        s0 += a[i] * b[i]
-        s1 += a[i + 1u64] * b[i + 1u64]
-        s2 += a[i + 2u64] * b[i + 2u64]
-        s3 += a[i + 3u64] * b[i + 3u64]
-        i += 4u64
+    while i + 16u64 <= n {
+        let va0 = std.simd.f32x8.load_slice(a, i)
+        let vb0 = std.simd.f32x8.load_slice(b, i)
+        acc0 = std.simd.f32x8.fma(va0, vb0, acc0)
+        let va1 = std.simd.f32x8.load_slice(a, i + 8u64)
+        let vb1 = std.simd.f32x8.load_slice(b, i + 8u64)
+        acc1 = std.simd.f32x8.fma(va1, vb1, acc1)
+        i += 16u64
     }
-    let sum: f32 = s0 + s1 + s2 + s3
+    while i + 8u64 <= n {
+        let va = std.simd.f32x8.load_slice(a, i)
+        let vb = std.simd.f32x8.load_slice(b, i)
+        acc0 = std.simd.f32x8.fma(va, vb, acc0)
+        i += 8u64
+    }
+    let sum: f32 = std.simd.f32x8.reduce_add(std.simd.f32x8.add(acc0, acc1))
     while i < n {
         sum += a[i] * b[i]
         i += 1u64
@@ -135,25 +142,50 @@ pub fn VectorCache.search(c: VectorCache, query_vec: [f32], top_k: u64) -> Vec<S
     if q_norm <= 0.0f32 {
         return []
     }
-    let scored: Vec<VectorIdxScore> = []
+    let inv_q_norm = 1.0f64 / q_norm.to_f64()
+    // Fixed-size top-K selection (O(N * K), zero heap allocations during scan, no O(N log N) sort).
+    let best: Vec<VectorIdxScore> = Vec.with_capacity(top_k)
+    let min_pos: u64 = 0u64
+    let min_score: f64 = 0.0
     for i in 0u64..c.entries.len() {
         let e_norm = c.entries[i].norm
         if e_norm <= 0.0f32 || c.entries[i].record.vector.len() != query_vec.len() {
             continue
         }
         let dot = dot_f32_unrolled(query_vec, c.entries[i].record.vector.view_of())
-        let cos = dot.to_f64() / (q_norm.to_f64() * e_norm.to_f64())
-        if cos > 0.0 {
-            scored.push(VectorIdxScore { idx: i, score: cos })
+        let cos = (dot.to_f64() * inv_q_norm) / e_norm.to_f64()
+        if cos <= 0.0 {
+            continue
+        }
+        if best.len() < top_k {
+            best.push(VectorIdxScore { idx: i, score: cos })
+            if best.len() == top_k {
+                min_pos = 0u64
+                min_score = best[0].score
+                for j in 1u64..best.len() {
+                    if best[j].score < min_score {
+                        min_score = best[j].score
+                        min_pos = j
+                    }
+                }
+            }
+        } else if cos > min_score {
+            best[min_pos] = VectorIdxScore { idx: i, score: cos }
+            min_pos = 0u64
+            min_score = best[0].score
+            for j in 1u64..best.len() {
+                if best[j].score < min_score {
+                    min_score = best[j].score
+                    min_pos = j
+                }
+            }
         }
     }
-    scored.sort_by { a, b =>
+    best.sort_by { a, b =>
         if b.score > a.score { .Greater } else if b.score < a.score { .Less } else { .Equal }
     }
-    let lim = std.num.min(top_k, scored.len())
-    let out: Vec<ScoredVector> = Vec.with_capacity(lim)
-    for i in 0u64..lim {
-        let s = scored[i]
+    let out: Vec<ScoredVector> = Vec.with_capacity(best.len())
+    for s in best {
         out.push(ScoredVector { record: c.entries[s.idx].record.clone(), score: s.score })
     }
     out
@@ -167,4 +199,41 @@ pub fn VectorCache.warm_from_store(mut c: VectorCache, mut s: Store, limit: i64 
         count += 1u64
     }
     count
+}
+
+pub fn bench_dot_f32_1536d(mut b: std.perf.Bencher) -> u64 {
+    let a: Vec<f32> = Vec.with_capacity(1536u64)
+    let v: Vec<f32> = Vec.with_capacity(1536u64)
+    for i in 0u64..1536u64 {
+        let f = ((i % 97u64).to_f64() * 0.01).to_f32()
+        a.push(f)
+        v.push(f + 0.005f32)
+    }
+    let acc: u64 = 0u64
+    while b.step() {
+        let d = dot_f32_unrolled(a.view_of(), v.view_of())
+        acc = acc.wrapping_add(std.f32.to_bits(d).to_u64())
+    }
+    acc
+}
+
+pub fn bench_vector_cache_10k_128d(mut b: std.perf.Bencher) -> u64 {
+    let vc = VectorCache.new(10_000u64)
+    let q: Vec<f32> = Vec.with_capacity(128u64)
+    for d in 0u64..128u64 {
+        q.push(((d % 17u64 + 1u64).to_f64() * 0.05).to_f32())
+    }
+    for i in 0u64..10_000u64 {
+        let vec: Vec<f32> = Vec.with_capacity(128u64)
+        for d in 0u64..128u64 {
+            vec.push((((i + d) % 23u64 + 1u64).to_f64() * 0.04).to_f32())
+        }
+        vc.upsert(VectorRecord { id: "v${i}", content: "mem", vector: vec })
+    }
+    let acc: u64 = 0u64
+    while b.step() {
+        let hits = vc.search(q.view_of(), 5u64)
+        acc = acc.wrapping_add(hits.len())
+    }
+    acc
 }

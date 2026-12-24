@@ -18,6 +18,34 @@ pub struct Attachment {
     pub base64_data: str = ""
 }
 
+/// Who a message speaks for. `Message.role` keeps the wire spelling.
+@derive(Copy, Eq, Hash, Show)
+pub enum Role {
+    System
+    User
+    Assistant
+    Tool
+}
+
+pub fn Role.as_str(r: Role) -> str {
+    match r {
+        .System => "system"
+        .User => "user"
+        .Assistant => "assistant"
+        .Tool => "tool"
+    }
+}
+
+pub fn Role.parse(raw: str) -> Option<Role> {
+    match raw {
+        "system" => .Some(.System)
+        "user" => .Some(.User)
+        "assistant" => .Some(.Assistant)
+        "tool" => .Some(.Tool)
+        _ => .None
+    }
+}
+
 @derive(std.Json, Eq, Show)
 pub struct Message {
     pub role: str
@@ -27,6 +55,10 @@ pub struct Message {
     pub tool_calls: Vec<ToolCall> = []
     pub reasoning: Vec<ReasoningBlock> = []
     pub attachments: Vec<Attachment> = []
+}
+
+pub fn Message.has_role(m: Message, role: Role) -> bool {
+    Role.parse(m.role) == .Some(role)
 }
 
 /// `input_tokens` counts the whole prompt; `cache_read_tokens` is the part of it served from cache.
@@ -120,6 +152,13 @@ pub service EventSink {
 
 pub service StepStore {
     fn load_step(workflow_id: str, step_id: i64) -> Option<str>
+    /// The name `step_id` was saved under. A store that answers lets a replay notice that the turn
+    /// took another path than the journal; `.None` skips that check.
+    fn load_step_name(workflow_id: str, step_id: i64) -> Option<str> {
+        let _ = workflow_id
+        let _ = step_id
+        .None
+    }
     fn save_step(workflow_id: str, step_id: i64, step_name: str, output_json: str)
 }
 
@@ -266,11 +305,25 @@ priv fn emit_unstreamed(reply: LlmReply, thinking: bool, text: bool) needs { Eve
     }
 }
 
-priv fn load_reply(workflow_id: str, seq: i64) -> Option<LlmReply> needs { StepStore } {
-    if workflow_id.is_empty() {
+priv const LLM_STEP: str = "llm.complete"
+
+/// The saved output of step `seq`, if it was saved as `name`. Any other name means this run no longer
+/// follows the journal: that sets `diverged`, and no later step
+/// of this run trusts the journal either.
+priv fn load_memo(workflow_id: str, seq: i64, name: str, mut diverged: bool) -> Option<str> needs { StepStore } {
+    if workflow_id.is_empty() || diverged {
         return .None
     }
     let .Some(raw) = StepStore.load_step(workflow_id, seq) else { return .None }
+    if StepStore.load_step_name(workflow_id, seq) is .Some(saved) && saved != name {
+        diverged = true
+        return .None
+    }
+    .Some(raw)
+}
+
+priv fn load_reply(workflow_id: str, seq: i64, mut diverged: bool) -> Option<LlmReply> needs { StepStore } {
+    let .Some(raw) = load_memo(workflow_id, seq, LLM_STEP, mut diverged) else { return .None }
     try {
         .Some(std.json.decode<LlmReply>(raw)?)
     } catch {
@@ -280,7 +333,7 @@ priv fn load_reply(workflow_id: str, seq: i64) -> Option<LlmReply> needs { StepS
 
 priv fn cancelled_tool_result(tc: ToolCall) -> Message {
     Message {
-        role: "tool",
+        role: Role.Tool.as_str(),
         content: CANCELLED_TOOL_OUTPUT,
         tool_call_id: tc.id.clone(),
         tool_name: tc.name.clone(),
@@ -325,6 +378,7 @@ priv struct ToolPhase {
     pub plan_mode: bool
     pub approve_tools: bool
     pub cancelled: bool
+    pub diverged: bool
 }
 
 /// The tool results of one step, in call order, and the turn state they leave behind.
@@ -332,6 +386,7 @@ priv struct ToolPhaseResult {
     pub messages: Vec<Message>
     pub durable_seq: i64
     pub cancelled: bool
+    pub diverged: bool
 }
 
 priv fn run_turn_loop(
@@ -340,13 +395,13 @@ priv fn run_turn_loop(
     history: [Message],
     run_tools: ([ToolCall], ToolPhase) -> ToolPhaseResult,
 ) -> TurnOutcome needs { Llm, EventSink, StepStore, TurnControl } fails { LlmError } {
-    let budgeted = transform_context(history, ContextBudget {})
-    let transformed = guard_context(budgeted.messages.view_of(), ContextGuard {})
+    let guard = ContextGuard {}
+    let transformed = transform_context(history, ContextBudget { max_tokens: guard.max_tokens, keep_recent: guard.keep_recent })
     let msgs: Vec<Message> = Vec.with_capacity(transformed.messages.len() + 4u64)
     for m in transformed.messages {
         msgs.push(m.clone())
     }
-    msgs.push(Message { role: "user", content: req.prompt.clone(), attachments: req.attachments.clone() })
+    msgs.push(Message { role: Role.User.as_str(), content: req.prompt.clone(), attachments: req.attachments.clone() })
 
     let max_steps: u64 = if req.max_steps == 0u64 { 16u64 } else { req.max_steps }
     let plan_mode: bool = req.interaction_mode == "plan"
@@ -359,6 +414,7 @@ priv fn run_turn_loop(
     let durable_seq: i64 = 0i64
     let approve_tools: bool = req.interaction_mode == MODE_APPROVAL_REQUIRED
     let cancelled: bool = false
+    let diverged: bool = false
     let steered: Vec<str> = []
     let next_steer: Vec<str> = []
 
@@ -373,14 +429,14 @@ priv fn run_turn_loop(
         if EventSink.cancelled() {
             fail turn_cancelled()
         }
-        let memo_opt = load_reply(workflow_id, llm_seq)
+        let memo_opt = load_reply(workflow_id, llm_seq, mut diverged)
         let steer = if next_steer.is_empty() {
             take_steer(workflow_id, step, memo_opt is .None)
         } else {
             std.mem.take(mut next_steer)
         }
         for text in steer {
-            msgs.push(Message { role: "user", content: text.clone() })
+            msgs.push(Message { role: Role.User.as_str(), content: text.clone() })
             steered.push(text.clone())
         }
         let reply_res: Result<LlmReply, LlmError> = try {
@@ -390,7 +446,7 @@ priv fn run_turn_loop(
             } else {
                 let fresh = complete_live(req.model, req.system_prompt, msgs.view_of(), req.max_retries, req.response_schema_json)?
                 if !workflow_id.is_empty() {
-                    StepStore.save_step(workflow_id, llm_seq, "llm.complete", std.json.encode(fresh))
+                    StepStore.save_step(workflow_id, llm_seq, LLM_STEP, std.json.encode(fresh))
                 }
                 fresh
             }
@@ -415,7 +471,7 @@ priv fn run_turn_loop(
         }
 
         msgs.push(Message {
-            role: "assistant",
+            role: Role.Assistant.as_str(),
             content: reply.text.clone(),
             tool_calls: reply.tool_calls.clone(),
             reasoning: reply.reasoning.clone(),
@@ -438,12 +494,15 @@ priv fn run_turn_loop(
             plan_mode: plan_mode,
             approve_tools: approve_tools,
             cancelled: cancelled,
+            diverged: diverged,
         })
         durable_seq = phase_out.durable_seq
         cancelled = phase_out.cancelled
+        diverged = phase_out.diverged
         for m in phase_out.messages {
             msgs.push(m.clone())
         }
+        let _ = shake_running_turn(mut msgs, guard)
     }
 
     let usage = TokenUsage {
@@ -473,7 +532,7 @@ priv fn run_turn_loop(
 
 priv fn tool_message(tc: ToolCall, content: str) -> Message {
     Message {
-        role: "tool",
+        role: Role.Tool.as_str(),
         content: content.clone(),
         tool_call_id: tc.id.clone(),
         tool_name: tc.name.clone(),
@@ -513,13 +572,6 @@ priv fn gate_tool_call(tc: ToolCall, phase: ToolPhase) -> ToolGate needs { Event
         return .Blocked { output: "denied: the user rejected tool '${tc.name}'" }
     }
     .Run
-}
-
-priv fn load_tool_step(workflow_id: str, seq: i64) -> Option<str> needs { StepStore } {
-    if workflow_id.is_empty() {
-        return .None
-    }
-    StepStore.load_step(workflow_id, seq)
 }
 
 /// The most bytes one tool output may add to the model context.
@@ -607,6 +659,7 @@ priv fn run_tools_sequential(tcs: [ToolCall], phase: ToolPhase) -> ToolPhaseResu
     let out: Vec<Message> = Vec.with_capacity(tcs.len())
     let durable_seq = phase.durable_seq
     let cancelled = phase.cancelled
+    let diverged = phase.diverged
     for tc in tcs {
         cancelled = cancelled || TurnControl.is_cancelled() || EventSink.cancelled()
         if cancelled {
@@ -626,7 +679,7 @@ priv fn run_tools_sequential(tcs: [ToolCall], phase: ToolPhase) -> ToolPhaseResu
             .Run => {
                 let tool_seq = durable_seq
                 durable_seq += 1i64
-                let result = if load_tool_step(phase.workflow_id, tool_seq) is .Some(memo_out) {
+                let result = if load_memo(phase.workflow_id, tool_seq, tc.name, mut diverged) is .Some(memo_out) {
                     budget_replayed_output(memo_out)
                 } else {
                     let fresh_out = budget_tool_output(run_one_tool(tc))
@@ -640,7 +693,7 @@ priv fn run_tools_sequential(tcs: [ToolCall], phase: ToolPhase) -> ToolPhaseResu
             }
         }
     }
-    ToolPhaseResult { messages: out, durable_seq: durable_seq, cancelled: cancelled }
+    ToolPhaseResult { messages: out, durable_seq: durable_seq, cancelled: cancelled, diverged: diverged }
 }
 
 priv fn run_into_slot(calls: [ToolCall], i: u64, slots: std.sync.Mutex<Vec<Option<Result<str, str>>>>) needs { ToolRunner } {
@@ -717,6 +770,7 @@ priv fn run_tools_parallel(tcs: [ToolCall], phase: ToolPhase) -> ToolPhaseResult
     let at = 0u64
     let durable_seq = phase.durable_seq
     let cancelled = phase.cancelled
+    let diverged = phase.diverged
     while at < tcs.len() {
         let run_end = parallel_run_end(tcs, at)
         let concurrent = run_end - at > 1u64
@@ -727,6 +781,7 @@ priv fn run_tools_parallel(tcs: [ToolCall], phase: ToolPhase) -> ToolPhaseResult
             plan_mode: phase.plan_mode,
             approve_tools: phase.approve_tools,
             cancelled: cancelled,
+            diverged: diverged,
         }
         let done = if concurrent {
             run_read_only_batch(tcs[at..end], segment)
@@ -735,15 +790,17 @@ priv fn run_tools_parallel(tcs: [ToolCall], phase: ToolPhase) -> ToolPhaseResult
         }
         durable_seq = done.durable_seq
         cancelled = done.cancelled
+        diverged = done.diverged
         messages.append_move(move done.messages)
         at = end
     }
-    ToolPhaseResult { messages: messages, durable_seq: durable_seq, cancelled: cancelled }
+    ToolPhaseResult { messages: messages, durable_seq: durable_seq, cancelled: cancelled, diverged: diverged }
 }
 
 priv fn run_read_only_batch(tcs: [ToolCall], phase: ToolPhase) -> ToolPhaseResult needs { std.tasks.Tasks, ToolRunner, EventSink, StepStore, TurnControl } {
     let durable_seq = phase.durable_seq
     let cancelled = phase.cancelled
+    let diverged = phase.diverged
     let slots: Vec<ToolSlot> = Vec.with_capacity(tcs.len())
     let batch: Vec<ToolCall> = []
     for tc in tcs {
@@ -761,7 +818,7 @@ priv fn run_read_only_batch(tcs: [ToolCall], phase: ToolPhase) -> ToolPhaseResul
             .Run => {
                 let tool_seq = durable_seq
                 durable_seq += 1i64
-                if load_tool_step(phase.workflow_id, tool_seq) is .Some(memo_out) {
+                if load_memo(phase.workflow_id, tool_seq, tc.name, mut diverged) is .Some(memo_out) {
                     slots.push(.Answered { output: budget_replayed_output(memo_out), blocked: false })
                 } else {
                     slots.push(.Batched { seq: tool_seq, index: batch.len() })
@@ -802,7 +859,7 @@ priv fn run_read_only_batch(tcs: [ToolCall], phase: ToolPhase) -> ToolPhaseResul
             }
         }
     }
-    ToolPhaseResult { messages: out, durable_seq: durable_seq, cancelled: cancelled }
+    ToolPhaseResult { messages: out, durable_seq: durable_seq, cancelled: cancelled, diverged: diverged }
 }
 
 /// Official `blood bench` micro-benchmark: a 200 KiB log with some over-wide lines cut to budget.

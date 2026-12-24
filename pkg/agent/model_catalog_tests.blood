@@ -99,3 +99,35 @@ test "LiveModelCatalog.version moves only when the merged list changes" {
     assert catalog_ids(c.merged().view_of()) == ["claude/opus", "openai/gpt-5"]
     assert c.merged()[0].provider == "pi"
 }
+
+test "OpenRouter's live prices and context windows feed cost tracking" {
+    let body = r#"{"data":[
+  {"id":"vendor/fast-1","name":"Fast 1","context_length":262144,"pricing":{"prompt":"0.0000025","completion":"0.00001","input_cache_read":"0.00000025"}},
+  {"id":"plain","pricing":{"prompt":0.000001,"completion":0.000002}},
+  {"id":"openrouter/auto","context_length":null,"pricing":{"prompt":"-1","completion":"-1"}},
+  {"id":"unpriced","owned_by":"acme"},
+  {"name":"no id"}
+]}"#
+    let models = parse_priced_models("openrouter", body)?
+    assert models.len() == 4u64
+    assert models[0].model.id == "vendor/fast-1" && models[0].model.display_name == "Fast 1"
+    assert models[0].context_length == 262144u64 && models[0].prompt_price == "0.0000025"
+    assert models[2].context_length == 0u64
+    assert models[3].model.id == "openrouter/unpriced" && models[3].model.owned_by == "acme"
+    assert models[3].prompt_price == "" && models[3].completion_price == ""
+
+    let prices = pricing_from_catalog(models.view_of())
+    let fast = prices.get("vendor/fast-1")?
+    assert fast.input == "2.5" && fast.output == "10" && fast.cache_read == "0.25" && fast.cache_write == "2.5"
+    // A bare id is what the provider is sent, so the cost lookup sees that one.
+    assert prices.contains("openrouter/plain") && prices.get("plain")?.output == "2"
+    assert !prices.contains("openrouter/auto") && !prices.contains("unpriced") && prices.len() == 3u64
+
+    let used = BilledTokens { input: 1000i64, cache_read: 400i64, output: 100i64 }
+    assert cost_micro_usd("vendor/fast-1", used, 0i64) == 0i64
+    assert cost_micro_usd_with_overrides("vendor/fast-1", used, 0i64, prices) == 3600i64
+
+    assert parse_priced_models("x", "{}")?.is_empty()
+    let bad: Result<Vec<PricedModel>, std.json.Bad> = try parse_priced_models("x", "{ nope")
+    assert bad.is_err()
+}

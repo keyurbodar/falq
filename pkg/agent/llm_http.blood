@@ -13,6 +13,14 @@ pub struct LlmEndpoint {
     pub provider: Option<LlmProvider> = .None
     /// Optional `[pricing.<model>]` overrides from `config.toml`.
     pub pricing_overrides: Map<str, store.ModelPriceConfig> = Map.new()
+    /// The provider's configured `kind`, such as `openai-responses`; wins over `provider` when known.
+    pub wire_kind: str = ""
+    /// Sent on every request, replacing any built-in header of the same name.
+    pub headers: Map<str, str> = Map.new()
+    /// `low`, `medium`, `high`, `xhigh` or `max`; empty leaves the provider's default.
+    pub reasoning_effort: str = ""
+    /// OpenAI's cache-routing hint; empty uses `session_id`.
+    pub prompt_cache_key: str = ""
 }
 
 priv const READ_CHUNK_BYTES: u64 = 16384u64
@@ -43,8 +51,8 @@ priv fn sleep_cancellable_ms(total_ms: u64, on_delta: LlmDelta -> bool) -> bool 
     on_delta(.Alive)
 }
 
-pub fn LlmEndpoint.wire(e: LlmEndpoint) -> LlmProvider {
-    e.provider ?? LlmProvider.detect(e.base_url)
+pub fn LlmEndpoint.wire(e: LlmEndpoint) -> LlmWire {
+    LlmWire.from_kind(e.wire_kind) ?? LlmWire.from_provider(e.provider ?? LlmProvider.detect(e.base_url))
 }
 
 /// The same endpoint running `model`, or its configured model when `model` is empty.
@@ -59,27 +67,38 @@ pub fn LlmEndpoint.with_model(e: LlmEndpoint, model: str) -> LlmEndpoint {
 priv fn LlmEndpoint.url(e: LlmEndpoint) -> str {
     let base = if e.base_url.ends_with("/") { e.base_url[0..e.base_url.len() - 1u64].clone() } else { e.base_url.clone() }
     match e.wire() {
-        .OpenAi => "${base}/chat/completions"
+        .ChatCompletions => "${base}/chat/completions"
+        .Responses => "${base}/responses"
         .Anthropic => "${base}/messages"
         .Gemini => "${base}/models/${e.model}:streamGenerateContent?alt=sse"
     }
 }
 
-priv fn encode_body(e: LlmEndpoint, system_prompt: str, messages: [Message], extra_tools: Vec<ToolSpec>, response_schema_json: str) -> str fails { std.json.Bad } {
+priv fn encode_body(e: LlmEndpoint, system_prompt: str, messages: [Message], tools: Vec<ToolSpec>, response_schema_json: str) -> str fails { std.json.Bad } {
+    let shape = BodyShape {
+        model: e.model.clone(),
+        system_prompt: system_prompt.clone(),
+        tools: tools.clone(),
+        origin: e.base_url.clone(),
+        response_schema_json: response_schema_json.clone(),
+        reasoning_effort: e.reasoning_effort.clone(),
+        prompt_cache_key: if e.prompt_cache_key.is_empty() { e.session_id.clone() } else { e.prompt_cache_key.clone() },
+    }
     match e.wire() {
-        .OpenAi => encode_chat_request_json(e.model, system_prompt, messages, e.enable_tools, e.base_url, extra_tools, response_schema_json)?
-        .Anthropic => encode_anthropic_request_json(e.model, system_prompt, messages, e.enable_tools, e.base_url, extra_tools, response_schema_json)?
-        .Gemini => encode_gemini_request_json(e.model, system_prompt, messages, e.enable_tools, extra_tools, response_schema_json)?
+        .ChatCompletions => chat_body(shape, messages)?
+        .Responses => responses_body(shape, messages)?
+        .Anthropic => anthropic_body(shape, messages)?
+        .Gemini => gemini_body(shape, messages)?
     }
 }
 
-priv fn build_request(e: LlmEndpoint, system_prompt: str, messages: [Message], extra_tools: Vec<ToolSpec>, response_schema_json: str) -> http.ClientRequest fails { std.json.Bad, http.InvalidHeader } {
+priv fn build_request(e: LlmEndpoint, system_prompt: str, messages: [Message], tools: Vec<ToolSpec>, response_schema_json: str) -> http.ClientRequest fails { std.json.Bad, http.InvalidHeader } {
     let req = http.ClientRequest.post(e.url())
-        .with_json_body(encode_body(e, system_prompt, messages, extra_tools, response_schema_json)?)
+        .with_json_body(encode_body(e, system_prompt, messages, tools, response_schema_json)?)
         .with_timeout(http.ClientTimeout.streaming())
         .with_header("accept", "text/event-stream, application/json")?
     match e.wire() {
-        .OpenAi => {
+        .ChatCompletions | .Responses => {
             if !e.api_key.is_empty() {
                 req = req.with_bearer(e.api_key)?
             }
@@ -98,6 +117,11 @@ priv fn build_request(e: LlmEndpoint, system_prompt: str, messages: [Message], e
     }
     if !e.session_header.is_empty() && !e.session_id.is_empty() {
         req = req.with_header(e.session_header, e.session_id)?
+    }
+    for name in e.headers.keys_view() {
+        if e.headers.get_view(name) is .Some(value) {
+            req = req.with_header(name, value)?
+        }
     }
     req
 }
@@ -134,7 +158,7 @@ priv fn read_up_to(mut body: http.BodyHandle, cap: u64, on_delta: LlmDelta -> bo
 priv fn read_sse(
     mut body: http.BodyHandle,
     mut acc: StreamAcc,
-    provider: LlmProvider,
+    wire: LlmWire,
     on_delta: LlmDelta -> bool,
 ) needs { http.Client } fails { LlmError, http.ClientError } {
     let parser = http.SseParser.new()
@@ -163,7 +187,7 @@ priv fn read_sse(
             if ev.data.is_empty() {
                 continue
             }
-            if !acc.apply(provider, ev.data, on_delta)? {
+            if !acc.apply(wire, ev.data, on_delta)? {
                 fail turn_cancelled()
             }
         }
@@ -173,8 +197,20 @@ priv fn read_sse(
     }
 }
 
-/// Runs one request and calls `on_delta` as each fragment arrives. The body handle is closed on
-/// every path out, including cancellation and a mid-stream failure.
+/// Tools a host adds to every request, and its say over which built-in ones the model sees.
+pub shareable service ExtraToolSpecs default ExtraToolSpecs.None {
+    fn specs() -> Vec<ToolSpec> { [] }
+    fn filter_builtin(specs: Vec<ToolSpec>) -> Vec<ToolSpec> { specs.clone() }
+}
+
+pub layer ExtraToolSpecs.None: ExtraToolSpecs {}
+
+/// `specs` without the tools that only reach MCP servers, for a host that has none configured.
+pub fn without_mcp_tools(specs: Vec<ToolSpec>) -> Vec<ToolSpec> {
+    specs.filter { t => !t.name.starts_with("mcp_") }
+}
+
+/// [[stream_with_extra_tools]] with the built-in and MCP tools only.
 pub fn stream_completion(
     endpoint: LlmEndpoint,
     system_prompt: str,
@@ -182,13 +218,34 @@ pub fn stream_completion(
     on_delta: LlmDelta -> bool,
     response_schema_json: str = "",
 ) -> LlmReply needs { http.Client, std.sys.Clock, McpTools } fails { LlmError } {
-    let provider = endpoint.wire()
-    let extra_tools = if endpoint.enable_tools { McpTools.direct_tools() } else { [] }
+    provide { ExtraToolSpecs.None } {
+        stream_with_extra_tools(endpoint, system_prompt, messages, on_delta, response_schema_json)?
+    }
+}
+
+priv fn offered_tools() -> Vec<ToolSpec> needs { McpTools, ExtraToolSpecs } {
+    let tools = ExtraToolSpecs.filter_builtin(builtin_tool_specs())
+    tools.append_move(McpTools.direct_tools())
+    tools.append_move(ExtraToolSpecs.specs())
+    tools
+}
+
+/// Runs one request and calls `on_delta` as each fragment arrives. The body handle is closed on
+/// every path out, including cancellation and a mid-stream failure.
+pub fn stream_with_extra_tools(
+    endpoint: LlmEndpoint,
+    system_prompt: str,
+    messages: [Message],
+    on_delta: LlmDelta -> bool,
+    response_schema_json: str = "",
+) -> LlmReply needs { http.Client, std.sys.Clock, McpTools, ExtraToolSpecs } fails { LlmError } {
+    let wire = endpoint.wire()
+    let tools = if endpoint.enable_tools { offered_tools() } else { [] }
     let req = try {
-        build_request(endpoint, system_prompt, messages, extra_tools, response_schema_json)?
+        build_request(endpoint, system_prompt, messages, tools, response_schema_json)?
     } catch {
         std.json.Bad { .. } => fail LlmError { status: 0u64, message: "failed to encode llm request" }
-        _ => fail LlmError { status: 0u64, message: "llm api key or session id is not a valid header value" }
+        _ => fail LlmError { status: 0u64, message: "llm api key, session id or configured header is not a valid header" }
     }
     let attempt = 0u64
     while true {
@@ -214,11 +271,11 @@ pub fn stream_completion(
                 let content_type = (headers.get("content-type") ?? "").lower()
                 if content_type.contains("json") {
                     let raw = read_up_to(mut body, MAX_REPLY_BYTES, on_delta)?
-                    if !acc.apply(provider, raw.view_of(), on_delta)? {
+                    if !acc.apply(wire, raw.view_of(), on_delta)? {
                         fail turn_cancelled()
                     }
                 } else {
-                    read_sse(mut body, mut acc, provider, on_delta)?
+                    read_sse(mut body, mut acc, wire, on_delta)?
                 }
                 return acc.finish(endpoint.model, std.sys.Clock.wall().ns / 1000000000i64, endpoint.pricing_overrides)?
             }

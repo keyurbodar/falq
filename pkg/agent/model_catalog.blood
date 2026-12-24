@@ -188,3 +188,100 @@ pub fn LiveModelCatalog.set_dotfile_models(mut c: LiveModelCatalog, move models:
     c.dotfile_models = models
     c.bump_if_changed(before)
 }
+
+/// A catalog entry with the price and context window its provider's `/models` list reported. Prices
+/// are USD per token as decimal text; what the provider left out is `""` or `0`.
+@derive(std.Json, Eq, Show)
+pub struct PricedModel {
+    pub model: CatalogModel
+    pub context_length: u64 = 0u64
+    pub prompt_price: str = ""
+    pub completion_price: str = ""
+    pub cache_read_price: str = ""
+    pub cache_write_price: str = ""
+}
+
+/// A price under `key`, spelled as a string (OpenRouter) or a number.
+priv fn price_text(pricing: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    let .Some(v) = pricing.opt_field(key)? else { return "" }
+    match v.kind()? {
+        .Str => v.as_str()?
+        .Number => std.text.from_utf8_slice(v.raw()?) ?? ""
+        _ => ""
+    }
+}
+
+/// Parses an OpenAI-shaped `/models` body (`{ "data": [..] }`), with OpenRouter's `pricing` and
+/// `context_length` where present.
+pub fn parse_priced_models(provider: str, body: str) -> Vec<PricedModel> fails { std.json.Bad } {
+    let out: Vec<PricedModel> = []
+    let raw = std.bytes.of_str(body)
+    let .Some(data) = std.json.Cursor.new(raw.view_of()).opt_field("data")? else { return out }
+    while data.next_elem()? is .Some(e) {
+        let id = e.str_or("id", "")?
+        if id.is_empty() {
+            continue
+        }
+        let name = e.str_or("name", "")?
+        let row = PricedModel {
+            model: CatalogModel {
+                id: qualified_model_id(provider, id),
+                provider: provider.clone(),
+                display_name: if name.is_empty() { id } else { name },
+                owned_by: e.str_or("owned_by", "")?,
+            },
+            context_length: e.u64_or("context_length", 0u64)?,
+        }
+        if e.opt_field("pricing")? is .Some(p) {
+            row.prompt_price = price_text(p, "prompt")?
+            row.completion_price = price_text(p, "completion")?
+            row.cache_read_price = price_text(p, "input_cache_read")?
+            row.cache_write_price = price_text(p, "input_cache_write")?
+        }
+        out.push(row)
+    }
+    out
+}
+
+/// USD per token as USD per million tokens. `.None` for a price that is missing, malformed, or
+/// negative, which is how OpenRouter marks a price that varies.
+priv fn per_million(price: str) -> Option<str> {
+    if price.is_empty() {
+        return .None
+    }
+    try {
+        let usd = decimal.Decimal.parse_exact(price)?
+        if usd.is_negative() {
+            return .None
+        }
+        .Some(usd.checked_mul(decimal.Decimal.from_i64(1000000i64))?.normalize().to_str())
+    } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+        decimal.Inexact { .. } => .None
+    }
+}
+
+/// `[pricing.<model>]` entries for every model with a known input and output price, keyed both by
+/// catalog id and by the bare id the provider itself is sent. The first model to claim a key keeps
+/// it. An unlisted cache rate is billed as plain input.
+pub fn pricing_from_catalog(models: [PricedModel]) -> Map<str, store.ModelPriceConfig> {
+    let out: Map<str, store.ModelPriceConfig> = Map.new()
+    for m in models {
+        let .Some(input) = per_million(m.prompt_price) else { continue }
+        let .Some(output) = per_million(m.completion_price) else { continue }
+        let price = store.ModelPriceConfig {
+            input: input.clone(),
+            cache_read: per_million(m.cache_read_price) ?? input.clone(),
+            cache_write: per_million(m.cache_write_price) ?? input,
+            output: output,
+        }
+        let id = m.model.id
+        for key in [id.clone(), id.strip_prefix("${m.model.provider}/") ?? id.clone()] {
+            if !out.contains(key) {
+                out.insert(key.clone(), price.clone())
+            }
+        }
+    }
+    out
+}

@@ -583,3 +583,323 @@ test "sequential and parallel tool outputs pass the same budget before the model
         }
     }
 }
+
+priv fn routing_config() -> store.Config {
+    let cfg = store.Config {}
+    cfg.agent.default_model = "main/kimi"
+    cfg.agent.fallback_models = ["openai/gpt-5.4"]
+    cfg.agent.reasoning_effort = "high"
+    let headers: Map<str, str> = Map.new()
+    headers.insert("x-team", "falq")
+    cfg.providers.insert("main", store.ProviderConfig { base_url: "https://main.test/v1", api_key: "k-main" })
+    cfg.providers.insert("anthropic", store.ProviderConfig { api_key: "k-ant", headers: headers })
+    cfg.providers.insert("openai", store.ProviderConfig { kind: "openai-responses", base_url: "https://oa.test/v1", api_key: "k-oa" })
+    cfg
+}
+
+priv fn routing_chain(cfg: store.Config) -> Vec<LlmEndpoint> {
+    let chain: Vec<LlmEndpoint> = []
+    for ep in cfg.resolve_endpoint_chain() {
+        chain.push(endpoint_from_resolved(ep))
+    }
+    chain
+}
+
+test "resolve_endpoints_for_model sends a qualified model to its own provider, then down the chain" {
+    let cfg = routing_config()
+    let chain = routing_chain(cfg)
+    let eps = resolve_endpoints_for_model(cfg, "anthropic/claude-opus-4-6", chain.view_of(), "s1")
+    assert eps.len() == 3u64
+    assert eps[0].base_url == "https://api.anthropic.com/v1" && eps[0].api_key == "k-ant"
+    assert eps[0].model == "claude-opus-4-6" && eps[0].wire() == .Anthropic
+    assert eps[0].session_id == "s1" && eps[0].reasoning_effort == "high" && eps[0].enable_tools
+    assert eps[0].headers.lookup("x-team") == .Some("falq")
+    assert eps[1].model == "kimi" && eps[2].model == "gpt-5.4" && eps[2].wire() == .Responses
+
+    // A target that is already in the chain is tried once.
+    let same = resolve_endpoints_for_model(cfg, "openai/gpt-5.4", chain.view_of())
+    assert same.len() == 2u64 && same[0].base_url == "https://oa.test/v1" && same[1].model == "kimi"
+
+    for (spec, want) in [("", "kimi"), ("other", "other"), ("nobody/m", "nobody/m")] {
+        let kept = resolve_endpoints_for_model(cfg, spec, chain.view_of())
+        assert kept.len() == 2u64 && kept[0].base_url == "https://main.test/v1" && kept[0].model == want
+    }
+}
+
+priv fn stub_sse(path: str, body: str) -> http.StubRoute fails { http.InvalidHeader } {
+    let headers = http.ResponseHead.new(200u16).with_header("content-type", "text/event-stream")?.headers
+    http.StubRoute.ok(.Post, .Exact { path: path.clone() }, 200u16, headers, std.bytes.of_str(body))
+}
+
+priv const RESPONSES_STREAM: str = r#"data: {"type":"response.created","response":{"id":"r1","error":null}}
+
+data: {"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","summary":[]}}
+
+data: {"type":"response.reasoning_summary_text.delta","output_index":0,"delta":"Look "}
+
+data: {"type":"response.reasoning_summary_text.delta","output_index":0,"delta":"first."}
+
+data: {"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","summary":[{"type":"summary_text","text":"Look first."}],"encrypted_content":"ENC"}}
+
+data: {"type":"response.output_text.delta","output_index":1,"delta":"Reading "}
+
+data: {"type":"response.output_text.delta","output_index":1,"delta":"it."}
+
+data: {"type":"response.output_item.done","output_index":1,"item":{"type":"message","content":[{"type":"output_text","text":"Reading it."}]}}
+
+data: {"type":"response.output_item.added","output_index":2,"item":{"type":"function_call","call_id":"call_1","name":"read_file","arguments":""}}
+
+data: {"type":"response.function_call_arguments.delta","output_index":2,"delta":"{\"path\":"}
+
+data: {"type":"response.function_call_arguments.delta","output_index":2,"delta":"\"a.md\"}"}
+
+data: {"type":"response.output_item.done","output_index":2,"item":{"type":"function_call","call_id":"call_1","name":"read_file","arguments":"{\"path\":\"a.md\"}"}}
+
+data: {"type":"response.completed","response":{"status":"completed","error":null,"incomplete_details":null,"usage":{"input_tokens":1000,"input_tokens_details":{"cached_tokens":400},"output_tokens":50}}}
+
+"#
+
+test "ConfigFallbackLlm speaks the Responses API and streams text, reasoning, a tool call and usage" {
+    let config = std.sync.Shared.new_mutex<store.Config>(routing_config())
+    defer std.sync.Shared.release_mutex<store.Config>(move config)
+    let stub = http.ClientStubConfig.empty().with_route(stub_sse("/v1/responses", RESPONSES_STREAM)?).with_chunk_size(9u64)
+    provide { std.sys.Host, McpTools.None, ExtraToolSpecs.None, http.Client.Stub(stub) } {
+        provide { ConfigFallbackLlm(config, "sess-1") } {
+            let seen: Vec<str> = []
+            let ask: Vec<Message> = [Message { role: "user", content: "hi" }]
+            let reply = Llm.complete("openai/gpt-5.4", "sys", ask.view_of(), { d =>
+                match d {
+                    .Text { text } => seen.push("t:${text}")
+                    .Thinking { text } => seen.push("r:${text}")
+                    _ => {}
+                }
+                true
+            })?
+            assert seen == ["r:Look ", "r:first.", "t:Reading ", "t:it."]
+            assert reply.text == "Reading it." && reply.thinking == "Look first."
+            assert reply.tool_calls == [ToolCall { id: "call_1", name: "read_file", args_json: "{\"path\":\"a.md\"}" }]
+            assert reply.reasoning == [ReasoningBlock { origin: "https://oa.test/v1", text: "Look first.", signature: "ENC" }]
+            assert reply.usage.input_tokens == 1000i64 && reply.usage.cache_read_tokens == 400i64 && reply.usage.output_tokens == 50i64
+
+            let sent = http.ClientStubCtrl.requests()
+            assert sent.len() == 1u64 && sent[0].url == "https://oa.test/v1/responses"
+            assert sent[0].headers.get("authorization") == .Some("Bearer k-oa")
+            assert sent[0].body is .Json { data }
+                && data.contains("\"model\":\"gpt-5.4\"")
+                && data.contains("\"reasoning\":{\"effort\":\"high\",\"summary\":\"auto\"}")
+                && data.contains("\"prompt_cache_key\":\"sess-1\"")
+        }
+    }
+}
+
+test "Responses requests carry history as input items, and failures keep their status" {
+    let origin = "https://oa.test/v1"
+    let msgs: Vec<Message> = [
+        Message { role: "system", content: "brief" },
+        Message { role: "user", content: "go" },
+        Message {
+            role: "assistant",
+            content: "ok",
+            tool_calls: [ToolCall { id: "c1", name: "glob", args_json: "{}" }],
+            reasoning: [ReasoningBlock { origin: origin.clone(), text: "why", signature: "ENC" }, ReasoningBlock { origin: "https://else.test", signature: "NO" }],
+        },
+        Message { role: "tool", content: "r1", tool_call_id: "c1", tool_name: "glob" },
+    ]
+    let body = encode_responses_request_json("gpt-5.4", "sys", msgs.view_of(), true, origin, [], "{\"type\":\"object\"}")?
+    assert body.contains("\"store\":false,\"instructions\":\"sys\\n\\nbrief\"")
+    assert body.contains("\"include\":[\"reasoning.encrypted_content\"]")
+    assert body.contains("\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"go\"}]},{\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"why\"}],\"encrypted_content\":\"ENC\"},{\"role\":\"assistant\",\"content\":\"ok\"},{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"glob\",\"arguments\":\"{}\"},{\"type\":\"function_call_output\",\"call_id\":\"c1\",\"output\":\"r1\"}]")
+    assert body.contains("{\"type\":\"function\",\"name\":\"read_file\"") && body.contains("\"text\":{\"format\":{\"type\":\"json_schema\"")
+    let probe = std.json.Writer.new()
+    probe.raw(body)?
+    assert !encode_responses_request_json("gpt-4.1", "", msgs.view_of(), false)?.contains("\"include\"")
+
+    let failed = StreamAcc.new(origin, 1u64)
+    let res: Result<bool, LlmError> = try failed.apply(.Responses, std.bytes.of_str(r#"{"type":"response.failed","response":{"error":{"code":"rate_limit_exceeded","message":"slow"}}}"#), { _d => true })
+    assert res is .Err(e) && e.status == 429u64 && e.message == "rate_limit_exceeded: slow"
+
+    let cut = StreamAcc.new(origin, 1u64)
+    let _ = cut.apply(.Responses, std.bytes.of_str(r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"content_filter"}}}"#), { _d => true })?
+    let declined: Result<LlmReply, LlmError> = try StreamAcc.finish(move cut, "gpt-5.4", 0i64)
+    assert declined is .Err(e) && e.message.contains("content_filter")
+
+    let whole = StreamAcc.new(origin, 1u64)
+    let _ = whole.apply(.Responses, std.bytes.of_str(r#"{"object":"response","error":null,"output":[{"type":"message","content":[{"type":"output_text","text":"plain"}]},{"type":"function_call","call_id":"c","name":"glob","arguments":"{}"}],"usage":{"input_tokens":3,"output_tokens":1}}"#), { _d => true })?
+    let reply = StreamAcc.finish(move whole, "gpt-5.4", 0i64)?
+    assert reply.text == "plain" && reply.tool_calls.len() == 1u64 && reply.usage.input_tokens == 3i64
+}
+
+test "reasoning effort takes each provider's own shape" {
+    let msgs: Vec<Message> = [Message { role: "user", content: "hi" }]
+    let oa = encode_chat_request_json("gpt-5.4", "", msgs.view_of(), false, "", [], "", "low", "cache-1")?
+    assert oa.contains("\"reasoning_effort\":\"low\"") && oa.contains("\"prompt_cache_key\":\"cache-1\"")
+    let plain = encode_chat_request_json("gpt-5.4", "", msgs.view_of(), false)?
+    assert !plain.contains("reasoning_effort") && !plain.contains("prompt_cache_key")
+
+    let origin = "https://api.anthropic.com/v1"
+    let new = encode_anthropic_request_json("claude-opus-5-6", "", msgs.view_of(), false, origin, [], "{\"type\":\"object\"}", "xhigh")?
+    assert new.contains("\"output_config\":{\"effort\":\"xhigh\",\"format\":{") && !new.contains("budget_tokens")
+    assert encode_anthropic_request_json("claude-opus-4-6", "", msgs.view_of(), false, origin, [], "", "xhigh")?.contains("\"effort\":\"high\"")
+    let old = encode_anthropic_request_json("claude-haiku-4-5", "", msgs.view_of(), false, origin, [], "", "low")?
+    assert old.contains("\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":4096}") && !old.contains("output_config")
+    // An open tool loop whose signed thinking is gone cannot turn budgeted thinking on.
+    msgs.push(Message { role: "assistant", content: "", tool_calls: [ToolCall { id: "c", name: "glob", args_json: "{}" }] })
+    msgs.push(Message { role: "tool", content: "r", tool_call_id: "c", tool_name: "glob" })
+    assert !encode_anthropic_request_json("claude-haiku-4-5", "", msgs.view_of(), false, origin, [], "", "low")?.contains("\"thinking\"")
+
+    assert encode_gemini_request_json("gemini-3.5-flash", "", msgs.view_of(), false, [], "", "max")?.contains("\"thinkingLevel\":\"high\"")
+    assert encode_gemini_request_json("gemini-2.5-pro", "", msgs.view_of(), false, [], "", "low")?.contains("\"thinkingBudget\":2048")
+}
+
+priv layer PluginToolSpecs: ExtraToolSpecs {
+    fn specs() -> Vec<ToolSpec> {
+        [ToolSpec { name: "plugin__calc__add", description: "Add", params_json: "{\"type\":\"object\"}" }]
+    }
+    fn filter_builtin(specs: Vec<ToolSpec>) -> Vec<ToolSpec> {
+        without_mcp_tools(specs)
+    }
+}
+
+test "custom headers, the cache key and a host's extra tools reach the request" {
+    let body = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+    let headers: Map<str, str> = Map.new()
+    headers.insert("x-team", "falq")
+    headers.insert("Authorization", "Token t")
+    let ep = LlmEndpoint { base_url: "https://x.test/v1", api_key: "k", model: "m", enable_tools: true, session_id: "s-9", headers: headers }
+    let msgs: Vec<Message> = [Message { role: "user", content: "hi" }]
+    provide { std.sys.Host, McpTools.None, http.Client.Stub(http.ClientStubConfig.empty().with_route(stub_sse("/v1/chat/completions", body)?)) } {
+        let _ = provide { PluginToolSpecs } { stream_with_extra_tools(ep, "", msgs.view_of(), { _d => true })? }
+        let _ = stream_completion(ep, "", msgs.view_of(), { _d => true })?
+        ep.prompt_cache_key = "own-key"
+        let _ = stream_completion(ep, "", msgs.view_of(), { _d => true })?
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].headers.get("x-team") == .Some("falq") && sent[0].headers.get("authorization") == .Some("Token t")
+        assert sent[0].body is .Json { data }
+            && data.contains("\"plugin__calc__add\"")
+            && data.contains("\"read_file\"")
+            && !data.contains("\"mcp_tool_call\"")
+            && data.contains("\"prompt_cache_key\":\"s-9\"")
+        assert sent[1].body is .Json { data } && data.contains("\"mcp_tool_call\"") && !data.contains("plugin__")
+        assert sent[2].body is .Json { data } && data.contains("\"prompt_cache_key\":\"own-key\"")
+    }
+}
+
+test "the byte limit follows the token limit, and compaction keeps an earlier summary" {
+    assert ContextBudget {}.char_limit() == 400000u64
+    assert ContextBudget { max_chars: 9u64 }.char_limit() == 9u64
+    assert ContextBudget { max_tokens: 0u64 }.char_limit() == std.u64.MAX
+
+    let hist: Vec<Message> = [Message { role: "system", content: "[Prior Conversation Summary]\nbuilt the parser" }]
+    for i in 0u64..20u64 {
+        hist.push(Message { role: "user", content: "${i}:${"w".repeat(10000u64)}" })
+    }
+    // 200 KB is over the old 120 KB cut but within 100k tokens.
+    assert !transform_context(hist.view_of(), ContextBudget {}).compacted
+
+    let cut = transform_context(hist.view_of(), ContextBudget { max_tokens: 10000u64, keep_recent: 3u64 })
+    assert cut.compacted && cut.messages.len() == 4u64
+    assert cut.messages[0] == hist[0] && cut.summary == hist[0].content && cut.messages[1].content.starts_with("17:")
+    let guarded = guard_context(hist.view_of(), ContextGuard { max_tokens: 10000u64, keep_recent: 3u64 })
+    assert guarded.messages == cut.messages
+    // A summary already among the newest messages is not repeated.
+    assert transform_context(hist[0u64..3u64], ContextBudget { max_tokens: 10u64, keep_recent: 5u64 }).messages.len() == 3u64
+}
+
+/// Asks for one large listing per step until `steps` are done, noting the biggest prompt it was sent.
+priv layer LongLoopLlm(peak: std.sync.Shared<std.sync.Mutex<u64>>, steps: u64): Llm {
+    fn complete(_model: str, _system_prompt: str, messages: [Message], _on_delta: LlmDelta -> bool) -> LlmReply fails { LlmError } {
+        let size = estimate_history_tokens(messages)
+        std.sync.Shared.with_mutex<u64, ()>(peak, { mut p => p = std.num.max(p, size) })
+        let done = messages.len() / 2u64
+        if done >= steps {
+            return LlmReply { text: "done", thinking: "", tool_calls: [], usage: TokenUsage {} }
+        }
+        LlmReply {
+            text: "",
+            thinking: "",
+            tool_calls: [ToolCall { id: "c${done}", name: "bash", args_json: "{}" }],
+            usage: TokenUsage {},
+            reasoning: [ReasoningBlock { origin: "o", signature: "S${done}" }],
+        }
+    }
+}
+
+test "a long tool loop shakes old outputs in place and drops the signed reasoning that outlived them" {
+    let peak = std.sync.Shared.new_mutex<u64>(0u64)
+    defer std.sync.Shared.release_mutex<u64>(move peak)
+    provide { LongLoopLlm(peak, 60u64), GiantTools, NoopSink } {
+        let out = run_turn(TurnRequest { thread_id: "t", model: "m", system_prompt: "", prompt: "go", max_steps: 80u64 }, [])?
+        assert out.text == "done" && out.messages.len() == 122u64
+        // 60 outputs of 12 KB are about 180k tokens; the loop never sends more than its budget.
+        let seen = std.sync.Shared.with_mutex<u64, u64>(peak, { mut p => p })
+        assert seen > 70000u64 && seen < 80000u64
+        assert out.messages[2].content.len() <= 400u64 && out.messages[2].content.contains("[omitted ")
+        assert out.messages[120].content.len() > 11000u64
+        // The first call precedes every edit; the third followed one.
+        assert out.messages[1].reasoning.len() == 1u64 && out.messages[5].reasoning.is_empty()
+    }
+}
+
+test "Role round-trips its wire spelling and rejects anything else" {
+    for r in [Role.System, Role.User, Role.Assistant, Role.Tool] {
+        assert Role.parse(r.as_str()) == .Some(r)
+    }
+    assert Role.parse("Tool") is .None && Role.parse("") is .None
+    assert Message { role: "tool", content: "" }.has_role(.Tool)
+}
+
+priv struct NamedStep {
+    pub name: str
+    pub output: str
+}
+
+/// A `StepStore` that also remembers step names.
+priv layer NamedSteps(rows: std.sync.Shared<std.sync.Mutex<Map<i64, NamedStep>>>): StepStore {
+    fn load_step(_workflow_id: str, step_id: i64) -> Option<str> {
+        std.sync.Shared.with_mutex<Map<i64, NamedStep>, Option<str>>(rows, { mut m =>
+            if m.get_view(step_id) is .Some(s) { .Some(s.output.clone()) } else { .None }
+        })
+    }
+    fn load_step_name(_workflow_id: str, step_id: i64) -> Option<str> {
+        std.sync.Shared.with_mutex<Map<i64, NamedStep>, Option<str>>(rows, { mut m =>
+            if m.get_view(step_id) is .Some(s) { .Some(s.name.clone()) } else { .None }
+        })
+    }
+    fn save_step(_workflow_id: str, step_id: i64, step_name: str, output_json: str) {
+        std.sync.Shared.with_mutex<Map<i64, NamedStep>, ()>(rows, { mut m =>
+            m.insert(step_id, NamedStep { name: step_name.clone(), output: output_json.clone() })
+        })
+    }
+}
+
+priv layer CountedTools(ran: std.sync.Shared<std.sync.Atomic<u64>>): ToolRunner {
+    fn execute(call: ToolCall) -> str fails { ToolError } {
+        count_tool_run(ran)
+        "out:${call.id}"
+    }
+}
+
+test "replaying a StepStore reruns no tool, and a step saved under another name is not trusted" {
+    let ran = std.sync.Shared.new_atomic<u64>(0u64)
+    defer { std.sync.Shared.release_atomic<u64>(move ran) }
+    let rows = std.sync.Shared.new_mutex<Map<i64, NamedStep>>(Map.new())
+    defer std.sync.Shared.release_mutex<Map<i64, NamedStep>>(move rows)
+    let req = TurnRequest { thread_id: "t", model: "m", system_prompt: "s", prompt: "fan out" }
+    provide { std.sys.Host, std.tasks.PoolTasks, FourSlowCallsLlm, CountedTools(ran), NoopSink, NamedSteps(rows), NoopTurnControl } {
+        let first = run_turn_durable(req, "wf", [])?
+        assert tool_runs(ran) == 4u64
+        let again = run_turn_durable(req, "wf", [])?
+        let parallel = run_turn_durable_parallel(req, "wf", [])?
+        assert again == first && parallel == first && tool_runs(ran) == 4u64
+
+        // Step 2 was journaled by some other tool: it and everything after it run again.
+        for sequential in [true, false] {
+            std.sync.Shared.with_mutex<Map<i64, NamedStep>, ()>(rows, { mut m =>
+                m.insert(2i64, NamedStep { name: "write_file", output: "stale" })
+            })
+            let before = tool_runs(ran)
+            let out = if sequential { run_turn_durable(req, "wf", [])? } else { run_turn_durable_parallel(req, "wf", [])? }
+            assert out == first && tool_runs(ran) == before + 3u64
+        }
+    }
+}

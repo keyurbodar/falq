@@ -1,11 +1,27 @@
 /// `oh-my-pi`-style 2-stage context pipeline: workspace `AGENTS.md` discovery, token-budget compaction, and wire normalization.
 namespace agent
 
+/// The token budget of a turn's context unless a caller sets its own.
+priv const CONTEXT_MAX_TOKENS: u64 = 100000u64
+priv const CONTEXT_KEEP_RECENT: u64 = 12u64
+priv const SUMMARY_MARKER: str = "[Prior Conversation Summary]"
+
+/// Limits on the history a turn starts from. `0` turns a token or byte limit off, except that
+/// `max_chars: 0` follows `max_tokens` at four bytes per token.
 @derive(Copy, Eq, Show)
 pub struct ContextBudget {
     pub max_messages: u64 = 40u64
-    pub max_chars: u64 = 120000u64
-    pub keep_recent: u64 = 12u64
+    pub max_chars: u64 = 0u64
+    pub keep_recent: u64 = CONTEXT_KEEP_RECENT
+    pub max_tokens: u64 = CONTEXT_MAX_TOKENS
+}
+
+/// The byte limit in force.
+pub fn ContextBudget.char_limit(b: ContextBudget) -> u64 {
+    if b.max_chars > 0u64 {
+        return b.max_chars
+    }
+    if b.max_tokens == 0u64 || b.max_tokens > std.u64.MAX / 4u64 { std.u64.MAX } else { b.max_tokens * 4u64 }
 }
 
 @derive(Eq, Show)
@@ -23,7 +39,21 @@ priv fn estimate_history_chars(history: [Message]) -> u64 {
     total
 }
 
-/// `history` whole when `fits`; else shaken, if that is enough; else cut to the `keep_recent` newest.
+/// The summary an earlier compaction left among the leading system messages.
+priv fn leading_summary(history: [Message]) -> Option<u64> {
+    for i in 0u64..history.len() {
+        if !history[i].has_role(.System) {
+            return .None
+        }
+        if history[i].content.starts_with(SUMMARY_MARKER) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// `history` whole when `fits`; else shaken, if that is enough; else cut to the `keep_recent` newest
+/// behind the summary of an earlier compaction, if it opens with one.
 priv fn fit_history(history: [Message], keep_recent: u64, fits: [Message] -> bool) -> TransformedContext {
     if fits(history) {
         let direct: Vec<Message> = Vec.with_capacity(history.len())
@@ -37,14 +67,21 @@ priv fn fit_history(history: [Message], keep_recent: u64, fits: [Message] -> boo
         let summary = "shaken: ${shaken.dropped_reads} superseded reads and ${shaken.pruned_tool_outputs} stale tool outputs, ${shaken.chars_saved} bytes saved"
         return TransformedContext { messages: shaken.messages, compacted: true, summary: summary }
     }
-    let kept = compact_history(history, "", keep_recent)
+    let recent = compact_history(shaken.messages.view_of(), "", keep_recent)
+    let kept: Vec<Message> = []
+    if leading_summary(shaken.messages.view_of()) is .Some(at) && at + recent.len() < shaken.messages.len() {
+        kept.push(shaken.messages[at].clone())
+    }
+    kept.append_move(recent)
     let summary = if kept.len() > 0u64 { kept[0].content.clone() } else { "" }
     TransformedContext { messages: kept, compacted: true, summary: summary }
 }
 
 pub fn transform_context(history: [Message], budget: ContextBudget) -> TransformedContext {
     fit_history(history, budget.keep_recent) { h =>
-        h.len() <= budget.max_messages && estimate_history_chars(h) <= budget.max_chars
+        h.len() <= budget.max_messages
+            && estimate_history_chars(h) <= budget.char_limit()
+            && (budget.max_tokens == 0u64 || estimate_history_tokens(h) <= budget.max_tokens)
     }
 }
 
@@ -140,7 +177,7 @@ pub fn shake_context(messages: [Message], keep_recent: u64 = 6u64, max_stale_too
                 calls.insert(tc.id.clone(), span)
             }
         }
-        let known: Option<ReadSpan> = if m.role == "tool" && !is_failed_output(m.content) { calls.lookup(m.tool_call_id) } else { .None }
+        let known: Option<ReadSpan> = if m.has_role(.Tool) && !is_failed_output(m.content) { calls.lookup(m.tool_call_id) } else { .None }
         spans.push(known)
     }
 
@@ -164,7 +201,7 @@ pub fn shake_context(messages: [Message], keep_recent: u64 = 6u64, max_stale_too
     for i in 0u64..messages.len() {
         let orig = messages[i]
         let replaced: Option<str> = .None
-        if i < old && orig.role == "tool" && !is_pinned(orig.content) {
+        if i < old && orig.has_role(.Tool) && !is_pinned(orig.content) {
             if superseded[i] && spans[i] is .Some(span) {
                 let stub = "[superseded read of ${span.path}; latest content is later in thread]"
                 if stub.len() < orig.content.len() {
@@ -217,8 +254,8 @@ pub fn truncate_tool_output(raw: str, max_bytes: u64 = 24576u64) -> str {
 /// enough, compacted to the `keep_recent` newest messages.
 @derive(Copy, Eq, Show)
 pub struct ContextGuard {
-    pub max_tokens: u64 = 100000u64
-    pub keep_recent: u64 = 12u64
+    pub max_tokens: u64 = CONTEXT_MAX_TOKENS
+    pub keep_recent: u64 = CONTEXT_KEEP_RECENT
 }
 
 /// A rough token count: about four bytes per token.
@@ -239,4 +276,31 @@ priv fn estimate_history_tokens(history: [Message]) -> u64 {
 
 pub fn guard_context(history: [Message], guard: ContextGuard) -> TransformedContext {
     fit_history(history, guard.keep_recent) { h => estimate_history_tokens(h) <= guard.max_tokens }
+}
+
+/// Shakes the messages of a running turn in place once they fill three quarters of the guard's
+/// budget; says whether anything changed. Message count and order stay the same.
+///
+/// Signed reasoning is only valid after the exact messages it was produced from, and providers
+/// reject it otherwise, so blocks that follow the first rewritten message are dropped.
+pub fn shake_running_turn(mut msgs: Vec<Message>, guard: ContextGuard) -> bool {
+    if guard.max_tokens == 0u64 || estimate_history_tokens(msgs.view_of()) < guard.max_tokens - guard.max_tokens / 4u64 {
+        return false
+    }
+    let shaken = shake_context(msgs.view_of())
+    if shaken.chars_saved == 0u64 {
+        return false
+    }
+    let next: Vec<Message> = Vec.with_capacity(msgs.len())
+    let edited = false
+    for i in 0u64..msgs.len() {
+        let m = shaken.messages[i].clone()
+        if edited && !m.reasoning.is_empty() {
+            m.reasoning = m.reasoning.filter { b => !b.is_bound() }
+        }
+        edited = edited || m.content != msgs[i].content
+        next.push(m)
+    }
+    msgs = next
+    true
 }

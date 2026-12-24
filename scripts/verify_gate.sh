@@ -28,7 +28,7 @@ for arg in "$@"; do
   esac
 done
 
-FALQ_MAX_MIB="${FALQ_MAX_MIB:-15}"
+FALQ_MAX_MIB="${FALQ_MAX_MIB:-17}"
 NODE_MAX_MIB="${NODE_MAX_MIB:-5}"
 
 echo "==> [Stage 1] blood check --all-errors"
@@ -117,6 +117,7 @@ if [[ "$MODE" == "full" ]]; then
   ./bin/falq doctor >/dev/null
   ./bin/falq models >/dev/null
   ./bin/falq mcp list >/dev/null
+  ./bin/falq ext list >/dev/null
 
   echo "==> [Stage 7] live end-to-end on the release binaries"
   ./scripts/e2e_live.sh

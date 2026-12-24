@@ -1,97 +1,296 @@
 namespace realtime
 
+// Model check of the real `Broker`: two channels sharing one idempotency key, a subscriber on channel 0,
+// and a restart under a new epoch. Every edge rebuilds a broker from the compact state, calls the
+// production method and reads the broker back.
+
+priv const BROKER_KEEP: u64 = 2u64
+/// Enough publishes on channel 0 to trim its history twice.
+priv const BROKER_MAX_TOP: u64 = 7u64
+priv const BROKER_KEY: str = "k"
+
 @derive(Copy, Eq, Hash, Show)
 priv enum BrokerAct {
-    PubNew
-    PubIdemRepeat
-    RecoverCurrent
-    RecoverStaleEpoch
+    Publish { ch: u64 }
+    PublishKeyed { ch: u64 }
+    CatchUp
+    Restart
 }
 
 @derive(Copy, Eq, Hash, Show)
+priv struct BrokerChan {
+    pub top: u64
+    /// Publications still held; they are the newest ones, up to `top`.
+    pub held: u64
+    /// Offset stored for `BROKER_KEY`, or 0.
+    pub key_offset: u64
+}
+
+@derive(Eq, Hash, Show)
 priv struct BrokerModelState {
-    pub offset: u64
-    pub unique_pubs: u64
-    pub idem_seen: bool
-    pub stale_epoch_rejected: bool
-    pub monotonic_ok: bool
+    pub c0: BrokerChan
+    pub c1: BrokerChan
+    pub boot: u64
+    /// Last offset the subscriber saw, and the boot it saw it in.
+    pub cursor: u64
+    pub cursor_boot: u64
+    pub publish_broken: bool
+    pub history_broken: bool
+    pub delivery_broken: bool
+}
+
+/// A defect put back by tampering with the broker or the call.
+@derive(Copy, Eq, Show)
+priv enum BrokerBug {
+    None
+    /// A retry carries no idempotency key, so the broker cannot suppress it.
+    LoseKey
+    /// Publishing drops one publication more than the trim allows.
+    OverTrim
+    /// A stale epoch reaches `recover` as an unknown one.
+    HideEpoch
 }
 
 @derive(Copy)
-priv struct BrokerModel {}
+priv struct BrokerModel {
+    pub bug: BrokerBug
+}
+
+priv fn broker_channel(ch: u64) -> str {
+    if ch == 0u64 { "thread:0" } else { "thread:1" }
+}
+
+priv fn broker_epoch(boot: u64) -> str {
+    "boot-${boot}"
+}
+
+/// Names the channel and the offset, so a publication that lands in the wrong place shows.
+priv fn broker_payload(ch: u64, offset: u64) -> str {
+    "${ch}#${offset}"
+}
+
+priv fn BrokerModelState.chan(s: BrokerModelState, ch: u64) -> BrokerChan {
+    if ch == 0u64 { s.c0 } else { s.c1 }
+}
+
+priv fn broker_rebuild(s: BrokerModelState) -> Broker needs { std.sys.Random } fails { std.sys.IoError, cache.Error } {
+    let b = Broker.new(broker_epoch(s.boot), BROKER_KEEP)?
+    for ch in 0u64..2u64 {
+        let c = s.chan(ch)
+        if c.top > 0u64 {
+            let st = ChannelStream { top_offset: c.top, history: [] }
+            for off in c.top - c.held + 1u64..c.top + 1u64 {
+                st.history.push(Publication { offset: off, event: "e", data_json: broker_payload(ch, off), time_ms: 0i64 })
+            }
+            b.channels.insert(broker_channel(ch), st)
+        }
+        if c.key_offset > 0u64 {
+            let _ = b.idempotency.put_at(idem_cache_key(broker_channel(ch), BROKER_KEY), c.key_offset, 0u64)
+        }
+    }
+    b
+}
+
+/// Whether `pubs` are exactly the offsets `from..=to` of `ch`, in order, each with its own payload.
+priv fn broker_run_is(pubs: [Publication], ch: u64, from: u64, to: u64) -> bool {
+    if pubs.len + from != to + 1u64 {
+        return false
+    }
+    for i in 0u64..pubs.len {
+        if pubs[i].offset != from + i || pubs[i].data_json != broker_payload(ch, from + i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn broker_read_chan(b: Broker, ch: u64) -> BrokerChan {
+    let key_offset = b.idempotency.peek_at(idem_cache_key(broker_channel(ch), BROKER_KEY), 0u64) ?? 0u64
+    if b.channels.get_view(broker_channel(ch)) is .Some(st) {
+        return BrokerChan { top: st.top_offset, held: st.history.len(), key_offset: key_offset }
+    }
+    BrokerChan { top: 0u64, held: 0u64, key_offset: key_offset }
+}
+
+/// Whether the history of `ch` is the unbroken newest run, within its retention bounds.
+priv fn broker_history_ok(b: Broker, ch: u64) -> bool {
+    let .Some(st) = b.channels.get_view(broker_channel(ch)) else { return true }
+    let held = st.history.len()
+    let least = std.num.min<u64>(st.top_offset, BROKER_KEEP)
+    held >= least && held <= BROKER_KEEP * 2u64 && held <= st.top_offset
+        && broker_run_is(st.history.view_of(), ch, st.top_offset - held + 1u64, st.top_offset)
+}
+
+/// Checks one `recover` answer against what the channel is known to hold. Offset 0 means "from the
+/// oldest you have", so only a positive `since` can be owed a gap report.
+priv fn broker_recovery_ok(s: BrokerModelState, ch: u64, since: u64, boot: u64, r: RecoveryResult) -> bool {
+    let c = s.chan(ch)
+    if r.pos.epoch != broker_epoch(s.boot) {
+        return false
+    }
+    if boot != s.boot {
+        return r.epoch_mismatch && !r.recovered && r.pubs.is_empty()
+    }
+    let oldest = c.top - c.held + 1u64
+    let lost = since > 0u64 && since + 1u64 < oldest
+    let from = if since + 1u64 < oldest { oldest } else { since + 1u64 }
+    !r.epoch_mismatch && r.recovered == !lost && r.pos.offset == c.top && broker_run_is(r.pubs.view_of(), ch, from, c.top)
+}
+
+priv fn broker_publish(m: BrokerModel, mut b: Broker, s: BrokerModelState, ch: u64, keyed: bool) -> bool needs { std.sys.Clock } {
+    let c = s.chan(ch)
+    if m.bug == .OverTrim && c.held == BROKER_KEEP {
+        let st = ChannelStream { top_offset: c.top, history: [] }
+        st.history.push(Publication { offset: c.top, event: "e", data_json: broker_payload(ch, c.top), time_ms: 0i64 })
+        b.channels.insert(broker_channel(ch), st)
+    }
+    let is_retry = keyed && c.key_offset > 0u64
+    let r = b.publish(PublishInput {
+        channel: broker_channel(ch),
+        event: "e",
+        data_json: broker_payload(ch, c.top + 1u64),
+        idempotency_key: if keyed && !(m.bug == .LoseKey && is_retry) { BROKER_KEY.clone() } else { "" },
+    })
+    let want = if is_retry { c.key_offset } else { c.top + 1u64 }
+    let now = broker_read_chan(b, ch)
+    r.suppressed == is_retry && r.pos.offset == want && r.pos.epoch == broker_epoch(s.boot)
+        && now.top == std.num.max<u64>(c.top, want)
+        && now.key_offset == if keyed { want } else { c.key_offset }
+        && broker_read_chan(b, 1u64 - ch) == s.chan(1u64 - ch)
+}
+
+priv fn broker_step(m: BrokerModel, s: BrokerModelState, a: BrokerAct) -> BrokerModelState needs { std.sys.Random, std.sys.Clock } fails { std.sys.IoError, cache.Error } {
+    let next = s.clone()
+    if a == .Restart {
+        next.boot += 1u64
+        next.c0 = BrokerChan { top: 0u64, held: 0u64, key_offset: 0u64 }
+        next.c1 = next.c0
+    }
+    let b = broker_rebuild(next)?
+    match a {
+        .Publish { ch } => {
+            next.publish_broken = !broker_publish(m, mut b, s, ch, false)
+        }
+        .PublishKeyed { ch } => {
+            next.publish_broken = !broker_publish(m, mut b, s, ch, true)
+        }
+        .CatchUp => {
+            let r = b.recover(broker_channel(0u64), s.cursor, broker_epoch(s.cursor_boot))
+            next.delivery_broken = !broker_recovery_ok(s, 0u64, s.cursor, s.cursor_boot, r)
+            // As `EventHubState.catch_up` does: a new epoch restarts the subscriber from the oldest event held.
+            if r.epoch_mismatch {
+                let fresh = b.recover(broker_channel(0u64), 0u64, "")
+                next.delivery_broken = next.delivery_broken || !broker_recovery_ok(s, 0u64, 0u64, s.boot, fresh)
+                r = fresh
+            }
+            next.cursor = r.pos.offset
+            next.cursor_boot = s.boot
+        }
+        .Restart => {}
+    }
+    next.c0 = broker_read_chan(b, 0u64)
+    next.c1 = broker_read_chan(b, 1u64)
+    next.history_broken = !broker_history_ok(b, 0u64) || !broker_history_ok(b, 1u64)
+    next
+}
+
+/// Asks the real broker for every position either channel could be asked for, in this boot and the last.
+priv fn broker_sweep_ok(m: BrokerModel, s: BrokerModelState) -> bool needs { std.sys.Random } fails { std.sys.IoError, cache.Error } {
+    let b = broker_rebuild(s)?
+    for ch in 0u64..2u64 {
+        for since in 0u64..s.chan(ch).top + 1u64 {
+            for boot in 0u64..s.boot + 1u64 {
+                let epoch = if m.bug == .HideEpoch && boot != s.boot { "" } else { broker_epoch(boot) }
+                if !broker_recovery_ok(s, ch, since, boot, b.recover(broker_channel(ch), since, epoch)) {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
 
 impl verify.Named<BrokerAct> for BrokerModel {
     fn action_name(_m: BrokerModel, a: BrokerAct) -> str {
         match a {
-            .PubNew => "pub_new"
-            .PubIdemRepeat => "pub_idem_repeat"
-            .RecoverCurrent => "recover_current"
-            .RecoverStaleEpoch => "recover_stale_epoch"
+            .Publish { ch } => "publish_${ch}"
+            .PublishKeyed { ch } => "publish_keyed_${ch}"
+            .CatchUp => "catch_up"
+            .Restart => "restart"
         }
     }
 }
 
 impl verify.Model<BrokerModelState, BrokerAct> for BrokerModel {
     fn init(_m: BrokerModel, mut out: Vec<BrokerModelState>) {
+        let empty = BrokerChan { top: 0u64, held: 0u64, key_offset: 0u64 }
         out.push(BrokerModelState {
-            offset: 0u64,
-            unique_pubs: 0u64,
-            idem_seen: false,
-            stale_epoch_rejected: true,
-            monotonic_ok: true,
+            c0: empty,
+            c1: empty,
+            boot: 0u64,
+            cursor: 0u64,
+            cursor_boot: 0u64,
+            publish_broken: false,
+            history_broken: false,
+            delivery_broken: false,
         })
     }
 
     fn actions(_m: BrokerModel, s: BrokerModelState, mut out: Vec<BrokerAct>) {
-        if s.offset < 4u64 {
-            out.push(.PubNew)
-            out.push(.PubIdemRepeat)
+        for ch in 0u64..2u64 {
+            let c = s.chan(ch)
+            let more = c.top < if ch == 0u64 { BROKER_MAX_TOP } else { 2u64 }
+            if more {
+                out.push(.Publish { ch: ch })
+            }
+            if more || c.key_offset > 0u64 {
+                out.push(.PublishKeyed { ch: ch })
+            }
         }
-        out.push(.RecoverCurrent)
-        out.push(.RecoverStaleEpoch)
+        out.push(.CatchUp)
+        if s.boot == 0u64 {
+            out.push(.Restart)
+        }
     }
 
-    fn step(_m: BrokerModel, s: BrokerModelState, a: BrokerAct) -> Option<BrokerModelState> {
-        let next = s
-        match a {
-            .PubNew => {
-                next.offset += 1u64
-                next.unique_pubs += 1u64
-            }
-            .PubIdemRepeat => {
-                if !next.idem_seen {
-                    next.idem_seen = true
-                    next.offset += 1u64
-                    next.unique_pubs += 1u64
-                }
-            }
-            .RecoverCurrent => {
-                next.monotonic_ok = next.offset == next.unique_pubs
-            }
-            .RecoverStaleEpoch => {
-                next.stale_epoch_rejected = true
-            }
+    fn step(m: BrokerModel, s: BrokerModelState, a: BrokerAct) -> Option<BrokerModelState> {
+        provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+            (try broker_step(m, s, a)).ok()
         }
-        .Some(next)
     }
 
-    fn check(_m: BrokerModel, s: BrokerModelState, mut bad: Vec<verify.FailureId>) {
-        if s.offset != s.unique_pubs {
-            bad.push(verify.FailureId.invariant("offset", .Custom("idempotent_pub_corrupted_offset")))
+    fn check(m: BrokerModel, s: BrokerModelState, mut bad: Vec<verify.FailureId>) {
+        if s.publish_broken {
+            bad.push(verify.FailureId.invariant("publish", .Custom("wrong_offset_or_retry_not_suppressed")))
         }
-        if !s.stale_epoch_rejected {
-            bad.push(verify.FailureId.invariant("epoch", .Custom("stale_epoch_not_rejected")))
+        if s.history_broken {
+            bad.push(verify.FailureId.invariant("history", .Custom("retained_run_broken")))
         }
-        if !s.monotonic_ok {
-            bad.push(verify.FailureId.invariant("monotonic", .Custom("non_monotonic_stream")))
+        let swept = s.history_broken || provide { std.sys.Random.Fixed } { (try broker_sweep_ok(m, s)).ok() ?? false }
+        if s.delivery_broken || !swept {
+            bad.push(verify.FailureId.invariant("recover", .Custom("gap_duplicate_or_stale_epoch")))
         }
     }
 }
 
-test "pkg/verify exhaustively proves Realtime Broker monotonic offset, idempotency, and epoch invariants" {
-    let sp = verify.spec<BrokerModel, BrokerModelState, BrokerAct>(BrokerModel {})
-    let res = sp.explore(verify.ExploreOptions { deadlock: false, max_states: .Some(1024u64) })
-    assert res.is_exhausted() && res.states_len() >= 8u64
+test "pkg/verify proves the real Broker's offsets, retention, idempotency, epoch resets and gap-free recovery" {
+    let sp = verify.spec<BrokerModel, BrokerModelState, BrokerAct>(BrokerModel { bug: .None })
+    let res = sp.explore(verify.ExploreOptions { name: "broker", deadlock: true, max_states: .Some(20000u64) })
+    assert res.is_exhausted() && res.states_len() >= 4000u64
+}
+
+priv fn broker_mutant(bug: BrokerBug, op: str, why: str) -> verify.BreakVerdict {
+    let sp = verify.spec<BrokerModel, BrokerModelState, BrokerAct>(BrokerModel { bug: bug })
+    let found = sp.try_explore(verify.ExploreOptions { name: "broker", max_states: .Some(20000u64) })
+    verify.breaks(std.text.show(bug), found.verdict, op: .Some(op.clone()), kind: .Some(.Custom(why.clone())))
+}
+
+test "the Broker model catches a lost idempotency key, an early trim and a hidden epoch change" {
+    verify.assert_all_break([
+        broker_mutant(.LoseKey, "publish", "wrong_offset_or_retry_not_suppressed"),
+        broker_mutant(.OverTrim, "history", "retained_run_broken"),
+        broker_mutant(.HideEpoch, "recover", "gap_duplicate_or_stale_epoch"),
+    ])
 }
 
 test "Broker publish, NUL-keyed W-TinyLFU idempotency, epoch mismatch rejection, and cursor recovery" {

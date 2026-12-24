@@ -62,3 +62,47 @@ test "next_runnable serializes each thread in order while other threads proceed,
     assert rec.attempts == 3u64
     assert (try q.start_turn("c1")).is_err()
 }
+
+test "start_turn refuses a second turn on a busy thread and spends none of its attempts" {
+    let q = TurnQueue.new()
+    let _ = q.enqueue("a1", "thr-a", "op-a1", 3u64)?
+    let _ = q.enqueue_recovered("a2", "thr-a", "op-a2", 1u64, 1u64)?
+    let _ = q.start_turn("a1")?
+    let busy = QueueError.ThreadBusy { thread_id: "thr-a", active_workflow_id: "a1" }
+    assert (try q.start_turn("a2")).err() == .Some(busy.clone())
+    let _ = q.pause_for_confirm("a1", "call-1")?
+    assert (try q.start_turn("a2")).err() == .Some(busy.clone())
+    assert q.active_by_thread.get_cloned("thr-a") == .Some("a1")
+
+    // Its attempts were already spent before the crash, which only shows once the thread is free.
+    let _ = q.cancel("a1")?
+    assert (try q.start_turn("a2")).err() == .Some(QueueError.AttemptLimitExceeded { workflow_id: "a2", attempts: 2u64 })
+    assert q.active_by_thread.len() == 0u64
+}
+
+test "cancel refuses finished turns and leaves the running turn's lock alone" {
+    let q = TurnQueue.new()
+    let _ = q.enqueue("a1", "thr-a", "op-a1", 3u64)?
+    let _ = q.enqueue("a2", "thr-a", "op-a2", 3u64)?
+    let _ = q.start_turn("a1")?
+    let _ = q.complete("a1")?
+    let _ = q.start_turn("a2")?
+    assert (try q.cancel("a1")).err() == .Some(QueueError.InvalidTransition { from: .Completed, to: .Cancelled })
+    assert q.active_by_thread.get_cloned("thr-a") == .Some("a2")
+    let _ = q.cancel("a2")?
+    assert (try q.cancel("a2")).err() == .Some(QueueError.InvalidTransition { from: .Cancelled, to: .Cancelled })
+}
+
+test "enqueue refuses a workflow id the queue still holds, live or finished" {
+    let q = TurnQueue.new()
+    let _ = q.enqueue("a1", "thr-a", "op-a1", 3u64)?
+    let _ = q.start_turn("a1")?
+    let known = QueueError.DuplicateOp { workflow_id: "a1" }
+    assert (try q.enqueue("a1", "thr-a", "op-other", 3u64)).err() == .Some(known.clone())
+    assert (try q.enqueue_recovered("a1", "thr-b", "", 3u64, 1u64)).err() == .Some(known.clone())
+    let _ = q.complete("a1")?
+    assert (try q.enqueue("a1", "thr-a", "op-other", 3u64)).err() == .Some(known.clone())
+    assert !q.op_index.contains("op-other")
+    assert q.forget("a1")
+    assert q.enqueue("a1", "thr-a", "op-a1", 3u64)?.phase == .Queued
+}

@@ -30,6 +30,7 @@ pub enum QueueError {
     NotFound { workflow_id: str }
     InvalidTransition { from: TurnPhase, to: TurnPhase }
     AttemptLimitExceeded { workflow_id: str, attempts: u64 }
+    ThreadBusy { thread_id: str, active_workflow_id: str }
 }
 
 pub struct TurnQueue {
@@ -46,6 +47,20 @@ pub fn TurnQueue.new() -> TurnQueue {
     }
 }
 
+/// Whether a turn in phase `p` is finished for good: no operation but `forget` may touch it again.
+pub fn TurnPhase.is_terminal(p: TurnPhase) -> bool {
+    p == .Completed || p == .Failed || p == .Cancelled
+}
+
+/// Frees `thread_id` if `workflow_id` holds it; another turn's lock stays.
+priv fn TurnQueue.unlock_thread(mut q: TurnQueue, thread_id: str, workflow_id: str) {
+    if q.active_by_thread.get_view(thread_id) is .Some(owner) && owner == workflow_id {
+        let _ = q.active_by_thread.remove(thread_id)
+    }
+}
+
+/// Queues a new turn. Refuses a repeated `op_id`, and a `workflow_id` the queue still knows: replacing
+/// that record would revive a finished turn, or requeue a running one behind its own thread lock.
 pub fn TurnQueue.enqueue(
     mut q: TurnQueue,
     workflow_id: str,
@@ -57,6 +72,9 @@ pub fn TurnQueue.enqueue(
         if q.op_index.get_view(op_id) is .Some(existing_wf) {
             fail QueueError.DuplicateOp { workflow_id: existing_wf.to_owned() }
         }
+    }
+    if q.turns.contains(workflow_id) {
+        fail QueueError.DuplicateOp { workflow_id: workflow_id.clone() }
     }
     let cap: u64 = if max_attempts == 0u64 { 3u64 } else { max_attempts }
     let rec = TurnRecord {
@@ -76,12 +94,17 @@ pub fn TurnQueue.enqueue(
     rec
 }
 
+/// Runs a queued turn, or restarts a running one after a crash. Fails with `ThreadBusy`, spending no
+/// attempt, while another turn holds the thread.
 pub fn TurnQueue.start_turn(mut q: TurnQueue, workflow_id: str) -> TurnRecord fails { QueueError } {
     let .Some(existing) = q.turns.get_cloned(workflow_id) else {
         fail QueueError.NotFound { workflow_id: workflow_id.clone() }
     }
     if existing.phase != .Queued && existing.phase != .Running {
         fail QueueError.InvalidTransition { from: existing.phase, to: .Running }
+    }
+    if q.active_by_thread.get_view(existing.thread_id) is .Some(owner) && owner != workflow_id {
+        fail QueueError.ThreadBusy { thread_id: existing.thread_id.clone(), active_workflow_id: owner.to_owned() }
     }
     let next_attempts: u64 = existing.attempts + 1u64
     if next_attempts > existing.max_attempts {
@@ -96,7 +119,7 @@ pub fn TurnQueue.start_turn(mut q: TurnQueue, workflow_id: str) -> TurnRecord fa
             last_error: "restart_limit",
         }
         q.turns.insert(workflow_id.clone(), failed)
-        let _ = q.active_by_thread.remove(existing.thread_id)
+        q.unlock_thread(existing.thread_id, workflow_id)
         fail QueueError.AttemptLimitExceeded { workflow_id: workflow_id.clone(), attempts: next_attempts }
     }
     let updated = TurnRecord {
@@ -173,14 +196,18 @@ pub fn TurnQueue.complete(mut q: TurnQueue, workflow_id: str) -> TurnRecord fail
         pending_call_id: "",
         last_error: "",
     }
-    let _ = q.active_by_thread.remove(existing.thread_id)
+    q.unlock_thread(existing.thread_id, workflow_id)
     q.turns.insert(workflow_id.clone(), updated.clone())
     updated
 }
 
+/// Cancels a live turn. A finished turn keeps its phase and fails with `InvalidTransition`.
 pub fn TurnQueue.cancel(mut q: TurnQueue, workflow_id: str) -> TurnRecord fails { QueueError } {
     let .Some(existing) = q.turns.get_cloned(workflow_id) else {
         fail QueueError.NotFound { workflow_id: workflow_id.clone() }
+    }
+    if existing.phase.is_terminal() {
+        fail QueueError.InvalidTransition { from: existing.phase, to: .Cancelled }
     }
     let updated = TurnRecord {
         workflow_id: existing.workflow_id.clone(),
@@ -192,10 +219,7 @@ pub fn TurnQueue.cancel(mut q: TurnQueue, workflow_id: str) -> TurnRecord fails 
         pending_call_id: "",
         last_error: "",
     }
-    // Another turn on this thread may be the running one; cancelling a queued turn must not free its lock.
-    if q.active_by_thread.get_view(existing.thread_id) is .Some(owner) && owner == workflow_id {
-        let _ = q.active_by_thread.remove(existing.thread_id)
-    }
+    q.unlock_thread(existing.thread_id, workflow_id)
     q.turns.insert(workflow_id.clone(), updated.clone())
     updated
 }
@@ -228,7 +252,7 @@ pub fn TurnQueue.next_runnable(q: TurnQueue) -> Option<str> {
 /// Drops a terminal turn so the queue holds only live work; returns false while the turn is still live.
 pub fn TurnQueue.forget(mut q: TurnQueue, workflow_id: str) -> bool {
     let .Some(rec) = q.turns.get_cloned(workflow_id) else { return false }
-    if rec.phase == .Queued || rec.phase == .Running || rec.phase == .WaitingConfirm {
+    if !rec.phase.is_terminal() {
         return false
     }
     let _ = q.turns.shift_remove(workflow_id)

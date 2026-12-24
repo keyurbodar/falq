@@ -1,96 +1,260 @@
 namespace realtime
 
+// Model check of the real `TunnelMux` and wire codec: one side opens, closes and releases streams while
+// encoded frames are in flight, and may lose the connection once. Every edge rebuilds a mux from the
+// compact state, calls the production methods and reads the mux back.
+
+priv const MUX_CAP: u64 = 2u64
+priv const MUX_MAX_OPENED: u64 = 4u64
+priv const MUX_MAX_WIRE: u64 = 2u64
+
 @derive(Copy, Eq, Hash, Show)
 priv enum MuxAct {
     Open
-    CloseFirst
-    SendDataOnClosed
+    Send { i: u64 }
+    Close { i: u64 }
+    Release { i: u64 }
+    Recv
+    Reconnect
 }
 
 @derive(Copy, Eq, Hash, Show)
+priv enum MuxSlot {
+    Open
+    /// Closed, with its tombstone still in the mux.
+    Closed
+    Released
+}
+
+@derive(Eq, Hash, Show)
 priv struct MuxModelState {
-    pub active: u64
-    pub max_streams: u64
-    pub total_opened: u64
-    pub closed_count: u64
-    pub sent_on_closed: bool
+    /// One entry per stream opened on this connection, oldest first.
+    pub slots: Vec<MuxSlot>
+    /// Encoded frames in flight, oldest first.
+    pub wire: Vec<str>
+    pub conn: u64
+    pub result_broken: bool
+    pub mux_broken: bool
+    pub stale_delivery: bool
+}
+
+/// A defect put back by tampering with the mux or its caller.
+@derive(Copy, Eq, Show)
+priv enum MuxBug {
+    None
+    /// `open_stream` does not see the streams already active.
+    UncountedOpen
+    /// The receiver does not ask the mux before it delivers.
+    BlindRecv
+    /// Frames of the lost connection reach the new one.
+    CarryWire
+    /// `release_stream` leaves the tombstone behind.
+    KeepTombstone
 }
 
 @derive(Copy)
-priv struct TunnelMuxModel {}
+priv struct TunnelMuxModel {
+    pub bug: MuxBug
+}
+
+priv fn mux_id(i: u64) -> u64 {
+    1u64 + 2u64 * i
+}
+
+priv fn MuxModelState.slot(s: MuxModelState, i: u64) -> Option<MuxSlot> {
+    s.slots.get_cloned(i)
+}
+
+priv fn mux_rebuild(s: MuxModelState) -> TunnelMux needs { std.sys.Random } fails { std.sys.IoError } {
+    let mux = TunnelMux.new(MUX_CAP)?
+    mux.next_stream_id = mux_id(s.slots.len())
+    for i in 0u64..s.slots.len() {
+        match s.slots[i] {
+            .Open => {
+                mux.active_count += 1u64
+                mux.streams.insert(mux_id(i), .Open)
+            }
+            .Closed => mux.streams.insert(mux_id(i), .Closed)
+            .Released => {}
+        }
+    }
+    mux
+}
+
+/// Whether the mux is exactly what `s` says: ids, count, cap, tombstones, and which streams may carry data.
+priv fn mux_matches(mux: TunnelMux, s: MuxModelState) -> bool {
+    let open: u64 = 0u64
+    let kept: u64 = 0u64
+    for i in 0u64..MUX_MAX_OPENED + 1u64 {
+        let want: Option<StreamStatus> = match s.slot(i) {
+            .Some(.Open) => .Some(.Open)
+            .Some(.Closed) => .Some(.Closed)
+            .Some(.Released) | .None => .None
+        }
+        if want is .Some(_) {
+            kept += 1u64
+        }
+        if want == .Some(.Open) {
+            open += 1u64
+        }
+        // Even ids belong to the other side and are never open here.
+        if mux.streams.get_cloned(mux_id(i)) != want || mux.can_send_data(mux_id(i)) != (want == .Some(.Open)) || mux.can_send_data(2u64 * i) {
+            return false
+        }
+    }
+    mux.active_count == open && open <= MUX_CAP && mux.streams.len() == kept && mux.next_stream_id == mux_id(s.slots.len())
+}
+
+/// The connection and stream a frame was sent on, carried in its payload.
+priv fn mux_payload(conn: u64, i: u64) -> Vec<u8> {
+    [conn.to_u8(), i.to_u8()]
+}
+
+priv fn mux_step(m: TunnelMuxModel, s: MuxModelState, a: MuxAct) -> MuxModelState needs { std.sys.Random } fails { std.sys.IoError, std.NotFound, TunnelWireError } {
+    let next = s.clone()
+    let mux = mux_rebuild(s)?
+    match a {
+        .Open => {
+            let open: u64 = 0u64
+            for slot in s.slots {
+                if slot == .Open {
+                    open += 1u64
+                }
+            }
+            if m.bug == .UncountedOpen {
+                mux.active_count = 0u64
+            }
+            let got = mux.open_stream()
+            if m.bug == .UncountedOpen {
+                mux.active_count += open
+            }
+            let want: Option<u64> = if open < MUX_CAP { .Some(mux_id(s.slots.len())) } else { .None }
+            next.result_broken = got != want
+            if got is .Some(_) {
+                next.slots.push(.Open)
+            }
+        }
+        .Send { i } => {
+            let may = mux.can_send_data(mux_id(i))
+            next.result_broken = may != (s.slot(i) == .Some(.Open))
+            if may {
+                next.wire.push(encode_tunnel_msg(mux_id(i), .PtyInput { data: mux_payload(s.conn, i) }))
+            }
+        }
+        .Close { i } => {
+            let was_open = s.slot(i) == .Some(.Open)
+            next.result_broken = mux.close_stream(mux_id(i)) != was_open
+            if was_open {
+                next.slots[i] = .Closed
+            }
+        }
+        .Release { i } => {
+            let was_open = s.slot(i) == .Some(.Open)
+            let got = if m.bug == .KeepTombstone { mux.close_stream(mux_id(i)) } else { mux.release_stream(mux_id(i)) }
+            next.result_broken = got != was_open
+            next.slots[i] = .Released
+        }
+        .Recv => {
+            let raw = next.wire.remove(0u64)?
+            let (id, msg) = decode_tunnel_msg(raw)?
+            if m.bug == .BlindRecv || mux.can_send_data(id) {
+                let live = false
+                for i in 0u64..s.slots.len() {
+                    if id == mux_id(i) && s.slots[i] == .Open && msg == (TunnelMsg.PtyInput { data: mux_payload(s.conn, i) }) {
+                        live = true
+                    }
+                }
+                next.stale_delivery = !live
+            }
+        }
+        .Reconnect => {
+            mux = TunnelMux.new(MUX_CAP)?
+            next.conn += 1u64
+            next.slots.clear()
+            if m.bug != .CarryWire {
+                next.wire.clear()
+            }
+        }
+    }
+    next.mux_broken = !mux_matches(mux, next)
+    next
+}
 
 impl verify.Named<MuxAct> for TunnelMuxModel {
     fn action_name(_m: TunnelMuxModel, a: MuxAct) -> str {
         match a {
             .Open => "open"
-            .CloseFirst => "close_first"
-            .SendDataOnClosed => "send_data_on_closed"
+            .Send { i } => "send_${i}"
+            .Close { i } => "close_${i}"
+            .Release { i } => "release_${i}"
+            .Recv => "recv"
+            .Reconnect => "reconnect"
         }
     }
 }
 
 impl verify.Model<MuxModelState, MuxAct> for TunnelMuxModel {
     fn init(_m: TunnelMuxModel, mut out: Vec<MuxModelState>) {
-        out.push(MuxModelState {
-            active: 0u64,
-            max_streams: 3u64,
-            total_opened: 0u64,
-            closed_count: 0u64,
-            sent_on_closed: false,
-        })
+        out.push(MuxModelState { slots: [], wire: [], conn: 0u64, result_broken: false, mux_broken: false, stale_delivery: false })
     }
 
     fn actions(_m: TunnelMuxModel, s: MuxModelState, mut out: Vec<MuxAct>) {
-        if s.total_opened < 4u64 {
+        if s.slots.len() < MUX_MAX_OPENED {
             out.push(.Open)
         }
-        if s.active > 0u64 {
-            out.push(.CloseFirst)
+        for i in 0u64..s.slots.len() {
+            if s.wire.len() < MUX_MAX_WIRE {
+                out.push(.Send { i: i })
+            }
+            out.push(.Close { i: i })
+            out.push(.Release { i: i })
         }
-        if s.closed_count > 0u64 {
-            out.push(.SendDataOnClosed)
+        if !s.wire.is_empty() {
+            out.push(.Recv)
+        }
+        if s.conn == 0u64 {
+            out.push(.Reconnect)
         }
     }
 
-    fn step(_m: TunnelMuxModel, s: MuxModelState, a: MuxAct) -> Option<MuxModelState> {
-        let next = s
-        match a {
-            .Open => {
-                if next.active < next.max_streams {
-                    next.active += 1u64
-                    next.total_opened += 1u64
-                }
-            }
-            .CloseFirst => {
-                if next.active > 0u64 {
-                    next.active -= 1u64
-                    next.closed_count += 1u64
-                }
-            }
-            .SendDataOnClosed => {
-                next.sent_on_closed = false
-            }
+    fn step(m: TunnelMuxModel, s: MuxModelState, a: MuxAct) -> Option<MuxModelState> {
+        provide { std.sys.Random.Fixed } {
+            (try mux_step(m, s, a)).ok()
         }
-        .Some(next)
     }
 
     fn check(_m: TunnelMuxModel, s: MuxModelState, mut bad: Vec<verify.FailureId>) {
-        if s.active > s.max_streams {
-            bad.push(verify.FailureId.invariant("cap", .Custom("active_exceeded_max_streams")))
+        if s.result_broken {
+            bad.push(verify.FailureId.invariant("result", .Custom("wrong_answer_from_mux")))
         }
-        if s.active + s.closed_count != s.total_opened {
-            bad.push(verify.FailureId.invariant("conservation", .Custom("stream_count_leak")))
+        if s.mux_broken {
+            bad.push(verify.FailureId.invariant("mux", .Custom("other_stream_cap_or_tombstone_changed")))
         }
-        if s.sent_on_closed {
-            bad.push(verify.FailureId.invariant("closed_send", .Custom("data_sent_on_closed_stream")))
+        if s.stale_delivery {
+            bad.push(verify.FailureId.invariant("recv", .Custom("frame_delivered_to_wrong_or_closed_stream")))
         }
     }
 }
 
-test "pkg/verify exhaustively proves TunnelMux stream cap and conservation invariants" {
-    let sp = verify.spec<TunnelMuxModel, MuxModelState, MuxAct>(TunnelMuxModel {})
-    let res = sp.explore(verify.ExploreOptions { deadlock: false, max_states: .Some(1024u64) })
-    assert res.is_exhausted() && res.states_len() >= 10u64
+test "pkg/verify proves the real TunnelMux's stream cap, isolation, refusal of late frames and clean reconnect" {
+    let sp = verify.spec<TunnelMuxModel, MuxModelState, MuxAct>(TunnelMuxModel { bug: .None })
+    let res = sp.explore(verify.ExploreOptions { name: "tunnel_mux", max_states: .Some(20000u64) })
+    assert res.is_exhausted() && res.states_len() >= 3000u64
+}
+
+priv fn mux_mutant(bug: MuxBug, op: str, why: str) -> verify.BreakVerdict {
+    let sp = verify.spec<TunnelMuxModel, MuxModelState, MuxAct>(TunnelMuxModel { bug: bug })
+    let found = sp.try_explore(verify.ExploreOptions { name: "tunnel_mux", max_states: .Some(20000u64) })
+    verify.breaks(std.text.show(bug), found.verdict, op: .Some(op.clone()), kind: .Some(.Custom(why.clone())))
+}
+
+test "the TunnelMux model catches an uncounted open, blind delivery, frames carried over a reconnect and a kept tombstone" {
+    verify.assert_all_break([
+        mux_mutant(.UncountedOpen, "result", "wrong_answer_from_mux"),
+        mux_mutant(.BlindRecv, "recv", "frame_delivered_to_wrong_or_closed_stream"),
+        mux_mutant(.CarryWire, "recv", "frame_delivered_to_wrong_or_closed_stream"),
+        mux_mutant(.KeepTombstone, "mux", "other_stream_cap_or_tombstone_changed"),
+    ])
 }
 
 test "TunnelMux open/send/close lifecycle and JSON frame codec" {

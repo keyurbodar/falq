@@ -1,136 +1,396 @@
 namespace durable
 
+// Model check of the real `TurnQueue`: two workflows compete for one thread. Every edge rebuilds a queue
+// from the compact state, calls the production method and reads the queue back.
+
+priv const TURN_MAX_ATTEMPTS: u64 = 2u64
+priv const TURN_THREAD: str = "thr:1"
+
 @derive(Copy, Eq, Hash, Show)
-priv enum ModelAct {
+priv enum TurnOp {
     Enqueue
+    /// Re-admission after a crash, with every attempt but one already spent.
+    Recover
+    /// Enqueues a workflow id again under a new op id.
+    Reuse
+    /// The worker loop: `next_runnable`, then `start_turn` on its pick.
+    Schedule
+    /// `start_turn` on one named turn: a crash restart, or a claim that skips the scheduler.
     Start
-    PauseConfirm
-    ResumeConfirm
+    Pause
+    Resume
     Complete
     Cancel
+    Forget
+}
+
+/// `Refuse` marks a call the queue turned down without changing anything, so fairness laws bind only
+/// calls that make progress.
+@derive(Copy, Eq, Hash, Show)
+priv enum TurnAct {
+    Do { op: TurnOp, w: u64 }
+    Refuse { op: TurnOp, w: u64 }
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct TurnSlot {
+    pub known: bool
+    pub phase: TurnPhase
+    pub attempts: u64
+    pub pending: bool
 }
 
 @derive(Copy, Eq, Hash, Show)
 priv struct TurnModelState {
-    pub exists: bool
-    pub phase: TurnPhase
-    pub attempts: u64
-    pub max_attempts: u64
-    pub has_active_lock: bool
-    pub has_pending_call: bool
+    pub t0: TurnSlot
+    pub t1: TurnSlot
+    /// Who holds the thread: 0 for nobody, `1 + w` for workflow `w`.
+    pub owner: u64
+    /// Workflow 1 was queued before workflow 0. False unless the queue knows both.
+    pub t1_first: bool
+    pub terminal_changed: bool
+    pub refusal_changed: bool
+    pub order_broken: bool
+    pub index_broken: bool
+}
+
+/// A defect put back by tampering with the queue just before the real call.
+@derive(Copy, Eq, Show)
+priv enum TurnBug {
+    None
+    /// `start_turn` does not see who holds the thread.
+    StartIgnoresOwner
+    /// `cancel` does not see that the turn is finished.
+    CancelIgnoresPhase
+    /// `enqueue` does not see that the workflow id is taken.
+    EnqueueIgnoresKnownId
 }
 
 @derive(Copy)
-priv struct TurnLifecycleModel {}
+priv struct TurnLifecycleModel {
+    pub bug: TurnBug
+}
 
-impl verify.Named<ModelAct> for TurnLifecycleModel {
-    fn action_name(_m: TurnLifecycleModel, a: ModelAct) -> str {
-        match a {
-            .Enqueue => "enqueue"
-            .Start => "start"
-            .PauseConfirm => "pause_confirm"
-            .ResumeConfirm => "resume_confirm"
-            .Complete => "complete"
-            .Cancel => "cancel"
+priv fn turn_wf(w: u64) -> str {
+    if w == 0u64 { "wf:0" } else { "wf:1" }
+}
+
+priv fn turn_op_id(w: u64) -> str {
+    if w == 0u64 { "op:0" } else { "op:1" }
+}
+
+priv fn TurnModelState.slot(s: TurnModelState, w: u64) -> TurnSlot {
+    if w == 0u64 { s.t0 } else { s.t1 }
+}
+
+priv fn TurnSlot.is_active(t: TurnSlot) -> bool {
+    t.known && (t.phase == .Running || t.phase == .WaitingConfirm)
+}
+
+priv fn TurnSlot.is_done(t: TurnSlot) -> bool {
+    t.known && t.phase.is_terminal()
+}
+
+priv fn turn_rebuild(s: TurnModelState) -> TurnQueue {
+    let q = TurnQueue.new()
+    for i in 0u64..2u64 {
+        let w = if s.t1_first { 1u64 - i } else { i }
+        let t = s.slot(w)
+        if t.known {
+            q.turns.insert(turn_wf(w), TurnRecord {
+                workflow_id: turn_wf(w),
+                thread_id: TURN_THREAD,
+                op_id: turn_op_id(w),
+                phase: t.phase,
+                attempts: t.attempts,
+                max_attempts: TURN_MAX_ATTEMPTS,
+                pending_call_id: if t.pending { "call:1" } else { "" },
+                last_error: "",
+            })
+            q.op_index.insert(turn_op_id(w), turn_wf(w))
+        }
+    }
+    if s.owner > 0u64 {
+        q.active_by_thread.insert(TURN_THREAD.clone(), turn_wf(s.owner - 1u64))
+    }
+    q
+}
+
+priv fn turn_read_slot(q: TurnQueue, w: u64) -> TurnSlot {
+    if q.turns.get_view(turn_wf(w)) is .Some(r) {
+        return TurnSlot { known: true, phase: r.phase, attempts: r.attempts, pending: !r.pending_call_id.is_empty() }
+    }
+    TurnSlot { known: false, phase: .Queued, attempts: 0u64, pending: false }
+}
+
+/// Whether `op_index` names exactly the turns the queue knows.
+priv fn turn_index_ok(q: TurnQueue) -> bool {
+    if q.op_index.len() != q.turns.len() {
+        return false
+    }
+    for r in q.turns.values_view() {
+        if q.op_index.lookup(r.op_id) != .Some(r.workflow_id.clone()) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn turn_read(q: TurnQueue, before: TurnModelState) -> TurnModelState {
+    let both = q.turns.len() == 2u64
+    TurnModelState {
+        t0: turn_read_slot(q, 0u64),
+        t1: turn_read_slot(q, 1u64),
+        owner: if q.active_by_thread.lookup(TURN_THREAD) is .Some(o) { if o == turn_wf(0u64) { 1u64 } else { 2u64 } } else { 0u64 },
+        t1_first: both && q.turns.values_view()[0].workflow_id == turn_wf(1u64),
+        index_broken: before.index_broken || !turn_index_ok(q),
+        ..before
+    }
+}
+
+/// The turn `next_runnable` owes the worker loop: the oldest queued one, once the thread is free.
+priv fn turn_oldest_queued(s: TurnModelState) -> Option<str> {
+    if s.owner != 0u64 {
+        return .None
+    }
+    for i in 0u64..2u64 {
+        let w = if s.t1_first { 1u64 - i } else { i }
+        if s.slot(w).known && s.slot(w).phase == .Queued {
+            return .Some(turn_wf(w))
+        }
+    }
+    .None
+}
+
+priv fn turn_tamper(bug: TurnBug, mut q: TurnQueue, op: TurnOp, wf: str) {
+    let phase: Option<TurnPhase> = if q.turns.get_view(wf) is .Some(r) { .Some(r.phase) } else { .None }
+    if bug == .StartIgnoresOwner && op == .Start && phase == .Some(.Queued) {
+        let _ = q.active_by_thread.remove(TURN_THREAD)
+    }
+    if bug == .CancelIgnoresPhase && op == .Cancel {
+        if q.turns.get_cloned(wf) is .Some(r) {
+            r.phase = .Queued
+            q.turns.insert(wf.clone(), r)
+        }
+    }
+    if bug == .EnqueueIgnoresKnownId && op == .Enqueue {
+        if q.turns.shift_remove(wf) is .Some(r) {
+            let _ = q.op_index.remove(r.op_id)
         }
     }
 }
 
-impl verify.Model<TurnModelState, ModelAct> for TurnLifecycleModel {
+/// The state after one real call, and whether the call succeeded.
+priv fn turn_apply(m: TurnLifecycleModel, s: TurnModelState, op: TurnOp, w: u64) -> (TurnModelState, bool) {
+    let q = turn_rebuild(s)
+    let wf = turn_wf(w)
+    turn_tamper(m.bug, mut q, op, wf)
+    let order_broken = s.order_broken
+    let ok = match op {
+        .Enqueue => (try q.enqueue(wf, TURN_THREAD, turn_op_id(w), TURN_MAX_ATTEMPTS)).is_ok()
+        .Recover => (try q.enqueue_recovered(wf, TURN_THREAD, turn_op_id(w), TURN_MAX_ATTEMPTS, TURN_MAX_ATTEMPTS - 1u64)).is_ok()
+        .Reuse => s.slot(w).known && (try q.enqueue(wf, TURN_THREAD, "op:reuse", TURN_MAX_ATTEMPTS)).is_ok()
+        .Schedule => {
+            let pick = q.next_runnable()
+            if pick != turn_oldest_queued(s) {
+                order_broken = true
+            }
+            if pick is .Some(id) { (try q.start_turn(id)).is_ok() } else { false }
+        }
+        .Start => (try q.start_turn(wf)).is_ok()
+        .Pause => (try q.pause_for_confirm(wf, "call:1")).is_ok()
+        .Resume => (try q.resume_confirm(wf)).is_ok()
+        .Complete => (try q.complete(wf)).is_ok()
+        .Cancel => (try q.cancel(wf)).is_ok()
+        .Forget => q.forget(wf)
+    }
+    let next = turn_read(q, s)
+    next.order_broken = order_broken
+    let spent = false
+    for v in 0u64..2u64 {
+        let was = s.slot(v)
+        let now = next.slot(v)
+        if was.is_done() && now != was && !(op == .Forget && v == w && !now.known) {
+            next.terminal_changed = true
+        }
+        // The one failing call that may write: a start past the attempt limit fails the turn.
+        if was.attempts <= TURN_MAX_ATTEMPTS && now.attempts > TURN_MAX_ATTEMPTS && now.phase == .Failed && (op == .Start || op == .Schedule) {
+            spent = true
+        }
+    }
+    if !ok && !spent && next != s {
+        next.refusal_changed = true
+    }
+    (next, ok)
+}
+
+priv fn turn_op_name(op: TurnOp) -> str {
+    match op {
+        .Enqueue => "enqueue"
+        .Recover => "recover"
+        .Reuse => "reuse"
+        .Schedule => "schedule"
+        .Start => "start"
+        .Pause => "pause"
+        .Resume => "resume"
+        .Complete => "complete"
+        .Cancel => "cancel"
+        .Forget => "forget"
+    }
+}
+
+impl verify.Named<TurnAct> for TurnLifecycleModel {
+    fn action_name(_m: TurnLifecycleModel, a: TurnAct) -> str {
+        match a {
+            .Do { op, w } => "${turn_op_name(op)}_${w}"
+            .Refuse { op, w } => "refuse_${turn_op_name(op)}_${w}"
+        }
+    }
+}
+
+impl verify.Model<TurnModelState, TurnAct> for TurnLifecycleModel {
     fn init(_m: TurnLifecycleModel, mut out: Vec<TurnModelState>) {
-        out.push(TurnModelState {
-            exists: false,
-            phase: .Queued,
-            attempts: 0u64,
-            max_attempts: 2u64,
-            has_active_lock: false,
-            has_pending_call: false,
-        })
+        out.push(turn_read(TurnQueue.new(), TurnModelState {
+            t0: TurnSlot { known: false, phase: .Queued, attempts: 0u64, pending: false },
+            t1: TurnSlot { known: false, phase: .Queued, attempts: 0u64, pending: false },
+            owner: 0u64,
+            t1_first: false,
+            terminal_changed: false,
+            refusal_changed: false,
+            order_broken: false,
+            index_broken: false,
+        }))
     }
 
-    fn actions(_m: TurnLifecycleModel, s: TurnModelState, mut out: Vec<ModelAct>) {
-        if !s.exists {
-            out.push(.Enqueue)
-            return
-        }
-        match s.phase {
-            .Queued => {
-                out.push(.Start)
-                out.push(.Cancel)
+    fn actions(m: TurnLifecycleModel, s: TurnModelState, mut out: Vec<TurnAct>) {
+        let ops: Vec<TurnOp> = [.Enqueue, .Recover, .Reuse, .Schedule, .Start, .Pause, .Resume, .Complete, .Cancel, .Forget]
+        for op in ops {
+            for w in 0u64..2u64 {
+                if op == .Schedule && w == 1u64 {
+                    continue
+                }
+                let (next, ok) = turn_apply(m, s, op, w)
+                if ok || next != s {
+                    out.push(.Do { op: op, w: w })
+                } else {
+                    out.push(.Refuse { op: op, w: w })
+                }
             }
-            .Running => {
-                out.push(.Start)
-                out.push(.PauseConfirm)
-                out.push(.Complete)
-                out.push(.Cancel)
-            }
-            .WaitingConfirm => {
-                out.push(.ResumeConfirm)
-                out.push(.Cancel)
-            }
-            .Completed | .Failed | .Cancelled => {}
         }
     }
 
-    fn step(_m: TurnLifecycleModel, s: TurnModelState, a: ModelAct) -> Option<TurnModelState> {
-        let q = TurnQueue.new()
-        if s.exists {
-            let rec = TurnRecord {
-                workflow_id: "wf:1",
-                thread_id: "thr:1",
-                op_id: "op:1",
-                phase: s.phase,
-                attempts: s.attempts,
-                max_attempts: s.max_attempts,
-                pending_call_id: if s.has_pending_call { "call:1" } else { "" },
-                last_error: "",
-            }
-            q.turns.insert("wf:1", rec)
-            q.op_index.insert("op:1", "wf:1")
-            if s.has_active_lock {
-                q.active_by_thread.insert("thr:1", "wf:1")
-            }
+    fn step(m: TurnLifecycleModel, s: TurnModelState, a: TurnAct) -> Option<TurnModelState> {
+        let (op, w) = match a {
+            .Do { op, w } => (op, w)
+            .Refuse { op, w } => (op, w)
         }
-        let _ = match a {
-            .Enqueue => (try q.enqueue("wf:1", "thr:1", "op:1", s.max_attempts)).is_ok()
-            .Start => (try q.start_turn("wf:1")).is_ok()
-            .PauseConfirm => (try q.pause_for_confirm("wf:1", "call:1")).is_ok()
-            .ResumeConfirm => (try q.resume_confirm("wf:1")).is_ok()
-            .Complete => (try q.complete("wf:1")).is_ok()
-            .Cancel => (try q.cancel("wf:1")).is_ok()
-        }
-        if q.turns.get_cloned("wf:1") is .Some(after) {
-            .Some(TurnModelState {
-                exists: true,
-                phase: after.phase,
-                attempts: after.attempts,
-                max_attempts: after.max_attempts,
-                has_active_lock: q.active_by_thread.contains("thr:1"),
-                has_pending_call: !after.pending_call_id.is_empty(),
-            })
-        } else {
-            .None
-        }
+        let (next, _) = turn_apply(m, s, op, w)
+        .Some(next)
     }
 
     fn check(_m: TurnLifecycleModel, s: TurnModelState, mut bad: Vec<verify.FailureId>) {
-        if !s.exists { return }
-        let should_lock: bool = s.phase == .Running || s.phase == .WaitingConfirm
-        if s.has_active_lock != should_lock {
-            bad.push(verify.FailureId.invariant("lock", .Custom("active_lock_mismatch")))
+        if s.t0.is_active() && s.t1.is_active() {
+            bad.push(verify.FailureId.invariant("mutex", .Custom("two_active_turns_on_one_thread")))
         }
-        let should_confirm: bool = s.phase == .WaitingConfirm
-        if s.has_pending_call != should_confirm {
-            bad.push(verify.FailureId.invariant("confirm", .Custom("pending_confirm_mismatch")))
+        for w in 0u64..2u64 {
+            let t = s.slot(w)
+            if t.is_active() != (s.owner == 1u64 + w) {
+                bad.push(verify.FailureId.invariant("lock", .Custom("active_lock_mismatch")))
+            }
+            if t.pending != (t.phase == .WaitingConfirm) {
+                bad.push(verify.FailureId.invariant("confirm", .Custom("pending_confirm_mismatch")))
+            }
+            if t.attempts > TURN_MAX_ATTEMPTS && t.phase != .Failed {
+                bad.push(verify.FailureId.invariant("attempts", .Custom("unbounded_attempts")))
+            }
         }
-        if s.attempts > s.max_attempts && s.phase != .Failed {
-            bad.push(verify.FailureId.invariant("attempts", .Custom("unbounded_attempts")))
+        if s.terminal_changed {
+            bad.push(verify.FailureId.invariant("terminal", .Custom("finished_turn_changed")))
+        }
+        if s.refusal_changed {
+            bad.push(verify.FailureId.invariant("refusal", .Custom("refused_call_changed_queue")))
+        }
+        if s.order_broken {
+            bad.push(verify.FailureId.invariant("order", .Custom("scheduler_skipped_oldest_turn")))
+        }
+        if s.index_broken {
+            bad.push(verify.FailureId.invariant("op_index", .Custom("op_index_mismatch")))
         }
     }
 }
 
-test "formal model check proves durable turn invariants across all reachable states" {
-    let sp = verify.spec<TurnLifecycleModel, TurnModelState, ModelAct>(TurnLifecycleModel {})
-    let res = sp.explore(verify.ExploreOptions { deadlock: false, max_states: .Some(256u64) })
-    assert res.is_exhausted() && res.states_len() >= 8u64
+@derive(Copy, Eq, Show)
+priv enum TurnPred {
+    Queued { w: u64 }
+    Finished { w: u64 }
+}
+
+@derive(Copy, Eq, Show)
+priv enum TurnLaw {
+    Schedule
+    Complete { w: u64 }
+    Resume { w: u64 }
+}
+
+impl verify.Temporal<TurnModelState, TurnAct, TurnPred, TurnLaw> for TurnLifecycleModel {
+    fn holds(_m: TurnLifecycleModel, p: TurnPred, s: TurnModelState) -> bool {
+        match p {
+            .Queued { w } => s.slot(w).known && s.slot(w).phase == .Queued
+            .Finished { w } => s.slot(w).is_done()
+        }
+    }
+
+    fn law(_m: TurnLifecycleModel, a: TurnAct) -> Option<TurnLaw> {
+        match a {
+            .Do { op: .Schedule, .. } => .Some(.Schedule)
+            .Do { op: .Complete, w } => .Some(.Complete { w: w })
+            .Do { op: .Resume, w } => .Some(.Resume { w: w })
+            _ => .None
+        }
+    }
+
+    fn law_bit(_m: TurnLifecycleModel, law: TurnLaw) -> u8 {
+        match law {
+            .Schedule => 0u8
+            .Complete { w } => 1u8 + w.to_u8()
+            .Resume { w } => 3u8 + w.to_u8()
+        }
+    }
+
+    /// Strong fairness throughout: the environment may pause, restart or requeue turns between any two
+    /// chances the scheduler or a worker gets, so none of these calls stays enabled.
+    fn properties(_m: TurnLifecycleModel, mut props: Vec<verify.Property<TurnPred>>, mut fair: Vec<verify.Fairness<TurnLaw>>) {
+        fair.push(.Strong { law: .Schedule })
+        for w in 0u64..2u64 {
+            props.push(.LeadsTo { trigger: .Queued { w: w }, response: .Finished { w: w } })
+            fair.push(.Strong { law: .Complete { w: w } })
+            fair.push(.Strong { law: .Resume { w: w } })
+        }
+    }
+}
+
+test "pkg/verify proves TurnQueue thread exclusion, terminal immutability, FIFO order, and that every queued turn finishes" {
+    let sp = verify.spec<TurnLifecycleModel, TurnModelState, TurnAct>(TurnLifecycleModel { bug: .None })
+    let space = sp.explore(verify.ExploreOptions { name: "turn_queue", deadlock: true, max_states: .Some(4096u64) })
+    assert space.is_exhausted() && space.states_len() >= 250u64
+    sp.liveness(space, .{ name: "turn_queue" })
+
+    // Without a fair scheduler the same graph must starve a queued turn, or the proof above is vacuous.
+    let props: Vec<verify.Property<TurnPred>> = [.LeadsTo { trigger: .Queued { w: 0u64 }, response: .Finished { w: 0u64 } }]
+    let unfair: Vec<verify.Fairness<TurnLaw>> = []
+    sp.try_liveness_of(space, props, unfair, .{ name: "turn_queue" }).assert_violated()
+}
+
+priv fn turn_mutant(bug: TurnBug, op: str, why: str) -> verify.BreakVerdict {
+    let sp = verify.spec<TurnLifecycleModel, TurnModelState, TurnAct>(TurnLifecycleModel { bug: bug })
+    let found = sp.try_explore(verify.ExploreOptions { name: "turn_queue", max_states: .Some(4096u64) })
+    verify.breaks(std.text.show(bug), found.verdict, op: .Some(op.clone()), kind: .Some(.Custom(why.clone())))
+}
+
+test "the TurnQueue model catches a stolen thread lock, a cancelled finished turn and a reused workflow id" {
+    verify.assert_all_break([
+        turn_mutant(.StartIgnoresOwner, "mutex", "two_active_turns_on_one_thread"),
+        turn_mutant(.CancelIgnoresPhase, "terminal", "finished_turn_changed"),
+        turn_mutant(.EnqueueIgnoresKnownId, "lock", "active_lock_mismatch"),
+    ])
 }

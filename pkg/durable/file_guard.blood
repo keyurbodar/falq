@@ -2,16 +2,9 @@
 /// that reject writes based on a stale read (no lost updates). Model-checked with `pkg/verify`.
 namespace durable
 
-/// FNV-1a 64-bit hash of `text`'s bytes.
-@overflow(wrap)
+/// XXH64 (seed 0) of `text`'s bytes. In-memory only: never persist it or compare it across versions.
 pub fn content_hash64(text: str) -> u64 {
-    let h: u64 = 14695981039346656037u64
-    let i: u64 = 0u64
-    while i < text.len() {
-        h = (h ^ text.byte(i).to_u64()) * 1099511628211u64
-        i += 1u64
-    }
-    h
+    std.hash.xxh64(text, 0u64)
 }
 
 @derive(std.Json, Eq, Show)
@@ -84,6 +77,8 @@ pub fn FileGuardState.record_read(mut g: FileGuardState, turn_id: str, path: str
     g.set_stamp(turn_id, path, disk_hash)
 }
 
+/// Leases `path` to `turn_id`. Compute `current_disk_hash` in the same critical section as this call:
+/// a hash taken earlier can match the turn's stamp although another turn has committed since.
 pub fn FileGuardState.begin_write(
     mut g: FileGuardState,
     turn_id: str,

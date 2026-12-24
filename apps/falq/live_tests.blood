@@ -478,6 +478,7 @@ test "an abort gets through while turns hold every shared worker, and the reacto
             http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, OneIdleSession, agent.AcpTerminalBridge.None, agent.McpTools.None, WebTools.None, agent.Embedder.None,
             EndlessLlm, MockTurnTools, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }),
             FalqApiLive(f.db, resolve_vault_key_bytes(), "jwt", f.hub, f.terms, f.subagents, f.cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
             FalqWorker,
         } {
             let problem = scope {

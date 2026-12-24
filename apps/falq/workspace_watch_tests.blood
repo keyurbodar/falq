@@ -11,6 +11,32 @@ priv fn await_ready(ready: std.sync.Shared<std.sync.Atomic<bool>>) -> bool needs
     false
 }
 
+priv fn await_topic_nonempty(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>, topic: str) -> bool needs { std.sys.Clock } {
+    for _ in 0u64..40u64 {
+        let caught = std.sync.Shared.with_mutex<agent.EventHubState, agent.Catchup>(hub, { mut st =>
+            st.catch_up(topic, 0u64, "")
+        })
+        if !caught.frames.is_empty() {
+            return true
+        }
+        std.sys.Clock.sleep(std.time.millis(50i64))
+    }
+    false
+}
+
+priv fn await_topic_data(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>, topic: str, needle: str) -> bool needs { std.sys.Clock } {
+    for _ in 0u64..100u64 {
+        let caught = std.sync.Shared.with_mutex<agent.EventHubState, agent.Catchup>(hub, { mut st =>
+            st.catch_up(topic, 0u64, "")
+        })
+        if caught.frames.any({ f => f.data.contains(needle) }) {
+            return true
+        }
+        std.sys.Clock.sleep(std.time.millis(20i64))
+    }
+    false
+}
+
 test "run_multi_project_watch_cached publishes live inotify file changes for registered projects" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
         let td = std.r#test.TempDir.with_prefix("falq-ws-watch")?
@@ -43,19 +69,7 @@ test "run_multi_project_watch_cached publishes live inotify file changes for reg
         let saw = scope {
             let t = fork { run_multi_project_watch_cached(shared, "", hub, stop, cache, .Some(ready.share())) }
             let wrote = await_ready(ready) && (try std.sys.Fs.write_atomic("${dir}/hello.txt", std.bytes.of_str("hi").view_of())).is_ok()
-            let got = false
-            if wrote {
-                for _ in 0u64..40u64 {
-                    std.sys.Clock.sleep(std.time.millis(50i64))
-                    let caught = std.sync.Shared.with_mutex<agent.EventHubState, agent.Catchup>(hub, { mut st =>
-                        st.catch_up("workspace:proj-1", 0u64, "")
-                    })
-                    if !caught.frames.is_empty() {
-                        got = true
-                        break
-                    }
-                }
-            }
+            let got = wrote && await_topic_nonempty(hub, "workspace:proj-1")
             std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop, { a => a.store(true, std.sync.Ordering.Release) })
             std.tasks.Task.join_ok(move t)
             got
@@ -281,9 +295,9 @@ test "run_multi_project_watch_cached invalidates prompts on AGENTS.md, and ignor
                 wrote = wrote && put_text("${dir}/${d}/AGENTS.md", "noise")
             }
             wrote = wrote && put_text("${dir}/src/seen.txt", "x")
-            std.sys.Clock.sleep(std.time.millis(500i64))
+            let seen_src = wrote && await_topic_data(hub, "workspace:default", "/src/seen.txt")
             let g = cache_generation(cache)
-            let quiet = wrote && g == 0u64
+            let quiet = seen_src && g == 0u64
             let moved = put_text("${dir}/AGENTS.md", "after") && await_generation(cache, g)
             let fresh = discover_prompt(cache, dir, "").instructions.contains("after")
             std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop, { a => a.store(true, std.sync.Ordering.Release) })

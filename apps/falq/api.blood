@@ -178,6 +178,21 @@ pub shareable service FalqApi {
     @http.post(path: "/api/v1/hooks/dispatch", body_plan: .Worker)
     fn dispatch_hook(body: HookDispatchRequest) -> agent.HookDispatchReport
 
+    @http.get(path: "/api/v1/threads/{id}/todos", body_plan: .Worker)
+    fn list_todos(id: str) -> TodosReply
+
+    @http.post(path: "/api/v1/threads/{id}/todos", body_plan: .Worker)
+    fn replace_todos(id: str, body: TodoReplaceRequest) -> OkReply
+
+    @http.post(path: "/api/v1/threads/search", body_plan: .Worker)
+    fn search_threads(body: ThreadSearchRequest) -> ThreadsReply
+}
+
+/// Secondary operational routes (terminals, worktrees, subagents, blobs, webhooks, traces, logs,
+/// mermaid, docs, config reload, and git), split from [[FalqApi]] to keep each `@derive(http.Api)`
+/// expansion compact and composable.
+@derive(http.Api)
+pub shareable service FalqOpsApi {
     @http.post(path: "/api/v1/terminals/pty", body_plan: .Worker)
     fn run_pty(body: LivePtyRequest) -> agent.LivePtyResult fails { http.Answered }
 
@@ -251,15 +266,6 @@ pub shareable service FalqApi {
 
     @http.post(path: "/api/v1/mermaid/render", body_plan: .Worker)
     fn render_mermaid(body: MermaidRequest) -> MermaidReply fails { http.Answered }
-
-    @http.get(path: "/api/v1/threads/{id}/todos", body_plan: .Worker)
-    fn list_todos(id: str) -> TodosReply
-
-    @http.post(path: "/api/v1/threads/{id}/todos", body_plan: .Worker)
-    fn replace_todos(id: str, body: TodoReplaceRequest) -> OkReply
-
-    @http.post(path: "/api/v1/threads/search", body_plan: .Worker)
-    fn search_threads(body: ThreadSearchRequest) -> ThreadsReply
 
     @http.get(path: "/api/v1/docs", body_plan: .Worker)
     fn list_documents() -> DocumentsReply
@@ -643,6 +649,42 @@ pub layer FalqApiLive(
         dispatch_hooks(fx, installed_plugins(fx, "").view_of(), body.event, body.payload_json)
     }
 
+    fn list_todos(id: str) -> TodosReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        if fx.readers is .Some(rp) && (try rp.list_todos(id)) is .Ok(rows) {
+            return TodosReply { todos: rows }
+        }
+        let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.TodoRow>>(db_ref, { mut s =>
+            s.list_todos(id) ?? []
+        })
+        TodosReply { todos: rows }
+    }
+
+    fn replace_todos(id: str, body: TodoReplaceRequest) -> OkReply {
+        let now_ms = wall_ms()
+        ok_reply(std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db_ref) { mut s => try s.replace_todos(id, body.todos.view_of(), now_ms) })
+    }
+
+    fn search_threads(body: ThreadSearchRequest) -> ThreadsReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        if fx.readers is .Some(rp) && (try rp.search_threads(body.query, body.limit)) is .Ok(rows) {
+            return ThreadsReply { threads: rows }
+        }
+        let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.ThreadRow>>(db_ref, { mut s =>
+            s.search_threads(body.query, body.limit) ?? []
+        })
+        ThreadsReply { threads: rows }
+    }
+}
+
+pub layer FalqOpsApiLive(
+    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
+    subagents: std.sync.Shared<std.sync.Mutex<agent.SubagentHubState>>,
+    cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
+): FalqOpsApi needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, pty.PtySys, std.os.Libc, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpSessions, agent.AcpTerminalBridge, agent.McpTools, WebTools, agent.Embedder } {
     fn run_pty(body: LivePtyRequest) -> agent.LivePtyResult fails { http.Answered } {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
@@ -840,35 +882,6 @@ pub layer FalqApiLive(
         }
     }
 
-    fn list_todos(id: str) -> TodosReply {
-        let fx = FalqRuntime.from_cell(cell)
-        defer FalqRuntime.close(move fx)
-        if fx.readers is .Some(rp) && (try rp.list_todos(id)) is .Ok(rows) {
-            return TodosReply { todos: rows }
-        }
-        let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.TodoRow>>(db_ref, { mut s =>
-            s.list_todos(id) ?? []
-        })
-        TodosReply { todos: rows }
-    }
-
-    fn replace_todos(id: str, body: TodoReplaceRequest) -> OkReply {
-        let now_ms = wall_ms()
-        ok_reply(std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db_ref) { mut s => try s.replace_todos(id, body.todos.view_of(), now_ms) })
-    }
-
-    fn search_threads(body: ThreadSearchRequest) -> ThreadsReply {
-        let fx = FalqRuntime.from_cell(cell)
-        defer FalqRuntime.close(move fx)
-        if fx.readers is .Some(rp) && (try rp.search_threads(body.query, body.limit)) is .Ok(rows) {
-            return ThreadsReply { threads: rows }
-        }
-        let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.ThreadRow>>(db_ref, { mut s =>
-            s.search_threads(body.query, body.limit) ?? []
-        })
-        ThreadsReply { threads: rows }
-    }
-
     fn list_documents() -> DocumentsReply {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
@@ -921,7 +934,7 @@ pub layer FalqApiLive(
     fn reload_config() -> ConfigReloadReply {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
-        reload_falq_config(fx.config_path, fx.config_shared, hub)
+        reload_falq_config(fx.config_path, fx.config_shared, fx.hub)
     }
 
     fn git_status(body: GitDirRequest) -> GitStatusReply {

@@ -744,7 +744,8 @@ priv fn acp_terminal_params(params_json: str) -> AcpTerminalParams fails { jsonr
             command: c.str_or("command", "")?,
             cwd: c.str_or("cwd", "")?,
         }
-        if c.opt_field("args")? is .Some(args) {
+        if c.opt_field("args")? is .Some(args_v) {
+            let args = args_v
             while args.next_elem()? is .Some(a) {
                 p.args.push(a.as_str()?)
             }

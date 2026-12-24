@@ -1,4 +1,4 @@
 Workspace {
-    toolchain: "0.0.19"
+    toolchain: "0.0.22"
     members: ["pkg/durable", "pkg/realtime", "pkg/store", "pkg/agent", "apps/falq", "apps/falq-node"]
 }

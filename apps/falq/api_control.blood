@@ -46,11 +46,32 @@ pub layer FalqEdge: http.App needs { http.App, std.sys.Fs } {
     }
 }
 
-/// The routes of [[FalqApi]] without its handlers, which only the workers hold: the reactor matches a request
+/// Combined `http.App` adapter mounting both [[FalqApi]] and [[FalqOpsApi]] onto one router.
+pub layer FalqCombinedApp: http.App needs { FalqApi, FalqOpsApi } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let (_, ops_base) = FalqApi.Routes.register(mut b, 0u32)?
+        let _ = FalqOpsApi.Routes.register(mut b, ops_base)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let (_, ops_base) = FalqApi.Routes.layout(0u32, 0u8)
+        if req.route_id < ops_base {
+            return provide { FalqApi.App } { http.App.handle(mut req) }
+        }
+        if req.route_id != http.NO_ROUTE {
+            req.route_id -= ops_base
+            return provide { FalqOpsApi.App } { http.App.handle(mut req) }
+        }
+        http.unmatched_response(req) ?? http.Response.error_json(404u16, "not_found", "not found")
+    }
+}
+
+/// The routes of [[FalqApi]] and [[FalqOpsApi]] without their handlers, which only the workers hold: the reactor matches a request
 /// here and [[FalqLanes]] takes it from there. A second copy of the handlers would double them in the binary.
 pub layer FalqRouteTable: http.App {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        let _ = FalqApi.Routes.register(mut b, 0u32)?
+        let (_, ops_base) = FalqApi.Routes.register(mut b, 0u32)?
+        let _ = FalqOpsApi.Routes.register(mut b, ops_base)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {

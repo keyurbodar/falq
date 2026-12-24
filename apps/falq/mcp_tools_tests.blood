@@ -449,6 +449,17 @@ priv fn pick_color(
     }
 }
 
+priv fn await_waiting_confirm_call_id(db: std.sync.Shared<std.sync.Mutex<store.Store>>) -> str needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0u64..250u64 {
+        let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.DurableTurnRow>>(db) { mut s => s.list_incomplete_turns() ?? [] }
+        if !rows.is_empty() && rows[0].phase == "waiting_confirm" {
+            return rows[0].pending_call_id.clone()
+        }
+        std.sys.Clock.sleep(std.time.millis(20i64))
+    }
+    ""
+}
+
 test "an MCP elicitation becomes a question of the calling turn and gets the user's answer" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.Embedder.None, LocalTools, http.Client.Stub(http.ClientStubConfig {}) } {
         let td = std.r#test.TempDir.with_prefix("falq-elicit")?
@@ -471,15 +482,7 @@ test "an MCP elicitation becomes a question of the calling turn and gets the use
                 let before = topic_text(f.hub, "thread:t")
                 let (asked, delivered, out) = scope {
                     let t = fork { pick_color(f.cell, job) }
-                    let call_id = ""
-                    for _ in 0u64..250u64 {
-                        let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.DurableTurnRow>>(f.db) { mut s => s.list_incomplete_turns() ?? [] }
-                        if !rows.is_empty() && rows[0].phase == "waiting_confirm" {
-                            call_id = rows[0].pending_call_id.clone()
-                            break
-                        }
-                        std.sys.Clock.sleep(std.time.millis(20i64))
-                    }
+                    let call_id = await_waiting_confirm_call_id(f.db)
                     let asked = await_topic(f.hub, "thread:t", call_id)
                     let reply = answer_question_thread(fx, "t", QuestionAnswerRequest { call_id: call_id, answer: answer.clone() })
                     if !reply.ok {

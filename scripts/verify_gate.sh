@@ -10,7 +10,7 @@ set -euo pipefail
 
 export PATH="$HOME/.blood/bin:$PATH"
 # workspace.blood is pinned to this toolchain; the host's default may be newer.
-export BLOOD_TOOLCHAIN="${BLOOD_TOOLCHAIN:-0.0.19}"
+export BLOOD_TOOLCHAIN="${BLOOD_TOOLCHAIN:-0.0.22}"
 if command -v clang-20 >/dev/null 2>&1; then
   export BLOOD_CC="${BLOOD_CC:-clang-20}"
 fi

@@ -984,7 +984,8 @@ priv fn openai_message(mut a: StreamAcc, d: std.json.Cursor, on_delta: LlmDelta 
     if d.opt_str("content")? is .Some(t) {
         go = a.push_text(t, on_delta) && go
     }
-    if d.opt_field("tool_calls")? is .Some(arr) {
+    if d.opt_field("tool_calls")? is .Some(arr_v) {
+        let arr = arr_v
         let pos: i64 = 0i64
         while arr.next_elem()? is .Some(tc) {
             let slot = a.call_slot(tc.opt_i64("index")? ?? pos)
@@ -1014,7 +1015,8 @@ priv fn openai_payload(mut a: StreamAcc, c: std.json.Cursor, on_delta: LlmDelta 
     if c.opt_field("usage")? is .Some(u) {
         openai_usage(mut a, u)?
     }
-    if c.opt_field("choices")? is .Some(choices) {
+    if c.opt_field("choices")? is .Some(choices_v) {
+        let choices = choices_v
         if choices.next_elem()? is .Some(ch) {
             if ch.opt_field("delta")? is .Some(d) {
                 go = openai_message(mut a, d, on_delta)?
@@ -1145,7 +1147,8 @@ priv fn anthropic_payload(mut a: StreamAcc, c: std.json.Cursor, on_delta: LlmDel
         }
         "message" => {
             let go = true
-            if c.opt_field("content")? is .Some(blocks) {
+            if c.opt_field("content")? is .Some(blocks_v) {
+                let blocks = blocks_v
                 let index: i64 = 0i64
                 while blocks.next_elem()? is .Some(b) {
                     go = anthropic_block(mut a, index, b, on_delta)? && go
@@ -1185,10 +1188,12 @@ priv fn gemini_part(mut a: StreamAcc, p: std.json.Cursor, on_delta: LlmDelta -> 
 
 priv fn gemini_payload(mut a: StreamAcc, c: std.json.Cursor, on_delta: LlmDelta -> bool) -> bool fails { std.json.Bad } {
     let go = true
-    if c.opt_field("candidates")? is .Some(cands) {
+    if c.opt_field("candidates")? is .Some(cands_v) {
+        let cands = cands_v
         if cands.next_elem()? is .Some(cand) {
             if cand.opt_field("content")? is .Some(content) {
-                if content.opt_field("parts")? is .Some(parts) {
+                if content.opt_field("parts")? is .Some(parts_v) {
+                    let parts = parts_v
                     while parts.next_elem()? is .Some(p) {
                         go = gemini_part(mut a, p, on_delta)? && go
                     }
@@ -1234,7 +1239,8 @@ priv fn responses_error(e: std.json.Cursor) -> LlmError fails { std.json.Bad } {
 /// Joins the `text` of each part of a reasoning item's `summary`.
 priv fn responses_summary(item: std.json.Cursor) -> str fails { std.json.Bad } {
     let parts: Vec<str> = []
-    if item.opt_field("summary")? is .Some(summary) {
+    if item.opt_field("summary")? is .Some(summary_v) {
+        let summary = summary_v
         while summary.next_elem()? is .Some(part) {
             parts.push(part.str_or("text", "")?)
         }
@@ -1274,7 +1280,8 @@ priv fn responses_item(
             }
         }
         "message" => {
-            if item.opt_field("content")? is .Some(parts) {
+            if item.opt_field("content")? is .Some(parts_v) {
+                let parts = parts_v
                 while parts.next_elem()? is .Some(part) {
                     if part.str_or("type", "")? == "refusal" {
                         a.refusal = part.str_or("refusal", "")?
@@ -1350,7 +1357,8 @@ priv fn responses_payload(mut a: StreamAcc, c: std.json.Cursor, on_delta: LlmDel
         "" => {
             // A buffered reply is the bare `response` object.
             let go = true
-            if c.opt_field("output")? is .Some(items) {
+            if c.opt_field("output")? is .Some(items_v) {
+                let items = items_v
                 let index: i64 = 0i64
                 while items.next_elem()? is .Some(item) {
                     go = responses_item(mut a, index, item, true, on_delta)? && go

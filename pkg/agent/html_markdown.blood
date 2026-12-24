@@ -104,8 +104,8 @@ priv fn html_attr(html: str, tag: HtmlTag, want: str) -> str {
             }
         }
         if name_to > name_from && std.text.eq_ignore_ascii_case(html[name_from..name_to], want) {
-            let raw = html[from..to]
-            return if raw.contains("&") { decode_html_entities(raw.clone()) } else { raw.clone() }
+            let owned = html[from..to].clone()
+            return if owned.contains("&") { decode_html_entities(owned) } else { owned }
         }
     }
     ""

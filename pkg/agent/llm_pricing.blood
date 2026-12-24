@@ -339,7 +339,8 @@ pub fn discover_provider_models(provider: str, config: store.ProviderConfig) -> 
             let raw = std.bytes.of_str(body)
             let ok_parse = try {
                 let c = std.json.Cursor.new(raw.view_of())
-                if c.opt_field("models")? is .Some(arr) {
+                if c.opt_field("models")? is .Some(arr_v) {
+                    let arr = arr_v
                     while arr.next_elem()? is .Some(e) {
                         let raw_name = e.str_or("name", "")?
                         let id = raw_name.strip_prefix("models/") ?? raw_name

@@ -99,24 +99,35 @@ def parse_omp_json_usage(raw_stdout: str) -> dict[str, Any]:
         if ev_type == "error":
             last_error = str(ev.get("message") or ev.get("error") or "")
 
-        # Pi / OMP emit usage on message_end / turn_end / assistant messages.
+        # Pi / OMP emit assistant usage on both message_end and turn_end; count message_end once.
         msg = ev.get("message") if isinstance(ev.get("message"), dict) else None
         usage = None
-        if ev_type in ("message_end", "turn_end") and msg and msg.get("role") == "assistant":
+        if ev_type == "message_end" and msg and msg.get("role") == "assistant":
             usage = msg.get("usage")
             turns += 1
         elif ev_type == "agent_end" and isinstance(ev.get("usage"), dict) and turns == 0:
             usage = ev.get("usage")
 
         if isinstance(usage, dict):
-            total_in += int(usage.get("input") or usage.get("input_tokens") or 0)
-            total_out += int(usage.get("output") or usage.get("output_tokens") or 0)
-            total_cache += int(
+            raw_in = int(usage.get("input") or usage.get("input_tokens") or 0)
+            raw_out = int(usage.get("output") or usage.get("output_tokens") or 0)
+            raw_cache_read = int(
                 usage.get("cacheRead")
                 or usage.get("cache_read_tokens")
                 or usage.get("cache_read_input_tokens")
                 or 0
             )
+            raw_cache_write = int(
+                usage.get("cacheWrite")
+                or usage.get("cache_write_tokens")
+                or usage.get("cache_creation_input_tokens")
+                or 0
+            )
+            # Match Harbor's universal convention (opencode.py, pi.py, falq_agent.py):
+            # n_input_tokens = total prompt tokens (uncached + cache_read + cache_write).
+            total_in += raw_in + raw_cache_read + raw_cache_write
+            total_out += raw_out
+            total_cache += raw_cache_read
             cost = usage.get("cost")
             if isinstance(cost, dict):
                 total_cost += float(cost.get("total") or 0.0)
@@ -253,7 +264,7 @@ class OmpAgent(BaseInstalledAgent):
             }
             prov_obj: dict[str, Any] = {
                 "baseUrl": base_url.rstrip("/"),
-                "apiKey": f"${api_key_name}",
+                "apiKey": api_key_name,
                 "api": _omp_api_kind(api_fmt_str, provider),
                 "models": [model_entry],
             }

@@ -35,6 +35,12 @@ from harbor.models.model_api_format import ModelApiFormat
 
 VALID_REASONING_LEVELS = frozenset({"minimal", "low", "medium", "high", "xhigh", "max"})
 
+# Official OpenCode Go model pricing ($ per 1M tokens, from models.dev)
+KNOWN_MODEL_PRICING: dict[str, dict[str, str]] = {
+    "deepseek-v4.1-flash": {"input": "0.15", "cache_read": "0.003", "output": "0.60"},
+    "muse-ember-1.1": {"input": "0.07", "cache_read": "0.002", "output": "0.35"},
+}
+
 
 class FalqOptions(InstalledAgentOptions):
     reasoning_effort: Literal["minimal", "low", "medium", "high", "xhigh", "max"] | None = Field(
@@ -129,6 +135,17 @@ def _render_falq_config(
             "",
         ]
     )
+    price = KNOWN_MODEL_PRICING.get(bare_model)
+    if price:
+        lines.extend(
+            [
+                f'[pricing."{bare_model}"]',
+                f'input = "{price["input"]}"',
+                f'cache_read = "{price["cache_read"]}"',
+                f'output = "{price["output"]}"',
+                "",
+            ]
+        )
     return "\n".join(lines)
 
 
@@ -229,6 +246,18 @@ class FalqAgent(BaseInstalledAgent):
             )
         else:
             install_cmd = "chmod 0755 /opt/falq-rt/falq && ln -sf /opt/falq-rt/falq /usr/local/bin/falq"
+
+        # Bundle host CA certificates so minimal containers without ca-certificates
+        # (e.g. adaptive-rejection-sampler) complete TLS handshakes immediately.
+        host_ca = Path("/etc/ssl/certs/ca-certificates.crt")
+        if host_ca.is_file():
+            await environment.upload_file(str(host_ca), "/opt/falq-rt/ca-certificates.crt")
+            install_cmd += (
+                " && if [ ! -s /etc/ssl/certs/ca-certificates.crt ]; then "
+                "mkdir -p /etc/ssl/certs && cp /opt/falq-rt/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt; "
+                "fi"
+            )
+
         await self.exec_as_root(environment, install_cmd)
         self._setup_ms = (time.monotonic() - t0) * 1000.0
 

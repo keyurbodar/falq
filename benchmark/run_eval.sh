@@ -1,41 +1,58 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Interleaved, stock-vs-stock Harbor 0.31+ 5-way benchmark runner:
+# Capture original args BEFORE parsing so `exec sg docker` preserves every flag.
+ORIG_ARGS=("$@")
+
+# Fast, disk-safe, resumable, stock-vs-stock Harbor 0.31+ 5-way benchmark runner:
 #   Falq (native pure-Blood) vs Claude Code vs Pi vs OpenCode vs Oh My Pi (omp)
+# Runs all selected harnesses inside ONE shared-image Harbor JobConfig per chunk
+# so Docker pulls/builds each task image ONCE, prunes between chunks to avoid
+# ENOSPC on moderate disks, and refreshes report.md/report.csv live after every chunk.
+#
 # Locked OpenCode Go models & official reasoning levels:
-#   - deepseek-v4.1-flash : low, high, max
-#   - muse-ember-1.1      : minimal, low, medium, high, xhigh, max
-# Suites: Terminal-Bench 2.0 + DeepSWE (local Docker isolation)
+#   - deepseek-v4.1-flash : low, high, max            (Chat Completions / Anthropic for claude-code)
+#   - muse-ember-1.1      : minimal..max              (Responses / Anthropic for claude-code)
+# Suites: Terminal-Bench 2.0 (89 tasks) + DeepSWE (113 tasks) = 202 tasks.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 export PATH="$HOME/.local/bin:$HOME/.blood/bin:$PATH"
 
 SUITE="terminal-bench"
-MODELS="deepseek-v4.1-flash,muse-ember-1.1"
-REASONING="auto"
+MODELS="deepseek-v4.1-flash"
+REASONING="high"
 HARNESSES="falq,claude-code,pi,opencode,omp"
 TRIALS=1
-CONCURRENCY=4
+CONCURRENCY=16
+CHUNK_SIZE=12
+AGENT_TIMEOUT_MULT="1.0"
 LIMIT=""
+TASK_NAMES=""
 TASK_PATH=""
 OUT_DIR=""
+PRUNE_BETWEEN=1
+RESUME=0
 
 usage() {
   cat <<'EOF'
 Usage: ./benchmark/run_eval.sh [options]
   --suite <terminal-bench|deep-swe|all>   Benchmark suite(s) (default: terminal-bench)
-  --models <csv>                          Bare model IDs (default: deepseek-v4.1-flash,muse-ember-1.1)
+  --models <csv>                          Bare model IDs (default: deepseek-v4.1-flash)
   --reasoning <auto|csv>                  'auto' runs every official level for each model,
-                                          or explicit CSV (minimal,low,medium,high,xhigh,max)
+                                          or explicit CSV (default: high)
   --harnesses <csv>                       falq,claude-code,pi,opencode,omp (default: all 5)
   --trials <N>                            Interleaved trials per task (default: 1)
-  --concurrency <N>                       Parallel Docker containers (default: 4)
+  --concurrency <N>                       Parallel Docker containers (default: 16)
+  --chunk-size <N>                        Tasks per shared-image chunk (0 = no chunking, default: 12)
+  --agent-timeout-mult <float>            Multiplier for agent execution timeout (default: 1.0)
   --limit <N>                             Limit number of tasks per suite
+  --task-names <csv>                      Run specific task names (comma-separated)
   --task <path>                           Run a single local task directory (overrides --suite)
+  --resume                                Skip chunks already marked .done in --out dir
+  --no-prune                              Skip docker image pruning between chunks
   --smoke                                 Shortcut: --trials 1 --limit 5
-  --full                                  Shortcut: --trials 3 --limit ""
+  --full                                  Shortcut: --trials 1 --suite all --limit ""
   --out <dir>                             Output directory (default: benchmark/results/<timestamp>)
 EOF
 }
@@ -48,10 +65,15 @@ while [[ $# -gt 0 ]]; do
     --harnesses) HARNESSES="$2"; shift 2 ;;
     --trials) TRIALS="$2"; shift 2 ;;
     --concurrency) CONCURRENCY="$2"; shift 2 ;;
+    --chunk-size) CHUNK_SIZE="$2"; shift 2 ;;
+    --agent-timeout-mult) AGENT_TIMEOUT_MULT="$2"; shift 2 ;;
     --limit) LIMIT="$2"; shift 2 ;;
+    --task-names) TASK_NAMES="$2"; shift 2 ;;
     --task) TASK_PATH="$2"; shift 2 ;;
+    --resume) RESUME=1; shift ;;
+    --no-prune) PRUNE_BETWEEN=0; shift ;;
     --smoke) TRIALS=1; LIMIT=5; shift ;;
-    --full) TRIALS=3; LIMIT=""; shift ;;
+    --full) TRIALS=1; SUITE="all"; LIMIT=""; shift ;;
     --out) OUT_DIR="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown arg: $1" >&2; usage; exit 2 ;;
@@ -61,7 +83,7 @@ done
 command -v docker >/dev/null 2>&1 || { echo "ERROR: docker is required." >&2; exit 1; }
 if ! docker info >/dev/null 2>&1; then
   if sudo -n docker info >/dev/null 2>&1; then
-    exec sg docker -c "$(printf '%q ' "$0" "$@")"
+    exec sg docker -c "$(printf '%q ' "$0" "${ORIG_ARGS[@]}")"
   fi
   echo "ERROR: docker daemon is not reachable." >&2
   exit 1
@@ -96,7 +118,11 @@ ln -sfn "$OUT_DIR" "$ROOT_DIR/benchmark/results/latest"
   echo "reasoning=$REASONING"
   echo "harnesses=$HARNESSES"
   echo "trials=$TRIALS"
+  echo "concurrency=$CONCURRENCY"
+  echo "chunk_size=$CHUNK_SIZE"
+  echo "agent_timeout_mult=$AGENT_TIMEOUT_MULT"
   echo "limit=${LIMIT:-all}"
+  echo "task_names=${TASK_NAMES:-all}"
 } > "$OUT_DIR/manifest.env"
 
 efforts_for_model() {
@@ -112,8 +138,55 @@ efforts_for_model() {
   esac
 }
 
+prune_docker_if_enabled() {
+  [[ "$PRUNE_BETWEEN" -eq 0 ]] && return
+  local avail_kb
+  avail_kb="$(df --output=avail / | tail -n 1 | tr -d ' ')"
+  # Prune unused images & build cache whenever free space < 14 GiB so 202-task runs never hit ENOSPC.
+  if [[ -n "$avail_kb" && "$avail_kb" -lt 14680064 ]]; then
+    echo ">>> Disk headroom $((avail_kb / 1024)) MiB — pruning unused Docker images..."
+    docker image prune -af >/dev/null 2>&1 || true
+    docker builder prune -af >/dev/null 2>&1 || true
+  fi
+}
+
+list_suite_tasks() {
+  local suite="$1"
+  if [[ -n "$TASK_NAMES" ]]; then
+    printf '%s\n' "$TASK_NAMES" | tr ',' '\n' | sed '/^$/d'
+    return
+  fi
+  if [[ "$suite" == "deep-swe" ]]; then
+    local ds_dir="$ROOT_DIR/benchmark/datasets/deep-swe/tasks"
+    if [[ ! -d "$ds_dir" ]]; then
+      echo "ERROR: DeepSWE tasks missing at $ds_dir." >&2
+      exit 1
+    fi
+    find "$ds_dir" -mindepth 2 -maxdepth 2 -name "task.toml" -printf '%h\n' | xargs -r -n1 basename | sort
+    return
+  fi
+  if [[ "$suite" == "terminal-bench" ]]; then
+    if [[ -d "$HOME/.cache/harbor/tasks" ]]; then
+      local count
+      count="$(find "$HOME/.cache/harbor/tasks" -mindepth 2 -maxdepth 2 -type d | wc -l)"
+      if [[ "$count" -ge 80 ]]; then
+        find "$HOME/.cache/harbor/tasks" -mindepth 2 -maxdepth 2 -type d -printf '%f\n' | sort -u
+        return
+      fi
+    fi
+    # Fallback: ask Harbor to resolve task names from registry.
+    /home/ubuntu/.local/share/uv/tools/harbor/bin/python - <<'PY'
+import asyncio
+from harbor.models.job.config import DatasetConfig
+tasks = asyncio.run(DatasetConfig(name="terminal-bench", version="2.0").get_task_configs())
+for t in sorted({t.path.name for t in tasks}):
+    print(t)
+PY
+    return
+  fi
+}
+
 IFS=',' read -r -a MODEL_ARR <<< "$MODELS"
-IFS=',' read -r -a HARNESS_ARR <<< "$HARNESSES"
 
 SUITES_TO_RUN=()
 if [[ -n "$TASK_PATH" ]]; then
@@ -124,136 +197,191 @@ else
   SUITES_TO_RUN=("$SUITE")
 fi
 
-run_one() {
-  local suite="$1" raw_model="$2" effort="$3" harness="$4" trial="$5"
-  local bare_model="${raw_model#*/}"
+run_chunk() {
+  local suite="$1" bare_model="$2" effort="$3" trial="$4" chunk_label="$5" chunk_tasks_csv="$6"
   local safe_model="${bare_model//\//_}"
-  local job_dir="$OUT_DIR/${suite}/${safe_model}/${effort}/trial-${trial}/${harness}"
+  local job_dir="$OUT_DIR/${suite}/${safe_model}/${effort}/trial-${trial}/${chunk_label}"
+
+  if [[ "$RESUME" -eq 1 && -f "$job_dir/.done" ]]; then
+    echo ">>> [skip done] suite=$suite model=$bare_model reasoning=$effort trial=$trial $chunk_label"
+    return
+  fi
+  if [[ "$RESUME" -eq 1 && -d "$job_dir" && ! -f "$job_dir/.done" ]]; then
+    rm -rf "$job_dir"
+  fi
   mkdir -p "$job_dir"
+  local cfg_path="$job_dir/job_config.json"
 
-  local suite_args=()
-  if [[ -n "$TASK_PATH" ]]; then
-    suite_args=(--path "$TASK_PATH")
-  elif [[ "$suite" == "terminal-bench" ]]; then
-    suite_args=(--dataset "terminal-bench@2.0")
-  elif [[ "$suite" == "deep-swe" ]]; then
-    local ds_dir="$ROOT_DIR/benchmark/datasets/deep-swe/tasks"
-    if [[ ! -d "$ds_dir" ]]; then
-      echo "ERROR: DeepSWE tasks missing at $ds_dir." >&2
-      exit 1
-    fi
-    suite_args=(--path "$ds_dir")
-  else
-    echo "ERROR: unknown suite '$suite'" >&2; exit 2
-  fi
+  python3 - "$cfg_path" "$job_dir" "$ROOT_DIR" "$suite" "$bare_model" "$effort" "$trial" \
+    "$HARNESSES" "$CONCURRENCY" "$AGENT_TIMEOUT_MULT" "$chunk_tasks_csv" "$TASK_PATH" <<'PY'
+import json, os, sys
 
-  local session_id="harbor-${harness}-${safe_model}-${effort}-t${trial}"
-  local agent_args=()
-  local model_arg=""
+(
+    cfg_path,
+    job_dir,
+    root_dir,
+    suite,
+    bare_model,
+    effort,
+    trial,
+    harnesses_csv,
+    concurrency_s,
+    timeout_mult_s,
+    chunk_tasks_csv,
+    task_path,
+) = sys.argv[1:]
 
-  if [[ -n "${OPENCODE_API_KEY:-}" ]]; then
-    case "$harness" in
-      falq)
-        model_arg="opencode-go/${bare_model}"
-        agent_args=(
-          --agent "benchmark.falq_agent:FalqAgent"
-          --effort "$effort"
-          --ak "falq_binary=${ROOT_DIR}/bin/falq"
-          --ak "max_tool_steps=128"
-          --api-key-name OPENCODE_API_KEY
-        )
-        ;;
-      claude-code)
-        # Claude Code does not accept "minimal"; clamp minimal -> low only for claude-code CLI.
-        local cc_effort="$effort"
-        [[ "$cc_effort" == "minimal" ]] && cc_effort="low"
-        model_arg="anthropic/${bare_model}"
-        agent_args=(
-          --agent claude-code
-          --effort "$cc_effort"
-          --base-url "https://opencode.ai/inference/go/anthropic"
-          --api-key-name OPENCODE_API_KEY
-          --api-format anthropic_messages
-          --ae "ANTHROPIC_CUSTOM_HEADERS=x-opencode-session: ${session_id}"
-        )
-        ;;
-      pi)
-        model_arg="opencode-go/${bare_model}"
-        agent_args=(
-          --agent pi
-          --effort "$effort"
-          --api-key-name OPENCODE_API_KEY
-        )
-        ;;
-      opencode)
-        model_arg="opencode-go/${bare_model}"
-        agent_args=(
-          --agent opencode
-          --effort "$effort"
-          --api-key-name OPENCODE_API_KEY
-        )
-        ;;
-      omp)
-        local omp_fmt="openai_chat_completions"
-        [[ "$bare_model" == muse-* ]] && omp_fmt="openai_responses"
-        model_arg="opencode-go/${bare_model}"
-        agent_args=(
-          --agent "benchmark.omp_agent:OmpAgent"
-          --effort "$effort"
-          --base-url "https://opencode.ai/inference/go/openai/v1"
-          --api-key-name OPENCODE_API_KEY
-          --api-format "$omp_fmt"
-        )
-        ;;
-      *)
-        echo "ERROR: unknown harness '$harness'" >&2; exit 2
-        ;;
-    esac
-  else
-    model_arg="anthropic/${bare_model}"
-    case "$harness" in
-      falq)
-        agent_args=(--agent "benchmark.falq_agent:FalqAgent" --effort "$effort" --ak "falq_binary=${ROOT_DIR}/bin/falq" --ak "max_tool_steps=128")
-        ;;
-      omp)
-        agent_args=(--agent "benchmark.omp_agent:OmpAgent" --effort "$effort")
-        ;;
-      claude-code|pi|opencode)
-        agent_args=(--agent "$harness" --effort "$effort")
-        ;;
-      *)
-        echo "ERROR: unknown harness '$harness'" >&2; exit 2
-        ;;
-    esac
-  fi
+use_opencode = bool(os.environ.get("OPENCODE_API_KEY"))
+harnesses = [h.strip() for h in harnesses_csv.split(",") if h.strip()]
+agents = []
 
-  local extra_args=()
-  if [[ -n "$LIMIT" && -z "$TASK_PATH" ]]; then
-    extra_args+=(--n-tasks "$LIMIT")
-  fi
+for h in harnesses:
+    session_id = f"harbor-{h}-{bare_model}-{effort}-t{trial}"
+    if use_opencode:
+        if h == "falq":
+            agents.append({
+                "import_path": "benchmark.falq_agent:FalqAgent",
+                "model_name": f"opencode-go/{bare_model}",
+                "model_api_key_name": "OPENCODE_API_KEY",
+                "kwargs": {
+                    "falq_binary": f"{root_dir}/bin/falq",
+                    "max_tool_steps": 128,
+                    "reasoning_effort": effort,
+                },
+            })
+        elif h == "claude-code":
+            cc_effort = "low" if effort == "minimal" else effort
+            agents.append({
+                "name": "claude-code",
+                "model_name": f"anthropic/{bare_model}",
+                "base_url": "https://opencode.ai/inference/go/anthropic",
+                "model_api_key_name": "OPENCODE_API_KEY",
+                "model_api_format": "anthropic_messages",
+                "env": {"ANTHROPIC_CUSTOM_HEADERS": f"x-opencode-session: {session_id}"},
+                "kwargs": {"reasoning_effort": cc_effort},
+            })
+        elif h == "pi":
+            agents.append({
+                "name": "pi",
+                "model_name": f"opencode-go/{bare_model}",
+                "model_api_key_name": "OPENCODE_API_KEY",
+                "kwargs": {"reasoning_effort": effort},
+            })
+        elif h == "opencode":
+            agents.append({
+                "name": "opencode",
+                "model_name": f"opencode-go/{bare_model}",
+                "model_api_key_name": "OPENCODE_API_KEY",
+                "kwargs": {"reasoning_effort": effort},
+            })
+        elif h == "omp":
+            omp_fmt = "openai_responses" if bare_model.startswith("muse-") else "openai_chat_completions"
+            agents.append({
+                "import_path": "benchmark.omp_agent:OmpAgent",
+                "model_name": f"opencode-go/{bare_model}",
+                "base_url": "https://opencode.ai/inference/go/openai/v1",
+                "model_api_key_name": "OPENCODE_API_KEY",
+                "model_api_format": omp_fmt,
+                "kwargs": {"reasoning_effort": effort},
+            })
+        else:
+            raise SystemExit(f"Unknown harness: {h}")
+    else:
+        if h == "falq":
+            agents.append({
+                "import_path": "benchmark.falq_agent:FalqAgent",
+                "model_name": f"anthropic/{bare_model}",
+                "kwargs": {
+                    "falq_binary": f"{root_dir}/bin/falq",
+                    "max_tool_steps": 128,
+                    "reasoning_effort": effort,
+                },
+            })
+        elif h == "omp":
+            agents.append({
+                "import_path": "benchmark.omp_agent:OmpAgent",
+                "model_name": f"anthropic/{bare_model}",
+                "kwargs": {"reasoning_effort": effort},
+            })
+        else:
+            agents.append({
+                "name": h,
+                "model_name": f"anthropic/{bare_model}",
+                "kwargs": {"reasoning_effort": effort},
+            })
 
-  echo ">>> [trial $trial/$TRIALS] suite=$suite model=$bare_model reasoning=$effort harness=$harness"
-  PYTHONPATH="$ROOT_DIR" harbor run \
-    --env docker \
-    "${suite_args[@]}" \
-    "${agent_args[@]}" \
-    --model "$model_arg" \
-    --n-concurrent "$CONCURRENCY" \
-    --jobs-dir "$job_dir" \
-    "${extra_args[@]}" \
-    2>&1 | tee "$job_dir/harbor.log"
+datasets = []
+tasks = []
+if task_path:
+    tasks.append({"path": task_path})
+else:
+    ds: dict = {}
+    if suite == "terminal-bench":
+        ds["name"] = "terminal-bench"
+        ds["version"] = "2.0"
+    elif suite == "deep-swe":
+        ds["path"] = f"{root_dir}/benchmark/datasets/deep-swe/tasks"
+    else:
+        raise SystemExit(f"Unknown suite: {suite}")
+    if chunk_tasks_csv:
+        ds["task_names"] = [t.strip() for t in chunk_tasks_csv.split(",") if t.strip()]
+    datasets.append(ds)
+
+cfg = {
+    "schema_version": 2,
+    "jobs_dir": job_dir,
+    "n_samples": 1,
+    "n_concurrent_trials": int(concurrency_s),
+    "agent_timeout_multiplier": float(timeout_mult_s),
+    "environment": {
+        "type": "docker",
+        "delete": True,
+    },
+    "agents": agents,
+    "datasets": datasets,
+    "tasks": tasks,
+}
+with open(cfg_path, "w", encoding="utf-8") as fh:
+    json.dump(cfg, fh, indent=2)
+PY
+
+  prune_docker_if_enabled
+  echo ">>> [trial $trial/$TRIALS] suite=$suite model=$bare_model reasoning=$effort $chunk_label harnesses=$HARNESSES concurrency=$CONCURRENCY"
+  PYTHONPATH="$ROOT_DIR" harbor run --config "$cfg_path" 2>&1 | tee "$job_dir/harbor.log"
+  touch "$job_dir/.done"
+  # Refresh live leaderboard after every completed chunk.
+  python3 "$ROOT_DIR/benchmark/aggregate.py" "$OUT_DIR" --out "$OUT_DIR/report.md"
+  prune_docker_if_enabled
 }
 
 for (( trial=1; trial<=TRIALS; trial++ )); do
   for suite in "${SUITES_TO_RUN[@]}"; do
+    mapfile -t ALL_TASKS < <(list_suite_tasks "$suite")
+    if [[ -n "$LIMIT" && -z "$TASK_PATH" ]]; then
+      ALL_TASKS=("${ALL_TASKS[@]:0:$LIMIT}")
+    fi
+    total_tasks="${#ALL_TASKS[@]}"
+
     for raw_model in "${MODEL_ARR[@]}"; do
       bare_model="${raw_model#*/}"
       eff_csv="$(efforts_for_model "$bare_model")"
       IFS=',' read -r -a EFFORT_ARR <<< "$eff_csv"
       for effort in "${EFFORT_ARR[@]}"; do
-        for harness in "${HARNESS_ARR[@]}"; do
-          run_one "$suite" "$bare_model" "$effort" "$harness" "$trial"
-        done
+        if [[ -n "$TASK_PATH" || "$CHUNK_SIZE" -le 0 || "$total_tasks" -le "$CHUNK_SIZE" ]]; then
+          csv="$(IFS=','; echo "${ALL_TASKS[*]}")"
+          run_chunk "$suite" "$bare_model" "$effort" "$trial" "chunk-01" "$csv"
+        else
+          idx=0
+          cnum=1
+          while [[ "$idx" -lt "$total_tasks" ]]; do
+            slice=("${ALL_TASKS[@]:$idx:$CHUNK_SIZE}")
+            csv="$(IFS=','; echo "${slice[*]}")"
+            printf -v clabel "chunk-%02d" "$cnum"
+            run_chunk "$suite" "$bare_model" "$effort" "$trial" "$clabel" "$csv"
+            idx=$((idx + CHUNK_SIZE))
+            cnum=$((cnum + 1))
+          done
+        fi
       done
     done
   done

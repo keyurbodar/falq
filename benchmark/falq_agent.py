@@ -173,11 +173,42 @@ class FalqAgent(BaseInstalledAgent):
                 "Build it with: blood build falq.main --release --opt z --lto full -o bin/falq"
             )
         t0 = time.monotonic()
-        await environment.upload_file(str(self._falq_binary), "/usr/local/bin/falq")
         await self.exec_as_root(
             environment,
-            "chmod 0755 /usr/local/bin/falq && mkdir -p /tmp/falq-eval/home && chmod -R 0777 /tmp/falq-eval",
+            "mkdir -p /opt/falq-rt /tmp/falq-eval/home && chmod -R 0777 /tmp/falq-eval",
         )
+        await environment.upload_file(str(self._falq_binary), "/opt/falq-rt/falq")
+
+        # Bundle host glibc loader + libc/libm privately under /opt/falq-rt so bin/falq runs
+        # on older Debian/Ubuntu and musl/Alpine containers without setting LD_LIBRARY_PATH
+        # (so bash subprocesses spawned by falq keep using the container's native libc).
+        rt_libs = [
+            ("/lib64/ld-linux-x86-64.so.2", "/opt/falq-rt/ld-linux-x86-64.so.2"),
+            ("/lib/x86_64-linux-gnu/libc.so.6", "/opt/falq-rt/libc.so.6"),
+            ("/lib/x86_64-linux-gnu/libm.so.6", "/opt/falq-rt/libm.so.6"),
+        ]
+        bundled = True
+        for host_path, dest_path in rt_libs:
+            p = Path(host_path)
+            if p.exists():
+                await environment.upload_file(str(p.resolve()), dest_path)
+            else:
+                bundled = False
+                break
+
+        if bundled:
+            wrapper = (
+                "#!/bin/sh\n"
+                'exec /opt/falq-rt/ld-linux-x86-64.so.2 --library-path /opt/falq-rt /opt/falq-rt/falq "$@"\n'
+            )
+            install_cmd = (
+                "chmod 0755 /opt/falq-rt/falq /opt/falq-rt/ld-linux-x86-64.so.2 && "
+                f"printf %s {shlex.quote(wrapper)} > /usr/local/bin/falq && "
+                "chmod 0755 /usr/local/bin/falq"
+            )
+        else:
+            install_cmd = "chmod 0755 /opt/falq-rt/falq && ln -sf /opt/falq-rt/falq /usr/local/bin/falq"
+        await self.exec_as_root(environment, install_cmd)
         self._setup_ms = (time.monotonic() - t0) * 1000.0
 
     async def run(
@@ -228,13 +259,12 @@ class FalqAgent(BaseInstalledAgent):
 
         quoted_model = shlex.quote(model_arg)
         quoted_prompt = shlex.quote(instruction)
+        # POSIX-only materializer (works even in Alpine without python3) with mode 0600.
         materialize = (
-            'python3 -c \'import os, pathlib; '
-            'tpl = pathlib.Path("/tmp/falq-eval/config.template.toml").read_text(); '
-            'k = os.environ.get(os.environ["FALQ_KEY_ENV"], ""); '
-            'out = pathlib.Path("/tmp/falq-eval/config.toml"); '
-            'out.write_text(tpl.replace("__FALQ_API_KEY__", k)); '
-            'out.chmod(0o600)\''
+            'umask 077 && '
+            'eval "KEY_VAL=\\${$FALQ_KEY_ENV:-}" && '
+            'awk -v k="$KEY_VAL" \'{ gsub(/__FALQ_API_KEY__/, k); print }\' '
+            '/tmp/falq-eval/config.template.toml > /tmp/falq-eval/config.toml'
         )
         cmd = (
             f"mkdir -p /tmp/falq-eval/home && {materialize} && "

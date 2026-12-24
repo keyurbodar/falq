@@ -1,0 +1,400 @@
+/// Raw process streams (`proc.*`) through the tunnel registry: the wire codec, and real child
+/// processes behind an in-process node that speaks the same frames as `falq-node`.
+namespace falq
+
+priv const PROC_MACHINE: str = "vps-proc"
+
+priv fn proc_round_trip(stream_id: u64, msg: realtime.TunnelMsg) -> bool fails { realtime.TunnelWireError } {
+    let (sid, back) = realtime.decode_tunnel_msg(realtime.encode_tunnel_msg(stream_id, msg))?
+    sid == stream_id && back == msg
+}
+
+test "proc frames round-trip raw bytes, stderr flag, argv, env and exit codes" {
+    let open = realtime.TunnelProcOpen { program: "/bin/sh", args: ["-c", "echo \"a b\""], cwd: "/srv/x", env: ["K=v=1"] }
+    assert proc_round_trip(3u64, .ProcOpen { open: open })?
+    assert proc_round_trip(3u64, .ProcOpen { open: realtime.TunnelProcOpen { program: "cat" } })?
+    let binary: Vec<u8> = [0u8, 255u8, 10u8, 13u8, 27u8, 226u8, 130u8]
+    assert proc_round_trip(5u64, .ProcStdin { data: binary.clone() })?
+    assert proc_round_trip(5u64, .ProcStdin { data: [] })?
+    assert proc_round_trip(5u64, .ProcEof)?
+    assert proc_round_trip(7u64, .ProcStdout { data: binary.clone(), is_stderr: false })?
+    assert proc_round_trip(7u64, .ProcStdout { data: binary.clone(), is_stderr: true })?
+    assert proc_round_trip(9u64, .ProcKill { reason: "bye" })?
+    assert proc_round_trip(9u64, .ProcExit { exit: realtime.TunnelProcExit { code: -9i64, reason: "killed by signal 9" } })?
+
+    let defaults = std.json.decode<realtime.TunnelProcOpen>("{\"program\":\"cat\"}")?
+    assert defaults.args.is_empty() && defaults.cwd.is_empty() && defaults.env.is_empty()
+    assert realtime.encode_tunnel_msg(1u64, .ProcEof).contains("proc.eof")
+    assert realtime.encode_tunnel_msg(1u64, .ProcStdout { data: [104u8], is_stderr: true }).contains("proc.stdout")
+}
+
+test "proc frames with a bad payload are refused" {
+    for (kind, payload) in [("proc.stdin", "!!not base64!!"), ("proc.stdout", "{\"data\":\"%%%\"}"), ("proc.stdout", "aGk="), ("proc.open", "{}"), ("proc.exit", "{\"reason\":\"x\"}")] {
+        let res: Result<(u64, realtime.TunnelMsg), realtime.TunnelWireError> = try realtime.decode_tunnel_msg(realtime.encode_tunnel_frame(1u64, kind, payload))
+        assert res.is_err()
+    }
+}
+
+test "remote proc calls are refused for a machine without a tunnel" {
+    provide { std.sys.Host } {
+        let registry = std.sync.Shared.new_mutex<TunnelRegistry>(TunnelRegistry.new()?)
+        defer std.sync.Shared.release_mutex<TunnelRegistry>(move registry)
+        let events = std.sync.Channel.unbounded<RemoteProcEvent>()
+        defer std.sync.Channel.release<RemoteProcEvent>(move events)
+        let started: Result<u64, agent.NodeTunnelError> = try start_remote_proc(registry, "nowhere", realtime.TunnelProcOpen { program: "cat" }, events, 200u64)
+        assert started.is_err()
+        std.sync.Shared.with_mutex<TunnelRegistry, ()>(registry, { mut r =>
+            assert !write_remote_proc(mut r, "nowhere", 1u64, [1u8])
+            assert !close_remote_proc_stdin(mut r, "nowhere", 1u64)
+            assert !kill_remote_proc(mut r, "nowhere", 1u64)
+        })
+        // Nothing holds the events channel open any more.
+        assert events.recv_timeout(1000000u64) == .Err(.Closed)
+    }
+}
+
+/// What the in-process node did, reported once its outbox closed.
+@derive(Copy, Eq, Show)
+priv struct LoopbackNodeLog {
+    pub spawned: u64 = 0u64
+    pub refused: u64 = 0u64
+    pub killed: u64 = 0u64
+    pub exited: u64 = 0u64
+    /// Processes still running when the tunnel went away, aborted by the node.
+    pub cut_off: u64 = 0u64
+}
+
+/// Sends one node frame through the primary's real router, as the tunnel reader would.
+priv fn node_says(
+    registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>,
+    terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
+    generation: u64,
+    stream_id: u64,
+    msg: realtime.TunnelMsg,
+) needs { pty.PtySys, std.os.Libc } {
+    assert route_node_frame(registry, terms, PROC_MACHINE, generation, realtime.encode_tunnel_msg(stream_id, msg))
+}
+
+priv fn take_child(h: u64) needs { std.sys.Process } {
+    if std.hot.try_box_take<std.sys.IoChild>(h) is .Some(c) {
+        std.sys.IoChild.abort(move c)
+    }
+}
+
+/// Starts `open` like `falq-node` does: plain pipes in its own process group, `cwd` confined to `root`.
+priv fn loopback_spawn(open: realtime.TunnelProcOpen, root: str) -> Result<u64, str> needs { std.sys.Process } {
+    let cwd = if open.cwd.is_empty() { root } else { open.cwd.clone() }
+    if cwd.contains("..") || !cwd.starts_with(root) {
+        return .Err("path outside FALQ_NODE_ROOT or contains '..'")
+    }
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(
+        std.sys.Command { program: open.program.clone(), args: open.args.clone(), cwd: cwd, stdout: .Capture, stderr: .Capture, timeout_ns: 0u64 },
+        std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true },
+    )
+    let child = match move spawned {
+        .Ok(c) => c
+        .Err(e) => return .Err(std.text.show(e))
+    }
+    match std.hot.try_box_new<std.sys.IoChild>(move child) {
+        .Ok(h) => .Ok(h)
+        .Err(back) => {
+            std.sys.IoChild.abort(move back)
+            .Err("box full")
+        }
+    }
+}
+
+/// Reads what one child has ready into frames; its exit, read first, comes last.
+priv fn loopback_poll(mut c: std.sys.IoChild, stream_id: u64, mut out: Vec<(u64, realtime.TunnelMsg)>) -> bool {
+    let waited: Result<Option<std.sys.Exit>, std.sys.IoError> = try c.try_wait()
+    let exited = waited.ok() ?? .Some(.Unknown)
+    let buf = std.bytes.Bytes.new()
+    for is_stderr in [false, true] {
+        for _ in 0u64..64u64 {
+            buf.clear()
+            let n = try {
+                if is_stderr { c.read_stderr_within(mut buf, 0u64)? } else { c.read_stdout_within(mut buf, 0u64)? }
+            } catch {
+                std.sys.IoError { .. } => 0u64
+            }
+            if n == 0u64 { break }
+            out.push((stream_id, .ProcStdout { data: buf.view_of().to_vec(), is_stderr: is_stderr }))
+        }
+    }
+    let .Some(exit) = exited else { return false }
+    let code = match exit {
+        .Code { code } => code.to_i64()
+        .Signal { number } => 0i64 - number.to_i64()
+        .Unknown => -1i64
+    }
+    out.push((stream_id, .ProcExit { exit: realtime.TunnelProcExit { code: code, reason: "exited" } }))
+    true
+}
+
+priv fn loopback_handle(
+    mut procs: Map<u64, u64>,
+    mut log: LoopbackNodeLog,
+    stream_id: u64,
+    msg: realtime.TunnelMsg,
+    root: str,
+    mut out: Vec<(u64, realtime.TunnelMsg)>,
+) needs { std.sys.Process } {
+    match msg {
+        .ProcOpen { open } => {
+            let reply = match loopback_spawn(open, root) {
+                .Ok(h) => {
+                    procs.insert(stream_id, h)
+                    log.spawned += 1u64
+                    realtime.TunnelRpcReply { ok: true }
+                }
+                .Err(why) => {
+                    log.refused += 1u64
+                    realtime.TunnelRpcReply { ok: false, error: why }
+                }
+            }
+            out.push((stream_id, .RpcReply { reply: reply }))
+        }
+        .ProcStdin { data } => {
+            if procs.lookup(stream_id) is .Some(h) {
+                let _ = std.hot.try_with_box_mut<std.sys.IoChild, bool>(h, { mut c => (try c.write_all(data.view_of())).is_ok() })
+            }
+        }
+        .ProcEof => {
+            if procs.lookup(stream_id) is .Some(h) {
+                let _ = std.hot.try_with_box_mut<std.sys.IoChild, ()>(h, { mut c => c.close_stdin() })
+            }
+        }
+        .ProcKill { .. } => {
+            if procs.remove(stream_id) is .Some(h) {
+                take_child(h)
+                log.killed += 1u64
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A node on the far side of the registry's outbox. Runs until the registry drops the outbox.
+priv fn loopback_node(
+    outbox: std.sync.Channel<str>,
+    registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>,
+    terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
+    generation: u64,
+    root: str,
+) -> LoopbackNodeLog needs { std.sys.Process, pty.PtySys, std.os.Libc } {
+    let log = LoopbackNodeLog {}
+    let procs: Map<u64, u64> = Map.new()
+    loop {
+        let out: Vec<(u64, realtime.TunnelMsg)> = []
+        match outbox.recv_timeout(5000000u64) {
+            .Ok(raw) => {
+                let (sid, msg) = realtime.decode_tunnel_msg(raw) ?? (0u64, .Pong)
+                loopback_handle(mut procs, mut log, sid, msg, root, mut out)
+            }
+            .Err(e) => {
+                if e == .Closed { break }
+            }
+        }
+        for sid in procs.keys() {
+            let .Some(h) = procs.lookup(sid) else { continue }
+            let ended = std.hot.try_with_box_mut<std.sys.IoChild, bool>(h, { mut c => loopback_poll(mut c, sid, mut out) }) ?? true
+            if ended {
+                let _ = procs.remove(sid)
+                take_child(h)
+                log.exited += 1u64
+            }
+        }
+        for (sid, msg) in out {
+            node_says(registry, terms, generation, sid, msg)
+        }
+    }
+    for sid in procs.keys() {
+        if procs.lookup(sid) is .Some(h) {
+            take_child(h)
+            log.cut_off += 1u64
+        }
+    }
+    log
+}
+
+/// Everything one remote process delivered before its events channel closed.
+@derive(Eq, Show)
+priv struct ProcRun {
+    pub stdout: str = ""
+    pub stdout_bytes: Vec<u8> = []
+    pub stderr: str = ""
+    pub exit: Option<realtime.TunnelProcExit> = .None
+    pub closed: bool = false
+    pub events_after_exit: u64 = 0u64
+}
+
+priv fn collect_proc(events: std.sync.Channel<RemoteProcEvent>, ms: u64) -> ProcRun needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + ms * 1000000u64
+    let run = ProcRun {}
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            return run
+        }
+        match events.recv_timeout(deadline - now) {
+            .Ok(.Output { data, is_stderr }) => {
+                if run.exit.is_some() { run.events_after_exit += 1u64 }
+                if is_stderr {
+                    run.stderr.push(std.text.from_utf8_slice(data.view_of()) ?? "?")
+                } else {
+                    run.stdout.push(std.text.from_utf8_slice(data.view_of()) ?? "?")
+                    for b in data { run.stdout_bytes.push(b) }
+                }
+            }
+            .Ok(.Exit { exit }) => run.exit = .Some(exit)
+            .Err(e) => {
+                run.closed = e == .Closed
+                return run
+            }
+        }
+    }
+}
+
+/// What the primary's side observed.
+@derive(Eq, Show)
+priv struct ProcDriveReport {
+    pub echo: ProcRun = ProcRun {}
+    pub echo_live_mid_run: bool = false
+    pub writes_taken: bool = false
+    pub cat: ProcRun = ProcRun {}
+    pub killed_first: bool = false
+    pub killed_again: bool = true
+    pub write_after_kill: bool = true
+    pub killed_run: ProcRun = ProcRun {}
+    pub traversal_error: str = ""
+    pub outside_root_error: str = ""
+    pub missing_program_error: str = ""
+    pub left_running: u64 = 0u64
+}
+
+priv fn sh(script: str) -> realtime.TunnelProcOpen {
+    realtime.TunnelProcOpen { program: "/bin/sh", args: ["-c", script.clone()] }
+}
+
+priv fn start_error(registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>, open: realtime.TunnelProcOpen) -> str {
+    let events = std.sync.Channel.unbounded<RemoteProcEvent>()
+    defer std.sync.Channel.release<RemoteProcEvent>(move events)
+    let started: Result<u64, agent.NodeTunnelError> = try start_remote_proc(registry, PROC_MACHINE, open, events, 5000u64)
+    match started {
+        .Ok(sid) => {
+            let _ = std.sync.Shared.with_mutex<TunnelRegistry, bool>(registry, { mut r => kill_remote_proc(mut r, PROC_MACHINE, sid) })
+            "started"
+        }
+        .Err(e) => e.message
+    }
+}
+
+priv fn write_proc(registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>, sid: u64, text: [u8]) -> bool {
+    std.sync.Shared.with_mutex<TunnelRegistry, bool>(registry, { mut r => write_remote_proc(mut r, PROC_MACHINE, sid, text) })
+}
+
+priv fn drive_procs(
+    registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>,
+    lingering: std.sync.Channel<RemoteProcEvent>,
+) -> ProcDriveReport needs { std.sys.Clock } fails { agent.NodeTunnelError } {
+    let report = ProcDriveReport {}
+
+    // Request/response over raw pipes: the input must not come back echoed, stderr stays apart.
+    let echo_events = std.sync.Channel.unbounded<RemoteProcEvent>()
+    defer std.sync.Channel.release<RemoteProcEvent>(move echo_events)
+    let echo = start_remote_proc(registry, PROC_MACHINE, sh("echo ready; read line; echo \"got:$$line\"; echo oops >&2; exit 3"), echo_events, 5000u64)?
+    report.echo_live_mid_run = echo_events.recv_timeout(5000000000u64) == .Ok(.Output { data: std.bytes.of_str("ready\n"), is_stderr: false })
+    report.writes_taken = write_proc(registry, echo, std.bytes.of_str("hello\n").view_of())
+    report.echo = collect_proc(echo_events, 5000u64)
+
+    // Binary-safe stdin, then EOF lets `cat` finish on its own.
+    let cat_events = std.sync.Channel.unbounded<RemoteProcEvent>()
+    defer std.sync.Channel.release<RemoteProcEvent>(move cat_events)
+    let cat = start_remote_proc(registry, PROC_MACHINE, realtime.TunnelProcOpen { program: "/bin/cat" }, cat_events, 5000u64)?
+    report.writes_taken = report.writes_taken && write_proc(registry, cat, [0u8, 255u8, 10u8, 27u8])
+    report.writes_taken = report.writes_taken && write_proc(registry, cat, std.bytes.of_str("tail").view_of())
+    report.writes_taken = report.writes_taken && std.sync.Shared.with_mutex<TunnelRegistry, bool>(registry, { mut r => close_remote_proc_stdin(mut r, PROC_MACHINE, cat) })
+    report.cat = collect_proc(cat_events, 5000u64)
+
+    // A kill from the primary ends the stream here at once and reaches the node.
+    let kill_events = std.sync.Channel.unbounded<RemoteProcEvent>()
+    defer std.sync.Channel.release<RemoteProcEvent>(move kill_events)
+    let sleeper = start_remote_proc(registry, PROC_MACHINE, sh("sleep 30"), kill_events, 5000u64)?
+    report.killed_first = std.sync.Shared.with_mutex<TunnelRegistry, bool>(registry, { mut r => kill_remote_proc(mut r, PROC_MACHINE, sleeper) })
+    report.killed_again = std.sync.Shared.with_mutex<TunnelRegistry, bool>(registry, { mut r => kill_remote_proc(mut r, PROC_MACHINE, sleeper) })
+    report.write_after_kill = write_proc(registry, sleeper, [1u8])
+    report.killed_run = collect_proc(kill_events, 2000u64)
+
+    report.traversal_error = start_error(registry, realtime.TunnelProcOpen { program: "/bin/cat", cwd: "/tmp/../etc" })
+    report.outside_root_error = start_error(registry, realtime.TunnelProcOpen { program: "/bin/cat", cwd: "/etc" })
+    report.missing_program_error = start_error(registry, realtime.TunnelProcOpen { program: "/nonexistent/falq-proc" })
+
+    // Left running: the tunnel going away must end it.
+    let _ = start_remote_proc(registry, PROC_MACHINE, sh("sleep 30"), lingering, 5000u64)?
+    report.left_running = 1u64
+    report
+}
+
+test "remote proc over the tunnel registry: raw stdin/stdout, stderr, eof, exit codes, kill, root guard and disconnect" {
+    provide { std.sys.Host, std.tasks.PoolTasks, pty.PtySys, std.os.Libc } {
+        let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new()?)
+        defer std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, { move t => t.close_all() })
+        let registry = std.sync.Shared.new_mutex<TunnelRegistry>(TunnelRegistry.new()?)
+        defer std.sync.Shared.release_mutex<TunnelRegistry>(move registry)
+        let outbox = std.sync.Channel.new<str>(1024u64)
+        defer std.sync.Channel.release<str>(move outbox)
+        let lingering = std.sync.Channel.unbounded<RemoteProcEvent>()
+        defer std.sync.Channel.release<RemoteProcEvent>(move lingering)
+        let sink = outbox.sink()
+        let attached = std.sync.Shared.with_mutex<TunnelRegistry, Option<(u64, Vec<OrphanedPty>)>>(registry, { mut r => r.attach(PROC_MACHINE, move sink) })
+        let .Some((generation, _)) = attached else {
+            assert false
+            return
+        }
+        let (report, node_log, lingering_run) = scope {
+            let node = fork { loopback_node(outbox, registry, terms, generation, "/tmp") }
+            let driven: Result<ProcDriveReport, agent.NodeTunnelError> = try drive_procs(registry, lingering)
+            // The tunnel drops: the registry releases the outbox and every process stream.
+            let _ = std.sync.Shared.with_mutex<TunnelRegistry, Option<Vec<OrphanedPty>>>(registry, { mut r => r.detach(PROC_MACHINE, generation) })
+            let lingering_run = collect_proc(lingering, 2000u64)
+            let node_log = std.tasks.Task.join_ok(move node)
+            (driven, node_log, lingering_run)
+        }
+        let report = match report {
+            .Ok(r) => r
+            .Err(e) => {
+                dbg(e.message)
+                assert false
+                return
+            }
+        }
+
+        assert report.echo_live_mid_run && report.writes_taken
+        assert report.echo.stdout == "got:hello\n"
+        assert !report.echo.stdout.contains("hello\ngot")
+        assert report.echo.stderr == "oops\n"
+        assert report.echo.exit == .Some(realtime.TunnelProcExit { code: 3i64, reason: "exited" })
+        assert report.echo.closed && report.echo.events_after_exit == 0u64
+
+        assert report.cat.stdout_bytes == [0u8, 255u8, 10u8, 27u8, 116u8, 97u8, 105u8, 108u8]
+        assert report.cat.exit == .Some(realtime.TunnelProcExit { code: 0i64, reason: "exited" })
+        assert report.cat.closed
+
+        assert report.killed_first && !report.killed_again && !report.write_after_kill
+        assert report.killed_run.closed && report.killed_run.exit == .None
+
+        assert report.traversal_error.contains("..")
+        assert report.outside_root_error.contains("FALQ_NODE_ROOT")
+        assert report.missing_program_error != "started"
+
+        assert report.left_running == 1u64
+        assert lingering_run.closed && lingering_run.exit == .None
+
+        assert node_log.spawned == 4u64
+        assert node_log.refused == 3u64
+        assert node_log.killed == 1u64
+        assert node_log.exited == 2u64
+        assert node_log.cut_off == 1u64
+        std.sync.Shared.with_mutex<TunnelRegistry, ()>(registry, { mut r => assert !r.is_attached(PROC_MACHINE) })
+    }
+}

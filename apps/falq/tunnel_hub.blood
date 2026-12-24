@@ -2,8 +2,9 @@
 ///
 /// A node dials out to `GET /api/v1/tunnel/ws`, so it needs no open inbound port. Each connection
 /// owns a bounded outbox drained by one writer task; its reader task routes replies to waiting
-/// callers and PTY output to the terminal hub. Every connection carries a generation, so the
-/// cleanup of a replaced connection cannot touch the one that replaced it.
+/// callers, PTY output to the terminal hub, and raw process output to the channel of whoever
+/// started that process. Every connection carries a generation, so the cleanup of a replaced
+/// connection cannot touch the one that replaced it.
 namespace falq
 
 /// Frames queued towards one node; a node this far behind is treated as gone.
@@ -12,8 +13,16 @@ priv const TUNNEL_MAX_STREAMS: u64 = 256u64
 priv const TUNNEL_IDLE_NS: u64 = 45000000000u64
 priv const TUNNEL_PTY_OPEN_TIMEOUT_MS: u64 = 10000u64
 
-/// `outbox` and the `pending` values are `std.hot` handles to linear `std.sync.Sink`s, which map
-/// values cannot hold directly. They are only opened under the registry mutex.
+/// What a remote process stream delivers. Its channel closes after `Exit`, or without one when the
+/// tunnel drops or the process is killed from here.
+@derive(Eq, Show)
+pub enum RemoteProcEvent {
+    Output { data: Vec<u8>, is_stderr: bool }
+    Exit { exit: realtime.TunnelProcExit }
+}
+
+/// `outbox` and the `pending` and `procs` values are `std.hot` handles to linear `std.sync.Sink`s,
+/// which map values cannot hold directly. They are only opened under the registry mutex.
 pub struct NodeTunnelHandle {
     pub machine_id: str
     pub generation: u64
@@ -21,6 +30,7 @@ pub struct NodeTunnelHandle {
     priv outbox: u64
     priv pending: std.SecureMap<u64, u64>
     priv ptys: std.SecureMap<u64, str>
+    priv procs: std.SecureMap<u64, u64>
 }
 
 pub struct TunnelRegistry {
@@ -57,6 +67,9 @@ priv fn NodeTunnelHandle.shut(move h: NodeTunnelHandle) -> Vec<OrphanedPty> {
     for reply in h.pending.values_view() {
         release_sink<realtime.TunnelRpcReply>(reply)
     }
+    for events in h.procs.values_view() {
+        release_sink<RemoteProcEvent>(events)
+    }
     let orphans: Vec<OrphanedPty> = []
     h.ptys.for_each({ sid, tid => orphans.push(OrphanedPty { stream_id: sid, terminal_id: tid.clone() }) })
     orphans
@@ -85,6 +98,7 @@ pub fn TunnelRegistry.attach(
             outbox: boxed,
             pending: std.SecureMap.new()?,
             ptys: std.SecureMap.new()?,
+            procs: std.SecureMap.new()?,
         })
     } catch {
         std.sys.IoError { .. } => .None
@@ -166,7 +180,7 @@ pub fn TunnelRegistry.send(mut r: TunnelRegistry, machine_id: str, stream_id: u6
             return false
         }
         let sent = h.send(stream_id, msg)
-        if msg is .PtyClose { .. } {
+        if msg is .PtyClose { .. } || msg is .ProcKill { .. } {
             h.release(stream_id)
         }
         sent
@@ -183,6 +197,9 @@ priv fn NodeTunnelHandle.release(mut h: NodeTunnelHandle, stream_id: u64) {
         release_sink<realtime.TunnelRpcReply>(reply)
     }
     let _ = h.ptys.remove(stream_id)
+    if h.procs.remove(stream_id) is .Some(events) {
+        release_sink<RemoteProcEvent>(events)
+    }
     let _ = h.mux.release_stream(stream_id)
 }
 
@@ -202,7 +219,7 @@ priv fn NodeTunnelHandle.deliver(mut h: NodeTunnelHandle, stream_id: u64, reply:
         })
         release_sink<realtime.TunnelRpcReply>(boxed)
     }
-    if !h.ptys.contains(stream_id) {
+    if !h.ptys.contains(stream_id) && !h.procs.contains(stream_id) {
         let _ = h.mux.release_stream(stream_id)
     }
 }
@@ -215,6 +232,122 @@ pub fn TunnelRegistry.pty_terminal(r: TunnelRegistry, machine_id: str, generatio
     .None
 }
 
+/// Opens a raw process stream on `machine_id` and sends it `open`. The node's verdict goes to
+/// `reply`; the process's output and exit go to `events`. Releases both sinks and returns `None`
+/// when the machine is gone, has no stream to spare, or its outbox is full.
+priv fn open_remote_proc(
+    mut r: TunnelRegistry,
+    machine_id: str,
+    open: realtime.TunnelProcOpen,
+    move reply: std.sync.Sink<realtime.TunnelRpcReply>,
+    move events: std.sync.Sink<RemoteProcEvent>,
+) -> Option<u64> {
+    let boxed = match std.hot.try_box_new_shared<std.sync.Sink<RemoteProcEvent>>(move events) {
+        .Ok(h) => h
+        .Err(back) => {
+            std.sync.Sink.release<RemoteProcEvent>(move back)
+            std.sync.Sink.release<realtime.TunnelRpcReply>(move reply)
+            return .None
+        }
+    }
+    let .Some(stream_id) = r.open_call(machine_id, move reply) else {
+        release_sink<RemoteProcEvent>(boxed)
+        return .None
+    }
+    // Bound before `proc.open` goes out: the process's first output can beat the reply here.
+    let sent = r.with_node<bool>(machine_id, { mut h =>
+        h.procs.insert(stream_id, boxed)
+        if h.send(stream_id, .ProcOpen { open: open.clone() }) {
+            return true
+        }
+        h.release(stream_id)
+        false
+    }) ?? false
+    if sent { .Some(stream_id) } else { .None }
+}
+
+/// Queues `data` for the stdin of the remote process on `stream_id`.
+priv fn write_remote_proc(mut r: TunnelRegistry, machine_id: str, stream_id: u64, data: [u8]) -> bool {
+    r.send_to_proc(machine_id, stream_id, .ProcStdin { data: data.to_vec() })
+}
+
+/// Closes the stdin of the remote process on `stream_id`, once what was written before has gone in.
+priv fn close_remote_proc_stdin(mut r: TunnelRegistry, machine_id: str, stream_id: u64) -> bool {
+    r.send_to_proc(machine_id, stream_id, .ProcEof)
+}
+
+priv fn TunnelRegistry.send_to_proc(mut r: TunnelRegistry, machine_id: str, stream_id: u64, msg: realtime.TunnelMsg) -> bool {
+    r.with_node<bool>(machine_id, { mut h => h.procs.contains(stream_id) && h.mux.can_send_data(stream_id) && h.send(stream_id, msg) }) ?? false
+}
+
+/// Kills the remote process group on `stream_id` and ends the stream here at once; its events
+/// channel closes without an `Exit`. Returns `false` when the stream was not a live process.
+priv fn kill_remote_proc(mut r: TunnelRegistry, machine_id: str, stream_id: u64) -> bool {
+    r.with_node<bool>(machine_id, { mut h =>
+        if !h.procs.contains(stream_id) {
+            return false
+        }
+        // A full outbox means the node is being dropped, which kills the process anyway.
+        let _ = h.send(stream_id, .ProcKill { reason: "killed by primary" })
+        h.release(stream_id)
+        true
+    }) ?? false
+}
+
+/// Hands `event` to whoever started the process on `stream_id`. A consumer that has gone or fallen
+/// a whole channel behind loses the process: the router cannot wait for it without stalling the tunnel.
+pub fn TunnelRegistry.route_proc(mut r: TunnelRegistry, machine_id: str, generation: u64, stream_id: u64, event: RemoteProcEvent) {
+    let _ = r.with_node<()>(machine_id, { mut h =>
+        if h.generation == generation {
+            h.deliver_proc(stream_id, event)
+        }
+    })
+}
+
+priv fn NodeTunnelHandle.deliver_proc(mut h: NodeTunnelHandle, stream_id: u64, event: RemoteProcEvent) {
+    let .Some(boxed) = h.procs.get_cloned(stream_id) else { return }
+    let taken = std.hot.try_with_box<std.sync.Sink<RemoteProcEvent>, bool>(boxed, { s =>
+        std.sync.Sink.try_send<RemoteProcEvent>(s, event.clone()).is_ok()
+    }) ?? false
+    if !taken {
+        let _ = h.send(stream_id, .ProcKill { reason: "consumer fell behind" })
+        h.release(stream_id)
+    } else if event is .Exit { .. } {
+        h.release(stream_id)
+    }
+}
+
+/// Starts `open` on `machine_id` and waits for the node to confirm it. Output and the exit then
+/// arrive on `events`; stop the process with [[kill_remote_proc]].
+priv fn start_remote_proc(
+    registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>,
+    machine_id: str,
+    open: realtime.TunnelProcOpen,
+    events: std.sync.Channel<RemoteProcEvent>,
+    timeout_ms: u64,
+) -> u64 fails { agent.NodeTunnelError } {
+    let inbox = std.sync.Channel.new<realtime.TunnelRpcReply>(1u64)
+    defer std.sync.Channel.release<realtime.TunnelRpcReply>(move inbox)
+    let reply_sink = inbox.sink()
+    let events_sink = events.sink()
+    let opened = std.sync.Shared.with_mutex<TunnelRegistry, Option<u64>>(registry, { mut r =>
+        open_remote_proc(mut r, machine_id, open, move reply_sink, move events_sink)
+    })
+    let .Some(stream_id) = opened else {
+        fail agent.NodeTunnelError { message: "not attached, too many streams in flight, or node outbox full" }
+    }
+    let why = match inbox.recv_timeout(timeout_ms * 1000000u64) {
+        .Ok(reply) => {
+            if reply.ok {
+                return stream_id
+            }
+            reply.error
+        }
+        .Err(e) => if e == .Timeout { "no reply within ${timeout_ms} ms" } else { "tunnel disconnected before replying" }
+    }
+    let _ = std.sync.Shared.with_mutex<TunnelRegistry, bool>(registry, { mut r => kill_remote_proc(mut r, machine_id, stream_id) })
+    fail agent.NodeTunnelError { message: why }
+}
 
 /// Reserves a stream whose reply lands in `inbox`.
 priv fn open_tunnel_stream(
@@ -397,6 +530,14 @@ pub fn route_node_frame(
                 std.sync.Shared.with_mutex<TunnelRegistry, ()>(registry, { mut r => r.release_stream(machine_id, stream_id) })
                 std.sync.Shared.with_mutex<agent.TerminalHubState, ()>(terms, { mut st => st.finish_remote(tid, stream_id, reason) })
             }
+        }
+        .ProcStdout { data, is_stderr } => {
+            std.sync.Shared.with_mutex<TunnelRegistry, ()>(registry, { mut r =>
+                r.route_proc(machine_id, generation, stream_id, .Output { data: data, is_stderr: is_stderr })
+            })
+        }
+        .ProcExit { exit } => {
+            std.sync.Shared.with_mutex<TunnelRegistry, ()>(registry, { mut r => r.route_proc(machine_id, generation, stream_id, .Exit { exit: exit }) })
         }
         .Ping => {
             let _ = std.sync.Shared.with_mutex<TunnelRegistry, Option<bool>>(registry, { mut r =>

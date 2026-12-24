@@ -136,3 +136,193 @@ pub fn ReaderPool.list_events(p: ReaderPool, thread_id: str, limit: i64) -> Vec<
         .Err(err) => fail err
     }
 }
+
+pub fn ReaderPool.list_projects(p: ReaderPool) -> Vec<ProjectRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let slot = p.pick()
+    let res: Result<Vec<ProjectRow>, bsqlite.Error> = std.sync.Shared.with_mutex<bsqlite.Database, Result<Vec<ProjectRow>, bsqlite.Error>>(p.readers[slot]) { mut db =>
+        try {
+            let rs = db.query_params(
+                "SELECT id, name, cwd, machine_id, setup_script, created_at, updated_at FROM projects ORDER BY updated_at DESC",
+                [],
+            )?
+            let out: Vec<ProjectRow> = Vec.with_capacity(rs.rows.len())
+            for r in rs.rows {
+                let vals = r.vals.view_of()
+                out.push(ProjectRow {
+                    id: val_text(vals[0]),
+                    name: val_text(vals[1]),
+                    cwd: val_text(vals[2]),
+                    machine_id: val_text(vals[3]),
+                    setup_script: val_text(vals[4]),
+                    created_at: val_int(vals[5]),
+                    updated_at: val_int(vals[6]),
+                })
+            }
+            .Ok(out)
+        } catch {
+            err => .Err(err)
+        }
+    }
+    match res {
+        .Ok(rows) => rows
+        .Err(err) => fail err
+    }
+}
+
+pub fn ReaderPool.list_machines(p: ReaderPool) -> Vec<MachineRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let slot = p.pick()
+    let res: Result<Vec<MachineRow>, bsqlite.Error> = std.sync.Shared.with_mutex<bsqlite.Database, Result<Vec<MachineRow>, bsqlite.Error>>(p.readers[slot]) { mut db =>
+        try {
+            let rs = db.query_params(
+                "SELECT id, name, endpoint, status, enabled, updated_at FROM machines ORDER BY updated_at DESC",
+                [],
+            )?
+            let out: Vec<MachineRow> = Vec.with_capacity(rs.rows.len())
+            for r in rs.rows {
+                let vals = r.vals.view_of()
+                out.push(MachineRow {
+                    id: val_text(vals[0]),
+                    name: val_text(vals[1]),
+                    endpoint: val_text(vals[2]),
+                    status: val_text(vals[3]),
+                    enabled: val_int(vals[4]) != 0i64,
+                    updated_at: val_int(vals[5]),
+                })
+            }
+            .Ok(out)
+        } catch {
+            err => .Err(err)
+        }
+    }
+    match res {
+        .Ok(rows) => rows
+        .Err(err) => fail err
+    }
+}
+
+pub fn ReaderPool.list_todos(p: ReaderPool, thread_id: str) -> Vec<TodoRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let slot = p.pick()
+    let res: Result<Vec<TodoRow>, bsqlite.Error> = std.sync.Shared.with_mutex<bsqlite.Database, Result<Vec<TodoRow>, bsqlite.Error>>(p.readers[slot]) { mut db =>
+        try {
+            let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
+            let rs = db.query_params(
+                "SELECT thread_id, id, content, status, priority, updated_at FROM thread_todos WHERE thread_id = ? ORDER BY rowid ASC",
+                params.view_of(),
+            )?
+            let out: Vec<TodoRow> = Vec.with_capacity(rs.rows.len())
+            for r in rs.rows {
+                let vals = r.vals.view_of()
+                out.push(TodoRow {
+                    thread_id: val_text(vals[0]),
+                    id: val_text(vals[1]),
+                    content: val_text(vals[2]),
+                    status: val_text(vals[3]),
+                    priority: val_text(vals[4]),
+                    updated_at: val_int(vals[5]),
+                })
+            }
+            .Ok(out)
+        } catch {
+            err => .Err(err)
+        }
+    }
+    match res {
+        .Ok(rows) => rows
+        .Err(err) => fail err
+    }
+}
+
+pub fn ReaderPool.list_documents(p: ReaderPool, project_id: str, limit: i64) -> Vec<DocumentRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lim = if limit <= 0i64 || limit > 200i64 { 50i64 } else { limit }
+    let slot = p.pick()
+    let res: Result<Vec<DocumentRow>, bsqlite.Error> = std.sync.Shared.with_mutex<bsqlite.Database, Result<Vec<DocumentRow>, bsqlite.Error>>(p.readers[slot]) { mut db =>
+        try {
+            let rs = if project_id.is_empty() {
+                let params: Vec<bsqlite.OwnedVal> = [.Int(lim)]
+                db.query_params(
+                    "SELECT id, project_id, thread_id, title, content, kind, version, created_at, updated_at FROM documents ORDER BY updated_at DESC LIMIT ?",
+                    params.view_of(),
+                )?
+            } else {
+                let params: Vec<bsqlite.OwnedVal> = [sql_text(project_id), .Int(lim)]
+                db.query_params(
+                    "SELECT id, project_id, thread_id, title, content, kind, version, created_at, updated_at FROM documents WHERE project_id = ? ORDER BY updated_at DESC LIMIT ?",
+                    params.view_of(),
+                )?
+            }
+            let out: Vec<DocumentRow> = Vec.with_capacity(rs.rows.len())
+            for r in rs.rows {
+                out.push(decode_document_row(r.vals.view_of()))
+            }
+            .Ok(out)
+        } catch {
+            err => .Err(err)
+        }
+    }
+    match res {
+        .Ok(rows) => rows
+        .Err(err) => fail err
+    }
+}
+
+pub fn ReaderPool.list_trace_spans(p: ReaderPool, limit: i64) -> Vec<TraceSpanRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lim = if limit <= 0i64 || limit > 500i64 { 100i64 } else { limit }
+    let slot = p.pick()
+    let res: Result<Vec<TraceSpanRow>, bsqlite.Error> = std.sync.Shared.with_mutex<bsqlite.Database, Result<Vec<TraceSpanRow>, bsqlite.Error>>(p.readers[slot]) { mut db =>
+        try {
+            let params: Vec<bsqlite.OwnedVal> = [.Int(lim)]
+            let rs = db.query_params(
+                "SELECT span_id, trace_id, name, thread_id, status, start_ns, duration_ns, error FROM trace_spans ORDER BY start_ns DESC LIMIT ?",
+                params.view_of(),
+            )?
+            let out: Vec<TraceSpanRow> = Vec.with_capacity(rs.rows.len())
+            for r in rs.rows {
+                let vals = r.vals.view_of()
+                let dur_i64 = val_int(vals[6])
+                out.push(TraceSpanRow {
+                    span_id: val_text(vals[0]),
+                    trace_id: val_text(vals[1]),
+                    name: val_text(vals[2]),
+                    thread_id: val_text(vals[3]),
+                    status: val_text(vals[4]),
+                    start_ns: val_int(vals[5]),
+                    duration_ns: if dur_i64 > 0i64 { dur_i64.to_u64() } else { 0u64 },
+                    error: val_text(vals[7]),
+                })
+            }
+            .Ok(out)
+        } catch {
+            err => .Err(err)
+        }
+    }
+    match res {
+        .Ok(rows) => rows
+        .Err(err) => fail err
+    }
+}
+
+pub fn ReaderPool.search_threads(p: ReaderPool, query: str, limit: i64) -> Vec<ThreadRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lim = if limit <= 0i64 || limit > 100i64 { 25i64 } else { limit }
+    let like = "%${query.trim()}%"
+    let slot = p.pick()
+    let res: Result<Vec<ThreadRow>, bsqlite.Error> = std.sync.Shared.with_mutex<bsqlite.Database, Result<Vec<ThreadRow>, bsqlite.Error>>(p.readers[slot]) { mut db =>
+        try {
+            let params: Vec<bsqlite.OwnedVal> = [sql_text(like), sql_text(like), sql_text(like), .Int(lim)]
+            let rs = db.query_params(
+                "SELECT DISTINCT t.id, t.title, t.cwd, t.model, t.harness, t.machine_id, t.interaction_mode, t.runtime_mode, t.status, t.brief, t.provider_session_ids_json, t.created_at, t.updated_at FROM threads t LEFT JOIN session_events e ON e.thread_id = t.id WHERE t.title LIKE ? OR t.brief LIKE ? OR e.text LIKE ? ORDER BY t.updated_at DESC LIMIT ?",
+                params.view_of(),
+            )?
+            let out: Vec<ThreadRow> = Vec.with_capacity(rs.rows.len())
+            for r in rs.rows {
+                out.push(decode_thread_row(r.vals.view_of()))
+            }
+            .Ok(out)
+        } catch {
+            err => .Err(err)
+        }
+    }
+    match res {
+        .Ok(rows) => rows
+        .Err(err) => fail err
+    }
+}

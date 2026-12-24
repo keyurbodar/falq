@@ -3,6 +3,7 @@ Package {
     caps: [.Clock, .Random]
     deps: [
         Dep { name: "cache", source: .Blood }
+        Dep { name: "cbor", source: .Blood }
     ]
     test_deps: [
         Dep { name: "verify", source: .Blood }

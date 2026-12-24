@@ -1,8 +1,4 @@
 Workspace {
     toolchain: "0.0.19"
     members: ["pkg/durable", "pkg/realtime", "pkg/store", "pkg/agent", "apps/falq", "apps/falq-node"]
-    grants: [
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
-    ]
 }

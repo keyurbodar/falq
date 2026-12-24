@@ -4,7 +4,7 @@ Package {
     ffi: .Some { value: Ffi { symbols: [] } }
     deps: [
         Dep { name: "durable" }
-        Dep { name: "store", caps: [.Clock, .Fs, .Env, .Random, .Stdio, .Process], allow_ffi: true }
+        Dep { name: "store", caps: [.Clock, .Fs, .Env, .Random, .Stdio, .Process, .Scheduler], allow_ffi: true }
         Dep { name: "agent", caps: [.Clock, .Fs, .Net, .Process, .Env, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "realtime", caps: [.Clock, .Random] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
@@ -13,7 +13,14 @@ Package {
         Dep { name: "jwt", source: .Blood }
         Dep { name: "ratelimit", source: .Blood }
         Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
+        Dep { name: "log.otlp", source: .Blood, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "metrics", source: .Blood }
+        Dep { name: "otel", source: .Blood, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "watch", source: .Blood, caps: [.Clock, .Env, .Fs], allow_ffi: true }
+        Dep { name: "trie", source: .Blood }
+        Dep { name: "mermaid", source: .Blood }
+        Dep { name: "cbor", source: .Blood }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
     ]
 }

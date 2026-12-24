@@ -67,6 +67,7 @@ pub struct TermEntry {
 
 pub struct TerminalHubState {
     pub sessions: std.SecureMap<str, TermEntry>
+    pub base_env: Vec<str> = []
     priv next_subscriber: u64 = 1u64
 }
 
@@ -77,8 +78,8 @@ pub struct TermAttachment {
     pub exited: bool
 }
 
-pub fn TerminalHubState.new() -> TerminalHubState needs { std.sys.Random } fails { std.sys.IoError } {
-    TerminalHubState { sessions: std.SecureMap.new()? }
+pub fn TerminalHubState.new(base_env: Vec<str> = []) -> TerminalHubState needs { std.sys.Random } fails { std.sys.IoError } {
+    TerminalHubState { sessions: std.SecureMap.new()?, base_env: base_env.clone() }
 }
 
 /// Maps a client-supplied signal name onto the signals a terminal client may send.
@@ -229,7 +230,8 @@ pub fn TerminalHubState.open(
 ) -> TerminalInfo needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
     let size = pty_win_size(rows, cols)
     let _ = st.close(id)
-    let handle = open_pty(cwd, size, base_env)?
+    let effective_env = if base_env.is_empty() { st.base_env.clone() } else { base_env.clone() }
+    let handle = open_pty(cwd, size, effective_env)?
     let entry = new_term_entry(id, cwd, size, .Local { pty_handle: handle })
     let _ = drain_local(mut entry, 4u64, 50i64)
     let info = entry.info()

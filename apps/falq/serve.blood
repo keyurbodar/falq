@@ -53,7 +53,7 @@ priv fn run_routine(
     } else if !r.machine_id.is_empty() && r.machine_id != "local" {
         try agent.run_remote_watch_probe(r.machine_id, r.watch_cmd, agent.WATCH_TIMEOUT_MS)
     } else {
-        try agent.run_watch_probe(r.watch_cmd, agent.WATCH_TIMEOUT_MS)
+        try agent.run_watch_probe(r.watch_cmd, agent.WATCH_TIMEOUT_MS, fx.base_child_env)
     }
     if observed is .Err(e) {
         fail_routine(fx, r.id, e.message, now_ms)
@@ -436,7 +436,7 @@ priv fn run_falq(
     // Offsets restart with the process, so the epoch must differ for clients to notice.
     let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("falq-${std.sys.Clock.wall().ns}")?)
     defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
-    let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new()?)
+    let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new(agent.sanitized_child_env())?)
     defer {
         provide { pty.PtySys, std.os.Libc } {
             std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, { move t =>

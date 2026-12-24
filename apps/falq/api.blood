@@ -591,6 +591,9 @@ pub layer FalqApiLive(
     fn list_plugins() -> PluginsReply { PluginsReply { plugins: stored_plugins(db_ref) } }
 
     fn register_plugin(body: agent.PluginManifest) -> OkReply {
+        if body.id.trim().is_empty() || body.id.contains(":") {
+            return OkReply { ok: false, error: "plugin id must be non-empty and must not contain ':'" }
+        }
         let now_ms = wall_ms()
         let raw = std.json.encode(body.clone())
         let row = store.PluginRow { id: body.id.clone(), manifest_json: raw, updated_at: now_ms }
@@ -616,8 +619,10 @@ pub layer FalqApiLive(
     }
 
     fn run_pty(body: LivePtyRequest) -> agent.LivePtyResult fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
         try {
-            agent.run_live_pty(body.command, body.cwd, body.rows, body.cols)?
+            agent.run_live_pty(body.command, body.cwd, body.rows, body.cols, fx.base_child_env)?
         } catch {
             std.sys.IoError { .. } => fail http.Answered { answer: http.Response.error_json(500u16, "pty_error", "failed to run live OS PTY") }
         }

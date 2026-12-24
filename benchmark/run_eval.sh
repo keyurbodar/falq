@@ -24,11 +24,11 @@ MODELS="deepseek-v4.1-flash"
 REASONING="high"
 HARNESSES="falq,claude-code,pi,opencode,omp"
 TRIALS=1
-CONCURRENCY=10
+CONCURRENCY=8
 CHUNK_SIZE=8
 AGENT_TIMEOUT_MULT="1.0"
 AGENT_SETUP_TIMEOUT_MULT="2.5"
-APT_CONCURRENCY=3
+APT_CONCURRENCY=2
 LIMIT=""
 TASK_NAMES=""
 TASK_PATH=""
@@ -141,6 +141,8 @@ efforts_for_model() {
 }
 
 prune_docker_if_enabled() {
+  # Always prune unused Docker bridge networks so Harbor never hits Docker's 31-network default pool cap.
+  docker network prune -f >/dev/null 2>&1 || true
   [[ "$PRUNE_BETWEEN" -eq 0 ]] && return
   local avail_kb
   avail_kb="$(df --output=avail / | tail -n 1 | tr -d ' ')"

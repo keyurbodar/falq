@@ -489,6 +489,35 @@ pub fn token_authorizes(token: str, access_key: str, jwt_secret: str, now_sec: i
     false
 }
 
+priv const STANDARD_MAX_BODY: u64 = 1_048_576u64
+
+priv fn allows_large_body(req: http.Request) -> bool {
+    let path = req.path()
+    (req.method() == .Post && (std.bytes.eq(path, "/api/v1/blobs/raw") || std.bytes.eq(path, "/api/v1/blobs")))
+        || (req.method() == .Put && std.bytes.eq(path, "/api/v1/workspace/file"))
+}
+
+priv fn body_too_large_head(req: http.Request) -> bool {
+    if allows_large_body(req) { return false }
+    let .Some(raw) = req.header("Content-Length") else { return false }
+    try {
+        std.num.parse_u64(raw.trim())? > STANDARD_MAX_BODY
+    } catch {
+        std.Malformed { .. } => false
+        std.Overflow { .. } => true
+    }
+}
+
+priv fn body_too_large_received(req: http.Request, body: http.CompletedBody) -> bool {
+    if allows_large_body(req) { return false }
+    let len = match body {
+        .Empty => 0u64
+        .Buffered => req.body_bytes().len()
+        .Spooled { len, .. } => len
+    }
+    len > STANDARD_MAX_BODY
+}
+
 pub layer FalqExchange(
     access_key: str,
     jwt_secret: str,
@@ -514,6 +543,9 @@ pub layer FalqExchange(
         if req.route_id != ROUTE_WS && admit(req, access_key, jwt_secret, limiter, m) is .Err(res) {
             return .Reply(finish_reply(req, res, limiter.cors_origins))
         }
+        if body_too_large_head(req) {
+            return .Reply(finish_reply(req, http.Response.error_json(413u16, "payload_too_large", "request body exceeds 1 MiB limit"), limiter.cors_origins))
+        }
         http.Exchange.check_head(meta, req)
     }
 
@@ -524,6 +556,9 @@ pub layer FalqExchange(
         // `check_head` only sees matched routes.
         if req.match_status != 200u16 && admit(req, access_key, jwt_secret, limiter, m) is .Err(res) {
             return .Reply(finish_reply(req, res, limiter.cors_origins))
+        }
+        if body_too_large_received(req, body) {
+            return .Reply(finish_reply(req, http.Response.error_json(413u16, "payload_too_large", "request body exceeds 1 MiB limit"), limiter.cors_origins))
         }
         let out: http.Outcome = match req.route_id {
             ROUTE_THREAD_STREAM => live_stream(hub, meta.conn_id, req, agent.thread_topic(req.param(0u64) ?? ""), true)

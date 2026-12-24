@@ -172,7 +172,8 @@ pub layer FalqGateway(
         if !within_rate(limiter, m, limiter.client_key(req, upgrade_token(req), access_key, jwt_secret, now_sec)) {
             return .Reply(http.Response.error_json(429u16, "rate_limited", "too many requests"))
         }
-        if is_cross_origin(req) {
+        let allowed_origins: Vec<str> = if req.route_id == ROUTE_TERMINAL_WS { limiter.cors_origins } else { [] }
+        if is_cross_origin(req, allowed_origins) {
             return .Reply(cross_origin_refusal())
         }
         let target: UpgradeTarget = if req.route_id == ROUTE_TUNNEL_WS {

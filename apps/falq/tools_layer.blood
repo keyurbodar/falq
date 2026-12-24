@@ -512,6 +512,17 @@ priv fn run_file_tool(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall)
 /// local and remote threads and scripts alike. `cooldowns` is one table for the whole process.
 ///
 /// `web_fetch` dials the address it checked and never a private one, whatever `http.Client` allows.
+/// Dedicated service for `web_fetch` and `web_search` (replaces the old `McpTools` `"falq:web"` hijack).
+pub shareable service WebTools default WebTools.None {
+    fn call(name: str, args_json: str) -> str fails { agent.ToolError }
+}
+
+pub layer WebTools.None: WebTools {
+    fn call(name: str, _args_json: str) -> str fails { agent.ToolError } {
+        fail tool_error(name, "web tools are not configured")
+    }
+}
+
 pub layer FalqWebTools(
     cooldowns: std.sync.Shared<std.sync.Mutex<agent.WebSearchCooldowns>>,
     search_url: str,

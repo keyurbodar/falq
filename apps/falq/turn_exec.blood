@@ -25,6 +25,10 @@ pub linear struct FalqRuntime {
     pub config_shared: std.sync.Shared<std.sync.Mutex<store.Config>>
     pub config_path: str
     pub home_dir: str
+    pub base_child_env: Vec<str>
+    pub scrubber: std.sync.Shared<std.sync.Mutex<agent.SecretScrubber>>
+    pub mcp_callers: std.sync.Shared<std.sync.Mutex<Map<u64, (str, str)>>>
+    pub oauth_pending: std.sync.Shared<std.sync.Mutex<Map<str, agent.McpOAuthPending>>>
 }
 
 pub fn FalqRuntime.open(
@@ -38,6 +42,7 @@ pub fn FalqRuntime.open(
     db_path: str = "",
     config_path: str = "",
     home_dir: str = "",
+    base_child_env: Vec<str> = [],
 ) -> FalqRuntime needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
     let mem_sink = match move sink_opt {
         .Some(s) => move s
@@ -82,6 +87,10 @@ pub fn FalqRuntime.open(
         config_shared: move config_shared,
         config_path: config_path.clone(),
         home_dir: home_dir.clone(),
+        base_child_env: base_child_env.clone(),
+        scrubber: std.sync.Shared.new_mutex<agent.SecretScrubber>(agent.SecretScrubber.new(jwt_secret)),
+        mcp_callers: std.sync.Shared.new_mutex<Map<u64, (str, str)>>(Map.new()),
+        oauth_pending: std.sync.Shared.new_mutex<Map<str, agent.McpOAuthPending>>(Map.new()),
     }
 }
 
@@ -109,6 +118,10 @@ pub fn FalqRuntime.share(fx: FalqRuntime) -> FalqRuntime {
         config_shared: fx.config_shared.share(),
         config_path: fx.config_path.clone(),
         home_dir: fx.home_dir.clone(),
+        base_child_env: fx.base_child_env.clone(),
+        scrubber: fx.scrubber.share(),
+        mcp_callers: fx.mcp_callers.share(),
+        oauth_pending: fx.oauth_pending.share(),
     }
 }
 
@@ -141,7 +154,10 @@ pub fn FalqRuntime.close_cell(move cell: std.sync.Shared<std.sync.Mutex<FalqRunt
 }
 
 pub fn FalqRuntime.close(move fx: FalqRuntime) needs { std.sys.Fs, std.sys.Process } {
-    let FalqRuntime { db, readers, hub, subagents, vec_cache, model_cache, discovery_cache, traces, mem_sink, turns, codemode_pool, file_guard, config_shared, .. } = move fx
+    let FalqRuntime { db, readers, hub, subagents, vec_cache, model_cache, discovery_cache, traces, mem_sink, turns, codemode_pool, file_guard, config_shared, scrubber, mcp_callers, oauth_pending, .. } = move fx
+    std.sync.Shared.release_mutex<Map<str, agent.McpOAuthPending>>(move oauth_pending)
+    std.sync.Shared.release_mutex<Map<u64, (str, str)>>(move mcp_callers)
+    std.sync.Shared.release_mutex<agent.SecretScrubber>(move scrubber)
     agent.CodemodePool.close(move codemode_pool)
     std.sync.Shared.release_mutex<durable.FileGuardState>(move file_guard)
     agent.TurnRuntime.close(move turns)

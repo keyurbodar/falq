@@ -741,6 +741,8 @@ pub fn execute_turn(fx: FalqRuntime, job: agent.TurnJob) needs { std.sys.Fs, std
     settle_turn(fx, job, end)
     if end.phase == "done" {
         run_turn_hooks(fx, job, listeners, "after:turn")
+        // What the hooks' own tools read and wrote.
+        std.sync.Shared.with_mutex<durable.FileGuardState, ()>(fx.file_guard) { mut g => g.release_turn(job.turn_id) }
     }
     if !unseen.is_empty() {
         let options = agent.TurnOptions { interaction_mode: job.options.interaction_mode.clone(), depth: job.options.depth }
@@ -834,8 +836,8 @@ priv fn hooks_cwd(fx: FalqRuntime, job: agent.TurnJob) -> str needs { std.sys.Fs
     if t.machine_id.is_empty() || t.machine_id == "local" { t.cwd.clone() } else { "" }
 }
 
-priv fn run_turn_hooks(fx: FalqRuntime, job: agent.TurnJob, listeners: ActivePlugins, event: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
-    run_hooks(fx, listeners, HookPayload {
+priv fn run_turn_hooks(fx: FalqRuntime, job: agent.TurnJob, listeners: ActivePlugins, event: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
+    run_hooks(fx, job, listeners, HookPayload {
         event: event.clone(),
         thread_id: job.thread_id.clone(),
         turn_id: job.turn_id.clone(),
@@ -989,18 +991,19 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob) -> agent.TurnOutcome need
     }
     let recalled = if is_subagent { [] } else { recall_memory_hybrid_with_readers(fx.db, fx.readers, fx.vec_cache, job.prompt, 5u64) }
     let discovered = discover_prompt(fx.discovery_cache, cwd, fx.home_dir)
-    let skills_block = if discovered.skills_index.is_empty() { "" } else { "\n\n${discovered.skills_index}" }
     let worktree_block = if work_root.is_empty() { "" } else { "\n\nYou work in ${work_root}, a git worktree on a branch of its own. Relative paths resolve there." }
     // A path on another machine names no skills or plugins here.
     let skills_cwd = if is_remote { "" } else { cwd }
     let active = active_plugins(fx, skills_cwd)
+    let skills_index = turn_skills_index(fx, cwd, active, discovered.skills_index)
+    let skills_block = if skills_index.is_empty() { "" } else { "\n\n${skills_index}" }
     // Providers cache by prefix, so only what stays the same from turn to turn may come before the history.
     // The recalled memory and what plugins add follow this turn's prompt, and so go last.
     let req = agent.TurnRequest {
         thread_id: id.clone(),
         model: o.model.clone(),
         system_prompt: "${role}${discovered.instructions}${skills_block}${worktree_block}${store.render_core_memory_prompt(core_blocks.view_of())}${store.render_thread_brief_prompt(brief)}",
-        prompt: "${prompt}${store.render_recalled_memory_prompt(recalled.view_of())}${run_before_model(fx, job, active)}",
+        prompt: "${prompt}${store.render_recalled_memory_prompt(recalled.view_of())}${run_before_model(fx, job, work_root, active)}",
         interaction_mode: o.interaction_mode.clone(),
         max_steps: live_cfg.agent.max_tool_steps,
         attachments: attachments,

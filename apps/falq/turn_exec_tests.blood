@@ -1223,3 +1223,41 @@ command = "true"
             && !data.contains("\"web_search\"") && data.contains("\"web_fetch\"") && data.contains("\"read_file\"") && data.contains("Reads from the archive")
     }
 }
+
+/// Answers a prompt with the system prompt it came with, or reads the skill `call read_skill` names.
+priv layer PromptEchoLlm: agent.Llm {
+    fn complete(_model: str, system_prompt: str, messages: [agent.Message], _on_delta: agent.LlmDelta -> bool) -> agent.LlmReply fails { agent.LlmError } {
+        let calls: Vec<agent.ToolCall> = if messages.len() > 1u64 { [] } else {
+            [agent.ToolCall { id: "c${name}", name: "read_skill", args_json: "{\"name\":\"${name}\"}" } for name in ["bundled", "shared", "missing"]]
+        }
+        let replies = std.text.join([m.content.clone() for m in messages], "|")
+        agent.LlmReply { text: if calls.is_empty() { "${system_prompt}|${replies}" } else { "" }, thinking: "", tool_calls: calls, usage: agent.TokenUsage {} }
+    }
+}
+
+test "the skills an enabled extension bundles are offered and read in a turn, after the user's own" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.McpTools.None, WebTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig {}), LocalTools, PromptEchoLlm } {
+        let td = std.r#test.TempDir.with_prefix("falq-ext-skills")?
+        defer { td.close() ?? () }
+        let home = "${td.path()}/home"
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        fx.home_dir = home.clone()
+        add_thread(fx, "t", "${td.path()}/work")
+        for (id, skills) in [("pack", ["bundled", "shared"]), ("off", ["hidden", "shared"])] {
+            put_extension_file(home, "${id}/extension.toml", "id = \"${id}\"\nskills_dir = \"skills\"\nenabled = ${id == "pack"}")?
+            for name in skills {
+                put_extension_file(home, "${id}/skills/${name}/SKILL.md", "---\nname: ${name}\ndescription: ${name} from ${id}\n---\nbody of ${name} from ${id}")?
+            }
+        }
+        let own = "${home}/.falq/skills/shared"
+        std.sys.Fs.make_dir_all(own)?
+        std.sys.write_text("${own}/SKILL.md", "---\nname: shared\ndescription: shared of the user\n---\nbody of the user's")?
+        assert queue_turn(fx, "t", "go") is .Queued
+        assert fx.turns.work_available({ job => execute_turn(fx, job) }) == 1u64
+        let said = texts(fx, "t")
+        assert said.contains("- bundled: bundled from pack\n") && said.contains("- shared: shared of the user\n")
+        assert said.contains("body of bundled from pack") && said.contains("body of the user's") && said.contains("skill 'missing' not found")
+        assert !said.contains("shared from pack") && !said.contains("from off")
+    }
+}

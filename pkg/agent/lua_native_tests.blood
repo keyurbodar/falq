@@ -236,7 +236,7 @@ priv fn lua_plugin(dir: str, script: str) -> PluginManifest needs { std.sys.Fs }
 }
 
 test "a lua plugin keeps its state between calls until its script changes, and its heap stays flat" {
-    provide { std.sys.Host, PluginKv.None } {
+    provide { std.sys.Host, PluginKv.None, ExtensionHost.None } {
         let td = std.r#test.TempDir.with_prefix("falq lua plugin")?
         defer { td.close() ?? () }
         let pool = LuaPluginPool.new()
@@ -259,7 +259,7 @@ test "a lua plugin keeps its state between calls until its script changes, and i
 }
 
 test "a broken lua plugin fails its call and cannot hang or poison the next one" {
-    provide { std.sys.Host, PluginKv.None } {
+    provide { std.sys.Host, PluginKv.None, ExtensionHost.None } {
         let td = std.r#test.TempDir.with_prefix("falq lua plugin")?
         defer { td.close() ?? () }
         let pool = LuaPluginPool.new()
@@ -276,14 +276,14 @@ test "a broken lua plugin fails its call and cannot hang or poison the next one"
             assert pool.call_tool(p, "size", "{}", [])? == "0"
         }
         assert (try pool.call_hook(p, "before:tool", "not json", [])) is .Err(e) && e.message.contains("not JSON")
-        let bad = lua_plugin(td.path(), "function (")?
+        let bad = PluginManifest { id: "bad", ..lua_plugin(td.path(), "function (")? }
         assert (try pool.call_hook(bad, "before:tool", "{}", [])).is_err()
         assert (try pool.call_hook(PluginManifest { entrypoint: "${td.path()}/none.lua", ..p.clone() }, "before:tool", "{}", [])) is .Err(e) && e.message.contains("cannot read")
     }
 }
 
 test "a lua plugin reads its own keys and secrets only" {
-    provide { std.sys.Host, PluginKv.None } {
+    provide { std.sys.Host, PluginKv.None, ExtensionHost.None } {
         let td = std.r#test.TempDir.with_prefix("falq lua plugin")?
         defer { td.close() ?? () }
         let pool = LuaPluginPool.new()
@@ -314,7 +314,7 @@ test "a lua plugin reads its own keys and secrets only" {
 }
 
 test "lua hooks decide through the same parsers as commands" {
-    provide { std.sys.Host, PluginKv.None } {
+    provide { std.sys.Host, PluginKv.None, ExtensionHost.None } {
         let td = std.r#test.TempDir.with_prefix("falq lua plugin")?
         defer { td.close() ?? () }
         let pool = LuaPluginPool.new()
@@ -339,6 +339,155 @@ test "lua hooks decide through the same parsers as commands" {
         assert parse_before_model_decision(pool.call_hook(p, "before:model", "{}", [])?) == BeforeModelDecision { inject_context: "be brief" }
         assert pool.call_hook(p, "after:turn", "{\"event\":\"after:turn\"}", [])? == "{\"seen\":\"after:turn\"}"
         assert pool.call_hook(lua_plugin(td.path(), "x = 1")?, "after:turn", "{}", [])? == ""
+    }
+}
+
+test "an edit that does not load leaves the last good version running, state and all, until one does" {
+    provide { std.sys.Host, PluginKv.None, ExtensionHost.None } {
+        let td = std.r#test.TempDir.with_prefix("falq lua rollback")?
+        defer { td.close() ?? () }
+        let pool = LuaPluginPool.new()
+        defer LuaPluginPool.close(move pool)
+        assert pool.health("p") is .None
+        let v1 = "n = 0 function on_event() n = n + 1 return { v = 1, n = n } end function spin() while true do end end"
+        let p = lua_plugin(td.path(), v1)?
+        assert pool.call_hook(p, "x", "{}", [])? == "{\"v\":1,\"n\":1}"
+        assert pool.health("p") == .Some(LuaPluginHealth { plugin_id: "p", healthy: true, breaker_open: false, consecutive_failures: 0u64, last_error: "" })
+        // One does not compile, one fails as it starts, one never finishes starting.
+        for (i, bad) in [(2u64, "function ("), (3u64, "error('bad start')"), (4u64, "while true do end")] {
+            let _ = lua_plugin(td.path(), bad)?
+            assert pool.call_hook(p, "x", "{}", [])? == "{\"v\":1,\"n\":${i}}"
+            assert pool.health("p") is .Some(h) && !h.healthy && !h.breaker_open && !h.last_error.is_empty()
+        }
+        // Even after its VM is gone, and with nothing on disk to start from.
+        assert (try pool.call_tool(p, "spin", "{}", [])).is_err()
+        assert pool.call_hook(p, "x", "{}", [])? == "{\"v\":1,\"n\":1}"
+        // Taking the edit back is no new version.
+        let _ = lua_plugin(td.path(), v1)?
+        assert pool.call_hook(p, "x", "{}", [])? == "{\"v\":1,\"n\":2}" && pool.health("p") is .Some(h) && h.healthy && h.last_error == ""
+        let _ = lua_plugin(td.path(), "function (")?
+        let _ = pool.call_hook(p, "x", "{}", [])?
+        let _ = lua_plugin(td.path(), "function on_event() return { v = 2 } end")?
+        assert pool.call_hook(p, "x", "{}", [])? == "{\"v\":2}"
+        assert pool.health("p") is .Some(h) && h.healthy && h.last_error == ""
+    }
+}
+
+test "five failures in a row open the breaker of a plugin's hooks, until a reset or a new version" {
+    provide { std.sys.Host, PluginKv.None, ExtensionHost.None } {
+        let td = std.r#test.TempDir.with_prefix("falq lua breaker")?
+        defer { td.close() ?? () }
+        let pool = LuaPluginPool.new()
+        defer LuaPluginPool.close(move pool)
+        let script = "calls = 0 function on_event(e) calls = calls + 1 if e.bad then error('no luck') end return calls end function count() return calls end"
+        let p = lua_plugin(td.path(), script)?
+        let bad = "{\"bad\":true}"
+        // A success in between starts the count again.
+        for _ in 0u64..4u64 { assert (try pool.call_hook(p, "x", bad, [])).is_err() }
+        assert pool.call_hook(p, "x", "{}", [])? == "5" && pool.health("p") is .Some(h) && h.healthy
+        for i in 1u64..PLUGIN_BREAKER_THRESHOLD + 1u64 {
+            assert (try pool.call_hook(p, "x", bad, [])) is .Err(e) && e.message.contains("no luck") && !e.message.contains("skipped")
+            assert pool.health("p") is .Some(h) && h.consecutive_failures == i && h.breaker_open == (i == PLUGIN_BREAKER_THRESHOLD) && h.last_error.contains("no luck")
+        }
+        assert (try pool.call_hook(p, "x", "{}", [])) is .Err(e) && e.message.contains("skipped after 5 failures in a row") && e.message.contains("no luck")
+        // The script was not run, its tools still are, and another plugin is not affected.
+        assert pool.call_tool(p, "count", "{}", [])? == "10"
+        assert pool.call_hook(PluginManifest { id: "q", ..p.clone() }, "x", "{}", [])? == "1"
+        // An edit that does not load is no reason to try again.
+        let _ = lua_plugin(td.path(), "function (")?
+        assert (try pool.call_hook(p, "x", "{}", [])) is .Err(e) && e.message.contains("skipped")
+        pool.reset_breaker("p")
+        assert pool.call_hook(p, "x", "{}", [])? == "11"
+        for _ in 0u64..5u64 { assert (try pool.call_hook(p, "x", bad, [])).is_err() }
+        assert pool.health("p") is .Some(h) && h.breaker_open
+        let _ = lua_plugin(td.path(), "function on_event() return 'new' end")?
+        assert pool.call_hook(p, "x", "{}", [])? == "\"new\"" && pool.health("p") is .Some(h) && h.healthy
+    }
+}
+
+test "failing tool calls do not switch off a plugin's hooks, and a script that never loads stops being tried" {
+    provide { std.sys.Host, PluginKv.None, ExtensionHost.None } {
+        let td = std.r#test.TempDir.with_prefix("falq lua breaker")?
+        defer { td.close() ?? () }
+        let pool = LuaPluginPool.new()
+        defer LuaPluginPool.close(move pool)
+        let p = lua_plugin(td.path(), "function on_event() return 1 end function oops() error('bad arguments') end")?
+        for _ in 0u64..9u64 { assert (try pool.call_tool(p, "oops", "{}", [])).is_err() }
+        assert pool.call_hook(p, "x", "{}", [])? == "1" && pool.health("p") is .Some(h) && h.healthy
+        std.sys.write_text("${td.path()}/broken.lua", "function (")?
+        let broken = PluginManifest { id: "broken", entrypoint: "${td.path()}/broken.lua", ..p.clone() }
+        for _ in 0u64..5u64 { assert (try pool.call_hook(broken, "x", "{}", [])) is .Err(e) && !e.message.contains("skipped") }
+        assert (try pool.call_hook(broken, "x", "{}", [])) is .Err(e) && e.message.contains("skipped")
+        std.sys.write_text("${td.path()}/broken.lua", "function on_event() return 2 end")?
+        assert pool.call_hook(broken, "x", "{}", [])? == "2"
+    }
+}
+
+/// Answers with what it was asked.
+priv layer EchoHost: ExtensionHost {
+    fn call_tool(plugin_id: str, tool_name: str, args_json: str) -> str fails { ToolError } {
+        if tool_name == "boom" {
+            fail ToolError { tool: "boom", message: "it broke" }
+        }
+        "${plugin_id} ${tool_name} ${args_json}"
+    }
+    fn doc_list(limit: i64) -> str { "[{\"id\":\"d\",\"limit\":${limit}}]" }
+    fn doc_get(id: str) -> Option<str> { if id == "d" { .Some("{\"id\":\"d\",\"title\":\"T\"}") } else { .None } }
+    fn doc_save(id: str, title: str, kind: str, content: str) -> bool { "${id}|${title}|${kind}|${content}" == "d|T|markdown|text" }
+    fn thread_list(limit: i64) -> str { "[{\"id\":\"t\",\"limit\":${limit}}]" }
+    fn thread_get(id: str) -> Option<str> { if id == "t" { .Some("{\"id\":\"t\"}") } else { .None } }
+    fn thread_send(thread_id: str, prompt: str) -> str { "{\"phase\":\"queued\",\"text\":\"${thread_id}:${prompt}\"}" }
+    fn publish_event(topic: str, event_name: str, payload_json: str) -> bool { "${topic}|${event_name}|${payload_json}" == "app:events|ping|{\"n\":1}" }
+}
+
+test "a script reaches settings, tools, documents, threads and events through falq and ctx" {
+    provide { std.sys.Host, PluginKv.None, EchoHost } {
+        let td = std.r#test.TempDir.with_prefix("falq lua host")?
+        defer { td.close() ?? () }
+        let pool = LuaPluginPool.new()
+        defer LuaPluginPool.close(move pool)
+        let p = lua_plugin(td.path(), """
+            local greeting = falq.settings.greeting or "none"
+            function run(a) return cases[a.f]() end
+            cases = {
+              settings = function() return greeting .. #(ctx.settings.list or {}) end,
+              tools = function() return ctx.tools.echo({ x = 1 }) .. "/" .. falq.tools.bare() end,
+              failed = function() local ok, e = pcall(falq.tools.boom) return tostring(ok) .. " " .. e end,
+              positional = function() return falq.tools.echo({ 1, 2 }) end,
+              docs = function() return { ctx.docs.list()[1].limit, ctx.docs.list(3)[1].limit, ctx.docs.get("d").title, ctx.docs.get("x") == nil, ctx.docs.save("d", "T", "markdown", "text") } end,
+              threads = function() return { ctx.threads.list(2)[1].limit, ctx.threads.get("t").id, ctx.threads.get("x") == nil, ctx.threads.send("t", "hi").text } end,
+              publish = function() return { ctx.publish("app:events", "ping", { n = 1 }), ctx.publish("app:events", "ping") } end,
+              json = function() return falq.json.encode({ falq.json.array(), falq.json.decode("[2]")[1] }) end,
+              aliases = function() return tostring(ctx.store == falq.kv and ctx == falq) .. (ctx.vault.get("K") or "") .. (falq.secret("K") or "") end,
+              many = function() for i = 1, 65 do pcall(falq.docs.list) end return "done" end,
+              few = function() for i = 1, 64 do falq.docs.list() end return "done" end,
+            }
+            """)?
+        for (name, want) in [
+            ("settings", "none0"),
+            ("tools", "p echo {\"x\":1}/p bare {}"),
+            ("failed", "false boom: it broke"),
+            ("docs", "[50,3,\"T\",true,true]"),
+            ("threads", "[2,\"t\",true,\"t:hi\"]"),
+            ("publish", "[true,false]"),
+            ("json", "[[],2]"),
+            ("aliases", "truevv"),
+            ("few", "done"),
+        ] {
+            assert pool.call_tool(p, "run", "{\"f\":\"${name}\"}", ["K=v"])? == want
+        }
+        for (name, why) in [("positional", "table of named values"), ("many", "more than 64 times")] {
+            assert (try pool.call_tool(p, "run", "{\"f\":\"${name}\"}", [])) is .Err(e) && e.message.contains(why)
+        }
+        // New settings start the script again, and broken ones do not.
+        let set = PluginManifest { settings_json: "{\"greeting\":\"hey\",\"list\":[1,2]}", ..p.clone() }
+        assert pool.call_tool(set, "run", "{\"f\":\"settings\"}", [])? == "hey2"
+        assert pool.call_tool(PluginManifest { settings_json: "{", ..p.clone() }, "run", "{\"f\":\"settings\"}", [])? == "hey2"
+        assert pool.health("p") is .Some(h) && h.last_error.contains("settings")
+        for tool in ["plugin__p__run", "codemode", "codemode_dag"] {
+            let looping = lua_plugin(td.path(), "function run() return falq.tools['${tool}']() end")?
+            assert (try pool.call_tool(looping, "run", "{}", [])) is .Err(e) && e.message.contains("cannot call plugins or start programs")
+        }
     }
 }
 

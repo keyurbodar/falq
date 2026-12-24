@@ -27,6 +27,10 @@ pub struct PluginManifest {
     pub enabled: bool = true
     /// Where this manifest came from: `"db"`, `"user"` (`~/.falq/plugins`), or `"workspace"` (`<cwd>/.falq/plugins`).
     pub source: str = "db"
+    /// What a `before_tool` hook that fails does to the call: `open` lets it run, `closed` blocks it.
+    pub fail_mode: str = "open"
+    /// What a `lua` script finds in `falq.settings`, a JSON object.
+    pub settings_json: str = "{}"
 }
 
 @derive(std.Json, Eq, Show)
@@ -330,6 +334,10 @@ pub fn parse_plugin_toml(raw: str, plugin_dir: str) -> PluginManifest fails { Co
     if kind != "command" && kind != LUA_KIND {
         fail manifest_error(plugin_dir, "'kind' must be \"command\" or \"lua\"")
     }
+    let fail_mode = manifest_str(root, "fail_mode", "open", plugin_dir)?
+    if fail_mode != "open" && fail_mode != "closed" {
+        fail manifest_error(plugin_dir, "'fail_mode' must be \"open\" or \"closed\"")
+    }
     let entrypoint = manifest_str(root, "entrypoint", "", plugin_dir)?
     let hooks: Vec<str> = []
     match root.get("hooks") {
@@ -362,6 +370,18 @@ pub fn parse_plugin_toml(raw: str, plugin_dir: str) -> PluginManifest fails { Co
         hooks: hooks,
         tools: tools,
         enabled: enabled,
+        fail_mode: fail_mode,
+    }
+}
+
+/// The `fail_mode` in the manifest of the extension at `path`; `open` for a lone script, which has none. `closed` when
+/// the manifest does not load, since what guards the tools may have asked for that.
+pub fn extension_fail_mode(path: str) -> str needs { std.sys.Fs } {
+    let .Some(file) = manifest_file(path) else { return "open" }
+    try {
+        parse_plugin_toml(std.sys.Fs.read_text(file)?, path)?.fail_mode
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | CommandError { .. } => "closed"
     }
 }
 
@@ -513,22 +533,89 @@ pub layer PluginKv.InMemory(kv: std.sync.Shared<std.sync.Mutex<Map<str, str>>>):
     }
 }
 
+/// What a `lua` plugin reaches of the server besides its [[PluginKv]]. The JSON is what the script gets as tables.
+pub shareable service ExtensionHost default ExtensionHost.None {
+    fn call_tool(plugin_id: str, tool_name: str, args_json: str) -> str fails { ToolError }
+    /// The documents changed last, as an array without their content.
+    fn doc_list(limit: i64) -> str
+    fn doc_get(id: str) -> Option<str>
+    /// Whether the document was saved.
+    fn doc_save(id: str, title: str, kind: str, content: str) -> bool
+    fn thread_list(limit: i64) -> str
+    fn thread_get(id: str) -> Option<str>
+    /// Starts a turn on the thread, without waiting for it to end.
+    fn thread_send(thread_id: str, prompt: str) -> str
+    /// Whether the event was published.
+    fn publish_event(topic: str, event_name: str, payload_json: str) -> bool
+}
+
+/// Has no tools, documents, threads or listeners.
+pub layer ExtensionHost.None: ExtensionHost {
+    fn call_tool(_plugin_id: str, tool_name: str, _args_json: str) -> str fails { ToolError } {
+        fail ToolError { tool: tool_name.clone(), message: "no tools are available here" }
+    }
+    fn doc_list(_limit: i64) -> str { "[]" }
+    fn doc_get(_id: str) -> Option<str> { .None }
+    fn doc_save(_id: str, _title: str, _kind: str, _content: str) -> bool { false }
+    fn thread_list(_limit: i64) -> str { "[]" }
+    fn thread_get(_id: str) -> Option<str> { .None }
+    fn thread_send(_thread_id: str, _prompt: str) -> str { "{\"phase\":\"failed\",\"error\":\"no threads are available here\"}" }
+    fn publish_event(_topic: str, _event_name: str, _payload_json: str) -> bool { false }
+}
+
 /// Tight enough that a script stuck in a loop costs a turn milliseconds.
 pub const LUA_PLUGIN_LIMITS: lua.Limits = lua.Limits { max_steps: 500_000, max_depth: 128, max_tables: 32_768, max_mem_bytes: 8_388_608 }
 priv const LUA_PLUGIN_MAX_BYTES: u64 = 1048576u64
-/// Past this many scripts, the one unused longest loses its VM and starts afresh when next called.
-priv const MAX_LUA_PLUGIN_VMS: u64 = 32u64
+/// Past this many plugins, the one unused longest is forgotten and starts afresh when next called.
+priv const MAX_LUA_PLUGINS: u64 = 32u64
+/// How many hook calls of a plugin may fail in a row before it is not asked any more.
+pub const PLUGIN_BREAKER_THRESHOLD: u64 = 5u64
+/// The most [[ExtensionHost]] calls one call of a plugin makes; the VM's step limit does not see the time they take.
+priv const LUA_PLUGIN_MAX_HOST_CALLS: u64 = 64u64
+priv const LUA_PLUGIN_LIST_LIMIT: i64 = 50i64
 
-priv const LUA_PLUGIN_FUNCTIONS: [str; 6] = [
-    "falq_kv_get", "falq_kv_set", "falq_kv_del", "falq_json_decode", "falq_json_encode", "falq_secret",
+/// The functions a script calls through the tables of [[LUA_PLUGIN_PRELUDE]], or by these names.
+priv const LUA_PLUGIN_FUNCTIONS: [str; 7] = [
+    "falq_kv_get", "falq_kv_set", "falq_kv_del", "falq_json_decode", "falq_json_encode", "falq_json_array", "falq_secret",
+]
+/// Those that [[LUA_PLUGIN_MAX_HOST_CALLS]] counts.
+priv const LUA_EXTENSION_FUNCTIONS: [str; 8] = [
+    "falq_call_tool", "falq_doc_list", "falq_doc_get", "falq_doc_save", "falq_thread_list", "falq_thread_get", "falq_thread_send", "falq_publish",
 ]
 
-/// What a plugin's script can reach outside its VM. `vault_env` holds that plugin's own `KEY=VALUE` secrets.
-priv layer LuaPluginHost(plugin_id: str, vault_env: Vec<str>): lua.Host needs { PluginKv } {
+/// Runs before each script. A hook that names its parameter `ctx` hides the table of that name, and has `falq`.
+priv const LUA_PLUGIN_PRELUDE: str = r#"
+falq = {
+  settings = falq_settings,
+  kv = { get = falq_kv_get, set = falq_kv_set, del = falq_kv_del },
+  secret = falq_secret,
+  vault = { get = falq_secret },
+  json = { decode = falq_json_decode, encode = falq_json_encode, array = falq_json_array },
+  tools = setmetatable({}, {
+    __index = function(_, name)
+      return function(args) return falq_call_tool(name, args or {}) end
+    end,
+  }),
+  docs = { list = falq_doc_list, get = falq_doc_get, save = falq_doc_save },
+  threads = { list = falq_thread_list, get = falq_thread_get, send = falq_thread_send },
+  publish = falq_publish,
+}
+falq.store = falq.kv
+ctx = falq
+"#
+
+/// What a plugin's script can reach outside its VM. `vault_env` holds that plugin's own `KEY=VALUE` secrets, and
+/// `host_calls` counts the calls that went to the [[ExtensionHost]].
+priv layer LuaPluginHost(
+    plugin_id: str,
+    vault_env: Vec<str>,
+    host_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+): lua.Host needs { PluginKv, ExtensionHost } {
     fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
         match name {
             "falq_json_decode" => lua_json_decode(args)?
             "falq_json_encode" => lua_json_encode(args)?
+            "falq_json_array" => lua_json_array(args)
             "falq_kv_get" => [lua_opt_str(PluginKv.get(plugin_id, lua_str_arg(name, args, 0u64)?))]
             "falq_kv_set" => [.Bool(PluginKv.set(plugin_id, lua_str_arg(name, args, 0u64)?, lua_str_arg(name, args, 1u64)?))]
             "falq_kv_del" => [.Bool(PluginKv.del(plugin_id, lua_str_arg(name, args, 0u64)?))]
@@ -542,89 +629,240 @@ priv layer LuaPluginHost(plugin_id: str, vault_env: Vec<str>): lua.Host needs { 
                 }
                 [lua_opt_str(found)]
             }
-            _ => fail lua.Error.host("unknown function '${name}'")
+            _ => {
+                let made = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(host_calls) { n => n.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+                if made >= LUA_PLUGIN_MAX_HOST_CALLS {
+                    // Of a kind that no `pcall` survives.
+                    fail lua.Error { kind: .Limit, message: "the plugin called the server more than ${LUA_PLUGIN_MAX_HOST_CALLS} times" }
+                }
+                call_extension_host(plugin_id, name, args)?
+            }
         }
     }
 
     fn print(_line: str) {}
 }
 
+priv fn call_extension_host(plugin_id: str, name: str, args: [lua.Value]) -> Vec<lua.Value> needs { ExtensionHost } fails { lua.Error } {
+    match name {
+        "falq_call_tool" => {
+            let tool = lua_str_arg("tools", args, 0u64)?
+            if tool.starts_with("plugin__") || tool == CODEMODE_TOOL || tool == CODEMODE_DAG_TOOL {
+                fail lua.Error.host("${tool}: a plugin cannot call plugins or start programs")
+            }
+            let given = if args.len() > 1u64 { lua_arg_to_json(args[1u64])? } else { std.json.object().finish() }
+            if !given.is_object() {
+                fail lua.Error.host("${tool}: arguments must be a table of named values")
+            }
+            let reply = ExtensionHost.call_tool(plugin_id, tool, given.encode()) catch { ToolError { message, .. } => fail lua.Error.host("${tool}: ${message}") }
+            [lua.Value.from_str(reply)]
+        }
+        "falq_doc_list" => lua_from_json_text(ExtensionHost.doc_list(lua_list_limit(args)))?
+        "falq_doc_get" => lua_from_json_text(ExtensionHost.doc_get(lua_str_arg(name, args, 0u64)?) ?? "null")?
+        "falq_doc_save" => [.Bool(ExtensionHost.doc_save(
+            lua_str_arg(name, args, 0u64)?,
+            lua_str_arg(name, args, 1u64)?,
+            lua_str_arg(name, args, 2u64)?,
+            lua_str_arg(name, args, 3u64)?,
+        ))]
+        "falq_thread_list" => lua_from_json_text(ExtensionHost.thread_list(lua_list_limit(args)))?
+        "falq_thread_get" => lua_from_json_text(ExtensionHost.thread_get(lua_str_arg(name, args, 0u64)?) ?? "null")?
+        "falq_thread_send" => lua_from_json_text(ExtensionHost.thread_send(lua_str_arg(name, args, 0u64)?, lua_str_arg(name, args, 1u64)?))?
+        "falq_publish" => {
+            let payload = if args.len() > 2u64 { lua_arg_to_json(args[2u64])? } else { std.json.object().finish() }
+            [.Bool(ExtensionHost.publish_event(lua_str_arg(name, args, 0u64)?, lua_str_arg(name, args, 1u64)?, payload.encode()))]
+        }
+        _ => fail lua.Error.host("unknown function '${name}'")
+    }
+}
+
 priv fn lua_opt_str(v: Option<str>) -> lua.Value {
     if v is .Some(s) { lua.Value.from_str(s) } else { .Nil }
 }
 
-priv struct LuaPluginVm {
-    priv plugin_id: str
-    priv entrypoint: str
-    /// Of the script the VM runs.
-    priv script_hash: u64
-    priv vm: lua.Vm
+priv fn lua_from_json_text(text: str) -> Vec<lua.Value> fails { lua.Error } {
+    lua_json_decode([lua.Value.from_str(text)])?
 }
 
-/// The running `lua` plugins. Each script is compiled once and keeps its globals from call to call, until its file
-/// changes or a call exceeds a limit, after which it starts afresh. Calls run one at a time.
+/// The first argument of a `list` function, which may be left out.
+priv fn lua_list_limit(args: [lua.Value]) -> i64 {
+    if args.is_empty() { LUA_PLUGIN_LIST_LIMIT } else { args[0u64].as_i64() ?? LUA_PLUGIN_LIST_LIMIT }
+}
+
+/// How the hooks of a `lua` plugin fare.
+@derive(std.Json, Eq, Show)
+pub struct LuaPluginHealth {
+    pub plugin_id: str
+    /// Whether the newest script runs and its last hook call succeeded.
+    pub healthy: bool
+    /// Whether hooks are skipped until the script changes or [[LuaPluginPool.reset_breaker]].
+    pub breaker_open: bool
+    pub consecutive_failures: u64
+    /// Why a hook call or a new version of the script failed last; empty when none has since the script last changed.
+    pub last_error: str
+}
+
+/// One plugin: the last version of its script that loaded, and how its hooks fared with it. A version is a script
+/// with its settings.
+priv struct LuaPluginState {
+    /// Of the version tried last, whether or not it loaded.
+    pub tried_hash: Option<u64> = .None
+    pub last_good_hash: Option<u64> = .None
+    pub last_good_chunk: Option<lua.Chunk> = .None
+    pub last_good_settings: str = ""
+    /// `.None` while a call runs, and after one that hit a limit.
+    pub last_good_vm: Option<lua.Vm> = .None
+    pub last_error: str = ""
+    pub consecutive_failures: u64 = 0u64
+    pub breaker_open: bool = false
+}
+
+priv linear struct LuaPluginSlot {
+    pub plugin_id: str
+    pub entrypoint: str
+    pub last_used: u64
+    pub state: std.sync.Shared<std.sync.Mutex<LuaPluginState>>
+}
+
+priv struct LuaPluginSlots {
+    pub slots: Vec<LuaPluginSlot>
+    pub uses: u64 = 0u64
+}
+
+/// The running `lua` plugins. Each script is compiled once and keeps its globals from call to call, until its file or
+/// settings change or a call exceeds a limit, after which it starts afresh. A new version that does not load leaves the
+/// one before it running. The calls of one plugin run one at a time.
 pub linear struct LuaPluginPool {
-    /// The one used last is at the end.
-    priv vms: std.sync.Shared<std.sync.Mutex<Vec<LuaPluginVm>>>
+    priv plugins: std.sync.Shared<std.sync.Mutex<LuaPluginSlots>>
 }
 
 pub fn LuaPluginPool.new() -> LuaPluginPool {
-    LuaPluginPool { vms: std.sync.Shared.new_mutex<Vec<LuaPluginVm>>([]) }
+    LuaPluginPool { plugins: std.sync.Shared.new_mutex<LuaPluginSlots>(LuaPluginSlots { slots: [] }) }
 }
 
 pub fn LuaPluginPool.share(pool: LuaPluginPool) -> LuaPluginPool {
-    LuaPluginPool { vms: pool.vms.share() }
+    LuaPluginPool { plugins: pool.plugins.share() }
 }
 
 pub fn LuaPluginPool.close(move pool: LuaPluginPool) {
-    let LuaPluginPool { vms } = move pool
-    std.sync.Shared.release_mutex<Vec<LuaPluginVm>>(move vms)
+    let LuaPluginPool { plugins } = move pool
+    std.sync.Shared.release_mutex_with<LuaPluginSlots>(move plugins) { move held =>
+        let LuaPluginSlots { slots, .. } = move held
+        for slot in move slots {
+            LuaPluginSlot.close(move slot)
+        }
+    }
+}
+
+priv fn LuaPluginSlot.close(move slot: LuaPluginSlot) {
+    let LuaPluginSlot { state, .. } = move slot
+    std.sync.Shared.release_mutex<LuaPluginState>(move state)
+}
+
+/// How the plugin fares; `.None` when it has not run yet.
+pub fn LuaPluginPool.health(pool: LuaPluginPool, plugin_id: str) -> Option<LuaPluginHealth> {
+    let .Some(state) = pool.find_state(plugin_id) else { return .None }
+    defer std.sync.Shared.release_mutex<LuaPluginState>(move state)
+    .Some(std.sync.Shared.with_mutex<LuaPluginState, LuaPluginHealth>(state) { mut st =>
+        LuaPluginHealth {
+            plugin_id: plugin_id.clone(),
+            healthy: !st.breaker_open && st.consecutive_failures == 0u64 && st.last_good_hash.is_some() && st.tried_hash == st.last_good_hash,
+            breaker_open: st.breaker_open,
+            consecutive_failures: st.consecutive_failures,
+            last_error: st.last_error.clone(),
+        }
+    })
+}
+
+/// Lets the hooks of a plugin whose breaker opened run again.
+pub fn LuaPluginPool.reset_breaker(pool: LuaPluginPool, plugin_id: str) {
+    let .Some(state) = pool.find_state(plugin_id) else { return }
+    defer std.sync.Shared.release_mutex<LuaPluginState>(move state)
+    std.sync.Shared.with_mutex<LuaPluginState, ()>(state) { mut st =>
+        st.consecutive_failures = 0u64
+        st.breaker_open = false
+    }
+}
+
+/// The plugin of that id used last.
+priv fn LuaPluginPool.find_state(pool: LuaPluginPool, plugin_id: str) -> Option<std.sync.Shared<std.sync.Mutex<LuaPluginState>>> {
+    std.sync.Shared.with_mutex<LuaPluginSlots, Option<std.sync.Shared<std.sync.Mutex<LuaPluginState>>>>(pool.plugins) { mut held =>
+        let best: Option<u64> = .None
+        for i in 0u64..held.slots.len() {
+            if held.slots[i].plugin_id == plugin_id && (best is .None || best is .Some(b) && held.slots[i].last_used > held.slots[b].last_used) {
+                best = .Some(i)
+            }
+        }
+        if best is .Some(at) { .Some(held.slots[at].state.share()) } else { .None }
+    }
+}
+
+/// The state of `plugin`, made when there is none yet.
+priv fn LuaPluginPool.open_state(pool: LuaPluginPool, plugin: PluginManifest) -> std.sync.Shared<std.sync.Mutex<LuaPluginState>> {
+    std.sync.Shared.with_mutex<LuaPluginSlots, std.sync.Shared<std.sync.Mutex<LuaPluginState>>>(pool.plugins) { mut held =>
+        held.uses += 1u64
+        let oldest: u64 = 0u64
+        for i in 0u64..held.slots.len() {
+            if held.slots[i].plugin_id == plugin.id && held.slots[i].entrypoint == plugin.entrypoint {
+                held.slots[i].last_used = held.uses
+                return held.slots[i].state.share()
+            }
+            if held.slots[i].last_used < held.slots[oldest].last_used {
+                oldest = i
+            }
+        }
+        if held.slots.len() >= MAX_LUA_PLUGINS {
+            if move (try held.slots.swap_remove(oldest)) is .Ok(old) {
+                LuaPluginSlot.close(move old)
+            }
+        }
+        let state = std.sync.Shared.new_mutex<LuaPluginState>(LuaPluginState {})
+        let mine = state.share()
+        held.slots.push(LuaPluginSlot { plugin_id: plugin.id.clone(), entrypoint: plugin.entrypoint.clone(), last_used: held.uses, state: move state })
+        move mine
+    }
 }
 
 /// Calls the plugin's `on_<event>` function (`on_before_tool`, `on_after_tool`, `on_before_model`, `on_before_turn`,
 /// `on_after_turn`), or `on_event` when it has none, with the payload as a table. Returns what the function returned as
-/// JSON, for the `parse_*_decision` functions, or "" when it returned nothing or neither function exists.
+/// JSON, for the `parse_*_decision` functions, or "" when it returned nothing or neither function exists. After
+/// [[PLUGIN_BREAKER_THRESHOLD]] failures in a row every call fails at once.
 pub fn LuaPluginPool.call_hook(
     pool: LuaPluginPool,
     plugin: PluginManifest,
     event: str,
     payload_json: str,
     vault_env: Vec<str>,
-) -> str needs { std.sys.Fs, std.sys.Random, PluginKv } fails { CommandError } {
+) -> str needs { std.sys.Fs, std.sys.Random, PluginKv, ExtensionHost } fails { CommandError } {
     let names = ["on_${event.replace(":", "_")}", "on_event"]
-    let answer = pool.call_first(plugin, names, payload_json, vault_env)? ?? .Nil
-    if answer is .Nil {
-        return ""
-    }
-    try {
-        lua_to_json(answer)?.encode()
-    } catch {
-        ToolError { message, .. } => fail lua_plugin_error(plugin, message)
-    }
+    pool.call_first(plugin, names, payload_json, vault_env, true)? ?? ""
 }
 
 /// Calls the function `fn_name` of the plugin with the tool's arguments as a table. A string is the reply as it is;
-/// any other value becomes JSON.
+/// any other value becomes JSON. The breaker is for hooks only: a model that calls a tool wrongly must not be able to
+/// switch off the plugin's guards.
 pub fn LuaPluginPool.call_tool(
     pool: LuaPluginPool,
     plugin: PluginManifest,
     fn_name: str,
     args_json: str,
     vault_env: Vec<str>,
-) -> str needs { std.sys.Fs, std.sys.Random, PluginKv } fails { ToolError } {
-    try {
-        let .Some(answer) = pool.call_first(plugin, [fn_name.clone()], args_json, vault_env)? else {
-            fail lua_plugin_error(plugin, "the script has no function '${fn_name}'")
-        }
-        lua_result_text(answer)?
+) -> str needs { std.sys.Fs, std.sys.Random, PluginKv, ExtensionHost } fails { ToolError } {
+    let ran: Option<str> = try {
+        pool.call_first(plugin, [fn_name.clone()], args_json, vault_env, false)?
     } catch {
         CommandError { message, .. } => fail ToolError { tool: "${plugin.id}/${fn_name}", message: message }
-        ToolError { message, .. } => fail ToolError { tool: "${plugin.id}/${fn_name}", message: message }
     }
+    ran ?? fail ToolError { tool: "${plugin.id}/${fn_name}", message: "the script has no function '${fn_name}'" }
 }
 
 priv fn lua_plugin_error(plugin: PluginManifest, message: str) -> CommandError {
     CommandError { id: plugin.id.clone(), message: message.clone() }
+}
+
+/// What a call returned as text; a hook's answer is always JSON.
+priv fn lua_answer_text(v: lua.Value, is_hook: bool) -> str fails { ToolError } {
+    if is_hook && !(v is .Nil) { lua_to_json(v)?.encode() } else { lua_result_text(v)? }
 }
 
 /// Calls the first function of `names` the script defines; `.None` when it defines none.
@@ -634,33 +872,108 @@ priv fn LuaPluginPool.call_first(
     names: [str],
     payload_json: str,
     vault_env: Vec<str>,
-) -> Option<lua.Value> needs { std.sys.Fs, std.sys.Random, PluginKv } fails { CommandError } {
-    let (script, payload) = try {
-        (std.sys.Fs.read_regular_bounded(plugin.entrypoint, LUA_PLUGIN_MAX_BYTES)?.to_str()?, std.json.Value.parse(payload_json)?)
-    } catch {
-        std.sys.IoError { .. } => fail lua_plugin_error(plugin, "cannot read ${plugin.entrypoint}")
-        std.Malformed { .. } => fail lua_plugin_error(plugin, "${plugin.entrypoint} is not UTF-8 text")
-        std.json.Bad { .. } => fail lua_plugin_error(plugin, "the payload is not JSON")
-    }
+    is_hook: bool,
+) -> Option<str> needs { std.sys.Fs, std.sys.Random, PluginKv, ExtensionHost } fails { CommandError } {
+    let payload = std.json.Value.parse(payload_json) catch { std.json.Bad { .. } => fail lua_plugin_error(plugin, "the payload is not JSON") }
     let args = [json_to_lua(payload)]
-    provide { LuaPluginHost(plugin.id.clone(), vault_env.clone()) } {
-        std.sync.Shared.with_mutex<Vec<LuaPluginVm>, Option<lua.Value>>(pool.vms) { mut vms =>
-            let running = checkout_plugin_vm(mut vms, plugin, script)?
-            let ran: Result<Option<lua.Value>, lua.Error> = try call_first_defined(mut running.vm, names, args)
-            // What a call that hit a limit left behind may be half done, or be what fills the memory.
-            if !(ran is .Err(e) && e.kind == .Limit) {
-                let _ = running.vm.take_output()
-                running.vm.collect()
-                if vms.len() >= MAX_LUA_PLUGIN_VMS {
-                    vms.drop_front(1u64)
+    let host_calls = std.sync.Shared.new_atomic<u64>(0u64)
+    defer std.sync.Shared.release_atomic<u64>(move host_calls)
+    let state = pool.open_state(plugin)
+    defer std.sync.Shared.release_mutex<LuaPluginState>(move state)
+    provide { LuaPluginHost(plugin.id.clone(), vault_env.clone(), host_calls) } {
+        std.sync.Shared.with_mutex<LuaPluginState, Option<str>>(state) { mut st =>
+            let ran: Result<Option<str>, CommandError> = try {
+                st.refresh(plugin, is_hook)?
+                if is_hook && st.breaker_open {
+                    fail lua_plugin_error(plugin, "skipped after ${st.consecutive_failures} failures in a row: ${st.last_error}")
                 }
-                vms.push(running)
+                st.call(plugin, names, args, is_hook)?
+            }
+            if is_hook && !st.breaker_open {
+                st.record(ran)
             }
             match ran {
                 .Ok(answer) => answer
-                .Err(e) => fail lua_plugin_error(plugin, e.message)
+                .Err(e) => fail e
             }
         }
+    }
+}
+
+/// Counts how a hook call went.
+priv fn LuaPluginState.record(mut st: LuaPluginState, ran: Result<Option<str>, CommandError>) {
+    match ran {
+        .Ok(_) => { st.consecutive_failures = 0u64 }
+        .Err(e) => {
+            st.last_error = e.message.clone()
+            st.consecutive_failures += 1u64
+            st.breaker_open = st.consecutive_failures >= PLUGIN_BREAKER_THRESHOLD
+        }
+    }
+}
+
+/// Loads the script when it or its settings changed, or while none has loaded yet. When that fails and an earlier
+/// version did load, only `last_error` tells.
+priv fn LuaPluginState.refresh(mut st: LuaPluginState, plugin: PluginManifest, is_hook: bool) needs { std.sys.Fs, std.sys.Random, lua.Host } fails { CommandError } {
+    let script = std.sys.Fs.read_regular_bounded(plugin.entrypoint, LUA_PLUGIN_MAX_BYTES) catch {
+        std.sys.IoError { .. } => fail lua_plugin_error(plugin, "cannot read ${plugin.entrypoint}")
+    }
+    let hash: Option<u64> = .Some(std.hash.xxh64(script, std.hash.xxh64(plugin.settings_json, 0u64)))
+    let given_up = st.last_good_chunk is .Some(_) || (is_hook && st.breaker_open)
+    if hash == st.tried_hash && given_up {
+        return
+    }
+    st.tried_hash = hash
+    // An edit that was taken back leaves the VM as it is.
+    if hash != st.last_good_hash {
+        let loaded: Result<(lua.Chunk, lua.Vm), str> = try {
+            let chunk = lua.compile(script, LUA_PLUGIN_LIMITS)?
+            let vm = start_plugin_vm(chunk, plugin.settings_json)?
+            .Ok((chunk, vm))
+        } catch {
+            lua.Error { message, .. } | ToolError { message, .. } => .Err(message)
+        }
+        match move loaded {
+            .Ok((chunk, vm)) => {
+                st.last_good_chunk = .Some(chunk)
+                st.last_good_vm = .Some(vm)
+                st.last_good_settings = plugin.settings_json.clone()
+                st.last_good_hash = hash
+            }
+            .Err(why) => {
+                if st.last_good_chunk is .None {
+                    fail lua_plugin_error(plugin, why)
+                }
+                st.last_error = why
+                return
+            }
+        }
+    }
+    st.last_error = ""
+    st.consecutive_failures = 0u64
+    st.breaker_open = false
+}
+
+/// Calls the first function of `names` that the last good version defines.
+priv fn LuaPluginState.call(mut st: LuaPluginState, plugin: PluginManifest, names: [str], args: [lua.Value], is_hook: bool) -> Option<str> needs { std.sys.Random, lua.Host } fails { CommandError } {
+    try {
+        let vm = match std.mem.replace(mut st.last_good_vm, .None) {
+            .Some(idle) => idle
+            .None => {
+                let .Some(chunk) = st.last_good_chunk else { fail lua.Error.host("the script has not loaded") }
+                start_plugin_vm(chunk, st.last_good_settings)?
+            }
+        }
+        let answer: Result<Option<lua.Value>, lua.Error> = try call_first_defined(mut vm, names, args)
+        // What a call that hit a limit left behind may be half done, or be what fills the memory.
+        if !(answer is .Err(e) && e.kind == .Limit) {
+            let _ = vm.take_output()
+            vm.collect()
+            st.last_good_vm = .Some(vm)
+        }
+        if answer? is .Some(v) { .Some(lua_answer_text(v, is_hook)?) } else { .None }
+    } catch {
+        lua.Error { message, .. } | ToolError { message, .. } => fail lua_plugin_error(plugin, message)
     }
 }
 
@@ -673,23 +986,18 @@ priv fn call_first_defined(mut vm: lua.Vm, names: [str], args: [lua.Value]) -> O
     .None
 }
 
-/// Takes the plugin's VM out of `vms`, or starts one when there is none running this `script`.
-priv fn checkout_plugin_vm(mut vms: Vec<LuaPluginVm>, plugin: PluginManifest, script: str) -> LuaPluginVm needs { std.sys.Random, lua.Host } fails { CommandError } {
-    let hash = std.hash.xxh64(script, 0u64)
-    if vms.find_index({ v => v.plugin_id == plugin.id && v.entrypoint == plugin.entrypoint }) is .Some(at) {
-        if (try vms.remove(at)) is .Ok(idle) && idle.script_hash == hash {
-            return idle
-        }
+/// A VM that has run the script `chunk`, with the JSON object `settings_json` as `falq.settings`.
+priv fn start_plugin_vm(chunk: lua.Chunk, settings_json: str) -> lua.Vm needs { std.sys.Random, lua.Host } fails { lua.Error, ToolError } {
+    let settings = std.json.Value.parse(settings_json) catch { std.json.Bad { .. } => fail lua.Error.host("the settings are not JSON") }
+    let vm = new_sandboxed_lua_vm(LUA_PLUGIN_LIMITS)?
+    for name in LUA_PLUGIN_FUNCTIONS {
+        vm.register_fn(name)?
     }
-    try {
-        let vm = new_sandboxed_lua_vm(LUA_PLUGIN_LIMITS)?
-        for name in LUA_PLUGIN_FUNCTIONS {
-            vm.register_fn(name)?
-        }
-        let _ = vm.run_with_host(lua.compile(script, LUA_PLUGIN_LIMITS)?)?
-        LuaPluginVm { plugin_id: plugin.id.clone(), entrypoint: plugin.entrypoint.clone(), script_hash: hash, vm: vm }
-    } catch {
-        ToolError { message, .. } => fail lua_plugin_error(plugin, message)
-        lua.Error { message, .. } => fail lua_plugin_error(plugin, message)
+    for name in LUA_EXTENSION_FUNCTIONS {
+        vm.register_fn(name)?
     }
+    vm.set_global("falq_settings", json_to_lua(settings))?
+    let _ = vm.eval_with_host(LUA_PLUGIN_PRELUDE)?
+    let _ = vm.run_with_host(chunk)?
+    vm
 }

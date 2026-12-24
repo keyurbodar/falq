@@ -1241,3 +1241,138 @@ test "extensions load in the order they require, and with a warning in the order
         assert fx.telemetry.logs.recent(10u64).any({ l => l.message.contains("config file") })
     }
 }
+
+test "a guard that crashes, or whose breaker is open, blocks the call when it fails closed and allows it when it fails open" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, LocalTools } {
+        let td = std.r#test.TempDir.with_prefix("falq-fail-mode")?
+        defer { td.close() ?? () }
+        let f = ToolFixture.open()?
+        defer { f.close() }
+        let home = td.path()
+        std.sync.Shared.with_mutex<FalqRuntime, ()>(f.cell) { mut fx => fx.home_dir = home.clone() }
+        let fx = FalqRuntime.from_cell(f.cell)
+        defer { FalqRuntime.close(move fx) }
+        let job = agent.TurnJob { turn_id: "turn:t:fm", thread_id: "t", op_id: "fm", prompt: "" }
+        let write = "{\"path\":\"${home}/x\",\"content\":\"x\"}"
+        let manifest = "id = \"guard\"\nkind = \"lua\"\nentrypoint = \"main.lua\"\nhooks = [\"before_tool\"]\n"
+        put_extension_file(home, "guard/main.lua", "function on_before_tool(p) if p.tool == 'write_file' then error('guard crashed') end end")?
+
+        put_extension_file(home, "guard/extension.toml", manifest)?
+        provide { FalqServerTools(f.cell, job, false, "", "", plugins_in(f.cell, "")) } {
+            for _ in 0u64..6u64 { assert run_tool("write_file", write) == "ok" }
+        }
+        assert fx.lua_plugins.health("guard") is .Some(h) && h.breaker_open && h.last_error.contains("guard crashed")
+        std.sys.Fs.remove("${home}/x")?
+
+        put_extension_file(home, "guard/extension.toml", "${manifest}fail_mode = \"closed\"")?
+        provide { FalqServerTools(f.cell, job, false, "", "", plugins_in(f.cell, "")) } {
+            let skipped = run_tool("write_file", write)
+            assert skipped.starts_with("error: plugin 'guard' (fail_mode=closed) failed: skipped after 5 failures")
+            fx.lua_plugins.reset_breaker("guard")
+            let crashed = run_tool("write_file", write)
+            assert crashed.starts_with("error: plugin 'guard' (fail_mode=closed) failed: ") && crashed.contains("guard crashed") && !crashed.contains("skipped")
+            // A call it does not crash on goes through, for scripts too.
+            assert !run_tool("glob", "{\"dir\":\"${home}\",\"pattern\":\"*\"}").contains("fail_mode")
+            assert run_tool("codemode", codemode_args("return tools.write_file({path = '${home}/x', content = 'x'})")).contains("(fail_mode=closed) failed")
+        }
+        assert !(std.sys.Fs.exists("${home}/x")?)
+
+        // A command fails closed as well.
+        std.sys.Fs.remove_tree("${home}/.falq/extensions/guard")?
+        assert add_plugin(fx, agent.PluginManifest { id: "sh", name: "sh", entrypoint: "exit 3", hooks: ["before:tool"], fail_mode: "closed" })
+        provide { FalqServerTools(f.cell, job, false, "", "", plugins_in(f.cell, "")) } {
+            assert run_tool("write_file", write).starts_with("error: plugin 'sh' (fail_mode=closed) failed")
+        }
+    }
+}
+
+test "an extension's tool uses its settings and the server's documents, threads, events and tools, without seeing secrets" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, LocalTools } {
+        let td = std.r#test.TempDir.with_prefix("falq-ext-host")?
+        defer { td.close() ?? () }
+        let f = ToolFixture.open()?
+        defer { f.close() }
+        let home = td.path()
+        std.sync.Shared.with_mutex<FalqRuntime, ()>(f.cell) { mut fx =>
+            fx.home_dir = home.clone()
+            fx.config_path = (ConfigSource { path: "", home: home.clone(), cwd: "" }).encode()
+        }
+        std.sys.write_text("${home}/a.txt", "alpha ${TEST_API_KEY}")?
+        put_extension_file(home, "suite/extension.toml", """
+id = "suite"
+kind = "lua"
+entrypoint = "main.lua"
+hooks = ["before_tool", "custom"]
+[[tools]]
+name = "run"
+command = "run"
+""")?
+        put_extension_file(home, "suite/main.lua", r##"
+local cases = {
+  settings = function() return ctx.settings.greeting end,
+  read = function(a) return ctx.tools.read_file({ path = a.path }) end,
+  write = function(a) return ctx.tools.write_file({ path = a.path, content = "by lua" }) end,
+  recurse = function() return ctx.tools["plugin__suite__run"]({ op = "settings" }) end,
+  save = function(a) return { ctx.docs.save("notes", "Notes", "markdown", a.text) } end,
+  docs = function() local d = ctx.docs.get("notes") return { d.title, d.content, d.version, d.project_id, #ctx.docs.list(), ctx.docs.list()[1].content == nil } end,
+  copy = function() return { ctx.docs.save("notes", "Notes", "markdown", ctx.docs.get("notes").content) } end,
+  threads = function() return { ctx.threads.list()[1].id, ctx.threads.get("other").title, ctx.threads.get("none") == nil } end,
+  send = function(a) return ctx.threads.send(a.to, "hello") end,
+  publish = function(a) return { ctx.publish("app:events", "suite_ping", { note = a.text }), ctx.publish("", "x") } end,
+}
+function run(a) return cases[a.op](a) end
+hooks_seen = 0
+function on_before_tool() hooks_seen = hooks_seen + 1 falq.kv.set("hooks", tostring(hooks_seen)) end
+function on_custom() return { pcall(ctx.tools.write_file, { path = "x", content = "x" }) } end
+"##)?
+        std.sys.write_text("${home}/.falq/config.toml", "[extensions.suite.settings]\ngreeting = \"hello\"\n")?
+        let fx = FalqRuntime.from_cell(f.cell)
+        defer { FalqRuntime.close(move fx) }
+        add_thread(fx, "other")
+        std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s =>
+            let _ = (try s.upsert_document(store.DocumentRow { id: "notes", project_id: "proj", title: "Old", content: "old" }, 1i64)).is_ok()
+        }
+        let job = agent.TurnJob { turn_id: "turn:t:eh", thread_id: "t", op_id: "eh", prompt: "" }
+        let active = plugins_in(f.cell, "")
+        let suite = "plugin__suite__run"
+        provide { FalqServerTools(f.cell, job, false, "", "", active) } {
+            assert run_tool(suite, "{\"op\":\"settings\"}") == "hello"
+            let got = run_tool(suite, "{\"op\":\"read\",\"path\":\"${home}/a.txt\"}")
+            assert got.contains("alpha [REDACTED:openai_key:") && !got.contains(TEST_API_KEY)
+            // The write is checkpointed under the turn, and is not put to the hooks a second time.
+            assert run_tool(suite, "{\"op\":\"write\",\"path\":\"${home}/b.txt\"}") == "ok" && std.sys.Fs.read_text("${home}/b.txt")? == "by lua"
+            assert std.sync.Shared.with_mutex<store.Store, Option<str>>(fx.db) { mut s => s.plugin_kv_get("suite", "hooks") ?? .None } == .Some("3")
+            assert run_tool(suite, "{\"op\":\"write\",\"path\":\"${home}/b.txt\"}") == "ok"
+            assert std.sync.Shared.with_mutex<store.Store, Vec<store.CheckpointRow>>(fx.db) { mut s => s.list_checkpoints(job.turn_id) ?? [] }.len() == 1u64
+            assert run_tool(suite, "{\"op\":\"recurse\"}").contains("cannot call plugins")
+
+            assert run_tool(suite, "{\"op\":\"save\",\"text\":\"body\"}") == "[true]"
+            assert run_tool(suite, "{\"op\":\"docs\"}") == "[\"Notes\",\"body\",2,\"proj\",1,true]"
+            // Content that comes back with a placeholder must not replace the secret it stands for.
+            assert run_tool(suite, "{\"op\":\"save\",\"text\":\"${TEST_API_KEY}\"}") == "[true]" && run_tool(suite, "{\"op\":\"copy\"}") == "[false]"
+
+            assert run_tool(suite, "{\"op\":\"threads\"}") == "[\"other\",\"other\",true]"
+            assert run_tool(suite, "{\"op\":\"send\",\"to\":\"other\"}").contains("\"phase\":\"queued\"")
+            assert run_tool(suite, "{\"op\":\"send\",\"to\":\"none\"}").contains("does not exist")
+            assert run_tool(suite, "{\"op\":\"send\",\"to\":\"t\"}").contains("cycle")
+            assert run_tool(suite, "{\"op\":\"publish\",\"text\":\"${TEST_API_KEY}\"}") == "[true,false]"
+            let seen = topic_text(f.hub, agent.APP_EVENTS_TOPIC)
+            assert seen.contains("suite_ping") && seen.contains("[REDACTED:openai_key:") && !seen.contains(TEST_API_KEY)
+        }
+        assert std.sync.Shared.with_mutex<store.Store, Vec<store.DurableTurnRow>>(fx.db) { mut s => s.list_incomplete_turns() ?? [] }.len() == 1u64
+        let planning = agent.TurnJob { options: agent.TurnOptions { interaction_mode: "plan" }, ..job.clone() }
+        provide { FalqServerTools(f.cell, planning, false, "", "", active) } {
+            assert run_tool(suite, "{\"op\":\"read\",\"path\":\"${home}/b.txt\"}") == "by lua"
+            assert run_tool(suite, "{\"op\":\"write\",\"path\":\"${home}/c.txt\"}").contains("plan (read-only) mode")
+        }
+        let outside = dispatch_hooks(fx, active.plugins.view_of(), "custom", "{}").deliveries
+        assert outside.len() == 1u64 && outside[0].ok && outside[0].output.contains("outside a turn")
+
+        // In a worktree, relative paths resolve there.
+        let root = "${std.path.resolve(home)?}/root"
+        std.sys.Fs.make_dir_all(root)?
+        provide { FalqServerTools(f.cell, job, false, "", root, active) } {
+            assert run_tool(suite, "{\"op\":\"write\",\"path\":\"in.txt\"}") == "ok" && std.sys.Fs.read_text("${root}/in.txt")? == "by lua"
+        }
+    }
+}

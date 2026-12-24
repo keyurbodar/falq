@@ -7,6 +7,8 @@ pub const COMPACT_MIN_CHARS: u64 = 100_000u64
 pub const COMPACT_KEEP_TAIL: u64 = 12u64
 pub const MEMORY_QUEUE_CAP: u64 = 256u64
 pub const EPISODIC_MAX_BYTES: u64 = 800u64
+/// Longest recall query searched for; a longer one, such as a pasted log, is cut on a character boundary.
+pub const RECALL_QUERY_MAX_BYTES: u64 = 1000u64
 pub const EPISODIC_MIN_CHARS: u64 = 20u64
 
 @derive(Eq, Show)
@@ -89,19 +91,22 @@ priv fn search_store_lexical(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>
     })
 }
 
-/// Fuses the rows `lexical` finds with the vector hits. No lock is held during embedding or fusion.
+/// Fuses the rows `lexical` finds with the vector hits. No lock is held during embedding or fusion, and
+/// nothing is embedded while there are no vectors to compare with.
 priv fn recall_with(
     vec_cache: std.sync.Shared<std.sync.Mutex<store.VectorCache>>,
     query: str,
     limit: u64,
-    lexical: |str, i64| -> Vec<store.ArchivalMemoryRow>,
+    lexical: (str, i64) -> Vec<store.ArchivalMemoryRow>,
 ) -> Vec<store.HybridHit> needs { agent.Embedder } {
-    let q = query.trim()
-    if q.is_empty() {
+    let trimmed = query.trim()
+    if trimmed.is_empty() {
         return []
     }
+    let q = trimmed[0u64..trimmed.floor_char_boundary(RECALL_QUERY_MAX_BYTES)].clone()
     let lim = if limit == 0u64 { 10u64 } else { limit }
-    let qvec: Vec<f32> = (try agent.Embedder.embed(q)).ok() ?? []
+    let has_vectors = std.sync.Shared.with_mutex<store.VectorCache, bool>(vec_cache, { mut vc => vc.len() > 0u64 })
+    let qvec: Vec<f32> = if has_vectors { (try agent.Embedder.embed(q)).ok() ?? [] } else { [] }
     let lex_rows = lexical(q, (lim * 3u64).to_i64())
     let vec_hits: Vec<store.ScoredVector> = if qvec.is_empty() {
         []
@@ -113,19 +118,8 @@ priv fn recall_with(
     store.fuse_rrf_hits(lex_rows.view_of(), vec_hits.view_of(), lim)
 }
 
-/// Runs hybrid FTS5 + in-RAM `VectorCache` RRF recall for `query`, locking the store for the lexical search.
-/// Prefer [[recall_memory_hybrid_with_readers]] where a `ReaderPool` is at hand.
-priv fn recall_memory_hybrid(
-    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
-    vec_cache: std.sync.Shared<std.sync.Mutex<store.VectorCache>>,
-    query: str,
-    limit: u64,
-) -> Vec<store.HybridHit> needs { std.sys.Fs, agent.Embedder } {
-    recall_with(vec_cache, query, limit) { q, depth => search_store_lexical(db_ref, q, depth) }
-}
-
-/// [[recall_memory_hybrid]] with the lexical search on a WAL reader, so it never waits for the writer. `db_ref`
-/// is locked only when there are no `readers` or the reader's query fails.
+/// Hybrid FTS5 + in-RAM `VectorCache` RRF recall for `query`. The lexical search runs on a WAL reader, so it
+/// never waits for the writer: `db_ref` is locked only when there are no `readers` or the reader's query fails.
 priv fn recall_memory_hybrid_with_readers(
     db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
     readers: Option<store.ReaderPool>,
@@ -226,7 +220,7 @@ priv fn load_compaction_input(
 ) -> Option<CompactionInput> needs { std.sys.Fs } fails { bsqlite.Error } {
     let prev = s.latest_compaction(thread_id)?
     let after_seq = if prev is .Some(c) { c.through_seq } else { 0i64 }
-    let (events, max_seq) = s.list_events_after_seq(thread_id, after_seq, 250i64)?
+    let (events, _max_seq) = s.list_events_after_seq(thread_id, after_seq, 250i64)?
     let raw_chars: u64 = 0u64
     for ev in events {
         raw_chars += ev.text.len()
@@ -234,24 +228,12 @@ priv fn load_compaction_input(
     if (events.len() < min_events && raw_chars < min_chars) || events.len() <= keep_tail {
         return .None
     }
-    // `seq` counts the events of every thread, so `max_seq - keep_tail` could skip events of this thread that
-    // are not in the summary. Search for the smallest `seq` with at most `keep_tail` events after it.
-    let lo = after_seq
-    let hi = max_seq
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2i64
-        let (newer, _top) = s.list_events_after_seq(thread_id, mid, keep_tail.to_i64() + 1i64)?
-        if newer.len() <= keep_tail {
-            hi = mid
-        } else {
-            lo = mid + 1i64
-        }
-    }
+    let .Some(through_seq) = s.get_compaction_cutoff_seq(thread_id, after_seq, keep_tail.to_i64())? else { return .None }
     .Some(CompactionInput {
         prev_summary: if prev is .Some(c) { c.summary_text.clone() } else { "" },
         events: events,
         raw_chars: raw_chars,
-        through_seq: lo,
+        through_seq: through_seq,
     })
 }
 

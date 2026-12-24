@@ -17,12 +17,12 @@ pub layer FalqMcpInteraction(
     fn elicit(server: str, message: str, options: Vec<str>) -> Option<str> {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
-        let .Some(turn) = calling_turn(fx) else {
+        let .Some((thread_id, turn_id)) = calling_turn(fx) else {
             return .None
         }
         let call_id = "elicit:${server}:${std.sys.Clock.wall().ns}:${std.sync.next_unique_id()}"
-        let answer = provide { agent.HubEventSink(turn.thread_id.clone(), fx.hub) } {
-            provide { agent.RuntimeTurnControl(fx.turns, fx.db, fx.hub, turn.thread_id.clone(), turn.id.clone()) } {
+        let answer = provide { agent.HubEventSink(thread_id.clone(), fx.hub) } {
+            provide { agent.RuntimeTurnControl(fx.turns, fx.db, fx.hub, thread_id, turn_id) } {
                 agent.TurnControl.request_question(call_id, "[${server}] ${message}", options)
             }
         }
@@ -31,21 +31,20 @@ pub layer FalqMcpInteraction(
         }
         if text.is_empty() || (!options.is_empty() && !options.contains(text)) { .None } else { .Some(text) }
     }
-}
 
-/// The turn the current thread runs an MCP call for; see [[mcp_caller_key]].
-priv fn calling_turn(fx: FalqRuntime) -> Option<store.DurableTurnRow> needs { std.sys.Fs } {
-    let holder = std.sync.Shared.with_mutex<durable.FileGuardState, Option<str>>(fx.file_guard) { mut g => g.active_writer(mcp_caller_key()) }
-    let .Some(turn_id) = holder else {
-        return .None
-    }
-    let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.DurableTurnRow>>(fx.db) { mut s => s.list_incomplete_turns() ?? [] }
-    for r in rows {
-        if r.id == turn_id {
-            return .Some(r.clone())
+    /// Polled while a call waits, so it reads the runtime in place instead of taking a handle to it.
+    fn is_cancelled() -> bool {
+        std.sync.Shared.with_mutex<FalqRuntime, bool>(cell) { mut fx =>
+            if calling_turn(fx) is .Some((thread_id, _)) { fx.turns.is_cancelled(thread_id) } else { false }
         }
     }
-    .None
+}
+
+/// The thread and turn the current OS thread runs an MCP call for, as `(thread_id, turn_id)`. Whoever makes
+/// the call registers it in `FalqRuntime.mcp_callers`.
+priv fn calling_turn(fx: FalqRuntime) -> Option<(str, str)> {
+    let key = std.perf.thread_id()
+    std.sync.Shared.with_mutex<Map<u64, (str, str)>, Option<(str, str)>>(fx.mcp_callers) { mut callers => callers.lookup(key) }
 }
 
 /// Reads configured MCP servers from user-global (`~/.falq/mcp.json`) and explicit `path`.
@@ -409,6 +408,42 @@ pub fn reload_falq_config(
     }
 }
 
+priv const OPENROUTER: str = "openrouter"
+
+/// Whether `ep` can serve a call: it has credentials, or is a server the user pointed at or runs locally.
+priv fn is_usable_endpoint(cfg: store.Config, ep: store.ResolvedEndpoint) -> bool {
+    if !ep.api_key.is_empty() || ep.provider == "ollama" {
+        return true
+    }
+    if cfg.providers.lookup_str(ep.provider) is .Some(p) && !p.base_url.is_empty() {
+        return true
+    }
+    ep.headers.keys_view().any { h =>
+        let name = h.lower()
+        name == "authorization" || name == "x-api-key" || name == "x-goog-api-key"
+    }
+}
+
+/// The spec that reaches `model`. A `<provider>/<model>` whose provider has no key of its own goes to
+/// OpenRouter, which names its models that way, or else under its whole name to the default model's
+/// provider, which may be a gateway.
+priv fn route_model(cfg: store.Config, model: str) -> str {
+    let spec = if model.is_empty() { cfg.agent.default_model.clone() } else { model.clone() }
+    if !spec.contains("/") {
+        return model.clone()
+    }
+    let direct = cfg.resolve_endpoint(spec)
+    if direct is .Some(ep) && is_usable_endpoint(cfg, ep) {
+        return spec
+    }
+    if cfg.providers.lookup_str(OPENROUTER) is .Some(p) && !p.api_key.is_empty() {
+        return "${OPENROUTER}/${spec}"
+    }
+    let own_provider = spec.split("/")[0].clone()
+    let .Some(main) = cfg.resolve_endpoint("") else { return spec }
+    if own_provider == main.provider || cfg.agent.fallback_models.contains(spec) { spec } else { "${main.provider}/${spec}" }
+}
+
 /// Points `endpoints` at the model chain of the current config. A config that names no usable
 /// endpoint leaves the last working chain in place.
 pub fn sync_live_endpoints(
@@ -416,21 +451,45 @@ pub fn sync_live_endpoints(
     endpoints: std.sync.Shared<std.sync.Mutex<Vec<agent.LlmEndpoint>>>,
 ) {
     let cfg = std.sync.Shared.with_mutex<store.Config, store.Config>(config_shared) { mut c => c.clone() }
-    let next = llm_endpoints(cfg, "falq-server-session")
+    let next = llm_endpoints(cfg, LIVE_SESSION)
     if !next.is_empty() {
         std.sync.Shared.with_mutex<Vec<agent.LlmEndpoint>, ()>(endpoints) { mut eps => eps = next }
     }
 }
 
-/// Runs [[sync_live_endpoints]] before each call of the `Llm` below it, a `DynamicFallbackLlm` on the
-/// same `endpoints`, so a reload needs no restart however it was triggered.
+priv const LIVE_SESSION: str = "falq-server-session"
+
+/// The config to serve a call for `model` from, its chain routed by [[route_model]], and the spec to ask it
+/// for. `.None` while the config names no endpoint at all.
+priv fn live_route(config_shared: std.sync.Shared<std.sync.Mutex<store.Config>>, model: str) -> Option<(store.Config, str)> {
+    let cfg = std.sync.Shared.with_mutex<store.Config, store.Config>(config_shared) { mut c => c.clone() }
+    let wanted = route_model(cfg, model)
+    if cfg.resolve_endpoint(wanted) is .None && cfg.resolve_endpoint_chain().is_empty() {
+        return .None
+    }
+    let live = cfg.clone()
+    live.agent.default_model = route_model(cfg, "")
+    live.agent.fallback_models = [route_model(cfg, m) for m in cfg.agent.fallback_models]
+    .Some((live, wanted))
+}
+
+/// Sends each call to the provider its `model` names in the current config, then down the configured chain
+/// ([[route_model]]), so neither a reload nor another model needs a restart. While the config names no
+/// endpoint, calls go to the `Llm` below, a `DynamicFallbackLlm` on `endpoints`: the last working chain.
 pub layer FalqLiveLlm(
     config_shared: std.sync.Shared<std.sync.Mutex<store.Config>>,
     endpoints: std.sync.Shared<std.sync.Mutex<Vec<agent.LlmEndpoint>>>,
-): agent.Llm needs { agent.Llm } {
+): agent.Llm needs { agent.Llm, http.Client, std.sys.Clock, agent.McpTools } {
     fn complete(model: str, system_prompt: str, messages: [agent.Message], on_delta: agent.LlmDelta -> bool) -> agent.LlmReply fails { agent.LlmError } {
         sync_live_endpoints(config_shared, endpoints)
-        agent.Llm.complete(model, system_prompt, messages, on_delta)?
+        let .Some((cfg, wanted)) = live_route(config_shared, model) else {
+            return agent.Llm.complete(model, system_prompt, messages, on_delta)?
+        }
+        let live = std.sync.Shared.new_mutex<store.Config>(cfg)
+        defer std.sync.Shared.release_mutex<store.Config>(move live)
+        provide { agent.ExtraToolSpecs.None, agent.ConfigFallbackLlm(live, LIVE_SESSION) } {
+            agent.Llm.complete(wanted, system_prompt, messages, on_delta)?
+        }
     }
 
     fn complete_structured(
@@ -441,7 +500,14 @@ pub layer FalqLiveLlm(
         on_delta: agent.LlmDelta -> bool,
     ) -> agent.LlmReply fails { agent.LlmError } {
         sync_live_endpoints(config_shared, endpoints)
-        agent.Llm.complete_structured(model, system_prompt, messages, response_schema_json, on_delta)?
+        let .Some((cfg, wanted)) = live_route(config_shared, model) else {
+            return agent.Llm.complete_structured(model, system_prompt, messages, response_schema_json, on_delta)?
+        }
+        let live = std.sync.Shared.new_mutex<store.Config>(cfg)
+        defer std.sync.Shared.release_mutex<store.Config>(move live)
+        provide { agent.ExtraToolSpecs.None, agent.ConfigFallbackLlm(live, LIVE_SESSION) } {
+            agent.Llm.complete_structured(wanted, system_prompt, messages, response_schema_json, on_delta)?
+        }
     }
 }
 
@@ -463,8 +529,87 @@ pub fn refresh_live_catalog(fx: FalqRuntime) -> bool needs { std.sys.Fs, std.sys
     changed
 }
 
+/// The prices providers list for their models, as [[run_config_watcher]] keeps them merged into
+/// `[pricing]` of the live config, where every endpoint built from it finds them.
+priv struct ListedPrices {
+    /// Of the catalog that `all` was read from.
+    pub version: u64 = 0u64
+    pub all: Map<str, store.ModelPriceConfig> = Map.new()
+    /// The part of `all` that is in the config now.
+    pub merged: Map<str, store.ModelPriceConfig> = Map.new()
+}
+
+priv fn catalog_prices(models: [agent.CatalogModel]) -> Map<str, store.ModelPriceConfig> {
+    let priced = [
+        agent.PricedModel {
+            model: m.clone(),
+            prompt_price: m.prompt_price.clone(),
+            completion_price: m.completion_price.clone(),
+            cache_read_price: m.cache_read_price.clone(),
+            cache_write_price: m.cache_write_price.clone(),
+        } for m in models
+    ]
+    agent.pricing_from_catalog(priced.view_of())
+}
+
+/// Takes the merged prices back out of `cfg`, leaving what the config files say.
+priv fn ListedPrices.unmerge(l: ListedPrices, mut cfg: store.Config) {
+    for key in l.merged.keys_view() {
+        if cfg.pricing.lookup(key) == l.merged.lookup(key) {
+            let _ = cfg.pricing.shift_remove(key)
+        }
+    }
+}
+
+/// Adds the listed prices to `cfg`, except of models that its files price under any spelling.
+priv fn ListedPrices.merge(mut l: ListedPrices, mut cfg: store.Config) {
+    l.unmerge(mut cfg)
+    l.merged = Map.new()
+    for key in l.all.keys_view() {
+        let parts = key.split("/")
+        if cfg.pricing.contains(key) || cfg.pricing.contains(parts[parts.len() - 1u64]) {
+            continue
+        }
+        if l.all.lookup(key) is .Some(price) {
+            l.merged.insert(key.clone(), price)
+        }
+    }
+    for key in l.merged.keys_view() {
+        if l.merged.lookup(key) is .Some(price) {
+            cfg.pricing.insert(key.clone(), price)
+        }
+    }
+}
+
+priv fn ListedPrices.is_merged(l: ListedPrices, cfg: store.Config) -> bool {
+    l.merged.keys_view().all { key => cfg.pricing.contains(key) }
+}
+
+/// Merges again when the catalog changed or a reload replaced the config.
+priv fn ListedPrices.sync(
+    mut l: ListedPrices,
+    model_cache: std.sync.Shared<std.sync.Mutex<ModelCatalogCache>>,
+    config_shared: std.sync.Shared<std.sync.Mutex<store.Config>>,
+) {
+    let seen = l.version
+    let fresh = std.sync.Shared.with_mutex<ModelCatalogCache, Option<(u64, Vec<agent.CatalogModel>)>>(model_cache) { mut mc =>
+        if mc.catalog.version() == seen { .None } else { .Some((mc.catalog.version(), mc.catalog.provider_models.clone())) }
+    }
+    let changed = fresh is .Some(_)
+    if fresh is .Some((version, models)) {
+        l.version = version
+        l.all = catalog_prices(models.view_of())
+    }
+    std.sync.Shared.with_mutex<store.Config, ()>(config_shared) { mut cfg =>
+        if changed || !l.is_merged(cfg) {
+            l.merge(mut cfg)
+        }
+    }
+}
+
 /// Hot-reloads the config as soon as one of its layers changes, and refreshes the model catalog after
-/// any reload, `POST /config/reload` included, and when a dotfile that declares models changes.
+/// any reload, `POST /config/reload` included, and when a dotfile that declares models changes. The prices in
+/// that catalog are kept merged into the config ([[ListedPrices]]).
 pub fn run_config_watcher(
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
@@ -479,6 +624,7 @@ pub fn run_config_watcher(
     }
     let known = file_hashes(layers.view_of())
     let applied = fx.current_config()
+    let listed = ListedPrices {}
     watch_files(files, stop) { changed =>
         if changed && note_changes(layers.view_of(), mut known) {
             let res = reload_falq_config(fx.config_path, fx.config_shared, fx.hub)
@@ -487,13 +633,162 @@ pub fn run_config_watcher(
             }
         }
         let current = fx.current_config()
+        listed.unmerge(mut current)
         if changed || current != applied {
             applied = current
             let _ = refresh_live_catalog(fx)
         }
+        listed.sync(fx.model_cache, fx.config_shared)
     }
 }
 
 priv fn log_mcp(level: std.log.Level, msg: str) needs { std.sys.Clock, std.sys.Stdio } {
     std.sys.Stdio.eprintln(format_structured_log(level, msg, "falq.mcp", std.sys.Clock.wall().ns))
+}
+
+priv fn route_config(providers: [(str, str)]) -> store.Config {
+    let cfg = store.Config {}
+    cfg.agent.default_model = "main/kimi"
+    cfg.providers.insert("main", store.ProviderConfig { base_url: "https://main.test/v1", api_key: "k-main" })
+    for (name, key) in providers {
+        cfg.providers.insert(name.clone(), store.ProviderConfig { api_key: key.clone() })
+    }
+    cfg
+}
+
+test "route_model prefers a provider with a key, then OpenRouter, then the default provider" {
+    let direct = route_config([("anthropic", "k-ant"), ("openrouter", "k-or")])
+    assert route_model(direct, "anthropic/claude-opus-4-6") == "anthropic/claude-opus-4-6"
+    assert route_model(direct, "moonshotai/kimi-k3") == "openrouter/moonshotai/kimi-k3"
+    assert route_model(direct, "openrouter/x/y") == "openrouter/x/y"
+    assert route_model(direct, "ollama/llama") == "ollama/llama"
+    assert route_model(direct, "") == "main/kimi" && route_model(direct, "bare") == "bare"
+    // A provider that is configured without its key is as good as absent.
+    assert route_model(route_config([("anthropic", ""), ("openrouter", "k-or")]), "anthropic/claude-opus-4-6") == "openrouter/anthropic/claude-opus-4-6"
+
+    let gateway = route_config([])
+    assert route_model(gateway, "anthropic/claude-opus-4-6") == "main/anthropic/claude-opus-4-6"
+    assert route_model(gateway, "main/other") == "main/other"
+    gateway.agent.default_model = "openai/one"
+    assert route_model(gateway, "openai/two") == "openai/two" && route_model(gateway, "") == "openai/one"
+    gateway.agent.default_model = "bare"
+    assert route_model(gateway, "") == ""
+}
+
+/// An endpoint of the OpenAI chat wire at `url` that answers with `text`, for 1000 tokens in and 100 out.
+priv fn chat_stub(url: str, text: str) -> http.StubRoute fails { http.InvalidHeader } {
+    let headers = http.ResponseHead.new(200u16).with_header("content-type", "text/event-stream")?.headers
+    let body = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"${text}\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":100}}\n\ndata: [DONE]\n\n"
+    http.StubRoute.ok(.Post, .Url { url: url.clone() }, 200u16, headers, std.bytes.of_str(body))
+}
+
+/// Stands for the last working chain.
+priv layer LastChainLlm: agent.Llm {
+    fn complete(model: str, _system_prompt: str, _messages: [agent.Message], _on_delta: agent.LlmDelta -> bool) -> agent.LlmReply fails { agent.LlmError } {
+        agent.LlmReply { text: "last chain: ${model}", thinking: "", tool_calls: [], usage: agent.TokenUsage {} }
+    }
+}
+
+test "FalqLiveLlm sends each call to the provider its model names, at that provider's listed price" {
+    let config = std.sync.Shared.new_mutex<store.Config>(route_config([("openai", "k-oa"), ("openrouter", "k-or")]))
+    defer std.sync.Shared.release_mutex<store.Config>(move config)
+    let endpoints = std.sync.Shared.new_mutex<Vec<agent.LlmEndpoint>>([])
+    defer std.sync.Shared.release_mutex<Vec<agent.LlmEndpoint>>(move endpoints)
+    let cache = std.sync.Shared.new_mutex<ModelCatalogCache>(ModelCatalogCache {})
+    defer std.sync.Shared.release_mutex<ModelCatalogCache>(move cache)
+    let _ = std.sync.Shared.with_mutex<ModelCatalogCache, bool>(cache) { mut mc =>
+        mc.catalog.set_provider_models([
+            agent.CatalogModel { id: "openrouter/lab/new-1", provider: "openrouter", prompt_price: "0.000002", completion_price: "0.00001" },
+        ])
+    }
+    let listed = ListedPrices {}
+    listed.sync(cache, config)
+    let stub = http.ClientStubConfig.empty()
+        .with_route(chat_stub("https://main.test/v1/chat/completions", "from main")?)
+        .with_route(chat_stub("https://api.openai.com/v1/chat/completions", "from openai")?)
+        .with_route(chat_stub("https://openrouter.ai/api/v1/chat/completions", "from openrouter")?)
+    provide { std.sys.Host, agent.McpTools.None, http.Client.Stub(stub), LastChainLlm, FalqLiveLlm(config, endpoints) } {
+        let ask: Vec<agent.Message> = [agent.Message { role: "user", content: "hi" }]
+        for (model, text, key, sent_model) in [
+            ("", "from main", "k-main", "kimi"),
+            ("openai/gpt-5.4", "from openai", "k-oa", "gpt-5.4"),
+            ("lab/new-1", "from openrouter", "k-or", "lab/new-1"),
+        ] {
+            http.ClientStubCtrl.clear_requests()
+            let reply = agent.Llm.complete(model, "sys", ask.view_of(), { _ => true })?
+            assert reply.text == text
+            let sent = http.ClientStubCtrl.requests()
+            assert sent.len() == 1u64 && sent[0].headers.get("authorization") == .Some("Bearer ${key}")
+            assert sent[0].body is .Json { data } && data.contains("\"model\":\"${sent_model}\"")
+            // 1000 tokens at $2 and 100 at $10 per million.
+            assert model != "lab/new-1" || reply.usage.cost_micro_usd == 3000i64
+        }
+        // A config without any endpoint leaves the last working chain in charge.
+        std.sync.Shared.with_mutex<store.Config, ()>(config) { mut c =>
+            c = store.Config {}
+            c.agent.default_model = "bare"
+        }
+        assert agent.Llm.complete("m", "sys", ask.view_of(), { _ => true })?.text == "last chain: m"
+    }
+}
+
+test "ListedPrices fills in unpriced models, never overrides config.toml, and survives a reload" {
+    let cfg = route_config([])
+    cfg.pricing.insert("mine", store.ModelPriceConfig { input: "7", output: "8" })
+    let files = cfg.clone()
+    let config = std.sync.Shared.new_mutex<store.Config>(cfg)
+    defer std.sync.Shared.release_mutex<store.Config>(move config)
+    let cache = std.sync.Shared.new_mutex<ModelCatalogCache>(ModelCatalogCache {})
+    defer std.sync.Shared.release_mutex<ModelCatalogCache>(move cache)
+    let listed = ListedPrices {}
+    for (price, want) in [("0.000001", "1"), ("0.000003", "3")] {
+        let _ = std.sync.Shared.with_mutex<ModelCatalogCache, bool>(cache) { mut mc =>
+            mc.catalog.set_provider_models([
+                agent.CatalogModel { id: "main/new", provider: "main", prompt_price: price.clone(), completion_price: "0.000004" },
+                agent.CatalogModel { id: "main/mine", provider: "main", prompt_price: price.clone(), completion_price: "0.000004" },
+                agent.CatalogModel { id: "main/unpriced", provider: "main" },
+            ])
+        }
+        // The second round is a reload, which puts back what the files say.
+        for _ in 0u64..2u64 {
+            listed.sync(cache, config)
+            let live = std.sync.Shared.with_mutex<store.Config, store.Config>(config) { mut c => c.clone() }
+            assert (live.pricing.lookup("new") ?? store.ModelPriceConfig {}).input == want
+            assert (live.pricing.lookup("mine") ?? store.ModelPriceConfig {}).input == "7"
+            assert !live.pricing.contains("main/mine") && !live.pricing.contains("unpriced")
+            listed.unmerge(mut live)
+            assert live == files
+            std.sync.Shared.with_mutex<store.Config, ()>(config) { mut c => c = files.clone() }
+        }
+    }
+}
+
+test "FalqMcpInteraction finds the calling turn by thread and sees it cancelled" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+        let db = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer std.sync.Shared.release_mutex_with<store.Store>(move db, { move s => s.close() })
+        let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new()?)
+        defer std.sync.Shared.release_mutex<agent.EventHubState>(move hub)
+        let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
+        defer std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents)
+        let fx = FalqRuntime.open(db, hub, subagents, "jwt", 2u64)?
+        defer FalqRuntime.close(move fx)
+        let cell = fx.to_cell()
+        defer FalqRuntime.close_cell(move cell)
+        let job = agent.TurnJob { turn_id: "turn:t:mcp", thread_id: "t", op_id: "mcp", prompt: "p" }
+        assert submit_turn(fx, job) is .Queued
+        assert fx.turns.claim() is .Some(_)
+        provide { FalqMcpInteraction(hub, cell) } {
+            let me = std.perf.thread_id()
+            std.sync.Shared.with_mutex<Map<u64, (str, str)>, ()>(fx.mcp_callers) { mut m => m.insert(me, ("t", "turn:t:mcp")) }
+            assert calling_turn(fx) == .Some(("t", "turn:t:mcp"))
+            assert !agent.McpInteraction.is_cancelled()
+            let _ = fx.turns.cancel_thread("t")
+            assert agent.McpInteraction.is_cancelled()
+            assert agent.McpInteraction.elicit("srv", "Which?", ["a"]) == .None
+            // A thread that runs no call belongs to no turn, whatever turns are cancelled.
+            let _ = std.sync.Shared.with_mutex<Map<u64, (str, str)>, Option<(str, str)>>(fx.mcp_callers) { mut m => m.remove(me) }
+            assert calling_turn(fx) is .None && !agent.McpInteraction.is_cancelled()
+        }
+    }
 }

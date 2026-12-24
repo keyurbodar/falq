@@ -8,6 +8,8 @@ priv const ROUTE_TUNNEL_WS: u32 = 9910u32
 priv const ROUTE_TERMINAL_WS: u32 = 9911u32
 /// Live WebSockets served at once, one worker each.
 pub const MAX_WS_SESSIONS: u64 = 64u64
+/// How long a client may take between its reservation and the socket handover. An older one has vanished.
+priv const UPGRADE_HANDOVER_NS: u64 = 30000000000u64
 priv const TERMINAL_IDLE_NS: u64 = 60000000000u64
 /// How often PTYs are drained while a terminal is open, bounding output latency.
 priv const TERMINAL_PUMP_NS: u64 = 8000000u64
@@ -19,10 +21,15 @@ pub enum UpgradeTarget {
     Terminal { id: str, machine_id: str, open: realtime.TunnelPtyOpen }
 }
 
+priv struct PendingUpgrade {
+    pub target: UpgradeTarget
+    pub reserved_ns: u64
+}
+
 /// Upgrades answered with `101` whose socket the reactor has not handed over yet, plus the number
 /// of sockets already with a worker.
 pub struct UpgradeLedger {
-    priv waiting: std.SecureMap<u64, UpgradeTarget>
+    priv waiting: std.SecureMap<u64, PendingUpgrade>
     priv next_flight: u64 = 1u64
     priv live: u64 = 0u64
 }
@@ -31,27 +38,27 @@ pub fn UpgradeLedger.new() -> UpgradeLedger needs { std.sys.Random } fails { std
     UpgradeLedger { waiting: std.SecureMap.new()? }
 }
 
-/// Reserves a flight for `target`, or `None` when every worker is taken.
-pub fn UpgradeLedger.reserve(mut l: UpgradeLedger, move target: UpgradeTarget) -> Option<u64> {
-    if l.live >= MAX_WS_SESSIONS {
-        return .None
-    }
-    // A client that vanishes between its request and the 101 leaves an entry behind.
-    if l.waiting.len() >= MAX_WS_SESSIONS {
-        l.waiting.clear()
+/// Reserves a flight for `target`, or `None` when live and pending sockets already take every worker.
+/// `now_ns` is monotonic. A flight is never 0, which is what other exchanges leave theirs at.
+pub fn UpgradeLedger.reserve(mut l: UpgradeLedger, move target: UpgradeTarget, now_ns: u64) -> Option<u64> {
+    if l.live + l.waiting.len() >= MAX_WS_SESSIONS {
+        // A client that vanishes between its request and the 101 leaves an entry behind.
+        l.waiting.retain { _, p => now_ns.saturating_sub(p.reserved_ns) < UPGRADE_HANDOVER_NS }
+        if l.live + l.waiting.len() >= MAX_WS_SESSIONS {
+            return .None
+        }
     }
     let flight = l.next_flight
     l.next_flight += 1u64
-    l.waiting.insert(flight, move target)
+    l.waiting.insert(flight, PendingUpgrade { target: move target, reserved_ns: now_ns })
     .Some(flight)
 }
 
-priv fn UpgradeLedger.claim(mut l: UpgradeLedger, flight: u64) -> Option<UpgradeTarget> {
-    let target = l.waiting.remove(flight)
-    if target is .Some(_) {
-        l.live += 1u64
-    }
-    target
+/// Takes a reserved flight over for a worker; its socket counts as live from here.
+pub fn UpgradeLedger.claim(mut l: UpgradeLedger, flight: u64) -> Option<UpgradeTarget> {
+    let .Some(pending) = l.waiting.remove(flight) else { return .None }
+    l.live += 1u64
+    .Some(pending.target)
 }
 
 pub linear struct UpgradedConn {
@@ -76,14 +83,32 @@ priv fn authorize_node(req: http.Request, jwt_secret: str, now_sec: i64) -> Resu
     .Ok(claims.sub)
 }
 
+/// The `falq.bearer.<token>` subprotocol a client offers, or "".
+priv fn bearer_protocol(req: http.Request) -> str {
+    for p in offered_protocols(req) {
+        if p.starts_with(WS_BEARER_PROTOCOL) {
+            return p.clone()
+        }
+    }
+    ""
+}
+
+/// The subprotocol a terminal socket speaks: `falq.v1` when offered. A client that offers only its
+/// bearer gets that back, because a browser drops a socket whose server selected none of its offers.
+priv fn terminal_protocol(req: http.Request) -> str {
+    if offered_protocols(req).contains(WS_PROTOCOL) { WS_PROTOCOL } else { bearer_protocol(req) }
+}
+
 /// Terminal sockets take the API credentials. Browsers cannot set headers on a WebSocket, so the
-/// token may also arrive as `?access_token=`. Node tokens are refused: a node must not get a shell here.
-priv fn terminal_authorized(req: http.Request, query_token: str, access_key: str, jwt_secret: str, now_sec: i64) -> bool {
+/// token may also arrive as a [[bearer_protocol]], never in the URL, which ends up in logs. Node
+/// tokens are refused: a node must not get a shell here.
+priv fn terminal_authorized(req: http.Request, access_key: str, jwt_secret: str, now_sec: i64) -> bool {
     if access_key.is_empty() {
         return true
     }
     let header_token = request_token(req)
-    let token = if header_token.is_empty() { query_token } else { header_token }
+    let offered = bearer_protocol(req)
+    let token = if header_token.is_empty() && !offered.is_empty() { offered[WS_BEARER_PROTOCOL.len()..offered.len()].clone() } else { header_token }
     token_authorizes(token, access_key, jwt_secret, now_sec)
 }
 
@@ -162,26 +187,33 @@ pub layer FalqGateway(
                 }
             }
         } else {
-            if !terminal_authorized(req, query_value(req, "access_token"), access_key, jwt_secret, now_sec) {
+            if !terminal_authorized(req, access_key, jwt_secret, now_sec) {
                 m.auth_rejected.inc()
                 return .Reply(http.Response.error_json(401u16, "unauthorized", "invalid or missing bearer token"))
             }
             terminal_target(req)
         }
-        let head = match ws_upgrade_head(req) {
+        let protocol = if req.route_id == ROUTE_TERMINAL_WS { terminal_protocol(req) } else { "" }
+        let head = match ws_upgrade_head(req, protocol) {
             .Ok(h) => h
             .Err(refusal) => return .Reply(refusal)
         }
-        let flight = std.sync.Shared.with_mutex<UpgradeLedger, Option<u64>>(ledger, { mut l => l.reserve(target.clone()) })
+        let reserved_ns = std.sys.Clock.now()
+        let flight = std.sync.Shared.with_mutex<UpgradeLedger, Option<u64>>(ledger, { mut l => l.reserve(target.clone(), reserved_ns) })
         let .Some(raw) = flight else {
             return .Reply(http.Response.error_json(503u16, "too_many_sockets", "websocket session limit reached"))
         }
         .Upgrade { head: head, flight: http.FlightId.new(raw) }
     }
 
+    /// Only flight 0 belongs to the exchange below. Any other flight was authorized here, for a tunnel or
+    /// a terminal, so one the ledger no longer knows is closed: passing it on would make a node an API client.
     fn on_upgrade(meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        if flight.raw() == 0u64 {
+            return http.Exchange.on_upgrade(meta, flight, move detached)
+        }
         let claimed = std.sync.Shared.with_mutex<UpgradeLedger, Option<UpgradeTarget>>(ledger, { mut l => l.claim(flight.raw()) })
-        let .Some(target) = claimed else { return http.Exchange.on_upgrade(meta, flight, move detached) }
+        let .Some(target) = claimed else { return .Some(move detached) }
         match lane.try_send(UpgradedConn { target: target, conn: move detached }) {
             .Ok(_) => .None
             .Err(e) => match move e {

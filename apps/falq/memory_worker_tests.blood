@@ -56,6 +56,53 @@ priv layer MemoryCaptureLlm(seen_sys: std.sync.Shared<std.sync.Mutex<Vec<str>>>)
     }
 }
 
+/// Hybrid recall without a reader pool, so the lexical search locks the store.
+priv fn recall_locked(
+    db: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    vc: std.sync.Shared<std.sync.Mutex<store.VectorCache>>,
+    query: str,
+    limit: u64,
+) -> Vec<store.HybridHit> needs { std.sys.Fs, agent.Embedder } {
+    let none: Option<store.ReaderPool> = .None
+    let hits = recall_memory_hybrid_with_readers(db, none, vc, query, limit)
+    if move none is .Some(rp) {
+        store.ReaderPool.close(move rp)
+    }
+    hits
+}
+
+/// Records every text it is asked to embed.
+priv layer LoggingEmbedder(texts: std.sync.Shared<std.sync.Mutex<Vec<str>>>): agent.Embedder {
+    fn embed(text: str) -> Vec<f32> fails { agent.EmbedError } {
+        std.sync.Shared.with_mutex<Vec<str>, ()>(texts, { mut v => v.push(text.clone()) })
+        [1.0f32, 0.0f32]
+    }
+    fn model_name() -> str { "log" }
+}
+
+test "recall embeds nothing while there are no vectors, and cuts a long query on a character boundary" {
+    let texts = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer { std.sync.Shared.release_mutex<Vec<str>>(move texts) }
+    provide { std.sys.Host, LoggingEmbedder(texts) } {
+        let db = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer { std.sync.Shared.release_mutex_with<store.Store>(move db) { move s => s.close() } }
+        let vc = std.sync.Shared.new_mutex<store.VectorCache>(store.VectorCache.new())
+        defer { std.sync.Shared.release_mutex<store.VectorCache>(move vc) }
+        std.sync.Shared.with_mutex<store.Store, bool>(db) { mut s =>
+            (try s.archive_memory(store.ArchivalMemoryRow { id: "lex", content: "sqlite wal", created_at: 1i64 })).is_ok()
+        }
+        let hits = recall_locked(db, vc, "sqlite", 2u64)
+        assert hits.len() == 1u64 && hits[0].id == "lex"
+        assert std.sync.Shared.with_mutex<Vec<str>, bool>(texts) { mut v => v.is_empty() }
+
+        assert index_memory_record(db, vc, MemoryRecordInput { id: "vec", content: "anything", created_at: 2i64 })
+        // The limit falls inside the second byte of an "é".
+        let _ = recall_locked(db, vc, "a${"é".repeat(RECALL_QUERY_MAX_BYTES)}", 2u64)
+        let seen = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(texts) { mut v => v.clone() }
+        assert seen.len() == 2u64 && seen[1] == "a${"é".repeat((RECALL_QUERY_MAX_BYTES - 1u64) / 2u64)}"
+    }
+}
+
 test "3-tier memory embeds binary f32 blobs into VectorCache, recalls semantically via RRF, and warms across restarts" {
     provide { std.sys.Host, TopicEmbedder } {
         let td = std.r#test.TempDir.with_prefix("falq-mem-3tier")?
@@ -67,7 +114,7 @@ test "3-tier memory embeds binary f32 blobs into VectorCache, recalls semantical
         assert index_memory_record(db, vc, MemoryRecordInput { id: "v1", thread_id: "t1", tags: "ops", content: "How to ship a release safely", created_at: 10i64 })
         assert index_memory_record(db, vc, MemoryRecordInput { id: "v2", thread_id: "t1", tags: "db", content: "Tune sqlite wal checkpoints", created_at: 20i64 })
         // Query uses "deploy" which shares ZERO lexical words with "ship a release", proving semantic vector recall works!
-        let hits = recall_memory_hybrid(db, vc, "deploy", 2u64)
+        let hits = recall_locked(db, vc, "deploy", 2u64)
         assert hits.len() >= 1u64 && hits[0].id == "v1"
         std.sync.Shared.release_mutex<store.VectorCache>(move vc)
         std.sync.Shared.release_mutex_with<store.Store>(move db) { move s => s.close() }
@@ -250,7 +297,7 @@ test "render_core_memory_prompt and render_recalled_memory_prompt enforce char b
     assert store.render_recalled_memory_prompt(only_zero.view_of()) == ""
 }
 
-test "fuse_rrf_hits fuses lexical and vector ranks lock-free and recall_memory_hybrid uses it" {
+test "fuse_rrf_hits fuses lexical and vector ranks lock-free and hybrid recall uses it" {
     let lex: Vec<store.ArchivalMemoryRow> = [
         store.ArchivalMemoryRow { id: "a", tags: "db", content: "sqlite wal", created_at: 1i64 },
         store.ArchivalMemoryRow { id: "b", content: "auth tokens", created_at: 2i64 },
@@ -270,9 +317,9 @@ test "fuse_rrf_hits fuses lexical and vector ranks lock-free and recall_memory_h
         defer { std.sync.Shared.release_mutex<store.VectorCache>(move vc) }
         assert index_memory_record(db, vc, MemoryRecordInput { id: "m1", tags: "auth", content: "Rotate jwt signing keys weekly", created_at: 1i64 })
         assert index_memory_record(db, vc, MemoryRecordInput { id: "m2", tags: "db", content: "Enable sqlite wal mode", created_at: 2i64 })
-        let hits = recall_memory_hybrid(db, vc, "token", 1u64)
+        let hits = recall_locked(db, vc, "token", 1u64)
         assert hits.len() == 1u64 && hits[0].id == "m1" && hits[0].score > 0.0
-        assert recall_memory_hybrid(db, vc, "   ", 3u64).is_empty()
+        assert recall_locked(db, vc, "   ", 3u64).is_empty()
     }
 }
 
@@ -299,14 +346,8 @@ test "recall_memory_hybrid_with_readers answers from the WAL reader pool while t
             recall_memory_hybrid_with_readers(db, readers, vc, "signing keys", 2u64)
         }
         assert hits.len() >= 1u64 && hits[0].id == "m1"
-        assert hits == recall_memory_hybrid(db, vc, "signing keys", 2u64)
+        assert hits == recall_locked(db, vc, "signing keys", 2u64)
 
-        let none: Option<store.ReaderPool> = .None
-        let locked = recall_memory_hybrid_with_readers(db, none, vc, "signing keys", 2u64)
-        if move none is .Some(rp) {
-            store.ReaderPool.close(move rp)
-        }
-        assert locked == hits
     }
 }
 

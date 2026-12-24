@@ -1,7 +1,17 @@
 /// Tests for Sprint 4 live workspace watcher (`pkg/watch`) and safe direct-argv git worktree guards.
 namespace falq
 
-test "run_multi_project_watch publishes live inotify file changes for registered projects" {
+priv fn await_ready(ready: std.sync.Shared<std.sync.Atomic<bool>>) -> bool needs { std.sys.Clock } {
+    for _ in 0u64..400u64 {
+        if std.sync.Shared.with<std.sync.Atomic<bool>, bool>(ready, { a => a.load(std.sync.Ordering.Acquire) }) {
+            return true
+        }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+    false
+}
+
+test "run_multi_project_watch_cached publishes live inotify file changes for registered projects" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
         let td = std.r#test.TempDir.with_prefix("falq-ws-watch")?
         defer { td.close() ?? () }
@@ -25,10 +35,14 @@ test "run_multi_project_watch publishes live inotify file changes for registered
         let stop = std.sync.Shared.new_atomic<bool>(false)
         defer { std.sync.Shared.release_atomic<bool>(move stop) }
 
+        let ready = std.sync.Shared.new_atomic<bool>(false)
+        defer { std.sync.Shared.release_atomic<bool>(move ready) }
+        let cache = PromptDiscoveryCache.new()
+        defer { PromptDiscoveryCache.release(move cache) }
+
         let saw = scope {
-            let t = fork { run_multi_project_watch(shared, "", hub, stop) }
-            std.sys.Clock.sleep(std.time.millis(80i64))
-            let wrote = (try std.sys.Fs.write_atomic("${dir}/hello.txt", std.bytes.of_str("hi").view_of())).is_ok()
+            let t = fork { run_multi_project_watch_cached(shared, "", hub, stop, cache, .Some(ready.share())) }
+            let wrote = await_ready(ready) && (try std.sys.Fs.write_atomic("${dir}/hello.txt", std.bytes.of_str("hi").view_of())).is_ok()
             let got = false
             if wrote {
                 for _ in 0u64..40u64 {
@@ -215,6 +229,25 @@ test "discover_prompt reads the files once per generation, and only caches watch
     }
 }
 
+test "PromptDiscoveryCache.cover takes any spelling of a root and ignores an empty one" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-cover")?
+        defer { td.close() ?? () }
+        let dir = td.path()
+        for root in ["${dir}/", "${dir}/.", "${dir}//", "${dir}/x/.."] {
+            let cache = PromptDiscoveryCache.new()
+            defer { PromptDiscoveryCache.release(move cache) }
+            std.sync.Shared.with<PromptDiscoveryCache, ()>(cache) { c => c.cover("") }
+            assert !cache_covers(cache, dir) && !cache_covers(cache, ".")
+            std.sync.Shared.with<PromptDiscoveryCache, ()>(cache) { c => c.cover(root) }
+            assert put_text("${dir}/AGENTS.md", "old rule")
+            let first = discover_prompt(cache, dir, "")
+            assert put_text("${dir}/AGENTS.md", "new rule")
+            assert first.instructions.contains("old rule") && discover_prompt(cache, dir, "") == first
+        }
+    }
+}
+
 test "PromptDiscoveryCache stays within its entry limit" {
     provide { std.sys.Host } {
         let td = std.r#test.TempDir.with_prefix("falq-discovery-cap")?
@@ -247,17 +280,12 @@ test "run_multi_project_watch_cached invalidates prompts on AGENTS.md, and ignor
         defer { std.sync.Shared.release_atomic<bool>(move stop) }
         let cache = PromptDiscoveryCache.new()
         defer { PromptDiscoveryCache.release(move cache) }
+        let ready = std.sync.Shared.new_atomic<bool>(false)
+        defer { std.sync.Shared.release_atomic<bool>(move ready) }
 
         let (covered, quiet, moved, fresh) = scope {
-            let t = fork { run_multi_project_watch_cached(shared, dir, hub, stop, cache) }
-            let covered = false
-            for _ in 0u64..200u64 {
-                if cache_covers(cache, dir) {
-                    covered = true
-                    break
-                }
-                std.sys.Clock.sleep(std.time.millis(20i64))
-            }
+            let t = fork { run_multi_project_watch_cached(shared, dir, hub, stop, cache, .Some(ready.share())) }
+            let covered = await_ready(ready) && cache_covers(cache, dir)
             let before = discover_prompt(cache, dir, "")
             // Prompt file names under ignored directories, and ordinary sources, leave the cache alone.
             let wrote = before.instructions.contains("before")

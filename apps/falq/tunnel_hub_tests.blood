@@ -239,6 +239,154 @@ priv fn is_refused(port: u16, path: str, token: str) -> bool needs { std.sys.Net
     }
 }
 
+/// Upgrades `/ws` the way `FalqExchange` does, with flight 0, and `/stray` with a flight no ledger issued.
+priv layer ForeignUpgrades(taken: std.sync.Shared<std.sync.Atomic<u64>>): http.Exchange needs { std.sys.Net } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/ws", 1u32)?
+        b.add(.Get, "/stray", 2u32)?
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        match ws_upgrade_head(req) {
+            .Ok(head) => .Upgrade { head: head, flight: if req.route_id == 1u32 { http.FlightId.new() } else { http.FlightId.new(77u64) } }
+            .Err(refusal) => .Reply(refusal)
+        }
+    }
+
+    fn on_upgrade(_meta: http.RequestMeta, _flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        let _ = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(taken, { a => a.fetch_add(1u64, .AcqRel) })
+        detached.close()
+        .None
+    }
+}
+
+/// Dials `path` and waits for the server to drop the socket.
+priv fn is_dropped(port: u16, path: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let dialed: Result<http.WsConn, http.WsConnError> = try dial(port, path, TEST_ACCESS_KEY)
+    let conn = match move dialed {
+        .Ok(c) => c
+        .Err(_) => return false
+    }
+    let deadline = deadline_in(5000u64)
+    let ev: Result<Option<http.WsEvent>, http.WsConnError> = try conn.next_event(deadline)
+    http.WsConn.abort(move conn)
+    !(ev is .Ok(.Some(.Message(_)))) && std.sys.Clock.now() < deadline
+}
+
+/// `(both sockets were dropped, how many of them the inner exchange took over)`
+priv fn drive_strays(
+    port: u16,
+    taken: std.sync.Shared<std.sync.Atomic<u64>>,
+    server: http.ServerHandle,
+) -> (bool, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    defer server.shutdown()
+    let dropped = is_dropped(port, "/stray")
+    let after_stray = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(taken, { a => a.load(.Acquire) })
+    dropped = dropped && is_dropped(port, "/ws")
+    let after_ws = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(taken, { a => a.load(.Acquire) })
+    (dropped, after_stray * 10u64 + after_ws)
+}
+
+test "an upgrade whose flight the ledger does not know is closed, and only flight 0 reaches the inner exchange" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() })
+        let ledger = std.sync.Shared.new_mutex<UpgradeLedger>(UpgradeLedger.new()?)
+        defer std.sync.Shared.release_mutex<UpgradeLedger>(move ledger)
+        let lane = std.sync.Channel.new<UpgradedConn>(8u64)
+        defer close_lane(move lane)
+        let limiter = std.sync.Shared.new_mutex<ratelimit.Limiter>(store.new_api_limiter(1000u64, 1000u64))
+        defer std.sync.Shared.release_mutex<ratelimit.Limiter>(move limiter)
+        let m = FalqMetrics.new(false)
+        defer FalqMetrics.close(move m)
+        let taken = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic<u64>(move taken)
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 200u64 })?
+        defer http.ServerHandle.release(move handle)
+        let port = server.port()
+        let (dropped, takes) = scope {
+            let t_client = fork { drive_strays(port, taken, handle) }
+            provide {
+                ForeignUpgrades(taken), FalqGateway(TEST_ACCESS_KEY, TEST_JWT_SECRET, limiter, m, shared, ledger, lane),
+                http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None,
+            } {
+                server.run() ?? ()
+            }
+            std.tasks.Task.join_ok(move t_client)
+        }
+        assert dropped
+        // None after `/stray`, one after `/ws`.
+        assert takes == 1u64
+    }
+}
+
+test "UpgradeLedger.reserve counts pending flights against the limit and evicts only expired ones" {
+    provide { std.sys.Host } {
+        let ledger = UpgradeLedger.new()?
+        let first = ledger.reserve(.NodeTunnel { machine_id: "m0" }, 0u64)
+        assert first is .Some(f) && f != 0u64
+        let late = UPGRADE_HANDOVER_NS - 1u64
+        for i in 1u64..MAX_WS_SESSIONS {
+            assert ledger.reserve(.NodeTunnel { machine_id: "m${i}" }, late) is .Some(_)
+        }
+        // Full of flights that are still on their way: a newcomer is refused, and none of them is lost.
+        assert ledger.reserve(.NodeTunnel { machine_id: "x" }, late) is .None
+        assert ledger.waiting.len() == MAX_WS_SESSIONS
+        assert ledger.claim(2u64) == .Some(.NodeTunnel { machine_id: "m1" })
+        // Claimed ones are live, so they still count.
+        assert ledger.reserve(.NodeTunnel { machine_id: "x" }, late) is .None
+
+        // Only the first is old enough to give up on.
+        let next = ledger.reserve(.NodeTunnel { machine_id: "x" }, UPGRADE_HANDOVER_NS)
+        assert next is .Some(n) && ledger.claim(n) == .Some(.NodeTunnel { machine_id: "x" })
+        assert ledger.claim(first ?? 0u64) is .None
+        assert ledger.claim(3u64) == .Some(.NodeTunnel { machine_id: "m2" })
+    }
+}
+
+priv fn terminal_upgrade(target: str) -> http.TestReq {
+    http.TestReq.get(target)
+        .header("Upgrade", "websocket")
+        .header("Connection", "Upgrade")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+}
+
+test "a terminal socket takes its token as a subprotocol and never from the URL" {
+    provide { std.sys.Host } {
+        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() })
+        let ledger = std.sync.Shared.new_mutex<UpgradeLedger>(UpgradeLedger.new()?)
+        defer std.sync.Shared.release_mutex<UpgradeLedger>(move ledger)
+        let lane = std.sync.Channel.new<UpgradedConn>(8u64)
+        defer close_lane(move lane)
+        let limiter = std.sync.Shared.new_mutex<ratelimit.Limiter>(store.new_api_limiter(1000u64, 1000u64))
+        defer std.sync.Shared.release_mutex<ratelimit.Limiter>(move limiter)
+        let m = FalqMetrics.new(false)
+        defer FalqMetrics.close(move m)
+        let now_sec = std.sys.Clock.wall().ns / 1000000000i64
+        let user = store.mint_falq_jwt(TEST_JWT_SECRET, "me", "user", now_sec, 300i64)?
+        let node = store.mint_falq_jwt(TEST_JWT_SECRET, "vps-1", "node", now_sec, 300i64)?
+        provide { NoRoutesApp, http.Exchange.FromApp, FalqGateway(TEST_ACCESS_KEY, TEST_JWT_SECRET, limiter, m, shared, ledger, lane) } {
+            let srv = http.TestServer.new()?
+            for token in [TEST_ACCESS_KEY, user] {
+                let alone = srv.call(terminal_upgrade("/ws/terminals/t1").header("Sec-WebSocket-Protocol", "falq.bearer.${token}"))
+                assert alone.status == 101u16 && alone.headers_all("Sec-WebSocket-Protocol") == ["falq.bearer.${token}"]
+                let named = srv.call(terminal_upgrade("/ws/terminals/t1").header("Sec-WebSocket-Protocol", "falq.bearer.${token}, falq.v1"))
+                assert named.status == 101u16 && named.headers_all("Sec-WebSocket-Protocol") == ["falq.v1"]
+                assert srv.call(terminal_upgrade("/ws/terminals/t1?access_token=${token}")).status == 401u16
+            }
+            for bad in ["falq.bearer.", "falq.bearer.wrong", "falq.bearer.${node}", "falq.v1"] {
+                assert srv.call(terminal_upgrade("/ws/terminals/t1").header("Sec-WebSocket-Protocol", bad)).status == 401u16
+            }
+            let plain = srv.call(terminal_upgrade("/ws/terminals/t1").bearer(TEST_ACCESS_KEY))
+            assert plain.status == 101u16 && !plain.has_header("Sec-WebSocket-Protocol")
+            // The node tunnel authenticates by header only.
+            assert srv.call(terminal_upgrade("/api/v1/tunnel/ws").header("Sec-WebSocket-Protocol", "falq.bearer.${node}")).status == 401u16
+        }
+    }
+}
+
 priv fn drive_remote_terminal(port: u16) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
     let dialed: Result<http.WsConn, http.WsConnError> = try dial(port, "/ws/terminals/r1?machine_id=vps-1&cwd=%2Ftmp", TEST_ACCESS_KEY)
     let conn = match move dialed {

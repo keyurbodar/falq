@@ -20,10 +20,6 @@ priv const PROC_LINK_DEPTH: u64 = 256u64
 priv const PROC_LINK_BUSY_NS: u64 = 1000000u64
 priv const PROC_LINK_IDLE_NS: u64 = 20000000u64
 
-/// An `agent.NodeTunnel.call` method that [[TunnelNodeLive]] answers itself and never sends to a node.
-/// It starts a [[realtime.TunnelProcOpen]] and returns the `std.hot` handle of its `agent.RemoteProcLink`.
-priv const TUNNEL_METHOD_PROC_LINK: str = "primary.proc_link"
-
 /// What a remote process stream delivers. Its channel closes after `Exit`, or without one when the
 /// tunnel drops or the process is killed from here.
 @derive(Eq, Show)
@@ -42,7 +38,7 @@ pub struct NodeTunnelHandle {
     priv pending: std.SecureMap<u64, u64>
     priv ptys: std.SecureMap<u64, str>
     priv procs: std.SecureMap<u64, u64>
-    /// Handles of the [[ProcBridge]]s of processes started through [[TunnelProcTransport]].
+    /// Handles of the [[ProcBridge]]s of processes started through [[DirectTunnelProcTransport]].
     priv links: std.SecureMap<u64, u64>
 }
 
@@ -162,7 +158,7 @@ pub fn TunnelRegistry.is_attached(r: TunnelRegistry, machine_id: str) -> bool {
 }
 
 /// Runs `f` on the live handle of `machine_id` in place.
-priv fn TunnelRegistry.with_node<R>(mut r: TunnelRegistry, machine_id: str, f: |mut NodeTunnelHandle| -> R) -> Option<R> {
+priv fn TunnelRegistry.with_node<R>(mut r: TunnelRegistry, machine_id: str, f: (mut NodeTunnelHandle) -> R) -> Option<R> {
     let .Some(h) = r.nodes.remove(machine_id) else { return .None }
     let out = f(mut h)
     r.nodes.insert(machine_id.clone(), move h)
@@ -557,20 +553,6 @@ pub layer TunnelNodeLive(
     }
 
     fn call(machine_id: str, method: str, params_json: str, timeout_ms: u64) -> str fails { agent.NodeTunnelError } {
-        if method == TUNNEL_METHOD_PROC_LINK {
-            let open = try {
-                std.json.decode<realtime.TunnelProcOpen>(params_json)?
-            } catch {
-                std.json.Bad { .. } => fail agent.NodeTunnelError { message: "malformed process request" }
-            }
-            return match std.hot.try_box_new_shared<agent.RemoteProcLink>(link_remote_proc(registry, machine_id, open, timeout_ms)?) {
-                .Ok(h) => "${h}"
-                .Err(back) => {
-                    agent.RemoteProcLink.close(move back)
-                    fail agent.NodeTunnelError { message: "too many live remote processes" }
-                }
-            }
-        }
         let request: realtime.TunnelMsg = .RpcRequest {
             request: realtime.TunnelRpcRequest { method: method.clone(), params_json: params_json.clone() },
         }
@@ -612,22 +594,23 @@ pub layer TunnelNodeLive(
     }
 }
 
-/// Remote processes over whichever [[TunnelNodeLive]] is in scope, so that a turn which can reach a
-/// machine's tools can also run an agent there.
-pub layer TunnelProcTransport: agent.RemoteProcTransport needs { agent.NodeTunnel } {
+/// Remote processes on the machines attached to `registry`.
+pub layer DirectTunnelProcTransport(registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>): agent.RemoteProcTransport {
     fn open(machine_id: str, launch: agent.StdioLaunch) -> agent.RemoteProcLink fails { agent.NodeTunnelError } {
-        let params = std.json.encode(realtime.TunnelProcOpen {
+        let open = realtime.TunnelProcOpen {
             program: launch.program.clone(),
             args: launch.args.clone(),
             cwd: launch.cwd.clone(),
             env: (launch.env ?? []).clone(),
-        })
-        let raw = agent.NodeTunnel.call(machine_id, TUNNEL_METHOD_PROC_LINK, params, TUNNEL_PROC_OPEN_TIMEOUT_MS)?
-        let .Some(link) = std.hot.try_box_take<agent.RemoteProcLink>(std.num.parse_u64(raw) ?? 0u64) else {
-            fail agent.NodeTunnelError { message: "the tunnel to ${machine_id} cannot carry processes" }
         }
-        move link
+        link_remote_proc(registry, machine_id, open, TUNNEL_PROC_OPEN_TIMEOUT_MS)?
     }
+}
+
+/// Refuses every process. It only keeps `external_harness.blood` compiling until that provides
+/// [[DirectTunnelProcTransport]]; `agent.NodeTunnel` alone cannot carry a process.
+pub layer TunnelProcTransport: agent.RemoteProcTransport {
+    fn open(machine_id: str, _launch: agent.StdioLaunch) -> agent.RemoteProcLink fails { agent.NodeTunnelError } { fail agent.NodeTunnelError { message: "machine ${machine_id} cannot run remote processes" } }
 }
 
 /// Records whether `machine_id` has a tunnel now, keeping the name and direct endpoint it already has.

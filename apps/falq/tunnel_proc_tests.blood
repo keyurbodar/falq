@@ -335,6 +335,69 @@ priv fn drive_procs(
     report
 }
 
+/// What one process said through its `agent.RemoteProcLink`.
+@derive(Eq, Show)
+priv struct LinkedRun {
+    pub stdout: str = ""
+    pub stderr: str = ""
+    pub code: Option<i64> = .None
+}
+
+priv fn drive_linked() -> LinkedRun needs { agent.RemoteProcTransport } fails { agent.NodeTunnelError } {
+    let link = agent.RemoteProcTransport.open(PROC_MACHINE, agent.StdioLaunch {
+        program: "/bin/sh",
+        args: ["-c", "echo ready; read line; echo \"got:$$line\"; pwd >&2; exit 4"],
+        cwd: "/tmp",
+        env: .Some(["WHO=linked"]),
+    })?
+    let run = LinkedRun {}
+    let _ = link.tx_stdin.send(std.bytes.of_str("hello\n"))
+    while run.code is .None && link.rx_stdout.recv_timeout(5000000000u64) is .Ok(chunk) {
+        match chunk {
+            .Stdout { data } => run.stdout.push(std.text.from_utf8_slice(data.view_of()) ?? "?")
+            .Stderr { data } => run.stderr.push(std.text.from_utf8_slice(data.view_of()) ?? "?")
+            .Exit { code, .. } => run.code = .Some(code)
+        }
+    }
+    agent.RemoteProcLink.close(move link)
+    run
+}
+
+test "DirectTunnelProcTransport links a process on an attached machine and refuses any other" {
+    provide { std.sys.Host, std.tasks.PoolTasks, pty.PtySys, std.os.Libc } {
+        let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new()?)
+        defer std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, { move t => t.close_all() })
+        let registry = std.sync.Shared.new_mutex<TunnelRegistry>(TunnelRegistry.new()?)
+        defer std.sync.Shared.release_mutex<TunnelRegistry>(move registry)
+        let outbox = std.sync.Channel.new<str>(1024u64)
+        defer std.sync.Channel.release<str>(move outbox)
+        let wire = std.sync.Channel.new<str>(1024u64)
+        defer std.sync.Channel.release<str>(move wire)
+        let sink = outbox.sink()
+        let attached = std.sync.Shared.with_mutex<TunnelRegistry, Option<(u64, Vec<OrphanedPty>)>>(registry, { mut r => r.attach(PROC_MACHINE, move sink) })
+        let .Some((generation, _)) = attached else {
+            assert false
+            return
+        }
+        provide { DirectTunnelProcTransport(registry) } {
+            let driven = scope {
+                let relay = fork { relay_outbox(registry, generation, outbox, wire) }
+                let node = fork { loopback_node(wire, registry, terms, generation, "/tmp") }
+                let driven: Result<LinkedRun, agent.NodeTunnelError> = try drive_linked()
+                let _ = std.sync.Shared.with_mutex<TunnelRegistry, Option<Vec<OrphanedPty>>>(registry, { mut r => r.detach(PROC_MACHINE, generation) })
+                // The node gets the entries the launch names and nothing of this server's environment.
+                assert std.tasks.Task.join_ok(move relay) == ["WHO=linked"]
+                let log = std.tasks.Task.join_ok(move node)
+                assert log.spawned == 1u64 && log.exited == 1u64
+                driven
+            }
+            assert driven == .Ok(LinkedRun { stdout: "ready\ngot:hello\n", stderr: "/tmp\n", code: .Some(4i64) })
+            let gone: Result<LinkedRun, agent.NodeTunnelError> = try drive_linked()
+            assert gone is .Err(e) && e.message.contains("not attached")
+        }
+    }
+}
+
 test "remote proc over the tunnel registry: raw stdin/stdout, stderr, eof, exit codes, kill, root guard and disconnect" {
     provide { std.sys.Host, std.tasks.PoolTasks, pty.PtySys, std.os.Libc } {
         let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new()?)

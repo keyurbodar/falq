@@ -108,9 +108,14 @@ pub fn PromptDiscoveryCache.invalidate(c: PromptDiscoveryCache) {
     let _ = c.generation.fetch_add(1u64, std.sync.Ordering.AcqRel)
 }
 
-/// Lets directories under `root` be cached. Call once changes under `root` reach [[PromptDiscoveryCache.invalidate]].
+/// Lets directories under `root` be cached, however it is spelled; "" covers nothing. Call once
+/// changes under `root` reach [[PromptDiscoveryCache.invalidate]].
 pub fn PromptDiscoveryCache.cover(c: PromptDiscoveryCache, root: str) {
-    c.state.with { mut st => st.roots.push(root.clone()) }
+    if root.is_empty() {
+        return
+    }
+    let dir = std.path.normalize(root)
+    c.state.with { mut st => st.roots.push(dir.clone()) }
 }
 
 /// Stops caching: nothing reports changes any more.
@@ -246,29 +251,24 @@ priv fn plan_batch(batch: [watch.Event], overflows: [watch.Overflow], roots: [Wa
     plan
 }
 
-/// [[run_multi_project_watch_cached]] for a server that caches no prompt discovery.
-priv fn run_multi_project_watch(
-    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
-    fallback_dir: str,
-    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
-    stop: std.sync.Shared<std.sync.Atomic<bool>>,
-) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, http.SseHub, agent.LiveFanout } {
-    let cache = PromptDiscoveryCache.new()
-    defer { PromptDiscoveryCache.release(move cache) }
-    run_multi_project_watch_cached(db_ref, fallback_dir, hub, stop, cache)
-}
-
 /// Dynamically watches every project registered in `Store.list_projects()` (plus an optional
 /// `fallback_dir`), auto-attaching newly added projects and publishing coalesced events to
 /// `workspace:<project_id>` and `app:events`. Changes to prompt inputs invalidate `prompt_cache`, which
-/// caches only while this runs. Returns when `stop` is set or the watcher fails.
+/// caches only while this runs. `ready` is set once the initial watches are attached. Returns when `stop` is set or
+/// the watcher fails.
 pub fn run_multi_project_watch_cached(
     db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
     fallback_dir: str,
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
     prompt_cache: std.sync.Shared<PromptDiscoveryCache>,
+    move ready: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None,
 ) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, http.SseHub, agent.LiveFanout } {
+    defer {
+        if move ready is .Some(r) {
+            std.sync.Shared.release_atomic<bool>(move r)
+        }
+    }
     let w_res: Result<watch.Watch, std.sys.IoError> = try watch.Watch.open(watch.Config { ignore: watch_noise_dirs(), coalesce_ms: 50u64, gitignore: false })
     let .Ok(w) = w_res else { return }
     defer { w.close() }
@@ -295,6 +295,9 @@ pub fn run_multi_project_watch_cached(
                     std.sync.Shared.with<PromptDiscoveryCache, ()>(prompt_cache) { c => c.cover(p.cwd) }
                 }
             }
+        }
+        if ticks == 0u64 && ready is .Some(r) {
+            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(r, { a => a.store(true, std.sync.Ordering.Release) })
         }
         ticks += 1u64
         batch.clear()

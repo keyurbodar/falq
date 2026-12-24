@@ -179,8 +179,8 @@ pub fn ws_read_loop(
     write_lock: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>,
     buffered: [u8],
     idle_ns: u64,
-    keep_going: || -> bool,
-    on_message: |WsInbound| -> bool,
+    keep_going: () -> bool,
+    on_message: (WsInbound) -> bool,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let asm = WsAssembler.new(WS_MAX_MESSAGE_BYTES)
     asm.push(buffered)
@@ -241,10 +241,11 @@ pub fn ws_read_loop(
 }
 
 /// Validates a WebSocket upgrade request and builds its `101` head, or the refusal to send instead.
+/// `protocol` is the subprotocol selected from the client's offers, "" for none.
 ///
 /// Browsers send `Origin` and let any page open a WebSocket to localhost, so an `Origin` that is
 /// not this server's own host is refused.
-pub fn ws_upgrade_head(req: http.Request) -> Result<http.ResponseHead, http.Response> {
+pub fn ws_upgrade_head(req: http.Request, protocol: str = "") -> Result<http.ResponseHead, http.Response> {
     if req.header("Origin") is .Some(origin) {
         let host = req.header("Host") ?? ""
         if host.is_empty() || !(origin == "http://${host}" || origin == "https://${host}") {
@@ -257,10 +258,14 @@ pub fn ws_upgrade_head(req: http.Request) -> Result<http.ResponseHead, http.Resp
         return .Err(http.Response.error_json(426u16, "upgrade_required", "expected a version 13 websocket upgrade"))
     }
     try {
-        .Ok(http.ResponseHead.new(101u16)
+        let head = http.ResponseHead.new(101u16)
             .with_header("Upgrade", "websocket")?
             .with_header("Connection", "Upgrade")?
-            .with_header("Sec-WebSocket-Accept", accept)?)
+            .with_header("Sec-WebSocket-Accept", accept)?
+        if !protocol.is_empty() {
+            head = head.with_header("Sec-WebSocket-Protocol", protocol)?
+        }
+        .Ok(head)
     } catch {
         err => .Err(http.Response.error_json(400u16, "bad_request", std.text.show(err)))
     }

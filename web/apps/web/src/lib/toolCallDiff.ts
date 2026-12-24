@@ -163,30 +163,36 @@ export function toolCallDiff(
   const after = recordedText(item.newStr ?? (operation === "add" ? emptyContent : undefined));
   const truncated = diff.truncated || before.truncated || after.truncated;
   const change = item.changes?.[0];
+  const beforeText = before.text;
+  const afterText = after.text;
   const canComputeRecordedPatch =
     !diff.text?.trim() &&
     !truncated &&
     item.status === "completed" &&
     (item.changes?.length ?? 0) <= 1 &&
-    before.text !== undefined &&
-    after.text !== undefined &&
-    before.text !== after.text;
-  const bloodPatch = canComputeRecordedPatch
-    ? bloodUnifiedDiff(
-        change?.oldPath ?? item.fileName,
-        change?.path ?? item.fileName,
-        before.text,
-        after.text,
-        3,
-      )
-    : null;
+    beforeText !== undefined &&
+    afterText !== undefined &&
+    beforeText !== afterText;
+  const bloodPatch =
+    canComputeRecordedPatch && beforeText !== undefined && afterText !== undefined
+      ? bloodUnifiedDiff(
+          change?.oldPath ?? item.fileName,
+          change?.path ?? item.fileName,
+          beforeText,
+          afterText,
+          3,
+        )
+      : null;
   const recordedPatch =
-    canComputeRecordedPatch && bloodPatch === null
+    canComputeRecordedPatch &&
+    bloodPatch === null &&
+    beforeText !== undefined &&
+    afterText !== undefined
       ? structuredPatch(
           change?.oldPath ?? item.fileName,
           change?.path ?? item.fileName,
-          before.text,
-          after.text,
+          beforeText,
+          afterText,
           undefined,
           undefined,
           { context: 3, maxEditLength: 1_000 },

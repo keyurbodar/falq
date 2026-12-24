@@ -1,3 +1,4 @@
+/// The `falq` command: `main` picks the subcommand.
 namespace falq
 
 priv layer LocalTools: agent.ToolRunner needs { std.sys.Fs, std.sys.Process } {
@@ -24,215 +25,94 @@ priv fn llm_endpoints(cfg: store.Config, session_id: str) -> Vec<agent.LlmEndpoi
     out
 }
 
-pub fn main() -> u8 {
-    provide { std.sys.Host } {
-        let args = std.os.args()
-        if args.len() > 0u64 && args[0] == "serve" {
-            let port: u16 = if args.len() > 1u64 {
-                let parsed = std.num.parse_u64(args[1]) ?? 4243u64
-                parsed.to_u16()
-            } else {
-                4243u16
-            }
-            let db_path = std.sys.Env.var("FALQ_DB") ?? ".falq.db"
-            try {
-                let _ = std.sys.Stdio.write_out("falq serving on 127.0.0.1:${port} (db=${db_path})\n")?
-            } catch {
-                std.sys.IoError { .. } => {
-                    std.sys.Stdio.eprintln("stdio write error")
-                    return 1u8
-                }
-            }
-            let db_res = try {
-                let db = store.Store.open(db_path)?
-                let shared = std.sync.Shared.new_mutex<store.Store>(move db)
-                defer {
-                    std.sync.Shared.release_mutex_with<store.Store>(move shared, |move s: store.Store| {
-                        s.close()
-                    })
-                }
-                try {
-                    let home = std.sys.Env.var("HOME") ?? ""
-                    let cwd = std.sys.Env.var("PWD") ?? "."
-                    let cfg_path = std.sys.Env.var("FALQ_CONFIG") ?? "${home}/.config/kiko-preview/config.toml"
-                    let cfg_opt: Option<store.Config> = try {
-                        .Some(store.Config.load_layered(cwd, cfg_path)?)
-                    } catch {
-                        std.sys.IoError { .. } => .None
-                        std.Malformed { .. } => .None
-                        toml.Error { .. } => .None
-                    }
-                    let loaded_cfg = cfg_opt ?? store.Config.default_config()
-                    provide { std.tasks.PoolTasks, pty.PtySys, std.os.Libc } {
-                        serve_falq(
-                            ServeSettings {
-                                port: port,
-                                access_key: std.sys.Env.var("FALQ_ACCESS_KEY") ?? "",
-                                jwt_secret: resolve_jwt_secret(),
-                                vault_key: resolve_vault_key_bytes(),
-                                endpoints: llm_endpoints(loaded_cfg, "falq-server-session"),
-                                config: loaded_cfg,
-                                db_path: db_path,
-                                config_path: cfg_path,
-                            },
-                            shared,
-                        )?
-                    }
-                    true
-                } catch {
-                    std.sys.IoError { .. } => {
-                        std.sys.Stdio.eprintln("http serve io error")
-                        false
-                    }
-                    http.WorkerLimitExceeded { requested, limit } => {
-                        std.sys.Stdio.eprintln("not enough worker threads: need ${requested}, have ${limit}")
-                        false
-                    }
-                }
-            } catch {
-                e => {
-                    let _ = e
-                    std.sys.Stdio.eprintln("falq store open error")
-                    false
-                }
-            }
-            if db_res { return 0u8 } else { return 1u8 }
-        }
+/// The configured database, vault and secrets of a server or an ask on `port`.
+priv fn falq_settings(port: u16, cfg: store.Config, db_path: str) -> ServeSettings needs { std.sys.Env, std.sys.Random } {
+    ServeSettings {
+        port: port,
+        access_key: std.sys.Env.var("FALQ_ACCESS_KEY") ?? "",
+        jwt_secret: resolve_jwt_secret(),
+        vault_key: resolve_vault_key_bytes(),
+        config: cfg.clone(),
+        db_path: db_path.clone(),
+        config_path: falq_config_path(),
+    }
+}
 
-        if args.len() > 0u64 && args[0] == "ask" {
-            let prompt = if args.len() > 1u64 { args[1].clone() } else { "Say hi in 5 words." }
-            let home = std.sys.Env.var("HOME") ?? ""
-            let cfg_path = std.sys.Env.var("FALQ_CONFIG") ?? "${home}/.config/kiko-preview/config.toml"
-            let ok_ask = provide { std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(provider_client()) } {
-                try {
-                    let cfg = store.Config.load_file(cfg_path)?
-                    let endpoints = llm_endpoints(cfg, "falq-cli-session")
-                    if endpoints.len() > 0u64 {
-                        let req = agent.TurnRequest {
-                            thread_id: "cli-ask",
-                            model: "",
-                            system_prompt: "You are Falq, a concise AI assistant running natively on Blood.",
-                            prompt: prompt,
-                            interaction_mode: "default",
-                            max_steps: 4u64,
-                        }
-                        let empty_hist: Vec<agent.Message> = []
-                        let out = provide { agent.McpTools.None, agent.FallbackLlm(endpoints), LocalTools, agent.StdoutEventSink } {
-                            agent.run_turn(req, empty_hist.view_of())?
-                        }
-                        let _ = std.sys.Stdio.write_out("usage: in=${out.usage.input_tokens} out=${out.usage.output_tokens} cache=${out.usage.cache_read_tokens} cost_micro_usd=${out.usage.cost_micro_usd} steps=${out.steps}\n")?
-                        true
-                    } else {
-                        std.sys.Stdio.eprintln("no provider endpoint resolved from ${cfg_path}")
-                        false
-                    }
-                } catch {
-                    std.sys.IoError { .. } => {
-                        std.sys.Stdio.eprintln("io error loading config or writing output")
-                        false
-                    }
-                    std.Malformed { .. } => {
-                        std.sys.Stdio.eprintln("config file is not valid utf-8")
-                        false
-                    }
-                    agent.LlmError { status, message } => {
-                        std.sys.Stdio.eprintln("llm error (${status}): ${message}")
-                        false
-                    }
-                    err => {
-                        std.sys.Stdio.eprintln(std.text.show(err))
-                        false
-                    }
-                }
-            }
-            if ok_ask { return 0u8 } else { return 1u8 }
-        }
-
-        if args.len() > 0u64 && args[0] == "bench" {
-            let repo_dir = if args.len() > 1u64 { args[1].clone() } else { "." }
-            return provide { std.tasks.PoolTasks } { run_bench(repo_dir) }
-        }
-
-        if args.len() > 0u64 && args[0] == "doctor" {
-            let as_json = args.len() > 1u64 && args[1] == "--json"
-            return run_doctor(as_json)
-        }
-
-        if args.len() > 0u64 && args[0] == "config" {
-            let sub = if args.len() > 1u64 { args.slice(1u64, args.len()) } else { [] }
-            return run_cli_config(sub.view_of())
-        }
-
-        if args.len() > 0u64 && args[0] == "harnesses" {
-            let sub = if args.len() > 1u64 { args.slice(1u64, args.len()) } else { [] }
-            return run_cli_harnesses(sub.view_of())
-        }
-
-        if args.len() > 0u64 && args[0] == "skills" {
-            let sub = if args.len() > 1u64 { args.slice(1u64, args.len()) } else { [] }
-            return run_cli_skills(sub.view_of())
-        }
-
-        if args.len() > 0u64 && args[0] == "status" {
-            let dir = if args.len() > 1u64 { args[1].clone() } else { "." }
-            let sum_res = try {
-                let s = store.git_summary(dir)?
-                let line = std.json.encode(s)
-                let _ = std.sys.Stdio.write_out("${line}\n")?
-                true
-            } catch {
-                std.sys.IoError { .. } => {
-                    std.sys.Stdio.eprintln("git summary io error")
-                    false
-                }
-                err => {
-                    std.sys.Stdio.eprintln(std.text.show(err))
-                    false
-                }
-            }
-            if sum_res { return 0u8 } else { return 1u8 }
-        }
-
-        if args.len() > 0u64 && (args[0] == "branches" || args[0] == "log") {
-            let dir = if args.len() > 1u64 { args[1].clone() } else { "." }
-            let cmd_id = if args[0] == "branches" { "core:git.branches" } else { "core:git.log" }
-            let ok_cmd = try {
-                let out = agent.exec_builtin_command(cmd_id, dir)?
-                let _ = std.sys.Stdio.write_out("${out}\n")?
-                true
-            } catch {
-                std.sys.IoError { .. } => {
-                    std.sys.Stdio.eprintln("io error")
-                    false
-                }
-                agent.CommandError { id: _, message } => {
-                    std.sys.Stdio.eprintln(message)
-                    false
-                }
-            }
-            if ok_cmd { return 0u8 } else { return 1u8 }
-        }
-
-        let q = durable.TurnQueue.new()
-        let ok = try {
-            let _ = q.enqueue("turn:boot", "thr-main", "op-boot", 3u64)?
-            let _ = q.start_turn("turn:boot")?
-            let _ = q.complete("turn:boot")?
-            true
-        } catch {
-            err => {
-                std.sys.Stdio.eprintln(std.text.show(err))
-                false
-            }
-        }
-        if ok {
-            if (try std.sys.Stdio.write_out("falq ready\n")).is_ok() {
-                0u8
-            } else {
-                1u8
-            }
-        } else {
+/// Says why a run on `run_falq` ended early, and answers the exit status.
+priv fn run_status(ran: Result<bool, str>) -> u8 needs { std.sys.Stdio } {
+    match ran {
+        .Ok(ok) => cli_status(ok)
+        .Err(why) => {
+            std.sys.Stdio.eprintln("falq: ${why}")
             1u8
         }
+    }
+}
+
+/// `falq serve [port]`
+priv fn run_serve(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, pty.PtySys, std.os.Libc } {
+    let port: u16 = if args.is_empty() { 4243u16 } else { (std.num.parse_u64(args[0]) ?? 4243u64).to_u16() }
+    let db_path = falq_db_path()
+    if !cli_print("falq serving on 127.0.0.1:${port} (db=${db_path})\n") {
+        return 1u8
+    }
+    let .Some(cfg) = cli_load_config() else { return 1u8 }
+    run_status(try {
+        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open(db_path)?)
+        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared) { move s => s.close() } }
+        serve_falq(falq_settings(port, cfg, db_path), shared)?
+        .Ok(true)
+    } catch {
+        std.sys.IoError { path, .. } => .Err("cannot serve (${path})")
+        http.WorkerLimitExceeded { requested, limit } => .Err("not enough worker threads: need ${requested}, have ${limit}")
+        _ => .Err("cannot open the database ${db_path}")
+    })
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, pty.PtySys, std.os.Libc } {
+        let args = std.os.args()
+        let rest = if args.len() > 1u64 { args.slice(1u64, args.len()) } else { [] }
+        if args.is_empty() {
+            return boot_check()
+        }
+        match args[0] {
+            "serve" => run_serve(rest.view_of())
+            "ask" => run_cli_ask(rest.view_of())
+            "bench" => run_bench(if rest.is_empty() { "." } else { rest[0] })
+            "doctor" => run_doctor(cli_has_flag(rest.view_of(), "--json"))
+            "config" => run_cli_config(rest.view_of())
+            "harnesses" => run_cli_harnesses(rest.view_of())
+            "skills" => run_cli_skills(rest.view_of())
+            "models" => run_cli_models(rest.view_of())
+            "mcp" => run_cli_mcp(rest.view_of())
+            "vault" => run_cli_vault(rest.view_of())
+            "status" => run_status(try {
+                .Ok(cli_print("${std.json.encode(store.git_summary(if rest.is_empty() { "." } else { rest[0] })?)}\n"))
+            } catch {
+                std.sys.IoError { path, .. } => .Err("cannot run git (${path})")
+                err => .Err(std.text.show(err))
+            })
+            "branches" | "log" => run_status(try {
+                let cmd_id = if args[0] == "branches" { "core:git.branches" } else { "core:git.log" }
+                .Ok(cli_print("${agent.exec_builtin_command(cmd_id, if rest.is_empty() { "." } else { rest[0] })?}\n"))
+            } catch {
+                agent.CommandError { id: _, message } => .Err(message)
+            })
+            _ => boot_check()
+        }
+    }
+}
+
+/// Runs one turn through the durable queue and says that falq is ready.
+priv fn boot_check() -> u8 needs { std.sys.Stdio } {
+    let q = durable.TurnQueue.new()
+    try {
+        let _ = q.enqueue("turn:boot", "thr-main", "op-boot", 3u64)?
+        let _ = q.start_turn("turn:boot")?
+        let _ = q.complete("turn:boot")?
+        cli_status(cli_print("falq ready\n"))
+    } catch {
+        err => run_status(.Err(std.text.show(err)))
     }
 }

@@ -2,7 +2,7 @@
 namespace falq
 
 /// `falq bench [DIR]`: in-process micro benchmarks (`git_summary` runs on `repo_dir`), then the macro ones.
-priv fn run_bench(repo_dir: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn run_bench(repo_dir: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let t_all = std.sys.Clock.wall().ns
     let ok_bench = try {
         let db = store.Store.open_memory()?
@@ -353,88 +353,10 @@ priv fn bench_sqlite(mut out: str) needs { std.sys.Fs, std.sys.Env, std.sys.Cloc
     let _ = res
 }
 
-priv layer BenchCodemodeTools: agent.ToolRunner {
-    fn execute(call: agent.ToolCall) -> str fails { agent.ToolError } {
-        if call.name == "read_file" {
-            return "{\"ok\":true,\"path\":\"a.blood\",\"lines\":42}"
-        }
-        "ok:${call.name}"
-    }
-}
-
-/// Macro 5: Code Mode — Cold JS spawn vs Warm CodemodePool vs Native Blood codemode_dag + catalog size.
-priv fn bench_codemode(mut out: str) needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
-    let steps: Vec<agent.CodemodeDagStep> = [
-        agent.CodemodeDagStep { id: "a", tool: "read_file", args_json: "{\"path\":\"a.blood\"}", extract_json_field: "path" },
-        agent.CodemodeDagStep { id: "b", tool: "read_file", args_json: "{\"path\":\"b.blood\"}", extract_json_field: "lines" },
-        agent.CodemodeDagStep { id: "c", tool: "glob", args_json: "{\"dir\":\".\"}" },
-        agent.CodemodeDagStep { id: "d", tool: "grep", args_json: "{\"pattern\":\"{{step.a}}\"}", depends_on: ["a", "b", "c"] },
-    ]
-    provide { BenchCodemodeTools, agent.NoopTurnControl } {
-        let n_dag: u64 = 200u64
-        let t_dag = now_ns()
-        for _ in 0u64..n_dag {
-            let _ = (try agent.run_codemode_dag(steps.view_of())).is_ok()
-        }
-        let dag_ns = elapsed_ns(t_dag) / n_dag
-
-        let cold_ns = 0u64
-        let warm_ns = 0u64
-        let rt_name = "none"
-        if (try agent.detect_js_runtime()) is .Ok(rt) {
-            rt_name = match rt.kind {
-                .QuickJs => "quickjs"
-                .Bun => "bun"
-                .Node => "node"
-            }
-            let req = agent.CodemodeJsRequest {
-                code: "const r = await tools.read_file({path:'a.blood'}); return JSON.parse(r).lines;",
-                timeout_ms: 5000u64,
-            }
-            let t_cold = now_ns()
-            let _ = (try agent.run_codemode_js(req)).is_ok()
-            cold_ns = elapsed_ns(t_cold)
-
-            let pool = agent.CodemodePool.new(2u64)
-            defer agent.CodemodePool.close(move pool)
-            // Warm up once before timing steady-state warm hits.
-            let _ = (try pool.run_js(req)).is_ok()
-            let n_warm: u64 = 20u64
-            let t_warm = now_ns()
-            for _ in 0u64..n_warm {
-                let _ = (try pool.run_js(req)).is_ok()
-            }
-            warm_ns = elapsed_ns(t_warm) / n_warm
-        }
-
-        let specs = agent.builtin_tool_specs()
-        let compact = agent.render_compact_tool_catalog(specs.view_of())
-        let raw_bytes: u64 = 0u64
-        for s in specs {
-            raw_bytes += s.name.len() + s.description.len() + s.params_json.len() + 32u64
-        }
-        let saved_pct = if raw_bytes > 0u64 && raw_bytes > compact.len() {
-            (raw_bytes - compact.len()) * 100u64 / raw_bytes
-        } else {
-            0u64
-        }
-
-        if cold_ns > 0u64 && warm_ns > 0u64 {
-            out.push("  [M5] CodeMode cold JS (${rt_name}):         ${cold_ns / 1000u64} us/op\n")
-            out.push("  [M5] CodeMode warm pool (${rt_name}):       ${warm_ns / 1000u64} us/op (speedup ${ratio2(cold_ns, warm_ns)}x)\n")
-            out.push("  [M5] CodeMode native DAG (4-step):      ${dag_ns / 1000u64} us/op (speedup ${ratio2(cold_ns, dag_ns)}x vs cold JS)\n")
-        } else {
-            out.push("  [M5] CodeMode native DAG (4-step):      ${dag_ns / 1000u64} us/op\n")
-        }
-        out.push("  [M5] Compact tool catalog (${specs.len()} tools):  ${compact.len()} B vs ${raw_bytes} B JSON (-${saved_pct}% tokens, 0 hidden)\n")
-    }
-}
-
-priv fn run_macro_benches() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+priv fn run_macro_benches() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
     let out = "BENCH_MACRO (temp WAL db, list_threads(20) reads for M2):\n"
     bench_vector_recall(mut out)
     bench_sqlite(mut out)
     bench_parallel_scaling(mut out)
-    bench_codemode(mut out)
     out
 }

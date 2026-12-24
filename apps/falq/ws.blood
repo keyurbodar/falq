@@ -119,17 +119,17 @@ pub fn WsPort.stop(p: WsPort) needs { std.sys.Net } {
 
 pub fn WsPort.close(move p: WsPort) needs { std.sys.Net } {
     let WsPort { inbox, jobs, waker, jwt_exps, lagged } = move p
-    std.sync.Channel.close_drain<WsCommand>(move inbox, |move c: WsCommand| { discard_command(move c) })
+    std.sync.Channel.close_drain<WsCommand>(move inbox, { move c => discard_command(move c) })
     std.sync.Channel.release<WsJob>(move jobs)
     std.sync.Shared.release_mutex<NotedExps>(move jwt_exps)
     std.sync.Shared.release_atomic<bool>(move lagged)
-    std.sync.Shared.release_mutex_with<Option<std.sys.Waker>>(move waker, |move held: Option<std.sys.Waker>| {
+    std.sync.Shared.release_mutex_with<Option<std.sys.Waker>>(move waker, { move held =>
         if move held is .Some(w) { w.release() }
     })
 }
 
 priv fn WsPort.wake(p: WsPort) {
-    std.sync.Shared.with_mutex<Option<std.sys.Waker>, ()>(p.waker, |mut held: Option<std.sys.Waker>| {
+    std.sync.Shared.with_mutex<Option<std.sys.Waker>, ()>(p.waker, { mut held =>
         if held is .Some(w) { w.wake() }
     })
 }
@@ -401,7 +401,7 @@ pub fn run_ws_loop(
     let poll = std.sys.Poll.open()?
     defer { std.sys.Poll.close(mut poll) ?? () }
     let waker = poll.waker(std.sys.Token { raw: TOKEN_WAKER })?
-    std.sync.Shared.with_mutex<Option<std.sys.Waker>, ()>(port.waker, |mut held: Option<std.sys.Waker>| {
+    std.sync.Shared.with_mutex<Option<std.sys.Waker>, ()>(port.waker, { mut held =>
         if move std.mem.replace(mut held, .Some(waker.share())) is .Some(old) { old.release() }
     })
     waker.release()
@@ -555,7 +555,7 @@ priv fn WsTable.deliver(mut t: WsTable, f: agent.LiveFrame) {
 priv fn WsPeer.resync(mut p: WsPeer, hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>) {
     for topic in p.channels.keys() {
         let last = p.channels.get_cloned_str(topic) ?? 0u64
-        let missed = std.sync.Shared.with_mutex<agent.EventHubState, agent.Catchup>(hub, |mut st: agent.EventHubState| -> agent.Catchup {
+        let missed = std.sync.Shared.with_mutex<agent.EventHubState, agent.Catchup>(hub, { mut st =>
             st.catch_up(topic, last, "")
         })
         for f in missed.frames.view_of() {
@@ -733,7 +733,7 @@ priv fn rpc_call(
             fail jsonrpc.RpcError.new(RPC_BUSY, "too many subscriptions on this connection")
         }
         let live_only = p.offset is .None && p.channel == agent.APP_EVENTS_TOPIC
-        let missed = std.sync.Shared.with_mutex<agent.EventHubState, agent.Catchup>(hub, |mut st: agent.EventHubState| -> agent.Catchup {
+        let missed = std.sync.Shared.with_mutex<agent.EventHubState, agent.Catchup>(hub, { mut st =>
             st.catch_up(p.channel, p.offset ?? 0u64, p.epoch)
         })
         peer.channels.insert(p.channel.clone(), missed.offset)
@@ -769,6 +769,10 @@ priv fn rpc_call(
             fail jsonrpc.RpcError.new(RPC_BUSY, "too many turns are waiting")
         }
         return RpcAnswer {}
+    }
+    if req.method_eq("session.snapshot") {
+        let p = req.decode_params<ThreadParams>()?
+        return RpcAnswer { reply: .Some(result_message<ThreadSessionReply>(reply_to, FalqApi.get_thread_session(p.thread_id))) }
     }
     if req.method_eq("chat.abort") {
         let p = req.decode_params<ThreadParams>()?

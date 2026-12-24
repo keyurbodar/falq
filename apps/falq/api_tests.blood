@@ -25,7 +25,7 @@ test "FalqApi serves threads, durable /send idempotency, machines+JWT, routines,
         let db = store.Store.open_memory()?
         let shared = std.sync.Shared.new_mutex<store.Store>(move db)
         defer {
-            std.sync.Shared.release_mutex_with<store.Store>(move shared, |move s: store.Store| {
+            std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s =>
                 s.close()
             })
         }
@@ -36,7 +36,7 @@ test "FalqApi serves threads, durable /send idempotency, machines+JWT, routines,
         let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new()?)
         defer {
             provide { pty.PtySys, std.os.Libc } {
-                std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, |move t: agent.TerminalHubState| {
+                std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, { move t =>
                     t.close_all()
                 })
             }
@@ -48,7 +48,7 @@ test "FalqApi serves threads, durable /send idempotency, machines+JWT, routines,
         let cell = fx.to_cell()
         defer { FalqRuntime.close_cell(move cell) }
         provide { pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.AcpSessions.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}) } {
-            provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents, cell), FalqApi.App } {
+            provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents, cell), FalqApi.App, FalqEdge } {
                 provide { http.Call.Loopback } {
             let h_resp = http.Call.execute(http.ClientRequest.get("http://local/api/v1/health"))?
             assert h_resp.status == 200u16
@@ -178,7 +178,7 @@ test "FalqApi serves 3-tier memory, lazy MCP gateway, plugins, plugin-scoped vau
         let db = store.Store.open_memory()?
         let shared = std.sync.Shared.new_mutex<store.Store>(move db)
         defer {
-            std.sync.Shared.release_mutex_with<store.Store>(move shared, |move s: store.Store| {
+            std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s =>
                 s.close()
             })
         }
@@ -189,7 +189,7 @@ test "FalqApi serves 3-tier memory, lazy MCP gateway, plugins, plugin-scoped vau
         let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new()?)
         defer {
             provide { pty.PtySys, std.os.Libc } {
-                std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, |move t: agent.TerminalHubState| {
+                std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, { move t =>
                     t.close_all()
                 })
             }
@@ -201,7 +201,7 @@ test "FalqApi serves 3-tier memory, lazy MCP gateway, plugins, plugin-scoped vau
         let cell = fx.to_cell()
         defer { FalqRuntime.close_cell(move cell) }
         provide { pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.AcpSessions.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}) } {
-            provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents, cell), FalqApi.App } {
+            provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents, cell), FalqApi.App, FalqEdge } {
                 provide { http.Call.Loopback } {
             let _ = http.Call.execute(http.ClientRequest.post("http://local/api/v1/memory/core").with_json(store.CoreMemoryBlock {
                 key: "persona",
@@ -287,7 +287,7 @@ test "Phase R1-R4: Auth/GCRA middleware (401/200/429), VT100 terminal hub, subag
         let db = store.Store.open_memory()?
         let shared = std.sync.Shared.new_mutex<store.Store>(move db)
         defer {
-            std.sync.Shared.release_mutex_with<store.Store>(move shared, |move s: store.Store| {
+            std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s =>
                 s.close()
             })
         }
@@ -298,7 +298,7 @@ test "Phase R1-R4: Auth/GCRA middleware (401/200/429), VT100 terminal hub, subag
         let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new()?)
         defer {
             provide { pty.PtySys, std.os.Libc } {
-                std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, |move t: agent.TerminalHubState| {
+                std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, { move t =>
                     t.close_all()
                 })
             }
@@ -316,7 +316,7 @@ test "Phase R1-R4: Auth/GCRA middleware (401/200/429), VT100 terminal hub, subag
         let access_key = "falq-secret-key"
 
         provide { pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.Memory(http.SseHubConfig {}), agent.LiveFanout.None, agent.NodeTunnel.None, agent.AcpSessions.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}) } {
-            provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents, cell), FalqApi.App } {
+            provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents, cell), FalqApi.App, FalqEdge } {
                 provide { WsAcceptor.None, http.Exchange.FromApp, FalqExchange(access_key, jsec, lim, hub, m) } {
                     let srv = http.TestServer.new()?
                     let h_open = srv.call(http.TestReq.get("/api/v1/health"))
@@ -447,7 +447,7 @@ priv layer CountingLlm(calls: std.sync.Shared<std.sync.Atomic<u64>>): agent.Llm 
         let _ = model
         let _ = system_prompt
         let _ = messages
-        let n = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(calls, |a: std.sync.Atomic<u64>| -> u64 {
+        let n = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(calls, { a =>
             a.fetch_add(1u64, std.sync.Ordering.Relaxed) + 1u64
         })
         agent.LlmReply {
@@ -464,7 +464,7 @@ test "DBOS-grade SqliteStepStore replays memoized steps on crash recovery with z
         let db = store.Store.open_memory()?
         let shared = std.sync.Shared.new_mutex<store.Store>(move db)
         defer {
-            std.sync.Shared.release_mutex_with<store.Store>(move shared, |move s: store.Store| {
+            std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s =>
                 s.close()
             })
         }
@@ -487,7 +487,7 @@ test "DBOS-grade SqliteStepStore replays memoized steps on crash recovery with z
             let r2 = agent.run_turn_durable(req, "wf-crash-1", empty_hist.view_of())?
             assert r2.text == "durable-step-reply-1"
         }
-        let total_calls = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(calls, |a: std.sync.Atomic<u64>| -> u64 {
+        let total_calls = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(calls, { a =>
             a.load(std.sync.Ordering.Relaxed)
         })
         assert total_calls == 1u64
@@ -513,7 +513,7 @@ priv fn EdgeFixture.open() -> EdgeFixture needs { std.sys.Fs, std.sys.Random, st
     let subagents_raw = agent.SubagentHubState.new(2u64)?
     let db_raw = try { store.Store.open_memory()? } catch { _ => fail std.sys.IoError { kind: .Invalid, path: "store" } }
     let db = std.sync.Shared.new_mutex<store.Store>(move db_raw)
-    errdefer { std.sync.Shared.release_mutex_with<store.Store>(move db, |move s: store.Store| { s.close() }) }
+    errdefer { std.sync.Shared.release_mutex_with<store.Store>(move db, { move s => s.close() }) }
     let hub = std.sync.Shared.new_mutex<agent.EventHubState>(move hub_raw)
     errdefer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
     let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(move terms_raw)
@@ -537,24 +537,179 @@ priv fn EdgeFixture.open() -> EdgeFixture needs { std.sys.Fs, std.sys.Random, st
 priv fn EdgeFixture.close(move f: EdgeFixture) needs { std.sys.Fs, std.sys.Process, pty.PtySys, std.os.Libc } {
     let EdgeFixture { db, hub, terms, subagents, limiter, cell, m } = move f
     FalqRuntime.close_cell(move cell)
-    std.sync.Shared.release_mutex_with<store.Store>(move db, |move s: store.Store| { s.close() })
+    std.sync.Shared.release_mutex_with<store.Store>(move db, { move s => s.close() })
     std.sync.Shared.release_mutex<agent.EventHubState>(move hub)
-    std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, |move t: agent.TerminalHubState| { t.close_all() })
+    std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, { move t => t.close_all() })
     std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents)
     std.sync.Shared.release_mutex<ratelimit.Limiter>(move limiter)
     FalqMetrics.close(move m)
 }
 
-test "every route that touches SQLite, disk or git runs on the worker pool, and the calls that unblock a turn do not" {
-    let inline_ops = [
-        "health", "stats", "commands", "steer_turn", "abort_turn", "confirm_turn", "answer_question", "answer_secret",
-        "mint_machine_token", "list_subagents", "cancel_subagent",
-    ]
-    let on_reactor: Vec<str> = []
+test "every API route runs on a worker, and exactly the calls that unblock a turn take the control lane" {
+    let control: Vec<str> = []
     for ep in FalqApi.contract().endpoints {
-        if !(ep.body_plan is .Worker { .. }) { on_reactor.push(ep.operation.clone()) }
+        assert ep.body_plan is .Worker { .. }
+        if is_control_route(ep.method, ep.path) { control.push(ep.operation.clone()) }
     }
-    assert std.text.join(on_reactor, " ") == std.text.join(inline_ops.to_vec(), " ")
+    control.sort()
+    let want = CONTROL_OPERATIONS.to_vec()
+    want.sort()
+    assert std.text.join(control, " ") == std.text.join(want, " ")
+}
+
+priv fn read_file(path: str) -> str needs { std.sys.Fs } {
+    if read_disk_text(path) is .Text { text } { text.clone() } else { "" }
+}
+
+test "undo refuses, and restores nothing, while another turn is writing one of the files" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        let fx = FalqRuntime.from_cell(f.cell)
+        defer { FalqRuntime.close(move fx) }
+        let td = std.r#test.TempDir.with_prefix("falq-undo-lease")?
+        defer { let _ = try td.close() }
+        let paths = ["${td.path()}/a.txt", "${td.path()}/b.txt"]
+        for p in paths {
+            std.sys.write_text(p, "after")?
+            std.sync.Shared.with_mutex<store.Store, ()>(f.db) { mut s =>
+                assert (try s.save_checkpoint(store.CheckpointRow { id: "cp:${p}", thread_id: "t1", turn_id: "turn:old", path: p.clone(), before_content: "before", created_at: 1i64 })).is_ok()
+            }
+        }
+        let _ = guard_begin_file_write(fx, "turn:busy", "write", file_key(paths[1]))?
+        let refused = undo_turn_files(fx, "turn:old")
+        assert !refused.ok && refused.restored_files == 0u64 && !refused.error.is_empty()
+        assert read_file(paths[0]) == "after" && read_file(paths[1]) == "after"
+
+        guard_finish_file_write(fx, "turn:busy", file_key(paths[1]), .None)
+        let done = undo_turn_files(fx, "turn:old")
+        assert done.ok && done.restored_files == 2u64
+        assert read_file(paths[0]) == "before" && read_file(paths[1]) == "before"
+        // The undo keeps no lease.
+        let _ = guard_begin_file_write(fx, "turn:next", "write", file_key(paths[0]))?
+    }
+}
+
+test "git runs for the API without the repository's hooks or a changed environment" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-git")?
+        defer { let _ = try td.close() }
+        let repo = "${td.path()}/repo"
+        assert run_git_argv(["init", "-q", repo.clone()]).ok
+        assert run_git_argv(["-C", repo.clone(), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "one"]).ok
+        let ran = "${td.path()}/hook-ran"
+        let hook = "${repo}/.git/hooks/post-checkout"
+        std.sys.write_text(hook, "#!/bin/sh\ntouch '${ran}'\n")?
+        assert std.sys.Process.run_status(std.sys.Command { program: "chmod", args: ["+x", hook.clone()], cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 0u64 })?.status is .Code { code: 0u8 }
+        assert run_git_argv(["-C", repo.clone(), "worktree", "add", "-b", "side", "--", "${td.path()}/side"]).ok
+        assert std.sys.Fs.exists("${td.path()}/side/.git")? && !std.sys.Fs.exists(ran)?
+        // A `GIT_DIR` in the server's environment would point git at another repository.
+        assert run_git_argv(["-C", repo.clone(), "rev-parse", "--verify", "side"], ["PATH=/usr/bin:/bin", "GIT_DIR=/nonexistent"]).ok
+    }
+}
+
+test "a project's config wins over the user's, and `$$FALQ_CONFIG` over both" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-config")?
+        defer { let _ = try td.close() }
+        for dir in ["home", "proj"] {
+            std.sys.Fs.make_dir_all("${td.path()}/${dir}/.falq")?
+            std.sys.write_text("${td.path()}/${dir}/.falq/config.toml", "[models]\ndefault = \"p/${dir}\"\n")?
+        }
+        let named = "${td.path()}/named.toml"
+        std.sys.write_text(named, "[models]\ndefault = \"p/named\"\n")?
+        let vars = [("HOME", "${td.path()}/home"), ("PWD", "${td.path()}/proj")]
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from(vars)?) } {
+            assert cli_load_config() is .Some(cfg) && cfg.agent.default_model == "p/proj"
+        }
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "${td.path()}/home"), ("PWD", "${td.path()}/proj"), ("FALQ_CONFIG", named)])?) } {
+            assert cli_load_config() is .Some(cfg) && cfg.agent.default_model == "p/named"
+        }
+    }
+}
+
+priv const OAUTH_META: str = "{\"issuer\":\"https://auth.test\",\"authorization_endpoint\":\"https://auth.test/authorize\",\"token_endpoint\":\"https://auth.test/token\",\"code_challenge_methods_supported\":[\"S256\"]}"
+
+test "an MCP login comes back without a bearer token, works once, and seals its token in the vault" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        let td = std.r#test.TempDir.with_prefix("falq-oauth")?
+        defer { let _ = try td.close() }
+        let mcp_path = "${td.path()}/mcp.json"
+        std.sys.write_text(mcp_path, "{\"mcpServers\":{\"web\":{\"url\":\"https://mcp.test/mcp\",\"oauth_client_id\":\"falq\"},\"cmd\":{\"command\":\"true\"}}}")?
+        let key = store.derive_master_key_32("oauth-test")
+        let stub = http.ClientStubConfig {}
+            .with_route(http.StubRoute.text(.Get, .Url { url: "https://mcp.test/.well-known/oauth-protected-resource" }, 200u16, "{\"authorization_servers\":[\"https://auth.test\"]}"))
+            .with_route(http.StubRoute.text(.Get, .Url { url: "https://auth.test/.well-known/oauth-authorization-server" }, 200u16, OAUTH_META))
+            .with_route(http.StubRoute.text(.Post, .Url { url: "https://auth.test/token" }, 200u16, "{\"access_token\":\"at-1\",\"refresh_token\":\"rt-1\",\"expires_in\":60}"))
+        let env = std.sys.EnvMap.from([("HOME", td.path())])?
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(stub),
+            FalqApiLive(f.db, key, EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
+            FalqOAuthLogins(f.cell, key, mcp_path, env, "https://falq.test", http.ClientFetchConfig {}),
+            FalqApi.App, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            OAuthCallbackGate(f.limiter, f.m),
+        } {
+            let srv = http.TestServer.new()?
+            let start = "/api/v1/mcp/web/oauth/start"
+            assert srv.call(http.TestReq.post(start).json(McpOAuthStartBody {})).status == 401u16
+            let begun = srv.call(http.TestReq.post(start).json(McpOAuthStartBody {}).bearer(EDGE_KEY)).json<McpOAuthStartReply>()?
+            assert begun.ok && begun.state.len() == 43u64
+            assert begun.authorize_url.contains("redirect_uri=https%3A%2F%2Ffalq.test%2Fapi%2Fv1%2Fmcp%2Fweb%2Foauth%2Fcallback")
+            for name in ["cmd", "nope"] {
+                assert !srv.call(http.TestReq.post("/api/v1/mcp/${name}/oauth/start").json(McpOAuthStartBody {}).bearer(EDGE_KEY)).json<McpOAuthStartReply>()?.ok
+            }
+
+            let back = "/api/v1/mcp/web/oauth/callback"
+            assert !srv.get("${back}?code=c1&state=forged").json<OkReply>()?.ok
+            assert srv.get("${back}?code=c1&state=${begun.state}").json<OkReply>()?.ok
+            assert !srv.get("${back}?code=c1&state=${begun.state}").json<OkReply>()?.ok
+            let sealed = open_secret(f.db, key.view_of(), agent.mcp_oauth_vault_key("web"))
+            assert std.json.decode<agent.McpOAuthToken>(sealed.value)?.access_token == "at-1"
+
+            // A login started for one server cannot finish as another's.
+            let again = srv.call(http.TestReq.post(start).json(McpOAuthStartBody {}).bearer(EDGE_KEY)).json<McpOAuthStartReply>()?
+            assert !srv.get("/api/v1/mcp/cmd/oauth/callback?code=c1&state=${again.state}").json<OkReply>()?.ok
+            // Only the callback is open.
+            assert srv.get("/api/v1/mcp/web/oauth/start").status != 200u16
+            assert srv.get("/api/v1/threads").status == 401u16
+        }
+    }
+}
+
+test "commands of ACP agents run in the terminal hub and report their output and exit code" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        provide { HubAcpTerminals(f.terms) } {
+            let long = ""
+            for i in 0u64..600u64 { long.push("word${i} ") }
+            let runs: Vec<(str, Vec<str>, str, i64)> = [
+                ("echo one; echo two >&2; exit 7", [], "one\ntwo", 7i64),
+                ("printf", ["%s|", "it's", "a b", "$$HOME"], "it's|a b|$$HOME|", 0i64),
+                ("test '${long}' = '${long}' && echo same", [], "same", 0i64),
+                ("sh", ["-c", "kill -TERM $$$$"], "Terminated", -15i64),
+            ]
+            for (command, args, want, code) in runs {
+                let id = agent.AcpTerminalBridge.create(command, args.view_of(), "/tmp").ok() ?? ""
+                assert !id.is_empty()
+                assert (agent.AcpTerminalBridge.wait_for_exit(id, 10_000u64).ok() ?? 999i64) == code
+                let (text, cut, exit) = agent.AcpTerminalBridge.output(id).ok() ?? ("no output", true, .None)
+                assert text.trim() == want
+                assert !cut && exit == .Some(code)
+                assert agent.AcpTerminalBridge.release(id).is_ok() && agent.AcpTerminalBridge.output(id).is_err()
+            }
+            let slow = agent.AcpTerminalBridge.create("sleep", ["30"], "/tmp").ok() ?? ""
+            assert agent.AcpTerminalBridge.wait_for_exit(slow, 50u64).is_err()
+            assert agent.AcpTerminalBridge.kill(slow).is_ok()
+            assert (agent.AcpTerminalBridge.wait_for_exit(slow, 5_000u64).ok() ?? 0i64) < 0i64
+            assert agent.AcpTerminalBridge.release(slow).is_ok() && agent.AcpTerminalBridge.kill(slow).is_err()
+        }
+    }
 }
 
 /// A signed delivery of `body` to webhook `id`, the way GitHub sends it.

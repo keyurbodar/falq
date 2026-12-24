@@ -1,0 +1,252 @@
+/// ACP sessions that follow whatever models, modes, and config options a scripted agent offers.
+namespace agent
+
+/// An ACP agent whose settings live in shell variables. It logs every line it reads to `$1`, and
+/// each answer reports its pid and current settings.
+priv const MOCK_DYN_ACP: str = r##"
+say() { printf '%s\n' "$1"; }
+req_id() { rest=${1#*\"id\":}; printf '%s' "${rest%%[,\}]*}"; }
+val() { rest=${1#*\"$2\":\"}; printf '%s' "${rest%%\"*}"; }
+update() { say "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"dyn-1\",\"update\":$1}}"; }
+opts() { printf '%s' "[{\"id\":\"model\",\"name\":\"Model\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":\"$model\",\"options\":[{\"value\":\"small\",\"name\":\"Small\"},{\"value\":\"big\",\"name\":\"Big\"}]},{\"id\":\"thought_level\",\"name\":\"Thinking\",\"category\":\"thought_level\",\"type\":\"select\",\"currentValue\":\"$thought\",\"options\":[{\"group\":\"levels\",\"name\":\"Levels\",\"options\":[{\"value\":\"low\",\"name\":\"Low\"},{\"value\":\"high\",\"name\":\"High\"},{\"value\":\"max\",\"name\":\"Max\"}]}]}]"; }
+answer() {
+  update "{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"pid=$$ model=$model mode=$mode thought=$thought\"}}"
+  say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\"}}"
+}
+ask() {
+  say "{\"jsonrpc\":\"2.0\",\"id\":\"$1\",\"method\":\"$2\",\"params\":$3}"
+  IFS= read -r reply
+  printf '%s => %s\n' "$1" "$reply" >> "$log"
+}
+log="$1"
+model=small
+thought=low
+mode=default
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$log"
+  id=$(req_id "$line")
+  case "$line" in
+    *'"method":"initialize"'*)
+      say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":false,\"promptCapabilities\":{\"image\":true,\"embeddedContext\":true}}}}" ;;
+    *'"method":"session/new"'*)
+      say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"dyn-1\",\"modes\":{\"currentModeId\":\"default\",\"availableModes\":[{\"id\":\"default\",\"name\":\"Default\"},{\"id\":\"plan\",\"name\":\"Plan\"}]},\"configOptions\":$(opts)}}" ;;
+    *'"method":"session/set_config_option"'*)
+      case "$(val "$line" configId)" in
+        model) model=$(val "$line" value) ;;
+        thought_level) thought=$(val "$line" value) ;;
+      esac
+      say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"configOptions\":$(opts)}}" ;;
+    *'"method":"session/set_mode"'*)
+      mode=$(val "$line" modeId)
+      say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
+    *'"method":"session/prompt"'*updates*)
+      update '{"sessionUpdate":"plan","entries":[{"content":"write tests","priority":"high","status":"in_progress"}]}'
+      update '{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"review","description":"Review code"}]}'
+      mode=plan
+      update '{"sessionUpdate":"current_mode_update","currentModeId":"plan"}'
+      thought=max
+      update "{\"sessionUpdate\":\"config_option_update\",\"configOptions\":$(opts)}"
+      answer ;;
+    *'"method":"session/prompt"'*fscheck*)
+      ask fs-1 fs/read_text_file "{\"sessionId\":\"dyn-1\",\"path\":\"$PWD/notes.txt\",\"line\":2,\"limit\":1}"
+      ask fs-2 fs/read_text_file "{\"sessionId\":\"dyn-1\",\"path\":\"$PWD/../outside.txt\"}"
+      ask fs-3 fs/write_text_file "{\"sessionId\":\"dyn-1\",\"path\":\"$PWD/out/new.txt\",\"content\":\"written\"}"
+      ask fs-4 fs/write_text_file "{\"sessionId\":\"dyn-1\",\"path\":\"$PWD/../evil.txt\",\"content\":\"bad\"}"
+      ask fs-5 fs/read_text_file "{\"sessionId\":\"dyn-1\",\"path\":\"$PWD/link/etc/passwd\"}"
+      ask fs-6 fs/read_text_file "{\"sessionId\":\"dyn-1\",\"path\":\"notes.txt\"}"
+      answer ;;
+    *'"method":"session/prompt"'*)
+      answer ;;
+  esac
+done
+"##
+
+priv layer DynSink: EventSink {
+    fn emit(_ev: Event) {}
+}
+
+/// Approves or denies every confirmation, counting how many were asked.
+priv layer DynConfirm(allow: bool, asked: std.sync.Shared<std.sync.Mutex<Vec<str>>>): TurnControl {
+    fn is_cancelled() -> bool { false }
+    fn drain_steer() -> Vec<str> { [] }
+    fn request_confirm(_call_id: str, tool: str, _args_json: str) -> bool {
+        std.sync.Shared.with_mutex<Vec<str>, ()>(asked, { mut v => v.push(tool.clone()) })
+        allow
+    }
+}
+
+priv fn dyn_turn(dir: str, prompt: str) -> AcpTurnRequest {
+    AcpTurnRequest {
+        thread_id: "thr-dyn",
+        harness: "dyn",
+        launch: StdioLaunch { program: "/bin/sh", args: ["-c", MOCK_DYN_ACP, "mock-acp", "${dir}/agent.log"], cwd: dir.clone() },
+        prompt: prompt.clone(),
+        timeout_ms: 20000u64,
+    }
+}
+
+priv fn dyn_count(hay: str, needle: str) -> u64 { hay.split(needle).len() - 1u64 }
+
+priv fn dyn_pid(text: str) -> str { text.split(" ")[0].clone() }
+
+/// The client's reply to the agent request `id`, as the mock logged it.
+priv fn dyn_reply(log: str, id: str) -> str {
+    for line in log.lines() {
+        if line.starts_with("${id} => ") {
+            return line.clone()
+        }
+    }
+    ""
+}
+
+priv fn dyn_snapshot(pool: std.sync.Shared<std.sync.Mutex<AcpPoolState>>) -> AcpSessionSnapshot {
+    let snap = std.sync.Shared.with_mutex<AcpPoolState, Option<AcpSessionSnapshot>>(pool, { mut p => p.snapshot("thr-dyn", "dyn") })
+    snap ?? AcpSessionSnapshot { session_id: "" }
+}
+
+test "a warm ACP session switches model, mode, and config options without respawning" {
+    let pool = std.sync.Shared.new_mutex<AcpPoolState>(AcpPoolState.new())
+    provide { std.sys.Host } {
+        defer std.sync.Shared.release_mutex_with<AcpPoolState>(move pool, { move p => p.close_all() })
+        let td = std.r#test.TempDir.with_prefix("falq-acp-dyn")?
+        defer { td.close() ?? () }
+        let log_path = "${td.path()}/agent.log"
+        provide { DynSink, TurnAbort.None, NoopTurnControl, AcpSessionPool(pool) } {
+            let first = run_acp_turn(dyn_turn(td.path(), "hello"))?
+            assert first.provider_session_id == "dyn-1"
+            assert first.text.ends_with("model=small mode=default thought=low")
+            assert dyn_count(std.sys.Fs.read_text(log_path)?, "session/set_") == 0u64
+            let snap = dyn_snapshot(pool)
+            assert snap.model == "small" && snap.mode == "default" && snap.supports_images
+            assert snap.available_modes == ["default", "plan"]
+
+            // A display name picks its value; an unknown option and an unoffered value are left alone.
+            let req = dyn_turn(td.path(), "hello")
+            req.model = "Big"
+            req.interaction_mode = "plan"
+            req.config_overrides.insert("thought_level", "high")
+            req.config_overrides.insert("no_such_option", "x")
+            let second = run_acp_turn(req)?
+            assert dyn_pid(second.text) == dyn_pid(first.text)
+            assert second.text.ends_with("model=big mode=plan thought=high")
+            let log = std.sys.Fs.read_text(log_path)?
+            assert dyn_count(log, "session/set_config_option") == 2u64
+            assert dyn_count(log, "session/set_mode") == 1u64
+            assert log.contains("\"configId\":\"model\",\"value\":\"big\"")
+            assert log.contains("\"configId\":\"thought_level\",\"value\":\"high\"")
+            assert log.contains("\"modeId\":\"plan\"")
+            assert !log.contains("no_such_option")
+            let synced = dyn_snapshot(pool)
+            assert synced.model == "big" && synced.mode == "plan"
+            assert synced.config_options_json.contains("\"current_value\":\"high\"")
+
+            // Nothing differs any more, so the next turn sends no settings at all.
+            let ultra = req.clone()
+            ultra.config_overrides.insert("thought_level", "ultra")
+            let third = run_acp_turn(ultra)?
+            assert dyn_pid(third.text) == dyn_pid(first.text)
+            assert third.text.ends_with("model=big mode=plan thought=high")
+            assert dyn_count(std.sys.Fs.read_text(log_path)?, "session/set_") == 3u64
+        }
+    }
+}
+
+test "attachments reach session/prompt as ACP image, resource, and resource_link blocks" {
+    provide { std.sys.Host, DynSink, TurnAbort.None, NoopTurnControl, AcpSessions.None } {
+        let td = std.r#test.TempDir.with_prefix("falq-acp-dyn")?
+        defer { td.close() ?? () }
+        let req = dyn_turn(td.path(), "look")
+        req.attachments = [
+            Attachment { blob_id: "b1", mime_type: "image/png", base64_data: "iVBORw0KGgo=" },
+            Attachment { blob_id: "b2", mime_type: "application/pdf", filename: "a.pdf", base64_data: "JVBERi0=" },
+            Attachment { blob_id: "b3", mime_type: "text/plain", filename: "big.txt" },
+        ]
+        let _ = run_acp_turn(req)?
+        let log = std.sys.Fs.read_text("${td.path()}/agent.log")?
+        assert log.contains(
+            "\"prompt\":[{\"type\":\"text\",\"text\":\"look\"},{\"type\":\"image\",\"data\":\"iVBORw0KGgo=\",\"mimeType\":\"image/png\"},{\"type\":\"resource\",\"resource\":{\"uri\":\"blob://b2\",\"mimeType\":\"application/pdf\",\"blob\":\"JVBERi0=\"}},{\"type\":\"resource_link\",\"uri\":\"blob://b3\",\"name\":\"big.txt\",\"mimeType\":\"text/plain\"}]",
+        )
+    }
+}
+
+test "plan, mode, config option, and command updates refresh the session snapshot" {
+    let pool = std.sync.Shared.new_mutex<AcpPoolState>(AcpPoolState.new())
+    provide { std.sys.Host } {
+        defer std.sync.Shared.release_mutex_with<AcpPoolState>(move pool, { move p => p.close_all() })
+        let td = std.r#test.TempDir.with_prefix("falq-acp-dyn")?
+        defer { td.close() ?? () }
+        provide { DynSink, TurnAbort.None, NoopTurnControl, AcpSessionPool(pool) } {
+            let out = run_acp_turn(dyn_turn(td.path(), "updates"))?
+            assert out.text.ends_with("mode=plan thought=max")
+            let snap = dyn_snapshot(pool)
+            assert snap.session_id == "dyn-1"
+            assert snap.mode == "plan"
+            assert snap.plan_json.contains("\"content\":\"write tests\"")
+            assert snap.commands_json.contains("\"name\":\"review\"")
+            assert snap.config_options_json.contains("\"current_value\":\"max\"")
+
+            // The agent already said it is in plan mode at max thinking, so asking for that sends nothing.
+            let req = dyn_turn(td.path(), "hello")
+            req.interaction_mode = "plan"
+            req.config_overrides.insert("thought_level", "Max")
+            let again = run_acp_turn(req)?
+            assert dyn_pid(again.text) == dyn_pid(out.text)
+            assert dyn_count(std.sys.Fs.read_text("${td.path()}/agent.log")?, "session/set_") == 0u64
+        }
+        let none = std.sync.Shared.with_mutex<AcpPoolState, Option<AcpSessionSnapshot>>(pool, { mut p => p.snapshot("thr-dyn", "other") })
+        assert none is .None
+    }
+}
+
+test "the agent reads and writes files inside the session directory only, and writes need approval" {
+    let asked = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex<Vec<str>>(move asked)
+    provide { std.sys.Host, DynSink, TurnAbort.None, AcpSessions.None } {
+        let td = std.r#test.TempDir.with_prefix("falq-acp-dyn")?
+        defer { td.close() ?? () }
+        let dir = td.path()
+        let log_path = "${dir}/agent.log"
+        std.sys.Fs.write_atomic("${dir}/notes.txt", b"one\ntwo\nthree\n")?
+        let _ = run_bash("ln -s / '${dir}/link'", "", 5000u64)?
+
+        let approved = dyn_turn(dir, "fscheck")
+        approved.auto_approve = true
+        let _ = provide { NoopTurnControl } { run_acp_turn(approved)? }
+        let log = std.sys.Fs.read_text(log_path)?
+        assert log.contains("\"readTextFile\":true,\"writeTextFile\":true")
+        assert dyn_reply(log, "fs-1").contains("\"result\":{\"content\":\"two\"}")
+        assert dyn_reply(log, "fs-2").contains("outside the session directory")
+        assert dyn_reply(log, "fs-3").contains("\"result\":null")
+        assert std.sys.Fs.read_text("${dir}/out/new.txt")? == "written"
+        assert dyn_reply(log, "fs-4").contains("outside the session directory")
+        assert dyn_reply(log, "fs-5").contains("symlink")
+        assert dyn_reply(log, "fs-6").contains("\"content\":\"one\\ntwo\\nthree\\n\"")
+
+        // Without approval nobody is asked and the write is refused; interactively a human decides.
+        std.sys.Fs.write_atomic(log_path, b"")?
+        std.sys.Fs.write_atomic("${dir}/out/new.txt", b"old")?
+        let _ = provide { NoopTurnControl } { run_acp_turn(dyn_turn(dir, "fscheck"))? }
+        assert dyn_reply(std.sys.Fs.read_text(log_path)?, "fs-3").contains("write refused")
+        assert std.sys.Fs.read_text("${dir}/out/new.txt")? == "old"
+
+        let interactive = dyn_turn(dir, "fscheck")
+        interactive.interactive_confirm = true
+        let _ = provide { DynConfirm(false, asked) } { run_acp_turn(interactive)? }
+        assert std.sys.Fs.read_text("${dir}/out/new.txt")? == "old"
+        let _ = provide { DynConfirm(true, asked) } { run_acp_turn(interactive)? }
+        assert std.sys.Fs.read_text("${dir}/out/new.txt")? == "written"
+        let tools = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(asked, { mut v => std.mem.take(mut v) })
+        assert tools == ["fs/write_text_file", "fs/write_text_file"]
+
+        // With client fs turned off the capability is not advertised and every fs request is refused.
+        std.sys.Fs.write_atomic(log_path, b"")?
+        let closed = dyn_turn(dir, "fscheck")
+        closed.auto_approve = true
+        closed.allow_client_fs = false
+        let _ = provide { NoopTurnControl } { run_acp_turn(closed)? }
+        let off = std.sys.Fs.read_text(log_path)?
+        assert off.contains("\"readTextFile\":false,\"writeTextFile\":false")
+        assert dyn_reply(off, "fs-1").contains("-32601")
+        assert dyn_reply(off, "fs-3").contains("-32601")
+    }
+}

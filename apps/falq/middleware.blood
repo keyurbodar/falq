@@ -75,12 +75,15 @@ priv fn token_is_valid(token: str, access_key: str, jwt_secret: str) -> bool nee
         return true
     }
     let claims: Result<store.FalqTokenClaims, jwt.Error> = try store.verify_falq_jwt(token, jwt_secret, std.sys.Clock.wall().ns / 1000000000i64)
-    claims.is_ok()
+    if claims is .Ok(c) {
+        return c.scope != "node"
+    }
+    false
 }
 
 /// Whether a browser on another site is asking. Such a page can open a WebSocket to localhost, and with
 /// no access key configured nothing else would stop it.
-priv fn is_cross_origin(req: http.Request) -> bool {
+pub fn is_cross_origin(req: http.Request) -> bool {
     let origin = req.header("Origin") ?? return false
     let host = req.header("Host") ?? ""
     origin != "http://${host}" && origin != "https://${host}"
@@ -169,16 +172,19 @@ priv fn live_stream(
     .Sse { head: head, config: LIVE_SSE }
 }
 
-/// Whether `token` is the access key or a live JWT signed by this server.
+/// Whether `token` is the access key or a live non-node JWT signed by this server.
 pub fn token_authorizes(token: str, access_key: str, jwt_secret: str, now_sec: i64) -> bool {
     if token.is_empty() {
         return false
     }
-    if token == access_key {
+    if std.crypto.ct_eq(token, access_key) {
         return true
     }
     let vres: Result<store.FalqTokenClaims, jwt.Error> = try store.verify_falq_jwt(token, jwt_secret, now_sec)
-    vres.is_ok()
+    if vres is .Ok(c) {
+        return c.scope != "node"
+    }
+    false
 }
 
 pub layer FalqExchange(
@@ -215,14 +221,17 @@ pub layer FalqExchange(
             ROUTE_WS => if access_key.is_empty() && is_cross_origin(req) {
                 .Reply(http.Response.error_json(403u16, "forbidden", "cross-origin websocket"))
             } else {
-                let tok = request_token(req)
-                if !tok.is_empty() && !std.crypto.ct_eq(tok, access_key) {
-                    let claims: Result<store.FalqTokenClaims, jwt.Error> = try store.verify_falq_jwt(tok, jwt_secret, std.sys.Clock.wall().ns / 1000000000i64)
-                    if claims is .Ok(c) && c.exp > 0i64 {
-                        WsAcceptor.note_jwt_exp(std.text.show(meta.conn_id), c.exp)
+                let outcome = ws_upgrade(req)
+                if outcome is .Upgrade { .. } {
+                    let tok = request_token(req)
+                    if !tok.is_empty() && !std.crypto.ct_eq(tok, access_key) {
+                        let claims: Result<store.FalqTokenClaims, jwt.Error> = try store.verify_falq_jwt(tok, jwt_secret, std.sys.Clock.wall().ns / 1000000000i64)
+                        if claims is .Ok(c) && c.exp > 0i64 {
+                            WsAcceptor.note_jwt_exp(std.text.show(meta.conn_id), c.exp)
+                        }
                     }
                 }
-                ws_upgrade(req)
+                outcome
             }
             _ => http.Exchange.handle(meta, mut req, body)
         }

@@ -80,14 +80,10 @@ priv fn authorize_node(req: http.Request, jwt_secret: str, now_sec: i64) -> Resu
 /// token may also arrive as `?access_token=`. Node tokens are refused: a node must not get a shell here.
 priv fn terminal_authorized(req: http.Request, query_token: str, access_key: str, jwt_secret: str, now_sec: i64) -> bool {
     if access_key.is_empty() {
-        return true
+        return !is_cross_origin(req)
     }
     let header_token = request_token(req)
     let token = if header_token.is_empty() { query_token } else { header_token }
-    let claims: Result<store.FalqTokenClaims, jwt.Error> = try store.verify_falq_jwt(token, jwt_secret, now_sec)
-    if claims is .Ok(c) && c.scope == "node" {
-        return false
-    }
     token_authorizes(token, access_key, jwt_secret, now_sec)
 }
 

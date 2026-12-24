@@ -284,7 +284,8 @@ pub fn serve_falq(
         let mem_lane = std.sync.Channel.new<MemoryJob>(MEMORY_QUEUE_CAP)
         defer { std.sync.Channel.release<MemoryJob>(move mem_lane) }
         let mem_sink = std.sync.Channel.sink<MemoryJob>(mem_lane)
-        let fx = FalqRuntime.open(shared, hub, subagents, settings.jwt_secret, turn_workers, .Some(move mem_sink), settings.config, settings.db_path, settings.config_path)?
+        let home_dir = std.sys.Env.var("HOME") ?? ""
+        let fx = FalqRuntime.open(shared, hub, subagents, settings.jwt_secret, turn_workers, .Some(move mem_sink), settings.config, settings.db_path, settings.config_path, home_dir)?
         defer {
             fx.codemode_pool.shutdown()
             FalqRuntime.close(move fx)

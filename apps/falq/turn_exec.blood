@@ -21,9 +21,9 @@ pub linear struct FalqRuntime {
     pub codemode_pool: agent.CodemodePool
     pub file_guard: std.sync.Shared<std.sync.Mutex<durable.FileGuardState>>
     pub jwt_secret: str
-    pub config: store.Config
     pub config_shared: std.sync.Shared<std.sync.Mutex<store.Config>>
     pub config_path: str
+    pub home_dir: str
 }
 
 pub fn FalqRuntime.open(
@@ -36,6 +36,7 @@ pub fn FalqRuntime.open(
     config: store.Config = store.Config.default_config(),
     db_path: str = "",
     config_path: str = "",
+    home_dir: str = "",
 ) -> FalqRuntime needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
     let mem_sink = match move sink_opt {
         .Some(s) => move s
@@ -74,9 +75,9 @@ pub fn FalqRuntime.open(
         codemode_pool: agent.CodemodePool.new(),
         file_guard: std.sync.Shared.new_mutex<durable.FileGuardState>(durable.FileGuardState.new()),
         jwt_secret: jwt_secret.clone(),
-        config: config.clone(),
         config_shared: move config_shared,
         config_path: config_path.clone(),
+        home_dir: home_dir.clone(),
     }
 }
 
@@ -100,9 +101,9 @@ pub fn FalqRuntime.share(fx: FalqRuntime) -> FalqRuntime {
         codemode_pool: fx.codemode_pool.share(),
         file_guard: fx.file_guard.share(),
         jwt_secret: fx.jwt_secret.clone(),
-        config: fx.config.clone(),
         config_shared: fx.config_shared.share(),
         config_path: fx.config_path.clone(),
+        home_dir: fx.home_dir.clone(),
     }
 }
 
@@ -811,7 +812,7 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob) -> agent.TurnOutcome need
             }
         }
     }
-    let skills_idx = agent.render_skills_index(agent.discover_skills_in(cwd).view_of())
+    let skills_idx = agent.render_skills_index(agent.discover_skills_in(cwd, fx.home_dir).view_of())
     let skills_block = if skills_idx.is_empty() { "" } else { "\n\n${skills_idx}" }
     let req = agent.TurnRequest {
         thread_id: id.clone(),

@@ -17,10 +17,12 @@ pub layer FalqMcpInteraction(
     }
 }
 
-/// Reads configured MCP servers across global/project/explicit `mcp.json` layers.
-/// A missing file means none; a broken one is logged and ignored so startup never blocks.
+/// Reads configured MCP servers from user-global (`~/.falq/mcp.json`) and explicit `path`.
+/// Workspace-local `.mcp.json` / `.falq/mcp.json` are only loaded when `FALQ_TRUST_WORKSPACE_MCP=1`
+/// so untrusted cloned repositories cannot spawn commands or read vault secrets automatically.
 pub fn load_mcp_specs(path: str) -> Vec<(str, agent.McpServerSpec)> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
-    let cwd = std.sys.Env.var("PWD") ?? "."
+    let trust_ws = (std.sys.Env.var("FALQ_TRUST_WORKSPACE_MCP") ?? "") == "1"
+    let cwd = if trust_ws { std.sys.Env.var("PWD") ?? "." } else { "" }
     try {
         agent.discover_layered_mcp_configs(cwd, path)?
     } catch {

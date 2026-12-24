@@ -161,9 +161,10 @@ priv fn guard_begin_file_write(
     if path.is_empty() {
         return
     }
-    let disk_h = file_disk_hash(path)
+    let key = std.path.normalize(path)
     let res: Result<(), durable.FileConflictError> = std.sync.Shared.with_mutex<durable.FileGuardState, Result<(), durable.FileConflictError>>(fg) { mut g =>
-        try g.begin_write(turn_id, path, disk_h)
+        let disk_h = file_disk_hash(key)
+        try g.begin_write(turn_id, key, disk_h)
     }
     if res is .Err(err) {
         match err {
@@ -183,16 +184,17 @@ priv fn guard_finish_file_write(
     if path.is_empty() {
         return
     }
+    let key = std.path.normalize(path)
     if ok {
-        let new_h = file_disk_hash(path)
+        let new_h = file_disk_hash(key)
         std.sync.Shared.with_mutex<durable.FileGuardState, ()>(fg) { mut g =>
-            if (try g.commit_write(turn_id, path, new_h)) is .Err(_) {
-                g.abort_write(turn_id, path)
+            if (try g.commit_write(turn_id, key, new_h)) is .Err(_) {
+                g.abort_write(turn_id, key)
             }
         }
     } else {
         std.sync.Shared.with_mutex<durable.FileGuardState, ()>(fg) { mut g =>
-            g.abort_write(turn_id, path)
+            g.abort_write(turn_id, key)
         }
     }
 }
@@ -528,7 +530,7 @@ pub layer FalqServerTools(
             }
             let cwd = fx.current_config().agent.default_cwd
             let dir = if cwd.is_empty() { "." } else { cwd }
-            let doc = agent.read_skill_in(dir, "", args.name)?
+            let doc = agent.read_skill_in(dir, fx.home_dir, args.name)?
             return std.json.encode(doc)
         }
         if call.name == "manage_skill" {
@@ -554,9 +556,10 @@ pub layer FalqServerTools(
                 std.json.Bad { .. } => fail agent.ToolError { tool: "hashline_read", message: "invalid json args" }
             }
             let out = agent.run_hashline_read(args.path, args.start_line, args.limit)?
-            let h = file_disk_hash(args.path)
+            let key = std.path.normalize(args.path)
+            let h = file_disk_hash(key)
             std.sync.Shared.with_mutex<durable.FileGuardState, ()>(fx.file_guard) { mut g =>
-                g.record_read(job.turn_id, args.path, h)
+                g.record_read(job.turn_id, key, h)
             }
             return out
         }
@@ -586,9 +589,10 @@ pub layer FalqServerTools(
         if !is_remote && call.name == "read_file" {
             let out = agent.ToolRunner.execute(call)?
             if (try std.json.decode<FilePathToolArg>(call.args_json)) is .Ok(a) && !a.path.is_empty() {
+                let key = std.path.normalize(a.path)
                 let h = durable.content_hash64(out)
                 std.sync.Shared.with_mutex<durable.FileGuardState, ()>(fx.file_guard) { mut g =>
-                    g.record_read(job.turn_id, a.path, h)
+                    g.record_read(job.turn_id, key, h)
                 }
             }
             return out

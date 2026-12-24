@@ -87,7 +87,9 @@ priv fn path_allowed_by_root(root: str, path: str) -> bool {
     if root.is_empty() {
         return true
     }
-    path.starts_with(root)
+    let norm_root = std.path.normalize(root)
+    let norm_path = std.path.normalize(path)
+    norm_path == norm_root || norm_path.starts_with("${norm_root}/")
 }
 
 pub layer NodeApiLive(node_root: str): NodeApi needs { std.sys.Fs, std.sys.Process } {

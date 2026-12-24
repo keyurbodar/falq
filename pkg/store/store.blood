@@ -428,7 +428,7 @@ pub fn Store.list_events(mut s: Store, thread_id: str, limit: i64) -> Vec<EventR
     out
 }
 
-/// Returns events for `thread_id` with `seq > after_seq` in chronological order plus the max `seq` seen.
+/// Returns the newest `limit` events for `thread_id` with `seq > after_seq` in chronological order plus the max `seq` seen.
 pub fn Store.list_events_after_seq(
     mut s: Store,
     thread_id: str,
@@ -438,10 +438,10 @@ pub fn Store.list_events_after_seq(
     let lim: i64 = if limit <= 0i64 || limit > 500i64 { 200i64 } else { limit }
     let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), .Int(after_seq), .Int(lim)]
     let rs = s.db.query_params(
-        "SELECT seq, id, thread_id, author, text, created_at FROM session_events WHERE thread_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
+        "SELECT seq, id, thread_id, author, text, created_at FROM session_events WHERE thread_id = ? AND seq > ? ORDER BY seq DESC LIMIT ?",
         params.view_of(),
     )?
-    let out: Vec<EventRow> = Vec.with_capacity(rs.rows.len())
+    let rev: Vec<EventRow> = Vec.with_capacity(rs.rows.len())
     let max_seq = after_seq
     for r in rs.rows {
         let vals = r.vals.view_of()
@@ -449,13 +449,19 @@ pub fn Store.list_events_after_seq(
         if sq > max_seq {
             max_seq = sq
         }
-        out.push(EventRow {
+        rev.push(EventRow {
             id: val_text(vals[1]),
             thread_id: val_text(vals[2]),
             author: val_text(vals[3]),
             text: val_text(vals[4]),
             created_at: val_int(vals[5]),
         })
+    }
+    let out: Vec<EventRow> = Vec.with_capacity(rev.len())
+    let i = rev.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push(rev[i].clone())
     }
     (out, max_seq)
 }

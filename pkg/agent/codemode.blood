@@ -509,12 +509,18 @@ const GUEST_INIT_SCRIPT = new vm.Script(GUEST_INIT);
 const run = (id, p) => {
   const ctx = vm.createContext(Object.create(null), { codeGeneration: { strings: false, wasm: false } });
   let done = false;
+  let inFlight = 0;
   ctx.__callHost = (name, argsJson, onOk, onErr) => {
+    if (done) {
+      try { onErr('run already finished'); } catch (_) {}
+      return;
+    }
+    inFlight++;
     let parsed = {};
     try { parsed = JSON.parse(String(argsJson)); } catch (_) {}
     rpcCall('tool.call', { name: String(name), args: parsed }).then(
-      (v) => { try { onOk(typeof v === 'string' ? v : JSON.stringify(v)); } catch (_) {} },
-      (e) => { try { onErr(String((e && e.message) || e)); } catch (_) {} }
+      (v) => { inFlight = Math.max(0, inFlight - 1); try { onOk(typeof v === 'string' ? v : JSON.stringify(v)); } catch (_) {} },
+      (e) => { inFlight = Math.max(0, inFlight - 1); try { onErr(String((e && e.message) || e)); } catch (_) {} }
     );
   };
   ctx.__finishHost = (ok, payload) => {
@@ -522,7 +528,9 @@ const run = (id, p) => {
     done = true;
     if (ok) {
       try {
-        send({ jsonrpc: '2.0', id, result: JSON.parse(String(payload)) });
+        const res = JSON.parse(String(payload));
+        res.pending_calls = inFlight;
+        send({ jsonrpc: '2.0', id, result: res });
       } catch (e) {
         send({ jsonrpc: '2.0', id, error: { code: -32000, message: String(e) } });
       }
@@ -652,6 +660,7 @@ priv struct CodemodeRunWire {
     pub output: str = ""
     pub logs: Vec<str> = []
     pub store_json: str = "{}"
+    pub pending_calls: u64 = 0u64
 }
 
 priv fn probe_binary(cmd: str) -> Option<str> needs { std.sys.Process } {
@@ -694,14 +703,9 @@ priv fn build_runtime_path(program: str) -> str {
     if dir.is_empty() { CODEMODE_BASE_PATH.clone() } else { "${dir}:${CODEMODE_BASE_PATH}" }
 }
 
-/// Detects the best available JS engine in priority order: QuickJS (`qjs-ng`/`qjs`) -> `bun` -> `node`.
+/// Detects the best available hardened JS engine: `bun` -> `node` (with `--permission` when supported).
+/// Stock `qjs --module` is intentionally skipped because it exposes `import('os')` / `import('std')`.
 pub fn detect_js_runtime() -> CodemodeRuntimeInfo needs { std.sys.Process } fails { ToolError } {
-    if probe_binary("qjs-ng") is .Some(p) {
-        return CodemodeRuntimeInfo { kind: .QuickJs, program: p.clone(), path_env: build_runtime_path(p) }
-    }
-    if probe_binary("qjs") is .Some(p) {
-        return CodemodeRuntimeInfo { kind: .QuickJs, program: p.clone(), path_env: build_runtime_path(p) }
-    }
     if probe_binary("bun") is .Some(p) {
         return CodemodeRuntimeInfo { kind: .Bun, program: p.clone(), path_env: build_runtime_path(p) }
     }
@@ -709,7 +713,7 @@ pub fn detect_js_runtime() -> CodemodeRuntimeInfo needs { std.sys.Process } fail
         let perm = probe_node_permission(p)
         return CodemodeRuntimeInfo { kind: .Node, program: p.clone(), path_env: build_runtime_path(p), node_permission_flag: perm }
     }
-    fail codemode_error("code mode needs qjs, bun, or node on PATH; none is installed")
+    fail codemode_error("code mode needs bun or node on PATH; neither is installed")
 }
 
 /// The absolute path of the preferred JS runtime on PATH.
@@ -871,7 +875,8 @@ priv fn answer_tool_batch(
 }
 
 /// Turns the program's answer into a result, cutting output and logs to the byte cap.
-priv fn codemode_finish(raw: str, calls: Vec<CodemodeCallRecord>) -> CodemodeResult fails { ToolError } {
+/// Returns `(result, reusable)` where `reusable` is false if the guest left dangling in-flight calls.
+priv fn codemode_finish(raw: str, calls: Vec<CodemodeCallRecord>) -> (CodemodeResult, bool) fails { ToolError } {
     let wire = try {
         std.json.decode<CodemodeRunWire>(raw)?
     } catch {
@@ -898,14 +903,14 @@ priv fn codemode_finish(raw: str, calls: Vec<CodemodeCallRecord>) -> CodemodeRes
     } else {
         (wire.value_json.clone(), false)
     }
-    CodemodeResult {
+    (CodemodeResult {
         value_json: value_json,
         output: output,
         logs: logs,
         truncated: truncated || value_cut,
         calls: calls.clone(),
         store_json: wire.store_json.clone(),
-    }
+    }, wire.pending_calls == 0u64)
 }
 
 /// Sends the program and serves its tool calls (batching `Promise.all` read-only calls in parallel)
@@ -914,7 +919,7 @@ priv fn drive_codemode_js(
     mut rpc: StdioRpc,
     req: CodemodeJsRequest,
     budget_ms: u64,
-) -> CodemodeResult needs { std.tasks.Tasks, std.sys.Clock, ToolRunner, TurnControl } fails { ToolError } {
+) -> (CodemodeResult, bool) needs { std.tasks.Tasks, std.sys.Clock, ToolRunner, TurnControl } fails { ToolError } {
     let deadline = std.sys.Clock.now() + budget_ms * 1000000u64
     let run_id = try {
         rpc.request("run", codemode_run_params(req))?
@@ -938,7 +943,7 @@ priv fn drive_codemode_js(
                     let batch: Vec<DecodedToolRpc> = []
                     seq += 1u64
                     batch.push(decode_tool_rpc(request, seq))
-                    let early_done: Option<Result<CodemodeResult, ToolError>> = .None
+                    let early_done: Option<Result<(CodemodeResult, bool), ToolError>> = .None
                     // Drain all already-queued tool.call lines from the same Promise.all tick (0 ms wait).
                     loop {
                         match rpc.poll(0u64) {
@@ -968,7 +973,7 @@ priv fn drive_codemode_js(
                     answer_tool_batch(mut rpc, batch.view_of(), mut calls)
                     if early_done is .Some(res) {
                         match res {
-                            .Ok(r) => return r
+                            .Ok((r, _)) => return (r, false)
                             .Err(e) => fail e
                         }
                     }
@@ -996,10 +1001,10 @@ pub fn run_codemode_js(req: CodemodeJsRequest) -> CodemodeResult needs { std.tas
     let asked = if req.timeout_ms == 0u64 { DEFAULT_CODEMODE_TIMEOUT_MS } else { req.timeout_ms }
     let budget_ms = std.num.min<u64>(asked, MAX_CODEMODE_TIMEOUT_MS)
     let rpc = spawn_codemode_worker(rt)?
-    let ran: Result<CodemodeResult, ToolError> = try drive_codemode_js(mut rpc, req, budget_ms)
+    let ran: Result<(CodemodeResult, bool), ToolError> = try drive_codemode_js(mut rpc, req, budget_ms)
     StdioRpc.close(move rpc)
     match ran {
-        .Ok(r) => r
+        .Ok((r, _)) => r
         .Err(e) => fail e
     }
 }
@@ -1140,11 +1145,16 @@ pub fn CodemodePool.run_js(
     let asked = if req.timeout_ms == 0u64 { DEFAULT_CODEMODE_TIMEOUT_MS } else { req.timeout_ms }
     let budget_ms = std.num.min<u64>(asked, MAX_CODEMODE_TIMEOUT_MS)
     let worker = p.checkout()?
-    let ran: Result<CodemodeResult, ToolError> = try drive_codemode_js(mut worker.rpc, req, budget_ms)
+    let ran: Result<(CodemodeResult, bool), ToolError> = try drive_codemode_js(mut worker.rpc, req, budget_ms)
     match ran {
-        .Ok(r) => {
-            worker.runs += 1u64
-            p.checkin(move worker)
+        .Ok((r, reusable)) => {
+            if reusable {
+                worker.runs += 1u64
+                p.checkin(move worker)
+            } else {
+                let PooledWorker { rpc, .. } = move worker
+                StdioRpc.close(move rpc)
+            }
             r
         }
         .Err(e) => {

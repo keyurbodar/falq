@@ -290,13 +290,30 @@ priv fn run_git_argv(args: Vec<str>) -> OkReply needs { std.sys.Process } {
     }
 }
 
-pub fn resolve_vault_key_bytes() -> Vec<u8> needs { std.sys.Env } {
-    let seed = std.sys.Env.var("FALQ_VAULT_KEY") ?? "falq-dev-vault-key-change-in-prod"
-    store.derive_master_key_32(seed)
+priv fn random_secret_b64_32() -> str needs { std.sys.Random } {
+    let raw: Vec<u8> = std.sys.Random.bytes(32u64) catch {
+        _ => {
+            assert false
+            []
+        }
+    }
+    store.base64_encode(raw.view_of())
 }
 
-pub fn resolve_jwt_secret() -> str needs { std.sys.Env } {
-    std.sys.Env.var("FALQ_JWT_SECRET") ?? "falq-dev-jwt-hs256-secret-key-32b!"
+pub fn resolve_vault_key_bytes() -> Vec<u8> needs { std.sys.Env, std.sys.Random } {
+    let seed = std.sys.Env.var("FALQ_VAULT_KEY") ?? ""
+    if !seed.is_empty() {
+        return store.derive_master_key_32(seed)
+    }
+    store.derive_master_key_32(random_secret_b64_32())
+}
+
+pub fn resolve_jwt_secret() -> str needs { std.sys.Env, std.sys.Random } {
+    let secret = std.sys.Env.var("FALQ_JWT_SECRET") ?? ""
+    if !secret.is_empty() {
+        return secret
+    }
+    random_secret_b64_32()
 }
 
 priv fn find_turn(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>, op_id: str) -> Option<store.DurableTurnRow> needs { std.sys.Fs } {

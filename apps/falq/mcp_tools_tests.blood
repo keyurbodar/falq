@@ -73,9 +73,9 @@ test "the model finds an external MCP tool with mcp_tool_search and runs it with
         let job = agent.TurnJob { turn_id: "turn:t:mcp", thread_id: "t", op_id: "mcp", prompt: "weather in Oslo?" }
         let req = agent.TurnRequest { thread_id: "t", model: "", system_prompt: "", prompt: "weather in Oslo?" }
         let env_snap = std.sys.Env.snapshot()
-        provide { std.tasks.PoolTasks, agent.VaultSecrets(shared, key), http.Client.Stub(http.ClientStubConfig {}), http.Call.FromClient, http.SseHub.Memory(http.SseHubConfig {}), agent.LiveFanout.None, DiscoveringLlm, LocalTools, agent.SilentEventSink, agent.Embedder.None } {
+        provide { std.tasks.PoolTasks, agent.VaultSecrets(shared, key), http.Client.Stub(http.ClientStubConfig {}), http.Call.FromClient, http.SseHub.Memory(http.SseHubConfig {}), agent.LiveFanout.None, DiscoveringLlm, LocalTools, agent.SilentEventSink, agent.Embedder.None, WebTools.None } {
             provide { agent.McpToolsLive(state, env_snap) } {
-                provide { FalqServerTools(cell, job, false) } {
+                provide { FalqServerTools(cell, job, false, "") } {
                     let out = agent.run_turn(req, [])?
                     assert out.text == "Oslo: snow" && out.steps == 3u64
 
@@ -173,9 +173,9 @@ priv fn topic_text(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>, to
     out
 }
 
-/// Waits up to five seconds for `needle` on `topic`; the frames seen last.
-priv fn await_topic(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>, topic: str, needle: str) -> str needs { std.sys.Clock } {
-    for _ in 0u64..250u64 {
+/// Looks for `needle` on `topic` up to `tries` times, 20 ms apart; the frames seen last.
+priv fn await_topic(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>, topic: str, needle: str, tries: u64 = 250u64) -> str needs { std.sys.Clock } {
+    for _ in 0u64..tries {
         let text = topic_text(hub, topic)
         if text.contains(needle) {
             return text
@@ -183,6 +183,19 @@ priv fn await_topic(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>, t
         std.sys.Clock.sleep(std.time.millis(20i64))
     }
     topic_text(hub, topic)
+}
+
+/// Writes `path` whole, so no watcher sees half a file, until `needle` shows up among the app events: a
+/// watcher that was not up yet takes the first write for the file's old state.
+priv fn write_until(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>, path: str, text: str, needle: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    for round in 0u64..5u64 {
+        let _ = (try std.sys.Fs.write_atomic(path, "${text}${"\n".repeat(round)}")).is_ok()
+        let seen = await_topic(hub, agent.APP_EVENTS_TOPIC, needle, 50u64)
+        if seen.contains(needle) {
+            return seen
+        }
+    }
+    topic_text(hub, agent.APP_EVENTS_TOPIC)
 }
 
 priv fn turn_checkpoints(db: std.sync.Shared<std.sync.Mutex<store.Store>>, turn_id: str) -> Vec<store.CheckpointRow> needs { std.sys.Fs } {
@@ -208,12 +221,13 @@ test "file tools: a ranged read does not go stale, edits are checkpointed once, 
             agent.AcpSessions.None,
             agent.McpTools.None,
             agent.Embedder.None,
+            WebTools.None,
             IdleLlm,
             LocalTools,
             http.Client.Stub(http.ClientStubConfig {}),
             FalqApiLive(f.db, resolve_vault_key_bytes(), "jwt", f.hub, f.terms, f.subagents, f.cell),
         } {
-            provide { FalqServerTools(f.cell, job, false) } {
+            provide { FalqServerTools(f.cell, job, false, "") } {
                 assert run_tool("read_file", "{\"path\":\"${path}\",\"offset\":2,\"limit\":1}") == "    one()\n"
                 // The stamp covers the whole file, so the partial read above is not a stale one.
                 let diff = run_tool("edit_file", "{\"path\":\"${path}\",\"old_str\":\"one()\",\"new_str\":\"uno()\"}")
@@ -253,7 +267,7 @@ test "file tools: a ranged read does not go stale, edits are checkpointed once, 
 }
 
 test "file tools: generated files need an override, and secrets reach the model only as placeholders it cannot write back" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, LocalTools } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, LocalTools } {
         let td = std.r#test.TempDir.with_prefix("falq-guard-tools")?
         defer { td.close() ?? () }
         let f = ToolFixture.open()?
@@ -263,7 +277,7 @@ test "file tools: generated files need an override, and secrets reach the model 
         let env = "${td.path()}/app.env"
         std.sys.write_text(lock, "a = 1\n")?
         std.sys.write_text(env, "PORT=1\nKEY=${TEST_API_KEY}\n")?
-        provide { FalqServerTools(f.cell, job, false) } {
+        provide { FalqServerTools(f.cell, job, false, "") } {
             assert run_tool("edit_file", "{\"path\":\"${lock}\",\"old_str\":\"a = 1\",\"new_str\":\"a = 2\"}").contains("lockfile")
             assert run_tool("write_file", "{\"path\":\"${lock}\",\"content\":\"x\"}").contains("lockfile")
             assert turn_checkpoints(f.db, job.turn_id).is_empty() && std.sys.Fs.read_text(lock)? == "a = 1\n"
@@ -285,6 +299,114 @@ test "file tools: generated files need an override, and secrets reach the model 
             let diff = run_tool("edit_file", "{\"path\":\"${env}\",\"old_str\":\"PORT=1\",\"new_str\":\"PORT=2\"}")
             assert diff.contains("+PORT=2") && !diff.contains(TEST_API_KEY)
             assert std.sys.Fs.read_text(env)? == "PORT=2\nKEY=${TEST_API_KEY}\n"
+
+            // The live stream of the `bash` call above is as clean as its result.
+            let live = topic_text(f.hub, "thread:t")
+            assert live.contains("PORT=1") && live.contains("[REDACTED:openai_key:") && !live.contains(TEST_API_KEY)
+            let failed = run_tool("bash", "{\"command\":\"cat ${env} >&2; exit 3\"}")
+            assert failed.contains("[exit=3]") && failed.contains("[REDACTED:") && !failed.contains(TEST_API_KEY)
+            assert !topic_text(f.hub, "thread:t").contains(TEST_API_KEY)
+
+            // A script that takes the text apart has only placeholders to work with.
+            let reversed = run_tool("codemode", "{\"code\":\"const t = await tools.read_file({path: '${env}'}); return t.split('').reverse().join('');\"}")
+            assert !reversed.contains("3210zyxwv")
+            assert reversed.contains(":yek_ianepo:DETCADER[") || reversed.starts_with("error: ")
+        }
+        provide { FalqScriptTools(f.cell, job, false) } {
+            for (name, args) in [
+                ("read_file", "{\"path\":\"${env}\"}"),
+                ("hashline_read", "{\"path\":\"${env}\"}"),
+                ("bash", "{\"command\":\"cat ${env}\"}"),
+                ("grep", "{\"dir\":\"${td.path()}\",\"pattern\":\"KEY\"}"),
+            ] {
+                let out = run_tool(name, args)
+                assert out.contains("[REDACTED:openai_key:") && !out.contains(TEST_API_KEY)
+            }
+        }
+    }
+}
+
+priv fn check_web_tools() needs { agent.ToolRunner } {
+    assert run_tool("web_fetch", "{\"url\":\"http://127.0.0.1:9/\"}").contains("private or loopback")
+    assert run_tool("web_fetch", "{}") == "error: invalid json args: 'url' is required"
+    assert run_tool("web_search", "{\"query\":\" \"}") == "error: query is empty"
+    assert run_tool("mcp_tool_call", "{\"server\":\"x\",\"name\":\"y\"}").contains("no mcp server named 'x'")
+}
+
+test "redacting twice changes nothing, and JSON keeps its spelling unless it holds a secret" {
+    provide { std.sys.Host, std.tasks.PoolTasks, pty.PtySys, std.os.Libc } {
+        let f = ToolFixture.open()?
+        defer { f.close() }
+        let fx = FalqRuntime.from_cell(f.cell)
+        defer FalqRuntime.close(move fx)
+        let raw = "db=postgres://u:hunter22@h/x key=${TEST_API_KEY} other=http://a:pw12@b/"
+        let once = redact(fx, raw)
+        assert once.contains("u:[REDACTED:url_password:") && !once.contains("hunter22") && !once.contains(TEST_API_KEY)
+        assert redact(fx, once) == once
+        // So a password seen through a script is still recognized when it is written back.
+        assert overwritten_secret(fx, raw, redact(fx, once)) is .Some(_) && overwritten_secret(fx, raw, raw) is .None
+
+        for same in ["1.50", "{ \"a\": 1.0 }", "plain", "[1,\n 2]"] {
+            assert redact_json(fx, same) == same
+        }
+        // A scrubber that reads the escaped text takes the `n` of `\\n` for a part of the word.
+        let hidden = "{\"a\":\"x\\n${TEST_API_KEY}\"}"
+        assert redact(fx, hidden) == hidden && !redact_json(fx, hidden).contains(TEST_API_KEY)
+    }
+}
+
+test "a close but inexact edit applies, says which lines it took, and undoes from one checkpoint" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, LocalTools } {
+        let td = std.r#test.TempDir.with_prefix("falq-fuzzy")?
+        defer { td.close() ?? () }
+        let f = ToolFixture.open()?
+        defer { f.close() }
+        let job = agent.TurnJob { turn_id: "turn:t:fuzzy", thread_id: "t", op_id: "fuzzy", prompt: "" }
+        let path = "${td.path()}/a.txt"
+        let original = "start\n    let total = compute_sum(first, second)\n    report(total)\nend\n"
+        std.sys.write_text(path, original)?
+        let typo = "{\"path\":\"${path}\",\"old_str\":\"    let totals = compute_sum(first, second)\\n    report(total)\",\"new_str\":\"    report(0)\"}"
+        provide {
+            agent.NodeTunnel.None,
+            agent.AcpSessions.None,
+            IdleLlm,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), "jwt", f.hub, f.terms, f.subagents, f.cell),
+        } {
+            provide { FalqServerTools(f.cell, job, false, "") } {
+                let diff = run_tool("edit_file", typo)
+                assert diff.contains("+    report(0)") && diff.contains("warning: lines 2-3: old_text was not in the file")
+                assert std.sys.Fs.read_text(path)? == "start\n    report(0)\nend\n"
+                // Neither indent nor line end is right, so it matches by content and takes the file's indent.
+                let shifted = run_tool("edit_file", "{\"path\":\"${path}\",\"old_str\":\"report(0)  \\nend\",\"new_str\":\"report(1)\\nend\"}")
+                assert shifted.contains("warning: lines 2-3: ") && std.sys.Fs.read_text(path)? == "start\n    report(1)\nend\n"
+                let saved = turn_checkpoints(f.db, job.turn_id)
+                assert saved.len() == 1u64 && saved[0].before_content == original
+                assert run_tool("rewind", "{}").contains("restored 1 file") && std.sys.Fs.read_text(path)? == original
+
+                assert run_tool("edit_file", typo).contains("warning: lines 2-3: ")
+                assert turn_checkpoints(f.db, job.turn_id).len() == 1u64
+                let undone = FalqApi.undo_turn(job.turn_id)
+                assert undone.ok && undone.restored_files == 1u64 && std.sys.Fs.read_text(path)? == original
+            }
+        }
+    }
+}
+
+test "skills are read from and written to the turn's own directory" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, LocalTools } {
+        let td = std.r#test.TempDir.with_prefix("falq-skills")?
+        defer { td.close() ?? () }
+        let f = ToolFixture.open()?
+        defer { f.close() }
+        let job = agent.TurnJob { turn_id: "turn:t:skills", thread_id: "t", op_id: "skills", prompt: "" }
+        provide { FalqServerTools(f.cell, job, false, td.path()) } {
+            assert run_tool("manage_skill", "{\"name\":\"ship\",\"description\":\"d\",\"body\":\"tag it\"}") == "created skill ship"
+            assert std.sys.Fs.read_text("${td.path()}/.falq/skills/ship/SKILL.md")?.contains("tag it")
+            assert run_tool("read_skill", "{\"name\":\"ship\"}").contains("tag it")
+        }
+        provide { FalqServerTools(f.cell, job, false, "") } {
+            assert run_tool("read_skill", "{\"name\":\"ship\"}").contains("not found")
         }
     }
 }
@@ -296,15 +418,19 @@ test "web tools run on the server, refuse private addresses, and leave other MCP
         let cooldowns = open_search_cooldowns()?
         defer { close_search_cooldowns(move cooldowns) }
         let job = agent.TurnJob { turn_id: "turn:t:web", thread_id: "t", op_id: "web", prompt: "" }
-        provide { agent.McpTools.None, FalqWebTools(cooldowns, "", "") } {
+        provide { agent.McpTools.None, FalqWebToolsLive(cooldowns, "", "") } {
             // A remote thread's web tools do not go to its machine either.
             for is_remote in [false, true] {
-                provide { FalqServerTools(f.cell, job, is_remote) } {
+                provide { FalqServerTools(f.cell, job, is_remote, "") } { check_web_tools() }
+                provide { FalqScriptTools(f.cell, job, is_remote) } {
                     assert run_tool("web_fetch", "{\"url\":\"http://127.0.0.1:9/\"}").contains("private or loopback")
-                    assert run_tool("web_fetch", "{}") == "error: invalid json args: 'url' is required"
-                    assert run_tool("web_search", "{\"query\":\" \"}") == "error: query is empty"
-                    assert run_tool("mcp_tool_call", "{\"server\":\"x\",\"name\":\"y\"}").contains("no mcp server named 'x'")
                 }
+            }
+        }
+        // As the server still provides them.
+        provide { agent.McpTools.None, FalqWebTools(cooldowns, "", "") } {
+            provide { WebToolsOverMcp } {
+                provide { FalqServerTools(f.cell, job, false, "") } { check_web_tools() }
             }
         }
         let names: Vec<str> = []
@@ -324,7 +450,7 @@ priv fn pick_color(
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
     job: agent.TurnJob,
 ) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.SseHub, agent.LiveFanout, agent.ToolRunner, agent.McpTools, agent.Embedder } {
-    provide { FalqServerTools(cell, job, false) } {
+    provide { WebTools.None, FalqServerTools(cell, job, false, "") } {
         run_tool("mcp_tool_call", "{\"server\":\"asker\",\"name\":\"pick\"}")
     }
 }
@@ -371,6 +497,7 @@ test "an MCP elicitation becomes a question of the calling turn and gets the use
                 assert delivered && out == want
                 assert asked.len() > before.len() && asked.contains("question_requested") && asked.contains("[asker] Which color?") && asked.contains("[\"red\",\"blue\"]")
             }
+            assert std.sync.Shared.with_mutex<Map<u64, (str, str)>, u64>(fx.mcp_callers) { mut m => m.len() } == 0u64
             // With no turn behind the call there is nobody to ask, so the server gets a decline.
             assert agent.McpTools.call("asker", "pick", "{}")? == "got declined"
         }
@@ -416,15 +543,10 @@ test "config, dotfile and MCP edits apply live through the watchers" {
                     run_mcp_watcher(mcp_path, mcp, db, hub, key.view_of(), http.ClientFetchConfig {}, stop)
                 }
             }
-            std.sys.Clock.sleep(std.time.millis(100i64))
-            // Written whole, so no watcher sees half a file.
-            let _ = (try std.sys.Fs.write_atomic(source.path, "[models]\ndefault = \"openai/two\"\n")).is_ok()
-            let reloaded = await_topic(hub, agent.APP_EVENTS_TOPIC, "config_reloaded")
-            let _ = (try std.sys.Fs.write_atomic("${home}/.pi/agent/models.json", "{\"providers\":{\"p\":{\"models\":[{\"id\":\"m1\"}]}}}")).is_ok()
-            let models = await_topic(hub, agent.APP_EVENTS_TOPIC, "p/m1")
+            let reloaded = write_until(hub, source.path, "[models]\ndefault = \"openai/two\"\n", "config_reloaded")
+            let models = write_until(hub, "${home}/.pi/agent/models.json", "{\"providers\":{\"p\":{\"models\":[{\"id\":\"m1\"}]}}}", "p/m1")
             let dotfile = reload_falq_config(fx.config_path, fx.config_shared, hub)
-            let _ = (try std.sys.Fs.write_atomic(mcp_path, "{\"mcpServers\":{\"weather\":{\"command\":\"/bin/sh\",\"args\":[\"${td.path()}/server.sh\"]}}}")).is_ok()
-            let servers = await_topic(hub, agent.APP_EVENTS_TOPIC, "mcp_reloaded")
+            let servers = write_until(hub, mcp_path, "{\"mcpServers\":{\"weather\":{\"command\":\"/bin/sh\",\"args\":[\"${td.path()}/server.sh\"]}}}", "mcp_reloaded")
             std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop, { a => a.store(true, std.sync.Ordering.Release) })
             std.tasks.Task.join_ok(move t_cfg)
             std.tasks.Task.join_ok(move t_mcp)

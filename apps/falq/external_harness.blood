@@ -38,6 +38,8 @@ pub struct ExternalTurn {
     pub attachments: Vec<agent.Attachment> = []
     pub config_overrides: Map<str, str> = Map.new()
     pub config: store.Config = store.Config.default_config()
+    /// The environment captured at startup, for harnesses on this machine; see `FalqRuntime.base_child_env`.
+    pub base_env: Vec<str> = []
 }
 
 pub fn is_external_harness(harness: str, cfg: store.Config = store.Config.default_config()) -> bool {
@@ -53,17 +55,17 @@ pub fn run_external_turn(
     t: ExternalTurn,
     db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
-) -> agent.TurnOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.SseHub, agent.LiveFanout, agent.AcpSessions, agent.McpTools, agent.TurnControl, agent.NodeTunnel } fails { agent.LlmError } {
+) -> agent.TurnOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.SseHub, agent.LiveFanout, agent.AcpSessions, agent.McpTools, agent.TurnControl, agent.NodeTunnel, agent.AcpTerminalBridge } fails { agent.LlmError } {
     let session_id = if t.thread is .Some(row) { agent.get_provider_session(row.provider_session_ids_json, t.harness) ?? "" } else { "" }
     let is_remote = !t.machine_id.is_empty() && t.machine_id != "local"
     let full_access = t.thread is .Some(row) && row.runtime_mode == "full-access"
     let is_plan = t.interaction_mode == "plan"
     let resolved = t.config.resolve_harness(t.harness)
     let res = provide { agent.HubEventSink(t.thread_id.clone(), hub), SqliteTurnAbort(db_ref, t.op_id.clone()) } {
+        if is_remote {
+            require_remote_harness(t, resolved)?
+        }
         if agent.acp_launch_from_config(t.harness, t.cwd, t.config) is .Some(launch) {
-            if is_remote {
-                require_remote_harness(t, resolved)?
-            }
             let req = agent.AcpTurnRequest {
                 thread_id: t.thread_id.clone(),
                 harness: t.harness.clone(),
@@ -78,30 +80,32 @@ pub fn run_external_turn(
                 mcp_servers_json: if is_remote { "[]" } else { agent.McpTools.acp_servers_json() },
                 config_overrides: t.config_overrides.clone(),
                 attachments: t.attachments.clone(),
+                base_env: t.base_env.clone(),
             }
             if is_remote {
                 provide { TunnelProcTransport } { agent.run_remote_acp_turn(t.machine_id, req)? }
             } else {
-                agent.run_acp_turn(req)?
+                agent.run_acp_turn_with_terminals(req)?
             }
         } else {
             let prog = if resolved is .Some(h) && !h.command.is_empty() { h.command.clone() } else { "claude" }
             let extra = if resolved is .Some(h) { h.args.clone() } else { [] }
-            let env: Option<Vec<str>> = if resolved is .Some(h) { harness_env_entries(h.env) } else { .None }
-            agent.run_claude_cli(
-                agent.ClaudeRunRequest {
-                    prompt: t.prompt.clone(),
-                    session_id: session_id,
-                    cwd: t.cwd.clone(),
-                    model: t.model.clone(),
-                    program: prog,
-                    extra_args: extra,
-                    interaction_mode: if t.interaction_mode.is_empty() { "default" } else { t.interaction_mode.clone() },
-                    full_access: full_access,
-                    env: env,
-                },
-                resolved,
-            )?
+            let req = agent.ClaudeRunRequest {
+                prompt: t.prompt.clone(),
+                session_id: session_id,
+                cwd: t.cwd.clone(),
+                model: t.model.clone(),
+                program: prog,
+                extra_args: extra,
+                interaction_mode: if t.interaction_mode.is_empty() { "default" } else { t.interaction_mode.clone() },
+                full_access: full_access,
+                base_env: t.base_env.clone(),
+            }
+            if is_remote {
+                provide { TunnelProcTransport } { agent.run_remote_claude_cli(t.machine_id, req, resolved)? }
+            } else {
+                agent.run_claude_cli(req, resolved)?
+            }
         }
     }
     if !res.provider_session_id.is_empty() {
@@ -118,20 +122,6 @@ priv fn require_remote_harness(t: ExternalTurn, h: Option<store.HarnessConfig>) 
     if !agent.NodeTunnel.is_attached(t.machine_id) {
         fail agent.LlmError { status: 0u64, message: "machine '${t.machine_id}' is offline: harness '${t.harness}' needs its reverse tunnel" }
     }
-}
-
-/// `[harnesses.<id>.env]` as `KEY=VALUE` entries, or `.None` when it sets nothing.
-priv fn harness_env_entries(env: Map<str, str>) -> Option<Vec<str>> {
-    if env.is_empty() {
-        return .None
-    }
-    let pairs: Vec<str> = []
-    for k in env.keys_view() {
-        if env.lookup_str(k) is .Some(v) {
-            pairs.push("${k}=${v}")
-        }
-    }
-    .Some(pairs)
 }
 
 /// Stores the harness and its session on the thread. If the write fails the finished turn still

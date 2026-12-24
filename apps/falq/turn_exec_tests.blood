@@ -64,14 +64,14 @@ priv fn drain(fx: FalqRuntime) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys
 }
 
 /// A runtime that owns its state, on the database at `path`, or in memory when `path` is empty.
-priv fn test_runtime(path: str, config: store.Config = store.Config { agent: store.AgentConfig { max_subagents: 2u64 } }) -> FalqRuntime needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, bsqlite.Error, cache.Error } {
+priv fn test_runtime(path: str, config: store.Config = store.Config { agent: store.AgentConfig { max_subagents: 2u64 } }, config_path: str = "") -> FalqRuntime needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, bsqlite.Error, cache.Error } {
     let db = std.sync.Shared.new_mutex<store.Store>(if path.is_empty() { store.Store.open_memory()? } else { store.Store.open(path)? })
     defer { std.sync.Shared.release_mutex_with<store.Store>(move db) { move s => s.close() } }
     let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new()?)
     defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
     let subs = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(6u64)?)
     defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subs) }
-    FalqRuntime.open(db, hub, subs, "test-secret", 2u64, .None, config, path)?
+    FalqRuntime.open(db, hub, subs, "test-secret", 2u64, .None, config, path, config_path)?
 }
 
 priv fn add_thread(fx: FalqRuntime, id: str, cwd: str = ".", machine_id: str = "local", harness: str = "adk") needs { std.sys.Fs, std.sys.Clock } {
@@ -479,7 +479,7 @@ test "a local ACP turn gets its attachments and model, and feeds the live catalo
 }
 
 test "config overrides reach the ACP session" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.AcpSessions.None, agent.McpTools.None, agent.NoopTurnControl } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.AcpSessions.None, agent.McpTools.None, agent.NoopTurnControl, agent.AcpTerminalBridge.None } {
         let fx = test_runtime("", acp_config())?
         defer { FalqRuntime.close(move fx) }
         let overrides: Map<str, str> = Map.new()
@@ -515,6 +515,42 @@ priv fn relay_outbox(registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>, 
     envs
 }
 
+/// Runs `turns` of thread `t` while a loopback node is attached as [[PROC_MACHINE]]. Returns the environments of
+/// the processes it was asked to start, and what became of them.
+priv fn drain_on_loopback(
+    fx: FalqRuntime,
+    registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>,
+    terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
+    pool: std.sync.Shared<std.sync.Mutex<agent.AcpPoolState>>,
+    turns: Vec<(str, agent.TurnOptions)>,
+) -> (Vec<str>, LoopbackNodeLog) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, pty.PtySys, std.os.Libc } {
+    let outbox = std.sync.Channel.new<str>(1024u64)
+    defer std.sync.Channel.release<str>(move outbox)
+    let wire = std.sync.Channel.new<str>(1024u64)
+    defer std.sync.Channel.release<str>(move wire)
+    let sink = outbox.sink()
+    let attached = std.sync.Shared.with_mutex<TunnelRegistry, Option<(u64, Vec<OrphanedPty>)>>(registry, { mut r => r.attach(PROC_MACHINE, move sink) })
+    let (generation, _) = attached ?? (0u64, [])
+    scope {
+        let relay = fork { relay_outbox(registry, generation, outbox, wire) }
+        let node = fork { loopback_node(wire, registry, terms, generation, "/tmp") }
+        provide { TunnelNodeLive(registry, terms) } {
+            for (op, options) in turns {
+                let _ = queue_acp(fx, op, options)
+            }
+            let _ = drain_acp(fx, pool)
+            // Letting go of the session has to reach the node while the tunnel is still up.
+            provide { agent.AcpSessionPool(pool) } { agent.AcpSessions.close_thread("t") }
+            let until = std.sys.Clock.now() + 5_000_000_000u64
+            while std.sys.Clock.now() < until && !std.sync.Shared.with_mutex<TunnelRegistry, bool>(registry, { mut r => !r.send(PROC_MACHINE, 1u64, .Ping) }) {
+                std.sys.Clock.sleep(std.time.millis(5i64))
+            }
+        }
+        let _ = std.sync.Shared.with_mutex<TunnelRegistry, Option<Vec<OrphanedPty>>>(registry, { mut r => r.detach(PROC_MACHINE, generation) })
+        (std.tasks.Task.join_ok(move relay), std.tasks.Task.join_ok(move node))
+    }
+}
+
 test "a remote thread runs its ACP agent on the machine over the tunnel, keeps it warm, and ends it" {
     provide { std.sys.Host, std.tasks.PoolTasks, pty.PtySys, std.os.Libc } {
         let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new()?)
@@ -523,36 +559,11 @@ test "a remote thread runs its ACP agent on the machine over the tunnel, keeps i
         defer std.sync.Shared.release_mutex<TunnelRegistry>(move registry)
         let pool = std.sync.Shared.new_mutex<agent.AcpPoolState>(agent.AcpPoolState.new())
         defer { std.sync.Shared.release_mutex_with<agent.AcpPoolState>(move pool, { move p => p.close_all() }) }
-        let outbox = std.sync.Channel.new<str>(1024u64)
-        defer std.sync.Channel.release<str>(move outbox)
-        let wire = std.sync.Channel.new<str>(1024u64)
-        defer std.sync.Channel.release<str>(move wire)
         let fx = test_runtime("", acp_config())?
         defer { FalqRuntime.close(move fx) }
+        fx.base_child_env = ["HOME=/server-home"]
         add_thread(fx, "t", "/tmp", PROC_MACHINE, "mock")
-        let sink = outbox.sink()
-        let attached = std.sync.Shared.with_mutex<TunnelRegistry, Option<(u64, Vec<OrphanedPty>)>>(registry, { mut r => r.attach(PROC_MACHINE, move sink) })
-        let .Some((generation, _)) = attached else {
-            assert false
-            return
-        }
-        let (envs, log) = scope {
-            let relay = fork { relay_outbox(registry, generation, outbox, wire) }
-            let node = fork { loopback_node(wire, registry, terms, generation, "/tmp") }
-            provide { TunnelNodeLive(registry, terms) } {
-                let _ = queue_acp(fx, "one", agent.TurnOptions { model: "mock/big" })
-                let _ = queue_acp(fx, "two", agent.TurnOptions {})
-                let _ = drain_acp(fx, pool)
-                // Letting go of the session has to reach the node while the tunnel is still up.
-                provide { agent.AcpSessionPool(pool) } { agent.AcpSessions.close_thread("t") }
-                let until = std.sys.Clock.now() + 5_000_000_000u64
-                while std.sys.Clock.now() < until && !std.sync.Shared.with_mutex<TunnelRegistry, bool>(registry, { mut r => !r.send(PROC_MACHINE, 1u64, .Ping) }) {
-                    std.sys.Clock.sleep(std.time.millis(5i64))
-                }
-            }
-            let _ = std.sync.Shared.with_mutex<TunnelRegistry, Option<Vec<OrphanedPty>>>(registry, { mut r => r.detach(PROC_MACHINE, generation) })
-            (std.tasks.Task.join_ok(move relay), std.tasks.Task.join_ok(move node))
-        }
+        let (envs, log) = drain_on_loopback(fx, registry, terms, pool, [("one", agent.TurnOptions { model: "mock/big" }), ("two", agent.TurnOptions {})])
         let one = result_of(fx, "one")
         let two = result_of(fx, "two")
         assert one.starts_with("done: ") && one.contains("model=big")
@@ -565,6 +576,54 @@ test "a remote thread runs its ACP agent on the machine over the tunnel, keeps i
         assert queue_acp(fx, "three", agent.TurnOptions {})
         let _ = provide { TunnelNodeLive(registry, terms) } { drain_acp(fx, pool) }
         assert result_of(fx, "three").starts_with("failed: ") && result_of(fx, "three").contains("offline")
+    }
+}
+
+/// A Claude CLI that answers with its prompt and what it finds in its environment.
+priv const MOCK_CLAUDE: str = r##"#!/bin/sh
+prompt=$(cat)
+printf '{"type":"result","subtype":"success","is_error":false,"result":"claude got %s where=%s lang=%s","session_id":"cs-1"}\n' "$prompt" "$WHERE" "$LANG"
+"##
+
+priv fn write_program(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 493u32)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, text)?
+}
+
+test "a stream-json harness runs on the thread's machine, or here with the allowlisted environment" {
+    provide { std.sys.Host, std.tasks.PoolTasks, pty.PtySys, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("falq-claude")?
+        defer { td.close() ?? () }
+        let program = "${td.path()}/claude"
+        write_program(program, MOCK_CLAUDE)?
+        let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new()?)
+        defer std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, { move t => t.close_all() })
+        let registry = std.sync.Shared.new_mutex<TunnelRegistry>(TunnelRegistry.new()?)
+        defer std.sync.Shared.release_mutex<TunnelRegistry>(move registry)
+        let pool = std.sync.Shared.new_mutex<agent.AcpPoolState>(agent.AcpPoolState.new())
+        defer { std.sync.Shared.release_mutex_with<agent.AcpPoolState>(move pool, { move p => p.close_all() }) }
+        let env: Map<str, str> = Map.new()
+        env.insert("WHERE", "harness-env")
+        let cfg = store.Config.default_config()
+        cfg.harnesses.insert("mock", store.HarnessConfig { driver: "claude-stream-json", command: program, env: env })
+        let fx = test_runtime("", cfg)?
+        defer { FalqRuntime.close(move fx) }
+        fx.base_child_env = ["LANG=xx_YY", "FALQ_JWT_SECRET=hidden"]
+        add_thread(fx, "t", "/tmp", PROC_MACHINE, "mock")
+
+        let (envs, log) = drain_on_loopback(fx, registry, terms, pool, [("one", agent.TurnOptions {})])
+        assert result_of(fx, "one").starts_with("done: claude got hi ")
+        assert envs == ["WHERE=harness-env"] && log.spawned == 1u64
+
+        assert queue_acp(fx, "gone", agent.TurnOptions {})
+        let _ = provide { TunnelNodeLive(registry, terms) } { drain_acp(fx, pool) }
+        assert result_of(fx, "gone").contains("offline")
+
+        add_thread(fx, "t", "/tmp", "local", "mock")
+        assert queue_acp(fx, "here", agent.TurnOptions {})
+        let _ = provide { agent.NodeTunnel.None } { drain_acp(fx, pool) }
+        assert result_of(fx, "here") == "done: claude got hi where=harness-env lang=xx_YY"
     }
 }
 
@@ -629,8 +688,10 @@ test "an isolated subagent works in its own worktree, which stays only while it 
         let dirty = "${repo}/.falq/worktrees/sub-dirty"
         assert std.sys.Fs.read_text("${dirty}/new.txt")? == "x" && !std.sys.Fs.exists("${repo}/new.txt")?
         assert result_of(fx, "sub:dirty").contains("[Uncommitted work is in ${dirty} on branch falq/sub-dirty]")
+        // Nothing the repository configures gets to run.
+        assert worktree_git(repo, ["config", "core.fsmonitor", "touch ${repo}/monitor-ran; false"]).is_ok()
         // The worktrees do not show up as changes of the repository itself.
-        assert (worktree_git(repo, ["status", "--porcelain"]) is .Ok(st) && !st.contains(".falq/"))
+        assert (worktree_git(repo, ["status", "--porcelain"]) is .Ok(st) && !st.contains(".falq/") && !st.contains("monitor-ran"))
 
         let _ = start_subagent(fx, isolated_input("commits", "call bash {\"command\":\"git commit --quiet --allow-empty -m more\"}"), agent.TurnOptions {}, "", false)?
         assert drain_native(fx) == 1u64
@@ -643,6 +704,19 @@ test "an isolated subagent works in its own worktree, which stays only while it 
         assert drain_native(fx) == 1u64
         assert std.sys.Fs.read_text("${repo}/.falq/worktrees/own/mine.txt")? == "y"
         assert worktree_git("${repo}/.falq/worktrees/own", ["branch", "--show-current"]) == .Ok("falq/own")
+
+        // A repository reached through a symlink has the same worktrees under the same paths.
+        let links = std.r#test.TempDir.with_prefix("falq-wt-link")?
+        defer { links.close() ?? () }
+        let link = "${links.path()}/repo"
+        std.sys.Fs.symlink(repo, link)?
+        assert worktree_at("${link}/.falq/worktrees/own") == .Some(TurnWorktree { repo: repo.clone(), name: "own", origin: repo.clone() })
+        add_thread(fx, "linked", link)
+        let sub = isolated_input("through", "call write_file {\"path\":\"z.txt\",\"content\":\"z\"}")
+        sub.parent_thread_id = "linked"
+        let _ = start_subagent(fx, sub, agent.TurnOptions {}, "", false)?
+        assert drain_native(fx) == 1u64
+        assert result_of(fx, "sub:through").contains("[Uncommitted work is in ${repo}/.falq/worktrees/sub-through on branch")
     }
 }
 
@@ -654,10 +728,10 @@ test "isolation outside a repository fails the turn, and paths resolve against t
         let _ = start_subagent(fx, isolated_input("a/b", "x"), agent.TurnOptions {}, "", false)?
         assert drain_native(fx) == 1u64
         assert result_of(fx, "sub:a/b").contains("failed: cannot isolate this turn")
-    }
-    assert worktree_at("/r/.falq/worktrees/x") == .Some(TurnWorktree { repo: "/r", name: "x", origin: "/r" })
-    for cwd in ["/r", "/r/.falq/worktrees/", "/r/.falq/worktrees/x/src", "/r/.falq/worktrees/..", "/r/.falq/worktrees/-x"] {
-        assert worktree_at(cwd) is .None
+        assert worktree_at("/r/.falq/worktrees/x") == .Some(TurnWorktree { repo: "/r", name: "x", origin: "/r" })
+        for cwd in ["/r", "/r/.falq/worktrees/", "/r/.falq/worktrees/x/src", "/r/.falq/worktrees/..", "/r/.falq/worktrees/-x"] {
+            assert worktree_at(cwd) is .None
+        }
     }
     assert worktree_name("a-b") == "sub-a-b" && worktree_name("a/b") != worktree_name("a.b")
     for (tool, args, want) in [
@@ -670,5 +744,176 @@ test "isolation outside a repository fails the turn, and paths resolve against t
     ] {
         let once = root_tool_call(agent.ToolCall { id: "c", name: tool.clone(), args_json: args.clone() }, "/w")
         assert once.args_json == want && root_tool_call(once, "/w") == once
+    }
+}
+
+/// One model call: its system prompt and messages.
+priv struct SeenCall {
+    pub system: str
+    pub messages: Vec<agent.Message>
+}
+
+/// Records every call and answers `ok`.
+priv layer RecordingLlm(seen: std.sync.Shared<std.sync.Mutex<Vec<SeenCall>>>): agent.Llm {
+    fn complete(_model: str, system_prompt: str, messages: [agent.Message], _on_delta: agent.LlmDelta -> bool) -> agent.LlmReply fails { agent.LlmError } {
+        std.sync.Shared.with_mutex<Vec<SeenCall>, ()>(seen) { mut v => v.push(SeenCall { system: system_prompt.clone(), messages: messages.to_vec() }) }
+        agent.LlmReply { text: "ok", thinking: "", tool_calls: [], usage: agent.TokenUsage {} }
+    }
+}
+
+priv fn remember(fx: FalqRuntime, id: str, content: str) -> bool needs { std.sys.Fs } {
+    provide { agent.Embedder.None } { index_memory_record(fx.db, fx.vec_cache, MemoryRecordInput { id: id.clone(), content: content.clone() }) }
+}
+
+test "recalled memory rides on the turn's own prompt, so the system prompt stays the same between turns" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.AcpSessions.None, agent.McpTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig {}), LocalTools } {
+        let seen = std.sync.Shared.new_mutex<Vec<SeenCall>>([])
+        defer std.sync.Shared.release_mutex<Vec<SeenCall>>(move seen)
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        add_thread(fx, "t")
+        assert std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => (try s.set_core_memory(store.CoreMemoryBlock { key: "tone", content: "be brief", updated_at: 1i64 })).is_ok() }
+        provide { RecordingLlm(seen) } {
+            assert remember(fx, "m1", "falcon deploys on Fridays")
+            for (op, fact) in [("one", ""), ("two", "falcon listens on port 9000")] {
+                assert fact.is_empty() || remember(fx, "m2", fact)
+                assert submit_turn(fx, agent.TurnJob { turn_id: "turn:${op}", thread_id: "t", op_id: op.clone(), prompt: "falcon ${op}?" }) is .Queued
+                assert fx.turns.work_available({ job => execute_turn(fx, job) }) == 1u64
+            }
+        }
+        let calls = std.sync.Shared.with_mutex<Vec<SeenCall>, Vec<SeenCall>>(seen) { mut v => std.mem.take(mut v) }
+        assert calls.len() == 2u64
+        let first = calls[0].messages[calls[0].messages.len() - 1u64].content
+        let second = calls[1].messages[calls[1].messages.len() - 1u64].content
+        assert first.starts_with("falcon one?\n\n[Recalled Memory]\n") && first.contains("Fridays") && !first.contains("9000")
+        assert second.starts_with("falcon two?\n\n[Recalled Memory]\n") && second.contains("9000")
+
+        assert calls[0].system == calls[1].system
+        assert calls[0].system.contains("[Core Memory]") && !calls[0].system.contains("Recalled Memory")
+        // What was recalled for one turn is not part of the history the next one sends.
+        assert calls[1].messages.len() == 3u64 && calls[1].messages[0].content == "falcon one?"
+        assert texts(fx, "t") == "user=falcon one?|assistant=ok|user=falcon two?|assistant=ok"
+    }
+}
+
+priv fn add_plugin(fx: FalqRuntime, m: agent.PluginManifest) -> bool needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => (try s.upsert_plugin(store.PluginRow { id: m.id.clone(), manifest_json: std.json.encode(m) })).is_ok() }
+}
+
+test "the model is offered the enabled plugins' tools, and only built-in tools that can work in the turn" {
+    let body = "data: {\"choices\":[{\"delta\":{\"content\":\"from the wire\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+    let headers = http.ResponseHead.new(200u16).with_header("content-type", "text/event-stream")?.headers
+    let route = http.StubRoute.ok(.Post, .Exact { path: "/v1/chat/completions" }, 200u16, headers, std.bytes.of_str(body))
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.AcpSessions.None, agent.McpTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig.empty().with_route(route)), ScriptLlm, LocalTools } {
+        let cfg = store.Config.default_config()
+        cfg.agent.default_model = "main/kimi"
+        cfg.providers.insert("main", store.ProviderConfig { base_url: "https://main.test/v1", api_key: "k" })
+        let fx = test_runtime("", cfg, "/etc/falq.toml")?
+        defer { FalqRuntime.close(move fx) }
+        add_thread(fx, "t")
+        assert add_plugin(fx, agent.PluginManifest { id: "calc", name: "calc", tools: [agent.PluginToolDef { name: "add", command: "true" }] })
+        assert add_plugin(fx, agent.PluginManifest { id: "off", name: "off", enabled: false, tools: [agent.PluginToolDef { name: "x", command: "true" }] })
+
+        assert queue_turn(fx, "t", "hi") is .Queued
+        assert fx.turns.work_available({ job => execute_turn(fx, job) }) == 1u64
+        assert texts(fx, "t") == "user=hi|assistant=from the wire"
+
+        assert std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => (try s.upsert_mcp_tool(store.McpToolRow { id: "w/f", server: "w", name: "f", description: "" })).is_ok() }
+        let sub = delegate_input("sub", "look")
+        sub.parent_thread_id = "t"
+        let _ = start_subagent(fx, sub, agent.TurnOptions {}, "", false)?
+        assert fx.turns.work_available({ job => execute_turn(fx, job) }) == 1u64
+
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 2u64
+        assert sent[0].body is .Json { data }
+            && data.contains("\"plugin__calc__add\"") && !data.contains("plugin__off")
+            && data.contains("\"read_file\"") && data.contains("\"ask_user\"") && !data.contains("\"mcp_tool_call\"")
+        assert sent[1].body is .Json { data }
+            && data.contains("\"plugin__calc__add\"") && data.contains("\"mcp_tool_call\"") && !data.contains("\"ask_user\"")
+    }
+}
+
+test "plugins hear of the turn and its tools in order, with the startup environment and no secrets" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("falq-hooks")?
+        defer { td.close() ?? () }
+        let log = "${td.path()}/log"
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        fx.base_child_env = ["LANG=xx_YY", "FALQ_JWT_SECRET=hidden"]
+        let hook = "printf '%s %s\\n' \"$$LANG$$FALQ_JWT_SECRET\" \"$$FALQ_PAYLOAD\" >> ${log}"
+        assert add_plugin(fx, agent.PluginManifest {
+            id: "p",
+            name: "p",
+            entrypoint: hook,
+            hooks: ["before:turn", "before:tool", "after:tool", "after:turn"],
+            tools: [agent.PluginToolDef { name: "say", command: "echo \"$$LANG says ${TEST_API_KEY}\"" }],
+        })
+        assert queue_turn(fx, "t", "call plugin__p__say {\"key\":\"${TEST_API_KEY}\"}") is .Queued
+        assert drain(fx) == 1u64
+        assert texts(fx, "t").contains("assistant=echo:xx_YY says [REDACTED:openai_key:")
+
+        let lines = std.sys.Fs.read_text(log)?.trim().lines()
+        assert lines.len() == 4u64
+        for (i, event) in [(0u64, "before:turn"), (1u64, "before:tool"), (2u64, "after:tool"), (3u64, "after:turn")] {
+            assert lines[i].starts_with("xx_YY {\"event\":\"${event}\",\"thread_id\":\"t\",\"turn_id\":\"turn:t\"")
+            assert !lines[i].contains(TEST_API_KEY)
+        }
+        assert lines[1].contains("\"tool\":\"plugin__p__say\"") && lines[1].contains("[REDACTED:openai_key:")
+        assert lines[2].contains("\"ok\":true") && lines[2].contains("xx_YY says [REDACTED:openai_key:")
+    }
+}
+
+test "a replay that no longer matches its journal runs the step again and replaces it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        provide { SqliteStepStore(fx.db) } {
+            assert agent.StepStore.load_step_name("turn:t", 1i64) is .None
+            agent.StepStore.save_step("turn:t", 1i64, "other_tool", "stale")
+            assert agent.StepStore.load_step_name("turn:t", 1i64) == .Some("other_tool")
+        }
+        assert queue_turn(fx, "t", "call probe {}") is .Queued
+        assert drain(fx) == 1u64
+        assert texts(fx, "t").contains("assistant=echo:ran:c1")
+        provide { SqliteStepStore(fx.db) } {
+            assert agent.StepStore.load_step_name("turn:t", 1i64) == .Some("probe")
+            assert agent.StepStore.load_step("turn:t", 1i64) == .Some("ran:c1")
+        }
+    }
+}
+
+test "delegate_task passes on the model, harness, mode and isolation it was given" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cfg = acp_config()
+        cfg.agent.max_subagents = 8u64
+        let fx = test_runtime("", cfg)?
+        defer { FalqRuntime.close(move fx) }
+        let job = agent.TurnJob { turn_id: "turn:p", thread_id: "p", op_id: "p", prompt: "", options: agent.TurnOptions { model: "main/kimi" } }
+        for (id, extra, model, harness, mode, machine) in [
+            ("plain", "", "main/kimi", "", "default", "local"),
+            ("shared", ",\"isolation\":\"shared\",\"machine_id\":\"vps\"", "main/kimi", "", "default", "vps"),
+            ("own", ",\"isolation\":\"worktree\",\"model\":\"a/b\",\"interaction_mode\":\"plan\"", "a/b", "", "plan", WORKTREE_MACHINE),
+            ("ext", ",\"harness\":\"mock\"", "", "mock", "default", "local"),
+        ] {
+            let rec = run_delegate(fx, job, agent.parse_tool_args_object("delegate_task", "{\"task_id\":\"${id}\",\"prompt\":\"x\"${extra}}")?)?
+            assert rec.status == "running" && rec.parent_thread_id == "p"
+            let .Some(row) = turn_by_op(fx, "sub:${id}") else {
+                assert false
+                return
+            }
+            let o = decode_options(row.options_json)
+            assert o.model == model && o.harness == harness && o.interaction_mode == mode && o.machine_id == machine
+        }
+        for extra in [
+            "\"isolation\":\"worktree\",\"machine_id\":\"vps\"",
+            "\"isolation\":\"vm\"",
+            "\"interaction_mode\":\"yolo\"",
+            "\"harness\":\"nope\"",
+        ] {
+            assert (try run_delegate(fx, job, agent.parse_tool_args_object("delegate_task", "{\"task_id\":\"bad\",\"prompt\":\"x\",${extra}}")?)).is_err()
+        }
+        assert turn_by_op(fx, "sub:bad") is .None
     }
 }

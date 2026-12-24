@@ -243,7 +243,7 @@ pub layer NodeApiLive(node_root: str, child_env: Vec<str>): NodeApi needs { std.
                 name: body.name.clone(),
                 args_json: confine_tool_args(node_root, body.name, body.args_json)?,
             }
-            let out = provide { SanitizedProcess(child_env) } { agent.execute_agent_tool(call)? }
+            let out = provide { SanitizedProcess(child_env) } { agent.execute_agent_tool(call, child_env.clone())? }
             ToolExecReply { ok: true, output: out }
         } catch {
             ConfinementError { message } => ToolExecReply { ok: false, error: message }

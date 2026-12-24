@@ -1463,26 +1463,6 @@ pub layer FallbackLlm(endpoints: Vec<LlmEndpoint>): Llm needs { http.Client, std
     }
 }
 
-/// Same as `FallbackLlm`, but reads endpoints from a live shared mutex so `/config/reload`
-/// updates provider endpoints without restarting the server.
-pub layer DynamicFallbackLlm(endpoints: std.sync.Shared<std.sync.Mutex<Vec<LlmEndpoint>>>): Llm needs { http.Client, std.sys.Clock, McpTools } {
-    fn complete(model: str, system_prompt: str, messages: [Message], on_delta: LlmDelta -> bool) -> LlmReply fails { LlmError } {
-        let snap = std.sync.Shared.with_mutex<Vec<LlmEndpoint>, Vec<LlmEndpoint>>(endpoints, { mut eps => eps.clone() })
-        provide { ExtraToolSpecs.None } { fallback_complete(snap.view_of(), model, system_prompt, messages, "", on_delta)? }
-    }
-
-    fn complete_structured(
-        model: str,
-        system_prompt: str,
-        messages: [Message],
-        response_schema_json: str,
-        on_delta: LlmDelta -> bool,
-    ) -> LlmReply fails { LlmError } {
-        let snap = std.sync.Shared.with_mutex<Vec<LlmEndpoint>, Vec<LlmEndpoint>>(endpoints, { mut eps => eps.clone() })
-        provide { ExtraToolSpecs.None } { fallback_complete(snap.view_of(), model, system_prompt, messages, response_schema_json, on_delta)? }
-    }
-}
-
 /// Routes every call from the live config: a `<provider>/<model>` spec goes to that provider's own
 /// endpoint, key and wire format, and then down the configured fallback chain.
 pub layer ConfigFallbackLlm(

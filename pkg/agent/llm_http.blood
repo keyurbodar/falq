@@ -291,38 +291,6 @@ pub fn stream_with_extra_tools(
     fail LlmError { status: 0u64, message: "unreachable llm retry exit" }
 }
 
-priv fn emit_out(s: str) needs { std.sys.Stdio } {
-    try {
-        let _ = std.sys.Stdio.write_out(s)?
-    } catch {
-        std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("stdout write error")
-        }
-    }
-}
-
-pub layer StdoutEventSink: EventSink needs { std.sys.Stdio } {
-    fn emit(ev: Event) {
-        match ev {
-            .TextDelta { text } => emit_out(text)
-            .ThinkingDelta { .. } => {}
-            .StreamReset => emit_out("\n[retrying]\n")
-            .ToolStarted { call_id: _, name, args_json: _ } => emit_out("\n[tool:${name}] ")
-            .ToolOutputDelta { call_id: _, name: _, chunk, is_stderr: _ } => emit_out(chunk)
-            .ToolFinished { call_id: _, name: _, output: _, blocked } => {
-                if blocked {
-                    emit_out("(blocked)\n")
-                } else {
-                    emit_out("ok\n")
-                }
-            }
-            .TurnFinished { text: _, steps: _, usage: _ } => emit_out("\n")
-            .ConfirmRequested { call_id: _, tool, args_json: _ } => emit_out("\n[approval needed:${tool}]\n")
-            .TurnCancelled { steps: _ } => emit_out("\n[cancelled]\n")
-        }
-    }
-}
-
 pub layer SilentEventSink: EventSink {
     fn emit(ev: Event) {
         let _ = ev

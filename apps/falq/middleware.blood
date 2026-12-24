@@ -32,9 +32,9 @@ pub layer WsAcceptor.None: WsAcceptor {
 pub fn within_rate(limiter: std.sync.Shared<std.sync.Mutex<ratelimit.Limiter>>, m: FalqMetrics) -> bool needs { std.sys.Clock } {
     let wall = std.sys.Clock.wall().ns
     let now_ns = if wall > 0i64 { wall.to_u64() } else { 0u64 }
-    let allowed = std.sync.Shared.with_mutex<ratelimit.Limiter, bool>(limiter, |mut lim: ratelimit.Limiter| -> bool {
+    let allowed = std.sync.Shared.with_mutex<ratelimit.Limiter, bool>(limiter) { mut lim =>
         lim.allow(now_ns)
-    })
+    }
     if !allowed {
         m.rate_limited.inc()
     }

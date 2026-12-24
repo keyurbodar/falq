@@ -88,7 +88,7 @@ priv fn run_js(code: str, timeout_ms: u64) -> Result<CodemodeResult, ToolError> 
 
 /// True when neither bun nor node is installed, after checking that code mode then fails cleanly.
 priv fn js_missing() -> bool needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock, ToolRunner, TurnControl } {
-    if (try find_js_runtime()) is .Ok(_) {
+    if (try detect_js_runtime()) is .Ok(_) {
         return false
     }
     let ran = run_js("return 1;", 1000u64)
@@ -276,4 +276,78 @@ test "compact tool catalog keeps every tool visible at a fraction of JSON schema
     assert compact.contains("bash({command: string, cwd?: string, timeout_ms?: integer}): string")
     // Compact typed signatures must be meaningfully smaller than raw JSON schemas.
     assert compact.len() * 100u64 < raw_bytes * 65u64
+}
+
+priv fn catalog_of(n: u64, tag: str) -> Vec<CodemodeToolMeta> {
+    let out: Vec<CodemodeToolMeta> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out.push(CodemodeToolMeta { name: "${tag}_${i}", description: "Does thing ${i} with \"quotes\" and more words", signature: "${tag}_${i}({path: string}): string" })
+    }
+    out
+}
+
+test "a pooled worker keeps its catalog and gets a new one only when the tools change" {
+    provide { std.sys.Host, std.tasks.PoolTasks, CodemodeTools, NoopTurnControl } {
+        if js_missing() {
+            return
+        }
+        let pool = CodemodePool.new(1u64)
+        defer CodemodePool.close(move pool)
+        let code = "return ALL_TOOLS.length + ':' + ALL_TOOLS[0].name + ':' + Object.isFrozen(ALL_TOOLS);"
+        for tag in ["a", "a", "a", "b", "a"] {
+            let r = pool.run_js(CodemodeJsRequest { code: code.clone(), timeout_ms: 5000u64, catalog: catalog_of(3u64, tag) })?
+            assert r.value_json == "\"3:${tag}_0:true\""
+        }
+        let st = pool.stats()
+        assert st.catalog_encodes == 3u64 && st.catalog_hits == 2u64 && st.cold_spawns == 1u64
+        // An emptied catalog must not leave the previous tools visible.
+        let none = pool.run_js(CodemodeJsRequest { code: "return ALL_TOOLS.length;", timeout_ms: 5000u64 })?
+        assert none.value_json == "0"
+        // A replacement worker gets the pool's serialized copy without another encode.
+        let _ = pool.run_js(CodemodeJsRequest { code: code.clone(), timeout_ms: 5000u64, catalog: catalog_of(3u64, "a") })?
+        assert (try pool.run_js(CodemodeJsRequest { code: "throw new Error('x');", timeout_ms: 5000u64, catalog: catalog_of(3u64, "a") })).is_err()
+        let before = pool.stats().catalog_encodes
+        let fresh = pool.run_js(CodemodeJsRequest { code: code.clone(), timeout_ms: 5000u64, catalog: catalog_of(3u64, "a") })?
+        assert fresh.value_json == "\"3:a_0:true\"" && pool.stats().cold_spawns == 2u64
+        assert pool.stats().catalog_encodes == before
+    }
+}
+
+priv fn time_catalog_runs(pool: CodemodePool, even: Vec<CodemodeToolMeta>, odd: Vec<CodemodeToolMeta>) -> u64 needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock, ToolRunner, TurnControl } fails { ToolError } {
+    let start = std.sys.Clock.now()
+    for i in 0u64..20u64 {
+        let catalog = if i % 2u64 == 0u64 { even.clone() } else { odd.clone() }
+        let _ = pool.run_js(CodemodeJsRequest { code: "return 1;", timeout_ms: 5000u64, catalog: catalog })?
+    }
+    (std.sys.Clock.now() - start) / 20_000u64
+}
+
+test "warm runs with an unchanged catalog are faster than runs that must serialize it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, CodemodeTools, NoopTurnControl } {
+        if js_missing() {
+            return
+        }
+        let pool = CodemodePool.new(1u64)
+        defer CodemodePool.close(move pool)
+        let a = catalog_of(2000u64, "a")
+        let b = catalog_of(2000u64, "b")
+        let _ = time_catalog_runs(pool, a, a)?
+        let changing_us = time_catalog_runs(pool, a, b)?
+        let cached_us = time_catalog_runs(pool, a, a)?
+        std.sys.Stdio.eprintln("codemode warm run, 2000 tools: ${changing_us} us serializing, ${cached_us} us cached")
+        assert cached_us < changing_us
+    }
+}
+
+test "catalog_fingerprint sees every field and where its text sits" {
+    let one: Vec<CodemodeToolMeta> = [CodemodeToolMeta { name: "ab", description: "c", signature: "d" }]
+    let variants: Vec<CodemodeToolMeta> = [
+        CodemodeToolMeta { name: "a", description: "bc", signature: "d" },
+        CodemodeToolMeta { name: "ab", description: "cd", signature: "" },
+        CodemodeToolMeta { name: "ab", description: "c", signature: "e" },
+    ]
+    assert catalog_fingerprint(one.view_of()) == catalog_fingerprint(one.clone().view_of())
+    for i in 0u64..variants.len() {
+        assert catalog_fingerprint(one.view_of()) != catalog_fingerprint(variants.slice(i, i + 1u64).view_of())
+    }
 }

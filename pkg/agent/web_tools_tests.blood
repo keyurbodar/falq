@@ -1,0 +1,217 @@
+/// Offline tests for `web_fetch` and `web_search`: every reply comes from `http.Client.Stub`.
+namespace agent
+
+priv fn typed_headers(content_type: str) -> http.ClientHeaders fails { http.InvalidHeader } {
+    http.ResponseHead.new(200u16).with_header("content-type", content_type)?.headers
+}
+
+priv fn page_route(url: str, content_type: str, body: str) -> http.StubRoute fails { http.InvalidHeader } {
+    http.StubRoute.ok(.Get, .Url { url: url.clone() }, 200u16, typed_headers(content_type)?, std.bytes.of_str(body))
+}
+
+priv fn redirect_route(url: str, location: str) -> http.StubRoute fails { http.InvalidHeader } {
+    let headers = http.ResponseHead.new(302u16).with_header("location", location)?.headers
+    http.StubRoute.ok(.Get, .Url { url: url.clone() }, 302u16, headers, [])
+}
+
+/// The monotonic clock reads the shared counter, so a test moves time by storing to it.
+priv layer ManualClock(now_ns: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.Clock {
+    fn now() -> u64 {
+        std.sync.Shared.with<std.sync.Atomic<u64>, u64>(now_ns) { (a: std.sync.Atomic<u64>) -> u64 => a.load(std.sync.Ordering.SeqCst) }
+    }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0i64 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0i64 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+priv layer LoopbackLookup: http.HostLookup {
+    fn resolve(_host: str) -> Vec<str> fails { http.FetchError } { ["127.0.0.1"] }
+}
+
+test "html_to_markdown converts headings, links, lists, code and entities" {
+    assert html_to_markdown("<h1>One</h1><h2>Two</h2><h6 class='x'>Six</h6>") == "# One\n\n## Two\n\n###### Six"
+    assert html_to_markdown("<p>See <a class=\"k\" href=\"https://a.test/x?a=1&amp;b=2\">the <b>docs</b></a> now.</p>")
+        == "See [the docs](https://a.test/x?a=1&b=2) now."
+    assert html_to_markdown("<ul><li>one</li><li>two<ul><li>deep</li></ul></li></ul><p>after</p>") == "- one\n- two\n  - deep\n\nafter"
+    assert html_to_markdown("run <code>blood test</code> twice") == "run `blood test` twice"
+    assert html_to_markdown("<p>x</p><pre class=a><code>\nfn main() {\n    a &lt; b\n}\n</code></pre><p>y</p>")
+        == "x\n\n```\n\nfn main() {\n    a < b\n}\n```\n\ny"
+    assert html_to_markdown("a &amp; b &lt;c&gt; &quot;d&quot; &#39;e&#39;&nbsp;f &#x2014; &amp;lt; &bogus; R&D") == "a & b <c> \"d\" 'e' f — &lt; &bogus; R&D"
+    assert html_to_markdown("one<br>two<div>three</div>\n\n\n<p>four</p><p></p><p></p>five") == "one\ntwo\nthree\n\nfour\n\nfive"
+}
+
+test "html_to_markdown drops scripts, styles, svg and comments, and survives broken markup" {
+    let noisy = "<!doctype html><head><title>T</title><style>p{}</style><SCRIPT>if (a < b) { x = '</p>' }</SCRIPT ></head><!-- <p>no</p> --><noscript>js</noscript><svg viewBox='0'><path d='M0'/></svg><p>ok</p>"
+    assert html_to_markdown(noisy) == "T\n\nok"
+    assert html_to_markdown("<script>never closed <p>x") == ""
+    assert html_to_markdown("a<!-- never closed <p>x") == "a"
+    assert html_to_markdown("1 < 2 and <p don't>3</p>") == "1 < 2 and\n\n3"
+    assert html_to_markdown("<a href='https://a.test/'>open") == "[open](https://a.test/)"
+    assert html_to_markdown("<pre>open") == "```\nopen\n```"
+    // Nothing is left behind by elements without text or by script links.
+    assert html_to_markdown("<h2></h2><a href='/x'><img src='i.png'></a><code></code><p>é漢</p><a href='javascript:x()'>go</a>") == "é漢\n\ngo"
+    assert html_to_markdown("<a href='/c'><h3>Card</h3><p>text</p></a>") == "[Card text](/c)"
+    assert html_to_markdown("") == ""
+    assert !html_to_markdown("a&#27;[31mb&#0;").contains("\x1b")
+}
+
+test "html_to_markdown_at makes relative links absolute" {
+    assert html_to_markdown_at("<a href='../b?q=1'>b</a> <a href='//c.test/x'>c</a> <a href='#top'>top</a>", "https://a.test/d/e/")
+        == "[b](https://a.test/d/b?q=1) [c](https://c.test/x) top"
+}
+
+test "run_web_fetch refuses private hosts, odd schemes and credentials before opening a connection" {
+    let blocked: Vec<str> = [
+        "http://127.0.0.1/", "http://169.254.169.254/latest/meta-data/", "http://localhost:8080/", "http://LOCALHOST./",
+        "http://10.1.2.3/", "http://192.168.0.1/", "http://172.16.0.1/", "http://172.31.255.1/", "http://0.0.0.0/",
+        "http://[::1]/", "http://[::ffff:127.0.0.1]/", "http://printer.local/", "http://metadata.google.internal/",
+        "http://2130706433/", "http://0x7f.1/", "http://0177.0.0.1/", "http://127.1/",
+    ]
+    let refused: Vec<str> = ["file:///etc/passwd", "gopher://a.test/", "ftp://a.test/", "data:text/plain,x", "http://u:p@a.test/", "not a url"]
+    provide { http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(.Ok { status: 200u16 })) } {
+        for url in blocked {
+            let got = try run_web_fetch(WebFetchRequest { url: url.clone() })
+            assert got is .Err(e) && e.tool == "web_fetch" && e.message.contains("private or loopback")
+        }
+        for url in refused {
+            assert (try run_web_fetch(WebFetchRequest { url: url.clone() })).is_err()
+        }
+        assert http.ClientStubCtrl.request_count() == 0u64
+        // Neighbouring public addresses stay reachable, and the caller can opt in to private ones.
+        assert run_web_fetch(WebFetchRequest { url: "http://172.32.0.1/" })?.status == 200u16
+        assert run_web_fetch(WebFetchRequest { url: "http://127.0.0.1/", allow_private_ips: true })?.status == 200u16
+    }
+}
+
+test "run_web_fetch_pinned refuses a public name that resolves to loopback" {
+    provide { std.sys.Host, LoopbackLookup } {
+        let got = try run_web_fetch_pinned(WebFetchRequest { url: "http://rebind.example.com/" })
+        assert got is .Err(e) && e.message.contains("private address")
+    }
+}
+
+test "run_web_fetch converts html, passes other text through and refuses binary bodies" {
+    let config = http.ClientStubConfig.empty()
+        .with_route(page_route("https://a.test/p", "text/html; charset=utf-8", "<h1>Hi</h1><p><a href='/q'>q</a></p>")?)
+        .with_route(page_route("https://a.test/j", "application/json", "{\"a\":\"<b>\"}")?)
+        .with_route(page_route("https://a.test/m", "text/markdown", "# <b>raw</b>\n")?)
+        .with_route(page_route("https://a.test/i", "image/png", "PNG")?)
+        .with_chunk_size(5u64)
+    provide { http.Client.Stub(config) } {
+        let page = run_web_fetch(WebFetchRequest { url: "https://a.test/p" })?
+        assert page.content == "# Hi\n\n[q](https://a.test/q)" && page.status == 200u16 && !page.truncated
+        assert page.content_type == "text/html; charset=utf-8"
+        assert run_web_fetch(WebFetchRequest { url: "https://a.test/j" })?.content == "{\"a\":\"<b>\"}"
+        assert run_web_fetch(WebFetchRequest { url: "https://a.test/m" })?.content == "# <b>raw</b>\n"
+        let image = try run_web_fetch(WebFetchRequest { url: "https://a.test/i" })
+        assert image is .Err(e) && e.message.contains("image/png")
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "run_web_fetch cuts at max_bytes and max_chars without splitting a character" {
+    let body = "é漢".repeat(100u64)
+    let config = http.ClientStubConfig.empty().with_route(page_route("https://a.test/t", "text/plain", body)?)
+    provide { http.Client.Stub(config) } {
+        for cap in 1u64..=11u64 {
+            let cut = run_web_fetch(WebFetchRequest { url: "https://a.test/t", max_bytes: cap })?
+            assert cut.truncated && body.starts_with(cut.content) && cap - cut.content.len() < 3u64
+        }
+        let short = run_web_fetch(WebFetchRequest { url: "https://a.test/t", max_chars: 3u64 })?
+        assert short.content == "é漢é" && short.truncated
+        let exact = run_web_fetch(WebFetchRequest { url: "https://a.test/t", max_bytes: 500u64, max_chars: 200u64 })?
+        assert exact.content == body && !exact.truncated
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "run_web_fetch follows redirects but guards every hop" {
+    let config = http.ClientStubConfig.empty()
+        .with_route(redirect_route("https://a.test/old", "/new")?)
+        .with_route(page_route("https://a.test/new", "text/plain", "moved")?)
+        .with_route(redirect_route("https://a.test/evil", "http://169.254.169.254/latest/")?)
+        .with_route(redirect_route("https://a.test/down", "http://b.test/")?)
+        .with_route(redirect_route("https://a.test/loop", "/loop")?)
+    provide { http.Client.Stub(config) } {
+        let moved = run_web_fetch(WebFetchRequest { url: "https://a.test/old" })?
+        assert moved.url == "https://a.test/new" && moved.content == "moved"
+        let evil = try run_web_fetch(WebFetchRequest { url: "https://a.test/evil" })
+        assert evil is .Err(e) && e.message.contains("169.254.169.254")
+        let down = try run_web_fetch(WebFetchRequest { url: "https://a.test/down" })
+        assert down is .Err(e) && e.message.contains("https to http")
+        http.ClientStubCtrl.clear_requests()
+        let looped = try run_web_fetch(WebFetchRequest { url: "https://a.test/loop" })
+        assert looped is .Err(e) && e.message.contains("5 redirects")
+        assert http.ClientStubCtrl.request_count() == 6u64
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+priv const DDG_PAGE: str = """
+<div class="result result--ad"><a class="result__a" href="https://duckduckgo.com/y.js?ad_domain=ad.test">Ad</a><a class="result__snippet" href="x">Buy</a></div>
+<div class="result"><h2><a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fblood.test%2Fdocs%3Fa%3D1&amp;rut=ff">Blood &amp; <b>docs</b></a></h2>
+<a class="result__snippet" href="//duckduckgo.com/l/?uddg=x">The <b>Blood</b>   language</a></div>
+<table><tr><td><a rel="nofollow" href="https://lite.test/" class='result-link'>Lite</a></td></tr><tr><td class='result-snippet'>
+ lite text </td></tr></table>
+"""
+
+test "run_web_search parses duckduckgo html and skips ads" {
+    let config = http.ClientStubConfig.empty().with_route(http.StubRoute.text(.Get, .Target { target: "/html/?q=blood+lang%26x" }, 200u16, DDG_PAGE))
+    provide { std.sys.Host, http.Client.Stub(config) } {
+        let hits = run_web_search(WebSearchRequest { query: "blood lang&x" })?
+        assert hits == [
+            WebSearchHit { title: "Blood & docs", url: "https://blood.test/docs?a=1", snippet: "The Blood language" },
+            WebSearchHit { title: "Lite", url: "https://lite.test/", snippet: "lite text" },
+        ]
+        assert run_web_search(WebSearchRequest { query: "blood lang&x", limit: 1u64 })?.len() == 1u64
+        assert (try run_web_search(WebSearchRequest { query: "  " })).is_err()
+    }
+}
+
+test "run_web_search speaks brave, tavily and searxng" {
+    let config = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(.Get, .Url { url: "https://api.search.brave.com/res/v1/web/search?q=a+b&count=2" }, 200u16,
+            "{\"web\":{\"results\":[{\"title\":\"B\",\"url\":\"https://b.test/\",\"description\":\"<strong>hit</strong> &amp; more\"},{\"title\":\"bad\",\"url\":\"javascript:1\"}]}}"))
+        .with_route(http.StubRoute.text(.Post, .Url { url: "https://api.tavily.com/search" }, 200u16,
+            "{\"results\":[{\"title\":\"T\",\"url\":\"https://t.test/\",\"content\":\"tc\"}]}"))
+        .with_route(http.StubRoute.text(.Get, .Url { url: "http://127.0.0.1:8888/search?q=a+b&format=json" }, 200u16,
+            "{\"results\":[{\"title\":\"S1\",\"url\":\"https://s.test/1\",\"content\":\"c\"},{\"title\":\"S2\",\"url\":\"https://s.test/2\"},{\"title\":\"S3\",\"url\":\"https://s.test/3\"}]}"))
+    provide { std.sys.Host, http.Client.Stub(config) } {
+        let brave = run_web_search(WebSearchRequest { query: "a b", limit: 2u64, provider_url: "https://api.search.brave.com/res/v1/web/search", api_key: "bk" })?
+        assert brave == [WebSearchHit { title: "B", url: "https://b.test/", snippet: "hit & more" }]
+        let tavily = run_web_search(WebSearchRequest { query: "a b", provider_url: "https://api.tavily.com/search", api_key: "tk" })?
+        assert tavily == [WebSearchHit { title: "T", url: "https://t.test/", snippet: "tc" }]
+        let searx = run_web_search(WebSearchRequest { query: "a b", limit: 2u64, provider_url: "http://127.0.0.1:8888" })?
+        assert searx.len() == 2u64 && searx[1].title == "S2" && searx[1].snippet == ""
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].headers.get("x-subscription-token") == .Some("bk")
+        assert sent[1].headers.get("authorization") == .Some("Bearer tk")
+        assert !sent[2].headers.contains("authorization")
+    }
+}
+
+test "a rate limited search provider is not called again until Retry-After passes" {
+    let limited = http.ResponseHead.new(429u16).with_header("retry-after", "7")?.headers
+    let config = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(.Get, .Prefix { prefix: "/limited" }, 429u16, limited, []))
+        .with_default_reply(.Ok { status: 200u16, body: std.bytes.of_str("{\"results\":[]}") })
+    let clock = std.sync.Shared.new_atomic<u64>(1_000_000_000u64)
+    defer { std.sync.Shared.release_atomic<u64>(move clock) }
+    let cooldowns = WebSearchCooldowns.new()?
+    defer WebSearchCooldowns.close(move cooldowns)
+    let req = WebSearchRequest { query: "q", provider_url: "https://s.test/limited" }
+    provide { ManualClock(clock), http.Client.Stub(config) } {
+        let first = try cooldowns.search(req)
+        assert first is .Err(e) && e.message.contains("retry in 7s")
+        let second = try cooldowns.search(req)
+        assert second is .Err(e) && e.message.contains("retry in 7s")
+        assert http.ClientStubCtrl.request_count() == 1u64
+        // Another provider is unaffected.
+        assert cooldowns.search(WebSearchRequest { query: "q", provider_url: "https://other.test/x" })?.is_empty()
+        assert http.ClientStubCtrl.request_count() == 2u64
+        std.sync.Shared.with<std.sync.Atomic<u64>, ()>(clock) { (a: std.sync.Atomic<u64>) -> () => a.store(8_000_000_001u64, std.sync.Ordering.SeqCst) }
+        assert cooldowns.remaining_secs("s.test", std.sys.Clock.now()) == 0u64
+        assert (try cooldowns.search(req)).is_err()
+        assert http.ClientStubCtrl.request_count() == 3u64
+    }
+}

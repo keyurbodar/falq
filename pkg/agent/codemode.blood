@@ -88,6 +88,9 @@ pub struct CodemodePoolStats {
     pub total_runs: u64 = 0u64
     pub warm_hits: u64 = 0u64
     pub cold_spawns: u64 = 0u64
+    /// Runs whose tool catalog was already serialized.
+    pub catalog_hits: u64 = 0u64
+    pub catalog_encodes: u64 = 0u64
     pub runtime: str = "uninitialized"
 }
 
@@ -456,13 +459,20 @@ const GUEST_INIT = `(() => {
       for (const k of Object.keys(parsed)) st[k] = parsed[k];
     }
   } catch (_) {}
-  let cat = [];
-  try {
-    const parsed = JSON.parse(catalogInit);
-    if (Array.isArray(parsed)) cat = parsed.map((t) => Object.freeze(t));
-  } catch (_) {}
+  let cat;
+  const readCatalog = () => {
+    if (cat === undefined) {
+      cat = [];
+      try {
+        const parsed = JSON.parse(catalogInit);
+        if (Array.isArray(parsed)) cat = parsed.map((t) => Object.freeze(t));
+      } catch (_) {}
+      Object.freeze(cat);
+    }
+    return cat;
+  };
   class ExitSignal { constructor(v) { this.v = v; } }
-  globalThis.ALL_TOOLS = Object.freeze(cat);
+  Object.defineProperty(globalThis, 'ALL_TOOLS', { get: readCatalog, enumerable: true });
   globalThis.console = Object.freeze({
     log: (...a) => { logs.push(show(a)); },
     info: (...a) => { logs.push(show(a)); },
@@ -506,7 +516,10 @@ const GUEST_INIT = `(() => {
   };
 })();`;
 const GUEST_INIT_SCRIPT = new vm.Script(GUEST_INIT);
+// The host sends the catalog only when it differs from the one this worker already holds.
+let catalogJson = '[]';
 const run = (id, p) => {
+  if (p.catalog !== undefined) catalogJson = JSON.stringify(Array.isArray(p.catalog) ? p.catalog : []);
   const ctx = vm.createContext(Object.create(null), { codeGeneration: { strings: false, wasm: false } });
   let done = false;
   let inFlight = 0;
@@ -539,7 +552,7 @@ const run = (id, p) => {
     }
   };
   ctx.__storeInit = JSON.stringify((p.store && typeof p.store === 'object' && !Array.isArray(p.store)) ? p.store : {});
-  ctx.__catalogInit = JSON.stringify(Array.isArray(p.catalog) ? p.catalog : []);
+  ctx.__catalogInit = catalogJson;
   try {
     GUEST_INIT_SCRIPT.runInContext(ctx);
     const runner = vm.runInContext('(async () => {\n' + String(p.code || '') + '\n})', ctx);
@@ -601,6 +614,7 @@ const syncToolCall = (name, args) => {
 };
 class ExitSignal { constructor(v) { this.v = v; } }
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+let catalog = [];
 while (true) {
   const line = std.in.getline();
   if (line === null) break;
@@ -627,7 +641,8 @@ while (true) {
   const load = (k) => has(st, String(k)) ? st[String(k)] : null;
   const del = (k) => { const had = has(st, String(k)); delete st[String(k)]; return had; };
   const exit = (v) => { throw new ExitSignal(v); };
-  const cat = Object.freeze((Array.isArray(p.catalog) ? p.catalog : []).map((t) => Object.freeze(t)));
+  if (p.catalog !== undefined) catalog = Array.isArray(p.catalog) ? p.catalog : [];
+  const cat = Object.freeze(catalog.map((t) => Object.freeze(t)));
   let value = null;
   let failed = null;
   try {
@@ -716,11 +731,6 @@ pub fn detect_js_runtime() -> CodemodeRuntimeInfo needs { std.sys.Process } fail
     fail codemode_error("code mode needs bun or node on PATH; neither is installed")
 }
 
-/// The absolute path of the preferred JS runtime on PATH.
-pub fn find_js_runtime() -> str needs { std.sys.Process } fails { ToolError } {
-    detect_js_runtime()?.program
-}
-
 priv fn spawn_codemode_worker(rt: CodemodeRuntimeInfo) -> StdioRpc needs { std.sys.Process } fails { ToolError } {
     let args: Vec<str> = match rt.kind {
         .QuickJs => ["--module", "-e", CODEMODE_QJS_BOOTSTRAP]
@@ -742,8 +752,20 @@ priv fn spawn_codemode_worker(rt: CodemodeRuntimeInfo) -> StdioRpc needs { std.s
     }
 }
 
-/// The params of the `run` request: the program, its store, and the tool catalog.
-priv fn codemode_run_params(req: CodemodeJsRequest) -> str {
+/// A key over every catalog field. Lengths are mixed in so that text moved between fields changes it.
+priv fn catalog_fingerprint(catalog: [CodemodeToolMeta]) -> u64 {
+    let h = catalog.len()
+    for t in catalog {
+        h = std.hash.xxh64(t.name, h ^ t.name.len())
+        h = std.hash.xxh64(t.description, h ^ t.description.len())
+        h = std.hash.xxh64(t.signature, h ^ t.signature.len())
+    }
+    h
+}
+
+/// The params of the `run` request: the program, its store, and the serialized tool catalog, or
+/// no catalog when the worker already holds it.
+priv fn codemode_run_params(req: CodemodeJsRequest, catalog_json: Option<str>) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("code", req.code)
@@ -753,7 +775,7 @@ priv fn codemode_run_params(req: CodemodeJsRequest) -> str {
         w.begin_object()
         w.end_object()
     }
-    if (try w.field_raw("catalog", std.json.encode<Vec<CodemodeToolMeta>>(req.catalog))) is .Err(_) {
+    if catalog_json is .Some(json) && (try w.field_raw("catalog", json)) is .Err(_) {
         w.key("catalog")
         w.begin_array()
         w.end_array()
@@ -917,12 +939,12 @@ priv fn codemode_finish(raw: str, calls: Vec<CodemodeCallRecord>) -> (CodemodeRe
 /// until it answers, is cancelled, or runs out of time.
 priv fn drive_codemode_js(
     mut rpc: StdioRpc,
-    req: CodemodeJsRequest,
+    params_json: str,
     budget_ms: u64,
 ) -> (CodemodeResult, bool) needs { std.tasks.Tasks, std.sys.Clock, ToolRunner, TurnControl } fails { ToolError } {
     let deadline = std.sys.Clock.now() + budget_ms * 1000000u64
     let run_id = try {
-        rpc.request("run", codemode_run_params(req))?
+        rpc.request("run", params_json)?
     } catch {
         jsonrpc.Error { message, .. } => fail codemode_error("could not send the program: ${message}")
     }
@@ -1001,7 +1023,8 @@ pub fn run_codemode_js(req: CodemodeJsRequest) -> CodemodeResult needs { std.tas
     let asked = if req.timeout_ms == 0u64 { DEFAULT_CODEMODE_TIMEOUT_MS } else { req.timeout_ms }
     let budget_ms = std.num.min<u64>(asked, MAX_CODEMODE_TIMEOUT_MS)
     let rpc = spawn_codemode_worker(rt)?
-    let ran: Result<(CodemodeResult, bool), ToolError> = try drive_codemode_js(mut rpc, req, budget_ms)
+    let params = codemode_run_params(req, .Some(std.json.encode<Vec<CodemodeToolMeta>>(req.catalog)))
+    let ran: Result<(CodemodeResult, bool), ToolError> = try drive_codemode_js(mut rpc, params, budget_ms)
     StdioRpc.close(move rpc)
     match ran {
         .Ok((r, _)) => r
@@ -1013,6 +1036,13 @@ pub fn run_codemode_js(req: CodemodeJsRequest) -> CodemodeResult needs { std.tas
 priv linear struct PooledWorker {
     priv rpc: StdioRpc
     priv runs: u64 = 0u64
+    /// Fingerprint of the catalog the worker holds; `.None` before its first run.
+    priv catalog: Option<u64> = .None
+}
+
+priv struct SerializedCatalog {
+    priv fingerprint: u64
+    priv json: str
 }
 
 priv linear struct CodemodePoolState {
@@ -1022,6 +1052,9 @@ priv linear struct CodemodePoolState {
     priv total_runs: u64 = 0u64
     priv warm_hits: u64 = 0u64
     priv cold_spawns: u64 = 0u64
+    priv catalog: Option<SerializedCatalog> = .None
+    priv catalog_hits: u64 = 0u64
+    priv catalog_encodes: u64 = 0u64
 }
 
 /// Thread-safe warm worker pool for Code Mode JS execution.
@@ -1073,8 +1106,31 @@ pub fn CodemodePool.stats(p: CodemodePool) -> CodemodePoolStats {
             total_runs: st.total_runs,
             warm_hits: st.warm_hits,
             cold_spawns: st.cold_spawns,
+            catalog_hits: st.catalog_hits,
+            catalog_encodes: st.catalog_encodes,
             runtime: if st.runtime is .Some(rt) { runtime_kind_name(rt.kind) } else { "uninitialized" },
         }
+    }
+}
+
+/// The catalog JSON to send a worker that holds `held`, or `.None` when it is already up to date.
+/// The pool keeps the last serialized catalog, so a new worker reuses it too.
+priv fn CodemodePool.catalog_for(p: CodemodePool, held: Option<u64>, fingerprint: u64, catalog: Vec<CodemodeToolMeta>) -> Option<str> {
+    std.sync.Shared.with_mutex<CodemodePoolState, Option<str>>(p.inner) { mut st =>
+        if held == .Some(fingerprint) {
+            st.catalog_hits += 1u64
+            return .None
+        }
+        if st.catalog is .Some(c) {
+            if c.fingerprint == fingerprint {
+                st.catalog_hits += 1u64
+                return .Some(c.json.clone())
+            }
+        }
+        st.catalog_encodes += 1u64
+        let json = std.json.encode<Vec<CodemodeToolMeta>>(catalog)
+        st.catalog = .Some(SerializedCatalog { fingerprint: fingerprint, json: json.clone() })
+        .Some(json)
     }
 }
 
@@ -1145,7 +1201,10 @@ pub fn CodemodePool.run_js(
     let asked = if req.timeout_ms == 0u64 { DEFAULT_CODEMODE_TIMEOUT_MS } else { req.timeout_ms }
     let budget_ms = std.num.min<u64>(asked, MAX_CODEMODE_TIMEOUT_MS)
     let worker = p.checkout()?
-    let ran: Result<(CodemodeResult, bool), ToolError> = try drive_codemode_js(mut worker.rpc, req, budget_ms)
+    let fingerprint = catalog_fingerprint(req.catalog.view_of())
+    let catalog_json = p.catalog_for(worker.catalog, fingerprint, req.catalog)
+    worker.catalog = .Some(fingerprint)
+    let ran: Result<(CodemodeResult, bool), ToolError> = try drive_codemode_js(mut worker.rpc, codemode_run_params(req, catalog_json), budget_ms)
     match ran {
         .Ok((r, reusable)) => {
             if reusable {
@@ -1205,6 +1264,28 @@ pub fn bench_compact_tool_catalog(mut b: std.perf.Bencher) -> u64 {
     let acc: u64 = 0u64
     while b.step() {
         acc += render_compact_tool_catalog(specs.view_of()).len()
+    }
+    acc
+}
+
+/// Official `blood bench` micro-benchmark: `run` params with the catalog serialized every time.
+pub fn bench_codemode_params_uncached(mut b: std.perf.Bencher) -> u64 {
+    let req = CodemodeJsRequest { code: "return 1;", catalog: build_codemode_catalog(builtin_tool_specs().view_of()) }
+    let acc = 0u64
+    while b.step() {
+        acc += codemode_run_params(req, .Some(std.json.encode<Vec<CodemodeToolMeta>>(req.catalog))).len()
+    }
+    acc
+}
+
+/// Official `blood bench` micro-benchmark: the same params for a warm worker that holds the catalog.
+pub fn bench_codemode_params_cached(mut b: std.perf.Bencher) -> u64 {
+    let req = CodemodeJsRequest { code: "return 1;", catalog: build_codemode_catalog(builtin_tool_specs().view_of()) }
+    let held = catalog_fingerprint(req.catalog.view_of())
+    let acc = 0u64
+    while b.step() {
+        let sent: Option<str> = if catalog_fingerprint(req.catalog.view_of()) == held { .None } else { .Some("[]") }
+        acc += codemode_run_params(req, sent).len()
     }
     acc
 }

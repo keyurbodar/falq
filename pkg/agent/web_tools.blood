@@ -1,0 +1,1095 @@
+/// Native `web_fetch` and `web_search`: SSRF-guarded fetches, HTML to Markdown in pure Blood, and
+/// JSON or DuckDuckGo HTML search results behind a per-provider 429 cooldown.
+namespace agent
+
+priv const WEB_FETCH_TOOL: str = "web_fetch"
+priv const WEB_SEARCH_TOOL: str = "web_search"
+priv const WEB_MAX_REDIRECTS: u64 = 5u64
+priv const WEB_READ_CHUNK_BYTES: u64 = 16384u64
+priv const WEB_MAX_BODY_BYTES: u64 = 8388608u64
+priv const WEB_SEARCH_MAX_REPLY_BYTES: u64 = 2097152u64
+priv const WEB_SEARCH_MAX_LIMIT: u64 = 20u64
+priv const WEB_USER_AGENT: str = "Mozilla/5.0 (compatible; falq-agent/1.0)"
+priv const DUCKDUCKGO_HTML_URL: str = "https://html.duckduckgo.com/html/"
+/// How long a provider is left alone after a rate-limited reply without a usable `Retry-After`.
+priv const SEARCH_COOLDOWN_SECS: u64 = 30u64
+priv const SEARCH_COOLDOWN_MAX_SECS: u64 = 3600u64
+priv const SEARCH_COOLDOWN_PROVIDERS: u64 = 64u64
+
+pub struct WebFetchRequest {
+    pub url: str
+    /// Response bytes read before the body is cut.
+    pub max_bytes: u64 = 65536u64
+    /// Characters of converted content returned to the model.
+    pub max_chars: u64 = 16000u64
+    pub allow_private_ips: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WebFetchResult {
+    /// The final URL, after redirects.
+    pub url: str
+    pub status: u16
+    pub content_type: str
+    pub content: str
+    pub truncated: bool
+}
+
+pub struct WebSearchRequest {
+    pub query: str
+    pub limit: u64 = 5u64
+    /// Brave, Tavily or SearXNG-compatible JSON endpoint; empty uses DuckDuckGo's HTML page.
+    pub provider_url: str = ""
+    pub api_key: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WebSearchHit {
+    pub title: str
+    pub url: str
+    pub snippet: str
+}
+
+priv fn web_error(tool: str, message: str) -> ToolError {
+    ToolError { tool: tool.clone(), message: message.clone() }
+}
+
+// ---- HTML scanning ----
+
+priv struct HtmlTag {
+    priv name: str
+    priv closing: bool
+    priv self_closing: bool
+    priv attrs_from: u64
+    priv attrs_to: u64
+    priv next: u64
+}
+
+priv fn is_html_space(c: u8) -> bool {
+    c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == 12u8
+}
+
+/// Reads the tag starting at `b[at] == '<'`, or `.None` when that `<` is literal text or markup
+/// other than an element (`<!`, `<?`).
+priv fn read_html_tag(b: [u8], at: u64) -> Option<HtmlTag> {
+    let i = at + 1u64
+    let closing = i < b.len() && b[i] == '/'
+    if closing {
+        i += 1u64
+    }
+    if i >= b.len() || !std.text.is_ascii_alpha(b[i]) {
+        return .None
+    }
+    let name = ""
+    while i < b.len() && (std.text.is_ascii_alpha(b[i]) || std.text.is_ascii_digit(b[i]) || b[i] == '-' || b[i] == ':') {
+        name.push_byte(std.text.ascii_lower(b[i]) & 127u8)
+        i += 1u64
+    }
+    let attrs_from = i
+    let quote = 0u8
+    // A quote only opens a value right after `=`, so a stray apostrophe cannot swallow the page.
+    let prev = 0u8
+    while i < b.len() {
+        let c = b[i]
+        if quote != 0u8 {
+            if c == quote {
+                quote = 0u8
+            }
+        } else if (c == '"' || c == '\'') && prev == '=' {
+            quote = c
+        } else if c == '>' {
+            break
+        }
+        if !is_html_space(c) {
+            prev = c
+        }
+        i += 1u64
+    }
+    .Some(HtmlTag {
+        name: name,
+        closing: closing,
+        self_closing: i < b.len() && b[i - 1u64] == '/',
+        attrs_from: attrs_from,
+        attrs_to: i,
+        next: std.num.min<u64>(i + 1u64, b.len()),
+    })
+}
+
+/// The decoded value of attribute `want` (lowercase) of `tag`, or `""`.
+priv fn html_attr(html: str, tag: HtmlTag, want: str) -> str {
+    let b: [u8] = html
+    let i = tag.attrs_from
+    let end = tag.attrs_to
+    while i < end {
+        while i < end && (is_html_space(b[i]) || b[i] == '/') {
+            i += 1u64
+        }
+        let name_from = i
+        while i < end && b[i] != '=' && b[i] != '/' && !is_html_space(b[i]) {
+            i += 1u64
+        }
+        let name_to = i
+        while i < end && is_html_space(b[i]) {
+            i += 1u64
+        }
+        let from = i
+        let to = i
+        if i < end && b[i] == '=' {
+            i += 1u64
+            while i < end && is_html_space(b[i]) {
+                i += 1u64
+            }
+            if i < end && (b[i] == '"' || b[i] == '\'') {
+                let q = b[i]
+                i += 1u64
+                from = i
+                while i < end && b[i] != q {
+                    i += 1u64
+                }
+                to = i
+                i += 1u64
+            } else {
+                from = i
+                while i < end && !is_html_space(b[i]) {
+                    i += 1u64
+                }
+                to = i
+            }
+        }
+        if name_to > name_from && std.text.eq_ignore_ascii_case(html[name_from..name_to], want) {
+            return decode_html_entities(html[from..to].clone())
+        }
+    }
+    ""
+}
+
+priv const MAX_ENTITY_BYTES: u64 = 10u64
+
+priv fn named_entity(name: str) -> u32 {
+    match name {
+        "amp" => 38u32
+        "lt" => 60u32
+        "gt" => 62u32
+        "quot" => 34u32
+        "apos" => 39u32
+        "nbsp" => 32u32
+        "ndash" => 0x2013u32
+        "mdash" => 0x2014u32
+        "lsquo" => 0x2018u32
+        "rsquo" => 0x2019u32
+        "ldquo" => 0x201Cu32
+        "rdquo" => 0x201Du32
+        "bull" => 0x2022u32
+        "hellip" => 0x2026u32
+        "middot" => 0xB7u32
+        "copy" => 0xA9u32
+        "reg" => 0xAEu32
+        "trade" => 0x2122u32
+        "rarr" => 0x2192u32
+        "larr" => 0x2190u32
+        _ => 0u32
+    }
+}
+
+/// The scalar a numeric reference names. Control characters become spaces so a page cannot put
+/// terminal escapes in tool output, and invalid scalars become U+FFFD.
+priv fn numeric_entity(b: [u8], from: u64, to: u64) -> u32 {
+    let i = from
+    let radix = 10u32
+    if i < to && (b[i] == 'x' || b[i] == 'X') {
+        radix = 16u32
+        i += 1u64
+    }
+    if i >= to {
+        return 0u32
+    }
+    let v = 0u32
+    while i < to {
+        let d = std.num.digit_value(b[i]).to_u32()
+        if d >= radix {
+            return 0u32
+        }
+        v = std.num.min<u32>(v * radix + d, 0x110000u32)
+        i += 1u64
+    }
+    if v == 10u32 || v == 9u32 {
+        v
+    } else if v < 32u32 || (v >= 127u32 && v <= 160u32) {
+        32u32
+    } else if v >= 0x110000u32 || (v >= 0xD800u32 && v <= 0xDFFFu32) {
+        0xFFFDu32
+    } else {
+        v
+    }
+}
+
+/// Decodes the character reference at `b[at] == '&'` into its scalar and the offset after it.
+/// Anything else is a literal ampersand.
+priv fn decode_entity(html: str, b: [u8], at: u64, to: u64) -> (u32, u64) {
+    let limit = std.num.min<u64>(to, at + MAX_ENTITY_BYTES + 2u64)
+    let semi = at + 1u64
+    while semi < limit && b[semi] != ';' && b[semi] < 128u8 && !is_html_space(b[semi]) {
+        semi += 1u64
+    }
+    if semi >= limit || b[semi] != ';' || semi == at + 1u64 {
+        return (38u32, at + 1u64)
+    }
+    let scalar = if b[at + 1u64] == '#' {
+        numeric_entity(b, at + 2u64, semi)
+    } else {
+        named_entity(html[at + 1u64..semi])
+    }
+    if scalar == 0u32 { (38u32, at + 1u64) } else { (scalar, semi + 1u64) }
+}
+
+priv fn decode_html_entities(s: str) -> str {
+    if !s.contains("&") {
+        return s.clone()
+    }
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == '&' {
+            let (scalar, next) = decode_entity(s, b, i, b.len())
+            let _ = out.push_scalar(scalar)
+            i = next
+        } else {
+            out.push_byte(b[i])
+            i += 1u64
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// The offset just past the `</name>` that ends a raw element, or the end of the page.
+priv fn skip_html_element(html: str, name: str, from: u64) -> u64 {
+    let b: [u8] = html
+    let at = from
+    while at < b.len() {
+        let open = html.find_from("</", at) ?? b.len()
+        let name_to = open + 2u64 + name.len()
+        if name_to > b.len() {
+            return b.len()
+        }
+        let ends = name_to == b.len() || is_html_space(b[name_to]) || b[name_to] == '>' || b[name_to] == '/'
+        if ends && std.bytes.eq_ignore_ascii_case(b, open + 2u64, name_to, name) {
+            let close = html.find_from(">", name_to) ?? b.len()
+            return std.num.min<u64>(close + 1u64, b.len())
+        }
+        at = open + 2u64
+    }
+    b.len()
+}
+
+/// The offset past a comment, doctype or processing instruction at `at`, or `at` when it is text.
+priv fn skip_html_declaration(html: str, at: u64) -> u64 {
+    let b: [u8] = html
+    if at + 1u64 >= b.len() || (b[at + 1u64] != '!' && b[at + 1u64] != '?') {
+        return at
+    }
+    let is_comment = at + 3u64 < b.len() && b[at + 1u64] == '!' && b[at + 2u64] == '-' && b[at + 3u64] == '-'
+    if is_comment {
+        // `<!-->` is a complete comment, so the terminator may share the opening dashes.
+        let close = html.find_from("-->", at + 2u64) ?? b.len()
+        return std.num.min<u64>(close + 3u64, b.len())
+    }
+    let close = html.find_from(">", at) ?? b.len()
+    std.num.min<u64>(close + 1u64, b.len())
+}
+
+// ---- Markdown writer ----
+
+@derive(Copy, Eq)
+priv enum InlineState {
+    Closed
+    /// Opened, but its marker still waits in `lead` for the first text.
+    Pending
+    Written
+}
+
+/// Separators and markers wait until text arrives, so empty elements leave nothing behind.
+priv struct MarkdownWriter {
+    priv out: std.bytes.Bytes
+    priv lead: str = ""
+    priv newlines: u64 = 0u64
+    priv space: bool = false
+    priv link: InlineState = .Closed
+    priv href: str = ""
+    priv code: InlineState = .Closed
+    priv pre: bool = false
+    priv list_depth: u64 = 0u64
+}
+
+priv fn md_flush(mut m: MarkdownWriter) {
+    if m.out.len() > 0u64 {
+        if m.newlines > 0u64 {
+            for _ in 0u64..m.newlines {
+                m.out.push_byte('\n')
+            }
+        } else if m.space {
+            m.out.push_byte(' ')
+        }
+    }
+    m.newlines = 0u64
+    m.space = false
+    if !m.lead.is_empty() {
+        m.out.push_str(m.lead)
+        m.lead = ""
+        if m.link == .Pending {
+            m.link = .Written
+        }
+        if m.code == .Pending {
+            m.code = .Written
+        }
+    }
+}
+
+priv fn md_block(mut m: MarkdownWriter, newlines: u64) {
+    if m.link != .Closed {
+        m.space = true
+    } else {
+        m.newlines = std.num.max<u64>(m.newlines, newlines)
+    }
+}
+
+/// Drops a marker no text followed.
+priv fn md_drop_lead(mut m: MarkdownWriter, marker: str) {
+    if m.lead.contains(marker) {
+        m.lead = m.lead.replace(marker, "")
+    }
+}
+
+priv fn md_text(mut m: MarkdownWriter, html: str, from: u64, to: u64) {
+    let b: [u8] = html
+    let i = from
+    while i < to {
+        let c = b[i]
+        if c == '&' {
+            let (scalar, next) = decode_entity(html, b, i, to)
+            if !m.pre && (scalar == 32u32 || scalar == 10u32 || scalar == 9u32) {
+                m.space = true
+            } else {
+                md_flush(mut m)
+                let _ = m.out.push_scalar(scalar)
+            }
+            i = next
+            continue
+        }
+        if !m.pre && is_html_space(c) {
+            m.space = true
+            i += 1u64
+            continue
+        }
+        let start = i
+        while i < to && b[i] != '&' && (m.pre || !is_html_space(b[i])) {
+            i += 1u64
+        }
+        md_flush(mut m)
+        m.out.push_bytes(b[start..i])
+    }
+}
+
+priv fn md_close_link(mut m: MarkdownWriter) {
+    match m.link {
+        .Written => {
+            m.out.push_str("](")
+            m.out.push_str(m.href)
+            m.out.push_byte(')')
+        }
+        .Pending => md_drop_lead(mut m, "[")
+        .Closed => {}
+    }
+    m.link = .Closed
+}
+
+priv fn md_close_code(mut m: MarkdownWriter) {
+    match m.code {
+        .Written => m.out.push_byte('`')
+        .Pending => md_drop_lead(mut m, "`")
+        .Closed => {}
+    }
+    m.code = .Closed
+}
+
+priv fn md_open_pre(mut m: MarkdownWriter) {
+    md_close_link(mut m)
+    md_close_code(mut m)
+    md_block(mut m, 2u64)
+    m.lead.push("```\n")
+    md_flush(mut m)
+    m.pre = true
+}
+
+priv fn md_close_pre(mut m: MarkdownWriter) {
+    if m.out.byte(m.out.len() - 1u64) != '\n' {
+        m.out.push_byte('\n')
+    }
+    m.out.push_str("```")
+    m.pre = false
+    md_block(mut m, 2u64)
+}
+
+/// The Markdown target for `href`, or `""` when the link goes nowhere worth following.
+priv fn markdown_href(base: Option<std.url.Url>, href: str) -> str {
+    let raw = href.trim()
+    if raw.is_empty() || raw.starts_with("#") {
+        return ""
+    }
+    let scheme = std.text.ascii_lower_str(raw[0u64..raw.find(":") ?? 0u64].clone())
+    if scheme == "javascript" || scheme == "data" || scheme == "vbscript" {
+        return ""
+    }
+    let target = if base is .Some(u) {
+        let resolved: Result<std.url.Url, std.Malformed> = try u.resolve(raw)
+        if resolved is .Ok(r) { r.text.clone() } else { raw.clone() }
+    } else {
+        raw.clone()
+    }
+    target.replace(" ", "%20").replace("\n", "").replace("(", "%28").replace(")", "%29")
+}
+
+priv fn heading_marker(name: str) -> str {
+    match name {
+        "h1" => "# "
+        "h2" => "## "
+        "h3" => "### "
+        "h4" => "#### "
+        "h5" => "##### "
+        "h6" => "###### "
+        _ => ""
+    }
+}
+
+priv fn is_dropped_element(name: str) -> bool {
+    name == "script" || name == "style" || name == "noscript" || name == "svg" || name == "template" || name == "iframe"
+}
+
+/// Newlines a block element puts around itself; `0` for inline and unknown elements.
+priv fn block_newlines(name: str) -> u64 {
+    match name {
+        "p" | "blockquote" | "table" | "hr" | "title" => 2u64
+        "div" | "tr" | "section" | "article" | "header" | "footer" | "main" | "nav" | "aside" | "form" | "dt" | "dd" | "figure" | "figcaption" | "option" => 1u64
+        _ => 0u64
+    }
+}
+
+priv fn md_tag(mut m: MarkdownWriter, html: str, base: Option<std.url.Url>, tag: HtmlTag) {
+    if m.pre {
+        if tag.closing && tag.name == "pre" {
+            md_close_pre(mut m)
+        } else if tag.name == "br" || (tag.closing && tag.name == "div") {
+            m.out.push_byte('\n')
+        }
+        return
+    }
+    match tag.name {
+        "a" => {
+            md_close_link(mut m)
+            if !tag.closing {
+                m.href = markdown_href(base, html_attr(html, tag, "href"))
+                if !m.href.is_empty() {
+                    m.link = .Pending
+                    m.lead.push("[")
+                }
+            }
+        }
+        "code" => {
+            md_close_code(mut m)
+            if !tag.closing {
+                m.code = .Pending
+                m.lead.push("`")
+            }
+        }
+        "pre" => if !tag.closing {
+            md_open_pre(mut m)
+        }
+        "br" => {
+            let wanted = std.num.min<u64>(m.newlines + 1u64, 2u64)
+            md_block(mut m, wanted)
+        }
+        "ul" | "ol" => {
+            if tag.closing {
+                m.list_depth = m.list_depth.saturating_sub(1u64)
+            }
+            let around = if m.list_depth == 0u64 { 2u64 } else { 1u64 }
+            md_block(mut m, around)
+            if !tag.closing {
+                m.list_depth += 1u64
+            }
+        }
+        "li" => {
+            md_block(mut m, 1u64)
+            if m.link == .Closed {
+                m.lead = ""
+                if !tag.closing {
+                    m.lead = "${"  ".repeat(std.num.min<u64>(m.list_depth.saturating_sub(1u64), 8u64))}- "
+                }
+            }
+        }
+        "td" | "th" => m.space = true
+        _ => {
+            let marker = heading_marker(tag.name)
+            if marker.is_empty() {
+                let around = block_newlines(tag.name)
+                if around > 0u64 {
+                    md_block(mut m, around)
+                }
+                return
+            }
+            md_block(mut m, 2u64)
+            if tag.closing {
+                md_drop_lead(mut m, marker)
+            } else if m.link == .Closed {
+                m.lead.push(marker)
+            }
+        }
+    }
+}
+
+priv fn convert_html(html: str, base: Option<std.url.Url>) -> str {
+    let b: [u8] = html
+    let m = MarkdownWriter { out: std.bytes.Bytes.with_capacity(html.len() / 2u64 + 16u64) }
+    let at = 0u64
+    while at < b.len() {
+        let open = html.find_from("<", at) ?? b.len()
+        md_text(mut m, html, at, open)
+        if open >= b.len() {
+            break
+        }
+        let .Some(tag) = read_html_tag(b, open) else {
+            at = skip_html_declaration(html, open)
+            if at == open {
+                md_text(mut m, "&lt;", 0u64, 4u64)
+                at = open + 1u64
+            }
+            continue
+        }
+        at = tag.next
+        if is_dropped_element(tag.name) {
+            if !tag.closing && !(tag.name == "svg" && tag.self_closing) {
+                at = skip_html_element(html, tag.name, at)
+            }
+            continue
+        }
+        md_tag(mut m, html, base, tag)
+        // HTML ignores one newline directly after `<pre>`.
+        if tag.name == "pre" && !tag.closing && at < b.len() && b[at] == '\n' {
+            at += 1u64
+        }
+    }
+    if m.pre {
+        md_close_pre(mut m)
+    }
+    md_close_code(mut m)
+    md_close_link(mut m)
+    let MarkdownWriter { out, .. } = move m
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Converts a page to compact Markdown. Scripts, styles and comments are dropped, whitespace is
+/// collapsed outside `<pre>`, and link targets are kept as written.
+pub fn html_to_markdown(html: str) -> str {
+    convert_html(html, .None)
+}
+
+/// `html_to_markdown` with relative links resolved against `base_url`, so they can be fetched next.
+pub fn html_to_markdown_at(html: str, base_url: str) -> str {
+    let base: Result<std.url.Url, std.Malformed> = try std.url.parse(base_url)
+    convert_html(html, base.ok())
+}
+
+// ---- web_fetch ----
+
+/// Whether `host` names this machine or a private network by its spelling alone. A public name
+/// that resolves to a private address is caught when it is dialed; see `run_web_fetch_pinned`.
+pub fn is_private_web_host(host: str) -> bool {
+    let h = std.text.ascii_lower_str(host)
+    if h.starts_with("[") && h.ends_with("]") {
+        h = h[1u64..h.len() - 1u64].clone()
+    }
+    while h.ends_with(".") {
+        h = h[0u64..h.len() - 1u64].clone()
+    }
+    h.is_empty()
+        || h == "localhost"
+        || h.ends_with(".localhost")
+        || h.ends_with(".local")
+        || h.ends_with(".internal")
+        || http.is_private(h)
+}
+
+/// Parses `raw` and refuses what a fetch must never dial. WHATWG parsing has already turned
+/// `0x7f.1`, `2130706433` and similar spellings into dotted quads.
+priv fn guard_web_url(tool: str, raw: str, allow_private_ips: bool) -> std.url.Url fails { ToolError } {
+    let u = try {
+        std.url.parse(raw)?
+    } catch {
+        std.Malformed { .. } => fail web_error(tool, "invalid url '${raw}'")
+    }
+    if u.scheme != "http" && u.scheme != "https" {
+        fail web_error(tool, "unsupported url scheme '${u.scheme}': only http and https are allowed")
+    }
+    if !u.userinfo.is_empty() {
+        fail web_error(tool, "urls with embedded credentials are not allowed")
+    }
+    if !allow_private_ips && is_private_web_host(u.host) {
+        fail web_error(tool, "blocked: '${u.host}' is a private or loopback address")
+    }
+    u
+}
+
+priv struct WebHop {
+    priv status: u16
+    priv content_type: str
+    priv encoding: str
+    priv location: str
+    priv body: std.bytes.Bytes
+    priv truncated: bool
+}
+
+/// One request without following redirects, reading at most `max_bytes` of the body.
+priv fn fetch_web_hop(url: str, max_bytes: u64) -> WebHop needs { http.Client } fails { ToolError } {
+    let req = try {
+        http.ClientRequest.get(url)
+            .with_max_response_bytes(WEB_MAX_BODY_BYTES)
+            .with_header("accept", "text/html, text/markdown, text/plain, application/json;q=0.9, */*;q=0.5")?
+            .with_header("accept-encoding", "identity")?
+            .with_header("user-agent", WEB_USER_AGENT)?
+    } catch {
+        _ => fail web_error(WEB_FETCH_TOOL, "could not build the request")
+    }
+    try {
+        let opened = http.Client.open(req)?
+        let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
+        defer http.Client.close_body_quiet(move body)
+        let hop = WebHop {
+            status: status,
+            content_type: headers.get("content-type") ?? "",
+            encoding: headers.get("content-encoding") ?? "",
+            location: headers.get("location") ?? "",
+            body: std.bytes.Bytes.new(),
+            truncated: false,
+        }
+        if http.is_redirect(status) && !hop.location.is_empty() {
+            return hop
+        }
+        while true {
+            let chunk = http.Client.read_body(mut body, WEB_READ_CHUNK_BYTES)?
+            let room = max_bytes - hop.body.len()
+            if chunk.data.len() > room {
+                hop.body.push_bytes(chunk.data.view_of()[0u64..room])
+                hop.truncated = true
+                break
+            }
+            hop.body.push_bytes(chunk.data.view_of())
+            if chunk.done {
+                break
+            }
+        }
+        hop
+    } catch {
+        err => fail web_error(WEB_FETCH_TOOL, "fetch failed: ${err.describe()}")
+    }
+}
+
+/// The bytes as text. A character split by the byte cap is dropped rather than replaced.
+priv fn decode_web_body(move body: std.bytes.Bytes, content_type: str, cut: bool) -> str {
+    if content_type.contains("iso-8859-1") || content_type.contains("windows-1252") {
+        let out = ""
+        std.text.push_windows_1252(mut out, body.view_of())
+        return out
+    }
+    if cut {
+        let i = body.len()
+        while i > 0u64 && body.len() - i < 3u64 && (body.byte(i - 1u64) & 0xC0u8) == 0x80u8 {
+            i -= 1u64
+        }
+        if i > 0u64 {
+            let lead = body.byte(i - 1u64)
+            let width = if lead >= 0xF0u8 { 4u64 } else if lead >= 0xE0u8 { 3u64 } else if lead >= 0xC0u8 { 2u64 } else { 1u64 }
+            if i - 1u64 + width > body.len() {
+                body.truncate(i - 1u64)
+            }
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move body)
+}
+
+/// The first `max_chars` characters of `text`, and whether anything was left out.
+priv fn take_chars(text: str, max_chars: u64) -> (str, bool) {
+    if text.len() <= max_chars {
+        return (text.clone(), false)
+    }
+    let b: [u8] = text
+    let seen = 0u64
+    for i in 0u64..b.len() {
+        if (b[i] & 0xC0u8) != 0x80u8 {
+            if seen == max_chars {
+                return (text[0u64..i].clone(), true)
+            }
+            seen += 1u64
+        }
+    }
+    (text.clone(), false)
+}
+
+priv fn is_html_body(content_type: str, text: str) -> bool {
+    if content_type.contains("text/html") || content_type.contains("application/xhtml") {
+        return true
+    }
+    if !content_type.is_empty() {
+        return false
+    }
+    let head_end = text.floor_char_boundary(std.num.min<u64>(text.len(), 256u64))
+    let head = std.text.ascii_lower_str(text[0u64..head_end].clone()).trim()
+    head.starts_with("<!doctype html") || head.starts_with("<html")
+}
+
+priv fn is_text_content_type(content_type: str) -> bool {
+    content_type.is_empty()
+        || content_type.starts_with("text/")
+        || content_type.contains("json")
+        || content_type.contains("xml")
+        || content_type.contains("yaml")
+        || content_type.contains("toml")
+        || content_type.contains("javascript")
+}
+
+/// Fetches a page as text for the model, converting HTML to Markdown. Every redirect hop goes
+/// through the same URL guard as the first one.
+///
+/// This checks URLs, not DNS answers: the `http.Client` in scope decides which addresses a name
+/// may resolve to. Use `run_web_fetch_pinned` when that client allows private addresses.
+pub fn run_web_fetch(req: WebFetchRequest) -> WebFetchResult needs { http.Client } fails { ToolError } {
+    let max_bytes = std.num.clamp<u64>(req.max_bytes, 1u64, WEB_MAX_BODY_BYTES)
+    let url = guard_web_url(WEB_FETCH_TOOL, req.url, req.allow_private_ips)?
+    let hops = 0u64
+    while true {
+        let hop = fetch_web_hop(url.text, max_bytes)?
+        if http.is_redirect(hop.status) && !hop.location.is_empty() {
+            if hops >= WEB_MAX_REDIRECTS {
+                fail web_error(WEB_FETCH_TOOL, "stopped after ${WEB_MAX_REDIRECTS} redirects")
+            }
+            hops += 1u64
+            let target = try {
+                url.resolve(hop.location)?
+            } catch {
+                std.Malformed { .. } => fail web_error(WEB_FETCH_TOOL, "invalid redirect target '${hop.location}'")
+            }
+            let next = guard_web_url(WEB_FETCH_TOOL, target.text, req.allow_private_ips)?
+            if url.scheme == "https" && next.scheme != "https" {
+                fail web_error(WEB_FETCH_TOOL, "refused a redirect from https to http")
+            }
+            url = next
+            continue
+        }
+        let content_type = std.text.ascii_lower_str(hop.content_type)
+        let encoding = std.text.ascii_lower_str(hop.encoding).trim()
+        if !encoding.is_empty() && encoding != "identity" {
+            fail web_error(WEB_FETCH_TOOL, "unsupported content encoding '${encoding}'")
+        }
+        if !is_text_content_type(content_type) {
+            fail web_error(WEB_FETCH_TOOL, "unsupported content type '${content_type}' (HTTP ${hop.status})")
+        }
+        let WebHop { status, content_type: raw_type, body, truncated: cut, .. } = move hop
+        let text = decode_web_body(move body, content_type, cut)
+        let readable = if is_html_body(content_type, text) { html_to_markdown_at(text, url.text) } else { text }
+        let (content, shortened) = take_chars(readable, req.max_chars)
+        return WebFetchResult {
+            url: url.text.clone(),
+            status: status,
+            content_type: raw_type,
+            content: content,
+            truncated: cut || shortened,
+        }
+    }
+    fail web_error(WEB_FETCH_TOOL, "redirect loop")
+}
+
+/// `run_web_fetch` on its own client, which also refuses a public name that resolves to a private
+/// address and dials the very address it checked. Use this where the ambient client may reach
+/// private hosts, such as one shared with local model servers.
+pub fn run_web_fetch_pinned(req: WebFetchRequest) -> WebFetchResult needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { ToolError } {
+    provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: req.allow_private_ips }) } {
+        run_web_fetch(req)?
+    }
+}
+
+// ---- web_search ----
+
+@derive(Copy, Eq)
+priv enum SearchProvider {
+    Brave
+    Tavily
+    Searxng
+    DuckDuckGo
+}
+
+priv fn host_is(host: str, domain: str) -> bool {
+    host == domain || host.ends_with(".${domain}")
+}
+
+priv fn search_provider(endpoint: std.url.Url, configured: bool) -> SearchProvider {
+    if !configured || host_is(endpoint.host, "duckduckgo.com") {
+        .DuckDuckGo
+    } else if host_is(endpoint.host, "brave.com") {
+        .Brave
+    } else if host_is(endpoint.host, "tavily.com") {
+        .Tavily
+    } else {
+        .Searxng
+    }
+}
+
+@derive(std.Json)
+priv struct TavilySearchBody {
+    pub query: str
+    pub max_results: u64
+}
+
+priv fn with_search_query(base: str, key: str, value: str) -> str {
+    let out = ""
+    std.url.push_with_query(mut out, base, key, value)
+    out
+}
+
+priv fn build_search_request(provider: SearchProvider, endpoint: std.url.Url, req: WebSearchRequest, limit: u64) -> http.ClientRequest fails { http.InvalidHeader } {
+    let base = with_search_query(endpoint.text, "q", req.query)
+    let out = match provider {
+        .Brave => http.ClientRequest.get(with_search_query(base, "count", "${limit}"))
+            .with_header("x-subscription-token", req.api_key)?
+        .Tavily => http.ClientRequest.post(endpoint.text)
+            .with_json(TavilySearchBody { query: req.query.clone(), max_results: limit })
+            .with_bearer(req.api_key)?
+        .Searxng => {
+            let page = if endpoint.path == "/" { endpoint.resolve("/search") ?? endpoint.clone() } else { endpoint.clone() }
+            let url = with_search_query(with_search_query(page.text, "q", req.query), "format", "json")
+            let get = http.ClientRequest.get(url)
+            if req.api_key.is_empty() { get } else { get.with_bearer(req.api_key)? }
+        }
+        .DuckDuckGo => http.ClientRequest.get(base)
+    }
+    out.with_max_response_bytes(WEB_SEARCH_MAX_REPLY_BYTES)
+        .with_header("accept", if provider == .DuckDuckGo { "text/html" } else { "application/json" })?
+        .with_header("accept-encoding", "identity")?
+        .with_header("user-agent", WEB_USER_AGENT)?
+}
+
+/// `html` as one line of plain text: tags dropped, entities decoded, whitespace collapsed.
+priv fn html_inline_text(html: str) -> str {
+    let b: [u8] = html
+    let m = MarkdownWriter { out: std.bytes.Bytes.with_capacity(html.len()) }
+    let at = 0u64
+    while at < b.len() {
+        let open = html.find_from("<", at) ?? b.len()
+        md_text(mut m, html, at, open)
+        if open >= b.len() {
+            break
+        }
+        if read_html_tag(b, open) is .Some(tag) {
+            at = tag.next
+        } else {
+            md_text(mut m, "&lt;", 0u64, 4u64)
+            at = open + 1u64
+        }
+    }
+    let MarkdownWriter { out, .. } = move m
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn is_web_url(url: str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://")
+}
+
+priv fn json_text(v: std.json.Value, key: str) -> str {
+    let .Some(field) = v.get_view(key) else { return "" }
+    field.as_str() ?? ""
+}
+
+/// Hits from Brave (`web.results`), Tavily or SearXNG (`results`) JSON.
+priv fn parse_json_hits(raw: str, limit: u64) -> Vec<WebSearchHit> fails { ToolError } {
+    let root = try {
+        std.json.Value.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => fail web_error(WEB_SEARCH_TOOL, "the search provider sent invalid json")
+    }
+    let hits: Vec<WebSearchHit> = []
+    let web = root.get_view("web")
+    let found = if web is .Some(w) { w.get_view("results") } else { root.get_view("results") }
+    let .Some(results) = found else { return hits }
+    let i = 0u64
+    while hits.len() < limit {
+        let .Some(item) = results.at_view(i) else { break }
+        i += 1u64
+        let url = json_text(item, "url")
+        if !is_web_url(url) {
+            continue
+        }
+        let described = json_text(item, "description")
+        hits.push(WebSearchHit {
+            title: html_inline_text(json_text(item, "title")),
+            url: url,
+            snippet: html_inline_text(if described.is_empty() { json_text(item, "content") } else { described }),
+        })
+    }
+    hits
+}
+
+/// The page a DuckDuckGo result link leads to, or `""` for ads and internal links.
+priv fn duckduckgo_target(href: str) -> str {
+    let url = if href.starts_with("//") { "https:${href}" } else { href.clone() }
+    let parsed: Result<std.url.Url, std.Malformed> = try std.url.parse(url)
+    let .Ok(u) = parsed else { return "" }
+    let target = if host_is(u.host, "duckduckgo.com") {
+        std.url.query_param(u.query ?? "", "uddg") ?? ""
+    } else {
+        url
+    }
+    if is_web_url(target) { target } else { "" }
+}
+
+/// Hits from DuckDuckGo's `html` (`result__a`) and `lite` (`result-link`) result pages.
+priv fn parse_duckduckgo_hits(html: str, limit: u64) -> Vec<WebSearchHit> {
+    let b: [u8] = html
+    let hits: Vec<WebSearchHit> = []
+    // False while inside an ad, whose snippet must not land on the hit before it.
+    let open_hit = false
+    let at = 0u64
+    while at < b.len() {
+        let open = html.find_from("<", at) ?? b.len()
+        if open >= b.len() {
+            break
+        }
+        let .Some(tag) = read_html_tag(b, open) else {
+            at = std.num.max<u64>(skip_html_declaration(html, open), open + 1u64)
+            continue
+        }
+        at = tag.next
+        if tag.closing || (tag.name != "a" && tag.name != "td" && tag.name != "div") {
+            continue
+        }
+        let class = html_attr(html, tag, "class")
+        let is_title = tag.name == "a" && (class.contains("result__a") || class.contains("result-link"))
+        if !is_title && !class.contains("result__snippet") && !class.contains("result-snippet") {
+            continue
+        }
+        let end = html.find_from("</${tag.name}", at) ?? b.len()
+        let text = html_inline_text(html[at..end])
+        at = end
+        if is_title {
+            if hits.len() >= limit {
+                break
+            }
+            let url = duckduckgo_target(html_attr(html, tag, "href"))
+            open_hit = !url.is_empty()
+            if open_hit {
+                hits.push(WebSearchHit { title: text, url: url, snippet: "" })
+            }
+        } else if open_hit {
+            hits[hits.len() - 1u64].snippet = text
+            open_hit = false
+        }
+    }
+    hits
+}
+
+/// Remembers which search providers answered 429 and refuses to call them until their
+/// `Retry-After` has passed. Share one across every turn of a process.
+pub linear struct WebSearchCooldowns {
+    priv inner: std.sync.Shared<std.sync.Mutex<cache.Cache<str, u64>>>
+}
+
+pub fn WebSearchCooldowns.new() -> WebSearchCooldowns fails { ToolError } {
+    let table = try {
+        cache.Cache.new<str, u64>(cache.Config { max_entries: SEARCH_COOLDOWN_PROVIDERS })?
+    } catch {
+        cache.Error.InvalidConfig => fail web_error(WEB_SEARCH_TOOL, "invalid cooldown table size")
+    }
+    WebSearchCooldowns { inner: std.sync.Shared.new_mutex<cache.Cache<str, u64>>(move table) }
+}
+
+pub fn WebSearchCooldowns.share(c: WebSearchCooldowns) -> WebSearchCooldowns {
+    WebSearchCooldowns { inner: c.inner.share() }
+}
+
+pub fn WebSearchCooldowns.close(move c: WebSearchCooldowns) {
+    let WebSearchCooldowns { inner } = move c
+    std.sync.Shared.release_mutex<cache.Cache<str, u64>>(move inner)
+}
+
+/// Seconds until `provider` may be called again; `0` when it may be called now.
+pub fn WebSearchCooldowns.remaining_secs(c: WebSearchCooldowns, provider: str, now_ns: u64) -> u64 {
+    let until = std.sync.Shared.with_mutex<cache.Cache<str, u64>, u64>(c.inner) { mut t =>
+        t.get_at(provider, now_ns) ?? 0u64
+    }
+    if until <= now_ns { 0u64 } else { (until - now_ns + 999_999_999u64) / 1_000_000_000u64 }
+}
+
+priv fn start_search_cooldown(c: WebSearchCooldowns, provider: str, secs: u64, now_ns: u64) {
+    let ttl_ns = std.num.clamp<u64>(secs, 1u64, SEARCH_COOLDOWN_MAX_SECS) * 1_000_000_000u64
+    std.sync.Shared.with_mutex<cache.Cache<str, u64>, ()>(c.inner) { mut t =>
+        let _ = t.put_with_ttl(provider.clone(), now_ns + ttl_ns, ttl_ns, now_ns)
+    }
+}
+
+/// Searches unless the provider is cooling down after an earlier rate-limited reply.
+pub fn WebSearchCooldowns.search(c: WebSearchCooldowns, req: WebSearchRequest) -> Vec<WebSearchHit> needs { http.Client, std.sys.Clock } fails { ToolError } {
+    if req.query.trim().is_empty() {
+        fail web_error(WEB_SEARCH_TOOL, "query is empty")
+    }
+    let configured = !req.provider_url.trim().is_empty()
+    // The operator picks the provider, and a self-hosted SearXNG usually is on a private address.
+    let endpoint = guard_web_url(WEB_SEARCH_TOOL, if configured { req.provider_url } else { DUCKDUCKGO_HTML_URL }, true)?
+    let waiting = c.remaining_secs(endpoint.host, std.sys.Clock.now())
+    if waiting > 0u64 {
+        fail web_error(WEB_SEARCH_TOOL, "${endpoint.host} is rate limited; retry in ${waiting}s")
+    }
+    let provider = search_provider(endpoint, configured)
+    let limit = std.num.clamp<u64>(req.limit, 1u64, WEB_SEARCH_MAX_LIMIT)
+    let request = try {
+        build_search_request(provider, endpoint, req, limit)?
+    } catch {
+        _ => fail web_error(WEB_SEARCH_TOOL, "the search api key is not a valid header value")
+    }
+    let resp = try {
+        http.Client.execute(request)?
+    } catch {
+        err => fail web_error(WEB_SEARCH_TOOL, "search failed: ${err.describe()}")
+    }
+    // DuckDuckGo answers 202 with a challenge page instead of 429.
+    if resp.status == 429u16 || (provider == .DuckDuckGo && resp.status == 202u16) {
+        let secs = resp.retry_after_secs() ?? SEARCH_COOLDOWN_SECS
+        start_search_cooldown(c, endpoint.host, secs, std.sys.Clock.now())
+        fail web_error(WEB_SEARCH_TOOL, "${endpoint.host} is rate limited; retry in ${std.num.clamp<u64>(secs, 1u64, SEARCH_COOLDOWN_MAX_SECS)}s")
+    }
+    // Redirects are not followed: they would carry the api key to another host.
+    if resp.status != 200u16 {
+        fail web_error(WEB_SEARCH_TOOL, "${endpoint.host} answered HTTP ${resp.status}")
+    }
+    let body = std.bytes.Bytes.from_vec(resp.body.clone())
+    let text = std.bytes.Bytes.into_str_lossy(move body)
+    if provider == .DuckDuckGo {
+        return parse_duckduckgo_hits(text, limit)
+    }
+    parse_json_hits(text, limit)?
+}
+
+/// One search with no memory of earlier ones. Call `WebSearchCooldowns.search` on a shared table
+/// to stop calling a provider that has answered 429.
+pub fn run_web_search(req: WebSearchRequest) -> Vec<WebSearchHit> needs { http.Client, std.sys.Clock } fails { ToolError } {
+    let cooldowns = WebSearchCooldowns.new()?
+    defer WebSearchCooldowns.close(move cooldowns)
+    cooldowns.search(req)?
+}
+
+/// Official `blood bench` micro-benchmark: a ~20 KiB documentation page converted to Markdown.
+pub fn bench_html_to_markdown(mut b: std.perf.Bencher) -> u64 {
+    let section = "<h2 class=\"t\">Section &amp; title</h2>\n<p>Some <a href=\"/docs/a?x=1&amp;y=2\">linked text</a> with <code>inline()</code>.</p><ul><li>one</li><li>two &lt;three&gt;</li></ul><script>var x = '<p>';</script><pre><code>let x = 1\nlet y = 2</code></pre>"
+    let page = "<!doctype html><html><body>${section.repeat(80u64)}</body></html>"
+    let acc = 0u64
+    while b.step() {
+        acc = acc.wrapping_add(html_to_markdown(page).len())
+    }
+    acc
+}

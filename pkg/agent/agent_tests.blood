@@ -454,3 +454,137 @@ test "execute_tool_batch_parallel returns results and errors in call order" {
         assert res[2] == .Ok("README contents")
     }
 }
+
+/// Asks for reads around one write, so the step holds two parallel runs and a barrier.
+priv layer MixedCallsLlm: Llm {
+    fn complete(_model: str, _system_prompt: str, messages: [Message], _on_delta: LlmDelta -> bool) -> LlmReply fails { LlmError } {
+        if messages.len() == 1u64 {
+            return LlmReply {
+                text: "",
+                thinking: "",
+                tool_calls: [
+                    ToolCall { id: "r1", name: "read_file", args_json: "{}" },
+                    ToolCall { id: "r2", name: "grep", args_json: "{}" },
+                    ToolCall { id: "w1", name: "write_file", args_json: "{}" },
+                    ToolCall { id: "r3", name: "read_file", args_json: "{}" },
+                    ToolCall { id: "r4", name: "web_fetch", args_json: "{}" },
+                    ToolCall { id: "r5", name: "glob", args_json: "{}" },
+                    ToolCall { id: "w2", name: "bash", args_json: "{}" },
+                    ToolCall { id: "r6", name: "read_file", args_json: "{}" },
+                ],
+                usage: TokenUsage {},
+            }
+        }
+        LlmReply { text: "mixed done", thinking: "", tool_calls: [], usage: TokenUsage {} }
+    }
+}
+
+/// Logs when each call begins and ends, with a sleep between so that concurrent calls overlap.
+priv layer SpanTools(spans: std.sync.Shared<std.sync.Mutex<Vec<str>>>): ToolRunner needs { std.sys.Clock } {
+    fn execute(call: ToolCall) -> str fails { ToolError } {
+        log_span(spans, "begin")
+        std.sys.Clock.sleep(std.time.millis(60i64))
+        log_span(spans, "end")
+        "out:${call.id}"
+    }
+}
+
+priv fn log_span(spans: std.sync.Shared<std.sync.Mutex<Vec<str>>>, edge: str) {
+    std.sync.Shared.with_mutex<Vec<str>, ()>(spans, { mut v => v.push(edge.clone()) })
+}
+
+test "a mixed step runs each contiguous read-only run in parallel and treats writes as barriers" {
+    let spans = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex<Vec<str>>(move spans)
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex<Vec<str>>(move seen)
+    let rows = std.sync.Shared.new_mutex<ParallelStepRows>(ParallelStepRows { rows: Map.new() })
+    defer std.sync.Shared.release_mutex<ParallelStepRows>(move rows)
+    let ids: Vec<str> = ["r1", "r2", "w1", "r3", "r4", "r5", "w2", "r6"]
+    let req = TurnRequest { thread_id: "thr-mixed", model: "m", system_prompt: "s", prompt: "mix" }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { MixedCallsLlm, SpanTools(spans), ToolEventLog(seen), ParallelMemSteps(rows), NoopTurnControl } {
+            let out = run_turn_durable_parallel(req, "wf-mixed", [])?
+            // Overlap inside a run, none across a barrier: 2 reads, write, 3 reads, bash, 1 read.
+            assert tool_event_lines(spans) == [
+                "begin", "begin", "end", "end",
+                "begin", "end",
+                "begin", "begin", "begin", "end", "end", "end",
+                "begin", "end",
+                "begin", "end",
+            ]
+            assert out.text == "mixed done" && out.messages.len() == 11u64
+            for i in 0..ids.len() {
+                assert out.messages[i + 2u64].tool_call_id == ids[i]
+                assert out.messages[i + 2u64].content == "out:${ids[i]}"
+                let saved = std.sync.Shared.with_mutex<ParallelStepRows, str>(rows, { mut m: ParallelStepRows => m.rows.lookup(i.to_i64() + 1i64) ?? "" })
+                assert saved == "out:${ids[i]}"
+            }
+            let done: Vec<str> = []
+            for line in tool_event_lines(seen) {
+                if line.starts_with("done:") {
+                    done.push(line.clone())
+                }
+            }
+            assert done.len() == ids.len()
+            for i in 0..ids.len() {
+                assert done[i] == "done:${ids[i]}=out:${ids[i]}"
+            }
+        }
+    }
+}
+
+test "apply_output_budget caps wide lines and total size, keeps both ends, and is idempotent" {
+    assert apply_output_budget("a\nb\n") == "a\nb\n"
+    assert apply_output_budget("") == ""
+    let wide = apply_output_budget("top\nHEAD${"é漢".repeat(500u64)}TAIL\nend\n")
+    let lines = wide.lines()
+    assert lines[0] == "top" && lines[2] == "end" && wide.ends_with("end\n")
+    assert lines[1].starts_with("HEAD") && lines[1].ends_with("TAIL") && lines[1].contains(" bytes]... ")
+    assert lines[1].len() <= 512u64
+    assert std.text.from_utf8(std.bytes.of_str(wide))? == wide
+
+    let log = "FIRST\n${"some 漢 log line\n".repeat(5000u64)}LAST"
+    let cut = apply_output_budget(log)
+    assert cut.starts_with("FIRST\n") && cut.ends_with("LAST") && cut.contains("[omitted ")
+    assert cut.len() <= 12000u64 && cut.len() > 11000u64
+    assert apply_output_budget(cut) == cut && apply_output_budget(wide) == wide
+    for cap in 0u64..200u64 {
+        assert apply_output_budget(log, cap, 0u64).len() <= cap
+        assert apply_output_budget("é漢".repeat(100u64), 12000u64, cap + 1u64).len() <= cap + 1u64
+    }
+}
+
+test "one-line json results keep their full width, and a saved output replays unchanged" {
+    let doc = "{\"content\":\"${"word ".repeat(1000u64)}\"}"
+    assert budget_tool_output(doc) == doc
+    assert budget_tool_output("log\n${doc}").len() < 600u64
+    let giant = budget_tool_output("[\"${"x".repeat(50000u64)}\"]")
+    assert giant.len() <= 12000u64 && giant.ends_with("\"]")
+    assert budget_replayed_output(giant) == giant && budget_replayed_output(doc) == doc
+}
+
+priv layer GiantTools: ToolRunner {
+    fn execute(call: ToolCall) -> str fails { ToolError } {
+        "${call.id}\n${"a line of output\n".repeat(20000u64)}"
+    }
+}
+
+test "sequential and parallel tool outputs pass the same budget before the model and StepStore see them" {
+    let rows = std.sync.Shared.new_mutex<ParallelStepRows>(ParallelStepRows { rows: Map.new() })
+    defer std.sync.Shared.release_mutex<ParallelStepRows>(move rows)
+    let req = TurnRequest { thread_id: "thr-big", model: "m", system_prompt: "s", prompt: "big" }
+    provide { std.sys.Host, std.tasks.PoolTasks, FourSlowCallsLlm, GiantTools, NoopSink, NoopTurnControl } {
+        let sequential = run_turn(req, [])?
+        provide { ParallelMemSteps(rows) } {
+            let parallel = run_turn_durable_parallel(req, "wf-big", [])?
+            for i in 2u64..6u64 {
+                let content = sequential.messages[i].content
+                assert content.len() <= 12000u64 && content.starts_with("c${i - 1u64}\n") && content.contains("[omitted ")
+                assert parallel.messages[i].content == content
+                let saved = std.sync.Shared.with_mutex<ParallelStepRows, str>(rows, { mut m: ParallelStepRows => m.rows.lookup(i.to_i64() - 1i64) ?? "" })
+                assert saved == content
+            }
+        }
+    }
+}

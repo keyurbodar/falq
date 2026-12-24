@@ -530,6 +530,79 @@ priv fn load_tool_step(workflow_id: str, seq: i64) -> Option<str> needs { StepSt
     StepStore.load_step(workflow_id, seq)
 }
 
+/// The most bytes one tool output may add to the model context.
+priv const TOOL_OUTPUT_MAX_BYTES: u64 = 12000u64
+/// Room set aside for an omission marker, so that a cut text still fits its budget.
+priv const OMISSION_MARKER_BYTES: u64 = 48u64
+
+/// `line` within `max_bytes`, keeping its start and end around a marker when there is room for one.
+priv fn push_capped_line(mut out: std.bytes.Bytes, line: view str, max_bytes: u64) {
+    if line.len() <= max_bytes {
+        out.push_str(line)
+        return
+    }
+    if max_bytes < OMISSION_MARKER_BYTES * 2u64 {
+        out.push_str(line[0u64..line.floor_char_boundary(max_bytes)])
+        return
+    }
+    let kept = max_bytes - OMISSION_MARKER_BYTES
+    let head_end = line.floor_char_boundary(kept * 65u64 / 100u64)
+    let tail_start = ceil_char_boundary(line, line.len() - (kept - kept * 65u64 / 100u64))
+    out.push_str(line[0u64..head_end])
+    out.push_str(" ...[omitted ")
+    out.push_u64(tail_start - head_end)
+    out.push_str(" bytes]... ")
+    out.push_str(line[tail_start..line.len()])
+}
+
+/// Cuts every line of `text` to `max_line_bytes`; `0` leaves lines alone.
+priv fn cap_line_widths(text: str, max_line_bytes: u64) -> str {
+    if max_line_bytes == 0u64 || text.len() <= max_line_bytes {
+        return text.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let at = 0u64
+    while at < text.len() {
+        let end = text.find_from("\n", at) ?? text.len()
+        push_capped_line(mut out, text[at..end], max_line_bytes)
+        if end < text.len() {
+            out.push_byte('\n')
+        }
+        at = end + 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Cuts lines to `max_line_bytes`, then drops the middle of what remains to fit `max_bytes`,
+/// markers included. Applying it again changes nothing.
+pub fn apply_output_budget(text: str, max_bytes: u64 = TOOL_OUTPUT_MAX_BYTES, max_line_bytes: u64 = 512u64) -> str {
+    let capped = cap_line_widths(text, max_line_bytes)
+    if capped.len() <= max_bytes {
+        return capped
+    }
+    if max_bytes < OMISSION_MARKER_BYTES * 2u64 {
+        return capped[0u64..capped.floor_char_boundary(max_bytes)].clone()
+    }
+    truncate_tool_output(capped, max_bytes - OMISSION_MARKER_BYTES)
+}
+
+/// The budget every fresh tool output passes, sequential or parallel, before the model, the event
+/// stream or a `StepStore` sees it. Many tools answer with one line of JSON (`doc_read`,
+/// `codemode`), where the line is the whole result, so only the total size limits those.
+priv fn budget_tool_output(raw: str) -> str {
+    let body = raw.trim()
+    let one_line_json = (body.starts_with("{") || body.starts_with("[")) && !body.contains("\n")
+    if one_line_json {
+        return apply_output_budget(raw, TOOL_OUTPUT_MAX_BYTES, 0u64)
+    }
+    apply_output_budget(raw)
+}
+
+/// Bounds a step saved before outputs had a budget, and leaves one saved since then unchanged.
+priv fn budget_replayed_output(saved: str) -> str {
+    apply_output_budget(saved, TOOL_OUTPUT_MAX_BYTES, 0u64)
+}
+
 priv fn run_one_tool(tc: ToolCall) -> str needs { ToolRunner } {
     try {
         ToolRunner.execute(tc)?
@@ -562,9 +635,9 @@ priv fn run_tools_sequential(tcs: [ToolCall], phase: ToolPhase) -> ToolPhaseResu
                 let tool_seq = durable_seq
                 durable_seq += 1i64
                 let result = if load_tool_step(phase.workflow_id, tool_seq) is .Some(memo_out) {
-                    memo_out
+                    budget_replayed_output(memo_out)
                 } else {
-                    let fresh_out = run_one_tool(tc)
+                    let fresh_out = budget_tool_output(run_one_tool(tc))
                     if !phase.workflow_id.is_empty() {
                         StepStore.save_step(phase.workflow_id, tool_seq, tc.name, fresh_out)
                     }
@@ -632,21 +705,51 @@ pub fn is_parallel_safe_tool(name: str) -> bool {
         || name == "read_skill"
         || name == "hashline_read"
         || name == "syntax_search"
+        || name == "web_fetch"
+        || name == "web_search"
 }
 
-priv fn all_parallel_safe(tcs: [ToolCall]) -> bool {
-    for tc in tcs {
-        if !is_parallel_safe_tool(tc.name) {
-            return false
-        }
+/// The end of the run of parallel-safe calls that starts at `from` (`from` itself when that call is a barrier).
+priv fn parallel_run_end(tcs: [ToolCall], from: u64) -> u64 {
+    let end = from
+    while end < tcs.len() && is_parallel_safe_tool(tcs[end].name) {
+        end += 1u64
     }
-    tcs.len() > 1u64
+    end
 }
 
+/// Splits a step into maximal runs of read-only calls, each run concurrent, with every other call
+/// a barrier: it starts after all calls before it have finished and ends before any after it starts.
 priv fn run_tools_parallel(tcs: [ToolCall], phase: ToolPhase) -> ToolPhaseResult needs { std.tasks.Tasks, ToolRunner, EventSink, StepStore, TurnControl } {
-    if !all_parallel_safe(tcs) {
-        return run_tools_sequential(tcs, phase)
+    let messages: Vec<Message> = Vec.with_capacity(tcs.len())
+    let at = 0u64
+    let durable_seq = phase.durable_seq
+    let cancelled = phase.cancelled
+    while at < tcs.len() {
+        let run_end = parallel_run_end(tcs, at)
+        let concurrent = run_end - at > 1u64
+        let end = if concurrent { run_end } else { at + 1u64 }
+        let segment = ToolPhase {
+            workflow_id: phase.workflow_id.clone(),
+            durable_seq: durable_seq,
+            plan_mode: phase.plan_mode,
+            approve_tools: phase.approve_tools,
+            cancelled: cancelled,
+        }
+        let done = if concurrent {
+            run_read_only_batch(tcs[at..end], segment)
+        } else {
+            run_tools_sequential(tcs[at..end], segment)
+        }
+        durable_seq = done.durable_seq
+        cancelled = done.cancelled
+        messages.append_move(move done.messages)
+        at = end
     }
+    ToolPhaseResult { messages: messages, durable_seq: durable_seq, cancelled: cancelled }
+}
+
+priv fn run_read_only_batch(tcs: [ToolCall], phase: ToolPhase) -> ToolPhaseResult needs { std.tasks.Tasks, ToolRunner, EventSink, StepStore, TurnControl } {
     let durable_seq = phase.durable_seq
     let cancelled = phase.cancelled
     let slots: Vec<ToolSlot> = Vec.with_capacity(tcs.len())
@@ -667,7 +770,7 @@ priv fn run_tools_parallel(tcs: [ToolCall], phase: ToolPhase) -> ToolPhaseResult
                 let tool_seq = durable_seq
                 durable_seq += 1i64
                 if load_tool_step(phase.workflow_id, tool_seq) is .Some(memo_out) {
-                    slots.push(.Answered { output: memo_out, blocked: false })
+                    slots.push(.Answered { output: budget_replayed_output(memo_out), blocked: false })
                 } else {
                     slots.push(.Batched { seq: tool_seq, index: batch.len() })
                     batch.push(tc.clone())
@@ -698,7 +801,7 @@ priv fn run_tools_parallel(tcs: [ToolCall], phase: ToolPhase) -> ToolPhaseResult
                     .Ok(text) => text.clone()
                     .Err(message) => "error: ${message}"
                 }
-                let result = truncate_tool_output(raw)
+                let result = budget_tool_output(raw)
                 if !phase.workflow_id.is_empty() {
                     StepStore.save_step(phase.workflow_id, seq, tc.name, result)
                 }
@@ -708,4 +811,16 @@ priv fn run_tools_parallel(tcs: [ToolCall], phase: ToolPhase) -> ToolPhaseResult
         }
     }
     ToolPhaseResult { messages: out, durable_seq: durable_seq, cancelled: cancelled }
+}
+
+/// Official `blood bench` micro-benchmark: a 200 KiB log with some over-wide lines cut to budget.
+pub fn bench_apply_output_budget(mut b: std.perf.Bencher) -> u64 {
+    let short = "src/main.blood:42: let value = compute(input)\n"
+    let wide = "${"x".repeat(2000u64)}\n"
+    let log = "${short.repeat(40u64)}${wide}".repeat(50u64)
+    let acc = 0u64
+    while b.step() {
+        acc = acc.wrapping_add(apply_output_budget(log).len())
+    }
+    acc
 }

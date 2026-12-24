@@ -1,0 +1,61 @@
+/// Mid-turn control seam for `run_turn_durable`: cancellation, steering, and human approval.
+namespace agent
+
+pub service TurnControl {
+    /// True once the turn has been told to stop.
+    fn is_cancelled() -> bool
+    /// Takes the steering messages that arrived since the last call.
+    fn drain_steer() -> Vec<str>
+    /// Asks a human to approve one tool call and blocks until they answer. False means denied or cancelled.
+    fn request_confirm(call_id: str, tool: str, args_json: str) -> bool
+}
+
+/// Control for a turn nobody is watching: never cancelled, never steered. It denies approvals, because
+/// nobody is there to give one.
+pub layer NoopTurnControl: TurnControl {
+    fn is_cancelled() -> bool { false }
+    fn drain_steer() -> Vec<str> { [] }
+    fn request_confirm(call_id: str, tool: str, args_json: str) -> bool {
+        let _ = call_id
+        let _ = tool
+        let _ = args_json
+        false
+    }
+}
+
+pub const MODE_APPROVAL_REQUIRED: str = "approval-required"
+
+pub const CANCELLED_TOOL_OUTPUT: str = "cancelled by user"
+
+/// The mode a turn started on behalf of another turn runs in: a restricted origin never gains freedom by
+/// handing its work to a less restricted thread.
+pub fn inherit_mode(origin: str, own: str) -> str {
+    if origin == "plan" || own == "plan" {
+        return "plan"
+    }
+    if origin == MODE_APPROVAL_REQUIRED {
+        return MODE_APPROVAL_REQUIRED
+    }
+    if own.is_empty() { "default" } else { own.clone() }
+}
+
+/// Journal ids for steering live far above the LLM/tool sequence, so adding a steering message never
+/// renumbers the steps a replay looks up.
+priv const STEER_STEP_BASE: i64 = 1_000_000
+
+/// Steering for `step`, identical on replay: a journaled entry wins. New messages are only accepted when
+/// the step's LLM call has not run yet, because a memoized reply could no longer react to them.
+priv fn take_steer(workflow_id: str, step: u64, accept_new: bool) -> Vec<str> needs { StepStore, TurnControl } {
+    let seq = STEER_STEP_BASE + step.to_i64()
+    if !workflow_id.is_empty() && StepStore.load_step(workflow_id, seq) is .Some(raw) {
+        return std.json.decode<Vec<str>>(raw) ?? []
+    }
+    if !accept_new {
+        return []
+    }
+    let fresh = TurnControl.drain_steer()
+    if !fresh.is_empty() && !workflow_id.is_empty() {
+        StepStore.save_step(workflow_id, seq, "turn.steer", std.json.encode(fresh))
+    }
+    fresh
+}

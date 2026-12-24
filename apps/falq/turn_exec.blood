@@ -1,0 +1,732 @@
+/// Runs durable turns on `agent.TurnRuntime`: submit, execute, settle, and resume after a restart.
+/// Every way to start a turn (HTTP, steering, subagents, `send_to_thread`, routines) goes through `submit_turn`.
+namespace falq
+
+/// Everything a worker needs to run a turn. HTTP handlers and workers borrow one instance.
+pub linear struct FalqRuntime {
+    pub db: std.sync.Shared<std.sync.Mutex<store.Store>>
+    pub hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>
+    pub subagents: std.sync.Shared<std.sync.Mutex<agent.SubagentHubState>>
+    pub turns: agent.TurnRuntime
+    pub jwt_secret: str
+}
+
+pub fn FalqRuntime.open(
+    db: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
+    subagents: std.sync.Shared<std.sync.Mutex<agent.SubagentHubState>>,
+    jwt_secret: str,
+    workers: u64 = agent.TURN_WORKERS,
+) -> FalqRuntime needs { std.sys.Random } fails { std.sys.IoError } {
+    let turns = agent.TurnRuntime.new(workers)?
+    FalqRuntime {
+        db: db.share(),
+        hub: hub.share(),
+        subagents: subagents.share(),
+        turns: move turns,
+        jwt_secret: jwt_secret.clone(),
+    }
+}
+
+/// Another handle to the same runtime. Every handle needs its own `close`.
+pub fn FalqRuntime.share(fx: FalqRuntime) -> FalqRuntime {
+    FalqRuntime {
+        db: fx.db.share(),
+        hub: fx.hub.share(),
+        subagents: fx.subagents.share(),
+        turns: fx.turns.share(),
+        jwt_secret: fx.jwt_secret.clone(),
+    }
+}
+
+/// Wraps a handle so that layers and forked tasks can hold it: the language refuses to share a bare struct of
+/// `Shared` fields between threads. Users take their own handle with [[FalqRuntime.from_cell]].
+pub fn FalqRuntime.to_cell(fx: FalqRuntime) -> std.sync.Shared<std.sync.Mutex<FalqRuntime>> {
+    std.sync.Shared.new_mutex<FalqRuntime>(fx.share())
+}
+
+pub fn FalqRuntime.from_cell(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>) -> FalqRuntime {
+    std.sync.Shared.with_mutex<FalqRuntime, FalqRuntime>(cell) { mut fx => fx.share() }
+}
+
+pub fn FalqRuntime.close_cell(move cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>) needs { std.sys.Fs } {
+    std.sync.Shared.release_mutex_with<FalqRuntime>(move cell) { move fx => FalqRuntime.close(move fx) }
+}
+
+pub fn FalqRuntime.close(move fx: FalqRuntime) needs { std.sys.Fs } {
+    let FalqRuntime { db, hub, subagents, turns, .. } = move fx
+    agent.TurnRuntime.close(move turns)
+    std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents)
+    std.sync.Shared.release_mutex<agent.EventHubState>(move hub)
+    std.sync.Shared.release_mutex_with<store.Store>(move db) { move s => s.close() }
+}
+
+@derive(Eq, Show)
+pub enum SubmitResult {
+    Queued
+    Duplicate { row: store.DurableTurnRow }
+    Rejected { error: str }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ThreadReply {
+    pub turn_id: str
+    pub phase: str
+    pub text: str = ""
+    pub error: str = ""
+}
+
+@derive(std.Json)
+priv struct SubagentFinishedWire {
+    pub task_id: str
+    pub parent_thread_id: str
+    pub status: str
+    pub result_text: str
+    pub error: str
+}
+
+/// Longest a turn blocks on another thread's reply before it carries on without one.
+priv const REPLY_TIMEOUT_NS: u64 = 600_000_000_000
+
+pub fn wall_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1000000i64
+}
+
+/// An id no other request uses, for turns whose caller supplied none.
+priv fn fresh_op_id(prefix: str) -> str needs { std.sys.Clock } {
+    "${prefix}:${std.sys.Clock.wall().ns}:${std.sync.next_unique_id()}"
+}
+
+pub fn turn_phase_ok(phase: str) -> bool {
+    phase == "done" || phase == "queued" || phase == "running" || phase == "waiting_confirm"
+}
+
+priv fn turn_phase_live(phase: str) -> bool {
+    phase == "queued" || phase == "running" || phase == "waiting_confirm"
+}
+
+pub fn turn_by_op(fx: FalqRuntime, op_id: str) -> Option<store.DurableTurnRow> needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex<store.Store, Option<store.DurableTurnRow>>(fx.db) { mut s => s.get_turn_by_op_id(op_id) ?? .None }
+}
+
+priv fn load_thread(fx: FalqRuntime, id: str) -> Option<store.ThreadRow> needs { std.sys.Fs, std.sys.Clock } {
+    std.sync.Shared.with_mutex<store.Store, Option<store.ThreadRow>>(fx.db) { mut s => s.get_thread(id) ?? .None }
+}
+
+pub fn thread_mode(fx: FalqRuntime, id: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    if load_thread(fx, id) is .Some(t) && !t.interaction_mode.is_empty() { t.interaction_mode.clone() } else { "default" }
+}
+
+/// Persists a turn, then queues it. The row comes first, so an accepted turn survives a crash.
+pub fn submit_turn(fx: FalqRuntime, job: agent.TurnJob) -> SubmitResult needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = wall_ms()
+    let queued = job.clone()
+    queued.created_at = now_ms
+    let inserted: Result<bool, str> = std.sync.Shared.with_mutex<store.Store, Result<bool, str>>(fx.db) { mut s =>
+        try {
+            .Ok(s.insert_durable_turn(store.DurableTurnRow {
+                id: job.turn_id.clone(),
+                thread_id: job.thread_id.clone(),
+                op_id: job.op_id.clone(),
+                phase: "queued",
+                prompt: job.prompt.clone(),
+                max_attempts: job.max_attempts.to_i64(),
+                created_at: now_ms,
+                updated_at: now_ms,
+                options_json: std.json.encode(job.options),
+            })?)
+        } catch {
+            err => .Err(std.text.show(err))
+        }
+    }
+    match inserted {
+        .Err(e) => return .Rejected { error: e.clone() }
+        .Ok(fresh) => {
+            if !fresh {
+                if turn_by_op(fx, job.op_id) is .Some(row) { return .Duplicate { row: row } }
+                return .Rejected { error: "turn id '${job.turn_id}' is already in use" }
+            }
+        }
+    }
+    if !fx.turns.submit(queued) {
+        let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => (try s.withdraw_queued_turn(job.turn_id)).is_ok() }
+        return .Rejected { error: "turn queue is full" }
+    }
+    .Queued
+}
+
+/// Delivers `text` to a thread: into its running turn before the next model step, or as a new turn when
+/// it is idle. `options` and `op_id` only matter for a new turn.
+pub fn steer_thread(
+    fx: FalqRuntime,
+    thread_id: str,
+    text: str,
+    options: agent.TurnOptions,
+    op_id: str,
+) -> SteerReply needs { std.sys.Fs, std.sys.Clock } {
+    if fx.turns.active_turn(thread_id) is .Some(turn_id) {
+        let now_ms = wall_ms()
+        // Mail first: once the turn takes the message, it consumes the matching mail row.
+        let saved = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+            (try s.send_workflow_mail(turn_id, "steer", std.json.encode(text), now_ms)).is_ok()
+        }
+        if !saved {
+            return SteerReply { ok: false, error: "failed to persist the steering message" }
+        }
+        if fx.turns.steer(thread_id, turn_id, text) {
+            return SteerReply { ok: true, steered: true, turn_id: turn_id }
+        }
+    }
+    let new_id = "turn:${thread_id}:${op_id}"
+    let res = submit_turn(fx, agent.TurnJob {
+        turn_id: new_id.clone(),
+        thread_id: thread_id.clone(),
+        op_id: op_id.clone(),
+        prompt: text.clone(),
+        options: options.clone(),
+    })
+    match res {
+        .Queued => SteerReply { ok: true, turn_id: new_id }
+        .Duplicate { row } => SteerReply { ok: true, turn_id: row.id.clone() }
+        .Rejected { error } => SteerReply { ok: false, error: error.clone() }
+    }
+}
+
+/// Steering from a person, who carries no delegation chain.
+pub fn steer_from_user(fx: FalqRuntime, thread_id: str, text: str) -> SteerReply needs { std.sys.Fs, std.sys.Clock } {
+    steer_thread(fx, thread_id, text, agent.TurnOptions { interaction_mode: thread_mode(fx, thread_id) }, fresh_op_id("steer"))
+}
+
+/// Cancels a thread's running turn and every queued one. False when there was nothing to cancel.
+pub fn abort_thread(fx: FalqRuntime, thread_id: str) -> bool needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let (running, dropped) = fx.turns.cancel_thread(thread_id)
+    let now_ms = wall_ms()
+    let updated = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+        s.update_thread_active_turn_phase(thread_id, "cancelled", now_ms) ?? false
+    }
+    // The worker settles the running turn; turns that never started are settled here.
+    for job in dropped {
+        settle_turn(fx, job, ThreadReply { turn_id: job.turn_id.clone(), phase: "cancelled" })
+    }
+    running || updated
+}
+
+/// Records a human decision and resumes the waiting turn.
+pub fn confirm_thread(fx: FalqRuntime, thread_id: str, body: ConfirmRequest) -> OkReply needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = wall_ms()
+    let answered: Result<Option<str>, str> = std.sync.Shared.with_mutex<store.Store, Result<Option<str>, str>>(fx.db) { mut s =>
+        try { .Ok(s.answer_confirm(thread_id, body.call_id, body.approved, now_ms)?) } catch { err => .Err(std.text.show(err)) }
+    }
+    match answered {
+        .Ok(found) => {
+            if found is .None {
+                return OkReply { ok: false, error: "no matching tool call is waiting for approval" }
+            }
+            fx.turns.wake(thread_id)
+            OkReply { ok: true }
+        }
+        .Err(e) => OkReply { ok: false, error: e.clone() }
+    }
+}
+
+/// Starts a subagent on the worker pool and returns at once. Repeating the same delegation returns the existing
+/// task, so a replayed tool call does not start a second one.
+pub fn start_subagent(
+    fx: FalqRuntime,
+    inp: agent.DelegateInput,
+    origin: agent.TurnOptions,
+    model: str,
+    notify_parent: bool,
+) -> agent.SubagentTaskRecord needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+    if agent.thread_hop_error(origin, inp.parent_thread_id, inp.task_id) is .Some(why) {
+        fail agent.ToolError { tool: "delegate_task", message: why }
+    }
+    let op_id = "sub:${inp.task_id}"
+    if turn_by_op(fx, op_id) is .Some(row) {
+        let prev = decode_options(row.options_json)
+        if prev.parent_thread_id == inp.parent_thread_id && row.prompt == inp.prompt {
+            return agent.SubagentTaskRecord {
+                task_id: inp.task_id.clone(),
+                parent_thread_id: inp.parent_thread_id.clone(),
+                machine_id: inp.machine_id.clone(),
+                prompt: inp.prompt.clone(),
+                status: subagent_status(row.phase),
+                result_text: row.result_text.clone(),
+                error_msg: row.error_msg.clone(),
+            }
+        }
+        fail agent.ToolError { tool: "delegate_task", message: "task_id '${inp.task_id}' is already in use" }
+    }
+    let rec = std.sync.Shared.with_mutex<agent.SubagentHubState, Result<agent.SubagentTaskRecord, agent.ToolError>>(fx.subagents) { mut st =>
+        try st.delegate(inp)
+    }
+    let record = match rec {
+        .Ok(r) => r.clone()
+        .Err(e) => fail e.clone()
+    }
+    let options = origin.hop(inp.parent_thread_id, "default")
+    options.model = model.clone()
+    options.machine_id = inp.machine_id.clone()
+    options.parent_thread_id = inp.parent_thread_id.clone()
+    options.notify_parent = notify_parent
+    let res = submit_turn(fx, agent.TurnJob {
+        turn_id: op_id.clone(),
+        thread_id: inp.task_id.clone(),
+        op_id: op_id,
+        prompt: inp.prompt.clone(),
+        options: options,
+    })
+    if res is .Queued {
+        return record
+    }
+    std.sync.Shared.with_mutex<agent.SubagentHubState, ()>(fx.subagents) { mut st => st.withdraw(inp.task_id) }
+    fail agent.ToolError { tool: "delegate_task", message: if res is .Rejected { error } { error.clone() } else { "task_id is already in use" } }
+}
+
+/// Cancels a subagent's live turn as well as its record.
+pub fn stop_subagent(fx: FalqRuntime, task_id: str) -> bool needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let known = std.sync.Shared.with_mutex<agent.SubagentHubState, bool>(fx.subagents) { mut st => st.cancel(task_id) }
+    if known {
+        let _ = abort_thread(fx, task_id)
+    }
+    known
+}
+
+priv fn subagent_status(phase: str) -> str {
+    if phase == "done" {
+        "completed"
+    } else if turn_phase_live(phase) {
+        "running"
+    } else if phase == "cancelled" {
+        "cancelled"
+    } else {
+        "failed"
+    }
+}
+
+/// Sends `message` to another thread as a new turn on behalf of a turn on `from_thread`. With
+/// `wait_for_reply`, blocks this worker until that turn ends and returns its answer.
+pub fn send_to_thread(
+    fx: FalqRuntime,
+    from_thread: str,
+    from_turn: str,
+    origin: agent.TurnOptions,
+    target: str,
+    message: str,
+    wait_for_reply: bool,
+    op_id: str,
+) -> ThreadReply needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+    if agent.thread_hop_error(origin, from_thread, target) is .Some(why) {
+        fail agent.ToolError { tool: "send_to_thread", message: why }
+    }
+    if load_thread(fx, target) is .None {
+        fail agent.ToolError { tool: "send_to_thread", message: "thread '${target}' does not exist" }
+    }
+    if wait_for_reply && fx.turns.begin_reply_wait(from_thread, target) is .Some(why) {
+        fail agent.ToolError { tool: "send_to_thread", message: why }
+    }
+    defer fx.turns.end_reply_wait(from_thread)
+    let options = origin.hop(from_thread, thread_mode(fx, target))
+    if wait_for_reply {
+        options.reply_to_turn = from_turn.clone()
+        options.reply_to_thread = from_thread.clone()
+    }
+    let turn_id = "turn:${target}:${op_id}"
+    let res = submit_turn(fx, agent.TurnJob {
+        turn_id: turn_id.clone(),
+        thread_id: target.clone(),
+        op_id: op_id.clone(),
+        prompt: "[Message from thread ${from_thread}]\n${message}",
+        options: options,
+    })
+    if res is .Rejected { error } {
+        fail agent.ToolError { tool: "send_to_thread", message: error.clone() }
+    }
+    if !wait_for_reply {
+        return ThreadReply { turn_id: turn_id, phase: "queued" }
+    }
+    let started = std.sys.Clock.now()
+    while move fx.turns.arm_wake(from_thread) is .Some(flag) {
+        let waited = std.sys.Clock.now() - started
+        let reply = find_reply(fx, from_turn, turn_id, op_id)
+        if reply is .Some(_) || waited >= REPLY_TIMEOUT_NS {
+            std.sync.Shared.release<std.sync.WaitFlag>(move flag)
+            if reply is .Some(r) { return r.clone() }
+            fail agent.ToolError { tool: "send_to_thread", message: "no reply from thread '${target}' yet; its turn ${turn_id} is still running" }
+        }
+        let _ = agent.wait_turn_flag(move flag, .Some(REPLY_TIMEOUT_NS - waited))
+    }
+    fail agent.ToolError { tool: "send_to_thread", message: agent.CANCELLED_TOOL_OUTPUT }
+}
+
+/// The reply mail, or the target's own row if a crash ended it before the mail was written.
+priv fn find_reply(fx: FalqRuntime, from_turn: str, turn_id: str, op_id: str) -> Option<ThreadReply> needs { std.sys.Fs } {
+    let mail = std.sync.Shared.with_mutex<store.Store, Option<str>>(fx.db) { mut s =>
+        s.replay_workflow_mail(from_turn, "reply:${turn_id}", 0i64) ?? .None
+    }
+    if mail is .Some(raw) {
+        let decoded = try std.json.decode<ThreadReply>(raw)
+        if decoded is .Ok(r) { return .Some(r.clone()) }
+    }
+    if turn_by_op(fx, op_id) is .Some(row) && !turn_phase_live(row.phase) {
+        return .Some(ThreadReply {
+            turn_id: turn_id.clone(),
+            phase: row.phase.clone(),
+            text: row.result_text.clone(),
+            error: row.error_msg.clone(),
+        })
+    }
+    .None
+}
+
+/// Tells everyone waiting on a turn how it ended. Runs once per run of a turn, after its row is final.
+priv fn settle_turn(fx: FalqRuntime, job: agent.TurnJob, end: ThreadReply) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let o = job.options.clone()
+    let now_ms = wall_ms()
+    let end_json = std.json.encode(end)
+    agent.publish_live(fx.hub, agent.thread_topic(job.thread_id), "turn_settled", end_json)
+    agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "turn_settled", end_json)
+    if !o.routine_id.is_empty() && end.phase != "cancelled" {
+        let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+            (try s.record_routine_result(o.routine_id, end.phase == "done", now_ms)).is_ok()
+        }
+    }
+    if !o.reply_to_turn.is_empty() {
+        let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+            (try s.send_workflow_mail(o.reply_to_turn, "reply:${job.turn_id}", end_json, now_ms)).is_ok()
+        }
+        fx.turns.wake(o.reply_to_thread)
+    }
+    if !o.parent_thread_id.is_empty() {
+        settle_subagent(fx, job, end)
+    }
+}
+
+priv fn settle_subagent(fx: FalqRuntime, job: agent.TurnJob, end: ThreadReply) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let status = subagent_status(end.phase)
+    std.sync.Shared.with_mutex<agent.SubagentHubState, ()>(fx.subagents) { mut st =>
+        let _ = if status == "cancelled" {
+            st.cancel(job.thread_id)
+        } else {
+            st.finish(job.thread_id, status == "completed", if status == "completed" { end.text } else { end.error })
+        }
+    }
+    let parent = job.options.parent_thread_id.clone()
+    let frame = std.json.encode(SubagentFinishedWire {
+        task_id: job.thread_id.clone(),
+        parent_thread_id: parent.clone(),
+        status: status.clone(),
+        result_text: end.text.clone(),
+        error: end.error.clone(),
+    })
+    agent.publish_live(fx.hub, agent.thread_topic(parent), "subagent_finished", frame)
+    agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "subagent_finished", frame)
+    if job.options.notify_parent && status != "cancelled" {
+        let text = if status == "completed" { end.text.clone() } else { end.error.clone() }
+        // A follow-up turn keeps the subagent's depth, so delegate-and-report loops end at the depth limit.
+        let options = agent.TurnOptions {
+            interaction_mode: agent.inherit_mode(job.options.interaction_mode, thread_mode(fx, parent)),
+            depth: job.options.depth,
+        }
+        let _ = steer_thread(fx, parent, "[Subagent ${job.thread_id} ${status}]\n${text}", options, "notify:${job.turn_id}")
+    }
+}
+
+pub fn decode_options(raw: str) -> agent.TurnOptions {
+    let decoded = try std.json.decode<agent.TurnOptions>(raw)
+    if decoded is .Ok(o) { o.clone() } else { agent.TurnOptions {} }
+}
+
+/// Endpoint of an enabled remote machine; `.None` when it is unknown, disabled or has no endpoint.
+priv fn machine_endpoint(fx: FalqRuntime, machine_id: str) -> Option<str> needs { std.sys.Fs } {
+    let machines = std.sync.Shared.with_mutex<store.Store, Vec<store.MachineRow>>(fx.db) { mut s => s.list_machines() ?? [] }
+    for m in machines {
+        if m.id == machine_id && m.enabled && !m.endpoint.is_empty() {
+            return .Some(m.endpoint.clone())
+        }
+    }
+    .None
+}
+
+/// Runs a claimed turn to its end, settles it, and frees its thread.
+/// Needs real threads: native `Tasks.Deterministic` runs a fork inline, so the cancel watcher would never return.
+pub fn execute_turn(fx: FalqRuntime, job: agent.TurnJob) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner } {
+    let started = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+        s.start_durable_turn(job.turn_id, job.attempts.to_i64() + 1i64, wall_ms()) ?? false
+    }
+    if !started {
+        let _ = fx.turns.finish(job.thread_id)
+        settle_turn(fx, job, ThreadReply { turn_id: job.turn_id.clone(), phase: "cancelled" })
+        return
+    }
+    let abort = fx.turns.abort_signal(job.thread_id)
+    defer std.sync.Shared.release<std.sync.WaitFlag>(move abort)
+    let result: Result<agent.TurnOutcome, agent.LlmError> = scope {
+        let tok = std.tasks.scope_token()
+        let watcher = fork { agent.cancel_scope_on(abort, tok) }
+        let r = try run_agent(fx, job)
+        tok.cancel()
+        std.tasks.Task.join_ok(move watcher)
+        r
+    }
+    if fx.turns.is_interrupted(job.thread_id) {
+        // Shutdown: the row stays incomplete and the next boot resumes this turn from its journal.
+        let _ = fx.turns.finish(job.thread_id)
+        return
+    }
+    let cancelled = fx.turns.is_cancelled(job.thread_id) || (result is .Ok(o) && o.cancelled)
+    let end = commit_result(fx, job, result, cancelled)
+    // Free the thread before telling anyone, so a waiter can message it again at once.
+    let unseen = fx.turns.finish(job.thread_id)
+    settle_turn(fx, job, end)
+    if end.phase == "done" {
+        run_after_turn_hooks(fx, job)
+    }
+    if !unseen.is_empty() {
+        let options = agent.TurnOptions { interaction_mode: job.options.interaction_mode.clone(), depth: job.options.depth }
+        let _ = steer_thread(fx, job.thread_id, std.text.join(unseen, "\n\n"), options, "late:${job.turn_id}")
+    }
+}
+
+priv fn commit_result(
+    fx: FalqRuntime,
+    job: agent.TurnJob,
+    result: Result<agent.TurnOutcome, agent.LlmError>,
+    cancelled: bool,
+) -> ThreadReply needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = wall_ms()
+    let phase = if cancelled { "cancelled" } else if result.is_ok() { "done" } else { "failed" }
+    let text = if result is .Ok(o) { o.text.clone() } else { "" }
+    let error = if cancelled { "" } else if result is .Err(e) { e.message.clone() } else { "" }
+    let events: Vec<store.EventRow> = []
+    let usage: Option<store.UsageRecord> = .None
+    if phase != "failed" {
+        events.push(store.EventRow {
+            id: "${job.turn_id}:u",
+            thread_id: job.thread_id.clone(),
+            author: "user",
+            text: job.prompt.clone(),
+            created_at: job.created_at,
+        })
+        if result is .Ok(o) {
+            for i in 0u64..o.steered.len() {
+                events.push(store.EventRow {
+                    id: "${job.turn_id}:s${i}",
+                    thread_id: job.thread_id.clone(),
+                    author: "user",
+                    text: o.steered[i].clone(),
+                    created_at: now_ms,
+                })
+            }
+            usage = .Some(store.UsageRecord {
+                id: "${job.turn_id}:usage",
+                thread_id: job.thread_id.clone(),
+                model: job.options.model.clone(),
+                input_tokens: o.usage.input_tokens,
+                output_tokens: o.usage.output_tokens,
+                cache_read_tokens: o.usage.cache_read_tokens,
+                cost_micro_usd: o.usage.cost_micro_usd,
+                created_at: now_ms,
+            })
+        }
+        events.push(store.EventRow {
+            id: "${job.turn_id}:a",
+            thread_id: job.thread_id.clone(),
+            author: "assistant",
+            // An empty assistant message is rejected by some providers when it is sent back as history.
+            text: if text.is_empty() && cancelled { "[${agent.CANCELLED_TOOL_OUTPUT}]" } else { text.clone() },
+            created_at: now_ms,
+        })
+    }
+    let committed: Result<str, str> = std.sync.Shared.with_mutex<store.Store, Result<str, str>>(fx.db) { mut s =>
+        try {
+            .Ok(s.commit_turn(store.TurnCommit {
+                turn_id: job.turn_id.clone(),
+                phase: phase.clone(),
+                result_text: text.clone(),
+                error_msg: error.clone(),
+                events: events.clone(),
+                usage: usage.clone(),
+                now_ms: now_ms,
+            })?)
+        } catch {
+            err => .Err(std.text.show(err))
+        }
+    }
+    match committed {
+        .Ok(final_phase) => ThreadReply { turn_id: job.turn_id.clone(), phase: final_phase.clone(), text: text, error: error }
+        .Err(e) => ThreadReply { turn_id: job.turn_id.clone(), phase: "failed", error: "failed to commit turn: ${e}" }
+    }
+}
+
+priv fn run_after_turn_hooks(fx: FalqRuntime, job: agent.TurnJob) needs { std.sys.Fs, std.sys.Process } {
+    let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.PluginRow>>(fx.db) { mut s => s.list_plugins() ?? [] }
+    let plugins: Vec<agent.PluginManifest> = []
+    for r in rows {
+        let decoded = try std.json.decode<agent.PluginManifest>(r.manifest_json)
+        if decoded is .Ok(m) { plugins.push(m.clone()) }
+    }
+    if !plugins.is_empty() {
+        let _ = agent.dispatch_hook_event(plugins.view_of(), "after:turn", std.json.encode(AfterTurnPayload {
+            thread_id: job.thread_id.clone(),
+            turn_id: job.turn_id.clone(),
+        }))
+    }
+}
+
+@derive(std.Json)
+priv struct AfterTurnPayload {
+    pub thread_id: str
+    pub turn_id: str
+}
+
+/// Builds the turn's context and drives the harness it asks for.
+priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob) -> agent.TurnOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner } fails { agent.LlmError } {
+    let id = job.thread_id.clone()
+    let o = job.options.clone()
+    let is_subagent = !o.parent_thread_id.is_empty()
+    let history = std.sync.Shared.with_mutex<store.Store, Vec<store.EventRow>>(fx.db) { mut s => s.list_events(id, 50i64) ?? [] }
+    let core_blocks = std.sync.Shared.with_mutex<store.Store, Vec<store.CoreMemoryBlock>>(fx.db) { mut s => s.list_core_memory() ?? [] }
+    // A subagent has no thread row of its own; it works in its parent's directory.
+    let thr = load_thread(fx, if is_subagent { o.parent_thread_id } else { id })
+    let cwd = if thr is .Some(t) { t.cwd.clone() } else { "." }
+    let own_harness = if thr is .Some(t) && !is_subagent { t.harness.clone() } else { "adk" }
+    let harness = if o.harness.is_empty() { own_harness.clone() } else { o.harness.clone() }
+    let prompt = if harness != own_harness && !history.is_empty() {
+        agent.build_handoff_prompt(if thr is .Some(t) { t.brief.clone() } else { "" }, history.view_of(), job.prompt)
+    } else {
+        job.prompt.clone()
+    }
+
+    if harness == "claude" {
+        return run_claude_turn(fx, job, thr, prompt, cwd)?
+    }
+
+    let role = if is_subagent {
+        "You are a Falq subagent. Complete the delegated task and return a concise factual result."
+    } else {
+        "You are Falq, an autonomous AI agent running natively on Blood."
+    }
+    let hist_msgs: Vec<agent.Message> = Vec.with_capacity(history.len())
+    for ev in history {
+        hist_msgs.push(agent.Message { role: ev.author.clone(), content: ev.text.clone() })
+    }
+    let req = agent.TurnRequest {
+        thread_id: id.clone(),
+        model: o.model.clone(),
+        system_prompt: "${role}${store.render_core_memory_prompt(core_blocks.view_of())}${agent.discover_workspace_instructions(cwd)}",
+        prompt: prompt,
+        interaction_mode: o.interaction_mode.clone(),
+        max_steps: if is_subagent { 8u64 } else { 12u64 },
+    }
+
+    let explicit_machine = !o.machine_id.is_empty() && o.machine_id != "local"
+    let machine_id = if explicit_machine {
+        o.machine_id.clone()
+    } else if thr is .Some(t) && !is_subagent {
+        t.machine_id.clone()
+    } else {
+        "local"
+    }
+    let endpoint = if machine_id.is_empty() || machine_id == "local" { "" } else { machine_endpoint(fx, machine_id) ?? "" }
+    if explicit_machine && endpoint.is_empty() {
+        fail agent.LlmError { status: 0u64, message: "machine '${machine_id}' is not available" }
+    }
+    let cell = fx.to_cell()
+    defer FalqRuntime.close_cell(move cell)
+    // A subagent's stream belongs to the thread that is watching it.
+    let sink_thread = if is_subagent { o.parent_thread_id.clone() } else { id.clone() }
+    provide { agent.HubEventSink(sink_thread, fx.hub), SqliteStepStore(fx.db) } {
+        provide { agent.RuntimeTurnControl(fx.turns, fx.db, fx.hub, id, job.turn_id) } {
+            if endpoint.is_empty() {
+                provide { FalqServerTools(cell, job) } {
+                    agent.run_turn_durable(req, job.turn_id, hist_msgs.view_of())?
+                }
+            } else {
+                let token = store.mint_falq_jwt(fx.jwt_secret, "falq-primary", "node", wall_ms() / 1000i64, 300i64) ?? ""
+                provide { agent.RemoteNodeTools(endpoint, token) } {
+                    provide { FalqServerTools(cell, job) } {
+                        agent.run_turn_durable(req, job.turn_id, hist_msgs.view_of())?
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn run_claude_turn(
+    fx: FalqRuntime,
+    job: agent.TurnJob,
+    thr: Option<store.ThreadRow>,
+    prompt: str,
+    cwd: str,
+) -> agent.TurnOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { agent.LlmError } {
+    let session = if thr is .Some(t) { agent.get_provider_session(t.provider_session_ids_json, "claude") ?? "" } else { "" }
+    let cr = agent.run_claude_cli(agent.ClaudeRunRequest {
+        prompt: prompt.clone(),
+        session_id: session,
+        cwd: cwd.clone(),
+        model: job.options.model.clone(),
+        timeout_ms: 120000u64,
+    })?
+    if !cr.provider_session_id.is_empty() && thr is .Some(t) {
+        let updated = t.clone()
+        updated.harness = "claude"
+        updated.provider_session_ids_json = agent.set_provider_session(updated.provider_session_ids_json, "claude", cr.provider_session_id)
+        let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => (try s.upsert_thread(updated)).is_ok() }
+    }
+    agent.TurnOutcome { text: cr.text, steps: 1u64, usage: cr.usage, messages: [] }
+}
+
+/// Queues every turn a previous process left unfinished and returns how many. A turn that keeps crashing the
+/// server is failed instead. Call before serving requests.
+pub fn resume_incomplete_turns(fx: FalqRuntime) -> u64 needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.DurableTurnRow>>(fx.db) { mut s => s.list_incomplete_turns() ?? [] }
+    let resumed: u64 = 0u64
+    for row in rows {
+        let steer: Vec<str> = []
+        let mail = std.sync.Shared.with_mutex<store.Store, Vec<store.MailRow>>(fx.db) { mut s => s.pending_workflow_mail(row.id, "steer") ?? [] }
+        for m in mail {
+            steer.push(std.json.decode<str>(m.payload_json) ?? "")
+        }
+        // Waiting for a person is not a crash, so it does not use up an attempt.
+        let spent = if row.phase == "waiting_confirm" { row.attempts - 1i64 } else { row.attempts }
+        let job = agent.TurnJob {
+            turn_id: row.id.clone(),
+            thread_id: row.thread_id.clone(),
+            op_id: row.op_id.clone(),
+            prompt: row.prompt.clone(),
+            options: decode_options(row.options_json),
+            attempts: if spent > 0i64 { spent.to_u64() } else { 0u64 },
+            max_attempts: if row.max_attempts > 0i64 { row.max_attempts.to_u64() } else { 3u64 },
+            created_at: row.created_at,
+            pending_steer: steer,
+        }
+        if !job.options.parent_thread_id.is_empty() {
+            let _ = std.sync.Shared.with_mutex<agent.SubagentHubState, bool>(fx.subagents) { mut st =>
+                (try st.delegate(agent.DelegateInput {
+                    task_id: job.thread_id.clone(),
+                    parent_thread_id: job.options.parent_thread_id.clone(),
+                    machine_id: job.options.machine_id.clone(),
+                    prompt: job.prompt.clone(),
+                })).is_ok()
+            }
+        }
+        if job.attempts < job.max_attempts && fx.turns.resubmit(job) {
+            resumed += 1u64
+            continue
+        }
+        let why = "exceeded max crash recovery attempts"
+        let now_ms = wall_ms()
+        let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+            (try s.commit_turn(store.TurnCommit {
+                turn_id: job.turn_id.clone(),
+                phase: "max_recovery_exceeded",
+                error_msg: why.clone(),
+                now_ms: now_ms,
+            })).is_ok()
+        }
+        settle_turn(fx, job, ThreadReply { turn_id: job.turn_id.clone(), phase: "failed", error: why })
+    }
+    resumed
+}

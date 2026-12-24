@@ -64,6 +64,9 @@ pub struct SendRequest {
     pub model: str = ""
     pub harness: str = ""
     pub interaction_mode: str = "default"
+    /// Run the turn before replying instead of queueing it. The server handles no other request meanwhile, so
+    /// this is meant for scripts and tests. A turn that needs approvals, or whose thread is busy, is queued anyway.
+    pub sync: bool = false
 }
 
 @derive(std.Json, Eq, Show)
@@ -71,15 +74,32 @@ pub struct SendReply {
     pub ok: bool
     pub turn_id: str = ""
     pub deduplicated: bool = false
+    pub phase: str = ""
     pub harness: str = "adk"
     pub text: str = ""
     pub steps: u64 = 0u64
     pub error: str = ""
 }
 
-@derive(Copy, std.Json, Eq, Show)
+@derive(std.Json, Eq, Show)
 pub struct ConfirmRequest {
     pub approved: bool
+    /// The call being answered. When set, an answer to any other call is refused.
+    pub call_id: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SteerRequest {
+    pub prompt: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SteerReply {
+    pub ok: bool
+    /// True when a running turn took the message; false when it became a new turn.
+    pub steered: bool = false
+    pub turn_id: str = ""
+    pub error: str = ""
 }
 
 @derive(std.Json, Eq, Show)

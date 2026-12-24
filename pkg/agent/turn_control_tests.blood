@@ -1,0 +1,127 @@
+namespace agent
+
+/// Asks for two tools on its first call, then answers with the number of messages it was sent.
+priv layer TwoToolLlm: Llm {
+    fn complete(_model: str, _system_prompt: str, messages: [Message], _on_delta: LlmDelta -> bool) -> LlmReply fails { LlmError } {
+        if messages.len() == 1u64 {
+            return LlmReply {
+                text: "",
+                thinking: "",
+                tool_calls: [
+                    ToolCall { id: "c1", name: "read_file", args_json: "{}" },
+                    ToolCall { id: "c2", name: "read_file", args_json: "{}" },
+                ],
+                usage: TokenUsage {},
+            }
+        }
+        LlmReply { text: "saw ${messages.len()}: ${messages[messages.len() - 1].content}", thinking: "", tool_calls: [], usage: TokenUsage {} }
+    }
+}
+
+/// Counts executed tools, so a scripted control can act right after the first one.
+priv layer CountingTools(ran: std.sync.Shared<std.sync.Atomic<u64>>): ToolRunner {
+    fn execute(call: ToolCall) -> str fails { ToolError } {
+        let _ = bump(ran)
+        "ran:${call.id}"
+    }
+}
+
+priv fn tools_ran(ran: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    std.sync.Shared.with<std.sync.Atomic<u64>, u64>(ran) { (a: std.sync.Atomic<u64>) -> u64 => a.load(std.sync.Ordering.SeqCst) }
+}
+
+/// Adds one and returns the previous value.
+priv fn bump(n: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    std.sync.Shared.with<std.sync.Atomic<u64>, u64>(n) { (a: std.sync.Atomic<u64>) -> u64 => a.fetch_add(1u64, std.sync.Ordering.SeqCst) }
+}
+
+/// Cancels once `cancel_after` tools ran; steers once with `steer` after the first tool; approves only `approve_id`.
+priv layer ScriptedControl(
+    ran: std.sync.Shared<std.sync.Atomic<u64>>,
+    cancel_after: u64,
+    steer: str,
+    steered: std.sync.Shared<std.sync.Atomic<u64>>,
+    approve_id: str,
+): TurnControl {
+    fn is_cancelled() -> bool { tools_ran(ran) >= cancel_after }
+    fn drain_steer() -> Vec<str> {
+        if steer.is_empty() || tools_ran(ran) == 0u64 {
+            return []
+        }
+        let first = bump(steered) == 0u64
+        if first { [steer.clone()] } else { [] }
+    }
+    fn request_confirm(call_id: str, tool: str, args_json: str) -> bool {
+        let _ = tool
+        let _ = args_json
+        call_id == approve_id
+    }
+}
+
+priv fn scripted_turn(cancel_after: u64, steer: str, approve_id: str, mode: str) -> TurnOutcome fails { LlmError } {
+    let ran = std.sync.Shared.new_atomic<u64>(0u64)
+    defer { std.sync.Shared.release_atomic<u64>(move ran) }
+    let steered = std.sync.Shared.new_atomic<u64>(0u64)
+    defer { std.sync.Shared.release_atomic<u64>(move steered) }
+    let req = TurnRequest { thread_id: "thr", model: "m", system_prompt: "s", prompt: "go", interaction_mode: mode.clone() }
+    provide { TwoToolLlm, CountingTools(ran), SilentEventSink, NoopStepStore, ScriptedControl(ran, cancel_after, steer, steered, approve_id) } {
+        run_turn_durable(req, "", [])?
+    }
+}
+
+/// Every assistant tool call must be answered before the next non-tool message.
+priv fn check_tool_calls_answered(msgs: [Message]) -> bool {
+    let open: Vec<str> = []
+    for m in msgs {
+        if m.role == "tool" {
+            let .Some(i) = open.find_index({ id => id == m.tool_call_id }) else { return false }
+            let _ = open.try_remove(i)
+        } else {
+            if !open.is_empty() { return false }
+            for tc in m.tool_calls { open.push(tc.id.clone()) }
+        }
+    }
+    open.is_empty()
+}
+
+test "cancel between two tool calls stops before the next LLM step and answers every tool call" {
+    let out = scripted_turn(1u64, "", "", "default")?
+    assert out.cancelled && out.steps == 1u64
+    assert out.messages.len() == 4u64
+    assert out.messages[2].content == "ran:c1"
+    assert out.messages[3].content == CANCELLED_TOOL_OUTPUT && out.messages[3].tool_call_id == "c2"
+    assert check_tool_calls_answered(out.messages.view_of())
+}
+
+test "cancel before the first step runs no LLM call and no tool" {
+    let out = scripted_turn(0u64, "", "", "default")?
+    assert out.cancelled && out.steps == 0u64 && out.messages.len() == 1u64
+}
+
+test "steering that arrives during a step is sent as a user message on the next step" {
+    let out = scripted_turn(99u64, "focus on tests", "", "default")?
+    assert !out.cancelled && out.steps == 2u64
+    assert out.text == "saw 5: focus on tests"
+    assert out.steered.len() == 1u64
+    assert out.messages[4].role == "user" && out.messages[4].content == "focus on tests"
+}
+
+test "approval-required runs approved calls, tells the model about denied ones, and denies by default" {
+    let out = scripted_turn(99u64, "", "c1", "approval-required")?
+    assert out.messages[2].content == "ran:c1"
+    assert out.messages[3].content.contains("rejected") && out.messages[3].tool_call_id == "c2"
+    assert !out.cancelled && check_tool_calls_answered(out.messages.view_of())
+
+    provide { TwoToolLlm, MockTools, SilentEventSink } {
+        let unattended = run_turn(TurnRequest { thread_id: "t", model: "m", system_prompt: "s", prompt: "go", interaction_mode: "approval-required" }, [])?
+        assert unattended.messages[2].content.contains("rejected")
+    }
+}
+
+test "inherit_mode never loosens the origin's restrictions" {
+    assert inherit_mode("plan", "default") == "plan"
+    assert inherit_mode("default", "plan") == "plan"
+    assert inherit_mode("approval-required", "default") == "approval-required"
+    assert inherit_mode("default", "approval-required") == "approval-required"
+    assert inherit_mode("default", "") == "default"
+}

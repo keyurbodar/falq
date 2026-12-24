@@ -47,8 +47,13 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "delegate_task",
-            description: "Delegate an independent subtask to a Falq subagent (optionally targeting a remote machine_id).",
+            description: "Start a Falq subagent on an independent subtask and return at once (optionally on a remote machine_id). Its result arrives later as a message. task_id must be unused.",
             params_json: "{\"type\":\"object\",\"properties\":{\"task_id\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"},\"machine_id\":{\"type\":\"string\"}},\"required\":[\"task_id\",\"prompt\"]}",
+        },
+        ToolSpec {
+            name: "send_to_thread",
+            description: "Send a message to another Falq thread as a new turn. Set wait_for_reply to block until that turn answers.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"target_thread_id\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"wait_for_reply\":{\"type\":\"boolean\"}},\"required\":[\"target_thread_id\",\"message\"]}",
         },
         ToolSpec {
             name: "mcp_tool_search",

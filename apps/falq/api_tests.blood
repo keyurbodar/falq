@@ -43,8 +43,12 @@ test "FalqApi serves threads, durable /send idempotency, machines+JWT, routines,
         }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(6u64)?)
         defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
-        provide { pty.PtySys, std.os.Libc, http.SseHub.None, agent.LiveFanout.None, MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}) } {
-            provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents), FalqApi.App } {
+        let fx = FalqRuntime.open(shared, hub, subagents, jsec)?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        provide { pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}) } {
+            provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents, cell), FalqApi.App } {
                 provide { http.Call.Loopback } {
             let h_resp = http.Call.execute(http.ClientRequest.get("http://local/api/v1/health"))?
             assert h_resp.status == 200u16
@@ -73,6 +77,7 @@ test "FalqApi serves threads, durable /send idempotency, machines+JWT, routines,
                         prompt: "hello",
                         op_id: "op-idemp-1",
                         model: "opencode-go/muse-ember-1.1",
+                        sync: true,
                     }))?.body.view_of(),
                 ) ?? "",
             )?
@@ -84,6 +89,7 @@ test "FalqApi serves threads, durable /send idempotency, machines+JWT, routines,
                         prompt: "hello",
                         op_id: "op-idemp-1",
                         model: "opencode-go/muse-ember-1.1",
+                        sync: true,
                     }))?.body.view_of(),
                 ) ?? "",
             )?
@@ -190,8 +196,12 @@ test "FalqApi serves 3-tier memory, lazy MCP gateway, plugins, plugin-scoped vau
         }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(6u64)?)
         defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
-        provide { pty.PtySys, std.os.Libc, http.SseHub.None, agent.LiveFanout.None, MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}) } {
-            provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents), FalqApi.App } {
+        let fx = FalqRuntime.open(shared, hub, subagents, jsec)?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        provide { pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}) } {
+            provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents, cell), FalqApi.App } {
                 provide { http.Call.Loopback } {
             let _ = http.Call.execute(http.ClientRequest.post("http://local/api/v1/memory/core").with_json(store.CoreMemoryBlock {
                 key: "persona",
@@ -295,14 +305,18 @@ test "Phase R1-R4: Auth/GCRA middleware (401/200/429), VT100 terminal hub, subag
         }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(4u64)?)
         defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
+        let fx = FalqRuntime.open(shared, hub, subagents, jsec)?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
         let lim = std.sync.Shared.new_mutex<ratelimit.Limiter>(store.new_api_limiter(50u64, 50u64))
         defer { std.sync.Shared.release_mutex<ratelimit.Limiter>(move lim) }
         let m = FalqMetrics.new(check_linux_inotify_ready())
         defer { FalqMetrics.close(move m) }
         let access_key = "falq-secret-key"
 
-        provide { pty.PtySys, std.os.Libc, http.SseHub.Memory(http.SseHubConfig {}), agent.LiveFanout.None, MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}) } {
-            provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents), FalqApi.App } {
+        provide { pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.Memory(http.SseHubConfig {}), agent.LiveFanout.None, MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}) } {
+            provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents, cell), FalqApi.App } {
                 provide { WsAcceptor.None, http.Exchange.FromApp, FalqExchange(access_key, jsec, lim, hub, m) } {
                     let srv = http.TestServer.new()?
                     let h_open = srv.call(http.TestReq.get("/api/v1/health"))
@@ -313,7 +327,7 @@ test "Phase R1-R4: Auth/GCRA middleware (401/200/429), VT100 terminal hub, subag
 
                     let authed_send = srv.call(
                         http.TestReq.post("/api/v1/threads/thr-sse/send")
-                            .json(SendRequest { prompt: "hi", op_id: "op-sse-1" })
+                            .json(SendRequest { prompt: "hi", op_id: "op-sse-1", sync: true })
                             .bearer(access_key),
                     )
                     assert authed_send.status == 200u16
@@ -349,7 +363,8 @@ test "Phase R1-R4: Auth/GCRA middleware (401/200/429), VT100 terminal hub, subag
                             .bearer(access_key),
                     )
                     let sub = std.json.decode<SubagentDelegateReply>(std.text.from_utf8_slice(sub_resp.body.view_of()) ?? "")?
-                    assert sub.ok
+                    assert sub.ok && (sub.task is .Some(t) && t.status == "running")
+                    assert fx.turns.work_available({ job => execute_turn(fx, job) }) == 1u64
                     let subs = std.json.decode<SubagentsReply>(
                         std.text.from_utf8_slice(
                             srv.call(http.TestReq.get("/api/v1/subagents").bearer(access_key)).body.view_of(),
@@ -466,7 +481,7 @@ test "DBOS-grade SqliteStepStore replays memoized steps on crash recovery with z
             prompt: "hello",
             max_steps: 4u64,
         }
-        provide { http.SseHub.None, agent.LiveFanout.None, CountingLlm(calls), MockTurnTools, agent.HubEventSink("thr-durable", hub), SqliteStepStore(shared) } {
+        provide { http.SseHub.None, agent.LiveFanout.None, CountingLlm(calls), MockTurnTools, agent.HubEventSink("thr-durable", hub), SqliteStepStore(shared), agent.NoopTurnControl } {
             let r1 = agent.run_turn_durable(req, "wf-crash-1", empty_hist.view_of())?
             assert r1.text == "durable-step-reply-1"
             let r2 = agent.run_turn_durable(req, "wf-crash-1", empty_hist.view_of())?

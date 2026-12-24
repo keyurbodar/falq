@@ -212,6 +212,8 @@ pub layer StdoutEventSink: EventSink needs { std.sys.Stdio } {
                 }
             }
             .TurnFinished { text: _, steps: _, usage: _ } => emit_out("\n")
+            .ConfirmRequested { call_id: _, tool, args_json: _ } => emit_out("\n[approval needed:${tool}]\n")
+            .TurnCancelled { steps: _ } => emit_out("\n[cancelled]\n")
         }
     }
 }

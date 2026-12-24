@@ -151,3 +151,65 @@ test "sysstats reads Linux /proc, LZ4 compresses/decompresses, and durable_steps
         assert db.get_durable_step("wf-1", 1i64)? == .None
     }
 }
+
+
+test "workflow_mail delivers each message once, replays confirm decisions by order, and refuses a second answer" {
+    provide { std.sys.Host } {
+        let db = Store.open_memory()?
+        defer { db.close() }
+        db.send_workflow_mail("wf-1", "steer", "\"a\"", 1i64)?
+        db.send_workflow_mail("wf-1", "steer", "\"b\"", 2i64)?
+        assert db.pending_workflow_mail("wf-1", "steer")?.len() == 2u64
+        assert db.recv_workflow_mail("wf-1", "steer")? == .Some("\"a\"")
+        assert db.recv_workflow_mail("wf-1", "steer")? == .Some("\"b\"")
+        assert db.recv_workflow_mail("wf-1", "steer")? == .None
+        assert db.recv_workflow_mail("wf-2", "steer")? == .None
+
+        assert db.insert_durable_turn(DurableTurnRow { id: "t1", thread_id: "thr", op_id: "op", phase: "queued", prompt: "p" })?
+        assert !db.insert_durable_turn(DurableTurnRow { id: "t2", thread_id: "thr", op_id: "op", phase: "queued", prompt: "p" })?
+        assert db.answer_confirm("thr", "", true, 3i64)? == .None
+        assert db.start_durable_turn("t1", 1i64, 3i64)?
+        assert db.mark_waiting_confirm("t1", "c1", 4i64)?
+        assert db.answer_confirm("thr", "stale-call", true, 5i64)? == .None
+        assert db.answer_confirm("thr", "c1", true, 5i64)? == .Some("t1")
+        assert db.answer_confirm("thr", "c1", false, 6i64)? == .None
+        assert db.replay_workflow_mail("t1", confirm_topic("c1"), 0i64)? == .Some("true")
+        assert db.replay_workflow_mail("t1", confirm_topic("c1"), 0i64)? == .Some("true")
+        assert db.replay_workflow_mail("t1", confirm_topic("c1"), 1i64)? == .None
+
+        // An answer can arrive after a restart but before the restarted turn asks again.
+        assert db.mark_waiting_confirm("t1", "c2", 6i64)?
+        assert db.start_durable_turn("t1", 2i64, 6i64)?
+        assert db.answer_confirm("thr", "c2", true, 6i64)? == .Some("t1")
+        assert db.answer_confirm("thr", "c2", true, 6i64)? == .None
+
+        assert db.update_thread_active_turn_phase("thr", "cancelled", 7i64)?
+        assert db.commit_turn(TurnCommit { turn_id: "t1", phase: "done", now_ms: 8i64 })? == "cancelled"
+        assert !db.start_durable_turn("t1", 2i64, 9i64)?
+    }
+}
+
+
+test "opening a database from an older release adds the routine and turn columns without losing rows" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-migrate")?
+        defer { td.close() ?? () }
+        let path = "${td.path()}/old.db"
+        {
+            let old = bsqlite.Database.open_rw(path)?
+            defer { old.close() }
+            let _ = old.exec("CREATE TABLE routines (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, schedule TEXT NOT NULL DEFAULT '', machine_id TEXT NOT NULL DEFAULT 'local', prompt TEXT NOT NULL DEFAULT '', last_hash TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1, consecutive_failures INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL)")?
+            let _ = old.exec("INSERT INTO routines (id, name, prompt, updated_at) VALUES ('r1', 'nightly', 'check', 1)")?
+            let _ = old.exec("CREATE TABLE durable_turns (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, op_id TEXT NOT NULL UNIQUE, phase TEXT NOT NULL, prompt TEXT NOT NULL, pending_call_id TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 3, result_text TEXT NOT NULL DEFAULT '', error_msg TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)")?
+            let _ = old.exec("INSERT INTO durable_turns (id, thread_id, op_id, phase, prompt, created_at, updated_at) VALUES ('t1', 'thr', 'op', 'running', 'p', 1, 1)")?
+        }
+        for _round in 0u64..2u64 {
+            let db = Store.open(path)?
+            defer { db.close() }
+            let rs = db.list_routines()?
+            assert rs.len() == 1u64 && rs[0].name == "nightly" && rs[0].watch_cmd.is_empty() && rs[0].thread_id.is_empty()
+            let ts = db.list_incomplete_turns()?
+            assert ts.len() == 1u64 && ts[0].options_json == "{}"
+        }
+    }
+}

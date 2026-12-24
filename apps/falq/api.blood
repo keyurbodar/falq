@@ -38,6 +38,9 @@ pub shareable service FalqApi {
     @http.post(path: "/api/v1/threads/{id}/send", body_plan: .Worker)
     fn send_turn(id: str, body: SendRequest) -> SendReply
 
+    @http.post(path: "/api/v1/threads/{id}/steer")
+    fn steer_turn(id: str, body: SteerRequest) -> SteerReply
+
     @http.post(path: "/api/v1/threads/{id}/abort")
     fn abort_turn(id: str) -> OkReply
 
@@ -267,7 +270,8 @@ pub layer FalqApiLive(
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
     terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
     subagents: std.sync.Shared<std.sync.Mutex<agent.SubagentHubState>>,
-): FalqApi needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, pty.PtySys, std.os.Libc, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner } {
+    cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
+): FalqApi needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, pty.PtySys, std.os.Libc, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner } {
     fn health() -> HealthReply {
         HealthReply {
             status: "ok",
@@ -398,339 +402,64 @@ pub layer FalqApiLive(
     }
 
     fn send_turn(id: str, body: SendRequest) -> SendReply {
-        let now_ms = std.sys.Clock.wall().ns / 1000000i64
-        if find_turn(db_ref, body.op_id) is .Some(prev) {
-            return deduplicated_reply(prev)
-        }
-        let ticket = begin_turn_soon(hub, id) ?? return SendReply { ok: false, error: "thread already has a running turn" }
-        defer { end_turn(hub, id, ticket) }
-
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
         let turn_id = "turn:${id}:${body.op_id}"
-        // The lookup is repeated under the lock that claims the op, so two threads cannot run one op.
-        let claimed = std.sync.Shared.with_mutex<store.Store, Result<Vec<store.EventRow>, store.DurableTurnRow>>(db_ref, |mut s: store.Store| -> Result<Vec<store.EventRow>, store.DurableTurnRow> {
-            try {
-                if s.get_turn_by_op_id(body.op_id.clone())? is .Some(prev) {
-                    return .Err(prev)
-                }
-                s.upsert_durable_turn(store.DurableTurnRow {
-                    id: turn_id.clone(),
-                    thread_id: id.clone(),
-                    op_id: body.op_id.clone(),
-                    phase: "running",
-                    prompt: body.prompt.clone(),
-                    attempts: 1i64,
-                    max_attempts: 3i64,
-                    created_at: now_ms,
-                    updated_at: now_ms,
-                })?
-                .Ok(s.list_events(id.clone(), 50i64)?)
-            } catch {
-                err => {
-                    let _ = err
-                    .Ok([])
-                }
-            }
-        })
-        let history_events: Vec<store.EventRow> = match claimed {
-            .Ok(events) => events
-            .Err(prev) => return deduplicated_reply(prev)
-        }
-        publish_turn(hub, .Started, id, turn_id)
-
-        let hist_msgs: Vec<agent.Message> = []
-        for ev in history_events {
-            hist_msgs.push(agent.Message { role: ev.author.clone(), content: ev.text.clone() })
-        }
-
-        let core_blocks = std.sync.Shared.with_mutex<store.Store, Vec<store.CoreMemoryBlock>>(db_ref, |mut s: store.Store| -> Vec<store.CoreMemoryBlock> {
-            try {
-                s.list_core_memory()?
-            } catch {
-                err => {
-                    let _ = err
-                    []
-                }
-            }
-        })
-        let thr_opt = std.sync.Shared.with_mutex<store.Store, Option<store.ThreadRow>>(db_ref, |mut s: store.Store| -> Option<store.ThreadRow> {
-            try {
-                s.get_thread(id.clone())?
-            } catch {
-                err => {
-                    let _ = err
-                    .None
-                }
-            }
-        })
-        let prev_harness = if thr_opt is .Some(t) { t.harness.clone() } else { "adk" }
-        let target_harness = if !body.harness.is_empty() { body.harness.clone() } else { prev_harness.clone() }
-        let thr_brief = if thr_opt is .Some(t) { t.brief.clone() } else { "" }
-        let thr_cwd = if thr_opt is .Some(t) { t.cwd.clone() } else { "." }
-        let switched_harness = target_harness != prev_harness && !history_events.is_empty()
-        let effective_prompt = if switched_harness {
-            agent.build_handoff_prompt(thr_brief, history_events.view_of(), body.prompt)
-        } else {
-            body.prompt.clone()
-        }
-
-        let core_suffix = store.render_core_memory_prompt(core_blocks.view_of())
-        let ws_suffix = agent.discover_workspace_instructions(thr_cwd)
-
-        let req = agent.TurnRequest {
+        let res = submit_turn(fx, agent.TurnJob {
+            turn_id: turn_id.clone(),
             thread_id: id.clone(),
-            model: body.model.clone(),
-            system_prompt: "You are Falq, an autonomous AI agent running natively on Blood.${core_suffix}${ws_suffix}",
-            prompt: effective_prompt.clone(),
-            interaction_mode: body.interaction_mode.clone(),
-            max_steps: 12u64,
-        }
-
-        let remote_ep = if thr_opt is .Some(thr) {
-            if !thr.machine_id.is_empty() && thr.machine_id != "local" {
-                std.sync.Shared.with_mutex<store.Store, str>(db_ref, |mut s: store.Store| -> str {
-                    try {
-                        let ms = s.list_machines()?
-                        for m in ms {
-                            if m.id == thr.machine_id && m.enabled && !m.endpoint.is_empty() {
-                                return m.endpoint.clone()
-                            }
-                        }
-                        ""
-                    } catch {
-                        err => {
-                            let _ = err
-                            ""
-                        }
-                    }
-                })
-            } else {
-                ""
-            }
-        } else {
-            ""
-        }
-
-        let run_res: Result<agent.TurnOutcome, agent.LlmError> = if target_harness == "claude" {
-            let sid = if thr_opt is .Some(t) {
-                agent.get_provider_session(t.provider_session_ids_json, "claude") ?? ""
-            } else {
-                ""
-            }
-            let claude_res = try agent.run_claude_cli(agent.ClaudeRunRequest {
-                prompt: effective_prompt,
-                session_id: sid,
-                cwd: thr_cwd,
+            op_id: body.op_id.clone(),
+            prompt: body.prompt.clone(),
+            options: agent.TurnOptions {
                 model: body.model.clone(),
-                timeout_ms: 120000u64,
-            })
-            match claude_res {
-                .Ok(cr) => {
-                    provide { agent.HubEventSink(id.clone(), hub) } {
-                        agent.EventSink.emit(.TextDelta { text: cr.text.clone() })
-                        agent.EventSink.emit(.TurnFinished { text: cr.text.clone(), steps: 1u64, usage: cr.usage })
-                    }
-                    if !cr.provider_session_id.is_empty() {
-                        if thr_opt is .Some(t) {
-                            let updated_t = t.clone()
-                            updated_t.harness = "claude"
-                            updated_t.provider_session_ids_json = agent.set_provider_session(
-                                updated_t.provider_session_ids_json,
-                                "claude",
-                                cr.provider_session_id,
-                            )
-                            let _ = std.sync.Shared.with_mutex<store.Store, bool>(db_ref, |mut s: store.Store| -> bool {
-                                try {
-                                    s.upsert_thread(updated_t.clone())?
-                                    true
-                                } catch {
-                                    err => {
-                                        let _ = err
-                                        false
-                                    }
-                                }
-                            })
-                        }
-                    }
-                    .Ok(agent.TurnOutcome {
-                        text: cr.text,
-                        steps: 1u64,
-                        usage: cr.usage,
-                        messages: [],
-                    })
-                }
-                .Err(e) => .Err(e)
+                harness: body.harness.clone(),
+                interaction_mode: body.interaction_mode.clone(),
+            },
+        })
+        match res {
+            .Rejected { error } => return SendReply { ok: false, turn_id: turn_id, error: error.clone() }
+            .Duplicate { row } => return SendReply {
+                ok: turn_phase_ok(row.phase),
+                turn_id: row.id.clone(),
+                deduplicated: true,
+                phase: row.phase.clone(),
+                text: row.result_text.clone(),
+                error: row.error_msg.clone(),
             }
-        } else if !remote_ep.is_empty() {
-            let now_sec = now_ms / 1000i64
-            let node_tok = try {
-                store.mint_falq_jwt(jwt_secret, "falq-primary", "node", now_sec, 300i64)?
-            } catch {
-                err => {
-                    let _ = err
-                    ""
-                }
-            }
-            provide { agent.RemoteNodeTools(remote_ep, node_tok), agent.HubEventSink(id.clone(), hub), SqliteStepStore(db_ref) } {
-                try agent.run_turn_durable(req, turn_id, hist_msgs.view_of())
-            }
-        } else {
-            provide { FalqServerTools(id.clone(), db_ref, subagents, hub), agent.HubEventSink(id.clone(), hub), SqliteStepStore(db_ref) } {
-                try agent.run_turn_durable(req, turn_id, hist_msgs.view_of())
-            }
+            .Queued => {}
         }
-        let end_ms = std.sys.Clock.wall().ns / 1000000i64
-        match run_res {
-            .Ok(outcome) => {
-                let _ = std.sync.Shared.with_mutex<store.Store, bool>(db_ref, |mut s: store.Store| -> bool {
-                    try {
-                        s.append_event(store.EventRow {
-                            id: "${turn_id}:u",
-                            thread_id: id.clone(),
-                            author: "user",
-                            text: body.prompt.clone(),
-                            created_at: now_ms,
-                        })?
-                        s.append_event(store.EventRow {
-                            id: "${turn_id}:a",
-                            thread_id: id.clone(),
-                            author: "assistant",
-                            text: outcome.text.clone(),
-                            created_at: end_ms,
-                        })?
-                        s.record_usage(store.UsageRecord {
-                            id: "${turn_id}:usage",
-                            thread_id: id.clone(),
-                            model: body.model.clone(),
-                            input_tokens: outcome.usage.input_tokens,
-                            output_tokens: outcome.usage.output_tokens,
-                            cache_read_tokens: outcome.usage.cache_read_tokens,
-                            cost_micro_usd: outcome.usage.cost_micro_usd,
-                            created_at: end_ms,
-                        })?
-                        s.upsert_durable_turn(store.DurableTurnRow {
-                            id: turn_id.clone(),
-                            thread_id: id.clone(),
-                            op_id: body.op_id.clone(),
-                            phase: "done",
-                            prompt: body.prompt.clone(),
-                            attempts: 1i64,
-                            max_attempts: 3i64,
-                            result_text: outcome.text.clone(),
-                            created_at: now_ms,
-                            updated_at: end_ms,
-                        })?
-                        true
-                    } catch {
-                        err => {
-                            let _ = err
-                            false
-                        }
-                    }
-                })
-                end_turn(hub, id, ticket)
-                publish_turn(hub, .Finished, id, turn_id)
-                let hook_rows = std.sync.Shared.with_mutex<store.Store, Vec<store.PluginRow>>(db_ref, |mut s: store.Store| -> Vec<store.PluginRow> {
-                    try {
-                        s.list_plugins()?
-                    } catch {
-                        err => {
-                            let _ = err
-                            []
-                        }
-                    }
-                })
-                if !hook_rows.is_empty() {
-                    let plugins: Vec<agent.PluginManifest> = []
-                    for r in hook_rows {
-                        let dec: Option<agent.PluginManifest> = try {
-                            .Some(std.json.decode<agent.PluginManifest>(r.manifest_json)?)
-                        } catch {
-                            std.json.Bad { .. } => .None
-                        }
-                        if dec is .Some(m) {
-                            plugins.push(m)
-                        }
-                    }
-                    let _ = agent.dispatch_hook_event(plugins.view_of(), "after:turn", "{\"thread_id\":\"${id}\",\"turn_id\":\"${turn_id}\"}")
-                }
-                SendReply {
-                    ok: true,
+        // This runs on the server's event loop: a turn waiting here for /confirm would block the answer.
+        if body.sync && body.interaction_mode != agent.MODE_APPROVAL_REQUIRED && fx.turns.claim_turn(turn_id) is .Some(job) {
+            execute_turn(fx, job)
+            if turn_by_op(fx, body.op_id) is .Some(row) {
+                return SendReply {
+                    ok: row.phase == "done",
                     turn_id: turn_id,
-                    deduplicated: false,
-                    text: outcome.text,
-                    steps: outcome.steps,
-                }
-            }
-            .Err(llm_err) => {
-                let cancelled = llm_err.status == agent.TURN_CANCELLED_STATUS
-                let stopping = std.sync.Shared.with_mutex<agent.EventHubState, bool>(hub, |mut st: agent.EventHubState| -> bool { st.is_stopping() })
-                if cancelled && stopping {
-                    // Left "running" so the next boot resumes it from its saved steps.
-                    return SendReply { ok: false, turn_id: turn_id, error: "server is shutting down" }
-                }
-                let _ = std.sync.Shared.with_mutex<store.Store, bool>(db_ref, |mut s: store.Store| -> bool {
-                    try {
-                        s.upsert_durable_turn(store.DurableTurnRow {
-                            id: turn_id.clone(),
-                            thread_id: id.clone(),
-                            op_id: body.op_id.clone(),
-                            phase: if cancelled { "cancelled" } else { "failed" },
-                            prompt: body.prompt.clone(),
-                            attempts: 1i64,
-                            max_attempts: 3i64,
-                            error_msg: llm_err.message.clone(),
-                            created_at: now_ms,
-                            updated_at: end_ms,
-                        })?
-                        true
-                    } catch {
-                        err => {
-                            let _ = err
-                            false
-                        }
-                    }
-                })
-                end_turn(hub, id, ticket)
-                publish_turn(hub, if cancelled { .Cancelled } else { .Failed { error: llm_err.message.clone() } }, id, turn_id)
-                SendReply {
-                    ok: false,
-                    turn_id: turn_id,
-                    error: llm_err.message,
+                    phase: row.phase.clone(),
+                    text: row.result_text.clone(),
+                    error: row.error_msg.clone(),
                 }
             }
         }
+        SendReply { ok: true, turn_id: turn_id, phase: "queued" }
+    }
+
+    fn steer_turn(id: str, body: SteerRequest) -> SteerReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        steer_from_user(fx, id, body.prompt)
     }
 
     fn abort_turn(id: str) -> OkReply {
-        let now_ms = std.sys.Clock.wall().ns / 1000000i64
-        let updated = std.sync.Shared.with_mutex<store.Store, bool>(db_ref, |mut s: store.Store| -> bool {
-            try {
-                s.update_thread_active_turn_phase(id.clone(), "cancelled", now_ms)?
-            } catch {
-                err => {
-                    let _ = err
-                    false
-                }
-            }
-        })
-        OkReply { ok: request_cancel(hub, id) || updated }
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        OkReply { ok: abort_thread(fx, id) }
     }
 
     fn confirm_turn(id: str, body: ConfirmRequest) -> OkReply {
-        let now_ms = std.sys.Clock.wall().ns / 1000000i64
-        let target_phase = if body.approved { "running" } else { "cancelled" }
-        let updated = std.sync.Shared.with_mutex<store.Store, bool>(db_ref, |mut s: store.Store| -> bool {
-            try {
-                s.update_thread_active_turn_phase(id.clone(), target_phase, now_ms)?
-            } catch {
-                err => {
-                    let _ = err
-                    false
-                }
-            }
-        })
-        let stopped = !body.approved && request_cancel(hub, id)
-        OkReply { ok: stopped || updated }
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        confirm_thread(fx, id, body)
     }
 
     fn pending_turns() -> PendingTurnsReply {
@@ -1291,47 +1020,25 @@ pub layer FalqApiLive(
     }
 
     fn delegate_subagent(body: SubagentDelegateRequest) -> SubagentDelegateReply {
-        let spawned = std.sync.Shared.with_mutex<agent.SubagentHubState, Option<agent.SubagentTaskRecord>>(subagents, |mut st: agent.SubagentHubState| -> Option<agent.SubagentTaskRecord> {
-            st.delegate(agent.DelegateInput {
-                task_id: body.task_id.clone(),
-                parent_thread_id: body.parent_thread_id.clone(),
-                machine_id: body.machine_id.clone(),
-                prompt: body.prompt.clone(),
-            })
-        })
-        if spawned is .None {
-            return SubagentDelegateReply { ok: false, error: "subagent concurrency limit reached" }
-        }
-        let empty_hist: Vec<agent.Message> = []
-        let req = agent.TurnRequest {
-            thread_id: body.task_id.clone(),
-            model: body.model.clone(),
-            system_prompt: "You are a Falq subagent. Complete the delegated task concisely.",
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let inp = agent.DelegateInput {
+            task_id: body.task_id.clone(),
+            parent_thread_id: body.parent_thread_id.clone(),
+            machine_id: body.machine_id.clone(),
             prompt: body.prompt.clone(),
-            interaction_mode: "default",
-            max_steps: 8u64,
         }
-        let res: Result<agent.TurnOutcome, agent.LlmError> = provide { agent.HubEventSink(body.parent_thread_id.clone(), hub), SqliteStepStore(db_ref) } {
-            try agent.run_turn_durable(req, "sub:${body.task_id}", empty_hist.view_of())
+        let origin = agent.TurnOptions { interaction_mode: thread_mode(fx, body.parent_thread_id) }
+        try {
+            SubagentDelegateReply { ok: true, task: .Some(start_subagent(fx, inp, origin, body.model, false)?) }
+        } catch {
+            agent.ToolError { tool: _, message } => SubagentDelegateReply { ok: false, error: message }
         }
-        let final_rec = std.sync.Shared.with_mutex<agent.SubagentHubState, Option<agent.SubagentTaskRecord>>(subagents, |mut st: agent.SubagentHubState| -> Option<agent.SubagentTaskRecord> {
-            match res {
-                .Ok(out) => {
-                    let _ = st.finish(body.task_id, true, out.text)
-                }
-                .Err(err) => {
-                    let _ = st.finish(body.task_id, false, err.message)
-                }
-            }
-            st.tasks.get_cloned(body.task_id)
-        })
-        SubagentDelegateReply { ok: true, task: final_rec }
     }
 
     fn cancel_subagent(id: str) -> OkReply {
-        let ok = std.sync.Shared.with_mutex<agent.SubagentHubState, bool>(subagents, |mut st: agent.SubagentHubState| -> bool {
-            st.cancel(id)
-        })
-        OkReply { ok: ok }
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        OkReply { ok: stop_subagent(fx, id) }
     }
 }

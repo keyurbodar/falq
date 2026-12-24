@@ -35,9 +35,12 @@ pub fn SubagentHubState.new(max_concurrent: u64) -> SubagentHubState needs { std
 pub fn SubagentHubState.delegate(
     mut st: SubagentHubState,
     inp: DelegateInput,
-) -> Option<SubagentTaskRecord> {
+) -> SubagentTaskRecord fails { ToolError } {
+    if st.tasks.contains(inp.task_id) {
+        fail ToolError { tool: "delegate_task", message: "task_id '${inp.task_id}' is already in use" }
+    }
     if !st.pool.spawn() {
-        return .None
+        fail ToolError { tool: "delegate_task", message: "subagent concurrency limit reached" }
     }
     let rec = SubagentTaskRecord {
         task_id: inp.task_id.clone(),
@@ -47,7 +50,13 @@ pub fn SubagentHubState.delegate(
         status: "running",
     }
     st.tasks.insert(inp.task_id.clone(), rec.clone())
-    .Some(rec)
+    rec
+}
+
+/// Undoes a delegation whose turn could not be queued.
+pub fn SubagentHubState.withdraw(mut st: SubagentHubState, task_id: str) {
+    let _ = st.cancel(task_id)
+    let _ = st.tasks.remove(task_id)
 }
 
 pub fn SubagentHubState.finish(mut st: SubagentHubState, task_id: str, ok: bool, output: str) -> bool {
@@ -98,4 +107,32 @@ pub fn SubagentHubState.list(st: SubagentHubState) -> Vec<SubagentTaskRecord> {
         }
     }
     out
+}
+
+pub const MAX_THREAD_DEPTH: u64 = 4u64
+
+/// Why a turn on `from_thread` must not start work on `target`: that thread is already part of the chain that
+/// led here, or the chain is too long.
+pub fn thread_hop_error(options: TurnOptions, from_thread: str, target: str) -> Option<str> {
+    if target.trim().is_empty() {
+        return .Some("target thread id is empty")
+    }
+    if target == from_thread || options.chain.contains(target) {
+        return .Some("cycle: thread '${target}' is already part of this chain")
+    }
+    if options.depth >= MAX_THREAD_DEPTH {
+        return .Some("depth limit reached: at most ${MAX_THREAD_DEPTH} agent-to-agent hops")
+    }
+    .None
+}
+
+/// Options for a turn that a turn on `from_thread` starts on another thread whose own mode is `own_mode`.
+pub fn TurnOptions.hop(options: TurnOptions, from_thread: str, own_mode: str) -> TurnOptions {
+    let chain = options.chain.clone()
+    chain.push(from_thread.clone())
+    TurnOptions {
+        interaction_mode: inherit_mode(options.interaction_mode, own_mode),
+        depth: options.depth + 1u64,
+        chain: chain,
+    }
 }

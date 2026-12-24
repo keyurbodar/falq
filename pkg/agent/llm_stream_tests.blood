@@ -43,6 +43,8 @@ priv layer LogSink(log: std.sync.Shared<std.sync.Mutex<SinkLog>>): EventSink {
             .ToolStarted { name, args_json, .. } => "tool:${name}:${args_json}"
             .ToolFinished { name, .. } => "done:${name}"
             .TurnFinished { .. } => "finished"
+            .ConfirmRequested { tool, .. } => "confirm:${tool}"
+            .TurnCancelled { .. } => "cancelled"
         }
         std.sync.Shared.with_mutex<SinkLog, ()>(log, { mut l: SinkLog => l.lines.push(line) })
     }
@@ -258,7 +260,7 @@ test "a durable turn emits each delta once live, resets on mid-stream failover, 
         .with_route(sse_route("/ok/chat/completions", OPENAI_FINAL_STREAM)?)
         .with_chunk_size(17u64)
     let req = TurnRequest { thread_id: "t", model: "", system_prompt: "s", prompt: "p" }
-    provide { std.sys.Host, http.Client.Stub(cfg), EchoTools, LogSink(log), MemSteps(rows) } {
+    provide { std.sys.Host, http.Client.Stub(cfg), EchoTools, LogSink(log), MemSteps(rows), NoopTurnControl } {
         provide { FallbackLlm([endpoint("https://x.test/cut", "m1"), endpoint("https://x.test/ok", "m2")]) } {
             let out = run_turn_durable(req, "wf", [])?
             assert out.text == "All done"

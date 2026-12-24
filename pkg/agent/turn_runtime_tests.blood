@@ -1,0 +1,98 @@
+namespace agent
+
+priv fn job(turn_id: str, thread_id: str) -> TurnJob {
+    TurnJob { turn_id: turn_id.clone(), thread_id: thread_id.clone(), op_id: "op:${turn_id}", prompt: "p" }
+}
+
+test "TurnRuntime runs one turn per thread in order, returns unseen steering, and withdraws queued turns on cancel" {
+    provide { std.sys.Host } {
+        let rt = TurnRuntime.new(2u64)?
+        defer { TurnRuntime.close(move rt) }
+        assert rt.submit(job("a1", "a")) && rt.submit(job("a2", "a")) && rt.submit(job("a3", "a")) && rt.submit(job("b1", "b"))
+        assert !rt.submit(job("a1", "a"))
+        assert (rt.claim() is .Some(j) && j.turn_id == "a1")
+        assert (rt.claim() is .Some(j) && j.turn_id == "b1")
+        assert rt.claim() == .None
+        assert rt.claim_turn("a2") == .None
+
+        assert rt.active_turn("a") == .Some("a1")
+        assert rt.steer("a", "a1", "late") && !rt.steer("a", "a2", "wrong turn")
+        let unseen = rt.finish("a")
+        assert unseen.len() == 1u64 && unseen[0] == "late"
+        assert (rt.claim() is .Some(j) && j.turn_id == "a2")
+
+        let (running, dropped) = rt.cancel_thread("a")
+        assert running && dropped.len() == 1u64 && dropped[0].turn_id == "a3"
+        assert rt.is_cancelled("a") && !rt.is_interrupted("a")
+        assert rt.active_turn("a") == .None && !rt.steer("a", "a2", "too late")
+        assert rt.submit(job("a4", "a"))
+        assert rt.claim() == .None
+        assert rt.finish("a").is_empty()
+        assert (rt.claim() is .Some(j) && j.turn_id == "a4")
+
+        rt.stop()
+        assert rt.is_interrupted("a") && rt.is_interrupted("b")
+        assert !rt.submit(job("c1", "c"))
+    }
+}
+
+test "waiting for a reply is refused in a sync turn, on a mutual wait, and when no worker is free" {
+    provide { std.sys.Host } {
+        let rt = TurnRuntime.new(3u64)?
+        defer { TurnRuntime.close(move rt) }
+        assert rt.submit(job("a1", "a")) && rt.submit(job("b1", "b")) && rt.submit(job("s1", "s"))
+        assert rt.claim_turn("s1").is_some()
+        assert (rt.begin_reply_wait("s", "a") is .Some(e) && e.contains("sync"))
+        let _ = rt.finish("s")
+        assert rt.claim().is_some() && rt.claim().is_some()
+        assert rt.begin_reply_wait("a", "b") == .None
+        assert (rt.begin_reply_wait("b", "a") is .Some(e) && e.contains("already waiting"))
+        rt.end_reply_wait("a")
+        assert rt.begin_reply_wait("b", "a") == .None
+        assert rt.submit(job("c1", "c")) && rt.claim().is_some()
+        assert (rt.begin_reply_wait("c", "d") is .Some(e) && e.contains("worker"))
+    }
+}
+
+test "thread hops refuse cycles and chains deeper than four, and carry the origin's mode" {
+    let o = TurnOptions { interaction_mode: "approval-required" }
+    let from = "t0"
+    for i in 1u64..=4u64 {
+        let to = "t${i}"
+        assert thread_hop_error(o, from, to) == .None
+        o = o.hop(from, "default")
+        from = to
+    }
+    assert o.depth == 4u64 && o.interaction_mode == "approval-required"
+    assert (thread_hop_error(o, "t4", "t5") is .Some(e) && e.contains("depth"))
+    assert (thread_hop_error(o, "t4", "t1") is .Some(e) && e.contains("cycle"))
+    assert (thread_hop_error(TurnOptions {}, "a", "a") is .Some(e) && e.contains("cycle"))
+}
+
+test "subagent hub refuses a reused task id without leaking a pool slot, and enforces its cap" {
+    provide { std.sys.Host } {
+        let hub = SubagentHubState.new(2u64)?
+        let _ = hub.delegate(DelegateInput { task_id: "t1", parent_thread_id: "p", prompt: "x" })?
+        assert (try hub.delegate(DelegateInput { task_id: "t1", parent_thread_id: "p", prompt: "x" })).is_err()
+        assert hub.pool.active == 1u64
+        let _ = hub.delegate(DelegateInput { task_id: "t2", parent_thread_id: "p", prompt: "x" })?
+        assert (try hub.delegate(DelegateInput { task_id: "t3", parent_thread_id: "p", prompt: "x" })).is_err()
+        assert hub.cancel("t1") && hub.pool.active == 1u64
+        assert !hub.finish("t1", true, "late result")
+        let _ = hub.delegate(DelegateInput { task_id: "t3", parent_thread_id: "p", prompt: "x" })?
+    }
+}
+
+test "routine probe reports output and exit status, times out, and cron uses the real UTC calendar" {
+    provide { std.sys.Host } {
+        assert run_watch_probe("echo one", 5000u64)? == run_watch_probe("echo one", 5000u64)?
+        assert run_watch_probe("echo one", 5000u64)? != run_watch_probe("echo one; exit 1", 5000u64)?
+        assert (try run_watch_probe("sleep 5", 50u64)).is_err()
+        assert (try run_watch_probe("rm -rf /", 50u64)).is_err()
+    }
+    // 2026-12-24T09:15:00Z, a Thursday.
+    let t = utc_cron_time_from_ms(1798103700000u64)
+    assert t == durable.CronTime { minute: 15u64, hour: 9u64, day_of_month: 24u64, month: 12u64, day_of_week: 4u64 }
+    let failing = store.RoutineRow { id: "r", name: "r", consecutive_failures: 3i64 }
+    assert routine_state(failing).breaker_open && !routine_state(failing).can_fire()
+}

@@ -68,6 +68,18 @@ priv struct RunningTurn {
     pub cancelled: bool
 }
 
+@derive(std.Json)
+priv struct ConfirmRequestedWire {
+    pub call_id: str
+    pub tool: str
+    pub args_json: str
+}
+
+@derive(Copy, std.Json)
+priv struct TurnCancelledWire {
+    pub steps: u64
+}
+
 pub struct EventHubState {
     pub broker: realtime.Broker
     /// The running turn of each thread.
@@ -259,6 +271,15 @@ pub layer HubEventSink(
                     cost_micro_usd: usage.cost_micro_usd,
                 }),
             )
+            .ConfirmRequested { call_id, tool, args_json } => (
+                "confirm_requested",
+                std.json.encode(ConfirmRequestedWire {
+                    call_id: call_id.clone(),
+                    tool: tool.clone(),
+                    args_json: args_json.clone(),
+                }),
+            )
+            .TurnCancelled { steps } => ("turn_cancelled", std.json.encode(TurnCancelledWire { steps: steps }))
         }
         publish_live(hub, thread_topic(thread_id), ev_name, payload)
     }

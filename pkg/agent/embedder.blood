@@ -27,29 +27,6 @@ pub layer Embedder.None: Embedder {
     fn model_name() -> str { "" }
 }
 
-@derive(std.Json)
-priv struct OpenAiEmbedReq {
-    pub model: str
-    pub input: str
-}
-
-@derive(std.Json)
-priv struct OpenAiEmbedDimReq {
-    pub model: str
-    pub input: str
-    pub dimensions: u64
-}
-
-@derive(std.Json)
-priv struct OpenAiEmbedItem {
-    pub embedding: Vec<f32> = []
-}
-
-@derive(std.Json)
-priv struct OpenAiEmbedResp {
-    pub data: Vec<OpenAiEmbedItem> = []
-}
-
 pub fn openai_embeddings_url(base_url: str) -> str {
     let trimmed = base_url.trim()
     let base = if trimmed.is_empty() {
@@ -72,12 +49,13 @@ pub fn embed_openai_once(config: EmbedConfig, text: str) -> Vec<f32> needs { htt
     }
     let url = openai_embeddings_url(config.base_url)
     let model = if config.model.is_empty() { "text-embedding-3-small" } else { config.model.clone() }
-    let body = if config.dimensions > 0u64 {
-        std.json.encode(OpenAiEmbedDimReq { model: model, input: text.clone(), dimensions: config.dimensions })
-    } else {
-        std.json.encode(OpenAiEmbedReq { model: model, input: text.clone() })
+    let w = std.json.Writer.new()
+    w.object { w =>
+        w.field_str("model", model)
+        w.field_str("input", text)
+        if config.dimensions > 0u64 { w.field_u64("dimensions", config.dimensions) }
     }
-    let req0 = http.ClientRequest.post(url).with_json_body(body)
+    let req0 = http.ClientRequest.post(url).with_json_body(w.finish())
     let req = if !config.api_key.is_empty() {
         try {
             req0.with_bearer(config.api_key)?
@@ -96,15 +74,21 @@ pub fn embed_openai_once(config: EmbedConfig, text: str) -> Vec<f32> needs { htt
     if resp.status >= 400u16 {
         fail EmbedError { message: "embedding http ${resp.status}: ${raw}" }
     }
-    let parsed = try {
-        std.json.decode<OpenAiEmbedResp>(raw)?
+    let first = try {
+        first_embedding(raw)?
     } catch {
         std.json.Bad { .. } => fail EmbedError { message: "malformed embedding json response" }
     }
-    if parsed.data.is_empty() {
-        fail EmbedError { message: "embedding response contained no vectors" }
-    }
-    parsed.data[0].embedding.clone()
+    let .Some(vector) = first else { fail EmbedError { message: "embedding response contained no vectors" } }
+    vector
+}
+
+/// `data[0].embedding` of an embeddings reply, or `.None` when `data` is missing or empty.
+priv fn first_embedding(raw: str) -> Option<Vec<f32>> fails { std.json.Bad } {
+    let .Some(data) = std.json.Cursor.new(raw).opt_field("data")? else { return .None }
+    let .Some(item) = data.next_elem()? else { return .None }
+    let .Some(vector) = item.opt_field("embedding")? else { return .Some([]) }
+    .Some(vector.decode<Vec<f32>>()?)
 }
 
 pub layer OpenAiEmbedder(config: EmbedConfig): Embedder needs { http.Client } {

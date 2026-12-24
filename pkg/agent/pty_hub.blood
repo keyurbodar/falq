@@ -269,7 +269,7 @@ pub fn pty_win_size(rows: u64, cols: u64) -> pty.WinSize {
 }
 
 /// Runs `f` on session `id` in place, returning `None` when there is no such session.
-priv fn TerminalHubState.with_entry<R>(mut st: TerminalHubState, id: str, f: |mut TermEntry| -> R fails E) -> Option<R> fails E {
+priv fn TerminalHubState.with_entry<R>(mut st: TerminalHubState, id: str, f: (mut TermEntry) -> R fails E) -> Option<R> fails E {
     let .Some(entry) = st.sessions.remove(id) else { return .None }
     defer st.sessions.insert(id.clone(), move entry)
     .Some(f(mut entry)?)

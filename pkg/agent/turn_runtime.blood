@@ -449,12 +449,11 @@ pub fn TurnRuntime.end_reply_wait(rt: TurnRuntime, thread_id: str) {
     }
 }
 
-@derive(std.Json)
-priv struct ApprovalPendingWire {
-    pub thread_id: str
-    pub turn_id: str
-    pub call_id: str
-    pub tool: str
+/// The members every event about a parked call starts with.
+priv fn write_call_ids(mut w: std.json.Writer, thread_id: str, turn_id: str, call_id: str) {
+    w.field_str("thread_id", thread_id)
+    w.field_str("turn_id", turn_id)
+    w.field_str("call_id", call_id)
 }
 
 /// `TurnControl` for a turn running on `rt`. Approvals go through `workflow_mail`, so a decision outlives a crash.
@@ -498,12 +497,12 @@ pub layer RuntimeTurnControl(
                     tool: tool.clone(),
                     args_json: args_json.clone(),
                 })
-                publish_live(hub, APP_EVENTS_TOPIC, "approval_pending", std.json.encode(ApprovalPendingWire {
-                    thread_id: thread_id.clone(),
-                    turn_id: turn_id.clone(),
-                    call_id: call_id.clone(),
-                    tool: tool.clone(),
-                }))
+                let w = std.json.Writer.new()
+                w.object { w =>
+                    write_call_ids(mut w, thread_id, turn_id, call_id)
+                    w.field_str("tool", tool)
+                }
+                publish_live(hub, APP_EVENTS_TOPIC, "approval_pending", w.finish())
             }
             let _ = wait_turn_flag(move flag, .None)
         }
@@ -511,45 +510,27 @@ pub layer RuntimeTurnControl(
     }
 
     fn request_question(call_id: str, question: str, options: Vec<str>) -> Option<str> {
-        let wire = std.json.encode(QuestionRequestedWire {
-            thread_id: thread_id.clone(),
-            turn_id: turn_id.clone(),
-            call_id: call_id.clone(),
-            question: question.clone(),
-            options: options.clone(),
-        })
-        await_human_mail(rt, db_ref, hub, parked_call(thread_id, turn_id, call_id), HumanAsk { topic: question_topic(call_id), event: "question_requested", wire: wire })
+        let w = std.json.Writer.new()
+        w.object { w =>
+            write_call_ids(mut w, thread_id, turn_id, call_id)
+            w.field_str("question", question)
+            w.field_array("options") { w =>
+                for o in options { w.str(o) }
+            }
+        }
+        await_human_mail(rt, db_ref, hub, parked_call(thread_id, turn_id, call_id), HumanAsk { topic: question_topic(call_id), event: "question_requested", wire: w.finish() })
     }
 
     fn request_secret(call_id: str, key: str, prompt: str) -> bool {
-        let wire = std.json.encode(SecretRequestedWire {
-            thread_id: thread_id.clone(),
-            turn_id: turn_id.clone(),
-            call_id: call_id.clone(),
-            key: key.clone(),
-            prompt: prompt.clone(),
-        })
-        let reply = await_human_mail(rt, db_ref, hub, parked_call(thread_id, turn_id, call_id), HumanAsk { topic: secret_topic(call_id), event: "secret_requested", wire: wire })
+        let w = std.json.Writer.new()
+        w.object { w =>
+            write_call_ids(mut w, thread_id, turn_id, call_id)
+            w.field_str("key", key)
+            w.field_str("prompt", prompt)
+        }
+        let reply = await_human_mail(rt, db_ref, hub, parked_call(thread_id, turn_id, call_id), HumanAsk { topic: secret_topic(call_id), event: "secret_requested", wire: w.finish() })
         reply == .Some(SECRET_SAVED)
     }
-}
-
-@derive(std.Json)
-priv struct QuestionRequestedWire {
-    pub thread_id: str
-    pub turn_id: str
-    pub call_id: str
-    pub question: str
-    pub options: Vec<str>
-}
-
-@derive(std.Json)
-priv struct SecretRequestedWire {
-    pub thread_id: str
-    pub turn_id: str
-    pub call_id: str
-    pub key: str
-    pub prompt: str
 }
 
 /// What `workflow_mail` carries for a secret the human stored. The value itself only ever reaches the vault.
@@ -647,13 +628,9 @@ priv fn take_mail_or_park(
 
 /// The turn's row while it is parked on the call.
 priv fn waiting_row(mut s: store.Store, call: ParkedCall) -> Option<store.DurableTurnRow> needs { std.sys.Fs } {
-    let rows = s.list_incomplete_turns() ?? []
-    for r in rows {
-        if r.id == call.turn_id && r.thread_id == call.thread_id && r.phase == "waiting_confirm" && r.pending_call_id == call.call_id {
-            return .Some(r.clone())
-        }
-    }
-    .None
+    let .Some(row) = s.get_durable_turn(call.turn_id) ?? .None else { return .None }
+    let parked = row.thread_id == call.thread_id && row.phase == "waiting_confirm" && row.pending_call_id == call.call_id
+    if parked { .Some(row) } else { .None }
 }
 
 priv fn mark_row_running(mut s: store.Store, row: store.DurableTurnRow, now_ms: i64) -> bool needs { std.sys.Fs } {

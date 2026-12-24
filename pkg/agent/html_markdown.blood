@@ -1,0 +1,581 @@
+/// HTML to Markdown and plain text in pure Blood: one forgiving pass over the page, without a DOM.
+namespace agent
+
+// ---- HTML scanning ----
+
+priv struct HtmlTag {
+    priv name: str
+    priv closing: bool
+    priv self_closing: bool
+    priv attrs_from: u64
+    priv attrs_to: u64
+    priv next: u64
+}
+
+priv fn is_html_space(c: u8) -> bool {
+    c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == 12u8
+}
+
+/// Reads the tag starting at `b[at] == '<'`, or `.None` when that `<` is literal text or markup
+/// other than an element (`<!`, `<?`).
+priv fn read_html_tag(b: [u8], at: u64) -> Option<HtmlTag> {
+    let i = at + 1u64
+    let closing = i < b.len() && b[i] == '/'
+    if closing {
+        i += 1u64
+    }
+    if i >= b.len() || !std.text.is_ascii_alpha(b[i]) {
+        return .None
+    }
+    let name = ""
+    while i < b.len() && (std.text.is_ascii_alpha(b[i]) || std.text.is_ascii_digit(b[i]) || b[i] == '-' || b[i] == ':') {
+        name.push_byte(std.text.ascii_lower(b[i]) & 127u8)
+        i += 1u64
+    }
+    let attrs_from = i
+    let quote = 0u8
+    // A quote only opens a value right after `=`, so a stray apostrophe cannot swallow the page.
+    let prev = 0u8
+    while i < b.len() {
+        let c = b[i]
+        if quote != 0u8 {
+            if c == quote {
+                quote = 0u8
+            }
+        } else if (c == '"' || c == '\'') && prev == '=' {
+            quote = c
+        } else if c == '>' {
+            break
+        }
+        if !is_html_space(c) {
+            prev = c
+        }
+        i += 1u64
+    }
+    .Some(HtmlTag {
+        name: name,
+        closing: closing,
+        self_closing: i < b.len() && b[i - 1u64] == '/',
+        attrs_from: attrs_from,
+        attrs_to: i,
+        next: std.num.min<u64>(i + 1u64, b.len()),
+    })
+}
+
+/// The decoded value of attribute `want` (lowercase) of `tag`, or `""`.
+priv fn html_attr(html: str, tag: HtmlTag, want: str) -> str {
+    let b: [u8] = html
+    let i = tag.attrs_from
+    let end = tag.attrs_to
+    while i < end {
+        while i < end && (is_html_space(b[i]) || b[i] == '/') {
+            i += 1u64
+        }
+        let name_from = i
+        while i < end && b[i] != '=' && b[i] != '/' && !is_html_space(b[i]) {
+            i += 1u64
+        }
+        let name_to = i
+        while i < end && is_html_space(b[i]) {
+            i += 1u64
+        }
+        let from = i
+        let to = i
+        if i < end && b[i] == '=' {
+            i += 1u64
+            while i < end && is_html_space(b[i]) {
+                i += 1u64
+            }
+            if i < end && (b[i] == '"' || b[i] == '\'') {
+                let q = b[i]
+                i += 1u64
+                from = i
+                while i < end && b[i] != q {
+                    i += 1u64
+                }
+                to = i
+                i += 1u64
+            } else {
+                from = i
+                while i < end && !is_html_space(b[i]) {
+                    i += 1u64
+                }
+                to = i
+            }
+        }
+        if name_to > name_from && std.text.eq_ignore_ascii_case(html[name_from..name_to], want) {
+            let raw = html[from..to]
+            return if raw.contains("&") { decode_html_entities(raw.clone()) } else { raw.clone() }
+        }
+    }
+    ""
+}
+
+priv const MAX_ENTITY_BYTES: u64 = 10u64
+
+priv fn named_entity(name: str) -> u32 {
+    match name {
+        "amp" => 38u32
+        "lt" => 60u32
+        "gt" => 62u32
+        "quot" => 34u32
+        "apos" => 39u32
+        "nbsp" => 32u32
+        "ndash" => 0x2013u32
+        "mdash" => 0x2014u32
+        "lsquo" => 0x2018u32
+        "rsquo" => 0x2019u32
+        "ldquo" => 0x201Cu32
+        "rdquo" => 0x201Du32
+        "bull" => 0x2022u32
+        "hellip" => 0x2026u32
+        "middot" => 0xB7u32
+        "copy" => 0xA9u32
+        "reg" => 0xAEu32
+        "trade" => 0x2122u32
+        "rarr" => 0x2192u32
+        "larr" => 0x2190u32
+        _ => 0u32
+    }
+}
+
+/// The scalar a numeric reference names. Control characters become spaces so a page cannot put
+/// terminal escapes in tool output, and invalid scalars become U+FFFD.
+priv fn numeric_entity(b: [u8], from: u64, to: u64) -> u32 {
+    let i = from
+    let radix = 10u32
+    if i < to && (b[i] == 'x' || b[i] == 'X') {
+        radix = 16u32
+        i += 1u64
+    }
+    if i >= to {
+        return 0u32
+    }
+    let v = 0u32
+    while i < to {
+        let d = std.num.digit_value(b[i]).to_u32()
+        if d >= radix {
+            return 0u32
+        }
+        v = std.num.min<u32>(v * radix + d, 0x110000u32)
+        i += 1u64
+    }
+    if v == 10u32 || v == 9u32 {
+        v
+    } else if v < 32u32 || (v >= 127u32 && v <= 160u32) {
+        32u32
+    } else if v >= 0x110000u32 || (v >= 0xD800u32 && v <= 0xDFFFu32) {
+        0xFFFDu32
+    } else {
+        v
+    }
+}
+
+/// Decodes the character reference at `b[at] == '&'` into its scalar and the offset after it.
+/// Anything else is a literal ampersand.
+priv fn decode_entity(html: str, b: [u8], at: u64, to: u64) -> (u32, u64) {
+    let limit = std.num.min<u64>(to, at + MAX_ENTITY_BYTES + 2u64)
+    let semi = at + 1u64
+    while semi < limit && b[semi] != ';' && b[semi] < 128u8 && !is_html_space(b[semi]) {
+        semi += 1u64
+    }
+    if semi >= limit || b[semi] != ';' || semi == at + 1u64 {
+        return (38u32, at + 1u64)
+    }
+    let scalar = if b[at + 1u64] == '#' {
+        numeric_entity(b, at + 2u64, semi)
+    } else {
+        named_entity(html[at + 1u64..semi])
+    }
+    if scalar == 0u32 { (38u32, at + 1u64) } else { (scalar, semi + 1u64) }
+}
+
+priv fn decode_html_entities(s: str) -> str {
+    if !s.contains("&") {
+        return s.clone()
+    }
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == '&' {
+            let (scalar, next) = decode_entity(s, b, i, b.len())
+            let _ = out.push_scalar(scalar)
+            i = next
+        } else {
+            out.push_byte(b[i])
+            i += 1u64
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// The offset just past the `</name>` that ends a raw element, or the end of the page.
+priv fn skip_html_element(html: str, name: str, from: u64) -> u64 {
+    let b: [u8] = html
+    let at = from
+    while at < b.len() {
+        let open = html.find_from("</", at) ?? b.len()
+        let name_to = open + 2u64 + name.len()
+        if name_to > b.len() {
+            return b.len()
+        }
+        let ends = name_to == b.len() || is_html_space(b[name_to]) || b[name_to] == '>' || b[name_to] == '/'
+        if ends && std.bytes.eq_ignore_ascii_case(b, open + 2u64, name_to, name) {
+            let close = html.find_from(">", name_to) ?? b.len()
+            return std.num.min<u64>(close + 1u64, b.len())
+        }
+        at = open + 2u64
+    }
+    b.len()
+}
+
+/// The offset past a comment, doctype or processing instruction at `at`, or `at` when it is text.
+priv fn skip_html_declaration(html: str, at: u64) -> u64 {
+    let b: [u8] = html
+    if at + 1u64 >= b.len() || (b[at + 1u64] != '!' && b[at + 1u64] != '?') {
+        return at
+    }
+    let is_comment = at + 3u64 < b.len() && b[at + 1u64] == '!' && b[at + 2u64] == '-' && b[at + 3u64] == '-'
+    if is_comment {
+        // `<!-->` is a complete comment, so the terminator may share the opening dashes.
+        let close = html.find_from("-->", at + 2u64) ?? b.len()
+        return std.num.min<u64>(close + 3u64, b.len())
+    }
+    let close = html.find_from(">", at) ?? b.len()
+    std.num.min<u64>(close + 1u64, b.len())
+}
+
+// ---- Markdown writer ----
+
+@derive(Copy, Eq)
+priv enum InlineState {
+    Closed
+    /// Opened, but its marker still waits in `lead` for the first text.
+    Pending
+    Written
+}
+
+/// Separators and markers wait until text arrives, so empty elements leave nothing behind.
+priv struct MarkdownWriter {
+    priv out: std.bytes.Bytes
+    priv lead: str = ""
+    priv newlines: u64 = 0u64
+    priv space: bool = false
+    priv link: InlineState = .Closed
+    priv href: str = ""
+    priv code: InlineState = .Closed
+    priv pre: bool = false
+    priv list_depth: u64 = 0u64
+}
+
+priv fn md_flush(mut m: MarkdownWriter) {
+    if m.out.len() > 0u64 {
+        if m.newlines > 0u64 {
+            for _ in 0u64..m.newlines {
+                m.out.push_byte('\n')
+            }
+        } else if m.space {
+            m.out.push_byte(' ')
+        }
+    }
+    m.newlines = 0u64
+    m.space = false
+    if !m.lead.is_empty() {
+        m.out.push_str(m.lead)
+        m.lead = ""
+        if m.link == .Pending {
+            m.link = .Written
+        }
+        if m.code == .Pending {
+            m.code = .Written
+        }
+    }
+}
+
+priv fn md_block(mut m: MarkdownWriter, newlines: u64) {
+    if m.link != .Closed {
+        m.space = true
+    } else {
+        m.newlines = std.num.max<u64>(m.newlines, newlines)
+    }
+}
+
+/// Drops a marker no text followed.
+priv fn md_drop_lead(mut m: MarkdownWriter, marker: str) {
+    if m.lead.contains(marker) {
+        m.lead = m.lead.replace(marker, "")
+    }
+}
+
+priv fn md_text(mut m: MarkdownWriter, html: str, from: u64, to: u64) {
+    let b: [u8] = html
+    let i = from
+    while i < to {
+        let c = b[i]
+        if c == '&' {
+            let (scalar, next) = decode_entity(html, b, i, to)
+            if !m.pre && (scalar == 32u32 || scalar == 10u32 || scalar == 9u32) {
+                m.space = true
+            } else {
+                md_flush(mut m)
+                let _ = m.out.push_scalar(scalar)
+            }
+            i = next
+            continue
+        }
+        if !m.pre && is_html_space(c) {
+            m.space = true
+            i += 1u64
+            continue
+        }
+        let start = i
+        while i < to && b[i] != '&' && (m.pre || !is_html_space(b[i])) {
+            i += 1u64
+        }
+        md_flush(mut m)
+        m.out.push_bytes(b[start..i])
+    }
+}
+
+priv fn md_close_link(mut m: MarkdownWriter) {
+    match m.link {
+        .Written => {
+            m.out.push_str("](")
+            m.out.push_str(m.href)
+            m.out.push_byte(')')
+        }
+        .Pending => md_drop_lead(mut m, "[")
+        .Closed => {}
+    }
+    m.link = .Closed
+}
+
+priv fn md_close_code(mut m: MarkdownWriter) {
+    match m.code {
+        .Written => m.out.push_byte('`')
+        .Pending => md_drop_lead(mut m, "`")
+        .Closed => {}
+    }
+    m.code = .Closed
+}
+
+priv fn md_open_pre(mut m: MarkdownWriter) {
+    md_close_link(mut m)
+    md_close_code(mut m)
+    md_block(mut m, 2u64)
+    m.lead.push("```\n")
+    md_flush(mut m)
+    m.pre = true
+}
+
+priv fn md_close_pre(mut m: MarkdownWriter) {
+    if m.out.byte(m.out.len() - 1u64) != '\n' {
+        m.out.push_byte('\n')
+    }
+    m.out.push_str("```")
+    m.pre = false
+    md_block(mut m, 2u64)
+}
+
+/// The Markdown target for `href`, or `""` when the link goes nowhere worth following.
+priv fn markdown_href(base: Option<std.url.Url>, href: str) -> str {
+    let raw = href.trim()
+    if raw.is_empty() || raw.starts_with("#") {
+        return ""
+    }
+    let scheme = std.text.ascii_lower_str(raw[0u64..raw.find(":") ?? 0u64].clone())
+    if scheme == "javascript" || scheme == "data" || scheme == "vbscript" {
+        return ""
+    }
+    let target = if base is .Some(u) {
+        let resolved: Result<std.url.Url, std.Malformed> = try u.resolve(raw)
+        if resolved is .Ok(r) { r.text.clone() } else { raw.clone() }
+    } else {
+        raw.clone()
+    }
+    target.replace(" ", "%20").replace("\n", "").replace("(", "%28").replace(")", "%29")
+}
+
+priv fn heading_marker(name: str) -> str {
+    match name {
+        "h1" => "# "
+        "h2" => "## "
+        "h3" => "### "
+        "h4" => "#### "
+        "h5" => "##### "
+        "h6" => "###### "
+        _ => ""
+    }
+}
+
+priv fn is_dropped_element(name: str) -> bool {
+    name == "script" || name == "style" || name == "noscript" || name == "svg" || name == "template" || name == "iframe"
+}
+
+/// Newlines a block element puts around itself; `0` for inline and unknown elements.
+priv fn block_newlines(name: str) -> u64 {
+    match name {
+        "p" | "blockquote" | "table" | "hr" | "title" => 2u64
+        "div" | "tr" | "section" | "article" | "header" | "footer" | "main" | "nav" | "aside" | "form" | "dt" | "dd" | "figure" | "figcaption" | "option" => 1u64
+        _ => 0u64
+    }
+}
+
+priv fn md_tag(mut m: MarkdownWriter, html: str, base: Option<std.url.Url>, tag: HtmlTag) {
+    if m.pre {
+        if tag.closing && tag.name == "pre" {
+            md_close_pre(mut m)
+        } else if tag.name == "br" || (tag.closing && tag.name == "div") {
+            m.out.push_byte('\n')
+        }
+        return
+    }
+    match tag.name {
+        "a" => {
+            md_close_link(mut m)
+            if !tag.closing {
+                m.href = markdown_href(base, html_attr(html, tag, "href"))
+                if !m.href.is_empty() {
+                    m.link = .Pending
+                    m.lead.push("[")
+                }
+            }
+        }
+        "code" => {
+            md_close_code(mut m)
+            if !tag.closing {
+                m.code = .Pending
+                m.lead.push("`")
+            }
+        }
+        "pre" => if !tag.closing {
+            md_open_pre(mut m)
+        }
+        "br" => {
+            let wanted = std.num.min<u64>(m.newlines + 1u64, 2u64)
+            md_block(mut m, wanted)
+        }
+        "ul" | "ol" => {
+            if tag.closing {
+                m.list_depth = m.list_depth.saturating_sub(1u64)
+            }
+            let around = if m.list_depth == 0u64 { 2u64 } else { 1u64 }
+            md_block(mut m, around)
+            if !tag.closing {
+                m.list_depth += 1u64
+            }
+        }
+        "li" => {
+            md_block(mut m, 1u64)
+            if m.link == .Closed {
+                m.lead = ""
+                if !tag.closing {
+                    m.lead = "${"  ".repeat(std.num.min<u64>(m.list_depth.saturating_sub(1u64), 8u64))}- "
+                }
+            }
+        }
+        "td" | "th" => m.space = true
+        _ => {
+            let marker = heading_marker(tag.name)
+            if marker.is_empty() {
+                let around = block_newlines(tag.name)
+                if around > 0u64 {
+                    md_block(mut m, around)
+                }
+                return
+            }
+            md_block(mut m, 2u64)
+            if tag.closing {
+                md_drop_lead(mut m, marker)
+            } else if m.link == .Closed {
+                m.lead.push(marker)
+            }
+        }
+    }
+}
+
+priv fn convert_html(html: str, base: Option<std.url.Url>) -> str {
+    let b: [u8] = html
+    let m = MarkdownWriter { out: std.bytes.Bytes.with_capacity(html.len() / 2u64 + 16u64) }
+    let at = 0u64
+    while at < b.len() {
+        let open = html.find_from("<", at) ?? b.len()
+        md_text(mut m, html, at, open)
+        if open >= b.len() {
+            break
+        }
+        let .Some(tag) = read_html_tag(b, open) else {
+            at = skip_html_declaration(html, open)
+            if at == open {
+                md_text(mut m, "&lt;", 0u64, 4u64)
+                at = open + 1u64
+            }
+            continue
+        }
+        at = tag.next
+        if is_dropped_element(tag.name) {
+            if !tag.closing && !(tag.name == "svg" && tag.self_closing) {
+                at = skip_html_element(html, tag.name, at)
+            }
+            continue
+        }
+        md_tag(mut m, html, base, tag)
+        // HTML ignores one newline directly after `<pre>`.
+        if tag.name == "pre" && !tag.closing && at < b.len() && b[at] == '\n' {
+            at += 1u64
+        }
+    }
+    if m.pre {
+        md_close_pre(mut m)
+    }
+    md_close_code(mut m)
+    md_close_link(mut m)
+    let MarkdownWriter { out, .. } = move m
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Converts a page to compact Markdown. Scripts, styles and comments are dropped, whitespace is
+/// collapsed outside `<pre>`, and link targets are kept as written.
+pub fn html_to_markdown(html: str) -> str {
+    convert_html(html, .None)
+}
+
+/// `html_to_markdown` with relative links resolved against `base_url`, so they can be fetched next.
+pub fn html_to_markdown_at(html: str, base_url: str) -> str {
+    let base: Result<std.url.Url, std.Malformed> = try std.url.parse(base_url)
+    convert_html(html, base.ok())
+}
+
+/// `html` as one line of plain text: tags dropped, entities decoded, whitespace collapsed.
+priv fn html_inline_text(html: str) -> str {
+    let b: [u8] = html
+    let m = MarkdownWriter { out: std.bytes.Bytes.with_capacity(html.len()) }
+    let at = 0u64
+    while at < b.len() {
+        let open = html.find_from("<", at) ?? b.len()
+        md_text(mut m, html, at, open)
+        if open >= b.len() {
+            break
+        }
+        if read_html_tag(b, open) is .Some(tag) {
+            at = tag.next
+        } else {
+            md_text(mut m, "&lt;", 0u64, 4u64)
+            at = open + 1u64
+        }
+    }
+    let MarkdownWriter { out, .. } = move m
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Official `blood bench` micro-benchmark: a ~20 KiB documentation page converted to Markdown.
+pub fn bench_html_to_markdown(mut b: std.perf.Bencher) -> u64 {
+    let section = "<h2 class=\"t\">Section &amp; title</h2>\n<p>Some <a href=\"/docs/a?x=1&amp;y=2\">linked text</a> with <code>inline()</code>.</p><ul><li>one</li><li>two &lt;three&gt;</li></ul><script>var x = '<p>';</script><pre><code>let x = 1\nlet y = 2</code></pre>"
+    let page = "<!doctype html><html><body>${section.repeat(80u64)}</body></html>"
+    let acc = 0u64
+    while b.step() {
+        acc = acc.wrapping_add(html_to_markdown(page).len())
+    }
+    acc
+}

@@ -12,38 +12,6 @@ priv struct TextDeltaWire {
     pub text: str
 }
 
-@derive(std.Json)
-priv struct ToolStartWire {
-    pub call_id: str
-    pub name: str
-    pub args_json: str
-}
-
-/// `chunk` stays last: [[tool_output_key]] cuts the encoding there.
-@derive(std.Json)
-priv struct ToolOutputDeltaWire {
-    pub call_id: str
-    pub name: str
-    pub is_stderr: bool
-    pub chunk: str
-}
-
-@derive(std.Json)
-priv struct ToolEndWire {
-    pub call_id: str
-    pub name: str
-    pub blocked: bool
-}
-
-@derive(Copy, std.Json)
-priv struct TurnDoneWire {
-    pub steps: u64
-    pub input_tokens: i64
-    pub output_tokens: i64
-    pub cache_read_tokens: i64
-    pub cost_micro_usd: i64
-}
-
 /// Topic carrying app-wide lifecycle events.
 pub const APP_EVENTS_TOPIC: str = "app:events"
 
@@ -84,18 +52,6 @@ pub layer LiveFanout.None: LiveFanout {
 priv struct RunningTurn {
     pub ticket: u64
     pub cancelled: bool
-}
-
-@derive(std.Json)
-priv struct ConfirmRequestedWire {
-    pub call_id: str
-    pub tool: str
-    pub args_json: str
-}
-
-@derive(Copy, std.Json)
-priv struct TurnCancelledWire {
-    pub steps: u64
 }
 
 pub struct EventHubState {
@@ -177,7 +133,14 @@ pub fn EventHubState.is_cancelled(st: EventHubState, thread_id: str) -> bool {
 
 /// The JSON of a tool output delta up to its chunk, so only chunks of one call and stream merge.
 priv fn tool_output_key(call_id: str, name: str, is_stderr: bool) -> str {
-    let wire = std.json.encode(ToolOutputDeltaWire { call_id: call_id.clone(), name: name.clone(), is_stderr: is_stderr, chunk: "" })
+    let w = std.json.Writer.new()
+    w.object { w =>
+        w.field_str("call_id", call_id)
+        w.field_str("name", name)
+        w.field_bool("is_stderr", is_stderr)
+        w.field_str("chunk", "")
+    }
+    let wire = w.finish()
     wire[0u64..wire.len() - "\"\"}".len()].clone()
 }
 
@@ -193,8 +156,8 @@ priv fn delta_json(key: str, text: str) -> str {
 priv fn split_delta(topic: str, event: str, data_json: str) -> Option<realtime.CoalesceInput> {
     let (key, text) = try {
         if event == "tool_output_delta" {
-            let w = std.json.decode<ToolOutputDeltaWire>(data_json)?
-            (tool_output_key(w.call_id, w.name, w.is_stderr), w.chunk)
+            let c = std.json.Cursor.new(data_json)
+            (tool_output_key(c.field("call_id")?.as_str()?, c.field("name")?.as_str()?, c.field("is_stderr")?.as_bool()?), c.field("chunk")?.as_str()?)
         } else {
             (TEXT_KEY.clone(), std.json.decode<TextDeltaWire>(data_json)?.text)
         }
@@ -365,11 +328,11 @@ priv fn publish_event(
     event: str,
     move data_json: str,
 ) needs { std.sys.Clock, http.SseHub, LiveFanout } {
-    std.sync.Shared.with_mutex<EventHubState, ()>(hub, |mut st: EventHubState| {
+    std.sync.Shared.with_mutex<EventHubState, ()>(hub) { mut st =>
         st.wall_ns = std.sys.Clock.wall().ns
         st.offer_event(topic, event, std.mem.take(mut data_json), std.sys.Clock.now())
         st.dispatch()
-    })
+    }
     LiveFanout.wake()
 }
 
@@ -377,13 +340,13 @@ priv fn publish_delta(
     hub: std.sync.Shared<std.sync.Mutex<EventHubState>>,
     d: realtime.CoalesceInput,
 ) needs { std.sys.Clock, http.SseHub, LiveFanout } {
-    let wake = std.sync.Shared.with_mutex<EventHubState, bool>(hub, |mut st: EventHubState| -> bool {
+    let wake = std.sync.Shared.with_mutex<EventHubState, bool>(hub) { mut st =>
         st.wall_ns = std.sys.Clock.wall().ns
         let changed = st.offer_delta(d, std.sys.Clock.now())
         let wake = changed || !st.outbox.is_empty()
         st.dispatch()
         wake
-    })
+    }
     if wake {
         LiveFanout.wake()
     }
@@ -394,12 +357,12 @@ priv fn publish_delta(
 pub fn flush_live(
     hub: std.sync.Shared<std.sync.Mutex<EventHubState>>,
 ) -> Option<u64> needs { std.sys.Clock, http.SseHub, LiveFanout } {
-    let (sent, next) = std.sync.Shared.with_mutex<EventHubState, (bool, Option<u64>)>(hub, |mut st: EventHubState| -> (bool, Option<u64>) {
+    let (sent, next) = std.sync.Shared.with_mutex<EventHubState, (bool, Option<u64>)>(hub) { mut st =>
         st.flush_due_at(std.sys.Clock.now())
         let sent = !st.outbox.is_empty()
         st.dispatch()
         (sent, st.next_flush_ns())
-    })
+    }
     if sent {
         LiveFanout.wake()
     }
@@ -418,7 +381,7 @@ pub fn subscribe_sse(
     client_epoch: str,
     replay: bool,
 ) -> Option<str> needs { http.SseHub } {
-    std.sync.Shared.with_mutex<EventHubState, Option<str>>(hub, |mut st: EventHubState| -> Option<str> {
+    std.sync.Shared.with_mutex<EventHubState, Option<str>>(hub) { mut st =>
         // Sent before `conn` joins, so it gets these from the history below and not twice.
         st.flush_all_deltas()
         st.dispatch_sse()
@@ -436,7 +399,77 @@ pub fn subscribe_sse(
             }
         }
         .Some(missed.epoch)
-    })
+    }
+}
+
+/// Publishes one agent event on `topic`.
+priv fn publish_agent_event(
+    hub: std.sync.Shared<std.sync.Mutex<EventHubState>>,
+    topic: str,
+    ev: Event,
+) needs { std.sys.Clock, http.SseHub, LiveFanout } {
+    let w = std.json.Writer.new()
+    let name = match ev {
+        .TextDelta { text } => {
+            publish_delta(hub, realtime.CoalesceInput { channel: topic.clone(), event: "text_delta", key: TEXT_KEY.clone(), data: text.clone() })
+            return
+        }
+        .ThinkingDelta { text } => {
+            publish_delta(hub, realtime.CoalesceInput { channel: topic.clone(), event: "thinking_delta", key: TEXT_KEY.clone(), data: text.clone() })
+            return
+        }
+        .ToolOutputDelta { call_id, name, chunk, is_stderr } => {
+            publish_delta(hub, realtime.CoalesceInput { channel: topic.clone(), event: "tool_output_delta", key: tool_output_key(call_id, name, is_stderr), data: chunk.clone() })
+            return
+        }
+        .StreamReset => {
+            w.object { _ => {} }
+            "stream_reset"
+        }
+        .ToolStarted { call_id, name, args_json } => {
+            w.object { w =>
+                w.field_str("call_id", call_id)
+                w.field_str("name", name)
+                w.field_str("args_json", args_json)
+            }
+            "tool_started"
+        }
+        .ToolFinished { call_id, name, output: _, blocked } => {
+            w.object { w =>
+                w.field_str("call_id", call_id)
+                w.field_str("name", name)
+                w.field_bool("blocked", blocked)
+            }
+            "tool_finished"
+        }
+        .TurnFinished { text: _, steps, usage } => {
+            w.object { w =>
+                w.field_u64("steps", steps)
+                w.field_i64("input_tokens", usage.input_tokens)
+                w.field_i64("output_tokens", usage.output_tokens)
+                w.field_i64("cache_read_tokens", usage.cache_read_tokens)
+                w.field_i64("cost_micro_usd", usage.cost_micro_usd)
+            }
+            "turn_finished"
+        }
+        .ConfirmRequested { call_id, tool, args_json } => {
+            w.object { w =>
+                w.field_str("call_id", call_id)
+                w.field_str("tool", tool)
+                w.field_str("args_json", args_json)
+            }
+            "confirm_requested"
+        }
+        .TurnCancelled { steps } => {
+            w.object { w => w.field_u64("steps", steps) }
+            "turn_cancelled"
+        }
+    }
+    publish_event(hub, topic, name, w.finish())
+}
+
+priv fn hub_cancelled(hub: std.sync.Shared<std.sync.Mutex<EventHubState>>, thread_id: str) -> bool {
+    std.sync.Shared.with_mutex<EventHubState, bool>(hub) { mut st => st.is_cancelled(thread_id) }
 }
 
 pub layer HubEventSink(
@@ -445,63 +478,98 @@ pub layer HubEventSink(
 ): EventSink needs { std.sys.Clock, http.SseHub, LiveFanout } {
     let topic: str = thread_topic(thread_id)
 
-    fn emit(ev: Event) {
-        let (ev_name, payload) = match ev {
-            .TextDelta { text } => {
-                publish_delta(hub, realtime.CoalesceInput { channel: topic.clone(), event: "text_delta", key: TEXT_KEY.clone(), data: text.clone() })
-                return
+    fn emit(ev: Event) { publish_agent_event(hub, topic, ev) }
+
+    fn cancelled() -> bool { hub_cancelled(hub, thread_id) }
+}
+
+/// Longest private key block followed across chunks, as in [[scrub_secrets]].
+priv const MAX_OPEN_PEM_BYTES: u64 = 16384u64
+/// Streams remembered as being inside a private key block. The oldest is forgotten first.
+priv const MAX_OPEN_PEM_STREAMS: u64 = 256u64
+
+/// [[scrub_secrets]] with this install's key, for output that arrives in pieces.
+pub struct SecretScrubber {
+    priv hmac_key: Vec<u8>
+    /// Streams whose last chunk ended inside a private key block, with the bytes it may still span.
+    priv open_pem: std.OrderedMap<str, u64>
+}
+
+pub fn SecretScrubber.new(hmac_key: [u8]) -> SecretScrubber {
+    SecretScrubber { hmac_key: hmac_key.to_vec(), open_pem: std.OrderedMap.new() }
+}
+
+pub fn SecretScrubber.scrub(s: SecretScrubber, text: str) -> str {
+    scrub_secrets(text, s.hmac_key).text
+}
+
+/// The next chunk of `stream`, scrubbed. A private key block is followed across chunks and only its
+/// first chunk leaves a placeholder. Any other secret must arrive within one chunk, which holds for
+/// tools that emit whole lines.
+pub fn SecretScrubber.scrub_chunk(mut s: SecretScrubber, stream: str, chunk: str) -> str {
+    let from = 0u64
+    if s.open_pem.remove(stream) is .Some(left) {
+        let end = chunk.find("-----END ") ?? chunk.len()
+        if end == chunk.len() {
+            if chunk.len() < left {
+                s.open_pem.insert(stream.clone(), left - chunk.len())
             }
-            .ThinkingDelta { text } => {
-                publish_delta(hub, realtime.CoalesceInput { channel: topic.clone(), event: "thinking_delta", key: TEXT_KEY.clone(), data: text.clone() })
-                return
-            }
-            .StreamReset => ("stream_reset", "{}")
-            .ToolStarted { call_id, name, args_json } => (
-                "tool_started",
-                std.json.encode(ToolStartWire {
-                    call_id: call_id.clone(),
-                    name: name.clone(),
-                    args_json: args_json.clone(),
-                }),
-            )
-            .ToolOutputDelta { call_id, name, chunk, is_stderr } => {
-                publish_delta(hub, realtime.CoalesceInput { channel: topic.clone(), event: "tool_output_delta", key: tool_output_key(call_id, name, is_stderr), data: chunk.clone() })
-                return
-            }
-            .ToolFinished { call_id, name, output: _, blocked } => (
-                "tool_finished",
-                std.json.encode(ToolEndWire {
-                    call_id: call_id.clone(),
-                    name: name.clone(),
-                    blocked: blocked,
-                }),
-            )
-            .TurnFinished { text: _, steps, usage } => (
-                "turn_finished",
-                std.json.encode(TurnDoneWire {
-                    steps: steps,
-                    input_tokens: usage.input_tokens,
-                    output_tokens: usage.output_tokens,
-                    cache_read_tokens: usage.cache_read_tokens,
-                    cost_micro_usd: usage.cost_micro_usd,
-                }),
-            )
-            .ConfirmRequested { call_id, tool, args_json } => (
-                "confirm_requested",
-                std.json.encode(ConfirmRequestedWire {
-                    call_id: call_id.clone(),
-                    tool: tool.clone(),
-                    args_json: args_json.clone(),
-                }),
-            )
-            .TurnCancelled { steps } => ("turn_cancelled", std.json.encode(TurnCancelledWire { steps: steps }))
+            return ""
         }
-        publish_event(hub, topic, ev_name, move payload)
+        from = chunk.find_from("\n", end) ?? chunk.len()
+    }
+    let rest = chunk[from..chunk.len()]
+    if ends_inside_private_key(rest) {
+        if s.open_pem.len() >= MAX_OPEN_PEM_STREAMS {
+            let oldest = s.open_pem.key_at(0u64) ?? ""
+            let _ = s.open_pem.remove(oldest)
+        }
+        s.open_pem.insert(stream.clone(), MAX_OPEN_PEM_BYTES)
+    }
+    s.scrub(rest)
+}
+
+priv fn ends_inside_private_key(text: str) -> bool {
+    let at = 0u64
+    while at < text.len() {
+        let begin = text.find_from("-----BEGIN ", at) ?? text.len()
+        let header_end = text.find_from("\n", begin) ?? text.len()
+        at = header_end
+        if text[begin..header_end].contains("PRIVATE KEY-----") {
+            at = text.find_from("-----END ", begin) ?? text.len()
+            if at == text.len() {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// [[HubEventSink]] for tools that stream raw output: secrets in it are replaced before the hub records
+/// or sends anything. Text, thinking and tool arguments pass unchanged.
+pub layer RedactingEventSink(
+    thread_id: str,
+    hub: std.sync.Shared<std.sync.Mutex<EventHubState>>,
+    scrubber: std.sync.Shared<std.sync.Mutex<SecretScrubber>>,
+): EventSink needs { std.sys.Clock, http.SseHub, LiveFanout } {
+    let topic: str = thread_topic(thread_id)
+
+    fn emit(ev: Event) {
+        match ev {
+            .ToolOutputDelta { call_id, name, chunk, is_stderr } => {
+                let stream = "${thread_id}\n${call_id}\n${is_stderr}"
+                let clean = std.sync.Shared.with_mutex<SecretScrubber, str>(scrubber) { mut s => s.scrub_chunk(stream, chunk) }
+                if !clean.is_empty() {
+                    publish_agent_event(hub, topic, .ToolOutputDelta { call_id: call_id.clone(), name: name.clone(), chunk: clean, is_stderr: is_stderr })
+                }
+            }
+            .ToolFinished { call_id, name, output, blocked } => {
+                let clean = std.sync.Shared.with_mutex<SecretScrubber, str>(scrubber) { mut s => s.scrub(output) }
+                publish_agent_event(hub, topic, .ToolFinished { call_id: call_id.clone(), name: name.clone(), output: clean, blocked: blocked })
+            }
+            _ => publish_agent_event(hub, topic, ev)
+        }
     }
 
-    fn cancelled() -> bool {
-        std.sync.Shared.with_mutex<EventHubState, bool>(hub, |mut st: EventHubState| -> bool {
-            st.is_cancelled(thread_id)
-        })
-    }
+    fn cancelled() -> bool { hub_cancelled(hub, thread_id) }
 }

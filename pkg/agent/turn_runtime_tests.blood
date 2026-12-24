@@ -270,3 +270,69 @@ test "ask_secret seals the value in the vault and only tells the turn it was sav
         assert ask_secret(rt, db, hub, "s", "s1")
     }
 }
+
+test "waiting_row reads the parked turn by id and only for the call it waits on" {
+    provide { std.sys.Host } {
+        let s = store.Store.open_memory()?
+        defer { s.close() }
+        for id in ["w1", "w2", "w3"] {
+            assert s.insert_durable_turn(store.DurableTurnRow { id: id.clone(), thread_id: "t-${id}", op_id: "op:${id}", phase: "running", prompt: "p" })?
+        }
+        assert s.mark_waiting_confirm("w1", "c1", 1i64)? && s.mark_waiting_confirm("w2", "c2", 1i64)?
+        assert (waiting_row(mut s, parked_call("t-w2", "w2", "c2")) is .Some(r) && r.id == "w2" && r.pending_call_id == "c2")
+        assert waiting_row(mut s, parked_call("t-w1", "w2", "c2")) is .None
+        assert waiting_row(mut s, parked_call("t-w2", "w2", "c1")) is .None
+        assert waiting_row(mut s, parked_call("t-w3", "w3", "")) is .None
+        assert waiting_row(mut s, parked_call("t-w9", "w9", "c9")) is .None
+    }
+}
+
+test "parked call events keep their JSON shape" {
+    provide { std.sys.Host, http.SseHub.None, LiveFanout.None } {
+        let rt = TurnRuntime.new(1u64)?
+        defer { TurnRuntime.close(move rt) }
+        let db = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer { close_db(move db) }
+        let hub = std.sync.Shared.new_mutex<EventHubState>(EventHubState.new("w-epoch")?)
+        defer { std.sync.Shared.release_mutex<EventHubState>(move hub) }
+        provide { HubEventSink("a", hub) } {
+            EventSink.emit(.StreamReset)
+            EventSink.emit(.ToolStarted { call_id: "c\"1", name: "bash", args_json: "{}" })
+            EventSink.emit(.ToolFinished { call_id: "c1", name: "bash", output: "unsent", blocked: true })
+            EventSink.emit(.ConfirmRequested { call_id: "c1", tool: "bash", args_json: "{\"a\":1}" })
+            EventSink.emit(.TurnFinished { text: "unsent", steps: 2u64, usage: TokenUsage { input_tokens: 3i64, output_tokens: 4i64, cache_read_tokens: 5i64, cost_micro_usd: 6i64 } })
+            EventSink.emit(.TurnCancelled { steps: 7u64 })
+        }
+        assert hub_frames(hub, thread_topic("a")).lines() == [
+            "stream_reset {}",
+            "tool_started {\"call_id\":\"c\\\"1\",\"name\":\"bash\",\"args_json\":\"{}\"}",
+            "tool_finished {\"call_id\":\"c1\",\"name\":\"bash\",\"blocked\":true}",
+            "confirm_requested {\"call_id\":\"c1\",\"tool\":\"bash\",\"args_json\":\"{\\\"a\\\":1}\"}",
+            "turn_finished {\"steps\":2,\"input_tokens\":3,\"output_tokens\":4,\"cache_read_tokens\":5,\"cost_micro_usd\":6}",
+            "turn_cancelled {\"steps\":7}",
+        ]
+    }
+}
+
+test "RedactingEventSink keeps secrets in tool output out of every hub frame" {
+    provide { std.sys.Host, http.SseHub.None, LiveFanout.None } {
+        let hub = std.sync.Shared.new_mutex<EventHubState>(EventHubState.new("r-epoch")?)
+        defer { std.sync.Shared.release_mutex<EventHubState>(move hub) }
+        let scrubber = std.sync.Shared.new_mutex<SecretScrubber>(SecretScrubber.new(std.bytes.of_str("redaction-test-key")))
+        defer { std.sync.Shared.release_mutex<SecretScrubber>(move scrubber) }
+        let api_key = "sk-proj-1234567890abcdefghijklmnop"
+        provide { RedactingEventSink("a", hub, scrubber) } {
+            for line in ["OPENAI=${api_key}\n", "-----BEGIN RSA PRIVATE KEY-----\n", "MIIEowIBAAKCAQEAbody1\n", "body2==\n", "-----END RSA PRIVATE KEY-----\n", "done\n"] {
+                EventSink.emit(.ToolOutputDelta { call_id: "c1", name: "bash", chunk: line.clone(), is_stderr: false })
+                // Another stream of the same call is not inside the key block.
+                EventSink.emit(.ToolOutputDelta { call_id: "c1", name: "bash", chunk: "err\n", is_stderr: true })
+            }
+            EventSink.emit(.ToolFinished { call_id: "c1", name: "bash", output: api_key.clone(), blocked: false })
+            assert !EventSink.cancelled()
+        }
+        let seen = hub_frames(hub, thread_topic("a"))
+        assert seen.contains("OPENAI=[REDACTED:openai_key:") && seen.contains("[REDACTED:pem_private_key:")
+        assert seen.contains("done") && seen.contains("tool_finished") && seen.split("err\\n").len() == 7u64
+        assert !seen.contains(api_key) && !seen.contains("MIIE") && !seen.contains("body2") && !seen.contains("PRIVATE KEY")
+    }
+}

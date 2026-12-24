@@ -1,0 +1,469 @@
+/// Documents and archives in process: PDF text, CSV previews, Markdown and Mermaid rendering, and zip and tar files
+/// that never write outside the directory they are extracted to.
+namespace agent
+
+priv const PDF_DEFAULT_PAGES: u64 = 20u64
+priv const PDF_MAX_DECODE_BYTES: u64 = 67108864u64
+priv const PDF_MAX_TEXT_BYTES: u64 = 4194304u64
+priv const CSV_DEFAULT_ROWS: u64 = 50u64
+
+priv fn read_file_error(message: str) -> ToolError {
+    ToolError { tool: "read_file", message: message.clone() }
+}
+
+// ---- documents ----
+
+/// The text of `limit_pages` pages (0 = 20) from 1-indexed page `offset_page`, each under a `--- page N ---` line.
+pub fn read_pdf_text(bytes: [u8], offset_page: u64 = 1u64, limit_pages: u64 = 0u64) -> str fails { ToolError } {
+    let first = std.num.max(offset_page, 1u64)
+    let count = if limit_pages == 0u64 { PDF_DEFAULT_PAGES } else { limit_pages }
+    try {
+        let doc = pdf.parse_doc(bytes)?
+        let pages = pdf.collect_pages(bytes, mut doc)?
+        if first > pages.len() {
+            return "[pdf: ${pages.len()} pages; page ${first} is past the end]"
+        }
+        let last = first - 1u64 + std.num.min(count, pages.len() - first + 1u64)
+        let out = "[pdf: pages ${first}-${last} of ${pages.len()}]"
+        for no in first..=last {
+            let text = std.bytes.Bytes.new()
+            pdf.extract_all_text_with_limits(bytes, mut doc, pages.slice(no - 1u64, no), mut text, PDF_MAX_DECODE_BYTES, PDF_MAX_TEXT_BYTES)?
+            let shown = std.bytes.Bytes.into_str_lossy(move text).replace("\x0c", "").trim()
+            out.push("\n--- page ${no} ---\n${if shown.is_empty() { "[no text on this page]" } else { shown }}")
+            if out.len() > PDF_MAX_TEXT_BYTES {
+                out.push("\n[stopped after page ${no}: too much text]")
+                break
+            }
+        }
+        out
+    } catch {
+        err => fail read_file_error("cannot read the pdf: ${pdf.format_pdf_error(err)}")
+    }
+}
+
+/// The header of a CSV and `limit_rows` of its records (0 = 50) from 1-indexed record `offset_row`, the header not
+/// counted, under a line that gives the table's size.
+pub fn read_csv_preview(text: str, offset_row: u64 = 1u64, limit_rows: u64 = 0u64) -> str fails { ToolError } {
+    let first = std.num.max(offset_row, 1u64)
+    let count = if limit_rows == 0u64 { CSV_DEFAULT_ROWS } else { limit_rows }
+    let opts = csv.Options.rfc4180()
+    try {
+        let cur = csv.Cursor.new(csv.bom_len(text), 1u64)
+        let rec = csv.OwnedRecord.new()
+        let body = std.bytes.Bytes.new()
+        let columns: u64 = 0u64
+        let rows: u64 = 0u64
+        let shown: u64 = 0u64
+        let has_header = false
+        while cur.next_record(text, opts, mut rec)? is .Some(_) {
+            // A blank line is a record without fields.
+            if rec.len() == 0u64 {
+                continue
+            }
+            if !has_header {
+                has_header = true
+                columns = rec.len()
+                csv.write_record(mut body, rec, opts)
+                continue
+            }
+            rows += 1u64
+            if rows >= first && shown < count {
+                shown += 1u64
+                csv.write_record(mut body, rec, opts)
+            }
+        }
+        if !has_header {
+            return "[csv: empty]"
+        }
+        let range = if shown == 0u64 { "no row at or after ${first}" } else { "header and rows ${first}-${first + shown - 1u64}" }
+        "[csv: ${rows} rows, ${columns} columns; ${range}]\n${std.bytes.Bytes.into_str_lossy(move body)}"
+    } catch {
+        err => fail read_file_error("malformed csv: ${std.text.show(err)}")
+    }
+}
+
+/// `md` styled for a terminal `width` columns wide.
+pub fn render_markdown_ansi(src: str, width: u64 = 80u64) -> str {
+    md.to_ansi(src, width)
+}
+
+/// `src` as HTML.
+pub fn render_markdown_html(src: str) -> str {
+    md.to_html(src)
+}
+
+/// A Mermaid flowchart as a standalone SVG.
+pub fn render_mermaid_svg(diagram: str) -> str fails { ToolError } {
+    let tool = "render_mermaid"
+    try {
+        mermaid.render_svg(diagram, mermaid.Style.light())?
+    } catch {
+        mermaid.Error.Empty => fail ToolError { tool: tool, message: "the diagram is empty" }
+        mermaid.Error.UnsupportedDiagram { header, .. } => fail ToolError { tool: tool, message: "'${header}' diagrams are not supported; use a flowchart" }
+        mermaid.Error.Syntax { line, col, message } => fail ToolError { tool: tool, message: "syntax error at line ${line}, column ${col}: ${message}" }
+        mermaid.Error.LimitExceeded { limit, line, .. } => fail ToolError { tool: tool, message: "the diagram is too large: line ${line} passes a limit of ${limit}" }
+    }
+}
+
+// ---- archives ----
+
+/// The most bytes an archive may hold, packed or unpacked.
+priv const ARCHIVE_MAX_BYTES: u64 = 67108864u64
+priv const ARCHIVE_MAX_ENTRIES: u64 = 10000u64
+priv const ARCHIVE_MAX_LISTED: u64 = 500u64
+
+@derive(Copy, Eq)
+priv enum ArchiveFormat {
+    Zip
+    Tar
+    TarGz
+}
+
+@derive(Copy, Eq)
+priv enum MemberKind {
+    File
+    Dir
+    Link
+}
+
+priv struct ArchiveMember {
+    /// Relative to the archive's root, `/`-separated, with no `.` or `..` segment. Empty for the root itself.
+    priv path: str
+    priv kind: MemberKind
+    priv size: u64
+    priv data: Vec<u8>
+}
+
+priv fn archive_error(message: str) -> ToolError {
+    ToolError { tool: "archive", message: message.clone() }
+}
+
+priv fn archive_format(path: str) -> ArchiveFormat fails { ToolError } {
+    let name = std.text.ascii_lower_str(path)
+    if name.ends_with(".zip") {
+        .Zip
+    } else if name.ends_with(".tar") {
+        .Tar
+    } else if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
+        .TarGz
+    } else {
+        fail archive_error("unsupported archive '${path}': expected .zip, .tar, .tar.gz or .tgz")
+    }
+}
+
+/// `path` without its `.` segments. Refuses a path that could name anything outside the directory it is joined to, on
+/// any system.
+priv fn contained_path(path: str) -> str fails { ToolError } {
+    if path.is_empty() || path.starts_with("/") || path.contains("\\") || path.contains("\0") || (path.len() > 1u64 && path.byte(1u64) == ':') {
+        fail archive_error("refused path '${path}': it must be relative and use '/'")
+    }
+    let kept: Vec<str> = []
+    for part in path.split("/") {
+        if part == ".." {
+            fail archive_error("refused path '${path}': '..' leaves the target directory")
+        }
+        if !part.is_empty() && part != "." {
+            kept.push(part.clone())
+        }
+    }
+    std.text.join(kept, "/")
+}
+
+priv fn zip_failure(err: zip.Error) -> ToolError {
+    archive_error("cannot use this zip: ${std.text.show(err)}")
+}
+
+priv fn tar_failure(err: tar.Error) -> ToolError {
+    archive_error("cannot use this tar: ${std.text.show(err)}")
+}
+
+priv fn read_zip(data: [u8], with_data: bool) -> Vec<ArchiveMember> fails { ToolError } {
+    let opts = zip.Options {
+        max_entries: ARCHIVE_MAX_ENTRIES,
+        max_archive_bytes: ARCHIVE_MAX_BYTES,
+        max_entry_bytes: ARCHIVE_MAX_BYTES,
+        max_inflated_bytes: ARCHIVE_MAX_BYTES,
+        max_inflate_bytes: ARCHIVE_MAX_BYTES,
+    }
+    let archive = try { zip.Archive.from_bytes_with(data, opts)? } catch { err => fail zip_failure(err) }
+    let out: Vec<ArchiveMember> = []
+    for i in 0u64..archive.entries().len() {
+        let e = archive.entries()[i]
+        let path = contained_path(e.path)?
+        // The high half holds the Unix mode, whose type bits mark a symlink.
+        let is_link = ((e.external_attrs >> 16u32) & 0xF000u32) == 0xA000u32
+        let kind: MemberKind = if is_link { .Link } else if e.path.ends_with("/") { .Dir } else { .File }
+        let size = e.uncompressed_size
+        let content: Vec<u8> = if with_data && kind == .File {
+            try { archive.bytes_at(i, opts)? } catch { err => fail zip_failure(err) }
+        } else {
+            []
+        }
+        out.push(ArchiveMember { path: path, kind: kind, size: size, data: content })
+    }
+    out
+}
+
+priv fn read_tar(data: [u8]) -> Vec<ArchiveMember> fails { ToolError } {
+    let r = tar.Reader.with_options(tar.Options.extract())
+    r.push(data)
+    let out: Vec<ArchiveMember> = []
+    while true {
+        let step = try { r.next()? } catch { err => fail tar_failure(err) }
+        match step {
+            .Entry { header } => {
+                if out.len() >= ARCHIVE_MAX_ENTRIES {
+                    fail archive_error("the archive has more than ${ARCHIVE_MAX_ENTRIES} entries")
+                }
+                let kind: MemberKind = match header.kind {
+                    .Regular => .File
+                    .Directory => .Dir
+                    _ => .Link
+                }
+                out.push(ArchiveMember { path: contained_path(header.path)?, kind: kind, size: header.size, data: [] })
+            }
+            .Data { at, len } => out[out.len() - 1u64].data.append_move(r.buffer()[at..at + len].to_vec())
+            .EntryEnd => {}
+            .End => break
+            .NeedMore => fail archive_error("the archive is truncated")
+        }
+    }
+    try { r.expect_end()? } catch { err => fail tar_failure(err) }
+    out
+}
+
+/// Every member of the archive at `path`, all checked before any is used. A zip's files are only unpacked when
+/// `with_data` is set.
+priv fn read_archive(path: str, with_data: bool) -> Vec<ArchiveMember> needs { std.sys.Fs } fails { ToolError } {
+    let format = archive_format(path)?
+    let data = try {
+        std.sys.Fs.read_regular_bounded(path, ARCHIVE_MAX_BYTES)?
+    } catch {
+        std.sys.IoError { .. } => fail archive_error("failed to read '${path}' (limit ${ARCHIVE_MAX_BYTES} bytes)")
+    }
+    match format {
+        .Zip => read_zip(data.view_of(), with_data)?
+        .Tar => read_tar(data.view_of())?
+        .TarGz => {
+            let plain = try {
+                std.compress.gzip.decompress(data.view_of(), ARCHIVE_MAX_BYTES)?
+            } catch {
+                err => fail archive_error("cannot unpack '${path}': ${std.text.show(err)}")
+            }
+            read_tar(plain)?
+        }
+    }
+}
+
+/// What is at `path` itself, a symlink not followed.
+priv fn kind_at(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } fails { ToolError } {
+    try {
+        .Some(std.sys.Fs.lstat(path)?.kind)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind != .NotFound {
+                fail archive_error("cannot inspect '${path}'")
+            }
+            .None
+        }
+    }
+}
+
+/// Fails unless every member can be created under `target` without following a symlink, replacing a file or
+/// clashing with another member.
+priv fn check_extraction(target: str, members: [ArchiveMember]) needs { std.sys.Fs } fails { ToolError } {
+    let planned: Map<str, MemberKind> = Map.new()
+    for m in members {
+        if m.kind == .Link {
+            fail archive_error("refused '${m.path}': links are not extracted")
+        }
+        if m.path.is_empty() {
+            if m.kind == .File {
+                fail archive_error("the archive has a file without a name")
+            }
+            continue
+        }
+        if planned.get_cloned(m.path) is .Some(k) && (k == .File || m.kind == .File) {
+            fail archive_error("refused '${m.path}': the archive holds it twice")
+        }
+        planned.insert(m.path.clone(), m.kind)
+    }
+    let checked: Set<str> = Set.new()
+    for m in members {
+        let end: u64 = 0u64
+        while end < m.path.len() {
+            end = m.path.find_from("/", end + 1u64) ?? m.path.len()
+            let part = m.path[0u64..end].clone()
+            let as_dir = end < m.path.len() || m.kind == .Dir
+            if as_dir && planned.get_cloned(part) == .Some(MemberKind.File) {
+                fail archive_error("refused '${m.path}': the archive holds '${part}' as a file")
+            }
+            if !checked.insert(part.clone()) {
+                continue
+            }
+            match kind_at(std.path.join(target, part))? {
+                .None => {}
+                .Some(.Dir) => if !as_dir { fail archive_error("refused '${part}': a directory is in its place") }
+                .Some(.Symlink) => fail archive_error("refused '${m.path}': '${part}' is a symlink in the target directory")
+                .Some(_) => fail archive_error("refused '${m.path}': '${part}' already exists; extract to an empty directory")
+            }
+        }
+    }
+}
+
+priv fn extract_archive(archive_path: str, target: str) -> str needs { std.sys.Fs } fails { ToolError } {
+    let members = read_archive(archive_path, true)?
+    check_extraction(target, members)?
+    let files: u64 = 0u64
+    let bytes: u64 = 0u64
+    try {
+        std.sys.Fs.make_dir_all(target)?
+        for m in members {
+            let dest = std.path.join(target, m.path)
+            if m.kind == .Dir {
+                std.sys.Fs.make_dir_all(dest)?
+                continue
+            }
+            std.sys.Fs.make_dir_all(std.path.parent(dest) ?? target)?
+            std.sys.Fs.write_atomic(dest, m.data)?
+            files += 1u64
+            bytes += m.data.len()
+        }
+    } catch {
+        std.sys.IoError { path, .. } => fail archive_error("stopped after ${files} files: failed to write '${path}'")
+    }
+    "extracted ${files} files (${bytes} bytes) to ${target}"
+}
+
+/// Adds what is at `rel` under `root`, a directory with all it holds. Answers how many links and special files it
+/// left out.
+priv fn collect_members(root: str, rel: str, mut out: Vec<ArchiveMember>, mut total: u64) -> u64 needs { std.sys.Fs } fails { ToolError } {
+    let pending: Vec<str> = [rel.clone()]
+    let skipped: u64 = 0u64
+    while (try pending.pop()) is .Ok(at) {
+        if out.len() >= ARCHIVE_MAX_ENTRIES {
+            fail archive_error("more than ${ARCHIVE_MAX_ENTRIES} entries")
+        }
+        let full = std.path.join(root, at)
+        match kind_at(full)? {
+            .None => fail archive_error("not found: '${full}'")
+            .Some(.File) => {
+                let data = try {
+                    std.sys.Fs.read_regular_bounded_nofollow(full, ARCHIVE_MAX_BYTES - total)?
+                } catch {
+                    std.sys.IoError { .. } => fail archive_error("failed to read '${full}', or the files pass ${ARCHIVE_MAX_BYTES} bytes")
+                }
+                total += data.len()
+                out.push(ArchiveMember { path: at, kind: .File, size: data.len(), data: std.bytes.Bytes.into_vec(move data) })
+            }
+            .Some(.Dir) => {
+                let names = try {
+                    [e.name.clone() for e in std.sys.Fs.list(full)?]
+                } catch {
+                    std.sys.IoError { .. } => fail archive_error("failed to list '${full}'")
+                }
+                // Taken from the end, so the archive comes out in name order.
+                names.sort()
+                names.reverse()
+                for n in names {
+                    pending.push(if at.is_empty() { n.clone() } else { "${at}/${n}" })
+                }
+                if !at.is_empty() {
+                    out.push(ArchiveMember { path: at, kind: .Dir, size: 0u64, data: [] })
+                }
+            }
+            .Some(_) => skipped += 1u64
+        }
+    }
+    skipped
+}
+
+priv fn write_zip(members: [ArchiveMember]) -> Vec<u8> fails { ToolError } {
+    let archive = zip.Archive.new()
+    try {
+        for m in members {
+            if m.kind == .Dir {
+                archive.put("${m.path}/", [], .Stored)?
+            } else {
+                archive.put(m.path, m.data, .Deflated)?
+            }
+        }
+    } catch {
+        err => fail zip_failure(err)
+    }
+    archive.to_bytes()
+}
+
+priv fn write_tar(members: [ArchiveMember]) -> Vec<u8> fails { ToolError } {
+    let out: Vec<u8> = []
+    let w = tar.Writer.new()
+    try {
+        for m in members {
+            let header = if m.kind == .Dir { tar.Header.dir(m.path) } else { tar.Header.file(m.path, m.size) }
+            w.write_entry(header, m.data, mut out)?
+        }
+        tar.Writer.finish(move w, mut out)?
+    } catch {
+        err => fail tar_failure(err)
+    }
+    out
+}
+
+priv fn create_archive(archive_path: str, root: str, paths: [str]) -> str needs { std.sys.Fs } fails { ToolError } {
+    let format = archive_format(archive_path)?
+    if paths.is_empty() {
+        fail archive_error("'paths' is required: the files and directories to add, relative to target_dir")
+    }
+    if kind_at(archive_path)? is .Some(_) {
+        fail archive_error("'${archive_path}' already exists")
+    }
+    let members: Vec<ArchiveMember> = []
+    let total: u64 = 0u64
+    let skipped: u64 = 0u64
+    for p in paths {
+        skipped += collect_members(root, contained_path(p)?, mut members, mut total)?
+    }
+    let seen: Set<str> = Set.new()
+    for m in members {
+        if !seen.insert(m.path.clone()) {
+            fail archive_error("'paths' names '${m.path}' twice")
+        }
+    }
+    let packed = match format {
+        .Zip => write_zip(members)?
+        .Tar => write_tar(members)?
+        .TarGz => std.compress.gzip.compress(write_tar(members)?)
+    }
+    if (try std.sys.Fs.write_atomic(archive_path, packed)) is .Err(_) {
+        fail archive_error("failed to write '${archive_path}'")
+    }
+    let left_out = if skipped == 0u64 { "" } else { "; left out ${skipped} links or special files" }
+    "created ${archive_path}: ${members.len()} entries, ${packed.len()} bytes${left_out}"
+}
+
+/// The `archive` tool, for `.zip`, `.tar`, `.tar.gz` and `.tgz`. `extract` checks every entry before it writes any and
+/// replaces nothing; `create` packs `paths`, relative to `target_dir`, into a new archive.
+pub fn run_archive_tool(op: str, archive_path: str, target_dir: str = ".", paths: Vec<str> = []) -> str needs { std.sys.Fs } fails { ToolError } {
+    let target = if target_dir.is_empty() { "." } else { target_dir.clone() }
+    match op {
+        "list" => {
+            let members = read_archive(archive_path, false)?
+            let out = "${members.len()} entries"
+            for m in members.slice(0u64, std.num.min(members.len(), ARCHIVE_MAX_LISTED)) {
+                let mark = match m.kind {
+                    .File => "file"
+                    .Dir => "dir "
+                    .Link => "link"
+                }
+                out.push("\n${mark} ${m.size} ${m.path}")
+            }
+            if members.len() > ARCHIVE_MAX_LISTED {
+                out.push("\n... (${members.len() - ARCHIVE_MAX_LISTED} more)")
+            }
+            out
+        }
+        "extract" => extract_archive(archive_path, target)?
+        "create" => create_archive(archive_path, target, paths)?
+        _ => fail archive_error("unknown op '${op}' (expected list, extract or create)")
+    }
+}

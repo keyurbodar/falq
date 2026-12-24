@@ -696,12 +696,16 @@ pub layer FalqServerTools(
             args_json: call.args_json.clone(),
         }
         run_hooks(fx, plugins.view_of(), note)
+        let span = fx.telemetry.start_tool(job.thread_id, call.name)
+        let started_ns = std.sys.Clock.now()
         let ran: Result<str, agent.ToolError> = try run_server_tool(fx, cell, job, is_remote, cwd, work_root, plugins.view_of(), call)
         // A tool's own error text can quote what it read.
         let (ok, text) = match ran {
             .Ok(out) => (true, out.clone())
             .Err(e) => (false, redact(fx, e.message))
         }
+        observe_since(fx.telemetry.metrics.tool_ms, started_ns)
+        fx.telemetry.finish_span(fx.db, move span, if ok { "done" } else { "failed" }, if ok { "" } else { text }, std.sys.Clock.now() - started_ns)
         run_hooks(fx, plugins.view_of(), HookPayload { event: "after:tool", ok: ok, output: redact_json(fx, text), ..note })
         if !ok {
             fail tool_error(call.name, text)

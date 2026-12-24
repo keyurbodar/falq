@@ -1,0 +1,60 @@
+/// Optional HTTPS for `falq-node`: loads a PEM certificate chain and key, and serves the node API over TLS 1.3.
+///
+/// `pkg/tls` is unaudited. This is for direct connections on a trusted network and for testing;
+/// anything reachable from the internet belongs behind the tunnel or an audited reverse proxy.
+namespace falq_node
+
+/// Far above any real chain or key, and small enough to read a wrong path harmlessly.
+priv const MAX_PEM_BYTES: u64 = 1048576u64
+
+@derive(Eq, Show)
+pub struct NodeTlsConfig {
+    pub cert_pem_path: str
+    pub key_pem_path: str
+}
+
+/// Why the certificate or key cannot be used. `message` names the file, never its content.
+@derive(Eq, Show)
+pub struct NodeTlsError {
+    pub message: str
+}
+
+priv fn read_pem(what: str, path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { NodeTlsError } {
+    try {
+        std.sys.Fs.read_regular_bounded(path, MAX_PEM_BYTES)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail NodeTlsError { message: "cannot read TLS ${what} ${path}: ${std.text.show(kind)}" }
+    }
+}
+
+/// Reads the chain at `cert_path`, leaf first, and its unencrypted private key at `key_path`. Fails
+/// when either is missing or malformed, or when the key is not the leaf's.
+pub fn load_node_tls_config(cert_path: str, key_path: str) -> tls.ServerConfig needs { std.sys.Fs } fails { NodeTlsError } {
+    let chain = read_pem("certificate", cert_path)?
+    let key = read_pem("private key", key_path)?
+    defer std.crypto.Wipe.wipe_in_place(mut key)
+    try {
+        let identity = tls.ServerIdentity.from_pem(chain.view_of(), key.view_of(), [])?
+        // The one identity answers whatever name or address the client dialed.
+        tls.ServerConfig { identities: [move identity], fallback: .Some(0u64), alpn: ["http/1.1"] }
+    } catch {
+        err => fail NodeTlsError { message: "cannot use TLS certificate ${cert_path} with key ${key_path}: ${std.text.show(err)}" }
+    }
+}
+
+/// [[load_node_tls_config]] as a server ready for [[serve_node_tls]].
+pub fn open_node_tls(cfg: NodeTlsConfig) -> tls.TlsServer needs { std.sys.Fs } fails { NodeTlsError } {
+    let loaded = load_node_tls_config(cfg.cert_pem_path, cfg.key_pem_path)?
+    try {
+        tls.TlsServer.from_config(move loaded)?
+    } catch {
+        err => fail NodeTlsError { message: "cannot use TLS certificate ${cfg.cert_pem_path}: ${std.text.show(err)}" }
+    }
+}
+
+/// Serves the ambient `http.App` over TLS on `bound` until its handle shuts it down.
+pub fn serve_node_tls(move bound: http.BoundServer, move server: tls.TlsServer) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, http.RouteConflict } {
+    provide { http.Exchange.FromApp, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+        bound.run_tls(move server)?
+    }
+}

@@ -1,0 +1,1311 @@
+/// Structure-aware reads and edits: declarations with exact line spans, tree-sitter queries, and the workspace's
+/// import graph. A file whose language has an installed `<language>.bstb` grammar is parsed by `pkg/tree_sitter`;
+/// any other is outlined from `pkg/syntax`'s tokens, by brackets or by indent.
+namespace agent
+
+priv const AST_TOOL: str = "ast"
+/// The largest source a grammar parses.
+priv const AST_MAX_SOURCE_BYTES: u64 = 8388608u64
+priv const AST_MAX_QUERY_HITS: u64 = 200u64
+/// Pending matches one query may hold, so that a branching query cannot grow without bound.
+priv const AST_QUERY_MATCH_LIMIT: u32 = 4096u32
+priv const AST_HIT_TEXT_BYTES: u64 = 120u64
+priv const AST_DEFAULT_GRAPH_FILES: u64 = 4000u64
+
+/// A declaration. Lines and columns count from 1, `end_line` is inclusive, `col` is where the name starts, and
+/// `depth` is how many other declarations enclose it.
+@derive(Eq, Show)
+pub struct AstSymbol {
+    pub kind: str
+    pub name: str
+    pub start_line: u64
+    pub end_line: u64
+    pub col: u64
+    pub depth: u64 = 0u64
+}
+
+priv fn ast_error(message: str) -> ToolError {
+    ToolError { tool: AST_TOOL, message: message.clone() }
+}
+
+// ---- grammars ----
+
+/// Where grammar tables are looked for: the project's own directory, then the user's when `home` is known.
+pub fn default_grammar_dirs(home: str = "") -> Vec<str> {
+    let dirs: Vec<str> = [".falq/grammars"]
+    if !home.is_empty() {
+        dirs.push("${home}/.falq/grammars")
+    }
+    dirs
+}
+
+/// The tree-sitter name of the language of `path`; an extension it does not know names itself.
+priv fn grammar_name(path: str) -> str {
+    let ext = std.path.extension(path) ?? ""
+    match ext {
+        "rs" => "rust"
+        "ts" | "mts" | "cts" => "typescript"
+        "js" | "jsx" | "mjs" | "cjs" => "javascript"
+        "py" => "python"
+        "h" => "c"
+        "cc" | "cxx" | "hpp" => "cpp"
+        "sh" => "bash"
+        "rb" => "ruby"
+        "yml" => "yaml"
+        "md" => "markdown"
+        _ => ext.clone()
+    }
+}
+
+/// The installed grammar for `path`'s language, from the first of `dirs` that has one; `.None` when none is, or when
+/// it needs a scanner `pkg/tree_sitter` does not bundle. Fails on a table that does not load.
+pub fn find_grammar(path: str, dirs: [str]) -> Option<tree_sitter.Language> needs { std.sys.Fs } fails { ToolError } {
+    let name = grammar_name(path)
+    if name.is_empty() {
+        return .None
+    }
+    for dir in dirs {
+        let file = "${dir}/${name}.bstb"
+        if !(std.sys.Fs.exists(file) ?? false) {
+            continue
+        }
+        let lang = try {
+            tree_sitter.load_language(std.sys.Fs.read(file)?.view_of())?
+        } catch {
+            std.sys.IoError { .. } => fail ast_error("failed to read grammar '${file}'")
+            tree_sitter.BadTable { msg } => fail ast_error("grammar '${file}' is not a valid .bstb v2 table: ${msg}")
+        }
+        let p = tree_sitter.parser_new()
+        return if tree_sitter.parser_set_scanner(mut p, lang) { .Some(lang) } else { .None }
+    }
+    .None
+}
+
+priv fn parse_source(lang: tree_sitter.Language, content: str) -> tree_sitter.Tree {
+    let p = tree_sitter.parser_new()
+    let _ = tree_sitter.parser_set_scanner(mut p, lang)
+    tree_sitter.parse_fresh(mut p, lang, content)
+}
+
+/// Queries here come from this file or from the model itself, so their hash tables need no secret key.
+priv fn compile_query(lang: tree_sitter.Language, source: str) -> tree_sitter.Query fails { tree_sitter.BadQuery } {
+    tree_sitter.query_new_with_key(lang, source, std.crypto.SipKey.from_bytes([0u8; 16]))?
+}
+
+/// The 1-based line of the first error under `root`. When the whole text is one error, with none inside it to point at,
+/// that is the line where the text ends.
+priv fn tree_error_line(lang: tree_sitter.Language, tree: tree_sitter.Tree, root: u32) -> Option<u64> {
+    let q = compile_query(lang, "[(ERROR) (MISSING)] @bad") catch { tree_sitter.BadQuery { .. } => return .None }
+    let cur = tree_sitter.query_cursor_new()
+    tree_sitter.query_cursor_exec(mut cur, tree, root)
+    let line: Option<u64> = .None
+    while tree_sitter.query_cursor_next_match(mut cur, q, tree, lang) is .Some(m) {
+        let node = tree_sitter.query_cursor_captures(cur, m)[0u64].node
+        if node.id != root {
+            return .Some(node.start_point.row.to_u64() + 1u64)
+        }
+        line = .Some(last_line_of(node))
+    }
+    line
+}
+
+/// The 1-based line that holds the last character of `node`.
+priv fn last_line_of(node: tree_sitter.QueryNode) -> u64 {
+    let row = node.end_point.row.to_u64()
+    if node.end_point.col == 0u32 && row > 0u64 { row } else { row + 1u64 }
+}
+
+/// The one replacement that turns `before` into `after`.
+priv fn edit_between(before: [u8], after: [u8]) -> tree_sitter.InputEdit {
+    let short = std.num.min(before.len(), after.len())
+    let head: u64 = 0u64
+    while head < short && before[head] == after[head] {
+        head += 1u64
+    }
+    let tail: u64 = 0u64
+    while tail < short - head && before[before.len() - 1u64 - tail] == after[after.len() - 1u64 - tail] {
+        tail += 1u64
+    }
+    let start = head.to_u32()
+    let old_end = (before.len() - tail).to_u32()
+    let new_end = (after.len() - tail).to_u32()
+    tree_sitter.InputEdit {
+        start_byte: start,
+        old_end_byte: old_end,
+        new_end_byte: new_end,
+        start_point: tree_sitter.point_for_offset(before, start),
+        old_end_point: tree_sitter.point_for_offset(before, old_end),
+        new_end_point: tree_sitter.point_for_offset(after, new_end),
+    }
+}
+
+/// The line of the first syntax error in `after`, reparsed incrementally from `before`; `.None` when `after` parses
+/// or `before` already did not.
+pub fn reparse_error_line(lang: tree_sitter.Language, before: str, after: str) -> Option<u64> {
+    let p = tree_sitter.parser_new()
+    let _ = tree_sitter.parser_set_scanner(mut p, lang)
+    let tree = tree_sitter.parse_fresh(mut p, lang, before)
+    let .Some(old_root) = tree_sitter.tree_root(tree) else {
+        let fresh = parse_source(lang, after)
+        let .Some(root) = tree_sitter.tree_root(fresh) else { return .None }
+        return tree_error_line(lang, fresh, root)
+    }
+    if !before.trim_view().is_empty() && tree_error_line(lang, tree, old_root) is .Some(_) {
+        return .None
+    }
+    let edited = tree_sitter.parser_edit_tree(mut p, mut tree, old_root, edit_between(before, after))
+    let root = tree_sitter.parse_incremental_from(mut p, mut tree, lang, after, edited)
+    tree_error_line(lang, tree, root)
+}
+
+/// What is wrong with the syntax of `content` as `path`'s language, unless `before`, the text it replaces, was
+/// already wrong. Uses the installed grammar, or [[check_edit_syntax_balance]] when there is none that loads.
+pub fn validate_source_syntax(path: str, content: str, before: str = "", grammar_dirs: [str] = []) -> Option<str> needs { std.sys.Fs } {
+    if std.num.max(content.len(), before.len()) <= AST_MAX_SOURCE_BYTES {
+        if ((try find_grammar(path, grammar_dirs)).ok() ?? .None) is .Some(lang) {
+            let .Some(line) = reparse_error_line(lang, before, content) else { return .None }
+            return .Some("${path}: this edit left a syntax error near line ${line}")
+        }
+    }
+    check_edit_syntax_balance(path, before, content)
+}
+
+// ---- declarations from a syntax tree ----
+
+/// The declaration a grammar's node type stands for, such as `function` for `function_item`.
+priv fn node_decl_kind(node_type: str) -> Option<str> {
+    let is_decl = false
+    for suffix in ["_definition", "_declaration", "_item", "_spec", "_specifier", "_signature"] {
+        if node_type.ends_with(suffix) {
+            is_decl = true
+        }
+    }
+    if !is_decl {
+        return .None
+    }
+    // `constructor` contains `struct`, so it comes first.
+    for kind in ["constructor", "function", "method", "class", "struct", "enum", "interface", "trait", "union", "impl", "module", "mod", "namespace", "macro", "type", "const", "static"] {
+        if node_type.contains(kind) {
+            return .Some(kind.clone())
+        }
+    }
+    .None
+}
+
+priv fn query_node_type(lang: tree_sitter.Language, node: tree_sitter.QueryNode) -> str {
+    let symbol = if node.alias_symbol != 0u16 { node.alias_symbol } else { node.symbol }
+    let .Some(name) = tree_sitter.lang_symbol_name(lang, symbol) else { return "ERROR" }
+    std.text.from_utf8_lossy(name)
+}
+
+priv fn query_node_text(content: str, node: tree_sitter.QueryNode) -> str {
+    let bytes: [u8] = content
+    std.text.from_utf8_lossy(bytes[node.start_byte.to_u64()..node.end_byte.to_u64()])
+}
+
+/// The declarations `query` captures as `@decl` with their `@name`. A grammar without the fields it asks for has none.
+priv fn push_tree_symbols(lang: tree_sitter.Language, tree: tree_sitter.Tree, content: str, query: str, wants: str, mut out: Vec<AstSymbol>) {
+    let q = compile_query(lang, query) catch { tree_sitter.BadQuery { .. } => return }
+    let name_id = tree_sitter.query_capture_index_for_name(q, "name")
+    let cur = tree_sitter.query_cursor_new()
+    tree_sitter.query_cursor_set_match_limit(mut cur, AST_QUERY_MATCH_LIMIT)
+    tree_sitter.query_cursor_exec_root(mut cur, tree)
+    while tree_sitter.query_cursor_next_match(mut cur, q, tree, lang) is .Some(m) {
+        let kind = ""
+        let name = ""
+        let start: u64 = 0u64
+        let end: u64 = 0u64
+        let col: u64 = 0u64
+        for c in tree_sitter.query_cursor_captures(cur, m) {
+            if name_id is .Some(id) && c.capture == id {
+                // A C declarator holds the parameters too: `*find(int key)`.
+                let text = query_node_text(content, c.node)
+                name = text[0u64..text.find("(") ?? text.len()].clone().replace("*", "").trim()
+                col = c.node.start_point.col.to_u64() + 1u64
+            } else {
+                let node_type = query_node_type(lang, c.node)
+                if node_type.contains(wants) {
+                    kind = node_decl_kind(node_type) ?? ""
+                }
+                start = c.node.start_point.row.to_u64() + 1u64
+                end = last_line_of(c.node)
+            }
+        }
+        if kind.is_empty() || name.is_empty() {
+            continue
+        }
+        let end_line = std.num.max(start, end)
+        if !out.any({ s => s.start_line == start && s.end_line == end_line && s.name == name }) {
+            out.push(AstSymbol { kind: kind, name: name, start_line: start, end_line: end_line, col: col })
+        }
+    }
+}
+
+/// The declarations of `content` in document order, from a parse with `lang`.
+pub fn tree_symbols(lang: tree_sitter.Language, content: str) -> Vec<AstSymbol> {
+    let tree = parse_source(lang, content)
+    let out: Vec<AstSymbol> = []
+    push_tree_symbols(lang, tree, content, "(_ name: (_) @name body: (_)) @decl", "", mut out)
+    // Without a body, `struct point p` only names a C type; other forms, such as signatures, still declare.
+    for kind in ["_definition", "_declaration", "_item", "_spec", "_signature"] {
+        push_tree_symbols(lang, tree, content, "(_ name: (_) @name) @decl", kind, mut out)
+    }
+    push_tree_symbols(lang, tree, content, "(_ declarator: (_) @name) @decl", "function_definition", mut out)
+    push_tree_symbols(lang, tree, content, "(_ type: (_) @name) @decl", "impl_item", mut out)
+    out.retain { s => s.kind != "type" || !s.name.contains("\n") }
+    out.sort_by { a, b =>
+        if a.start_line != b.start_line { a.start_line.cmp(b.start_line) } else { b.end_line.cmp(a.end_line) }
+    }
+    let open: Vec<u64> = []
+    for s in mut out {
+        while open.len() > 0u64 && open[open.len() - 1u64] < s.start_line {
+            open.truncate(open.len() - 1u64)
+        }
+        s.depth = open.len()
+        open.push(s.end_line)
+    }
+    out
+}
+
+// ---- declarations from tokens ----
+
+/// The language whose declarations [[outline_source]] knows, or `""`.
+priv fn outline_language(path: str) -> str {
+    match std.path.extension(path) ?? "" {
+        "go" => "go"
+        "json" | "toml" | "yaml" | "yml" | "md" => ""
+        _ => language_for_path(path)
+    }
+}
+
+/// One line of source as its structure sees it.
+priv struct CodeLine {
+    /// The line with its comments blanked and its strings filled with quotes, byte for byte.
+    priv code: str
+    /// Whether it starts inside a string or comment an earlier line opened.
+    priv continued: bool
+    /// Brackets open where it starts.
+    priv depth: u64
+}
+
+/// Go source with the text of its raw strings blanked. Its lexer is TypeScript's, which reads escapes and `${}`
+/// between backquotes where Go has neither.
+priv fn blank_go_raw_strings(content: str) -> str {
+    let out = std.bytes.of_str(content)
+    // The quote that closes the literal at hand, `/` in a line comment, `*` in a block comment, or 0 in code.
+    let inside: u8 = 0u8
+    let i: u64 = 0u64
+    while i < out.len() {
+        let c = out[i]
+        let next: u8 = if i + 1u64 < out.len() { out[i + 1u64] } else { 0u8 }
+        if inside == 0u8 {
+            if c == '`' || c == '"' || c == '\'' {
+                inside = c
+            } else if c == '/' && (next == '/' || next == '*') {
+                inside = next
+                i += 1u64
+            }
+        } else if inside == '`' {
+            if c == '`' {
+                inside = 0u8
+            } else if c != '\n' {
+                out[i] = ' '
+            }
+        } else if inside == '*' {
+            if c == '*' && next == '/' {
+                inside = 0u8
+                i += 1u64
+            }
+        } else if c == '\n' || (c == inside && inside != '/') {
+            inside = 0u8
+        } else if c == '\\' && inside != '/' {
+            i += 1u64
+        }
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn code_lines(path: str, content: str) -> Vec<CodeLine> {
+    let lang = balance_language(path)
+    let lexer = syntax.start(lang)
+    let spans: Vec<syntax.Span> = []
+    let out: Vec<CodeLine> = []
+    let depth: u64 = 0u64
+    let source = if outline_language(path) == "go" { blank_go_raw_strings(content) } else { content.clone() }
+    for raw in source.split("\n") {
+        let line = hashline_strip_cr(raw)
+        let continued = !out.is_empty() && lexer_stays_open(lexer)
+        spans.clear()
+        syntax.lex_line(mut lexer, line, mut spans)
+        let code = std.bytes.of_str(line)
+        for s in spans {
+            let fill: Option<u8> = match s.tone {
+                .Comment => .Some(' ')
+                .StringLit => .Some('"')
+                _ => .None
+            }
+            if fill is .Some(c) {
+                for i in s.start..s.end {
+                    code[i] = c
+                }
+            }
+        }
+        let at = depth
+        for c in code {
+            if is_open_bracket(c, lang) {
+                depth += 1u64
+            } else if is_close_bracket(c, lang) && depth > 0u64 {
+                depth -= 1u64
+            }
+        }
+        out.push(CodeLine { code: std.text.from_utf8_lossy(code.view_of()), continued: continued, depth: at })
+    }
+    out
+}
+
+/// A shell `case` arm closes a paren it never opened, so only braces count there.
+priv fn is_open_bracket(c: u8, lang: str) -> bool {
+    c == '{' || (lang != "bash" && (c == '(' || c == '['))
+}
+
+priv fn is_close_bracket(c: u8, lang: str) -> bool {
+    c == '}' || (lang != "bash" && (c == ')' || c == ']'))
+}
+
+priv struct DeclHead {
+    priv kind: str
+    priv name: str
+    /// Byte offset of the name in its line.
+    priv at: u64
+}
+
+priv fn leading_spaces(line: str) -> u64 {
+    line.len() - line.trim_start_view().len()
+}
+
+priv fn skip_spaces(line: str, from: u64) -> u64 {
+    let at = from
+    while at < line.len() && (line.byte(at) == ' ' || line.byte(at) == '\t') {
+        at += 1u64
+    }
+    at
+}
+
+/// The end of the name at `from`: letters, digits and `_`, and in Blood the dots and `#` of `Store.open` and `r#type`.
+priv fn name_end(line: str, from: u64, lang: str) -> u64 {
+    let at = from
+    while at < line.len() {
+        let c = line.byte(at)
+        let joins = (lang == "blood" && (c == '.' || c == '#')) || (c == '$' && lang.ends_with("script")) || c >= 0x80u8
+        if !syntax_is_ident_byte(c) && !joins {
+            break
+        }
+        at += 1u64
+    }
+    at
+}
+
+/// Past the visibility and other modifiers at `from`.
+priv fn skip_modifiers(line: str, from: u64) -> u64 {
+    let at = from
+    loop (moved: bool = true) {
+        if !moved {
+            break
+        }
+        let before = at
+        for p in ["pub ", "priv ", "export ", "default ", "declare ", "async ", "unsafe ", "linear ", "shareable ", "abstract ", "public ", "private ", "protected ", "static ", "readonly ", "override ", "inline ", "extern "] {
+            if line[at..line.len()].starts_with(p) {
+                at = skip_spaces(line, at + p.len())
+            }
+        }
+        if line[at..line.len()].starts_with("pub(") {
+            at = skip_spaces(line, (line.find_from(")", at) ?? line.len() - 1u64) + 1u64)
+        }
+        // The ABI of `extern "C" fn`, whose string is masked.
+        while at > from && at < line.len() && line.byte(at) == '"' {
+            at = skip_spaces(line, at + 1u64)
+        }
+        for p in ["const fn ", "const unsafe ", "const async ", "const enum "] {
+            if line[at..line.len()].starts_with(p) {
+                at += 6u64
+            }
+        }
+        continue(at != before)
+    }
+    at
+}
+
+priv fn declaration_words(lang: str) -> Vec<str> {
+    match lang {
+        "blood" => ["fn", "struct", "enum", "trait", "type", "service", "layer", "bundle", "impl", "const", "test"]
+        "rust" => ["fn", "struct", "enum", "trait", "type", "union", "mod", "impl", "const", "static", "macro_rules!"]
+        "go" => ["func", "type"]
+        "python" => ["class", "def"]
+        "c" => ["struct", "enum", "union"]
+        "bash" => ["function"]
+        "typescript" | "tsx" | "javascript" => ["function", "class", "interface", "enum", "type", "namespace"]
+        _ => []
+    }
+}
+
+priv fn is_container(kind: str) -> bool {
+    match kind {
+        "class" | "impl" | "mod" | "trait" | "service" | "layer" | "interface" | "namespace" => true
+        _ => false
+    }
+}
+
+/// The name before the first `(` of a line that declares a function without a keyword: a C function, a JavaScript
+/// method, or `name()` in a shell script.
+priv fn bare_function(line: str, from: u64, lang: str, enclosing: str) -> Option<DeclHead> {
+    let first_word = line[from..name_end(line, from, lang)].clone()
+    match first_word {
+        "if" | "for" | "while" | "switch" | "return" | "else" | "do" | "case" | "catch" | "typedef" | "new" | "await" | "throw" | "sizeof" => return .None
+        _ => {}
+    }
+    let paren = line.find_from("(", from) ?? return .None
+    let end = paren
+    while end > from && line.byte(end - 1u64) == ' ' {
+        end -= 1u64
+    }
+    let at = end
+    while at > from && (syntax_is_ident_byte(line.byte(at - 1u64)) || line.byte(at - 1u64) == '$' || line.byte(at - 1u64) == '-') {
+        at -= 1u64
+    }
+    let whole = at == from
+    let kind = match lang {
+        "c" => if whole { return .None } else { "function" }
+        "bash" => if whole && line[paren..line.len()].starts_with("()") { "function" } else { return .None }
+        _ => if whole && enclosing == "class" { "method" } else { return .None }
+    }
+    if at == end || line[from..at].contains("=") {
+        return .None
+    }
+    .Some(DeclHead { kind: kind, name: line[at..end].clone(), at: at })
+}
+
+/// Whether an arrow function starts at byte `from` of `lines[li]`: its parameters close and `=>` or a return type
+/// follows, perhaps lines later.
+priv fn starts_arrow(lines: [CodeLine], li: u64, from: u64) -> bool {
+    let depth: u64 = 0u64
+    let closed = false
+    let prev: u8 = 0u8
+    for l in li..lines.len() {
+        let code = lines[l].code
+        let first = if l == li { from } else { 0u64 }
+        for i in first..code.len() {
+            let c = code.byte(i)
+            if c == ' ' || c == '\t' {
+                continue
+            }
+            if depth == 0u64 && closed {
+                return c == ':' || code[i..code.len()].starts_with("=>")
+            }
+            match c {
+                '(' | '[' | '{' | '<' => depth += 1u64
+                ')' | ']' | '}' | '>' => if depth > 0u64 && !(c == '>' && prev == '=') {
+                    depth -= 1u64
+                    // Type parameters come before the parameters themselves.
+                    closed = depth == 0u64 && c == ')'
+                }
+                _ => if depth == 0u64 { return false }
+            }
+            prev = c
+        }
+    }
+    false
+}
+
+/// `const name = (...) => ...`, `const name = x => ...` and `const name = function ...`.
+priv fn bound_function(lines: [CodeLine], li: u64, from: u64, lang: str) -> Option<DeclHead> {
+    let line = lines[li].code
+    for p in ["const ", "let ", "var "] {
+        if !line[from..line.len()].starts_with(p) {
+            continue
+        }
+        let at = skip_spaces(line, from + p.len())
+        let end = name_end(line, at, lang)
+        let eq = line.find_from("= ", end) ?? (if line.ends_with("=") { line.len() - 1u64 } else { return .None })
+        let l = li
+        let value = skip_spaces(line, eq + 1u64)
+        if value >= line.len() {
+            l = next_code_line(lines, li + 1u64) ?? return .None
+            value = leading_spaces(lines[l].code)
+        }
+        let code = lines[l].code
+        if code[value..code.len()].starts_with("async ") {
+            value = skip_spaces(code, value + 6u64)
+        }
+        let word_end = name_end(code, value, lang)
+        let word: view str = code[value..word_end]
+        let bare_arrow = !word.is_empty() && code[skip_spaces(code, word_end)..code.len()].starts_with("=>")
+        if end > at && (word == "function" || bare_arrow || (word.is_empty() && starts_arrow(lines, l, value))) {
+            return .Some(DeclHead { kind: "function", name: line[at..end].clone(), at: at })
+        }
+    }
+    .None
+}
+
+/// The declaration that starts on `lines[li]`, given the kind of the innermost one around it.
+priv fn declaration_head(lines: [CodeLine], li: u64, raw: str, lang: str, enclosing: str) -> Option<DeclHead> {
+    let line = lines[li]
+    let code = line.code
+    let start = leading_spaces(code)
+    if line.continued || start >= code.len() {
+        return .None
+    }
+    let from = skip_modifiers(code, start)
+    let outermost = line.depth == 0u64 || is_container(enclosing)
+    for word in declaration_words(lang) {
+        let rest: view str = code[from..code.len()]
+        if !rest.starts_with(word) || (rest.len() > word.len() && syntax_is_ident_byte(rest.byte(word.len()))) {
+            continue
+        }
+        let at = skip_spaces(code, from + word.len())
+        if word == "test" {
+            let open = raw.find_from("\"", at) ?? return .None
+            let close = raw.find_from("\"", open + 1u64) ?? return .None
+            return .Some(DeclHead { kind: word.clone(), name: raw[open + 1u64..close].clone(), at: open + 1u64 })
+        }
+        if word == "impl" {
+            let head = code[at..code.find_from("{", at) ?? code.len()].trim()
+            return if head.is_empty() { .None } else { .Some(DeclHead { kind: word.clone(), name: head, at: at }) }
+        }
+        if (word == "const" || word == "static") && !outermost {
+            return .None
+        }
+        // The receiver of a Go method, and the `*` of a JavaScript generator.
+        if word == "func" && at < code.len() && code.byte(at) == '(' {
+            at = skip_spaces(code, (code.find_from(")", at) ?? return .None) + 1u64)
+        } else if word == "function" && at < code.len() && code.byte(at) == '*' {
+            at = skip_spaces(code, at + 1u64)
+        }
+        let end = name_end(code, at, lang)
+        // A Go `func(...)` without a name is a type, and a `type X` in a JavaScript import list declares nothing.
+        let next = skip_spaces(code, end)
+        let is_type_import = word == "type" && lang != "blood" && lang != "rust" && lang != "go" && next < code.len() && code.byte(next) != '=' && code.byte(next) != '<'
+        if end > at && !is_type_import && (word != "func" || start == 0u64) {
+            return .Some(DeclHead { kind: word.clone(), name: code[at..end].clone(), at: at })
+        }
+    }
+    match lang {
+        "c" => if line.depth == 0u64 && start == 0u64 { bare_function(code, from, lang, enclosing) } else { .None }
+        "bash" => bare_function(code, from, lang, enclosing)
+        "typescript" | "tsx" | "javascript" => {
+            if outermost && bound_function(lines, li, from, lang) is .Some(d) {
+                return .Some(d)
+            }
+            bare_function(code, from, lang, enclosing)
+        }
+        _ => .None
+    }
+}
+
+/// Whether the declaration before `next` goes on there although its line was complete.
+priv fn continues_declaration(next: str) -> bool {
+    let text: view str = next.trim_view()
+    for p in ["{", "->", "=", "|", "&", ":", "+", "?", ".", ">", "*"] {
+        if text.starts_with(p) {
+            return true
+        }
+    }
+    let word = text[0u64..text.find(" ") ?? text.len()].clone()
+    match word {
+        "needs" | "fails" | "where" | "requires" | "ensures" | "from" | "extends" | "implements" => true
+        _ => false
+    }
+}
+
+/// Whether a line ends in an operator that needs the next one.
+priv fn ends_open(text: view str) -> bool {
+    for p in ["=", ",", "|", "&", "+", "-", "*", "/", "<", "?", ":", "->", "=>"] {
+        if text.ends_with(p) {
+            return true
+        }
+    }
+    text == "where" || text.ends_with(" where")
+}
+
+priv fn next_code_line(lines: [CodeLine], from: u64) -> Option<u64> {
+    for i in from..lines.len() {
+        if !lines[i].code.trim_view().is_empty() {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// The last line of the declaration at `lines[li]`, and whether it has a `{ }` body.
+priv fn bracket_end(lines: [CodeLine], li: u64, from: u64, lang: str) -> (u64, bool) {
+    let depth: u64 = 0u64
+    let braced = false
+    let l = li
+    while l < lines.len() {
+        let code = lines[l].code
+        let i = if l == li { from } else { 0u64 }
+        while i < code.len() {
+            let c = code.byte(i)
+            i += 1u64
+            if c == ';' && depth == 0u64 {
+                return (l, braced)
+            }
+            if is_open_bracket(c, lang) {
+                braced = braced || (c == '{' && depth == 0u64)
+                depth += 1u64
+            } else if is_close_bracket(c, lang) {
+                if depth == 0u64 {
+                    // The bracket belongs to whatever encloses the declaration.
+                    let alone = l > li && code[0u64..i - 1u64].trim_view().is_empty()
+                    return (if alone { l - 1u64 } else { l }, braced)
+                }
+                depth -= 1u64
+            }
+        }
+        let text: view str = code.trim_view()
+        // A masked string that goes on in the next line ends in its filler.
+        let in_string = text.ends_with("\"") && l + 1u64 < lines.len() && lines[l + 1u64].continued
+        let open_ended = in_string || ends_open(text)
+        if depth == 0u64 && !text.is_empty() && !open_ended {
+            let .Some(n) = next_code_line(lines, l + 1u64) else { return (l, braced) }
+            // After a body, only another block can still belong to the declaration.
+            if !continues_declaration(lines[n].code) || (text.ends_with("}") && braced && lines[n].code.trim_view().starts_with(":")) {
+                return (l, braced)
+            }
+        }
+        l += 1u64
+    }
+    (lines.len() - 1u64, braced)
+}
+
+/// The last line of the Python block at `lines[li]`: the one before code returns to its indent.
+priv fn indent_end(lines: [CodeLine], li: u64) -> u64 {
+    let indent = leading_spaces(lines[li].code)
+    let last = li
+    for l in li + 1u64..lines.len() {
+        let line = lines[l]
+        if line.code.trim_view().is_empty() {
+            continue
+        }
+        if !line.continued && line.depth <= lines[li].depth && leading_spaces(line.code) <= indent {
+            break
+        }
+        last = l
+    }
+    last
+}
+
+/// The declarations of `content` in document order, from its tokens alone. Empty for a language it does not know.
+pub fn outline_source(path: str, content: str) -> Vec<AstSymbol> {
+    let out: Vec<AstSymbol> = []
+    let lang = outline_language(path)
+    if lang.is_empty() {
+        return out
+    }
+    let lines = code_lines(path, content)
+    let raw = content.split("\n")
+    let open: Vec<u64> = []
+    for li in 0u64..lines.len() {
+        while open.len() > 0u64 && out[open[open.len() - 1u64]].end_line <= li {
+            open.truncate(open.len() - 1u64)
+        }
+        let enclosing = ""
+        if open.len() > 0u64 {
+            let parent = out[open[open.len() - 1u64]]
+            // Deeper than the parent's own block, the line is inside something that declares nothing.
+            if lines[li].depth <= lines[parent.start_line - 1u64].depth + 1u64 {
+                enclosing = parent.kind.clone()
+            }
+        }
+        let .Some(head) = declaration_head(lines.view_of(), li, raw[li], lang, enclosing) else { continue }
+        let (end, braced) = if lang == "python" { (indent_end(lines.view_of(), li), true) } else { bracket_end(lines.view_of(), li, head.at, lang) }
+        // Without a body, C only names a type or declares a prototype, and JavaScript calls a function.
+        if !braced && (lang == "c" || lang == "bash" || head.kind == "method") {
+            continue
+        }
+        let depth = open.len()
+        open.push(out.len())
+        out.push(AstSymbol { kind: head.kind, name: head.name, start_line: li + 1u64, end_line: end + 1u64, col: head.at + 1u64, depth: depth })
+    }
+    out
+}
+
+/// The declarations of `content` by `grammar`, or by its tokens when there is none or it names no declarations.
+pub fn source_symbols(path: str, content: str, grammar: Option<tree_sitter.Language>) -> Vec<AstSymbol> {
+    if grammar is .Some(lang) && content.len() <= AST_MAX_SOURCE_BYTES {
+        let found = tree_symbols(lang, content)
+        if !found.is_empty() {
+            return found
+        }
+    }
+    outline_source(path, content)
+}
+
+// ---- the ast tool ----
+
+priv fn read_source(path: str) -> str needs { std.sys.Fs } fails { ToolError } {
+    if path.is_empty() {
+        fail ast_error("'path' is required for this op")
+    }
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail ast_error("failed to read '${path}'")
+        std.Malformed { .. } => fail ast_error("'${path}' is not valid utf-8")
+    }
+}
+
+priv fn symbol_line(s: AstSymbol) -> str {
+    "${"  ".repeat(s.depth)}${s.kind} ${s.name} L${s.start_line}-L${s.end_line}"
+}
+
+/// The one symbol `wanted` names: `name`, `kind name`, `Parent.name`, or any of them with `@line` for the line it
+/// starts on.
+priv fn find_symbol(symbols: [AstSymbol], wanted: str) -> AstSymbol fails { ToolError } {
+    if wanted.trim_view().is_empty() {
+        fail ast_error("'symbol' is required for this op")
+    }
+    let name = wanted.trim()
+    let line: Option<u64> = .None
+    let at = name.rfind("@") ?? name.len()
+    let digits: Option<u64> = if at < name.len() { try std.num.parse_u64(name[at + 1u64..name.len()]) } else { .None }
+    if digits is .Some(n) {
+        line = .Some(n)
+        name = name[0u64..at].clone()
+    }
+    let hits: Vec<u64> = []
+    let parents: Vec<u64> = []
+    for i in 0u64..symbols.len() {
+        let s = symbols[i]
+        parents.truncate(s.depth)
+        let qualified = if parents.len() > 0u64 { "${symbols[parents[parents.len() - 1u64]].name}.${s.name}" } else { s.name.clone() }
+        parents.push(i)
+        let named = s.name == name || "${s.kind} ${s.name}" == name || qualified == name
+        if named && (line == .None || line == .Some(s.start_line)) {
+            hits.push(i)
+        }
+    }
+    if hits.is_empty() {
+        fail ast_error("no symbol '${wanted}'; run op outline to list them")
+    }
+    if hits.len() > 1u64 {
+        let options = ["${symbols[i].kind} ${symbols[i].name}@${symbols[i].start_line}" for i in hits]
+        fail ast_error("'${wanted}' names ${hits.len()} symbols; pick one: ${std.text.join(options, ", ")}")
+    }
+    symbols[hits[0u64]].clone()
+}
+
+/// Byte offsets of the start of line `first` and the end of line `last`, its newline included.
+priv fn line_range(content: str, first: u64, last: u64) -> (u64, u64) {
+    let line: u64 = 1u64
+    let start: u64 = 0u64
+    let at: u64 = 0u64
+    while at < content.len() {
+        if line == first && (at == 0u64 || content.byte(at - 1u64) == '\n') {
+            start = at
+        }
+        if content.byte(at) == '\n' {
+            if line == last {
+                return (start, at + 1u64)
+            }
+            line += 1u64
+        }
+        at += 1u64
+    }
+    (start, content.len())
+}
+
+/// `content` with the lines of `s` replaced by `replacement`. Text written at column 0 takes the symbol's indent, and
+/// the file's line endings are kept.
+priv fn replace_symbol_lines(content: str, s: AstSymbol, replacement: str) -> str {
+    let (from, to) = line_range(content, s.start_line, s.end_line)
+    let old: view str = content[from..to]
+    let indent = indent_of(old[0u64..old.find("\n") ?? old.len()])
+    let text = hashline_strip_final_newline(replacement)
+    if !indent.is_empty() && !text.is_empty() && indent_of(text[0u64..text.find("\n") ?? text.len()]).is_empty() {
+        let moved = [if l.trim_view().is_empty() { l.clone() } else { "${indent}${l}" } for l in text.split("\n")]
+        text = std.text.join(moved, "\n")
+    }
+    if old.ends_with("\n") && !text.is_empty() {
+        text.push("\n")
+    }
+    let fitted = diff.with_region_endings(old, text, diff.ending_of(old, .Lf))
+    "${content[0u64..from]}${std.bytes.Bytes.into_str_lossy(move fitted)}${content[to..content.len()]}"
+}
+
+priv fn hashline_strip_final_newline(text: str) -> str {
+    let end = if text.ends_with("\r\n") { text.len() - 2u64 } else if text.ends_with("\n") { text.len() - 1u64 } else { text.len() }
+    text[0u64..end].clone()
+}
+
+priv fn replace_symbol_in_file(req: AstRequest) -> str needs { std.sys.Fs } fails { ToolError } {
+    let path = req.path.clone()
+    let before = read_source(path)?
+    if !req.allow_generated && check_generated_file(path, before) is .Some(why) {
+        fail ast_error("refused to edit '${path}': ${why} (set allow_generated: true to override)")
+    }
+    let symbols = source_symbols(path, before, find_grammar(path, req.grammar_dirs)?)
+    let s = find_symbol(symbols.view_of(), req.symbol)?
+    for other in symbols {
+        let apart = other.end_line < s.start_line || other.start_line > s.end_line
+        let nested = (other.start_line <= s.start_line && other.end_line >= s.end_line) || (other.start_line >= s.start_line && other.end_line <= s.end_line)
+        let same_lines = other.start_line == s.start_line && other.end_line == s.end_line
+        if other != s && !apart && (!nested || same_lines) {
+            fail ast_error("'${s.name}' shares a line with '${other.name}'; use edit_file")
+        }
+    }
+    let after = replace_symbol_lines(before, s, req.replacement)
+    if (try std.sys.write_text(path, after)) is .Err(_) {
+        fail ast_error("failed to write '${path}'")
+    }
+    edit_reply(FileChange { path: path, before: before, after: after }, req.grammar_dirs)
+}
+
+/// Evaluates `#match?` with `pkg/regex`, compiling each pattern when it is first used.
+priv struct QueryRegexes {
+    priv sources: Vec<str>
+    priv compiled: Map<u64, regex.PcreMatcher>
+    priv bad: str
+}
+
+impl tree_sitter.TextMatcher for QueryRegexes {
+    fn is_match(mut s: QueryRegexes, regex_id: tree_sitter.StringId, text: [u8]) -> bool {
+        let id = regex_id.index()
+        if !s.compiled.contains(id) {
+            let made = try regex.compile_pcre(s.sources[id])
+            match move made {
+                .Ok(m) => s.compiled.insert(id, move m)
+                .Err(_) => {
+                    s.bad = s.sources[id].clone()
+                    return false
+                }
+            }
+        }
+        let .Some(m) = s.compiled.get_view(id) else { return false }
+        m.is_match(text)
+    }
+}
+
+/// Every capture of `query` in `content`, one per line as `line:col-line:col @capture node_type text`.
+pub fn run_tree_query(lang: tree_sitter.Language, content: str, query: str) -> Vec<str> fails { ToolError } {
+    let q = try {
+        compile_query(lang, query)?
+    } catch {
+        tree_sitter.BadQuery { offset, kind } => fail ast_error("bad query at byte ${offset}: ${std.text.show(kind)} error")
+    }
+    let sources: Vec<str> = []
+    for i in 0u32..tree_sitter.query_string_count(q) {
+        sources.push(std.text.from_utf8_lossy(tree_sitter.query_string_value(q, tree_sitter.StringId.from_u32(i))))
+    }
+    let regexes = QueryRegexes { sources: sources, compiled: Map.new(), bad: "" }
+    let tree = parse_source(lang, content)
+    let cur = tree_sitter.query_cursor_new()
+    tree_sitter.query_cursor_set_match_limit(mut cur, AST_QUERY_MATCH_LIMIT)
+    tree_sitter.query_cursor_exec_root(mut cur, tree)
+    let out: Vec<str> = []
+    while tree_sitter.query_cursor_next_match(mut cur, q, tree, lang) is .Some(m) {
+        let captures = tree_sitter.query_cursor_captures(cur, m)
+        let kept = tree_sitter.query_eval_text_predicates(q, m.pattern, captures, content, mut regexes)
+        if !regexes.bad.is_empty() {
+            fail ast_error("bad regex in query: ${regexes.bad}")
+        }
+        if !kept {
+            continue
+        }
+        for c in captures {
+            if out.len() >= AST_MAX_QUERY_HITS {
+                out.push("... (stopped at ${AST_MAX_QUERY_HITS} captures)")
+                return out
+            }
+            let n = c.node
+            let text = query_node_text(content, n)
+            let first: view str = text[0u64..text.find("\n") ?? text.len()]
+            let shown: view str = first[0u64..first.floor_char_boundary(std.num.min(first.len(), AST_HIT_TEXT_BYTES))]
+            let more = if shown.len() < text.len() { "..." } else { "" }
+            let capture = std.text.from_utf8_lossy(tree_sitter.query_capture_name(q, c.capture))
+            out.push("${n.start_point.row + 1u32}:${n.start_point.col + 1u32}-${n.end_point.row + 1u32}:${n.end_point.col + 1u32} @${capture} ${query_node_type(lang, n)} ${shown}${more}")
+        }
+    }
+    if tree_sitter.query_cursor_did_exceed_match_limit(cur) {
+        out.push("... (some matches were dropped: the query keeps too many open at once)")
+    }
+    out
+}
+
+/// One call of the `ast` tool. Each op reads only the fields it needs.
+pub struct AstRequest {
+    pub op: str
+    pub path: str = ""
+    pub symbol: str = ""
+    pub query: str = ""
+    pub replacement: str = ""
+    pub dir: str = "."
+    pub allow_generated: bool = false
+    pub grammar_dirs: Vec<str> = []
+}
+
+/// The `ast` tool. `outline` lists a file's declarations, `read_symbol` shows one, `replace_symbol` rewrites one and
+/// answers the diff, `query` runs a tree-sitter query, and `deps` reports the import graph of `dir`.
+pub fn run_ast_tool(req: AstRequest) -> str needs { std.sys.Fs } fails { ToolError } {
+    match req.op {
+        "outline" => {
+            let content = read_source(req.path)?
+            let symbols = source_symbols(req.path, content, find_grammar(req.path, req.grammar_dirs)?)
+            if symbols.is_empty() { "no symbols found in '${req.path}'" } else { std.text.join([symbol_line(s) for s in symbols], "\n") }
+        }
+        "read_symbol" => {
+            let content = read_source(req.path)?
+            let symbols = source_symbols(req.path, content, find_grammar(req.path, req.grammar_dirs)?)
+            let s = find_symbol(symbols.view_of(), req.symbol)?
+            let lines = content.split("\n")
+            let shown = ["${no}| ${hashline_strip_cr(lines[no - 1u64])}" for no in s.start_line..=s.end_line]
+            std.text.join(shown, "\n")
+        }
+        "replace_symbol" => replace_symbol_in_file(req)?
+        "query" => {
+            let content = read_source(req.path)?
+            let .Some(lang) = find_grammar(req.path, req.grammar_dirs)? else {
+                fail ast_error("no usable tree-sitter grammar for '${req.path}': install ${grammar_name(req.path)}.bstb in .falq/grammars, or use outline")
+            }
+            if content.len() > AST_MAX_SOURCE_BYTES {
+                fail ast_error("'${req.path}' is too large to parse")
+            }
+            let hits = run_tree_query(lang, content, req.query)?
+            if hits.is_empty() { "no matches" } else { std.text.join(hits, "\n") }
+        }
+        "deps" => render_import_graph(analyze_import_graph(req.dir, AST_DEFAULT_GRAPH_FILES)?)
+        _ => fail ast_error("unknown op '${req.op}' (expected outline, read_symbol, replace_symbol, query or deps)")
+    }
+}
+
+// ---- imports ----
+
+/// Which workspace files import which. `build_order` puts every file after the ones it imports, and the files of a
+/// cycle side by side.
+@derive(Eq, Show)
+pub struct ImportGraph {
+    pub files: u64
+    /// `(importer, imported)`.
+    pub edges: Vec<(str, str)>
+    pub cycles: Vec<Vec<str>>
+    pub build_order: Vec<str>
+    /// The file limit was reached, so files may be missing.
+    pub truncated: bool
+}
+
+/// The text between the quotes that open at or after `from`.
+priv fn quoted_from(raw: str, from: u64) -> Option<str> {
+    for at in from..raw.len() {
+        let q = raw.byte(at)
+        if q == '"' || q == '\'' {
+            let mark = raw[at..at + 1u64].clone()
+            let end = raw.find_from(mark, at + 1u64) ?? return .None
+            return .Some(raw[at + 1u64..end].clone())
+        }
+    }
+    .None
+}
+
+/// What each `import`, `require` and `from` on a JavaScript line names.
+priv fn script_imports(code: str, raw: str, mut out: Vec<str>) {
+    for word in ["from", "import", "require(", "import("] {
+        let at: u64 = 0u64
+        while (try code.find_from(word, at)).ok() is .Some(p) {
+            at = p + word.len()
+            let q = skip_spaces(code, at)
+            if q < code.len() && code.byte(q) == '"' && quoted_from(raw, q) is .Some(s) {
+                out.push(s)
+            }
+        }
+    }
+}
+
+/// `a.b` for `import a.b`; `a`, `a.x` and `a.y` for `from a import x, y`, since `x` may be a module of `a`.
+priv fn python_imports(code: str, mut out: Vec<str>) {
+    let line: view str = code.trim_view()
+    if line.starts_with("import ") {
+        for part in line[7u64..line.len()].clone().split(",") {
+            let name = part.trim()
+            out.push(name[0u64..name.find(" ") ?? name.len()].clone())
+        }
+    } else if line.starts_with("from ") {
+        let split = line.find(" import ") ?? return
+        let module = line[5u64..split].trim()
+        let sep = if module.ends_with(".") { "" } else { "." }
+        for part in line[split + 8u64..line.len()].clone().replace("(", "").replace(")", "").split(",") {
+            let name = part.trim()
+            if !name.is_empty() {
+                out.push("${module}${sep}${name[0u64..name.find(" ") ?? name.len()]}")
+            }
+        }
+        out.push(module)
+    }
+}
+
+/// `mod x` for `mod x;`, and `crate::a` paths, a group in braces as one path each.
+priv fn rust_imports(code: str, mut out: Vec<str>) {
+    let line: view str = code[skip_modifiers(code, leading_spaces(code))..code.len()]
+    if line.starts_with("mod ") && line.contains(";") {
+        out.push(line[0u64..line.find(";") ?? line.len()].trim())
+    } else if line.starts_with("use crate::") {
+        let path = line[4u64..line.find(";") ?? line.len()].trim()
+        let brace = path.find("{") ?? path.len()
+        if brace == path.len() {
+            out.push(path)
+            return
+        }
+        for part in path[brace + 1u64..path.len()].clone().replace("}", "").split(",") {
+            out.push("${path[0u64..brace]}${part.trim()}")
+        }
+    }
+}
+
+/// What `content` imports, as its language spells it.
+priv fn source_imports(path: str, content: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lang = outline_language(path)
+    if lang.is_empty() || (lang == "blood" && (std.path.file_name(path) ?? "") != "package.blood") {
+        return out
+    }
+    let lines = code_lines(path, content)
+    let raw = content.split("\n")
+    let in_go_import = false
+    for i in 0u64..lines.len() {
+        if lines[i].continued {
+            continue
+        }
+        let code = lines[i].code
+        let text: view str = code.trim_view()
+        match lang {
+            "typescript" | "tsx" | "javascript" => script_imports(code, raw[i], mut out)
+            "python" => python_imports(code, mut out)
+            "rust" => rust_imports(code, mut out)
+            "c" => if raw[i].trim_view().starts_with("#include") && quoted_from(raw[i], 0u64) is .Some(s) { out.push(s) }
+            "go" => {
+                in_go_import = in_go_import || text.starts_with("import")
+                if in_go_import && quoted_from(raw[i], 0u64) is .Some(s) {
+                    out.push(s)
+                }
+                if text.ends_with(")") || (text.starts_with("import") && !text.contains("(")) {
+                    in_go_import = false
+                }
+            }
+            "bash" => if text.starts_with("source ") || text.starts_with(". ") {
+                let named = raw[i].trim()
+                out.push(named[named.find(" ") ?? 0u64..named.len()].clone().replace("\"", "").replace("'", "").trim())
+            }
+            "blood" => if text.starts_with("Dep ") && quoted_from(raw[i], 0u64) is .Some(s) { out.push(s) }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The files of a workspace by path, with what the imports of some languages are resolved through.
+priv struct WorkspaceIndex {
+    priv root: str
+    priv files: Vec<str>
+    priv by_path: Map<str, u64>
+    /// The `package.blood` of each Blood package, by the package's name.
+    priv blood_packages: Map<str, u64>
+}
+
+priv fn parent_dir(path: str) -> str {
+    std.path.parent(path) ?? ""
+}
+
+priv fn join_rel(dir: str, rel: str) -> str {
+    std.path.normalize(if dir.is_empty() || dir == "." { rel.clone() } else { std.path.join(dir, rel) })
+}
+
+/// The first of `stem` with each of `endings` that is a file.
+priv fn first_file(ix: WorkspaceIndex, stem: str, endings: [str]) -> Option<u64> {
+    for e in endings {
+        if ix.by_path.get_cloned("${stem}${e}") is .Some(at) {
+            return .Some(at)
+        }
+    }
+    .None
+}
+
+/// The files `spec`, imported by `from`, stands for; none when it is outside the workspace.
+priv fn resolve_import(ix: WorkspaceIndex, from: str, spec: str) -> Vec<u64> {
+    let dir = parent_dir(from)
+    let one: Option<u64> = match outline_language(from) {
+        "typescript" | "tsx" | "javascript" => {
+            if !spec.starts_with(".") {
+                return []
+            }
+            let stem = join_rel(dir, spec)
+            let endings: [str; 10] = ["", ".ts", ".tsx", ".js", ".jsx", ".mjs", "/index.ts", "/index.tsx", "/index.js", "/index.jsx"]
+            let hit = first_file(ix, stem, endings)
+            // TypeScript names the `.js` a `.ts` file compiles to.
+            if hit is .None && stem.ends_with(".js") { first_file(ix, stem[0u64..stem.len() - 3u64], endings) } else { hit }
+        }
+        "python" => resolve_python(ix, dir, spec)
+        "rust" => resolve_rust(ix, from, spec)
+        "c" => {
+            let local = first_file(ix, join_rel(dir, spec), [""])
+            if local is .None { first_file(ix, join_rel(ix.root, spec), [""]) } else { local }
+        }
+        "bash" => first_file(ix, join_rel(dir, spec), [""])
+        "blood" => ix.blood_packages.get_cloned(spec)
+        "go" => {
+            // An import path ends with the package's directory; the package is every file there.
+            let hits: Vec<u64> = []
+            for i in 0u64..ix.files.len() {
+                let f = ix.files[i]
+                let package = parent_dir(f)
+                if f.ends_with(".go") && !f.ends_with("_test.go") && !package.is_empty() && package != dir && (spec == package || spec.ends_with("/${package}")) {
+                    hits.push(i)
+                }
+            }
+            return hits
+        }
+        _ => .None
+    }
+    if one is .Some(at) { [at] } else { [] }
+}
+
+/// A module of the importing file's directory or of one above it; leading dots name the package it is relative to.
+priv fn resolve_python(ix: WorkspaceIndex, dir: str, spec: str) -> Option<u64> {
+    let dots: u64 = 0u64
+    while dots < spec.len() && spec.byte(dots) == '.' {
+        dots += 1u64
+    }
+    let rel = spec[dots..spec.len()].clone().replace(".", "/")
+    let base = dir.clone()
+    for _ in 1u64..std.num.max(dots, 1u64) {
+        base = parent_dir(base)
+    }
+    if rel.is_empty() {
+        return if dots > 0u64 { first_file(ix, join_rel(base, "__init__.py"), [""]) } else { .None }
+    }
+    loop (at: str = base) {
+        let hit = first_file(ix, join_rel(at, rel), [".py", "/__init__.py"])
+        if hit is .Some(_) || dots > 0u64 || at.is_empty() || at == ix.root {
+            break hit
+        }
+        continue(parent_dir(at))
+    }
+}
+
+priv fn resolve_rust(ix: WorkspaceIndex, from: str, spec: str) -> Option<u64> {
+    let dir = parent_dir(from)
+    if spec.starts_with("mod ") {
+        let name = std.path.file_name(from) ?? ""
+        let owns_dir = name == "main.rs" || name == "lib.rs" || name == "mod.rs"
+        let base = if owns_dir { dir } else { from[0u64..from.len() - 3u64].clone() }
+        return first_file(ix, join_rel(base, spec[4u64..spec.len()].trim()), [".rs", "/mod.rs"])
+    }
+    while !dir.is_empty() && (std.path.file_name(dir) ?? "") != "src" {
+        dir = parent_dir(dir)
+    }
+    // The last segments name items inside the module, so the longest path that is a file wins.
+    let segments = spec.split("::")
+    for n in 1u64..segments.len() {
+        let rel = std.text.join(segments.slice(1u64, segments.len() + 1u64 - n), "/")
+        if first_file(ix, join_rel(dir, rel), [".rs", "/mod.rs"]) is .Some(at) {
+            return .Some(at)
+        }
+    }
+    .None
+}
+
+/// The name a `package.blood` gives its package.
+priv fn blood_package_name(content: str) -> Option<str> {
+    let at = content.find("name:") ?? return .None
+    quoted_from(content, at)
+}
+
+/// The import graph of the first `limit` workspace files under `dir` (0 = 4000). JavaScript, TypeScript, Python, Rust,
+/// C, Go and shell files import each other; Blood has no imports, so there each `package.blood` depends on the others.
+pub fn analyze_import_graph(dir: str, limit: u64 = AST_DEFAULT_GRAPH_FILES) -> ImportGraph needs { std.sys.Fs } fails { ToolError } {
+    let root = if dir.is_empty() { "." } else { dir.clone() }
+    if !(std.sys.Fs.exists(root) ?? false) {
+        fail ast_error("directory not found: ${root}")
+    }
+    let lim = if limit == 0u64 { AST_DEFAULT_GRAPH_FILES } else { limit }
+    let files = walk_workspace_files(root, lim)
+    let truncated = files.len() >= lim
+    files.retain { f => !outline_language(f).is_empty() }
+    let ix = WorkspaceIndex { root: root, files: files, by_path: Map.new(), blood_packages: Map.new() }
+    let imports: Vec<Vec<str>> = Vec.with_capacity(ix.files.len())
+    for i in 0u64..ix.files.len() {
+        let f = ix.files[i]
+        ix.by_path.insert(std.path.normalize(f), i)
+        let content = (try std.sys.Fs.read_text(f)).ok() ?? ""
+        if (std.path.file_name(f) ?? "") == "package.blood" && blood_package_name(content) is .Some(name) {
+            ix.blood_packages.insert(name, i)
+        }
+        imports.push(source_imports(f, content))
+    }
+    try {
+        let g: graph.DiGraph<(), ()> = graph.DiGraph.with_capacity<(), ()>(ix.files.len(), ix.files.len())
+        let nodes: Vec<graph.NodeId> = Vec.with_capacity(ix.files.len())
+        for _ in 0u64..ix.files.len() {
+            nodes.push(g.add_node(())?)
+        }
+        let edges: Vec<(str, str)> = []
+        for i in 0u64..ix.files.len() {
+            for spec in imports[i] {
+                for to in resolve_import(ix, ix.files[i], spec) {
+                    if to != i && !g.contains_edge(nodes[i], nodes[to]) {
+                        let _ = g.add_edge(nodes[i], nodes[to], ())?
+                        edges.push((ix.files[i].clone(), ix.files[to].clone()))
+                    }
+                }
+            }
+        }
+        // Tarjan's components come out dependencies first, which is a build order even around cycles.
+        let scc = g.tarjan_scc()
+        let cycles: Vec<Vec<str>> = []
+        let build_order: Vec<str> = Vec.with_capacity(ix.files.len())
+        for c in 0u64..scc.len() {
+            let members = [ix.files[n.index()].clone() for n in scc.component(c)]
+            members.sort()
+            for m in members {
+                build_order.push(m.clone())
+            }
+            if members.len() > 1u64 {
+                cycles.push(members)
+            }
+        }
+        ImportGraph { files: ix.files.len(), edges: edges, cycles: cycles, build_order: build_order, truncated: truncated }
+    } catch {
+        err => fail ast_error("cannot build the import graph: ${std.text.show(err)}")
+    }
+}
+
+/// The graph as text: cycles first, then each file's imports, then the build order of the files that have any.
+pub fn render_import_graph(g: ImportGraph) -> str {
+    let cut = if g.truncated { " (file limit reached; narrow dir)" } else { "" }
+    let out = "${g.files} files, ${g.edges.len()} imports, ${g.cycles.len()} cycles${cut}"
+    for c in g.cycles {
+        out.push("\ncycle: ${std.text.join(c, ", ")}")
+    }
+    let linked: Set<str> = Set.new()
+    let last = ""
+    if !g.edges.is_empty() {
+        out.push("\n\nimports:")
+    }
+    for (from, to) in g.edges {
+        let _ = linked.insert(from.clone())
+        let _ = linked.insert(to.clone())
+        if from == last {
+            out.push(", ${to}")
+        } else {
+            out.push("\n${from} -> ${to}")
+            last = from.clone()
+        }
+    }
+    if !g.edges.is_empty() {
+        out.push("\n\nbuild order:")
+    }
+    for f in g.build_order {
+        if linked.contains(f) {
+            out.push("\n${f}")
+        }
+    }
+    out
+}

@@ -12,7 +12,7 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
     [
         ToolSpec {
             name: "read_file",
-            description: "Read a UTF-8 text file from disk: all of it, limit lines from 1-indexed line offset, or the last tail lines. Secrets are shown as [REDACTED:...] placeholders.",
+            description: "Read a UTF-8 text file from disk: all of it, limit lines from 1-indexed line offset, or the last tail lines. A .pdf is read as text and offset and limit count its pages; for a .csv they count rows below the header. Secrets are shown as [REDACTED:...] placeholders.",
             params_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"},\"tail\":{\"type\":\"integer\"}},\"required\":[\"path\"]}",
         },
         ToolSpec {
@@ -154,6 +154,26 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
             name: "syntax_search",
             description: "Syntax-aware code search using Blood's pkg/syntax lexer (modes: code, comment, string, symbol).",
             params_json: "{\"type\":\"object\",\"properties\":{\"dir\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\",\"enum\":[\"code\",\"comment\",\"string\",\"symbol\"]},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\"]}",
+        },
+        ToolSpec {
+            name: "ast",
+            description: "Work with a file's declarations instead of its lines. outline lists them with line ranges; read_symbol shows one; replace_symbol rewrites all its lines with replacement and returns a diff; query runs a tree-sitter query (needs an installed grammar); deps reports the imports, cycles and build order of the files under dir. symbol is a name, Parent.name, or name@line when the name is ambiguous.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"enum\":[\"outline\",\"read_symbol\",\"replace_symbol\",\"query\",\"deps\"]},\"path\":{\"type\":\"string\"},\"symbol\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"},\"replacement\":{\"type\":\"string\"},\"dir\":{\"type\":\"string\"},\"allow_generated\":{\"type\":\"boolean\"}},\"required\":[\"op\"]}",
+        },
+        ToolSpec {
+            name: "apply_patch",
+            description: "Apply a unified diff to one file; every context line must match or nothing is written. Or pass merge_base and merge_theirs, two full texts, to merge three ways into the file; conflicts are returned, not written. Generated files and lockfiles need allow_generated.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"patch\":{\"type\":\"string\"},\"merge_base\":{\"type\":\"string\"},\"merge_theirs\":{\"type\":\"string\"},\"allow_generated\":{\"type\":\"boolean\"}},\"required\":[\"path\"]}",
+        },
+        ToolSpec {
+            name: "archive",
+            description: "List, extract or create a .zip, .tar, .tar.gz or .tgz file. extract writes into target_dir and refuses links, paths that leave it and files that exist; create packs paths, relative to target_dir, into a new archive.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"enum\":[\"list\",\"extract\",\"create\"]},\"archive_path\":{\"type\":\"string\"},\"target_dir\":{\"type\":\"string\"},\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"op\",\"archive_path\"]}",
+        },
+        ToolSpec {
+            name: "render_mermaid",
+            description: "Render a Mermaid flowchart as SVG, or report where its syntax is wrong.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"diagram\":{\"type\":\"string\"}},\"required\":[\"diagram\"]}",
         },
         ToolSpec {
             name: "checkpoint",

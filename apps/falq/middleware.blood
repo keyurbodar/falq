@@ -6,6 +6,7 @@ priv const ROUTE_THREAD_STREAM: u32 = 9901u32
 priv const ROUTE_METRICS: u32 = 9902u32
 priv const ROUTE_APP_STREAM: u32 = 9903u32
 priv const ROUTE_WS: u32 = 9904u32
+priv const ROUTE_PROMETHEUS: u32 = 9907u32
 
 /// Subprotocol the server speaks on `/ws`.
 pub const WS_PROTOCOL: str = "falq.v1"
@@ -20,7 +21,8 @@ priv const LIVE_SSE: http.SseConfig = http.SseConfig {
 
 /// Takes over sockets whose `/ws` upgrade completed. Returning the connection declines it.
 pub shareable service WsAcceptor default WsAcceptor.None {
-    fn note_jwt_exp(conn_key: str, exp_sec: i64) {}
+    /// Says who opens connection `conn_key`: the key of their rate limit, and when their token expires, or 0.
+    fn note_client(conn_key: str, client: str, exp_sec: i64) {}
     fn accept(conn_key: str, move conn: http.DetachedConn) -> Option<http.DetachedConn>
 }
 
@@ -28,13 +30,129 @@ pub layer WsAcceptor.None: WsAcceptor {
     fn accept(_conn_key: str, move conn: http.DetachedConn) -> Option<http.DetachedConn> { .Some(move conn) }
 }
 
-/// Spends one unit of the global rate limit.
-pub fn within_rate(limiter: std.sync.Shared<std.sync.Mutex<ratelimit.Limiter>>, m: FalqMetrics) -> bool needs { std.sys.Clock } {
-    let wall = std.sys.Clock.wall().ns
-    let now_ns = if wall > 0i64 { wall.to_u64() } else { 0u64 }
-    let allowed = std.sync.Shared.with_mutex<ratelimit.Limiter, bool>(limiter) { mut lim =>
-        lim.allow(now_ns)
+/// Clients tracked at once. Idle ones are forgotten to make room; past that, newcomers are refused.
+priv const MAX_LIMITED_CLIENTS: u64 = 65_536u64
+
+/// The networks `FALQ_TRUSTED_PROXIES` names (comma-separated addresses and CIDR blocks), whose `X-Forwarded-For` is believed.
+pub struct TrustedProxies {
+    priv nets: trie.IpTable<bool>
+    /// Entries that are no network, which are left out.
+    pub invalid: Vec<str> = []
+}
+
+pub fn TrustedProxies.parse(raw: str) -> TrustedProxies {
+    let out = TrustedProxies { nets: trie.IpTable.new() }
+    for part in std.text.split(raw, ",") {
+        let entry = part.trim().clone()
+        if entry.is_empty() { continue }
+        match (try trie.IpNet.parse(entry)) {
+            .Ok(net) => out.nets.insert(net, true)
+            .Err(_) => out.invalid.push(entry)
+        }
     }
+    out
+}
+
+pub fn TrustedProxies.contains(p: TrustedProxies, ip: std.sys.IpAddr) -> bool {
+    p.nets.longest_prefix_view(ip) is .Some(_)
+}
+
+/// The server listens on loopback only, so that is where every connection comes from.
+priv const PEER: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.LOCALHOST)
+
+/// The address of whoever sent a request with these `X-Forwarded-For` values, in header order.
+///
+/// Each proxy appends the address it heard from, so the list is read from its end for as long as the speaker is
+/// trusted; what a client wrote itself is never reached. `proxied` stands for everyone behind a proxy that is not
+/// trusted, which keeps them apart from callers on this machine.
+pub fn TrustedProxies.client_of(p: TrustedProxies, forwarded: Vec<str>) -> str {
+    if forwarded.is_empty() {
+        return PEER.text()
+    }
+    if !p.contains(PEER) {
+        return "proxied"
+    }
+    let hops = std.text.split(std.text.join(forwarded, ","), ",")
+    let client = PEER
+    for i in 0u64..hops.len() {
+        client = std.sys.IpAddr.parse(hops[hops.len() - 1u64 - i].trim()) ?? return "proxied"
+        if !p.contains(client) { break }
+    }
+    // One IPv6 customer holds a whole /64.
+    if client is .V6(v6) && (try trie.Ipv6Net.new(v6, 64u8)) is .Ok(net) { net.text() } else { client.text() }
+}
+
+/// Every `X-Forwarded-For` header of `req`: a client may send one of its own ahead of the proxy's.
+priv fn forwarded_for(req: http.Request) -> Vec<str> {
+    let out: Vec<str> = []
+    let head = std.text.from_utf8_slice(req.rx.view_range(req.head.headers.off.to_u64(), req.head.headers.off.to_u64() + req.head.headers.len.to_u64())) ?? return ["unreadable"]
+    for line in std.text.split(head, "\n") {
+        let colon = line.find(":") ?? continue
+        if std.text.eq_ignore_ascii_case(line[0u64..colon].trim(), "X-Forwarded-For") {
+            out.push(line[colon + 1u64..line.len()].trim().clone())
+        }
+    }
+    out
+}
+
+/// A rate limit for each client, so that one who exhausts theirs leaves everybody else's alone.
+pub struct ClientLimiter {
+    priv rate: std.sync.Shared<ratelimit.ShardedKeyedLimiter<str>>
+    priv proxies: std.sync.Shared<TrustedProxies>
+}
+
+pub fn ClientLimiter.new(per_second: u64, burst: u64, trusted_proxies: str = "") -> ClientLimiter fails { std.sys.IoError } {
+    let config = ratelimit.KeyedConfig { rate: ratelimit.Rate.per_second(per_second), burst: burst, max_keys: MAX_LIMITED_CLIENTS }
+    let rate = match move (try ratelimit.ShardedKeyedLimiter.new<str>(config)) {
+        .Ok(made) => move made
+        .Err(_) => fail std.sys.IoError { kind: .Invalid, path: "rate limit" }
+    }
+    ClientLimiter {
+        rate: std.sync.Shared.new<ratelimit.ShardedKeyedLimiter<str>>(move rate),
+        proxies: std.sync.Shared.new<TrustedProxies>(TrustedProxies.parse(trusted_proxies)),
+    }
+}
+
+pub fn ClientLimiter.close(move l: ClientLimiter) {
+    let ClientLimiter { rate, proxies } = move l
+    std.sync.Shared.release_with<ratelimit.ShardedKeyedLimiter<str>>(move rate) { move r => r.release() }
+    std.sync.Shared.release<TrustedProxies>(move proxies)
+}
+
+pub fn ClientLimiter.invalid_proxies(l: ClientLimiter) -> Vec<str> {
+    std.sync.Shared.with<TrustedProxies, Vec<str>>(l.proxies) { p => p.invalid.clone() }
+}
+
+/// Spends one unit of `client`'s limit. False once it is used up, or when no more clients can be tracked.
+pub fn ClientLimiter.allow(l: ClientLimiter, client: str, now_ns: u64) -> bool {
+    std.sync.Shared.with<ratelimit.ShardedKeyedLimiter<str>, bool>(l.rate) { r => r.allow_str(client, now_ns) ?? false }
+}
+
+/// Whose limit a request with `token` counts against: the subject of its JWT, the owner at an address for the access
+/// key, else the address. An invalid token names nobody, so guessing tokens yields no fresh limits.
+pub fn ClientLimiter.client_key(l: ClientLimiter, req: http.Request, token: str, access_key: str, jwt_secret: str, now_sec: i64) -> str {
+    if !token.is_empty() && !std.crypto.ct_eq(token, access_key) {
+        let claims: Result<store.FalqTokenClaims, jwt.Error> = try store.verify_falq_jwt(token, jwt_secret, now_sec)
+        if claims is .Ok(c) {
+            return "${c.scope}:${c.sub}"
+        }
+    }
+    let forwarded = forwarded_for(req)
+    let ip = std.sync.Shared.with<TrustedProxies, str>(l.proxies) { p => p.client_of(forwarded) }
+    // Health checks have their own, so nothing else from the same address can fail them.
+    let class = if std.bytes.eq(req.path(), "/api/v1/health") {
+        "health"
+    } else if !token.is_empty() && std.crypto.ct_eq(token, access_key) {
+        "owner"
+    } else {
+        "ip"
+    }
+    "${class}@${ip}"
+}
+
+/// Spends one unit of `client`'s rate limit.
+pub fn within_rate(limiter: ClientLimiter, m: FalqMetrics, client: str) -> bool needs { std.sys.Clock } {
+    let allowed = limiter.allow(client, std.sys.Clock.now())
     if !allowed {
         m.rate_limited.inc()
     }
@@ -132,14 +250,16 @@ priv fn refusal(
     req: http.Request,
     access_key: str,
     jwt_secret: str,
-    limiter: std.sync.Shared<std.sync.Mutex<ratelimit.Limiter>>,
+    limiter: ClientLimiter,
     m: FalqMetrics,
 ) -> Option<http.Response> needs { std.sys.Clock } {
     m.requests.inc()
-    if !within_rate(limiter, m) {
+    let token = request_token(req)
+    let now_sec = std.sys.Clock.wall().ns / 1000000000i64
+    if !within_rate(limiter, m, limiter.client_key(req, token, access_key, jwt_secret, now_sec)) {
         return .Some(http.Response.error_json(429u16, "rate_limited", "too many requests"))
     }
-    if access_key.is_empty() || std.bytes.eq(req.path(), "/api/v1/health") || is_webhook_delivery(req) || token_authorizes(request_token(req), access_key, jwt_secret, std.sys.Clock.wall().ns / 1000000000i64) {
+    if access_key.is_empty() || std.bytes.eq(req.path(), "/api/v1/health") || is_webhook_delivery(req) || token_authorizes(token, access_key, jwt_secret, now_sec) {
         return .None
     }
     m.auth_rejected.inc()
@@ -188,7 +308,7 @@ pub fn token_authorizes(token: str, access_key: str, jwt_secret: str, now_sec: i
 pub layer FalqExchange(
     access_key: str,
     jwt_secret: str,
-    limiter: std.sync.Shared<std.sync.Mutex<ratelimit.Limiter>>,
+    limiter: ClientLimiter,
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
     m: FalqMetrics,
 ): http.Exchange needs { http.Exchange, http.SseHub, WsAcceptor, std.sys.Clock } {
@@ -196,6 +316,7 @@ pub layer FalqExchange(
         http.Exchange.routes(mut b)?
         b.add(.Get, "/api/v1/threads/{id}/stream", ROUTE_THREAD_STREAM)?
         b.add(.Get, "/api/v1/metrics", ROUTE_METRICS)?
+        b.add(.Get, "/metrics", ROUTE_PROMETHEUS)?
         b.add(.Get, "/api/v1/events/stream", ROUTE_APP_STREAM)?
         b.add(.Get, "/ws", ROUTE_WS)?
     }
@@ -216,23 +337,30 @@ pub layer FalqExchange(
             ROUTE_THREAD_STREAM => live_stream(hub, meta.conn_id, req, agent.thread_topic(req.param(0u64) ?? ""), true)
             ROUTE_APP_STREAM => live_stream(hub, meta.conn_id, req, agent.APP_EVENTS_TOPIC, false)
             ROUTE_METRICS => .Reply(http.Response.json(200u16, m.snapshot()))
+            ROUTE_PROMETHEUS => .Reply(http.Response.text(200u16, m.registry.export_prometheus()).with_content_type(metrics.CONTENT_TYPE_PROMETHEUS))
             ROUTE_WS => if is_cross_origin(req) {
                 .Reply(cross_origin_refusal())
             } else {
                 let outcome = ws_upgrade(req)
                 if outcome is .Upgrade { .. } {
                     let tok = request_token(req)
+                    let now_sec = std.sys.Clock.wall().ns / 1000000000i64
+                    let exp = 0i64
                     if !tok.is_empty() && !std.crypto.ct_eq(tok, access_key) {
-                        let claims: Result<store.FalqTokenClaims, jwt.Error> = try store.verify_falq_jwt(tok, jwt_secret, std.sys.Clock.wall().ns / 1000000000i64)
-                        if claims is .Ok(c) && c.exp > 0i64 {
-                            WsAcceptor.note_jwt_exp(std.text.show(meta.conn_id), c.exp)
-                        }
+                        let claims: Result<store.FalqTokenClaims, jwt.Error> = try store.verify_falq_jwt(tok, jwt_secret, now_sec)
+                        if claims is .Ok(c) { exp = std.num.max(c.exp, 0i64) }
                     }
+                    WsAcceptor.note_client(std.text.show(meta.conn_id), limiter.client_key(req, tok, access_key, jwt_secret, now_sec), exp)
                 }
                 outcome
             }
             _ => http.Exchange.handle(meta, mut req, body)
         }
+    }
+
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        observe_since(m.request_ms, meta.start_ns)
+        http.Exchange.on_send(meta, mut head)
     }
 
     fn on_upgrade(meta: http.RequestMeta, _flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {

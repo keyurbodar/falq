@@ -117,13 +117,13 @@ priv fn is_oauth_callback(req: http.Request) -> bool {
 }
 
 /// Lets [[is_oauth_callback]] requests past the bearer check of the exchange below, still rate limited.
-pub layer OAuthCallbackGate(limiter: std.sync.Shared<std.sync.Mutex<ratelimit.Limiter>>, m: FalqMetrics): http.Exchange needs { http.Exchange, std.sys.Clock } {
+pub layer OAuthCallbackGate(limiter: ClientLimiter, m: FalqMetrics): http.Exchange needs { http.Exchange, std.sys.Clock } {
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
         if !is_oauth_callback(req) {
             return http.Exchange.check_head(meta, req)
         }
         m.requests.inc()
-        if !within_rate(limiter, m) {
+        if !within_rate(limiter, m, limiter.client_key(req, "", "", "", 0i64)) {
             return .Reply(http.Response.error_json(429u16, "rate_limited", "too many requests"))
         }
         .ProceedNoContinue
@@ -371,7 +371,7 @@ priv fn thread_session(fx: FalqRuntime, id: str) -> ThreadSessionReply needs { s
 }
 
 /// Queues a client's turn, or runs it here when the request asks to wait for it.
-priv fn send_from_client(fx: FalqRuntime, id: str, body: SendRequest) -> SendReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpSessions, agent.AcpTerminalBridge, agent.McpTools, WebTools, agent.Embedder } {
+priv fn send_from_client(fx: FalqRuntime, id: str, body: SendRequest, parent: otel.SpanContext) -> SendReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpSessions, agent.AcpTerminalBridge, agent.McpTools, WebTools, agent.Embedder } {
     let turn_id = "turn:${id}:${body.op_id}"
     let harness = resolved_harness(fx, id, body.harness)
     let mode = if body.interaction_mode == agent.MODE_APPROVAL_REQUIRED {
@@ -394,7 +394,7 @@ priv fn send_from_client(fx: FalqRuntime, id: str, body: SendRequest) -> SendRep
             response_schema_json: body.response_schema_json.clone(),
             config_overrides: body.config_overrides.clone(),
         },
-    })
+    }, parent)
     match res {
         .Rejected { error } => return SendReply { ok: false, turn_id: turn_id, harness: harness, error: error.clone() }
         .Duplicate { row } => return SendReply {
@@ -681,7 +681,7 @@ priv fn delivery_event_id(req: http.Request) -> str {
 }
 
 /// Queues the turn a verified delivery asks for.
-priv fn submit_webhook_turn(fx: FalqRuntime, wh: store.WebhookRow, payload: str, event_id: str) -> WebhookTriggerReply needs { std.sys.Fs, std.sys.Clock } {
+priv fn submit_webhook_turn(fx: FalqRuntime, wh: store.WebhookRow, payload: str, event_id: str, parent: otel.SpanContext = otel.SpanContext.invalid()) -> WebhookTriggerReply needs { std.sys.Fs, std.sys.Clock } {
     let prompt = if wh.prompt_template.contains("{{payload}}") {
         wh.prompt_template.replace("{{payload}}", payload)
     } else if wh.prompt_template.is_empty() {
@@ -705,7 +705,7 @@ priv fn submit_webhook_turn(fx: FalqRuntime, wh: store.WebhookRow, payload: str,
             model: thread_model(fx, thread_id),
             interaction_mode: thread_mode(fx, thread_id),
         },
-    })
+    }, parent)
     match res {
         .Queued => WebhookTriggerReply { ok: true, turn_id: turn_id }
         .Duplicate { row } => WebhookTriggerReply { ok: true, turn_id: row.id }
@@ -755,7 +755,7 @@ priv fn accept_delivery(fx: FalqRuntime, id: str, req: http.Request) -> WebhookT
     let payload = std.text.from_utf8_slice(req.body_bytes()) catch {
         std.Malformed { .. } => fail http.Answered { answer: http.Response.error_json(400u16, "bad_request", "payload is not UTF-8") }
     }
-    let reply = submit_webhook_turn(fx, wh, payload, delivery_event_id(req))
+    let reply = submit_webhook_turn(fx, wh, payload, delivery_event_id(req), trace_parent(req.header("traceparent"), req.header("tracestate")))
     if !reply.ok {
         // A 5xx makes the provider deliver again later.
         fail http.Answered { answer: http.Response.error_json(503u16, "not_queued", reply.error) }
@@ -772,23 +772,35 @@ priv fn recent_traces(fx: FalqRuntime) -> Vec<TraceSpan> needs { std.sys.Fs } {
             (try s.list_trace_spans(100i64)).ok()
         })
     }
-    if persisted is .Some(rows) && !rows.is_empty() {
-        let out: Vec<TraceSpan> = Vec.with_capacity(rows.len())
-        for r in rows {
-            out.push(TraceSpan {
-                trace_id: r.trace_id.clone(),
-                span_id: r.span_id.clone(),
-                name: r.name.clone(),
-                thread_id: r.thread_id.clone(),
-                status: r.status.clone(),
-                start_ns: r.start_ns,
-                duration_ns: r.duration_ns,
-                error: r.error.clone(),
-            })
-        }
-        return out
+    let rows = if persisted is .Some(kept) && !kept.is_empty() { kept } else { fx.telemetry.recent_spans(100u64) }
+    let out: Vec<TraceSpan> = Vec.with_capacity(rows.len())
+    for r in move rows {
+        out.push(TraceSpan {
+            trace_id: r.trace_id,
+            span_id: r.span_id,
+            name: r.name,
+            thread_id: r.thread_id,
+            status: r.status,
+            start_ns: r.start_ns,
+            duration_ns: r.duration_ns,
+            error: r.error,
+        })
     }
-    std.sync.Shared.with_mutex<TraceStore, Vec<TraceSpan>>(fx.traces, { mut ts =>
-        ts.recent(100u64)
-    })
+    out
+}
+
+/// Draws a Mermaid diagram as a standalone SVG, or says where its source is wrong.
+priv fn draw_mermaid(diagram: str) -> Result<MermaidReply, str> {
+    match (try mermaid.render_svg(diagram, mermaid.Style.light())) {
+        .Ok(svg) => .Ok(MermaidReply { ok: true, svg: svg })
+        .Err(e) => {
+            let why = match e {
+                .Empty => "the diagram is empty"
+                .UnsupportedDiagram { header, .. } => "unsupported diagram type '${header}'"
+                .Syntax { message, .. } => message.clone()
+                .LimitExceeded { limit, .. } => "the diagram exceeds a limit of ${limit}"
+            }
+            .Err("line ${e.line()}, column ${e.col()}: ${why}")
+        }
+    }
 }

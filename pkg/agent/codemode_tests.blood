@@ -58,7 +58,17 @@ test "a dag refuses cycles and unknown dependencies, and stops when the turn is 
         CodemodeDagStep { id: "z", tool: "echo" },
     ]
     let looped: Result<Vec<Vec<u64>>, ToolError> = try codemode_dag_waves(cycle)
-    assert looped is .Err(e) && e.message.contains("cycle") && e.message.contains("x, y")
+    assert looped is .Err(e) && e.message.contains("dependency cycle among steps: x, y (found at '")
+    // Steps that only wait on a cycle, or feed it, are not blamed for it.
+    let around: Vec<CodemodeDagStep> = [
+        CodemodeDagStep { id: "before", tool: "echo" },
+        CodemodeDagStep { id: "p", tool: "echo", depends_on: ["r", "before"] },
+        CodemodeDagStep { id: "q", tool: "echo", depends_on: ["p"] },
+        CodemodeDagStep { id: "r", tool: "echo", depends_on: ["q"] },
+        CodemodeDagStep { id: "after", tool: "echo", depends_on: ["r"] },
+    ]
+    let ring: Result<Vec<Vec<u64>>, ToolError> = try codemode_dag_waves(around)
+    assert ring is .Err(e) && e.message.contains("among steps: p, q, r (")
     let lone: Vec<CodemodeDagStep> = [CodemodeDagStep { id: "x", tool: "echo", depends_on: ["nope"] }]
     let unknown: Result<Vec<Vec<u64>>, ToolError> = try codemode_dag_waves(lone)
     assert unknown is .Err(e) && e.message.contains("unknown step 'nope'")

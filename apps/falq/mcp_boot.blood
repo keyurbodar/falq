@@ -50,14 +50,16 @@ priv fn calling_turn(fx: FalqRuntime) -> Option<(str, str)> {
 /// Reads configured MCP servers from user-global (`~/.falq/mcp.json`) and explicit `path`.
 /// Workspace-local `.mcp.json` / `.falq/mcp.json` are only loaded when `FALQ_TRUST_WORKSPACE_MCP=1`
 /// so untrusted cloned repositories cannot spawn commands or read vault secrets automatically.
-pub fn load_mcp_specs(path: str) -> Vec<(str, agent.McpServerSpec)> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+/// Here and below, `logs` keeps what is logged; without it that goes to stderr only.
+pub fn load_mcp_specs(path: str, move logs: Option<FalqLogs> = .None) -> Vec<(str, agent.McpServerSpec)> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    defer { release_logs(move logs) }
     let trust_ws = (std.sys.Env.var("FALQ_TRUST_WORKSPACE_MCP") ?? "") == "1"
     let cwd = if trust_ws { std.sys.Env.var("PWD") ?? "." } else { "" }
     try {
         agent.discover_layered_mcp_configs(cwd, path)?
     } catch {
         agent.McpError { message } => {
-            log_mcp(.Warn, "${message}")
+            log_event(logs, .Warn, "falq.mcp", "${message}")
             []
         }
     }
@@ -70,20 +72,22 @@ pub fn connect_mcp_servers(
     db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
     vault_key: [u8],
     fetch: http.ClientFetchConfig,
+    move logs: Option<FalqLogs> = .None,
 ) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns } {
+    defer { release_logs(move logs) }
     let names = std.sync.Shared.with_mutex<agent.McpClientState, Vec<str>>(state, { mut st => st.names() })
     let pruned = std.sync.Shared.with_mutex<store.Store, u64>(db_ref, { mut s =>
         s.prune_mcp_tools_not_in(names.view_of()) ?? 0u64
     })
     if pruned > 0u64 {
-        log_mcp(.Info, "pruned ${pruned} stale mcp tool(s) for removed server(s)")
+        log_event(logs, .Info, "falq.mcp", "pruned ${pruned} stale mcp tool(s) for removed server(s)")
     }
     provide { agent.VaultSecrets(db_ref, vault_key.to_vec()), http.DnsLookup, http.ClientFetch(fetch), http.Call.FromClient } {
         for name in names {
             let synced: Result<u64, agent.McpError> = try agent.sync_mcp_server(state, db_ref, name)
             match synced {
-                .Ok(n) => log_mcp(.Info, "mcp server '${name}' connected with ${n} tool(s)")
-                .Err(e) => log_mcp(.Warn, "mcp server '${name}' failed: ${e.message}")
+                .Ok(n) => log_event(logs, .Info, "falq.mcp", "mcp server '${name}' connected with ${n} tool(s)")
+                .Err(e) => log_event(logs, .Warn, "falq.mcp", "mcp server '${name}' failed: ${e.message}")
             }
         }
     }
@@ -111,8 +115,9 @@ pub fn reload_mcp_config(
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
     vault_key: [u8],
     fetch: http.ClientFetchConfig,
+    logs: Option<FalqLogs>,
 ) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, http.SseHub, agent.LiveFanout } {
-    let specs = load_mcp_specs(mcp_path)
+    let specs = load_mcp_specs(mcp_path, share_logs(logs))
     let (to_sync, all_names) = agent.reload_mcp_servers(state, specs)
     let pruned = std.sync.Shared.with_mutex<store.Store, u64>(db_ref, { mut s =>
         s.prune_mcp_tools_not_in(all_names.view_of()) ?? 0u64
@@ -124,9 +129,9 @@ pub fn reload_mcp_config(
             match synced {
                 .Ok(n) => {
                     synced_count += 1u64
-                    log_mcp(.Info, "reloaded mcp server '${name}' with ${n} tool(s)")
+                    log_event(logs, .Info, "falq.mcp", "reloaded mcp server '${name}' with ${n} tool(s)")
                 }
-                .Err(e) => log_mcp(.Warn, "reload mcp server '${name}' failed: ${e.message}")
+                .Err(e) => log_event(logs, .Warn, "falq.mcp", "reload mcp server '${name}' failed: ${e.message}")
             }
         }
     }
@@ -292,10 +297,12 @@ pub fn run_mcp_watcher(
     vault_key: [u8],
     fetch: http.ClientFetchConfig,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    move logs: Option<FalqLogs> = .None,
 ) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, std.os.Libc, http.SseHub, agent.LiveFanout } {
+    defer { release_logs(move logs) }
     watch_files(mcp_config_files(mcp_path), stop) { changed =>
         if changed {
-            let _ = reload_mcp_config(mcp_path, state, db_ref, hub, vault_key, fetch)
+            let _ = reload_mcp_config(mcp_path, state, db_ref, hub, vault_key, fetch, logs)
         }
         let _ = process_mcp_notifications(state, db_ref, hub, vault_key, fetch)
     }
@@ -579,7 +586,9 @@ pub fn run_config_watcher(
         if changed && note_changes(layers.view_of(), mut known) {
             let res = reload_falq_config(fx.config_path, fx.config_shared, fx.hub)
             if !res.ok {
-                log_mcp(.Warn, "config not reloaded: ${res.error}")
+                let logs: Option<FalqLogs> = .Some(fx.telemetry.logs.share())
+                defer { release_logs(move logs) }
+                log_event(logs, .Warn, "falq.config", "config not reloaded: ${res.error}")
             }
         }
         let current = fx.current_config()
@@ -590,10 +599,6 @@ pub fn run_config_watcher(
         }
         listed.sync(fx.model_cache, fx.config_shared)
     }
-}
-
-priv fn log_mcp(level: std.log.Level, msg: str) needs { std.sys.Clock, std.sys.Stdio } {
-    std.sys.Stdio.eprintln(format_structured_log(level, msg, "falq.mcp", std.sys.Clock.wall().ns))
 }
 
 priv fn route_config(providers: [(str, str)]) -> store.Config {

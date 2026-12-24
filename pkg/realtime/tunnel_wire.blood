@@ -1,9 +1,10 @@
 /// Typed frame codec over `TunnelFrame`: multiplexed request/response RPC plus long-lived bidirectional PTY and raw process byte streams.
 ///
-/// PTY and process bytes travel base64-encoded, so chunks that split a UTF-8 sequence or carry raw
-/// control bytes survive the JSON text frames unchanged. A process stream (`proc.*`) is a plain
-/// stdin/stdout/stderr pipe with no terminal in between: no echo, no line discipline, so it can
-/// carry a stdio protocol such as ACP or MCP byte for byte.
+/// A frame is one deterministic CBOR (RFC 8949) array `[version, stream_id, tag, ...fields]`, with the
+/// fields of each tag in the order [[encode_tunnel_cbor]] writes them. PTY and process bytes travel
+/// as native byte strings, so they cross unchanged and unescaped. A process stream (`proc.*`) is a
+/// plain stdin/stdout/stderr pipe with no terminal in between: no echo, no line discipline, so it
+/// can carry a stdio protocol such as ACP or MCP byte for byte.
 namespace realtime
 
 pub const TUNNEL_METHOD_TOOL_EXEC: str = "tool.exec"
@@ -55,6 +56,7 @@ pub struct TunnelProcExit {
     pub reason: str = ""
 }
 
+// WAVE-2-DELETE: part of the JSON codec below.
 /// `proc.stdout` payload: base64 `data`, from stderr when `is_stderr`.
 @derive(std.Json, Eq, Show)
 priv struct TunnelProcOutputWire {
@@ -88,7 +90,189 @@ pub struct TunnelWireError {
     pub message: str
 }
 
+/// First item of every frame. A peer speaking another layout is refused, never misread.
+priv const TUNNEL_WIRE_VERSION: u64 = 1u64
+/// Largest frame the decoder accepts.
+priv const TUNNEL_MAX_FRAME_BYTES: u64 = 16777216u64
+/// Items ahead of a frame's fields: version, stream id and tag.
+priv const TUNNEL_HEAD_ITEMS: u64 = 3u64
+
+priv const TAG_RPC_REQUEST: u64 = 0u64
+priv const TAG_RPC_REPLY: u64 = 1u64
+priv const TAG_PTY_OPEN: u64 = 2u64
+priv const TAG_PTY_INPUT: u64 = 3u64
+priv const TAG_PTY_OUTPUT: u64 = 4u64
+priv const TAG_PTY_RESIZE: u64 = 5u64
+priv const TAG_PTY_SIGNAL: u64 = 6u64
+priv const TAG_PTY_CLOSE: u64 = 7u64
+priv const TAG_PROC_OPEN: u64 = 8u64
+priv const TAG_PROC_STDIN: u64 = 9u64
+priv const TAG_PROC_EOF: u64 = 10u64
+priv const TAG_PROC_STDOUT: u64 = 11u64
+priv const TAG_PROC_KILL: u64 = 12u64
+priv const TAG_PROC_EXIT: u64 = 13u64
+priv const TAG_PING: u64 = 14u64
+priv const TAG_PONG: u64 = 15u64
+
+/// How many fields follow `tag`, or `.None` for a tag this version does not know.
+priv fn tunnel_field_count(tag: u64) -> Option<u64> {
+    match tag {
+        TAG_PROC_EOF | TAG_PING | TAG_PONG => .Some(0u64)
+        TAG_PTY_INPUT | TAG_PTY_OUTPUT | TAG_PTY_SIGNAL | TAG_PTY_CLOSE | TAG_PROC_STDIN | TAG_PROC_KILL => .Some(1u64)
+        TAG_RPC_REQUEST | TAG_PTY_RESIZE | TAG_PROC_STDOUT | TAG_PROC_EXIT => .Some(2u64)
+        TAG_RPC_REPLY | TAG_PTY_OPEN => .Some(3u64)
+        TAG_PROC_OPEN => .Some(4u64)
+        _ => .None
+    }
+}
+
+priv fn tunnel_tag(msg: TunnelMsg) -> u64 {
+    match msg {
+        .RpcRequest { .. } => TAG_RPC_REQUEST
+        .RpcReply { .. } => TAG_RPC_REPLY
+        .PtyOpen { .. } => TAG_PTY_OPEN
+        .PtyInput { .. } => TAG_PTY_INPUT
+        .PtyOutput { .. } => TAG_PTY_OUTPUT
+        .PtyResize { .. } => TAG_PTY_RESIZE
+        .PtySignal { .. } => TAG_PTY_SIGNAL
+        .PtyClose { .. } => TAG_PTY_CLOSE
+        .ProcOpen { .. } => TAG_PROC_OPEN
+        .ProcStdin { .. } => TAG_PROC_STDIN
+        .ProcEof => TAG_PROC_EOF
+        .ProcStdout { .. } => TAG_PROC_STDOUT
+        .ProcKill { .. } => TAG_PROC_KILL
+        .ProcExit { .. } => TAG_PROC_EXIT
+        .Ping => TAG_PING
+        .Pong => TAG_PONG
+    }
+}
+
+priv fn put_texts(mut e: cbor.Encoder, items: Vec<str>) {
+    e.array(items.len())
+    for item in items {
+        e.text(item)
+    }
+}
+
 /// Encodes `msg` for `stream_id`. Heartbeats use the reserved stream `0`.
+pub fn encode_tunnel_cbor(stream_id: u64, msg: TunnelMsg) -> Vec<u8> {
+    let tag = tunnel_tag(msg)
+    let e = cbor.Encoder.new()
+    e.array(TUNNEL_HEAD_ITEMS + (tunnel_field_count(tag) ?? 0u64))
+    e.u64(TUNNEL_WIRE_VERSION)
+    e.u64(stream_id)
+    e.u64(tag)
+    match msg {
+        .RpcRequest { request } => {
+            e.text(request.method)
+            e.text(request.params_json)
+        }
+        .RpcReply { reply } => {
+            e.bool(reply.ok)
+            e.text(reply.result_json)
+            e.text(reply.error)
+        }
+        .PtyOpen { open } => {
+            e.text(open.cwd)
+            e.u64(open.rows)
+            e.u64(open.cols)
+        }
+        .PtyInput { data } | .PtyOutput { data } | .ProcStdin { data } => e.bytes(data.view_of())
+        .PtyResize { size } => {
+            e.u64(size.rows)
+            e.u64(size.cols)
+        }
+        .PtySignal { name } => e.text(name)
+        .PtyClose { reason } | .ProcKill { reason } => e.text(reason)
+        .ProcOpen { open } => {
+            e.text(open.program)
+            put_texts(mut e, open.args)
+            e.text(open.cwd)
+            put_texts(mut e, open.env)
+        }
+        .ProcStdout { data, is_stderr } => {
+            e.bytes(data.view_of())
+            e.bool(is_stderr)
+        }
+        .ProcExit { exit } => {
+            e.i64(exit.code)
+            e.text(exit.reason)
+        }
+        .ProcEof | .Ping | .Pong => {}
+    }
+    cbor.Encoder.finish(move e)
+}
+
+/// Reads an array header. Indefinite lengths are switched off, so a missing length is malformed too.
+priv fn take_array(mut d: cbor.Decoder, raw: [u8]) -> u64 fails { cbor.Error, TunnelWireError } {
+    d.array(raw)? ?? fail TunnelWireError { message: "tunnel arrays must have a definite length" }
+}
+
+priv fn take_texts(mut d: cbor.Decoder, raw: [u8]) -> Vec<str> fails { cbor.Error, TunnelWireError } {
+    let out: Vec<str> = []
+    for _ in 0u64..take_array(mut d, raw)? {
+        out.push(d.text(raw)?)
+    }
+    out
+}
+
+priv fn take_tunnel_frame(raw: [u8]) -> (u64, TunnelMsg) fails { cbor.Error, TunnelWireError } {
+    let d = cbor.Decoder.new(raw, cbor.Options {
+        max_bytes: TUNNEL_MAX_FRAME_BYTES,
+        max_string_bytes: TUNNEL_MAX_FRAME_BYTES,
+        allow_indefinite: false,
+        require_canonical: true,
+    })?
+    let items = take_array(mut d, raw)?
+    let version = d.u64(raw)?
+    if version != TUNNEL_WIRE_VERSION {
+        fail TunnelWireError { message: "unsupported tunnel wire version: ${version}" }
+    }
+    let stream_id = d.u64(raw)?
+    let tag = d.u64(raw)?
+    let fields = tunnel_field_count(tag) ?? fail TunnelWireError { message: "unknown tunnel frame tag: ${tag}" }
+    if items != TUNNEL_HEAD_ITEMS + fields {
+        fail TunnelWireError { message: "tunnel frame tag ${tag} has the wrong number of fields" }
+    }
+    // Fields are evaluated in the order they are written, which is their order on the wire.
+    let msg: TunnelMsg = match tag {
+        TAG_RPC_REQUEST => .RpcRequest { request: TunnelRpcRequest { method: d.text(raw)?, params_json: d.text(raw)? } }
+        TAG_RPC_REPLY => .RpcReply { reply: TunnelRpcReply { ok: d.bool(raw)?, result_json: d.text(raw)?, error: d.text(raw)? } }
+        TAG_PTY_OPEN => .PtyOpen { open: TunnelPtyOpen { cwd: d.text(raw)?, rows: d.u64(raw)?, cols: d.u64(raw)? } }
+        TAG_PTY_INPUT => .PtyInput { data: d.bytes(raw)? }
+        TAG_PTY_OUTPUT => .PtyOutput { data: d.bytes(raw)? }
+        TAG_PTY_RESIZE => .PtyResize { size: TunnelPtySize { rows: d.u64(raw)?, cols: d.u64(raw)? } }
+        TAG_PTY_SIGNAL => .PtySignal { name: d.text(raw)? }
+        TAG_PTY_CLOSE => .PtyClose { reason: d.text(raw)? }
+        TAG_PROC_OPEN => .ProcOpen {
+            open: TunnelProcOpen { program: d.text(raw)?, args: take_texts(mut d, raw)?, cwd: d.text(raw)?, env: take_texts(mut d, raw)? },
+        }
+        TAG_PROC_STDIN => .ProcStdin { data: d.bytes(raw)? }
+        TAG_PROC_EOF => .ProcEof
+        TAG_PROC_STDOUT => .ProcStdout { data: d.bytes(raw)?, is_stderr: d.bool(raw)? }
+        TAG_PROC_KILL => .ProcKill { reason: d.text(raw)? }
+        TAG_PROC_EXIT => .ProcExit { exit: TunnelProcExit { code: d.i64(raw)?, reason: d.text(raw)? } }
+        TAG_PING => .Ping
+        _ => .Pong
+    }
+    d.expect_end()?
+    (stream_id, msg)
+}
+
+/// Decodes one whole frame. Anything but the exact bytes [[encode_tunnel_cbor]] produces for some
+/// message is refused: every item is read by its expected type, so nesting is bounded by the layout.
+pub fn decode_tunnel_cbor(raw: [u8]) -> (u64, TunnelMsg) fails { TunnelWireError } {
+    try {
+        take_tunnel_frame(raw)?
+    } catch {
+        cbor.Error { at, fault } => fail TunnelWireError { message: "malformed tunnel frame at byte ${at}: ${std.text.show(fault)}" }
+        TunnelWireError { message } => fail TunnelWireError { message: message }
+    }
+}
+
+// WAVE-2-DELETE: the JSON codec from here to the end of the file, once `apps/falq/tunnel_hub.blood`
+// speaks CBOR.
+/// [[encode_tunnel_cbor]] as a JSON text frame.
 pub fn encode_tunnel_msg(stream_id: u64, msg: TunnelMsg) -> str {
     match msg {
         .RpcRequest { request } => encode_tunnel_frame(stream_id, "rpc.request", std.json.encode(request))
@@ -129,6 +313,7 @@ priv fn decode_tunnel_payload<T: std.Json>(kind: str, payload: str) -> T fails {
     }
 }
 
+// WAVE-2-DELETE
 pub fn decode_tunnel_msg(raw: str) -> (u64, TunnelMsg) fails { TunnelWireError } {
     let .Some(frame) = decode_tunnel_frame(raw) else {
         fail TunnelWireError { message: "malformed tunnel frame" }

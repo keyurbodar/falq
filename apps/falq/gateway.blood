@@ -107,10 +107,14 @@ priv fn terminal_authorized(req: http.Request, access_key: str, jwt_secret: str,
     if access_key.is_empty() {
         return true
     }
+    token_authorizes(upgrade_token(req), access_key, jwt_secret, now_sec)
+}
+
+/// The token of an upgrade request, from its headers or else its [[bearer_protocol]].
+priv fn upgrade_token(req: http.Request) -> str {
     let header_token = request_token(req)
     let offered = bearer_protocol(req)
-    let token = if header_token.is_empty() && !offered.is_empty() { offered[WS_BEARER_PROTOCOL.len()..offered.len()].clone() } else { header_token }
-    token_authorizes(token, access_key, jwt_secret, now_sec)
+    if header_token.is_empty() && !offered.is_empty() { offered[WS_BEARER_PROTOCOL.len()..offered.len()].clone() } else { header_token }
 }
 
 priv fn query_value(req: http.Request, key: str) -> str {
@@ -140,7 +144,7 @@ priv fn terminal_target(req: http.Request) -> UpgradeTarget {
 pub layer FalqGateway(
     access_key: str,
     jwt_secret: str,
-    limiter: std.sync.Shared<std.sync.Mutex<ratelimit.Limiter>>,
+    limiter: ClientLimiter,
     m: FalqMetrics,
     db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
     ledger: std.sync.Shared<std.sync.Mutex<UpgradeLedger>>,
@@ -164,16 +168,13 @@ pub layer FalqGateway(
             return http.Exchange.handle(meta, mut req, body)
         }
         m.requests.inc()
-        let now_ns = std.sys.Clock.wall().ns
-        let allowed = std.sync.Shared.with_mutex<ratelimit.Limiter, bool>(limiter, { mut lim => lim.allow(std.num.max<i64>(now_ns, 0i64).to_u64()) })
-        if !allowed {
-            m.rate_limited.inc()
+        let now_sec = std.sys.Clock.wall().ns / 1000000000i64
+        if !within_rate(limiter, m, limiter.client_key(req, upgrade_token(req), access_key, jwt_secret, now_sec)) {
             return .Reply(http.Response.error_json(429u16, "rate_limited", "too many requests"))
         }
         if is_cross_origin(req) {
             return .Reply(cross_origin_refusal())
         }
-        let now_sec = now_ns / 1000000000i64
         let target: UpgradeTarget = if req.route_id == ROUTE_TUNNEL_WS {
             match authorize_node(req, jwt_secret, now_sec) {
                 .Err(refusal) => {

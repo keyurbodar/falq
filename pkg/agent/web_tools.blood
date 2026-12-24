@@ -56,6 +56,36 @@ priv fn web_error(tool: str, message: str) -> ToolError {
 
 // ---- web_fetch ----
 
+/// Address blocks that lead to this machine, a private network or nowhere public.
+priv const RESERVED_NETS: [str; 24] = [
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
+    "192.0.0.0/24", "192.0.2.0/24", "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24",
+    "224.0.0.0/4", "240.0.0.0/4", "::/128", "::1/128", "100::/64", "2001:db8::/32",
+    "fc00::/7", "fe80::/10", "fec0::/10", "ff00::/8", "2001:10::/28", "2001:20::/28",
+]
+
+priv fn reserved_nets() -> trie.IpTable<()> {
+    let table = trie.IpTable.new<()>()
+    for net in RESERVED_NETS {
+        if (try trie.IpNet.parse(net)) is .Ok(n) {
+            let _ = table.insert(n, ())
+        }
+    }
+    table
+}
+
+/// Whether `host` is an address literal in one of [[RESERVED_NETS]].
+priv fn is_reserved_address(host: str) -> bool {
+    let ip: std.sys.IpAddr = if (try std.sys.Ipv4Addr.parse(host)) is .Ok(v4) {
+        .V4(v4)
+    } else if (try std.sys.Ipv6Addr.parse(host)) is .Ok(v6) {
+        .V6(v6)
+    } else {
+        return false
+    }
+    reserved_nets().longest_prefix_view(ip) is .Some(_)
+}
+
 /// Whether `host` names this machine or a private network by its spelling alone. A public name
 /// that resolves to a private address is caught when it is dialed; see `run_web_fetch_pinned`.
 pub fn is_private_web_host(host: str) -> bool {
@@ -71,6 +101,7 @@ pub fn is_private_web_host(host: str) -> bool {
         || h.ends_with(".localhost")
         || h.ends_with(".local")
         || h.ends_with(".internal")
+        || is_reserved_address(h)
         || http.is_private(h)
 }
 
@@ -103,13 +134,39 @@ priv struct WebHop {
     priv truncated: bool
 }
 
-/// One request without following redirects, reading at most `max_bytes` of the body.
+priv fn is_brotli(encoding: str) -> bool {
+    std.text.ascii_lower_str(encoding).trim() == "br"
+}
+
+/// `hop` with a Brotli body unpacked and cut to `max_bytes`.
+priv fn unpack_web_body(move hop: WebHop, max_bytes: u64) -> WebHop fails { ToolError } {
+    if !is_brotli(hop.encoding) {
+        return hop
+    }
+    if hop.truncated {
+        fail web_error(WEB_FETCH_TOOL, "the compressed page is larger than ${WEB_MAX_BODY_BYTES} bytes")
+    }
+    let plain = try {
+        brotli.decompress(hop.body.view_of(), WEB_MAX_BODY_BYTES)?
+    } catch {
+        brotli.Error.OutputTooLarge => fail web_error(WEB_FETCH_TOOL, "the page unpacks to more than ${WEB_MAX_BODY_BYTES} bytes")
+        _ => fail web_error(WEB_FETCH_TOOL, "the page's brotli data is damaged")
+    }
+    hop.truncated = plain.len() > max_bytes
+    plain.truncate(std.num.min(plain.len(), max_bytes))
+    hop.body = std.bytes.Bytes.from_vec(move plain)
+    hop.encoding = ""
+    hop
+}
+
+/// One request without following redirects, reading at most `max_bytes` of the body, or all of a compressed one,
+/// which cannot be unpacked from its start alone.
 priv fn fetch_web_hop(url: str, max_bytes: u64) -> WebHop needs { http.Client } fails { ToolError } {
     let req = try {
         http.ClientRequest.get(url)
             .with_max_response_bytes(WEB_MAX_BODY_BYTES)
             .with_header("accept", "text/html, text/markdown, text/plain, application/json;q=0.9, */*;q=0.5")?
-            .with_header("accept-encoding", "identity")?
+            .with_header("accept-encoding", "br, identity")?
             .with_header("user-agent", WEB_USER_AGENT)?
     } catch {
         _ => fail web_error(WEB_FETCH_TOOL, "could not build the request")
@@ -129,9 +186,10 @@ priv fn fetch_web_hop(url: str, max_bytes: u64) -> WebHop needs { http.Client } 
         if http.is_redirect(status) && !hop.location.is_empty() {
             return hop
         }
+        let cap = if is_brotli(hop.encoding) { WEB_MAX_BODY_BYTES } else { max_bytes }
         while true {
             let chunk = http.Client.read_body(mut body, WEB_READ_CHUNK_BYTES)?
-            let room = max_bytes - hop.body.len()
+            let room = cap - hop.body.len()
             if chunk.data.len() > room {
                 hop.body.push_bytes(chunk.data.view_of()[0u64..room])
                 hop.truncated = true
@@ -239,6 +297,7 @@ pub fn run_web_fetch(req: WebFetchRequest) -> WebFetchResult needs { http.Client
             url = next
             continue
         }
+        hop = unpack_web_body(move hop, max_bytes)?
         let content_type = std.text.ascii_lower_str(hop.content_type)
         let encoding = std.text.ascii_lower_str(hop.encoding).trim()
         if !encoding.is_empty() && encoding != "identity" {

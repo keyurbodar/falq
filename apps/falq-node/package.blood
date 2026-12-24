@@ -9,7 +9,6 @@ Package {
         Dep { name: "schedule", source: .Blood, caps: [.Clock] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "jwt", source: .Blood }
-        Dep { name: "cbor", source: .Blood }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
     ]

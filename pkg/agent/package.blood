@@ -28,8 +28,6 @@ Package {
         Dep { name: "zip", source: .Blood }
         Dep { name: "tar", source: .Blood }
         Dep { name: "brotli", source: .Blood }
-        Dep { name: "trie", source: .Blood }
-        Dep { name: "merkle", source: .Blood }
     ]
     test_deps: [
         Dep { name: "verify", source: .Blood }

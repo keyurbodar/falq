@@ -789,18 +789,10 @@ priv fn recent_traces(fx: FalqRuntime) -> Vec<TraceSpan> needs { std.sys.Fs } {
     out
 }
 
-/// Draws a Mermaid diagram as a standalone SVG, or says where its source is wrong.
+/// Draws a Mermaid diagram as a standalone SVG, or says what is wrong with its source.
 priv fn draw_mermaid(diagram: str) -> Result<MermaidReply, str> {
-    match (try mermaid.render_svg(diagram, mermaid.Style.light())) {
+    match (try agent.render_mermaid_svg(diagram)) {
         .Ok(svg) => .Ok(MermaidReply { ok: true, svg: svg })
-        .Err(e) => {
-            let why = match e {
-                .Empty => "the diagram is empty"
-                .UnsupportedDiagram { header, .. } => "unsupported diagram type '${header}'"
-                .Syntax { message, .. } => message.clone()
-                .LimitExceeded { limit, .. } => "the diagram exceeds a limit of ${limit}"
-            }
-            .Err("line ${e.line()}, column ${e.col()}: ${why}")
-        }
+        .Err(e) => .Err(e.message.clone())
     }
 }

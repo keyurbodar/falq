@@ -208,6 +208,87 @@ test "only trusted proxies are believed about who a request is from" {
     assert none.client_of(["203.0.113.9"]) == "proxied" && none.client_of([]) == "127.0.0.1"
 }
 
+test "an IPv4-mapped IPv6 address counts as the IPv4 address it holds" {
+    for nets in ["127.0.0.1, 10.0.0.0/8", "::ffff:127.0.0.1, ::ffff:10.0.0.0/104"] {
+        let p = TrustedProxies.parse(nets)
+        assert p.invalid.is_empty()
+        assert p.client_of(["203.0.113.5, ::ffff:127.0.0.1"]) == "203.0.113.5"
+        assert p.client_of(["::ffff:203.0.113.5, ::ffff:10.0.0.3"]) == "203.0.113.5"
+        assert p.client_of(["::ffff:203.0.113.6"]) == "203.0.113.6"
+        // An address the block does not hold is a client, and what it claims is not read.
+        assert p.client_of(["1.1.1.1, ::ffff:11.0.0.1"]) == "11.0.0.1"
+    }
+}
+
+/// `GET /x` with `headers`, whose bytes need not be text.
+priv fn raw_request(headers: [u8]) -> http.Request fails { http.Rejected } {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("GET /x HTTP/1.1\r\nHost: h\r\n")
+    rx.push_bytes(headers)
+    rx.push_str("\r\n")
+    let head = http.parse_head(rx.view_of(), rx.len())?
+    http.Request { head: head, body_span: std.bytes.Span { off: 0u32, len: 0u32 }, rx: move rx }
+}
+
+test "bytes that are not UTF-8 in another header do not hide who a request is from" {
+    let l = ClientLimiter.new(1u64, 1u64, "127.0.0.1")?
+    defer { ClientLimiter.close(move l) }
+    let req = raw_request(b"X-Name: caf\xe9\r\nx-forwarded-FOR:  1.1.1.1 \r\nX-Forwarded-Format: 9.9.9.9\r\nX-Forwarded-For: ::ffff:203.0.113.5\r\n")?
+    assert forwarded_for(req) == ["1.1.1.1", "::ffff:203.0.113.5"]
+    let other = raw_request(b"X-Name: caf\xe9\r\nX-Forwarded-For: ::ffff:203.0.113.6\r\n")?
+    let (a, b) = (l.client_key(req, "", "k", "s", 0i64), l.client_key(other, "", "k", "s", 0i64))
+    assert a == "ip@203.0.113.5" && b == "ip@203.0.113.6"
+    assert l.allow(a, 1u64) && !l.allow(a, 1u64) && l.allow(b, 1u64)
+    // Only the address that is itself unreadable is unknown.
+    assert l.client_key(raw_request(b"X-Forwarded-For: \xff\r\n")?, "", "k", "s", 0i64) == "ip@proxied"
+    assert l.client_key(raw_request(b"X-Forwarded-For: \xff\r\nX-Forwarded-For: 203.0.113.7\r\n")?, "", "k", "s", 0i64) == "ip@203.0.113.7"
+    assert forwarded_for(raw_request(b"")?).is_empty()
+}
+
+test "one check of a token says whose limit it is, what it opens and when it ends" {
+    let l = ClientLimiter.new(1u64, 1u64)?
+    defer { ClientLimiter.close(move l) }
+    let req = raw_request(b"")?
+    let user = store.mint_falq_jwt(EDGE_JWT, "alice", "user", 1000i64, 60i64)?
+    let node = store.mint_falq_jwt(EDGE_JWT, "vps", "node", 1000i64, 60i64)?
+    for (token, now, key, authorized, exp) in [
+        (user.clone(), 1000i64, "user:alice", true, 1060i64), (user.clone(), 5000i64, "ip@127.0.0.1", false, 0i64),
+        (node.clone(), 1000i64, "node:vps", false, 1060i64), (EDGE_KEY, 1000i64, "owner@127.0.0.1", true, 0i64),
+        ("guess", 1000i64, "ip@127.0.0.1", false, 0i64), ("", 1000i64, "ip@127.0.0.1", false, 0i64),
+    ] {
+        let auth = l.verify(req, token, EDGE_KEY, EDGE_JWT, now)
+        assert auth.client_key == key && auth.authorized == authorized && auth.jwt_exp == exp
+        assert token_authorizes(token, EDGE_KEY, EDGE_JWT, now) == authorized
+    }
+    assert !l.verify(req, "", "", EDGE_JWT, 1000i64).authorized
+}
+
+/// Starts `turn_id` and says whether it had a parent.
+priv fn take_link(t: FalqTelemetry, turn_id: str) -> bool needs { std.sys.Clock } {
+    t.start_turn(turn_id, "thr").parent_span_id.is_valid()
+}
+
+test "a turn's parent is kept until the turn starts, and only the oldest go when there are too many" {
+    provide { std.sys.Host } {
+        let t = FalqTelemetry.new()?
+        defer { FalqTelemetry.close(move t) }
+        let parent = trace_parent(.Some(REQUEST_PARENT), .None)
+        for i in 0u64..SPAN_RING_CAP + 2u64 { t.link_turn("t${i}", parent, "") }
+        assert !take_link(t, "t0") && !take_link(t, "t1") && take_link(t, "t2") && !take_link(t, "t2")
+        // Out of order, and linked again.
+        assert take_link(t, "t9") && take_link(t, "t5")
+        t.link_turn("t5", parent, "")
+        t.link_turn("t5", parent, "")
+        assert take_link(t, "t5") && !take_link(t, "t5") && take_link(t, "t${SPAN_RING_CAP + 1u64}")
+        for i in 0u64..3u64 * SPAN_RING_CAP {
+            t.link_turn("n${i}", parent, "")
+            assert take_link(t, "n${i}")
+        }
+        let (links, queued) = std.sync.Shared.with_mutex<SpanState, (u64, u64)>(t.spans) { mut st => (st.parents.len(), st.parent_order.len()) }
+        assert links <= SPAN_RING_CAP && queued <= SPAN_RING_CAP
+    }
+}
+
 test "one client at its limit leaves the others alone" {
     let l = ClientLimiter.new(1u64, 2u64)?
     defer { ClientLimiter.close(move l) }
@@ -289,9 +370,9 @@ test "the API limits each client apart, and serves traces, logs, metrics and dia
                 assert drawn.status == 200u16
                 let reply = drawn.json<MermaidReply>()?
                 assert reply.ok && reply.svg.contains("<svg")
-                for bad in ["flowchart TD\n  A[Start --> B", "nonsense", ""] {
+                for (bad, why) in [("flowchart TD\n  A[Start --> B", "line 2"), ("nonsense", "not supported"), ("", "empty")] {
                     let refused = draw(srv, bad)
-                    assert refused.status == 400u16 && (std.text.from_utf8_slice(refused.body.view_of()) ?? "").contains("line ")
+                    assert refused.status == 400u16 && (std.text.from_utf8_slice(refused.body.view_of()) ?? "").contains(why)
                 }
             }
         }
@@ -310,8 +391,9 @@ test "a TLS server starts only with a certificate and key that load and belong t
         std.sys.write_text(key, TEST_KEY)?
         std.sys.write_text(other, TEST_OTHER_KEY)?
         std.sys.write_text(junk, "-----BEGIN CERTIFICATE-----\nnot base64\n")?
+        std.sys.write_text("${td.path()}/huge.pem", "${TEST_CHAIN}${std.text.repeat("\n", MAX_PEM_BYTES)}")?
         load_server_tls_config(cert, key)?.close()
-        for (c, k) in [("cert", "other"), ("junk", "key"), ("cert", "junk"), ("key", "cert"), ("none", "key"), ("cert", "none")] {
+        for (c, k) in [("cert", "other"), ("junk", "key"), ("cert", "junk"), ("key", "cert"), ("none", "key"), ("cert", "none"), ("huge", "key"), ("cert", "huge")] {
             match move (try load_server_tls_config("${td.path()}/${c}.pem", "${td.path()}/${k}.pem")) {
                 .Ok(loaded) => {
                     loaded.close()

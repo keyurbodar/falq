@@ -699,8 +699,15 @@ pub fn route_node_frame(
             }
         }
         .PtyClose { reason } => {
-            if pty_owner(registry, machine_id, generation, stream_id) is .Some(tid) {
-                std.sync.Shared.with_mutex<TunnelRegistry, ()>(registry, { mut r => r.release_stream(machine_id, stream_id) })
+            // One critical section: between two, a new connection could give `stream_id` to another terminal.
+            let closed = std.sync.Shared.with_mutex<TunnelRegistry, Option<str>>(registry, { mut r =>
+                let tid = r.pty_terminal(machine_id, generation, stream_id)
+                if tid is .Some(_) {
+                    r.release_stream(machine_id, stream_id)
+                }
+                tid
+            })
+            if closed is .Some(tid) {
                 std.sync.Shared.with_mutex<agent.TerminalHubState, ()>(terms, { mut st => st.finish_remote(tid, stream_id, reason) })
             }
         }
@@ -714,7 +721,7 @@ pub fn route_node_frame(
         }
         .Ping => {
             let _ = std.sync.Shared.with_mutex<TunnelRegistry, Option<bool>>(registry, { mut r =>
-                r.with_node<bool>(machine_id, { mut h => h.send(0u64, .Pong) })
+                r.with_node<bool>(machine_id, { mut h => h.generation == generation && h.send(0u64, .Pong) })
             })
         }
         .Pong => {}

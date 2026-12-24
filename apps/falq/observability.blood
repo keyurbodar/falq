@@ -281,7 +281,9 @@ priv struct SpanState {
     pub tracer: otel.Tracer
     pub recent: std.VecDeque<otel.SpanData>
     /// Turn id -> the span that asked for the turn, until the turn starts.
-    pub parents: std.VecDeque<(str, otel.SpanContext)>
+    pub parents: Map<str, otel.SpanContext>
+    /// The turns in `parents`, oldest link first, to drop from when it is full. May still name some that started.
+    pub parent_order: std.VecDeque<str>
     /// Thread id -> the span of the turn it is running.
     pub active: Map<str, otel.SpanContext>
 }
@@ -318,7 +320,8 @@ pub fn FalqTelemetry.new(inotify_ready: bool = false, otlp: OtlpSettings = OtlpS
         spans: std.sync.Shared.new_mutex<SpanState>(SpanState {
             tracer: move tracer,
             recent: std.VecDeque.new<otel.SpanData>(),
-            parents: std.VecDeque.new<(str, otel.SpanContext)>(),
+            parents: Map.new(),
+            parent_order: std.VecDeque.new<str>(),
             active: Map.new(),
         }),
         export: move export,
@@ -355,21 +358,28 @@ priv fn wall_u64() -> u64 needs { std.sys.Clock } {
 pub fn FalqTelemetry.link_turn(t: FalqTelemetry, turn_id: str, parent: otel.SpanContext, from_thread: str) {
     std.sync.Shared.with_mutex<SpanState, ()>(t.spans) { mut st =>
         let asked_by = if parent.is_valid() { parent.clone() } else { st.active.get_cloned(from_thread) ?? return }
-        if st.parents.len() >= SPAN_RING_CAP {
-            let _ = st.parents.pop_front()
-        }
-        st.parents.push_back((turn_id.clone(), asked_by))
+        st.remember_parent(turn_id, asked_by)
     }
+}
+
+/// Keeps `parent` for `turn_id`, at the cost of the oldest link once there are [[SPAN_RING_CAP]].
+priv fn SpanState.remember_parent(mut st: SpanState, turn_id: str, parent: otel.SpanContext) {
+    if !st.parents.contains(turn_id) {
+        if st.parent_order.len() >= SPAN_RING_CAP && st.parent_order.pop_front() is .Some(oldest) {
+            let _ = st.parents.remove(oldest)
+        }
+        st.parent_order.push_back(turn_id.clone())
+    }
+    st.parents.insert(turn_id.clone(), parent.clone())
 }
 
 /// Takes the context [[FalqTelemetry.link_turn]] left for `turn_id`.
 priv fn SpanState.take_parent(mut st: SpanState, turn_id: str) -> otel.SpanContext {
-    let found = otel.SpanContext.invalid()
-    let rest: std.VecDeque<(str, otel.SpanContext)> = std.VecDeque.new()
-    while st.parents.pop_front() is .Some((id, ctx)) {
-        if id == turn_id { found = ctx } else { rest.push_back((id, ctx)) }
+    let found = st.parents.remove(turn_id) ?? return otel.SpanContext.invalid()
+    // Turns mostly start in the order they were linked, so this leaves few started ones in the queue.
+    while st.parent_order.front() is .Some(id) && !st.parents.contains(id) {
+        let _ = st.parent_order.pop_front()
     }
-    st.parents = move rest
     found
 }
 

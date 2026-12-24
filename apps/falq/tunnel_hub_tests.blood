@@ -532,3 +532,42 @@ priv fn assembler_code(mut asm: WsAssembler) -> u16 {
     let res: Result<Option<WsInbound>, WsProtocolError> = try asm.next()
     if res is .Err(e) { e.code } else { 0u16 }
 }
+
+/// Attaches a connection of the node `vps` and opens a PTY stream for `terminal` on it: its generation and stream id.
+priv fn attach_pty(
+    registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>,
+    outbox: std.sync.Channel<Vec<u8>>,
+    replies: std.sync.Channel<realtime.TunnelRpcReply>,
+    terminal: str,
+) -> (u64, u64) needs { std.sys.Random } {
+    std.sync.Shared.with_mutex<TunnelRegistry, (u64, u64)>(registry) { mut r =>
+        let (generation, _) = r.attach("vps", outbox.sink()) ?? return (0u64, 0u64)
+        let sid = r.open_call("vps", replies.sink()) ?? return (0u64, 0u64)
+        r.bind_pty("vps", sid, terminal)
+        (generation, sid)
+    }
+}
+
+test "a replaced connection cannot close a stream of the new one, or answer a ping on it" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new()?)
+        defer { std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, { move t => t.close_all() }) }
+        let registry = std.sync.Shared.new_mutex<TunnelRegistry>(TunnelRegistry.new()?)
+        defer { std.sync.Shared.release_mutex<TunnelRegistry>(move registry) }
+        let outbox = std.sync.Channel.new<Vec<u8>>(8u64)
+        defer { std.sync.Channel.release<Vec<u8>>(move outbox) }
+        let replies = std.sync.Channel.new<realtime.TunnelRpcReply>(8u64)
+        defer { std.sync.Channel.release<realtime.TunnelRpcReply>(move replies) }
+        // Both connections give their first stream the same id.
+        let (old, old_sid) = attach_pty(registry, outbox, replies, "t-old")
+        let (new, sid) = attach_pty(registry, outbox, replies, "t-new")
+        assert old != new && old_sid == sid && sid != 0u64
+        let close = realtime.encode_tunnel_cbor(sid, .PtyClose { reason: "bye" })
+        let ping = realtime.encode_tunnel_cbor(0u64, .Ping)
+        assert route_node_frame(registry, terms, "vps", old, close.view_of()) && pty_owner(registry, "vps", new, sid) == .Some("t-new")
+        assert route_node_frame(registry, terms, "vps", old, ping.view_of()) && outbox.try_recv().is_err()
+        assert route_node_frame(registry, terms, "vps", new, ping.view_of()) && outbox.try_recv() is .Ok(pong) && realtime.decode_tunnel_cbor(pong.view_of())? == (0u64, .Pong)
+        assert route_node_frame(registry, terms, "vps", new, close.view_of()) && pty_owner(registry, "vps", new, sid) is .None
+        let _ = std.sync.Shared.with_mutex<TunnelRegistry, Option<Vec<OrphanedPty>>>(registry) { mut r => r.detach("vps", new) }
+    }
+}

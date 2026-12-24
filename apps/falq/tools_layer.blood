@@ -389,13 +389,7 @@ priv fn existing_text(target: WriteTarget, before: Option<str>) -> str fails { a
 
 /// What an edit that turned `before` into `after` broke in the syntax of `path`, by the user's grammars when there is one.
 priv fn syntax_warning(fx: FalqRuntime, path: str, before: str, after: str) -> Option<str> needs { std.sys.Fs } {
-    let home = ""
-    for (key, value) in agent.parse_env_entries(fx.base_child_env.view_of()) {
-        if key == "HOME" {
-            home = value.clone()
-        }
-    }
-    agent.validate_source_syntax(path, after, before, agent.default_grammar_dirs(home).view_of())
+    agent.validate_source_syntax(path, after, before, agent.default_grammar_dirs(fx.home_dir).view_of())
 }
 
 /// The diff from `before` to `after`, with `note` and a warning when the syntax broke.
@@ -812,9 +806,14 @@ priv fn run_script_tool(fx: FalqRuntime, job: agent.TurnJob, is_remote: bool, wo
 
 /// The plugins for work in `cwd`: those of the user's and the directory's `plugin.toml` files, under the stored ones.
 /// A turn in a worktree gets the plugins of the repository, which git does not copy there when they are untracked.
+/// The directory's own run commands from whatever was cloned there, so they load only when the server trusts them.
 priv fn installed_plugins(fx: FalqRuntime, cwd: str) -> Vec<agent.PluginManifest> needs { std.sys.Fs, std.sys.Clock } {
-    let dir = skill_root(fx, cwd)
-    let owner = if worktree_at(dir) is .Some(w) { w.repo } else { dir }
+    let owner = if fx.trust_workspace_plugins {
+        let dir = skill_root(fx, cwd)
+        if worktree_at(dir) is .Some(w) { w.repo } else { dir }
+    } else {
+        ""
+    }
     agent.merge_plugins(discover_plugins_cached(fx.discovery_cache, owner, fx.home_dir).view_of(), stored_plugins(fx.db).view_of())
 }
 
@@ -919,6 +918,9 @@ priv fn tool_payload(job: agent.TurnJob, event: str, call: agent.ToolCall) -> Ho
 priv fn run_before_tool(fx: FalqRuntime, job: agent.TurnJob, plugins: [agent.PluginManifest], work_root: str, call: agent.ToolCall) -> agent.ToolCall needs { std.sys.Fs, std.sys.Process } fails { agent.ToolError } {
     let next = call.clone()
     for p in plugins {
+        if !agent.plugin_subscribes_hook(p, "before:tool") {
+            continue
+        }
         let payload = hook_json(fx, tool_payload(job, "before:tool", next))
         for d in dispatch_hooks(fx, [p.clone()], "before:tool", payload).deliveries {
             if !d.ok {
@@ -945,17 +947,18 @@ priv fn run_before_tool(fx: FalqRuntime, job: agent.TurnJob, plugins: [agent.Plu
 /// Tools that need the server, on top of whichever `ToolRunner` runs the native ones. `job` is the calling
 /// turn and `cwd` the directory whose skills and plugins it uses, empty for the configured default. Plugins can
 /// change or block every call before it runs and hear of it after, and no secret in a reply gets past this layer.
+/// `plugins` are the [[enabled_plugins]] of the turn, found once for all its calls.
 pub layer FalqServerTools(
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
     job: agent.TurnJob,
     is_remote: bool,
     cwd: str,
     work_root: str,
+    plugins: Vec<agent.PluginManifest>,
 ): agent.ToolRunner needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.SseHub, agent.LiveFanout, agent.ToolRunner, agent.McpTools, WebTools, agent.Embedder } {
     fn execute(call: agent.ToolCall) -> str fails { agent.ToolError } {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
-        let plugins = enabled_plugins(fx, cwd)
         let allowed = run_before_tool(fx, job, plugins.view_of(), if is_remote { "" } else { work_root }, call)?
         let span = fx.telemetry.start_tool(job.thread_id, call.name)
         let started_ns = std.sys.Clock.now()

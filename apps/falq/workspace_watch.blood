@@ -148,10 +148,22 @@ priv fn is_covered(st: DiscoveryState, dir: str) -> bool {
     false
 }
 
+priv fn PromptDiscoveryCache.is_fresh(c: PromptDiscoveryCache, e: DiscoveryEntry, home_dir: str, generation: u64, now: u64) -> bool {
+    e.generation == generation && e.home_dir == home_dir && now.saturating_sub(e.loaded_ns) < c.max_age_ns
+}
+
 priv fn PromptDiscoveryCache.lookup(c: PromptDiscoveryCache, dir: str, home_dir: str, generation: u64, now: u64) -> Option<PromptDiscovery> {
     c.state.with { mut st =>
-        if st.entries.get_view(dir) is .Some(e) && e.generation == generation && e.home_dir == home_dir && now.saturating_sub(e.loaded_ns) < c.max_age_ns {
-            .Some(e.found.clone())
+        if st.entries.get_view(dir) is .Some(e) && c.is_fresh(e, home_dir, generation, now) { .Some(e.found.clone()) } else { .None }
+    }
+}
+
+/// [[PromptDiscoveryCache.lookup]] that copies only the plugins, not the prompt texts.
+priv fn PromptDiscoveryCache.lookup_plugins(c: PromptDiscoveryCache, dir: str, home_dir: str, now: u64) -> Option<Vec<agent.PluginManifest>> {
+    let generation = c.current_generation()
+    c.state.with { mut st =>
+        if st.entries.get_view(dir) is .Some(e) && c.is_fresh(e, home_dir, generation, now) {
+            .Some(e.found.plugins.clone())
         } else {
             .None
         }
@@ -200,10 +212,14 @@ priv fn discover_prompt(cache: std.sync.Shared<PromptDiscoveryCache>, cwd: str, 
 /// The `plugins` of [[discover_prompt]], without reading the other files when `cwd` cannot be cached.
 priv fn discover_plugins_cached(cache: std.sync.Shared<PromptDiscoveryCache>, cwd: str, home_dir: str) -> Vec<agent.PluginManifest> needs { std.sys.Fs, std.sys.Clock } {
     let dir = if cwd.is_empty() { "" } else { std.path.normalize(cwd) }
-    if std.sync.Shared.with<PromptDiscoveryCache, bool>(cache, { c => covers_dir(c, dir) }) {
-        return discover_prompt(cache, cwd, home_dir).plugins
+    let now = std.sys.Clock.now()
+    let (cached, covered) = std.sync.Shared.with<PromptDiscoveryCache, (Option<Vec<agent.PluginManifest>>, bool)>(cache) { c =>
+        (c.lookup_plugins(dir, home_dir, now), covers_dir(c, dir))
     }
-    agent.discover_plugins(cwd, home_dir)
+    if cached is .Some(plugins) {
+        return plugins
+    }
+    if covered { discover_prompt(cache, cwd, home_dir).plugins } else { agent.discover_plugins(cwd, home_dir) }
 }
 
 priv struct WatchedRoot {

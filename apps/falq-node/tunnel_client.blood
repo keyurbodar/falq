@@ -668,7 +668,15 @@ priv fn foreign_env_names(env_output: str) -> Vec<str> {
         "COLORTERM", "EDITOR", "VISUAL", "PWD", "OLDPWD", "SHLVL", "_",
     ]
     let out: Vec<str> = []
-    for line in env_output.lines() {
+    for raw_line in env_output.lines() {
+        let trimmed = raw_line.trim()
+        let line = if trimmed.starts_with("$ ") {
+            trimmed[2u64..trimmed.len()].clone()
+        } else if trimmed.starts_with("# ") {
+            trimmed[2u64..trimmed.len()].clone()
+        } else {
+            trimmed
+        }
         let at = line.find("=") ?? 0u64
         if at > 0u64 && !known.contains(line[0u64..at]) {
             out.push(line[0u64..at].clone())

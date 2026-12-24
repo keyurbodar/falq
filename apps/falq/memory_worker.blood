@@ -83,23 +83,26 @@ pub fn index_memory_record(
     saved
 }
 
-/// Runs hybrid BM25 + in-RAM `VectorCache` RRF recall for `query`.
-pub fn recall_memory_hybrid(
-    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+priv fn search_store_lexical(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>, query: str, limit: i64) -> Vec<store.ArchivalMemoryRow> needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex<store.Store, Vec<store.ArchivalMemoryRow>>(db_ref, { mut s =>
+        (try s.search_archival_memory(query, limit)).ok() ?? []
+    })
+}
+
+/// Fuses the rows `lexical` finds with the vector hits. No lock is held during embedding or fusion.
+priv fn recall_with(
     vec_cache: std.sync.Shared<std.sync.Mutex<store.VectorCache>>,
     query: str,
     limit: u64,
-) -> Vec<store.HybridHit> needs { std.sys.Fs, agent.Embedder } {
+    lexical: |str, i64| -> Vec<store.ArchivalMemoryRow>,
+) -> Vec<store.HybridHit> needs { agent.Embedder } {
     let q = query.trim()
     if q.is_empty() {
         return []
     }
     let lim = if limit == 0u64 { 10u64 } else { limit }
     let qvec: Vec<f32> = (try agent.Embedder.embed(q)).ok() ?? []
-    // Each lock is held only for its own search; fusion runs with no locks held.
-    let lex_rows = std.sync.Shared.with_mutex<store.Store, Vec<store.ArchivalMemoryRow>>(db_ref, { mut s =>
-        (try s.search_archival_memory(q, (lim * 3u64).to_i64())).ok() ?? []
-    })
+    let lex_rows = lexical(q, (lim * 3u64).to_i64())
     let vec_hits: Vec<store.ScoredVector> = if qvec.is_empty() {
         []
     } else {
@@ -108,6 +111,35 @@ pub fn recall_memory_hybrid(
         })
     }
     store.fuse_rrf_hits(lex_rows.view_of(), vec_hits.view_of(), lim)
+}
+
+/// Runs hybrid FTS5 + in-RAM `VectorCache` RRF recall for `query`, locking the store for the lexical search.
+/// Prefer [[recall_memory_hybrid_with_readers]] where a `ReaderPool` is at hand.
+pub fn recall_memory_hybrid(
+    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    vec_cache: std.sync.Shared<std.sync.Mutex<store.VectorCache>>,
+    query: str,
+    limit: u64,
+) -> Vec<store.HybridHit> needs { std.sys.Fs, agent.Embedder } {
+    recall_with(vec_cache, query, limit) { q, depth => search_store_lexical(db_ref, q, depth) }
+}
+
+/// [[recall_memory_hybrid]] with the lexical search on a WAL reader, so it never waits for the writer. `db_ref`
+/// is locked only when there are no `readers` or the reader's query fails.
+priv fn recall_memory_hybrid_with_readers(
+    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    readers: Option<store.ReaderPool>,
+    vec_cache: std.sync.Shared<std.sync.Mutex<store.VectorCache>>,
+    query: str,
+    limit: u64,
+) -> Vec<store.HybridHit> needs { std.sys.Fs, agent.Embedder } {
+    recall_with(vec_cache, query, limit) { q, depth =>
+        if readers is .Some(rp) && (try rp.search_archival_lexical(q, depth)) is .Ok(rows) {
+            rows
+        } else {
+            search_store_lexical(db_ref, q, depth)
+        }
+    }
 }
 
 priv fn strip_fenced_code(text: str) -> str {
@@ -164,7 +196,68 @@ pub fn distill_episodic_turn(user_prompt: str, assistant_text: str) -> str {
     out[0u64..cut].clone()
 }
 
+/// The model message a session event stands for. A `tool` or `assistant` event whose text is an encoded
+/// `agent.Message` keeps its tool calls and call id; any other event is plain text from its author.
+pub fn session_event_message(ev: store.EventRow) -> agent.Message {
+    if (ev.author == "tool" || ev.author == "assistant") && ev.text.starts_with("{") {
+        if (try std.json.decode<agent.Message>(ev.text)) is .Ok(m) && m.role == ev.author {
+            return m
+        }
+    }
+    agent.Message { role: ev.author.clone(), content: ev.text.clone() }
+}
+
+/// What a compaction works on: `events` are the uncompacted ones and `through_seq` is the `seq` of the newest
+/// one outside the kept tail.
+priv struct CompactionInput {
+    pub prev_summary: str
+    pub events: Vec<store.EventRow>
+    pub raw_chars: u64
+    pub through_seq: i64
+}
+
+/// Reads the uncompacted events of `thread_id`, or `.None` when they are under both limits or all in the tail.
+priv fn load_compaction_input(
+    mut s: store.Store,
+    thread_id: str,
+    min_events: u64,
+    min_chars: u64,
+    keep_tail: u64,
+) -> Option<CompactionInput> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let prev = s.latest_compaction(thread_id)?
+    let after_seq = if prev is .Some(c) { c.through_seq } else { 0i64 }
+    let (events, max_seq) = s.list_events_after_seq(thread_id, after_seq, 250i64)?
+    let raw_chars: u64 = 0u64
+    for ev in events {
+        raw_chars += ev.text.len()
+    }
+    if (events.len() < min_events && raw_chars < min_chars) || events.len() <= keep_tail {
+        return .None
+    }
+    // `seq` counts the events of every thread, so `max_seq - keep_tail` could skip events of this thread that
+    // are not in the summary. Search for the smallest `seq` with at most `keep_tail` events after it.
+    let lo = after_seq
+    let hi = max_seq
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2i64
+        let (newer, _top) = s.list_events_after_seq(thread_id, mid, keep_tail.to_i64() + 1i64)?
+        if newer.len() <= keep_tail {
+            hi = mid
+        } else {
+            lo = mid + 1i64
+        }
+    }
+    .Some(CompactionInput {
+        prev_summary: if prev is .Some(c) { c.summary_text.clone() } else { "" },
+        events: events,
+        raw_chars: raw_chars,
+        through_seq: lo,
+    })
+}
+
 /// Runs LLM rolling compaction for `thread_id` when uncompacted events cross `min_events` or `min_chars`.
+/// The events are shaken first: when only their size was over the limit and shaking brings them to three
+/// quarters of it or less, no model is called. Otherwise the model summarizes the shaken text.
 /// Raw `session_events` are never deleted; only a new `thread_compactions` row is appended.
 pub fn maybe_compact_thread(
     db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
@@ -174,30 +267,26 @@ pub fn maybe_compact_thread(
     min_chars: u64 = COMPACT_MIN_CHARS,
     keep_tail: u64 = COMPACT_KEEP_TAIL,
 ) -> bool needs { std.sys.Fs, agent.Llm } {
-    let (prev_summary, events, max_seq) = std.sync.Shared.with_mutex<store.Store, (str, Vec<store.EventRow>, i64)>(db_ref, { mut s =>
-        let prev = (try s.latest_compaction(thread_id)).ok() ?? .None
-        let after_seq = if prev is .Some(c) { c.through_seq } else { 0i64 }
-        let prev_text = if prev is .Some(c) { c.summary_text.clone() } else { "" }
-        let (evs, top) = (try s.list_events_after_seq(thread_id, after_seq, 250i64)).ok() ?? ([], after_seq)
-        (prev_text, evs, top)
+    let loaded = std.sync.Shared.with_mutex<store.Store, Option<CompactionInput>>(db_ref, { mut s =>
+        (try load_compaction_input(mut s, thread_id, min_events, min_chars, keep_tail)).ok() ?? .None
     })
-    let total_chars: u64 = 0u64
-    for ev in events {
-        total_chars += ev.text.len()
-    }
-    if events.len() < min_events && total_chars < min_chars {
+    let .Some(input) = loaded else { return false }
+    let msgs = [session_event_message(ev) for ev in input.events]
+    let shaken = agent.shake_context(msgs.view_of(), keep_tail)
+    // Too many events still need a summary, because a turn loads only the newest ones.
+    if input.events.len() < min_events && input.raw_chars - shaken.chars_saved <= min_chars / 4u64 * 3u64 {
         return false
     }
-    if events.len() <= keep_tail {
-        return false
-    }
-    let cut = events.len() - keep_tail
-    let transcript = if prev_summary.is_empty() { "" } else { "Prior summary:\n${prev_summary}\n\nNew messages:\n" }
+    let cut = input.events.len() - keep_tail
+    let transcript = if input.prev_summary.is_empty() { "" } else { "Prior summary:\n${input.prev_summary}\n\nNew messages:\n" }
     for i in 0u64..cut {
-        let ev = events[i].clone()
-        transcript.push(ev.author)
+        let m = shaken.messages[i]
+        transcript.push(m.role)
         transcript.push(": ")
-        transcript.push(ev.text)
+        transcript.push(m.content)
+        for tc in m.tool_calls {
+            transcript.push("[called ${tc.name} ${tc.args_json}]")
+        }
         transcript.push("\n")
     }
     let prompt_msgs: Vec<agent.Message> = [agent.Message {
@@ -209,15 +298,11 @@ pub fn maybe_compact_thread(
         .Ok(reply) => if reply.text.trim().is_empty() { "Compacted ${cut} messages." } else { reply.text.trim() }
         .Err(_) => "Compacted ${cut} messages."
     }
-    let through_seq = max_seq - keep_tail.to_i64()
-    if through_seq <= 0i64 {
-        return false
-    }
     std.sync.Shared.with_mutex<store.Store, bool>(db_ref, { mut s =>
         (try s.save_compaction(store.ThreadCompaction {
-            id: "cmp:${thread_id}:${through_seq}",
+            id: "cmp:${thread_id}:${input.through_seq}",
             thread_id: thread_id.clone(),
-            through_seq: through_seq,
+            through_seq: input.through_seq,
             summary_text: summary,
             created_at: now_ms,
         })).is_ok()

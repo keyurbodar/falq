@@ -275,3 +275,131 @@ test "fuse_rrf_hits fuses lexical and vector ranks lock-free and recall_memory_h
         assert recall_memory_hybrid(db, vc, "   ", 3u64).is_empty()
     }
 }
+
+test "recall_memory_hybrid_with_readers answers from the WAL reader pool while the writer lock is held" {
+    provide { std.sys.Host, std.tasks.PoolTasks, TopicEmbedder } {
+        let td = std.r#test.TempDir.with_prefix("falq-mem-readers")?
+        defer { td.close() ?? () }
+        let path = "${td.path()}/mem.db"
+        let db = std.sync.Shared.new_mutex<store.Store>(store.Store.open(path)?)
+        defer { std.sync.Shared.release_mutex_with<store.Store>(move db) { move s => s.close() } }
+        let vc = std.sync.Shared.new_mutex<store.VectorCache>(store.VectorCache.new())
+        defer { std.sync.Shared.release_mutex<store.VectorCache>(move vc) }
+        assert index_memory_record(db, vc, MemoryRecordInput { id: "m1", tags: "auth", content: "Rotate jwt signing keys weekly", created_at: 1i64 })
+        assert index_memory_record(db, vc, MemoryRecordInput { id: "m2", tags: "db", content: "Enable sqlite wal mode", created_at: 2i64 })
+
+        let readers: Option<store.ReaderPool> = .Some(store.ReaderPool.open(path, 2u64)?)
+        defer {
+            if move readers is .Some(rp) {
+                store.ReaderPool.close(move rp)
+            }
+        }
+        // Locking the store again from the task that holds it traps, so this proves recall never locks it.
+        let hits = std.sync.Shared.with_mutex<store.Store, Vec<store.HybridHit>>(db) { mut _s =>
+            recall_memory_hybrid_with_readers(db, readers, vc, "signing keys", 2u64)
+        }
+        assert hits.len() >= 1u64 && hits[0].id == "m1"
+        assert hits == recall_memory_hybrid(db, vc, "signing keys", 2u64)
+
+        let none: Option<store.ReaderPool> = .None
+        let locked = recall_memory_hybrid_with_readers(db, none, vc, "signing keys", 2u64)
+        if move none is .Some(rp) {
+            store.ReaderPool.close(move rp)
+        }
+        assert locked == hits
+    }
+}
+
+/// Records the prompt of every model call.
+priv layer PromptLogLlm(prompts: std.sync.Shared<std.sync.Mutex<Vec<str>>>): agent.Llm {
+    fn complete(_model: str, _system_prompt: str, messages: [agent.Message], _on_delta: agent.LlmDelta -> bool) -> agent.LlmReply fails { agent.LlmError } {
+        std.sync.Shared.with_mutex<Vec<str>, ()>(prompts, { mut v => v.push(messages[0].content.clone()) })
+        agent.LlmReply { text: "the summary", thinking: "", tool_calls: [], usage: agent.TokenUsage {} }
+    }
+}
+
+priv fn add_event(db: std.sync.Shared<std.sync.Mutex<store.Store>>, thread_id: str, id: str, author: str, text: str) -> bool needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex<store.Store, bool>(db) { mut s =>
+        (try s.append_event(store.EventRow { id: id.clone(), thread_id: thread_id.clone(), author: author.clone(), text: text.clone(), created_at: 1i64 })).is_ok()
+    }
+}
+
+/// Records a `read_file` call and its result the way [[session_event_message]] reads them back.
+priv fn add_read(db: std.sync.Shared<std.sync.Mutex<store.Store>>, n: u64, path: str, body: str) -> bool needs { std.sys.Fs } {
+    let call = agent.Message { role: "assistant", content: "", tool_calls: [agent.ToolCall { id: "c${n}", name: "read_file", args_json: "{\"path\":\"${path}\"}" }] }
+    let result = agent.Message { role: "tool", content: body.clone(), tool_call_id: "c${n}", tool_name: "read_file" }
+    add_event(db, "t", "call-${n}", "assistant", std.json.encode(call)) && add_event(db, "t", "res-${n}", "tool", std.json.encode(result))
+}
+
+test "maybe_compact_thread shakes superseded read_file outputs back under budget without any LLM call" {
+    let prompts = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer { std.sync.Shared.release_mutex<Vec<str>>(move prompts) }
+    provide { std.sys.Host, PromptLogLlm(prompts) } {
+        let db = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer { std.sync.Shared.release_mutex_with<store.Store>(move db) { move s => s.close() } }
+        let body = "fn main() { step() } ".repeat(COMPACT_MIN_CHARS / 4u64 / 21u64)
+        assert add_event(db, "t", "u", "user", "fix the build")
+        // Five reads of one file: 125% of the budget raw, 25% once the first four are superseded.
+        for n in 0u64..5u64 {
+            assert add_read(db, n, "src/main.rs", body)
+        }
+        let events = std.sync.Shared.with_mutex<store.Store, Vec<store.EventRow>>(db) { mut s => s.list_events("t", 50i64) ?? [] }
+        let raw: u64 = 0u64
+        for ev in events {
+            raw += ev.text.len()
+        }
+        assert raw >= COMPACT_MIN_CHARS && events.len() < COMPACT_MIN_EVENTS
+        assert !maybe_compact_thread(db, "t", 1i64, COMPACT_MIN_EVENTS, COMPACT_MIN_CHARS, 2u64)
+        let calls = std.sync.Shared.with_mutex<Vec<str>, u64>(prompts) { mut v => v.len() }
+        assert calls == 0u64
+        let saved = std.sync.Shared.with_mutex<store.Store, Option<store.ThreadCompaction>>(db) { mut s => (try s.latest_compaction("t")).ok() ?? .None }
+        assert saved is .None
+
+        // The same thread with as much text that cannot be shaken does need the model, and gets the shaken text.
+        assert add_event(db, "t", "big", "user", "requirement ".repeat(COMPACT_MIN_CHARS / 12u64 + 1u64))
+        assert maybe_compact_thread(db, "t", 2i64, COMPACT_MIN_EVENTS, COMPACT_MIN_CHARS, 2u64)
+        let seen = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(prompts) { mut v => v.clone() }
+        assert seen.len() == 1u64
+        assert seen[0].contains("[superseded read of src/main.rs;") && seen[0].contains("[called read_file")
+        assert seen[0].len() < COMPACT_MIN_CHARS / 2u64
+    }
+}
+
+test "maybe_compact_thread still summarizes a long thread of small events" {
+    let prompts = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer { std.sync.Shared.release_mutex<Vec<str>>(move prompts) }
+    provide { std.sys.Host, PromptLogLlm(prompts) } {
+        let db = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer { std.sync.Shared.release_mutex_with<store.Store>(move db) { move s => s.close() } }
+        // Other threads write between this thread's events, so `seq` numbers are not consecutive within it.
+        for i in 0u64..10u64 {
+            assert add_event(db, "t", "e${i}", "user", "fact-${i}")
+            for k in 0u64..4u64 {
+                assert add_event(db, "other", "o${i}-${k}", "user", "noise")
+            }
+        }
+        assert maybe_compact_thread(db, "t", 1i64, 10u64, COMPACT_MIN_CHARS, 3u64)
+        let seen = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(prompts) { mut v => v.clone() }
+        assert seen.len() == 1u64 && seen[0].contains("fact-6") && !seen[0].contains("fact-7") && !seen[0].contains("noise")
+
+        // Every event is in the summary or in the tail a turn loads after it, never in neither.
+        let tail = std.sync.Shared.with_mutex<store.Store, Vec<store.EventRow>>(db) { mut s =>
+            let cmp = (try s.latest_compaction("t")).ok() ?? .None
+            let after = if cmp is .Some(c) { c.through_seq } else { 0i64 }
+            let (rows, _top) = (try s.list_events_after_seq("t", after, 50i64)).ok() ?? ([], 0i64)
+            rows
+        }
+        assert tail.len() == 3u64 && tail[0].text == "fact-7"
+    }
+}
+
+test "session_event_message keeps encoded tool traffic and leaves other text alone" {
+    let msg = agent.Message { role: "tool", content: "out", tool_call_id: "c1", tool_name: "bash" }
+    let ev = store.EventRow { id: "1", thread_id: "t", author: "tool", text: std.json.encode(msg), created_at: 1i64 }
+    assert session_event_message(ev) == msg
+    // A person who types the same JSON, or text that only looks like it, is quoted as is.
+    let typed = store.EventRow { author: "user", ..ev.clone() }
+    assert session_event_message(typed) == agent.Message { role: "user", content: ev.text.clone() }
+    let odd = store.EventRow { author: "assistant", text: "{not json", ..ev.clone() }
+    assert session_event_message(odd) == agent.Message { role: "assistant", content: "{not json" }
+}

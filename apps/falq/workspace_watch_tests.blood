@@ -102,3 +102,188 @@ test "content-addressed blobs, base64, HMAC-SHA256 webhook verification, and Tra
         assert ts.recent(10u64).len() == 1u64
     }
 }
+
+priv fn put_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.write_atomic(path, std.bytes.of_str(text).view_of())).is_ok()
+}
+
+priv fn cache_generation(cache: std.sync.Shared<PromptDiscoveryCache>) -> u64 {
+    std.sync.Shared.with<PromptDiscoveryCache, u64>(cache) { c => c.generation.load(std.sync.Ordering.Acquire) }
+}
+
+priv fn cache_covers(cache: std.sync.Shared<PromptDiscoveryCache>, dir: str) -> bool {
+    std.sync.Shared.with<PromptDiscoveryCache, bool>(cache) { c => covers_dir(c, dir) }
+}
+
+/// Polls for up to four seconds until the generation passes `past`.
+priv fn await_generation(cache: std.sync.Shared<PromptDiscoveryCache>, past: u64) -> bool needs { std.sys.Clock } {
+    for _ in 0u64..200u64 {
+        if cache_generation(cache) > past {
+            return true
+        }
+        std.sys.Clock.sleep(std.time.millis(20i64))
+    }
+    false
+}
+
+test "is_prompt_input picks the files prompt discovery reads and match_root respects directory boundaries" {
+    for p in ["/AGENTS.md", "/pkg/a/CLAUDE.md", "/.agents/skills/x/SKILL.md", "/.falq/rules/r.txt", "/.falq", "/falq.toml", "/docs/imported.md"] {
+        assert is_prompt_input(p)
+    }
+    for p in ["/src/main.blood", "/falq.toml.bak", "/x.falq/y", "/AGENTS.mdx", ""] {
+        assert !is_prompt_input(p)
+    }
+    let roots: Vec<WatchedRoot> = [
+        WatchedRoot { path: "/w/app", workspace_id: "a", root_id: 1u32 },
+        WatchedRoot { path: "/w/app/nested", workspace_id: "n", root_id: 2u32 },
+    ]
+    assert match_root("/w/app/x", roots.view_of()) == .Some(0u64)
+    assert match_root("/w/app/nested/x", roots.view_of()) == .Some(1u64)
+    assert match_root("/w/app-two/x", roots.view_of()) == .None
+}
+
+test "plan_batch lists a bounded number of changes and asks for a rescan of the rest" {
+    let roots: Vec<WatchedRoot> = [
+        WatchedRoot { path: "/w/.falq/a", workspace_id: "a", root_id: 1u32 },
+        WatchedRoot { path: "/w/b", workspace_id: "b", root_id: 2u32 },
+    ]
+    let batch: Vec<watch.Event> = []
+    for i in 0u64..WATCH_MAX_PUBLISHED + 50u64 {
+        batch.push(watch.Event { path: "/w/.falq/a/f${i}.txt", kind: .Update })
+    }
+    let burst = plan_batch(batch.view_of(), [], roots.view_of())
+    assert burst.events.len() == WATCH_MAX_PUBLISHED + 1u64
+    assert burst.events[WATCH_MAX_PUBLISHED] == WorkspaceChangeEvent { workspace_id: "a", path: "/w/.falq/a", kind: "rescan" }
+    // The root's own location says nothing about the files in it.
+    assert !burst.stale_prompts
+
+    // A prompt file past the limit still counts.
+    batch.push(watch.Event { path: "/w/b/AGENTS.md", kind: .Delete })
+    let late = plan_batch(batch.view_of(), [], roots.view_of())
+    assert late.stale_prompts && late.events.len() == WATCH_MAX_PUBLISHED + 2u64
+
+    // Dropped kernel events may have hidden anything.
+    let dropped = plan_batch([], [watch.Overflow { root_id: 2u32 }], roots.view_of())
+    assert dropped.stale_prompts && dropped.events.len() == 1u64 && dropped.events[0].workspace_id == "b"
+}
+
+test "discover_prompt reads the files once per generation, and only caches watched directories" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-discovery")?
+        defer { td.close() ?? () }
+        let dir = td.path()
+        let _ = std.sys.Fs.make_dir_all("${dir}/.git")?
+        let _ = std.sys.Fs.make_dir_all("${dir}/target/sub")?
+        let _ = std.sys.Fs.make_dir_all("${dir}/.falq/skills/deploy")?
+        assert put_text("${dir}/.falq/skills/deploy/SKILL.md", "---\nname: deploy\ndescription: Ship it\n---\nbody")
+        assert put_text("${dir}/AGENTS.md", "rule one")
+        let cache = PromptDiscoveryCache.new()
+        defer { PromptDiscoveryCache.release(move cache) }
+
+        // Nothing watches the directory yet, so each call reads the files.
+        let first = discover_prompt(cache, dir, "")
+        assert first.instructions == agent.discover_layered_instructions(dir) && first.instructions.contains("rule one")
+        assert first.skills_index.contains("- deploy: Ship it")
+        assert put_text("${dir}/AGENTS.md", "rule two")
+        assert discover_prompt(cache, dir, "").instructions.contains("rule two")
+
+        // With a watcher, the result stays until the generation moves.
+        std.sync.Shared.with<PromptDiscoveryCache, ()>(cache) { c => c.cover(dir) }
+        let held = discover_prompt(cache, dir, "")
+        assert put_text("${dir}/AGENTS.md", "rule three")
+        assert discover_prompt(cache, "${dir}/", "") == held
+        assert discover_prompt(cache, dir, "/another-home").instructions.contains("rule three")
+        std.sync.Shared.with<PromptDiscoveryCache, ()>(cache) { c => c.invalidate() }
+        assert discover_prompt(cache, dir, "").instructions.contains("rule three")
+
+        // The watcher ignores `target`, so a working directory inside it is never cached.
+        assert discover_prompt(cache, "${dir}/target/sub", "").instructions.contains("rule three")
+        assert put_text("${dir}/AGENTS.md", "rule four")
+        assert discover_prompt(cache, "${dir}/target/sub", "").instructions.contains("rule four")
+        assert discover_prompt(cache, dir, "").instructions.contains("rule three")
+
+        // A watcher that stops takes its results with it.
+        std.sync.Shared.with<PromptDiscoveryCache, ()>(cache) { c => c.uncover_all() }
+        assert discover_prompt(cache, dir, "").instructions.contains("rule four")
+
+        let aged = PromptDiscoveryCache.new(0u64)
+        defer { PromptDiscoveryCache.release(move aged) }
+        std.sync.Shared.with<PromptDiscoveryCache, ()>(aged) { c => c.cover(dir) }
+        let _ = discover_prompt(aged, dir, "")
+        assert put_text("${dir}/AGENTS.md", "rule five")
+        assert discover_prompt(aged, dir, "").instructions.contains("rule five")
+    }
+}
+
+test "PromptDiscoveryCache stays within its entry limit" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-discovery-cap")?
+        defer { td.close() ?? () }
+        let cache = PromptDiscoveryCache.new()
+        defer { PromptDiscoveryCache.release(move cache) }
+        std.sync.Shared.with<PromptDiscoveryCache, ()>(cache) { c => c.cover(td.path()) }
+        for i in 0u64..DISCOVERY_MAX_ENTRIES + 5u64 {
+            let _ = discover_prompt(cache, "${td.path()}/d${i}", "")
+        }
+        let held = std.sync.Shared.with<PromptDiscoveryCache, u64>(cache) { c => c.state.with { mut st => st.entries.len() } }
+        assert held == 5u64
+    }
+}
+
+test "run_multi_project_watch_cached invalidates prompts on AGENTS.md, and ignores build noise" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+        let td = std.r#test.TempDir.with_prefix("falq-ws-cache")?
+        defer { td.close() ?? () }
+        let dir = td.path()
+        for d in [".git", "target", "node_modules", ".blood", "src"] {
+            std.sys.Fs.make_dir_all("${dir}/${d}")?
+        }
+        assert put_text("${dir}/AGENTS.md", "before")
+        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("w-cache")?)
+        defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer { std.sync.Shared.release_atomic<bool>(move stop) }
+        let cache = PromptDiscoveryCache.new()
+        defer { PromptDiscoveryCache.release(move cache) }
+
+        let (covered, quiet, moved, fresh) = scope {
+            let t = fork { run_multi_project_watch_cached(shared, dir, hub, stop, cache) }
+            let covered = false
+            for _ in 0u64..200u64 {
+                if cache_covers(cache, dir) {
+                    covered = true
+                    break
+                }
+                std.sys.Clock.sleep(std.time.millis(20i64))
+            }
+            let before = discover_prompt(cache, dir, "")
+            // Prompt file names under ignored directories, and ordinary sources, leave the cache alone.
+            let wrote = before.instructions.contains("before")
+            for d in [".git", "target", "node_modules", ".blood"] {
+                wrote = wrote && put_text("${dir}/${d}/AGENTS.md", "noise")
+            }
+            wrote = wrote && put_text("${dir}/src/seen.txt", "x")
+            std.sys.Clock.sleep(std.time.millis(500i64))
+            let g = cache_generation(cache)
+            let quiet = wrote && g == 0u64
+            let moved = put_text("${dir}/AGENTS.md", "after") && await_generation(cache, g)
+            let fresh = discover_prompt(cache, dir, "").instructions.contains("after")
+            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop, { a => a.store(true, std.sync.Ordering.Release) })
+            std.tasks.Task.join_ok(move t)
+            (covered, quiet, moved, fresh)
+        }
+        assert covered
+        assert quiet
+        assert moved
+        assert fresh
+        // Returning gives up coverage.
+        assert !cache_covers(cache, dir)
+        let caught = std.sync.Shared.with_mutex<agent.EventHubState, agent.Catchup>(hub, { mut st => st.catch_up("workspace:default", 0u64, "") })
+        assert caught.frames.any { f => f.data.contains("/src/seen.txt") }
+        for f in caught.frames {
+            assert !f.data.contains("/target/") && !f.data.contains("/.git/") && !f.data.contains("/node_modules/") && !f.data.contains("/.blood/")
+        }
+    }
+}

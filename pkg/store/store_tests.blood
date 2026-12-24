@@ -133,16 +133,10 @@ test "AES-256-GCM vault round-trip, HS256 JWT mint/verify, and GCRA rate limiter
 }
 
 
-test "sysstats reads Linux /proc, LZ4 compresses/decompresses, and durable_steps memoizes in bsqlite" {
+test "sysstats reads Linux /proc and durable_steps memoizes in bsqlite" {
     provide { std.sys.Host } {
         let st = read_sys_stats()
         assert st.mem_total_kb > 0u64 && st.uptime_sec > 0u64
-
-        let sample = "falq-blood-checkpoint-data-repeated-falq-blood-checkpoint-data-repeated"
-        let comp = compress_text_lz4(sample)?
-        assert comp.len() < sample.len()
-        let back = decompress_text_lz4(comp.view_of(), 1024u64)?
-        assert back == sample
 
         let db = Store.open_memory()?
         defer { db.close() }
@@ -371,5 +365,388 @@ test "native git SCM suite lists branches, log, diffs, worktrees and commits saf
 
         let missing = try git_list_branches(std.path.join(td.path(), "nope"))
         assert missing.is_err()
+    }
+}
+
+test "base64, hex and HMAC-SHA256 match RFC 4648 and RFC 4231 vectors and refuse malformed input" {
+    let plain: Vec<str> = ["", "f", "fo", "foo", "foob", "fooba", "foobar"]
+    let coded: Vec<str> = ["", "Zg==", "Zm8=", "Zm9v", "Zm9vYg==", "Zm9vYmE=", "Zm9vYmFy"]
+    for i in 0u64..plain.len() {
+        assert base64_encode(plain[i]) == coded[i]
+        assert base64_decode(coded[i])? == std.bytes.of_str(plain[i])
+    }
+    let all: Vec<u8> = []
+    for b in 0u64..256u64 {
+        all.push(b.to_u8())
+    }
+    assert base64_decode(base64_encode(all.view_of()))? == all
+    assert hex_to_bytes(bytes_to_hex(all.view_of()))? == all
+    // Wrapped and URL-safe input decodes as it always has.
+    assert base64_decode(" Zm9v\r\nYmFy\t")? == std.bytes.of_str("foobar")
+    assert base64_decode("-_-_")? == base64_decode("+/+/")?
+    for bad in ["Zg", "Zg=", "Z===", "Zm9v!mFy"] {
+        assert (try base64_decode(bad)).is_err()
+    }
+
+    assert bytes_to_hex([0u8, 255u8, 16u8]) == "00ff10"
+    assert hex_to_bytes("00FF10")? == hex_to_bytes("00ff10")?
+    assert (try hex_to_bytes("abc")).is_err() && (try hex_to_bytes("zz")).is_err()
+    assert sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+    assert hmac_sha256_hex("Jefe", "what do ya want for nothing?") == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    let long_key = ""
+    for _ in 0u64..131u64 {
+        long_key.push("k")
+    }
+    assert hmac_sha256_hex(long_key, "x") == "5e7df641fef282dee7244c5dd15b5bd8cf84ca3483ca5685fc31cef5dd361622"
+    let sig = hmac_sha256_hex("s3cret", "body")
+    assert verify_webhook_hmac_sha256("s3cret", "body", sig)
+    assert verify_webhook_hmac_sha256("s3cret", "body", " SHA256=${sig.upper()} ")
+    assert !verify_webhook_hmac_sha256("s3cret", "body2", sig)
+    assert !verify_webhook_hmac_sha256("s3cret", "body", sig[0u64..62u64].clone())
+    assert !verify_webhook_hmac_sha256("s3cret", "body", "sha256=") && !verify_webhook_hmac_sha256("", "body", sig)
+}
+
+fn ids_of(rows: Vec<ArchivalMemoryRow>) -> str {
+    let out = ""
+    for r in rows {
+        out.push(r.id)
+        out.push(" ")
+    }
+    out.trim()
+}
+
+test "archival search takes any punctuation, ranks tags first, and follows updates and deletes" {
+    provide { std.sys.Host } {
+        let db = Store.open_memory()?
+        defer { db.close() }
+        db.archive_memory(ArchivalMemoryRow { id: "dash", content: "Enable foo-bar mode", created_at: 1i64 })?
+        db.archive_memory(ArchivalMemoryRow { id: "path", content: "Look in a/b:c for \"hello\" text", created_at: 2i64 })?
+        db.archive_memory(ArchivalMemoryRow { id: "tag", tags: "deploy", content: "Ship it", created_at: 3i64 })?
+        db.archive_memory(ArchivalMemoryRow { id: "body", content: "We deploy on Friday", created_at: 4i64 })?
+        db.archive_memory(ArchivalMemoryRow { id: "cpp", content: "Written in C++ \u{6771}\u{4eac}\u{306b}\u{884c}\u{304f}", created_at: 5i64 })?
+
+        assert ids_of(db.search_archival_memory("foo-bar", 5i64)?) == "dash"
+        assert ids_of(db.search_archival_memory("\"hello\"", 5i64)?) == "path"
+        assert ids_of(db.search_archival_memory("a/b:c", 5i64)?) == "path"
+        assert ids_of(db.search_archival_memory("how do we (deploy)?", 5i64)?) == "tag body"
+        assert ids_of(db.search_archival_memory("deploy", 1i64)?) == "tag"
+        // Infixes and unspaced scripts are not index tokens; the scan still finds them.
+        assert ids_of(db.search_archival_memory("riday", 5i64)?) == "body"
+        assert ids_of(db.search_archival_memory("\u{4eac}\u{306b}", 5i64)?) == "cpp"
+        assert ids_of(db.search_archival_memory("++", 5i64)?) == "cpp"
+        assert ids_of(db.search_archival_memory("", 2i64)?) == "cpp body"
+        for q in ["\"", "*", "foo*", "NOT", "AND OR", "tags:x", "^a", "(", "NEAR(a b)", "a\0b", "-", "{x}", "'; DROP TABLE threads; --"] {
+            assert (try db.search_archival_memory(q, 5i64)).is_ok()
+        }
+
+        // Storing the same id again replaces its old terms.
+        db.archive_memory(ArchivalMemoryRow { id: "dash", content: "Enable zebra mode", created_at: 9i64 })?
+        assert ids_of(db.search_archival_memory("zebra", 5i64)?) == "dash"
+        assert db.search_archival_memory("foo-bar", 5i64)?.is_empty()
+        let _ = db.db.exec("DELETE FROM archival_memory WHERE id = 'dash'")?
+        assert db.search_archival_memory("zebra", 5i64)?.is_empty()
+    }
+}
+
+test "archival search reaches rows older than the newest 500 and prefers a rare tag among many hits" {
+    provide { std.sys.Host } {
+        let db = Store.open_memory()?
+        defer { db.close() }
+        db.archive_memory(ArchivalMemoryRow { id: "old", content: "needle in the stack", created_at: 1i64 })?
+        db.archive_memory(ArchivalMemoryRow { id: "tagged", tags: "common", content: "first", created_at: 2i64 })?
+        for i in 3i64..=600i64 {
+            db.archive_memory(ArchivalMemoryRow { id: "f${i}", content: "common filler ${i}", created_at: i })?
+        }
+        assert ids_of(db.search_archival_memory("needle", 5i64)?) == "old"
+        // `tagged` is older than every one of the newest 500 `common` rows, yet its tag outranks them.
+        assert ids_of(db.search_archival_memory("common", 2i64)?) == "tagged f600"
+    }
+}
+
+test "a database from before the search index is backfilled once and stays in step across reopens" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-fts-migrate")?
+        defer { td.close() ?? () }
+        let path = "${td.path()}/old.db"
+        {
+            let old = bsqlite.Database.open_rw(path)?
+            defer { old.close() }
+            let _ = old.exec("CREATE TABLE archival_memory (id TEXT PRIMARY KEY, tags TEXT NOT NULL DEFAULT '', content TEXT NOT NULL, created_at INTEGER NOT NULL)")?
+            let _ = old.exec("INSERT INTO archival_memory (id, tags, content, created_at) VALUES ('m1', 'ops', 'rotate the signing keys', 1), ('m2', '', 'enable wal', 2)")?
+        }
+        for round in 0u64..3u64 {
+            let db = Store.open(path)?
+            defer { db.close() }
+            let hits = db.db.query("SELECT rowid FROM archival_memory_fts WHERE archival_memory_fts MATCH '\"rotate\"'")?
+            assert hits.rows.len() == 1u64
+            assert db.db.query("SELECT id FROM archival_memory_fts_docsize")?.rows.len() == 2u64 + round
+            assert ids_of(db.search_archival_memory("signing", 5i64)?) == "m1"
+            db.archive_memory(ArchivalMemoryRow { id: "r${round}", content: "round ${round}", created_at: 10i64 })?
+        }
+    }
+}
+
+fn test_thread(id: str) -> ThreadRow {
+    ThreadRow {
+        id: id.clone(),
+        title: "Thread ${id}",
+        cwd: ".",
+        model: "m",
+        harness: "adk",
+        machine_id: "local",
+        interaction_mode: "default",
+        runtime_mode: "",
+        status: "idle",
+        brief: "",
+        provider_session_ids_json: "{}",
+        created_at: 1i64,
+        updated_at: 1i64,
+    }
+}
+
+fn seed_thread(mut db: Store, id: str, events: u64) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    db.upsert_thread(test_thread(id))?
+    for i in 1u64..=events {
+        db.append_event(EventRow { id: "${id}-${i}", thread_id: id.clone(), author: "user", text: "msg ${i}", created_at: i.to_i64() })?
+    }
+}
+
+test "fork_thread copies history in order past 500 events and a failed fork or todo swap leaves nothing behind" {
+    provide { std.sys.Host } {
+        let db = Store.open_memory()?
+        defer { db.close() }
+        seed_thread(mut db, "src", 520u64)?
+        let forked = db.fork_thread(ForkThreadInput { source_id: "src", new_id: "f1", now_ms: 7i64 })?
+        assert forked is .Some(t) && t.title == "Thread src (fork)" && t.created_at == 7i64
+        assert db.get_thread("f1")? == forked
+        let (rows, _top) = db.list_events_after_seq("f1", 0i64, 500i64)?
+        assert rows.len() == 500u64 && rows[499].text == "msg 520" && rows[499].id == "f1:ev:520" && rows[0].text == "msg 21"
+        assert db.fork_thread(ForkThreadInput { source_id: "nope", new_id: "f2" })? == .None
+
+        // The third copied event collides with this id, after the thread row was already written.
+        db.append_event(EventRow { id: "f3:ev:3", thread_id: "other", author: "user", text: "squatter", created_at: 1i64 })?
+        assert (try db.fork_thread(ForkThreadInput { source_id: "src", new_id: "f3" })).is_err()
+        assert db.get_thread("f3")? == .None && db.list_events("f3", 10i64)?.is_empty()
+        assert !db.db.is_in_transaction()
+
+        let first: Vec<TodoRow> = [TodoRow { thread_id: "src", id: "a", content: "keep me" }]
+        db.replace_todos("src", first.view_of(), 5i64)?
+        let _ = db.db.exec("CREATE TRIGGER refuse_bad BEFORE INSERT ON thread_todos WHEN new.content = 'bad' BEGIN SELECT RAISE(ABORT, 'bad todo'); END")?
+        let next: Vec<TodoRow> = [TodoRow { thread_id: "src", id: "b", content: "good" }, TodoRow { thread_id: "src", id: "c", content: "bad" }]
+        assert (try db.replace_todos("src", next.view_of(), 6i64)).is_err()
+        let kept = db.list_todos("src")?
+        assert kept.len() == 1u64 && kept[0].content == "keep me" && kept[0].status == "pending" && kept[0].updated_at == 5i64
+    }
+}
+
+test "ReaderPool answers every shared query exactly as Store does" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-pool-parity")?
+        defer { td.close() ?? () }
+        let path = "${td.path()}/pool.db"
+        let db = Store.open(path)?
+        defer { db.close() }
+        seed_thread(mut db, "t1", 5u64)?
+        seed_thread(mut db, "t2", 2u64)?
+        db.append_event(EventRow { id: "x", thread_id: "t2", author: "user", text: "find the walrus", created_at: 9i64 })?
+        db.archive_memory(ArchivalMemoryRow { id: "m1", tags: "ops", content: "rotate jwt keys", created_at: 1i64 })?
+        db.archive_memory(ArchivalMemoryRow { id: "m2", content: "keys: foo-bar", created_at: 2i64 })?
+        db.upsert_machine(MachineRow { id: "up", name: "up", endpoint: "http://10.0.0.2" })?
+        db.upsert_machine(MachineRow { id: "off", name: "off", endpoint: "http://10.0.0.3", enabled: false })?
+        db.upsert_machine(MachineRow { id: "bare", name: "bare" })?
+        db.insert_trace_span(TraceSpanRow { trace_id: "tr", span_id: "sp", name: "turn", thread_id: "t1", status: "ok", start_ns: 1i64, duration_ns: 42u64 })?
+
+        let pool = ReaderPool.open(path, 2u64)?
+        defer { pool.close() }
+        for q in ["keys", "foo-bar", "\"jwt\"", "nothing", ""] {
+            assert pool.search_archival_lexical(q, 5i64)? == db.search_archival_memory(q, 5i64)?
+        }
+        assert ids_of(pool.search_archival_lexical("ops keys", 5i64)?) == "m1 m2"
+        assert pool.get_thread("t1")? == db.get_thread("t1")? && pool.get_thread("nope")? == .None
+        assert pool.list_events("t1", 3i64)? == db.list_events("t1", 3i64)?
+        let (tail, top) = pool.list_thread_events("t1", 2i64, 10i64)?
+        let (want, want_top) = db.list_events_after_seq("t1", 2i64, 10i64)?
+        assert tail == want && top == want_top && tail.len() == 3u64 && top == 5i64
+        let (none, same_top) = pool.list_thread_events("t1", 5i64, 10i64)?
+        assert none.is_empty() && same_top == 5i64
+        assert pool.get_machine_endpoint("up")? == .Some("http://10.0.0.2")
+        assert pool.get_machine_endpoint("off")? == .None && pool.get_machine_endpoint("bare")? == .None && pool.get_machine_endpoint("nope")? == .None
+        assert pool.list_machines()? == db.list_machines()? && pool.list_machines()?.len() == 3u64
+        assert pool.list_trace_spans(5i64)? == db.list_trace_spans(5i64)? && pool.list_trace_spans(5i64)?[0].duration_ns == 42u64
+
+        for q in ["walrus", "Thread t", "msg 5", "absent"] {
+            assert pool.search_threads(q, 10i64)? == db.search_threads(q, 10i64)?
+        }
+        let found = pool.search_threads("walrus", 10i64)?
+        assert found.len() == 1u64 && found[0].id == "t2"
+        assert pool.search_threads("msg", 10i64)?.len() == 2u64 && pool.search_threads("absent", 10i64)?.is_empty()
+    }
+}
+
+test "VectorCache keeps its SecureMap index right through eviction and the reseed on warm-up" {
+    provide { std.sys.Host } {
+        let db = Store.open_memory()?
+        defer { db.close() }
+        for i in 0u64..3u64 {
+            db.upsert_memory_vector(VectorRecord { id: "db${i}", content: "db ${i}", vector: [1.0f32, i.to_f32()], created_at: i.to_i64() })?
+        }
+        let vc = VectorCache.new(4u64)
+        vc.upsert(VectorRecord { id: "early", content: "before warm-up", vector: [0.0f32, 1.0f32] })
+        assert !vc.seeded
+        assert vc.warm_from_store(mut db)? == 3u64
+        assert vc.seeded == std.sys.Fs.exists("/proc/sys/kernel/random/uuid")?
+        assert vc.len() == 4u64 && vc.contains("early") && vc.contains("db0") && vc.contains("db2")
+        for i in 0u64..6u64 {
+            vc.upsert(VectorRecord { id: "new${i}", content: "n", vector: [1.0f32, 1.0f32] })
+        }
+        assert vc.len() == 4u64 && !vc.contains("early") && !vc.contains("db2") && !vc.contains("new1") && vc.contains("new2") && vc.contains("new5")
+        vc.upsert(VectorRecord { id: "new3", content: "rewritten", vector: [1.0f32, 0.0f32] })
+        let q: Vec<f32> = [1.0f32, 0.0f32]
+        let top = vc.search(q.view_of(), 1u64)
+        assert vc.len() == 4u64 && top[0].record.content == "rewritten"
+
+        let keyed = VectorCache.with_key(std.crypto.SipKey.random()?, 2u64)
+        for i in 0u64..5u64 {
+            keyed.upsert(VectorRecord { id: "k${i}", content: "k", vector: [1.0f32] })
+        }
+        assert keyed.len() == 2u64 && keyed.contains("k3") && keyed.contains("k4") && !keyed.contains("k0")
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn norm_without_allocating(a: [f32]) -> f32 {
+    f32_norm(a)
+}
+
+test "vector kernels never allocate" {
+    let v: Vec<f32> = []
+    for i in 0u64..133u64 {
+        v.push(if i % 2u64 == 0u64 { 1.0f32 } else { -1.0f32 })
+    }
+    let n = norm_without_allocating(v.view_of())
+    assert n * n > 132.99f32 && n * n < 133.01f32
+}
+
+test "unified_diff keeps every hunk of a large change and is empty for equal input" {
+    let a = ""
+    let b = ""
+    for i in 0u64..400u64 {
+        a.push("line ${i}\n")
+        b.push(if i % 10u64 == 0u64 { "edited ${i}\n" } else { "line ${i}\n" })
+    }
+    let patch = unified_diff(DiffInput { a: a.clone(), b: b.clone(), label_a: "a/x", label_b: "b/x" })
+    assert patch.starts_with("--- a/x\n+++ b/x\n@@ -1,4 +1,4 @@\n-line 0\n+edited 0\n")
+    assert patch.contains("-line 390\n+edited 390\n") && patch.ends_with(" line 393\n")
+    assert unified_diff(DiffInput { a: a.clone(), b: a }) == ""
+}
+
+fn cli_git(dir: str, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Fs } fails { ScmError } {
+    run_git(dir, "test", args)?
+}
+
+test "native branches, log and diff agree with the git CLI, and cases it cannot render go to the CLI" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-scm-parity")?
+        defer { td.close() ?? () }
+        let repo = td.path()
+        scm_test_git(repo, ["init", "--quiet", "--initial-branch=trunk"])?
+        for kv in ["user.name=Zo\u{eb} T", "user.email=z@example.invalid", "commit.gpgsign=false", "diff.renames=true"] {
+            let parts = kv.split("=")
+            scm_test_git(repo, ["config", parts[0].clone(), parts[1].clone()])?
+        }
+        assert git_list_branches(repo)? == [GitBranchInfo { name: "trunk", current: true }]
+
+        std.sys.write_text("${repo}/a.txt", "one\ntwo\nthree\n")?
+        std.sys.write_text("${repo}/gone.txt", "bye\n")?
+        scm_test_git(repo, ["add", "-A"])?
+        assert git_worktree_diff(repo, true)? == cli_git(repo, ["diff", "--cached"])?
+        scm_test_git(repo, ["commit", "--quiet", "--date=2024-02-03T04:05:06-03:30", "-m", "wrapped\nsubject\n\nbody"])?
+        scm_test_git(repo, ["commit", "--quiet", "--allow-empty", "--date=2024-02-03T04:05:06+05:45", "-m", "second"])?
+        let log = git_recent_log(repo)?
+        let want = cli_git(repo, ["log", "--format=%H|%an|%aI|%s"])?.lines()
+        assert log.len() == 2u64
+        for i in 0u64..log.len() {
+            assert "${log[i].hash}|${log[i].author}|${log[i].date}|${log[i].subject}" == want[i]
+        }
+        assert git_list_branches(repo)? == [GitBranchInfo { name: "trunk", current: true }]
+
+        std.sys.write_text("${repo}/a.txt", "one\nTWO\nthree")?
+        std.sys.write_text("${repo}/untracked.txt", "x\n")?
+        let ok = native_diff(repo, false)
+        assert ok is .Some(patch) && patch == cli_git(repo, ["diff"])?
+        assert git_worktree_diff(repo, true)?.is_empty()
+
+        // Staged rename: git reports a rename, `pkg/git` a delete and an add.
+        scm_test_git(repo, ["mv", "gone.txt", "moved.txt"])?
+        assert (native_diff(repo, true)).is_none()
+        assert git_worktree_diff(repo, true)?.contains("rename to moved.txt")
+
+        // A clean filter would make raw bytes look changed.
+        std.sys.write_text("${repo}/.gitattributes", "*.txt filter=lfs\n")?
+        assert (native_diff(repo, false)).is_none()
+        assert git_worktree_diff(repo)? == cli_git(repo, ["diff"])?
+        std.sys.write_text("${repo}/.gitattributes", "* text=auto eol=lf\n")?
+        std.sys.write_text("${repo}/a.txt", "one\r\ntwo\r\nthree\r\n")?
+        assert git_worktree_diff(repo)? == cli_git(repo, ["diff"])?
+    }
+}
+
+/// The pre-FTS recall: fetch the newest 500 rows and lowercase each one.
+fn scan_search(mut db: bsqlite.Database, terms: [str]) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("SELECT id, tags, content, created_at FROM archival_memory ORDER BY created_at DESC LIMIT 500")?
+    let hits: u64 = 0u64
+    for r in rs.rows {
+        if lexical_score(terms, decode_archival_row(r.vals.view_of())) > 0.0 {
+            hits += 1u64
+        }
+    }
+    hits
+}
+
+// Prints timings with `blood test -k "measures" --release --show-output`; asserts only the results.
+test "measures forking 500 events against one commit per event and indexed recall against the scan" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-measure")?
+        defer { td.close() ?? () }
+        let db = Store.open("${td.path()}/m.db")?
+        defer { db.close() }
+        seed_thread(mut db, "src", 500u64)?
+        let t0 = std.perf.now_ns()
+        db.upsert_thread(test_thread("slow"))?
+        let i: u64 = 0u64
+        for ev in db.list_events("src", 500i64)? {
+            i += 1u64
+            db.append_event(EventRow { id: "slow:ev:${i}", thread_id: "slow", author: ev.author.clone(), text: ev.text.clone(), created_at: ev.created_at })?
+        }
+        let t1 = std.perf.now_ns()
+        let _ = db.fork_thread(ForkThreadInput { source_id: "src", new_id: "fast" })?
+        let t2 = std.perf.now_ns()
+        assert db.list_events("fast", 500i64)?.len() == 500u64 && db.list_events("slow", 500i64)?.len() == 500u64
+        std.sys.Stdio.eprintln("fork 500 events: ${(t1 - t0) / 1000u64} us one commit each, ${(t2 - t1) / 1000u64} us in one transaction")
+
+        let _ = db.db.exec("BEGIN IMMEDIATE")?
+        for m in 0u64..2000u64 {
+            db.archive_memory(ArchivalMemoryRow { id: "m${m}", tags: "note", content: "Remembered detail ${m} about the parser, its schema and token${m % 200u64} handling across several releases of the tool", created_at: m.to_i64() })?
+        }
+        let _ = db.db.exec("COMMIT")?
+        for q in ["token77", "parser", "absent"] {
+            let terms = query_terms(q)
+            let s0 = std.perf.now_ns()
+            for _ in 0u64..10u64 {
+                let _ = scan_search(mut db.db, terms.view_of())?
+            }
+            let s1 = std.perf.now_ns()
+            for _ in 0u64..10u64 {
+                let _ = db_fts_candidates(mut db.db, terms.view_of(), 10u64)?
+            }
+            let s2 = std.perf.now_ns()
+            for _ in 0u64..10u64 {
+                let _ = db.search_archival_memory(q, 10i64)?
+            }
+            let s3 = std.perf.now_ns()
+            std.sys.Stdio.eprintln("recall '${q}' over 2000 rows: ${(s1 - s0) / 10_000u64} us scan of newest 500, ${(s2 - s1) / 10_000u64} us index, ${(s3 - s2) / 10_000u64} us whole search")
+        }
+        assert db.search_archival_memory("token77", 20i64)?.len() == 10u64
     }
 }

@@ -63,57 +63,60 @@ pub fn git_summary(dir: str) -> GitSummary needs { std.sys.Fs } fails { git.Erro
 pub fn git_branches(dir: str) -> Vec<GitBranch> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
     let repo = git.open(dir)?
     let current = (git.refs.head_branch(repo)?) ?? ""
-    let refs = git.refs.list_branches(repo)?
-    let out: Vec<GitBranch> = Vec.with_capacity(refs.len())
-    for r in refs {
-        let short = if r.name.starts_with("refs/heads/") {
-            r.name[11u64..r.name.len()].clone()
-        } else {
-            r.name.clone()
-        }
-        out.push(GitBranch {
-            current: short == current,
-            name: short,
-        })
+    let out: Vec<GitBranch> = []
+    for r in git.refs.list_branches(repo)? {
+        let short = short_branch(r.name)
+        out.push(GitBranch { current: short == current, name: short })
     }
     out
 }
 
-pub fn git_log(dir: str, limit: u64) -> Vec<GitCommitItem> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
-    let cap: u64 = if limit == 0u64 || limit > 100u64 { 20u64 } else { limit }
+/// The newest `cap` commits reachable from HEAD; an unborn branch has none.
+priv fn head_commits(dir: str, cap: u64) -> Vec<git.rev.Entry> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
     let repo = git.open(dir)?
-    let obj_store = git.object.Store.open(repo)?
-    let head = git.rev.rev_parse(repo, mut obj_store, "HEAD")?
+    let .Some(head) = git.refs.resolve_head(repo)? else { return [] }
+    let objects = git.object.Store.open(repo)?
     let walk = git.rev.Walk.new(git.rev.WalkOptions { max_count: cap })
     walk.push(head)
-    let entries = walk.walk(mut obj_store)?
-    let out: Vec<GitCommitItem> = Vec.with_capacity(entries.len())
-    for e in entries {
-        let first_line = if (try e.commit.message.find("\n")) is .Ok(nl) {
-            e.commit.message[0u64..nl].clone()
-        } else {
-            e.commit.message.trim()
+    walk.walk(mut objects)?
+}
+
+/// A commit message's first paragraph on one line, as `git log --format=%s` prints it.
+priv fn commit_subject(message: str) -> str {
+    let out = ""
+    for line in message.trim().lines() {
+        let l = line.trim()
+        if l.is_empty() {
+            break
         }
-        out.push(GitCommitItem {
-            oid: std.text.show(e.oid),
-            summary: first_line,
-        })
+        if !out.is_empty() {
+            out.push(" ")
+        }
+        out.push(l)
+    }
+    out
+}
+
+/// An author date in the author's own UTC offset, as `git log --format=%aI` prints it.
+priv fn author_date(sig: git.object.Signature) -> str {
+    let off = sig.tz_offset_min.to_i64()
+    let local = std.time.at_offset(std.time.Timestamp { ns: sig.timestamp * 1_000_000_000i64 }, off * 60i64)
+    let mins = off.abs()
+    let sign = if off < 0i64 { "-" } else { "+" }
+    "${std.time.format_civil(local, "%Y-%m-%dT%H:%M:%S")}${sign}${mins / 600i64}${mins / 60i64 % 10i64}:${mins % 60i64 / 10i64}${mins % 10i64}"
+}
+
+pub fn git_log(dir: str, limit: u64) -> Vec<GitCommitItem> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let cap: u64 = if limit == 0u64 || limit > 100u64 { 20u64 } else { limit }
+    let out: Vec<GitCommitItem> = []
+    for e in head_commits(dir, cap)? {
+        out.push(GitCommitItem { oid: e.oid.to_hex(), summary: commit_subject(e.commit.message) })
     }
     out
 }
 
 pub fn unified_diff(input: DiffInput) -> str {
-    let cap: u64 = input.a.len() + input.b.len() + input.label_a.len() + input.label_b.len() + 256u64
-    let buf: Vec<u8> = Vec.with_capacity(cap)
-    for _ in 0u64..cap {
-        buf.push(0u8)
-    }
-    let n = diff.abi_unified(input.label_a, input.label_b, input.a, input.b, "", "", 3u32, 0u32, mut buf.items.slice_mut(0u64, cap))
-    if n <= 0i64 {
-        return ""
-    }
-    let len = std.num.min(n.to_u64(), cap)
-    std.text.from_utf8_slice(buf.view_of()[0u64..len]) ?? ""
+    std.text.from_utf8_lossy(diff.format_unified(input.a, input.b, input.label_a, input.label_b, 3u64).view_of())
 }
 
 @derive(std.Json, Eq, Show)
@@ -146,8 +149,6 @@ pub struct ScmError {
 
 priv const GIT_TIMEOUT_NS: u64 = 30_000_000_000u64
 priv const GIT_MAX_LOG: u64 = 500u64
-priv const UNIT_SEP: str = "\u{1f}"
-priv const RECORD_SEP: str = "\u{1e}"
 
 /// Runs `git -C dir args...` as a direct argv (no shell) and returns its stdout, failing with git's stderr on a non-zero exit.
 priv fn run_git(dir: str, op: str, args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process } fails { ScmError } {
@@ -189,10 +190,6 @@ priv fn run_git(dir: str, op: str, args: Vec<str>) -> str needs { std.sys.Fs, st
     fail ScmError { op: op.clone(), message: reason }
 }
 
-priv fn has_head(dir: str) -> bool needs { std.sys.Fs, std.sys.Process } {
-    (try run_git(dir, "rev-parse", ["rev-parse", "--verify", "--quiet", "HEAD"])).is_ok()
-}
-
 priv fn short_branch(name: str) -> str {
     if name.starts_with("refs/heads/") {
         name[11u64..name.len()].clone()
@@ -201,58 +198,157 @@ priv fn short_branch(name: str) -> str {
     }
 }
 
-/// Lists local branches with the checked-out one marked `current`.
-pub fn git_list_branches(dir: str) -> Vec<GitBranchInfo> needs { std.sys.Fs, std.sys.Process } fails { ScmError } {
-    let raw = run_git(dir, "branches", ["for-each-ref", "--format=%(HEAD)${UNIT_SEP}%(refname)", "refs/heads/"])?
-    let out: Vec<GitBranchInfo> = []
-    for line in raw.lines() {
-        let parts = line.split(UNIT_SEP)
-        if parts.len() != 2u64 {
-            continue
+priv fn scm_error(op: str, e: git.Error) -> ScmError {
+    ScmError { op: op.clone(), message: std.text.show(e) }
+}
+
+/// Lists local branches with the checked-out one marked `current`; an unborn branch is listed alone.
+pub fn git_list_branches(dir: str) -> Vec<GitBranchInfo> needs { std.sys.Fs } fails { ScmError } {
+    try {
+        let out: Vec<GitBranchInfo> = []
+        for b in git_branches(dir)? {
+            out.push(GitBranchInfo { name: b.name.clone(), current: b.current })
         }
-        out.push(GitBranchInfo { name: short_branch(parts[1]), current: parts[0] == "*" })
-    }
-    if out.is_empty() {
-        let head = run_git(dir, "branches", ["symbolic-ref", "--quiet", "--short", "HEAD"]) ?? ""
-        let name = head.trim()
-        if !name.is_empty() {
-            out.push(GitBranchInfo { name: name, current: true })
+        if out.is_empty() {
+            if git.refs.head_branch(git.open(dir)?)? is .Some(name) {
+                out.push(GitBranchInfo { name: name, current: true })
+            }
         }
+        out
+    } catch {
+        std.sys.IoError { path, .. } => fail ScmError { op: "branches", message: "io error at ${path}" }
+        err => fail scm_error("branches", err)
     }
-    out
 }
 
 /// The newest `limit` commits reachable from HEAD (1..=500, default 20); an unborn branch has none.
-pub fn git_recent_log(dir: str, limit: u64 = 20u64) -> Vec<GitCommitInfo> needs { std.sys.Fs, std.sys.Process } fails { ScmError } {
+pub fn git_recent_log(dir: str, limit: u64 = 20u64) -> Vec<GitCommitInfo> needs { std.sys.Fs } fails { ScmError } {
     let cap: u64 = if limit == 0u64 { 20u64 } else { std.num.min(limit, GIT_MAX_LOG) }
-    if !has_head(dir) {
-        return []
-    }
-    let raw = run_git(dir, "log", ["log", "-n", "${cap}", "--no-color", "--format=%H${UNIT_SEP}%an${UNIT_SEP}%aI${UNIT_SEP}%s${RECORD_SEP}", "HEAD", "--"])?
-    let out: Vec<GitCommitInfo> = []
-    for rec in raw.split(RECORD_SEP) {
-        let parts = rec.trim().split(UNIT_SEP)
-        if parts.len() != 4u64 {
-            continue
+    try {
+        let out: Vec<GitCommitInfo> = []
+        for e in head_commits(dir, cap)? {
+            out.push(GitCommitInfo {
+                hash: e.oid.to_hex(),
+                author: e.commit.author.name.clone(),
+                date: author_date(e.commit.author),
+                subject: commit_subject(e.commit.message),
+            })
         }
-        out.push(GitCommitInfo {
-            hash: parts[0].clone(),
-            author: parts[1].clone(),
-            date: parts[2].clone(),
-            subject: parts[3].clone(),
-        })
+        out
+    } catch {
+        std.sys.IoError { path, .. } => fail ScmError { op: "log", message: "io error at ${path}" }
+        err => fail scm_error("log", err)
     }
-    out
 }
 
 /// Unified diff of unstaged worktree changes, or of the index against HEAD when `staged`.
+/// Rendered in process; a change `pkg/git` would show differently from git goes to the `git` CLI instead.
 pub fn git_worktree_diff(dir: str, staged: bool = false) -> str needs { std.sys.Fs, std.sys.Process } fails { ScmError } {
+    if native_diff(dir, staged) is .Some(patch) {
+        return patch
+    }
     let args: Vec<str> = ["diff", "--no-color", "--no-ext-diff"]
     if staged {
         args.push("--cached")
     }
     args.push("--")
     run_git(dir, "diff", args)?
+}
+
+/// The patch rendered in process, or `.None` when `pkg/git` cannot read the repository or render the change.
+priv fn native_diff(dir: str, staged: bool) -> Option<str> needs { std.sys.Fs } {
+    let patch: Option<Option<str>> = try render_native_diff(dir, staged)
+    patch ?? .None
+}
+
+/// `.None` when only git renders the change right: conflicts, renames, mode or type changes, symlinks,
+/// submodules, names git would quote, and files that a gitattributes or line-ending filter may rewrite.
+priv fn render_native_diff(dir: str, staged: bool) -> Option<str> needs { std.sys.Fs } fails { git.Error, git.index.Error, std.sys.IoError, std.Malformed } {
+    let repo = git.open(dir)?
+    let ix = git.index.read_with(repo.git_dir, git.index.Options.all_with_oids())?
+    if ix.has_conflicts() || ix.has_intent_to_add() || ix.has_gitlinks() {
+        return .None
+    }
+    let objects = git.object.Store.open(repo)?
+    let changes = if staged {
+        let tree: Option<git.Oid> = if git.refs.resolve_head(repo)? is .Some(head) { .Some(objects.peel_to_tree(head)?) } else { .None }
+        git.diff.diff_tree_to_index(mut objects, tree, ix, git.diff.TreeDiffOptions.default())?
+    } else {
+        git.diff.diff_index_to_worktree(repo, ix, git.diff.TreeDiffOptions.default())?
+    }
+    if changes.is_empty() {
+        return .Some("")
+    }
+    if !staged && has_content_filters(repo, ix)? {
+        return .None
+    }
+    let added = false
+    let deleted = false
+    let out = std.bytes.Bytes.new()
+    for c in changes {
+        let both = c.old_mode != 0u32 && c.new_mode != 0u32
+        if (both && c.old_mode != c.new_mode) || !is_plain_mode(c.old_mode) || !is_plain_mode(c.new_mode) || !is_plain_path(c.path) {
+            return .None
+        }
+        added = added || c.old_mode == 0u32
+        deleted = deleted || c.new_mode == 0u32
+        if added && deleted {
+            return .None
+        }
+        let old: Vec<u8> = if c.old_oid is .Some(oid) { objects.read_blob(oid)? } else { [] }
+        let new: Vec<u8> = if c.new_mode == 0u32 {
+            []
+        } else if !staged {
+            std.sys.Fs.read(std.path.join(repo.root, c.path))?
+        } else if c.new_oid is .Some(oid) {
+            objects.read_blob(oid)?
+        } else {
+            []
+        }
+        if !staged && std.bytes.find_byte(new.view_of(), 0u64, new.len(), '\r') < new.len() {
+            return .None
+        }
+        out.push_bytes(git.diff.format_file_patch(c.path, c.old_mode, c.new_mode, c.old_oid, c.new_oid, old.view_of(), new.view_of(), 3u64).view_of())
+    }
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}
+
+/// Absent, or a regular file.
+priv fn is_plain_mode(mode: u32) -> bool {
+    mode == 0u32 || (mode & 0xF000u32) == 0x8000u32
+}
+
+/// False for names git quotes or terminates with a tab in patch headers.
+priv fn is_plain_path(path: str) -> bool {
+    let b: [u8] = path
+    for c in b {
+        if c <= ' ' || c == '"' || c == '\\' || c == 127u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// True when gitattributes may name a filter or line-ending rule that rewrites worktree content.
+priv fn has_content_filters(repo: git.Repo, ix: git.index.Index) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let files: Vec<str> = [std.path.join(repo.common_dir, "info/attributes"), std.path.join(repo.root, ".gitattributes")]
+    for i in 0u64..ix.len() {
+        let .Some(e) = ix.entry(i) else { continue }
+        let p: [u8] = e.path(ix)
+        if std.bytes.ends_with(p, "/.gitattributes") {
+            files.push(std.path.join(repo.root, std.text.from_utf8_lossy(p)))
+        }
+    }
+    for f in files {
+        if !std.sys.Fs.exists(f)? {
+            continue
+        }
+        let text = std.sys.Fs.read_text(f)?
+        if text.contains("filter") || text.contains("eol=crlf") || text.contains("ident") || text.contains("working-tree-encoding") || text.contains("diff") || text.contains("binary") {
+            return true
+        }
+    }
+    false
 }
 
 /// Every worktree of the repository (`git worktree list --porcelain`); a detached HEAD has an empty `branch`.

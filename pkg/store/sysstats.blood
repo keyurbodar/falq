@@ -1,4 +1,4 @@
-/// Pure-Blood Linux `/proc` VPS telemetry (`meminfo`, `loadavg`, `uptime`) replacing `shirou/gopsutil` (~40 µs, zero CGO) + `pkg/lz4` frame compression.
+/// Pure-Blood Linux `/proc` VPS telemetry (`meminfo`, `loadavg`, `uptime`) replacing `shirou/gopsutil` (~40 µs, zero CGO).
 namespace store
 
 @derive(Copy, std.Json, Eq, Show)
@@ -78,14 +78,4 @@ pub fn read_sys_stats() -> SysStats needs { std.sys.Fs } {
         load_1m_x100: load_x100,
         uptime_sec: up_sec,
     }
-}
-
-pub fn compress_text_lz4(text: str) -> Vec<u8> fails { lz4.Error } {
-    let raw = std.bytes.of_str(text)
-    lz4.compress_block(raw.view_of())?
-}
-
-pub fn decompress_text_lz4(compressed: [u8], max_out: u64) -> str fails { lz4.Error } {
-    let out = lz4.decompress_block(compressed, max_out)?
-    std.text.from_utf8_slice(out.view_of()) ?? ""
 }

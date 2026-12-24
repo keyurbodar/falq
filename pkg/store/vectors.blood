@@ -28,7 +28,8 @@ priv struct CachedVector {
 
 pub struct VectorCache {
     priv entries: Vec<CachedVector>
-    priv index: Map<str, u64>
+    priv index: std.SecureMap<str, u64>
+    priv seeded: bool = false
     pub max_entries: u64
     priv evict_cursor: u64 = 0u64
 }
@@ -61,6 +62,8 @@ pub fn decode_f32_le(blob: [u8]) -> Option<Vec<f32>> {
 }
 
 /// Hardware AVX2 FMA `f32x8` dot product (dual 8-wide accumulators = 16 floats/iter) with scalar tail.
+/// Never allocates; the test suite holds it to that, because `@budget` here would stop inlining and make
+/// `VectorCache.search` about twice as slow.
 pub fn dot_f32_unrolled(a: [f32], b: [f32]) -> f32 {
     let n = a.len()
     if n == 0u64 || n != b.len() {
@@ -96,14 +99,49 @@ pub fn f32_norm(a: [f32]) -> f32 {
     std.f32.sqrt(dot_f32_unrolled(a, a))
 }
 
+/// An empty cache whose index key is fixed until [[VectorCache.warm_from_store]] draws a random one.
+/// Construction stays free of effects; use [[VectorCache.with_key]] to choose the key yourself.
 pub fn VectorCache.new(max_entries: u64 = DEFAULT_VECTOR_CACHE_MAX) -> VectorCache {
-    let cap = if max_entries == 0u64 { DEFAULT_VECTOR_CACHE_MAX } else { max_entries }
+    let zero: [u8; 16] = [0u8; 16]
+    let c = VectorCache.with_key(std.crypto.SipKey.from_bytes(zero), max_entries)
+    c.seeded = false
+    c
+}
+
+/// An empty cache indexed under the caller's secret `key`, e.g. `std.crypto.SipKey.random()?`.
+pub fn VectorCache.with_key(key: std.crypto.SipKey, max_entries: u64 = DEFAULT_VECTOR_CACHE_MAX) -> VectorCache {
     VectorCache {
         entries: Vec.with_capacity(64u64),
-        index: Map.new(),
-        max_entries: cap,
-        evict_cursor: 0u64,
+        index: std.SecureMap.with_key(key),
+        seeded: true,
+        max_entries: if max_entries == 0u64 { DEFAULT_VECTOR_CACHE_MAX } else { max_entries },
     }
+}
+
+/// Moves the index to a random key read through `Fs`, the only capability its production caller grants.
+/// Where the kernel offers no such file (not Linux) the fixed key stays.
+priv fn VectorCache.reseed(mut c: VectorCache) needs { std.sys.Fs } {
+    if c.seeded {
+        return
+    }
+    let entropy: Result<str, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.read_text("/proc/sys/kernel/random/uuid")?)
+    } catch {
+        std.sys.IoError { .. } => return
+        std.Malformed { .. } => return
+    }
+    let .Ok(text) = entropy else { return }
+    let digest = std.crypto.sha256(std.bytes.of_str(text).view_of())
+    let key: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        key[i] = digest[i]
+    }
+    let index: std.SecureMap<str, u64> = std.SecureMap.with_key_and_capacity(std.crypto.SipKey.from_bytes(key), c.entries.len())
+    for i in 0u64..c.entries.len() {
+        index.insert(c.entries[i].record.id.clone(), i)
+    }
+    c.index = move index
+    c.seeded = true
 }
 
 pub fn VectorCache.len(c: VectorCache) -> u64 {
@@ -137,12 +175,6 @@ pub fn VectorCache.upsert(mut c: VectorCache, rec: VectorRecord) {
     c.index.insert(rec.id.clone(), pos)
 }
 
-@derive(Copy)
-priv struct VectorIdxScore {
-    pub idx: u64
-    pub score: f64
-}
-
 pub fn VectorCache.search(c: VectorCache, query_vec: [f32], top_k: u64) -> Vec<ScoredVector> {
     if query_vec.len() == 0u64 || c.entries.is_empty() || top_k == 0u64 {
         return []
@@ -153,7 +185,7 @@ pub fn VectorCache.search(c: VectorCache, query_vec: [f32], top_k: u64) -> Vec<S
     }
     let inv_q_norm = 1.0f64 / q_norm.to_f64()
     // Fixed-size top-K selection (O(N * K), zero heap allocations during scan, no O(N log N) sort).
-    let best: Vec<VectorIdxScore> = Vec.with_capacity(top_k)
+    let best: Vec<RankedIdx> = Vec.with_capacity(top_k)
     let min_pos: u64 = 0u64
     let min_score: f64 = 0.0
     for i in 0u64..c.entries.len() {
@@ -167,7 +199,7 @@ pub fn VectorCache.search(c: VectorCache, query_vec: [f32], top_k: u64) -> Vec<S
             continue
         }
         if best.len() < top_k {
-            best.push(VectorIdxScore { idx: i, score: cos })
+            best.push(RankedIdx { idx: i, score: cos })
             if best.len() == top_k {
                 min_pos = 0u64
                 min_score = best[0].score
@@ -179,7 +211,7 @@ pub fn VectorCache.search(c: VectorCache, query_vec: [f32], top_k: u64) -> Vec<S
                 }
             }
         } else if cos > min_score {
-            best[min_pos] = VectorIdxScore { idx: i, score: cos }
+            best[min_pos] = RankedIdx { idx: i, score: cos }
             min_pos = 0u64
             min_score = best[0].score
             for j in 1u64..best.len() {
@@ -190,9 +222,7 @@ pub fn VectorCache.search(c: VectorCache, query_vec: [f32], top_k: u64) -> Vec<S
             }
         }
     }
-    best.sort_by { a, b =>
-        if b.score > a.score { .Greater } else if b.score < a.score { .Less } else { .Equal }
-    }
+    sort_ranked(mut best)
     let out: Vec<ScoredVector> = Vec.with_capacity(best.len())
     for s in best {
         out.push(ScoredVector { record: c.entries[s.idx].record.clone(), score: s.score })
@@ -201,6 +231,7 @@ pub fn VectorCache.search(c: VectorCache, query_vec: [f32], top_k: u64) -> Vec<S
 }
 
 pub fn VectorCache.warm_from_store(mut c: VectorCache, mut s: Store, limit: i64 = 50_000i64) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    c.reseed()
     let rows = s.list_memory_vectors(limit)?
     let count: u64 = 0u64
     for r in rows {

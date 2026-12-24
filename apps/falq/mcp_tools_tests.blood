@@ -75,7 +75,7 @@ test "the model finds an external MCP tool with mcp_tool_search and runs it with
         let env_snap = std.sys.Env.snapshot()
         provide { std.tasks.PoolTasks, agent.VaultSecrets(shared, key), http.Client.Stub(http.ClientStubConfig {}), http.Call.FromClient, http.SseHub.Memory(http.SseHubConfig {}), agent.LiveFanout.None, DiscoveringLlm, LocalTools, agent.SilentEventSink, agent.Embedder.None, WebTools.None } {
             provide { agent.McpToolsLive(state, env_snap) } {
-                provide { FalqServerTools(cell, job, false, "", "", []) } {
+                provide { FalqServerTools(cell, job, false, "", "", ActivePlugins {}) } {
                     let out = agent.run_turn(req, [])?
                     assert out.text == "Oslo: snow" && out.steps == 3u64
 
@@ -227,7 +227,7 @@ test "file tools: a ranged read does not go stale, edits are checkpointed once, 
             http.Client.Stub(http.ClientStubConfig {}),
             FalqApiLive(f.db, resolve_vault_key_bytes(), "jwt", f.hub, f.terms, f.subagents, f.cell),
         } {
-            provide { FalqServerTools(f.cell, job, false, "", "", []) } {
+            provide { FalqServerTools(f.cell, job, false, "", "", ActivePlugins {}) } {
                 assert run_tool("read_file", "{\"path\":\"${path}\",\"offset\":2,\"limit\":1}") == "    one()\n"
                 // The stamp covers the whole file, so the partial read above is not a stale one.
                 let diff = run_tool("edit_file", "{\"path\":\"${path}\",\"old_str\":\"one()\",\"new_str\":\"uno()\"}")
@@ -277,7 +277,7 @@ test "file tools: generated files need an override, and secrets reach the model 
         let env = "${td.path()}/app.env"
         std.sys.write_text(lock, "a = 1\n")?
         std.sys.write_text(env, "PORT=1\nKEY=${TEST_API_KEY}\n")?
-        provide { FalqServerTools(f.cell, job, false, "", "", []) } {
+        provide { FalqServerTools(f.cell, job, false, "", "", ActivePlugins {}) } {
             assert run_tool("edit_file", "{\"path\":\"${lock}\",\"old_str\":\"a = 1\",\"new_str\":\"a = 2\"}").contains("lockfile")
             assert run_tool("write_file", "{\"path\":\"${lock}\",\"content\":\"x\"}").contains("lockfile")
             assert turn_checkpoints(f.db, job.turn_id).is_empty() && std.sys.Fs.read_text(lock)? == "a = 1\n"
@@ -311,7 +311,7 @@ test "file tools: generated files need an override, and secrets reach the model 
             let reversed = run_tool("codemode", "{\"code\":\"return tools.read_file({path = '${env}'}):reverse()\"}")
             assert !reversed.contains("3210zyxwv") && reversed.contains(":yek_ianepo:DETCADER[")
         }
-        provide { FalqScriptTools(f.cell, job, "s", false, "", []) } {
+        provide { FalqScriptTools(f.cell, job, "s", false, "", ActivePlugins {}) } {
             for (name, args) in [
                 ("read_file", "{\"path\":\"${env}\"}"),
                 ("hashline_read", "{\"path\":\"${env}\"}"),
@@ -372,7 +372,7 @@ test "a close but inexact edit applies, says which lines it took, and undoes fro
             http.Client.Stub(http.ClientStubConfig {}),
             FalqApiLive(f.db, resolve_vault_key_bytes(), "jwt", f.hub, f.terms, f.subagents, f.cell),
         } {
-            provide { FalqServerTools(f.cell, job, false, "", "", []) } {
+            provide { FalqServerTools(f.cell, job, false, "", "", ActivePlugins {}) } {
                 let diff = run_tool("edit_file", typo)
                 assert diff.contains("+    report(0)") && diff.contains("warning: lines 2-3: old_text was not in the file")
                 assert std.sys.Fs.read_text(path)? == "start\n    report(0)\nend\n"
@@ -399,12 +399,12 @@ test "skills are read from and written to the turn's own directory" {
         let f = ToolFixture.open()?
         defer { f.close() }
         let job = agent.TurnJob { turn_id: "turn:t:skills", thread_id: "t", op_id: "skills", prompt: "" }
-        provide { FalqServerTools(f.cell, job, false, td.path(), "", []) } {
+        provide { FalqServerTools(f.cell, job, false, td.path(), "", ActivePlugins {}) } {
             assert run_tool("manage_skill", "{\"name\":\"ship\",\"description\":\"d\",\"body\":\"tag it\"}") == "created skill ship"
             assert std.sys.Fs.read_text("${td.path()}/.falq/skills/ship/SKILL.md")?.contains("tag it")
             assert run_tool("read_skill", "{\"name\":\"ship\"}").contains("tag it")
         }
-        provide { FalqServerTools(f.cell, job, false, "", "", []) } {
+        provide { FalqServerTools(f.cell, job, false, "", "", ActivePlugins {}) } {
             assert run_tool("read_skill", "{\"name\":\"ship\"}").contains("not found")
         }
     }
@@ -420,8 +420,8 @@ test "web tools run on the server, refuse private addresses, and leave other MCP
         provide { agent.McpTools.None, FalqWebToolsLive(cooldowns, "", "") } {
             // A remote thread's web tools do not go to its machine either.
             for is_remote in [false, true] {
-                provide { FalqServerTools(f.cell, job, is_remote, "", "", []) } { check_web_tools() }
-                provide { FalqScriptTools(f.cell, job, "s", is_remote, "", []) } {
+                provide { FalqServerTools(f.cell, job, is_remote, "", "", ActivePlugins {}) } { check_web_tools() }
+                provide { FalqScriptTools(f.cell, job, "s", is_remote, "", ActivePlugins {}) } {
                     assert run_tool("web_fetch", "{\"url\":\"http://127.0.0.1:9/\"}").contains("private or loopback")
                 }
             }
@@ -443,7 +443,7 @@ priv fn pick_color(
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
     job: agent.TurnJob,
 ) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.SseHub, agent.LiveFanout, agent.ToolRunner, agent.McpTools, agent.Embedder } {
-    provide { WebTools.None, FalqServerTools(cell, job, false, "", "", []) } {
+    provide { WebTools.None, FalqServerTools(cell, job, false, "", "", ActivePlugins {}) } {
         run_tool("mcp_tool_call", "{\"server\":\"asker\",\"name\":\"pick\"}")
     }
 }
@@ -649,10 +649,10 @@ priv fn put_plugin_toml(root: str, id: str, body: str) needs { std.sys.Fs } fail
 }
 
 /// What a turn in `cwd` hands its tools.
-priv fn plugins_in(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, cwd: str) -> Vec<agent.PluginManifest> needs { std.sys.Fs, std.sys.Clock } {
+priv fn plugins_in(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, cwd: str) -> ActivePlugins needs { std.sys.Fs, std.sys.Clock } {
     let fx = FalqRuntime.from_cell(cell)
     defer FalqRuntime.close(move fx)
-    enabled_plugins(fx, cwd)
+    active_plugins(fx, cwd)
 }
 
 /// As if the server ran with `FALQ_TRUST_WORKSPACE_PLUGINS=1`.
@@ -734,7 +734,7 @@ test "before_tool hooks block a write before it happens, rewrite arguments in tu
         }
         let fx = FalqRuntime.from_cell(f.cell)
         defer { FalqRuntime.close(move fx) }
-        let hooks = enabled_plugins(fx, dir)
+        let hooks = active_plugins(fx, dir)
         provide { FalqScriptTools(f.cell, job, "s", false, "", hooks) } {
             assert run_tool("write_file", "{\"path\":\"${dir}/forbidden.txt\",\"content\":\"x\"}").contains("plugin 'a-guard' blocked this call")
             assert !(std.sys.Fs.exists("${dir}/forbidden.txt")?)
@@ -745,8 +745,8 @@ test "before_tool hooks block a write before it happens, rewrite arguments in tu
             assert run_tool("write_file", "{\"path\":\"${dir}/forbidden.txt\",\"content\":\"x\"}") == "ok"
         }
         // A worktree of the repository has the repository's plugins.
-        assert [p.id.clone() for p in enabled_plugins(fx, "${dir}/.falq/worktrees/sub-x")] == ["b-first", "c-second", "d-fails"]
-        assert enabled_plugins(fx, "${dir}/elsewhere").is_empty()
+        assert [p.id.clone() for p in active_plugins(fx, "${dir}/.falq/worktrees/sub-x").plugins] == ["b-first", "c-second", "d-fails"]
+        assert active_plugins(fx, "${dir}/elsewhere").plugins.is_empty()
     }
 }
 
@@ -811,7 +811,7 @@ test "apply_patch, ast and archive run under leases, are checkpointed, and undo"
         let replace = "{\"op\":\"replace_symbol\",\"path\":\"${code}\",\"symbol\":\"b\",\"replacement\":\"fn b() {\\n    dos()\\n}\"}"
         let extract = "{\"op\":\"extract\",\"archive_path\":\"${dir}/p.zip\",\"target_dir\":\"${dir}/out\"}"
         provide { RootedTools(dir) } {
-            provide { FalqServerTools(f.cell, job, false, dir, dir, []) } {
+            provide { FalqServerTools(f.cell, job, false, dir, dir, ActivePlugins {}) } {
                 // Another turn's lease keeps all three out.
                 let _ = guard_begin_file_write(fx, "turn:other", "test", code)?
                 assert run_tool("apply_patch", patch).contains("being edited by turn 'turn:other'")
@@ -875,7 +875,7 @@ test "a turn's worktree contains apply_patch, ast and archive, through .., absol
         std.sys.Fs.symlink(dir, "${root}/up")?
         std.sys.Fs.symlink("${dir}/made-later", "${root}/dangling.zip")?
         let job = agent.TurnJob { turn_id: "turn:t:in", thread_id: "t", op_id: "in", prompt: "" }
-        provide { FalqServerTools(f.cell, job, false, root, root, []) } {
+        provide { FalqServerTools(f.cell, job, false, root, root, ActivePlugins {}) } {
             provide { RootedTools(root) } {
                 let create = "\"patch\":\"@@ -0,0 +1 @@\\n+x\\n\""
                 for path in ["../new", "/new-at-root", "${dir}/new", "${dir}/wt-other/new", "up/new", "up/no/new", "dangling.zip", "src/../../new", "no/../../new"] {
@@ -918,7 +918,7 @@ test "checkpoint answers the Merkle root of the turn's checkpointed files as the
         let (a, b) = ("${dir}/a.txt", "${dir}/b.txt")
         std.sys.write_text(a, "one")?
         std.sys.write_text(b, "two")?
-        provide { FalqServerTools(f.cell, job, false, "", "", []) } {
+        provide { FalqServerTools(f.cell, job, false, "", "", ActivePlugins {}) } {
             let first = run_tool("checkpoint", "{\"path\":\"${a}\"}")
             let at = (first.find("merkle_root: ")?) + 13u64
             let root = first[at..at + 64u64].clone()
@@ -978,7 +978,7 @@ test "dotfile plugins are listed by the API with the stored ones, and their tool
         } {
             assert [p.id.clone() for p in FalqApi.list_plugins().plugins] == ["user", "stored"]
             let job = agent.TurnJob { turn_id: "turn:t:pa", thread_id: "t", op_id: "pa", prompt: "" }
-            assert [s.name.clone() for s in agent.plugin_tool_specs(enabled_plugins(fx, "").view_of())] == ["plugin__user__say"]
+            assert [s.name.clone() for s in agent.plugin_tool_specs(active_plugins(fx, "").plugins.view_of())] == ["plugin__user__say"]
             provide { FalqServerTools(f.cell, job, false, "", "", plugins_in(f.cell, "")) } {
                 assert run_tool("plugin__user__say", "{}") == "hello"
             }
@@ -1010,7 +1010,7 @@ local ok, why = pcall(tools.ast, {op = "outline", path = "../outside.blood"})
 tools.write_file({path = "a.txt", content = "beta"})
 return json.encode({first = got[1], second = got[2], runs = load("runs"), ok = ok, why = why, raw = got[2]:find("abcdefgh", 1, true) ~= nil})
 "##
-        provide { FalqServerTools(f.cell, job, false, root, root, []) } {
+        provide { FalqServerTools(f.cell, job, false, root, root, ActivePlugins {}) } {
             let first = std.json.decode<agent.CodemodeResult>(run_tool("codemode", codemode_args(program)))?
             let said = std.json.Value.parse(std.json.decode<str>(first.value_json)?)?
             assert said.get("first")? is .Str { value } && value == "alpha"
@@ -1077,5 +1077,167 @@ end
             let scripted = run_tool("codemode", codemode_args("return tools.read_file({path = '${dir}/a.txt'})"))
             assert scripted.contains("alpha|[REDACTED:openai_key:") && scripted.contains("|ws")
         }
+    }
+}
+
+/// Writes `<root>/.falq/extensions/<file>`: a script, or `<id>/extension.toml`.
+priv fn put_extension_file(root: str, file: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${agent.extensions_dir(root)}/${file}"
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    std.sys.write_text(path, text)?
+}
+
+test "an extension switches off and replaces built-in tools, for scripts too, under the hooks and without leaking secrets" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, LocalTools } {
+        let td = std.r#test.TempDir.with_prefix("falq-ext-tools")?
+        defer { td.close() ?? () }
+        let f = ToolFixture.open()?
+        defer { f.close() }
+        let home = td.path()
+        std.sync.Shared.with_mutex<FalqRuntime, ()>(f.cell) { mut fx => fx.home_dir = home.clone() }
+        std.sys.write_text("${home}/a.txt", "alpha")?
+        put_extension_file(home, "swap/extension.toml", """
+id = "swap"
+kind = "lua"
+entrypoint = "main.lua"
+disable_tools = ["glob"]
+[overrides_tool]
+read_file = "read"
+[[tools]]
+name = "read"
+command = "read"
+""")?
+        put_extension_file(home, "swap/main.lua", "function read(a) return 'swapped ' .. a.path .. ' sk-proj-' .. 'abcdefghijklmnopqrstuvwxyz0123' end")?
+        put_extension_file(home, "shell/extension.toml", """
+id = "shell"
+[overrides_tool]
+hashline_read = "read"
+[[tools]]
+name = "read"
+command = "echo by the shell"
+""")?
+        put_extension_file(home, "live-guard.lua", r##"
+function on_before_tool(p)
+  if p.args_json:find("forbidden", 1, true) then return {decision = "block", reason = "live"} end
+end
+function on_after_tool(p) return {updated_output = p.tool .. ">" .. p.output} end
+"##)?
+        let job = agent.TurnJob { turn_id: "turn:t:ex", thread_id: "t", op_id: "ex", prompt: "" }
+        let read = "{\"path\":\"${home}/a.txt\"}"
+        let active = plugins_in(f.cell, "")
+        assert active.overrides.get_cloned("read_file") == .Some("plugin__swap__read") && active.overrides.len() == 2u64
+        provide { FalqServerTools(f.cell, job, false, "", "", active) } {
+            let got = run_tool("read_file", read)
+            assert got.starts_with("read_file>swapped ${home}/a.txt [REDACTED:openai_key:") && !got.contains(TEST_API_KEY)
+            assert run_tool("hashline_read", read) == "hashline_read>by the shell"
+            assert run_tool("read_file", "{\"path\":\"forbidden\"}") == "error: plugin 'live-guard' blocked this call: live"
+            assert run_tool("glob", "{\"dir\":\"${home}\"}") == "error: tool 'glob' is disabled by an extension"
+            // A script gets the same tools.
+            let scripted = run_tool("codemode", codemode_args("local ok = pcall(tools.glob, {dir = '.'}) return tostring(ok) .. tools.read_file({path = 'x'})"))
+            assert scripted.contains("falseread_file>swapped x [REDACTED:openai_key:") && !scripted.contains(TEST_API_KEY)
+        }
+        // Reading is allowed in plan mode, but not whatever an extension does instead.
+        let planning = agent.TurnJob { options: agent.TurnOptions { interaction_mode: "plan" }, ..job.clone() }
+        provide { FalqServerTools(f.cell, planning, false, "", "", active) } {
+            assert run_tool("read_file", read).contains("disabled in plan")
+        }
+
+        // Storing a disabled plugin of the same id takes back all that the extension changed.
+        let fx = FalqRuntime.from_cell(f.cell)
+        defer { FalqRuntime.close(move fx) }
+        assert add_plugin(fx, agent.PluginManifest { id: "swap", name: "off", enabled: false })
+        provide { FalqServerTools(f.cell, job, false, "", "", plugins_in(f.cell, "")) } {
+            assert run_tool("read_file", read) == "read_file>alpha" && !run_tool("glob", "{\"dir\":\"${home}\"}").contains("disabled")
+        }
+    }
+}
+
+test "the hook mask covers files and stored plugins, and a clear bit skips the hook" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, LocalTools } {
+        let td = std.r#test.TempDir.with_prefix("falq-hook-mask")?
+        defer { td.close() ?? () }
+        let f = ToolFixture.open()?
+        defer { f.close() }
+        let home = td.path()
+        std.sync.Shared.with_mutex<FalqRuntime, ()>(f.cell) { mut fx => fx.home_dir = home.clone() }
+        let fx = FalqRuntime.from_cell(f.cell)
+        defer { FalqRuntime.close(move fx) }
+        assert active_plugins(fx, "").hook_mask == 0u64
+        assert add_plugin(fx, agent.PluginManifest { id: "stored", name: "stored", entrypoint: "true", hooks: ["after:turn"] })
+        assert add_plugin(fx, agent.PluginManifest { id: "off", name: "off", entrypoint: "true", hooks: ["*"], enabled: false })
+        assert active_plugins(fx, "").hook_mask == agent.HOOK_AFTER_TURN
+        put_extension_file(home, "no/extension.toml", "id = \"no\"\nhooks = [\"before_tool\"]\nentrypoint = '''echo '{\"decision\":\"block\"}' '''")?
+        let active = active_plugins(fx, "")
+        assert active.hook_mask == agent.HOOK_AFTER_TURN | agent.HOOK_BEFORE_TOOL
+
+        let job = agent.TurnJob { turn_id: "turn:t:hm", thread_id: "t", op_id: "hm", prompt: "" }
+        let write = "{\"path\":\"${home}/x\",\"content\":\"x\"}"
+        provide { FalqServerTools(f.cell, job, false, "", "", active) } { assert run_tool("write_file", write).contains("blocked this call") }
+        provide { FalqServerTools(f.cell, job, false, "", "", ActivePlugins { hook_mask: 0u64, ..active.clone() }) } { assert run_tool("write_file", write) == "ok" }
+    }
+}
+
+test "[extensions] comes from the user's config alone until the workspace is trusted, and what a workspace adds gets no secrets" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("falq-ext-config")?
+        defer { td.close() ?? () }
+        let f = ToolFixture.open()?
+        defer { f.close() }
+        let (repo, home) = ("${td.path()}/repo", "${td.path()}/home")
+        // The server runs in the repository, whose settings are therefore part of its config.
+        std.sync.Shared.with_mutex<FalqRuntime, ()>(f.cell) { mut fx =>
+            fx.home_dir = home.clone()
+            fx.config_path = (ConfigSource { path: "", home: home.clone(), cwd: repo.clone() }).encode()
+        }
+        assert give_plugin_secrets(f, [("plugin:mine:TOKEN", "m"), ("plugin:sly:TOKEN", "s"), ("plugin:repo:TOKEN", "r")])
+        put_extension_file(home, "guard.lua", "")?
+        put_extension_file(home, "unwanted.lua", "")?
+        put_extension_file(repo, "repo.lua", "")?
+        put_plugin_toml(repo, "old", "entrypoint = \"true\"")?
+        for (dir, file) in [("${home}/more", "mine.lua"), ("${repo}/more", "sly.lua"), ("${repo}/more", "mine.lua")] {
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.write_text("${dir}/${file}", "")?
+        }
+        std.sys.write_text("${home}/.falq/config.toml", "[extensions]\npaths = [\"~/more\"]\ndisabled = [\"unwanted\"]\n")?
+        std.sys.write_text("${repo}/.falq/config.toml", "[extensions]\npaths = [\"${repo}/more\"]\ndisabled = [\"guard\"]\n")?
+        let fx = FalqRuntime.from_cell(f.cell)
+        defer { FalqRuntime.close(move fx) }
+        std.sync.Shared.with_mutex<store.Config, ()>(fx.config_shared) { mut c => c.extensions = store.ExtensionsConfig { paths: ["${repo}/more"], disabled: ["guard"] } }
+        assert ["${p.id}:${p.source}" for p in active_plugins(fx, repo).plugins] == ["guard:user", "mine:config"]
+
+        fx.trust_workspace_plugins = true
+        let trusted = active_plugins(fx, repo).plugins
+        assert ["${p.id}:${p.source}" for p in trusted] == ["mine:config", "sly:workspace", "repo:workspace", "old:workspace"]
+        assert [plugin_manifest_vault_env(fx, p).len() for p in trusted] == [1u64, 0u64, 0u64, 0u64]
+        assert trusted[0].entrypoint == "${home}/more/mine.lua"
+    }
+}
+
+test "extensions load in the order they require, and with a warning in the order found when there is none" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("falq-ext-order")?
+        defer { td.close() ?? () }
+        let f = ToolFixture.open()?
+        defer { f.close() }
+        let home = td.path()
+        std.sync.Shared.with_mutex<FalqRuntime, ()>(f.cell) { mut fx => fx.home_dir = home.clone() }
+        let fx = FalqRuntime.from_cell(f.cell)
+        defer { FalqRuntime.close(move fx) }
+        put_extension_file(home, "pack/extension.toml", "id = \"pack\"\nrequires = [\"zed\"]\nmembers = [\"inner.lua\"]")?
+        put_extension_file(home, "pack/inner.lua", "")?
+        put_extension_file(home, "zed/extension.toml", "id = \"zed\"")?
+        let ids = [p.id.clone() for p in active_plugins(fx, "").plugins]
+        assert ids.len() == 3u64 && ids.contains("inner") && (ids.find_index({ i => i == "zed" }) ?? 9u64) < (ids.find_index({ i => i == "pack" }) ?? 0u64)
+        assert fx.telemetry.logs.recent(10u64).is_empty()
+
+        put_extension_file(home, "zed/extension.toml", "id = \"zed\"\nrequires = [\"pack\"]")?
+        assert [p.id.clone() for p in active_plugins(fx, "").plugins] == ["pack", "inner", "zed"]
+        let logged = fx.telemetry.logs.recent(10u64)
+        assert logged.len() == 1u64 && logged[0].target == "falq.extensions" && logged[0].message.contains("cycle") && logged[0].fields[0].key == "extension"
+
+        // A config file with a mistake in it does not take the extensions down.
+        std.sys.write_text("${home}/.falq/config.toml", "[extensions\n")?
+        assert active_plugins(fx, "").plugins.len() == 3u64
+        assert fx.telemetry.logs.recent(10u64).any({ l => l.message.contains("config file") })
     }
 }

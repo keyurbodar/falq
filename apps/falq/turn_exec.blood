@@ -30,7 +30,8 @@ pub linear struct FalqRuntime {
     pub config_path: str
     pub home_dir: str
     pub base_child_env: Vec<str>
-    /// Whether the `.falq/plugins` of the directory a turn works in are loaded, not only the user's and the stored ones.
+    /// Whether the `.falq/extensions`, `.falq/plugins` and `[extensions]` of the directory a turn works in are loaded, not
+    /// only the user's and the stored plugins.
     pub trust_workspace_plugins: bool = false
     /// Opens the vault for the plugins' own secrets; empty when this runtime has none to give out.
     pub vault_key: Vec<u8>
@@ -708,7 +709,8 @@ pub fn execute_turn(fx: FalqRuntime, job: agent.TurnJob) needs { std.sys.Fs, std
         let frame = std.json.encode(TurnStartedWire { turn_id: job.turn_id.clone(), thread_id: job.thread_id.clone() })
         agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "turn_started", frame)
     }
-    run_turn_hooks(fx, job, "before:turn")
+    let listeners = active_plugins(fx, hooks_cwd(fx, job))
+    run_turn_hooks(fx, job, listeners, "before:turn")
     let span = fx.telemetry.start_turn(job.turn_id, job.thread_id)
     let started_ns = std.sys.Clock.now()
     let abort = fx.turns.abort_signal(job.thread_id)
@@ -738,7 +740,7 @@ pub fn execute_turn(fx: FalqRuntime, job: agent.TurnJob) needs { std.sys.Fs, std
     let unseen = fx.turns.finish(job.thread_id)
     settle_turn(fx, job, end)
     if end.phase == "done" {
-        run_turn_hooks(fx, job, "after:turn")
+        run_turn_hooks(fx, job, listeners, "after:turn")
     }
     if !unseen.is_empty() {
         let options = agent.TurnOptions { interaction_mode: job.options.interaction_mode.clone(), depth: job.options.depth }
@@ -832,8 +834,8 @@ priv fn hooks_cwd(fx: FalqRuntime, job: agent.TurnJob) -> str needs { std.sys.Fs
     if t.machine_id.is_empty() || t.machine_id == "local" { t.cwd.clone() } else { "" }
 }
 
-priv fn run_turn_hooks(fx: FalqRuntime, job: agent.TurnJob, event: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
-    run_hooks(fx, enabled_plugins(fx, hooks_cwd(fx, job)).view_of(), HookPayload {
+priv fn run_turn_hooks(fx: FalqRuntime, job: agent.TurnJob, listeners: ActivePlugins, event: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    run_hooks(fx, listeners, HookPayload {
         event: event.clone(),
         thread_id: job.thread_id.clone(),
         turn_id: job.turn_id.clone(),
@@ -841,12 +843,13 @@ priv fn run_turn_hooks(fx: FalqRuntime, job: agent.TurnJob, event: str) needs { 
 }
 
 /// What a turn offers the model besides the tools of its MCP servers: those of the enabled plugins, and the
-/// built-in ones that can work in it.
-priv layer TurnToolSpecs(plugins: Vec<agent.PluginManifest>, has_mcp: bool, is_subagent: bool): agent.ExtraToolSpecs {
-    fn specs() -> Vec<agent.ToolSpec> { agent.plugin_tool_specs(plugins.view_of()) }
+/// built-in ones that can work in it, as the extensions leave them.
+priv layer TurnToolSpecs(active: ActivePlugins, has_mcp: bool, is_subagent: bool): agent.ExtraToolSpecs {
+    fn specs() -> Vec<agent.ToolSpec> { agent.plugin_tool_specs(active.plugins.view_of()) }
 
     fn filter_builtin(_specs: Vec<agent.ToolSpec>) -> Vec<agent.ToolSpec> {
-        agent.builtin_tool_specs_filtered(agent.ToolSpecFilter { has_mcp: has_mcp, is_subagent: is_subagent })
+        let usable = agent.builtin_tool_specs_filtered(agent.ToolSpecFilter { has_mcp: has_mcp, is_subagent: is_subagent })
+        agent.apply_extension_tool_overrides(usable.view_of(), active.extensions.view_of()).specs
     }
 }
 
@@ -990,14 +993,14 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob) -> agent.TurnOutcome need
     let worktree_block = if work_root.is_empty() { "" } else { "\n\nYou work in ${work_root}, a git worktree on a branch of its own. Relative paths resolve there." }
     // A path on another machine names no skills or plugins here.
     let skills_cwd = if is_remote { "" } else { cwd }
-    let plugins = enabled_plugins(fx, skills_cwd)
+    let active = active_plugins(fx, skills_cwd)
     // Providers cache by prefix, so only what stays the same from turn to turn may come before the history.
     // The recalled memory and what plugins add follow this turn's prompt, and so go last.
     let req = agent.TurnRequest {
         thread_id: id.clone(),
         model: o.model.clone(),
         system_prompt: "${role}${discovered.instructions}${skills_block}${worktree_block}${store.render_core_memory_prompt(core_blocks.view_of())}${store.render_thread_brief_prompt(brief)}",
-        prompt: "${prompt}${store.render_recalled_memory_prompt(recalled.view_of())}${run_before_model(fx, job, plugins.view_of())}",
+        prompt: "${prompt}${store.render_recalled_memory_prompt(recalled.view_of())}${run_before_model(fx, job, active)}",
         interaction_mode: o.interaction_mode.clone(),
         max_steps: live_cfg.agent.max_tool_steps,
         attachments: attachments,
@@ -1016,11 +1019,11 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob) -> agent.TurnOutcome need
     provide {
         agent.RedactingEventSink(sink_thread, fx.hub, fx.scrubber),
         SqliteStepStore(fx.db),
-        TurnToolSpecs(plugins, has_mcp_servers(fx), is_subagent),
+        TurnToolSpecs(active, has_mcp_servers(fx), is_subagent),
     } {
         provide { agent.RuntimeTurnControl(fx.turns, fx.db, fx.hub, id, job.turn_id) } {
             provide { MachineTools(if is_remote { machine_id } else { "" }, endpoint, fx.jwt_secret, work_root) } {
-                provide { FalqServerTools(cell, job, is_remote, skills_cwd, work_root, plugins) } {
+                provide { FalqServerTools(cell, job, is_remote, skills_cwd, work_root, active) } {
                     provide { RootedTools(work_root), TurnLlm(fx.config_shared, from_config, thread_session_key(id)) } {
                         agent.run_turn_durable_parallel(req, job.turn_id, hist_msgs.view_of())?
                     }

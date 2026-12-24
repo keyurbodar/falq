@@ -7,7 +7,7 @@ pub const WATCH_MAX_PUBLISHED: u64 = 256u64
 /// Workspaces a [[PromptDiscoveryCache]] remembers.
 pub const DISCOVERY_MAX_ENTRIES: u64 = 64u64
 /// How long a cached result may live. Bounds staleness from inputs no watcher sees: the home directory's
-/// skills, parent directories of a project, and targets of symbolic links.
+/// skills, parent directories of a project, the `paths` of `[extensions]`, and targets of symbolic links.
 pub const DISCOVERY_MAX_AGE_MS: u64 = 30_000u64
 
 @derive(std.Json, Eq, Show)
@@ -51,15 +51,22 @@ pub fn is_prompt_input(rel: str) -> bool {
     false
 }
 
-/// What a turn takes from the files of its workspace and its user: parts of the system prompt, and plugins.
+/// What a turn's system prompt takes from the files of its workspace and its user.
 @derive(Eq, Show)
 pub struct PromptDiscovery {
     /// From `agent.discover_layered_instructions`.
     pub instructions: str
     /// From `agent.render_skills_index`; "" when there are no visible skills.
     pub skills_index: str
-    /// From `agent.discover_plugins`, disabled ones included.
-    pub plugins: Vec<agent.PluginManifest>
+}
+
+/// The `[extensions]` settings that decide what is found.
+@derive(Eq)
+priv struct ExtensionScope {
+    /// Of the user's own config files alone. What these settings find without the workspace is the user's.
+    pub user: store.ExtensionsConfig = store.ExtensionsConfig {}
+    /// Of the workspace's `config.toml` too.
+    pub full: store.ExtensionsConfig = store.ExtensionsConfig {}
 }
 
 priv struct DiscoveryEntry {
@@ -69,8 +76,17 @@ priv struct DiscoveryEntry {
     pub found: PromptDiscovery
 }
 
+priv struct ExtensionEntry {
+    pub home_dir: str
+    pub scope: ExtensionScope
+    pub generation: u64
+    pub loaded_ns: u64
+    pub found: Vec<agent.ExtensionManifest>
+}
+
 priv struct DiscoveryState {
     pub entries: Map<str, DiscoveryEntry> = Map.new()
+    pub extensions: Map<str, ExtensionEntry> = Map.new()
     pub roots: Vec<str> = []
 }
 
@@ -82,7 +98,7 @@ pub struct PromptDiscoveryCache {
     priv generation: std.sync.Atomic<u64>
     priv state: std.sync.Mutex<DiscoveryState>
     priv max_age_ns: u64
-    /// Whose `.falq/plugins` the watcher watches besides the projects; empty for nobody's.
+    /// Whose `.falq/extensions` and `.falq/plugins` the watcher watches besides the projects; empty for nobody's.
     priv home_dir: str
 }
 
@@ -128,6 +144,7 @@ pub fn PromptDiscoveryCache.uncover_all(c: PromptDiscoveryCache) {
     c.state.with { mut st =>
         st.roots.clear()
         st.entries.clear()
+        st.extensions.clear()
     }
 }
 
@@ -148,22 +165,32 @@ priv fn is_covered(st: DiscoveryState, dir: str) -> bool {
     false
 }
 
-priv fn PromptDiscoveryCache.is_fresh(c: PromptDiscoveryCache, e: DiscoveryEntry, home_dir: str, generation: u64, now: u64) -> bool {
-    e.generation == generation && e.home_dir == home_dir && now.saturating_sub(e.loaded_ns) < c.max_age_ns
+/// Whether what was loaded at `loaded_ns` in the generation `loaded_in` still holds.
+priv fn PromptDiscoveryCache.is_fresh(c: PromptDiscoveryCache, loaded_in: u64, loaded_ns: u64, generation: u64, now: u64) -> bool {
+    loaded_in == generation && now.saturating_sub(loaded_ns) < c.max_age_ns
 }
 
 priv fn PromptDiscoveryCache.lookup(c: PromptDiscoveryCache, dir: str, home_dir: str, generation: u64, now: u64) -> Option<PromptDiscovery> {
     c.state.with { mut st =>
-        if st.entries.get_view(dir) is .Some(e) && c.is_fresh(e, home_dir, generation, now) { .Some(e.found.clone()) } else { .None }
+        if st.entries.get_view(dir) is .Some(e) && e.home_dir == home_dir && c.is_fresh(e.generation, e.loaded_ns, generation, now) {
+            .Some(e.found.clone())
+        } else {
+            .None
+        }
     }
 }
 
-/// [[PromptDiscoveryCache.lookup]] that copies only the plugins, not the prompt texts.
-priv fn PromptDiscoveryCache.lookup_plugins(c: PromptDiscoveryCache, dir: str, home_dir: str, now: u64) -> Option<Vec<agent.PluginManifest>> {
-    let generation = c.current_generation()
+priv fn PromptDiscoveryCache.lookup_extensions(
+    c: PromptDiscoveryCache,
+    dir: str,
+    home_dir: str,
+    scope_cfg: ExtensionScope,
+    generation: u64,
+    now: u64,
+) -> Option<Vec<agent.ExtensionManifest>> {
     c.state.with { mut st =>
-        if st.entries.get_view(dir) is .Some(e) && c.is_fresh(e, home_dir, generation, now) {
-            .Some(e.found.plugins.clone())
+        if st.extensions.get_view(dir) is .Some(e) && e.home_dir == home_dir && e.scope == scope_cfg && c.is_fresh(e.generation, e.loaded_ns, generation, now) {
+            .Some(e.found.clone())
         } else {
             .None
         }
@@ -187,6 +214,18 @@ priv fn PromptDiscoveryCache.remember(c: PromptDiscoveryCache, dir: str, entry: 
     }
 }
 
+/// [[PromptDiscoveryCache.remember]] for extensions.
+priv fn PromptDiscoveryCache.remember_extensions(c: PromptDiscoveryCache, dir: str, entry: ExtensionEntry) {
+    c.state.with { mut st =>
+        if is_covered(st, dir) {
+            if st.extensions.len() >= DISCOVERY_MAX_ENTRIES && !st.extensions.contains(dir) {
+                st.extensions.clear()
+            }
+            st.extensions.insert(dir.clone(), entry.clone())
+        }
+    }
+}
+
 /// The workspace instructions and skills index for a turn in `cwd`. Reads the files only when no result of the
 /// current generation is cached, so repeated turns in an unchanged workspace do no file I/O.
 priv fn discover_prompt(cache: std.sync.Shared<PromptDiscoveryCache>, cwd: str, home_dir: str) -> PromptDiscovery needs { std.sys.Fs, std.sys.Clock } {
@@ -200,7 +239,6 @@ priv fn discover_prompt(cache: std.sync.Shared<PromptDiscoveryCache>, cwd: str, 
     let found = PromptDiscovery {
         instructions: agent.discover_layered_instructions(cwd),
         skills_index: agent.render_skills_index(agent.discover_skills_in(cwd, home_dir).view_of()),
-        plugins: agent.discover_plugins(cwd, home_dir),
     }
     if covered {
         let entry = DiscoveryEntry { home_dir: home_dir.clone(), generation: generation, loaded_ns: now, found: found.clone() }
@@ -209,17 +247,61 @@ priv fn discover_prompt(cache: std.sync.Shared<PromptDiscoveryCache>, cwd: str, 
     found
 }
 
-/// The `plugins` of [[discover_prompt]], without reading the other files when `cwd` cannot be cached.
-priv fn discover_plugins_cached(cache: std.sync.Shared<PromptDiscoveryCache>, cwd: str, home_dir: str) -> Vec<agent.PluginManifest> needs { std.sys.Fs, std.sys.Clock } {
+/// Where a workspace keeps what it adds; the first of an id wins.
+priv const WORKSPACE_EXTENSION_DIRS: [str; 2] = [".falq/extensions", ".falq/plugins"]
+
+/// The user's extensions, then those that only the workspace `cwd` or its settings lead to, which are all marked
+/// `workspace`: a path that a repository's `config.toml` names must not pass for the user's own. An empty `cwd` finds
+/// just the user's.
+priv fn find_extensions(cwd: str, home_dir: str, scope_cfg: ExtensionScope) -> Vec<agent.ExtensionManifest> needs { std.sys.Fs } {
+    if cwd.is_empty() {
+        return agent.discover_extensions("", home_dir, scope_cfg.user)
+    }
+    let own: Set<str> = Set.new()
+    for e in agent.discover_extensions("", home_dir, scope_cfg.user) {
+        let _ = own.insert(e.path.clone())
+    }
+    // The user's paths come first, so that nothing of the workspace hides what they hold.
+    let paths = scope_cfg.user.paths.clone()
+    for more in [scope_cfg.full.paths.clone(), WORKSPACE_EXTENSION_DIRS.to_vec()] {
+        for p in more {
+            if !paths.contains(p) {
+                paths.push(p.clone())
+            }
+        }
+    }
+    let found = agent.discover_extensions(cwd, home_dir, store.ExtensionsConfig { paths: paths, ..scope_cfg.full.clone() })
+    for e in mut found {
+        if !own.contains(e.path) {
+            e.source = "workspace"
+        }
+    }
+    found
+}
+
+/// [[find_extensions]], disabled ones included, from the cache when nothing changed since.
+priv fn discover_extensions_cached(
+    cache: std.sync.Shared<PromptDiscoveryCache>,
+    cwd: str,
+    home_dir: str,
+    scope_cfg: ExtensionScope = ExtensionScope {},
+) -> Vec<agent.ExtensionManifest> needs { std.sys.Fs, std.sys.Clock } {
     let dir = if cwd.is_empty() { "" } else { std.path.normalize(cwd) }
     let now = std.sys.Clock.now()
-    let (cached, covered) = std.sync.Shared.with<PromptDiscoveryCache, (Option<Vec<agent.PluginManifest>>, bool)>(cache) { c =>
-        (c.lookup_plugins(dir, home_dir, now), covers_dir(c, dir))
+    // Read before the files, as in [[discover_prompt]].
+    let (generation, covered) = std.sync.Shared.with<PromptDiscoveryCache, (u64, bool)>(cache) { c => (c.current_generation(), covers_dir(c, dir)) }
+    let cached = std.sync.Shared.with<PromptDiscoveryCache, Option<Vec<agent.ExtensionManifest>>>(cache) { c =>
+        c.lookup_extensions(dir, home_dir, scope_cfg, generation, now)
     }
-    if cached is .Some(plugins) {
-        return plugins
+    if cached is .Some(found) {
+        return found
     }
-    if covered { discover_prompt(cache, cwd, home_dir).plugins } else { agent.discover_plugins(cwd, home_dir) }
+    let found = find_extensions(cwd, home_dir, scope_cfg)
+    if covered {
+        let entry = ExtensionEntry { home_dir: home_dir.clone(), scope: scope_cfg.clone(), generation: generation, loaded_ns: now, found: found.clone() }
+        std.sync.Shared.with<PromptDiscoveryCache, ()>(cache) { c => c.remember_extensions(dir, entry) }
+    }
+    found
 }
 
 priv struct WatchedRoot {
@@ -285,7 +367,7 @@ priv fn plan_batch(batch: [watch.Event], overflows: [watch.Overflow], roots: [Wa
 /// Dynamically watches every project registered in `Store.list_projects()` (plus an optional
 /// `fallback_dir`), auto-attaching newly added projects and publishing coalesced events to
 /// `workspace:<project_id>` and `app:events`. Changes to prompt inputs invalidate `prompt_cache`, which
-/// caches only while this runs, and so do changes to the plugins in its home directory. `ready` is set once the initial watches are attached. Returns when `stop` is set or
+/// caches only while this runs, and so do changes to the extensions and plugins in its home directory. `ready` is set once the initial watches are attached. Returns when `stop` is set or
 /// the watcher fails.
 pub fn run_multi_project_watch_cached(
     db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
@@ -310,7 +392,7 @@ pub fn run_multi_project_watch_cached(
         std.sync.Shared.with<PromptDiscoveryCache, ()>(prompt_cache) { c => c.cover(fallback_dir) }
     }
     let home = std.sync.Shared.with<PromptDiscoveryCache, str>(prompt_cache) { c => c.home_dir.clone() }
-    let home_watched = home.is_empty()
+    let unwatched: Vec<str> = if home.is_empty() { [] } else { [agent.extensions_dir(home), agent.plugins_dir(home)] }
     let batch: Vec<watch.Event> = Vec.with_capacity(32u64)
     let overflows: Vec<watch.Overflow> = []
     let ticks: u64 = 0u64
@@ -328,9 +410,10 @@ pub fn run_multi_project_watch_cached(
                     std.sync.Shared.with<PromptDiscoveryCache, ()>(prompt_cache) { c => c.cover(p.cwd) }
                 }
             }
-            // It may not exist yet. What it already holds when it is attached caused no event, so it counts as a change.
-            if !home_watched && w.attach(agent.plugins_dir(home)) is .Some(_) {
-                home_watched = true
+            // They may not exist yet. What one already holds when it is attached caused no event, so it counts as a change.
+            let waiting = unwatched.len()
+            unwatched.retain { dir => w.attach(dir) is .None }
+            if unwatched.len() < waiting {
                 std.sync.Shared.with<PromptDiscoveryCache, ()>(prompt_cache) { c => c.invalidate() }
             }
         }

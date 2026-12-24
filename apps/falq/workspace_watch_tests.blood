@@ -319,7 +319,7 @@ test "run_multi_project_watch_cached invalidates prompts on AGENTS.md, and ignor
 }
 
 priv fn plugin_ids(cache: std.sync.Shared<PromptDiscoveryCache>, cwd: str, home: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } {
-    [p.id.clone() for p in discover_plugins_cached(cache, cwd, home)]
+    [e.id.clone() for e in discover_extensions_cached(cache, cwd, home)]
 }
 
 /// Polls for up to four seconds until the cached plugins are `want`.
@@ -357,13 +357,61 @@ test "a plugin.toml added or edited in the workspace or the home directory reach
             let t = fork { run_multi_project_watch_cached(shared, dir, hub, stop, cache, .Some(ready.share())) }
             let start = await_ready(ready) && plugin_ids(cache, dir, home).is_empty()
             // An unwatched directory is read every time; a watched one answers from the cache.
-            let held = cache_covers(cache, dir) && discover_prompt(cache, dir, home).plugins.is_empty()
+            let held = cache_covers(cache, dir) && plugin_ids(cache, dir, home).is_empty()
             let added = put_text("${agent.plugins_dir(dir)}/w/plugin.toml", "id = \"w\"") && await_plugins(cache, dir, home, ["w"])
             let off = put_text("${agent.plugins_dir(dir)}/w/plugin.toml", "id = \"w2\"") && await_plugins(cache, dir, home, ["w2"])
             // The home directory gets its plugins directory only now.
             let user = (try std.sys.Fs.make_dir_all("${agent.plugins_dir(home)}/u")).is_ok()
                 && put_text("${agent.plugins_dir(home)}/u/plugin.toml", "id = \"u\"") && await_plugins(cache, dir, home, ["u", "w2"])
             let edited = put_text("${agent.plugins_dir(home)}/u/plugin.toml", "id = \"u2\"") && await_plugins(cache, dir, home, ["u2", "w2"])
+            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop, { a => a.store(true, std.sync.Ordering.Release) })
+            std.tasks.Task.join_ok(move t)
+            (start, held, added, off, user, edited)
+        }
+        assert start
+        assert held
+        assert added
+        assert off
+        assert user
+        assert edited
+    }
+}
+
+test "a .lua file or extension.toml added, edited or removed in .falq/extensions reaches the cache through the watcher" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+        let td = std.r#test.TempDir.with_prefix("falq-ws-exts")?
+        defer { td.close() ?? () }
+        let dir = "${td.path()}/work"
+        let home = "${td.path()}/home"
+        std.sys.Fs.make_dir_all("${agent.extensions_dir(dir)}")?
+        std.sys.Fs.make_dir_all(home)?
+        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("w-exts")?)
+        defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer { std.sync.Shared.release_atomic<bool>(move stop) }
+        // Entries never age out here, so only the watcher can make them stale.
+        let cache = PromptDiscoveryCache.new(3_600_000u64, home)
+        defer { PromptDiscoveryCache.release(move cache) }
+        let ready = std.sync.Shared.new_atomic<bool>(false)
+        defer { std.sync.Shared.release_atomic<bool>(move ready) }
+
+        let (start, held, added, off, user, edited) = scope {
+            let t = fork { run_multi_project_watch_cached(shared, dir, hub, stop, cache, .Some(ready.share())) }
+            let start = await_ready(ready) && plugin_ids(cache, dir, home).is_empty()
+            // An unwatched directory is read every time; a watched one answers from the cache.
+            let held = cache_covers(cache, dir) && plugin_ids(cache, dir, home).is_empty()
+            let mine = agent.extensions_dir(dir)
+            let g = cache_generation(cache)
+            let added = put_text("${mine}/live.lua", "") && await_generation(cache, g) && await_plugins(cache, dir, home, ["live"])
+            let off = (try std.sys.Fs.remove("${mine}/live.lua")).is_ok() && await_plugins(cache, dir, home, [])
+            // The home directory gets its extensions directory only now.
+            let theirs = agent.extensions_dir(home)
+            let user = (try std.sys.Fs.make_dir_all("${theirs}/u")).is_ok()
+                && put_text("${theirs}/first.lua", "") && await_plugins(cache, dir, home, ["first"])
+            let edited = put_text("${theirs}/u/extension.toml", "id = \"u\"") && await_plugins(cache, dir, home, ["first", "u"])
+                && put_text("${theirs}/u/extension.toml", "id = \"u2\"") && await_plugins(cache, dir, home, ["first", "u2"])
             std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop, { a => a.store(true, std.sync.Ordering.Release) })
             std.tasks.Task.join_ok(move t)
             (start, held, added, off, user, edited)

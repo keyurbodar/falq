@@ -42,6 +42,22 @@ pub struct ExtensionManifest {
     pub settings_json: str = "{}"
 }
 
+/// What the hooks and tools of the extension run as. It keeps `source`, which decides who gets vault secrets.
+pub fn ExtensionManifest.to_plugin_manifest(e: ExtensionManifest) -> PluginManifest {
+    PluginManifest {
+        id: e.id.clone(),
+        name: e.name.clone(),
+        version: e.version.clone(),
+        kind: e.kind.clone(),
+        entrypoint: e.entrypoint.clone(),
+        hooks: e.hooks.clone(),
+        commands: e.commands.clone(),
+        tools: e.tools.clone(),
+        enabled: e.enabled,
+        source: e.source.clone(),
+    }
+}
+
 /// An extension that was found but does not load.
 @derive(std.Json, Eq, Show)
 pub struct SkippedExtension {

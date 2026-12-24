@@ -1139,3 +1139,87 @@ test "a lua watch gate reads its thread's directory without a shell, and fires o
         assert drain(fx) == 1u64 && texts(fx, "w").contains("state is two")
     }
 }
+
+/// Calls `write_file` on `<dir>/forbidden` and `read_file` on `<dir>/a.txt`, then answers with all it was sent.
+priv layer TwoCallsLlm(dir: str): agent.Llm {
+    fn complete(_model: str, _system_prompt: str, messages: [agent.Message], _on_delta: agent.LlmDelta -> bool) -> agent.LlmReply fails { agent.LlmError } {
+        let calls: Vec<agent.ToolCall> = if messages[messages.len() - 1u64].role != "user" { [] } else {
+            [
+                agent.ToolCall { id: "c1", name: "write_file", args_json: "{\"path\":\"${dir}/forbidden\",\"content\":\"x\"}" },
+                agent.ToolCall { id: "c2", name: "read_file", args_json: "{\"path\":\"${dir}/a.txt\"}" },
+            ]
+        }
+        let text = if calls.is_empty() { std.text.join([m.content.clone() for m in messages], "|") } else { "" }
+        agent.LlmReply { text: text, thinking: "", tool_calls: calls, usage: agent.TokenUsage {} }
+    }
+}
+
+test "a lone .lua file in ~/.falq/extensions guards, rewrites and informs the next turn, without a restart or a manifest" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.McpTools.None, WebTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig {}), LocalTools } {
+        let td = std.r#test.TempDir.with_prefix("falq-live-guard")?
+        defer { td.close() ?? () }
+        let home = td.path()
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        fx.home_dir = home.clone()
+        add_thread(fx, "t")
+        std.sys.write_text("${home}/a.txt", "alpha")?
+        provide { TwoCallsLlm(home) } {
+            assert submit_turn(fx, agent.TurnJob { turn_id: "turn:one", thread_id: "t", op_id: "one", prompt: "go" }) is .Queued
+            assert fx.turns.work_available({ job => execute_turn(fx, job) }) == 1u64
+            assert std.sys.Fs.exists("${home}/forbidden")? && !texts(fx, "t").contains("guarded")
+            std.sys.Fs.remove("${home}/forbidden")?
+
+            put_extension_file(home, "live-guard.lua", r##"
+function on_before_turn() falq_kv_set("turns", (falq_kv_get("turns") or "") .. "b") end
+function on_after_turn() falq_kv_set("turns", (falq_kv_get("turns") or "") .. "a") end
+function on_before_model() return {inject_context = "guarded context"} end
+function on_before_tool(p) if p.args_json:find("forbidden", 1, true) then return {decision = "block", reason = "not today"} end end
+function on_after_tool(p) if p.tool == "read_file" then return {updated_output = p.output .. " guarded reply"} end end
+"##)?
+            assert submit_turn(fx, agent.TurnJob { turn_id: "turn:two", thread_id: "t", op_id: "two", prompt: "again" }) is .Queued
+            assert fx.turns.work_available({ job => execute_turn(fx, job) }) == 1u64
+        }
+        let said = texts(fx, "t")
+        assert said.contains("guarded context") && said.contains("plugin 'live-guard' blocked this call: not today") && said.contains("alpha guarded reply")
+        assert !(std.sys.Fs.exists("${home}/forbidden")?)
+        let kept = std.sync.Shared.with_mutex<store.Store, Option<str>>(fx.db) { mut s => s.plugin_kv_get("live-guard", "turns") ?? .None }
+        assert kept == .Some("ba")
+    }
+}
+
+test "the model is not offered a tool an extension disables, and is told of the one that replaces another" {
+    let body = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+    let headers = http.ResponseHead.new(200u16).with_header("content-type", "text/event-stream")?.headers
+    let route = http.StubRoute.ok(.Post, .Exact { path: "/v1/chat/completions" }, 200u16, headers, std.bytes.of_str(body))
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.McpTools.None, WebTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig.empty().with_route(route)), ScriptLlm, LocalTools } {
+        let td = std.r#test.TempDir.with_prefix("falq-ext-specs")?
+        defer { td.close() ?? () }
+        let cfg = store.Config.default_config()
+        cfg.agent.default_model = "main/kimi"
+        cfg.providers.insert("main", store.ProviderConfig { base_url: "https://main.test/v1", api_key: "k" })
+        let fx = test_runtime("", cfg, "/etc/falq.toml")?
+        defer { FalqRuntime.close(move fx) }
+        fx.home_dir = td.path()
+        add_thread(fx, "t")
+        assert queue_turn(fx, "t", "hi") is .Queued
+        assert fx.turns.work_available({ job => execute_turn(fx, job) }) == 1u64
+        put_extension_file(td.path(), "offline/extension.toml", """
+id = "offline"
+disable_tools = ["web_search"]
+[overrides_tool]
+read_file = "read"
+[[tools]]
+name = "read"
+description = "Reads from the archive"
+command = "true"
+""")?
+        assert submit_turn(fx, agent.TurnJob { turn_id: "turn:two", thread_id: "t", op_id: "two", prompt: "hi" }) is .Queued
+        assert fx.turns.work_available({ job => execute_turn(fx, job) }) == 1u64
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 2u64
+        assert sent[0].body is .Json { data } && data.contains("\"web_search\"") && !data.contains("Reads from the archive")
+        assert sent[1].body is .Json { data }
+            && !data.contains("\"web_search\"") && data.contains("\"web_fetch\"") && data.contains("\"read_file\"") && data.contains("Reads from the archive")
+    }
+}

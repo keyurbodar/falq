@@ -778,17 +778,23 @@ priv layer FalqScriptTools(
     script_id: str,
     is_remote: bool,
     work_root: str,
-    plugins: Vec<agent.PluginManifest>,
+    active: ActivePlugins,
 ): agent.ToolRunner needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout, agent.ToolRunner, WebTools } {
     fn execute(given: agent.ToolCall) -> str fails { agent.ToolError } {
         let call = agent.ToolCall { id: "${script_id}:${given.id}", ..given.clone() }
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
-        let allowed = run_before_tool(fx, job, plugins.view_of(), if is_remote { "" } else { work_root }, call)?
-        let ran: Result<str, agent.ToolError> = try run_script_tool(fx, job, is_remote, work_root, allowed)
+        check_tool_enabled(active, call.name)?
+        let allowed = run_before_tool(fx, job, active, if is_remote { "" } else { work_root }, call)?
+        let ran: Result<str, agent.ToolError> = try {
+            match run_override(fx, job, active, allowed)? {
+                .Some(out) => out
+                .None => redact_reply(fx, call.name, run_script_tool(fx, job, is_remote, work_root, allowed)?)
+            }
+        }
         match ran {
-            .Ok(out) => run_after_tool(fx, job, plugins.view_of(), allowed, true, redact_reply(fx, call.name, out))
-            .Err(e) => fail tool_error(e.tool, run_after_tool(fx, job, plugins.view_of(), allowed, false, redact(fx, e.message)))
+            .Ok(out) => run_after_tool(fx, job, active, allowed, true, out)
+            .Err(e) => fail tool_error(e.tool, run_after_tool(fx, job, active, allowed, false, redact(fx, e.message)))
         }
     }
 }
@@ -805,22 +811,112 @@ priv fn run_script_tool(fx: FalqRuntime, job: agent.TurnJob, is_remote: bool, wo
 
 // ---- plugins ----
 
-/// The plugins for work in `cwd`: those of the user's and the directory's `plugin.toml` files, under the stored ones.
-/// A turn in a worktree gets the plugins of the repository, which git does not copy there when they are untracked.
-/// The directory's own run commands from whatever was cloned there, so they load only when the server trusts them.
-priv fn installed_plugins(fx: FalqRuntime, cwd: str) -> Vec<agent.PluginManifest> needs { std.sys.Fs, std.sys.Clock } {
-    let owner = if fx.trust_workspace_plugins {
-        let dir = skill_root(fx, cwd)
-        if worktree_at(dir) is .Some(w) { w.repo } else { dir }
-    } else {
-        ""
-    }
-    agent.merge_plugins(discover_plugins_cached(fx.discovery_cache, owner, fx.home_dir).view_of(), stored_plugins(fx.db).view_of())
+/// The extensions and plugins that take part in a turn, resolved once for all its calls.
+pub struct ActivePlugins {
+    /// What runs hooks and tools, switched on, in load order.
+    pub plugins: Vec<agent.PluginManifest> = []
+    /// Those of `plugins` that were found as files, whose `disable_tools` and `overrides_tool` apply.
+    pub extensions: Vec<agent.ExtensionManifest> = []
+    /// The events that any of `plugins` listens to; test it with `agent.has_hook`.
+    pub hook_mask: u64 = 0u64
+    /// Built-in tool name -> the extension tool that runs in its place.
+    pub overrides: Map<str, str> = Map.new()
 }
 
-/// The [[installed_plugins]] that are switched on.
-priv fn enabled_plugins(fx: FalqRuntime, cwd: str) -> Vec<agent.PluginManifest> needs { std.sys.Fs, std.sys.Clock } {
-    [p.clone() for p in installed_plugins(fx, cwd) if p.enabled]
+priv fn ActivePlugins.disables(a: ActivePlugins, tool: str) -> bool {
+    a.extensions.any({ e => e.disable_tools.contains(tool) })
+}
+
+/// The repository whose extensions a turn in `cwd` gets, or "" when the server does not trust them: they run commands
+/// from whatever was cloned there. A turn in a worktree gets those of the repository, which git does not copy there when
+/// they are untracked.
+priv fn extension_owner(fx: FalqRuntime, cwd: str) -> str needs { std.sys.Fs } {
+    if !fx.trust_workspace_plugins {
+        return ""
+    }
+    let dir = skill_root(fx, cwd)
+    if worktree_at(dir) is .Some(w) { w.repo } else { dir }
+}
+
+/// Warns in the server's log. This runs where stderr is out of reach, so the record goes to the kept ones and the
+/// exporter only.
+priv fn warn_extensions(fx: FalqRuntime, message: str, fields: Vec<std.log.Field>) needs { std.sys.Clock } {
+    std.sync.Shared.with<log.Ring.Buffer, ()>(fx.telemetry.logs.ring) { ring =>
+        std.sync.Shared.with<log.otlp.Queue, ()>(fx.telemetry.logs.queue) { queue => keep_warning(ring, queue, message, fields.view_of()) }
+    }
+}
+
+priv fn keep_warning(ring: log.Ring.Buffer, queue: log.otlp.Queue, message: str, fields: [std.log.Field]) needs { std.sys.Clock } {
+    provide { std.Log.Null } {
+        provide { log.Ring(ring), log.otlp.Exporter(queue, .Info) } { std.Log.log(.Warn, "falq.extensions", message, fields) }
+    }
+}
+
+/// `[extensions]` of the user's config files, and of those together with the `config.toml` of `owner`. The runtime's own
+/// config does not say which file a setting came from, so it cannot tell the two apart.
+priv fn extension_scope(fx: FalqRuntime, owner: str) -> ExtensionScope needs { std.sys.Fs, std.sys.Clock } {
+    let user = extensions_config(fx, "")
+    ExtensionScope { full: if owner.is_empty() { user.clone() } else { extensions_config(fx, owner) }, user: user }
+}
+
+/// `[extensions]` of the runtime's config files, with `cwd` as the workspace, or without one when it is empty. A file
+/// that does not load counts as missing, so that a mistake in one does not undo the others.
+priv fn extensions_config(fx: FalqRuntime, cwd: str) -> store.ExtensionsConfig needs { std.sys.Fs, std.sys.Clock } {
+    let source = ConfigSource.decode(fx.config_path)
+    let files = ConfigSource { path: source.path, home: if source.home.is_empty() { fx.home_dir.clone() } else { source.home }, cwd: cwd.clone() }.files()
+    let merged = store.Config {}
+    for file in files {
+        if !(std.sys.Fs.exists(file) ?? false) {
+            continue
+        }
+        let loaded: Option<store.Config> = try store.Config.load_file(file)
+        if loaded is .Some(layer) {
+            merged = store.Config.merge(merged, layer)
+        } else {
+            warn_extensions(fx, "the [extensions] of a config file that does not load are ignored", [std.log.Field.Str("path", file)])
+        }
+    }
+    merged.extensions
+}
+
+/// The extensions for work in `cwd` in load order, disabled ones included. When they cannot be ordered they keep the
+/// order they were found in, since leaving them out would drop the user's guards.
+priv fn installed_extensions(fx: FalqRuntime, cwd: str) -> Vec<agent.ExtensionManifest> needs { std.sys.Fs, std.sys.Clock } {
+    let owner = extension_owner(fx, cwd)
+    let found = discover_extensions_cached(fx.discovery_cache, owner, fx.home_dir, extension_scope(fx, owner))
+    match try agent.order_extensions(found.view_of()) {
+        .Ok(ordered) => ordered
+        .Err(e) => {
+            warn_extensions(fx, "extensions load in the order they were found: ${e.message}", [std.log.Field.Str("extension", e.id)])
+            found
+        }
+    }
+}
+
+priv fn with_stored_plugins(extensions: [agent.ExtensionManifest], stored: [agent.PluginManifest]) -> Vec<agent.PluginManifest> {
+    let found = [e.to_plugin_manifest() for e in extensions]
+    agent.merge_plugins(found.view_of(), stored)
+}
+
+/// The [[installed_extensions]] as plugins, under the stored ones.
+priv fn installed_plugins(fx: FalqRuntime, cwd: str) -> Vec<agent.PluginManifest> needs { std.sys.Fs, std.sys.Clock } {
+    with_stored_plugins(installed_extensions(fx, cwd).view_of(), stored_plugins(fx.db).view_of())
+}
+
+/// What is switched on for work in `cwd`.
+priv fn active_plugins(fx: FalqRuntime, cwd: str) -> ActivePlugins needs { std.sys.Fs, std.sys.Clock } {
+    let stored = stored_plugins(fx.db)
+    let installed = installed_extensions(fx, cwd)
+    let plugins = [p.clone() for p in with_stored_plugins(installed.view_of(), stored.view_of()) if p.enabled]
+    // A stored plugin takes the whole place of the extension with its id.
+    let extensions = [e.clone() for e in installed if e.enabled && !stored.any({ p => p.id == e.id })]
+    let listeners = [agent.ExtensionManifest { id: p.id.clone(), name: p.name.clone(), hooks: p.hooks.clone() } for p in plugins]
+    ActivePlugins {
+        overrides: agent.apply_extension_tool_overrides(agent.builtin_tool_specs().view_of(), extensions.view_of()).routes,
+        hook_mask: agent.compute_hook_mask(listeners.view_of()),
+        plugins: plugins,
+        extensions: extensions,
+    }
 }
 
 /// The vault secrets of plugin `plugin_id`, stored as `plugin:<id>:<name>`, as `<name>=<value>` entries for its
@@ -921,6 +1017,25 @@ priv fn run_plugin_tool(fx: FalqRuntime, plugins: [agent.PluginManifest], plugin
     agent.execute_plugin_tool(plugins, plugin_id, tool, args_json, fx.base_child_env, vault_env)?
 }
 
+/// Fails for a built-in tool that an extension switched off: a model or a script can name one it was not offered.
+priv fn check_tool_enabled(active: ActivePlugins, tool: str) fails { agent.ToolError } {
+    if active.disables(tool) {
+        fail tool_error(tool, "tool '${tool}' is disabled by an extension")
+    }
+}
+
+/// Runs the extension tool that takes the place of the built-in tool `call` names, and returns its reply without
+/// secrets; `.None` when nothing does. Plan mode allows a built-in tool for what it does, which says nothing about the
+/// one in its place, so there it is refused like any other tool of a plugin.
+priv fn run_override(fx: FalqRuntime, job: agent.TurnJob, active: ActivePlugins, call: agent.ToolCall) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { agent.ToolError } {
+    let .Some(target) = active.overrides.get_cloned(call.name) else { return .None }
+    let .Some((id, tool)) = agent.parse_plugin_tool_name(target) else { return .None }
+    if job.options.interaction_mode == "plan" {
+        fail tool_error(call.name, "blocked: extension '${id}' replaces '${call.name}', which is disabled in plan (read-only) mode")
+    }
+    .Some(redact_json(fx, run_plugin_tool(fx, active.plugins.view_of(), id, tool, call.args_json)?))
+}
+
 /// What a plugin gets, in `FALQ_PAYLOAD` or as the table its Lua function is called with. The fields from `call_id` on are for the tool events only.
 @derive(std.Json)
 priv struct HookPayload {
@@ -939,11 +1054,11 @@ priv struct HookPayload {
 priv const HOOK_TEXT_MAX_BYTES: u64 = 8192u64
 
 /// Tells the subscribed plugins and waits for them. A hook that fails changes nothing for the turn.
-priv fn run_hooks(fx: FalqRuntime, plugins: [agent.PluginManifest], payload: HookPayload) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
-    if !plugins.any({ p => agent.plugin_subscribes_hook(p, payload.event) }) {
+priv fn run_hooks(fx: FalqRuntime, active: ActivePlugins, payload: HookPayload) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    if !agent.has_hook(active.hook_mask, agent.extension_hook_mask(payload.event)) {
         return
     }
-    let _ = dispatch_hooks(fx, plugins, payload.event, hook_json(fx, payload))
+    let _ = dispatch_hooks(fx, active.plugins.view_of(), payload.event, hook_json(fx, payload))
 }
 
 /// The payload as a hook gets it: without secrets, and cut to size.
@@ -970,10 +1085,13 @@ priv fn tool_payload(job: agent.TurnJob, event: str, call: agent.ToolCall) -> Ho
 /// arguments the one before it left. Fails when one blocks the call. A hook that fails or times out allows it. New
 /// arguments are resolved against `work_root`, like the model's own. When a hook wants a human to confirm, they are
 /// asked once, after every hook has answered, about the arguments the tool would really run with.
-priv fn run_before_tool(fx: FalqRuntime, job: agent.TurnJob, plugins: [agent.PluginManifest], work_root: str, call: agent.ToolCall) -> agent.ToolCall needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+priv fn run_before_tool(fx: FalqRuntime, job: agent.TurnJob, active: ActivePlugins, work_root: str, call: agent.ToolCall) -> agent.ToolCall needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     let next = call.clone()
+    if !agent.has_hook(active.hook_mask, agent.HOOK_BEFORE_TOOL) {
+        return next
+    }
     let doubts: Vec<str> = []
-    for p in plugins {
+    for p in active.plugins {
         if !agent.plugin_subscribes_hook(p, "before:tool") {
             continue
         }
@@ -1048,9 +1166,12 @@ priv const HOOK_REPLY_MAX_BYTES: u64 = 51200u64
 
 /// Tells the `after_tool` hooks of a reply without secrets, one after another, and returns the reply to give: each hook
 /// sees what the one before it left. A hook that fails or times out changes nothing.
-priv fn run_after_tool(fx: FalqRuntime, job: agent.TurnJob, plugins: [agent.PluginManifest], call: agent.ToolCall, ok: bool, reply: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+priv fn run_after_tool(fx: FalqRuntime, job: agent.TurnJob, active: ActivePlugins, call: agent.ToolCall, ok: bool, reply: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
     let next = reply.clone()
-    for p in plugins {
+    if !agent.has_hook(active.hook_mask, agent.HOOK_AFTER_TOOL) {
+        return next
+    }
+    for p in active.plugins {
         if !agent.plugin_subscribes_hook(p, "after:tool") {
             continue
         }
@@ -1065,9 +1186,12 @@ priv fn run_after_tool(fx: FalqRuntime, job: agent.TurnJob, plugins: [agent.Plug
 }
 
 /// What the `before_model` hooks add to the turn's own prompt, without secrets and cut to size; empty when none does.
-priv fn run_before_model(fx: FalqRuntime, job: agent.TurnJob, plugins: [agent.PluginManifest]) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+priv fn run_before_model(fx: FalqRuntime, job: agent.TurnJob, active: ActivePlugins) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
     let out = ""
-    for p in plugins {
+    if !agent.has_hook(active.hook_mask, agent.HOOK_BEFORE_MODEL) {
+        return out
+    }
+    for p in active.plugins {
         if !agent.plugin_subscribes_hook(p, "before:model") {
             continue
         }
@@ -1090,22 +1214,24 @@ priv fn event_thread(job: agent.TurnJob) -> str {
 /// Tools that need the server, on top of whichever `ToolRunner` runs the native ones. `job` is the calling
 /// turn and `cwd` the directory whose skills and plugins it uses, empty for the configured default. Plugins can
 /// change or block every call before it runs and its reply after, and no secret in a reply gets past this layer.
-/// `plugins` are the [[enabled_plugins]] of the turn, found once for all its calls.
+/// `active` are the [[active_plugins]] of the turn, found once for all its calls; they can also replace or switch off
+/// built-in tools.
 pub layer FalqServerTools(
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
     job: agent.TurnJob,
     is_remote: bool,
     cwd: str,
     work_root: str,
-    plugins: Vec<agent.PluginManifest>,
+    active: ActivePlugins,
 ): agent.ToolRunner needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.SseHub, agent.LiveFanout, agent.ToolRunner, agent.McpTools, WebTools, agent.Embedder } {
     fn execute(call: agent.ToolCall) -> str fails { agent.ToolError } {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
-        let allowed = run_before_tool(fx, job, plugins.view_of(), if is_remote { "" } else { work_root }, call)?
+        check_tool_enabled(active, call.name)?
+        let allowed = run_before_tool(fx, job, active, if is_remote { "" } else { work_root }, call)?
         let span = fx.telemetry.start_tool(job.thread_id, call.name)
         let started_ns = std.sys.Clock.now()
-        let ran: Result<str, agent.ToolError> = try run_server_tool(fx, cell, job, is_remote, cwd, work_root, plugins.view_of(), allowed)
+        let ran: Result<str, agent.ToolError> = try run_server_tool(fx, cell, job, is_remote, cwd, work_root, active, allowed)
         // A tool's own error text can quote what it read.
         let (ok, text) = match ran {
             .Ok(out) => (true, out.clone())
@@ -1113,7 +1239,7 @@ pub layer FalqServerTools(
         }
         observe_since(fx.telemetry.metrics.tool_ms, started_ns)
         fx.telemetry.finish_span(fx.db, move span, if ok { "done" } else { "failed" }, if ok { "" } else { text }, std.sys.Clock.now() - started_ns)
-        let reply = run_after_tool(fx, job, plugins.view_of(), allowed, ok, text)
+        let reply = run_after_tool(fx, job, active, allowed, ok, text)
         if !ok {
             fail tool_error(call.name, reply)
         }
@@ -1128,9 +1254,12 @@ priv fn run_server_tool(
     is_remote: bool,
     cwd: str,
     work_root: str,
-    plugins: [agent.PluginManifest],
+    active: ActivePlugins,
     call: agent.ToolCall,
 ) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.SseHub, agent.LiveFanout, agent.ToolRunner, agent.McpTools, WebTools, agent.Embedder } fails { agent.ToolError } {
+    if run_override(fx, job, active, call)? is .Some(out) {
+        return out
+    }
     let sink_thread = event_thread(job)
     if call.name == "bash" && !is_remote {
         let a = tool_args(call)?
@@ -1170,7 +1299,7 @@ priv fn run_server_tool(
         return redact_json(fx, call_mcp(fx, job, srv, tool, call.args_json)?)
     }
     if agent.parse_plugin_tool_name(call.name) is .Some((pid, tname)) {
-        return redact_json(fx, run_plugin_tool(fx, plugins, pid, tname, call.args_json)?)
+        return redact_json(fx, run_plugin_tool(fx, active.plugins.view_of(), pid, tname, call.args_json)?)
     }
     if call.name == "delegate_task" {
         return std.json.encode(run_delegate(fx, job, tool_args(call)?)?)
@@ -1303,7 +1432,7 @@ priv fn run_server_tool(
     }
     if call.name == "codemode" {
         let a = tool_args(call)?
-        let all_specs = agent.builtin_tool_specs()
+        let all_specs = agent.apply_extension_tool_overrides(agent.builtin_tool_specs().view_of(), active.extensions.view_of()).specs
         for t in agent.McpTools.direct_tools() {
             all_specs.push(t.clone())
         }
@@ -1314,7 +1443,7 @@ priv fn run_server_tool(
             catalog: agent.build_codemode_catalog(all_specs.view_of()),
         }
         let script_root = if is_remote { "" } else { work_root.clone() }
-        let res = provide { agent.RedactingEventSink(sink_thread, fx.hub, fx.scrubber), FalqScriptTools(cell, job, call.id.clone(), is_remote, work_root, plugins.to_vec()) } {
+        let res = provide { agent.RedactingEventSink(sink_thread, fx.hub, fx.scrubber), FalqScriptTools(cell, job, call.id.clone(), is_remote, work_root, active) } {
             provide { RootedTools(script_root), agent.RuntimeTurnControl(fx.turns, fx.db, fx.hub, job.thread_id.clone(), job.turn_id.clone()) } {
                 agent.run_codemode_lua(req)?
             }
@@ -1330,7 +1459,7 @@ priv fn run_server_tool(
             std.json.Bad { .. } => fail tool_error(call.name, "invalid json args: 'steps' must be an array of {id, tool, args_json, ...}")
         }
         let script_root = if is_remote { "" } else { work_root.clone() }
-        let res = provide { agent.RedactingEventSink(sink_thread, fx.hub, fx.scrubber), FalqScriptTools(cell, job, call.id.clone(), is_remote, work_root, plugins.to_vec()) } {
+        let res = provide { agent.RedactingEventSink(sink_thread, fx.hub, fx.scrubber), FalqScriptTools(cell, job, call.id.clone(), is_remote, work_root, active) } {
             provide { RootedTools(script_root), agent.RuntimeTurnControl(fx.turns, fx.db, fx.hub, job.thread_id.clone(), job.turn_id.clone()) } {
                 agent.run_codemode_dag(steps.view_of())?
             }

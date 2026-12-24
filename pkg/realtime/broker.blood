@@ -33,7 +33,7 @@ pub struct ChannelStream {
     pub top_offset: u64
     pub history: Vec<Publication>
     /// `Broker.ticks` at the last publish, so the smallest is the longest idle channel.
-    pub touched: u64
+    pub touched: u64 = 0u64
 }
 
 /// Channels a broker holds unless told otherwise.

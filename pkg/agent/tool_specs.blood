@@ -11,8 +11,45 @@ pub struct ToolSpec {
 pub fn builtin_tool_specs() -> Vec<ToolSpec> {
     let out = workspace_tool_specs()
     out.append_move(orchestrator_tool_specs())
+    out.append_move(ext_tool_specs())
     out.append_move(service_tool_specs())
     out
+}
+
+/// Falq UI customization, theme, and extension management tools, shared across built-in turns and `/mcp/orchestrator`.
+pub fn ext_tool_specs() -> Vec<ToolSpec> {
+    [
+        ToolSpec {
+            name: "ext_list",
+            description: "List installed Falq extensions, themes, active UI theme/tokens, and ~/.falq/extensions directory path.",
+            params_json: "{\"type\":\"object\",\"properties\":{}}",
+        },
+        ToolSpec {
+            name: "ext_new",
+            description: "Scaffold a new folder-only Falq extension or UI theme under ~/.falq/extensions/<id>/ (ui, lua, fullstack, or theme).",
+            params_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"template\":{\"type\":\"string\",\"enum\":[\"ui\",\"lua\",\"fullstack\",\"theme\"]},\"caps\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"id\"]}",
+        },
+        ToolSpec {
+            name: "ext_check",
+            description: "Validate an extension's extension.toml manifest, capability policy, token conflicts, and UI TypeScript types.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]}",
+        },
+        ToolSpec {
+            name: "ext_apply",
+            description: "Rebuild enabled UI/theme extensions and broadcast live hot-swap reload to connected Falq web clients.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}}}",
+        },
+        ToolSpec {
+            name: "ext_verify",
+            description: "Run headless Chromium DOM/CLS/overflow/error verification on an extension (with optional auto_disable).",
+            params_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"auto_disable\":{\"type\":\"boolean\"}},\"required\":[\"id\"]}",
+        },
+        ToolSpec {
+            name: "ext_errors",
+            description: "Read recent runtime UI errors recorded for extensions.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}}}",
+        },
+    ]
 }
 
 /// Tools for files and the shell, and `tool_load`.
@@ -259,31 +296,6 @@ priv fn service_tool_specs() -> Vec<ToolSpec> {
             description: "Search the web and return titles, urls and snippets.",
             params_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\"]}",
         },
-        ToolSpec {
-            name: "ext_new",
-            description: "Scaffold a new folder-only Falq extension under ~/.falq/extensions/<id>/ (ui, lua, fullstack, or theme).",
-            params_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"template\":{\"type\":\"string\",\"enum\":[\"ui\",\"lua\",\"fullstack\",\"theme\"]},\"caps\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"id\"]}",
-        },
-        ToolSpec {
-            name: "ext_check",
-            description: "Validate an extension's extension.toml manifest, capability policy, token conflicts, and UI TypeScript types.",
-            params_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]}",
-        },
-        ToolSpec {
-            name: "ext_apply",
-            description: "Rebuild enabled UI/theme extensions and broadcast live hot-swap reload to connected clients.",
-            params_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}}}",
-        },
-        ToolSpec {
-            name: "ext_verify",
-            description: "Run headless Chromium DOM/CLS/overflow/error verification on an extension (with optional auto_disable).",
-            params_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"auto_disable\":{\"type\":\"boolean\"}},\"required\":[\"id\"]}",
-        },
-        ToolSpec {
-            name: "ext_errors",
-            description: "Read recent runtime UI errors recorded for extensions.",
-            params_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}}}",
-        },
     ]
 }
 
@@ -394,17 +406,17 @@ priv fn deferred_tool_specs(filter: ToolSpecFilter) -> Vec<ToolSpec> {
 }
 
 /// The deferred tools by purpose, in the order the index shows them.
-priv const DEFERRED_TOOL_GROUPS: [(str, [str; 5]); 10] = [
-    ("code", ["ast", "syntax_search", "fuzzy_find", "", ""]),
-    ("precise edits", ["hashline_read", "hashline_edit", "apply_patch", "", ""]),
-    ("undo", ["checkpoint", "rewind", "", "", ""]),
-    ("memory", ["memory_search", "memory_save", "core_memory_set", "", ""]),
-    ("planning", ["todo_write", "todo_read", "manage_skill", "send_to_thread", ""]),
-    ("delegated tasks", ["delegate_batch", "task_status", "task_cancel", "orchestrator_capabilities", ""]),
-    ("other threads", ["list_threads", "read_thread", "thread_interrupt", "", ""]),
-    ("documents", ["doc_write", "doc_read", "doc_list", "render_mermaid", ""]),
-    ("extensions", ["ext_new", "ext_check", "ext_apply", "ext_verify", "ext_errors"]),
-    ("batch and archives", ["codemode_dag", "archive", "", "", ""]),
+priv const DEFERRED_TOOL_GROUPS: [(str, [str; 6]); 10] = [
+    ("code", ["ast", "syntax_search", "fuzzy_find", "", "", ""]),
+    ("precise edits", ["hashline_read", "hashline_edit", "apply_patch", "", "", ""]),
+    ("undo", ["checkpoint", "rewind", "", "", "", ""]),
+    ("memory", ["memory_search", "memory_save", "core_memory_set", "", "", ""]),
+    ("planning", ["todo_write", "todo_read", "manage_skill", "send_to_thread", "", ""]),
+    ("delegated tasks", ["delegate_batch", "task_status", "task_cancel", "orchestrator_capabilities", "", ""]),
+    ("other threads", ["list_threads", "read_thread", "thread_interrupt", "", "", ""]),
+    ("documents", ["doc_write", "doc_read", "doc_list", "render_mermaid", "", ""]),
+    ("extensions", ["ext_list", "ext_new", "ext_check", "ext_apply", "ext_verify", "ext_errors"]),
+    ("batch and archives", ["codemode_dag", "archive", "", "", "", ""]),
 ]
 
 /// The deferred tools in two lines for a system prompt, or `""` when there are none. It does not change as a turn

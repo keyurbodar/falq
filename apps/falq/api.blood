@@ -895,7 +895,11 @@ pub layer FalqOpsApiLive(
     }
 
     fn list_terminals() -> TerminalsReply {
-        TerminalsReply { terminals: std.sync.Shared.with_mutex<agent.TerminalHubState, Vec<agent.TerminalInfo>>(terms) { mut st => st.list() } }
+        let items = std.sync.Shared.with_mutex<agent.TerminalHubState, Vec<agent.TerminalInfo>>(terms) { mut st => st.list() }
+        for item in mut items {
+            item.has_running_subprocess = agent.pid_has_children(item.pid)
+        }
+        TerminalsReply { terminals: items }
     }
 
     fn open_terminal(body: TerminalOpenRequest) -> agent.TerminalInfo {

@@ -426,6 +426,9 @@ pub fn serve_terminal(
         ws_send_close(fd, write_lock, 1000u16, "terminal exited")
         return
     }
+    if (machine_id.is_empty() || machine_id == "local") && !open.cwd.is_empty() {
+        std.sync.Shared.with_mutex<agent.TerminalHubState, ()>(terms, { mut st => st.prewarm_standby(open.cwd) })
+    }
     scope {
         let writer = fork { write_terminal_feed(fd, write_lock, feed) }
         ws_read_loop(fd, write_lock, buffered.view_of(), TERMINAL_IDLE_NS, { => !feed.is_closed() }, { msg =>
@@ -457,12 +460,12 @@ priv fn pump_terminals(
     let known: Map<str, bool> = Map.new()
     let eager: u64 = 0u64
     while !lane.is_closed() {
-        let now = std.sync.Shared.with_mutex<agent.TerminalHubState, Vec<(str, bool)>>(terms, { mut st =>
+        let (now, active) = std.sync.Shared.with_mutex<agent.TerminalHubState, (Vec<(str, bool)>, bool)>(terms, { mut st =>
             let _ = st.pump()
-            [(e.id.clone(), e.backend is .Exited) for e in st.sessions.values_view()]
+            ([(e.id.clone(), e.backend is .Exited) for e in st.sessions.values_view()], st.has_sessions())
         })
         for (id, change) in terminal_changes(mut known, now) { announce_terminal(hub, id, change) }
-        let nap = if now.is_empty() { TERMINAL_PUMP_IDLE_NS } else if eager > 0u64 { TERMINAL_EAGER_NS } else { TERMINAL_PUMP_NS }
+        let nap = if !active { TERMINAL_PUMP_IDLE_NS } else if eager > 0u64 { TERMINAL_EAGER_NS } else { TERMINAL_PUMP_NS }
         eager = if await_terminal_wake(wake, nap) { TERMINAL_EAGER_ROUNDS } else { eager.saturating_sub(1u64) }
     }
 }

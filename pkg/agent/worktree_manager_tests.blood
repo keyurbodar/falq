@@ -360,3 +360,41 @@ test "the pending setup marker round-trips and is kept per worktree" {
         assert !has_pending_worktree_setup(state, "/w/a")
     }
 }
+
+test "local-only and unborn repos create worktrees when origin/main is requested" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-wt-local-unborn")?
+        defer { td.close() ?? () }
+        let root = std.path.resolve(td.path())?
+
+        // 1. Local-only repo (has commits on main, NO origin remote): origin/main falls back to main.
+        let local_repo = "${root}/local-only"
+        let base = wt_repo(local_repo)?
+        let made_local = create_or_reuse_worktree(ManagedWorktreeSpec {
+            repo_dir: local_repo.clone(),
+            branch: "feat/local-fallback",
+            base_ref: "origin/main",
+        })?
+        assert made_local.base_commit == base && made_local.branch == "feat/local-fallback"
+        assert std.sys.Fs.exists("${made_local.path}/a.txt")?
+
+        // 2. Unborn repo (git init -b main, 0 commits): origin/main creates an orphan worktree.
+        let empty_repo = "${root}/empty-repo"
+        std.sys.Fs.make_dir_all(empty_repo)?
+        let _ = wt_git(empty_repo, ["init", "--quiet", "-b", "main"])?
+        let made_orphan = create_or_reuse_worktree(ManagedWorktreeSpec {
+            repo_dir: empty_repo.clone(),
+            branch: "feat/unborn",
+            base_ref: "origin/main",
+        })?
+        assert made_orphan.base_commit.is_empty() && made_orphan.branch == "feat/unborn"
+        assert std.sys.Fs.exists("${made_orphan.path}/.git")?
+
+        // 3. Flag-like or nonexistent explicit base_ref still fails on an unborn repo.
+        assert wt_failed(try create_or_reuse_worktree(ManagedWorktreeSpec {
+            repo_dir: empty_repo.clone(),
+            branch: "feat/bad-flag",
+            base_ref: "--force",
+        }), "names no commit")
+    }
+}

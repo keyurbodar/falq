@@ -273,6 +273,10 @@ priv fn add_worktree(spec: ManagedWorktreeSpec, path: str, restoring: bool) -> s
         for a in ["--track", "-b", spec.branch.clone(), "--", path.clone(), "refs/remotes/origin/${spec.branch}"] {
             args.push(a.clone())
         }
+    } else if can_use_orphan_base(repo, spec.base_ref) {
+        for a in ["--orphan", "-b", spec.branch.clone(), "--", path.clone()] {
+            args.push(a.clone())
+        }
     } else {
         base = fetch_base(spec)?
         create.created = base.clone()
@@ -283,7 +287,9 @@ priv fn add_worktree(spec: ManagedWorktreeSpec, path: str, restoring: bool) -> s
     }
     try {
         let _ = worktree_git(repo, args, WORKTREE_SLOW_GIT_TIMEOUT_NS)?
-        record_base(repo, spec.branch, base)?
+        if !base.is_empty() {
+            record_base(repo, spec.branch, base)?
+        }
         if spec.init_submodules {
             write_marker(std.path.join(worktree_admin_dir(repo, path)?, SUBMODULES_PENDING))?
         }
@@ -468,6 +474,32 @@ priv fn fetch_origin(repo: str, refspec: str) needs { std.sys.Fs, std.sys.Proces
     ], WORKTREE_SLOW_GIT_TIMEOUT_NS)?
 }
 
+/// Whether `repo` has an `origin` remote configured.
+priv fn has_origin_remote(repo: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    (worktree_git(repo, ["remote"]) ?? "").lines().contains("origin")
+}
+
+/// Whether `base_ref` names an origin remote-tracking branch.
+priv fn is_origin_ref(base_ref: str) -> bool {
+    base_ref.starts_with("origin/") || base_ref.starts_with("refs/remotes/origin/")
+}
+
+/// Whether `repo` is an unborn repository (zero commits) and `base_ref` asks for its default/unborn base
+/// rather than a missing explicit branch or flag-like revision.
+priv fn can_use_orphan_base(repo: str, base_ref: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if base_ref.starts_with("-") || commit_of(repo, "HEAD").is_some() {
+        return false
+    }
+    if base_ref.is_empty() || base_ref == "HEAD" {
+        return true
+    }
+    let unborn_head = worktree_git(repo, ["symbolic-ref", "--quiet", "--short", "HEAD"]) ?? ""
+    if !unborn_head.is_empty() && base_ref == unborn_head {
+        return true
+    }
+    is_origin_ref(base_ref) && !has_origin_remote(repo) && !unborn_head.is_empty() && origin_branch(base_ref) == unborn_head
+}
+
 /// The spec's base as of the last fetch.
 priv fn local_base(spec: ManagedWorktreeSpec) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
     if spec.start_from_origin && !is_full_hash(spec.base_ref) {
@@ -479,7 +511,20 @@ priv fn local_base(spec: ManagedWorktreeSpec) -> Option<str> needs { std.sys.Fs,
             return .Some(commit)
         }
     }
-    commit_of(spec.repo_dir, if spec.base_ref.is_empty() { "HEAD" } else { spec.base_ref.clone() })
+    if commit_of(spec.repo_dir, if spec.base_ref.is_empty() { "HEAD" } else { spec.base_ref.clone() }) is .Some(commit) {
+        return .Some(commit)
+    }
+    // Local-only repo with no `origin` remote: fall back from `origin/<branch>` to the local branch or HEAD.
+    if is_origin_ref(spec.base_ref) && !has_origin_remote(spec.repo_dir) {
+        let name = origin_branch(spec.base_ref)
+        if !name.is_empty() {
+            if commit_of(spec.repo_dir, "refs/heads/${name}") is .Some(commit) {
+                return .Some(commit)
+            }
+        }
+        return commit_of(spec.repo_dir, "HEAD")
+    }
+    .None
 }
 
 priv fn is_full_hash(rev: str) -> bool {

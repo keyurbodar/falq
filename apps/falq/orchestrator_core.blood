@@ -1781,6 +1781,7 @@ priv const ORCHESTRATOR_TOKEN_SEC: i64 = 86_400i64
 priv fn orchestrator_access(fx: FalqRuntime, job: agent.TurnJob, is_remote: bool) -> Option<OrchestratorAccess> needs { std.sys.Clock } {
     let port = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(fx.listen_port) { p => p.load(std.sync.Ordering.Acquire) }
     let usable = agent.orchestrator_tool_specs().any({ s => agent.is_tool_allowed_by_list(s.name, job.options.allowed_tools.view_of()) })
+        || agent.ext_tool_specs().any({ s => agent.is_tool_allowed_by_list(s.name, job.options.allowed_tools.view_of()) })
     if port == 0u64 || port > 65_535u64 || is_remote || !usable {
         return .None
     }
@@ -1825,7 +1826,7 @@ priv fn approval_wait_key(turn_id: str, call_id: str) -> str { "approval:${card_
 /// Whether a tool changes anything, so that a turn which asks about its tools has to ask about it.
 priv fn is_mutating_orchestrator_tool(name: str) -> bool {
     match name {
-        "delegate_task" | "delegate_batch" | "task_cancel" | "send_to_thread" | "thread_interrupt" => true
+        "delegate_task" | "delegate_batch" | "task_cancel" | "send_to_thread" | "thread_interrupt" | "ext_new" | "ext_apply" | "ext_verify" => true
         _ => false
     }
 }
@@ -1884,15 +1885,23 @@ priv fn ask_about_mcp_call(fx: FalqRuntime, job: agent.TurnJob, call_id: str, ca
     agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "approval_pending", w.finish())
 }
 
-/// [[run_orchestrator_tool]] for external harnesses, behind `POST /mcp/orchestrator`.
+/// [[run_orchestrator_tool]] and Falq UI/extension tools for external harnesses, behind `POST /mcp/orchestrator`.
 pub layer OrchestratorDispatchLive(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>): OrchestratorDispatch needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
     fn list_tools(claims: OrchestratorClaims) -> Vec<OrchestratorToolDef> {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
         // Asked before the first turn runs, the list is whole; each call is checked anyway.
-        let allowed = if mcp_caller(fx, claims) is .Some(job) { job.options.allowed_tools.clone() } else { [] }
+        let allowed: Vec<str> = []
+        let is_subagent: bool = claims.depth > 0u64
+        if mcp_caller(fx, claims) is .Some(job) {
+            allowed = job.options.allowed_tools.clone()
+            is_subagent = !job.options.parent_thread_id.is_empty()
+        }
+        let specs = agent.orchestrator_tool_specs()
+        specs.append_move(agent.ext_tool_specs())
         [OrchestratorToolDef { name: s.name.clone(), description: s.description.clone(), input_schema_json: s.params_json.clone() }
-            for s in agent.orchestrator_tool_specs() if agent.is_tool_allowed_by_list(s.name, allowed.view_of())]
+            for s in specs
+            if agent.is_tool_allowed_by_list(s.name, allowed.view_of()) && !(is_subagent && agent.is_top_level_only_tool(s.name))]
     }
 
     fn call_tool(claims: OrchestratorClaims, name: str, args_json: str) -> OrchestratorToolReply {
@@ -1902,12 +1911,17 @@ pub layer OrchestratorDispatchLive(cell: std.sync.Shared<std.sync.Mutex<FalqRunt
             return OrchestratorToolReply { text: "the turn this token was made for is over", is_error: true }
         }
         let call = agent.ToolCall { id: "mcp:${std.sys.Clock.wall().ns}:${std.sync.next_unique_id()}", name: name.clone(), args_json: args_json.clone() }
+        let thread_cwd = if load_thread(fx, job.thread_id) is .Some(t) { t.cwd.clone() } else { "" }
         let ran: Result<str, agent.ToolError> = try {
             check_tool_allowed(job, name)?
             // First, so that nobody is asked about a call that is refused anyway.
             check_plan_mode(job, call)?
             approve_mcp_call(fx, job, call)?
-            run_orchestrator_tool(fx, job, call, true)?
+            if run_ext_agent_tool(fx, thread_cwd, call)? is .Some(ext_out) {
+                redact_json(fx, ext_out)
+            } else {
+                run_orchestrator_tool(fx, job, call, true)?
+            }
         }
         match ran {
             .Ok(text) => OrchestratorToolReply { text: text.clone() }

@@ -394,6 +394,12 @@ test "falq ext CLI new/info/check/apply/errors/reset and agent ext_* tools refus
             args_json: "{\"id\":\"agent-ext\",\"template\":\"lua\"}",
         })?
         assert created is .Some(s) && s.contains("\"ok\":true")
+        let listed = run_ext_agent_tool(fx, "", agent.ToolCall {
+            id: "c1b",
+            name: "ext_list",
+            args_json: "{}",
+        })?
+        assert listed is .Some(s) && s.contains("\"agent-ext\"") && s.contains("\"extensions_dir\"")
         let checked = run_ext_agent_tool(fx, "", agent.ToolCall {
             id: "c2",
             name: "ext_check",

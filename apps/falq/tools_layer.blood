@@ -1969,7 +1969,7 @@ priv fn refuse_workspace_cap_escalation(tool: str, cwd: str, caps: agent.Extensi
     }
 }
 
-/// Handles `ext_new`, `ext_check`, `ext_apply`, `ext_verify`, and `ext_errors` agent tool calls.
+/// Handles `ext_list`, `ext_new`, `ext_check`, `ext_apply`, `ext_verify`, and `ext_errors` agent tool calls.
 /// Returns `.None` for any other tool name.
 pub fn run_ext_agent_tool(
     fx: FalqRuntime,
@@ -1977,6 +1977,32 @@ pub fn run_ext_agent_tool(
     call: agent.ToolCall,
 ) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     match call.name {
+        "ext_list" => {
+            let cfg = fx.current_config()
+            let exts = installed_extensions(fx, cwd)
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("extensions_dir", agent.extensions_dir(fx.home_dir))
+            w.field_str("config_path", ext_config_target(fx))
+            w.field_str("active_theme", cfg.ui.theme)
+            w.field_array("extensions") { mut arr =>
+                for e in exts {
+                    arr.begin_object()
+                    arr.field_str("id", e.id)
+                    arr.field_str("name", e.name)
+                    arr.field_str("version", e.version)
+                    arr.field_str("path", e.path)
+                    arr.field_str("trust_scope", e.trust_scope)
+                    arr.field_bool("has_ui", !e.ui.entry.is_empty())
+                    arr.field_bool("has_theme", !e.theme.file.is_empty())
+                    arr.field_str("theme_id", e.theme.id)
+                    arr.field_str("theme_file", e.theme.file)
+                    arr.end_object()
+                }
+            }
+            w.end_object()
+            .Some(w.finish())
+        }
         "ext_new" => {
             let a = tool_args(call)?
             let id = agent.arg_req_str(a, "id")?

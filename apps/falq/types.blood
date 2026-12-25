@@ -8,6 +8,10 @@ pub struct HealthReply {
     pub version: str
     /// A UUID kept in the database, the same across restarts and addresses; empty when it could not be read.
     pub environment_id: str = ""
+    /// Hostname of the machine running this Falq server (e.g. from `/etc/hostname`), if readable.
+    pub hostname: str = ""
+    /// Operating system running this Falq server (`linux`, `macos`, etc.).
+    pub os: str = "linux"
 }
 
 @derive(std.Json)

@@ -44,7 +44,10 @@ pub layer FalqEdge(environment_id: str): http.App needs { http.App, std.sys.Fs }
 
     fn handle(mut req: http.Request) -> http.Response {
         match req.route_id {
-            ROUTE_HEALTH => http.Response.json(200u16, HealthReply { status: "ok", engine: "falq-blood", version: "0.1.0", environment_id: environment_id.clone() })
+            ROUTE_HEALTH => {
+                let host = (std.sys.Fs.read_text("/etc/hostname") ?? "").trim()
+                http.Response.json(200u16, HealthReply { status: "ok", engine: "falq-blood", version: "0.1.0", environment_id: environment_id.clone(), hostname: host })
+            }
             ROUTE_STATS => http.Response.json(200u16, store.read_sys_stats())
             ROUTE_OPENAPI => openapi_response()
             _ => http.App.handle(mut req)

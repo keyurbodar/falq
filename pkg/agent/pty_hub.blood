@@ -34,6 +34,8 @@ pub struct TerminalInfo {
     pub cwd: str
     pub rows: u64
     pub cols: u64
+    pub pid: u64 = 0u64
+    pub has_running_subprocess: bool = false
 }
 
 @derive(Eq, Show)
@@ -264,8 +266,23 @@ priv fn TermEntry.retire(mut e: TermEntry, reason: str) -> Option<u64> {
     handle
 }
 
+/// The child shell PID of a boxed PTY handle, or 0 if closed.
+pub fn pty_process_id(h: u64) -> u64 {
+    std.hot.try_with_box<pty.Pty, u64>(h, { p => p.process_id().raw().to_u64() }) ?? 0u64
+}
+
+/// Whether `pid` currently has any direct child process (Linux `/proc/<pid>/task/<pid>/children`).
+pub fn pid_has_children(pid: u64) -> bool needs { std.sys.Fs } {
+    if pid == 0u64 {
+        return false
+    }
+    let text = std.sys.Fs.read_text("/proc/${pid}/task/${pid}/children") ?? ""
+    !text.trim().is_empty()
+}
+
 priv fn TermEntry.info(e: TermEntry) -> TerminalInfo {
-    TerminalInfo { id: e.id.clone(), cwd: e.cwd.clone(), rows: e.rows, cols: e.cols }
+    let pid = if e.backend is .Local { pty_handle } { pty_process_id(pty_handle) } else { 0u64 }
+    TerminalInfo { id: e.id.clone(), cwd: e.cwd.clone(), rows: e.rows, cols: e.cols, pid: pid }
 }
 
 /// The shells to try for an environment, best first: its `SHELL`, then `/bin/bash`, then `/bin/sh`. A `SHELL`

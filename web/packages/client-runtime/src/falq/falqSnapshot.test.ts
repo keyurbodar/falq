@@ -143,11 +143,16 @@ describe("opening a thread", () => {
       }) as typeof globalThis.fetch,
     });
     return Effect.gen(function* () {
-      const { session } = yield* connect;
+      const { prepared, session } = yield* connect;
       const thread = yield* followThread(session);
       yield* eventually(() => expect(thread.runs()).toHaveLength(39));
       expect(thread.texts()?.[0]).toBe("user: ask m263");
+      // Older history is NOT eagerly fetched — it loads on demand via loadEarlier.
+      expect(snapshotRequests(server)).toEqual(["?tail=80"]);
+      const env = falqEnvironments.get(prepared.environmentId);
+      expect(env?.store.model("t1")?.hasMoreHistory).toBe(true);
       answerRest();
+      yield* env!.loadEarlier!("t1");
       yield* eventually(() => expect(thread.runs()).toHaveLength(301));
       const projection = thread.projection();
       expect(thread.texts()?.slice(0, 2)).toEqual(["user: ask m1", "assistant: answer m1"]);
@@ -214,8 +219,10 @@ describe("opening a thread", () => {
     const server = serveSnapshots(new FalqTestServer());
     server.timeline.set("t1", finishedTurns(100));
     return Effect.gen(function* () {
-      const { session } = yield* connect;
+      const { prepared, session } = yield* connect;
       const thread = yield* followThread(session);
+      yield* eventually(() => expect(thread.runs()).toHaveLength(40));
+      yield* falqEnvironments.get(prepared.environmentId)!.loadEarlier!("t1");
       yield* eventually(() => expect(thread.runs()).toHaveLength(100));
       const before = snapshotRequests(server).length;
       server.timeline.set("t1", finishedTurns(102));

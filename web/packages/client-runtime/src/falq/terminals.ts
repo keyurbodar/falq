@@ -35,12 +35,47 @@ export function falqTerminalKey(id: string): FalqTerminalKey | null {
     : null;
 }
 
-/** What only Falq's listing tells of a terminal, as of when it was last read. */
+const SIGNAL_NUMBERS: Readonly<Record<string, number>> = {
+  SIGHUP: 1,
+  SIGINT: 2,
+  SIGQUIT: 3,
+  SIGKILL: 9,
+  SIGTERM: 15,
+};
+
+function parseExitSignal(value: number | string | null | undefined): number | null {
+  if (value == null) return null;
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  const trimmed = value.trim().toUpperCase();
+  if (trimmed === "") return null;
+  if (trimmed in SIGNAL_NUMBERS) return SIGNAL_NUMBERS[trimmed]!;
+  const parsed = Number(trimmed);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/** What only Falq's listing or `terminal_updated` tells of a terminal. */
 interface TerminalProcess {
   readonly pid: number | null;
   readonly hasRunningSubprocess: boolean;
+  readonly label: string | null;
+  readonly status: Status;
+  readonly exitCode: number | null;
+  readonly exitSignal: number | null;
+  readonly cwd: string;
+  readonly rows: number;
+  readonly cols: number;
 }
-const UNKNOWN_PROCESS: TerminalProcess = { pid: null, hasRunningSubprocess: false };
+const UNKNOWN_PROCESS: TerminalProcess = {
+  pid: null,
+  hasRunningSubprocess: false,
+  label: null,
+  status: "running",
+  exitCode: null,
+  exitSignal: null,
+  cwd: "",
+  rows: 24,
+  cols: 80,
+};
 
 type Status = TerminalSessionSnapshot["status"];
 
@@ -68,6 +103,7 @@ export class FalqTerminals {
   readonly #options: FalqTerminalsOptions;
   readonly #open = new Map<string, OpenTerminal>();
   readonly #processes = new Map<string, TerminalProcess>();
+  readonly #observers = new Map<string, Set<(event: TerminalAttachStreamEvent) => void>>();
   readonly #metadataListeners = new Set<(event: TerminalMetadataStreamEvent) => void>();
 
   constructor(options: FalqTerminalsOptions) {
@@ -92,6 +128,48 @@ export class FalqTerminals {
     listener({ type: "snapshot", snapshot: this.#snapshot(terminal) });
     terminal.listeners.add(listener);
     return () => void terminal.listeners.delete(listener);
+  }
+
+  /** Passively observes a terminal without opening a new PTY socket if one is not already open. */
+  observe(
+    key: FalqTerminalKey,
+    listener: (event: TerminalAttachStreamEvent) => void,
+  ): () => void {
+    const id = falqTerminalId(key);
+    const open = this.#open.get(id);
+    if (open !== undefined) {
+      listener({ type: "snapshot", snapshot: this.#snapshot(open) });
+      open.listeners.add(listener);
+      return () => void open.listeners.delete(listener);
+    }
+    const proc = this.#processOf(key);
+    listener({
+      type: "snapshot",
+      snapshot: {
+        ...key,
+        cwd: proc.cwd || ".",
+        worktreePath: null,
+        status: proc.status,
+        pid: proc.pid,
+        history: "",
+        exitCode: proc.exitCode,
+        exitSignal: proc.exitSignal,
+        label: proc.label || key.terminalId,
+        updatedAt: new Date(this.#options.now()).toISOString(),
+        rows: proc.rows,
+        cols: proc.cols,
+      },
+    });
+    let set = this.#observers.get(id);
+    if (set === undefined) {
+      set = new Set();
+      this.#observers.set(id, set);
+    }
+    set.add(listener);
+    return () => {
+      set.delete(listener);
+      if (set.size === 0) this.#observers.delete(id);
+    };
   }
 
   /** False when the terminal has ended, so nothing was written. */
@@ -122,15 +200,43 @@ export class FalqTerminals {
 
   /** Takes in Falq's listing, and reports the terminals whose process it tells news of. */
   listed(terminals: ReadonlyArray<FalqTerminal>): void {
-    for (const { id, cwd, pid, has_running_subprocess: hasRunningSubprocess } of terminals) {
+    for (const item of terminals) {
+      const {
+        id,
+        cwd,
+        pid,
+        rows,
+        cols,
+        has_running_subprocess: hasRunningSubprocess,
+        label,
+        status,
+        exit_code: exitCode,
+        exit_signal: exitSignal,
+      } = item;
       const key = falqTerminalKey(id);
       if (key === null) continue;
       const before = this.#processes.get(id);
-      const process = { pid: pid > 0 ? pid : null, hasRunningSubprocess };
+      const nextStatus: Status =
+        status === "exited" ? "exited" : status === "error" ? "error" : "running";
+      const process: TerminalProcess = {
+        pid: pid > 0 ? pid : null,
+        hasRunningSubprocess,
+        label: label.trim() !== "" ? label.trim() : before?.label ?? null,
+        status: nextStatus,
+        exitCode: exitCode ?? before?.exitCode ?? null,
+        exitSignal: parseExitSignal(exitSignal) ?? before?.exitSignal ?? null,
+        cwd: cwd || before?.cwd || "",
+        rows: rows > 0 ? rows : before?.rows ?? DEFAULT_ROWS,
+        cols: cols > 0 ? cols : before?.cols ?? DEFAULT_COLS,
+      };
       if (
         before !== undefined &&
         before.pid === process.pid &&
-        before.hasRunningSubprocess === process.hasRunningSubprocess
+        before.hasRunningSubprocess === process.hasRunningSubprocess &&
+        before.label === process.label &&
+        before.status === process.status &&
+        before.exitCode === process.exitCode &&
+        before.exitSignal === process.exitSignal
       ) {
         continue;
       }
@@ -143,11 +249,12 @@ export class FalqTerminals {
 
   #emitActivity(terminal: OpenTerminal): void {
     const { key, rows, cols } = terminal;
+    const proc = this.#processOf(key);
     this.#emit(terminal, {
       type: "activity",
       ...key,
-      hasRunningSubprocess: this.#processOf(key).hasRunningSubprocess,
-      label: key.terminalId,
+      hasRunningSubprocess: proc.hasRunningSubprocess,
+      label: proc.label || key.terminalId,
       rows,
       cols,
     });
@@ -164,13 +271,82 @@ export class FalqTerminals {
     this.#emit(terminal, { type: "cleared", ...key });
   }
 
-  /** Falq reports a terminal that anyone opened, cleared or closed. */
-  updated(event: { readonly terminal_id: string; readonly kind: string; readonly cwd: string }) {
+  /** Falq reports a terminal that anyone opened, changed activity, cleared, exited or closed. */
+  updated(event: {
+    readonly terminal_id: string;
+    readonly kind: string;
+    readonly cwd: string;
+    readonly pid?: number;
+    readonly rows?: number;
+    readonly cols?: number;
+    readonly has_running_subprocess?: boolean;
+    readonly label?: string;
+    readonly exit_code?: number | null;
+    readonly exit_signal?: number | string | null;
+  }) {
     const key = falqTerminalKey(event.terminal_id);
     if (key === null) return;
     if (event.kind === "cleared") return this.clear(key);
-    if (event.kind === "closed" || event.kind === "exited") return this.closed(key);
-    this.#emitMetadata({ type: "upsert", terminal: this.summary(key, event.cwd) });
+    if (event.kind === "closed") return this.closed(key);
+    const id = event.terminal_id;
+    const before = this.#processes.get(id);
+    if (event.kind === "exited") {
+      const exitCode = event.exit_code ?? null;
+      const exitSignal = parseExitSignal(event.exit_signal);
+      const proc: TerminalProcess = {
+        pid: event.pid && event.pid > 0 ? event.pid : (before?.pid ?? null),
+        hasRunningSubprocess: false,
+        label:
+          event.label !== undefined && event.label.trim() !== ""
+            ? event.label.trim()
+            : (before?.label ?? null),
+        status: "exited",
+        exitCode,
+        exitSignal,
+        cwd: event.cwd || before?.cwd || "",
+        rows: event.rows && event.rows > 0 ? event.rows : (before?.rows ?? DEFAULT_ROWS),
+        cols: event.cols && event.cols > 0 ? event.cols : (before?.cols ?? DEFAULT_COLS),
+      };
+      this.#processes.set(id, proc);
+      const terminal = this.#open.get(id);
+      if (terminal !== undefined) {
+        terminal.status = "exited";
+        this.#emit(terminal, { type: "exited", ...key, exitCode, exitSignal });
+      }
+      this.#emitToObservers(id, { type: "exited", ...key, exitCode, exitSignal });
+      this.#emitMetadata({ type: "upsert", terminal: this.summary(key, proc.cwd) });
+      return;
+    }
+    const nextLabel =
+      event.label !== undefined && event.label.trim() !== ""
+        ? event.label.trim()
+        : event.has_running_subprocess === false
+          ? null
+          : (before?.label ?? null);
+    const proc: TerminalProcess = {
+      pid: event.pid && event.pid > 0 ? event.pid : (before?.pid ?? null),
+      hasRunningSubprocess:
+        event.has_running_subprocess ?? before?.hasRunningSubprocess ?? false,
+      label: nextLabel,
+      status: "running",
+      exitCode: null,
+      exitSignal: null,
+      cwd: event.cwd || before?.cwd || "",
+      rows: event.rows && event.rows > 0 ? event.rows : (before?.rows ?? DEFAULT_ROWS),
+      cols: event.cols && event.cols > 0 ? event.cols : (before?.cols ?? DEFAULT_COLS),
+    };
+    this.#processes.set(id, proc);
+    const terminal = this.#open.get(id);
+    if (terminal !== undefined) this.#emitActivity(terminal);
+    this.#emitToObservers(id, {
+      type: "activity",
+      ...key,
+      hasRunningSubprocess: proc.hasRunningSubprocess,
+      label: proc.label || key.terminalId,
+      rows: proc.rows,
+      cols: proc.cols,
+    });
+    this.#emitMetadata({ type: "upsert", terminal: this.summary(key, proc.cwd) });
   }
 
   /** Drops the terminal here; `client.closeTerminal` ends its process. */
@@ -183,6 +359,7 @@ export class FalqTerminals {
       terminal.socket.close();
       this.#emit(terminal, { type: "closed", ...key });
     }
+    this.#emitToObservers(id, { type: "closed", ...key });
     this.#emitMetadata({ type: "remove", ...key });
   }
 
@@ -193,17 +370,17 @@ export class FalqTerminals {
 
   summary(key: FalqTerminalKey, cwd: string): TerminalSummary {
     const terminal = this.#open.get(falqTerminalId(key));
-    const { pid, hasRunningSubprocess } = this.#processOf(key);
+    const proc = this.#processOf(key);
     return {
       ...key,
-      cwd: cwd === "" ? "." : cwd,
+      cwd: cwd === "" ? (proc.cwd || ".") : cwd,
       worktreePath: null,
-      status: terminal?.status ?? "running",
-      pid,
-      exitCode: null,
-      exitSignal: null,
-      hasRunningSubprocess,
-      label: key.terminalId,
+      status: terminal?.status ?? proc.status,
+      pid: proc.pid,
+      exitCode: proc.exitCode,
+      exitSignal: proc.exitSignal,
+      hasRunningSubprocess: proc.hasRunningSubprocess,
+      label: proc.label || key.terminalId,
       updatedAt: new Date(this.#options.now()).toISOString(),
     };
   }
@@ -286,16 +463,17 @@ export class FalqTerminals {
   }
 
   #snapshot(terminal: OpenTerminal): TerminalSessionSnapshot {
+    const proc = this.#processOf(terminal.key);
     return {
       ...terminal.key,
       cwd: terminal.cwd,
       worktreePath: null,
       status: terminal.status,
-      pid: this.#processOf(terminal.key).pid,
+      pid: proc.pid,
       history: terminal.history,
-      exitCode: null,
-      exitSignal: null,
-      label: terminal.key.terminalId,
+      exitCode: proc.exitCode,
+      exitSignal: proc.exitSignal,
+      label: proc.label || terminal.key.terminalId,
       updatedAt: new Date(this.#options.now()).toISOString(),
       rows: terminal.rows,
       cols: terminal.cols,
@@ -305,6 +483,13 @@ export class FalqTerminals {
 
   #emit(terminal: OpenTerminal, event: TerminalAttachStreamEvent): void {
     for (const listener of terminal.listeners) listener(event);
+    this.#emitToObservers(falqTerminalId(terminal.key), event);
+  }
+
+  #emitToObservers(id: string, event: TerminalAttachStreamEvent): void {
+    const observers = this.#observers.get(id);
+    if (observers === undefined) return;
+    for (const listener of observers) listener(event);
   }
 
   #emitMetadata(event: TerminalMetadataStreamEvent): void {

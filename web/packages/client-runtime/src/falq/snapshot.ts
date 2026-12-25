@@ -174,6 +174,10 @@ export function loadFalqThreadTail(
       );
     }
     if (snapshot.context_tokens > 0) model.setContextUsage(snapshot.context_tokens);
+    model.setHistoryPagination(
+      tail.rest !== null,
+      tail.rest === null ? null : String(tail.rest.beforeSeq),
+    );
   });
 }
 
@@ -185,6 +189,9 @@ function detailSnapshot(store: FalqStore, threadId: string, epoch: string, seque
     snapshotSequence: sequence,
     eventLogId: epoch,
     projection: model.projection(),
+    ...(model.hasMoreHistory
+      ? { hasMoreHistory: true, historyCursor: model.historyCursor }
+      : {}),
   } satisfies OrchestrationV2ThreadDetailSnapshot;
 }
 

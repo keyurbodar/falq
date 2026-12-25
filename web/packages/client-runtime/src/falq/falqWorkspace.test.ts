@@ -416,6 +416,7 @@ describe("branches and worktrees", () => {
             Effect.map(({ refs, ...rest }) => ({ ...rest, names: refs.map(({ name }) => name) })),
           );
         expect(yield* list()).toEqual({
+          isAtRepositoryRoot: true,
           isRepo: true,
           hasPrimaryRemote: true,
           names: ["feat", "main", "origin/fix/it"],

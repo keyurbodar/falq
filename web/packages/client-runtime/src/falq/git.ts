@@ -5,12 +5,22 @@ import type {
   ReviewDiffPreviewInput,
   ReviewDiffPreviewSource,
 } from "@t3tools/contracts/review";
+import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 
 import type { FalqClient } from "./client.ts";
 import { falqRejection, type FalqRequestError } from "./errors.ts";
 import { type FalqPatchFile, falqFilePatch, readFalqPatch, revertFalqPatch } from "./patch.ts";
-import type { FalqGitUpstream } from "./wire.ts";
+import type {
+  FalqGitBranchChanges,
+  FalqGitFileChange,
+  FalqGitPr,
+  FalqGitStatus,
+  FalqGitUpstream,
+} from "./wire.ts";
+
+const isProviderKind = Schema.is(SourceControlProviderKind);
 
 export const isDefaultBranch = (name: string) => name === "main" || name === "master";
 
@@ -41,12 +51,164 @@ const NO_UPSTREAM: Pick<FalqGitUpstream, "status" | "remote_branches"> = {
 export const readFalqUpstream = (client: FalqClient, cwd: string) =>
   client.gitUpstream(cwd).pipe(Effect.catch(() => Effect.succeed(NO_UPSTREAM)));
 
+export interface FalqGitRichPayload {
+  readonly cwd: string;
+  readonly repo_root: string;
+  readonly branch: string;
+  readonly detached: boolean;
+  readonly head_oid: string;
+  readonly is_default_ref: boolean;
+  readonly has_primary_remote: boolean;
+  readonly provider_kind: string;
+  readonly provider_name: string;
+  readonly provider_base_url: string;
+  readonly upstream_ref: string;
+  readonly has_upstream: boolean;
+  readonly ahead: number;
+  readonly behind: number;
+  readonly ahead_of_default: number;
+  readonly staged_count: number;
+  readonly unstaged_count: number;
+  readonly untracked_count: number;
+  readonly conflicted_count: number;
+  readonly insertions: number;
+  readonly deletions: number;
+  readonly files_digest: string;
+  readonly files: ReadonlyArray<FalqGitFileChange>;
+  readonly branch_changes?: FalqGitBranchChanges | null | undefined;
+  readonly refs_revision: number;
+  readonly pr?: FalqGitPr | null | undefined;
+}
+
+export function hasRichGitFields(
+  data: Pick<
+    FalqGitRichPayload,
+    | "branch"
+    | "detached"
+    | "is_default_ref"
+    | "has_primary_remote"
+    | "provider_kind"
+    | "has_upstream"
+    | "files_digest"
+    | "files"
+    | "refs_revision"
+    | "branch_changes"
+    | "pr"
+  >,
+): boolean {
+  return (
+    data.files_digest !== "" ||
+    data.files.length > 0 ||
+    data.provider_kind !== "" ||
+    data.refs_revision > 0 ||
+    data.detached ||
+    data.is_default_ref ||
+    data.has_primary_remote ||
+    data.has_upstream ||
+    data.branch_changes != null ||
+    data.pr != null
+  );
+}
+
+/** Converts Blood's rich `GitRichStatus` or inline `vcs_status_changed` directly with 0 HTTP calls. */
+export function falqVcsStatusFromRich(
+  data: FalqGitRichPayload,
+  fallbackSummary?: { readonly repo_root: string; readonly branch: string; readonly head_oid: string; readonly changed_files: number } | null,
+): FalqVcsStatus {
+  const rawBranch = data.branch || fallbackSummary?.branch || "";
+  const branch = data.detached || rawBranch === "" || rawBranch === "HEAD" ? null : rawBranch;
+  const headSha = data.head_oid || fallbackSummary?.head_oid || "";
+  const rootPath = data.repo_root || fallbackSummary?.repo_root || "";
+  const files = data.files.map(({ path, insertions, deletions }) => ({
+    path,
+    insertions,
+    deletions,
+  }));
+  const countFromStats =
+    data.staged_count + data.unstaged_count + data.untracked_count + data.conflicted_count;
+  const fileCount = Math.max(files.length, countFromStats, fallbackSummary?.changed_files ?? 0);
+  const providerKind = data.provider_kind.trim();
+  const pr =
+    data.pr != null && data.pr.number > 0
+      ? {
+          number: data.pr.number,
+          title: data.pr.title.trim() || `PR #${data.pr.number}`,
+          url: data.pr.url,
+          baseRef: data.pr.base_ref || "main",
+          headRef: data.pr.head_ref || branch || "HEAD",
+          state:
+            data.pr.state === "merged"
+              ? ("merged" as const)
+              : data.pr.state === "closed"
+                ? ("closed" as const)
+                : ("open" as const),
+          isDraft: data.pr.is_draft,
+          ...(data.pr.updated_at !== "" ? { updatedAt: data.pr.updated_at } : {}),
+        }
+      : null;
+  return {
+    local: {
+      isRepo: true,
+      ...(isProviderKind(providerKind)
+        ? {
+            sourceControlProvider: {
+              kind: providerKind,
+              name: data.provider_name.trim() || providerKind,
+              baseUrl: data.provider_base_url,
+            },
+          }
+        : {}),
+      hasPrimaryRemote: data.has_primary_remote,
+      isDefaultRef: data.is_default_ref || (branch !== null && isDefaultBranch(branch)),
+      refName: branch,
+      ...(headSha === "" ? {} : { headSha }),
+      hasWorkingTreeChanges: fileCount > 0 || data.insertions > 0 || data.deletions > 0,
+      workingTree: {
+        ...(rootPath === "" ? {} : { rootPath }),
+        files,
+        fileCount,
+        ...(data.files_digest === "" ? {} : { filesDigest: data.files_digest }),
+        insertions:
+          data.insertions > 0
+            ? data.insertions
+            : files.reduce((total, file) => total + file.insertions, 0),
+        deletions:
+          data.deletions > 0
+            ? data.deletions
+            : files.reduce((total, file) => total + file.deletions, 0),
+      },
+      ...(data.branch_changes != null
+        ? {
+            branchChanges: {
+              baseRef: data.branch_changes.base_ref || null,
+              insertions: data.branch_changes.insertions,
+              deletions: data.branch_changes.deletions,
+            },
+          }
+        : {}),
+    },
+    remote: {
+      hasUpstream: data.has_upstream,
+      aheadCount: data.ahead,
+      behindCount: data.behind,
+      ...(data.ahead_of_default > 0 ? { aheadOfDefaultCount: data.ahead_of_default } : {}),
+      pr,
+      ...(data.refs_revision > 0 ? { refsRevision: data.refs_revision } : {}),
+    },
+  };
+}
+
 export const readFalqVcsStatus = Effect.fnUntraced(function* (
   client: FalqClient,
   cwd: string,
 ): Effect.fn.Return<FalqVcsStatus, FalqRequestError> {
-  const { ok, summary } = yield* client.gitStatus(cwd);
-  if (!ok || summary == null) return NOT_A_REPOSITORY;
+  const reply: FalqGitStatus = yield* client.gitStatus(cwd);
+  if (!reply.ok) return NOT_A_REPOSITORY;
+  if (hasRichGitFields(reply)) {
+    return falqVcsStatusFromRich(reply, reply.summary);
+  }
+  const { summary } = reply;
+  if (summary == null) return NOT_A_REPOSITORY;
   const [patch, { status }] = yield* Effect.all(
     [
       // The count can leave out files git does not track yet, which the patch has.
@@ -100,8 +262,45 @@ export function splitRemoteBranch(name: string): {
   return { remote: name.slice(0, Math.max(0, split)), branch: name.slice(split + 1) };
 }
 
-/** The folder's branches, local ones first. A remote one that is also local is told by the local. */
+/** The folder's branches, local ones first. Uses single-call `POST /api/v1/git/refs` when available. */
 export const readFalqRefs = Effect.fnUntraced(function* (client: FalqClient, cwd: string) {
+  const fast = yield* client.gitRefs(cwd).pipe(
+    Effect.catchTag("FalqUnsupportedError", () => Effect.succeed(null)),
+  );
+  if (fast !== null) {
+    const local: Array<VcsRef> = [];
+    const remote: Array<VcsRef> = [];
+    let isAtRepositoryRoot = true;
+    for (const ref of fast.refs) {
+      if (!ref.is_at_repo_root) isAtRepositoryRoot = false;
+      if (ref.is_remote) {
+        const parts = splitRemoteBranch(ref.name);
+        if (parts.remote === "" || parts.branch === "HEAD") continue;
+        remote.push({
+          name: ref.name,
+          isRemote: true,
+          remoteName: parts.remote,
+          current: false,
+          isDefault: ref.is_default || isDefaultBranch(parts.branch),
+          worktreePath: null,
+        });
+      } else {
+        local.push({
+          name: ref.name,
+          current: ref.is_current,
+          isDefault: ref.is_default || isDefaultBranch(ref.name),
+          ...(ref.upstream_ref !== "" ? { upstreamRef: ref.upstream_ref } : {}),
+          worktreePath: ref.worktree_path !== "" ? ref.worktree_path : null,
+        });
+      }
+    }
+    return {
+      local,
+      remote,
+      hasPrimaryRemote: remote.length > 0 || local.some((ref) => ref.upstreamRef !== undefined),
+      isAtRepositoryRoot,
+    };
+  }
   const [{ branches }, { worktrees }, upstream] = yield* Effect.all(
     [client.gitBranches(cwd), client.gitWorktrees(cwd), readFalqUpstream(client, cwd)],
     { concurrency: 3 },
@@ -131,7 +330,12 @@ export const readFalqRefs = Effect.fnUntraced(function* (client: FalqClient, cwd
       },
     ];
   });
-  return { local, remote, hasPrimaryRemote: upstream.status?.has_primary_remote ?? false };
+  return {
+    local,
+    remote,
+    hasPrimaryRemote: upstream.status?.has_primary_remote ?? false,
+    isAtRepositoryRoot: true,
+  };
 });
 
 // ---- review ----
@@ -272,6 +476,23 @@ export const readFalqBranchCommits = Effect.fnUntraced(function* (
   cwd: string,
   baseRef: string | undefined,
 ) {
+  const fast = yield* client
+    .gitBranchCommits({
+      cwd,
+      ...(baseRef === undefined ? {} : { base_ref: baseRef }),
+      limit: COMMITS_LISTED,
+    })
+    .pipe(Effect.catchTag("FalqUnsupportedError", () => Effect.succeed(null)));
+  if (fast !== null) {
+    return {
+      commits: fast.commits.map(({ hash, subject, date }) => ({
+        sha: hash,
+        subject,
+        committedAt: date,
+      })),
+      truncated: fast.commits.length >= COMMITS_LISTED,
+    };
+  }
   const [{ commits }, { status }] = yield* Effect.all(
     [client.gitLog(cwd, COMMITS_LISTED), readFalqUpstream(client, cwd)],
     { concurrency: 2 },

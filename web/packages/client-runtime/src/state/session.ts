@@ -26,6 +26,7 @@ import {
   RemoteEnvironmentAuthUndeclaredStatusError,
 } from "../rpc/http.ts";
 import type { RpcSession } from "../rpc/session.ts";
+import { falqSessionState } from "../falq/mapping.ts";
 import {
   EnvironmentSessions,
   initialConfigChanges,
@@ -157,6 +158,9 @@ function makeEnvironmentSessionAtoms<R, E>(
     return runtime
       .atom((get) => {
         const prepared = Option.getOrNull(get(preparedConnectionValueAtom(environmentId)));
+        if (prepared?.transport === "falq") {
+          return Effect.succeed(falqSessionState(true));
+        }
         // Each established connection fetches anew, and a failure retries while it stays up,
         // so a fetch that failed mid-reconnect cannot outlive the socket that recovered.
         const connection = AsyncResult.getOrElse(get(transportSessionAtom(environmentId)), () =>

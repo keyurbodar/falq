@@ -148,7 +148,7 @@ describe("arranging threads", () => {
             expectedGroup: null,
           }),
         );
-        expect(stale.message).toContain("another group");
+        expect(stale.message).toContain("The thread group changed.");
 
         yield* dispatch(session, { type: "thread.unpin", threadId: T1 });
         yield* dispatch(session, { type: "thread.active.reorder", threadId: T1, orderKey: "c" });

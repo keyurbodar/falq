@@ -728,9 +728,9 @@ describe("live thread news", () => {
       turnEnd("turn:t1:m0", "no credit", "failed"),
       turnItem(TURN, "user", "go"),
     ]);
-    server.on("GET /api/v1/subagents", () => ({
-      tasks: [{ task_id: "t2", parent_thread_id: "t1", prompt: "go", status: "running" }],
-    }));
+    server.subagents = [
+      { task_id: "t2", parent_thread_id: "t1", prompt: "go", status: "running" },
+    ];
     server.cards = [
       {
         thread_id: "t1",

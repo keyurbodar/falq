@@ -542,6 +542,71 @@ describe("reviewing changes", () => {
     );
   });
 
+  it.live("bounds feature-branch commits against baseRef without an upstream tracking branch", () => {
+    const { server } = repository();
+    server.on("POST /api/v1/git/upstream", () => ({
+      ok: true,
+      status: { has_primary_remote: true, has_upstream: false, upstream_ref: "", ahead: 0, behind: 0 },
+      remote_branches: ["origin/main"],
+    }));
+    server.on("POST /api/v1/git/worktrees", () => ({
+      ok: true,
+      worktrees: [
+        { path: "/repo", head: "babe1234", branch: "main" },
+        { path: "/repo.worktrees/feat", head: "feed2222", branch: "feat" },
+      ],
+    }));
+    const manyCommits = [
+      { hash: "feed2222", subject: "feat 2", date: "2026-01-03T00:00:00Z" },
+      { hash: "feed1111", subject: "feat 1", date: "2026-01-02T00:00:00Z" },
+      { hash: "babe1234", subject: "main tip", date: "2026-01-01T00:00:00Z" },
+      ...Array.from({ length: 50 }, (_, i) => ({
+        hash: `01d0${String(i).padStart(4, "0")}`,
+        subject: `old ${i}`,
+        date: "2025-12-01T00:00:00Z",
+      })),
+    ];
+    server.on("POST /api/v1/git/log", () => ({ ok: true, commits: manyCommits }));
+    return withClient(server, (client) =>
+      Effect.gen(function* () {
+        const list = client[WS_METHODS.reviewGetBranchCommits];
+        const byBranch = yield* list({ cwd: "/repo.worktrees/feat", baseRef: "main" });
+        expect(byBranch).toMatchObject({
+          commits: [{ sha: "feed2222" }, { sha: "feed1111" }],
+          truncated: false,
+        });
+        const bySha = yield* list({ cwd: "/repo.worktrees/feat", baseRef: "babe1234" });
+        expect(bySha).toMatchObject({
+          commits: [{ sha: "feed2222" }, { sha: "feed1111" }],
+          truncated: false,
+        });
+        // Unresolvable baseRef with non-empty diff caps fallback instead of dumping 50+ commits.
+        const capped = yield* list({ cwd: "/repo.worktrees/feat", baseRef: "origin/main" });
+        expect(capped.truncated).toBe(true);
+        expect(capped.commits).toHaveLength(20);
+      }),
+    );
+  });
+
+  it.live("invalidates checkouts cache on worktree mutations", () => {
+    const { server } = repository();
+    server.on("GET /api/v1/workspace/entries", () => ({ entries: [], truncated: false }));
+    return withClient(server, (client) =>
+      Effect.gen(function* () {
+        const cwd = "/repo.worktrees/x";
+        yield* client[WS_METHODS.projectsListEntries]({ cwd });
+        const afterFirst = server.requested("POST /api/v1/git/worktrees").length;
+        // Cached on second call.
+        yield* client[WS_METHODS.projectsListEntries]({ cwd });
+        expect(server.requested("POST /api/v1/git/worktrees")).toHaveLength(afterFirst);
+        // Removing a worktree invalidates the checkouts cache.
+        yield* client[WS_METHODS.vcsRemoveWorktree]({ cwd: "/repo", path: cwd, force: true });
+        yield* client[WS_METHODS.projectsListEntries]({ cwd });
+        expect(server.requested("POST /api/v1/git/worktrees")).toHaveLength(afterFirst + 1);
+      }),
+    );
+  });
+
   it.live("gives both versions of a file", () => {
     const { server } = repository();
     server.on("GET /api/v1/workspace/file", () => ({ ok: true, content: "y\n", size_bytes: 2 }));

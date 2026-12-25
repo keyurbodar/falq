@@ -156,6 +156,17 @@ describe("FalqWsTransport", () => {
       protocols: ["falq.v1", "falq.bearer.k3y"],
     });
   });
+
+  it("wakes awaitCall waiters when the socket closes so disconnected callers never hang", async () => {
+    const { sockets, webSocket } = socketRecorder();
+    const transport = new FalqWsTransport({ url: "ws://falq.test/ws", webSocket });
+    sockets[0]?.accept();
+    const waiting = transport.awaitCall();
+    sockets[0]?.close(1006, "gone");
+    await expect(waiting).resolves.toBeUndefined();
+    // Subsequent awaitCall after close also resolves immediately.
+    await expect(transport.awaitCall()).resolves.toBeUndefined();
+  });
 });
 
 describe("FalqTerminalSocket", () => {
@@ -227,5 +238,15 @@ describe("FalqTerminalSocket", () => {
     socket.accept();
     socket.close(1006);
     expect(log).toEqual(["detached 1006"]);
+  });
+
+  it("clears queued input on close and ignores writes after close", () => {
+    const { terminal, socket } = open();
+    terminal.input("before-open\r");
+    socket.close(1006);
+    terminal.input("after-close\r");
+    // Even if onopen were erroneously triggered later, nothing queued before/after close is sent.
+    socket.accept();
+    expect(socket.sent).toEqual([]);
   });
 });

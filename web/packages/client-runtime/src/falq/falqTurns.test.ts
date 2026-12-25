@@ -93,6 +93,35 @@ describe("a live Falq turn", () => {
     ]);
   });
 
+  it("preserves longer streamed bash output when tool_finished sends a truncated summary", () => {
+    const longOutput = "x".repeat(40_000);
+    const truncatedOutput = "x".repeat(32_768);
+    const turn = run(
+      start(),
+      ["tool_started", { call_id: "b", name: "bash" }],
+      ["tool_output_delta", { call_id: "b", chunk: longOutput }],
+      ["tool_finished", { call_id: "b", name: "bash", output: truncatedOutput }],
+    );
+    const tool = turn.parts[0];
+    expect(tool?.kind === "tool" ? tool.output.length : 0).toBe(40_000);
+  });
+
+  it("populates structured question answers on live tool_finished matching reload", () => {
+    const formAnswer = JSON.stringify({ env: "prod", regions: ["us", "eu"] });
+    const live = run(
+      start(),
+      ["tool_started", { call_id: "q", name: "ask_user", args_json: '{"question":"Deploy?"}' }],
+      ["question_requested", { call_id: "q", question: "Deploy?", options: [] }],
+      ["tool_finished", { call_id: "q", name: "ask_user", output: formAnswer, blocked: false }],
+    );
+    expect(live.parts[1]).toMatchObject({
+      kind: "question",
+      callId: "q",
+      answers: { env: "prod", regions: ["us", "eu"] },
+      state: "resolved",
+    });
+  });
+
   it("counts tokens as each step ends, and notes a compaction", () => {
     const usage = { input_tokens: 90, output_tokens: 10, cache_read_tokens: 40 };
     const turn = run(
@@ -322,6 +351,28 @@ describe("a Falq thread's history", () => {
       question: "Which?",
       options: ["a", "b"],
       answers: { answer: "b" },
+      state: "resolved",
+    });
+  });
+
+  it("parses JSON multi-field form answers in answeredCard on reload", () => {
+    const formQuestion = JSON.stringify({
+      message: "Configure",
+      fields: [{ name: "env" }, { name: "regions" }],
+    });
+    const formAnswer = JSON.stringify({ env: "prod", regions: ["us", "eu"] });
+    const { turns } = read({
+      items: items(
+        turnItem(TURN, "user", "one"),
+        call("q", "ask_user", JSON.stringify({ question: formQuestion, options: [] })),
+        result("q", "ask_user", formAnswer),
+        turnEnd(TURN, "ok"),
+      ),
+    });
+    expect(turns[0]?.parts[0]).toMatchObject({
+      kind: "question",
+      callId: "q",
+      answers: { env: "prod", regions: ["us", "eu"] },
       state: "resolved",
     });
   });

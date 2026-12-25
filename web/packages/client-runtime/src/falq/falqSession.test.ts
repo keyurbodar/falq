@@ -28,7 +28,11 @@ import {
   target,
   turnRow,
 } from "./falqTestSession.ts";
+import { falqDescriptor } from "./mapping.ts";
 import { makeFalqTransport } from "./session.ts";
+import { BoundedSet, FalqStore, LruMap } from "./store.ts";
+import { decodeFalqEvent, FalqBootstrap } from "./wire.ts";
+import * as Schema from "effect/Schema";
 
 describe("connecting the primary environment to Falq", () => {
   it.live("goes through the driver without touching a T3 endpoint", () => {
@@ -615,5 +619,196 @@ describe("the app's requests", () => {
       expect(error).toMatchObject({ _tag: "FalqUnsupportedError" });
       expect(server.requests).toHaveLength(before);
     }).pipe(Effect.scoped, Effect.provide(driverLayer(server)));
+  });
+
+  it.live("fetches attachment metadata when a live queue_updated brings unknown blobs", () => {
+    const server = new FalqTestServer();
+    server.on(
+      "GET /api/v1/blobs/b9/raw",
+      () =>
+        new Response("x", {
+          status: 206,
+          headers: { "content-type": "image/png", "content-range": "bytes 0-0/42" },
+        }),
+    );
+    return Effect.gen(function* () {
+      const { session } = yield* connect;
+      const thread = yield* followThread(session);
+      yield* eventually(() => expect(thread.texts()).toEqual([]));
+      server.publish("thread:t1", "queue_updated", {
+        thread_id: "t1",
+        items: [queuedRow("q9", "with pic", { attachments_json: '["b9"]' })],
+      });
+      yield* eventually(() => {
+        expect(thread.projection()?.messages[0]?.attachments).toMatchObject([
+          { type: "image", id: "b9", mimeType: "image/png", sizeBytes: 42 },
+        ]);
+      });
+    }).pipe(Effect.scoped, Effect.provide(driverLayer(server)));
+  });
+
+  it.live("notifies config subscribers when machine_status_changed arrives", () => {
+    const server = new FalqTestServer();
+    server.machines = [
+      { id: "m1", name: "Builder", endpoint: "https://m1.test", status: "online", enabled: true },
+    ];
+    return Effect.gen(function* () {
+      const { session } = yield* connect;
+      const updates: Array<unknown> = [];
+      yield* session.subscribeServerConfig({}).pipe(
+        Stream.runForEach((event) => Effect.sync(() => void updates.push(event))),
+        Effect.forkScoped,
+      );
+      yield* eventually(() => expect(updates).toHaveLength(1));
+      server.publish("app:events", "machine_status_changed", {
+        machine_id: "m1",
+        status: "offline",
+      });
+      yield* eventually(() => expect(updates).toHaveLength(2));
+    }).pipe(Effect.scoped, Effect.provide(driverLayer(server)));
+  });
+
+  it.live("retries finding an unknown turn after a transient pendingTurns failure", () => {
+    const server = new FalqTestServer();
+    let pendingCalls = 0;
+    let failPending = false;
+    server.on("GET /api/v1/turns/pending", () => {
+      pendingCalls += 1;
+      if (failPending) return new Response("unavailable", { status: 503 });
+      return { turns: server.pending, pending_requests: server.cards };
+    });
+    return Effect.gen(function* () {
+      const { session } = yield* connect;
+      const thread = yield* followThread(session);
+      yield* eventually(() => expect(thread.texts()).toEqual([]));
+      const before = pendingCalls;
+      failPending = true;
+      server.publish("thread:t1", "text_delta", { text: "hel" });
+      yield* eventually(() => expect(pendingCalls).toBe(before + 1));
+      // Let the 503 rejection settle and clear the in-flight lookup flag before the next delta.
+      yield* Effect.sleep("20 millis");
+      failPending = false;
+      server.pending = [turnRow("turn:t1:remote", { prompt: "from elsewhere" })];
+      server.publish("thread:t1", "text_delta", { text: "lo" });
+      yield* eventually(() =>
+        expect(thread.texts()).toEqual(["user: from elsewhere", "assistant: hello"]),
+      );
+    }).pipe(Effect.scoped, Effect.provide(driverLayer(server)));
+  });
+});
+
+describe("FalqStore live frames and bounded caches", () => {
+  const makeStore = () => {
+    const descriptor = falqDescriptor("https://falq.test", {
+      status: "ok",
+      engine: "blood",
+      version: "2.0.0",
+    });
+    const store = new FalqStore(descriptor, () => 1_000);
+    store.applyBootstrap(
+      Schema.decodeUnknownSync(FalqBootstrap)({
+        epoch: "e1",
+        sequence: 1,
+        threads: [threadRow("t1")],
+        machines: [{ id: "m1", name: "M1", status: "online" }],
+      }),
+      [],
+    );
+    return store;
+  };
+
+  it("routes btw_delta, btw_done, worktree_setup and machine_status_changed to listeners", () => {
+    const store = makeStore();
+    const model = store.openModel("t1")!;
+    const btwEvents: Array<string> = [];
+    const modelBtwEvents: Array<string> = [];
+    const setupEvents: Array<string> = [];
+    const machineEvents: Array<string> = [];
+    store.listenBtw(({ threadId, event, state }) =>
+      btwEvents.push(`${threadId}:${event.event}:${state.status}:${state.answer}`),
+    );
+    model.listenBtw((event, state) => modelBtwEvents.push(`${event.event}:${state.answer}`));
+    store.listenWorktreeSetup((state) =>
+      setupEvents.push(`${state.threadId}:${state.status}:${state.worktreePath}`),
+    );
+    store.listenMachines((machines) =>
+      machineEvents.push(machines.map((m) => `${m.id}=${m.status}`).join(",")),
+    );
+
+    model.apply(
+      decodeFalqEvent("btw_delta", {
+        thread_id: "t1",
+        topic_id: "top1",
+        turn_id: "btw1",
+        delta: "Part 1 ",
+      })!,
+    );
+    model.apply(
+      decodeFalqEvent("btw_done", {
+        thread_id: "t1",
+        topic_id: "top1",
+        turn_id: "btw1",
+        status: "complete",
+        answer: "Part 1 Part 2",
+        inject_text: "note",
+        error: "",
+      })!,
+    );
+    store.applyEvent(
+      decodeFalqEvent("worktree_setup", {
+        thread_id: "t1",
+        worktree_path: "/repo.worktrees/wt1",
+        status: "ready",
+        error: "",
+      })!,
+      { epoch: "e1", offset: 2 },
+    );
+    store.applyEvent(
+      decodeFalqEvent("machine_status_changed", { machine_id: "m1", status: "offline" })!,
+      { epoch: "e1", offset: 3 },
+    );
+
+    expect(btwEvents).toEqual([
+      "t1:btw_delta:streaming:Part 1 ",
+      "t1:btw_done:complete:Part 1 Part 2",
+    ]);
+    expect(modelBtwEvents).toEqual(["btw_delta:Part 1 ", "btw_done:Part 1 Part 2"]);
+    expect(model.btwTurn("btw1")).toMatchObject({
+      status: "complete",
+      answer: "Part 1 Part 2",
+      injectText: "note",
+    });
+    expect(setupEvents).toEqual(["t1:ready:/repo.worktrees/wt1"]);
+    expect(store.worktreeSetup("t1")).toMatchObject({
+      worktreePath: "/repo.worktrees/wt1",
+      status: "ready",
+    });
+    expect(model.worktreeSetup).toMatchObject({ worktreePath: "/repo.worktrees/wt1" });
+    expect(machineEvents).toEqual(["m1=online", "m1=offline"]);
+  });
+
+  it("caps unclaimed turn events at 500 by evicting oldest entries", () => {
+    const store = makeStore();
+    const model = store.openModel("t1")!;
+    for (let i = 0; i < 600; i += 1) {
+      model.apply(decodeFalqEvent("text_delta", { text: `${i},` })!);
+    }
+    model.start("turn:t1:late", { text: "go", atMs: 1_000 });
+    const textPart = model.turns[0]?.parts.find((part) => part.kind === "text");
+    expect(textPart?.kind === "text" ? textPart.text.startsWith("100,") : false).toBe(true);
+    expect(textPart?.kind === "text" ? textPart.text.endsWith("599,") : false).toBe(true);
+  });
+
+  it("bounds LruMap and BoundedSet to their max capacity", () => {
+    const lru = new LruMap<string, number>(3);
+    lru.set("a", 1).set("b", 2).set("c", 3);
+    // Touch "a" so "b" becomes least recently used.
+    expect(lru.get("a")).toBe(1);
+    lru.set("d", 4);
+    expect([...lru.keys()]).toEqual(["c", "a", "d"]);
+
+    const set = new BoundedSet<string>(3);
+    set.add("a").add("b").add("c").add("d");
+    expect([...set]).toEqual(["b", "c", "d"]);
   });
 });

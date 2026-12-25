@@ -96,6 +96,8 @@ export class FalqWsTransport {
         for (const call of this.#calls.values()) call.reject(error);
         this.#calls.clear();
         this.#listeners.clear();
+        for (const wake of this.#callWaiters) wake();
+        this.#callWaiters.clear();
         reject(error);
         reportClosed(error);
       };
@@ -117,9 +119,9 @@ export class FalqWsTransport {
     });
   }
 
-  /** Resolves on the next call sent without an answer yet, or at once when one is out. */
+  /** Resolves on the next call sent without an answer yet, or at once when one is out or closed. */
   awaitCall(): Promise<void> {
-    if (this.awaitingReply) return Promise.resolve();
+    if (this.awaitingReply || this.#closeError !== null) return Promise.resolve();
     return new Promise((resolve) => this.#callWaiters.add(resolve));
   }
 

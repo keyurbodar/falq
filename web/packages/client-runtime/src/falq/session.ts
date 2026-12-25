@@ -30,7 +30,7 @@ import {
   type FalqWebSocketConstructor,
   FalqWsTransport,
 } from "./socket.ts";
-import { FalqStore, NO_HOOKS } from "./store.ts";
+import { BoundedSet, FalqStore, MAX_CACHE_ENTRIES, NO_HOOKS } from "./store.ts";
 import { FalqTerminals } from "./terminals.ts";
 import type { FalqThreadModel } from "./thread.ts";
 import {
@@ -236,9 +236,17 @@ function followThreads(context: {
       [timeline(threadId), client.pendingTurns, client.queue(threadId), client.todos(threadId)],
       { concurrency: 4 },
     );
+    const sinceQueue = held()
+      .slice(from)
+      .flatMap((event) =>
+        event.event === "queue_updated"
+          ? event.data.items.flatMap((item) => readJsonStrings(item.attachments_json))
+          : [],
+      );
     yield* readAttachments([
       ...items.flatMap((item) => readJsonStrings(item.attachment_ids_json)),
       ...queue.items.flatMap((item) => readJsonStrings(item.attachments_json)),
+      ...sinceQueue,
     ]);
     store.updateModel(threadId, (model) =>
       model.load({
@@ -293,8 +301,29 @@ function followThreads(context: {
       );
     const listener: FalqChannelListener = {
       onEvent: (event) => {
-        if (held === null) store.updateModel(threadId, (current) => current.apply(event));
-        else held.push(event);
+        if (held !== null) {
+          held.push(event);
+          return;
+        }
+        store.updateModel(threadId, (current) => current.apply(event));
+        if (event.event === "queue_updated") {
+          const missing = event.data.items
+            .flatMap((item) => readJsonStrings(item.attachments_json))
+            .filter((id) => !store.attachments.has(id));
+          if (missing.length > 0) {
+            run(
+              readAttachments(missing).pipe(
+                Effect.andThen(
+                  Effect.sync(() => {
+                    if (missing.some((id) => store.attachments.has(id))) {
+                      store.updateModel(threadId, (current) => current.refreshAttachments());
+                    }
+                  }),
+                ),
+              ),
+            );
+          }
+        }
       },
       onReset: () => {
         held = [];
@@ -356,14 +385,21 @@ function followThreads(context: {
   const findTurn = (threadId: string) =>
     client.pendingTurns.pipe(
       Effect.map(({ turns }) => {
+        let found = false;
         for (const turn of turns.filter((candidate) => candidate.thread_id === threadId)) {
           if (turn.phase === "queued") continue;
+          found = true;
           store.updateModel(threadId, (model) =>
             model.start(turn.id, { text: turn.prompt, atMs: turn.created_at }),
           );
         }
+        if (!found) store.model(threadId)?.clearUnknownTurnLookup();
       }),
-      Effect.ignore,
+      Effect.catch(() =>
+        Effect.sync(() => {
+          store.model(threadId)?.clearUnknownTurnLookup();
+        }),
+      ),
     );
 
   return {
@@ -559,7 +595,7 @@ export function makeFalqTransport(options: FalqTransportOptions): PrimaryTranspo
     }
     const environment: Environment = {
       store: new FalqStore(descriptor, options.now),
-      delivered: new Set(),
+      delivered: new BoundedSet<string>(MAX_CACHE_ENTRIES),
       assetUrls: new Map(),
     };
     environments.set(descriptor.environmentId, environment);

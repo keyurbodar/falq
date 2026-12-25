@@ -64,6 +64,7 @@ export interface FalqTerminalSocketOptions {
   readonly webSocket?: FalqWebSocketConstructor;
 }
 
+const WEB_SOCKET_CONNECTING = 0;
 const WEB_SOCKET_OPEN = 1;
 
 export class FalqTerminalSocket {
@@ -101,6 +102,7 @@ export class FalqTerminalSocket {
       else listener.onError(frame.message);
     };
     this.#socket.onclose = ({ code }) => {
+      this.#queued.length = 0;
       if (!ended) listener.onDetached(code);
     };
   }
@@ -128,6 +130,6 @@ export class FalqTerminalSocket {
 
   #send(frame: string | Uint8Array<ArrayBuffer>): void {
     if (this.#socket.readyState === WEB_SOCKET_OPEN) this.#socket.send(frame);
-    else this.#queued.push(frame);
+    else if (this.#socket.readyState === WEB_SOCKET_CONNECTING) this.#queued.push(frame);
   }
 }

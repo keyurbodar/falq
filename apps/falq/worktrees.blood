@@ -41,7 +41,12 @@ pub struct WorktreeReply {
 priv struct WorktreeSetupEvent {
     pub project_id: str
     pub path: str
-    pub terminal_id: str
+    /// Empty for the setup of a task, which has no terminal.
+    pub terminal_id: str = ""
+    /// The task whose worktree it is, if any.
+    pub thread_id: str = ""
+    /// The same as `path`.
+    pub worktree_path: str = ""
     /// `started`, `output`, `completed` or `failed`.
     pub status: str
     pub chunk: str = ""
@@ -166,9 +171,78 @@ priv fn drop_worktree(fx: FalqRuntime, body: WorktreeRequest) -> OkReply needs {
 // ---- setup scripts ----
 
 priv fn announce_setup(fx: FalqRuntime, ev: WorktreeSetupEvent) needs { std.sys.Clock, http.SseHub, agent.LiveFanout } {
-    let json = std.json.encode(ev)
+    let json = std.json.encode(WorktreeSetupEvent { worktree_path: ev.path.clone(), ..ev.clone() })
     agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "worktree_setup", json)
     if !ev.project_id.is_empty() { agent.publish_live(fx.hub, "workspace:${ev.project_id}", "worktree_setup", json) }
+}
+
+/// How often the setup of a task looks whether its turn was cancelled.
+priv const TASK_SETUP_LOOK_NS: u64 = 250_000_000u64
+
+/// Runs the setup script of the project in the new worktree of a task, before the task works in it. A script that fails is
+/// announced and stops nothing; it is run again when the task has its next turn.
+priv fn set_up_task_worktree(fx: FalqRuntime, job: agent.TurnJob, path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
+    if turn_note(fx, job.thread_id, NOTE_SETUP_DUE) is .None {
+        return
+    }
+    let repo = if worktree_at(path) is .Some(w) { w.repo } else { path.clone() }
+    let project = worktree_project(fx, WorktreeRequest { repo_dir: repo })
+    if project is .Some(p) && !p.setup_script.trim().is_empty() {
+        let ev = WorktreeSetupEvent { project_id: p.id.clone(), path: path.clone(), thread_id: job.thread_id.clone(), status: "started" }
+        announce_setup(fx, ev)
+        let ran = provide { RuntimeProcessTracker(fx.processes, fx.children, job.turn_id) } { run_task_setup(fx, job, path, p.setup_script) }
+        if ran is .Err(why) {
+            announce_setup(fx, WorktreeSetupEvent { status: "failed", error: redact(fx, why), ..ev })
+            return
+        }
+        announce_setup(fx, WorktreeSetupEvent { status: "completed", exit_code: .Some(0i64), ..ev })
+    }
+    std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s =>
+        while (s.recv_workflow_mail(job.thread_id, NOTE_SETUP_DUE) ?? .None) is .Some(_) {}
+    }
+}
+
+priv fn run_task_setup(fx: FalqRuntime, job: agent.TurnJob, path: str, script: str) -> Result<(), str> needs { std.sys.Clock, std.sys.Process, agent.ProcessTracker } {
+    let cmd = std.sys.Command {
+        program: "/bin/sh",
+        args: ["-c", script.clone()],
+        cwd: path.clone(),
+        env: .Some(agent.merge_child_env(fx.base_child_env, [])),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: SETUP_LIMIT_NS,
+    }
+    let started: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })
+    let .Ok(child) = move started else { return .Err("the setup script did not start") }
+    let pid = child.pid()
+    agent.ProcessTracker.track(pid, pid, "worktree setup")
+    let deadline = std.sys.Clock.now() + SETUP_LIMIT_NS
+    let stopped = ""
+    loop {
+        if fx.turns.is_cancelled(job.thread_id) { stopped = agent.CANCELLED_TOOL_OUTPUT }
+        if std.sys.Clock.now() >= deadline { stopped = "the setup script ran for too long" }
+        if !stopped.is_empty() { break }
+        match try child.wait_within(TASK_SETUP_LOOK_NS) {
+            .Ok(.None) => {}
+            .Ok(.Some(_)) => break
+            .Err(_) => {
+                stopped = "the setup script could not be followed"
+                break
+            }
+        }
+    }
+    agent.ProcessTracker.untrack(pid)
+    if !stopped.is_empty() {
+        std.sys.IoChild.abort(move child)
+        return .Err(stopped)
+    }
+    let ended: Result<std.sys.Output, std.sys.IoError> = try std.sys.IoChild.close(move child)
+    let out = ended.ok() ?? return .Err("the setup script did not end cleanly")
+    if out.status is .Code { code } && code == 0u8 {
+        return .Ok(())
+    }
+    let said = "${out.stdout}${out.stderr}".trim()
+    .Err("the setup script failed: ${said[said.floor_char_boundary(said.len().saturating_sub(SETUP_CHUNK_BYTES))..said.len()]}")
 }
 
 /// The process of a terminal that runs on this machine.

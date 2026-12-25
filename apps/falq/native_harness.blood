@@ -169,9 +169,11 @@ priv fn native_failure(message: str) -> agent.LlmError { agent.LlmError { status
 priv fn is_plan_turn(t: ExternalTurn) -> bool { store.InteractionMode.parse(t.interaction_mode) == .Some(.Plan) }
 
 /// What of a turn is fixed when its process starts.
-priv fn native_start_key(t: ExternalTurn, h: store.HarnessConfig) -> str {
+priv fn native_start_key(t: ExternalTurn, h: store.HarnessConfig, driver: NativeDriver) -> str {
     let parts: Vec<str> = [h.driver.clone(), h.command.clone(), t.cwd.clone(), t.model.clone(), t.interaction_mode.clone(), t.runtime_mode.clone(), std.text.join(h.args, "\0")]
     parts.push(if t.orchestrator is .Some(access) { access.url.clone() } else { "" })
+    // An agent reads its token once, when it starts, and a token is good for one turn only. Pi has no use for one.
+    parts.push(if driver != .Pi && t.orchestrator is .Some(access) { access.token.clone() } else { "" })
     std.text.join(parts, "\0\0")
 }
 
@@ -272,7 +274,7 @@ priv fn start_native(t: ExternalTurn, h: store.HarnessConfig, driver: NativeDriv
         rx: agent.LineBuf.new(),
         log: "",
         driver: driver,
-        started_for: native_start_key(t, h),
+        started_for: native_start_key(t, h, driver),
         started_ns: std.sys.Clock.now(),
         session_id: session_id.clone(),
         next_id: 1i64,
@@ -525,14 +527,14 @@ priv fn NativeSession.text_prompt(s: NativeSession, t: ExternalTurn) -> str {
 
 /// Runs one turn on the thread's agent, starting or replacing the process when needed, and keeps a healthy one.
 pub fn run_native_turn(t: ExternalTurn, h: store.HarnessConfig, driver: NativeDriver, session_id: str) -> agent.ExternalTurnResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, http.Client, agent.EventSink, agent.TurnAbort, agent.TurnControl, agent.ApprovalDetails, agent.ProcessTracker, NativeSessions } fails { agent.LlmError } {
-    let wanted = native_start_key(t, h)
+    let wanted = native_start_key(t, h, driver)
     let resume = session_id.clone()
     let held = NativeSessions.checkout(t.thread_id, t.harness)
     if held is .Some(handle) {
         let now = std.sys.Clock.now()
         let fits = std.hot.try_with_box_mut<NativeSession, bool>(handle) { mut s =>
             // One whose session was taken from the thread, after an error say, starts over too.
-            let same = s.healthy && s.started_for == wanted && now - s.started_ns < NATIVE_MAX_AGE_NS && (s.session_id == session_id || driver == .Pi)
+            let same = s.healthy && !t.fresh_context && s.started_for == wanted && now - s.started_ns < NATIVE_MAX_AGE_NS && (s.session_id == session_id || driver == .Pi)
             same && (s.child.try_wait() ?? .None) is .None
         } ?? false
         if !fits {

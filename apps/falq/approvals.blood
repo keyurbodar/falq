@@ -29,20 +29,35 @@ priv fn requested_decision(body: ConfirmRequest) -> Option<agent.ApprovalDecisio
     }
 }
 
-/// The approval that waits on `thread_id`, by the call it names or the first when it names none.
-priv fn waiting_approval(fx: FalqRuntime, thread_id: str, call_id: str) -> Option<PendingCard> needs { std.sys.Fs } {
-    let cards = std.sync.Shared.with_mutex<store.Store, Vec<PendingCard>>(fx.db) { mut s => pending_cards(mut s, thread_id) }
-    for card in cards {
-        if card.kind == "approval" && (call_id.is_empty() || card.call_id == call_id) {
-            return .Some(card.clone())
-        }
-    }
-    .None
-}
-
 @derive(std.Json)
 priv struct ApprovalCardWire {
     pub tool: str = ""
+}
+
+/// The name of a decision, as [[requested_decision]] reads it.
+priv fn decision_name(decision: agent.ApprovalDecision) -> str {
+    match decision {
+        .Accept => "accept"
+        .AcceptForSession => "accept_for_session"
+        .AcceptAlways => "accept_always"
+        .Decline { .. } => "decline"
+        .Cancel => "cancel"
+    }
+}
+
+/// Whether a person allowed `tool` on this thread for the session or for good.
+priv fn is_remembered_approval(book_ref: std.sync.Shared<std.sync.Mutex<ApprovalBook>>, db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>, thread_id: str, tool: str) -> bool needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex<ApprovalBook, bool>(book_ref) { mut book => book.session.contains(grant_key(thread_id, tool)) }
+        || std.sync.Shared.with_mutex<store.Store, bool>(db_ref) { mut s => s.has_approval_grant(thread_id, tool) ?? false }
+}
+
+/// Takes the answer to an approval, which counts once.
+priv fn take_decision(book_ref: std.sync.Shared<std.sync.Mutex<ApprovalBook>>, key: str) -> Option<agent.ApprovalDecision> {
+    std.sync.Shared.with_mutex<ApprovalBook, Option<agent.ApprovalDecision>>(book_ref) { mut book =>
+        let found: Option<agent.ApprovalDecision> = book.decisions.get_cloned(key)
+        if found is .Some(_) { let _ = book.decisions.remove(key) }
+        found
+    }
 }
 
 /// Remembers what `decision` allows from here on, and leaves the whole of it for whoever asked.
@@ -70,12 +85,7 @@ priv fn drop_decisions(fx: FalqRuntime, turn_id: str) {
 /// Hands an ACP agent the whole answer to an approval, so that it can remember it too.
 pub layer BookedApprovals(book_ref: std.sync.Shared<std.sync.Mutex<ApprovalBook>>, turn_id: str): agent.ApprovalDetails {
     fn take(call_id: str) -> Option<agent.ApprovalDecision> {
-        let key = card_key(turn_id, call_id)
-        std.sync.Shared.with_mutex<ApprovalBook, Option<agent.ApprovalDecision>>(book_ref) { mut book =>
-            let found: Option<agent.ApprovalDecision> = book.decisions.get_cloned(key)
-            if found is .Some(_) { let _ = book.decisions.remove(key) }
-            found
-        }
+        take_decision(book_ref, card_key(turn_id, call_id))
     }
 }
 
@@ -87,9 +97,7 @@ pub layer RememberedApprovals(
     thread_id: str,
 ): agent.TurnControl needs { agent.TurnControl, std.sys.Fs } {
     fn request_confirm(call_id: str, tool: str, args_json: str) -> bool {
-        let known = std.sync.Shared.with_mutex<ApprovalBook, bool>(book_ref) { mut book => book.session.contains(grant_key(thread_id, tool)) }
-            || std.sync.Shared.with_mutex<store.Store, bool>(db_ref) { mut s => s.has_approval_grant(thread_id, tool) ?? false }
-        known || agent.TurnControl.request_confirm(call_id, tool, args_json)
+        is_remembered_approval(book_ref, db_ref, thread_id, tool) || agent.TurnControl.request_confirm(call_id, tool, args_json)
     }
 
     ..

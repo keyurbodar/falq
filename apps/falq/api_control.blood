@@ -185,6 +185,36 @@ pub layer OAuthCallbackGate(limiter: ClientLimiter, m: FalqMetrics): http.Exchan
 }
 
 /// The reply for a write, with what stopped it.
+/// The longest a call waits for a terminal to show what a command printed.
+priv const EXEC_WAIT_MS: u64 = 1_200u64
+
+/// How long a terminal is quiet once it has shown it all.
+priv const EXEC_QUIET_NS: u64 = 150_000_000u64
+
+/// The screen of a terminal once it stops changing, or after `timeout_ms`. Leaves the terminals free while it waits.
+priv fn settled_screen(terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>, id: str, timeout_ms: u64) -> TerminalScreenReply needs { std.sys.Clock, pty.PtySys, std.os.Libc } {
+    let started = std.sys.Clock.now()
+    let limit = (if timeout_ms > 0u64 { std.num.min(timeout_ms, EXEC_WAIT_MS) } else { EXEC_WAIT_MS }) * 1_000_000u64
+    let last = ""
+    let changed_at: Option<u64> = .None
+    loop {
+        let screen = std.sync.Shared.with_mutex<agent.TerminalHubState, Option<str>>(terms) { mut st =>
+            let _ = st.pump()
+            st.screen_plain(id)
+        }
+        let .Some(now_shown) = screen else { return TerminalScreenReply { found: false, error: "terminal not found" } }
+        let now = std.sys.Clock.now()
+        if now_shown != last {
+            last = now_shown
+            changed_at = .Some(now)
+        }
+        if now - started >= limit || (changed_at is .Some(at) && now - at >= EXEC_QUIET_NS) {
+            return TerminalScreenReply { found: true, screen: last }
+        }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+}
+
 priv fn ok_reply(done: Result<(), bsqlite.Error>) -> OkReply {
     match done {
         .Ok(_) => OkReply { ok: true }

@@ -465,7 +465,8 @@ priv fn abort_while_busy(port: u16) -> str needs { std.sys.Clock, std.tasks.Task
             tries += 1u64
         }
         let sent = std.tasks.Task.join_ok(move t_send)
-        if tries < 300u64 && sent.contains("cancelled") { "" } else { "abort: ${aborted}; send: ${sent}" }
+        // A turn worker may take the turn first, or the abort may come before anyone does. The send then answers at once.
+        if tries < 300u64 && (sent.contains("cancelled") || sent.contains("\"phase\":\"queued\"")) { "" } else { "abort: ${aborted}; send: ${sent}" }
     }
 }
 

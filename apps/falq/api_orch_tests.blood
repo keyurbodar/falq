@@ -130,7 +130,7 @@ test "threads, projects and todos announce every change on app:events" {
             }
             assert srv.call(http.TestReq.post("/api/v1/threads").json(store.ThreadRow { id: "t", ..seed }).bearer(EDGE_KEY)).json<OkReply>()?.ok
             assert srv.call(http.TestReq.post("/api/v1/threads/t/fork").json(ForkRequest { new_id: "t2" }).bearer(EDGE_KEY)).status == 200u16
-            assert srv.call(http.TestReq.post("/api/v1/projects").json(store.ProjectRow { id: "p", name: "P", cwd: "/repo", setup_script: "", machine_id: "local", created_at: 1i64, updated_at: 1i64 }).bearer(EDGE_KEY)).json<OkReply>()?.ok
+            assert srv.call(http.TestReq.post("/api/v1/projects").json(store.ProjectRow { id: "p", name: "P", cwd: "/tmp", setup_script: "", machine_id: "local", created_at: 1i64, updated_at: 1i64 }).bearer(EDGE_KEY)).json<OkReply>()?.ok
             assert srv.call(http.TestReq.post("/api/v1/threads/t/todos").json(TodoReplaceRequest { todos: [store.TodoRow { thread_id: "t", id: "1", content: "do" }] }).bearer(EDGE_KEY)).json<OkReply>()?.ok
             assert srv.call(http.TestReq.delete("/api/v1/threads/t2").bearer(EDGE_KEY)).json<OkReply>()?.ok
             assert event_names(f.hub) == ["thread_updated", "thread_updated", "project_updated", "todo_updated", "thread_removed"]
@@ -281,7 +281,8 @@ test "the orchestrator MCP route takes the token of a turn and nothing else, and
             assert srv.call(http.TestReq.get("/api/v1/threads").bearer(token)).status == 401u16
 
             assert srv.call(http.TestReq.post("/api/v1/terminals/open").json(TerminalOpenRequest { id: "x", cwd: "/tmp" }).bearer(EDGE_KEY)).status == 200u16
-            assert srv.call(http.TestReq.post("/api/v1/terminals/x/exec").json(TerminalExecRequest { command: "echo mark-4''2" }).bearer(EDGE_KEY)).json<TerminalScreenReply>()?.screen.contains("mark-42")
+            assert srv.call(http.TestReq.post("/api/v1/terminals/x/exec").json(TerminalExecRequest { command: "echo mark-4''2" }).bearer(EDGE_KEY)).json<TerminalScreenReply>()?.found
+            assert shows_within_4s(srv, EDGE_KEY, "x", "mark-42")
             assert srv.call(http.TestReq.post("/api/v1/terminals/x/clear").bearer(EDGE_KEY)).json<OkReply>()?.ok
             assert !srv.call(http.TestReq.get("/api/v1/terminals/x/screen").bearer(EDGE_KEY)).json<TerminalScreenReply>()?.screen.contains("mark-42")
             assert !srv.call(http.TestReq.post("/api/v1/terminals/none/clear").bearer(EDGE_KEY)).json<OkReply>()?.ok

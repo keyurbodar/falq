@@ -269,7 +269,7 @@ priv fn delegate_input(id: str, prompt: str) -> agent.DelegateInput {
 }
 
 test "delegate returns at once, caps running subagents, and reports back to the parent thread" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         add_thread(fx, "p")
@@ -293,13 +293,13 @@ test "delegate returns at once, caps running subagents, and reports back to the 
 }
 
 test "cancelling a subagent stops its live turn" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         let _ = start_subagent(fx, delegate_input("a", "run stop_subagent a"), agent.TurnOptions {}, "", true)?
         assert drain(fx) == 1u64
         assert phase_of(fx, "sub:a") == "cancelled" && subagent_state(fx, "a") == "cancelled"
-        assert frames(fx, "p").contains("\"c1\"") && !frames(fx, "p").contains("\"c2\"")
+        assert frames(fx, "a").contains("\"c1\"") && !frames(fx, "a").contains("\"c2\"")
     }
 }
 
@@ -382,7 +382,7 @@ test "a routine fires only when its watch output changes, and failing probes tri
 }
 
 test "a queued turn announces its start, and [agent] limits govern crash attempts and tool steps" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
         let cfg = store.Config { agent: store.AgentConfig { max_crash_attempts: 0u64, max_tool_steps: 1u64, max_subagents: 1u64 } }
         let fx = test_runtime("", cfg)?
         defer { FalqRuntime.close(move fx) }
@@ -665,7 +665,7 @@ priv fn isolated_input(id: str, prompt: str) -> agent.DelegateInput {
 }
 
 test "an isolated subagent works in its own worktree, which stays only while it holds work" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
         let td = std.r#test.TempDir.with_prefix("falq-wt")?
         defer { td.close() ?? () }
         let repo = std.sys.Fs.resolve(td.path())?
@@ -721,7 +721,7 @@ test "an isolated subagent works in its own worktree, which stays only while it 
 }
 
 test "isolation outside a repository fails the turn, and paths resolve against the worktree once" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         add_thread(fx, "p", "/")
@@ -890,7 +890,7 @@ test "a replay that no longer matches its journal runs the step again and replac
 }
 
 test "delegate_task passes on the model, harness, mode and isolation it was given" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
         let cfg = acp_config()
         cfg.agent.max_subagents = 8u64
         let fx = test_runtime("", cfg)?
@@ -1447,15 +1447,16 @@ test "falq ask --stream-json prints an event per line as the turn goes, and what
     }
 }
 
-test "a subagent's steps and totals stay off its parent's stream, unlike its tools" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+test "a subagent's events stay on its own stream, and its parent's has a summary of its tools" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         add_thread(fx, "p")
         let _ = start_subagent(fx, delegate_input("a", "call probe {}"), agent.TurnOptions {}, "", false)?
         assert drain(fx) == 1u64
+        assert frames(fx, "a").contains("tool_finished")
         let seen = frames(fx, "p")
-        assert seen.contains("tool_finished") && !seen.contains("step_finished") && !seen.contains("turn_finished")
+        assert seen.contains("subagent_progress") && !seen.contains("tool_finished") && !seen.contains("step_finished") && !seen.contains("turn_finished")
         assert queue_turn(fx, "p", "call probe {}") is .Queued
         assert drain(fx) == 1u64
         assert frames(fx, "p").contains("step_finished") && frames(fx, "p").contains("turn_finished")

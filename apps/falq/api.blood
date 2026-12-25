@@ -85,7 +85,7 @@ pub shareable service FalqApi {
     fn list_projects() -> ProjectsReply
 
     @http.post(path: "/api/v1/projects", body_plan: .Worker)
-    fn upsert_project(body: store.ProjectRow) -> OkReply
+    fn upsert_project(body: store.ProjectRow) -> OkReply fails { http.Answered }
 
     @http.get(path: "/api/v1/machines", body_plan: .Worker)
     fn list_machines() -> MachinesReply
@@ -110,8 +110,10 @@ pub shareable service FalqApi {
     fn run_routine_now(id: str) -> RoutineRunReply fails { http.Answered }
 
     /// Puts a summary in the place of all but the last messages, for the turns to come.
+    /// The body, if any, is a [[CompactRequest]].
     @http.post(path: "/api/v1/threads/{id}/compact", body_plan: .Worker)
-    fn compact_thread(id: str) -> CompactReply fails { http.Answered }
+    @http.raw_body(body)
+    fn compact_thread(id: str, body: [u8]) -> CompactReply fails { http.Answered }
 
     @http.post(path: "/api/v1/checkpoints", body_plan: .Worker)
     fn save_checkpoint(body: store.CheckpointRow) -> OkReply
@@ -237,9 +239,11 @@ pub shareable service FalqOpsApi {
     @http.delete(path: "/api/v1/terminals/{id}", body_plan: .Worker)
     fn close_terminal(id: str) -> OkReply
 
-    /// Starts the harness once to learn its models, modes, commands and capabilities.
+    /// Starts the harness once to learn its models, modes, commands and capabilities. The body, if any, is a
+    /// [[HarnessProbeRequest]].
     @http.post(path: "/api/v1/harnesses/{id}/probe", body_plan: .Worker)
-    fn probe_harness(id: str, body: HarnessProbeRequest) -> HarnessStatusReply fails { http.Answered }
+    @http.raw_body(body)
+    fn probe_harness(id: str, body: [u8]) -> HarnessStatusReply fails { http.Answered }
 
     /// What the last probe of each harness found.
     @http.get(path: "/api/v1/harnesses/status", body_plan: .Worker)
@@ -502,13 +506,29 @@ pub layer FalqApiLive(
             machine_id: body.machine_id.clone(),
             cwd: body.cwd.clone(),
             now_ms: wall_ms(),
+            forked_from_turn_id: body.up_to_turn_id.clone(),
+            is_side_chat: body.side_chat,
         }
+        let refusal = ""
         let forked = std.sync.Shared.with_mutex<store.Store, Option<store.ThreadRow>>(db_ref) { mut s =>
-            let made = s.fork_thread(input) ?? .None
-            if made is .Some(t) && body.side_chat && (try s.set_thread_side_chat_lineage(t.id, id, true)).is_err() {
-                // A side chat nobody can find under its thread would be worse than none.
-                let _ = (try s.delete_thread(t.id)).is_ok()
-                return .None
+            if !body.up_to_turn_id.is_empty() {
+                match last_event_of_turn(mut s, id, body.up_to_turn_id) {
+                    .Ok(seq) => { input.up_to_event_seq = seq }
+                    .Err(why) => {
+                        refusal = why
+                        return .None
+                    }
+                }
+            }
+            let made: Option<store.ThreadRow> = match try s.fork_thread(input) {
+                .Ok(row) => {
+                    if row is .None { refusal = "no thread '${id}'" }
+                    row
+                }
+                .Err(e) => {
+                    refusal = std.text.show(e)
+                    .None
+                }
             }
             if made is .Some(t) {
                 let _ = (try backfill_timeline(mut s, t.id)).is_ok()
@@ -517,7 +537,7 @@ pub layer FalqApiLive(
             }
             made
         }
-        ForkReply { ok: forked is .Some(_), thread: forked }
+        ForkReply { ok: forked is .Some(_), thread: forked, error: refusal }
     }
 
     fn send_turn(id: str, body: SendRequest, traceparent: Option<str>, tracestate: Option<str>) -> SendReply {
@@ -582,11 +602,12 @@ pub layer FalqApiLive(
         ProjectsReply { projects: out }
     }
 
-    fn upsert_project(body: store.ProjectRow) -> OkReply {
+    fn upsert_project(body: store.ProjectRow) -> OkReply fails { http.Answered } {
+        let row = store.ProjectRow { cwd: checked_root(body.cwd, is_local(body))?, ..body.clone() }
         ok_reply(std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db_ref) { mut s =>
-            let done = try s.upsert_project(body.clone())
-            if done.is_ok() && (s.get_project(body.id) ?? .None) is .Some(row) {
-                agent.publish_live(hub, agent.APP_EVENTS_TOPIC, "project_updated", std.json.encode(ProjectUpdatedEvent { project: row }))
+            let done = try s.upsert_project(row)
+            if done.is_ok() && (s.get_project(body.id) ?? .None) is .Some(saved) {
+                agent.publish_live(hub, agent.APP_EVENTS_TOPIC, "project_updated", std.json.encode(ProjectUpdatedEvent { project: saved }))
             }
             done
         })
@@ -636,12 +657,16 @@ pub layer FalqApiLive(
         fail answered(404u16, "not_found", "no routine '${id}'")
     }
 
-    fn compact_thread(id: str) -> CompactReply fails { http.Answered } {
+    fn compact_thread(id: str, body: [u8]) -> CompactReply fails { http.Answered } {
+        let asked = CompactRequest {}
+        if !body.is_empty() {
+            asked = (try std.json.decode<CompactRequest>(std.text.from_utf8_lossy(body))).ok() ?? fail answered(400u16, "invalid_body", "the body must be a JSON object")
+        }
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
         let _ = existing_thread(fx, id)?
         // The last exchange stays as it is.
-        let compacted = maybe_compact_thread(fx.db, id, wall_ms(), 1u64, 1u64, 2u64)
+        let compacted = provide { GuidedLlm(asked.instructions.trim()) } { maybe_compact_thread(fx.db, id, wall_ms(), 1u64, 1u64, 2u64) }
         let row = std.sync.Shared.with_mutex<store.Store, Option<store.ThreadCompaction>>(db_ref) { mut s => s.latest_compaction(id) ?? .None }
         let reply = CompactReply { ok: true, thread_id: id.clone(), compacted: compacted, through_seq: if row is .Some(c) { c.through_seq } else { 0i64 }, summary: if row is .Some(c) { c.summary_text.clone() } else { "" } }
         publish_thread_event(fx, id, "compaction_completed", std.json.encode(reply))
@@ -880,7 +905,7 @@ pub layer FalqOpsApiLive(
     }
 
     fn exec_terminal(id: str, body: TerminalExecRequest) -> TerminalScreenReply {
-        std.sync.Shared.with_mutex<agent.TerminalHubState, TerminalScreenReply>(terms, { mut st =>
+        let typed = std.sync.Shared.with_mutex<agent.TerminalHubState, TerminalScreenReply>(terms, { mut st =>
             try {
                 let scr = st.exec_in(id, body.command, body.timeout_ms)?
                 TerminalScreenReply { found: true, screen: scr }
@@ -888,6 +913,7 @@ pub layer FalqOpsApiLive(
                 agent.ToolError { tool: _, message } => TerminalScreenReply { found: false, error: message }
             }
         })
+        if typed.found { settled_screen(terms, id, body.timeout_ms) } else { typed }
     }
 
     fn resize_terminal(id: str, body: TerminalResizeRequest) -> OkReply {
@@ -899,6 +925,7 @@ pub layer FalqOpsApiLive(
 
     fn screen_terminal(id: str) -> TerminalScreenReply {
         std.sync.Shared.with_mutex<agent.TerminalHubState, TerminalScreenReply>(terms, { mut st =>
+            let _ = st.pump()
             if st.screen_plain(id) is .Some(scr) {
                 TerminalScreenReply { found: true, screen: scr }
             } else {
@@ -921,10 +948,14 @@ pub layer FalqOpsApiLive(
         OkReply { ok: agent.close_terminal(terms, id) }
     }
 
-    fn probe_harness(id: str, body: HarnessProbeRequest) -> HarnessStatusReply fails { http.Answered } {
+    fn probe_harness(id: str, body: [u8]) -> HarnessStatusReply fails { http.Answered } {
+        let asked = HarnessProbeRequest {}
+        if !body.is_empty() {
+            asked = (try std.json.decode<HarnessProbeRequest>(std.text.from_utf8_lossy(body))).ok() ?? fail answered(400u16, "invalid_body", "the body must be a JSON object")
+        }
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
-        probe_harness(fx, id, body)?
+        probe_harness(fx, id, asked)?
     }
 
     fn harness_status() -> HarnessStatusesReply {
@@ -985,8 +1016,10 @@ pub layer FalqOpsApiLive(
     }
 
     fn list_subagents() -> SubagentsReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
         let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.SubagentRow>>(db_ref) { mut s => s.list_subagents() ?? [] }
-        let tasks = [subagent_record(r) for r in rows]
+        let tasks = [subagent_record(fx, r) for r in rows]
         let stored: Set<str> = Set.new()
         for r in rows { let _ = stored.insert(r.task_id.clone()) }
         std.sync.Shared.with_mutex<agent.SubagentHubState, SubagentsReply>(subagents) { mut st =>

@@ -46,6 +46,8 @@ pub struct ExternalTurn {
     pub base_env: Vec<str> = []
     /// `.None` when the harness gets no orchestrator tools.
     pub orchestrator: Option<OrchestratorAccess> = .None
+    /// The turn is not to know what was said before, so it gets a provider session of its own.
+    pub fresh_context: bool = false
 }
 
 pub fn is_external_harness(harness: str, cfg: store.Config = store.Config.default_config()) -> bool {
@@ -137,7 +139,7 @@ pub fn run_external_turn(
     t: ExternalTurn,
     db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
 ) -> agent.TurnOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, http.Client, agent.EventSink, agent.AcpSessions, agent.McpTools, agent.TurnControl, agent.ApprovalDetails, agent.ProcessTracker, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpTerminalBridge, NativeSessions } fails { agent.LlmError } {
-    let session_id = if t.thread is .Some(row) { agent.get_provider_session(row.provider_session_ids_json, t.harness) ?? "" } else { "" }
+    let session_id = if t.fresh_context { "" } else if t.thread is .Some(row) { agent.get_provider_session(row.provider_session_ids_json, t.harness) ?? "" } else { "" }
     let run = t.clone()
     if run.runtime_mode.is_empty() && t.thread is .Some(row) { run.runtime_mode = row.runtime_mode.clone() }
     let seen = std.sync.Shared.new_atomic<u64>(0u64)
@@ -206,7 +208,7 @@ priv fn run_harness_once(t: ExternalTurn, session_id: str, is_reset: bool) -> ag
             config_overrides: t.config_overrides.clone(),
             attachments: t.attachments.clone(),
             base_env: t.base_env.clone(),
-            fresh_context: is_reset,
+            fresh_context: t.fresh_context || is_reset,
             protocol_version: 2i64,
             mcp_bridge_path: if is_remote { "" } else { std.sys.Process.self_path() ?? "" },
         }

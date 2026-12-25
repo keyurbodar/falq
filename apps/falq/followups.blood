@@ -1,0 +1,75 @@
+/// The follow-ups that wait on a thread for its turn to end.
+namespace falq
+
+/// What `queue_updated` carries.
+@derive(std.Json)
+pub struct QueueUpdatedEvent {
+    pub thread_id: str
+    pub items: Vec<store.QueuedMessageRow>
+}
+
+/// Tells the clients how the queue looks now. Call it before the store is free again, so events come in the order of the
+/// changes.
+priv fn publish_queue(fx: FalqRuntime, mut s: store.Store, thread_id: str) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let items = s.list_queued_messages(thread_id) ?? return
+    publish_thread_event(fx, thread_id, "queue_updated", std.json.encode(QueueUpdatedEvent { thread_id: thread_id.clone(), items: items }))
+}
+
+/// Adds `row` to the queue of its thread; one that has a place already goes back there.
+priv fn enqueue_followup(fx: FalqRuntime, row: store.QueuedMessageRow) -> store.QueuedMessageRow needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { bsqlite.Error } {
+    std.sync.Shared.with_mutex<store.Store, Result<store.QueuedMessageRow, bsqlite.Error>>(fx.db) { mut s =>
+        let done = try s.enqueue_message(row)
+        if done.is_ok() { publish_queue(fx, mut s, row.thread_id) }
+        done
+    }?
+}
+
+/// The blob ids in the `attachments_json` of a follow-up; `.None` when it is no array of strings.
+priv fn attachment_ids_of(raw: str) -> Option<Vec<str>> {
+    (try std.json.decode<Vec<str>>(raw)).ok()
+}
+
+/// Sends `item`, already off the queue, to its thread: into the running turn, or as a new one. Turns take their runtime
+/// mode from the thread, so a new one leaves the thread in the mode of `item`.
+priv fn deliver_followup(fx: FalqRuntime, item: store.QueuedMessageRow, parent: otel.SpanContext = otel.SpanContext.invalid()) -> SteerReply needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let id = item.thread_id.clone()
+    let attachments = attachment_ids_of(item.attachments_json) ?? []
+    let busy = fx.turns.active_turn(id) is .Some(_)
+    if busy && !attachments.is_empty() {
+        let _ = (try enqueue_followup(fx, item)).is_ok()
+        return SteerReply { ok: false, error: "a running turn takes text only; this follow-up has attachments and waits for the turn to end" }
+    }
+    if !busy && !item.runtime_mode.is_empty() {
+        std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s =>
+            if (s.get_thread(id) ?? .None) is .Some(t) && t.runtime_mode == item.runtime_mode {
+                return
+            }
+            if (s.update_thread_meta(id, store.ThreadPatch { runtime_mode: .Some(item.runtime_mode.clone()) }) ?? .None) is .Some(row) {
+                agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "thread_updated", std.json.encode(ThreadUpdatedEvent { thread: row }))
+            }
+        }
+    }
+    let options = agent.TurnOptions {
+        model: if item.model.is_empty() { thread_model(fx, id) } else { item.model.clone() },
+        harness: item.harness.clone(),
+        interaction_mode: if item.interaction_mode.is_empty() { thread_mode(fx, id) } else { item.interaction_mode.clone() },
+        attachment_ids: attachments,
+    }
+    let sent = steer_thread(fx, id, item.content, options, item.id, parent)
+    if !sent.ok {
+        let _ = (try enqueue_followup(fx, item)).is_ok()
+    }
+    sent
+}
+
+/// Starts the follow-up that is next on an idle thread. One that cannot start stays first.
+priv fn start_next_queued(fx: FalqRuntime, thread_id: str) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let next = std.sync.Shared.with_mutex<store.Store, Option<store.QueuedMessageRow>>(fx.db) { mut s =>
+        let popped = s.pop_next_queued_message(thread_id) ?? .None
+        if popped is .Some(_) { publish_queue(fx, mut s, thread_id) }
+        popped
+    }
+    if next is .Some(item) {
+        let _ = deliver_followup(fx, item)
+    }
+}

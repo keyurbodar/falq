@@ -116,7 +116,7 @@ priv struct ToolFixture {
     pub cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>
 }
 
-priv fn ToolFixture.open() -> ToolFixture needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
+priv fn ToolFixture.open() -> ToolFixture needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
     let hub_raw = agent.EventHubState.new("epoch-tools")?
     let terms_raw = agent.TerminalHubState.new()?
     let subagents_raw = agent.SubagentHubState.new(2u64)?
@@ -135,7 +135,7 @@ priv fn ToolFixture.open() -> ToolFixture needs { std.sys.Fs, std.sys.Random, st
     ToolFixture { db: move db, hub: move hub, terms: move terms, subagents: move subagents, cell: move cell }
 }
 
-priv fn ToolFixture.close(move f: ToolFixture) needs { std.sys.Fs, pty.PtySys, std.os.Libc } {
+priv fn ToolFixture.close(move f: ToolFixture) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, pty.PtySys, std.os.Libc } {
     let ToolFixture { db, hub, terms, subagents, cell } = move f
     FalqRuntime.close_cell(move cell)
     std.sync.Shared.release_mutex_with<store.Store>(move db, { move s => s.close() })
@@ -649,7 +649,7 @@ priv fn put_plugin_toml(root: str, id: str, body: str) needs { std.sys.Fs } fail
 }
 
 /// What a turn in `cwd` hands its tools.
-priv fn plugins_in(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, cwd: str) -> ActivePlugins needs { std.sys.Fs, std.sys.Clock } {
+priv fn plugins_in(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, cwd: str) -> ActivePlugins needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let fx = FalqRuntime.from_cell(cell)
     defer FalqRuntime.close(move fx)
     active_plugins(fx, cwd)

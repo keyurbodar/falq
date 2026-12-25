@@ -49,6 +49,8 @@ pub struct ForkRequest {
     pub title: str = ""
     pub machine_id: str = ""
     pub cwd: str = ""
+    /// List the fork under the side chats of the thread it comes from.
+    pub side_chat: bool = false
 }
 
 @derive(std.Json)

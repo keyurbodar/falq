@@ -2,14 +2,18 @@
 /// workers of their own, everything else on the shared pool.
 namespace falq
 
-/// The operations that unblock a running turn; [[is_control_request]] is their routes.
-priv const CONTROL_OPERATIONS: [str; 6] = ["steer_turn", "abort_turn", "confirm_turn", "answer_question", "answer_secret", "cancel_subagent"]
+/// The operations that unblock or end what is running; [[is_control_request]] is their routes.
+priv const CONTROL_OPERATIONS: [str; 8] = ["steer_turn", "abort_turn", "confirm_turn", "answer_question", "answer_secret", "cancel_subagent", "promote_queued_message", "delete_btw_topic"]
 
 priv const ROUTE_HEALTH: u32 = 9905u32
 priv const ROUTE_STATS: u32 = 9906u32
+priv const ROUTE_OPENAPI: u32 = 9908u32
 
 /// Whether `method path` is the route of one of [[CONTROL_OPERATIONS]].
 priv fn is_control_route(method: http.Method, path: str) -> bool {
+    if method == .Delete {
+        return path.starts_with("/api/v1/threads/") && path.contains("/btw/")
+    }
     if method != .Post {
         return false
     }
@@ -19,7 +23,7 @@ priv fn is_control_route(method: http.Method, path: str) -> bool {
     if !path.starts_with("/api/v1/threads/") {
         return false
     }
-    for tail in ["/steer", "/abort", "/confirm", "/answer", "/secret"] {
+    for tail in ["/steer", "/abort", "/confirm", "/answer", "/secret", "/promote"] {
         if path.ends_with(tail) { return true }
     }
     false
@@ -29,18 +33,20 @@ priv fn is_control_request(req: http.Request) -> bool {
     is_control_route(req.method(), std.text.from_utf8_slice(req.path()) ?? "")
 }
 
-/// Adds the routes the reactor answers itself, health and stats, to the app below.
+/// Adds the routes the reactor answers itself, health, stats and the API description, to the app below.
 pub layer FalqEdge: http.App needs { http.App, std.sys.Fs } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
         b.add(.Get, "/api/v1/health", ROUTE_HEALTH)?
         b.add(.Get, "/api/v1/stats", ROUTE_STATS)?
+        b.add(.Get, "/openapi.json", ROUTE_OPENAPI)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
         match req.route_id {
             ROUTE_HEALTH => http.Response.json(200u16, HealthReply { status: "ok", engine: "falq-blood", version: "0.1.0" })
             ROUTE_STATS => http.Response.json(200u16, store.read_sys_stats())
+            ROUTE_OPENAPI => openapi_response()
             _ => http.App.handle(mut req)
         }
     }

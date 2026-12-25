@@ -1,8 +1,8 @@
 /// The OpenAPI 3.1 description of the HTTP API, generated from the contracts the router is built from.
 namespace falq
 
-/// Every documented route: those of [[FalqApi]], [[FalqOpsApi]] and [[FalqWebApi]], then the two [[FalqEdge]] answers itself.
-pub fn all_api_endpoints() -> Vec<http.Endpoint> {
+/// Every documented route: those of [[FalqApi]], [[FalqOpsApi]] and [[FalqWebApi]], then the health and stats of [[FalqEdge]].
+priv fn all_api_endpoints() -> Vec<http.Endpoint> {
     let out = FalqApi.contract().to_endpoints()
     out.append_move(FalqOpsApi.contract().to_endpoints())
     out.append_move(FalqWebApi.contract().to_endpoints())
@@ -12,13 +12,13 @@ pub fn all_api_endpoints() -> Vec<http.Endpoint> {
 }
 
 /// The OpenAPI document of [[all_api_endpoints]], as JSON.
-pub fn build_openapi_json() -> str {
+priv fn build_openapi_json() -> str {
     http.openapi(all_api_endpoints())
 }
 
-/// The reply to `GET /openapi.json`.
+/// The reply to `GET /openapi.json`. It is behind the bearer check, so no shared cache may keep it.
 pub fn openapi_response() -> http.Response {
     http.Response.ok(build_openapi_json())
         .with_content_type("application/json; charset=utf-8")
-        .with_header("Cache-Control", "public, max-age=60")
+        .with_header("Cache-Control", "private, max-age=60")
 }

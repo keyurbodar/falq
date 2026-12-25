@@ -1461,3 +1461,157 @@ test "a subagent's steps and totals stay off its parent's stream, unlike its too
         assert frames(fx, "p").contains("step_finished") && frames(fx, "p").contains("turn_finished")
     }
 }
+
+priv fn enqueue_text(fx: FalqRuntime, id: str, content: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    provide { http.SseHub.None, agent.LiveFanout.None } {
+        let _ = enqueue_followup(fx, store.QueuedMessageRow {
+            id: id.clone(), thread_id: "t", position: 0i64, content: content.clone(), attachments_json: "[]",
+            model: "", harness: "", interaction_mode: "", runtime_mode: "", created_at: 1i64, updated_at: 1i64,
+        })?
+    }
+}
+
+priv fn queued_texts(fx: FalqRuntime) -> Vec<str> needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex<store.Store, Vec<str>>(fx.db) { mut s => [q.content.clone() for q in s.list_queued_messages("t") ?? []] }
+}
+
+test "a completed turn starts the next follow-up, one after the other, and a failed or cancelled one does not" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        add_thread(fx, "t")
+        enqueue_text(fx, "q1", "second")?
+        enqueue_text(fx, "q2", "fail")?
+        enqueue_text(fx, "q3", "never")?
+        assert drain(fx) == 0u64 && queued_texts(fx).len() == 3u64
+        assert queue_turn(fx, "t", "first") is .Queued
+        assert drain(fx) == 3u64
+        assert texts(fx, "t") == "user=first|assistant=echo:first|user=second|assistant=echo:second"
+        assert phase_of(fx, "q1") == "done" && phase_of(fx, "q2") == "failed"
+        assert queued_texts(fx) == ["never"]
+
+        assert submit_turn(fx, agent.TurnJob { turn_id: "turn:stop", thread_id: "t", op_id: "stop", prompt: "run abort t" }) is .Queued
+        assert drain(fx) == 1u64
+        assert phase_of(fx, "stop") == "cancelled" && queued_texts(fx) == ["never"]
+    }
+}
+
+/// Promotes the follow-up `q1` of thread `t` from inside a running turn.
+priv layer PromotingTools(modes: std.sync.Shared<std.sync.Mutex<Vec<str>>>): agent.ToolRunner needs { FalqWebApi } {
+    fn execute(_call: agent.ToolCall) -> str fails { agent.ToolError } {
+        let mode = if (try FalqWebApi.promote_queued_message("t", "q1")) is .Ok(r) { r.mode.clone() } else { "refused" }
+        std.sync.Shared.with_mutex<Vec<str>, ()>(modes) { mut m => m.push(mode) }
+        "ran"
+    }
+}
+
+test "a follow-up promoted while a turn runs is steered into that turn" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        let modes = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex<Vec<str>>(move modes)
+        add_thread(fx, "t")
+        enqueue_text(fx, "q1", "look at the tests")?
+        assert queue_turn(fx, "t", "call probe {}") is .Queued
+        provide { http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.McpTools.None, WebTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig {}), MockTurnLlm, MockTurnTools, FalqWebApiLive(fx.db, fx.hub, cell) } {
+            provide { ScriptLlm, PromotingTools(modes) } {
+                assert fx.turns.work_available({ job => execute_turn(fx, job) }) == 1u64
+            }
+        }
+        assert std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(modes, { mut m => m.clone() }) == ["steered"]
+        assert queued_texts(fx).is_empty() && phase_of(fx, "t-op") == "done"
+        assert texts(fx, "t").contains("look at the tests")
+    }
+}
+
+test "a side question sends the system prompt and history of the thread's next turn, and leaves its events alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        add_thread(fx, "t")
+        let _ = seen_turn(fx, "one")
+        let before = texts(fx, "t")
+        let seen = std.sync.Shared.new_mutex<Vec<SeenCall>>([])
+        defer std.sync.Shared.release_mutex<Vec<SeenCall>>(move seen)
+        provide { http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.McpTools.None, WebTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig {}), LocalTools, RecordingLlm(seen) } {
+            assert ask_side_question(fx, "t", BtwRequest { question: "why?" })?.ok
+        }
+        assert texts(fx, "t") == before
+        let asked = std.sync.Shared.with_mutex<Vec<SeenCall>, Vec<SeenCall>>(seen) { mut v => std.mem.take(mut v) }
+        let next = seen_turn(fx, "two")
+        assert asked.len() == 1u64 && asked[0].system == next.system
+        assert next.messages.len() == 3u64 && asked[0].messages.len() >= 3u64
+        assert asked[0].messages[0] == next.messages[0] && asked[0].messages[1] == next.messages[1]
+    }
+}
+
+/// Deletes topic `s` of thread `t`, whose question is being answered, before it goes on.
+priv layer DeletingLlm(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>): agent.Llm needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    fn complete(_model: str, _system_prompt: str, _messages: [agent.Message], on_delta: agent.LlmDelta -> bool) -> agent.LlmReply fails { agent.LlmError } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        assert (try delete_side_topic(fx, "t", "s")) is .Ok(r) && r.cancelled && r.deleted
+        if !on_delta(.Alive) {
+            fail agent.LlmError { status: agent.TURN_CANCELLED_STATUS, message: "cancelled" }
+        }
+        agent.LlmReply { text: "too late", thinking: "", tool_calls: [], usage: agent.TokenUsage {} }
+    }
+}
+
+test "deleting a topic stops the question it is answering and leaves nothing of it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        add_thread(fx, "t")
+        provide { http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.McpTools.None, WebTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig {}), LocalTools, DeletingLlm(cell) } {
+            let reply = ask_side_question(fx, "t", BtwRequest { question: "why?", topic_id: "s" })?
+            assert !reply.ok && reply.result.status == "cancelled"
+        }
+        assert list_side_topics(fx, "t")?.topics.is_empty()
+        assert frames(fx, "t").contains("btw_done") && !frames(fx, "t").contains("too late")
+        // The topic is free again.
+        assert !cancel_side_run(fx, "s")
+    }
+}
+
+/// Starts a process that outlives the shell that started it, and returns its pid.
+priv fn start_sleeper() -> u32 needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let out = std.sys.Process.run_status(std.sys.Command { program: "sh", args: ["-c", "sleep 60 >/dev/null 2>&1 & echo $!"], cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 5_000_000_000u64 })?
+    std.num.parse_u32(out.stdout.trim())?
+}
+
+/// Whether `pid` is gone within 5 seconds.
+priv fn wait_gone(pid: u32) -> bool needs { std.sys.Process } {
+    let pause = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move pause)
+    for _ in 0u64..1000u64 {
+        if (try std.sys.Process.kill(pid.to_u64(), 0i32)) is .Err(_) { return true }
+        let _ = pause.wait_timeout(5_000_000u64)
+    }
+    false
+}
+
+test "aborting a thread ends the children of its running turn only, and closing the runtime ends the rest" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let mine = start_sleeper()?
+        let other = start_sleeper()?
+        let fx = test_runtime("")?
+        let registry = fx.processes.share()
+        defer agent.ProcessRegistry.close(move registry)
+        fx.processes.register(mine, "turn:t", "bash", 1i64)
+        fx.processes.register(other, "turn:u", "bash", 1i64)
+        assert queue_turn(fx, "t", "run abort t") is .Queued
+        assert drain(fx) == 1u64
+        assert phase_of(fx, "t-op") == "cancelled" && wait_gone(mine)
+        // Every handle the turn closed left the other turn's child alone.
+        assert (try std.sys.Process.kill(other.to_u64(), 0i32)) is .Ok(_)
+        assert registry.active_count() == 1u64 && registry.active_for_turn("turn:u").len() == 1u64
+        FalqRuntime.close(move fx)
+        assert registry.active_count() == 0u64 && wait_gone(other)
+    }
+}

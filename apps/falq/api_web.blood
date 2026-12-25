@@ -187,6 +187,55 @@ pub struct RawBlobReply {
     pub url: str
 }
 
+@derive(std.Json)
+pub struct QueueReply {
+    /// The next one first.
+    pub items: Vec<store.QueuedMessageRow>
+}
+
+@derive(std.Json)
+pub struct EnqueueRequest {
+    pub content: str
+    /// A JSON array of blob ids.
+    pub attachments_json: str = "[]"
+    /// What is empty here is as the thread has it when the follow-up starts.
+    pub model: str = ""
+    pub harness: str = ""
+    pub interaction_mode: str = ""
+    pub runtime_mode: str = ""
+}
+
+/// What to change of a waiting follow-up; what is left out stays.
+@derive(std.Json)
+pub struct QueuePatchRequest {
+    pub content: Option<str> = .None
+    pub attachments_json: Option<str> = .None
+    pub model: Option<str> = .None
+    /// Move it before `before_id`, or to the end without one. A `before_id` alone also moves it.
+    pub reorder: bool = false
+    pub before_id: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct PromoteReply {
+    pub ok: bool
+    /// `steered` when the running turn took it, `started` when it became a turn of its own.
+    pub mode: str = ""
+    pub item: Option<store.QueuedMessageRow> = .None
+    pub error: str = ""
+}
+
+@derive(std.Json)
+pub struct SideChatsReply {
+    pub items: Vec<store.SideChatLink>
+}
+
+@derive(std.Json)
+pub struct ContextReply {
+    pub ok: bool
+    pub breakdown: Option<agent.ContextBreakdown> = .None
+}
+
 /// Unknown things answer 404 and requests that make no sense 400; what git or the file system refuses comes back in
 /// the reply's `error`.
 @derive(http.Api)
@@ -199,6 +248,42 @@ pub shareable service FalqWebApi {
 
     @http.patch(path: "/api/v1/projects/{id}", body_plan: .Worker)
     fn patch_project(id: str, body: ProjectPatchRequest) -> ProjectReply fails { http.Answered }
+
+    /// The follow-ups that start one by one as the thread's turns complete.
+    @http.get(path: "/api/v1/threads/{id}/queue", body_plan: .Worker)
+    fn list_queue(id: str) -> QueueReply fails { http.Answered }
+
+    @http.post(path: "/api/v1/threads/{id}/queue", body_plan: .Worker)
+    fn enqueue(id: str, body: EnqueueRequest) -> store.QueuedMessageRow fails { http.Answered }
+
+    @http.patch(path: "/api/v1/threads/{id}/queue/{queue_id}", body_plan: .Worker)
+    fn patch_queued_message(id: str, queue_id: str, body: QueuePatchRequest) -> QueueReply fails { http.Answered }
+
+    @http.delete(path: "/api/v1/threads/{id}/queue/{queue_id}", body_plan: .Worker)
+    fn delete_queued_message(id: str, queue_id: str) -> OkReply fails { http.Answered }
+
+    /// Delivers a follow-up now: into the running turn, or as a turn of its own.
+    @http.post(path: "/api/v1/threads/{id}/queue/{queue_id}/promote", body_plan: .Worker)
+    fn promote_queued_message(id: str, queue_id: str) -> PromoteReply fails { http.Answered }
+
+    /// Answers a side question about the thread without touching it. The answer also streams as `btw_delta` and `btw_done`.
+    @http.post(path: "/api/v1/threads/{id}/btw", body_plan: .Worker)
+    fn ask_btw(id: str, body: BtwRequest) -> BtwReply fails { http.Answered }
+
+    @http.get(path: "/api/v1/threads/{id}/btw", body_plan: .Worker)
+    fn list_btw(id: str) -> BtwTopicsReply fails { http.Answered }
+
+    /// Stops the topic's running question and forgets the topic.
+    @http.delete(path: "/api/v1/threads/{id}/btw/{topic_id}", body_plan: .Worker)
+    fn delete_btw_topic(id: str, topic_id: str) -> BtwDeleteReply fails { http.Answered }
+
+    /// The forks of the thread made with `side_chat`.
+    @http.get(path: "/api/v1/threads/{id}/side-chats", body_plan: .Worker)
+    fn list_side_chats(id: str) -> SideChatsReply fails { http.Answered }
+
+    /// Where the thread's context window goes.
+    @http.get(path: "/api/v1/threads/{id}/context", body_plan: .Worker)
+    fn thread_context(id: str) -> ContextReply fails { http.Answered }
 
     @http.delete(path: "/api/v1/projects/{id}", body_plan: .Worker)
     fn delete_project(id: str) -> OkReply fails { http.Answered }
@@ -383,6 +468,23 @@ priv fn find_commands(fx: FalqRuntime, root: str, stored: Vec<agent.PluginManife
 
 // ---- threads and projects ----
 
+priv fn checked_interaction_mode(mode: str) -> str fails { http.Answered } {
+    if mode == agent.MODE_APPROVAL_REQUIRED {
+        return mode.clone()
+    }
+    let .Some(m) = store.InteractionMode.parse(mode) else {
+        fail answered(400u16, "invalid_mode", "interaction_mode must be default, plan or ${agent.MODE_APPROVAL_REQUIRED}")
+    }
+    m.as_str()
+}
+
+priv fn checked_runtime_mode(mode: str) -> str fails { http.Answered } {
+    let .Some(m) = store.RuntimeMode.parse(mode) else {
+        fail answered(400u16, "invalid_mode", "runtime_mode must be approval-required, auto or full-access")
+    }
+    m.as_str()
+}
+
 /// The patch `body` asks for, with its modes and tags spelled the way they are stored.
 priv fn checked_patch(body: ThreadPatchRequest) -> store.ThreadPatch fails { http.Answered } {
     let patch = store.ThreadPatch {
@@ -397,19 +499,10 @@ priv fn checked_patch(body: ThreadPatchRequest) -> store.ThreadPatch fails { htt
         unread: body.unread,
     }
     if body.interaction_mode is .Some(mode) {
-        patch.interaction_mode = if mode == agent.MODE_APPROVAL_REQUIRED {
-            .Some(mode.clone())
-        } else if store.InteractionMode.parse(mode) is .Some(m) {
-            .Some(m.as_str())
-        } else {
-            fail answered(400u16, "invalid_mode", "interaction_mode must be default, plan or ${agent.MODE_APPROVAL_REQUIRED}")
-        }
+        patch.interaction_mode = .Some(checked_interaction_mode(mode)?)
     }
     if body.runtime_mode is .Some(mode) {
-        let .Some(m) = store.RuntimeMode.parse(mode) else {
-            fail answered(400u16, "invalid_mode", "runtime_mode must be approval-required, auto or full-access")
-        }
-        patch.runtime_mode = .Some(m.as_str())
+        patch.runtime_mode = .Some(checked_runtime_mode(mode)?)
     }
     if body.snoozed_until_ms is .Some(until) && until < 0i64 {
         fail answered(400u16, "invalid_snooze", "snoozed_until_ms must not be negative")
@@ -438,6 +531,61 @@ priv fn load_project(fx: FalqRuntime, id: str) -> store.ProjectRow needs { std.s
         .Ok(.None) => fail answered(404u16, "unknown_project", "no project '${id}'")
         .Err(e) => fail store_failed(e)
     }
+}
+
+priv fn existing_thread(fx: FalqRuntime, id: str) -> store.ThreadRow needs { std.sys.Fs, std.sys.Clock } fails { http.Answered } {
+    let .Some(t) = load_thread(fx, id) else {
+        fail answered(404u16, "unknown_thread", "no thread '${id}'")
+    }
+    t
+}
+
+// ---- follow-ups ----
+
+/// `raw` when it is an array of blob ids.
+priv fn checked_attachments(raw: str) -> str fails { http.Answered } {
+    let .Some(ids) = attachment_ids_of(raw) else {
+        fail answered(400u16, "invalid_attachments", "attachments_json must be a JSON array of blob ids")
+    }
+    std.json.encode(ids)
+}
+
+/// The follow-up `body` asks for, without its place in the queue.
+priv fn checked_followup(id: str, body: EnqueueRequest) -> store.QueuedMessageRow needs { std.sys.Clock } fails { http.Answered } {
+    let attachments = checked_attachments(body.attachments_json)?
+    if body.content.trim().is_empty() && attachments == "[]" {
+        fail answered(400u16, "empty_message", "a follow-up needs text or attachments")
+    }
+    let now_ms = wall_ms()
+    store.QueuedMessageRow {
+        id: fresh_op_id("queued"),
+        thread_id: id.clone(),
+        position: 0i64,
+        content: body.content.clone(),
+        attachments_json: attachments,
+        model: body.model.clone(),
+        harness: body.harness.clone(),
+        interaction_mode: if body.interaction_mode.is_empty() { "" } else { checked_interaction_mode(body.interaction_mode)? },
+        runtime_mode: if body.runtime_mode.is_empty() { "" } else { checked_runtime_mode(body.runtime_mode)? },
+        created_at: now_ms,
+        updated_at: now_ms,
+    }
+}
+
+/// Applies `body` to the follow-up; `.None` when the thread has no such one.
+priv fn patch_followup(mut s: store.Store, id: str, queue_id: str, body: QueuePatchRequest) -> Option<Vec<store.QueuedMessageRow>> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let found: Option<store.QueuedMessageRow> = .None
+    for q in s.list_queued_messages(id)? {
+        if q.id == queue_id { found = .Some(q.clone()) }
+    }
+    let .Some(row) = found else { return .None }
+    if body.content is .Some(_) || body.attachments_json is .Some(_) || body.model is .Some(_) {
+        let _ = s.edit_queued_message(id, queue_id, body.content ?? row.content.clone(), body.attachments_json, body.model, wall_ms())?
+    }
+    if body.reorder || body.before_id is .Some(_) {
+        return .Some(s.reorder_queued_message(id, queue_id, body.before_id, wall_ms())?)
+    }
+    .Some(s.list_queued_messages(id)?)
 }
 
 // ---- files of a project ----
@@ -487,7 +635,7 @@ priv fn resolve_project_path(root: str, rel: str) -> ProjectPath needs { std.sys
 }
 
 /// [[resolve_project_path]] in the directory of project `id`, which must be on this machine.
-priv fn project_path(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, id: str, rel: str) -> ProjectPath needs { std.sys.Fs } fails { http.Answered } {
+priv fn project_path(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, id: str, rel: str) -> ProjectPath needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { http.Answered } {
     let fx = FalqRuntime.from_cell(cell)
     defer FalqRuntime.close(move fx)
     let p = load_project(fx, id)?
@@ -972,7 +1120,7 @@ pub layer FalqWebApiLive(
     db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
-): FalqWebApi needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
+): FalqWebApi needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.McpTools, WebTools, agent.Embedder } {
     let commands: std.sync.Shared<std.sync.Mutex<CommandCache>> = std.sync.Shared.new_mutex<CommandCache>(CommandCache {})
 
     fn bootstrap() -> BootstrapReply fails { http.Answered } {
@@ -1019,6 +1167,110 @@ pub layer FalqWebApiLive(
             .Ok(.None) => fail answered(404u16, "unknown_thread", "no thread '${id}'")
             .Err(e) => fail store_failed(e)
         }
+    }
+
+    fn list_queue(id: str) -> QueueReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let _ = existing_thread(fx, id)?
+        match std.sync.Shared.with_mutex<store.Store, Result<Vec<store.QueuedMessageRow>, bsqlite.Error>>(db_ref, { mut s => try s.list_queued_messages(id) }) {
+            .Ok(items) => QueueReply { items: items.clone() }
+            .Err(e) => fail store_failed(e)
+        }
+    }
+
+    fn enqueue(id: str, body: EnqueueRequest) -> store.QueuedMessageRow fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let _ = existing_thread(fx, id)?
+        let row = checked_followup(id, body)?
+        try { enqueue_followup(fx, row)? } catch { e => fail store_failed(e) }
+    }
+
+    fn patch_queued_message(id: str, queue_id: str, body: QueuePatchRequest) -> QueueReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let patch = body.clone()
+        if body.attachments_json is .Some(raw) {
+            patch.attachments_json = .Some(checked_attachments(raw)?)
+        }
+        let done = std.sync.Shared.with_mutex<store.Store, Result<Option<Vec<store.QueuedMessageRow>>, bsqlite.Error>>(db_ref) { mut s =>
+            let res = try patch_followup(mut s, id, queue_id, patch)
+            if res is .Ok(.Some(_)) { publish_queue(fx, mut s, id) }
+            res
+        }
+        match done {
+            .Ok(.Some(items)) => QueueReply { items: items }
+            .Ok(.None) => fail answered(404u16, "unknown_message", "no queued message '${queue_id}' on thread '${id}'")
+            .Err(e) => fail store_failed(e)
+        }
+    }
+
+    fn delete_queued_message(id: str, queue_id: str) -> OkReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let done = std.sync.Shared.with_mutex<store.Store, Result<bool, bsqlite.Error>>(db_ref) { mut s =>
+            let res = try s.delete_queued_message(id, queue_id)
+            if res is .Ok(true) { publish_queue(fx, mut s, id) }
+            res
+        }
+        match done {
+            .Ok(true) => OkReply { ok: true }
+            .Ok(false) => OkReply { ok: false, error: "queued message not found" }
+            .Err(e) => fail store_failed(e)
+        }
+    }
+
+    fn promote_queued_message(id: str, queue_id: str) -> PromoteReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let taken = std.sync.Shared.with_mutex<store.Store, Result<Option<store.QueuedMessageRow>, bsqlite.Error>>(db_ref) { mut s =>
+            let res = try s.take_queued_message(id, queue_id)
+            if res is .Ok(.Some(_)) { publish_queue(fx, mut s, id) }
+            res
+        }
+        let item = match taken {
+            .Ok(.Some(row)) => row
+            .Ok(.None) => return PromoteReply { ok: false, error: "queued message not found" }
+            .Err(e) => fail store_failed(e)
+        }
+        let sent = deliver_followup(fx, item)
+        PromoteReply { ok: sent.ok, mode: if !sent.ok { "" } else if sent.steered { "steered" } else { "started" }, item: .Some(item), error: sent.error.clone() }
+    }
+
+    fn ask_btw(id: str, body: BtwRequest) -> BtwReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        ask_side_question(fx, id, body)?
+    }
+
+    fn list_btw(id: str) -> BtwTopicsReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let _ = existing_thread(fx, id)?
+        try { list_side_topics(fx, id)? } catch { e => fail store_failed(e) }
+    }
+
+    fn delete_btw_topic(id: str, topic_id: str) -> BtwDeleteReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        try { delete_side_topic(fx, id, topic_id)? } catch { e => fail store_failed(e) }
+    }
+
+    fn list_side_chats(id: str) -> SideChatsReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let _ = existing_thread(fx, id)?
+        match std.sync.Shared.with_mutex<store.Store, Result<Vec<store.SideChatLink>, bsqlite.Error>>(db_ref, { mut s => try s.list_side_chats(id) }) {
+            .Ok(items) => SideChatsReply { items: items.clone() }
+            .Err(e) => fail store_failed(e)
+        }
+    }
+
+    fn thread_context(id: str) -> ContextReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        ContextReply { ok: true, breakdown: .Some(inspect_thread(fx, existing_thread(fx, id)?)) }
     }
 
     fn patch_project(id: str, body: ProjectPatchRequest) -> ProjectReply fails { http.Answered } {

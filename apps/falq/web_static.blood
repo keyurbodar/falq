@@ -2,7 +2,7 @@
 /// before it can sign in.
 ///
 /// A path of a file gives the file, a path without an extension gives `index.html`, which routes it in the browser,
-/// and `/api`, `/ws` and `/metrics` always go to the exchange below.
+/// and `/api`, `/ws`, `/metrics` and `/openapi.json` always go to the exchange below.
 namespace falq
 
 /// Where the build of the web app is when falq runs from its own checkout.
@@ -87,7 +87,7 @@ priv fn WebPath.parse(raw: [u8]) -> Option<WebPath> {
 }
 
 /// Whether the exchange below answers this path, web app or not.
-priv fn WebPath.is_reserved(p: WebPath) -> bool { p.first == "api" || p.first == "ws" || p.first == "metrics" }
+priv fn WebPath.is_reserved(p: WebPath) -> bool { p.first == "api" || p.first == "ws" || p.first == "metrics" || p.rel == "openapi.json" }
 
 /// The directory of the built web app, read once at startup, and its small files, kept in memory.
 pub struct WebStatic {

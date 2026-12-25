@@ -415,7 +415,15 @@ pub layer FalqApiLive(
             cwd: body.cwd.clone(),
             now_ms: wall_ms(),
         }
-        let forked = std.sync.Shared.with_mutex<store.Store, Option<store.ThreadRow>>(db_ref) { mut s => s.fork_thread(input) ?? .None }
+        let forked = std.sync.Shared.with_mutex<store.Store, Option<store.ThreadRow>>(db_ref) { mut s =>
+            let made = s.fork_thread(input) ?? .None
+            if made is .Some(t) && body.side_chat && (try s.set_thread_side_chat_lineage(t.id, id, true)).is_err() {
+                // A side chat nobody can find under its thread would be worse than none.
+                let _ = (try s.delete_thread(t.id)).is_ok()
+                return .None
+            }
+            made
+        }
         ForkReply { ok: forked is .Some(_), thread: forked }
     }
 

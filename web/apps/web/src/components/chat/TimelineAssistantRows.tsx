@@ -1,10 +1,5 @@
 import { ReadAloudButton, toastReadAloudError } from "./ReadAloudButton";
-import {
-  clearReadAloudHover,
-  hoverReadAloudWord,
-  jumpReadAloudOnClick,
-  readAloudHighlightRoot,
-} from "../../speech/readAloudHighlight";
+import { getLoadedReadAloud, loadReadAloud } from "./ReadAloudLazy";
 import { shouldPreserveAssistantLineBreaks } from "@t3tools/shared/assistantInsights";
 import { MessageId, type TurnItemId } from "@t3tools/contracts/baseSchemas";
 import { canForkProjectedAssistantItem } from "@t3tools/client-runtime/state/thread-workflows";
@@ -13,7 +8,7 @@ import {
   agentWorkingDirectories,
 } from "@t3tools/client-runtime/workspace-basename-lookup";
 import { T, useGT, useMessages } from "gt-react";
-import { use, useState } from "react";
+import { use, useCallback, useState } from "react";
 import { type ChatMessage } from "../../types";
 import ChatMarkdown from "../ChatMarkdown";
 import { GitForkIcon, LayoutGridIcon, ReplyIcon } from "lucide-react";
@@ -58,6 +53,25 @@ export function AssistantTimelineRow({
   );
   const text = liveText ?? row.message.text;
   const readAloudId = `${ctx.routeThreadKey}:${row.message.id}`;
+  const readAloudRef = useCallback(
+    (element: HTMLDivElement | null) => {
+      if (!ctx.readAloudEnabled) return;
+      const loaded = getLoadedReadAloud();
+      if (loaded) return loaded.highlight.readAloudHighlightRoot(readAloudId)(element);
+      if (!element) return;
+      let detach: (() => void) | undefined;
+      let cancelled = false;
+      void loadReadAloud().then(({ highlight }) => {
+        if (cancelled) return;
+        detach = highlight.readAloudHighlightRoot(readAloudId)(element) ?? undefined;
+      });
+      return () => {
+        cancelled = true;
+        detach?.();
+      };
+    },
+    [ctx.readAloudEnabled, readAloudId],
+  );
   const emptyResponse = !row.message.streaming && text.trim().length === 0;
   const messageText = emptyResponse && !row.suppressEmptyResponse ? gt`(empty response)` : text;
 
@@ -67,11 +81,17 @@ export function AssistantTimelineRow({
         <MessageAuthorHeading>T3 Code</MessageAuthorHeading>
         <div
           data-thread-find-text="true"
-          ref={readAloudHighlightRoot(readAloudId)}
-          onMouseMove={(event) => hoverReadAloudWord(readAloudId, event.nativeEvent)}
-          onMouseLeave={() => clearReadAloudHover(readAloudId)}
+          ref={readAloudRef}
+          onMouseMove={(event) =>
+            getLoadedReadAloud()?.highlight.hoverReadAloudWord(readAloudId, event.nativeEvent)
+          }
+          onMouseLeave={() => getLoadedReadAloud()?.highlight.clearReadAloudHover(readAloudId)}
           onClick={(event) => {
-            const reading = jumpReadAloudOnClick(readAloudId, text, event.nativeEvent);
+            const reading = getLoadedReadAloud()?.highlight.jumpReadAloudOnClick(
+              readAloudId,
+              text,
+              event.nativeEvent,
+            );
             if (reading)
               void reading.then(() => toastReadAloudError(readAloudId, gt`Could not read aloud`));
           }}

@@ -1,6 +1,5 @@
 import { scriptNumber } from "./scriptNumber.ts";
 import { UNFINISHED_DRIVE_PATH } from "./markdownLinks.ts";
-import { markdownMathRanges } from "./markdownMath.ts";
 import { parseUrl } from "./url.ts";
 
 const SKIPPED_TAGS = new Set(["BUTTON", "SCRIPT", "STYLE", "TEMPLATE"]);
@@ -298,9 +297,80 @@ function driveStartOf(word: string): number {
   return drive ? drive.index + drive[0].search(/[A-Za-z]/) + 2 : Infinity;
 }
 
+let findClipboardMathRanges:
+  | ((text: string) => ReadonlyArray<{ readonly start: number; readonly end: number }>)
+  | undefined;
+
+export function setClipboardMathRanges(
+  find: (text: string) => ReadonlyArray<{ readonly start: number; readonly end: number }>,
+): void {
+  findClipboardMathRanges = find;
+}
+
+function fallbackDollarMathRanges(text: string): Array<{ start: number; end: number }> {
+  const ranges: Array<{ start: number; end: number }> = [];
+  if (!text.includes("$")) return ranges;
+  const len = text.length;
+  for (let i = 0; i < len; i++) {
+    const ch = text[i]!;
+    if (ch === "\\" && i + 1 < len) {
+      i++;
+      continue;
+    }
+    if (ch !== "$") continue;
+    let runEnd = i + 1;
+    while (text[runEnd] === "$") runEnd++;
+    const count = runEnd - i;
+    if (count > 2) {
+      i = runEnd - 1;
+      continue;
+    }
+    if (count === 2) {
+      let close = -1;
+      for (let j = runEnd; j + 1 < len; j++) {
+        if (text[j] === "\\") {
+          j++;
+          continue;
+        }
+        if (text[j] === "$" && text[j + 1] === "$") {
+          close = j + 2;
+          break;
+        }
+      }
+      if (close !== -1) {
+        ranges.push({ start: i, end: close });
+        i = close - 1;
+        continue;
+      }
+    } else if (runEnd < len && text[runEnd] !== " " && text[runEnd] !== "\n" && text[runEnd] !== "\r") {
+      let close = -1;
+      for (let j = runEnd; j < len; j++) {
+        if (text[j] === "\\") {
+          j++;
+          continue;
+        }
+        if (text[j] === "\n" || text[j] === "\r") break;
+        if (text[j] === "$" && text[j - 1] !== " " && text[j + 1] !== "$") {
+          close = j + 1;
+          break;
+        }
+      }
+      if (close !== -1) {
+        ranges.push({ start: i, end: close });
+        i = close - 1;
+        continue;
+      }
+    }
+    i = runEnd - 1;
+  }
+  return ranges;
+}
+
 /** Escapes rendered prose so it parses back to the same text, leaving runs that cannot open or close. */
 function escapeProse(text: string): string {
-  const formulas = markdownMathRanges(text);
+  const formulas = text.includes("$")
+    ? (findClipboardMathRanges ?? fallbackDollarMathRanges)(text)
+    : [];
   const inFormula = (index: number) =>
     formulas.some(({ start, end }) => index >= start && index < end);
   return text.replace(/\S+/g, (word, wordOffset: number) => {

@@ -5,7 +5,7 @@ import {
   type RenderOptions as WordsRenderOptions,
 } from "@pierre/words/core";
 import wordsWasm from "@pierre/words/wasm";
-import { decodeHTML, decodeHTMLAttribute } from "entities";
+import { decodeHtmlAttribute, decodeHtmlText } from "./htmlEntities";
 import { find, html as htmlSchema, svg as svgSchema } from "property-information";
 import { resolveCodexArtifactTemplate } from "@t3tools/shared/codexArtifactTemplates";
 import { resolveCodexFileCitationLink } from "@t3tools/shared/codexFileCitations";
@@ -31,7 +31,7 @@ import {
 import { rehypeChipPunctuation } from "../components/chat/markdownChipPunctuation";
 import { rehypeHeadingIds } from "../components/chat/markdownFragments";
 import { rehypeTextDirection } from "../components/chat/markdownTextDirection";
-import { setBareLinkMeasure } from "@t3tools/shared/markdownClipboard";
+import { setBareLinkMeasure, setClipboardMathRanges } from "@t3tools/shared/markdownClipboard";
 import { THREAD_FIND_BLOCK_TAGS } from "@t3tools/shared/threadFindBlockTags";
 
 /** What a kind of message adds to chat Markdown. Pass a stable object: renderers cache by it. */
@@ -165,7 +165,7 @@ function renderToHtml(markdown: string, options: RenderOptions, fallback = markd
   }
 }
 
-const decode = (value: string) => (value.includes("&") ? decodeHTML(value) : value);
+const decode = (value: string) => (value.includes("&") ? decodeHtmlText(value) : value);
 
 function properties(source: string | undefined, inSvg: boolean): Element["properties"] {
   const result: Element["properties"] = {};
@@ -180,7 +180,7 @@ function properties(source: string | undefined, inSvg: boolean): Element["proper
       continue;
     }
     // Attribute values decode as attributes: `&copy=` in a query stays as written.
-    const value = raw.includes("&") ? decodeHTMLAttribute(raw) : raw;
+    const value = raw.includes("&") ? decodeHtmlAttribute(raw) : raw;
     result[info.property] =
       info.spaceSeparated || info.commaSeparated
         ? value.split(info.commaSeparated ? "," : /\s+/).filter(Boolean)
@@ -2225,3 +2225,4 @@ setBareLinkMeasure((text) => {
   const link = paragraph?.type === "element" ? paragraph.children[0] : undefined;
   return link?.type === "element" && link.tagName === "a" ? link.position?.end.offset : undefined;
 });
+setClipboardMathRanges(markdownMathRanges);

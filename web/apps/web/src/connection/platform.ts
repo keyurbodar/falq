@@ -22,6 +22,7 @@ import {
 } from "@t3tools/client-runtime/connection";
 import { bootstrapRemoteBearerSession } from "@t3tools/client-runtime/authorization";
 import { fetchRemoteEnvironmentDescriptor } from "@t3tools/client-runtime/environment";
+import { fetchFalqDescriptor } from "@t3tools/client-runtime/falq";
 import { managedRelayAccountChanges, managedRelaySessionAtom } from "@t3tools/client-runtime/relay";
 import { clearIssueCommentDraftsEnvironment } from "@t3tools/client-runtime/state/issues";
 import { AuthStandardClientScopes } from "@t3tools/contracts/auth";
@@ -46,8 +47,7 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient";
 
 import { APP_VERSION } from "../branding";
 import { getClientLabs, getClientTelemetryTier } from "../lib/telemetryConsent";
-import { readDesktopPrimaryBearerToken } from "../environments/primary/desktopAuth";
-import * as PrimaryEnvironmentHttpLayer from "../environments/primary/httpLayer";
+import { onAccessKeyStored, readPrimaryBearerToken } from "../environments/primary/accessKey";
 import {
   readPrimaryEnvironmentTarget,
   type PrimaryEnvironmentTarget,
@@ -137,6 +137,14 @@ const layerWakeups = Layer.effect(
             }),
           ),
           (unsubscribe) => Effect.sync(() => unsubscribe?.()),
+        ).pipe(Effect.asVoid),
+      ),
+      Stream.callback<"credentials-changed">((queue) =>
+        Effect.acquireRelease(
+          Effect.sync(() =>
+            onAccessKeyStored(() => void Queue.offerUnsafe(queue, "credentials-changed")),
+          ),
+          (unsubscribe) => Effect.sync(unsubscribe),
         ).pipe(Effect.asVoid),
       ),
       Stream.callback<"application-active">((queue) =>
@@ -465,7 +473,7 @@ const layerCapabilities = Layer.effectContext(
     });
     const primaryAuth = ClientCapabilities.PrimaryEnvironmentAuth.of({
       bearerToken: Effect.tryPromise({
-        try: readDesktopPrimaryBearerToken,
+        try: readPrimaryBearerToken,
         catch: (cause) =>
           new ConnectionTransientError({
             reason: "remote-unavailable",
@@ -532,12 +540,7 @@ const layerCapabilities = Layer.effectContext(
 const loadPrimaryConnectionRegistration = Effect.fn(
   "web.connectionPlatform.loadPrimaryConnectionRegistration",
 )(function* (resolved: PrimaryEnvironmentTarget) {
-  const descriptor = yield* fetchRemoteEnvironmentDescriptor({
-    httpBaseUrl: resolved.target.httpBaseUrl,
-  }).pipe(
-    Effect.provide(PrimaryEnvironmentHttpLayer.layer),
-    Effect.mapError(mapRemoteEnvironmentError),
-  );
+  const descriptor = yield* fetchFalqDescriptor(resolved.target.httpBaseUrl);
   return new PrimaryConnectionRegistration({
     target: new PrimaryConnectionTarget({
       environmentId: descriptor.environmentId,

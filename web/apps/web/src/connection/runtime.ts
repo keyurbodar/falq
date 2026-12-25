@@ -1,5 +1,6 @@
 import * as ClientState from "@t3tools/client-runtime/state/client-state";
 import { Connection, type ConnectionTarget } from "@t3tools/client-runtime/connection";
+import { makeFalqTransport } from "@t3tools/client-runtime/falq";
 import { ClientCapabilities } from "@t3tools/client-runtime/platform";
 import type { ServerConfigSubscriptionOptions } from "@t3tools/client-runtime/state/server";
 import { ShellSnapshotLoader } from "@t3tools/client-runtime/state/shell";
@@ -8,9 +9,12 @@ import {
   ThreadHistoryController,
 } from "@t3tools/client-runtime/state/threads";
 import { PullRequestDiffLoader } from "@t3tools/client-runtime/state/pull-requests";
+import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Atom from "effect/reactivity/Atom";
 
+import { readPrimaryBearerToken } from "../environments/primary/accessKey";
 import { isLocalEnvironmentDisabled } from "../localEnvironment";
 
 import * as Runtime from "../lib/runtime";
@@ -62,6 +66,9 @@ const layerProvidedClientConnection = layerClientState.pipe(
     Connection.layerWithOptions({
       ...WEB_SERVER_CONFIG_SUBSCRIPTION_OPTIONS,
       pingInterval: "10 seconds",
+      primaryTransport: makeFalqTransport({
+        bearerToken: Effect.promise(readPrimaryBearerToken).pipe(Effect.map(Option.fromNullishOr)),
+      }),
     }),
   ),
   Layer.provideMerge(

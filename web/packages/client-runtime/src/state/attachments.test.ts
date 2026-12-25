@@ -124,4 +124,19 @@ describe("previewFileMimeType", () => {
       previewFileMimeType({ kind: "video", reportedType: "application/octet-stream", head: png }),
     ).toBe("application/octet-stream");
   });
+
+  it.effect("reports the id the host gave the stored file in place of the minted one", () =>
+    Effect.gen(function* () {
+      const result = yield* runAttachmentUploadCycle({
+        registry,
+        createUploadUrl: makeCreateUploadUrl("pending-1"),
+        remove,
+        environmentId,
+        upload: uploadInput,
+        resolveUploadUrl: () => "https://environment.test/upload",
+        transport: () => Effect.succeed("blob-1"),
+      });
+      expect(result).toEqual({ status: "uploaded", attachmentId: "blob-1" });
+    }),
+  );
 });

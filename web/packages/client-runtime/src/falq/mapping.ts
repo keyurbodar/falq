@@ -1,0 +1,493 @@
+/** Falq's rows as the environment, project, thread, model and provider shapes the app renders. */
+import {
+  EnvironmentId,
+  MessageId,
+  ProjectId,
+  ProviderSessionId,
+  ProviderThreadId,
+  RunId,
+  RuntimeRequestId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import type { AuthSessionState, ServerAuthDescriptor } from "@t3tools/contracts/auth";
+import { AuthStandardClientScopes } from "@t3tools/contracts/auth";
+import {
+  type ExecutionEnvironmentDescriptor,
+  ORCHESTRATION_PROTOCOL_VERSION,
+} from "@t3tools/contracts/environment";
+import type { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { OrchestrationProjectShell } from "@t3tools/contracts/orchestrationProject";
+import type {
+  OrchestrationV2AppThread,
+  OrchestrationV2RunStatus,
+  OrchestrationV2ThreadShell,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { ServerConfig, type ServerProvider } from "@t3tools/contracts/server";
+import { DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
+import * as DateTime from "effect/DateTime";
+import * as Schema from "effect/Schema";
+
+import { FALQ_BLOB_MAX_BYTES, type FalqThreadPatch } from "./client.ts";
+import type {
+  FalqBootstrap,
+  FalqCommand,
+  FalqHarness,
+  FalqHealth,
+  FalqModel,
+  FalqProject,
+  FalqThread,
+} from "./wire.ts";
+
+export const at = (epochMs: number) => DateTime.makeUnsafe(Math.max(0, epochMs));
+const iso = (epochMs: number) => DateTime.formatIso(at(epochMs));
+
+// ---- environment ----
+
+/** Falq reports no identity of its own, so an environment is the origin it is served from. */
+export function falqEnvironmentId(httpBaseUrl: string): EnvironmentId {
+  const host = new URL(httpBaseUrl).host.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+  return EnvironmentId.make(`falq-${host.replace(/^-+|-+$/g, "")}`);
+}
+
+/** Capabilities name only what Falq's API serves; an absent one hides its UI. */
+export function falqDescriptor(
+  httpBaseUrl: string,
+  health: FalqHealth,
+): ExecutionEnvironmentDescriptor {
+  return {
+    environmentId: falqEnvironmentId(httpBaseUrl),
+    label: "Falq",
+    platform: { os: "unknown", arch: "other" },
+    serverVersion: health.version === "" ? "unknown" : health.version,
+    orchestrationProtocolVersion: ORCHESTRATION_PROTOCOL_VERSION,
+    capabilities: {
+      repositoryIdentity: false,
+      connectionProbe: true,
+      attachmentUploads: true,
+      fileAttachments: { maxUploadBytes: FALQ_BLOB_MAX_BYTES },
+      threadSettlement: true,
+      threadSnooze: true,
+      threadPinning: true,
+      threadStop: true,
+      threadVisitedTracking: true,
+      worktreeLaunchWithoutBaseRef: true,
+    },
+  };
+}
+
+export const FALQ_AUTH: ServerAuthDescriptor = {
+  policy: "loopback-browser",
+  bootstrapMethods: ["one-time-token"],
+  sessionMethods: ["bearer-access-token"],
+  sessionCookieName: "falq",
+};
+
+/** Falq has one access key and no roles: holding it, or needing none, grants everything. */
+export const falqSessionState = (authenticated: boolean): AuthSessionState => ({
+  authenticated,
+  auth: FALQ_AUTH,
+  ...(authenticated
+    ? { scopes: AuthStandardClientScopes, permissions: AuthStandardClientScopes }
+    : {}),
+});
+
+// ---- providers and models ----
+
+/** The model a thread with none uses: Falq's configured default, or the agent's own. */
+export const FALQ_DEFAULT_MODEL = "default";
+export const FALQ_BUILTIN_HARNESS = "adk";
+
+/** Falq harness ids that this app already has an icon and name for under another driver kind. */
+const KNOWN_DRIVERS: Readonly<Record<string, string>> = { claude: "claudeAgent" };
+const DISPLAY_NAMES: Readonly<Record<string, string>> = {
+  [FALQ_BUILTIN_HARNESS]: "Falq",
+  claude: "Claude Code",
+  codex: "Codex",
+  opencode: "OpenCode",
+  antigravity: "Antigravity",
+};
+
+const isInstanceId = Schema.is(ProviderInstanceId);
+const isDriverKind = Schema.is(ProviderDriverKind);
+const BUILTIN_INSTANCE = ProviderInstanceId.make(FALQ_BUILTIN_HARNESS);
+
+const instanceIdOf = (harness: string): ProviderInstanceId =>
+  isInstanceId(harness) ? harness : BUILTIN_INSTANCE;
+
+export function driverOf(harness: string): ProviderDriverKind {
+  const kind = KNOWN_DRIVERS[harness] ?? harness;
+  return isDriverKind(kind) ? kind : ProviderDriverKind.make(FALQ_BUILTIN_HARNESS);
+}
+
+const SKILL_PREFIX = "skill:";
+
+export function falqProviders(input: {
+  readonly harnesses: ReadonlyArray<FalqHarness>;
+  readonly models: ReadonlyArray<FalqModel>;
+  readonly commands: ReadonlyArray<FalqCommand>;
+  readonly checkedAtMs: number;
+}): ReadonlyArray<ServerProvider> {
+  // Agents publish their models as `<harness>/<id>`; the rest are API models Falq calls itself.
+  const agents = new Set(
+    input.harnesses.flatMap(({ id }) => (id === FALQ_BUILTIN_HARNESS ? [] : [id])),
+  );
+  const ownerOf = (model: FalqModel) => {
+    if (agents.has(model.owned_by)) return model.owned_by;
+    if (agents.has(model.provider)) return model.provider;
+    return FALQ_BUILTIN_HARNESS;
+  };
+  const skills = input.commands.flatMap(({ id, description }) => {
+    const name = id.startsWith(SKILL_PREFIX) ? id.slice(SKILL_PREFIX.length).trim() : "";
+    return name === ""
+      ? []
+      : [
+          {
+            name,
+            path: id,
+            enabled: true,
+            ...(description.trim() === "" ? {} : { description: description.trim() }),
+          },
+        ];
+  });
+  return input.harnesses.flatMap((harness): ReadonlyArray<ServerProvider> => {
+    if (!isInstanceId(harness.id)) return [];
+    const builtin = harness.id === FALQ_BUILTIN_HARNESS;
+    const listed = input.models.flatMap((model) => {
+      const slug = model.id.trim();
+      if (slug === "" || ownerOf(model) !== harness.id) return [];
+      const name = model.display_name.trim();
+      return [
+        {
+          slug,
+          name: name === "" ? slug : name,
+          ...(builtin && model.provider.trim() !== ""
+            ? { subProvider: model.provider.trim() }
+            : {}),
+          isCustom: false,
+          capabilities: null,
+        },
+      ];
+    });
+    return [
+      {
+        instanceId: harness.id,
+        driver: driverOf(harness.id),
+        displayName: DISPLAY_NAMES[harness.id] ?? harness.id,
+        enabled: harness.installed,
+        installed: harness.installed,
+        version: null,
+        status: harness.installed ? "ready" : "disabled",
+        auth: { status: "unknown" },
+        checkedAt: iso(input.checkedAtMs),
+        ...(harness.installed
+          ? {}
+          : { message: `${harness.binary || harness.id} was not found in Falq's PATH.` }),
+        supportsConversationRollback: false,
+        supportsTextGeneration: false,
+        showInteractionModeToggle: true,
+        supportedRuntimeModes: ["approval-required", "auto", "full-access"],
+        models: [
+          {
+            slug: FALQ_DEFAULT_MODEL,
+            name: "Default",
+            isCustom: false,
+            isDefault: true,
+            capabilities: null,
+          },
+          ...listed.filter((model) => model.slug !== FALQ_DEFAULT_MODEL),
+        ],
+        slashCommands: [],
+        skills,
+      },
+    ];
+  });
+}
+
+export const falqModelSelection = (harness: string, model: string): ModelSelection => ({
+  instanceId: instanceIdOf(harness === "" ? FALQ_BUILTIN_HARNESS : harness),
+  model: model.trim() === "" ? FALQ_DEFAULT_MODEL : model.trim(),
+});
+
+/** The `model` and `harness` Falq stores for a selection; an empty model is its default. */
+export const falqModelFields = (selection: ModelSelection) => ({
+  harness: String(selection.instanceId),
+  model: selection.model === FALQ_DEFAULT_MODEL ? "" : selection.model,
+});
+
+const decodeServerConfig = Schema.decodeUnknownSync(ServerConfig);
+
+export function falqServerConfig(input: {
+  readonly descriptor: ExecutionEnvironmentDescriptor;
+  readonly bootstrap: Pick<FalqBootstrap, "harnesses" | "models" | "commands" | "server_time_ms">;
+  readonly cwd: string;
+}): ServerConfig {
+  const providers = falqProviders({
+    ...input.bootstrap,
+    checkedAtMs: input.bootstrap.server_time_ms,
+  });
+  const base = decodeServerConfig({
+    environment: input.descriptor,
+    auth: FALQ_AUTH,
+    cwd: input.cwd.trim() === "" ? "." : input.cwd,
+    // Falq keeps no keybindings file; the app's own defaults apply.
+    keybindingsConfigPath: "keybindings.json",
+    keybindings: [],
+    issues: [],
+    providers: [],
+    availableEditors: [],
+    observability: {
+      logsDirectoryPath: ".",
+      localTracingEnabled: false,
+      otlpTracesEnabled: false,
+      otlpMetricsEnabled: false,
+    },
+    settings: {
+      // The app offers an agent only when settings enable it, and enables T3's own by default.
+      providerInstances: Object.fromEntries(
+        providers.map(({ instanceId, driver, enabled }) => [instanceId, { driver, enabled }]),
+      ),
+    },
+    shellResumeCompletionMarker: true,
+    threadResumeCompletionMarker: true,
+    threadLinkMetadata: true,
+    ...(input.bootstrap.server_time_ms > 0
+      ? { serverTime: iso(input.bootstrap.server_time_ms) }
+      : {}),
+  });
+  return {
+    ...base,
+    keybindings: DEFAULT_RESOLVED_KEYBINDINGS,
+    providers,
+  };
+}
+
+// ---- projects ----
+
+const folderName = (path: string) => path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
+
+export function falqProjectShell(project: FalqProject): OrchestrationProjectShell {
+  const workspaceRoot = project.cwd.trim() === "" ? "." : project.cwd;
+  const name = project.name.trim();
+  return {
+    id: ProjectId.make(project.id),
+    title: name === "" ? folderName(workspaceRoot) : name,
+    hasCustomTitle: name !== "" && name !== folderName(workspaceRoot),
+    workspaceRoot,
+    repositoryIdentity: null,
+    defaultModelSelection:
+      project.default_model.trim() === ""
+        ? null
+        : falqModelSelection(FALQ_BUILTIN_HARNESS, project.default_model),
+    scripts: [],
+    createdAt: iso(project.created_at),
+    updatedAt: iso(project.updated_at),
+  };
+}
+
+/** Worktrees this app makes sit beside the repository, so a thread's folder names its project. */
+export const falqWorktreePath = (projectCwd: string, name: string) =>
+  `${projectCwd.replace(/[\\/]+$/, "")}.worktrees/${name.replace(/[^\w.-]+/g, "-")}`;
+
+const FOLDER_PROJECT_PREFIX = "folder:";
+
+/** Whether `id` stands for a folder that has threads but no Falq project. */
+export const isFolderProjectId = (id: string) => id.startsWith(FOLDER_PROJECT_PREFIX);
+
+export const falqFolderProject = (cwd: string, createdAtMs: number): FalqProject => ({
+  id: `${FOLDER_PROJECT_PREFIX}${cwd}`,
+  name: cwd === "" ? "No folder" : "",
+  cwd,
+  machine_id: "local",
+  setup_script: "",
+  created_at: createdAtMs,
+  updated_at: createdAtMs,
+  default_model: "",
+});
+
+/**
+ * The project whose folder holds `cwd`, the innermost when several do. Falq's threads name a
+ * folder, not a project.
+ */
+export function findFalqProject(
+  projects: Iterable<FalqProject>,
+  cwd: string,
+): { readonly project: FalqProject; readonly path: string | null } | null {
+  let found: { project: FalqProject; path: string | null } | null = null;
+  for (const project of projects) {
+    const root = project.cwd.replace(/[\\/]+$/, "");
+    if (root === "" || (found !== null && found.project.cwd.length >= project.cwd.length)) continue;
+    const target = cwd.replace(/[\\/]+$/, "");
+    if (target === root) found = { project, path: "" };
+    else if (target.startsWith(`${root}/`)) {
+      found = { project, path: target.slice(root.length + 1) };
+    } else if (target.startsWith(`${root}.worktrees/`)) found = { project, path: null };
+  }
+  return found;
+}
+
+// ---- threads ----
+
+export const falqRuntimeMode = (mode: string): RuntimeMode =>
+  mode === "approval-required" || mode === "auto" ? mode : "full-access";
+
+/** Falq has no mode that edits freely yet asks for commands, so that one asks for everything. */
+export const toFalqRuntimeMode = (mode: RuntimeMode) =>
+  mode === "auto-accept-edits" ? "approval-required" : mode;
+
+const falqInteractionMode = (mode: string): ProviderInteractionMode =>
+  mode === "plan" ? "plan" : "default";
+
+/** Falq's agent asks before tools when the turn's interaction mode says so, not the runtime mode. */
+export const toFalqInteractionMode = (
+  interactionMode: ProviderInteractionMode,
+  runtimeMode: RuntimeMode,
+) =>
+  interactionMode === "plan"
+    ? "plan"
+    : toFalqRuntimeMode(runtimeMode) === "approval-required"
+      ? "approval-required"
+      : "default";
+
+export function falqThreadModes(row: Pick<FalqThread, "interaction_mode" | "runtime_mode">) {
+  return {
+    interactionMode: falqInteractionMode(row.interaction_mode),
+    runtimeMode:
+      row.interaction_mode === "approval-required"
+        ? ("approval-required" as const)
+        : falqRuntimeMode(row.runtime_mode),
+  };
+}
+
+export const toFalqModes = (
+  interactionMode: ProviderInteractionMode,
+  runtimeMode: RuntimeMode,
+): Pick<FalqThreadPatch, "interaction_mode" | "runtime_mode"> => ({
+  interaction_mode: toFalqInteractionMode(interactionMode, runtimeMode),
+  runtime_mode: toFalqRuntimeMode(runtimeMode),
+});
+
+const decodeTags = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Array(Schema.String)));
+export const falqTags = (row: Pick<FalqThread, "tags_json">): ReadonlyArray<string> => {
+  const tags = decodeTags(row.tags_json);
+  return tags._tag === "Some" ? tags.value : [];
+};
+
+/** What the client knows of a thread's turns, which Falq's rows leave out. */
+export interface FalqThreadActivity {
+  /** The newest turn, running or done. */
+  readonly turnId: string;
+  readonly status: OrchestrationV2RunStatus;
+  readonly requestedAtMs: number;
+  readonly completedAtMs: number | null;
+  readonly error: string | null;
+  readonly request: {
+    readonly callId: string;
+    readonly kind: "command" | "user_input";
+    readonly atMs: number;
+  } | null;
+}
+
+export const isOpenRun = (status: OrchestrationV2RunStatus) =>
+  status === "queued" || status === "starting" || status === "running" || status === "waiting";
+
+export const falqRunId = (turnId: string) => RunId.make(turnId);
+/** The part of a turn id its sender chose, which this app sets to the message's own id. */
+export function falqUserMessageId(threadId: string, turnId: string): MessageId {
+  const prefix = `turn:${threadId}:`;
+  return MessageId.make(
+    turnId.startsWith(prefix) && turnId !== prefix ? turnId.slice(prefix.length) : turnId,
+  );
+}
+export const falqRequestId = (callId: string) => RuntimeRequestId.make(callId);
+export const falqSessionId = (threadId: string) => ProviderSessionId.make(`falq:${threadId}`);
+export const falqProviderThreadId = (threadId: string) => ProviderThreadId.make(`falq:${threadId}`);
+
+/** The thread fields its row alone decides, shared by the sidebar and the open thread. */
+export function falqAppThread(
+  row: FalqThread,
+  project: FalqProject,
+  visitedAtMs: number | undefined,
+  completedAtMs: number | null,
+): OrchestrationV2AppThread {
+  const id = ThreadId.make(row.id);
+  const modelSelection = falqModelSelection(row.harness, row.model);
+  const updatedAt = at(row.updated_at);
+  const completed = completedAtMs ?? row.updated_at;
+  return {
+    id,
+    projectId: ProjectId.make(project.id),
+    title: row.title.trim() === "" ? "New thread" : row.title.trim(),
+    providerInstanceId: modelSelection.instanceId,
+    modelSelection,
+    ...falqThreadModes(row),
+    branch: null,
+    worktreePath: row.cwd !== "" && row.cwd !== project.cwd ? row.cwd : null,
+    // An active provider thread would offer a rewind, and Falq cannot rewind a conversation.
+    activeProviderThreadId: null,
+    lineage: { rootThreadId: id, parentThreadId: null, relationshipToParent: null },
+    forkedFrom: null,
+    createdBy: "user",
+    creationSource: "web",
+    createdAt: at(row.created_at),
+    updatedAt,
+    archivedAt: row.archived ? updatedAt : null,
+    settledOverride: row.settled ? "settled" : null,
+    settledAt: row.settled ? updatedAt : null,
+    snoozedUntil: row.snoozed_until_ms > 0 ? at(row.snoozed_until_ms) : null,
+    snoozedAt: row.snoozed_until_ms > 0 ? updatedAt : null,
+    pinnedAt: row.pinned ? updatedAt : null,
+    tags: falqTags(row) as NonNullable<OrchestrationV2AppThread["tags"]>,
+    // One millisecond before the last reply is how the app marks a thread unread.
+    lastVisitedAt: at(row.unread ? completed - 1 : (visitedAtMs ?? completed)),
+    deletedAt: null,
+  };
+}
+
+export function falqThreadShell(
+  row: FalqThread,
+  project: FalqProject,
+  activity: FalqThreadActivity | undefined,
+  visitedAtMs: number | undefined,
+): OrchestrationV2ThreadShell {
+  const thread = falqAppThread(row, project, visitedAtMs, activity?.completedAtMs ?? null);
+  // Rows do not say whether a thread ever ran, except that an unread one must have.
+  const settled = row.unread ? { id: `turn:${row.id}:stored`, atMs: row.updated_at } : null;
+  const open = activity !== undefined && isOpenRun(activity.status);
+  return {
+    ...thread,
+    latestRunId:
+      activity !== undefined
+        ? falqRunId(activity.turnId)
+        : settled === null
+          ? null
+          : falqRunId(settled.id),
+    latestRunRequestedAt: activity === undefined ? null : at(activity.requestedAtMs),
+    latestRunStartedAt: activity === undefined ? null : at(activity.requestedAtMs),
+    latestRunCompletedAt:
+      activity === undefined
+        ? settled === null
+          ? null
+          : at(settled.atMs)
+        : activity.completedAtMs === null
+          ? null
+          : at(activity.completedAtMs),
+    activeRunId: open ? falqRunId(activity.turnId) : null,
+    status: activity?.status ?? (settled === null ? "idle" : "completed"),
+    lastError: activity?.error ?? null,
+    pendingRuntimeRequest:
+      activity?.request == null
+        ? null
+        : {
+            id: falqRequestId(activity.request.callId),
+            kind: activity.request.kind,
+            createdAt: at(activity.request.atMs),
+          },
+    latestVisibleMessage: null,
+    latestUserMessageAt: activity === undefined ? null : at(activity.requestedAtMs),
+    hasActionableProposedPlan: false,
+    itemCount: 0,
+    visibleItemCount: 0,
+  };
+}

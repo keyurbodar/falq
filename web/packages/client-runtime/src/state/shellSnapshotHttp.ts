@@ -147,6 +147,8 @@ export const layer: Layer.Layer<ShellSnapshotLoader, never, HttpClient.HttpClien
     );
     return ShellSnapshotLoader.of({
       load: Effect.fn("ShellSnapshotLoader.load")(function (prepared, options) {
+        // Falq's session reads its bootstrap itself and delivers it with the subscription.
+        if (prepared.transport === "falq") return Effect.succeed(Option.none<ShellHttpAnswer>());
         return fetchEnvironmentShellSnapshot({
           prepared,
           signer,

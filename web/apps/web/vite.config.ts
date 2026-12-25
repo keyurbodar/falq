@@ -19,7 +19,7 @@ import { formatAppDisplayName, resolveWebAppStageLabel } from "./src/branding.lo
 const port = Number(process.env.PORT ?? 5733);
 const host = process.env.HOST?.trim() || "127.0.0.1";
 // Where Falq listens; `vp dev` proxies the API and WebSocket there.
-const falqUrl = process.env.FALQ_URL?.trim() || "http://127.0.0.1:4243";
+const falqApiUrl = process.env.FALQ_API_URL?.trim() || "http://127.0.0.1:8787";
 const configuredHostedAppChannel = process.env.VITE_HOSTED_APP_CHANNEL?.trim() || "";
 const configuredReleaseChannel = process.env.VITE_RELEASE_CHANNEL?.trim() || "";
 
@@ -354,8 +354,8 @@ export default defineConfig(({ command, mode }) => {
         ? {}
         : {
             proxy: {
-              "^/api(?:/|$)": { target: falqUrl, changeOrigin: false, ws: true },
-              "^/ws(?:/|\\?|$)": { target: falqUrl, changeOrigin: false, ws: true },
+              "^/api(?:/|$)": { target: falqApiUrl, changeOrigin: false, ws: true },
+              "^/ws(?:/|\\?|$)": { target: falqApiUrl, changeOrigin: false, ws: true },
             },
           }),
     },

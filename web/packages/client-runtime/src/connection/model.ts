@@ -171,6 +171,8 @@ export interface DirectDpopConnection {
 }
 
 export interface PreparedConnection {
+  /** Set when the host is a Falq server, which has none of T3's own HTTP endpoints. */
+  readonly transport?: "falq";
   readonly environmentId: EnvironmentId;
   readonly label: string;
   readonly httpBaseUrl: string;

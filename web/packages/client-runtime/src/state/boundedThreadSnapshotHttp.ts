@@ -84,6 +84,12 @@ export const layer: Layer.Layer<
         threadId: ThreadId,
         options?: ThreadSnapshotLoader.ThreadSnapshotLoadOptions,
       ) {
+        // Falq's session reads the history itself and delivers it with the subscription.
+        if (prepared.transport === "falq") {
+          return Effect.succeed<ThreadSnapshotLoader.ThreadSnapshotLoadResult>({
+            _tag: "unavailable",
+          });
+        }
         return fetchEnvironmentBoundedThreadSnapshot({
           prepared,
           threadId,

@@ -1,0 +1,257 @@
+/** The app's terminal panels over Falq's PTY sockets: one shared socket per terminal. */
+import {
+  DEFAULT_MAX_TERMINAL_BUFFER_BYTES,
+  retainedTerminalHistory,
+  type TerminalAttachStreamEvent,
+  type TerminalMetadataStreamEvent,
+  type TerminalSessionSnapshot,
+  type TerminalSummary,
+} from "@t3tools/contracts/terminal";
+
+import { FalqTerminalSocket, type FalqTerminalSocketOptions } from "./terminal.ts";
+
+export interface FalqTerminalKey {
+  readonly threadId: string;
+  readonly terminalId: string;
+}
+
+export interface FalqTerminalSize {
+  readonly cwd: string;
+  readonly rows?: number;
+  readonly cols?: number;
+}
+
+const SEPARATOR = "--";
+/** The app numbers terminals within a thread; Falq's ids are global. */
+export const falqTerminalId = ({ threadId, terminalId }: FalqTerminalKey) =>
+  `${threadId}${SEPARATOR}${terminalId}`;
+
+/** The panel a Falq terminal belongs to, or null for one this app did not open. */
+export function falqTerminalKey(id: string): FalqTerminalKey | null {
+  const split = id.lastIndexOf(SEPARATOR);
+  return split > 0 && split + SEPARATOR.length < id.length
+    ? { threadId: id.slice(0, split), terminalId: id.slice(split + SEPARATOR.length) }
+    : null;
+}
+
+type Status = TerminalSessionSnapshot["status"];
+
+interface OpenTerminal {
+  readonly key: FalqTerminalKey;
+  readonly socket: FalqTerminalSocket;
+  readonly listeners: Set<(event: TerminalAttachStreamEvent) => void>;
+  readonly cwd: string;
+  history: string;
+  status: Status;
+  rows: number;
+  cols: number;
+  error: string | null;
+}
+
+export type FalqTerminalsOptions = Pick<
+  FalqTerminalSocketOptions,
+  "wsBaseUrl" | "token" | "webSocket"
+> & { readonly now: () => number };
+
+const DEFAULT_ROWS = 24;
+const DEFAULT_COLS = 80;
+
+export class FalqTerminals {
+  readonly #options: FalqTerminalsOptions;
+  readonly #open = new Map<string, OpenTerminal>();
+  readonly #metadataListeners = new Set<(event: TerminalMetadataStreamEvent) => void>();
+
+  constructor(options: FalqTerminalsOptions) {
+    this.#options = options;
+  }
+
+  has(key: FalqTerminalKey): boolean {
+    return this.#open.has(falqTerminalId(key));
+  }
+
+  /** Attaches to the terminal, which Falq starts in `cwd` when it does not run yet. */
+  open(key: FalqTerminalKey, size: FalqTerminalSize): TerminalSessionSnapshot {
+    return this.#snapshot(this.#connect(key, size));
+  }
+
+  attach(
+    key: FalqTerminalKey,
+    size: FalqTerminalSize,
+    listener: (event: TerminalAttachStreamEvent) => void,
+  ): () => void {
+    const terminal = this.#connect(key, size);
+    listener({ type: "snapshot", snapshot: this.#snapshot(terminal) });
+    terminal.listeners.add(listener);
+    return () => void terminal.listeners.delete(listener);
+  }
+
+  /** False when the terminal has ended, so nothing was written. */
+  write(key: FalqTerminalKey, data: string, binary: boolean): boolean {
+    const terminal = this.#running(key);
+    if (terminal === undefined) return false;
+    // Binary input holds one byte per UTF-16 unit.
+    if (binary) terminal.socket.bytes(Uint8Array.from(data, (unit) => unit.charCodeAt(0)));
+    else terminal.socket.input(data);
+    return true;
+  }
+
+  resize(key: FalqTerminalKey, rows: number, cols: number): boolean {
+    const terminal = this.#running(key);
+    if (terminal === undefined) return false;
+    if (terminal.rows === rows && terminal.cols === cols) return true;
+    terminal.rows = rows;
+    terminal.cols = cols;
+    terminal.socket.resize(rows, cols);
+    this.#emit(terminal, {
+      type: "activity",
+      ...terminal.key,
+      hasRunningSubprocess: false,
+      label: terminal.key.terminalId,
+      rows,
+      cols,
+    });
+    return true;
+  }
+
+  /** Forgets the scrollback this client holds; the shell's own screen is its to clear. */
+  clear(key: FalqTerminalKey): void {
+    const terminal = this.#open.get(falqTerminalId(key));
+    if (terminal === undefined) return;
+    terminal.history = "";
+    this.#emit(terminal, { type: "cleared", ...key });
+  }
+
+  /** Drops the terminal here; `client.closeTerminal` ends its process. */
+  closed(key: FalqTerminalKey): void {
+    const id = falqTerminalId(key);
+    const terminal = this.#open.get(id);
+    this.#open.delete(id);
+    if (terminal !== undefined) {
+      terminal.socket.close();
+      this.#emit(terminal, { type: "closed", ...key });
+    }
+    this.#emitMetadata({ type: "remove", ...key });
+  }
+
+  /** The open terminals of a thread, for closing them all. */
+  ofThread(threadId: string): ReadonlyArray<FalqTerminalKey> {
+    return [...this.#open.values()].flatMap(({ key }) => (key.threadId === threadId ? [key] : []));
+  }
+
+  summary(key: FalqTerminalKey, cwd: string): TerminalSummary {
+    const terminal = this.#open.get(falqTerminalId(key));
+    return {
+      ...key,
+      cwd: cwd === "" ? "." : cwd,
+      worktreePath: null,
+      status: terminal?.status ?? "running",
+      pid: null,
+      exitCode: null,
+      exitSignal: null,
+      hasRunningSubprocess: false,
+      label: key.terminalId,
+      updatedAt: new Date(this.#options.now()).toISOString(),
+    };
+  }
+
+  listenMetadata(listener: (event: TerminalMetadataStreamEvent) => void): () => void {
+    this.#metadataListeners.add(listener);
+    return () => void this.#metadataListeners.delete(listener);
+  }
+
+  /** The terminals keep running in Falq; only this client lets go of them. */
+  dispose(): void {
+    for (const terminal of this.#open.values()) terminal.socket.close();
+    this.#open.clear();
+  }
+
+  #running(key: FalqTerminalKey): OpenTerminal | undefined {
+    const terminal = this.#open.get(falqTerminalId(key));
+    return terminal?.status === "running" ? terminal : undefined;
+  }
+
+  #connect(key: FalqTerminalKey, size: FalqTerminalSize): OpenTerminal {
+    const id = falqTerminalId(key);
+    const running = this.#running(key);
+    if (running !== undefined) return running;
+    const rows = size.rows ?? DEFAULT_ROWS;
+    const cols = size.cols ?? DEFAULT_COLS;
+    const listeners = this.#open.get(id)?.listeners ?? new Set();
+    const end = (status: Status, error: string | null) => {
+      terminal.status = status;
+      terminal.error = error;
+      this.#emit(
+        terminal,
+        error === null
+          ? { type: "exited", ...key, exitCode: null, exitSignal: null }
+          : { type: "error", ...key, message: error },
+      );
+      this.#emitMetadata({ type: "upsert", terminal: this.summary(key, terminal.cwd) });
+    };
+    const socket = new FalqTerminalSocket(
+      { ...this.#options, id, cwd: size.cwd, rows, cols },
+      {
+        onReady: () => {
+          this.#emitMetadata({ type: "upsert", terminal: this.summary(key, terminal.cwd) });
+        },
+        onOutput: (data) => {
+          terminal.history = retainedTerminalHistory(
+            terminal.history + data,
+            DEFAULT_MAX_TERMINAL_BUFFER_BYTES,
+          );
+          this.#emit(terminal, { type: "output", ...key, data });
+        },
+        onExit: () => end("exited", null),
+        onError: (message) => end("error", message === "" ? "The terminal failed." : message),
+        onDetached: () => {
+          if (this.#open.get(id) === terminal) {
+            end("error", "The connection to this terminal closed.");
+          }
+        },
+      },
+    );
+    const terminal: OpenTerminal = {
+      key,
+      socket,
+      listeners,
+      cwd: size.cwd,
+      history: "",
+      // The socket holds input until it opens, so the panel can take keys at once.
+      status: "running",
+      rows,
+      cols,
+      error: null,
+    };
+    this.#open.set(id, terminal);
+    if (listeners.size > 0) {
+      this.#emit(terminal, { type: "restarted", ...key, snapshot: this.#snapshot(terminal) });
+    }
+    return terminal;
+  }
+
+  #snapshot(terminal: OpenTerminal): TerminalSessionSnapshot {
+    return {
+      ...terminal.key,
+      cwd: terminal.cwd,
+      worktreePath: null,
+      status: terminal.status,
+      pid: null,
+      history: terminal.history,
+      exitCode: null,
+      exitSignal: null,
+      label: terminal.key.terminalId,
+      updatedAt: new Date(this.#options.now()).toISOString(),
+      rows: terminal.rows,
+      cols: terminal.cols,
+      ...(terminal.error === null ? {} : { error: terminal.error }),
+    };
+  }
+
+  #emit(terminal: OpenTerminal, event: TerminalAttachStreamEvent): void {
+    for (const listener of terminal.listeners) listener(event);
+  }
+
+  #emitMetadata(event: TerminalMetadataStreamEvent): void {
+    for (const listener of this.#metadataListeners) listener(event);
+  }
+}

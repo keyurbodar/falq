@@ -159,8 +159,11 @@ export function runAttachmentUploadCycle<E, RE, TE>(input: {
   readonly environmentId: EnvironmentId;
   readonly upload: AttachmentCreateUploadUrlInput;
   readonly resolveUploadUrl: (relativeUrl: string) => string | null;
-  /** Sends the bytes; interrupting it aborts the transfer. */
-  readonly transport: (url: string) => Effect.Effect<void, TE>;
+  /**
+   * Sends the bytes; interrupting it aborts the transfer. A host that names an attachment only
+   * once it holds the bytes answers with that id, which replaces the minted one.
+   */
+  readonly transport: (url: string) => Effect.Effect<string | void, TE>;
 }): Effect.Effect<AttachmentUploadCycleResult> {
   return Effect.uninterruptibleMask((restore) =>
     Effect.gen(function* () {
@@ -191,7 +194,10 @@ export function runAttachmentUploadCycle<E, RE, TE>(input: {
             });
           }
           return input.transport(url).pipe(
-            Effect.as<AttachmentUploadCycleResult>({ status: "uploaded", attachmentId }),
+            Effect.map((storedId): AttachmentUploadCycleResult => ({
+              status: "uploaded",
+              attachmentId: storedId ?? attachmentId,
+            })),
             Effect.catch((error) =>
               Effect.succeed<AttachmentUploadCycleResult>({
                 status: "failed",

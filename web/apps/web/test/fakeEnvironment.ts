@@ -1,19 +1,8 @@
 // An in-process environment for app render scenarios: a fetch stub for its HTTP API and a
 // session that answers the shell, thread and config subscriptions from fixtures. Other RPCs
 // stay pending so nothing retries on timers. Everything above the wire is the app's own.
-import { AuthStandardClientScopes } from "@t3tools/contracts/auth";
-import {
-  EnvironmentId,
-  MessageId,
-  ProjectId,
-  RunId,
-  ThreadId,
-  TurnItemId,
-} from "@t3tools/contracts/baseSchemas";
-import {
-  ExecutionEnvironmentDescriptor,
-  ORCHESTRATION_PROTOCOL_VERSION,
-} from "@t3tools/contracts/environment";
+import { MessageId, ProjectId, RunId, ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
+import { ORCHESTRATION_PROTOCOL_VERSION } from "@t3tools/contracts/environment";
 import type { VcsStatusStreamEvent } from "@t3tools/contracts/git";
 import type { ResolvedKeybindingsConfig } from "@t3tools/contracts/keybindings";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
@@ -42,6 +31,7 @@ import type {
   EnvironmentConnectionLease,
   RouteCheck,
 } from "@t3tools/client-runtime/connection";
+import { falqEnvironmentId } from "@t3tools/client-runtime/falq";
 import type { WsRpcProtocolClient } from "@t3tools/client-runtime/rpc";
 import { DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
 import { APP_VERSION } from "~/branding";
@@ -54,7 +44,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as RpcSchema from "effect/rpc/RpcSchema";
 
-export const ENVIRONMENT_ID = EnvironmentId.make("environment-render");
+export const ENVIRONMENT_ID = falqEnvironmentId(window.location.origin);
 export const PROJECT_ID = ProjectId.make("project-render");
 const CODEX = ProviderInstanceId.make("codex");
 const MODEL = { instanceId: CODEX, model: "gpt-5.4" };
@@ -575,6 +565,7 @@ export const fakeDriver = {
     session.ready.pipe(
       Effect.as({
         prepared: {
+          transport: "falq" as const,
           environmentId: ENVIRONMENT_ID,
           label: descriptor.label,
           httpBaseUrl: window.location.origin,
@@ -598,12 +589,9 @@ let releaseFirstDiscovery = () => {};
 const firstInstall = new Promise<void>((resolve) => (releaseFirstDiscovery = resolve));
 globalThis.fetch = (input, init) =>
   new URL(input instanceof Request ? input.url : String(input), window.location.href).pathname ===
-  "/.well-known/t3/environment"
+  "/api/v1/health"
     ? firstInstall.then(() => globalThis.fetch(input, init))
     : realFetch(input, init);
-const encodedDescriptor = Schema.encodeSync(ExecutionEnvironmentDescriptor)(
-  Schema.decodeUnknownSync(ExecutionEnvironmentDescriptor)(descriptor),
-);
 
 /** Serves the environment's HTTP API and these threads until disposed. */
 export function installFakeEnvironment(
@@ -644,16 +632,11 @@ export function installFakeEnvironment(
   globalThis.fetch = async (input, init) => {
     const url = new URL(input instanceof Request ? input.url : String(input), window.location.href);
     if (url.origin !== window.location.origin) return realFetch(input, init);
-    if (url.pathname === "/.well-known/t3/environment") return json(encodedDescriptor);
-    if (url.pathname === "/api/auth/session") {
-      return json({
-        authenticated: true,
-        auth,
-        scopes: AuthStandardClientScopes,
-        sessionMethod: "browser-session-cookie",
-        expiresAt: "2099-01-01T00:00:00.000Z",
-      });
+    if (url.pathname === "/api/v1/health") {
+      return json({ status: "ok", engine: "falq-blood", version: descriptor.serverVersion });
     }
+    // What the app asks to learn whether its access key is accepted.
+    if (url.pathname === "/api/v1/turns/pending") return json({ turns: [] });
     // Snapshot endpoints fall back to the socket, which serves the same fixtures.
     if (/^\/(api|oauth|\.well-known)\//.test(url.pathname)) return json({}, 404);
     return realFetch(input, init);

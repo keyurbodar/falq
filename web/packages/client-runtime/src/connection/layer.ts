@@ -181,6 +181,8 @@ const adoptDiscoveredEnvironments = Effect.fn("connection.adoptDiscoveredEnviron
 export type ConnectionLayerOptions = RpcSession.RpcSessionOptions &
   RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorizationOptions & {
     readonly routeOrder?: ConnectionDriver.RouteOrder;
+    /** Reaches the server that serves the app, when that is not a T3 server. */
+    readonly primaryTransport?: ConnectionDriver.PrimaryTransport;
   };
 
 export function layerWithOptions(options: ConnectionLayerOptions) {
@@ -190,6 +192,10 @@ export function layerWithOptions(options: ConnectionLayerOptions) {
         ConnectionResolver.layer,
         RpcSession.layer(options),
         Layer.succeed(ConnectionDriver.ConnectionRouteOrder, options.routeOrder ?? "responsive"),
+        Layer.succeed(
+          ConnectionDriver.PrimaryConnectionTransport,
+          options.primaryTransport ?? null,
+        ),
       ),
     ),
   );

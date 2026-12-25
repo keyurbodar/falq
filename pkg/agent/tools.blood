@@ -352,6 +352,17 @@ pub fn run_bash_streaming(
     run_bash_within(call_id, command, cwd, bash_budget(timeout_ms), base_env)?
 }
 
+/// [[run_bash_streaming]], reporting the shell to [[ProcessTracker]] while it runs.
+pub fn run_bash_streaming_tracked(
+    call_id: str,
+    command: str,
+    cwd: str,
+    timeout_ms: u64,
+    base_env: Vec<str> = [],
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, EventSink, TurnControl, ProcessTracker } fails { ToolError } {
+    run_bash_within_tracked(call_id, command, cwd, bash_budget(timeout_ms), base_env)?
+}
+
 /// Why a command was stopped before it ended.
 @derive(Copy, Eq)
 priv enum BashStop {
@@ -378,6 +389,17 @@ priv fn run_bash_within(
     budget: BashBudget,
     base_env: Vec<str>,
 ) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, EventSink, TurnControl } fails { ToolError } {
+    provide { NoopProcessTracker } { run_bash_within_tracked(call_id, command, cwd, budget, base_env)? }
+}
+
+/// [[run_bash_streaming_tracked]] with the limits given.
+priv fn run_bash_within_tracked(
+    call_id: str,
+    command: str,
+    cwd: str,
+    budget: BashBudget,
+    base_env: Vec<str>,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, EventSink, TurnControl, ProcessTracker } fails { ToolError } {
     let verdict = classify_bash_command(command)
     if verdict.risk == .Destructive {
         fail ToolError { tool: "bash", message: "blocked by bash_guard: ${verdict.reason}" }
@@ -399,6 +421,8 @@ priv fn run_bash_within(
     } catch {
         std.sys.IoError { .. } => fail ToolError { tool: "bash", message: "failed to spawn shell process" }
     }
+    let pid = child.pid()
+    ProcessTracker.track(pid, pid, "bash")
     let started = std.sys.Clock.now()
     let last_activity_ns = started
     let poll_ms = BASH_POLL_MIN_MS
@@ -460,6 +484,7 @@ priv fn run_bash_within(
         stdout_acc.push(unended)
         EventSink.emit(.ToolOutputDelta { call_id: call_id.clone(), name: "bash", chunk: unended, is_stderr: false })
     }
+    ProcessTracker.untrack(pid)
     if stop is .Some(why) {
         std.sys.IoChild.abort(move child)
         let line = bash_stop_line(why, budget, std.sys.Clock.now() - started)
@@ -508,6 +533,11 @@ priv fn drain_bash_stderr(mut child: std.sys.IoChild, mut into: std.bytes.Bytes)
 /// Runs a shell command to completion. The shell gets only the allowlisted variables of `base_env`, normally a
 /// `sanitized_child_env()` captured at startup, and a default `PATH`.
 pub fn run_bash(command: str, cwd: str, timeout_ms: u64, base_env: Vec<str> = []) -> str needs { std.sys.Process } fails { ToolError } {
+    provide { NoopProcessTracker } { run_bash_tracked(command, cwd, timeout_ms, base_env)? }
+}
+
+/// [[run_bash]], reporting the shell to [[ProcessTracker]] while it runs.
+pub fn run_bash_tracked(command: str, cwd: str, timeout_ms: u64, base_env: Vec<str> = []) -> str needs { std.sys.Process, ProcessTracker } fails { ToolError } {
     let verdict = classify_bash_command(command)
     if verdict.risk == .Destructive {
         fail ToolError { tool: "bash", message: "blocked by bash_guard: ${verdict.reason}" }
@@ -523,7 +553,7 @@ pub fn run_bash(command: str, cwd: str, timeout_ms: u64, base_env: Vec<str> = []
         timeout_ns: budget_ms * 1000000u64,
     }
     let out = try {
-        std.sys.Process.run_status(cmd)?
+        run_shell_tracked(cmd)?
     } catch {
         std.sys.IoError { .. } => fail ToolError { tool: "bash", message: "process execution failed or timed out" }
     }
@@ -543,6 +573,33 @@ pub fn run_bash(command: str, cwd: str, timeout_ms: u64, base_env: Vec<str> = []
         capped
     } else {
         "[exit=${code_str}]\n${capped}"
+    }
+}
+
+/// Runs `cmd` in its own process group to its end, or kills that group when its time is up.
+priv fn run_shell_tracked(cmd: std.sys.Command) -> std.sys.Output needs { std.sys.Process, ProcessTracker } fails { std.sys.IoError } {
+    // A layer that wraps `std.sys.Process` may only run whole commands, and those have no pid to report.
+    if !std.sys.allows_native_spawn() {
+        return std.sys.Process.run_status(cmd)?
+    }
+    let child = std.sys.spawn_io(
+        cmd,
+        std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true },
+    )?
+    let pid = child.pid()
+    ProcessTracker.track(pid, pid, "bash")
+    let waited: Result<Option<std.sys.Exit>, std.sys.IoError> = try child.wait_within(cmd.timeout_ns)
+    ProcessTracker.untrack(pid)
+    match waited {
+        .Ok(.Some(_)) => std.sys.IoChild.close(move child)?
+        .Ok(.None) => {
+            std.sys.IoChild.abort(move child)
+            fail std.sys.io_of(std.os.ETIMEDOUT, cmd.program)
+        }
+        .Err(e) => {
+            std.sys.IoChild.abort(move child)
+            fail e.clone()
+        }
     }
 }
 
@@ -974,12 +1031,17 @@ pub fn execute_fs_tool(call: ToolCall, base_env: Vec<str> = []) -> str needs { s
 
 /// `base_env` is the environment `bash` starts from, as in [[run_bash]], and [[execute_fs_tool]] reads.
 pub fn execute_agent_tool(call: ToolCall, base_env: Vec<str> = []) -> str needs { std.sys.Fs, std.sys.Process } fails { ToolError } {
+    provide { NoopProcessTracker } { execute_agent_tool_tracked(call, base_env)? }
+}
+
+/// [[execute_agent_tool]], reporting the shell of a `bash` call to [[ProcessTracker]].
+pub fn execute_agent_tool_tracked(call: ToolCall, base_env: Vec<str> = []) -> str needs { std.sys.Fs, std.sys.Process, ProcessTracker } fails { ToolError } {
     if call.name == "bash" {
         let a = parse_tool_args_object(call.name, call.args_json)?
         let command = arg_req_str(a, "command")?
         let cwd = arg_str(a, "cwd", "")?
         let timeout_ms = arg_u64(a, "timeout_ms", 0u64)?
-        return run_bash(command, cwd, timeout_ms, base_env)?
+        return run_bash_tracked(command, cwd, timeout_ms, base_env)?
     }
     execute_fs_tool(call, base_env)?
 }

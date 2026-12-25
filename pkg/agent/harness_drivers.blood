@@ -329,6 +329,11 @@ priv fn interrupt_claude(mut child: std.sys.IoChild) needs { std.sys.Process } {
 /// `config` supplies the mode flags (see [[build_claude_cli_args]]) and the harness's own environment
 /// entries; the CLI sees nothing else but the allowlisted part of `req.base_env`.
 pub fn run_claude_cli(req: ClaudeRunRequest, config: Option<store.HarnessConfig> = .None) -> ExternalTurnResult needs { std.sys.Process, std.sys.Clock, EventSink, TurnAbort, TurnControl } fails { LlmError } {
+    provide { NoopProcessTracker } { run_claude_cli_tracked(req, config)? }
+}
+
+/// [[run_claude_cli]], reporting the CLI to [[ProcessTracker]] while it runs.
+pub fn run_claude_cli_tracked(req: ClaudeRunRequest, config: Option<store.HarnessConfig> = .None) -> ExternalTurnResult needs { std.sys.Process, std.sys.Clock, EventSink, TurnAbort, TurnControl, ProcessTracker } fails { LlmError } {
     let overrides = claude_env_overrides(req, config)
     let child_env = merge_child_env(req.base_env.view_of(), overrides.view_of())
     let budget_ns = claude_budget_ns(req)
@@ -349,8 +354,15 @@ pub fn run_claude_cli(req: ClaudeRunRequest, config: Option<store.HarnessConfig>
     } catch {
         std.sys.IoError { .. } => fail LlmError { status: 0u64, message: "failed to spawn claude cli" }
     }
+    let pid = child.pid()
+    ProcessTracker.track(pid, pid, "claude")
     let st = ClaudeRunState { session_id: req.session_id.clone() }
     let streamed: Result<(), LlmError> = try stream_claude(mut child, mut st, claude_prompt(req), std.sys.Clock.now() + budget_ns)
+    if streamed is .Ok(_) {
+        // Its output has ended, but it may take a while to exit, and closing would wait for that untracked.
+        let _ = child.wait_within(budget_ns) ?? Option<std.sys.Exit>.None
+    }
+    ProcessTracker.untrack(pid)
     if streamed is .Err(e) {
         std.sys.IoChild.abort(move child)
         fail e

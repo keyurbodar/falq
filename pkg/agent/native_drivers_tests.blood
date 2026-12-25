@@ -182,8 +182,8 @@ test "codex handshake and thread requests" {
     assert build_codex_app_server_args() == ["app-server"]
     assert encode_codex_initialize(0i64, "falq", "1.0") == r#"{"id":0,"method":"initialize","params":{"clientInfo":{"name":"falq","version":"1.0"}}}"#
     assert encode_codex_initialized() == r#"{"method":"initialized"}"#
-    assert encode_codex_thread_start(1i64, "/w") == r#"{"id":1,"method":"thread/start","params":{"cwd":"/w","approvalPolicy":"on-request","sandbox":"workspace-write"}}"#
-    assert encode_codex_thread_start(1i64, "/w", "gpt-6", "never", "read-only") == r#"{"id":1,"method":"thread/start","params":{"cwd":"/w","model":"gpt-6","approvalPolicy":"never","sandbox":"read-only"}}"#
+    assert encode_codex_thread_start(1i64, CodexThreadStartSpec { cwd: "/w" }) == r#"{"id":1,"method":"thread/start","params":{"cwd":"/w","approvalPolicy":"on-request","sandbox":"workspace-write"}}"#
+    assert encode_codex_thread_start(1i64, CodexThreadStartSpec { cwd: "/w", model: "gpt-6", approval_policy: "never", sandbox: "read-only" }) == r#"{"id":1,"method":"thread/start","params":{"cwd":"/w","model":"gpt-6","approvalPolicy":"never","sandbox":"read-only"}}"#
     assert encode_codex_thread_resume(2i64, "th") == r#"{"id":2,"method":"thread/resume","params":{"threadId":"th"}}"#
     assert encode_codex_thread_fork(3i64, "th") == r#"{"id":3,"method":"thread/fork","params":{"threadId":"th"}}"#
     assert encode_codex_thread_rollback(4i64, "th", 2u64) == r#"{"id":4,"method":"thread/rollback","params":{"threadId":"th","numTurns":2}}"#
@@ -195,7 +195,7 @@ test "codex handshake and thread requests" {
 test "codex turn requests: a steer names the turn it expects and the client's message id" {
     assert encode_codex_turn_start(1i64, "th", "hi") == r#"{"id":1,"method":"turn/start","params":{"threadId":"th","input":[{"type":"text","text":"hi"}]}}"#
     assert encode_codex_turn_start(1i64, "th", "hi", "m1").contains(r#""clientUserMessageId":"m1""#)
-    assert encode_codex_turn_steer(2i64, "th", "tu", "left\nnow", "m2") == r#"{"id":2,"method":"turn/steer","params":{"threadId":"th","expectedTurnId":"tu","input":[{"type":"text","text":"left\nnow"}],"clientUserMessageId":"m2"}}"#
+    assert encode_codex_turn_steer(2i64, CodexTurnSteerSpec { thread_id: "th", expected_turn_id: "tu", text: "left\nnow", client_msg_id: "m2" }) == r#"{"id":2,"method":"turn/steer","params":{"threadId":"th","expectedTurnId":"tu","input":[{"type":"text","text":"left\nnow"}],"clientUserMessageId":"m2"}}"#
     assert encode_codex_turn_interrupt(3i64, "th", "tu") == r#"{"id":3,"method":"turn/interrupt","params":{"threadId":"th","turnId":"tu"}}"#
 }
 

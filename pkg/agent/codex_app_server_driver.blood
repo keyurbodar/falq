@@ -33,16 +33,23 @@ pub fn encode_codex_initialize(id: i64, client_name: str, client_version: str) -
 
 pub fn encode_codex_initialized() -> str { r#"{"method":"initialized"}"# }
 
-/// `approval_policy` is `untrusted`, `on-request` or `never`; `sandbox` is `read-only`, `workspace-write` or
-/// `danger-full-access`. An empty `model` leaves the choice to Codex.
-pub fn encode_codex_thread_start(id: i64, cwd: str, model: str = "", approval_policy: str = "on-request", sandbox: str = "workspace-write") -> str {
+/// Parameters for `thread/start`. `approval_policy` is `untrusted`, `on-request` or `never`; `sandbox` is
+/// `read-only`, `workspace-write` or `danger-full-access`. An empty `model` leaves the choice to Codex.
+pub struct CodexThreadStartSpec {
+    pub cwd: str
+    pub model: str = ""
+    pub approval_policy: str = "on-request"
+    pub sandbox: str = "workspace-write"
+}
+
+pub fn encode_codex_thread_start(id: i64, spec: CodexThreadStartSpec) -> str {
     codex_request(id, "thread/start", { mut w =>
-        w.field_str("cwd", cwd)
-        if !model.is_empty() {
-            w.field_str("model", model)
+        w.field_str("cwd", spec.cwd)
+        if !spec.model.is_empty() {
+            w.field_str("model", spec.model)
         }
-        w.field_str("approvalPolicy", approval_policy)
-        w.field_str("sandbox", sandbox)
+        w.field_str("approvalPolicy", spec.approval_policy)
+        w.field_str("sandbox", spec.sandbox)
     })
 }
 
@@ -89,13 +96,20 @@ pub fn encode_codex_turn_start(id: i64, thread_id: str, text: str, client_msg_id
     })
 }
 
-/// Adds a message to the running turn. The server refuses it when `expected_turn_id` is no longer the running
-/// one, so a late steer cannot land in the next turn.
-pub fn encode_codex_turn_steer(id: i64, thread_id: str, expected_turn_id: str, text: str, client_msg_id: str) -> str {
+/// Parameters for `turn/steer`. The server refuses it when `expected_turn_id` is no longer the running one,
+/// so a late steer cannot land in the next turn.
+pub struct CodexTurnSteerSpec {
+    pub thread_id: str
+    pub expected_turn_id: str
+    pub text: str
+    pub client_msg_id: str = ""
+}
+
+pub fn encode_codex_turn_steer(id: i64, spec: CodexTurnSteerSpec) -> str {
     codex_request(id, "turn/steer", { mut w =>
-        w.field_str("threadId", thread_id)
-        w.field_str("expectedTurnId", expected_turn_id)
-        write_codex_input(mut w, text, client_msg_id)
+        w.field_str("threadId", spec.thread_id)
+        w.field_str("expectedTurnId", spec.expected_turn_id)
+        write_codex_input(mut w, spec.text, spec.client_msg_id)
     })
 }
 

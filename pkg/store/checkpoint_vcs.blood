@@ -1,0 +1,448 @@
+/// Per-turn workspace checkpoints kept as commits under `refs/falq/checkpoints/`, for any git worktree.
+/// Capturing never writes the user's index, HEAD or branches; restoring is the only operation that
+/// changes the worktree or the index.
+namespace store
+
+/// One captured worktree state, tracked and untracked files alike. Ignored files and nested repositories
+/// are left out, and a restore leaves both alone.
+@derive(std.Json, Eq, Show)
+pub struct VcsCheckpoint {
+    pub scope_id: str
+    pub ordinal: u64
+    pub repo_root: str
+    pub ref_name: str
+    pub commit_oid: str
+    pub tree_oid: str
+    /// The commit checked out at capture; empty on an unborn branch.
+    pub head_oid: str
+    /// The worktree matched HEAD, so no file was hashed or stored.
+    pub clean_fast_path: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct VcsCheckpointDiff {
+    pub from_ref: str
+    pub to_ref: str
+    pub patch: str
+    pub files: Vec<GitFileStat>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct VcsRestoreReport {
+    pub restored_ref: str
+    pub restored_oid: str
+    /// `git clean` passes that removed something.
+    pub cleaned_passes: u64
+    /// Nothing was staged before, so resetting the index to HEAD lost nothing. False when staged changes
+    /// were unstaged; their contents then survive only if the restored checkpoint holds them.
+    pub user_index_preserved: bool
+}
+
+/// Long enough for the first capture of a large repository. Killing git midway can leave its lock files.
+priv const CHECKPOINT_TIMEOUT_NS: u64 = 600_000_000_000u64
+priv const MAX_CLEAN_PASSES: u64 = 4u64
+
+/// [[GIT_CLEAN_ENV]] running `env` operands, so that `NAME=value` arguments can precede the program.
+priv const CHECKPOINT_CLEAN_ENV: str = r#"IFS=; set -f; exec env -i ${HOME+HOME=$HOME} ${PATH+PATH=$PATH} ${USER+USER=$USER} ${LOGNAME+LOGNAME=$LOGNAME} ${TERM+TERM=$TERM} ${LANG+LANG=$LANG} ${LC_ALL+LC_ALL=$LC_ALL} ${LC_CTYPE+LC_CTYPE=$LC_CTYPE} ${TMPDIR+TMPDIR=$TMPDIR} GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 "$@""#
+
+/// The shadow ref of checkpoint `ordinal`. `scope_id` is hashed, so any text is a valid scope.
+pub fn checkpoint_ref_name(scope_id: str, ordinal: u64) -> str {
+    "${checkpoint_ref_prefix(scope_id)}${ordinal}"
+}
+
+priv fn checkpoint_ref_prefix(scope_id: str) -> str {
+    "refs/falq/checkpoints/${sha256_hex(scope_id)}/ordinal/"
+}
+
+/// [[run_git]] with extra environment variables, written `NAME=value`, and time for a large worktree.
+priv fn run_git_env(dir: str, op: str, env: Vec<str>, args: Vec<str>) -> str needs { std.sys.Process } fails { ScmError } {
+    let cmd = git_command(dir, args.view_of())
+    let argv: Vec<str> = ["-c", CHECKPOINT_CLEAN_ENV, "sh"]
+    for v in env {
+        argv.push(v.clone())
+    }
+    argv.push("git")
+    for i in 3u64..cmd.args.len() {
+        argv.push(cmd.args[i].clone())
+    }
+    cmd.args = argv
+    cmd.timeout_ns = CHECKPOINT_TIMEOUT_NS
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => fail ScmError { op: op.clone(), message: "failed to run git (missing binary or timed out)" }
+    }
+    if out.status is .Code { code: 0u8 } {
+        return out.stdout
+    }
+    let reason = if out.stderr.trim().is_empty() { out.stdout.trim() } else { out.stderr.trim() }
+    fail ScmError { op: op.clone(), message: reason }
+}
+
+priv fn checkpoint_io_error(op: str, e: std.sys.IoError) -> ScmError {
+    ScmError { op: op.clone(), message: "${e.kind.message()}: ${e.path}" }
+}
+
+/// The repository whose worktree holds `dir`, with absolute paths.
+priv fn open_worktree(dir: str, op: str) -> git.Repo needs { std.sys.Fs } fails { ScmError } {
+    if dir.is_empty() {
+        fail ScmError { op: op.clone(), message: "repository dir is empty" }
+    }
+    let repo = try {
+        git.open(std.sys.Fs.resolve(dir)?)?
+    } catch {
+        std.sys.IoError { kind, path } => fail checkpoint_io_error(op, std.sys.IoError { kind: kind, path: path })
+        err => fail scm_error(op, err)
+    }
+    if repo.bare || repo.root.is_empty() {
+        fail ScmError { op: op.clone(), message: "repository has no worktree: ${dir}" }
+    }
+    repo
+}
+
+/// A name no other capture or restore uses, in this process or another.
+priv fn scratch_suffix() -> str needs { std.sys.Fs, std.sys.Clock } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("checkpoint")
+    "${pid}-${nonce}-${std.sys.Clock.now()}"
+}
+
+/// Copies an index file and its modification time, and returns false when there is none. Git trusts an
+/// entry's cached stat only if the entry is older than the index file, so a copy with a newer time would
+/// hide an edit made in the same clock tick as the original.
+priv fn copy_index(from: str, to: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(from)? {
+        return false
+    }
+    let modified = std.sys.Fs.stat(from)?.modified
+    let _ = std.sys.Fs.copy_file(from, to)?
+    std.sys.Fs.set_times(to, .At { value: modified }, .At { value: modified })?
+    true
+}
+
+// ---- capture ----
+
+/// Records the worktree holding `dir` as checkpoint `ordinal` of `scope_id`, replacing one already there.
+/// New objects reach the repository only once all are complete, so a capture that fails before then leaves
+/// nothing behind.
+pub fn capture_vcs_checkpoint(dir: str, scope_id: str, ordinal: u64) -> VcsCheckpoint needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ScmError } {
+    let repo = open_worktree(dir, "checkpoint")?
+    let head = try {
+        git.refs.resolve_head(repo)?
+    } catch {
+        std.sys.IoError { kind, path } => fail checkpoint_io_error("checkpoint", std.sys.IoError { kind: kind, path: path })
+        err => fail scm_error("checkpoint", err)
+    }
+    let head_oid = if head is .Some(oid) { oid.to_hex() } else { "" }
+    let message = "falq checkpoint ${ordinal}"
+    let clean: Option<Option<str>> = try clean_head_tree(repo, head)
+    let clean_tree = clean ?? .None
+    let (tree, commit) = if clean_tree is .Some(tree) {
+        let commit = commit_tree(repo.root, [], tree, head_oid, message)?
+        (tree.clone(), commit)
+    } else {
+        try {
+            capture_worktree(repo, head_oid, message)?
+        } catch {
+            std.sys.IoError { kind, path } => fail checkpoint_io_error("checkpoint", std.sys.IoError { kind: kind, path: path })
+            ScmError { op, message } => fail ScmError { op: op, message: message }
+        }
+    }
+    let ref_name = checkpoint_ref_name(scope_id, ordinal)
+    let _ = run_git(repo.root, "checkpoint", ["update-ref", "--no-deref", ref_name.clone(), commit.clone()])?
+    VcsCheckpoint {
+        scope_id: scope_id.clone(),
+        ordinal: ordinal,
+        repo_root: repo.root.clone(),
+        ref_name: ref_name,
+        commit_oid: commit,
+        tree_oid: tree,
+        head_oid: head_oid,
+        clean_fast_path: clean_tree.is_some(),
+    }
+}
+
+/// The tree of `head` when the index and every file match it and nothing is untracked.
+priv fn clean_head_tree(repo: git.Repo, head: Option<git.Oid>) -> Option<str> needs { std.sys.Fs } fails { git.Error, git.index.Error, std.sys.IoError } {
+    let .Some(oid) = head else { return .None }
+    // Status does not look at which commit a submodule has checked out.
+    if git.index.read_with(repo.git_dir, git.index.Options.all())?.has_gitlinks() {
+        return .None
+    }
+    if !git.status.status(repo, git.status.Options.default())?.is_empty() {
+        return .None
+    }
+    // Status read HEAD again, and a commit made in between would make it describe another tree.
+    if git.refs.resolve_head(repo)? != head {
+        return .None
+    }
+    let objects = git.object.Store.open(repo)?
+    .Some(objects.peel_to_tree(oid)?.to_hex())
+}
+
+/// Commits `tree` under falq's own identity, so that neither a missing nor a real user identity matters.
+priv fn commit_tree(root: str, env: Vec<str>, tree: str, parent: str, message: str) -> str needs { std.sys.Process } fails { ScmError } {
+    let vars = env.clone()
+    for role in ["AUTHOR", "COMMITTER"] {
+        vars.push("GIT_${role}_NAME=falq")
+        vars.push("GIT_${role}_EMAIL=falq@localhost")
+    }
+    let args: Vec<str> = ["commit-tree", "--no-gpg-sign", tree.clone(), "-m", message.clone()]
+    if !parent.is_empty() {
+        args.push("-p")
+        args.push(parent.clone())
+    }
+    one_line(run_git_env(root, "checkpoint", vars, args)?)
+}
+
+/// Stores the whole worktree through a private index and object directory, and returns its tree and commit.
+priv fn capture_worktree(repo: git.Repo, parent: str, message: str) -> (str, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ScmError, std.sys.IoError } {
+    let objects = repo.objects_dir()
+    let suffix = scratch_suffix()
+    // Git prunes stale `tmp_objdir-*` directories, so even a killed capture leaves nothing for good.
+    let quarantine = std.path.join(objects, "tmp_objdir-falq-cp-${suffix}")
+    std.sys.Fs.create_dir_mode(quarantine, 0o700u32)?
+    defer { std.sys.Fs.remove_tree(quarantine) ?? () }
+    let index = std.path.join(quarantine, "falq-cp-idx-${suffix}")
+    let _ = copy_index(std.path.join(repo.git_dir, "index"), index)?
+    let alternate = objects.replace("\\", "\\\\").replace("\"", "\\\"")
+    let env: Vec<str> = [
+        "GIT_INDEX_FILE=${index}",
+        "GIT_OBJECT_DIRECTORY=${quarantine}",
+        "GIT_QUARANTINE_PATH=${quarantine}",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES=\"${alternate}\"",
+    ]
+
+    // A repository nested in this one would be added as a bare commit id, or fail the add if it has none.
+    let add: Vec<str> = [
+        "-c", "lfs.storage=${quarantine}/lfs",
+        "-c", "core.splitIndex=false",
+        "-c", "core.safecrlf=false",
+        "add", "--all", "--",
+    ]
+    let untracked = run_git_env(repo.root, "checkpoint", env, ["ls-files", "--others", "--exclude-standard", "-z"])?
+    for path in untracked.split("\0") {
+        if path.ends_with("/") {
+            add.push(":(exclude,top,literal)${path}")
+        }
+    }
+    let _ = run_git_env(repo.root, "checkpoint", env, add)?
+    let tree = one_line(run_git_env(repo.root, "checkpoint", env, ["write-tree"])?)
+    let commit = commit_tree(repo.root, env, tree, parent, message)?
+    publish_objects(quarantine, objects)?
+    publish_lfs(repo, "${quarantine}/lfs/objects")?
+    (tree, commit)
+}
+
+/// Moves every object git finished writing in `quarantine` into the repository's object directory.
+priv fn publish_objects(quarantine: str, objects: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for d in std.sys.Fs.list(quarantine)? {
+        if d.name.len() != 2u64 {
+            continue
+        }
+        let from = std.path.join(quarantine, d.name)
+        let to = std.path.join(objects, d.name)
+        // Moving a whole new directory keeps the permissions git gave it.
+        if !std.sys.Fs.exists(to)? && (try std.sys.Fs.rename(from, to)).is_ok() {
+            continue
+        }
+        for f in std.sys.Fs.list(from)? {
+            if !f.name.starts_with("tmp_") {
+                publish_file(std.path.join(from, f.name), std.path.join(to, f.name))?
+            }
+        }
+    }
+    let packs = std.path.join(quarantine, "pack")
+    if !std.sys.Fs.exists(packs)? {
+        return
+    }
+    // A pack is usable once both its index and the pack itself exist, so the pack goes last.
+    let names = std.sys.Fs.list(packs)?
+    for last in [false, true] {
+        for f in names {
+            if !f.name.starts_with("tmp_") && f.name.ends_with(".pack") == last {
+                publish_file(std.path.join(packs, f.name), std.path.join(objects, "pack/${f.name}"))?
+            }
+        }
+    }
+}
+
+/// Moves the large files a git-lfs filter stored in `from` to where git-lfs will look for them.
+priv fn publish_lfs(repo: git.Repo, from: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(from)? {
+        return
+    }
+    // Git fails when the setting is absent.
+    let configured = one_line(run_git(repo.root, "checkpoint", ["config", "--type=path", "--get", "lfs.storage"]) ?? "")
+    let storage = std.path.join(repo.common_dir, if configured.is_empty() { "lfs" } else { configured })
+    for e in std.fs_ops.walk_dir(from)? {
+        if !e.is_dir {
+            publish_file(e.path, std.path.join(storage, "objects/${std.path.relative(from, e.path)}"))?
+        }
+    }
+}
+
+/// Makes the content-addressed file `from` available at `to`; one already there has the same content.
+priv fn publish_file(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(to) ?? "/")?
+    if std.sys.Fs.exists(to)? || (try std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to))).is_ok() {
+        return
+    }
+    // The filesystem may have no hard links.
+    std.sys.Fs.rename(from, to)?
+}
+
+// ---- diff ----
+
+/// What changed from one checkpoint to another. Both may be any single revision.
+pub fn diff_vcs_checkpoints(dir: str, from_ref: str, to_ref: str) -> VcsCheckpointDiff needs { std.sys.Fs, std.sys.Process } fails { ScmError } {
+    let native: Option<Option<VcsCheckpointDiff>> = try native_checkpoint_diff(dir, from_ref, to_ref)
+    if (native ?? .None) is .Some(d) {
+        return d
+    }
+    let revs: Vec<str> = [resolve_commit(dir, "diff", from_ref)?, resolve_commit(dir, "diff", to_ref)?]
+    let reply = patch_with_stats(dir, "diff", ["diff", "--find-renames"], revs)?
+    VcsCheckpointDiff { from_ref: from_ref.clone(), to_ref: to_ref.clone(), patch: reply.patch, files: reply.files }
+}
+
+/// `.None` when only git renders the change right, for the reasons [[render_native_diff]] gives.
+priv fn native_checkpoint_diff(dir: str, from_ref: str, to_ref: str) -> Option<VcsCheckpointDiff> needs { std.sys.Fs } fails { git.Error, git.index.Error, std.sys.IoError, std.Malformed } {
+    let repo = git.open(dir)?
+    let from_oid = git.refs.resolve_ref(repo, from_ref)?
+    let to_oid = git.refs.resolve_ref(repo, to_ref)?
+    let objects = git.object.Store.open(repo)?
+    let old_tree = objects.peel_to_tree(from_oid)?
+    let new_tree = objects.peel_to_tree(to_oid)?
+    let changes = git.diff.diff_trees(mut objects, .Some(old_tree), .Some(new_tree), git.diff.TreeDiffOptions.default())?
+    let out = VcsCheckpointDiff { from_ref: from_ref.clone(), to_ref: to_ref.clone(), patch: "", files: [] }
+    if changes.is_empty() {
+        return .Some(out)
+    }
+    if has_content_filters(repo, git.index.read_with(repo.git_dir, git.index.Options.all())?)? {
+        return .None
+    }
+    let added = false
+    let deleted = false
+    let patch = std.bytes.Bytes.new()
+    for c in changes {
+        added = added || c.old_mode == 0u32
+        deleted = deleted || c.new_mode == 0u32
+        let both = c.old_mode != 0u32 && c.new_mode != 0u32
+        if (added && deleted) || (both && c.old_mode != c.new_mode) || !is_plain_mode(c.old_mode) || !is_plain_mode(c.new_mode) || !is_plain_path(c.path) {
+            return .None
+        }
+        let old: Vec<u8> = if c.old_oid is .Some(oid) { objects.read_blob(oid)? } else { [] }
+        let new: Vec<u8> = if c.new_oid is .Some(oid) { objects.read_blob(oid)? } else { [] }
+        patch.push_bytes(git.diff.format_file_patch(c.path, c.old_mode, c.new_mode, c.old_oid, c.new_oid, old.view_of(), new.view_of(), 3u64).view_of())
+        let d = git.diff.diff_blobs(old.view_of(), new.view_of(), 0u64)
+        out.files.push(GitFileStat { path: c.path.clone(), additions: d.stats.added, deletions: d.stats.deleted, binary: d.is_binary })
+    }
+    out.patch = std.text.from_utf8_lossy(patch.view_of())
+    .Some(out)
+}
+
+// ---- restore ----
+
+/// Makes the worktree holding `dir` match `target_ref`: rewrites changed files, brings back deleted ones,
+/// removes untracked ones, and resets the index to HEAD. Never moves HEAD. Work not in a checkpoint is lost.
+/// On failure the index is put back as it was, but files already rewritten stay rewritten.
+pub fn restore_vcs_checkpoint(dir: str, target_ref: str) -> VcsRestoreReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ScmError } {
+    let repo = open_worktree(dir, "restore")?
+    let commit = resolve_commit(repo.root, "restore", target_ref)?
+    let empty = run_git(repo.root, "restore", ["ls-tree", "--name-only", commit.clone()])?.is_empty()
+    let staged = run_git(repo.root, "restore", ["diff", "--cached", "--name-only", "--no-ext-diff"])?
+    let index = std.path.join(repo.git_dir, "index")
+    let backup = std.path.join(repo.git_dir, "falq-cp-index-${scratch_suffix()}")
+    let had_index = try {
+        copy_index(index, backup)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Fs.remove(backup) ?? ()
+            fail checkpoint_io_error("restore", std.sys.IoError { kind: kind, path: path })
+        }
+    }
+    let passes = try {
+        rewrite_worktree(repo.root, commit, empty)?
+    } catch {
+        ScmError { op, message } => {
+            try {
+                put_back_index(index, backup, had_index)?
+            } catch {
+                std.sys.IoError { .. } => fail ScmError { op: op, message: "${message}\nthe index could not be put back either; its backup is ${backup}" }
+            }
+            fail ScmError { op: op, message: message }
+        }
+    }
+    std.sys.Fs.remove(backup) ?? ()
+    VcsRestoreReport {
+        restored_ref: target_ref.clone(),
+        restored_oid: commit,
+        cleaned_passes: passes,
+        user_index_preserved: staged.is_empty(),
+    }
+}
+
+/// Returns how many `git clean` passes removed something.
+priv fn rewrite_worktree(root: str, commit: str, empty: bool) -> u64 needs { std.sys.Process } fails { ScmError } {
+    // `git restore` refuses a path that matches nothing, which is every path when the tree is empty.
+    let args: Vec<str> = if empty {
+        ["rm", "-r", "--force", "--quiet", "--ignore-unmatch", "--", "."]
+    } else {
+        ["-c", "submodule.recurse=false", "restore", "--source", commit.clone(), "--worktree", "--staged", "--", "."]
+    }
+    let _ = run_git_env(root, "restore", [], args)?
+    let passes = 0u64
+    // Removing an untracked `.gitignore` uncovers the files it hid, which the next pass removes.
+    while passes < MAX_CLEAN_PASSES {
+        let removed = run_git_env(root, "restore", ["LC_ALL=C"], ["clean", "-f", "-d"])?
+        // Git also reports the nested repositories it skips.
+        if !removed.starts_with("Removing ") && !removed.contains("\nRemoving ") {
+            break
+        }
+        passes += 1u64
+    }
+    let _ = run_git_env(root, "restore", [], ["reset", "--quiet"])?
+    passes
+}
+
+priv fn put_back_index(index: str, backup: str, had_index: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !had_index {
+        if std.sys.Fs.exists(index)? {
+            std.sys.Fs.remove(index)?
+        }
+        return
+    }
+    // Left alone when unchanged, since another git process may hold its lock.
+    if std.sys.Fs.exists(index)? && std.sys.Fs.read(index)? == std.sys.Fs.read(backup)? {
+        std.sys.Fs.remove(backup) ?? ()
+        return
+    }
+    std.sys.Fs.rename(backup, index)?
+}
+
+/// Deletes the checkpoints of `scope_id` after `keep_through_ordinal` and returns how many it deleted.
+/// Goes newest first and stops at the first failure, so the ordinals that remain have no gap.
+pub fn delete_vcs_checkpoints_after(dir: str, scope_id: str, keep_through_ordinal: u64) -> u64 needs { std.sys.Fs, std.sys.Process } {
+    let ordinals = later_checkpoints(dir, scope_id, keep_through_ordinal) ?? []
+    ordinals.sort()
+    let deleted = 0u64
+    while !ordinals.is_empty() {
+        let n = ordinals.pop() ?? break
+        if run_git_result(dir, "checkpoint", ["update-ref", "--no-deref", "-d", checkpoint_ref_name(scope_id, n)]).is_err() {
+            break
+        }
+        deleted += 1u64
+    }
+    deleted
+}
+
+priv fn later_checkpoints(dir: str, scope_id: str, after: u64) -> Vec<u64> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let prefix = checkpoint_ref_prefix(scope_id)
+    let out: Vec<u64> = []
+    for r in git.refs.list_refs(git.open(dir)?, prefix)? {
+        let n = std.num.parse_u64(r.name[prefix.len()..r.name.len()]) ?? continue
+        if n > after {
+            out.push(n)
+        }
+    }
+    out
+}

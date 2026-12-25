@@ -14,25 +14,30 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
-import type { FalqClient, FalqThreadPatch } from "./client.ts";
-import { FalqRequestError, FalqUnsupportedError } from "./errors.ts";
+import type { FalqClient, FalqConfirmInput, FalqThreadPatch } from "./client.ts";
 import {
+  falqRejection,
+  type FalqRequestError,
+  FalqUnsupportedError,
+  isMissingRoute,
+} from "./errors.ts";
+import {
+  FALQ_BUILTIN_HARNESS,
+  falqConfigOverrides,
   falqModelFields,
   falqTags,
   falqThreadModes,
   falqWorktreePath,
   isFolderProjectId,
+  isOpenRun,
   toFalqModes,
 } from "./mapping.ts";
 import type { FalqStore } from "./store.ts";
 import { falqQuestionAnswer } from "./thread.ts";
 import type { FalqPrompt } from "./turns.ts";
-import type { FalqProject, FalqThread } from "./wire.ts";
+import type { FalqProject, FalqQueuedMessage, FalqThread } from "./wire.ts";
 
 export type FalqCommandError = FalqRequestError | FalqUnsupportedError;
-
-export const falqRejection = (message: string) =>
-  new FalqRequestError({ path: "", status: 0, code: "rejected", message });
 
 const isContextRecord = Schema.is(ComposerContextRecord);
 
@@ -54,8 +59,8 @@ function promptText(message: OutgoingMessage): string {
 export interface FalqCommandContext {
   readonly client: FalqClient;
   readonly store: FalqStore;
-  /** Messages this client has steered with, since Falq cannot tell a resend from a new one. */
-  readonly steered: Set<string>;
+  /** Messages this client has steered with or queued, since Falq cannot tell a resend from a new one. */
+  readonly delivered: Set<string>;
 }
 
 const missingThread = (id: string) => falqRejection(`Falq has no thread '${id}'.`);
@@ -76,6 +81,21 @@ const patchThread = Effect.fnUntraced(function* (
   if (thread != null) context.store.setThread(thread);
 });
 
+const promptOf = (
+  { store }: FalqCommandContext,
+  message: OutgoingMessage,
+  attachments = message.attachments,
+): FalqPrompt => ({
+  messageId: message.messageId,
+  text: message.text,
+  attachments,
+  ...(message.context === undefined ? {} : { context: message.context }),
+  atMs: store.now(),
+});
+
+const blobIds = (message: Pick<OutgoingMessage, "attachments">) =>
+  message.attachments.map((attachment) => attachment.id);
+
 const sendMessage = Effect.fnUntraced(function* (
   context: FalqCommandContext,
   threadId: string,
@@ -87,23 +107,19 @@ const sendMessage = Effect.fnUntraced(function* (
   const { interactionMode, runtimeMode } = falqThreadModes(row);
   const turnId = `turn:${threadId}:${message.messageId}`;
   const sent = store.model(threadId)?.turns.some((turn) => turn.id === turnId) ?? false;
-  const prompt: FalqPrompt = {
-    messageId: message.messageId,
-    text: message.text,
-    attachments: message.attachments,
-    ...(message.context === undefined ? {} : { context: message.context }),
-    atMs: store.now(),
-  };
-  // Falq keeps no prompt of a turn that fails, so a thread nobody has opened yet remembers it too.
+  const overrides = falqConfigOverrides(selection ?? store.selection(row));
+  // The timeline shows the prompt as the agent got it, so a thread nobody has opened yet remembers
+  // it as the user wrote it.
   store.openModel(threadId);
-  store.updateModel(threadId, (model) => model.send(turnId, prompt));
+  store.updateModel(threadId, (model) => model.send(turnId, promptOf(context, message)));
   yield* client
     .send(threadId, {
       prompt: promptText(message),
       op_id: message.messageId,
       ...(selection === undefined ? {} : falqModelFields(selection)),
       interaction_mode: toFalqModes(interactionMode, runtimeMode).interaction_mode ?? "default",
-      attachment_ids: message.attachments.map((attachment) => attachment.id),
+      attachment_ids: blobIds(message),
+      ...(overrides === undefined ? {} : { config_overrides: overrides }),
     })
     .pipe(
       // Should Falq have taken it after all, `turn_started` brings it back.
@@ -115,57 +131,249 @@ const sendMessage = Effect.fnUntraced(function* (
     );
 });
 
-const steerMessage = Effect.fnUntraced(function* (
-  { client, store, steered }: FalqCommandContext,
+/** Runs `deliver` once per message, however often the app sends it. */
+const once = <E>(
+  { delivered }: FalqCommandContext,
+  messageId: string,
+  deliver: Effect.Effect<void, E>,
+) =>
+  Effect.suspend(() => {
+    if (delivered.has(messageId)) return Effect.void;
+    delivered.add(messageId);
+    return deliver.pipe(Effect.tapError(() => Effect.sync(() => delivered.delete(messageId))));
+  }).pipe(Effect.uninterruptible);
+
+const steerMessage = (context: FalqCommandContext, threadId: string, message: OutgoingMessage) =>
+  once(
+    context,
+    message.messageId,
+    Effect.gen(function* () {
+      const { client, store } = context;
+      const text = promptText(message);
+      const prompt = promptOf(context, message, []);
+      store.updateModel(threadId, (model) => model.steering(text, prompt));
+      const reply = yield* client
+        .steer(threadId, { prompt: text, op_id: message.messageId })
+        .pipe(
+          Effect.tapError(() =>
+            Effect.sync(() => store.updateModel(threadId, (model) => model.steered(prompt, null))),
+          ),
+        );
+      store.updateModel(threadId, (model) => {
+        model.steered(prompt, reply.steered ? reply.turn_id : null);
+        // The turn can end as the message arrives; Falq then starts a new one with it.
+        if (!reply.steered) model.send(reply.turn_id, prompt);
+      });
+    }),
+  );
+
+/** Leaves the message with Falq, which starts it once the running turn ends. */
+const queueMessage = (
+  context: FalqCommandContext,
   threadId: string,
   message: OutgoingMessage,
-) {
-  if (steered.has(message.messageId)) return;
-  steered.add(message.messageId);
-  const reply = yield* client
-    .steer(threadId, promptText(message))
-    .pipe(Effect.tapError(() => Effect.sync(() => steered.delete(message.messageId))));
-  const prompt: FalqPrompt = {
-    messageId: message.messageId,
-    text: message.text,
-    attachments: [],
-    ...(message.context === undefined ? {} : { context: message.context }),
-    atMs: store.now(),
-  };
-  // The turn can end as the message arrives; Falq then starts a new one with it.
-  store.updateModel(threadId, (model) => {
-    if (!reply.steered || !model.steer(prompt)) model.send(reply.turn_id, prompt);
-  });
-}, Effect.uninterruptible);
+  selection: ModelSelection | undefined,
+) =>
+  once(
+    context,
+    message.messageId,
+    Effect.gen(function* () {
+      const { client, store } = context;
+      const { interactionMode, runtimeMode } = falqThreadModes(
+        yield* requireThread(context, threadId),
+      );
+      const row = yield* client.enqueue(threadId, {
+        content: promptText(message),
+        attachments_json: JSON.stringify(blobIds(message)),
+        ...(selection === undefined ? {} : falqModelFields(selection)),
+        ...toFalqModes(interactionMode, runtimeMode),
+      });
+      store.updateModel(threadId, (model) => model.queued(row, promptOf(context, message)));
+    }),
+  );
+
+/** `holdQueue` leaves the follow-ups waiting; otherwise the next one starts. */
+const stopTurn = ({ client }: FalqCommandContext, threadId: string, holdQueue: boolean) =>
+  client.abort(threadId, { hold_queue: holdQueue }).pipe(
+    Effect.asVoid,
+    // Nothing left to stop is what was asked for.
+    Effect.catchIf(
+      (error) => error.code === "rejected",
+      () => Effect.void,
+    ),
+  );
+
+const COMPACT = /^\/compact(?:\s+([\s\S]*))?$/i;
 
 const dispatchMessage = Effect.fnUntraced(function* (
   context: FalqCommandContext,
   command: Extract<OrchestrationV2Command, { type: "message.dispatch" }>,
 ) {
+  const { client, store } = context;
   const { threadId } = command;
-  const activity = context.store.activity(threadId);
+  const activity = store.activity(threadId);
   const running =
     activity !== undefined && (activity.status === "running" || activity.status === "waiting");
   if (command.modelSelection !== undefined) {
     const row = yield* requireThread(context, threadId);
     const { harness, model } = falqModelFields(command.modelSelection);
+    store.select(threadId, command.modelSelection);
     if (row.harness !== harness || row.model !== model) {
       yield* patchThread(context, threadId, { harness, model });
     }
   }
-  const intent = command.deliveryIntent;
-  if (running && (intent === "restart" || command.dispatchMode.type === "restart_active")) {
-    yield* context.client.abort(threadId);
-  } else if (
-    running &&
-    command.dispatchMode.type !== "queue_after_active" &&
+  // Another agent's `/compact` is its own to carry out.
+  const own = (store.thread(threadId)?.harness || FALQ_BUILTIN_HARNESS) === FALQ_BUILTIN_HARNESS;
+  const compact =
+    own && command.attachments.length === 0 ? COMPACT.exec(command.text.trim()) : null;
+  if (compact !== null) {
+    yield* client.compactThread(threadId, compact[1]?.trim() ?? "");
+    return;
+  }
+  const { type: mode } = command.dispatchMode;
+  if (running && (command.deliveryIntent === "restart" || mode === "restart_active")) {
+    // The message itself goes on, so what was queued behind the turn waits for it.
+    const held = store.model(threadId)?.queueHeld === true;
+    yield* stopTurn(context, threadId, true);
+    yield* sendMessage(context, threadId, command, command.modelSelection);
+    if (!held) yield* resumeQueue(context, threadId);
+    return;
+  }
+  if (running) {
     // A steer carries text alone, so a message with files waits its turn instead.
-    command.attachments.length === 0
-  ) {
-    return yield* steerMessage(context, threadId, command);
+    return yield* mode === "queue_after_active" || command.attachments.length > 0
+      ? queueMessage(context, threadId, command, command.modelSelection)
+      : steerMessage(context, threadId, command);
   }
   yield* sendMessage(context, threadId, command, command.modelSelection);
 });
+
+// ---- follow-ups ----
+
+/** Lets the follow-ups start again. False on a server that never holds them. */
+const resumeQueue = ({ client, store }: FalqCommandContext, threadId: string) =>
+  client.resumeQueue(threadId).pipe(
+    Effect.map(({ items, held }) => {
+      store.updateModel(threadId, (model) => {
+        model.apply({ event: "queue_held", data: { thread_id: threadId, held } });
+        model.apply({ event: "queue_updated", data: { thread_id: threadId, items } });
+      });
+      return true;
+    }),
+    Effect.catchIf(isMissingRoute, () => Effect.succeed(false)),
+  );
+
+type QueueCommand = Extract<
+  OrchestrationV2Command,
+  {
+    type:
+      | "queued-run.edit"
+      | "queued-run.cancel"
+      | "queued-run.reorder"
+      | "queued-run.start"
+      | "queued-message.promote-to-steer"
+      | "queue.resume";
+  }
+>;
+
+/** The queue id in the id of the run a follow-up becomes. */
+const queueIdOf = (threadId: string, runId: string) => {
+  const prefix = `turn:${threadId}:`;
+  return runId.startsWith(prefix) ? runId.slice(prefix.length) : runId;
+};
+
+/** Sends a follow-up now: into the running turn, or as the next one. */
+const promote = Effect.fnUntraced(function* (
+  { client, store }: FalqCommandContext,
+  threadId: string,
+  queueId: string,
+) {
+  const model = store.model(threadId);
+  const row = model?.queue.find(({ id }) => id === queueId);
+  const prompt = model?.queuedPrompt(queueId);
+  const steers = row !== undefined && prompt !== undefined;
+  if (steers) store.updateModel(threadId, (current) => current.steering(row.content, prompt));
+  const reply = yield* client.promoteQueued(threadId, queueId).pipe(
+    Effect.tapError(() =>
+      Effect.sync(() => {
+        if (steers) store.updateModel(threadId, (current) => current.steered(prompt, null));
+      }),
+    ),
+  );
+  if (!steers) return;
+  const running = reply.mode === "steered" ? (store.activity(threadId)?.turnId ?? null) : null;
+  store.updateModel(threadId, (current) => current.steered(prompt, running));
+});
+
+const changeQueue = Effect.fnUntraced(function* (
+  context: FalqCommandContext,
+  command: QueueCommand,
+) {
+  const { client, store } = context;
+  const { threadId } = command;
+  switch (command.type) {
+    case "queued-run.edit": {
+      const id = queueIdOf(threadId, command.runId);
+      const before = store.model(threadId)?.queuedPrompt(id);
+      const message: OutgoingMessage = {
+        messageId: (before?.messageId ?? id) as MessageId,
+        text: command.text,
+        attachments: command.attachments ?? before?.attachments ?? [],
+        context: command.context ?? before?.context,
+      };
+      const content = promptText(message);
+      const { items } = yield* client.updateQueued(threadId, id, {
+        content,
+        ...(command.attachments === undefined
+          ? {}
+          : { attachments_json: JSON.stringify(blobIds(message)) }),
+        ...(command.modelSelection === undefined
+          ? {}
+          : { model: falqModelFields(command.modelSelection).model }),
+      });
+      store.updateModel(threadId, (model) =>
+        model.queued({ id, content }, promptOf(context, message)),
+      );
+      return showQueue(context, threadId, items);
+    }
+    case "queued-run.reorder": {
+      const { items } = yield* client.updateQueued(threadId, queueIdOf(threadId, command.runId), {
+        reorder: true,
+        ...(command.beforeRunId === null
+          ? {}
+          : { before_id: queueIdOf(threadId, command.beforeRunId) }),
+      });
+      return showQueue(context, threadId, items);
+    }
+    case "queued-run.cancel": {
+      const id = queueIdOf(threadId, command.runId);
+      yield* client.deleteQueued(threadId, id);
+      const items = store.model(threadId)?.queue.filter((row) => row.id !== id) ?? [];
+      return showQueue(context, threadId, items);
+    }
+    case "queued-run.start":
+      return yield* promote(context, threadId, queueIdOf(threadId, command.runId));
+    case "queued-message.promote-to-steer":
+      return yield* promote(context, threadId, queueIdOf(threadId, command.queuedRunId));
+    case "queue.resume": {
+      if (yield* resumeQueue(context, threadId)) return;
+      // The rest follow by themselves once the first one's turn ends.
+      const { items } = yield* client.queue(threadId);
+      const [first] = items;
+      if (first !== undefined) yield* promote(context, threadId, first.id);
+    }
+  }
+});
+
+/** `queue_updated` repeats it, but a caller reads its own change right after this returns. */
+const showQueue = (
+  { store }: FalqCommandContext,
+  threadId: string,
+  items: ReadonlyArray<FalqQueuedMessage>,
+) =>
+  store.updateModel(threadId, (model) =>
+    model.apply({ event: "queue_updated", data: { thread_id: threadId, items } }),
+  );
 
 // ---- creating threads ----
 
@@ -181,36 +389,36 @@ const requireProject = ({ store }: FalqCommandContext, id: string) =>
       : Effect.succeed(project);
   });
 
-/**
- * Makes a worktree on a new branch. Falq starts one from the checked-out commit and moves a branch
- * that already exists, so both a taken name and another base are refused.
- */
+/** Makes a worktree on a new branch from `baseRef`, or on an existing branch without one. */
 export const createFalqWorktree = Effect.fnUntraced(function* (
   { client }: Pick<FalqCommandContext, "client">,
   repo: string,
   input: {
     readonly branch: string;
-    readonly path?: string | undefined;
+    /** Whether `branch` is to be made, from `baseRef` or what is checked out. */
+    readonly create: boolean;
     readonly baseRef?: string | undefined;
   },
 ) {
-  const path = input.path ?? falqWorktreePath(repo, input.branch);
+  const path = falqWorktreePath(repo, input.branch);
   const { worktrees } = yield* client.gitWorktrees(repo);
   // A resent request finds the worktree its first try made.
   if (worktrees.some((tree) => tree.path === path && tree.branch.endsWith(input.branch))) {
     return path;
   }
-  const { branches } = yield* client.gitBranches(repo);
-  const current = branches.find((branch) => branch.current)?.name;
-  if (input.baseRef !== undefined && input.baseRef !== current) {
-    return yield* falqRejection(
-      `Falq starts a worktree from the checked-out branch${current === undefined ? "" : ` (${current})`}. Check out '${input.baseRef}' first.`,
-    );
+  if (input.create) {
+    // Falq checks out a branch that exists already, which here would be someone else's work.
+    const { branches } = yield* client.gitBranches(repo);
+    if (branches.some((branch) => branch.name === input.branch)) {
+      return yield* falqRejection(`A branch named '${input.branch}' already exists.`);
+    }
   }
-  if (branches.some((branch) => branch.name === input.branch)) {
-    return yield* falqRejection(`A branch named '${input.branch}' already exists.`);
-  }
-  yield* client.gitCreateWorktree(repo, path, input.branch);
+  yield* client.gitCreateWorktree({
+    repo_dir: repo,
+    path,
+    branch: input.branch,
+    ...(input.baseRef === undefined ? {} : { base_ref: input.baseRef }),
+  });
   return path;
 });
 
@@ -249,8 +457,9 @@ const createThread = Effect.fnUntraced(function* (
     tags_json: "[]",
   };
   yield* context.client.createThread(row);
-  // Falq announces changed threads, not new ones.
+  // `app:events` repeats it, but the caller opens the thread right after this returns.
   context.store.setThread(row);
+  context.store.select(input.id, input.modelSelection);
 });
 
 const threadFolder = (project: FalqProject, worktreePath: string | null) =>
@@ -268,20 +477,20 @@ export const launchFalqThread = Effect.fnUntraced(function* (
   const inWorktree = existing !== undefined && existing.cwd !== project.cwd;
   if (existing === undefined || (strategy.type === "worktree" && !inWorktree)) {
     if (existing !== undefined) {
-      const { events } = yield* context.client.thread(id);
-      if (events.length > 0) {
+      const { items } = yield* context.client.timeline(id, 0, 1);
+      if (items.length > 0) {
         return yield* falqRejection("Falq cannot move a thread to a worktree once it has started.");
       }
     }
     let cwd = project.cwd;
     if (strategy.type === "existing_worktree") cwd = strategy.worktreePath;
     if (strategy.type === "worktree") {
-      if (strategy.startFromOrigin === true) {
-        return yield* falqRejection("Falq starts worktrees from the local checkout, not origin.");
-      }
+      const { baseRef } = strategy;
+      const remote = strategy.startFromOrigin === true && baseRef !== undefined;
       cwd = yield* createFalqWorktree(context, project.cwd, {
         branch: strategy.branch ?? `falq/${id.slice(0, 8)}`,
-        baseRef: strategy.baseRef,
+        create: true,
+        baseRef: remote && !baseRef.startsWith("origin/") ? `origin/${baseRef}` : baseRef,
       });
     }
     yield* createThread(context, {
@@ -302,26 +511,134 @@ export const launchFalqThread = Effect.fnUntraced(function* (
 
 // ---- the rest ----
 
+const DECISIONS = {
+  accept: "accept",
+  acceptForSession: "accept_for_session",
+  acceptAlways: "accept_always",
+  decline: "decline",
+  cancel: "cancel",
+} as const satisfies Record<string, NonNullable<FalqConfirmInput["decision"]>>;
+
 const respond = Effect.fnUntraced(function* (
-  { client, store }: FalqCommandContext,
+  context: FalqCommandContext,
   command: Extract<OrchestrationV2Command, { type: "runtime-request.respond" }>,
 ) {
-  const { threadId, requestId, decision, answers } = command;
-  if (decision === "cancel") {
-    yield* client.abort(threadId);
-    return;
-  }
+  const { client, store } = context;
+  const { threadId, requestId, decision, feedback, answers = {} } = command;
   if (decision !== undefined) {
-    const approved = decision !== "decline";
-    yield* client.confirm(threadId, requestId, approved);
+    const approved = decision !== "decline" && decision !== "cancel";
+    yield* client.confirm(threadId, {
+      call_id: requestId,
+      approved,
+      decision: DECISIONS[decision],
+      ...(feedback === undefined ? {} : { feedback }),
+    });
+    // Cancelling an approval ends the turn that asked for it.
+    if (decision === "cancel") yield* stopTurn(context, threadId, true);
     store.updateModel(threadId, (model) =>
       model.answer(requestId, approved ? "resolved" : "declined"),
     );
     return;
   }
-  const answer = falqQuestionAnswer(answers ?? {});
-  yield* client.answer(threadId, requestId, answer);
-  store.updateModel(threadId, (model) => model.answer(requestId, "resolved", answer));
+  const asked = store.model(threadId)?.pendingRequest(requestId);
+  yield* client.answer(threadId, {
+    call_id: requestId,
+    ...falqQuestionAnswer(asked?.kind === "question" ? asked.question : "", answers),
+  });
+  store.updateModel(threadId, (model) => model.answer(requestId, "resolved", answers));
+});
+
+/** The turn a fork ends with, or undefined for all of them. A checkpoint is named after its turn. */
+const turnAt = (source: Extract<OrchestrationV2Command, { type: "thread.fork" }>["sourcePoint"]) =>
+  source.type === "run"
+    ? source.runId
+    : source.type === "checkpoint"
+      ? source.checkpointId
+      : undefined;
+
+const forkThread = Effect.fnUntraced(function* (
+  context: FalqCommandContext,
+  command: Extract<OrchestrationV2Command, { type: "thread.fork" }>,
+) {
+  const { client, store } = context;
+  const { sourceThreadId, targetThreadId, title } = command;
+  // A resent fork finds the thread its first try made.
+  if (store.thread(targetThreadId) !== undefined) return;
+  const sideChat = command.sideChat === true;
+  const turnId = turnAt(command.sourcePoint);
+  const { thread } = yield* client.forkThread(sourceThreadId, {
+    new_id: targetThreadId,
+    ...(title === undefined ? {} : { title }),
+    side_chat: sideChat,
+    ...(turnId === undefined ? {} : { up_to_turn_id: turnId }),
+  });
+  if (thread == null) return;
+  // Before the thread shows, so that it never shows as one of its own.
+  store.setLineage([
+    {
+      thread_id: targetThreadId,
+      parent_thread_id: sourceThreadId,
+      root_thread_id: store.lineage(sourceThreadId)?.root_thread_id || sourceThreadId,
+      relationship: "fork",
+      is_side_chat: sideChat,
+      forked_from_turn_id: turnId ?? "",
+    },
+  ]);
+  store.setThread(thread);
+});
+
+/** Hands what the fork found out back to the thread it came from. */
+const mergeBack = Effect.fnUntraced(function* (
+  context: FalqCommandContext,
+  command: Extract<OrchestrationV2Command, { type: "thread.merge_back" }>,
+) {
+  const { client, store } = context;
+  const { sourceThreadId, targetThreadId } = command;
+  const reply = yield* client.mergeBack(sourceThreadId, { summary: "", apply_patch: false });
+  if (reply.parent_thread_id !== targetThreadId) {
+    return yield* falqRejection("Falq merges a fork back only into the thread it came from.");
+  }
+  // The parent now has a message no turn of its own brought.
+  store.reloadThread(targetThreadId);
+});
+
+/**
+ * Puts files back as they were after the checkpoint's turn, by undoing the later turns from the
+ * newest on. The conversation stays: Falq keeps no way back for that.
+ */
+const rollback = Effect.fnUntraced(function* (
+  { client, store }: FalqCommandContext,
+  command: Extract<OrchestrationV2Command, { type: "checkpoint.rollback" }>,
+) {
+  const { threadId, checkpointId } = command;
+  if (command.restoreFiles === false) {
+    return yield* new FalqUnsupportedError({
+      method: "rewinding a conversation without its files",
+    });
+  }
+  const turns = store.model(threadId)?.turns ?? [];
+  const kept = turns.findIndex((turn) => turn.id === checkpointId);
+  if (kept === -1) return yield* falqRejection("Falq has no such checkpoint in this thread.");
+  if (turns.some((turn) => isOpenRun(turn.status))) {
+    return yield* falqRejection("Stop the running turn before restoring files.");
+  }
+  const later = turns.slice(kept + 1).filter((turn) => (turn.files?.length ?? 0) > 0);
+  yield* Effect.forEach(later.toReversed(), (turn) => client.undoTurn(turn.id), { discard: true });
+});
+
+/** Moves the thread to `cwd`. A server too old to know of it answers with the thread unmoved. */
+export const moveFalqThread = Effect.fnUntraced(function* (
+  context: FalqCommandContext,
+  threadId: string,
+  cwd: string,
+) {
+  const before = (yield* requireThread(context, threadId)).cwd;
+  if (before === cwd) return;
+  yield* patchThread(context, threadId, { cwd });
+  // Falq follows symlinks, so where the thread went need not read like `cwd`.
+  if (context.store.thread(threadId)?.cwd === before) {
+    return yield* new FalqUnsupportedError({ method: "moving a thread to another folder" });
+  }
 });
 
 export function dispatchFalqCommand(
@@ -349,8 +666,8 @@ export function dispatchFalqCommand(
       return Effect.gen(function* () {
         if (command.onlyIfUnused === true) {
           if (store.activity(command.threadId) !== undefined) return;
-          const { events } = yield* client.thread(command.threadId);
-          if (events.length > 0) return;
+          const { items } = yield* client.timeline(command.threadId, 0, 1);
+          if (items.length > 0) return;
         }
         yield* client.deleteThread(command.threadId);
         store.removeThread(command.threadId);
@@ -400,16 +717,19 @@ export function dispatchFalqCommand(
           command.worktreePath === undefined
             ? row.cwd
             : threadFolder(project, command.worktreePath);
-        if (cwd !== row.cwd || command.regenerateTitle === true) {
-          return yield* new FalqUnsupportedError({
-            method: cwd === row.cwd ? "generating a title" : "moving a thread to another folder",
-          });
-        }
+        if (cwd !== row.cwd) yield* moveFalqThread(context, command.threadId, cwd);
         // The branch is whatever the thread's folder has checked out, so there is none to store.
         if (command.title !== undefined) yield* patch(command.threadId, { title: command.title });
+        // The new title comes with `thread_updated`, once the model has written it.
+        if (command.regenerateTitle === true) {
+          yield* patch(command.threadId, { regenerate_title: true });
+        }
       });
     case "thread.model-selection.set":
-      return patch(command.threadId, falqModelFields(command.modelSelection));
+      return Effect.suspend(() => {
+        store.select(command.threadId, command.modelSelection);
+        return patch(command.threadId, falqModelFields(command.modelSelection));
+      });
     case "thread.runtime-mode.set":
       return Effect.gen(function* () {
         const { interactionMode } = falqThreadModes(
@@ -426,17 +746,36 @@ export function dispatchFalqCommand(
         );
       });
     case "thread.stop":
+      return stopTurn(context, command.threadId, true);
     case "run.interrupt":
-      return client.abort(command.threadId).pipe(
-        Effect.asVoid,
-        // Nothing left to stop is what was asked for.
-        Effect.catchIf(
-          (error) => error.code === "rejected",
-          () => Effect.void,
-        ),
-      );
+      return stopTurn(context, command.threadId, command.holdQueue ?? true);
+    case "subagent.stop":
+      return client.cancelSubagent(command.subagentId).pipe(Effect.asVoid);
     case "runtime-request.respond":
       return respond(context, command);
+    case "thread.user-input.dismiss":
+      return client
+        .answer(command.threadId, { call_id: command.requestId, answer: "", dismissed: true })
+        .pipe(
+          Effect.map(() =>
+            store.updateModel(command.threadId, (model) =>
+              model.answer(command.requestId, "cancelled"),
+            ),
+          ),
+        );
+    case "queued-run.edit":
+    case "queued-run.cancel":
+    case "queued-run.reorder":
+    case "queued-run.start":
+    case "queued-message.promote-to-steer":
+    case "queue.resume":
+      return changeQueue(context, command);
+    case "thread.fork":
+      return forkThread(context, command);
+    case "thread.merge_back":
+      return mergeBack(context, command);
+    case "checkpoint.rollback":
+      return rollback(context, command);
     default:
       return Effect.fail(new FalqUnsupportedError({ method: command.type }));
   }

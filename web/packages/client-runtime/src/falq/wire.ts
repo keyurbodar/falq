@@ -24,6 +24,8 @@ export const FalqProject = Schema.Struct({
   created_at: int(),
   updated_at: int(),
   default_model: text(),
+  /** The agent its new threads start with; empty for Falq's own. */
+  default_harness: text(),
 });
 export type FalqProject = typeof FalqProject.Type;
 
@@ -58,6 +60,7 @@ export const FalqMachine = Schema.Struct({
   enabled: flag(true),
   updated_at: int(),
 });
+export type FalqMachine = typeof FalqMachine.Type;
 
 export const FalqModel = Schema.Struct({
   id: Schema.String,
@@ -65,6 +68,8 @@ export const FalqModel = Schema.Struct({
   display_name: text(),
   owned_by: text(),
   context_length: int(),
+  /** Reasoning efforts the model takes, lowest first; empty when it has no such setting. */
+  reasoning_efforts: list(Schema.String),
 });
 export type FalqModel = typeof FalqModel.Type;
 
@@ -104,20 +109,13 @@ export const FalqHealth = Schema.Struct({
 });
 export type FalqHealth = typeof FalqHealth.Type;
 
-/** One stored message; `id` is `<turn>:u`, `<turn>:s<i>` for a steer, or `<turn>:a`. */
-export const FalqStoredEvent = Schema.Struct({
-  id: Schema.String,
-  thread_id: text(),
-  author: Schema.String,
-  text: text(),
-  created_at: int(),
-});
-export type FalqStoredEvent = typeof FalqStoredEvent.Type;
-
+/** The thread's messages alone; its timeline has the rest too. */
 export const FalqThreadReply = Schema.Struct({
   found: Schema.Boolean,
   thread: Schema.optionalKey(Schema.NullOr(FalqThread)),
-  events: list(FalqStoredEvent),
+  events: list(
+    Schema.Struct({ id: Schema.String, author: text(), text: text(), created_at: int() }),
+  ),
 });
 export type FalqThreadReply = typeof FalqThreadReply.Type;
 
@@ -134,7 +132,177 @@ export const FalqTurn = Schema.Struct({
 });
 export type FalqTurn = typeof FalqTurn.Type;
 
-export const FalqPendingTurns = Schema.Struct({ turns: list(FalqTurn) });
+/** A card that waits for the user. `payload_json` holds what the event that announced it did. */
+export const FalqPendingCard = Schema.Struct({
+  thread_id: text(),
+  turn_id: text(),
+  call_id: Schema.String,
+  kind: Schema.String,
+  payload_json: text("{}"),
+  created_at: int(),
+});
+export type FalqPendingCard = typeof FalqPendingCard.Type;
+
+export const FalqPendingTurns = Schema.Struct({
+  turns: list(FalqTurn),
+  pending_requests: list(FalqPendingCard),
+});
+
+/** One row of a turn's transcript. A message from before there was a timeline has no `turn_id`. */
+export const FalqTurnItem = Schema.Struct({
+  seq: Schema.Number,
+  id: Schema.String,
+  thread_id: text(),
+  turn_id: text(),
+  kind: Schema.String,
+  call_id: text(),
+  name: text(),
+  content: text(),
+  meta_json: text("{}"),
+  attachment_ids_json: text("[]"),
+  created_at: int(),
+});
+export type FalqTurnItem = typeof FalqTurnItem.Type;
+
+export const FalqTimeline = Schema.Struct({
+  items: list(FalqTurnItem),
+  pending_requests: list(FalqPendingCard),
+  next_after_seq: int(),
+});
+
+/** A follow-up that waits for the thread's turn to end. `attachments_json` lists blob ids. */
+export const FalqQueuedMessage = Schema.Struct({
+  id: Schema.String,
+  thread_id: text(),
+  position: int(),
+  content: text(),
+  attachments_json: text("[]"),
+  model: text(),
+  harness: text(),
+  interaction_mode: text(),
+  runtime_mode: text(),
+  created_at: int(),
+  updated_at: int(),
+});
+export type FalqQueuedMessage = typeof FalqQueuedMessage.Type;
+export const FalqQueue = Schema.Struct({
+  items: list(FalqQueuedMessage),
+  /** Nothing starts by itself until the queue is resumed. */
+  held: flag(),
+});
+export type FalqQueue = typeof FalqQueue.Type;
+
+export const FalqTodo = Schema.Struct({
+  id: Schema.String,
+  content: text(),
+  status: text(),
+  priority: text(),
+  updated_at: int(),
+});
+export type FalqTodo = typeof FalqTodo.Type;
+export const FalqTodos = Schema.Struct({ todos: list(FalqTodo) });
+
+/** A delegated task; `task_id` is also the id of the thread that works on it. */
+export const FalqSubagent = Schema.Struct({
+  task_id: Schema.String,
+  parent_thread_id: text(),
+  prompt: text(),
+  status: text("running"),
+  result_text: text(),
+  error_msg: text(),
+});
+export type FalqSubagent = typeof FalqSubagent.Type;
+export const FalqSubagents = Schema.Struct({ tasks: list(FalqSubagent) });
+
+/** `relationship` is `fork`, `subagent` or empty for a thread that came from no other. */
+export const FalqLineage = Schema.Struct({
+  thread_id: Schema.String,
+  parent_thread_id: text(),
+  root_thread_id: text(),
+  relationship: text(),
+  is_side_chat: flag(),
+  forked_from_turn_id: text(),
+});
+export type FalqLineage = typeof FalqLineage.Type;
+export const FalqFamily = Schema.Struct({
+  threads: list(Schema.Struct({ thread: FalqThread, lineage: FalqLineage })),
+});
+
+const FalqUsageTotals = Schema.Struct({
+  input_tokens: int(),
+  output_tokens: int(),
+  cache_read_tokens: int(),
+  cost_usd: text("0"),
+});
+export const FalqThreadUsage = Schema.Struct({
+  thread_id: text(),
+  direct: FalqUsageTotals,
+  children: FalqUsageTotals,
+  total: FalqUsageTotals,
+  child_count: int(),
+});
+
+/** What fills the model's context window. */
+export const FalqThreadContext = Schema.Struct({
+  ok: Schema.Boolean,
+  breakdown: Schema.optionalKey(
+    Schema.NullOr(
+      Schema.Struct({
+        model: text(),
+        context_window: int(),
+        total_tokens: int(),
+        usage_pct: int(),
+        buckets: list(Schema.Unknown),
+      }),
+    ),
+  ),
+  error: text(),
+});
+
+export const FalqCompactReply = Schema.Struct({
+  ok: Schema.Boolean,
+  turn_id: text(),
+  error: text(),
+});
+
+export const FalqMergeBackReply = Schema.Struct({
+  ok: Schema.Boolean,
+  parent_thread_id: text(),
+  message: text(),
+  patch_applied: flag(),
+  error: text(),
+});
+
+/** An aside asked with `/btw`, answered beside the thread's own turns. */
+export const FalqBtwReply = Schema.Struct({
+  ok: Schema.Boolean,
+  topic_id: text(),
+  turn_id: text(),
+  error: text(),
+});
+export const FalqBtwTopics = Schema.Struct({
+  topics: list(
+    Schema.Struct({
+      topic: Schema.Struct({
+        id: Schema.String,
+        thread_id: text(),
+        title: text(),
+        created_at: int(),
+        updated_at: int(),
+      }),
+      turns: list(
+        Schema.Struct({
+          id: Schema.String,
+          question: text(),
+          answer: text(),
+          status: text(),
+          error: text(),
+          inject_text: text(),
+        }),
+      ),
+    }),
+  ),
+});
 
 export const FalqOk = Schema.Struct({ ok: Schema.Boolean, error: text() });
 
@@ -147,6 +315,13 @@ export const FalqSendReply = Schema.Struct({
   error: text(),
 });
 export type FalqSendReply = typeof FalqSendReply.Type;
+
+/** `mode` is `steered` into the running turn, or `started` as one of its own. */
+export const FalqPromoteReply = Schema.Struct({
+  ok: Schema.Boolean,
+  mode: text(),
+  error: text(),
+});
 
 export const FalqSteerReply = Schema.Struct({
   ok: Schema.Boolean,
@@ -212,7 +387,19 @@ export const FalqWorkspaceFile = Schema.Struct({
   size_bytes: int(),
   is_binary: flag(),
   mime_type: text(),
+  truncated: flag(),
+  /** Names this content for `if_revision`; empty when the server keeps none. */
+  revision: text(),
   error: text(),
+});
+
+export const FalqBrowse = Schema.Struct({
+  path: text(),
+  parent: text(),
+  entries: list(
+    Schema.Struct({ name: text(), path: Schema.String, kind: text("dir"), is_git_repo: flag() }),
+  ),
+  truncated: flag(),
 });
 
 export const FalqGitStatus = Schema.Struct({
@@ -239,7 +426,38 @@ export const FalqGitLog = Schema.Struct({
   error: text(),
 });
 
-export const FalqGitDiff = Schema.Struct({ ok: Schema.Boolean, patch: text(), error: text() });
+export const FalqGitDiff = Schema.Struct({
+  ok: Schema.Boolean,
+  patch: text(),
+  truncated: flag(),
+  error: text(),
+});
+
+/** Falq answers `ok: false` for a path the ref does not hold. */
+export const FalqGitFile = Schema.Struct({
+  ok: Schema.Boolean,
+  content: text(),
+  error: text(),
+});
+
+export const FalqGitUpstream = Schema.Struct({
+  ok: Schema.Boolean,
+  status: Schema.optionalKey(
+    Schema.NullOr(
+      Schema.Struct({
+        has_primary_remote: flag(),
+        has_upstream: flag(),
+        upstream_ref: text(),
+        ahead: int(),
+        behind: int(),
+      }),
+    ),
+  ),
+  /** `<remote>/<branch>` names. */
+  remote_branches: list(Schema.String),
+  error: text(),
+});
+export type FalqGitUpstream = typeof FalqGitUpstream.Type;
 
 export const FalqGitWorktrees = Schema.Struct({
   ok: Schema.Boolean,
@@ -258,6 +476,11 @@ export const FalqBlob = Schema.Struct({
 });
 export type FalqBlob = typeof FalqBlob.Type;
 
+export const FalqBlobFile = Schema.Struct({
+  found: Schema.Boolean,
+  meta: Schema.optionalKey(Schema.NullOr(Schema.Struct({ filename: text() }))),
+});
+
 export const FalqTerminal = Schema.Struct({
   id: Schema.String,
   cwd: text(),
@@ -265,6 +488,63 @@ export const FalqTerminal = Schema.Struct({
   cols: int(80),
 });
 export const FalqTerminals = Schema.Struct({ terminals: list(FalqTerminal) });
+
+export const FalqHarnesses = Schema.Struct({ harnesses: list(FalqHarness) });
+export const FalqHarnessProbe = Schema.Struct({
+  ok: Schema.Boolean,
+  version: text(),
+  models: list(FalqModel),
+  error: text(),
+});
+
+const RegistryDistribution = Schema.Literals(["binary", "npx", "uvx"]);
+/** Agents of the ACP registry that Falq can install. */
+export const FalqAcpRegistry = Schema.Struct({
+  agents: list(
+    Schema.Struct({
+      id: Schema.String,
+      name: text(),
+      version: text(),
+      description: text(),
+      authors: list(Schema.String),
+      license: text(),
+      website: text(),
+      repository: text(),
+      icon: text(),
+      distribution: RegistryDistribution.pipe(
+        Schema.withDecodingDefault(Effect.succeed("npx" as const)),
+      ),
+      installed: flag(),
+    }),
+  ),
+});
+
+export const FalqRoutine = Schema.Struct({
+  id: Schema.String,
+  name: text(),
+  schedule: text(),
+  machine_id: text("local"),
+  prompt: text(),
+  last_hash: text(),
+  enabled: flag(true),
+  consecutive_failures: int(),
+  updated_at: int(),
+  watch_cmd: text(),
+  thread_id: text(),
+  timezone_offset_min: int(),
+  last_output: text(),
+});
+export type FalqRoutine = typeof FalqRoutine.Type;
+export const FalqRoutines = Schema.Struct({ routines: list(FalqRoutine) });
+
+const Usage = Schema.Struct({
+  input_tokens: int(),
+  output_tokens: int(),
+  cache_read_tokens: int(),
+  cost_micro_usd: int(),
+});
+const NO_USAGE = { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cost_micro_usd: 0 };
+const usage = Usage.pipe(Schema.withDecodingDefault(Effect.succeed(NO_USAGE)));
 
 /** What a live event's `data` holds, by event name. An event absent here is ignored. */
 const eventData = {
@@ -283,14 +563,15 @@ const eventData = {
   }),
   stream_reset: Schema.Struct({}),
   tool_started: Schema.Struct({ call_id: Schema.String, name: text(), args_json: text() }),
-  tool_finished: Schema.Struct({ call_id: Schema.String, name: text(), blocked: flag() }),
-  turn_finished: Schema.Struct({
-    steps: int(),
-    input_tokens: int(),
-    output_tokens: int(),
-    cache_read_tokens: int(),
-    cost_micro_usd: int(),
+  /** `output` is what the tool answered the agent, absent when Falq could not keep it. */
+  tool_finished: Schema.Struct({
+    call_id: Schema.String,
+    name: text(),
+    output: text(),
+    blocked: flag(),
   }),
+  step_finished: Schema.Struct({ step: int(), tool_calls: int(), usage, cumulative: usage }),
+  turn_finished: Schema.Struct({ steps: int(), ...Usage.fields }),
   confirm_requested: Schema.Struct({
     call_id: Schema.String,
     tool: text(),
@@ -311,23 +592,101 @@ const eventData = {
     key: text(),
     prompt: text(),
   }),
+  turn_steered: Schema.Struct({
+    thread_id: text(),
+    turn_id: Schema.String,
+    text: text(),
+    created_at: int(),
+  }),
+  compaction_completed: Schema.Struct({
+    thread_id: text(),
+    turn_id: text(),
+    summary: text(),
+    before_tokens: int(),
+    after_tokens: int(),
+  }),
+  todo_updated: Schema.Struct({ thread_id: text(), ...FalqTodos.fields }),
+  queue_updated: Schema.Struct({ thread_id: text(), items: list(FalqQueuedMessage) }),
+  queue_held: Schema.Struct({ thread_id: text(), held: flag() }),
+  btw_delta: Schema.Struct({
+    thread_id: text(),
+    topic_id: text(),
+    turn_id: text(),
+    delta: text(),
+  }),
+  btw_done: Schema.Struct({
+    thread_id: text(),
+    topic_id: text(),
+    turn_id: text(),
+    status: text(),
+    answer: text(),
+    inject_text: text(),
+    error: text(),
+  }),
+  // `thread:<id>` and `app:events`
   turn_settled: Schema.Struct({
     turn_id: Schema.String,
+    thread_id: text(),
     phase: Schema.String,
     text: text(),
     error: text(),
   }),
   // `app:events`
   thread_updated: Schema.Struct({ thread: FalqThread }),
+  thread_removed: Schema.Struct({ thread_id: Schema.String }),
   project_updated: Schema.Struct({ project: FalqProject }),
   project_removed: Schema.Struct({ project_id: Schema.String }),
-  turn_started: Schema.Struct({ turn_id: Schema.String, thread_id: text(), phase: text() }),
+  turn_started: Schema.Struct({
+    turn_id: Schema.String,
+    thread_id: text(),
+    phase: text(),
+    prompt: text(),
+    created_at: int(),
+  }),
   approval_pending: Schema.Struct({
     thread_id: Schema.String,
     turn_id: text(),
     call_id: Schema.String,
     tool: text(),
   }),
+  subagent_started: Schema.Struct({
+    task_id: Schema.String,
+    parent_thread_id: text(),
+    prompt: text(),
+  }),
+  subagent_progress: Schema.Struct({
+    task_id: Schema.String,
+    parent_thread_id: text(),
+    progress: text(),
+  }),
+  subagent_finished: Schema.Struct({
+    task_id: Schema.String,
+    parent_thread_id: text(),
+    status: text("completed"),
+    result_text: text(),
+    error: text(),
+  }),
+  vcs_status_changed: Schema.Struct({
+    project_id: text(),
+    cwd: text(),
+    branch: text(),
+    head_oid: text(),
+    changed_files: int(),
+  }),
+  /** `workspace_id` is the project's id, and `kind` can be `rescan` for a whole folder. */
+  workspace_changed: Schema.Struct({ workspace_id: text(), path: text(), kind: text() }),
+  worktree_setup: Schema.Struct({
+    thread_id: text(),
+    worktree_path: text(),
+    status: text(),
+    error: text(),
+  }),
+  terminal_updated: Schema.Struct({
+    terminal_id: Schema.String,
+    kind: text(),
+    cwd: text(),
+  }),
+  machine_status_changed: Schema.Struct({ machine_id: Schema.String, status: text() }),
   models_updated: FalqModelsReply,
 } as const;
 
@@ -352,6 +711,24 @@ export function decodeFalqEvent(event: string, data: unknown): FalqEvent | null 
   if (decode === undefined) return null;
   const decoded = decode(data ?? {});
   return decoded._tag === "Some" ? ({ event, data: decoded.value } as FalqEvent) : null;
+}
+
+const decodeRecord = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)),
+);
+/** The object in a `*_json` field, empty when it holds none. */
+export function readJsonRecord(json: string): Readonly<Record<string, unknown>> {
+  const record = decodeRecord(json);
+  return record._tag === "Some" ? record.value : {};
+}
+
+const decodeStrings = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Array(Schema.String)),
+);
+/** The texts in a `*_json` field, none when it holds no list of them. */
+export function readJsonStrings(json: string): ReadonlyArray<string> {
+  const strings = decodeStrings(json);
+  return strings._tag === "Some" ? strings.value : [];
 }
 
 export const FALQ_APP_CHANNEL = "app:events";

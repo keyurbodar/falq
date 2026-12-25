@@ -113,12 +113,21 @@ export class FalqTerminals {
     return true;
   }
 
-  /** Forgets the scrollback this client holds; the shell's own screen is its to clear. */
+  /** Forgets the scrollback this client holds. */
   clear(key: FalqTerminalKey): void {
     const terminal = this.#open.get(falqTerminalId(key));
     if (terminal === undefined) return;
     terminal.history = "";
     this.#emit(terminal, { type: "cleared", ...key });
+  }
+
+  /** Falq reports a terminal that anyone opened, cleared or closed. */
+  updated(event: { readonly terminal_id: string; readonly kind: string; readonly cwd: string }) {
+    const key = falqTerminalKey(event.terminal_id);
+    if (key === null) return;
+    if (event.kind === "cleared") return this.clear(key);
+    if (event.kind === "closed" || event.kind === "exited") return this.closed(key);
+    this.#emitMetadata({ type: "upsert", terminal: this.summary(key, event.cwd) });
   }
 
   /** Drops the terminal here; `client.closeTerminal` ends its process. */

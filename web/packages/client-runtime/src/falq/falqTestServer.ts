@@ -127,6 +127,43 @@ export const projectRow = (id: string, fields: object = {}) => ({
   ...fields,
 });
 
+/** One stored item of a turn; `seq` follows its place in the server's `timeline`. */
+export const turnItem = (turn_id: string, kind: string, content: string, fields: object = {}) => ({
+  id: `${turn_id}:${kind}`,
+  thread_id: "t1",
+  turn_id,
+  kind,
+  call_id: "",
+  name: "",
+  content,
+  meta_json: "{}",
+  attachment_ids_json: "[]",
+  created_at: 1_500,
+  ...fields,
+});
+/** How a turn that went well ends. */
+export const turnEnd = (turn_id: string, content: string, phase = "done", fields: object = {}) =>
+  turnItem(turn_id, phase === "done" ? "assistant" : "error", content, {
+    id: `${turn_id}:end`,
+    meta_json: JSON.stringify({ phase }),
+    ...fields,
+  });
+
+export const queuedRow = (id: string, content: string, fields: object = {}) => ({
+  id,
+  thread_id: "t1",
+  position: 1,
+  content,
+  attachments_json: "[]",
+  model: "",
+  harness: "",
+  interaction_mode: "",
+  runtime_mode: "",
+  created_at: 4_000,
+  updated_at: 4_000,
+  ...fields,
+});
+
 export class FalqTestServer {
   epoch = "epoch-1";
   readonly requests: Array<SeenRequest> = [];
@@ -134,7 +171,14 @@ export class FalqTestServer {
   threads: Array<ReturnType<typeof threadRow>> = [threadRow("t1")];
   projects: Array<ReturnType<typeof projectRow>> = [projectRow("p1")];
   pending: Array<object> = [];
-  stored = new Map<string, Array<object>>();
+  /** The cards that wait for the user, over all threads. */
+  cards: Array<{ readonly thread_id: string }> = [];
+  machines: Array<object> = [];
+  models: Array<object> = [];
+  commands: Array<object> = [];
+  /** Each thread's turn items, oldest first. */
+  timeline = new Map<string, Array<object>>();
+  queues = new Map<string, Array<ReturnType<typeof queuedRow>>>();
   /** The access key requests must carry; null when the server needs none. */
   key: string | null = null;
   /** Whether new sockets are let in. */
@@ -145,17 +189,21 @@ export class FalqTestServer {
 
   constructor() {
     this.on("GET /api/v1/health", () => ({ status: "ok", engine: "blood", version: "2.0.0" }));
-    this.on("GET /api/v1/turns/pending", () => ({ turns: this.pending }));
+    this.on("GET /api/v1/turns/pending", () => ({
+      turns: this.pending,
+      pending_requests: this.cards,
+    }));
+    this.on("GET /api/v1/subagents", () => ({ tasks: [] }));
     this.on("GET /api/v1/bootstrap", () => ({
       epoch: this.epoch,
       server_time_ms: 5_000,
       sequence: this.#channel("app:events").top,
       projects: this.projects,
       threads: this.threads,
-      machines: [],
-      models: [],
+      machines: this.machines,
+      models: this.models,
       harnesses: [{ id: "adk", driver: "builtin", binary: "", installed: true, path: "" }],
-      commands: [],
+      commands: this.commands,
     }));
   }
 
@@ -190,15 +238,14 @@ export class FalqTestServer {
     ) {
       return Response.json({ code: "unauthorized", message: "Missing token" }, { status: 401 });
     }
-    const thread = /^\/api\/v1\/threads\/([^/]+)$/.exec(pathname);
+    const thread = /^\/api\/v1\/threads\/([^/]+)(\/\w+)?$/.exec(pathname);
     const handler =
       this.#routes.get(`${request.method} ${pathname}`) ??
       (thread !== null && request.method === "GET"
-        ? () => this.#thread(decodeURIComponent(thread[1]!))
+        ? this.#threadRoute(decodeURIComponent(thread[1]!), thread[2] ?? "")
         : undefined);
-    if (handler === undefined) {
-      return Response.json({ code: "not_found", message: "No such route" }, { status: 404 });
-    }
+    // Falq's router answers in plain text, unlike its handlers.
+    if (handler === undefined) return new Response("Not Found\n", { status: 404 });
     const reply = await handler(request);
     return reply instanceof Response ? reply : Response.json(reply);
   }) as typeof globalThis.fetch;
@@ -246,9 +293,36 @@ export class FalqTestServer {
     return state;
   }
 
-  #thread(id: string) {
-    const thread = this.threads.find((row) => row.id === id) ?? null;
-    return { found: thread !== null, thread, events: this.stored.get(id) ?? [] };
+  /** What Falq tells of any thread there is. */
+  #threadRoute(id: string, rest: string): Handler | undefined {
+    const row = this.threads.find((thread) => thread.id === id);
+    switch (rest) {
+      case "":
+        return () => ({ found: row !== undefined, thread: row ?? null, events: [] });
+      case "/timeline":
+        return ({ url }) => {
+          const { searchParams } = new URL(url, "http://falq.test");
+          const after = Number(searchParams.get("after_seq"));
+          const items = (this.timeline.get(id) ?? []).map((item, index) => ({
+            seq: index + 1,
+            ...item,
+          }));
+          const page = items.slice(after, after + Number(searchParams.get("limit")));
+          return {
+            items: page,
+            pending_requests: this.cards.filter((card) => card.thread_id === id),
+            next_after_seq: page.at(-1)?.seq ?? after,
+          };
+        };
+      case "/queue":
+        return () => ({ items: this.queues.get(id) ?? [] });
+      case "/todos":
+        return () => ({ todos: [] });
+      case "/family":
+        return () => ({ threads: [] });
+      default:
+        return undefined;
+    }
   }
 
   #frame(socket: TestSocket, channel: string, { offset, event, data }: HeldEvent): void {

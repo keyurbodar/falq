@@ -1,5 +1,5 @@
 /**
- * A Falq thread's turns, rebuilt from its stored messages and its live event channel.
+ * A Falq thread's turns, rebuilt from its stored timeline and its live event channel.
  *
  * Everything here is immutable: a part that did not change keeps its identity, so what to send a
  * subscriber falls out of comparing two versions of a turn.
@@ -12,7 +12,14 @@ import type {
 } from "@t3tools/contracts/orchestrationV2";
 
 import { falqUserMessageId, isOpenRun } from "./mapping.ts";
-import type { FalqEvent, FalqStoredEvent } from "./wire.ts";
+import {
+  decodeFalqEvent,
+  type FalqEvent,
+  type FalqPendingCard,
+  type FalqTurnItem,
+  readJsonRecord,
+  readJsonStrings,
+} from "./wire.ts";
 
 export interface FalqPrompt {
   readonly messageId: string;
@@ -55,7 +62,8 @@ export type FalqTurnPart =
       readonly callId: string;
       readonly question: string;
       readonly options: ReadonlyArray<string>;
-      readonly answer: string | null;
+      /** What the user answered, by question id. */
+      readonly answers: Readonly<Record<string, unknown>> | null;
       readonly state: RequestState;
       readonly atMs: number;
       readonly endedAtMs: number | null;
@@ -69,7 +77,15 @@ export type FalqTurnPart =
       readonly atMs: number;
       readonly endedAtMs: number | null;
     }
-  | { readonly kind: "steer"; readonly prompt: FalqPrompt; readonly atMs: number };
+  | { readonly kind: "steer"; readonly prompt: FalqPrompt; readonly atMs: number }
+  | {
+      /** The history before this was replaced with a summary of it. */
+      readonly kind: "compaction";
+      readonly summary: string;
+      readonly beforeTokens: number;
+      readonly afterTokens: number;
+      readonly atMs: number;
+    };
 
 export type FalqRequestPart = Extract<
   FalqTurnPart,
@@ -80,6 +96,12 @@ export interface FalqTurnUsage {
   readonly inputTokens: number;
   readonly outputTokens: number;
   readonly cachedInputTokens: number;
+}
+
+/** How full the model's context was after its newest answer. */
+export interface FalqContextUsage {
+  readonly usedTokens: number;
+  readonly atMs: number;
 }
 
 export interface FalqTurnState {
@@ -94,6 +116,7 @@ export interface FalqTurnState {
   readonly completedAtMs: number | null;
   readonly error: string | null;
   readonly usage: FalqTurnUsage | null;
+  readonly context: FalqContextUsage | null;
   /** The files the turn changed, once read. */
   readonly files: ReadonlyArray<OrchestrationV2CheckpointFileSummary> | null;
 }
@@ -114,6 +137,7 @@ export const newFalqTurn = (
   completedAtMs: null,
   error: null,
   usage: null,
+  context: null,
   files: null,
 });
 
@@ -182,11 +206,11 @@ export function answerFalqRequest(
   callId: string,
   state: Exclude<RequestState, "pending">,
   atMs: number,
-  answer?: string,
+  answers?: Readonly<Record<string, unknown>>,
 ): FalqTurnState {
   const parts = turn.parts.map((part) =>
-    part.kind === "question" && part.callId === callId && answer !== undefined
-      ? { ...part, answer }
+    part.kind === "question" && part.callId === callId && answers !== undefined
+      ? { ...part, answers }
       : part,
   );
   const ended = endWaiting(parts, callId, state, atMs);
@@ -274,6 +298,36 @@ function settle(
   };
 }
 
+const TURN_EVENTS: ReadonlySet<FalqEvent["event"]> = new Set([
+  "text_delta",
+  "thinking_delta",
+  "tool_output_delta",
+  "stream_reset",
+  "tool_started",
+  "tool_finished",
+  "step_finished",
+  "turn_finished",
+  "confirm_requested",
+  "question_requested",
+  "secret_requested",
+  "turn_cancelled",
+  "turn_steered",
+  "compaction_completed",
+  "turn_settled",
+]);
+/** Whether the event tells of a turn, where the thread's channel also carries its queue and more. */
+export const isFalqTurnEvent = ({ event }: FalqEvent) => TURN_EVENTS.has(event);
+
+const usageOf = (usage: {
+  readonly input_tokens: number;
+  readonly output_tokens: number;
+  readonly cache_read_tokens: number;
+}): FalqTurnUsage => ({
+  inputTokens: usage.input_tokens,
+  outputTokens: usage.output_tokens,
+  cachedInputTokens: usage.cache_read_tokens,
+});
+
 /** `turn` after one event of its thread's channel. */
 export function applyFalqTurnEvent(
   turn: FalqTurnState,
@@ -298,6 +352,15 @@ export function applyFalqTurnEvent(
       return withParts(turn.parts.slice(0, kept + 1));
     }
     case "tool_started":
+      // The timeline can already hold a call whose event is still on its way.
+      if (
+        turn.parts.some(
+          (part) =>
+            part.kind === "tool" && part.callId === event.data.call_id && part.state === "running",
+        )
+      ) {
+        return turn;
+      }
       return withParts(
         append(turn.parts, {
           kind: "tool",
@@ -318,11 +381,12 @@ export function applyFalqTurnEvent(
         })),
       );
     case "tool_finished": {
-      const { call_id, blocked } = event.data;
+      const { call_id, blocked, output } = event.data;
       return withParts(
         endWaiting(
           updateTool(turn.parts, call_id, (tool) => ({
             ...tool,
+            output: output === "" ? tool.output : output,
             state: blocked ? "failed" : "completed",
             endedAtMs: atMs,
           })),
@@ -351,7 +415,7 @@ export function applyFalqTurnEvent(
           callId: event.data.call_id,
           question: event.data.question,
           options: event.data.options,
-          answer: null,
+          answers: null,
           state: "pending",
           atMs,
           endedAtMs: null,
@@ -369,15 +433,35 @@ export function applyFalqTurnEvent(
           endedAtMs: null,
         }),
       );
-    case "turn_finished":
+    case "step_finished": {
+      const { usage, cumulative } = event.data;
       return {
         ...turn,
-        usage: {
-          inputTokens: event.data.input_tokens,
-          outputTokens: event.data.output_tokens,
-          cachedInputTokens: event.data.cache_read_tokens,
-        },
+        usage: usageOf(cumulative),
+        context: { usedTokens: usage.input_tokens + usage.output_tokens, atMs },
       };
+    }
+    case "turn_finished":
+      return { ...turn, usage: usageOf(event.data) };
+    case "compaction_completed":
+      return withParts(
+        append(turn.parts, {
+          kind: "compaction",
+          summary: event.data.summary,
+          beforeTokens: event.data.before_tokens,
+          afterTokens: event.data.after_tokens,
+          atMs,
+        }),
+      );
+    case "turn_steered": {
+      const { turn_id, text, created_at } = event.data;
+      return steerFalqTurn(turn, {
+        messageId: `${turn_id}:steer:${created_at}`,
+        text,
+        attachments: [],
+        atMs: created_at,
+      });
+    }
     case "turn_settled":
       return settle(turn, event.data, atMs);
     default:
@@ -392,141 +476,306 @@ export const steerFalqTurn = (turn: FalqTurnState, prompt: FalqPrompt): FalqTurn
 
 // ---- history ----
 
-/** Falq does not say when a steer arrived, so it goes before the answer that took it into account. */
-function insertSteers(
-  turn: FalqTurnState,
-  steers: ReadonlyArray<FalqPrompt>,
-  finalText: string,
-): FalqTurnState {
-  if (steers.length === 0) return turn;
-  const said = separateSteeredText(turn.parts, finalText);
-  const at = said.at(-1)?.kind === "text" ? said.length - 1 : said.length;
-  const parts = steers.map((prompt) => ({ kind: "steer" as const, prompt, atMs: prompt.atMs }));
-  return { ...turn, parts: said.toSpliced(at, 0, ...parts) };
-}
+/** The tools whose calls ask the user something, which the app shows as cards. */
+const ASK_TOOL = "ask_user";
+const SECRET_TOOL = "ask_secret";
 
-/** `turn` with the steers Falq stored for it, when this client saw none of them being sent. */
-export function restoreFalqSteers(
-  turn: FalqTurnState,
-  stored: ReadonlyArray<FalqStoredEvent>,
-): FalqTurnState {
-  const known = readStoredTurns(stored).get(turn.id);
-  return known === undefined || turn.parts.some((part) => part.kind === "steer")
-    ? turn
-    : insertSteers(turn, known.steers, known.answer?.text ?? "");
+export const FALQ_QUESTION_ID = "answer";
+
+/** The card `tool` was, now that its result says how the user answered it. */
+function answeredCard(tool: ToolPart): FalqTurnPart {
+  const args = readJsonRecord(tool.args);
+  const { callId, atMs, endedAtMs } = tool;
+  if (tool.name === SECRET_TOOL) {
+    const { key, prompt } = args;
+    const state = readJsonRecord(tool.output).ok === true ? "resolved" : "declined";
+    return {
+      kind: "secret",
+      callId,
+      key: typeof key === "string" ? key : "",
+      prompt: typeof prompt === "string" ? prompt : "",
+      state,
+      atMs,
+      endedAtMs,
+    };
+  }
+  return {
+    kind: "question",
+    callId,
+    question: typeof args.question === "string" ? args.question : "",
+    options: Array.isArray(args.options)
+      ? args.options.filter((option): option is string => typeof option === "string")
+      : [],
+    answers: { [FALQ_QUESTION_ID]: tool.output },
+    state: "resolved",
+    atMs,
+    endedAtMs,
+  };
 }
 
 interface StoredTurn {
   readonly id: string;
-  prompt: FalqPrompt | null;
-  readonly steers: Array<FalqPrompt>;
-  answer: FalqStoredEvent | null;
+  readonly items: Array<FalqTurnItem>;
+  /** From before Falq kept a timeline, or copied by a fork: messages only, and long over. */
+  readonly messagesOnly: boolean;
 }
 
-/** Stored ids are `<turn>:u`, `<turn>:s<n>` and `<turn>:a`. */
-function readStoredTurns(events: ReadonlyArray<FalqStoredEvent>): Map<string, StoredTurn> {
+const ITEM_SUFFIX = ":item";
+
+/**
+ * Items by turn, in the order the turns ran. A message from before the timeline is stored as
+ * `<turn>:<u|sN|a>:item` and names no turn. A fork's copies are named after the fork alone, so
+ * there each message of the user begins another turn.
+ */
+function groupItems(items: ReadonlyArray<FalqTurnItem>): Map<string, StoredTurn> {
   const turns = new Map<string, StoredTurn>();
-  for (const event of events) {
-    const split = event.id.lastIndexOf(":");
-    const id = split > 0 ? event.id.slice(0, split) : event.id;
-    const role = split > 0 ? event.id.slice(split + 1) : "";
-    let turn = turns.get(id);
-    if (turn === undefined) {
-      turn = { id, prompt: null, steers: [], answer: null };
-      turns.set(id, turn);
+  let current: StoredTurn | undefined;
+  for (const item of items) {
+    let id = item.turn_id;
+    if (id === "") {
+      const source = item.id.endsWith(ITEM_SUFFIX)
+        ? item.id.slice(0, -ITEM_SUFFIX.length)
+        : item.id;
+      const named = /^(turn:.+):(?:u|a|s\d+)$/s.exec(source)?.[1];
+      id = named ?? (item.kind === "user" || current === undefined ? source : current.id);
     }
-    if (event.author !== "user") {
-      turn.answer = event;
-      continue;
+    current = turns.get(id);
+    if (current === undefined) {
+      current = { id, items: [], messagesOnly: item.turn_id === "" };
+      turns.set(id, current);
     }
-    const steer = /^s\d+$/.test(role);
-    const prompt: FalqPrompt = {
-      messageId: steer ? event.id : falqUserMessageId(event.thread_id, id),
-      text: event.text,
-      attachments: [],
-      atMs: event.created_at,
-    };
-    if (steer) turn.steers.push(prompt);
-    else turn.prompt = prompt;
+    current.items.push(item);
   }
   return turns;
 }
 
-/** One event of the channel's held history, with the offset that shows whether any is missing. */
-export interface FalqChannelEvent {
-  readonly event: FalqEvent;
-  readonly offset: number;
+interface HistoryContext {
+  /** What this client knows of prompts it sent, which carries more than Falq stores. */
+  readonly prompts: ReadonlyMap<string, FalqPrompt>;
+  /** Stored files by blob id. */
+  readonly attachments: ReadonlyMap<string, ChatAttachment>;
+  /** Steers this client knows by the turn they went to, so that they keep their message ids. */
+  readonly steers: (turnId: string) => ReadonlyArray<FalqPrompt>;
+}
+
+const readMeta = (item: FalqTurnItem) => readJsonRecord(item.meta_json);
+const numberIn = (record: Readonly<Record<string, unknown>>, name: string) =>
+  typeof record[name] === "number" ? record[name] : 0;
+
+/** `turn` with what one stored item tells of it. */
+function applyItem(
+  turn: FalqTurnState,
+  item: FalqTurnItem,
+  context: HistoryContext,
+): FalqTurnState {
+  const atMs = item.created_at;
+  const withParts = (parts: ReadonlyArray<FalqTurnPart>): FalqTurnState => ({ ...turn, parts });
+  const add = (part: FalqTurnPart) => withParts([...turn.parts, part]);
+  const said = (kind: "text" | "thinking") =>
+    item.content === "" ? turn : add({ kind, text: item.content, open: false, atMs });
+  switch (item.kind) {
+    case "user":
+    case "steer": {
+      const begins = item.kind === "user" && turn.prompt === null && turn.parts.length === 0;
+      const attachments = readJsonStrings(item.attachment_ids_json).flatMap(
+        (id) => context.attachments.get(id) ?? [],
+      );
+      const stored = { text: item.content, attachments, atMs };
+      if (begins) {
+        const prompt = context.prompts.get(turn.id) ?? {
+          ...stored,
+          messageId: falqUserMessageId(item.thread_id, turn.id),
+        };
+        return { ...turn, prompt };
+      }
+      const known = context.steers(turn.id).find((steer) => steer.text === item.content);
+      return add({ kind: "steer", prompt: known ?? { ...stored, messageId: item.id }, atMs });
+    }
+    case "thinking":
+      return said("thinking");
+    case "tool_call":
+      return add({
+        kind: "tool",
+        callId: item.call_id,
+        name: item.name,
+        args: item.content,
+        output: "",
+        state: "running",
+        atMs,
+        endedAtMs: null,
+      });
+    case "tool_result": {
+      const index = turn.parts.findLastIndex(
+        (part) => part.kind === "tool" && part.callId === item.call_id,
+      );
+      const tool = turn.parts[index];
+      if (tool?.kind !== "tool") return turn;
+      const done: ToolPart = {
+        ...tool,
+        output: item.content,
+        state: readMeta(item).blocked === true ? "failed" : "completed",
+        endedAtMs: atMs,
+      };
+      const asked = done.name === ASK_TOOL || done.name === SECRET_TOOL;
+      return withParts(replaceAt(turn.parts, index, asked ? answeredCard(done) : done));
+    }
+    case "compaction": {
+      const meta = readMeta(item);
+      return add({
+        kind: "compaction",
+        summary: item.content,
+        beforeTokens: numberIn(meta, "before_tokens"),
+        afterTokens: numberIn(meta, "after_tokens"),
+        atMs,
+      });
+    }
+    case "error":
+      return settle(
+        turn,
+        { phase: phaseOf(item) ?? "failed", text: "", error: item.content },
+        atMs,
+      );
+    default: {
+      // The answer, or what was said on the way to it; old messages name their author instead.
+      const next = said("text");
+      const phase = phaseOf(item);
+      return phase === null ? next : settle(next, { phase, text: "", error: "" }, atMs);
+    }
+  }
+}
+
+/** How the turn ended, which only its last item says. */
+function phaseOf(item: FalqTurnItem): string | null {
+  const { phase } = readMeta(item);
+  return typeof phase === "string" ? phase : null;
 }
 
 /**
- * The thread's turns as history tells them. Falq stores each finished turn's messages and holds
- * only the newest live events, so those add tool calls and reasoning to recent turns.
- *
- * `rest` is the events after the last settled turn: they belong to a turn still running.
+ * A turn with no end stored: its items up to the newest tool call or result, then the events after
+ * that one. Text is stored a whole step at a time, so what follows is only in the events.
  */
-export function readFalqHistory(input: {
-  readonly stored: ReadonlyArray<FalqStoredEvent>;
-  readonly held: ReadonlyArray<FalqChannelEvent>;
-  /** What this client knows of prompts it sent, which carries more than Falq stores. */
-  readonly prompts: ReadonlyMap<string, FalqPrompt>;
-  /** When the thread was made, for turns whose own time Falq did not keep. */
-  readonly createdAtMs: number;
-}): {
+function resumeTurn(
+  turn: FalqTurnState,
+  items: ReadonlyArray<FalqTurnItem>,
+  events: ReadonlyArray<FalqEvent>,
+  context: HistoryContext,
+  nowMs: number,
+): FalqTurnState {
+  const boundary = items.findLastIndex(
+    ({ kind }) => kind === "tool_call" || kind === "tool_result",
+  );
+  const last = items[boundary];
+  const seen =
+    last === undefined
+      ? -1
+      : events.findLastIndex(
+          ({ event, data }) =>
+            event === (last.kind === "tool_call" ? "tool_started" : "tool_finished") &&
+            data.call_id === last.call_id,
+        );
+  const later = events.slice(seen + 1);
+  const streams = later.some(({ event }) => event === "text_delta" || event === "thinking_delta");
+  const steered = new Set(
+    later.flatMap((event) => (event.event === "turn_steered" ? [event.data.text] : [])),
+  );
+  const kept = items.filter((item, index) => {
+    if (index <= boundary || item.kind === "user") return true;
+    if (item.kind === "steer") return !steered.has(item.content);
+    // Events that do not reach back to the last tool call cannot replace what was stored since.
+    return last !== undefined && seen === -1 ? true : !streams;
+  });
+  const stored = kept.reduce((next, item) => applyItem(next, item, context), turn);
+  return later.reduce((next, event) => applyFalqTurnEvent(next, event, nowMs), stored);
+}
+
+/** Puts the cards Falq says still wait on `turn`, unless the turn shows them already. */
+export function restoreFalqCards(
+  turn: FalqTurnState,
+  cards: ReadonlyArray<FalqPendingCard>,
+): FalqTurnState {
+  return cards.reduce((next, card) => {
+    const known = next.parts.some(
+      (part) =>
+        (isRequestPart(part) && part.callId === card.call_id) ||
+        (part.kind === "tool" && part.callId === card.call_id && part.state !== "running"),
+    );
+    if (known) return next;
+    const event = decodeFalqEvent(
+      card.kind === "approval" ? "confirm_requested" : `${card.kind}_requested`,
+      { ...readJsonRecord(card.payload_json), call_id: card.call_id },
+    );
+    return event === null ? next : applyFalqTurnEvent(next, event, card.created_at);
+  }, turn);
+}
+
+/**
+ * The thread's turns as its timeline tells them, which has every finished turn in full. `held` is
+ * the channel's newest events, for the turn still running and for one that ended just now.
+ *
+ * `rest` is the events of a turn the timeline did not have yet.
+ */
+export function readFalqHistory(
+  input: HistoryContext & {
+    readonly items: ReadonlyArray<FalqTurnItem>;
+    readonly held: ReadonlyArray<FalqEvent>;
+    /** The turns Falq has not finished. */
+    readonly running: ReadonlySet<string>;
+    readonly nowMs: number;
+  },
+): {
   readonly turns: ReadonlyArray<FalqTurnState>;
-  readonly rest: ReadonlyArray<FalqChannelEvent>;
+  readonly rest: ReadonlyArray<FalqEvent>;
 } {
-  const stored = readStoredTurns(input.stored);
-  const live = new Map<string, ReadonlyArray<FalqChannelEvent>>();
-  const failedAfter = new Map<string, Array<string>>();
-  let segment: Array<FalqChannelEvent> = [];
-  // Without the channel's first event, its first turn's beginning is missing too.
-  let whole = (input.held[0]?.offset ?? 1) <= 1;
-  let previous = "";
-  for (const held of input.held) {
-    segment.push(held);
-    if (held.event.event !== "turn_settled") continue;
-    const id = held.event.data.turn_id;
-    if (!stored.has(id) && !live.has(id)) {
-      const after = failedAfter.get(previous) ?? [];
-      after.push(id);
-      failedAfter.set(previous, after);
-      live.set(id, segment);
-    } else if (whole || !stored.has(id)) {
-      live.set(id, segment);
-    }
-    whole = true;
-    previous = id;
+  const stored = groupItems(input.items);
+  const settled = new Map<string, ReadonlyArray<FalqEvent>>();
+  let segment: Array<FalqEvent> = [];
+  for (const event of input.held) {
+    segment.push(event);
+    if (event.event !== "turn_settled") continue;
+    settled.set(event.data.turn_id, segment);
     segment = [];
   }
-
+  let rest: ReadonlyArray<FalqEvent> = segment;
   const turns: Array<FalqTurnState> = [];
-  let lastAtMs = input.createdAtMs;
-  const add = (id: string) => {
-    const known = stored.get(id);
-    const sent = input.prompts.get(id);
-    const prompt = sent ?? known?.prompt ?? null;
-    const startedAtMs = prompt?.atMs ?? lastAtMs;
-    const endedAtMs = known?.answer?.created_at ?? startedAtMs;
-    let turn = newFalqTurn(id, turns.length + 1, "running", prompt, startedAtMs);
-    for (const { event } of live.get(id) ?? []) {
-      if (event.event === "turn_settled") {
-        turn = insertSteers(turn, known?.steers ?? [], event.data.text);
-      }
-      turn = applyFalqTurnEvent(turn, event, endedAtMs);
-    }
-    if (turn.status === "running" || turn.status === "waiting") {
-      const text = known?.answer?.text ?? "";
-      turn = settle(
-        insertSteers(turn, known?.steers ?? [], text),
-        { phase: "done", text, error: "" },
-        endedAtMs,
+  for (const { id, items, messagesOnly } of stored.values()) {
+    const startedAtMs = items[0]?.created_at ?? 0;
+    const turn = newFalqTurn(id, turns.length + 1, "running", null, startedAtMs);
+    const endedAtMs = items.at(-1)?.created_at ?? startedAtMs;
+    const events = settled.get(id) ?? (input.running.has(id) ? rest : null);
+    if (messagesOnly || items.some((item) => phaseOf(item) !== null) || events === null) {
+      const next = items.reduce((state, item) => applyItem(state, item, input), turn);
+      // A turn with no end that no longer runs was cut off with the server.
+      turns.push(
+        next.completedAtMs === null
+          ? settle(
+              next,
+              { phase: messagesOnly ? "done" : "cancelled", text: "", error: "" },
+              endedAtMs,
+            )
+          : next,
       );
+      continue;
     }
-    turns.push(turn);
-    lastAtMs = endedAtMs;
-    for (const failed of failedAfter.get(id) ?? []) add(failed);
-  };
-  for (const failed of failedAfter.get("") ?? []) add(failed);
-  for (const id of stored.keys()) add(id);
-  return { turns, rest: segment };
+    if (events === rest) rest = [];
+    turns.push(resumeTurn(turn, items, events, input, input.nowMs));
+  }
+  // A turn can begin and end while its timeline is being read.
+  const order = [...settled.keys()];
+  const newest = order.findLastIndex((id) => stored.has(id));
+  for (const id of order.slice(newest + 1)) {
+    const turn = newFalqTurn(
+      id,
+      turns.length + 1,
+      "running",
+      input.prompts.get(id) ?? null,
+      input.nowMs,
+    );
+    const ended = (settled.get(id) ?? []).reduce(
+      (next, event) => applyFalqTurnEvent(next, event, input.nowMs),
+      turn,
+    );
+    // One cancelled before it ran left nothing to show.
+    if (ended.prompt !== null || ended.parts.length > 0) turns.push(ended);
+  }
+  return { turns, rest };
 }

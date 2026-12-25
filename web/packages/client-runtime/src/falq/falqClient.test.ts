@@ -89,7 +89,7 @@ describe("FalqClient", () => {
     Effect.gen(function* () {
       const { server, client } = setup();
       server.on("POST /api/v1/projects", () => ({ ok: false, error: "id is taken" }));
-      const row = { ...projectRow("p1") };
+      const row = { ...projectRow("p1"), default_harness: "" };
       expect(yield* Effect.flip(client.createProject(row))).toMatchObject({
         status: 200,
         code: "rejected",
@@ -106,18 +106,23 @@ describe("FalqClient", () => {
         server.on(`POST /api/v1/threads/t%2F1/${action}`, ok);
       }
       yield* client.send("t/1", { prompt: "go", op_id: "op", attachment_ids: ["b1"] });
-      yield* client.steer("t/1", "left");
-      yield* client.confirm("t/1", "call", true);
-      yield* client.answer("t/1", "call", "blue");
+      yield* client.steer("t/1", { prompt: "left", op_id: "op2" });
+      yield* client.confirm("t/1", {
+        call_id: "call",
+        approved: false,
+        decision: "decline",
+        feedback: "use rg",
+      });
+      yield* client.answer("t/1", { call_id: "call", answer: "blue" });
       yield* client.secret("t/1", "call", "KEY", "v");
-      yield* client.abort("t/1");
+      yield* client.abort("t/1", { hold_queue: true });
       expect(server.requests.map(({ path, body }) => [path.split("/").at(-1), body])).toEqual([
         ["send", { prompt: "go", op_id: "op", attachment_ids: ["b1"], sync: false }],
-        ["steer", { prompt: "left" }],
-        ["confirm", { call_id: "call", approved: true }],
+        ["steer", { prompt: "left", op_id: "op2" }],
+        ["confirm", { call_id: "call", approved: false, decision: "decline", feedback: "use rg" }],
         ["answer", { call_id: "call", answer: "blue" }],
         ["secret", { call_id: "call", key: "KEY", value: "v" }],
-        ["abort", undefined],
+        ["abort", { hold_queue: true }],
       ]);
     }),
   );
@@ -137,24 +142,25 @@ describe("FalqClient", () => {
 
       const listed = yield* client.workspaceEntries("p1", { path: "", depth: 0 });
       expect(listed.entries).toEqual([{ name: "src", path: "src", kind: "dir" }]);
-      const found = yield* client.workspaceSearch("p1", "a", 5);
+      const found = yield* client.workspaceSearch("p1", { q: "a", limit: 5, cwd: "/wt" });
       expect(found.results[0]?.path).toBe("a.ts");
-      const matches = yield* client.workspaceGrep("p1", "x+", 9);
+      const matches = yield* client.workspaceGrep("p1", { q: "x+", limit: 9 });
       expect(matches.matches[0]).toMatchObject({ line: 3, column: 5 });
-      expect((yield* client.readFile("p1", "a.ts")).content).toBe("hé");
-      yield* client.writeFile("p1", "a.ts", "new");
+      expect((yield* client.readFile("p1", { path: "a.ts", cwd: "/wt" })).content).toBe("hé");
+      yield* client.writeFile("p1", { path: "a.ts", content: "new", cwd: "/wt" });
 
       expect(server.requests.map(({ method, path }) => `${method} ${path}`)).toEqual([
         "GET /api/v1/workspace/entries?project_id=p1&path=&depth=0",
-        "GET /api/v1/workspace/search?project_id=p1&q=a&limit=5",
+        "GET /api/v1/workspace/search?project_id=p1&q=a&limit=5&cwd=%2Fwt",
         "GET /api/v1/workspace/grep?project_id=p1&q=x%2B&limit=9",
-        "GET /api/v1/workspace/file?project_id=p1&path=a.ts",
+        "GET /api/v1/workspace/file?project_id=p1&path=a.ts&cwd=%2Fwt",
         "PUT /api/v1/workspace/file",
       ]);
       expect(server.requests.at(-1)?.body).toEqual({
         project_id: "p1",
         path: "a.ts",
         content: "new",
+        cwd: "/wt",
       });
     }),
   );
@@ -173,31 +179,137 @@ describe("FalqClient", () => {
         "pull",
         "push",
         "worktree/create",
+        "worktree/remove",
+        "init",
+        "branch/create",
+        "upstream",
+        "file-at-ref",
       ]) {
         server.on(`POST /api/v1/git/${action}`, () => ({ ok: true }));
       }
       yield* client.gitStatus("/repo");
       yield* client.gitBranches("/repo");
-      yield* client.gitDiff("/repo", true);
+      yield* client.gitDiff("/repo", { base_ref: "main" });
       yield* client.gitStage("/repo", ["a"]);
       yield* client.gitUnstage("/repo", "all");
       yield* client.gitCommit("/repo", "msg");
       yield* client.gitCheckout("/repo", "b", true);
       yield* client.gitPull("/repo");
       yield* client.gitPush("/repo", { set_upstream: true });
-      yield* client.gitCreateWorktree("/repo", "/repo.worktrees/b", "b");
+      yield* client.gitCreateWorktree({
+        repo_dir: "/repo",
+        path: "/repo.worktrees/b",
+        branch: "b",
+        base_ref: "main",
+        reset_existing: true,
+      });
+      yield* client.gitRemoveWorktree("/repo", "/repo.worktrees/b", true);
+      yield* client.gitInit("/new");
+      yield* client.gitCreateBranch("/repo", { branch: "c", switch_to: true });
+      yield* client.gitUpstream("/repo");
+      yield* client.gitFileAtRef("/repo", "HEAD", "a");
       expect(server.requests.map(({ body }) => body)).toEqual([
         { dir: "/repo" },
         { dir: "/repo" },
-        { dir: "/repo", staged: true },
+        { dir: "/repo", base_ref: "main" },
         { cwd: "/repo", paths: ["a"] },
         { cwd: "/repo", all: true },
         { dir: "/repo", message: "msg", paths: [] },
         { cwd: "/repo", branch: "b", create: true },
         { cwd: "/repo" },
         { cwd: "/repo", set_upstream: true },
-        { repo_dir: "/repo", path: "/repo.worktrees/b", branch: "b" },
+        {
+          repo_dir: "/repo",
+          path: "/repo.worktrees/b",
+          branch: "b",
+          base_ref: "main",
+          reset_existing: true,
+        },
+        { repo_dir: "/repo", path: "/repo.worktrees/b", branch: "", force: true },
+        { dir: "/new" },
+        { dir: "/repo", branch: "c", switch_to: true },
+        { dir: "/repo" },
+        { dir: "/repo", git_ref: "HEAD", path: "a" },
       ]);
+    }),
+  );
+
+  it.effect("asks about a thread, its asides, agents and routines", () =>
+    Effect.gen(function* () {
+      const { server, client } = setup();
+      const topic = { id: "b1", thread_id: "t1", title: "Aside" };
+      const turn = { id: "x", question: "why?", answer: "so", status: "done" };
+      server.on("GET /api/v1/threads/t1/btw", () => ({ topics: [{ topic, turns: [turn] }] }));
+      server.on("POST /api/v1/threads/t1/btw", () => ({ ok: true, topic_id: "b1", turn_id: "x" }));
+      server.on("DELETE /api/v1/threads/t1/btw/b1", () => ({ ok: true }));
+      server.on("GET /api/v1/threads/t1/usage", () => ({
+        thread_id: "t1",
+        total: { input_tokens: 5, cost_usd: "0.01" },
+        direct: {},
+        children: {},
+        child_count: 2,
+      }));
+      server.on("GET /api/v1/threads/t1/context", () => ({
+        ok: true,
+        breakdown: { model: "m", context_window: 100, total_tokens: 40, usage_pct: 40.5 },
+      }));
+      server.on("GET /api/v1/harnesses", () => ({ harnesses: [{ id: "adk", installed: true }] }));
+      server.on("POST /api/v1/harnesses/adk/probe", () => ({ ok: true, version: "1" }));
+      server.on("GET /api/v1/acp-registry", () => ({ agents: [{ id: "gemini" }] }));
+      const routine = { id: "r1", name: "Daily", schedule: "0 9 * * *", prompt: "go" };
+      server.on("GET /api/v1/routines", () => ({ routines: [routine] }));
+      for (const route of [
+        "POST /api/v1/routines",
+        "DELETE /api/v1/routines/r1",
+        "POST /api/v1/routines/r1/run",
+      ]) {
+        server.on(route, () => ({ ok: true }));
+      }
+
+      expect((yield* client.askBtw("t1", { question: "why?" })).topic_id).toBe("b1");
+      expect((yield* client.btwTopics("t1")).topics[0]).toMatchObject({ topic, turns: [turn] });
+      yield* client.deleteBtw("t1", "b1");
+      expect(yield* client.threadUsage("t1")).toMatchObject({
+        total: { input_tokens: 5, cost_usd: "0.01" },
+        direct: { input_tokens: 0 },
+        child_count: 2,
+      });
+      expect((yield* client.threadContext("t1")).breakdown).toMatchObject({ total_tokens: 40 });
+      expect((yield* client.harnesses).harnesses[0]?.id).toBe("adk");
+      expect((yield* client.probeHarness("adk")).version).toBe("1");
+      expect((yield* client.acpRegistry).agents[0]).toMatchObject({ id: "gemini" });
+      const [saved] = (yield* client.routines).routines;
+      yield* client.saveRoutine(saved!);
+      yield* client.runRoutine("r1");
+      yield* client.deleteRoutine("r1");
+      expect(server.requested("POST /api/v1/routines")[0]?.body).toMatchObject(routine);
+    }),
+  );
+
+  it.effect("says so when this version of Falq lacks an endpoint", () =>
+    Effect.gen(function* () {
+      const { server, client } = setup();
+      const asked = [
+        client.compactThread("t1", ""),
+        client.forceStop("t1"),
+        client.probeHarness("adk"),
+        client.acpRegistry,
+        client.installAcpAgent("x"),
+        client.deleteRoutine("r1"),
+        client.runRoutine("r1"),
+      ];
+      for (const request of asked) {
+        expect(yield* Effect.flip(Effect.asVoid<unknown, Error, never>(request))).toMatchObject({
+          _tag: "FalqUnsupportedError",
+        });
+      }
+      // Its own 404 is about the thread, not the endpoint.
+      server.on("POST /api/v1/threads/t1/compact", () =>
+        Response.json({ code: "unknown_thread", message: "no thread 't1'" }, { status: 404 }),
+      );
+      expect(yield* Effect.flip(client.compactThread("t1", ""))).toMatchObject({
+        code: "unknown_thread",
+      });
     }),
   );
 

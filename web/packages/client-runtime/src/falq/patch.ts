@@ -72,3 +72,29 @@ export function readFalqPatch(patch: string): ReadonlyArray<FalqPatchFile> {
   }
   return files;
 }
+
+/** The part of `patch` that touches `paths`. */
+export const falqFilePatch = (patch: string, paths: ReadonlySet<string>): string =>
+  patch
+    .split(/^(?=diff --git )/m)
+    .filter((part) => readFalqPatch(part).some(({ path }) => paths.has(path)))
+    .join("");
+
+/** What a file held before `patch`, which touches it alone, made it `text`. */
+export function revertFalqPatch(patch: string, text: string): string {
+  const lines = text.split("\n");
+  // From the last hunk on, so that the line numbers of the earlier ones still hold.
+  for (const hunk of patch
+    .split(/^(?=@@ -)/m)
+    .slice(1)
+    .toReversed()) {
+    const [header = "", ...body] = hunk.split("\n");
+    const range = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(header);
+    if (range === null) continue;
+    const added = Number(range[2] ?? 1);
+    const before = body.flatMap((line) => (/^[ -]/.test(line) ? [line.slice(1)] : []));
+    // A hunk that leaves no lines is numbered after the line above it.
+    lines.splice(Number(range[1]) - (added === 0 ? 0 : 1), added, ...before);
+  }
+  return lines.join("\n");
+}

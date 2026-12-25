@@ -664,6 +664,7 @@ test "git runs no program that the config of a repository names" {
             let staged = git_on_paths(fx, GitPathsRequest { cwd: repo.clone(), all: true }, [], ["add", "--all", "--", ":/"])
             assert !staged.ok && staged.error.contains("content filters")
             assert !run_git_argv(["-C", repo.clone(), "worktree", "add", "--detach", "--", "${td.path()}/side"]).ok
+            assert worktree_git(repo, ["add", "-A"]) is .Err(e) && e.contains("content filters")
             let _ = git_in(repo, ["config", "--remove-section", "filter.evil"])?
         }
         // An included file is as much the repository's as its config.

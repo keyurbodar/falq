@@ -620,8 +620,9 @@ priv fn run_falq(
         defer { FalqRuntime.close(move fx) }
         let cell = fx.to_cell()
         defer { FalqRuntime.close_cell(move cell) }
-        let ext_host = std.sync.Shared.new_mutex<ExtHostState>(ExtHostState.new(default_ext_data_dir(home_dir), secure))
+        let ext_host = fx.ext_host.share()
         defer { std.sync.Shared.release_mutex<ExtHostState>(move ext_host) }
+        std.sync.Shared.with_mutex<ExtHostState, ()>(ext_host) { mut st => st.secure_cookie = secure }
         let cfg_shared = fx.config_shared.share()
         defer { std.sync.Shared.release_mutex<store.Config>(move cfg_shared) }
         let discovery_cache = fx.discovery_cache.share()

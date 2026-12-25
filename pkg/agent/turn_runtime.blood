@@ -447,7 +447,7 @@ pub fn TurnRuntime.begin_reply_wait(rt: TurnRuntime, thread_id: str, target: str
             Option<str>.Some("wait_for_reply is not available in a sync turn")
         } else if cursor == thread_id {
             .Some("thread '${target}' is already waiting for this thread")
-        } else if st.active.len() >= st.workers {
+        } else if !st.active.contains(cursor) && st.active.len() >= st.workers {
             .Some("every worker is busy, so no reply could be produced; retry without wait_for_reply")
         } else {
             if slot is .Some(i) { st.slots[i].awaiting_thread = target.clone() }

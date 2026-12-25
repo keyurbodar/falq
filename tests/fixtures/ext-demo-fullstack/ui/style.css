@@ -1,0 +1,11 @@
+.demo-ext-page {
+  padding: 1.5rem;
+  display: grid;
+  gap: 0.75rem;
+}
+
+.demo-ext-badge {
+  font-size: 0.75rem;
+  opacity: 0.8;
+  margin-left: 0.5rem;
+}

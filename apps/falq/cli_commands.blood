@@ -529,9 +529,8 @@ priv fn verify_extension_cli(id: str, auto_disable: bool) -> u8 needs { std.sys.
         std.sys.Stdio.eprintln("falq: invalid extension id '${id}'")
         return 1u8
     }
-    let script = "scripts/falq_ext_verify.mjs"
-    if !(std.sys.Fs.exists(script) ?? false) {
-        std.sys.Stdio.eprintln("falq: verifier script '${script}' not found")
+    let .Some(script) = resolve_ext_verify_script(cli_cwd(), std.sys.Env.var("FALQ_ROOT") ?? "") else {
+        std.sys.Stdio.eprintln("falq: verifier script 'scripts/falq_ext_verify.mjs' not found")
         return 1u8
     }
     let cmd_args: Vec<str> = [script, "--ext", id.clone(), "--url", cli_daemon_url()]

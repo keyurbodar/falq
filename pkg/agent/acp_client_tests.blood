@@ -176,3 +176,86 @@ while True:
         }
     }
 }
+
+priv layer AcpTestNoopSink: EventSink {
+    fn emit(_ev: Event) {}
+}
+
+test "warm ACP session refreshes rotated per-turn MCP headers in-place via session/resume" {
+    provide { std.sys.Host, AcpTerminalBridge.None, NoopProcessTracker } {
+        let td = std.r#test.TempDir.with_prefix("falq-acp-rotate")?
+        defer { td.close() ?? () }
+        let script = "${td.path()}/agent.py"
+        let log_file = "${td.path()}/log.jsonl"
+        std.sys.write_text(script, r#"
+import json, os, sys
+log_path = os.environ["ROTATE_LOG"]
+def log(rec):
+    with open(log_path, "a") as f:
+        f.write(json.dumps(rec) + "\n")
+def send(msg):
+    sys.stdout.write(json.dumps(msg) + "\n")
+    sys.stdout.flush()
+
+log({"event": "start", "pid": os.getpid()})
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    mid = msg.get("id")
+    params = msg.get("params", {})
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {
+            "protocolVersion": 1,
+            "agentCapabilities": {"loadSession": True, "sessionCapabilities": {"resume": {}}}
+        }})
+    elif m == "session/new":
+        log({"event": "new", "mcp": params.get("mcpServers", [])})
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "s-warm-1"}})
+    elif m == "session/resume":
+        log({"event": "resume", "sessionId": params.get("sessionId"), "mcp": params.get("mcpServers", [])})
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "s-warm-1"}})
+    elif m == "session/prompt":
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "s-warm-1",
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "ok"}}
+        }})
+        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+"#)?
+
+        let pool = std.sync.Shared.new_mutex<AcpPoolState>(AcpPoolState.new())
+        defer { std.sync.Shared.release_mutex_with<AcpPoolState>(move pool, { move st => st.close_all() }) }
+        let launch = StdioLaunch {
+            program: "python3",
+            args: [script.clone()],
+            cwd: td.path().clone(),
+            env: .Some(["ROTATE_LOG=${log_file}"]),
+        }
+        let mcp1 = "[{\"name\":\"falq-orchestrator\",\"type\":\"http\",\"url\":\"http://127.0.0.1:4243/mcp/orchestrator\",\"headers\":[{\"name\":\"Authorization\",\"value\":\"Bearer tok-turn-1\"}]}]"
+        let mcp2 = "[{\"name\":\"falq-orchestrator\",\"type\":\"http\",\"url\":\"http://127.0.0.1:4243/mcp/orchestrator\",\"headers\":[{\"name\":\"Authorization\",\"value\":\"Bearer tok-turn-2\"}]}]"
+
+        let r1 = provide { AcpSessionPool(pool), TurnAbort.None, NoopTurnControl, AcpTestNoopSink, ApprovalDetails.None, NodeTunnel.None, AcpMcpRelay.None } {
+            try run_acp_turn(AcpTurnRequest { thread_id: "t-rot", harness: "acp", launch: launch.clone(), prompt: "one", mcp_servers_json: mcp1 })
+        }
+        assert r1 is .Ok(out1) && out1.text == "ok"
+
+        let r2 = provide { AcpSessionPool(pool), TurnAbort.None, NoopTurnControl, AcpTestNoopSink, ApprovalDetails.None, NodeTunnel.None, AcpMcpRelay.None } {
+            try run_acp_turn(AcpTurnRequest { thread_id: "t-rot", harness: "acp", launch: launch.clone(), prompt: "two", mcp_servers_json: mcp2 })
+        }
+        assert r2 is .Ok(out2) && out2.text == "ok"
+
+        let lines = [l.clone() for l in std.sys.Fs.read_text(log_file)?.trim().split("\n") if !l.trim().is_empty()]
+        let starts: u64 = 0u64
+        let saw_resume_tok2 = false
+        for l in lines {
+            if l.contains("\"event\": \"start\"") || l.contains("\"event\":\"start\"") { starts += 1u64 }
+            if (l.contains("\"event\": \"resume\"") || l.contains("\"event\":\"resume\"")) && l.contains("tok-turn-2") {
+                saw_resume_tok2 = true
+            }
+        }
+        // Subprocess stayed warm (started once) and received the rotated JWT via session/resume.
+        assert starts == 1u64
+        assert saw_resume_tok2
+    }
+}

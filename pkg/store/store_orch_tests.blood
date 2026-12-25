@@ -399,8 +399,11 @@ test "fork_thread copies turn_items up to forked_from_turn_id and delete_thread 
         assert st.fork_thread(ForkThreadInput { source_id: "src", new_id: "f-all", now_ms: 5i64 })?.is_some()
         assert st.list_turn_items("f-all")?.len() == 3u64
 
-        // list_child_threads respects SQL LIMIT.
-        assert st.list_child_threads("src", 1i64)?.len() == 1u64
+        // list_child_threads respects SQL LIMIT (oldest-first default and latest-N slice).
+        let oldest_one = st.list_child_threads("src", 1i64)?
+        let latest_one = st.list_child_threads("src", 1i64, true)?
+        assert oldest_one.len() == 1u64 && latest_one.len() == 1u64
+        assert oldest_one[0].thread.id != latest_one[0].thread.id
         assert st.list_child_threads("src")?.len() == 2u64
 
         // delete_thread cleans up session_events, durable_turns, turn_items, pending_requests, vcs_checkpoints, but preserves usage_events.

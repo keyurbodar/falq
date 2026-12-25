@@ -175,7 +175,7 @@ priv fn db_get_family_node(mut db: bsqlite.Database, thread_id: str) -> Option<T
 }
 
 /// The direct children of a thread, side chats included, oldest first.
-pub fn Store.list_child_threads(mut s: Store, parent_thread_id: str, limit: i64 = 500i64) -> Vec<ThreadFamilyNode> needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn Store.list_child_threads(mut s: Store, parent_thread_id: str, limit: i64 = 500i64, latest: bool = false) -> Vec<ThreadFamilyNode> needs { std.sys.Fs } fails { bsqlite.Error } {
     let out: Vec<ThreadFamilyNode> = []
     // Every root has an empty parent; those are nobody's children.
     if parent_thread_id.is_empty() {
@@ -183,10 +183,12 @@ pub fn Store.list_child_threads(mut s: Store, parent_thread_id: str, limit: i64 
     }
     let lim: i64 = if limit <= 0i64 { 500i64 } else { limit }
     let params: Vec<bsqlite.OwnedVal> = [sql_text(parent_thread_id), .Int(lim)]
-    let rs = s.db.query_params(
-        "SELECT ${FAMILY_NODE_COLUMNS} FROM threads WHERE parent_thread_id = ? ORDER BY created_at ASC, id ASC LIMIT ?",
-        params.view_of(),
-    )?
+    let sql = if latest {
+        "SELECT * FROM (SELECT ${FAMILY_NODE_COLUMNS} FROM threads WHERE parent_thread_id = ? ORDER BY created_at DESC, id DESC LIMIT ?) ORDER BY created_at ASC, id ASC"
+    } else {
+        "SELECT ${FAMILY_NODE_COLUMNS} FROM threads WHERE parent_thread_id = ? ORDER BY created_at ASC, id ASC LIMIT ?"
+    }
+    let rs = s.db.query_params(sql, params.view_of())?
     for r in rs.rows {
         out.push(decode_family_node(r.vals.view_of()))
     }

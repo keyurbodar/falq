@@ -1311,7 +1311,7 @@ priv fn render_spans(found: store.CheckpointSpans) -> DiffReply needs { std.sys.
 // ---- git ----
 
 /// Runs git in `cwd` for a person who asked for just this; see [[run_guarded_git]].
-priv fn run_web_git(fx: FalqRuntime, cwd: str, args: Vec<str>) -> OkReply needs { std.sys.Process } {
+priv fn run_web_git(fx: FalqRuntime, cwd: str, args: Vec<str>) -> OkReply needs { std.sys.Fs, std.sys.Process } {
     if !std.path.is_abs(cwd) {
         return OkReply { ok: false, error: "cwd must be an absolute path" }
     }
@@ -1341,7 +1341,7 @@ priv fn is_ref_name(name: str) -> bool {
 }
 
 /// Runs `args` on the paths of `body`, which git takes literally, or `everything` on the whole repository.
-priv fn git_on_paths(fx: FalqRuntime, body: GitPathsRequest, args: Vec<str>, everything: Vec<str>) -> OkReply needs { std.sys.Process } {
+priv fn git_on_paths(fx: FalqRuntime, body: GitPathsRequest, args: Vec<str>, everything: Vec<str>) -> OkReply needs { std.sys.Fs, std.sys.Process } {
     if body.all {
         return run_web_git(fx, body.cwd, everything)
     }

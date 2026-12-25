@@ -73,6 +73,25 @@ pub fn default_ext_data_dir(home_dir: str) -> str {
     if home_dir.is_empty() { ".falq" } else { std.path.join(home_dir, ".falq") }
 }
 
+/// Resolves `scripts/falq_ext_verify.mjs` from `cwd`, `extra_root`, or the process working directory.
+pub fn resolve_ext_verify_script(cwd: str, extra_root: str = "") -> Option<str> needs { std.sys.Fs } {
+    let rel = "scripts/falq_ext_verify.mjs"
+    let candidates: Vec<str> = []
+    if !cwd.is_empty() && cwd != "." {
+        candidates.push(std.path.join(cwd, rel))
+    }
+    candidates.push(rel.clone())
+    if !extra_root.is_empty() {
+        candidates.push(std.path.join(extra_root, rel))
+    }
+    for c in candidates {
+        if std.sys.Fs.exists(c) ?? false {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
 // ---- DTOs ----
 
 @derive(std.Json)
@@ -504,6 +523,10 @@ priv fn handle_ext_list(
     w.value(tool_conflicts)
     w.key("token_conflicts")
     w.value(token_report.conflicts)
+    w.key("token_pins")
+    w.value(cfg.ui.tokens)
+    w.key("keybindings")
+    w.value(cfg.ui.keybindings)
     w.key("extensions")
     w.begin_array()
     for e in installed {
@@ -601,11 +624,16 @@ priv fn handle_ext_set_enabled(
     }
     let cfg_path = ext_config_target(fx)
     if !cfg_path.is_empty() {
-        if (try agent.set_extension_enabled_in_config(cfg_path, id, enabled)) is .Err(e) {
+        // Hold config_shared across the read-modify-write so concurrent toggles/edits cannot clobber each other.
+        let saved: Result<bool, agent.ToolError> = std.sync.Shared.with_mutex<store.Config, Result<bool, agent.ToolError>>(fx.config_shared) { mut _cfg =>
+            try agent.set_extension_enabled_in_config(cfg_path, id, enabled)
+        }
+        if saved is .Err(e) {
             return http.Response.error_json(500u16, "config_error", e.message)
         }
     }
     std.sync.Shared.with<PromptDiscoveryCache, ()>(fx.discovery_cache) { c => c.invalidate() }
+    let _ = reload_falq_config(fx.config_path, fx.config_shared, fx.hub)
     if enabled {
         fx.lua_plugins.reset_breaker(id)
     }

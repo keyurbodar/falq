@@ -230,109 +230,26 @@ priv fn git_dir(dir: str) -> str {
     if dir.is_empty() { "." } else { dir.clone() }
 }
 
-/// Settings that keep git from running what the config of a repository names: hooks, monitors, helpers, proxies, signers
-/// and the submodules' own. The last value of a setting wins, and these come after every file.
-priv const GIT_GUARDS: [str; 27] = [
-    "core.hooksPath=/dev/null",
-    "core.fsmonitor=false",
-    "core.askPass=",
-    "core.pager=cat",
-    "core.attributesFile=/dev/null",
-    "core.alternateRefsCommand=true",
-    "credential.helper=",
-    "diff.external=false",
-    "protocol.ext.allow=never",
-    "protocol.fd.allow=never",
-    "protocol.file.allow=user",
-    "gpg.program=gpg",
-    "gpg.openpgp.program=gpg",
-    "gpg.x509.program=gpgsm",
-    "gpg.ssh.program=ssh-keygen",
-    "gpg.ssh.defaultKeyCommand=",
-    "commit.gpgSign=false",
-    "tag.gpgSign=false",
-    "push.gpgSign=false",
-    "submodule.recurse=false",
-    "fetch.recurseSubmodules=false",
-    "push.recurseSubmodules=no",
-    "gc.auto=0",
-    "gc.recentObjectsHook=",
-    "maintenance.auto=false",
-    "core.editor=false",
-    "sequence.editor=false",
-]
-
-/// Git sees no more of the environment than the caller's, no config or attributes of the system, no proxy command and no
-/// terminal to prompt on.
-priv const GIT_ENV: [str; 4] = ["GIT_CONFIG_NOSYSTEM=1", "GIT_ATTR_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0", "GIT_PROXY_COMMAND="]
-
-priv fn git_output(args: Vec<str>, base_env: Vec<str>, allow_ssh: bool, timeout_ns: u64) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
-    // `ssh` works with keys that need no answer.
-    let argv: Vec<str> = ["-c", if allow_ssh { "core.sshCommand=ssh -oBatchMode=yes" } else { "core.sshCommand=false" }]
-    for setting in GIT_GUARDS {
-        argv.push("-c")
-        argv.push(setting.clone())
+/// Runs git for a request via the canonical [[store.run_hardened_git]]: nothing the repository config names is run,
+/// content filters of its own are refused, and inherited secrets are stripped. `args` may start with `-C` and a directory.
+/// Only with `allow_ssh` may git reach remotes over `ssh`.
+priv fn run_guarded_git(args: Vec<str>, _base_env: Vec<str>, allow_ssh: bool, timeout_ns: u64) -> OkReply needs { std.sys.Fs, std.sys.Process } {
+    let (dir, rest): (str, Vec<str>) = if args.len() > 1u64 && args[0] == "-C" {
+        (args[1].clone(), [args[i].clone() for i in 2u64..args.len()])
+    } else {
+        (".", args.clone())
     }
-    argv.append_cloned(args)
-    std.sys.Process.run_status(std.sys.Command {
-        program: "git",
-        args: argv,
-        cwd: "",
-        env: .Some(agent.merge_child_env(base_env.view_of(), GIT_ENV.to_vec().view_of())),
-        stdout: .Capture,
-        stderr: .Capture,
-        timeout_ns: timeout_ns,
-    })?
-}
-
-/// Whether `command` is what Git LFS itself sets up as the filter `key`, word for word: with anything added, git's shell
-/// would run that too.
-priv fn is_lfs_filter(key: str, command: str) -> bool {
-    match key {
-        "filter.lfs.clean" => command == "git-lfs clean -- %f"
-        "filter.lfs.smudge" => command == "git-lfs smudge -- %f" || command == "git-lfs smudge --skip -- %f"
-        "filter.lfs.process" => command == "git-lfs filter-process" || command == "git-lfs filter-process --skip"
-        _ => false
-    }
-}
-
-/// Whether the config of the repository `args` start in, rather than the user's, defines a content filter other than Git
-/// LFS, or a program for Git LFS to run. Those go under names of its choosing, so no setting turns them all off.
-priv fn has_own_filters(args: Vec<str>, base_env: Vec<str>) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
-    let argv: Vec<str> = if args.len() > 1u64 && args[0] == "-C" { ["-C", args[1].clone()] } else { [] }
-    argv.append_move(["config", "--includes", "--show-scope", "-z", "--get-regexp", "^(filter\\..*\\.(clean|smudge|process)|lfs\\.(customtransfer|extension)\\..*)$"])
-    // Scopes and settings take turns, a setting being its name, a line feed and its value. Without a match, or outside a
-    // repository, there is no output.
-    let found = git_output(argv, base_env, false, 15_000_000_000u64)?.stdout.split("\0")
-    for i in 0u64..found.len() {
-        if i % 2u64 != 0u64 || !(found[i] == "local" || found[i] == "worktree") { continue }
-        if i + 1u64 >= found.len() { return true }
-        let setting = std.text.splitn(found[i + 1u64], "\n", 2u64)
-        if setting.len() != 2u64 || !is_lfs_filter(setting[0], setting[1]) { return true }
-    }
-    false
-}
-
-/// Runs git for a request. The repository is not trusted: nothing its config names is run, and one with content filters of
-/// its own is refused. `args` may start with `-C` and a directory. Only with `allow_ssh` may git reach remotes over `ssh`.
-priv fn run_guarded_git(args: Vec<str>, base_env: Vec<str>, allow_ssh: bool, timeout_ns: u64) -> OkReply needs { std.sys.Process } {
-    let ran: Result<Option<std.sys.Output>, std.sys.IoError> = try {
-        if has_own_filters(args, base_env)? { .None } else { .Some(git_output(args, base_env, allow_ssh, timeout_ns)?) }
-    }
-    match ran {
-        .Ok(.Some(out)) => if out.status is .Code { code: 0u8 } {
-            OkReply { ok: true }
-        } else {
-            let said = agent.strip_ansi(if out.stderr.trim().is_empty() { out.stdout } else { out.stderr }).trim()
+    match try store.run_hardened_git(dir, "git", rest, [], timeout_ns, allow_ssh) {
+        .Ok(_) => OkReply { ok: true }
+        .Err(e) => {
+            let said = agent.strip_ansi(e.message).trim()
             OkReply { ok: false, error: if said.is_empty() { "git failed" } else { said } }
         }
-        .Ok(.None) => OkReply { ok: false, error: OWN_FILTERS }
-        .Err(_) => OkReply { ok: false, error: "git could not be run, or took too long" }
     }
 }
 
 /// [[run_guarded_git]] for work on this machine alone.
-priv fn run_git_argv(args: Vec<str>, base_env: Vec<str> = []) -> OkReply needs { std.sys.Process } {
+priv fn run_git_argv(args: Vec<str>, base_env: Vec<str> = []) -> OkReply needs { std.sys.Fs, std.sys.Process } {
     run_guarded_git(args, base_env, false, 15_000_000_000u64)
 }
 
@@ -344,16 +261,13 @@ priv fn git_reply(done: Result<(), str>) -> OkReply {
 }
 
 /// The refusal to check files out in a repository that brings content filters of its own; see [[run_guarded_git]].
-priv fn own_filters_refusal(fx: FalqRuntime, dir: str) -> Option<OkReply> needs { std.sys.Process } {
-    let args: Vec<str> = ["-C", dir.clone()]
-    match try has_own_filters(args, fx.base_child_env) {
+priv fn own_filters_refusal(_fx: FalqRuntime, dir: str) -> Option<OkReply> needs { std.sys.Process } {
+    match try store.has_own_filters(dir) {
         .Ok(false) => .None
-        .Ok(true) => .Some(OkReply { ok: false, error: OWN_FILTERS })
+        .Ok(true) => .Some(OkReply { ok: false, error: store.OWN_FILTERS_ERROR })
         .Err(_) => .Some(OkReply { ok: false, error: "git could not be run, or took too long" })
     }
 }
-
-priv const OWN_FILTERS: str = "the config of this repository defines content filters, which are programs, so git is not run in it"
 
 /// Writes checkpoints back, and removes the files that did not exist, under write leases held by `holder`. Every file is
 /// leased before the first is written, so a file some turn is writing refuses the whole restore instead of leaving half

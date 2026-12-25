@@ -64,6 +64,8 @@ pub linear struct FalqRuntime {
     pub orchestrator_secret: str
     /// The plain HTTP port this process serves on; 0 while it serves none that a harness on this machine could reach.
     pub listen_port: std.sync.Shared<std.sync.Atomic<u64>>
+    /// Canonical extension host state (UI build hashes, lifecycles, reload epoch) shared across HTTP, watcher, and `ext_apply`.
+    pub ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>
     /// Only for the handle [[FalqRuntime.open]] made, whose close ends the runtime and so the children left in `processes`.
     /// Requests and turns close handles all the time, while the children of other turns run on.
     pub is_owner: bool
@@ -156,6 +158,7 @@ pub fn FalqRuntime.open(
         // Derived, so that it is long enough for HS256 whatever the user's own secret is.
         orchestrator_secret: store.base64_encode(store.derive_master_key_32("falq:orchestrator:${jwt_secret}").view_of()),
         listen_port: std.sync.Shared.new_atomic<u64>(0u64),
+        ext_host: std.sync.Shared.new_mutex<ExtHostState>(ExtHostState.new(default_ext_data_dir(home_dir))),
         is_owner: true,
     }
 }
@@ -206,6 +209,7 @@ pub fn FalqRuntime.share(fx: FalqRuntime) -> FalqRuntime {
         told_ends: fx.told_ends.share(),
         orchestrator_secret: fx.orchestrator_secret.clone(),
         listen_port: fx.listen_port.share(),
+        ext_host: fx.ext_host.share(),
         is_owner: false,
     }
 }
@@ -247,11 +251,12 @@ pub fn FalqRuntime.close(move fx: FalqRuntime) needs { std.sys.Fs, std.sys.Clock
         let _ = end_all_children(fx, CHILD_GRACE_MS)
         provide { agent.NoopProcessTracker } { close_native_sessions(fx.native_agents, .None) }
     }
-    let FalqRuntime { db, readers, hub, subagents, vec_cache, indexed_vectors, model_cache, discovery_cache, telemetry, mem_sink, turns, lua_plugins, confirming, file_guard, config_shared, scrubber, mcp_callers, oauth_pending, side_runs, processes, children, acp_registry, setups, native_agents, leases, approvals, cohorts, waits, told_ends, listen_port, .. } = move fx
+    let FalqRuntime { db, readers, hub, subagents, vec_cache, indexed_vectors, model_cache, discovery_cache, telemetry, mem_sink, turns, lua_plugins, confirming, file_guard, config_shared, scrubber, mcp_callers, oauth_pending, side_runs, processes, children, acp_registry, setups, native_agents, leases, approvals, cohorts, waits, told_ends, listen_port, ext_host, .. } = move fx
     std.sync.Shared.release_mutex<Map<str, CohortEntry>>(move cohorts)
     std.sync.Shared.release_mutex_with<CallWaits>(move waits) { move w => CallWaits.close(move w) }
     std.sync.Shared.release_mutex<Set<str>>(move told_ends)
     std.sync.Shared.release_atomic<u64>(move listen_port)
+    std.sync.Shared.release_mutex<ExtHostState>(move ext_host)
     agent.ProcessRegistry.close(move processes)
     ChildJournal.close(move children)
     std.sync.Shared.release_mutex<AcpRegistryCache>(move acp_registry)
@@ -1526,27 +1531,11 @@ priv fn worktree_name(task_id: str) -> str {
     if name == task_id { "sub-${name}" } else { "sub-${name}-${durable.content_hash64(task_id)}" }
 }
 
-/// Runs git with nothing the repository or the system configures to run: hooks, monitors, transports and
-/// diff drivers. It gets the allowlisted part of `base_env`.
-priv fn worktree_git(dir: str, args: Vec<str>, base_env: Vec<str> = []) -> Result<str, str> needs { std.sys.Process } {
-    let argv: Vec<str> = ["-C", dir.clone()]
-    for setting in ["core.hooksPath=/dev/null", "core.fsmonitor=false", "core.sshCommand=false", "diff.external=false"] {
-        argv.push("-c")
-        argv.push(setting.clone())
-    }
-    for a in args { argv.push(a.clone()) }
-    let ran: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(std.sys.Command {
-        program: "git",
-        args: argv,
-        cwd: "",
-        env: .Some(agent.merge_child_env(base_env, ["GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0"])),
-        stdout: .Capture,
-        stderr: .Capture,
-        timeout_ns: WORKTREE_GIT_NS,
-    })
-    match ran {
-        .Ok(out) => if out.status is .Code { code } && code == 0u8 { .Ok(out.stdout.trim()) } else { .Err(out.stderr.trim()) }
-        .Err(_) => .Err("git did not run")
+/// Runs git via the canonical [[store.run_hardened_git]]: all 27 guards, clean env, and content-filter refusal.
+priv fn worktree_git(dir: str, args: Vec<str>, _base_env: Vec<str> = []) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    match try store.run_hardened_git(dir, "worktree", args, [], WORKTREE_GIT_NS, false) {
+        .Ok(out) => .Ok(out.trim())
+        .Err(e) => .Err(e.message)
     }
 }
 

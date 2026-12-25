@@ -110,7 +110,10 @@ test "POST/DELETE /api/v1/auth/session issues HttpOnly SameSite=Strict cookie ac
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
         defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
-        let fx = FalqRuntime.open(shared, hub, subagents, EXT_TEST_JWT, 2u64, .None, store.Config.default_config(), "", "", home, agent.sanitized_child_env())?
+        let ext_cfg = store.Config.default_config()
+        ext_cfg.ui.tokens.insert("WorkspaceLayout", "demo-ext")
+        ext_cfg.ui.keybindings.insert("Space p", "demo:ping")
+        let fx = FalqRuntime.open(shared, hub, subagents, EXT_TEST_JWT, 2u64, .None, ext_cfg, "", "", home, agent.sanitized_child_env())?
         defer { FalqRuntime.close(move fx) }
         let cell = fx.to_cell()
         defer { FalqRuntime.close_cell(move cell) }
@@ -178,7 +181,10 @@ test "FalqExtApi fullstack bridge: list, apply, immutable UI assets, traversal/s
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
         defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
-        let fx = FalqRuntime.open(shared, hub, subagents, EXT_TEST_JWT, 2u64, .None, store.Config.default_config(), "", "", home, agent.sanitized_child_env())?
+        let ext_cfg = store.Config.default_config()
+        ext_cfg.ui.tokens.insert("WorkspaceLayout", "demo-ext")
+        ext_cfg.ui.keybindings.insert("Space p", "demo:ping")
+        let fx = FalqRuntime.open(shared, hub, subagents, EXT_TEST_JWT, 2u64, .None, ext_cfg, "", "", home, agent.sanitized_child_env())?
         defer { FalqRuntime.close(move fx) }
         let cell = fx.to_cell()
         defer { FalqRuntime.close_cell(move cell) }
@@ -222,6 +228,8 @@ test "FalqExtApi fullstack bridge: list, apply, immutable UI assets, traversal/s
             assert raw_list.contains("\"hasStyle\":true")
             assert raw_list.contains("\"lifecycle_state\":\"active\"")
             assert raw_list.contains("\"Demo Theme\"")
+            assert raw_list.contains("\"token_pins\":{\"WorkspaceLayout\":\"demo-ext\"}")
+            assert raw_list.contains("\"keybindings\":{\"Space p\":\"demo:ping\"}")
 
             // 3. Immutable UI assets: auth-gated, immutable Cache-Control, strict Content-Type, traversal/symlink proof.
             assert srv.get("/extensions/ui/demo-ext/${demo_hash}/index.js").status == 401u16
@@ -374,7 +382,10 @@ test "falq ext CLI new/info/check/apply/errors/reset and agent ext_* tools refus
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
         defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
-        let fx = FalqRuntime.open(shared, hub, subagents, EXT_TEST_JWT, 2u64, .None, store.Config.default_config(), "", "", home, agent.sanitized_child_env())?
+        let ext_cfg = store.Config.default_config()
+        ext_cfg.ui.tokens.insert("WorkspaceLayout", "demo-ext")
+        ext_cfg.ui.keybindings.insert("Space p", "demo:ping")
+        let fx = FalqRuntime.open(shared, hub, subagents, EXT_TEST_JWT, 2u64, .None, ext_cfg, "", "", home, agent.sanitized_child_env())?
         defer { FalqRuntime.close(move fx) }
 
         let created = run_ext_agent_tool(fx, "", agent.ToolCall {

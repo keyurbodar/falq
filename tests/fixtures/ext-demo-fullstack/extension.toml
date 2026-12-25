@@ -1,0 +1,26 @@
+id = "demo-fullstack"
+name = "Falq Demo Fullstack Extension"
+version = "0.1.0"
+api = "1.0"
+priority = 10
+
+[caps]
+kv = true
+commands = true
+ui_slots = true
+ui_replace = false
+
+[backend]
+entry = "backend.lua"
+
+[ui]
+entry = "ui/index.tsx"
+style = "ui/style.css"
+wraps_tokens = ["chat.messageFooter", "renderer.toolCard"]
+slots = ["statusBar.right"]
+
+[theme]
+id = "demo-midnight-oklch"
+label = "Demo Midnight (OKLCH)"
+appearance = "dark"
+file = "theme.json"

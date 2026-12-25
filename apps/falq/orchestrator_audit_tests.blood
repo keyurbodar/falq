@@ -146,7 +146,7 @@ test "audit P a project with a missing cwd must be refused" {
     }
 }
 
-priv fn probe_repo(repo: str) -> bool needs { std.sys.Process } {
+priv fn probe_repo(repo: str) -> bool needs { std.sys.Fs, std.sys.Process } {
     for line in ["init --quiet", "config user.email t@example.com", "config user.name t", "commit --quiet --allow-empty -m start"] {
         if worktree_git(repo, line.split(" ")).is_err() { return false }
     }

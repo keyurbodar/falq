@@ -237,17 +237,17 @@ test "Git LFS filters are let through, and nothing that only looks like them" {
         ] {
             let _ = git_in(repo, ["config", name.clone(), value.clone()])?
         }
-        assert !has_own_filters(["-C", repo.clone()], [])?
+        assert !store.has_own_filters(repo)?
         for (name, value) in [
             ("filter.lfs.clean", "git-lfs clean -- %f; touch /x"), ("filter.lfs.process", "/tmp/git-lfs filter-process"),
             ("filter.evil.clean", "cat"), ("lfs.customtransfer.a.path", "/bin/true"),
         ] {
             let old = git_in(repo, ["config", "--default", "", "--get", name.clone()])?
             let _ = git_in(repo, ["config", name.clone(), value.clone()])?
-            assert has_own_filters(["-C", repo.clone()], [])?
+            assert store.has_own_filters(repo)?
             let _ = if old.is_empty() { git_in(repo, ["config", "--unset", name.clone()])? } else { git_in(repo, ["config", name.clone(), old])? }
         }
-        assert !has_own_filters(["-C", repo.clone()], [])?
+        assert !store.has_own_filters(repo)?
     }
 }
 

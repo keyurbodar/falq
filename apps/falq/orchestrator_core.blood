@@ -1052,7 +1052,7 @@ priv fn apply_worktree(fx: FalqRuntime, wt: TurnWorktree, thread_id: str = "") -
 }
 
 /// Commits what is left uncommitted in `wt` to its branch.
-priv fn commit_worktree(fx: FalqRuntime, wt: TurnWorktree, subject: str) -> Result<(), str> needs { std.sys.Process } {
+priv fn commit_worktree(fx: FalqRuntime, wt: TurnWorktree, subject: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
     let env = fx.base_child_env.clone()
     let _ = worktree_git(wt.path(), ["add", "-A"], env)?
     if worktree_git(wt.path(), ["status", "--porcelain"], env)?.is_empty() {
@@ -1469,7 +1469,7 @@ priv fn run_list_threads(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsC
         if parent.is_empty() {
             return [store.ThreadFamilyNode { thread: t.clone(), lineage: store.ThreadLineage { thread_id: t.id.clone() } } for t in s.list_top_level_threads(limit.to_i64()) ?? []]
         }
-        s.list_child_threads(parent) ?? []
+        s.list_child_threads(parent, limit.to_i64(), true) ?? []
     }
     // Children come oldest first, and the latest matter most.
     let from = nodes.len().saturating_sub(limit)

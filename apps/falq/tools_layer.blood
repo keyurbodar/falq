@@ -1059,7 +1059,8 @@ priv fn extension_scope(fx: FalqRuntime, owner: str) -> ExtensionScope needs { s
 priv fn extensions_config(fx: FalqRuntime, cwd: str) -> store.ExtensionsConfig needs { std.sys.Fs, std.sys.Clock } {
     let source = ConfigSource.decode(fx.config_path)
     let files = ConfigSource { path: source.path, home: if source.home.is_empty() { fx.home_dir.clone() } else { source.home }, cwd: cwd.clone() }.files()
-    let (merged, unread) = merge_extensions_config(files.view_of())
+    let ws_file = if cwd.is_empty() { "" } else { "${cwd}/.falq/config.toml" }
+    let (merged, unread) = merge_extensions_config(files.view_of(), ws_file)
     for file in unread {
         warn_extensions(fx, "the [extensions] of a config file that does not load are ignored", [std.log.Field.Str("path", file)])
     }
@@ -1865,6 +1866,9 @@ priv fn run_server_tool(
             delete: agent.arg_bool(a, "delete")?,
         })?
     }
+    if run_ext_agent_tool(fx, cwd, call)? is .Some(ext_out) {
+        return redact_json(fx, ext_out)
+    }
     if is_remote && (call.name == "checkpoint" || call.name == "rewind") {
         fail tool_error(call.name, "checkpoints cover files on the server only, not on a remote machine")
     }
@@ -1952,6 +1956,153 @@ priv fn durable_step_name(mut s: store.Store, workflow_id: str, step_id: i64) ->
     }
     match rs.rows[0].vals.view_of()[0] {
         .Text(name) => (try std.text.from_utf8_slice(name.view_of())).ok()
+        _ => .None
+    }
+}
+
+// ---- agent self-authoring extension tools ----
+
+/// Refuses workspace turns from creating or applying extensions that escalate `vault` or `ui_replace`.
+priv fn refuse_workspace_cap_escalation(tool: str, cwd: str, caps: agent.ExtensionCaps) fails { agent.ToolError } {
+    if !cwd.is_empty() && (caps.vault || caps.ui_replace) {
+        fail tool_error(tool, "refused: workspace turns cannot escalate 'vault' or 'ui_replace' capabilities")
+    }
+}
+
+/// Handles `ext_new`, `ext_check`, `ext_apply`, `ext_verify`, and `ext_errors` agent tool calls.
+/// Returns `.None` for any other tool name.
+pub fn run_ext_agent_tool(
+    fx: FalqRuntime,
+    cwd: str,
+    call: agent.ToolCall,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+    match call.name {
+        "ext_new" => {
+            let a = tool_args(call)?
+            let id = agent.arg_req_str(a, "id")?
+            let template = agent.arg_str(a, "template", "fullstack")?
+            let req_caps = agent.arg_str_vec(a, "caps")?
+            let wants_vault = req_caps.contains("vault")
+            let wants_replace = req_caps.contains("ui_replace")
+            refuse_workspace_cap_escalation(call.name, cwd, agent.ExtensionCaps { vault: wants_vault, ui_replace: wants_replace })?
+            match scaffold_extension(fx.home_dir, id, template) {
+                .Ok(dir) => {
+                    std.sync.Shared.with<PromptDiscoveryCache, ()>(fx.discovery_cache) { c => c.invalidate() }
+                    .Some("{\"ok\":true,\"id\":${std.json.encode(id)},\"path\":${std.json.encode(dir)},\"template\":${std.json.encode(template)}}")
+                }
+                .Err(why) => fail tool_error(call.name, why)
+            }
+        }
+        "ext_check" => {
+            let a = tool_args(call)?
+            let target = agent.arg_req_str(a, "id")?
+            let cfg = fx.current_config()
+            let checked = agent.check_extension(target, fx.home_dir, cwd, cfg.extensions)
+            match checked {
+                .Err(e) => fail tool_error(call.name, e.message)
+                .Ok(e) => {
+                    let exts = installed_extensions(fx, cwd)
+                    let report = agent.resolve_token_conflicts(exts.view_of(), cfg.ui.tokens)
+                    let diags: Vec<agent.ExtDiagnostic> = []
+                    if !e.ui.entry.is_empty() {
+                        let sdk_dts = std.path.join(agent.extensions_dir(fx.home_dir), "sdk.d.ts")
+                        if (std.sys.Fs.exists(sdk_dts) ?? false) && agent.find_bun(fx.base_child_env.view_of()) is .Some(bun) {
+                            let builder = agent.ExtBuilder {
+                                data_dir: default_ext_data_dir(fx.home_dir),
+                                bun: bun,
+                                base_env: fx.base_child_env.clone(),
+                            }
+                            match try builder.check_extension_ui(e.path, sdk_dts) {
+                                .Ok(found) => { diags = found }
+                                .Err(err) => fail tool_error(call.name, err.message)
+                            }
+                        }
+                    }
+                    let w = std.json.Writer.new()
+                    w.begin_object()
+                    w.field_bool("ok", diags.is_empty())
+                    w.field_str("id", e.id)
+                    w.field_str("version", e.version)
+                    w.field_str("path", e.path)
+                    w.key("conflicts")
+                    w.value(report.conflicts)
+                    w.key("diagnostics")
+                    w.value(diags)
+                    w.end_object()
+                    .Some(w.finish())
+                }
+            }
+        }
+        "ext_apply" => {
+            let a = tool_args(call)?
+            let only_id = agent.arg_str(a, "id")?
+            // Check workspace escalation guard on target extension(s).
+            if !cwd.is_empty() {
+                for e in installed_extensions(fx, cwd) {
+                    if only_id.is_empty() || e.id == only_id {
+                        if e.trust_scope == "workspace" {
+                            refuse_workspace_cap_escalation(call.name, cwd, e.caps)?
+                        }
+                    }
+                }
+            }
+            let host = std.sync.Shared.new_mutex<ExtHostState>(ExtHostState.new(default_ext_data_dir(fx.home_dir)))
+            defer std.sync.Shared.release_mutex<ExtHostState>(move host)
+            let reply = apply_extensions_live(fx, host, only_id, "agent_tool")
+            .Some(std.json.encode(reply))
+        }
+        "ext_verify" => {
+            let a = tool_args(call)?
+            let id = agent.arg_req_str(a, "id")?
+            let auto_disable = agent.arg_bool(a, "auto_disable")?
+            if !is_safe_ext_id(id) {
+                fail tool_error(call.name, "invalid extension id '${id}'")
+            }
+            let script = "scripts/falq_ext_verify.mjs"
+            if !(std.sys.Fs.exists(script) ?? false) {
+                fail tool_error(call.name, "verifier script '${script}' not found")
+            }
+            let port = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(fx.listen_port) { p => p.load(std.sync.Ordering.Acquire) }
+            let url = if port > 0u64 { "http://127.0.0.1:${port}" } else { "http://127.0.0.1:4243" }
+            let cmd_args: Vec<str> = [script, "--ext", id.clone(), "--url", url]
+            if auto_disable {
+                cmd_args.push("--auto-disable")
+            }
+            let ran = std.sys.Process.run_status(std.sys.Command {
+                program: "node",
+                args: cmd_args,
+                cwd: if cwd.is_empty() { "." } else { cwd.clone() },
+                env: .Some(fx.base_child_env.clone()),
+                stdout: .Capture,
+                stderr: .Capture,
+                timeout_ns: 120_000_000_000u64,
+            }) catch {
+                std.sys.IoError { .. } => fail tool_error(call.name, "failed to launch node verifier")
+            }
+            let ok = !ran.timed_out && ran.status is .Code { code } && code == 0u8
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", ok)
+            w.field_str("id", id)
+            w.field_str("stdout", ran.stdout)
+            w.field_str("stderr", ran.stderr)
+            w.end_object()
+            .Some(w.finish())
+        }
+        "ext_errors" => {
+            let a = tool_args(call)?
+            let ext_id = agent.arg_str(a, "id")?
+            let limit = agent.arg_u64(a, "limit", store.EXT_UI_ERRORS_KEPT.to_u64())?.to_i64()
+            let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.ExtUiError>>(fx.db) { mut s =>
+                s.list_ext_ui_errors(ext_id, limit) ?? []
+            }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("errors")
+            w.value(rows)
+            w.end_object()
+            .Some(w.finish())
+        }
         _ => .None
     }
 }

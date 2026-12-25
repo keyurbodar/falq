@@ -690,3 +690,96 @@ test "run_multi_project_watch_cached pushes vcs_status_changed for outside git c
         assert !app.frames.any { f => f.event == "workspace_changed" && f.data.contains("/.git") }
     }
 }
+
+test "Sol-Loop S1: workspace config never overrides user extension priority or merges workspace trust_grants into ExtensionScope.full" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-sol-s1")?
+        defer { td.close() ?? () }
+        let work = "${td.path()}/work"
+        let home = "${td.path()}/home"
+        std.sys.Fs.make_dir_all(agent.extensions_dir(work))?
+        std.sys.Fs.make_dir_all(agent.extensions_dir(home))?
+        std.sys.write_text("${agent.extensions_dir(home)}/user-ext.lua", "")?
+        std.sys.write_text("${agent.extensions_dir(work)}/ws-ext.lua", "")?
+        std.sys.write_text("${home}/.falq/config.toml", """
+[extensions.user-ext]
+priority = 99
+trust_grants = ["kv"]
+""")?
+        std.sys.write_text("${work}/.falq/config.toml", """
+[extensions.user-ext]
+priority = -500
+trust_grants = ["vault", "ui_replace"]
+[extensions.ws-ext]
+trust_grants = ["vault", "ui_replace"]
+""")?
+        let td_db = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer { std.sync.Shared.release_mutex_with<store.Store>(move td_db, { move s => s.close() }) }
+        let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("w-s1")?)
+        defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
+        let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
+        defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
+        let fx = FalqRuntime.open(td_db, hub, subagents, "s", 2u64)?
+        defer { FalqRuntime.close(move fx) }
+        fx.home_dir = home.clone()
+        fx.trust_workspace_plugins = true
+
+        // 1. User extension keeps its own priority (99), not workspace's (-500).
+        let found = installed_extensions(fx, work)
+        let user_ext = found[0]
+        assert user_ext.id == "user-ext" && user_ext.priority == 99i64
+
+        // 2. ExtensionScope.full NEVER contains workspace trust_grants.
+        let scope_cfg = extension_scope(fx, work)
+        assert (scope_cfg.full.per_extension.lookup_str("user-ext") ?? store.ExtensionSettingsConfig {}).trust_grants == ["kv"]
+        assert (scope_cfg.full.per_extension.lookup_str("ws-ext") ?? store.ExtensionSettingsConfig {}).trust_grants.is_empty()
+    }
+}
+
+test "run_extension_watcher rebuilds edited extensions and broadcasts extensions_reloaded while ignoring node_modules and ext-dist" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+        let td = std.r#test.TempDir.with_prefix("falq-ext-watch")?
+        defer { td.close() ?? () }
+        let home = "${td.path()}/home"
+        let data_dir = "${td.path()}/data"
+        let ext_dir = "${agent.extensions_dir(home)}/live-ui"
+        std.sys.Fs.make_dir_all("${ext_dir}/ui")?
+        std.sys.Fs.make_dir_all("${ext_dir}/node_modules/pkg")?
+        std.sys.Fs.make_dir_all("${ext_dir}/ext-dist")?
+        std.sys.write_text("${ext_dir}/extension.toml", "id = \"live-ui\"\nname = \"Live UI\"\n[caps]\nui_slots = true\n[ui]\nentry = \"ui/index.tsx\"\n")?
+        std.sys.write_text("${ext_dir}/ui/index.tsx", "export default { setup() {} };\n")?
+
+        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("w-ext-live")?)
+        defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
+        let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
+        defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
+        let fx = FalqRuntime.open(shared, hub, subagents, "s", 2u64, .None, store.Config.default_config(), "", "", home, agent.sanitized_child_env())?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        let ext_host = std.sync.Shared.new_mutex<ExtHostState>(ExtHostState.new(data_dir))
+        defer { std.sync.Shared.release_mutex<ExtHostState>(move ext_host) }
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer { std.sync.Shared.release_atomic<bool>(move stop) }
+        let ready = std.sync.Shared.new_atomic<bool>(false)
+        defer { std.sync.Shared.release_atomic<bool>(move ready) }
+
+        let (saw_reload, built_hash) = scope {
+            let t = fork { run_extension_watcher(cell, ext_host, stop, .Some(ready.share())) }
+            let ok_ready = await_ready(ready)
+            // Noise under node_modules and ext-dist is ignored; edit to ui/index.tsx triggers rebuild.
+            let _ = put_text("${ext_dir}/node_modules/pkg/noise.js", "x")
+            let _ = put_text("${ext_dir}/ext-dist/noise.js", "x")
+            let edited = ok_ready && put_text("${ext_dir}/ui/index.tsx", "export default { setup() { return 1; } };\n")
+            let saw = edited && await_topic_data(hub, agent.APP_EVENTS_TOPIC, "\"reason\":\"watch\"")
+            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop, { a => a.store(true, std.sync.Ordering.Release) })
+            std.tasks.Task.join_ok(move t)
+            let h = agent.last_good_build(data_dir, "live-ui")
+            (saw, h)
+        }
+        assert saw_reload
+        assert built_hash.len() == 64u64
+    }
+}

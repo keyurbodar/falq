@@ -22,6 +22,7 @@ Package {
         Dep { name: "graph", source: .Blood }
         Dep { name: "tree_sitter", source: .Blood, caps: [.Random] }
         Dep { name: "pdf", source: .Blood }
+        Dep { name: "image", source: .Blood }
         Dep { name: "csv", source: .Blood }
         Dep { name: "md", source: .Blood }
         Dep { name: "mermaid", source: .Blood }

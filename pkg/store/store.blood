@@ -29,6 +29,7 @@ pub fn Store.open(path: str) -> Store needs { std.sys.Clock, std.sys.Fs } fails 
     converge_web_schema(mut db)?
     converge_v25_schema(mut db)?
     converge_orch_schema(mut db)?
+    converge_timeline_schema(mut db)?
     let tc = new_thread_cache()?
     Store { db: move db, thread_cache: move tc }
 }
@@ -41,6 +42,7 @@ pub fn Store.open_memory() -> Store needs { std.sys.Clock, std.sys.Fs } fails { 
     converge_web_schema(mut db)?
     converge_v25_schema(mut db)?
     converge_orch_schema(mut db)?
+    converge_timeline_schema(mut db)?
     let tc = new_thread_cache()?
     Store { db: move db, thread_cache: move tc }
 }
@@ -202,6 +204,8 @@ pub fn Store.delete_thread(mut s: Store, id: str) needs { std.sys.Fs } fails { b
         let _ = db.exec_params("DELETE FROM queued_messages WHERE thread_id = ?", params.view_of())?
         let _ = db.exec_params("DELETE FROM btw_turns WHERE thread_id = ?", params.view_of())?
         let _ = db.exec_params("DELETE FROM btw_topics WHERE thread_id = ?", params.view_of())?
+        let _ = db.exec_params("DELETE FROM turn_items WHERE thread_id = ?", params.view_of())?
+        let _ = db.exec_params("DELETE FROM pending_requests WHERE thread_id = ?", params.view_of())?
         let _ = db.exec_params("DELETE FROM subagents WHERE task_id = ?", params.view_of())?
         let _ = db.exec_params("DELETE FROM threads WHERE id = ?", params.view_of())?
     }?

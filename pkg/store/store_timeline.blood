@@ -263,9 +263,9 @@ pub fn Store.blob_reference_count(mut s: Store, blob_id: str) -> i64 needs { std
     }
     // `instr` with the quotes around the id matches whole ids only, and unlike `LIKE` has no wildcards.
     let quoted = std.json.encode(blob_id)
-    let params: Vec<bsqlite.OwnedVal> = [sql_text(quoted), sql_text(quoted)]
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(quoted), sql_text(quoted), sql_text(quoted)]
     let rs = s.db.query_params(
-        "SELECT (SELECT COUNT(*) FROM turn_items WHERE instr(attachment_ids_json, ?) > 0) + (SELECT COUNT(*) FROM session_events WHERE instr(attachment_ids_json, ?) > 0)",
+        "SELECT (SELECT COUNT(*) FROM turn_items WHERE instr(attachment_ids_json, ?) > 0) + (SELECT COUNT(*) FROM session_events WHERE instr(attachment_ids_json, ?) > 0) + (SELECT COUNT(*) FROM queued_messages WHERE instr(attachments_json, ?) > 0)",
         params.view_of(),
     )?
     val_int(rs.rows[0].vals[0])

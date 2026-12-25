@@ -268,6 +268,13 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
       return { project: found.project, root: found.project.cwd, base: found.path, folder: {} };
     }
     let checkout = checkouts.get(cwd);
+    if (checkout !== undefined) {
+      const current = store.project(checkout.project.id);
+      if (current === undefined || current.cwd !== checkout.project.cwd) {
+        checkouts.delete(cwd);
+        checkout = undefined;
+      }
+    }
     if (checkout === undefined) {
       const trees = yield* client.gitWorktrees(cwd).pipe(
         Effect.map(({ worktrees }) => worktrees.map(({ path }) => path)),
@@ -441,6 +448,13 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
     [ORCHESTRATION_V2_WS_METHODS.getThreadProjection]: (input) => projection(input.threadId),
     [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command) =>
       dispatchFalqCommand(context, command).pipe(
+        Effect.tap(() =>
+          Effect.sync(() => {
+            if (command.type === "thread.metadata.update" && command.worktreePath !== undefined) {
+              checkouts.clear();
+            }
+          }),
+        ),
         Effect.map(() => ({ sequence: store.nextSequence() })),
         Effect.mapError(
           (error) =>
@@ -454,6 +468,11 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
       ),
     [ORCHESTRATION_V2_WS_METHODS.launchThread]: (input) =>
       launchFalqThread(context, input).pipe(
+        Effect.tap(() =>
+          Effect.sync(() => {
+            if (input.workspaceStrategy.type === "worktree") checkouts.clear();
+          }),
+        ),
         Effect.flatMap(({ threadId, resumed }) =>
           projection(threadId).pipe(
             Effect.map((thread) => ({
@@ -519,6 +538,7 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
       const cwd = target.type === "project" ? store.project(target.projectId)?.cwd : target.path;
       if (cwd === undefined) return yield* falqRejection("Falq has no such project.");
       yield* moveFalqThread(context, threadId, cwd);
+      checkouts.clear();
       const row = store.thread(threadId);
       const projectId = row === undefined ? null : projectIdOf(store.projectOf(row));
       if (projectId === null) return yield* falqRejection(`Falq has no thread '${threadId}'.`);
@@ -633,6 +653,7 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
         };
         yield* client.createProject(project).pipe(Effect.mapError(fail));
         store.setProject(project);
+        checkouts.clear();
       } else if (isFolderProjectId(id)) {
         return yield* fail(
           falqRejection("This folder is not a Falq project. Add it as one to change it."),
@@ -640,6 +661,7 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
       } else if (mutation.type === "project.delete") {
         yield* client.deleteProject(id).pipe(Effect.mapError(fail));
         store.removeProject(id);
+        checkouts.clear();
       } else {
         const { title, workspaceRoot, defaultModelSelection } = mutation;
         if (
@@ -659,6 +681,7 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
           })
           .pipe(Effect.mapError(fail));
         if (project != null) store.setProject(project);
+        checkouts.clear();
       }
       const current = store.project(id) ?? before;
       return current === undefined
@@ -966,10 +989,14 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
         create: newRefName !== undefined,
         baseRef: newRefName === undefined ? undefined : (input.baseRefName ?? refName),
       });
+      checkouts.clear();
       return { worktree: { path, refName: branch } };
     }),
     [WS_METHODS.vcsRemoveWorktree]: (input) =>
-      client.gitRemoveWorktree(input.cwd, input.path, input.force === true).pipe(Effect.asVoid),
+      client.gitRemoveWorktree(input.cwd, input.path, input.force === true).pipe(
+        Effect.tap(() => Effect.sync(() => checkouts.clear())),
+        Effect.asVoid,
+      ),
     [WS_METHODS.gitRunStackedAction]: (input) =>
       Stream.unwrap(
         Effect.gen(function* () {

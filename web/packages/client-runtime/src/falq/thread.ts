@@ -892,6 +892,37 @@ export interface FalqThreadListener {
   readonly textDeltas: boolean;
 }
 
+export type FalqBtwEvent = Extract<FalqEvent, { readonly event: "btw_delta" | "btw_done" }>;
+
+/** Live state of one `/btw` side-question turn on a thread. */
+export interface FalqBtwTurnState {
+  readonly topicId: string;
+  readonly turnId: string;
+  readonly status: "streaming" | "complete" | "cancelled" | "error";
+  readonly answer: string;
+  readonly injectText: string;
+  readonly error: string;
+}
+
+/** Progress of setting up a thread's git worktree. */
+export interface FalqWorktreeSetupState {
+  readonly threadId: string;
+  readonly worktreePath: string;
+  readonly status: string;
+  readonly error: string;
+  readonly updatedAtMs: number;
+}
+
+const MAX_UNCLAIMED_EVENTS = 500;
+const MAX_BTW_TURNS = 200;
+
+const BTW_DONE_STATUS: Readonly<Record<string, FalqBtwTurnState["status"]>> = {
+  complete: "complete",
+  done: "complete",
+  cancelled: "cancelled",
+  error: "error",
+};
+
 export interface FalqThreadModelOptions {
   readonly thread: OrchestrationV2AppThread;
   readonly cwd: string;
@@ -904,6 +935,8 @@ export interface FalqThreadModelOptions {
   /** Events arrived for a turn this client was not told about. */
   readonly onUnknownTurn: () => void;
   readonly onSettled: (turnId: string) => void;
+  /** A `/btw` streaming delta or completion arrived on this thread. */
+  readonly onBtw?: (event: FalqBtwEvent, state: FalqBtwTurnState) => void;
 }
 
 export interface FalqThreadHistory {
@@ -931,6 +964,7 @@ export class FalqThreadModel {
   readonly #prompts = new Map<string, FalqPrompt>();
   /** Events of a running turn whose id is not known yet. */
   #unclaimed: ReadonlyArray<FalqEvent> = [];
+  #unknownTurnPending = false;
   #queue: ReadonlyArray<FalqQueuedMessage> = [];
   /** Whether someone asked for the follow-ups to wait. */
   #holdsQueue = false;
@@ -942,6 +976,10 @@ export class FalqThreadModel {
   #todos: ReadonlyArray<FalqTodo> = [];
   #subagents: ReadonlyArray<FalqSubagentState> = [];
   #steers: ReadonlyArray<OutgoingSteer> = [];
+  readonly #btwTurns = new Map<string, FalqBtwTurnState>();
+  readonly #btwListeners = new Set<(event: FalqBtwEvent, state: FalqBtwTurnState) => void>();
+  #worktreeSetup: FalqWorktreeSetupState | null = null;
+  readonly #worktreeSetupListeners = new Set<(state: FalqWorktreeSetupState) => void>();
 
   constructor(options: FalqThreadModelOptions) {
     this.#options = options;
@@ -1039,6 +1077,7 @@ export class FalqThreadModel {
     }
     this.#turns = next;
     this.#unclaimed = [];
+    this.#unknownTurnPending = false;
     this.#steers = [];
     this.loaded = true;
     for (const event of rest) this.#receive(event);
@@ -1053,6 +1092,7 @@ export class FalqThreadModel {
       if (event.event === "queue_updated") this.#queue = event.data.items;
       if (event.event === "queue_held") this.#holdsQueue = event.data.held;
       if (event.event === "todo_updated") this.#todos = event.data.todos;
+      if (event.event === "btw_delta" || event.event === "btw_done") this.#applyBtw(event);
     }
     this.#emitSnapshot();
   }
@@ -1062,10 +1102,80 @@ export class FalqThreadModel {
     if (event.event === "queue_updated") return this.#setQueue(event.data.items);
     if (event.event === "queue_held") return this.#holdQueue(event.data.held);
     if (event.event === "todo_updated") return this.#setTodos(event.data.todos);
+    if (event.event === "btw_delta" || event.event === "btw_done") return this.#applyBtw(event);
     if (!isFalqTurnEvent(event)) return;
     const before = this.#turns;
     this.#receive(event);
     this.#emitChanges(before);
+  }
+
+  /** Re-emits the thread projection after async attachment metadata arrives. */
+  refreshAttachments(): void {
+    if (this.loaded) this.#emitSnapshot();
+  }
+
+  /** Allows retrying `onUnknownTurn` after a transient lookup failure. */
+  clearUnknownTurnLookup(): void {
+    this.#unknownTurnPending = false;
+  }
+
+  btwTurn(turnId: string): FalqBtwTurnState | undefined {
+    return this.#btwTurns.get(turnId);
+  }
+
+  btwTurns(): ReadonlyArray<FalqBtwTurnState> {
+    return [...this.#btwTurns.values()];
+  }
+
+  listenBtw(listener: (event: FalqBtwEvent, state: FalqBtwTurnState) => void): () => void {
+    this.#btwListeners.add(listener);
+    return () => void this.#btwListeners.delete(listener);
+  }
+
+  get worktreeSetup(): FalqWorktreeSetupState | null {
+    return this.#worktreeSetup;
+  }
+
+  setWorktreeSetup(state: FalqWorktreeSetupState): void {
+    this.#worktreeSetup = state;
+    for (const listener of this.#worktreeSetupListeners) listener(state);
+  }
+
+  listenWorktreeSetup(listener: (state: FalqWorktreeSetupState) => void): () => void {
+    if (this.#worktreeSetup !== null) listener(this.#worktreeSetup);
+    this.#worktreeSetupListeners.add(listener);
+    return () => void this.#worktreeSetupListeners.delete(listener);
+  }
+
+  #applyBtw(event: FalqBtwEvent): void {
+    const { topic_id: topicId, turn_id: turnId } = event.data;
+    const previous = this.#btwTurns.get(turnId);
+    const state: FalqBtwTurnState =
+      event.event === "btw_delta"
+        ? {
+            topicId: topicId || previous?.topicId || "",
+            turnId,
+            status: "streaming",
+            answer: (previous?.answer ?? "") + event.data.delta,
+            injectText: previous?.injectText ?? "",
+            error: previous?.error ?? "",
+          }
+        : {
+            topicId: topicId || previous?.topicId || "",
+            turnId,
+            status: BTW_DONE_STATUS[event.data.status] ?? (event.data.error ? "error" : "complete"),
+            answer: event.data.answer || previous?.answer || "",
+            injectText: event.data.inject_text,
+            error: event.data.error,
+          };
+    this.#btwTurns.delete(turnId);
+    this.#btwTurns.set(turnId, state);
+    if (this.#btwTurns.size > MAX_BTW_TURNS) {
+      const oldest = this.#btwTurns.keys().next();
+      if (!oldest.done) this.#btwTurns.delete(oldest.value);
+    }
+    for (const listener of this.#btwListeners) listener(event, state);
+    this.#options.onBtw?.(event, state);
   }
 
   #receive(event: FalqEvent): void {
@@ -1110,9 +1220,13 @@ export class FalqThreadModel {
   }
 
   #claimLater(event: FalqEvent): void {
-    const asked = this.#unclaimed.length > 0;
-    this.#unclaimed = [...this.#unclaimed, event];
-    if (!asked) this.#options.onUnknownTurn();
+    const next = [...this.#unclaimed, event];
+    this.#unclaimed =
+      next.length > MAX_UNCLAIMED_EVENTS ? next.slice(next.length - MAX_UNCLAIMED_EVENTS) : next;
+    if (!this.#unknownTurnPending) {
+      this.#unknownTurnPending = true;
+      this.#options.onUnknownTurn();
+    }
   }
 
   /** Creates the turn when it is new, and gives it the events that arrived before its name did. */
@@ -1132,6 +1246,7 @@ export class FalqThreadModel {
     }
     const events = this.#unclaimed;
     this.#unclaimed = [];
+    this.#unknownTurnPending = false;
     this.#update(id, (turn) =>
       events.reduce((next, event) => applyFalqTurnEvent(next, event, nowMs), turn),
     );

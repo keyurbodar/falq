@@ -243,10 +243,25 @@ export const readFalqDiffSources = Effect.fnUntraced(function* (
 });
 
 const COMMITS_LISTED = 100;
+/** Fallback cap when Falq cannot resolve `baseRef` to a known commit or upstream count. */
+const UNBOUNDED_COMMITS_CAP = 20;
+
+const isCommitHashRef = (ref: string) => /^[0-9a-f]{7,40}$/i.test(ref);
+
+const matchesCommitHash = (commitHash: string, target: string): boolean => {
+  const lower = commitHash.toLowerCase();
+  const wanted = target.toLowerCase();
+  return (
+    lower === wanted ||
+    (wanted.length >= 7 && lower.startsWith(wanted)) ||
+    (lower.length >= 7 && wanted.startsWith(lower))
+  );
+};
 
 /**
- * The branch's own commits, newest first. Falq counts them only against the branch's upstream;
- * for another base this lists the latest ones and says there may be others.
+ * The branch's own commits, newest first. Bounds against `upstream_ref` when tracked,
+ * otherwise against `baseRef`'s commit hash (from a matching worktree head or SHA ref) or
+ * an empty diff, and caps the fallback so unrelated base-branch history is not dumped in full.
  */
 export const readFalqBranchCommits = Effect.fnUntraced(function* (
   client: FalqClient,
@@ -258,15 +273,47 @@ export const readFalqBranchCommits = Effect.fnUntraced(function* (
     { concurrency: 2 },
   );
   const base = baseRef ?? (yield* defaultBase(client, cwd)) ?? status?.upstream_ref;
-  const ahead =
-    status?.has_upstream === true && status.upstream_ref === base ? status.ahead : undefined;
+  const toItem = ({ hash, subject, date }: (typeof commits)[number]) => ({
+    sha: hash,
+    subject,
+    committedAt: date,
+  });
+  if (status?.has_upstream === true && status.upstream_ref === base) {
+    return {
+      commits: commits.slice(0, status.ahead).map(toItem),
+      truncated: status.ahead > commits.length,
+    };
+  }
+  if (base !== undefined) {
+    let baseSha: string | undefined = isCommitHashRef(base) ? base : undefined;
+    if (baseSha === undefined) {
+      const { worktrees } = yield* client
+        .gitWorktrees(cwd)
+        .pipe(Effect.orElseSucceed(() => ({ ok: false, worktrees: [], error: "" })));
+      const match = worktrees.find(
+        ({ branch }) => branch === base || branch === `refs/heads/${base}`,
+      );
+      if (match !== undefined && match.head !== "") baseSha = match.head;
+    }
+    if (baseSha !== undefined) {
+      const baseIndex = commits.findIndex(({ hash }) => matchesCommitHash(hash, baseSha));
+      if (baseIndex >= 0) {
+        return {
+          commits: commits.slice(0, baseIndex).map(toItem),
+          truncated: false,
+        };
+      }
+    }
+    const diff = yield* client
+      .gitDiff(cwd, { base_ref: base })
+      .pipe(Effect.orElseSucceed(() => null));
+    if (diff !== null && diff.patch.trim() === "") {
+      return { commits: [], truncated: false };
+    }
+  }
   return {
-    commits: commits.slice(0, ahead).map(({ hash, subject, date }) => ({
-      sha: hash,
-      subject,
-      committedAt: date,
-    })),
-    truncated: ahead === undefined || ahead > commits.length,
+    commits: commits.slice(0, UNBOUNDED_COMMITS_CAP).map(toItem),
+    truncated: true,
   };
 });
 

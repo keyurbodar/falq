@@ -25,7 +25,13 @@ import {
   isOpenRun,
 } from "./mapping.ts";
 import type { FalqCursor, FalqCursors } from "./socket.ts";
-import { type FalqSubagentState, FalqThreadModel } from "./thread.ts";
+import {
+  type FalqBtwEvent,
+  type FalqBtwTurnState,
+  type FalqSubagentState,
+  FalqThreadModel,
+  type FalqWorktreeSetupState,
+} from "./thread.ts";
 import {
   FALQ_APP_CHANNEL,
   type FalqBootstrap,
@@ -62,6 +68,64 @@ type Listener<Item> = (item: Item) => void;
 
 /** Idle thread histories kept so that going back to a thread is immediate. */
 const KEPT_THREADS = 8;
+/** Maximum entries kept in long-lived attachment and delivery caches. */
+export const MAX_CACHE_ENTRIES = 2_000;
+
+/** Bounded LRU map that evicts the least recently accessed entry when full. */
+export class LruMap<K, V> extends Map<K, V> {
+  readonly #maxSize: number;
+
+  constructor(maxSize: number = MAX_CACHE_ENTRIES) {
+    super();
+    this.#maxSize = Math.max(1, maxSize);
+  }
+
+  override get(key: K): V | undefined {
+    if (!super.has(key)) return undefined;
+    const value = super.get(key) as V;
+    super.delete(key);
+    super.set(key, value);
+    return value;
+  }
+
+  override set(key: K, value: V): this {
+    if (super.has(key)) super.delete(key);
+    super.set(key, value);
+    while (this.size > this.#maxSize) {
+      const oldest = this.keys().next();
+      if (oldest.done) break;
+      super.delete(oldest.value);
+    }
+    return this;
+  }
+}
+
+/** Bounded set that evicts the oldest entry when full. */
+export class BoundedSet<T> extends Set<T> {
+  readonly #maxSize: number;
+
+  constructor(maxSize: number = MAX_CACHE_ENTRIES) {
+    super();
+    this.#maxSize = Math.max(1, maxSize);
+  }
+
+  override add(value: T): this {
+    if (super.has(value)) super.delete(value);
+    super.add(value);
+    while (this.size > this.#maxSize) {
+      const oldest = this.values().next();
+      if (oldest.done) break;
+      super.delete(oldest.value);
+    }
+    return this;
+  }
+}
+
+export interface FalqBtwNotification {
+  readonly threadId: string;
+  readonly event: FalqBtwEvent;
+  readonly state: FalqBtwTurnState;
+}
 
 const TASK_STATUS: Readonly<Record<string, FalqSubagentState["status"]>> = {
   running: "running",
@@ -76,7 +140,9 @@ export class FalqStore {
   /** The epoch of the bootstrap this holds; empty until there is one to trust. */
   epoch = "";
   /** Files by blob id, which Falq's rows only name. */
-  readonly attachments = new Map<string, ChatAttachment>();
+  readonly attachments: Map<string, ChatAttachment> = new LruMap<string, ChatAttachment>(
+    MAX_CACHE_ENTRIES,
+  );
 
   readonly #now: () => number;
   readonly #projects = new Map<string, FalqProject>();
@@ -86,11 +152,15 @@ export class FalqStore {
   readonly #models = new Map<string, FalqThreadModel>();
   readonly #lineage = new Map<string, FalqLineage>();
   readonly #subagents = new Map<string, FalqSubagentState>();
+  readonly #worktreeSetups = new Map<string, FalqWorktreeSetupState>();
   /** The agent settings chosen for a thread, which Falq takes with a message and does not keep. */
   readonly #selections = new Map<string, ModelSelection>();
   readonly #eventListeners = new Set<Listener<FalqEvent>>();
   readonly #shellListeners = new Set<Listener<OrchestrationV2ShellStreamItem>>();
   readonly #configListeners = new Set<Listener<ServerConfigStreamEvent>>();
+  readonly #machineListeners = new Set<Listener<ReadonlyArray<FalqMachine>>>();
+  readonly #worktreeSetupListeners = new Set<Listener<FalqWorktreeSetupState>>();
+  readonly #btwListeners = new Set<Listener<FalqBtwNotification>>();
   #catalog: Pick<
     FalqBootstrap,
     "models" | "harnesses" | "commands" | "machines" | "server_time_ms"
@@ -170,6 +240,7 @@ export class FalqStore {
     for (const id of this.#models.keys()) this.#syncModel(id);
     this.#emitShell({ kind: "snapshot", snapshot: this.shellSnapshot() });
     this.#emitConfig();
+    this.#emitMachines();
   }
 
   applyEvent(event: FalqEvent, cursor: FalqCursor): void {
@@ -200,6 +271,57 @@ export class FalqStore {
           machine.id === id ? { ...machine, status } : machine,
         );
         this.#catalog = { ...this.#catalog, machines };
+        this.#emitMachines();
+        this.#emitConfig();
+        return;
+      }
+      case "worktree_setup": {
+        const { thread_id: threadId, worktree_path: worktreePath, status, error } = event.data;
+        const state: FalqWorktreeSetupState = {
+          threadId,
+          worktreePath,
+          status,
+          error,
+          updatedAtMs: this.#now(),
+        };
+        const key = threadId || worktreePath;
+        if (key !== "") this.#worktreeSetups.set(key, state);
+        if (threadId !== "") this.#models.get(threadId)?.setWorktreeSetup(state);
+        for (const listener of this.#worktreeSetupListeners) listener(state);
+        return;
+      }
+      case "btw_delta":
+      case "btw_done": {
+        const threadId = event.data.thread_id;
+        const model = threadId !== "" ? this.#models.get(threadId) : undefined;
+        if (model !== undefined) {
+          model.apply(event);
+          return;
+        }
+        const state: FalqBtwTurnState =
+          event.event === "btw_delta"
+            ? {
+                topicId: event.data.topic_id,
+                turnId: event.data.turn_id,
+                status: "streaming",
+                answer: event.data.delta,
+                injectText: "",
+                error: "",
+              }
+            : {
+                topicId: event.data.topic_id,
+                turnId: event.data.turn_id,
+                status:
+                  event.data.status === "cancelled"
+                    ? "cancelled"
+                    : event.data.status === "error" || event.data.error !== ""
+                      ? "error"
+                      : "complete",
+                answer: event.data.answer,
+                injectText: event.data.inject_text,
+                error: event.data.error,
+              };
+        this.#emitBtw(threadId, event, state);
         return;
       }
       case "subagent_started":
@@ -291,6 +413,7 @@ export class FalqStore {
     this.#visitedAt.delete(id);
     this.#lineage.delete(id);
     this.#selections.delete(id);
+    this.#worktreeSetups.delete(id);
     this.dropModel(id);
     this.#emitShell({
       kind: "thread.removed",
@@ -449,7 +572,10 @@ export class FalqStore {
       now: this.#now,
       onUnknownTurn: () => this.hooks.onUnknownTurn(id),
       onSettled: (turnId) => this.hooks.onTurnSettled(id, turnId),
+      onBtw: (event, state) => this.#emitBtw(id, event, state),
     });
+    const setup = this.#worktreeSetups.get(id);
+    if (setup !== undefined) model.setWorktreeSetup(setup);
     model.setSubagents(this.#tasksOf(id));
     this.#models.set(id, model);
     for (const [other, candidate] of this.#models) {
@@ -583,6 +709,30 @@ export class FalqStore {
     return this.#catalog.machines;
   }
 
+  listenMachines(listener: Listener<ReadonlyArray<FalqMachine>>): () => void {
+    listener(this.machines());
+    this.#machineListeners.add(listener);
+    return () => void this.#machineListeners.delete(listener);
+  }
+
+  worktreeSetup(threadId: string): FalqWorktreeSetupState | undefined {
+    return this.#worktreeSetups.get(threadId);
+  }
+
+  worktreeSetups(): ReadonlyArray<FalqWorktreeSetupState> {
+    return [...this.#worktreeSetups.values()];
+  }
+
+  listenWorktreeSetup(listener: Listener<FalqWorktreeSetupState>): () => void {
+    this.#worktreeSetupListeners.add(listener);
+    return () => void this.#worktreeSetupListeners.delete(listener);
+  }
+
+  listenBtw(listener: Listener<FalqBtwNotification>): () => void {
+    this.#btwListeners.add(listener);
+    return () => void this.#btwListeners.delete(listener);
+  }
+
   config(): ServerConfig {
     return falqServerConfig({
       descriptor: this.descriptor,
@@ -595,6 +745,18 @@ export class FalqStore {
     listener({ version: 1, type: "snapshot", config: this.config() });
     this.#configListeners.add(listener);
     return () => void this.#configListeners.delete(listener);
+  }
+
+  #emitMachines(): void {
+    if (this.#machineListeners.size === 0) return;
+    const machines = this.machines();
+    for (const listener of this.#machineListeners) listener(machines);
+  }
+
+  #emitBtw(threadId: string, event: FalqBtwEvent, state: FalqBtwTurnState): void {
+    if (this.#btwListeners.size === 0) return;
+    const notification: FalqBtwNotification = { threadId, event, state };
+    for (const listener of this.#btwListeners) listener(notification);
   }
 
   #emitConfig(): void {

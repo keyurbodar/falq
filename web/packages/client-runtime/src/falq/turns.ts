@@ -382,19 +382,20 @@ export function applyFalqTurnEvent(
       );
     case "tool_finished": {
       const { call_id, blocked, output } = event.data;
-      return withParts(
-        endWaiting(
-          updateTool(turn.parts, call_id, (tool) => ({
-            ...tool,
-            output: output === "" ? tool.output : output,
-            state: blocked ? "failed" : "completed",
-            endedAtMs: atMs,
-          })),
-          call_id,
-          blocked ? "declined" : "resolved",
-          atMs,
-        ),
-      );
+      const withTool = updateTool(turn.parts, call_id, (tool) => ({
+        ...tool,
+        output: output === "" || tool.output.length > output.length ? tool.output : output,
+        state: blocked ? "failed" : "completed",
+        endedAtMs: atMs,
+      }));
+      const withAnswers = blocked
+        ? withTool
+        : withTool.map((part) =>
+            part.kind === "question" && part.callId === call_id && part.answers === null
+              ? { ...part, answers: parseQuestionAnswers(output) }
+              : part,
+          );
+      return withParts(endWaiting(withAnswers, call_id, blocked ? "declined" : "resolved", atMs));
     }
     case "confirm_requested":
       return withParts(
@@ -482,6 +483,12 @@ const SECRET_TOOL = "ask_secret";
 
 export const FALQ_QUESTION_ID = "answer";
 
+/** Parses JSON multi-field form answers into a structured map, or wraps plain text under `answer`. */
+function parseQuestionAnswers(output: string): Readonly<Record<string, unknown>> {
+  const parsed = readJsonRecord(output);
+  return Object.keys(parsed).length > 0 ? parsed : { [FALQ_QUESTION_ID]: output };
+}
+
 /** The card `tool` was, now that its result says how the user answered it. */
 function answeredCard(tool: ToolPart): FalqTurnPart {
   const args = readJsonRecord(tool.args);
@@ -506,7 +513,7 @@ function answeredCard(tool: ToolPart): FalqTurnPart {
     options: Array.isArray(args.options)
       ? args.options.filter((option): option is string => typeof option === "string")
       : [],
-    answers: { [FALQ_QUESTION_ID]: tool.output },
+    answers: parseQuestionAnswers(tool.output),
     state: "resolved",
     atMs,
     endedAtMs,

@@ -286,6 +286,40 @@ describe("FalqClient", () => {
     }),
   );
 
+  it.effect("reads btw rejection errors from result.error as well as top-level error", () =>
+    Effect.gen(function* () {
+      const { server, client } = setup();
+      server.on("POST /api/v1/threads/t1/btw", () => ({
+        ok: false,
+        topic_id: "b1",
+        turn_id: "x",
+        result: {
+          answer: "",
+          inject_text: "",
+          status: "error",
+          error: "side chat model unavailable",
+        },
+      }));
+      expect(yield* Effect.flip(client.askBtw("t1", { question: "why?" }))).toMatchObject({
+        status: 200,
+        code: "rejected",
+        message: "side chat model unavailable",
+      });
+
+      server.on("POST /api/v1/threads/t1/btw", () => ({
+        ok: false,
+        topic_id: "b1",
+        turn_id: "x",
+        error: "top-level btw failure",
+      }));
+      expect(yield* Effect.flip(client.askBtw("t1", { question: "why?" }))).toMatchObject({
+        status: 200,
+        code: "rejected",
+        message: "top-level btw failure",
+      });
+    }),
+  );
+
   it.effect("says so when this version of Falq lacks an endpoint", () =>
     Effect.gen(function* () {
       const { server, client } = setup();

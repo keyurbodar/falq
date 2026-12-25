@@ -5,6 +5,7 @@
  */
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import * as SchemaGetter from "effect/SchemaGetter";
 
 const text = (fallback = "") =>
   Schema.String.pipe(Schema.withDecodingDefault(Effect.succeed(fallback)));
@@ -273,13 +274,38 @@ export const FalqMergeBackReply = Schema.Struct({
   error: text(),
 });
 
-/** An aside asked with `/btw`, answered beside the thread's own turns. */
-export const FalqBtwReply = Schema.Struct({
+/** The result payload inside Blood's `BtwReply` (`apps/falq/side_chat.blood`). */
+export const FalqBtwResult = Schema.Struct({
+  answer: text(),
+  inject_text: text(),
+  status: text(),
+  error: text(),
+  input_tokens: int(),
+  output_tokens: int(),
+  cached_input_tokens: int(),
+  tool_calls: int(),
+});
+export type FalqBtwResult = typeof FalqBtwResult.Type;
+
+const FalqBtwReplyWire = Schema.Struct({
   ok: Schema.Boolean,
   topic_id: text(),
   turn_id: text(),
+  result: Schema.optionalKey(Schema.NullOr(FalqBtwResult)),
   error: text(),
 });
+
+/** An aside asked with `/btw`, answered beside the thread's own turns. */
+export const FalqBtwReply = FalqBtwReplyWire.pipe(
+  Schema.decodeTo(Schema.toType(FalqBtwReplyWire), {
+    decode: SchemaGetter.transform((reply) => ({
+      ...reply,
+      error: reply.error || reply.result?.error || "",
+    })),
+    encode: SchemaGetter.passthrough(),
+  }),
+);
+export type FalqBtwReply = typeof FalqBtwReply.Type;
 export const FalqBtwTopics = Schema.Struct({
   topics: list(
     Schema.Struct({

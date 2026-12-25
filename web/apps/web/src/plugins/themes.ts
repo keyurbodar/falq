@@ -110,7 +110,9 @@ export function compileThemeCss(theme: FalqTheme): string {
     const declarations = Object.entries(theme[variant] ?? {});
     if (declarations.length === 0) return [];
     const body = declarations.map(([name, value]) => `    --${name}: ${value};`).join("\n");
-    return `  ${VARIANTS[variant]} {\n${body}\n  }`;
+    const root = VARIANTS[variant];
+    // The sidebar declares its own copy of the palette, so a theme has to reach it as well.
+    return [`  ${root} {\n${body}\n  }`, `  ${root} [data-app-sidebar] {\n${body}\n  }`];
   });
   return `${LAYER_ORDER_CSS}\n@layer falq-theme {\n${rules.join("\n")}\n}\n`;
 }

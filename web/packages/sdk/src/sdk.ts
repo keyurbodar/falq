@@ -18,6 +18,7 @@ import type {
 } from "./models.ts";
 import type { Slot, SlotContributionMap, SlotId } from "./slots.ts";
 import type { Token } from "./tokens.ts";
+import type { FalqUi } from "./ui.ts";
 
 /** Undoes one registration. Hot-swap and unload undo all of an extension's by themselves. */
 export type Disposer = () => void;
@@ -229,6 +230,9 @@ export interface FalqPluginSdk {
   readonly use: UseTopic;
   readonly commands: CommandRunner;
   readonly pageSlot: CreatePageSlot;
+
+  /** Falq's own buttons, dialogs and so on. */
+  readonly ui: FalqUi;
 
   readonly Portal: ComponentType<PortalProps>;
   readonly useAnchoredPosition: (

@@ -5,6 +5,7 @@ import { GlobalVoiceInputIndicator } from "../components/chat/GlobalVoiceInputIn
 import { resolveThreadRouteTarget } from "../threadRoutes";
 import { retainThreadFindForRoute } from "../components/chat/threadFindStore";
 import { ThreadLinkPrompt } from "../components/promptLinks/ThreadLinkPrompt";
+import { WorkspaceLayoutOutlet } from "../plugins/workspacePanes";
 import { useThreadRouteTarget } from "../hooks/useThreadRouteTarget";
 
 function ChatRouteLayout() {
@@ -13,7 +14,9 @@ function ChatRouteLayout() {
   return (
     <>
       {target?.kind === "server" ? <ThreadLinkPrompt threadRef={target.threadRef} /> : null}
-      {target ? <ThreadRouteView target={target} /> : <Outlet />}
+      <WorkspaceLayoutOutlet>
+        {target ? <ThreadRouteView target={target} /> : <Outlet />}
+      </WorkspaceLayoutOutlet>
       <GlobalVoiceInputIndicator />
     </>
   );

@@ -18,6 +18,7 @@ import { createPageSlot, type PageSlotStore } from "./pageSlots";
 import { type ExtensionRegistrations, rejectSealedCommand } from "./registry";
 import type { TopicStore } from "./topics";
 import type { ExtensionTransport } from "./transport";
+import { pluginUi } from "./ui";
 
 export interface SdkServices {
   readonly transport: ExtensionTransport;
@@ -111,6 +112,8 @@ export function createPluginSdk(
     }),
     pageSlot: <Value extends JsonValue>(key: string, initial: Value) =>
       createPageSlot(pageSlots, extId, key, initial),
+
+    ui: pluginUi,
 
     Portal,
     useAnchoredPosition,

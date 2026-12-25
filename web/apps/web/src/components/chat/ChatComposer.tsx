@@ -315,6 +315,11 @@ import { observeResize } from "~/lib/observeResize";
 
 const isEnvironmentRequestInvalidError = Schema.is(EnvironmentRequestInvalidError);
 import { toastManager } from "../ui/toast";
+import { Slots, Tokens } from "@falq/sdk";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { useExtensionCommands } from "../../plugins/composerExtensions";
+import { publicTargetId, publicThreadId } from "../../plugins/hostModels";
+import { HostOutlet, HostSlot } from "../../plugins/hostOutlets";
 
 import { ArrowRightIcon, BuildingIcon, PlayIcon, ReplyIcon } from "lucide-react";
 import { useNavigate } from "@tanstack/react-router";
@@ -485,6 +490,8 @@ export interface ChatComposerHandle {
     detectTrigger?: boolean;
   }) => void;
   addTerminalContext: (selection: TerminalContextSelection) => void;
+  /** Puts `text` in place of what is typed, without taking the focus. */
+  replaceDraft: (text: string) => void;
   getSendContext: () => {
     answeringPendingUserInput: boolean;
     prompt: string;
@@ -1546,6 +1553,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     composerPreviewAnnotations.length === 0 &&
     composerReviewComments.length === 0;
   const linkedEnvironments = useLinkedEnvironments(environmentId);
+  const extensionCommands = useExtensionCommands();
+  const extensionThreadId =
+    routeKind === "draft" && draftId !== null
+      ? publicTargetId({ kind: "draft", draftId })
+      : publicThreadId(routeThreadRef);
   const {
     items: composerMenuItems,
     isLoading: isComposerMenuLoading,
@@ -1576,6 +1588,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     showSkillsInSlashMenu: settings.showSkillsInSlashMenu,
     workspaceSkillsScanning,
     questionAttachmentTarget,
+    extensionCommands: questionAttachmentTarget === null ? extensionCommands.items : [],
+    publicThreadId: extensionThreadId,
     modelMentions: { instanceEntries: providerInstanceEntries, modelOptionsByInstance },
   });
 
@@ -2635,6 +2649,41 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         setComposerHighlightedItemId(null);
     },
   );
+  /** Runs the extension command the draft invokes. False when it invokes none. */
+  const runExtensionCommand = (): boolean => {
+    if (activePendingProgress || isEditingQueuedMessage) return false;
+    const invoked = promptRef.current;
+    const command = extensionCommands.parse(invoked);
+    if (command === null) return false;
+    const targetKey = attachmentTargetKey;
+    applyPromptReplacement(0, invoked.length, "");
+    // The draft may have moved on while the command ran: its answer goes to an empty one only.
+    const answer = (text: string) => {
+      if (
+        composerMountedRef.current &&
+        attachmentTargetKeyRef.current === targetKey &&
+        promptRef.current === ""
+      ) {
+        applyPromptReplacementStable(0, 0, text);
+      }
+    };
+    void extensionCommands
+      .run(command.entry, { threadId: extensionThreadId, args: command.args })
+      .then(
+        (text) => {
+          if (text !== null) answer(text);
+        },
+        (error: unknown) => {
+          answer(invoked);
+          toastManager.add({
+            type: "error",
+            title: gt`Unable to run command`,
+            description: thrownErrorMessage(error, m) ?? gt`An unexpected error occurred.`,
+          });
+        },
+      );
+    return true;
+  };
   const onSelectComposerItem = (item: ComposerCommandItem) => {
     if (speechInput.freezesEditor || composerSelectLockRef.current) return;
     composerSelectLockRef.current = true;
@@ -2657,6 +2706,33 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       if (applied) {
         setComposerHighlightedItemId(null);
       }
+      return;
+    }
+    if (item.type === "extension-mention") {
+      const replacement = `${item.insertText} `;
+      const replacementRangeEnd = extendReplacementRangeForTrailingSpace(
+        snapshot.value,
+        trigger.rangeEnd,
+        replacement,
+      );
+      const applied = applyPromptReplacement(trigger.rangeStart, replacementRangeEnd, replacement, {
+        expectedText: snapshot.value.slice(trigger.rangeStart, replacementRangeEnd),
+      });
+      if (applied) setComposerHighlightedItemId(null);
+      return;
+    }
+    if (item.type === "extension-command") {
+      const rest = snapshot.value.slice(trigger.rangeEnd);
+      const runsNow = !item.takesArguments || rest.trim() !== "";
+      const applied = applyPromptReplacement(
+        trigger.rangeStart,
+        trigger.rangeEnd,
+        `/${item.name}${rest.startsWith(" ") ? "" : " "}`,
+        { expectedText: snapshot.value.slice(trigger.rangeStart, trigger.rangeEnd) },
+      );
+      if (!applied) return;
+      setComposerHighlightedItemId(null);
+      if (runsNow) runExtensionCommand();
       return;
     }
     if (item.type === "slash-command") {
@@ -3095,6 +3171,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       countPreparingComposerImages(attachmentTargetKey) === 0 &&
       onSteerNextQueuedMessage()
     ) {
+      return true;
+    }
+    if (runExtensionCommand()) {
+      event?.preventDefault();
       return true;
     }
     // An empty draft has nothing to send; Enter does what the Resume thread button does.
@@ -4755,6 +4835,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             : null,
         );
       },
+      replaceDraft: (text: string) => {
+        applyPromptReplacementStable(0, promptRef.current.length, text, {
+          focusEditorAfterReplace: false,
+        });
+      },
       addTerminalContext: (selection: TerminalContextSelection) => {
         if (speechInput.freezesEditor || !activeThread) return;
         // Only a pasted terminal chip can join an answer; a direct selection waits for the question.
@@ -4993,6 +5078,17 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     : shortcutLabelForCommand(keybindings, "thread.stop", {
         context: { composerEmpty: true, turnRunning: true },
       });
+  const isRunActive = (phase === "running" || phase === "connecting") && !draftRunsLocally;
+  const setExtensionDraft = (text: string) => {
+    applyPromptReplacementStable(0, promptRef.current.length, text, {
+      focusEditorAfterReplace: false,
+    });
+  };
+  const composerSlotModel = () => ({
+    threadId: extensionThreadId,
+    draft: activePendingProgress ? activePendingProgress.customAnswer : prompt,
+    setDraft: setExtensionDraft,
+  });
   const composerForm = (
     <form
       ref={composerFormRef}
@@ -5447,99 +5543,116 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             // A model download reports in this footer, and its failure opens the setup dialog from it.
             speechDownload === null &&
             !speechInput.setup.open ? null : (
-              <div
-                data-chat-composer-footer="true"
-                className={cn(
-                  "flex min-w-0 flex-nowrap items-center overflow-visible px-2 pb-2",
-                  pendingUserInputs.length > 0 && "pt-2",
-                  showMobilePendingAnswerActions &&
-                    keys.length === 0 &&
-                    speechInput.state.phase === "idle" &&
-                    "hidden sm:flex",
-                )}
+              <HostOutlet
+                token={Tokens.ChatComposerFooter}
+                model={() => ({
+                  threadId: extensionThreadId,
+                  model: selectedModel,
+                  running: isRunActive,
+                })}
               >
-                {composerAttachButton ? <div className="me-2">{composerAttachButton}</div> : null}
-                {keys.length > 0 ? (
-                  <Button
-                    type="button"
-                    size="xs"
-                    disabled={duplicateNames || !canStorePastedSecrets || savingKeys}
-                    onClick={() => secureKeysStable()}
-                  >
-                    {keys.length === 1
-                      ? gt`Secure key`
-                      : gt`Secure all (${{ count: keys.length }})`}
-                  </Button>
-                ) : null}
-                <div
-                  data-chat-composer-actions="right"
-                  data-chat-composer-transition-actions="true"
-                  data-chat-composer-primary-actions-compact={
-                    isComposerPrimaryActionsCompact ? "true" : "false"
-                  }
-                  className="relative flex min-w-0 flex-1 flex-nowrap items-center justify-end gap-2"
-                >
+                {() => (
                   <div
-                    ref={attachExpandedComposerControls}
-                    data-chat-composer-controls="footer"
-                    data-chat-composer-footer-controls="true"
-                    className={cn("relative flex min-w-0 flex-1 items-center justify-end gap-0.5")}
+                    data-chat-composer-footer="true"
+                    className={cn(
+                      "flex min-w-0 flex-nowrap items-center overflow-visible px-2 pb-2",
+                      pendingUserInputs.length > 0 && "pt-2",
+                      showMobilePendingAnswerActions &&
+                        keys.length === 0 &&
+                        speechInput.state.phase === "idle" &&
+                        "hidden sm:flex",
+                    )}
                   >
-                    {composerControls}
+                    {composerAttachButton ? (
+                      <div className="me-2">{composerAttachButton}</div>
+                    ) : null}
+                    <HostSlot slot={Slots.ComposerControls} model={composerSlotModel} />
+                    {keys.length > 0 ? (
+                      <Button
+                        type="button"
+                        size="xs"
+                        disabled={duplicateNames || !canStorePastedSecrets || savingKeys}
+                        onClick={() => secureKeysStable()}
+                      >
+                        {keys.length === 1
+                          ? gt`Secure key`
+                          : gt`Secure all (${{ count: keys.length }})`}
+                      </Button>
+                    ) : null}
+                    <div
+                      data-chat-composer-actions="right"
+                      data-chat-composer-transition-actions="true"
+                      data-chat-composer-primary-actions-compact={
+                        isComposerPrimaryActionsCompact ? "true" : "false"
+                      }
+                      className="relative flex min-w-0 flex-1 flex-nowrap items-center justify-end gap-2"
+                    >
+                      <div
+                        ref={attachExpandedComposerControls}
+                        data-chat-composer-controls="footer"
+                        data-chat-composer-footer-controls="true"
+                        className={cn(
+                          "relative flex min-w-0 flex-1 items-center justify-end gap-0.5",
+                        )}
+                      >
+                        {composerControls}
+                      </div>
+                      <ComposerFooterPrimaryActions
+                        // Stop state belongs to one thread; the composer stays mounted across threads.
+                        key={`${environmentId}:${activeThreadId ?? "new"}`}
+                        compact={isComposerPrimaryActionsCompact}
+                        canOperateThread={canOperateThread}
+                        pendingAction={pendingPrimaryAction}
+                        isRunning={isRunActive}
+                        canInterrupt={canInterrupt}
+                        runId={activeThread?.runtime?.activeRunId ?? null}
+                        followUpBehavior={followUpBehavior}
+                        canSteer={canSteer}
+                        alternateShortcutLabel={alternateSendShortcutLabel}
+                        stopShortcutLabel={stopShortcutLabel}
+                        voiceInputActive={voiceInputActive}
+                        isSendBusy={isSendBusy}
+                        isSendHeld={composerSendHeld}
+                        sendDisabledReason={primaryActionSendDisabledReason}
+                        isEnvironmentUnavailable={primaryActionEnvironmentUnavailable}
+                        isPreparingWorktree={isPreparingWorktree}
+                        hasSendableContent={hasMessageToSend || voiceInputActive}
+                        canResume={showResumeAction}
+                        preserveComposerFocusOnPointerDown={isMobileViewport}
+                        isEditingQueuedMessage={isEditingQueuedMessage}
+                        onSubmitMessage={handleSubmitMessageStable}
+                        onResume={onResume}
+                        onPreviousPendingQuestion={onPreviousActivePendingUserInputQuestion}
+                        onInterrupt={handleInterruptPrimaryActionStable}
+                        stopRef={footerStopRef}
+                        compactBeforeSendTokens={props.resumeCompactionTokens}
+                        hideCompactToggle={false}
+                        keepFullHistory={props.keepFullHistory}
+                        onToggleKeepFullHistory={props.onToggleKeepFullHistory}
+                      >
+                        {speechControls}
+                        <VoiceInputSetup
+                          environmentId={speechInput.transcriptionEnvironmentId}
+                          open={speechInput.setup.open}
+                          step={speechInput.setup.step}
+                          status={speechInput.status}
+                          model={speechInput.setup.model}
+                          language={speechInput.setup.language}
+                          downloading={speechInput.setup.downloading}
+                          error={speechInput.setup.error}
+                          onOpenChange={speechInput.setup.setOpen}
+                          onRetryCatalog={speechInput.setup.retryCatalog}
+                          onDownload={downloadSpeechModel}
+                          onCancelDownload={cancelSpeechModelDownload}
+                          onStartRecording={startSetupRecording}
+                        />
+                      </ComposerFooterPrimaryActions>
+                    </div>
                   </div>
-                  <ComposerFooterPrimaryActions
-                    // Stop state belongs to one thread; the composer stays mounted across threads.
-                    key={`${environmentId}:${activeThreadId ?? "new"}`}
-                    compact={isComposerPrimaryActionsCompact}
-                    canOperateThread={canOperateThread}
-                    pendingAction={pendingPrimaryAction}
-                    isRunning={(phase === "running" || phase === "connecting") && !draftRunsLocally}
-                    canInterrupt={canInterrupt}
-                    runId={activeThread?.runtime?.activeRunId ?? null}
-                    followUpBehavior={followUpBehavior}
-                    canSteer={canSteer}
-                    alternateShortcutLabel={alternateSendShortcutLabel}
-                    stopShortcutLabel={stopShortcutLabel}
-                    voiceInputActive={voiceInputActive}
-                    isSendBusy={isSendBusy}
-                    isSendHeld={composerSendHeld}
-                    sendDisabledReason={primaryActionSendDisabledReason}
-                    isEnvironmentUnavailable={primaryActionEnvironmentUnavailable}
-                    isPreparingWorktree={isPreparingWorktree}
-                    hasSendableContent={hasMessageToSend || voiceInputActive}
-                    canResume={showResumeAction}
-                    preserveComposerFocusOnPointerDown={isMobileViewport}
-                    isEditingQueuedMessage={isEditingQueuedMessage}
-                    onSubmitMessage={handleSubmitMessageStable}
-                    onResume={onResume}
-                    onPreviousPendingQuestion={onPreviousActivePendingUserInputQuestion}
-                    onInterrupt={handleInterruptPrimaryActionStable}
-                    stopRef={footerStopRef}
-                    compactBeforeSendTokens={props.resumeCompactionTokens}
-                    hideCompactToggle={false}
-                    keepFullHistory={props.keepFullHistory}
-                    onToggleKeepFullHistory={props.onToggleKeepFullHistory}
-                  >
-                    {speechControls}
-                    <VoiceInputSetup
-                      environmentId={speechInput.transcriptionEnvironmentId}
-                      open={speechInput.setup.open}
-                      step={speechInput.setup.step}
-                      status={speechInput.status}
-                      model={speechInput.setup.model}
-                      language={speechInput.setup.language}
-                      downloading={speechInput.setup.downloading}
-                      error={speechInput.setup.error}
-                      onOpenChange={speechInput.setup.setOpen}
-                      onRetryCatalog={speechInput.setup.retryCatalog}
-                      onDownload={downloadSpeechModel}
-                      onCancelDownload={cancelSpeechModelDownload}
-                      onStartRecording={startSetupRecording}
-                    />
-                  </ComposerFooterPrimaryActions>
-                </div>
-              </div>
+                )}
+              </HostOutlet>
             )}
+            <HostSlot slot={Slots.ComposerFooter} model={composerSlotModel} />
             {showInlineRestingControls ? (
               <div className="h-8">
                 <div
@@ -5568,7 +5681,19 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   );
   return (
     <>
-      {composerForm}
+      <HostOutlet
+        token={Tokens.ChatComposer}
+        model={() => ({
+          ...composerSlotModel(),
+          submit: () => void submitComposerStable(),
+          stop: handleInterruptPrimaryActionStable,
+          running: isRunActive,
+          disabled: submissionBlocked,
+        })}
+      >
+        {() => composerForm}
+      </HostOutlet>
+      <HostSlot slot={Slots.ComposerBelow} model={composerSlotModel} />
       {addingSecret ? (
         <AddSecretDialog
           environmentId={environmentId}

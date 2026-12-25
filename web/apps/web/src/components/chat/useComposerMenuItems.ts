@@ -52,6 +52,7 @@ import {
   slashCommandItemsForPromptPosition,
 } from "./composerSlashCommandSearch";
 import { threadOpens } from "~/state/threadOpens";
+import { type ExtensionCommandItem, useExtensionMentions } from "~/plugins/composerExtensions";
 
 const COMPOSER_PULL_REQUEST_LIST_LIMIT = 99;
 const COMPOSER_PULL_REQUEST_RESULT_LIMIT = 12;
@@ -89,6 +90,8 @@ export function useComposerMenuItems({
   workspaceSkillsScanning,
   questionAttachmentTarget,
   modelMentions,
+  extensionCommands,
+  publicThreadId,
 }: {
   readonly composerTrigger: ComposerTrigger | null;
   readonly environmentId: EnvironmentId;
@@ -111,6 +114,9 @@ export function useComposerMenuItems({
   readonly showSkillsInSlashMenu: boolean;
   readonly workspaceSkillsScanning: boolean;
   readonly questionAttachmentTarget: DraftId | null;
+  readonly extensionCommands: readonly ExtensionCommandItem[];
+  /** The thread's id as extensions know it. */
+  readonly publicThreadId: string | null;
   readonly modelMentions: {
     readonly instanceEntries: ReadonlyArray<ProviderInstanceEntry>;
     readonly modelOptionsByInstance: ReadonlyMap<ProviderInstanceId, ReadonlyArray<ModelEsque>>;
@@ -219,7 +225,9 @@ export function useComposerMenuItems({
     machine: environmentMachines.get(identity.environmentId) ?? ("server" as const),
   }));
 
-  const items = ((): ComposerCommandItem[] => {
+  const extensionMentions = useExtensionMentions(composerTrigger, publicThreadId);
+
+  const ownItems = ((): ComposerCommandItem[] => {
     if (!composerTrigger) return [];
     if (composerTrigger.kind === "path") {
       return [
@@ -372,7 +380,12 @@ export function useComposerMenuItems({
           (item.command.name !== "clear" || !freshSessionAvailable),
       );
       const slashCommandItems = slashCommandItemsForPromptPosition(
-        [...builtInSlashCommandItems, ...visibleProviderSlashCommandItems, ...skillItems],
+        [
+          ...builtInSlashCommandItems,
+          ...extensionCommands,
+          ...visibleProviderSlashCommandItems,
+          ...skillItems,
+        ],
         slashCommandAtPromptStart,
       );
       return dedupeSlashMenuItems(searchSlashCommandItems(slashCommandItems, query));
@@ -461,7 +474,10 @@ export function useComposerMenuItems({
     }
     return [];
   })();
+  const items =
+    extensionMentions.items.length === 0 ? ownItems : [...extensionMentions.items, ...ownItems];
   const isLoading =
+    extensionMentions.isLoading ||
     (composerTriggerKind === "path" && workspaceEntries.isPending) ||
     ((composerTriggerKind === "skill" || composerTriggerKind === "slash-command") &&
       workspaceSkillsScanning) ||

@@ -1,4 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
+import { SidebarOutlet, StatusBarOutlet } from "~/plugins/shellOutlets";
 import { useGT } from "gt-react";
 import * as Schema from "effect/Schema";
 import {
@@ -449,13 +450,16 @@ export function AppSidebarLayout({ children }: { children: ReactNode }) {
           }}
           style={windowControlsInsetStyle}
         >
-          <ThreadSidebar routeReveal={sidebarRouteReveal} />
+          <SidebarOutlet>
+            <ThreadSidebar routeReveal={sidebarRouteReveal} />
+          </SidebarOutlet>
           <SidebarRail onDoubleClick={resetSidebarWidth} />
         </Sidebar>
         {children}
         <BackgroundThreadAnnouncer />
         <RecentThreadSwitcher />
         <SidebarControl />
+        <StatusBarOutlet />
         {isElectron ? <HistorySwipeNavigation /> : null}
       </SidebarProvider>
     </PanelAnimationSuppressionProvider>

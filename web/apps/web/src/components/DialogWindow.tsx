@@ -2,7 +2,7 @@ import { Fragment, type ReactNode, useEffect, useEffectEvent, useState } from "r
 
 import { OwnerWindowContext } from "../lib/ownerWindow";
 import { useThreadPopoutStore, useWorkingThreadPopout } from "../threadPopoutStore";
-import { PortalContainerContext } from "./ui/portal-container";
+import { PortalContainerContext, usePortalContainer } from "./ui/portal-container";
 
 /**
  * A dialog hosted once at the root opens in the window the user is working in, and stays there
@@ -16,6 +16,7 @@ export function DialogWindow(props: {
   readonly children: ReactNode;
 }) {
   const { open = true } = props;
+  const inherited = usePortalContainer();
   const working = useWorkingThreadPopout();
   // The window of the latest opening; `popout` is undefined for the main window.
   const [pin, setPin] = useState({ open, popout: working, windowsClosed: 0 });
@@ -44,7 +45,7 @@ export function DialogWindow(props: {
 
   return (
     <OwnerWindowContext value={popout?.window ?? null}>
-      <PortalContainerContext value={popout?.popups}>
+      <PortalContainerContext value={popout?.popups ?? inherited}>
         <Fragment key={pin.windowsClosed}>{props.children}</Fragment>
       </PortalContainerContext>
     </OwnerWindowContext>

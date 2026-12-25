@@ -13,6 +13,8 @@ import { ComposerHandleContext } from "../composerHandleContext";
 import { OwnerWindowContext } from "../lib/ownerWindow";
 import { moveWorkspaceFocus, startWorkspaceFocusIn } from "../lib/workspaceFocus";
 import { usePanelAnimationSettings } from "../panelAnimations";
+import { appPluginRuntime } from "../plugins/appRuntime";
+import { TopLayerDialogs } from "../plugins/sealedHosts";
 import type { AppRouter } from "../router";
 import {
   type CommandHandlers,
@@ -147,6 +149,8 @@ function ThreadPopoutWindow({ popout }: { readonly popout: ThreadPopout }) {
   }, [gone, threadRef]);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- starts the pop-out window's key scopes and area focus, and stops them when it closes
   useEffect(() => startPopoutWindow(popout.window), [popout.window]);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- listens for extensions' keys and errors in the native window until it closes
+  useEffect(() => appPluginRuntime().attach(popout.window), [popout.window]);
   const panelAnimations = usePanelAnimationSettings();
   const broadcasting = useBroadcastMode(popout.window);
   const composerRef = useRef<ChatComposerHandle | null>(null);
@@ -163,7 +167,9 @@ function ThreadPopoutWindow({ popout }: { readonly popout: ThreadPopout }) {
       <RouterContextProvider router={popoutRouter}>
         <OwnerWindowContext value={popout.window}>
           <PortalContainerContext value={popout.popups}>
-            <ConfirmDialogHost />
+            <TopLayerDialogs>
+              <ConfirmDialogHost />
+            </TopLayerDialogs>
             <SharedTooltipProvider>
               <ComposerHandleContext value={composerRef}>
                 <ChatView

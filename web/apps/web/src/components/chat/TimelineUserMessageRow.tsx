@@ -70,6 +70,7 @@ import {
   SnapShotAttachmentDetails,
 } from "./SnapShotAttachmentDetails";
 import { GuestMessageName, guestBubbleClassName } from "./guestMessageStyle";
+import { ChatMessageFooterOutlet, MessageActionsSlot } from "~/plugins/chatOutlets";
 import { MessageCopyButton } from "./MessageCopyButton";
 import { promptLinkFor } from "../promptLinks/copyPromptLink";
 import { PierreEntryIcon } from "./PierreEntryIcon";
@@ -1118,6 +1119,7 @@ function UserTimelineRow({
             variant="ghost"
           />
         )}
+        <MessageActionsSlot message={row.message} />
       </div>
     </div>
   );
@@ -1131,7 +1133,7 @@ function UserTimelineRow({
           ACTIONS_REVEAL_CLASS_NAME,
         )}
       >
-        {messageActions}
+        <ChatMessageFooterOutlet message={row.message}>{messageActions}</ChatMessageFooterOutlet>
       </div>
     ) : null;
   return (

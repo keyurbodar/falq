@@ -1,6 +1,9 @@
 import type { ProviderMentionSkill } from "@t3tools/client-runtime/providerSkills";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { msg, T, useGT, useMessages } from "gt-react";
+import { Tokens } from "@falq/sdk";
+import { HostOutlet } from "../plugins/hostOutlets";
+import { SandboxedHtmlWidget } from "../plugins/sandboxedWidget";
 import { resolvePathLinkTarget } from "@t3tools/shared/fileLinks";
 import { clientHostEnvironmentAtom } from "../state/clientHostEnvironment";
 import { buildFileLinkParentSuffixByPath, fileLinkLabel } from "@t3tools/shared/fileLinks";
@@ -2062,92 +2065,147 @@ const CHAT_MARKDOWN_COMPONENTS = {
     );
   },
   pre: function MarkdownPre({ node, children, ...props }) {
-    const gt = useGT();
-    const {
-      resolvedTheme,
-      diffThemeName,
-      expandMedia,
-      isStreaming,
-      onRunShellCommand,
-      previewMarkdownFences,
-    } = use(ChatMarkdownRendererContext);
+    const { isStreaming } = use(ChatMarkdownRendererContext);
     const text = use(ChatMarkdownTextContext);
     const codeBlock = extractCodeBlock(children);
     if (!codeBlock) {
       return <pre {...props}>{children}</pre>;
     }
 
+    const { code } = codeBlock;
     const language = extractFenceLanguage(codeBlock.className);
-    const fenceTitle = extractFenceTitle(extractPreCodeMeta(node));
-    const highlightedCode = (
-      <RenderErrorBoundary
-        resetKeys={[codeBlock.code, language, diffThemeName, isStreaming]}
-        fallback={<pre {...props}>{children}</pre>}
-      >
-        <Suspense
-          fallback={
-            <pre {...props} className="invisible" aria-hidden>
-              {children}
-            </pre>
-          }
-        >
-          <SuspenseShikiCodeBlock
-            className={codeBlock.className}
-            code={codeBlock.code}
-            themeName={diffThemeName}
-            isStreaming={isStreaming}
-          />
-        </Suspense>
-      </RenderErrorBoundary>
-    );
-    if (language === "mermaid") {
-      return (
-        <MarkdownMermaidCodeBlock
-          code={codeBlock.code}
-          fenceTitle={fenceTitle}
-          theme={resolvedTheme}
-          isStreaming={isStreaming && !isClosedCodeFence(node, text, codeBlock.code)}
-          onExpand={(src) =>
-            expandMedia({
-              images: [{ src, name: gt`Mermaid diagram`, mimeType: "image/svg+xml" }],
-              index: 0,
-            })
-          }
-        >
-          {highlightedCode}
-        </MarkdownMermaidCodeBlock>
-      );
-    }
-    if (previewMarkdownFences && /^(?:markdown|md)$/i.test(language)) {
-      return (
-        <PreviewableMarkdownFence
-          code={codeBlock.code}
-          language={language}
-          fenceTitle={fenceTitle}
-          isStreaming={isStreaming}
-        >
-          {highlightedCode}
-        </PreviewableMarkdownFence>
-      );
-    }
+    const meta = extractPreCodeMeta(node);
+    const isClosed = () => isClosedCodeFence(node, text, code);
     return (
-      <MarkdownCodeBlock
-        code={codeBlock.code}
-        language={language}
-        fenceTitle={fenceTitle}
-        theme={resolvedTheme}
-        onRunShellCommand={
-          onRunShellCommand && !isStreaming && isClosedCodeFence(node, text, codeBlock.code)
-            ? onRunShellCommand
-            : undefined
-        }
-        isStreaming={isStreaming}
+      <HostOutlet
+        token={Tokens.CodeBlock}
+        tokenKey={language}
+        model={() => ({
+          language,
+          code,
+          ...(meta ? { meta } : {}),
+          streaming: isStreaming && !isClosed(),
+        })}
       >
-        {highlightedCode}
-      </MarkdownCodeBlock>
+        {(passed) => {
+          const replaced =
+            passed !== null && (passed.code !== code || passed.language !== language);
+          return (
+            <MarkdownFence
+              code={passed?.code ?? code}
+              language={passed?.language ?? language}
+              className={replaced ? `language-${passed.language}` : codeBlock.className}
+              fenceTitle={extractFenceTitle(meta)}
+              isClosed={isClosed}
+              preProps={props}
+            >
+              {replaced ? <code>{passed.code}</code> : children}
+            </MarkdownFence>
+          );
+        }}
+      </HostOutlet>
     );
   },
 } satisfies MarkdownComponents;
+
+/** One fenced block, drawn for its language. */
+function MarkdownFence({
+  code,
+  language,
+  className,
+  fenceTitle,
+  isClosed,
+  preProps,
+  children,
+}: {
+  readonly code: string;
+  readonly language: string;
+  readonly className: string | undefined;
+  readonly fenceTitle: string | null;
+  /** Whether the fence's end has arrived. It scans the message, so ask only when that matters. */
+  readonly isClosed: () => boolean;
+  readonly preProps: ComponentProps<"pre">;
+  readonly children: ReactNode;
+}) {
+  const gt = useGT();
+  const {
+    resolvedTheme,
+    diffThemeName,
+    expandMedia,
+    isStreaming,
+    onRunShellCommand,
+    previewMarkdownFences,
+  } = use(ChatMarkdownRendererContext);
+  const highlightedCode = (
+    <RenderErrorBoundary
+      resetKeys={[code, language, diffThemeName, isStreaming]}
+      fallback={<pre {...preProps}>{children}</pre>}
+    >
+      <Suspense
+        fallback={
+          <pre {...preProps} className="invisible" aria-hidden>
+            {children}
+          </pre>
+        }
+      >
+        <SuspenseShikiCodeBlock
+          className={className}
+          code={code}
+          themeName={diffThemeName}
+          isStreaming={isStreaming}
+        />
+      </Suspense>
+    </RenderErrorBoundary>
+  );
+  // Its markup runs only once it is whole, in a frame of its own with no access to the app.
+  if (language === "html-widget" && (!isStreaming || isClosed())) {
+    return <SandboxedHtmlWidget html={code} title={fenceTitle ?? gt`Interactive widget`} />;
+  }
+  if (language === "mermaid") {
+    return (
+      <MarkdownMermaidCodeBlock
+        code={code}
+        fenceTitle={fenceTitle}
+        theme={resolvedTheme}
+        isStreaming={isStreaming && !isClosed()}
+        onExpand={(src) =>
+          expandMedia({
+            images: [{ src, name: gt`Mermaid diagram`, mimeType: "image/svg+xml" }],
+            index: 0,
+          })
+        }
+      >
+        {highlightedCode}
+      </MarkdownMermaidCodeBlock>
+    );
+  }
+  if (previewMarkdownFences && /^(?:markdown|md)$/i.test(language)) {
+    return (
+      <PreviewableMarkdownFence
+        code={code}
+        language={language}
+        fenceTitle={fenceTitle}
+        isStreaming={isStreaming}
+      >
+        {highlightedCode}
+      </PreviewableMarkdownFence>
+    );
+  }
+  return (
+    <MarkdownCodeBlock
+      code={code}
+      language={language}
+      fenceTitle={fenceTitle}
+      theme={resolvedTheme}
+      onRunShellCommand={
+        onRunShellCommand && !isStreaming && isClosed() ? onRunShellCommand : undefined
+      }
+      isStreaming={isStreaming}
+    >
+      {highlightedCode}
+    </MarkdownCodeBlock>
+  );
+}
 
 function PreviewableMarkdownFence({
   code,

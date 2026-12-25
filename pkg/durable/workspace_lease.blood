@@ -1,0 +1,102 @@
+/// Pure keyed leases over workspace roots. A holder takes every root it needs in one all-or-nothing step,
+/// so no holder ever waits while holding part of its set. Model-checked with `pkg/verify`.
+namespace durable
+
+/// What a holder does to a workspace root while it holds the lease.
+@derive(Copy, std.Json, Eq, Show)
+pub enum LeaseKind {
+    /// Removing or recreating the worktree, or restoring a checkpoint: shares the root with nothing.
+    Exclusive
+    /// Switching, pulling or pushing a branch: one at a time.
+    Checkout
+    /// Checking the worktree and capturing a turn's baseline.
+    TurnStart
+    /// A live terminal.
+    Terminal
+}
+
+/// Whether leases of kinds `a` and `b` may not coexist on one root. Symmetric.
+pub fn LeaseKind.conflicts_with(a: LeaseKind, b: LeaseKind) -> bool {
+    match a {
+        .Exclusive => true
+        .Checkout => b == .Exclusive || b == .Checkout
+        .TurnStart | .Terminal => b == .Exclusive
+    }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorkspaceLease {
+    pub holder_id: str
+    pub root: str
+    pub kind: LeaseKind
+}
+
+pub struct WorkspaceLeaseState {
+    pub leases: Vec<WorkspaceLease>
+}
+
+pub fn WorkspaceLeaseState.new() -> WorkspaceLeaseState {
+    WorkspaceLeaseState { leases: [] }
+}
+
+/// `roots` normalized, sorted and without duplicates: the one global order every holder locks in.
+/// Normalization is lexical, so resolve symbolic links before leasing.
+pub fn canonical_lease_roots(roots: [str]) -> Vec<str> {
+    let all: Vec<str> = []
+    for r in roots {
+        all.push(std.path.normalize(r))
+    }
+    all.sort()
+    let out: Vec<str> = []
+    for r in all {
+        if !out.contains(r) {
+            out.push(r.clone())
+        }
+    }
+    out
+}
+
+/// The first lease that refuses `holder_id` a `kind` lease on all of `roots`, in canonical order.
+/// A lease the holder already has with the same root and kind does not conflict; one of another kind does,
+/// under the same rules as anyone else's.
+pub fn WorkspaceLeaseState.blocking_lease(s: WorkspaceLeaseState, holder_id: str, roots: [str], kind: LeaseKind) -> Option<WorkspaceLease> {
+    for root in canonical_lease_roots(roots) {
+        for l in s.leases {
+            let own = l.holder_id == holder_id && l.kind == kind
+            if l.root == root && !own && kind.conflicts_with(l.kind) {
+                return .Some(l.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Leases every root in `roots` to `holder_id`, or changes nothing and returns false when any of them
+/// conflicts. Asking again for leases already held succeeds without adding any.
+pub fn WorkspaceLeaseState.try_acquire_all(mut s: WorkspaceLeaseState, holder_id: str, roots: [str], kind: LeaseKind) -> bool {
+    if s.blocking_lease(holder_id, roots, kind).is_some() {
+        return false
+    }
+    for root in canonical_lease_roots(roots) {
+        let lease = WorkspaceLease { holder_id: holder_id.clone(), root: root.clone(), kind: kind }
+        if !s.leases.contains(lease) {
+            s.leases.push(lease)
+        }
+    }
+    true
+}
+
+/// Drops every lease of `holder_id`.
+pub fn WorkspaceLeaseState.release_holder(mut s: WorkspaceLeaseState, holder_id: str) {
+    let kept: Vec<WorkspaceLease> = []
+    for l in s.leases {
+        if l.holder_id != holder_id {
+            kept.push(l.clone())
+        }
+    }
+    s.leases = kept
+}
+
+pub fn WorkspaceLeaseState.lease_count(s: WorkspaceLeaseState) -> u64 {
+    s.leases.len()
+}

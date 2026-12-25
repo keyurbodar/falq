@@ -136,6 +136,20 @@ priv fn context_window_of(fx: FalqRuntime, model: str) -> u64 {
     DEFAULT_CONTEXT_WINDOW
 }
 
+/// What of `history` a model with a context window of `window` tokens gets: at most three quarters of it, and at least the
+/// last exchange.
+priv fn fit_to_window(history: Vec<agent.Message>, window: u64) -> Vec<agent.Message> {
+    let budget = window / 4u64 * 3u64
+    let kept: Vec<agent.Message> = []
+    for keep_recent in [12u64, 6u64, 2u64] {
+        kept = agent.guard_context(history.view_of(), agent.ContextGuard { max_tokens: budget, keep_recent: keep_recent }).messages
+        let tokens: u64 = 0u64
+        for m in kept { tokens += agent.estimate_tokens(m.content) }
+        if tokens <= budget { break }
+    }
+    kept
+}
+
 /// Where the context window of `t` goes, as the built-in agent would fill it.
 priv fn inspect_thread(fx: FalqRuntime, t: store.ThreadRow) -> agent.ContextBreakdown needs { std.sys.Fs, std.sys.Clock, agent.McpTools } {
     let view = view_thread(fx, t)

@@ -44,6 +44,8 @@ pub struct ThreadPatchRequest {
     pub unread: Option<bool> = .None
     /// A JSON array of strings.
     pub tags_json: Option<str> = .None
+    /// Moves the thread to another directory, where its next turn works. Refused while a turn runs.
+    pub cwd: Option<str> = .None
 }
 
 @derive(std.Json)
@@ -52,6 +54,8 @@ pub struct ProjectPatchRequest {
     /// The new `cwd` of the project.
     pub root_path: Option<str> = .None
     pub default_model: Option<str> = .None
+    /// What new threads of the project run on; "" for the default.
+    pub default_harness: Option<str> = .None
 }
 
 @derive(std.Json)
@@ -152,8 +156,12 @@ pub struct WorkspaceGrepReply {
 pub struct WorkspaceFileReply {
     pub ok: bool
     pub path: str
-    /// Empty when the file is binary or too large.
+    /// Empty when the file is binary, and only its start when it is `truncated`.
     pub content: str = ""
+    /// The file is larger than 2 MiB. Never write such content back.
+    pub truncated: bool = false
+    /// Names what is in the file, for `if_revision`; empty when it is `truncated`.
+    pub revision: str = ""
     pub size_bytes: u64 = 0u64
     pub is_binary: bool = false
     pub mime_type: str = ""
@@ -167,6 +175,16 @@ pub struct WorkspaceWriteRequest {
     pub content: str
     /// The project's directory or a git worktree of it; the project's directory when empty.
     pub cwd: str = ""
+    /// Write only when the file still has this revision; "" when there must be no such file yet.
+    pub if_revision: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct WorkspaceWriteReply {
+    pub ok: bool
+    pub error: str = ""
+    /// Of what is in the file now.
+    pub revision: str = ""
 }
 
 @derive(std.Json)
@@ -267,6 +285,8 @@ pub struct RawBlobReply {
 pub struct QueueReply {
     /// The next one first.
     pub items: Vec<store.QueuedMessageRow>
+    /// Nothing starts by itself until the queue is resumed.
+    pub held: bool = false
 }
 
 @derive(std.Json)
@@ -328,6 +348,10 @@ pub shareable service FalqWebApi {
     /// The follow-ups that start one by one as the thread's turns complete.
     @http.get(path: "/api/v1/threads/{id}/queue", body_plan: .Worker)
     fn list_queue(id: str) -> QueueReply fails { http.Answered }
+
+    /// Lets the follow-ups that an abort held back start again.
+    @http.post(path: "/api/v1/threads/{id}/queue/resume", body_plan: .Worker)
+    fn resume_queue(id: str) -> QueueReply fails { http.Answered }
 
     @http.post(path: "/api/v1/threads/{id}/queue", body_plan: .Worker)
     fn enqueue(id: str, body: EnqueueRequest) -> store.QueuedMessageRow fails { http.Answered }
@@ -418,7 +442,7 @@ pub shareable service FalqWebApi {
 
     /// JSON may spell one byte with six, so the body may be far larger than the file.
     @http.put(path: "/api/v1/workspace/file", body_plan: .Worker, max_body: 13000000)
-    fn workspace_write(body: WorkspaceWriteRequest) -> OkReply fails { http.Answered }
+    fn workspace_write(body: WorkspaceWriteRequest) -> WorkspaceWriteReply fails { http.Answered }
 
     @http.post(path: "/api/v1/git/stage", body_plan: .Worker)
     fn git_stage(body: GitPathsRequest) -> OkReply
@@ -579,9 +603,40 @@ priv fn checked_interaction_mode(mode: str) -> str fails { http.Answered } {
 
 priv fn checked_runtime_mode(mode: str) -> str fails { http.Answered } {
     let .Some(m) = store.RuntimeMode.parse(mode) else {
-        fail answered(400u16, "invalid_mode", "runtime_mode must be approval-required, auto or full-access")
+        fail answered(400u16, "invalid_mode", "runtime_mode must be approval-required, auto, auto-accept-edits or full-access")
     }
-    m.as_str()
+    // Stored under its own name, since the store counts it as `auto`, which asks about less.
+    if mode == AUTO_ACCEPT_EDITS { mode.clone() } else { m.as_str() }
+}
+
+priv fn queue_reply(fx: FalqRuntime, thread_id: str) -> QueueReply needs { std.sys.Fs } fails { http.Answered } {
+    let read = std.sync.Shared.with_mutex<store.Store, Result<QueueReply, bsqlite.Error>>(fx.db) { mut s =>
+        try { .Ok(QueueReply { items: s.list_queued_messages(thread_id)?, held: s.is_queue_held(thread_id)? }) } catch { e => .Err(e) }
+    }
+    match read {
+        .Ok(reply) => reply.clone()
+        .Err(e) => fail store_failed(e)
+    }
+}
+
+/// The directory a thread may move to: on this machine one that is there, named without symlinks. A thread on another
+/// machine only needs an absolute path.
+priv fn checked_move(fx: FalqRuntime, id: str, cwd: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { http.Answered } {
+    let t = existing_thread(fx, id)?
+    if fx.turns.active_turn(id) is .Some(_) {
+        fail answered(409u16, "thread_busy", "thread '${id}' is still running")
+    }
+    if !std.path.is_abs(cwd) || has_nul(cwd) {
+        fail answered(400u16, "invalid_cwd", "cwd must be an absolute path")
+    }
+    if !t.machine_id.is_empty() && t.machine_id != "local" {
+        return std.path.normalize(cwd)
+    }
+    let real = std.sys.Fs.resolve(cwd) ?? ""
+    if real.is_empty() || !((try std.sys.Fs.stat(real)) is .Ok(st) && st.kind == .Dir) {
+        fail answered(400u16, "invalid_cwd", "'${cwd}' is not a directory")
+    }
+    real
 }
 
 /// The patch `body` asks for, with its modes and tags spelled the way they are stored.
@@ -994,9 +1049,13 @@ priv fn read_project_file(at: ProjectPath) -> WorkspaceFileReply needs { std.sys
         return out
     }
     if data.len() > MAX_TEXT_BYTES {
-        out.ok = false
-        out.error = "the file is larger than ${MAX_TEXT_BYTES} bytes"
-        return out
+        out.truncated = true
+        // The cut may go through a character.
+        let end = MAX_TEXT_BYTES
+        while end > MAX_TEXT_BYTES - 4u64 && data.view_of()[end] & 0xC0u8 == 0x80u8 { end -= 1u64 }
+        data = data.slice(0u64, end)
+    } else {
+        out.revision = file_revision(data.view_of())
     }
     if !has_nul(data.view_of()) && (try std.text.from_utf8_slice(data.view_of())) is .Ok(text) {
         out.content = text
@@ -1004,6 +1063,15 @@ priv fn read_project_file(at: ProjectPath) -> WorkspaceFileReply needs { std.sys
         out.is_binary = true
     }
     out
+}
+
+priv fn file_revision(data: [u8]) -> str { store.sha256_hex(data) }
+
+/// The revision of what is at `path`: "" for nothing, and one that matches no other for a file too large to have one.
+priv fn current_revision(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return "" }
+    let (_, data) = read_regular(path, 0u64, MAX_TEXT_BYTES + 1u64)?
+    if data.len() > MAX_TEXT_BYTES { "too large" } else { file_revision(data.view_of()) }
 }
 
 /// Whether `rel` is in a `.git`, whose config and hooks are programs git runs.
@@ -1027,11 +1095,19 @@ priv fn check_still_real(path: str, missing: bool) needs { std.sys.Fs } fails { 
 }
 
 /// Replaces or creates the file at once, under the write lease that keeps turns from editing it meanwhile.
-priv fn write_project_file(fx: FalqRuntime, at: ProjectPath, content: str) -> OkReply needs { std.sys.Fs } {
+priv fn write_project_file(fx: FalqRuntime, at: ProjectPath, content: str, if_revision: Option<str> = .None) -> WorkspaceWriteReply needs { std.sys.Fs } fails { http.Answered } {
     let holder = "web:${std.sync.next_unique_id()}"
     defer std.sync.Shared.with_mutex<durable.FileGuardState, ()>(fx.file_guard) { mut g => g.release_turn(holder) }
     if (try guard_begin_file_write(fx, holder, "workspace_write", at.real)) is .Err(e) {
-        return OkReply { ok: false, error: e.message }
+        return WorkspaceWriteReply { ok: false, error: e.message }
+    }
+    // Under the lease, so that no turn changes it between this look and the write.
+    if if_revision is .Some(want) {
+        let have = try { current_revision(at.real)? } catch { e => fail io_answer(e, at.rel()) }
+        if have != want {
+            guard_finish_file_write(fx, holder, at.real, .None)
+            fail answered(409u16, "revision_mismatch", "'${at.rel()}' was changed meanwhile")
+        }
     }
     let wrote: Result<(), std.sys.IoError> = try {
         // Both ways write a new file beside it and rename that over the name, so a symlink that takes its place after the
@@ -1052,9 +1128,9 @@ priv fn write_project_file(fx: FalqRuntime, at: ProjectPath, content: str) -> Ok
     }
     guard_finish_file_write(fx, holder, at.real, if wrote.is_ok() { .Some(durable.content_hash64(content)) } else { .None })
     if wrote is .Err(e) {
-        return OkReply { ok: false, error: "cannot write '${at.rel()}': ${std.text.show(e.kind)}" }
+        return WorkspaceWriteReply { ok: false, error: "cannot write '${at.rel()}': ${std.text.show(e.kind)}" }
     }
-    OkReply { ok: true }
+    WorkspaceWriteReply { ok: true, revision: file_revision(std.bytes.of_str(content).view_of()) }
 }
 
 // ---- raw bytes ----
@@ -1243,10 +1319,21 @@ priv fn git_on_paths(fx: FalqRuntime, body: GitPathsRequest, args: Vec<str>, eve
     run_web_git(fx, body.cwd, argv)
 }
 
-priv fn checkout_branch(fx: FalqRuntime, body: GitCheckoutRequest) -> OkReply needs { std.sys.Process } {
+/// Keeps turns from starting in the worktree of `cwd` while its branch changes. Returns why it could not, or "".
+priv fn lease_checkout(fx: FalqRuntime, holder: str, cwd: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    lease_workspace(fx, holder, lease_root(fx, cwd), .Checkout, REQUEST_LEASE_WAIT_MS)
+}
+
+priv fn checkout_branch(fx: FalqRuntime, body: GitCheckoutRequest) -> OkReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     if !is_ref_name(body.branch) {
         return OkReply { ok: false, error: "invalid branch name '${body.branch}'" }
     }
+    let holder = fresh_op_id("checkout")
+    let why = lease_checkout(fx, holder, body.cwd)
+    if !why.is_empty() {
+        return OkReply { ok: false, error: why }
+    }
+    defer release_leases(fx, holder)
     // Unlike `checkout`, `switch` never takes the name for a path and never detaches HEAD.
     run_web_git(fx, body.cwd, if body.create { ["switch", "-c", body.branch.clone()] } else { ["switch", body.branch.clone()] })
 }
@@ -1258,13 +1345,19 @@ priv fn current_branch(cwd: str) -> Option<str> needs { std.sys.Fs } {
     head ?? .None
 }
 
-priv fn push_branch(fx: FalqRuntime, body: GitPushRequest) -> OkReply needs { std.sys.Fs, std.sys.Process } {
+priv fn push_branch(fx: FalqRuntime, body: GitPushRequest) -> OkReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     if !body.remote.is_empty() && !is_ref_name(body.remote) {
         return OkReply { ok: false, error: "invalid remote name '${body.remote}'" }
     }
     if !body.branch.is_empty() && !is_ref_name(body.branch) {
         return OkReply { ok: false, error: "invalid branch name '${body.branch}'" }
     }
+    let holder = fresh_op_id("push")
+    let why = lease_checkout(fx, holder, body.cwd)
+    if !why.is_empty() {
+        return OkReply { ok: false, error: why }
+    }
+    defer release_leases(fx, holder)
     if body.remote.is_empty() && body.branch.is_empty() && !body.set_upstream {
         return run_web_git(fx, body.cwd, ["push", RECEIVE_PACK])
     }
@@ -1344,7 +1437,7 @@ pub layer FalqWebApiLive(
     db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
-): FalqWebApi needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.McpTools, WebTools, agent.Embedder } {
+): FalqWebApi needs { agent.AcpSessions, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.McpTools, WebTools, agent.Embedder } {
     let commands: std.sync.Shared<std.sync.Mutex<CommandCache>> = std.sync.Shared.new_mutex<CommandCache>(CommandCache {})
 
     fn bootstrap() -> BootstrapReply fails { http.Answered } {
@@ -1384,8 +1477,16 @@ pub layer FalqWebApiLive(
 
     fn patch_thread(id: str, body: ThreadPatchRequest) -> ThreadPatchReply fails { http.Answered } {
         let patch = checked_patch(body)?
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let moved: Option<str> = if body.cwd is .Some(cwd) { .Some(checked_move(fx, id, cwd)?) } else { .None }
+        if moved is .Some(_) {
+            // An agent kept warm for the thread still sits in the old directory.
+            close_kept_agents(fx, id)
+        }
         // Published before the store is free again, so events come in the order of the writes.
         let done = std.sync.Shared.with_mutex<store.Store, Result<Option<store.ThreadRow>, bsqlite.Error>>(db_ref) { mut s =>
+            if moved is .Some(cwd) && (try s.move_thread(id, cwd)) is .Err(e) { return .Err(e) }
             let res = try s.update_thread_meta(id, patch)
             if res is .Ok(.Some(row)) {
                 agent.publish_live(hub, agent.APP_EVENTS_TOPIC, "thread_updated", std.json.encode(ThreadUpdatedEvent { thread: row.clone() }))
@@ -1403,10 +1504,15 @@ pub layer FalqWebApiLive(
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
         let _ = existing_thread(fx, id)?
-        match std.sync.Shared.with_mutex<store.Store, Result<Vec<store.QueuedMessageRow>, bsqlite.Error>>(db_ref, { mut s => try s.list_queued_messages(id) }) {
-            .Ok(items) => QueueReply { items: items.clone() }
-            .Err(e) => fail store_failed(e)
-        }
+        queue_reply(fx, id)?
+    }
+
+    fn resume_queue(id: str) -> QueueReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let _ = existing_thread(fx, id)?
+        resume_followups(fx, id)
+        queue_reply(fx, id)?
     }
 
     fn enqueue(id: str, body: EnqueueRequest) -> store.QueuedMessageRow fails { http.Answered } {
@@ -1430,7 +1536,7 @@ pub layer FalqWebApiLive(
             res
         }
         match done {
-            .Ok(.Some(items)) => QueueReply { items: items }
+            .Ok(.Some(_)) => queue_reply(fx, id)?
             .Ok(.None) => fail answered(404u16, "unknown_message", "no queued message '${queue_id}' on thread '${id}'")
             .Err(e) => fail store_failed(e)
         }
@@ -1562,6 +1668,9 @@ pub layer FalqWebApiLive(
         if body.name is .Some(name) && name.trim().is_empty() {
             fail answered(400u16, "invalid_name", "a project needs a name")
         }
+        if body.default_harness is .Some(h) && !h.is_empty() && h != "adk" && !is_external_harness(h, fx.current_config()) {
+            fail answered(400u16, "unknown_harness", "unknown harness '${h}'")
+        }
         let root = body.root_path.clone()
         if root is .Some(path) {
             if !std.path.is_abs(path) {
@@ -1576,7 +1685,7 @@ pub layer FalqWebApiLive(
             }
         }
         let done = std.sync.Shared.with_mutex<store.Store, Result<Option<store.ProjectRow>, bsqlite.Error>>(db_ref) { mut s =>
-            let res = try s.update_project(id, body.name, root, body.default_model)
+            let res = try s.update_project(id, body.name, root, body.default_model, body.default_harness)
             if res is .Ok(.Some(row)) {
                 agent.publish_live(hub, agent.APP_EVENTS_TOPIC, "project_updated", std.json.encode(ProjectUpdatedEvent { project: row.clone() }))
             }
@@ -1607,6 +1716,10 @@ pub layer FalqWebApiLive(
     fn thread_diff(id: str) -> DiffReply fails { http.Answered } {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
+        let whole = try { thread_checkpoint_diff(fx, id)? } catch {
+            store.ScmError { message, .. } => fail answered(409u16, "diff_failed", message)
+        }
+        if whole is .Some(reply) { return reply }
         if fx.readers is .Some(rp) && (try rp.thread_checkpoint_spans(id)) is .Ok(found) {
             return render_spans(found)
         }
@@ -1619,6 +1732,10 @@ pub layer FalqWebApiLive(
     fn turn_diff(turn_id: str) -> DiffReply fails { http.Answered } {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
+        let whole = try { turn_checkpoint_diff(fx, turn_id)? } catch {
+            store.ScmError { message, .. } => fail answered(409u16, "diff_failed", message)
+        }
+        if whole is .Some(reply) { return reply }
         if fx.readers is .Some(rp) && (try rp.turn_checkpoint_spans(turn_id)) is .Ok(found) {
             return render_spans(found)
         }
@@ -1662,7 +1779,7 @@ pub layer FalqWebApiLive(
         serve_project_file(project_path(cell, project_id, path, cwd ?? "")?, req)?
     }
 
-    fn workspace_write(body: WorkspaceWriteRequest) -> OkReply fails { http.Answered } {
+    fn workspace_write(body: WorkspaceWriteRequest) -> WorkspaceWriteReply fails { http.Answered } {
         if body.content.len() > MAX_TEXT_BYTES {
             fail answered(413u16, "too_large", "a file may hold ${MAX_TEXT_BYTES} bytes")
         }
@@ -1678,7 +1795,7 @@ pub layer FalqWebApiLive(
         }
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
-        write_project_file(fx, at, body.content)
+        write_project_file(fx, at, body.content, body.if_revision)?
     }
 
     fn git_stage(body: GitPathsRequest) -> OkReply {
@@ -1703,6 +1820,12 @@ pub layer FalqWebApiLive(
     fn git_pull(body: GitPullRequest) -> OkReply {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
+        let holder = fresh_op_id("pull")
+        let why = lease_checkout(fx, holder, body.cwd)
+        if !why.is_empty() {
+            return OkReply { ok: false, error: why }
+        }
+        defer release_leases(fx, holder)
         run_web_git(fx, body.cwd, ["pull", "--ff-only", "--quiet", UPLOAD_PACK])
     }
 

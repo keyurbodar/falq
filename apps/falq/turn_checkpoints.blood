@@ -1,0 +1,234 @@
+/// Checkpoints of whole git worktrees around every turn, whatever harness runs it, and the leases that keep branch
+/// switches, restores and worktree removal away from the turns in them. Directories outside git fall back to the
+/// per-file checkpoints that falq's own tools write.
+namespace falq
+
+/// How long a turn waits for a branch switch, pull or push in its repository to end.
+priv const TURN_LEASE_WAIT_MS: u64 = 180_000u64
+/// How long a request waits for the capture of a turn's baseline.
+priv const REQUEST_LEASE_WAIT_MS: u64 = 10_000u64
+priv const LEASE_POLL_MS: i64 = 20i64
+
+/// The repository worktree that holds `dir`, with every symlink followed; `.None` outside git.
+priv fn worktree_root(fx: FalqRuntime, dir: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    if !std.path.is_abs(dir) || !(std.sys.Fs.exists(dir) ?? false) {
+        return .None
+    }
+    match worktree_git(dir, ["rev-parse", "--show-toplevel"], fx.base_child_env) {
+        .Ok(top) => if top.is_empty() { .None } else { .Some(canonical_repo(top)) }
+        .Err(_) => .None
+    }
+}
+
+/// What to lease for work in `dir`: its worktree, or outside git the directory itself.
+priv fn lease_root(fx: FalqRuntime, dir: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    worktree_root(fx, dir) ?? canonical_repo(dir)
+}
+
+/// Leases `root` to `holder`, waiting up to `wait_ms` for whoever is in the way unless `gives_up` says to stop. Returns
+/// why it could not, or "".
+priv fn lease_workspace(fx: FalqRuntime, holder: str, root: str, kind: durable.LeaseKind, wait_ms: u64 = 0u64, thread_id: str = "") -> str needs { std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let roots = [root.clone()]
+    loop {
+        let blocked = std.sync.Shared.with_mutex<durable.WorkspaceLeaseState, Option<durable.WorkspaceLease>>(fx.leases) { mut st =>
+            if st.try_acquire_all(holder, roots, kind) { .None } else { st.blocking_lease(holder, roots, kind) }
+        }
+        let .Some(by) = blocked else { return "" }
+        if (std.sys.Clock.now() - started) / 1_000_000u64 >= wait_ms || (!thread_id.is_empty() && fx.turns.is_cancelled(thread_id)) {
+            return "'${root}' is in use: ${lease_use(by.kind)}"
+        }
+        std.sys.Clock.sleep(std.time.millis(LEASE_POLL_MS))
+    }
+}
+
+priv fn lease_use(kind: durable.LeaseKind) -> str {
+    match kind {
+        .Exclusive => "it is being restored, created or removed"
+        .Checkout => "a branch is being switched, pulled or pushed there"
+        .TurnStart => "a turn is starting there"
+        .Terminal => "a turn or a terminal is running there"
+    }
+}
+
+priv fn release_leases(fx: FalqRuntime, holder: str) {
+    std.sync.Shared.with_mutex<durable.WorkspaceLeaseState, ()>(fx.leases) { mut st => st.release_holder(holder) }
+}
+
+/// The holder of the lease that a turn keeps on its worktree while it runs.
+priv fn running_holder(turn_id: str) -> str { "run:${turn_id}" }
+
+/// The lease a turn starts with, and the checkpoint of its worktree before it changes anything. Fails only when the
+/// worktree stays in use by something the turn may not overlap; a checkpoint that cannot be taken leaves the turn with
+/// the per-file ones. A resumed turn keeps the baseline of its first run.
+priv fn begin_turn_checkpoint(fx: FalqRuntime, job: agent.TurnJob, cwd: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { agent.LlmError } {
+    let .Some(root) = worktree_root(fx, cwd) else { return }
+    let starting = "start:${job.turn_id}"
+    let why = lease_workspace(fx, starting, root, .TurnStart, TURN_LEASE_WAIT_MS, job.thread_id)
+    if !why.is_empty() {
+        fail agent.LlmError { status: 0u64, message: why }
+    }
+    defer release_leases(fx, starting)
+    // Nothing exclusive can be in between, since that would conflict with the lease held above.
+    let _ = lease_workspace(fx, running_holder(job.turn_id), root, .Terminal)
+    if own_filters_refusal(fx, root) is .Some(_) {
+        return
+    }
+    let scope_id = job.thread_id.clone()
+    let next = std.sync.Shared.with_mutex<store.Store, Option<i64>>(fx.db) { mut s =>
+        if (s.get_vcs_checkpoint_by_turn(job.turn_id) ?? .None) is .Some(_) { return .None }
+        let rows = s.list_vcs_checkpoints(job.thread_id) ?? return .None
+        let last = 0i64
+        for r in rows { last = std.num.max(last, r.ordinal) }
+        .Some(last + 1i64)
+    }
+    let .Some(n) = next else { return }
+    let taken: Result<store.VcsCheckpoint, store.ScmError> = try store.capture_vcs_checkpoint(root, scope_id, baseline_ordinal(n))
+    let .Ok(cp) = taken else { return }
+    let row = store.VcsCheckpointRow {
+        thread_id: job.thread_id.clone(),
+        turn_id: job.turn_id.clone(),
+        ordinal: n,
+        scope_id: scope_id,
+        baseline_ref: cp.ref_name.clone(),
+        cwd: root,
+        created_at_ms: wall_ms(),
+    }
+    let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => (try s.insert_vcs_checkpoint(row)).is_ok() }
+}
+
+/// Every turn has two checkpoints: `2n-1` before and `2n` after the `n`th of its thread.
+priv fn baseline_ordinal(n: i64) -> u64 { (n * 2i64 - 1i64).to_u64() }
+
+/// Records how the turn left its worktree, however it ended, and lets go of it.
+priv fn end_turn_checkpoint(fx: FalqRuntime, turn_id: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    defer release_leases(fx, running_holder(turn_id))
+    let found = std.sync.Shared.with_mutex<store.Store, Option<store.VcsCheckpointRow>>(fx.db) { mut s => s.get_vcs_checkpoint_by_turn(turn_id) ?? .None }
+    let .Some(row) = found else { return }
+    if !(std.sys.Fs.exists(row.cwd) ?? false) || own_filters_refusal(fx, row.cwd) is .Some(_) {
+        return
+    }
+    let taken: Result<store.VcsCheckpoint, store.ScmError> = try store.capture_vcs_checkpoint(row.cwd, row.scope_id, baseline_ordinal(row.ordinal) + 1u64)
+    let .Ok(cp) = taken else { return }
+    let kept = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+        // The thread may have been deleted meanwhile.
+        if (s.get_vcs_checkpoint_by_turn(turn_id) ?? .None) is .None { return false }
+        (try s.insert_vcs_checkpoint(store.VcsCheckpointRow { post_ref: cp.ref_name.clone(), ..row.clone() })).is_ok()
+    }
+    if !kept {
+        let _ = store.delete_vcs_checkpoints_after(row.cwd, row.scope_id, 0u64)
+    }
+}
+
+/// Where git can read the checkpoints of `row`: the worktree the turn ran in, or once that is gone the repository it
+/// belonged to, which holds the same refs. Empty when neither is there.
+priv fn checkpoint_repo(row: store.VcsCheckpointRow) -> str needs { std.sys.Fs } {
+    if std.sys.Fs.exists(row.cwd) ?? false {
+        return row.cwd.clone()
+    }
+    if worktree_at(row.cwd) is .Some(w) && (std.sys.Fs.exists(w.repo) ?? false) { w.repo } else { "" }
+}
+
+/// The patch from the baseline of `first` to the end of `last`, or to the disk while that turn runs.
+priv fn checkpoint_diff(fx: FalqRuntime, first: store.VcsCheckpointRow, last: store.VcsCheckpointRow) -> DiffReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { store.ScmError } {
+    let repo = checkpoint_repo(last)
+    if repo.is_empty() {
+        fail store.ScmError { op: "diff", message: "'${last.cwd}' is gone" }
+    }
+    if !last.post_ref.is_empty() {
+        return DiffReply { patch: store.diff_vcs_checkpoints(repo, first.baseline_ref, last.post_ref)?.patch }
+    }
+    if repo != last.cwd {
+        fail store.ScmError { op: "diff", message: "'${last.cwd}' is gone, and the turn left no checkpoint when it ended" }
+    }
+    if own_filters_refusal(fx, repo) is .Some(no) {
+        fail store.ScmError { op: "diff", message: no.error }
+    }
+    // A name of its own, so that two requests at once do not take each other's away.
+    let scope_id = "preview:${last.turn_id}:${std.sync.next_unique_id()}"
+    let now = store.capture_vcs_checkpoint(repo, scope_id, 1u64)?
+    defer { let _ = store.delete_vcs_checkpoints_after(repo, scope_id, 0u64) }
+    DiffReply { patch: store.diff_vcs_checkpoints(repo, first.baseline_ref, now.ref_name)?.patch }
+}
+
+/// What a turn changed; `.None` when it has no checkpoint of its worktree.
+priv fn turn_checkpoint_diff(fx: FalqRuntime, turn_id: str) -> Option<DiffReply> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { store.ScmError } {
+    let found = std.sync.Shared.with_mutex<store.Store, Option<store.VcsCheckpointRow>>(fx.db) { mut s => s.get_vcs_checkpoint_by_turn(turn_id) ?? .None }
+    let .Some(row) = found else { return .None }
+    .Some(checkpoint_diff(fx, row, row)?)
+}
+
+/// What a thread changed in the worktree its latest turn ran in; `.None` when it has no checkpoint of one.
+priv fn thread_checkpoint_diff(fx: FalqRuntime, thread_id: str) -> Option<DiffReply> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { store.ScmError } {
+    let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.VcsCheckpointRow>>(fx.db) { mut s => s.list_vcs_checkpoints(thread_id) ?? [] }
+    if rows.is_empty() {
+        return .None
+    }
+    let last = rows[rows.len() - 1u64].clone()
+    let first = last.clone()
+    for i in 0u64..rows.len() {
+        let r = rows[rows.len() - 1u64 - i]
+        if r.cwd != last.cwd { break }
+        first = r.clone()
+    }
+    .Some(checkpoint_diff(fx, first, last)?)
+}
+
+/// Where the state from before an undo is kept, by the time of the undo.
+priv fn undo_scope(thread_id: str) -> str { "undo:${thread_id}" }
+
+/// Puts the whole worktree back to how it was before `turn_id`, which also drops what later turns and anyone else changed
+/// there; the state before goes to `safety_ref`. `.None` when the turn has no checkpoint of a worktree.
+priv fn undo_turn_worktree(fx: FalqRuntime, turn_id: str) -> Option<UndoReply> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let found = std.sync.Shared.with_mutex<store.Store, Option<store.VcsCheckpointRow>>(fx.db) { mut s => s.get_vcs_checkpoint_by_turn(turn_id) ?? .None }
+    let .Some(row) = found else { return .None }
+    if !(std.sys.Fs.exists(row.cwd) ?? false) {
+        return .Some(UndoReply { ok: false, error: "'${row.cwd}' is gone" })
+    }
+    let holder = "undo:${turn_id}:${std.sync.next_unique_id()}"
+    let why = lease_workspace(fx, holder, row.cwd, .Exclusive)
+    if !why.is_empty() {
+        return .Some(UndoReply { ok: false, error: why })
+    }
+    defer release_leases(fx, holder)
+    if own_filters_refusal(fx, row.cwd) is .Some(no) {
+        return .Some(UndoReply { ok: false, error: no.error })
+    }
+    let done: Result<UndoReply, store.ScmError> = try {
+        let safety = store.capture_vcs_checkpoint(row.cwd, undo_scope(row.thread_id), wall_ms().to_u64())?
+        let changed = store.diff_vcs_checkpoints(row.cwd, row.baseline_ref, safety.ref_name)?.files.len()
+        let _ = store.restore_vcs_checkpoint(row.cwd, row.baseline_ref)?
+        .Ok(UndoReply { ok: true, restored_files: changed, safety_ref: safety.ref_name.clone() })
+    } catch {
+        e => .Err(e)
+    }
+    if done is .Err(e) {
+        return .Some(UndoReply { ok: false, error: e.message.clone() })
+    }
+    let _ = store.delete_vcs_checkpoints_after(row.cwd, row.scope_id, baseline_ordinal(row.ordinal) - 1u64)
+    std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s =>
+        let undone = [r.turn_id.clone() for r in s.list_vcs_checkpoints(row.thread_id) ?? [] if r.ordinal >= row.ordinal]
+        let _ = (try s.delete_vcs_checkpoints_after_ordinal(row.thread_id, row.ordinal - 1i64)).is_ok()
+        // Their per-file checkpoints describe files that are no longer there, and must not be restored over these.
+        for id in undone {
+            let params: Vec<bsqlite.OwnedVal> = [.Text(std.bytes.of_str(id))]
+            let _ = (try s.db.exec_params("DELETE FROM file_checkpoints WHERE turn_id = ?", params.view_of())).is_ok()
+        }
+    }
+    done.ok()
+}
+
+/// Deletes the refs of a thread that is about to be deleted.
+priv fn drop_thread_checkpoints(fx: FalqRuntime, thread_id: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.VcsCheckpointRow>>(fx.db) { mut s => s.list_vcs_checkpoints(thread_id) ?? [] }
+    let repos = [checkpoint_repo(r) for r in rows]
+    // An undo of every turn leaves no row, but the state from before it.
+    if load_thread(fx, thread_id) is .Some(t) { repos.push(worktree_root(fx, t.cwd) ?? "") }
+    let seen: Vec<str> = []
+    for repo in repos {
+        if repo.is_empty() || seen.contains(repo) { continue }
+        let _ = store.delete_vcs_checkpoints_after(repo, thread_id, 0u64)
+        let _ = store.delete_vcs_checkpoints_after(repo, undo_scope(thread_id), 0u64)
+        seen.push(repo.clone())
+    }
+}

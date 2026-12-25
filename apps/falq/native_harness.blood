@@ -1,0 +1,994 @@
+/// Turns on a coding agent through its own protocol instead of ACP: one process per thread, which stays for the next
+/// turn. `[harnesses.<id>] driver` picks the protocol; see [[NativeDriver.parse]].
+namespace falq
+
+@derive(Copy, Eq, Show)
+pub enum NativeDriver {
+    /// `claude` with stream-json in both directions.
+    Claude
+    /// `codex app-server`.
+    Codex
+    /// `pi --mode rpc`.
+    Pi
+    /// `opencode serve` of OpenCode 1.x.
+    OpenCode
+}
+
+/// The driver a harness is configured with; `.None` for ACP and for the one-shot Claude CLI.
+pub fn NativeDriver.parse(driver: str) -> Option<NativeDriver> {
+    match driver {
+        "claude-stream" => .Some(.Claude)
+        "codex-app-server" => .Some(.Codex)
+        "pi-rpc" => .Some(.Pi)
+        "opencode-http" | "opencode_http" => .Some(.OpenCode)
+        _ => .None
+    }
+}
+
+/// How long a stopped turn gets to end by itself before its process is killed.
+priv const NATIVE_STOP_GRACE_MS: u64 = 5_000u64
+/// How long an agent may take to start and open a session.
+priv const NATIVE_SETUP_MS: u64 = 60_000u64
+/// How long an agent may be silent, and how long while one of its tools runs.
+priv const NATIVE_QUIET_MS: u64 = 120_000u64
+priv const NATIVE_QUIET_TOOL_MS: u64 = 600_000u64
+priv const NATIVE_POLL_MS: u64 = 50u64
+/// How long Pi may take from accepting a prompt to starting on it; a prompt that an extension answered never starts.
+priv const PI_START_MS: u64 = 3_000u64
+priv const NATIVE_LOG_BYTES: u64 = 4_096u64
+/// A kept agent goes before the token it was started with runs out.
+priv const NATIVE_MAX_AGE_NS: u64 = 43_200_000_000_000u64
+/// How long an agent is kept without a turn, and how many of those at once.
+priv const NATIVE_IDLE_NS: u64 = 1_800_000_000_000u64
+priv const NATIVE_MAX_IDLE: u64 = 8u64
+
+// ---- sessions ----
+
+/// A live agent process and what is known of its conversation. Consume it with [[NativeSession.close]].
+pub linear struct NativeSession {
+    priv child: std.sys.IoChild
+    priv rx: agent.LineBuf
+    priv log: str
+    priv driver: NativeDriver
+    /// What it was started for; a turn that wants anything else gets a new process.
+    priv started_for: str
+    priv started_ns: u64
+    /// The provider's id of the conversation; empty until it says.
+    priv session_id: str
+    priv next_id: i64
+    priv healthy: bool
+    /// A person allowed commands for as long as this process lives.
+    priv execute_granted: bool
+    /// It has heard nothing of the thread yet.
+    priv is_new: bool
+    priv claude: agent.ClaudeStreamDriver
+    priv codex: agent.CodexAppServerDriver
+    priv pi: agent.PiRpcDriver
+    priv opencode: agent.OpenCodeHttpDriver
+    priv endpoint: agent.OpenCodeEndpoint
+}
+
+pub fn NativeSession.close(move s: NativeSession) needs { std.sys.Process, agent.ProcessTracker } {
+    let NativeSession { child, .. } = move s
+    agent.ProcessTracker.untrack(child.pid())
+    std.sys.IoChild.abort(move child)
+}
+
+/// The agents kept between turns.
+pub shareable service NativeSessions default NativeSessions.None {
+    /// Takes the thread's agent, as a `std.hot` handle of a [[NativeSession]]. Whoever holds it gives it back or closes it.
+    fn checkout(thread_id: str, harness: str) -> Option<u64>
+    /// Keeps an agent for the next turn; false when the caller must close it.
+    fn checkin(thread_id: str, harness: str, handle: u64) -> bool
+}
+
+/// Keeps none.
+pub layer NativeSessions.None: NativeSessions {
+    fn checkout(_thread_id: str, _harness: str) -> Option<u64> { .None }
+    fn checkin(_thread_id: str, _harness: str, _handle: u64) -> bool { false }
+}
+
+priv struct NativeIdle {
+    pub thread_id: str
+    pub harness: str
+    pub handle: u64
+    pub since_ns: u64
+}
+
+pub struct NativePoolState {
+    priv idle: Vec<NativeIdle> = []
+}
+
+pub fn NativePoolState.new() -> NativePoolState { NativePoolState {} }
+
+/// Takes out the agents `wanted` picks.
+priv fn NativePoolState.take(mut p: NativePoolState, wanted: NativeIdle -> bool) -> Vec<NativeIdle> {
+    let out: Vec<NativeIdle> = []
+    let kept: Vec<NativeIdle> = []
+    let all = std.mem.take(mut p.idle)
+    for it in move all {
+        if wanted(it) { out.push(it) } else { kept.push(it) }
+    }
+    p.idle = kept
+    out
+}
+
+pub layer PooledNativeSessions(pool: std.sync.Shared<std.sync.Mutex<NativePoolState>>): NativeSessions needs { std.sys.Clock, std.sys.Process, agent.ProcessTracker } {
+    fn checkout(thread_id: str, harness: str) -> Option<u64> {
+        // The thread may have moved to another harness, whose agent then waits for nothing.
+        let mine = std.sync.Shared.with_mutex<NativePoolState, Vec<NativeIdle>>(pool) { mut p => p.take({ it => it.thread_id == thread_id }) }
+        let found: Option<u64> = .None
+        for it in mine {
+            if it.harness == harness && found is .None { found = .Some(it.handle) } else { close_native(it.handle) }
+        }
+        found
+    }
+
+    fn checkin(thread_id: str, harness: str, handle: u64) -> bool {
+        let now = std.sys.Clock.now()
+        let old = std.sync.Shared.with_mutex<NativePoolState, Vec<NativeIdle>>(pool) { mut p =>
+            let gone = p.take({ it => now - it.since_ns > NATIVE_IDLE_NS || it.thread_id == thread_id })
+            p.idle.push(NativeIdle { thread_id: thread_id.clone(), harness: harness.clone(), handle: handle, since_ns: now })
+            if p.idle.len() > NATIVE_MAX_IDLE {
+                let first = p.idle[0].handle
+                for it in p.take({ it => it.handle == first }) { gone.push(it.clone()) }
+            }
+            gone
+        }
+        for it in old { close_native(it.handle) }
+        true
+    }
+}
+
+priv fn close_native(handle: u64) needs { std.sys.Process, agent.ProcessTracker } {
+    if std.hot.try_box_take<NativeSession>(handle) is .Some(s) {
+        NativeSession.close(move s)
+    }
+}
+
+/// Ends the kept agents of `thread_id`, or all of them when it is `.None`.
+priv fn close_native_sessions(pool: std.sync.Shared<std.sync.Mutex<NativePoolState>>, thread_id: Option<str>) needs { std.sys.Process, agent.ProcessTracker } {
+    let gone = std.sync.Shared.with_mutex<NativePoolState, Vec<NativeIdle>>(pool) { mut p =>
+        p.take({ it => thread_id is .None || thread_id == .Some(it.thread_id.clone()) })
+    }
+    for it in gone { close_native(it.handle) }
+}
+
+/// Ends every agent that is kept warm for a thread, whatever protocol it speaks.
+priv fn close_kept_agents(fx: FalqRuntime, thread_id: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, agent.AcpSessions } {
+    agent.AcpSessions.close_thread(thread_id)
+    provide { RuntimeProcessTracker(fx.processes, fx.children, warm_holder(thread_id)) } {
+        close_native_sessions(fx.native_agents, .Some(thread_id.clone()))
+    }
+}
+
+// ---- starting ----
+
+priv fn native_failure(message: str) -> agent.LlmError { agent.LlmError { status: 0u64, message: message.clone() } }
+
+priv fn is_plan_turn(t: ExternalTurn) -> bool { store.InteractionMode.parse(t.interaction_mode) == .Some(.Plan) }
+
+/// What of a turn is fixed when its process starts.
+priv fn native_start_key(t: ExternalTurn, h: store.HarnessConfig) -> str {
+    let parts: Vec<str> = [h.driver.clone(), h.command.clone(), t.cwd.clone(), t.model.clone(), t.interaction_mode.clone(), t.runtime_mode.clone(), std.text.join(h.args, "\0")]
+    parts.push(if t.orchestrator is .Some(access) { access.url.clone() } else { "" })
+    std.text.join(parts, "\0\0")
+}
+
+/// A process to start: its arguments, and what is added to its environment.
+priv struct NativeLaunch {
+    pub args: Vec<str>
+    pub env: Vec<str> = []
+}
+
+/// Tokens go into the environment or an owner-only file, never into the arguments, which every user can read.
+priv fn native_launch(t: ExternalTurn, h: store.HarnessConfig, driver: NativeDriver, session_id: str, mcp_config: str, password: str) -> NativeLaunch {
+    let env = ["${k}=${h.env.lookup_str(k) ?? ""}" for k in h.env.keys()]
+    match driver {
+        .Claude => {
+            let extra = h.args.clone()
+            if !mcp_config.is_empty() { extra.push("--allowedTools=mcp__${ORCHESTRATOR_MCP_NAME}") }
+            NativeLaunch {
+                args: agent.build_claude_bidi_args(agent.ClaudeSessionConfig {
+                    cwd: t.cwd.clone(),
+                    model: t.model.clone(),
+                    session_id: session_id.clone(),
+                    permission_mode: if is_plan_turn(t) { "plan" } else if t.runtime_mode == "auto-accept-edits" { "acceptEdits" } else { "default" },
+                    mcp_config_path: mcp_config.clone(),
+                    extra_args: extra,
+                }),
+                env: env,
+            }
+        }
+        .Codex => {
+            let args = agent.build_codex_app_server_args()
+            args.append_cloned(h.args)
+            if !t.model.is_empty() {
+                args.push("-c")
+                args.push("model=${std.json.encode(t.model)}")
+            }
+            if t.orchestrator is .Some(access) {
+                args.push("-c")
+                args.push("mcp_servers.${ORCHESTRATOR_MCP_NAME}.url=${std.json.encode(access.url)}")
+                args.push("-c")
+                args.push("mcp_servers.${ORCHESTRATOR_MCP_NAME}.bearer_token_env_var=\"FALQ_ORCHESTRATOR_TOKEN\"")
+                env.push("FALQ_ORCHESTRATOR_TOKEN=${access.token}")
+            }
+            NativeLaunch { args: args, env: env }
+        }
+        .Pi => {
+            let args = agent.build_pi_rpc_args(t.model)
+            args.append_cloned(h.args)
+            NativeLaunch { args: args, env: env }
+        }
+        .OpenCode => {
+            let args: Vec<str> = ["serve", "--hostname", "127.0.0.1", "--port", "0"]
+            args.append_cloned(h.args)
+            env.push("OPENCODE_SERVER_PASSWORD=${password}")
+            if t.orchestrator is .Some(access) {
+                let w = std.json.Writer.new()
+                w.object() { mut root =>
+                    root.field_object("mcp") { mut servers =>
+                        servers.field_object(ORCHESTRATOR_MCP_NAME) { mut server =>
+                            server.field_str("type", "remote")
+                            server.field_str("url", access.url)
+                            server.field_object("headers") { mut hs => hs.field_str("Authorization", "Bearer ${access.token}") }
+                        }
+                    }
+                }
+                env.push("OPENCODE_CONFIG_CONTENT=${w.finish()}")
+            }
+            NativeLaunch { args: args, env: env }
+        }
+    }
+}
+
+priv fn start_native(t: ExternalTurn, h: store.HarnessConfig, driver: NativeDriver, session_id: str) -> NativeSession needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, http.Client, agent.TurnAbort, agent.TurnControl, agent.ProcessTracker } fails { agent.LlmError } {
+    let mcp_config = if driver == .Claude && t.orchestrator is .Some(access) { write_mcp_config(access) ?? "" } else { "" }
+    let password = if driver == .OpenCode { std.enc.hex_str((std.sys.Random.bytes(24u64) ?? fail native_failure("no randomness for the server's password")).view_of()) } else { "" }
+    let launch = native_launch(t, h, driver, session_id, mcp_config, password)
+    let child = try {
+        std.sys.spawn_io(
+            std.sys.Command {
+                program: h.command.clone(),
+                args: launch.args,
+                cwd: t.cwd.clone(),
+                env: .Some(agent.merge_child_env(t.base_env.view_of(), launch.env.view_of())),
+                stdout: .Capture,
+                stderr: .Capture,
+                timeout_ns: 0u64,
+            },
+            std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true },
+        )?
+    } catch {
+        std.sys.IoError { .. } => {
+            if !mcp_config.is_empty() { let _ = (try std.sys.Fs.remove(mcp_config)).is_ok() }
+            fail native_failure("failed to start '${h.command}'; is it installed and on PATH?")
+        }
+    }
+    agent.ProcessTracker.track(child.pid(), child.pid(), h.driver)
+    let s = NativeSession {
+        child: move child,
+        rx: agent.LineBuf.new(),
+        log: "",
+        driver: driver,
+        started_for: native_start_key(t, h),
+        started_ns: std.sys.Clock.now(),
+        session_id: session_id.clone(),
+        next_id: 1i64,
+        healthy: true,
+        execute_granted: false,
+        is_new: session_id.is_empty() || driver == .Pi,
+        claude: agent.ClaudeStreamDriver.new(),
+        codex: agent.CodexAppServerDriver.new(),
+        pi: agent.PiRpcDriver.new(),
+        opencode: agent.OpenCodeHttpDriver.new(),
+        endpoint: agent.OpenCodeEndpoint { base_url: "", password: password },
+    }
+    let opened: Result<(), agent.LlmError> = match driver {
+        .Claude => try s.open_claude()
+        .Codex => try s.open_codex(t)
+        .Pi => .Ok(())
+        .OpenCode => try s.open_opencode()
+    }
+    if !mcp_config.is_empty() { let _ = (try std.sys.Fs.remove(mcp_config)).is_ok() }
+    if opened is .Err(e) {
+        NativeSession.close(move s)
+        fail e.clone()
+    }
+    s
+}
+
+// ---- lines ----
+
+priv fn NativeSession.fresh_id(mut s: NativeSession) -> i64 {
+    s.next_id += 1i64
+    s.next_id
+}
+
+priv fn NativeSession.send(mut s: NativeSession, line: str) fails { agent.LlmError } {
+    try {
+        s.child.write_all(std.bytes.of_str("${line}\n").view_of())?
+    } catch {
+        std.sys.IoError { .. } => {
+            s.healthy = false
+            fail s.lost()
+        }
+    }
+}
+
+priv fn NativeSession.lost(mut s: NativeSession) -> agent.LlmError {
+    s.drain_log()
+    let tail = agent.strip_ansi(s.log).trim()
+    agent.LlmError { status: 502u64, message: if tail.is_empty() { "the agent ended unexpectedly" } else { "the agent ended unexpectedly: ${tail}" } }
+}
+
+/// Keeps the agent's stderr from filling its pipe, and the end of it for error messages.
+priv fn NativeSession.drain_log(mut s: NativeSession) {
+    let chunk = std.bytes.Bytes.new()
+    for _ in 0u64..16u64 {
+        chunk.clear()
+        if (s.child.read_stderr_within(mut chunk, 0u64) ?? 0u64) == 0u64 { return }
+        s.log.push(std.text.from_utf8_lossy(chunk.view_of()))
+        if s.log.len() > NATIVE_LOG_BYTES {
+            s.log = s.log[s.log.floor_char_boundary(s.log.len() - NATIVE_LOG_BYTES)..s.log.len()].clone()
+        }
+    }
+}
+
+/// The next line on stdout; `.None` when there was none for a while.
+priv fn NativeSession.next_line(mut s: NativeSession) -> Option<str> fails { agent.LlmError } {
+    if s.rx.next_line() is .Some(line) {
+        return .Some(std.text.from_utf8_lossy(line.view_of()))
+    }
+    s.drain_log()
+    let n = try {
+        s.rx.read_from(mut s.child, NATIVE_POLL_MS)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .TimedOut || kind == .WouldBlock { return .None }
+            0u64
+        }
+    }
+    if n == 0u64 {
+        s.healthy = false
+        fail s.lost()
+    }
+    if s.rx.next_line() is .Some(line) { .Some(std.text.from_utf8_lossy(line.view_of())) } else { .None }
+}
+
+priv fn stop_requested() -> bool needs { agent.TurnAbort, agent.TurnControl } {
+    agent.TurnAbort.requested() || agent.TurnControl.is_cancelled()
+}
+
+/// Fails once a setup is cancelled or has taken too long.
+priv fn check_native_setup(deadline: u64) needs { std.sys.Clock, agent.TurnAbort, agent.TurnControl } fails { agent.LlmError } {
+    if stop_requested() { fail agent.turn_cancelled() }
+    if std.sys.Clock.now() >= deadline { fail agent.LlmError { status: 504u64, message: "the agent did not open a session in time" } }
+}
+
+// ---- the turn ----
+
+/// What a running turn has come to.
+priv struct NativeTurn {
+    pub text: str = ""
+    pub usage: agent.TokenUsage = agent.TokenUsage {}
+    pub done: bool = false
+    pub error: str = ""
+    /// The tools that run now, by call id.
+    pub tools: Map<str, str> = Map.new()
+    /// How much of a tool's output was shown, for agents that send all of it each time.
+    pub shown: Map<str, u64> = Map.new()
+    /// The provider's own id of the turn.
+    pub turn_id: str = ""
+    /// How many replies are still to come; steering may add some.
+    pub replies: u64 = 1u64
+    /// When the agent took the prompt; 0 before that.
+    pub accepted_ns: u64 = 0u64
+    pub has_run: bool = false
+}
+
+priv fn NativeTurn.say(mut turn: NativeTurn, text: str) needs { agent.EventSink } {
+    if text.is_empty() { return }
+    turn.text.push(text)
+    agent.EventSink.emit(.TextDelta { text: text.clone() })
+}
+
+priv fn NativeTurn.start_tool(mut turn: NativeTurn, call_id: str, name: str, args_json: str) needs { agent.EventSink } {
+    if turn.tools.contains(call_id) { return }
+    turn.tools.insert(call_id.clone(), name.clone())
+    agent.EventSink.emit(.ToolStarted { call_id: call_id.clone(), name: name.clone(), args_json: args_json.clone() })
+}
+
+priv fn NativeTurn.tool_output(mut turn: NativeTurn, call_id: str, chunk: str) needs { agent.EventSink } {
+    if chunk.is_empty() { return }
+    agent.EventSink.emit(.ToolOutputDelta { call_id: call_id.clone(), name: turn.tools.lookup(call_id) ?? "tool", chunk: chunk.clone(), is_stderr: false })
+}
+
+/// Shows what is new in `all`, the whole output so far.
+priv fn NativeTurn.tool_output_so_far(mut turn: NativeTurn, call_id: str, all: str) needs { agent.EventSink } {
+    let seen = turn.shown.lookup(call_id) ?? 0u64
+    if all.len() <= seen || !all.is_char_boundary(seen) { return }
+    turn.shown.insert(call_id.clone(), all.len())
+    turn.tool_output(call_id, all[seen..all.len()])
+}
+
+priv fn NativeTurn.finish_tool(mut turn: NativeTurn, call_id: str, name: str, output: str, is_error: bool) needs { agent.EventSink } {
+    let known = turn.tools.remove(call_id) ?? name.clone()
+    agent.EventSink.emit(.ToolFinished { call_id: call_id.clone(), name: known, output: output.clone(), blocked: is_error })
+}
+
+/// Tells an agent that hung from one that works for long.
+priv struct NativeWatch {
+    pub quiet: agent.ActivityStallWatch
+    pub quiet_tool: agent.ActivityStallWatch
+    /// When a stopped turn is killed; 0 while nobody stopped it.
+    pub kill_at: u64 = 0u64
+}
+
+priv fn NativeWatch.new() -> NativeWatch needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let wall = std.sys.Clock.wall().ns
+    NativeWatch { quiet: agent.ActivityStallWatch.new(now, wall, NATIVE_QUIET_MS * 1_000_000u64), quiet_tool: agent.ActivityStallWatch.new(now, wall, NATIVE_QUIET_TOOL_MS * 1_000_000u64) }
+}
+
+priv fn NativeWatch.heard(mut w: NativeWatch) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let wall = std.sys.Clock.wall().ns
+    w.quiet.record_activity(now, wall)
+    w.quiet_tool.record_activity(now, wall)
+}
+
+/// Whether the turn has to be stopped now. Fails when it was, and did not end in time, or has hung.
+priv fn NativeWatch.must_stop(mut w: NativeWatch, turn: NativeTurn) -> bool needs { std.sys.Clock, agent.TurnAbort, agent.TurnControl } fails { agent.LlmError } {
+    let now = std.sys.Clock.now()
+    if w.kill_at > 0u64 {
+        if now >= w.kill_at { fail agent.turn_cancelled() }
+        return false
+    }
+    if stop_requested() {
+        w.kill_at = now + NATIVE_STOP_GRACE_MS * 1_000_000u64
+        return true
+    }
+    let wall = std.sys.Clock.wall().ns
+    let hung = w.quiet.tick(now, wall)
+    let tool_hung = w.quiet_tool.tick(now, wall)
+    if if turn.tools.is_empty() { hung } else { tool_hung } {
+        fail agent.LlmError { status: 504u64, message: "the agent has gone silent" }
+    }
+    false
+}
+
+/// What the modes of the turn, or else a person, say to a tool call.
+priv fn NativeSession.decide(mut s: NativeSession, t: ExternalTurn, kind: str, paths: Vec<str>, call_id: str, title: str, input_json: str) -> agent.ApprovalDecision needs { std.sys.Fs, agent.TurnControl, agent.ApprovalDetails } {
+    let verdict = agent.evaluate_harness_permission(agent.PolicyRequest {
+        runtime_mode: if t.runtime_mode.is_empty() { agent.RUNTIME_APPROVAL_REQUIRED } else { t.runtime_mode.clone() },
+        interaction_mode: if is_plan_turn(t) { "plan" } else { t.interaction_mode.clone() },
+        tool_kind: kind.clone(),
+        target_paths: paths.clone(),
+        cwd: t.cwd.clone(),
+        session_granted_execute: s.execute_granted,
+    })
+    match verdict {
+        .Allow => .Accept
+        .Deny { reason } => .Decline { feedback: reason.clone() }
+        .Ask => {
+            let id = if call_id.is_empty() { "native-${std.sync.next_unique_id()}" } else { call_id.clone() }
+            let allowed = agent.TurnControl.request_confirm(id, title, input_json)
+            let said = agent.ApprovalDetails.take(id)
+            let lasting = said == .Some(.AcceptForSession) || said == .Some(.AcceptAlways)
+            if allowed && lasting && kind == "execute" { s.execute_granted = true }
+            if !allowed { said ?? .Decline { feedback: "" } } else if lasting { said ?? .Accept } else { .Accept }
+        }
+    }
+}
+
+priv fn is_accepted(d: agent.ApprovalDecision) -> bool {
+    d == .Accept || d == .AcceptForSession || d == .AcceptAlways
+}
+
+priv fn json_str(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" }
+}
+
+/// Puts the `questions` of `payload_json` to a person one by one: each with its id, or its text when it has none, and the
+/// answer. `.None` when one was closed without an answer.
+priv fn ask_native_questions(payload_json: str, call_id: str) -> Option<Vec<(str, str)>> needs { agent.TurnControl } {
+    let v = std.json.Value.parse(payload_json) ?? return .None
+    let .Some(questions) = v.get_view("questions") else { return .None }
+    let out: Vec<(str, str)> = []
+    for i in 0u64..(if questions.is_array() { questions.len() } else { 0u64 }) {
+        let .Some(q) = questions.at_view(i) else { continue }
+        let options: Vec<str> = []
+        if q.get_view("options") is .Some(list) && list.is_array() {
+            for k in 0u64..list.len() {
+                if list.at_view(k) is .Some(o) { options.push(o.as_str() ?? json_str(o, "label")) }
+            }
+        }
+        let text = json_str(q, "question")
+        let .Some(answer) = agent.TurnControl.request_question("${call_id}-q${i}-${std.sync.next_unique_id()}", text, options) else { return .None }
+        let id = json_str(q, "id")
+        out.push((if id.is_empty() { text } else { id }, answer))
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+/// The prompt with the thread's story before it, when the agent has not heard it.
+priv fn NativeSession.whole_prompt(s: NativeSession, t: ExternalTurn) -> str {
+    if s.is_new && !t.handoff.is_empty() { "${t.handoff}\n\n${t.prompt}" } else { t.prompt.clone() }
+}
+
+/// [[NativeSession.whole_prompt]] for agents that take text only.
+priv fn NativeSession.text_prompt(s: NativeSession, t: ExternalTurn) -> str {
+    agent.claude_prompt(agent.ClaudeRunRequest { prompt: s.whole_prompt(t), cwd: t.cwd.clone(), attachments: t.attachments.clone() })
+}
+
+/// Runs one turn on the thread's agent, starting or replacing the process when needed, and keeps a healthy one.
+pub fn run_native_turn(t: ExternalTurn, h: store.HarnessConfig, driver: NativeDriver, session_id: str) -> agent.ExternalTurnResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, http.Client, agent.EventSink, agent.TurnAbort, agent.TurnControl, agent.ApprovalDetails, agent.ProcessTracker, NativeSessions } fails { agent.LlmError } {
+    let wanted = native_start_key(t, h)
+    let resume = session_id.clone()
+    let held = NativeSessions.checkout(t.thread_id, t.harness)
+    if held is .Some(handle) {
+        let now = std.sys.Clock.now()
+        let fits = std.hot.try_with_box_mut<NativeSession, bool>(handle) { mut s =>
+            // One whose session was taken from the thread, after an error say, starts over too.
+            let same = s.healthy && s.started_for == wanted && now - s.started_ns < NATIVE_MAX_AGE_NS && (s.session_id == session_id || driver == .Pi)
+            same && (s.child.try_wait() ?? .None) is .None
+        } ?? false
+        if !fits {
+            close_native(handle)
+            held = .None
+        }
+    }
+    let handle = match held {
+        .Some(kept) => kept
+        .None => {
+            let s = start_native(t, h, driver, resume)?
+            match std.hot.try_box_new_shared<NativeSession>(move s) {
+                .Ok(made) => made
+                .Err(back) => {
+                    NativeSession.close(move back)
+                    fail native_failure("too many live agents")
+                }
+            }
+        }
+    }
+    let ran = std.hot.try_with_box_mut<NativeSession, (Result<agent.ExternalTurnResult, agent.LlmError>, bool)>(handle) { mut s =>
+        let out: Result<agent.ExternalTurnResult, agent.LlmError> = try s.run(t)
+        // An error the agent reported itself leaves it usable; a cut-off turn might still talk.
+        if out is .Err(e) && (e.status == agent.TURN_CANCELLED_STATUS || e.status == 504u64) { s.healthy = false }
+        (out, s.healthy)
+    }
+    let (out, healthy) = ran ?? (.Err(native_failure("the agent is gone")), false)
+    if !(healthy && NativeSessions.checkin(t.thread_id, t.harness, handle)) {
+        close_native(handle)
+    }
+    match out {
+        .Ok(done) => done
+        .Err(e) => fail e
+    }
+}
+
+priv fn NativeSession.run(mut s: NativeSession, t: ExternalTurn) -> agent.ExternalTurnResult needs { std.sys.Fs, std.sys.Clock, http.Client, agent.EventSink, agent.TurnAbort, agent.TurnControl, agent.ApprovalDetails } fails { agent.LlmError } {
+    let turn = NativeTurn {}
+    let ran: Result<(), agent.LlmError> = match s.driver {
+        .Claude => try s.run_claude(t, mut turn)
+        .Codex => try s.run_codex(t, mut turn)
+        .Pi => try s.run_pi(t, mut turn)
+        .OpenCode => try s.run_opencode(t, mut turn)
+    }
+    s.is_new = false
+    for call_id in turn.tools.keys() {
+        turn.finish_tool(call_id, "tool", agent.CANCELLED_TOOL_OUTPUT, true)
+    }
+    if ran is .Err(e) { fail e.clone() }
+    if stop_requested() { fail agent.turn_cancelled() }
+    if !turn.error.is_empty() { fail agent.LlmError { status: 500u64, message: turn.error } }
+    agent.EventSink.emit(.TurnFinished { text: turn.text.clone(), steps: 1u64, usage: turn.usage })
+    // Pi's sessions cannot be opened again from here, so none is remembered.
+    agent.ExternalTurnResult { text: turn.text, provider_session_id: if s.driver == .Pi { "" } else { s.session_id.clone() }, usage: turn.usage, exit_code: 0i64 }
+}
+
+// ---- Claude ----
+
+priv fn NativeSession.open_claude(mut s: NativeSession) needs { std.sys.Clock, agent.TurnAbort, agent.TurnControl } fails { agent.LlmError } {
+    let id = "init-${s.fresh_id()}"
+    s.send(agent.encode_claude_init_request(id))?
+    let deadline = std.sys.Clock.now() + NATIVE_SETUP_MS * 1_000_000u64
+    // Its answer also says that the MCP config was read.
+    loop {
+        check_native_setup(deadline)?
+        let .Some(line) = s.next_line()? else { continue }
+        for frame in s.claude.on_line(line) {
+            if frame is .InitReply { .. } { return }
+            if frame is .Result { text, is_error: true, .. } { fail agent.LlmError { status: 500u64, message: text.clone() } }
+        }
+    }
+}
+
+/// The ACP kind of one of Claude's tools, and the files it changes.
+priv fn claude_tool_kind(name: str, input_json: str) -> (str, Vec<str>) {
+    match name {
+        "Read" | "LS" | "NotebookRead" => ("read", [])
+        "Glob" | "Grep" => ("search", [])
+        "Bash" | "BashOutput" | "KillShell" => ("execute", [])
+        "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => {
+            let v = std.json.Value.parse(input_json) ?? return ("edit", [])
+            let path = json_str(v, if name == "NotebookEdit" { "notebook_path" } else { "file_path" })
+            ("edit", if path.is_empty() { [] } else { [path] })
+        }
+        "WebFetch" | "WebSearch" => ("fetch", [])
+        _ => ("other", [])
+    }
+}
+
+/// `input_json` with the `answers` that `AskUserQuestion` reads.
+priv fn claude_answers(input_json: str, answers: Vec<(str, str)>) -> str {
+    let v = std.json.Value.parse(input_json) ?? return "{}"
+    let given = std.json.object()
+    for (question, answer) in answers { given.push(question, .Str { value: answer.clone() }) }
+    let out = std.json.object()
+    if v is .Object { keys, values } {
+        for i in 0u64..keys.len() { if keys[i] != "answers" { out.push(keys[i], values[i].clone()) } }
+    }
+    out.push("answers", given.finish())
+    out.finish().encode()
+}
+
+/// A `can_use_tool` request.
+priv struct ClaudeAsk {
+    pub req_id: str
+    pub tool: str
+    pub input_json: str
+    pub call_id: str
+}
+
+priv fn NativeSession.answer_claude(mut s: NativeSession, t: ExternalTurn, ask: ClaudeAsk) needs { std.sys.Fs, agent.TurnControl, agent.ApprovalDetails } fails { agent.LlmError } {
+    if ask.tool == "AskUserQuestion" {
+        let reply = match ask_native_questions(ask.input_json, ask.call_id) {
+            .Some(answers) => agent.encode_claude_control_response(ask.req_id, true, "", claude_answers(ask.input_json, answers))
+            .None => agent.encode_claude_control_response(ask.req_id, false, "The user closed the question without answering it.")
+        }
+        s.send(reply)?
+        return
+    }
+    let (kind, paths) = claude_tool_kind(ask.tool, ask.input_json)
+    let decision = s.decide(t, kind, paths, ask.call_id, ask.tool, ask.input_json)
+    let why = if decision is .Decline { feedback } { feedback.clone() } else { "" }
+    s.send(agent.encode_claude_control_response(ask.req_id, is_accepted(decision), why, ask.input_json))?
+}
+
+priv fn NativeSession.run_claude(mut s: NativeSession, t: ExternalTurn, mut turn: NativeTurn) needs { std.sys.Fs, std.sys.Clock, agent.EventSink, agent.TurnAbort, agent.TurnControl, agent.ApprovalDetails } fails { agent.LlmError } {
+    s.send(agent.encode_claude_user_frame(s.whole_prompt(t), t.attachments.view_of()))?
+    let watch = NativeWatch.new()
+    while turn.replies > 0u64 {
+        if watch.must_stop(turn)? {
+            s.send(agent.encode_claude_interrupt_request("stop-${s.fresh_id()}"))?
+            turn.replies = 1u64
+        }
+        if watch.kill_at == 0u64 {
+            for text in agent.TurnControl.drain_steer() {
+                let waits = agent.should_defer_claude_steer(text)
+                // One that waits gets a reply of its own.
+                if waits { turn.replies += 1u64 }
+                s.send(agent.encode_claude_user_frame(text, [], if waits { "" } else { "next" }))?
+            }
+        }
+        let .Some(line) = s.next_line()? else { continue }
+        watch.heard()
+        for frame in s.claude.on_line(line) {
+            match frame {
+                .TextDelta { text } => turn.say(text)
+                .ThinkingDelta { text } => agent.EventSink.emit(.ThinkingDelta { text: text.clone() })
+                .ToolStarted { call_id, name, args_json } => turn.start_tool(call_id, name, args_json)
+                .ToolFinished { call_id, name, output, is_error } => turn.finish_tool(call_id, name, output, is_error)
+                .ControlRequest { req_id, subtype, tool_name, tool_input_json, call_id } => {
+                    if subtype == "can_use_tool" {
+                        s.answer_claude(t, ClaudeAsk { req_id: req_id.clone(), tool: tool_name.clone(), input_json: tool_input_json.clone(), call_id: call_id.clone() })?
+                        watch.heard()
+                    } else {
+                        s.send(agent.encode_claude_control_response(req_id, false, "falq does not support '${subtype}'"))?
+                    }
+                }
+                .Result { session_id, text, input_tokens, output_tokens, cache_read_tokens, is_error, .. } => {
+                    if !session_id.is_empty() { s.session_id = session_id.clone() }
+                    turn.usage = turn.usage.plus(agent.TokenUsage { input_tokens: input_tokens, output_tokens: output_tokens, cache_read_tokens: cache_read_tokens })
+                    if is_error { turn.error = if text.is_empty() { "claude reported an error" } else { text.clone() } } else if turn.text.is_empty() { turn.text = text.clone() }
+                    turn.replies -= 1u64
+                }
+                _ => ()
+            }
+        }
+    }
+}
+
+// ---- Codex ----
+
+/// Waits for the answer to request `id` while no turn runs.
+priv fn NativeSession.codex_answer(mut s: NativeSession, id: i64) -> str needs { std.sys.Clock, agent.TurnAbort, agent.TurnControl } fails { agent.LlmError } {
+    let deadline = std.sys.Clock.now() + NATIVE_SETUP_MS * 1_000_000u64
+    loop {
+        check_native_setup(deadline)?
+        let .Some(line) = s.next_line()? else { continue }
+        match s.codex.on_line(line) {
+            .RpcResult { id: got, result_json } => if got == id { return result_json.clone() }
+            .RpcError { id: got, message, .. } => if got == id { fail agent.LlmError { status: 500u64, message: message.clone() } }
+            _ => ()
+        }
+    }
+}
+
+/// The `id` in the object `key` of a reply.
+priv fn codex_reply_id(raw: str, key: str) -> str {
+    let v = std.json.Value.parse(raw) ?? return ""
+    if v.get_view(key) is .Some(x) { json_str(x, "id") } else { "" }
+}
+
+priv fn NativeSession.open_codex(mut s: NativeSession, t: ExternalTurn) needs { std.sys.Clock, agent.TurnAbort, agent.TurnControl } fails { agent.LlmError } {
+    let hello = s.fresh_id()
+    s.send(agent.encode_codex_initialize(hello, "falq", "1.0"))?
+    let _ = s.codex_answer(hello)?
+    s.send(agent.encode_codex_initialized())?
+    let id = s.fresh_id()
+    if s.session_id.is_empty() {
+        let full = store.RuntimeMode.parse(t.runtime_mode) == .Some(.FullAccess) && !is_plan_turn(t)
+        let supervised = store.RuntimeMode.parse(t.runtime_mode) == .Some(.ApprovalRequired)
+        s.send(agent.encode_codex_thread_start(id, agent.CodexThreadStartSpec {
+            cwd: t.cwd.clone(),
+            model: t.model.clone(),
+            approval_policy: if full { "never" } else if supervised { "untrusted" } else { "on-request" },
+            sandbox: if full { "danger-full-access" } else if is_plan_turn(t) { "read-only" } else { "workspace-write" },
+        }))?
+    } else {
+        s.send(agent.encode_codex_thread_resume(id, s.session_id))?
+    }
+    let raw = try { s.codex_answer(id)? } catch {
+        agent.LlmError { status, message } => {
+            // Codex words this in many ways; whichever it is, the conversation cannot go on in there.
+            fail agent.LlmError { status: status, message: if s.session_id.is_empty() || status != 500u64 { message } else { "session not found: ${message}" } }
+        }
+    }
+    let opened = codex_reply_id(raw, "thread")
+    if opened.is_empty() { fail native_failure("codex opened no thread") }
+    s.session_id = opened
+}
+
+priv fn NativeSession.answer_codex(mut s: NativeSession, t: ExternalTurn, id: i64, kind: str, call_id: str, detail_json: str) needs { std.sys.Fs, agent.TurnControl, agent.ApprovalDetails } fails { agent.LlmError } {
+    if kind != "command" && kind != "fileChange" {
+        s.send("{\"id\":${id},\"error\":{\"code\":-32601,\"message\":\"falq does not support this request\"}}")?
+        return
+    }
+    let decision = s.decide(t, if kind == "command" { "execute" } else { "edit" }, [], call_id, if kind == "command" { "commandExecution" } else { "fileChange" }, detail_json)
+    let word = match decision {
+        .Accept => "accept"
+        .AcceptForSession | .AcceptAlways => "acceptForSession"
+        .Decline { .. } => "decline"
+        .Cancel => "cancel"
+    }
+    s.send(agent.encode_codex_approval_reply(id, word))?
+}
+
+priv fn NativeSession.run_codex(mut s: NativeSession, t: ExternalTurn, mut turn: NativeTurn) needs { std.sys.Fs, std.sys.Clock, agent.EventSink, agent.TurnAbort, agent.TurnControl, agent.ApprovalDetails } fails { agent.LlmError } {
+    let start_id = s.fresh_id()
+    s.send(agent.encode_codex_turn_start(start_id, s.session_id, s.text_prompt(t)))?
+    let watch = NativeWatch.new()
+    let steer: Vec<str> = []
+    while !turn.done {
+        if watch.must_stop(turn)? {
+            s.send(agent.encode_codex_turn_interrupt(s.fresh_id(), s.session_id, turn.turn_id))?
+        }
+        if watch.kill_at == 0u64 {
+            for text in agent.TurnControl.drain_steer() { steer.push(text.clone()) }
+            if !turn.turn_id.is_empty() {
+                for text in std.mem.take(mut steer) {
+                    s.send(agent.encode_codex_turn_steer(s.fresh_id(), agent.CodexTurnSteerSpec { thread_id: s.session_id.clone(), expected_turn_id: turn.turn_id.clone(), text: text.clone() }))?
+                }
+            }
+        }
+        let .Some(line) = s.next_line()? else { continue }
+        watch.heard()
+        match s.codex.on_line(line) {
+            .RpcResult { id, result_json } => if id == start_id { turn.turn_id = codex_reply_id(result_json, "turn") }
+            .RpcError { id, message, .. } => if id == start_id { fail agent.LlmError { status: 500u64, message: message.clone() } }
+            // A subagent's thread streams here too.
+            .TextDelta { thread_id, text, .. } => if thread_id == s.session_id { turn.say(text) }
+            .ThinkingDelta { thread_id, text, .. } => if thread_id == s.session_id { agent.EventSink.emit(.ThinkingDelta { text: text.clone() }) }
+            .ToolStarted { call_id, name, args_json } => turn.start_tool(call_id, name, args_json)
+            .ToolOutput { call_id, text } => turn.tool_output(call_id, text)
+            .ToolFinished { call_id, name, output, is_error } => turn.finish_tool(call_id, name, output, is_error)
+            .ApprovalRequest { id, kind, call_id, detail_json } => {
+                s.answer_codex(t, id, kind, call_id, detail_json)?
+                watch.heard()
+            }
+            .UserInputRequest { id, prompt_json } => {
+                let answers: Map<str, Vec<str>> = Map.new()
+                for (question, answer) in ask_native_questions(prompt_json, "codex-${id}") ?? [] { answers.insert(question.clone(), [answer.clone()]) }
+                s.send(agent.encode_codex_user_input_reply(id, answers))?
+                watch.heard()
+            }
+            .TurnCompleted { thread_id, status, input_tokens, output_tokens, cached_tokens, .. } => if thread_id == s.session_id {
+                turn.usage = agent.TokenUsage { input_tokens: std.num.max(input_tokens - cached_tokens, 0i64), output_tokens: output_tokens, cache_read_tokens: cached_tokens }
+                if status == "failed" { turn.error = if s.codex.last_error.is_empty() { "codex reported an error" } else { s.codex.last_error.clone() } }
+                turn.done = true
+            }
+            .Ignored => ()
+        }
+    }
+}
+
+// ---- Pi ----
+
+/// Answers a dialog of one of Pi's extensions.
+priv fn NativeSession.answer_pi(mut s: NativeSession, t: ExternalTurn, request_id: str, kind: str, payload_json: str) needs { std.sys.Fs, agent.TurnControl, agent.ApprovalDetails } fails { agent.LlmError } {
+    if kind != "select" && kind != "confirm" && kind != "input" && kind != "editor" { return }
+    let v = std.json.Value.parse(payload_json) ?? .Null
+    let title = json_str(v, "title")
+    let message = json_str(v, "message")
+    if kind == "confirm" {
+        let yes = is_accepted(s.decide(t, "other", [], request_id, if title.is_empty() { "confirm" } else { title }, payload_json))
+        s.send(agent.encode_pi_ui_response(request_id, if yes { "true" } else { "false" }))?
+        return
+    }
+    let options: Vec<str> = []
+    if v.get_view("options") is .Some(list) && list.is_array() {
+        for i in 0u64..list.len() {
+            if list.at_view(i) is .Some(o) && o.as_str() is .Some(text) { options.push(text) }
+        }
+    }
+    let question = if message.is_empty() { title } else { "${title}\n${message}" }
+    let answer = agent.TurnControl.request_question("pi-${request_id}", question, options)
+    s.send(match answer {
+        .Some(text) => agent.encode_pi_ui_response(request_id, std.json.encode(text))
+        .None => agent.encode_pi_ui_response(request_id, "null", true)
+    })?
+}
+
+priv fn NativeSession.run_pi(mut s: NativeSession, t: ExternalTurn, mut turn: NativeTurn) needs { std.sys.Fs, std.sys.Clock, agent.EventSink, agent.TurnAbort, agent.TurnControl, agent.ApprovalDetails } fails { agent.LlmError } {
+    let prompt_id = "p${s.fresh_id()}"
+    s.send(agent.encode_pi_prompt(prompt_id, s.text_prompt(t)))?
+    let watch = NativeWatch.new()
+    while !turn.done {
+        if watch.must_stop(turn)? {
+            for line in agent.encode_pi_stop("stop${s.fresh_id()}") { s.send(line)? }
+        }
+        if watch.kill_at == 0u64 {
+            for text in agent.TurnControl.drain_steer() { s.send(agent.encode_pi_prompt("s${s.fresh_id()}", text, true))? }
+        }
+        let next = s.next_line()?
+        if next is .Some(line) {
+            watch.heard()
+            for frame in s.pi.push(std.bytes.of_str("${line}\n").view_of()) {
+                match frame {
+                    .Response { id, success, error, .. } => if id == prompt_id {
+                        if !success { fail agent.LlmError { status: 500u64, message: if error.is_empty() { "pi refused the prompt" } else { error.clone() } } }
+                        turn.accepted_ns = std.sys.Clock.now()
+                    }
+                    .TextDelta { text } => turn.say(text)
+                    .ThinkingDelta { text } => agent.EventSink.emit(.ThinkingDelta { text: text.clone() })
+                    .ToolStarted { call_id, name, args_json } => turn.start_tool(call_id, name, args_json)
+                    .ToolUpdate { call_id, text } => turn.tool_output_so_far(call_id, text)
+                    .ToolFinished { call_id, name, output, is_error } => turn.finish_tool(call_id, name, output, is_error)
+                    .TurnEnd { input_tokens, output_tokens, cache_read_tokens, cost_usd } => {
+                        turn.usage = turn.usage.plus(agent.TokenUsage { input_tokens: input_tokens, output_tokens: output_tokens, cache_read_tokens: cache_read_tokens, cost_micro_usd: (cost_usd * 1_000_000.0f64).to_i64() })
+                    }
+                    .ExtensionUiRequest { request_id, kind, payload_json } => {
+                        s.answer_pi(t, request_id, kind, payload_json)?
+                        watch.heard()
+                    }
+                    .Ignored => ()
+                }
+            }
+        }
+        if s.pi.is_running() { turn.has_run = true }
+        turn.done = if turn.has_run { !s.pi.is_running() } else { turn.accepted_ns > 0u64 && std.sys.Clock.now() - turn.accepted_ns > PI_START_MS * 1_000_000u64 }
+    }
+    turn.error = s.pi.last_error.clone()
+}
+
+// ---- OpenCode ----
+
+/// Waits until the server says where it listens.
+priv fn NativeSession.open_opencode(mut s: NativeSession) needs { std.sys.Clock, http.Client, agent.TurnAbort, agent.TurnControl } fails { agent.LlmError } {
+    let deadline = std.sys.Clock.now() + NATIVE_SETUP_MS * 1_000_000u64
+    while s.endpoint.base_url.is_empty() {
+        check_native_setup(deadline)?
+        let .Some(line) = s.next_line()? else { continue }
+        let at = line.find("http://") catch { NotFound {} => continue }
+        s.endpoint.base_url = std.text.split_whitespace(line[at..line.len()])[0u64].clone()
+    }
+    if s.session_id.is_empty() {
+        s.session_id = agent.opencode_create_session(s.endpoint)?
+    }
+}
+
+/// Answers a question of OpenCode, or closes it, so that its turn goes on.
+priv fn NativeSession.answer_opencode_question(s: NativeSession, question_id: str, payload_json: str) needs { http.Client, agent.TurnControl } fails { agent.LlmError } {
+    let answers = ask_native_questions(payload_json, "opencode-${question_id}")
+    let verb = if answers is .Some(_) { "reply" } else { "reject" }
+    let w = std.json.Writer.new()
+    w.object() { mut root =>
+        if answers is .Some(all) {
+            root.field_array("answers") { mut list =>
+                for (_, answer) in all { list.value<Vec<str>>([answer.clone()]) }
+            }
+        }
+    }
+    let basic = std.enc.base64_str(std.bytes.of_str("opencode:${s.endpoint.password}").view_of(), .Standard)
+    let req = http.ClientRequest.post(agent.opencode_url(s.endpoint, ["question", question_id.clone(), verb])).with_header("authorization", "Basic ${basic}") catch {
+        err => fail native_failure("the password of the opencode server is no header: ${std.text.show(err)}")
+    }
+    let resp = http.Client.execute(req.with_json_body(w.finish())) catch { err => fail native_failure("transport failure: ${err.describe()}") }
+    if !resp.is_ok() { fail native_failure("opencode did not take the answer to its question") }
+}
+
+priv fn NativeSession.on_opencode(mut s: NativeSession, t: ExternalTurn, mut turn: NativeTurn, frame: agent.OpenCodeSseFrame) needs { std.sys.Fs, http.Client, agent.EventSink, agent.TurnControl, agent.ApprovalDetails } fails { agent.LlmError } {
+    match frame {
+        .TextDelta { session_id, text } => if session_id == s.session_id { turn.say(text) }
+        .ToolUpdate { session_id, call_id, name, status, output } => if session_id == s.session_id {
+            turn.start_tool(call_id, name, "{}")
+            match status {
+                "completed" | "error" => turn.finish_tool(call_id, name, output, status == "error")
+                _ => turn.tool_output_so_far(call_id, output)
+            }
+        }
+        .PermissionAsked { session_id, permission_id, title, metadata_json } => {
+            let kind = match std.text.splitn(title, ":", 2u64)[0u64] {
+                "bash" => "execute"
+                "edit" | "write" => "edit"
+                "read" | "glob" | "grep" | "list" => "read"
+                _ => "other"
+            }
+            let word = match s.decide(t, kind, [], permission_id, title, metadata_json) {
+                .Accept => "once"
+                .AcceptForSession | .AcceptAlways => "always"
+                .Decline { .. } | .Cancel => "reject"
+            }
+            let _ = agent.opencode_reply_permission(s.endpoint, session_id, permission_id, word)?
+        }
+        .QuestionAsked { question_id, payload_json, .. } => s.answer_opencode_question(question_id, payload_json)?
+        .SessionIdle { session_id } => if session_id == s.session_id { turn.done = true }
+        .SessionError { session_id, message } => if session_id.is_empty() || session_id == s.session_id {
+            turn.error = message.clone()
+            turn.done = true
+        }
+        .Ignored => ()
+    }
+}
+
+/// Between two events the stream cannot be interrupted other than by the scope of the turn, so a message that steers
+/// waits for the next one, at most the server's heartbeat. A stopped turn ends with its server.
+priv fn NativeSession.run_opencode(mut s: NativeSession, t: ExternalTurn, mut turn: NativeTurn) needs { std.sys.Fs, http.Client, agent.EventSink, agent.TurnAbort, agent.TurnControl, agent.ApprovalDetails } fails { agent.LlmError } {
+    let listen = agent.opencode_event_request(s.endpoint)?
+    let opened = http.Client.open(listen) catch { err => fail native_failure("transport failure: ${err.describe()}") }
+    let (status, _, body) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move body)
+    if status >= 400u16 {
+        s.healthy = false
+        fail native_failure("opencode refused its event stream with HTTP ${status}")
+    }
+    // Only after the stream is open, so that nothing of the reply is missed.
+    let _ = agent.opencode_send_prompt_async(s.endpoint, s.session_id, s.text_prompt(t), t.model)?
+    let parser = http.SseParser.new()
+    while !turn.done {
+        s.drain_log()
+        if stop_requested() { fail agent.turn_cancelled() }
+        for text in agent.TurnControl.drain_steer() { let _ = agent.opencode_send_prompt_async(s.endpoint, s.session_id, text, t.model)? }
+        let chunk = http.Client.read_body(mut body, 65_536u64) catch {
+            err => {
+                s.healthy = false
+                if stop_requested() { fail agent.turn_cancelled() }
+                fail native_failure("transport failure: ${err.describe()}")
+            }
+        }
+        let at: u64 = 0u64
+        loop {
+            let next = parser.step(chunk.data.view_of(), mut at) catch { _ => fail native_failure("opencode sent a malformed event") }
+            let .Some(ev) = next else { break }
+            s.on_opencode(t, mut turn, s.opencode.on_data(std.text.from_utf8_lossy(ev.data)))?
+        }
+        if chunk.done && !turn.done {
+            s.healthy = false
+            fail s.lost()
+        }
+    }
+}

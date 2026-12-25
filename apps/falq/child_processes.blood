@@ -1,0 +1,136 @@
+/// Keeps account of the child processes turns start, in memory and on disk, so that none outlives its turn, its thread
+/// or the server.
+namespace falq
+
+/// Who a child is, beyond its pid, which the system hands out again.
+pub struct ChildJournalState {
+    priv start_ticks: Map<u32, u64>
+}
+
+/// Records children under `state_dir` for the next server to end if this one dies. Every handle needs its own `close`.
+pub struct ChildJournal {
+    /// Empty when nothing is written to disk.
+    pub state_dir: str
+    priv boot_id: str
+    priv state: std.sync.Shared<std.sync.Mutex<ChildJournalState>>
+}
+
+/// The journal of the server on the database at `db_path`; one in memory has none on disk.
+pub fn ChildJournal.new(db_path: str) -> ChildJournal needs { std.sys.Fs } {
+    ChildJournal {
+        // Beside the database, so that two servers never end each other's children.
+        state_dir: if db_path.is_empty() || db_path == ":memory:" { "" } else { "${db_path}.state" },
+        boot_id: agent.read_boot_id(),
+        state: std.sync.Shared.new_mutex<ChildJournalState>(ChildJournalState { start_ticks: Map.new() }),
+    }
+}
+
+pub fn ChildJournal.share(j: ChildJournal) -> ChildJournal {
+    ChildJournal { state_dir: j.state_dir.clone(), boot_id: j.boot_id.clone(), state: j.state.share() }
+}
+
+pub fn ChildJournal.close(move j: ChildJournal) {
+    let ChildJournal { state, .. } = move j
+    std.sync.Shared.release_mutex<ChildJournalState>(move state)
+}
+
+/// Ends the children an earlier server on the same database left running, and returns how many there were. Call it before
+/// this one starts any.
+pub fn ChildJournal.reap_stale(j: ChildJournal) -> u64 needs { std.sys.Fs, std.sys.Process } {
+    if j.state_dir.is_empty() { 0u64 } else { agent.reap_stale_proc_journals(j.state_dir) }
+}
+
+priv fn ChildJournal.record(j: ChildJournal, pid: u32, pgid: u32, holder: str, label: str) needs { std.sys.Fs } {
+    let .Some(ticks) = agent.read_proc_start_ticks(pid) else { return }
+    std.sync.Shared.with_mutex<ChildJournalState, ()>(j.state) { mut st => let _ = st.start_ticks.insert(pid, ticks) }
+    if !j.state_dir.is_empty() {
+        agent.save_proc_journal(j.state_dir, agent.PersistedProcRecord { id: "${pid}", pid: pid, pgid: pgid, turn_id: holder.clone(), label: label.clone(), boot_id: j.boot_id.clone(), start_ticks: ticks })
+    }
+}
+
+priv fn ChildJournal.forget(j: ChildJournal, pid: u32) needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex<ChildJournalState, ()>(j.state) { mut st => let _ = st.start_ticks.remove(pid) }
+    if !j.state_dir.is_empty() { agent.remove_proc_journal(j.state_dir, "${pid}") }
+}
+
+/// Whether `pid` is still the process that was recorded under it.
+priv fn ChildJournal.is_same(j: ChildJournal, pid: u32) -> bool needs { std.sys.Fs } {
+    let known = std.sync.Shared.with_mutex<ChildJournalState, Option<u64>>(j.state) { mut st => try st.start_ticks.get(pid) }
+    // Where the system tells no start times, the pid is all there is to go by.
+    known is .None || agent.read_proc_start_ticks(pid) == known
+}
+
+/// What an agent kept warm between the turns of a thread is filed under, since it outlives each of them.
+priv fn warm_holder(thread_id: str) -> str { "warm:${thread_id}" }
+
+/// Files the children it hears of under `holder`: a turn, or [[warm_holder]].
+pub layer RuntimeProcessTracker(processes: agent.ProcessRegistry, journal: ChildJournal, holder: str): agent.ProcessTracker needs { std.sys.Fs, std.sys.Clock } {
+    fn track(pid: u32, pgid: u32, label: str) {
+        forget_gone_children(processes, journal)
+        processes.register(pid, holder, label, wall_ms(), pgid)
+        journal.record(pid, pgid, holder, label)
+    }
+    fn untrack(pid: u32) {
+        let _ = processes.unregister(pid)
+        journal.forget(pid)
+    }
+}
+
+/// Drops the children that ended without anyone saying so, such as an agent whose idle session was closed: their pids may
+/// belong to others by now.
+priv fn forget_gone_children(processes: agent.ProcessRegistry, journal: ChildJournal) needs { std.sys.Fs } {
+    for p in processes.list_all() {
+        if !journal.is_same(p.pid) {
+            let _ = processes.unregister(p.pid)
+            journal.forget(p.pid)
+        }
+    }
+}
+
+/// Ends the children of one holder: with `SIGTERM` and a grace period, or at once when that is 0. Returns how many there
+/// were.
+priv fn end_children(fx: FalqRuntime, holder: str, grace_ms: u64) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    forget_gone_children(fx.processes, fx.children)
+    let there = fx.processes.active_for_turn(holder)
+    provide { agent.ProcessSignalerLive } {
+        if grace_ms > 0u64 {
+            let _ = fx.processes.kill_turn(holder, grace_ms)
+        } else {
+            for p in there {
+                let _ = agent.ProcessSignaler.kill_process_tree(p, std.sys.SIGKILL)
+                let _ = fx.processes.unregister(p.pid)
+            }
+        }
+    }
+    for p in there { fx.children.forget(p.pid) }
+    there.len()
+}
+
+/// [[end_children]] for every holder, with one grace period between them.
+pub fn end_all_children(fx: FalqRuntime, grace_ms: u64) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    forget_gone_children(fx.processes, fx.children)
+    let there = fx.processes.list_all()
+    provide { agent.ProcessSignalerLive } {
+        let _ = fx.processes.kill_all(grace_ms)
+    }
+    for p in there { fx.children.forget(p.pid) }
+    there.len()
+}
+
+/// The holder of a terminal's shell until the turn that asked for it takes it over.
+priv fn terminal_holder(terminal_id: str) -> str { "terminal:${terminal_id}" }
+
+/// Files the shells of the terminals opened in its scope under `holder`, so that they end with it.
+pub layer AdoptedTerminals(processes: agent.ProcessRegistry, journal: ChildJournal, holder: str): agent.AcpTerminalBridge needs { agent.AcpTerminalBridge, std.sys.Fs, std.sys.Clock } {
+    fn create(command: str, args: [str], cwd: str) -> Result<str, str> {
+        let made = agent.AcpTerminalBridge.create(command, args, cwd)
+        if made is .Ok(id) {
+            for p in processes.active_for_turn(terminal_holder(id)) {
+                provide { RuntimeProcessTracker(processes, journal, holder) } { agent.ProcessTracker.track(p.pid, p.pgid, p.label) }
+            }
+        }
+        made
+    }
+
+    ..
+}

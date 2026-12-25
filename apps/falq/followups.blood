@@ -62,9 +62,34 @@ priv fn deliver_followup(fx: FalqRuntime, item: store.QueuedMessageRow, parent: 
     sent
 }
 
-/// Starts the follow-up that is next on an idle thread. One that cannot start stays first.
+/// What `queue_held` carries.
+@derive(std.Json)
+pub struct QueueHeldEvent {
+    pub thread_id: str
+    pub held: bool
+}
+
+priv fn set_followups_held(fx: FalqRuntime, thread_id: str, held: bool) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let now_ms = wall_ms()
+    let saved = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => (try s.set_queue_held(thread_id, held, now_ms)).is_ok() }
+    if saved { publish_thread_event(fx, thread_id, "queue_held", std.json.encode(QueueHeldEvent { thread_id: thread_id.clone(), held: held })) }
+}
+
+/// Keeps the follow-ups of a thread waiting, whatever turns end on it, until [[resume_followups]].
+priv fn hold_followups(fx: FalqRuntime, thread_id: str) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    set_followups_held(fx, thread_id, true)
+}
+
+/// Lets the follow-ups of a thread start again, the first at once when the thread is idle.
+priv fn resume_followups(fx: FalqRuntime, thread_id: str) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    set_followups_held(fx, thread_id, false)
+    if fx.turns.active_turn(thread_id) is .None { start_next_queued(fx, thread_id) }
+}
+
+/// Starts the follow-up that is next on an idle thread, unless they are held. One that cannot start stays first.
 priv fn start_next_queued(fx: FalqRuntime, thread_id: str) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let next = std.sync.Shared.with_mutex<store.Store, Option<store.QueuedMessageRow>>(fx.db) { mut s =>
+        if s.is_queue_held(thread_id) ?? false { return .None }
         let popped = s.pop_next_queued_message(thread_id) ?? .None
         if popped is .Some(_) { publish_queue(fx, mut s, thread_id) }
         popped

@@ -77,6 +77,16 @@ pub layer AcpMcpRelay.None: AcpMcpRelay {
     }
 }
 
+/// What a person said beyond yes or no to the approvals that [[TurnControl.request_confirm]] asks for.
+pub shareable service ApprovalDetails default ApprovalDetails.None {
+    /// The whole answer about `call_id`, handed out once; `.None` when there was only a yes or a no.
+    fn take(call_id: str) -> Option<ApprovalDecision>
+}
+
+pub layer ApprovalDetails.None: ApprovalDetails {
+    fn take(_call_id: str) -> Option<ApprovalDecision> { .None }
+}
+
 /// Idle ACP sessions kept between turns, as `std.hot` handles of `AcpSession`. A handle has exactly
 /// one owner: `checkout` gives it to the caller, and `checkin` takes it back.
 pub shareable service AcpSessions {
@@ -914,8 +924,12 @@ priv fn acp_runtime_mode(turn: AcpTurnRequest) -> str {
     }
 }
 
+priv fn is_approval(d: ApprovalDecision) -> bool {
+    d == .Accept || d == .AcceptForSession || d == .AcceptAlways
+}
+
 /// What the turn's modes, or else a human, say to `action`.
-priv fn AcpSession.decide(s: AcpSession, action: AcpAction, turn: AcpTurnRequest) -> ApprovalDecision needs { std.sys.Fs, TurnControl } {
+priv fn AcpSession.decide(s: AcpSession, action: AcpAction, turn: AcpTurnRequest) -> ApprovalDecision needs { std.sys.Fs, TurnControl, ApprovalDetails } {
     let verdict = evaluate_harness_permission(PolicyRequest {
         runtime_mode: acp_runtime_mode(turn),
         interaction_mode: turn.interaction_mode.clone(),
@@ -931,7 +945,12 @@ priv fn AcpSession.decide(s: AcpSession, action: AcpAction, turn: AcpTurnRequest
         .Deny { reason } => .Decline { feedback: reason }
         .Ask => {
             let id = if action.call_id.is_empty() { "acp-${std.sync.next_unique_id()}" } else { action.call_id.clone() }
-            if !turn.interactive_confirm || !TurnControl.request_confirm(id, action.title, action.input_json) {
+            let allowed = turn.interactive_confirm && TurnControl.request_confirm(id, action.title, action.input_json)
+            match ApprovalDetails.take(id) {
+                .Some(said) => if is_approval(said) == allowed { return said }
+                .None => ()
+            }
+            if !allowed {
                 .Decline { feedback: "" }
             } else if turn.confirm_for_session {
                 .AcceptForSession
@@ -942,7 +961,7 @@ priv fn AcpSession.decide(s: AcpSession, action: AcpAction, turn: AcpTurnRequest
     }
 }
 
-priv fn AcpSession.answer_permission(mut s: AcpSession, params_json: str, turn: AcpTurnRequest) -> str needs { std.sys.Fs, TurnControl } {
+priv fn AcpSession.answer_permission(mut s: AcpSession, params_json: str, turn: AcpTurnRequest) -> str needs { std.sys.Fs, TurnControl, ApprovalDetails } {
     let (action, options) = s.read_permission(params_json)
     let decision = s.decide(action, turn)
     if action.kind == "execute" && needs_client_session_grant(decision, s.flavor) {
@@ -957,12 +976,12 @@ priv fn AcpSession.answer_permission(mut s: AcpSession, params_json: str, turn: 
 }
 
 /// Whether the agent may have falq do `action` for it.
-priv fn AcpSession.granted(mut s: AcpSession, action: AcpAction, turn: AcpTurnRequest) -> bool needs { std.sys.Fs, TurnControl } {
+priv fn AcpSession.granted(mut s: AcpSession, action: AcpAction, turn: AcpTurnRequest) -> bool needs { std.sys.Fs, TurnControl, ApprovalDetails } {
     let decision = s.decide(action, turn)
-    if action.kind == "execute" && decision == .AcceptForSession {
+    if action.kind == "execute" && (decision == .AcceptForSession || decision == .AcceptAlways) {
         s.execute_granted = true
     }
-    decision == .Accept || decision == .AcceptForSession
+    is_approval(decision)
 }
 
 priv const ACP_ELICIT_CANCELLED: str = "{\"action\":\"cancel\"}"
@@ -1322,7 +1341,7 @@ priv fn acp_fs_read(root: str, params_json: str) -> str needs { std.sys.Fs } fai
 }
 
 /// Answers `fs/write_text_file` once `turn` grants the write.
-priv fn AcpSession.write_file(mut s: AcpSession, params_json: str, turn: AcpTurnRequest) -> str needs { std.sys.Fs, TurnControl, NodeTunnel } fails { jsonrpc.RpcError } {
+priv fn AcpSession.write_file(mut s: AcpSession, params_json: str, turn: AcpTurnRequest) -> str needs { std.sys.Fs, TurnControl, ApprovalDetails, NodeTunnel } fails { jsonrpc.RpcError } {
     let p = acp_fs_params(params_json)?
     let full = if s.machine_id.is_empty() { acp_fs_target(s.cwd, p.path)? } else { acp_remote_fs_target(s.cwd, p.path)? }
     if !s.granted(AcpAction { kind: "edit", paths: [full.clone()], title: "fs/write_text_file", input_json: params_json.clone() }, turn) {
@@ -1376,7 +1395,7 @@ priv fn acp_bridged<T>(move res: Result<T, str>) -> T fails { jsonrpc.RpcError }
 /// Runs one `terminal/*` request. `.None` means the answer comes later, from [[AcpSession.answer_waits]].
 /// Starting a command needs the same grant as writing a file. The bridge has no place for the agent's
 /// `env` and `outputByteLimit`, so those are ignored.
-priv fn AcpSession.serve_terminal(mut s: AcpSession, req: jsonrpc.Request, params: str, turn: AcpTurnRequest) -> Option<str> needs { std.sys.Fs, TurnControl, AcpTerminalBridge } fails { jsonrpc.RpcError } {
+priv fn AcpSession.serve_terminal(mut s: AcpSession, req: jsonrpc.Request, params: str, turn: AcpTurnRequest) -> Option<str> needs { std.sys.Fs, TurnControl, ApprovalDetails, AcpTerminalBridge } fails { jsonrpc.RpcError } {
     let p = acp_terminal_params(params)?
     if req.method == "terminal/create" {
         if p.command.is_empty() {
@@ -1503,7 +1522,7 @@ priv fn AcpSession.serve_mcp(mut s: AcpSession, method: str, params_json: str) -
 
 /// Runs an agent-to-client request of the turn `turn`. Whatever changes something needs its approval, or
 /// that of a human when it is interactive.
-priv fn AcpSession.serve(mut s: AcpSession, req: jsonrpc.Request, turn: AcpTurnRequest) -> Option<str> needs { std.sys.Fs, TurnControl, NodeTunnel, AcpTerminalBridge, AcpMcpRelay } fails { jsonrpc.RpcError } {
+priv fn AcpSession.serve(mut s: AcpSession, req: jsonrpc.Request, turn: AcpTurnRequest) -> Option<str> needs { std.sys.Fs, TurnControl, ApprovalDetails, NodeTunnel, AcpTerminalBridge, AcpMcpRelay } fails { jsonrpc.RpcError } {
     let params = req.params ?? "{}"
     if req.method == "session/request_permission" {
         return .Some(s.answer_permission(params, turn))
@@ -1529,7 +1548,7 @@ priv fn AcpSession.serve(mut s: AcpSession, req: jsonrpc.Request, turn: AcpTurnR
 }
 
 /// Answers a request that came in while a turn runs.
-priv fn AcpSession.answer(mut s: AcpSession, req: jsonrpc.Request, turn: AcpTurnRequest) needs { std.sys.Fs, TurnControl, NodeTunnel, AcpTerminalBridge, AcpMcpRelay } {
+priv fn AcpSession.answer(mut s: AcpSession, req: jsonrpc.Request, turn: AcpTurnRequest) needs { std.sys.Fs, TurnControl, ApprovalDetails, NodeTunnel, AcpTerminalBridge, AcpMcpRelay } {
     let served: Result<Option<str>, jsonrpc.RpcError> = try s.serve(req, turn)
     match served {
         .Ok(.Some(result)) => s.rpc.reply(req.id, result)
@@ -1554,7 +1573,7 @@ priv fn AcpSession.refuse(mut s: AcpSession, req: jsonrpc.Request) {
 }
 
 /// Answers a request of a prompt that has been cancelled. Nothing new may start, but what runs may finish.
-priv fn AcpSession.answer_cancelled(mut s: AcpSession, req: jsonrpc.Request, turn: AcpTurnRequest) needs { std.sys.Fs, TurnControl, NodeTunnel, AcpTerminalBridge, AcpMcpRelay } {
+priv fn AcpSession.answer_cancelled(mut s: AcpSession, req: jsonrpc.Request, turn: AcpTurnRequest) needs { std.sys.Fs, TurnControl, ApprovalDetails, NodeTunnel, AcpTerminalBridge, AcpMcpRelay } {
     match req.method {
         "session/request_permission" => s.rpc.reply(req.id, ACP_PERMISSION_CANCELLED)
         "elicitation/create" => s.rpc.reply(req.id, ACP_ELICIT_CANCELLED)
@@ -1966,13 +1985,19 @@ pub fn AcpSessions.close_session(thread_id: str, harness: str, session_id: str) 
 /// Learns what an agent offers by opening a session and throwing it away. Some agents announce their
 /// commands and options only after `session/new` has answered, so this waits up to `grace_ms` for them.
 pub fn probe_harness_acp(req: AcpTurnRequest, grace_ms: u64 = 5000u64) -> AcpSessionSnapshot needs { std.sys.Process, std.sys.Clock } fails { LlmError } {
+    provide { NoopProcessTracker } { probe_harness_acp_tracked(req, grace_ms)? }
+}
+
+/// [[probe_harness_acp]], reporting the agent to [[ProcessTracker]].
+pub fn probe_harness_acp_tracked(req: AcpTurnRequest, grace_ms: u64 = 5000u64) -> AcpSessionSnapshot needs { std.sys.Process, std.sys.Clock, ProcessTracker } fails { LlmError } {
     let probe = req.clone()
     probe.session_id = ""
     probe.allow_client_fs = false
     provide { TurnAbort.None, NoopTurnControl, NodeTunnel.None, AcpTerminalBridge.None } {
-        let s = AcpSession.start(probe)?
+        let s = AcpSession.start_tracked(probe)?
         s.await_late_settings(std.sys.Clock.now() + grace_ms * 1000000u64)
-        let snap = s.snapshot()
+        // Newer agents name their models only as the values of a config option.
+        let snap = AcpSessionSnapshot { available_models: s.discovered_models(), ..s.snapshot() }
         let sid = s.session_id.clone()
         // The agent ends either way; this only keeps the probe out of its history.
         for (method, offered) in [("session/close", s.agent.close), ("session/delete", s.agent.delete)] {
@@ -2170,11 +2195,16 @@ priv fn AcpSession.sync_options(mut s: AcpSession, req: AcpTurnRequest, deadline
 
 /// Starts `req.launch` on this machine and opens a session with it.
 pub fn AcpSession.start(req: AcpTurnRequest) -> AcpSession needs { std.sys.Process, std.sys.Clock, TurnAbort, TurnControl, NodeTunnel, AcpTerminalBridge } fails { LlmError } {
+    provide { NoopProcessTracker } { AcpSession.start_tracked(req)? }
+}
+
+/// [[AcpSession.start]], reporting the agent to [[ProcessTracker]].
+pub fn AcpSession.start_tracked(req: AcpTurnRequest) -> AcpSession needs { std.sys.Process, std.sys.Clock, TurnAbort, TurnControl, NodeTunnel, AcpTerminalBridge, ProcessTracker } fails { LlmError } {
     let launch = req.launch.clone()
     let overrides = launch.env ?? []
     launch.env = .Some(merge_child_env(req.base_env.view_of(), overrides.view_of()))
     let rpc = try {
-        StdioRpc.spawn(launch)?
+        StdioRpc.spawn_tracked(launch)?
     } catch {
         std.sys.IoError { .. } => fail LlmError { status: 0u64, message: "failed to start acp agent '${req.launch.program}'; is it installed and on PATH?" }
     }
@@ -2718,6 +2748,11 @@ pub fn AcpSession.prompt(mut s: AcpSession, req: AcpTurnRequest) -> ExternalTurn
 
 /// [[AcpSession.prompt]] whose agent may also use the MCP servers of [[AcpMcpRelay]].
 pub fn AcpSession.prompt_with_mcp(mut s: AcpSession, req: AcpTurnRequest) -> ExternalTurnResult needs { std.sys.Clock, std.sys.Fs, EventSink, TurnAbort, TurnControl, NodeTunnel, AcpTerminalBridge, AcpMcpRelay } fails { LlmError } {
+    provide { ApprovalDetails.None } { s.prompt_decided(req)? }
+}
+
+/// [[AcpSession.prompt_with_mcp]] whose approvals may bring more than a yes or no; see [[ApprovalDetails]].
+priv fn AcpSession.prompt_decided(mut s: AcpSession, req: AcpTurnRequest) -> ExternalTurnResult needs { std.sys.Clock, std.sys.Fs, EventSink, TurnAbort, TurnControl, ApprovalDetails, NodeTunnel, AcpTerminalBridge, AcpMcpRelay } fails { LlmError } {
     let ran: Result<ExternalTurnResult, LlmError> = try s.run_prompt(req)
     s.end_terminals()
     s.last_used_ns = std.sys.Clock.now()
@@ -2812,7 +2847,7 @@ priv fn AcpSession.prompt_steered(mut s: AcpSession, mut turn: AcpTurn, req: Acp
     }
 }
 
-priv fn AcpSession.run_prompt(mut s: AcpSession, req: AcpTurnRequest) -> ExternalTurnResult needs { std.sys.Clock, std.sys.Fs, EventSink, TurnAbort, TurnControl, NodeTunnel, AcpTerminalBridge, AcpMcpRelay } fails { LlmError } {
+priv fn AcpSession.run_prompt(mut s: AcpSession, req: AcpTurnRequest) -> ExternalTurnResult needs { std.sys.Clock, std.sys.Fs, EventSink, TurnAbort, TurnControl, ApprovalDetails, NodeTunnel, AcpTerminalBridge, AcpMcpRelay } fails { LlmError } {
     s.sync_options(req, acp_setup_deadline())?
     s.report_unreported()
     s.running.clear()
@@ -2940,13 +2975,24 @@ pub fn run_acp_turn_with_terminals(req: AcpTurnRequest) -> ExternalTurnResult ne
 /// [[run_acp_turn_with_terminals]] whose agent may also use the MCP servers of [[AcpMcpRelay]], given in
 /// `req.mcp_servers_json` as `{"type":"acp","name","serverId"}`.
 pub fn run_acp_turn_with_mcp(req: AcpTurnRequest) -> ExternalTurnResult needs { std.sys.Process, std.sys.Clock, std.sys.Fs, EventSink, TurnAbort, TurnControl, AcpSessions, AcpTerminalBridge, AcpMcpRelay } fails { LlmError } {
-    provide { NodeTunnel.None } { run_acp_turn_on(req, "", { r => AcpSession.start(r)? })? }
+    provide { NoopProcessTracker, ApprovalDetails.None } { run_acp_turn_tracked(req)? }
+}
+
+/// [[run_acp_turn_with_mcp]], reporting an agent it starts to [[ProcessTracker]] and taking whole answers from
+/// [[ApprovalDetails]]. The agent stays for later turns, and is never reported as gone.
+pub fn run_acp_turn_tracked(req: AcpTurnRequest) -> ExternalTurnResult needs { std.sys.Process, std.sys.Clock, std.sys.Fs, EventSink, TurnAbort, TurnControl, ApprovalDetails, ProcessTracker, AcpSessions, AcpTerminalBridge, AcpMcpRelay } fails { LlmError } {
+    provide { NodeTunnel.None } { run_acp_turn_on(req, "", { r => AcpSession.start_tracked(r)? })? }
 }
 
 /// [[run_acp_turn]] with the agent running on `machine_id`, its stdio carried by
 /// [[RemoteProcTransport]] and its file requests by [[NodeTunnel]]. `req.launch.cwd` is a path on that
 /// machine. It is offered no terminals: [[AcpTerminalBridge]] would run its commands on this one.
 pub fn run_remote_acp_turn(machine_id: str, req: AcpTurnRequest) -> ExternalTurnResult needs { std.sys.Process, std.sys.Clock, std.sys.Fs, EventSink, TurnAbort, TurnControl, AcpSessions, RemoteProcTransport, NodeTunnel } fails { LlmError } {
+    provide { ApprovalDetails.None } { run_remote_acp_turn_decided(machine_id, req)? }
+}
+
+/// [[run_remote_acp_turn]] taking whole answers from [[ApprovalDetails]].
+pub fn run_remote_acp_turn_decided(machine_id: str, req: AcpTurnRequest) -> ExternalTurnResult needs { std.sys.Process, std.sys.Clock, std.sys.Fs, EventSink, TurnAbort, TurnControl, ApprovalDetails, AcpSessions, RemoteProcTransport, NodeTunnel } fails { LlmError } {
     provide { AcpTerminalBridge.None, AcpMcpRelay.None } {
         run_acp_turn_on(req, machine_id, { r =>
             let rpc = try {
@@ -2963,7 +3009,7 @@ priv fn run_acp_turn_on(
     req: AcpTurnRequest,
     machine_id: str,
     start: AcpTurnRequest -> AcpSession fails E,
-) -> ExternalTurnResult needs { std.sys.Process, std.sys.Clock, std.sys.Fs, EventSink, TurnAbort, TurnControl, AcpSessions, NodeTunnel, AcpTerminalBridge, AcpMcpRelay } fails { LlmError, E } {
+) -> ExternalTurnResult needs { std.sys.Process, std.sys.Clock, std.sys.Fs, EventSink, TurnAbort, TurnControl, ApprovalDetails, AcpSessions, NodeTunnel, AcpTerminalBridge, AcpMcpRelay } fails { LlmError, E } {
     let opening = req.clone()
     let held = AcpSessions.checkout(req.thread_id, req.harness)
     if held is .Some(h) {
@@ -2995,7 +3041,7 @@ priv fn run_acp_turn_on(
         }
     }
     let ran = std.hot.try_with_box_mut<AcpSession, (Result<ExternalTurnResult, LlmError>, bool)>(handle, { mut s =>
-        let res: Result<ExternalTurnResult, LlmError> = try s.prompt_with_mcp(req)
+        let res: Result<ExternalTurnResult, LlmError> = try s.prompt_decided(req)
         (res, s.healthy)
     })
     let (res, healthy) = ran ?? (.Err(LlmError { status: 0u64, message: "acp session is gone" }), false)

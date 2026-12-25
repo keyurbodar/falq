@@ -91,14 +91,29 @@ pub struct SendReply {
 
 @derive(std.Json)
 pub struct ConfirmRequest {
-    pub approved: bool
+    /// The plain answer, for when `decision` is empty.
+    pub approved: bool = false
     /// The call being answered. When set, an answer to any other call is refused.
     pub call_id: str = ""
+    /// `accept`, `accept_for_session` and `accept_always`, which also allow the same tool on this thread from now on,
+    /// `decline`, or `cancel`, which ends the turn.
+    pub decision: str = ""
+    /// With a refusal: what the agent should do instead.
+    pub feedback: str = ""
+}
+
+/// The body of an abort, which may also have none.
+@derive(Copy, std.Json)
+pub struct AbortRequest {
+    /// Keeps the thread's follow-ups waiting until the queue is resumed.
+    pub hold_queue: bool = false
 }
 
 @derive(std.Json)
 pub struct SteerRequest {
     pub prompt: str
+    /// Names the message, so that sending it again does nothing.
+    pub op_id: str = ""
 }
 
 @derive(std.Json)
@@ -151,6 +166,8 @@ pub struct UndoReply {
     pub ok: bool
     pub restored_files: u64 = 0u64
     pub error: str = ""
+    /// The git ref that keeps the worktree as it was before the undo; empty when only single files were put back.
+    pub safety_ref: str = ""
 }
 
 @derive(std.Json)
@@ -325,7 +342,11 @@ pub struct ThreadSearchRequest {
 @derive(std.Json)
 pub struct QuestionAnswerRequest {
     pub call_id: str
-    pub answer: str
+    pub answer: str = ""
+    /// The answers to a form of several fields: a JSON object by field name. Wins over `answer`.
+    pub answers_json: str = ""
+    /// Closes the question without an answer.
+    pub dismissed: bool = false
 }
 
 @derive(std.Json)
@@ -476,13 +497,20 @@ pub struct TerminalsReply {
 @derive(std.Json)
 pub struct WorktreeRequest {
     pub repo_dir: str
-    pub path: str
+    /// Where it is; named after the branch, under the repository's `.falq/worktrees`, when empty.
+    pub path: str = ""
     /// The branch to create for it; empty for a detached HEAD.
     pub branch: str = ""
     /// Where the worktree starts; HEAD when empty.
     pub base_ref: str = ""
     /// Move an existing `branch` there, which may drop commits, instead of refusing.
     pub reset_existing: bool = false
+    /// Fetch `base_ref`, or the default branch when it is empty, from `origin` and start there.
+    pub start_from_origin: bool = false
+    /// Run in a new worktree, in a terminal; the script of the project when empty.
+    pub setup_script: str = ""
+    /// The project it is for; found by `repo_dir` when empty.
+    pub project_id: str = ""
     /// Remove a worktree even with uncommitted work in it.
     pub force: bool = false
 }
@@ -624,4 +652,27 @@ pub struct CommandExecReply {
     pub ok: bool
     pub output: str = ""
     pub error: str = ""
+}
+
+@derive(std.Json)
+pub struct RoutineRunReply {
+    pub ok: bool
+    pub turn_id: str
+    pub thread_id: str
+}
+
+@derive(std.Json)
+pub struct CompactReply {
+    pub ok: bool
+    pub thread_id: str
+    /// False when there was too little to summarize.
+    pub compacted: bool
+    /// The last message that `summary` stands for; 0 when the thread was never compacted.
+    pub through_seq: i64
+    pub summary: str
+}
+
+@derive(std.Json)
+pub struct HarnessStatusesReply {
+    pub harnesses: Vec<HarnessStatusReply>
 }

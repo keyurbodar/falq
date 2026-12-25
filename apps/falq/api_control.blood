@@ -3,7 +3,7 @@
 namespace falq
 
 /// The operations that unblock or end what is running; [[is_control_request]] is their routes.
-priv const CONTROL_OPERATIONS: [str; 8] = ["steer_turn", "abort_turn", "confirm_turn", "answer_question", "answer_secret", "cancel_subagent", "promote_queued_message", "delete_btw_topic"]
+priv const CONTROL_OPERATIONS: [str; 10] = ["steer_turn", "abort_turn", "force_stop_turn", "resume_queue", "confirm_turn", "answer_question", "answer_secret", "cancel_subagent", "promote_queued_message", "delete_btw_topic"]
 
 priv const ROUTE_HEALTH: u32 = 9905u32
 priv const ROUTE_STATS: u32 = 9906u32
@@ -23,7 +23,7 @@ priv fn is_control_route(method: http.Method, path: str) -> bool {
     if !path.starts_with("/api/v1/threads/") {
         return false
     }
-    for tail in ["/steer", "/abort", "/confirm", "/answer", "/secret", "/promote"] {
+    for tail in ["/steer", "/abort", "/force-stop", "/queue/resume", "/confirm", "/answer", "/secret", "/promote"] {
         if path.ends_with(tail) { return true }
     }
     false
@@ -324,33 +324,6 @@ priv fn own_filters_refusal(fx: FalqRuntime, dir: str) -> Option<OkReply> needs 
 }
 
 priv const OWN_FILTERS: str = "the config of this repository defines content filters, which are programs, so git is not run in it"
-
-/// An empty path is refused, and so is one git would read as an option.
-priv fn worktree_args_ok(body: WorktreeRequest) -> bool {
-    !body.repo_dir.is_empty() && !body.path.is_empty() && !body.repo_dir.starts_with("-") && !body.path.starts_with("-") && !body.branch.starts_with("-") && !body.base_ref.starts_with("-")
-}
-
-priv fn add_worktree(fx: FalqRuntime, body: WorktreeRequest) -> OkReply needs { std.sys.Fs, std.sys.Process } {
-    if !worktree_args_ok(body) {
-        return OkReply { ok: false, error: "invalid worktree arguments" }
-    }
-    if body.branch.is_empty() {
-        let args: Vec<str> = ["-C", body.repo_dir.clone(), "worktree", "add", "--detach", "--", body.path.clone()]
-        if !body.base_ref.is_empty() { args.push(body.base_ref.clone()) }
-        return run_git_argv(args, fx.base_child_env)
-    }
-    if own_filters_refusal(fx, body.repo_dir) is .Some(no) {
-        return no
-    }
-    git_reply(store.git_worktree_add_from(body.repo_dir, store.GitWorktreeSpec { path: body.path.clone(), branch: body.branch.clone(), base_ref: body.base_ref.clone(), reset_existing: body.reset_existing }))
-}
-
-priv fn drop_worktree(body: WorktreeRequest) -> OkReply needs { std.sys.Fs, std.sys.Process } {
-    if !worktree_args_ok(body) {
-        return OkReply { ok: false, error: "invalid worktree arguments" }
-    }
-    git_reply(store.git_worktree_remove_checked(body.repo_dir, body.path, body.force))
-}
 
 /// Writes checkpoints back, and removes the files that did not exist, under write leases held by `holder`. Every file is
 /// leased before the first is written, so a file some turn is writing refuses the whole restore instead of leaving half

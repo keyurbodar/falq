@@ -23,6 +23,12 @@ priv fn bridge_reply(status: u16, body: str, name: str = "", value: str = "") ->
     http.ClientStubConfig.empty().with_route(http.StubRoute.ok(.Post, .Url { url: BRIDGE_URL }, status, headers, std.bytes.of_str(body)))
 }
 
+/// What a bridge that has just started prints for `line`.
+fn forward_line(url: str, token: str, line: str) -> Option<str> needs { http.Client } {
+    let b = McpBridge { url: url.clone(), token: token.clone() }
+    relay_line(mut b, line)
+}
+
 test "requests are posted with the bearer token and answered on one line" {
     let seen = std.sync.Shared.new_mutex<Vec<str>>([])
     defer std.sync.Shared.release_mutex<Vec<str>>(move seen)
@@ -33,7 +39,7 @@ test "requests are posted with the bearer token and answered on one line" {
     ] {
         provide { http.Client.Stub(bridge_reply(200u16, reply)?), BridgeServer(seen) } {
             let line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"${method}\",\"params\":{}}"
-            assert run_mcp_bridge_line(BRIDGE_URL, "tok", line) == .Some(want.clone())
+            assert forward_line(BRIDGE_URL, "tok", line) == .Some(want.clone())
             let sent = http.ClientStubCtrl.requests()
             assert sent.len() == 1
             assert sent[0].body == .Json { data: line }
@@ -46,7 +52,7 @@ test "requests are posted with the bearer token and answered on one line" {
 test "an event stream yields each message, and the response among them" {
     let events = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":\"a\",\"result\":{}}"
     provide { http.Client.Stub(bridge_reply(200u16, events, "Content-Type", "text/event-stream; charset=utf-8")?) } {
-        let got = run_mcp_bridge_line(BRIDGE_URL, "", "{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"tools/list\"}")
+        let got = forward_line(BRIDGE_URL, "", "{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"tools/list\"}")
         assert got == .Some("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"result\":{}}")
     }
 }
@@ -65,7 +71,7 @@ test "notifications print nothing, and a request that fails always gets an error
         (200u16, other, call.clone(), "HTTP 200"),
     ] {
         provide { http.Client.Stub(bridge_reply(status, body)?) } {
-            let got = run_mcp_bridge_line(BRIDGE_URL, "tok", line)
+            let got = forward_line(BRIDGE_URL, "tok", line)
             if why.is_empty() {
                 assert got is .None
             } else {
@@ -76,11 +82,11 @@ test "notifications print nothing, and a request that fails always gets an error
         }
     }
     provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
-        assert run_mcp_bridge_line(BRIDGE_URL, "tok", note) is .None
-        let down = run_mcp_bridge_line(BRIDGE_URL, "tok", call) ?? ""
+        assert forward_line(BRIDGE_URL, "tok", note) is .None
+        let down = forward_line(BRIDGE_URL, "tok", call) ?? ""
         assert down == "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32000,\"message\":\"could not reach the MCP server\"},\"id\":7}"
-        assert run_mcp_bridge_line(BRIDGE_URL, "bad\ntoken", call) is .Some(bad) && bad.contains("-32000") && !bad.contains("token")
-        assert run_mcp_bridge_line(BRIDGE_URL, "tok", "nonsense") is .Some(junk) && junk.contains("-32700") && junk.contains("\"id\":null")
+        assert forward_line(BRIDGE_URL, "bad\ntoken", call) is .Some(bad) && bad.contains("-32000") && !bad.contains("token")
+        assert forward_line(BRIDGE_URL, "tok", "nonsense") is .Some(junk) && junk.contains("-32700") && junk.contains("\"id\":null")
     }
 }
 

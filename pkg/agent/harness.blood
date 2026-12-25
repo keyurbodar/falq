@@ -87,7 +87,7 @@ pub fn classify_harness_error(err_msg: str, stderr_tail: str) -> ClassifiedError
             message: "Provider rate limited; eligible for jittered retry.",
         }
     }
-    if is_retryable_status(err_msg) || contains_any(combined, ["connection reset", "broken pipe", "eof", "502", "503", "504", "timed out", "transport failure"]) {
+    if is_retryable_status(err_msg) || contains_any(combined, ["connection reset", "broken pipe", "eof", "502", "503", "504", "timed out", "transport failure", "-31001", "server is busy", "temporarily busy", "is currently busy"]) {
         return ClassifiedError {
             class: .Transient,
             retryable: true,

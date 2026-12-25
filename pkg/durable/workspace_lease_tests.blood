@@ -50,6 +50,9 @@ priv fn broken_exclusion(s: WorkspaceLeaseState) -> str {
             if a == .Checkout && b == .Checkout {
                 return "two_checkouts"
             }
+            if a == .Checkout && b == .TurnStart || a == .TurnStart && b == .Checkout {
+                return "checkout_during_baseline"
+            }
         }
     }
     ""
@@ -116,7 +119,8 @@ priv fn lease_allowed(s: LeaseModelState, holder: u64, r: u64, kind: u64) -> boo
     let rest = (own & (15u8 ^ bit)) | other
     match kind {
         0u64 => rest == 0u8
-        1u64 => (rest & 3u8) == 0u8
+        1u64 => (rest & 7u8) == 0u8
+        2u64 => (rest & 3u8) == 0u8
         _ => (rest & 1u8) == 0u8
     }
 }
@@ -211,8 +215,8 @@ impl verify.Model<LeaseModelState, LeaseAct> for LeaseModel {
 test "pkg/verify exhaustively proves lease exclusion, atomic multi-root grants and complete release" {
     let sp = verify.spec<LeaseModel, LeaseModelState, LeaseAct>(LeaseModel {})
     let res = sp.explore(verify.ExploreOptions { deadlock: false, max_states: .Some(20000u64) })
-    // Per root: 2 with an exclusive lease, and 3 checkout choices times 16 turn-start and terminal sets.
-    assert res.is_exhausted() && res.states_len() == 2500u64
+    // Per root: 2 with an exclusive lease, and 2 checkouts or 4 turn-start sets, times 4 terminal sets.
+    assert res.is_exhausted() && res.states_len() == 676u64
 }
 
 // ---- DPOR: two actors take the same two roots in opposite orders ----
@@ -447,7 +451,7 @@ test "lease kinds conflict exactly as documented, in both directions" {
         (.Exclusive, .TurnStart, true),
         (.Exclusive, .Terminal, true),
         (.Checkout, .Checkout, true),
-        (.Checkout, .TurnStart, false),
+        (.Checkout, .TurnStart, true),
         (.Checkout, .Terminal, false),
         (.TurnStart, .TurnStart, false),
         (.TurnStart, .Terminal, false),

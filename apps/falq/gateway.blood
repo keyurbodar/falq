@@ -416,15 +416,38 @@ pub fn serve_terminal(
 priv fn pump_terminals(
     terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
     lane: std.sync.Channel<UpgradedConn>,
-) needs { std.sys.Clock, pty.PtySys, std.os.Libc } {
+    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
+) needs { std.sys.Clock, pty.PtySys, std.os.Libc, http.SseHub, agent.LiveFanout } {
+    let known: Map<str, bool> = Map.new()
     while !lane.is_closed() {
-        let idle = std.sync.Shared.with_mutex<agent.TerminalHubState, bool>(terms, { mut st =>
+        let now = std.sync.Shared.with_mutex<agent.TerminalHubState, Vec<(str, bool)>>(terms, { mut st =>
             let _ = st.pump()
-            st.sessions.is_empty()
+            [(e.id.clone(), e.backend is .Exited) for e in st.sessions.values_view()]
         })
-        let nap = if idle { TERMINAL_PUMP_IDLE_NS } else { TERMINAL_PUMP_NS }
+        for (id, change) in terminal_changes(mut known, now) { announce_terminal(hub, id, change) }
+        let nap = if now.is_empty() { TERMINAL_PUMP_IDLE_NS } else { TERMINAL_PUMP_NS }
         std.sys.Clock.sleep(std.time.Duration { ns: nap.to_i64() })
     }
+}
+
+/// What happened to the terminals since `known`, which becomes `now`: each by id, with whether its shell has exited.
+priv fn terminal_changes(mut known: Map<str, bool>, now: Vec<(str, bool)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let next: Map<str, bool> = Map.new()
+    for (id, exited) in now {
+        let before: Option<bool> = known.lookup(id)
+        if before is .None || (before == .Some(true) && !exited) { out.push((id.clone(), "opened")) }
+        if exited && before != .Some(true) { out.push((id.clone(), "exited")) }
+        next.insert(id.clone(), exited)
+    }
+    for id in known.keys() { if !next.contains(id) { out.push((id.clone(), "closed")) } }
+    known = next
+    out
+}
+
+/// Tells everybody that terminal `id` was `opened`, `closed` or `cleared`, or has `exited`.
+priv fn announce_terminal(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>, id: str, change: str) needs { std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    agent.publish_live(hub, agent.APP_EVENTS_TOPIC, "terminal_updated", "{\"id\":${std.json.encode(id)},\"change\":${std.json.encode(change)}}")
 }
 
 priv fn serve_lane(
@@ -465,7 +488,7 @@ pub fn run_socket_workers(
         for _ in 0u64..MAX_WS_SESSIONS {
             workers.push(fork { serve_lane(lane, ledger, registry, terms, db_ref, hub) })
         }
-        pump_terminals(terms, lane)
+        pump_terminals(terms, lane, hub)
         for w in move workers {
             std.tasks.Task.join_ok(move w)
         }
@@ -488,5 +511,5 @@ pub fn stop_sockets(
 ) needs { pty.PtySys, std.os.Libc } {
     lane.close()
     std.sync.Shared.with_mutex<TunnelRegistry, ()>(registry, { mut r => r.shut_all() })
-    std.sync.Shared.with_mutex<agent.TerminalHubState, ()>(terms, { mut st => st.close_each() })
+    agent.close_all_terminals(terms)
 }

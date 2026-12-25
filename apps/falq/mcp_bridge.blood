@@ -82,7 +82,7 @@ priv fn McpBridge.post(b: McpBridge, line: str) -> Result<http.ClientResponse, s
 
 /// Forwards one message and returns the lines to print. A request always gets an answer, so the client never
 /// waits for one that will not come.
-priv fn McpBridge.forward(mut b: McpBridge, line: str) -> Option<str> needs { http.Client } {
+priv fn relay_line(mut b: McpBridge, line: str) -> Option<str> needs { http.Client } {
     let parsed: Result<jsonrpc.Message, jsonrpc.Error> = try jsonrpc.parse_message(line)
     let request: Option<jsonrpc.Request> = match parsed {
         .Err(_) => return .Some(bridge_error(.Null, -32700i32, "not a JSON-RPC message"))
@@ -112,13 +112,6 @@ priv fn McpBridge.forward(mut b: McpBridge, line: str) -> Option<str> needs { ht
         }
     }
     .Some(std.text.join(messages, "\n"))
-}
-
-/// Posts one JSON-RPC message to the MCP server at `url` and returns its reply, one message per line, or
-/// `.None` when there is nothing to print. A request that fails gets a JSON-RPC error.
-pub fn run_mcp_bridge_line(url: str, token: str, line: str) -> Option<str> needs { http.Client } {
-    let b = McpBridge { url: url.clone(), token: token.clone() }
-    b.forward(line)
 }
 
 /// The `{name, value}` array of [[agent.MCP_BRIDGE_HEADERS_ENV]].
@@ -154,7 +147,7 @@ pub fn run_mcp_bridge_cli(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env
     let lines = std.io.StdinLineReader.new(std.io.Options { max_line_bytes: BRIDGE_MAX_BYTES })
     try {
         while lines.next_line()? is .Some(line) {
-            if !line.trim().is_empty() && b.forward(line) is .Some(reply) {
+            if !line.trim().is_empty() && relay_line(mut b, line) is .Some(reply) {
                 std.sys.Stdio.write_out(std.bytes.of_str("${reply}\n").view_of())?
             }
         }

@@ -51,10 +51,11 @@ priv fn run_routine(
     fx: FalqRuntime,
     r: store.RoutineRow,
     now_ms: u64,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout, agent.NodeTunnel } {
+    is_forced: bool = false,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout, agent.NodeTunnel } {
     let rst = agent.routine_state(r)
-    if !rst.can_fire() {
-        return
+    if !rst.can_fire() && !is_forced {
+        return ""
     }
     let observed: Result<str, agent.ToolError> = if r.watch_cmd.trim().is_empty() {
         .Ok(r.prompt.clone())
@@ -67,13 +68,14 @@ priv fn run_routine(
     }
     if observed is .Err(e) {
         fail_routine(fx, r.id, e.message, now_ms)
-        return
+        return ""
     }
     let output = if observed is .Ok(text) { text.clone() } else { "" }
     let ev = agent.evaluate_routine_watch(mut rst, output)
-    if !ev.should_fire {
+    // Without a command to watch there is nothing that could be unchanged.
+    if !ev.should_fire && !is_forced && !r.watch_cmd.trim().is_empty() {
         publish_routine(fx, r.id, "routine_quiet", RoutineFrame { routine_id: r.id.clone(), fired: false })
-        return
+        return ""
     }
     // Before the turn is queued: a turn that fails at once clears the hash again to ask for a retry.
     let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
@@ -86,11 +88,17 @@ priv fn run_routine(
         let end = output.floor_char_boundary(std.num.min(output.len(), WATCH_OUTPUT_IN_PROMPT))
         "${r.prompt}\n\n[Output of `${r.watch_cmd}`]\n${output[0..end]}"
     }
-    let op_id = "routine:${r.id}:${now_ms / 60000u64}"
+    // The same for every look at one due time, so that a restart does not run it twice.
+    let slot = match agent.parse_routine_schedule(r.schedule, r.timezone_offset_min) {
+        .Every { period_ms } => "every${period_ms}-${now_ms / period_ms}"
+        .Once { at_ms } => "once-${at_ms}"
+        _ => "${now_ms / 60000u64}"
+    }
+    let op_id = if is_forced { fresh_op_id("routine:${r.id}") } else { "routine:${r.id}:${slot}" }
     let res = submit_turn(fx, agent.TurnJob {
         turn_id: "turn:${op_id}",
         thread_id: thread_id.clone(),
-        op_id: op_id,
+        op_id: op_id.clone(),
         prompt: prompt,
         options: agent.TurnOptions {
             model: thread_model(fx, thread_id),
@@ -100,26 +108,30 @@ priv fn run_routine(
     })
     if res is .Rejected { error } {
         fail_routine(fx, r.id, error, now_ms)
-        return
+        return ""
     }
     publish_routine(fx, r.id, "routine_fired", RoutineFrame { routine_id: r.id.clone(), fired: true })
+    "turn:${op_id}"
 }
 
-/// Fires every routine due in the current minute whose watched output changed. Runs at most once per minute.
+/// Fires every routine that came due since the last call, at `last_tick`, and whose watched output changed.
 priv fn run_routine_tick(
     fx: FalqRuntime,
-    last_minute: std.sync.Atomic<u64>,
+    last_tick: std.sync.Atomic<u64>,
     now_ms: u64,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout, agent.NodeTunnel } {
-    let minute = now_ms / 60000u64
-    if last_minute.swap(minute, std.sync.Ordering.Relaxed) == minute {
-        return
-    }
+    let last_ms = last_tick.swap(now_ms, std.sync.Ordering.Relaxed)
     let rs = std.sync.Shared.with_mutex<store.Store, Vec<store.RoutineRow>>(fx.db) { mut s => s.list_routines() ?? [] }
     for r in rs {
-        if agent.routine_is_due(r.schedule, now_ms, r.timezone_offset_min) {
-            run_routine(fx, r, now_ms)
+        if !r.enabled || !agent.routine_is_due(r.schedule, now_ms, r.timezone_offset_min, last_ms) {
+            continue
         }
+        if agent.parse_routine_schedule(r.schedule, r.timezone_offset_min) is .Once { .. } {
+            // Before it runs: once means at most once.
+            let off = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => (try s.upsert_routine(store.RoutineRow { enabled: false, ..r.clone() })).is_ok() }
+            if !off { continue }
+        }
+        let _ = run_routine(fx, r, now_ms)
     }
 }
 
@@ -128,9 +140,9 @@ priv fn routine_loop(
     fx: FalqRuntime,
     stop: std.sync.WaitFlag,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout, agent.NodeTunnel } {
-    let last_minute = std.sync.Atomic.new<u64>(0u64)
+    let last_tick = std.sync.Atomic.new<u64>(0u64)
     while !stop.wait_timeout(ROUTINE_POLL_NS) {
-        run_routine_tick(fx, last_minute, wall_ms().to_u64())
+        run_routine_tick(fx, last_tick, wall_ms().to_u64())
     }
 }
 
@@ -275,13 +287,18 @@ priv fn run_delta_flusher(
 ///
 /// A session is an interactive shell on a PTY, which reports no exit code, so the shell prints the command's own after
 /// a marker that holds the terminal's id, and leaves. Another marker shows where the output begins.
-pub layer HubAcpTerminals(terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>): agent.AcpTerminalBridge needs { pty.PtySys, std.os.Libc, std.sys.Clock } {
+///
+/// Each shell is filed under [[terminal_holder]] with the children of the runtime in `cell`.
+pub layer HubAcpTerminals(
+    terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
+    cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
+): agent.AcpTerminalBridge needs { pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } {
     fn is_enabled() -> bool { true }
 
     fn create(command: str, args: [str], cwd: str) -> Result<str, str> {
         let id = "acp-${std.sys.Clock.wall().ns}-${std.sync.next_unique_id()}"
         let typed = acp_shell_input(id, command, args)
-        std.sync.Shared.with_mutex<agent.TerminalHubState, Result<str, str>>(terms) { mut st =>
+        let opened = std.sync.Shared.with_mutex<agent.TerminalHubState, Result<Option<u32>, str>>(terms) { mut st =>
             if (try st.open(id, cwd, ACP_TERM_ROWS, ACP_TERM_COLS)).is_err() {
                 return .Err("cannot open a terminal in ${cwd}")
             }
@@ -289,8 +306,17 @@ pub layer HubAcpTerminals(terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHu
                 let _ = st.close(id)
                 return .Err(reason.clone())
             }
-            .Ok(id.clone())
+            .Ok(terminal_pid(st, id))
         }
+        match opened {
+            .Err(why) => return .Err(why.clone())
+            .Ok(pid) => if pid is .Some(p) {
+                let fx = FalqRuntime.from_cell(cell)
+                defer FalqRuntime.close(move fx)
+                provide { RuntimeProcessTracker(fx.processes, fx.children, terminal_holder(id)) } { agent.ProcessTracker.track(p, p, "acp terminal") }
+            }
+        }
+        .Ok(id)
     }
 
     fn output(terminal_id: str) -> Result<(str, bool, Option<i64>), str> {
@@ -632,7 +658,7 @@ priv fn run_falq(
             agent.McpToolsInteractive(mcp, env_snap),
             FalqWebToolsLive(cooldowns, search_url, search_key),
             ConfiguredEmbedder(embed_cfg),
-            HubAcpTerminals(terms),
+            HubAcpTerminals(terms, cell),
             FalqApiLive(shared, settings.vault_key, settings.jwt_secret, hub, terms, subagents, cell),
             FalqOpsApiLive(shared, terms, subagents, cell),
             FalqWebApiLive(shared, hub, cell),
@@ -656,8 +682,11 @@ priv fn run_falq(
             }
             // The CA of a certificate may be one that no harness knows, so over TLS they go without the orchestrator.
             if !secure { std.sync.Shared.with<std.sync.Atomic<u64>, ()>(fx.listen_port) { p => p.store(srv.port().to_u64(), std.sync.Ordering.Release) } }
+            // Before any child of this server starts.
+            let reaped = fx.children.reap_stale()
+            restore_harness_models(fx)
             let resumed = resume_incomplete_turns(fx)
-            log_event(logs, .Info, "falq.serve", "falq server listening on port ${srv.port()} (resumed_turns=${resumed}, inotify=${inotify_ok})")
+            log_event(logs, .Info, "falq.serve", "falq server listening on port ${srv.port()} (resumed_turns=${resumed}, reaped_children=${reaped}, inotify=${inotify_ok})")
             if secure {
                 log_event(logs, .Warn, "falq.serve", "serving over TLS, which cannot carry WebSockets yet: live updates over /ws, terminals and remote nodes are unavailable")
             }
@@ -668,6 +697,7 @@ priv fn run_falq(
                 let t_turns = fork { turn_worker_task(cell, turn_workers) }
                 let t_memory = fork { memory_worker_task(mem_lane, cell) }
                 let t_routines = fork { routine_task(cell, routine_stop) }
+                let t_setups = fork { worktree_setup_task(cell, terms, watch_stop) }
                 let t_sockets = fork { run_socket_workers(lane, ledger, registry, terms, shared, hub) }
                 let t_mcp = fork {
                     provide { std.sys.Env.Fixed(env_snap.clone()) } {
@@ -743,6 +773,7 @@ priv fn run_falq(
                 std.sync.Shared.with<std.sync.Atomic<bool>, ()>(watch_stop, { a => a.store(true, std.sync.Ordering.Release) })
                 stop_turns(hub)
                 stop_sockets(lane, registry, terms)
+                let _ = end_all_children(fx, CHILD_GRACE_MS)
                 port.stop()
                 pool.close()
                 control_pool.close()
@@ -754,6 +785,7 @@ priv fn run_falq(
                 std.tasks.Task.join_ok(move t_turns)
                 std.tasks.Task.join_ok(move t_memory)
                 std.tasks.Task.join_ok(move t_routines)
+                std.tasks.Task.join_ok(move t_setups)
                 std.tasks.Task.join_ok(move t_sockets)
                 std.tasks.Task.join_ok(move t_mcp)
                 std.tasks.Task.join_ok(move t_watch)

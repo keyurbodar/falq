@@ -299,20 +299,31 @@ priv struct ChatSteerParams {
     pub thread_id: str
     pub prompt: str = ""
     pub text: str = ""
+    pub op_id: str = ""
+}
+
+@derive(std.Json)
+priv struct ChatAbortParams {
+    pub thread_id: str
+    pub hold_queue: bool = false
 }
 
 @derive(std.Json)
 priv struct AskAnswerParams {
     pub thread_id: str
     pub call_id: str = ""
-    pub approved: bool
+    pub approved: bool = false
+    pub decision: str = ""
+    pub feedback: str = ""
 }
 
 @derive(std.Json)
 priv struct AskQuestionParams {
     pub thread_id: str
     pub call_id: str
-    pub answer: str
+    pub answer: str = ""
+    pub answers_json: str = ""
+    pub dismissed: bool = false
 }
 
 @derive(std.Json)
@@ -794,21 +805,21 @@ priv fn rpc_call(
         return RpcAnswer { reply: .Some(result_message<ThreadSessionReply>(reply_to, FalqApi.get_thread_session(p.thread_id))) }
     }
     if req.method_eq("chat.abort") {
-        let p = req.decode_params<ThreadParams>()?
-        return RpcAnswer { reply: .Some(result_message<OkReply>(reply_to, FalqApi.abort_turn(p.thread_id))) }
+        let p = req.decode_params<ChatAbortParams>()?
+        return RpcAnswer { reply: .Some(result_message<OkReply>(reply_to, FalqApi.abort_turn(p.thread_id, std.bytes.of_str(std.json.encode(AbortRequest { hold_queue: p.hold_queue })).view_of()))) }
     }
     if req.method_eq("chat.steer") {
         let p = req.decode_params<ChatSteerParams>()?
         let msg = if !p.prompt.is_empty() { p.prompt } else { p.text }
-        return RpcAnswer { reply: .Some(result_message<SteerReply>(reply_to, FalqApi.steer_turn(p.thread_id, SteerRequest { prompt: msg }, .None, .None))) }
+        return RpcAnswer { reply: .Some(result_message<SteerReply>(reply_to, FalqApi.steer_turn(p.thread_id, SteerRequest { prompt: msg, op_id: p.op_id }, .None, .None))) }
     }
     if req.method_eq("ask.answer") {
         let p = req.decode_params<AskAnswerParams>()?
-        return RpcAnswer { reply: .Some(result_message<OkReply>(reply_to, FalqApi.confirm_turn(p.thread_id, ConfirmRequest { call_id: p.call_id, approved: p.approved }))) }
+        return RpcAnswer { reply: .Some(result_message<OkReply>(reply_to, FalqApi.confirm_turn(p.thread_id, ConfirmRequest { call_id: p.call_id, approved: p.approved, decision: p.decision, feedback: p.feedback }))) }
     }
     if req.method_eq("ask.question") {
         let p = req.decode_params<AskQuestionParams>()?
-        return RpcAnswer { reply: .Some(result_message<OkReply>(reply_to, FalqApi.answer_question(p.thread_id, QuestionAnswerRequest { call_id: p.call_id, answer: p.answer }))) }
+        return RpcAnswer { reply: .Some(result_message<OkReply>(reply_to, FalqApi.answer_question(p.thread_id, QuestionAnswerRequest { call_id: p.call_id, answer: p.answer, answers_json: p.answers_json, dismissed: p.dismissed }))) }
     }
     if req.method_eq("ask.secret") {
         let p = req.decode_params<AskSecretParams>()?

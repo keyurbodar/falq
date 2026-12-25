@@ -218,7 +218,7 @@ priv fn task_turn_options(origin: agent.TurnOptions, parent: str, interaction_mo
             fail agent.ToolError { tool: "delegate_task", message: "allowed_tools names '${name}', which this turn may not use itself" }
         }
     }
-    let options = origin.hop(parent, interaction_mode, extra.runtime_mode)
+    let options = hop_options(origin, parent, interaction_mode, extra.runtime_mode)
     options.parent_thread_id = parent.clone()
     options.reasoning_effort = extra.reasoning_effort.clone()
     options.max_steps = extra.max_steps
@@ -605,7 +605,7 @@ priv fn task_job(row: store.SubagentRow) -> agent.TurnJob {
 /// Cancels a task and its turn, without those below it.
 priv fn cancel_task(fx: FalqRuntime, task_id: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
     let _ = std.sync.Shared.with_mutex<agent.SubagentHubState, bool>(fx.subagents) { mut st => st.cancel(task_id) }
-    if cancel_turns(fx, task_id) {
+    if cancel_turns(fx, task_id, CHILD_GRACE_MS) {
         return
     }
     // No turn is left to settle it.
@@ -1209,7 +1209,7 @@ priv fn steer_other_thread(fx: FalqRuntime, job: agent.TurnJob, target: str, mes
         fail tool_error("send_to_thread", "the running turn of thread '${target}' has more access than this one; use mode queue")
     }
     // Only a turn that ended just now makes this start a new one, which then has the caller's limits.
-    let options = own.hop(job.thread_id, thread_mode(fx, target), thread_runtime_mode(fx, target))
+    let options = hop_options(own, job.thread_id, thread_mode(fx, target), thread_runtime_mode(fx, target))
     options.allowed_tools = own.allowed_tools.clone()
     options.model = thread_model(fx, target)
     let sent = steer_thread(fx, target, "[Message from thread ${job.thread_id}]\n${message}", options, fresh_op_id("msg"))
@@ -1227,7 +1227,7 @@ priv fn run_thread_interrupt(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolA
     if load_thread(fx, id) is .None {
         fail tool_error(a.tool, "thread '${id}' does not exist")
     }
-    let stopped = if agent.arg_bool(a, "stop_delegated_tasks")? { abort_thread(fx, id) } else { cancel_turns(fx, id) }
+    let stopped = if agent.arg_bool(a, "stop_delegated_tasks")? { abort_thread(fx, id) } else { cancel_turns(fx, id, CHILD_GRACE_MS) }
     // An interrupted turn leaves its follow-ups waiting, unless the caller wants them to go on.
     if stopped && !agent.arg_bool(a, "hold_queue", true)? { start_next_queued(fx, id) }
     std.json.encode(OkReply { ok: stopped, error: if stopped { "" } else { "thread '${id}' has nothing running" } })

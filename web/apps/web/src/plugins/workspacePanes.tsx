@@ -1,10 +1,10 @@
-import { Tokens } from "@falq/sdk";
+import { Tokens, type WorkspaceLayoutProps } from "@falq/sdk";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { projectScriptCwd } from "@t3tools/shared/projectScripts";
 import { useAtomValue } from "@effect/atom-react";
 import { T } from "gt-react";
-import { createContext, lazy, type ReactNode, Suspense, use, useId, useRef, useState } from "react";
+import { lazy, type ReactNode, Suspense, useId, useMemo, useRef, useState } from "react";
 
 import { BackgroundThreadContext } from "~/components/chat/backgroundThread";
 import type { ChatComposerHandle } from "~/components/chat/ChatComposer";
@@ -12,7 +12,11 @@ import { PersistentThreadTerminalPanel } from "~/components/PersistentThreadTerm
 import { useThreadTerminalActions } from "~/components/terminal/useThreadTerminalActions";
 import { ThreadRouteView } from "~/components/ThreadRouteView";
 import { Empty, EmptyHeader, EmptyTitle } from "~/components/ui/empty";
-import { ComposerHandleContext, useComposerHandleContext } from "~/composerHandleContext";
+import {
+  ComposerHandleContext,
+  type ComposerHandleRef,
+  useComposerHandleContext,
+} from "~/composerHandleContext";
 import { type DraftId, useComposerDraftStore } from "~/composerDraftStore";
 import { useThreadRouteTarget } from "~/hooks/useThreadRouteTarget";
 import { useWorkspaceMutationId } from "~/hooks/useWorkspaceRevision";
@@ -23,7 +27,7 @@ import type { ThreadRouteTarget } from "~/threadRoutes";
 import { publicTargetId, resolvePublicThreadId, threadSummary } from "./hostModels";
 import { useTokenExtended } from "./hostOutlets";
 import { CommandScope } from "./keybindings";
-import { PluginRouteOutlet, TokenOutlet } from "./outlets";
+import { PluginRouteOutlet, StableOutlet } from "./outlets";
 import { createPaneRenderers, markPaneUsed, usePaneThreadId, useRegisterPane } from "./paneScope";
 import { useOpenPublicThread } from "./shellOutlets";
 
@@ -40,12 +44,33 @@ function PaneNotice({ children }: { readonly children: ReactNode }) {
   );
 }
 
+/**
+ * The app's composer ref as one chat may use it. When a tiling extension takes over, the new chats
+ * mount before the old one goes, which must then not clear what a new one has set.
+ */
+function createOwnedComposerRef(app: ComposerHandleRef): ComposerHandleRef {
+  let own: ChatComposerHandle | null = null;
+  return {
+    get current() {
+      return own;
+    },
+    set current(next) {
+      if (next !== null || app.current === own) app.current = next;
+      own = next;
+    },
+  };
+}
+
+function useOwnedComposerRef(app: ComposerHandleRef | null): ComposerHandleRef | null {
+  return useMemo(() => (app === null ? null : createOwnedComposerRef(app)), [app]);
+}
+
 /** A live chat of its own: thread, draft, scroll position and stream are all the pane's. */
 function ThreadPane({ threadId }: { readonly threadId: string }) {
   const id = useId();
   const routeTarget = useThreadRouteTarget();
   const followsRoute = publicTargetId(routeTarget) === threadId;
-  const appComposer = useComposerHandleContext();
+  const appComposer = useOwnedComposerRef(useComposerHandleContext());
   const ownComposer = useRef<ChatComposerHandle | null>(null);
   const front = useRegisterPane(id, threadId, followsRoute);
   const target = followsRoute ? routeTarget : resolvePublicThreadId(threadId);
@@ -277,46 +302,44 @@ const renderPage = (route: string) => (
   />
 );
 
-const WorkspacePageContext = createContext<ReactNode>(null);
-
-function DefaultWorkspaceLayout() {
-  return use(WorkspacePageContext);
-}
-
 /** The area beside the sidebar: the page the address names, until an extension tiles it. */
 export function WorkspaceLayoutOutlet({ children }: { readonly children: ReactNode }) {
-  return useTokenExtended(Tokens.WorkspaceLayout) ? (
-    <ExtendedWorkspaceLayout>{children}</ExtendedWorkspaceLayout>
-  ) : (
-    children
+  const extended = useTokenExtended(Tokens.WorkspaceLayout);
+  const composer = useOwnedComposerRef(useComposerHandleContext());
+  return (
+    <div
+      data-workspace-layout={extended ? "" : undefined}
+      className={
+        extended
+          ? "relative flex h-svh min-h-0 min-w-0 flex-1 overflow-hidden md:h-dvh"
+          : "contents"
+      }
+    >
+      <StableOutlet
+        token={Tokens.WorkspaceLayout}
+        render={() => <ComposerHandleContext value={composer}>{children}</ComposerHandleContext>}
+        layers={(draw) => <WorkspaceLayoutModel draw={draw} />}
+      />
+    </div>
   );
 }
 
-function ExtendedWorkspaceLayout({ children }: { readonly children: ReactNode }) {
+function WorkspaceLayoutModel({
+  draw,
+}: {
+  readonly draw: (props: WorkspaceLayoutProps) => ReactNode;
+}) {
   const threads = useVisibleThreadShells().map(threadSummary);
   const activeThreadId = publicTargetId(useThreadRouteTarget());
   const openThread = useOpenPublicThread();
-  return (
-    <WorkspacePageContext value={children}>
-      <div
-        data-workspace-layout=""
-        className="relative flex h-svh min-h-0 min-w-0 flex-1 overflow-hidden md:h-dvh"
-      >
-        <TokenOutlet
-          token={Tokens.WorkspaceLayout}
-          props={{
-            threads,
-            activeThreadId,
-            openThread,
-            renderThread,
-            renderTerminal,
-            renderDiff,
-            renderFile,
-            renderPage,
-          }}
-          builtIn={DefaultWorkspaceLayout}
-        />
-      </div>
-    </WorkspacePageContext>
-  );
+  return draw({
+    threads,
+    activeThreadId,
+    openThread,
+    renderThread,
+    renderTerminal,
+    renderDiff,
+    renderFile,
+    renderPage,
+  });
 }

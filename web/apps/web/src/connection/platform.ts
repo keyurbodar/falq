@@ -598,31 +598,13 @@ function migrateLegacyPrimaryStorage(httpBaseUrl: string, environmentId: Environ
 
 const loadPrimaryConnectionRegistration = Effect.fn(
   "web.connectionPlatform.loadPrimaryConnectionRegistration",
-)(function* (resolved: PrimaryEnvironmentTarget, onDescriptorChanged?: () => Effect.Effect<void>) {
+)(function* (resolved: PrimaryEnvironmentTarget) {
   const httpBaseUrl = resolved.target.httpBaseUrl;
   const cached = readCachedPrimaryDescriptor(httpBaseUrl);
   if (cached !== null) {
+    // Not asked for again: the bootstrap `index.html` asks for clears this once it is out of date.
     setPrimaryFalqEnvironmentId(cached.environmentId);
     migrateLegacyPrimaryStorage(httpBaseUrl, cached.environmentId);
-    yield* fetchFalqDescriptor(httpBaseUrl).pipe(
-      Effect.tap((fresh) => {
-        writeCachedPrimaryDescriptor({
-          environmentId: fresh.environmentId,
-          label: fresh.label,
-          httpBaseUrl,
-        });
-        migrateLegacyPrimaryStorage(httpBaseUrl, fresh.environmentId);
-        if (
-          (fresh.environmentId !== cached.environmentId || fresh.label !== cached.label) &&
-          onDescriptorChanged !== undefined
-        ) {
-          return onDescriptorChanged();
-        }
-        return Effect.void;
-      }),
-      Effect.ignore({ log: "Warn" }),
-      Effect.forkDetach,
-    );
     return new PrimaryConnectionRegistration({
       target: new PrimaryConnectionTarget({
         environmentId: cached.environmentId,
@@ -877,17 +859,7 @@ const layerPlatformConnectionSource = Layer.effect(
           next.set(PRIMARY_LOCAL_ENVIRONMENT_ID, cached);
           registrations.push(cached.registration);
         } else {
-          const invalidatePrimaryCache = () =>
-            Ref.update(cacheRef, (entries) => {
-              if (!entries.has(PRIMARY_LOCAL_ENVIRONMENT_ID)) return entries;
-              const updated = new Map(entries);
-              updated.delete(PRIMARY_LOCAL_ENVIRONMENT_ID);
-              return updated;
-            });
-          const built = yield* loadPrimaryConnectionRegistration(
-            primaryTarget,
-            invalidatePrimaryCache,
-          ).pipe(
+          const built = yield* loadPrimaryConnectionRegistration(primaryTarget).pipe(
             Effect.tapError((error) =>
               Effect.logWarning("Could not discover the primary environment.", { error }),
             ),

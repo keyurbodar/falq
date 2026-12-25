@@ -1,9 +1,9 @@
-import { Slots, Tokens } from "@falq/sdk";
+import { type SidebarProps, Slots, Tokens } from "@falq/sdk";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { useAtomValue } from "@effect/atom-react";
 import { useRouter } from "@tanstack/react-router";
-import { type ReactNode, useLayoutEffect, useRef } from "react";
+import { type ReactNode, use, useLayoutEffect, useRef, useSyncExternalStore } from "react";
 
 import { useSidebar, useSidebarVisibility } from "~/components/ui/sidebar";
 import { useHandleNewThread } from "~/hooks/useHandleNewThread";
@@ -22,10 +22,11 @@ import {
   resolvePublicThreadId,
   threadSummary,
 } from "./hostModels";
-import { HostOutlet, useHasExtensions, useTokenExtended } from "./hostOutlets";
-import { SlotOutlet, TokenOutlet, useSlotEntries } from "./outlets";
+import { HostOutlet, useHasExtensions } from "./hostOutlets";
+import { SlotOutlet, StableOutlet, TokenOutlet, useSlotEntries } from "./outlets";
 import { useActiveThreadId } from "./paneScope";
-import { PortalOutlet, TitleOutlet } from "./portals";
+import { PortalOutlet } from "./portals";
+import { PluginRuntimeContext } from "./runtimeContext";
 
 // Outlets around the app's frame: sidebar, title bar and status bar. What an extension's props need
 // of the app is only followed once one draws there.
@@ -51,14 +52,17 @@ export function useOpenPublicThread(): (threadId: string) => void {
 
 /** The sidebar's content. Its width, resizing and mobile sheet stay Falq's. */
 export function SidebarOutlet({ children }: { readonly children: ReactNode }) {
-  return useTokenExtended(Tokens.Sidebar) ? (
-    <ExtendedSidebar>{children}</ExtendedSidebar>
-  ) : (
-    children
+  return (
+    <StableOutlet
+      token={Tokens.Sidebar}
+      render={() => children}
+      layers={(draw) => <SidebarModel draw={draw} />}
+    />
   );
 }
 
-function ExtendedSidebar({ children }: { readonly children: ReactNode }) {
+/** Follows what the extension's props are made of, only while one draws the sidebar. */
+function SidebarModel({ draw }: { readonly draw: (props: SidebarProps) => ReactNode }) {
   const threads = useVisibleThreadShells().map(threadSummary);
   const projects = useProjects();
   const activeThreadId = publicTargetId(useThreadRouteTarget());
@@ -67,32 +71,25 @@ function ExtendedSidebar({ children }: { readonly children: ReactNode }) {
   const openThread = useOpenPublicThread();
   const { defaultProjectRef, handleNewThread } = useHandleNewThread();
   const primaryEnvironmentId = useAtomValue(primaryEnvironmentIdAtom);
-  return (
-    <HostOutlet
-      token={Tokens.Sidebar}
-      model={() => ({
-        threads,
-        projects: projects.map(projectSummary),
-        activeThreadId,
-        collapsed: !open,
-        setCollapsed: (collapsed) => (isMobile ? setOpenMobile : setOpen)(!collapsed),
-        openThread,
-        newThread: (projectId) => {
-          const named = projects.filter((project) => project.id === projectId);
-          const project =
-            named.find(({ environmentId }) => environmentId === primaryEnvironmentId) ?? named[0];
-          const projectRef = project
-            ? scopeProjectRef(project.environmentId, project.id)
-            : projectId === undefined
-              ? defaultProjectRef
-              : null;
-          if (projectRef) void handleNewThread(readNewThreadProjectRef(projectRef));
-        },
-      })}
-    >
-      {() => children}
-    </HostOutlet>
-  );
+  return draw({
+    threads,
+    projects: projects.map(projectSummary),
+    activeThreadId,
+    collapsed: !open,
+    setCollapsed: (collapsed) => (isMobile ? setOpenMobile : setOpen)(!collapsed),
+    openThread,
+    newThread: (projectId) => {
+      const named = projects.filter((project) => project.id === projectId);
+      const project =
+        named.find(({ environmentId }) => environmentId === primaryEnvironmentId) ?? named[0];
+      const projectRef = project
+        ? scopeProjectRef(project.environmentId, project.id)
+        : projectId === undefined
+          ? defaultProjectRef
+          : null;
+      if (projectRef) void handleNewThread(readNewThreadProjectRef(projectRef));
+    },
+  });
 }
 
 type SidebarSlot =
@@ -145,8 +142,22 @@ export function TitleBarItems({ side }: { readonly side: "left" | "right" }) {
   return useHasExtensions() ? <PortalOutlet name={`titleBar.${side}`} /> : null;
 }
 
+const neverChanges = () => () => {};
+
+/** Falq's title, which stays mounted until an extension puts one of its own there. */
 export function TitleBarTitleOutlet({ children }: { readonly children: ReactNode }) {
-  return useHasExtensions() ? <TitleOutlet>{children}</TitleOutlet> : children;
+  const portals = use(PluginRuntimeContext)?.portals;
+  const replaced = useSyncExternalStore(
+    portals?.subscribe ?? neverChanges,
+    () => (portals?.getTopTitle() ?? null) !== null,
+  );
+  const hasExtensions = useHasExtensions();
+  return (
+    <>
+      {replaced ? null : children}
+      {hasExtensions ? <PortalOutlet name="titleBar.title" /> : null}
+    </>
+  );
 }
 
 /**

@@ -3,6 +3,7 @@ import { useAtomValue } from "@effect/atom-react";
 import { useLocation, useRouter } from "@tanstack/react-router";
 import { type ReactNode, use, useEffect, useSyncExternalStore } from "react";
 
+import { type HotSnapshotOwner, saveHotSnapshotExtensions } from "~/connection/falqHotSnapshot";
 import { SidebarInset } from "~/components/ui/sidebar";
 import {
   getRenderedAppearance,
@@ -10,8 +11,12 @@ import {
   subscribeRenderedAppearance,
 } from "~/hooks/useTheme";
 import { readPrimaryBearerToken } from "~/environments/primary/accessKey";
-import { resolvePrimaryEnvironmentHttpUrl } from "~/environments/primary/target";
+import {
+  readPrimaryEnvironmentTarget,
+  resolvePrimaryEnvironmentHttpUrl,
+} from "~/environments/primary/target";
 import { useProjects, useVisibleThreadShells } from "~/state/entities";
+import { readPrimaryBootstrapExtensions, readPrimaryFalqEnvironmentId } from "~/state/falqMachines";
 import { useEnvironmentConnection } from "~/state/presentation";
 import { primaryEnvironmentIdAtom } from "~/state/primaryEnvironment";
 
@@ -25,6 +30,12 @@ import { useActiveThreadId } from "./paneScope";
 import type { PluginRuntime } from "./runtime";
 import { PluginRuntimeContext } from "./runtimeContext";
 
+function readPrimaryHotSnapshotOwner(): HotSnapshotOwner | null {
+  const environmentId = readPrimaryFalqEnvironmentId();
+  const httpBaseUrl = readPrimaryEnvironmentTarget()?.target.httpBaseUrl;
+  return environmentId && httpBaseUrl ? { environmentId, httpBaseUrl } : null;
+}
+
 /** Loads the server's extensions into `runtime` for as long as it is mounted. */
 export function ExtensionSync({ runtime }: { readonly runtime: PluginRuntime }) {
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- follows the server's extension list, which lives outside React
@@ -34,6 +45,8 @@ export function ExtensionSync({ runtime }: { readonly runtime: PluginRuntime }) 
         runtime,
         url: (path) => resolvePrimaryEnvironmentHttpUrl(path),
         readToken: readPrimaryBearerToken,
+        readBootstrapListing: readPrimaryBootstrapExtensions,
+        onListing: (listing) => saveHotSnapshotExtensions(readPrimaryHotSnapshotOwner, listing),
         onSettled: () => setExtensionsSettled(true),
       }),
     [runtime],

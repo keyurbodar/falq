@@ -227,3 +227,25 @@ describe("cascade layers", () => {
     expect(document.querySelector("style[data-falq-theme]")).toBeNull();
   });
 });
+
+it("the loader tries a bundle again once the page has access, at another address", async () => {
+  const imported: string[] = [];
+  const { runtime, reports } = createTestRuntime({
+    importModule: async (url) => {
+      imported.push(url);
+      if (!url.endsWith("?retry=1")) throw new Error("401");
+      return { default: () => {} };
+    },
+  });
+  const extension = { id: "a", hash: "h1", caps: [] };
+  await runtime.loader.apply([extension], async () => true);
+  expect(imported).toEqual([
+    "/extensions/ui/a/h1/index.js",
+    "/extensions/ui/a/h1/index.js?retry=1",
+  ]);
+  expect(runtime.loader.getStates().get("a")).toEqual({ status: "active", hash: "h1" });
+  await runtime.loader.apply([{ ...extension, hash: "h2" }], async () => false);
+  expect(runtime.loader.getStates().get("a")).toMatchObject({ status: "failed", activeHash: "h1" });
+  runtime.reporter.flush();
+  expect(reports).toHaveBeenCalledOnce();
+});

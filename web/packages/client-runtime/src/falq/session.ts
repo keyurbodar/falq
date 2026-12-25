@@ -20,13 +20,15 @@ import { translatableDetail } from "../errors/translatable.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import { type FalqClient, makeFalqClient } from "./client.ts";
 import { falqRejection, FalqRequestError, type FalqSocketClosedError } from "./errors.ts";
-import { falqDescriptor, isOpenRun } from "./mapping.ts";
+import { falqDescriptor, falqLegacyEnvironmentId, isOpenRun } from "./mapping.ts";
 import { makeFalqMethods } from "./methods.ts";
 import { readFalqPatch } from "./patch.ts";
 import {
   browserStorage,
   type FalqSettingsStorage,
+  readFalqProjectFields,
   readFalqSettings,
+  writeFalqProjectFields,
   writeFalqSettings,
 } from "./settings.ts";
 import {
@@ -672,6 +674,9 @@ const connectFalq = Effect.fnUntraced(function* (
     saveSettings: (settings) => {
       writeFalqSettings(environment.storage, prepared.environmentId, settings);
     },
+    saveProjectFields: (fields) => {
+      writeFalqProjectFields(environment.storage, prepared.environmentId, fields);
+    },
     assetUrl: (path) =>
       token === null ? Effect.succeed(path) : guardedAssetUrl(client, assetUrls, path),
   });
@@ -703,7 +708,10 @@ export function makeFalqTransport(options: FalqTransportOptions): PrimaryTranspo
   const fetchOption = options.fetch === undefined ? {} : { fetch: options.fetch };
   const savedKey = options.bearerToken.pipe(Effect.map(Option.getOrNull));
 
-  const environmentOf = (descriptor: ExecutionEnvironmentDescriptor): Environment => {
+  const environmentOf = (
+    descriptor: ExecutionEnvironmentDescriptor,
+    httpBaseUrl: string,
+  ): Environment => {
     const known = environments.get(descriptor.environmentId);
     if (known !== undefined) {
       // Falq can have been updated between two connections.
@@ -717,7 +725,16 @@ export function makeFalqTransport(options: FalqTransportOptions): PrimaryTranspo
       openThread: null,
       storage: options.storage === undefined ? browserStorage() : options.storage,
     };
-    environment.store.setSettings(readFalqSettings(environment.storage, descriptor.environmentId));
+    environment.store.setSettings(
+      readFalqSettings(
+        environment.storage,
+        descriptor.environmentId,
+        falqLegacyEnvironmentId(httpBaseUrl),
+      ),
+    );
+    environment.store.setProjectFields(
+      readFalqProjectFields(environment.storage, descriptor.environmentId),
+    );
     environments.set(descriptor.environmentId, environment);
     falqEnvironments.set(descriptor.environmentId, environment);
     return environment;
@@ -762,6 +779,7 @@ export function makeFalqTransport(options: FalqTransportOptions): PrimaryTranspo
           environmentOf(
             prepared.descriptor ??
               falqDescriptor(prepared.httpBaseUrl, { status: "", engine: "", version: "" }),
+            prepared.httpBaseUrl,
           ),
           options,
         ),

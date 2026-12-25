@@ -98,6 +98,9 @@ export const FalqLineage = Schema.Struct({
   relationship: text(),
   is_side_chat: flag(),
   forked_from_turn_id: text(),
+  /** The worktree Falq made for the thread, and its branch; empty for one it made none for. */
+  worktree_path: text(),
+  worktree_branch: text(),
 });
 export type FalqLineage = typeof FalqLineage.Type;
 
@@ -133,6 +136,9 @@ export const FalqHealth = Schema.Struct({
   engine: Schema.String,
   version: text(),
   environment_id: text(),
+  /** The server's machine, for its name and icon in the app. */
+  hostname: text(),
+  os: text("linux"),
 });
 export type FalqHealth = typeof FalqHealth.Type;
 
@@ -647,7 +653,10 @@ export const FalqTerminal = Schema.Struct({
   cwd: text(),
   rows: int(24),
   cols: int(80),
+  pid: int(),
+  has_running_subprocess: flag(),
 });
+export type FalqTerminal = typeof FalqTerminal.Type;
 export const FalqTerminals = Schema.Struct({ terminals: list(FalqTerminal) });
 
 export const FalqHarnesses = Schema.Struct({ harnesses: list(FalqHarness) });

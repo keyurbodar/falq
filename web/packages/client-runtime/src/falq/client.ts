@@ -360,7 +360,7 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
     /** Drops what came after the turn, and leaves the files as they are. */
     rewindThread: (id: string, keep_through_turn_id: string) =>
       optional(
-        "rewinding a conversation without its files",
+        "rewinding a conversation",
         accepted(Wire.FalqOk, thread(id, "/rewind"), {
           method: "POST",
           json: { keep_through_turn_id },

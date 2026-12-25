@@ -605,6 +605,10 @@ describe("a thread's place", () => {
       }));
       server.on(`POST ${path}/undo`, () => ({ ok: true, restored_files: 1 }));
     }
+    server.on("POST /api/v1/threads/t1/rewind", () => {
+      server.timeline.set("t1", server.timeline.get("t1")!.slice(0, 2));
+      return { ok: true };
+    });
     return onThread(server, ({ session, thread }) =>
       Effect.gen(function* () {
         yield* eventually(() => expect(thread.projection()?.checkpoints).toHaveLength(3));
@@ -614,6 +618,14 @@ describe("a thread's place", () => {
             .filter(({ path }) => path.endsWith("/undo"))
             .map(({ path }) => decodeURIComponent(path.split("/").at(-2)!)),
         ).toEqual([turns[2], turns[1]]);
+        // The files come first, and then the conversation goes back too.
+        expect(server.requests.findIndex(({ path }) => path.endsWith("/rewind"))).toBeGreaterThan(
+          server.requests.findLastIndex(({ path }) => path.endsWith("/undo")),
+        );
+        expect(bodies(server, "POST /api/v1/threads/t1/rewind")).toEqual([
+          { keep_through_turn_id: turns[0] },
+        ]);
+        yield* eventually(() => expect(thread.runs()).toHaveLength(1));
         const error = yield* Effect.flip(dispatch(session, rollback("turn:t1:none")));
         expect(error.message).toContain("no such checkpoint");
       }),
@@ -756,9 +768,9 @@ describe("live thread news", () => {
           "file_search",
           "web_search",
           "dynamic_tool",
+          "subagent",
           "user_input_request",
           "compaction",
-          "subagent",
           "error",
           "user_message",
           "secret_request",
@@ -833,123 +845,132 @@ describe("live thread news", () => {
     );
   });
 
-  it.live("persists per-turn provider/model, context handoff dividers, and rewind providerThreads", () => {
-    const server = new FalqTestServer();
-    server.threads = [threadRow("t1", { harness: "antigravity", model: "antigravity/helium" })];
-    server.timeline.set("t1", [
-      turnItem("turn:t1:m1", "user", "first", {
-        meta_json: JSON.stringify({
-          harness: "opencode",
-          model: "opencode/sonnet",
-          reasoning_effort: "high",
-        }),
-      }),
-      turnEnd("turn:t1:m1", "from opencode"),
-      turnItem("turn:t1:m2", "handoff", "Switched to Antigravity", {
-        id: "handoff-1",
-        meta_json: JSON.stringify({
-          from_harness: "opencode",
-          from_model: "opencode/sonnet",
-          to_harness: "antigravity",
-          to_model: "antigravity/helium",
-          status: "completed",
-        }),
-      }),
-      turnItem("turn:t1:m2", "user", "second", {
-        meta_json: JSON.stringify({
-          harness: "antigravity",
-          model: "antigravity/helium",
-        }),
-      }),
-      turnEnd("turn:t1:m2", "from antigravity"),
-    ]);
-    return onThread(server, ({ thread }) =>
-      Effect.gen(function* () {
-        yield* eventually(() => expect(thread.runs()).toHaveLength(2));
-        const projection = thread.projection()!;
-        expect(projection.runs[0]).toMatchObject({
-          providerInstanceId: "opencode",
-          modelSelection: {
-            instanceId: "opencode",
+  it.live(
+    "persists per-turn provider/model, context handoff dividers, and rewind providerThreads",
+    () => {
+      const server = new FalqTestServer();
+      server.threads = [threadRow("t1", { harness: "antigravity", model: "antigravity/helium" })];
+      server.timeline.set("t1", [
+        turnItem("turn:t1:m1", "user", "first", {
+          meta_json: JSON.stringify({
+            harness: "opencode",
             model: "opencode/sonnet",
-            options: [{ id: "thought_level", value: "high" }],
-          },
-        });
-        expect(projection.runs[1]).toMatchObject({
-          providerInstanceId: "antigravity",
-          modelSelection: { instanceId: "antigravity", model: "antigravity/helium" },
-          contextHandoffId: "handoff-1",
-        });
-        expect(projection.contextHandoffs).toMatchObject([
-          { id: "handoff-1", status: "ready", summaryText: "Switched to Antigravity" },
-        ]);
-        expect(projection.turnItems.find((item) => item.type === "handoff")).toMatchObject({
-          type: "handoff",
-          status: "completed",
-          fromProviderInstanceIds: ["opencode"],
-          toProviderInstanceId: "antigravity",
-          toModel: "antigravity/helium",
-        });
-        expect(projection.thread.activeProviderThreadId).toBe("falq:t1");
-        expect(projection.providerThreads).toMatchObject([
-          {
-            id: "falq:t1",
-            providerSessionId: "falq:t1",
+            reasoning_effort: "high",
+          }),
+        }),
+        turnEnd("turn:t1:m1", "from opencode"),
+        turnItem("turn:t1:m2", "handoff", "Switched to Antigravity", {
+          id: "handoff-1",
+          meta_json: JSON.stringify({
+            from_harness: "opencode",
+            from_model: "opencode/sonnet",
+            to_harness: "antigravity",
+            to_model: "antigravity/helium",
+            status: "completed",
+          }),
+        }),
+        turnItem("turn:t1:m2", "user", "second", {
+          meta_json: JSON.stringify({
+            harness: "antigravity",
+            model: "antigravity/helium",
+          }),
+        }),
+        turnEnd("turn:t1:m2", "from antigravity"),
+      ]);
+      return onThread(server, ({ thread }) =>
+        Effect.gen(function* () {
+          yield* eventually(() => expect(thread.runs()).toHaveLength(2));
+          const projection = thread.projection()!;
+          expect(projection.runs[0]).toMatchObject({
+            providerInstanceId: "opencode",
+            modelSelection: {
+              instanceId: "opencode",
+              model: "opencode/sonnet",
+              options: [{ id: "thought_level", value: "high" }],
+            },
+          });
+          expect(projection.runs[1]).toMatchObject({
             providerInstanceId: "antigravity",
-            firstRunOrdinal: 1,
-            lastRunOrdinal: 2,
-            handoffIds: ["handoff-1"],
-          },
-        ]);
-      }),
-    );
-  });
+            modelSelection: { instanceId: "antigravity", model: "antigravity/helium" },
+            contextHandoffId: "handoff-1",
+          });
+          expect(projection.contextHandoffs).toMatchObject([
+            { id: "handoff-1", status: "ready", summaryText: "Switched to Antigravity" },
+          ]);
+          expect(projection.turnItems.find((item) => item.type === "handoff")).toMatchObject({
+            type: "handoff",
+            status: "completed",
+            fromProviderInstanceIds: ["opencode"],
+            toProviderInstanceId: "antigravity",
+            toModel: "antigravity/helium",
+          });
+          expect(projection.thread.activeProviderThreadId).toBe("falq:t1");
+          expect(projection.providerThreads).toMatchObject([
+            {
+              id: "falq:t1",
+              providerSessionId: "falq:t1",
+              providerInstanceId: "antigravity",
+              firstRunOrdinal: 1,
+              lastRunOrdinal: 2,
+              handoffIds: ["handoff-1"],
+            },
+          ]);
+        }),
+      );
+    },
+  );
 
-  it.live("emits inline subagent turn items with real child harness icons, titles, and models", () => {
-    const server = new FalqTestServer();
-    server.threads = [threadRow("t1", { harness: "claude", model: "claude/opus" })];
-    server.timeline.set("t1", [turnItem("turn:t1:m1", "user", "delegate"), turnEnd("turn:t1:m1", "ok")]);
-    return onThread(server, ({ thread }) =>
-      Effect.gen(function* () {
-        yield* eventually(() => expect(thread.runs()).toHaveLength(1));
-        server.publish("app:events", "thread_updated", {
-          thread: threadRow("sub-1", {
-            title: "Codex Reviewer",
+  it.live(
+    "emits inline subagent turn items with real child harness icons, titles, and models",
+    () => {
+      const server = new FalqTestServer();
+      server.threads = [threadRow("t1", { harness: "claude", model: "claude/opus" })];
+      server.timeline.set("t1", [
+        turnItem("turn:t1:m1", "user", "delegate"),
+        turnEnd("turn:t1:m1", "ok"),
+      ]);
+      return onThread(server, ({ thread }) =>
+        Effect.gen(function* () {
+          yield* eventually(() => expect(thread.runs()).toHaveLength(1));
+          server.publish("app:events", "thread_updated", {
+            thread: threadRow("sub-1", {
+              title: "Codex Reviewer",
+              harness: "codex",
+              model: "codex/gpt-5",
+            }),
+          });
+          server.publish("app:events", "subagent_started", {
+            task_id: "sub-1",
+            parent_thread_id: "t1",
+            prompt: "review the diff",
             harness: "codex",
             model: "codex/gpt-5",
-          }),
-        });
-        server.publish("app:events", "subagent_started", {
-          task_id: "sub-1",
-          parent_thread_id: "t1",
-          prompt: "review the diff",
-          harness: "codex",
-          model: "codex/gpt-5",
-          title: "Codex Reviewer",
-        });
-        yield* eventually(() => {
-          const projection = thread.projection()!;
-          expect(projection.subagents).toMatchObject([
-            {
-              id: "sub-1",
+            title: "Codex Reviewer",
+          });
+          yield* eventually(() => {
+            const projection = thread.projection()!;
+            expect(projection.subagents).toMatchObject([
+              {
+                id: "sub-1",
+                driver: "codex",
+                providerInstanceId: "codex",
+                title: "Codex Reviewer",
+                model: "codex/gpt-5",
+              },
+            ]);
+            expect(projection.turnItems.find((item) => item.type === "subagent")).toMatchObject({
+              type: "subagent",
+              subagentId: "sub-1",
               driver: "codex",
               providerInstanceId: "codex",
               title: "Codex Reviewer",
-              model: "codex/gpt-5",
-            },
-          ]);
-          expect(projection.turnItems.find((item) => item.type === "subagent")).toMatchObject({
-            type: "subagent",
-            subagentId: "sub-1",
-            driver: "codex",
-            providerInstanceId: "codex",
-            title: "Codex Reviewer",
-            childThreadId: "sub-1",
+              childThreadId: "sub-1",
+            });
           });
-        });
-      }),
-    );
-  });
+        }),
+      );
+    },
+  );
 
   it.live("forks optimistically at 0 ms and rolls back when POST /fork fails", () => {
     const server = new FalqTestServer();
@@ -994,7 +1015,9 @@ describe("live thread news", () => {
         expect(failed.message).toContain("fork failed");
         yield* eventually(() =>
           expect(
-            shell.items.some((item) => item.kind === "thread.removed" && item.threadId === "fork-opt"),
+            shell.items.some(
+              (item) => item.kind === "thread.removed" && item.threadId === "fork-opt",
+            ),
           ).toBe(true),
         );
       }),

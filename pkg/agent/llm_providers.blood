@@ -140,6 +140,42 @@ pub fn encode_chat_request_json(
     }, messages)?
 }
 
+priv fn image_data_url(att: Attachment) -> str {
+    "data:${att.mime_type};base64,${att.base64_data}"
+}
+
+priv fn write_chat_image(mut w: std.json.Writer, att: Attachment) {
+    w.begin_object()
+    w.field_str("type", "image_url")
+    w.key("image_url")
+    w.begin_object()
+    w.field_str("url", image_data_url(att))
+    w.end_object()
+    w.end_object()
+}
+
+/// The images of the batch of tool results that ends at `at`, each with a line saying where it came
+/// from. Empty when no batch ends there: nothing may come between the results of one batch.
+priv fn tool_batch_images(messages: [Message], at: u64) -> Vec<(str, Attachment)> {
+    let out: Vec<(str, Attachment)> = []
+    if !messages[at].has_role(.Tool) || (at + 1u64 < messages.len() && messages[at + 1u64].has_role(.Tool)) {
+        return out
+    }
+    let from = at
+    while from > 0u64 && messages[from - 1u64].has_role(.Tool) {
+        from -= 1u64
+    }
+    for i in from..at + 1u64 {
+        for att in messages[i].attachments {
+            if att.is_image() {
+                let caption = if att.filename.is_empty() { "Image read from ${messages[i].tool_name}:" } else { "Image read from ${att.filename}:" }
+                out.push((caption, att.clone()))
+            }
+        }
+    }
+    out
+}
+
 priv fn chat_body(r: BodyShape, messages: [Message]) -> str fails { std.json.Bad } {
     let w = std.json.Writer.new()
     w.begin_object()
@@ -163,7 +199,8 @@ priv fn chat_body(r: BodyShape, messages: [Message]) -> str fails { std.json.Bad
         w.field_str("content", r.system_prompt)
         w.end_object()
     }
-    for m in messages {
+    for i in 0u64..messages.len() {
+        let m = messages[i]
         w.begin_object()
         w.field_str("role", m.role)
         if m.has_role(.User) && !m.attachments.is_empty() {
@@ -176,14 +213,8 @@ priv fn chat_body(r: BodyShape, messages: [Message]) -> str fails { std.json.Bad
                 w.end_object()
             }
             for att in m.attachments {
-                if att.mime_type.starts_with("image/") && !att.base64_data.is_empty() {
-                    w.begin_object()
-                    w.field_str("type", "image_url")
-                    w.key("image_url")
-                    w.begin_object()
-                    w.field_str("url", "data:${att.mime_type};base64,${att.base64_data}")
-                    w.end_object()
-                    w.end_object()
+                if att.is_image() {
+                    write_chat_image(mut w, att)
                 } else {
                     w.begin_object()
                     w.field_str("type", "text")
@@ -221,6 +252,23 @@ priv fn chat_body(r: BodyShape, messages: [Message]) -> str fails { std.json.Bad
             w.end_array()
         }
         w.end_object()
+        // A `tool` message takes text only, so the images of a batch follow it as the user's.
+        let images = tool_batch_images(messages, i)
+        if !images.is_empty() {
+            w.begin_object()
+            w.field_str("role", Role.User.as_str())
+            w.key("content")
+            w.begin_array()
+            for (caption, att) in images {
+                w.begin_object()
+                w.field_str("type", "text")
+                w.field_str("text", caption)
+                w.end_object()
+                write_chat_image(mut w, att)
+            }
+            w.end_array()
+            w.end_object()
+        }
     }
     w.end_array()
     if !r.tools.is_empty() {
@@ -275,9 +323,9 @@ priv fn write_responses_user(mut w: std.json.Writer, m: Message) {
     }
     for att in m.attachments {
         w.begin_object()
-        if att.mime_type.starts_with("image/") && !att.base64_data.is_empty() {
+        if att.is_image() {
             w.field_str("type", "input_image")
-            w.field_str("image_url", "data:${att.mime_type};base64,${att.base64_data}")
+            w.field_str("image_url", image_data_url(att))
         } else {
             w.field_str("type", "input_text")
             w.field_str("text", "[Attachment: ${att.filename} (${att.mime_type})]")
@@ -372,7 +420,8 @@ priv fn responses_body(r: BodyShape, messages: [Message]) -> str fails { std.jso
     }
     w.key("input")
     w.begin_array()
-    for m in messages {
+    for i in 0u64..messages.len() {
+        let m = messages[i]
         match Role.parse(m.role) {
             .Some(.System) => {}
             .Some(.Assistant) => write_responses_assistant(mut w, m, r.origin)
@@ -382,6 +431,9 @@ priv fn responses_body(r: BodyShape, messages: [Message]) -> str fails { std.jso
                 w.field_str("call_id", m.tool_call_id)
                 w.field_str("output", m.content)
                 w.end_object()
+                for (caption, att) in tool_batch_images(messages, i) {
+                    write_responses_user(mut w, Message { role: Role.User.as_str(), content: caption.clone(), attachments: [att.clone()] })
+                }
             }
             _ => write_responses_user(mut w, m)
         }
@@ -531,6 +583,40 @@ pub fn encode_anthropic_request_json(
     }, messages)?
 }
 
+priv fn write_anthropic_media(mut w: std.json.Writer, kind: str, att: Attachment) {
+    w.begin_object()
+    w.field_str("type", kind)
+    w.key("source")
+    w.begin_object()
+    w.field_str("type", "base64")
+    w.field_str("media_type", att.mime_type)
+    w.field_str("data", att.base64_data)
+    w.end_object()
+    w.end_object()
+}
+
+/// The `content` of a `tool_result`: plain text, or blocks when the tool answered with an image.
+priv fn write_anthropic_result(mut w: std.json.Writer, m: Message) {
+    if !m.attachments.any({ att => att.is_image() }) {
+        w.field_str("content", m.content)
+        return
+    }
+    w.key("content")
+    w.begin_array()
+    if !m.content.is_empty() {
+        w.begin_object()
+        w.field_str("type", "text")
+        w.field_str("text", m.content)
+        w.end_object()
+    }
+    for att in m.attachments {
+        if att.is_image() {
+            write_anthropic_media(mut w, "image", att)
+        }
+    }
+    w.end_array()
+}
+
 priv fn anthropic_body(r: BodyShape, messages: [Message]) -> str fails { std.json.Bad } {
     let adaptive = takes_adaptive_thinking(r.model)
     let effort = Effort.parse(r.reasoning_effort)
@@ -620,7 +706,7 @@ priv fn anthropic_body(r: BodyShape, messages: [Message]) -> str fails { std.jso
                 w.begin_object()
                 w.field_str("type", "tool_result")
                 w.field_str("tool_use_id", result.tool_call_id)
-                w.field_str("content", result.content)
+                write_anthropic_result(mut w, result)
                 if at + 1u64 == turns.len() {
                     write_ephemeral(mut w)
                 }
@@ -649,16 +735,10 @@ priv fn anthropic_body(r: BodyShape, messages: [Message]) -> str fails { std.jso
                 }
             }
             for att in m.attachments {
-                if !att.base64_data.is_empty() && (att.mime_type.starts_with("image/") || att.mime_type == "application/pdf") {
-                    w.begin_object()
-                    w.field_str("type", if att.mime_type == "application/pdf" { "document" } else { "image" })
-                    w.key("source")
-                    w.begin_object()
-                    w.field_str("type", "base64")
-                    w.field_str("media_type", att.mime_type)
-                    w.field_str("data", att.base64_data)
-                    w.end_object()
-                    w.end_object()
+                if att.is_image() {
+                    write_anthropic_media(mut w, "image", att)
+                } else if att.mime_type == "application/pdf" && !att.base64_data.is_empty() {
+                    write_anthropic_media(mut w, "document", att)
                 }
             }
             if !m.content.is_empty() {
@@ -691,6 +771,16 @@ priv fn anthropic_body(r: BodyShape, messages: [Message]) -> str fails { std.jso
 priv fn write_gemini_text(mut w: std.json.Writer, text: str) {
     w.begin_object()
     w.field_str("text", text)
+    w.end_object()
+}
+
+priv fn write_gemini_media(mut w: std.json.Writer, att: Attachment) {
+    w.begin_object()
+    w.key("inlineData")
+    w.begin_object()
+    w.field_str("mimeType", att.mime_type)
+    w.field_str("data", att.base64_data)
+    w.end_object()
     w.end_object()
 }
 
@@ -761,16 +851,14 @@ priv fn gemini_body(r: BodyShape, messages: [Message]) -> str fails { std.json.B
                 }
                 at += 1u64
             }
+            for (caption, att) in tool_batch_images(messages, turns[at]) {
+                write_gemini_text(mut w, caption)
+                write_gemini_media(mut w, att)
+            }
         } else {
             for att in m.attachments {
                 if !att.base64_data.is_empty() {
-                    w.begin_object()
-                    w.key("inlineData")
-                    w.begin_object()
-                    w.field_str("mimeType", att.mime_type)
-                    w.field_str("data", att.base64_data)
-                    w.end_object()
-                    w.end_object()
+                    write_gemini_media(mut w, att)
                 }
             }
             if !m.content.is_empty() {
@@ -1401,6 +1489,8 @@ priv fn bytes_text(move b: std.bytes.Bytes) -> str {
     b.into_str_lossy()
 }
 
+priv const OUTPUT_LIMIT_MESSAGE: str = "output limit reached before the reply was finished"
+
 /// Turns a completed stream into a reply, or reports why it is not one.
 pub fn StreamAcc.finish(move a: StreamAcc, model: str, unix_sec: i64, overrides: Map<str, store.ModelPriceConfig> = Map.new()) -> LlmReply fails { LlmError } {
     let StreamAcc { origin, id_salt: _, text, thinking, calls, reasoning, tokens, reported_cost, finish, refusal, done } = move a
@@ -1425,7 +1515,12 @@ pub fn StreamAcc.finish(move a: StreamAcc, model: str, unix_sec: i64, overrides:
             signature: signature,
         })
     }
+    if truncated {
+        fail LlmError { status: 0u64, message: OUTPUT_LIMIT_MESSAGE, truncated_length: true }
+    }
     let think = bytes_text(move thinking)
+    // Gateways that bill by subscription report a cost of 0, which says nothing about the price.
+    let billed: Option<i64> = if reported_cost is .Some(c) && c > 0i64 { .Some(c) } else { .None }
     // OpenAI-compatible servers have no signed blocks; thinking models still want the text back.
     let blocks = move reasoning
     if blocks.is_empty() && !think.is_empty() {
@@ -1439,13 +1534,72 @@ pub fn StreamAcc.finish(move a: StreamAcc, model: str, unix_sec: i64, overrides:
             input_tokens: tokens.prompt_total(),
             output_tokens: tokens.output,
             cache_read_tokens: tokens.cache_read,
-            cost_micro_usd: reported_cost ?? cost_micro_usd_with_overrides(model, tokens, unix_sec, overrides),
+            cost_micro_usd: billed ?? cost_micro_usd_with_overrides(model, tokens, unix_sec, overrides),
         },
         reasoning: blocks,
     }
 }
 
 // ---- failover ----
+
+/// Parses a `Retry-After` header of whole seconds into milliseconds, at most `RETRY_WAIT_MAX_MS`;
+/// `0` for anything else, an HTTP date included.
+priv fn retry_after_hint_ms(raw: str) -> u64 {
+    let digits = raw.trim()
+    if !is_all_digits(digits) {
+        return 0u64
+    }
+    // Only a number too large for a u64 fails here.
+    let secs = std.num.parse_u64(digits) ?? std.u64.MAX
+    std.num.min(secs, RETRY_WAIT_MAX_MS / 1000u64) * 1000u64
+}
+
+/// Forwards to the outer client and notes in `hint_ms` the `Retry-After` of the latest response, `0`
+/// unless that response refused the request for load.
+priv layer RetryAfterWatch(hint_ms: std.sync.Shared<std.sync.Mutex<u64>>): http.Client needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        std.sync.Shared.with_mutex<u64, ()>(hint_ms) { mut h => h = 0u64 }
+        let (status, headers, body) = http.OpenedResponse.into_parts(http.Client.open(req)?)
+        if status == 429u16 || status == 503u16 || status == 529u16 {
+            let wait = retry_after_hint_ms(headers.get("retry-after") ?? "")
+            std.sync.Shared.with_mutex<u64, ()>(hint_ms) { mut h => h = wait }
+        }
+        http.OpenedResponse.new(status, move headers, move body)
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        http.Client.read_body(mut handle, max_bytes)?
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        http.Client.close_body(move handle)?
+    }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        http.Client.execute_all(reqs, max_in_flight)
+    }
+}
+
+/// [[stream_with_extra_tools]] whose failures also say how long to wait and whether the reply was cut
+/// by the output limit. The transport reduces an error to its status and message.
+priv fn stream_attempt(
+    ep: LlmEndpoint,
+    system_prompt: str,
+    messages: [Message],
+    response_schema_json: str,
+    on_delta: LlmDelta -> bool,
+) -> LlmReply needs { http.Client, std.sys.Clock, McpTools, ExtraToolSpecs } fails { LlmError } {
+    let hint = std.sync.Shared.new_mutex<u64>(0u64)
+    defer std.sync.Shared.release_mutex<u64>(move hint)
+    let res: Result<LlmReply, LlmError> = provide { RetryAfterWatch(hint) } {
+        try stream_with_extra_tools(ep, system_prompt, messages, on_delta, response_schema_json)
+    }
+    match res {
+        .Ok(reply) => reply
+        .Err(err) => fail LlmError {
+            retry_after_ms: std.sync.Shared.with_mutex<u64, u64>(hint) { mut h => h },
+            truncated_length: err.message == OUTPUT_LIMIT_MESSAGE,
+            ..err
+        }
+    }
+}
 
 /// Whether a failure belongs to the endpoint rather than the request, so another may succeed.
 priv fn should_fail_over(err: LlmError) -> bool {
@@ -1555,12 +1709,12 @@ priv fn fallback_complete(
     for i in 0u64..endpoints.len() {
         let ep = if i == 0u64 { endpoints[i].with_model(model) } else { endpoints[i].clone() }
         let emitted = false
-        let res: Result<LlmReply, LlmError> = try stream_with_extra_tools(ep, system_prompt, messages, { d =>
+        let res: Result<LlmReply, LlmError> = try stream_attempt(ep, system_prompt, messages, response_schema_json, { d =>
             if d is .Text { .. } || d is .Thinking { .. } {
                 emitted = true
             }
             on_delta(d)
-        }, response_schema_json)
+        })
         match res {
             .Ok(reply) => return reply
             .Err(err) => {

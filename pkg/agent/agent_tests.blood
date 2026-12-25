@@ -584,14 +584,16 @@ test "apply_output_budget caps wide lines and total size, keeps both ends, and i
     assert lines[1].len() <= 512u64
     assert std.text.from_utf8(std.bytes.of_str(wide))? == wide
 
-    let log = "FIRST\n${"some 漢 log line\n".repeat(5000u64)}LAST"
+    let log = "FIRST\n${"some 漢 log line\n".repeat(20000u64)}LAST"
     let cut = apply_output_budget(log)
     assert cut.starts_with("FIRST\n") && cut.ends_with("LAST") && cut.contains("[omitted ")
-    assert cut.len() <= 12000u64 && cut.len() > 11000u64
+    assert cut.len() <= 51200u64 && cut.len() > 51000u64
+    let fits = "a line\n".repeat(7000u64)
+    assert apply_output_budget(fits) == fits
     assert apply_output_budget(cut) == cut && apply_output_budget(wide) == wide
     for cap in 0u64..200u64 {
         assert apply_output_budget(log, cap, 0u64).len() <= cap
-        assert apply_output_budget("é漢".repeat(100u64), 12000u64, cap + 1u64).len() <= cap + 1u64
+        assert apply_output_budget("é漢".repeat(100u64), 51200u64, cap + 1u64).len() <= cap + 1u64
     }
 }
 
@@ -599,8 +601,8 @@ test "one-line json results keep their full width, and a saved output replays un
     let doc = "{\"content\":\"${"word ".repeat(1000u64)}\"}"
     assert budget_tool_output(doc) == doc
     assert budget_tool_output("log\n${doc}").len() < 600u64
-    let giant = budget_tool_output("[\"${"x".repeat(50000u64)}\"]")
-    assert giant.len() <= 12000u64 && giant.ends_with("\"]")
+    let giant = budget_tool_output("[\"${"x".repeat(80000u64)}\"]")
+    assert giant.len() <= 51200u64 && giant.len() > 51000u64 && giant.ends_with("\"]")
     assert budget_replayed_output(giant) == giant && budget_replayed_output(doc) == doc
 }
 
@@ -620,7 +622,7 @@ test "sequential and parallel tool outputs pass the same budget before the model
             let parallel = run_turn_durable_parallel(req, "wf-big", [])?
             for i in 2u64..6u64 {
                 let content = sequential.messages[i].content
-                assert content.len() <= 12000u64 && content.starts_with("c${i - 1u64}\n") && content.contains("[omitted ")
+                assert content.len() <= 51200u64 && content.len() > 51000u64 && content.starts_with("c${i - 1u64}\n") && content.contains("[omitted ")
                 assert parallel.messages[i].content == content
                 let saved = std.sync.Shared.with_mutex<ParallelStepRows, str>(rows, { mut m: ParallelStepRows => m.rows.lookup(i.to_i64() - 1i64) ?? "" })
                 assert saved == content
@@ -875,11 +877,11 @@ test "a long tool loop shakes old outputs in place and drops the signed reasonin
     provide { LongLoopLlm(peak, 60u64), GiantTools, NoopSink } {
         let out = run_turn(TurnRequest { thread_id: "t", model: "m", system_prompt: "", prompt: "go", max_steps: 80u64 }, [])?
         assert out.text == "done" && out.messages.len() == 122u64
-        // 60 outputs of 12 KB are about 180k tokens; the loop never sends more than its budget.
+        // 60 outputs of 50 KiB are about 770k tokens; the loop never sends more than its budget.
         let seen = std.sync.Shared.with_mutex<u64, u64>(peak, { mut p => p })
         assert seen > 70000u64 && seen < 80000u64
         assert out.messages[2].content.len() <= 400u64 && out.messages[2].content.contains("[omitted ")
-        assert out.messages[120].content.len() > 11000u64
+        assert out.messages[120].content.len() > 51000u64
         // The first call precedes every edit; the third followed one.
         assert out.messages[1].reasoning.len() == 1u64 && out.messages[5].reasoning.is_empty()
     }
@@ -947,4 +949,443 @@ test "replaying a StepStore reruns no tool, and a step saved under another name 
             assert out == first && tool_runs(ran) == before + 3u64
         }
     }
+}
+
+/// What [[ScriptedLlm]] answers next, and every request it was sent.
+priv struct LlmScript {
+    pub replies: Vec<Result<LlmReply, LlmError>>
+    pub systems: Vec<str> = []
+    pub prompts: Vec<Vec<Message>> = []
+}
+
+/// Answers each call with the next scripted reply, and with "end" once they run out.
+priv layer ScriptedLlm(script: std.sync.Shared<std.sync.Mutex<LlmScript>>): Llm {
+    fn complete(_model: str, system_prompt: str, messages: [Message], _on_delta: LlmDelta -> bool) -> LlmReply fails { LlmError } {
+        let next = std.sync.Shared.with_mutex<LlmScript, Result<LlmReply, LlmError>>(script) { mut s =>
+            let at = s.prompts.len()
+            s.systems.push(system_prompt.clone())
+            s.prompts.push(messages.to_vec())
+            if at < s.replies.len() { s.replies[at].clone() } else { .Ok(says("end")) }
+        }
+        match next {
+            .Ok(reply) => reply.clone()
+            .Err(err) => fail err
+        }
+    }
+}
+
+priv fn new_script(move replies: Vec<Result<LlmReply, LlmError>>) -> std.sync.Shared<std.sync.Mutex<LlmScript>> {
+    std.sync.Shared.new_mutex<LlmScript>(LlmScript { replies: replies })
+}
+
+priv fn sent_prompts(script: std.sync.Shared<std.sync.Mutex<LlmScript>>) -> Vec<Vec<Message>> {
+    std.sync.Shared.with_mutex<LlmScript, Vec<Vec<Message>>>(script) { mut s => s.prompts.clone() }
+}
+
+priv const STEP_USAGE: TokenUsage = TokenUsage { input_tokens: 10i64, output_tokens: 2i64, cache_read_tokens: 4i64, cost_micro_usd: 3i64 }
+
+priv fn says(text: str) -> LlmReply {
+    LlmReply { text: text.clone(), thinking: "", tool_calls: [], usage: STEP_USAGE }
+}
+
+priv fn calls_tool(name: str, args_json: str) -> LlmReply {
+    LlmReply { text: "", thinking: "", tool_calls: [ToolCall { id: "c", name: name.clone(), args_json: args_json.clone() }], usage: STEP_USAGE }
+}
+
+priv fn count_notices(messages: [Message], text: str) -> u64 {
+    let n = 0u64
+    for m in messages {
+        if m.role == "user" && m.content == text {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn script_request(max_retries: u64 = 6u64) -> TurnRequest {
+    TurnRequest { thread_id: "t", model: "m", system_prompt: "stable prefix", prompt: "go", max_retries: max_retries }
+}
+
+priv fn turn_for(script: std.sync.Shared<std.sync.Mutex<LlmScript>>, max_retries: u64) -> Result<TurnOutcome, LlmError> needs { std.sys.Clock, std.tasks.Tasks } {
+    provide { ScriptedLlm(script), MockTools, NoopSink, NoopStepStore, NoopTurnControl } {
+        try run_turn_durable_parallel(script_request(max_retries), "", [])
+    }
+}
+
+/// Cancels a turn once the clock has reached `at_ns`.
+priv layer CancelAt(at_ns: u64): TurnControl needs { std.sys.Clock } {
+    fn is_cancelled() -> bool { std.sys.Clock.now() >= at_ns }
+    fn drain_steer() -> Vec<str> { [] }
+    fn request_confirm(_call_id: str, _tool: str, _args_json: str) -> bool { false }
+}
+
+test "retry_delay_ms doubles to a cap, honours Retry-After, and never exceeds a minute" {
+    assert TurnRequest { thread_id: "", model: "", system_prompt: "", prompt: "" }.max_retries == 6u64
+    let bases: Vec<u64> = [1000u64, 2000u64, 4000u64, 8000u64, 16000u64, 32000u64, 32000u64]
+    for i in 0u64..bases.len() {
+        for seed in [0u64, 249u64, 987654321u64, std.u64.MAX] {
+            let d = retry_delay_ms(i, 0u64, seed)
+            assert d >= bases[i] && d < bases[i] + 250u64
+        }
+    }
+    assert retry_delay_ms(std.u64.MAX / 64u64, 0u64, 0u64) < 32250u64
+    assert retry_delay_ms(0u64, 9000u64, 0u64) == 9000u64 && retry_delay_ms(4u64, 9000u64, 0u64) >= 16000u64
+    assert retry_delay_ms(0u64, 60000u64, 249u64) == 60000u64 && retry_delay_ms(2u64, std.u64.MAX, 1u64) == 60000u64
+    assert retry_delay_ms(0u64, 0u64, 1u64) != retry_delay_ms(0u64, 0u64, 2u64)
+}
+
+test "a turn backs off between retries, waits as long as the provider asked, and gives up in the end" {
+    let busy = LlmError { status: 503u64, message: "busy" }
+    let script = new_script([.Err(busy.clone()), .Err(LlmError { status: 429u64, message: "slow down", retry_after_ms: 9000u64 }), .Err(busy.clone())])
+    defer std.sync.Shared.release_mutex<LlmScript>(move script)
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks, ScriptedLlm(script), MockTools, NoopSink, NoopStepStore, NoopTurnControl } {
+        assert run_turn_durable_parallel(script_request(), "", [])?.text == "end"
+        // 1 s, then the 9 s asked for, then 4 s, each plus less than 250 ms.
+        let slept = std.sys.Clock.now() / 1000000u64
+        assert slept >= 14000u64 && slept < 14750u64
+        assert sent_prompts(script).len() == 4u64
+    }
+
+    let dead = new_script([.Err(busy.clone()), .Err(busy.clone()), .Err(busy.clone()), .Err(busy.clone())])
+    defer std.sync.Shared.release_mutex<LlmScript>(move dead)
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks } {
+        assert turn_for(dead, 2u64) == .Err(busy)
+        assert sent_prompts(dead).len() == 3u64
+    }
+}
+
+test "errors that a resend cannot fix fail at once" {
+    for message in ["bad request", "unsupported media type"] {
+        let err = LlmError { status: 400u64, message: message.clone() }
+        let script = new_script([.Err(err.clone())])
+        defer std.sync.Shared.release_mutex<LlmScript>(move script)
+        provide { std.sys.Clock.Test, std.tasks.PoolTasks } {
+            assert turn_for(script, 6u64) == .Err(err)
+            assert std.sys.Clock.now() == 0u64 && sent_prompts(script).len() == 1u64
+        }
+    }
+}
+
+test "cancelling during a backoff ends the turn within one slice and sends nothing more" {
+    let script = new_script([.Err(LlmError { status: 429u64, message: "busy", retry_after_ms: 60000u64 })])
+    defer std.sync.Shared.release_mutex<LlmScript>(move script)
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks, ScriptedLlm(script), MockTools, NoopSink, NoopStepStore } {
+        provide { CancelAt(2_050_000_000u64) } {
+            let out = run_turn_durable_parallel(script_request(), "", [])?
+            assert out.cancelled && sent_prompts(script).len() == 1u64
+            assert std.sys.Clock.now() == 2_100_000_000u64
+        }
+    }
+}
+
+test "completes_loop fires on three repeats or A-B-A-B, then starts over" {
+    for (steps, want) in [
+        ([1u64, 1u64, 1u64, 1u64, 1u64, 1u64], [false, false, true, false, false, true]),
+        ([1u64, 2u64, 1u64, 2u64, 1u64, 2u64], [false, false, false, true, false, false]),
+        ([1u64, 1u64, 2u64, 2u64, 1u64, 1u64], [false, false, false, false, false, false]),
+        ([1u64, 2u64, 3u64, 1u64, 2u64, 3u64], [false, false, false, false, false, false]),
+        ([9u64, 1u64, 2u64, 1u64, 2u64, 2u64], [false, false, false, false, true, false]),
+    ] {
+        let recent: Vec<u64> = []
+        let fired: Vec<bool> = []
+        for signature in steps {
+            fired.push(completes_loop(mut recent, signature))
+        }
+        assert fired == want.to_vec()
+    }
+}
+
+priv fn sig(name: str, args: str, out: str) -> u64 {
+    let calls: Vec<ToolCall> = [ToolCall { id: "x", name: name.clone(), args_json: args.clone() }]
+    let results: Vec<Message> = [Message { role: "tool", content: out.clone() }]
+    step_signature(calls.view_of(), results.view_of())
+}
+
+test "step_signature ignores how arguments are spelled, but not the call or what it returned" {
+    let base = sig("grep", "{\"dir\":\".\",\"pattern\":\"x\"}", "none")
+    assert sig("grep", " { \"pattern\" : \"x\", \"dir\": \".\" }", "none") == base
+    assert sig("grep", "{\"dir\":\"x\",\"pattern\":\".\"}", "none") != base
+    assert sig("glob", "{\"dir\":\".\",\"pattern\":\"x\"}", "none") != base
+    assert sig("grep", "{\"dir\":\".\",\"pattern\":\"x\"}", "one") != base
+    assert sig("grep", "not json", "none") == sig("grep", " not json ", "none")
+    // Only the length tells a grown log from its former self.
+    let log = "same line\n".repeat(400u64)
+    assert sig("bash", "{}", log) != sig("bash", "{}", "${log}more")
+}
+
+test "a turn that repeats one call is told so once per loop, and the system prompt never changes" {
+    let same = calls_tool("read_file", "{\"path\":\"a\"}")
+    let script = new_script([.Ok(same.clone()), .Ok(same.clone()), .Ok(same.clone()), .Ok(same.clone()), .Ok(says("stuck"))])
+    defer std.sync.Shared.release_mutex<LlmScript>(move script)
+    provide { ScriptedLlm(script), MockTools, NoopSink } {
+        let out = run_turn(script_request(), [])?
+        assert out.text == "stuck" && count_notices(out.messages.view_of(), LOOP_NOTICE) == 1u64
+        // user, then two messages per step: the notice follows the third result.
+        assert out.messages[7].content == LOOP_NOTICE && out.messages[6].role == "tool"
+        let prompts = sent_prompts(script)
+        assert count_notices(prompts[2].view_of(), LOOP_NOTICE) == 0u64 && count_notices(prompts[3].view_of(), LOOP_NOTICE) == 1u64
+        // Every prompt extends the one before it, which is what keeps a provider's prefix cache warm.
+        for i in 1u64..prompts.len() {
+            assert prompts[i].slice(0u64, prompts[i - 1u64].len()) == prompts[i - 1u64]
+        }
+        let systems = std.sync.Shared.with_mutex<LlmScript, Vec<str>>(script) { mut s => s.systems.clone() }
+        assert systems.len() == 5u64 && systems.view_of().all { s => s == "stable prefix" }
+    }
+
+    let a = calls_tool("read_file", "{\"path\":\"a\"}")
+    let b = calls_tool("read_file", "{\"path\":\"b\"}")
+    let swinging = new_script([.Ok(a.clone()), .Ok(b.clone()), .Ok(a.clone()), .Ok(b.clone())])
+    defer std.sync.Shared.release_mutex<LlmScript>(move swinging)
+    provide { ScriptedLlm(swinging), MockTools, NoopSink } {
+        let out = run_turn(script_request(), [])?
+        assert count_notices(out.messages.view_of(), LOOP_NOTICE) == 1u64 && out.messages[9].content == LOOP_NOTICE
+    }
+}
+
+/// Answers every call with a different number.
+priv layer TickingTools(ran: std.sync.Shared<std.sync.Atomic<u64>>): ToolRunner {
+    fn execute(_call: ToolCall) -> str fails { ToolError } {
+        count_tool_run(ran)
+        "progress ${tool_runs(ran)}"
+    }
+}
+
+test "polling a call whose answer changes is not a loop" {
+    let ran = std.sync.Shared.new_atomic<u64>(0u64)
+    defer { std.sync.Shared.release_atomic<u64>(move ran) }
+    let poll = calls_tool("bash", "{\"command\":\"status\"}")
+    let script = new_script([.Ok(poll.clone()), .Ok(poll.clone()), .Ok(poll.clone()), .Ok(poll.clone()), .Ok(poll.clone())])
+    defer std.sync.Shared.release_mutex<LlmScript>(move script)
+    provide { ScriptedLlm(script), TickingTools(ran), NoopSink } {
+        assert count_notices(run_turn(script_request(), [])?.messages.view_of(), LOOP_NOTICE) == 0u64
+    }
+}
+
+test "a reply cut by the output limit is asked for again once, within one journaled step" {
+    let cut = LlmError { status: 0u64, message: OUTPUT_LIMIT_MESSAGE, truncated_length: true }
+    let script = new_script([.Err(cut.clone()), .Ok(calls_tool("read_file", "{}")), .Ok(says("short answer"))])
+    defer std.sync.Shared.release_mutex<LlmScript>(move script)
+    let rows = std.sync.Shared.new_mutex<ParallelStepRows>(ParallelStepRows { rows: Map.new() })
+    defer std.sync.Shared.release_mutex<ParallelStepRows>(move rows)
+    provide { ScriptedLlm(script), MockTools, NoopSink, ParallelMemSteps(rows), NoopTurnControl } {
+        let out = run_turn_durable(script_request(), "wf", [])?
+        assert out.text == "short answer" && out.steps == 2u64
+        assert count_notices(out.messages.view_of(), TRUNCATED_NUDGE) == 1u64
+        let prompts = sent_prompts(script)
+        assert prompts.len() == 3u64 && prompts[1][prompts[1].len() - 1u64].content == TRUNCATED_NUDGE
+        let again = run_turn_durable(script_request(), "wf", [])?
+        assert again.text == "short answer" && again.steps == 2u64 && sent_prompts(script).len() == 3u64
+    }
+
+    let hopeless = new_script([.Err(cut.clone()), .Err(cut.clone()), .Ok(says("never asked"))])
+    defer std.sync.Shared.release_mutex<LlmScript>(move hopeless)
+    provide { ScriptedLlm(hopeless), MockTools, NoopSink } {
+        assert (try run_turn(script_request(), [])) == .Err(cut.clone())
+        assert sent_prompts(hopeless).len() == 2u64
+    }
+}
+
+test "an empty reply after a tool error is nudged once, and never otherwise" {
+    let broken = calls_tool("nope", "{}")
+    let script = new_script([.Ok(broken.clone()), .Ok(says("  ")), .Ok(says("recovered"))])
+    defer std.sync.Shared.release_mutex<LlmScript>(move script)
+    provide { ScriptedLlm(script), MockTools, NoopSink } {
+        let out = run_turn(script_request(), [])?
+        assert out.text == "recovered" && out.steps == 3u64 && out.usage.input_tokens == 30i64
+        assert count_notices(out.messages.view_of(), EMPTY_STOP_NUDGE) == 1u64
+        // The empty reply itself is left out of the history.
+        assert !out.messages.any({ m => m.role == "assistant" && m.content.trim().is_empty() && m.tool_calls.is_empty() })
+    }
+
+    let twice = new_script([.Ok(broken.clone()), .Ok(says("")), .Ok(broken.clone()), .Ok(says("")), .Ok(says("never asked"))])
+    defer std.sync.Shared.release_mutex<LlmScript>(move twice)
+    provide { ScriptedLlm(twice), MockTools, NoopSink } {
+        let out = run_turn(script_request(), [])?
+        assert out.text == "" && sent_prompts(twice).len() == 4u64
+    }
+
+    let clean = new_script([.Ok(calls_tool("read_file", "{}")), .Ok(says("")), .Ok(says("never asked"))])
+    defer std.sync.Shared.release_mutex<LlmScript>(move clean)
+    provide { ScriptedLlm(clean), MockTools, NoopSink } {
+        let _ = run_turn(script_request(), [])?
+        assert sent_prompts(clean).len() == 2u64
+    }
+    assert has_tool_error([Message { role: "tool", content: "[exit=2]\nno such file" }])
+    assert has_tool_error([Message { role: "tool", content: "ok" }, Message { role: "tool", content: "[timed_out after 5ms]\n" }])
+    assert !has_tool_error([Message { role: "tool", content: "the log says error: x" }])
+}
+
+priv layer StepLog(seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>): EventSink {
+    fn emit(ev: Event) {
+        let line = match ev {
+            .StepFinished { step, usage, cumulative, tool_calls } => "step ${step} calls=${tool_calls} in=${usage.input_tokens} total=${cumulative.input_tokens}/${cumulative.output_tokens}/${cumulative.cache_read_tokens}/${cumulative.cost_micro_usd}"
+            .ToolFinished { output, .. } => "tool ${output}"
+            .TurnFinished { usage, .. } => "turn total=${usage.input_tokens}"
+            _ => ""
+        }
+        if !line.is_empty() {
+            std.sync.Shared.with_mutex<Vec<str>, ()>(seen) { mut v => v.push(line.clone()) }
+        }
+    }
+}
+
+test "every step reports its usage and the running total" {
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex<Vec<str>>(move seen)
+    let script = new_script([.Ok(calls_tool("read_file", "{}")), .Ok(says("done"))])
+    defer std.sync.Shared.release_mutex<LlmScript>(move script)
+    provide { ScriptedLlm(script), MockTools, StepLog(seen) } {
+        let _ = run_turn(script_request(), [])?
+        assert tool_event_lines(seen) == [
+            "tool README contents",
+            "step 1 calls=1 in=10 total=10/2/4/3",
+            "step 2 calls=0 in=10 total=20/4/8/6",
+            "turn total=20",
+        ]
+    }
+}
+
+test "the event hub sends a step's usage only while the turn goes on" {
+    provide { std.sys.Host, http.SseHub.None, LiveFanout.None } {
+        let hub = std.sync.Shared.new_mutex<EventHubState>(EventHubState.new("s-epoch")?)
+        defer { std.sync.Shared.release_mutex<EventHubState>(move hub) }
+        provide { HubEventSink("a", hub) } {
+            EventSink.emit(.StepFinished { step: 1u64, usage: STEP_USAGE, cumulative: STEP_USAGE.plus(STEP_USAGE), tool_calls: 2u64 })
+            EventSink.emit(.StepFinished { step: 2u64, usage: STEP_USAGE, cumulative: STEP_USAGE, tool_calls: 0u64 })
+        }
+        let frames = std.sync.Shared.with_mutex<EventHubState, Catchup>(hub) { mut st => st.catch_up(thread_topic("a"), 0u64, "") }.frames
+        assert frames.len() == 1u64 && frames[0].event == "step_finished"
+        assert frames[0].data == "{\"step\":1,\"tool_calls\":2,\"usage\":{\"input_tokens\":10,\"output_tokens\":2,\"cache_read_tokens\":4,\"cost_micro_usd\":3},\"cumulative\":{\"input_tokens\":20,\"output_tokens\":4,\"cache_read_tokens\":8,\"cost_micro_usd\":6}}"
+    }
+}
+
+/// One tool call and its result, as history holds them.
+priv fn past_call(id: str, name: str, args_json: str, output: str) -> Vec<Message> {
+    [
+        Message { role: "assistant", content: "", tool_calls: [ToolCall { id: id.clone(), name: name.clone(), args_json: args_json.clone() }] },
+        Message { role: "tool", content: output.clone(), tool_call_id: id.clone(), tool_name: name.clone() },
+    ]
+}
+
+/// The first tool output of `old` once `later` follows it and everything counts as stale.
+priv fn first_output_before(old: [Message], later: Vec<Message>) -> str {
+    let msgs = old.to_vec()
+    msgs.append_move(later.clone())
+    shake_context(msgs.view_of(), 0u64).messages[1].content.clone()
+}
+
+test "shake_context stubs an edit once the file is edited again or read whole" {
+    let diff = "--- a\n+++ b\n${"-old\n+new\n".repeat(20u64)}"
+    let path = "{\"path\":\"src/./a.blood\"}"
+    let stub = "[superseded edit of src/a.blood; a later edit or read is in thread]"
+    let old = past_call("e1", "edit_file", path, diff)
+    assert first_output_before(old.view_of(), past_call("e2", "edit_file", "{\"path\":\"src/a.blood\"}", diff)) == stub
+    assert first_output_before(old.view_of(), past_call("w1", "write_file", "{\"path\":\"src/a.blood\",\"content\":\"\"}", "ok")) == stub
+    assert first_output_before(old.view_of(), past_call("r1", "read_file", "{\"path\":\"src/a.blood\"}", "text")) == stub
+    // A partial, cut or failed later call, or one on another file, supersedes nothing.
+    for (name, args, output) in [
+        ("read_file", "{\"path\":\"src/a.blood\",\"offset\":5,\"limit\":9}", "text"),
+        ("read_file", "{\"path\":\"src/a.blood\"}", "top\n... [omitted 9 bytes] ...\nend"),
+        ("edit_file", "{\"path\":\"src/a.blood\"}", "error: no match"),
+        ("edit_file", "{\"path\":\"src/b.blood\"}", diff.clone()),
+    ] {
+        assert first_output_before(old.view_of(), past_call("x", name, args, output)) == diff
+    }
+
+    // The newest messages, pinned blocks and failed edits stay as they are.
+    let msgs = past_call("e1", "edit_file", path, diff)
+    msgs.append_move(past_call("e2", "edit_file", path, "error: ${diff}"))
+    msgs.append_move(past_call("e3", "edit_file", path, "<plan>\n${diff}"))
+    msgs.append_move(past_call("e4", "edit_file", path, diff))
+    let kept = shake_context(msgs.view_of(), 2u64)
+    assert kept.dropped_reads == 1u64 && kept.messages[1].content == stub && kept.chars_saved == diff.len() - stub.len()
+    assert kept.messages[3] == msgs[3] && kept.messages[5] == msgs[5] && kept.messages[7] == msgs[7]
+    assert shake_context(kept.messages.view_of(), 2u64) == ShakeReport { messages: kept.messages.clone(), dropped_reads: 0u64, pruned_tool_outputs: 0u64, chars_saved: 0u64 }
+}
+
+test "an old bash output keeps its exit line and mostly its tail" {
+    let output = "[exit=1]\n${"building module\n".repeat(200u64)}FAILED tests/a.py::test_x\n1 failed, 9 passed"
+    let bash = shake_context(past_call("b", "bash", "{}", output).view_of(), 0u64)
+    let stub = bash.messages[1].content
+    assert stub.len() <= 400u64 && stub.starts_with("[exit=1]\n") && stub.ends_with("FAILED tests/a.py::test_x\n1 failed, 9 passed")
+    let mark = stub.find("\n... [omitted ")?
+    assert mark < 80u64 && stub.len() - mark > 270u64
+    assert shake_context(bash.messages.view_of(), 0u64).chars_saved == 0u64
+    // Other tools keep the head they always kept.
+    let grep = shake_context(past_call("g", "grep", "{}", output).view_of(), 0u64).messages[1].content
+    assert grep.find("\n... [omitted ")? > 200u64
+}
+
+test "a running turn is not rewritten below three quarters of its budget" {
+    let msgs: Vec<Message> = []
+    for i in 0u64..10u64 {
+        msgs.append_move(past_call("c${i}", "bash", "{}", "x".repeat(4000u64)))
+    }
+    let before = msgs.clone()
+    let used = estimate_history_tokens(msgs.view_of())
+    assert !shake_running_turn(mut msgs, ContextGuard { max_tokens: used * 4u64 / 3u64 + 4u64 }) && msgs == before
+    assert shake_running_turn(mut msgs, ContextGuard { max_tokens: used }) && msgs != before
+}
+
+priv const PIXEL: str = "iVBORw0KGgo="
+
+priv fn screenshot(data: str = PIXEL, mime_type: str = "image/png") -> Attachment {
+    Attachment { mime_type: mime_type.clone(), filename: "shot.png", base64_data: data.clone() }
+}
+
+test "tool image envelopes round-trip, and anything else stays text" {
+    let raw = encode_tool_image_envelope("a \"note\"\n漢", screenshot())
+    assert decode_tool_image_envelope(raw) == .Some(("a \"note\"\n漢", screenshot()))
+    for other in ["", "plain", "{\"note\":\"x\"}", "${IMAGE_ENVELOPE_PREFIX}{", " ${raw}", "${raw}tail", encode_tool_image_envelope("n", screenshot("")), encode_tool_image_envelope("n", screenshot(PIXEL, "application/pdf"))] {
+        assert decode_tool_image_envelope(other) is .None
+    }
+}
+
+/// Answers every call with an image far larger than the text budget.
+priv layer CameraTools(ran: std.sync.Shared<std.sync.Atomic<u64>>): ToolRunner {
+    fn execute(call: ToolCall) -> str fails { ToolError } {
+        count_tool_run(ran)
+        encode_tool_image_envelope("saw ${call.id}", screenshot("QUJD".repeat(50000u64)))
+    }
+}
+
+test "an image from a tool reaches the model whole, stays out of events, and survives a replay" {
+    let big = screenshot("QUJD".repeat(50000u64))
+    for parallel in [false, true] {
+        let ran = std.sync.Shared.new_atomic<u64>(0u64)
+        defer { std.sync.Shared.release_atomic<u64>(move ran) }
+        let rows = std.sync.Shared.new_mutex<ParallelStepRows>(ParallelStepRows { rows: Map.new() })
+        defer std.sync.Shared.release_mutex<ParallelStepRows>(move rows)
+        let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex<Vec<str>>(move seen)
+        provide { std.sys.Host, std.tasks.PoolTasks, FourSlowCallsLlm, CameraTools(ran), ToolEventLog(seen), ParallelMemSteps(rows), NoopTurnControl } {
+            for _ in 0u64..2u64 {
+                let out = if parallel { run_turn_durable_parallel(script_request(), "wf", [])? } else { run_turn_durable(script_request(), "wf", [])? }
+                for i in 1u64..5u64 {
+                    assert out.messages[i + 1u64].content == "saw c${i}" && out.messages[i + 1u64].attachments == [big.clone()]
+                }
+                let lines = tool_event_lines(seen)
+                assert lines.contains("done:c1=saw c1") && !lines.any({ l => l.len() > 100u64 })
+            }
+            assert tool_runs(ran) == 4u64
+        }
+    }
+    // The note is ordinary tool text, so it has the ordinary budget.
+    let wordy = read_tool_output(encode_tool_image_envelope("note\n".repeat(20000u64), big), { t => budget_tool_output(t) })
+    assert wordy.text.len() <= 51200u64 && wordy.images == [big.clone()]
+}
+
+test "images count towards the context budget, and a shake drops the old ones" {
+    let msgs = past_call("i", "read_file", "{\"path\":\"shot.png\"}", "PNG 10x10")
+    let plain = estimate_history_tokens(msgs.view_of())
+    msgs[1].attachments = [screenshot()]
+    assert estimate_history_tokens(msgs.view_of()) == plain + IMAGE_TOKENS
+    assert shake_context(msgs.view_of(), 1u64).messages == msgs
+    let shaken = shake_context(msgs.view_of(), 0u64)
+    assert shaken.messages[1].attachments.is_empty() && shaken.messages[1].content == "PNG 10x10${DROPPED_IMAGE_MARK}"
+    assert shake_context(shaken.messages.view_of(), 0u64).messages == shaken.messages
+
+    msgs.append_move(past_call("j", "read_file", "{\"path\":\"shot.png\"}", "PNG 20x20"))
+    let reread = shake_context(msgs.view_of(), 0u64).messages[1]
+    assert reread.attachments.is_empty() && reread.content.starts_with("[superseded read of shot.png;")
 }

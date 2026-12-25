@@ -207,14 +207,35 @@ priv fn rated_micro_usd(rate: ModelRate, t: BilledTokens) -> i64 fails { std.Mal
     sum.round_dp_with(0u8, .HalfAwayFromZero)?.to_i64_trunc()?
 }
 
+/// The `[pricing.<model>]` entry for `model`: under its exact name, its name without the provider, or
+/// any other spelling of the same name. A key with a provider never prices another provider's model.
+priv fn price_override(model: str, overrides: Map<str, store.ModelPriceConfig>) -> Option<store.ModelPriceConfig> {
+    let parts = model.split("/")
+    let wanted = pricing_key(model)
+    for name in [model.clone(), parts[parts.len() - 1u64].clone(), wanted.clone()] {
+        if overrides.lookup_str(name) is .Some(p) {
+            return .Some(p)
+        }
+    }
+    let provider = model_provider(model)
+    for key in overrides.keys_view() {
+        let own = model_provider(key)
+        if pricing_key(key) == wanted && (own.is_empty() || provider.is_empty() || own == provider) {
+            return overrides.lookup_str(key)
+        }
+    }
+    .None
+}
+
+/// The lowercase `provider` of a `provider/model` name, or empty for a bare one.
+priv fn model_provider(model: str) -> str {
+    let end = model.find("/") ?? 0u64
+    model[0u64..end].lower()
+}
+
 /// Looks up a model's rate, preferring `[pricing.<model>]` overrides from `config.toml` over built-in defaults.
 pub fn model_rate_with_overrides(model: str, unix_sec: i64, overrides: Map<str, store.ModelPriceConfig>) -> Option<ModelRate> {
-    let custom: Option<store.ModelPriceConfig> = if overrides.lookup_str(model) is .Some(v) {
-        .Some(v)
-    } else {
-        overrides.lookup_str(pricing_key(model))
-    }
-    if custom is .Some(p) {
+    if price_override(model, overrides) is .Some(p) {
         return .Some(ModelRate {
             input: p.input.clone(),
             cache_read: p.cache_read.clone(),

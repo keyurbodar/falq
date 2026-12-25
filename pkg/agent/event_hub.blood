@@ -402,6 +402,15 @@ pub fn subscribe_sse(
     }
 }
 
+priv fn write_usage(mut w: std.json.Writer, usage: TokenUsage) {
+    w.begin_object()
+    w.field_i64("input_tokens", usage.input_tokens)
+    w.field_i64("output_tokens", usage.output_tokens)
+    w.field_i64("cache_read_tokens", usage.cache_read_tokens)
+    w.field_i64("cost_micro_usd", usage.cost_micro_usd)
+    w.end_object()
+}
+
 /// Publishes one agent event on `topic`.
 priv fn publish_agent_event(
     hub: std.sync.Shared<std.sync.Mutex<EventHubState>>,
@@ -441,6 +450,21 @@ priv fn publish_agent_event(
                 w.field_bool("blocked", blocked)
             }
             "tool_finished"
+        }
+        .StepFinished { step, usage, cumulative, tool_calls } => {
+            // A step without tools normally ends the turn, whose `turn_finished` carries the same totals.
+            if tool_calls == 0u64 {
+                return
+            }
+            w.object { w =>
+                w.field_u64("step", step)
+                w.field_u64("tool_calls", tool_calls)
+                w.key("usage")
+                write_usage(mut w, usage)
+                w.key("cumulative")
+                write_usage(mut w, cumulative)
+            }
+            "step_finished"
         }
         .TurnFinished { text: _, steps, usage } => {
             w.object { w =>

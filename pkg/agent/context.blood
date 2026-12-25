@@ -64,7 +64,7 @@ priv fn fit_history(history: [Message], keep_recent: u64, fits: [Message] -> boo
     }
     let shaken = shake_context(history, keep_recent)
     if fits(shaken.messages.view_of()) {
-        let summary = "shaken: ${shaken.dropped_reads} superseded reads and ${shaken.pruned_tool_outputs} stale tool outputs, ${shaken.chars_saved} bytes saved"
+        let summary = "shaken: ${shaken.dropped_reads} superseded reads and edits and ${shaken.pruned_tool_outputs} stale tool outputs, ${shaken.chars_saved} bytes saved"
         return TransformedContext { messages: shaken.messages, compacted: true, summary: summary }
     }
     let recent = compact_history(shaken.messages.view_of(), "", keep_recent)
@@ -89,6 +89,7 @@ pub fn transform_context(history: [Message], budget: ContextBudget) -> Transform
 @derive(Eq, Show)
 pub struct ShakeReport {
     pub messages: Vec<Message>
+    /// Reads and edits of a file that a later result made redundant.
     pub dropped_reads: u64
     pub pruned_tool_outputs: u64
     /// Bytes of message content removed, net of the stubs left behind.
@@ -116,6 +117,30 @@ priv struct ReadSpan {
 /// Whether the read `later` shows every line that `earlier` showed.
 priv fn repeats_read(later: ReadSpan, earlier: ReadSpan) -> bool {
     later.path == earlier.path && later.from <= earlier.from && later.to >= earlier.to && (!later.cut || earlier.from == 0u64)
+}
+
+/// What a successful call did to one file.
+priv enum FileTouch {
+    Read { span: ReadSpan }
+    Changed { path: str }
+}
+
+@derive(std.Json)
+priv struct ShakeEditArgs {
+    pub path: str = ""
+}
+
+priv fn file_touch(call: ToolCall) -> Option<FileTouch> {
+    if call.name == "edit_file" || call.name == "write_file" {
+        let args = std.json.decode<ShakeEditArgs>(call.args_json) catch { std.json.Bad { .. } => return .None }
+        return if args.path.is_empty() { .None } else { .Some(.Changed { path: std.path.normalize(args.path) }) }
+    }
+    if read_span(call) is .Some(span) { .Some(.Read { span: span }) } else { .None }
+}
+
+/// Whether a read shows its file from the first line to the last.
+priv fn ReadSpan.is_whole(s: ReadSpan) -> bool {
+    s.from <= 1u64 && s.to == std.u64.MAX && !s.cut
 }
 
 priv fn read_span(call: ToolCall) -> Option<ReadSpan> {
@@ -161,68 +186,106 @@ priv fn is_pinned(text: str) -> bool {
     false
 }
 
-/// Shrinks old tool results without a model call. Outside the `keep_recent` newest messages, a file
-/// read that a later read of the same lines repeats becomes a one-line stub, and any other tool
-/// result over `max_stale_tool_chars` bytes keeps only its head and tail. Every other role, pinned
-/// blocks and the newest messages come back unchanged, and so does any result a stub would not
-/// shorten, which makes a second shake a no-op.
-pub fn shake_context(messages: [Message], keep_recent: u64 = 6u64, max_stale_tool_chars: u64 = 400u64) -> ShakeReport {
+/// The share of a shrunken `bash` result that its head keeps: room for the `[exit=N]` line. The rest goes
+/// to the tail, where a command says how it ended.
+priv const BASH_STUB_HEAD_PERCENT: u64 = 20u64
+priv const DROPPED_IMAGE_MARK: str = "\n[image dropped; read it again if it is needed]"
+
+/// A one-line stand-in for each tool result about a file that a later result makes redundant: a read
+/// whose lines are read again, or an edit whose file is changed again or read whole.
+priv fn superseded_stubs(messages: [Message]) -> Vec<Option<str>> {
     // Call ids may repeat across turns, so each result takes the latest call before it.
-    let calls: Map<str, ReadSpan> = Map.new()
-    let spans: Vec<Option<ReadSpan>> = Vec.with_capacity(messages.len())
+    let calls: Map<str, FileTouch> = Map.new()
+    let touches: Vec<Option<FileTouch>> = Vec.with_capacity(messages.len())
+    let stubs: Vec<Option<str>> = Vec.with_capacity(messages.len())
     for m in messages {
         for tc in m.tool_calls {
             let _ = calls.remove(tc.id)
-            if read_span(tc) is .Some(span) {
-                calls.insert(tc.id.clone(), span)
+            if file_touch(tc) is .Some(touch) {
+                calls.insert(tc.id.clone(), touch)
             }
         }
-        let known: Option<ReadSpan> = if m.has_role(.Tool) && !is_failed_output(m.content) { calls.lookup(m.tool_call_id) } else { .None }
-        spans.push(known)
+        let known: Option<FileTouch> = if m.has_role(.Tool) && !is_failed_output(m.content) { calls.lookup(m.tool_call_id) } else { .None }
+        touches.push(known)
+        stubs.push(.None)
     }
 
-    let old: u64 = if messages.len() > keep_recent { messages.len() - keep_recent } else { 0u64 }
-    let superseded: Vec<bool> = Vec.with_capacity(messages.len())
-    for _ in messages {
-        superseded.push(false)
-    }
-    let later: Vec<ReadSpan> = []
+    let later_reads: Vec<ReadSpan> = []
+    let settled: Set<str> = Set.new()
     for r in 0u64..messages.len() {
         let i = messages.len() - 1u64 - r
-        let .Some(span) = spans[i] else { continue }
-        if later.any({ l => repeats_read(l, span) }) {
-            superseded[i] = i < old
-        } else {
-            later.push(ReadSpan { cut: messages[i].content.contains("\n... [omitted "), ..span.clone() })
+        match touches[i] {
+            .None => {}
+            .Some(.Read { span }) => {
+                if later_reads.any({ l => repeats_read(l, span) }) {
+                    stubs[i] = .Some("[superseded read of ${span.path}; latest content is later in thread]")
+                } else {
+                    let shown = ReadSpan { cut: messages[i].content.contains("\n... [omitted "), ..span.clone() }
+                    if shown.is_whole() {
+                        let _ = settled.insert(shown.path.clone())
+                    }
+                    later_reads.push(shown)
+                }
+            }
+            .Some(.Changed { path }) => {
+                if !settled.insert(path.clone()) {
+                    stubs[i] = .Some("[superseded edit of ${path}; a later edit or read is in thread]")
+                }
+            }
         }
     }
+    stubs
+}
 
+/// The content of an old tool result cut to about `max_chars` bytes, marker included.
+priv fn stale_stub(m: Message, max_chars: u64) -> str {
+    let budget = if max_chars > OMISSION_MARKER_BYTES { max_chars - OMISSION_MARKER_BYTES } else { 0u64 }
+    if m.tool_name == "bash" {
+        return truncate_tool_output(m.content, budget, BASH_STUB_HEAD_PERCENT)
+    }
+    truncate_tool_output(m.content, budget)
+}
+
+/// Shrinks old tool results without a model call. Outside the `keep_recent` newest messages, a file
+/// read or edit that a later result makes redundant becomes a one-line stub, and any other tool result
+/// over `max_stale_tool_chars` bytes keeps only its head and tail, mostly the tail for `bash`. Images
+/// of old results are dropped. Every other role, pinned blocks and the newest messages come back
+/// unchanged, and so does any result a stub would not shorten, which makes a second shake a no-op.
+pub fn shake_context(messages: [Message], keep_recent: u64 = 6u64, max_stale_tool_chars: u64 = 400u64) -> ShakeReport {
+    let old: u64 = if messages.len() > keep_recent { messages.len() - keep_recent } else { 0u64 }
+    let superseded = superseded_stubs(messages)
     let report = ShakeReport { messages: Vec.with_capacity(messages.len()), dropped_reads: 0u64, pruned_tool_outputs: 0u64, chars_saved: 0u64 }
     for i in 0u64..messages.len() {
         let orig = messages[i]
-        let replaced: Option<str> = .None
-        if i < old && orig.has_role(.Tool) && !is_pinned(orig.content) {
-            if superseded[i] && spans[i] is .Some(span) {
-                let stub = "[superseded read of ${span.path}; latest content is later in thread]"
-                if stub.len() < orig.content.len() {
-                    report.chars_saved += orig.content.len() - stub.len()
-                    report.dropped_reads += 1u64
-                    replaced = .Some(stub)
-                }
-            } else if orig.content.len() > max_stale_tool_chars {
-                let marker_room: u64 = 48u64
-                let stub = truncate_tool_output(orig.content, if max_stale_tool_chars > marker_room { max_stale_tool_chars - marker_room } else { 0u64 })
-                if stub.len() < orig.content.len() {
-                    report.chars_saved += orig.content.len() - stub.len()
-                    report.pruned_tool_outputs += 1u64
-                    replaced = .Some(stub)
-                }
+        if i >= old || !orig.has_role(.Tool) || is_pinned(orig.content) {
+            report.messages.push(orig.clone())
+            continue
+        }
+        let images: u64 = 0u64
+        for att in orig.attachments {
+            images += att.base64_data.len()
+        }
+        let content = orig.content.clone()
+        if superseded[i] is .Some(stub) {
+            if images > 0u64 || stub.len() < content.len() {
+                content = stub.clone()
+                report.dropped_reads += 1u64
+            }
+        } else if content.len() > max_stale_tool_chars {
+            let stub = stale_stub(orig, max_stale_tool_chars)
+            if stub.len() < content.len() {
+                content = stub
+                report.pruned_tool_outputs += 1u64
             }
         }
-        match replaced {
-            .Some(stub) => report.messages.push(Message { content: stub, ..orig.clone() })
-            .None => report.messages.push(orig.clone())
+        if images > 0u64 && superseded[i] is .None {
+            content.push(DROPPED_IMAGE_MARK)
         }
+        let before = orig.content.len() + images
+        if before > content.len() {
+            report.chars_saved += before - content.len()
+        }
+        report.messages.push(Message { content: content, attachments: if images > 0u64 { [] } else { orig.attachments.clone() }, ..orig.clone() })
     }
     report
 }
@@ -236,13 +299,13 @@ priv fn ceil_char_boundary(raw: str, at: u64) -> u64 {
     if i > raw.len() { raw.len() } else { i }
 }
 
-/// Keeps about 65% of the byte budget from the head and 35% from the tail of an oversized tool
-/// output, cut on UTF-8 boundaries, with a marker naming how many bytes were dropped between them.
-pub fn truncate_tool_output(raw: str, max_bytes: u64 = 24576u64) -> str {
+/// Keeps `head_percent` of the byte budget from the head of an oversized tool output and the rest from
+/// its tail, cut on UTF-8 boundaries, with a marker naming how many bytes were dropped between them.
+pub fn truncate_tool_output(raw: str, max_bytes: u64 = 24576u64, head_percent: u64 = 65u64) -> str {
     if raw.len() <= max_bytes {
         return raw.clone()
     }
-    let head_budget = max_bytes * 65u64 / 100u64
+    let head_budget = max_bytes * std.num.min(head_percent, 100u64) / 100u64
     let tail_budget = max_bytes - head_budget
     let head_end = raw.floor_char_boundary(head_budget)
     let tail_start = std.num.max(ceil_char_boundary(raw, raw.len() - tail_budget), head_end)
@@ -263,12 +326,20 @@ pub fn estimate_tokens(text: str) -> u64 {
     text.len() / 4u64 + 1u64
 }
 
+/// About what a provider bills for one full-size image, whatever its bytes.
+priv const IMAGE_TOKENS: u64 = 1600u64
+
 priv fn estimate_history_tokens(history: [Message]) -> u64 {
     let total: u64 = 0u64
     for m in history {
         total += estimate_tokens(m.content) + estimate_tokens(m.role) + 4u64
         for tc in m.tool_calls {
             total += estimate_tokens(tc.args_json) + estimate_tokens(tc.name)
+        }
+        for att in m.attachments {
+            if att.is_image() {
+                total += IMAGE_TOKENS
+            }
         }
     }
     total

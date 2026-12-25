@@ -43,6 +43,7 @@ priv layer LogSink(log: std.sync.Shared<std.sync.Mutex<SinkLog>>): EventSink {
             .ToolStarted { name, args_json, .. } => "tool:${name}:${args_json}"
             .ToolOutputDelta { name, chunk, .. } => "tool_out:${name}:${chunk}"
             .ToolFinished { name, .. } => "done:${name}"
+            .StepFinished { step, tool_calls, .. } => "step:${step}:${tool_calls}"
             .TurnFinished { .. } => "finished"
             .ConfirmRequested { tool, .. } => "confirm:${tool}"
             .TurnCancelled { .. } => "cancelled"
@@ -265,14 +266,14 @@ test "a durable turn emits each delta once live, resets on mid-stream failover, 
         provide { FallbackLlm([endpoint("https://x.test/cut", "m1"), endpoint("https://x.test/ok", "m2")]) } {
             let out = run_turn_durable(req, "wf", [])?
             assert out.text == "All done"
-            assert log_lines(log) == ["text:All", "reset", "text:All ", "text:done", "finished"]
+            assert log_lines(log) == ["text:All", "reset", "text:All ", "text:done", "step:1:0", "finished"]
             assert http.ClientStubCtrl.request_count() == 2u64
 
             let again = run_turn_durable(req, "wf", [])?
             assert again.text == "All done"
             assert http.ClientStubCtrl.request_count() == 2u64
             let lines = log_lines(log)
-            assert lines.len() == 7u64 && lines[5] == "text:All done" && lines[6] == "finished"
+            assert lines.len() == 9u64 && lines[6] == "text:All done" && lines[8] == "finished"
         }
     }
 }
@@ -483,4 +484,128 @@ test "direct MCP tool injection, plugin custom tools, and timezone-aware routine
     // 1970-01-01 00:00 UTC is 05:30 in IST (+330 min).
     assert routine_is_due("30 5 * * *", 0u64, 330i64)
     assert !routine_is_due("30 5 * * *", 0u64, 0i64)
+}
+
+priv fn refused(path: str, status: u16, retry_after: str) -> http.StubRoute fails { http.InvalidHeader } {
+    let headers = http.ResponseHead.new(status).with_header("retry-after", retry_after)?.headers
+    http.StubRoute.ok(.Post, .Exact { path: "${path}/chat/completions" }, status, headers, std.bytes.of_str("busy"))
+}
+
+test "a refused request carries the provider's Retry-After, clamped to a minute" {
+    for (raw, want) in [("", 0u64), ("0", 0u64), (" 7 ", 7000u64), ("60", 60000u64), ("61", 60000u64), ("99999999999999999999999", 60000u64), ("-1", 0u64), ("+5", 0u64), ("1.5", 0u64), ("Wed, 21 Oct 2026 07:28:00 GMT", 0u64)] {
+        assert retry_after_hint_ms(raw) == want
+    }
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(refused("/529", 529u16, "7")?)
+        .with_route(refused("/429", 429u16, "40")?)
+        .with_route(refused("/503", 503u16, "3600")?)
+        .with_route(refused("/400", 400u16, "7")?)
+        .with_route(http.StubRoute.text(.Post, .Exact { path: "/bare/chat/completions" }, 429u16, "busy"))
+    provide { std.sys.Clock.Test, McpTools.None, http.Client.Stub(cfg) } {
+        for (path, status, want) in [("529", 529u64, 7000u64), ("429", 429u64, 40000u64), ("503", 503u64, 60000u64), ("400", 400u64, 0u64), ("bare", 429u64, 0u64)] {
+            provide { FallbackLlm([endpoint("https://x.test/${path}", "m")]) } {
+                let res: Result<LlmReply, LlmError> = try Llm.complete("", "", ask("q").view_of(), { _d => true })
+                assert res == .Err(LlmError { status: status, message: "busy", retry_after_ms: want })
+            }
+        }
+        // The hint belongs to the endpoint that failed last.
+        provide { FallbackLlm([endpoint("https://x.test/529", "m"), endpoint("https://x.test/bare", "m")]) } {
+            let res: Result<LlmReply, LlmError> = try Llm.complete("", "", ask("q").view_of(), { _d => true })
+            assert res is .Err(e) && e.status == 429u64 && e.retry_after_ms == 0u64
+        }
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "a reply cut by the output limit fails as truncated in every wire format, and the turn asks once more" {
+    let cut = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hm\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n"
+    provide { std.sys.Host, McpTools.None, http.Client.Stub(http.ClientStubConfig.empty().with_route(sse_route("/cut/chat/completions", cut)?)), EchoTools, SilentEventSink } {
+        provide { FallbackLlm([endpoint("https://x.test/cut", "m")]) } {
+            let res: Result<TurnOutcome, LlmError> = try run_turn(TurnRequest { thread_id: "t", model: "", system_prompt: "s", prompt: "p" }, [])
+            assert res == .Err(LlmError { status: 0u64, message: OUTPUT_LIMIT_MESSAGE, truncated_length: true })
+            let sent = http.ClientStubCtrl.requests()
+            assert sent.len() == 2u64
+            assert sent[1].body is .Json { data } && data.contains(TRUNCATED_NUDGE) && data.contains("{\"role\":\"system\",\"content\":\"s\"}")
+        }
+    }
+    let replies: Vec<(LlmWire, str)> = [
+        (.ChatCompletions, r#"{"choices":[{"message":{"content":"par"},"finish_reason":"length"}]}"#),
+        (.Anthropic, r#"{"type":"message","content":[{"type":"text","text":"par"}],"stop_reason":"max_tokens"}"#),
+        (.Gemini, r#"{"candidates":[{"content":{"parts":[{"text":"par"}]},"finishReason":"MAX_TOKENS"}]}"#),
+        (.Responses, r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}"#),
+    ]
+    for (wire, body) in replies {
+        let acc = StreamAcc.new("o", 1u64)
+        let _ = acc.apply(wire, std.bytes.of_str(body), { _d => true })?
+        assert (try StreamAcc.finish(move acc, "m", 0i64)) is .Err(e) && e.truncated_length
+    }
+    // A call cut in half is not a truncated answer: its arguments are gone.
+    let half = StreamAcc.new("o", 1u64)
+    let _ = half.apply(.ChatCompletions, std.bytes.of_str(r#"{"choices":[{"message":{"tool_calls":[{"id":"a","function":{"name":"glob","arguments":"{"}}]},"finish_reason":"length"}]}"#), { _d => true })?
+    assert (try StreamAcc.finish(move half, "m", 0i64)) is .Err(e) && !e.truncated_length && e.message.contains("'glob'")
+}
+
+test "an image on a tool result takes each provider's own shape" {
+    let png = Attachment { mime_type: "image/png", filename: "shot.png", base64_data: "QUJD" }
+    let msgs: Vec<Message> = [
+        Message { role: "user", content: "look" },
+        Message { role: "assistant", content: "", tool_calls: [ToolCall { id: "a", name: "read_file", args_json: "{}" }, ToolCall { id: "b", name: "glob", args_json: "{}" }] },
+        Message { role: "tool", content: "PNG 2x2", tool_call_id: "a", tool_name: "read_file", attachments: [png] },
+        // Neither an empty image nor a file of another type is ever sent.
+        Message { role: "tool", content: "r2", tool_call_id: "b", tool_name: "glob", attachments: [Attachment { mime_type: "image/png" }, Attachment { mime_type: "application/pdf", base64_data: "SECRET" }] },
+        Message { role: "user", content: "and now?" },
+    ]
+    let an = encode_anthropic_request_json("claude-opus-5-6", "", msgs.view_of(), false, "o")?
+    assert an.contains(r#"{"type":"tool_result","tool_use_id":"a","content":[{"type":"text","text":"PNG 2x2"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"QUJD"}}]},{"type":"tool_result","tool_use_id":"b","content":"r2"}"#)
+
+    // The results of one batch stay together, and the image follows the last of them.
+    let oa = encode_chat_request_json("m", "", msgs.view_of(), false)?
+    assert oa.contains(r#"{"role":"tool","content":"PNG 2x2","tool_call_id":"a"},{"role":"tool","content":"r2","tool_call_id":"b"},{"role":"user","content":[{"type":"text","text":"Image read from shot.png:"},{"type":"image_url","image_url":{"url":"data:image/png;base64,QUJD"}}]},{"role":"user","content":"and now?"}"#)
+
+    let re = encode_responses_request_json("gpt-5.4", "", msgs.view_of(), false)?
+    assert re.contains(r#"{"type":"function_call_output","call_id":"a","output":"PNG 2x2"},{"type":"function_call_output","call_id":"b","output":"r2"},{"role":"user","content":[{"type":"input_text","text":"Image read from shot.png:"},{"type":"input_image","image_url":"data:image/png;base64,QUJD"}]},{"role":"user","content":[{"type":"input_text","text":"and now?"}]}"#)
+
+    let ge = encode_gemini_request_json("gemini-3.5-flash", "", msgs.view_of(), false)?
+    assert ge.contains(r#""response":{"result":"r2"}}},{"text":"Image read from shot.png:"},{"inlineData":{"mimeType":"image/png","data":"QUJD"}}]}"#)
+
+    for body in [an, oa, re, ge] {
+        assert !body.contains("SECRET") && !body.contains(";base64,\"") && !body.contains("\"data\":\"\"")
+        let probe = std.json.Writer.new()
+        probe.raw(body)?
+    }
+}
+
+test "[pricing] finds a model under its bare, qualified or differently cased name" {
+    let cfg = store.Config.parse_toml("""
+[pricing."deepseek-v4.1-flash"]
+input = "0.15"
+cache_read = "0.003"
+output = "0.60"
+
+[pricing."opencode-go/muse-ember-1.1"]
+input = "1"
+output = "2"
+
+[pricing."Vendor/Mixed-Case"]
+input = "3"
+output = "4"
+""")?
+    let t = BilledTokens { input: 1000000i64, cache_read: 1000000i64, output: 1000000i64 }
+    for model in ["deepseek-v4.1-flash", "opencode-go/deepseek-v4.1-flash", "OpenCode-Go/DeepSeek-V4.1-Flash", "a/b/deepseek-v4.1-flash"] {
+        assert cost_micro_usd_with_overrides(model, t, 0i64, cfg.pricing) == 753000i64
+    }
+    for model in ["opencode-go/muse-ember-1.1", "muse-ember-1.1"] {
+        assert cost_micro_usd_with_overrides(model, t, 0i64, cfg.pricing) == 3000000i64
+    }
+    assert cost_micro_usd_with_overrides("vendor/mixed-case", t, 0i64, cfg.pricing) == 7000000i64
+    // Another provider's entry does not apply, so this is the built-in price.
+    assert cost_micro_usd_with_overrides("elsewhere/muse-ember-1.1", t, 0i64, cfg.pricing) == 422000i64
+
+    // A gateway that reports a cost of 0 does not hide the configured price; a real figure still wins.
+    for (reported, want) in [("0", 150000i64), ("0.0", 150000i64), ("0.02", 20000i64)] {
+        let acc = StreamAcc.new("o", 1u64)
+        let body = "{\"choices\":[{\"message\":{\"content\":\"x\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1000000,\"completion_tokens\":0,\"cost\":${reported}}}"
+        let _ = acc.apply(.ChatCompletions, std.bytes.of_str(body), { _d => true })?
+        assert StreamAcc.finish(move acc, "deepseek-v4.1-flash", 0i64, cfg.pricing)?.usage.cost_micro_usd == want
+    }
 }

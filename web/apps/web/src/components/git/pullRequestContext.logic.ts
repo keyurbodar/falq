@@ -5,7 +5,7 @@ import { type TextDirection } from "~/textDirection";
 import {
   sourceControlClients,
   type ChangeRequestTerminology,
-} from "@t3tools/client-runtime/source-control-clients";
+} from "~/components/pullRequest/compat/source-control-clients";
 import * as Schema from "effect/Schema";
 import { type PullRequestContextMetadata } from "@t3tools/contracts/composerContext";
 import { GitCommandError } from "@t3tools/contracts/git";

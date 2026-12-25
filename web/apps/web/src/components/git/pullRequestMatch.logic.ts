@@ -1,4 +1,4 @@
-import { pullRequestMergeReadinessTier } from "@t3tools/client-runtime/thread-pull-requests";
+import { pullRequestMergeReadinessTier } from "~/components/pullRequest/compat/thread-pull-requests";
 
 import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import {
@@ -9,7 +9,7 @@ import {
 import {
   compareUpdateTimestamps,
   type EnvironmentPullRequestEntry,
-} from "@t3tools/client-runtime/pull-request-list-merge";
+} from "~/components/pullRequest/compat/pull-request-list-merge";
 import { toSortableTimestamp } from "@t3tools/client-runtime/state/thread-sort";
 import { foldPullRequestCompletionSearch } from "@t3tools/shared/pullRequestComposerTrigger";
 

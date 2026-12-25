@@ -131,7 +131,7 @@ vi.mock(import("../state/presentation"), async (original) => {
     },
   };
 });
-vi.mock(import("@t3tools/client-runtime/change-request-links"), async (original) => ({
+vi.mock(import("~/components/pullRequest/compat/change-request-links"), async (original) => ({
   ...(await original()),
   resolvePullRequestPreviewTarget: () => null,
   findProjectForChangeRequest: ((projects: readonly { id: ProjectId }[]) => projects[0]) as never,

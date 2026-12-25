@@ -18,12 +18,12 @@ import {
 } from "~/state/sourceControlActions";
 import { cn } from "~/lib/utils";
 import { textDirection } from "~/textDirection";
-import { parsePullRequestReference } from "@t3tools/client-runtime/pull-request-link-input";
+import { parsePullRequestReference } from "~/components/pullRequest/compat/pull-request-link-input";
 import {
   getSourceControlPresentation,
   getSourceControlPresentationForKind,
 } from "~/sourceControlPresentation";
-import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
+import { sourceControlClients } from "~/components/pullRequest/compat/source-control-clients";
 import { useEnvironmentQuery } from "~/state/query";
 import { readEnvironmentScope, useEnvironmentScope } from "~/state/session";
 import { vcsEnvironment } from "~/state/vcs";

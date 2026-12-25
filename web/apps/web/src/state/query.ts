@@ -99,6 +99,34 @@ export function useEnvironmentQueryData<A, E>(
   return useAtomValue(environmentQueryDataAtom<A, E>(atom ?? EMPTY_ASYNC_RESULT_ATOM));
 }
 
+type QueryResultAtom = Atom.Atom<AsyncResult.AsyncResult<unknown, unknown>>;
+const queryIsNewerAtoms = new WeakMap<
+  QueryResultAtom,
+  WeakMap<QueryResultAtom, Atom.Atom<boolean>>
+>();
+function queryIsNewerAtom(query: QueryResultAtom, than: QueryResultAtom): Atom.Atom<boolean> {
+  let byThan = queryIsNewerAtoms.get(query);
+  if (byThan === undefined) {
+    byThan = new WeakMap();
+    queryIsNewerAtoms.set(query, byThan);
+  }
+  let atom = byThan.get(than);
+  if (atom === undefined) {
+    atom = Atom.make((get) => queryUpdatedAt(get(query)) >= queryUpdatedAt(get(than)));
+    byThan.set(than, atom);
+  }
+  return atom;
+}
+
+export function useEnvironmentQueryIsNewer(
+  query: QueryResultAtom | null,
+  than: QueryResultAtom | null,
+): boolean {
+  return useAtomValue(
+    queryIsNewerAtom(query ?? EMPTY_ASYNC_RESULT_ATOM, than ?? EMPTY_ASYNC_RESULT_ATOM),
+  );
+}
+
 /** Returns refresh and call-time pending state without subscribing to it. */
 export function useEnvironmentQueryRefresh<A, E>(
   atom: Atom.Atom<AsyncResult.AsyncResult<A, E>> | null,

@@ -107,6 +107,9 @@ export async function reopenClosedView(
       }
       break;
     }
+    case "pull-request":
+      panels.openPullRequest(ref, surface);
+      break;
     case "thread":
       panels.openThread(ref, surface.threadId);
       break;

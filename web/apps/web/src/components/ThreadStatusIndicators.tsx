@@ -43,7 +43,7 @@ import {
   type PullRequestListLine,
   resolveThreadCurrentPullRequestLink,
   type ThreadPullRequestBadge,
-} from "@t3tools/client-runtime/thread-pull-requests";
+} from "~/components/pullRequest/compat/thread-pull-requests";
 import { useRender } from "@base-ui/react/use-render";
 import {
   type ComponentType,
@@ -54,6 +54,10 @@ import {
 } from "react";
 import { cn } from "../lib/utils";
 import { textDirection } from "../textDirection";
+import {
+  preloadPullRequestDetailPanel,
+  preloadThreadPullRequestsPanel,
+} from "./chat/rightPanelSurfacePreload";
 import { revealThreadTerminal } from "../lib/revealThreadTerminal";
 import { threadPopoutWindow } from "../threadPopoutStore";
 import { preloadThreadTerminalDrawer } from "./PersistentThreadTerminals";
@@ -69,7 +73,7 @@ import { useThreadRunningTerminalIds } from "../state/terminalSessions";
 import { useBranchPullRequestLinkedElsewhere } from "../state/threads";
 import { vcsEnvironment } from "../state/vcs";
 import { useUiStateStore } from "../uiStateStore";
-import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
+import { sourceControlClients } from "~/components/pullRequest/compat/source-control-clients";
 import {
   pullRequestMatchesSearchQuery,
   resolveThreadLastVisitedAt,
@@ -542,6 +546,7 @@ export function ThreadPullRequestBadgeControl({
   number,
   url,
   status,
+  onOpenList,
   onOpenPullRequest,
   side,
 }: {
@@ -553,6 +558,7 @@ export function ThreadPullRequestBadgeControl({
   number?: number | undefined;
   url?: string | undefined;
   status: PrStatusIndicator | null;
+  onOpenList: () => void;
   onOpenPullRequest: (event: MouseEvent<HTMLElement>, url?: string) => void;
   side?: ThreadLinkBadgeSide | undefined;
 }) {
@@ -563,12 +569,14 @@ export function ThreadPullRequestBadgeControl({
     <PullRequestBadge
       render={render}
       presentation={presentation}
-      url={url ?? pullRequests[0]?.url}
+      opensList={badge !== null && (badge.kind === "stack" || badge.others > 0)}
+      url={url}
       number={number}
       status={status}
       environmentId={environmentId}
       projectId={projectId}
       pullRequests={pullRequests}
+      onOpenList={onOpenList}
       onOpenPullRequest={onOpenPullRequest}
       side={side}
     />
@@ -578,34 +586,53 @@ export function ThreadPullRequestBadgeControl({
 function PullRequestBadge({
   render,
   presentation,
+  opensList,
   url,
   number,
   status,
   environmentId,
   projectId,
   pullRequests,
+  onOpenList,
   onOpenPullRequest,
   side,
 }: {
   render: ReactElement<{ render?: useRender.RenderProp }>;
   presentation: NonNullable<ReturnType<typeof resolveThreadPullRequestBadgePresentation>>;
+  opensList: boolean;
   url: string | undefined;
   number: number | undefined;
   status: PrStatusIndicator | null;
   environmentId: EnvironmentId;
   projectId: ProjectId | null;
   pullRequests: ReadonlyArray<ThreadPullRequestLink>;
+  onOpenList: () => void;
   onOpenPullRequest: (event: MouseEvent<HTMLElement>, url?: string) => void;
   side: ThreadLinkBadgeSide | undefined;
 }) {
+  const preload = opensList ? preloadThreadPullRequestsPanel : preloadPullRequestDetailPanel;
   const control = useRender({
     render,
-    props: {
-      render: <a href={url} target="_blank" rel="noopener noreferrer" />,
-      "aria-label": presentation.label,
-      onPointerDown: (event: MouseEvent<HTMLElement>) => event.stopPropagation(),
-      onClick: (event: MouseEvent<HTMLElement>) => onOpenPullRequest(event, url),
-    },
+    props: opensList
+      ? {
+          "aria-label": presentation.label,
+          onPointerEnter: preload,
+          onFocus: preload,
+          onPointerDown: (event: MouseEvent<HTMLElement>) => event.stopPropagation(),
+          onClick: (event: MouseEvent<HTMLElement>) => {
+            event.preventDefault();
+            event.stopPropagation();
+            onOpenList();
+          },
+        }
+      : {
+          render: <a href={url} target="_blank" rel="noopener noreferrer" />,
+          "aria-label": presentation.label,
+          onPointerEnter: preload,
+          onFocus: preload,
+          onPointerDown: (event: MouseEvent<HTMLElement>) => event.stopPropagation(),
+          onClick: (event: MouseEvent<HTMLElement>) => onOpenPullRequest(event, url),
+        },
   });
   return (
     <ThreadLinkBadge

@@ -152,7 +152,7 @@ test "the claude CLI and ACP agents start with only allowlisted and configured v
         let req = ClaudeRunRequest { prompt: "hi", program: claude, env: .Some(["CLAUDE_MODE=request"]), base_env: secret_env() }
         assert run_claude_cli(req, .Some(cfg))?.text == "ok"
         let seen = std.sys.Fs.read_text("${td.path()}/claude.env")?
-        assert only_expected_env(seen, ["ANTHROPIC_API_KEY", "CLAUDE_MODE"])
+        assert only_expected_env(seen, ["ANTHROPIC_API_KEY", "CLAUDE_MODE", "CLAUDE_CODE_EAGER_FLUSH"])
         assert seen.contains("ANTHROPIC_API_KEY=configured\n") && seen.contains("CLAUDE_MODE=request\n") && seen.contains("HOME=/home/u\n") && seen.contains("PATH=/usr/bin:/bin\n")
 
         // The agent exits right after reporting, so the session itself cannot open.

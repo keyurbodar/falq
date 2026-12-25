@@ -51,9 +51,10 @@ priv fn checkpoint_ref_prefix(scope_id: str) -> str {
     "refs/falq/checkpoints/${sha256_hex(scope_id)}/ordinal/"
 }
 
-/// [[run_hardened_git]] with extra environment variables, written `NAME=value`, and time for a large worktree.
-priv fn run_git_env(dir: str, op: str, env: Vec<str>, args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process } fails { ScmError } {
-    run_hardened_git(dir, op, args, env, CHECKPOINT_TIMEOUT_NS)?
+/// [[run_hardened_git_checked]] with extra environment variables, written `NAME=value`, and time for a large
+/// worktree. A capture or restore checks the repository's filters once, before its first command.
+priv fn run_git_env(dir: str, op: str, env: Vec<str>, args: Vec<str>) -> str needs { std.sys.Process } fails { ScmError } {
+    run_hardened_git_checked(dir, op, args, env, CHECKPOINT_TIMEOUT_NS)?
 }
 
 priv fn checkpoint_io_error(op: str, e: std.sys.IoError) -> ScmError {
@@ -103,6 +104,7 @@ priv fn copy_index(from: str, to: str) -> bool needs { std.sys.Fs } fails { std.
 /// nothing behind.
 pub fn capture_vcs_checkpoint(dir: str, scope_id: str, ordinal: u64) -> VcsCheckpoint needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ScmError } {
     let repo = open_worktree(dir, "checkpoint")?
+    refuse_own_filters(repo.root, "checkpoint")?
     let head = try {
         git.refs.resolve_head(repo)?
     } catch {
@@ -125,7 +127,7 @@ pub fn capture_vcs_checkpoint(dir: str, scope_id: str, ordinal: u64) -> VcsCheck
         }
     }
     let ref_name = checkpoint_ref_name(scope_id, ordinal)
-    let _ = run_git(repo.root, "checkpoint", ["update-ref", "--no-deref", ref_name.clone(), commit.clone()])?
+    let _ = run_git_env(repo.root, "checkpoint", [], ["update-ref", "--no-deref", ref_name.clone(), commit.clone()])?
     VcsCheckpoint {
         scope_id: scope_id.clone(),
         ordinal: ordinal,
@@ -157,7 +159,7 @@ priv fn clean_head_tree(repo: git.Repo, head: Option<git.Oid>) -> Option<str> ne
 }
 
 /// Commits `tree` under falq's own identity, so that neither a missing nor a real user identity matters.
-priv fn commit_tree(root: str, env: Vec<str>, tree: str, parent: str, message: str) -> str needs { std.sys.Fs, std.sys.Process } fails { ScmError } {
+priv fn commit_tree(root: str, env: Vec<str>, tree: str, parent: str, message: str) -> str needs { std.sys.Process } fails { ScmError } {
     let vars = env.clone()
     for role in ["AUTHOR", "COMMITTER"] {
         vars.push("GIT_${role}_NAME=falq")
@@ -285,7 +287,7 @@ priv fn publish_lfs(repo: git.Repo, from: str) needs { std.sys.Fs, std.sys.Proce
         return
     }
     // Git fails when the setting is absent.
-    let configured = one_line(run_git(repo.root, "checkpoint", ["config", "--type=path", "--get", "lfs.storage"]) ?? "")
+    let configured = one_line(run_git_env(repo.root, "checkpoint", [], ["config", "--type=path", "--get", "lfs.storage"]) ?? "")
     let storage = std.path.join(repo.common_dir, if configured.is_empty() { "lfs" } else { configured })
     let real_common_dir = std.sys.Fs.resolve(repo.common_dir)?
     let .Some(real_storage) = resolve_confined_path(storage) else {
@@ -355,9 +357,10 @@ priv fn native_checkpoint_diff(dir: str, from_ref: str, to_ref: str) -> Option<V
 /// On failure the index is put back as it was, but files already rewritten stay rewritten.
 pub fn restore_vcs_checkpoint(dir: str, target_ref: str) -> VcsRestoreReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ScmError } {
     let repo = open_worktree(dir, "restore")?
+    refuse_own_filters(repo.root, "restore")?
     let commit = resolve_commit(repo.root, "restore", target_ref)?
-    let empty = run_git(repo.root, "restore", ["ls-tree", "--name-only", commit.clone()])?.is_empty()
-    let staged = run_git(repo.root, "restore", ["diff", "--cached", "--name-only", "--no-ext-diff"])?
+    let empty = run_git_env(repo.root, "restore", [], ["ls-tree", "--name-only", commit.clone()])?.is_empty()
+    let staged = run_git_env(repo.root, "restore", [], ["diff", "--cached", "--name-only", "--no-ext-diff"])?
     let index = std.path.join(repo.git_dir, "index")
     let backup = std.path.join(repo.git_dir, "falq-cp-index-${scratch_suffix()}")
     let had_index = try {
@@ -390,7 +393,7 @@ pub fn restore_vcs_checkpoint(dir: str, target_ref: str) -> VcsRestoreReport nee
 }
 
 /// Returns how many `git clean` passes removed something.
-priv fn rewrite_worktree(root: str, commit: str, empty: bool) -> u64 needs { std.sys.Fs, std.sys.Process } fails { ScmError } {
+priv fn rewrite_worktree(root: str, commit: str, empty: bool) -> u64 needs { std.sys.Process } fails { ScmError } {
     // `git restore` refuses a path that matches nothing, which is every path when the tree is empty.
     let args: Vec<str> = if empty {
         ["rm", "-r", "--force", "--quiet", "--ignore-unmatch", "--", "."]

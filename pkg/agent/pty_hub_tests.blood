@@ -138,3 +138,79 @@ test "terminals tell programs they have color and UTF-8, and drop NO_COLOR" {
     assert bare.contains(("HOME", "/h")) && !bare.any({ p => p.0 == "NO_COLOR" || p.0 == "SECRET" })
     assert interactive_pty_env_pairs(["LANG=de_DE.UTF-8"], []).contains(("LANG", "de_DE.UTF-8"))
 }
+
+test "a session's label is the title its program set last, even one split across reads" {
+    provide { std.sys.Host } {
+        let hub = fed_hub()?
+        assert hub.list()[0].label == "" && hub.list()[0].status == "running" && hub.list()[0].exit_code == .None
+        feed_bytes(mut hub, b"\x1b]0;vim ma")
+        assert hub.list()[0].label == ""
+        feed_bytes(mut hub, b"in.rs\x07text")
+        assert hub.list()[0].label == "vim main.rs"
+        // OSC 1 names only the icon.
+        feed_bytes(mut hub, b"\x1b]1;icon\x07\x1b]2;caf\xc3\xa9\x1b\\")
+        assert hub.list()[0].label == "café"
+        feed_bytes(mut hub, std.bytes.of_str("\x1b]2;${"é".repeat(500u64)}\x07"))
+        assert hub.list()[0].label == "é".repeat(OSC_TITLE_MAX_CHARS)
+    }
+}
+
+test "process names with spaces and parentheses do not shift the stat fields" {
+    let stat = parse_proc_stat("42 (a) b (c) S 7 42 40 34816 99 4194304 1 2")
+    assert stat == .Some(ProcStat { comm: "a) b (c", ppid: 7u64, pgrp: 42u64, tpgid: 99i64 })
+    assert parse_proc_stat("42 (x) S 1 42 42 0 -1 0") is .Some(d) && d.tpgid == -1i64
+    for bad in ["", "42 (x", "42 x) (", "42 (x) S 1", "42 (x) S a b c d e"] {
+        assert parse_proc_stat(bad) == .None
+    }
+}
+
+test "interpreters are labelled by the script they run" {
+    let cases: Vec<(str, Vec<str>, str)> = [
+        ("vim", ["vim", "a.txt"], "vim"),
+        ("node", ["node", "/p/node_modules/.bin/vite", "--host"], "vite"),
+        ("node-MainThread", ["/usr/bin/node", "server.js"], "server.js"),
+        ("python3.12", ["python3", "tools/script.py"], "script.py"),
+        ("python3", ["python3", "-m", "http.server"], "http.server"),
+        ("bash", ["bash", "-c", "sleep 1; true"], "bash"),
+        ("node-MainThread", ["node", "--inspect", "x.js"], "node"),
+        ("npm run dev", ["npm run dev"], "npm run dev"),
+        ("kworker", [""], "kworker"),
+    ]
+    for (comm, argv, want) in cases {
+        assert label_from_cmdline(comm, argv.view_of()) == want
+    }
+}
+
+test "a shell's exit is reported as a code or as a signal" {
+    provide { std.sys.Host } {
+        for (status, code, signal) in [
+            (pty.ExitStatus.Exited(7u32), Option<i32>.Some(7i32), Option<i32>.None),
+            (pty.ExitStatus.Signaled(9u32), Option<i32>.None, Option<i32>.Some(9i32)),
+            (pty.ExitStatus.Unknown, Option<i32>.None, Option<i32>.None),
+        ] {
+            let entry = new_term_entry("t", "/", pty_win_size(24u64, 80u64), .Exited)
+            record_exit(mut entry, status)
+            let hub = TerminalHubState.new()?
+            hub.sessions.insert("t", move entry)
+            let info = hub.list()[0].clone()
+            assert info.status == "exited" && info.exit_code == code && info.exit_signal == signal
+        }
+    }
+}
+
+test "without a foreground group the shell's first child is what it runs" {
+    provide { std.sys.Host } {
+        let child = std.sys.spawn_io(
+            std.sys.Command { program: "/bin/sh", args: ["-c", "sh -c 'echo up; sleep 20; :' & wait"], cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 30_000_000_000u64 },
+            std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true },
+        )?
+        let pid = child.pid().to_u64()
+        // The background program prints only once it runs, and so is the shell's child by then.
+        let lines = LineBuf.new()
+        let read = lines.read_from(mut child, 10_000u64) ?? 0u64
+        let seen = inspect_pty_foreground(pid)
+        std.sys.IoChild.abort(move child)
+        assert read > 0u64 && seen == (true, "sh")
+        assert inspect_pty_foreground(0u64) == (false, "") && inspect_pty_foreground(pid) == (false, "")
+    }
+}

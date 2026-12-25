@@ -1,0 +1,56 @@
+/// Turns end as soon as the harness or provider says so, not when its process or connection does.
+namespace agent
+
+test "a claude turn ends at its result while the CLI is still busy" {
+    provide { std.sys.Host, SilentEventSink, TurnAbort.None, NoopTurnControl } {
+        let td = std.r#test.TempDir.with_prefix("falq-claude-exit")?
+        defer { td.close() ?? () }
+        let program = "${td.path()}/claude"
+        std.sys.Fs.write_atomic(program, b"#!/bin/sh\ncat > /dev/null\nprintf '%s\\n' '{\"type\":\"result\",\"session_id\":\"s\",\"result\":\"done\"}' 'noise'\necho \"$CLAUDE_CODE_EAGER_FLUSH\" > \"$(dirname \"$0\")/flush\"\nread_prompt=1\nsleep 20\n")?
+        let _ = run_bash("chmod +x '${program}'", "", 5000u64)?
+        let started = std.sys.Clock.now()
+        let out = run_claude_cli(ClaudeRunRequest { prompt: "hi", program: program.clone() })?
+        let took_ms = (std.sys.Clock.now() - started) / 1_000_000u64
+        assert out.text == "done" && out.provider_session_id == "s" && out.exit_code == 0i64
+        // The grace is 50 ms; the rest is room for a loaded machine.
+        assert took_ms < 1000u64
+        assert std.sys.Fs.read_text("${td.path()}/flush")? == "1\n"
+
+        // A result that is an error still fails, just as fast.
+        std.sys.Fs.write_atomic(program, b"#!/bin/sh\ncat > /dev/null\nprintf '%s\\n' '{\"type\":\"result\",\"is_error\":true,\"result\":\"no credit\"}'\nsleep 20\n")?
+        let _ = run_bash("chmod +x '${program}'", "", 5000u64)?
+        let failed: Result<ExternalTurnResult, LlmError> = try run_claude_cli(ClaudeRunRequest { prompt: "hi", program: program })
+        assert failed is .Err(e) && e.message == "no credit"
+        assert (std.sys.Clock.now() - started) / 1_000_000u64 < 2000u64
+    }
+}
+
+test "pi stops running at agent_end unless it will retry" {
+    let d = PiRpcDriver.new()
+    let _ = d.push(b"{\"type\":\"agent_start\"}\n{\"type\":\"agent_end\",\"willRetry\":true}\n")
+    assert d.is_running()
+    let _ = d.push(b"{\"type\":\"agent_end\",\"messages\":[],\"willRetry\":false}\n")
+    assert !d.is_running()
+    // A queued message starts a run of its own.
+    let _ = d.push(b"{\"type\":\"agent_start\"}\n")
+    assert d.is_running()
+    let _ = d.push(b"{\"type\":\"agent_end\"}\n")
+    assert !d.is_running()
+}
+
+test "anthropic and responses replies end at their last event, and chat completions still wait for usage" {
+    // The stub answers past the last event with an error, which only a reader that waited for more would see.
+    let anthropic = "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\ndata: {\"type\":\"message_stop\"}\n\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"late\"}}\n\n"
+    let responses = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":3}}}\n\ndata: {\"type\":\"error\",\"message\":\"late\"}\n\n"
+    let chat = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":3}}\n\n"
+    for (kind, path, body) in [("anthropic", "/v1/messages", anthropic), ("openai-responses", "/v1/responses", responses), ("openai", "/v1/chat/completions", chat)] {
+        let route = sse_route(path, body)?
+        provide { std.sys.Host, McpTools.None, http.Client.Stub(http.ClientStubConfig.empty().with_route(route)) } {
+            let e = endpoint("https://llm.test/v1", "m")
+            e.wire_kind = kind.clone()
+            let reply = stream_completion(e, "sys", ask("x").view_of(), { _d => true })?
+            assert reply.text == "hi" && reply.usage.output_tokens == 3i64
+            assert http.ClientStubCtrl.open_body_count() == 0u64
+        }
+    }
+}

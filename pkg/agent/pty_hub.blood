@@ -22,6 +22,7 @@ priv const PTY_HANGUP_WAIT_MS: i64 = 10i64
 priv const PTY_HANGUP_READS: u64 = 256u64
 /// Lines above the screen that a client gets when it attaches.
 priv const REPLAY_SCROLLBACK_ROWS: u64 = 200u64
+pub const OSC_TITLE_MAX_CHARS: u64 = 128u64
 /// Homes the cursor, then erases the screen and the scrollback. Unlike a reset it leaves the modes that the
 /// running program has set.
 priv const CLEAR_VT: str = "\x1b[H\x1b[2J\x1b[3J"
@@ -36,6 +37,13 @@ pub struct TerminalInfo {
     pub cols: u64
     pub pid: u64 = 0u64
     pub has_running_subprocess: bool = false
+    /// The window title the running program has set. [[inspect_pty_foreground]] names the program itself.
+    pub label: str = ""
+    /// `running` or `exited`.
+    pub status: str = "running"
+    /// How a local shell ended: one of these is set once it has, unless the system could not tell.
+    pub exit_code: Option<i32> = .None
+    pub exit_signal: Option<i32> = .None
 }
 
 @derive(Eq, Show)
@@ -85,6 +93,10 @@ pub struct TermEntry {
     pub backend: TermBackend
     /// The latest output as the program wrote it, at most [[RAW_REPLAY_MAX_BYTES]].
     pub raw_replay: std.bytes.Bytes
+    /// The window title set with OSC 0 or 2, at most [[OSC_TITLE_MAX_CHARS]] long.
+    pub osc_title: str = ""
+    pub exit_code: Option<i32> = .None
+    pub exit_signal: Option<i32> = .None
     /// Whether playing `raw_replay` to an empty terminal of this size gives `term`.
     priv raw_is_whole: bool
     priv subscribers: Vec<TermSubscriber>
@@ -153,10 +165,24 @@ priv fn TermEntry.broadcast(mut e: TermEntry, feed: TermFeed) {
 
 priv fn TermEntry.ingest(mut e: TermEntry, data: [u8]) {
     e.term.feed(data)
+    e.osc_title = clean_title(e.term.title())
     e.keep_raw(data)
     if !e.subscribers.is_empty() {
         e.broadcast(.Output { data: data.to_vec() })
     }
+}
+
+/// A program's title on one line, without control characters.
+priv fn clean_title(title: str) -> str {
+    let out = ""
+    let kept: u64 = 0u64
+    for c in title.trim().chars() {
+        if kept == OSC_TITLE_MAX_CHARS { break }
+        if c < 32u32 || (c >= 127u32 && c < 160u32) { continue }
+        std.text.push_char(mut out, c)
+        kept += 1u64
+    }
+    out
 }
 
 /// Appends `data` to the raw replay, dropping what no longer fits from its front.
@@ -266,6 +292,14 @@ priv fn TermEntry.retire(mut e: TermEntry, reason: str) -> Option<u64> {
     handle
 }
 
+priv fn record_exit(mut e: TermEntry, status: pty.ExitStatus) {
+    match status {
+        .Exited(code) => e.exit_code = .Some(code.to_i32())
+        .Signaled(number) => e.exit_signal = .Some(number.to_i32())
+        .Unknown => {}
+    }
+}
+
 /// The child shell PID of a boxed PTY handle, or 0 if closed.
 pub fn pty_process_id(h: u64) -> u64 {
     std.hot.try_with_box<pty.Pty, u64>(h, { p => p.process_id().raw().to_u64() }) ?? 0u64
@@ -280,9 +314,109 @@ pub fn pid_has_children(pid: u64) -> bool needs { std.sys.Fs } {
     !text.trim().is_empty()
 }
 
+/// Whether `program` runs others' scripts, so that the script's name says more than its own.
+priv fn is_interpreter(program: str) -> bool {
+    match program {
+        "node" | "bun" | "deno" | "python" | "python3" | "ruby" | "perl" | "sh" | "bash" => true
+        _ => program.starts_with("python3.")
+    }
+}
+
+/// The process that a terminal's shell is running, as `(true, name)`, or `(false, "")` when it waits at its
+/// prompt. A background job counts only when no other program is in the foreground. Linux only.
+pub fn inspect_pty_foreground(shell_pid: u64) -> (bool, str) needs { std.sys.Fs } {
+    let .Some(stat) = read_proc_stat(shell_pid) else { return (false, "") }
+    if stat.tpgid > 0i64 && stat.tpgid != stat.pgrp.to_i64() {
+        return (true, process_label(stat.tpgid.to_u64(), ""))
+    }
+    let children = (std.sys.Fs.read_text("/proc/${shell_pid}/task/${shell_pid}/children") ?? "").trim()
+    if children.is_empty() {
+        return (false, "")
+    }
+    let first = std.num.parse_u64(children.split(" ")[0]) ?? return (false, "")
+    (true, process_label(first, ""))
+}
+
+/// The fields of `/proc/<pid>/stat` that tell how a process relates to others.
+@derive(Eq, Show)
+priv struct ProcStat {
+    pub comm: str
+    pub ppid: u64
+    pub pgrp: u64
+    /// The foreground process group of its terminal, or -1 without one.
+    pub tpgid: i64
+}
+
+priv fn read_proc_stat(pid: u64) -> Option<ProcStat> needs { std.sys.Fs } {
+    if pid == 0u64 {
+        return .None
+    }
+    let raw: Option<Vec<u8>> = try std.sys.Fs.read("/proc/${pid}/stat")
+    if raw is .Some(r) { parse_proc_stat(std.text.from_utf8_lossy(r.view_of())) } else { .None }
+}
+
+priv fn parse_proc_stat(text: str) -> Option<ProcStat> {
+    // A process picks its own name, which may hold spaces and parentheses.
+    let open = text.find("(") ?? return .None
+    let close = std.bytes.rfind_byte(text, ')') ?? return .None
+    if close < open {
+        return .None
+    }
+    let fields = text[close + 1u64..text.len()].trim().split(" ")
+    if fields.len() < 6u64 {
+        return .None
+    }
+    .Some(ProcStat {
+        comm: text[open + 1u64..close].clone(),
+        ppid: std.num.parse_u64(fields[1]) ?? return .None,
+        pgrp: std.num.parse_u64(fields[2]) ?? return .None,
+        tpgid: std.num.parse_i64(fields[5]) ?? return .None,
+    })
+}
+
+/// A short name for process `pid`: its program, or for an interpreter the script it runs. `comm` is its name
+/// in `/proc/<pid>/stat` when the caller has read that already.
+priv fn process_label(pid: u64, comm: str) -> str needs { std.sys.Fs } {
+    let name = if comm.is_empty() { (std.sys.Fs.read_text("/proc/${pid}/comm") ?? "").trim() } else { comm.clone() }
+    let raw: Option<Vec<u8>> = try std.sys.Fs.read("/proc/${pid}/cmdline")
+    if raw is .Some(r) { label_from_cmdline(name, std.text.from_utf8_lossy(r.view_of()).split("\0").view_of()) } else { name }
+}
+
+priv fn label_from_cmdline(comm: str, argv: [str]) -> str {
+    if argv.len() < 2u64 {
+        return comm.clone()
+    }
+    let program = file_name(argv[0])
+    // Node reports the name of its main thread as `comm`.
+    if !is_interpreter(program) && !is_interpreter(comm) {
+        return comm.clone()
+    }
+    let fallback = if is_interpreter(comm) || program.is_empty() { comm.clone() } else { program }
+    let script = argv[1].clone()
+    if script == "-m" && argv.len() > 2u64 {
+        return argv[2].clone()
+    }
+    if script.starts_with("-") || file_name(script).is_empty() { fallback } else { file_name(script) }
+}
+
+priv fn file_name(path: str) -> str {
+    let slash = std.bytes.rfind_byte(path, '/') ?? return path.clone()
+    path[slash + 1u64..path.len()].clone()
+}
+
 priv fn TermEntry.info(e: TermEntry) -> TerminalInfo {
     let pid = if e.backend is .Local { pty_handle } { pty_process_id(pty_handle) } else { 0u64 }
-    TerminalInfo { id: e.id.clone(), cwd: e.cwd.clone(), rows: e.rows, cols: e.cols, pid: pid }
+    TerminalInfo {
+        id: e.id.clone(),
+        cwd: e.cwd.clone(),
+        rows: e.rows,
+        cols: e.cols,
+        pid: pid,
+        label: e.osc_title.clone(),
+        status: if e.backend is .Exited { "exited" } else { "running" },
+        exit_code: e.exit_code,
+        exit_signal: e.exit_signal,
+    }
 }
 
 /// The shells to try for an environment, best first: its `SHELL`, then `/bin/bash`, then `/bin/sh`. A `SHELL`
@@ -373,6 +507,12 @@ pub fn open_pty_tracked(cwd: str, size: pty.WinSize, base_env: Vec<str> = [], sh
 
 pub fn close_pty(h: u64) needs { pty.PtySys, std.os.Libc } {
     provide { NoopProcessTracker } { close_pty_tracked(h) }
+}
+
+/// [[close_pty]] for a PTY whose output has ended, telling how its shell did.
+priv fn close_exited_pty(h: u64) -> pty.ExitStatus needs { pty.PtySys, std.os.Libc } {
+    // The output ends while the shell is on its way out, when its status is already decided: the kill cannot change it.
+    if std.hot.try_box_take<pty.Pty>(h) is .Some(p) { pty.Pty.kill_and_close(move p) } else { .Unknown }
 }
 
 /// [[close_pty]] for a PTY from [[open_pty_tracked]].
@@ -470,6 +610,7 @@ priv fn drain_local(mut e: TermEntry, max_bytes: u64) -> u64 needs { pty.PtySys,
             moved += n
         }
         if gone {
+            record_exit(mut e, close_exited_pty(handle))
             e.finish("process exited")
         }
         if n == 0u64 {

@@ -154,6 +154,15 @@ priv fn read_up_to(mut body: http.BodyHandle, cap: u64, on_delta: LlmDelta -> bo
     out
 }
 
+/// Whether a reply that says it is done has nothing left to say. Chat completions and Gemini may still send
+/// their token usage after the finish reason.
+priv fn ends_at_last_event(wire: LlmWire) -> bool {
+    match wire {
+        .Anthropic | .Responses => true
+        .ChatCompletions | .Gemini => false
+    }
+}
+
 priv fn read_sse(
     mut body: http.BodyHandle,
     mut acc: StreamAcc,
@@ -188,6 +197,9 @@ priv fn read_sse(
             }
             if !acc.apply(wire, ev.data, on_delta)? {
                 fail turn_cancelled()
+            }
+            if acc.done && ends_at_last_event(wire) {
+                return
             }
         }
         if chunk.done {

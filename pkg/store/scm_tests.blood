@@ -348,3 +348,244 @@ test "hardened git runner refuses custom filters, allows standard git-lfs, and d
         assert oid.len() == 40u64 && !std.sys.Fs.exists(marker)?
     }
 }
+
+test "remote URLs of every form name one repository, and local paths and hostile ones name none" {
+    let want = GitRepoIdentity {
+        canonical_key: "github.com/acme/widget.js",
+        provider: "github",
+        host: "github.com",
+        owner: "Acme",
+        name: "Widget.js",
+        web_url: "https://github.com/Acme/Widget.js",
+    }
+    for url in [
+        "https://github.com/Acme/Widget.js.git",
+        "https://github.com/Acme/Widget.js/",
+        "https://user:p@ss@GitHub.com:443/Acme/Widget.js",
+        "git@github.com:Acme/Widget.js.git",
+        "ssh://git@github.com:22/Acme/Widget.js.git",
+        "ssh://git@ssh.github.com:443/Acme/Widget.js",
+        "git://github.com/Acme/Widget.js",
+    ] {
+        assert parse_repo_identity(url) == .Some(want.clone())
+    }
+    assert parse_repo_identity("git@gitlab.com:a/b/c.git") is .Some(g) && g.provider == "gitlab" && g.owner == "a/b" && g.name == "c"
+    assert parse_repo_identity("https://github.acme.dev/o/r") is .Some(e) && e.provider == "github" && e.host == "github.acme.dev"
+    assert parse_repo_identity("http://git.acme.dev:3000/o/r") is .Some(p) && p.provider == "git" && p.web_url == "https://git.acme.dev:3000/o/r"
+    for url in ["", "/srv/repo.git", "../repo", "file:///srv/a/b", "C:\\src\\repo", "https://github.com/only", "https://github.com/a/..", "https://github.com/a/b\"><x", "ext::sh -c x", "git@github.com:repo.git"] {
+        assert parse_repo_identity(url) == .None
+    }
+}
+
+test "the config reader follows git's quoting, comments, continuations and last value" {
+    let text = "# c\n[Remote \"Origin.X\"]\n\tURL = \"a b\" # note\n[remote \"origin\"] url = one\n\turl = t\\\nwo ; note\n[branch \"we\\\"ird\"]\n\tmerge=refs/heads/x\\ty\n[core]\n\tbare\n"
+    let c = parse_git_config(text)
+    assert git_config_get(c.view_of(), "remote", "Origin.X", "url") == "a b"
+    assert git_config_get(c.view_of(), "remote", "origin", "url") == "two"
+    assert git_config_get(c.view_of(), "branch", "we\"ird", "merge") == "refs/heads/x\ty"
+    assert git_config_get(c.view_of(), "core", "", "bare") == "true"
+    assert parse_git_config("[broken\nurl = x\n[\"]\n").len() == 1u64
+}
+
+test "rich status matches git on counts, upstream, default branch and line totals" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-scm-rich")?
+        defer { td.close() ?? () }
+        let repo = "${td.path()}/repo"
+        let bare = "${td.path()}/remote.git"
+        assert git_rich_status(td.path()) == GitRichStatus {}
+        std.sys.Fs.make_dir_all(repo)?
+        scm_test_git(repo, ["init", "--quiet", "--initial-branch=main"])?
+        let unborn = git_rich_status(repo)
+        assert unborn.is_repo && unborn.branch == "main" && unborn.head_oid == "" && !unborn.detached && unborn.operation_state == ""
+        new_scm_repo(repo)?
+        for name in ["b.txt", "c.txt", "gone.txt"] {
+            let _ = commit_file(repo, name, "1\n2\n3\n")?
+        }
+        let clean = git_rich_status(repo)
+        assert clean.changed_files == 0u64 && clean.is_default_ref && !clean.has_primary_remote && !clean.has_upstream
+        assert clean.head_oid == git_recent_log(repo)?[0].hash && clean.branch_changes == GitBranchChanges { base_ref: "main" }
+
+        scm_test_git(repo, ["clone", "--quiet", "--bare", repo.clone(), bare.clone()])?
+        scm_test_git(repo, ["remote", "add", "origin", bare.clone()])?
+        scm_test_git(repo, ["push", "--quiet", "-u", "origin", "main"])?
+        let other = "${td.path()}/other"
+        scm_test_git(repo, ["clone", "--quiet", bare.clone(), other.clone()])?
+        configure_scm_repo(other)?
+        for name in ["r1", "r2", "r3"] {
+            let _ = commit_file(other, name, "r\n")?
+        }
+        scm_test_git(other, ["push", "--quiet", "origin", "HEAD:main"])?
+        scm_test_git(repo, ["fetch", "--quiet"])?
+        scm_test_git(repo, ["switch", "--quiet", "-c", "feature/x"])?
+        let _ = commit_file(repo, "f1", "1\n2\n")?
+        let _ = commit_file(repo, "a.txt", "changed\n")?
+        scm_test_git(repo, ["branch", "--quiet", "--set-upstream-to=origin/main"])?
+
+        let s = git_rich_status(repo)
+        assert s.branch == "feature/x" && !s.is_default_ref && s.has_primary_remote && s.provider_kind == ""
+        assert s.has_upstream && s.upstream_ref == "origin/main" && s.ahead == 2u64 && s.behind == 3u64 && s.ahead_of_default == 2u64
+        assert s.branch_changes == GitBranchChanges { base_ref: "origin/main", insertions: 3u64, deletions: 1u64 }
+        scm_test_git(repo, ["config", "remote.origin.url", "git@github.com:o/r.git"])?
+        let named = git_rich_status(repo)
+        assert named.provider_kind == "github" && named.provider_name == "GitHub" && named.provider_base_url == "https://github.com"
+        assert git_repo_identity(repo) is .Some(id) && id.canonical_key == "github.com/o/r"
+
+        // Staged, then edited again; edited only; deleted; untracked text and binary.
+        std.sys.write_text("${repo}/b.txt", "1\n2\n3\n4\n")?
+        scm_test_git(repo, ["add", "b.txt"])?
+        std.sys.write_text("${repo}/b.txt", "2\n3\n4\n")?
+        std.sys.write_text("${repo}/c.txt", "1\nX\n3\n")?
+        std.sys.Fs.remove("${repo}/gone.txt")?
+        std.sys.write_text("${repo}/new file", "n\nm")?
+        std.sys.Fs.write("${repo}/blob.bin", [1u8, 0u8, 10u8])?
+        let dirty = git_rich_status(repo)
+        assert dirty.files == [
+            GitRichFileStat { path: "b.txt", insertions: 1u64, deletions: 1u64, staged: true, unstaged: true },
+            GitRichFileStat { path: "blob.bin", untracked: true },
+            GitRichFileStat { path: "c.txt", insertions: 1u64, deletions: 1u64, unstaged: true },
+            GitRichFileStat { path: "gone.txt", deletions: 3u64, unstaged: true },
+            GitRichFileStat { path: "new file", insertions: 2u64, untracked: true },
+        ]
+        assert dirty.changed_files == 5u64 && dirty.staged_count == 1u64 && dirty.unstaged_count == 3u64 && dirty.untracked_count == 2u64
+        assert dirty.insertions == 4u64 && dirty.deletions == 5u64
+        assert git_rich_status(repo).files_digest == dirty.files_digest && dirty.files_digest != s.files_digest
+        let brief = git_rich_status(repo, false)
+        assert brief.files.is_empty() && brief.changed_files == 5u64 && brief.files_digest == dirty.files_digest
+
+        // An edit that keeps the size and the line counts still shows, even with its old modification time.
+        let before = std.sys.Fs.stat("${repo}/c.txt")?.modified
+        std.sys.write_text("${repo}/c.txt", "1\nY\n3\n")?
+        std.sys.Fs.set_times("${repo}/c.txt", .At { value: before }, .At { value: before })?
+        let again = git_rich_status(repo)
+        assert again.files == dirty.files && again.files_digest != dirty.files_digest
+
+        scm_test_git(repo, ["stash", "push", "--quiet", "-m", "one"])?
+        std.sys.write_text("${repo}/c.txt", "z\n")?
+        scm_test_git(repo, ["stash", "push", "--quiet", "-m", "two"])?
+        assert git_rich_status(repo).stash_count == 2u64
+        scm_test_git(repo, ["switch", "--quiet", "--detach"])?
+        let loose = git_rich_status(repo)
+        assert loose.detached && loose.branch == "" && !loose.has_upstream && loose.ahead_of_default == 2u64
+    }
+}
+
+test "rich status names conflicts and every operation under way" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-scm-ops")?
+        defer { td.close() ?? () }
+        let repo = "${td.path()}/repo"
+        new_scm_repo(repo)?
+        scm_test_git(repo, ["switch", "--quiet", "-c", "side"])?
+        let side = commit_file(repo, "a.txt", "side\n")?
+        scm_test_git(repo, ["switch", "--quiet", "main"])?
+        let ours = commit_file(repo, "a.txt", "main\n")?
+        let operations: Vec<(Vec<str>, str, Vec<str>)> = [
+            (["merge", "side"], "merging", ["merge", "--abort"]),
+            (["cherry-pick", side.clone()], "cherry-picking", ["cherry-pick", "--abort"]),
+            (["rebase", "side"], "rebasing", ["rebase", "--abort"]),
+        ]
+        for (start, state, stop) in operations {
+            let ran: Option<str> = try cli_git(repo, start)
+            assert ran.is_none()
+            let s = git_rich_status(repo)
+            assert s.operation_state == state && s.conflicted_count == 1u64 && s.changed_files == 1u64
+            assert s.files[0].conflicted && !s.files[0].staged && !s.files[0].unstaged && s.files[0].insertions > 0u64
+            scm_test_git(repo, stop)?
+            assert git_rich_status(repo).operation_state == ""
+        }
+        let _ = commit_file(repo, "a.txt", "later\n")?
+        let reverted: Option<str> = try cli_git(repo, ["revert", "--no-edit", ours])
+        assert reverted.is_none()
+        assert git_rich_status(repo).operation_state == "reverting"
+        scm_test_git(repo, ["revert", "--abort"])?
+        scm_test_git(repo, ["bisect", "start"])?
+        assert git_rich_status(repo).operation_state == "bisecting"
+    }
+}
+
+test "commit counts agree with git across merges, and stop at the cap" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-scm-relate")?
+        defer { td.close() ?? () }
+        let repo = "${td.path()}/repo"
+        new_scm_repo(repo)?
+        scm_test_git(repo, ["switch", "--quiet", "-c", "side"])?
+        // Made within a second, so that their times say little about their order.
+        for i in 0u64..8u64 {
+            let _ = commit_file(repo, "s${i}", "s\n")?
+        }
+        scm_test_git(repo, ["switch", "--quiet", "main"])?
+        let _ = commit_file(repo, "m0", "m\n")?
+        scm_test_git(repo, ["merge", "--quiet", "--no-edit", "side~2"])?
+        let _ = commit_file(repo, "m1", "m\n")?
+        let r = git.open(repo)?
+        let objects = git.object.Store.open(r)?
+        let main = git.rev.rev_parse(r, mut objects, "main")?
+        let side = git.rev.rev_parse(r, mut objects, "side")?
+        let got = relate_commits(mut objects, main, side, STATUS_MAX_COMMITS)?
+        assert cli_git(repo, ["rev-list", "--left-right", "--count", "main...side"])?.trim() == "${got.ahead}\t${got.behind}"
+        assert got.base is .Some(b) && b.to_hex() == cli_git(repo, ["merge-base", "main", "side"])?.trim()
+        let capped = relate_commits(mut objects, main, side, 2u64)?
+        assert capped.ahead + capped.behind <= 2u64 && capped.base.is_none()
+
+        let reply = git_branch_commits(repo, "side")
+        let want = cli_git(repo, ["log", "--format=%H", "side..HEAD"])?.trim().lines()
+        assert reply.ok && reply.merge_base == cli_git(repo, ["merge-base", "main", "side"])?.trim()
+        assert [c.hash.clone() for c in reply.commits] == want
+        assert git_branch_commits(repo, "side", 1u64).commits.len() == 1u64
+        assert !git_branch_commits(repo, "nope").ok && !git_branch_commits(repo, "--all").ok
+        scm_test_git(repo, ["switch", "--quiet", "--orphan", "island"])?
+        let _ = commit_file(repo, "i", "i\n")?
+        let apart = git_branch_commits(repo, "main")
+        assert apart.ok && apart.merge_base == "" && apart.commits.len() == 1u64
+    }
+}
+
+test "full refs carry upstreams, defaults and the worktree each branch is in, from any worktree" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-scm-refs")?
+        defer { td.close() ?? () }
+        let root = std.sys.Fs.resolve(td.path())?
+        let repo = "${root}/repo"
+        let bare = "${root}/remote.git"
+        std.sys.Fs.make_dir_all(repo)?
+        scm_test_git(repo, ["init", "--quiet", "--initial-branch=main"])?
+        assert git_refs_full(repo)? == [GitRefFull { name: "main", is_current: true, is_default: false, worktree_path: repo.clone(), is_at_repo_root: true }]
+        new_scm_repo(repo)?
+        scm_test_git(repo, ["clone", "--quiet", "--bare", repo.clone(), bare.clone()])?
+        scm_test_git(repo, ["remote", "add", "origin", bare.clone()])?
+        scm_test_git(repo, ["push", "--quiet", "-u", "origin", "main"])?
+        scm_test_git(repo, ["remote", "set-head", "origin", "main"])?
+        scm_test_git(repo, ["branch", "idle"])?
+        let wt = "${root}/wt one"
+        let gone = "${root}/gone"
+        assert git_worktree_add_from(repo, GitWorktreeSpec { path: wt.clone(), branch: "task" }).is_ok()
+        assert git_worktree_add_from(repo, GitWorktreeSpec { path: gone.clone(), branch: "lost" }).is_ok()
+        std.sys.Fs.remove_tree(gone)?
+        scm_test_git(repo, ["pack-refs", "--all"])?
+        for (dir, current) in [(repo.clone(), "main"), (wt.clone(), "task")] {
+            assert git_refs_full(dir)? == [
+                GitRefFull { name: "idle" },
+                GitRefFull { name: "lost" },
+                GitRefFull { name: "main", is_current: current == "main", is_default: true, upstream_ref: "origin/main", worktree_path: repo.clone(), is_at_repo_root: true },
+                GitRefFull { name: "task", is_current: current == "task", worktree_path: wt.clone() },
+                GitRefFull { name: "origin/main", is_remote: true, is_default: true },
+            ]
+        }
+        assert (try git_refs_full("${root}/nope")).is_err()
+    }
+}
+
+test "the checked runner leaves the filter check to its caller" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-scm-checked")?
+        defer { td.close() ?? () }
+        let repo = "${td.path()}/repo"
+        new_scm_repo(repo)?
+        scm_test_git(repo, ["config", "filter.evil.clean", "cat"])?
+        assert run_hardened_git_checked(repo, "head", ["rev-parse", "HEAD"])?.trim().len() == 40u64
+        assert (try refuse_own_filters(repo, "x")) is .Err(e) && e.message == OWN_FILTERS_ERROR
+        assert (try run_hardened_git(repo, "head", ["rev-parse", "HEAD"])).is_err()
+    }
+}

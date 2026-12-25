@@ -199,14 +199,18 @@ pub struct PiRpcDriver {
 
 pub fn PiRpcDriver.new() -> PiRpcDriver { PiRpcDriver {} }
 
-/// Whether a run is active. It stays so through retries, compaction and queued messages, and ends when Pi
-/// reports `agent_settled`. A prompt that an extension handled itself never starts one.
+/// Whether a run is active. It stays so through retries, and ends when Pi reports `agent_end` without one to
+/// come, or `agent_settled`. A run that Pi then starts for a queued message is a new one. A prompt that an
+/// extension handled itself never starts one.
 pub fn PiRpcDriver.is_running(d: PiRpcDriver) -> bool { d.running }
 
 /// Notes the state that the frames leave out.
 priv fn PiRpcDriver.observe(mut d: PiRpcDriver, c: std.json.Cursor) fails { std.json.Bad } {
     match cursor_opt_str(c, "type")? ?? "" {
         "agent_start" => d.running = true
+        "agent_end" => if !(c.opt_bool("willRetry")? ?? false) {
+            d.running = false
+        }
         "agent_settled" => d.running = false
         "turn_end" => if cursor_opt_object(c, "message")? is .Some(m) {
             d.last_error = cursor_opt_str(m, "errorMessage")? ?? ""

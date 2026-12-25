@@ -203,6 +203,11 @@ priv const CLAUDE_POLL_MS: u64 = 100u64
 /// How long the CLI gets to save its session after `SIGINT` before its process group is killed.
 priv const CLAUDE_INTERRUPT_GRACE_MS: u64 = 2000u64
 priv const CLAUDE_SIGINT: i32 = 2i32
+/// How long the CLI gets to exit by itself after its final result.
+priv const CLAUDE_EXIT_GRACE_MS: u64 = 50u64
+
+/// Has the CLI save the session before it reports the result rather than a moment later, when it may be gone.
+priv const CLAUDE_EAGER_FLUSH: str = "CLAUDE_CODE_EAGER_FLUSH=1"
 
 /// What a Claude run has said so far.
 priv struct ClaudeRunState {
@@ -210,6 +215,8 @@ priv struct ClaudeRunState {
     pub session_id: str
     pub usage: TokenUsage = TokenUsage {}
     pub error: str = ""
+    /// The CLI has reported the turn's result, after which it prints nothing of use.
+    pub is_final: bool = false
     /// The names of the tool calls that have started and not finished, by id.
     pub running: Map<str, str> = Map.new()
 }
@@ -243,6 +250,7 @@ priv fn ClaudeRunState.on_line(mut st: ClaudeRunState, line: [u8]) needs { Event
         st.on_tool(tool)
     }
     if ev.is_final {
+        st.is_final = true
         st.usage = ev.usage
         if ev.is_error {
             st.error = if ev.final_result.is_empty() { "claude reported an error" } else { ev.final_result.clone() }
@@ -279,7 +287,7 @@ priv fn ClaudeRunState.finish(st: ClaudeRunState, code: i64, stderr: str) -> Ext
     }
 }
 
-/// Feeds the CLI's stdout to `st` line by line until it ends. Fails when the turn is aborted or
+/// Feeds the CLI's stdout to `st` line by line until the final result, or until it ends. Fails when the turn is aborted or
 /// runs past `deadline`, after asking the CLI to stop.
 priv fn stream_claude(mut child: std.sys.IoChild, mut st: ClaudeRunState, prompt: str, deadline: u64) needs { std.sys.Process, std.sys.Clock, EventSink, TurnAbort, TurnControl } fails { LlmError } {
     try {
@@ -307,8 +315,11 @@ priv fn stream_claude(mut child: std.sys.IoChild, mut st: ClaudeRunState, prompt
                 fail LlmError { status: 0u64, message: "lost the claude cli output stream" }
             }
         }
-        while lines.next_line() is .Some(line) {
+        while !st.is_final && lines.next_line() is .Some(line) {
             st.on_line(line.view_of())
+        }
+        if st.is_final {
+            return
         }
         if n == 0u64 {
             st.on_line(lines.take_rest().view_of())
@@ -334,7 +345,8 @@ pub fn run_claude_cli(req: ClaudeRunRequest, config: Option<store.HarnessConfig>
 
 /// [[run_claude_cli]], reporting the CLI to [[ProcessTracker]] while it runs.
 pub fn run_claude_cli_tracked(req: ClaudeRunRequest, config: Option<store.HarnessConfig> = .None) -> ExternalTurnResult needs { std.sys.Process, std.sys.Clock, EventSink, TurnAbort, TurnControl, ProcessTracker } fails { LlmError } {
-    let overrides = claude_env_overrides(req, config)
+    let overrides: Vec<str> = [CLAUDE_EAGER_FLUSH]
+    overrides.append_move(claude_env_overrides(req, config))
     let child_env = merge_child_env(req.base_env.view_of(), overrides.view_of())
     let budget_ns = claude_budget_ns(req)
     let child = try {
@@ -360,7 +372,14 @@ pub fn run_claude_cli_tracked(req: ClaudeRunRequest, config: Option<store.Harnes
     let streamed: Result<(), LlmError> = try stream_claude(mut child, mut st, claude_prompt(req), std.sys.Clock.now() + budget_ns)
     if streamed is .Ok(_) {
         // Its output has ended, but it may take a while to exit, and closing would wait for that untracked.
-        let _ = child.wait_within(budget_ns) ?? Option<std.sys.Exit>.None
+        let grace_ns = if st.is_final { CLAUDE_EXIT_GRACE_MS * 1000000u64 } else { budget_ns }
+        let exited = child.wait_within(grace_ns) ?? Option<std.sys.Exit>.None
+        if st.is_final && exited.is_none() {
+            // Only its own housekeeping is left, which the turn does not wait for.
+            std.sys.IoChild.abort(move child)
+            ProcessTracker.untrack(pid)
+            return st.finish(0i64, "")?
+        }
     }
     if streamed is .Err(e) {
         // Kill the whole process group (claude + any bash/sleep descendants) before untracking and reaping.

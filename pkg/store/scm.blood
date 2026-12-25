@@ -271,6 +271,12 @@ pub fn run_hardened_git(
     timeout_ns: u64 = GIT_TIMEOUT_NS,
     allow_ssh: bool = false,
 ) -> str needs { std.sys.Fs, std.sys.Process } fails { ScmError } {
+    refuse_own_filters(dir, op)?
+    run_hardened_git_checked(dir, op, args, extra_env, timeout_ns, allow_ssh)?
+}
+
+/// Fails unless `dir` exists and git may run in it: see [[has_own_filters]].
+pub fn refuse_own_filters(dir: str, op: str) needs { std.sys.Fs, std.sys.Process } fails { ScmError } {
     if dir.is_empty() {
         fail ScmError { op: op.clone(), message: "repository dir is empty" }
     }
@@ -285,6 +291,18 @@ pub fn run_hardened_git(
     if own_filters {
         fail ScmError { op: op.clone(), message: OWN_FILTERS_ERROR.clone() }
     }
+}
+
+/// [[run_hardened_git]] for a caller that runs several commands in one repository and has already called
+/// [[refuse_own_filters]] for it. Without that call, git may run programs the repository's config names.
+pub fn run_hardened_git_checked(
+    dir: str,
+    op: str,
+    args: Vec<str>,
+    extra_env: Vec<str> = [],
+    timeout_ns: u64 = GIT_TIMEOUT_NS,
+    allow_ssh: bool = false,
+) -> str needs { std.sys.Process } fails { ScmError } {
     let out = try {
         std.sys.Process.run_status(hardened_git_command(dir, args.view_of(), extra_env.view_of(), allow_ssh, timeout_ns))?
     } catch {
@@ -333,18 +351,22 @@ pub fn git_list_branches(dir: str) -> Vec<GitBranchInfo> needs { std.sys.Fs } fa
     }
 }
 
+priv fn commit_info(e: git.rev.Entry) -> GitCommitInfo {
+    GitCommitInfo {
+        hash: e.oid.to_hex(),
+        author: e.commit.author.name.clone(),
+        date: author_date(e.commit.author),
+        subject: commit_subject(e.commit.message),
+    }
+}
+
 /// The newest `limit` commits reachable from HEAD (1..=500, default 20); an unborn branch has none.
 pub fn git_recent_log(dir: str, limit: u64 = 20u64) -> Vec<GitCommitInfo> needs { std.sys.Fs } fails { ScmError } {
     let cap: u64 = if limit == 0u64 { 20u64 } else { std.num.min(limit, GIT_MAX_LOG) }
     try {
         let out: Vec<GitCommitInfo> = []
         for e in head_commits(dir, cap)? {
-            out.push(GitCommitInfo {
-                hash: e.oid.to_hex(),
-                author: e.commit.author.name.clone(),
-                date: author_date(e.commit.author),
-                subject: commit_subject(e.commit.message),
-            })
+            out.push(commit_info(e))
         }
         out
     } catch {
@@ -1005,4 +1027,862 @@ pub fn git_worktree_remove_checked(dir: str, path: str, force: bool = false) -> 
     args.push("--")
     args.push(path.clone())
     run_git_result(dir, "worktree", args)
+}
+
+// ---- repository identity ----
+
+/// Where a repository's `origin` lives. `canonical_key` is lowercase, so clones over any protocol share it.
+@derive(std.Json, Eq, Show)
+pub struct GitRepoIdentity {
+    pub canonical_key: str
+    /// `github`, `gitlab` or `git`.
+    pub provider: str
+    pub host: str
+    /// Holds a `/` for a GitLab subgroup.
+    pub owner: str
+    pub name: str
+    pub web_url: str
+}
+
+priv const GIT_MAX_CONFIG_BYTES: u64 = 1_048_576u64
+
+/// One assignment of a git config file. Section and key are lowercase, and the subsection is as written.
+@derive(Eq, Show)
+priv struct GitConfigEntry {
+    pub section: str
+    pub subsection: str
+    pub key: str
+    pub value: str
+}
+
+/// The assignments of a git config file in order. Included files are not followed.
+priv fn parse_git_config(text: str) -> Vec<GitConfigEntry> {
+    let out: Vec<GitConfigEntry> = []
+    let section = ""
+    let subsection = ""
+    let carried = ""
+    for raw in text.lines() {
+        let line = "${carried}${raw}".trim()
+        carried = ""
+        if ends_in_continuation(line) {
+            carried = line[0u64..line.len() - 1u64].clone()
+            continue
+        }
+        if line.starts_with("[") {
+            let quote = line.find("\"") ?? line.len()
+            let close = if quote < (line.find("]") ?? line.len()) { line.find_from("\"]", quote + 1u64) ?? continue } else { line.find("]") ?? continue }
+            if quote < close {
+                section = line[1u64..quote].trim().lower()
+                subsection = line[quote + 1u64..close].clone().replace("\\\"", "\"").replace("\\\\", "\\")
+                line = line[close + 2u64..line.len()].trim()
+            } else {
+                let parts = std.text.splitn(line[1u64..close].trim(), ".", 2u64)
+                section = parts[0].lower()
+                subsection = if parts.len() > 1u64 { parts[1].lower() } else { "" }
+                line = line[close + 1u64..line.len()].trim()
+            }
+        }
+        if line.is_empty() || line.starts_with("#") || line.starts_with(";") {
+            continue
+        }
+        let eq = line.find("=") ?? line.len()
+        out.push(GitConfigEntry {
+            section: section.clone(),
+            subsection: subsection.clone(),
+            key: line[0u64..eq].trim().lower(),
+            // A bare key is true.
+            value: if eq < line.len() { git_config_value(line[eq + 1u64..line.len()].trim()) } else { "true" },
+        })
+    }
+    out
+}
+
+priv fn ends_in_continuation(line: str) -> bool {
+    let slashes = 0u64
+    while slashes < line.len() && line.byte(line.len() - 1u64 - slashes) == '\\' {
+        slashes += 1u64
+    }
+    slashes % 2u64 == 1u64
+}
+
+/// A value without its quotes, escapes and trailing comment.
+priv fn git_config_value(raw: str) -> str {
+    let bytes: [u8] = raw
+    let out = std.bytes.Bytes.new()
+    let quoted = false
+    // The length up to the last byte that is not unquoted white space.
+    let kept = 0u64
+    let i = 0u64
+    while i < bytes.len() {
+        let c = bytes[i]
+        i += 1u64
+        if c == '"' {
+            quoted = !quoted
+            kept = out.len()
+            continue
+        }
+        if !quoted && (c == '#' || c == ';') {
+            break
+        }
+        if c == '\\' && i < bytes.len() {
+            let e = bytes[i]
+            i += 1u64
+            out.push_byte(match e {
+                'n' => 10u8
+                't' => 9u8
+                'b' => 8u8
+                _ => e
+            })
+            kept = out.len()
+            continue
+        }
+        out.push_byte(c)
+        if quoted || (c != ' ' && c != '\t') {
+            kept = out.len()
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of()[0u64..kept])
+}
+
+/// The last value of a setting, as git reads it, or "" when it is not set.
+priv fn git_config_get(entries: [GitConfigEntry], section: str, subsection: str, key: str) -> str {
+    let out = ""
+    for e in entries {
+        if e.section == section && e.subsection == subsection && e.key == key {
+            out = e.value.clone()
+        }
+    }
+    out
+}
+
+priv fn read_git_config(repo: git.Repo) -> Vec<GitConfigEntry> needs { std.sys.Fs } {
+    let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(std.path.join(repo.common_dir, "config"), GIT_MAX_CONFIG_BYTES)
+    if raw is .Some(b) { parse_git_config(std.text.from_utf8_lossy(b.view_of())) } else { [] }
+}
+
+/// The host and path of a remote URL, or `.None` for a local path. Credentials in the URL are dropped, and so
+/// is the port of an SSH one, which says nothing about where its web pages are.
+priv fn split_remote_url(url: str) -> Option<(str, str)> {
+    let mark = url.find("://") ?? url.len()
+    if mark == url.len() {
+        // The `user@host:path` form of scp.
+        let colon = url.find(":") ?? return .None
+        let at = if (try url.find("@")) is .Ok(i) && i < colon { i + 1u64 } else { 0u64 }
+        let host = url[at..colon].clone()
+        // One letter before a colon is a Windows drive.
+        if host.len() < 2u64 || host.contains("/") {
+            return .None
+        }
+        return .Some((host, url[colon + 1u64..url.len()].clone()))
+    }
+    let scheme = url[0u64..mark].lower()
+    let is_web = scheme == "https" || scheme == "http"
+    if !is_web && scheme != "ssh" && scheme != "git" && scheme != "git+ssh" && scheme != "ssh+git" {
+        return .None
+    }
+    let rest = url[mark + 3u64..url.len()].clone()
+    let slash = rest.find("/") ?? return .None
+    let authority: [u8] = rest[0u64..slash]
+    let from = if std.bytes.rfind_byte(authority, '@') is .Some(i) { i + 1u64 } else { 0u64 }
+    let host = rest[from..slash].clone()
+    let colon = host.find(":") ?? host.len()
+    if colon < host.len() && (!is_web || host.ends_with(":443") || host.ends_with(":80")) {
+        host = host[0u64..colon].clone()
+    }
+    .Some((host, rest[slash + 1u64..rest.len()].clone()))
+}
+
+/// Whether `part` can stand in a web address as it is.
+priv fn is_url_part(part: str, extra: str) -> bool {
+    let bytes: [u8] = part
+    let allowed: [u8] = extra
+    for c in bytes {
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_'
+        if !plain && std.bytes.find_byte(allowed, 0u64, allowed.len(), c) == allowed.len() {
+            return false
+        }
+    }
+    !part.is_empty() && part != "." && part != ".."
+}
+
+priv fn provider_of_host(host: str) -> str {
+    if host == "github.com" || host.starts_with("github.") || host.ends_with(".ghe.com") {
+        "github"
+    } else if host == "gitlab.com" {
+        "gitlab"
+    } else {
+        "git"
+    }
+}
+
+/// The identity a remote URL names, or `.None` when it is a local path or holds no owner.
+priv fn parse_repo_identity(url: str) -> Option<GitRepoIdentity> {
+    let .Some((raw_host, raw_path)) = split_remote_url(url.trim()) else { return .None }
+    let host = match raw_host.lower() {
+        "ssh.github.com" => "github.com"
+        "altssh.gitlab.com" => "gitlab.com"
+        h => h
+    }
+    if !is_url_part(host, ":") {
+        return .None
+    }
+    let parts = [p.clone() for p in raw_path.split("/") if !p.is_empty()]
+    if parts.len() < 2u64 {
+        return .None
+    }
+    let name = parts.pop() ?? ""
+    if name.ends_with(".git") {
+        name = name[0u64..name.len() - 4u64].clone()
+    }
+    if !is_url_part(name, "~+") || parts.any({ p => !is_url_part(p, "~+") }) {
+        return .None
+    }
+    let owner = std.text.join(parts, "/")
+    let path = "${host}/${owner}/${name}"
+    .Some(GitRepoIdentity {
+        canonical_key: path.lower(),
+        provider: provider_of_host(host),
+        host: host,
+        owner: owner,
+        name: name,
+        web_url: "https://${path}",
+    })
+}
+
+/// The identity of the repository holding `dir`, read from its `origin` remote without running git.
+pub fn git_repo_identity(dir: str) -> Option<GitRepoIdentity> needs { std.sys.Fs } {
+    let opened: Option<git.Repo> = try git.open(dir)
+    let .Some(repo) = opened else { return .None }
+    parse_repo_identity(git_config_get(read_git_config(repo).view_of(), "remote", "origin", "url"))
+}
+
+// ---- status without a subprocess ----
+
+/// What HEAD changed since it left `base_ref`, which is "" when there is no default branch to compare with.
+@derive(std.Json, Eq, Show)
+pub struct GitBranchChanges {
+    pub base_ref: str = ""
+    pub insertions: u64 = 0u64
+    pub deletions: u64 = 0u64
+}
+
+/// One changed file. A file both staged and edited since counts the lines of both changes.
+@derive(std.Json, Eq, Show)
+pub struct GitRichFileStat {
+    pub path: str
+    pub insertions: u64 = 0u64
+    pub deletions: u64 = 0u64
+    pub staged: bool = false
+    pub unstaged: bool = false
+    pub untracked: bool = false
+    pub conflicted: bool = false
+}
+
+/// Everything a client shows about a worktree. The remote's side is as of the last fetch.
+@derive(std.Json, Eq, Show)
+pub struct GitRichStatus {
+    pub is_repo: bool = false
+    pub repo_root: str = ""
+    /// Empty on a detached HEAD.
+    pub branch: str = ""
+    pub detached: bool = false
+    /// Empty on an unborn branch.
+    pub head_oid: str = ""
+    pub is_default_ref: bool = false
+    /// A remote named `origin` is configured.
+    pub has_primary_remote: bool = false
+    pub provider_kind: str = ""
+    pub provider_name: str = ""
+    pub provider_base_url: str = ""
+    /// The tracked branch, such as `origin/main`; empty once it is gone.
+    pub upstream_ref: str = ""
+    pub has_upstream: bool = false
+    /// The commit counts are lower bounds once [[STATUS_MAX_COMMITS]] have been read.
+    pub ahead: u64 = 0u64
+    pub behind: u64 = 0u64
+    pub ahead_of_default: u64 = 0u64
+    /// `""`, `merging`, `rebasing`, `cherry-picking`, `reverting` or `bisecting`.
+    pub operation_state: str = ""
+    pub stash_count: u64 = 0u64
+    pub staged_count: u64 = 0u64
+    pub unstaged_count: u64 = 0u64
+    pub untracked_count: u64 = 0u64
+    pub conflicted_count: u64 = 0u64
+    pub changed_files: u64 = 0u64
+    pub insertions: u64 = 0u64
+    pub deletions: u64 = 0u64
+    /// Changes whenever a changed file does, even one that was already listed with the same line counts.
+    pub files_digest: str = ""
+    pub files: Vec<GitRichFileStat> = []
+    pub branch_changes: GitBranchChanges = GitBranchChanges {}
+}
+
+/// Commits one comparison of two branches reads before it gives up on exact counts.
+priv const STATUS_MAX_COMMITS: u64 = 5000u64
+/// Larger files count no lines.
+priv const STATUS_MAX_FILE_BYTES: u64 = 4_194_304u64
+/// Content one status reads to count lines. Files past it count none, but are listed all the same.
+priv const STATUS_MAX_BYTES: u64 = 67_108_864u64
+/// `stash` keeps one line per entry here, each with its message.
+priv const STASH_LOG_MAX_BYTES: u64 = 16_777_216u64
+
+/// Shared commits followed past the oldest one-sided one, for clocks that were wrong.
+priv const SKEW_COMMITS: u64 = 16u64
+
+priv const PAINT_LEFT: u8 = 1u8
+priv const PAINT_RIGHT: u8 = 2u8
+priv const PAINT_BOTH: u8 = 3u8
+/// An ancestor of a commit both sides share.
+priv const PAINT_STALE: u8 = 4u8
+
+priv struct PaintedCommit {
+    pub parents: Vec<git.Oid>
+    pub timestamp: i64
+    pub marks: u8 = 0u8
+    pub queued: bool = false
+    pub visited: bool = false
+    pub oid: git.Oid
+}
+
+/// How two commits relate: what only the left has, what only the right has, and where they forked.
+@derive(Copy)
+priv struct CommitRelation {
+    pub ahead: u64 = 0u64
+    pub behind: u64 = 0u64
+    pub base: Option<git.Oid> = .None
+}
+
+/// The index of `oid` in `nodes`, reading the commit when it is new.
+priv fn paint_node(
+    mut objects: git.object.Store,
+    mut nodes: Vec<PaintedCommit>,
+    mut ids: Map<git.Oid, u64>,
+    oid: git.Oid,
+) -> u64 needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    if ids.get_cloned(oid) is .Some(at) {
+        return at
+    }
+    let commit = objects.read_commit(oid)?
+    let at = nodes.len()
+    nodes.push(PaintedCommit {
+        // The parents of a shallow clone's oldest commits are not there to read.
+        parents: if objects.is_shallow(oid) { [] } else { commit.parents.clone() },
+        timestamp: commit.committer.timestamp,
+        oid: oid,
+    })
+    ids.insert(oid, at)
+    at
+}
+
+/// Walks both histories newest first in one pass, stopping once they have joined or after `cap` commits.
+priv fn relate_commits(mut objects: git.object.Store, left: git.Oid, right: git.Oid, cap: u64) -> CommitRelation needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    if left == right {
+        return CommitRelation { base: .Some(left) }
+    }
+    let nodes: Vec<PaintedCommit> = []
+    let ids: Map<git.Oid, u64> = Map.new()
+    let queue: std.BinaryHeap<(i64, u64)> = std.BinaryHeap.new()
+    // Queued commits not yet known to be shared.
+    let open = 0u64
+    for (oid, mark) in [(left, PAINT_LEFT), (right, PAINT_RIGHT)] {
+        let at = paint_node(mut objects, mut nodes, mut ids, oid)?
+        nodes[at].marks = mark
+        nodes[at].queued = true
+        queue.push((nodes[at].timestamp, at))
+        open += 1u64
+    }
+    let shared: Vec<u64> = []
+    let visited = 0u64
+    // The oldest commit found on one side only. Shared ones may lead to it until the queue is past it, and with
+    // clock skew a little longer.
+    let oldest = std.i64.MAX
+    let slop = SKEW_COMMITS
+    while visited < cap {
+        let (timestamp, at) = queue.pop() ?? break
+        if open == 0u64 && timestamp < oldest {
+            if slop == 0u64 {
+                break
+            }
+            slop -= 1u64
+        }
+        visited += 1u64
+        let marks = nodes[at].marks
+        nodes[at].queued = false
+        nodes[at].visited = true
+        let passed_on = marks
+        if (marks & PAINT_STALE) == 0u8 {
+            open -= 1u64
+            if marks == PAINT_BOTH {
+                shared.push(at)
+                passed_on = marks | PAINT_STALE
+            } else {
+                oldest = std.num.min(oldest, timestamp)
+            }
+        }
+        for parent in nodes[at].parents.clone() {
+            let p = paint_node(mut objects, mut nodes, mut ids, parent)?
+            let before = nodes[p].marks
+            let after = before | passed_on
+            if after == before {
+                continue
+            }
+            let was_open = nodes[p].queued && (before & PAINT_STALE) == 0u8
+            let is_open = (after & PAINT_STALE) == 0u8
+            nodes[p].marks = after
+            if !nodes[p].queued {
+                nodes[p].queued = true
+                queue.push((nodes[p].timestamp, p))
+            }
+            if is_open && !was_open {
+                open += 1u64
+            } else if was_open && !is_open {
+                open -= 1u64
+            }
+        }
+    }
+    // Commits visited too early, as clock skew and equal times have it, may still not have learned that they are
+    // ancestors of a shared one.
+    let stale: Vec<u64> = shared.clone()
+    for at in 0u64..nodes.len() {
+        if (nodes[at].marks & PAINT_STALE) != 0u8 {
+            stale.push(at)
+        }
+    }
+    while !stale.is_empty() {
+        let at = stale.pop() ?? break
+        for parent in nodes[at].parents.clone() {
+            if ids.get_cloned(parent) is .Some(p) && (nodes[p].marks & PAINT_STALE) == 0u8 {
+                nodes[p].marks = nodes[p].marks | PAINT_STALE
+                stale.push(p)
+            }
+        }
+    }
+    let out = CommitRelation {}
+    for n in nodes {
+        if n.visited && n.marks == PAINT_LEFT {
+            out.ahead += 1u64
+        } else if n.visited && n.marks == PAINT_RIGHT {
+            out.behind += 1u64
+        }
+    }
+    let bases = [nodes[at].oid for at in shared if (nodes[at].marks & PAINT_STALE) == 0u8]
+    // Merges in both directions leave several, of which git picks one.
+    out.base = if bases.len() > 1u64 { git.rev.merge_base(mut objects, left, right)? } else { bases.get_cloned(0u64) }
+    out
+}
+
+/// The commit a ref leads to, or `.None` when there is no such ref.
+priv fn find_ref(repo: git.Repo, name: str) -> Option<git.Oid> needs { std.sys.Fs } {
+    let found: Option<git.Oid> = try git.refs.resolve_ref(repo, name)
+    found
+}
+
+/// The default branch's name and the ref to compare with it: the remote's copy if there is one, else the
+/// local branch. Both are empty when the repository has neither `origin/HEAD` nor a `main` or `master`.
+priv fn find_default_branch(repo: git.Repo) -> (str, str) needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    let head: Option<git.refs.Ref> = try git.refs.read_ref(repo, "refs/remotes/origin/HEAD")
+    if head is .Some(r) && r.target is .Symbolic { target } && target.starts_with("refs/remotes/origin/") {
+        names.push(target[20u64..target.len()].clone())
+    }
+    names.push("main")
+    names.push("master")
+    for name in names {
+        for prefix in ["refs/remotes/origin/", "refs/heads/"] {
+            if find_ref(repo, "${prefix}${name}").is_some() {
+                return (name.clone(), "${prefix}${name}")
+            }
+        }
+    }
+    ("", "")
+}
+
+/// A ref as people write it: `main`, `origin/main`.
+priv fn short_ref(name: str) -> str {
+    if name.starts_with("refs/remotes/") { name[13u64..name.len()].clone() } else { short_branch(name) }
+}
+
+/// The full name of the ref that `branch` is configured to track, or "".
+priv fn upstream_of(config: [GitConfigEntry], branch: str) -> str {
+    let remote = git_config_get(config, "branch", branch, "remote")
+    let merge = git_config_get(config, "branch", branch, "merge")
+    if remote.is_empty() || !merge.starts_with("refs/heads/") {
+        return ""
+    }
+    if remote == "." { merge } else { "refs/remotes/${remote}/${merge[11u64..merge.len()]}" }
+}
+
+/// Lines added and removed from `a` to `b`; none for binary content.
+priv fn count_changed_lines(a: [u8], b: [u8]) -> (u64, u64) {
+    if diff.is_binary(a) || diff.is_binary(b) {
+        return (0u64, 0u64)
+    }
+    if a.is_empty() || b.is_empty() {
+        return (count_lines(b), count_lines(a))
+    }
+    let s = diff.stats(diff.diff_lines(a, b).view_of())
+    (s.added, s.deleted)
+}
+
+priv fn count_lines(data: [u8]) -> u64 {
+    let breaks = std.bytes.count_byte(data, '\n')
+    if data.is_empty() || data[data.len() - 1u64] == '\n' { breaks } else { breaks + 1u64 }
+}
+
+/// Takes `size` from `budget`, or refuses a file that is too large for it.
+priv fn take_budget(mut budget: u64, size: u64) -> bool {
+    if size > STATUS_MAX_FILE_BYTES || size > budget {
+        return false
+    }
+    budget -= size
+    true
+}
+
+/// The blob `oid`, nothing when there is none, or `.None` when it is not to be counted.
+priv fn blob_to_count(mut objects: git.object.Store, oid: Option<git.Oid>, mut budget: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let .Some(id) = oid else { return .Some([]) }
+    let header: Option<git.object.Header> = try objects.read_header(id)
+    if header is .Some(h) && take_budget(mut budget, h.size) {
+        let data: Option<Vec<u8>> = try objects.read_blob(id)
+        return data
+    }
+    .None
+}
+
+/// [[blob_to_count]] for the file in the worktree, where git stores a symlink as its target.
+priv fn file_to_count(path: str, st: Option<std.sys.Stat>, mut budget: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let .Some(s) = st else { return .Some([]) }
+    if s.kind is .Symlink {
+        let target: Option<str> = try std.sys.Fs.read_link(path)
+        return if target is .Some(t) { .Some(std.bytes.of_str(t)) } else { .None }
+    }
+    if !(s.kind is .File) || !take_budget(mut budget, s.len) {
+        return .None
+    }
+    let data: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow(path, STATUS_MAX_FILE_BYTES)
+    if data is .Some(d) { .Some(d.view_of().to_vec()) } else { .None }
+}
+
+priv fn add_changed_lines(mut f: GitRichFileStat, a: Option<Vec<u8>>, b: Option<Vec<u8>>) {
+    if a is .Some(old) && b is .Some(new) {
+        let (added, deleted) = count_changed_lines(old.view_of(), new.view_of())
+        f.insertions += added
+        f.deletions += deleted
+    }
+}
+
+/// The changed files by path, and a digest of what each is and holds.
+priv fn changed_files(repo: git.Repo, mut objects: git.object.Store, head: Option<git.Oid>) -> (Vec<GitRichFileStat>, str) needs { std.sys.Fs } fails { git.Error, git.index.Error, std.sys.IoError } {
+    let files: Vec<GitRichFileStat> = []
+    let digest = std.bytes.Bytes.new()
+    let entries = git.status.status(repo, git.status.Options.default())?
+    if !entries.is_empty() {
+        entries.sort_by({ (a: git.status.Entry, b: git.status.Entry) -> Ordering => a.path.cmp(b.path) })
+        let ix = git.index.read_with(repo.git_dir, git.index.Options.all_with_oids())?
+        let tree: Option<git.Oid> = if head is .Some(oid) { .Some(objects.peel_to_tree(oid)?) } else { .None }
+        let budget = STATUS_MAX_BYTES
+        for e in entries {
+            let conflicted = e.conflict != .None
+            let untracked = e.worktree == .Untracked
+            let staged = !conflicted && e.index != .Unchanged
+            let unstaged = !conflicted && !untracked && e.worktree != .Unchanged
+            let full = std.path.join(repo.root, e.path)
+            let st: Option<std.sys.Stat> = try std.sys.Fs.lstat(full)
+            let in_index: Option<git.Oid> = if !conflicted && ix.find(e.path) is .Some(at) { ix.entry_oid(at) } else { .None }
+
+            // Git lists a file twice when its deletion is staged and it is back as an untracked one.
+            if files.is_empty() || files[files.len() - 1u64].path != e.path {
+                files.push(GitRichFileStat { path: e.path.clone() })
+            }
+            let last = files.len() - 1u64
+            let f = files[last].clone()
+            f.staged = f.staged || staged
+            f.unstaged = f.unstaged || unstaged
+            f.untracked = f.untracked || untracked
+            f.conflicted = f.conflicted || conflicted
+            if untracked {
+                add_changed_lines(mut f, .Some([]), file_to_count(full, st, mut budget))
+            }
+            if staged || conflicted {
+                let committed: Option<git.object.TreeEntry> = if tree is .Some(t) { try objects.read_tree_path(t, e.path) } else { .None }
+                let old = blob_to_count(mut objects, if committed is .Some(c) { .Some(c.oid) } else { .None }, mut budget)
+                let new = if conflicted { file_to_count(full, st, mut budget) } else { blob_to_count(mut objects, in_index, mut budget) }
+                add_changed_lines(mut f, old, new)
+            }
+            if unstaged {
+                // A file only announced with `git add -N` has no content in the index yet.
+                let old: Option<Vec<u8>> = if e.worktree == .Added { .Some([]) } else { blob_to_count(mut objects, in_index, mut budget) }
+                add_changed_lines(mut f, old, file_to_count(full, st, mut budget))
+            }
+            files[last] = f
+
+            digest.push_str(e.path)
+            digest.push_byte(0u8)
+            digest.push_str(e.xy())
+            if st is .Some(s) {
+                // The change time tells apart edits that keep both the size and the modification time.
+                digest.push_str("|${s.modified.ns}|${s.changed.ns}|${s.len}|${s.mode}")
+            }
+            if in_index is .Some(oid) {
+                digest.push_str("|${oid.to_hex()}")
+            }
+            digest.push_byte(0u8)
+        }
+    }
+    (files, sha256_hex(digest.view_of()))
+}
+
+/// Lines changed between two trees. A changed submodule counts none.
+priv fn count_tree_changes(mut objects: git.object.Store, from: git.Oid, to: git.Oid) -> (u64, u64) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let old_tree = objects.peel_to_tree(from)?
+    let new_tree = objects.peel_to_tree(to)?
+    let total = GitRichFileStat { path: "" }
+    let budget = STATUS_MAX_BYTES
+    for c in git.diff.diff_trees(mut objects, .Some(old_tree), .Some(new_tree), git.diff.TreeDiffOptions.default())? {
+        let old = blob_to_count(mut objects, c.old_oid, mut budget)
+        let new = blob_to_count(mut objects, c.new_oid, mut budget)
+        add_changed_lines(mut total, old, new)
+    }
+    (total.insertions, total.deletions)
+}
+
+/// The operation that git has under way in this worktree. A rebase comes first, since it leaves the marks of
+/// the cherry-picks and merges it is made of.
+priv fn operation_state(git_dir: str) -> str needs { std.sys.Fs } {
+    for (file, state) in [
+        ("rebase-merge", "rebasing"),
+        ("rebase-apply", "rebasing"),
+        ("REBASE_HEAD", "rebasing"),
+        ("MERGE_HEAD", "merging"),
+        ("CHERRY_PICK_HEAD", "cherry-picking"),
+        ("REVERT_HEAD", "reverting"),
+        ("BISECT_LOG", "bisecting"),
+    ] {
+        if std.sys.Fs.exists(std.path.join(git_dir, file)) ?? false {
+            return state.clone()
+        }
+    }
+    ""
+}
+
+priv fn stash_count(common_dir: str) -> u64 needs { std.sys.Fs } {
+    let log: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(std.path.join(common_dir, "logs/refs/stash"), STASH_LOG_MAX_BYTES)
+    if log is .Some(l) { count_lines(l.view_of()) } else { 0u64 }
+}
+
+/// The state of the worktree holding `dir`, read in process: it starts no program and contacts no remote.
+/// A part that cannot be read keeps its default. `include_files` leaves out only the list of files.
+pub fn git_rich_status(dir: str, include_files: bool = true) -> GitRichStatus needs { std.sys.Fs } {
+    let opened: Option<git.Repo> = try git.open(dir)
+    let .Some(repo) = opened else { return GitRichStatus {} }
+    let config = read_git_config(repo)
+    let out = GitRichStatus {
+        is_repo: true,
+        repo_root: repo.root.clone(),
+        has_primary_remote: config.any({ e => e.section == "remote" && e.subsection == "origin" }),
+        operation_state: operation_state(repo.git_dir),
+        stash_count: stash_count(repo.common_dir),
+    }
+    if parse_repo_identity(git_config_get(config.view_of(), "remote", "origin", "url")) is .Some(id) {
+        out.provider_name = match id.provider {
+            "github" => "GitHub"
+            "gitlab" => "GitLab"
+            _ => id.host.clone()
+        }
+        out.provider_base_url = "https://${id.host}"
+        out.provider_kind = id.provider
+    }
+    let head_ref: Option<git.refs.Ref> = try git.refs.read_head(repo)
+    if head_ref is .Some(r) {
+        match r.target {
+            .Symbolic { target } => out.branch = short_branch(target)
+            .Direct { .. } => out.detached = true
+        }
+    }
+    let head = find_ref(repo, "HEAD")
+    if head is .Some(oid) {
+        out.head_oid = oid.to_hex()
+    }
+    let (default_name, default_ref) = find_default_branch(repo)
+    out.is_default_ref = !out.branch.is_empty() && out.branch == default_name
+
+    let store: Option<git.object.Store> = try git.object.Store.open(repo)
+    let .Some(objects) = move store else { return out }
+    let changed: Option<(Vec<GitRichFileStat>, str)> = try changed_files(repo, mut objects, head)
+    if changed is .Some((files, digest)) {
+        out.files_digest = digest.clone()
+        out.changed_files = files.len()
+        for f in files {
+            out.insertions += f.insertions
+            out.deletions += f.deletions
+            out.staged_count += if f.staged { 1u64 } else { 0u64 }
+            out.unstaged_count += if f.unstaged { 1u64 } else { 0u64 }
+            out.untracked_count += if f.untracked { 1u64 } else { 0u64 }
+            out.conflicted_count += if f.conflicted { 1u64 } else { 0u64 }
+        }
+        if include_files {
+            out.files = files.clone()
+        }
+    }
+
+    let upstream = if out.branch.is_empty() { "" } else { upstream_of(config.view_of(), out.branch) }
+    let upstream_oid = if upstream.is_empty() { Option<git.Oid>.None } else { find_ref(repo, upstream) }
+    if upstream_oid is .Some(_) {
+        out.has_upstream = true
+        out.upstream_ref = short_ref(upstream)
+    }
+    let .Some(tip) = head else { return out }
+    let to_upstream: Option<CommitRelation> = if upstream_oid is .Some(oid) { try relate_commits(mut objects, tip, oid, STATUS_MAX_COMMITS) } else { .None }
+    if to_upstream is .Some(r) {
+        out.ahead = r.ahead
+        out.behind = r.behind
+    }
+    let default_oid = if default_ref.is_empty() { Option<git.Oid>.None } else { find_ref(repo, default_ref) }
+    let .Some(base_tip) = default_oid else { return out }
+    out.branch_changes.base_ref = short_ref(default_ref)
+    let to_default: Option<CommitRelation> = if upstream == default_ref { to_upstream } else { try relate_commits(mut objects, tip, base_tip, STATUS_MAX_COMMITS) }
+    if to_default is .Some(r) {
+        out.ahead_of_default = r.ahead
+        if r.base is .Some(fork) && fork != tip {
+            let lines: Option<(u64, u64)> = try count_tree_changes(mut objects, fork, tip)
+            let (insertions, deletions) = lines ?? (0u64, 0u64)
+            out.branch_changes.insertions = insertions
+            out.branch_changes.deletions = deletions
+        }
+    }
+    out
+}
+
+/// A local or remote-tracking branch, named as people write it (`main`, `origin/main`).
+@derive(std.Json, Eq, Show)
+pub struct GitRefFull {
+    pub name: str
+    /// Checked out in the worktree that was asked about.
+    pub is_current: bool = false
+    pub is_remote: bool = false
+    pub is_default: bool = false
+    /// The branch it tracks, such as `origin/main`; empty once that is gone.
+    pub upstream_ref: str = ""
+    /// The worktree it is checked out in, if any.
+    pub worktree_path: str = ""
+    /// That worktree is the repository's main one.
+    pub is_at_repo_root: bool = false
+}
+
+/// The checked-out branch that a worktree's own git directory names, as a full ref.
+priv fn checked_out_ref(git_dir: str) -> str needs { std.sys.Fs } {
+    let head = (std.sys.Fs.read_text(std.path.join(git_dir, "HEAD")) ?? "").trim()
+    if head.starts_with("ref:") { head[4u64..head.len()].trim() } else { "" }
+}
+
+/// The path of the repository's main worktree, or "" when it is bare.
+priv fn main_worktree(repo: git.Repo, config: [GitConfigEntry]) -> str {
+    if repo.bare || git_config_get(config, "core", "", "bare").lower() == "true" {
+        return ""
+    }
+    if repo.git_dir == repo.common_dir {
+        return repo.root.clone()
+    }
+    if repo.common_dir.ends_with("/.git") { std.path.parent(repo.common_dir) ?? "" } else { "" }
+}
+
+/// Which worktree each branch is checked out in, by full ref. Worktrees whose directory is gone are left out.
+priv fn branch_worktrees(repo: git.Repo, main_root: str) -> Map<str, str> needs { std.sys.Fs } {
+    let out: Map<str, str> = Map.new()
+    let registry = std.path.join(repo.common_dir, "worktrees")
+    for d in std.sys.Fs.list(registry) ?? [] {
+        let admin = std.path.join(registry, d.name)
+        let link = (std.sys.Fs.read_text(std.path.join(admin, "gitdir")) ?? continue).trim()
+        let dot_git = if link.starts_with("/") { link } else { std.path.normalize(std.path.join(admin, link)) }
+        let path = std.path.parent(dot_git) ?? continue
+        let branch = checked_out_ref(admin)
+        if !branch.is_empty() && (std.sys.Fs.exists(dot_git) ?? false) {
+            out.insert(branch, path)
+        }
+    }
+    if !main_root.is_empty() {
+        out.insert(checked_out_ref(repo.common_dir), main_root.clone())
+    }
+    out
+}
+
+/// Every local branch, then every remote-tracking one, each sorted by name. An unborn branch is listed alone.
+pub fn git_refs_full(dir: str) -> Vec<GitRefFull> needs { std.sys.Fs } fails { ScmError } {
+    try {
+        let repo = git.open(dir)?
+        let config = read_git_config(repo)
+        let current = (git.refs.head_branch(repo)?) ?? ""
+        let (default_name, _) = find_default_branch(repo)
+        let main_root = main_worktree(repo, config.view_of())
+        let worktrees = branch_worktrees(repo, main_root)
+        let locals = [r.name.clone() for r in git.refs.list_branches(repo)?]
+        let remotes = [r.name.clone() for r in git.refs.list_refs(repo, "refs/remotes/")? if !r.name.ends_with("/HEAD")]
+        if locals.is_empty() && !current.is_empty() {
+            locals.push("refs/heads/${current}")
+        }
+        let known: Set<str> = Set.new()
+        for name in [locals.view_of(), remotes.view_of()] {
+            for n in name {
+                let _ = known.insert(n.clone())
+            }
+        }
+        let out: Vec<GitRefFull> = Vec.with_capacity(locals.len() + remotes.len())
+        for full in locals {
+            let name = short_branch(full)
+            let upstream = upstream_of(config.view_of(), name)
+            let worktree = worktrees.lookup(full) ?? ""
+            out.push(GitRefFull {
+                is_current: name == current,
+                is_default: name == default_name,
+                upstream_ref: if known.contains(upstream) { short_ref(upstream) } else { "" },
+                is_at_repo_root: !worktree.is_empty() && worktree == main_root,
+                worktree_path: worktree,
+                name: name,
+            })
+        }
+        for full in remotes {
+            let name = short_ref(full)
+            out.push(GitRefFull { is_remote: true, is_default: !default_name.is_empty() && name == "origin/${default_name}", name: name })
+        }
+        out
+    } catch {
+        std.sys.IoError { path, .. } => fail ScmError { op: "refs", message: "io error at ${path}" }
+        err => fail scm_error("refs", err)
+    }
+}
+
+/// The commits HEAD has and `base_ref` lacks, newest first, or `ok: false` with the reason in `error`.
+@derive(std.Json, Eq, Show)
+pub struct GitBranchCommitsReply {
+    pub ok: bool
+    pub error: str = ""
+    /// Where HEAD left `base_ref`; empty when their histories share no commit.
+    pub merge_base: str = ""
+    pub commits: Vec<GitCommitInfo> = []
+}
+
+/// The newest `limit` commits (1..=500, default 50) of the checked-out branch that `base_ref` does not have.
+pub fn git_branch_commits(dir: str, base_ref: str, limit: u64 = 50u64) -> GitBranchCommitsReply needs { std.sys.Fs } {
+    if !is_safe_revision(base_ref) {
+        return GitBranchCommitsReply { ok: false, error: "refusing unsafe revision: '${base_ref}'" }
+    }
+    let cap = if limit == 0u64 { 50u64 } else { std.num.min(limit, GIT_MAX_LOG) }
+    try {
+        let repo = git.open(dir)?
+        let objects = git.object.Store.open(repo)?
+        let base = git.rev.rev_parse(repo, mut objects, base_ref)?
+        let .Some(head) = git.refs.resolve_head(repo)? else { return GitBranchCommitsReply { ok: true } }
+        let fork = git.rev.merge_base(mut objects, head, base)?
+        let walk = git.rev.Walk.new(git.rev.WalkOptions { max_count: cap })
+        walk.push(head)
+        walk.hide(base)
+        GitBranchCommitsReply {
+            ok: true,
+            merge_base: if fork is .Some(oid) { oid.to_hex() } else { "" },
+            commits: [commit_info(e) for e in walk.walk(mut objects)?],
+        }
+    } catch {
+        std.sys.IoError { path, .. } => GitBranchCommitsReply { ok: false, error: "io error at ${path}" }
+        err => GitBranchCommitsReply { ok: false, error: std.text.show(err) }
+    }
 }

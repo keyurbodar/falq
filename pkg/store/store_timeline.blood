@@ -1,0 +1,272 @@
+/// The full timeline of a turn, the cards waiting on the user and new-file-aware checkpoints of [[Store]].
+namespace store
+
+/// Adds the timeline, pending card and checkpoint schema to a database an older release made. Safe to repeat.
+pub fn converge_timeline_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_int_column(mut db, "file_checkpoints", "was_missing", 0i64)?
+    ensure_text_column(mut db, "session_events", "attachment_ids_json", "[]")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS turn_items (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, kind TEXT NOT NULL, call_id TEXT NOT NULL DEFAULT '', name TEXT NOT NULL DEFAULT '', content TEXT NOT NULL DEFAULT '', meta_json TEXT NOT NULL DEFAULT '{}', attachment_ids_json TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_turn_items_thread_seq ON turn_items(thread_id, seq)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_turn_items_turn ON turn_items(turn_id, seq)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS pending_requests (call_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, kind TEXT NOT NULL, payload_json TEXT NOT NULL, created_at INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_pending_requests_thread ON pending_requests(thread_id, created_at ASC)")?
+}
+
+/// One thing that happened in a turn, as the transcript shows it.
+@derive(std.Json, Eq, Show)
+pub struct TurnItemRow {
+    /// Order within the store, given by [[Store.append_turn_item]].
+    pub seq: i64 = 0i64
+    pub id: str
+    pub thread_id: str
+    pub turn_id: str
+    /// `"user"`, `"steer"`, `"assistant"`, `"thinking"`, `"tool_call"`, `"tool_result"`, `"approval"`, `"question"`,
+    /// `"secret"`, `"error"` or `"compaction"`.
+    pub kind: str
+    pub call_id: str = ""
+    pub name: str = ""
+    pub content: str = ""
+    pub meta_json: str = "{}"
+    /// A JSON array of blob ids.
+    pub attachment_ids_json: str = "[]"
+    pub created_at: i64 = 0i64
+}
+
+/// A card a turn waits on, with all a client needs to show it again.
+@derive(std.Json, Eq, Show)
+pub struct PendingRequestRow {
+    pub call_id: str
+    pub thread_id: str
+    pub turn_id: str
+    /// `"approval"`, `"question"` or `"secret"`.
+    pub kind: str
+    pub payload_json: str
+    pub created_at: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct NewFileCheckpointInput {
+    pub id: str
+    pub thread_id: str
+    pub turn_id: str
+    pub path: str
+    pub before_content: str = ""
+    /// The turn created the file, so undoing it removes the file.
+    pub was_missing: bool = false
+    pub created_at: i64 = 0i64
+}
+
+/// A checkpoint that tells a file that did not exist from an empty one.
+@derive(std.Json, Eq, Show)
+pub struct FullCheckpointRow {
+    pub id: str
+    pub thread_id: str
+    pub turn_id: str
+    pub path: str
+    pub before_content: str
+    pub was_missing: bool
+    pub created_at: i64
+}
+
+// ---- timeline items ----
+
+priv const TURN_ITEM_COLUMNS: str = "seq, id, thread_id, turn_id, kind, call_id, name, content, meta_json, attachment_ids_json, created_at"
+
+/// Stores an item and answers the `seq` it got; the one in `item` is not used. Answers 0, with nothing written, when
+/// an item with this `id` is there already.
+pub fn Store.append_turn_item(mut s: Store, item: TurnItemRow) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(item.id),
+        sql_text(item.thread_id),
+        sql_text(item.turn_id),
+        sql_text(item.kind),
+        sql_text(item.call_id),
+        sql_text(item.name),
+        sql_text(item.content),
+        sql_text(item.meta_json),
+        sql_text(item.attachment_ids_json),
+        .Int(item.created_at),
+    ]
+    let n = s.db.exec_params(
+        "INSERT OR IGNORE INTO turn_items (id, thread_id, turn_id, kind, call_id, name, content, meta_json, attachment_ids_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+    )?
+    if n > 0i64 { s.db.last_insert_rowid() } else { 0i64 }
+}
+
+/// The first `limit` items of a thread after `after_seq`, oldest first. Pass the last `seq` to get the next page.
+/// A `limit` of 0 or less means the default.
+pub fn Store.list_turn_items(
+    mut s: Store,
+    thread_id: str,
+    after_seq: i64 = 0i64,
+    limit: i64 = 500i64,
+) -> Vec<TurnItemRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lim: i64 = if limit <= 0i64 { 500i64 } else { limit }
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), .Int(after_seq), .Int(lim)]
+    decode_turn_items(s.db.query_params(
+        "SELECT ${TURN_ITEM_COLUMNS} FROM turn_items WHERE thread_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
+        params.view_of(),
+    )?)
+}
+
+/// Every item of a turn, oldest first.
+pub fn Store.list_turn_items_for_turn(mut s: Store, turn_id: str) -> Vec<TurnItemRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(turn_id)]
+    decode_turn_items(s.db.query_params(
+        "SELECT ${TURN_ITEM_COLUMNS} FROM turn_items WHERE turn_id = ? ORDER BY seq ASC",
+        params.view_of(),
+    )?)
+}
+
+/// Rolls the thread back to the end of `keep_through_turn_id` and answers how many items went. Removes nothing when
+/// the thread has no item of that turn.
+pub fn Store.delete_turn_items_after_turn(mut s: Store, thread_id: str, keep_through_turn_id: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), sql_text(thread_id), sql_text(keep_through_turn_id)]
+    s.db.exec_params(
+        "DELETE FROM turn_items WHERE thread_id = ? AND seq > (SELECT MAX(seq) FROM turn_items WHERE thread_id = ? AND turn_id = ?)",
+        params.view_of(),
+    )?
+}
+
+/// Forgets the items and the pending cards of a thread together.
+pub fn Store.delete_thread_timeline(mut s: Store, thread_id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
+    s.db.transaction_immediate { mut db =>
+        let _ = db.exec_params("DELETE FROM turn_items WHERE thread_id = ?", params.view_of())?
+        let _ = db.exec_params("DELETE FROM pending_requests WHERE thread_id = ?", params.view_of())?
+    }?
+}
+
+priv fn decode_turn_items(rs: bsqlite.RowSet) -> Vec<TurnItemRow> {
+    let out: Vec<TurnItemRow> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows {
+        let vals = r.vals.view_of()
+        out.push(TurnItemRow {
+            seq: val_int(vals[0]),
+            id: val_text(vals[1]),
+            thread_id: val_text(vals[2]),
+            turn_id: val_text(vals[3]),
+            kind: val_text(vals[4]),
+            call_id: val_text(vals[5]),
+            name: val_text(vals[6]),
+            content: val_text(vals[7]),
+            meta_json: val_text(vals[8]),
+            attachment_ids_json: val_text(vals[9]),
+            created_at: val_int(vals[10]),
+        })
+    }
+    out
+}
+
+// ---- pending approval, question and secret cards ----
+
+/// Stores a card, in place of the one with the same `call_id`.
+pub fn Store.upsert_pending_request(mut s: Store, row: PendingRequestRow) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(row.call_id),
+        sql_text(row.thread_id),
+        sql_text(row.turn_id),
+        sql_text(row.kind),
+        sql_text(row.payload_json),
+        .Int(row.created_at),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT INTO pending_requests (call_id, thread_id, turn_id, kind, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(call_id) DO UPDATE SET thread_id = excluded.thread_id, turn_id = excluded.turn_id, kind = excluded.kind, payload_json = excluded.payload_json, created_at = excluded.created_at",
+        params.view_of(),
+    )?
+}
+
+/// Drops an answered card; false when it was not pending, as when another client answered it first.
+pub fn Store.resolve_pending_request(mut s: Store, call_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(call_id)]
+    s.db.exec_params("DELETE FROM pending_requests WHERE call_id = ?", params.view_of())? > 0i64
+}
+
+/// Drops the cards of a turn that ended without them being answered.
+pub fn Store.clear_pending_requests_for_turn(mut s: Store, turn_id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(turn_id)]
+    let _ = s.db.exec_params("DELETE FROM pending_requests WHERE turn_id = ?", params.view_of())?
+}
+
+/// The cards waiting in a thread, or in every thread when `thread_id` is empty, oldest first.
+pub fn Store.list_pending_requests(mut s: Store, thread_id: str = "") -> Vec<PendingRequestRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = if thread_id.is_empty() { [] } else { [sql_text(thread_id)] }
+    let filter = if thread_id.is_empty() { "" } else { "WHERE thread_id = ? " }
+    let rs = s.db.query_params(
+        "SELECT call_id, thread_id, turn_id, kind, payload_json, created_at FROM pending_requests ${filter}ORDER BY created_at ASC, rowid ASC",
+        params.view_of(),
+    )?
+    let out: Vec<PendingRequestRow> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows {
+        let vals = r.vals.view_of()
+        out.push(PendingRequestRow {
+            call_id: val_text(vals[0]),
+            thread_id: val_text(vals[1]),
+            turn_id: val_text(vals[2]),
+            kind: val_text(vals[3]),
+            payload_json: val_text(vals[4]),
+            created_at: val_int(vals[5]),
+        })
+    }
+    out
+}
+
+// ---- new-file-aware checkpoints ----
+
+/// [[Store.save_checkpoint]] for a file that may not have existed.
+pub fn Store.record_checkpoint_full(mut s: Store, cp: NewFileCheckpointInput) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(cp.id),
+        sql_text(cp.thread_id),
+        sql_text(cp.turn_id),
+        sql_text(cp.path),
+        sql_text(cp.before_content),
+        sql_bool(cp.was_missing),
+        .Int(cp.created_at),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT OR REPLACE INTO file_checkpoints (id, thread_id, turn_id, path, before_content, was_missing, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+    )?
+}
+
+/// The files `turn_id` changed or created, each as it was before, oldest first.
+pub fn Store.list_turn_checkpoints_full(mut s: Store, turn_id: str) -> Vec<FullCheckpointRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(turn_id)]
+    let rs = s.db.query_params(
+        "SELECT id, thread_id, turn_id, path, before_content, was_missing, created_at FROM file_checkpoints WHERE turn_id = ? ORDER BY created_at ASC, rowid ASC",
+        params.view_of(),
+    )?
+    let out: Vec<FullCheckpointRow> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows {
+        let vals = r.vals.view_of()
+        out.push(FullCheckpointRow {
+            id: val_text(vals[0]),
+            thread_id: val_text(vals[1]),
+            turn_id: val_text(vals[2]),
+            path: val_text(vals[3]),
+            before_content: val_text(vals[4]),
+            was_missing: val_int(vals[5]) != 0i64,
+            created_at: val_int(vals[6]),
+        })
+    }
+    out
+}
+
+// ---- blob references ----
+
+/// How many timeline items and session events have the blob attached. While it is not 0 the blob must stay.
+pub fn Store.blob_reference_count(mut s: Store, blob_id: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    if blob_id.is_empty() {
+        return 0i64
+    }
+    // `instr` with the quotes around the id matches whole ids only, and unlike `LIKE` has no wildcards.
+    let quoted = std.json.encode(blob_id)
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(quoted), sql_text(quoted)]
+    let rs = s.db.query_params(
+        "SELECT (SELECT COUNT(*) FROM turn_items WHERE instr(attachment_ids_json, ?) > 0) + (SELECT COUNT(*) FROM session_events WHERE instr(attachment_ids_json, ?) > 0)",
+        params.view_of(),
+    )?
+    val_int(rs.rows[0].vals[0])
+}

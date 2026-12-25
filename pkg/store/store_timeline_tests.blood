@@ -1,0 +1,241 @@
+/// Behavior of turn timelines, pending cards, new-file-aware checkpoints and blob reference counts.
+namespace store
+
+/// A store with the timeline schema, whether or not opening one already converges it.
+priv fn timeline_store() -> Store needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error, cache.Error } {
+    let st = Store.open_memory()?
+    errdefer Store.close(move st)
+    converge_timeline_schema(mut st.db)?
+    st
+}
+
+/// An item `<turn_id>:<kind>` of thread `t`.
+priv fn item(turn_id: str, kind: str) -> TurnItemRow {
+    TurnItemRow { id: "${turn_id}:${kind}", thread_id: "t", turn_id: turn_id.clone(), kind: kind.clone(), content: "${kind} text", created_at: 1i64 }
+}
+
+priv fn item_ids(rows: [TurnItemRow]) -> str {
+    let ids: Vec<str> = [r.id.clone() for r in rows]
+    std.text.join(ids, " ")
+}
+
+priv fn call_ids(rows: [PendingRequestRow]) -> str {
+    let ids: Vec<str> = [r.call_id.clone() for r in rows]
+    std.text.join(ids, " ")
+}
+
+/// A turn that ran a tool, then one that failed.
+priv fn seed_turns(mut st: Store) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for kind in ["user", "thinking", "tool_call", "tool_result", "assistant"] {
+        let _ = st.append_turn_item(item("one", kind))?
+    }
+    for kind in ["user", "error"] {
+        let _ = st.append_turn_item(item("two", kind))?
+    }
+}
+
+test "converge_timeline_schema upgrades rows an older release wrote, and repeats without losing any" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer { db.close() }
+        let _ = db.exec("CREATE TABLE session_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, thread_id TEXT NOT NULL, author TEXT NOT NULL, text TEXT NOT NULL, created_at INTEGER NOT NULL)")?
+        let _ = db.exec("CREATE TABLE file_checkpoints (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, path TEXT NOT NULL, before_content TEXT NOT NULL, created_at INTEGER NOT NULL)")?
+        let _ = db.exec("INSERT INTO session_events (id, thread_id, author, text, created_at) VALUES ('e', 't', 'user', 'hi', 1)")?
+        let _ = db.exec("INSERT INTO file_checkpoints (id, thread_id, turn_id, path, before_content, created_at) VALUES ('c', 't', 'one', 'a', 'x', 1)")?
+
+        converge_timeline_schema(mut db)?
+        let _ = db.exec("INSERT INTO turn_items (id, thread_id, turn_id, kind, created_at) VALUES ('i', 't', 'one', 'user', 1)")?
+        let _ = db.exec("INSERT INTO pending_requests (call_id, thread_id, turn_id, kind, payload_json, created_at) VALUES ('p', 't', 'one', 'approval', '{}', 1)")?
+        converge_timeline_schema(mut db)?
+
+        assert val_text(db.query("SELECT attachment_ids_json FROM session_events WHERE id = 'e'")?.rows[0].vals[0]) == "[]"
+        assert val_int(db.query("SELECT was_missing FROM file_checkpoints WHERE id = 'c'")?.rows[0].vals[0]) == 0i64
+        assert db.query("SELECT 1 FROM turn_items")?.rows.len() == 1u64
+        assert db.query("SELECT 1 FROM pending_requests")?.rows.len() == 1u64
+        let indexes = db.query("SELECT name FROM sqlite_schema WHERE type = 'index' AND name IN ('idx_turn_items_thread_seq', 'idx_turn_items_turn', 'idx_pending_requests_thread')")?
+        assert indexes.rows.len() == 3u64
+    }
+}
+
+test "a turn's whole timeline survives the store being closed and opened again, failed turns included" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-timeline")?
+        defer { td.close() ?? () }
+        let path = "${td.path()}/falq.db"
+        let call = TurnItemRow {
+            id: "one:call",
+            thread_id: "t",
+            turn_id: "one",
+            kind: "tool_call",
+            call_id: "c1",
+            name: "read_file",
+            content: "{\"path\":\"it's\"}",
+            meta_json: "{\"step\":1}",
+            created_at: 3i64,
+        }
+        let user = item("one", "user")
+        user.attachment_ids_json = "[\"b1\",\"b2\"]"
+        let result = item("one", "tool_result")
+        result.call_id = "c1"
+        let want: Vec<TurnItemRow> = [user, item("one", "thinking"), call, result, item("one", "assistant"), item("two", "user"), item("two", "error")]
+        {
+            let st = Store.open(path)?
+            defer Store.close(move st)
+            converge_timeline_schema(mut st.db)?
+            for i in 0u64..want.len() {
+                want[i].seq = st.append_turn_item(want[i])?
+                assert want[i].seq == i.to_i64() + 1i64
+            }
+        }
+        let st = Store.open(path)?
+        defer Store.close(move st)
+        converge_timeline_schema(mut st.db)?
+        assert st.list_turn_items("t")? == want
+        assert item_ids(st.list_turn_items_for_turn("two")?) == "two:user two:error"
+        assert st.list_turn_items("none")?.is_empty()
+    }
+}
+
+test "appending an item again answers 0 and keeps the first" {
+    provide { std.sys.Host } {
+        let st = timeline_store()?
+        defer Store.close(move st)
+        assert st.append_turn_item(item("one", "user"))? == 1i64
+        let again = item("one", "user")
+        again.content = "changed"
+        assert st.append_turn_item(again)? == 0i64
+        let rows = st.list_turn_items("t")?
+        assert rows.len() == 1u64 && rows[0].content == "user text"
+        assert st.append_turn_item(item("one", "assistant"))? > rows[0].seq
+    }
+}
+
+test "items page forward by after_seq and limit, within their thread" {
+    provide { std.sys.Host } {
+        let st = timeline_store()?
+        defer Store.close(move st)
+        let other = item("other", "user")
+        other.thread_id = "u"
+        let _ = st.append_turn_item(other)?
+        seed_turns(mut st)?
+
+        let first = st.list_turn_items("t", 0i64, 3i64)?
+        assert item_ids(first) == "one:user one:thinking one:tool_call"
+        let second = st.list_turn_items("t", first[2].seq, 3i64)?
+        assert item_ids(second) == "one:tool_result one:assistant two:user"
+        let last = st.list_turn_items("t", second[2].seq, 3i64)?
+        assert item_ids(last) == "two:error"
+        assert st.list_turn_items("t", last[0].seq)?.is_empty()
+        assert st.list_turn_items("t", 0i64, 0i64)?.len() == 7u64
+
+        let page = st.db.query("SELECT id FROM turn_items WHERE thread_id = 't' AND seq > 2 ORDER BY seq ASC LIMIT 3")?
+        assert bsqlite.plan_text(page.outcome.plan) == "secondary index range"
+    }
+}
+
+test "rolling back removes what came after the kept turn, in that thread only" {
+    provide { std.sys.Host } {
+        let st = timeline_store()?
+        defer Store.close(move st)
+        seed_turns(mut st)?
+        let other = item("other", "user")
+        other.thread_id = "u"
+        let _ = st.append_turn_item(other)?
+        let _ = st.append_turn_item(item("three", "user"))?
+
+        // A turn the thread does not have is no place to roll back to.
+        assert st.delete_turn_items_after_turn("t", "none")? == 0i64
+        assert st.delete_turn_items_after_turn("t", "other")? == 0i64
+        assert st.delete_turn_items_after_turn("t", "three")? == 0i64
+        assert st.delete_turn_items_after_turn("t", "one")? == 3i64
+        assert item_ids(st.list_turn_items("t")?) == "one:user one:thinking one:tool_call one:tool_result one:assistant"
+        assert st.list_turn_items("u")?.len() == 1u64
+
+        // A cursor from before the rollback still finds what follows it.
+        assert st.append_turn_item(item("four", "user"))? == 10i64
+    }
+}
+
+test "pending cards come back whole, per thread and for all, until resolved or their turn is cleared" {
+    provide { std.sys.Host } {
+        let st = timeline_store()?
+        defer Store.close(move st)
+        let approval = PendingRequestRow { call_id: "a", thread_id: "t", turn_id: "one", kind: "approval", payload_json: "{\"tool\":\"bash\",\"args\":{\"cmd\":\"ls\"}}", created_at: 3i64 }
+        let question = PendingRequestRow { call_id: "q", thread_id: "t", turn_id: "two", kind: "question", payload_json: "{\"question\":\"Which?\",\"options\":[\"x\",\"y\"]}", created_at: 1i64 }
+        let secret = PendingRequestRow { call_id: "s", thread_id: "u", turn_id: "three", kind: "secret", payload_json: "{\"key\":\"TOKEN\",\"prompt\":\"Paste it\"}", created_at: 2i64 }
+        for row in [approval.clone(), question.clone(), secret.clone()] {
+            st.upsert_pending_request(row)?
+        }
+        assert st.list_pending_requests("t")? == [question.clone(), approval.clone()]
+        assert st.list_pending_requests()? == [question.clone(), secret.clone(), approval.clone()]
+
+        approval.payload_json = "{\"tool\":\"bash\",\"args\":{\"cmd\":\"pwd\"}}"
+        st.upsert_pending_request(approval)?
+        assert st.list_pending_requests("t")? == [question.clone(), approval.clone()]
+
+        assert st.resolve_pending_request("q")?
+        assert !st.resolve_pending_request("q")?
+        st.clear_pending_requests_for_turn("one")?
+        assert call_ids(st.list_pending_requests()?) == "s"
+    }
+}
+
+test "deleting a thread's timeline leaves the others alone" {
+    provide { std.sys.Host } {
+        let st = timeline_store()?
+        defer Store.close(move st)
+        seed_turns(mut st)?
+        let other = item("other", "user")
+        other.thread_id = "u"
+        let _ = st.append_turn_item(other)?
+        for thread_id in ["t", "u"] {
+            st.upsert_pending_request(PendingRequestRow { call_id: "c-${thread_id}", thread_id: thread_id.clone(), turn_id: "x", kind: "approval", payload_json: "{}" })?
+        }
+        st.delete_thread_timeline("t")?
+        assert st.list_turn_items("t")?.is_empty()
+        assert st.list_turn_items("u")?.len() == 1u64
+        assert call_ids(st.list_pending_requests()?) == "c-u"
+    }
+}
+
+test "a checkpoint tells a file the turn created from one that was empty" {
+    provide { std.sys.Host } {
+        let st = timeline_store()?
+        defer Store.close(move st)
+        st.record_checkpoint_full(NewFileCheckpointInput { id: "new", thread_id: "t", turn_id: "one", path: "/w/new", was_missing: true, created_at: 1i64 })?
+        st.record_checkpoint_full(NewFileCheckpointInput { id: "empty", thread_id: "t", turn_id: "one", path: "/w/empty", created_at: 2i64 })?
+        st.record_checkpoint_full(NewFileCheckpointInput { id: "old", thread_id: "t", turn_id: "one", path: "/w/old", before_content: "before", created_at: 3i64 })?
+        st.save_checkpoint(CheckpointRow { id: "plain", thread_id: "t", turn_id: "one", path: "/w/plain", before_content: "p", created_at: 4i64 })?
+        st.record_checkpoint_full(NewFileCheckpointInput { id: "later", thread_id: "t", turn_id: "two", path: "/w/new", created_at: 5i64 })?
+
+        let want: Vec<FullCheckpointRow> = [
+            FullCheckpointRow { id: "new", thread_id: "t", turn_id: "one", path: "/w/new", before_content: "", was_missing: true, created_at: 1i64 },
+            FullCheckpointRow { id: "empty", thread_id: "t", turn_id: "one", path: "/w/empty", before_content: "", was_missing: false, created_at: 2i64 },
+            FullCheckpointRow { id: "old", thread_id: "t", turn_id: "one", path: "/w/old", before_content: "before", was_missing: false, created_at: 3i64 },
+            FullCheckpointRow { id: "plain", thread_id: "t", turn_id: "one", path: "/w/plain", before_content: "p", was_missing: false, created_at: 4i64 },
+        ]
+        assert st.list_turn_checkpoints_full("one")? == want
+        assert st.list_checkpoints("one")?.len() == 4u64
+    }
+}
+
+test "blob references count whole ids in items and events, never fragments or wildcards" {
+    provide { std.sys.Host } {
+        let st = timeline_store()?
+        defer Store.close(move st)
+        let user = item("one", "user")
+        user.attachment_ids_json = "[\"abc\", \"shared\"]"
+        let _ = st.append_turn_item(user)?
+        let mention = item("one", "assistant")
+        mention.content = "\"draft\""
+        let _ = st.append_turn_item(mention)?
+        let _ = st.db.exec("INSERT INTO session_events (id, thread_id, author, text, created_at, attachment_ids_json) VALUES ('e', 't', 'user', 'hi', 1, '[\"shared\",\"event\"]')")?
+
+        for (id, want) in [("abc", 1i64), ("event", 1i64), ("shared", 2i64), ("draft", 0i64), ("ab", 0i64), ("ABC", 0i64), ("a_c", 0i64), ("%", 0i64), ("", 0i64)] {
+            assert st.blob_reference_count(id)? == want
+        }
+        let _ = st.delete_thread_timeline("t")?
+        assert st.blob_reference_count("abc")? == 0i64
+        assert st.blob_reference_count("shared")? == 1i64
+    }
+}

@@ -48,6 +48,8 @@ pub linear struct FalqRuntime {
     pub acp_registry: std.sync.Shared<std.sync.Mutex<AcpRegistryCache>>
     /// The setup scripts that run in new worktrees.
     pub setups: std.sync.Shared<std.sync.Mutex<Vec<WorktreeSetup>>>
+    /// The repositories being cloned, and those that wait for it.
+    pub clones: std.sync.Shared<std.sync.Mutex<Vec<CloneJob>>>
     /// The agents kept between turns that speak a protocol of their own; those that speak ACP are in `agent.AcpSessions`.
     pub native_agents: std.sync.Shared<std.sync.Mutex<NativePoolState>>
     /// Who works in which git worktree now; see [[lease_workspace]].
@@ -149,6 +151,7 @@ pub fn FalqRuntime.open(
         children: ChildJournal.new(db_path),
         acp_registry: std.sync.Shared.new_mutex<AcpRegistryCache>(AcpRegistryCache.new()),
         setups: std.sync.Shared.new_mutex<Vec<WorktreeSetup>>([]),
+        clones: std.sync.Shared.new_mutex<Vec<CloneJob>>([]),
         native_agents: std.sync.Shared.new_mutex<NativePoolState>(NativePoolState.new()),
         leases: std.sync.Shared.new_mutex<durable.WorkspaceLeaseState>(durable.WorkspaceLeaseState.new()),
         approvals: std.sync.Shared.new_mutex<ApprovalBook>(ApprovalBook.new()),
@@ -201,6 +204,7 @@ pub fn FalqRuntime.share(fx: FalqRuntime) -> FalqRuntime {
         children: fx.children.share(),
         acp_registry: fx.acp_registry.share(),
         setups: fx.setups.share(),
+        clones: fx.clones.share(),
         native_agents: fx.native_agents.share(),
         leases: fx.leases.share(),
         approvals: fx.approvals.share(),
@@ -251,7 +255,7 @@ pub fn FalqRuntime.close(move fx: FalqRuntime) needs { std.sys.Fs, std.sys.Clock
         let _ = end_all_children(fx, CHILD_GRACE_MS)
         provide { agent.NoopProcessTracker } { close_native_sessions(fx.native_agents, .None) }
     }
-    let FalqRuntime { db, readers, hub, subagents, vec_cache, indexed_vectors, model_cache, discovery_cache, telemetry, mem_sink, turns, lua_plugins, confirming, file_guard, config_shared, scrubber, mcp_callers, oauth_pending, side_runs, processes, children, acp_registry, setups, native_agents, leases, approvals, cohorts, waits, told_ends, listen_port, ext_host, .. } = move fx
+    let FalqRuntime { db, readers, hub, subagents, vec_cache, indexed_vectors, model_cache, discovery_cache, telemetry, mem_sink, turns, lua_plugins, confirming, file_guard, config_shared, scrubber, mcp_callers, oauth_pending, side_runs, processes, children, acp_registry, setups, clones, native_agents, leases, approvals, cohorts, waits, told_ends, listen_port, ext_host, .. } = move fx
     std.sync.Shared.release_mutex<Map<str, CohortEntry>>(move cohorts)
     std.sync.Shared.release_mutex_with<CallWaits>(move waits) { move w => CallWaits.close(move w) }
     std.sync.Shared.release_mutex<Set<str>>(move told_ends)
@@ -261,6 +265,7 @@ pub fn FalqRuntime.close(move fx: FalqRuntime) needs { std.sys.Fs, std.sys.Clock
     ChildJournal.close(move children)
     std.sync.Shared.release_mutex<AcpRegistryCache>(move acp_registry)
     std.sync.Shared.release_mutex<Vec<WorktreeSetup>>(move setups)
+    std.sync.Shared.release_mutex<Vec<CloneJob>>(move clones)
     std.sync.Shared.release_mutex<NativePoolState>(move native_agents)
     std.sync.Shared.release_mutex<durable.WorkspaceLeaseState>(move leases)
     std.sync.Shared.release_mutex<ApprovalBook>(move approvals)

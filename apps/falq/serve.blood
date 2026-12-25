@@ -728,6 +728,7 @@ priv fn run_falq(
                 let t_memory = fork { memory_worker_task(mem_lane, cell) }
                 let t_routines = fork { routine_task(cell, routine_stop) }
                 let t_setups = fork { worktree_setup_task(cell, terms, watch_stop) }
+                let t_clones = fork { clone_task(cell, watch_stop) }
                 let t_sockets = fork { run_socket_workers(lane, ledger, registry, terms, shared, hub) }
                 let t_mcp = fork {
                     provide { std.sys.Env.Fixed(env_snap.clone()) } {
@@ -817,6 +818,7 @@ priv fn run_falq(
                 std.tasks.Task.join_ok(move t_memory)
                 std.tasks.Task.join_ok(move t_routines)
                 std.tasks.Task.join_ok(move t_setups)
+                std.tasks.Task.join_ok(move t_clones)
                 std.tasks.Task.join_ok(move t_sockets)
                 std.tasks.Task.join_ok(move t_mcp)
                 std.tasks.Task.join_ok(move t_watch)

@@ -1140,7 +1140,8 @@ test "falq ext checks, switches, installs and removes, and fails for what it can
         std.sys.Fs.make_dir_all(home)?
         std.sys.write_text("${td.path()}/note.lua", "x = 1")?
         std.sys.write_text("${td.path()}/bad.lua", "x = = 1")?
-        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone()), ("PWD", td.path())])?) } {
+        // Nothing listens there, so that no daemon of this machine is asked.
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone()), ("PWD", td.path()), ("FALQ_URL", "http://127.0.0.1:1")])?) } {
             assert run_cli_ext(["check", "note.lua"]) == 0u8 && run_cli_ext(["check", "bad.lua"]) == 1u8
             assert run_cli_ext(["enable", "note"]) == 1u8
             assert run_cli_ext(["install", "${td.path()}/note.lua"]) == 0u8 && run_cli_ext(["check", "note"]) == 0u8

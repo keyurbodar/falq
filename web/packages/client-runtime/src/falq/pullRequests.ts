@@ -80,6 +80,10 @@ export function pullRequestHandlers(context: {
 
   let refreshRevision = 0;
   let linkedRefreshRevision = 0;
+  const discoveredViewers = new Map<string, string>();
+  let defaultViewer: string | null = null;
+  const resolveViewer = (host: string): string =>
+    discoveredViewers.get(host.toLowerCase()) ?? defaultViewer ?? "viewer";
 
   return {
     // ---- list / filter fallbacks ----
@@ -95,28 +99,31 @@ export function pullRequestHandlers(context: {
     [WS_METHODS.pullRequestsListStats]: () => Effect.succeed({ stats: [] }),
     [WS_METHODS.pullRequestsFilterOptions]: () =>
       Effect.succeed({ labels: [], authors: [], references: [], truncated: false }),
+    [WS_METHODS.pullRequestsReviewGuide]: () =>
+      Effect.succeed({ guide: null, run: null, currentHeadSha: null }),
 
     // ---- routing & stack ----
     [WS_METHODS.pullRequestsRouting]: (input) =>
       Effect.sync(() => {
         const project = store.project(input.projectId);
         const identity = store.projectIdentity(input.projectId);
+        const host = input.host ?? (identity?.host || "github.com");
         return {
           accountId: "github",
-          host: input.host ?? (identity?.host || "github.com"),
+          host,
           provider: GITHUB_PROVIDER,
-          viewer: "viewer",
+          viewer: resolveViewer(host),
           projectTitle: project?.name.trim() || project?.cwd || input.projectId,
           workspaceRoot: project?.cwd || ".",
         };
       }),
     [WS_METHODS.pullRequestsRoutingIdentity]: (input) =>
-      Effect.succeed({
+      Effect.sync(() => ({
         accountId: "github",
         host: input.host,
         provider: GITHUB_PROVIDER,
-        viewer: "viewer",
-      }),
+        viewer: resolveViewer(input.host),
+      })),
     [WS_METHODS.pullRequestsStack]: () => Effect.succeed(null),
 
     // ---- reads ----
@@ -320,52 +327,70 @@ export function pullRequestHandlers(context: {
     [WS_METHODS.pullRequestsSubscribeRefreshes]: (input) =>
       listening<PullRequestRefreshSignal>((emit) => {
         const scoped = input.scoped === true;
-        return store.listenEvents((event) => {
+        const REFRESH_COALESCE_MS = 50;
+        const timers = new Map<string, ReturnType<typeof setTimeout>>();
+        const stop = store.listenEvents((event) => {
           if (event.event !== "pull_request_refreshed") return;
-          refreshRevision += 1;
-          if (!scoped) {
-            emit(refreshRevision);
-            return;
-          }
           const host = event.data.host.trim() || "github.com";
           const repository = event.data.repository.trim();
-          const matchingProjects = store
-            .projects()
-            .filter((project) => {
-              const id = store.projectIdentity(project.id);
-              return (
-                id !== undefined &&
-                `${id.owner}/${id.name}`.toLowerCase() === repository.toLowerCase()
-              );
-            })
-            .map((project) => ProjectId.make(project.id));
-          const projectId = matchingProjects[0];
-          emit({
-            revision: refreshRevision,
-            streamId: store.epoch || "falq",
-            reason:
-              event.data.kind === "invalidate"
-                ? "invalidate"
-                : event.data.kind === "checks-rerun"
-                  ? "checks-rerun"
-                  : "mutation",
-            scope: {
-              ...(projectId === undefined ? {} : { projectId }),
-              ...(matchingProjects.length > 0 ? { projectIds: matchingProjects } : {}),
-              ...(repository !== "" ? { repositories: [{ host, repository }] } : {}),
-              ...(projectId !== undefined && repository !== "" && event.data.number > 0
-                ? {
-                    reference: {
-                      projectId,
-                      host,
-                      repository,
-                      number: event.data.number,
-                    },
-                  }
-                : {}),
-            },
-          });
+          const number = event.data.number;
+          const kind = event.data.kind;
+          const key = scoped ? `${host.toLowerCase()}:${repository.toLowerCase()}:${number}` : "*";
+          const existing = timers.get(key);
+          if (existing !== undefined) clearTimeout(existing);
+          timers.set(
+            key,
+            setTimeout(() => {
+              timers.delete(key);
+              refreshRevision += 1;
+              if (!scoped) {
+                emit(refreshRevision);
+                return;
+              }
+              const matchingProjects = store
+                .projects()
+                .filter((project) => {
+                  const id = store.projectIdentity(project.id);
+                  return (
+                    id !== undefined &&
+                    `${id.owner}/${id.name}`.toLowerCase() === repository.toLowerCase()
+                  );
+                })
+                .map((project) => ProjectId.make(project.id));
+              const projectId = matchingProjects[0];
+              emit({
+                revision: refreshRevision,
+                streamId: store.epoch || "falq",
+                reason:
+                  kind === "invalidate"
+                    ? "invalidate"
+                    : kind === "checks-rerun"
+                      ? "checks-rerun"
+                      : "mutation",
+                scope: {
+                  ...(projectId === undefined ? {} : { projectId }),
+                  ...(matchingProjects.length > 0 ? { projectIds: matchingProjects } : {}),
+                  ...(repository !== "" ? { repositories: [{ host, repository }] } : {}),
+                  ...(projectId !== undefined && repository !== "" && number > 0
+                    ? {
+                        reference: {
+                          projectId,
+                          host,
+                          repository,
+                          number,
+                        },
+                      }
+                    : {}),
+                },
+              });
+            }, REFRESH_COALESCE_MS),
+          );
         });
+        return () => {
+          for (const timer of timers.values()) clearTimeout(timer);
+          timers.clear();
+          stop();
+        };
       }),
     [WS_METHODS.pullRequestsSubscribeLinkedThreadRefreshes]: () =>
       listening<number>((emit) =>
@@ -427,6 +452,19 @@ export function pullRequestHandlers(context: {
                 : authObj.status === "unauthenticated"
                   ? "unauthenticated"
                   : "unknown";
+            const account =
+              typeof authObj.account === "string" && authObj.account.trim() !== ""
+                ? authObj.account.trim()
+                : null;
+            const authHost =
+              typeof authObj.host === "string" && authObj.host.trim() !== ""
+                ? authObj.host.trim()
+                : null;
+            if (authStatus === "authenticated" && account !== null) {
+              const normalizedHost = (authHost ?? "github.com").toLowerCase();
+              discoveredViewers.set(normalizedHost, account);
+              if (defaultViewer === null) defaultViewer = account;
+            }
             return [
               {
                 kind: SourceControlProviderKind.make(kind),
@@ -454,14 +492,8 @@ export function pullRequestHandlers(context: {
                     : Option.none(),
                 auth: {
                   status: authStatus,
-                  account:
-                    typeof authObj.account === "string" && authObj.account.trim() !== ""
-                      ? Option.some(authObj.account)
-                      : Option.none(),
-                  host:
-                    typeof authObj.host === "string" && authObj.host.trim() !== ""
-                      ? Option.some(authObj.host)
-                      : Option.none(),
+                  account: account !== null ? Option.some(account) : Option.none(),
+                  host: authHost !== null ? Option.some(authHost) : Option.none(),
                   detail:
                     typeof authObj.detail === "string" && authObj.detail.trim() !== ""
                       ? Option.some(authObj.detail)

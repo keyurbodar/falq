@@ -2,7 +2,7 @@ import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import { type M, useMessages, msg } from "gt-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
-import { makeFalqClient } from "@t3tools/client-runtime/falq";
+import { falqStoreOf, makeFalqClient } from "@t3tools/client-runtime/falq";
 
 import {
   isClearComposerCommand,
@@ -157,7 +157,21 @@ import {
   getSelectedFalqMachineId,
 } from "../../state/falqMachines";
 import { readEnvironmentScope, readPreparedConnection } from "../../state/session";
-import { askFalqBtw, parseFalqBtwCommand } from "../../lib/falqBtw";
+import { askFalqBtw, parseFalqBtwCommand, type FalqBtwStreamEvent } from "../../lib/falqBtw";
+
+export function subscribeFalqBtwEvents(
+  environmentId: EnvironmentId,
+  threadId: string,
+): ((listener: (event: FalqBtwStreamEvent) => void) => () => void) | undefined {
+  const store = falqStoreOf(environmentId);
+  if (store === undefined) return undefined;
+  return (listener) =>
+    store.listenBtw(({ threadId: eventThreadId, event }) => {
+      if (eventThreadId === threadId) {
+        listener(event);
+      }
+    });
+}
 import { ensureWorktreeLayoutApproved } from "../../worktreeLayoutApproval";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import {
@@ -739,6 +753,7 @@ export function useComposerSend(input: ComposerSendInput) {
       clearComposerDraftContent(composerDraftTarget);
       writeToEditor("");
       let pendingToastId: ReturnType<typeof toastManager.add> | null = null;
+      const subscribeBtwEvents = subscribeFalqBtwEvents(environmentId, activeThread.id);
       sendInFlightRef.current = true;
       try {
         const reply = await askFalqBtw({
@@ -748,6 +763,7 @@ export function useComposerSend(input: ComposerSendInput) {
           question,
           model: sendCtx.selectedModelSelection?.model,
           asyncRun: true,
+          ...(subscribeBtwEvents === undefined ? {} : { subscribeEvents: subscribeBtwEvents }),
           onOptimistic: (optimistic) => {
             pendingToastId = toastManager.add(
               stackedThreadToast({
@@ -758,6 +774,10 @@ export function useComposerSend(input: ComposerSendInput) {
             );
           },
           onStateChange: (streamState) => {
+            if (streamState.status === "streaming") {
+              // Release composer lock as soon as the async POST is accepted so the user can keep typing.
+              sendInFlightRef.current = false;
+            }
             if (pendingToastId === null) return;
             if (streamState.status === "streaming" && streamState.answer.length > 0) {
               toastManager.update(pendingToastId, {
@@ -1815,11 +1835,25 @@ export function useComposerSend(input: ComposerSendInput) {
           : undefined;
       const selectedFalqMachineId =
         isLocalDraftThread && draftId !== null ? getSelectedFalqMachineId(draftId) : null;
-      if (
+      const isRemoteFalqMachine =
         selectedFalqMachineId !== null &&
+        selectedFalqMachineId !== "" &&
+        selectedFalqMachineId !== "local" &&
         preparedFalqConnection?.transport === "falq" &&
-        activeProject !== null
-      ) {
+        activeProject !== null;
+      if (isRemoteFalqMachine && prepareWorktree) {
+        finishProjectCheck?.();
+        const worktreeFailure = await settlePromise(() =>
+          Promise.reject(
+            new Error(
+              "Worktree mode is not supported for remote machines. Switch to local checkout mode before sending.",
+            ),
+          ),
+        );
+        if (worktreeFailure._tag === "Failure") {
+          failure = worktreeFailure;
+        }
+      } else if (isRemoteFalqMachine) {
         const token =
           preparedFalqConnection.httpAuthorization?._tag === "Bearer"
             ? preparedFalqConnection.httpAuthorization.token
@@ -1827,81 +1861,88 @@ export function useComposerSend(input: ComposerSendInput) {
         const nowMs = Date.now();
         const remoteInteractionMode =
           draftThread?.interactionMode ?? activeThread.interactionMode ?? DEFAULT_INTERACTION_MODE;
-        await Effect.runPromise(
-          makeFalqClient({
-            httpBaseUrl: preparedFalqConnection.httpBaseUrl,
-            token,
-          }).createThread(
-            buildFalqRemoteMachineThreadPayload({
-              id: threadIdForSend,
-              title,
-              cwd: activeProject.workspaceRoot,
-              modelSelection: ctxSelectedModelSelection,
-              machineId: selectedFalqMachineId,
-              interactionMode: remoteInteractionMode,
-              runtimeMode,
-              nowMs,
-            }),
-          ),
-        ).catch(() => undefined);
-        if (draftId !== null) clearSelectedFalqMachineId(draftId);
-      }
-      const launch = startThreadTurn({
-        environmentId,
-        input: {
-          threadId: threadIdForSend,
-          message: {
-            messageId: messageIdForSend,
-            role: "user",
-            attachments: turnAttachmentsResult.value,
-            ...withMessageContext({
-              text: outgoingMessageText,
-              context: buildOutgoingMessageContext(
-                boundAttachmentIds(turnAttachmentsResult.value, composerAttachmentsSnapshot),
-              ),
-            }),
-          },
-          modelSelection: ctxSelectedModelSelection,
-          titleSeed: title,
-          runtimeMode,
-          interactionMode: DEFAULT_INTERACTION_MODE,
-          dispatchMode: turnDispatchMode,
-          ...(freshArm === undefined ? {} : { freshContext: true }),
-          ...(bootstrap ? { bootstrap } : {}),
-          createdAt: messageCreatedAt,
-          waitForSession: true,
-          onSent: messageSent.resolve,
-        },
-      });
-      const startPromise = finishProjectCheck ? launch.finally(finishProjectCheck) : launch;
-      if (backgroundThreadRef) {
-        try {
-          backgroundDraftOpened = Boolean(
-            await handleNewThread(
-              scopeProjectRef(activeProject.environmentId, activeProject.id),
-              resolveBackgroundDraftWorkspaceOptions({
-                envMode: sendEnvMode,
-                branch: activeThreadBranch,
-                startFromOrigin,
+        const createRemoteResult = await settlePromise(() =>
+          Effect.runPromise(
+            makeFalqClient({
+              httpBaseUrl: preparedFalqConnection.httpBaseUrl,
+              token,
+            }).createThread(
+              buildFalqRemoteMachineThreadPayload({
+                id: threadIdForSend,
+                title,
+                cwd: activeProject.workspaceRoot,
+                modelSelection: ctxSelectedModelSelection,
+                machineId: selectedFalqMachineId,
+                interactionMode: remoteInteractionMode,
+                runtimeMode,
+                nowMs,
               }),
             ),
-          );
-        } catch (error) {
-          clearBackgroundDraftSubmissionByRef(backgroundThreadRef);
-          toastManager.add(
-            stackedThreadToast({
-              type: "warning",
-              title: m(msg("Could not open a fresh composer")),
-              description: thrownErrorMessage(error, m) ?? undefined,
-            }),
-          );
+          ),
+        );
+        if (createRemoteResult._tag === "Failure") {
+          finishProjectCheck?.();
+          failure = createRemoteResult;
         }
       }
-      const startResult = await startPromise;
-      if (startResult._tag === "Failure") {
-        failure = startResult;
-      } else {
-        turnStartSucceeded = true;
+      if (failure === null) {
+        const launch = startThreadTurn({
+          environmentId,
+          input: {
+            threadId: threadIdForSend,
+            message: {
+              messageId: messageIdForSend,
+              role: "user",
+              attachments: turnAttachmentsResult.value,
+              ...withMessageContext({
+                text: outgoingMessageText,
+                context: buildOutgoingMessageContext(
+                  boundAttachmentIds(turnAttachmentsResult.value, composerAttachmentsSnapshot),
+                ),
+              }),
+            },
+            modelSelection: ctxSelectedModelSelection,
+            titleSeed: title,
+            runtimeMode,
+            interactionMode: DEFAULT_INTERACTION_MODE,
+            dispatchMode: turnDispatchMode,
+            ...(freshArm === undefined ? {} : { freshContext: true }),
+            ...(bootstrap ? { bootstrap } : {}),
+            createdAt: messageCreatedAt,
+            waitForSession: true,
+            onSent: messageSent.resolve,
+          },
+        });
+        const startPromise = finishProjectCheck ? launch.finally(finishProjectCheck) : launch;
+        if (backgroundThreadRef) {
+          try {
+            backgroundDraftOpened = Boolean(
+              await handleNewThread(
+                scopeProjectRef(activeProject.environmentId, activeProject.id),
+                resolveBackgroundDraftWorkspaceOptions({
+                  envMode: sendEnvMode,
+                  branch: activeThreadBranch,
+                  startFromOrigin,
+                }),
+              ),
+            );
+          } catch (error) {
+            clearBackgroundDraftSubmissionByRef(backgroundThreadRef);
+            toastManager.add(
+              stackedThreadToast({
+                type: "warning",
+                title: m(msg("Could not open a fresh composer")),
+                description: thrownErrorMessage(error, m) ?? undefined,
+              }),
+            );
+          }
+        }
+        const startResult = await startPromise;
+        if (startResult._tag === "Failure") {
+          failure = startResult;
+        } else {
+          turnStartSucceeded = true;
+          if (isRemoteFalqMachine && draftId !== null) clearSelectedFalqMachineId(draftId);
         if (isSkillReloadCommand(trimmed)) {
           void refreshProviders({
             environmentId,
@@ -1955,6 +1996,7 @@ export function useComposerSend(input: ComposerSendInput) {
           if (submissionIntent === "background") handleNewThreadInActiveProject();
           else advanceToNextThread?.();
         }
+      }
       }
     }
 

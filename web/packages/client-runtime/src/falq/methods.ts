@@ -510,11 +510,21 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
     readonly cwd?: string | undefined;
     readonly rows?: number | undefined;
     readonly cols?: number | undefined;
-  }) => ({
-    cwd: input.cwd ?? store.thread(input.threadId)?.cwd ?? "",
-    ...(input.rows === undefined ? {} : { rows: input.rows }),
-    ...(input.cols === undefined ? {} : { cols: input.cols }),
-  });
+  }) => {
+    const thread = store.thread(input.threadId);
+    const machineId =
+      thread?.machine_id !== undefined &&
+      thread.machine_id !== "" &&
+      thread.machine_id !== "local"
+        ? thread.machine_id
+        : undefined;
+    return {
+      cwd: input.cwd ?? thread?.cwd ?? "",
+      ...(input.rows === undefined ? {} : { rows: input.rows }),
+      ...(input.cols === undefined ? {} : { cols: input.cols }),
+      ...(machineId === undefined ? {} : { machineId }),
+    };
+  };
   const notRunning = (input: { readonly threadId: string; readonly terminalId: string }) =>
     new TerminalNotRunningError({ threadId: input.threadId, terminalId: input.terminalId });
 
@@ -544,20 +554,23 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
           resume.afterSequence !== undefined &&
           resume.afterSequence >= store.sequence;
         if (canResume) {
-          return Effect.succeed(
-            listening<OrchestrationV2ThreadStreamItem>((emit) => {
-              const stop = model.listen({
-                emit: (item) => {
-                  // Skip the initial snapshot when resuming at the latest sequence.
-                  if (item.kind === "snapshot" && !emittedSync) return;
-                  emit(item);
-                },
-                textDeltas,
-              });
-              let emittedSync = true;
-              emit({ kind: "synchronized", eventLogId: store.epoch });
-              return stop;
-            }),
+          return openThread(threadId).pipe(
+            Effect.map(() =>
+              listening<OrchestrationV2ThreadStreamItem>((emit) => {
+                let emittedSync = false;
+                const stop = (store.model(threadId) ?? model).listen({
+                  emit: (item) => {
+                    // Skip the initial snapshot when resuming at the latest sequence.
+                    if (item.kind === "snapshot" && !emittedSync) return;
+                    emit(item);
+                  },
+                  textDeltas,
+                });
+                emittedSync = true;
+                emit({ kind: "synchronized", eventLogId: store.epoch });
+                return stop;
+              }),
+            ),
           );
         }
         return projection(threadId).pipe(

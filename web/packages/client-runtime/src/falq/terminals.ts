@@ -20,6 +20,7 @@ export interface FalqTerminalSize {
   readonly cwd: string;
   readonly rows?: number;
   readonly cols?: number;
+  readonly machineId?: string;
 }
 
 const SEPARATOR = "--";
@@ -64,6 +65,7 @@ interface TerminalProcess {
   readonly cwd: string;
   readonly rows: number;
   readonly cols: number;
+  readonly fromListing?: boolean;
 }
 const UNKNOWN_PROCESS: TerminalProcess = {
   pid: null,
@@ -200,6 +202,7 @@ export class FalqTerminals {
 
   /** Takes in Falq's listing, and reports the terminals whose process it tells news of. */
   listed(terminals: ReadonlyArray<FalqTerminal>): void {
+    const presentIds = new Set<string>();
     for (const item of terminals) {
       const {
         id,
@@ -215,6 +218,7 @@ export class FalqTerminals {
       } = item;
       const key = falqTerminalKey(id);
       if (key === null) continue;
+      presentIds.add(id);
       const before = this.#processes.get(id);
       const nextStatus: Status =
         status === "exited" ? "exited" : status === "error" ? "error" : "running";
@@ -228,6 +232,7 @@ export class FalqTerminals {
         cwd: cwd || before?.cwd || "",
         rows: rows > 0 ? rows : before?.rows ?? DEFAULT_ROWS,
         cols: cols > 0 ? cols : before?.cols ?? DEFAULT_COLS,
+        fromListing: true,
       };
       if (
         before !== undefined &&
@@ -238,12 +243,27 @@ export class FalqTerminals {
         before.exitCode === process.exitCode &&
         before.exitSignal === process.exitSignal
       ) {
+        if (!before.fromListing) this.#processes.set(id, process);
         continue;
       }
       this.#processes.set(id, process);
       const terminal = this.#open.get(id);
       if (terminal !== undefined) this.#emitActivity(terminal);
       this.#emitMetadata({ type: "upsert", terminal: this.summary(key, cwd) });
+    }
+    for (const [id, proc] of [...this.#processes]) {
+      if (presentIds.has(id)) continue;
+      // Avoid pruning a terminal just announced via WS `terminal_updated` on a racing/stale listing;
+      // mark it so a subsequent listing still missing it will prune it cleanly.
+      if (!proc.fromListing) {
+        this.#processes.set(id, { ...proc, fromListing: true });
+        continue;
+      }
+      this.#processes.delete(id);
+      const key = falqTerminalKey(id);
+      if (key !== null && !this.#open.has(id)) {
+        this.#emitMetadata({ type: "remove", ...key });
+      }
     }
   }
 
@@ -363,9 +383,18 @@ export class FalqTerminals {
     this.#emitMetadata({ type: "remove", ...key });
   }
 
-  /** The open terminals of a thread, for closing them all. */
+  /** The open and known server terminals of a thread, for closing them all. */
   ofThread(threadId: string): ReadonlyArray<FalqTerminalKey> {
-    return [...this.#open.values()].flatMap(({ key }) => (key.threadId === threadId ? [key] : []));
+    const keys = new Map<string, FalqTerminalKey>();
+    for (const [id, { key }] of this.#open) {
+      if (key.threadId === threadId) keys.set(id, key);
+    }
+    for (const id of this.#processes.keys()) {
+      if (keys.has(id)) continue;
+      const key = falqTerminalKey(id);
+      if (key !== null && key.threadId === threadId) keys.set(id, key);
+    }
+    return [...keys.values()];
   }
 
   summary(key: FalqTerminalKey, cwd: string): TerminalSummary {
@@ -422,9 +451,19 @@ export class FalqTerminals {
       this.#emitMetadata({ type: "upsert", terminal: this.summary(key, terminal.cwd) });
     };
     const socket = new FalqTerminalSocket(
-      { ...this.#options, id, cwd: size.cwd, rows, cols },
       {
-        onReady: () => {
+        ...this.#options,
+        id,
+        cwd: size.cwd,
+        rows,
+        cols,
+        ...(size.machineId === undefined ? {} : { machineId: size.machineId }),
+      },
+      {
+        onReady: (frame) => {
+          if (frame.rows !== terminal.rows || frame.cols !== terminal.cols) {
+            terminal.socket.resize(terminal.rows, terminal.cols);
+          }
           this.#emitMetadata({ type: "upsert", terminal: this.summary(key, terminal.cwd) });
         },
         onOutput: (data) => {

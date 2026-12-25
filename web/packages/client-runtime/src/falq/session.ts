@@ -384,7 +384,7 @@ function followThreads(context: {
       if (reading) return;
       reading = true;
       // A thread that has all its turns keeps those before the ones it reads again.
-      const isWhole = model.loaded && rest === null;
+      const isWhole = model.loaded && rest === null && !model.hasMoreHistory;
       return run(
         load(
           threadId,

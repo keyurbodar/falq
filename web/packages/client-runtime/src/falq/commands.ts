@@ -638,7 +638,11 @@ const forkThread = Effect.fnUntraced(function* (
       const cutIndex =
         turnId === undefined ? -1 : parentTurns.findIndex((candidate) => candidate.id === turnId);
       const copied = cutIndex >= 0 ? parentTurns.slice(0, cutIndex + 1) : parentTurns;
-      store.openModel(targetThreadId)?.seedForkTurns(copied);
+      const preservePagination = cutIndex < 0 && sourceModel.hasMoreHistory;
+      store.openModel(targetThreadId)?.seedForkTurns(copied, {
+        hasMoreHistory: preservePagination,
+        historyCursor: preservePagination ? sourceModel.historyCursor : null,
+      });
     }
   }
   const { thread } = yield* client
@@ -658,6 +662,16 @@ const forkThread = Effect.fnUntraced(function* (
   if (thread == null) return;
   if (!optimistic) store.setLineage([lineage]);
   store.setThread(thread);
+  if (optimistic) {
+    const childModel = store.model(targetThreadId);
+    if (childModel !== undefined) {
+      if (childModel.observed) {
+        store.reloadThread(targetThreadId);
+      } else {
+        store.dropModel(targetThreadId);
+      }
+    }
+  }
 });
 
 /** Hands what the fork found out back to the thread it came from. */
@@ -1034,6 +1048,10 @@ export function dispatchFalqCommand(
         );
     case "thread.pull-request.link":
       return Effect.gen(function* () {
+        const reviewTarget =
+          "reviewTarget" in command && typeof command.reviewTarget === "boolean"
+            ? command.reviewTarget
+            : undefined;
         const { links } = yield* client.linkThreadPr(command.threadId, {
           host: command.host,
           repository: command.repository,
@@ -1043,15 +1061,21 @@ export function dispatchFalqCommand(
           ...(command.repositoryWebUrl === undefined
             ? {}
             : { repository_web_url: command.repositoryWebUrl }),
+          ...(reviewTarget === undefined ? {} : { reviewTarget }),
         });
         store.setThreadPullRequests(command.threadId, links);
       });
     case "thread.pull-request.unlink":
       return Effect.gen(function* () {
+        const dismissStack =
+          "dismissStack" in command && typeof command.dismissStack === "boolean"
+            ? command.dismissStack
+            : undefined;
         const { links } = yield* client.unlinkThreadPr(command.threadId, {
           host: command.host,
           repository: command.repository,
           number: command.number,
+          ...(dismissStack === undefined ? {} : { dismissStack }),
         });
         store.setThreadPullRequests(command.threadId, links);
       });
@@ -1088,8 +1112,15 @@ export function dispatchFalqCommand(
         const row = yield* requireThread(context, command.threadId);
         store.setBranchPullRequest(row.cwd, command.branchPullRequest);
         if (command.linkedPullRequest !== undefined) {
+          let host = store.projectIdentity(store.projectOf(row).id)?.host || "github.com";
+          try {
+            const parsedHost = new URL(command.linkedPullRequest.url).host;
+            if (parsedHost !== "") host = parsedHost;
+          } catch {
+            // Fall back to project identity host when URL is not absolute.
+          }
           const { links } = yield* client.linkThreadPr(command.threadId, {
-            host: "github.com",
+            host,
             repository: command.linkedPullRequest.repository,
             number: command.linkedPullRequest.number,
             url: command.linkedPullRequest.url,

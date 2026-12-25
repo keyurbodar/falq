@@ -17,14 +17,16 @@ export function useReviewGuideWriter({
   environmentId,
   reference,
   title,
+  enabled = true,
 }: {
   environmentId: EnvironmentId;
   reference: PullRequestRef;
   title: string | null;
+  enabled?: boolean;
 }) {
   const m = useMessages();
   const query = useEnvironmentQuery(
-    pullRequestEnvironment.reviewGuide({ environmentId, input: reference }),
+    enabled ? pullRequestEnvironment.reviewGuide({ environmentId, input: reference }) : null,
   );
   const canWrite = useAtomValue(
     pullRequestEnvironment.generateReviewGuide.permissionAtom(environmentId),

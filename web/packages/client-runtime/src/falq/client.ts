@@ -291,10 +291,11 @@ export class FalqRequestCoalescer {
 
     const promise = start().then(
       (json) => {
-        if (this.#inflight.get(key)?.promise === promise) {
+        const stillActive = this.#inflight.get(key)?.promise === promise;
+        if (stillActive) {
           this.#inflight.delete(key);
         }
-        if (policy.ttlMs > 0) {
+        if (stillActive && policy.ttlMs > 0) {
           this.#setCached(key, {
             kind: "ok",
             path: pathname,
@@ -305,10 +306,12 @@ export class FalqRequestCoalescer {
         return json;
       },
       (error) => {
-        if (this.#inflight.get(key)?.promise === promise) {
+        const stillActive = this.#inflight.get(key)?.promise === promise;
+        if (stillActive) {
           this.#inflight.delete(key);
         }
         if (
+          stillActive &&
           policy.negative404TtlMs > 0 &&
           error instanceof FalqRequestError &&
           error.status === 404
@@ -1136,10 +1139,20 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
       readonly cwd: string;
       readonly title?: string;
       readonly body?: string;
+      readonly baseRef?: string;
       readonly base_ref?: string;
       readonly draft?: boolean;
-    }) =>
-      accepted(Wire.FalqGitPrCreateReply, git("pr/create"), { method: "POST", json: input }),
+    }) => {
+      const { base_ref, baseRef, ...rest } = input;
+      const resolvedBaseRef = baseRef ?? base_ref;
+      return accepted(Wire.FalqGitPrCreateReply, git("pr/create"), {
+        method: "POST",
+        json: {
+          ...rest,
+          ...(resolvedBaseRef === undefined ? {} : { baseRef: resolvedBaseRef }),
+        },
+      });
+    },
     gitPrResolve: (input: { readonly cwd: string; readonly reference: string }) =>
       accepted(Wire.FalqGitPrResolveReply, git("pr/resolve"), { method: "POST", json: input }),
     gitPrPrepareThread: (input: {

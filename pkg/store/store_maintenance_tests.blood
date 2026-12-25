@@ -1,0 +1,156 @@
+/// Tests for storage pragmas, pruning policies, database stats, and space reclamation.
+namespace store
+
+test "Store.open and ReaderPool.open apply performance pragmas cleanly" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-pragmas")?
+        defer { td.close() ?? () }
+        let path = "${td.path()}/falq.db"
+
+        let st = Store.open(path)?
+        defer Store.close(move st)
+
+        assert val_text(st.db.query("PRAGMA journal_mode")?.rows[0].vals[0]) == "wal"
+        assert val_int(st.db.query("PRAGMA synchronous")?.rows[0].vals[0]) == 1i64
+        assert val_int(st.db.query("PRAGMA cache_size")?.rows[0].vals[0]) == -32000i64
+        assert val_int(st.db.query("PRAGMA busy_timeout")?.rows[0].vals[0]) == 5000i64
+        assert val_int(st.db.query("PRAGMA wal_autocheckpoint")?.rows[0].vals[0]) == 1000i64
+
+        let rp = ReaderPool.open(path, 2u64)?
+        defer ReaderPool.close(move rp)
+        assert rp.len() == 2u64
+        assert rp.list_threads(10i64)?.is_empty()
+    }
+}
+
+test "prune_with_config respects retention windows and protects active turns and referenced blobs" {
+    provide { std.sys.Host } {
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+
+        let day = 86_400_000i64
+        let now = 100i64 * day
+        let old = now - 20i64 * day
+        let recent = now - 1i64 * day
+
+        // Terminal old turn, terminal recent turn, and active old turn
+        st.upsert_durable_turn(DurableTurnRow { id: "turn-old-done", thread_id: "t1", op_id: "op1", phase: "done", prompt: "a", created_at: old, updated_at: old })?
+        st.upsert_durable_turn(DurableTurnRow { id: "turn-new-done", thread_id: "t1", op_id: "op2", phase: "done", prompt: "b", created_at: recent, updated_at: recent })?
+        st.upsert_durable_turn(DurableTurnRow { id: "turn-old-run", thread_id: "t1", op_id: "op3", phase: "running", prompt: "c", created_at: old, updated_at: old })?
+
+        st.save_durable_step("turn-old-done", 1i64, "step1", "{}", "", old)?
+        st.save_durable_step("turn-old-done", 2i64, "step2", "{}", "", old)?
+        st.save_durable_step("turn-new-done", 1i64, "step1", "{}", "", recent)?
+        st.save_durable_step("turn-old-run", 1i64, "step1", "{}", "", old)?
+
+        // Traces (start_ns is nanoseconds)
+        st.insert_trace_span(TraceSpanRow { trace_id: "tr1", span_id: "sp-old", name: "old", thread_id: "t1", status: "ok", start_ns: old * 1_000_000i64, duration_ns: 10u64 })?
+        st.insert_trace_span(TraceSpanRow { trace_id: "tr2", span_id: "sp-new", name: "new", thread_id: "t1", status: "ok", start_ns: recent * 1_000_000i64, duration_ns: 10u64 })?
+
+        // File checkpoints
+        st.save_checkpoint(CheckpointRow { id: "cp-old", thread_id: "t1", turn_id: "turn-old-done", path: "/a", before_content: "x", created_at: old })?
+        st.save_checkpoint(CheckpointRow { id: "cp-new", thread_id: "t1", turn_id: "turn-new-done", path: "/b", before_content: "y", created_at: recent })?
+
+        // Workflow mail: old consumed, old unconsumed, recent consumed
+        st.send_workflow_mail("turn-old-done", "k", "1", old)?
+        let _ = st.recv_workflow_mail("turn-old-done", "k")?
+        st.send_workflow_mail("turn-old-run", "k", "2", old)?
+        st.send_workflow_mail("turn-new-done", "k", "3", recent)?
+        let _ = st.recv_workflow_mail("turn-new-done", "k")?
+
+        // Blobs: old unreferenced, old referenced, recent unreferenced
+        let b_old_unref = st.put_blob("text/plain", "old_unref.txt", std.bytes.of_str("old unref"), old)?
+        let b_old_ref = st.put_blob("text/plain", "old_ref.txt", std.bytes.of_str("old ref"), old)?
+        let b_new_unref = st.put_blob("text/plain", "new_unref.txt", std.bytes.of_str("new unref"), recent)?
+        let _ = st.append_turn_item(TurnItemRow {
+            id: "ti-ref",
+            thread_id: "t1",
+            turn_id: "turn-new-done",
+            kind: "user",
+            attachment_ids_json: "[\"${b_old_ref.id}\"]",
+            created_at: recent,
+        })?
+
+        let cfg = StorageConfig {
+            profile: "balanced",
+            retain_durable_steps_days: 7u64,
+            retain_traces_days: 3u64,
+            retain_file_checkpoints_days: 14u64,
+            retain_consumed_mail_days: 5u64,
+            retain_blobs_days: 10u64,
+        }
+        let report = st.prune_with_config(cfg, now)?
+        assert report.durable_steps_deleted == 2u64
+        assert report.traces_deleted == 1u64
+        assert report.file_checkpoints_deleted == 1u64
+        assert report.mail_deleted == 1u64
+        assert report.blobs_deleted == 1u64
+
+        // Active turn's step and recent terminal turn's step remain
+        assert st.get_durable_step("turn-old-done", 1i64)? == .None
+        assert st.get_durable_step("turn-new-done", 1i64)?.is_some()
+        assert st.get_durable_step("turn-old-run", 1i64)?.is_some()
+
+        // Referenced old blob and recent unreferenced blob remain; old unreferenced blob is gone
+        assert st.get_blob(b_old_unref.id)?.is_none()
+        assert st.get_blob(b_old_ref.id)?.is_some()
+        assert st.get_blob(b_new_unref.id)?.is_some()
+
+        // Unconsumed old mail remains
+        assert st.pending_workflow_mail("turn-old-run", "k")?.len() == 1u64
+
+        // Minimal profile (retain_durable_steps_days == 0) prunes even recent terminal turns immediately
+        let min_report = st.prune_with_config(StorageConfig.for_profile("minimal"), now)?
+        assert min_report.durable_steps_deleted == 1u64
+        assert min_report.traces_deleted == 1u64
+        assert st.get_durable_step("turn-new-done", 1i64)? == .None
+        assert st.get_durable_step("turn-old-run", 1i64)?.is_some()
+    }
+}
+
+test "database_storage_stats and reclaim_space report counts and reclaim freed pages" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-stats")?
+        defer { td.close() ?? () }
+        let path = "${td.path()}/falq.db"
+
+        let st = Store.open(path)?
+        defer Store.close(move st)
+
+        st.upsert_thread(ThreadRow {
+            id: "t1",
+            title: "Stats thread",
+            cwd: "/tmp",
+            model: "m",
+            harness: "adk",
+            machine_id: "local",
+            interaction_mode: "default",
+            runtime_mode: "auto",
+            status: "idle",
+            brief: "",
+            provider_session_ids_json: "{}",
+            created_at: 1i64,
+            updated_at: 1i64,
+        })?
+        let _ = st.append_turn_item(TurnItemRow { id: "i1", thread_id: "t1", turn_id: "turn1", kind: "user", content: "hi", created_at: 1i64 })?
+        let big: Vec<u8> = Vec.with_capacity(65536u64)
+        for i in 0u64..65536u64 {
+            big.push((i % 251u64).to_u8())
+        }
+        let meta = st.put_blob("application/octet-stream", "big.bin", big.view_of(), 1i64)?
+
+        let s1 = st.database_storage_stats()?
+        assert s1.page_size > 0i64
+        assert s1.page_count > 0i64
+        assert s1.total_bytes == s1.page_count * s1.page_size
+        assert s1.threads_count == 1i64
+        assert s1.turn_items_count == 1i64
+        assert s1.blobs_count == 1i64
+
+        st.delete_blob(meta.id)?
+        let s2 = st.reclaim_space()?
+        assert s2.blobs_count == 0i64
+        assert s2.freelist_count == 0i64
+        assert s2.total_bytes <= s1.total_bytes
+    }
+}

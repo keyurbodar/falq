@@ -94,6 +94,14 @@ pub fn Store.append_turn_item(mut s: Store, item: TurnItemRow) -> i64 needs { st
     if n > 0i64 { s.db.last_insert_rowid() } else { 0i64 }
 }
 
+/// One page of a thread's timeline fetched from the tail (newest first, returned oldest first).
+@derive(std.Json, Eq, Show)
+pub struct TurnItemsPage {
+    pub items: Vec<TurnItemRow> = []
+    pub has_more: bool = false
+    pub oldest_seq: i64 = 0i64
+}
+
 /// The first `limit` items of a thread after `after_seq`, oldest first. Pass the last `seq` to get the next page.
 /// A `limit` of 0 or less means the default.
 pub fn Store.list_turn_items(
@@ -110,23 +118,60 @@ pub fn Store.list_turn_items(
     )?)
 }
 
+/// Tail-first page of a thread's timeline: fetches the newest `limit` items (or items strictly before `before_seq`),
+/// returned in ascending `seq` order along with `has_more` and `oldest_seq`.
+pub fn Store.list_turn_items_tail(
+    mut s: Store,
+    thread_id: str,
+    limit: i64 = 80i64,
+    before_seq: i64 = 0i64,
+) -> TurnItemsPage needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lim: i64 = if limit <= 0i64 { 80i64 } else { limit }
+    let probe: i64 = lim + 1i64
+    let rs = if before_seq > 0i64 {
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), .Int(before_seq), .Int(probe)]
+        s.db.query_params(
+            "SELECT ${TURN_ITEM_COLUMNS} FROM turn_items WHERE thread_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?",
+            params.view_of(),
+        )?
+    } else {
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), .Int(probe)]
+        s.db.query_params(
+            "SELECT ${TURN_ITEM_COLUMNS} FROM turn_items WHERE thread_id = ? ORDER BY seq DESC LIMIT ?",
+            params.view_of(),
+        )?
+    }
+    let has_more = rs.rows.len().to_i64() > lim
+    let take_n: u64 = if has_more { lim.to_u64() } else { rs.rows.len() }
+    let items: Vec<TurnItemRow> = Vec.with_capacity(take_n)
+    for i in 0u64..take_n {
+        items.push(decode_turn_item(rs.rows[i].vals.view_of()))
+    }
+    items.reverse()
+    let oldest_seq = if items.is_empty() { 0i64 } else { items[0].seq }
+    TurnItemsPage { items: items, has_more: has_more, oldest_seq: oldest_seq }
+}
+
+priv fn decode_turn_item(vals: [bsqlite.OwnedVal]) -> TurnItemRow {
+    TurnItemRow {
+        seq: val_int(vals[0]),
+        id: val_text(vals[1]),
+        thread_id: val_text(vals[2]),
+        turn_id: val_text(vals[3]),
+        kind: val_text(vals[4]),
+        call_id: val_text(vals[5]),
+        name: val_text(vals[6]),
+        content: val_text(vals[7]),
+        meta_json: val_text(vals[8]),
+        attachment_ids_json: val_text(vals[9]),
+        created_at: val_int(vals[10]),
+    }
+}
+
 priv fn decode_turn_items(rs: bsqlite.RowSet) -> Vec<TurnItemRow> {
     let out: Vec<TurnItemRow> = Vec.with_capacity(rs.rows.len())
     for r in rs.rows {
-        let vals = r.vals.view_of()
-        out.push(TurnItemRow {
-            seq: val_int(vals[0]),
-            id: val_text(vals[1]),
-            thread_id: val_text(vals[2]),
-            turn_id: val_text(vals[3]),
-            kind: val_text(vals[4]),
-            call_id: val_text(vals[5]),
-            name: val_text(vals[6]),
-            content: val_text(vals[7]),
-            meta_json: val_text(vals[8]),
-            attachment_ids_json: val_text(vals[9]),
-            created_at: val_int(vals[10]),
-        })
+        out.push(decode_turn_item(r.vals.view_of()))
     }
     out
 }
@@ -241,4 +286,140 @@ pub fn Store.blob_reference_count(mut s: Store, blob_id: str) -> i64 needs { std
         params.view_of(),
     )?
     val_int(rs.rows[0].vals[0])
+}
+
+/// Bulk metadata lookup for blobs without reading the `data` column.
+pub fn Store.list_blob_metas(mut s: Store, ids: [str]) -> Vec<BlobMeta> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if ids.is_empty() {
+        return []
+    }
+    let out: Vec<BlobMeta> = []
+    let seen: Set<str> = Set.new()
+    let chunk_size: u64 = 200u64
+    let offset: u64 = 0u64
+    while offset < ids.len() {
+        let end = std.num.min(offset + chunk_size, ids.len())
+        let params: Vec<bsqlite.OwnedVal> = Vec.with_capacity(end - offset)
+        let placeholders: Vec<str> = Vec.with_capacity(end - offset)
+        for i in offset..end {
+            if !ids[i].is_empty() && seen.insert(ids[i].clone()) {
+                params.push(sql_text(ids[i]))
+                placeholders.push("?")
+            }
+        }
+        if !params.is_empty() {
+            let ph = std.text.join(placeholders, ", ")
+            let rs = s.db.query_params(
+                "SELECT id, mime_type, filename, size_bytes, created_at FROM blobs WHERE id IN (${ph})",
+                params.view_of(),
+            )?
+            for r in rs.rows {
+                let vals = r.vals.view_of()
+                out.push(BlobMeta {
+                    id: val_text(vals[0]),
+                    mime_type: val_text(vals[1]),
+                    filename: val_text(vals[2]),
+                    size_bytes: val_int(vals[3]),
+                    created_at: val_int(vals[4]),
+                })
+            }
+        }
+        offset = end
+    }
+    out
+}
+
+/// Conversation-only rewind: keeps everything through `keep_through_turn_id` on `thread_id` and removes later
+/// `turn_items`, `session_events`, `pending_requests`, and `durable_turns` in one transaction.
+/// Returns the number of deleted `turn_items`.
+pub fn Store.rewind_thread_after_turn(
+    mut s: Store,
+    thread_id: str,
+    keep_through_turn_id: str,
+) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.db.transaction_immediate { mut db =>
+        let key: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), sql_text(keep_through_turn_id)]
+        let ti_rs = db.query_params(
+            "SELECT COALESCE(MAX(seq), 0), COALESCE(MAX(created_at), 0) FROM turn_items WHERE thread_id = ? AND turn_id = ?",
+            key.view_of(),
+        )?
+        let max_seq = if ti_rs.rows.is_empty() { 0i64 } else { val_int(ti_rs.rows[0].vals[0]) }
+        let max_item_at = if ti_rs.rows.is_empty() { 0i64 } else { val_int(ti_rs.rows[0].vals[1]) }
+
+        let dt_rs = db.query_params(
+            "SELECT COALESCE(MAX(created_at), 0), COALESCE(MAX(rowid), 0) FROM durable_turns WHERE thread_id = ? AND id = ?",
+            key.view_of(),
+        )?
+        let turn_created_at = if dt_rs.rows.is_empty() { 0i64 } else { val_int(dt_rs.rows[0].vals[0]) }
+        let turn_rowid = if dt_rs.rows.is_empty() { 0i64 } else { val_int(dt_rs.rows[0].vals[1]) }
+
+        if max_seq <= 0i64 && turn_rowid <= 0i64 {
+            return 0u64
+        }
+
+        let cutoff_at = std.num.max(turn_created_at, max_item_at)
+
+        if max_seq > 0i64 {
+            let pr_ti: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), sql_text(keep_through_turn_id), sql_text(thread_id), .Int(max_seq)]
+            let _ = db.exec_params(
+                "DELETE FROM pending_requests WHERE thread_id = ? AND turn_id != ? AND turn_id IN (SELECT turn_id FROM turn_items WHERE thread_id = ? AND seq > ?)",
+                pr_ti.view_of(),
+            )?
+        }
+        if turn_rowid > 0i64 {
+            let pr_dt: Vec<bsqlite.OwnedVal> = [
+                sql_text(thread_id),
+                sql_text(keep_through_turn_id),
+                sql_text(thread_id),
+                sql_text(keep_through_turn_id),
+                .Int(turn_created_at),
+                .Int(turn_created_at),
+                .Int(turn_rowid),
+            ]
+            let _ = db.exec_params(
+                "DELETE FROM pending_requests WHERE thread_id = ? AND turn_id != ? AND turn_id IN (SELECT id FROM durable_turns WHERE thread_id = ? AND id != ? AND (created_at > ? OR (created_at = ? AND rowid > ?)))",
+                pr_dt.view_of(),
+            )?
+        }
+        if cutoff_at > 0i64 {
+            let pr_at: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), sql_text(keep_through_turn_id), .Int(cutoff_at)]
+            let _ = db.exec_params(
+                "DELETE FROM pending_requests WHERE thread_id = ? AND turn_id != ? AND created_at > ?",
+                pr_at.view_of(),
+            )?
+            let ev_at: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), .Int(cutoff_at)]
+            let _ = db.exec_params(
+                "DELETE FROM session_events WHERE thread_id = ? AND created_at > ?",
+                ev_at.view_of(),
+            )?
+        }
+
+        if turn_rowid > 0i64 {
+            let dt_del: Vec<bsqlite.OwnedVal> = [
+                sql_text(thread_id),
+                sql_text(keep_through_turn_id),
+                .Int(turn_created_at),
+                .Int(turn_created_at),
+                .Int(turn_rowid),
+            ]
+            let _ = db.exec_params(
+                "DELETE FROM durable_turns WHERE thread_id = ? AND id != ? AND (created_at > ? OR (created_at = ? AND rowid > ?))",
+                dt_del.view_of(),
+            )?
+        } else if cutoff_at > 0i64 {
+            let dt_del: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), sql_text(keep_through_turn_id), .Int(cutoff_at)]
+            let _ = db.exec_params(
+                "DELETE FROM durable_turns WHERE thread_id = ? AND id != ? AND created_at > ?",
+                dt_del.view_of(),
+            )?
+        }
+
+        let deleted_items: i64 = if max_seq > 0i64 {
+            let ti_del: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), .Int(max_seq)]
+            db.exec_params("DELETE FROM turn_items WHERE thread_id = ? AND seq > ?", ti_del.view_of())?
+        } else {
+            0i64
+        }
+        if deleted_items > 0i64 { deleted_items.to_u64() } else { 0u64 }
+    }?
 }

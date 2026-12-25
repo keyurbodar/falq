@@ -197,3 +197,103 @@ test "blob references count whole ids in items and events, never fragments or wi
         assert st.blob_reference_count("shared")? == 0i64
     }
 }
+
+test "list_turn_items_tail paginates newest first in ascending order with has_more and oldest_seq" {
+    provide { std.sys.Host } {
+        let st = timeline_store()?
+        defer Store.close(move st)
+        seed_turns(mut st)?
+
+        let empty = st.list_turn_items_tail("missing", 3i64, 0i64)?
+        assert empty.items.is_empty() && !empty.has_more && empty.oldest_seq == 0i64
+
+        let p1 = st.list_turn_items_tail("t", 3i64, 0i64)?
+        assert item_ids(p1.items) == "one:assistant two:user two:error"
+        assert p1.has_more
+        assert p1.oldest_seq == p1.items[0].seq
+
+        let p2 = st.list_turn_items_tail("t", 3i64, p1.oldest_seq)?
+        assert item_ids(p2.items) == "one:thinking one:tool_call one:tool_result"
+        assert p2.has_more
+        assert p2.oldest_seq == p2.items[0].seq
+
+        let p3 = st.list_turn_items_tail("t", 3i64, p2.oldest_seq)?
+        assert item_ids(p3.items) == "one:user"
+        assert !p3.has_more
+        assert p3.oldest_seq == p3.items[0].seq
+    }
+}
+
+test "list_blob_metas fetches metadata in bulk without touching blob payload" {
+    provide { std.sys.Host } {
+        let st = timeline_store()?
+        defer Store.close(move st)
+
+        let b1 = st.put_blob("image/png", "a.png", std.bytes.of_str("png-bytes"), 10i64)?
+        let b2 = st.put_blob("text/plain", "b.txt", std.bytes.of_str("hello world"), 20i64)?
+
+        assert st.list_blob_metas([])?.is_empty()
+        let metas = st.list_blob_metas([b1.id.clone(), "missing", b2.id.clone(), b1.id.clone()])?
+        assert metas.len() == 2u64
+        let saw_b1 = false
+        let saw_b2 = false
+        for m in metas {
+            if m.id == b1.id {
+                assert m.mime_type == "image/png" && m.filename == "a.png" && m.size_bytes == 9i64
+                saw_b1 = true
+            } else if m.id == b2.id {
+                assert m.mime_type == "text/plain" && m.filename == "b.txt" && m.size_bytes == 11i64
+                saw_b2 = true
+            }
+        }
+        assert saw_b1 && saw_b2
+    }
+}
+
+test "rewind_thread_after_turn deletes later items, events, pending requests, and durable turns" {
+    provide { std.sys.Host } {
+        let st = timeline_store()?
+        defer Store.close(move st)
+
+        st.upsert_durable_turn(DurableTurnRow { id: "one", thread_id: "t", op_id: "op1", phase: "done", prompt: "p1", created_at: 100i64, updated_at: 100i64 })?
+        st.upsert_durable_turn(DurableTurnRow { id: "two", thread_id: "t", op_id: "op2", phase: "done", prompt: "p2", created_at: 200i64, updated_at: 200i64 })?
+        st.upsert_durable_turn(DurableTurnRow { id: "other", thread_id: "u", op_id: "op1", phase: "done", prompt: "pu", created_at: 300i64, updated_at: 300i64 })?
+
+        let i1 = item("one", "user")
+        i1.created_at = 100i64
+        let i2 = item("one", "assistant")
+        i2.created_at = 105i64
+        let i3 = item("two", "user")
+        i3.created_at = 200i64
+        let i4 = item("two", "assistant")
+        i4.created_at = 205i64
+        let iu = item("other", "user")
+        iu.thread_id = "u"
+        iu.created_at = 300i64
+        for row in [i1, i2, i3, i4, iu] {
+            let _ = st.append_turn_item(row)?
+        }
+
+        st.append_event(EventRow { id: "e1", thread_id: "t", author: "user", text: "first", created_at: 100i64 })?
+        st.append_event(EventRow { id: "e2", thread_id: "t", author: "user", text: "second", created_at: 200i64 })?
+        st.append_event(EventRow { id: "eu", thread_id: "u", author: "user", text: "other", created_at: 300i64 })?
+
+        st.upsert_pending_request(PendingRequestRow { call_id: "c1", thread_id: "t", turn_id: "one", kind: "approval", payload_json: "{}", created_at: 101i64 })?
+        st.upsert_pending_request(PendingRequestRow { call_id: "c2", thread_id: "t", turn_id: "two", kind: "approval", payload_json: "{}", created_at: 201i64 })?
+        st.upsert_pending_request(PendingRequestRow { call_id: "cu", thread_id: "u", turn_id: "other", kind: "approval", payload_json: "{}", created_at: 301i64 })?
+
+        assert st.rewind_thread_after_turn("t", "unknown")? == 0u64
+        let deleted = st.rewind_thread_after_turn("t", "one")?
+        assert deleted == 2u64
+
+        assert item_ids(st.list_turn_items("t")?) == "one:user one:assistant"
+        assert st.list_turn_items("u")?.len() == 1u64
+        assert st.list_events("t", 10i64)?.len() == 1u64
+        assert st.list_events("u", 10i64)?.len() == 1u64
+        assert call_ids(st.list_pending_requests("t")?) == "c1"
+        assert call_ids(st.list_pending_requests("u")?) == "cu"
+        assert st.get_durable_turn("one")?.is_some()
+        assert st.get_durable_turn("two")?.is_none()
+        assert st.get_durable_turn("other")?.is_some()
+    }
+}

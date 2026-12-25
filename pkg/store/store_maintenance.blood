@@ -1,0 +1,148 @@
+/// Customizable SQLite storage pruning, database statistics, and space reclamation for [[Store]].
+namespace store
+
+priv const MS_PER_DAY: i64 = 86_400_000i64
+priv const NS_PER_MS: i64 = 1_000_000i64
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct PruneReport {
+    pub durable_steps_deleted: u64 = 0u64
+    pub traces_deleted: u64 = 0u64
+    pub file_checkpoints_deleted: u64 = 0u64
+    pub mail_deleted: u64 = 0u64
+    pub blobs_deleted: u64 = 0u64
+    pub reclaimed_bytes: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DbStorageStats {
+    pub page_count: i64 = 0i64
+    pub page_size: i64 = 0i64
+    pub freelist_count: i64 = 0i64
+    pub total_bytes: i64 = 0i64
+    pub reclaimable_bytes: i64 = 0i64
+    pub threads_count: i64 = 0i64
+    pub turn_items_count: i64 = 0i64
+    pub durable_steps_count: i64 = 0i64
+    pub blobs_count: i64 = 0i64
+    pub file_checkpoints_count: i64 = 0i64
+    pub trace_spans_count: i64 = 0i64
+}
+
+priv fn query_single_int(mut db: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query(sql)?
+    if rs.rows.is_empty() || rs.rows[0].vals.is_empty() { 0i64 } else { val_int(rs.rows[0].vals[0]) }
+}
+
+priv fn to_deleted_u64(n: i64) -> u64 {
+    if n > 0i64 { n.to_u64() } else { 0u64 }
+}
+
+/// Returns current page geometry and row counts across major tables.
+pub fn Store.database_storage_stats(mut s: Store) -> DbStorageStats needs { std.sys.Fs } fails { bsqlite.Error } {
+    let page_count = query_single_int(mut s.db, "PRAGMA page_count")?
+    let page_size = query_single_int(mut s.db, "PRAGMA page_size")?
+    let freelist_count = query_single_int(mut s.db, "PRAGMA freelist_count")?
+    DbStorageStats {
+        page_count: page_count,
+        page_size: page_size,
+        freelist_count: freelist_count,
+        total_bytes: page_count * page_size,
+        reclaimable_bytes: freelist_count * page_size,
+        threads_count: query_single_int(mut s.db, "SELECT COUNT(*) FROM threads")?,
+        turn_items_count: query_single_int(mut s.db, "SELECT COUNT(*) FROM turn_items")?,
+        durable_steps_count: query_single_int(mut s.db, "SELECT COUNT(*) FROM durable_steps")?,
+        blobs_count: query_single_int(mut s.db, "SELECT COUNT(*) FROM blobs")?,
+        file_checkpoints_count: query_single_int(mut s.db, "SELECT COUNT(*) FROM file_checkpoints")?,
+        trace_spans_count: query_single_int(mut s.db, "SELECT COUNT(*) FROM trace_spans")?,
+    }
+}
+
+/// Reclaims free pages and truncates the WAL, returning updated storage statistics.
+pub fn Store.reclaim_space(mut s: Store) -> DbStorageStats needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !exec_optional_pragma(mut s.db, "PRAGMA incremental_vacuum")? {
+        let _ = exec_optional_pragma(mut s.db, "VACUUM")?
+    }
+    let _ = exec_optional_pragma(mut s.db, "PRAGMA wal_checkpoint(TRUNCATE)")?
+    s.database_storage_stats()?
+}
+
+/// Applies retention rules from `config` as of `now_ms`, prunes expired rows and unreferenced blobs,
+/// and runs vacuum + WAL truncation to reclaim space.
+pub fn Store.prune_with_config(mut s: Store, config: StorageConfig, now_ms: i64) -> PruneReport needs { std.sys.Fs } fails { bsqlite.Error } {
+    let before_pages = query_single_int(mut s.db, "PRAGMA page_count")?
+    let page_size = query_single_int(mut s.db, "PRAGMA page_size")?
+    let before_bytes = before_pages * page_size
+
+    let steps_deleted: i64 = if config.retain_durable_steps_days == 0u64 {
+        s.db.exec_params(
+            "DELETE FROM durable_steps WHERE workflow_id IN (SELECT id FROM durable_turns WHERE phase IN ('done', 'failed', 'cancelled'))",
+            [],
+        )?
+    } else {
+        let cutoff_ms = now_ms - config.retain_durable_steps_days.to_i64() * MS_PER_DAY
+        let params: Vec<bsqlite.OwnedVal> = [.Int(cutoff_ms)]
+        s.db.exec_params(
+            "DELETE FROM durable_steps WHERE workflow_id IN (SELECT id FROM durable_turns WHERE phase IN ('done', 'failed', 'cancelled') AND MAX(updated_at, created_at) <= ?)",
+            params.view_of(),
+        )?
+    }
+
+    let traces_deleted: i64 = if config.retain_traces_days == 0u64 {
+        s.db.exec_params("DELETE FROM trace_spans", [])?
+    } else {
+        let cutoff_ns = (now_ms - config.retain_traces_days.to_i64() * MS_PER_DAY) * NS_PER_MS
+        let params: Vec<bsqlite.OwnedVal> = [.Int(cutoff_ns)]
+        s.db.exec_params("DELETE FROM trace_spans WHERE start_ns <= ?", params.view_of())?
+    }
+
+    let cp_cutoff_ms = now_ms - config.retain_file_checkpoints_days.to_i64() * MS_PER_DAY
+    let cp_params: Vec<bsqlite.OwnedVal> = [.Int(cp_cutoff_ms)]
+    let file_checkpoints_deleted = s.db.exec_params(
+        "DELETE FROM file_checkpoints WHERE created_at <= ?",
+        cp_params.view_of(),
+    )?
+
+    let mail_cutoff_ms = now_ms - config.retain_consumed_mail_days.to_i64() * MS_PER_DAY
+    let mail_params: Vec<bsqlite.OwnedVal> = [.Int(mail_cutoff_ms)]
+    let mail_deleted = s.db.exec_params(
+        "DELETE FROM workflow_mail WHERE consumed != 0 AND created_at <= ?",
+        mail_params.view_of(),
+    )?
+
+    let blob_cutoff_ms = now_ms - config.retain_blobs_days.to_i64() * MS_PER_DAY
+    let blob_params: Vec<bsqlite.OwnedVal> = [.Int(blob_cutoff_ms)]
+    let candidate_rs = s.db.query_params("SELECT id FROM blobs WHERE created_at <= ?", blob_params.view_of())?
+    let blobs_deleted: u64 = 0u64
+    for r in candidate_rs.rows {
+        let blob_id = val_text(r.vals[0])
+        if s.blob_reference_count(blob_id)? == 0i64 {
+            let del_p: Vec<bsqlite.OwnedVal> = [sql_text(blob_id)]
+            let n = s.db.exec_params("DELETE FROM blobs WHERE id = ?", del_p.view_of())?
+            if n > 0i64 {
+                blobs_deleted += n.to_u64()
+            }
+        }
+    }
+
+    if !exec_optional_pragma(mut s.db, "PRAGMA incremental_vacuum(200)")? {
+        let freelist = query_single_int(mut s.db, "PRAGMA freelist_count")?
+        if freelist > 0i64 {
+            let _ = exec_optional_pragma(mut s.db, "VACUUM")?
+        }
+    }
+    let _ = exec_optional_pragma(mut s.db, "PRAGMA wal_checkpoint(TRUNCATE)")?
+
+    let after_pages = query_single_int(mut s.db, "PRAGMA page_count")?
+    let after_bytes = after_pages * page_size
+    let reclaimed_bytes = std.num.max(before_bytes - after_bytes, 0i64)
+
+    PruneReport {
+        durable_steps_deleted: to_deleted_u64(steps_deleted),
+        traces_deleted: to_deleted_u64(traces_deleted),
+        file_checkpoints_deleted: to_deleted_u64(file_checkpoints_deleted),
+        mail_deleted: to_deleted_u64(mail_deleted),
+        blobs_deleted: blobs_deleted,
+        reclaimed_bytes: reclaimed_bytes,
+    }
+}

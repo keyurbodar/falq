@@ -1,0 +1,5 @@
+@layer falq-plugin {
+  .demo-ext {
+    color: rgb(1, 1, 1);
+  }
+}

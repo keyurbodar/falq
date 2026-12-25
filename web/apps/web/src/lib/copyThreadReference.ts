@@ -23,6 +23,7 @@ import { stackedThreadToast, toastManager } from "../components/ui/toast";
 import type { DiffPanelSelection } from "../diffPanelStore";
 import { type ClipboardTarget, writeTextToClipboard } from "../hooks/useCopyToClipboard";
 import type { MessageResolver } from "../i18n/messages";
+import { configuredHostedAppUrl } from "../hostedPairing";
 import { linkedThreadTitle } from "../linkedThreadSurface";
 import type { RightPanelSurface } from "../rightPanelStore";
 
@@ -187,6 +188,21 @@ function filePathCopyTarget(
   };
 }
 
+function resolveThreadReferenceOrigin(hostedAppUrl: string | undefined): string | undefined {
+  const explicit = hostedAppUrl?.trim();
+  if (explicit) return explicit;
+  if (
+    typeof window !== "undefined" &&
+    typeof window.location?.origin === "string" &&
+    window.location.origin.length > 0 &&
+    window.location.origin !== "null"
+  ) {
+    return window.location.origin;
+  }
+  const configured = configuredHostedAppUrl();
+  return configured.length > 0 ? configured : undefined;
+}
+
 /**
  * Resolves what `thread.copyReference` (Cmd/Ctrl+Shift+C) should copy.
  * An open right-panel surface with its own URL, path, commit, or thread takes priority;
@@ -196,6 +212,7 @@ export function resolveActiveReferenceCopyTarget(
   input: ResolveActiveReferenceCopyTargetInput,
   resolve: MessageResolver = mSource,
 ): ActiveReferenceCopyTarget | null {
+  const originUrl = resolveThreadReferenceOrigin(input.hostedAppUrl);
   const { activeSurface } = input;
   if (activeSurface !== null) {
     switch (activeSurface.kind) {
@@ -280,7 +297,7 @@ export function resolveActiveReferenceCopyTarget(
         if (input.panelEnvironmentId) {
           const ref = scopeThreadRef(input.panelEnvironmentId, activeSurface.threadId);
           return threadCopyTarget(
-            threadChipCopyTarget(ref, input.sideThreadTitle ?? "", input.hostedAppUrl, resolve),
+            threadChipCopyTarget(ref, input.sideThreadTitle ?? "", originUrl, resolve),
             resolve,
           );
         }
@@ -290,7 +307,7 @@ export function resolveActiveReferenceCopyTarget(
         const ref = scopeThreadRef(activeSurface.environmentId, activeSurface.threadId);
         const title = linkedThreadTitle(activeSurface, activeSurface.label);
         return threadCopyTarget(
-          threadChipCopyTarget(ref, title, input.hostedAppUrl, resolve),
+          threadChipCopyTarget(ref, title, originUrl, resolve),
           resolve,
         );
       }
@@ -312,7 +329,7 @@ export function resolveActiveReferenceCopyTarget(
       ...(input.thread.linkedPullRequestUrl === undefined
         ? {}
         : { linkedPullRequestUrl: input.thread.linkedPullRequestUrl }),
-      ...(input.hostedAppUrl === undefined ? {} : { hostedAppUrl: input.hostedAppUrl }),
+      ...(originUrl === undefined ? {} : { hostedAppUrl: originUrl }),
     },
     resolve,
   );

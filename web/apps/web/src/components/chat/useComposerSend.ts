@@ -1,6 +1,8 @@
+import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import { type M, useMessages, msg } from "gt-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { makeFalqClient } from "@t3tools/client-runtime/falq";
 
 import {
   isClearComposerCommand,
@@ -149,7 +151,12 @@ import {
   fileAttachmentCapabilityBlockReason,
 } from "./composerAttachmentFiles";
 import { useLinkedEnvironments } from "../../state/peerLinks";
+import {
+  clearSelectedFalqMachineId,
+  getSelectedFalqMachineId,
+} from "../../state/falqMachines";
 import { readEnvironmentScope, readPreparedConnection } from "../../state/session";
+import { askFalqBtw, parseFalqBtwCommand } from "../../lib/falqBtw";
 import { ensureWorktreeLayoutApproved } from "../../worktreeLayoutApproval";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import {
@@ -701,6 +708,79 @@ export function useComposerSend(input: ComposerSendInput) {
       );
       return true;
     };
+    const preparedFalqConnection = readPreparedConnection(environmentId);
+    const falqBtwCommand =
+      isServerThread &&
+      preparedFalqConnection?.transport === "falq" &&
+      sendCtx &&
+      !directAnnotation &&
+      !queuedRunEdit.isEditing
+        ? parseFalqBtwCommand(promptAtSend)
+        : null;
+    if (
+      falqBtwCommand !== null &&
+      falqBtwCommand.question.length > 0 &&
+      sendCtx &&
+      preparedFalqConnection?.transport === "falq" &&
+      sendCtx.images.length === 0 &&
+      sendCtx.files.length === 0 &&
+      sendCtx.terminalContexts.length === 0 &&
+      sendCtx.previewAnnotations.length === 0 &&
+      sendCtx.reviewComments.length === 0 &&
+      sendCtx.threadContexts.length === 0 &&
+      sendCtx.environmentContexts.length === 0
+    ) {
+      const token =
+        preparedFalqConnection.httpAuthorization?._tag === "Bearer"
+          ? preparedFalqConnection.httpAuthorization.token
+          : null;
+      const question = falqBtwCommand.question;
+      clearComposerDraftContent(composerDraftTarget);
+      writeToEditor("");
+      const pendingToastId = toastManager.add(
+        stackedThreadToast({
+          type: "info",
+          title: m(msg("Asking aside…")),
+          description: question,
+        }),
+      );
+      sendInFlightRef.current = true;
+      try {
+        const reply = await askFalqBtw({
+          httpBaseUrl: preparedFalqConnection.httpBaseUrl,
+          token,
+          threadId: activeThread.id,
+          question,
+          model: sendCtx.selectedModelSelection?.model,
+        });
+        toastManager.close(pendingToastId);
+        toastManager.add(
+          stackedThreadToast({
+            type: "success",
+            title: m(msg("Aside answer")),
+            description: reply.answer || m(msg("Done.")),
+            timeout: 15_000,
+          }),
+        );
+      } catch (error) {
+        toastManager.close(pendingToastId);
+        const currentDraft = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
+        if (!currentDraft?.prompt.trim()) {
+          setComposerDraftPrompt(composerDraftTarget, promptAtSend);
+          writeToEditor(promptAtSend);
+        }
+        toastManager.add(
+          stackedThreadToast({
+            type: "error",
+            title: m(msg("Aside request failed")),
+            description: thrownErrorMessage(error, m) ?? m(msg("An error occurred.")),
+          }),
+        );
+      } finally {
+        sendInFlightRef.current = false;
+      }
+      return;
+    }
     if (onSideChat && sendCtx && sideChatCommand && sideChatDisabledReason === null) {
       const replyTo =
         useComposerDraftStore.getState().getComposerDraft(composerDraftTarget)?.replyTo ?? null;
@@ -1718,6 +1798,46 @@ export function useComposerSend(input: ComposerSendInput) {
         baseBranchForWorktree === undefined && !sendQueuesBehindSetup && isCurrentRouteThread()
           ? beginWorktreeSetup({ environmentId, threadId: threadIdForSend }, true)
           : undefined;
+      const selectedFalqMachineId =
+        isLocalDraftThread && draftId !== null ? getSelectedFalqMachineId(draftId) : null;
+      if (
+        selectedFalqMachineId !== null &&
+        preparedFalqConnection?.transport === "falq" &&
+        activeProject !== null
+      ) {
+        const token =
+          preparedFalqConnection.httpAuthorization?._tag === "Bearer"
+            ? preparedFalqConnection.httpAuthorization.token
+            : null;
+        const nowMs = Date.now();
+        await Effect.runPromise(
+          makeFalqClient({
+            httpBaseUrl: preparedFalqConnection.httpBaseUrl,
+            token,
+          }).createThread({
+            id: threadIdForSend,
+            title,
+            cwd: activeProject.workspaceRoot,
+            model: ctxSelectedModelSelection.model,
+            harness: String(ctxSelectedModelSelection.instanceId),
+            machine_id: selectedFalqMachineId,
+            interaction_mode: DEFAULT_INTERACTION_MODE,
+            runtime_mode: runtimeMode,
+            status: "idle",
+            brief: "",
+            provider_session_ids_json: "{}",
+            created_at: nowMs,
+            updated_at: nowMs,
+            pinned: false,
+            archived: false,
+            settled: false,
+            snoozed_until_ms: 0,
+            unread: false,
+            tags_json: "[]",
+          }),
+        ).catch(() => undefined);
+        if (draftId !== null) clearSelectedFalqMachineId(draftId);
+      }
       const launch = startThreadTurn({
         environmentId,
         input: {

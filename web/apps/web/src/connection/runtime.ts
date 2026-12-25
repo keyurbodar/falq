@@ -19,6 +19,7 @@ import { isLocalEnvironmentDisabled } from "../localEnvironment";
 
 import * as Runtime from "../lib/runtime";
 import { observeExtensionEvents } from "../plugins/extensionEvents";
+import { observeFalqMachineEvents } from "../state/falqMachines";
 import * as BackgroundActivityReporter from "../lib/backgroundActivityReporter";
 import * as ConnectionPlatform from "./platform";
 
@@ -29,6 +30,7 @@ type FalqSocket = ReturnType<NonNullable<FalqTransportOptions["webSocket"]>>;
 const openFalqSocket = (url: string, protocols: ReadonlyArray<string>): FalqSocket => {
   const socket = new WebSocket(url, [...protocols]);
   observeExtensionEvents(socket);
+  observeFalqMachineEvents(socket);
   return socket as unknown as FalqSocket;
 };
 

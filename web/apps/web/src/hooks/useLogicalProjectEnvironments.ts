@@ -3,6 +3,7 @@ import { isScratchProject } from "@t3tools/client-runtime/state/projects";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import { resolveEnvironmentMachineKind } from "@t3tools/contracts/server";
+import * as Option from "effect/Option";
 
 import type { EnvironmentOption } from "../components/BranchToolbar.logic";
 import {
@@ -11,6 +12,12 @@ import {
 } from "@t3tools/client-runtime/state/project-grouping";
 import { useProjects } from "../state/entities";
 import { useEnvironments, usePrimaryEnvironmentId } from "../state/environments";
+import {
+  projectFalqMachineEnvironments,
+  useFalqMachinePins,
+  useFalqMachines,
+} from "../state/falqMachines";
+import { usePreparedConnection } from "../state/session";
 import { useClientSettings } from "./useSettings";
 
 export function useLogicalProjectEnvironments(
@@ -21,6 +28,11 @@ export function useLogicalProjectEnvironments(
   const allProjects = useProjects();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const projectGroupingSettings = useClientSettings(selectProjectGroupingSettings);
+  const falqMachines = useFalqMachines();
+  const falqMachinePins = useFalqMachinePins();
+  const preparedConnection = usePreparedConnection(activeProject?.environmentId ?? null);
+  const isFalqTransport =
+    Option.isSome(preparedConnection) && preparedConnection.value.transport === "falq";
 
   if (!activeProject) return [];
   const environmentById = new Map(
@@ -64,6 +76,15 @@ export function useLogicalProjectEnvironments(
       seen.add(p.environmentId);
       pushEnvironment(p.environmentId, p.id);
     }
+  }
+  if (isFalqTransport && falqMachines.length > 0) {
+    envs.push(
+      ...projectFalqMachineEnvironments({
+        machines: falqMachines,
+        pinnedIds: falqMachinePins,
+        projectId: activeProject.id,
+      }),
+    );
   }
   envs.sort((a, b) => {
     const aPinned = a.pinned === true;

@@ -1,5 +1,3 @@
-import { DEFAULT_HOSTED_APP_URL } from "@t3tools/shared/connectAuth";
-
 export interface HostedPairingRequest {
   readonly host: string;
   readonly token: string;
@@ -8,9 +6,18 @@ export interface HostedPairingRequest {
 
 export type HostedAppChannel = "latest" | "nightly";
 
-export function configuredHostedAppUrl(): string {
-  return import.meta.env.VITE_HOSTED_APP_URL?.trim() || DEFAULT_HOSTED_APP_URL;
+function currentWindowOrigin(): string {
+  if (typeof window === "undefined" || !window.location?.origin) {
+    return "";
+  }
+  return window.location.origin === "null" ? "" : window.location.origin;
 }
+
+export function getHostedAppUrl(): string {
+  return import.meta.env.VITE_HOSTED_APP_URL?.trim() || currentWindowOrigin();
+}
+
+export const configuredHostedAppUrl = getHostedAppUrl;
 
 function configuredBackendUrl(): string {
   return import.meta.env.VITE_HTTP_URL?.trim() || import.meta.env.VITE_WS_URL?.trim() || "";
@@ -42,6 +49,11 @@ export function isHostedStaticApp(url?: URL): boolean {
     return false;
   }
 
-  const hostedOrigin = originFromUrl(configuredHostedAppUrl());
+  const explicitHostedUrl = import.meta.env.VITE_HOSTED_APP_URL?.trim();
+  if (!explicitHostedUrl) {
+    return false;
+  }
+
+  const hostedOrigin = originFromUrl(explicitHostedUrl);
   return hostedOrigin !== null && (url ?? new URL(window.location.href)).origin === hostedOrigin;
 }

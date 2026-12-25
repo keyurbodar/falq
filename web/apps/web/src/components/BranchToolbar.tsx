@@ -40,6 +40,7 @@ import {
 } from "../hooks/useEnvironmentPin";
 import { useOrderWhileOpen } from "../hooks/useOrderWhileOpen";
 import { shortcutLabelForCommand } from "../keybindings";
+import { useSelectedFalqMachineEnvironmentId } from "../state/falqMachines";
 import { primaryServerKeybindingsAtom } from "../state/server";
 import { EnvironmentMachineIcon } from "./EnvironmentMachineIcon";
 import { ProjectPinButton } from "./ProjectPinButton";
@@ -818,6 +819,8 @@ export const BranchToolbar = memo(function BranchToolbar({
     ],
   );
 
+  const selectedFalqMachineEnvId = useSelectedFalqMachineEnvironmentId(draftId ?? null);
+  const displayedEnvironmentId = selectedFalqMachineEnvId ?? environmentId;
   const cloneTargets = useAddProjectTargets(activeProject, availableEnvironments);
   const addTargets = machineLocked ? [] : cloneTargets;
   const onAddToMachine = (targetEnvironmentId: EnvironmentId | null) =>
@@ -827,7 +830,7 @@ export const BranchToolbar = memo(function BranchToolbar({
   const showEnvironmentPicker =
     !machineLocked && hasMultipleEnvironments && onEnvironmentChange !== undefined;
   const activeEnvironmentOption =
-    availableEnvironments?.find((env) => env.environmentId === environmentId) ?? null;
+    availableEnvironments?.find((env) => env.environmentId === displayedEnvironmentId) ?? null;
   // Started threads get no handler but still show which machine they run on,
   // matching the strip visibility ChatView computes from the same inputs.
   const showEnvironmentIndicator = shouldShowEnvironmentIndicator({
@@ -855,7 +858,7 @@ export const BranchToolbar = memo(function BranchToolbar({
     onAutoEnvironment,
     envLocked,
     envModeLocked,
-    environmentId,
+    environmentId: displayedEnvironmentId,
     availableEnvironments,
     showEnvironmentPicker,
     showEnvironmentIndicator,
@@ -941,7 +944,7 @@ export const BranchToolbar = memo(function BranchToolbar({
                 autoEnvironmentLabel={autoEnvironmentLabel}
                 onAutoEnvironment={onAutoEnvironment}
                 envLocked={machineLocked}
-                environmentId={environmentId}
+                environmentId={displayedEnvironmentId}
                 availableEnvironments={availableEnvironments}
                 {...(showEnvironmentPicker ? { onEnvironmentChange } : {})}
                 {...(addTargets.length > 0 ? { onAddToMachine: () => onAddToMachine(null) } : {})}

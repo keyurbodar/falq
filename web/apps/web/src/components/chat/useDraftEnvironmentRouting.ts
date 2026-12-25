@@ -45,6 +45,11 @@ import { vcsEnvironment } from "../../state/vcs";
 import { readInitialBranchRefs } from "../../state/queries";
 import { resolveDefaultWorktreeBaseBranch } from "../BranchToolbar.logic";
 import { seedDraftModelSelection } from "../../lib/seedDraftModelSelection";
+import {
+  falqMachineIdFromEnvironmentId,
+  isFalqMachineEnvironmentId,
+  setSelectedFalqMachineId,
+} from "../../state/falqMachines";
 import { draftFanoutSelectionsAtom } from "./chatViewSend";
 
 interface DraftEnvironmentRoutingInput {
@@ -514,6 +519,12 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
     if (envLocked || !draftId || sendInFlightRef.current) return;
     const originalDraft = getDraftSession(draftId);
     if (!originalDraft || originalDraft.promotedTo) return;
+    if (isFalqMachineEnvironmentId(nextEnvironmentId)) {
+      const machineId = falqMachineIdFromEnvironmentId(nextEnvironmentId);
+      setSelectedFalqMachineId(draftId, machineId);
+      return;
+    }
+    setSelectedFalqMachineId(draftId, null);
     const target = logicalProjectEnvironments.find(
       (env) => env.environmentId === nextEnvironmentId,
     );

@@ -1025,6 +1025,8 @@ const NO_INTENT_PREFETCH = {
   onPointerEnter: undefined,
   onPointerLeave: undefined,
   onPointerDown: undefined,
+  onFocus: undefined,
+  onBlur: undefined,
 } as const;
 
 export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowProps) {
@@ -1959,6 +1961,8 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               onPointerEnter={intentPrefetch.onPointerEnter}
               onPointerLeave={intentPrefetch.onPointerLeave}
               onPointerDown={intentPrefetch.onPointerDown}
+              onFocus={intentPrefetch.onFocus}
+              onBlur={intentPrefetch.onBlur}
               onDoubleClick={handleDoubleClick}
               onKeyDown={handleKeyDown}
               onContextMenu={handleContextMenu}
@@ -2185,6 +2189,8 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             onPointerEnter={intentPrefetch.onPointerEnter}
             onPointerLeave={intentPrefetch.onPointerLeave}
             onPointerDown={intentPrefetch.onPointerDown}
+            onFocus={intentPrefetch.onFocus}
+            onBlur={intentPrefetch.onBlur}
             onDoubleClick={handleDoubleClick}
             onKeyDown={handleKeyDown}
             onContextMenu={handleContextMenu}

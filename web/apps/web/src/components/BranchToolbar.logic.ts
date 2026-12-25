@@ -25,6 +25,7 @@ export interface EnvironmentOption {
   isPrimary: boolean;
   pinned?: boolean;
   machine: EnvironmentMachineKind;
+  status?: "online" | "offline";
 }
 
 /** "Add to another machine" stays muted until hovered: easy to find, quieter than the machines. */

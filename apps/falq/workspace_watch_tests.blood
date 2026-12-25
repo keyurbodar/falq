@@ -471,3 +471,222 @@ level = "own"
         assert found[2].path == "${more}/path-guard.lua"
     }
 }
+
+/// A repository in `dir` with one commit on `main`.
+priv fn seed_repo(dir: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let _ = git_in(dir, ["init", "-q", "-b", "main"])?
+    std.sys.write_text("${dir}/a.txt", "one\n")?
+    let _ = git_in(dir, ["add", "a.txt"])?
+    let _ = git_in(dir, ["commit", "-q", "-m", "first"])?
+}
+
+test "vcs_watch_targets names the git directory of a repository or a worktree, and the workspace itself without one" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-vcs-targets")?
+        defer { td.close() ?? () }
+        let top = td.path()
+        let repo = "${top}/repo"
+        seed_repo(repo)?
+        assert vcs_watch_targets(repo) == ["${repo}/.git", "${repo}/.git/refs/heads"]
+        std.sys.Fs.make_dir_all("${repo}/.git/reftable")?
+        assert vcs_watch_targets(repo) == ["${repo}/.git", "${repo}/.git/refs/heads", "${repo}/.git/reftable"]
+
+        // Git writes an absolute path; a relative one starts at the worktree.
+        let _ = git_in(repo, ["worktree", "add", "-q", "-b", "side", "${top}/wt"])?
+        let made = vcs_watch_targets("${top}/wt")
+        assert made.len() == 1u64 && made[0].ends_with("/repo/.git/worktrees/wt")
+        std.sys.write_text("${top}/wt/.git", "gitdir: ../repo/.git/worktrees/wt\n")?
+        assert vcs_watch_targets("${top}/wt") == ["${repo}/.git/worktrees/wt"]
+
+        let plain = "${top}/plain"
+        std.sys.Fs.make_dir_all(plain)?
+        assert vcs_watch_targets(plain) == [plain.clone()]
+        for text in ["", "gitdir:\n", "gitdir: /nonexistent-falq-git\n", "nonsense"] {
+            std.sys.write_text("${plain}/.git", text)?
+            assert vcs_watch_targets(plain) == [plain.clone()]
+        }
+        assert vcs_watch_targets("").is_empty()
+    }
+}
+
+test "the git watcher does not descend: it holds one watch per target, and none for objects" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-vcs-flat")?
+        defer { td.close() ?? () }
+        let repo = "${td.path()}/repo"
+        let plain = "${td.path()}/plain"
+        seed_repo(repo)?
+        let _ = git_in(repo, ["branch", "topic/nested"])?
+        std.sys.Fs.make_dir_all("${plain}/src/deep")?
+        let w = watch.Watch.open(watch.Config { ignore: vcs_watch_ignores(), coalesce_ms: 0u64, gitignore: false })?
+        defer { w.close() }
+        for dir in vcs_watch_targets(repo) {
+            assert w.attach(dir) is .Some(_)
+        }
+        assert w.count() == 2u64
+        assert w.attach(plain) is .Some(_) && w.count() == 3u64
+    }
+}
+
+test "vcs_status_fingerprint follows branch, commit and changed files, and a scan reports each state once" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-vcs-print")?
+        defer { td.close() ?? () }
+        let plain = "${td.path()}/plain"
+        std.sys.Fs.make_dir_all(plain)?
+        assert vcs_status_fingerprint(plain) is .None
+        let dir = "${td.path()}/repo"
+        seed_repo(dir)?
+        let first = git_in(dir, ["rev-parse", "HEAD"])?
+        assert vcs_status_fingerprint(dir) == .Some("main|${first}|0")
+
+        let root = VcsRoot { cwd: dir.clone(), project_id: "p", last: "main|${first}|0" }
+        assert scan_vcs_root(mut root) is .None
+
+        let _ = git_in(dir, ["switch", "-q", "-c", "topic/x"])?
+        assert vcs_status_fingerprint(dir) == .Some("topic/x|${first}|0")
+        assert scan_vcs_root(mut root) == .Some(VcsStatusEvent { project_id: "p", cwd: dir.clone(), branch: "topic/x", head_oid: first.clone(), changed_files: 0u64 })
+        assert scan_vcs_root(mut root) is .None
+
+        std.sys.write_text("${dir}/a.txt", "one\ntwo\n")?
+        assert vcs_status_fingerprint(dir) == .Some("topic/x|${first}|1")
+        assert scan_vcs_root(mut root) is .Some(dirty) && dirty.changed_files == 1u64
+        // Another edit of the same file is the same status.
+        std.sys.write_text("${dir}/a.txt", "one\ntwo\nthree\n")?
+        assert scan_vcs_root(mut root) is .None
+
+        let _ = git_in(dir, ["commit", "-q", "-a", "-m", "second"])?
+        let second = git_in(dir, ["rev-parse", "HEAD"])?
+        assert second != first && vcs_status_fingerprint(dir) == .Some("topic/x|${second}|0")
+        assert scan_vcs_root(mut root) is .Some(done) && done.head_oid == second && done.changed_files == 0u64
+        assert scan_vcs_root(mut root) is .None
+
+        // An unreadable repository is not a missing one, and is not tried forever.
+        std.sys.Fs.rename("${dir}/.git/HEAD", "${dir}/.git/HEAD.gone")?
+        mark_vcs_changed(mut root)
+        for i in 1u64..=VCS_MAX_RETRIES {
+            assert scan_vcs_root(mut root) is .None && root.dirty == (i < VCS_MAX_RETRIES)
+        }
+        std.sys.Fs.remove_tree("${dir}/.git")?
+        assert scan_vcs_root(mut root) == .Some(VcsStatusEvent { project_id: "p", cwd: dir.clone() })
+        assert scan_vcs_root(mut root) is .None
+        assert std.json.encode(VcsStatusEvent { project_id: "p", cwd: "/w" })
+            == "{\"type\":\"vcs_status_changed\",\"project_id\":\"p\",\"cwd\":\"/w\",\"branch\":\"\",\"head_oid\":\"\",\"changed_files\":0}"
+    }
+}
+
+test "VcsRoot scans for its own git directory's files, not for lock files or the workspace's" {
+    let root = VcsRoot { cwd: "/w", project_id: "p", attached: [VcsAttachment { path: "/w", root_id: 1u32 }] }
+    for path in ["/w/a.txt", "/w/.git/HEAD", "/w/.gitignore"] {
+        note_git_event(mut root, watch.Event { path: path.clone(), kind: .Update })
+        assert !root.dirty
+    }
+    note_git_event(mut root, watch.Event { path: "/w/.git", kind: .Create })
+    assert root.dirty
+
+    root.dirty = false
+    root.attached = [VcsAttachment { path: "/w/.git", root_id: 2u32 }, VcsAttachment { path: "/w/.git/refs/heads", root_id: 3u32 }]
+    for path in ["/w/.git/index.lock", "/w/.git/refs/heads/main.lock", "/w/.git/objects/ab", "/other/.git/HEAD"] {
+        note_git_event(mut root, watch.Event { path: path.clone(), kind: .Create })
+        assert !root.dirty
+    }
+    for path in ["/w/.git/HEAD", "/w/.git/index", "/w/.git/refs/heads/main"] {
+        root.dirty = false
+        note_git_event(mut root, watch.Event { path: path.clone(), kind: .Create })
+        assert root.dirty
+    }
+    // A removed directory is watched anew once it is back.
+    note_git_event(mut root, watch.Event { path: "/w/.git/refs/heads", kind: .Delete })
+    assert root.attached.len() == 1u64
+}
+
+/// The `vcs_status_changed` events of `topic`.
+priv fn vcs_events(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>, topic: str) -> Vec<str> {
+    let caught = std.sync.Shared.with_mutex<agent.EventHubState, agent.Catchup>(hub, { mut st => st.catch_up(topic, 0u64, "") })
+    [f.data.clone() for f in caught.frames if f.event == "vcs_status_changed"]
+}
+
+/// Polls for up to eight seconds until the newest event of `topic` holds `needle`.
+priv fn await_vcs(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>, topic: str, needle: str) -> bool needs { std.sys.Clock } {
+    for _ in 0u64..400u64 {
+        let seen = vcs_events(hub, topic)
+        if !seen.is_empty() && seen[seen.len() - 1u64].contains(needle) {
+            return true
+        }
+        std.sys.Clock.sleep(std.time.millis(20i64))
+    }
+    false
+}
+
+test "run_multi_project_watch_cached pushes vcs_status_changed for outside git commands in a repository, a worktree and a new repository" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+        let td = std.r#test.TempDir.with_prefix("falq-vcs-live")?
+        defer { td.close() ?? () }
+        let repo = "${td.path()}/repo"
+        let wt = "${td.path()}/wt"
+        let plain = "${td.path()}/plain"
+        seed_repo(repo)?
+        let _ = git_in(repo, ["worktree", "add", "-q", "-b", "side", wt.clone()])?
+        std.sys.Fs.make_dir_all(plain)?
+        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        save_project(shared, "repo", repo)?
+        save_project(shared, "wt", wt)?
+        save_project(shared, "plain", plain)?
+        let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("w-vcs")?)
+        defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer { std.sync.Shared.release_atomic<bool>(move stop) }
+        let cache = PromptDiscoveryCache.new()
+        defer { PromptDiscoveryCache.release(move cache) }
+        let ready = std.sync.Shared.new_atomic<bool>(false)
+        defer { std.sync.Shared.release_atomic<bool>(move ready) }
+
+        let (start, switched, edited, committed, side, born, reborn, last) = scope {
+            let t = fork { run_multi_project_watch_cached(shared, "", hub, stop, cache, .Some(ready.share())) }
+            // The status at the start is no change.
+            let start = await_ready(ready) && vcs_events(hub, agent.APP_EVENTS_TOPIC).is_empty()
+            let switched = (try git_in(repo, ["switch", "-q", "-c", "topic"])).is_ok() && await_vcs(hub, "workspace:repo", "\"branch\":\"topic\"")
+            let edited = put_text("${repo}/a.txt", "edited\n") && await_vcs(hub, "workspace:repo", "\"changed_files\":1")
+            let committed = (try git_in(repo, ["commit", "-q", "-a", "-m", "second"])).is_ok()
+                && await_vcs(hub, "workspace:repo", "\"changed_files\":0")
+                && (try git_in(repo, ["commit", "-q", "--allow-empty", "-m", "third"])) is .Ok(_)
+                && (try git_in(repo, ["rev-parse", "HEAD"])) is .Ok(head) && await_vcs(hub, "workspace:repo", head)
+            let side = (try git_in(wt, ["switch", "-q", "-c", "side2"])).is_ok() && await_vcs(hub, "workspace:wt", "\"branch\":\"side2\"")
+            let born = (try git_in(plain, ["init", "-q", "-b", "fresh"])).is_ok() && await_vcs(hub, "workspace:plain", "\"branch\":\"fresh\"")
+            // A repository made again in the same place is followed too.
+            let reborn = (try std.sys.Fs.remove_tree("${plain}/.git")).is_ok() && await_vcs(hub, "workspace:plain", "\"branch\":\"\"")
+                && (try git_in(plain, ["init", "-q", "-b", "again"])).is_ok() && await_vcs(hub, "workspace:plain", "\"branch\":\"again\"")
+                && (try git_in(plain, ["switch", "-q", "-c", "later"])).is_ok() && await_vcs(hub, "workspace:plain", "\"branch\":\"later\"")
+            // Commands that leave the status alone publish nothing, so only the switch after them does.
+            let last = (try git_in(repo, ["status"])).is_ok() && (try git_in(repo, ["branch", "unused"])).is_ok()
+                && (try git_in(repo, ["switch", "-q", "-c", "last"])).is_ok() && await_vcs(hub, "workspace:repo", "\"branch\":\"last\"")
+            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop, { a => a.store(true, std.sync.Ordering.Release) })
+            std.tasks.Task.join_ok(move t)
+            (start, switched, edited, committed, side, born, reborn, last)
+        }
+        assert start
+        assert switched
+        assert edited
+        assert committed
+        assert side
+        assert born
+        assert reborn
+        assert last
+        let all: Vec<str> = []
+        for id in ["repo", "wt", "plain"] {
+            let own = vcs_events(hub, "workspace:${id}")
+            for i in 0u64..own.len() {
+                assert own[i].contains("\"project_id\":\"${id}\"")
+                assert i == 0u64 || own[i] != own[i - 1u64]
+            }
+            all.append_move(own)
+        }
+        assert vcs_events(hub, agent.APP_EVENTS_TOPIC).len() == all.len()
+        // The recursive watcher still says nothing about `.git`.
+        let app = std.sync.Shared.with_mutex<agent.EventHubState, agent.Catchup>(hub, { mut st => st.catch_up(agent.APP_EVENTS_TOPIC, 0u64, "") })
+        assert app.frames.any { f => f.event == "workspace_changed" }
+        assert !app.frames.any { f => f.event == "workspace_changed" && f.data.contains("/.git") }
+    }
+}

@@ -1,5 +1,6 @@
 /// Live recursive workspace watcher (`pkg/watch`) publishing coalesced file-change frames to
-/// `workspace:<id>` and `app:events` over SSE and WebSocket, and the prompt discovery cache it invalidates.
+/// `workspace:<id>` and `app:events` over SSE and WebSocket, the Git status changes it pushes there, and the prompt
+/// discovery cache it invalidates.
 namespace falq
 
 /// File events published per batch; past it, each affected workspace gets one `rescan` event instead.
@@ -368,11 +369,305 @@ priv fn plan_batch(batch: [watch.Event], overflows: [watch.Overflow], roots: [Wa
     plan
 }
 
+/// Rules of the Git metadata watcher: only the files directly in a watched directory and a `.git` directory appearing
+/// there are reported, so nothing descends into `objects/` or a workspace.
+priv fn vcs_watch_ignores() -> Vec<str> {
+    ["/*/", "!/.git/", "/.git/*"]
+}
+
+/// Upper bound on a `.git` pointer file.
+priv const VCS_MAX_POINTER_BYTES: u64 = 65_536u64
+/// The shortest time between two status scans of one workspace. A slow scan waits [[VCS_COST_FACTOR]] times its own
+/// length, so scans take at most a tenth of the watcher's time.
+priv const VCS_MIN_INTERVAL_NS: u64 = 250_000_000u64
+priv const VCS_COST_FACTOR: u64 = 10u64
+/// Scanning stops for a tick after this long; the rest wait for the next one.
+priv const VCS_TICK_BUDGET_NS: u64 = 50_000_000u64
+/// Scans that may fail in a row while `.git` exists before the workspace waits for its next change.
+priv const VCS_MAX_RETRIES: u64 = 5u64
+
+/// What `vcs_status_changed` carries. Without a repository, `branch` and `head_oid` are "".
+@derive(std.Json, Eq, Show)
+pub struct VcsStatusEvent {
+    pub r#type: str = "vcs_status_changed"
+    pub project_id: str
+    pub cwd: str
+    /// "" on a detached HEAD.
+    pub branch: str = ""
+    /// "" before the first commit.
+    pub head_oid: str = ""
+    pub changed_files: u64 = 0u64
+}
+
+/// Whether `path` leads to a directory, also through a symbolic link.
+priv fn is_directory(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+}
+
+/// The directory that a worktree's `.git` file at `path` names in its `gitdir:` line.
+priv fn read_gitdir_file(path: str, project_cwd: str) -> Option<str> needs { std.sys.Fs } {
+    let text = try {
+        std.sys.Fs.read_regular_bounded(path, VCS_MAX_POINTER_BYTES)?.to_str()?
+    } catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    let prefix = "gitdir:"
+    if !text.starts_with(prefix) {
+        return .None
+    }
+    let dir = text[prefix.len()..text.len()].trim()
+    if dir.is_empty() {
+        return .None
+    }
+    .Some(std.path.normalize(if std.path.is_abs(dir) { dir } else { std.path.join(project_cwd, dir) }))
+}
+
+/// The directories whose own files show a Git change in `project_cwd`, to be watched without their subdirectories: the
+/// git directory (`HEAD`, `index`, `MERGE_HEAD`), its `refs/heads` and its `reftable`, where they exist. Without a usable
+/// `.git` it is `project_cwd` alone, where `git init` creates one.
+pub fn vcs_watch_targets(project_cwd: str) -> Vec<str> needs { std.sys.Fs } {
+    if project_cwd.is_empty() {
+        return []
+    }
+    let dot_git = std.path.join(project_cwd, ".git")
+    let git_dir = if is_directory(dot_git) { dot_git } else { read_gitdir_file(dot_git, project_cwd) ?? "" }
+    if git_dir.is_empty() || !is_directory(git_dir) {
+        return [project_cwd.clone()]
+    }
+    let out: Vec<str> = [git_dir.clone()]
+    for sub in ["refs/heads", "reftable"] {
+        let dir = std.path.join(git_dir, sub)
+        if is_directory(dir) {
+            out.push(dir)
+        }
+    }
+    out
+}
+
+/// The status of the repository holding `cwd`, read without a subprocess; `.None` when there is none or it is unreadable.
+priv fn read_vcs_summary(cwd: str) -> Option<store.GitSummary> needs { std.sys.Fs } {
+    try { .Some(store.git_summary_safe(cwd)?) } catch { store.ScmError { .. } => .None }
+}
+
+priv fn fingerprint_of(s: store.GitSummary) -> str {
+    "${s.branch}|${s.head_oid}|${s.changed_files}"
+}
+
+/// `branch|head_oid|changed_files` of the repository holding `cwd`; `.None` when there is none or it is unreadable.
+pub fn vcs_status_fingerprint(cwd: str) -> Option<str> needs { std.sys.Fs } {
+    if read_vcs_summary(cwd) is .Some(s) { .Some(fingerprint_of(s)) } else { .None }
+}
+
+priv struct VcsAttachment {
+    pub path: str
+    pub root_id: u32
+}
+
+/// The Git side of one watched workspace.
+priv struct VcsRoot {
+    pub cwd: str
+    pub project_id: str
+    pub attached: Vec<VcsAttachment> = []
+    /// Fingerprint clients know of; "" for no repository.
+    pub last: str = ""
+    /// Something changed since the last scan.
+    pub dirty: bool = false
+    pub next_scan_ns: u64 = 0u64
+    pub failures: u64 = 0u64
+}
+
+priv fn mark_vcs_changed(mut r: VcsRoot) {
+    r.dirty = true
+    r.failures = 0u64
+}
+
+/// Watches the current targets. A new one counts as a change, since what happened in it before caused no event.
+priv fn VcsRoot.attach_targets(mut r: VcsRoot, mut w: watch.Watch) needs { std.sys.Fs } {
+    let targets = vcs_watch_targets(r.cwd)
+    r.attached.retain { a => targets.contains(a.path) }
+    for path in targets {
+        if r.attached.any({ a => a.path == path }) {
+            continue
+        }
+        if w.attach(path) is .Some(id) {
+            r.attached.push(VcsAttachment { path: path.clone(), root_id: id })
+            mark_vcs_changed(mut r)
+        }
+    }
+}
+
+/// Takes in one event of the Git watcher.
+priv fn note_git_event(mut r: VcsRoot, ev: watch.Event) {
+    // Every lock ends in a rename or a removal, and git status takes one too.
+    if ev.path.ends_with(".lock") {
+        return
+    }
+    let parent = std.path.parent(ev.path) ?? ""
+    // Until there is a `.git`, the workspace itself is watched, but only for that.
+    if ev.path == std.path.join(r.cwd, ".git") || (parent != r.cwd && r.attached.any({ a => a.path == parent })) {
+        mark_vcs_changed(mut r)
+    }
+    if ev.kind == .Delete && r.attached.any({ a => a.path == ev.path }) {
+        // The kernel's watch went with the directory; one created in its place needs its own.
+        r.attached.retain { a => a.path != ev.path }
+        mark_vcs_changed(mut r)
+    }
+}
+
+/// Takes in lost events of a watched directory. Moving it away is reported so too and ends its watch, so it is attached
+/// again.
+priv fn VcsRoot.on_git_overflow(mut r: VcsRoot, root_id: u32) {
+    let before = r.attached.len()
+    r.attached.retain { a => a.root_id != root_id }
+    if r.attached.len() < before {
+        mark_vcs_changed(mut r)
+    }
+}
+
+/// Scans the status, and answers an event when it differs from the one clients know.
+priv fn scan_vcs_root(mut r: VcsRoot) -> Option<VcsStatusEvent> needs { std.sys.Fs, std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let found = read_vcs_summary(r.cwd)
+    let ended = std.sys.Clock.now()
+    r.next_scan_ns = ended.saturating_add(std.num.max<u64>(VCS_MIN_INTERVAL_NS, ended.saturating_sub(started).saturating_mul(VCS_COST_FACTOR)))
+    // A file may vanish in the middle of a scan. That is not the end of the repository.
+    if found is .None && !r.last.is_empty() && (std.sys.Fs.exists(std.path.join(r.cwd, ".git")) ?? false) {
+        r.failures += 1u64
+        r.dirty = r.failures < VCS_MAX_RETRIES
+        return .None
+    }
+    r.dirty = false
+    r.failures = 0u64
+    let ev = VcsStatusEvent { project_id: r.project_id.clone(), cwd: r.cwd.clone() }
+    let now = ""
+    if found is .Some(s) {
+        now = fingerprint_of(s)
+        ev.branch = s.branch.clone()
+        ev.head_oid = s.head_oid.clone()
+        ev.changed_files = s.changed_files
+    }
+    if now == r.last {
+        return .None
+    }
+    r.last = now
+    .Some(ev)
+}
+
+/// Watches the Git metadata of workspaces beside the recursive watcher, which ignores `.git`.
+priv linear struct VcsWatch {
+    /// `.None` once it fails or when the system has no watcher left; changes to workspace files still cause scans.
+    priv watcher: Option<watch.Watch>
+    priv roots: Vec<VcsRoot>
+    priv batch: Vec<watch.Event>
+    priv overflows: Vec<watch.Overflow>
+}
+
+priv fn VcsWatch.open() -> VcsWatch needs { std.sys.Fs } {
+    // No coalescing window: scans are paced per workspace.
+    let opened: Result<watch.Watch, std.sys.IoError> = try watch.Watch.open(watch.Config { ignore: vcs_watch_ignores(), coalesce_ms: 0u64, gitignore: false })
+    let watcher: Option<watch.Watch> = match move opened {
+        .Ok(w) => .Some(move w)
+        .Err(_) => .None
+    }
+    VcsWatch { watcher: move watcher, roots: [], batch: [], overflows: [] }
+}
+
+priv fn VcsWatch.close(move v: VcsWatch) needs { std.sys.Fs } {
+    let VcsWatch { watcher, .. } = move v
+    if move watcher is .Some(w) {
+        w.close()
+    }
+}
+
+/// Lends the watcher out, until [[VcsWatch.put_watcher]].
+priv fn VcsWatch.take_watcher(mut v: VcsWatch) -> Option<watch.Watch> {
+    std.mem.replace<Option<watch.Watch>>(mut v.watcher, .None)
+}
+
+priv fn VcsWatch.put_watcher(mut v: VcsWatch, move w: watch.Watch) needs { std.sys.Fs } {
+    if std.mem.replace<Option<watch.Watch>>(mut v.watcher, .Some(move w)) is .Some(old) {
+        old.close()
+    }
+}
+
+/// Adds a workspace. Clients load its present status themselves, so only what follows is published.
+priv fn VcsWatch.add(mut v: VcsWatch, cwd: str, project_id: str) needs { std.sys.Fs } {
+    let r = VcsRoot { cwd: cwd.clone(), project_id: project_id.clone() }
+    // Watched first, so that no change falls between.
+    if v.take_watcher() is .Some(w) {
+        r.attach_targets(mut w)
+        v.put_watcher(move w)
+    }
+    r.last = vcs_status_fingerprint(cwd) ?? ""
+    r.dirty = false
+    v.roots.push(r)
+}
+
+/// Follows git directories that appeared, went or were replaced.
+priv fn VcsWatch.refresh(mut v: VcsWatch) needs { std.sys.Fs } {
+    if v.take_watcher() is .Some(w) {
+        for r in mut v.roots {
+            r.attach_targets(mut w)
+        }
+        v.put_watcher(move w)
+    }
+}
+
+/// Marks the workspaces that a published change to `path` belongs to.
+priv fn VcsWatch.on_file_change(mut v: VcsWatch, path: str) {
+    for r in mut v.roots {
+        if is_in_root(path, r.cwd) {
+            mark_vcs_changed(mut r)
+        }
+    }
+}
+
+/// Takes in the queued Git events without waiting.
+priv fn VcsWatch.pump(mut v: VcsWatch) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    v.batch.clear()
+    v.overflows.clear()
+    if v.take_watcher() is .Some(w) {
+        if (try w.next_batch(mut v.batch, 0u64)) is .Err(_) {
+            // A failed watcher stays failed.
+            w.close()
+        } else {
+            let _ = w.take_overflow(mut v.overflows)
+            v.put_watcher(move w)
+        }
+    }
+    for r in mut v.roots {
+        for ev in v.batch {
+            note_git_event(mut r, ev)
+        }
+        for o in v.overflows {
+            r.on_git_overflow(o.root_id)
+        }
+    }
+}
+
+/// Scans changed workspaces that are due, for one watcher tick at most, and answers what to publish.
+priv fn VcsWatch.scan_due(mut v: VcsWatch) -> Vec<VcsStatusEvent> needs { std.sys.Fs, std.sys.Clock } {
+    let out: Vec<VcsStatusEvent> = []
+    let started = std.sys.Clock.now()
+    for r in mut v.roots {
+        let now = std.sys.Clock.now()
+        if now.saturating_sub(started) >= VCS_TICK_BUDGET_NS {
+            break
+        }
+        if r.dirty && now >= r.next_scan_ns && scan_vcs_root(mut r) is .Some(ev) {
+            out.push(ev)
+        }
+    }
+    out
+}
+
 /// Dynamically watches every project registered in `Store.list_projects()` (plus an optional
 /// `fallback_dir`), auto-attaching newly added projects and publishing coalesced events to
 /// `workspace:<project_id>` and `app:events`. Changes to prompt inputs invalidate `prompt_cache`, which
 /// caches only while this runs, and so do changes to the extensions and plugins in its home directory. `ready` is set once the initial watches are attached. Returns when `stop` is set or
 /// the watcher fails.
+/// A workspace whose branch, HEAD commit or number of changed files differs from before gets `vcs_status_changed`.
 pub fn run_multi_project_watch_cached(
     db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
     fallback_dir: str,
@@ -389,11 +684,14 @@ pub fn run_multi_project_watch_cached(
     let w_res: Result<watch.Watch, std.sys.IoError> = try watch.Watch.open(watch.Config { ignore: watch_noise_dirs(), coalesce_ms: 50u64, gitignore: false })
     let .Ok(w) = w_res else { return }
     defer { w.close() }
+    let vcs = VcsWatch.open()
+    defer { VcsWatch.close(move vcs) }
     defer { std.sync.Shared.with<PromptDiscoveryCache, ()>(prompt_cache, { c => c.uncover_all() }) }
     let roots: Vec<WatchedRoot> = []
     if !fallback_dir.is_empty() && w.attach(fallback_dir) is .Some(rid) {
         roots.push(WatchedRoot { path: fallback_dir.clone(), workspace_id: "default", root_id: rid })
         std.sync.Shared.with<PromptDiscoveryCache, ()>(prompt_cache) { c => c.cover(fallback_dir) }
+        vcs.add(fallback_dir, "default")
     }
     let home = std.sync.Shared.with<PromptDiscoveryCache, str>(prompt_cache) { c => c.home_dir.clone() }
     let unwatched: Vec<str> = if home.is_empty() { [] } else { [agent.extensions_dir(home), agent.plugins_dir(home)] }
@@ -412,8 +710,10 @@ pub fn run_multi_project_watch_cached(
                 if w.attach(p.cwd) is .Some(rid) {
                     roots.push(WatchedRoot { path: p.cwd.clone(), workspace_id: p.id.clone(), root_id: rid })
                     std.sync.Shared.with<PromptDiscoveryCache, ()>(prompt_cache) { c => c.cover(p.cwd) }
+                    vcs.add(p.cwd, p.id)
                 }
             }
+            vcs.refresh()
             // They may not exist yet. What one already holds when it is attached caused no event, so it counts as a change.
             let waiting = unwatched.len()
             unwatched.retain { dir => w.attach(dir) is .None }
@@ -443,6 +743,13 @@ pub fn run_multi_project_watch_cached(
             let payload = std.json.encode(ev)
             agent.publish_live(hub, "workspace:${ev.workspace_id}", "workspace_changed", payload)
             agent.publish_live(hub, agent.APP_EVENTS_TOPIC, "workspace_changed", payload)
+            vcs.on_file_change(ev.path)
+        }
+        vcs.pump()
+        for ev in vcs.scan_due() {
+            let payload = std.json.encode(ev)
+            agent.publish_live(hub, "workspace:${ev.project_id}", ev.r#type, payload)
+            agent.publish_live(hub, agent.APP_EVENTS_TOPIC, ev.r#type, payload)
         }
     }
 }

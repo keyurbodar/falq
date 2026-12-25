@@ -162,6 +162,14 @@ describe("a project's files", () => {
 
   it.live("are not written over a version the app has not seen", () => {
     const server = files();
+    const seen = fileContentRevision("x");
+    server.on("PUT /api/v1/workspace/file", ({ body }) => {
+      const { if_revisions: revs } = body as { if_revisions?: ReadonlyArray<string> };
+      if (revs !== undefined && !revs.includes(seen)) {
+        return Response.json({ code: "conflict", message: "Changed on disk" }, { status: 409 });
+      }
+      return { ok: true };
+    });
     return withClient(server, (client) =>
       Effect.gen(function* () {
         const write = (ifRevisions: ReadonlyArray<string>) =>
@@ -174,10 +182,10 @@ describe("a project's files", () => {
         expect(yield* Effect.flip(write([fileContentRevision("older")]))).toMatchObject({
           failure: "changed_on_disk",
         });
-        expect(asked(server, "PUT /api/v1/workspace/file")).toEqual([]);
-        const seen = fileContentRevision("x");
+        expect(asked(server, "GET /api/v1/workspace/file")).toEqual([]);
         yield* write([seen]);
         expect(asked(server, "PUT /api/v1/workspace/file")).toMatchObject([
+          { if_revisions: [fileContentRevision("older")] },
           { if_revisions: [seen] },
         ]);
       }),

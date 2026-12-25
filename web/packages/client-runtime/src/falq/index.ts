@@ -1,14 +1,36 @@
-export { type FalqClient, falqBlobHeaders, makeFalqClient } from "./client.ts";
+export {
+  defaultFalqRequestCoalescer,
+  type FalqClient,
+  type FalqClientOptions,
+  type FalqPreloadEntry,
+  type FalqPreloadRegistry,
+  FalqRequestCoalescer,
+  type FalqRequestCoalescerOptions,
+  falqBlobHeaders,
+  hashFalqToken,
+  makeFalqClient,
+} from "./client.ts";
 export { FalqRequestError } from "./errors.ts";
 export {
   FALQ_AUTH,
   falqDescriptor,
   falqEnvironmentId,
   falqLegacyEnvironmentId,
+  falqPlatformOs,
   falqSessionState,
 } from "./mapping.ts";
 export { fetchFalqDescriptor, makeFalqTransport } from "./session.ts";
-export { FalqBlob } from "./wire.ts";
+export {
+  FalqBlob,
+  type FalqBootstrap,
+  type FalqExtensionEvent,
+  type FalqGitPr,
+  type FalqHotSnapshotPayload,
+  type FalqHotSnapshotV1,
+  type FalqMachine,
+  type FalqProject,
+  type FalqThread,
+} from "./wire.ts";
 export {
   FALQ_LOCAL_MACHINE,
   type FalqMachineEnvironment,
@@ -22,4 +44,3 @@ export {
 } from "./machines.ts";
 export { falqStoreOf } from "./registry.ts";
 export type { FalqStore } from "./store.ts";
-export type { FalqMachine, FalqProject, FalqThread } from "./wire.ts";

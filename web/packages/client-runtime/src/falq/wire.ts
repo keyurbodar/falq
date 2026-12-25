@@ -508,6 +508,14 @@ export const FalqPathMetadata = Schema.Struct({
   mtime_ms: int(),
   error: text(),
 });
+export type FalqPathMetadata = typeof FalqPathMetadata.Type;
+
+export const FalqPathMetadataBatch = Schema.Struct({
+  ok: Schema.Boolean,
+  items: list(FalqPathMetadata),
+  error: text(),
+});
+export type FalqPathMetadataBatch = typeof FalqPathMetadataBatch.Type;
 
 export const FalqStorageStats = Schema.Struct({
   total_bytes: int(),
@@ -947,6 +955,13 @@ export const FalqBootstrap = Schema.Struct({
   thread_branches: Schema.Record(Schema.String, Schema.String).pipe(
     Schema.withDecodingDefault(Effect.succeed({})),
   ),
+  branch_prs: Schema.Record(Schema.String, FalqGitPr).pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
+  project_t3_json: Schema.Record(Schema.String, Schema.String).pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
+  extensions: Schema.optionalKey(Schema.NullOr(Schema.Unknown)),
   thread_pull_requests: list(FalqThreadPrLink),
   waiting_thread_ids: list(Schema.String),
   machines: list(FalqMachine),
@@ -1263,6 +1278,23 @@ const eventData = {
   }),
   machine_status_changed: Schema.Struct({ machine_id: Schema.String, status: text() }),
   models_updated: FalqModelsReply,
+  extensions_reloaded: Schema.Struct({
+    epoch: int(),
+    reason: text(),
+    ext_id: text(),
+  }),
+  marks_updated: Schema.Struct({
+    ext_id: text(),
+    kind: text(),
+    entity: text(),
+    name: text(),
+    deleted: flag(),
+  }),
+  ext_kv_updated: Schema.Struct({
+    ext_id: text(),
+    key: text(),
+    deleted: flag(),
+  }),
 } as const;
 
 type EventData = typeof eventData;
@@ -1272,6 +1304,30 @@ export type FalqEvent = {
     readonly data: EventData[Name]["Type"];
   };
 }[keyof EventData];
+
+export type FalqExtensionEvent = Extract<
+  FalqEvent,
+  { readonly event: "extensions_reloaded" | "marks_updated" | "ext_kv_updated" }
+>;
+
+export interface FalqHotSnapshotV1 {
+  readonly v: 1;
+  readonly savedAtMs: number;
+  readonly httpBaseUrl: string;
+  readonly environmentId: string;
+  readonly epoch: string;
+  readonly sequence: number;
+  readonly projects: ReadonlyArray<FalqProject>;
+  readonly threads: ReadonlyArray<FalqThread>;
+  readonly threadBranches: Readonly<Record<string, string>>;
+  readonly branchPrs: Readonly<Record<string, FalqGitPr>>;
+  readonly activeThread: {
+    readonly threadId: string;
+    readonly snapshot: FalqThreadSnapshot;
+  } | null;
+  readonly extensions: unknown | null;
+}
+export type FalqHotSnapshotPayload = FalqHotSnapshotV1;
 
 const eventDecoders = new Map(
   Object.entries(eventData).map(([name, schema]) => [

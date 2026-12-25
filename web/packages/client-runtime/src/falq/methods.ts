@@ -36,7 +36,6 @@ import {
 } from "@t3tools/contracts/project";
 import { WS_METHODS, WsRpcGroup } from "@t3tools/contracts/rpc";
 import { TerminalNotRunningError } from "@t3tools/contracts/terminal";
-import { fileContentRevision } from "@t3tools/shared/fileContentRevision";
 import { resolveAutoFeatureBranchName } from "@t3tools/shared/git";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -1135,6 +1134,28 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
     }),
     [WS_METHODS.projectsReadFile]: Effect.fnUntraced(function* (input) {
       const { relativePath } = input;
+      if (relativePath === "t3.json" || relativePath === "./t3.json") {
+        const place = yield* locatePath(input.cwd, relativePath).pipe(
+          Effect.orElseSucceed(() => null),
+        );
+        if (place !== null && place.relative === "t3.json" && place.folder.cwd === undefined) {
+          const cached = store.projectT3Json(place.project.id);
+          if (cached.known) {
+            if (cached.content !== null) {
+              return {
+                relativePath,
+                contents: cached.content,
+                byteLength: new TextEncoder().encode(cached.content).byteLength,
+                truncated: false,
+                exists: true,
+              };
+            }
+            if (input.allowMissing === true) {
+              return { relativePath, contents: "", byteLength: 0, truncated: false, exists: false };
+            }
+          }
+        }
+      }
       const file = yield* readText(input.cwd, relativePath).pipe(
         Effect.catchIf(
           (error) => error.status === 404 && input.allowMissing === true,
@@ -1148,28 +1169,29 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
     [WS_METHODS.projectsWriteFile]: Effect.fnUntraced(function* (input) {
       const { cwd, relativePath, contents, ifRevisions } = input;
       const { project, folder, relative } = yield* locatePath(cwd, relativePath);
-      if (ifRevisions !== undefined) {
-        const current = yield* readText(cwd, relativePath).pipe(
+      yield* client
+        .writeFile(project.id, {
+          path: relative,
+          content: contents,
+          ...folder,
+          ...(ifRevisions === undefined ? {} : { if_revisions: ifRevisions }),
+        })
+        .pipe(
           Effect.catchIf(
-            (error) => error.status === 404,
-            () => Effect.succeed(null),
+            (error) => error.status === 409,
+            () =>
+              Effect.fail(
+                new ProjectWriteFileError({
+                  cwd,
+                  relativePath,
+                  failure: "changed_on_disk",
+                }),
+              ),
           ),
         );
-        const allowed = [...ifRevisions, fileContentRevision(contents)];
-        if (current === null || !allowed.includes(fileContentRevision(current.contents))) {
-          return yield* new ProjectWriteFileError({
-            cwd,
-            relativePath,
-            failure: "changed_on_disk",
-          });
-        }
+      if (relative === "t3.json" && folder.cwd === undefined) {
+        store.invalidateProjectT3Json(project.id);
       }
-      yield* client.writeFile(project.id, {
-        path: relative,
-        content: contents,
-        ...folder,
-        ...(ifRevisions === undefined ? {} : { if_revisions: ifRevisions }),
-      });
       return { relativePath };
     }),
     [WS_METHODS.filesystemBrowse]: Effect.fnUntraced(function* (input) {
@@ -1283,7 +1305,11 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
             }),
             Effect.tap(({ refName }) => Effect.sync(() => store.setBranch(cwd, refName))),
           );
-          const first = yield* readBranch;
+          const knownBranch = store.branchFor(cwd);
+          const first =
+            knownBranch !== undefined
+              ? { refName: knownBranch, isRepo: true }
+              : yield* readBranch;
           const polled = Stream.fromQueue(reread).pipe(
             Stream.debounce(VCS_SETTLE_MS),
             Stream.mapEffect(() => readBranch.pipe(Effect.orElseSucceed(() => first))),
@@ -1300,6 +1326,7 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
       ),
     [WS_METHODS.vcsRefreshBranch]: ({ cwd }) =>
       Effect.sync(() => {
+        client.coalescer.invalidate("/api/v1/git/");
         for (const watcher of branchWatchers) if (watcher.cwd === cwd) watcher.notify();
       }),
     [WS_METHODS.subscribeVcsStatus]: (input) =>

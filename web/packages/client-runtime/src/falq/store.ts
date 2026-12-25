@@ -19,6 +19,7 @@ import type {
   ThreadPullRequestLink,
 } from "@t3tools/contracts/threadPullRequest";
 
+import type { FalqRequestCoalescer } from "./client.ts";
 import type { FalqClone } from "./clones.ts";
 import { FALQ_EDITOR_IDS } from "./editors.ts";
 import {
@@ -28,9 +29,11 @@ import {
 } from "./machines.ts";
 import {
   falqAppThread,
+  falqEnvironmentId,
   falqFolderProject,
   falqModelFields,
   falqModelSelection,
+  falqPlatformOs,
   type FalqThreadActivity,
   falqProjectShell,
   falqServerConfig,
@@ -54,6 +57,9 @@ import {
   FALQ_APP_CHANNEL,
   type FalqBootstrap,
   type FalqEvent,
+  type FalqExtensionEvent,
+  type FalqGitPr,
+  type FalqHotSnapshotV1,
   type FalqLineage,
   type FalqLocalServer,
   type FalqMachine,
@@ -203,6 +209,16 @@ export class FalqStore {
   readonly #branches = new Map<string, string | null>();
   /** The branch PR each folder last reported; null for none. */
   readonly #branchPrs = new Map<string, ThreadLinkedPullRequest | null>();
+  /** Wire-format branch PRs retained for hot-snapshot export. */
+  readonly #wireBranchPrs = new Map<string, FalqGitPr>();
+  /** Cached raw `t3.json` contents by project id from bootstrap; invalidated on mutation/watch. */
+  readonly #projectT3Json = new Map<string, string>();
+  /** Projects whose `t3.json` presence/absence is currently known from bootstrap. */
+  readonly #knownT3JsonProjects = new Set<string>();
+  #bootstrapExtensions: unknown = null;
+  readonly #bootstrapExtensionsListeners = new Set<Listener<unknown>>();
+  readonly #extensionEventListeners = new Set<Listener<FalqExtensionEvent>>();
+  #coalescer: FalqRequestCoalescer | null = null;
   /** The agent settings chosen for a thread, which Falq takes with a message and does not keep. */
   readonly #selections = new Map<string, ModelSelection>();
   readonly #clones = new Map<string, FalqClone>();
@@ -268,6 +284,57 @@ export class FalqStore {
     for (const { event } of held) this.#apply(event);
   }
 
+  setCoalescer(coalescer: FalqRequestCoalescer | null): void {
+    this.#coalescer = coalescer;
+  }
+
+  /**
+   * Synchronously hydrates the store from a cached hot-snapshot bootstrap before live network
+   * arrives, preserving `epoch === ""` so the live `/api/v1/bootstrap` still runs and reconciles.
+   */
+  hydrateFromBootstrap(bootstrap: FalqBootstrap): void {
+    const wasEmpty = this.epoch === "";
+    this.applyBootstrap(bootstrap, bootstrap.pending_turns, bootstrap.pending_requests);
+    if (wasEmpty) {
+      this.epoch = "";
+    }
+  }
+
+  /** Exports a bounded, serializable hot snapshot for `localStorage["falq:hot-snapshot:v1"]`. */
+  exportHotSnapshot(
+    options: {
+      readonly maxThreads?: number;
+      readonly activeThread?: FalqHotSnapshotV1["activeThread"];
+    } = {},
+  ): FalqHotSnapshotV1 {
+    const maxThreads = Math.max(1, options.maxThreads ?? 40);
+    const threads = this.threads()
+      .toSorted((left, right) => right.updated_at - left.updated_at)
+      .slice(0, maxThreads);
+    const threadBranches: Record<string, string> = {};
+    for (const [cwd, branch] of this.#branches) {
+      if (branch !== null && branch !== "") threadBranches[cwd] = branch;
+    }
+    const branchPrs: Record<string, FalqGitPr> = {};
+    for (const [cwd, pr] of this.#wireBranchPrs) {
+      branchPrs[cwd] = pr;
+    }
+    return {
+      v: 1,
+      savedAtMs: this.#now(),
+      httpBaseUrl: this.httpBaseUrl ?? "",
+      environmentId: this.descriptor.environmentId,
+      epoch: this.epoch,
+      sequence: this.#sequence,
+      projects: this.projects(),
+      threads,
+      threadBranches,
+      branchPrs,
+      activeThread: options.activeThread ?? null,
+      extensions: this.#bootstrapExtensions,
+    };
+  }
+
   applyBootstrap(
     bootstrap: FalqBootstrap,
     pending: ReadonlyArray<FalqTurn> = [],
@@ -280,9 +347,24 @@ export class FalqStore {
     } else {
       this.#sequence = Math.max(this.#sequence, bootstrap.sequence);
     }
-    if (bootstrap.hostname !== "" || bootstrap.version !== "") {
+    if (
+      bootstrap.hostname !== "" ||
+      bootstrap.version !== "" ||
+      bootstrap.os !== "" ||
+      bootstrap.environment_id !== ""
+    ) {
+      const nextPlatform =
+        bootstrap.os.trim() !== ""
+          ? { ...this.descriptor.platform, os: falqPlatformOs(bootstrap.os) }
+          : this.descriptor.platform;
+      const nextEnvId =
+        bootstrap.environment_id.trim() !== "" && this.httpBaseUrl !== null
+          ? falqEnvironmentId(this.httpBaseUrl, bootstrap.environment_id)
+          : this.descriptor.environmentId;
       this.descriptor = {
         ...this.descriptor,
+        environmentId: nextEnvId,
+        platform: nextPlatform,
         ...(bootstrap.hostname.trim() !== "" ? { label: bootstrap.hostname.trim() } : {}),
         ...(bootstrap.version.trim() !== "" ? { serverVersion: bootstrap.version.trim() } : {}),
       };
@@ -353,6 +435,26 @@ export class FalqStore {
       if (cwd !== "" && branch !== "" && branch !== "HEAD") {
         this.#branches.set(folderKey(cwd), branch);
       }
+    }
+    for (const [cwd, pr] of Object.entries(bootstrap.branch_prs)) {
+      if (cwd !== "") {
+        this.#wireBranchPrs.set(folderKey(cwd), pr);
+        this.#setBranchPrFromWire(cwd, pr, false);
+      }
+    }
+    this.#projectT3Json.clear();
+    this.#knownT3JsonProjects.clear();
+    for (const project of bootstrap.projects) {
+      this.#knownT3JsonProjects.add(project.id);
+    }
+    for (const [projectId, content] of Object.entries(bootstrap.project_t3_json)) {
+      if (projectId !== "") {
+        this.#knownT3JsonProjects.add(projectId);
+        this.#projectT3Json.set(projectId, content);
+      }
+    }
+    if (bootstrap.extensions !== undefined && bootstrap.extensions !== null) {
+      this.#bootstrapExtensions = bootstrap.extensions;
     }
     this.#waitingThreads.clear();
     for (const threadId of bootstrap.waiting_thread_ids) {
@@ -460,6 +562,11 @@ export class FalqStore {
     this.#emitConfig();
     this.#emitMachines();
     this.#emitLocalServers();
+    if (this.#bootstrapExtensions !== null) {
+      for (const listener of this.#bootstrapExtensionsListeners) {
+        listener(this.#bootstrapExtensions);
+      }
+    }
   }
 
   applyEvent(event: FalqEvent, cursor: FalqCursor): void {
@@ -481,12 +588,14 @@ export class FalqStore {
   #absorb(event: FalqEvent): void {
     switch (event.event) {
       case "thread_updated":
+        this.#coalescer?.invalidate("/api/v1/threads/");
         if (event.data.lineage != null) this.setLineage([event.data.lineage]);
         if (event.data.pull_requests !== undefined) {
           this.setThreadPullRequests(event.data.thread.id, event.data.pull_requests);
         }
         return this.setThread(event.data.thread);
       case "thread_removed":
+        this.#coalescer?.invalidate("/api/v1/threads/");
         return this.removeThread(event.data.thread_id);
       case "thread_wait_changed": {
         const { thread_id: id, waiting } = event.data;
@@ -511,11 +620,23 @@ export class FalqStore {
         return;
       }
       case "vcs_status_changed":
+        this.#coalescer?.invalidate("/api/v1/git/");
         // A server that leaves the branch out has not said that there is none.
         if (event.data.branch !== "") this.setBranch(event.data.cwd, event.data.branch);
         if (event.data.pr !== undefined) {
           this.setBranchPrFromWire(event.data.cwd, event.data.pr);
         }
+        return;
+      case "workspace_changed":
+        this.invalidateProjectT3Json(event.data.workspace_id || undefined);
+        this.#coalescer?.invalidate("/api/v1/workspace/file");
+        this.#coalescer?.invalidate("/api/v1/projects/");
+        this.#coalescer?.invalidate("/api/v1/git/status");
+        return;
+      case "extensions_reloaded":
+      case "marks_updated":
+      case "ext_kv_updated":
+        for (const listener of this.#extensionEventListeners) listener(event);
         return;
       case "worktree_setup": {
         const { data } = event;
@@ -593,6 +714,8 @@ export class FalqStore {
         return;
       }
       case "turn_settled": {
+        this.#coalescer?.invalidate("/api/v1/threads/");
+        this.#coalescer?.invalidate("/api/v1/git/status");
         const { turn_id: turnId, phase, error, completed_at: completedAt, has_proposed_plan: hasPlan } =
           event.data;
         const threadId =
@@ -749,6 +872,12 @@ export class FalqStore {
     this.#emitThread(id);
   }
 
+  /** What `cwd` last reported as its checked-out branch, or undefined if unknown. */
+  branchFor(cwd: string): string | null | undefined {
+    if (cwd === "") return undefined;
+    return this.#branches.get(folderKey(cwd));
+  }
+
   /** Notes what `cwd` has checked out, as git or an event just told. */
   setBranch(cwd: string, branch: string | null): void {
     if (cwd === "") return;
@@ -818,11 +947,12 @@ export class FalqStore {
     return this.#threadPrLinks.get(threadId) ?? [];
   }
 
-  setBranchPullRequest(cwd: string, pr: ThreadLinkedPullRequest | null): void {
+  setBranchPullRequest(cwd: string, pr: ThreadLinkedPullRequest | null, emit = true): void {
     if (cwd === "") return;
     const key = folderKey(cwd);
     if (JSON.stringify(this.#branchPrs.get(key) ?? null) === JSON.stringify(pr)) return;
     this.#branchPrs.set(key, pr);
+    if (!emit) return;
     for (const row of this.threads()) {
       if (folderKey(row.cwd) === key) {
         this.#syncModel(row.id);
@@ -831,13 +961,15 @@ export class FalqStore {
     }
   }
 
-  setBranchPrFromWire(
+  #setBranchPrFromWire(
     cwd: string,
     pr: { readonly number: number; readonly url: string } | null | undefined,
+    emit: boolean,
   ): void {
     if (cwd === "") return;
     if (pr == null || pr.number <= 0 || pr.url === "") {
-      this.setBranchPullRequest(cwd, null);
+      this.#wireBranchPrs.delete(folderKey(cwd));
+      this.setBranchPullRequest(cwd, null, emit);
       return;
     }
     const found = findFalqProject(this.#projects.values(), cwd);
@@ -851,12 +983,60 @@ export class FalqStore {
     const repoFromUrl = /github\.com\/([^/]+\/[^/]+)\/pull\//.exec(pr.url)?.[1] ?? "";
     const repository = repoFromIdentity || repoFromUrl;
     if (repository === "") return;
-    this.setBranchPullRequest(cwd, {
-      projectId: ProjectId.make(project.id),
-      repository,
-      number: pr.number,
-      url: pr.url,
-    });
+    this.setBranchPullRequest(
+      cwd,
+      {
+        projectId: ProjectId.make(project.id),
+        repository,
+        number: pr.number,
+        url: pr.url,
+      },
+      emit,
+    );
+  }
+
+  setBranchPrFromWire(
+    cwd: string,
+    pr: { readonly number: number; readonly url: string } | null | undefined,
+  ): void {
+    this.#setBranchPrFromWire(cwd, pr, true);
+  }
+
+  /** Returns cached `t3.json` presence/content from bootstrap if still valid. */
+  projectT3Json(projectId: string): {
+    readonly known: boolean;
+    readonly content: string | null;
+  } {
+    if (!this.#knownT3JsonProjects.has(projectId)) {
+      return { known: false, content: null };
+    }
+    return { known: true, content: this.#projectT3Json.get(projectId) ?? null };
+  }
+
+  invalidateProjectT3Json(projectId?: string): void {
+    if (projectId !== undefined && projectId !== "") {
+      this.#knownT3JsonProjects.delete(projectId);
+      this.#projectT3Json.delete(projectId);
+      return;
+    }
+    this.#knownT3JsonProjects.clear();
+    this.#projectT3Json.clear();
+  }
+
+  /** Extension listing delivered inside `GET /api/v1/bootstrap`, or null if none yet. */
+  bootstrapExtensions(): unknown {
+    return this.#bootstrapExtensions;
+  }
+
+  listenBootstrapExtensions(listener: Listener<unknown>): () => void {
+    if (this.#bootstrapExtensions !== null) listener(this.#bootstrapExtensions);
+    this.#bootstrapExtensionsListeners.add(listener);
+    return () => void this.#bootstrapExtensionsListeners.delete(listener);
+  }
+
+  listenExtensionEvents(listener: Listener<FalqExtensionEvent>): () => void {
+    this.#extensionEventListeners.add(listener);
+    return () => void this.#extensionEventListeners.delete(listener);
   }
 
   #branchPrOf(row: FalqThread): ThreadLinkedPullRequest | null | undefined {

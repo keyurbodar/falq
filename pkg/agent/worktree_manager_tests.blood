@@ -1,0 +1,362 @@
+/// Managed worktrees against real temporary git repositories.
+namespace agent
+
+fn wt_git(dir: str, args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let argv: Vec<str> = ["-C", dir.clone()]
+    for a in args {
+        argv.push(a.clone())
+    }
+    std.sys.Process.run(std.sys.Command { program: "git", args: argv, cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 30_000_000_000u64 })?.stdout.trim()
+}
+
+/// A repository on `main` with one commit adding `a.txt`; returns that commit.
+fn wt_repo(repo: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Fs.make_dir_all(repo)?
+    let _ = wt_git(repo, ["init", "--quiet", "--initial-branch=main"])?
+    for (k, v) in [("user.name", "T"), ("user.email", "t@example.invalid"), ("commit.gpgsign", "false")] {
+        let _ = wt_git(repo, ["config", k.clone(), v.clone()])?
+    }
+    wt_commit(repo, "a.txt", "one\n")?
+}
+
+fn wt_commit(repo: str, file: str, text: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.write_text("${repo}/${file}", text)?
+    let _ = wt_git(repo, ["add", "--", file.clone()])?
+    let _ = wt_git(repo, ["commit", "--quiet", "-m", "write ${file}"])?
+    wt_git(repo, ["rev-parse", "HEAD"])?
+}
+
+fn wt_refused(r: Result<(), str>, reason: str) -> bool {
+    r is .Err(e) && e.contains(reason)
+}
+
+fn wt_failed(r: Result<ManagedWorktreeInfo, ToolError>, reason: str) -> bool {
+    r is .Err(e) && e.message.contains(reason)
+}
+
+fn wt_count(repo: str) -> u64 needs { std.sys.Process } fails { ToolError } {
+    list_worktree_entries(repo)?.len()
+}
+
+test "canonical worktree paths stay under the root and differ for every branch" {
+    let at = canonical_worktree_path("/r/", "", "feature/login")
+    assert at.starts_with("/r/.falq/worktrees/feature-login-") && at.len() == "/r/.falq/worktrees/feature-login-".len() + 8u64
+    assert at == canonical_worktree_path("/r", "", "feature/login")
+    assert at != canonical_worktree_path("/r", "", "feature-login")
+    assert canonical_worktree_path("/r", "/w", "x") != canonical_worktree_path("/s", "/w", "x")
+    assert canonical_worktree_path("/r", "trees", "x").starts_with("/r/trees/x-")
+    for branch in ["../../etc", "..", "", "/", "a/../../b", "-rf", "é\n", "a..", "x.lock/y"] {
+        let p = canonical_worktree_path("/r", "/w", branch)
+        assert std.path.parent(p)? == "/w" && !p.contains("..") && !p.contains("/w/-")
+    }
+    let long = ""
+    for _ in 0u64..300u64 {
+        long.push("a")
+    }
+    assert canonical_worktree_path("/r", "/w", long).len() < 64u64
+}
+
+test "create starts an unlocked worktree from base_ref, records its base, and is reused afterwards" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-wt-create")?
+        defer { td.close() ?? () }
+        let repo = std.path.resolve(td.path())?
+        repo.push("/repo")
+        let first = wt_repo(repo)?
+        let _ = wt_git(repo, ["tag", "start"])?
+        let _ = wt_commit(repo, "b.txt", "two\n")?
+        // The repository's own hooks must not run.
+        std.sys.write_text("${repo}/.git/hooks/post-checkout", "#!/bin/sh\ntouch '${repo}/hooked'\n")?
+        let _ = std.sys.Process.run(std.sys.Command { program: "chmod", args: ["+x", "${repo}/.git/hooks/post-checkout"], cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 10_000_000_000u64 })?
+
+        let spec = ManagedWorktreeSpec { repo_dir: repo.clone(), branch: "task/one", base_ref: "start" }
+        let made = create_or_reuse_worktree(spec)?
+        assert made == ManagedWorktreeInfo { path: canonical_worktree_path(repo, "", "task/one"), branch: "task/one", repo_root: repo.clone(), base_commit: first.clone() }
+        assert std.sys.Fs.read_text("${made.path}/a.txt")? == "one\n" && !std.sys.Fs.exists("${made.path}/b.txt")?
+        assert !std.sys.Fs.exists("${repo}/hooked")?
+        assert !wt_git(repo, ["worktree", "list", "--porcelain"])?.contains("locked")
+        assert wt_git(repo, ["config", "branch.task/one.falq-merge-base"])? == first
+        // Worktrees under the default root never show up in the repository itself.
+        assert wt_git(repo, ["status", "--porcelain"])? == ""
+
+        let again = create_or_reuse_worktree(spec)?
+        assert again.reused && !again.recreated && again.path == made.path && again.base_commit == first
+        assert wt_count(repo)? == 2u64
+
+        // On another branch, create refuses it and restore keeps it.
+        let _ = wt_git(made.path, ["switch", "--quiet", "-c", "other"])?
+        assert wt_failed(try create_or_reuse_worktree(spec), "is on 'other'")
+        let kept = restore_missing_worktree(spec)?
+        assert kept.reused && kept.branch == "other"
+    }
+}
+
+test "create refuses unsafe names, unknown bases and occupied paths, leaving nothing behind" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-wt-refuse")?
+        defer { td.close() ?? () }
+        let repo = std.path.resolve(td.path())?
+        repo.push("/repo")
+        let _ = wt_repo(repo)?
+        for branch in ["", "-b", "--detach", "HEAD", "a..b", "x.lock", "@{-1}"] {
+            assert wt_failed(try create_or_reuse_worktree(ManagedWorktreeSpec { repo_dir: repo.clone(), branch: branch.clone() }), "invalid branch name")
+        }
+        assert wt_failed(try create_or_reuse_worktree(ManagedWorktreeSpec { repo_dir: repo.clone(), branch: "x", base_ref: "--force" }), "names no commit")
+        assert wt_failed(try create_or_reuse_worktree(ManagedWorktreeSpec { repo_dir: "repo", branch: "x" }), "not absolute")
+        assert wt_failed(try create_or_reuse_worktree(ManagedWorktreeSpec { repo_dir: repo.clone(), branch: "main", explicit_path: repo.clone() }), "main worktree")
+        // A branch checked out elsewhere is git's to refuse.
+        assert (try create_or_reuse_worktree(ManagedWorktreeSpec { repo_dir: repo.clone(), branch: "main" })).is_err()
+        let taken = "${td.path()}/taken"
+        std.sys.Fs.make_dir_all("${taken}/src")?
+        std.sys.write_text("${taken}/src/mine.txt", "mine\n")?
+        assert wt_failed(try create_or_reuse_worktree(ManagedWorktreeSpec { repo_dir: repo.clone(), branch: "x", explicit_path: taken.clone() }), "mine.txt")
+        assert std.sys.Fs.read_text("${taken}/src/mine.txt")? == "mine\n"
+        assert wt_count(repo)? == 1u64 && wt_git(repo, ["branch", "--list", "x"])? == ""
+    }
+}
+
+test "a deleted worktree comes back on its branch with its commits, over leftover build directories" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-wt-restore")?
+        defer { td.close() ?? () }
+        let repo = std.path.resolve(td.path())?
+        repo.push("/repo")
+        let base = wt_repo(repo)?
+        let spec = ManagedWorktreeSpec { repo_dir: repo.clone(), branch: "task" }
+        let made = create_or_reuse_worktree(spec)?
+        let work = wt_commit(made.path, "work.txt", "work\n")?
+
+        std.sys.Fs.remove_tree(made.path)?
+        let back = restore_missing_worktree(spec)?
+        assert back == ManagedWorktreeInfo { path: made.path.clone(), branch: "task", repo_root: repo.clone(), base_commit: base.clone(), recreated: true }
+        assert wt_git(back.path, ["rev-parse", "HEAD"])? == work && wt_git(back.path, ["branch", "--show-current"])? == "task"
+
+        std.sys.Fs.remove_tree(made.path)?
+        std.sys.Fs.make_dir_all("${made.path}/web/node_modules/pkg")?
+        std.sys.write_text("${made.path}/web/node_modules/pkg/index.js", "x")?
+        assert restore_missing_worktree(spec)?.recreated
+        assert !std.sys.Fs.exists("${made.path}/web")? && std.sys.Fs.read_text("${made.path}/work.txt")? == "work\n"
+
+        // A file that no build made is never deleted.
+        std.sys.Fs.remove("${made.path}/.git")?
+        assert wt_failed(try restore_missing_worktree(spec), "holds other files")
+        assert std.sys.Fs.read_text("${made.path}/work.txt")? == "work\n"
+        std.sys.Fs.remove_tree(made.path)?
+
+        // The user's own lock on a missing worktree, say on an unplugged disk, is respected.
+        let _ = wt_git(repo, ["worktree", "lock", "--reason", "usb", made.path.clone()])?
+        assert wt_failed(try restore_missing_worktree(spec), "locked: usb")
+        let _ = wt_git(repo, ["worktree", "unlock", made.path.clone()])?
+        assert create_or_reuse_worktree(spec)?.recreated && wt_count(repo)? == 2u64
+    }
+}
+
+test "restore falls back from the local branch to origin's and then to base_ref" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-wt-fallback")?
+        defer { td.close() ?? () }
+        let root = std.path.resolve(td.path())?
+        let origin = "${root}/origin"
+        let base = wt_repo(origin)?
+        let _ = wt_git(origin, ["switch", "--quiet", "-c", "shared"])?
+        let shared = wt_commit(origin, "s.txt", "s\n")?
+        let _ = wt_git(origin, ["switch", "--quiet", "main"])?
+        let repo = "${root}/clone"
+        let _ = wt_git(root, ["clone", "--quiet", origin.clone(), repo.clone()])?
+
+        let remote = restore_missing_worktree(ManagedWorktreeSpec { repo_dir: repo.clone(), branch: "shared", base_ref: "main" })?
+        assert remote.recreated && remote.base_commit == base && wt_git(remote.path, ["rev-parse", "HEAD"])? == shared
+        assert wt_git(remote.path, ["rev-parse", "--abbrev-ref", "@{upstream}"])? == "origin/shared"
+        let fresh = restore_missing_worktree(ManagedWorktreeSpec { repo_dir: repo.clone(), branch: "fresh", base_ref: "origin/shared" })?
+        assert fresh.recreated && fresh.base_commit == shared && wt_git(fresh.path, ["rev-parse", "HEAD"])? == shared
+    }
+}
+
+test "start_from_origin fetches the base, and uses the local one only without a remote" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-wt-origin")?
+        defer { td.close() ?? () }
+        let root = std.path.resolve(td.path())?
+        let origin = "${root}/origin"
+        let old = wt_repo(origin)?
+        let repo = "${root}/clone"
+        let _ = wt_git(root, ["clone", "--quiet", origin.clone(), repo.clone()])?
+        let new = wt_commit(origin, "n.txt", "n\n")?
+
+        assert create_or_reuse_worktree(ManagedWorktreeSpec { repo_dir: repo.clone(), branch: "stale", base_ref: "origin/main" })?.base_commit == old
+        let named = create_or_reuse_worktree(ManagedWorktreeSpec { repo_dir: repo.clone(), branch: "named", base_ref: "main", start_from_origin: true })?
+        assert named.base_commit == new && std.sys.Fs.exists("${named.path}/n.txt")?
+        // No upstream, so a push can never land on origin's main.
+        assert (try worktree_git(named.path, ["rev-parse", "--verify", "@{upstream}"])).is_err()
+
+        let newer = wt_commit(origin, "m.txt", "m\n")?
+        let _ = wt_git(repo, ["remote", "set-head", "origin", "--delete"])?
+        assert create_or_reuse_worktree(ManagedWorktreeSpec { repo_dir: repo.clone(), branch: "default", start_from_origin: true })?.base_commit == newer
+        assert create_or_reuse_worktree(ManagedWorktreeSpec { repo_dir: repo.clone(), branch: "pinned", base_ref: old.clone(), start_from_origin: true })?.base_commit == old
+
+        let before = wt_count(repo)?
+        assert (try create_or_reuse_worktree(ManagedWorktreeSpec { repo_dir: repo.clone(), branch: "gone", base_ref: "nope", start_from_origin: true })).is_err()
+        let _ = wt_git(repo, ["remote", "set-url", "origin", "${root}/missing"])?
+        assert (try create_or_reuse_worktree(ManagedWorktreeSpec { repo_dir: repo.clone(), branch: "gone", base_ref: "main", start_from_origin: true })).is_err()
+        assert wt_count(repo)? == before && wt_git(repo, ["branch", "--list", "gone"])? == ""
+
+        assert create_or_reuse_worktree(ManagedWorktreeSpec { repo_dir: origin.clone(), branch: "local", base_ref: "main", start_from_origin: true })?.base_commit == newer
+    }
+}
+
+test "a create that cannot record its base is rolled back, and works once the config lock is gone" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-wt-rollback")?
+        defer { td.close() ?? () }
+        let repo = std.path.resolve(td.path())?
+        repo.push("/repo")
+        let _ = wt_repo(repo)?
+        let spec = ManagedWorktreeSpec { repo_dir: repo.clone(), branch: "task" }
+        std.sys.write_text("${repo}/.git/config.lock", "")?
+        let started = std.sys.Clock.now()
+        assert wt_failed(try create_or_reuse_worktree(spec), "could not lock config file")
+        assert std.sys.Clock.now() - started >= 225_000_000u64
+        assert wt_count(repo)? == 1u64 && !std.sys.Fs.exists(canonical_worktree_path(repo, "", "task"))?
+        assert wt_git(repo, ["branch", "--list", "task"])? == ""
+        std.sys.Fs.remove("${repo}/.git/config.lock")?
+        assert !create_or_reuse_worktree(spec)?.reused
+    }
+}
+
+test "a short-lived config lock is waited out" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-wt-retry")?
+        defer { td.close() ?? () }
+        let repo = std.path.resolve(td.path())?
+        repo.push("/repo")
+        let base = wt_repo(repo)?
+        let lock = "${repo}/.git/config.lock"
+        std.sys.write_text(lock, "")?
+        // The background subshell outlives `sh`, so the lock goes away while `record_base` retries.
+        let _ = std.sys.Process.run(std.sys.Command { program: "sh", args: ["-c", "(sleep 0.1; rm -f \"$1\") >/dev/null 2>&1 &", "sh", lock.clone()], cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 10_000_000_000u64 })?
+        record_base(repo, "main", base)?
+        assert recorded_base(repo, "main") == .Some(base)
+    }
+}
+
+test "a worktree left locked by a dead create is replaced, and one being created is not" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-wt-corpse")?
+        defer { td.close() ?? () }
+        let repo = std.path.resolve(td.path())?
+        repo.push("/repo")
+        let _ = wt_repo(repo)?
+        let spec = ManagedWorktreeSpec { repo_dir: repo.clone(), branch: "task" }
+        let path = canonical_worktree_path(repo, "", "task")
+        let pid = std.sys.Process.pid()
+        let _ = wt_git(repo, ["worktree", "add", "--quiet", "--lock", "--reason", "falq-create-${pid}-${wall_seconds()}", "-b", "task", path.clone()])?
+        std.sys.Fs.remove("${path}/a.txt")?
+        assert wt_failed(try create_or_reuse_worktree(spec), "another process is creating")
+
+        let _ = wt_git(repo, ["worktree", "unlock", path.clone()])?
+        let _ = wt_git(repo, ["worktree", "lock", "--reason", "falq-create-${pid}-${wall_seconds() - 100000i64}", path.clone()])?
+        let made = create_or_reuse_worktree(spec)?
+        assert !made.reused && made.recreated && std.sys.Fs.exists("${path}/a.txt")?
+        assert !wt_git(repo, ["worktree", "list", "--porcelain"])?.contains("locked") && wt_count(repo)? == 2u64
+        // No process has a pid above the kernel's limit of 2^22.
+        assert !create_in_progress("falq-create-999999999-${wall_seconds()}") && create_in_progress("falq-create-${pid}-${wall_seconds()}")
+    }
+}
+
+test "remove keeps uncommitted work and locked worktrees unless forced, and prunes" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-wt-remove")?
+        defer { td.close() ?? () }
+        let repo = std.path.resolve(td.path())?
+        repo.push("/repo")
+        let _ = wt_repo(repo)?
+        let spec = ManagedWorktreeSpec { repo_dir: repo.clone(), branch: "task" }
+        let path = create_or_reuse_worktree(spec)?.path
+        let _ = wt_git(repo, ["config", "status.showUntrackedFiles", "no"])?
+
+        std.sys.write_text("${path}/new.txt", "n\n")?
+        assert wt_refused(remove_managed_worktree(repo, path), "?? new.txt")
+        std.sys.Fs.remove("${path}/new.txt")?
+        std.sys.write_text("${path}/a.txt", "edited\n")?
+        assert wt_refused(remove_managed_worktree(repo, path, false), "M a.txt")
+        assert std.sys.Fs.read_text("${path}/a.txt")? == "edited\n"
+        assert remove_managed_worktree(repo, path, true).is_ok()
+        assert !std.sys.Fs.exists(path)? && wt_count(repo)? == 1u64 && !std.sys.Fs.exists("${repo}/.git/worktrees")?
+        assert wt_git(repo, ["branch", "--list", "task"])?.contains("task")
+
+        assert create_or_reuse_worktree(spec)?.path == path
+        let _ = wt_git(repo, ["worktree", "lock", "--reason", "mine", path.clone()])?
+        assert wt_refused(remove_managed_worktree(repo, path), "locked: mine") && std.sys.Fs.exists("${path}/a.txt")?
+        assert remove_managed_worktree(repo, path, true).is_ok() && wt_count(repo)? == 1u64
+
+        // Clean, and named from inside itself.
+        assert create_or_reuse_worktree(spec)?.path == path
+        assert remove_managed_worktree(path, path).is_ok() && !std.sys.Fs.exists(path)?
+        // Already deleted by hand.
+        assert create_or_reuse_worktree(spec)?.path == path
+        std.sys.Fs.remove_tree(path)?
+        assert remove_managed_worktree(repo, path).is_ok() && wt_count(repo)? == 1u64
+    }
+}
+
+test "remove refuses the main worktree and anything that is not a worktree of the repository" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-wt-foreign")?
+        defer { td.close() ?? () }
+        let root = std.path.resolve(td.path())?
+        let repo = "${root}/repo"
+        let other = "${root}/other"
+        let _ = wt_repo(repo)?
+        let _ = wt_repo(other)?
+        let foreign = create_or_reuse_worktree(ManagedWorktreeSpec { repo_dir: other.clone(), branch: "task" })?.path
+        assert wt_refused(remove_managed_worktree(repo, repo, true), "main worktree")
+        for path in [other.clone(), foreign.clone(), root.clone(), "${repo}/.git", "--force", ""] {
+            assert remove_managed_worktree(repo, path, true).is_err()
+        }
+        assert std.sys.Fs.exists("${foreign}/a.txt")? && std.sys.Fs.exists("${other}/a.txt")? && std.sys.Fs.exists("${repo}/a.txt")?
+        assert wt_failed(try create_or_reuse_worktree(ManagedWorktreeSpec { repo_dir: repo.clone(), branch: "task", explicit_path: foreign.clone() }), "is not a worktree of")
+    }
+}
+
+test "submodules stay pending until their checkout succeeds" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-wt-submodule")?
+        defer { td.close() ?? () }
+        let root = std.path.resolve(td.path())?
+        let lib = "${root}/lib"
+        let repo = "${root}/repo"
+        let _ = wt_repo(lib)?
+        let _ = wt_repo(repo)?
+        let _ = wt_git(repo, ["-c", "protocol.file.allow=always", "submodule", "--quiet", "add", lib.clone(), "lib"])?
+        let _ = wt_git(repo, ["commit", "--quiet", "-m", "lib"])?
+
+        // Git refuses to clone a submodule from a local path by default, which fails the first checkout.
+        let spec = ManagedWorktreeSpec { repo_dir: repo.clone(), branch: "task", init_submodules: true }
+        let path = canonical_worktree_path(repo, "", "task")
+        assert (try create_or_reuse_worktree(spec)).is_err()
+        let marker = std.path.join(worktree_admin_dir(repo, path)?, SUBMODULES_PENDING)
+        assert std.sys.Fs.exists(marker)? && std.sys.Fs.exists("${path}/a.txt")?
+        assert (try restore_missing_worktree(spec)).is_err() && std.sys.Fs.exists(marker)?
+        assert !wt_git(repo, ["worktree", "list", "--porcelain"])?.contains("locked")
+
+        let _ = wt_git(path, ["-c", "protocol.file.allow=always", "submodule", "--quiet", "update", "--init"])?
+        assert create_or_reuse_worktree(spec)?.reused
+        assert !std.sys.Fs.exists(marker)? && std.sys.Fs.exists("${path}/lib/a.txt")?
+    }
+}
+
+test "the pending setup marker round-trips and is kept per worktree" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-wt-setup")?
+        defer { td.close() ?? () }
+        let state = "${td.path()}/state"
+        assert !has_pending_worktree_setup(state, "/w/a")
+        clear_worktree_setup_pending(state, "/w/a")?
+        mark_worktree_setup_pending(state, "/w/a")?
+        mark_worktree_setup_pending(state, "/w/a/")?
+        assert has_pending_worktree_setup(state, "/w/a") && has_pending_worktree_setup(state, "/w/./a/") && !has_pending_worktree_setup(state, "/w/b")
+        assert std.sys.Fs.list("${state}/pending-worktree-setup")?.len() == 1u64
+        clear_worktree_setup_pending(state, "/w/a")?
+        assert !has_pending_worktree_setup(state, "/w/a")
+    }
+}

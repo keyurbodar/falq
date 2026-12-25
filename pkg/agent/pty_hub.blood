@@ -1,13 +1,21 @@
 /// Multi-terminal session manager backed by DoS-proof `std.SecureMap`, persistent live OS `pkg/pty.Pty` shells, incremental `pkg/vt.Terminal` rendering, and live subscriber fan-out.
 ///
-/// Every byte a session produces passes through `ingest`, which updates the headless screen and
-/// forwards the raw chunk to each attached client. A client that connects later starts from
-/// `vt.format_terminal_vt` of that screen and the last of its scrollback, so it never needs the byte history.
+/// Every byte a session produces passes through `ingest`, which updates the headless screen, keeps the latest
+/// [[RAW_REPLAY_MAX_BYTES]] and forwards the chunk to each attached client. A client that connects later starts from
+/// those bytes while they are the whole history, and otherwise from `vt.format_terminal_vt` of the screen.
 namespace agent
 
 /// Chunks queued per attached client; one that falls this far behind is detached and reconnects.
 priv const SUBSCRIBER_QUEUE: u64 = 1024u64
 pub const PTY_READ_CHUNK: u64 = 4096u64
+/// Raw output kept per session for replay.
+pub const RAW_REPLAY_MAX_BYTES: u64 = 65_536u64
+/// How far past the cut a trimmed replay looks for a line to start at.
+priv const RAW_REPLAY_LINE_SCAN: u64 = 4096u64
+/// Output gathered into one chunk, so that a burst takes one slot of a client's queue.
+priv const PTY_BURST_BYTES: u64 = 65_536u64
+/// Output taken from one session at a time, so that an endless one cannot hold the hub's lock.
+priv const PTY_DRAIN_BYTES: u64 = 262_144u64
 /// How long a closing terminal gets to exit by itself: this many waits without output, and reads in all.
 priv const PTY_HANGUP_WAITS: u64 = 20u64
 priv const PTY_HANGUP_WAIT_MS: i64 = 10i64
@@ -73,12 +81,24 @@ pub struct TermEntry {
     pub cols: u64
     pub term: vt.Terminal
     pub backend: TermBackend
+    /// The latest output as the program wrote it, at most [[RAW_REPLAY_MAX_BYTES]].
+    pub raw_replay: std.bytes.Bytes
+    /// Whether playing `raw_replay` to an empty terminal of this size gives `term`.
+    priv raw_is_whole: bool
     priv subscribers: Vec<TermSubscriber>
+}
+
+/// An idle shell started ahead of the terminal that will use it.
+pub struct StandbyShell {
+    pub cwd: str
+    priv pty_handle: u64
 }
 
 pub struct TerminalHubState {
     pub sessions: std.SecureMap<str, TermEntry>
     pub base_env: Vec<str> = []
+    /// Set by [[TerminalHubState.prewarm_standby]], and taken by the next [[TerminalHubState.open]] that it suits.
+    pub standby: Option<StandbyShell> = .None
     priv next_subscriber: u64 = 1u64
 }
 
@@ -131,9 +151,99 @@ priv fn TermEntry.broadcast(mut e: TermEntry, feed: TermFeed) {
 
 priv fn TermEntry.ingest(mut e: TermEntry, data: [u8]) {
     e.term.feed(data)
+    e.keep_raw(data)
     if !e.subscribers.is_empty() {
         e.broadcast(.Output { data: data.to_vec() })
     }
+}
+
+/// Appends `data` to the raw replay, dropping what no longer fits from its front.
+priv fn TermEntry.keep_raw(mut e: TermEntry, data: [u8]) {
+    let skipped = if data.len() > RAW_REPLAY_MAX_BYTES { data.len() - RAW_REPLAY_MAX_BYTES } else { 0u64 }
+    e.raw_replay.push_bytes(data[skipped..data.len()])
+    let excess = if e.raw_replay.len() > RAW_REPLAY_MAX_BYTES { e.raw_replay.len() - RAW_REPLAY_MAX_BYTES } else { 0u64 }
+    if skipped + excess == 0u64 { return }
+    e.raw_is_whole = false
+    let cut = raw_replay_start(e.raw_replay.view_of(), excess)
+    e.raw_replay.consume(cut)
+}
+
+/// Where a replay cut at `from` can start: after the next line break if one is near, else at the next character.
+priv fn raw_replay_start(raw: [u8], from: u64) -> u64 {
+    let near = std.num.min<u64>(from + RAW_REPLAY_LINE_SCAN, raw.len())
+    let newline = std.bytes.find_byte(raw, from, near, 10u8)
+    if newline < near { return newline + 1u64 }
+    let at = from
+    while at < raw.len() && at < from + 3u64 && raw[at] >= 0x80u8 && raw[at] < 0xC0u8 {
+        at += 1u64
+    }
+    at
+}
+
+/// Whether a client that plays `raw` again only draws. It must not answer a query again, since the shell would take
+/// the answer for typed input, nor ring or set the clipboard again.
+priv fn only_draws(raw: [u8]) -> bool {
+    let at: u64 = 0u64
+    while at < raw.len() {
+        let b = raw[at]
+        at += 1u64
+        // BEL, and ENQ, which asks for an answer.
+        if b == 0x07u8 || b == 0x05u8 { return false }
+        if b != 0x1Bu8 || at == raw.len() { continue }
+        let kind = raw[at]
+        at += 1u64
+        match kind {
+            // Device strings and DECID.
+            'P' | '_' | '^' | 'X' | 'Z' => return false
+            ']' => {
+                let from = at
+                while at < raw.len() && raw[at] != 0x07u8 && raw[at] != 0x1Bu8 { at += 1u64 }
+                let number = std.bytes.find_byte(raw, from, at, ';')
+                // Titles, directory, hyperlinks and prompt marks.
+                let harmless: Vec<str> = ["0", "1", "2", "7", "8", "133"]
+                if number < at && !harmless.contains(std.text.from_utf8_lossy(raw[from..number])) { return false }
+                if number == at && at < raw.len() { return false }
+                if at < raw.len() && raw[at] == 0x07u8 { at += 1u64 }
+            }
+            '[' => {
+                let from = at
+                while at < raw.len() && raw[at] >= 0x20u8 && raw[at] < 0x40u8 { at += 1u64 }
+                if at == raw.len() { break }
+                let params = raw[from..at]
+                let asks = match raw[at] {
+                    'n' | 'c' | 't' | 'x' => true
+                    'p' => std.bytes.find_byte(params, 0u64, params.len(), '$') < params.len()
+                    'q' => params.len() > 0u64 && params[0] == '>'
+                    'u' => params.len() > 0u64 && params[0] == '?'
+                    _ => false
+                }
+                if asks { return false }
+                at += 1u64
+            }
+            _ => ()
+        }
+    }
+    true
+}
+
+priv fn resize_entry(mut e: TermEntry, size: pty.WinSize) {
+    let r = size.rows.to_u64()
+    let c = size.cols.to_u64()
+    if r == e.rows && c == e.cols { return }
+    e.rows = r
+    e.cols = c
+    e.term.resize(r, c)
+    // The bytes so far were laid out for the old size.
+    if !e.raw_replay.is_empty() { e.raw_is_whole = false }
+}
+
+/// What brings a new client up to date: the raw output if that is faithful, else the screen drawn afresh.
+priv fn entry_replay_vt(e: TermEntry) -> str {
+    if e.raw_is_whole && only_draws(e.raw_replay.view_of()) {
+        let raw: Option<str> = try { .Some(std.text.from_utf8_slice(e.raw_replay.view_of())?) } catch { std.Malformed { .. } => .None }
+        if raw is .Some(text) { return text.clone() }
+    }
+    terminal_replay_vt(e.term)
 }
 
 priv fn TermEntry.finish(mut e: TermEntry, reason: str) needs { pty.PtySys, std.os.Libc } {
@@ -187,9 +297,32 @@ priv fn spawn_shell(shells: [str], opts: pty.SpawnOptions) -> pty.Pty needs { pt
     pty.Pty.spawn(shells[last], [], opts)?
 }
 
-/// What brings a new client's empty screen up to date.
+/// What brings a new client's empty screen up to date, with the modes that decide what its keys and mouse send.
 priv fn terminal_replay_vt(term: vt.Terminal) -> str {
-    vt.format_terminal_vt(term, REPLAY_SCROLLBACK_ROWS)
+    let modes = term.modes()
+    let out = if term.is_alt_screen() { "\x1b[?1049h" } else { "" }
+    out.push(vt.format_terminal_vt(term, REPLAY_SCROLLBACK_ROWS))
+    if modes.insert_mode { out.push("\x1b[4h") }
+    if modes.app_cursor { out.push("\x1b[?1h") }
+    if modes.app_keypad { out.push("\x1b=") }
+    if modes.bracketed_paste { out.push("\x1b[?2004h") }
+    if modes.focus_events { out.push("\x1b[?1004h") }
+    out.push(match modes.mouse_tracking {
+        .None => ""
+        .X10 => "\x1b[?9h"
+        .Normal => "\x1b[?1000h"
+        .Button => "\x1b[?1002h"
+        .Any => "\x1b[?1003h"
+    })
+    out.push(match modes.mouse_encoding {
+        .X10 => ""
+        .Utf8 => "\x1b[?1005h"
+        .Sgr => "\x1b[?1006h"
+        .Urxvt => "\x1b[?1015h"
+        .SgrPixel => "\x1b[?1016h"
+    })
+    if !term.kitty_flags().is_empty() { out.push("\x1b[>${term.kitty_flags().bits()}u") }
+    out
 }
 
 /// Spawns a shell on a new PTY and boxes it, so it can sit in a map. Close it with [[close_pty]].
@@ -267,6 +400,25 @@ pub fn read_pty(h: u64, mut buf: std.bytes.Bytes, wait_ms: i64) -> bool needs { 
     }) ?? true
 }
 
+/// Reads what is ready into `buf`, up to about `max_bytes`, without waiting. Returns `true` once the child is gone.
+priv fn read_pty_burst(h: u64, mut buf: std.bytes.Bytes, max_bytes: u64) -> bool needs { pty.PtySys, std.os.Libc } {
+    buf.clear()
+    std.hot.try_with_box_mut<pty.Pty, bool>(h, { mut p =>
+        try {
+            while buf.len() < max_bytes && !p.is_eof() {
+                let _ = p.read_within(mut buf, std.time.millis(0i64))?
+            }
+            p.is_eof()
+        } catch {
+            std.sys.IoError { kind, .. } => kind != .TimedOut && kind != .WouldBlock
+        }
+    }) ?? true
+}
+
+priv fn pty_has_exited(h: u64) -> bool needs { pty.PtySys, std.os.Libc } {
+    std.hot.try_with_box_mut<pty.Pty, bool>(h, { mut p => p.is_eof() || p.try_wait().is_some() }) ?? true
+}
+
 pub fn control_pty(h: u64, ctl: TermControl) -> Result<(), str> needs { pty.PtySys, std.os.Libc } {
     std.hot.try_with_box_mut<pty.Pty, Result<(), str>>(h, { mut p =>
         try {
@@ -287,13 +439,14 @@ pub fn control_pty(h: u64, ctl: TermControl) -> Result<(), str> needs { pty.PtyS
     }) ?? .Err("terminal is closed")
 }
 
-/// Moves pending PTY output of `e` to its screen and clients. Returns how many bytes moved.
-priv fn drain_local(mut e: TermEntry, max_reads: u64, wait_ms: i64) -> u64 needs { pty.PtySys, std.os.Libc } {
+/// Moves pending PTY output of `e` to its screen and clients, about `max_bytes` at most and without waiting. Returns
+/// how many bytes moved.
+priv fn drain_local(mut e: TermEntry, max_bytes: u64) -> u64 needs { pty.PtySys, std.os.Libc } {
     let moved: u64 = 0u64
-    let buf = std.bytes.Bytes.with_capacity(PTY_READ_CHUNK)
-    for _ in 0u64..max_reads {
+    let buf = std.bytes.Bytes.new()
+    while moved < max_bytes {
         let handle = if e.backend is .Local { pty_handle } { pty_handle } else { break }
-        let gone = read_pty(handle, mut buf, wait_ms)
+        let gone = read_pty_burst(handle, mut buf, std.num.min<u64>(PTY_BURST_BYTES, max_bytes - moved))
         let n = buf.len()
         if n > 0u64 {
             e.ingest(buf.view_of())
@@ -309,7 +462,48 @@ priv fn drain_local(mut e: TermEntry, max_reads: u64, wait_ms: i64) -> u64 needs
     moved
 }
 
+/// Starts an idle shell in `cwd` for the next [[TerminalHubState.open]] there, unless one is already waiting. A shell
+/// that cannot start is left to that `open` to report.
+pub fn TerminalHubState.prewarm_standby(mut st: TerminalHubState, cwd: str) needs { pty.PtySys, std.os.Libc } {
+    if st.standby is .Some(s) && pty_has_exited(s.pty_handle) {
+        st.drop_standby()
+    }
+    if st.standby is .Some(_) { return }
+    let started: Result<u64, std.sys.IoError> = try open_pty(cwd, pty_win_size(0u64, 0u64), st.base_env)
+    if started is .Ok(h) {
+        st.standby = .Some(StandbyShell { cwd: cwd.clone(), pty_handle: h })
+    }
+}
+
+priv fn TerminalHubState.drop_standby(mut st: TerminalHubState) needs { pty.PtySys, std.os.Libc } {
+    if st.standby is .Some(s) { close_pty(s.pty_handle) }
+    st.standby = .None
+}
+
+/// Makes the standby shell session `id`, if it runs in `cwd` and is still alive.
+priv fn TerminalHubState.claim_standby(mut st: TerminalHubState, id: str, cwd: str, size: pty.WinSize) -> Option<TermEntry> needs { pty.PtySys, std.os.Libc } {
+    let handle = if st.standby is .Some(s) && s.cwd == cwd { s.pty_handle } else { return .None }
+    if pty_has_exited(handle) {
+        st.drop_standby()
+        return .None
+    }
+    st.standby = .None
+    let entry = new_term_entry(id, cwd, pty_win_size(0u64, 0u64), .Local { pty_handle: handle })
+    // What it has printed was laid out for the size it started with.
+    let _ = drain_local(mut entry, PTY_BURST_BYTES)
+    if entry.backend is .Exited { return .None }
+    let rows = size.rows.to_u64()
+    let cols = size.cols.to_u64()
+    if (entry.rows != rows || entry.cols != cols) && control_pty(handle, .Resize { rows: rows, cols: cols }) is .Err(_) {
+        entry.finish("terminal closed")
+        return .None
+    }
+    resize_entry(mut entry, size)
+    .Some(move entry)
+}
+
 /// Opens a local shell as session `id`, replacing any session of that name. `base_env` is as in [[open_pty]].
+/// Uses the standby shell when it is the shell this would start.
 pub fn TerminalHubState.open(
     mut st: TerminalHubState,
     id: str,
@@ -321,9 +515,15 @@ pub fn TerminalHubState.open(
     let size = pty_win_size(rows, cols)
     let _ = st.close(id)
     let effective_env = if base_env.is_empty() { st.base_env.clone() } else { base_env.clone() }
-    let handle = open_pty(cwd, size, effective_env, if id.starts_with(ACP_TERMINAL_PREFIX) { "/bin/sh" } else { "" })?
-    let entry = new_term_entry(id, cwd, size, .Local { pty_handle: handle })
-    let _ = drain_local(mut entry, 4u64, 0i64)
+    let is_acp = id.starts_with(ACP_TERMINAL_PREFIX)
+    let warm: Option<TermEntry> = if !is_acp && effective_env == st.base_env { st.claim_standby(id, cwd, size) } else { .None }
+    let entry = if move warm is .Some(e) {
+        move e
+    } else {
+        let handle = open_pty(cwd, size, effective_env, if is_acp { "/bin/sh" } else { "" })?
+        new_term_entry(id, cwd, size, .Local { pty_handle: handle })
+    }
+    let _ = drain_local(mut entry, PTY_BURST_BYTES)
     let info = entry.info()
     st.sessions.insert(id.clone(), move entry)
     info
@@ -356,6 +556,8 @@ priv fn new_term_entry(id: str, cwd: str, size: pty.WinSize, move backend: TermB
         cols: c,
         term: vt.Terminal.new(r, c),
         backend: backend,
+        raw_replay: std.bytes.Bytes.new(),
+        raw_is_whole: true,
         subscribers: [],
     }
 }
@@ -378,6 +580,20 @@ pub fn TerminalHubState.contains(st: TerminalHubState, id: str) -> bool {
     st.sessions.get_view(id) is .Some(e) && e.backend != .Exited
 }
 
+/// Whether there is any session to [[TerminalHubState.pump]]. The standby shell is not one.
+pub fn TerminalHubState.has_sessions(st: TerminalHubState) -> bool {
+    st.sessions.len() > 0u64
+}
+
+/// The latest raw output of session `id`, at most [[RAW_REPLAY_MAX_BYTES]], empty when there is no such session.
+/// Unlike what [[TerminalHubState.attach]] returns, it may start mid-session and may hold queries that a terminal answers.
+pub fn TerminalHubState.attach_raw_replay(mut st: TerminalHubState, id: str) -> Vec<u8> needs { pty.PtySys, std.os.Libc } {
+    st.with_entry<Vec<u8>>(id, { mut e =>
+        let _ = drain_local(mut e, PTY_DRAIN_BYTES)
+        e.raw_replay.view_of().to_vec()
+    }) ?? []
+}
+
 /// Subscribes `sink` to session `id`. The returned screen and the first queued chunk are contiguous:
 /// both are taken under the hub mutex. Hands `sink` back when the session does not exist.
 pub fn TerminalHubState.attach(
@@ -395,7 +611,7 @@ pub fn TerminalHubState.attach(
     }
     let sub = TermSubscriber { id: sub_id, sink: boxed }
     let attached = st.with_entry<TermAttachment>(id, { mut e =>
-        let _ = drain_local(mut e, 64u64, 0i64)
+        let _ = drain_local(mut e, PTY_DRAIN_BYTES)
         let exited = e.backend == .Exited
         if !exited {
             e.subscribers.push(sub)
@@ -403,7 +619,7 @@ pub fn TerminalHubState.attach(
         TermAttachment {
             subscriber_id: sub_id,
             info: e.info(),
-            screen_vt: terminal_replay_vt(e.term),
+            screen_vt: entry_replay_vt(e),
             exited: exited,
         }
     })
@@ -441,10 +657,7 @@ pub fn TerminalHubState.control(mut st: TerminalHubState, id: str, ctl: TermCont
             .Exited => .Refused { reason: "terminal process has exited" }
         }
         if ctl is .Resize { rows, cols } && !(route is .Refused { .. }) {
-            let size = pty_win_size(rows, cols)
-            e.rows = size.rows.to_u64()
-            e.cols = size.cols.to_u64()
-            e.term.resize(e.rows, e.cols)
+            resize_entry(mut e, pty_win_size(rows, cols))
         }
         route
     }) ?? .Refused { reason: "terminal session not found" }
@@ -485,7 +698,7 @@ pub fn TerminalHubState.pump(mut st: TerminalHubState) -> u64 needs { pty.PtySys
     }
     let moved: u64 = 0u64
     for id in ids {
-        moved += st.with_entry<u64>(id, { mut e => drain_local(mut e, 16u64, 0i64) }) ?? 0u64
+        moved += st.with_entry<u64>(id, { mut e => drain_local(mut e, PTY_DRAIN_BYTES) }) ?? 0u64
     }
     moved
 }
@@ -502,9 +715,9 @@ pub fn TerminalHubState.exec_in(
         .Forward { .. } => fail ToolError { tool: "terminal", message: "terminal ${id} is remote: attach to /ws/terminals/${id}" }
         .Refused { reason } => fail ToolError { tool: "terminal", message: "${reason}: ${id}" }
     }
-    let max_reads: u64 = if timeout_ms > 0u64 && timeout_ms < 2000u64 { 12u64 } else { 24u64 }
+    let reads: u64 = if timeout_ms > 0u64 && timeout_ms < 2000u64 { 12u64 } else { 24u64 }
     st.with_entry<str>(id, { mut e =>
-        let _ = drain_local(mut e, max_reads, 0i64)
+        let _ = drain_local(mut e, reads * PTY_READ_CHUNK)
         vt.format_terminal_plain(e.term, 0u64)
     }) ?? ""
 }
@@ -523,6 +736,9 @@ pub fn TerminalHubState.clear(mut h: TerminalHubState, id: str) -> bool {
         e.ingest(std.bytes.of_str(CLEAR_VT).view_of())
         // On the alternate screen the sequence leaves the primary one's scrollback alone.
         e.term.clear_scrollback()
+        e.raw_replay.clear()
+        // The modes the program has set outlive the clear, but the bytes that set them are gone.
+        e.raw_is_whole = false
     }).is_some()
 }
 
@@ -532,11 +748,16 @@ priv fn TerminalHubState.take(mut st: TerminalHubState, id: str) -> Option<TermE
     st.sessions.remove(id)
 }
 
+/// Every session, and the standby shell as one more.
 priv fn TerminalHubState.take_all(mut st: TerminalHubState) -> Vec<TermEntry> {
     let out: Vec<TermEntry> = []
     for id in st.sessions.keys() {
         if st.sessions.remove(id) is .Some(e) { out.push(move e) }
     }
+    if st.standby is .Some(s) {
+        out.push(new_term_entry("", s.cwd, pty_win_size(0u64, 0u64), .Local { pty_handle: s.pty_handle }))
+    }
+    st.standby = .None
     out
 }
 
@@ -569,17 +790,18 @@ pub fn TerminalHubState.close(mut st: TerminalHubState, id: str) -> TermRoute ne
     route
 }
 
-/// Closes every session. Owning the hub means nobody else can be waiting for its lock.
+/// Closes every session and the standby shell. Owning the hub means nobody else can be waiting for its lock.
 pub fn TerminalHubState.close_all(move st: TerminalHubState) needs { pty.PtySys, std.os.Libc } {
     hang_up_entries(st.take_all())
 }
 
-/// Closes every session, leaving the hub usable. Kills shells as [[TerminalHubState.close]] does; with a shared hub
+/// Closes every session and the standby shell, leaving the hub usable. Kills shells as [[TerminalHubState.close]] does; with a shared hub
 /// use [[close_all_terminals]].
 pub fn TerminalHubState.close_each(mut st: TerminalHubState) needs { pty.PtySys, std.os.Libc } {
     for id in st.sessions.keys() {
         let _ = st.close(id)
     }
+    st.drop_standby()
 }
 
 pub fn TerminalHubState.list(st: TerminalHubState) -> Vec<TerminalInfo> {

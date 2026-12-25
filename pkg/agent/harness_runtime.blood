@@ -106,7 +106,7 @@ priv fn canonical_path(path: str) -> Option<str> needs { std.sys.Fs } {
     let candidate = path.clone()
     let missing = ""
     loop {
-        // A trailing slash would make the `stat` below follow a symlink.
+        // A trailing slash would make the `lstat` below follow a symlink.
         while candidate.len() > 1u64 && candidate.ends_with("/") {
             candidate = candidate[0u64..candidate.len() - 1u64].clone()
         }
@@ -118,7 +118,7 @@ priv fn canonical_path(path: str) -> Option<str> needs { std.sys.Fs } {
                 return .None
             }
         }
-        let entry: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(candidate)
+        let entry: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(candidate)
         match entry {
             .Ok(_) => return .None
             .Err(e) => if e.kind != .NotFound {

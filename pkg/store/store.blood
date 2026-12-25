@@ -30,6 +30,7 @@ pub fn Store.open(path: str) -> Store needs { std.sys.Clock, std.sys.Fs } fails 
     converge_v25_schema(mut db)?
     converge_orch_schema(mut db)?
     converge_timeline_schema(mut db)?
+    converge_ext_schema(mut db)?
     let tc = new_thread_cache()?
     Store { db: move db, thread_cache: move tc }
 }
@@ -43,6 +44,7 @@ pub fn Store.open_memory() -> Store needs { std.sys.Clock, std.sys.Fs } fails { 
     converge_v25_schema(mut db)?
     converge_orch_schema(mut db)?
     converge_timeline_schema(mut db)?
+    converge_ext_schema(mut db)?
     let tc = new_thread_cache()?
     Store { db: move db, thread_cache: move tc }
 }
@@ -206,6 +208,8 @@ pub fn Store.workspace_snapshot(mut s: Store, thread_limit: i64) -> WorkspaceSna
 pub fn Store.delete_thread(mut s: Store, id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
     let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
     s.db.transaction_immediate { mut db =>
+        let _ = db.exec_params("DELETE FROM session_events WHERE thread_id = ?", params.view_of())?
+        let _ = db.exec_params("DELETE FROM durable_turns WHERE thread_id = ?", params.view_of())?
         let _ = db.exec_params("DELETE FROM queued_messages WHERE thread_id = ?", params.view_of())?
         let _ = db.exec_params("DELETE FROM btw_turns WHERE thread_id = ?", params.view_of())?
         let _ = db.exec_params("DELETE FROM btw_topics WHERE thread_id = ?", params.view_of())?
@@ -468,6 +472,7 @@ pub fn Store.fork_thread(mut s: Store, req: ForkThreadInput) -> Option<ThreadRow
                 "INSERT INTO session_events (id, thread_id, author, text, created_at) SELECT ? || ROW_NUMBER() OVER (ORDER BY seq ASC), ?, author, text, created_at FROM (SELECT seq, author, text, created_at FROM session_events WHERE thread_id = ? AND seq <= ? ORDER BY seq DESC LIMIT ?) ORDER BY seq ASC",
                 copy.view_of(),
             )?
+            db_fork_turn_items(mut db, req)?
             db_fork_compactions(mut db, req, through, copied)?
         }?
         let now_ns = std.sys.Clock.wall().ns
@@ -475,6 +480,42 @@ pub fn Store.fork_thread(mut s: Store, req: ForkThreadInput) -> Option<ThreadRow
         return .Some(forked)
     }
     .None
+}
+
+/// Copies `turn_items` (tool calls, outputs, thinking, etc.) from `req.source_id` into `req.new_id`,
+/// stopping at `req.forked_from_turn_id` when set.
+priv fn db_fork_turn_items(mut db: bsqlite.Database, req: ForkThreadInput) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !req.forked_from_turn_id.is_empty() {
+        let bound_params: Vec<bsqlite.OwnedVal> = [sql_text(req.source_id), sql_text(req.forked_from_turn_id)]
+        let rs = db.query_params(
+            "SELECT COALESCE(MAX(seq), 0) FROM turn_items WHERE thread_id = ? AND turn_id = ?",
+            bound_params.view_of(),
+        )?
+        let max_seq = if rs.rows.is_empty() { 0i64 } else { val_int(rs.rows[0].vals[0]) }
+        if max_seq <= 0i64 {
+            return
+        }
+        let copy_ti: Vec<bsqlite.OwnedVal> = [
+            sql_text("${req.new_id}:ti:"),
+            sql_text(req.new_id),
+            sql_text(req.source_id),
+            .Int(max_seq),
+        ]
+        let _ = db.exec_params(
+            "INSERT INTO turn_items (id, thread_id, turn_id, kind, call_id, name, content, meta_json, attachment_ids_json, created_at) SELECT ? || ROW_NUMBER() OVER (ORDER BY seq ASC), ?, turn_id, kind, call_id, name, content, meta_json, attachment_ids_json, created_at FROM turn_items WHERE thread_id = ? AND seq <= ? ORDER BY seq ASC",
+            copy_ti.view_of(),
+        )?
+        return
+    }
+    let copy_all: Vec<bsqlite.OwnedVal> = [
+        sql_text("${req.new_id}:ti:"),
+        sql_text(req.new_id),
+        sql_text(req.source_id),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO turn_items (id, thread_id, turn_id, kind, call_id, name, content, meta_json, attachment_ids_json, created_at) SELECT ? || ROW_NUMBER() OVER (ORDER BY seq ASC), ?, turn_id, kind, call_id, name, content, meta_json, attachment_ids_json, created_at FROM turn_items WHERE thread_id = ? ORDER BY seq ASC",
+        copy_all.view_of(),
+    )?
 }
 
 pub fn Store.total_usage_summary(mut s: Store) -> UsageSummary needs { std.sys.Fs } fails { bsqlite.Error } {

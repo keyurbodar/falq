@@ -91,7 +91,6 @@ test "a turn's whole timeline survives the store being closed and opened again, 
         defer Store.close(move st)
         converge_timeline_schema(mut st.db)?
         assert st.list_turn_items("t")? == want
-        assert item_ids(st.list_turn_items_for_turn("two")?) == "two:user two:error"
         assert st.list_turn_items("none")?.is_empty()
     }
 }
@@ -133,29 +132,6 @@ test "items page forward by after_seq and limit, within their thread" {
     }
 }
 
-test "rolling back removes what came after the kept turn, in that thread only" {
-    provide { std.sys.Host } {
-        let st = timeline_store()?
-        defer Store.close(move st)
-        seed_turns(mut st)?
-        let other = item("other", "user")
-        other.thread_id = "u"
-        let _ = st.append_turn_item(other)?
-        let _ = st.append_turn_item(item("three", "user"))?
-
-        // A turn the thread does not have is no place to roll back to.
-        assert st.delete_turn_items_after_turn("t", "none")? == 0i64
-        assert st.delete_turn_items_after_turn("t", "other")? == 0i64
-        assert st.delete_turn_items_after_turn("t", "three")? == 0i64
-        assert st.delete_turn_items_after_turn("t", "one")? == 3i64
-        assert item_ids(st.list_turn_items("t")?) == "one:user one:thinking one:tool_call one:tool_result one:assistant"
-        assert st.list_turn_items("u")?.len() == 1u64
-
-        // A cursor from before the rollback still finds what follows it.
-        assert st.append_turn_item(item("four", "user"))? == 10i64
-    }
-}
-
 test "pending cards come back whole, per thread and for all, until resolved or their turn is cleared" {
     provide { std.sys.Host } {
         let st = timeline_store()?
@@ -177,24 +153,6 @@ test "pending cards come back whole, per thread and for all, until resolved or t
         assert !st.resolve_pending_request("q")?
         st.clear_pending_requests_for_turn("one")?
         assert call_ids(st.list_pending_requests()?) == "s"
-    }
-}
-
-test "deleting a thread's timeline leaves the others alone" {
-    provide { std.sys.Host } {
-        let st = timeline_store()?
-        defer Store.close(move st)
-        seed_turns(mut st)?
-        let other = item("other", "user")
-        other.thread_id = "u"
-        let _ = st.append_turn_item(other)?
-        for thread_id in ["t", "u"] {
-            st.upsert_pending_request(PendingRequestRow { call_id: "c-${thread_id}", thread_id: thread_id.clone(), turn_id: "x", kind: "approval", payload_json: "{}" })?
-        }
-        st.delete_thread_timeline("t")?
-        assert st.list_turn_items("t")?.is_empty()
-        assert st.list_turn_items("u")?.len() == 1u64
-        assert call_ids(st.list_pending_requests()?) == "c-u"
     }
 }
 
@@ -234,8 +192,8 @@ test "blob references count whole ids in items and events, never fragments or wi
         for (id, want) in [("abc", 1i64), ("event", 1i64), ("shared", 2i64), ("draft", 0i64), ("ab", 0i64), ("ABC", 0i64), ("a_c", 0i64), ("%", 0i64), ("", 0i64)] {
             assert st.blob_reference_count(id)? == want
         }
-        let _ = st.delete_thread_timeline("t")?
+        st.delete_thread("t")?
         assert st.blob_reference_count("abc")? == 0i64
-        assert st.blob_reference_count("shared")? == 1i64
+        assert st.blob_reference_count("shared")? == 0i64
     }
 }

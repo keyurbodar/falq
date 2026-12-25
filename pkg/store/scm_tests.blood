@@ -310,3 +310,41 @@ test "worktrees start from any base, never reset a branch unasked, and keep unco
         assert git_list_worktrees(repo)?.len() == 1u64 && git_list_branches(repo)?.len() == 3u64
     }
 }
+
+test "hardened git runner refuses custom filters, allows standard git-lfs, and disables gpg signing" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-scm-hardened")?
+        defer { td.close() ?? () }
+        let repo = "${td.path()}/repo"
+        new_scm_repo(repo)?
+
+        // Standard git-lfs filters are allowed; custom filters and lfs customtransfer/extension are refused.
+        assert !has_own_filters(repo)?
+        scm_test_git(repo, ["config", "filter.lfs.clean", "git-lfs clean -- %f"])?
+        scm_test_git(repo, ["config", "filter.lfs.smudge", "git-lfs smudge -- %f"])?
+        scm_test_git(repo, ["config", "filter.lfs.process", "git-lfs filter-process"])?
+        assert !has_own_filters(repo)?
+
+        for (k, v) in [
+            ("filter.evil.clean", "cat"),
+            ("filter.evil.smudge", "cat"),
+            ("filter.evil.process", "cat"),
+            ("filter.lfs.clean", "git-lfs clean -- %f; touch /tmp/pwn"),
+            ("lfs.customtransfer.evil.path", "/bin/true"),
+            ("lfs.extension.evil.clean", "/bin/true"),
+        ] {
+            scm_test_git(repo, ["config", k.clone(), v.clone()])?
+            assert has_own_filters(repo)?
+            assert (try run_hardened_git(repo, "status", ["status"])).is_err()
+            scm_test_git(repo, ["config", "--unset", k.clone()])?
+        }
+        assert !has_own_filters(repo)?
+
+        // Even with repo commit.gpgsign=true and a hostile gpg.program, git_commit_all succeeds without running it.
+        let marker = "${td.path()}/gpg-ran"
+        scm_test_git(repo, ["config", "commit.gpgsign", "true"])?
+        scm_test_git(repo, ["config", "gpg.program", "sh -c 'touch \"${marker}\"; exit 1'"])?
+        let oid = commit_file(repo, "signed-guard.txt", "safe\n")?
+        assert oid.len() == 40u64 && !std.sys.Fs.exists(marker)?
+    }
+}

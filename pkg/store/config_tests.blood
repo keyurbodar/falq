@@ -232,3 +232,8 @@ trust_grants = ["vault"]
         assert trusted2.trust_grants == ["kv", "ui_replace", "vault"]
     } }
 }
+
+test "default_harnesses includes built-in pi-rpc harness" {
+    let .Some(pi) = default_harness("pi") else { assert false; return }
+    assert pi.driver == "pi-rpc" && pi.command == "pi" && pi.args == ["--mode", "rpc"] && pi.enabled
+}

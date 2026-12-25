@@ -96,57 +96,28 @@ priv const WORKTREE_GIT_TIMEOUT_NS: u64 = 30_000_000_000u64
 /// For the steps that check files out or use the network.
 priv const WORKTREE_SLOW_GIT_TIMEOUT_NS: u64 = 600_000_000_000u64
 
-/// Execs git with only these variables, so no `FALQ_*` or provider key reaches it or a program it starts.
-/// The script is constant: git's arguments arrive as `"$@"` and are never parsed by the shell.
-priv const WORKTREE_GIT_ENV: str = r#"IFS=; set -f; exec env -i ${HOME+HOME=$HOME} ${PATH+PATH=$PATH} ${USER+USER=$USER} ${LOGNAME+LOGNAME=$LOGNAME} ${TERM+TERM=$TERM} ${LANG+LANG=$LANG} ${LC_ALL+LC_ALL=$LC_ALL} ${LC_CTYPE+LC_CTYPE=$LC_CTYPE} ${TMPDIR+TMPDIR=$TMPDIR} LANGUAGE=C GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 git "$@""#
-
 priv fn worktree_error(message: str) -> ToolError {
     ToolError { tool: "worktree", message: message.clone() }
 }
 
-/// `git -C dir args...` without the hooks, fsmonitor, ssh, password and `ext::` programs that the
-/// repository's own config may name. Returns stdout without its final newline, or fails with git's reason.
-priv fn worktree_git(dir: str, args: Vec<str>, timeout_ns: u64 = WORKTREE_GIT_TIMEOUT_NS) -> str needs { std.sys.Process } fails { ToolError } {
-    let argv: Vec<str> = [
-        "-c", WORKTREE_GIT_ENV, "sh",
-        "-C", dir.clone(),
-        "-c", "core.hooksPath=/dev/null",
-        "-c", "core.fsmonitor=false",
-        "-c", "core.sshCommand=false",
-        "-c", "core.askPass=false",
-        "-c", "protocol.ext.allow=never",
-        "-c", "core.quotepath=off",
-        "--no-pager",
-    ]
-    for a in args {
-        argv.push(a.clone())
-    }
+/// Runs `git -C dir args...` through [[store.run_hardened_git]] (all 27 `GIT_GUARDS`, custom filter
+/// refusal, clean environment). Returns stdout without its final newline, or fails with git's reason.
+priv fn worktree_git(dir: str, args: Vec<str>, timeout_ns: u64 = WORKTREE_GIT_TIMEOUT_NS) -> str needs { std.sys.Fs, std.sys.Process } fails { ToolError } {
     let out = try {
-        std.sys.Process.run_status(std.sys.Command {
-            program: "/bin/sh",
-            args: argv,
-            cwd: "",
-            stdout: .Capture,
-            stderr: .Capture,
-            timeout_ns: timeout_ns,
-        })?
+        store.run_hardened_git(dir, "worktree", args, ["LANGUAGE=C"], timeout_ns)?
     } catch {
-        std.sys.IoError { .. } => fail worktree_error("failed to run git (missing binary or timed out)")
+        store.ScmError { message, .. } => fail worktree_error(if message.is_empty() { "git failed" } else { message })
     }
-    if out.status is .Code { code } && code == 0u8 {
-        return if out.stdout.ends_with("\n") { out.stdout[0u64..out.stdout.len() - 1u64].clone() } else { out.stdout }
-    }
-    let reason = if out.stderr.trim().is_empty() { out.stdout.trim() } else { out.stderr.trim() }
-    fail worktree_error(if reason.is_empty() { "git failed" } else { reason })
+    if out.ends_with("\n") { out[0u64..out.len() - 1u64].clone() } else { out }
 }
 
 /// The commit `rev` names, if it exists.
-priv fn commit_of(repo: str, rev: str) -> Option<str> needs { std.sys.Process } {
+priv fn commit_of(repo: str, rev: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
     (try worktree_git(repo, ["rev-parse", "--verify", "--quiet", "--end-of-options", "${rev}^{commit}"])).ok()
 }
 
 /// Fails unless `name` is a valid branch name that git cannot read as an option or a revision expression.
-priv fn check_branch(repo: str, name: str) needs { std.sys.Process } fails { ToolError } {
+priv fn check_branch(repo: str, name: str) needs { std.sys.Fs, std.sys.Process } fails { ToolError } {
     if name.is_empty() || name.starts_with("-") || name == "HEAD" || name == "@" || (try worktree_git(repo, ["check-ref-format", "refs/heads/${name}"])).is_err() {
         fail worktree_error("refusing invalid branch name: '${name}'")
     }
@@ -159,7 +130,7 @@ priv struct WorktreeEntry {
 }
 
 /// The repository's worktrees; the main one is first.
-priv fn list_worktree_entries(repo: str) -> Vec<WorktreeEntry> needs { std.sys.Process } fails { ToolError } {
+priv fn list_worktree_entries(repo: str) -> Vec<WorktreeEntry> needs { std.sys.Fs, std.sys.Process } fails { ToolError } {
     let out: Vec<WorktreeEntry> = []
     for block in worktree_git(repo, ["worktree", "list", "--porcelain"])?.split("\n\n") {
         let e = WorktreeEntry { path: "" }
@@ -464,7 +435,7 @@ priv fn exclude_default_root(repo: str) needs { std.sys.Fs, std.sys.Process } fa
 // ---- base commits ----
 
 /// The commit a new branch starts from, fetched from `origin` when the spec asks for it.
-priv fn fetch_base(spec: ManagedWorktreeSpec) -> str needs { std.sys.Process } fails { ToolError } {
+priv fn fetch_base(spec: ManagedWorktreeSpec) -> str needs { std.sys.Fs, std.sys.Process } fails { ToolError } {
     let repo = spec.repo_dir.clone()
     if spec.start_from_origin && worktree_git(repo, ["remote"])?.lines().contains("origin") {
         // A hash never moves, so one already here needs no fetch.
@@ -488,7 +459,7 @@ priv fn fetch_base(spec: ManagedWorktreeSpec) -> str needs { std.sys.Process } f
     fail worktree_error("base '${spec.base_ref}' names no commit in ${repo}")
 }
 
-priv fn fetch_origin(repo: str, refspec: str) needs { std.sys.Process } fails { ToolError } {
+priv fn fetch_origin(repo: str, refspec: str) needs { std.sys.Fs, std.sys.Process } fails { ToolError } {
     let _ = worktree_git(repo, [
         "-c", "http.lowSpeedLimit=1000",
         "-c", "http.lowSpeedTime=30",
@@ -498,7 +469,7 @@ priv fn fetch_origin(repo: str, refspec: str) needs { std.sys.Process } fails { 
 }
 
 /// The spec's base as of the last fetch.
-priv fn local_base(spec: ManagedWorktreeSpec) -> Option<str> needs { std.sys.Process } {
+priv fn local_base(spec: ManagedWorktreeSpec) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
     if spec.start_from_origin && !is_full_hash(spec.base_ref) {
         let name = origin_branch(spec.base_ref)
         if name.is_empty() {
@@ -535,7 +506,7 @@ priv fn origin_branch(base_ref: str) -> str {
 }
 
 /// `origin`'s default branch as recorded by the clone, else as the remote answers.
-priv fn default_origin_branch(repo: str) -> str needs { std.sys.Process } fails { ToolError } {
+priv fn default_origin_branch(repo: str) -> str needs { std.sys.Fs, std.sys.Process } fails { ToolError } {
     if (try worktree_git(repo, ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"])) is .Ok(name) {
         return origin_branch(name)
     }
@@ -553,7 +524,7 @@ priv fn default_origin_branch(repo: str) -> str needs { std.sys.Process } fails 
 }
 
 /// Where the existing branch at `head` forked: as recorded, else its merge base with the spec's base, else `head`.
-priv fn fork_point(spec: ManagedWorktreeSpec, head: str) -> str needs { std.sys.Process } {
+priv fn fork_point(spec: ManagedWorktreeSpec, head: str) -> str needs { std.sys.Fs, std.sys.Process } {
     if recorded_base(spec.repo_dir, spec.branch) is .Some(commit) {
         return commit
     }
@@ -565,7 +536,7 @@ priv fn base_key(branch: str) -> str {
     "branch.${branch}.falq-merge-base"
 }
 
-priv fn recorded_base(repo: str, branch: str) -> Option<str> needs { std.sys.Process } {
+priv fn recorded_base(repo: str, branch: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
     if branch.is_empty() {
         return .None
     }
@@ -576,7 +547,7 @@ priv const CONFIG_LOCK_RETRIES: u64 = 3u64
 priv const CONFIG_LOCK_WAIT_MS: i64 = 75i64
 
 /// Records the base in `.git/config`, waiting out another git process that holds its lock.
-priv fn record_base(repo: str, branch: str, commit: str) needs { std.sys.Process, std.sys.Clock } fails { ToolError } {
+priv fn record_base(repo: str, branch: str, commit: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ToolError } {
     let tries = 0u64
     loop {
         try {
@@ -659,7 +630,7 @@ priv fn remove_worktree(repo_dir: str, worktree_path: str, force: bool) needs { 
     let _ = worktree_git(repo, ["worktree", "prune"])?
 }
 
-priv fn check_clean(path: str) needs { std.sys.Process } fails { ToolError } {
+priv fn check_clean(path: str) needs { std.sys.Fs, std.sys.Process } fails { ToolError } {
     let status = worktree_git(path, ["status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"])?
     if !status.is_empty() {
         fail worktree_error("${path} contains modified or untracked files:\n${status}")

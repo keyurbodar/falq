@@ -323,7 +323,7 @@ pub fn TerminalHubState.open(
     let effective_env = if base_env.is_empty() { st.base_env.clone() } else { base_env.clone() }
     let handle = open_pty(cwd, size, effective_env, if id.starts_with(ACP_TERMINAL_PREFIX) { "/bin/sh" } else { "" })?
     let entry = new_term_entry(id, cwd, size, .Local { pty_handle: handle })
-    let _ = drain_local(mut entry, 4u64, 50i64)
+    let _ = drain_local(mut entry, 4u64, 0i64)
     let info = entry.info()
     st.sessions.insert(id.clone(), move entry)
     info
@@ -504,7 +504,7 @@ pub fn TerminalHubState.exec_in(
     }
     let max_reads: u64 = if timeout_ms > 0u64 && timeout_ms < 2000u64 { 12u64 } else { 24u64 }
     st.with_entry<str>(id, { mut e =>
-        let _ = drain_local(mut e, max_reads, 50i64)
+        let _ = drain_local(mut e, max_reads, 0i64)
         vt.format_terminal_plain(e.term, 0u64)
     }) ?? ""
 }

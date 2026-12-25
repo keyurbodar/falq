@@ -131,7 +131,7 @@ pub fn ReaderPool.get_project(p: ReaderPool, id: str) -> Option<ProjectRow> need
 priv fn db_get_project(mut db: bsqlite.Database, id: str) -> Option<ProjectRow> needs { std.sys.Fs } fails { bsqlite.Error } {
     let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
     let rs = db.query_params(
-        "SELECT id, name, cwd, machine_id, setup_script, created_at, updated_at, default_model FROM projects WHERE id = ?",
+        "SELECT id, name, cwd, machine_id, setup_script, created_at, updated_at, default_model, default_harness FROM projects WHERE id = ?",
         params.view_of(),
     )?
     if rs.rows.is_empty() { .None } else { .Some(decode_project_row(rs.rows[0].vals.view_of())) }

@@ -200,7 +200,18 @@ test "the policy follows real symlinks on disk" {
         std.sys.Fs.make_dir_all(td.join("other/deep")?)?
         std.sys.Fs.symlink(td.join("other/deep")?, td.join("app/out")?)?
         std.sys.Fs.symlink(td.join("other/new")?, td.join("app/dangling")?)?
-        let verdict_for = [("a/b.txt", PolicyVerdict.Allow), ("out/x", PolicyVerdict.Ask), ("out/../x", PolicyVerdict.Ask), ("dangling", PolicyVerdict.Ask), ("dangling/", PolicyVerdict.Ask), ("../x", PolicyVerdict.Ask)]
+        std.sys.Fs.symlink("/etc/cron.d/pwn", td.join("app/cron_escape")?)?
+        std.sys.Fs.symlink(td.join("nonexistent-dir")?, td.join("app/dangling_dir")?)?
+        let verdict_for = [
+            ("a/b.txt", PolicyVerdict.Allow),
+            ("out/x", PolicyVerdict.Ask),
+            ("out/../x", PolicyVerdict.Ask),
+            ("dangling", PolicyVerdict.Ask),
+            ("dangling/", PolicyVerdict.Ask),
+            ("cron_escape", PolicyVerdict.Ask),
+            ("dangling_dir/pwn", PolicyVerdict.Ask),
+            ("../x", PolicyVerdict.Ask),
+        ]
         for c in verdict_for {
             let req = policy("edit", [c.0.clone()])
             req.cwd = td.join("app")?

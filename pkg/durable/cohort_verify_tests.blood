@@ -1,0 +1,415 @@
+namespace durable
+
+priv const COHORT_CHILDREN: u64 = 3u64
+priv const COHORT_MAX_STATES: u64 = 200000u64
+
+@derive(Copy, Eq, Hash, Show)
+priv enum CohortOp {
+    Spawn { wake: WakePolicy }
+    Settle { idx: u64, outcome: ChildState }
+    Take
+    Ack { idx: u64 }
+    Abort
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum CohortAct {
+    Do { op: CohortOp }
+    /// A call that changed nothing. Kept apart so that fairness cannot be met by calls without effect.
+    Refuse { op: CohortOp }
+}
+
+/// The first per-call law that a transition broke.
+@derive(Copy, Eq, Hash, Show)
+priv enum CohortBreach {
+    None
+    SpawnResult
+    WakeSignal
+    GhostWake
+    Batch
+    Redelivery
+    WakeCount
+    AckResult
+    AbortResult
+    SettledChildChanged
+}
+
+/// The real `CohortState` plus what an observer remembers about it.
+@derive(Eq, Hash, Show)
+priv struct CohortSpecState {
+    pub real: CohortState
+    /// How often each slot has been handed out by `take_pending_deliveries`.
+    pub deliveries: Vec<u64>
+    /// `settle` asked for a wakeup that no `take_pending_deliveries` has answered yet.
+    pub signalled: bool
+    pub breach: CohortBreach
+}
+
+/// A fault injected after the real call, to show that the checks can fail.
+@derive(Copy, Eq, Show)
+priv enum CohortBug {
+    None
+    SpawnIgnoresCap
+    WakesEarly
+    LosesWake
+    AckRequeues
+    AbortKeepsPending
+    AbortStillWakes
+    TakeSplitsBatch
+}
+
+@derive(Copy)
+priv struct CohortSpec { bug: CohortBug }
+
+// The expectations below read the raw slots rather than calling `active_count` and friends, so that a
+// mistake in those helpers cannot hide itself.
+
+priv fn cohort_running(s: CohortState) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0u64..s.slots.len() {
+        if s.slots[i].child == .Running {
+            out.push(i)
+        }
+    }
+    out
+}
+
+priv fn cohort_deliverable(s: CohortState) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let barrier = cohort_running(s).is_empty()
+    for i in 0u64..s.slots.len() {
+        if !s.parent_aborted && s.slots[i].delivery == .Pending && (barrier || s.slots[i].wake == .Always) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+priv fn CohortSpecState.blame(mut n: CohortSpecState, holds: bool, breach: CohortBreach) {
+    if !holds && n.breach == .None {
+        n.breach = breach
+    }
+}
+
+/// Runs one real call on a copy of `s` and records any law its result breaks.
+priv fn cohort_apply(m: CohortSpec, s: CohortSpecState, op: CohortOp) -> CohortSpecState {
+    let n = s.clone()
+    let running = cohort_running(s.real)
+    let aborted = s.real.parent_aborted
+    match op {
+        .Spawn { wake } => {
+            let got = n.real.spawn(wake)
+            if m.bug == .SpawnIgnoresCap && got.is_none() && !aborted {
+                n.real.slots.push(CohortSlot { wake: wake })
+                got = .Some(s.real.slots.len())
+            }
+            let admitted = !aborted && running.len() < s.real.max_concurrent
+            if m.bug != .SpawnIgnoresCap {
+                n.blame(got == (if admitted { Option.Some(s.real.slots.len()) } else { .None }), .SpawnResult)
+            }
+            if got.is_some() {
+                n.deliveries.push(0u64)
+            }
+        }
+        .Settle { idx, outcome } => {
+            let woke = n.real.settle(idx, outcome)
+            let settles = running.contains(idx) && outcome != .Running
+            if m.bug == .WakesEarly {
+                woke = woke || (settles && !aborted)
+            }
+            if m.bug == .LosesWake {
+                woke = false
+            }
+            if m.bug == .AbortStillWakes && aborted {
+                woke = true
+            }
+            n.blame(!(aborted && woke), .GhostWake)
+            let last = running.len() == 1u64
+            let expected = settles && !aborted && (s.real.slots[idx].wake == .Always || last)
+            if m.bug != .LosesWake {
+                n.blame(woke == expected, .WakeSignal)
+            }
+            n.signalled = n.signalled || woke
+        }
+        .Take => {
+            let batch = n.real.take_pending_deliveries()
+            if m.bug == .TakeSplitsBatch && batch.len() > 1u64 {
+                n.real.slots[batch[batch.len() - 1u64]].delivery = .Pending
+                batch.truncate(batch.len() - 1u64)
+            }
+            for i in batch {
+                n.deliveries[i] += 1u64
+                n.blame(s.real.slots[i].delivery == .Pending && n.deliveries[i] == 1u64, .Redelivery)
+            }
+            n.blame(!aborted || batch.is_empty(), .GhostWake)
+            n.blame(batch == cohort_deliverable(s.real), .Batch)
+            let woken = if batch.is_empty() { 0u64 } else { 1u64 }
+            n.blame(n.real.wake_count == s.real.wake_count + woken, .WakeCount)
+            n.signalled = false
+        }
+        .Ack { idx } => {
+            let ok = n.real.acknowledge(idx)
+            let seen = idx < s.real.slots.len() && s.real.slots[idx].delivery is .Pending | .Delivered
+            n.blame(ok == seen && (!ok || n.real.slots[idx].delivery == .Acked), .AckResult)
+            if m.bug == .AckRequeues && ok && !aborted && s.real.slots[idx].delivery == .Delivered {
+                n.real.slots[idx].delivery = .Pending
+                n.signalled = true
+            }
+        }
+        .Abort => {
+            let cancelled = n.real.abort_parent()
+            n.blame(cancelled == running && n.real.parent_aborted, .AbortResult)
+            for i in running {
+                n.blame(n.real.slots[i].child == .Cancelled, .AbortResult)
+            }
+            if m.bug == .AbortKeepsPending {
+                for i in 0u64..s.real.slots.len() {
+                    if s.real.slots[i].delivery == .Pending {
+                        n.real.slots[i].delivery = .Pending
+                    }
+                }
+            }
+            n.signalled = false
+        }
+    }
+    if !(op is .Take) {
+        n.blame(n.real.wake_count == s.real.wake_count, .WakeCount)
+    }
+    n.blame(n.real.parent_aborted == (aborted || op is .Abort), .AbortResult)
+    for i in 0u64..s.real.slots.len() {
+        let was = s.real.slots[i]
+        let now = n.real.slots[i]
+        n.blame(now.wake == was.wake && (was.child == .Running || now.child == was.child), .SettledChildChanged)
+    }
+    n
+}
+
+priv fn cohort_ops(s: CohortSpecState) -> Vec<CohortOp> {
+    let ops: Vec<CohortOp> = [.Take, .Abort]
+    if s.real.slots.len() < COHORT_CHILDREN {
+        ops.push(.Spawn { wake: .SettledOnly })
+        ops.push(.Spawn { wake: .Always })
+    }
+    // One index past the end, and `.Running` as an outcome, are calls that must be refused.
+    let outcomes: Vec<ChildState> = [.Running, .Completed, .Failed, .Cancelled]
+    for i in 0u64..=s.real.slots.len() {
+        ops.push(.Ack { idx: i })
+        for o in outcomes {
+            ops.push(.Settle { idx: i, outcome: o })
+        }
+    }
+    ops
+}
+
+impl verify.Named<CohortAct> for CohortSpec {
+    fn action_name(_m: CohortSpec, a: CohortAct) -> str {
+        match a {
+            .Do { op } => "${op}"
+            .Refuse { op } => "refuse ${op}"
+        }
+    }
+}
+
+impl verify.Model<CohortSpecState, CohortAct> for CohortSpec {
+    fn init(_m: CohortSpec, mut out: Vec<CohortSpecState>) {
+        for cap in 2u64..=3u64 {
+            out.push(CohortSpecState { real: CohortState.new(cap), deliveries: [], signalled: false, breach: .None })
+        }
+    }
+
+    fn actions(m: CohortSpec, s: CohortSpecState, mut out: Vec<CohortAct>) {
+        for op in cohort_ops(s) {
+            if cohort_apply(m, s, op) == s {
+                out.push(.Refuse { op: op })
+            } else {
+                out.push(.Do { op: op })
+            }
+        }
+    }
+
+    fn step(m: CohortSpec, s: CohortSpecState, a: CohortAct) -> Option<CohortSpecState> {
+        let op = match a {
+            .Do { op } => op
+            .Refuse { op } => op
+        }
+        .Some(cohort_apply(m, s, op))
+    }
+
+    fn check(_m: CohortSpec, s: CohortSpecState, mut bad: Vec<verify.FailureId>) {
+        if s.breach != .None {
+            bad.push(verify.FailureId.invariant("call", .Custom(std.text.show(s.breach))))
+        }
+        let running = cohort_running(s.real).len()
+        let pending = 0u64
+        for slot in s.real.slots {
+            if slot.delivery == .Pending {
+                pending += 1u64
+            }
+            if (slot.child == .Running) != (slot.delivery == .None) {
+                bad.push(verify.FailureId.invariant("slot", .Custom("delivery_disagrees_with_child")))
+            }
+        }
+        if running != s.real.active_count() || pending != s.real.pending_count() {
+            bad.push(verify.FailureId.invariant("counts", .Custom("count_disagrees_with_slots")))
+        }
+        if running > s.real.max_concurrent {
+            bad.push(verify.FailureId.invariant("cap", .Custom("active_exceeded_max_concurrent")))
+        }
+        if s.real.parent_aborted && (running != 0u64 || pending != 0u64) {
+            bad.push(verify.FailureId.invariant("cascade", .Custom("abort_left_running_or_pending")))
+        }
+        if !s.signalled && !cohort_deliverable(s.real).is_empty() {
+            bad.push(verify.FailureId.invariant("progress", .Custom("deliverable_result_without_wake")))
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum CohortPred {
+    Unresolved { idx: u64 }
+    Resolved { idx: u64 }
+}
+
+@derive(Copy, Eq, Show)
+priv enum CohortLaw {
+    Take
+    Settle { idx: u64 }
+}
+
+impl verify.Temporal<CohortSpecState, CohortAct, CohortPred, CohortLaw> for CohortSpec {
+    fn holds(_m: CohortSpec, p: CohortPred, s: CohortSpecState) -> bool {
+        match p {
+            .Unresolved { idx } => idx < s.real.slots.len() && s.real.slots[idx].delivery is .None | .Pending
+            .Resolved { idx } => idx < s.real.slots.len() && s.real.slots[idx].delivery is .Delivered | .Acked | .Suppressed
+        }
+    }
+
+    fn law(_m: CohortSpec, a: CohortAct) -> Option<CohortLaw> {
+        match a {
+            .Do { op: .Take } => .Some(.Take)
+            .Do { op: .Settle { idx, .. } } => .Some(.Settle { idx: idx })
+            _ => .None
+        }
+    }
+
+    fn law_bit(_m: CohortSpec, law: CohortLaw) -> u8 {
+        match law {
+            .Take => 0u8
+            .Settle { idx } => 1u8 + idx.to_u8()
+        }
+    }
+
+    fn properties(_m: CohortSpec, mut props: Vec<verify.Property<CohortPred>>, mut fair: Vec<verify.Fairness<CohortLaw>>) {
+        fair.push(.Weak { law: .Take })
+        for i in 0u64..COHORT_CHILDREN {
+            props.push(.LeadsTo { trigger: .Unresolved { idx: i }, response: .Resolved { idx: i } })
+            fair.push(.Weak { law: .Settle { idx: i } })
+        }
+    }
+}
+
+test "pkg/verify proves the cohort cap, no ghost wakes, no duplicate delivery, abort cascade and barrier progress" {
+    let sp = verify.spec<CohortSpec, CohortSpecState, CohortAct>(CohortSpec { bug: .None })
+    let space = sp.explore(verify.ExploreOptions { name: "cohort", deadlock: true, max_states: .Some(COHORT_MAX_STATES) })
+    assert space.is_exhausted() && space.states_len() >= 90000u64
+    sp.liveness(space, .{ name: "cohort" })
+
+    // If nobody has to take deliveries, a result may wait forever; otherwise the proof above is vacuous.
+    let props: Vec<verify.Property<CohortPred>> = [.LeadsTo { trigger: .Unresolved { idx: 0u64 }, response: .Resolved { idx: 0u64 } }]
+    let unfair: Vec<verify.Fairness<CohortLaw>> = []
+    sp.try_liveness_of(space, props, unfair, .{ name: "cohort" }).assert_violated()
+}
+
+priv fn cohort_mutant(bug: CohortBug, op: str, why: str) -> verify.BreakVerdict {
+    let sp = verify.spec<CohortSpec, CohortSpecState, CohortAct>(CohortSpec { bug: bug })
+    let found = sp.try_explore(verify.ExploreOptions { name: "cohort", max_states: .Some(COHORT_MAX_STATES) })
+    verify.breaks(std.text.show(bug), found.verdict, op: .Some(op.clone()), kind: .Some(.Custom(why.clone())))
+}
+
+test "the cohort model catches every injected fault" {
+    verify.assert_all_break([
+        cohort_mutant(.SpawnIgnoresCap, "cap", "active_exceeded_max_concurrent"),
+        cohort_mutant(.WakesEarly, "call", "CohortBreach.WakeSignal"),
+        cohort_mutant(.LosesWake, "progress", "deliverable_result_without_wake"),
+        cohort_mutant(.AckRequeues, "call", "CohortBreach.Redelivery"),
+        cohort_mutant(.AbortKeepsPending, "cascade", "abort_left_running_or_pending"),
+        cohort_mutant(.AbortStillWakes, "call", "CohortBreach.GhostWake"),
+        cohort_mutant(.TakeSplitsBatch, "call", "CohortBreach.Batch"),
+    ])
+}
+
+priv fn cohort_of(max_concurrent: u64, wakes: Vec<WakePolicy>) -> CohortState {
+    let c = CohortState.new(max_concurrent)
+    for i in 0u64..wakes.len() {
+        assert c.spawn(wakes[i]) == .Some(i)
+    }
+    c
+}
+
+test "three SettledOnly children coalesce into one wake carrying all three results" {
+    let c = cohort_of(3u64, [.SettledOnly, .SettledOnly, .SettledOnly])
+    assert !c.settle(1u64, .Failed)
+    assert c.take_pending_deliveries().is_empty() && c.wake_count == 0u64
+    assert !c.settle(0u64, .Completed)
+    assert c.pending_count() == 2u64
+    assert c.settle(2u64, .Cancelled)
+    assert c.take_pending_deliveries() == [0u64, 1u64, 2u64]
+    assert c.take_pending_deliveries().is_empty() && c.wake_count == 1u64
+}
+
+test "an Always child wakes at once and leaves SettledOnly siblings to the barrier" {
+    let c = cohort_of(3u64, [.SettledOnly, .Always, .SettledOnly])
+    assert !c.settle(0u64, .Completed)
+    assert c.settle(1u64, .Completed)
+    assert c.take_pending_deliveries() == [1u64]
+    assert c.settle(2u64, .Completed)
+    assert c.take_pending_deliveries() == [0u64, 2u64]
+    assert c.wake_count == 2u64
+}
+
+test "acknowledge drops a result from later batches and cancels a wake not yet taken" {
+    let c = cohort_of(2u64, [.SettledOnly, .SettledOnly])
+    assert !c.acknowledge(0u64) && !c.acknowledge(9u64)
+    assert !c.settle(0u64, .Completed)
+    assert c.acknowledge(0u64) && !c.acknowledge(0u64)
+    assert c.settle(1u64, .Completed)
+    assert c.take_pending_deliveries() == [1u64]
+    assert c.acknowledge(1u64)
+
+    assert c.spawn(.SettledOnly) == .Some(2u64)
+    assert c.settle(2u64, .Completed)
+    assert c.acknowledge(2u64)
+    assert c.take_pending_deliveries().is_empty() && c.wake_count == 1u64
+}
+
+test "abort_parent cancels running children, suppresses pending results and stays silent afterwards" {
+    let c = cohort_of(3u64, [.Always, .SettledOnly, .Always])
+    assert c.settle(0u64, .Completed)
+    assert c.abort_parent() == [1u64, 2u64]
+    assert c.slots[0].child == .Completed && c.slots[0].delivery == .Suppressed
+    assert c.slots[1].child == .Cancelled && c.slots[1].delivery == .Suppressed
+    assert c.active_count() == 0u64 && c.pending_count() == 0u64
+    assert !c.settle(2u64, .Completed) && c.slots[2].child == .Cancelled
+    assert c.take_pending_deliveries().is_empty() && c.wake_count == 0u64
+    assert c.spawn(.Always).is_none() && !c.acknowledge(0u64)
+    assert c.abort_parent().is_empty()
+}
+
+test "settle and take suppress a running or pending slot restored under an aborted parent" {
+    let c = cohort_of(2u64, [.Always, .Always])
+    assert c.settle(0u64, .Completed)
+    c.parent_aborted = true
+    assert !c.settle(1u64, .Completed) && c.slots[1].delivery == .Suppressed
+    assert c.take_pending_deliveries().is_empty() && c.wake_count == 0u64
+    assert c.slots[0].delivery == .Suppressed
+}
+
+test "spawn refuses past the cap, frees a place on settle, and reads a cap of 0 as 6" {
+    let c = cohort_of(2u64, [.SettledOnly, .SettledOnly])
+    assert c.spawn(.Always).is_none() && c.slots.len() == 2u64
+    assert !c.settle(0u64, .Running) && !c.settle(5u64, .Completed)
+    assert !c.settle(0u64, .Completed) && !c.settle(0u64, .Failed)
+    assert c.slots[0].child == .Completed
+    assert c.spawn(.Always) == .Some(2u64)
+    assert CohortState.new(0u64).max_concurrent == 6u64
+}

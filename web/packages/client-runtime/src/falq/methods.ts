@@ -7,24 +7,26 @@ import {
   type AssetResource,
 } from "@t3tools/contracts/assets";
 import { CommandId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type {
   GitActionProgressEvent,
   GitRunStackedActionInput,
   GitRunStackedActionResult,
-  VcsStatusLocalResult,
-  VcsStatusRemoteResult,
+  VcsStatusStreamEvent,
 } from "@t3tools/contracts/git";
 import {
   ORCHESTRATION_V2_WS_METHODS,
   OrchestrationV2DispatchCommandError,
+  OrchestrationV2ForceStopThreadError,
   OrchestrationV2GetThreadProjectionError,
   OrchestrationV2ThreadLaunchError,
   type OrchestrationV2ThreadStreamItem,
 } from "@t3tools/contracts/orchestrationV2";
-import { ProjectMutationError } from "@t3tools/contracts/project";
-import type { ReviewDiffPreviewSource } from "@t3tools/contracts/review";
+import { FilesystemBrowseError } from "@t3tools/contracts/filesystem";
+import { ProjectMutationError, ProjectWriteFileError } from "@t3tools/contracts/project";
 import { WS_METHODS, WsRpcGroup } from "@t3tools/contracts/rpc";
 import { TerminalNotRunningError } from "@t3tools/contracts/terminal";
+import { fileContentRevision } from "@t3tools/shared/fileContentRevision";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -44,16 +46,30 @@ import {
 import {
   createFalqWorktree,
   dispatchFalqCommand,
-  falqRejection,
   type FalqCommandContext,
   launchFalqThread,
+  moveFalqThread,
 } from "./commands.ts";
-import { FalqUnsupportedError } from "./errors.ts";
-import { falqProjectShell, findFalqProject, isFolderProjectId } from "./mapping.ts";
-import { readFalqPatch } from "./patch.ts";
+import { falqRejection, FalqUnsupportedError } from "./errors.ts";
+import {
+  readFalqBranchCommits,
+  readFalqDiffContents,
+  readFalqDiffSources,
+  readFalqRefs,
+  readFalqUpstream,
+  readFalqVcsStatus,
+  splitRemoteBranch,
+} from "./git.ts";
+import {
+  falqFolderProject,
+  falqModelFields,
+  falqProjectShell,
+  findFalqProject,
+  isFolderProjectId,
+} from "./mapping.ts";
 import { type FalqStore, projectIdOf } from "./store.ts";
 import { falqTerminalId, falqTerminalKey, type FalqTerminals } from "./terminals.ts";
-import type { FalqProject } from "./wire.ts";
+import type { FalqEvent, FalqProject, FalqThread } from "./wire.ts";
 
 type AnyRpc = RpcGroup.Rpcs<typeof WsRpcGroup>;
 type Answer<R extends Rpc.Any> =
@@ -90,91 +106,72 @@ const UPLOAD_URL_TTL_MS = 10 * 60_000;
 /** Falq names a blob only once it has the bytes, so an upload starts under a stand-in id. */
 const PENDING_UPLOAD_PREFIX = "pending-";
 const SEARCH_ENTRY_LIMIT = 200;
+/** The most text the app is given of a file that is over Falq's own limit. */
+const PARTIAL_FILE_BYTES = 1024 * 1024;
+/** Files change in bursts, and one read of the status covers them all. */
+const VCS_SETTLE_MS = 300;
+const SNIPPET_CHARS = 240;
 
 const escapeRegex = (text: string) => text.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
 
-/** `path` relative to the project folder, or null when it is outside. */
-function relativePath(project: FalqProject, base: string | null, path: string): string | null {
-  const root = project.cwd.replace(/\/+$/, "");
-  const joined = path.startsWith("/") ? path : `${root}/${base ?? ""}/${path}`;
+/** `path` from `base`, without `.` and `..`. */
+function resolvePath(base: string, path: string): string {
   const parts: Array<string> = [];
-  for (const part of joined.split("/")) {
+  for (const part of (path.startsWith("/") ? path : `${base}/${path}`).split("/")) {
     if (part === "" || part === ".") continue;
     if (part === "..") parts.pop();
     else parts.push(part);
   }
-  const resolved = `/${parts.join("/")}`;
-  if (resolved === root) return "";
-  return resolved.startsWith(`${root}/`) ? resolved.slice(root.length + 1) : null;
+  return `/${parts.join("/")}`;
+}
+
+/** `path` relative to `root`, or null when it is outside. */
+function pathInside(root: string, path: string): string | null {
+  const top = root.replace(/\/+$/, "");
+  if (path === top || path === `${top}/`) return "";
+  return path.startsWith(`${top}/`) ? path.slice(top.length + 1) : null;
+}
+
+/** Whether the event can have changed what git says about `folders`. */
+function touchesFolder(store: FalqStore, event: FalqEvent, folders: ReadonlyArray<string>) {
+  const within = (path: string) =>
+    path !== "" &&
+    folders.some(
+      (folder) => pathInside(folder, path) !== null || pathInside(path, folder) !== null,
+    );
+  switch (event.event) {
+    case "vcs_status_changed":
+      return within(event.data.cwd);
+    case "workspace_changed":
+      return within(event.data.path);
+    case "turn_settled":
+      // Falq watches projects, and a thread can work in a folder that is none.
+      return within(store.thread(event.data.thread_id)?.cwd ?? "");
+    default:
+      return false;
+  }
+}
+
+/** The part of `text` around `query`, as one line. */
+function snippetOf(text: string, query: string): string {
+  const at = text.toLowerCase().indexOf(query.toLowerCase());
+  const start = Math.max(0, at - Math.floor((SNIPPET_CHARS - query.length) / 2));
+  return text
+    .slice(start, start + SNIPPET_CHARS)
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/** The model and agent a project's new threads start with, which "" leaves to Falq. */
+function defaultModelFields(selection: ModelSelection | null | undefined) {
+  const { model, harness } =
+    selection == null ? { model: "", harness: "" } : falqModelFields(selection);
+  return { default_model: model, default_harness: harness };
 }
 
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
-function hashText(text: string): string {
-  let hash = 0x811c9dc5;
-  for (let index = 0; index < text.length; index += 1) {
-    hash = Math.imul(hash ^ text.charCodeAt(index), 0x01000193);
-  }
-  return `${text.length.toString(36)}-${(hash >>> 0).toString(36)}`;
-}
-
 // ---- git ----
-
-const readGitStatus = Effect.fnUntraced(function* (client: FalqClient, cwd: string) {
-  const { ok, summary } = yield* client.gitStatus(cwd);
-  if (!ok || summary == null) {
-    return {
-      isRepo: false,
-      hasPrimaryRemote: false,
-      isDefaultRef: false,
-      refName: null,
-      hasWorkingTreeChanges: false,
-      workingTree: { files: [], insertions: 0, deletions: 0 },
-    } satisfies VcsStatusLocalResult;
-  }
-  const patches =
-    summary.changed_files === 0
-      ? []
-      : yield* Effect.all([client.gitDiff(cwd), client.gitDiff(cwd, true)], { concurrency: 2 });
-  const files = new Map<string, { path: string; insertions: number; deletions: number }>();
-  for (const { patch } of patches) {
-    for (const file of readFalqPatch(patch)) {
-      const known = files.get(file.path);
-      files.set(file.path, {
-        path: file.path,
-        insertions: (known?.insertions ?? 0) + file.additions,
-        deletions: (known?.deletions ?? 0) + file.deletions,
-      });
-    }
-  }
-  const listed = [...files.values()];
-  const branch = summary.branch === "" || summary.branch === "HEAD" ? null : summary.branch;
-  return {
-    isRepo: true,
-    // Falq lists no remotes, and pushing to a missing one fails with git's own message.
-    hasPrimaryRemote: true,
-    isDefaultRef: branch === "main" || branch === "master",
-    refName: branch,
-    ...(summary.head_oid === "" ? {} : { headSha: summary.head_oid }),
-    hasWorkingTreeChanges: summary.changed_files > 0,
-    workingTree: {
-      ...(summary.repo_root === "" ? {} : { rootPath: summary.repo_root }),
-      files: listed,
-      // Untracked files are in Falq's count but not in its diff.
-      fileCount: Math.max(summary.changed_files, listed.length),
-      insertions: listed.reduce((total, file) => total + file.insertions, 0),
-      deletions: listed.reduce((total, file) => total + file.deletions, 0),
-    },
-  } satisfies VcsStatusLocalResult;
-});
-
-/** Falq does not compare a branch with its upstream. */
-const REMOTE_STATUS: VcsStatusRemoteResult = {
-  hasUpstream: false,
-  aheadCount: 0,
-  behindCount: 0,
-  pr: null,
-};
 
 const requireBranch = Effect.fnUntraced(function* (client: FalqClient, cwd: string) {
   const { branches } = yield* client.gitBranches(cwd);
@@ -258,28 +255,80 @@ const runGitAction = Effect.fnUntraced(function* (
 export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient {
   const { client, store, terminals, openThread } = context;
 
-  /** Falq's file endpoints take a project and a path inside it, where the app has a folder. */
-  const locate = (cwd: string) =>
-    Effect.suspend(() => {
-      const found = findFalqProject(store.projects(), cwd);
-      return found === null || found.path === null
-        ? Effect.fail(
-            falqRejection(`Falq only reads files inside a project's folder, and '${cwd}' is not.`),
-          )
-        : Effect.succeed({ project: found.project, base: found.path });
-    });
+  /** The checkouts that folders outside every project belong to, by folder. */
+  const checkouts = new Map<string, { readonly project: FalqProject; readonly cwd: string }>();
+
+  /**
+   * Falq's file endpoints take a project and, for a worktree of it, the worktree's folder. `root`
+   * is what their paths start from, and `base` where in it `cwd` is.
+   */
+  const locate = Effect.fnUntraced(function* (cwd: string) {
+    const found = findFalqProject(store.projects(), cwd);
+    if (found !== null && found.path !== null) {
+      return { project: found.project, root: found.project.cwd, base: found.path, folder: {} };
+    }
+    let checkout = checkouts.get(cwd);
+    if (checkout === undefined) {
+      const trees = yield* client.gitWorktrees(cwd).pipe(
+        Effect.map(({ worktrees }) => worktrees.map(({ path }) => path)),
+        Effect.orElseSucceed((): ReadonlyArray<string> => []),
+      );
+      const holder = trees
+        .filter((path) => pathInside(path, cwd) !== null)
+        .toSorted((left, right) => right.length - left.length)[0];
+      const project =
+        found?.project ?? store.projects().find((candidate) => trees.includes(candidate.cwd));
+      checkout = {
+        // A folder of no project at all goes to Falq as it is, which then says what it wants.
+        project: project ?? falqFolderProject(cwd, store.now()),
+        cwd: holder ?? cwd,
+      };
+      if (project !== undefined && holder !== undefined) checkouts.set(cwd, checkout);
+    }
+    return {
+      project: checkout.project,
+      root: checkout.cwd,
+      base: pathInside(checkout.cwd, cwd) ?? "",
+      folder: { cwd: checkout.cwd },
+    };
+  });
   const locatePath = Effect.fnUntraced(function* (cwd: string, path: string) {
-    const { project, base } = yield* locate(cwd);
-    const relative = relativePath(project, base, path);
+    const place = yield* locate(cwd);
+    const relative = pathInside(place.root, resolvePath(`${place.root}/${place.base}`, path));
     if (relative === null) {
       return yield* falqRejection(`'${path}' is outside the project's folder.`);
     }
-    return { project, base, relative };
+    return { ...place, relative };
   });
   /** Drops the folder of `cwd` from a project path, giving the path the app asked about. */
   const fromBase = (base: string, path: string) =>
     base !== "" && path.startsWith(`${base}/`) ? path.slice(base.length + 1) : path;
   const isInBase = (base: string, path: string) => base === "" || path.startsWith(`${base}/`);
+
+  /** A text file's content. One over Falq's limit is cut short. */
+  const readText = Effect.fnUntraced(function* (cwd: string, path: string) {
+    const { project, folder, relative } = yield* locatePath(cwd, path);
+    const file = yield* client.readFile(project.id, { path: relative, ...folder });
+    if (file.is_binary) return yield* falqRejection("This file is not text.");
+    if (file.ok) {
+      return {
+        contents: file.content,
+        byteLength: file.size_bytes,
+        truncated: file.truncated,
+      };
+    }
+    if (file.size_bytes === 0) {
+      return yield* falqRejection(
+        file.error === "" ? "Falq could not read this file." : file.error,
+      );
+    }
+    const raw = falqWorkspaceRawPath(project.id, { path: relative, ...folder });
+    return {
+      contents: yield* client.textStart(raw, PARTIAL_FILE_BYTES),
+      byteLength: file.size_bytes,
+      truncated: true,
+    };
+  });
 
   const projection = Effect.fnUntraced(function* (threadId: string) {
     const found = yield* openThread(threadId);
@@ -336,8 +385,8 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
         if (cwd === undefined) {
           return yield* new AssetWorkspaceContextNotFoundError({ resource });
         }
-        const { project, relative } = yield* locatePath(cwd, resource.path);
-        const path = falqWorkspaceRawPath(project.id, relative);
+        const { project, folder, relative } = yield* locatePath(cwd, resource.path);
+        const path = falqWorkspaceRawPath(project.id, { path: relative, ...folder });
         if (yield* client.reachable(path)) return path;
         return yield* new AssetWorkspaceAssetNotFoundError({ resource });
       }
@@ -435,15 +484,46 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
           threads: archived.map((row) => store.threadShell(row)),
         };
       }),
-    // Falq's forks and subagents are threads of their own, so a family is one thread.
-    [ORCHESTRATION_V2_WS_METHODS.getThreadFamily]: ({ threadId }) =>
-      Effect.sync(() => {
-        const row = store.thread(threadId);
-        return {
-          snapshotSequence: store.sequence,
-          threads: row === undefined || row.archived ? [] : [store.threadShell(row)],
-        };
-      }),
+    [ORCHESTRATION_V2_WS_METHODS.getThreadFamily]: Effect.fnUntraced(function* ({ threadId }) {
+      const { threads } = yield* client.threadFamily(threadId);
+      store.setLineage(threads.map(({ lineage }) => lineage));
+      return {
+        snapshotSequence: store.sequence,
+        threads: threads
+          .filter(({ thread }) => !thread.archived)
+          .map(({ thread }) => store.threadShell(store.thread(thread.id) ?? thread)),
+      };
+    }),
+    [ORCHESTRATION_V2_WS_METHODS.forceStopThread]: Effect.fnUntraced(function* (input) {
+      const running = store.activity(input.threadId)?.turnId;
+      if (input.runId !== undefined && running !== undefined && running !== input.runId) {
+        return yield* new OrchestrationV2ForceStopThreadError({
+          threadId: input.threadId,
+          reason: "superseded",
+        });
+      }
+      const outcome = yield* client.forceStop(input.threadId).pipe(
+        Effect.as("killed" as const),
+        // Nothing ran any more, which is what was asked for.
+        Effect.catchIf(
+          (error) => error._tag === "FalqRequestError" && error.code === "rejected",
+          () => Effect.succeed("released" as const),
+        ),
+      );
+      return { outcome, sharedWithThreadIds: [] };
+    }),
+    [WS_METHODS.threadsMoveWorkspace]: Effect.fnUntraced(function* ({ threadId, target }) {
+      if (target.type === "scratch") {
+        return yield* new FalqUnsupportedError({ method: "a thread without a folder" });
+      }
+      const cwd = target.type === "project" ? store.project(target.projectId)?.cwd : target.path;
+      if (cwd === undefined) return yield* falqRejection("Falq has no such project.");
+      yield* moveFalqThread(context, threadId, cwd);
+      const row = store.thread(threadId);
+      const projectId = row === undefined ? null : projectIdOf(store.projectOf(row));
+      if (projectId === null) return yield* falqRejection(`Falq has no thread '${threadId}'.`);
+      return { projectId, cwd };
+    }),
     [ORCHESTRATION_V2_WS_METHODS.getThreadTitles]: ({ threadIds }) =>
       Effect.sync(() =>
         Object.fromEntries(
@@ -461,24 +541,48 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
           .map(({ id }) => ThreadId.make(id)),
       })),
     [ORCHESTRATION_V2_WS_METHODS.searchThreads]: Effect.fnUntraced(function* (input) {
-      if (input.titlesOnly === true) return { matches: [] };
       const { threads } = yield* client.searchThreads(input.query, input.limit ?? 20);
       const wanted = input.projectIds === undefined ? null : new Set<string>(input.projectIds);
+      const query = input.query.trim();
+      const inTitle = (row: FalqThread) => row.title.toLowerCase().includes(query.toLowerCase());
+      const found = threads.filter(
+        (row) => wanted === null || wanted.has(projectIdOf(store.projectOf(row))),
+      );
+      if (input.titlesOnly === true) {
+        return {
+          matches: [],
+          snapshotSequence: store.sequence,
+          threads: found.filter(inTitle).map((row) => store.threadShell(row)),
+        };
+      }
       return {
-        matches: threads.flatMap((row) => {
-          const projectId = projectIdOf(store.projectOf(row));
-          if (wanted !== null && !wanted.has(projectId)) return [];
-          // Falq names the threads that match, not the message.
-          return [
-            {
+        matches: yield* Effect.forEach(
+          found,
+          Effect.fnUntraced(function* (row) {
+            // Falq names the threads that match, not the message, which is in the thread's own.
+            const { events } = yield* client
+              .thread(row.id)
+              .pipe(Effect.orElseSucceed(() => ({ events: [] })));
+            const said = events.findLast(({ text }) =>
+              text.toLowerCase().includes(query.toLowerCase()),
+            );
+            const text = said?.text ?? (inTitle(row) || row.brief === "" ? row.title : row.brief);
+            return {
               threadId: ThreadId.make(row.id),
-              projectId,
-              source: "user" as const,
-              snippet: (row.brief === "" ? row.title : row.brief).slice(0, 240),
-              messageCreatedAt: null,
-            },
-          ];
-        }),
+              projectId: projectIdOf(store.projectOf(row)),
+              source:
+                said === undefined || said.author === "user"
+                  ? ("user" as const)
+                  : ("assistant" as const),
+              snippet: snippetOf(text, query),
+              messageCreatedAt:
+                said === undefined
+                  ? null
+                  : DateTime.formatIso(DateTime.makeUnsafe(said.created_at)),
+            };
+          }),
+          { concurrency: 6 },
+        ),
       };
     }),
     [ORCHESTRATION_V2_WS_METHODS.getTurnItem]: Effect.fnUntraced(function* (input) {
@@ -525,7 +629,7 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
           setup_script: "",
           created_at: nowMs,
           updated_at: nowMs,
-          default_model: mutation.defaultModelSelection?.model ?? "",
+          ...defaultModelFields(mutation.defaultModelSelection),
         };
         yield* client.createProject(project).pipe(Effect.mapError(fail));
         store.setProject(project);
@@ -551,7 +655,7 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
             ...(workspaceRoot === undefined ? {} : { root_path: workspaceRoot }),
             ...(defaultModelSelection === undefined
               ? {}
-              : { default_model: defaultModelSelection?.model ?? "" }),
+              : defaultModelFields(defaultModelSelection)),
           })
           .pipe(Effect.mapError(fail));
         if (project != null) store.setProject(project);
@@ -566,9 +670,13 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
           };
     }),
     [WS_METHODS.projectsListEntries]: Effect.fnUntraced(function* (input) {
-      const { project, base, relative } = yield* locatePath(input.cwd, input.directoryPath ?? "");
+      const { project, folder, base, relative } = yield* locatePath(
+        input.cwd,
+        input.directoryPath ?? "",
+      );
       const reply = yield* client.workspaceEntries(project.id, {
         path: relative,
+        ...folder,
         // Without a folder the app wants the whole tree; with one, what is directly inside.
         ...(input.directoryPath === undefined ? { depth: 0 } : {}),
       });
@@ -581,11 +689,11 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
       };
     }),
     [WS_METHODS.projectsSearchEntries]: Effect.fnUntraced(function* (input) {
-      const { project, base } = yield* locate(input.cwd);
-      const folder = base === "" ? {} : { path: base };
+      const { project, folder, base } = yield* locate(input.cwd);
+      const within = base === "" ? folder : { path: base, ...folder };
       const listed = input.query === "" || input.kind === "directory";
       const found = listed
-        ? yield* client.workspaceEntries(project.id, { ...folder, depth: 0 }).pipe(
+        ? yield* client.workspaceEntries(project.id, { ...within, depth: 0 }).pipe(
             Effect.map(({ entries, truncated }) => ({
               truncated,
               entries: entries.flatMap(({ path, kind }) =>
@@ -595,12 +703,14 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
               ),
             })),
           )
-        : yield* client.workspaceSearch(project.id, input.query, SEARCH_ENTRY_LIMIT).pipe(
-            Effect.map(({ results, truncated }) => ({
-              truncated,
-              entries: results.map(({ path }) => ({ path, kind: "file" as const })),
-            })),
-          );
+        : yield* client
+            .workspaceSearch(project.id, { q: input.query, limit: SEARCH_ENTRY_LIMIT, ...folder })
+            .pipe(
+              Effect.map(({ results, truncated }) => ({
+                truncated,
+                entries: results.map(({ path }) => ({ path, kind: "file" as const })),
+              })),
+            );
       const entries = found.entries.flatMap((entry) =>
         !isInBase(base, entry.path) ||
         (input.kind !== undefined && entry.kind !== input.kind) ||
@@ -614,14 +724,14 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
       };
     }),
     [WS_METHODS.projectsSearchContents]: Effect.fnUntraced(function* (input) {
-      const { project, base } = yield* locate(input.cwd);
+      const { project, folder, base } = yield* locate(input.cwd);
       const literal = input.useRegex ? input.query : escapeRegex(input.query);
       const pattern = input.wholeWord ? `\\b(?:${literal})\\b` : literal;
-      const reply = yield* client.workspaceGrep(
-        project.id,
-        input.caseSensitive ? pattern : `(?i)${pattern}`,
-        input.limit,
-      );
+      const reply = yield* client.workspaceGrep(project.id, {
+        q: input.caseSensitive ? pattern : `(?i)${pattern}`,
+        limit: input.limit,
+        ...folder,
+      });
       // Falq reports where a line's first match starts; the rest are found here.
       let ranges: RegExp | null = null;
       try {
@@ -651,45 +761,129 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
       };
     }),
     [WS_METHODS.projectsReadFile]: Effect.fnUntraced(function* (input) {
-      const { project, relative } = yield* locatePath(input.cwd, input.relativePath);
-      const missing = { relativePath: input.relativePath, contents: "", byteLength: 0 };
-      const file = yield* client.readFile(project.id, relative).pipe(
+      const { relativePath } = input;
+      const file = yield* readText(input.cwd, relativePath).pipe(
         Effect.catchIf(
           (error) => error.status === 404 && input.allowMissing === true,
           () => Effect.succeed(null),
         ),
       );
-      if (file === null) return { ...missing, truncated: false, exists: false };
-      if (file.is_binary) return yield* falqRejection("This file is not text.");
-      return {
-        relativePath: input.relativePath,
-        contents: file.content,
-        byteLength: file.size_bytes,
-        truncated: false,
-        exists: true,
-      };
+      return file === null
+        ? { relativePath, contents: "", byteLength: 0, truncated: false, exists: false }
+        : { relativePath, ...file, exists: true };
     }),
     [WS_METHODS.projectsWriteFile]: Effect.fnUntraced(function* (input) {
-      const { project, relative } = yield* locatePath(input.cwd, input.relativePath);
-      yield* client.writeFile(project.id, relative, input.contents);
-      return { relativePath: input.relativePath };
+      const { cwd, relativePath, contents, ifRevisions } = input;
+      const { project, folder, relative } = yield* locatePath(cwd, relativePath);
+      if (ifRevisions !== undefined) {
+        const current = yield* readText(cwd, relativePath).pipe(
+          Effect.catchIf(
+            (error) => error.status === 404,
+            () => Effect.succeed(null),
+          ),
+        );
+        const allowed = [...ifRevisions, fileContentRevision(contents)];
+        if (current === null || !allowed.includes(fileContentRevision(current.contents))) {
+          return yield* new ProjectWriteFileError({
+            cwd,
+            relativePath,
+            failure: "changed_on_disk",
+          });
+        }
+      }
+      yield* client.writeFile(project.id, {
+        path: relative,
+        content: contents,
+        ...folder,
+        ...(ifRevisions === undefined ? {} : { if_revisions: ifRevisions }),
+      });
+      return { relativePath };
+    }),
+    [WS_METHODS.filesystemBrowse]: Effect.fnUntraced(function* (input) {
+      const { partialPath, cwd } = input;
+      const typed = partialPath.replace(/^~(?=\/|$)/, "");
+      // Falq starts at its home directory, and takes no `~` for it.
+      const home = typed === partialPath ? "" : (yield* client.browse()).path;
+      if (home === "" && !typed.startsWith("/") && cwd === undefined) {
+        return yield* new FilesystemBrowseError({
+          partialPath,
+          failure: "current_project_required",
+        });
+      }
+      // What follows the last slash is the start of a name still being typed.
+      const split = typed.lastIndexOf("/") + 1;
+      const parentPath = resolvePath(
+        home === "" ? (cwd ?? "") : home,
+        home === "" ? typed.slice(0, split) : typed.slice(0, split).replace(/^\/+/, ""),
+      );
+      const prefix = typed.slice(split).toLowerCase();
+      const reply = yield* client.browse(parentPath).pipe(
+        Effect.mapError(
+          (cause) =>
+            new FilesystemBrowseError({
+              partialPath,
+              cwd,
+              failure: "read_directory_failed",
+              parentPath,
+              pathMissing: cause.status === 404,
+              cause,
+            }),
+        ),
+      );
+      return {
+        parentPath: reply.path === "" ? parentPath : reply.path,
+        entries: reply.entries.flatMap(({ name, path, kind }) =>
+          kind === "dir" &&
+          name.toLowerCase().startsWith(prefix) &&
+          (prefix.startsWith(".") || !name.startsWith("."))
+            ? [{ name, fullPath: path }]
+            : [],
+        ),
+      };
     }),
 
     // ---- git ----
     [WS_METHODS.subscribeVcsStatus]: (input) =>
-      // The app asks again whenever a turn ends or a panel opens.
-      Stream.fromEffect(
-        readGitStatus(client, input.cwd).pipe(
-          Effect.map((local) => ({
-            _tag: "snapshot" as const,
-            local,
-            remote: local.isRepo ? REMOTE_STATUS : null,
-          })),
-        ),
-      ).pipe(Stream.concat(Stream.never)),
+      Stream.unwrap(
+        Effect.gen(function* () {
+          const news = yield* Queue.unbounded<void>();
+          let folders = [input.cwd];
+          // Listens before the first read, which may miss what changes meanwhile.
+          const stop = store.listenEvents((event) => {
+            if (touchesFolder(store, event, folders)) Queue.offerUnsafe(news, undefined);
+          });
+          yield* Effect.addFinalizer(() => Effect.sync(stop));
+          let last = yield* readFalqVcsStatus(client, input.cwd);
+          const first: VcsStatusStreamEvent = { _tag: "snapshot", ...last };
+          const root = last.local.workingTree.rootPath;
+          if (root !== undefined) folders = [input.cwd, root];
+          const changes = Stream.fromQueue(news).pipe(
+            Stream.debounce(VCS_SETTLE_MS),
+            // Should it fail, the next change asks again.
+            Stream.mapEffect(() =>
+              readFalqVcsStatus(client, input.cwd).pipe(Effect.orElseSucceed(() => last)),
+            ),
+            Stream.flatMap(({ local, remote }) => {
+              const events: Array<VcsStatusStreamEvent> = [];
+              if (JSON.stringify(local) !== JSON.stringify(last.local)) {
+                events.push({ _tag: "localUpdated", local });
+              }
+              if (remote !== null && JSON.stringify(remote) !== JSON.stringify(last.remote)) {
+                events.push({ _tag: "remoteUpdated", remote });
+              }
+              last = { local, remote };
+              return Stream.fromIterable(events);
+            }),
+          );
+          return Stream.concat(Stream.succeed(first), changes);
+        }),
+      ),
     [WS_METHODS.vcsRefreshStatus]: (input) =>
-      readGitStatus(client, input.cwd).pipe(
-        Effect.map((local) => ({ ...local, ...REMOTE_STATUS })),
+      readFalqVcsStatus(client, input.cwd).pipe(
+        Effect.map(({ local, remote }) => ({
+          ...local,
+          ...(remote ?? { hasUpstream: false, aheadCount: 0, behindCount: 0, pr: null }),
+        })),
       ),
     [WS_METHODS.vcsListRefs]: Effect.fnUntraced(function* (input) {
       const { ok } = yield* client.gitStatus(input.cwd);
@@ -702,68 +896,80 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
           totalCount: 0,
         };
       }
-      const [{ branches }, { worktrees }] = yield* Effect.all(
-        [client.gitBranches(input.cwd), client.gitWorktrees(input.cwd)],
-        { concurrency: 2 },
-      );
+      const { local, remote, hasPrimaryRemote } = yield* readFalqRefs(client, input.cwd);
+      const names = new Set(local.map(({ name }) => name));
       const query = input.query?.toLowerCase() ?? "";
-      const found = branches.filter(
-        ({ name }) => input.refKind !== "remote" && name.toLowerCase().includes(query),
-      );
+      const kind = input.refKind ?? "all";
+      const found = [
+        ...(kind === "remote" ? [] : local),
+        ...(kind === "local"
+          ? []
+          : remote.filter(
+              ({ name }) =>
+                kind === "remote" ||
+                input.includeMatchingRemoteRefs === true ||
+                !names.has(splitRemoteBranch(name).branch),
+            )),
+      ].filter(({ name }) => name.toLowerCase().includes(query));
       const start = input.cursor ?? 0;
       const end = start + (input.limit ?? 100);
       return {
         isRepo: true,
-        hasPrimaryRemote: true,
-        refs: found.slice(start, end).map(({ name, current }) => ({
-          name,
-          current,
-          isDefault: name === "main" || name === "master",
-          worktreePath:
-            worktrees.find(({ branch }) => branch === name || branch === `refs/heads/${name}`)
-              ?.path ?? null,
-        })),
+        hasPrimaryRemote,
+        refs: found.slice(start, end),
         nextCursor: end < found.length ? end : null,
         totalCount: found.length,
       };
     }),
-    [WS_METHODS.vcsCreateRef]: Effect.fnUntraced(function* (input) {
-      if (input.switchRef !== true) {
-        return yield* new FalqUnsupportedError({
-          method: "creating a branch without checking it out",
-        });
-      }
-      yield* client.gitCheckout(input.cwd, input.refName, true);
-      return { refName: input.refName };
-    }),
-    [WS_METHODS.vcsSwitchRef]: (input) =>
+    [WS_METHODS.vcsInit]: (input) => client.gitInit(input.cwd).pipe(Effect.asVoid),
+    [WS_METHODS.vcsCreateRef]: (input) =>
       client
-        .gitCheckout(input.cwd, input.refName)
-        .pipe(Effect.as({ refName: input.refName as string | null })),
+        .gitCreateBranch(input.cwd, {
+          branch: input.refName,
+          switch_to: input.switchRef === true,
+        })
+        .pipe(Effect.as({ refName: input.refName })),
+    [WS_METHODS.vcsSwitchRef]: Effect.fnUntraced(function* ({ cwd, refName }) {
+      const { local, remote } = yield* readFalqRefs(client, cwd);
+      const isRemote =
+        !local.some(({ name }) => name === refName) && remote.some(({ name }) => name === refName);
+      if (!isRemote) {
+        yield* client.gitCheckout(cwd, refName);
+        return { refName };
+      }
+      // Checking out a remote's branch itself would leave no branch to commit to.
+      const { branch } = splitRemoteBranch(refName);
+      yield* local.some(({ name }) => name === branch)
+        ? client.gitCheckout(cwd, branch)
+        : client.gitCreateBranch(cwd, { branch, base_ref: refName, switch_to: true });
+      return { refName: branch };
+    }),
     [WS_METHODS.vcsPull]: Effect.fnUntraced(function* (input) {
       const before = (yield* client.gitStatus(input.cwd)).summary?.head_oid;
       yield* client.gitPull(input.cwd);
-      const { summary } = yield* client.gitStatus(input.cwd);
+      const [{ summary }, { status: upstream }] = yield* Effect.all([
+        client.gitStatus(input.cwd),
+        readFalqUpstream(client, input.cwd),
+      ]);
       return {
         status:
           summary?.head_oid === before ? ("skipped_up_to_date" as const) : ("pulled" as const),
         refName: summary?.branch ?? (yield* requireBranch(client, input.cwd)),
-        upstreamRef: null,
+        upstreamRef: upstream?.upstream_ref || null,
       };
     }),
     [WS_METHODS.vcsCreateWorktree]: Effect.fnUntraced(function* (input) {
-      if (input.newRefName === undefined) {
-        return yield* new FalqUnsupportedError({ method: "a worktree of an existing branch" });
-      }
-      const path = yield* createFalqWorktree(context, input.cwd, {
-        branch: input.newRefName,
-        baseRef: input.refName,
-        path: input.path ?? undefined,
+      const { cwd, refName, newRefName } = input;
+      const branch = newRefName ?? refName;
+      const path = yield* createFalqWorktree(context, cwd, {
+        branch,
+        create: newRefName !== undefined,
+        baseRef: newRefName === undefined ? undefined : (input.baseRefName ?? refName),
       });
-      return { worktree: { path, refName: input.newRefName } };
+      return { worktree: { path, refName: branch } };
     }),
     [WS_METHODS.vcsRemoveWorktree]: (input) =>
-      client.gitRemoveWorktree(input.cwd, input.path).pipe(Effect.asVoid),
+      client.gitRemoveWorktree(input.cwd, input.path, input.force === true).pipe(Effect.asVoid),
     [WS_METHODS.gitRunStackedAction]: (input) =>
       Stream.unwrap(
         Effect.gen(function* () {
@@ -798,48 +1004,56 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
         }),
       ),
     [WS_METHODS.reviewGetDiffPreview]: Effect.fnUntraced(function* (input) {
-      // Falq diffs against the last commit alone, so that is the base when the app leaves it open.
-      const { baseRef = "HEAD", sourceKind: kind = "working-tree" } = input;
-      if (input.commitSha !== undefined || baseRef !== "HEAD") {
-        return yield* new FalqUnsupportedError({ method: "comparing branches or commits" });
-      }
-      const [unstaged, staged] = yield* Effect.all(
-        [client.gitDiff(input.cwd), client.gitDiff(input.cwd, true)],
-        { concurrency: 2 },
+      const sources = yield* readFalqDiffSources(client, input);
+      return { cwd: input.cwd, generatedAt: yield* DateTime.now, sources };
+    }),
+    [WS_METHODS.reviewGetBranchCommits]: (input) =>
+      readFalqBranchCommits(client, input.cwd, input.baseRef),
+    [WS_METHODS.reviewGetDiffFileContents]: Effect.fnUntraced(function* (input) {
+      const { summary } = yield* client.gitStatus(input.cwd);
+      const root = summary?.repo_root || input.cwd;
+      return yield* readFalqDiffContents(client, input, (path) =>
+        readText(input.cwd, `${root}/${path}`).pipe(Effect.map(({ contents }) => contents)),
       );
-      const wanted =
-        input.files === undefined && input.file === undefined
-          ? null
-          : new Set(
-              [...(input.files ?? []), ...(input.file ? [input.file] : [])].map((f) => f.path),
-            );
-      const diff = [staged.patch, unstaged.patch].filter((patch) => patch !== "").join("");
-      const files = readFalqPatch(diff).map((file) => ({
-        path: file.path,
-        previousPath: file.previousPath,
-        changeType:
-          file.change === "added"
-            ? ("new" as const)
-            : file.change === "deleted"
-              ? ("deleted" as const)
-              : file.change === "renamed"
-                ? ("rename-changed" as const)
-                : ("change" as const),
-        additions: file.additions,
-        deletions: file.deletions,
-      }));
-      const source: ReviewDiffPreviewSource = {
-        id: kind,
-        kind,
-        title: "Working tree",
-        baseRef,
-        headRef: null,
-        diff,
-        diffHash: hashText(diff),
-        truncated: false,
-        files: wanted === null ? files : files.filter(({ path }) => wanted.has(path)),
+    }),
+
+    // ---- agents ----
+    [WS_METHODS.serverSearchAcpRegistry]: Effect.fnUntraced(function* (input) {
+      const { agents } = yield* client.acpRegistry;
+      const query = input.query.toLowerCase();
+      const orNull = (text: string) => (text.trim() === "" ? null : text.trim());
+      return {
+        agents: agents
+          .filter(({ id, name, description }) =>
+            [id, name, description].some((text) => text.toLowerCase().includes(query)),
+          )
+          .slice(0, input.limit)
+          .map((agent) => ({
+            id: agent.id,
+            name: agent.name.trim() || agent.id,
+            version: agent.version.trim() || "latest",
+            description: agent.description,
+            authors: agent.authors,
+            license: orNull(agent.license),
+            website: orNull(agent.website),
+            repository: orNull(agent.repository),
+            icon: orNull(agent.icon),
+            distribution: agent.distribution,
+            integrity:
+              agent.distribution === "binary" ? ("sha256" as const) : ("registry" as const),
+          })),
       };
-      return { cwd: input.cwd, generatedAt: yield* DateTime.now, sources: [source] };
+    }),
+    [WS_METHODS.serverPrepareAcpRegistryAgent]: Effect.fnUntraced(function* ({ agentId }) {
+      const agent = (yield* client.acpRegistry).agents.find(({ id }) => id === agentId);
+      if (agent === undefined) return yield* falqRejection(`The registry has no '${agentId}'.`);
+      yield* client.installAcpAgent(agentId);
+      return {
+        agentId: agent.id,
+        version: agent.version.trim() || "latest",
+        distribution: agent.distribution,
+        prepared: true as const,
+      };
     }),
 
     // ---- terminals ----
@@ -861,7 +1075,15 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
           ? Effect.void
           : Effect.fail(notRunning(input)),
       ),
-    [WS_METHODS.terminalClear]: (input) => Effect.sync(() => terminals.clear(input)),
+    [WS_METHODS.terminalClear]: (input) =>
+      client.clearTerminal(falqTerminalId(input)).pipe(
+        // One that already ended has nothing left to clear.
+        Effect.catchIf(
+          (error) => error.status === 404 || error.code === "rejected",
+          () => Effect.void,
+        ),
+        Effect.andThen(Effect.sync(() => terminals.clear(input))),
+      ),
     [WS_METHODS.terminalClose]: (input) =>
       Effect.gen(function* () {
         const { terminalId, threadId } = input;
@@ -886,7 +1108,12 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
         client.terminals.pipe(
           Effect.map((reply) =>
             listening((emit) => {
-              const stop = terminals.listenMetadata(emit);
+              const stops = [
+                terminals.listenMetadata(emit),
+                store.listenEvents((event) => {
+                  if (event.event === "terminal_updated") terminals.updated(event.data);
+                }),
+              ];
               emit({
                 type: "snapshot",
                 terminals: reply.terminals.flatMap(({ id, cwd }) => {
@@ -894,7 +1121,7 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
                   return key === null ? [] : [terminals.summary(key, cwd)];
                 }),
               });
-              return stop;
+              return () => stops.forEach((stop) => stop());
             }),
           ),
         ),

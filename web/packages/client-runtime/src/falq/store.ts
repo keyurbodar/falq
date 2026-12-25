@@ -3,7 +3,9 @@
  * It outlives connections, so a reconnect resumes from its cursors instead of loading again.
  */
 import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
 import type { ExecutionEnvironmentDescriptor } from "@t3tools/contracts/environment";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { OrchestrationProjectShell } from "@t3tools/contracts/orchestrationProject";
 import type {
   OrchestrationV2ShellStreamItem,
@@ -14,6 +16,7 @@ import type { ServerConfig, ServerConfigStreamEvent } from "@t3tools/contracts/s
 import {
   falqAppThread,
   falqFolderProject,
+  falqModelFields,
   type FalqThreadActivity,
   falqProjectShell,
   falqServerConfig,
@@ -22,12 +25,15 @@ import {
   isOpenRun,
 } from "./mapping.ts";
 import type { FalqCursor, FalqCursors } from "./socket.ts";
-import { FalqThreadModel } from "./thread.ts";
+import { type FalqSubagentState, FalqThreadModel } from "./thread.ts";
 import {
   FALQ_APP_CHANNEL,
   type FalqBootstrap,
   type FalqEvent,
+  type FalqLineage,
+  type FalqMachine,
   type FalqProject,
+  type FalqSubagent,
   type FalqThread,
   falqThreadChannel,
   type FalqTurn,
@@ -39,6 +45,8 @@ export interface FalqStoreHooks {
   readonly onUnknownTurn: (threadId: string) => void;
   /** An open thread's turn ended, so its changed files can be read. */
   readonly onTurnSettled: (threadId: string, turnId: string) => void;
+  /** An open thread got a message no event tells of, so its history is to be read again. */
+  readonly onReload: (threadId: string) => void;
   /** The thread's history is let go of, so its channel need not be followed. */
   readonly onModelDropped: (threadId: string) => void;
 }
@@ -46,6 +54,7 @@ export interface FalqStoreHooks {
 export const NO_HOOKS: FalqStoreHooks = {
   onUnknownTurn: () => {},
   onTurnSettled: () => {},
+  onReload: () => {},
   onModelDropped: () => {},
 };
 
@@ -54,12 +63,20 @@ type Listener<Item> = (item: Item) => void;
 /** Idle thread histories kept so that going back to a thread is immediate. */
 const KEPT_THREADS = 8;
 
+const TASK_STATUS: Readonly<Record<string, FalqSubagentState["status"]>> = {
+  running: "running",
+  completed: "completed",
+  cancelled: "cancelled",
+};
+
 export class FalqStore {
   readonly cursors: FalqCursors = new Map();
   descriptor: ExecutionEnvironmentDescriptor;
   hooks: FalqStoreHooks = NO_HOOKS;
   /** The epoch of the bootstrap this holds; empty until there is one to trust. */
   epoch = "";
+  /** Files by blob id, which Falq's rows only name. */
+  readonly attachments = new Map<string, ChatAttachment>();
 
   readonly #now: () => number;
   readonly #projects = new Map<string, FalqProject>();
@@ -67,9 +84,18 @@ export class FalqStore {
   readonly #activity = new Map<string, FalqThreadActivity>();
   readonly #visitedAt = new Map<string, number>();
   readonly #models = new Map<string, FalqThreadModel>();
+  readonly #lineage = new Map<string, FalqLineage>();
+  readonly #subagents = new Map<string, FalqSubagentState>();
+  /** The agent settings chosen for a thread, which Falq takes with a message and does not keep. */
+  readonly #selections = new Map<string, ModelSelection>();
+  readonly #eventListeners = new Set<Listener<FalqEvent>>();
   readonly #shellListeners = new Set<Listener<OrchestrationV2ShellStreamItem>>();
   readonly #configListeners = new Set<Listener<ServerConfigStreamEvent>>();
-  #catalog: Pick<FalqBootstrap, "models" | "harnesses" | "commands" | "server_time_ms"> = {
+  #catalog: Pick<
+    FalqBootstrap,
+    "models" | "harnesses" | "commands" | "machines" | "server_time_ms"
+  > = {
+    machines: [],
     models: [],
     harnesses: [],
     commands: [],
@@ -152,9 +178,39 @@ export class FalqStore {
   }
 
   #apply(event: FalqEvent): void {
+    this.#absorb(event);
+    for (const listener of this.#eventListeners) listener(event);
+  }
+
+  /** Reports every app event once what this holds is up to date with it. */
+  listenEvents(listener: Listener<FalqEvent>): () => void {
+    this.#eventListeners.add(listener);
+    return () => void this.#eventListeners.delete(listener);
+  }
+
+  #absorb(event: FalqEvent): void {
     switch (event.event) {
       case "thread_updated":
         return this.setThread(event.data.thread);
+      case "thread_removed":
+        return this.removeThread(event.data.thread_id);
+      case "machine_status_changed": {
+        const { machine_id: id, status } = event.data;
+        const machines = this.#catalog.machines.map((machine) =>
+          machine.id === id ? { ...machine, status } : machine,
+        );
+        this.#catalog = { ...this.#catalog, machines };
+        return;
+      }
+      case "subagent_started":
+        return this.setSubagents([event.data]);
+      case "subagent_progress": {
+        const task = this.#subagents.get(event.data.task_id);
+        if (task !== undefined) this.#setTask({ ...task, progress: event.data.progress });
+        return;
+      }
+      case "subagent_finished":
+        return this.setSubagents([{ ...event.data, error_msg: event.data.error }]);
       case "project_updated":
         return this.setProject(event.data.project);
       case "project_removed":
@@ -162,19 +218,16 @@ export class FalqStore {
       case "models_updated":
         return this.setModels(event.data.models);
       case "turn_started": {
-        const { thread_id: threadId, turn_id: turnId } = event.data;
+        const { thread_id: threadId, turn_id: turnId, prompt, created_at: atMs } = event.data;
         const model = this.#models.get(threadId);
-        if (model?.loaded) {
-          if (model.turns.some((turn) => turn.id === turnId)) model.start(turnId, null);
-          // Its prompt is only in Falq's list of running turns.
-          else this.hooks.onUnknownTurn(threadId);
-        }
+        if (model?.loaded) model.start(turnId, { text: prompt, atMs: atMs || this.#now() });
         this.#setActivity(threadId, { turnId, status: "running", completedAtMs: null });
         return;
       }
       case "turn_settled": {
         const { turn_id: turnId, phase, error } = event.data;
-        const threadId = threadIdOfTurn(turnId, (id) => this.#threads.has(id));
+        const threadId =
+          event.data.thread_id || threadIdOfTurn(turnId, (id) => this.#threads.has(id));
         if (threadId === null) return;
         this.#setActivity(threadId, {
           turnId,
@@ -236,6 +289,8 @@ export class FalqStore {
     this.#threads.delete(id);
     this.#activity.delete(id);
     this.#visitedAt.delete(id);
+    this.#lineage.delete(id);
+    this.#selections.delete(id);
     this.dropModel(id);
     this.#emitShell({
       kind: "thread.removed",
@@ -258,7 +313,88 @@ export class FalqStore {
       this.projectOf(row),
       this.activity(row.id),
       this.#visitedAt.get(row.id),
+      this.#lineage.get(row.id),
+      this.selection(row),
     );
+  }
+
+  // ---- families ----
+
+  /** Records which threads came from which, which their rows leave out. */
+  setLineage(lineages: ReadonlyArray<FalqLineage>): void {
+    for (const lineage of lineages) {
+      const { thread_id: id } = lineage;
+      const known = this.#lineage.get(id);
+      this.#lineage.set(id, lineage);
+      if (
+        (known?.parent_thread_id ?? "") === lineage.parent_thread_id &&
+        known?.is_side_chat === lineage.is_side_chat
+      ) {
+        continue;
+      }
+      this.#syncModel(id);
+      this.#emitThread(id);
+    }
+  }
+
+  lineage(id: string): FalqLineage | undefined {
+    return this.#lineage.get(id);
+  }
+
+  /** Delegated tasks as Falq tells of them; what it leaves out is kept from before. */
+  setSubagents(tasks: ReadonlyArray<Pick<FalqSubagent, "task_id"> & Partial<FalqSubagent>>): void {
+    for (const task of tasks) {
+      const { task_id: id, status = "running" } = task;
+      const known = this.#subagents.get(id);
+      const parentThreadId = task.parent_thread_id || known?.parentThreadId || "";
+      const row = this.#threads.get(id);
+      const running = status === "running";
+      this.#setTask({
+        id,
+        parentThreadId,
+        prompt: task.prompt || known?.prompt || row?.title || "",
+        status: TASK_STATUS[status] ?? "failed",
+        progress: known?.progress ?? "",
+        result: task.result_text || task.error_msg || "",
+        startedAtMs: known?.startedAtMs ?? row?.created_at ?? this.#now(),
+        completedAtMs: running ? null : (known?.completedAtMs ?? row?.updated_at ?? this.#now()),
+      });
+      if (parentThreadId !== "" && !this.#lineage.has(id)) {
+        this.setLineage([
+          {
+            thread_id: id,
+            parent_thread_id: parentThreadId,
+            root_thread_id: this.#lineage.get(parentThreadId)?.root_thread_id || parentThreadId,
+            relationship: "subagent",
+            is_side_chat: false,
+            forked_from_turn_id: "",
+          },
+        ]);
+      }
+    }
+  }
+
+  #setTask(task: FalqSubagentState): void {
+    this.#subagents.set(task.id, task);
+    this.#models.get(task.parentThreadId)?.setSubagents(this.#tasksOf(task.parentThreadId));
+  }
+
+  readonly #tasksOf = (threadId: string) =>
+    [...this.#subagents.values()].filter((task) => task.parentThreadId === threadId);
+
+  // ---- agent settings ----
+
+  /** The thread's model, with the settings chosen for it here. */
+  selection(row: FalqThread): ModelSelection | undefined {
+    const chosen = this.#selections.get(row.id);
+    if (chosen === undefined) return undefined;
+    const { harness, model } = falqModelFields(chosen);
+    return harness === (row.harness || harness) && model === row.model ? chosen : undefined;
+  }
+
+  select(id: string, selection: ModelSelection): void {
+    this.#selections.set(id, selection);
+    this.#syncModel(id);
   }
 
   /** An open thread knows its turns; otherwise `app:events` says what runs. */
@@ -307,11 +443,14 @@ export class FalqStore {
     const model = new FalqThreadModel({
       thread: this.#appThread(row),
       cwd: row.cwd,
+      contextWindow: this.#contextWindow(row),
+      attachments: this.attachments,
       nextSequence: this.nextSequence,
       now: this.#now,
       onUnknownTurn: () => this.hooks.onUnknownTurn(id),
       onSettled: (turnId) => this.hooks.onTurnSettled(id, turnId),
     });
+    model.setSubagents(this.#tasksOf(id));
     this.#models.set(id, model);
     for (const [other, candidate] of this.#models) {
       if (this.#models.size <= KEPT_THREADS) break;
@@ -325,6 +464,10 @@ export class FalqStore {
     this.hooks.onModelDropped(id);
     // Its history starts over with the next model.
     this.cursors.delete(falqThreadChannel(id));
+  }
+
+  reloadThread(id: string): void {
+    if (this.#models.get(id)?.loaded === true) this.hooks.onReload(id);
   }
 
   /** Runs `change` on an open thread and reports its new status to the sidebar. */
@@ -352,12 +495,20 @@ export class FalqStore {
       this.projectOf(row),
       this.#visitedAt.get(row.id),
       this.activity(row.id)?.completedAtMs ?? null,
+      this.#lineage.get(row.id),
+      this.selection(row),
     );
+  }
+
+  #contextWindow(row: FalqThread): number | null {
+    const size = this.#catalog.models.find((model) => model.id === row.model)?.context_length ?? 0;
+    return size > 0 ? size : null;
   }
 
   #syncModel(id: string): void {
     const row = this.#threads.get(id);
-    if (row !== undefined) this.#models.get(id)?.setThread(this.#appThread(row), row.cwd);
+    if (row === undefined) return;
+    this.#models.get(id)?.setThread(this.#appThread(row), row.cwd, this.#contextWindow(row));
   }
 
   // ---- projects ----
@@ -425,6 +576,11 @@ export class FalqStore {
   setModels(models: FalqBootstrap["models"]): void {
     this.#catalog = { ...this.#catalog, models };
     this.#emitConfig();
+  }
+
+  /** The machines Falq can run threads on. */
+  machines(): ReadonlyArray<FalqMachine> {
+    return this.#catalog.machines;
   }
 
   config(): ServerConfig {

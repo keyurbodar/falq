@@ -9,6 +9,14 @@ export class FalqRequestError extends Schema.TaggedError<FalqRequestError>()("Fa
   cause: Schema.optional(Schema.Defect()),
 }) {}
 
+/** Whether this version of Falq has no such endpoint. Its handlers name the `code` of their own 404s. */
+export const isMissingRoute = ({ code }: FalqRequestError) =>
+  code === "http_404" || code === "http_405";
+
+/** A request this client turns down itself, knowing that Falq would. */
+export const falqRejection = (message: string) =>
+  new FalqRequestError({ path: "", status: 0, code: "rejected", message });
+
 /** The app asked for something Falq's server has no endpoint for. */
 export class FalqUnsupportedError extends Schema.TaggedError<FalqUnsupportedError>()(
   "FalqUnsupportedError",

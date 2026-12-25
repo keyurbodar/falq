@@ -24,7 +24,11 @@ import type {
   OrchestrationV2ThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import { ServerConfig, type ServerProvider } from "@t3tools/contracts/server";
+import {
+  ServerConfig,
+  type ServerProvider,
+  type ServerProviderModel,
+} from "@t3tools/contracts/server";
 import { DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
@@ -35,6 +39,7 @@ import type {
   FalqCommand,
   FalqHarness,
   FalqHealth,
+  FalqLineage,
   FalqModel,
   FalqProject,
   FalqThread,
@@ -72,6 +77,10 @@ export function falqDescriptor(
       threadPinning: true,
       threadStop: true,
       threadVisitedTracking: true,
+      threadTitleRegeneration: true,
+      threadWorkspaceMoves: true,
+      threadForceStop: true,
+      sideChats: true,
       worktreeLaunchWithoutBaseRef: true,
     },
   };
@@ -123,6 +132,47 @@ export function driverOf(harness: string): ProviderDriverKind {
 
 const SKILL_PREFIX = "skill:";
 
+/** Commands of Falq's own agent. The name has the app offer compaction where it fits. */
+const COMPACT_COMMAND = {
+  name: "compact",
+  description: "Replace the conversation so far with a summary of it",
+};
+
+/** The ACP setting category every agent uses for how long its model thinks. */
+export const FALQ_REASONING_OPTION = "thought_level";
+
+const EFFORT_LABELS: Readonly<Record<string, string>> = { xhigh: "Extra high" };
+
+/** Null for a model with nothing to set, for which the app then shows no controls. */
+function modelCapabilities(model: FalqModel): ServerProviderModel["capabilities"] {
+  const efforts = model.reasoning_efforts.map((effort) => effort.trim()).filter(Boolean);
+  if (efforts.length === 0) return null;
+  return {
+    optionDescriptors: [
+      {
+        type: "select",
+        id: FALQ_REASONING_OPTION,
+        label: "Reasoning",
+        role: "reasoning",
+        options: efforts.map((id) => ({
+          id,
+          label: EFFORT_LABELS[id] ?? `${id.charAt(0).toUpperCase()}${id.slice(1)}`,
+        })),
+      },
+    ],
+  };
+}
+
+/** The settings of a selection as Falq forwards them to the agent, which takes them as text. */
+export function falqConfigOverrides(
+  selection: ModelSelection | undefined,
+): Readonly<Record<string, string>> | undefined {
+  const options = selection?.options ?? [];
+  return options.length === 0
+    ? undefined
+    : Object.fromEntries(options.map(({ id, value }) => [id, String(value)]));
+}
+
 export function falqProviders(input: {
   readonly harnesses: ReadonlyArray<FalqHarness>;
   readonly models: ReadonlyArray<FalqModel>;
@@ -151,6 +201,16 @@ export function falqProviders(input: {
           },
         ];
   });
+  const commands = input.commands.flatMap(({ id, description }) =>
+    id.trim() === "" || id.startsWith(SKILL_PREFIX)
+      ? []
+      : [
+          {
+            name: id.trim(),
+            ...(description.trim() === "" ? {} : { description: description.trim() }),
+          },
+        ],
+  );
   return input.harnesses.flatMap((harness): ReadonlyArray<ServerProvider> => {
     if (!isInstanceId(harness.id)) return [];
     const builtin = harness.id === FALQ_BUILTIN_HARNESS;
@@ -166,7 +226,7 @@ export function falqProviders(input: {
             ? { subProvider: model.provider.trim() }
             : {}),
           isCustom: false,
-          capabilities: null,
+          capabilities: modelCapabilities(model),
         },
       ];
     });
@@ -198,7 +258,8 @@ export function falqProviders(input: {
           },
           ...listed.filter((model) => model.slug !== FALQ_DEFAULT_MODEL),
         ],
-        slashCommands: [],
+        // Other agents bring commands of their own, which Falq learns only once they run.
+        slashCommands: builtin ? [COMPACT_COMMAND, ...commands] : [],
         skills,
       },
     ];
@@ -250,6 +311,7 @@ export function falqServerConfig(input: {
       ),
     },
     shellResumeCompletionMarker: true,
+    shellThreadFamilies: true,
     threadResumeCompletionMarker: true,
     threadLinkMetadata: true,
     ...(input.bootstrap.server_time_ms > 0
@@ -277,9 +339,9 @@ export function falqProjectShell(project: FalqProject): OrchestrationProjectShel
     workspaceRoot,
     repositoryIdentity: null,
     defaultModelSelection:
-      project.default_model.trim() === ""
+      project.default_model.trim() === "" && project.default_harness.trim() === ""
         ? null
-        : falqModelSelection(FALQ_BUILTIN_HARNESS, project.default_model),
+        : falqModelSelection(project.default_harness.trim(), project.default_model),
     scripts: [],
     createdAt: iso(project.created_at),
     updatedAt: iso(project.updated_at),
@@ -304,11 +366,13 @@ export const falqFolderProject = (cwd: string, createdAtMs: number): FalqProject
   created_at: createdAtMs,
   updated_at: createdAtMs,
   default_model: "",
+  default_harness: "",
 });
 
 /**
  * The project whose folder holds `cwd`, the innermost when several do. Falq's threads name a
- * folder, not a project.
+ * folder, not a project. `path` is where in the project's folder it is, or null for a worktree,
+ * which has files of its own.
  */
 export function findFalqProject(
   projects: Iterable<FalqProject>,
@@ -320,9 +384,15 @@ export function findFalqProject(
     if (root === "" || (found !== null && found.project.cwd.length >= project.cwd.length)) continue;
     const target = cwd.replace(/[\\/]+$/, "");
     if (target === root) found = { project, path: "" };
-    else if (target.startsWith(`${root}/`)) {
+    else if (
+      target.startsWith(`${root}.worktrees/`) ||
+      // Where Falq puts the worktree of a task it isolates.
+      target.startsWith(`${root}/.falq/worktrees/`)
+    ) {
+      found = { project, path: null };
+    } else if (target.startsWith(`${root}/`)) {
       found = { project, path: target.slice(root.length + 1) };
-    } else if (target.startsWith(`${root}.worktrees/`)) found = { project, path: null };
+    }
   }
   return found;
 }
@@ -393,6 +463,38 @@ export const isOpenRun = (status: OrchestrationV2RunStatus) =>
   status === "queued" || status === "starting" || status === "running" || status === "waiting";
 
 export const falqRunId = (turnId: string) => RunId.make(turnId);
+
+function lineageOf(id: string, lineage: FalqLineage | undefined) {
+  if (lineage === undefined || lineage.parent_thread_id === "") {
+    return {
+      lineage: {
+        rootThreadId: ThreadId.make(id),
+        parentThreadId: null,
+        relationshipToParent: null,
+      },
+      forkedFrom: null,
+    };
+  }
+  const parentThreadId = ThreadId.make(lineage.parent_thread_id);
+  return {
+    lineage: {
+      rootThreadId: ThreadId.make(lineage.root_thread_id || lineage.parent_thread_id),
+      parentThreadId,
+      relationshipToParent:
+        lineage.relationship === "subagent" ? ("subagent" as const) : ("fork" as const),
+      ...(lineage.is_side_chat ? { sideChat: true } : {}),
+    },
+    forkedFrom:
+      lineage.forked_from_turn_id === ""
+        ? null
+        : {
+            type: "run" as const,
+            threadId: parentThreadId,
+            runId: falqRunId(lineage.forked_from_turn_id),
+          },
+  };
+}
+
 /** The part of a turn id its sender chose, which this app sets to the message's own id. */
 export function falqUserMessageId(threadId: string, turnId: string): MessageId {
   const prefix = `turn:${threadId}:`;
@@ -410,9 +512,12 @@ export function falqAppThread(
   project: FalqProject,
   visitedAtMs: number | undefined,
   completedAtMs: number | null,
+  lineage?: FalqLineage,
+  /** The model with the settings chosen for it, when they are for the model the row names. */
+  chosen?: ModelSelection,
 ): OrchestrationV2AppThread {
   const id = ThreadId.make(row.id);
-  const modelSelection = falqModelSelection(row.harness, row.model);
+  const modelSelection = chosen ?? falqModelSelection(row.harness, row.model);
   const updatedAt = at(row.updated_at);
   const completed = completedAtMs ?? row.updated_at;
   return {
@@ -426,8 +531,7 @@ export function falqAppThread(
     worktreePath: row.cwd !== "" && row.cwd !== project.cwd ? row.cwd : null,
     // An active provider thread would offer a rewind, and Falq cannot rewind a conversation.
     activeProviderThreadId: null,
-    lineage: { rootThreadId: id, parentThreadId: null, relationshipToParent: null },
-    forkedFrom: null,
+    ...lineageOf(id, lineage),
     createdBy: "user",
     creationSource: "web",
     createdAt: at(row.created_at),
@@ -450,8 +554,17 @@ export function falqThreadShell(
   project: FalqProject,
   activity: FalqThreadActivity | undefined,
   visitedAtMs: number | undefined,
+  lineage?: FalqLineage,
+  chosen?: ModelSelection,
 ): OrchestrationV2ThreadShell {
-  const thread = falqAppThread(row, project, visitedAtMs, activity?.completedAtMs ?? null);
+  const thread = falqAppThread(
+    row,
+    project,
+    visitedAtMs,
+    activity?.completedAtMs ?? null,
+    lineage,
+    chosen,
+  );
   // Rows do not say whether a thread ever ran, except that an unread one must have.
   const settled = row.unread ? { id: `turn:${row.id}:stored`, atMs: row.updated_at } : null;
   const open = activity !== undefined && isOpenRun(activity.status);

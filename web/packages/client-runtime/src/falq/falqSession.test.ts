@@ -1,181 +1,34 @@
-import { describe, expect, it, vi } from "@effect/vitest";
+import { describe, expect, it } from "@effect/vitest";
 import { CommandId, MessageId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import {
-  ORCHESTRATION_V2_WS_METHODS,
-  type OrchestrationV2Command,
-  type OrchestrationV2ShellStreamItem,
-} from "@t3tools/contracts/orchestrationV2";
+import { ORCHESTRATION_V2_WS_METHODS } from "@t3tools/contracts/orchestrationV2";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { WS_METHODS } from "@t3tools/contracts/rpc";
 import type { TerminalAttachStreamEvent } from "@t3tools/contracts/terminal";
 import * as Effect from "effect/Effect";
-import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as TestClock from "effect/testing/TestClock";
 
-import { RemoteEnvironmentAuthorization } from "../authorization/service.ts";
-import type { ConnectionCatalogEntry } from "../connection/catalog.ts";
 import * as Connectivity from "../connection/connectivity.ts";
-import * as ConnectionDriver from "../connection/driver.ts";
-import { PrimaryConnectionTarget } from "../connection/model.ts";
-import { ConnectionResolver } from "../connection/resolver.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import * as Wakeups from "../connection/wakeups.ts";
-import { type RpcSession, RpcSessionFactory } from "../rpc/session.ts";
+import { FalqTestServer, queuedRow, threadRow, turnEnd, turnItem } from "./falqTestServer.ts";
 import {
-  applyThreadStreamItem,
-  initialThreadStreamState,
-  type ThreadStreamState,
-} from "../state/threadStream.ts";
-import { FalqTestServer, threadRow } from "./falqTestServer.ts";
-import { falqEnvironmentId } from "./mapping.ts";
+  connect,
+  dispatch,
+  driverLayer,
+  entry,
+  eventually,
+  followShell,
+  followThread,
+  message,
+  T1,
+  target,
+  turnRow,
+} from "./falqTestSession.ts";
 import { makeFalqTransport } from "./session.ts";
-
-const BASE = "https://falq.test/";
-const T1 = ThreadId.make("t1");
-
-const target = new PrimaryConnectionTarget({
-  environmentId: falqEnvironmentId(BASE),
-  label: "Falq",
-  httpBaseUrl: BASE,
-  wsBaseUrl: "wss://falq.test/",
-});
-const entry: ConnectionCatalogEntry = { target, profile: Option.none(), enabled: true };
-
-/** Any use of a T3 server's own transport is a defect here. */
-const forbidden = (what: string) => () => Effect.die(new Error(`T3's ${what} was used.`));
-const noT3 = Layer.mergeAll(
-  Layer.succeed(
-    ConnectionResolver,
-    ConnectionResolver.of({
-      prepare: forbidden("connection resolver"),
-      prepareForUpdate: forbidden("connection resolver"),
-    }),
-  ),
-  Layer.succeed(RpcSessionFactory, RpcSessionFactory.of({ connect: forbidden("RPC session") })),
-  Layer.succeed(
-    RemoteEnvironmentAuthorization,
-    RemoteEnvironmentAuthorization.of({
-      authorizeBearer: forbidden("remote authorization"),
-      authorizeDpop: forbidden("remote authorization"),
-      authorizeDirectDpop: forbidden("remote authorization"),
-      authorizeDirectDpopHttp: forbidden("remote authorization"),
-      authorizeDpopHttp: forbidden("remote authorization"),
-      rememberCheckedDescriptor: forbidden("remote authorization"),
-      renewDpopBeforeExpiry: forbidden("remote authorization"),
-    }),
-  ),
-  FetchHttpClient.layer.pipe(
-    Layer.provide(
-      Layer.succeed(FetchHttpClient.Fetch, () => {
-        throw new Error("T3's HTTP client was used.");
-      }),
-    ),
-  ),
-);
-
-const driverLayer = (server: FalqTestServer, key: string | null = null) =>
-  ConnectionDriver.layer.pipe(
-    Layer.provide(
-      Layer.mergeAll(
-        noT3,
-        Layer.succeed(
-          ConnectionDriver.PrimaryConnectionTransport,
-          makeFalqTransport({
-            bearerToken: Effect.succeed(Option.fromNullishOr(key)),
-            fetch: server.fetch,
-            webSocket: server.webSocket,
-          }),
-        ),
-      ),
-    ),
-  );
-
-const connect = Effect.gen(function* () {
-  const driver = yield* ConnectionDriver.ConnectionDriver;
-  return yield* driver.connect(entry, () => Effect.void);
-});
-
-const eventually = (check: () => void) => Effect.promise(() => vi.waitFor(check, { interval: 5 }));
-
-const turnRow = (id: string, fields: object = {}) => ({
-  id,
-  thread_id: "t1",
-  op_id: "",
-  phase: "running",
-  prompt: "do it",
-  created_at: 3_000,
-  updated_at: 3_000,
-  ...fields,
-});
-
-/** Follows the sidebar's rows, as the app's shell state does. */
-const followShell = Effect.fnUntraced(function* (session: RpcSession) {
-  const items: Array<OrchestrationV2ShellStreamItem> = [];
-  yield* session.client[ORCHESTRATION_V2_WS_METHODS.subscribeShell]({}).pipe(
-    Stream.runForEach((item) => Effect.sync(() => void items.push(item))),
-    Effect.forkScoped,
-  );
-  return {
-    items,
-    snapshots: () => items.filter((item) => item.kind === "snapshot").length,
-    status: (id: string) => {
-      const row = items
-        .flatMap((item) =>
-          item.kind === "snapshot"
-            ? item.snapshot.threads
-            : item.kind === "thread.updated"
-              ? [item.thread]
-              : [],
-        )
-        .findLast((thread) => thread.id === id);
-      return row?.status;
-    },
-  };
-});
-
-const followThread = Effect.fnUntraced(function* (session: RpcSession, threadId = T1) {
-  let state: ThreadStreamState = initialThreadStreamState;
-  yield* session.client[ORCHESTRATION_V2_WS_METHODS.subscribeThread]({
-    threadId,
-    acceptTextDeltas: true,
-  }).pipe(
-    Stream.runForEach((item) =>
-      Effect.sync(() => {
-        state = applyThreadStreamItem(state, item);
-      }),
-    ),
-    Effect.forkScoped,
-  );
-  return {
-    texts: () => state.projection?.messages.map(({ role, text }) => `${role}: ${text}`),
-    runs: () => state.projection?.runs.map(({ status }) => status),
-    projection: () => state.projection,
-  };
-});
-
-const dispatch = (
-  session: RpcSession,
-  command: Omit<Extract<OrchestrationV2Command, { type: "message.dispatch" }>, "commandId">,
-) =>
-  session.client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
-    ...command,
-    commandId: CommandId.make(crypto.randomUUID()),
-  });
-
-const message = (id: string, text: string) => ({
-  type: "message.dispatch" as const,
-  threadId: T1,
-  messageId: MessageId.make(id),
-  text,
-  attachments: [],
-  dispatchMode: { type: "start_immediately" as const },
-  createdBy: "user" as const,
-  creationSource: "web" as const,
-});
 
 describe("connecting the primary environment to Falq", () => {
   it.live("goes through the driver without touching a T3 endpoint", () => {
@@ -191,7 +44,12 @@ describe("connecting the primary environment to Falq", () => {
         environmentId: "falq-falq-test",
       });
       expect(new Set(server.requests.map(({ path }) => path))).toEqual(
-        new Set(["/api/v1/health", "/api/v1/turns/pending", "/api/v1/bootstrap"]),
+        new Set([
+          "/api/v1/health",
+          "/api/v1/turns/pending",
+          "/api/v1/bootstrap",
+          "/api/v1/subagents",
+        ]),
       );
       expect(server.requested("GET /api/v1/bootstrap")).toHaveLength(1);
       expect(server.sockets).toHaveLength(1);
@@ -255,6 +113,31 @@ describe("connecting the primary environment to Falq", () => {
   });
 });
 
+const supervised = (server: FalqTestServer) =>
+  Effect.gen(function* () {
+    const supervisor = yield* EnvironmentSupervisor.make(entry, { initiallyDesired: true });
+    const live = (sockets: number) =>
+      eventually(() => {
+        expect(server.sockets).toHaveLength(sockets);
+        expect(server.sockets.at(-1)?.calls("subscribe").length).toBeGreaterThan(0);
+      }).pipe(
+        Effect.andThen(
+          SubscriptionRef.changes(supervisor.session).pipe(
+            Stream.filter(Option.isSome),
+            Stream.runHead,
+          ),
+        ),
+        Effect.map((session) => Option.getOrThrow(Option.flatten(session))),
+      );
+    return { live };
+  });
+const supervisedLayer = (server: FalqTestServer) =>
+  Layer.mergeAll(
+    driverLayer(server),
+    Connectivity.layer({ status: Effect.succeed("online"), changes: Stream.never }),
+    Wakeups.layer({ changes: Stream.never }),
+  );
+
 describe("staying current with Falq", () => {
   it.live("follows app events without reading the bootstrap again", () => {
     const server = new FalqTestServer();
@@ -277,31 +160,6 @@ describe("staying current with Falq", () => {
       expect(server.requested("GET /api/v1/bootstrap")).toHaveLength(1);
     }).pipe(Effect.scoped, Effect.provide(driverLayer(server)));
   });
-
-  const supervised = (server: FalqTestServer) =>
-    Effect.gen(function* () {
-      const supervisor = yield* EnvironmentSupervisor.make(entry, { initiallyDesired: true });
-      const live = (sockets: number) =>
-        eventually(() => {
-          expect(server.sockets).toHaveLength(sockets);
-          expect(server.sockets.at(-1)?.calls("subscribe").length).toBeGreaterThan(0);
-        }).pipe(
-          Effect.andThen(
-            SubscriptionRef.changes(supervisor.session).pipe(
-              Stream.filter(Option.isSome),
-              Stream.runHead,
-            ),
-          ),
-          Effect.map((session) => Option.getOrThrow(Option.flatten(session))),
-        );
-      return { live };
-    });
-  const supervisedLayer = (server: FalqTestServer) =>
-    Layer.mergeAll(
-      driverLayer(server),
-      Connectivity.layer({ status: Effect.succeed("online"), changes: Stream.never }),
-      Wakeups.layer({ changes: Stream.never }),
-    );
 
   it.live("reconnects once and resumes from its cursor when a connection drops", () => {
     const server = new FalqTestServer();
@@ -369,20 +227,65 @@ describe("staying current with Falq", () => {
   });
 });
 
-describe("a Falq thread", () => {
-  const stored = (id: string, author: string, text: string) => ({
-    id,
-    thread_id: "t1",
-    author,
-    text,
-    created_at: 1_500,
-  });
+describe("a Falq thread across connections", () => {
+  const TURN = "turn:t1:a";
+  /** What the turn did while nobody listened. */
+  const finish = (server: FalqTestServer) => {
+    server.pending = [];
+    server.timeline.set("t1", [
+      turnItem(TURN, "user", "look"),
+      turnItem(TURN, "tool_call", "{}", { id: "call", call_id: "c1", name: "grep" }),
+      turnItem(TURN, "tool_result", "a.ts:1:x", { id: "result", call_id: "c1", name: "grep" }),
+      turnEnd(TURN, "seen"),
+    ]);
+  };
+  const cases = [
+    {
+      name: "restarted",
+      drop: (server: FalqTestServer) => server.restart("epoch-2"),
+    },
+    {
+      name: "no longer holds what was missed",
+      drop: (server: FalqTestServer) => {
+        server.restart();
+        for (let index = 0; index < 5; index += 1) {
+          server.publish("thread:t1", "text_delta", { text: "." });
+        }
+        server.publish("thread:t1", "turn_settled", { turn_id: TURN, phase: "done", text: "seen" });
+        server.trim("thread:t1", 1);
+      },
+    },
+  ];
+  for (const { name, drop } of cases) {
+    it.live(`reads its timeline again when the server ${name}`, () => {
+      const server = new FalqTestServer();
+      server.timeline.set("t1", [turnItem(TURN, "user", "look")]);
+      server.pending = [turnRow(TURN, { prompt: "look" })];
+      return Effect.gen(function* () {
+        const { live } = yield* supervised(server);
+        const before = yield* followThread(yield* live(1));
+        yield* eventually(() => expect(before.runs()).toEqual(["running"]));
+        server.publish("thread:t1", "text_delta", { text: "hal" });
+        finish(server);
+        drop(server);
+        const after = yield* followThread(yield* live(2));
+        yield* eventually(() => {
+          expect(after.runs()).toEqual(["completed"]);
+          expect(after.texts()).toEqual(["user: look", "assistant: seen"]);
+          expect(JSON.stringify(after.projection()?.turnItems)).toContain("a.ts");
+        });
+      }).pipe(Effect.scoped, Effect.provide(supervisedLayer(server)));
+    });
+  }
+});
 
+describe("a Falq thread", () => {
   it.live("opens with its history and a turn already running, then streams", () => {
     const server = new FalqTestServer();
-    server.stored.set("t1", [
-      stored("turn:t1:a:u", "user", "first"),
-      stored("turn:t1:a:a", "assistant", "one"),
+    server.timeline.set("t1", [
+      turnItem("turn:t1:a", "user", "first"),
+      turnEnd("turn:t1:a", "one"),
+      turnItem("turn:t1:b", "user", "second"),
     ]);
     server.pending = [turnRow("turn:t1:b", { prompt: "second" })];
     server.publish("thread:t1", "text_delta", { text: "tw" });
@@ -414,33 +317,121 @@ describe("a Falq thread", () => {
     }).pipe(Effect.scoped, Effect.provide(driverLayer(server)));
   });
 
-  it.live("finds the steers of a turn it joined once the turn is over", () => {
+  const TURN = "turn:t1:a";
+  const calls = [
+    turnItem(TURN, "user", "look"),
+    turnItem(TURN, "tool_call", '{"path":"a.ts"}', {
+      id: `${TURN}:call:c1`,
+      call_id: "c1",
+      name: "read_file",
+    }),
+    turnItem(TURN, "tool_result", "the file", {
+      id: `${TURN}:result:c1`,
+      call_id: "c1",
+      name: "read_file",
+      meta_json: '{"blocked":false}',
+    }),
+  ];
+  const publishCall = (server: FalqTestServer) => {
+    server.publish("thread:t1", "tool_started", {
+      call_id: "c1",
+      name: "read_file",
+      args_json: '{"path":"a.ts"}',
+    });
+    server.publish("thread:t1", "tool_finished", {
+      call_id: "c1",
+      name: "read_file",
+      output: "the file",
+    });
+  };
+  const settle = { turn_id: TURN, thread_id: "t1", phase: "done", text: "seen" };
+  const shown = (thread: { projection: () => { turnItems: ReadonlyArray<object> } | null }) =>
+    JSON.stringify(
+      thread
+        .projection()
+        ?.turnItems.map((item) => ({ ...item, updatedAt: 0, completedAt: 0, startedAt: 0 })),
+    );
+
+  it.live("looks the same after a reload as it did while it streamed", () => {
     const server = new FalqTestServer();
-    const id = "turn:t1:b";
-    server.pending = [turnRow(id, { prompt: "go" })];
-    server.publish("thread:t1", "text_delta", { text: "Hello." });
-    server.publish("thread:t1", "text_delta", { text: "Hel" });
+    server.timeline.set("t1", calls.slice(0, 1));
+    server.pending = [turnRow(TURN, { prompt: "look" })];
     return Effect.gen(function* () {
-      const { session } = yield* connect;
-      const thread = yield* followThread(session);
-      yield* eventually(() => expect(thread.texts()).toEqual(["user: go", "assistant: Hello.Hel"]));
-      server.stored.set("t1", [
-        stored(`${id}:u`, "user", "go"),
-        stored(`${id}:s0`, "user", "again"),
-        stored(`${id}:a`, "assistant", "Hello."),
-      ]);
-      server.publish("thread:t1", "text_delta", { text: "lo." });
-      server.publish("thread:t1", "turn_settled", { turn_id: id, phase: "done", text: "Hello." });
-      yield* eventually(() =>
-        expect(thread.texts()).toEqual([
-          "user: go",
-          "assistant: Hello.",
-          "user: again",
-          "assistant: Hello.",
-        ]),
-      );
+      const live = yield* Effect.gen(function* () {
+        const thread = yield* followThread((yield* connect).session);
+        yield* eventually(() => expect(thread.runs()).toEqual(["running"]));
+        publishCall(server);
+        yield* eventually(() => expect(shown(thread)).toContain("the file"));
+        server.publish("thread:t1", "turn_settled", settle);
+        yield* eventually(() => expect(thread.runs()).toEqual(["completed"]));
+        return { items: shown(thread), texts: thread.texts() };
+      }).pipe(Effect.scoped);
+      server.pending = [];
+      server.timeline.set("t1", [...calls, turnEnd(TURN, "seen")]);
+      server.trim("thread:t1", 0);
+      const thread = yield* followThread((yield* connect).session);
+      yield* eventually(() => expect(thread.texts()).toEqual(live.texts));
+      expect(shown(thread)).toBe(live.items);
     }).pipe(Effect.scoped, Effect.provide(driverLayer(server)));
   });
+
+  it.live("reads a long history page by page", () => {
+    const server = new FalqTestServer();
+    server.timeline.set(
+      "t1",
+      Array.from({ length: 300 }, (_, index) => [
+        turnItem(`turn:t1:${index}`, "user", `q${index}`),
+        turnEnd(`turn:t1:${index}`, `a${index}`),
+      ]).flat(),
+    );
+    return Effect.gen(function* () {
+      const thread = yield* followThread((yield* connect).session);
+      yield* eventually(() => expect(thread.runs()).toHaveLength(300));
+      expect(thread.texts()?.at(-1)).toBe("assistant: a299");
+      expect(
+        server.requested("GET /api/v1/threads/t1/timeline").map(({ path }) => path.split("?")[1]),
+      ).toEqual(["after_seq=0&limit=500", "after_seq=500&limit=500"]);
+    }).pipe(Effect.scoped, Effect.provide(driverLayer(server)));
+  });
+
+  it.live(
+    "shows the cards that still wait after a reload, and names the files of a message",
+    () => {
+      const server = new FalqTestServer();
+      server.timeline.set("t1", [turnItem(TURN, "user", "go", { attachment_ids_json: '["b1"]' })]);
+      server.on(
+        "GET /api/v1/blobs/b1/raw",
+        () =>
+          new Response("x", {
+            status: 206,
+            headers: { "content-type": "image/png", "content-range": "bytes 0-0/12" },
+          }),
+      );
+      server.pending = [turnRow(TURN, { prompt: "go", pending_call_id: "c1" })];
+      server.cards = [
+        {
+          thread_id: "t1",
+          turn_id: TURN,
+          call_id: "c1",
+          kind: "approval",
+          payload_json: '{"tool":"bash","args_json":"{\\"command\\":\\"ls\\"}"}',
+          created_at: 3_500,
+        } as never,
+      ];
+      return Effect.gen(function* () {
+        const thread = yield* followThread((yield* connect).session);
+        yield* eventually(() => {
+          expect(thread.runs()).toEqual(["waiting"]);
+          expect(thread.projection()?.runtimeRequests).toMatchObject([
+            { id: "c1", status: "pending" },
+          ]);
+          expect(thread.projection()?.messages[0]?.attachments).toMatchObject([
+            { type: "image", id: "b1", mimeType: "image/png", sizeBytes: 12 },
+          ]);
+        });
+      }).pipe(Effect.scoped, Effect.provide(driverLayer(server)));
+    },
+  );
 
   it.live("sends, steers, queues and stops through Falq's endpoints", () => {
     const server = new FalqTestServer();
@@ -454,6 +445,11 @@ describe("a Falq thread", () => {
       steered: true,
       turn_id: "turn:t1:m1",
     }));
+    server.on("POST /api/v1/threads/t1/queue", ({ body }) => {
+      const row = queuedRow("q1", (body as { content: string }).content);
+      server.publish("thread:t1", "queue_updated", { thread_id: "t1", items: [row] });
+      return row;
+    });
     server.on("POST /api/v1/threads/t1/abort", () => ({ ok: true }));
     return Effect.gen(function* () {
       const { session } = yield* connect;
@@ -488,9 +484,9 @@ describe("a Falq thread", () => {
           .map(({ path, body }) => [path.split("/").at(-1), body]),
       ).toEqual([
         ["send", expect.objectContaining({ prompt: "go", op_id: "m1", sync: false })],
-        ["steer", { prompt: "left a bit" }],
-        ["send", expect.objectContaining({ prompt: "then this", op_id: "m3" })],
-        ["abort", undefined],
+        ["steer", { prompt: "left a bit", op_id: "m2" }],
+        ["queue", expect.objectContaining({ content: "then this", attachments_json: "[]" })],
+        ["abort", { hold_queue: true }],
       ]);
     }).pipe(Effect.scoped, Effect.provide(driverLayer(server)));
   });
@@ -519,6 +515,7 @@ describe("a Falq thread", () => {
     });
     server.on("POST /api/v1/threads/t9/send", () => {
       server.pending = [turnRow("turn:t9:m1", { thread_id: "t9", prompt: "go" })];
+      server.timeline.set("t9", [turnItem("turn:t9:m1", "user", "go", { thread_id: "t9" })]);
       return { ok: true, turn_id: "turn:t9:m1", phase: "running" };
     });
     return Effect.gen(function* () {
@@ -573,57 +570,6 @@ describe("a Falq thread", () => {
 });
 
 describe("the app's requests", () => {
-  it.live("read and write files through the project that holds the folder", () => {
-    const server = new FalqTestServer();
-    server.on("GET /api/v1/workspace/grep", () => ({
-      matches: [{ path: "web/a.ts", line: 2, column: 1, snippet: "Tab tab" }],
-    }));
-    server.on("GET /api/v1/workspace/file", () => ({
-      ok: true,
-      path: "web/a.ts",
-      content: "x",
-      size_bytes: 1,
-    }));
-    server.on("PUT /api/v1/workspace/file", () => ({ ok: true }));
-    return Effect.gen(function* () {
-      const { client } = (yield* connect).session;
-      const found = yield* client[WS_METHODS.projectsSearchContents]({
-        cwd: "/repo/web",
-        query: "tab",
-        limit: 10,
-        caseSensitive: false,
-        wholeWord: false,
-        useRegex: false,
-      });
-      expect(found.matches).toEqual([
-        {
-          path: "a.ts",
-          lineNumber: 2,
-          lineContent: "Tab tab",
-          matchRanges: [
-            { start: 0, end: 3 },
-            { start: 4, end: 7 },
-          ],
-        },
-      ]);
-      const file = yield* client[WS_METHODS.projectsReadFile]({
-        cwd: "/repo/web",
-        relativePath: "a.ts",
-      });
-      expect(file).toMatchObject({ contents: "x", exists: true });
-      yield* client[WS_METHODS.projectsWriteFile]({
-        cwd: "/repo/web",
-        relativePath: "a.ts",
-        contents: "y",
-      });
-      expect(server.requested("PUT /api/v1/workspace/file")[0]?.body).toEqual({
-        project_id: "p1",
-        path: "web/a.ts",
-        content: "y",
-      });
-    }).pipe(Effect.scoped, Effect.provide(driverLayer(server)));
-  });
-
   it.live("type into a terminal that shares one socket between panels", () => {
     const server = new FalqTestServer();
     return Effect.gen(function* () {
@@ -660,40 +606,12 @@ describe("the app's requests", () => {
     }).pipe(Effect.scoped, Effect.provide(driverLayer(server)));
   });
 
-  it.live("show uncommitted changes, and refuse comparisons Falq cannot make", () => {
-    const server = new FalqTestServer();
-    server.on("POST /api/v1/git/diff", ({ body }) => ({
-      ok: true,
-      patch: (body as { staged: boolean }).staged
-        ? ""
-        : "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\n+y\n",
-    }));
-    return Effect.gen(function* () {
-      const { client } = (yield* connect).session;
-      const { sources } = yield* client[WS_METHODS.reviewGetDiffPreview]({
-        cwd: "/repo",
-        sourceKind: "branch-range",
-      });
-      expect(sources).toMatchObject([
-        {
-          kind: "branch-range",
-          baseRef: "HEAD",
-          files: [{ path: "a", additions: 1, deletions: 1 }],
-        },
-      ]);
-      const error = yield* Effect.flip(
-        client[WS_METHODS.reviewGetDiffPreview]({ cwd: "/repo", baseRef: "main" }),
-      );
-      expect(error).toMatchObject({ _tag: "FalqUnsupportedError" });
-    }).pipe(Effect.scoped, Effect.provide(driverLayer(server)));
-  });
-
   it.live("stop with a clear error where Falq has no such feature", () => {
     const server = new FalqTestServer();
     return Effect.gen(function* () {
       const { client } = (yield* connect).session;
       const before = server.requests.length;
-      const error = yield* Effect.flip(client[WS_METHODS.filesystemBrowse]({ partialPath: "/" }));
+      const error = yield* Effect.flip(client[WS_METHODS.serverUpdateSettings]({ patch: {} }));
       expect(error).toMatchObject({ _tag: "FalqUnsupportedError" });
       expect(server.requests).toHaveLength(before);
     }).pipe(Effect.scoped, Effect.provide(driverLayer(server)));

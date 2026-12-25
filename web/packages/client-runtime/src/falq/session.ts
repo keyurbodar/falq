@@ -1,5 +1,6 @@
 /** Connects the app to the Falq server it is served from, in place of a T3 RPC session. */
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { type ChatAttachment, ChatAttachmentId } from "@t3tools/contracts/chatAttachment";
 import type { ExecutionEnvironmentDescriptor } from "@t3tools/contracts/environment";
 import { WS_METHODS } from "@t3tools/contracts/rpc";
 import * as Deferred from "effect/Deferred";
@@ -20,7 +21,7 @@ import { translatableDetail } from "../errors/translatable.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import { type FalqClient, makeFalqClient } from "./client.ts";
 import { FalqRequestError, type FalqSocketClosedError } from "./errors.ts";
-import { falqDescriptor } from "./mapping.ts";
+import { falqDescriptor, isOpenRun } from "./mapping.ts";
 import { makeFalqMethods } from "./methods.ts";
 import { readFalqPatch } from "./patch.ts";
 import {
@@ -32,8 +33,13 @@ import {
 import { FalqStore, NO_HOOKS } from "./store.ts";
 import { FalqTerminals } from "./terminals.ts";
 import type { FalqThreadModel } from "./thread.ts";
-import type { FalqChannelEvent } from "./turns.ts";
-import { FALQ_APP_CHANNEL, falqThreadChannel } from "./wire.ts";
+import {
+  FALQ_APP_CHANNEL,
+  type FalqEvent,
+  falqThreadChannel,
+  type FalqTurnItem,
+  readJsonStrings,
+} from "./wire.ts";
 import { falqSocketUrl } from "./url.ts";
 
 export interface FalqTransportOptions {
@@ -49,6 +55,10 @@ const PING_TIMEOUT_MS = 10_000;
 const HOST_CHECK_TIMEOUT_MS = 2_500;
 /** Finished turns whose changed files are read when a thread opens. */
 const TURNS_WITH_FILES = 20;
+/** The most rows Falq answers a timeline request with. */
+const TIMELINE_PAGE = 500;
+/** Falq tells a file's name only along with its bytes, so a larger one is shown without its own. */
+const NAMED_FILE_MAX_BYTES = 1024 * 1024;
 /** Object URLs kept for a server that needs its key on every request. */
 const KEPT_ASSET_URLS = 200;
 
@@ -87,7 +97,7 @@ export const fetchFalqDescriptor = (
 /** What outlives a connection, so that the next one resumes instead of loading again. */
 interface Environment {
   readonly store: FalqStore;
-  readonly steered: Set<string>;
+  readonly delivered: Set<string>;
   readonly assetUrls: Map<string, string>;
 }
 
@@ -109,6 +119,25 @@ const guardedAssetUrl = (client: FalqClient, urls: Map<string, string>, path: st
     }),
   );
 
+/** What Falq stored as blob `id`, as the app shows a message's file. Null once it is deleted. */
+const describeFalqFile = Effect.fnUntraced(function* (client: FalqClient, id: string) {
+  const info = yield* client.blobInfo(id);
+  if (info === null || info.sizeBytes < 1) return null;
+  const { sizeBytes } = info;
+  const mimeType = info.mimeType.split(";")[0]?.trim() || "application/octet-stream";
+  const image = mimeType.startsWith("image/");
+  const named =
+    image || sizeBytes > NAMED_FILE_MAX_BYTES ? "" : (yield* client.blob(id)).meta?.filename;
+  const file: ChatAttachment = {
+    type: image ? "image" : "file",
+    id: ChatAttachmentId.make(id),
+    name: named?.trim().slice(0, 255) || (image ? "Image" : "File"),
+    mimeType,
+    sizeBytes,
+  };
+  return file;
+});
+
 type Run = (effect: Effect.Effect<unknown>) => unknown;
 
 /** Follows the channels of the threads the app has open. */
@@ -123,6 +152,10 @@ function followThreads(context: {
     readonly model: FalqThreadModel;
     readonly listener: FalqChannelListener;
     readonly ready: Deferred.Deferred<void, FalqRequestError>;
+    /** Reads the history again, unless a turn runs: its events so far are not kept. */
+    readonly reload: () => void;
+    /** A turn has ended, which a reload may have waited for. */
+    readonly settled: () => void;
   }
   const followed = new Map<string, Followed>();
 
@@ -148,25 +181,82 @@ function followThreads(context: {
       Effect.ignore,
     );
 
-  /** Reads the stored history, which `held` continues. */
+  const timeline = Effect.fnUntraced(function* (threadId: string) {
+    const items: Array<FalqTurnItem> = [];
+    let after = 0;
+    while (true) {
+      const page = yield* client.timeline(threadId, after, TIMELINE_PAGE);
+      items.push(...page.items);
+      const last = page.items.at(-1);
+      if (last === undefined || page.items.length < TIMELINE_PAGE) {
+        return { items, cards: page.pending_requests };
+      }
+      after = last.seq;
+    }
+  });
+
+  /** Learns what the files are that a thread's rows name by id. */
+  const readAttachments = (ids: ReadonlyArray<string>) =>
+    Effect.forEach(
+      new Set(ids.filter((id) => !store.attachments.has(id))),
+      (id) =>
+        describeFalqFile(client, id).pipe(
+          Effect.map((file) => {
+            if (file !== null) store.attachments.set(id, file);
+          }),
+          // The message stands without it.
+          Effect.ignore,
+        ),
+      { concurrency: 4, discard: true },
+    );
+
+  const readFamily = (threadId: string) =>
+    client.threadFamily(threadId).pipe(
+      Effect.map(({ threads }) => store.setLineage(threads.map(({ lineage }) => lineage))),
+      Effect.ignore,
+    );
+
+  const readContext = (threadId: string) =>
+    client.threadContext(threadId).pipe(
+      Effect.map(({ breakdown }) => {
+        const used = breakdown?.total_tokens ?? 0;
+        if (used > 0) store.updateModel(threadId, (model) => model.setContextUsage(used));
+      }),
+      Effect.ignore,
+    );
+
+  /** Reads the thread's history, which `held` continues. */
   const load = Effect.fnUntraced(function* (
     threadId: string,
-    held: () => ReadonlyArray<FalqChannelEvent>,
+    held: () => ReadonlyArray<FalqEvent>,
     loaded: () => void,
   ) {
-    const [reply, { turns }] = yield* Effect.all([client.thread(threadId), client.pendingTurns], {
-      concurrency: 2,
-    });
+    const from = held().length;
+    const [{ items, cards }, pending, queue, todos] = yield* Effect.all(
+      [timeline(threadId), client.pendingTurns, client.queue(threadId), client.todos(threadId)],
+      { concurrency: 4 },
+    );
+    yield* readAttachments([
+      ...items.flatMap((item) => readJsonStrings(item.attachment_ids_json)),
+      ...queue.items.flatMap((item) => readJsonStrings(item.attachments_json)),
+    ]);
     store.updateModel(threadId, (model) =>
       model.load({
-        stored: reply.events,
+        items,
+        cards: [
+          ...cards,
+          ...pending.pending_requests.filter((card) => card.thread_id === threadId),
+        ],
+        pending: pending.turns.filter((turn) => turn.thread_id === threadId),
+        queue,
+        todos: todos.todos,
         held: held(),
-        pending: turns
-          .filter((turn) => turn.thread_id === threadId)
-          .map(({ id, prompt, phase, created_at }) => ({ id, prompt, phase, atMs: created_at })),
+        since: held().slice(from),
       }),
     );
     loaded();
+    run(readFamily(threadId));
+    run(readContext(threadId));
     const recent = (store.model(threadId)?.turns ?? [])
       .filter((turn) => turn.completedAtMs !== null && turn.files === null)
       .slice(-TURNS_WITH_FILES);
@@ -181,11 +271,30 @@ function followThreads(context: {
   const follow = (threadId: string, model: FalqThreadModel): Followed => {
     const ready = Deferred.makeUnsafe<void, FalqRequestError>();
     // Null once the model has its history and takes events as they come.
-    let held: Array<FalqChannelEvent> | null = model.loaded ? null : [];
+    let held: Array<FalqEvent> | null = model.loaded ? null : [];
+    const read = () =>
+      run(
+        load(
+          threadId,
+          () => held ?? [],
+          () => {
+            held = null;
+            Deferred.doneUnsafe(ready, Effect.void);
+          },
+        ).pipe(
+          Effect.catch((error) =>
+            Effect.sync(() => {
+              // Its history is unknown now, so the next try starts over.
+              store.dropModel(threadId);
+              Deferred.doneUnsafe(ready, Effect.fail(error));
+            }),
+          ),
+        ),
+      );
     const listener: FalqChannelListener = {
-      onEvent: (event, { offset }) => {
+      onEvent: (event) => {
         if (held === null) store.updateModel(threadId, (current) => current.apply(event));
-        else held.push({ event, offset });
+        else held.push(event);
       },
       onReset: () => {
         held = [];
@@ -193,29 +302,22 @@ function followThreads(context: {
       onSynchronized: () => {
         if (held === null) {
           Deferred.doneUnsafe(ready, Effect.void);
-          return;
-        }
-        run(
-          load(
-            threadId,
-            () => held ?? [],
-            () => {
-              held = null;
-              Deferred.doneUnsafe(ready, Effect.void);
-            },
-          ).pipe(
-            Effect.catch((error) =>
-              Effect.sync(() => {
-                // Its history is unknown now, so the next try starts over.
-                store.dropModel(threadId);
-                Deferred.doneUnsafe(ready, Effect.fail(error));
-              }),
-            ),
-          ),
-        );
+        } else read();
       },
     };
-    const entry = { model, listener, ready };
+    let stale = false;
+    // A running turn is told by its events, so its thread is read again once that has ended.
+    const reload = () => {
+      stale = true;
+      settled();
+    };
+    const settled = () => {
+      if (!stale || held !== null || model.turns.some((turn) => isOpenRun(turn.status))) return;
+      stale = false;
+      held = [];
+      read();
+    };
+    const entry = { model, listener, ready, reload, settled };
     followed.set(threadId, entry);
     socket.subscribe(falqThreadChannel(threadId), listener).catch((cause: unknown) => {
       if (followed.get(threadId) !== entry) return;
@@ -237,7 +339,7 @@ function followThreads(context: {
 
   const open = Effect.fnUntraced(function* (threadId: string) {
     if (store.thread(threadId) === undefined) {
-      // Falq announces no new threads, and its bootstrap lists only the latest.
+      // The bootstrap lists only the latest threads.
       const { found, thread } = yield* client.thread(threadId);
       if (!found || thread == null) return false;
       store.setThread(thread);
@@ -264,22 +366,15 @@ function followThreads(context: {
       Effect.ignore,
     );
 
-  const readSteers = (threadId: string, turnId: string) =>
-    client.thread(threadId).pipe(
-      Effect.map(({ events }) =>
-        store.updateModel(threadId, (model) => model.restoreSteers(turnId, events)),
-      ),
-      Effect.ignore,
-    );
-
   return {
     open,
     hooks: {
       onUnknownTurn: (threadId: string) => void run(findTurn(threadId)),
       onTurnSettled: (threadId: string, turnId: string) => {
         run(readFiles(threadId, turnId));
-        if (store.model(threadId)?.sent(turnId) === false) run(readSteers(threadId, turnId));
+        followed.get(threadId)?.settled();
       },
+      onReload: (threadId: string) => followed.get(threadId)?.reload(),
       onModelDropped: stop,
     },
   };
@@ -333,9 +428,15 @@ const connectFalq = Effect.fnUntraced(function* (
     }),
   );
 
+  /** Which threads work for another one: their rows do not say. */
+  const readSubagents = client.subagents.pipe(
+    Effect.map(({ tasks }) => store.setSubagents(tasks)),
+    Effect.ignore,
+  );
   const readBootstrap = Effect.sync(() => store.holdEvents()).pipe(
     Effect.andThen(Effect.all([client.bootstrap, client.pendingTurns], { concurrency: 2 })),
     Effect.map(([bootstrap, { turns }]) => store.applyBootstrap(bootstrap, turns)),
+    Effect.tap(() => Effect.sync(() => run(readSubagents))),
     Effect.tapError(() =>
       Effect.sync(() => {
         store.releaseEvents();
@@ -414,7 +515,7 @@ const connectFalq = Effect.fnUntraced(function* (
     client,
     store,
     terminals,
-    steered: environment.steered,
+    delivered: environment.delivered,
     openThread: threads.open,
     assetUrl: (path) =>
       token === null ? Effect.succeed(path) : guardedAssetUrl(client, assetUrls, path),
@@ -458,7 +559,7 @@ export function makeFalqTransport(options: FalqTransportOptions): PrimaryTranspo
     }
     const environment: Environment = {
       store: new FalqStore(descriptor, options.now),
-      steered: new Set(),
+      delivered: new Set(),
       assetUrls: new Map(),
     };
     environments.set(descriptor.environmentId, environment);

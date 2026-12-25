@@ -2,10 +2,13 @@ import { describe, expect, it } from "@effect/vitest";
 import { ServerConfig } from "@t3tools/contracts/server";
 import { resolveReportedProviderEnabled } from "@t3tools/contracts/settings";
 import { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Schema from "effect/Schema";
 
 import { projectRow, threadRow } from "./falqTestServer.ts";
 import {
+  FALQ_REASONING_OPTION,
+  falqConfigOverrides,
   falqDescriptor,
   falqEnvironmentId,
   falqProjectShell,
@@ -15,7 +18,7 @@ import {
   findFalqProject,
   toFalqModes,
 } from "./mapping.ts";
-import { readFalqPatch } from "./patch.ts";
+import { falqFilePatch, readFalqPatch, revertFalqPatch } from "./patch.ts";
 import { FalqBootstrap, FalqProject, FalqThread, threadIdOfTurn } from "./wire.ts";
 
 const thread = (id: string, fields: object = {}) =>
@@ -35,11 +38,17 @@ describe("Falq bootstrap mapping", () => {
     ],
     models: [
       { id: "openai/gpt", provider: "openai", display_name: "GPT", owned_by: "openai" },
-      { id: "claude/opus", provider: "claude", display_name: "Opus", owned_by: "claude" },
+      {
+        id: "claude/opus",
+        provider: "claude",
+        display_name: "Opus",
+        owned_by: "claude",
+        reasoning_efforts: ["low", "xhigh"],
+      },
     ],
     commands: [
       { id: "skill:review", description: "Reviews a change", owner: "" },
-      { id: "help", description: "", owner: "" },
+      { id: "deploy", description: "Ships it", owner: "plugin" },
     ],
   });
   const config = falqServerConfig({
@@ -82,6 +91,43 @@ describe("Falq bootstrap mapping", () => {
     ]);
   });
 
+  it("offers Falq's commands to its own agent, apart from the skills", () => {
+    expect(
+      config.providers.map(({ slashCommands }) => slashCommands.map(({ name }) => name)),
+    ).toEqual([["compact", "deploy"], [], []]);
+    expect(config.providers[0]?.slashCommands[1]).toEqual({
+      name: "deploy",
+      description: "Ships it",
+    });
+  });
+
+  it("offers the reasoning efforts a model takes, and forwards the one chosen", () => {
+    const model = (slug: string) =>
+      config.providers.flatMap(({ models }) => models).find((found) => found.slug === slug);
+    expect(model("openai/gpt")?.capabilities).toBeNull();
+    expect(model("claude/opus")?.capabilities?.optionDescriptors).toMatchObject([
+      {
+        id: FALQ_REASONING_OPTION,
+        type: "select",
+        options: [
+          { id: "low", label: "Low" },
+          { id: "xhigh", label: "Extra high" },
+        ],
+      },
+    ]);
+    const selection = { instanceId: ProviderInstanceId.make("claude"), model: "claude/opus" };
+    expect(falqConfigOverrides(selection)).toBeUndefined();
+    expect(
+      falqConfigOverrides({
+        ...selection,
+        options: [
+          { id: FALQ_REASONING_OPTION, value: "xhigh" },
+          { id: "fast", value: true },
+        ],
+      }),
+    ).toEqual({ [FALQ_REASONING_OPTION]: "xhigh", fast: "true" });
+  });
+
   it("lets the app offer every installed harness, and no other", () => {
     const enabled = config.providers.filter((provider) =>
       resolveReportedProviderEnabled(config.settings, null, provider),
@@ -99,15 +145,23 @@ describe("Falq bootstrap mapping", () => {
     expect(
       falqProjectShell(project("p", { default_model: "openai/gpt" })).defaultModelSelection,
     ).toEqual({ instanceId: "adk", model: "openai/gpt" });
+    expect(
+      falqProjectShell(project("p", { default_harness: "claude" })).defaultModelSelection,
+    ).toEqual({ instanceId: "claude", model: "default" });
   });
 
   it("finds a thread's project by its folder", () => {
     const outer = project("outer", { cwd: "/repo" });
     const inner = project("inner", { cwd: "/repo/web" });
-    const find = (cwd: string) => findFalqProject([outer, inner], cwd)?.project.id ?? null;
-    expect(find("/repo")).toBe("outer");
-    expect(find("/repo/web/src")).toBe("inner");
-    expect(find("/repo.worktrees/feat")).toBe("outer");
+    const find = (cwd: string) => {
+      const found = findFalqProject([outer, inner], cwd);
+      return found === null ? null : [found.project.id, found.path];
+    };
+    expect(find("/repo")).toEqual(["outer", ""]);
+    expect(find("/repo/web/src")).toEqual(["inner", "src"]);
+    // A worktree has files of its own, so it is no path of the project.
+    expect(find("/repo.worktrees/feat")).toEqual(["outer", null]);
+    expect(find("/repo/.falq/worktrees/task")).toEqual(["outer", null]);
     expect(find("/repository")).toBeNull();
   });
 
@@ -145,6 +199,31 @@ describe("Falq bootstrap mapping", () => {
       pendingRuntimeRequest: { id: "c1", kind: "command" },
     });
     expect(Schema.encodeUnknownExit(OrchestrationV2ThreadShell)(waiting)._tag).toBe("Success");
+  });
+
+  it("tells a fork, a side chat and a subagent from a thread of its own", () => {
+    const shell = (relationship: string, is_side_chat: boolean) =>
+      falqThreadShell(thread("c"), project("p1"), undefined, undefined, {
+        thread_id: "c",
+        parent_thread_id: "t1",
+        root_thread_id: "t0",
+        relationship,
+        is_side_chat,
+        forked_from_turn_id: relationship === "fork" ? "turn:t1:m1" : "",
+      });
+    expect(shell("fork", true)).toMatchObject({
+      lineage: {
+        rootThreadId: "t0",
+        parentThreadId: "t1",
+        relationshipToParent: "fork",
+        sideChat: true,
+      },
+      forkedFrom: { type: "run", threadId: "t1", runId: "turn:t1:m1" },
+    });
+    expect(shell("subagent", false)).toMatchObject({
+      lineage: { relationshipToParent: "subagent" },
+      forkedFrom: null,
+    });
   });
 
   it("asks for approval through the interaction mode Falq's agent reads", () => {
@@ -202,5 +281,35 @@ new file mode 100644
       { path: "new name", previousPath: "old name", change: "renamed", additions: 0, deletions: 0 },
       { path: "made", previousPath: null, change: "added", additions: 1, deletions: 0 },
     ]);
+  });
+});
+
+describe("one file of a patch", () => {
+  const before = ["1", "2", "3", "4", "5", "6", "7", "8", "9", ""].join("\n");
+  const after = ["0", "1", "2", "3", "4", "5", "6", "7", "nine", ""].join("\n");
+  const file = `diff --git a/a b/a
+--- a/a
++++ b/a
+@@ -1,2 +1,3 @@
++0
+ 1
+ 2
+@@ -7,3 +8,2 @@
+ 7
+-8
+-9
++nine
+`;
+  const other = "diff --git a/b b/b\n--- a/b\n+++ b/b\n@@ -1 +1 @@\n-x\n+y\n";
+
+  it("is cut out by its path", () => {
+    expect(falqFilePatch(file + other, new Set(["a"]))).toBe(file);
+    expect(falqFilePatch(file + other, new Set(["none"]))).toBe("");
+  });
+
+  it("is taken back to give what the file held before", () => {
+    expect(revertFalqPatch(file, after)).toBe(before);
+    const emptied = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1,2 +0,0 @@\n-x\n-y\n";
+    expect(revertFalqPatch(emptied, "")).toBe("x\ny\n");
   });
 });

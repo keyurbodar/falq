@@ -225,6 +225,9 @@ priv fn check_css_brackets(text: str) fails { ExtCssError } {
             continue
         }
         if c == '\\' {
+            if i > name && css[name] == '@' {
+                fail ExtCssError { at: name, message: "an '@'-rule whose name is written with '\\'" }
+            }
             i = after_css_escape(css, i)?
             escaped = true
             continue
@@ -479,7 +482,7 @@ priv fn ExtBuilder.install_deps(b: ExtBuilder, id: str, root: str, stage: str) -
         fail build_error(id, "deps", "'node_modules' of '${id}' is not a directory")
     }
     let config = "--config=${std.path.join(stage, BUNFIG_FILE)}"
-    let ran = run_bun(b, ["install", "--no-progress", "--ignore-scripts", config], root, b.install_timeout_ms) catch {
+    let ran = run_bun(b, ["install", "--no-env-file", "--no-progress", "--ignore-scripts", config], root, b.install_timeout_ms) catch {
         std.sys.IoError { kind, .. } => fail build_error(id, "deps", "cannot run ${b.bun}: ${kind}")
     }
     if !is_success(ran) {
@@ -496,7 +499,17 @@ priv fn ExtBuilder.bundle(b: ExtBuilder, m: ExtensionManifest, root: str, stage:
     let report_file = std.path.join(stage, REPORT_FILE)
     std.sys.write_text(script, BUN_BUILD_SCRIPT)?
     let usual = std.path.join(root, "ui/style.css")
-    let style = if !m.ui.style.is_empty() { std.path.resolve(m.ui.style)? } else if target_kind(usual) == .Some(std.sys.FileKind.File) { usual } else { "" }
+    let style = if !m.ui.style.is_empty() {
+        std.path.resolve(m.ui.style)?
+    } else if target_kind(usual) == .Some(std.sys.FileKind.File) {
+        let real_usual = std.path.resolve(usual)?
+        if !std.path.is_under_in(std.path.host_flavor(), real_usual, root) {
+            fail build_error(m.id, "input", "'ui/style.css' leaves the extension's directory")
+        }
+        real_usual
+    } else {
+        ""
+    }
     let config = "--config=${std.path.join(stage, BUNFIG_FILE)}"
     let args: Vec<str> = ["--no-env-file", config, script, root.clone(), std.path.resolve(m.ui.entry)?, style, out.clone(), report_file.clone()]
     let ran = run_bun(b, args, stage, b.build_timeout_ms) catch {
@@ -562,7 +575,8 @@ pub fn ExtBuilder.check_extension_ui(b: ExtBuilder, ext_dir: str, sdk_dts_path: 
         let stage = open_build_stage(std.path.resolve(parent)?)?
         defer { std.sys.Fs.remove_tree(stage) ?? () }
         std.sys.write_text(std.path.join(stage, "tsconfig.json"), check_tsconfig(root, sdk))?
-        let ran = run_bun(b, ["x", "--bun", "--ignore-scripts", "--package", TYPESCRIPT, "tsc", "-p", "tsconfig.json", "--pretty", "false"], stage, b.install_timeout_ms)?
+        let config = "--config=${std.path.join(stage, BUNFIG_FILE)}"
+        let ran = run_bun(b, ["x", "--no-env-file", config, "--bun", "--ignore-scripts", "--package", TYPESCRIPT, "tsc", "-p", "tsconfig.json", "--pretty", "false"], stage, b.install_timeout_ms)?
         let found = parse_tsc_output(ran.stdout, stage, root)
         if found.is_empty() && !is_success(ran) {
             fail build_error(id, "check", "cannot check '${id}': ${failure_text(ran, b.install_timeout_ms)}")

@@ -563,3 +563,85 @@ test "dropping the tunnel tears down remote PTYs and their nohup grandchildren w
         assert wait_until_gone(l.pty_pids)
     }
 }
+
+priv fn wait_poll_proc_exit(mut s: NodeSession, stream_id: u64) -> (bool, bool) needs { std.sys.Process, std.sys.Clock } {
+    let saw_stdout = false
+    let saw_exit = false
+    for _ in 0u64..200u64 {
+        for o in poll_procs(mut s) {
+            if o.stream_id == stream_id {
+                match o.msg {
+                    .ProcStdout { data, .. } => {
+                        if (std.text.from_utf8_slice(data.view_of()) ?? "").contains("done") {
+                            saw_stdout = true
+                        }
+                    }
+                    .ProcExit { exit } => {
+                        if exit.code == 0i64 {
+                            saw_exit = true
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if saw_exit {
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+    (saw_stdout, saw_exit)
+}
+
+priv fn wait_reap_proc(h: u64) -> bool needs { std.sys.Clock } {
+    for _ in 0u64..200u64 {
+        let done = std.hot.try_with_box_mut<NodeProc, bool>(h, { mut p =>
+            let waited: Result<Option<std.sys.Exit>, std.sys.IoError> = try p.child.try_wait()
+            if waited is .Ok(.Some(_)) {
+                p.reaped = true
+                true
+            } else {
+                false
+            }
+        }) ?? false
+        if done {
+            return true
+        }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+    false
+}
+
+test "poll_procs marks reaped children and never signals a reaped PID, while kill_proc pins the leader until SIGKILL" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("falq-node-reap-race")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        let s = NodeSession { generation: 1u64, ptys: std.SecureMap.new()?, procs: std.SecureMap.new()? }
+        // Fast-exiting child: poll_procs reaps it and removes it cleanly without calling terminate_procs.
+        assert s.open_proc(1u64, realtime.TunnelProcOpen { program: "/bin/sh", args: ["-c", "echo done"] }, root).ok
+        let (saw_stdout, saw_exit) = wait_poll_proc_exit(mut s, 1u64)
+        assert saw_stdout && saw_exit && s.procs.is_empty()
+
+        // Directly verify proc_pgid returns 0 once reaped is true, preventing any signal to a reused PID.
+        assert s.open_proc(2u64, realtime.TunnelProcOpen { program: "/bin/sh", args: ["-c", "exit 0"] }, root).ok
+        let .Some(h) = s.procs.get_cloned(2u64) else { assert false }
+        assert proc_pgid(h) > 1u32
+        assert wait_reap_proc(h)
+        assert proc_pgid(h) == 0u32
+        s.kill_proc(2u64)
+        assert s.procs.is_empty()
+
+        // Leader that exits on TERM while its grandchild ignores TERM/HUP: leader zombie stays pinned
+        // until SIGKILL wipes the process group, then abort_proc reaps it cleanly.
+        let pids_file = tmp.join("orphan-pids")?
+        let script = "sh -c 'trap \"\" TERM HUP; sleep 30' & printf '%s %s\\n' \"$$$$\" \"$$!\" > '${pids_file}'; wait"
+        assert s.open_proc(3u64, realtime.TunnelProcOpen { program: "/bin/sh", args: ["-c", script] }, root).ok
+        let pids = wait_for_pid_file(pids_file, 2u64)
+        assert pids.len() == 2u64 && is_running(pids[0]) && is_running(pids[1])
+        s.kill_proc(3u64)
+        assert s.procs.is_empty()
+        assert wait_until_gone(pids)
+    }
+}

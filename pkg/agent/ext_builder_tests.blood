@@ -51,6 +51,8 @@ test "a stylesheet that could close the plugin layer early is refused" {
         assert !css_error(bad).is_empty()
     }
     assert css_error("@IMPORT url(\"https://x.test/a.css\"); .a{}").contains("@import")
+    assert css_error("@\\69 mport url(\"https://x.test/a.css\"); .a{}").contains("'@'-rule")
+    assert css_error("@imp\\6f rt url(\"https://x.test/a.css\"); .a{}").contains("'@'-rule")
     assert (try wrap_plugin_css(".a{}}")) is .Err(e) && e.at == 4u64
 }
 
@@ -248,9 +250,28 @@ test "a type check gives the SDK's types to the compiler, and tells a failure to
             let said = ["${d.file}:${d.line}:${d.column} ${d.code} ${d.message}" for d in b.check_extension_ui(m.path, sdk)?]
             assert std.text.join(said, "\n") == want
         }
-        assert std.sys.Fs.read_text("${td.path()}/args")?.contains("--package typescript@5 tsc -p tsconfig.json")
+        let recorded = std.sys.Fs.read_text("${td.path()}/args")?
+        assert recorded.contains("--no-env-file")
+        assert recorded.contains("--config=")
+        assert recorded.contains("--package typescript@5 tsc -p tsconfig.json")
         replace_file(fake, std.bytes.of_str("#!/bin/sh\necho no network >&2\nexit 1\n"), 0o755u32)?
         assert (try b.check_extension_ui(m.path, sdk)) is .Err(e) && e.stage == "check" && e.message.contains("no network")
         assert (try b.check_extension_ui(m.path, "${sdk}.none")) is .Err(e) && e.stage == "check"
+    }
+}
+
+test "a default ui/style.css symlink leaving the extension directory is rejected before bundling" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-ext-style-link")?
+        defer { td.close() ?? () }
+        let outside = "${td.path()}/secret.css"
+        put_file(outside, ".leaked { color: red; }\n")?
+        let m = put_ui("${td.path()}/exts", "sty", [("ui/index.tsx", "export default 1;")])?
+        std.sys.Fs.symlink(outside, "${m.path}/ui/style.css")?
+        // Even with a fake bun that would fail if invoked, the symlink check rejects at stage "input".
+        let fake = "${td.path()}/bun"
+        replace_file(fake, std.bytes.of_str("#!/bin/sh\necho should-not-run >&2\nexit 1\n"), 0o755u32)?
+        let b = ExtBuilder { data_dir: "${td.path()}/data", bun: fake }
+        assert (try b.build(m)) is .Err(e) && e.stage == "input" && e.message.contains("leaves the extension's directory")
     }
 }

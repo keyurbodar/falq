@@ -106,6 +106,12 @@ pub struct ExtensionManifest {
 
 /// What the hooks and tools of the extension run as. It keeps `source`, which decides who gets vault secrets.
 pub fn ExtensionManifest.to_plugin_manifest(e: ExtensionManifest) -> PluginManifest {
+    let empty_caps = ExtensionCaps {}
+    let caps: Option<ExtensionCaps> = if e.trust_scope == WORKSPACE || e.caps != empty_caps {
+        .Some(e.caps)
+    } else {
+        .None
+    }
     PluginManifest {
         id: e.id.clone(),
         name: e.name.clone(),
@@ -119,6 +125,7 @@ pub fn ExtensionManifest.to_plugin_manifest(e: ExtensionManifest) -> PluginManif
         source: e.source.clone(),
         fail_mode: e.fail_mode.clone(),
         settings_json: e.settings_json.clone(),
+        caps: caps,
     }
 }
 
@@ -498,8 +505,16 @@ priv fn load_extension(path: str, depth: u64 = 1u64) -> Vec<ExtensionManifest> n
     let .Some(file) = manifest_file(path) else {
         fail manifest_error(path, "there is no extension.toml, plugin.toml or .lua file")
     }
+    let (real_dir, real_file) = try {
+        (std.path.resolve(path)?, std.path.resolve(file)?)
+    } catch {
+        std.sys.IoError { .. } => fail manifest_error(path, "cannot read ${file}")
+    }
+    if !std.path.is_under_in(std.path.host_flavor(), real_file, real_dir) {
+        fail manifest_error(path, "'${std.path.relative(path, file)}' leaves the extension's directory")
+    }
     let raw = try {
-        std.sys.Fs.read_regular_bounded(std.path.resolve(file)?, EXTENSION_FILE_MAX_BYTES)?.to_str()?
+        std.sys.Fs.read_regular_bounded(real_file, EXTENSION_FILE_MAX_BYTES)?.to_str()?
     } catch {
         std.sys.IoError { .. } => fail manifest_error(path, "cannot read ${file}")
         std.Malformed { .. } => fail manifest_error(path, "${file} is not UTF-8 text")
@@ -641,6 +656,9 @@ priv fn configure_extensions(mut exts: Vec<ExtensionManifest>, cfg: store.Extens
     for e in mut exts {
         let own = cfg.per_extension.get_cloned(e.id) ?? store.ExtensionSettingsConfig {}
         e.settings_json = own.settings_json
+        if own.priority is .Some(p) {
+            e.priority = p
+        }
         e.enabled = (own.enabled ?? (e.enabled && !e.default_off)) && !cfg.disabled.contains(e.id) && !off.contains(e.pack)
         if !e.enabled {
             let _ = off.insert(e.id.clone())

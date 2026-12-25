@@ -4,6 +4,7 @@ import { CommandId, MessageId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   ORCHESTRATION_V2_WS_METHODS,
   type OrchestrationV2Command,
+  type OrchestrationV2ServerCommand,
   type OrchestrationV2ShellStreamItem,
 } from "@t3tools/contracts/orchestrationV2";
 import * as Effect from "effect/Effect";
@@ -26,6 +27,7 @@ import {
 import type { FalqTestServer } from "./falqTestServer.ts";
 import { falqEnvironmentId } from "./mapping.ts";
 import { makeFalqTransport } from "./session.ts";
+import type { FalqSettingsStorage } from "./settings.ts";
 
 const BASE = "https://falq.test/";
 export const T1 = ThreadId.make("t1");
@@ -70,7 +72,11 @@ const noT3 = Layer.mergeAll(
   ),
 );
 
-export const driverLayer = (server: FalqTestServer, key: string | null = null) =>
+export const driverLayer = (
+  server: FalqTestServer,
+  key: string | null = null,
+  storage: FalqSettingsStorage | null = null,
+) =>
   ConnectionDriver.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
@@ -81,6 +87,7 @@ export const driverLayer = (server: FalqTestServer, key: string | null = null) =
             bearerToken: Effect.succeed(Option.fromNullishOr(key)),
             fetch: server.fetch,
             webSocket: server.webSocket,
+            storage,
           }),
         ),
       ),
@@ -153,7 +160,7 @@ export const followThread = Effect.fnUntraced(function* (session: RpcSession, th
 
 type WithoutId<Command> = Command extends unknown ? Omit<Command, "commandId"> : never;
 
-export const dispatch = (session: RpcSession, command: WithoutId<OrchestrationV2Command>) =>
+export const dispatch = (session: RpcSession, command: WithoutId<OrchestrationV2ServerCommand>) =>
   session.client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
     ...command,
     commandId: CommandId.make(crypto.randomUUID()),

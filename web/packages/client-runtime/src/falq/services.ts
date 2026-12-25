@@ -1,0 +1,202 @@
+/** The app's requests to a Falq server that are about no single thread: projects, tools, storage. */
+import { ProjectId } from "@t3tools/contracts/baseSchemas";
+import { GuestShareCreateError } from "@t3tools/contracts/guestShare";
+import { ProviderMcpSignInError } from "@t3tools/contracts/provider";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
+import {
+  DatabaseReclaimError,
+  type DatabaseStorageStatus,
+  ServerSettings,
+} from "@t3tools/contracts/settings";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
+
+import { FALQ_EDITORS } from "./editors.ts";
+import { type FalqClient } from "./client.ts";
+import { falqRejection, FalqUnsupportedError } from "./errors.ts";
+import { openFalqGuestShare } from "./guests.ts";
+import { type Handlers, listening } from "./rpc.ts";
+import { changeFalqSettings, type FalqSettings } from "./settings.ts";
+import type { FalqStore } from "./store.ts";
+import type { FalqProject, FalqStorageStats } from "./wire.ts";
+
+/** Where Falq keeps the sign-in of an MCP server. */
+const mcpVaultKey = (server: string) => `mcp:oauth:${server}`;
+
+const decodeSettings = Schema.decodeUnknownSync(ServerSettings);
+
+const storageStatus = (stats: FalqStorageStats): DatabaseStorageStatus => ({
+  databaseBytes: stats.total_bytes,
+  reclaimableBytes: stats.reclaimable_bytes,
+  incrementalVacuumEnabled: true,
+  // Falq shrinks its database while it runs, so there is nothing to type on its machine.
+  compactCommand: "",
+  canReclaim: true,
+  canReclaimIncremental: true,
+});
+
+/** The code and state an MCP server's sign-in page sent the browser back with. */
+function readCallback(url: string) {
+  try {
+    const { searchParams } = new URL(url);
+    return {
+      code: searchParams.get("code") ?? "",
+      state: searchParams.get("state") ?? "",
+      error: searchParams.get("error_description") ?? searchParams.get("error") ?? "",
+    };
+  } catch {
+    return { code: "", state: "", error: "" };
+  }
+}
+
+export function serviceHandlers(context: {
+  readonly client: FalqClient;
+  readonly store: FalqStore;
+  /** Keeps the app's settings in the browser. */
+  readonly saveSettings: (settings: FalqSettings) => void;
+}): Handlers {
+  const { client, store } = context;
+
+  /** Reads the size again for everyone who watches it. */
+  const storageListeners = new Set<(status: DatabaseStorageStatus) => void>();
+
+  const requireProject = (reply: { readonly project?: FalqProject | null }) =>
+    reply.project == null
+      ? Effect.fail(falqRejection("Falq did not say which project it made."))
+      : Effect.sync(() => {
+          const project = reply.project!;
+          // `app:events` repeats it, but the app opens the project right after this returns.
+          store.setProject(project);
+          return project;
+        });
+
+  const signInFailed = (server: string) => (error: Error) =>
+    new ProviderMcpSignInError({ server, detail: error.message });
+
+  return {
+    // ---- projects ----
+    [WS_METHODS.projectsCreateNew]: ({ name }) =>
+      client.createNewProject({ name }).pipe(
+        Effect.flatMap(requireProject),
+        Effect.map(({ id, cwd }) => ({ projectId: ProjectId.make(id), workspaceRoot: cwd })),
+      ),
+    [WS_METHODS.projectsEnsureScratch]: () =>
+      client.ensureScratch.pipe(
+        Effect.flatMap(requireProject),
+        Effect.map(({ id }) => ({ projectId: ProjectId.make(id) })),
+      ),
+    [WS_METHODS.shellOpenInEditor]: Effect.fnUntraced(function* (input) {
+      const editor = FALQ_EDITORS[input.editor];
+      if (editor === undefined || input.reveal === true) {
+        return yield* new FalqUnsupportedError({ method: `opening files in '${input.editor}'` });
+      }
+      // Without a position, the path can end with one.
+      const suffixed =
+        input.position === undefined ? /^(.+?):(\d+)(?::\d+)?$/.exec(input.cwd) : null;
+      const line = suffixed === null ? input.position?.line : Number(suffixed[2]);
+      yield* client.openInEditor({
+        path: suffixed?.[1] ?? input.cwd,
+        editor,
+        ...(line === undefined ? {} : { line }),
+      });
+    }),
+
+    // ---- MCP ----
+    [WS_METHODS.mcpGatewayServers]: ({ projectId }) =>
+      client.mcpTools.pipe(
+        Effect.map(({ tools, exposed_tools }) => ({
+          enabled: true,
+          // Falq has one list for all projects, and tells only of the servers it reached.
+          servers:
+            projectId === undefined
+              ? [...new Set([...tools, ...exposed_tools].map(({ server }) => server.trim()))]
+                  .filter((name) => name !== "")
+                  .toSorted()
+                  .map((name) => ({ name, summary: "", signIn: "no-sign-in" as const }))
+              : [],
+          ...(projectId === undefined ? {} : { projectId }),
+        })),
+      ),
+    [WS_METHODS.mcpGatewaySignInStart]: ({ server }) =>
+      client.startMcpSignIn(server).pipe(
+        Effect.map(({ authorize_url: authorizationUrl }) => ({ authorizationUrl })),
+        Effect.mapError(signInFailed(server)),
+      ),
+    [WS_METHODS.mcpGatewaySignInComplete]: Effect.fnUntraced(function* ({ server, callbackUrl }) {
+      const { code, state, error } = readCallback(callbackUrl);
+      if (code === "" || state === "") {
+        return yield* new ProviderMcpSignInError({
+          server,
+          detail: error || "This address does not carry a sign-in. Copy the whole address.",
+        });
+      }
+      yield* client
+        .finishMcpSignIn(server, { code, state })
+        .pipe(Effect.mapError(signInFailed(server)));
+      return { signedInAt: new Date(store.now()).toISOString() };
+    }),
+    [WS_METHODS.mcpGatewaySignOut]: ({ server }) =>
+      client.deleteVaultSecret(mcpVaultKey(server)).pipe(Effect.asVoid),
+    // These are servers an agent has of its own, for the app to offer to add. Falq reads none.
+    [WS_METHODS.toolsAgentMcpServers]: () => Effect.succeed({ servers: [] }),
+
+    // ---- storage ----
+    [WS_METHODS.serverGetDatabaseStorage]: () =>
+      Stream.unwrap(
+        client.storageStats.pipe(
+          Effect.map((stats) =>
+            listening<DatabaseStorageStatus | null>((emit) => {
+              emit(storageStatus(stats));
+              storageListeners.add(emit);
+              return () => void storageListeners.delete(emit);
+            }),
+          ),
+          Effect.catchTag("FalqUnsupportedError", () => Effect.succeed(Stream.succeed(null))),
+        ),
+      ),
+    [WS_METHODS.serverReclaimDatabaseSpace]: () =>
+      client.reclaimStorage.pipe(
+        Effect.map((stats) => {
+          for (const emit of storageListeners) emit(storageStatus(stats));
+        }),
+        Effect.mapError(({ message }) => new DatabaseReclaimError({ reason: message })),
+      ),
+
+    // ---- settings and secrets ----
+    [WS_METHODS.serverGetSettings]: () => Effect.sync(() => store.config().settings),
+    [WS_METHODS.serverUpdateSettings]: ({ patch, providerInstanceMutation }) =>
+      Effect.suspend(() => {
+        if (providerInstanceMutation !== undefined) {
+          return Effect.fail(new FalqUnsupportedError({ method: "changing an agent's settings" }));
+        }
+        const current = decodeSettings(store.settings);
+        const next = changeFalqSettings(current, patch);
+        if (next instanceof FalqUnsupportedError) return Effect.fail(next);
+        store.setSettings(next);
+        context.saveSettings(next);
+        return Effect.succeed(store.config().settings);
+      }),
+    [WS_METHODS.secretsStorePasted]: Effect.fnUntraced(function* (input) {
+      if (!("value" in input)) {
+        return yield* new FalqUnsupportedError({ method: "secret references" });
+      }
+      const key = `pasted:${crypto.randomUUID()}`;
+      yield* client.setVaultSecret(key, input.value);
+      return { file: `vault:${key}` };
+    }),
+    [WS_METHODS.guestShareCreate]: Effect.fnUntraced(function* ({ threadId }) {
+      if (store.thread(threadId) === undefined) {
+        return yield* new GuestShareCreateError({ reason: "thread_unavailable" });
+      }
+      const { url, share } = yield* openFalqGuestShare(context, threadId);
+      // The link's secret is told only now, so a share without one could never be opened.
+      if (url === "") {
+        store.setGuestShare(threadId, null);
+        yield* client.closeGuestShare(threadId).pipe(Effect.ignore);
+        return yield* falqRejection("Falq shared the thread but gave no link to it.");
+      }
+      return { url, share };
+    }),
+  };
+}

@@ -32,8 +32,6 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
-import type * as Rpc from "effect/rpc/Rpc";
-import type * as RpcGroup from "effect/rpc/RpcGroup";
 import * as RpcSchema from "effect/rpc/RpcSchema";
 
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
@@ -43,6 +41,8 @@ import {
   type FalqClient,
   falqWorkspaceRawPath,
 } from "./client.ts";
+import { agentHandlers } from "./agents.ts";
+import { cloneHandlers } from "./clones.ts";
 import {
   createFalqWorktree,
   dispatchFalqCommand,
@@ -67,18 +67,14 @@ import {
   findFalqProject,
   isFolderProjectId,
 } from "./mapping.ts";
+import { type Handlers, listening, messageOf, rereading } from "./rpc.ts";
+import { routineHandlers } from "./routines.ts";
+import { serviceHandlers } from "./services.ts";
+import type { FalqSettings } from "./settings.ts";
 import { type FalqStore, projectIdOf } from "./store.ts";
 import { falqTerminalId, falqTerminalKey, type FalqTerminals } from "./terminals.ts";
 import type { FalqEvent, FalqProject, FalqThread } from "./wire.ts";
-
-type AnyRpc = RpcGroup.Rpcs<typeof WsRpcGroup>;
-type Answer<R extends Rpc.Any> =
-  Rpc.SuccessSchema<R> extends RpcSchema.Stream<infer Item, infer _>
-    ? Stream.Stream<Item["Type"], Error>
-    : Effect.Effect<Rpc.Success<R>, Error>;
-type Handlers = {
-  readonly [R in AnyRpc as R["_tag"]]?: (input: Rpc.Payload<R>) => Answer<R>;
-};
+import { worktreeSetupHandlers } from "./worktreeSetup.ts";
 
 export interface FalqMethodContext extends FalqCommandContext {
   readonly client: FalqClient;
@@ -88,18 +84,12 @@ export interface FalqMethodContext extends FalqCommandContext {
   readonly openThread: (threadId: string) => Effect.Effect<boolean, Error>;
   /** Turns a path of this server into a URL a plain `<img>` or link can open. */
   readonly assetUrl: (path: string) => Effect.Effect<string, Error>;
+  /** Runs what goes on after the call that asked for it, for as long as the session lasts. */
+  readonly run: (effect: Effect.Effect<unknown>) => unknown;
+  /** Has `listener` get app events until the session ends. */
+  readonly onEvent: (listener: (event: FalqEvent) => void) => void;
+  readonly saveSettings: (settings: FalqSettings) => void;
 }
-
-/** A stream of what `listen` reports, for as long as it is read. */
-const listening = <Item>(listen: (emit: (item: Item) => void) => () => void): Stream.Stream<Item> =>
-  Stream.unwrap(
-    Effect.gen(function* () {
-      const queue = yield* Queue.unbounded<Item>();
-      const stop = listen((item) => void Queue.offerUnsafe(queue, item));
-      yield* Effect.addFinalizer(() => Effect.sync(stop));
-      return Stream.fromQueue(queue);
-    }),
-  );
 
 const ASSET_URL_TTL_MS = 60 * 60_000;
 const UPLOAD_URL_TTL_MS = 10 * 60_000;
@@ -111,6 +101,7 @@ const PARTIAL_FILE_BYTES = 1024 * 1024;
 /** Files change in bursts, and one read of the status covers them all. */
 const VCS_SETTLE_MS = 300;
 const SNIPPET_CHARS = 240;
+const IGNORED_FILE_LIMIT = 2_000;
 
 const escapeRegex = (text: string) => text.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
 
@@ -168,8 +159,6 @@ function defaultModelFields(selection: ModelSelection | null | undefined) {
     selection == null ? { model: "", harness: "" } : falqModelFields(selection);
   return { default_model: model, default_harness: harness };
 }
-
-const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 // ---- git ----
 
@@ -430,7 +419,43 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
       ),
     );
 
+  /** Has the branch of a folder read again, by folder. */
+  const branchWatchers = new Set<{ readonly cwd: string; readonly notify: () => void }>();
+
+  /** What is at an absolute path of the server's machine; null when nothing is, or it is hidden. */
+  const metadataAt = Effect.fnUntraced(function* (path: string, home: string) {
+    const target = resolvePath("/", path.replace(/^~(?=\/|$)/, home));
+    const parent = target.slice(0, target.lastIndexOf("/")) || "/";
+    const found = findFalqProject(store.projects(), target);
+    if (found !== null) {
+      const place = yield* locatePath(found.path === "" ? target : parent, target);
+      const entry = yield* client.pathMetadata(place.project.id, {
+        path: place.relative,
+        ...place.folder,
+      });
+      if (!entry.exists) return null;
+      return entry.is_dir
+        ? { kind: "directory" as const }
+        : entry.is_file
+          ? { kind: "file" as const, byteLength: entry.size_bytes }
+          : { kind: "other" as const };
+    }
+    if (target === "/") return { kind: "directory" as const };
+    // Falq describes only what is in a project, but lists any folder.
+    const { entries } = yield* client.browse(parent);
+    const entry = entries.find((candidate) => candidate.path === target);
+    return entry === undefined
+      ? null
+      : { kind: entry.kind === "dir" ? ("directory" as const) : ("file" as const) };
+  });
+
   const handlers: Handlers = {
+    ...serviceHandlers(context),
+    ...routineHandlers(context),
+    ...agentHandlers(context),
+    ...cloneHandlers(context),
+    ...worktreeSetupHandlers(context),
+
     // ---- server ----
     [WS_METHODS.serverGetConfig]: () => Effect.sync(() => store.config()),
     [WS_METHODS.subscribeServerConfig]: () => listening((emit) => store.listenConfig(emit)),
@@ -532,10 +557,14 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
       return { outcome, sharedWithThreadIds: [] };
     }),
     [WS_METHODS.threadsMoveWorkspace]: Effect.fnUntraced(function* ({ threadId, target }) {
+      let cwd: string | undefined;
       if (target.type === "scratch") {
-        return yield* new FalqUnsupportedError({ method: "a thread without a folder" });
+        const { project } = yield* client.ensureScratch;
+        if (project != null) store.setProject(project);
+        cwd = project?.cwd;
+      } else {
+        cwd = target.type === "project" ? store.project(target.projectId)?.cwd : target.path;
       }
-      const cwd = target.type === "project" ? store.project(target.projectId)?.cwd : target.path;
       if (cwd === undefined) return yield* falqRejection("Falq has no such project.");
       yield* moveFalqThread(context, threadId, cwd);
       checkouts.clear();
@@ -865,7 +894,61 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
       };
     }),
 
+    [WS_METHODS.projectsListIgnoredFiles]: Effect.fnUntraced(function* ({ cwd, query = "" }) {
+      const { project, folder, base } = yield* locate(cwd);
+      const { paths, truncated } = yield* client.ignoredFiles(project.id, folder);
+      const wanted = query.toLowerCase();
+      const found = paths
+        .filter((path) => isInBase(base, path))
+        .map((path) => fromBase(base, path))
+        .filter((path) => path.toLowerCase().includes(wanted));
+      return {
+        // Falq names the files without their sizes, which would take a request for each.
+        files: found.slice(0, IGNORED_FILE_LIMIT).map((path) => ({ path, byteLength: 0 })),
+        truncated: truncated || found.length > IGNORED_FILE_LIMIT,
+      };
+    }),
+    [WS_METHODS.filesystemGetMetadata]: Effect.fnUntraced(function* ({ paths }) {
+      const home = paths.some((path) => path.startsWith("~")) ? (yield* client.browse()).path : "";
+      return {
+        entries: yield* Effect.forEach(
+          paths,
+          (path) => metadataAt(path, home).pipe(Effect.orElseSucceed(() => null)),
+          { concurrency: 6 },
+        ),
+      };
+    }),
+
     // ---- git ----
+    [WS_METHODS.subscribeVcsBranch]: ({ cwd }) =>
+      rereading(
+        client.gitStatus(cwd).pipe(
+          Effect.map(({ ok, summary }) => ({
+            refName: ok ? summary?.branch || null : null,
+            isRepo: ok,
+          })),
+        ),
+        (notify) => {
+          const watcher = { cwd, notify };
+          branchWatchers.add(watcher);
+          const stop = store.listenEvents((event) => {
+            if (touchesFolder(store, event, [cwd])) notify();
+          });
+          return () => {
+            branchWatchers.delete(watcher);
+            stop();
+          };
+        },
+        VCS_SETTLE_MS,
+      ).pipe(
+        Stream.changesWith(
+          (left, right) => left.refName === right.refName && left.isRepo === right.isRepo,
+        ),
+      ),
+    [WS_METHODS.vcsRefreshBranch]: ({ cwd }) =>
+      Effect.sync(() => {
+        for (const watcher of branchWatchers) if (watcher.cwd === cwd) watcher.notify();
+      }),
     [WS_METHODS.subscribeVcsStatus]: (input) =>
       Stream.unwrap(
         Effect.gen(function* () {

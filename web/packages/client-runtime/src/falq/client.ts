@@ -74,6 +74,9 @@ export interface FalqForkInput {
   readonly new_id: string;
   readonly title?: string;
   readonly side_chat?: boolean;
+  /** Runs the fork on another machine, in `cwd` there. */
+  readonly machine_id?: string;
+  readonly cwd?: string;
   /** Leaves out what came after this turn. */
   readonly up_to_turn_id?: string;
 }
@@ -106,6 +109,9 @@ export interface FalqBtwInput {
 interface InFolder {
   readonly cwd?: string | undefined;
 }
+
+/** Items of a thread that are read before it first shows. */
+export const FALQ_SNAPSHOT_TAIL = 80;
 
 const segment = encodeURIComponent;
 
@@ -247,6 +253,84 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
         method: "PATCH",
         json: patch,
       }),
+    /** Makes a new folder with an empty repository, where Falq keeps new projects by default. */
+    createNewProject: (input: {
+      readonly name: string;
+      readonly parent_dir?: string;
+      readonly machine_id?: string;
+    }) =>
+      optional(
+        "making a new project folder",
+        accepted(Wire.FalqProjectReply, "/api/v1/projects/create-new", {
+          method: "POST",
+          json: input,
+        }),
+      ),
+    /** The project of threads that have none of their own. */
+    ensureScratch: optional(
+      "threads without a project",
+      accepted(Wire.FalqProjectReply, "/api/v1/projects/ensure-scratch", { method: "POST" }),
+    ),
+    /** `project_clone_progress` tells how it goes, and the project once there is one. */
+    cloneProject: (input: {
+      readonly url: string;
+      readonly parent_dir?: string;
+      readonly name?: string;
+    }) =>
+      optional(
+        "cloning a repository",
+        accepted(Wire.FalqCloneReply, "/api/v1/projects/clone", { method: "POST", json: input }),
+      ),
+    cancelClone: (cloneId: string) =>
+      optional(
+        "cancelling a clone",
+        accepted(Wire.FalqOk, `/api/v1/projects/clone/${segment(cloneId)}/cancel`, {
+          method: "POST",
+        }),
+      ),
+    ignoredFiles: (projectId: string, input: InFolder = {}) =>
+      optional(
+        "listing ignored files",
+        accepted(
+          Wire.FalqIgnoredFiles,
+          `/api/v1/projects/${segment(projectId)}/workspace/ignored-files`,
+          { query: { ...input } },
+        ),
+      ),
+    pathMetadata: (projectId: string, input: InFolder & { readonly path: string }) =>
+      optional(
+        "describing a file",
+        accepted(
+          Wire.FalqPathMetadata,
+          `/api/v1/projects/${segment(projectId)}/workspace/metadata`,
+          { query: { ...input } },
+        ),
+      ),
+    /** Opens a path in an editor on the server's own machine. */
+    openInEditor: (input: {
+      readonly path: string;
+      readonly line?: number;
+      readonly editor?: string;
+    }) =>
+      optional(
+        "opening files in an editor",
+        accepted(Wire.FalqOk, "/api/v1/shell/open-in-editor", { method: "POST", json: input }),
+      ),
+    storageStats: optional(
+      "storage statistics",
+      request(Wire.FalqStorageStats, "/api/v1/storage/stats"),
+    ),
+    reclaimStorage: optional(
+      "reclaiming storage",
+      request(Wire.FalqStorageStats, "/api/v1/storage/reclaim", { method: "POST" }),
+    ),
+    setVaultSecret: (key: string, value: string) =>
+      optional(
+        "storing secrets",
+        accepted(Wire.FalqOk, "/api/v1/vault/set", { method: "POST", json: { key, value } }),
+      ),
+    deleteVaultSecret: (key: string) =>
+      accepted(Wire.FalqOk, `/api/v1/vault/${segment(key)}`, { method: "DELETE" }),
     deleteProject: (id: string) =>
       accepted(Wire.FalqOk, `/api/v1/projects/${segment(id)}`, { method: "DELETE" }),
 
@@ -258,6 +342,74 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
     deleteThread: (id: string) => accepted(Wire.FalqOk, thread(id), { method: "DELETE" }),
     timeline: (id: string, after_seq: number, limit: number) =>
       request(Wire.FalqTimeline, thread(id, "/timeline"), { query: { after_seq, limit } }),
+    /**
+     * The last `tail` items of a thread, those before `beforeSeq` if given, with all else the app
+     * shows of it. An unknown thread answers without a `thread`.
+     */
+    threadSnapshot: (
+      id: string,
+      input: { readonly tail?: number; readonly beforeSeq?: number } = {},
+    ) =>
+      optional(
+        "reading a thread at once",
+        request(Wire.FalqThreadSnapshot, thread(id, "/snapshot"), {
+          query: { tail: input.tail ?? FALQ_SNAPSHOT_TAIL, before_seq: input.beforeSeq },
+        }),
+      ),
+    /** Drops what came after the turn, and leaves the files as they are. */
+    rewindThread: (id: string, keep_through_turn_id: string) =>
+      optional(
+        "rewinding a conversation without its files",
+        accepted(Wire.FalqOk, thread(id, "/rewind"), {
+          method: "POST",
+          json: { keep_through_turn_id },
+        }),
+      ),
+    createGuestShare: (
+      id: string,
+      input: { readonly expires_at_ms: number; readonly allow_comments: boolean },
+    ) =>
+      optional(
+        "sharing a thread with a guest",
+        accepted(Wire.FalqGuestShareReply, thread(id, "/guest-share"), {
+          method: "POST",
+          json: input,
+        }),
+      ),
+    closeGuestShare: (id: string) =>
+      optional(
+        "closing a guest link",
+        accepted(Wire.FalqOk, thread(id, "/guest-share"), { method: "DELETE" }),
+      ),
+    /** Notes the name a guest gave when they opened the link. */
+    redeemGuestShare: (
+      id: string,
+      input: { readonly share_id: string; readonly guest_name: string },
+    ) =>
+      optional(
+        "guests with a name",
+        accepted(Wire.FalqOk, thread(id, "/guest-share/redeem"), { method: "POST", json: input }),
+      ),
+    addGuestMessage: (
+      id: string,
+      input: {
+        readonly id: string;
+        readonly share_id: string;
+        readonly author_name: string;
+        readonly content: string;
+      },
+    ) =>
+      optional(
+        "messages from guests",
+        accepted(Wire.FalqOk, thread(id, "/guest-share/messages"), { method: "POST", json: input }),
+      ),
+    dismissGuestMessage: (id: string, messageId: string) =>
+      optional(
+        "messages from guests",
+        accepted(Wire.FalqOk, thread(id, `/guest-share/messages/${segment(messageId)}/dismiss`), {
+          method: "POST",
+        }),
+      ),
     todos: (id: string) => request(Wire.FalqTodos, thread(id, "/todos")),
     threadFamily: (id: string) => request(Wire.FalqFamily, thread(id, "/family")),
     threadUsage: (id: string) => request(Wire.FalqThreadUsage, thread(id, "/usage")),
@@ -341,6 +493,54 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
         accepted(Wire.FalqHarnessProbe, `/api/v1/harnesses/${segment(id)}/probe`, {
           method: "POST",
         }),
+      ),
+    harnessStatuses: optional(
+      "the state of agents",
+      request(Wire.FalqHarnessStatuses, "/api/v1/harnesses/status"),
+    ),
+    /** The conversations an agent keeps itself for the folder. */
+    harnessSessions: (
+      id: string,
+      input: InFolder & { readonly thread_id?: string; readonly cursor?: string },
+    ) =>
+      optional(
+        "the conversations of an agent",
+        request(Wire.FalqHarnessSessions, `/api/v1/harnesses/${segment(id)}/sessions`, {
+          query: { ...input },
+        }),
+      ),
+    /** Has `thread_id` go on with a conversation the agent keeps. */
+    resumeHarnessSession: (
+      id: string,
+      input: { readonly thread_id: string; readonly session_id: string },
+    ) =>
+      optional(
+        "taking over a conversation of an agent",
+        accepted(Wire.FalqHarnessSessionReply, `/api/v1/harnesses/${segment(id)}/sessions`, {
+          method: "POST",
+          json: { ...input, action: "resume" },
+        }),
+      ),
+    deleteHarnessSession: (id: string, sessionId: string) =>
+      optional(
+        "deleting a conversation of an agent",
+        accepted(Wire.FalqOk, `/api/v1/harnesses/${segment(id)}/sessions/${segment(sessionId)}`, {
+          method: "DELETE",
+        }),
+      ),
+    mcpTools: optional("MCP servers", request(Wire.FalqMcpTools, "/api/v1/mcp/tools")),
+    startMcpSignIn: (server: string) =>
+      optional(
+        "signing in to an MCP server",
+        accepted(Wire.FalqMcpOAuthStart, `/api/v1/mcp/${segment(server)}/oauth/start`, {
+          method: "POST",
+          json: {},
+        }),
+      ),
+    finishMcpSignIn: (server: string, input: { readonly code: string; readonly state: string }) =>
+      optional(
+        "signing in to an MCP server",
+        accepted(Wire.FalqOk, `/api/v1/mcp/${segment(server)}/oauth/callback`, { query: input }),
       ),
     acpRegistry: optional(
       "the ACP registry",
@@ -545,6 +745,8 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
       readonly cwd: string;
       readonly rows: number;
       readonly cols: number;
+      /** For a server that opens terminals on other machines; one that does not leaves it out. */
+      readonly machine_id?: string;
     }) => request(Wire.FalqTerminal, "/api/v1/terminals/open", { method: "POST", json: input }),
     /** Drops the scrollback Falq replays to whoever attaches. */
     clearTerminal: (id: string) =>

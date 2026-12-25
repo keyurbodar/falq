@@ -1,4 +1,4 @@
-import { DEFAULT_HOSTED_APP_URL } from "./connectAuth.ts";
+import { appUrl, DEFAULT_HOSTED_APP_URL, resolveAppOrigin } from "./connectAuth.ts";
 import { trimMessageText } from "./model.ts";
 import { parseUrl } from "./url.ts";
 
@@ -219,24 +219,21 @@ export function buildNewThreadLink(input: {
   readonly model?: string | null;
   readonly origin?: string;
 }): string {
-  const url = new URL("/new", input.origin ?? DEFAULT_HOSTED_APP_URL);
-  url.searchParams.set("prompt", input.prompt);
+  const params = new URLSearchParams({ prompt: input.prompt });
   if (input.repository) {
     const { host, path, url: repositoryUrl } = input.repository;
-    url.searchParams.set("repo", host === SHORT_FORM_HOST ? path : repositoryUrl);
+    params.set("repo", host === SHORT_FORM_HOST ? path : repositoryUrl);
   }
-  if (input.provider) url.searchParams.set("provider", input.provider);
-  if (input.provider && input.model) url.searchParams.set("model", input.model);
-  return url.toString();
+  if (input.provider) params.set("provider", input.provider);
+  if (input.provider && input.model) params.set("model", input.model);
+  return appUrl(`/new?${params}`, input.origin);
 }
 
 const APP_SCHEME = /^t3code(?:-[a-z]+)?:$/;
 const THREAD_PATH = /^\/([^/]+)\/([^/]+)\/?$/;
 
-export function promptLinkAppPath(
-  value: string,
-  hostedAppUrl: string = DEFAULT_HOSTED_APP_URL,
-): string | null {
+/** The route a prompt link opens. Without `hostedAppUrl`, links to this page's app and T3's count. */
+export function promptLinkAppPath(value: string, hostedAppUrl?: string): string | null {
   const url = parseUrl(value);
   if (!url) return null;
   if (APP_SCHEME.test(url.protocol)) {
@@ -246,7 +243,9 @@ export function promptLinkAppPath(
     const thread = url.host === "threads" ? THREAD_PATH.exec(url.pathname) : null;
     return thread ? `/${thread[1]}/${thread[2]}${url.search}` : null;
   }
-  if (url.origin !== parseUrl(hostedAppUrl)?.origin) return null;
+  const apps =
+    hostedAppUrl === undefined ? [DEFAULT_HOSTED_APP_URL, resolveAppOrigin()] : [hostedAppUrl];
+  if (!apps.some((app) => parseUrl(app)?.origin === url.origin)) return null;
   if (url.pathname === "/new" || url.pathname === "/new/") return `/new${url.search}`;
   // The web app's own thread route is a link only with a prompt, so reloading a tab never asks.
   const thread = url.pathname.startsWith("/threads/")

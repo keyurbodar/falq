@@ -4,8 +4,11 @@ import { ComposerContextRecord } from "@t3tools/contracts/composerContext";
 import type { MessageId } from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationV2Command,
+  OrchestrationV2ServerCommand,
   OrchestrationV2ThreadLaunchInput,
+  ThreadGroup,
 } from "@t3tools/contracts/orchestrationV2";
+import { sameThreadGroup } from "@t3tools/contracts/orchestrationV2";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { OrchestrationMessageContext } from "@t3tools/contracts/composerContext";
 import type { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
@@ -25,13 +28,15 @@ import {
   FALQ_BUILTIN_HARNESS,
   falqConfigOverrides,
   falqModelFields,
-  falqTags,
   falqThreadModes,
   falqWorktreePath,
   isFolderProjectId,
   isOpenRun,
   toFalqModes,
 } from "./mapping.ts";
+import { openFalqGuestShare } from "./guests.ts";
+import { isLocalFalqMachine } from "./machines.ts";
+import { type FalqOrganization, falqOrganization, falqTags, falqTagsJson } from "./organize.ts";
 import type { FalqStore } from "./store.ts";
 import { falqQuestionAnswer } from "./thread.ts";
 import type { FalqPrompt } from "./turns.ts";
@@ -71,7 +76,7 @@ const requireThread = ({ store }: FalqCommandContext, id: string) =>
     return row === undefined ? Effect.fail(missingThread(id)) : Effect.succeed(row);
   });
 
-const patchThread = Effect.fnUntraced(function* (
+export const updateFalqThread = Effect.fnUntraced(function* (
   context: FalqCommandContext,
   id: string,
   patch: FalqThreadPatch,
@@ -219,7 +224,7 @@ const dispatchMessage = Effect.fnUntraced(function* (
     const { harness, model } = falqModelFields(command.modelSelection);
     store.select(threadId, command.modelSelection);
     if (row.harness !== harness || row.model !== model) {
-      yield* patchThread(context, threadId, { harness, model });
+      yield* updateFalqThread(context, threadId, { harness, model });
     }
   }
   // Another agent's `/compact` is its own to carry out.
@@ -422,7 +427,7 @@ export const createFalqWorktree = Effect.fnUntraced(function* (
   return path;
 });
 
-const createThread = Effect.fnUntraced(function* (
+export const createFalqThread = Effect.fnUntraced(function* (
   context: FalqCommandContext,
   input: {
     readonly id: string;
@@ -432,6 +437,7 @@ const createThread = Effect.fnUntraced(function* (
     readonly runtimeMode: RuntimeMode;
     readonly interactionMode: ProviderInteractionMode;
     readonly machineId: string;
+    readonly group?: ThreadGroup | undefined;
   },
 ) {
   const nowMs = context.store.now();
@@ -454,7 +460,7 @@ const createThread = Effect.fnUntraced(function* (
     settled: false,
     snoozed_until_ms: 0,
     unread: false,
-    tags_json: "[]",
+    tags_json: falqTagsJson({ tags_json: "[]" }, { organize: { group: input.group } }),
   };
   yield* context.client.createThread(row);
   // `app:events` repeats it, but the caller opens the thread right after this returns.
@@ -465,14 +471,31 @@ const createThread = Effect.fnUntraced(function* (
 const threadFolder = (project: FalqProject, worktreePath: string | null) =>
   worktreePath ?? project.cwd;
 
+/** Learns of a thread the store does not have yet. */
+const findThread = Effect.fnUntraced(function* ({ client, store }: FalqCommandContext, id: string) {
+  if (store.thread(id) !== undefined) return;
+  const { thread } = yield* client.thread(id);
+  if (thread != null) store.setThread(thread);
+});
+
 export const launchFalqThread = Effect.fnUntraced(function* (
   context: FalqCommandContext,
-  input: OrchestrationV2ThreadLaunchInput,
+  input: Omit<OrchestrationV2ThreadLaunchInput, "commandId">,
 ) {
   const project = yield* requireProject(context, input.projectId);
   const id = input.threadId ?? crypto.randomUUID();
+  if (input.threadId !== undefined && context.store.machineEnvironments().length > 0) {
+    // The app makes a thread for another machine itself, and its news may still be on the way.
+    yield* findThread(context, id);
+  }
   const existing = context.store.thread(id);
   const strategy = input.workspaceStrategy;
+  if (
+    strategy.type === "worktree" &&
+    !isLocalFalqMachine(existing?.machine_id ?? project.machine_id)
+  ) {
+    return yield* new FalqUnsupportedError({ method: "worktrees on another machine" });
+  }
   // A resent launch finds its thread in the worktree the first try made.
   const inWorktree = existing !== undefined && existing.cwd !== project.cwd;
   if (existing === undefined || (strategy.type === "worktree" && !inWorktree)) {
@@ -493,7 +516,7 @@ export const launchFalqThread = Effect.fnUntraced(function* (
         baseRef: remote && !baseRef.startsWith("origin/") ? `origin/${baseRef}` : baseRef,
       });
     }
-    yield* createThread(context, {
+    yield* createFalqThread(context, {
       ...input,
       id,
       cwd,
@@ -604,23 +627,24 @@ const mergeBack = Effect.fnUntraced(function* (
 
 /**
  * Puts files back as they were after the checkpoint's turn, by undoing the later turns from the
- * newest on. The conversation stays: Falq keeps no way back for that.
+ * newest on; the conversation stays. Without the files it is the conversation that goes back.
  */
 const rollback = Effect.fnUntraced(function* (
   { client, store }: FalqCommandContext,
   command: Extract<OrchestrationV2Command, { type: "checkpoint.rollback" }>,
 ) {
   const { threadId, checkpointId } = command;
-  if (command.restoreFiles === false) {
-    return yield* new FalqUnsupportedError({
-      method: "rewinding a conversation without its files",
-    });
-  }
   const turns = store.model(threadId)?.turns ?? [];
   const kept = turns.findIndex((turn) => turn.id === checkpointId);
   if (kept === -1) return yield* falqRejection("Falq has no such checkpoint in this thread.");
   if (turns.some((turn) => isOpenRun(turn.status))) {
-    return yield* falqRejection("Stop the running turn before restoring files.");
+    return yield* falqRejection("Stop the running turn before going back.");
+  }
+  if (command.restoreFiles === false) {
+    yield* client.rewindThread(threadId, checkpointId);
+    // No event tells of the turns that are gone.
+    store.reloadThread(threadId);
+    return;
   }
   const later = turns.slice(kept + 1).filter((turn) => (turn.files?.length ?? 0) > 0);
   yield* Effect.forEach(later.toReversed(), (turn) => client.undoTurn(turn.id), { discard: true });
@@ -634,19 +658,119 @@ export const moveFalqThread = Effect.fnUntraced(function* (
 ) {
   const before = (yield* requireThread(context, threadId)).cwd;
   if (before === cwd) return;
-  yield* patchThread(context, threadId, { cwd });
+  yield* updateFalqThread(context, threadId, { cwd });
   // Falq follows symlinks, so where the thread went need not read like `cwd`.
   if (context.store.thread(threadId)?.cwd === before) {
     return yield* new FalqUnsupportedError({ method: "moving a thread to another folder" });
   }
 });
 
+/** Changes how the user arranged the thread; an undefined field is dropped. */
+const organizeThread = Effect.fnUntraced(function* (
+  context: FalqCommandContext,
+  id: string,
+  organize: { readonly [K in keyof FalqOrganization]: FalqOrganization[K] | undefined },
+  patch: FalqThreadPatch = {},
+) {
+  const row = yield* requireThread(context, id);
+  const tags_json = falqTagsJson(row, { organize });
+  yield* updateFalqThread(context, id, {
+    ...patch,
+    ...(tags_json === falqTagsJson(row, {}) ? {} : { tags_json }),
+  });
+});
+
+/** Moves the thread to another project or worktree, unless it has moved since the app looked. */
+const moveWorkspace = Effect.fnUntraced(function* (
+  context: FalqCommandContext,
+  command: Extract<OrchestrationV2ServerCommand, { type: "thread.workspace.move" }>,
+) {
+  const { store } = context;
+  const row = yield* requireThread(context, command.threadId);
+  const from = store.projectOf(row);
+  const worktree = row.cwd !== "" && row.cwd !== from.cwd ? row.cwd : null;
+  if (from.id !== command.expectedProjectId || worktree !== command.expectedWorktreePath) {
+    return yield* falqRejection("The thread has moved to another folder in the meantime.");
+  }
+  const project = yield* requireProject(context, command.projectId);
+  yield* moveFalqThread(context, command.threadId, threadFolder(project, command.worktreePath));
+});
+
+type GuestCommand = Extract<
+  OrchestrationV2ServerCommand,
+  { type: `thread.guest-share.${string}` | `thread.guest-message.${string}` }
+>;
+
+const requireShare = ({ store }: FalqCommandContext, threadId: string, shareId?: string) =>
+  Effect.suspend(() => {
+    const share = store.guestShare(threadId);
+    return share === null || (shareId !== undefined && share.id !== shareId)
+      ? Effect.fail(falqRejection("This guest link is no longer open."))
+      : Effect.succeed(share);
+  });
+
+const changeGuests = Effect.fnUntraced(function* (
+  context: FalqCommandContext,
+  command: GuestCommand,
+) {
+  const { client, store } = context;
+  const { threadId } = command;
+  switch (command.type) {
+    case "thread.guest-share.open": {
+      yield* requireThread(context, threadId);
+      yield* openFalqGuestShare(context, threadId, Date.parse(command.expiresAt));
+      return;
+    }
+    case "thread.guest-share.close":
+      yield* client.closeGuestShare(threadId);
+      return store.setGuestShare(threadId, null);
+    case "thread.guest-share.redeem": {
+      const { shareId, guestName } = command;
+      const share = yield* requireShare(context, threadId, shareId);
+      yield* client.redeemGuestShare(threadId, { share_id: shareId, guest_name: guestName });
+      return store.setGuestShare(threadId, { ...share, guestName });
+    }
+    case "thread.guest-message.submit": {
+      const { shareId, guestMessageId: id, text } = command;
+      const share = yield* requireShare(context, threadId, shareId);
+      if ((command.attachments?.length ?? 0) > 0) {
+        return yield* new FalqUnsupportedError({ method: "files from guests" });
+      }
+      yield* client.addGuestMessage(threadId, {
+        id,
+        share_id: shareId,
+        author_name: share.guestName ?? "",
+        content: text,
+      });
+      const submittedAt = new Date(store.now()).toISOString();
+      return store.setGuestShare(threadId, {
+        ...share,
+        messages: [
+          ...share.messages.filter((message) => message.id !== id),
+          { id, text, status: "pending", submittedAt },
+        ],
+      });
+    }
+    case "thread.guest-message.dismiss": {
+      yield* client.dismissGuestMessage(threadId, command.guestMessageId);
+      const share = store.guestShare(threadId);
+      if (share === null) return;
+      store.setGuestShare(threadId, {
+        ...share,
+        messages: share.messages.map((message) =>
+          message.id === command.guestMessageId ? { ...message, status: "dismissed" } : message,
+        ),
+      });
+    }
+  }
+});
+
 export function dispatchFalqCommand(
   context: FalqCommandContext,
-  command: OrchestrationV2Command,
+  command: OrchestrationV2ServerCommand,
 ): Effect.Effect<void, FalqCommandError> {
   const { client, store } = context;
-  const patch = (id: string, change: FalqThreadPatch) => patchThread(context, id, change);
+  const patch = (id: string, change: FalqThreadPatch) => updateFalqThread(context, id, change);
   switch (command.type) {
     case "message.dispatch":
       return dispatchMessage(context, command);
@@ -655,7 +779,7 @@ export function dispatchFalqCommand(
         const project = yield* requireProject(context, command.projectId);
         // A resent create must not write over a thread that has since moved on.
         if (store.thread(command.threadId) !== undefined) return;
-        yield* createThread(context, {
+        yield* createFalqThread(context, {
           ...command,
           id: command.threadId,
           cwd: threadFolder(project, command.worktreePath),
@@ -687,15 +811,41 @@ export function dispatchFalqCommand(
     case "thread.unsnooze":
       return patch(command.threadId, { snoozed_until_ms: 0 });
     case "thread.pin":
-      return patch(command.threadId, { pinned: true });
+      return command.orderKey === undefined
+        ? patch(command.threadId, { pinned: true })
+        : organizeThread(context, command.threadId, { pin: command.orderKey }, { pinned: true });
     case "thread.unpin":
-      return patch(command.threadId, { pinned: false });
+      return organizeThread(context, command.threadId, { pin: undefined }, { pinned: false });
+    case "thread.pin.reorder":
+      return organizeThread(context, command.threadId, { pin: command.orderKey });
+    case "thread.active.reorder":
+      return organizeThread(context, command.threadId, { active: command.orderKey });
+    case "thread.auto-settle.set":
+      return organizeThread(context, command.threadId, {
+        autoSettleOffAt: command.enabled ? undefined : store.now(),
+      });
+    case "thread.group.set":
+      return Effect.gen(function* () {
+        const { group = null } = falqOrganization(yield* requireThread(context, command.threadId));
+        if (command.expectedGroup !== undefined && !sameThreadGroup(group, command.expectedGroup)) {
+          return yield* falqRejection("The thread is in another group by now.");
+        }
+        yield* organizeThread(context, command.threadId, { group: command.group ?? undefined });
+      });
+    case "thread.workspace.move":
+      return moveWorkspace(context, command);
+    case "thread.guest-share.open":
+    case "thread.guest-share.close":
+    case "thread.guest-share.redeem":
+    case "thread.guest-message.submit":
+    case "thread.guest-message.dismiss":
+      return changeGuests(context, command);
     case "thread.tag.set":
       return Effect.gen(function* () {
         const row = yield* requireThread(context, command.threadId);
         const tags = falqTags(row).filter((tag) => tag !== command.tag);
         yield* patch(command.threadId, {
-          tags_json: JSON.stringify(command.tagged ? [...tags, command.tag] : tags),
+          tags_json: falqTagsJson(row, { tags: command.tagged ? [...tags, command.tag] : tags }),
         });
       });
     case "thread.visit":
@@ -726,6 +876,7 @@ export function dispatchFalqCommand(
         }
       });
     case "thread.model-selection.set":
+    case "provider.switch":
       return Effect.suspend(() => {
         store.select(command.threadId, command.modelSelection);
         return patch(command.threadId, falqModelFields(command.modelSelection));

@@ -911,7 +911,19 @@ export interface FalqWorktreeSetupState {
   readonly status: string;
   readonly error: string;
   readonly updatedAtMs: number;
+  readonly projectId: string;
+  /** The terminal the script runs in; empty when Falq does not say. */
+  readonly terminalId: string;
+  readonly startedAtMs: number;
+  /** The end of what the script printed. */
+  readonly output: string;
+  /** Counts the changes to one setup. */
+  readonly sequence: number;
 }
+
+/** `turns` with ordinals that count from 1. */
+const numbered = (turns: ReadonlyArray<FalqTurnState>): ReadonlyArray<FalqTurnState> =>
+  turns.map((turn, index) => (turn.ordinal === index + 1 ? turn : { ...turn, ordinal: index + 1 }));
 
 const MAX_UNCLAIMED_EVENTS = 500;
 const MAX_BTW_TURNS = 200;
@@ -941,6 +953,11 @@ export interface FalqThreadModelOptions {
 
 export interface FalqThreadHistory {
   readonly items: ReadonlyArray<FalqTurnItem>;
+  /**
+   * The first turn of `items`, when they are only a thread's end: the turns before it that the
+   * model already holds stay. Without it `items` replaces all.
+   */
+  readonly from?: string | undefined;
   /** The turns Falq has not finished, and the cards they wait on. */
   readonly pending: ReadonlyArray<FalqTurn>;
   readonly cards: ReadonlyArray<FalqPendingCard>;
@@ -1050,7 +1067,7 @@ export class FalqThreadModel {
       nowMs,
     });
     // What a turn changed and used is not in its items, and a reload does not change it.
-    let next = turns.map((turn) => {
+    let next: ReadonlyArray<FalqTurnState> = turns.map((turn) => {
       const old = known.get(turn.id);
       return old === undefined
         ? turn
@@ -1061,6 +1078,10 @@ export class FalqThreadModel {
             context: turn.context ?? old.context,
           };
     });
+    const joint =
+      history.from === undefined ? -1 : this.#turns.findIndex(({ id }) => id === history.from);
+    if (joint > 0) next = [...this.#turns.slice(0, joint), ...next];
+    next = numbered(next);
     const listed = new Set(next.map((turn) => turn.id));
     for (const turn of history.pending) {
       if (listed.has(turn.id)) continue;
@@ -1094,6 +1115,31 @@ export class FalqThreadModel {
       if (event.event === "todo_updated") this.#todos = event.data.todos;
       if (event.event === "btw_delta" || event.event === "btw_done") this.#applyBtw(event);
     }
+    this.#emitSnapshot();
+  }
+
+  /**
+   * Adds the turns of `items`, which come before those the model holds. A turn it holds only the
+   * end of is among them, and is then told in full.
+   */
+  prepend(items: ReadonlyArray<FalqTurnItem>): void {
+    if (!this.loaded || items.length === 0) return;
+    const known = new Map(this.#turns.map((turn) => [turn.id, turn]));
+    const { turns } = readFalqHistory({
+      items,
+      held: [],
+      running: new Set(),
+      prompts: this.#prompts,
+      attachments: this.#options.attachments,
+      steers: () => [],
+      nowMs: this.#options.now(),
+    });
+    const older = turns.map((turn) => {
+      const { files = null, usage = null, context = null } = known.get(turn.id) ?? {};
+      return { ...turn, files, usage: turn.usage ?? usage, context: turn.context ?? context };
+    });
+    const added = new Set(older.map(({ id }) => id));
+    this.#turns = numbered([...older, ...this.#turns.filter(({ id }) => !added.has(id))]);
     this.#emitSnapshot();
   }
 

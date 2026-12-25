@@ -66,6 +66,8 @@ pub linear struct FalqRuntime {
     pub waits: std.sync.Shared<std.sync.Mutex<CallWaits>>
     /// The turns whose end [[force_stop_thread]] announced before their workers got there.
     pub told_ends: std.sync.Shared<std.sync.Mutex<Set<str>>>
+    /// The pull requests being read, and the local servers found last.
+    pub scm: std.sync.Shared<std.sync.Mutex<ScmState>>
     /// Signs the tokens that external harnesses call the orchestrator with.
     pub orchestrator_secret: str
     /// The plain HTTP port this process serves on; 0 while it serves none that a harness on this machine could reach.
@@ -166,6 +168,7 @@ pub fn FalqRuntime.open(
         cohorts: std.sync.Shared.new_mutex<Map<str, CohortEntry>>(Map.new()),
         waits: std.sync.Shared.new_mutex<CallWaits>(CallWaits.new()),
         told_ends: std.sync.Shared.new_mutex<Set<str>>(Set.new()),
+        scm: std.sync.Shared.new_mutex<ScmState>(ScmState {}),
         // Derived, so that it is long enough for HS256 whatever the user's own secret is.
         orchestrator_secret: store.base64_encode(store.derive_master_key_32("falq:orchestrator:${jwt_secret}").view_of()),
         listen_port: std.sync.Shared.new_atomic<u64>(0u64),
@@ -222,6 +225,7 @@ pub fn FalqRuntime.share(fx: FalqRuntime) -> FalqRuntime {
         cohorts: fx.cohorts.share(),
         waits: fx.waits.share(),
         told_ends: fx.told_ends.share(),
+        scm: fx.scm.share(),
         orchestrator_secret: fx.orchestrator_secret.clone(),
         listen_port: fx.listen_port.share(),
         ext_host: fx.ext_host.share(),
@@ -267,10 +271,11 @@ pub fn FalqRuntime.close(move fx: FalqRuntime) needs { std.sys.Fs, std.sys.Clock
         let _ = end_all_children(fx, CHILD_GRACE_MS)
         provide { agent.NoopProcessTracker } { close_native_sessions(fx.native_agents, .None) }
     }
-    let FalqRuntime { db, readers, hub, subagents, vec_cache, indexed_vectors, model_cache, discovery_cache, telemetry, mem_sink, turns, lua_plugins, confirming, file_guard, config_shared, scrubber, mcp_callers, oauth_pending, side_runs, side_jobs, terminal_wake, processes, children, acp_registry, setups, clones, native_agents, leases, approvals, cohorts, waits, told_ends, listen_port, ext_host, .. } = move fx
+    let FalqRuntime { db, readers, hub, subagents, vec_cache, indexed_vectors, model_cache, discovery_cache, telemetry, mem_sink, turns, lua_plugins, confirming, file_guard, config_shared, scrubber, mcp_callers, oauth_pending, side_runs, side_jobs, terminal_wake, processes, children, acp_registry, setups, clones, native_agents, leases, approvals, cohorts, waits, told_ends, scm, listen_port, ext_host, .. } = move fx
     std.sync.Shared.release_mutex<Map<str, CohortEntry>>(move cohorts)
     std.sync.Shared.release_mutex_with<CallWaits>(move waits) { move w => CallWaits.close(move w) }
     std.sync.Shared.release_mutex<Set<str>>(move told_ends)
+    std.sync.Shared.release_mutex<ScmState>(move scm)
     std.sync.Shared.release_atomic<u64>(move listen_port)
     std.sync.Shared.release_mutex<ExtHostState>(move ext_host)
     agent.ProcessRegistry.close(move processes)
@@ -554,7 +559,7 @@ pub fn force_stop_thread(fx: FalqRuntime, thread_id: str) -> bool needs { std.sy
         // one of the two speaks: a cancelled turn that has left its thread is about to be settled.
         std.sync.Shared.with_mutex<Set<str>, ()>(fx.told_ends) { mut told =>
             if fx.turns.is_cancelled(thread_id) && told.insert(turn_id.clone()) {
-                publish_thread_event(fx, thread_id, "turn_settled", std.json.encode(ThreadReply { turn_id: turn_id, phase: "cancelled", thread_id: thread_id.clone() }))
+                publish_thread_event(fx, thread_id, "turn_settled", std.json.encode(TurnSettledWire { turn_id: turn_id, phase: "cancelled", thread_id: thread_id.clone(), completed_at: wall_ms() }))
             }
         }
     }
@@ -562,7 +567,7 @@ pub fn force_stop_thread(fx: FalqRuntime, thread_id: str) -> bool needs { std.sy
 }
 
 /// Records a human answer to an `ask_user` prompt and resumes the waiting turn.
-pub fn answer_question_thread(fx: FalqRuntime, thread_id: str, body: QuestionAnswerRequest) -> OkReply needs { std.sys.Fs, std.sys.Clock } {
+pub fn answer_question_thread(fx: FalqRuntime, thread_id: str, body: QuestionAnswerRequest) -> OkReply needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let .Some(turn_id) = fx.turns.active_turn(thread_id) else {
         return OkReply { ok: false, error: "no active turn on thread '${thread_id}'" }
     }
@@ -575,6 +580,7 @@ pub fn answer_question_thread(fx: FalqRuntime, thread_id: str, body: QuestionAns
     if ok {
         drop_card(fx.db, turn_id, body.call_id)
         if card is .Some(c) { record_answered_card(fx, c, if body.dismissed { CardOutcome { decision: "dismissed" } } else { CardOutcome { decision: "answered", answer: answer } }) }
+        publish_resolved(fx, thread_id, turn_id, card, body.call_id, "question")
         OkReply { ok: true }
     } else {
         OkReply { ok: false, error: "no matching question is waiting for an answer" }
@@ -587,7 +593,7 @@ pub fn answer_secret_thread(
     vault_key: [u8],
     thread_id: str,
     body: SecretAnswerRequest,
-) -> OkReply needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+) -> OkReply needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.SseHub, agent.LiveFanout } {
     let .Some(turn_id) = fx.turns.active_turn(thread_id) else {
         return OkReply { ok: false, error: "no active turn on thread '${thread_id}'" }
     }
@@ -600,6 +606,7 @@ pub fn answer_secret_thread(
     if ok {
         drop_card(fx.db, turn_id, body.call_id)
         if card is .Some(c) { record_answered_card(fx, c, CardOutcome { decision: if body.value.is_empty() { "declined" } else { "saved" } }) }
+        publish_resolved(fx, thread_id, turn_id, card, body.call_id, "secret")
         OkReply { ok: true }
     } else {
         OkReply { ok: false, error: "no matching secret request is waiting" }
@@ -620,7 +627,7 @@ pub fn decide_thread(fx: FalqRuntime, thread_id: str, body: ConfirmRequest) -> O
 }
 
 /// Records a human decision and resumes the waiting turn.
-pub fn confirm_thread(fx: FalqRuntime, thread_id: str, body: ConfirmRequest) -> OkReply needs { std.sys.Fs, std.sys.Clock } {
+pub fn confirm_thread(fx: FalqRuntime, thread_id: str, body: ConfirmRequest) -> OkReply needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let .Some(decision) = requested_decision(body) else {
         return OkReply { ok: false, error: "decision must be accept, accept_for_session, accept_always, decline or cancel" }
     }
@@ -634,6 +641,7 @@ pub fn confirm_thread(fx: FalqRuntime, thread_id: str, body: ConfirmRequest) -> 
         drop_card(fx.db, c.turn_id, c.call_id)
         record_answered_card(fx, c, outcome)
         notify_waits(fx, approval_wait_key(c.turn_id, c.call_id))
+        publish_resolved(fx, thread_id, c.turn_id, card, c.call_id, "approval")
         return OkReply { ok: true }
     }
     let now_ms = wall_ms()
@@ -648,6 +656,7 @@ pub fn confirm_thread(fx: FalqRuntime, thread_id: str, body: ConfirmRequest) -> 
             drop_card(fx.db, turn_id, body.call_id)
             if card is .Some(c) { record_answered_card(fx, c, outcome) }
             fx.turns.wake(thread_id)
+            publish_resolved(fx, thread_id, turn_id, card, body.call_id, "approval")
             OkReply { ok: true }
         }
         .Err(e) => OkReply { ok: false, error: e.clone() }
@@ -677,7 +686,7 @@ pub fn send_to_thread(
     wait_for_reply: bool,
     op_id: str,
     extras: SendExtras = SendExtras {},
-) -> ThreadReply needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+) -> ThreadReply needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     if agent.thread_hop_error(origin, from_thread, target) is .Some(why) {
         fail agent.ToolError { tool: "send_to_thread", message: why }
     }
@@ -756,8 +765,9 @@ priv fn find_reply(fx: FalqRuntime, from_turn: str, turn_id: str) -> Option<Thre
     .None
 }
 
-/// Tells everyone waiting on a turn how it ended. Runs once per run of a turn, after its row is final.
-priv fn settle_turn(fx: FalqRuntime, job: agent.TurnJob, end: ThreadReply) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+/// Tells everyone waiting on a turn how it ended. Runs once per run of a turn, after its row is final. `completed_at` of 0
+/// means now.
+priv fn settle_turn(fx: FalqRuntime, job: agent.TurnJob, end: ThreadReply, completed_at: i64 = 0i64, has_proposed_plan: bool = false) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     std.sync.Shared.with_mutex<durable.FileGuardState, ()>(fx.file_guard) { mut fg => fg.release_turn(job.turn_id) }
     let o = job.options.clone()
     let now_ms = wall_ms()
@@ -765,7 +775,17 @@ priv fn settle_turn(fx: FalqRuntime, job: agent.TurnJob, end: ThreadReply) needs
     std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s => let _ = (try s.clear_pending_requests_for_turn(job.turn_id)).is_ok() }
     let end_json = std.json.encode(end)
     let is_told = std.sync.Shared.with_mutex<Set<str>, bool>(fx.told_ends) { mut told => told.remove(job.turn_id) }
-    if !is_told { publish_thread_event(fx, job.thread_id, "turn_settled", end_json) }
+    if !is_told {
+        publish_thread_event(fx, job.thread_id, "turn_settled", std.json.encode(TurnSettledWire {
+            thread_id: job.thread_id.clone(),
+            turn_id: job.turn_id.clone(),
+            phase: end.phase.clone(),
+            text: end.text.clone(),
+            error: end.error.clone(),
+            completed_at: if completed_at > 0i64 { completed_at } else { now_ms },
+            has_proposed_plan: has_proposed_plan,
+        }))
+    }
     forget_awaited(fx, job.thread_id)
     if !o.routine_id.is_empty() && end.phase != "cancelled" {
         let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
@@ -964,7 +984,7 @@ pub fn execute_turn(fx: FalqRuntime, job: agent.TurnJob) needs { std.sys.Fs, std
     // A queued turn was only acknowledged, so watchers learn here that it left the queue.
     if runs_on_worker(fx, job.thread_id) {
         let frame = std.json.encode(TurnStartedWire { turn_id: job.turn_id.clone(), thread_id: job.thread_id.clone(), prompt: job.prompt.clone(), created_at: job.created_at })
-        agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "turn_started", frame)
+        publish_thread_event(fx, job.thread_id, "turn_started", frame)
     }
     let route = plan_turn_route(fx, job)
     record_turn_start(fx, job, .Some(route.clone()))
@@ -998,19 +1018,21 @@ pub fn execute_turn(fx: FalqRuntime, job: agent.TurnJob) needs { std.sys.Fs, std
         let _ = fx.turns.finish(job.thread_id)
         return
     }
-    end_turn_checkpoint(fx, job.turn_id)
     let cancelled = fx.turns.is_cancelled(job.thread_id) || (result is .Ok(o) && o.cancelled)
-    // Outside the turn's scope, where a cancelled turn can still run git.
-    let merged = if result.is_ok() && !cancelled { merge_back_turn(fx, job) } else { "" }
-    let left_behind = release_turn_worktree(fx, job)
-    let note = if merged.is_empty() || left_behind.is_empty() { "${merged}${left_behind}" } else { "${merged}. ${left_behind}" }
+    // What becomes of a worktree of its own is part of the result, so that turn ends after it. Every other one ends first.
+    let is_isolated = job.options.machine_id == WORKTREE_MACHINE
+    let note = if is_isolated { leave_turn_worktree(fx, job, result.is_ok() && !cancelled) } else { "" }
     record_turn_rest(fx, job, track, result.is_ok() && !cancelled, if result is .Ok(o) { o.text } else { "" })
-    let spent = std.sync.Shared.with_mutex<TurnTrack, agent.TokenUsage>(track) { mut t => t.usage }
-    let end = commit_result(fx, job, result, cancelled, note, spent)
+    let (spent, plan) = std.sync.Shared.with_mutex<TurnTrack, (agent.TokenUsage, str)>(track) { mut t => (t.usage, t.plan.clone()) }
+    let ended = commit_result(fx, job, result, cancelled, note, spent, plan)
+    let end = ended.reply.clone()
     fx.telemetry.finish_span(fx.db, move span, end.phase, end.error, ran_ns)
     // Free the thread before telling anyone, so a waiter can message it again at once.
     let unseen = fx.turns.finish(job.thread_id)
-    settle_turn(fx, job, end)
+    settle_turn(fx, job, end, ended.completed_at, ended.has_proposed_plan)
+    // Slow in a large repository. Whoever needs the worktree meanwhile waits for it in [[lease_workspace]].
+    if !is_isolated { end_turn_checkpoint(fx, job.turn_id) }
+    link_turn_prs(fx, job, end.text)
     if end.phase == "done" {
         run_turn_hooks(fx, job, listeners, "after:turn")
         // What the hooks' own tools read and wrote.
@@ -1026,6 +1048,16 @@ pub fn execute_turn(fx: FalqRuntime, job: agent.TurnJob) needs { std.sys.Fs, std
     refresh_vector_index(fx.vec_cache, fx.indexed_vectors)
 }
 
+/// Records how a turn left the worktree it had to itself, takes its work back, and returns what the result says of it.
+/// Outside the turn's scope, where a cancelled turn can still run git.
+priv fn leave_turn_worktree(fx: FalqRuntime, job: agent.TurnJob, is_done: bool) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, agent.AcpSessions } {
+    end_turn_checkpoint(fx, job.turn_id)
+    let merged = if is_done { merge_back_turn(fx, job) } else { "" }
+    let left_behind = release_turn_worktree(fx, job)
+    if merged.is_empty() || left_behind.is_empty() { "${merged}${left_behind}" } else { "${merged}. ${left_behind}" }
+}
+
+/// `plan` is what the turn proposed with a tool; one in plan mode proposes its answer.
 priv fn commit_result(
     fx: FalqRuntime,
     job: agent.TurnJob,
@@ -1033,11 +1065,14 @@ priv fn commit_result(
     cancelled: bool,
     note: str,
     spent: agent.TokenUsage,
-) -> ThreadReply needs { std.sys.Fs, std.sys.Clock } {
+    plan: str = "",
+) -> EndedTurn needs { std.sys.Fs, std.sys.Clock } {
     let now_ms = wall_ms()
     let phase = if cancelled { "cancelled" } else if result.is_ok() { "done" } else { "failed" }
     let text = if result is .Ok(o) { with_note(o.text, note) } else { "" }
     let error = if cancelled { "" } else if result is .Err(e) { with_note(e.message, note) } else { "" }
+    let proposes_answer = plan.is_empty() && store.InteractionMode.parse(job.options.interaction_mode) == .Some(.Plan) && result is .Ok(o) && !o.text.trim().is_empty()
+    let has_plan = phase == "done" && (proposes_answer || !plan.is_empty())
     let events: Vec<store.EventRow> = []
     // A turn that failed or was cut short is billed for the steps it took.
     let used = if result is .Ok(o) { o.usage } else { spent }
@@ -1098,6 +1133,7 @@ priv fn commit_result(
                 events: if is_gone { [] } else { events.clone() },
                 usage: usage.clone(),
                 now_ms: now_ms,
+                has_proposed_plan: .Some(has_plan),
             })?
             if !attached.is_empty() {
                 let row: Vec<bsqlite.OwnedVal> = [db_text(attached), db_text("${job.turn_id}:u")]
@@ -1113,7 +1149,11 @@ priv fn commit_result(
         .Err(e) => ThreadReply { turn_id: job.turn_id.clone(), phase: "failed", error: "failed to commit turn: ${e}", thread_id: job.thread_id.clone() }
     }
     record_turn_end(fx, job, end)
-    end
+    let is_proposed = has_plan && end.phase == "done"
+    if is_proposed && proposes_answer && result is .Ok(o) {
+        store_items(fx.db, fx.telemetry.logs, fx.scrubber, job.thread_id, [store.TurnItemRow { kind: "proposed_plan", ..bare_item(job.turn_id, "plan", o.text) }])
+    }
+    EndedTurn { reply: end, completed_at: now_ms, has_proposed_plan: is_proposed }
 }
 
 priv fn with_note(text: str, note: str) -> str {
@@ -1630,6 +1670,7 @@ priv fn create_worktree(fx: FalqRuntime, wt: TurnWorktree) -> Result<str, str> n
         }
         let made: Result<agent.ManagedWorktreeInfo, agent.ToolError> = try agent.create_or_reuse_worktree(agent.ManagedWorktreeSpec { repo_dir: wt.repo.clone(), branch: wt.branch(), base_ref: base, explicit_path: path.clone() })
         if made is .Err(e) { return .Err(e.message.clone()) }
+        note_new_workspace(fx)
     }
     match worktree_git(path, ["rev-parse", "--show-toplevel"], base_env) {
         .Ok(top) => if top == path { .Ok(path) } else { .Err("the directory exists but is not a worktree") }

@@ -1,0 +1,186 @@
+/// What is asked of GitHub's GraphQL API.
+namespace falq
+
+/// Who a remark or a request comes from.
+priv const GH_ACTOR: str = "__typename login avatarUrl ... on User { name }"
+priv const GH_REACTIONS: str = "reactionGroups { content viewerHasReacted reactors(first: 10) { totalCount nodes { ... on User { login } ... on Bot { login } ... on Mannequin { login } ... on Organization { login } } } }"
+priv const GH_THREAD_COMMENT: str = "id author { __typename login avatarUrl ... on User { name } } body createdAt lastEditedAt url isMinimized viewerCanUpdate pullRequestReview { url } ${GH_REACTIONS}"
+
+/// The checks of a commit, one page of them.
+priv const GH_CHECKS: str = """
+nodes {
+  __typename
+  ... on StatusContext { context state targetUrl createdAt description isRequired(pullRequestNumber: $$number) }
+  ... on CheckRun {
+    name status conclusion startedAt completedAt detailsUrl isRequired(pullRequestNumber: $$number)
+    pendingDeploymentRequest { reviewers { totalCount } }
+    checkSuite { workflowRun { event runNumber workflow { id name } } }
+  }
+}
+pageInfo { hasNextPage endCursor }
+"""
+
+/// A pull request with the rights of the person on it and its checks, and with `$full` everything said about it and whom
+/// and what it could be given: one request opens the whole panel.
+priv const GH_PULL_REQUEST: str = """
+query PullRequest($$owner: String!, $$name: String!, $$number: Int!, $$headRef: String!, $$full: Boolean!) {
+  viewer { login }
+  repository(owner: $$owner, name: $$name) {
+    mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed autoMergeAllowed viewerPermission isPrivate
+    assignableUsers(first: 100) @include(if: $$full) { pageInfo { hasNextPage } nodes { login name avatarUrl } }
+    labels(first: 100, orderBy: { field: NAME, direction: ASC }) @include(if: $$full) { pageInfo { hasNextPage } nodes { name color description } }
+    pullRequest(number: $$number) {
+      id number title url body state isDraft mergeable mergeStateStatus reviewDecision additions deletions changedFiles
+      createdAt updatedAt mergedAt closedAt headRefName baseRefName headRefOid isCrossRepository maintainerCanModify
+      viewerCanUpdate viewerDidAuthor viewerCanUpdateBranch isInMergeQueue
+      mergeCommit { oid }
+      mergedBy { ${GH_ACTOR} }
+      author { ${GH_ACTOR} }
+      headRepositoryOwner { __typename login }
+      headRepository { nameWithOwner viewerPermission }
+      headRef { id }
+      autoMergeRequest { mergeMethod }
+      mergeQueueEntry { state position }
+      baseRef {
+        compare(headRef: $$headRef) { behindBy }
+        refUpdateRule { requiresLinearHistory }
+        rules(first: 100) { nodes { type parameters { ... on PullRequestParameters { allowedMergeMethods } } } }
+      }
+      reviewRequests(first: 100) {
+        nodes { requestedReviewer {
+          __typename
+          ... on User { login name avatarUrl }
+          ... on Bot { login avatarUrl }
+          ... on Team { slug combinedSlug teamName: name teamAvatarUrl: avatarUrl }
+        } }
+      }
+      appliedLabels: labels(first: 100) { nodes { name color description } }
+      headCommit: commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 100) { ${GH_CHECKS} } } } } }
+      latestReviews(first: 50) { nodes { state isMinimized author { ${GH_ACTOR} } } }
+      ... @include(if: $$full) {
+        ${GH_REACTIONS}
+        commits(last: 100) { nodes { commit {
+          oid messageHeadline committedDate additions deletions changedFilesIfAvailable parents { totalCount }
+          authors(first: 3) { nodes { name avatarUrl user { login } } }
+        } } }
+        comments(first: 100) {
+          totalCount pageInfo { hasNextPage }
+          nodes { id body createdAt lastEditedAt url isMinimized viewerCanUpdate author { ${GH_ACTOR} } ${GH_REACTIONS} }
+        }
+        reviews(first: 100) {
+          totalCount pageInfo { hasNextPage }
+          nodes { id body state isMinimized submittedAt lastEditedAt url author { ${GH_ACTOR} } ${GH_REACTIONS} }
+        }
+        reviewThreads(first: 100) {
+          totalCount pageInfo { hasNextPage }
+          nodes {
+            id isResolved isOutdated path line diffSide viewerCanResolve viewerCanUnresolve
+            comments(first: 10) { totalCount pageInfo { hasNextPage endCursor } nodes { ${GH_THREAD_COMMENT} } }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
+priv const GH_MORE_CHECKS: str = """
+query MoreChecks($$owner: String!, $$name: String!, $$number: Int!, $$after: String!) {
+  repository(owner: $$owner, name: $$name) { pullRequest(number: $$number) {
+    headRefOid
+    headCommit: commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100, after: $$after) { ${GH_CHECKS} } } } } }
+  } }
+}
+"""
+
+/// The rest of what one review thread holds.
+priv const GH_THREAD_COMMENTS: str = """
+query ThreadComments($$owner: String!, $$name: String!, $$number: Int!, $$threadId: ID!, $$after: String!) {
+  viewer { login }
+  repository(owner: $$owner, name: $$name) { pullRequest(number: $$number) { id } }
+  node(id: $$threadId) { ... on PullRequestReviewThread {
+    pullRequest { id }
+    comments(first: 100, after: $$after) { pageInfo { hasNextPage endCursor } nodes { ${GH_THREAD_COMMENT} } }
+  } }
+}
+"""
+
+/// The pull requests of one branch, the latest first.
+priv const GH_BRANCH: str = """
+query BranchPullRequest($$owner: String!, $$name: String!, $$branch: String!) {
+  repository(owner: $$owner, name: $$name) {
+    pullRequests(first: 20, headRefName: $$branch, orderBy: { field: UPDATED_AT, direction: DESC }) {
+      nodes { number title url state isDraft updatedAt headRefName baseRefName isCrossRepository headRepositoryOwner { login } }
+    }
+  }
+}
+"""
+
+priv const GH_FILES: str = """
+query Files($$owner: String!, $$name: String!, $$number: Int!, $$after: String) {
+  repository(owner: $$owner, name: $$name) { pullRequest(number: $$number) {
+    id
+    files(first: 100, after: $$after) { pageInfo { hasNextPage endCursor } nodes { path additions deletions viewerViewedState } }
+  } }
+}
+"""
+
+/// People a review can be asked of whose name matches.
+priv const GH_FIND_REVIEWERS: str = """
+query FindReviewers($$owner: String!, $$name: String!, $$number: Int!, $$text: String!) {
+  repository(owner: $$owner, name: $$name) {
+    assignableUsers(first: 100, query: $$text) { pageInfo { hasNextPage } nodes { login name avatarUrl } }
+    pullRequest(number: $$number) {
+      author { login }
+      reviewRequests(first: 100) { nodes { requestedReviewer { __typename ... on User { login name avatarUrl } } } }
+    }
+  }
+}
+"""
+
+/// Whether `$subject`, a remark or thread, belongs to the pull request that a write names, whose id it answers too.
+priv const GH_ID: str = "query PullRequestId($$owner: String!, $$name: String!, $$number: Int!) { repository(owner: $$owner, name: $$name) { pullRequest(number: $$number) { id } } }"
+
+/// What a worktree has to know of a pull request.
+priv const GH_CHECKOUT: str = """
+query Checkout($$owner: String!, $$name: String!, $$number: Int!) {
+  repository(owner: $$owner, name: $$name) {
+    pullRequest(number: $$number) { number title url state isDraft updatedAt headRefName baseRefName isCrossRepository }
+  }
+}
+"""
+
+priv const GH_SUBJECT: str = """
+query Subject($$owner: String!, $$name: String!, $$number: Int!, $$subject: ID!) {
+  repository(owner: $$owner, name: $$name) { pullRequest(number: $$number) { id } }
+  node(id: $$subject) {
+    id
+    ... on IssueComment { issuePullRequest: pullRequest { id } }
+    ... on PullRequestReviewComment { commentPullRequest: pullRequest { id } }
+    ... on PullRequestReview { reviewPullRequest: pullRequest { id } }
+    ... on PullRequestReviewThread { threadPullRequest: pullRequest { id } }
+  }
+}
+"""
+
+/// What an action on a pull request has to know first.
+priv const GH_ACTION_STATE: str = """
+query ActionState($$owner: String!, $$name: String!, $$number: Int!, $$headRef: String!) {
+  repository(owner: $$owner, name: $$name) {
+    mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed autoMergeAllowed
+    pullRequest(number: $$number) {
+      id state headRefOid headRefName baseRefName isCrossRepository isMergeQueueEnabled isInMergeQueue mergeStateStatus
+      headRepository { id defaultBranchRef { name } }
+      headRef { target { oid } }
+      baseRef {
+        compare(headRef: $$headRef) { behindBy }
+        refUpdateRule { requiresLinearHistory }
+        rules(first: 100) { nodes { type parameters { ... on PullRequestParameters { allowedMergeMethods } } } }
+      }
+    }
+  }
+}
+"""
+
+/// What an action answers, so that clients need not read the pull request again.
+priv const GH_AFTER_ACTION: str = "pullRequest { number title url headRefName baseRefName state isDraft updatedAt mergedAt closedAt headRefOid isInMergeQueue author { ${GH_ACTOR} } autoMergeRequest { mergeMethod } mergeQueueEntry { state position } }"

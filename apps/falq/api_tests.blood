@@ -48,7 +48,7 @@ test "FalqApi serves threads, durable /send idempotency, machines+JWT, routines,
         let cell = fx.to_cell()
         defer { FalqRuntime.close_cell(move cell) }
         provide { pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}) } {
-            provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents, cell), FalqOpsApiLive(shared, terms, subagents, cell), FalqWebApiLive(shared, hub, cell), FalqCombinedApp, FalqEdge("") } {
+            provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents, cell), FalqOpsApiLive(shared, terms, subagents, cell), FalqWebApiLive(shared, hub, terms, cell), FalqScmApiLive(shared, hub, terms, cell), FalqCombinedApp, FalqEdge("") } {
                 provide { http.Call.Loopback } {
             let h_resp = http.Call.execute(http.ClientRequest.get("http://local/api/v1/health"))?
             assert h_resp.status == 200u16
@@ -201,7 +201,7 @@ test "FalqApi serves 3-tier memory, lazy MCP gateway, plugins, plugin-scoped vau
         let cell = fx.to_cell()
         defer { FalqRuntime.close_cell(move cell) }
         provide { pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}) } {
-            provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents, cell), FalqOpsApiLive(shared, terms, subagents, cell), FalqWebApiLive(shared, hub, cell), FalqCombinedApp, FalqEdge("") } {
+            provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents, cell), FalqOpsApiLive(shared, terms, subagents, cell), FalqWebApiLive(shared, hub, terms, cell), FalqScmApiLive(shared, hub, terms, cell), FalqCombinedApp, FalqEdge("") } {
                 provide { http.Call.Loopback } {
             let _ = http.Call.execute(http.ClientRequest.post("http://local/api/v1/memory/core").with_json(store.CoreMemoryBlock {
                 key: "persona",
@@ -316,7 +316,7 @@ test "Phase R1-R4: Auth/GCRA middleware (401/200/429), VT100 terminal hub, subag
         let access_key = "falq-secret-key"
 
         provide { pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.Memory(http.SseHubConfig {}), agent.LiveFanout.None, agent.NodeTunnel.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}) } {
-            provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents, cell), FalqOpsApiLive(shared, terms, subagents, cell), FalqWebApiLive(shared, hub, cell), FalqCombinedApp, FalqEdge("") } {
+            provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents, cell), FalqOpsApiLive(shared, terms, subagents, cell), FalqWebApiLive(shared, hub, terms, cell), FalqScmApiLive(shared, hub, terms, cell), FalqCombinedApp, FalqEdge("") } {
                 provide { WsAcceptor.None, http.Exchange.FromApp, FalqExchange(access_key, jsec, lim, hub, m) } {
                     let srv = http.TestServer.new()?
                     let h_open = srv.call(http.TestReq.get("/api/v1/health"))
@@ -673,7 +673,7 @@ test "an MCP login comes back without a bearer token, works once, and seals its 
             http.Client.Stub(stub),
             FalqApiLive(f.db, key, EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
-            FalqWebApiLive(f.db, f.hub, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqOAuthLogins(f.cell, key, mcp_path, env, "https://falq.test", http.ClientFetchConfig {}),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
             FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
@@ -763,7 +763,7 @@ test "mint_machine_token needs the access key, and mints only node tokens for a 
             http.Client.Stub(http.ClientStubConfig {}),
             FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
-            FalqWebApiLive(f.db, f.hub, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
             FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
         } {
@@ -808,7 +808,7 @@ test "webhooks accept signed deliveries without a bearer token, refuse everythin
             http.Client.Stub(http.ClientStubConfig {}),
             FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
-            FalqWebApiLive(f.db, f.hub, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
             FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
         } {
@@ -880,7 +880,7 @@ test "GET /threads/{id}/session reports the thread's settings, turn and plan, an
             http.Client.Stub(http.ClientStubConfig {}),
             FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
-            FalqWebApiLive(f.db, f.hub, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
             FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
         } {
@@ -939,7 +939,7 @@ test "DELETE /threads/{id} cancels the running turn and drops the queued ones fi
             http.Client.Stub(http.ClientStubConfig {}),
             FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
-            FalqWebApiLive(f.db, f.hub, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
             FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
         } {
@@ -1077,7 +1077,7 @@ test "the extensions API lists without settings, switches, installs, removes and
             http.Client.Stub(http.ClientStubConfig {}),
             FalqApiLive(f.db, key, EDGE_JWT, f.hub, f.terms, f.subagents, cell),
             FalqOpsApiLive(f.db, f.terms, f.subagents, cell),
-            FalqWebApiLive(f.db, f.hub, cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, cell), FalqScmApiLive(f.db, f.hub, f.terms, cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
             FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
         } {
@@ -1216,7 +1216,7 @@ function fail() error("no " .. key) end
             http.Client.Stub(http.ClientStubConfig {}),
             FalqApiLive(f.db, key, EDGE_JWT, f.hub, f.terms, f.subagents, cell),
             FalqOpsApiLive(f.db, f.terms, f.subagents, cell),
-            FalqWebApiLive(f.db, f.hub, cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, cell), FalqScmApiLive(f.db, f.hub, f.terms, cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
             FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
         } {

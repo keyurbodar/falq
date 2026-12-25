@@ -45,8 +45,7 @@ pub layer FalqEdge(environment_id: str): http.App needs { http.App, std.sys.Fs }
     fn handle(mut req: http.Request) -> http.Response {
         match req.route_id {
             ROUTE_HEALTH => {
-                let host = (std.sys.Fs.read_text("/etc/hostname") ?? "").trim()
-                http.Response.json(200u16, HealthReply { status: "ok", engine: "falq-blood", version: "0.1.0", environment_id: environment_id.clone(), hostname: host })
+                http.Response.json(200u16, HealthReply { status: "ok", engine: "falq-blood", version: SERVER_VERSION, environment_id: environment_id.clone(), hostname: machine_hostname() })
             }
             ROUTE_STATS => http.Response.json(200u16, store.read_sys_stats())
             ROUTE_OPENAPI => openapi_response()
@@ -59,7 +58,7 @@ pub layer FalqEdge(environment_id: str): http.App needs { http.App, std.sys.Fs }
 /// `.Worker` route to that of the server, so no upload could take more than the other routes do.
 priv fn register_api_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     let id = 0u32
-    for endpoints in [FalqApi.contract().endpoints, FalqOpsApi.contract().endpoints, FalqWebApi.contract().endpoints] {
+    for endpoints in [FalqApi.contract().endpoints, FalqOpsApi.contract().endpoints, FalqWebApi.contract().endpoints, FalqScmApi.contract().endpoints] {
         for ep in endpoints {
             b.add(ep.method, ep.path, id, http.RoutePolicy { route_kind: ep.route_kind, max_body: ep.max_body, encoding: ep.encoding, body_plan: ep.body_plan })?
             id += 1u32
@@ -67,8 +66,8 @@ priv fn register_api_routes(mut b: http.RouterBuilder) fails { http.RouteConflic
     }
 }
 
-/// Combined `http.App` adapter mounting [[FalqApi]], [[FalqOpsApi]], and [[FalqWebApi]] onto one router.
-pub layer FalqCombinedApp: http.App needs { FalqApi, FalqOpsApi, FalqWebApi } {
+/// Combined `http.App` adapter mounting [[FalqApi]], [[FalqOpsApi]], [[FalqWebApi]] and [[FalqScmApi]] onto one router.
+pub layer FalqCombinedApp: http.App needs { FalqApi, FalqOpsApi, FalqWebApi, FalqScmApi } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_api_routes(mut b)?
     }
@@ -83,15 +82,20 @@ pub layer FalqCombinedApp: http.App needs { FalqApi, FalqOpsApi, FalqWebApi } {
             req.route_id -= ops_base
             return provide { FalqOpsApi.App } { http.App.handle(mut req) }
         }
-        if req.route_id != http.NO_ROUTE {
+        let (_, scm_base) = FalqWebApi.Routes.layout(web_base, 0u8)
+        if req.route_id < scm_base {
             req.route_id -= web_base
             return provide { FalqWebApi.App } { http.App.handle(mut req) }
+        }
+        if req.route_id != http.NO_ROUTE {
+            req.route_id -= scm_base
+            return provide { FalqScmApi.App } { http.App.handle(mut req) }
         }
         http.unmatched_response(req) ?? http.Response.error_json(404u16, "not_found", "not found")
     }
 }
 
-/// The routes of [[FalqApi]], [[FalqOpsApi]], and [[FalqWebApi]] without their handlers, which only the workers hold: the reactor matches a request
+/// The routes of [[FalqApi]], [[FalqOpsApi]], [[FalqWebApi]] and [[FalqScmApi]] without their handlers, which only the workers hold: the reactor matches a request
 /// here and [[FalqLanes]] takes it from there. A second copy of the handlers would double them in the binary.
 pub layer FalqRouteTable: http.App {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {

@@ -1,0 +1,263 @@
+/// The events a client follows a thread by, the one answer it starts from, and threads that work in folders of their own.
+namespace falq
+
+/// The names of the events on `channel`, in their order.
+priv fn names_on(fx: FalqRuntime, channel: str) -> Vec<str> {
+    std.sync.Shared.with_mutex<agent.EventHubState, Vec<str>>(fx.hub) { mut st => [f.event.clone() for f in st.catch_up(channel, 0u64, "").frames] }
+}
+
+/// What the last event `name` on `channel` carried.
+priv fn last_event(fx: FalqRuntime, channel: str, name: str) -> std.json.Value {
+    let found = std.sync.Shared.with_mutex<agent.EventHubState, str>(fx.hub) { mut st =>
+        let out = ""
+        for f in st.catch_up(channel, 0u64, "").frames { if f.event == name { out = f.data.clone() } }
+        out
+    }
+    std.json.Value.parse(found) ?? .Null
+}
+
+/// Notes which states of the worktree at `repo` are recorded when a turn is told to have settled.
+priv layer SettleWatch(repo: str, seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>): agent.LiveFanout needs { std.sys.Process } {
+    fn publish(frame: agent.LiveFrame) {
+        if frame.event != "turn_settled" { return }
+        let recorded = git_in(repo, ["for-each-ref", "--format=%(refname)", "refs/falq"]) ?? "?"
+        std.sync.Shared.with_mutex<Vec<str>, ()>(seen) { mut v => v.push(recorded) }
+    }
+    fn wake() {}
+}
+
+test "both topics hear a turn start and settle, with when it ended, which is what the thread's row says too" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        add_thread(fx, "t")
+        assert queue_turn(fx, "t", "hello") is .Queued && drain(fx) == 1u64
+        for channel in [agent.APP_EVENTS_TOPIC, "thread:t"] {
+            let names = names_on(fx, channel)
+            let started = names.find_index({ n => n == "turn_started" }) ?? 99u64
+            let settled = names.find_index({ n => n == "turn_settled" }) ?? 0u64
+            assert started < settled
+            let end = last_event(fx, channel, "turn_settled")
+            let row = std.sync.Shared.with_mutex<store.Store, Option<store.ThreadRow>>(fx.db) { mut s => s.get_thread("t") ?? .None }
+            assert dig_str(end, "phase") == "done" && dig(end, "has_proposed_plan") is .Some(p) && p.as_bool() == .Some(false)
+            assert row is .Some(r) && dig_int(end, "completed_at") > 0i64 && dig_int(end, "completed_at") == r.last_run_completed_at_ms
+        }
+    }
+}
+
+test "the answer of a turn in plan mode is a proposed plan, and the next plain turn ends it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        add_thread(fx, "t")
+        assert queue_mode(fx, "t", "one", "think", "plan") && drain(fx) == 1u64
+        let planned = std.sync.Shared.with_mutex<store.Store, (bool, Vec<str>)>(fx.db) { mut s =>
+            let row = s.get_thread("t") ?? .None
+            let items = s.list_turn_items("t") ?? []
+            (row is .Some(r) && r.has_proposed_plan, [i.content.clone() for i in items if i.kind == "proposed_plan"])
+        }
+        assert planned.0 && planned.1.len() == 1u64 && planned.1[0].contains("think")
+        assert dig_bool(last_event(fx, agent.APP_EVENTS_TOPIC, "turn_settled"), "has_proposed_plan")
+        assert queue_mode(fx, "t", "two", "go", "default") && drain(fx) == 1u64
+        assert std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => (s.get_thread("t") ?? .None) is .Some(r) && !r.has_proposed_plan }
+        assert !dig_bool(last_event(fx, agent.APP_EVENTS_TOPIC, "turn_settled"), "has_proposed_plan")
+        // One in plan mode that fails proposes nothing.
+        assert queue_mode(fx, "t", "three", "fail", "plan") && drain(fx) == 1u64
+        assert !dig_bool(last_event(fx, "thread:t", "turn_settled"), "has_proposed_plan") && phase_of(fx, "three") == "failed"
+        assert proposed_plan_of("ExitPlanMode", "{\"plan\":\" # Do it \"}") == "# Do it" && proposed_plan_of("Bash", "{\"plan\":\"x\"}") == "" && proposed_plan_of("ExitPlanMode", "{") == ""
+    }
+}
+
+test "a turn has settled before the state of its worktree is recorded, and the next turn waits for the record" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("falq-settle")?
+        defer { let _ = try td.close() }
+        let repo = std.path.resolve(td.path())?
+        small_repo(repo)?
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        add_thread(fx, "t", repo)
+        assert queue_live(fx, "t", "one", "call put ${repo}/a.txt two")
+        let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer { std.sync.Shared.release_mutex<Vec<str>>(move seen) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        provide { http.SseHub.None, SettleWatch(repo, seen), agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.McpTools.None, WebTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig {}), ScriptLlm, PutTools(cell) } {
+            assert fx.turns.work_available({ job => execute_turn(fx, job) }) == 1u64
+        }
+        let at_settle = std.sync.Shared.with_mutex<Vec<str>, str>(seen) { mut v => v[0].clone() }
+        let first = vcs_rows(fx, "t")
+        assert first.len() == 1u64 && at_settle.contains(first[0].baseline_ref) && !at_settle.contains(first[0].post_ref) && !first[0].post_ref.is_empty()
+        assert queue_live(fx, "t", "two", "call put ${repo}/a.txt three") && drain_live(fx) == 1u64
+        let rows = vcs_rows(fx, "t")
+        assert [r.turn_id.clone() for r in rows] == ["one", "two"] && !rows.any({ r => r.post_ref.is_empty() })
+        // The second turn starts from what the first left.
+        assert git_in(repo, ["show", "${rows[1].baseline_ref}:a.txt"])? == "two" && git_in(repo, ["show", "${rows[1].post_ref}:a.txt"])? == "three"
+        assert phase_of(fx, "one") == "done" && phase_of(fx, "two") == "done"
+    }
+}
+
+priv fn started_wait(fx: FalqRuntime, call: CallWait) -> u64 needs { std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    if begin_wait(fx, call) is .Ok(id) { id } else { 0u64 }
+}
+
+/// Whether clients hear that `t` waits from its first wait for a thread until its last ends.
+priv fn waits_are_told(fx: FalqRuntime) -> bool needs { std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let first = started_wait(fx, CallWait { owner: "t", target: "u", key: "k1" })
+    let second = started_wait(fx, CallWait { owner: "t", target: "v", key: "k2" })
+    let begun = waiting_thread_ids(fx) == ["t"] && last_event(fx, agent.APP_EVENTS_TOPIC, "thread_wait_changed").encode() == "{\"thread_id\":\"t\",\"waiting\":true}"
+    end_wait(fx, first)
+    let goes_on = dig_bool(last_event(fx, agent.APP_EVENTS_TOPIC, "thread_wait_changed"), "waiting") && waiting_thread_ids(fx) == ["t"]
+    end_wait(fx, second)
+    let over = dig(last_event(fx, agent.APP_EVENTS_TOPIC, "thread_wait_changed"), "waiting") is .Some(w) && w.as_bool() == .Some(false) && waiting_thread_ids(fx).is_empty()
+    let person = started_wait(fx, CallWait { owner: "t", key: "k3" })
+    let is_quiet = waiting_thread_ids(fx).is_empty()
+    end_wait(fx, person)
+    begun && goes_on && over && is_quiet
+}
+
+test "a request that a person answered, and a wait for another thread, are over for every client" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        add_thread(fx, "t")
+        let answered_it = scope {
+            let pool = fork { script_workers(cell) }
+            let queued = queue_turn(fx, "t", "call probe {}", agent.MODE_APPROVAL_REQUIRED) is .Queued
+            // While its turn runs, a thread waits for two others and for a person.
+            let waits = queued && wait_phase(fx, "t-op", "waiting_confirm") && waits_are_told(fx)
+            let done = decide_thread(fx, "t", ConfirmRequest { decision: "accept", call_id: "c1" }).ok && wait_phase(fx, "t-op", "done")
+            fx.turns.stop()
+            std.tasks.Task.join_ok(move pool)
+            (waits, done)
+        }
+        assert answered_it == (true, true)
+        for channel in [agent.APP_EVENTS_TOPIC, "thread:t"] {
+            assert last_event(fx, channel, "request_resolved").encode() == "{\"thread_id\":\"t\",\"turn_id\":\"turn:t\",\"call_id\":\"c1\",\"kind\":\"approval\"}"
+        }
+    }
+}
+
+test "one bootstrap answers what a client needed a request each for, and an older page of a thread only its items" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        let td = std.r#test.TempDir.with_prefix("falq-wave13")?
+        defer { let _ = try td.close() }
+        let root = std.sys.Fs.resolve(td.path())?
+        let repo = "${root}/repo"
+        small_repo(repo)?
+        let _ = git_in(repo, ["remote", "add", "origin", "https://github.com/acme/app.git"])?
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
+            FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+        } {
+            let srv = http.TestServer.new()?
+            save_project(f.db, "p", repo)?
+            save_thread(f.db, "t", repo)?
+            assert srv.call(ask_post("/api/v1/threads/t/pull-requests/link", "{\"url\":\"https://github.com/acme/app/pull/7\"}")).json<std.json.Value>()?.get("ok")?.as_bool() == .Some(true)
+            let _ = srv.call(http.TestReq.post("/api/v1/terminals/open").json(TerminalOpenRequest { id: "x", cwd: root }).bearer(EDGE_KEY)).json<agent.TerminalInfo>()?
+            let fx = FalqRuntime.from_cell(f.cell)
+            defer { FalqRuntime.close(move fx) }
+            assert submit_turn(fx, agent.TurnJob { turn_id: "u", thread_id: "t", op_id: "u", prompt: "p" }) is .Queued
+            let first = srv.call(http.TestReq.get("/api/v1/bootstrap").bearer(EDGE_KEY)).json<BootstrapReply>()?
+            assert !first.hostname.is_empty() && first.os == "linux" && first.version == "0.1.0"
+            assert first.project_identities.lookup("p") is .Some(i) && "${i.owner}/${i.name}" == "acme/app"
+            assert first.thread_branches.lookup(repo) == .Some("main")
+            assert [t.id.clone() for t in first.pending_turns] == ["u"] && [t.id.clone() for t in first.terminals] == ["x"]
+            assert first.thread_pull_requests.len() == 1u64 && first.thread_pull_requests[0].number == 7i64 && first.waiting_thread_ids.is_empty()
+
+            let status = srv.call(ask_post("/api/v1/git/status", "{\"cwd\":\"${repo}\"}")).json<std.json.Value>()?
+            // The old fields are beside the new ones.
+            for key in ["ok", "branch", "head_oid", "changed_files", "is_repo", "files_digest", "ahead", "stash_count", "refs_revision", "summary"] { assert dig(status, key) is .Some(_) }
+            let refs = srv.call(ask_post("/api/v1/git/refs", "{\"cwd\":\"${repo}\"}")).json<GitRefsReply>()?
+            assert refs.ok && refs.refs.any({ r => r.name == "main" && r.is_current }) && dig_str(status, "refs_revision") == refs.refs_revision
+            let _ = git_in(repo, ["switch", "-q", "-c", "next"])?
+            let _ = git_in(repo, ["commit", "-q", "--allow-empty", "-m", "Second"])?
+            let commits = srv.call(ask_post("/api/v1/git/branch-commits", "{\"cwd\":\"${repo}\",\"base_ref\":\"main\"}")).json<store.GitBranchCommitsReply>()?
+            assert commits.ok && [c.subject.clone() for c in commits.commits] == ["Second"]
+            assert srv.call(ask_post("/api/v1/git/refs", "{\"cwd\":\"${repo}\"}")).json<GitRefsReply>()?.refs_revision != refs.refs_revision
+
+            for path in ["/api/v1/pull-requests/nope", "/api/v1/git/pr/nope", "/api/v1/threads/t/pull-requests/nope"] { assert srv.call(ask_post(path, "{}")).status == 404u16 }
+            assert srv.call(http.TestReq.post("/api/pull-requests/diff").body_json("{}")).status == 401u16 && srv.call(ask_post("/api/pull-requests/diff", "{}")).status == 503u16
+            assert srv.call(ask_post("/api/v1/pull-requests/summary", "{\"repository\":\"x\"}")).json<OkReply>()?.ok == false
+
+            let patched = srv.call(http.TestReq.patch("/api/v1/threads/t").json(ThreadPatchRequest { last_visited_at_ms: .Some(77i64), has_proposed_plan: .Some(true) }).bearer(EDGE_KEY)).json<ThreadPatchReply>()?
+            assert patched.thread.last_visited_at_ms == 77i64 && patched.thread.has_proposed_plan
+
+            std.sync.Shared.with_mutex<store.Store, ()>(f.db) { mut s =>
+                for n in 0u64..6u64 { let _ = (try s.append_turn_item(store.TurnItemRow { thread_id: "t", ..bare_item("u", "k${n}", "say ${n}") })).is_ok() }
+            }
+            let latest = srv.call(http.TestReq.get("/api/v1/threads/t/snapshot?tail=2").bearer(EDGE_KEY)).json<ThreadSnapshotReply>()?
+            let older = srv.call(http.TestReq.get("/api/v1/threads/t/snapshot?tail=2&before_seq=${latest.oldest_seq}").bearer(EDGE_KEY)).json<ThreadSnapshotReply>()?
+            assert latest.thread is .Some(_) && latest.pending_turns.len() == 1u64
+            assert older.thread is .None && older.pending_turns.is_empty() && older.items.len() == 2u64 && older.has_more && older.oldest_seq < latest.oldest_seq
+        }
+    }
+}
+
+test "a server is ended only when it listens there, and never along with falq or a terminal" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, http.SseHub.None, agent.LiveFanout.None } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        let fx = FalqRuntime.from_cell(f.cell)
+        defer FalqRuntime.close(move fx)
+        assert end_local_server(fx, f.terms, StopServerRequest { pid: 1u64, port: 1u16 }) == StopServerReply { ok: false, reason: "not-found" }
+        let own = process_group_of(std.sys.Process.pid().to_u64()) ?? 0u64
+        assert own > 0u64 && is_shared_group(fx, f.terms, own) && is_shared_group(fx, f.terms, 1u64) && is_shared_group(fx, f.terms, 0u64)
+        assert recent_servers(fx, f.terms).scanned_at_ms > 0i64
+    }
+}
+
+test "a thread without a project works in a folder of its own, which goes with it or becomes a project" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        let td = std.r#test.TempDir.with_prefix("falq-wave13")?
+        defer { let _ = try td.close() }
+        let home = std.sys.Fs.resolve(td.path())?
+        let fx = FalqRuntime.open(f.db, f.hub, f.subagents, EDGE_JWT, 2u64, .None, store.Config.default_config(), "", "", home)?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, cell), FalqScmApiLive(f.db, f.hub, f.terms, cell),
+            FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+        } {
+            let srv = http.TestServer.new()?
+            let root = srv.call(ask_post("/api/v1/projects/ensure-scratch", "{}")).json<ScratchReply>()?.scratch_workspace_root
+            for id in ["one", "two"] {
+                assert srv.call(ask_post("/api/v1/threads", std.json.encode(store.ThreadRow { id: id.clone(), title: "My Tool: ${id}!", cwd: root.clone(), model: "", harness: "adk", machine_id: "local", interaction_mode: "default", runtime_mode: "auto", status: "idle", brief: "", provider_session_ids_json: "{}", created_at: 1i64, updated_at: 1i64 }))).status == 200u16
+            }
+            let row = std.sync.Shared.with_mutex<store.Store, str>(f.db) { mut s => if (s.get_thread("one") ?? .None) is .Some(t) { t.cwd.clone() } else { "" } }
+            assert row == "${root}/one" && std.sys.Fs.stat("${root}/one")?.kind == .Dir && lineage_of(fx, "one").worktree_path == "${root}/one"
+            std.sys.write_text("${root}/one/note.txt", "kept")?
+            std.sys.write_text("${root}/two/note.txt", "dropped")?
+            assert srv.call(http.TestReq.delete("/api/v1/threads/two").bearer(EDGE_KEY)).status == 200u16
+            assert !std.sys.Fs.exists("${root}/two")? && std.sys.Fs.exists("${root}/one/note.txt")? && std.sys.Fs.exists(root)?
+
+            let made = srv.call(ask_post("/api/v1/projects/from-thread", "{\"thread_id\":\"one\"}")).json<ProjectReply>()?
+            assert made.ok && made.project.name == "My Tool: one!" && made.project.cwd == "${home}/Projects/my-tool-one"
+            assert std.sys.Fs.read_text("${made.project.cwd}/note.txt")? == "kept" && std.sys.Fs.exists("${made.project.cwd}/.git")? && !std.sys.Fs.exists("${root}/one")?
+            assert std.sync.Shared.with_mutex<store.Store, bool>(f.db) { mut s => (s.get_thread("one") ?? .None) is .Some(t) && t.cwd == "${home}/Projects/my-tool-one" }
+            assert lineage_of(fx, "one").worktree_path == "" && names_on(fx, agent.APP_EVENTS_TOPIC).contains("project_updated")
+            // It has a project now, and deleting the thread leaves that alone.
+            assert srv.call(ask_post("/api/v1/projects/from-thread", "{\"thread_id\":\"one\"}")).status == 409u16
+            assert srv.call(http.TestReq.delete("/api/v1/threads/one").bearer(EDGE_KEY)).status == 200u16 && std.sys.Fs.exists("${made.project.cwd}/note.txt")?
+        }
+    }
+}

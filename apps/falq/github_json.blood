@@ -1,0 +1,796 @@
+/// From what GitHub answers to what clients read: the pull request shapes of T3 Code, whose optional members are left out
+/// when unknown.
+namespace falq
+
+/// JSON text of an object, member by member.
+pub struct JsonObj {
+    priv text: str = ""
+}
+
+/// A member with a value that is JSON already.
+pub fn JsonObj.put(mut o: JsonObj, key: str, json: str) {
+    if !o.text.is_empty() { o.text.push(",") }
+    o.text.push("\"${key}\":")
+    o.text.push(json)
+}
+
+pub fn JsonObj.str(mut o: JsonObj, key: str, value: str) { o.put(key, std.json.encode(value)) }
+pub fn JsonObj.int(mut o: JsonObj, key: str, value: i64) { o.put(key, "${value}") }
+pub fn JsonObj.flag(mut o: JsonObj, key: str, value: bool) { o.put(key, "${value}") }
+/// `null` for "".
+pub fn JsonObj.text_or_null(mut o: JsonObj, key: str, value: str) { o.put(key, if value.is_empty() { "null" } else { std.json.encode(value) }) }
+/// Left out for "".
+pub fn JsonObj.text_if_any(mut o: JsonObj, key: str, value: str) { if !value.is_empty() { o.str(key, value) } }
+pub fn JsonObj.end(o: JsonObj) -> str { "{${o.text}}" }
+
+priv fn json_list(items: [str]) -> str {
+    let out = "["
+    for i in 0u64..items.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(items[i])
+    }
+    out.push("]")
+    out
+}
+priv fn json_strings(items: [str]) -> str { json_list([std.json.encode(s) for s in items]) }
+
+/// The value at `path`, keys joined with dots; `.None` when any is absent.
+priv fn dig(v: std.json.Value, path: str) -> Option<view std.json.Value> {
+    let i = std.bytes.find_byte(path, 0u64, path.len(), '.')
+    if i < path.len() {
+        let next = v.get_view(path[0u64..i]) ?? return .None
+        return dig(next, path[i + 1u64..path.len()])
+    }
+    v.get_view(path)
+}
+
+/// The text at `path` without blanks around it; "" when there is none.
+priv fn dig_str(v: std.json.Value, path: str) -> str {
+    if dig(v, path) is .Some(found) && found.as_str_view() is .Some(s) { s.trim().clone() } else { "" }
+}
+
+/// The text at `path` as it is.
+priv fn dig_raw(v: std.json.Value, path: str) -> str {
+    if dig(v, path) is .Some(found) { found.as_str() ?? "" } else { "" }
+}
+
+priv fn dig_int(v: std.json.Value, path: str, missing: i64 = 0i64) -> i64 {
+    if dig(v, path) is .Some(found) { found.as_i64() ?? missing } else { missing }
+}
+
+priv fn dig_bool(v: std.json.Value, path: str, missing: bool = false) -> bool {
+    if dig(v, path) is .Some(found) { found.as_bool() ?? missing } else { missing }
+}
+
+priv fn has_value(v: std.json.Value, path: str) -> bool {
+    dig(v, path) is .Some(found) && !found.is_null()
+}
+
+/// `make` for every element of the list at `path`, without those it answers "" for.
+priv fn dig_each(v: std.json.Value, path: str, make: (std.json.Value) -> str) -> Vec<str> {
+    let out: Vec<str> = []
+    if dig(v, path) is .Some(list) && list.is_array() {
+        for i in 0u64..list.len() {
+            if list.at_view(i) is .Some(item) {
+                let made = make(item)
+                if !made.is_empty() { out.push(made) }
+            }
+        }
+    }
+    out
+}
+
+/// Somebody as clients show them; `null` for an account that is gone.
+priv fn actor_json(v: std.json.Value, path: str) -> str {
+    if dig(v, path) is .Some(a) { actor_of(a) } else { "null" }
+}
+
+priv fn actor_of(a: std.json.Value) -> str {
+    let login = dig_str(a, "login")
+    let slug = dig_str(a, "combinedSlug")
+    if login.is_empty() && slug.is_empty() { return "null" }
+    let o = JsonObj {}
+    o.str("login", if login.is_empty() { slug } else { login })
+    o.text_or_null("name", if login.is_empty() { dig_str(a, "teamName") } else { dig_str(a, "name") })
+    o.text_or_null("avatarUrl", if login.is_empty() { dig_str(a, "teamAvatarUrl") } else { dig_str(a, "avatarUrl") })
+    if dig_str(a, "__typename") == "Bot" { o.flag("isBot", true) }
+    o.end()
+}
+
+priv fn pr_state_of(pr: std.json.Value) -> str {
+    let state = dig_str(pr, "state")
+    if !dig_str(pr, "mergedAt").is_empty() || state == "MERGED" { "merged" } else if state == "CLOSED" { "closed" } else { "open" }
+}
+
+priv fn mergeability_of(pr: std.json.Value) -> str {
+    match dig_str(pr, "mergeable") {
+        "MERGEABLE" => "mergeable"
+        "CONFLICTING" => "conflicting"
+        _ => "unknown"
+    }
+}
+
+/// "" when nobody has to and nobody did.
+priv fn review_decision_of(pr: std.json.Value) -> str {
+    let said = dig_str(pr, "reviewDecision")
+    if said == "APPROVED" { return "approved" }
+    if said == "CHANGES_REQUESTED" { return "changes-requested" }
+    // A repository without rules says nothing, though people may have.
+    let verdicts = dig_each(pr, "latestReviews.nodes", { r => if dig_bool(r, "isMinimized") { "" } else { dig_str(r, "state") } })
+    if verdicts.contains("CHANGES_REQUESTED") { return "changes-requested" }
+    if said == "REVIEW_REQUIRED" { return "review-required" }
+    if verdicts.contains("APPROVED") { "approved" } else { "" }
+}
+
+/// The members of a summary, a detail and an action's answer that say whether it is to merge by itself.
+priv fn put_auto_merge(mut o: JsonObj, pr: std.json.Value) {
+    let queued = dig_bool(pr, "isInMergeQueue")
+    o.flag("autoMergeEnabled", has_value(pr, "autoMergeRequest") || queued)
+    o.text_if_any("autoMergeMethod", dig_str(pr, "autoMergeRequest.mergeMethod").lower())
+    if queued && has_value(pr, "mergeQueueEntry") {
+        let q = JsonObj {}
+        q.str("state", dig_str(pr, "mergeQueueEntry.state").lower().replace("_", "-"))
+        q.int("position", dig_int(pr, "mergeQueueEntry.position"))
+        o.put("mergeQueue", q.end())
+    }
+}
+
+// ---- checks ----
+
+priv struct CheckEntry {
+    pub name: str
+    pub status: str
+    pub workflow: str
+    pub at: str
+    /// The workflow and event of the run; "" for others than runs of the pull request.
+    pub lineage: str
+    pub run: i64
+    pub required: Option<bool>
+    pub description: str
+    pub url: str
+}
+
+priv fn check_status_of(c: std.json.Value) -> str {
+    let status = dig_str(c, "status")
+    if status == "WAITING" && dig_int(c, "pendingDeploymentRequest.reviewers.totalCount") > 0i64 { return "action-required" }
+    if !status.is_empty() && status != "COMPLETED" { return "pending" }
+    let ended = dig_str(c, "conclusion")
+    match if ended.is_empty() { dig_str(c, "state") } else { ended } {
+        "SUCCESS" => "success"
+        "ACTION_REQUIRED" => "action-required"
+        "FAILURE" | "ERROR" | "TIMED_OUT" | "STARTUP_FAILURE" => "failure"
+        "CANCELLED" => "cancelled"
+        "SKIPPED" => "skipped"
+        "PENDING" | "EXPECTED" => "pending"
+        _ => "neutral"
+    }
+}
+
+priv fn read_checks(nodes: std.json.Value, mut out: Vec<CheckEntry>) {
+    for i in 0u64..nodes.len() {
+        let .Some(c) = nodes.at_view(i) else { continue }
+        let own = dig_str(c, "name")
+        let name = if own.is_empty() { dig_str(c, "context") } else { own }
+        if name.is_empty() { continue }
+        let status = check_status_of(c)
+        let event = dig_str(c, "checkSuite.workflowRun.event")
+        let ended = dig_str(c, "completedAt")
+        let details = dig_str(c, "detailsUrl")
+        out.push(CheckEntry {
+            name: name,
+            // One that runs is newer than any that ended.
+            at: if status == "pending" { "9999" } else if !ended.is_empty() { ended } else if !dig_str(c, "startedAt").is_empty() { dig_str(c, "startedAt") } else { dig_str(c, "createdAt") },
+            status: status,
+            workflow: dig_str(c, "checkSuite.workflowRun.workflow.name"),
+            lineage: if event == "pull_request" || event == "pull_request_target" { "${dig_str(c, "checkSuite.workflowRun.workflow.id")} ${event}" } else { "" },
+            run: dig_int(c, "checkSuite.workflowRun.runNumber"),
+            required: if dig(c, "isRequired") is .Some(r) { r.as_bool() } else { .None },
+            description: dig_str(c, "description"),
+            url: if details.is_empty() { dig_str(c, "targetUrl") } else { details },
+        })
+    }
+}
+
+/// The checks that count: the latest of each name, without runs that a later one replaced, the failed ones first.
+priv fn current_checks(all: [CheckEntry]) -> Vec<CheckEntry> {
+    let kept: Vec<CheckEntry> = []
+    for c in all {
+        if c.status == "cancelled" && !c.lineage.is_empty() && all.any({ o => o.lineage == c.lineage && o.run > c.run && (c.required != .Some(true) || o.name == c.name) }) { continue }
+        if kept.find_index({ k => k.name == c.name && k.workflow == c.workflow }) is .Some(at) {
+            if c.at >= kept[at].at { kept[at] = c.clone() }
+        } else {
+            kept.push(c.clone())
+        }
+    }
+    let names = [c.name.clone() for c in kept]
+    for c in mut kept {
+        let same = 0u64
+        for n in names { if n == c.name { same += 1u64 } }
+        if !c.workflow.is_empty() && same > 1u64 { c.name = "${c.workflow} / ${c.name}" }
+    }
+    let out: Vec<CheckEntry> = [c.clone() for c in kept if c.status == "failure" || c.status == "cancelled"]
+    for c in kept { if c.status != "failure" && c.status != "cancelled" { out.push(c.clone()) } }
+    out
+}
+
+/// `passing`, `failing` or `pending`; "" when no check says anything.
+priv fn checks_state_of(checks: [CheckEntry]) -> str {
+    if checks.any({ c => c.status == "failure" || c.status == "cancelled" }) { return "failing" }
+    if checks.any({ c => c.status == "pending" || c.status == "action-required" }) { return "pending" }
+    if checks.any({ c => c.status == "success" }) { "passing" } else { "" }
+}
+
+priv fn checks_json(checks: [CheckEntry]) -> str {
+    let out: Vec<str> = []
+    for c in checks {
+        let o = JsonObj {}
+        o.str("name", c.name)
+        o.str("status", c.status)
+        o.text_or_null("description", c.description)
+        o.text_or_null("url", c.url)
+        if c.required is .Some(r) { o.flag("required", r) }
+        out.push(o.end())
+    }
+    json_list(out)
+}
+
+// ---- the pull request ----
+
+/// Which pull request is meant, and the project it is shown under.
+@derive(Eq, Show)
+pub struct PrTarget {
+    pub host: str = "github.com"
+    /// `owner/name`.
+    pub repository: str = ""
+    pub number: i64 = 0i64
+    pub project_id: str = ""
+    pub project_title: str = ""
+    pub workspace_root: str = ""
+}
+
+pub fn PrTarget.as_ref(t: PrTarget) -> PrRef { PrRef { host: t.host.clone(), repository: t.repository.clone(), number: t.number } }
+
+priv fn can_write(permission: str) -> bool { permission == "ADMIN" || permission == "MAINTAIN" || permission == "WRITE" }
+
+/// Which ways to merge the repository and the rules of the target branch leave: merge, squash, rebase.
+priv fn merge_methods_of(repo: std.json.Value) -> (bool, bool, bool) {
+    let merge = dig_bool(repo, "mergeCommitAllowed")
+    let squash = dig_bool(repo, "squashMergeAllowed")
+    let rebase = dig_bool(repo, "rebaseMergeAllowed")
+    if dig_bool(repo, "pullRequest.baseRef.refUpdateRule.requiresLinearHistory") { merge = false }
+    if dig(repo, "pullRequest.baseRef.rules.nodes") is .Some(rules) {
+        for i in 0u64..rules.len() {
+            let .Some(rule) = rules.at_view(i) else { continue }
+            if dig_str(rule, "type") == "REQUIRED_LINEAR_HISTORY" { merge = false }
+            let allowed = dig_each(rule, "parameters.allowedMergeMethods", { m => m.as_str() ?? "" })
+            if allowed.is_empty() { continue }
+            merge = merge && allowed.contains("MERGE")
+            squash = squash && allowed.contains("SQUASH")
+            rebase = rebase && allowed.contains("REBASE")
+        }
+    }
+    (merge, squash, rebase)
+}
+
+priv fn is_mergeable_now(pr: std.json.Value) -> bool {
+    let status = dig_str(pr, "mergeStateStatus")
+    status == "CLEAN" || status == "HAS_HOOKS" || status == "UNSTABLE"
+}
+
+/// What this server can do on GitHub. Stacks and artifacts it cannot.
+priv const GH_CAPABILITIES: str = r##"{"diff":true,"comment":true,"actions":["merge","ready","draft","close","reopen","delete-branch","update-branch","enable-auto-merge","disable-auto-merge","revert","approve-workflows"],"mergeMethods":["merge","squash","rebase"],"deleteBranch":true,"updateMethods":["merge","rebase"],"search":false,"reactions":true,"mentions":true,"referenceSigils":["#"],"viewedFiles":"host","review":{"inlineComment":true,"rangeComment":true,"reply":true,"resolve":true,"verdicts":["comment","approve","request-changes"]},"reviewers":{"request":true,"listCandidates":true,"searchCandidates":true},"edit":{"changeRequest":true,"comment":true,"maintainerEdits":true},"labels":true,"checksAlwaysReport":true,"withheldFileDiff":true}"##
+
+/// What of [[GH_CAPABILITIES]] the person may do here.
+priv fn permissions_json(repo: std.json.Value, pr: std.json.Value) -> str {
+    let own = dig_str(repo, "viewerPermission")
+    let writes = can_write(own)
+    let is_author = dig_bool(pr, "viewerDidAuthor")
+    let may_edit = dig_bool(pr, "viewerCanUpdate", true)
+    let may_update_branch = dig_str(pr, "state") == "OPEN" && dig_bool(pr, "viewerCanUpdateBranch")
+    let actions: Vec<str> = []
+    if can_write(dig_str(pr, "headRepository.viewerPermission")) && has_value(pr, "headRef") { actions.push("delete-branch") }
+    if writes {
+        actions.push("merge")
+        if dig_bool(repo, "autoMergeAllowed") && !is_mergeable_now(pr) { actions.push("enable-auto-merge") }
+        for a in ["disable-auto-merge", "revert", "approve-workflows"] { actions.push(a.clone()) }
+    }
+    if may_edit { for a in ["ready", "draft", "close", "reopen"] { actions.push(a.clone()) } }
+    if may_update_branch { actions.push("update-branch") }
+    let o = JsonObj {}
+    o.put("actions", json_strings(actions))
+    o.flag("comment", true)
+    o.flag("resolve", writes || is_author)
+    o.put("verdicts", if is_author { "[\"comment\"]" } else { "[\"comment\",\"approve\",\"request-changes\"]" })
+    if !is_author && (own == "READ" || own == "TRIAGE") { o.flag("approvalAdvisory", true) }
+    o.flag("requestReviewers", writes)
+    if may_update_branch { o.put("updateMethods", "[\"merge\",\"rebase\"]") }
+    o.flag("labels", writes || own == "TRIAGE")
+    o.flag("editChangeRequest", may_edit)
+    o.flag("maintainerEdits", dig_str(pr, "state") == "OPEN" && dig_bool(pr, "isCrossRepository") && is_author && dig_str(pr, "headRepositoryOwner.__typename") == "User" && has_value(pr, "headRepository") && has_value(pr, "headRef"))
+    o.end()
+}
+
+priv fn label_json(l: std.json.Value) -> str {
+    let name = dig_str(l, "name")
+    if name.is_empty() { return "" }
+    let o = JsonObj {}
+    o.str("name", name)
+    o.text_or_null("color", dig_str(l, "color"))
+    o.text_or_null("description", dig_str(l, "description"))
+    o.end()
+}
+
+/// Adds the project a pull request is shown under, which is not kept with it: several may show the same.
+priv fn for_project(t: PrTarget, kind: str, json: str, observed_at: i64) -> str {
+    let o = JsonObj {}
+    if kind == "summary" || kind == "detail" || kind == "preview" { o.str("projectId", t.project_id) }
+    if kind == "detail" {
+        o.str("projectTitle", if t.project_title.is_empty() { t.repository } else { t.project_title })
+        o.str("workspaceRoot", if t.workspace_root.is_empty() { "/" } else { t.workspace_root })
+    }
+    if kind != "activity" { o.int("observedAt", observed_at) }
+    if json.len() <= 2u64 || !json.starts_with("{") { return json.clone() }
+    if o.text.is_empty() { json.clone() } else { "{${o.text},${json[1u64..json.len()]}" }
+}
+
+/// `PullRequestSummary` but for its project. `checks` are those of the head commit, or `.None` when an action answered `pr`, which tells no more
+/// than what the action may have changed.
+priv fn summary_json(t: PrTarget, pr: std.json.Value, checks: Option<Vec<CheckEntry>>) -> str {
+    let o = JsonObj {}
+    o.str("provider", "github")
+    o.str("repository", t.repository)
+    o.int("number", dig_int(pr, "number", t.number))
+    o.str("title", dig_str(pr, "title"))
+    o.str("url", dig_str(pr, "url"))
+    o.str("state", pr_state_of(pr))
+    o.flag("isDraft", dig_bool(pr, "isDraft"))
+    o.str("headBranch", dig_str(pr, "headRefName"))
+    o.str("baseBranch", dig_str(pr, "baseRefName"))
+    o.text_or_null("closedAt", dig_str(pr, "closedAt"))
+    o.text_or_null("mergedAt", dig_str(pr, "mergedAt"))
+    o.str("updatedAt", dig_str(pr, "updatedAt"))
+    o.put("author", actor_json(pr, "author"))
+    o.text_if_any("headSha", dig_str(pr, "headRefOid"))
+    put_auto_merge(mut o, pr)
+    if checks is .Some(list) {
+        o.int("additions", dig_int(pr, "additions"))
+        o.int("deletions", dig_int(pr, "deletions"))
+        o.int("changedFiles", dig_int(pr, "changedFiles"))
+        o.text_or_null("reviewDecision", review_decision_of(pr))
+        o.text_or_null("checksState", checks_state_of(list))
+        o.str("mergeability", mergeability_of(pr))
+    }
+    o.end()
+}
+
+/// `PullRequestPreview` but for its project.
+priv fn preview_json(t: PrTarget, pr: std.json.Value) -> str {
+    let o = JsonObj {}
+    o.str("repository", t.repository)
+    o.int("number", t.number)
+    o.str("title", dig_str(pr, "title"))
+    o.str("url", dig_str(pr, "url"))
+    o.put("author", actor_json(pr, "author"))
+    o.str("state", pr_state_of(pr))
+    o.flag("isDraft", dig_bool(pr, "isDraft"))
+    o.str("createdAt", dig_str(pr, "createdAt"))
+    o.str("updatedAt", dig_str(pr, "updatedAt"))
+    o.end()
+}
+
+/// `PullRequestDetail`, but for its project, of `data`, the answer to [[GH_PULL_REQUEST]].
+priv fn detail_json(t: PrTarget, data: std.json.Value, repo: std.json.Value, pr: std.json.Value, checks: [CheckEntry]) -> str {
+    let o = JsonObj {}
+    o.str("provider", "github")
+    o.put("capabilities", GH_CAPABILITIES)
+    o.put("viewerPermissions", permissions_json(repo, pr))
+    o.str("repository", t.repository)
+    o.int("number", t.number)
+    o.str("title", dig_str(pr, "title"))
+    o.str("body", dig_raw(pr, "body"))
+    o.str("url", dig_str(pr, "url"))
+    o.put("author", actor_json(pr, "author"))
+    o.str("state", pr_state_of(pr))
+    o.flag("isDraft", dig_bool(pr, "isDraft"))
+    o.str("mergeability", mergeability_of(pr))
+    o.int("additions", dig_int(pr, "additions"))
+    o.int("deletions", dig_int(pr, "deletions"))
+    o.int("changedFiles", dig_int(pr, "changedFiles"))
+    o.str("headBranch", dig_str(pr, "headRefName"))
+    o.text_or_null("headRepositoryNameWithOwner", dig_str(pr, "headRepository.nameWithOwner"))
+    o.text_if_any("headSha", dig_str(pr, "headRefOid"))
+    o.str("baseBranch", dig_str(pr, "baseRefName"))
+    o.str("createdAt", dig_str(pr, "createdAt"))
+    o.str("updatedAt", dig_str(pr, "updatedAt"))
+    o.text_or_null("mergedAt", dig_str(pr, "mergedAt"))
+    o.text_if_any("mergeCommitSha", dig_str(pr, "mergeCommit.oid"))
+    if has_value(pr, "mergedBy.login") { o.put("mergedBy", actor_json(pr, "mergedBy")) }
+    o.text_or_null("closedAt", dig_str(pr, "closedAt"))
+    o.put("reviewers", json_list(dig_each(pr, "reviewRequests.nodes", { r => named_actor(r, "requestedReviewer") })))
+    o.put("labels", json_list(dig_each(pr, "appliedLabels.nodes", { l => label_json(l) })))
+    o.put("checks", checks_json(checks))
+    let (merge, squash, rebase) = merge_methods_of(repo)
+    o.put("mergeCapabilities", "{\"merge\":${merge},\"squash\":${squash},\"rebase\":${rebase}}")
+    o.text_if_any("viewer", dig_str(data, "viewer.login"))
+    let behind = dig_int(pr, "baseRef.compare.behindBy", -1i64)
+    let is_known = behind >= 0i64 && dig_str(pr, "state") == "OPEN"
+    o.str("baseComparison", if !is_known { "unknown" } else if behind > 0i64 { "behind" } else { "up-to-date" })
+    if is_known { o.int("behindBy", behind) }
+    put_auto_merge(mut o, pr)
+    o.text_or_null("reviewDecision", review_decision_of(pr))
+    o.flag("maintainerCanModify", dig_bool(pr, "maintainerCanModify"))
+    o.str("visibility", if dig_bool(repo, "isPrivate") { "private" } else { "public" })
+    o.end()
+}
+
+/// The person at `path`, or "" for nobody.
+priv fn named_actor(v: std.json.Value, path: str) -> str {
+    let made = actor_json(v, path)
+    if made == "null" { "" } else { made }
+}
+
+// ---- what was said ----
+
+priv fn reactions_json(v: std.json.Value, viewer: str) -> str {
+    json_list(dig_each(v, "reactionGroups", { g =>
+        let count = dig_int(g, "reactors.totalCount")
+        let content = dig_str(g, "content").lower().replace("_", "-")
+        if count <= 0i64 || content.is_empty() { return "" }
+        let others = dig_each(g, "reactors.nodes", { r => if dig_str(r, "login") == viewer { "" } else { dig_str(r, "login") } })
+        let o = JsonObj {}
+        o.str("content", content)
+        o.int("count", count)
+        o.put("actors", json_strings(others))
+        o.flag("viewerHasReacted", dig_bool(g, "viewerHasReacted"))
+        o.end()
+    }))
+}
+
+/// `PullRequestThreadComment`; "" for one that was hidden.
+priv fn thread_comment_json(c: std.json.Value, viewer: str) -> str {
+    if dig_bool(c, "isMinimized") { return "" }
+    let o = JsonObj {}
+    o.str("id", dig_str(c, "id"))
+    o.put("author", actor_json(c, "author"))
+    o.str("body", dig_raw(c, "body"))
+    o.str("createdAt", dig_str(c, "createdAt"))
+    o.text_or_null("editedAt", dig_str(c, "lastEditedAt"))
+    o.text_or_null("url", dig_str(c, "url"))
+    o.text_if_any("reviewUrl", dig_str(c, "pullRequestReview.url"))
+    o.put("reactions", reactions_json(c, viewer))
+    o.flag("canEdit", dig_bool(c, "viewerCanUpdate"))
+    o.end()
+}
+
+/// `PullRequestReviewThread`; "" when nothing of it can be shown.
+priv fn review_thread_json(th: std.json.Value, viewer: str) -> str {
+    let comments = dig_each(th, "comments.nodes", { c => thread_comment_json(c, viewer) })
+    let path = dig_raw(th, "path")
+    if path.is_empty() || comments.is_empty() { return "" }
+    let loaded = if dig(th, "comments.nodes") is .Some(nodes) { nodes.len() } else { 0u64 }
+    let line = dig_int(th, "line")
+    let o = JsonObj {}
+    o.str("id", dig_str(th, "id"))
+    o.str("path", path)
+    o.put("line", if line > 0i64 { "${line}" } else { "null" })
+    o.str("side", if dig_str(th, "diffSide") == "LEFT" { "left" } else { "right" })
+    o.flag("isResolved", dig_bool(th, "isResolved"))
+    o.flag("isOutdated", dig_bool(th, "isOutdated"))
+    o.put("comments", json_list(comments))
+    o.int("commentCount", dig_int(th, "comments.totalCount") - (loaded - comments.len()).to_i64())
+    if dig_bool(th, "comments.pageInfo.hasNextPage") { o.text_if_any("nextCommentsCursor", dig_str(th, "comments.pageInfo.endCursor")) }
+    o.flag("canResolve", dig_bool(th, "viewerCanResolve") || dig_bool(th, "viewerCanUnresolve"))
+    o.end()
+}
+
+/// A `PullRequestComment`.
+priv fn remark_json(c: std.json.Value, kind: str, path: str, viewer: str) -> str {
+    let is_review = kind == "review"
+    let o = JsonObj {}
+    o.str("id", dig_str(c, "id"))
+    o.str("kind", kind)
+    o.put("author", actor_json(c, "author"))
+    o.str("body", dig_raw(c, "body"))
+    o.str("createdAt", dig_str(c, if is_review { "submittedAt" } else { "createdAt" }))
+    o.text_or_null("editedAt", dig_str(c, "lastEditedAt"))
+    o.text_or_null("url", dig_str(c, "url"))
+    o.text_or_null("path", path)
+    o.text_or_null("reviewState", if is_review { dig_str(c, "state") } else { "" })
+    o.put("reactions", reactions_json(c, viewer))
+    // Only the kinds that can be rewritten say whether they may be.
+    if !is_review { o.flag("canEdit", dig_bool(c, "viewerCanUpdate")) }
+    o.end()
+}
+
+/// Everything said, the oldest first.
+priv fn remarks_of(pr: std.json.Value, viewer: str) -> Vec<str> {
+    let all: Vec<(str, str)> = []
+    if dig(pr, "comments.nodes") is .Some(nodes) {
+        for i in 0u64..nodes.len() {
+            let .Some(c) = nodes.at_view(i) else { continue }
+            if dig_bool(c, "isMinimized") { continue }
+            let at = dig_str(c, "createdAt")
+            all.push((at.clone(), remark_json(c, "issue-comment", "", viewer)))
+        }
+    }
+    if dig(pr, "reviews.nodes") is .Some(nodes) {
+        for i in 0u64..nodes.len() {
+            let .Some(r) = nodes.at_view(i) else { continue }
+            let at = dig_str(r, "submittedAt")
+            let state = dig_str(r, "state")
+            let is_verdict = state == "APPROVED" || state == "CHANGES_REQUESTED" || state == "DISMISSED"
+            if dig_bool(r, "isMinimized") || at.is_empty() || (dig_str(r, "body").is_empty() && !is_verdict) { continue }
+            all.push((at.clone(), remark_json(r, "review", "", viewer)))
+        }
+    }
+    if dig(pr, "reviewThreads.nodes") is .Some(threads) {
+        for i in 0u64..threads.len() {
+            let .Some(th) = threads.at_view(i) else { continue }
+            let path = dig_raw(th, "path")
+            let .Some(nodes) = dig(th, "comments.nodes") else { continue }
+            for k in 0u64..nodes.len() {
+                let .Some(c) = nodes.at_view(k) else { continue }
+                if path.is_empty() || dig_bool(c, "isMinimized") { continue }
+                let at = dig_str(c, "createdAt")
+                all.push((at.clone(), remark_json(c, "review-comment", path, viewer)))
+            }
+        }
+    }
+    all.sort_by({ (a: (str, str), b: (str, str)) -> Ordering => a.0.cmp(b.0) })
+    [r.1.clone() for r in all]
+}
+
+priv fn commit_json(node: std.json.Value) -> str {
+    let .Some(c) = dig(node, "commit") else { return "" }
+    let o = JsonObj {}
+    o.str("oid", dig_str(c, "oid"))
+    o.str("messageHeadline", dig_raw(c, "messageHeadline"))
+    o.str("committedDate", dig_str(c, "committedDate"))
+    // A merge counts what it brought in, which is none of this pull request's work.
+    if dig_int(c, "parents.totalCount") <= 1i64 {
+        o.int("additions", dig_int(c, "additions"))
+        o.int("deletions", dig_int(c, "deletions"))
+        if has_value(c, "changedFilesIfAvailable") { o.int("changedFiles", dig_int(c, "changedFilesIfAvailable")) }
+    }
+    o.put("authors", json_list(dig_each(c, "authors.nodes", { a =>
+        let name = dig_str(a, "name")
+        let login = dig_str(a, "user.login")
+        if name.is_empty() && login.is_empty() { return "" }
+        let who = JsonObj {}
+        who.str("login", if login.is_empty() { name } else { login })
+        who.text_or_null("name", name)
+        who.text_or_null("avatarUrl", dig_str(a, "avatarUrl"))
+        who.end()
+    })))
+    o.end()
+}
+
+/// `PullRequestActivity`.
+priv fn activity_json(pr: std.json.Value, viewer: str) -> str {
+    let remarks = remarks_of(pr, viewer)
+    let threads = dig_each(pr, "reviewThreads.nodes", { th => review_thread_json(th, viewer) })
+    let threads_cut = dig_bool(pr, "reviewThreads.pageInfo.hasNextPage")
+    let inner_cut = !dig_each(pr, "reviewThreads.nodes", { th => if dig_bool(th, "comments.pageInfo.hasNextPage") { "y" } else { "" } }).is_empty()
+    let unread = 0i64
+    if dig(pr, "reviewThreads.nodes") is .Some(nodes) {
+        for i in 0u64..nodes.len() {
+            if nodes.at_view(i) is .Some(th) && dig(th, "comments.nodes") is .Some(loaded) { unread += dig_int(th, "comments.totalCount") - loaded.len().to_i64() }
+        }
+    }
+    let approvers: Vec<str> = dig_each(pr, "latestReviews.nodes", { r => if dig_str(r, "state") == "APPROVED" && !dig_bool(r, "isMinimized") { named_actor(r, "author") } else { "" } })
+    let reviewers: Vec<str> = dig_each(pr, "reviewRequests.nodes", { r => named_actor(r, "requestedReviewer") })
+    for who in dig_each(pr, "latestReviews.nodes", { r => if dig_bool(r, "isMinimized") { "" } else { named_actor(r, "author") } }) {
+        if !reviewers.contains(who) { reviewers.push(who.clone()) }
+    }
+    let o = JsonObj {}
+    o.put("currentApprovers", json_list(approvers))
+    o.put("author", actor_json(pr, "author"))
+    o.put("reviewers", json_list(reviewers))
+    o.int("commentCount", remarks.len().to_i64() + std.num.max<i64>(unread, 0i64))
+    o.put("comments", json_list(remarks))
+    o.flag("commentsTruncated", dig_bool(pr, "comments.pageInfo.hasNextPage") || dig_bool(pr, "reviews.pageInfo.hasNextPage") || threads_cut || inner_cut)
+    o.flag("reviewThreadsTruncated", threads_cut)
+    o.put("reviewThreads", json_list(threads))
+    o.put("commits", json_list(dig_each(pr, "commits.nodes", { c => commit_json(c) })))
+    o.put("reactions", reactions_json(pr, viewer))
+    o.end()
+}
+
+// ---- whom and what it can be given ----
+
+priv fn reviewer_json(v: std.json.Value, is_requested: bool) -> str {
+    let slug = dig_str(v, "slug")
+    let login = dig_str(v, "login")
+    let id = if slug.is_empty() { login } else { slug }
+    if id.is_empty() { return "" }
+    let combined = dig_str(v, "combinedSlug")
+    let o = JsonObj {}
+    o.str("id", id)
+    o.str("kind", if slug.is_empty() { "user" } else { "team" })
+    o.str("login", if slug.is_empty() { login } else if combined.is_empty() { slug } else { combined })
+    o.text_or_null("name", if slug.is_empty() { dig_str(v, "name") } else { dig_str(v, "teamName") })
+    o.text_or_null("avatarUrl", if slug.is_empty() { dig_str(v, "avatarUrl") } else { dig_str(v, "teamAvatarUrl") })
+    o.flag("isRequested", is_requested)
+    o.end()
+}
+
+/// `PullRequestReviewerCandidate`s: who was asked already, then who could be. `is_search` leaves out those asked already
+/// that the search did not find.
+priv fn reviewer_candidates_json(repo: std.json.Value, is_search: bool) -> str {
+    let author = dig_str(repo, "pullRequest.author.login")
+    let asked = dig_each(repo, "pullRequest.reviewRequests.nodes", { r => dig_str(r, "requestedReviewer.login") })
+    let found = dig_each(repo, "assignableUsers.nodes", { u => dig_str(u, "login") })
+    let out = dig_each(repo, "pullRequest.reviewRequests.nodes", { r =>
+        let .Some(who) = dig(r, "requestedReviewer") else { return "" }
+        if is_search && !found.contains(dig_str(who, "login")) { "" } else { reviewer_json(who, true) }
+    })
+    out.append_move(dig_each(repo, "assignableUsers.nodes", { u =>
+        let login = dig_str(u, "login")
+        if login == author || asked.contains(login) { "" } else { reviewer_json(u, false) }
+    }))
+    json_list(out)
+}
+
+/// `PullRequestLabelCandidate`s: those of the repository, after any the pull request has that it no longer lists.
+priv fn label_candidates_json(repo: std.json.Value) -> str {
+    let applied = dig_each(repo, "pullRequest.appliedLabels.nodes", { l => dig_str(l, "name") })
+    let listed = dig_each(repo, "labels.nodes", { l => dig_str(l, "name") })
+    let out: Vec<str> = []
+    for name in applied {
+        if !listed.contains(name) { out.push("{\"name\":${std.json.encode(name)},\"color\":null,\"description\":null,\"isApplied\":true}") }
+    }
+    out.append_move(dig_each(repo, "labels.nodes", { l =>
+        let made = label_json(l)
+        if made.is_empty() { "" } else { "${made[0u64..made.len() - 1u64]},\"isApplied\":${applied.contains(dig_str(l, "name"))}}" }
+    }))
+    json_list(out)
+}
+
+/// The pull request of a branch of the repository of `owner`, not of a fork's branch by the same name: an open one before
+/// one that is done.
+priv fn branch_pr_of(data: std.json.Value, owner: str) -> Option<GitPrWire> {
+    let .Some(nodes) = dig(data, "repository.pullRequests.nodes") else { return .None }
+    let best: Option<GitPrWire> = .None
+    for i in 0u64..nodes.len() {
+        let .Some(pr) = nodes.at_view(i) else { continue }
+        if dig_str(pr, "headRepositoryOwner.login").lower() != owner.lower() { continue }
+        let state = pr_state_of(pr)
+        if best is .None || (state == "open" && best is .Some(b) && b.state != "open") { best = .Some(git_pr_of(pr)) }
+    }
+    best
+}
+
+priv fn git_pr_of(pr: std.json.Value) -> GitPrWire {
+    GitPrWire {
+        number: dig_int(pr, "number"),
+        title: dig_str(pr, "title"),
+        url: dig_str(pr, "url"),
+        base_ref: dig_str(pr, "baseRefName"),
+        head_ref: dig_str(pr, "headRefName"),
+        state: pr_state_of(pr),
+        is_draft: dig_bool(pr, "isDraft"),
+        updated_at: dig_str(pr, "updatedAt"),
+    }
+}
+
+// ---- files ----
+
+/// A path as git writes it in a patch.
+priv fn quoted_patch_path(path: str) -> str {
+    let bytes: [u8] = path
+    if !bytes.any({ b => b < ' ' || b == '"' || b == '\\' || b == 127u8 }) { return path.clone() }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    for b in bytes {
+        match b {
+            '"' => out.push_str("\\\"")
+            '\\' => out.push_str("\\\\")
+            '\n' => out.push_str("\\n")
+            '\t' => out.push_str("\\t")
+            '\r' => out.push_str("\\r")
+            _ => if b < ' ' || b == 127u8 { out.push_str("\\${b / 64u8}${(b / 8u8) % 8u8}${b % 8u8}") } else { out.push_byte(b) }
+        }
+    }
+    out.push_byte('"')
+    out.to_str() ?? path.clone()
+}
+
+/// A page of changed files, as the REST API lists them, as one patch, and the files whose changes GitHub left out as
+/// `PullRequestOmittedFileStat`s.
+priv fn files_patch(files: std.json.Value) -> (str, Vec<str>) {
+    let patch = std.bytes.Bytes.new()
+    let omitted: Vec<str> = []
+    for i in 0u64..files.len() {
+        let .Some(f) = files.at_view(i) else { continue }
+        let name = dig_raw(f, "filename")
+        if name.is_empty() { continue }
+        let status = dig_str(f, "status")
+        let hunks = dig_raw(f, "patch")
+        let changed = dig_int(f, "additions") + dig_int(f, "deletions")
+        if hunks.is_empty() && (changed > 0i64 || status == "modified") {
+            omitted.push("{\"path\":${std.json.encode(name)},\"additions\":${dig_int(f, "additions")},\"deletions\":${dig_int(f, "deletions")}}")
+        }
+        let before = dig_raw(f, "previous_filename")
+        let old = if status == "renamed" && !before.is_empty() { before } else { name.clone() }
+        patch.push_str("diff --git ${quoted_patch_path("a/${old}")} ${quoted_patch_path("b/${name}")}\n")
+        if status == "added" { patch.push_str("new file mode 100644\n") }
+        if status == "removed" { patch.push_str("deleted file mode 100644\n") }
+        if status == "renamed" { patch.push_str("similarity index ${if changed > 0i64 || !hunks.is_empty() { 0u64 } else { 100u64 }}%\nrename from ${quoted_patch_path(old)}\nrename to ${quoted_patch_path(name)}\n") }
+        patch.push_str("--- ${if status == "added" { "/dev/null" } else { quoted_patch_path("a/${old}") }}\n")
+        patch.push_str("+++ ${if status == "removed" { "/dev/null" } else { quoted_patch_path("b/${name}") }}\n")
+        if !hunks.is_empty() {
+            patch.push_str(hunks)
+            if !hunks.ends_with("\n") { patch.push_byte('\n') }
+        }
+    }
+    (patch.to_str() ?? "", omitted)
+}
+
+/// The part of a patch about the file at `path`.
+priv fn patch_section(patch: str, path: str) -> Option<str> {
+    let wanted = quoted_patch_path("b/${path}")
+    let from: Option<u64> = .None
+    let at = 0u64
+    while at < patch.len() {
+        let line_end = std.bytes.find_byte(patch, at, patch.len(), '\n')
+        let line = patch[at..line_end]
+        if line.starts_with("diff --git ") {
+            if from is .Some(start) { return .Some(patch[start..at].clone()) }
+            if line.ends_with(" ${wanted}") { from = .Some(at) }
+        }
+        at = line_end + 1u64
+    }
+    if from is .Some(start) { .Some(patch[start..patch.len()].clone()) } else { .None }
+}
+
+/// What a changed file is to a reader: `generated`, `mocks`, `tests`, `docs` or `code`.
+priv fn is_below(path: str, dirs: [str]) -> bool { dirs.any({ d => path.starts_with("${d}/") || path.contains("/${d}/") }) }
+
+priv fn change_category(path: str) -> str {
+    let p = path.lower()
+    let name = last_part(p)
+    let is_lock = name.ends_with(".lock") || name.ends_with("-lock.json") || name.ends_with("-lock.yaml") || name == "go.sum" || name == "bun.lockb"
+    if is_lock || name.ends_with(".min.js") || name.ends_with(".min.css") || name.ends_with(".map") || name.ends_with(".snap") || name.contains(".generated.") || name.contains(".gen.") || name.ends_with(".pb.go") || name.ends_with("_pb2.py")
+        || is_below(p, ["generated", "__generated__", "dist", "vendor", "node_modules", "__snapshots__"]) {
+        return "generated"
+    }
+    if is_below(p, ["mocks", "__mocks__", "fixtures", "__fixtures__", "testdata"]) || name.contains(".mock.") || name.contains("_mock.") || name.starts_with("mock_") { return "mocks" }
+    if is_below(p, ["test", "tests", "__tests__", "spec", "e2e"]) || name.contains(".test.") || name.contains(".spec.") || name.contains("_test.") || name.contains("_tests.") || name.starts_with("test_") { return "tests" }
+    if name.ends_with(".md") || name.ends_with(".mdx") || name.ends_with(".rst") || name.ends_with(".adoc") || is_below(p, ["docs"]) || name.starts_with("license") || name.starts_with("changelog") { return "docs" }
+    "code"
+}
+
+/// `PullRequestChangeBreakdown`: the lines added and deleted per [[change_category]].
+priv fn breakdown_json(files: [PrFile]) -> str {
+    let o = JsonObj {}
+    for category in ["code", "tests", "mocks", "generated", "docs"] {
+        let added = 0i64
+        let deleted = 0i64
+        for f in files {
+            if change_category(f.path) == category {
+                added += f.additions
+                deleted += f.deletions
+            }
+        }
+        o.put(category, "{\"additions\":${added},\"deletions\":${deleted}}")
+    }
+    o.end()
+}
+
+priv struct PrFile {
+    pub path: str
+    pub additions: i64
+    pub deletions: i64
+    /// `unviewed`, `viewed` or `dismissed`, which is viewed before it changed again.
+    pub state: str
+}
+
+/// `ThreadPullRequestSnapshot` of a summary, for the links of threads.
+priv fn link_snapshot_json(summary: std.json.Value, synced_at: str) -> str {
+    let o = JsonObj {}
+    for key in ["state", "title", "headBranch", "baseBranch", "isDraft", "updatedAt", "closedAt", "mergedAt", "author", "additions", "deletions", "changedFiles", "reviewDecision", "checksState", "mergeability"] {
+        if summary.get_view(key) is .Some(v) { o.put(key, v.encode()) }
+    }
+    o.str("syncedAt", synced_at)
+    o.end()
+}

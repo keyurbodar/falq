@@ -299,7 +299,7 @@ priv fn queue_mode(fx: FalqRuntime, thread_id: str, op: str, prompt: str, mode: 
 }
 
 test "a question takes the answers to a whole form, or is closed without one" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         add_thread(fx, "t")
@@ -376,13 +376,25 @@ test "a once: routine runs one time and is switched off, an every: one runs each
 }
 
 test "terminals are announced when they open, exit and close" {
-    let known: Map<str, bool> = Map.new()
-    assert terminal_changes(mut known, [("a", false), ("b", false)]) == [("a", "opened"), ("b", "opened")]
-    assert terminal_changes(mut known, [("a", false), ("b", false)]).is_empty()
-    assert terminal_changes(mut known, [("a", true), ("b", false)]) == [("a", "exited")]
-    assert terminal_changes(mut known, [("a", false)]) == [("a", "opened"), ("b", "closed")]
-    assert terminal_changes(mut known, [("c", true)]) == [("c", "opened"), ("c", "exited"), ("a", "closed")]
-    assert terminal_changes(mut known, []) == [("c", "closed")]
+    let known: Map<str, agent.TerminalInfo> = Map.new()
+    let a = agent.TerminalInfo { id: "a", cwd: "/w", rows: 24u64, cols: 80u64 }
+    let b = agent.TerminalInfo { id: "b", ..a.clone() }
+    let ended = agent.TerminalInfo { status: "exited", exit_code: .Some(1i32), ..a.clone() }
+    assert changed_terminals(mut known, [a.clone(), b.clone()]) == ["a:opened", "b:opened"]
+    assert changed_terminals(mut known, [a.clone(), b.clone()]).is_empty()
+    // What runs in one, and what it calls itself, are both news.
+    let busy = agent.TerminalInfo { has_running_subprocess: true, label: "vim", ..a.clone() }
+    assert changed_terminals(mut known, [busy.clone(), b.clone()]) == ["a:activity"]
+    assert changed_terminals(mut known, [busy.clone(), b.clone()]).is_empty()
+    assert changed_terminals(mut known, [agent.TerminalInfo { label: "top", ..busy.clone() }, b.clone()]) == ["a:activity"]
+    assert changed_terminals(mut known, [ended.clone(), b.clone()]) == ["a:exited"]
+    assert changed_terminals(mut known, [a.clone()]) == ["a:opened", "b:closed"]
+    assert changed_terminals(mut known, [agent.TerminalInfo { id: "c", ..ended.clone() }]) == ["c:opened", "c:exited", "a:closed"]
+    assert changed_terminals(mut known, []) == ["c:closed"]
+}
+
+priv fn changed_terminals(mut known: Map<str, agent.TerminalInfo>, now: Vec<agent.TerminalInfo>) -> Vec<str> {
+    ["${t.id}:${kind}" for (t, kind) in terminal_changes(mut known, now)]
 }
 
 /// Speaks Claude's stream-json. It answers with its pid, how many prompts it had, whether it was resumed, whether it was

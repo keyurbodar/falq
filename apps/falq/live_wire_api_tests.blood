@@ -52,7 +52,7 @@ test "a thread moves to a directory that is there, and its checkpoints are shown
             http.Client.Stub(http.ClientStubConfig {}),
             FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
-            FalqWebApiLive(f.db, f.hub, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
             FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
         } {
@@ -89,7 +89,7 @@ test "routines are run by hand and deleted, and a schedule nobody can read is re
             http.Client.Stub(http.ClientStubConfig {}),
             FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
-            FalqWebApiLive(f.db, f.hub, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
             FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
         } {
@@ -120,7 +120,7 @@ test "compacting by hand replaces all but the last exchange and announces it, an
             http.Client.Stub(http.ClientStubConfig {}),
             FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
-            FalqWebApiLive(f.db, f.hub, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
             FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
         } {
@@ -178,7 +178,7 @@ test "the agent registry is searched, and an agent of it is added to the user's 
             http.Client.Stub(http.ClientStubConfig.empty().with_route(http.StubRoute.text(.Get, .Url { url: agent.ACP_REGISTRY_URL }, 200u16, REGISTRY_JSON))),
             FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
-            FalqWebApiLive(f.db, f.hub, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
             FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
         } {
@@ -223,7 +223,7 @@ test "a harness is probed once and remembered, and its stored conversations are 
             http.Client.Stub(http.ClientStubConfig {}),
             FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
-            FalqWebApiLive(f.db, f.hub, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
             FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
         } {
@@ -280,7 +280,7 @@ test "a file is written only over the revision its editor saw, and a large one i
             http.Client.Stub(http.ClientStubConfig {}),
             FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
-            FalqWebApiLive(f.db, f.hub, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
             FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
         } {
@@ -393,7 +393,7 @@ test "documents, core memory and cleared terminals are announced to everybody, w
             http.Client.Stub(http.ClientStubConfig {}),
             FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
-            FalqWebApiLive(f.db, f.hub, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
             FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
         } {
@@ -406,7 +406,7 @@ test "documents, core memory and cleared terminals are announced to everybody, w
             let told = app_events(f.hub, 0u64)
             assert [e.event.clone() for e in told] == ["doc_updated", "memory_updated", "terminal_updated"]
             assert told[0u64].data == "{\"id\":\"d\",\"thread_id\":\"\",\"project_id\":\"p\",\"version\":1}"
-            assert told[1u64].data == "{\"key\":\"tone\",\"thread_id\":\"\"}" && told[2u64].data == "{\"id\":\"x\",\"change\":\"cleared\"}"
+            assert told[1u64].data == "{\"key\":\"tone\",\"thread_id\":\"\"}" && told[2u64].data.starts_with("{\"terminal_id\":\"x\",\"kind\":\"cleared\",\"cwd\":\"/tmp\",\"pid\":")
         }
     }
 }

@@ -40,7 +40,7 @@ test "bootstrap says where each thread comes from, and where projects and scratc
             http.Client.Stub(http.ClientStubConfig {}),
             FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, cell),
             FalqOpsApiLive(f.db, f.terms, f.subagents, cell),
-            FalqWebApiLive(f.db, f.hub, cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, cell), FalqScmApiLive(f.db, f.hub, f.terms, cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
             FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
         } {
@@ -93,7 +93,7 @@ test "a snapshot has the end of a thread and all around it, and pages back witho
             http.Client.Stub(http.ClientStubConfig {}),
             FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, cell),
             FalqOpsApiLive(f.db, f.terms, f.subagents, cell),
-            FalqWebApiLive(f.db, f.hub, cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, cell), FalqScmApiLive(f.db, f.hub, f.terms, cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
             FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
         } {
@@ -188,7 +188,7 @@ test "a snapshot counts the lines of a turn from its worktree checkpoints, and s
             http.Client.Stub(http.ClientStubConfig {}),
             FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, cell),
             FalqOpsApiLive(f.db, f.terms, f.subagents, cell),
-            FalqWebApiLive(f.db, f.hub, cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, cell), FalqScmApiLive(f.db, f.hub, f.terms, cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
             FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
         } {
@@ -244,7 +244,7 @@ test "create-new makes a repository in a new directory only, and the scratch pro
             http.Client.Stub(http.ClientStubConfig {}),
             FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, cell),
             FalqOpsApiLive(f.db, f.terms, f.subagents, cell),
-            FalqWebApiLive(f.db, f.hub, cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, cell), FalqScmApiLive(f.db, f.hub, f.terms, cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
             FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
         } {
@@ -320,7 +320,7 @@ test "a clone goes on in the background, becomes a project, and leaves nothing w
             http.Client.Stub(http.ClientStubConfig {}),
             FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, cell),
             FalqOpsApiLive(f.db, f.terms, f.subagents, cell),
-            FalqWebApiLive(f.db, f.hub, cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, cell), FalqScmApiLive(f.db, f.hub, f.terms, cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
             FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
         } {
@@ -425,7 +425,7 @@ test "a file opens at its line in an editor of the list, which gets it as one ar
             http.Client.Stub(http.ClientStubConfig {}),
             FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, cell),
             FalqOpsApiLive(f.db, f.terms, f.subagents, cell),
-            FalqWebApiLive(f.db, f.hub, cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, cell), FalqScmApiLive(f.db, f.hub, f.terms, cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
             FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
         } {
@@ -474,7 +474,7 @@ test "ignored files and metadata are those of the project alone, and nothing out
             http.Client.Stub(http.ClientStubConfig {}),
             FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, cell),
             FalqOpsApiLive(f.db, f.terms, f.subagents, cell),
-            FalqWebApiLive(f.db, f.hub, cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, cell), FalqScmApiLive(f.db, f.hub, f.terms, cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
             FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
         } {

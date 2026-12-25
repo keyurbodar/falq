@@ -30,7 +30,8 @@ pub struct TurnFilesSummary {
 
 @derive(std.Json)
 pub struct ThreadSnapshotReply {
-    /// `.None` for a thread the server does not know, whose other fields are then empty.
+    /// `.None` for a thread the server does not know, whose other fields are then empty, and with `before_seq`, which asks
+    /// only for `items`, their `attachments`, `has_more` and `oldest_seq`.
     pub thread: Option<store.ThreadRow> = .None
     pub lineage: Option<store.ThreadLineage> = .None
     /// Oldest first.
@@ -165,6 +166,18 @@ priv fn read_snapshot(mut s: store.Store, id: str, tail: i64, before_seq: i64) -
     // Does nothing once the thread has items.
     if before_seq <= 0i64 { backfill_timeline(mut s, id)? }
     let (items, more) = list_items_before(mut s, id, before_seq, tail)?
+    if before_seq > 0i64 {
+        // An older page. Everything around the items came with the first one.
+        let ids: Vec<str> = []
+        for i in items { if i.attachment_ids_json != "[]" && attachment_ids_of(i.attachment_ids_json) is .Some(found) { ids.append_move(found) } }
+        let page = ThreadSnapshotReply {
+            has_more: more,
+            oldest_seq: if items.is_empty() { 0i64 } else { items[0].seq },
+            attachments: list_blob_meta(mut s, ids.view_of())?,
+            items: items,
+        }
+        return (page, [])
+    }
     let queue = QueueReply { items: s.list_queued_messages(id)?, held: s.is_queue_held(id)? }
     let named: Vec<str> = []
     let lists = [i.attachment_ids_json.clone() for i in items]
@@ -248,6 +261,7 @@ priv fn summarize_turn(fx: FalqRuntime, cache: std.sync.Shared<std.sync.Mutex<Ma
 priv fn thread_snapshot_of(fx: FalqRuntime, cache: std.sync.Shared<std.sync.Mutex<Map<str, TurnFilesSummary>>>, id: str, tail: i64, before_seq: i64) -> ThreadSnapshotReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, agent.McpTools } fails { bsqlite.Error } {
     let .Some(thread) = load_thread(fx, id) else { return ThreadSnapshotReply {} }
     let (out, turns) = std.sync.Shared.with_mutex<store.Store, Result<(ThreadSnapshotReply, Vec<str>), bsqlite.Error>>(fx.db) { mut s => try read_snapshot(mut s, id, tail, before_seq) }?
+    if before_seq > 0i64 { return out }
     out.todos = if fx.readers is .Some(rp) && (try rp.list_todos(id)) is .Ok(rows) {
         rows
     } else {

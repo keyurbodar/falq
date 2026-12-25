@@ -456,10 +456,17 @@ pub layer FalqApiLive(
     }
 
     fn upsert_thread(body: store.ThreadRow) -> OkReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let own_dir = match claim_scratch_dir(fx, body) {
+            .Ok(dir) => dir
+            .Err(why) => return OkReply { ok: false, error: why }
+        }
+        let asked = if own_dir.is_empty() { body.clone() } else { store.ThreadRow { cwd: own_dir.clone(), ..body.clone() } }
         // Published before the store is free again, so events come in the order of the writes.
         ok_reply(std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db_ref) { mut s =>
-            let done = try s.upsert_thread(body.clone())
-            if done.is_ok() && (s.get_thread(body.id) ?? .None) is .Some(row) { publish_thread_row(hub, row) }
+            let done = try save_thread_in(mut s, asked, own_dir)
+            if done.is_ok() && (s.get_thread(body.id) ?? .None) is .Some(row) { publish_whole_thread(hub, mut s, row) }
             done
         })
     }
@@ -487,6 +494,7 @@ pub layer FalqApiLive(
         defer FalqRuntime.close(move fx)
         let _ = abort_thread(fx, id)
         drop_thread_checkpoints(fx, id)
+        let cwd = if load_thread(fx, id) is .Some(t) { t.cwd.clone() } else { "" }
         let deleted = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db_ref) { mut s =>
             let done = try s.delete_thread(id)
             if done.is_ok() {
@@ -495,6 +503,7 @@ pub layer FalqApiLive(
             done
         }
         close_kept_agents(fx, id)
+        if deleted.is_ok() { drop_scratch_dir(fx, cwd) }
         ok_reply(deleted)
     }
 
@@ -532,8 +541,8 @@ pub layer FalqApiLive(
             }
             if made is .Some(t) {
                 let _ = (try backfill_timeline(mut s, t.id)).is_ok()
-                // Thread lists leave side chats out.
-                if !body.side_chat { publish_thread_row(hub, t) }
+                // Its lineage tells a side chat, which thread lists leave out.
+                publish_whole_thread(hub, mut s, t)
             }
             made
         }
@@ -590,8 +599,11 @@ pub layer FalqApiLive(
     }
 
     fn pending_turns() -> PendingTurnsReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let waiting = waiting_thread_ids(fx)
         std.sync.Shared.with_mutex<store.Store, PendingTurnsReply>(db_ref) { mut s =>
-            PendingTurnsReply { turns: s.list_incomplete_turns() ?? [], pending_requests: pending_cards(mut s) }
+            PendingTurnsReply { turns: s.list_incomplete_turns() ?? [], pending_requests: pending_cards(mut s), waiting_thread_ids: waiting.clone() }
         }
     }
 
@@ -604,6 +616,9 @@ pub layer FalqApiLive(
 
     fn upsert_project(body: store.ProjectRow) -> OkReply fails { http.Answered } {
         let row = store.ProjectRow { cwd: checked_root(body.cwd, is_local(body))?, ..body.clone() }
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        defer note_new_workspace(fx)
         ok_reply(std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db_ref) { mut s =>
             let done = try s.upsert_project(row)
             if done.is_ok() && (s.get_project(body.id) ?? .None) is .Some(saved) {
@@ -895,11 +910,7 @@ pub layer FalqOpsApiLive(
     }
 
     fn list_terminals() -> TerminalsReply {
-        let items = std.sync.Shared.with_mutex<agent.TerminalHubState, Vec<agent.TerminalInfo>>(terms) { mut st => st.list() }
-        for item in mut items {
-            item.has_running_subprocess = agent.pid_has_children(item.pid)
-        }
-        TerminalsReply { terminals: items }
+        TerminalsReply { terminals: described_terminals(terms) }
     }
 
     fn open_terminal(body: TerminalOpenRequest) -> agent.TerminalInfo {
@@ -945,7 +956,7 @@ pub layer FalqOpsApiLive(
         if cleared {
             let fx = FalqRuntime.from_cell(cell)
             defer FalqRuntime.close(move fx)
-            announce_terminal(fx.hub, id, "cleared")
+            for t in described_terminals(terms) { if t.id == id { announce_terminal(fx.hub, t, "cleared") } }
         }
         OkReply { ok: cleared, error: if cleared { "" } else { "terminal not found" } }
     }
@@ -1324,12 +1335,12 @@ pub layer FalqOpsApiLive(
     }
 
     fn git_status(body: GitDirRequest) -> GitStatusReply {
-        let dir = git_dir(body.dir)
-        try {
-            GitStatusReply { ok: true, summary: .Some(store.git_summary_safe(dir)?) }
-        } catch {
-            store.ScmError { message, .. } => GitStatusReply { ok: false, error: message }
-        }
+        let dir = git_dir(if body.cwd.is_empty() { body.dir } else { body.cwd })
+        let reply = describe_git_status(db_ref, dir)
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        want_branch_pr(db_ref, fx.scm, dir, reply.status)
+        reply
     }
 
     fn git_branches(body: GitDirRequest) -> GitBranchesReply {

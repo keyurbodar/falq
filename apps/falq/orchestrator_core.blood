@@ -133,8 +133,8 @@ priv fn turn_wait_key(turn_id: str) -> str { "turn:${turn_id}" }
 
 /// Registers a wait that [[end_wait]] ends, or says why the call must not wait: it would never end, or it would take the
 /// last worker that can answer the calls of external harnesses.
-priv fn begin_wait(fx: FalqRuntime, call: CallWait) -> Result<u64, str> {
-    std.sync.Shared.with_mutex<CallWaits, Result<u64, str>>(fx.waits) { mut w =>
+priv fn begin_wait(fx: FalqRuntime, call: CallWait) -> Result<u64, str> needs { std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let begun = std.sync.Shared.with_mutex<CallWaits, Result<u64, str>>(fx.waits) { mut w =>
         let over_mcp: u64 = 0u64
         for s in w.slots { if s.call.over_mcp { over_mcp += 1u64 } }
         if call.over_mcp && over_mcp + 1u64 >= AGENT_CALL_WORKERS {
@@ -145,7 +145,24 @@ priv fn begin_wait(fx: FalqRuntime, call: CallWait) -> Result<u64, str> {
         }
         let id = std.sync.next_unique_id()
         w.slots.push_linear(WaitSlot { id: id, call: call.clone(), flag: std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new()) })
+        // Under the lock, so that a client hears of the waits of a thread in the order they change.
+        if !call.target.is_empty() { publish_wait(fx, call.owner, true) }
         .Ok(id)
+    }
+    begun
+}
+
+/// Tells every client whether a thread waits for another one.
+priv fn publish_wait(fx: FalqRuntime, thread_id: str, waiting: bool) needs { std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "thread_wait_changed", std.json.encode(ThreadWaitWire { thread_id: thread_id.clone(), waiting: waiting }))
+}
+
+/// The threads that wait for another one now, each once.
+priv fn waiting_thread_ids(fx: FalqRuntime) -> Vec<str> {
+    std.sync.Shared.with_mutex<CallWaits, Vec<str>>(fx.waits) { mut w =>
+        let out: Vec<str> = []
+        for s in w.slots { if !s.call.target.is_empty() && !out.contains(s.call.owner) { out.push(s.call.owner.clone()) } }
+        out
     }
 }
 
@@ -163,7 +180,7 @@ priv fn arm_wait(fx: FalqRuntime, id: u64) -> std.sync.Shared<std.sync.WaitFlag>
 
 /// Ends the wait `id` and no other. A turn has one mark for the thread it waits on, so another of its calls that still
 /// waits gets the mark back.
-priv fn end_wait(fx: FalqRuntime, id: u64) {
+priv fn end_wait(fx: FalqRuntime, id: u64) needs { std.sys.Clock, http.SseHub, agent.LiveFanout } {
     std.sync.Shared.with_mutex<CallWaits, ()>(fx.waits) { mut w =>
         let at: Option<u64> = .None
         for i in 0u64..w.slots.len() { if w.slots[i].id == id { at = .Some(i) } }
@@ -172,9 +189,14 @@ priv fn end_wait(fx: FalqRuntime, id: u64) {
         if move w.slots.try_remove(i) is .Some(s) { close_wait_slot(move s) }
         if call.target.is_empty() { return }
         fx.turns.end_reply_wait(call.owner)
+        let waits_on = false
         for s in w.slots {
-            if s.call.owner == call.owner && !s.call.target.is_empty() { let _ = fx.turns.begin_reply_wait(call.owner, s.call.target) }
+            if s.call.owner == call.owner && !s.call.target.is_empty() {
+                let _ = fx.turns.begin_reply_wait(call.owner, s.call.target)
+                waits_on = true
+            }
         }
+        if !waits_on { publish_wait(fx, call.owner, false) }
     }
 }
 
@@ -1404,7 +1426,7 @@ priv fn wait_ms_arg(a: agent.ToolArgsCursor, most: u64) -> u64 fails { agent.Too
 
 /// Blocks until `task_id` has ended, and returns its row with what the caller should know. A task that takes longer goes
 /// on, and its result then arrives like that of any other.
-priv fn wait_for_task(fx: FalqRuntime, job: agent.TurnJob, task_id: str, timeout_ms: u64, over_mcp: bool) -> (store.SubagentRow, str) needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+priv fn wait_for_task(fx: FalqRuntime, job: agent.TurnJob, task_id: str, timeout_ms: u64, over_mcp: bool) -> (store.SubagentRow, str) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     let begun = begin_wait(fx, CallWait { owner: job.thread_id.clone(), target: task_id.clone(), key: task_wait_key(task_id), over_mcp: over_mcp })
     defer { if begun is .Ok(id) { end_wait(fx, id) } }
     if begun is .Ok(id) {

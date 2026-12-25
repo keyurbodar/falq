@@ -306,7 +306,10 @@ priv fn drop_card(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>, turn_id:
 }
 
 priv fn pending_cards(mut s: store.Store, thread_id: str = "") -> Vec<PendingCard> needs { std.sys.Fs } {
-    let rows = s.list_pending_requests(thread_id) ?? []
+    cards_of(s.list_pending_requests(thread_id) ?? [])
+}
+
+priv fn cards_of(rows: Vec<store.PendingRequestRow>) -> Vec<PendingCard> {
     [PendingCard {
         thread_id: r.thread_id.clone(),
         turn_id: r.turn_id.clone(),

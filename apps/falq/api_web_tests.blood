@@ -46,7 +46,7 @@ test "bootstrap answers the store, the harnesses, the commands and where app:eve
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
             FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
             let srv = http.TestServer.new()?
             save_project(f.db, "p", "/repo")?
@@ -81,7 +81,7 @@ test "PATCH threads keeps every field, refuses nonsense, and announces the new r
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
             FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
             let srv = http.TestServer.new()?
             save_thread(f.db, "t", "/repo")?
@@ -135,7 +135,7 @@ test "PATCH and DELETE projects change the store and announce it" {
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
             FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
             let srv = http.TestServer.new()?
             let td = std.r#test.TempDir.with_prefix("falq-web-project")?
@@ -174,7 +174,7 @@ test "diffs run from the first checkpoint to the disk, or to the next turn that 
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
             FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
             let srv = http.TestServer.new()?
             let td = std.r#test.TempDir.with_prefix("falq-web-diff")?
@@ -213,7 +213,7 @@ test "the workspace lists, finds, reads and writes the files of a project" {
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
             FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
             let srv = http.TestServer.new()?
             let td = std.r#test.TempDir.with_prefix("falq-web-files")?
@@ -280,7 +280,7 @@ test "no workspace route leaves the project, through dots, absolute paths or sym
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
             FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
             let srv = http.TestServer.new()?
             let td = std.r#test.TempDir.with_prefix("falq-web-jail")?
@@ -333,7 +333,7 @@ test "raw workspace files are never run by the browser, and are sent again only 
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
             FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
             let srv = http.TestServer.new()?
             let td = std.r#test.TempDir.with_prefix("falq-web-raw")?
@@ -382,7 +382,7 @@ test "git routes stage, unstage, switch, push and pull, and take no option for a
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
             FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
             let srv = http.TestServer.new()?
             let td = std.r#test.TempDir.with_prefix("falq-web-git")?
@@ -457,7 +457,7 @@ test "raw blobs come back byte for byte, may be cached for good, and are never r
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
             FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
             let srv = http.TestServer.new(HTTP_LIMITS)?
             let path = "/api/v1/blobs/raw"
@@ -503,7 +503,7 @@ test "a subscription ends its catch-up with one synchronized frame, also when it
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
             FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
             for n in 1u64..=3u64 { agent.publish_live(f.hub, agent.APP_EVENTS_TOPIC, "e${n}", "{}") }
             let port = WsPort.new()
@@ -568,7 +568,7 @@ test "only the uploads take more than 1 MiB, chunked or not, and the rest is ref
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
             FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
             let srv = http.TestServer.new(HTTP_LIMITS)?
             let big: Vec<u8> = []
@@ -714,7 +714,7 @@ test "the web client reads through the reader pool, and finds harnesses and comm
             FalqOpsApiLive(f.db, f.terms, f.subagents, cell),
             FalqWebApiLive(f.db, f.hub, f.terms, cell), FalqScmApiLive(f.db, f.hub, f.terms, cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
             let srv = http.TestServer.new()?
             let ask = http.TestReq.get("/api/v1/bootstrap").bearer(EDGE_KEY)
@@ -818,7 +818,7 @@ test "a subscription to only what is new misses nothing, however much history wa
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
             FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
             for _ in 0u64..5000u64 { agent.publish_live(f.hub, agent.APP_EVENTS_TOPIC, "e", "{}") }
             let port = WsPort.new()
@@ -868,7 +868,7 @@ test "a thread is named by its first real prompt, renamed when the topic moves, 
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
             FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, FalqEdge(""), WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
             let srv = http.TestServer.new()?
             save_thread(f.db, "t", "/repo", "New Thread")?
@@ -910,7 +910,7 @@ test "the queue of a thread is listed, edited, reordered, deleted and promoted, 
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
             FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, FalqEdge(""), WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
             let srv = http.TestServer.new()?
             save_thread(f.db, "t", "/repo")?
@@ -969,7 +969,7 @@ test "/btw answers and keeps a side question without touching the thread, and a 
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
             FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, FalqEdge(""), WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
             let srv = http.TestServer.new()?
             save_thread(f.db, "t", "/repo")?
@@ -1029,7 +1029,7 @@ test "/context splits the thread's tokens into buckets that add up" {
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
             FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, FalqEdge(""), WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
             let srv = http.TestServer.new()?
             save_thread(f.db, "t", "/repo")?
@@ -1059,7 +1059,7 @@ test "GET /openapi.json answers the document with every route through the edge" 
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
             FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, FalqEdge(""), WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
             let srv = http.TestServer.new()?
             assert srv.get("/openapi.json").status == 401u16
@@ -1093,7 +1093,7 @@ test "a file answers any window of its lines, and a huge one its first lines, wi
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
             FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, FalqEdge("env-1"), WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
             let srv = http.TestServer.new()?
             let td = std.r#test.TempDir.with_prefix("falq-web-lines")?
@@ -1182,7 +1182,7 @@ test "health and bootstrap name the database for good" {
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
             FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, FalqEdge("env-1"), WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
             let srv = http.TestServer.new()?
             let id = srv.call(http.TestReq.get("/api/v1/bootstrap").bearer(EDGE_KEY)).json<BootstrapReply>()?.environment_id

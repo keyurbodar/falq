@@ -259,10 +259,10 @@ test "a pull request is opened, found and checked out from the folder of its rep
         // Asking twice opens nothing twice, and the status of the folder names it.
         std.sys.write_text("${root}/bin/branch.json", "{\"data\":{\"repository\":{\"pullRequests\":{\"nodes\":[${FAKE_NODE}]}}}}")?
         assert create_pr(fx, sent_body("{\"cwd\":\"${repo}\",\"title\":\"x\"}")?)?.contains("\"number\":7") && !asked_gh("${root}/bin")?.any({ l => l.contains("pr create") })
-        let status = describe_git_status(f.db, repo)
-        assert status.pr is .Some(pr) && pr.number == 7i64 && pr.state == "open" && !status.refs_revision.is_empty()
+        let status = describe_git_status(fx, repo)
+        assert status.pr is .Some(pr) && pr.number == 7i64 && pr.state == "open" && !status.status.refs_revision.is_empty()
         assert pr_op(fx, "action", "\"action\":\"merge\"").contains("merged") && refresh_next_pr(fx)
-        assert describe_git_status(f.db, repo).pr is .Some(pr) && pr.state == "merged"
+        assert describe_git_status(fx, repo).pr is .Some(pr) && pr.state == "merged"
 
         let _ = git_in(repo, ["switch", "-q", "main"])?
         let on_main: Result<str, GhError> = try create_pr(fx, sent_body("{\"cwd\":\"${repo}\",\"base_ref\":\"main\"}")?)

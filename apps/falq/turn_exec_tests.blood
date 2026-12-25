@@ -64,7 +64,7 @@ priv fn drain(fx: FalqRuntime) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys
 }
 
 /// A runtime that owns its state, on the database at `path`, or in memory when `path` is empty.
-priv fn test_runtime(path: str, config: store.Config = store.Config { agent: store.AgentConfig { max_subagents: 2u64 } }, config_path: str = "") -> FalqRuntime needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, bsqlite.Error, cache.Error } {
+priv fn test_runtime(path: str, config: store.Config = store.Config { agent: store.AgentConfig { max_subagents: 2u64 } }, config_path: str = "") -> FalqRuntime needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, bsqlite.Error } {
     let db = std.sync.Shared.new_mutex<store.Store>(if path.is_empty() { store.Store.open_memory()? } else { store.Store.open(path)? })
     defer { std.sync.Shared.release_mutex_with<store.Store>(move db) { move s => s.close() } }
     let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new()?)
@@ -889,6 +889,11 @@ test "a replay that no longer matches its journal runs the step again and replac
     }
 }
 
+/// Starts the task that a `delegate_task` call with `args` describes.
+priv fn delegate(fx: FalqRuntime, job: agent.TurnJob, args: str) -> agent.SubagentTaskRecord needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+    start_task(fx, job, parse_task(fx, job, agent.parse_tool_args_object("delegate_task", args)?, fresh_op_id("task"))?)?
+}
+
 test "delegate_task passes on the model, harness, mode and isolation it was given" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
         let cfg = acp_config()
@@ -902,7 +907,7 @@ test "delegate_task passes on the model, harness, mode and isolation it was give
             ("own", ",\"isolation\":\"worktree\",\"model\":\"a/b\",\"interaction_mode\":\"plan\"", "a/b", "", "plan", WORKTREE_MACHINE),
             ("ext", ",\"harness\":\"mock\"", "", "mock", "default", "local"),
         ] {
-            let rec = run_delegate(fx, job, agent.parse_tool_args_object("delegate_task", "{\"task_id\":\"${id}\",\"prompt\":\"x\"${extra}}")?)?
+            let rec = delegate(fx, job, "{\"task_id\":\"${id}\",\"prompt\":\"x\"${extra}}")?
             assert rec.status == "running" && rec.parent_thread_id == "p"
             let .Some(row) = turn_of(fx, "sub:${id}") else {
                 assert false
@@ -917,7 +922,7 @@ test "delegate_task passes on the model, harness, mode and isolation it was give
             "\"interaction_mode\":\"yolo\"",
             "\"harness\":\"nope\"",
         ] {
-            assert (try run_delegate(fx, job, agent.parse_tool_args_object("delegate_task", "{\"task_id\":\"bad\",\"prompt\":\"x\",${extra}}")?)).is_err()
+            assert (try delegate(fx, job, "{\"task_id\":\"bad\",\"prompt\":\"x\",${extra}}")).is_err()
         }
         assert turn_of(fx, "sub:bad") is .None
     }
@@ -1398,7 +1403,7 @@ priv layer MeteredLlm: agent.Llm {
 }
 
 /// Runs `falq ask` for `ask` with a worker beside it, and returns whether it succeeded and what it printed.
-priv fn ask_output(ask: AskRequest) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.SseHub, agent.LiveFanout } fails { std.sys.IoError, bsqlite.Error, cache.Error, std.Malformed } {
+priv fn ask_output(ask: AskRequest) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.SseHub, agent.LiveFanout } fails { std.sys.IoError, bsqlite.Error, std.Malformed } {
     let fx = test_runtime("")?
     defer { FalqRuntime.close(move fx) }
     let cell = fx.to_cell()

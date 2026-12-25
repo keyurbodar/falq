@@ -42,7 +42,7 @@ priv fn fail_routine(
 }
 
 /// Where a routine's Lua watch script reads files: the directory of its thread, else the configured default.
-priv fn routine_cwd(fx: FalqRuntime, r: store.RoutineRow) -> str needs { std.sys.Fs, std.sys.Clock } {
+priv fn routine_cwd(fx: FalqRuntime, r: store.RoutineRow) -> str needs { std.sys.Fs } {
     let local = if load_thread(fx, r.thread_id) is .Some(t) && (t.machine_id.is_empty() || t.machine_id == "local") { t.cwd.clone() } else { "" }
     skill_root(fx, local)
 }
@@ -212,13 +212,13 @@ priv fn watcher_tasks(
 priv fn files_task(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, watch_dir: str, stop: std.sync.Shared<std.sync.Atomic<bool>>, prompts: std.sync.Shared<PromptDiscoveryCache>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc, http.SseHub, agent.LiveFanout } {
     let fx = FalqRuntime.from_cell(cell)
     defer FalqRuntime.close(move fx)
-    run_multi_project_watch_cached(fx.db, watch_dir, fx.hub, stop, prompts, .None, .Some(fx.scm.share()))
+    run_multi_project_watch_cached(fx.db, watch_dir, fx.hub, stop, prompts, .None, .Some(fx.scm.share()), share_readers(fx.readers))
 }
 
 priv fn vcs_task(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, watch_dir: str, stop: std.sync.Shared<std.sync.Atomic<bool>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc, http.SseHub, agent.LiveFanout } {
     let fx = FalqRuntime.from_cell(cell)
     defer FalqRuntime.close(move fx)
-    run_vcs_watch(fx.db, watch_dir, fx.hub, fx.scm, stop)
+    run_vcs_watch(fx, watch_dir, stop)
 }
 
 priv fn worker_pool_tasks(
@@ -305,8 +305,8 @@ pub layer FalqWorker: http.WorkerHandler needs { FalqApi, FalqOpsApi, FalqWebApi
     }
 }
 
-/// Worker handler for `serve_falq`: stacks [[FalqExtApi]] over [[FalqCombinedApp]] so worker-dispatched
-/// extension routes (`GET /api/v1/extensions`, `POST /api/v1/extensions/{id}/reset`) serve rich Track 7 metadata.
+/// Worker handler for `serve_falq`: [[FalqExtApi]] over [[FalqCombinedApp]]. The reactor knows their routes from
+/// [[FalqExtRouteTable]] and [[FalqRouteTable]].
 priv layer FalqServeWorker(
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
     ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
@@ -314,7 +314,7 @@ priv layer FalqServeWorker(
     jwt_secret: str,
 ): http.WorkerHandler needs { FalqApi, FalqOpsApi, FalqWebApi, FalqScmApi, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        provide { FalqCombinedApp, FalqExtApi(cell, ext_host, access_key, jwt_secret, false) } {
+        provide { FalqCombinedApp, FalqExtApi(cell, ext_host, access_key, jwt_secret) } {
             .Reply(http.App.handle(mut req))
         }
     }
@@ -695,8 +695,6 @@ priv fn run_falq(
     defer { std.sync.Shared.release_mutex<UpgradeLedger>(move ledger) }
     let lane = std.sync.Channel.new<UpgradedConn>(MAX_WS_SESSIONS)
     defer { close_lane(move lane) }
-    // Nobody listens yet.
-    if ask is .None { provide { http.SseHub.None, agent.LiveFanout.None } { reset_stale_tunnels(shared, registry, hub) } }
 
     let watch_stop = std.sync.Shared.new_atomic<bool>(false)
     defer { std.sync.Shared.release_atomic<bool>(move watch_stop) }
@@ -713,6 +711,8 @@ priv fn run_falq(
         let config_source = ConfigSource { path: settings.config_path.clone(), home: home_dir.clone(), cwd: std.sys.Env.var("PWD") ?? "." }
         let fx = FalqRuntime.open(shared, hub, subagents, settings.jwt_secret, turn_workers, .Some(move mem_sink), settings.config, settings.db_path, config_source.encode(), home_dir, agent.sanitized_child_env(), settings.vault_key, .Some(telemetry.share()), (std.sys.Env.var("FALQ_TRUST_WORKSPACE_PLUGINS") ?? "") == "1")?
         defer { FalqRuntime.close(move fx) }
+        // Nobody listens yet.
+        if ask is .None { provide { http.SseHub.None, agent.LiveFanout.None } { reset_stale_tunnels(shared, fx.readers, registry, hub) } }
         let cell = fx.to_cell()
         defer { FalqRuntime.close_cell(move cell) }
         let ext_host = fx.ext_host.share()
@@ -858,10 +858,10 @@ priv fn run_falq(
                         FalqTicker(registry, m),
                         FalqRouteTable,
                         FalqEdge(fx.environment_id),
-                        FalqExtApi(cell, ext_host, settings.access_key, settings.jwt_secret, false),
+                        FalqExtRouteTable,
                         http.Exchange.FromApp,
-                        FalqSessionExchange(settings.access_key, settings.jwt_secret, limiter, hub, m, shared),
-                        FalqGateway(settings.access_key, settings.jwt_secret, limiter, m, shared, ledger, lane),
+                        FalqExchange(settings.access_key, settings.jwt_secret, limiter, hub, m, fx.sessions),
+                        FalqGateway(settings.access_key, settings.jwt_secret, limiter, m, shared, fx.sessions, ledger, lane),
                         OAuthCallbackGate(limiter, m),
                         WebAppExchange(web, limiter, m),
                     } {

@@ -1310,9 +1310,7 @@ pub struct GitRichStatus {
     pub files_digest: str = ""
     pub files: Vec<GitRichFileStat> = []
     pub branch_changes: GitBranchChanges = GitBranchChanges {}
-    /// Changes whenever a branch, a tag or a remote branch does, or another branch is checked out. The replies that
-    /// flatten this struct have a `refs_revision` of their own, so its JSON key differs.
-    @std.Json(rename: "status_refs_revision")
+    /// Changes whenever a branch, a tag or a remote branch does, or another branch is checked out.
     pub refs_revision: str = ""
 }
 

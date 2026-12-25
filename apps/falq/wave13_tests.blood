@@ -158,7 +158,7 @@ test "one bootstrap answers what a client needed a request each for, and an olde
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
             FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
             let srv = http.TestServer.new()?
             save_project(f.db, "p", repo)?
@@ -243,7 +243,7 @@ test "a thread without a project works in a folder of its own, which goes with i
             FalqOpsApiLive(f.db, f.terms, f.subagents, cell),
             FalqWebApiLive(f.db, f.hub, f.terms, cell), FalqScmApiLive(f.db, f.hub, f.terms, cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
             let srv = http.TestServer.new()?
             let root = srv.call(ask_post("/api/v1/projects/ensure-scratch", "{}")).json<ScratchReply>()?.scratch_workspace_root

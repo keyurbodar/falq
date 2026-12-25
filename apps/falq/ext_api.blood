@@ -40,12 +40,13 @@ priv const ROUTE_EXT_ERRORS_REPORT: u32 = 9976u32
 priv const ROUTE_EXT_ERRORS_LIST: u32 = 9977u32
 priv const ROUTE_EXT_ERRORS_CLEAR: u32 = 9978u32
 
-/// 7 days in seconds / milliseconds for `falq_session` browser cookies.
-pub const SESSION_TTL_SECS: i64 = 604_800i64
-pub const SESSION_TTL_MS: i64 = 604_800_000i64
 /// Upper bound on an immutable UI asset served from `<data_dir>/ext-dist/`.
 priv const EXT_UI_ASSET_MAX_BYTES: u64 = 16_777_216u64
-priv const EXT_IMMUTABLE_CACHE: str = "public, max-age=31536000, immutable"
+/// Only the browser may keep them: whoever asks must be signed in.
+priv const EXT_IMMUTABLE_CACHE: str = "private, max-age=31536000, immutable"
+/// UI assets kept in memory, and the largest one that is.
+priv const EXT_ASSETS_BYTES: u64 = 33_554_432u64
+priv const EXT_ASSET_KEEP_BYTES: u64 = 4_194_304u64
 
 // ---- shared extension host state ----
 
@@ -58,6 +59,9 @@ pub struct ExtHostState {
     pub epoch: u64 = 0u64
     pub lifecycles: Map<str, durable.PluginLifecycle> = Map.new()
     pub builds: Map<str, agent.ExtBuild> = Map.new()
+    /// Assets served before, by extension, hash and file. A build with other content has another hash.
+    pub assets: Map<str, Vec<u8>> = Map.new()
+    pub assets_bytes: u64 = 0u64
 }
 
 pub fn ExtHostState.new(data_dir: str, secure_cookie: bool = false, bun_override: str = "") -> ExtHostState {
@@ -455,6 +459,11 @@ pub fn apply_extensions_live(
 
 // ---- endpoint handlers ----
 
+/// Whether this server itself serves over TLS.
+priv fn serves_tls(ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>) -> bool {
+    std.sync.Shared.with_mutex<ExtHostState, bool>(ext_host) { mut st => st.secure_cookie }
+}
+
 /// `POST /api/v1/auth/session`: exchanges a valid Bearer/JWT token for an `HttpOnly; SameSite=Strict` cookie.
 priv fn handle_auth_session_create(
     fx: FalqRuntime,
@@ -472,18 +481,10 @@ priv fn handle_auth_session_create(
             return http.Response.error_json(401u16, "unauthorized", "valid bearer token required to create browser session")
         }
     }
-    let created: Result<str, str> = std.sync.Shared.with_mutex<store.Store, Result<str, str>>(fx.db) { mut s =>
-        try {
-            .Ok(s.create_browser_session(now_ms, SESSION_TTL_MS)?)
-        } catch {
-            _ => .Err("failed to create browser session")
-        }
-    }
-    let .Ok(token) = created else {
+    let .Some(token) = fx.sessions.open_session(now_ms) else {
         return http.Response.error_json(500u16, "session_error", "failed to create browser session")
     }
-    let secure = std.sync.Shared.with_mutex<ExtHostState, bool>(ext_host) { mut st => st.secure_cookie }
-    let cookie = "${SESSION_COOKIE_NAME}=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_TTL_SECS}${if secure { "; Secure" } else { "" }}"
+    let cookie = session_cookie(token, SESSION_TTL_SECS, is_over_tls(req, serves_tls(ext_host)))
     http.Response.json(200u16, OkReply { ok: true }).with_added_header("Set-Cookie", cookie)
 }
 
@@ -493,23 +494,26 @@ priv fn handle_auth_session_delete(
     ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
     req: http.Request,
 ) -> http.Response needs { std.sys.Fs } {
-    if request_cookie(req, SESSION_COOKIE_NAME) is .Some(token) {
-        let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
-            s.revoke_browser_session(token) ?? false
-        }
-    }
-    let secure = std.sync.Shared.with_mutex<ExtHostState, bool>(ext_host) { mut st => st.secure_cookie }
-    let clear = "${SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${if secure { "; Secure" } else { "" }}"
-    http.Response.json(200u16, OkReply { ok: true }).with_added_header("Set-Cookie", clear)
+    if request_cookie(req, SESSION_COOKIE_NAME) is .Some(token) { fx.sessions.revoke(token) }
+    http.Response.json(200u16, OkReply { ok: true })
+        .with_added_header("Set-Cookie", session_cookie("", 0i64, is_over_tls(req, serves_tls(ext_host))))
 }
 
-/// `GET /api/v1/extensions`: lists all discovered extensions with UI/theme/lifecycle/conflict/error metadata.
-priv fn handle_ext_list(
+/// How many UI errors each extension reported, for those that did.
+priv fn ext_error_counts(fx: FalqRuntime) -> Map<str, i64> needs { std.sys.Fs } {
+    if fx.readers is .Some(rp) && (try rp.count_ext_ui_errors_by_ext()) is .Ok(counts) { return counts }
+    std.sync.Shared.with_mutex<store.Store, Map<str, i64>>(fx.db) { mut s => s.count_ext_ui_errors_by_ext() ?? Map.new() }
+}
+
+/// What `GET /api/v1/extensions` answers and the bootstrap carries: all discovered extensions with UI, theme, lifecycle,
+/// conflict and error metadata.
+priv fn build_extensions_json(
     fx: FalqRuntime,
     ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+) -> str needs { std.sys.Fs, std.sys.Clock } {
     let installed = installed_extensions(fx, "")
-    let enabled = enabled_extensions(installed.view_of(), stored_plugins(fx.db).view_of())
+    let enabled = enabled_extensions(installed.view_of(), decode_plugins(stored_plugin_rows(fx)).view_of())
+    let error_counts = ext_error_counts(fx)
     let tool_conflicts = agent.apply_extension_tool_overrides(agent.builtin_tool_specs().view_of(), enabled.view_of()).conflicts
     let cfg = fx.current_config()
     let token_report = agent.resolve_token_conflicts(installed.view_of(), cfg.ui.tokens)
@@ -542,9 +546,6 @@ priv fn handle_ext_list(
                 ext_has_style_on_disk(data_dir, e.id, h)
             }
             (p_str, h, lg, css)
-        }
-        let err_count = std.sync.Shared.with_mutex<store.Store, u64>(fx.db) { mut s =>
-            (s.list_ext_ui_errors(e.id, store.EXT_UI_ERRORS_KEPT) ?? []).len()
         }
         let ext_conflicts = [c.clone() for c in token_report.conflicts if c.winner == e.id || c.loser == e.id]
         w.begin_object()
@@ -584,12 +585,17 @@ priv fn handle_ext_list(
         }
         w.key("token_conflicts")
         w.value(ext_conflicts)
-        w.field_u64("error_count", err_count)
+        // How its hooks fare; none until a `lua` extension has run. A script's error can quote its settings or what it read.
+        if fx.lua_plugins.health(e.id) is .Some(h) {
+            w.key("health")
+            w.value(agent.LuaPluginHealth { last_error: redact(fx, h.last_error), ..h.clone() })
+        }
+        w.field_i64("error_count", error_counts.get_cloned(e.id) ?? 0i64)
         w.end_object()
     }
     w.end_array()
     w.end_object()
-    json_raw_response(200u16, w.finish())
+    w.finish()
 }
 
 /// `POST /api/v1/extensions/apply`: builds enabled UI/theme extensions and broadcasts `extensions_reloaded`.
@@ -690,9 +696,11 @@ priv fn handle_ext_ui_asset(
     let .Some(content_type) = ext_asset_content_type(file) else {
         return http.Response.error_json(404u16, "not_found", "unsupported extension asset type")
     }
-    let data_dir = std.sync.Shared.with_mutex<ExtHostState, str>(ext_host) { mut st =>
-        if st.data_dir.is_empty() { default_ext_data_dir(fx.home_dir) } else { st.data_dir.clone() }
+    let key = "${id}/${hash}/${file}"
+    let (data_dir, held) = std.sync.Shared.with_mutex<ExtHostState, (str, Option<Vec<u8>>)>(ext_host) { mut st =>
+        (if st.data_dir.is_empty() { default_ext_data_dir(fx.home_dir) } else { st.data_dir.clone() }, st.assets.get_cloned(key))
     }
+    if move held is .Some(data) { return ext_asset_reply(req, content_type, move data) }
     let .Some(dist_dir) = agent.ext_dist_dir(data_dir, id, hash) else {
         return http.Response.error_json(400u16, "invalid_hash", "invalid extension bundle hash")
     }
@@ -722,14 +730,26 @@ priv fn handle_ext_ui_asset(
     let bytes = std.sys.Fs.read_regular_bounded_nofollow(real_file, EXT_UI_ASSET_MAX_BYTES) catch {
         std.sys.IoError { .. } => return http.Response.error_json(404u16, "not_found", "extension asset unreadable")
     }
-    let body: http.Body = if req.method() == .Head {
-        .Empty
-    } else {
-        .Bytes(bytes.into_vec())
+    let data = bytes.into_vec()
+    if data.len() <= EXT_ASSET_KEEP_BYTES {
+        std.sync.Shared.with_mutex<ExtHostState, ()>(ext_host) { mut st =>
+            if st.assets.contains(key) { return }
+            if st.assets_bytes + data.len() > EXT_ASSETS_BYTES {
+                st.assets.clear()
+                st.assets_bytes = 0u64
+            }
+            st.assets_bytes += data.len()
+            st.assets.insert(key.clone(), data.clone())
+        }
     }
+    ext_asset_reply(req, content_type, move data)
+}
+
+priv fn ext_asset_reply(req: http.Request, content_type: str, move data: Vec<u8>) -> http.Response {
+    let body: http.Body = if req.method() == .Head { sized_empty(data.len()) } else { .Bytes(move data) }
     let res = http.Response {
         status: 200u16,
-        content_type: content_type,
+        content_type: content_type.clone(),
         headers: "",
         body: move body,
     }
@@ -1100,77 +1120,66 @@ priv fn handle_ext_errors_clear(fx: FalqRuntime, id: str) -> http.Response needs
     json_raw_response(200u16, "{\"ok\":true,\"cleared\":${cleared}}")
 }
 
-/// Matches `POST /api/v1/extensions/{id}/reset` when stacked above `FalqCombinedApp` (which also registers that route).
-priv fn match_reset_path(path: str) -> Option<str> {
-    let prefix = "/api/v1/extensions/"
-    let suffix = "/reset"
-    if !path.starts_with(prefix) || !path.ends_with(suffix) || path.len() <= prefix.len() + suffix.len() {
-        return .None
-    }
-    let mid = path[prefix.len()..path.len() - suffix.len()].clone()
-    if mid.contains("/") { .None } else { .Some(decode_path_segment(mid)) }
-}
-
 // ---- mountable HTTP layer ----
 
-/// Self-contained HTTP layer for all Track 7 extension endpoints.
-/// Stack above `FalqCombinedApp` (with `standalone: false`) under `http.Exchange.FromApp` + `FalqExchange` + `StoreBrowserSessionAuth`.
-/// Set `standalone: true` when mounting without `FalqCombinedApp` (e.g., in focused tests).
+/// Adds every route of [[FalqExtApi]], whose bodies go where `plan` says.
+priv fn register_ext_routes(mut b: http.RouterBuilder, plan: http.BodyPlan) fails { http.RouteConflict } {
+    let policy = http.RoutePolicy { body_plan: plan }
+    b.add(.Post, "/api/v1/auth/session", ROUTE_EXT_AUTH_CREATE, policy)?
+    b.add(.Delete, "/api/v1/auth/session", ROUTE_EXT_AUTH_DELETE, policy)?
+    b.add(.Get, "/api/v1/extensions", ROUTE_EXT_LIST, policy)?
+    b.add(.Post, "/api/v1/extensions/{id}/reset", ROUTE_EXT_RESET, policy)?
+    b.add(.Post, "/api/v1/extensions/apply", ROUTE_EXT_APPLY, policy)?
+    b.add(.Post, "/api/v1/extensions/{id}/enable", ROUTE_EXT_ENABLE, policy)?
+    b.add(.Post, "/api/v1/extensions/{id}/disable", ROUTE_EXT_DISABLE, policy)?
+    b.add(.Get, "/extensions/ui/{id}/{hash}/{file}", ROUTE_EXT_UI_ASSET, policy)?
+    b.add(.Post, "/api/v1/extensions/{id}/rpc", ROUTE_EXT_RPC, policy)?
+    b.add(.Get, "/api/v1/extensions/{id}/http/*rest", ROUTE_EXT_HTTP_GET, policy)?
+    b.add(.Post, "/api/v1/extensions/{id}/http/*rest", ROUTE_EXT_HTTP_POST, policy)?
+    b.add(.Put, "/api/v1/extensions/{id}/http/*rest", ROUTE_EXT_HTTP_PUT, policy)?
+    b.add(.Patch, "/api/v1/extensions/{id}/http/*rest", ROUTE_EXT_HTTP_PATCH, policy)?
+    b.add(.Delete, "/api/v1/extensions/{id}/http/*rest", ROUTE_EXT_HTTP_DELETE, policy)?
+    b.add(.Get, "/api/v1/extensions/{id}/http", ROUTE_EXT_HTTP_ROOT_GET, policy)?
+    b.add(.Post, "/api/v1/extensions/{id}/http", ROUTE_EXT_HTTP_ROOT_POST, policy)?
+    b.add(.Put, "/api/v1/extensions/{id}/http", ROUTE_EXT_HTTP_ROOT_PUT, policy)?
+    b.add(.Patch, "/api/v1/extensions/{id}/http", ROUTE_EXT_HTTP_ROOT_PATCH, policy)?
+    b.add(.Delete, "/api/v1/extensions/{id}/http", ROUTE_EXT_HTTP_ROOT_DELETE, policy)?
+    b.add(.Get, "/api/v1/extensions/{id}/kv", ROUTE_EXT_KV_LIST, policy)?
+    b.add(.Get, "/api/v1/extensions/{id}/kv/{key}", ROUTE_EXT_KV_GET, policy)?
+    b.add(.Put, "/api/v1/extensions/{id}/kv/{key}", ROUTE_EXT_KV_PUT, policy)?
+    b.add(.Delete, "/api/v1/extensions/{id}/kv/{key}", ROUTE_EXT_KV_DELETE, policy)?
+    b.add(.Get, "/api/v1/extensions/{id}/marks/{kind}/{entity}", ROUTE_EXT_MARKS_GET, policy)?
+    b.add(.Put, "/api/v1/extensions/{id}/marks/{kind}/{entity}/{name}", ROUTE_EXT_MARKS_PUT, policy)?
+    b.add(.Delete, "/api/v1/extensions/{id}/marks/{kind}/{entity}/{name}", ROUTE_EXT_MARKS_DELETE, policy)?
+    b.add(.Post, "/api/v1/extensions/errors", ROUTE_EXT_ERRORS_REPORT, policy)?
+    b.add(.Get, "/api/v1/extensions/errors", ROUTE_EXT_ERRORS_LIST, policy)?
+    b.add(.Delete, "/api/v1/extensions/{id}/errors", ROUTE_EXT_ERRORS_CLEAR, policy)?
+}
+
+/// The routes of [[FalqExtApi]] without their handlers, for the reactor, which hands each to a worker.
+pub layer FalqExtRouteTable: http.App needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+        register_ext_routes(mut b, .Worker)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response { http.App.handle(mut req) }
+}
+
+/// Answers the extension and session endpoints, and passes everything else to the app below. A bootstrap that a token
+/// asked for also gets the browser its session cookie, so that no later request needs the token.
 pub layer FalqExtApi(
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
     ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
     access_key: str,
     jwt_secret: str,
-    standalone: bool,
 ): http.App needs { http.App, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
-        let wpol = http.RoutePolicy { body_plan: if standalone { .Buffer } else { .Worker } }
-        b.add(.Post, "/api/v1/auth/session", ROUTE_EXT_AUTH_CREATE, wpol)?
-        b.add(.Delete, "/api/v1/auth/session", ROUTE_EXT_AUTH_DELETE, wpol)?
-        if standalone {
-            b.add(.Get, "/api/v1/extensions", ROUTE_EXT_LIST)?
-            b.add(.Post, "/api/v1/extensions/{id}/reset", ROUTE_EXT_RESET)?
-        }
-        b.add(.Post, "/api/v1/extensions/apply", ROUTE_EXT_APPLY, wpol)?
-        b.add(.Post, "/api/v1/extensions/{id}/enable", ROUTE_EXT_ENABLE, wpol)?
-        b.add(.Post, "/api/v1/extensions/{id}/disable", ROUTE_EXT_DISABLE, wpol)?
-        b.add(.Get, "/extensions/ui/{id}/{hash}/{file}", ROUTE_EXT_UI_ASSET, wpol)?
-        b.add(.Post, "/api/v1/extensions/{id}/rpc", ROUTE_EXT_RPC, wpol)?
-        b.add(.Get, "/api/v1/extensions/{id}/http/*rest", ROUTE_EXT_HTTP_GET, wpol)?
-        b.add(.Post, "/api/v1/extensions/{id}/http/*rest", ROUTE_EXT_HTTP_POST, wpol)?
-        b.add(.Put, "/api/v1/extensions/{id}/http/*rest", ROUTE_EXT_HTTP_PUT, wpol)?
-        b.add(.Patch, "/api/v1/extensions/{id}/http/*rest", ROUTE_EXT_HTTP_PATCH, wpol)?
-        b.add(.Delete, "/api/v1/extensions/{id}/http/*rest", ROUTE_EXT_HTTP_DELETE, wpol)?
-        b.add(.Get, "/api/v1/extensions/{id}/http", ROUTE_EXT_HTTP_ROOT_GET, wpol)?
-        b.add(.Post, "/api/v1/extensions/{id}/http", ROUTE_EXT_HTTP_ROOT_POST, wpol)?
-        b.add(.Put, "/api/v1/extensions/{id}/http", ROUTE_EXT_HTTP_ROOT_PUT, wpol)?
-        b.add(.Patch, "/api/v1/extensions/{id}/http", ROUTE_EXT_HTTP_ROOT_PATCH, wpol)?
-        b.add(.Delete, "/api/v1/extensions/{id}/http", ROUTE_EXT_HTTP_ROOT_DELETE, wpol)?
-        b.add(.Get, "/api/v1/extensions/{id}/kv", ROUTE_EXT_KV_LIST, wpol)?
-        b.add(.Get, "/api/v1/extensions/{id}/kv/{key}", ROUTE_EXT_KV_GET, wpol)?
-        b.add(.Put, "/api/v1/extensions/{id}/kv/{key}", ROUTE_EXT_KV_PUT, wpol)?
-        b.add(.Delete, "/api/v1/extensions/{id}/kv/{key}", ROUTE_EXT_KV_DELETE, wpol)?
-        b.add(.Get, "/api/v1/extensions/{id}/marks/{kind}/{entity}", ROUTE_EXT_MARKS_GET, wpol)?
-        b.add(.Put, "/api/v1/extensions/{id}/marks/{kind}/{entity}/{name}", ROUTE_EXT_MARKS_PUT, wpol)?
-        b.add(.Delete, "/api/v1/extensions/{id}/marks/{kind}/{entity}/{name}", ROUTE_EXT_MARKS_DELETE, wpol)?
-        b.add(.Post, "/api/v1/extensions/errors", ROUTE_EXT_ERRORS_REPORT, wpol)?
-        b.add(.Get, "/api/v1/extensions/errors", ROUTE_EXT_ERRORS_LIST, wpol)?
-        b.add(.Delete, "/api/v1/extensions/{id}/errors", ROUTE_EXT_ERRORS_CLEAR, wpol)?
+        register_ext_routes(mut b, .Buffer)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        let path_str = std.text.from_utf8_slice(req.path()) ?? ""
-        if (req.method() == .Get || req.method() == .Head) && path_str == "/api/v1/extensions" {
-            let fx = FalqRuntime.from_cell(cell)
-            defer FalqRuntime.close(move fx)
-            return handle_ext_list(fx, ext_host)
-        }
-        if req.method() == .Post && match_reset_path(path_str) is .Some(reset_id) {
-            let fx = FalqRuntime.from_cell(cell)
-            defer FalqRuntime.close(move fx)
-            return handle_ext_reset(fx, ext_host, reset_id)
-        }
         match req.route_id {
             ROUTE_EXT_AUTH_CREATE => {
                 let fx = FalqRuntime.from_cell(cell)
@@ -1185,7 +1194,7 @@ pub layer FalqExtApi(
             ROUTE_EXT_LIST => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
-                handle_ext_list(fx, ext_host)
+                json_raw_response(200u16, build_extensions_json(fx, ext_host))
             }
             ROUTE_EXT_APPLY => {
                 let fx = FalqRuntime.from_cell(cell)
@@ -1299,7 +1308,14 @@ pub layer FalqExtApi(
                 defer FalqRuntime.close(move fx)
                 handle_ext_errors_clear(fx, decode_path_segment(req.param(0u64) ?? ""))
             }
-            _ => http.App.handle(mut req)
+            _ => {
+                let is_bootstrap = req.method() == .Get && std.bytes.eq(req.path(), "/api/v1/bootstrap")
+                let res = http.App.handle(mut req)
+                if !is_bootstrap { return res }
+                let fx = FalqRuntime.from_cell(cell)
+                defer FalqRuntime.close(move fx)
+                with_session_cookie(fx.sessions, req, move res, access_key, jwt_secret, serves_tls(ext_host))
+            }
         }
     }
 }

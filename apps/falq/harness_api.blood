@@ -385,7 +385,7 @@ priv fn probe_harness(fx: FalqRuntime, id: str, body: HarnessProbeRequest) -> Ha
             .Err(e) => row.error = redact(fx, e.message)
         }
     } else {
-        row.ok = installed_harnesses(fx).any({ p => p.id == id && p.installed })
+        row.ok = look_for_harnesses(fx).any({ p => p.id == id && p.installed })
         if row.ok {
             let live_models: Vec<agent.CatalogModel> = provide { RuntimeProcessTracker(fx.processes, fx.children, "probe:${id}") } {
                 if h.driver == "claude-stream-json" || h.driver == "claude-stream" {
@@ -445,7 +445,7 @@ priv fn probe_installed_harnesses_boot(
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
     let fx = FalqRuntime.from_cell(cell)
     defer FalqRuntime.close(move fx)
-    for h in installed_harnesses(fx) {
+    for h in look_for_harnesses(fx) {
         if is_stopped(stop) {
             return
         }

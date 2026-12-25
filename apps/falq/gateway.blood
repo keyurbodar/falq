@@ -130,14 +130,14 @@ priv fn terminal_protocol(req: http.Request) -> str {
     if offered_protocols(req).contains(WS_PROTOCOL) { WS_PROTOCOL } else { bearer_protocol(req) }
 }
 
-/// Terminal sockets take the API credentials. Browsers cannot set headers on a WebSocket, so the
+/// Terminal sockets take the API credentials, a session cookie among them. Browsers cannot set headers on a WebSocket, so the
 /// token may also arrive as a [[bearer_protocol]], never in the URL, which ends up in logs. Node
 /// tokens are refused: a node must not get a shell here.
-priv fn terminal_authorized(req: http.Request, access_key: str, jwt_secret: str, now_sec: i64) -> bool {
-    if access_key.is_empty() {
+priv fn terminal_authorized(req: http.Request, access_key: str, jwt_secret: str, sessions: SessionVerifier, now_ms: i64) -> bool needs { std.sys.Fs } {
+    if access_key.is_empty() || token_authorizes(upgrade_token(req), access_key, jwt_secret, now_ms / 1000i64) {
         return true
     }
-    token_authorizes(upgrade_token(req), access_key, jwt_secret, now_sec)
+    request_cookie(req, SESSION_COOKIE_NAME) is .Some(cookie) && sessions.is_valid(cookie, now_ms)
 }
 
 /// The token of an upgrade request, from its headers or else its [[bearer_protocol]].
@@ -177,6 +177,7 @@ pub layer FalqGateway(
     limiter: ClientLimiter,
     m: FalqMetrics,
     db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    sessions: SessionVerifier,
     ledger: std.sync.Shared<std.sync.Mutex<UpgradeLedger>>,
     lane: std.sync.Channel<UpgradedConn>,
 ): http.Exchange needs { http.Exchange, std.sys.Clock, std.sys.Net, std.sys.Fs } {
@@ -198,7 +199,8 @@ pub layer FalqGateway(
             return http.Exchange.handle(meta, mut req, body)
         }
         m.requests.inc()
-        let now_sec = std.sys.Clock.wall().ns / 1000000000i64
+        let now_ms = wall_ms()
+        let now_sec = now_ms / 1000i64
         if !within_rate(limiter, m, limiter.client_key(req, upgrade_token(req), access_key, jwt_secret, now_sec)) {
             return .Reply(http.Response.error_json(429u16, "rate_limited", "too many requests"))
         }
@@ -220,7 +222,7 @@ pub layer FalqGateway(
                 }
             }
         } else {
-            if !terminal_authorized(req, access_key, jwt_secret, now_sec) {
+            if !terminal_authorized(req, access_key, jwt_secret, sessions, now_ms) {
                 m.auth_rejected.inc()
                 return .Reply(http.Response.error_json(401u16, "unauthorized", "invalid or missing bearer token"))
             }

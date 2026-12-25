@@ -457,8 +457,6 @@ pub struct GitStatusReply {
     pub error: str = ""
     @std.Json(flatten: true)
     pub status: store.GitRichStatus
-    /// Changes whenever a branch does.
-    pub refs_revision: str = ""
     /// The pull request of the branch, as far as it is known.
     @std.Json(omit_empty: true)
     pub pr: Option<GitPrWire> = .None
@@ -600,46 +598,6 @@ pub struct McpOAuthStartReply {
     pub authorize_url: str = ""
     pub state: str = ""
     pub error: str = ""
-}
-
-/// An extension as a client may see it. Settings may hold tokens, so only whether there are any is told.
-@derive(std.Json)
-pub struct ExtensionView {
-    pub id: str
-    pub name: str
-    pub version: str
-    /// `lua` or `command`.
-    pub kind: str
-    pub enabled: bool
-    pub default_off: bool
-    /// `open` or `closed`.
-    pub fail_mode: str
-    /// `user`, `config` or `workspace`.
-    pub source: str
-    pub path: str
-    /// The id of the pack it belongs to, if any.
-    pub pack: str = ""
-    /// `<source>:<path>` of the extension of the same id that this one hides, if any.
-    pub shadowed_from: str = ""
-    pub hooks: Vec<str> = []
-    /// The names of its own tools.
-    pub tools: Vec<str> = []
-    pub commands: Vec<agent.CommandInfo> = []
-    pub r#requires: Vec<str> = []
-    pub provides: Vec<str> = []
-    pub disable_tools: Vec<str> = []
-    pub overrides_tool: Map<str, str> = Map.new()
-    pub has_settings: bool = false
-    /// How its hooks fare; none until a `lua` extension has run.
-    pub health: Option<agent.LuaPluginHealth> = .None
-}
-
-@derive(std.Json)
-pub struct ExtensionsListReply {
-    /// In load order, disabled ones included.
-    pub extensions: Vec<ExtensionView>
-    /// Which extensions keep others from replacing a built-in tool.
-    pub conflicts: Vec<str>
 }
 
 @derive(Copy, std.Json)

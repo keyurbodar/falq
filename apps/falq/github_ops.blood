@@ -252,7 +252,7 @@ priv fn create_pr(fx: FalqRuntime, body: std.json.Value) -> str needs { std.sys.
     let base = sent_str(body, "baseRef")
     if base.starts_with("origin/") { base = base[7u64..base.len()].clone() }
     if head.is_empty() { fail GhError { reason: "invalid", detail: "no branch is checked out in '${cwd}'" } }
-    let status = store.git_rich_status(cwd)
+    let status = fx.git_status.rich_status(cwd, false)
     if head == base || (base.is_empty() && status.is_default_ref) { fail GhError { reason: "invalid", detail: "'${head}' is the branch to merge into; make another for the changes" } }
     if !base.is_empty() && !is_ref_name(base) { fail GhError { reason: "invalid", detail: "invalid branch name '${base}'" } }
     let pushed = push_branch(fx, GitPushRequest { cwd: cwd.clone(), branch: head.clone(), set_upstream: true })

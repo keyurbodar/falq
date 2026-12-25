@@ -53,7 +53,7 @@ priv fn last_turn_meta(fx: FalqRuntime, thread_id: str, turn_id: str) -> Option<
 
 /// Decides how `job` runs. What the thread is set to does not tell what ran last: a client may change it between turns, and
 /// only external harnesses are written back to it.
-priv fn plan_turn_route(fx: FalqRuntime, job: agent.TurnJob) -> TurnRoute needs { std.sys.Fs, std.sys.Clock } {
+priv fn plan_turn_route(fx: FalqRuntime, job: agent.TurnJob) -> TurnRoute needs { std.sys.Fs } {
     let o = job.options.clone()
     let cfg = fx.current_config()
     let own = load_thread(fx, job.thread_id)

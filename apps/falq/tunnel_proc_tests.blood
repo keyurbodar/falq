@@ -2,6 +2,20 @@
 /// processes behind an in-process node that speaks the same frames as `falq-node`.
 namespace falq
 
+/// Queues `data` for the stdin of the remote process on `stream_id`.
+priv fn write_remote_proc(mut r: TunnelRegistry, machine_id: str, stream_id: u64, data: [u8]) -> bool {
+    r.send_to_proc(machine_id, stream_id, .ProcStdin { data: data.to_vec() })
+}
+
+/// Closes the stdin of the remote process on `stream_id`, once what was written before has gone in.
+priv fn close_remote_proc_stdin(mut r: TunnelRegistry, machine_id: str, stream_id: u64) -> bool {
+    r.send_to_proc(machine_id, stream_id, .ProcEof)
+}
+
+priv fn TunnelRegistry.send_to_proc(mut r: TunnelRegistry, machine_id: str, stream_id: u64, msg: realtime.TunnelMsg) -> bool {
+    r.with_node<bool>(machine_id, { mut h => h.procs.contains(stream_id) && h.mux.can_send_data(stream_id) && h.send(stream_id, msg) }) ?? false
+}
+
 priv const PROC_MACHINE: str = "vps-proc"
 
 priv fn proc_round_trip(stream_id: u64, msg: realtime.TunnelMsg) -> bool fails { realtime.TunnelWireError } {

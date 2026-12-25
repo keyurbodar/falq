@@ -68,50 +68,52 @@ test "a scan reports each state of a repository once, and an edit of a file that
     provide { std.sys.Host } {
         let td = std.r#test.TempDir.with_prefix("falq-vcs-print")?
         defer { td.close() ?? () }
+        let cache = store.GitStatusCache.new()
+        defer { store.GitStatusCache.close(move cache) }
         let plain = "${td.path()}/plain"
         std.sys.Fs.make_dir_all(plain)?
-        assert vcs_status_fingerprint(plain) is .None
+        assert vcs_status_fingerprint(cache, plain) is .None
         let dir = "${td.path()}/repo"
         seed_repo(dir)?
         let first = git_in(dir, ["rev-parse", "HEAD"])?
-        let start = vcs_status_fingerprint(dir) ?? ""
+        let start = vcs_status_fingerprint(cache, dir) ?? ""
         assert start.starts_with("main|${first}|")
 
         let root = VcsRoot { cwd: dir.clone(), project_id: "p", last: start }
-        assert scan_vcs_root(mut root) is .None
+        assert scan_vcs_root(cache, mut root) is .None
 
         let _ = git_in(dir, ["switch", "-q", "-c", "topic/x"])?
-        assert scan_vcs_root(mut root) is .Some(moved) && moved.project_id == "p" && moved.cwd == dir
-            && moved.status.branch == "topic/x" && moved.status.head_oid == first && moved.status.changed_files == 0u64 && moved.refs_revision != ""
-        assert scan_vcs_root(mut root) is .None
+        assert scan_vcs_root(cache, mut root) is .Some(moved) && moved.project_id == "p" && moved.cwd == dir
+            && moved.status.branch == "topic/x" && moved.status.head_oid == first && moved.status.changed_files == 0u64 && moved.status.refs_revision != ""
+        assert scan_vcs_root(cache, mut root) is .None
 
         std.sys.write_text("${dir}/a.txt", "one\ntwo\n")?
-        assert scan_vcs_root(mut root) is .Some(dirty) && dirty.status.changed_files == 1u64 && dirty.status.insertions == 1u64 && dirty.status.files[0].path == "a.txt"
+        assert scan_vcs_root(cache, mut root) is .Some(dirty) && dirty.status.changed_files == 1u64 && dirty.status.insertions == 1u64 && dirty.status.files[0].path == "a.txt"
         std.sys.write_text("${dir}/a.txt", "one\ntwo\nthree\n")?
-        assert scan_vcs_root(mut root) is .Some(again) && again.status.changed_files == 1u64 && again.status.insertions == 2u64
-        assert scan_vcs_root(mut root) is .None
+        assert scan_vcs_root(cache, mut root) is .Some(again) && again.status.changed_files == 1u64 && again.status.insertions == 2u64
+        assert scan_vcs_root(cache, mut root) is .None
 
         let _ = git_in(dir, ["stash", "-q"])?
-        assert scan_vcs_root(mut root) is .Some(put) && put.status.stash_count == 1u64 && put.status.changed_files == 0u64
+        assert scan_vcs_root(cache, mut root) is .Some(put) && put.status.stash_count == 1u64 && put.status.changed_files == 0u64
         let _ = git_in(dir, ["stash", "pop", "-q"])?
-        assert scan_vcs_root(mut root) is .Some(popped) && popped.status.stash_count == 0u64
+        assert scan_vcs_root(cache, mut root) is .Some(popped) && popped.status.stash_count == 0u64
         let _ = git_in(dir, ["commit", "-q", "-a", "-m", "second"])?
         let second = git_in(dir, ["rev-parse", "HEAD"])?
-        assert scan_vcs_root(mut root) is .Some(done) && done.status.head_oid == second && done.status.changed_files == 0u64
+        assert scan_vcs_root(cache, mut root) is .Some(done) && done.status.head_oid == second && done.status.changed_files == 0u64
         // A branch made elsewhere is news to whoever lists them.
         let _ = git_in(dir, ["branch", "other"])?
-        assert scan_vcs_root(mut root) is .Some(_)
-        assert scan_vcs_root(mut root) is .None
+        assert scan_vcs_root(cache, mut root) is .Some(_)
+        assert scan_vcs_root(cache, mut root) is .None
 
         // An unreadable repository is not a missing one, and is not tried forever.
         std.sys.Fs.rename("${dir}/.git/HEAD", "${dir}/.git/HEAD.gone")?
         mark_vcs_changed(mut root)
         for i in 1u64..=VCS_MAX_RETRIES {
-            assert scan_vcs_root(mut root) is .None && root.dirty == (i < VCS_MAX_RETRIES)
+            assert scan_vcs_root(cache, mut root) is .None && root.dirty == (i < VCS_MAX_RETRIES)
         }
         std.sys.Fs.remove_tree("${dir}/.git")?
-        assert scan_vcs_root(mut root) == .Some(VcsStatusEvent { project_id: "p", cwd: dir.clone(), status: store.GitRichStatus {} })
-        assert scan_vcs_root(mut root) is .None
+        assert scan_vcs_root(cache, mut root) == .Some(VcsStatusEvent { project_id: "p", cwd: dir.clone(), status: store.GitRichStatus {} })
+        assert scan_vcs_root(cache, mut root) is .None
         let bare = std.json.encode(VcsStatusEvent { project_id: "p", cwd: "/w", status: store.GitRichStatus {} })
         assert bare.starts_with("{\"type\":\"vcs_status_changed\",\"project_id\":\"p\",\"cwd\":\"/w\",\"is_repo\":false,") && !bare.contains("\"pr\"")
         let with_pr = std.json.encode(VcsStatusEvent { project_id: "p", cwd: "/w", status: store.GitRichStatus {}, pr: .Some(GitPrWire { number: 7i64, title: "T", url: "u", base_ref: "main", head_ref: "x", state: "open" }) })
@@ -153,15 +155,15 @@ test "the workspaces followed are the projects, their worktrees and the folders 
         std.sys.Fs.make_dir_all("${repo}/src")?
         std.sys.Fs.make_dir_all("${top}/own")?
         let _ = git_in(repo, ["worktree", "add", "-q", "-b", "side", "${top}/wt"])?
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
-        save_project(shared, "repo", repo)?
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        save_project(fx.db, "repo", repo)?
         for (id, dir, archived) in [("a", repo.clone(), false), ("b", "${repo}/src", false), ("c", "${top}/wt", false), ("d", "${top}/own", false), ("e", "${top}/gone", false), ("f", top.clone(), true)] {
             let row = store.ThreadRow { id: id.clone(), title: id.clone(), model: "m", harness: "", machine_id: "local", interaction_mode: "build", runtime_mode: "", status: "idle", brief: "", provider_session_ids_json: "{}", created_at: 1i64, updated_at: 1i64, cwd: dir.clone(), archived: archived }
-            let saved: Result<(), bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(shared) { mut s => try s.upsert_thread(row) }
+            let saved: Result<(), bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s => try s.upsert_thread(row) }
             saved?
         }
-        let (dirs, projects) = vcs_workspaces(shared, "")
+        let (dirs, projects) = vcs_workspaces(fx, "")
         assert projects == 1u64 && dirs[0] == (repo.clone(), "repo") && dirs.len() == 3u64
         assert dirs.any({ d => d.0 == "${top}/wt" && d.1 == "repo" }) && dirs.any({ d => d.0 == "${top}/own" && d.1 == "" })
     }
@@ -195,13 +197,13 @@ test "run_vcs_watch pushes vcs_status_changed for outside git commands and edits
         seed_repo(repo)?
         let _ = git_in(repo, ["worktree", "add", "-q", "-b", "side", wt.clone()])?
         std.sys.Fs.make_dir_all(plain)?
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
-        save_project(shared, "repo", repo)?
-        save_project(shared, "wt", wt)?
-        save_project(shared, "plain", plain)?
-        let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("w-vcs")?)
-        defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        save_project(fx.db, "repo", repo)?
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        save_project(fx.db, "wt", wt)?
+        save_project(fx.db, "plain", plain)?
         let stop = std.sync.Shared.new_atomic<bool>(false)
         defer { std.sync.Shared.release_atomic<bool>(move stop) }
         let cache = PromptDiscoveryCache.new()
@@ -209,32 +211,30 @@ test "run_vcs_watch pushes vcs_status_changed for outside git commands and edits
         let ready = std.sync.Shared.new_atomic<bool>(false)
         defer { std.sync.Shared.release_atomic<bool>(move ready) }
 
-        let scm = std.sync.Shared.new_mutex<ScmState>(ScmState {})
-        defer { std.sync.Shared.release_mutex<ScmState>(move scm) }
         let files_ready = std.sync.Shared.new_atomic<bool>(false)
         defer { std.sync.Shared.release_atomic<bool>(move files_ready) }
 
         let (start, switched, edited, committed, side, born, reborn, last) = scope {
-            let t_files = fork { run_multi_project_watch_cached(shared, "", hub, stop, cache, .Some(files_ready.share()), .Some(scm.share())) }
-            let t = fork { run_vcs_watch(shared, "", hub, scm, stop, .Some(ready.share())) }
+            let t_files = fork { watch_files_of(cell, stop, cache, .Some(files_ready.share())) }
+            let t = fork { watch_vcs_of(cell, stop, .Some(ready.share())) }
             // The status at the start is no change.
-            let start = await_ready(files_ready) && await_ready(ready) && vcs_events(hub, agent.APP_EVENTS_TOPIC).is_empty()
-            let switched = (try git_in(repo, ["switch", "-q", "-c", "topic"])).is_ok() && await_vcs(hub, "workspace:repo", "\"branch\":\"topic\"")
-            let edited = put_text("${repo}/a.txt", "edited\n") && await_vcs(hub, "workspace:repo", "\"insertions\":1,\"deletions\":1,\"files_digest\"")
-                && put_text("${repo}/a.txt", "edited\nagain\n") && await_vcs(hub, "workspace:repo", "\"insertions\":2,\"deletions\":1,\"files_digest\"")
+            let start = await_ready(files_ready) && await_ready(ready) && vcs_events(fx.hub, agent.APP_EVENTS_TOPIC).is_empty()
+            let switched = (try git_in(repo, ["switch", "-q", "-c", "topic"])).is_ok() && await_vcs(fx.hub, "workspace:repo", "\"branch\":\"topic\"")
+            let edited = put_text("${repo}/a.txt", "edited\n") && await_vcs(fx.hub, "workspace:repo", "\"insertions\":1,\"deletions\":1,\"files_digest\"")
+                && put_text("${repo}/a.txt", "edited\nagain\n") && await_vcs(fx.hub, "workspace:repo", "\"insertions\":2,\"deletions\":1,\"files_digest\"")
             let committed = (try git_in(repo, ["commit", "-q", "-a", "-m", "second"])).is_ok()
-                && await_vcs(hub, "workspace:repo", "\"changed_files\":0")
+                && await_vcs(fx.hub, "workspace:repo", "\"changed_files\":0")
                 && (try git_in(repo, ["commit", "-q", "--allow-empty", "-m", "third"])) is .Ok(_)
-                && (try git_in(repo, ["rev-parse", "HEAD"])) is .Ok(head) && await_vcs(hub, "workspace:repo", head)
-            let side = (try git_in(wt, ["switch", "-q", "-c", "side2"])).is_ok() && await_vcs(hub, "workspace:wt", "\"branch\":\"side2\"")
-            let born = (try git_in(plain, ["init", "-q", "-b", "fresh"])).is_ok() && await_vcs(hub, "workspace:plain", "\"branch\":\"fresh\"")
+                && (try git_in(repo, ["rev-parse", "HEAD"])) is .Ok(head) && await_vcs(fx.hub, "workspace:repo", head)
+            let side = (try git_in(wt, ["switch", "-q", "-c", "side2"])).is_ok() && await_vcs(fx.hub, "workspace:wt", "\"branch\":\"side2\"")
+            let born = (try git_in(plain, ["init", "-q", "-b", "fresh"])).is_ok() && await_vcs(fx.hub, "workspace:plain", "\"branch\":\"fresh\"")
             // A repository made again in the same place is followed too.
-            let reborn = (try std.sys.Fs.remove_tree("${plain}/.git")).is_ok() && await_vcs(hub, "workspace:plain", "\"branch\":\"\"")
-                && (try git_in(plain, ["init", "-q", "-b", "again"])).is_ok() && await_vcs(hub, "workspace:plain", "\"branch\":\"again\"")
-                && (try git_in(plain, ["switch", "-q", "-c", "later"])).is_ok() && await_vcs(hub, "workspace:plain", "\"branch\":\"later\"")
+            let reborn = (try std.sys.Fs.remove_tree("${plain}/.git")).is_ok() && await_vcs(fx.hub, "workspace:plain", "\"branch\":\"\"")
+                && (try git_in(plain, ["init", "-q", "-b", "again"])).is_ok() && await_vcs(fx.hub, "workspace:plain", "\"branch\":\"again\"")
+                && (try git_in(plain, ["switch", "-q", "-c", "later"])).is_ok() && await_vcs(fx.hub, "workspace:plain", "\"branch\":\"later\"")
             // Commands that leave the status alone publish nothing, so only the switch after them does.
             let last = (try git_in(repo, ["status"])).is_ok()
-                && (try git_in(repo, ["switch", "-q", "-c", "last"])).is_ok() && await_vcs(hub, "workspace:repo", "\"branch\":\"last\"")
+                && (try git_in(repo, ["switch", "-q", "-c", "last"])).is_ok() && await_vcs(fx.hub, "workspace:repo", "\"branch\":\"last\"")
             std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop, { a => a.store(true, std.sync.Ordering.Release) })
             std.tasks.Task.join_ok(move t)
             std.tasks.Task.join_ok(move t_files)
@@ -250,16 +250,16 @@ test "run_vcs_watch pushes vcs_status_changed for outside git commands and edits
         assert last
         let all: Vec<str> = []
         for id in ["repo", "wt", "plain"] {
-            let own = vcs_events(hub, "workspace:${id}")
+            let own = vcs_events(fx.hub, "workspace:${id}")
             for i in 0u64..own.len() {
                 assert own[i].contains("\"project_id\":\"${id}\"")
                 assert i == 0u64 || own[i] != own[i - 1u64]
             }
             all.append_move(own)
         }
-        assert vcs_events(hub, agent.APP_EVENTS_TOPIC).len() == all.len()
+        assert vcs_events(fx.hub, agent.APP_EVENTS_TOPIC).len() == all.len()
         // The recursive watcher still says nothing about `.git`.
-        let app = std.sync.Shared.with_mutex<agent.EventHubState, agent.Catchup>(hub, { mut st => st.catch_up(agent.APP_EVENTS_TOPIC, 0u64, "") })
+        let app = std.sync.Shared.with_mutex<agent.EventHubState, agent.Catchup>(fx.hub, { mut st => st.catch_up(agent.APP_EVENTS_TOPIC, 0u64, "") })
         assert app.frames.any { f => f.event == "workspace_changed" }
         assert !app.frames.any { f => f.event == "workspace_changed" && f.data.contains("/.git") }
     }
@@ -274,10 +274,16 @@ priv fn waits_for_edit(fx: FalqRuntime, dir: str) -> bool needs { std.sys.Clock 
     false
 }
 
-priv fn watch_files_of(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, stop: std.sync.Shared<std.sync.Atomic<bool>>, cache: std.sync.Shared<PromptDiscoveryCache>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc, http.SseHub, agent.LiveFanout } {
+priv fn watch_files_of(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, stop: std.sync.Shared<std.sync.Atomic<bool>>, cache: std.sync.Shared<PromptDiscoveryCache>, move ready: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc, http.SseHub, agent.LiveFanout } {
     let fx = FalqRuntime.from_cell(cell)
     defer FalqRuntime.close(move fx)
-    run_multi_project_watch_cached(fx.db, "", fx.hub, stop, cache, .None, .Some(fx.scm.share()))
+    run_multi_project_watch_cached(fx.db, "", fx.hub, stop, cache, move ready, .Some(fx.scm.share()))
+}
+
+priv fn watch_vcs_of(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, stop: std.sync.Shared<std.sync.Atomic<bool>>, move ready: Option<std.sync.Shared<std.sync.Atomic<bool>>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc, http.SseHub, agent.LiveFanout } {
+    let fx = FalqRuntime.from_cell(cell)
+    defer FalqRuntime.close(move fx)
+    run_vcs_watch(fx, "", stop, move ready)
 }
 
 test "a project whose files are watched only from now on is looked at once more, for what was edited before" {

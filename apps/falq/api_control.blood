@@ -29,8 +29,10 @@ priv fn is_control_route(method: http.Method, path: str) -> bool {
     false
 }
 
+/// Whether `req` is of the kind [[is_control_route]] names, or signs a browser in or out, which must not wait for work.
 priv fn is_control_request(req: http.Request) -> bool {
-    is_control_route(req.method(), std.text.from_utf8_slice(req.path()) ?? "")
+    let path = std.text.from_utf8_slice(req.path()) ?? ""
+    path == "/api/v1/auth/session" || is_control_route(req.method(), path)
 }
 
 /// Adds the routes the reactor answers itself, health, stats and the API description, to the app below.
@@ -404,7 +406,7 @@ pub struct ThreadSessionReply {
 
 /// The harness a turn on thread `id` runs in, given the one its request asked for. A harness that is not
 /// configured runs as the built-in agent.
-priv fn resolved_harness(fx: FalqRuntime, id: str, requested: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+priv fn resolved_harness(fx: FalqRuntime, id: str, requested: str) -> str needs { std.sys.Fs } {
     let wanted = if !requested.is_empty() {
         requested.clone()
     } else if load_thread(fx, id) is .Some(t) {
@@ -416,7 +418,7 @@ priv fn resolved_harness(fx: FalqRuntime, id: str, requested: str) -> str needs 
 }
 
 /// The live session of thread `id`: its settings, the turn it runs, its plan and its idle ACP sessions.
-priv fn thread_session(fx: FalqRuntime, id: str) -> ThreadSessionReply needs { std.sys.Fs, std.sys.Clock, agent.AcpSessions } {
+priv fn thread_session(fx: FalqRuntime, id: str) -> ThreadSessionReply needs { std.sys.Fs, agent.AcpSessions } {
     let (row, turns, todos) = std.sync.Shared.with_mutex<store.Store, (Option<store.ThreadRow>, Vec<store.DurableTurnRow>, Vec<store.TodoRow>)>(fx.db, { mut s =>
         (s.get_thread(id) ?? .None, s.list_incomplete_turns() ?? [], s.list_todos(id) ?? [])
     })

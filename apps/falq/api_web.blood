@@ -44,6 +44,29 @@ pub struct BootstrapReply {
     pub thread_pull_requests: Vec<store.ThreadPrLink> = []
     /// The threads whose turns wait for another thread.
     pub waiting_thread_ids: Vec<str> = []
+    /// The pull request of the branch checked out in each directory of `thread_branches`, as last heard of.
+    pub branch_prs: Map<str, GitPrWire> = Map.new()
+    /// What the `t3.json` of each project on this machine says, by project id. Those without one are left out.
+    pub project_t3_json: Map<str, str> = Map.new()
+    /// What `GET /api/v1/extensions` answers.
+    pub extensions: Option<std.json.Value> = .None
+}
+
+/// Asks what is at several paths of a project at once.
+@derive(std.Json)
+pub struct WorkspaceMetadataBatchRequest {
+    /// The worktree they are in; the directory of the project when empty.
+    pub cwd: str = ""
+    /// At most [[MAX_METADATA_PATHS]].
+    pub paths: Vec<str>
+}
+
+@derive(std.Json)
+pub struct WorkspaceMetadataBatchReply {
+    pub ok: bool
+    /// One for each path asked for, in the same order. `ok` is false for one that could not be looked at.
+    pub items: Vec<WorkspaceMetadataReply> = []
+    pub error: str = ""
 }
 
 pub const SERVER_VERSION: str = "0.1.0"
@@ -492,6 +515,10 @@ pub shareable service FalqWebApi {
     @http.query_params(path: "path", cwd: "cwd")
     fn workspace_metadata(id: str, path: Option<str>, cwd: Option<str>) -> WorkspaceMetadataReply fails { http.Answered }
 
+    /// [[WorkspaceMetadataReply]] for up to 128 paths of one project or worktree.
+    @http.post(path: "/api/v1/projects/{id}/workspace/metadata/batch", body_plan: .Worker)
+    fn workspace_metadata_batch(id: str, body: WorkspaceMetadataBatchRequest) -> WorkspaceMetadataBatchReply fails { http.Answered }
+
     /// What the turns of a thread changed, from before the first to the files as they are now.
     @http.get(path: "/api/v1/threads/{id}/diff", body_plan: .Worker)
     fn thread_diff(id: str) -> DiffReply fails { http.Answered }
@@ -513,10 +540,12 @@ pub shareable service FalqWebApi {
     @http.query_params(project_id: "project_id", q: "q", limit: "limit", cwd: "cwd")
     fn workspace_grep(project_id: str, q: str, limit: Option<u64>, cwd: Option<str>) -> WorkspaceGrepReply fails { http.Answered }
 
-    /// A file, or `line_count` of its lines from `start_line`. Without them a file over 2 MiB answers its first lines.
+    /// A file as [[WorkspaceFileReply]], or `line_count` of its lines from `start_line`. Without them a file over 2 MiB answers
+    /// its first lines. A client that sends back the `ETag` as `If-None-Match` gets 304 until the file changes.
     @http.get(path: "/api/v1/workspace/file", body_plan: .Worker)
     @http.query_params(project_id: "project_id", path: "path", cwd: "cwd", start_line: "start_line", line_count: "line_count")
-    fn workspace_file(project_id: str, path: str, cwd: Option<str>, start_line: Option<u64>, line_count: Option<u64>) -> WorkspaceFileReply fails { http.Answered }
+    @http.request(req)
+    fn workspace_file(project_id: str, path: str, cwd: Option<str>, start_line: Option<u64>, line_count: Option<u64>, req: http.Request) -> http.Response fails { http.Answered }
 
     @http.get(path: "/api/v1/workspace/raw", body_plan: .Worker)
     @http.query_params(project_id: "project_id", path: "path", cwd: "cwd")
@@ -604,6 +633,9 @@ pub shareable service FalqWebApi {
 
 priv const BOOTSTRAP_THREADS: i64 = 500i64
 priv const MAX_ENTRIES: u64 = 2000u64
+priv const MAX_METADATA_PATHS: u64 = 128u64
+/// A larger `t3.json` is left out of the bootstrap.
+priv const MAX_T3_JSON_BYTES: u64 = 65_536u64
 priv const MAX_TIMELINE_ITEMS: u64 = 500u64
 /// Files a search or grep looks at.
 priv const MAX_WALKED_FILES: u64 = 20_000u64
@@ -635,29 +667,6 @@ priv fn limit_of(asked: Option<u64>, default: u64, most: u64) -> u64 {
 }
 
 // ---- bootstrap ----
-
-/// The built-in agent, then every configured harness. Looks for their programs in the `PATH` they are started with, and
-/// runs none of them.
-priv fn installed_harnesses(fx: FalqRuntime) -> Vec<agent.HarnessProbeResult> needs { std.sys.Fs } {
-    let out: Vec<agent.HarnessProbeResult> = [
-        agent.HarnessProbeResult { id: "adk", driver: "adk-blood", binary: "falq", installed: true, path: "builtin" },
-    ]
-    let env = std.sys.EnvMap.from([("PATH", child_path(agent.merge_child_env(fx.base_child_env.view_of(), [])))]) ?? return out
-    provide { std.sys.Env.Fixed(move env) } {
-        for (id, h) in fx.current_config().effective_harnesses() {
-            out.push(agent.probe_harness_on_path(id, if h.driver == "acp" { "acp-jsonrpc" } else { h.driver.clone() }, h.command))
-        }
-    }
-    out
-}
-
-/// The `PATH` among the `NAME=value` entries of `env`.
-priv fn child_path(env: Vec<str>) -> str {
-    for entry in env {
-        if entry.starts_with("PATH=") { return entry[5u64..entry.len()].clone() }
-    }
-    ""
-}
 
 /// The commands found last, and what they were found from.
 priv struct CommandCache {
@@ -742,6 +751,10 @@ priv fn checked_runtime_mode(mode: str) -> str fails { http.Answered } {
 }
 
 priv fn queue_reply(fx: FalqRuntime, thread_id: str) -> QueueReply needs { std.sys.Fs } fails { http.Answered } {
+    if fx.readers is .Some(rp) {
+        let found: Result<QueueReply, bsqlite.Error> = try { .Ok(QueueReply { items: rp.list_queued_messages(thread_id)?, held: rp.is_queue_held(thread_id)? }) } catch { e => .Err(e) }
+        if found is .Ok(reply) { return reply }
+    }
     let read = std.sync.Shared.with_mutex<store.Store, Result<QueueReply, bsqlite.Error>>(fx.db) { mut s =>
         try { .Ok(QueueReply { items: s.list_queued_messages(thread_id)?, held: s.is_queue_held(thread_id)? }) } catch { e => .Err(e) }
     }
@@ -753,7 +766,7 @@ priv fn queue_reply(fx: FalqRuntime, thread_id: str) -> QueueReply needs { std.s
 
 /// The directory a thread may move to: on this machine one that is there, named without symlinks. A thread on another
 /// machine only needs an absolute path.
-priv fn checked_move(fx: FalqRuntime, id: str, cwd: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { http.Answered } {
+priv fn checked_move(fx: FalqRuntime, id: str, cwd: str) -> str needs { std.sys.Fs } fails { http.Answered } {
     let t = existing_thread(fx, id)?
     if fx.turns.active_turn(id) is .Some(_) {
         fail answered(409u16, "thread_busy", "thread '${id}' is still running")
@@ -860,7 +873,7 @@ priv fn load_project(fx: FalqRuntime, id: str) -> store.ProjectRow needs { std.s
     }
 }
 
-priv fn existing_thread(fx: FalqRuntime, id: str) -> store.ThreadRow needs { std.sys.Fs, std.sys.Clock } fails { http.Answered } {
+priv fn existing_thread(fx: FalqRuntime, id: str) -> store.ThreadRow needs { std.sys.Fs } fails { http.Answered } {
     let .Some(t) = load_thread(fx, id) else {
         fail answered(404u16, "unknown_thread", "no thread '${id}'")
     }
@@ -961,41 +974,8 @@ priv fn resolve_project_path(root: str, rel: str) -> ProjectPath needs { std.sys
     ProjectPath { root: real_root, real: real }
 }
 
-/// `cwd` when it is `root` or a git worktree of the repository there. Git's list alone does not prove that: what is in the
-/// repository could name any directory, so the directory must also name the repository.
-priv fn worktree_of(root: str, cwd: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
-    let raw: [u8] = cwd
-    if !std.path.is_abs(cwd) || has_nul(raw) {
-        return .None
-    }
-    let real = std.sys.Fs.resolve(cwd) ?? return .None
-    if real == (std.sys.Fs.resolve(root) ?? return .None) {
-        return .Some(real)
-    }
-    let listed = store.git_list_worktrees(root) ?? return .None
-    if !listed.any({ w => (std.sys.Fs.resolve(w.path) ?? "") == real }) {
-        return .None
-    }
-    let .Ok(common) = worktree_git(root, ["rev-parse", "--path-format=absolute", "--git-common-dir"]) else { return .None }
-    let real_common = std.sys.Fs.resolve(common) ?? return .None
-    let dot_git = std.path.join(real, ".git")
-    // The main worktree has the directory itself.
-    if (std.sys.Fs.resolve(dot_git) ?? "") == real_common {
-        return .Some(real)
-    }
-    let link = read_small_text(dot_git, 4096u64) ?? return .None
-    if !link.starts_with("gitdir: ") {
-        return .None
-    }
-    let target = link[8u64..link.len()].trim()
-    let at = std.sys.Fs.resolve(if std.path.is_abs(target) { target } else { std.path.join(real, target) }) ?? return .None
-    if is_in_root(at, "${real_common}/worktrees") { .Some(real) } else { .None }
-}
-
-/// [[resolve_project_path]] in the directory of project `id`, which must be on this machine, or in its worktree `cwd`.
-priv fn project_path(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, id: str, rel: str, cwd: str) -> ProjectPath needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { http.Answered } {
-    let fx = FalqRuntime.from_cell(cell)
-    defer FalqRuntime.close(move fx)
+/// The directory of project `id`, which must be on this machine, or its worktree `cwd`.
+priv fn project_root(fx: FalqRuntime, id: str, cwd: str) -> str needs { std.sys.Fs } fails { http.Answered } {
     let p = workspace_project(fx, id)?
     if !is_local(p) {
         fail answered(400u16, "remote_project", "the files of project '${id}' are on machine '${p.machine_id}'")
@@ -1003,13 +983,15 @@ priv fn project_path(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, id: str
     if !std.path.is_abs(p.cwd) {
         fail answered(400u16, "no_root", "project '${id}' has no absolute directory")
     }
-    if cwd.is_empty() || cwd == p.cwd {
-        return resolve_project_path(p.cwd, rel)?
-    }
-    let .Some(root) = worktree_of(p.cwd, cwd) else {
-        fail answered(403u16, "outside_project", "'${cwd}' is neither the directory of project '${id}' nor a git worktree of it")
-    }
-    resolve_project_path(root, rel)?
+    if cwd.is_empty() || cwd == p.cwd { return p.cwd }
+    worktree_of(fx, p.cwd, cwd) ?? fail answered(403u16, "outside_project", "'${cwd}' is neither the directory of project '${id}' nor a git worktree of it")
+}
+
+/// [[resolve_project_path]] in the [[project_root]] of `id` and `cwd`.
+priv fn project_path(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, id: str, rel: str, cwd: str) -> ProjectPath needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { http.Answered } {
+    let fx = FalqRuntime.from_cell(cell)
+    defer FalqRuntime.close(move fx)
+    resolve_project_path(project_root(fx, id, cwd)?, rel)?
 }
 
 /// Up to `max` bytes of the regular file `path` from offset `at`, and its metadata. Never follows a symlink at the end of
@@ -1017,15 +999,26 @@ priv fn project_path(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, id: str
 priv fn read_regular(path: str, at: u64, max: u64) -> (std.sys.Stat, Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
     defer { let _ = try std.sys.Fs.close(move fd) }
+    let st = stat_regular(fd, path)?
+    (st, read_span(fd, at, max)?)
+}
+
+/// The metadata of `fd`, which is open at `path` and must be a regular file.
+priv fn stat_regular(fd: std.os.Fd, path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
     let st = std.sys.Fs.stat_fd(fd)?
     if st.kind != .File {
         fail std.sys.IoError { kind: if st.kind == .Dir { .IsDir } else { .Invalid }, path: path.clone() }
     }
+    st
+}
+
+/// Up to `max` bytes of `fd` from offset `at`.
+priv fn read_span(fd: std.os.Fd, at: u64, max: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
     let buf = std.bytes.Bytes.new()
     while buf.len() < max {
         if std.sys.Fs.read_at(fd, at + buf.len(), max - buf.len(), mut buf)? == 0u64 { break }
     }
-    (st, buf.into_vec())
+    buf.into_vec()
 }
 
 priv fn has_nul(data: [u8]) -> bool {
@@ -1373,14 +1366,9 @@ priv fn text_cut(data: [u8], max: u64) -> u64 {
     end
 }
 
-/// Fills in up to `count` lines from line `first`, whole ones as far as [[MAX_TEXT_BYTES]] allow.
-priv fn fill_window(mut out: WorkspaceFileReply, path: str, lines: std.sync.Shared<std.sync.Mutex<Map<str, LineIndex>>>, first: u64, count: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
-    defer { let _ = try std.sys.Fs.close(move fd) }
-    let st = std.sys.Fs.stat_fd(fd)?
-    if st.kind != .File { fail std.sys.IoError { kind: .Invalid, path: path.clone() } }
+/// Fills in up to `count` lines of `fd`, which is open at `path`, from line `first`, whole ones as far as [[MAX_TEXT_BYTES]] allow.
+priv fn fill_window(mut out: WorkspaceFileReply, fd: std.os.Fd, path: str, st: std.sys.Stat, lines: std.sync.Shared<std.sync.Mutex<Map<str, LineIndex>>>, first: u64, count: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
     let idx = line_index(fd, path, st, lines)?
-    out.size_bytes = st.len
     out.total_lines = idx.total_lines
     out.start_line = first
     out.end_line = idx.total_lines
@@ -1402,43 +1390,65 @@ priv fn fill_window(mut out: WorkspaceFileReply, path: str, lines: std.sync.Shar
     data
 }
 
-/// The whole file, or a window of its lines when one is asked for or the file is larger than [[MAX_TEXT_BYTES]].
+/// Answers a [[WorkspaceFileReply]] of the whole file, or of a window of its lines when one is asked for or the file is
+/// larger than [[MAX_TEXT_BYTES]]; 304 when `req` names the file as it is.
 priv fn read_project_file(
     at: ProjectPath,
     lines: std.sync.Shared<std.sync.Mutex<Map<str, LineIndex>>>,
-    start_line: Option<u64> = .None,
-    line_count: Option<u64> = .None,
-) -> WorkspaceFileReply needs { std.sys.Fs } fails { http.Answered } {
+    start_line: Option<u64>,
+    line_count: Option<u64>,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs } fails { http.Answered } {
     let rel = at.rel()
-    let windowed = start_line is .Some(_) || line_count is .Some(_)
     try {
-        let is_large = std.sys.Fs.stat(at.real)?.len > MAX_TEXT_BYTES
-        let (st, data) = read_regular(at.real, 0u64, if windowed || is_large { SNIFF_BYTES } else { MAX_TEXT_BYTES + 1u64 })?
-        let head = data.slice(0u64, std.num.min(data.len(), SNIFF_BYTES))
-        let out = WorkspaceFileReply { ok: true, mime_type: mime_of(rel, head.view_of()), path: rel.clone(), size_bytes: st.len, is_binary: has_nul(head.view_of()) }
-        if out.is_binary {
-            return out
+        let fd = std.sys.Fs.open(at.real, .ReadNonBlockNoFollow)?
+        defer { let _ = try std.sys.Fs.close(move fd) }
+        let st = stat_regular(fd, at.real)?
+        let etag = http.file_etag(st.len, st.modified)
+        let answer = match http.check_conditions(req.wire(), req.rx.view_of(), .None, .Some(etag.clone())) {
+            .NotModified => http.Response.empty(304u16)
+            .PreconditionFailed => return http.Response.error_json(412u16, "changed", "the content is not what the request expects")
+            .Proceed => http.Response.json(200u16, describe_text_file(fd, at.real, rel, st, lines, start_line, line_count)?)
         }
-        if windowed || is_large || data.len() > MAX_TEXT_BYTES {
-            data = fill_window(mut out, at.real, lines, std.num.max(start_line ?? 1u64, 1u64), limit_of(line_count, DEFAULT_WINDOW_LINES, MAX_WINDOW_LINES))?
-        } else {
-            let newlines = std.bytes.count_byte(data.view_of(), 10u8)
-            out.total_lines = if data.is_empty() || data[data.len() - 1u64] == 10u8 { newlines } else { newlines + 1u64 }
-            out.start_line = 1u64
-            out.end_line = out.total_lines
-        }
-        if has_nul(data.view_of()) {
-            out.is_binary = true
-        } else if (try std.text.from_utf8_slice(data.view_of())) is .Ok(text) {
-            out.content = text
-            if !out.truncated && out.start_line == 1u64 { out.revision = file_revision(data.view_of()) }
-        } else {
-            out.is_binary = true
-        }
-        out
+        (move answer).with_header("ETag", etag).with_header("Cache-Control", "private, no-cache")
     } catch {
         e => fail io_answer(e, rel)
     }
+}
+
+priv fn describe_text_file(
+    fd: std.os.Fd,
+    path: str,
+    rel: str,
+    st: std.sys.Stat,
+    lines: std.sync.Shared<std.sync.Mutex<Map<str, LineIndex>>>,
+    start_line: Option<u64>,
+    line_count: Option<u64>,
+) -> WorkspaceFileReply needs { std.sys.Fs } fails { std.sys.IoError } {
+    let windowed = start_line is .Some(_) || line_count is .Some(_) || st.len > MAX_TEXT_BYTES
+    let data = read_span(fd, 0u64, if windowed { SNIFF_BYTES } else { MAX_TEXT_BYTES + 1u64 })?
+    let head = data.slice(0u64, std.num.min(data.len(), SNIFF_BYTES))
+    let out = WorkspaceFileReply { ok: true, mime_type: mime_of(rel, head.view_of()), path: rel.clone(), size_bytes: st.len, is_binary: has_nul(head.view_of()) }
+    if out.is_binary {
+        return out
+    }
+    if windowed || data.len() > MAX_TEXT_BYTES {
+        data = fill_window(mut out, fd, path, st, lines, std.num.max(start_line ?? 1u64, 1u64), limit_of(line_count, DEFAULT_WINDOW_LINES, MAX_WINDOW_LINES))?
+    } else {
+        let newlines = std.bytes.count_byte(data.view_of(), 10u8)
+        out.total_lines = if data.is_empty() || data[data.len() - 1u64] == 10u8 { newlines } else { newlines + 1u64 }
+        out.start_line = 1u64
+        out.end_line = out.total_lines
+    }
+    if has_nul(data.view_of()) {
+        out.is_binary = true
+    } else if (try std.text.from_utf8_slice(data.view_of())) is .Ok(text) {
+        out.content = text
+        if !out.truncated && out.start_line == 1u64 { out.revision = file_revision(data.view_of()) }
+    } else {
+        out.is_binary = true
+    }
+    out
 }
 
 priv fn file_revision(data: [u8]) -> str { store.sha256_hex(data) }
@@ -1840,27 +1850,50 @@ priv fn machine_hostname() -> str needs { std.sys.Fs } {
     (std.sys.Fs.read_text("/etc/hostname") ?? "").trim()
 }
 
-/// What of the bootstrap changes while turns run.
-priv struct LiveSide {
+/// The rows of the bootstrap.
+priv struct BootstrapRows {
+    pub projects: Vec<store.ProjectRow>
+    pub machines: Vec<store.MachineRow>
+    pub threads: Vec<BootstrapThread>
+    pub children: Vec<BootstrapThread>
     pub pending_turns: Vec<store.DurableTurnRow>
     pub pending_requests: Vec<PendingCard>
     pub subagents: Vec<store.SubagentRow>
     pub pull_requests: Vec<store.ThreadPrLink>
+    /// What is known of the pull requests of branches.
+    pub branch_prs: Vec<store.PrCacheEntry>
 }
 
-/// As of one moment.
-priv fn read_live_side(fx: FalqRuntime) -> LiveSide needs { std.sys.Fs } fails { http.Answered } {
-    let read = std.sync.Shared.with_mutex<store.Store, Result<LiveSide, bsqlite.Error>>(fx.db) { mut s =>
+priv fn read_bootstrap_rows(fx: FalqRuntime) -> BootstrapRows needs { std.sys.Fs } fails { bsqlite.Error } {
+    if fx.readers is .Some(rp) {
+        return BootstrapRows {
+            projects: rp.list_projects()?,
+            machines: rp.list_machines()?,
+            // Subagents and side chats come apart from the others, which they would crowd out.
+            threads: with_lineage(rp.list_threads_with_lineage(false, BOOTSTRAP_THREADS)?),
+            children: with_lineage(rp.list_threads_with_lineage(true, BOOTSTRAP_THREADS)?),
+            pending_turns: rp.list_incomplete_turns()?,
+            pending_requests: cards_of(rp.list_pending_cards()?),
+            subagents: rp.list_subagents(i64.MAX)?,
+            pull_requests: rp.list_all_thread_prs()?,
+            branch_prs: rp.list_branch_pr_cache()?,
+        }
+    }
+    std.sync.Shared.with_mutex<store.Store, Result<BootstrapRows, bsqlite.Error>>(fx.db) { mut s =>
         try {
-            .Ok(LiveSide {
+            .Ok(BootstrapRows {
+                projects: s.list_projects()?,
+                machines: s.list_machines()?,
+                threads: with_lineage(s.list_threads_with_lineage(false, BOOTSTRAP_THREADS)?),
+                children: with_lineage(s.list_threads_with_lineage(true, BOOTSTRAP_THREADS)?),
                 pending_turns: s.list_incomplete_turns()?,
                 pending_requests: pending_cards(mut s),
                 subagents: s.list_subagents()?,
                 pull_requests: s.list_all_thread_prs()?,
+                branch_prs: s.list_branch_pr_cache()?,
             })
         } catch { e => .Err(e) }
-    }
-    try { read? } catch { e => fail store_failed(e) }
+    }?
 }
 
 priv fn project_identities(projects: Vec<store.ProjectRow>) -> Map<str, store.GitRepoIdentity> needs { std.sys.Fs } {
@@ -1883,6 +1916,37 @@ priv fn checked_out_branches(projects: Vec<store.ProjectRow>, threads: [[Bootstr
     let out: Map<str, str> = Map.new()
     for dir in dirs.items_view() {
         if std.path.is_abs(dir) && current_branch(dir) is .Some(branch) { out.insert(dir.clone(), branch) }
+    }
+    out
+}
+
+/// The pull request of each directory of `branches`, from what `cached` knows of the branches of its repository.
+priv fn branch_pull_requests(branches: Map<str, str>, cached: Vec<store.PrCacheEntry>) -> Map<str, GitPrWire> needs { std.sys.Fs } {
+    let out: Map<str, GitPrWire> = Map.new()
+    if cached.is_empty() { return out }
+    let known: Map<str, GitPrWire> = Map.new()
+    let kinds: Set<str> = Set.new()
+    for e in cached {
+        // `null` stands for a branch without one.
+        if (try std.json.decode<GitPrWire>(e.payload_json)) is .Ok(pr) {
+            known.insert("${e.host} ${e.repository} ${e.kind}", pr)
+            let _ = kinds.insert(e.kind.clone())
+        }
+    }
+    for dir in branches.keys_view() {
+        let branch = branches.get_cloned(dir) ?? continue
+        let kind = branch_kind(branch)
+        if !kinds.contains(kind) { continue }
+        if store.git_repo_identity(dir) is .Some(id) && known.get_cloned("${id.host.lower()} ${id.owner}/${id.name} ${kind}") is .Some(pr) { out.insert(dir.clone(), pr) }
+    }
+    out
+}
+
+/// The text of the `t3.json` of each project on this machine that has one.
+priv fn project_t3_files(projects: Vec<store.ProjectRow>) -> Map<str, str> needs { std.sys.Fs } {
+    let out: Map<str, str> = Map.new()
+    for p in projects {
+        if is_local(p) && std.path.is_abs(p.cwd) && read_small_text(std.path.join(p.cwd, "t3.json"), MAX_T3_JSON_BYTES) is .Some(text) { out.insert(p.id.clone(), text) }
     }
     out
 }
@@ -1911,48 +1975,36 @@ pub layer FalqWebApiLive(
             let pos = h.broker.recover(agent.APP_EVENTS_TOPIC, std.u64.MAX, "").pos
             (pos.epoch, pos.offset)
         }
-        let read: Result<store.WorkspaceSnapshot, bsqlite.Error> = if fx.readers is .Some(rp) && (try rp.workspace_snapshot(BOOTSTRAP_THREADS)) is .Ok(rows) {
-            .Ok(rows)
-        } else {
-            std.sync.Shared.with_mutex<store.Store, Result<store.WorkspaceSnapshot, bsqlite.Error>>(db_ref) { mut s => try s.workspace_snapshot(BOOTSTRAP_THREADS) }
-        }
-        // Subagents and side chats come apart from the others, which they would crowd out.
-        let listed = std.sync.Shared.with_mutex<store.Store, Result<(Vec<BootstrapThread>, Vec<BootstrapThread>), bsqlite.Error>>(db_ref) { mut s =>
-            try { .Ok((list_threads_with_lineage(mut s.db, false, BOOTSTRAP_THREADS)?, list_threads_with_lineage(mut s.db, true, BOOTSTRAP_THREADS)?)) } catch { e => .Err(e) }
-        }
-        let (threads, children) = try { listed? } catch { e => fail store_failed(e) }
-        // Only until the first look at the providers, which [[run_config_watcher]] also takes as it starts.
-        if std.sync.Shared.with_mutex<ModelCatalogCache, bool>(fx.model_cache, { mut mc => mc.fetched_at_ms == 0i64 }) {
-            let _ = refresh_live_catalog(fx)
-        }
-        let live = read_live_side(fx)?
-        match read {
-            .Ok(rows) => BootstrapReply {
-                hostname: machine_hostname(),
-                project_identities: project_identities(rows.projects),
-                pending_turns: live.pending_turns,
-                pending_requests: live.pending_requests,
-                subagents: live.subagents,
-                terminals: described_terminals(terms),
-                local_servers: recent_servers(fx, terms).servers,
-                thread_branches: checked_out_branches(rows.projects, [threads.view_of(), children.view_of()]),
-                thread_pull_requests: live.pull_requests,
-                waiting_thread_ids: waiting_thread_ids(fx),
-                environment_id: fx.environment_id.clone(),
-                epoch: epoch,
-                server_time_ms: wall_ms(),
-                sequence: seq,
-                projects: rows.projects.clone(),
-                threads: threads,
-                child_threads: children,
-                machines: rows.machines.clone(),
-                models: std.sync.Shared.with_mutex<ModelCatalogCache, Vec<agent.CatalogModel>>(fx.model_cache) { mut mc => mc.catalog.merged() },
-                harnesses: installed_harnesses(fx),
-                commands: available_commands(fx, commands),
-                scratch_workspace_root: scratch_root(fx),
-                projects_dir: projects_root(fx),
-            }
-            .Err(e) => fail store_failed(e)
+        let rows = try { read_bootstrap_rows(fx)? } catch { e => fail store_failed(e) }
+        let branches = checked_out_branches(rows.projects, [rows.threads.view_of(), rows.children.view_of()])
+        BootstrapReply {
+            hostname: machine_hostname(),
+            project_identities: project_identities(rows.projects),
+            pending_turns: rows.pending_turns,
+            pending_requests: rows.pending_requests,
+            subagents: rows.subagents,
+            terminals: described_terminals(terms),
+            local_servers: recent_servers(fx, terms).servers,
+            branch_prs: branch_pull_requests(branches, rows.branch_prs),
+            thread_branches: branches,
+            thread_pull_requests: rows.pull_requests,
+            waiting_thread_ids: waiting_thread_ids(fx),
+            project_t3_json: project_t3_files(rows.projects),
+            extensions: (try std.json.Value.parse(build_extensions_json(fx, fx.ext_host))).ok(),
+            environment_id: fx.environment_id.clone(),
+            epoch: epoch,
+            server_time_ms: wall_ms(),
+            sequence: seq,
+            projects: rows.projects,
+            threads: rows.threads,
+            child_threads: rows.children,
+            machines: rows.machines,
+            // As [[run_config_watcher]] last fetched them; it says so when there are others.
+            models: std.sync.Shared.with_mutex<ModelCatalogCache, Vec<agent.CatalogModel>>(fx.model_cache) { mut mc => mc.catalog.merged() },
+            harnesses: installed_harnesses(fx),
+            commands: available_commands(fx, commands),
+            scratch_workspace_root: scratch_root(fx),
+            projects_dir: projects_root(fx),
         }
     }
 
@@ -2085,6 +2137,7 @@ pub layer FalqWebApiLive(
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
         let _ = existing_thread(fx, id)?
+        if fx.readers is .Some(rp) && (try rp.list_side_chats(id)) is .Ok(items) { return SideChatsReply { items: items } }
         match std.sync.Shared.with_mutex<store.Store, Result<Vec<store.SideChatLink>, bsqlite.Error>>(db_ref, { mut s => try s.list_side_chats(id) }) {
             .Ok(items) => SideChatsReply { items: items.clone() }
             .Err(e) => fail store_failed(e)
@@ -2095,6 +2148,7 @@ pub layer FalqWebApiLive(
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
         let _ = existing_thread(fx, id)?
+        if fx.readers is .Some(rp) && (try rp.list_thread_family(id)) is .Ok(nodes) { return ThreadFamilyReply { threads: nodes } }
         match std.sync.Shared.with_mutex<store.Store, Result<Vec<store.ThreadFamilyNode>, bsqlite.Error>>(db_ref, { mut s => try s.get_thread_family(id) }) {
             .Ok(nodes) => ThreadFamilyReply { threads: nodes.clone() }
             .Err(e) => fail store_failed(e)
@@ -2264,6 +2318,20 @@ pub layer FalqWebApiLive(
         path_metadata(project_path(cell, id, path ?? "", cwd ?? "")?)?
     }
 
+    fn workspace_metadata_batch(id: str, body: WorkspaceMetadataBatchRequest) -> WorkspaceMetadataBatchReply fails { http.Answered } {
+        if body.paths.len() > MAX_METADATA_PATHS {
+            fail answered(400u16, "too_many_paths", "at most ${MAX_METADATA_PATHS} paths can be asked for at once")
+        }
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let root = project_root(fx, id, body.cwd)?
+        let items: Vec<WorkspaceMetadataReply> = []
+        for path in body.paths {
+            items.push(try { path_metadata(resolve_project_path(root, path)?)? } catch { http.Answered { .. } => WorkspaceMetadataReply { ok: false, path: path.clone() } })
+        }
+        WorkspaceMetadataBatchReply { ok: true, items: items }
+    }
+
     fn workspace_entries(project_id: str, path: Option<str>, limit: Option<u64>, depth: Option<u64>, cwd: Option<str>) -> WorkspaceEntriesReply fails { http.Answered } {
         let at = project_path(cell, project_id, path ?? "", cwd ?? "")?
         let st = try { std.sys.Fs.stat(at.real)? } catch {
@@ -2292,8 +2360,8 @@ pub layer FalqWebApiLive(
         grep_files(root, m, limit_of(limit, 200u64, MAX_GREP_HITS))
     }
 
-    fn workspace_file(project_id: str, path: str, cwd: Option<str>, start_line: Option<u64>, line_count: Option<u64>) -> WorkspaceFileReply fails { http.Answered } {
-        read_project_file(project_path(cell, project_id, path, cwd ?? "")?, lines, start_line, line_count)?
+    fn workspace_file(project_id: str, path: str, cwd: Option<str>, start_line: Option<u64>, line_count: Option<u64>, req: http.Request) -> http.Response fails { http.Answered } {
+        read_project_file(project_path(cell, project_id, path, cwd ?? "")?, lines, start_line, line_count, req)?
     }
 
     fn workspace_raw(project_id: str, path: str, cwd: Option<str>, req: http.Request) -> http.Response fails { http.Answered } {

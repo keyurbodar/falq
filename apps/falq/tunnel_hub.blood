@@ -74,7 +74,7 @@ priv fn release_sink<T: std.Portable>(handle: u64) {
     }
 }
 
-priv fn NodeTunnelHandle.send(h: NodeTunnelHandle, stream_id: u64, msg: realtime.TunnelMsg) -> bool {
+fn NodeTunnelHandle.send(h: NodeTunnelHandle, stream_id: u64, msg: realtime.TunnelMsg) -> bool {
     std.hot.try_with_box<std.sync.Sink<Vec<u8>>, bool>(h.outbox, { s =>
         std.sync.Sink.try_send<Vec<u8>>(s, realtime.encode_tunnel_cbor(stream_id, msg)).is_ok()
     }) ?? false
@@ -158,7 +158,7 @@ pub fn TunnelRegistry.is_attached(r: TunnelRegistry, machine_id: str) -> bool {
 }
 
 /// Runs `f` on the live handle of `machine_id` in place.
-priv fn TunnelRegistry.with_node<R>(mut r: TunnelRegistry, machine_id: str, f: (mut NodeTunnelHandle) -> R) -> Option<R> {
+fn TunnelRegistry.with_node<R>(mut r: TunnelRegistry, machine_id: str, f: (mut NodeTunnelHandle) -> R) -> Option<R> {
     let .Some(h) = r.nodes.remove(machine_id) else { return .None }
     let out = f(mut h)
     r.nodes.insert(machine_id.clone(), move h)
@@ -287,20 +287,6 @@ priv fn open_remote_proc(
         false
     }) ?? false
     if sent { .Some(stream_id) } else { .None }
-}
-
-/// Queues `data` for the stdin of the remote process on `stream_id`.
-priv fn write_remote_proc(mut r: TunnelRegistry, machine_id: str, stream_id: u64, data: [u8]) -> bool {
-    r.send_to_proc(machine_id, stream_id, .ProcStdin { data: data.to_vec() })
-}
-
-/// Closes the stdin of the remote process on `stream_id`, once what was written before has gone in.
-priv fn close_remote_proc_stdin(mut r: TunnelRegistry, machine_id: str, stream_id: u64) -> bool {
-    r.send_to_proc(machine_id, stream_id, .ProcEof)
-}
-
-priv fn TunnelRegistry.send_to_proc(mut r: TunnelRegistry, machine_id: str, stream_id: u64, msg: realtime.TunnelMsg) -> bool {
-    r.with_node<bool>(machine_id, { mut h => h.procs.contains(stream_id) && h.mux.can_send_data(stream_id) && h.send(stream_id, msg) }) ?? false
 }
 
 /// Kills the remote process group on `stream_id` and ends the stream here at once; its events
@@ -651,27 +637,22 @@ pub fn sync_machine_status(
 /// Clears `online` left behind by a previous process for machines reachable only through a tunnel.
 pub fn reset_stale_tunnels(
     db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    readers: Option<store.ReaderPool>,
     registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>,
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.SseHub, agent.LiveFanout } {
-    let (stale, failure) = std.sync.Shared.with_mutex<store.Store, (Vec<str>, str)>(db_ref, { mut s =>
-        let ids: Vec<str> = []
-        try {
-            for m in s.list_machines()? {
-                if m.endpoint.is_empty() && m.status == "online" {
-                    ids.push(m.id.clone())
-                }
-            }
-            (ids, "")
-        } catch {
-            err => ([], std.text.show(err))
-        }
-    })
-    if !failure.is_empty() {
-        std.sys.Stdio.eprintln("falq tunnel: could not read machines: ${failure}")
+    let read = if readers is .Some(rp) && (try rp.list_machines()) is .Ok(found) {
+        Result<Vec<store.MachineRow>, bsqlite.Error>.Ok(found)
+    } else {
+        std.sync.Shared.with_mutex<store.Store, Result<Vec<store.MachineRow>, bsqlite.Error>>(db_ref) { mut s => try s.list_machines() }
     }
-    for id in stale {
-        sync_machine_status(db_ref, registry, id, hub)
+    match read {
+        .Ok(rows) => {
+            for m in rows {
+                if m.endpoint.is_empty() && m.status == "online" { sync_machine_status(db_ref, registry, m.id, hub) }
+            }
+        }
+        .Err(e) => std.sys.Stdio.eprintln("falq tunnel: could not read machines: ${std.text.show(e)}")
     }
 }
 

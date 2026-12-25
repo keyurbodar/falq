@@ -234,7 +234,7 @@ priv fn create_guest_share_for_thread(fx: FalqRuntime, thread_id: str, body: Gue
     }
 }
 
-priv fn list_guest_shares_for_thread(fx: FalqRuntime, thread_id: str) -> GuestSharesListReply needs { std.sys.Fs, std.sys.Clock } fails { http.Answered } {
+priv fn list_guest_shares_for_thread(fx: FalqRuntime, thread_id: str) -> GuestSharesListReply needs { std.sys.Fs } fails { http.Answered } {
     let _ = existing_thread(fx, thread_id)?
     let read = std.sync.Shared.with_mutex<store.Store, Result<(Vec<store.GuestShareRow>, Vec<store.GuestMessageRow>), bsqlite.Error>>(fx.db) { mut s =>
         try {
@@ -252,7 +252,7 @@ priv fn list_guest_shares_for_thread(fx: FalqRuntime, thread_id: str) -> GuestSh
     }
 }
 
-priv fn revoke_guest_share_for_thread(fx: FalqRuntime, thread_id: str, share_id: str) -> OkReply needs { std.sys.Fs, std.sys.Clock } fails { http.Answered } {
+priv fn revoke_guest_share_for_thread(fx: FalqRuntime, thread_id: str, share_id: str) -> OkReply needs { std.sys.Fs } fails { http.Answered } {
     let _ = existing_thread(fx, thread_id)?
     let shares = std.sync.Shared.with_mutex<store.Store, Result<Vec<store.GuestShareRow>, bsqlite.Error>>(fx.db) { mut s =>
         try s.list_guest_shares(thread_id)
@@ -349,7 +349,7 @@ priv fn post_guest_message(fx: FalqRuntime, token: str, body: GuestMessagePostRe
     GuestMessagePostReply { ok: true, message: row }
 }
 
-priv fn dismiss_guest_message(fx: FalqRuntime, thread_id: str, msg_id: str) -> OkReply needs { std.sys.Fs, std.sys.Clock } fails { http.Answered } {
+priv fn dismiss_guest_message(fx: FalqRuntime, thread_id: str, msg_id: str) -> OkReply needs { std.sys.Fs } fails { http.Answered } {
     let _ = existing_thread(fx, thread_id)?
     let existing = std.sync.Shared.with_mutex<store.Store, Result<Vec<store.GuestMessageRow>, bsqlite.Error>>(fx.db) { mut s =>
         try s.list_guest_messages(thread_id)
@@ -370,7 +370,7 @@ priv fn dismiss_guest_message(fx: FalqRuntime, thread_id: str, msg_id: str) -> O
     }
 }
 
-priv fn close_all_guest_shares_for_thread(fx: FalqRuntime, thread_id: str) -> OkReply needs { std.sys.Fs, std.sys.Clock } fails { http.Answered } {
+priv fn close_all_guest_shares_for_thread(fx: FalqRuntime, thread_id: str) -> OkReply needs { std.sys.Fs } fails { http.Answered } {
     let _ = existing_thread(fx, thread_id)?
     let res = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
         try {

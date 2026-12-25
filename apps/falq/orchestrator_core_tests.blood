@@ -365,7 +365,7 @@ test "a card that waits for a person is listed until it is answered" {
 }
 
 /// Why a task may not run on this; empty when it may.
-priv fn target_error(fx: FalqRuntime, harness: str, model: str, is_remote: bool = false) -> str needs { std.sys.Fs } {
+priv fn target_error(fx: FalqRuntime, harness: str, model: str, is_remote: bool = false) -> str needs { std.sys.Fs, std.sys.Clock } {
     match try validate_runnable_target(fx, harness, model, is_remote) {
         .Ok(_) => ""
         .Err(e) => e.message.clone()

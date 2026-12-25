@@ -3,7 +3,7 @@ namespace store
 
 test "commit_turn atomically persists unread, updated_at, last_run fields, and visit-only patch preserves updated_at" {
     provide { std.sys.Host } {
-        let s = Store.open(":memory:")?
+        let s = Store.open_memory()?
         defer s.close()
         s.upsert_thread(ThreadRow {
             id: "t1", title: "Demo", cwd: "/repo", model: "m", harness: "adk", machine_id: "local",
@@ -45,7 +45,7 @@ test "commit_turn atomically persists unread, updated_at, last_run fields, and v
 
 test "thread PR links, dismissal protection, PR cache, and files viewed round-trip" {
     provide { std.sys.Host } {
-        let s = Store.open(":memory:")?
+        let s = Store.open_memory()?
         defer s.close()
         let ok1 = s.link_thread_pr(ThreadPrLink {
             thread_id: "t1",

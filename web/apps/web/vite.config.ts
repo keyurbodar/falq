@@ -74,7 +74,6 @@ const browserTestProject = {
       "@effect/vitest",
       "@pierre/diffs/ssr",
       "effect/testing",
-      "saxes",
       "@noble/ciphers/aes.js",
       "@noble/hashes/hmac.js",
       "@noble/hashes/legacy.js",
@@ -249,6 +248,44 @@ function bundledDevStableNamesPlugin(): Plugin {
   };
 }
 
+// Every call site uses @pierre/highlights (PREFERRED_HIGHLIGHTER = "highlights"),
+// so @pierre/diffs' dynamic fallback to Shiki (~10.7 MB raw / 2.0 MB br / 424 files) is unreachable dead code.
+function dropUnusedShikiPlugin(): Plugin {
+  const virtualId = "\0falq:shiki-disabled";
+  return {
+    name: "falq:drop-unused-shiki",
+    enforce: "pre",
+    resolveId(source, importer) {
+      if (
+        (importer?.includes("@pierre/diffs") || importer?.includes("@pierre+diffs")) &&
+        (source === "./backends/shiki.js" ||
+          /^\.\/shiki-[\w-]+\.js$/.test(source) ||
+          source === "shiki/langs" ||
+          source === "shiki/themes" ||
+          source === "shiki/core" ||
+          source === "shiki/wasm" ||
+          source === "shiki/engine/oniguruma" ||
+          source === "shiki/engine/javascript")
+      ) {
+        return virtualId;
+      }
+      return null;
+    },
+    load(id) {
+      if (id !== virtualId) return null;
+      return `export class ShikiHighlighter { static async create() { throw new Error("Shiki disabled; use @pierre/highlights."); } }
+export const bundledLanguages = {};
+export const bundledThemes = {};
+export function createHighlighterCore() { throw new Error("Shiki disabled; use @pierre/highlights."); }
+export function createCssVariablesTheme() { return {}; }
+export function createOnigurumaEngine() { throw new Error("Shiki disabled; use @pierre/highlights."); }
+export function createJavaScriptRegexEngine() { throw new Error("Shiki disabled; use @pierre/highlights."); }
+export default {};
+`;
+    },
+  };
+}
+
 // Stamps index.html's title with the name branding.ts resolves once the app
 // loads, so a tab opens on the right channel instead of flashing another's.
 function bootstrapTitlePlugin(): Plugin {
@@ -291,6 +328,7 @@ export default defineConfig(({ command, mode }) => {
     },
     assetsInclude: ["**/*.wasm"],
     plugins: [
+      dropUnusedShikiPlugin(),
       bootstrapTitlePlugin(),
       devCompressionPlugin(),
       chunkCycleGuardPlugin(),
@@ -402,6 +440,7 @@ export default defineConfig(({ command, mode }) => {
     },
     worker: {
       format: "es",
+      plugins: () => [dropUnusedShikiPlugin()],
     },
     test: {
       projects: [defineProject(unitTestProject), defineProject(browserTestProject)],

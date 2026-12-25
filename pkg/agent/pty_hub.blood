@@ -2,12 +2,19 @@
 ///
 /// Every byte a session produces passes through `ingest`, which updates the headless screen and
 /// forwards the raw chunk to each attached client. A client that connects later starts from
-/// `vt.format_terminal_vt` of that screen, so it never needs the byte history.
+/// `vt.format_terminal_vt` of that screen and the last of its scrollback, so it never needs the byte history.
 namespace agent
 
 /// Chunks queued per attached client; one that falls this far behind is detached and reconnects.
 priv const SUBSCRIBER_QUEUE: u64 = 1024u64
 pub const PTY_READ_CHUNK: u64 = 4096u64
+/// Lines above the screen that a client gets when it attaches.
+priv const REPLAY_SCROLLBACK_ROWS: u64 = 200u64
+/// Homes the cursor, then erases the screen and the scrollback. Unlike a reset it leaves the modes that the
+/// running program has set.
+priv const CLEAR_VT: str = "\x1b[H\x1b[2J\x1b[3J"
+/// Sessions with this id prefix are typed `sh` syntax by the ACP terminal bridge, so they always run `/bin/sh`.
+priv const ACP_TERMINAL_PREFIX: str = "acp-"
 
 @derive(std.Json, Eq, Show)
 pub struct TerminalInfo {
@@ -141,10 +148,46 @@ priv fn TermEntry.info(e: TermEntry) -> TerminalInfo {
     TerminalInfo { id: e.id.clone(), cwd: e.cwd.clone(), rows: e.rows, cols: e.cols }
 }
 
-/// Spawns `/bin/sh` on a new PTY and boxes it, so it can sit in a map. Close it with [[close_pty]].
-/// The shell's environment is the allowlisted part of `base_env` and a default `PATH`.
-pub fn open_pty(cwd: str, size: pty.WinSize, base_env: Vec<str> = []) -> u64 needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
-    let p = pty.Pty.spawn("/bin/sh", [], pty.SpawnOptions {
+/// The shells to try for an environment, best first: its `SHELL`, then `/bin/bash`, then `/bin/sh`. A `SHELL`
+/// that is no absolute path, or that only turns logins away as service accounts' do, is passed over.
+priv fn shell_candidates(base_env: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for (key, value) in parse_env_entries(base_env) {
+        if key == "SHELL" && value.starts_with("/") && !value.ends_with("/nologin") && !value.ends_with("/false") {
+            out.push(value.clone())
+        }
+    }
+    for fallback in ["/bin/bash", "/bin/sh"] {
+        if !out.contains(fallback) {
+            out.push(fallback.clone())
+        }
+    }
+    out
+}
+
+/// Starts the first of `shells` that can be run.
+priv fn spawn_shell(shells: [str], opts: pty.SpawnOptions) -> pty.Pty needs { pty.PtySys } fails { std.sys.IoError } {
+    let last = shells.len() - 1u64
+    for i in 0u64..last {
+        let started: Result<pty.Pty, std.sys.IoError> = try pty.Pty.spawn(shells[i], [], opts)
+        if move started is .Ok(p) {
+            return p
+        }
+    }
+    pty.Pty.spawn(shells[last], [], opts)?
+}
+
+/// What brings a new client's empty screen up to date.
+priv fn terminal_replay_vt(term: vt.Terminal) -> str {
+    vt.format_terminal_vt(term, REPLAY_SCROLLBACK_ROWS)
+}
+
+/// Spawns a shell on a new PTY and boxes it, so it can sit in a map. Close it with [[close_pty]].
+/// The shell's environment is the allowlisted part of `base_env` and a default `PATH`. It runs `shell`, or
+/// when that is empty the `SHELL` of `base_env`, falling back to `/bin/bash` and `/bin/sh`.
+pub fn open_pty(cwd: str, size: pty.WinSize, base_env: Vec<str> = [], shell: str = "") -> u64 needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let shells: Vec<str> = if shell.is_empty() { shell_candidates(base_env.view_of()) } else { [shell.clone()] }
+    let p = spawn_shell(shells.view_of(), pty.SpawnOptions {
         cwd: cwd.clone(),
         size: size,
         env: sanitized_pty_env_from(base_env.view_of(), []),
@@ -231,7 +274,7 @@ pub fn TerminalHubState.open(
     let size = pty_win_size(rows, cols)
     let _ = st.close(id)
     let effective_env = if base_env.is_empty() { st.base_env.clone() } else { base_env.clone() }
-    let handle = open_pty(cwd, size, effective_env)?
+    let handle = open_pty(cwd, size, effective_env, if id.starts_with(ACP_TERMINAL_PREFIX) { "/bin/sh" } else { "" })?
     let entry = new_term_entry(id, cwd, size, .Local { pty_handle: handle })
     let _ = drain_local(mut entry, 4u64, 50i64)
     let info = entry.info()
@@ -313,7 +356,7 @@ pub fn TerminalHubState.attach(
         TermAttachment {
             subscriber_id: sub_id,
             info: e.info(),
-            screen_vt: vt.format_terminal_vt(e.term, 0u64),
+            screen_vt: terminal_replay_vt(e.term),
             exited: exited,
         }
     })
@@ -424,6 +467,16 @@ pub fn TerminalHubState.screen_plain(st: TerminalHubState, id: str) -> Option<st
         return .Some(vt.format_terminal_plain(e.term, 0u64))
     }
     .None
+}
+
+/// Erases the screen and scrollback of session `id`, here and on every attached client. The program in it
+/// is not told, so a shell shows its next prompt only after its next input. Returns whether `id` exists.
+pub fn TerminalHubState.clear(mut h: TerminalHubState, id: str) -> bool {
+    h.with_entry<()>(id, { mut e =>
+        e.ingest(std.bytes.of_str(CLEAR_VT).view_of())
+        // On the alternate screen the sequence leaves the primary one's scrollback alone.
+        e.term.clear_scrollback()
+    }).is_some()
 }
 
 /// Closes session `id`. A remote one returns its tunnel stream so the caller can close it there too.

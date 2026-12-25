@@ -1,0 +1,275 @@
+/// Tool output on the wire, Claude CLI tool events, terminal replay and clear, and text attachments.
+namespace agent
+
+priv fn stream_frames(hub: std.sync.Shared<std.sync.Mutex<EventHubState>>, topic: str) -> Vec<LiveFrame> {
+    std.sync.Shared.with_mutex<EventHubState, Catchup>(hub) { mut st => st.catch_up(topic, 0u64, "") }.frames
+}
+
+/// The `output` of each `tool_finished` frame of thread `a` after `emitted` went through [[RedactingEventSink]].
+priv fn finished_outputs(emitted: [str]) -> Vec<str> needs { std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.json.Bad } {
+    provide { http.SseHub.None, LiveFanout.None } {
+        let hub = std.sync.Shared.new_mutex<EventHubState>(EventHubState.new("p0-epoch")?)
+        defer { std.sync.Shared.release_mutex<EventHubState>(move hub) }
+        let scrubber = std.sync.Shared.new_mutex<SecretScrubber>(SecretScrubber.new(std.bytes.of_str("p0-test-key")))
+        defer { std.sync.Shared.release_mutex<SecretScrubber>(move scrubber) }
+        provide { RedactingEventSink("a", hub, scrubber) } {
+            for output in emitted {
+                EventSink.emit(.ToolFinished { call_id: "c1", name: "read_file", output: output.clone(), blocked: false })
+            }
+        }
+        let out: Vec<str> = []
+        for f in stream_frames(hub, thread_topic("a")) {
+            assert f.event == "tool_finished"
+            let c = std.json.Cursor.new(std.bytes.of_str(f.data))
+            assert c.field("call_id")?.as_str()? == "c1" && c.field("name")?.as_str()? == "read_file" && !c.field("blocked")?.as_bool()?
+            out.push(c.field("output")?.as_str()?)
+        }
+        out
+    }
+}
+
+test "tool_finished carries the tool's output with its secrets redacted" {
+    provide { std.sys.Host } {
+        let key = "sk-proj-1234567890abcdefghijklmnop"
+        let seen = finished_outputs(["plain \"text\"\n", "", "KEY=${key}\n"])?
+        assert seen.len() == 3u64
+        assert seen[0] == "plain \"text\"\n" && seen[1] == ""
+        assert seen[2].starts_with("KEY=[REDACTED:openai_key:") && !seen[2].contains(key)
+    }
+}
+
+test "tool_finished output is cut at 32 KiB on a character boundary, after redaction" {
+    provide { std.sys.Host } {
+        let cap = MAX_TOOL_OUTPUT_BYTES
+        let key = "sk-proj-1234567890abcdefghijklmnop"
+        // The key straddles the point of the cut, where a piece of it would no longer look like a key.
+        let straddling = "${"x".repeat(cap - TOOL_OUTPUT_CUT.len() - 11u64)} ${key} ${"y".repeat(cap)}"
+        let seen = finished_outputs(["a".repeat(cap), "a".repeat(cap + 1u64), "x${"é".repeat(cap)}", "${"漢".repeat(cap)}", straddling])?
+        assert seen[0] == "a".repeat(cap)
+        assert seen[1] == "${"a".repeat(cap - TOOL_OUTPUT_CUT.len())}${TOOL_OUTPUT_CUT}"
+        for i in 1u64..seen.len() {
+            assert seen[i].len() <= cap && seen[i].len() > cap - 4u64 && seen[i].ends_with(TOOL_OUTPUT_CUT)
+        }
+        assert !seen[4].contains("sk-proj")
+    }
+}
+
+test "a sink that cannot redact leaves tool output off the wire" {
+    provide { std.sys.Host, http.SseHub.None, LiveFanout.None } {
+        let hub = std.sync.Shared.new_mutex<EventHubState>(EventHubState.new("p0-epoch")?)
+        defer { std.sync.Shared.release_mutex<EventHubState>(move hub) }
+        provide { HubEventSink("a", hub) } {
+            EventSink.emit(.ToolFinished { call_id: "c1", name: "bash", output: "raw", blocked: true })
+        }
+        let frames = stream_frames(hub, thread_topic("a"))
+        assert frames.len() == 1u64 && frames[0].data == "{\"call_id\":\"c1\",\"name\":\"bash\",\"blocked\":true}"
+    }
+}
+
+priv const CLAUDE_TOOL_LINES: str = r##"{"type":"assistant","session_id":"s","parent_tool_use_id":null,"message":{"role":"assistant","content":[{"type":"text","text":"Reading"},{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"a \"b\".txt","n":[1,2]}},{"type":"tool_use","id":"t2","name":"Bash","input":{}}]}}
+{"type":"user","session_id":"s","parent_tool_use_id":null,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"line 1\nline 2"}]}}
+{"type":"assistant","parent_tool_use_id":"t2","message":{"content":[{"type":"tool_use","id":"nested","name":"Grep","input":{}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t2","is_error":true,"content":[{"type":"text","text":"exit 1"},{"type":"image","source":{}},{"type":"text","text":"é"}]}]}}
+{"type":"user","message":{"content":"just text"}}
+{"type":"result","session_id":"s","result":"done"}
+"##
+
+test "a claude cli turn reports the tools it runs and reads text attachments with the prompt" {
+    let seen = std.sync.Shared.new_mutex<Vec<Event>>([])
+    defer std.sync.Shared.release_mutex<Vec<Event>>(move seen)
+    provide { std.sys.Host, RecordingSink(seen), TurnAbort.None, NoopTurnControl } {
+        let td = std.r#test.TempDir.with_prefix("falq-claude-tools")?
+        defer { td.close() ?? () }
+        let program = "${td.path()}/claude"
+        std.sys.Fs.write_atomic("${td.path()}/lines", std.bytes.of_str(CLAUDE_TOOL_LINES).view_of())?
+        std.sys.Fs.write_atomic(program, b"#!/bin/sh\ndir=$(dirname \"$0\")\ncat > \"$dir/prompt\"\nprintf '%s\\n' \"$@\" > \"$dir/args\"\ncat \"$dir/lines\"\n")?
+        let _ = run_bash("chmod +x '${program}'", "", 5000u64)?
+        let req = ClaudeRunRequest {
+            prompt: "look",
+            program: program,
+            mcp_config_json: "{\"mcpServers\":{}}",
+            attachments: [text_file("notes.md", "text/markdown", "# Hi"), Attachment { mime_type: "image/png", filename: "shot.png", base64_data: "iVBORw0KGgo=" }],
+        }
+        assert run_claude_cli(req)?.text == "done"
+        assert take_events(seen) == [
+            .ToolStarted { call_id: "t1", name: "Read", args_json: "{\"file_path\":\"a \\\"b\\\".txt\",\"n\":[1,2]}" },
+            .ToolStarted { call_id: "t2", name: "Bash", args_json: "{}" },
+            .ToolFinished { call_id: "t1", name: "Read", output: "line 1\nline 2", blocked: false },
+            .ToolFinished { call_id: "t2", name: "Bash", output: "exit 1\n[image]\né", blocked: true },
+            .TurnFinished { text: "done", steps: 1u64, usage: TokenUsage {} },
+        ]
+        assert std.sys.Fs.read_text("${td.path()}/prompt")? == "look\n\n[Attached file: notes.md (text/markdown)]\n# Hi\n\n[Attachment: shot.png (image/png)]"
+        assert std.sys.Fs.read_text("${td.path()}/args")?.contains("--mcp-config\n{\"mcpServers\":{}}\n")
+    }
+}
+
+test "claude requests default to ten minutes and pass --mcp-config only when set" {
+    let req = ClaudeRunRequest { prompt: "hi", session_id: "s1" }
+    assert req.timeout_ms == 600_000u64 && claude_budget_ns(req) == 600_000_000_000u64
+    assert !build_claude_cli_args(req).contains("--mcp-config")
+    req.mcp_config_json = "{\"mcpServers\":{}}"
+    let args = build_claude_cli_args(req)
+    // The flag takes every value up to the next flag.
+    assert args[args.len() - 4u64..args.len()].to_vec() == ["--mcp-config", "{\"mcpServers\":{}}", "--resume", "s1"]
+    req.timeout_ms = 0u64
+    assert claude_budget_ns(req) == 600_000_000_000u64
+}
+
+test "a remote claude launch counts the attachments in the prompt's length" {
+    let req = ClaudeRunRequest { prompt: "é", attachments: [text_file("a.txt", "text/plain", "body")] }
+    assert claude_prompt(req) == "é\n\n[Attached file: a.txt (text/plain)]\nbody"
+    assert remote_claude_launch(req, .None).args[3] == "${claude_prompt(req).len()}"
+}
+
+/// A hub with one 5-row session `t`, whose shell would be on another machine.
+priv fn small_terminal_hub() -> TerminalHubState needs { std.sys.Random } fails { std.sys.IoError } {
+    let st = TerminalHubState.new()?
+    st.sessions.insert("t", new_term_entry("t", "/", pty_win_size(5u64, 40u64), .Remote { machine_id: "m", stream_id: 1u64 }))
+    st
+}
+
+priv fn print_to(mut st: TerminalHubState, text: str) {
+    st.ingest_remote("t", 1u64, std.bytes.of_str(text).view_of())
+}
+
+/// A client's own terminal after it was sent what a new client gets of `t`.
+priv fn attached_client(st: TerminalHubState) -> vt.Terminal {
+    let client = vt.Terminal.new(5u64, 40u64)
+    if st.sessions.get_view("t") is .Some(e) {
+        client.feed_str(terminal_replay_vt(e.term))
+    }
+    client
+}
+
+test "attaching replays the last 200 lines of scrollback above the screen" {
+    provide { std.sys.Host } {
+        let st = small_terminal_hub()?
+        for i in 1u64..301u64 {
+            print_to(mut st, "line-${i}.\r\n")
+        }
+        print_to(mut st, "$ ")
+        let client = attached_client(st)
+        assert st.screen_plain("t") == .Some(vt.format_terminal_plain(client, 0u64))
+        assert client.scrollback_len() == 200u64
+        assert client.scrollback_row_text(0u64).trim() == "line-97." && client.row_text(3u64).trim() == "line-300."
+        // What is typed next must land where it does on the hub's own screen.
+        print_to(mut st, "typed")
+        client.feed_str("typed")
+        assert st.screen_plain("t") == .Some(vt.format_terminal_plain(client, 0u64))
+    }
+}
+
+test "clear empties the screen and scrollback for the hub and for attached clients" {
+    provide { std.sys.Host } {
+        let st = small_terminal_hub()?
+        // Bracketed paste is a mode the running program relies on, so a clear must leave it on.
+        print_to(mut st, "\x1b[?2004h")
+        for i in 1u64..31u64 {
+            print_to(mut st, "secret-${i}\r\n")
+        }
+        let client = attached_client(st)
+        assert client.scrollback_len() > 0u64
+
+        let feed = new_term_feed()
+        defer { std.sync.Channel.release<TermFeed>(move feed) }
+        let boxed = match std.hot.try_box_new_shared<std.sync.Sink<TermFeed>>(feed.sink()) {
+            .Ok(h) => h
+            .Err(back) => {
+                std.sync.Sink.release<TermFeed>(move back)
+                0u64
+            }
+        }
+        let sub = TermSubscriber { id: 1u64, sink: boxed }
+        defer { release_subscriber(sub) }
+        let entry = new_term_entry("t", "/", pty_win_size(5u64, 40u64), .Exited)
+        if st.sessions.remove("t") is .Some(e) {
+            entry = move e
+        }
+        entry.subscribers.push(sub)
+        st.sessions.insert("t", move entry)
+
+        assert st.clear("t") && !st.clear("missing")
+        let told = feed.try_recv()
+        assert told is .Ok(.Output { data }) && data.view_of() == std.bytes.of_str(CLEAR_VT).view_of()
+        client.feed_str(CLEAR_VT)
+        assert client.scrollback_len() == 0u64 && vt.format_terminal_plain(client, 100u64).trim() == ""
+        assert st.sessions.get_view("t") is .Some(e) && e.term.scrollback_len() == 0u64 && vt.format_terminal_plain(e.term, 100u64).trim() == ""
+        assert st.sessions.get_view("t") is .Some(e) && e.term.modes().bracketed_paste
+
+        print_to(mut st, "after")
+        assert st.screen_plain("t") is .Some(s) && s.trim() == "after"
+
+        // On the alternate screen, the primary screen's scrollback goes too.
+        print_to(mut st, "${"old\r\n".repeat(20u64)}\x1b[?1049hediting")
+        assert st.clear("t") && st.screen_plain("t") is .Some(s) && s.trim() == ""
+        assert st.sessions.get_view("t") is .Some(e) && e.term.is_alt_screen() && e.term.primary.scrollback_len() == 0u64
+    }
+}
+
+test "a terminal prefers the user's SHELL and always has one to fall back on" {
+    assert shell_candidates([]) == ["/bin/bash", "/bin/sh"]
+    assert shell_candidates(["HOME=/h", "SHELL=/usr/bin/zsh"]) == ["/usr/bin/zsh", "/bin/bash", "/bin/sh"]
+    assert shell_candidates(["SHELL=/bin/bash"]) == ["/bin/bash", "/bin/sh"]
+    for unusable in ["SHELL=", "SHELL=zsh", "SHELL=/usr/sbin/nologin", "SHELL=/bin/false"] {
+        assert shell_candidates([unusable.clone()]) == ["/bin/bash", "/bin/sh"]
+    }
+}
+
+priv fn text_file(name: str, mime: str, body: str) -> Attachment {
+    Attachment { mime_type: mime.clone(), filename: name.clone(), base64_data: std.enc.base64_str(std.bytes.of_str(body).view_of(), .Standard) }
+}
+
+test "decode_text_attachment takes small UTF-8 text files only" {
+    assert decode_text_attachment(text_file("a.csv", "text/csv; charset=utf-8", "x,é\n")) == .Some("[Attached file: a.csv (text/csv; charset=utf-8)]\nx,é\n")
+    for (name, mime) in [("a", "application/json"), ("a", "application/toml"), ("a", "application/ld+json"), ("MAIN.RS", "application/octet-stream"), ("app.ts", "video/mp2t"), ("a.py", "")] {
+        assert decode_text_attachment(text_file(name, mime, "body")) == .Some("[Attached file: ${name} (${mime})]\nbody")
+    }
+    for (name, mime) in [("a.zip", "application/zip"), ("noext", "application/octet-stream"), ("clip.mp4", "video/mp4"), ("a.pdf", "application/pdf")] {
+        assert decode_text_attachment(text_file(name, mime, "body")) is .None
+    }
+    assert decode_text_attachment(text_file("a.txt", "text/plain", "a\0b")) is .None
+    assert decode_text_attachment(Attachment { mime_type: "text/plain", base64_data: "//79" }) is .None
+    assert decode_text_attachment(Attachment { mime_type: "text/plain", base64_data: "%%%" }) is .None
+    assert decode_text_attachment(Attachment { mime_type: "text/plain" }) is .None
+    // Each length modulo 3 pads differently at the limit.
+    for size in [131_070u64, 131_071u64, 131_072u64] {
+        assert decode_text_attachment(text_file("a.txt", "text/plain", "a".repeat(size))) is .Some(_)
+    }
+    for size in [131_073u64, 131_074u64, 131_075u64, 200_000u64] {
+        assert decode_text_attachment(text_file("a.txt", "text/plain", "a".repeat(size))) is .None
+    }
+}
+
+test "text attachments reach all four providers, binaries are stubbed, images and PDFs are unchanged" {
+    let msgs: Vec<Message> = [Message {
+        role: "user",
+        content: "Review",
+        attachments: [
+            text_file("cfg.json", "application/json", "{\"port\":1}"),
+            text_file("main.rs", "application/octet-stream", "fn main() {}"),
+            Attachment { mime_type: "application/zip", filename: "z.zip", base64_data: "UEsDBA==" },
+            Attachment { mime_type: "image/png", filename: "s.png", base64_data: "iVBORw0KGgo=" },
+            Attachment { mime_type: "application/pdf", filename: "d.pdf", base64_data: "JVBERi0=" },
+        ],
+    }]
+    let chat = encode_chat_request_json("gpt-5.4", "", msgs.view_of(), false)?
+    let responses = encode_responses_request_json("gpt-5.4", "", msgs.view_of(), false)?
+    let anthropic = encode_anthropic_request_json("claude-opus-5-6", "", msgs.view_of(), false, "o")?
+    let gemini = encode_gemini_request_json("gemini-3.5-flash", "", msgs.view_of(), false)?
+    for body in [chat.clone(), responses.clone(), anthropic.clone(), gemini.clone()] {
+        let probe = std.json.Writer.new()
+        probe.raw(body)?
+        assert body.contains("\"text\":\"[Attached file: cfg.json (application/json)]\\n{\\\"port\\\":1}\"")
+        assert body.contains("\"text\":\"[Attached file: main.rs (application/octet-stream)]\\nfn main() {}\"")
+        assert body.contains("\"text\":\"[Attachment: z.zip (application/zip)]\"") && !body.contains("UEsDBA==")
+    }
+    assert chat.contains("{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,iVBORw0KGgo=\"}}")
+    assert responses.contains("{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,iVBORw0KGgo=\"}")
+    for body in [chat.clone(), responses.clone()] {
+        assert body.contains("[Attachment: d.pdf (application/pdf)]")
+    }
+    assert anthropic.contains("{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"iVBORw0KGgo=\"}}")
+    assert anthropic.contains("{\"type\":\"document\",\"source\":{\"type\":\"base64\",\"media_type\":\"application/pdf\",\"data\":\"JVBERi0=\"}}")
+    assert gemini.contains("{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"iVBORw0KGgo=\"}}")
+    assert gemini.contains("{\"inlineData\":{\"mimeType\":\"application/pdf\",\"data\":\"JVBERi0=\"}}")
+}

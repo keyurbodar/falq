@@ -1,0 +1,392 @@
+namespace durable
+
+priv const CHECKPOINT_TURNS: u64 = 3u64
+priv const CHECKPOINT_THREADS: u64 = 3u64
+priv const CHECKPOINT_ORDINALS: u64 = 5u64
+priv const CHECKPOINT_MAX_STATES: u64 = 100000u64
+
+@derive(Copy, Eq, Hash, Show)
+priv enum CheckpointOp {
+    BeginTurn
+    EndTurn
+    MarkDirty
+    ClearDirty
+    BeginCapture
+    FinishCapture
+    AbortCapture
+    BeginRestore { target: u64 }
+    TouchIndex
+    FinishRestore { target: u64 }
+    RecoverIndex
+    AbortRestore
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum CheckpointAct {
+    Do { op: CheckpointOp }
+    /// A call that changed nothing. Kept apart so that fairness cannot be met by calls without effect.
+    Refuse { op: CheckpointOp }
+}
+
+/// The first per-call law that a transition broke.
+@derive(Copy, Eq, Hash, Show)
+priv enum CheckpointBreach {
+    None
+    Overlap
+    UnsafeRestore
+    TurnDuringRestore
+    OrdinalReused
+    IndexLost
+    Truncation
+    RefusedCallChangedState
+    Phase
+}
+
+/// The real state machine plus the world an observer sees around it.
+@derive(Eq, Hash, Show)
+priv struct CheckpointSpecState {
+    pub real: WorkspaceCheckpointSM
+    /// Ordinals of the checkpoints that exist, oldest first.
+    pub refs: Vec<u64>
+    /// Accepted captures and restores that have not ended.
+    pub capturing: bool
+    pub restoring: bool
+    /// The index on disk is the user's own, not one a restore has written.
+    pub index_intact: bool
+    pub breach: CheckpointBreach
+}
+
+/// A fault injected around the real call, to show that the checks can fail.
+@derive(Copy, Eq, Show)
+priv enum CheckpointBug {
+    None
+    RestoreIgnoresDirtyThreads
+    RestoreIgnoresActiveTurns
+    CaptureDuringRestore
+    TurnDuringRestore
+    AbortLeavesIndexDirty
+    DropsIndexBackup
+    OrdinalNotAdvanced
+    RollbackKeepsFuture
+    RollbackDropsTarget
+}
+
+@derive(Copy)
+priv struct CheckpointSpec { bug: CheckpointBug }
+
+priv fn CheckpointSpecState.blame(mut n: CheckpointSpecState, holds: bool, breach: CheckpointBreach) {
+    if !holds && n.breach == .None {
+        n.breach = breach
+    }
+}
+
+/// Runs one real call on a copy of `s` and records any law its result breaks.
+priv fn checkpoint_apply(m: CheckpointSpec, s: CheckpointSpecState, op: CheckpointOp) -> CheckpointSpecState {
+    let n = s.clone()
+    let ok = false
+    match op {
+        .BeginTurn => {
+            ok = n.real.begin_turn()
+            if m.bug == .TurnDuringRestore && !ok {
+                n.real.active_turns += 1u64
+                ok = true
+            }
+            n.blame(!ok || !s.restoring, .TurnDuringRestore)
+        }
+        .EndTurn => {
+            ok = n.real.end_turn()
+        }
+        .MarkDirty => {
+            ok = n.real.mark_other_dirty()
+            n.blame(!ok || !s.restoring, .TurnDuringRestore)
+        }
+        .ClearDirty => {
+            ok = n.real.clear_other_dirty()
+        }
+        .BeginCapture => {
+            ok = n.real.begin_capture()
+            if m.bug == .CaptureDuringRestore && s.restoring {
+                n.real.phase = .Capturing
+                ok = true
+            }
+            n.blame(!ok || (!s.capturing && !s.restoring), .Overlap)
+            n.capturing = n.capturing || ok
+        }
+        .FinishCapture => {
+            let got = n.real.finish_capture()
+            ok = got.is_some()
+            if got is .Some(ordinal) {
+                for r in s.refs {
+                    n.blame(ordinal > r, .OrdinalReused)
+                }
+                n.refs.push(ordinal)
+                n.capturing = false
+                if m.bug == .OrdinalNotAdvanced {
+                    n.real.captured_ordinals = s.real.captured_ordinals
+                }
+            }
+        }
+        .AbortCapture => {
+            ok = n.real.abort_capture()
+            n.capturing = n.capturing && !ok
+        }
+        .BeginRestore { target } => {
+            ok = n.real.begin_restore(target)
+            let skips = (m.bug == .RestoreIgnoresDirtyThreads && s.real.active_turns == 0u64) || (m.bug == .RestoreIgnoresActiveTurns && s.real.other_dirty_threads == 0u64)
+            if skips && !ok && s.real.phase == .Idle && s.refs.contains(target) {
+                n.real.phase = .Restoring
+                n.real.saved_user_index = true
+                n.real.failed_restore_recovered = false
+                ok = true
+            }
+            if m.bug == .DropsIndexBackup && ok {
+                n.real.saved_user_index = false
+            }
+            n.blame(!ok || (!s.capturing && !s.restoring), .Overlap)
+            // Exactly the safe restores of a live checkpoint are accepted.
+            let safe = s.real.active_turns == 0u64 && s.real.other_dirty_threads == 0u64
+            let free = !s.capturing && !s.restoring && s.refs.contains(target)
+            n.blame(ok == (safe && free), .UnsafeRestore)
+            n.restoring = n.restoring || ok
+        }
+        .TouchIndex => {
+            ok = n.real.touch_index()
+            n.index_intact = n.index_intact && !ok
+        }
+        .FinishRestore { target } => {
+            ok = n.real.finish_restore(target)
+            if ok {
+                n.refs = []
+                for r in s.refs {
+                    if r <= target {
+                        n.refs.push(r)
+                    }
+                }
+                n.blame(n.refs.contains(target), .Truncation)
+                n.restoring = false
+                // The restored index is the user's from here on.
+                n.index_intact = true
+                if m.bug == .RollbackKeepsFuture {
+                    n.real.captured_ordinals = s.real.captured_ordinals
+                }
+                if m.bug == .RollbackDropsTarget {
+                    n.real.captured_ordinals = target
+                }
+            }
+        }
+        .RecoverIndex => {
+            ok = n.real.recover_index()
+            // Only a backup that is still held can be put back.
+            n.index_intact = n.index_intact || (ok && s.real.saved_user_index)
+        }
+        .AbortRestore => {
+            ok = n.real.abort_restore()
+            if m.bug == .AbortLeavesIndexDirty && s.restoring && !ok {
+                n.real.phase = .Idle
+                n.real.saved_user_index = false
+                n.real.index_dirty_during_restore = false
+                ok = true
+            }
+            n.blame(!ok || (n.index_intact && n.real.failed_restore_recovered), .IndexLost)
+            n.blame(n.real.captured_ordinals == s.real.captured_ordinals, .Truncation)
+            n.restoring = n.restoring && !ok
+        }
+    }
+    n.blame(ok || n.real == s.real, .RefusedCallChangedState)
+    // Capturing and Restoring are only ever entered from Idle and left to Idle.
+    n.blame(n.real.phase == s.real.phase || n.real.phase == .Idle || s.real.phase == .Idle, .Phase)
+    n
+}
+
+priv fn checkpoint_ops(s: CheckpointSpecState) -> Vec<CheckpointOp> {
+    let ops: Vec<CheckpointOp> = [
+        .EndTurn, .ClearDirty, .BeginCapture, .AbortCapture, .TouchIndex, .RecoverIndex, .AbortRestore,
+    ]
+    if s.real.active_turns < CHECKPOINT_TURNS {
+        ops.push(.BeginTurn)
+    }
+    if s.real.other_dirty_threads < CHECKPOINT_THREADS {
+        ops.push(.MarkDirty)
+    }
+    if s.refs.len() < CHECKPOINT_ORDINALS {
+        ops.push(.FinishCapture)
+    }
+    // One ordinal past the newest is a call that must be refused.
+    for t in 0u64..=s.refs.len() {
+        ops.push(.BeginRestore { target: t })
+        ops.push(.FinishRestore { target: t })
+    }
+    ops
+}
+
+impl verify.Named<CheckpointAct> for CheckpointSpec {
+    fn action_name(_m: CheckpointSpec, a: CheckpointAct) -> str {
+        match a {
+            .Do { op } => "${op}"
+            .Refuse { op } => "refuse ${op}"
+        }
+    }
+}
+
+impl verify.Model<CheckpointSpecState, CheckpointAct> for CheckpointSpec {
+    fn init(_m: CheckpointSpec, mut out: Vec<CheckpointSpecState>) {
+        out.push(CheckpointSpecState {
+            real: WorkspaceCheckpointSM.new(),
+            refs: [],
+            capturing: false,
+            restoring: false,
+            index_intact: true,
+            breach: .None,
+        })
+    }
+
+    fn actions(m: CheckpointSpec, s: CheckpointSpecState, mut out: Vec<CheckpointAct>) {
+        for op in checkpoint_ops(s) {
+            if checkpoint_apply(m, s, op) == s {
+                out.push(.Refuse { op: op })
+            } else {
+                out.push(.Do { op: op })
+            }
+        }
+    }
+
+    fn step(m: CheckpointSpec, s: CheckpointSpecState, a: CheckpointAct) -> Option<CheckpointSpecState> {
+        let op = match a {
+            .Do { op } => op
+            .Refuse { op } => op
+        }
+        .Some(checkpoint_apply(m, s, op))
+    }
+
+    fn check(_m: CheckpointSpec, s: CheckpointSpecState, mut bad: Vec<verify.FailureId>) {
+        if s.breach != .None {
+            bad.push(verify.FailureId.invariant("call", .Custom(std.text.show(s.breach))))
+        }
+        let r = s.real
+        if (s.capturing && s.restoring) || s.capturing != (r.phase == .Capturing) || s.restoring != (r.phase == .Restoring) {
+            bad.push(verify.FailureId.invariant("exclusion", .Custom("phase_disagrees_with_running_work")))
+        }
+        if s.restoring && (r.active_turns > 0u64 || r.other_dirty_threads > 0u64) {
+            bad.push(verify.FailureId.invariant("shared_workspace", .Custom("restore_under_other_work")))
+        }
+        if r.saved_user_index != s.restoring {
+            bad.push(verify.FailureId.invariant("backup", .Custom("index_backup_not_held_exactly_while_restoring")))
+        }
+        if s.index_intact == r.index_dirty_during_restore || (!s.restoring && !s.index_intact) {
+            bad.push(verify.FailureId.invariant("index", .Custom("user_index_lost")))
+        }
+        let dense = r.captured_ordinals == s.refs.len()
+        for i in 0u64..s.refs.len() {
+            dense = dense && s.refs[i] == i
+        }
+        if !dense {
+            bad.push(verify.FailureId.invariant("ordinals", .Custom("ordinals_disagree_with_live_checkpoints")))
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum CheckpointPred { Busy, Free }
+
+@derive(Copy, Eq, Show)
+priv enum CheckpointLaw { EndCapture, FinishRestore, AbortRestore }
+
+impl verify.Temporal<CheckpointSpecState, CheckpointAct, CheckpointPred, CheckpointLaw> for CheckpointSpec {
+    fn holds(_m: CheckpointSpec, p: CheckpointPred, s: CheckpointSpecState) -> bool {
+        (p == .Free) == (s.real.phase == .Idle)
+    }
+
+    fn law(_m: CheckpointSpec, a: CheckpointAct) -> Option<CheckpointLaw> {
+        match a {
+            .Do { op: .FinishCapture | .AbortCapture } => .Some(.EndCapture)
+            .Do { op: .FinishRestore { .. } } => .Some(.FinishRestore)
+            .Do { op: .AbortRestore } => .Some(.AbortRestore)
+            _ => .None
+        }
+    }
+
+    fn law_bit(_m: CheckpointSpec, law: CheckpointLaw) -> u8 {
+        match law {
+            .EndCapture => 0u8
+            .FinishRestore => 1u8
+            .AbortRestore => 2u8
+        }
+    }
+
+    fn properties(_m: CheckpointSpec, mut props: Vec<verify.Property<CheckpointPred>>, mut fair: Vec<verify.Fairness<CheckpointLaw>>) {
+        props.push(.LeadsTo { trigger: .Busy, response: .Free })
+        for law in [CheckpointLaw.EndCapture, CheckpointLaw.FinishRestore, CheckpointLaw.AbortRestore] {
+            fair.push(.Weak { law: law })
+        }
+    }
+}
+
+test "pkg/verify proves exclusion, shared-workspace safety, index preservation and ordinal order" {
+    let sp = verify.spec<CheckpointSpec, CheckpointSpecState, CheckpointAct>(CheckpointSpec { bug: .None })
+    let space = sp.explore(verify.ExploreOptions { name: "checkpoint", deadlock: true, max_states: .Some(CHECKPOINT_MAX_STATES) })
+    assert space.is_exhausted() && space.states_len() >= 360u64
+    sp.liveness(space, .{ name: "checkpoint" })
+
+    // If nobody has to end a capture or restore, one may run forever; otherwise the proof above is vacuous.
+    let props: Vec<verify.Property<CheckpointPred>> = [.LeadsTo { trigger: .Busy, response: .Free }]
+    let unfair: Vec<verify.Fairness<CheckpointLaw>> = []
+    sp.try_liveness_of(space, props, unfair, .{ name: "checkpoint" }).assert_violated()
+}
+
+priv fn checkpoint_mutant(bug: CheckpointBug, op: str, why: str) -> verify.BreakVerdict {
+    let sp = verify.spec<CheckpointSpec, CheckpointSpecState, CheckpointAct>(CheckpointSpec { bug: bug })
+    let found = sp.try_explore(verify.ExploreOptions { name: "checkpoint", max_states: .Some(CHECKPOINT_MAX_STATES) })
+    verify.breaks(std.text.show(bug), found.verdict, op: .Some(op.clone()), kind: .Some(.Custom(why.clone())))
+}
+
+test "the checkpoint model catches every injected fault" {
+    verify.assert_all_break([
+        checkpoint_mutant(.RestoreIgnoresDirtyThreads, "call", "CheckpointBreach.UnsafeRestore"),
+        checkpoint_mutant(.RestoreIgnoresActiveTurns, "call", "CheckpointBreach.UnsafeRestore"),
+        checkpoint_mutant(.CaptureDuringRestore, "call", "CheckpointBreach.Overlap"),
+        checkpoint_mutant(.TurnDuringRestore, "call", "CheckpointBreach.TurnDuringRestore"),
+        checkpoint_mutant(.AbortLeavesIndexDirty, "call", "CheckpointBreach.IndexLost"),
+        checkpoint_mutant(.DropsIndexBackup, "backup", "index_backup_not_held_exactly_while_restoring"),
+        checkpoint_mutant(.OrdinalNotAdvanced, "ordinals", "ordinals_disagree_with_live_checkpoints"),
+        checkpoint_mutant(.RollbackKeepsFuture, "ordinals", "ordinals_disagree_with_live_checkpoints"),
+        checkpoint_mutant(.RollbackDropsTarget, "ordinals", "ordinals_disagree_with_live_checkpoints"),
+    ])
+}
+
+priv fn workspace_with(checkpoints: u64) -> WorkspaceCheckpointSM {
+    let s = WorkspaceCheckpointSM.new()
+    for i in 0u64..checkpoints {
+        assert s.begin_capture() && s.finish_capture() == .Some(i)
+    }
+    s
+}
+
+test "a restore is refused under active turns, other threads' work, a capture or an unknown target" {
+    let s = workspace_with(2u64)
+    assert s.begin_turn() && !s.begin_restore(0u64)
+    assert s.end_turn() && !s.end_turn()
+    assert s.mark_other_dirty() && !s.begin_restore(0u64)
+    assert s.clear_other_dirty() && !s.clear_other_dirty()
+    assert s.begin_capture() && !s.begin_capture() && !s.begin_restore(0u64)
+    assert s.abort_capture() && !s.abort_capture()
+    assert !s.begin_restore(2u64) && s == workspace_with(2u64)
+    assert s.begin_restore(1u64)
+    assert !s.begin_capture() && !s.begin_turn() && !s.mark_other_dirty() && !s.begin_restore(0u64)
+}
+
+test "a rollback drops later checkpoints and capture continues right after its target" {
+    let s = workspace_with(4u64)
+    assert s.begin_restore(1u64) && s.touch_index() && s.finish_restore(1u64)
+    assert s == workspace_with(2u64)
+    assert s.begin_capture() && s.finish_capture() == .Some(2u64)
+}
+
+test "a failed restore cannot end before the index is back, and keeps every checkpoint" {
+    let s = workspace_with(3u64)
+    assert s.begin_restore(0u64) && s.saved_user_index && !s.recover_index()
+    assert s.touch_index() && !s.abort_restore()
+    assert s.recover_index() && !s.touch_index() && !s.finish_restore(0u64)
+    assert s.abort_restore() && s.failed_restore_recovered && !s.saved_user_index
+    assert s.phase == .Idle && s.captured_ordinals == 3u64
+    assert s.begin_restore(0u64) && !s.failed_restore_recovered
+}

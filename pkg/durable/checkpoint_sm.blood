@@ -1,0 +1,147 @@
+/// Pure, formally verified state machine for one workspace's checkpoints: capture and restore never
+/// overlap, a restore never runs under other work, a failed restore gives the user's git index back, and
+/// checkpoint ordinals only grow until a rollback drops the ones after its target.
+namespace durable
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CheckpointPhase { Idle, Capturing, Restoring }
+
+/// A restore runs `begin_restore`, `touch_index` before git may write the index, then `finish_restore`.
+/// If it fails it runs `recover_index` when the index was touched, then `abort_restore`.
+@derive(Copy, Eq, Hash, Show)
+pub struct WorkspaceCheckpointSM {
+    pub phase: CheckpointPhase = .Idle
+    /// Turns running in this workspace, whichever thread they belong to.
+    pub active_turns: u64 = 0u64
+    /// Other threads whose uncommitted work shares this workspace.
+    pub other_dirty_threads: u64 = 0u64
+    /// Live checkpoints. Their ordinals are exactly `0..captured_ordinals`.
+    pub captured_ordinals: u64 = 0u64
+    /// A backup of the user's index is held. True for the whole of a restore and never outside one.
+    pub saved_user_index: bool = false
+    /// The running restore may have changed the user's index.
+    pub index_dirty_during_restore: bool = false
+    /// The last restore failed, and the index is as it was before that restore began.
+    pub failed_restore_recovered: bool = false
+}
+
+pub fn WorkspaceCheckpointSM.new() -> WorkspaceCheckpointSM {
+    WorkspaceCheckpointSM {}
+}
+
+/// Starts a turn. Refused while a restore is rewriting the files the turn would read.
+pub fn WorkspaceCheckpointSM.begin_turn(mut s: WorkspaceCheckpointSM) -> bool {
+    if s.phase == .Restoring {
+        return false
+    }
+    s.active_turns += 1u64
+    true
+}
+
+pub fn WorkspaceCheckpointSM.end_turn(mut s: WorkspaceCheckpointSM) -> bool {
+    if s.active_turns == 0u64 {
+        return false
+    }
+    s.active_turns -= 1u64
+    true
+}
+
+/// Records that another thread has work in this workspace. Refused during a restore, as `begin_turn` is.
+pub fn WorkspaceCheckpointSM.mark_other_dirty(mut s: WorkspaceCheckpointSM) -> bool {
+    if s.phase == .Restoring {
+        return false
+    }
+    s.other_dirty_threads += 1u64
+    true
+}
+
+pub fn WorkspaceCheckpointSM.clear_other_dirty(mut s: WorkspaceCheckpointSM) -> bool {
+    if s.other_dirty_threads == 0u64 {
+        return false
+    }
+    s.other_dirty_threads -= 1u64
+    true
+}
+
+/// Starts a capture. Allowed while turns run, since a capture changes no file of the user's.
+pub fn WorkspaceCheckpointSM.begin_capture(mut s: WorkspaceCheckpointSM) -> bool {
+    if s.phase != .Idle {
+        return false
+    }
+    s.phase = .Capturing
+    true
+}
+
+/// Commits the running capture and returns its ordinal, one past the newest live one.
+pub fn WorkspaceCheckpointSM.finish_capture(mut s: WorkspaceCheckpointSM) -> Option<u64> {
+    if s.phase != .Capturing {
+        return .None
+    }
+    let ordinal = s.captured_ordinals
+    s.captured_ordinals += 1u64
+    s.phase = .Idle
+    .Some(ordinal)
+}
+
+/// Drops the running capture. Its ordinal was never published, so the next capture gets it.
+pub fn WorkspaceCheckpointSM.abort_capture(mut s: WorkspaceCheckpointSM) -> bool {
+    if s.phase != .Capturing {
+        return false
+    }
+    s.phase = .Idle
+    true
+}
+
+/// Starts a restore to checkpoint `target`, taking the index backup. Refused while anything else runs,
+/// while any turn is active, while another thread has work here, or when `target` is not live.
+pub fn WorkspaceCheckpointSM.begin_restore(mut s: WorkspaceCheckpointSM, target: u64) -> bool {
+    if s.phase != .Idle || s.active_turns > 0u64 || s.other_dirty_threads > 0u64 || target >= s.captured_ordinals {
+        return false
+    }
+    s.phase = .Restoring
+    s.saved_user_index = true
+    s.failed_restore_recovered = false
+    true
+}
+
+/// Records that the restore is about to write the user's index. Refused once the restore has failed.
+pub fn WorkspaceCheckpointSM.touch_index(mut s: WorkspaceCheckpointSM) -> bool {
+    if s.phase != .Restoring || s.failed_restore_recovered {
+        return false
+    }
+    s.index_dirty_during_restore = true
+    true
+}
+
+/// Commits the running restore and drops every checkpoint after `target`.
+pub fn WorkspaceCheckpointSM.finish_restore(mut s: WorkspaceCheckpointSM, target: u64) -> bool {
+    if s.phase != .Restoring || s.failed_restore_recovered || target >= s.captured_ordinals {
+        return false
+    }
+    s.captured_ordinals = target + 1u64
+    s.saved_user_index = false
+    s.index_dirty_during_restore = false
+    s.phase = .Idle
+    true
+}
+
+/// Records that a failed restore put the index backup back. After this the restore can only abort.
+pub fn WorkspaceCheckpointSM.recover_index(mut s: WorkspaceCheckpointSM) -> bool {
+    if s.phase != .Restoring || !s.index_dirty_during_restore {
+        return false
+    }
+    s.index_dirty_during_restore = false
+    s.failed_restore_recovered = true
+    true
+}
+
+/// Ends a failed restore, keeping every checkpoint. Refused until a touched index has been recovered.
+pub fn WorkspaceCheckpointSM.abort_restore(mut s: WorkspaceCheckpointSM) -> bool {
+    if s.phase != .Restoring || s.index_dirty_during_restore {
+        return false
+    }
+    s.saved_user_index = false
+    s.failed_restore_recovered = true
+    s.phase = .Idle
+    true
+}

@@ -84,6 +84,9 @@ pub fn main() -> u8 {
             "models" => run_cli_models(rest.view_of())
             "mcp" => run_cli_mcp(rest.view_of())
             "vault" => run_cli_vault(rest.view_of())
+            "mcp-bridge" => provide { http.DnsLookup } {
+                provide { http.Client.Reactor(provider_client()) } { run_mcp_bridge_cli(rest.view_of()).to_u8() }
+            }
             "status" => run_status(try {
                 .Ok(cli_print("${std.json.encode(store.git_summary(if rest.is_empty() { "." } else { rest[0] })?)}\n"))
             } catch {

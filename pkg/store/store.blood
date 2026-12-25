@@ -56,8 +56,13 @@ priv fn converge_web_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails
     ensure_text_column(mut db, "threads", "runtime_mode", "auto")?
     ensure_text_column(mut db, "threads", "tags_json", "[]")?
     ensure_text_column(mut db, "projects", "default_model", "")?
+    ensure_text_column(mut db, "projects", "default_harness", "")?
     let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_checkpoints_thread ON file_checkpoints(thread_id, created_at)")?
     let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_checkpoints_path ON file_checkpoints(path)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS vcs_checkpoints (turn_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, ordinal INTEGER NOT NULL, scope_id TEXT NOT NULL, baseline_ref TEXT NOT NULL, post_ref TEXT NOT NULL DEFAULT '', cwd TEXT NOT NULL, created_at_ms INTEGER NOT NULL, UNIQUE (thread_id, ordinal))")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS provider_status_cache (harness_id TEXT PRIMARY KEY, ok INTEGER NOT NULL, payload_json TEXT NOT NULL, error TEXT NOT NULL DEFAULT '', probed_at_ms INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS held_queues (thread_id TEXT PRIMARY KEY, held_at_ms INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS approval_grants (thread_id TEXT NOT NULL, tool TEXT NOT NULL, granted_at_ms INTEGER NOT NULL, PRIMARY KEY (thread_id, tool))")?
 }
 
 priv fn sql_bool(b: bool) -> bsqlite.OwnedVal {
@@ -207,6 +212,9 @@ pub fn Store.delete_thread(mut s: Store, id: str) needs { std.sys.Fs } fails { b
         let _ = db.exec_params("DELETE FROM turn_items WHERE thread_id = ?", params.view_of())?
         let _ = db.exec_params("DELETE FROM pending_requests WHERE thread_id = ?", params.view_of())?
         let _ = db.exec_params("DELETE FROM subagents WHERE task_id = ?", params.view_of())?
+        let _ = db.exec_params("DELETE FROM vcs_checkpoints WHERE thread_id = ?", params.view_of())?
+        let _ = db.exec_params("DELETE FROM held_queues WHERE thread_id = ?", params.view_of())?
+        let _ = db.exec_params("DELETE FROM approval_grants WHERE thread_id = ?", params.view_of())?
         let _ = db.exec_params("DELETE FROM threads WHERE id = ?", params.view_of())?
     }?
     let _ = s.thread_cache.remove(id.clone())
@@ -300,9 +308,10 @@ pub fn Store.upsert_project(mut s: Store, p: ProjectRow) needs { std.sys.Fs } fa
         .Int(p.created_at),
         .Int(p.updated_at),
         sql_text(p.default_model),
+        sql_text(p.default_harness),
     ]
     let _ = s.db.exec_params(
-        "INSERT OR REPLACE INTO projects (id, name, cwd, machine_id, setup_script, created_at, updated_at, default_model) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT OR REPLACE INTO projects (id, name, cwd, machine_id, setup_script, created_at, updated_at, default_model, default_harness) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         params.view_of(),
     )?
 }
@@ -313,7 +322,7 @@ pub fn Store.list_projects(mut s: Store) -> Vec<ProjectRow> needs { std.sys.Fs }
 
 priv fn db_list_projects(mut db: bsqlite.Database) -> Vec<ProjectRow> needs { std.sys.Fs } fails { bsqlite.Error } {
     let rs = db.query_params(
-        "SELECT id, name, cwd, machine_id, setup_script, created_at, updated_at, default_model FROM projects ORDER BY updated_at DESC",
+        "SELECT id, name, cwd, machine_id, setup_script, created_at, updated_at, default_model, default_harness FROM projects ORDER BY updated_at DESC",
         [],
     )?
     let out: Vec<ProjectRow> = Vec.with_capacity(rs.rows.len())
@@ -333,13 +342,15 @@ priv fn decode_project_row(vals: [bsqlite.OwnedVal]) -> ProjectRow {
         created_at: val_int(vals[5]),
         updated_at: val_int(vals[6]),
         default_model: val_text(vals[7]),
+        // [[ReaderPool.get_project]] selects no harness.
+        default_harness: if vals.len() > 8u64 { val_text(vals[8]) } else { "" },
     }
 }
 
 pub fn Store.get_project(mut s: Store, id: str) -> Option<ProjectRow> needs { std.sys.Fs } fails { bsqlite.Error } {
     let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
     let rs = s.db.query_params(
-        "SELECT id, name, cwd, machine_id, setup_script, created_at, updated_at, default_model FROM projects WHERE id = ?",
+        "SELECT id, name, cwd, machine_id, setup_script, created_at, updated_at, default_model, default_harness FROM projects WHERE id = ?",
         params.view_of(),
     )?
     if rs.rows.is_empty() { .None } else { .Some(decode_project_row(rs.rows[0].vals.view_of())) }
@@ -353,16 +364,18 @@ pub fn Store.update_project(
     name: Option<str> = .None,
     root_path: Option<str> = .None,
     default_model: Option<str> = .None,
+    default_harness: Option<str> = .None,
 ) -> Option<ProjectRow> needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let params: Vec<bsqlite.OwnedVal> = [
         sql_opt_text(name),
         sql_opt_text(root_path),
         sql_opt_text(default_model),
+        sql_opt_text(default_harness),
         .Int(std.sys.Clock.wall().ns / 1_000_000i64),
         sql_text(id),
     ]
     let _ = s.db.exec_params(
-        "UPDATE projects SET name = COALESCE(?, name), cwd = COALESCE(?, cwd), default_model = COALESCE(?, default_model), updated_at = MAX(updated_at + 1, ?) WHERE id = ?",
+        "UPDATE projects SET name = COALESCE(?, name), cwd = COALESCE(?, cwd), default_model = COALESCE(?, default_model), default_harness = COALESCE(?, default_harness), updated_at = MAX(updated_at + 1, ?) WHERE id = ?",
         params.view_of(),
     )?
     s.get_project(id)?
@@ -1074,4 +1087,143 @@ priv fn db_search_threads(mut db: bsqlite.Database, query: str, limit: i64) -> V
         out.push(decode_thread_row(r.vals.view_of()))
     }
     out
+}
+
+/// The worktree before and after one turn, as refs of [[capture_vcs_checkpoint]].
+@derive(std.Json, Eq, Show)
+pub struct VcsCheckpointRow {
+    pub thread_id: str
+    pub turn_id: str
+    /// Counts the turns of the thread that have a checkpoint, from 1.
+    pub ordinal: i64
+    /// What the refs are filed under in the repository.
+    pub scope_id: str
+    pub baseline_ref: str
+    /// Empty until the turn has ended.
+    pub post_ref: str = ""
+    /// Where the turn worked.
+    pub cwd: str
+    pub created_at_ms: i64
+}
+
+priv const VCS_CHECKPOINT_COLUMNS: str = "thread_id, turn_id, ordinal, scope_id, baseline_ref, post_ref, cwd, created_at_ms"
+
+/// Saves the checkpoint of `row.turn_id`, or completes the one it has. The baseline of a turn that runs again after a
+/// crash stays the first one, from before the turn changed anything.
+pub fn Store.insert_vcs_checkpoint(mut s: Store, row: VcsCheckpointRow) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(row.thread_id),
+        sql_text(row.turn_id),
+        .Int(row.ordinal),
+        sql_text(row.scope_id),
+        sql_text(row.baseline_ref),
+        sql_text(row.post_ref),
+        sql_text(row.cwd),
+        .Int(row.created_at_ms),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT INTO vcs_checkpoints (${VCS_CHECKPOINT_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (turn_id) DO UPDATE SET post_ref = excluded.post_ref",
+        params.view_of(),
+    )?
+}
+
+pub fn Store.get_vcs_checkpoint_by_turn(mut s: Store, turn_id: str) -> Option<VcsCheckpointRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(turn_id)]
+    let rs = s.db.query_params("SELECT ${VCS_CHECKPOINT_COLUMNS} FROM vcs_checkpoints WHERE turn_id = ?", params.view_of())?
+    if rs.rows.is_empty() { .None } else { .Some(decode_vcs_checkpoint(rs.rows[0].vals.view_of())) }
+}
+
+/// The checkpoints of a thread, first turn first.
+pub fn Store.list_vcs_checkpoints(mut s: Store, thread_id: str) -> Vec<VcsCheckpointRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
+    let rs = s.db.query_params("SELECT ${VCS_CHECKPOINT_COLUMNS} FROM vcs_checkpoints WHERE thread_id = ? ORDER BY ordinal", params.view_of())?
+    [decode_vcs_checkpoint(r.vals.view_of()) for r in rs.rows]
+}
+
+/// Forgets the checkpoints of the turns after `keep_through`, and returns how many there were.
+pub fn Store.delete_vcs_checkpoints_after_ordinal(mut s: Store, thread_id: str, keep_through: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), .Int(keep_through)]
+    s.db.exec_params("DELETE FROM vcs_checkpoints WHERE thread_id = ? AND ordinal > ?", params.view_of())?
+}
+
+priv fn decode_vcs_checkpoint(vals: [bsqlite.OwnedVal]) -> VcsCheckpointRow {
+    VcsCheckpointRow {
+        thread_id: val_text(vals[0]),
+        turn_id: val_text(vals[1]),
+        ordinal: val_int(vals[2]),
+        scope_id: val_text(vals[3]),
+        baseline_ref: val_text(vals[4]),
+        post_ref: val_text(vals[5]),
+        cwd: val_text(vals[6]),
+        created_at_ms: val_int(vals[7]),
+    }
+}
+
+/// What a harness said about itself when it was last probed.
+@derive(std.Json, Eq, Show)
+pub struct ProviderStatusRow {
+    pub harness_id: str
+    pub ok: bool
+    /// The caller's own description of the harness.
+    pub payload_json: str
+    pub error: str = ""
+    pub probed_at_ms: i64
+}
+
+pub fn Store.upsert_provider_status(mut s: Store, row: ProviderStatusRow) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(row.harness_id), sql_bool(row.ok), sql_text(row.payload_json), sql_text(row.error), .Int(row.probed_at_ms)]
+    let _ = s.db.exec_params(
+        "INSERT OR REPLACE INTO provider_status_cache (harness_id, ok, payload_json, error, probed_at_ms) VALUES (?, ?, ?, ?, ?)",
+        params.view_of(),
+    )?
+}
+
+pub fn Store.get_provider_status(mut s: Store, harness_id: str) -> Option<ProviderStatusRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(harness_id)]
+    let rs = s.db.query_params("SELECT harness_id, ok, payload_json, error, probed_at_ms FROM provider_status_cache WHERE harness_id = ?", params.view_of())?
+    if rs.rows.is_empty() { return .None }
+    let vals = rs.rows[0].vals.view_of()
+    .Some(ProviderStatusRow {
+        harness_id: val_text(vals[0]),
+        ok: val_int(vals[1]) != 0i64,
+        payload_json: val_text(vals[2]),
+        error: val_text(vals[3]),
+        probed_at_ms: val_int(vals[4]),
+    })
+}
+
+/// Keeps the follow-ups of a thread waiting when its turns end, or lets them start again.
+pub fn Store.set_queue_held(mut s: Store, thread_id: str, held: bool, now_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = if held { [sql_text(thread_id), .Int(now_ms)] } else { [sql_text(thread_id)] }
+    let sql = if held { "INSERT OR IGNORE INTO held_queues (thread_id, held_at_ms) VALUES (?, ?)" } else { "DELETE FROM held_queues WHERE thread_id = ?" }
+    let _ = s.db.exec_params(sql, params.view_of())?
+}
+
+pub fn Store.is_queue_held(mut s: Store, thread_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
+    !s.db.query_params("SELECT 1 FROM held_queues WHERE thread_id = ?", params.view_of())?.rows.is_empty()
+}
+
+/// Forgets a routine; false when there is none.
+pub fn Store.delete_routine(mut s: Store, id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
+    s.db.exec_params("DELETE FROM routines WHERE id = ?", params.view_of())? > 0i64
+}
+
+/// Moves a thread to the directory `cwd`. The sessions its harnesses kept belong to the old one, and are forgotten.
+pub fn Store.move_thread(mut s: Store, id: str, cwd: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(cwd), sql_text(id), sql_text(cwd)]
+    let _ = s.db.exec_params("UPDATE threads SET cwd = ?, provider_session_ids_json = '{}' WHERE id = ? AND cwd <> ?", params.view_of())?
+    let _ = s.thread_cache.remove(id.clone())
+}
+
+/// Remembers that a person always allows `tool` on a thread.
+pub fn Store.add_approval_grant(mut s: Store, thread_id: str, tool: str, now_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), sql_text(tool), .Int(now_ms)]
+    let _ = s.db.exec_params("INSERT OR IGNORE INTO approval_grants (thread_id, tool, granted_at_ms) VALUES (?, ?, ?)", params.view_of())?
+}
+
+pub fn Store.has_approval_grant(mut s: Store, thread_id: str, tool: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), sql_text(tool)]
+    !s.db.query_params("SELECT 1 FROM approval_grants WHERE thread_id = ? AND tool = ?", params.view_of())?.rows.is_empty()
 }

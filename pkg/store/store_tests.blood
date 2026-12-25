@@ -1201,6 +1201,8 @@ test "a project is patched field by field and deleted once" {
         assert named == ProjectRow { name: "Two", updated_at: named.updated_at, ..p.clone() } && named.updated_at > 1i64
         let .Some(moved) = db.update_project("p", .None, .Some("/two"), .Some("m"))? else { assert false }
         assert moved == ProjectRow { cwd: "/two", default_model: "m", updated_at: moved.updated_at, ..named.clone() }
+        let .Some(moved) = db.update_project("p", .None, .None, .None, .Some("codex"))? else { assert false }
+        assert moved.default_harness == "codex" && moved.default_model == "m"
         assert db.list_projects()? == [moved.clone()] && db.workspace_snapshot(10i64)?.projects == [moved]
         assert db.update_project("nope", .Some("x"))? == .None
         assert db.delete_project("p")? && !db.delete_project("p")? && db.list_projects()?.is_empty()
@@ -1295,5 +1297,68 @@ test "checkpoint spans come with their end and their directory in one query" {
         for id in ["t1", "t2", "t3", "none"] { assert db.turn_checkpoint_spans(id)? == pool.turn_checkpoint_spans(id)? }
         for id in ["a", "b", "none"] { assert db.thread_checkpoint_spans(id)? == pool.thread_checkpoint_spans(id)? }
         assert pool.turn_checkpoint_spans("none")? == CheckpointSpans {} && pool.thread_checkpoint_spans("none")? == CheckpointSpans {}
+    }
+}
+
+test "vcs checkpoints keep a turn's first baseline, are listed in order, and go with their thread" {
+    provide { std.sys.Host } {
+        let db = Store.open_memory()?
+        defer { db.close() }
+        let first = VcsCheckpointRow { thread_id: "a", turn_id: "t1", ordinal: 1i64, scope_id: "a", baseline_ref: "refs/b1", cwd: "/w", created_at_ms: 5i64 }
+        db.insert_vcs_checkpoint(first)?
+        db.insert_vcs_checkpoint(VcsCheckpointRow { ordinal: 9i64, baseline_ref: "refs/late", post_ref: "refs/p1", ..first.clone() })?
+        let done = VcsCheckpointRow { post_ref: "refs/p1", ..first.clone() }
+        assert db.get_vcs_checkpoint_by_turn("t1")? == .Some(done) && db.get_vcs_checkpoint_by_turn("t9")? is .None
+        for i in 2i64..5i64 {
+            db.insert_vcs_checkpoint(VcsCheckpointRow { turn_id: "t${i}", ordinal: i, ..first.clone() })?
+        }
+        db.insert_vcs_checkpoint(VcsCheckpointRow { thread_id: "b", turn_id: "u1", ..first.clone() })?
+        assert [c.turn_id.clone() for c in db.list_vcs_checkpoints("a")?] == ["t1", "t2", "t3", "t4"]
+        assert db.delete_vcs_checkpoints_after_ordinal("a", 2i64)? == 2i64
+        assert [c.ordinal for c in db.list_vcs_checkpoints("a")?] == [1i64, 2i64]
+        db.delete_thread("a")?
+        assert db.list_vcs_checkpoints("a")?.is_empty() && db.list_vcs_checkpoints("b")?.len() == 1u64
+    }
+}
+
+test "a provider's status replaces the one before, a held queue stays held, and a routine is deleted once" {
+    provide { std.sys.Host } {
+        let db = Store.open_memory()?
+        defer { db.close() }
+        assert db.get_provider_status("grok")? is .None
+        db.upsert_provider_status(ProviderStatusRow { harness_id: "grok", ok: false, payload_json: "{}", error: "not signed in", probed_at_ms: 1i64 })?
+        let now = ProviderStatusRow { harness_id: "grok", ok: true, payload_json: "{\"models\":[]}", probed_at_ms: 2i64 }
+        db.upsert_provider_status(now)?
+        assert db.get_provider_status("grok")? == .Some(now)
+
+        assert !db.is_queue_held("a")?
+        db.set_queue_held("a", true, 1i64)?
+        db.set_queue_held("a", true, 2i64)?
+        assert db.is_queue_held("a")? && !db.is_queue_held("b")?
+        db.set_queue_held("a", false, 3i64)?
+        assert !db.is_queue_held("a")?
+
+        db.upsert_routine(RoutineRow { id: "r", name: "R", schedule: "@daily", machine_id: "local", prompt: "p", last_hash: "", enabled: true, consecutive_failures: 0i64, updated_at: 1i64 })?
+        assert db.delete_routine("r")? && !db.delete_routine("r")? && db.list_routines()?.is_empty()
+    }
+}
+
+test "a thread moves and leaves its sessions behind, and approvals granted for good go with it" {
+    provide { std.sys.Host } {
+        let db = Store.open_memory()?
+        defer { db.close() }
+        let row = ThreadRow { id: "t", title: "T", cwd: "/a", model: "m", harness: "adk", machine_id: "local", interaction_mode: "default", runtime_mode: "auto", status: "idle", brief: "b", provider_session_ids_json: "{\"claude\":\"s\"}", created_at: 1i64, updated_at: 1i64 }
+        db.upsert_thread(row)?
+        db.move_thread("t", "/a")?
+        assert db.get_thread("t")? is .Some(same) && same.provider_session_ids_json == "{\"claude\":\"s\"}"
+        db.move_thread("t", "/b")?
+        // A harness's session belongs to the directory it was started in.
+        assert db.get_thread("t")? is .Some(now) && now.cwd == "/b" && now.title == "T" && now.brief == "b" && now.provider_session_ids_json == "{}"
+
+        db.add_approval_grant("t", "bash", 2i64)?
+        db.add_approval_grant("t", "bash", 3i64)?
+        assert db.has_approval_grant("t", "bash")? && !db.has_approval_grant("t", "edit_file")? && !db.has_approval_grant("u", "bash")?
+        db.delete_thread("t")?
+        assert !db.has_approval_grant("t", "bash")?
     }
 }

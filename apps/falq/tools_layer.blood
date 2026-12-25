@@ -1186,7 +1186,7 @@ pub layer FalqExtensionHost(
         }
         let given = agent.ToolCall { id: "ext:${plugin_id}:${std.sync.next_unique_id()}", name: tool_name.clone(), args_json: args_json.clone() }
         let call = if work_root.is_empty() { given } else { root_tool_call(given, work_root) }
-        let ran: Result<str, agent.ToolError> = provide { NativeTools(fx.base_child_env) } {
+        let ran: Result<str, agent.ToolError> = provide { RuntimeProcessTracker(fx.processes, fx.children, job.turn_id), NativeTools(fx.base_child_env) } {
             try {
                 match run_file_tool(fx, job, work_root, call)? {
                     .Some(out) => out
@@ -1231,10 +1231,10 @@ pub layer FalqExtensionHost(
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
         let now_ms = wall_ms()
-        std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
-            let held = s.get_document(id) ?? return false
+        let saved = std.sync.Shared.with_mutex<store.Store, Option<store.DocumentRow>>(fx.db) { mut s =>
+            let held = s.get_document(id) ?? return .None
             if held is .Some(old) && overwritten_secret(fx, old.content, content) is .Some(_) {
-                return false
+                return .None
             }
             (try s.upsert_document(store.DocumentRow {
                 id: id.clone(),
@@ -1243,8 +1243,11 @@ pub layer FalqExtensionHost(
                 title: title.clone(),
                 content: content.clone(),
                 kind: kind.clone(),
-            }, now_ms)).is_ok()
+            }, now_ms)).ok()
         }
+        let .Some(doc) = saved else { return false }
+        announce_doc(fx, doc)
+        true
     }
 
     fn thread_list(limit: i64) -> str {
@@ -1280,10 +1283,20 @@ pub layer FalqExtensionHost(
     }
 }
 
+/// Tells everybody that a document has a new version. Its content stays out of it.
+priv fn announce_doc(fx: FalqRuntime, doc: store.DocumentRow) needs { std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "doc_updated", "{\"id\":${std.json.encode(doc.id)},\"thread_id\":${std.json.encode(doc.thread_id)},\"project_id\":${std.json.encode(doc.project_id)},\"version\":${doc.version}}")
+}
+
+/// Tells everybody that the core memory block `key` was written, by a turn of `thread_id` or by a person when that is empty.
+priv fn announce_memory(fx: FalqRuntime, thread_id: str, key: str) needs { std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "memory_updated", "{\"key\":${std.json.encode(key)},\"thread_id\":${std.json.encode(thread_id)}}")
+}
+
 /// The native tools of this machine, with the server's own environment for its processes.
-priv layer NativeTools(base_env: Vec<str>): agent.ToolRunner needs { std.sys.Fs, std.sys.Process } {
+priv layer NativeTools(base_env: Vec<str>): agent.ToolRunner needs { std.sys.Fs, std.sys.Process, agent.ProcessTracker } {
     fn execute(call: agent.ToolCall) -> str fails { agent.ToolError } {
-        agent.execute_agent_tool(call, base_env)?
+        agent.execute_agent_tool_tracked(call, base_env)?
     }
 }
 
@@ -1670,8 +1683,8 @@ priv fn run_server_tool(
     if call.name == "bash" && !is_remote {
         let a = tool_args(call)?
         let out = provide { agent.RedactingEventSink(sink_thread, fx.hub, fx.scrubber) } {
-            provide { CardTurnControl(fx.turns, fx.db, fx.hub, job.thread_id.clone(), job.turn_id.clone()) } {
-                agent.run_bash_streaming(call.id, agent.arg_req_str(a, "command")?, agent.arg_str(a, "cwd")?, agent.arg_u64(a, "timeout_ms", 0u64)?, fx.base_child_env)?
+            provide { CardTurnControl(fx.turns, fx.db, fx.hub, job.thread_id.clone(), job.turn_id.clone()), RuntimeProcessTracker(fx.processes, fx.children, job.turn_id) } {
+                agent.run_bash_streaming_tracked(call.id, agent.arg_req_str(a, "command")?, agent.arg_str(a, "cwd")?, agent.arg_u64(a, "timeout_ms", 0u64)?, fx.base_child_env)?
             }
         }
         return redact(fx, out)
@@ -1733,6 +1746,7 @@ priv fn run_server_tool(
         if !ok {
             fail tool_error(call.name, "failed to update core memory")
         }
+        announce_memory(fx, job.thread_id, block.key)
         return "{\"ok\":true,\"key\":${std.json.encode(block.key)}}"
     }
     if call.name == "todo_write" {
@@ -1767,6 +1781,7 @@ priv fn run_server_tool(
         let .Some(doc) = saved else {
             fail tool_error(call.name, "failed to save document")
         }
+        announce_doc(fx, doc)
         return std.json.encode(doc)
     }
     if call.name == "doc_list" {
@@ -1785,7 +1800,7 @@ priv fn run_server_tool(
             }
         }
         let .Some(answer) = ans else {
-            fail tool_error(call.name, agent.CANCELLED_TOOL_OUTPUT)
+            fail tool_error(call.name, if fx.turns.is_cancelled(job.thread_id) { agent.CANCELLED_TOOL_OUTPUT } else { "the user closed the question without answering it" })
         }
         return answer
     }

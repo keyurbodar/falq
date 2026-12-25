@@ -479,7 +479,7 @@ test "a local ACP turn gets its attachments and model, and feeds the live catalo
 }
 
 test "config overrides reach the ACP session" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.McpTools.None, agent.NoopTurnControl, agent.AcpTerminalBridge.None, agent.SilentEventSink } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.McpTools.None, agent.NoopTurnControl, agent.AcpTerminalBridge.None, agent.SilentEventSink, agent.NoopProcessTracker, agent.ApprovalDetails.None, NativeSessions.None, http.Client.Stub(http.ClientStubConfig {}) } {
         let fx = test_runtime("", acp_config())?
         defer { FalqRuntime.close(move fx) }
         let overrides: Map<str, str> = Map.new()
@@ -580,7 +580,8 @@ test "a remote thread runs its ACP agent on the machine over the tunnel, keeps i
 
 /// A Claude CLI that answers with its prompt and what it finds in its environment.
 priv const MOCK_CLAUDE: str = r##"#!/bin/sh
-prompt=$(cat)
+# What comes before the last line is the thread so far.
+prompt=$(tail -n 1)
 printf '{"type":"result","subtype":"success","is_error":false,"result":"claude got %s where=%s lang=%s","session_id":"cs-1"}\n' "$prompt" "$WHERE" "$LANG"
 "##
 

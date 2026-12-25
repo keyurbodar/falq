@@ -613,7 +613,7 @@ test "a file that turns into a symlink after its path was checked is not written
         std.sys.Fs.symlink("${base}/out", "${root}/dir")?
         // Each as it would be had the link come after `resolve_project_path`.
         for rel in ["link", "dangling", "dir/secret", "dir/fresh", "dir/sub/fresh"] {
-            assert !write_project_file(fx, ProjectPath { root: root.clone(), real: "${root}/${rel}" }, "x").ok
+            assert !write_project_file(fx, ProjectPath { root: root.clone(), real: "${root}/${rel}" }, "x")?.ok
         }
         assert std.sys.Fs.read_text("${base}/out/secret")? == "secret"
         assert [e.name.clone() for e in std.sys.Fs.list("${base}/out")?] == ["secret"]
@@ -622,7 +622,7 @@ test "a file that turns into a symlink after its path was checked is not written
         let own = ProjectPath { root: root.clone(), real: "${root}/run.sh" }
         std.sys.write_text(own.real, "old and longer")?
         std.sys.Process.run_status(std.sys.Command { program: "chmod", args: ["755", own.real.clone()], cwd: "", stdout: .Inherit, stderr: .Inherit, timeout_ns: 5_000_000_000u64 })?
-        assert write_project_file(fx, own, "new").ok && std.sys.Fs.read_text(own.real)? == "new"
+        assert write_project_file(fx, own, "new")?.ok && std.sys.Fs.read_text(own.real)? == "new"
         assert std.sys.Fs.stat(own.real)?.mode & 511u16 == 493u16
     }
 }

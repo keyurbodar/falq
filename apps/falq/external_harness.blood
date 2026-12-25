@@ -31,6 +31,9 @@ pub struct ExternalTurn {
     /// `.None` for a turn on a thread that was never saved.
     pub thread: Option<store.ThreadRow>
     pub prompt: str
+    /// The thread so far, for an agent that starts without a session of it; empty when there is nothing to tell, or
+    /// `prompt` tells it.
+    pub handoff: str = ""
     pub model: str
     pub interaction_mode: str
     /// Empty for the thread's own.
@@ -57,86 +60,196 @@ pub fn is_external_harness(harness: str, cfg: store.Config = store.Config.defaul
 priv fn write_mcp_config(access: OrchestratorAccess) -> Option<str> needs { std.sys.Fs, std.sys.Random } {
     let raw = std.sys.Random.bytes(16u64) ?? return .None
     let path = "/tmp/falq-mcp-${std.enc.hex_str(raw.view_of())}.json"
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384u32) ?? return .None
-    let wrote = try std.sys.Fs.write_all(fd, claude_orchestrator_mcp_config_json(access.url, access.token))
-    let closed = try std.sys.Fs.close(move fd)
-    if wrote.is_ok() && closed.is_ok() {
-        return .Some(path)
-    }
-    let _ = (try std.sys.Fs.remove(path)).is_ok()
-    .None
+    if write_private(path, claude_orchestrator_mcp_config_json(access.url, access.token)) { .Some(path) } else { .None }
 }
 
-/// Runs `t` in its harness, reporting to the event sink in scope, and remembers the provider session so the next turn resumes it.
+/// Writes `text` to the new file `path`, which only this user can read; false, and no file, when that fails.
+priv fn write_private(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384u32) ?? return false
+    let wrote = try std.sys.Fs.write_all(fd, text)
+    let closed = try std.sys.Fs.close(move fd)
+    if wrote.is_ok() && closed.is_ok() {
+        return true
+    }
+    let _ = (try std.sys.Fs.remove(path)).is_ok()
+    false
+}
+
+/// Whether the process of this harness stays for the next turn, rather than end with each.
+priv fn keeps_agent(harness: str, cfg: store.Config) -> bool {
+    let .Some(h) = cfg.resolve_harness(harness) else { return false }
+    h.driver == "acp" || h.driver == "acp-jsonrpc" || NativeDriver.parse(h.driver) is .Some(_)
+}
+
+/// How often one turn is tried when its provider is busy or out of reach.
+priv const HARNESS_ATTEMPTS: u64 = 3u64
+priv const HARNESS_BACKOFF_MS: u64 = 1_000u64
+/// How much of the thread an agent is told that starts without a session of it.
+priv const HANDOFF_BYTES: u64 = 16_384u64
+
+priv fn note_seen(seen: std.sync.Shared<std.sync.Atomic<u64>>) {
+    let _ = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(seen, { a => a.fetch_add(1u64, .Relaxed) })
+}
+
+priv fn was_seen(seen: std.sync.Shared<std.sync.Atomic<u64>>) -> bool {
+    std.sync.Shared.with<std.sync.Atomic<u64>, u64>(seen, { a => a.load(.Relaxed) }) > 0u64
+}
+
+/// Notes in `seen` that anything of the turn came out.
+priv layer NotingEventSink(seen: std.sync.Shared<std.sync.Atomic<u64>>): agent.EventSink needs { agent.EventSink } {
+    fn emit(ev: agent.Event) {
+        note_seen(seen)
+        agent.EventSink.emit(ev)
+    }
+
+    ..
+}
+
+/// Notes in `seen` that the turn took a message, which another try would not get again.
+priv layer NotingTurnControl(seen: std.sync.Shared<std.sync.Atomic<u64>>): agent.TurnControl needs { agent.TurnControl } {
+    fn drain_steer() -> Vec<str> {
+        let taken = agent.TurnControl.drain_steer()
+        if !taken.is_empty() { note_seen(seen) }
+        taken
+    }
+
+    ..
+}
+
+/// Waits before try number `attempt + 1`; false as soon as the turn is stopped.
+priv fn pause_before_harness_retry(attempt: u64) -> bool needs { std.sys.Clock, agent.TurnAbort, agent.TurnControl } {
+    let base = HARNESS_BACKOFF_MS << std.num.min(attempt, 4u64)
+    // Up to half as long again, so that turns refused together do not come back together.
+    let left = base + std.sys.Clock.now() / 1_000u64 % (base / 2u64)
+    while left > 0u64 {
+        if stop_requested() { return false }
+        let slice = std.num.min(left, 100u64)
+        std.sys.Clock.sleep(std.time.millis(slice.to_i64()))
+        left -= slice
+    }
+    !stop_requested()
+}
+
+/// Runs `t` in its harness, reporting to the event sink in scope, and remembers the provider session so the next turn
+/// resumes it. A turn of which nothing came out yet is tried again: once with a new session told of the thread when the
+/// provider lost the old one, and a few times when the provider is busy.
 pub fn run_external_turn(
     t: ExternalTurn,
     db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
-) -> agent.TurnOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, agent.EventSink, agent.AcpSessions, agent.McpTools, agent.TurnControl, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpTerminalBridge } fails { agent.LlmError } {
+) -> agent.TurnOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, http.Client, agent.EventSink, agent.AcpSessions, agent.McpTools, agent.TurnControl, agent.ApprovalDetails, agent.ProcessTracker, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpTerminalBridge, NativeSessions } fails { agent.LlmError } {
     let session_id = if t.thread is .Some(row) { agent.get_provider_session(row.provider_session_ids_json, t.harness) ?? "" } else { "" }
+    let run = t.clone()
+    if run.runtime_mode.is_empty() && t.thread is .Some(row) { run.runtime_mode = row.runtime_mode.clone() }
+    let seen = std.sync.Shared.new_atomic<u64>(0u64)
+    defer std.sync.Shared.release_atomic<u64>(move seen)
+    provide { SqliteTurnAbort(db_ref, t.turn_id.clone()) } {
+        let attempt: u64 = 0u64
+        let is_reset = false
+        loop {
+            let tried: Result<agent.ExternalTurnResult, agent.LlmError> = provide { NotingEventSink(seen), NotingTurnControl(seen) } { try run_harness_once(run, session_id, is_reset) }
+            let e = match tried {
+                .Ok(res) => {
+                    if !res.provider_session_id.is_empty() {
+                        remember_provider_session(db_ref, t.thread_id, t.harness, res.provider_session_id)
+                    }
+                    return agent.TurnOutcome { text: res.text.clone(), steps: 1u64, usage: res.usage, messages: [] }
+                }
+                .Err(err) => err.clone()
+            }
+            let what = agent.classify_harness_error(e.message, "")
+            // Even when it is too late for this turn, the next one must not meet the same dead session.
+            if what.reset_session { remember_provider_session(db_ref, t.thread_id, t.harness, "") }
+            let is_final = e.status == agent.TURN_CANCELLED_STATUS || e.status == 504u64 || was_seen(seen) || stop_requested()
+            if is_final || !what.retryable { fail e }
+            if what.reset_session {
+                if is_reset { fail e }
+                is_reset = true
+                session_id = ""
+            } else {
+                attempt += 1u64
+                if attempt >= HARNESS_ATTEMPTS { fail e }
+                if !pause_before_harness_retry(attempt - 1u64) { fail agent.turn_cancelled() }
+            }
+        }
+    }
+}
+
+/// One try at `t`, on the provider session `session_id` unless that is empty.
+priv fn run_harness_once(t: ExternalTurn, session_id: str, is_reset: bool) -> agent.ExternalTurnResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, http.Client, agent.EventSink, agent.TurnAbort, agent.AcpSessions, agent.McpTools, agent.TurnControl, agent.ApprovalDetails, agent.ProcessTracker, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpTerminalBridge, NativeSessions } fails { agent.LlmError } {
     let is_remote = !t.machine_id.is_empty() && t.machine_id != "local"
-    let runtime_mode = if t.runtime_mode.is_empty() && t.thread is .Some(row) { row.runtime_mode.clone() } else { t.runtime_mode.clone() }
-    let full_access = store.RuntimeMode.parse(runtime_mode) == .Some(.FullAccess)
-    let is_plan = store.InteractionMode.parse(t.interaction_mode) == .Some(.Plan)
+    let full_access = store.RuntimeMode.parse(t.runtime_mode) == .Some(.FullAccess)
+    let is_plan = is_plan_turn(t)
     let resolved = t.config.resolve_harness(t.harness)
-    let res = provide { SqliteTurnAbort(db_ref, t.turn_id.clone()) } {
+    if is_remote {
+        require_remote_harness(t, resolved)?
+    }
+    if resolved is .Some(h) && NativeDriver.parse(h.driver) is .Some(driver) {
         if is_remote {
-            require_remote_harness(t, resolved)?
+            fail agent.LlmError { status: 0u64, message: "the driver '${h.driver}' of harness '${t.harness}' runs only on the primary; this thread belongs to machine '${t.machine_id}'" }
         }
-        if agent.acp_launch_from_config(t.harness, t.cwd, t.config) is .Some(launch) {
-            let req = agent.AcpTurnRequest {
-                thread_id: t.thread_id.clone(),
-                harness: t.harness.clone(),
-                launch: launch,
-                prompt: t.prompt.clone(),
-                session_id: session_id,
-                model: t.model.clone(),
-                interaction_mode: t.interaction_mode.clone(),
-                auto_approve: full_access && !is_plan,
-                interactive_confirm: !full_access && !is_plan,
-                // The configured MCP servers name this machine's programs and secrets, so another machine gets none.
-                mcp_servers_json: if is_remote { "[]" } else { with_orchestrator(agent.McpTools.acp_servers_json(), t.orchestrator) },
-                config_overrides: t.config_overrides.clone(),
-                attachments: t.attachments.clone(),
-                base_env: t.base_env.clone(),
-            }
-            if is_remote {
-                agent.run_remote_acp_turn(t.machine_id, req)?
-            } else {
-                agent.run_acp_turn_with_terminals(req)?
-            }
+        return run_native_turn(t, h, driver, session_id)?
+    }
+    let prompt = if session_id.is_empty() && !t.handoff.is_empty() { "${t.handoff}\n\n${t.prompt}" } else { t.prompt.clone() }
+    if agent.acp_launch_from_config(t.harness, t.cwd, t.config) is .Some(launch) {
+        let req = agent.AcpTurnRequest {
+            thread_id: t.thread_id.clone(),
+            harness: t.harness.clone(),
+            launch: launch,
+            prompt: prompt,
+            session_id: session_id.clone(),
+            model: t.model.clone(),
+            interaction_mode: t.interaction_mode.clone(),
+            runtime_mode: t.runtime_mode.clone(),
+            interactive_confirm: !full_access && !is_plan,
+            // The configured MCP servers name this machine's programs and secrets, so another machine gets none.
+            mcp_servers_json: if is_remote { "[]" } else { with_orchestrator(agent.McpTools.acp_servers_json(), t.orchestrator) },
+            config_overrides: t.config_overrides.clone(),
+            attachments: t.attachments.clone(),
+            base_env: t.base_env.clone(),
+            fresh_context: is_reset,
+            protocol_version: 2i64,
+            mcp_bridge_path: if is_remote { "" } else { std.sys.Process.self_path() ?? "" },
+        }
+        return if is_remote {
+            agent.run_remote_acp_turn_decided(t.machine_id, req)?
         } else {
-            let prog = if resolved is .Some(h) && !h.command.is_empty() { h.command.clone() } else { "claude" }
-            let extra = if resolved is .Some(h) { h.args.clone() } else { [] }
-            // The CLI cannot ask here, and the orchestrator checks every call against the limits of the turn itself.
-            let mcp_config = if !is_remote && t.orchestrator is .Some(access) { write_mcp_config(access) } else { Option<str>.None }
-            if mcp_config is .Some(_) { extra.push("--allowedTools=mcp__${ORCHESTRATOR_MCP_NAME}") }
-            defer {
-                if mcp_config is .Some(path) { let _ = (try std.sys.Fs.remove(path)).is_ok() }
-            }
-            let req = agent.ClaudeRunRequest {
-                prompt: t.prompt.clone(),
-                session_id: session_id,
-                cwd: t.cwd.clone(),
-                model: t.model.clone(),
-                program: prog,
-                extra_args: extra,
-                interaction_mode: if t.interaction_mode.is_empty() { "default" } else { t.interaction_mode.clone() },
-                full_access: full_access,
-                base_env: t.base_env.clone(),
-                mcp_config_json: if mcp_config is .Some(path) { path.clone() } else { "" },
-                attachments: t.attachments.clone(),
-            }
-            if is_remote {
-                agent.run_remote_claude_cli(t.machine_id, req, resolved)?
-            } else {
-                agent.run_claude_cli(req, resolved)?
-            }
+            provide { agent.AcpMcpRelay.None } { agent.run_acp_turn_tracked(req)? }
         }
     }
-    if !res.provider_session_id.is_empty() {
-        remember_provider_session(db_ref, t.thread_id, t.harness, res.provider_session_id)
+    let prog = if resolved is .Some(h) && !h.command.is_empty() { h.command.clone() } else { "claude" }
+    let extra = if resolved is .Some(h) { h.args.clone() } else { [] }
+    // The CLI cannot ask here, and the orchestrator checks every call against the limits of the turn itself.
+    let mcp_config = if !is_remote && t.orchestrator is .Some(access) { write_mcp_config(access) } else { Option<str>.None }
+    if mcp_config is .Some(_) { extra.push("--allowedTools=mcp__${ORCHESTRATOR_MCP_NAME}") }
+    defer {
+        if mcp_config is .Some(path) { let _ = (try std.sys.Fs.remove(path)).is_ok() }
     }
-    agent.TurnOutcome { text: res.text, steps: 1u64, usage: res.usage, messages: [] }
+    let req = agent.ClaudeRunRequest {
+        prompt: prompt,
+        session_id: session_id.clone(),
+        cwd: t.cwd.clone(),
+        model: t.model.clone(),
+        program: prog,
+        extra_args: extra,
+        interaction_mode: if t.interaction_mode.is_empty() { "default" } else { t.interaction_mode.clone() },
+        full_access: full_access,
+        base_env: t.base_env.clone(),
+        mcp_config_json: if mcp_config is .Some(path) { path.clone() } else { "" },
+        attachments: t.attachments.clone(),
+    }
+    if is_remote {
+        agent.run_remote_claude_cli(t.machine_id, req, resolved)?
+    } else {
+        agent.run_claude_cli_tracked(req, resolved)?
+    }
+}
+
+/// What an agent that takes over the thread is told of it; empty for a thread without a past.
+priv fn harness_handoff(brief: str, past: ThreadPast) -> str {
+    let summary = if past.compaction is .Some(c) { c.summary_text.clone() } else { "" }
+    if past.events.is_empty() && summary.is_empty() { return "" }
+    let turns = [agent.HandoffTurnEntry { author: ev.author.clone(), text: ev.text.clone() } for ev in past.events]
+    agent.build_budgeted_handoff(brief, summary, turns.view_of(), HANDOFF_BYTES)
 }
 
 priv fn with_orchestrator(servers_json: str, access: Option<OrchestratorAccess>) -> str {

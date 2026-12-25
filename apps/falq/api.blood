@@ -60,8 +60,14 @@ pub shareable service FalqApi {
     @http.headers(traceparent: "traceparent", tracestate: "tracestate")
     fn steer_turn(id: str, body: SteerRequest, traceparent: Option<str>, tracestate: Option<str>) -> SteerReply
 
+    /// The body, if any, is an [[AbortRequest]].
     @http.post(path: "/api/v1/threads/{id}/abort", body_plan: .Worker)
-    fn abort_turn(id: str) -> OkReply
+    @http.raw_body(body)
+    fn abort_turn(id: str, body: [u8]) -> OkReply
+
+    /// Ends the thread's turn at once and kills every process it started, for when it does not react to an abort.
+    @http.post(path: "/api/v1/threads/{id}/force-stop", body_plan: .Worker)
+    fn force_stop_turn(id: str) -> OkReply
 
     @http.post(path: "/api/v1/threads/{id}/confirm", body_plan: .Worker)
     fn confirm_turn(id: str, body: ConfirmRequest) -> OkReply
@@ -95,6 +101,17 @@ pub shareable service FalqApi {
 
     @http.post(path: "/api/v1/routines", body_plan: .Worker)
     fn upsert_routine(body: store.RoutineRow) -> OkReply
+
+    @http.delete(path: "/api/v1/routines/{id}", body_plan: .Worker)
+    fn delete_routine(id: str) -> OkReply fails { http.Answered }
+
+    /// Runs it now, whatever its schedule and watched output say, and even when it is switched off.
+    @http.post(path: "/api/v1/routines/{id}/run", body_plan: .Worker)
+    fn run_routine_now(id: str) -> RoutineRunReply fails { http.Answered }
+
+    /// Puts a summary in the place of all but the last messages, for the turns to come.
+    @http.post(path: "/api/v1/threads/{id}/compact", body_plan: .Worker)
+    fn compact_thread(id: str) -> CompactReply fails { http.Answered }
 
     @http.post(path: "/api/v1/checkpoints", body_plan: .Worker)
     fn save_checkpoint(body: store.CheckpointRow) -> OkReply
@@ -220,8 +237,37 @@ pub shareable service FalqOpsApi {
     @http.delete(path: "/api/v1/terminals/{id}", body_plan: .Worker)
     fn close_terminal(id: str) -> OkReply
 
+    /// Starts the harness once to learn its models, modes, commands and capabilities.
+    @http.post(path: "/api/v1/harnesses/{id}/probe", body_plan: .Worker)
+    fn probe_harness(id: str, body: HarnessProbeRequest) -> HarnessStatusReply fails { http.Answered }
+
+    /// What the last probe of each harness found.
+    @http.get(path: "/api/v1/harnesses/status", body_plan: .Worker)
+    fn harness_status() -> HarnessStatusesReply
+
+    /// The conversations the agent has stored for `cwd`, or for the directory of `thread_id`.
+    @http.get(path: "/api/v1/harnesses/{id}/sessions", body_plan: .Worker)
+    @http.query_params(thread_id: "thread_id", cwd: "cwd", cursor: "cursor")
+    fn harness_sessions(id: str, thread_id: Option<str>, cwd: Option<str>, cursor: Option<str>) -> agent.AcpSessionPage fails { http.Answered }
+
+    @http.post(path: "/api/v1/harnesses/{id}/sessions", body_plan: .Worker)
+    fn use_harness_session(id: str, body: HarnessSessionRequest) -> HarnessSessionReply fails { http.Answered }
+
+    @http.delete(path: "/api/v1/harnesses/{id}/sessions/{session_id}", body_plan: .Worker)
+    @http.query_params(thread_id: "thread_id")
+    fn delete_harness_session(id: str, session_id: str, thread_id: Option<str>) -> OkReply fails { http.Answered }
+
+    /// The agents of the official ACP registry whose name or description has every word of `q`.
+    @http.get(path: "/api/v1/acp-registry", body_plan: .Worker)
+    @http.query_params(q: "q")
+    fn acp_registry(q: Option<str>) -> AcpRegistryReply fails { http.Answered }
+
+    /// Configures an agent of the registry as a harness.
+    @http.post(path: "/api/v1/acp-registry/install", body_plan: .Worker)
+    fn install_acp_agent(body: AcpInstallRequest) -> AcpInstallReply fails { http.Answered }
+
     @http.post(path: "/api/v1/git/worktree/create", body_plan: .Worker)
-    fn worktree_create(body: WorktreeRequest) -> OkReply
+    fn worktree_create(body: WorktreeRequest) -> WorktreeReply
 
     @http.post(path: "/api/v1/git/worktree/remove", body_plan: .Worker)
     fn worktree_remove(body: WorktreeRequest) -> OkReply
@@ -436,6 +482,7 @@ pub layer FalqApiLive(
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
         let _ = abort_thread(fx, id)
+        drop_thread_checkpoints(fx, id)
         let deleted = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db_ref) { mut s =>
             let done = try s.delete_thread(id)
             if done.is_ok() {
@@ -443,7 +490,7 @@ pub layer FalqApiLive(
             }
             done
         }
-        agent.AcpSessions.close_thread(id)
+        close_kept_agents(fx, id)
         ok_reply(deleted)
     }
 
@@ -482,19 +529,32 @@ pub layer FalqApiLive(
     fn steer_turn(id: str, body: SteerRequest, traceparent: Option<str>, tracestate: Option<str>) -> SteerReply {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
-        steer_from_user(fx, id, body.prompt, trace_parent(traceparent, tracestate))
+        steer_from_user(fx, id, body.prompt, trace_parent(traceparent, tracestate), body.op_id)
     }
 
-    fn abort_turn(id: str) -> OkReply {
+    fn abort_turn(id: str, body: [u8]) -> OkReply {
+        let asked = AbortRequest {}
+        if !body.is_empty() {
+            match try std.json.decode<AbortRequest>(std.text.from_utf8_lossy(body)) {
+                .Ok(a) => { asked = a }
+                .Err(_) => return OkReply { ok: false, error: "the body must be a JSON object" }
+            }
+        }
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
-        OkReply { ok: abort_thread(fx, id) }
+        OkReply { ok: abort_from_user(fx, id, asked.hold_queue) }
+    }
+
+    fn force_stop_turn(id: str) -> OkReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        OkReply { ok: force_stop_thread(fx, id) }
     }
 
     fn confirm_turn(id: str, body: ConfirmRequest) -> OkReply {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
-        confirm_thread(fx, id, body)
+        decide_thread(fx, id, body)
     }
 
     fn answer_question(id: str, body: QuestionAnswerRequest) -> OkReply {
@@ -518,9 +578,6 @@ pub layer FalqApiLive(
     fn list_projects() -> ProjectsReply {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
-        if fx.readers is .Some(rp) && (try rp.list_projects()) is .Ok(rows) {
-            return ProjectsReply { projects: rows }
-        }
         let out = std.sync.Shared.with_mutex<store.Store, Vec<store.ProjectRow>>(db_ref) { mut s => s.list_projects() ?? [] }
         ProjectsReply { projects: out }
     }
@@ -552,7 +609,43 @@ pub layer FalqApiLive(
     }
 
     fn upsert_routine(body: store.RoutineRow) -> OkReply {
+        if !body.schedule.trim().is_empty() && agent.parse_routine_schedule(body.schedule, body.timezone_offset_min) == .Never {
+            return OkReply { ok: false, error: "'${body.schedule}' is not a schedule: use cron fields, once:<time> or every:<N>s, m or h" }
+        }
         ok_reply(std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db_ref) { mut s => try s.upsert_routine(body.clone()) })
+    }
+
+    fn delete_routine(id: str) -> OkReply fails { http.Answered } {
+        let gone = std.sync.Shared.with_mutex<store.Store, Result<bool, bsqlite.Error>>(db_ref) { mut s => try s.delete_routine(id) }
+        match gone {
+            .Ok(found) => if found { OkReply { ok: true } } else { fail answered(404u16, "not_found", "no routine '${id}'") }
+            .Err(e) => fail store_failed(e)
+        }
+    }
+
+    fn run_routine_now(id: str) -> RoutineRunReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.RoutineRow>>(db_ref) { mut s => s.list_routines() ?? [] }
+        for r in rows {
+            if r.id != id { continue }
+            let turn_id = run_routine(fx, r, wall_ms().to_u64(), true)
+            if turn_id.is_empty() { fail answered(409u16, "routine_failed", "the routine could not start a turn") }
+            return RoutineRunReply { ok: true, turn_id: turn_id, thread_id: if r.thread_id.is_empty() { "routine:${r.id}" } else { r.thread_id.clone() } }
+        }
+        fail answered(404u16, "not_found", "no routine '${id}'")
+    }
+
+    fn compact_thread(id: str) -> CompactReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let _ = existing_thread(fx, id)?
+        // The last exchange stays as it is.
+        let compacted = maybe_compact_thread(fx.db, id, wall_ms(), 1u64, 1u64, 2u64)
+        let row = std.sync.Shared.with_mutex<store.Store, Option<store.ThreadCompaction>>(db_ref) { mut s => s.latest_compaction(id) ?? .None }
+        let reply = CompactReply { ok: true, thread_id: id.clone(), compacted: compacted, through_seq: if row is .Some(c) { c.through_seq } else { 0i64 }, summary: if row is .Some(c) { c.summary_text.clone() } else { "" } }
+        publish_thread_event(fx, id, "compaction_completed", std.json.encode(reply))
+        reply
     }
 
     fn save_checkpoint(body: store.CheckpointRow) -> OkReply {
@@ -562,7 +655,7 @@ pub layer FalqApiLive(
     fn undo_turn(turn_id: str) -> UndoReply {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
-        undo_turn_files(fx, turn_id)
+        undo_turn_worktree(fx, turn_id) ?? undo_turn_files(fx, turn_id)
     }
 
     fn vault_set(body: VaultSetRequest) -> OkReply { seal_secret(db_ref, vault_key.view_of(), body.key, body.value) }
@@ -589,7 +682,13 @@ pub layer FalqApiLive(
             content: body.content.clone(),
             updated_at: if body.updated_at == 0i64 { now_ms } else { body.updated_at },
         }
-        ok_reply(std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db_ref) { mut s => try s.set_core_memory(blk) })
+        let saved = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db_ref) { mut s => try s.set_core_memory(blk) }
+        if saved.is_ok() {
+            let fx = FalqRuntime.from_cell(cell)
+            defer FalqRuntime.close(move fx)
+            announce_memory(fx, "", blk.key)
+        }
+        ok_reply(saved)
     }
 
     fn archive_memory(body: store.ArchivalMemoryRow) -> OkReply {
@@ -810,6 +909,11 @@ pub layer FalqOpsApiLive(
 
     fn clear_terminal(id: str) -> OkReply {
         let cleared = std.sync.Shared.with_mutex<agent.TerminalHubState, bool>(terms) { mut st => st.clear(id) }
+        if cleared {
+            let fx = FalqRuntime.from_cell(cell)
+            defer FalqRuntime.close(move fx)
+            announce_terminal(fx.hub, id, "cleared")
+        }
         OkReply { ok: cleared, error: if cleared { "" } else { "terminal not found" } }
     }
 
@@ -817,14 +921,59 @@ pub layer FalqOpsApiLive(
         OkReply { ok: agent.close_terminal(terms, id) }
     }
 
-    fn worktree_create(body: WorktreeRequest) -> OkReply {
+    fn probe_harness(id: str, body: HarnessProbeRequest) -> HarnessStatusReply fails { http.Answered } {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
-        add_worktree(fx, body)
+        probe_harness(fx, id, body)?
+    }
+
+    fn harness_status() -> HarnessStatusesReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        HarnessStatusesReply { harnesses: harness_statuses(fx) }
+    }
+
+    fn harness_sessions(id: str, thread_id: Option<str>, cwd: Option<str>, cursor: Option<str>) -> agent.AcpSessionPage fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        list_harness_sessions(fx, id, StoredSessionQuery { thread_id: thread_id.clone() ?? "", cwd: cwd.clone() ?? "", cursor: cursor.clone() ?? "" })?
+    }
+
+    fn use_harness_session(id: str, body: HarnessSessionRequest) -> HarnessSessionReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        use_harness_session(fx, id, body)?
+    }
+
+    fn delete_harness_session(id: str, session_id: str, thread_id: Option<str>) -> OkReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        delete_harness_session(fx, id, session_id, thread_id ?? "")?
+        OkReply { ok: true }
+    }
+
+    fn acp_registry(q: Option<str>) -> AcpRegistryReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        search_registry(fx, q ?? "")?
+    }
+
+    fn install_acp_agent(body: AcpInstallRequest) -> AcpInstallReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        install_from_registry(fx, body)?
+    }
+
+    fn worktree_create(body: WorktreeRequest) -> WorktreeReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        add_worktree(fx, terms, body)
     }
 
     fn worktree_remove(body: WorktreeRequest) -> OkReply {
-        drop_worktree(body)
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        drop_worktree(fx, body)
     }
 
     fn orchestrator_mcp(req: http.Request) -> http.Response {
@@ -1027,7 +1176,12 @@ pub layer FalqOpsApiLive(
             }
         })
         match saved {
-            .Ok(doc) => DocumentReply { found: true, document: .Some(doc) }
+            .Ok(doc) => {
+                let fx = FalqRuntime.from_cell(cell)
+                defer FalqRuntime.close(move fx)
+                announce_doc(fx, doc)
+                DocumentReply { found: true, document: .Some(doc) }
+            }
             .Err(e) => DocumentReply { found: false, error: e }
         }
     }

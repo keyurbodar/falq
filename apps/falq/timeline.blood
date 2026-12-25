@@ -179,6 +179,9 @@ pub struct PendingCard {
     pub created_at: i64
 }
 
+/// Stands for a question that was closed without an answer. No one can type it.
+priv const DISMISSED_ANSWER: str = "\u{0}dismissed"
+
 /// Call ids are the provider's, which only tell the calls of one turn apart.
 priv fn card_key(turn_id: str, call_id: str) -> str { "${turn_id}:${call_id}" }
 
@@ -239,7 +242,7 @@ pub layer CardTurnControl(
         keep_card(db_ref, PendingCard { thread_id: thread_id.clone(), turn_id: turn_id.clone(), call_id: call_id.clone(), kind: "question", payload_json: payload, created_at: wall_ms() })
         let answer = provide { agent.RuntimeTurnControl(rt, db_ref, hub, thread_id, turn_id) } { agent.TurnControl.request_question(call_id, question, options) }
         drop_card(db_ref, turn_id, call_id)
-        answer
+        if answer == .Some(DISMISSED_ANSWER) { .None } else { answer }
     }
 
     fn request_secret(call_id: str, key: str, prompt: str) -> bool {

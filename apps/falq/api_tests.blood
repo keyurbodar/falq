@@ -699,7 +699,7 @@ test "commands of ACP agents run in the terminal hub and report their output and
     provide { std.sys.Host, pty.PtySys, std.os.Libc } {
         let f = EdgeFixture.open()?
         defer { f.close() }
-        provide { HubAcpTerminals(f.terms) } {
+        provide { HubAcpTerminals(f.terms, f.cell) } {
             let long = ""
             for i in 0u64..600u64 { long.push("word${i} ") }
             let runs: Vec<(str, Vec<str>, str, i64)> = [

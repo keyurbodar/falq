@@ -7,7 +7,7 @@ namespace durable
 pub enum LeaseKind {
     /// Removing or recreating the worktree, or restoring a checkpoint: shares the root with nothing.
     Exclusive
-    /// Switching, pulling or pushing a branch: one at a time.
+    /// Switching, pulling or pushing a branch: one at a time, and never while a turn's baseline is captured.
     Checkout
     /// Checking the worktree and capturing a turn's baseline.
     TurnStart
@@ -19,8 +19,9 @@ pub enum LeaseKind {
 pub fn LeaseKind.conflicts_with(a: LeaseKind, b: LeaseKind) -> bool {
     match a {
         .Exclusive => true
-        .Checkout => b == .Exclusive || b == .Checkout
-        .TurnStart | .Terminal => b == .Exclusive
+        .Checkout => b != .Terminal
+        .TurnStart => b == .Exclusive || b == .Checkout
+        .Terminal => b == .Exclusive
     }
 }
 

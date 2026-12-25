@@ -1,0 +1,412 @@
+/// The routes for checkpoints, worktrees, stored agent conversations, the agent registry and compaction, over HTTP.
+namespace falq
+
+/// An ACP agent with stored conversations. It announces its commands a moment after its session is open.
+priv const SESSION_ACP: str = r##"
+say() { printf '%s\n' "$1"; }
+val() { rest=${1#*\"$2\":\"}; printf '%s' "${rest%%\"*}"; }
+while IFS= read -r line; do
+  rest=${line#*\"id\":}; id=${rest%%[,\}]*}
+  case "$line" in
+    *'"method":"initialize"'*) say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true,\"sessionCapabilities\":{\"resume\":{},\"fork\":{},\"list\":{},\"delete\":{}}}}}" ;;
+    *'"method":"session/new"'*)
+      say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"own\",\"configOptions\":[{\"id\":\"model\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":\"small\",\"options\":[{\"value\":\"small\",\"name\":\"S\"},{\"value\":\"big\",\"name\":\"B\"}]}],\"modes\":{\"currentModeId\":\"ask\",\"availableModes\":[{\"id\":\"ask\",\"name\":\"Ask\"},{\"id\":\"code\",\"name\":\"Code\"}]}}}"
+      (sleep 0.3; say '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"own","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"review","description":"d"}]}}}') & ;;
+    *'"method":"session/resume"'*|*'"method":"session/load"'*) say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
+    *'"method":"session/list"'*) say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessions\":[{\"sessionId\":\"old\",\"cwd\":\"$PWD\",\"title\":\"Before\"}],\"nextCursor\":\"p2\"}}" ;;
+    *'"method":"session/fork"'*) say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"copy-of-$(val "$line" sessionId)\"}}" ;;
+    *'"method":"session/delete"'*) val "$line" sessionId >> deleted; echo >> deleted; say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
+  esac
+done
+"##
+
+priv const REGISTRY_JSON: str = r##"{"version":"1.0.0","agents":[
+  {"id":"amp","name":"Amp","version":"1.2.3","description":"A coding agent","distribution":{"npx":{"package":"amp-acp@1.2.3","args":["--acp"]}}},
+  {"id":"other","name":"Other","version":"2.0.0","description":"Python","distribution":{"uvx":{"package":"other==2.0.0"}}},
+  {"id":"loose","name":"Loose","version":"1.0.0","description":"","distribution":{"npx":{"package":"loose@latest"}}}
+]}"##
+
+priv fn add_harness(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, id: str, h: store.HarnessConfig) {
+    std.sync.Shared.with_mutex<FalqRuntime, ()>(cell) { mut fx =>
+        std.sync.Shared.with_mutex<store.Config, ()>(fx.config_shared) { mut c => c.harnesses.insert(id.clone(), h.clone()) }
+    }
+}
+
+priv fn stored_session(db: std.sync.Shared<std.sync.Mutex<store.Store>>, thread_id: str, harness: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let row = std.sync.Shared.with_mutex<store.Store, Option<store.ThreadRow>>(db) { mut s => s.get_thread(thread_id) ?? .None }
+    if row is .Some(t) { provider_session_of(t, harness) } else { "no thread" }
+}
+
+test "a thread moves to a directory that is there, and its checkpoints are shown, undone and deleted over HTTP" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        let td = std.r#test.TempDir.with_prefix("falq-move")?
+        defer { let _ = try td.close() }
+        let root = std.path.resolve(td.path())?
+        let repo = "${root}/repo"
+        small_repo(repo)?
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, ScriptLlm, PutTools(f.cell),
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.cell),
+            FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+        } {
+            let srv = http.TestServer.new()?
+            save_thread(f.db, "t", root)?
+            let path = "/api/v1/threads/t"
+            for bad in ["relative", "${root}/none", "${repo}/a.txt", ""] {
+                assert srv.call(http.TestReq.patch(path).json(ThreadPatchRequest { cwd: .Some(bad.clone()) }).bearer(EDGE_KEY)).status == 400u16
+            }
+            let moved = srv.call(http.TestReq.patch(path).json(ThreadPatchRequest { cwd: .Some("${root}/./repo") }).bearer(EDGE_KEY)).json<ThreadPatchReply>()?
+            assert moved.thread.cwd == repo
+
+            let sent = srv.call(http.TestReq.post("${path}/send").json(SendRequest { prompt: "call put ${repo}/a.txt two", op_id: "one", sync: true }).bearer(EDGE_KEY)).json<SendReply>()?
+            assert sent.ok && std.sys.Fs.read_text("${repo}/a.txt")? == "two"
+            for diff in ["/api/v1/checkpoints/${sent.turn_id}/diff", "${path}/diff"] {
+                assert srv.call(http.TestReq.get(diff).bearer(EDGE_KEY)).json<DiffReply>()?.patch.contains("+two")
+            }
+            let undone = srv.call(http.TestReq.post("/api/v1/checkpoints/${sent.turn_id}/undo").json(OkReply { ok: true }).bearer(EDGE_KEY)).json<UndoReply>()?
+            assert undone.ok && undone.restored_files == 1u64 && std.sys.Fs.read_text("${repo}/a.txt")? == "one\n"
+            assert git_in(repo, ["for-each-ref", "refs/falq"])? != ""
+            assert srv.call(http.TestReq.delete(path).bearer(EDGE_KEY)).json<OkReply>()?.ok
+            assert git_in(repo, ["for-each-ref", "refs/falq"])? == ""
+        }
+    }
+}
+
+test "routines are run by hand and deleted, and a schedule nobody can read is refused" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.cell),
+            FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+        } {
+            let srv = http.TestServer.new()?
+            for (schedule, ok) in [("every:5m", true), ("once:2030-01-01T00:00:00Z", true), ("0 9 * * *", true), ("every:soon", false), ("once:never", false)] {
+                let r = srv.call(http.TestReq.post("/api/v1/routines").json(store.RoutineRow { id: "r", name: "R", schedule: schedule.clone(), prompt: "go" }).bearer(EDGE_KEY)).json<OkReply>()?
+                assert r.ok == ok && r.error.is_empty() == ok
+            }
+            // Also one that is switched off, and twice in the same minute.
+            std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(f.db) { mut s => try s.upsert_routine(store.RoutineRow { id: "r", name: "R", prompt: "go", enabled: false }) }?
+            let first = srv.call(http.TestReq.post("/api/v1/routines/r/run").json(OkReply { ok: true }).bearer(EDGE_KEY)).json<RoutineRunReply>()?
+            let second = srv.call(http.TestReq.post("/api/v1/routines/r/run").json(OkReply { ok: true }).bearer(EDGE_KEY)).json<RoutineRunReply>()?
+            assert first.ok && second.ok && first.thread_id == "routine:r" && first.turn_id != second.turn_id
+            assert srv.call(http.TestReq.delete("/api/v1/routines/r").bearer(EDGE_KEY)).json<OkReply>()?.ok
+            assert srv.call(http.TestReq.delete("/api/v1/routines/r").bearer(EDGE_KEY)).status == 404u16
+            assert srv.call(http.TestReq.post("/api/v1/routines/r/run").json(OkReply { ok: true }).bearer(EDGE_KEY)).status == 404u16
+        }
+    }
+}
+
+test "compacting by hand replaces all but the last exchange and announces it, and an abort may hold the queue" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.cell),
+            FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+        } {
+            let srv = http.TestServer.new()?
+            save_thread(f.db, "t", "/repo")?
+            let path = "/api/v1/threads/t"
+            let empty = srv.call(http.TestReq.post("${path}/compact").json(OkReply { ok: true }).bearer(EDGE_KEY)).json<CompactReply>()?
+            assert empty.ok && !empty.compacted && empty.through_seq == 0i64
+            for i in 0i64..6i64 {
+                std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(f.db) { mut s =>
+                    try s.append_event(store.EventRow { id: "e${i}", thread_id: "t", author: if i % 2i64 == 0i64 { "user" } else { "assistant" }, text: "message ${i}", created_at: i })
+                }?
+            }
+            let before = app_events(f.hub, 0u64).len()
+            let done = srv.call(http.TestReq.post("${path}/compact").json(OkReply { ok: true }).bearer(EDGE_KEY)).json<CompactReply>()?
+            assert done.compacted && done.summary == "mock-turn-reply" && done.through_seq > 0i64
+            let told = app_events(f.hub, 0u64)
+            assert told.len() == before + 1u64 && told[before].event == "compaction_completed" && told[before].data.contains("\"thread_id\":\"t\"")
+            let left = std.sync.Shared.with_mutex<store.Store, Vec<str>>(f.db) { mut s => [e.text.clone() for e in (s.list_events_after_seq("t", done.through_seq, 50i64) ?? ([], 0i64)).0] }
+            assert left == ["message 4", "message 5"]
+            // There is nothing left to do then.
+            let again = srv.call(http.TestReq.post("${path}/compact").json(OkReply { ok: true }).bearer(EDGE_KEY)).json<CompactReply>()?
+            assert !again.compacted && again.through_seq == done.through_seq && again.summary == done.summary
+            assert srv.call(http.TestReq.post("/api/v1/threads/nope/compact").json(OkReply { ok: true }).bearer(EDGE_KEY)).status == 404u16
+
+            // An abort still takes no body at all.
+            assert srv.call(http.TestReq.post("${path}/abort").bearer(EDGE_KEY)).status == 200u16
+            assert !srv.call(http.TestReq.get("${path}/queue").bearer(EDGE_KEY)).json<QueueReply>()?.held
+            assert srv.call(http.TestReq.post("${path}/abort").body_json("[]").bearer(EDGE_KEY)).json<OkReply>()?.error != ""
+            assert srv.call(http.TestReq.post("${path}/abort").body_json("{\"hold_queue\":true}").bearer(EDGE_KEY)).status == 200u16
+            assert srv.call(http.TestReq.get("${path}/queue").bearer(EDGE_KEY)).json<QueueReply>()?.held
+            assert !srv.call(http.TestReq.post("${path}/queue/resume").json(OkReply { ok: true }).bearer(EDGE_KEY)).json<QueueReply>()?.held
+            assert !srv.call(http.TestReq.post("${path}/force-stop").json(OkReply { ok: true }).bearer(EDGE_KEY)).json<OkReply>()?.ok
+        }
+    }
+}
+
+test "the agent registry is searched, and an agent of it is added to the user's config once" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        let td = std.r#test.TempDir.with_prefix("falq-registry")?
+        defer { let _ = try td.close() }
+        let home = std.path.resolve(td.path())?
+        let config = "${home}/.falq/config.toml"
+        std.sys.Fs.make_dir_all("${home}/.falq")?
+        std.sys.write_text(config, "# mine\n[models]\ndefault = \"p/m\"")?
+        std.sync.Shared.with_mutex<FalqRuntime, ()>(f.cell) { mut fx =>
+            fx.home_dir = home.clone()
+            fx.config_path = ConfigSource.encode(ConfigSource { path: "", home: home.clone() })
+        }
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig.empty().with_route(http.StubRoute.text(.Get, .Url { url: agent.ACP_REGISTRY_URL }, 200u16, REGISTRY_JSON))),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.cell),
+            FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+        } {
+            let srv = http.TestServer.new()?
+            let path = "/api/v1/acp-registry"
+            assert srv.get(path).status == 401u16
+            let all = srv.call(http.TestReq.get(path).bearer(EDGE_KEY)).json<AcpRegistryReply>()?
+            // One whose version floats is not offered.
+            assert [a.entry.id.clone() for a in all.agents] == ["amp", "other"] && all.fetched_at_ms > 0i64
+            let found = srv.call(http.TestReq.get("${path}?q=coding").bearer(EDGE_KEY)).json<AcpRegistryReply>()?
+            assert found.agents.len() == 1u64 && found.agents[0u64].entry.id == "amp" && !found.agents[0u64].installed
+            // Asked once, then answered from memory.
+            assert http.ClientStubCtrl.request_count() == 1u64
+
+            for (body, status) in [(AcpInstallRequest { id: "loose" }, 404u16), (AcpInstallRequest { id: "amp", version: "9" }, 409u16)] {
+                assert srv.call(http.TestReq.post("${path}/install").json(body).bearer(EDGE_KEY)).status == status
+            }
+            let done = srv.call(http.TestReq.post("${path}/install").json(AcpInstallRequest { id: "amp", version: "1.2.3" }).bearer(EDGE_KEY)).json<AcpInstallReply>()?
+            assert done.ok && done.command == "npx" && done.args == ["-y", "amp-acp@1.2.3", "--acp"]
+            let text = std.sys.Fs.read_text(config)?
+            assert text.starts_with("# mine\n[models]\ndefault = \"p/m\"\n\n[harnesses.\"amp\"]\n")
+            assert store.Config.parse_toml(text)?.resolve_harness("amp") is .Some(h) && h.driver == "acp" && h.command == "npx" && h.args == done.args
+            assert srv.call(http.TestReq.get("${path}?q=amp").bearer(EDGE_KEY)).json<AcpRegistryReply>()?.agents[0u64].installed
+            assert srv.call(http.TestReq.post("${path}/install").json(AcpInstallRequest { id: "amp" }).bearer(EDGE_KEY)).status == 409u16
+            assert std.sys.Fs.read_text(config)? == text
+        }
+    }
+}
+
+test "a harness is probed once and remembered, and its stored conversations are listed, copied, taken up and deleted" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        let td = std.r#test.TempDir.with_prefix("falq-sessions")?
+        defer { let _ = try td.close() }
+        let dir = std.path.resolve(td.path())?
+        add_harness(f.cell, "mock", store.HarnessConfig { command: "/bin/sh", args: ["-c", SESSION_ACP] })
+        add_harness(f.cell, "broken", store.HarnessConfig { command: "/bin/sh", args: ["-c", "exit 3"] })
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.cell),
+            FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+        } {
+            let srv = http.TestServer.new()?
+            let path = "/api/v1/harnesses/mock"
+            let ask = HarnessProbeRequest { cwd: dir.clone(), max_age_ms: 60000i64 }
+            let fresh = srv.call(http.TestReq.post("${path}/probe").json(ask).bearer(EDGE_KEY)).json<HarnessStatusReply>()?
+            assert fresh.ok && !fresh.cached && fresh.error == ""
+            assert fresh.snapshot is .Some(s) && s.available_models == ["small", "big"]
+            assert fresh.snapshot is .Some(m) && m.available_modes == ["ask", "code"]
+            assert fresh.snapshot is .Some(c) && c.commands_json.contains("review")
+            // The probe left nothing in the agent's history.
+            assert std.sys.Fs.read_text("${dir}/deleted")? == "own\n"
+            let known = srv.call(http.TestReq.post("${path}/probe").json(ask).bearer(EDGE_KEY)).json<HarnessStatusReply>()?
+            assert known.cached && known.probed_at_ms == fresh.probed_at_ms && known.snapshot == fresh.snapshot
+            let bad = srv.call(http.TestReq.post("/api/v1/harnesses/broken/probe").json(HarnessProbeRequest { cwd: dir.clone() }).bearer(EDGE_KEY)).json<HarnessStatusReply>()?
+            assert !bad.ok && !bad.error.is_empty() && bad.snapshot is .None
+            let all = srv.call(http.TestReq.get("/api/v1/harnesses/status").bearer(EDGE_KEY)).json<HarnessStatusesReply>()?.harnesses
+            assert all.len() == 2u64 && all.any({ h => h.harness_id == "mock" && h.ok }) && all.any({ h => h.harness_id == "broken" && !h.ok })
+            assert srv.call(http.TestReq.post("/api/v1/harnesses/nope/probe").json(ask).bearer(EDGE_KEY)).status == 404u16
+            assert srv.call(http.TestReq.post("${path}/probe").json(HarnessProbeRequest { cwd: "${dir}/none" }).bearer(EDGE_KEY)).status == 400u16
+
+            for id in ["t", "u"] { save_thread(f.db, id, dir)? }
+            let page = srv.call(http.TestReq.get("${path}/sessions?thread_id=t").bearer(EDGE_KEY)).json<agent.AcpSessionPage>()?
+            assert page.sessions.len() == 1u64 && page.sessions[0u64].session_id == "old" && page.sessions[0u64].cwd == dir && page.next_cursor == "p2"
+            let none = srv.call(http.TestReq.post("${path}/sessions").json(HarnessSessionRequest { thread_id: "t" }).bearer(EDGE_KEY))
+            assert none.status == 409u16 && body_of(none).contains("no_session")
+            let taken = srv.call(http.TestReq.post("${path}/sessions").json(HarnessSessionRequest { thread_id: "t", action: "resume", session_id: "old" }).bearer(EDGE_KEY)).json<HarnessSessionReply>()?
+            assert taken.ok && taken.thread_id == "t" && stored_session(f.db, "t", "mock") == "old"
+            let copied = srv.call(http.TestReq.post("${path}/sessions").json(HarnessSessionRequest { thread_id: "t", target_thread_id: "u" }).bearer(EDGE_KEY)).json<HarnessSessionReply>()?
+            assert copied.session_id == "copy-of-old" && stored_session(f.db, "u", "mock") == "copy-of-old" && stored_session(f.db, "t", "mock") == "old"
+            assert srv.call(http.TestReq.post("${path}/sessions").json(HarnessSessionRequest { thread_id: "t", action: "burn" }).bearer(EDGE_KEY)).status == 400u16
+            assert srv.call(http.TestReq.delete("${path}/sessions/old?thread_id=t").bearer(EDGE_KEY)).json<OkReply>()?.ok
+            assert std.sys.Fs.read_text("${dir}/deleted")?.lines().contains("old") && stored_session(f.db, "t", "mock") == ""
+        }
+        let fx = FalqRuntime.from_cell(f.cell)
+        defer { FalqRuntime.close(move fx) }
+        // None of the agents started for this is left.
+        assert end_all_children(fx, 0u64) == 0u64
+    }
+}
+
+test "a file is written only over the revision its editor saw, and a large one is cut" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        let td = std.r#test.TempDir.with_prefix("falq-revision")?
+        defer { let _ = try td.close() }
+        let root = std.path.resolve(td.path())?
+        save_project(f.db, "p", root)?
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.cell),
+            FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+        } {
+            let srv = http.TestServer.new()?
+            let file = "/api/v1/workspace/file"
+            let write = WorkspaceWriteRequest { project_id: "p", path: "a.txt", content: "one", if_revision: .Some("") }
+            let made = srv.call(http.TestReq.put(file).json(write).bearer(EDGE_KEY)).json<WorkspaceWriteReply>()?
+            let read = srv.call(http.TestReq.get("${file}?project_id=p&path=a.txt").bearer(EDGE_KEY)).json<WorkspaceFileReply>()?
+            assert made.ok && !made.revision.is_empty() && read.revision == made.revision && !read.truncated
+            // There is one now.
+            assert srv.call(http.TestReq.put(file).json(write).bearer(EDGE_KEY)).status == 409u16
+            std.sys.write_text("${root}/a.txt", "by somebody else")?
+            let stale = srv.call(http.TestReq.put(file).json(WorkspaceWriteRequest { content: "two", if_revision: .Some(made.revision.clone()), ..write.clone() }).bearer(EDGE_KEY))
+            assert stale.status == 409u16 && body_of(stale).contains("revision_mismatch") && std.sys.Fs.read_text("${root}/a.txt")? == "by somebody else"
+            let now = srv.call(http.TestReq.get("${file}?project_id=p&path=a.txt").bearer(EDGE_KEY)).json<WorkspaceFileReply>()?
+            assert srv.call(http.TestReq.put(file).json(WorkspaceWriteRequest { content: "two", if_revision: .Some(now.revision.clone()), ..write.clone() }).bearer(EDGE_KEY)).json<WorkspaceWriteReply>()?.ok
+
+            // Every character has two bytes, and the limit falls inside one.
+            std.sys.write_text("${root}/big.txt", "x${"é".repeat(1_100_000u64)}")?
+            let big = srv.call(http.TestReq.get("${file}?project_id=p&path=big.txt").bearer(EDGE_KEY)).json<WorkspaceFileReply>()?
+            assert big.ok && big.truncated && big.revision.is_empty() && big.size_bytes == 2_200_001u64 && big.content.len() == 2_097_151u64 && big.content.ends_with("é")
+        }
+    }
+}
+
+/// What the `worktree_setup` events of a topic say.
+priv fn setup_events(fx: FalqRuntime, topic: str) -> Vec<WorktreeSetupEvent> {
+    let caught = std.sync.Shared.with_mutex<agent.EventHubState, Vec<agent.LiveFrame>>(fx.hub) { mut h => h.catch_up(topic, 0u64, "").frames }
+    [std.json.decode<WorktreeSetupEvent>(e.data) ?? WorktreeSetupEvent { project_id: "", path: "", terminal_id: "", status: "unreadable" } for e in caught if e.event == "worktree_setup"]
+}
+
+/// Follows the setup scripts until none runs, for at most 20 seconds.
+priv fn finish_setups(fx: FalqRuntime, terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>) -> bool needs { std.sys.Fs, std.sys.Clock, pty.PtySys, std.os.Libc, http.SseHub, agent.LiveFanout, agent.NodeTunnel } {
+    for _ in 0u64..400u64 {
+        if step_worktree_setups(fx, terms) == 0u64 { return true }
+        std.sys.Clock.sleep(std.time.millis(50i64))
+    }
+    false
+}
+
+test "a new worktree runs its project's setup script in a terminal, and one with work in it is not removed" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None } {
+        let td = std.r#test.TempDir.with_prefix("falq-setup")?
+        defer { let _ = try td.close() }
+        let root = std.path.resolve(td.path())?
+        let repo = "${root}/repo"
+        small_repo(repo)?
+        let fx = test_runtime("${root}/falq.db")?
+        defer { FalqRuntime.close(move fx) }
+        let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new()?)
+        defer { std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, { move t => t.close_all() }) }
+        std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
+            try s.upsert_project(store.ProjectRow { id: "p", name: "P", cwd: repo.clone(), setup_script: "echo pre\"\"paring\npwd > where.txt\n", machine_id: "local", created_at: 1i64, updated_at: 1i64 })
+        }?
+        let state = "${root}/falq.db.state"
+
+        let made = add_worktree(fx, terms, WorktreeRequest { repo_dir: repo.clone(), branch: "feature/x" })
+        assert made.ok && made.error.is_empty() && !made.reused && made.branch == "feature/x" && made.path.starts_with("${repo}/.falq/worktrees/")
+        assert !made.setup_terminal_id.is_empty() && agent.has_pending_worktree_setup(state, made.path) && fx.processes.active_count() == 1u64
+        assert finish_setups(fx, terms) && std.sys.Fs.read_text("${made.path}/where.txt")?.trim() == made.path
+        for topic in [agent.APP_EVENTS_TOPIC, "workspace:p"] {
+            let told = setup_events(fx, topic)
+            assert told.len() >= 3u64 && told[0u64].status == "started" && told[told.len() - 1u64].status == "completed" && told[told.len() - 1u64].exit_code == .Some(0i64)
+            let said = std.text.join([e.chunk.clone() for e in told if e.status == "output"], "")
+            assert said.contains("preparing") && !told.any({ e => e.path != made.path || e.terminal_id != made.setup_terminal_id })
+        }
+        assert !agent.has_pending_worktree_setup(state, made.path)
+
+        // It is there now, and its setup is done.
+        let again = add_worktree(fx, terms, WorktreeRequest { repo_dir: repo.clone(), branch: "feature/x" })
+        assert again.ok && again.reused && again.path == made.path && again.setup_terminal_id.is_empty()
+
+        // A script that fails is tried again with the next request.
+        let bad = WorktreeRequest { repo_dir: repo.clone(), branch: "broken", path: "../side", setup_script: "echo no >&2; exit 7" }
+        let failed = add_worktree(fx, terms, bad)
+        assert failed.ok && failed.path == "${root}/side" && finish_setups(fx, terms)
+        let last = setup_events(fx, "workspace:p")
+        assert last[last.len() - 1u64].status == "failed" && last[last.len() - 1u64].exit_code == .Some(7i64) && agent.has_pending_worktree_setup(state, failed.path)
+        let retried = add_worktree(fx, terms, WorktreeRequest { setup_script: "true", ..bad.clone() })
+        assert retried.reused && !retried.setup_terminal_id.is_empty() && finish_setups(fx, terms) && !agent.has_pending_worktree_setup(state, failed.path)
+
+        // Not while a turn runs in it, nor with files nobody committed, unless told to.
+        let gone = WorktreeRequest { repo_dir: repo.clone(), path: made.path.clone() }
+        assert lease_workspace(fx, "run", made.path, .Terminal) == "" && !drop_worktree(fx, gone).ok
+        release_leases(fx, "run")
+        let refused = drop_worktree(fx, gone)
+        assert !refused.ok && !refused.error.is_empty() && std.sys.Fs.exists("${made.path}/where.txt")?
+        assert drop_worktree(fx, WorktreeRequest { force: true, ..gone.clone() }).ok && !std.sys.Fs.exists(made.path)?
+
+        // An existing branch is moved only on request.
+        std.sys.write_text("${repo}/a.txt", "two\n")?
+        let _ = git_in(repo, ["commit", "-q", "-am", "second"])?
+        let moved = WorktreeRequest { repo_dir: repo.clone(), branch: "feature/x", base_ref: "main", setup_script: "true" }
+        assert !add_worktree(fx, terms, moved).ok
+        let reset = add_worktree(fx, terms, WorktreeRequest { reset_existing: true, ..moved.clone() })
+        assert reset.ok && std.sys.Fs.read_text("${reset.path}/a.txt")? == "two\n" && finish_setups(fx, terms)
+        for odd in [WorktreeRequest { repo_dir: repo.clone(), branch: "--force" }, WorktreeRequest { repo_dir: repo.clone() }, WorktreeRequest { repo_dir: "${root}/none", branch: "y" }] {
+            assert !add_worktree(fx, terms, odd).ok
+        }
+    }
+}
+
+test "documents, core memory and cleared terminals are announced to everybody, without what is in them" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.cell),
+            FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+        } {
+            let srv = http.TestServer.new()?
+            assert srv.call(http.TestReq.post("/api/v1/docs").json(store.DocumentRow { id: "d", project_id: "p", title: "Plan", content: "private words" }).bearer(EDGE_KEY)).json<DocumentReply>()?.found
+            assert srv.call(http.TestReq.post("/api/v1/memory/core").json(store.CoreMemoryBlock { key: "tone", content: "private words", updated_at: 1i64 }).bearer(EDGE_KEY)).json<OkReply>()?.ok
+            assert !srv.call(http.TestReq.post("/api/v1/terminals/x/clear").json(OkReply { ok: true }).bearer(EDGE_KEY)).json<OkReply>()?.ok
+            let _ = srv.call(http.TestReq.post("/api/v1/terminals/open").json(TerminalOpenRequest { id: "x", cwd: "/tmp" }).bearer(EDGE_KEY)).json<agent.TerminalInfo>()?
+            assert srv.call(http.TestReq.post("/api/v1/terminals/x/clear").json(OkReply { ok: true }).bearer(EDGE_KEY)).json<OkReply>()?.ok
+            let told = app_events(f.hub, 0u64)
+            assert [e.event.clone() for e in told] == ["doc_updated", "memory_updated", "terminal_updated"]
+            assert told[0u64].data == "{\"id\":\"d\",\"thread_id\":\"\",\"project_id\":\"p\",\"version\":1}"
+            assert told[1u64].data == "{\"key\":\"tone\",\"thread_id\":\"\"}" && told[2u64].data == "{\"id\":\"x\",\"change\":\"cleared\"}"
+        }
+    }
+}

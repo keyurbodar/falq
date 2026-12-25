@@ -107,6 +107,8 @@ pub struct ProjectRow {
     pub updated_at: i64
     /// The model new threads start with; empty for the configured default.
     pub default_model: str = ""
+    /// The harness new threads start with; empty for the built-in agent.
+    pub default_harness: str = ""
 }
 
 @derive(std.Json, Eq, Show)

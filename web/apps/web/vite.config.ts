@@ -318,6 +318,30 @@ export { LiveTokenizer, StreamTokenizer, codeToHtml, codeToTokens, createHighlig
   };
 }
 
+// @pierre/words/dist/words.wasm.mjs base64-inlines the 106.8 KB words.wasm binary as 142 KB of JS.
+// Replace it in production builds so both wordsHast and MermaidDiagram fetch the single
+// content-hashed /assets/words-<hash>.wasm asset (precompressed and cached once).
+function extractWordsWasmPlugin(): Plugin {
+  const wordsWasmRe = /[/\\]@pierre[/\\]words[/\\]dist[/\\]words\.wasm\.mjs$/;
+  return {
+    name: "falq:extract-words-wasm",
+    apply: "build",
+    enforce: "pre",
+    load(id) {
+      if (!wordsWasmRe.test(id)) return null;
+      return `import wasmUrl from "./words.wasm?url";
+
+const response = await fetch(wasmUrl);
+if (!response.ok) {
+  throw new Error(\`Failed to load words.wasm: \${response.status} \${response.statusText}\`);
+}
+const bytes = new Uint8Array(await response.arrayBuffer());
+export default bytes;
+`;
+    },
+  };
+}
+
 // Stamps index.html's title with the name branding.ts resolves once the app
 // loads, so a tab opens on the right channel instead of flashing another's.
 function bootstrapTitlePlugin(): Plugin {
@@ -362,6 +386,7 @@ export default defineConfig(({ command, mode }) => {
     plugins: [
       dropUnusedShikiPlugin(),
       extractHighlightsWasmPlugin(),
+      extractWordsWasmPlugin(),
       bootstrapTitlePlugin(),
       devCompressionPlugin(),
       chunkCycleGuardPlugin(),
@@ -473,7 +498,11 @@ export default defineConfig(({ command, mode }) => {
     },
     worker: {
       format: "es",
-      plugins: () => [dropUnusedShikiPlugin(), extractHighlightsWasmPlugin()],
+      plugins: () => [
+        dropUnusedShikiPlugin(),
+        extractHighlightsWasmPlugin(),
+        extractWordsWasmPlugin(),
+      ],
     },
     test: {
       projects: [defineProject(unitTestProject), defineProject(browserTestProject)],

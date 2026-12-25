@@ -1,7 +1,5 @@
 import type { ProviderMentionSkill } from "@t3tools/client-runtime/providerSkills";
-import { readAloudController } from "../../speech/readAloud";
-import { setReadAloudRevealer } from "../../speech/readAloudHighlight";
-import { readAloudSourceAt } from "../../speech/readAloudHighlight";
+import { getLoadedReadAloud, loadReadAloud } from "./ReadAloudLazy";
 import { toastReadAloudError } from "./ReadAloudButton";
 import { T, useGT, useMessages, Var } from "gt-react";
 import type { SideThreadOpenIntent } from "@t3tools/client-runtime/side-thread";
@@ -408,8 +406,8 @@ export function MessagesTimeline(props: MessagesTimelineProps) {
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Speech follows the displayed thread rather than the lifetime of virtualized message rows.
   useEffect(
     () => () => {
-      if (readAloudController.getSnapshot().id?.startsWith(`${props.routeThreadKey}:`))
-        readAloudController.stop();
+      const controller = getLoadedReadAloud()?.readAloud.readAloudController;
+      if (controller?.getSnapshot().id?.startsWith(`${props.routeThreadKey}:`)) controller.stop();
     },
     [props.routeThreadKey],
   );
@@ -803,9 +801,13 @@ const ConversationTimeline = memo(function ConversationTimeline({
   const insetSettling = insetShrink.rows === rows;
   const readAloudSettings = useClientSettings((settings) => settings.readAloud);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Lends the read-aloud player a way back to a reply that virtualization unmounted.
-  useEffect(
-    () =>
-      setReadAloudRevealer((id) => {
+  useEffect(() => {
+    if (readAloudSettings.provider === "off") return;
+    let cleanup: (() => void) | undefined;
+    let disposed = false;
+    void loadReadAloud().then(({ highlight }) => {
+      if (disposed) return;
+      cleanup = highlight.setReadAloudRevealer((id) => {
         const index = rows.findIndex(
           (row) => row.kind === "message" && `${routeThreadKey}:${row.message.id}` === id,
         );
@@ -816,9 +818,13 @@ const ConversationTimeline = memo(function ConversationTimeline({
           viewOffset: TIMELINE_MINIMAP_TARGET_OFFSET,
         });
         return true;
-      }),
-    [rows, routeThreadKey, listRef],
-  );
+      });
+    });
+    return () => {
+      disposed = true;
+      cleanup?.();
+    };
+  }, [readAloudSettings.provider, rows, routeThreadKey, listRef]);
   // Read aloud reads only finished replies, as the reply's own button does.
   const readableText = (messageId: string) => {
     const row = rows.find(
@@ -840,13 +846,23 @@ const ConversationTimeline = memo(function ConversationTimeline({
             const markdown = readableText(messageId);
             if (markdown === null) return;
             const id = `${routeThreadKey}:${messageId}`;
-            const from = readAloudSourceAt(id, markdown, node, offset);
-            void readAloudController
-              .start(id, markdown, readAloudSettings, from ?? undefined, from !== null, undefined, {
-                windowsDrivePaths,
-                appOrigins: threadLinkOrigins(activeThreadEnvironmentId),
-              })
-              .then(() => toastReadAloudError(id, gt`Could not read aloud`));
+            void loadReadAloud().then(({ readAloud, highlight }) => {
+              const from = highlight.readAloudSourceAt(id, markdown, node, offset);
+              return readAloud.readAloudController
+                .start(
+                  id,
+                  markdown,
+                  readAloudSettings,
+                  from ?? undefined,
+                  from !== null,
+                  undefined,
+                  {
+                    windowsDrivePaths,
+                    appOrigins: threadLinkOrigins(activeThreadEnvironmentId),
+                  },
+                )
+                .then(() => toastReadAloudError(id, gt`Could not read aloud`));
+            });
           },
         };
   const matchedApprovalRequestIds = new Set<string>();

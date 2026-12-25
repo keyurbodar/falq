@@ -18,7 +18,7 @@ import {
   stripPairingTokenFromUrl as stripPairingTokenUrl,
 } from "@t3tools/shared/remote";
 
-import { readPrimaryBearerToken, storeAccessKey } from "./accessKey";
+import { readPrimaryBearerToken, readStoredAccessKey, storeAccessKey } from "./accessKey";
 import { resolvePrimaryEnvironmentHttpUrl } from "./target";
 import { getMessages, msg } from "gt-react";
 
@@ -202,6 +202,13 @@ function isTransientBootstrapError(error: unknown): boolean {
 }
 
 async function bootstrapServerAuth(urlCredential: string | null): Promise<ServerAuthGateState> {
+  if (!urlCredential) {
+    const storedKey = readStoredAccessKey();
+    if (storedKey !== null && storedKey.length > 0) {
+      return { status: "authenticated" };
+    }
+  }
+
   const currentSession = await fetchSessionState();
   if (currentSession.authenticated && !urlCredential) {
     return { status: "authenticated" };

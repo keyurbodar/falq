@@ -39,6 +39,7 @@ import {
   type ProviderInstanceId,
 } from "@t3tools/contracts/providerInstance";
 import type { ServerProvider } from "@t3tools/contracts/server";
+import type { ThreadLinkedPullRequest } from "@t3tools/contracts/threadPullRequest";
 import type { WorktreeSetupSnapshot } from "@t3tools/contracts/worktreeSetup";
 import { findRevertCheckpoint } from "@t3tools/client-runtime/state/thread-checkpoints";
 import { turnChanges } from "@t3tools/client-runtime/state/thread-repositories";
@@ -185,6 +186,13 @@ export function shouldRenderPreviewMiniPlayer(
   );
 }
 
+export function shouldOpenProactivePullRequest(
+  previousTargetKey: string | null | undefined,
+  targetKey: string | null,
+): boolean {
+  return targetKey !== null && targetKey !== previousTargetKey;
+}
+
 export function shouldOpenProactiveSubagents(
   previousSubagentsKey: string | null | undefined,
   subagentsKey: string | null,
@@ -219,6 +227,7 @@ export function resolveProactiveSubagentsOfferRevision(input: {
 interface ProactivePanelObservation {
   threadKey: string;
   runningTurnId: RunId | null | undefined;
+  targetKey: string | null | undefined;
   subagentsKey: string | null | undefined;
   userActionTurnId: RunId | null;
   userActionRevision: number;
@@ -234,11 +243,29 @@ export function observeProactivePanelUserChoice(
   return {
     threadKey: input.threadKey,
     runningTurnId: sameThread ? previous.runningTurnId : undefined,
+    targetKey: sameThread ? previous.targetKey : undefined,
     subagentsKey: sameThread ? previous.subagentsKey : undefined,
     userActionTurnId: input.runningTurnId ?? (sameThread ? previous.userActionTurnId : null),
     userActionRevision:
       !sameThread || newTurn ? input.userActionRevision : previous.userActionRevision,
   };
+}
+
+export function shouldRetargetThreadPullRequestPanel(
+  previous: ThreadLinkedPullRequest | null,
+  current: ThreadLinkedPullRequest | null,
+  surface: RightPanelSurface | null,
+): boolean {
+  if (previous === null || current === null || surface?.kind !== "pull-request") return false;
+  const previousRepository = previous.repository.toLowerCase();
+  return (
+    (previous.projectId !== current.projectId ||
+      previousRepository !== current.repository.toLowerCase() ||
+      previous.number !== current.number) &&
+    surface.projectId === previous.projectId &&
+    surface.repository.toLowerCase() === previousRepository &&
+    surface.number === previous.number
+  );
 }
 
 export function shouldOpenProactiveTurnDiff(input: {

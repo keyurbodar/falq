@@ -1,4 +1,4 @@
-import { makeFalqClient } from "@t3tools/client-runtime/falq";
+import { falqStoreOf, makeFalqClient } from "@t3tools/client-runtime/falq";
 import { EnvironmentId, type ProjectId } from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
@@ -165,6 +165,7 @@ export function applyFalqMachineStatusChange(machineId: string, status: string):
 }
 
 export function subscribeFalqMachines(listener: () => void): () => void {
+  bindPrimaryFalqStoreMachines();
   machineListeners.add(listener);
   return () => void machineListeners.delete(listener);
 }
@@ -330,10 +331,39 @@ function extractMachineStatusEvent(
   return null;
 }
 
-/** Observes `machine_status_changed` frames and socket opens on the primary Falq WebSocket. */
+let primaryFalqEnvironmentId: EnvironmentId | null = null;
+let boundStore: ReturnType<typeof falqStoreOf> | null = null;
+let boundStoreUnsubscribe: (() => void) | null = null;
+
+/** Records the primary Falq environment id and binds to its store when available. */
+export function setPrimaryFalqEnvironmentId(environmentId: EnvironmentId): void {
+  primaryFalqEnvironmentId = environmentId;
+  bindFalqStoreMachines(environmentId);
+}
+
+/** Subscribes `falqMachines` directly to the Falq store's machine list without duplicating `/api/v1/bootstrap`. */
+export function bindFalqStoreMachines(environmentId: EnvironmentId | null | undefined): boolean {
+  if (!environmentId) return false;
+  const store = falqStoreOf(environmentId);
+  if (!store) return false;
+  if (boundStore === store) return true;
+  boundStoreUnsubscribe?.();
+  boundStore = store;
+  boundStoreUnsubscribe = store.listenMachines((machines) => {
+    setFalqMachines(machines);
+  });
+  return true;
+}
+
+function bindPrimaryFalqStoreMachines(): boolean {
+  return bindFalqStoreMachines(primaryFalqEnvironmentId);
+}
+
+/** Observes `machine_status_changed` frames and binds to the Falq store on socket open. */
 export function observeFalqMachineEvents(socket: WebSocket): void {
+  bindPrimaryFalqStoreMachines();
   socket.addEventListener("open", () => {
-    void syncFalqMachinesFromPrimary();
+    bindPrimaryFalqStoreMachines();
   });
   socket.addEventListener("message", ({ data }: MessageEvent<unknown>) => {
     if (typeof data !== "string" || !data.includes('"machine_status_changed"')) return;

@@ -2,7 +2,7 @@ import { msg, useGT, useMessages } from "gt-react";
 import {
   legacyThreadPullRequestKey,
   threadPullRequestKeyOf,
-} from "@t3tools/client-runtime/thread-pull-requests";
+} from "~/components/pullRequest/compat/thread-pull-requests";
 import {
   matchComposerEnvironmentItems,
   matchComposerProjectItems,

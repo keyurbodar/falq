@@ -26,7 +26,7 @@ import { fetchFalqDescriptor } from "@t3tools/client-runtime/falq";
 import { managedRelayAccountChanges, managedRelaySessionAtom } from "@t3tools/client-runtime/relay";
 import { clearIssueCommentDraftsEnvironment } from "@t3tools/client-runtime/state/issues";
 import { AuthStandardClientScopes } from "@t3tools/contracts/auth";
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   type DesktopBridge,
   type DesktopEnvironmentBootstrap,
@@ -52,7 +52,7 @@ import {
   tryLegacyFalqSlugOf,
 } from "../lib/falqLegacyEnv";
 import { getClientLabs, getClientTelemetryTier } from "../lib/telemetryConsent";
-import { onAccessKeyStored, readPrimaryBearerToken } from "../environments/primary/accessKey";
+import { readPrimaryBearerToken, onAccessKeyStored } from "../environments/primary/accessKey";
 import {
   readPrimaryEnvironmentTarget,
   type PrimaryEnvironmentTarget,
@@ -70,6 +70,7 @@ import {
 import * as ConnectionStorage from "./storage";
 import { browserThreadTriageOutboxStore } from "./threadTriageOutboxStore";
 import { clientPresentationMetadata } from "./clientMetadata";
+import { setPrimaryFalqEnvironmentId } from "../state/falqMachines";
 import { translatableDetail } from "@t3tools/client-runtime/errors";
 
 function currentNetworkStatus(): "unknown" | "offline" | "online" {
@@ -542,23 +543,108 @@ const layerCapabilities = Layer.effectContext(
   }),
 );
 
+const PRIMARY_DESCRIPTOR_STORAGE_KEY = "falq:primary-descriptor";
+
+interface CachedPrimaryDescriptor {
+  readonly environmentId: EnvironmentId;
+  readonly label: string;
+  readonly httpBaseUrl: string;
+}
+
+function readCachedPrimaryDescriptor(httpBaseUrl: string): CachedPrimaryDescriptor | null {
+  const storage = safeBrowserLocalStorage();
+  if (storage === null) return null;
+  try {
+    const raw = storage.getItem(PRIMARY_DESCRIPTOR_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null) return null;
+    const record = parsed as Record<string, unknown>;
+    if (
+      typeof record.environmentId !== "string" ||
+      record.environmentId.length === 0 ||
+      typeof record.label !== "string" ||
+      typeof record.httpBaseUrl !== "string" ||
+      record.httpBaseUrl !== httpBaseUrl
+    ) {
+      return null;
+    }
+    return {
+      environmentId: EnvironmentId.make(record.environmentId),
+      label: record.label,
+      httpBaseUrl: record.httpBaseUrl,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedPrimaryDescriptor(descriptor: CachedPrimaryDescriptor): void {
+  const storage = safeBrowserLocalStorage();
+  if (storage === null) return;
+  try {
+    storage.setItem(PRIMARY_DESCRIPTOR_STORAGE_KEY, JSON.stringify(descriptor));
+  } catch {
+    // Ignore storage quota or privacy-mode failures.
+  }
+}
+
+function migrateLegacyPrimaryStorage(httpBaseUrl: string, environmentId: EnvironmentId): void {
+  const legacyEnvId = tryLegacyFalqSlugOf(httpBaseUrl);
+  if (legacyEnvId !== null && legacyEnvId !== environmentId) {
+    migrateLegacyFalqEnvironmentStorage(safeBrowserLocalStorage(), legacyEnvId, environmentId);
+  }
+}
+
 const loadPrimaryConnectionRegistration = Effect.fn(
   "web.connectionPlatform.loadPrimaryConnectionRegistration",
-)(function* (resolved: PrimaryEnvironmentTarget) {
-  const descriptor = yield* fetchFalqDescriptor(resolved.target.httpBaseUrl);
-  const legacyEnvId = tryLegacyFalqSlugOf(resolved.target.httpBaseUrl);
-  if (legacyEnvId !== null && legacyEnvId !== descriptor.environmentId) {
-    migrateLegacyFalqEnvironmentStorage(
-      safeBrowserLocalStorage(),
-      legacyEnvId,
-      descriptor.environmentId,
+)(function* (resolved: PrimaryEnvironmentTarget, onDescriptorChanged?: () => Effect.Effect<void>) {
+  const httpBaseUrl = resolved.target.httpBaseUrl;
+  const cached = readCachedPrimaryDescriptor(httpBaseUrl);
+  if (cached !== null) {
+    setPrimaryFalqEnvironmentId(cached.environmentId);
+    migrateLegacyPrimaryStorage(httpBaseUrl, cached.environmentId);
+    yield* fetchFalqDescriptor(httpBaseUrl).pipe(
+      Effect.tap((fresh) => {
+        writeCachedPrimaryDescriptor({
+          environmentId: fresh.environmentId,
+          label: fresh.label,
+          httpBaseUrl,
+        });
+        migrateLegacyPrimaryStorage(httpBaseUrl, fresh.environmentId);
+        if (
+          (fresh.environmentId !== cached.environmentId || fresh.label !== cached.label) &&
+          onDescriptorChanged !== undefined
+        ) {
+          return onDescriptorChanged();
+        }
+        return Effect.void;
+      }),
+      Effect.ignore({ log: "Warn" }),
+      Effect.forkDetach,
     );
+    return new PrimaryConnectionRegistration({
+      target: new PrimaryConnectionTarget({
+        environmentId: cached.environmentId,
+        label: cached.label,
+        httpBaseUrl,
+        wsBaseUrl: resolved.target.wsBaseUrl,
+      }),
+    });
   }
+  const descriptor = yield* fetchFalqDescriptor(httpBaseUrl);
+  setPrimaryFalqEnvironmentId(descriptor.environmentId);
+  writeCachedPrimaryDescriptor({
+    environmentId: descriptor.environmentId,
+    label: descriptor.label,
+    httpBaseUrl,
+  });
+  migrateLegacyPrimaryStorage(httpBaseUrl, descriptor.environmentId);
   return new PrimaryConnectionRegistration({
     target: new PrimaryConnectionTarget({
       environmentId: descriptor.environmentId,
       label: descriptor.label,
-      httpBaseUrl: resolved.target.httpBaseUrl,
+      httpBaseUrl,
       wsBaseUrl: resolved.target.wsBaseUrl,
     }),
   });
@@ -791,7 +877,17 @@ const layerPlatformConnectionSource = Layer.effect(
           next.set(PRIMARY_LOCAL_ENVIRONMENT_ID, cached);
           registrations.push(cached.registration);
         } else {
-          const built = yield* loadPrimaryConnectionRegistration(primaryTarget).pipe(
+          const invalidatePrimaryCache = () =>
+            Ref.update(cacheRef, (entries) => {
+              if (!entries.has(PRIMARY_LOCAL_ENVIRONMENT_ID)) return entries;
+              const updated = new Map(entries);
+              updated.delete(PRIMARY_LOCAL_ENVIRONMENT_ID);
+              return updated;
+            });
+          const built = yield* loadPrimaryConnectionRegistration(
+            primaryTarget,
+            invalidatePrimaryCache,
+          ).pipe(
             Effect.tapError((error) =>
               Effect.logWarning("Could not discover the primary environment.", { error }),
             ),

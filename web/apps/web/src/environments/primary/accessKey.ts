@@ -5,7 +5,7 @@ import { readDesktopPrimaryBearerToken } from "./desktopAuth";
 
 const ACCESS_KEY_STORAGE_KEY = "falq:access-key";
 
-function readStoredAccessKey(): string | null {
+export function readStoredAccessKey(): string | null {
   if (typeof window === "undefined") return null;
   try {
     return getLocalStorageItem(ACCESS_KEY_STORAGE_KEY, Schema.String);

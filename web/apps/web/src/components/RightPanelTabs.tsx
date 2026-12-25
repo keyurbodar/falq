@@ -8,6 +8,11 @@ import {
 import { useAtomValue } from "@effect/atom-react";
 import { mSource, msg, T, useGT, useMessages } from "gt-react";
 import { contextMenuSourceOf } from "../contextMenuSource";
+import {
+  preloadPullRequestDetailPanel,
+  preloadRightPanelSurface,
+  preloadThreadPullRequestsPanel,
+} from "./chat/rightPanelSurfacePreload";
 import type { MessageResolver } from "../i18n/messages";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
@@ -15,11 +20,13 @@ import {
   type EnvironmentThreadShell,
 } from "@t3tools/client-runtime/state/shell";
 import * as Atom from "effect/reactivity/Atom";
+import { useProjects, useServerConfigs } from "~/state/entities";
 import { environmentThreadShells } from "~/state/threads";
-import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ContextMenuItem } from "@t3tools/contracts/ipc";
 import type { ResolvedKeybindingsConfig } from "@t3tools/contracts/keybindings";
 import type { PreviewSessionSnapshot } from "@t3tools/contracts/preview";
+import type { PullRequestState } from "@t3tools/contracts/pullRequest";
 import { getTerminalLabel } from "@t3tools/shared/terminalLabelsCopy";
 import { formatSubagentDisplayTitle } from "@t3tools/client-runtime/state/subagent-display";
 import {
@@ -98,6 +105,13 @@ import { PanelTabCloseButton } from "~/components/ui/panel-tab-close-button";
 import { faviconUrlForOrigin } from "@t3tools/shared/favicon";
 import { useTheme } from "~/hooks/useTheme";
 import type { PreviewPanelInlineSize } from "~/hooks/usePreviewPanelInlineSize";
+import {
+  pullRequestEnvironment,
+  pullRequestObservationReference,
+  useHasSavedPullRequestSummary,
+  useSharedPullRequestSummary,
+} from "~/state/pullRequests";
+import { useEnvironmentQuery } from "~/state/query";
 import { COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS } from "~/workspaceTitlebar";
 
 import { PreviewPanelShell, type PreviewPanelMode } from "./preview/PreviewPanelShell";
@@ -106,6 +120,9 @@ import { previewBridge } from "./preview/previewBridge";
 import { dispatchPreviewAction } from "./preview/previewActionBus";
 import { preventThumbButtonFocus, takeThumbButtonNavigation } from "./preview/thumbButtons";
 import { PierreEntryIcon } from "./chat/PierreEntryIcon";
+import { resolvePullRequestState } from "./pullRequest/pullRequestPresentation";
+import { resolvePullRequestReferenceHost } from "./pullRequest/pullRequestDetail.logic";
+import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
 import { observeResize } from "~/lib/observeResize";
 import { isElementOfAnyWindow, useOwnerWindow } from "~/lib/ownerWindow";
 import { surfaceShortcutKey } from "~/lib/surfaceShortcutKey";
@@ -161,6 +178,8 @@ export interface RightPanelTabsProps {
   onAddTerminal: () => void;
   onAddDiff: () => void;
   onAddFiles: () => void;
+  onAddPullRequest: () => void;
+  onAddPullRequests: () => void;
   /** Absent where subagents are not offered (e.g. non-thread pages). */
   onAddSubagents?: (() => void) | undefined;
   /** Absent where side chats are not offered. */
@@ -169,13 +188,23 @@ export interface RightPanelTabsProps {
   terminalAvailable: boolean;
   diffAvailable: boolean;
   filesAvailable: boolean;
+  pullRequestAvailable: boolean;
+  pullRequestsAvailable: boolean;
   subagentsAvailable?: boolean;
   subagentsStatus?: "approval" | "user_input" | "running" | null | undefined;
   sideChatAvailable?: boolean;
   /** Overrides the default reason while side chats are available but cannot start. */
   sideChatDisabledReason?: string | null;
+  pullRequestStatusSeeds?: Readonly<Record<string, PullRequestTabStatusSeed>>;
   children: ReactNode;
 }
+
+export interface PullRequestTabStatus {
+  state: PullRequestState;
+  isDraft?: boolean;
+}
+
+export type PullRequestTabStatusSeed = Pick<PullRequestTabStatus, "state" | "isDraft">;
 
 function shouldOpenDefaultBrowserProfileFromMenuClick(pointerType: string | undefined): boolean {
   return pointerType !== "touch";
@@ -186,6 +215,8 @@ const SURFACE_DISABLED_REASONS = {
   terminal: msg("Terminal surfaces are only available from a project thread."),
   files: msg("Files are only available when a project is open."),
   diff: msg("Diff is only available for server threads in Git repositories."),
+  pullRequest: msg("This thread's branch has no pull request yet."),
+  pullRequests: msg("This thread has no linked items."),
   subagents: msg("This thread has no subagents yet."),
   sideChat: msg("Side chats start after the first message."),
 } as const;
@@ -211,6 +242,8 @@ const SURFACE_UNAVAILABLE_HINTS = {
   terminal: msg("Available when a project is open."),
   files: msg("Available when a project is open."),
   diff: msg("Available for Git repositories."),
+  pullRequest: msg("No pull request on this branch yet."),
+  pullRequests: msg("No linked items available."),
   subagents: msg("No subagents in this thread yet."),
   sideChat: msg("Available after the first message."),
 } as const;
@@ -329,6 +362,8 @@ function RightPanelEmptyState(props: {
   onAddTerminal: () => void;
   onAddDiff: () => void;
   onAddFiles: () => void;
+  onAddPullRequest: () => void;
+  onAddPullRequests: () => void;
   /** Absent where subagents are not offered. */
   onAddSubagents?: (() => void) | undefined;
   /** Absent where side chats are not offered. */
@@ -337,6 +372,8 @@ function RightPanelEmptyState(props: {
   terminalAvailable: boolean;
   diffAvailable: boolean;
   filesAvailable: boolean;
+  pullRequestAvailable: boolean;
+  pullRequestsAvailable: boolean;
   subagentsAvailable: boolean;
   sideChatAvailable: boolean;
   sideChatDisabledReason: string | null;
@@ -377,6 +414,28 @@ function RightPanelEmptyState(props: {
       available: props.diffAvailable,
       disabledReason: messages(SURFACE_UNAVAILABLE_HINTS.diff),
       onClick: props.onAddDiff,
+    },
+    {
+      label: msg("Pull request"),
+      icon: PullRequestGlyph.pullRequest,
+      shortcut: "P",
+      available: props.pullRequestAvailable,
+      disabledReason: messages(SURFACE_UNAVAILABLE_HINTS.pullRequest),
+      onClick: () => {
+        preloadPullRequestDetailPanel();
+        props.onAddPullRequest();
+      },
+    },
+    {
+      label: msg("Pull requests"),
+      icon: PullRequestGlyph.link,
+      shortcut: "L",
+      available: props.pullRequestsAvailable,
+      disabledReason: messages(SURFACE_UNAVAILABLE_HINTS.pullRequests),
+      onClick: () => {
+        preloadThreadPullRequestsPanel();
+        props.onAddPullRequests();
+      },
     },
     ...(props.onAddSubagents
       ? [
@@ -597,6 +656,10 @@ function surfaceTitle(
         terminalLabelsById.get(surface.activeTerminalId) ??
         getTerminalLabel(surface.activeTerminalId, resolve)
       );
+    case "pull-request":
+      return `#${surface.number}`;
+    case "pull-requests":
+      return resolve(msg("Pull requests"));
     case "subagents":
       return resolve(msg("Subagents"));
     case "thread":
@@ -657,6 +720,7 @@ function SurfaceIcon({
   previewCapturedUrl,
   theme,
   environmentId,
+  pullRequestStatusSeed,
   subagentsStatus,
 }: {
   surface: RightPanelSurface;
@@ -664,6 +728,7 @@ function SurfaceIcon({
   previewCapturedUrl: string | null;
   theme: "light" | "dark";
   environmentId: EnvironmentId | null;
+  pullRequestStatusSeed: PullRequestTabStatusSeed | undefined;
   subagentsStatus?: "approval" | "user_input" | "running" | null | undefined;
 }) {
   switch (surface.kind) {
@@ -684,6 +749,16 @@ function SurfaceIcon({
       );
     case "terminal":
       return <TerminalSquare className="size-3 shrink-0" />;
+    case "pull-request":
+      return (
+        <PullRequestSurfaceIcon
+          surface={surface}
+          environmentId={environmentId}
+          seed={pullRequestStatusSeed}
+        />
+      );
+    case "pull-requests":
+      return <PullRequestGlyph.link className="size-3 shrink-0" />;
     case "subagents":
       return (
         <>
@@ -761,6 +836,71 @@ function SideChatTabIcon(props: { environmentId: EnvironmentId | null; threadId:
       )}
     </>
   );
+}
+
+function PullRequestSurfaceIcon({
+  surface,
+  environmentId,
+  seed,
+}: {
+  surface: Extract<RightPanelSurface, { kind: "pull-request" }>;
+  environmentId: EnvironmentId | null;
+  seed: PullRequestTabStatusSeed | undefined;
+}) {
+  const m = useMessages();
+  const resolvedEnvironmentId =
+    (surface.environmentId as EnvironmentId | undefined) ?? environmentId;
+  const projects = useProjects();
+  const project = projects.find(
+    (entry) => entry.environmentId === resolvedEnvironmentId && entry.id === surface.projectId,
+  );
+  const configs = useServerConfigs();
+  const capabilities =
+    resolvedEnvironmentId === null
+      ? undefined
+      : configs.get(resolvedEnvironmentId)?.environment.capabilities;
+  const reference = resolvePullRequestReferenceHost(
+    {
+      projectId: surface.projectId as ProjectId,
+      ...(capabilities !== undefined && surface.host ? { host: surface.host } : {}),
+      repository: surface.repository,
+      number: surface.number,
+    },
+    capabilities === undefined ? undefined : project?.repositoryIdentity,
+  );
+  const observationReference = pullRequestObservationReference(
+    reference,
+    project?.repositoryIdentity,
+  );
+  const hasLinkedSnapshot = useHasSavedPullRequestSummary(
+    resolvedEnvironmentId,
+    observationReference,
+  );
+  useEnvironmentQuery(
+    resolvedEnvironmentId === null || capabilities === undefined || hasLinkedSnapshot
+      ? null
+      : pullRequestEnvironment.detail({
+          environmentId: resolvedEnvironmentId,
+          input: { ...reference, allowStale: false },
+        }),
+  );
+  const summary = useSharedPullRequestSummary(
+    resolvedEnvironmentId,
+    capabilities === undefined ? null : reference,
+    { restoreDetail: true },
+  );
+  const status = summary ?? seed ?? null;
+  if (status === null) {
+    return <PullRequestGlyph.pullRequest className="size-3 shrink-0 text-muted-foreground" />;
+  }
+  const presentation = resolvePullRequestState(
+    {
+      state: status.state,
+      isDraft: status.isDraft ?? seed?.isDraft ?? false,
+    },
+    m,
+  );
+  return <presentation.Icon className={cn("size-3 shrink-0", presentation.toneClassName)} />;
 }
 
 function tabSortingStrategy(selectionStart: number, selectionLength: number): SortingStrategy {
@@ -862,6 +1002,7 @@ function RightPanelTab(
     previewCapturedUrl: string | null;
     theme: "light" | "dark";
     environmentId: EnvironmentId | null;
+    pullRequestStatusSeed: PullRequestTabStatusSeed | undefined;
     subagentsStatus?: "approval" | "user_input" | "running" | null | undefined;
     ownsDesktopTitleBar: boolean;
   },
@@ -926,6 +1067,7 @@ function RightPanelTab(
           previewCapturedUrl={props.previewCapturedUrl}
           theme={props.theme}
           environmentId={props.environmentId}
+          pullRequestStatusSeed={props.pullRequestStatusSeed}
           subagentsStatus={props.subagentsStatus}
         />
         {props.pending ? (
@@ -1134,6 +1276,28 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
       available: props.diffAvailable,
       disabledReason: messages(SURFACE_DISABLED_REASONS.diff),
       onClick: props.onAddDiff,
+    },
+    {
+      label: msg("Pull request"),
+      icon: PullRequestGlyph.pullRequest,
+      shortcut: "P",
+      available: props.pullRequestAvailable,
+      disabledReason: messages(SURFACE_DISABLED_REASONS.pullRequest),
+      onClick: () => {
+        preloadPullRequestDetailPanel();
+        props.onAddPullRequest();
+      },
+    },
+    {
+      label: msg("Pull requests"),
+      icon: PullRequestGlyph.link,
+      shortcut: "L",
+      available: props.pullRequestsAvailable,
+      disabledReason: messages(SURFACE_DISABLED_REASONS.pullRequests),
+      onClick: () => {
+        preloadThreadPullRequestsPanel();
+        props.onAddPullRequests();
+      },
     },
     ...(props.onAddSubagents
       ? [
@@ -1541,6 +1705,7 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
                             previewCapturedUrl={favicon.capturedUrl}
                             theme={resolvedTheme}
                             environmentId={props.environmentId}
+                            pullRequestStatusSeed={props.pullRequestStatusSeeds?.[surface.id]}
                             subagentsStatus={props.subagentsStatus}
                             ownsDesktopTitleBar={ownsDesktopTitleBar}
                             onActivate={onActivateTab}
@@ -1722,12 +1887,16 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
                   onAddTerminal={props.onAddTerminal}
                   onAddDiff={props.onAddDiff}
                   onAddFiles={props.onAddFiles}
+                  onAddPullRequest={props.onAddPullRequest}
+                  onAddPullRequests={props.onAddPullRequests}
                   onAddSubagents={props.onAddSubagents}
                   onAddSideChat={props.onAddSideChat}
                   browserAvailable={props.browserAvailable}
                   terminalAvailable={props.terminalAvailable}
                   diffAvailable={props.diffAvailable}
                   filesAvailable={props.filesAvailable}
+                  pullRequestAvailable={props.pullRequestAvailable}
+                  pullRequestsAvailable={props.pullRequestsAvailable}
                   subagentsAvailable={props.subagentsAvailable === true}
                   sideChatAvailable={props.sideChatAvailable === true}
                   sideChatDisabledReason={props.sideChatDisabledReason ?? null}

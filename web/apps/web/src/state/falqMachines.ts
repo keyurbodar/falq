@@ -1,5 +1,7 @@
 import { makeFalqClient } from "@t3tools/client-runtime/falq";
 import { EnvironmentId, type ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import * as Effect from "effect/Effect";
 import { useSyncExternalStore } from "react";
 
@@ -18,6 +20,72 @@ export interface FalqMachineEntry {
 
 const FALQ_MACHINE_ENV_PREFIX = "falq-machine:";
 const PINNED_MACHINES_STORAGE_KEY = "falq:pinned-machines";
+const FALQ_DEFAULT_MODEL = "default";
+
+/** Maps a T3 ModelSelection to Falq's stored `harness` and `model` fields ("" for default). */
+export function falqModelFields(selection: ModelSelection): {
+  readonly harness: string;
+  readonly model: string;
+} {
+  return {
+    harness: String(selection.instanceId),
+    model: selection.model === FALQ_DEFAULT_MODEL ? "" : selection.model,
+  };
+}
+
+/** Maps T3 interactionMode + runtimeMode to Falq's wire `interaction_mode` and `runtime_mode`. */
+export function toFalqModes(
+  interactionMode: ProviderInteractionMode,
+  runtimeMode: RuntimeMode,
+): {
+  readonly interaction_mode: "plan" | "approval-required" | "default";
+  readonly runtime_mode: "approval-required" | "auto" | "full-access";
+} {
+  const runtime_mode = runtimeMode === "auto-accept-edits" ? "approval-required" : runtimeMode;
+  const interaction_mode =
+    interactionMode === "plan"
+      ? "plan"
+      : runtime_mode === "approval-required"
+        ? "approval-required"
+        : "default";
+  return { interaction_mode, runtime_mode };
+}
+
+/** Builds the `POST /api/v1/threads` payload when creating a thread on a remote Falq machine. */
+export function buildFalqRemoteMachineThreadPayload(input: {
+  readonly id: string;
+  readonly title: string;
+  readonly cwd: string;
+  readonly modelSelection: ModelSelection;
+  readonly machineId: string;
+  readonly interactionMode: ProviderInteractionMode;
+  readonly runtimeMode: RuntimeMode;
+  readonly nowMs: number;
+}) {
+  const { harness, model } = falqModelFields(input.modelSelection);
+  const { interaction_mode, runtime_mode } = toFalqModes(input.interactionMode, input.runtimeMode);
+  return {
+    id: input.id,
+    title: input.title,
+    cwd: input.cwd,
+    model,
+    harness,
+    machine_id: input.machineId,
+    interaction_mode,
+    runtime_mode,
+    status: "idle",
+    brief: "",
+    provider_session_ids_json: "{}",
+    created_at: input.nowMs,
+    updated_at: input.nowMs,
+    pinned: false,
+    archived: false,
+    settled: false,
+    snoozed_until_ms: 0,
+    unread: false,
+    tags_json: "[]",
+  };
+}
 
 export function falqMachineEnvironmentId(machineId: string): EnvironmentId {
   return EnvironmentId.make(`${FALQ_MACHINE_ENV_PREFIX}${machineId}`);

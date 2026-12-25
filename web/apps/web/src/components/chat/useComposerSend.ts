@@ -152,6 +152,7 @@ import {
 } from "./composerAttachmentFiles";
 import { useLinkedEnvironments } from "../../state/peerLinks";
 import {
+  buildFalqRemoteMachineThreadPayload,
   clearSelectedFalqMachineId,
   getSelectedFalqMachineId,
 } from "../../state/falqMachines";
@@ -1824,31 +1825,24 @@ export function useComposerSend(input: ComposerSendInput) {
             ? preparedFalqConnection.httpAuthorization.token
             : null;
         const nowMs = Date.now();
+        const remoteInteractionMode =
+          draftThread?.interactionMode ?? activeThread.interactionMode ?? DEFAULT_INTERACTION_MODE;
         await Effect.runPromise(
           makeFalqClient({
             httpBaseUrl: preparedFalqConnection.httpBaseUrl,
             token,
-          }).createThread({
-            id: threadIdForSend,
-            title,
-            cwd: activeProject.workspaceRoot,
-            model: ctxSelectedModelSelection.model,
-            harness: String(ctxSelectedModelSelection.instanceId),
-            machine_id: selectedFalqMachineId,
-            interaction_mode: DEFAULT_INTERACTION_MODE,
-            runtime_mode: runtimeMode,
-            status: "idle",
-            brief: "",
-            provider_session_ids_json: "{}",
-            created_at: nowMs,
-            updated_at: nowMs,
-            pinned: false,
-            archived: false,
-            settled: false,
-            snoozed_until_ms: 0,
-            unread: false,
-            tags_json: "[]",
-          }),
+          }).createThread(
+            buildFalqRemoteMachineThreadPayload({
+              id: threadIdForSend,
+              title,
+              cwd: activeProject.workspaceRoot,
+              modelSelection: ctxSelectedModelSelection,
+              machineId: selectedFalqMachineId,
+              interactionMode: remoteInteractionMode,
+              runtimeMode,
+              nowMs,
+            }),
+          ),
         ).catch(() => undefined);
         if (draftId !== null) clearSelectedFalqMachineId(draftId);
       }

@@ -6,6 +6,7 @@ import {
   type ThreadSyncError,
   visibilityParentKey,
 } from "@t3tools/client-runtime/state/threads";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import * as Option from "effect/Option";
 import { Navigate, useNavigate, useRouterState } from "@tanstack/react-router";
@@ -17,8 +18,11 @@ import { PoppedOutThreadState } from "./ThreadPopoutHost";
 import { WorkspacePageHeader } from "./WorkspacePageHeader";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "./ui/empty";
 import { SidebarInset } from "./ui/sidebar";
+import { environmentCatalog } from "../connection/catalog";
 import { useComposerDraftStore } from "../composerDraftStore";
 import { isElectron } from "../env";
+import { resolveLegacyFalqRedirect } from "../lib/falqLegacyEnv";
+import { readPreparedConnection } from "../state/session";
 import { useSidebarPendingFileDropStore } from "../sidebarPendingFileDropStore";
 import { useThreadRouteTarget } from "../hooks/useThreadRouteTarget";
 import { publicTargetId, resolvePublicThreadId } from "../plugins/hostModels";
@@ -103,6 +107,24 @@ export function ThreadRouteView({ target: routeTarget }: { target: ThreadRouteTa
     draftId === null ? null : store.getPromotedDraftRedirect(draftId),
   );
   const serverThreadRef = target.kind === "server" ? target.threadRef : null;
+  const catalog = useAtomValue(environmentCatalog.catalogValueAtom);
+  let primaryEnvId: EnvironmentId | null = null;
+  for (const [id, entry] of catalog.entries) {
+    if (entry.target._tag === "PrimaryConnectionTarget") {
+      primaryEnvId = id;
+      break;
+    }
+  }
+  const primaryTransport =
+    primaryEnvId === null ? undefined : readPreparedConnection(primaryEnvId)?.transport;
+  const legacyFalqRedirectEnvId =
+    serverThreadRef !== null && catalog.isReady
+      ? resolveLegacyFalqRedirect({
+          environmentId: serverThreadRef.environmentId,
+          catalogEntries: catalog.entries,
+          primaryTransport,
+        })
+      : null;
   const serverThreadShell = useQuietThreadShell(serverThreadRef);
   // One view per thread: its own window has the chat, so this one offers the way back.
   const poppedOut = useThreadPopout(serverThreadRef) !== undefined;
@@ -251,6 +273,19 @@ export function ThreadRouteView({ target: routeTarget }: { target: ThreadRouteTa
     } else {
       redirect = <Navigate to="/" replace />;
     }
+  } else if (legacyFalqRedirectEnvId !== null) {
+    redirect = (
+      <Navigate
+        to="/$environmentId/$threadId"
+        params={buildThreadRouteParams({
+          environmentId: legacyFalqRedirectEnvId,
+          threadId: target.threadRef.threadId,
+        })}
+        search
+        hash
+        replace
+      />
+    );
   } else if (renderState === "unreachable" || (offShellBlocked && environmentUnreachable)) {
     view = <UnreachableEnvironmentState />;
   } else if (hiddenByTagFilter) {

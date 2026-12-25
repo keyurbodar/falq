@@ -46,6 +46,11 @@ import * as Stream from "effect/Stream";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 
 import { APP_VERSION } from "../branding";
+import {
+  migrateLegacyFalqEnvironmentStorage,
+  safeBrowserLocalStorage,
+  tryLegacyFalqSlugOf,
+} from "../lib/falqLegacyEnv";
 import { getClientLabs, getClientTelemetryTier } from "../lib/telemetryConsent";
 import { onAccessKeyStored, readPrimaryBearerToken } from "../environments/primary/accessKey";
 import {
@@ -541,6 +546,14 @@ const loadPrimaryConnectionRegistration = Effect.fn(
   "web.connectionPlatform.loadPrimaryConnectionRegistration",
 )(function* (resolved: PrimaryEnvironmentTarget) {
   const descriptor = yield* fetchFalqDescriptor(resolved.target.httpBaseUrl);
+  const legacyEnvId = tryLegacyFalqSlugOf(resolved.target.httpBaseUrl);
+  if (legacyEnvId !== null && legacyEnvId !== descriptor.environmentId) {
+    migrateLegacyFalqEnvironmentStorage(
+      safeBrowserLocalStorage(),
+      legacyEnvId,
+      descriptor.environmentId,
+    );
+  }
   return new PrimaryConnectionRegistration({
     target: new PrimaryConnectionTarget({
       environmentId: descriptor.environmentId,

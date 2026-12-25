@@ -1,6 +1,10 @@
 /// Schema of the [[Store]] database: idempotent DDL and the migrations that converge older files to it.
 namespace store
 
+/// The columns and keys of `durable_turns`. An `op_id` names a request within its thread, so two threads may use the
+/// same one. [[converge_turn_op_key]] looks for the key as it is spelled here.
+priv const DURABLE_TURNS_COLUMNS: str = "(id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, op_id TEXT NOT NULL, phase TEXT NOT NULL, prompt TEXT NOT NULL, pending_call_id TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 3, result_text TEXT NOT NULL DEFAULT '', error_msg TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, options_json TEXT NOT NULL DEFAULT '{}', UNIQUE(thread_id, op_id))"
+
 priv fn apply_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     let _ = db.exec("CREATE TABLE IF NOT EXISTS threads (id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', cwd TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '', harness TEXT NOT NULL DEFAULT 'adk', machine_id TEXT NOT NULL DEFAULT 'local', interaction_mode TEXT NOT NULL DEFAULT 'default', runtime_mode TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'idle', brief TEXT NOT NULL DEFAULT '', provider_session_ids_json TEXT NOT NULL DEFAULT '{}', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)")?
     let _ = db.exec("CREATE TABLE IF NOT EXISTS session_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, thread_id TEXT NOT NULL, author TEXT NOT NULL, text TEXT NOT NULL, created_at INTEGER NOT NULL)")?
@@ -9,7 +13,7 @@ priv fn apply_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsql
     let _ = db.exec("CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, cwd TEXT NOT NULL, machine_id TEXT NOT NULL DEFAULT 'local', setup_script TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)")?
     let _ = db.exec("CREATE TABLE IF NOT EXISTS machines (id TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', endpoint TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'offline', enabled INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL)")?
     let _ = db.exec("CREATE TABLE IF NOT EXISTS routines (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, schedule TEXT NOT NULL DEFAULT '', machine_id TEXT NOT NULL DEFAULT 'local', prompt TEXT NOT NULL DEFAULT '', last_hash TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1, consecutive_failures INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, watch_cmd TEXT NOT NULL DEFAULT '', thread_id TEXT NOT NULL DEFAULT '', last_output TEXT NOT NULL DEFAULT '')")?
-    let _ = db.exec("CREATE TABLE IF NOT EXISTS durable_turns (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, op_id TEXT NOT NULL UNIQUE, phase TEXT NOT NULL, prompt TEXT NOT NULL, pending_call_id TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 3, result_text TEXT NOT NULL DEFAULT '', error_msg TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, options_json TEXT NOT NULL DEFAULT '{}')")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS durable_turns ${DURABLE_TURNS_COLUMNS}")?
     let _ = db.exec("CREATE TABLE IF NOT EXISTS vault_secrets (key TEXT PRIMARY KEY, nonce_hex TEXT NOT NULL, sealed_hex TEXT NOT NULL, updated_at INTEGER NOT NULL)")?
     let _ = db.exec("CREATE TABLE IF NOT EXISTS file_checkpoints (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, path TEXT NOT NULL, before_content TEXT NOT NULL, created_at INTEGER NOT NULL)")?
     let _ = db.exec("CREATE TABLE IF NOT EXISTS core_memory (key TEXT PRIMARY KEY, content TEXT NOT NULL, updated_at INTEGER NOT NULL)")?
@@ -34,11 +38,10 @@ priv fn apply_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsql
     let _ = db.exec("CREATE TABLE IF NOT EXISTS trace_spans (span_id TEXT PRIMARY KEY, trace_id TEXT NOT NULL, name TEXT NOT NULL, thread_id TEXT NOT NULL, status TEXT NOT NULL, start_ns INTEGER NOT NULL, duration_ns INTEGER NOT NULL, error TEXT NOT NULL DEFAULT '')")?
     // `idx_events_thread` already serves both scan directions; the DESC twin only slowed every append.
     let _ = db.exec("DROP INDEX IF EXISTS idx_events_thread_seq")?
-    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_turns_thread_phase ON durable_turns(thread_id, phase)")?
     let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_docs_project ON documents(project_id, updated_at DESC)")?
     let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_doc_revs ON document_revisions(doc_id, version DESC)")?
     let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_trace_spans_start ON trace_spans(start_ns DESC)")?
-    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_turns_incomplete ON durable_turns(created_at) WHERE phase IN ('queued', 'running', 'waiting_confirm')")?
+    ensure_turn_indexes(mut db)?
     let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_threads_updated ON threads(updated_at DESC)")?
     let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_archival_created ON archival_memory(created_at DESC)")?
     let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_checkpoints_turn ON file_checkpoints(turn_id, created_at)")?
@@ -51,6 +54,13 @@ priv fn apply_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsql
     ensure_text_column(mut db, "durable_turns", "options_json", "{}")?
     ensure_text_column(mut db, "archival_memory", "embedding_json", "")?
     ensure_archival_fts(mut db)?
+}
+
+/// `idx_turns_op` serves the lookups by `op_id` alone, which the key on `(thread_id, op_id)` cannot.
+priv fn ensure_turn_indexes(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_turns_thread_phase ON durable_turns(thread_id, phase)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_turns_incomplete ON durable_turns(created_at) WHERE phase IN ('queued', 'running', 'waiting_confirm')")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_turns_op ON durable_turns(op_id)")?
 }
 
 priv fn has_rows(mut db: bsqlite.Database, sql: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {

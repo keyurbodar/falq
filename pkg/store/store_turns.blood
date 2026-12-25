@@ -71,7 +71,7 @@ pub fn Store.upsert_durable_turn(mut s: Store, t: DurableTurnRow) needs { std.sy
     )?
 }
 
-/// Inserts a turn once per `op_id`; returns false when another request already owns that `op_id`.
+/// Inserts a turn once per `op_id` of its thread; returns false when an earlier request of the thread owns that `op_id`.
 pub fn Store.insert_durable_turn(mut s: Store, t: DurableTurnRow) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     let params = durable_turn_params(t)
     let n = s.db.exec_params(
@@ -130,20 +130,7 @@ pub fn Store.commit_turn(mut s: Store, c: TurnCommit) -> str needs { std.sys.Fs 
             )?
         }
         if c.usage is .Some(u) {
-            let u_params: Vec<bsqlite.OwnedVal> = [
-                sql_text(u.id),
-                sql_text(u.thread_id),
-                sql_text(u.model),
-                .Int(u.input_tokens),
-                .Int(u.output_tokens),
-                .Int(u.cache_read_tokens),
-                .Int(u.cost_micro_usd),
-                .Int(u.created_at),
-            ]
-            let _ = db.exec_params(
-                "INSERT INTO usage_events (id, thread_id, model, input_tokens, output_tokens, cache_read_tokens, cost_micro_usd, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                u_params.view_of(),
-            )?
+            db_insert_usage(mut db, u)?
         }
         let params: Vec<bsqlite.OwnedVal> = [
             sql_text(phase),
@@ -285,16 +272,26 @@ pub fn Store.get_durable_turn(mut s: Store, id: str) -> Option<DurableTurnRow> n
     .Some(decode_durable_turn(rs.rows[0].vals.view_of()))
 }
 
+/// The latest turn with this `op_id` in any thread. Threads may share one, so prefer [[Store.get_turn_by_thread_op_id]].
 pub fn Store.get_turn_by_op_id(mut s: Store, op_id: str) -> Option<DurableTurnRow> needs { std.sys.Fs } fails { bsqlite.Error } {
     let params: Vec<bsqlite.OwnedVal> = [sql_text(op_id)]
     let rs = s.db.query_params(
-        "SELECT id, thread_id, op_id, phase, prompt, pending_call_id, attempts, max_attempts, result_text, error_msg, created_at, updated_at, options_json FROM durable_turns WHERE op_id = ? LIMIT 1",
+        "SELECT id, thread_id, op_id, phase, prompt, pending_call_id, attempts, max_attempts, result_text, error_msg, created_at, updated_at, options_json FROM durable_turns WHERE op_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
         params.view_of(),
     )?
     if rs.rows.len() == 0u64 {
         return .None
     }
     .Some(decode_durable_turn(rs.rows[0].vals.view_of()))
+}
+
+pub fn Store.get_turn_by_thread_op_id(mut s: Store, thread_id: str, op_id: str) -> Option<DurableTurnRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), sql_text(op_id)]
+    let rs = s.db.query_params(
+        "SELECT id, thread_id, op_id, phase, prompt, pending_call_id, attempts, max_attempts, result_text, error_msg, created_at, updated_at, options_json FROM durable_turns WHERE thread_id = ? AND op_id = ?",
+        params.view_of(),
+    )?
+    if rs.rows.is_empty() { .None } else { .Some(decode_durable_turn(rs.rows[0].vals.view_of())) }
 }
 
 /// `bsqlite` uses a partial index only when the query names it and repeats its predicate word for word.

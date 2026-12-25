@@ -119,6 +119,10 @@ pub struct UsageRecord {
     pub cache_read_tokens: i64
     pub cost_micro_usd: i64
     pub created_at: i64
+    /// The thread this one worked for; empty when it worked for itself.
+    pub parent_thread_id: str = ""
+    /// The model that answered, when the provider names it; `model` is the one asked for.
+    pub executed_model: str = ""
 }
 
 @derive(std.Json, Eq, Show)
@@ -324,4 +328,8 @@ pub struct ForkThreadInput {
     pub machine_id: str = ""
     pub cwd: str = ""
     pub now_ms: i64 = 0i64
+    /// Forks the thread as it was at this event `seq`; 0 takes all of it.
+    pub up_to_event_seq: i64 = 0i64
+    pub forked_from_turn_id: str = ""
+    pub is_side_chat: bool = false
 }

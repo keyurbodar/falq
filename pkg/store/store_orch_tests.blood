@@ -1,0 +1,374 @@
+/// Behavior of thread lineage and families, per-thread `op_id`s, persistent subagents, point-in-time forks and
+/// subtree usage.
+namespace store
+
+/// A thread made and last changed at `at`.
+priv fn thread_at(id: str, at: i64) -> ThreadRow {
+    let row = v25_thread(id, "Thread ${id}")
+    row.created_at = at
+    row.updated_at = at
+    row
+}
+
+priv fn turn(id: str, thread_id: str, op_id: str) -> DurableTurnRow {
+    DurableTurnRow { id: id.clone(), thread_id: thread_id.clone(), op_id: op_id.clone(), phase: "queued", prompt: "p ${id}", created_at: 1i64 }
+}
+
+priv fn task_at(task_id: str, parent_thread_id: str, at: i64) -> SubagentRow {
+    SubagentRow { task_id: task_id.clone(), parent_thread_id: parent_thread_id.clone(), cohort_id: "c1", created_at: at, updated_at: at }
+}
+
+priv fn usage_of(id: str, thread_id: str, tokens: i64, cost_micro_usd: i64) -> UsageRecord {
+    UsageRecord {
+        id: id.clone(),
+        thread_id: thread_id.clone(),
+        model: "m",
+        input_tokens: tokens,
+        output_tokens: tokens * 2i64,
+        cache_read_tokens: tokens * 3i64,
+        cost_micro_usd: cost_micro_usd,
+        created_at: 1i64,
+    }
+}
+
+priv fn node_ids(nodes: [ThreadFamilyNode]) -> str {
+    let ids: Vec<str> = [n.thread.id.clone() for n in nodes]
+    std.text.join(ids, " ")
+}
+
+priv fn task_ids(rows: [SubagentRow]) -> str {
+    let ids: Vec<str> = [r.task_id.clone() for r in rows]
+    std.text.join(ids, " ")
+}
+
+/// The texts of a thread's events after `after_seq`, in order.
+priv fn event_texts(mut st: Store, thread_id: str, after_seq: i64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let (rows, _top) = st.list_events_after_seq(thread_id, after_seq, 500i64)?
+    let texts: Vec<str> = [r.text.clone() for r in rows]
+    std.text.join(texts, ",")
+}
+
+test "converge_orch_schema repeats safely, and storing a thread again keeps its lineage and worktree" {
+    provide { std.sys.Host } {
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+        st.upsert_thread(thread_at("t", 1i64))?
+        assert st.get_thread_lineage("t")? == .Some(ThreadLineage { thread_id: "t" })
+        assert st.get_thread_lineage("none")?.is_none()
+
+        let lin = ThreadLineage {
+            thread_id: "t",
+            parent_thread_id: "p",
+            root_thread_id: "r",
+            relationship: "subagent",
+            is_side_chat: true,
+            forked_from_turn_id: "turn-3",
+            cohort_id: "c",
+            workspace_strategy: "worktree",
+            worktree_path: "/w/t",
+            worktree_branch: "falq/t",
+        }
+        st.set_thread_lineage(lin)?
+        st.upsert_subagent(task_at("k", "t", 1i64))?
+        converge_orch_schema(mut st.db)?
+        converge_orch_schema(mut st.db)?
+        st.upsert_thread(thread_at("t", 2i64))?
+        assert st.get_thread_lineage("t")? == .Some(lin)
+        assert st.get_thread("t")? is .Some(row) && row.updated_at == 2i64
+        assert st.get_subagent("k")? == .Some(task_at("k", "t", 1i64))
+    }
+}
+
+test "an op_id is taken once per thread, not once for all threads" {
+    provide { std.sys.Host } {
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+        assert st.insert_durable_turn(turn("a1", "A", "op-1"))?
+        assert st.insert_durable_turn(turn("b1", "B", "op-1"))?
+        assert !st.insert_durable_turn(turn("a2", "A", "op-1"))?
+        assert !st.insert_durable_turn(turn("b2", "B", "op-1"))?
+
+        assert st.get_turn_by_thread_op_id("A", "op-1")? is .Some(a) && a.id == "a1"
+        assert st.get_turn_by_thread_op_id("B", "op-1")? is .Some(b) && b.id == "b1"
+        assert st.get_turn_by_thread_op_id("C", "op-1")?.is_none()
+        assert st.get_turn_by_op_id("op-1")? is .Some(latest) && latest.id == "b1"
+
+        let probe = st.db.query("SELECT id FROM durable_turns WHERE op_id = 'op-1' ORDER BY created_at DESC, rowid DESC LIMIT 1")?
+        assert bsqlite.plan_text(probe.outcome.plan) == "secondary index equality probe"
+    }
+}
+
+test "a database whose op_id was unique across threads is rebuilt once, with its turns and indexes" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-op-key")?
+        defer { td.close() ?? () }
+        let path = "${td.path()}/old.db"
+        let kept = DurableTurnRow {
+            id: "a1",
+            thread_id: "A",
+            op_id: "op-1",
+            phase: "waiting_confirm",
+            prompt: "it's",
+            pending_call_id: "call",
+            attempts: 2i64,
+            max_attempts: 5i64,
+            result_text: "r",
+            error_msg: "e",
+            created_at: 7i64,
+            updated_at: 8i64,
+            options_json: "{\"model\":\"m\"}",
+        }
+        {
+            let old = bsqlite.Database.open_rw(path)?
+            defer { old.close() }
+            let _ = old.exec("CREATE TABLE durable_turns (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, op_id TEXT NOT NULL UNIQUE, phase TEXT NOT NULL, prompt TEXT NOT NULL, pending_call_id TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 3, result_text TEXT NOT NULL DEFAULT '', error_msg TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, options_json TEXT NOT NULL DEFAULT '{}')")?
+            let params = durable_turn_params(kept)
+            let _ = old.exec_params("INSERT INTO durable_turns VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", params.view_of())?
+        }
+        for round in 0u64..2u64 {
+            let st = Store.open(path)?
+            defer { st.close() }
+            assert st.get_durable_turn("a1")? == .Some(kept.clone())
+            assert st.insert_durable_turn(turn("b1", "B", "op-1"))? == (round == 0u64)
+            assert !st.insert_durable_turn(turn("a2", "A", "op-1"))?
+            assert st.list_incomplete_turns()?.len() == 2u64
+            let names = st.db.query("SELECT name FROM sqlite_schema WHERE name IN ('idx_turns_thread_phase', 'idx_turns_incomplete', 'idx_turns_op', 'durable_turns_moving')")?
+            assert names.rows.len() == 3u64
+        }
+    }
+}
+
+test "thread lists hide subagents and side chats, and any member finds its whole family" {
+    provide { std.sys.Host } {
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+        // The clock of a child may be behind its parent's; `fork` is the oldest child here.
+        for (id, at) in [("root", 10i64), ("child", 30i64), ("grand", 40i64), ("fork", 20i64), ("side", 50i64), ("other", 60i64)] {
+            st.upsert_thread(thread_at(id, at))?
+        }
+        let child = ThreadLineage { thread_id: "child", parent_thread_id: "root", root_thread_id: "root", relationship: "subagent", cohort_id: "c1" }
+        st.set_thread_lineage(child)?
+        st.set_thread_lineage(ThreadLineage { thread_id: "grand", parent_thread_id: "child", root_thread_id: "root", relationship: "subagent" })?
+        st.set_thread_lineage(ThreadLineage { thread_id: "fork", parent_thread_id: "root", root_thread_id: "root", relationship: "fork" })?
+        // Linked the way older releases do, with no root recorded.
+        st.set_thread_side_chat_lineage("side", "child", true)?
+
+        let listed: Vec<str> = [t.id.clone() for t in st.list_top_level_threads(50i64)?]
+        assert std.text.join(listed, " ") == "other fork root"
+        assert st.list_top_level_threads(1i64)?.len() == 1u64
+        let lim: Vec<bsqlite.OwnedVal> = [.Int(5i64)]
+        assert st.db.query_params(LIST_TOP_LEVEL_SQL, lim.view_of())?.outcome.plan is .IndexScan
+
+        let children = st.list_child_threads("root")?
+        assert node_ids(children.view_of()) == "fork child" && children[1].lineage == child
+        assert st.list_child_threads("grand")?.is_empty() && st.list_child_threads("")?.is_empty()
+
+        for member in ["root", "child", "grand", "fork", "side"] {
+            assert node_ids(st.get_thread_family(member)?.view_of()) == "root fork child grand side"
+        }
+        assert node_ids(st.get_thread_family("other")?.view_of()) == "other"
+        assert st.get_thread_family("none")?.is_empty()
+
+        // Members still find each other after their root is gone, and a loop of parents ends.
+        st.delete_thread("root")?
+        assert node_ids(st.get_thread_family("grand")?.view_of()) == "fork child grand side"
+        st.set_thread_lineage(ThreadLineage { thread_id: "other", parent_thread_id: "loop" })?
+        st.upsert_thread(thread_at("loop", 70i64))?
+        st.set_thread_lineage(ThreadLineage { thread_id: "loop", parent_thread_id: "other" })?
+        assert node_ids(st.get_thread_family("other")?.view_of()) == "other loop"
+    }
+}
+
+test "subagents keep every field, settle once and move through delivery by cohort" {
+    provide { std.sys.Host } {
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+        let full = SubagentRow {
+            task_id: "k1",
+            parent_thread_id: "p",
+            root_thread_id: "r",
+            cohort_id: "c1",
+            completion_wake: "always",
+            delivery_state: "none",
+            status: "running",
+            machine_id: "vps",
+            harness: "claude",
+            model: "asked",
+            executed_model: "ran",
+            prompt: "do",
+            summary: "s",
+            error_msg: "e",
+            worktree_path: "/w",
+            worktree_branch: "b",
+            created_at: 1i64,
+            updated_at: 2i64,
+        }
+        st.upsert_subagent(full)?
+        assert st.get_subagent("k1")? == .Some(full.clone()) && st.get_subagent("none")?.is_none()
+        full.harness = "adk"
+        st.upsert_subagent(full)?
+        assert st.get_subagent("k1")? == .Some(full.clone())
+
+        st.upsert_subagent(task_at("k2", "p", 20i64))?
+        st.upsert_subagent(task_at("k3", "p", 30i64))?
+        let elsewhere = task_at("k4", "p", 40i64)
+        elsewhere.cohort_id = "c2"
+        elsewhere.delivery_state = "pending"
+        st.upsert_subagent(elsewhere)?
+        st.upsert_subagent(task_at("k5", "q", 50i64))?
+        assert task_ids(st.list_subagents("p")?.view_of()) == "k4 k3 k2 k1"
+        assert task_ids(st.list_subagents()?.view_of()) == "k5 k4 k3 k2 k1"
+        assert st.list_pending_cohort_subagents("p", "c1")?.is_empty()
+
+        assert st.settle_subagent_row("k3", SubagentSettlePatch { status: "completed", delivery_state: "pending", summary: "done" }, 60i64)?
+        assert st.settle_subagent_row("k1", SubagentSettlePatch { status: "cancelled", delivery_state: "pending", error_msg: "stopped" }, 61i64)?
+        // A result that comes after the cancel changes nothing.
+        assert !st.settle_subagent_row("k1", SubagentSettlePatch { status: "completed", delivery_state: "none", summary: "late" }, 62i64)?
+        assert !st.settle_subagent_row("none", SubagentSettlePatch { status: "completed", delivery_state: "none" }, 62i64)?
+        let .Some(stopped) = st.get_subagent("k1")? else { assert false; return }
+        assert stopped.status == "cancelled" && stopped.summary == "" && stopped.error_msg == "stopped" && stopped.updated_at == 61i64
+        assert stopped.executed_model == "ran"
+        assert st.settle_subagent_row("k2", SubagentSettlePatch { status: "failed", delivery_state: "disposed", executed_model: "m2" }, 63i64)?
+        assert st.get_subagent("k2")? is .Some(failed) && failed.executed_model == "m2"
+
+        assert task_ids(st.list_pending_cohort_subagents("p", "c1")?.view_of()) == "k1 k3"
+        assert st.update_subagent_delivery("k1", "delivered", 70i64)? && !st.update_subagent_delivery("none", "delivered", 70i64)?
+        assert task_ids(st.list_pending_cohort_subagents("p", "c1")?.view_of()) == "k3"
+        assert task_ids(st.list_pending_cohort_subagents("p", "c2")?.view_of()) == "k4"
+        assert st.get_subagent("k1")? is .Some(sent) && sent.delivery_state == "delivered" && sent.updated_at == 70i64
+
+        st.delete_thread("k1")?
+        assert st.get_subagent("k1")?.is_none() && task_ids(st.list_subagents("p")?.view_of()) == "k4 k3 k2"
+    }
+}
+
+test "an abort reaches running grandchildren, also below a child that has ended and in a loop" {
+    provide { std.sys.Host } {
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+        for (id, parent) in [("a", "p"), ("b", "p"), ("a1", "a"), ("b1", "b"), ("a2", "a1"), ("x", "elsewhere")] {
+            st.upsert_subagent(task_at(id, parent, 1i64))?
+        }
+        assert st.settle_subagent_row("a", SubagentSettlePatch { status: "completed", delivery_state: "none" }, 2i64)?
+        let below = st.list_running_descendant_tasks("p")?
+        below.sort()
+        assert std.text.join(below, " ") == "a1 a2 b b1"
+        assert st.list_running_descendant_tasks("a2")?.is_empty() && st.list_running_descendant_tasks("")?.is_empty()
+
+        st.upsert_subagent(task_at("p", "a2", 1i64))?
+        assert st.list_running_descendant_tasks("p")?.len() == 4u64
+    }
+}
+
+test "a fork at a point in time keeps the summary, places it before the events it does not cover, and knows its origin" {
+    provide { std.sys.Host } {
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+        // Interleaved with another thread, so a seq is not a position in the thread.
+        st.upsert_thread(thread_at("src", 1i64))?
+        for i in 1i64..=8i64 {
+            st.append_event(EventRow { id: "s${i}", thread_id: "src", author: "user", text: "e${i}", created_at: i })?
+            st.append_event(EventRow { id: "n${i}", thread_id: "noise", author: "user", text: "n${i}", created_at: i })?
+        }
+        let seqs: Vec<i64> = []
+        for r in st.db.query("SELECT seq FROM session_events WHERE thread_id = 'src' ORDER BY seq ASC")?.rows {
+            seqs.push(val_int(r.vals[0]))
+        }
+        st.save_compaction(ThreadCompaction { id: "c1", thread_id: "src", through_seq: seqs[1], summary_text: "e1-e2", created_at: 11i64 })?
+        st.save_compaction(ThreadCompaction { id: "c2", thread_id: "src", through_seq: seqs[3], summary_text: "e1-e4", created_at: 12i64 })?
+        st.save_compaction(ThreadCompaction { id: "c3", thread_id: "src", through_seq: seqs[6], summary_text: "e1-e7", created_at: 13i64 })?
+
+        let at = ForkThreadInput { source_id: "src", new_id: "f", now_ms: 5i64, up_to_event_seq: seqs[5], forked_from_turn_id: "turn-6", is_side_chat: true }
+        assert st.fork_thread(at)?.is_some()
+        assert event_texts(mut st, "f", 0i64)? == "e1,e2,e3,e4,e5,e6"
+        let .Some(summary) = st.latest_compaction("f")? else { assert false; return }
+        assert summary.summary_text == "e1-e4" && summary.created_at == 12i64 && summary.id != "c2"
+        assert event_texts(mut st, "f", summary.through_seq)? == "e5,e6"
+        assert st.db.query("SELECT id FROM thread_compactions WHERE thread_id = 'f'")?.rows.len() == 2u64
+        assert st.get_thread_lineage("f")? == .Some(ThreadLineage {
+            thread_id: "f",
+            parent_thread_id: "src",
+            root_thread_id: "src",
+            relationship: "fork",
+            is_side_chat: true,
+            forked_from_turn_id: "turn-6",
+        })
+
+        // Without a point the whole thread comes along; a fork of a fork stays in the first family.
+        assert st.fork_thread(ForkThreadInput { source_id: "src", new_id: "whole", now_ms: 6i64 })?.is_some()
+        let .Some(newest) = st.latest_compaction("whole")? else { assert false; return }
+        assert newest.summary_text == "e1-e7" && event_texts(mut st, "whole", newest.through_seq)? == "e8"
+        assert st.fork_thread(ForkThreadInput { source_id: "f", new_id: "ff", now_ms: 7i64 })?.is_some()
+        assert st.get_thread_lineage("ff")? is .Some(lin) && lin.parent_thread_id == "f" && lin.root_thread_id == "src" && !lin.is_side_chat
+        let .Some(again) = st.latest_compaction("ff")? else { assert false; return }
+        assert again.summary_text == "e1-e4" && event_texts(mut st, "ff", again.through_seq)? == "e5,e6"
+        assert node_ids(st.get_thread_family("ff")?.view_of()) == "src f whole ff"
+
+        // Before the first compaction there is no summary to take.
+        assert st.fork_thread(ForkThreadInput { source_id: "src", new_id: "early", up_to_event_seq: seqs[0] })?.is_some()
+        assert event_texts(mut st, "early", 0i64)? == "e1" && st.latest_compaction("early")?.is_none()
+    }
+}
+
+test "a fork that leaves the summarized events behind still shows every event it has" {
+    provide { std.sys.Host } {
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+        seed_thread(mut st, "src", 1010u64)?
+        st.save_compaction(ThreadCompaction { id: "c", thread_id: "src", through_seq: 5i64, summary_text: "old", created_at: 1i64 })?
+        assert st.fork_thread(ForkThreadInput { source_id: "src", new_id: "f", now_ms: 2i64 })?.is_some()
+        let .Some(c) = st.latest_compaction("f")? else { assert false; return }
+        let params: Vec<bsqlite.OwnedVal> = [.Int(c.through_seq)]
+        let after = st.db.query_params("SELECT COUNT(*) FROM session_events WHERE thread_id = 'f' AND seq > ?", params.view_of())?
+        assert c.summary_text == "old" && val_int(after.rows[0].vals[0]) == FORK_MAX_EVENTS
+    }
+}
+
+test "subtree usage adds up a parent, its child and its grandchild, each once" {
+    provide { std.sys.Host } {
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+        for id in ["p", "child", "lone"] {
+            st.upsert_thread(thread_at(id, 1i64))?
+        }
+        // `child` is both a thread and a subagent; `grand` has no thread row, and nor does the idle `idle`.
+        st.set_thread_lineage(ThreadLineage { thread_id: "child", parent_thread_id: "p", root_thread_id: "p", relationship: "subagent" })?
+        st.upsert_subagent(task_at("child", "p", 1i64))?
+        st.upsert_subagent(task_at("grand", "child", 2i64))?
+        st.upsert_subagent(task_at("idle", "p", 3i64))?
+
+        st.record_usage(usage_of("u1", "p", 1i64, 1i64))?
+        st.record_usage(usage_of("u2", "p", 10i64, 1_000_000i64))?
+        let by_child = usage_of("u3", "child", 100i64, 20i64)
+        by_child.parent_thread_id = "p"
+        by_child.executed_model = "m-2026"
+        st.record_usage(by_child)?
+        // A turn commits its usage the same way.
+        assert st.insert_durable_turn(turn("t", "grand", "op"))?
+        let by_grand = usage_of("u4", "grand", 1000i64, 300i64)
+        by_grand.parent_thread_id = "child"
+        by_grand.executed_model = "m-mini"
+        assert st.commit_turn(TurnCommit { turn_id: "t", phase: "completed", usage: .Some(by_grand), now_ms: 2i64 })? == "completed"
+        st.record_usage(usage_of("u5", "lone", 7i64, 7i64))?
+
+        assert st.usage_summary_subtree("p")? == SubtreeUsageSummary {
+            thread_id: "p",
+            direct: UsageSummary { input_tokens: 11i64, output_tokens: 22i64, cache_read_tokens: 33i64, cost_usd: "1.000001" },
+            children: UsageSummary { input_tokens: 1100i64, output_tokens: 2200i64, cache_read_tokens: 3300i64, cost_usd: "0.000320" },
+            total: UsageSummary { input_tokens: 1111i64, output_tokens: 2222i64, cache_read_tokens: 3333i64, cost_usd: "1.000321" },
+            child_count: 3u64,
+        }
+        let lone = st.usage_summary_subtree("lone")?
+        assert lone.child_count == 0u64 && lone.total == lone.direct && lone.children.cost_usd == "0.000000"
+
+        let stored: Vec<str> = []
+        for r in st.db.query("SELECT parent_thread_id, executed_model FROM usage_events ORDER BY id ASC")?.rows {
+            stored.push("${val_text(r.vals[0])}/${val_text(r.vals[1])}")
+        }
+        assert std.text.join(stored, " ") == "/ / p/m-2026 child/m-mini /"
+
+        // A loop back to the start does not count the start again.
+        st.upsert_subagent(task_at("p", "grand", 4i64))?
+        assert st.usage_summary_subtree("p")?.child_count == 3u64
+    }
+}

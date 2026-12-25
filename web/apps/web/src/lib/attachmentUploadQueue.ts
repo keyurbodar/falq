@@ -7,6 +7,7 @@ import {
 } from "@t3tools/contracts/chatAttachment";
 import { parseScopedThreadKey } from "@t3tools/client-runtime/environment";
 import { translatableError, errorDisplayMessage } from "@t3tools/client-runtime/errors";
+import { FalqBlob, falqBlobHeaders } from "@t3tools/client-runtime/falq";
 import { resolveAssetUrl } from "@t3tools/client-runtime/state/assets";
 import {
   ATTACHMENT_UPLOADS_PER_ENVIRONMENT,
@@ -24,6 +25,7 @@ import { create } from "zustand";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 
 import {
@@ -142,19 +144,45 @@ function deletePendingUpload(environmentId: EnvironmentId, attachmentId: string)
   });
 }
 
+const decodeFalqBlob = Schema.decodeUnknownOption(Schema.fromJsonString(FalqBlob));
+
+/** The headers of an upload, and how its reply names the file when the host does so. */
+function uploadProtocol(job: UploadJob, mimeType: string) {
+  const connection = readPreparedConnection(job.environmentId);
+  if (connection?.transport !== "falq") {
+    return { headers: { "Content-Type": mimeType }, storedId: () => Option.some(undefined) };
+  }
+  const { httpAuthorization } = connection;
+  return {
+    headers: {
+      ...falqBlobHeaders({ name: job.image.name, mimeType }),
+      ...(httpAuthorization?._tag === "Bearer"
+        ? { Authorization: `Bearer ${httpAuthorization.token}` }
+        : {}),
+    },
+    storedId: (reply: string) =>
+      decodeFalqBlob(reply).pipe(
+        Option.filter((blob) => blob.ok && blob.id !== ""),
+        Option.map((blob) => blob.id),
+      ),
+  };
+}
+
 function uploadBytes(input: {
   readonly url: string;
   readonly file: File;
-  readonly mimeType: string;
+  readonly headers: Readonly<Record<string, string>>;
+  /** The stored file's id from the reply, or none when the reply says it was not stored. */
+  readonly storedId: (reply: string) => Option.Option<string | undefined>;
   readonly signal: AbortSignal;
   readonly onProgress: (progress: number) => void;
   readonly onTransportFailure: () => void;
-}): Promise<void> {
+}): Promise<string | undefined> {
   const xhr = new XMLHttpRequest();
-  return new Promise<void>((resolve, reject) => {
+  return new Promise((resolve, reject) => {
     xhr.open("POST", input.url, true);
     xhr.timeout = UPLOAD_STALL_TIMEOUT_MS;
-    xhr.setRequestHeader("Content-Type", input.mimeType);
+    for (const [name, value] of Object.entries(input.headers)) xhr.setRequestHeader(name, value);
     const startedAt = performance.now();
     xhr.upload.addEventListener("progress", (event) => {
       // `timeout` counts from the start of the request. Moving it forward with each progress
@@ -165,8 +193,12 @@ function uploadBytes(input: {
       }
     });
     xhr.addEventListener("load", () => {
-      if (xhr.status >= 200 && xhr.status < 300) {
-        resolve();
+      const stored =
+        xhr.status >= 200 && xhr.status < 300
+          ? input.storedId(xhr.responseText)
+          : Option.none<string | undefined>();
+      if (Option.isSome(stored)) {
+        resolve(stored.value);
       } else {
         reject(translatableError(msg`Upload rejected (${{ status: xhr.status }})`));
       }
@@ -299,7 +331,7 @@ const uploadJob = Effect.fn("WebAttachmentUploads.upload")(function* (job: Uploa
           uploadBytes({
             url,
             file,
-            mimeType,
+            ...uploadProtocol(job, mimeType),
             signal,
             onTransportFailure: () => {
               transportFailed = true;

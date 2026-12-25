@@ -24,6 +24,7 @@ import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
 import type { PreparedConnection, SupervisorConnectionState } from "../connection/model.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import { safeErrorLogAttributes } from "../errors/safeLog.ts";
+import { falqSessionState } from "../falq/mapping.ts";
 import * as ManagedRelay from "../relay/managedRelay.ts";
 import { scopeRequiredError } from "../rpc/client.ts";
 import type { RemoteEnvironmentRequestError } from "../rpc/http.ts";
@@ -50,6 +51,8 @@ export const fetchEnvironmentSessionState = Effect.fn(
   >;
   readonly timeoutMs?: number;
 }) {
+  // Falq was asked with the same key when the connection was prepared, and has no roles.
+  if (input.prepared.transport === "falq") return falqSessionState(true);
   const request = (
     timeoutMs: number,
   ): Effect.Effect<AuthSessionState, RemoteEnvironmentRequestError, HttpClient.HttpClient> =>

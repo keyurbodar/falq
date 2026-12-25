@@ -15,6 +15,7 @@ import type {
   ConnectionAttemptError,
   ConnectionAttemptStage,
   PreparedConnection,
+  PrimaryConnectionTarget,
 } from "./model.ts";
 import { ConnectionTransientError } from "./model.ts";
 import { isHostCredentialRefusal, mapRemoteEnvironmentError } from "./errors.ts";
@@ -70,6 +71,22 @@ export type RouteOrder = "responsive" | "saved";
 export const ConnectionRouteOrder = Context.Reference<RouteOrder>(
   "@t3tools/client-runtime/connection/driver/ConnectionRouteOrder",
   { defaultValue: () => "responsive" },
+);
+
+/** How to reach the server that serves this app, when it does not speak T3's RPC protocol. */
+export interface PrimaryTransport {
+  readonly prepare: (
+    target: PrimaryConnectionTarget,
+  ) => Effect.Effect<PreparedConnection, ConnectionAttemptError>;
+  readonly connect: (
+    prepared: PreparedConnection,
+  ) => Effect.Effect<RpcSession.RpcSession, ConnectionAttemptError, Scope.Scope>;
+  readonly check: (host: Pick<PrimaryConnectionTarget, "httpBaseUrl">) => Effect.Effect<RouteCheck>;
+}
+
+export const PrimaryConnectionTransport = Context.Reference<PrimaryTransport | null>(
+  "@t3tools/client-runtime/connection/driver/PrimaryConnectionTransport",
+  { defaultValue: () => null },
 );
 
 const ROUTE_CHECK_TIMEOUT_MS = 2_500;
@@ -368,6 +385,7 @@ export const make = Effect.gen(function* () {
   const sessions = yield* RpcSession.RpcSessionFactory;
   const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
   const routeOrder = yield* ConnectionRouteOrder;
+  const primaryTransport = yield* PrimaryConnectionTransport;
   const httpClient = yield* HttpClient.HttpClient;
 
   // The descriptor is public, so this sends no credential to whatever
@@ -395,7 +413,15 @@ export const make = Effect.gen(function* () {
       Effect.provideService(HttpClient.HttpClient, httpClient),
     );
 
+  const prepareRoute = (entry: ConnectionCatalogEntry, route: ConnectionRoute) =>
+    primaryTransport !== null && route.target._tag === "PrimaryConnectionTarget"
+      ? primaryTransport.prepare(route.target)
+      : resolver.prepare(routeEntry(entry, route));
+
   const checkRoute = (entry: ConnectionCatalogEntry, route: ConnectionRoute) => {
+    if (primaryTransport !== null && route.target._tag === "PrimaryConnectionTarget") {
+      return primaryTransport.check(route.target);
+    }
     const httpBaseUrl = routeHttpBaseUrl(route);
     if (httpBaseUrl === null) return Effect.succeed<RouteCheck>("unchecked");
     return checkDescriptor(httpBaseUrl, entry.target.environmentId, routeKeepsItsHost(route)).pipe(
@@ -406,10 +432,13 @@ export const make = Effect.gen(function* () {
   };
 
   const checkHost = (prepared: PreparedConnection) =>
-    checkDescriptor(
-      prepared.httpBaseUrl,
-      prepared.environmentId,
-      prepared.httpBaseUrl.startsWith("https:"),
+    (primaryTransport !== null && prepared.target._tag === "PrimaryConnectionTarget"
+      ? primaryTransport.check(prepared)
+      : checkDescriptor(
+          prepared.httpBaseUrl,
+          prepared.environmentId,
+          prepared.httpBaseUrl.startsWith("https:"),
+        )
     ).pipe(
       Effect.withSpan("ConnectionDriver.checkHost", {
         attributes: { "connection.target.kind": prepared.target._tag },
@@ -465,14 +494,17 @@ export const make = Effect.gen(function* () {
       (route) => checkRoute(entry, route),
       Effect.fnUntraced(function* (route) {
         yield* reportProgress({ stage: "preparing" });
-        const prepared = yield* resolver.prepare(routeEntry(entry, route));
+        const prepared = yield* prepareRoute(entry, route);
         const directBearerToken =
           prepared.socketHeaders !== undefined && prepared.httpAuthorization?._tag === "Bearer"
             ? prepared.httpAuthorization.token
             : undefined;
         const session = yield* Effect.gen(function* () {
           yield* reportProgress({ stage: "opening", prepared });
-          const opened = yield* sessions.connect(prepared);
+          const opened = yield* primaryTransport !== null &&
+          prepared.target._tag === "PrimaryConnectionTarget"
+            ? primaryTransport.connect(prepared)
+            : sessions.connect(prepared);
           yield* reportProgress({ stage: "synchronizing", prepared, session: opened });
           yield* opened.ready;
           return opened;
@@ -517,7 +549,7 @@ export const make = Effect.gen(function* () {
       sendsTokenInClear(connectionRoutes(entry), route)
         ? Effect.succeed("silent" as const)
         : checkRoute(entry, route),
-      resolver.prepare(routeEntry(entry, route)),
+      prepareRoute(entry, route),
     ).pipe(Effect.withSpan("ConnectionDriver.preflight"));
 
   return ConnectionDriver.of({ connect, preflight, checkHost });

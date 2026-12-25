@@ -2,10 +2,6 @@
   "name": "@t3tools/client-runtime",
   "private": true,
   "type": "module",
-  "scripts": {
-    "typecheck": "effect-tsgo tsc --noEmit",
-    "test": "vp test run"
-  },
   "exports": {
     "./list-format": "./src/listFormat.ts",
     "./read-aloud": "./src/readAloud.ts",
@@ -57,6 +53,7 @@
     "./host-pressure-dismissals": "./src/hostPressureDismissals.ts",
     "./host-storage": "./src/hostStorage.ts",
     "./environment": "./src/environment/index.ts",
+    "./falq": "./src/falq/index.ts",
     "./markdown-images": "./src/markdownImages.ts",
     "./media-reference": "./src/mediaReference.ts",
     "./media-source": "./src/mediaSource.ts",
@@ -190,6 +187,10 @@
     "./composer-editor/selection": "./src/composerEditor/selection.ts",
     "./composer-editor/attachment-insertion": "./src/composerEditor/attachmentInsertion.ts",
     "./composer-editor/markdown-math": "./src/composerEditor/markdownMath.ts"
+  },
+  "scripts": {
+    "typecheck": "effect-tsgo tsc --noEmit",
+    "test": "vp test run"
   },
   "dependencies": {
     "@pierre/diffs": "catalog:",

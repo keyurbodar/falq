@@ -19,6 +19,9 @@ export { EnvironmentNotRegisteredError, PlatformEnvironmentRemovalError } from "
 export * as EnvironmentSupervisor from "./supervisor.ts";
 export * as Wakeups from "./wakeups.ts";
 
+// The relay barrel holds the whole relay client. These are the parts the app needs before it loads.
+export * as ManagedRelay from "../relay/managedRelay.ts";
+export * from "../relay/managedRelaySession.ts";
 export { orchestrationProtocolCompatibilityError } from "./compatibility.ts";
 // Flat so consumers' inferred command types can name it.
 export { OutdatedHostUpdateError } from "./outdatedHostUpdate.ts";

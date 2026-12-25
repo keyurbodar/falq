@@ -1,4 +1,4 @@
-export * from "./remote.ts";
+export { bootstrapRemoteBearerSession } from "./bootstrap.ts";
 export {
   type AuthorizedRemoteEnvironment,
   type AuthorizedRemoteHttpEnvironment,

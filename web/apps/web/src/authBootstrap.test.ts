@@ -240,7 +240,12 @@ describe("resolveInitialServerAuthGateState", () => {
       notified += 1;
     });
     try {
-      handlePrimaryAuthRejected();
+      // A stale rejection for an older token must NOT erase a newer saved key.
+      handlePrimaryAuthRejected("older-token");
+      expect(notified).toBe(0);
+      await expect(readPrimaryBearerToken()).resolves.toBe("revoked-secret");
+
+      handlePrimaryAuthRejected("revoked-secret");
       expect(notified).toBe(1);
       await expect(readPrimaryBearerToken()).resolves.toBeNull();
       await expect(resolveInitialServerAuthGateState()).resolves.toEqual(REQUIRES_AUTH);

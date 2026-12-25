@@ -179,16 +179,21 @@ priv fn is_repository_name(repository: str) -> bool {
         && !bytes.any({ b => !(b >= 'a' && b <= 'z') && !(b >= 'A' && b <= 'Z') && !(b >= '0' && b <= '9') && b != '.' && b != '-' && b != '_' && b != '/' })
 }
 
-/// Hosts that `gh` is signed into on this machine, parsed from `$GH_CONFIG_DIR/hosts.yml` or `~/.config/gh/hosts.yml`.
+/// Hosts that `gh` is signed into on this machine, parsed from `$GH_CONFIG_DIR/hosts.yml`,
+/// `$XDG_CONFIG_HOME/gh/hosts.yml`, or `~/.config/gh/hosts.yml`.
 priv fn gh_authenticated_hosts(base_env: [str]) -> Vec<str> needs { std.sys.Fs } {
     let gh_dir = ""
+    let xdg_dir = ""
     let home = ""
     for kv in base_env {
         if kv.starts_with("GH_CONFIG_DIR=") { gh_dir = kv[14u64..kv.len()].clone() }
+        if kv.starts_with("XDG_CONFIG_HOME=") { xdg_dir = kv[16u64..kv.len()].clone() }
         if kv.starts_with("HOME=") { home = kv[5u64..kv.len()].clone() }
     }
     let path = if !gh_dir.is_empty() {
         std.path.join(gh_dir, "hosts.yml")
+    } else if !xdg_dir.is_empty() {
+        std.path.join(std.path.join(xdg_dir, "gh"), "hosts.yml")
     } else if !home.is_empty() {
         std.path.join(std.path.join(std.path.join(home, ".config"), "gh"), "hosts.yml")
     } else {
@@ -250,9 +255,10 @@ priv fn sent_bool(body: std.json.Value, key: str) -> bool {
 }
 
 /// The pull request that `body` names, under its project, or under one of the same repository when it names none.
-priv fn pr_target(fx: FalqRuntime, body: std.json.Value) -> PrTarget needs { std.sys.Fs } fails { GhError } {
+/// Set `allow_untrusted = true` only for `unlink`, so a user can always remove a previously linked untrusted host.
+priv fn pr_target(fx: FalqRuntime, body: std.json.Value, allow_untrusted: bool = false) -> PrTarget needs { std.sys.Fs } fails { GhError } {
     // It may be nested, as in an invalidation.
-    if sent(body, "reference") is .Some(inner) && inner.is_object() { return pr_target(fx, inner)? }
+    if sent(body, "reference") is .Some(inner) && inner.is_object() { return pr_target(fx, inner, allow_untrusted)? }
     let t = PrTarget {
         host: sent_str(body, "host").trim().lower(),
         repository: sent_str(body, "repository").trim().clone(),
@@ -280,7 +286,9 @@ priv fn pr_target(fx: FalqRuntime, body: std.json.Value) -> PrTarget needs { std
         break
     }
     if t.host.is_empty() { t.host = "github.com" }
-    if !is_trusted_pr_host(fx, t.host, projects.view_of()) {
+    if allow_untrusted {
+        if !is_host_name(t.host) { fail GhError { reason: "invalid", detail: "'${t.host}' is not a host" } }
+    } else if !is_trusted_pr_host(fx, t.host, projects.view_of()) {
         fail GhError { reason: "invalid", detail: "'${t.host}' is not a trusted GitHub host" }
     }
     t

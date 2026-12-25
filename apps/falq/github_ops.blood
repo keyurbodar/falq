@@ -137,7 +137,7 @@ priv fn new_watch_json(now: str, until: str) -> str {
 /// Links, unlinks, reads again or watches pull requests of the thread `id`, and answers all it has.
 priv fn run_thread_pr_op(fx: FalqRuntime, id: str, op: str, body: std.json.Value) -> str needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { GhError } {
     let is_named = sent(body, "repository") is .Some(_) || sent(body, "url") is .Some(_) || sent(body, "reference") is .Some(_)
-    let t = if op == "sync" && !is_named { PrTarget {} } else { pr_target(fx, body)? }
+    let t = if op == "sync" && !is_named { PrTarget {} } else { pr_target(fx, body, op == "unlink")? }
     let now_ms = wall_ms()
     let now = std.time.format_rfc3339(std.sys.Clock.wall())
     let done = std.sync.Shared.with_mutex<store.Store, Result<Vec<store.ThreadPrLink>, GhError>>(fx.db) { mut s =>
@@ -183,8 +183,10 @@ priv fn run_thread_pr_op(fx: FalqRuntime, id: str, op: str, body: std.json.Value
     }
     let links = done?
     if op == "link" || op == "sync" {
+        let projects = std.sync.Shared.with_mutex<store.Store, Vec<store.ProjectRow>>(fx.db) { mut s => s.list_projects() ?? [] }
         for l in links {
             if l.source == "stack-dismissed" || (is_named && (l.host != t.host || l.repository.lower() != t.repository.lower() || l.number != t.number)) { continue }
+            if !is_trusted_pr_host(fx, l.host, projects.view_of()) { continue }
             refresh_later(fx.scm, PrJob { host: l.host.clone(), repository: l.repository.clone(), number: l.number })
         }
     }

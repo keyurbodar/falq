@@ -298,21 +298,47 @@ priv fn resolved_dir_path(dir: str) -> str needs { std.sys.Fs } {
     std.sys.Fs.resolve(norm) ?? norm
 }
 
-/// The local threads that work in `dir` or below it, comparing resolved and normalized paths.
-priv fn threads_in_dir(mut s: store.Store, dir: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+/// If `cwd` is at or below `want_norm` or `want_real`, returns its relative suffix ("" or "/...").
+priv fn dir_suffix(cwd: str, want_norm: str, want_real: str) -> Option<str> needs { std.sys.Fs } {
+    let cwd_norm = std.path.normalize(cwd)
+    if is_in_root(cwd_norm, want_norm) {
+        return .Some(cwd_norm[want_norm.len()..cwd_norm.len()].clone())
+    }
+    let cwd_real = resolved_dir_path(cwd)
+    if !want_real.is_empty() && is_in_root(cwd_real, want_real) {
+        return .Some(cwd_real[want_real.len()..cwd_real.len()].clone())
+    }
+    .None
+}
+
+/// The local threads that work in `dir` or below it, as `(thread_id, relative_suffix)` pairs
+/// computed before any rename so symlinked cwds never slice against the wrong prefix.
+priv fn threads_in_dir(mut s: store.Store, dir: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { bsqlite.Error } {
     let want_norm = std.path.normalize(dir)
     let want_real = resolved_dir_path(dir)
     let rs = s.db.query("SELECT id, cwd, machine_id FROM threads WHERE (machine_id = '' OR machine_id = 'local') AND cwd != ''")?
-    let out: Vec<str> = []
+    let out: Vec<(str, str)> = []
     for r in rs.rows {
         let cwd = cell_text(r.vals[1])
-        let cwd_norm = std.path.normalize(cwd)
-        let cwd_real = resolved_dir_path(cwd)
-        if is_in_root(cwd_norm, want_norm) || is_in_root(cwd_real, want_real) {
-            out.push(cell_text(r.vals[0]))
+        if dir_suffix(cwd, want_norm, want_real) is .Some(suffix) {
+            out.push((cell_text(r.vals[0]), suffix))
         }
     }
     out
+}
+
+/// The scratch-child folder that holds `cwd` (either `cwd` itself or its direct ancestor under `scratch_root`),
+/// or `""` when `cwd` is outside scratch. Used so scratch turns and `from-thread` lease the exact same root.
+priv fn scratch_child_owner(fx: FalqRuntime, cwd: str) -> str needs { std.sys.Fs } {
+    let root = scratch_root(fx)
+    if root.is_empty() || !std.path.is_abs(cwd) { return "" }
+    let real_root = std.sys.Fs.resolve(root) ?? return ""
+    let real_cwd = resolved_dir_path(cwd)
+    if !is_in_root(real_cwd, real_root) || real_cwd == real_root { return "" }
+    let rest = real_cwd[real_root.len() + 1u64..real_cwd.len()]
+    let slash = std.bytes.find_byte(rest, 0u64, rest.len(), '/')
+    let child = if slash < rest.len() { rest[0u64..slash].clone() } else { rest.clone() }
+    if child.is_empty() { "" } else { std.path.join(real_root, child) }
 }
 
 /// Deletes the scratch folder of a deleted local thread, unless another local thread or project works there too.
@@ -321,8 +347,8 @@ priv fn drop_scratch_dir(fx: FalqRuntime, dir: str, machine_id: str = "") needs 
     if !is_scratch_child(fx, dir) { return }
     let target = resolved_dir_path(dir)
     let in_use = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
-        // Kept when nobody can tell.
-        let threads = threads_in_dir(mut s, target) ?? return true
+        // Kept when nobody can tell; pass `dir` so both symlinked and resolved paths are matched.
+        let threads = threads_in_dir(mut s, dir) ?? return true
         let projects = s.list_projects() ?? return true
         !threads.is_empty() || projects.any({ p => is_local(p) && is_in_root(resolved_dir_path(p.cwd), target) })
     }
@@ -374,14 +400,14 @@ priv fn promote_scratch_thread(fx: FalqRuntime, thread_id: str) -> store.Project
     let why = lease_workspace(fx, holder, canonical_repo(from), .Exclusive, REQUEST_LEASE_WAIT_MS)
     if !why.is_empty() { fail answered(409u16, "thread_busy", why) }
     defer release_leases(fx, holder)
-    // Re-read threads and active turns under the exclusive lease so no turn starting concurrently slips past.
-    let found = std.sync.Shared.with_mutex<store.Store, Result<Vec<str>, bsqlite.Error>>(fx.db) { mut s => try threads_in_dir(mut s, from) }
+    // Re-read threads (with precomputed suffixes) and active turns under the exclusive lease before moving.
+    let found = std.sync.Shared.with_mutex<store.Store, Result<Vec<(str, str)>, bsqlite.Error>>(fx.db) { mut s => try threads_in_dir(mut s, from) }
     let threads = try { found? } catch { e => fail store_failed(e) }
-    for id in threads {
+    for (id, _) in threads {
         if fx.turns.active_turn(id) is .Some(_) { fail answered(409u16, "thread_busy", "thread '${id}' is still running") }
     }
     // Agents kept warm for the threads sit in the old directory.
-    for id in threads { close_kept_agents(fx, id) }
+    for (id, _) in threads { close_kept_agents(fx, id) }
     let to = claim_free_dir(fx, dir_slug(t.title))?
     if move_dir(from, to) is .Err(e) {
         let _ = (try std.sys.Fs.remove_tree(to)).is_ok()
@@ -413,11 +439,11 @@ priv fn claim_free_dir(fx: FalqRuntime, name: str) -> str needs { std.sys.Fs } f
     fail answered(409u16, "directory_exists", "'${parent}' has too many directories called '${name}'")
 }
 
-/// Has the threads that worked in `from` work in `to`, and tells every client.
-priv fn move_threads(mut s: store.Store, hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>, ids: Vec<str>, from: str, to: str) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { bsqlite.Error } {
-    for id in ids {
-        let .Some(t) = s.get_thread(id)? else { continue }
-        s.move_thread(id, "${to}${t.cwd[from.len()..t.cwd.len()]}")?
+/// Has the threads that worked in `from` work in `to`, using suffixes computed before the move, and tells every client.
+priv fn move_threads(mut s: store.Store, hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>, entries: Vec<(str, str)>, from: str, to: str) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { bsqlite.Error } {
+    for (id, suffix) in entries {
+        if (s.get_thread(id)?) is .None { continue }
+        s.move_thread(id, "${to}${suffix}")?
         if s.get_thread_lineage(id)? is .Some(l) { s.set_thread_lineage(store.ThreadLineage { worktree_path: "", ..l.clone() })? }
         let moved: Vec<bsqlite.OwnedVal> = [db_text(to), db_text(id), db_text(from)]
         let _ = s.db.exec_params("UPDATE vcs_checkpoints SET cwd = ? WHERE thread_id = ? AND cwd = ?", moved.view_of())?

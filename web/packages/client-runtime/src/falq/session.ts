@@ -65,8 +65,8 @@ export interface FalqTransportOptions {
   readonly now?: () => number;
   /** Where the app's settings are kept; the browser's own storage without it. */
   readonly storage?: FalqSettingsStorage | null;
-  /** Called whenever Falq rejects the bearer token (401/403 or close 4001). */
-  readonly onAuthRejected?: () => void;
+  /** Called whenever Falq rejects the bearer token (401/403 or close 4001), with the rejected token. */
+  readonly onAuthRejected?: (rejectedToken: string | null) => void;
 }
 
 const PING_INTERVAL_MS = 10_000;
@@ -554,7 +554,7 @@ const connectFalq = Effect.fnUntraced(function* (
   const synchronized = yield* Deferred.make<void>();
   const notifyAuthRejected = (error: ConnectionAttemptError): ConnectionAttemptError => {
     if (error._tag === "ConnectionBlockedError" && error.reason === "authentication") {
-      options.onAuthRejected?.();
+      options.onAuthRejected?.(token);
     }
     return error;
   };
@@ -822,15 +822,17 @@ export function makeFalqTransport(options: FalqTransportOptions): PrimaryTranspo
             ),
           ),
         );
+      let lastAttemptedToken: string | null = null;
       const [descriptor, token] = yield* Effect.all(
         [
           fetchFalqDescriptor(httpBaseUrl, fetchOption),
           savedKey.pipe(
+            Effect.tap((k) => Effect.sync(() => { lastAttemptedToken = k; })),
             Effect.flatMap(accepted),
             Effect.mapError((error) => {
               const failure = requestFailure(error);
               if (failure._tag === "ConnectionBlockedError" && failure.reason === "authentication") {
-                options.onAuthRejected?.();
+                options.onAuthRejected?.(lastAttemptedToken);
               }
               return failure;
             }),

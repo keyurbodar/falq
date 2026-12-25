@@ -260,16 +260,27 @@ test "a thread without a project works in a folder of its own, which goes with i
             assert srv.call(http.TestReq.delete("/api/v1/threads/slash").bearer(EDGE_KEY)).status == 200u16
             assert srv.call(http.TestReq.delete("/api/v1/threads/remote-x").bearer(EDGE_KEY)).status == 200u16
             assert std.sys.Fs.exists("${root}/one/note.txt")?
-            // Untrusted PR hosts are rejected at pr_target (SSRF guard).
+            // Untrusted PR hosts are rejected at pr_target (SSRF guard), while unlinking a previously stored untrusted PR still succeeds.
             let untrusted = srv.call(ask_post("/api/v1/pull-requests/summary", "{\"host\":\"127.0.0.1:8080\",\"repository\":\"o/r\",\"number\":1}")).json<OkReply>()?
             assert !untrusted.ok && untrusted.error.contains("trusted")
+            std.sync.Shared.with_mutex<store.Store, ()>(f.db) { mut s =>
+                let _ = (try s.link_thread_pr(store.ThreadPrLink { thread_id: "one", host: "127.0.0.1:8080", repository: "o/r", number: 1i64, url: "https://127.0.0.1:8080/o/r/pull/1", source: "manual", linked_at_ms: 1i64 }, false)).is_ok()
+            }
+            assert srv.call(ask_post("/api/v1/threads/one/pull-requests/unlink", "{\"host\":\"127.0.0.1:8080\",\"repository\":\"o/r\",\"number\":1}")).json<OkReply>()?.ok
+            assert std.sync.Shared.with_mutex<store.Store, bool>(f.db) { mut s => (s.list_thread_prs("one") ?? []).is_empty() }
             assert srv.call(http.TestReq.delete("/api/v1/threads/two").bearer(EDGE_KEY)).status == 200u16
             assert !std.sys.Fs.exists("${root}/two")? && std.sys.Fs.exists("${root}/one/note.txt")? && std.sys.Fs.exists(root)?
+
+            // A local thread pointing at a short symlink to the scratch folder must promote cleanly without panicking or corrupting its cwd.
+            let short_link = "${home}/o"
+            let _ = std.sys.Process.run_status(std.sys.Command { program: "/bin/ln", args: ["-s", "${root}/one", short_link.clone()], cwd: "/", stdout: .Null, stderr: .Null, timeout_ns: 5_000_000_000u64 })?
+            assert srv.call(ask_post("/api/v1/threads", std.json.encode(store.ThreadRow { id: "sym", title: "sym", cwd: short_link.clone(), model: "", harness: "adk", machine_id: "local", interaction_mode: "default", runtime_mode: "auto", status: "idle", brief: "", provider_session_ids_json: "{}", created_at: 1i64, updated_at: 1i64 }))).status == 200u16
 
             let made = srv.call(ask_post("/api/v1/projects/from-thread", "{\"thread_id\":\"one\"}")).json<ProjectReply>()?
             assert made.ok && made.project.name == "My Tool: one!" && made.project.cwd == "${home}/Projects/my-tool-one"
             assert std.sys.Fs.read_text("${made.project.cwd}/note.txt")? == "kept" && std.sys.Fs.exists("${made.project.cwd}/.git")? && !std.sys.Fs.exists("${root}/one")?
             assert std.sync.Shared.with_mutex<store.Store, bool>(f.db) { mut s => (s.get_thread("one") ?? .None) is .Some(t) && t.cwd == "${home}/Projects/my-tool-one" }
+            assert std.sync.Shared.with_mutex<store.Store, bool>(f.db) { mut s => (s.get_thread("sym") ?? .None) is .Some(t) && t.cwd == "${home}/Projects/my-tool-one" }
             assert lineage_of(fx, "one").worktree_path == "" && names_on(fx, agent.APP_EVENTS_TOPIC).contains("project_updated")
             // It has a project now, and deleting the thread leaves that alone.
             assert srv.call(ask_post("/api/v1/projects/from-thread", "{\"thread_id\":\"one\"}")).status == 409u16

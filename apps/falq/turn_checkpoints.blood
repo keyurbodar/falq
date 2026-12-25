@@ -89,8 +89,11 @@ priv fn await_ended_checkpoints(fx: FalqRuntime, job: agent.TurnJob) needs { std
 /// the per-file ones. A resumed turn keeps the baseline of its first run.
 priv fn begin_turn_checkpoint(fx: FalqRuntime, job: agent.TurnJob, cwd: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { agent.LlmError } {
     let git_root = worktree_root(fx, cwd)
+    let scratch_owner = if git_root is .None && !cwd.is_empty() { scratch_child_owner(fx, cwd) } else { "" }
     let lease_root = if git_root is .Some(r) {
         r
+    } else if !scratch_owner.is_empty() {
+        scratch_owner.clone()
     } else if !cwd.is_empty() && (std.sys.Fs.exists(cwd) ?? false) {
         canonical_repo(cwd)
     } else {
@@ -105,6 +108,12 @@ priv fn begin_turn_checkpoint(fx: FalqRuntime, job: agent.TurnJob, cwd: str) nee
         fail agent.LlmError { status: 0u64, message: why }
     }
     defer release_leases(fx, starting)
+    // Re-check the thread's cwd (and scratch folder existence) under the lease so a concurrent promotion cannot move it out from under us.
+    if load_thread(fx, job.thread_id) is .Some(cur) && !cur.cwd.is_empty() {
+        if !is_same_dir(cur.cwd, cwd) || (!scratch_owner.is_empty() && !(std.sys.Fs.exists(cwd) ?? false)) {
+            fail agent.LlmError { status: 0u64, message: "workspace moved while turn was starting; retry" }
+        }
+    }
     // Nothing exclusive can be in between, since that would conflict with the lease held above.
     let _ = lease_workspace(fx, running_holder(job.turn_id), lease_root, .Terminal)
     let .Some(root) = git_root else { return }

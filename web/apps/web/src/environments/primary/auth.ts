@@ -105,8 +105,15 @@ export function onPrimaryAuthRejected(listener: () => void): () => void {
   return () => void authRejectedListeners.delete(listener);
 }
 
-/** Clears cached auth-gate state and any rejected stored key, then notifies the router to re-check sign-in. */
-export function handlePrimaryAuthRejected(): void {
+/**
+ * Clears cached auth-gate state and any rejected stored key, then notifies the router to re-check sign-in.
+ * When `rejectedToken` is provided, skips clearing if a newer key has already been stored in the meantime.
+ */
+export function handlePrimaryAuthRejected(rejectedToken?: string | null): void {
+  const current = readStoredAccessKey();
+  if (rejectedToken !== undefined && current !== null && current !== rejectedToken) {
+    return;
+  }
   resolvedAuthenticatedGateState = null;
   bootstrapPromise = null;
   clearStoredAccessKey();

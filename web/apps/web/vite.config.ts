@@ -12,6 +12,7 @@ import pkg from "./package.json" with { type: "json" };
 import pdfjsPkg from "pdfjs-dist/package.json" with { type: "json" };
 
 import { precompressPlugin } from "./vite/precompress";
+import { serviceWorkerPlugin } from "./vite/service-worker";
 import { tailwindPlugins } from "./vite/tailwind";
 import { warmBundledDevPlugin } from "./vite/warmBundledDev";
 import { formatAppDisplayName, resolveWebAppStageLabel } from "./src/branding.logic";
@@ -303,6 +304,7 @@ export default defineConfig(({ command, mode }) => {
       tailwindPlugins(bundledDev),
       warmBundledDevPlugin(),
       bundledDev ? bundledDevStableNamesPlugin() : undefined,
+      serviceWorkerPlugin(),
       precompressPlugin(),
     ],
     optimizeDeps: {
@@ -369,6 +371,27 @@ export default defineConfig(({ command, mode }) => {
       rolldownOptions: {
         input: ["index.html", "epub-preview.html"],
         output: {
+          codeSplitting: {
+            groups: [
+              {
+                name: "vendor-react",
+                test: /[\\/]node_modules[\\/](?:react|react-dom|scheduler)[\\/]/,
+                priority: 30,
+              },
+              {
+                name: "vendor-effect",
+                test: /[\\/]node_modules[\\/]effect[\\/](?!.*(?:observability[\\/]Otlp|testing))/,
+                minShareCount: 2,
+                priority: 20,
+              },
+              {
+                name: "vendor-base-ui",
+                test: /[\\/]node_modules[\\/]@base-ui[\\/]/,
+                minShareCount: 2,
+                priority: 10,
+              },
+            ],
+          },
           // PDF.js resolves decoder modules and ICC data relative to wasmUrl.
           assetFileNames: (asset) =>
             asset.originalFileNames.some((path) => /[/\\]pdfjs-dist[/\\]wasm[/\\]/.test(path))

@@ -229,6 +229,28 @@ export function initFalqCompute(): Promise<FalqComputeExports | null> {
   return loading;
 }
 
+let warmupScheduled = false;
+
+/**
+ * Warms up `falq-compute.wasm` in low-priority idle time well after boot, skipping metered/Save-Data
+ * connections so boot bandwidth and main-thread time stay untouched.
+ */
+export function scheduleFalqComputeWarmup(delayMs = 4_000): void {
+  if (warmupScheduled || compute !== null || loading !== null) return;
+  if (typeof window === "undefined") return;
+  const connection = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection;
+  if (connection?.saveData) return;
+  warmupScheduled = true;
+  window.setTimeout(() => {
+    if (compute !== null || loading !== null) return;
+    if (typeof requestIdleCallback === "function") {
+      requestIdleCallback(() => void initFalqCompute(), { timeout: 5_000 });
+    } else {
+      void initFalqCompute();
+    }
+  }, delayMs);
+}
+
 export function bloodUnifiedDiff(
   oldFileName: string,
   newFileName: string,

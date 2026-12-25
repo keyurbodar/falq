@@ -4,7 +4,7 @@ import * as NodeZlib from "node:zlib";
 
 import type { Plugin } from "vite-plus";
 
-const COMPRESSIBLE = /\.(?:m?js|css|svg|wasm|json|woff2)$/;
+const COMPRESSIBLE = /\.(?:m?js|css|svg|wasm|json|woff2|html)$/;
 const MIN_BYTES = 1024;
 
 /** Writes `.br` and `.gz` siblings into the build output, so the server never compresses at request time. */

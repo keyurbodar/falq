@@ -1,27 +1,74 @@
-/* oxlint-disable eslint/no-restricted-imports -- Resolves saved project icons by name, so it needs the whole set. */
-// Import lazily: one chunk avoids lucide-react/dynamic emitting about 1,900 icon chunks.
-import * as Lucide from "lucide-react";
-import type { LucideIcon } from "lucide-react";
+import dynamicIconImports from "lucide-react/dynamicIconImports";
+import type { LucideIcon, LucideProps } from "lucide-react";
+import { createElement, useEffect, useState } from "react";
 
-const iconComponents = new Set<unknown>(Object.values(Lucide.icons));
-const lucideExports: Record<string, unknown> = Lucide;
+type DynamicIconName = keyof typeof dynamicIconImports;
 
-// Match Lucide export naming to resolve deprecated aliases saved by older overrides.
-function toPascalName(name: string): string {
-  return name
-    .split("-")
-    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
-    .join("");
+const iconLoaders = dynamicIconImports as Record<string, () => Promise<{ default: LucideIcon }>>;
+const loadedIcons = new Map<string, LucideIcon>();
+const pendingIcons = new Map<string, Promise<LucideIcon | undefined>>();
+const wrapperComponents = new Map<string, LucideIcon>();
+
+function toKebabName(name: string): string {
+  return (name.match(/[A-Z][a-z]*|[0-9]+[a-z]*|[a-z]+/g) ?? []).join("-").toLowerCase();
 }
 
-// Lucide digit names can differ from this inverse; both forms resolve through toPascalName.
-function toKebabName(pascalName: string): string {
-  return (pascalName.match(/[A-Z][a-z]*|[0-9]+[a-z]*/g) ?? []).join("-").toLowerCase();
+function resolveIconKey(name: string): DynamicIconName | undefined {
+  if (Object.hasOwn(iconLoaders, name)) return name as DynamicIconName;
+  const lower = name.toLowerCase();
+  if (Object.hasOwn(iconLoaders, lower)) return lower as DynamicIconName;
+  const kebab = toKebabName(name);
+  if (Object.hasOwn(iconLoaders, kebab)) return kebab as DynamicIconName;
+  return undefined;
 }
 
-export const lucideIconNames: ReadonlyArray<string> = Object.keys(Lucide.icons).map(toKebabName);
+export const lucideIconNames: ReadonlyArray<string> = Object.keys(dynamicIconImports);
+
+export function loadLucideIcon(name: string): Promise<LucideIcon | undefined> {
+  const key = resolveIconKey(name);
+  if (!key) return Promise.resolve(undefined);
+  const cached = loadedIcons.get(key);
+  if (cached) return Promise.resolve(cached);
+  let pending = pendingIcons.get(key);
+  if (!pending) {
+    const loader = iconLoaders[key]!;
+    pending = loader()
+      .then((module) => {
+        loadedIcons.set(key, module.default);
+        return module.default;
+      })
+      .catch(() => {
+        pendingIcons.delete(key);
+        return undefined;
+      });
+    pendingIcons.set(key, pending);
+  }
+  return pending;
+}
 
 export function lucideIconByName(name: string): LucideIcon | undefined {
-  const icon = lucideExports[toPascalName(name)];
-  return iconComponents.has(icon) ? (icon as LucideIcon) : undefined;
+  const key = resolveIconKey(name);
+  if (!key) return undefined;
+  const loaded = loadedIcons.get(key);
+  if (loaded) return loaded;
+  let wrapper = wrapperComponents.get(key);
+  if (!wrapper) {
+    const DynamicLucideIcon = function DynamicLucideIcon(props: LucideProps) {
+      const [Icon, setIcon] = useState<LucideIcon | null>(() => loadedIcons.get(key) ?? null);
+      useEffect(() => {
+        if (Icon !== null) return;
+        let active = true;
+        void loadLucideIcon(key).then((resolved) => {
+          if (active && resolved) setIcon(() => resolved);
+        });
+        return () => {
+          active = false;
+        };
+      }, [Icon]);
+      return Icon ? createElement(Icon, props) : null;
+    };
+    wrapper = DynamicLucideIcon as unknown as LucideIcon;
+    wrapperComponents.set(key, wrapper);
+  }
+  return wrapper;
 }

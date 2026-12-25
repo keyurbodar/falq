@@ -23,15 +23,16 @@ export { newestPullRequestSummary };
 import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import type { RepositoryIdentity } from "@t3tools/contracts/environment";
 import {
+  PullRequestDetail,
   PullRequestListResult,
   PullRequestOperationError,
   PullRequestUnavailableError,
+  type PullRequestCheck,
   type PullRequestChecksState,
   type PullRequestFilesViewedResult,
   type PullRequestListInput,
   type PullRequestFilterOptionsInput,
   type PullRequestListStatsInput,
-  type PullRequestDetail,
   type PullRequestListEntry,
   type PullRequestRef,
   type PullRequestStack,
@@ -55,19 +56,102 @@ import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 
 import { connectionAtomRuntime } from "../connection/runtime";
 import { appAtomRegistry } from "../rpc/atomRegistry";
-import {
-  UNDATED_PULL_REQUEST_UPDATED_AT,
-  type EnvironmentPullRequestStat,
-} from "../components/pullRequest/pullRequestList.logic";
-import {
-  readPullRequestDetailSnapshot,
-  writePullRequestDetailSnapshot,
-} from "../components/pullRequest/pullRequestDetail.logic";
-import { pullRequestChecksState } from "../components/pullRequest/pullRequestPresentation";
+import type { EnvironmentPullRequestStat } from "../components/pullRequest/pullRequestList.logic";
 import { useGuideRunStore } from "../components/pullRequest/guide/guideRunStore";
 import { formatEnvironmentQueryError } from "./query";
 import { environmentProjects } from "./projects";
 import { environmentThreadShells } from "./threads";
+
+const UNDATED_PULL_REQUEST_UPDATED_AT = "1970-01-01T00:00:00.000Z";
+
+function pullRequestChecksState(
+  checks: ReadonlyArray<PullRequestCheck>,
+): PullRequestChecksState | null {
+  if (checks.length === 0) return null;
+  const statuses = new Set(checks.map((check) => check.status));
+  if (statuses.has("failure") || statuses.has("cancelled")) return "failing";
+  if (statuses.has("pending") || statuses.has("action-required")) return "pending";
+  return statuses.has("success") ? "passing" : null;
+}
+
+type DetailSnapshotStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">;
+
+interface PullRequestDetailSnapshotRef {
+  readonly host?: string | undefined;
+  readonly projectId: string;
+  readonly repository: string;
+  readonly number: number;
+}
+
+const pullRequestDetailSnapshotKey = (
+  environmentId: string,
+  reference: PullRequestDetailSnapshotRef,
+) =>
+  reference.host
+    ? `t3.pullRequests.detail:${JSON.stringify([environmentId, reference.projectId, reference.host.toLowerCase(), reference.repository.toLowerCase(), reference.number])}`
+    : `t3.pullRequests.detail:${environmentId}:${reference.projectId}:${reference.repository}#${reference.number}`;
+
+const decodeDetailSnapshot = Schema.decodeUnknownOption(PullRequestDetail);
+const PULL_REQUEST_DETAIL_SNAPSHOT_INDEX_KEY = "t3.pullRequests.recentDetails";
+const PULL_REQUEST_DETAIL_SNAPSHOT_LIMIT = 20;
+
+function readPullRequestDetailSnapshot(
+  storage: DetailSnapshotStorage | undefined,
+  environmentId: string,
+  reference: PullRequestDetailSnapshotRef,
+): PullRequestDetail | null {
+  try {
+    const raw =
+      storage?.getItem(pullRequestDetailSnapshotKey(environmentId, reference)) ??
+      (reference.host === undefined
+        ? null
+        : storage?.getItem(
+            pullRequestDetailSnapshotKey(environmentId, { ...reference, host: undefined }),
+          ));
+    if (!raw) return null;
+    const decoded = decodeDetailSnapshot(JSON.parse(raw));
+    if (decoded._tag !== "Some") return null;
+    const cached = decoded.value;
+    if (
+      cached.projectId !== reference.projectId ||
+      cached.repository.toLowerCase() !== reference.repository.toLowerCase() ||
+      cached.number !== reference.number
+    ) {
+      return null;
+    }
+    return cached;
+  } catch {
+    return null;
+  }
+}
+
+function writePullRequestDetailSnapshot(
+  storage: DetailSnapshotStorage | undefined,
+  environmentId: string,
+  reference: PullRequestDetailSnapshotRef,
+  detail: PullRequestDetail,
+): void {
+  if (!storage) return;
+  try {
+    const key = pullRequestDetailSnapshotKey(environmentId, reference);
+    let keys: string[] = [];
+    try {
+      const parsed: unknown = JSON.parse(
+        storage.getItem(PULL_REQUEST_DETAIL_SNAPSHOT_INDEX_KEY) ?? "[]",
+      );
+      if (Array.isArray(parsed)) {
+        keys = parsed.filter((entry): entry is string => typeof entry === "string");
+      }
+    } catch {}
+    const recent = keys.filter((entry) => entry !== key);
+    recent.push(key);
+    for (const evicted of recent.splice(0, recent.length - PULL_REQUEST_DETAIL_SNAPSHOT_LIMIT)) {
+      storage.removeItem(evicted);
+    }
+    storage.setItem(PULL_REQUEST_DETAIL_SNAPSHOT_INDEX_KEY, JSON.stringify(recent));
+    storage.setItem(key, JSON.stringify(detail));
+  } catch {}
+}
 
 export interface ObservedPullRequestSummary {
   readonly summary: PullRequestSummary;

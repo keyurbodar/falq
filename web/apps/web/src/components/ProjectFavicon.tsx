@@ -17,7 +17,7 @@ import { ProjectMonogram } from "./ProjectMonogram";
 import { observeIntersection } from "~/lib/observeIntersection";
 import { cn } from "~/lib/utils";
 
-// All lucide icons load as one chunk, only once a project uses a lucide override.
+// Each lucide icon loads as its own ~1 KB chunk only when a project uses a lucide override.
 const LucideProjectIcon = lazy(() =>
   import("../lib/lucideIconByName").then(({ lucideIconByName }) => ({
     default: function LucideProjectIcon(props: { name: string; className: string }) {

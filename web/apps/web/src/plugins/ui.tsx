@@ -28,7 +28,7 @@ import {
 import { Popover, PopoverPopup, PopoverTrigger } from "~/components/ui/popover";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "~/components/ui/tooltip";
 import { useTheme } from "~/hooks/useTheme";
-import { useDiffThemeName } from "~/lib/diffRendering";
+import { useDiffThemeName } from "~/lib/diffThemeName";
 import { cn } from "~/lib/utils";
 
 // Loaded with the first chat, or the first extension that draws either.

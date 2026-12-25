@@ -14,11 +14,14 @@ import {
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { type M, msg, T, useGT, useMessages, Var } from "gt-react";
 import { CheckIcon, CopyIcon } from "lucide-react";
-import { useEffect, useEffectEvent, useRef } from "react";
+import { lazy, Suspense, useEffect, useEffectEvent, useRef, useState, type ReactNode } from "react";
 
 import { APP_DISPLAY_NAME, APP_VERSION } from "../branding";
+import { useCommandPaletteMount, useCommandPaletteStore } from "../commandPaletteStore";
+import { ComposerHandleContext } from "../composerHandleContext";
+import type { ChatComposerHandle } from "../components/chat/ChatComposer";
+import { ThreadContextDragGhost } from "../components/chat/ThreadContextDragGhost";
 import { AppSidebarLayout } from "../components/AppSidebarLayout";
-import { CommandPalette } from "../components/CommandPalette";
 import { CustomSnoozeDialogHost } from "../components/LazyRootDialogs";
 import { AddProjectToMachineDialogHost } from "../components/AddProjectToMachineDialog";
 import { ThreadHandoffDialogHost } from "../components/chat/ThreadHandoffDialog";
@@ -42,7 +45,7 @@ import {
   selectProjectGroupingSettings,
 } from "@t3tools/client-runtime/state/project-grouping";
 import { useUiStateStore } from "../uiStateStore";
-import { configureClientTracing } from "../observability/clientTracing";
+import { browserTraceUploadAtom } from "../state/browserTraceUpload";
 import {
   onPrimaryAuthRejected,
   resolveInitialServerAuthGateState,
@@ -67,6 +70,53 @@ import {
 import { SealedSecurityDialogHost } from "../plugins/sealedHosts";
 import { SealedThreadPrompts } from "../plugins/sealedPrompts";
 
+const LazyCommandPalette = lazy(() =>
+  import("../components/CommandPalette").then((module) => ({ default: module.CommandPalette })),
+);
+
+let clientTracingWatcherInstalled = false;
+
+// Only pull in the ~99 KB OpenTelemetry / OTLP exporter chunk when the server actually enables tracing.
+function ensureClientTracingWhenEnabled(): void {
+  if (clientTracingWatcherInstalled) return;
+  clientTracingWatcherInstalled = true;
+  const trigger = (policy: unknown) => {
+    if (policy === null) return false;
+    void import("../observability/clientTracing").then(({ configureClientTracing }) =>
+      configureClientTracing(),
+    );
+    return true;
+  };
+  if (trigger(appAtomRegistry.get(browserTraceUploadAtom))) return;
+  const unsubscribe = appAtomRegistry.subscribe(browserTraceUploadAtom, (policy) => {
+    if (trigger(policy)) unsubscribe();
+  });
+}
+
+function LazyCommandPaletteShell({ children }: { readonly children: ReactNode }) {
+  useCommandPaletteMount();
+  const open = useCommandPaletteStore((state) => state.open);
+  const [everOpened, setEverOpened] = useState(open);
+  if (open && !everOpened) {
+    setEverOpened(true);
+  }
+  const composerHandleRef = useRef<ChatComposerHandle | null>(null);
+
+  return (
+    <ComposerHandleContext value={composerHandleRef}>
+      <ThreadContextDragGhost />
+      <div className="contents" inert={open}>
+        {children}
+      </div>
+      {everOpened ? (
+        <Suspense fallback={null}>
+          <LazyCommandPalette>{null}</LazyCommandPalette>
+        </Suspense>
+      ) : null}
+    </ComposerHandleContext>
+  );
+}
+
 export const Route = createRootRoute({
   beforeLoad: async () => {
     if (isLocalEnvironmentDisabled() || isHostedStaticApp(new URL(window.location.href))) {
@@ -80,7 +130,7 @@ export const Route = createRootRoute({
     const authGateState = await resolveInitialServerAuthGateState();
     if (authGateState.status === "authenticated") {
       // Idempotent, so every navigation can ask for it.
-      void configureClientTracing();
+      ensureClientTracingWhenEnabled();
     }
     return {
       authGateState,
@@ -176,11 +226,11 @@ function RootRouteBranch() {
       {primaryEnvironmentAuthenticated ? <ExtensionSync runtime={appPluginRuntime()} /> : null}
       <HostTopics />
       <ShellAppOutlet>
-        <CommandPalette>
+        <LazyCommandPaletteShell>
           <AppPage />
           {/* Beside the layout, so a pop-out does not read the main window's sidebar state. */}
           <ThreadPopoutHost />
-        </CommandPalette>
+        </LazyCommandPaletteShell>
       </ShellAppOutlet>
     </>
   );

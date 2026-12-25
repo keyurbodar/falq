@@ -8,11 +8,12 @@ import "./index.css";
 import { trackKeyboardLayout } from "@t3tools/shared/keyboardLayout";
 import { startAppServices } from "./appInit";
 import { AppRoot } from "./AppRoot";
-import { whenLocaleReady } from "./i18n/runtime";
+import { isElectron } from "./env";
+import { isLocaleReady, whenLocaleReady } from "./i18n/runtime";
 import { chunkLoadState } from "./lib/chunkReloadGuard";
-import { initFalqCompute } from "./lib/falqCompute";
+import { scheduleFalqComputeWarmup } from "./lib/falqCompute";
 
-void initFalqCompute();
+scheduleFalqComputeWarmup();
 
 const stopTrackingKeyboardLayout = trackKeyboardLayout();
 import.meta.hot?.dispose(stopTrackingKeyboardLayout);
@@ -21,19 +22,37 @@ const router = startAppServices();
 
 const initialRouteLoad = router.load();
 
+function renderApp(): void {
+  // Route chunk failures resolve router.load() and surface later through the error boundary.
+  if (chunkLoadState.reloadScheduled) return;
+  ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
+    <React.StrictMode>
+      <AppRoot router={router} />
+    </React.StrictMode>,
+  );
+}
+
 export const startup = initialRouteLoad
-  // Chained so settings have usually hydrated.
-  .then(whenLocaleReady)
-  .then(() => {
-    // Route chunk failures resolve router.load() and surface later through the error boundary.
-    if (chunkLoadState.reloadScheduled) return;
-    ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
-      <React.StrictMode>
-        <AppRoot router={router} />
-      </React.StrictMode>,
-    );
-  })
+  // Only wait for async translation catalogs when a non-default locale is loading.
+  .then(() => (isLocaleReady() ? undefined : whenLocaleReady()))
+  .then(renderApp)
   .catch((error: unknown) => {
     if (chunkLoadState.reloadScheduled) return;
     throw error;
   });
+
+if (
+  import.meta.env.PROD &&
+  !isElectron &&
+  "serviceWorker" in navigator &&
+  new URLSearchParams(window.location.search).get("safe") !== "1"
+) {
+  const registerServiceWorker = () => {
+    void navigator.serviceWorker.register("/sw.js").catch(() => undefined);
+  };
+  if (document.readyState === "complete") {
+    registerServiceWorker();
+  } else {
+    window.addEventListener("load", registerServiceWorker, { once: true });
+  }
+}

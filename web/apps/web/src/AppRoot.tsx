@@ -8,7 +8,6 @@ import { startBackgroundThreadAnnouncements } from "./components/BackgroundThrea
 import { startHostFreezeToasts } from "./components/HostFreezeToastCoordinator";
 import { startLegacyThreadMigrationToast } from "./components/LegacyThreadMigrationToast";
 import { startPermissionUpdateNotices } from "./components/PermissionUpdateNotice";
-import { startGuideRunNotifications } from "./components/pullRequest/guide/PullRequestGuideRunCoordinator";
 import { installChatRouteCommands } from "./shortcuts/chatRouteCommands";
 import { installCommandPaletteCommands } from "./shortcuts/commandPaletteCommands";
 import { useStableCallback } from "./hooks/useStableCallback";
@@ -33,10 +32,30 @@ function AppNotifications({ router }: { readonly router: AppRouter }) {
       startHostFreezeToasts(m),
       startLegacyThreadMigrationToast(m),
       startPermissionUpdateNotices(m),
-      startGuideRunNotifications(appAtomRegistry, router, m),
     ];
     if (isElectron) stop.push(startDesktopUpdateLaunchNotice(m));
+
+    let cancelled = false;
+    let stopGuideRuns: (() => void) | undefined;
+    const loadGuideRuns = () => {
+      if (cancelled) return;
+      void import("./components/pullRequest/guide/PullRequestGuideRunCoordinator").then(
+        ({ startGuideRunNotifications }) => {
+          if (cancelled) return;
+          stopGuideRuns = startGuideRunNotifications(appAtomRegistry, router, m);
+        },
+      );
+    };
+    const idleHandle =
+      typeof requestIdleCallback === "function"
+        ? requestIdleCallback(loadGuideRuns, { timeout: 2_000 })
+        : window.setTimeout(loadGuideRuns, 500);
+
     return () => {
+      cancelled = true;
+      if (typeof cancelIdleCallback === "function") cancelIdleCallback(idleHandle);
+      else window.clearTimeout(idleHandle);
+      stopGuideRuns?.();
       for (const unsubscribe of stop) unsubscribe();
     };
   }, [router, m]);

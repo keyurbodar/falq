@@ -289,7 +289,7 @@ async function tryNativeBoundedZip(
     signal?.throwIfAborted();
     if (item.name.length > 1024) throw new ZipError({ code: "archive-path-too-long" });
     const date = dosDateInUtc(item.entry.dosTime);
-    if (item.directory || item.entry.uncompSize === 0) {
+    if (item.directory || (item.entry.uncompSize === 0 && item.entry.compSize === 0)) {
       files.set(item.name, { bytes: new Uint8Array(0), date, directory: item.directory });
       continue;
     }

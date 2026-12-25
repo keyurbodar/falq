@@ -38,9 +38,11 @@ function LazyEnabledReadAloudButton(props: ReadAloudButtonProps & { settings: Re
   useEffect(() => {
     if (mod) return;
     let active = true;
-    void loadReadAloud().then((loaded) => {
-      if (active) setMod(loaded);
-    });
+    void loadReadAloud()
+      .then((loaded) => {
+        if (active) setMod(loaded);
+      })
+      .catch(() => {});
     return () => {
       active = false;
     };

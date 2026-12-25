@@ -754,6 +754,7 @@ export function useComposerSend(input: ComposerSendInput) {
       writeToEditor("");
       let pendingToastId: ReturnType<typeof toastManager.add> | null = null;
       const subscribeBtwEvents = subscribeFalqBtwEvents(environmentId, activeThread.id);
+      let releasedSendLock = false;
       sendInFlightRef.current = true;
       try {
         const reply = await askFalqBtw({
@@ -774,8 +775,9 @@ export function useComposerSend(input: ComposerSendInput) {
             );
           },
           onStateChange: (streamState) => {
-            if (streamState.status === "streaming") {
-              // Release composer lock as soon as the async POST is accepted so the user can keep typing.
+            if (streamState.status === "streaming" && !releasedSendLock) {
+              // Release composer lock once as soon as the async POST is accepted so the user can keep typing.
+              releasedSendLock = true;
               sendInFlightRef.current = false;
             }
             if (pendingToastId === null) return;
@@ -812,7 +814,7 @@ export function useComposerSend(input: ComposerSendInput) {
           }),
         );
       } finally {
-        sendInFlightRef.current = false;
+        if (!releasedSendLock) sendInFlightRef.current = false;
       }
       return;
     }

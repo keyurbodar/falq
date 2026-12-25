@@ -61,10 +61,12 @@ export function AssistantTimelineRow({
       if (!element) return;
       let detach: (() => void) | undefined;
       let cancelled = false;
-      void loadReadAloud().then(({ highlight }) => {
-        if (cancelled) return;
-        detach = highlight.readAloudHighlightRoot(readAloudId)(element) ?? undefined;
-      });
+      void loadReadAloud()
+        .then(({ highlight }) => {
+          if (cancelled) return;
+          detach = highlight.readAloudHighlightRoot(readAloudId)(element) ?? undefined;
+        })
+        .catch(() => {});
       return () => {
         cancelled = true;
         detach?.();

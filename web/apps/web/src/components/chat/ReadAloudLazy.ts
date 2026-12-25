@@ -18,9 +18,14 @@ export function loadReadAloud(): Promise<LoadedReadAloud> {
   loading ??= Promise.all([
     import("../../speech/readAloud"),
     import("../../speech/readAloudHighlight"),
-  ]).then(([readAloud, highlight]) => {
-    loaded = { readAloud, highlight };
-    return loaded;
-  });
+  ])
+    .then(([readAloud, highlight]) => {
+      loaded = { readAloud, highlight };
+      return loaded;
+    })
+    .catch((err) => {
+      loading = null;
+      throw err;
+    });
   return loading;
 }

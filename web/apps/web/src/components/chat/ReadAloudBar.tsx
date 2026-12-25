@@ -21,9 +21,11 @@ export function ReadAloudBar() {
   useEffect(() => {
     if (settings.provider === "off" || mod) return;
     let active = true;
-    void loadReadAloud().then((loaded) => {
-      if (active) setMod(loaded);
-    });
+    void loadReadAloud()
+      .then((loaded) => {
+        if (active) setMod(loaded);
+      })
+      .catch(() => {});
     return () => {
       active = false;
     };

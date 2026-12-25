@@ -295,6 +295,8 @@ export const FalqThreadSnapshot = Schema.Struct({
   /** Whether items come before these, which `before_seq=<oldest_seq>` asks for. */
   has_more: flag(),
   oldest_seq: int(),
+  epoch: text(),
+  offset: int(),
   pending_turns: list(FalqTurn),
   pending_requests: list(FalqPendingCard),
   queue: FalqQueue.pipe(Schema.withDecodingDefault(Effect.succeed({ items: [], held: false }))),

@@ -1266,7 +1266,8 @@ end
         let job = agent.TurnJob { turn_id: "turn:t:lp", thread_id: "t", op_id: "lp", prompt: "" }
         provide { FalqServerTools(f.cell, job, false, dir, "", plugins_in(f.cell, dir), "") } {
             assert run_tool("plugin__mine__peek", "{\"say\":\"hi\"}") == "hi:for-mine"
-            assert run_tool("plugin__ws__peek", "{\"say\":\"hi\"}") == "hi:nil"
+            // Workspace extensions default-DENY vault access unless explicitly granted via user trust_grants.
+            assert run_tool("plugin__ws__peek", "{\"say\":\"hi\"}").contains("lacks the 'vault' capability")
             assert run_tool("plugin__ws__nope", "{}").contains("not found or disabled")
 
             let read = run_tool("read_file", "{\"path\":\"${dir}/a.txt\"}")

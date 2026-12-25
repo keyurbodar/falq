@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 
 import { readAppPath, runCoreCommand, setCoreRouter } from "./coreCommands";
 import { readExtensionEvent } from "./extensionEvents";
-import { EMPTY_LISTING, readExtensionListing } from "./extensionSync";
+import { EMPTY_LISTING, readExtensionListing, toHotSnapshotExtensions } from "./extensionSync";
 
 const entry = {
   id: "board",
@@ -42,6 +42,38 @@ describe("readExtensionListing", () => {
       readExtensionListing([{ ...entry, bundle_hash: null, last_good_hash: "old" }]).extensions[0]
         ?.hash,
     ).toBe("old");
+  });
+
+  it("reads hot-snapshot extensions via hash fallback and emits bundle_hash alongside hash", () => {
+    const listing = readExtensionListing({
+      epoch: 7,
+      extensions: [entry],
+    });
+    const hot = toHotSnapshotExtensions({ epoch: 7 }, listing);
+    expect(hot.extensions).toEqual([
+      {
+        id: "board",
+        hash: "abc",
+        bundle_hash: "abc",
+        caps: ["kv", "ui_slots"],
+        enabled: true,
+        has_css: false,
+      },
+    ]);
+    // Round-trip through readExtensionListing (including legacy hot snapshots that only had `hash`).
+    expect(readExtensionListing(hot).extensions.map(({ id, hash }) => ({ id, hash }))).toEqual([
+      { id: "board", hash: "abc" },
+    ]);
+    const legacyHot = {
+      ...hot,
+      extensions: hot.extensions.map((item) => {
+        const { bundle_hash: _drop, ...rest } = item as Record<string, unknown>;
+        return rest;
+      }),
+    };
+    expect(readExtensionListing(legacyHot).extensions.map(({ id, hash }) => ({ id, hash }))).toEqual([
+      { id: "board", hash: "abc" },
+    ]);
   });
 
   it.each([

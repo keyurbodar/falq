@@ -295,9 +295,15 @@ export class FalqStore {
    */
   hydrateFromBootstrap(bootstrap: FalqBootstrap): void {
     const wasEmpty = this.epoch === "";
+    const previousCursor = this.cursors.get(FALQ_APP_CHANNEL);
     this.applyBootstrap(bootstrap, bootstrap.pending_turns, bootstrap.pending_requests);
     if (wasEmpty) {
       this.epoch = "";
+    }
+    if (previousCursor === undefined) {
+      this.cursors.delete(FALQ_APP_CHANNEL);
+    } else {
+      this.cursors.set(FALQ_APP_CHANNEL, previousCursor);
     }
   }
 
@@ -351,7 +357,7 @@ export class FalqStore {
       httpBaseUrl: this.httpBaseUrl ?? "",
       environmentId: this.descriptor.environmentId,
       epoch: this.epoch,
-      sequence: this.#sequence,
+      sequence: this.cursors.get(FALQ_APP_CHANNEL)?.offset ?? 0,
       projects: this.projects(),
       threads,
       threadBranches,
@@ -583,6 +589,37 @@ export class FalqStore {
     for (const { event, cursor: at } of held) {
       if (at.epoch === bootstrap.epoch && at.offset > bootstrap.sequence) this.#apply(event);
     }
+    for (const [id, model] of [...this.#models]) {
+      const modelActivity = model.loaded ? model.activity() : undefined;
+      const staleOpen =
+        modelActivity !== undefined && isOpenRun(modelActivity.status) && !running.has(id);
+      if (!epochChanged && !staleOpen) continue;
+      if (!model.observed) {
+        this.dropModel(id);
+      } else {
+        if (staleOpen) {
+          const reconciled = this.#activity.get(id);
+          model.apply({
+            event: "turn_settled",
+            data: {
+              thread_id: id,
+              turn_id: modelActivity.turnId,
+              phase:
+                reconciled?.status === "failed"
+                  ? "failed"
+                  : reconciled?.status === "interrupted"
+                    ? "cancelled"
+                    : "done",
+              text: "",
+              error: reconciled?.error ?? "",
+              completed_at: reconciled?.completedAtMs ?? this.#now(),
+              has_proposed_plan: false,
+            },
+          });
+        }
+        this.reloadThread(id);
+      }
+    }
     for (const id of this.#models.keys()) this.#syncModel(id);
     this.#emitShell({ kind: "snapshot", snapshot: this.shellSnapshot() });
     this.#emitConfig();
@@ -758,6 +795,13 @@ export class FalqStore {
           const row = this.#threads.get(threadId);
           if (row !== undefined && !row.has_proposed_plan) {
             this.#threads.set(threadId, { ...row, has_proposed_plan: true });
+          }
+        }
+        const model = this.#models.get(threadId);
+        if (model?.loaded) {
+          const modelActivity = model.activity();
+          if (modelActivity !== undefined && isOpenRun(modelActivity.status)) {
+            model.apply(event);
           }
         }
         this.#setActivity(threadId, {

@@ -1906,8 +1906,15 @@ export class FalqThreadModel {
   }
 
   /** Seeds a freshly forked child thread with its parent's turns for 0 ms optimistic open. */
-  seedForkTurns(turns: ReadonlyArray<FalqTurnState>): void {
+  seedForkTurns(
+    turns: ReadonlyArray<FalqTurnState>,
+    pagination?: { readonly hasMoreHistory: boolean; readonly historyCursor: string | null },
+  ): void {
     this.#turns = numbered(turns);
+    if (pagination !== undefined) {
+      this.#hasMoreHistory = pagination.hasMoreHistory;
+      this.#historyCursor = pagination.hasMoreHistory ? pagination.historyCursor : null;
+    }
     this.loaded = true;
     this.#emitSnapshot();
   }

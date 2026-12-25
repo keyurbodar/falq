@@ -105,7 +105,7 @@ export function readExtensionListing(body: unknown): ExtensionListing {
         console.warn(`The theme of extension "${id}" could not be used:`, error);
       }
     }
-    const hash = text(entry.bundle_hash) ?? text(entry.last_good_hash);
+    const hash = text(entry.bundle_hash) ?? text(entry.last_good_hash) ?? text(entry.hash);
     // A theme alone is built too, but has no code to import.
     if (hash === null || (isRecord(entry.theme) && !caps.some((cap) => cap.startsWith("ui_")))) {
       continue;
@@ -135,6 +135,7 @@ export function toHotSnapshotExtensions(
     extensions: extensions.map(({ id, hash, caps, hasStyle, priority }) => ({
       id,
       hash,
+      bundle_hash: hash,
       caps,
       enabled: true,
       has_css: hasStyle === true,
@@ -302,6 +303,7 @@ export function startExtensionSync({
   const stopEvents = onExtensionEvent(({ name, data }) => {
     // Extensions that show marks or stored values read them again when these change.
     if (name !== "reconnected") runtime.topics.publish(name, data);
+    if (name !== "extensions_reloaded" && name !== "reconnected") return;
     force ||= name === "extensions_reloaded";
     clearTimeout(timer);
     timer = setTimeout(() => void refresh(), REFRESH_DELAY_MS);

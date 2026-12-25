@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
 import type { FalqHotSnapshotExtensions } from "~/connection/falqHotSnapshot";
+import { emitExtensionEvent } from "./extensionEvents";
 import { startExtensionSync } from "./extensionSync";
 import type { PluginRuntime } from "./runtime";
 
@@ -40,12 +41,14 @@ async function sync(
 ) {
   const loaded = vi.fn(apply);
   const onListing = vi.fn((_listing: FalqHotSnapshotExtensions) => {});
+  let stopSync: (() => void) | undefined;
   await new Promise<void>((resolve) => {
-    const stop = startExtensionSync({
+    stopSync = startExtensionSync({
       runtime: {
         loader: { safeMode: false, apply: loaded },
         registry: { setTokenPins: () => {} },
         keybindings: { manager: { setUserOverrides: () => {} } },
+        topics: { publish: () => {} },
       } as unknown as PluginRuntime,
       url: (path) => path,
       readToken: async () => "key",
@@ -53,8 +56,8 @@ async function sync(
       onSettled: resolve,
       ...options,
     });
-    void Promise.resolve().then(() => stop);
   });
+  stopSync?.();
   return { loaded, onListing };
 }
 
@@ -106,8 +109,54 @@ it("hands over what the next visit preloads", async () => {
         epoch: 4,
         token_pins: body.token_pins,
         keybindings: body.keybindings,
-        extensions: [{ id: "board", hash: "abc", caps: ["kv"], enabled: true, has_css: true }],
+        extensions: [
+          {
+            id: "board",
+            hash: "abc",
+            bundle_hash: "abc",
+            caps: ["kv"],
+            enabled: true,
+            has_css: true,
+          },
+        ],
       },
     ],
   ]);
+});
+
+it("does not refetch /api/v1/extensions on marks_updated or ext_kv_updated", async () => {
+  vi.useFakeTimers();
+  try {
+    session.set("falq:cookie-minted", "1");
+    const published: Array<string> = [];
+    let settledCount = 0;
+    const stop = startExtensionSync({
+      runtime: {
+        loader: { safeMode: false, apply: async () => {} },
+        registry: { setTokenPins: () => {} },
+        keybindings: { manager: { setUserOverrides: () => {} } },
+        topics: { publish: (name: string) => void published.push(name) },
+      } as unknown as PluginRuntime,
+      url: (path) => path,
+      readToken: async () => "key",
+      onSettled: () => {
+        settledCount += 1;
+      },
+    });
+    await vi.waitFor(() => expect(settledCount).toBe(1));
+    asked.length = 0;
+
+    emitExtensionEvent({ name: "marks_updated", data: { thread_id: "t1" } });
+    emitExtensionEvent({ name: "ext_kv_updated", data: { key: "k" } });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(published).toEqual(["marks_updated", "ext_kv_updated"]);
+    expect(asked).toEqual([]);
+
+    emitExtensionEvent({ name: "extensions_reloaded", data: {} });
+    await vi.advanceTimersByTimeAsync(200);
+    await vi.waitFor(() => expect(asked).toEqual([GET]));
+    stop();
+  } finally {
+    vi.useRealTimers();
+  }
 });

@@ -1,0 +1,176 @@
+/// Child processes a turn started, so that ending the turn or the server leaves none behind.
+///
+/// Entries are keyed by pid. Whoever reaps a child must unregister it first: the kernel may hand a reaped
+/// pid to an unrelated process, which [[ProcessRegistry.kill_turn]] would then signal.
+namespace agent
+
+pub const PROCESS_KILL_GRACE_MS: u64 = 250u64
+/// Longest wait between `SIGTERM` and `SIGKILL`; a larger `grace_ms` is cut to this.
+pub const PROCESS_KILL_GRACE_MAX_MS: u64 = 60_000u64
+/// Signal 0 delivers nothing and only reports whether the process exists.
+priv const SIGNAL_PROBE: i32 = 0i32
+
+@derive(std.Json, Eq, Show)
+pub struct TrackedProcess {
+    pub pid: u32
+    pub turn_id: str
+    /// What started it, such as `bash`, `harness:claude-code`, `pty` or `mcp`.
+    pub label: str
+    pub started_at_ms: i64
+    /// Whether `pid` leads its own process group. Informational: `std.sys.Process.kill` takes an unsigned
+    /// pid and refuses anything that would address a group, so only the leader itself is signaled.
+    pub is_group_leader: bool = false
+}
+
+/// Delivers signals to processes; a service so tests need no real ones.
+pub shareable service ProcessSignaler default ProcessSignalerLive {
+    /// False when the process is gone or may not be signaled. An exited child that its parent has not
+    /// reaped yet still counts as present.
+    fn send_signal(pid: u32, sig: i32) -> bool
+}
+
+pub layer ProcessSignalerLive: ProcessSignaler needs { std.sys.Process } {
+    fn send_signal(pid: u32, sig: i32) -> bool {
+        (try std.sys.Process.kill(pid.to_u64(), sig)) is .Ok(_)
+    }
+}
+
+/// The tracked processes, at most one entry per pid, in registration order.
+pub struct ProcessRegistryState {
+    priv entries: Vec<TrackedProcess> = []
+}
+
+pub fn ProcessRegistryState.new() -> ProcessRegistryState {
+    ProcessRegistryState {}
+}
+
+/// Tracks `entry`, replacing any entry with the same pid, whichever turn it belonged to. Ignores pid 0.
+pub fn ProcessRegistryState.register(mut s: ProcessRegistryState, entry: TrackedProcess) {
+    if entry.pid == 0u32 { return }
+    for i in 0u64..s.entries.len() {
+        if s.entries[i].pid == entry.pid {
+            s.entries[i] = entry.clone()
+            return
+        }
+    }
+    s.entries.push(entry.clone())
+}
+
+/// Stops tracking `pid`; false when it was not tracked.
+pub fn ProcessRegistryState.unregister(mut s: ProcessRegistryState, pid: u32) -> bool {
+    let before = s.entries.len()
+    let kept: Vec<TrackedProcess> = []
+    let all = std.mem.take(mut s.entries)
+    for e in move all {
+        if e.pid != pid { kept.push(e) }
+    }
+    s.entries = kept
+    s.entries.len() < before
+}
+
+pub fn ProcessRegistryState.active_count(s: ProcessRegistryState) -> u64 {
+    s.entries.len()
+}
+
+pub fn ProcessRegistryState.active_for_turn(s: ProcessRegistryState, turn_id: str) -> Vec<TrackedProcess> {
+    let out: Vec<TrackedProcess> = []
+    for e in s.entries.view_of() {
+        if e.turn_id == turn_id { out.push(e.clone()) }
+    }
+    out
+}
+
+pub fn ProcessRegistryState.list_all(s: ProcessRegistryState) -> Vec<TrackedProcess> {
+    s.entries.clone()
+}
+
+/// Removes and returns every process of `turn_id`.
+pub fn ProcessRegistryState.take_turn(mut s: ProcessRegistryState, turn_id: str) -> Vec<TrackedProcess> {
+    let taken: Vec<TrackedProcess> = []
+    let kept: Vec<TrackedProcess> = []
+    let all = std.mem.take(mut s.entries)
+    for e in move all {
+        if e.turn_id == turn_id { taken.push(e) } else { kept.push(e) }
+    }
+    s.entries = kept
+    taken
+}
+
+/// Removes and returns every process.
+pub fn ProcessRegistryState.take_all(mut s: ProcessRegistryState) -> Vec<TrackedProcess> {
+    std.mem.take(mut s.entries)
+}
+
+/// A [[ProcessRegistryState]] that threads can share. Every handle, including those from
+/// [[ProcessRegistry.share]], must be given to [[ProcessRegistry.close]].
+pub struct ProcessRegistry {
+    priv state: std.sync.Shared<std.sync.Mutex<ProcessRegistryState>>
+}
+
+pub fn ProcessRegistry.new() -> ProcessRegistry {
+    ProcessRegistry { state: std.sync.Shared.new_mutex<ProcessRegistryState>(ProcessRegistryState.new()) }
+}
+
+/// Another handle to the same registry.
+pub fn ProcessRegistry.share(r: ProcessRegistry) -> ProcessRegistry {
+    ProcessRegistry { state: r.state.share() }
+}
+
+/// Releases the handle. Signals nothing: call [[ProcessRegistry.kill_all]] first on shutdown.
+pub fn ProcessRegistry.close(move r: ProcessRegistry) {
+    let ProcessRegistry { state } = move r
+    std.sync.Shared.release_mutex<ProcessRegistryState>(move state)
+}
+
+/// See [[ProcessRegistryState.register]].
+pub fn ProcessRegistry.register(r: ProcessRegistry, pid: u32, turn_id: str, label: str, started_at_ms: i64) {
+    let entry = TrackedProcess { pid: pid, turn_id: turn_id.clone(), label: label.clone(), started_at_ms: started_at_ms }
+    std.sync.Shared.with_mutex<ProcessRegistryState, ()>(r.state) { mut s => s.register(entry) }
+}
+
+/// See [[ProcessRegistryState.unregister]].
+pub fn ProcessRegistry.unregister(r: ProcessRegistry, pid: u32) -> bool {
+    std.sync.Shared.with_mutex<ProcessRegistryState, bool>(r.state) { mut s => s.unregister(pid) }
+}
+
+pub fn ProcessRegistry.active_count(r: ProcessRegistry) -> u64 {
+    std.sync.Shared.with_mutex<ProcessRegistryState, u64>(r.state) { mut s => s.active_count() }
+}
+
+pub fn ProcessRegistry.active_for_turn(r: ProcessRegistry, turn_id: str) -> Vec<TrackedProcess> {
+    std.sync.Shared.with_mutex<ProcessRegistryState, Vec<TrackedProcess>>(r.state) { mut s => s.active_for_turn(turn_id) }
+}
+
+pub fn ProcessRegistry.list_all(r: ProcessRegistry) -> Vec<TrackedProcess> {
+    std.sync.Shared.with_mutex<ProcessRegistryState, Vec<TrackedProcess>>(r.state) { mut s => s.list_all() }
+}
+
+/// Stops tracking the processes of `turn_id` and terminates them: `SIGTERM`, then `SIGKILL` to those still
+/// present `grace_ms` later. A `grace_ms` of 0 sends `SIGTERM` only. Returns how many were signaled.
+pub fn ProcessRegistry.kill_turn(r: ProcessRegistry, turn_id: str, grace_ms: u64 = PROCESS_KILL_GRACE_MS) -> u64 needs { ProcessSignaler, std.sys.Clock } {
+    let taken = std.sync.Shared.with_mutex<ProcessRegistryState, Vec<TrackedProcess>>(r.state) { mut s => s.take_turn(turn_id) }
+    terminate_processes(taken, grace_ms)
+}
+
+/// [[ProcessRegistry.kill_turn]] for every turn at once, sharing one grace period.
+pub fn ProcessRegistry.kill_all(r: ProcessRegistry, grace_ms: u64 = PROCESS_KILL_GRACE_MS) -> u64 needs { ProcessSignaler, std.sys.Clock } {
+    let taken = std.sync.Shared.with_mutex<ProcessRegistryState, Vec<TrackedProcess>>(r.state) { mut s => s.take_all() }
+    terminate_processes(taken, grace_ms)
+}
+
+/// Takes entries already out of the registry, so that no lock is held while it signals and sleeps.
+priv fn terminate_processes(procs: Vec<TrackedProcess>, grace_ms: u64) -> u64 needs { ProcessSignaler, std.sys.Clock } {
+    let signaled: Vec<u32> = []
+    for p in procs.view_of() {
+        if ProcessSignaler.send_signal(p.pid, std.os.SIGTERM) { signaled.push(p.pid) }
+    }
+    if grace_ms > 0u64 && !signaled.is_empty() {
+        std.sys.Clock.sleep(std.time.millis(std.num.min<u64>(grace_ms, PROCESS_KILL_GRACE_MAX_MS).to_i64()))
+        for pid in signaled.view_of() {
+            if ProcessSignaler.send_signal(pid, SIGNAL_PROBE) {
+                let _ = ProcessSignaler.send_signal(pid, std.sys.SIGKILL)
+            }
+        }
+    }
+    signaled.len()
+}

@@ -1,0 +1,20 @@
+/// Regression tests for TerminalHubState session management and non-blocking operations.
+namespace agent
+
+test "TerminalHubState manages remote sessions, screen state, and clear without blocking" {
+    provide { std.sys.Host } {
+        let hub = TerminalHubState.new()?
+        let entry = new_term_entry("t-remote", "/work", pty_win_size(24u64, 80u64), .Remote { machine_id: "vps-1", stream_id: 42u64 })
+        hub.sessions.insert("t-remote", move entry)
+        assert hub.contains("t-remote")
+        assert hub.list().len() == 1u64
+
+        hub.ingest_remote("t-remote", 42u64, std.bytes.of_str("hello world\r\n").view_of())
+        let screen = hub.screen_plain("t-remote") ?? ""
+        assert screen.contains("hello world")
+
+        assert hub.clear("t-remote")
+        assert !(hub.screen_plain("t-remote") ?? "").contains("hello world")
+        assert !hub.clear("missing")
+    }
+}

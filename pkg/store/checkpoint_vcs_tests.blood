@@ -258,7 +258,7 @@ test "a restore that fails after the index was rewritten puts the user's index b
     }
 }
 
-test "a capture whose add fails leaves no object, index or ref behind" {
+test "a capture whose add fails or repo has custom filters leaves no object, index or ref behind" {
     provide { std.sys.Host } {
         let td = std.r#test.TempDir.with_prefix("falq-cp-abort")?
         defer { td.close() ?? () }
@@ -271,14 +271,14 @@ test "a capture whose add fails leaves no object, index or ref behind" {
         scm_test_git(repo, ["config", "filter.broken.required", "true"])?
         let before = user_git_state(repo)?
         let objects = object_files(repo)?
-        assert capture_error(repo).contains("z.bad")
+        assert capture_error(repo).contains("content filters")
         assert user_git_state(repo)? == before && object_files(repo)? == objects
         assert checkpoint_leftovers(repo)?.is_empty()
         assert cli_git(repo, ["for-each-ref", "refs/falq"])? == ""
     }
 }
 
-test "packs and git-lfs objects written in quarantine reach the repository" {
+test "packs and confined git-lfs objects reach the repository, while escaped lfs.storage is refused" {
     provide { std.sys.Host } {
         let td = std.r#test.TempDir.with_prefix("falq-cp-packs")?
         defer { td.close() ?? () }
@@ -291,20 +291,32 @@ test "packs and git-lfs objects written in quarantine reach the repository" {
             big.push("line ${i}\n")
         }
         std.sys.write_text("${repo}/big.txt", big)?
-        // Stands in for git-lfs: stores the content under `lfs.storage` and gives git a pointer.
-        std.sys.write_text("${td.path()}/clean.sh", r#"s="$(git config lfs.storage)/objects/ab/cd"; mkdir -p "$s"; cat > "$s/abcd"; echo pointer"#)?
-        scm_test_git(repo, ["config", "filter.lfs.clean", "sh '${td.path()}/clean.sh'"])?
-        std.sys.write_text("${repo}/.gitattributes", "*.media filter=lfs\n")?
-        std.sys.write_text("${repo}/x.media", "large media\n")?
 
         let cp = capture_vcs_checkpoint(repo, "s", 0u64)?
         assert cli_git(repo, ["cat-file", "blob", "${cp.ref_name}:big.txt"])? == std.sys.Fs.read_text("${repo}/big.txt")?
-        assert cli_git(repo, ["cat-file", "blob", "${cp.ref_name}:x.media"])? == "pointer\n"
-        assert std.sys.Fs.read_text("${repo}/.git/lfs/objects/ab/cd/abcd")? == "large media\n"
         let packs = std.sys.Fs.list("${repo}/.git/objects/pack")?
         assert packs.len() >= 2u64
         scm_test_git(repo, ["fsck", "--strict"])?
         assert checkpoint_leftovers(repo)?.is_empty()
+
+        // publish_lfs accepts default storage under .git/lfs and refuses lfs.storage outside common_dir.
+        let opened = git.open(std.sys.Fs.resolve(repo)?)?
+        let staged_lfs = "${td.path()}/lfs-src/ab/cd"
+        std.sys.Fs.make_dir_all(staged_lfs)?
+        std.sys.write_text("${staged_lfs}/abcd", "large media\n")?
+        publish_lfs(opened, "${td.path()}/lfs-src")?
+        assert std.sys.Fs.read_text("${repo}/.git/lfs/objects/ab/cd/abcd")? == "large media\n"
+
+        let escape_dir = "${td.path()}/escape-lfs"
+        scm_test_git(repo, ["config", "lfs.storage", escape_dir.clone()])?
+        let escaped: Result<(), ScmError> = try {
+            publish_lfs(opened, "${td.path()}/lfs-src") catch {
+                std.sys.IoError { .. } => fail ScmError { op: "checkpoint", message: "io" }
+                ScmError { op, message } => fail ScmError { op: op, message: message }
+            }
+        }
+        assert escaped is .Err(e) && e.message.contains("outside repository common dir")
+        assert !std.sys.Fs.exists(escape_dir)?
     }
 }
 

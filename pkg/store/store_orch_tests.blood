@@ -372,3 +372,42 @@ test "subtree usage adds up a parent, its child and its grandchild, each once" {
         assert st.usage_summary_subtree("p")?.child_count == 3u64
     }
 }
+
+test "fork_thread copies turn_items up to forked_from_turn_id and delete_thread cleans up session_events and durable_turns while preserving usage_events" {
+    provide { std.sys.Host } {
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+        // Verify ext schema is converged automatically in open_memory.
+        let _ = st.db.query("SELECT COUNT(*) FROM entity_marks")?
+        let _ = st.db.query("SELECT COUNT(*) FROM ext_ui_errors")?
+        let _ = st.db.query("SELECT COUNT(*) FROM browser_sessions")?
+
+        st.upsert_thread(thread_at("src", 1i64))?
+        st.append_event(EventRow { id: "ev1", thread_id: "src", author: "user", text: "hi", created_at: 1i64 })?
+        assert st.insert_durable_turn(turn("t1", "src", "op1"))?
+        st.record_usage(usage_of("u-keep", "src", 50i64, 100i64))?
+        let _ = st.append_turn_item(TurnItemRow { id: "i1", thread_id: "src", turn_id: "t1", kind: "tool_call", call_id: "c1", name: "bash", content: "ls", created_at: 1i64 })?
+        let _ = st.append_turn_item(TurnItemRow { id: "i2", thread_id: "src", turn_id: "t1", kind: "tool_result", call_id: "c1", name: "bash", content: "ok", created_at: 2i64 })?
+        let _ = st.append_turn_item(TurnItemRow { id: "i3", thread_id: "src", turn_id: "t2", kind: "assistant", content: "later", created_at: 3i64 })?
+
+        // Fork up to t1 copies only t1's turn_items.
+        assert st.fork_thread(ForkThreadInput { source_id: "src", new_id: "f-t1", forked_from_turn_id: "t1", now_ms: 4i64 })?.is_some()
+        let f_items = st.list_turn_items("f-t1")?
+        assert f_items.len() == 2u64 && f_items[0].name == "bash" && f_items[1].content == "ok"
+
+        // Fork without forked_from_turn_id copies all turn_items.
+        assert st.fork_thread(ForkThreadInput { source_id: "src", new_id: "f-all", now_ms: 5i64 })?.is_some()
+        assert st.list_turn_items("f-all")?.len() == 3u64
+
+        // list_child_threads respects SQL LIMIT.
+        assert st.list_child_threads("src", 1i64)?.len() == 1u64
+        assert st.list_child_threads("src")?.len() == 2u64
+
+        // delete_thread cleans up session_events, durable_turns, turn_items, pending_requests, vcs_checkpoints, but preserves usage_events.
+        st.delete_thread("src")?
+        assert st.list_events("src", 100i64)?.is_empty()
+        assert st.list_turn_items("src")?.is_empty()
+        assert val_int(st.db.query("SELECT COUNT(*) FROM durable_turns WHERE thread_id = 'src'")?.rows[0].vals[0]) == 0i64
+        assert val_int(st.db.query("SELECT COUNT(*) FROM usage_events WHERE thread_id = 'src'")?.rows[0].vals[0]) == 1i64
+    }
+}

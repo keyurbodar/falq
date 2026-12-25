@@ -246,6 +246,8 @@ pub struct TurnRequest {
     pub cohort_id: str = ""
     /// When the parent hears about this work: `settled_only` or `always`.
     pub completion_wake: str = "settled_only"
+    /// Active model's context window in tokens when known (`0` uses model heuristic / default).
+    pub context_length: u64 = 0u64
 }
 
 @derive(Eq, Show)
@@ -600,6 +602,36 @@ priv struct ToolPhaseResult {
     pub diverged: bool
 }
 
+/// Conservative known context window for well-known large-context models, in tokens (`0` if unknown).
+priv fn known_model_context_length(model: str) -> u64 {
+    let parts = model.lower().split("/")
+    let base = parts[parts.len() - 1u64].clone()
+    if base.starts_with("gemini-") {
+        return 1_000_000u64
+    }
+    if base.starts_with("claude-") {
+        return 200_000u64
+    }
+    if base.starts_with("gpt-5") || base.starts_with("gpt-6") || base.starts_with("o3") || base.starts_with("o4-mini") {
+        return 200_000u64
+    }
+    if base.starts_with("deepseek-") {
+        return 128_000u64
+    }
+    0u64
+}
+
+priv fn effective_context_guard(req: TurnRequest) -> ContextGuard {
+    let base = ContextGuard {}
+    let ctx = if req.context_length > 0u64 { req.context_length } else { known_model_context_length(req.model) }
+    let max_tokens = if ctx > 0u64 {
+        std.num.max(base.max_tokens, ctx * 80u64 / 100u64)
+    } else {
+        base.max_tokens
+    }
+    ContextGuard { max_tokens: max_tokens, keep_recent: base.keep_recent }
+}
+
 priv fn run_turn_loop(
     req: TurnRequest,
     workflow_id: str,
@@ -607,7 +639,7 @@ priv fn run_turn_loop(
     retry_pause: (u64, u64) -> bool,
     run_tools: ([ToolCall], ToolPhase) -> ToolPhaseResult,
 ) -> TurnOutcome needs { Llm, EventSink, StepStore, TurnControl } fails { LlmError } {
-    let guard = ContextGuard {}
+    let guard = effective_context_guard(req)
     let transformed = transform_context(history, ContextBudget { max_tokens: guard.max_tokens, keep_recent: guard.keep_recent })
     let msgs: Vec<Message> = Vec.with_capacity(transformed.messages.len() + 4u64)
     for m in transformed.messages {

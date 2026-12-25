@@ -150,24 +150,63 @@ pub struct ScmError {
 priv const GIT_TIMEOUT_NS: u64 = 30_000_000_000u64
 priv const GIT_MAX_LOG: u64 = 500u64
 
+/// Settings that keep git from running what the config of a repository names: hooks, monitors, helpers,
+/// proxies, signers and the submodules' own. The last value of a setting wins, and these come after every file.
+pub const GIT_GUARDS: [str; 27] = [
+    "core.hooksPath=/dev/null",
+    "core.fsmonitor=false",
+    "core.askPass=",
+    "core.pager=cat",
+    "core.attributesFile=/dev/null",
+    "core.alternateRefsCommand=true",
+    "credential.helper=",
+    "diff.external=false",
+    "protocol.ext.allow=never",
+    "protocol.fd.allow=never",
+    "protocol.file.allow=user",
+    "gpg.program=gpg",
+    "gpg.openpgp.program=gpg",
+    "gpg.x509.program=gpgsm",
+    "gpg.ssh.program=ssh-keygen",
+    "gpg.ssh.defaultKeyCommand=",
+    "commit.gpgSign=false",
+    "tag.gpgSign=false",
+    "push.gpgSign=false",
+    "submodule.recurse=false",
+    "fetch.recurseSubmodules=false",
+    "push.recurseSubmodules=no",
+    "gc.auto=0",
+    "gc.recentObjectsHook=",
+    "maintenance.auto=false",
+    "core.editor=false",
+    "sequence.editor=false",
+]
+
+pub const OWN_FILTERS_ERROR: str = "the config of this repository defines content filters, which are programs, so git is not run in it"
+
 /// Execs git with only these variables, so no `FALQ_*` or provider key reaches it or a program it starts.
 /// The API service holds no `Env`, so the child process narrows the environment it inherits.
-/// The script is constant: git's arguments arrive as `"$@"` and are never parsed by the shell.
-priv const GIT_CLEAN_ENV: str = r#"IFS=; set -f; exec env -i ${HOME+HOME=$HOME} ${PATH+PATH=$PATH} ${USER+USER=$USER} ${LOGNAME+LOGNAME=$LOGNAME} ${TERM+TERM=$TERM} ${LANG+LANG=$LANG} ${LC_ALL+LC_ALL=$LC_ALL} ${LC_CTYPE+LC_CTYPE=$LC_CTYPE} ${TMPDIR+TMPDIR=$TMPDIR} GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 git "$@""#
+/// The script is constant: extra `NAME=value` operands and git's arguments arrive as `"$@"` and are never parsed by the shell.
+priv const GIT_CLEAN_ENV: str = r#"IFS=; set -f; exec env -i ${HOME+HOME=$HOME} ${PATH+PATH=$PATH} ${USER+USER=$USER} ${LOGNAME+LOGNAME=$LOGNAME} ${TERM+TERM=$TERM} ${LANG+LANG=$LANG} ${LC_ALL+LC_ALL=$LC_ALL} ${LC_CTYPE+LC_CTYPE=$LC_CTYPE} ${TMPDIR+TMPDIR=$TMPDIR} GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 GIT_PROXY_COMMAND= "$@""#
 
-/// `git -C dir args...` with a clean environment, overriding the hooks, fsmonitor, ssh and external diff
-/// programs a repository's own `.git/config` may name. Its content filters and signing program still run.
-priv fn git_command(dir: str, args: [str]) -> std.sys.Command {
-    let argv: Vec<str> = [
-        "-c", GIT_CLEAN_ENV, "sh",
-        "-C", dir.clone(),
-        "-c", "core.hooksPath=/dev/null",
-        "-c", "core.fsmonitor=false",
-        "-c", "core.sshCommand=false",
-        "-c", "diff.external=false",
-        "-c", "core.quotepath=off",
-        "--no-pager",
-    ]
+/// Builds a hardened `git -C dir args...` command with a clean environment and all 27 [[GIT_GUARDS]].
+priv fn hardened_git_command(dir: str, args: [str], extra_env: [str], allow_ssh: bool, timeout_ns: u64) -> std.sys.Command {
+    let argv: Vec<str> = ["-c", GIT_CLEAN_ENV, "sh"]
+    for v in extra_env {
+        argv.push(v.clone())
+    }
+    argv.push("git")
+    argv.push("-C")
+    argv.push(dir.clone())
+    argv.push("-c")
+    argv.push(if allow_ssh { "core.sshCommand=ssh -oBatchMode=yes" } else { "core.sshCommand=false" })
+    for setting in GIT_GUARDS {
+        argv.push("-c")
+        argv.push(setting.clone())
+    }
+    argv.push("-c")
+    argv.push("core.quotepath=off")
+    argv.push("--no-pager")
     for a in args {
         argv.push(a.clone())
     }
@@ -177,32 +216,90 @@ priv fn git_command(dir: str, args: [str]) -> std.sys.Command {
         cwd: "",
         stdout: .Capture,
         stderr: .Capture,
-        timeout_ns: GIT_TIMEOUT_NS,
+        timeout_ns: timeout_ns,
     }
 }
 
-/// Runs [[git_command]] and returns its stdout, failing with git's stderr on a non-zero exit.
-priv fn run_git(dir: str, op: str, args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process } fails { ScmError } {
+/// Convenience wrapper for tests inspecting the hardened git command directly.
+priv fn git_command(dir: str, args: [str]) -> std.sys.Command {
+    hardened_git_command(dir, args, [], false, GIT_TIMEOUT_NS)
+}
+
+/// Whether `command` is what Git LFS itself sets up as the filter `key`, word for word.
+priv fn is_lfs_filter(key: str, command: str) -> bool {
+    match key {
+        "filter.lfs.clean" => command == "git-lfs clean -- %f"
+        "filter.lfs.smudge" => command == "git-lfs smudge -- %f" || command == "git-lfs smudge --skip -- %f"
+        "filter.lfs.process" => command == "git-lfs filter-process" || command == "git-lfs filter-process --skip"
+        _ => false
+    }
+}
+
+/// Whether the repository's own config (`local` or `worktree` scope) defines a content filter other than
+/// standard Git LFS, or a custom transfer / extension program for Git LFS.
+pub fn has_own_filters(dir: str) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let out = std.sys.Process.run_status(hardened_git_command(
+        dir,
+        ["config", "--includes", "--show-scope", "-z", "--get-regexp", "^(filter\\..*\\.(clean|smudge|process)|lfs\\.(customtransfer|extension)\\..*)$"],
+        [],
+        false,
+        15_000_000_000u64,
+    ))?
+    let found = out.stdout.split("\0")
+    for i in 0u64..found.len() {
+        if i % 2u64 != 0u64 || !(found[i] == "local" || found[i] == "worktree") {
+            continue
+        }
+        if i + 1u64 >= found.len() {
+            return true
+        }
+        let setting = std.text.splitn(found[i + 1u64], "\n", 2u64)
+        if setting.len() != 2u64 || !is_lfs_filter(setting[0], setting[1]) {
+            return true
+        }
+    }
+    false
+}
+
+/// Canonical hardened git subprocess runner: refuses repositories with custom content filters,
+/// strips inherited secrets from the environment, and enforces all 27 [[GIT_GUARDS]].
+pub fn run_hardened_git(
+    dir: str,
+    op: str,
+    args: Vec<str>,
+    extra_env: Vec<str> = [],
+    timeout_ns: u64 = GIT_TIMEOUT_NS,
+    allow_ssh: bool = false,
+) -> str needs { std.sys.Fs, std.sys.Process } fails { ScmError } {
     if dir.is_empty() {
         fail ScmError { op: op.clone(), message: "repository dir is empty" }
     }
     if !(std.sys.Fs.exists(dir) ?? false) {
         fail ScmError { op: op.clone(), message: "repository dir does not exist: ${dir}" }
     }
-    let out = try {
-        std.sys.Process.run_status(git_command(dir, args.view_of()))?
+    let own_filters = try {
+        has_own_filters(dir)?
     } catch {
         std.sys.IoError { .. } => fail ScmError { op: op.clone(), message: "failed to run git (missing binary or timed out)" }
     }
-    let ok = match out.status {
-        .Code { code } => code == 0u8
-        _ => false
+    if own_filters {
+        fail ScmError { op: op.clone(), message: OWN_FILTERS_ERROR.clone() }
     }
-    if ok {
+    let out = try {
+        std.sys.Process.run_status(hardened_git_command(dir, args.view_of(), extra_env.view_of(), allow_ssh, timeout_ns))?
+    } catch {
+        std.sys.IoError { .. } => fail ScmError { op: op.clone(), message: "failed to run git (missing binary or timed out)" }
+    }
+    if out.status is .Code { code: 0u8 } {
         return out.stdout
     }
     let reason = if out.stderr.trim().is_empty() { out.stdout.trim() } else { out.stderr.trim() }
     fail ScmError { op: op.clone(), message: reason }
+}
+
+/// Runs [[run_hardened_git]] with default environment and timeout.
+priv fn run_git(dir: str, op: str, args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process } fails { ScmError } {
+    run_hardened_git(dir, op, args)?
 }
 
 priv fn short_branch(name: str) -> str {
@@ -297,9 +394,35 @@ priv fn render_native_diff(dir: str, staged: bool) -> Option<str> needs { std.sy
     if !staged && has_content_filters(repo, ix)? {
         return .None
     }
+    match render_native_changes(repo, mut objects, changes, !staged, false)? {
+        .Some(res) => .Some(res.patch)
+        .None => .None
+    }
+}
+
+/// Result of rendering a list of tree/index/worktree changes in process.
+priv struct NativePatchResult {
+    pub patch: str
+    pub files: Vec<GitFileStat>
+}
+
+/// Renders `changes` into a unified patch and optional per-file stats in a single pass (one diff per blob).
+/// Returns `.None` when only git renders the change right: renames, mode or type changes, symlinks,
+/// submodules, names git would quote, or CRLF when reading from the worktree.
+priv fn render_native_changes(
+    repo: git.Repo,
+    mut objects: git.object.Store,
+    changes: Vec<git.diff.FileDiff>,
+    read_worktree: bool,
+    with_stats: bool,
+) -> Option<NativePatchResult> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    if changes.is_empty() {
+        return .Some(NativePatchResult { patch: "", files: [] })
+    }
     let added = false
     let deleted = false
     let out = std.bytes.Bytes.new()
+    let files: Vec<GitFileStat> = []
     for c in changes {
         let both = c.old_mode != 0u32 && c.new_mode != 0u32
         if (both && c.old_mode != c.new_mode) || !is_plain_mode(c.old_mode) || !is_plain_mode(c.new_mode) || !is_plain_path(c.path) {
@@ -313,19 +436,50 @@ priv fn render_native_diff(dir: str, staged: bool) -> Option<str> needs { std.sy
         let old: Vec<u8> = if c.old_oid is .Some(oid) { objects.read_blob(oid)? } else { [] }
         let new: Vec<u8> = if c.new_mode == 0u32 {
             []
-        } else if !staged {
+        } else if read_worktree {
             std.sys.Fs.read(std.path.join(repo.root, c.path))?
         } else if c.new_oid is .Some(oid) {
             objects.read_blob(oid)?
         } else {
             []
         }
-        if !staged && std.bytes.find_byte(new.view_of(), 0u64, new.len(), '\r') < new.len() {
+        if read_worktree && std.bytes.find_byte(new.view_of(), 0u64, new.len(), '\r') < new.len() {
             return .None
         }
-        out.push_bytes(git.diff.format_file_patch(c.path, c.old_mode, c.new_mode, c.old_oid, c.new_oid, old.view_of(), new.view_of(), 3u64).view_of())
+        let file_patch = git.diff.format_file_patch(c.path, c.old_mode, c.new_mode, c.old_oid, c.new_oid, old.view_of(), new.view_of(), 3u64)
+        if with_stats {
+            files.push(stat_from_file_patch(c.path, file_patch.view_of()))
+        }
+        out.push_bytes(file_patch.view_of())
     }
-    .Some(std.text.from_utf8_lossy(out.view_of()))
+    .Some(NativePatchResult { patch: std.text.from_utf8_lossy(out.view_of()), files: files })
+}
+
+/// Computes `GitFileStat` in one linear scan over a single-file unified patch without re-diffing the blobs.
+priv fn stat_from_file_patch(path: str, patch: [u8]) -> GitFileStat {
+    let text = std.text.from_utf8_lossy(patch)
+    let additions = 0u64
+    let deletions = 0u64
+    let binary = false
+    let in_hunk = false
+    for line in text.lines() {
+        if !in_hunk {
+            if line.starts_with("@@ ") {
+                in_hunk = true
+            } else if line.starts_with("Binary files ") {
+                binary = true
+            }
+            continue
+        }
+        if line.starts_with("@@ ") {
+            continue
+        } else if line.starts_with("+") {
+            additions += 1u64
+        } else if line.starts_with("-") {
+            deletions += 1u64
+        }
+    }
+    GitFileStat { path: path.clone(), additions: additions, deletions: deletions, binary: binary }
 }
 
 /// Absent, or a regular file.
@@ -405,7 +559,7 @@ pub fn git_commit_all(dir: str, message: str, paths: Vec<str> = []) -> str needs
         }
     }
     let add_args: Vec<str> = ["add", "--all", "--"]
-    let commit_args: Vec<str> = ["commit", "--quiet", "-m", message.clone()]
+    let commit_args: Vec<str> = ["commit", "--quiet", "--no-gpg-sign", "-m", message.clone()]
     if !paths.is_empty() {
         commit_args.push("--")
         for p in paths {
@@ -415,7 +569,7 @@ pub fn git_commit_all(dir: str, message: str, paths: Vec<str> = []) -> str needs
     }
     let _ = run_git(dir, "add", add_args)?
     let _ = run_git(dir, "commit", commit_args)?
-    run_git(dir, "rev-parse", ["rev-parse", "HEAD"])?.trim()
+    resolve_commit_native(dir, "HEAD") ?? run_git(dir, "rev-parse", ["rev-parse", "HEAD"])?.trim()
 }
 
 // ---- untracked files ----
@@ -446,7 +600,14 @@ pub fn git_untracked_patch(dir: str, max_file_bytes: u64 = GIT_MAX_UNTRACKED_BYT
     if paths.is_empty() {
         return ""
     }
-    let root = one_line(run_git(dir, "untracked", ["rev-parse", "--show-toplevel"])?)
+    let opened: Option<str> = try {
+        let r = git.open(dir)?
+        r.root
+    }
+    let root = match opened {
+        .Some(r) if !r.is_empty() => r
+        _ => one_line(run_git(dir, "untracked", ["rev-parse", "--show-toplevel"])?)
+    }
     let out = std.bytes.Bytes.new()
     for path in paths {
         try {
@@ -575,20 +736,47 @@ priv fn is_safe_branch(name: str) -> bool {
     true
 }
 
+/// Resolves `rev` to a full commit hex hash using pure-Blood `pkg/git`, without spawning `git`.
+priv fn resolve_commit_native(dir: str, rev: str) -> Option<str> needs { std.sys.Fs } {
+    let resolved: Option<str> = try {
+        let repo = git.open(dir)?
+        let objects = git.object.Store.open(repo)?
+        let oid = git.rev.rev_parse(repo, mut objects, rev)?
+        let (commit_oid, _) = objects.peel_to_commit(oid)?
+        commit_oid.to_hex()
+    }
+    resolved
+}
+
 /// The full hash of the commit `rev` names.
 priv fn resolve_commit(dir: str, op: str, rev: str) -> str needs { std.sys.Fs, std.sys.Process } fails { ScmError } {
     if !is_safe_revision(rev) {
         fail ScmError { op: op.clone(), message: "refusing unsafe revision: '${rev}'" }
     }
+    if resolve_commit_native(dir, rev) is .Some(oid) {
+        return oid
+    }
     one_line(run_git(dir, op, ["rev-parse", "--verify", "--end-of-options", "${rev}^{commit}"])?)
 }
 
-/// Runs `command` twice, for its patch and for its stats. `revs` must be resolved hashes.
+/// Runs `command` once with `--numstat -z --patch` to collect both per-file stats and the unified patch.
+/// `revs` must be resolved hashes.
 priv fn patch_with_stats(dir: str, op: str, command: Vec<str>, revs: Vec<str>) -> GitDiffReply needs { std.sys.Fs, std.sys.Process } fails { ScmError } {
+    let raw = run_git(dir, op, diff_args(command, ["--numstat", "-z", "--patch"], revs))?
+    if raw.is_empty() {
+        return GitDiffReply { ok: true }
+    }
+    if (try raw.find("\0\0")) is .Ok(sep) {
+        return GitDiffReply {
+            ok: true,
+            patch: raw[sep + 2u64..raw.len()].clone(),
+            files: parse_numstat(raw[0u64..sep].clone()),
+        }
+    }
     GitDiffReply {
         ok: true,
-        patch: run_git(dir, op, diff_args(command, ["--patch"], revs))?,
-        files: parse_numstat(run_git(dir, op, diff_args(command, ["--numstat", "-z"], revs))?),
+        patch: "",
+        files: parse_numstat(raw),
     }
 }
 

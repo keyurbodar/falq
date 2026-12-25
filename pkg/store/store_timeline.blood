@@ -110,34 +110,6 @@ pub fn Store.list_turn_items(
     )?)
 }
 
-/// Every item of a turn, oldest first.
-pub fn Store.list_turn_items_for_turn(mut s: Store, turn_id: str) -> Vec<TurnItemRow> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [sql_text(turn_id)]
-    decode_turn_items(s.db.query_params(
-        "SELECT ${TURN_ITEM_COLUMNS} FROM turn_items WHERE turn_id = ? ORDER BY seq ASC",
-        params.view_of(),
-    )?)
-}
-
-/// Rolls the thread back to the end of `keep_through_turn_id` and answers how many items went. Removes nothing when
-/// the thread has no item of that turn.
-pub fn Store.delete_turn_items_after_turn(mut s: Store, thread_id: str, keep_through_turn_id: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), sql_text(thread_id), sql_text(keep_through_turn_id)]
-    s.db.exec_params(
-        "DELETE FROM turn_items WHERE thread_id = ? AND seq > (SELECT MAX(seq) FROM turn_items WHERE thread_id = ? AND turn_id = ?)",
-        params.view_of(),
-    )?
-}
-
-/// Forgets the items and the pending cards of a thread together.
-pub fn Store.delete_thread_timeline(mut s: Store, thread_id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
-    s.db.transaction_immediate { mut db =>
-        let _ = db.exec_params("DELETE FROM turn_items WHERE thread_id = ?", params.view_of())?
-        let _ = db.exec_params("DELETE FROM pending_requests WHERE thread_id = ?", params.view_of())?
-    }?
-}
-
 priv fn decode_turn_items(rs: bsqlite.RowSet) -> Vec<TurnItemRow> {
     let out: Vec<TurnItemRow> = Vec.with_capacity(rs.rows.len())
     for r in rs.rows {

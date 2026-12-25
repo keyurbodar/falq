@@ -1572,13 +1572,15 @@ priv fn AcpSession.refuse(mut s: AcpSession, req: jsonrpc.Request) {
     }
 }
 
-/// Answers a request of a prompt that has been cancelled. Nothing new may start, but what runs may finish.
+/// Answers a request of a prompt that has been cancelled. Nothing new may start and no state may be
+/// mutated; only read/cleanup methods (`terminal/output`, `terminal/kill`, `terminal/release`, `mcp/disconnect`)
+/// are served.
 priv fn AcpSession.answer_cancelled(mut s: AcpSession, req: jsonrpc.Request, turn: AcpTurnRequest) needs { std.sys.Fs, TurnControl, ApprovalDetails, NodeTunnel, AcpTerminalBridge, AcpMcpRelay } {
     match req.method {
         "session/request_permission" => s.rpc.reply(req.id, ACP_PERMISSION_CANCELLED)
         "elicitation/create" => s.rpc.reply(req.id, ACP_ELICIT_CANCELLED)
-        "terminal/create" => s.rpc.reply_error(req.id, -32000i32, "the turn was cancelled")
-        _ => s.answer(req, turn)
+        "terminal/output" | "terminal/kill" | "terminal/release" | "mcp/disconnect" => s.answer(req, turn)
+        _ => s.rpc.reply_error(req.id, -32000i32, "the turn was cancelled")
     }
 }
 
@@ -2232,14 +2234,67 @@ pub fn AcpSession.start_on(move rpc: StdioRpc, req: AcpTurnRequest, machine_id: 
     s
 }
 
+/// Strips `Authorization` headers (such as per-turn orchestrator JWTs) from `mcp_servers_json`
+/// before hashing so warm ACP sessions can be reused across turns when only the bearer token rotates.
+priv fn acp_strip_auth_headers_json(mcp_servers_json: str) -> str {
+    let .Ok(parsed) = (try std.json.Value.parse(mcp_servers_json)) else {
+        return mcp_servers_json.clone()
+    }
+    if !parsed.is_array() {
+        return mcp_servers_json.clone()
+    }
+    let out: Vec<str> = []
+    for i in 0u64..parsed.len() {
+        let .Some(server) = parsed.at_view(i) else { continue }
+        if server is .Object { keys, values } {
+            let fields: Vec<str> = []
+            for j in 0u64..keys.len() {
+                let k = keys[j].clone()
+                let v = if k == "headers" { acp_headers_without_auth(values[j]) } else { values[j].encode() }
+                fields.push("${std.json.encode<str>(k)}:${v}")
+            }
+            out.push("{${std.text.join(fields, ",")}}")
+        } else {
+            out.push(server.encode())
+        }
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+priv fn acp_headers_without_auth(headers: std.json.Value) -> str {
+    if headers.is_array() {
+        let items: Vec<str> = []
+        for i in 0u64..headers.len() {
+            let .Some(h) = headers.at_view(i) else { continue }
+            if std.text.eq_ignore_ascii_case(acp_field_str(h, "name"), "authorization") {
+                continue
+            }
+            items.push(h.encode())
+        }
+        "[${std.text.join(items, ",")}]"
+    } else if headers is .Object { keys, values } {
+        let fields: Vec<str> = []
+        for j in 0u64..keys.len() {
+            if std.text.eq_ignore_ascii_case(keys[j], "authorization") {
+                continue
+            }
+            fields.push("${std.json.encode<str>(keys[j])}:${values[j].encode()}")
+        }
+        "{${std.text.join(fields, ",")}}"
+    } else {
+        headers.encode()
+    }
+}
+
 priv fn acp_fingerprint(req: AcpTurnRequest, machine_id: str) -> HarnessSessionFingerprint {
+    let normalized_mcp = acp_strip_auth_headers_json(req.mcp_servers_json)
     HarnessSessionFingerprint {
         harness_id: req.harness.clone(),
         cwd: req.launch.cwd.clone(),
         machine_id: machine_id.clone(),
         runtime_mode: req.runtime_mode.clone(),
         interaction_mode: req.interaction_mode.clone(),
-        mcp_servers_hash: store.sha256_hex(std.bytes.of_str(req.mcp_servers_json)),
+        mcp_servers_hash: store.sha256_hex(std.bytes.of_str(normalized_mcp)),
     }
 }
 
@@ -2869,6 +2924,7 @@ priv fn AcpSession.run_prompt(mut s: AcpSession, req: AcpTurnRequest) -> Externa
         if turn.stopping is .Some(why) {
             if now >= turn.grace_end {
                 s.healthy = false
+                s.emit_partial_usage(turn)
                 fail why.clone()
             }
         } else {
@@ -2893,6 +2949,7 @@ priv fn AcpSession.run_prompt(mut s: AcpSession, req: AcpTurnRequest) -> Externa
             .Idle => continue
             .Closed { reason } => {
                 s.healthy = false
+                s.emit_partial_usage(turn)
                 fail turn.stopping ?? LlmError { status: 502u64, message: "acp agent closed: ${reason}" }
             }
             .Message { message } => match message {
@@ -2900,7 +2957,9 @@ priv fn AcpSession.run_prompt(mut s: AcpSession, req: AcpTurnRequest) -> Externa
                     s.on_update(notification.params ?? "{}", mut turn)
                 } else if notification.method == "mcp/message" && AcpMcpRelay.is_enabled() {
                     // A notification has no reply to carry a refusal.
-                    let _ = s.serve_mcp(notification.method, notification.params ?? "{}") ?? ""
+                    if turn.stopping is .None && !turn.steering {
+                        let _ = s.serve_mcp(notification.method, notification.params ?? "{}") ?? ""
+                    }
                 }
                 .Request { request } => if turn.stopping is .Some(_) || turn.steering {
                     s.answer_cancelled(request, req)
@@ -2917,6 +2976,7 @@ priv fn AcpSession.run_prompt(mut s: AcpSession, req: AcpTurnRequest) -> Externa
         quiet_tool.record_activity(heard, heard_wall)
         if std.mem.take(mut turn.ended) is .Some(end) {
             if turn.stopping is .Some(why) {
+                s.emit_partial_usage(turn)
                 fail why.clone()
             }
             turn.usage = turn.usage.plus(turn.live_usage)
@@ -2935,14 +2995,46 @@ priv fn AcpSession.run_prompt(mut s: AcpSession, req: AcpTurnRequest) -> Externa
     }
 }
 
+/// Emits any accumulated usage before returning an error on a failed or cancelled ACP turn.
+priv fn AcpSession.emit_partial_usage(mut s: AcpSession, turn: AcpTurn) needs { EventSink } {
+    let usage = turn.usage.plus(turn.live_usage)
+    let extra = turn.extra.plus(turn.live_extra)
+    usage.cost_micro_usd = std.num.max<i64>(s.cost_micro_usd - (s.cost_base ?? s.cost_micro_usd), 0i64)
+    s.extra_usage = extra
+    if usage.input_tokens > 0i64 || usage.output_tokens > 0i64 || usage.cache_read_tokens > 0i64 || usage.cost_micro_usd > 0i64 || extra.cache_write_tokens > 0i64 || extra.reasoning_tokens > 0i64 {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("session_id", s.session_id)
+        w.field_i64("input_tokens", usage.input_tokens)
+        w.field_i64("output_tokens", usage.output_tokens)
+        w.field_i64("cache_read_tokens", usage.cache_read_tokens)
+        w.field_i64("cache_write_tokens", extra.cache_write_tokens)
+        w.field_i64("reasoning_tokens", extra.reasoning_tokens)
+        w.field_i64("used_tokens", s.used_tokens)
+        w.field_i64("max_tokens", s.max_tokens)
+        w.field_i64("cost_micro_usd", usage.cost_micro_usd)
+        w.field_bool("partial", true)
+        w.end_object()
+        EventSink.emit(.ToolOutputDelta {
+            call_id: "acp:${s.session_id}",
+            name: ACP_EVENT_USAGE.clone(),
+            chunk: w.finish(),
+            is_stderr: false,
+        })
+    }
+}
+
 priv fn AcpSession.finish_turn(mut s: AcpSession, end: AcpPromptEnd, turn: AcpTurn) -> ExternalTurnResult needs { EventSink } fails { LlmError } {
     if end.error is .Some(e) {
+        s.emit_partial_usage(turn)
         fail e.clone()
     }
     if end.stop_reason == "cancelled" {
+        s.emit_partial_usage(turn)
         fail LlmError { status: 499u64, message: "turn cancelled" }
     }
     if end.stop_reason == "refusal" && turn.text.is_empty() {
+        s.emit_partial_usage(turn)
         fail LlmError { status: 500u64, message: "acp agent refused the prompt" }
     }
     let usage = turn.usage

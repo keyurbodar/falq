@@ -292,6 +292,26 @@ pub struct CatalogModel {
     pub completion_price: str = ""
     pub cache_read_price: str = ""
     pub cache_write_price: str = ""
+    pub reasoning_efforts: Vec<str> = []
+}
+
+/// Supported reasoning effort levels for known reasoning-capable models; empty when unsupported or unknown.
+pub fn known_reasoning_efforts(model: str) -> Vec<str> {
+    let k = pricing_key(model)
+    match k {
+        "claude-opus-5-6" | "claude-opus-5-5" | "claude-opus-5" | "claude-opus-4-8" | "claude-opus-4-7" | "claude-opus-4-6"
+        | "claude-sonnet-5-6" | "claude-sonnet-5-5" | "claude-sonnet-5" | "claude-sonnet-4-6"
+        | "claude-fable-5-2" | "claude-fable-5-1" | "claude-fable-5"
+        | "claude-mythos-5-2" | "claude-mythos-5-1" | "claude-mythos-5" => ["low", "medium", "high", "max"]
+        "muse-ember-1.1" | "muse-ember-1"
+        | "deepseek-v4.1-flash" | "deepseek-r1" | "deepseek-reasoner"
+        | "o3" | "o3-mini" | "o3-pro" | "o4-mini" => ["low", "medium", "high"]
+        _ => if k.starts_with("gpt-5") || k.starts_with("gpt-6") || k.starts_with("gemini-3") || k.starts_with("gemini-4") {
+            ["low", "medium", "high"]
+        } else {
+            []
+        }
+    }
 }
 
 priv const MODELS_TIMEOUT_MS: u64 = 8000u64
@@ -367,11 +387,13 @@ pub fn discover_provider_models(provider: str, config: store.ProviderConfig) -> 
                         let id = raw_name.strip_prefix("models/") ?? raw_name
                         if !id.is_empty() {
                             let disp = e.str_or("displayName", "")?
+                            let full_id = "${provider}/${id}"
                             out.push(CatalogModel {
-                                id: "${provider}/${id}",
+                                id: full_id.clone(),
                                 provider: provider.clone(),
                                 display_name: if disp.is_empty() { id } else { disp },
                                 owned_by: "google",
+                                reasoning_efforts: known_reasoning_efforts(full_id),
                             })
                         }
                     }
@@ -397,6 +419,7 @@ pub fn discover_provider_models(provider: str, config: store.ProviderConfig) -> 
                 m.completion_price = pm.completion_price.clone()
                 m.cache_read_price = pm.cache_read_price.clone()
                 m.cache_write_price = pm.cache_write_price.clone()
+                m.reasoning_efforts = known_reasoning_efforts(m.id)
                 out.push(m)
             }
         }

@@ -34,7 +34,7 @@ fn wt_failed(r: Result<ManagedWorktreeInfo, ToolError>, reason: str) -> bool {
     r is .Err(e) && e.message.contains(reason)
 }
 
-fn wt_count(repo: str) -> u64 needs { std.sys.Process } fails { ToolError } {
+fn wt_count(repo: str) -> u64 needs { std.sys.Fs, std.sys.Process } fails { ToolError } {
     list_worktree_entries(repo)?.len()
 }
 

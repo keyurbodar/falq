@@ -1,0 +1,124 @@
+/// Tests for guest share links and guest message moderation storage.
+namespace store
+
+test "guest shares create, lookup by token hash, list, and revoke" {
+    provide { std.sys.Host } {
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+
+        let s1 = GuestShareRow {
+            token_hash: "hash-a",
+            share_id: "share-1",
+            thread_id: "t1",
+            label: "Design review",
+            allow_comments: true,
+            created_at_ms: 1000i64,
+            expires_at_ms: 5000i64,
+            revoked: false,
+        }
+        let s2 = GuestShareRow {
+            token_hash: "hash-b",
+            share_id: "share-2",
+            thread_id: "t1",
+            label: "Read-only",
+            allow_comments: false,
+            created_at_ms: 2000i64,
+            expires_at_ms: 0i64,
+            revoked: false,
+        }
+        let s3 = GuestShareRow {
+            token_hash: "hash-c",
+            share_id: "share-3",
+            thread_id: "t2",
+            label: "Other thread",
+            allow_comments: true,
+            created_at_ms: 3000i64,
+            expires_at_ms: 0i64,
+            revoked: false,
+        }
+        st.create_guest_share(s1)?
+        st.create_guest_share(s2)?
+        st.create_guest_share(s3)?
+
+        assert st.get_guest_share_by_token_hash("hash-a")? == .Some(s1.clone())
+        assert st.get_guest_share_by_token_hash("missing")? == .None
+
+        let t1_shares = st.list_guest_shares("t1")?
+        assert t1_shares == [s2.clone(), s1.clone()]
+
+        let all_shares = st.list_guest_shares()?
+        assert all_shares.len() == 3u64
+        assert all_shares[0].share_id == "share-3"
+
+        assert st.revoke_guest_share("share-1")?
+        assert !st.revoke_guest_share("share-1")?
+        assert !st.revoke_guest_share("unknown")?
+
+        let revoked_row = st.get_guest_share_by_token_hash("hash-a")?
+        assert revoked_row is .Some(r) && r.revoked
+    }
+}
+
+test "guest messages add, list by thread and status, update status, and cascade on delete_thread" {
+    provide { std.sys.Host } {
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+
+        st.create_guest_share(GuestShareRow {
+            token_hash: "hash-1",
+            share_id: "share-1",
+            thread_id: "t1",
+            created_at_ms: 100i64,
+        })?
+
+        let m1 = GuestMessageRow {
+            id: "gm-1",
+            share_id: "share-1",
+            thread_id: "t1",
+            author_name: "Alice",
+            content: "Looks great!",
+            status: "pending",
+            created_at_ms: 1000i64,
+        }
+        let m2 = GuestMessageRow {
+            id: "gm-2",
+            share_id: "share-1",
+            thread_id: "t1",
+            author_name: "Bob",
+            content: "Can we check edge case?",
+            status: "",
+            created_at_ms: 2000i64,
+        }
+        let m3 = GuestMessageRow {
+            id: "gm-3",
+            share_id: "share-2",
+            thread_id: "t2",
+            author_name: "Carol",
+            content: "Other thread comment",
+            status: "pending",
+            created_at_ms: 1500i64,
+        }
+        st.add_guest_message(m1)?
+        st.add_guest_message(m2)?
+        st.add_guest_message(m3)?
+
+        let t1_msgs = st.list_guest_messages("t1")?
+        assert t1_msgs.len() == 2u64
+        assert t1_msgs[0] == m1
+        assert t1_msgs[1].id == "gm-2" && t1_msgs[1].status == "pending"
+
+        assert st.update_guest_message_status("gm-1", "approved")?
+        assert !st.update_guest_message_status("missing", "approved")?
+
+        let pending = st.list_guest_messages("t1", "pending")?
+        assert pending.len() == 1u64 && pending[0].id == "gm-2"
+
+        let approved = st.list_guest_messages("t1", "approved")?
+        assert approved.len() == 1u64 && approved[0].id == "gm-1"
+
+        st.delete_thread("t1")?
+        assert st.list_guest_shares("t1")?.is_empty()
+        assert st.list_guest_messages("t1")?.is_empty()
+        assert st.list_guest_messages("t2")?.len() == 1u64
+    }
+}

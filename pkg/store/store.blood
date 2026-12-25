@@ -18,19 +18,46 @@ priv fn new_thread_cache() -> cache.Cache<str, ThreadRow> fails { cache.Error } 
     })?
 }
 
+/// Executes a PRAGMA or maintenance statement that may be unsupported on this engine or DB mode.
+/// Returns `true` if applied, `false` if `bsqlite.Error.Unsupported`; propagates all other errors.
+priv fn exec_optional_pragma(mut db: bsqlite.Database, sql: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    try {
+        let _ = db.exec(sql)?
+        true
+    } catch {
+        bsqlite.Error.Unsupported => false
+        _ => ?
+    }
+}
+
+priv fn apply_db_pragmas(mut db: bsqlite.Database, is_file: bool, read_only: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.set_busy_timeout(std.time.millis(5000i64))
+    let _ = db.exec("PRAGMA busy_timeout=5000")?
+    let _ = db.exec("PRAGMA synchronous=NORMAL")?
+    let _ = db.exec("PRAGMA cache_size=-32000")?
+    let _ = db.exec("PRAGMA wal_autocheckpoint=1000")?
+    let _ = exec_optional_pragma(mut db, "PRAGMA temp_store=MEMORY")?
+    if is_file {
+        let _ = db.exec("PRAGMA mmap_size=268435456")?
+        if !read_only {
+            let _ = db.exec("PRAGMA journal_mode=WAL")?
+            let _ = exec_optional_pragma(mut db, "PRAGMA auto_vacuum=INCREMENTAL")?
+        }
+    }
+}
+
 pub fn Store.open(path: str) -> Store needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error, cache.Error } {
     let db = bsqlite.Database.open_rw(path)?
     errdefer bsqlite.Database.close(move db)
     db.set_clock_wall_ns(std.sys.Clock.wall().ns)
-    db.set_busy_timeout(std.time.millis(5000i64))
-    let _ = db.exec("PRAGMA journal_mode=WAL")?
-    let _ = db.exec("PRAGMA synchronous=NORMAL")?
+    apply_db_pragmas(mut db, true, false)?
     apply_schema(mut db)?
     converge_web_schema(mut db)?
     converge_v25_schema(mut db)?
     converge_orch_schema(mut db)?
     converge_timeline_schema(mut db)?
     converge_ext_schema(mut db)?
+    converge_guest_share_schema(mut db)?
     let tc = new_thread_cache()?
     Store { db: move db, thread_cache: move tc }
 }
@@ -39,12 +66,14 @@ pub fn Store.open_memory() -> Store needs { std.sys.Clock, std.sys.Fs } fails { 
     let db = bsqlite.Database.open_memory_rw()?
     errdefer bsqlite.Database.close(move db)
     db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    apply_db_pragmas(mut db, false, false)?
     apply_schema(mut db)?
     converge_web_schema(mut db)?
     converge_v25_schema(mut db)?
     converge_orch_schema(mut db)?
     converge_timeline_schema(mut db)?
     converge_ext_schema(mut db)?
+    converge_guest_share_schema(mut db)?
     let tc = new_thread_cache()?
     Store { db: move db, thread_cache: move tc }
 }
@@ -219,6 +248,8 @@ pub fn Store.delete_thread(mut s: Store, id: str) needs { std.sys.Fs } fails { b
         let _ = db.exec_params("DELETE FROM vcs_checkpoints WHERE thread_id = ?", params.view_of())?
         let _ = db.exec_params("DELETE FROM held_queues WHERE thread_id = ?", params.view_of())?
         let _ = db.exec_params("DELETE FROM approval_grants WHERE thread_id = ?", params.view_of())?
+        let _ = db.exec_params("DELETE FROM guest_messages WHERE thread_id = ?", params.view_of())?
+        let _ = db.exec_params("DELETE FROM guest_shares WHERE thread_id = ?", params.view_of())?
         let _ = db.exec_params("DELETE FROM threads WHERE id = ?", params.view_of())?
     }?
     let _ = s.thread_cache.remove(id.clone())

@@ -342,6 +342,27 @@ describe("reading a thread ahead of its subscription", () => {
     }).pipe(Effect.scoped, Effect.provide(driverLayer(server)));
   });
 
+  it.live("recovers from stale-thread 404 or null snapshot by removing it from the store", () => {
+    const server = serveSnapshots(new FalqTestServer());
+    server.on("GET /api/v1/threads/t1/snapshot", () => ({
+      thread: null,
+      items: [],
+      has_more: false,
+      oldest_seq: 0,
+      pending_turns: [],
+      pending_requests: [],
+      queue: { items: [], held: false },
+      todos: [],
+      context_tokens: 0,
+      attachments: [],
+      recent_turn_files: [],
+    }));
+    return Effect.gen(function* () {
+      const { prepared } = yield* connect;
+      expect(yield* load(prepared, T1)).toEqual({ _tag: "missing" });
+    }).pipe(Effect.scoped, Effect.provide(driverLayer(server)));
+  });
+
   it.live("reads the thread on its own without a session", () => {
     const server = serveSnapshots(new FalqTestServer());
     server.key = "secret";

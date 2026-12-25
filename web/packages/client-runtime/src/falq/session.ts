@@ -266,6 +266,7 @@ function followThreads(context: {
     const tail = yield* readTail(threadId);
     if (tail !== null) {
       if (tail.snapshot.thread == null) {
+        store.removeThread(threadId);
         return yield* falqRejection(`Falq has no thread '${threadId}'.`);
       }
       yield* readAttachments(
@@ -371,8 +372,12 @@ function followThreads(context: {
         ).pipe(
           Effect.catch((error) =>
             Effect.sync(() => {
-              // Its history is unknown now, so the next try starts over.
-              store.dropModel(threadId);
+              if (error.status === 404) {
+                store.removeThread(threadId);
+              } else {
+                // Its history is unknown now, so the next try starts over.
+                store.dropModel(threadId);
+              }
               Deferred.doneUnsafe(ready, Effect.fail(error));
             }),
           ),
@@ -449,15 +454,26 @@ function followThreads(context: {
   const open = Effect.fnUntraced(function* (threadId: string) {
     if (store.thread(threadId) === undefined) {
       // The bootstrap lists only the latest threads.
-      const { found, thread } = yield* client.thread(threadId);
-      if (!found || thread == null) return false;
-      store.setThread(thread);
+      const reply = yield* client.thread(threadId).pipe(
+        Effect.catchIf(
+          (error) => error.status === 404,
+          () => Effect.succeed({ found: false, thread: null, events: [] }),
+        ),
+      );
+      if (!reply.found || reply.thread == null) return false;
+      store.setThread(reply.thread);
     }
     const model = store.openModel(threadId);
     if (model === undefined) return false;
     const current = followed.get(threadId);
     const { ready, complete } = current?.model === model ? current : follow(threadId, model);
-    yield* Deferred.await(ready);
+    yield* Deferred.await(ready).pipe(
+      Effect.catchIf(
+        (error) => error.status === 404 || store.thread(threadId) === undefined,
+        () => Effect.void,
+      ),
+    );
+    if (store.thread(threadId) === undefined) return false;
     complete();
     return true;
   });

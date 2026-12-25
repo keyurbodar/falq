@@ -589,24 +589,57 @@ const forkThread = Effect.fnUntraced(function* (
   if (store.thread(targetThreadId) !== undefined) return;
   const sideChat = command.sideChat === true;
   const turnId = turnAt(command.sourcePoint);
-  const { thread } = yield* client.forkThread(sourceThreadId, {
-    new_id: targetThreadId,
-    ...(title === undefined ? {} : { title }),
-    side_chat: sideChat,
-    ...(turnId === undefined ? {} : { up_to_turn_id: turnId }),
-  });
+  const lineage = {
+    thread_id: targetThreadId,
+    parent_thread_id: sourceThreadId,
+    root_thread_id: store.lineage(sourceThreadId)?.root_thread_id || sourceThreadId,
+    relationship: "fork",
+    is_side_chat: sideChat,
+    forked_from_turn_id: turnId ?? "",
+  };
+  const source = store.thread(sourceThreadId);
+  const optimistic = source !== undefined;
+  if (optimistic) {
+    const nowMs = store.now();
+    // Seed lineage, thread row, and copied parent turns immediately so the pane opens at 0 ms.
+    store.setLineage([lineage]);
+    store.setThread({
+      ...source,
+      id: targetThreadId,
+      title: title !== undefined && title.trim() !== "" ? title.trim() : source.title,
+      created_at: nowMs,
+      updated_at: nowMs,
+      pinned: false,
+      archived: false,
+      settled: false,
+      snoozed_until_ms: 0,
+      unread: false,
+    });
+    const sourceModel = store.model(sourceThreadId);
+    if (sourceModel?.loaded) {
+      const parentTurns = sourceModel.turns;
+      const cutIndex =
+        turnId === undefined ? -1 : parentTurns.findIndex((candidate) => candidate.id === turnId);
+      const copied = cutIndex >= 0 ? parentTurns.slice(0, cutIndex + 1) : parentTurns;
+      store.openModel(targetThreadId)?.seedForkTurns(copied);
+    }
+  }
+  const { thread } = yield* client
+    .forkThread(sourceThreadId, {
+      new_id: targetThreadId,
+      ...(title === undefined ? {} : { title }),
+      side_chat: sideChat,
+      ...(turnId === undefined ? {} : { up_to_turn_id: turnId }),
+    })
+    .pipe(
+      Effect.tapError(() =>
+        Effect.sync(() => {
+          if (optimistic) store.removeThread(targetThreadId);
+        }),
+      ),
+    );
   if (thread == null) return;
-  // Before the thread shows, so that it never shows as one of its own.
-  store.setLineage([
-    {
-      thread_id: targetThreadId,
-      parent_thread_id: sourceThreadId,
-      root_thread_id: store.lineage(sourceThreadId)?.root_thread_id || sourceThreadId,
-      relationship: "fork",
-      is_side_chat: sideChat,
-      forked_from_turn_id: turnId ?? "",
-    },
-  ]);
+  if (!optimistic) store.setLineage([lineage]);
   store.setThread(thread);
 });
 

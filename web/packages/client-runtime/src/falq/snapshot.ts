@@ -216,12 +216,20 @@ export const readFalqThread = Effect.fnUntraced(function* (
   const isKnown = known !== undefined && known.epoch !== "";
   const [tail, bootstrap] = yield* Effect.all(
     [
-      readFalqThreadTail(client, store, threadId, new Set()),
+      readFalqThreadTail(client, store, threadId, new Set()).pipe(
+        Effect.catchIf(
+          (error) => error._tag === "FalqRequestError" && error.status === 404,
+          () => Effect.succeed(null),
+        ),
+      ),
       isKnown ? Effect.succeed(null) : client.bootstrap,
     ],
     { concurrency: 2 },
   );
-  if (tail.snapshot.thread == null) return null;
+  if (tail === null || tail.snapshot.thread == null) {
+    known?.removeThread(threadId);
+    return null;
+  }
   if (bootstrap !== null) store.applyBootstrap(bootstrap, []);
   else for (const project of known?.projects() ?? []) store.setProject(project);
   store.setThread(tail.snapshot.thread);

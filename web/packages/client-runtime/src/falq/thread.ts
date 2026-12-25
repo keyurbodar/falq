@@ -3,6 +3,7 @@ import {
   CheckpointId,
   CheckpointRef,
   CheckpointScopeId,
+  ContextHandoffId,
   EventId,
   MessageId,
   NodeId,
@@ -12,17 +13,20 @@ import {
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type {
   OrchestrationV2AppThread,
   OrchestrationV2Checkpoint,
   OrchestrationV2CheckpointFileSummary,
   OrchestrationV2CheckpointScope,
+  OrchestrationV2ContextHandoff,
   OrchestrationV2ConversationMessage,
   OrchestrationV2DomainEvent,
   OrchestrationV2FileSearchResult,
   OrchestrationV2PlanArtifact,
   OrchestrationV2ProjectedTurnItem,
   OrchestrationV2ProviderSession,
+  OrchestrationV2ProviderThread,
   OrchestrationV2ProviderTurn,
   OrchestrationV2Run,
   OrchestrationV2RuntimeRequest,
@@ -32,6 +36,7 @@ import type {
   OrchestrationV2TurnItem,
   OrchestrationV2UserInputQuestion,
 } from "@t3tools/contracts/orchestrationV2";
+import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
 import type { ProviderRequestKind } from "@t3tools/contracts/providerPolicy";
 import * as DateTime from "effect/DateTime";
@@ -40,6 +45,7 @@ import * as Schema from "effect/Schema";
 import {
   at,
   driverOf,
+  FALQ_REASONING_OPTION,
   type FalqThreadActivity,
   falqModelSelection,
   falqProviderThreadId,
@@ -80,7 +86,16 @@ import {
 /** Room for every part of one turn, so later turns always sort after it. */
 const ORDINALS_PER_TURN = 100_000;
 
-const SESSION_CAPABILITIES: OrchestrationV2ProviderSession["capabilities"] = {
+/** Drivers that support mid-turn active steering (others queue follow-ups cleanly). */
+const ACTIVE_STEERING_DRIVERS: ReadonlySet<string> = new Set([
+  "adk",
+  "pi",
+  "antigravity",
+  "opencode",
+  "codex",
+]);
+
+const BASE_SESSION_CAPABILITIES: OrchestrationV2ProviderSession["capabilities"] = {
   sessions: {
     supportsMultipleProviderThreadsPerSession: false,
     supportsModelSwitchInSession: true,
@@ -173,6 +188,20 @@ const SESSION_CAPABILITIES: OrchestrationV2ProviderSession["capabilities"] = {
   },
   runtimePolicy: { enforcement: "client-boundary" },
 };
+
+export function sessionCapabilitiesFor(
+  driver: ProviderDriverKind,
+): OrchestrationV2ProviderSession["capabilities"] {
+  const supportsActiveSteering = ACTIVE_STEERING_DRIVERS.has(String(driver));
+  return {
+    ...BASE_SESSION_CAPABILITIES,
+    turns: {
+      ...BASE_SESSION_CAPABILITIES.turns,
+      supportsActiveSteering,
+      supportsQueuedMessages: true,
+    },
+  };
+}
 
 const nonEmpty = (text: string, fallback: string) => (text.trim() === "" ? fallback : text.trim());
 
@@ -336,19 +365,46 @@ const partId = (turn: FalqTurnState, index: number) => `${turn.id}:${index}`;
 const optionalAt = (atMs: number | null) => (atMs === null ? null : at(atMs));
 const scopeId = (threadId: string) => CheckpointScopeId.make(`falq:${threadId}`);
 const checkpointId = (turn: FalqTurnState) => CheckpointId.make(turn.id);
-/** Falq runs a turn once, so the turn is its own only attempt. */
+/** Falq runs a turn once, so every started turn is its own attempt. */
 const attemptId = (turn: FalqTurnState) =>
-  isOpenRun(turn.status) && turn.status !== "queued" ? RunAttemptId.make(turn.id) : null;
+  turn.status === "queued" ? null : RunAttemptId.make(turn.id);
 const hasFiles = (turn: FalqTurnState) => turn.files !== null && turn.files.length > 0;
+const hasCheckpoint = (turn: FalqTurnState) => hasFiles(turn) || turn.completedAtMs !== null;
 
-function runOf({ thread }: ThreadContext, turn: FalqTurnState): OrchestrationV2Run {
+function turnModelSelection(context: ThreadContext, turn: FalqTurnState): ModelSelection {
+  if (turn.harness === null && turn.model === null && turn.reasoningEffort === null) {
+    return context.thread.modelSelection;
+  }
+  const base = falqModelSelection(
+    turn.harness ?? String(context.thread.providerInstanceId),
+    turn.model ?? context.thread.modelSelection.model,
+  );
+  if (turn.reasoningEffort === null) return base;
+  return {
+    ...base,
+    options: [{ id: FALQ_REASONING_OPTION, value: turn.reasoningEffort }],
+  };
+}
+
+function handoffPartOf(
+  turn: FalqTurnState,
+): Extract<FalqTurnPart, { readonly kind: "handoff" }> | undefined {
+  return turn.parts.find(
+    (part): part is Extract<FalqTurnPart, { readonly kind: "handoff" }> => part.kind === "handoff",
+  );
+}
+
+function runOf(context: ThreadContext, turn: FalqTurnState): OrchestrationV2Run {
+  const { thread } = context;
+  const selection = turnModelSelection(context, turn);
+  const handoff = handoffPartOf(turn);
   return {
     id: falqRunId(turn.id),
     threadId: thread.id,
     ordinal: turn.ordinal,
-    providerInstanceId: thread.providerInstanceId,
-    modelSelection: thread.modelSelection,
-    providerThreadId: null,
+    providerInstanceId: selection.instanceId,
+    modelSelection: selection,
+    providerThreadId: falqProviderThreadId(thread.id),
     userMessageId: MessageId.make(turn.prompt?.messageId ?? `${turn.id}:u`),
     rootNodeId: null,
     activeAttemptId: attemptId(turn),
@@ -356,8 +412,39 @@ function runOf({ thread }: ThreadContext, turn: FalqTurnState): OrchestrationV2R
     requestedAt: at(turn.startedAtMs),
     startedAt: turn.status === "queued" ? null : at(turn.startedAtMs),
     completedAt: optionalAt(turn.completedAtMs),
-    checkpointId: hasFiles(turn) ? checkpointId(turn) : null,
-    contextHandoffId: null,
+    checkpointId: hasCheckpoint(turn) ? checkpointId(turn) : null,
+    contextHandoffId: handoff === undefined ? null : ContextHandoffId.make(handoff.id),
+  };
+}
+
+function providerThreadOf(
+  { thread }: ThreadContext,
+  turns: ReadonlyArray<FalqTurnState>,
+  handoffs: ReadonlyArray<OrchestrationV2ContextHandoff>,
+): OrchestrationV2ProviderThread {
+  const active = turns.some((turn) => isOpenRun(turn.status) && turn.status !== "queued");
+  const first = turns[0];
+  const last = turns.at(-1);
+  return {
+    id: falqProviderThreadId(thread.id),
+    driver: driverOf(thread.providerInstanceId),
+    providerInstanceId: thread.providerInstanceId,
+    providerSessionId: falqSessionId(thread.id),
+    appThreadId: thread.id,
+    ownerNodeId: null,
+    nativeThreadRef: null,
+    nativeConversationHeadRef: null,
+    status: active ? "active" : "idle",
+    firstRunOrdinal: first === undefined ? null : first.ordinal,
+    lastRunOrdinal: last === undefined ? null : last.ordinal,
+    handoffIds: handoffs.map((handoff) => handoff.id),
+    forkedFrom: null,
+    pendingBackgroundTasks: [],
+    contextUsage: null,
+    nativeMetadata: null,
+    goal: null,
+    createdAt: thread.createdAt,
+    updatedAt: thread.updatedAt,
   };
 }
 
@@ -465,6 +552,21 @@ export interface FalqSubagentState {
   readonly result: string;
   readonly startedAtMs: number;
   readonly completedAtMs: number | null;
+  readonly harness: string;
+  readonly model: string;
+  readonly title: string;
+}
+
+function subagentTurnOf(
+  task: FalqSubagentState,
+  turns: ReadonlyArray<FalqTurnState>,
+): FalqTurnState | undefined {
+  // The call that delegated it answered with its id.
+  return (
+    turns.findLast(({ parts }) =>
+      parts.some((part) => part.kind === "tool" && part.output.includes(task.id)),
+    ) ?? turns.findLast((candidate) => candidate.startedAtMs <= task.startedAtMs)
+  );
 }
 
 function subagentOf(
@@ -472,10 +574,16 @@ function subagentOf(
   task: FalqSubagentState,
   turns: ReadonlyArray<FalqTurnState>,
 ): OrchestrationV2Subagent {
-  // The call that delegated it answered with its id.
-  const turn = turns.findLast(({ parts }) =>
-    parts.some((part) => part.kind === "tool" && part.output.includes(task.id)),
-  );
+  const turn = subagentTurnOf(task, turns);
+  const childHarness = task.harness.trim();
+  const childModel = task.model.trim();
+  const childTitle = task.title.trim();
+  const childSelection =
+    childHarness === "" && childModel === ""
+      ? null
+      : falqModelSelection(childHarness || String(thread.providerInstanceId), childModel);
+  const providerInstanceId = childSelection?.instanceId ?? thread.providerInstanceId;
+  const driver = driverOf(childHarness || String(providerInstanceId));
   return {
     id: NodeId.make(task.id),
     threadId: thread.id,
@@ -483,14 +591,15 @@ function subagentOf(
     parentNodeId: turn === undefined ? NodeId.make(`falq:${thread.id}`) : nodeId(turn),
     origin: "app_owned",
     createdBy: "agent",
-    driver: driverOf(thread.providerInstanceId),
-    providerInstanceId: thread.providerInstanceId,
+    driver,
+    providerInstanceId,
     providerThreadId: null,
     childThreadId: ThreadId.make(task.id),
     nativeTaskRef: null,
     prompt: task.prompt,
-    title: null,
-    model: null,
+    title: childTitle === "" ? null : childTitle,
+    model: childModel === "" ? null : childModel,
+    ...(childSelection === null ? {} : { modelSelection: childSelection }),
     status: task.status,
     ...(task.progress === "" ? {} : { progress: task.progress }),
     result: task.result === "" ? null : task.result,
@@ -500,19 +609,69 @@ function subagentOf(
   };
 }
 
+function subagentTurnItem(
+  context: ThreadContext,
+  task: FalqSubagentState,
+  subagent: OrchestrationV2Subagent,
+  turns: ReadonlyArray<FalqTurnState>,
+  index: number,
+): OrchestrationV2TurnItem {
+  const turn = subagentTurnOf(task, turns);
+  const base =
+    turn !== undefined
+      ? itemBase(
+          context,
+          turn,
+          `${turn.id}:subagent:${task.id}`,
+          turn.parts.length + 1 + index,
+          task.startedAtMs,
+        )
+      : {
+          id: TurnItemId.make(`falq:${context.thread.id}:subagent:${task.id}`),
+          threadId: context.thread.id,
+          runId: null,
+          nodeId: null,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: index + 1,
+          title: null,
+          startedAt: at(task.startedAtMs),
+          updatedAt: at(task.completedAtMs ?? task.startedAtMs),
+        };
+  return {
+    ...base,
+    type: "subagent",
+    status: task.status,
+    completedAt: optionalAt(task.completedAtMs),
+    updatedAt: at(task.completedAtMs ?? task.startedAtMs),
+    title: subagent.title,
+    subagentId: subagent.id,
+    origin: subagent.origin,
+    driver: subagent.driver,
+    providerInstanceId: subagent.providerInstanceId,
+    childThreadId: subagent.childThreadId,
+    prompt: subagent.prompt,
+    ...(subagent.progress === undefined ? {} : { progress: subagent.progress }),
+    result: subagent.result,
+  };
+}
+
 function sessionOf(
   { thread, cwd }: ThreadContext,
   turns: ReadonlyArray<FalqTurnState>,
 ): OrchestrationV2ProviderSession {
   const active = turns.find((turn) => isOpenRun(turn.status) && turn.status !== "queued");
+  const driver = driverOf(thread.providerInstanceId);
   return {
     id: falqSessionId(thread.id),
-    driver: driverOf(thread.providerInstanceId),
+    driver,
     providerInstanceId: thread.providerInstanceId,
     status: active === undefined ? "ready" : active.status === "waiting" ? "waiting" : "running",
     cwd: nonEmpty(cwd, "."),
     model: thread.modelSelection.model,
-    capabilities: SESSION_CAPABILITIES,
+    capabilities: sessionCapabilitiesFor(driver),
     extensionStatuses: [],
     createdAt: thread.createdAt,
     updatedAt: thread.updatedAt,
@@ -588,6 +747,7 @@ interface PartEntities {
   readonly item: OrchestrationV2TurnItem | null;
   readonly message?: OrchestrationV2ConversationMessage;
   readonly request?: OrchestrationV2RuntimeRequest;
+  readonly handoff?: OrchestrationV2ContextHandoff;
 }
 
 const REQUEST_ITEM_STATUS = {
@@ -694,12 +854,13 @@ function partEntities(
   turn: FalqTurnState,
   part: FalqTurnPart,
   index: number,
+  offset = index + 1,
 ): PartEntities {
   const id = partId(turn, index);
-  const base = itemBase(context, turn, id, index + 1, part.atMs);
+  const base = itemBase(context, turn, id, offset, part.atMs);
   switch (part.kind) {
     case "steer":
-      return promptEntities(context, turn, part.prompt, index + 1, "steer");
+      return promptEntities(context, turn, part.prompt, offset, "steer");
     case "text": {
       const messageId = MessageId.make(id);
       return {
@@ -797,6 +958,60 @@ function partEntities(
           secretStatus: part.state === "resolved" ? "saved" : part.state,
         },
       };
+    case "handoff": {
+      const fromSelection = falqModelSelection(
+        part.fromHarness || String(context.thread.providerInstanceId),
+        part.fromModel,
+      );
+      const toSelection = falqModelSelection(
+        part.toHarness || String(turnModelSelection(context, turn).instanceId),
+        part.toModel,
+      );
+      const contextHandoffId = ContextHandoffId.make(part.id);
+      const fromProviderThreadId = falqProviderThreadId(
+        `${context.thread.id}:${fromSelection.instanceId}`,
+      );
+      const toProviderThreadId = falqProviderThreadId(context.thread.id);
+      const handoff: OrchestrationV2ContextHandoff = {
+        id: contextHandoffId,
+        threadId: context.thread.id,
+        targetRunId: falqRunId(turn.id),
+        fromProviderThreadIds: [fromProviderThreadId],
+        toProviderThreadId,
+        coveredRunOrdinals: { from: 1, to: Math.max(1, turn.ordinal) },
+        strategy: "full_thread_summary",
+        status:
+          part.status === "failed" ? "failed" : part.status === "pending" ? "pending" : "ready",
+        summaryMessageId: null,
+        summaryText: part.summary,
+        createdByProviderInstanceId: toSelection.instanceId,
+        createdAt: at(part.atMs),
+        updatedAt: at(part.atMs),
+      };
+      return {
+        handoff,
+        item: {
+          ...base,
+          type: "handoff",
+          status:
+            part.status === "failed"
+              ? "failed"
+              : part.status === "pending"
+                ? "running"
+                : "completed",
+          completedAt: part.status === "pending" ? null : at(part.atMs),
+          contextHandoffId,
+          fromProviderThreadIds: [fromProviderThreadId],
+          toProviderThreadId,
+          fromProviderInstanceIds: [fromSelection.instanceId],
+          toProviderInstanceId: toSelection.instanceId,
+          fromModelSelections: [fromSelection],
+          toModel: toSelection.model,
+          strategy: "full_thread_summary",
+          ...(part.summary === "" ? {} : { summary: part.summary }),
+        },
+      };
+    }
   }
 }
 
@@ -843,18 +1058,33 @@ function checkpointOf({ thread }: ThreadContext, turn: FalqTurnState): Orchestra
     ordinalWithinScope: turn.ordinal,
     appRunOrdinal: turn.ordinal,
     ref: CheckpointRef.make(turn.id),
+    ...(hasFiles(turn) ? {} : { conversationOnly: true as const }),
     status: "ready",
     files: turn.files ?? [],
     capturedAt: at(turn.completedAtMs ?? turn.startedAtMs),
   };
 }
 
+function leadingHandoffCount(turn: FalqTurnState): number {
+  let count = 0;
+  while (count < turn.parts.length && turn.parts[count]?.kind === "handoff") count++;
+  return count;
+}
+
 function turnEntities(context: ThreadContext, turn: FalqTurnState): ReadonlyArray<PartEntities> {
   const intent = turn.status === "queued" ? "queued_turn" : "turn_start";
   const error = errorItem(context, turn);
+  const leading = leadingHandoffCount(turn);
   return [
-    ...(turn.prompt === null ? [] : [promptEntities(context, turn, turn.prompt, 0, intent)]),
-    ...turn.parts.map((part, index) => partEntities(context, turn, part, index)),
+    ...turn.parts
+      .slice(0, leading)
+      .map((part, index) => partEntities(context, turn, part, index, index)),
+    ...(turn.prompt === null ? [] : [promptEntities(context, turn, turn.prompt, leading, intent)]),
+    ...turn.parts
+      .slice(leading)
+      .map((part, offset) =>
+        partEntities(context, turn, part, leading + offset, leading + 1 + offset),
+      ),
     ...(error === null ? [] : [{ item: error }]),
   ];
 }
@@ -1076,6 +1306,9 @@ export class FalqThreadModel {
             files: old.files,
             usage: turn.usage ?? old.usage,
             context: turn.context ?? old.context,
+            harness: turn.harness ?? old.harness,
+            model: turn.model ?? old.model,
+            reasoningEffort: turn.reasoningEffort ?? old.reasoningEffort,
           };
     });
     const joint =
@@ -1135,8 +1368,16 @@ export class FalqThreadModel {
       nowMs: this.#options.now(),
     });
     const older = turns.map((turn) => {
-      const { files = null, usage = null, context = null } = known.get(turn.id) ?? {};
-      return { ...turn, files, usage: turn.usage ?? usage, context: turn.context ?? context };
+      const old = known.get(turn.id);
+      return {
+        ...turn,
+        files: old?.files ?? null,
+        usage: turn.usage ?? old?.usage ?? null,
+        context: turn.context ?? old?.context ?? null,
+        harness: turn.harness ?? old?.harness ?? null,
+        model: turn.model ?? old?.model ?? null,
+        reasoningEffort: turn.reasoningEffort ?? old?.reasoningEffort ?? null,
+      };
     });
     const added = new Set(older.map(({ id }) => id));
     this.#turns = numbered([...older, ...this.#turns.filter(({ id }) => !added.has(id))]);
@@ -1248,9 +1489,19 @@ export class FalqThreadModel {
       this.#update(id, (turn) => steerFalqTurn(turn, prompt));
       return;
     }
-    // A thread can be compacted between two turns, which then belongs to the one before.
+    if (event.event === "context_handoff" && event.data.turn_id !== "") {
+      const targetId = event.data.turn_id;
+      if (this.#turns.some((turn) => turn.id === targetId)) {
+        this.#update(targetId, (turn) => applyFalqTurnEvent(turn, event, nowMs));
+        return;
+      }
+    }
+    // A thread can be compacted or handed off between two turns, which then belongs to the one before.
     const active =
-      this.#active ?? (event.event === "compaction_completed" ? this.#turns.at(-1) : undefined);
+      this.#active ??
+      (event.event === "compaction_completed" || event.event === "context_handoff"
+        ? this.#turns.at(-1)
+        : undefined);
     if (active !== undefined) {
       this.#update(active.id, (turn) => applyFalqTurnEvent(turn, event, nowMs));
       return;
@@ -1307,6 +1558,10 @@ export class FalqThreadModel {
     this.#prompts.set(turnId, prompt);
     if (this.#turns.some((turn) => turn.id === turnId)) return;
     const before = this.#turns;
+    const { modelSelection } = this.#context.thread;
+    const reasoning = modelSelection.options?.find(
+      (option) => option.id === FALQ_REASONING_OPTION,
+    );
     this.#turns = [
       ...before,
       newFalqTurn(
@@ -1315,9 +1570,21 @@ export class FalqThreadModel {
         this.#active === undefined ? "starting" : "queued",
         prompt,
         prompt.atMs,
+        {
+          harness: String(modelSelection.instanceId),
+          model: modelSelection.model,
+          reasoningEffort: reasoning === undefined ? null : String(reasoning.value),
+        },
       ),
     ];
     this.#emitChanges(before);
+  }
+
+  /** Seeds a freshly forked child thread with its parent's turns for 0 ms optimistic open. */
+  seedForkTurns(turns: ReadonlyArray<FalqTurnState>): void {
+    this.#turns = numbered(turns);
+    this.loaded = true;
+    this.#emitSnapshot();
   }
 
   /** Takes back a message Falq refused. */
@@ -1462,14 +1729,19 @@ export class FalqThreadModel {
     const previous = new Set(this.#subagents);
     this.#subagents = tasks;
     if (!this.loaded) return;
-    this.#emit(
-      tasks
-        .filter((task) => !previous.has(task))
-        .map((task) => ({
-          type: "subagent.updated",
-          payload: subagentOf(this.#context, task, this.#turns),
-        })),
-    );
+    const events: Array<EventBody> = [];
+    tasks.forEach((task, index) => {
+      if (previous.has(task)) return;
+      const subagent = subagentOf(this.#context, task, this.#turns);
+      events.push(
+        { type: "subagent.updated", payload: subagent },
+        {
+          type: "turn-item.updated",
+          payload: subagentTurnItem(this.#context, task, subagent, this.#turns, index),
+        },
+      );
+    });
+    this.#emit(events);
   }
 
   /** How full Falq says the model's context is, for a thread whose turns ran before this opened. */
@@ -1517,33 +1789,48 @@ export class FalqThreadModel {
 
   projection(): OrchestrationV2ThreadProjection {
     const context = this.#context;
-    const { thread } = context;
+    const thread =
+      this.#turns.length > 0 && context.thread.activeProviderThreadId === null
+        ? { ...context.thread, activeProviderThreadId: falqProviderThreadId(context.thread.id) }
+        : context.thread;
+    const effectiveContext = thread === context.thread ? context : { ...context, thread };
     const queued = this.#queuedTurns;
     const held = this.queueHeld;
     const entities = [...this.#turns, ...queued.map(({ turn }) => turn)].flatMap((turn) =>
-      turnEntities(context, turn),
+      turnEntities(effectiveContext, turn),
     );
-    const items = entities.flatMap(({ item }) => (item === null ? [] : [item]));
-    const changed = this.#turns.filter(hasFiles);
+    const subagents = this.#subagents.map((task) =>
+      subagentOf(effectiveContext, task, this.#turns),
+    );
+    const subagentItems = this.#subagents.map((task, index) =>
+      subagentTurnItem(effectiveContext, task, subagents[index]!, this.#turns, index),
+    );
+    const items = [
+      ...entities.flatMap(({ item }) => (item === null ? [] : [item])),
+      ...subagentItems,
+    ].toSorted((left, right) => left.ordinal - right.ordinal);
+    const checkpointed = this.#turns.filter(hasCheckpoint);
+    const handoffs = entities.flatMap(({ handoff }) => (handoff === undefined ? [] : [handoff]));
     return {
       thread,
       runs: [
-        ...this.#turns.map((turn) => runOf(context, turn)),
-        ...queued.map((next, index) => queuedRunOf(context, next, index + 1, held)),
+        ...this.#turns.map((turn) => runOf(effectiveContext, turn)),
+        ...queued.map((next, index) => queuedRunOf(effectiveContext, next, index + 1, held)),
       ],
       attempts: [],
       nodes: [],
-      subagents: this.#subagents.map((task) => subagentOf(context, task, this.#turns)),
-      providerSessions: this.#turns.length === 0 ? [] : [sessionOf(context, this.#turns)],
-      providerThreads: [],
-      providerTurns: this.#turns.map((turn) => providerTurnOf(context, turn)),
+      subagents,
+      providerSessions: this.#turns.length === 0 ? [] : [sessionOf(effectiveContext, this.#turns)],
+      providerThreads:
+        this.#turns.length === 0 ? [] : [providerThreadOf(effectiveContext, this.#turns, handoffs)],
+      providerTurns: this.#turns.map((turn) => providerTurnOf(effectiveContext, turn)),
       runtimeRequests: entities.flatMap(({ request }) => request ?? []),
       messages: entities.flatMap(({ message }) => message ?? []),
       plans: this.#todos.length === 0 ? [] : [this.#plan()],
       turnItems: items,
-      checkpointScopes: changed.length === 0 ? [] : [scopeOf(context)],
-      checkpoints: changed.map((turn) => checkpointOf(context, turn)),
-      contextHandoffs: [],
+      checkpointScopes: checkpointed.length === 0 ? [] : [scopeOf(effectiveContext)],
+      checkpoints: checkpointed.map((turn) => checkpointOf(effectiveContext, turn)),
+      contextHandoffs: handoffs,
       contextTransfers: [],
       visibleTurnItems: items.map((item, position): OrchestrationV2ProjectedTurnItem => ({
         position,
@@ -1632,23 +1919,32 @@ export class FalqThreadModel {
           { type: "provider-turn.updated", payload: providerTurnOf(context, turn) },
         );
       }
-      if (turn.files !== old?.files && hasFiles(turn)) {
+      if (
+        (turn.files !== old?.files && hasFiles(turn)) ||
+        (turn.completedAtMs !== old?.completedAtMs && hasCheckpoint(turn))
+      ) {
         events.push(
           { type: "checkpoint-scope.created", payload: scopeOf(context) },
           { type: "checkpoint.captured", payload: checkpointOf(context, turn) },
         );
       }
+      const leading = leadingHandoffCount(turn);
       const changed = turn.parts.flatMap((part, index) =>
-        old?.parts[index] === part ? [] : [partEntities(context, turn, part, index)],
+        old?.parts[index] === part
+          ? []
+          : [partEntities(context, turn, part, index, index < leading ? index : index + 1)],
       );
       if (turn.prompt !== null && (old === undefined || old.prompt !== turn.prompt)) {
         const intent = turn.status === "queued" ? "queued_turn" : "turn_start";
-        changed.unshift(promptEntities(context, turn, turn.prompt, 0, intent));
+        changed.unshift(promptEntities(context, turn, turn.prompt, leading, intent));
       }
-      for (const { item, message, request } of changed) {
+      for (const { item, message, request, handoff } of changed) {
         if (message !== undefined) events.push({ type: "message.updated", payload: message });
         if (request !== undefined) {
           events.push({ type: "runtime-request.updated", payload: request });
+        }
+        if (handoff !== undefined) {
+          events.push({ type: "context-handoff.updated", payload: handoff });
         }
         if (item !== null) events.push({ type: "turn-item.updated", payload: item });
       }
@@ -1656,10 +1952,21 @@ export class FalqThreadModel {
       if (error !== null) events.push({ type: "turn-item.updated", payload: error });
     }
     if (sessionChanged) {
-      events.unshift({
-        type: "provider-session.updated",
-        payload: sessionOf(context, this.#turns),
-      });
+      const handoffs = this.#turns.flatMap((turn) =>
+        turnEntities(context, turn).flatMap(({ handoff }) =>
+          handoff === undefined ? [] : [handoff],
+        ),
+      );
+      events.unshift(
+        {
+          type: "provider-session.updated",
+          payload: sessionOf(context, this.#turns),
+        },
+        {
+          type: "provider-thread.updated",
+          payload: providerThreadOf(context, this.#turns, handoffs),
+        },
+      );
     }
     this.#emit(events);
   }

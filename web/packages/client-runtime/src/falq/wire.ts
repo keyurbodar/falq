@@ -123,6 +123,8 @@ export const FalqBootstrap = Schema.Struct({
   scratch_workspace_root: text(),
   /** Where new and cloned projects go. */
   projects_dir: text(),
+  /** Stable UUID reported by the server for this environment; empty on older servers. */
+  environment_id: text(),
 });
 export type FalqBootstrap = typeof FalqBootstrap.Type;
 
@@ -130,6 +132,7 @@ export const FalqHealth = Schema.Struct({
   status: text(),
   engine: Schema.String,
   version: text(),
+  environment_id: text(),
 });
 export type FalqHealth = typeof FalqHealth.Type;
 
@@ -272,6 +275,9 @@ export const FalqSubagent = Schema.Struct({
   status: text("running"),
   result_text: text(),
   error_msg: text(),
+  harness: text(),
+  model: text(),
+  title: text(),
 });
 export type FalqSubagent = typeof FalqSubagent.Type;
 export const FalqSubagents = Schema.Struct({ tasks: list(FalqSubagent) });
@@ -342,6 +348,7 @@ const FalqBtwReplyWire = Schema.Struct({
   ok: Schema.Boolean,
   topic_id: text(),
   turn_id: text(),
+  pending: flag(),
   result: Schema.optionalKey(Schema.NullOr(FalqBtwResult)),
   error: text(),
 });
@@ -541,6 +548,9 @@ export const FalqWorkspaceFile = Schema.Struct({
   truncated: flag(),
   /** Names this content for `if_revision`; empty when the server keeps none. */
   revision: text(),
+  total_lines: int(),
+  start_line: int(),
+  end_line: int(),
   error: text(),
 });
 
@@ -794,6 +804,16 @@ const eventData = {
     before_tokens: int(),
     after_tokens: int(),
   }),
+  context_handoff: Schema.Struct({
+    thread_id: text(),
+    turn_id: text(),
+    from_harness: text(),
+    from_model: text(),
+    to_harness: text(),
+    to_model: text(),
+    status: text("completed"),
+    summary: text(),
+  }),
   todo_updated: Schema.Struct({ thread_id: text(), ...FalqTodos.fields }),
   queue_updated: Schema.Struct({ thread_id: text(), items: list(FalqQueuedMessage) }),
   queue_held: Schema.Struct({ thread_id: text(), held: flag() }),
@@ -842,6 +862,9 @@ const eventData = {
     task_id: Schema.String,
     parent_thread_id: text(),
     prompt: text(),
+    harness: text(),
+    model: text(),
+    title: text(),
   }),
   subagent_progress: Schema.Struct({
     task_id: Schema.String,
@@ -854,6 +877,9 @@ const eventData = {
     status: text("completed"),
     result_text: text(),
     error: text(),
+    harness: text(),
+    model: text(),
+    title: text(),
   }),
   vcs_status_changed: Schema.Struct({
     project_id: text(),

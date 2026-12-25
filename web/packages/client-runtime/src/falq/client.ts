@@ -103,6 +103,7 @@ export interface FalqBtwInput {
   readonly topic_id?: string;
   readonly model?: string;
   readonly allow_inject?: boolean;
+  readonly async_run?: boolean;
 }
 
 /** A git checkout of the project to read instead of the project's own folder. */
@@ -426,7 +427,10 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
       accepted(Wire.FalqMergeBackReply, thread(id, "/merge-back"), { method: "POST", json: input }),
     btwTopics: (id: string) => request(Wire.FalqBtwTopics, thread(id, "/btw")),
     askBtw: (id: string, input: FalqBtwInput) =>
-      accepted(Wire.FalqBtwReply, thread(id, "/btw"), { method: "POST", json: input }),
+      accepted(Wire.FalqBtwReply, thread(id, "/btw"), {
+        method: "POST",
+        json: { async_run: true, ...input },
+      }),
     deleteBtw: (id: string, topicId: string) =>
       accepted(Wire.FalqOk, thread(id, `/btw/${segment(topicId)}`), { method: "DELETE" }),
     forkThread: (id: string, input: FalqForkInput) =>
@@ -601,7 +605,14 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
         query: { project_id, ...input },
       }),
     /** A file over Falq's size limit answers `ok: false` with its size. */
-    readFile: (project_id: string, input: InFolder & { readonly path: string }) =>
+    readFile: (
+      project_id: string,
+      input: InFolder & {
+        readonly path: string;
+        readonly start_line?: number;
+        readonly line_count?: number;
+      },
+    ) =>
       request(Wire.FalqWorkspaceFile, "/api/v1/workspace/file", {
         query: { project_id, ...input },
       }),

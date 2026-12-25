@@ -417,3 +417,404 @@ pub fn git_commit_all(dir: str, message: str, paths: Vec<str> = []) -> str needs
     let _ = run_git(dir, "commit", commit_args)?
     run_git(dir, "rev-parse", ["rev-parse", "HEAD"])?.trim()
 }
+
+// ---- untracked files ----
+
+/// Default per-file size limit of [[git_untracked_patch]]; larger files are left out.
+priv const GIT_MAX_UNTRACKED_BYTES: u64 = 262_144u64
+
+/// Default size limit of [[git_file_at_ref]].
+priv const GIT_MAX_REF_FILE_BYTES: u64 = 2_097_152u64
+
+/// Untracked files of the whole worktree, relative to its root and sorted by path.
+/// Honors `.gitignore`, `.git/info/exclude` and the user's global excludes; nested repositories are left out.
+pub fn git_untracked_files(dir: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { ScmError } {
+    let raw = run_git(dir, "untracked", ["ls-files", "--others", "--exclude-standard", "--full-name", "-z", "--", ":/"])?
+    let out: Vec<str> = []
+    for path in raw.split("\0") {
+        if !path.is_empty() && !path.ends_with("/") {
+            out.push(path.clone())
+        }
+    }
+    out
+}
+
+/// A patch adding every untracked regular file, for appending to [[git_worktree_diff]]'s.
+/// Leaves out symlinks, files holding a NUL byte, and files over `max_file_bytes` or no longer readable.
+pub fn git_untracked_patch(dir: str, max_file_bytes: u64 = GIT_MAX_UNTRACKED_BYTES) -> str needs { std.sys.Fs, std.sys.Process } fails { ScmError } {
+    let paths = git_untracked_files(dir)?
+    if paths.is_empty() {
+        return ""
+    }
+    let root = one_line(run_git(dir, "untracked", ["rev-parse", "--show-toplevel"])?)
+    let out = std.bytes.Bytes.new()
+    for path in paths {
+        try {
+            push_new_file_patch(mut out, root, path, max_file_bytes)?
+        } catch {
+            // Deleted or made unreadable since git listed it.
+            std.sys.IoError { .. } => continue
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Unified diff of the worktree against the index, untracked files included, or of the index against HEAD
+/// when `staged`, where untracked files never appear. [[git_worktree_diff]] is the tracked part alone.
+pub fn git_diff(dir: str, staged: bool = false) -> str needs { std.sys.Fs, std.sys.Process } fails { ScmError } {
+    let patch = git_worktree_diff(dir, staged)?
+    if !staged {
+        patch.push(git_untracked_patch(dir)?)
+    }
+    patch
+}
+
+priv fn push_new_file_patch(mut out: std.bytes.Bytes, root: str, path: str, max_bytes: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full = std.path.join(root, path)
+    let st = std.sys.Fs.lstat(full)?
+    if !(st.kind is .File) || st.len > max_bytes {
+        return
+    }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(full, max_bytes)?
+    if std.bytes.find_byte(data.view_of(), 0u64, data.len(), 0u8) < data.len() {
+        return
+    }
+    let mode = if (st.mode & 0o100u16) != 0u16 { "100755" } else { "100644" }
+    let new_name = patch_name("b/${path}")
+    out.push_str("diff --git ${patch_name("a/${path}")} ${new_name}\nnew file mode ${mode}\n")
+    // As git does, a tab ends a name holding a space.
+    let label = if path.contains(" ") { "${new_name}\t" } else { new_name }
+    out.push_bytes(diff.format_unified("", data.view_of(), "/dev/null", label, 3u64).view_of())
+}
+
+/// `name` as git writes it in patch headers under `core.quotepath=off`: C-quoted when it holds a control
+/// byte, quote or backslash, so a file name can never add lines to the patch.
+priv fn patch_name(name: str) -> str {
+    let bytes: [u8] = name
+    let out = std.bytes.Bytes.new()
+    let quoted = false
+    out.push_byte('"')
+    for c in bytes {
+        let escape: str = match c {
+            7u8 => "\\a"
+            8u8 => "\\b"
+            9u8 => "\\t"
+            10u8 => "\\n"
+            11u8 => "\\v"
+            12u8 => "\\f"
+            13u8 => "\\r"
+            34u8 => "\\\""
+            92u8 => "\\\\"
+            _ => if c < 32u8 || c == 127u8 { "\\${c / 64u8}${c / 8u8 % 8u8}${c % 8u8}" } else { "" }
+        }
+        if escape.is_empty() {
+            out.push_byte(c)
+        } else {
+            quoted = true
+            out.push_str(escape)
+        }
+    }
+    if !quoted {
+        return name.clone()
+    }
+    out.push_byte('"')
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Git output without its final newline.
+priv fn one_line(out: str) -> str {
+    if out.ends_with("\n") { out[0u64..out.len() - 1u64].clone() } else { out.clone() }
+}
+
+// ---- range and commit diffs ----
+
+/// Line counts of one changed file; `old_path` is set for a rename or copy, and a binary file counts no lines.
+@derive(std.Json, Eq, Show)
+pub struct GitFileStat {
+    pub path: str
+    pub old_path: str = ""
+    pub additions: u64 = 0u64
+    pub deletions: u64 = 0u64
+    pub binary: bool = false
+}
+
+/// A unified patch with its per-file stats, or `ok: false` with git's reason in `error`.
+@derive(std.Json, Eq, Show)
+pub struct GitDiffReply {
+    pub ok: bool
+    pub patch: str = ""
+    pub error: str = ""
+    pub files: Vec<GitFileStat> = []
+}
+
+/// A single revision (`main`, `origin/main`, `HEAD~2`, a hash) that git cannot read as an option, a range
+/// or a `rev:path`.
+priv fn is_safe_revision(rev: str) -> bool {
+    if rev.is_empty() || rev.len() > 1024u64 || rev.starts_with("-") || rev.starts_with("^") || rev.contains("..") {
+        return false
+    }
+    let bytes: [u8] = rev
+    for c in bytes {
+        if c <= ' ' || c == 127u8 || c == ':' || c == '\\' || c == '?' || c == '*' || c == '[' {
+            return false
+        }
+    }
+    true
+}
+
+/// A name `git check-ref-format --branch` accepts, never an option or a revision expression.
+priv fn is_safe_branch(name: str) -> bool {
+    if !git.refs.is_safe_ref_name(name) || name.starts_with("-") || name == "HEAD" || name == "@" || name.contains("@{") {
+        return false
+    }
+    for part in name.split("/") {
+        if part.ends_with(".lock") {
+            return false
+        }
+    }
+    true
+}
+
+/// The full hash of the commit `rev` names.
+priv fn resolve_commit(dir: str, op: str, rev: str) -> str needs { std.sys.Fs, std.sys.Process } fails { ScmError } {
+    if !is_safe_revision(rev) {
+        fail ScmError { op: op.clone(), message: "refusing unsafe revision: '${rev}'" }
+    }
+    one_line(run_git(dir, op, ["rev-parse", "--verify", "--end-of-options", "${rev}^{commit}"])?)
+}
+
+/// Runs `command` twice, for its patch and for its stats. `revs` must be resolved hashes.
+priv fn patch_with_stats(dir: str, op: str, command: Vec<str>, revs: Vec<str>) -> GitDiffReply needs { std.sys.Fs, std.sys.Process } fails { ScmError } {
+    GitDiffReply {
+        ok: true,
+        patch: run_git(dir, op, diff_args(command, ["--patch"], revs))?,
+        files: parse_numstat(run_git(dir, op, diff_args(command, ["--numstat", "-z"], revs))?),
+    }
+}
+
+/// Arguments whose output no `diff.*` or `color.*` config changes the shape of.
+priv fn diff_args(command: Vec<str>, format: Vec<str>, revs: Vec<str>) -> Vec<str> {
+    let shape: Vec<str> = ["--no-color", "--no-ext-diff", "--no-textconv", "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/"]
+    let out: Vec<str> = []
+    for part in [command.view_of(), shape.view_of(), format.view_of(), revs.view_of()] {
+        for a in part {
+            out.push(a.clone())
+        }
+    }
+    out.push("--")
+    out
+}
+
+/// Parses `--numstat -z`: `added TAB deleted TAB path NUL`, where a rename leaves the path empty and
+/// follows it with `old NUL new NUL`, and a binary file counts `-`.
+priv fn parse_numstat(raw: str) -> Vec<GitFileStat> {
+    let fields = raw.split("\0")
+    let out: Vec<GitFileStat> = []
+    let i = 0u64
+    while i < fields.len() {
+        let record: str = fields[i].clone()
+        i += 1u64
+        let first = record.find("\t") ?? continue
+        let second = record.find_from("\t", first + 1u64) ?? continue
+        let stat = GitFileStat {
+            path: record[second + 1u64..record.len()].clone(),
+            additions: std.num.parse_u64(record[0u64..first]) ?? 0u64,
+            deletions: std.num.parse_u64(record[first + 1u64..second]) ?? 0u64,
+            binary: record.starts_with("-"),
+        }
+        if stat.path.is_empty() && i + 1u64 < fields.len() {
+            stat.old_path = fields[i].clone()
+            stat.path = fields[i + 1u64].clone()
+            i += 2u64
+        }
+        out.push(stat)
+    }
+    out
+}
+
+/// What `head_ref` changed since it forked from `base_ref` (`base...head`), or the plain difference between
+/// the two when their histories share no commit.
+pub fn git_diff_range(dir: str, base_ref: str, head_ref: str = "HEAD") -> GitDiffReply needs { std.sys.Fs, std.sys.Process } {
+    try {
+        let base = resolve_commit(dir, "diff", base_ref)?
+        let head = resolve_commit(dir, "diff", head_ref)?
+        let fork = try { one_line(run_git(dir, "diff", ["merge-base", base.clone(), head.clone()])?) } catch { ScmError { .. } => base }
+        patch_with_stats(dir, "diff", ["diff"], [fork, head])?
+    } catch {
+        ScmError { message, .. } => GitDiffReply { ok: false, error: message }
+    }
+}
+
+/// What one commit changed: against its first parent for a merge, against nothing for a root commit.
+pub fn git_commit_diff(dir: str, commit_sha: str) -> GitDiffReply needs { std.sys.Fs, std.sys.Process } {
+    try {
+        let commit = resolve_commit(dir, "show", commit_sha)?
+        patch_with_stats(dir, "show", ["show", "--format=", "--no-show-signature", "--diff-merges=first-parent"], [commit])?
+    } catch {
+        ScmError { message, .. } => GitDiffReply { ok: false, error: message }
+    }
+}
+
+/// The text of `rel_path` (relative to the repository root) at `git_ref`. `.None` when the ref or path does
+/// not exist or is malformed, or when it is not a regular text file of at most `max_bytes`.
+pub fn git_file_at_ref(dir: str, git_ref: str, rel_path: str, max_bytes: u64 = GIT_MAX_REF_FILE_BYTES) -> Option<str> needs { std.sys.Fs } {
+    if !is_safe_revision(git_ref) {
+        return .None
+    }
+    let text: Option<Option<str>> = try read_file_at_ref(dir, git_ref, rel_path, max_bytes)
+    text ?? .None
+}
+
+priv fn read_file_at_ref(dir: str, git_ref: str, rel_path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let repo = git.open(dir)?
+    let objects = git.object.Store.open(repo)?
+    let commit = git.rev.rev_parse(repo, mut objects, git_ref)?
+    let tree = objects.peel_to_tree(commit)?
+    let entry = objects.read_tree_path(tree, rel_path)?
+    if !entry.is_file() || objects.read_header(entry.oid)?.size > max_bytes {
+        return .None
+    }
+    let data = objects.read_blob(entry.oid)?
+    if std.bytes.find_byte(data.view_of(), 0u64, data.len(), 0u8) < data.len() {
+        return .None
+    }
+    .Some(std.text.from_utf8_lossy(data.view_of()))
+}
+
+// ---- remotes and branches ----
+
+/// How the checked-out branch relates to the branch it tracks.
+@derive(std.Json, Eq, Show)
+pub struct GitUpstreamStatus {
+    /// A remote named `origin` is configured.
+    pub has_primary_remote: bool = false
+    /// The branch tracks one that exists; false on a detached HEAD or once the tracked branch is gone.
+    pub has_upstream: bool = false
+    /// The tracked branch, such as `origin/main`.
+    pub upstream_ref: str = ""
+    pub ahead: u64 = 0u64
+    pub behind: u64 = 0u64
+}
+
+/// Upstream state as of the last fetch; never contacts the remote.
+pub fn git_upstream_status(dir: str) -> GitUpstreamStatus needs { std.sys.Fs, std.sys.Process } fails { ScmError } {
+    let out = GitUpstreamStatus { has_primary_remote: run_git(dir, "upstream", ["remote"])?.lines().contains("origin") }
+    let head = one_line(run_git(dir, "upstream", ["rev-parse", "--symbolic-full-name", "HEAD"]) ?? "")
+    if !head.starts_with("refs/heads/") {
+        return out
+    }
+    let tracking = one_line(run_git(dir, "upstream", ["for-each-ref", "--format=%(upstream:short)%09%(upstream:track,nobracket)", head])?)
+    let tab = tracking.find("\t") ?? 0u64
+    if tab == 0u64 || tracking.ends_with("\tgone") {
+        return out
+    }
+    out.has_upstream = true
+    out.upstream_ref = tracking[0u64..tab].clone()
+    let counts: str = tracking[tab + 1u64..tracking.len()].clone()
+    for part in counts.split(", ") {
+        if part.starts_with("ahead ") {
+            out.ahead = std.num.parse_u64(part[6u64..part.len()]) ?? 0u64
+        } else if part.starts_with("behind ") {
+            out.behind = std.num.parse_u64(part[7u64..part.len()]) ?? 0u64
+        }
+    }
+    out
+}
+
+/// Remote-tracking branches such as `origin/main`, sorted, without each remote's `HEAD` alias.
+pub fn git_list_remote_branches(dir: str) -> Vec<str> needs { std.sys.Fs } fails { ScmError } {
+    try {
+        let out: Vec<str> = []
+        for r in git.refs.list_refs(git.open(dir)?, "refs/remotes/")? {
+            if !r.name.ends_with("/HEAD") {
+                out.push(r.name[13u64..r.name.len()].clone())
+            }
+        }
+        out
+    } catch {
+        std.sys.IoError { path, .. } => fail ScmError { op: "branches", message: "io error at ${path}" }
+        err => fail scm_error("branches", err)
+    }
+}
+
+/// Runs git for its effect alone, giving its reason on failure.
+priv fn run_git_result(dir: str, op: str, args: Vec<str>) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    try {
+        let _ = run_git(dir, op, args)?
+        .Ok(())
+    } catch {
+        ScmError { message, .. } => .Err(message)
+    }
+}
+
+/// Makes the existing directory `dir` a git repository; one that already is keeps its history.
+pub fn git_init_repo(dir: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    run_git_result(dir, "init", ["init", "--quiet"])
+}
+
+/// Creates `branch` at `base_ref` (HEAD when empty) and checks it out when `switch_to`. Never moves an
+/// existing branch. As with plain git, a remote branch given as the base becomes the new one's upstream.
+pub fn git_create_branch(dir: str, branch: str, base_ref: str = "", switch_to: bool = true) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    if check_new_branch(branch, base_ref) is .Some(reason) {
+        return .Err(reason)
+    }
+    let args: Vec<str> = if switch_to { ["switch", "--quiet", "-c", branch.clone()] } else { ["branch", branch.clone()] }
+    if !base_ref.is_empty() {
+        args.push(base_ref.clone())
+    }
+    run_git_result(dir, "branch", args)
+}
+
+/// Why `branch` or a non-empty `base_ref` may not be passed to git.
+priv fn check_new_branch(branch: str, base_ref: str) -> Option<str> {
+    if !is_safe_branch(branch) {
+        return .Some("refusing invalid branch name: '${branch}'")
+    }
+    if !base_ref.is_empty() && !is_safe_revision(base_ref) {
+        return .Some("refusing unsafe revision: '${base_ref}'")
+    }
+    .None
+}
+
+// ---- worktrees ----
+
+/// A worktree to create at `path` with the new `branch` checked out, started from `base_ref` (HEAD when empty).
+@derive(Eq, Show)
+pub struct GitWorktreeSpec {
+    pub path: str
+    pub branch: str
+    pub base_ref: str = ""
+    /// Moves an existing `branch` to `base_ref`, which may drop commits, instead of failing.
+    pub reset_existing: bool = false
+}
+
+/// Creates the worktree `spec` describes. A remote branch given as the base becomes the new one's upstream.
+pub fn git_worktree_add_from(dir: str, spec: GitWorktreeSpec) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    if check_new_branch(spec.branch, spec.base_ref) is .Some(reason) {
+        return .Err(reason)
+    }
+    if spec.path.is_empty() || spec.path.starts_with("-") {
+        return .Err("refusing flag-like or empty path: '${spec.path}'")
+    }
+    let args: Vec<str> = ["worktree", "add", "--quiet", if spec.reset_existing { "-B" } else { "-b" }, spec.branch.clone(), "--", spec.path.clone()]
+    if !spec.base_ref.is_empty() {
+        args.push(spec.base_ref.clone())
+    }
+    run_git_result(dir, "worktree", args)
+}
+
+/// Removes the worktree at `path`. Unless `force`, git refuses one with modified or untracked files;
+/// ignored files are deleted either way.
+pub fn git_worktree_remove_checked(dir: str, path: str, force: bool = false) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    if path.is_empty() || path.starts_with("-") {
+        return .Err("refusing flag-like or empty path: '${path}'")
+    }
+    // Git checks with `git status`, which a repository's config can tell to hide untracked files.
+    let args: Vec<str> = ["-c", "status.showUntrackedFiles=normal", "worktree", "remove"]
+    if force {
+        args.push("--force")
+    }
+    args.push("--")
+    args.push(path.clone())
+    run_git_result(dir, "worktree", args)
+}

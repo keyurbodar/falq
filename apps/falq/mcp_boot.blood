@@ -22,7 +22,7 @@ pub layer FalqMcpInteraction(
         }
         let call_id = "elicit:${server}:${std.sys.Clock.wall().ns}:${std.sync.next_unique_id()}"
         let answer = provide { agent.HubEventSink(thread_id.clone(), fx.hub) } {
-            provide { agent.RuntimeTurnControl(fx.turns, fx.db, fx.hub, thread_id, turn_id) } {
+            provide { CardTurnControl(fx.turns, fx.db, fx.hub, thread_id, turn_id) } {
                 agent.TurnControl.request_question(call_id, "[${server}] ${message}", options)
             }
         }
@@ -678,6 +678,11 @@ pub fn run_config_watcher(
     let known = file_hashes(layers.view_of())
     let applied = fx.current_config()
     let listed = ListedPrices {}
+    // So that the first client already finds the models.
+    if std.sync.Shared.with_mutex<ModelCatalogCache, bool>(fx.model_cache, { mut mc => mc.fetched_at_ms == 0i64 }) {
+        let _ = refresh_live_catalog(fx)
+        listed.sync(fx.model_cache, fx.config_shared)
+    }
     watch_files(files, stop) { changed =>
         if changed && note_changes(layers.view_of(), mut known) {
             let res = reload_falq_config(fx.config_path, fx.config_shared, fx.hub)
@@ -756,7 +761,7 @@ test "TurnLlm sends each call to the provider its model names, at that provider'
         .with_route(chat_stub("https://main.test/v1/chat/completions", "from main")?)
         .with_route(chat_stub("https://api.openai.com/v1/chat/completions", "from openai")?)
         .with_route(chat_stub("https://openrouter.ai/api/v1/chat/completions", "from openrouter")?)
-    provide { std.sys.Host, agent.McpTools.None, agent.ExtraToolSpecs.None, http.Client.Stub(stub), LastChainLlm, TurnLlm(config, true, LIVE_SESSION) } {
+    provide { std.sys.Host, agent.McpTools.None, agent.ExtraToolSpecs.None, http.Client.Stub(stub), LastChainLlm, TurnLlm(config, true, LIVE_SESSION, "") } {
         let ask: Vec<agent.Message> = [agent.Message { role: "user", content: "hi" }]
         for (model, text, key, sent_model) in [
             ("", "from main", "k-main", "kimi"),

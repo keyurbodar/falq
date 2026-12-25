@@ -32,8 +32,10 @@ pub shareable service FalqApi {
     @http.post(path: "/api/v1/diff", body_plan: .Worker)
     fn diff(body: DiffRequest) -> DiffReply
 
+    /// The latest threads, without subagents and side chats unless `include_children` is set.
     @http.get(path: "/api/v1/threads", body_plan: .Worker)
-    fn list_threads() -> ThreadsReply
+    @http.query_params(include_children: "include_children")
+    fn list_threads(include_children: Option<bool>) -> ThreadsReply
 
     @http.post(path: "/api/v1/threads", body_plan: .Worker)
     fn upsert_thread(body: store.ThreadRow) -> OkReply
@@ -211,6 +213,10 @@ pub shareable service FalqOpsApi {
     @http.get(path: "/api/v1/terminals/{id}/screen", body_plan: .Worker)
     fn screen_terminal(id: str) -> TerminalScreenReply
 
+    /// Erases the screen and scrollback of a terminal, here and on every client that shows it.
+    @http.post(path: "/api/v1/terminals/{id}/clear", body_plan: .Worker)
+    fn clear_terminal(id: str) -> OkReply
+
     @http.delete(path: "/api/v1/terminals/{id}", body_plan: .Worker)
     fn close_terminal(id: str) -> OkReply
 
@@ -219,6 +225,12 @@ pub shareable service FalqOpsApi {
 
     @http.post(path: "/api/v1/git/worktree/remove", body_plan: .Worker)
     fn worktree_remove(body: WorktreeRequest) -> OkReply
+
+    /// The orchestrator tools for external harnesses, over MCP. The token of a turn is its only credential, so the edge
+    /// lets it through without a bearer token of the server.
+    @http.post(path: "/mcp/orchestrator", public: true, body_plan: .Worker)
+    @http.request(req)
+    fn orchestrator_mcp(req: http.Request) -> http.Response
 
     @http.get(path: "/api/v1/subagents", body_plan: .Worker)
     fn list_subagents() -> SubagentsReply
@@ -236,7 +248,7 @@ pub shareable service FalqOpsApi {
     fn get_blob(id: str) -> BlobGetReply
 
     @http.delete(path: "/api/v1/blobs/{id}", body_plan: .Worker)
-    fn delete_blob(id: str) -> OkReply
+    fn delete_blob(id: str) -> OkReply fails { http.Answered }
 
     @http.get(path: "/api/v1/webhooks", body_plan: .Worker)
     fn list_webhooks() -> WebhooksReply
@@ -315,8 +327,23 @@ pub shareable service FalqOpsApi {
     @http.post(path: "/api/v1/git/log", body_plan: .Worker)
     fn git_log(body: GitDirRequest) -> GitLogReply
 
+    /// The uncommitted changes, with untracked files unless only the `staged` ones are asked for; or those of a commit or
+    /// since a base.
     @http.post(path: "/api/v1/git/diff", body_plan: .Worker)
     fn git_diff(body: GitDirRequest) -> GitDiffReply
+
+    @http.post(path: "/api/v1/git/file-at-ref", body_plan: .Worker)
+    fn git_file_at_ref(body: GitFileAtRefRequest) -> GitFileAtRefReply
+
+    /// How far the branch is from the one it tracks, as of the last fetch.
+    @http.post(path: "/api/v1/git/upstream", body_plan: .Worker)
+    fn git_upstream(body: GitDirRequest) -> GitUpstreamReply
+
+    @http.post(path: "/api/v1/git/init", body_plan: .Worker)
+    fn git_init(body: GitDirRequest) -> OkReply
+
+    @http.post(path: "/api/v1/git/branch/create", body_plan: .Worker)
+    fn git_branch_create(body: GitBranchCreateRequest) -> OkReply
 
     @http.post(path: "/api/v1/git/worktrees", body_plan: .Worker)
     fn git_worktrees(body: GitDirRequest) -> GitWorktreesReply
@@ -365,9 +392,12 @@ pub layer FalqApiLive(
         }
     }
 
-    fn list_threads() -> ThreadsReply {
+    fn list_threads(include_children: Option<bool>) -> ThreadsReply {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
+        if !(include_children ?? false) {
+            return ThreadsReply { threads: std.sync.Shared.with_mutex<store.Store, Vec<store.ThreadRow>>(db_ref) { mut s => s.list_top_level_threads(200i64) ?? [] } }
+        }
         if fx.readers is .Some(rp) && (try rp.list_threads(200i64)) is .Ok(rows) {
             return ThreadsReply { threads: rows }
         }
@@ -376,7 +406,12 @@ pub layer FalqApiLive(
     }
 
     fn upsert_thread(body: store.ThreadRow) -> OkReply {
-        ok_reply(std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db_ref) { mut s => try s.upsert_thread(body.clone()) })
+        // Published before the store is free again, so events come in the order of the writes.
+        ok_reply(std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db_ref) { mut s =>
+            let done = try s.upsert_thread(body.clone())
+            if done.is_ok() && (s.get_thread(body.id) ?? .None) is .Some(row) { publish_thread_row(hub, row) }
+            done
+        })
     }
 
     fn get_thread(id: str) -> ThreadDetailReply {
@@ -401,7 +436,13 @@ pub layer FalqApiLive(
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
         let _ = abort_thread(fx, id)
-        let deleted = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db_ref) { mut s => try s.delete_thread(id) }
+        let deleted = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db_ref) { mut s =>
+            let done = try s.delete_thread(id)
+            if done.is_ok() {
+                agent.publish_live(hub, agent.APP_EVENTS_TOPIC, "thread_removed", std.json.encode(ThreadRemovedEvent { thread_id: id.clone() }))
+            }
+            done
+        }
         agent.AcpSessions.close_thread(id)
         ok_reply(deleted)
     }
@@ -421,6 +462,11 @@ pub layer FalqApiLive(
                 // A side chat nobody can find under its thread would be worse than none.
                 let _ = (try s.delete_thread(t.id)).is_ok()
                 return .None
+            }
+            if made is .Some(t) {
+                let _ = (try backfill_timeline(mut s, t.id)).is_ok()
+                // Thread lists leave side chats out.
+                if !body.side_chat { publish_thread_row(hub, t) }
             }
             made
         }
@@ -464,8 +510,9 @@ pub layer FalqApiLive(
     }
 
     fn pending_turns() -> PendingTurnsReply {
-        let out = std.sync.Shared.with_mutex<store.Store, Vec<store.DurableTurnRow>>(db_ref) { mut s => s.list_incomplete_turns() ?? [] }
-        PendingTurnsReply { turns: out }
+        std.sync.Shared.with_mutex<store.Store, PendingTurnsReply>(db_ref) { mut s =>
+            PendingTurnsReply { turns: s.list_incomplete_turns() ?? [], pending_requests: pending_cards(mut s) }
+        }
     }
 
     fn list_projects() -> ProjectsReply {
@@ -479,7 +526,13 @@ pub layer FalqApiLive(
     }
 
     fn upsert_project(body: store.ProjectRow) -> OkReply {
-        ok_reply(std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db_ref) { mut s => try s.upsert_project(body.clone()) })
+        ok_reply(std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db_ref) { mut s =>
+            let done = try s.upsert_project(body.clone())
+            if done.is_ok() && (s.get_project(body.id) ?? .None) is .Some(row) {
+                agent.publish_live(hub, agent.APP_EVENTS_TOPIC, "project_updated", std.json.encode(ProjectUpdatedEvent { project: row }))
+            }
+            done
+        })
     }
 
     fn list_machines() -> MachinesReply {
@@ -679,7 +732,13 @@ pub layer FalqApiLive(
 
     fn replace_todos(id: str, body: TodoReplaceRequest) -> OkReply {
         let now_ms = wall_ms()
-        ok_reply(std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db_ref) { mut s => try s.replace_todos(id, body.todos.view_of(), now_ms) })
+        let done = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db_ref) { mut s => try s.replace_todos(id, body.todos.view_of(), now_ms) }
+        if done.is_ok() {
+            let fx = FalqRuntime.from_cell(cell)
+            defer FalqRuntime.close(move fx)
+            publish_todos(fx, id)
+        }
+        ok_reply(done)
     }
 
     fn search_threads(body: ThreadSearchRequest) -> ThreadsReply {
@@ -749,6 +808,11 @@ pub layer FalqOpsApiLive(
         })
     }
 
+    fn clear_terminal(id: str) -> OkReply {
+        let cleared = std.sync.Shared.with_mutex<agent.TerminalHubState, bool>(terms) { mut st => st.clear(id) }
+        OkReply { ok: cleared, error: if cleared { "" } else { "terminal not found" } }
+    }
+
     fn close_terminal(id: str) -> OkReply {
         OkReply { ok: agent.close_terminal(terms, id) }
     }
@@ -760,34 +824,63 @@ pub layer FalqOpsApiLive(
     }
 
     fn worktree_remove(body: WorktreeRequest) -> OkReply {
+        drop_worktree(body)
+    }
+
+    fn orchestrator_mcp(req: http.Request) -> http.Response {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
-        drop_worktree(fx, body)
+        provide { OrchestratorDispatchLive(cell) } {
+            handle_orchestrator_mcp_http(req, fx.orchestrator_secret, wall_ms() / 1000i64)
+        }
     }
 
     fn list_subagents() -> SubagentsReply {
-        std.sync.Shared.with_mutex<agent.SubagentHubState, SubagentsReply>(subagents, { mut st =>
+        let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.SubagentRow>>(db_ref) { mut s => s.list_subagents() ?? [] }
+        let tasks = [subagent_record(r) for r in rows]
+        let stored: Set<str> = Set.new()
+        for r in rows { let _ = stored.insert(r.task_id.clone()) }
+        std.sync.Shared.with_mutex<agent.SubagentHubState, SubagentsReply>(subagents) { mut st =>
+            for live in st.list() {
+                if !stored.contains(live.task_id) { tasks.push(live.clone()) }
+            }
             SubagentsReply {
                 active: st.pool.active,
                 max_concurrent: st.pool.max_concurrent,
                 parent_woken: st.pool.parent_woken,
-                tasks: st.list(),
+                tasks: tasks,
             }
-        })
+        }
     }
 
     fn delegate_subagent(body: SubagentDelegateRequest) -> SubagentDelegateReply {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
         let inp = agent.DelegateInput {
-            task_id: body.task_id.clone(),
+            task_id: if body.task_id.is_empty() { fresh_op_id("task") } else { body.task_id.clone() },
             parent_thread_id: body.parent_thread_id.clone(),
             machine_id: body.machine_id.clone(),
             prompt: body.prompt.clone(),
+            cohort_id: body.cohort_id.clone(),
+            completion_wake: if body.completion_wake == "always" { "always" } else { "settled_only" },
         }
-        let origin = agent.TurnOptions { interaction_mode: thread_mode(fx, body.parent_thread_id) }
+        if !body.interaction_mode.is_empty() && store.InteractionMode.parse(body.interaction_mode) is .None {
+            return SubagentDelegateReply { ok: false, error: "interaction_mode must be default or plan" }
+        }
+        if !body.harness.is_empty() && body.harness != "adk" && !is_external_harness(body.harness, fx.current_config()) {
+            return SubagentDelegateReply { ok: false, error: "unknown harness '${body.harness}'" }
+        }
+        let origin = agent.TurnOptions { interaction_mode: thread_mode(fx, body.parent_thread_id), runtime_mode: thread_runtime_mode(fx, body.parent_thread_id) }
+        let extra = TaskOptions {
+            title: body.title.clone(),
+            runtime_mode: body.runtime_mode.clone(),
+            reasoning_effort: body.reasoning_effort.clone(),
+            max_steps: body.max_steps,
+            allowed_tools: body.allowed_tools.clone(),
+        }
         try {
-            SubagentDelegateReply { ok: true, task: .Some(start_subagent(fx, inp, origin, body.model, false)?) }
+            let mode = if body.interaction_mode.is_empty() { "default" } else { body.interaction_mode.clone() }
+            SubagentDelegateReply { ok: true, task: .Some(start_subagent(fx, inp, origin, body.model, body.notify_parent, body.harness, mode, extra)?) }
         } catch {
             agent.ToolError { tool: _, message } => SubagentDelegateReply { ok: false, error: message }
         }
@@ -834,8 +927,22 @@ pub layer FalqOpsApiLive(
         }
     }
 
-    fn delete_blob(id: str) -> OkReply {
-        ok_reply(std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db_ref) { mut s => try s.delete_blob(id) })
+    fn delete_blob(id: str) -> OkReply fails { http.Answered } {
+        // Counted and deleted under one lock, so no message can take it in between.
+        let done = std.sync.Shared.with_mutex<store.Store, Result<bool, bsqlite.Error>>(db_ref) { mut s =>
+            try {
+                if s.blob_reference_count(id)? > 0i64 { return .Ok(false) }
+                s.delete_blob(id)?
+                .Ok(true)
+            } catch {
+                e => .Err(e)
+            }
+        }
+        match done {
+            .Ok(true) => OkReply { ok: true }
+            .Ok(false) => fail http.Answered { answer: http.Response.json(409u16, OkReply { ok: false, error: "blob is referenced" }) }
+            .Err(e) => OkReply { ok: false, error: std.text.show(e) }
+        }
     }
 
     fn list_webhooks() -> WebhooksReply {
@@ -1052,11 +1159,42 @@ pub layer FalqOpsApiLive(
 
     fn git_diff(body: GitDirRequest) -> GitDiffReply {
         let dir = git_dir(body.dir)
+        if !body.commit_sha.is_empty() || !body.base_ref.is_empty() {
+            let found = if body.commit_sha.is_empty() { store.git_diff_range(dir, body.base_ref) } else { store.git_commit_diff(dir, body.commit_sha) }
+            return GitDiffReply { ok: found.ok, patch: found.patch, error: found.error, files: found.files }
+        }
         try {
-            GitDiffReply { ok: true, patch: store.git_worktree_diff(dir, body.staged)? }
+            GitDiffReply { ok: true, patch: store.git_diff(dir, body.staged)? }
         } catch {
             store.ScmError { message, .. } => GitDiffReply { ok: false, error: message }
         }
+    }
+
+    fn git_file_at_ref(body: GitFileAtRefRequest) -> GitFileAtRefReply {
+        if store.git_file_at_ref(git_dir(body.dir), body.git_ref, body.path) is .Some(text) {
+            GitFileAtRefReply { ok: true, content: text }
+        } else {
+            GitFileAtRefReply { ok: false, error: "no text file '${body.path}' at '${body.git_ref}'" }
+        }
+    }
+
+    fn git_upstream(body: GitDirRequest) -> GitUpstreamReply {
+        let dir = git_dir(body.dir)
+        try {
+            GitUpstreamReply { ok: true, status: .Some(store.git_upstream_status(dir)?), remote_branches: store.git_list_remote_branches(dir)? }
+        } catch {
+            store.ScmError { message, .. } => GitUpstreamReply { ok: false, error: message }
+        }
+    }
+
+    fn git_init(body: GitDirRequest) -> OkReply { git_reply(store.git_init_repo(git_dir(body.dir))) }
+
+    fn git_branch_create(body: GitBranchCreateRequest) -> OkReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let dir = git_dir(body.dir)
+        if own_filters_refusal(fx, dir) is .Some(no) { return no }
+        git_reply(store.git_create_branch(dir, body.branch, body.base_ref, body.switch_to))
     }
 
     fn git_worktrees(body: GitDirRequest) -> GitWorktreesReply {

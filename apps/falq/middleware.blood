@@ -388,6 +388,10 @@ priv fn is_webhook_delivery(req: http.Request) -> bool {
     req.method() == .Post && path.len() > prefix.len() && path.starts_with(prefix) && !path[prefix.len()..path.len()].contains("/")
 }
 
+/// Whether this is for `/mcp/orchestrator`, which takes only tokens of its own; see [[handle_orchestrator_mcp_http]].
+/// MCP clients also try other methods than POST there, and should hear that those are not supported.
+priv fn is_orchestrator_call(req: http.Request) -> bool { std.bytes.eq(req.path(), "/mcp/orchestrator") }
+
 priv fn has_token(value: Option<str>, want: str) -> bool {
     for part in std.text.split(value ?? "", ",") {
         if std.text.eq_ignore_ascii_case(part.trim(), want) {
@@ -451,7 +455,7 @@ priv fn admit(
     if !within_rate(limiter, m, auth.client_key) {
         return .Err(http.Response.error_json(429u16, "rate_limited", "too many requests"))
     }
-    if access_key.is_empty() || std.bytes.eq(req.path(), "/api/v1/health") || is_webhook_delivery(req) || auth.authorized {
+    if access_key.is_empty() || std.bytes.eq(req.path(), "/api/v1/health") || is_webhook_delivery(req) || is_orchestrator_call(req) || auth.authorized {
         return .Ok(auth)
     }
     m.auth_rejected.inc()

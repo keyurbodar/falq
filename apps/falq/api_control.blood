@@ -100,9 +100,10 @@ pub layer FalqRouteTable: http.App {
     }
 }
 
-/// Sends control calls to `control` and all other requests to `work`, so that turns, git and terminals holding
-/// every worker of `work` cannot delay the calls that end or unblock them.
-pub layer FalqLanes(control: http.WorkerPool, work: http.WorkerPool): http.WorkerLane needs { http.SseHub } {
+/// Sends control calls to `control`, the calls of external harnesses to `agents` and all other requests to `work`, so
+/// that turns, git and terminals holding every worker of `work` cannot delay the calls that end or unblock them, and
+/// harnesses that wait for tasks cannot delay people.
+pub layer FalqLanes(control: http.WorkerPool, work: http.WorkerPool, agents: http.WorkerPool): http.WorkerLane needs { http.SseHub } {
     fn is_active() -> bool { true }
 
     fn is_closed() -> bool {
@@ -119,15 +120,23 @@ pub layer FalqLanes(control: http.WorkerPool, work: http.WorkerPool): http.Worke
             wake.release()
             return false
         }
-        let both = provide { http.WorkerLane.FromPool(work) } { http.WorkerLane.claim_reactor(reactor_id, move wake) }
-        if !both {
+        let second = provide { http.WorkerLane.FromPool(agents) } { http.WorkerLane.claim_reactor(reactor_id, wake.share()) }
+        if !second {
+            wake.release()
             provide { http.WorkerLane.FromPool(control) } { http.WorkerLane.release_reactor(reactor_id) }
+            return false
         }
-        both
+        let all = provide { http.WorkerLane.FromPool(work) } { http.WorkerLane.claim_reactor(reactor_id, move wake) }
+        if !all {
+            provide { http.WorkerLane.FromPool(control) } { http.WorkerLane.release_reactor(reactor_id) }
+            provide { http.WorkerLane.FromPool(agents) } { http.WorkerLane.release_reactor(reactor_id) }
+        }
+        all
     }
 
     fn release_reactor(reactor_id: u64) {
         provide { http.WorkerLane.FromPool(control) } { http.WorkerLane.release_reactor(reactor_id) }
+        provide { http.WorkerLane.FromPool(agents) } { http.WorkerLane.release_reactor(reactor_id) }
         provide { http.WorkerLane.FromPool(work) } { http.WorkerLane.release_reactor(reactor_id) }
     }
 
@@ -138,17 +147,18 @@ pub layer FalqLanes(control: http.WorkerPool, work: http.WorkerPool): http.Worke
         move req: http.Request,
         move body: http.CompletedBody,
     ) -> Result<(), (http.Overloaded, http.Request)> {
-        let pool = if is_control_request(req) { control.share() } else { work.share() }
+        let pool = if is_control_request(req) { control.share() } else if is_orchestrator_call(req) { agents.share() } else { work.share() }
         defer pool.release()
         provide { http.WorkerLane.FromPool(pool) } { http.WorkerLane.try_submit(reactor_id, conn, meta, move req, move body) }
     }
 
     fn drain_into(reactor_id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
         let first = provide { http.WorkerLane.FromPool(control) } { http.WorkerLane.drain_into(reactor_id, mut out) }
-        first + provide { http.WorkerLane.FromPool(work) } { http.WorkerLane.drain_into(reactor_id, mut out) }
+        let second = provide { http.WorkerLane.FromPool(agents) } { http.WorkerLane.drain_into(reactor_id, mut out) }
+        first + second + provide { http.WorkerLane.FromPool(work) } { http.WorkerLane.drain_into(reactor_id, mut out) }
     }
 
-    fn in_flight() -> u64 { control.in_flight() + work.in_flight() }
+    fn in_flight() -> u64 { control.in_flight() + agents.in_flight() + work.in_flight() }
 }
 
 /// Whether this is the page an authorization server sends the user back to. A browser arrives there without a
@@ -245,15 +255,30 @@ priv fn git_output(args: Vec<str>, base_env: Vec<str>, allow_ssh: bool, timeout_
     })?
 }
 
-/// Whether the config of the repository `args` start in, rather than the user's, defines a content filter. Those are
-/// programs under names of its choosing, so no setting turns them all off.
+/// Whether `command` is what Git LFS itself sets up as the filter `key`, word for word: with anything added, git's shell
+/// would run that too.
+priv fn is_lfs_filter(key: str, command: str) -> bool {
+    match key {
+        "filter.lfs.clean" => command == "git-lfs clean -- %f"
+        "filter.lfs.smudge" => command == "git-lfs smudge -- %f" || command == "git-lfs smudge --skip -- %f"
+        "filter.lfs.process" => command == "git-lfs filter-process" || command == "git-lfs filter-process --skip"
+        _ => false
+    }
+}
+
+/// Whether the config of the repository `args` start in, rather than the user's, defines a content filter other than Git
+/// LFS, or a program for Git LFS to run. Those go under names of its choosing, so no setting turns them all off.
 priv fn has_own_filters(args: Vec<str>, base_env: Vec<str>) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
     let argv: Vec<str> = if args.len() > 1u64 && args[0] == "-C" { ["-C", args[1].clone()] } else { [] }
-    argv.append_move(["config", "--includes", "--show-scope", "--name-only", "-z", "--get-regexp", "^filter\\..*\\.(clean|smudge|process)$"])
-    // Scopes and names take turns. Without a match, or outside a repository, there is no output.
+    argv.append_move(["config", "--includes", "--show-scope", "-z", "--get-regexp", "^(filter\\..*\\.(clean|smudge|process)|lfs\\.(customtransfer|extension)\\..*)$"])
+    // Scopes and settings take turns, a setting being its name, a line feed and its value. Without a match, or outside a
+    // repository, there is no output.
     let found = git_output(argv, base_env, false, 15_000_000_000u64)?.stdout.split("\0")
     for i in 0u64..found.len() {
-        if i % 2u64 == 0u64 && (found[i] == "local" || found[i] == "worktree") { return true }
+        if i % 2u64 != 0u64 || !(found[i] == "local" || found[i] == "worktree") { continue }
+        if i + 1u64 >= found.len() { return true }
+        let setting = std.text.splitn(found[i + 1u64], "\n", 2u64)
+        if setting.len() != 2u64 || !is_lfs_filter(setting[0], setting[1]) { return true }
     }
     false
 }
@@ -271,7 +296,7 @@ priv fn run_guarded_git(args: Vec<str>, base_env: Vec<str>, allow_ssh: bool, tim
             let said = agent.strip_ansi(if out.stderr.trim().is_empty() { out.stdout } else { out.stderr }).trim()
             OkReply { ok: false, error: if said.is_empty() { "git failed" } else { said } }
         }
-        .Ok(.None) => OkReply { ok: false, error: "the config of this repository defines content filters, which are programs, so git is not run in it" }
+        .Ok(.None) => OkReply { ok: false, error: OWN_FILTERS }
         .Err(_) => OkReply { ok: false, error: "git could not be run, or took too long" }
     }
 }
@@ -281,32 +306,56 @@ priv fn run_git_argv(args: Vec<str>, base_env: Vec<str> = []) -> OkReply needs {
     run_guarded_git(args, base_env, false, 15_000_000_000u64)
 }
 
-/// An empty path is refused, and so is one git would read as an option.
-priv fn worktree_args_ok(body: WorktreeRequest) -> bool {
-    !body.repo_dir.is_empty() && !body.path.is_empty() && !body.repo_dir.starts_with("-") && !body.path.starts_with("-") && !body.branch.starts_with("-")
+priv fn git_reply(done: Result<(), str>) -> OkReply {
+    match done {
+        .Ok(_) => OkReply { ok: true }
+        .Err(e) => OkReply { ok: false, error: e.clone() }
+    }
 }
 
-priv fn add_worktree(fx: FalqRuntime, body: WorktreeRequest) -> OkReply needs { std.sys.Process } {
+/// The refusal to check files out in a repository that brings content filters of its own; see [[run_guarded_git]].
+priv fn own_filters_refusal(fx: FalqRuntime, dir: str) -> Option<OkReply> needs { std.sys.Process } {
+    let args: Vec<str> = ["-C", dir.clone()]
+    match try has_own_filters(args, fx.base_child_env) {
+        .Ok(false) => .None
+        .Ok(true) => .Some(OkReply { ok: false, error: OWN_FILTERS })
+        .Err(_) => .Some(OkReply { ok: false, error: "git could not be run, or took too long" })
+    }
+}
+
+priv const OWN_FILTERS: str = "the config of this repository defines content filters, which are programs, so git is not run in it"
+
+/// An empty path is refused, and so is one git would read as an option.
+priv fn worktree_args_ok(body: WorktreeRequest) -> bool {
+    !body.repo_dir.is_empty() && !body.path.is_empty() && !body.repo_dir.starts_with("-") && !body.path.starts_with("-") && !body.branch.starts_with("-") && !body.base_ref.starts_with("-")
+}
+
+priv fn add_worktree(fx: FalqRuntime, body: WorktreeRequest) -> OkReply needs { std.sys.Fs, std.sys.Process } {
     if !worktree_args_ok(body) {
         return OkReply { ok: false, error: "invalid worktree arguments" }
     }
     if body.branch.is_empty() {
-        run_git_argv(["-C", body.repo_dir.clone(), "worktree", "add", "--detach", "--", body.path.clone()], fx.base_child_env)
-    } else {
-        run_git_argv(["-C", body.repo_dir.clone(), "worktree", "add", "-B", body.branch.clone(), "--", body.path.clone()], fx.base_child_env)
+        let args: Vec<str> = ["-C", body.repo_dir.clone(), "worktree", "add", "--detach", "--", body.path.clone()]
+        if !body.base_ref.is_empty() { args.push(body.base_ref.clone()) }
+        return run_git_argv(args, fx.base_child_env)
     }
+    if own_filters_refusal(fx, body.repo_dir) is .Some(no) {
+        return no
+    }
+    git_reply(store.git_worktree_add_from(body.repo_dir, store.GitWorktreeSpec { path: body.path.clone(), branch: body.branch.clone(), base_ref: body.base_ref.clone(), reset_existing: body.reset_existing }))
 }
 
-priv fn drop_worktree(fx: FalqRuntime, body: WorktreeRequest) -> OkReply needs { std.sys.Process } {
+priv fn drop_worktree(body: WorktreeRequest) -> OkReply needs { std.sys.Fs, std.sys.Process } {
     if !worktree_args_ok(body) {
         return OkReply { ok: false, error: "invalid worktree arguments" }
     }
-    run_git_argv(["-C", body.repo_dir.clone(), "worktree", "remove", "--force", "--", body.path.clone()], fx.base_child_env)
+    git_reply(store.git_worktree_remove_checked(body.repo_dir, body.path, body.force))
 }
 
-/// Writes checkpoints back under write leases held by `holder`. Every file is leased before the first is written,
-/// so a file some turn is writing refuses the whole restore instead of leaving half of it done.
-priv fn restore_checkpoints(fx: FalqRuntime, holder: str, tool: str, rows: [store.CheckpointRow]) -> UndoReply needs { std.sys.Fs } {
+/// Writes checkpoints back, and removes the files that did not exist, under write leases held by `holder`. Every file is
+/// leased before the first is written, so a file some turn is writing refuses the whole restore instead of leaving half
+/// of it done.
+priv fn restore_checkpoints(fx: FalqRuntime, holder: str, tool: str, rows: [store.FullCheckpointRow]) -> UndoReply needs { std.sys.Fs } {
     let held: Vec<str> = []
     defer {
         for key in held.clone() {
@@ -324,10 +373,16 @@ priv fn restore_checkpoints(fx: FalqRuntime, holder: str, tool: str, rows: [stor
     let restored: u64 = 0u64
     for i in 0u64..rows.len() {
         let cp = rows[i]
-        if (try std.sys.write_text(held[i], cp.before_content)).is_err() {
+        let put_back = if cp.was_missing {
+            let gone = try std.sys.Fs.remove(held[i])
+            gone.is_ok() || (gone is .Err(e) && e.kind == .NotFound)
+        } else {
+            (try std.sys.write_text(held[i], cp.before_content)).is_ok()
+        }
+        if !put_back {
             return UndoReply { ok: false, restored_files: restored, error: "failed restoring ${cp.path}" }
         }
-        guard_finish_file_write(fx, holder, held[i], .Some(durable.content_hash64(cp.before_content)))
+        guard_finish_file_write(fx, holder, held[i], if cp.was_missing { .None } else { .Some(durable.content_hash64(cp.before_content)) })
         restored += 1u64
     }
     UndoReply { ok: true, restored_files: restored }
@@ -336,7 +391,7 @@ priv fn restore_checkpoints(fx: FalqRuntime, holder: str, tool: str, rows: [stor
 /// Puts back every file `turn_id` changed. The undo holds its leases under a name of its own, not the turn's: a turn
 /// still running must read the restored files again before it edits them.
 priv fn undo_turn_files(fx: FalqRuntime, turn_id: str) -> UndoReply needs { std.sys.Fs } {
-    let listed = std.sync.Shared.with_mutex<store.Store, Option<Vec<store.CheckpointRow>>>(fx.db) { mut s => (try s.list_checkpoints(turn_id)).ok() }
+    let listed = std.sync.Shared.with_mutex<store.Store, Option<Vec<store.FullCheckpointRow>>>(fx.db) { mut s => (try s.list_turn_checkpoints_full(turn_id)).ok() }
     let .Some(rows) = listed else {
         return UndoReply { ok: false, error: "cannot read the turn's checkpoints" }
     }
@@ -517,7 +572,7 @@ priv fn send_from_client(fx: FalqRuntime, id: str, body: SendRequest, parent: ot
     // A turn that waits for /confirm would hold this worker until a person answers.
     if body.sync && mode != agent.MODE_APPROVAL_REQUIRED && fx.turns.claim_turn(turn_id) is .Some(job) {
         execute_turn(fx, job)
-        if turn_by_op(fx, body.op_id) is .Some(row) {
+        if turn_by_op(fx, id, body.op_id) is .Some(row) {
             return SendReply {
                 ok: parse_turn_phase(row.phase) == .Some(.Completed),
                 turn_id: turn_id,

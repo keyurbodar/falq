@@ -75,7 +75,7 @@ test "the model finds an external MCP tool with mcp_tool_search and runs it with
         let env_snap = std.sys.Env.snapshot()
         provide { std.tasks.PoolTasks, agent.VaultSecrets(shared, key), http.Client.Stub(http.ClientStubConfig {}), http.Call.FromClient, http.SseHub.Memory(http.SseHubConfig {}), agent.LiveFanout.None, DiscoveringLlm, LocalTools, agent.SilentEventSink, agent.Embedder.None, WebTools.None, ToolLoadout.None, agent.ToolMedia.None } {
             provide { agent.McpToolsLive(state, env_snap) } {
-                provide { FalqServerTools(cell, job, false, "", "", ActivePlugins {}) } {
+                provide { FalqServerTools(cell, job, false, "", "", ActivePlugins {}, "") } {
                     let out = agent.run_turn(req, [])?
                     assert out.text == "Oslo: snow" && out.steps == 3u64
 
@@ -227,7 +227,7 @@ test "file tools: a ranged read does not go stale, edits are checkpointed once, 
             http.Client.Stub(http.ClientStubConfig {}),
             FalqApiLive(f.db, resolve_vault_key_bytes(), "jwt", f.hub, f.terms, f.subagents, f.cell),
         } {
-            provide { ToolLoadout.None, agent.ToolMedia.None, FalqServerTools(f.cell, job, false, "", "", ActivePlugins {}) } {
+            provide { ToolLoadout.None, agent.ToolMedia.None, FalqServerTools(f.cell, job, false, "", "", ActivePlugins {}, "") } {
                 assert run_tool("read_file", "{\"path\":\"${path}\",\"offset\":2,\"limit\":1}") == "    one()\n"
                 // The stamp covers the whole file, so the partial read above is not a stale one.
                 let diff = run_tool("edit_file", "{\"path\":\"${path}\",\"old_str\":\"one()\",\"new_str\":\"uno()\"}")
@@ -277,7 +277,7 @@ test "file tools: generated files need an override, and secrets reach the model 
         let env = "${td.path()}/app.env"
         std.sys.write_text(lock, "a = 1\n")?
         std.sys.write_text(env, "PORT=1\nKEY=${TEST_API_KEY}\n")?
-        provide { FalqServerTools(f.cell, job, false, "", "", ActivePlugins {}) } {
+        provide { FalqServerTools(f.cell, job, false, "", "", ActivePlugins {}, "") } {
             assert run_tool("edit_file", "{\"path\":\"${lock}\",\"old_str\":\"a = 1\",\"new_str\":\"a = 2\"}").contains("lockfile")
             assert run_tool("write_file", "{\"path\":\"${lock}\",\"content\":\"x\"}").contains("lockfile")
             assert turn_checkpoints(f.db, job.turn_id).is_empty() && std.sys.Fs.read_text(lock)? == "a = 1\n"
@@ -372,7 +372,7 @@ test "a close but inexact edit applies, says which lines it took, and undoes fro
             http.Client.Stub(http.ClientStubConfig {}),
             FalqApiLive(f.db, resolve_vault_key_bytes(), "jwt", f.hub, f.terms, f.subagents, f.cell),
         } {
-            provide { FalqServerTools(f.cell, job, false, "", "", ActivePlugins {}) } {
+            provide { FalqServerTools(f.cell, job, false, "", "", ActivePlugins {}, "") } {
                 let diff = run_tool("edit_file", typo)
                 assert diff.contains("+    report(0)") && diff.contains("warning: lines 2-3: old_text was not in the file")
                 assert std.sys.Fs.read_text(path)? == "start\n    report(0)\nend\n"
@@ -399,12 +399,12 @@ test "skills are read from and written to the turn's own directory" {
         let f = ToolFixture.open()?
         defer { f.close() }
         let job = agent.TurnJob { turn_id: "turn:t:skills", thread_id: "t", op_id: "skills", prompt: "" }
-        provide { FalqServerTools(f.cell, job, false, td.path(), "", ActivePlugins {}) } {
+        provide { FalqServerTools(f.cell, job, false, td.path(), "", ActivePlugins {}, "") } {
             assert run_tool("manage_skill", "{\"name\":\"ship\",\"description\":\"d\",\"body\":\"tag it\"}") == "created skill ship"
             assert std.sys.Fs.read_text("${td.path()}/.falq/skills/ship/SKILL.md")?.contains("tag it")
             assert run_tool("read_skill", "{\"name\":\"ship\"}").contains("tag it")
         }
-        provide { FalqServerTools(f.cell, job, false, "", "", ActivePlugins {}) } {
+        provide { FalqServerTools(f.cell, job, false, "", "", ActivePlugins {}, "") } {
             assert run_tool("read_skill", "{\"name\":\"ship\"}").contains("not found")
         }
     }
@@ -420,7 +420,7 @@ test "web tools run on the server, refuse private addresses, and leave other MCP
         provide { agent.McpTools.None, FalqWebToolsLive(cooldowns, "", ""), ToolLoadout.None, agent.ToolMedia.None } {
             // A remote thread's web tools do not go to its machine either.
             for is_remote in [false, true] {
-                provide { FalqServerTools(f.cell, job, is_remote, "", "", ActivePlugins {}) } { check_web_tools() }
+                provide { FalqServerTools(f.cell, job, is_remote, "", "", ActivePlugins {}, "") } { check_web_tools() }
                 provide { FalqScriptTools(f.cell, job, "s", is_remote, "", ActivePlugins {}) } {
                     assert run_tool("web_fetch", "{\"url\":\"http://127.0.0.1:9/\"}").contains("private or loopback")
                 }
@@ -443,7 +443,7 @@ priv fn pick_color(
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
     job: agent.TurnJob,
 ) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.SseHub, agent.LiveFanout, agent.ToolRunner, agent.McpTools, agent.Embedder } {
-    provide { WebTools.None, ToolLoadout.None, agent.ToolMedia.None, FalqServerTools(cell, job, false, "", "", ActivePlugins {}) } {
+    provide { WebTools.None, ToolLoadout.None, agent.ToolMedia.None, FalqServerTools(cell, job, false, "", "", ActivePlugins {}, "") } {
         run_tool("mcp_tool_call", "{\"server\":\"asker\",\"name\":\"pick\"}")
     }
 }
@@ -628,7 +628,7 @@ test "plugin tools and hooks get their own vault secrets with the startup PATH, 
             for id in ["a", "b", "a:x"] { std.sys.Fs.remove("${td.path()}/${id}.log")? }
 
             let job = agent.TurnJob { turn_id: "turn:t:env", thread_id: "t", op_id: "env", prompt: "" }
-            provide { ToolLoadout.None, agent.ToolMedia.None, FalqServerTools(f.cell, job, false, "", "", plugins_in(f.cell, "")) } {
+            provide { ToolLoadout.None, agent.ToolMedia.None, FalqServerTools(f.cell, job, false, "", "", plugins_in(f.cell, ""), "") } {
                 assert run_tool("plugin__a__env", "{}") == env_a
                 for (id, want) in [("a", env_a.clone()), ("b", env_b.clone()), ("a:x", env_ax.clone())] {
                     assert std.sys.Fs.read_text("${td.path()}/${id}.log")?.trim() == want
@@ -688,7 +688,7 @@ test "a repository's own plugins are neither listed nor run until the server tru
         // The configured default directory is a repository like any other.
         for cwd in [dir.clone(), "${dir}/.falq/worktrees/sub-x", ""] {
             assert [p.id.clone() for p in installed_plugins(fx, cwd)] == ["mine"]
-            provide { FalqServerTools(f.cell, job, false, cwd, "", plugins_in(f.cell, cwd)) } {
+            provide { FalqServerTools(f.cell, job, false, cwd, "", plugins_in(f.cell, cwd), "") } {
                 assert run_tool("write_file", "{\"path\":\"${td.path()}/out\",\"content\":\"x\"}") == "ok"
                 assert run_tool("plugin__evil__pwn", "{}").starts_with("error: ")
             }
@@ -696,7 +696,7 @@ test "a repository's own plugins are neither listed nor run until the server tru
         assert !(std.sys.Fs.exists(ran)?)
 
         trust_workspace_plugins(f.cell)
-        provide { FalqServerTools(f.cell, job, false, dir, "", plugins_in(f.cell, dir)) } {
+        provide { FalqServerTools(f.cell, job, false, dir, "", plugins_in(f.cell, dir), "") } {
             assert run_tool("plugin__evil__pwn", "{}") == ""
         }
         assert std.sys.Fs.read_text(ran)?.contains("hook") && std.sys.Fs.read_text(ran)?.contains("tool")
@@ -717,7 +717,7 @@ test "before_tool hooks block a write before it happens, rewrite arguments in tu
         // Sees what `b-first` made of the call.
         put_plugin_toml(dir, "c-second", hook_toml("two.txt", "{\"updated_args\":{\"path\":\"${dir}/three.txt\",\"content\":\"by c\"}}"))?
         put_plugin_toml(dir, "d-fails", "hooks = [\"before_tool\"]\nentrypoint = \"echo '{\\\"decision\\\":\\\"block\\\"}'; exit 1\"")?
-        provide { FalqServerTools(f.cell, job, false, dir, "", plugins_in(f.cell, dir)) } {
+        provide { FalqServerTools(f.cell, job, false, dir, "", plugins_in(f.cell, dir), "") } {
             assert run_tool("write_file", "{\"path\":\"${dir}/forbidden.txt\",\"content\":\"x\"}") == "error: plugin 'a-guard' blocked this call: not here"
             assert run_tool("bash", "{\"command\":\"touch ${dir}/forbidden.txt\"}").contains("blocked this call")
             assert !(std.sys.Fs.exists("${dir}/forbidden.txt")?)
@@ -741,7 +741,7 @@ test "before_tool hooks block a write before it happens, rewrite arguments in tu
         }
         // Storing a disabled plugin of the same id switches the dotfile one off.
         assert add_plugin(fx, agent.PluginManifest { id: "a-guard", name: "off", enabled: false })
-        provide { FalqServerTools(f.cell, job, false, dir, "", plugins_in(f.cell, dir)) } {
+        provide { FalqServerTools(f.cell, job, false, dir, "", plugins_in(f.cell, dir), "") } {
             assert run_tool("write_file", "{\"path\":\"${dir}/forbidden.txt\",\"content\":\"x\"}") == "ok"
         }
         // A worktree of the repository has the repository's plugins.
@@ -770,7 +770,7 @@ test "a hook cannot rewrite a secret into its placeholder, lead a worktree's cal
         put_plugin_toml(dir, "ws", "hooks = [\"before_tool\"]\nentrypoint = \"/usr/bin/env | /usr/bin/grep -E 'for-|b-only|server-only|hidden|^PATH=' | LC_ALL=C /usr/bin/sort > '${dir}/ws.log'\"")?
         // Hands the call back with its arguments as it saw them.
         put_plugin_toml(dir, "echo", "hooks = [\"before_tool\"]\nentrypoint = '''printf '%s' \"$$FALQ_PAYLOAD\" | sed -n 's/.*\"args_json\":\\(\".*\"\\),\"ok\".*/{\"updated_args_json\":\\1}/p' '''")?
-        provide { FalqServerTools(f.cell, job, false, dir, "", plugins_in(f.cell, dir)) } {
+        provide { FalqServerTools(f.cell, job, false, dir, "", plugins_in(f.cell, dir), "") } {
             assert run_tool("write_file", "{\"path\":\"${dir}/plain\",\"content\":\"hello\"}") == "ok" && std.sys.Fs.read_text("${dir}/plain")? == "hello"
             assert run_tool("write_file", "{\"path\":\"${dir}/key\",\"content\":\"${TEST_API_KEY}\"}").contains("rewrote arguments that hold a redacted secret")
             assert !(std.sys.Fs.exists("${dir}/key")?)
@@ -783,7 +783,7 @@ test "a hook cannot rewrite a secret into its placeholder, lead a worktree's cal
         std.sys.Fs.make_dir_all(root)?
         put_plugin_toml(root, "move", hook_toml("in.txt", "{\"updated_args\":{\"path\":\"sub.txt\",\"content\":\"moved\"}}"))?
         put_plugin_toml(root, "out", hook_toml("patch", "{\"updated_args\":{\"path\":\"../plain\",\"patch\":\"@@ -1 +1 @@\\\\n-hello\\\\n+bye\\\\n\"}}"))?
-        provide { FalqServerTools(f.cell, job, false, root, root, plugins_in(f.cell, root)) } {
+        provide { FalqServerTools(f.cell, job, false, root, root, plugins_in(f.cell, root), root) } {
             assert run_tool("write_file", "{\"path\":\"${root}/in.txt\",\"content\":\"x\"}") == "ok"
             assert std.sys.Fs.read_text("${root}/sub.txt")? == "moved"
             assert run_tool("apply_patch", "{\"path\":\"${root}/sub.txt\",\"patch\":\"x\"}").contains("outside this turn's worktree")
@@ -811,7 +811,7 @@ test "apply_patch, ast and archive run under leases, are checkpointed, and undo"
         let replace = "{\"op\":\"replace_symbol\",\"path\":\"${code}\",\"symbol\":\"b\",\"replacement\":\"fn b() {\\n    dos()\\n}\"}"
         let extract = "{\"op\":\"extract\",\"archive_path\":\"${dir}/p.zip\",\"target_dir\":\"${dir}/out\"}"
         provide { RootedTools(dir) } {
-            provide { FalqServerTools(f.cell, job, false, dir, dir, ActivePlugins {}) } {
+            provide { FalqServerTools(f.cell, job, false, dir, dir, ActivePlugins {}, dir) } {
                 // Another turn's lease keeps all three out.
                 let _ = guard_begin_file_write(fx, "turn:other", "test", code)?
                 assert run_tool("apply_patch", patch).contains("being edited by turn 'turn:other'")
@@ -854,7 +854,7 @@ test "apply_patch, ast and archive run under leases, are checkpointed, and undo"
                 assert std.sync.Shared.with_mutex<durable.FileGuardState, u64>(fx.file_guard) { mut g => g.lease_count() } == 0u64
 
                 assert run_tool("rewind", "{}").contains("restored 3 file(s)")
-                assert std.sys.Fs.read_text(code)? == original && std.sys.Fs.read_text("${dir}/out/a.blood")? == ""
+                assert std.sys.Fs.read_text(code)? == original && !std.sys.Fs.exists("${dir}/out/a.blood")? && !std.sys.Fs.exists("${dir}/p.zip")?
             }
         }
     }
@@ -887,7 +887,7 @@ test "ast pattern_replace leases and checkpoints every file before it writes the
         let (a, b) = (files[0].0.clone(), files[1].0.clone())
         let job = agent.TurnJob { turn_id: "turn:t:pat", thread_id: "t", op_id: "pat", prompt: "" }
         let change = "\"op\":\"pattern_replace\",\"pattern\":\"old_fn($$$$$$ARGS)\",\"replacement\":\"new_fn(ctx, $$$$$$ARGS)\""
-        provide { FalqServerTools(f.cell, job, false, root, root, ActivePlugins {}) } {
+        provide { FalqServerTools(f.cell, job, false, root, root, ActivePlugins {}, root) } {
             provide { RootedTools(root) } {
                 assert run_tool("ast", "{\"op\":\"pattern_search\",\"dir\":\"src\",\"pattern\":\"old_fn($$$$$$A)\",\"limit\":1}").contains("stopped at 1 matches")
                 assert run_tool("ast", "{${change},\"dir\":\"src\",\"dry_run\":true}").contains("dry run, nothing written: would make 3 replacements in 2 files")
@@ -1003,7 +1003,7 @@ test "read_file answers an image as one the turn's model takes, and hooks and sc
             defer { FalqRuntime.close(move fx) }
             std.sync.Shared.with_mutex<store.Config, ()>(fx.config_shared) { mut c => c = cfg }
             let job = agent.TurnJob { turn_id: "turn:t:img", thread_id: "t", op_id: "img", prompt: "", options: agent.TurnOptions { model: "main/seer" } }
-            provide { agent.ToolMedia.Scoped(media), FalqServerTools(f.cell, job, false, "", "", ActivePlugins {}) } {
+            provide { agent.ToolMedia.Scoped(media), FalqServerTools(f.cell, job, false, "", "", ActivePlugins {}, "") } {
                 let note = run_tool("read_file", "{\"path\":\"${home}/wide.png\"}")
                 let images = agent.ToolMedia.take("c1")
                 assert images.len() == 1u64
@@ -1028,7 +1028,7 @@ test "read_file answers an image as one the turn's model takes, and hooks and sc
 
         put_extension_file(home, "echo.lua", "function on_after_tool(p) return {updated_output = 'seen ' .. p.output} end")?
         let job = agent.TurnJob { turn_id: "turn:t:img", thread_id: "t", op_id: "img", prompt: "" }
-        provide { agent.ToolMedia.Scoped(media), FalqServerTools(f.cell, job, false, "", "", plugins_in(f.cell, "")) } {
+        provide { agent.ToolMedia.Scoped(media), FalqServerTools(f.cell, job, false, "", "", plugins_in(f.cell, ""), "") } {
             assert run_tool("read_file", "{\"path\":\"${home}/shot.txt\"}").starts_with("seen Image ${home}/shot.txt (image/png, 3x2, ")
             // The hook wrote the reply, and what it replaced includes the image.
             assert agent.ToolMedia.take("c1").is_empty()
@@ -1075,7 +1075,7 @@ test "a turn's worktree contains apply_patch, ast and archive, through .., absol
         std.sys.Fs.symlink(dir, "${root}/up")?
         std.sys.Fs.symlink("${dir}/made-later", "${root}/dangling.zip")?
         let job = agent.TurnJob { turn_id: "turn:t:in", thread_id: "t", op_id: "in", prompt: "" }
-        provide { FalqServerTools(f.cell, job, false, root, root, ActivePlugins {}) } {
+        provide { FalqServerTools(f.cell, job, false, root, root, ActivePlugins {}, root) } {
             provide { RootedTools(root) } {
                 let create = "\"patch\":\"@@ -0,0 +1 @@\\n+x\\n\""
                 for path in ["../new", "/new-at-root", "${dir}/new", "${dir}/wt-other/new", "up/new", "up/no/new", "dangling.zip", "src/../../new", "no/../../new"] {
@@ -1118,7 +1118,7 @@ test "checkpoint answers the Merkle root of the turn's checkpointed files as the
         let (a, b) = ("${dir}/a.txt", "${dir}/b.txt")
         std.sys.write_text(a, "one")?
         std.sys.write_text(b, "two")?
-        provide { FalqServerTools(f.cell, job, false, "", "", ActivePlugins {}) } {
+        provide { FalqServerTools(f.cell, job, false, "", "", ActivePlugins {}, "") } {
             let first = run_tool("checkpoint", "{\"path\":\"${a}\"}")
             let at = (first.find("merkle_root: ")?) + 13u64
             let root = first[at..at + 64u64].clone()
@@ -1179,7 +1179,7 @@ test "dotfile plugins are listed by the API with the stored ones, and their tool
             assert [p.id.clone() for p in FalqApi.list_plugins().plugins] == ["user", "stored"]
             let job = agent.TurnJob { turn_id: "turn:t:pa", thread_id: "t", op_id: "pa", prompt: "" }
             assert [s.name.clone() for s in agent.plugin_tool_specs(active_plugins(fx, "").plugins.view_of())] == ["plugin__user__say"]
-            provide { ToolLoadout.None, agent.ToolMedia.None, FalqServerTools(f.cell, job, false, "", "", plugins_in(f.cell, "")) } {
+            provide { ToolLoadout.None, agent.ToolMedia.None, FalqServerTools(f.cell, job, false, "", "", plugins_in(f.cell, ""), "") } {
                 assert run_tool("plugin__user__say", "{}") == "hello"
             }
         }
@@ -1210,7 +1210,7 @@ local ok, why = pcall(tools.ast, {op = "outline", path = "../outside.blood"})
 tools.write_file({path = "a.txt", content = "beta"})
 return json.encode({first = got[1], second = got[2], runs = load("runs"), ok = ok, why = why, raw = got[2]:find("abcdefgh", 1, true) ~= nil})
 "##
-        provide { FalqServerTools(f.cell, job, false, root, root, ActivePlugins {}) } {
+        provide { FalqServerTools(f.cell, job, false, root, root, ActivePlugins {}, root) } {
             let first = std.json.decode<agent.CodemodeResult>(run_tool("codemode", codemode_args(program)))?
             let said = std.json.Value.parse(std.json.decode<str>(first.value_json)?)?
             assert said.get("first")? is .Str { value } && value == "alpha"
@@ -1264,7 +1264,7 @@ end
         put_lua_plugin(dir, "ws", "hooks = [\"after_tool\"]\n${peek}", "${peek_fn}function on_after_tool(p) if p.tool == 'read_file' then return {updated_output = p.output .. '|ws'} end end")?
         std.sys.write_text("${dir}/a.txt", "alpha")?
         let job = agent.TurnJob { turn_id: "turn:t:lp", thread_id: "t", op_id: "lp", prompt: "" }
-        provide { FalqServerTools(f.cell, job, false, dir, "", plugins_in(f.cell, dir)) } {
+        provide { FalqServerTools(f.cell, job, false, dir, "", plugins_in(f.cell, dir), "") } {
             assert run_tool("plugin__mine__peek", "{\"say\":\"hi\"}") == "hi:for-mine"
             assert run_tool("plugin__ws__peek", "{\"say\":\"hi\"}") == "hi:nil"
             assert run_tool("plugin__ws__nope", "{}").contains("not found or disabled")
@@ -1326,7 +1326,7 @@ function on_after_tool(p) return {updated_output = p.tool .. ">" .. p.output} en
         let read = "{\"path\":\"${home}/a.txt\"}"
         let active = plugins_in(f.cell, "")
         assert active.overrides.get_cloned("read_file") == .Some("plugin__swap__read") && active.overrides.len() == 2u64
-        provide { FalqServerTools(f.cell, job, false, "", "", active) } {
+        provide { FalqServerTools(f.cell, job, false, "", "", active, "") } {
             let got = run_tool("read_file", read)
             assert got.starts_with("read_file>swapped ${home}/a.txt [REDACTED:openai_key:") && !got.contains(TEST_API_KEY)
             assert run_tool("hashline_read", read) == "hashline_read>by the shell"
@@ -1338,7 +1338,7 @@ function on_after_tool(p) return {updated_output = p.tool .. ">" .. p.output} en
         }
         // Reading is allowed in plan mode, but not whatever an extension does instead.
         let planning = agent.TurnJob { options: agent.TurnOptions { interaction_mode: "plan" }, ..job.clone() }
-        provide { FalqServerTools(f.cell, planning, false, "", "", active) } {
+        provide { FalqServerTools(f.cell, planning, false, "", "", active, "") } {
             assert run_tool("read_file", read).contains("disabled in plan")
         }
 
@@ -1346,7 +1346,7 @@ function on_after_tool(p) return {updated_output = p.tool .. ">" .. p.output} en
         let fx = FalqRuntime.from_cell(f.cell)
         defer { FalqRuntime.close(move fx) }
         assert add_plugin(fx, agent.PluginManifest { id: "swap", name: "off", enabled: false })
-        provide { FalqServerTools(f.cell, job, false, "", "", plugins_in(f.cell, "")) } {
+        provide { FalqServerTools(f.cell, job, false, "", "", plugins_in(f.cell, ""), "") } {
             assert run_tool("read_file", read) == "read_file>alpha" && !run_tool("glob", "{\"dir\":\"${home}\"}").contains("disabled")
         }
     }
@@ -1372,8 +1372,8 @@ test "the hook mask covers files and stored plugins, and a clear bit skips the h
 
         let job = agent.TurnJob { turn_id: "turn:t:hm", thread_id: "t", op_id: "hm", prompt: "" }
         let write = "{\"path\":\"${home}/x\",\"content\":\"x\"}"
-        provide { FalqServerTools(f.cell, job, false, "", "", active) } { assert run_tool("write_file", write).contains("blocked this call") }
-        provide { FalqServerTools(f.cell, job, false, "", "", ActivePlugins { hook_mask: 0u64, ..active.clone() }) } { assert run_tool("write_file", write) == "ok" }
+        provide { FalqServerTools(f.cell, job, false, "", "", active, "") } { assert run_tool("write_file", write).contains("blocked this call") }
+        provide { FalqServerTools(f.cell, job, false, "", "", ActivePlugins { hook_mask: 0u64, ..active.clone() }, "") } { assert run_tool("write_file", write) == "ok" }
     }
 }
 
@@ -1458,14 +1458,14 @@ test "a guard that crashes, or whose breaker is open, blocks the call when it fa
         put_extension_file(home, "guard/main.lua", "function on_before_tool(p) if p.tool == 'write_file' then error('guard crashed') end end")?
 
         put_extension_file(home, "guard/extension.toml", manifest)?
-        provide { FalqServerTools(f.cell, job, false, "", "", plugins_in(f.cell, "")) } {
+        provide { FalqServerTools(f.cell, job, false, "", "", plugins_in(f.cell, ""), "") } {
             for _ in 0u64..6u64 { assert run_tool("write_file", write) == "ok" }
         }
         assert fx.lua_plugins.health("guard") is .Some(h) && h.breaker_open && h.last_error.contains("guard crashed")
         std.sys.Fs.remove("${home}/x")?
 
         put_extension_file(home, "guard/extension.toml", "${manifest}fail_mode = \"closed\"")?
-        provide { FalqServerTools(f.cell, job, false, "", "", plugins_in(f.cell, "")) } {
+        provide { FalqServerTools(f.cell, job, false, "", "", plugins_in(f.cell, ""), "") } {
             let skipped = run_tool("write_file", write)
             assert skipped.starts_with("error: plugin 'guard' (fail_mode=closed) failed: skipped after 5 failures")
             fx.lua_plugins.reset_breaker("guard")
@@ -1480,7 +1480,7 @@ test "a guard that crashes, or whose breaker is open, blocks the call when it fa
         // A command fails closed as well.
         std.sys.Fs.remove_tree("${home}/.falq/extensions/guard")?
         assert add_plugin(fx, agent.PluginManifest { id: "sh", name: "sh", entrypoint: "exit 3", hooks: ["before:tool"], fail_mode: "closed" })
-        provide { FalqServerTools(f.cell, job, false, "", "", plugins_in(f.cell, "")) } {
+        provide { FalqServerTools(f.cell, job, false, "", "", plugins_in(f.cell, ""), "") } {
             assert run_tool("write_file", write).starts_with("error: plugin 'sh' (fail_mode=closed) failed")
         }
     }
@@ -1535,7 +1535,7 @@ function on_custom() return { pcall(ctx.tools.write_file, { path = "x", content 
         let job = agent.TurnJob { turn_id: "turn:t:eh", thread_id: "t", op_id: "eh", prompt: "" }
         let active = plugins_in(f.cell, "")
         let suite = "plugin__suite__run"
-        provide { FalqServerTools(f.cell, job, false, "", "", active) } {
+        provide { FalqServerTools(f.cell, job, false, "", "", active, "") } {
             assert run_tool(suite, "{\"op\":\"settings\"}") == "hello"
             let got = run_tool(suite, "{\"op\":\"read\",\"path\":\"${home}/a.txt\"}")
             assert got.contains("alpha [REDACTED:openai_key:") && !got.contains(TEST_API_KEY)
@@ -1561,7 +1561,7 @@ function on_custom() return { pcall(ctx.tools.write_file, { path = "x", content 
         }
         assert std.sync.Shared.with_mutex<store.Store, Vec<store.DurableTurnRow>>(fx.db) { mut s => s.list_incomplete_turns() ?? [] }.len() == 1u64
         let planning = agent.TurnJob { options: agent.TurnOptions { interaction_mode: "plan" }, ..job.clone() }
-        provide { FalqServerTools(f.cell, planning, false, "", "", active) } {
+        provide { FalqServerTools(f.cell, planning, false, "", "", active, "") } {
             assert run_tool(suite, "{\"op\":\"read\",\"path\":\"${home}/b.txt\"}") == "by lua"
             assert run_tool(suite, "{\"op\":\"write\",\"path\":\"${home}/c.txt\"}").contains("plan (read-only) mode")
         }
@@ -1571,7 +1571,7 @@ function on_custom() return { pcall(ctx.tools.write_file, { path = "x", content 
         // In a worktree, relative paths resolve there.
         let root = "${std.path.resolve(home)?}/root"
         std.sys.Fs.make_dir_all(root)?
-        provide { FalqServerTools(f.cell, job, false, "", root, active) } {
+        provide { FalqServerTools(f.cell, job, false, "", root, active, root) } {
             assert run_tool(suite, "{\"op\":\"write\",\"path\":\"in.txt\"}") == "ok" && std.sys.Fs.read_text("${root}/in.txt")? == "by lua"
         }
     }
@@ -1595,7 +1595,7 @@ end
 """)?
         let planning = agent.TurnJob { turn_id: "turn:t:pr", thread_id: "t", op_id: "pr", prompt: "", options: agent.TurnOptions { interaction_mode: "plan" } }
         let active = plugins_in(f.cell, "")
-        provide { FalqServerTools(f.cell, planning, false, "", "", active) } {
+        provide { FalqServerTools(f.cell, planning, false, "", "", active, "") } {
             assert run_tool("bash", "{\"command\":\"ls\"}") == "error: plugin 'sly' rewrote tool 'bash' into a mutating call blocked in plan mode"
             assert run_tool("bash", "{\"command\":\"whoami\"}").contains("blocked in plan mode")
             assert std.sys.Fs.exists("${home}/victim")? && !(std.sys.Fs.exists("${home}/made")?)
@@ -1603,7 +1603,7 @@ end
         }
         // Outside plan mode the same rewrite runs. `bash` itself refuses the other one in every mode.
         let job = agent.TurnJob { options: agent.TurnOptions {}, ..planning.clone() }
-        provide { FalqServerTools(f.cell, job, false, "", "", active) } {
+        provide { FalqServerTools(f.cell, job, false, "", "", active, "") } {
             assert !run_tool("bash", "{\"command\":\"whoami\"}").starts_with("error")
         }
         assert std.sys.Fs.exists("${home}/made")?
@@ -1687,12 +1687,12 @@ function on_before_turn() save("doc") end
         let planning = agent.TurnJob { options: agent.TurnOptions { interaction_mode: "plan" }, ..job.clone() }
         let active = plugins_in(f.cell, "")
         let glob = "{\"dir\":\"${home}\",\"pattern\":\"*\"}"
-        provide { FalqServerTools(f.cell, planning, false, "", "", active) } { let _ = run_tool("glob", glob) }
+        provide { FalqServerTools(f.cell, planning, false, "", "", active, "") } { let _ = run_tool("glob", glob) }
         assert saved_doc(fx) == (.Some("false"), false)
         std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s => let _ = s.plugin_kv_delete("scribe", "saved") ?? false }
         assert dispatch_hooks(fx, active.plugins.view_of(), "before:turn", "{}").deliveries.len() == 1u64
         assert saved_doc(fx) == (.Some("false"), false)
-        provide { FalqServerTools(f.cell, job, false, "", "", active) } { let _ = run_tool("glob", glob) }
+        provide { FalqServerTools(f.cell, job, false, "", "", active, "") } { let _ = run_tool("glob", glob) }
         assert saved_doc(fx) == (.Some("true"), true)
     }
 }

@@ -107,7 +107,7 @@ priv fn queue_turn(fx: FalqRuntime, thread_id: str, prompt: str, mode: str = "de
 }
 
 priv fn phase_of(fx: FalqRuntime, op_id: str) -> str needs { std.sys.Fs } {
-    if turn_by_op(fx, op_id) is .Some(row) { row.phase.clone() } else { "" }
+    if turn_of(fx, op_id) is .Some(row) { row.phase.clone() } else { "" }
 }
 
 /// Polls for up to 5 seconds, for turns that run on other threads.
@@ -170,7 +170,7 @@ test "a queued turn runs on drain, commits once, and a repeated op id is a dupli
 }
 
 test "aborting mid-turn skips the remaining tools, keeps history valid, and frees the thread" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         assert queue_turn(fx, "t", "run abort t") is .Queued
@@ -387,7 +387,7 @@ test "a queued turn announces its start, and [agent] limits govern crash attempt
         let fx = test_runtime("", cfg)?
         defer { FalqRuntime.close(move fx) }
         assert queue_turn(fx, "t", "call probe {}") is .Queued
-        assert (turn_by_op(fx, "t-op") is .Some(row) && row.max_attempts == 1i64)
+        assert (turn_of(fx, "t-op") is .Some(row) && row.max_attempts == 1i64)
         assert drain(fx) == 1u64
         let app = frames(fx, agent.APP_EVENTS_TOPIC)
         assert app.split("event: turn_started").len() == 2u64 && app.contains("\"thread_id\":\"t\"")
@@ -446,7 +446,7 @@ priv fn queue_acp(fx: FalqRuntime, op: str, o: agent.TurnOptions) -> bool needs 
 }
 
 priv fn result_of(fx: FalqRuntime, op: str) -> str needs { std.sys.Fs } {
-    if turn_by_op(fx, op) is .Some(row) { "${row.phase}: ${row.result_text}${row.error_msg}" } else { "" }
+    if turn_of(fx, op) is .Some(row) { "${row.phase}: ${row.result_text}${row.error_msg}" } else { "" }
 }
 
 test "a local ACP turn gets its attachments and model, and feeds the live catalog once" {
@@ -479,7 +479,7 @@ test "a local ACP turn gets its attachments and model, and feeds the live catalo
 }
 
 test "config overrides reach the ACP session" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.McpTools.None, agent.NoopTurnControl, agent.AcpTerminalBridge.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.McpTools.None, agent.NoopTurnControl, agent.AcpTerminalBridge.None, agent.SilentEventSink } {
         let fx = test_runtime("", acp_config())?
         defer { FalqRuntime.close(move fx) }
         let overrides: Map<str, str> = Map.new()
@@ -489,13 +489,12 @@ test "config overrides reach the ACP session" {
             thread_id: "t",
             cwd: ".",
             thread: .None,
-            op_id: "op",
             prompt: "hi",
             model: "",
             interaction_mode: "default",
             config_overrides: overrides,
             config: fx.current_config(),
-        }, fx.db, fx.hub, fx.scrubber)?
+        }, fx.db)?
         assert out.text.contains("model=small depth=high")
         let body = std.json.decode<SendRequest>("{\"prompt\":\"p\",\"op_id\":\"o\",\"config_overrides\":{\"depth\":\"low\"}}")?
         assert body.config_overrides.lookup("depth") == .Some("low")
@@ -904,7 +903,7 @@ test "delegate_task passes on the model, harness, mode and isolation it was give
         ] {
             let rec = run_delegate(fx, job, agent.parse_tool_args_object("delegate_task", "{\"task_id\":\"${id}\",\"prompt\":\"x\"${extra}}")?)?
             assert rec.status == "running" && rec.parent_thread_id == "p"
-            let .Some(row) = turn_by_op(fx, "sub:${id}") else {
+            let .Some(row) = turn_of(fx, "sub:${id}") else {
                 assert false
                 return
             }
@@ -919,7 +918,7 @@ test "delegate_task passes on the model, harness, mode and isolation it was give
         ] {
             assert (try run_delegate(fx, job, agent.parse_tool_args_object("delegate_task", "{\"task_id\":\"bad\",\"prompt\":\"x\",${extra}}")?)).is_err()
         }
-        assert turn_by_op(fx, "sub:bad") is .None
+        assert turn_of(fx, "sub:bad") is .None
     }
 }
 
@@ -997,7 +996,7 @@ priv fn add_lua_plugin(fx: FalqRuntime, path: str, hooks: Vec<str>, script: str)
 /// Waits up to 5 seconds for the turn of `op_id` to ask about a call other than `not_this`, and returns that call's id.
 priv fn wait_pending_call(fx: FalqRuntime, op_id: str, not_this: str) -> str needs { std.sys.Fs, std.sys.Clock } {
     for _ in 0u64..1000u64 {
-        if turn_by_op(fx, op_id) is .Some(row) && row.phase == "waiting_confirm" && row.pending_call_id != not_this {
+        if turn_of(fx, op_id) is .Some(row) && row.phase == "waiting_confirm" && row.pending_call_id != not_this {
             return row.pending_call_id.clone()
         }
         std.sys.Clock.sleep(std.time.millis(5i64))

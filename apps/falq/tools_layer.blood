@@ -254,15 +254,15 @@ priv fn guard_finish_file_write(fx: FalqRuntime, turn_id: str, key: str, written
     }
 }
 
-/// Saves the content `key` had before this turn first touched it.
-priv fn checkpoint_file(fx: FalqRuntime, job: agent.TurnJob, key: str, before: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+/// Saves the content `key` had before this turn first touched it, or that there was no such file.
+priv fn checkpoint_file(fx: FalqRuntime, job: agent.TurnJob, key: str, before: Option<str>) -> bool needs { std.sys.Fs, std.sys.Clock } {
     checkpoint_files(fx, job, [(key.clone(), before.clone())]).is_some()
 }
 
 /// Saves what each `(key, content)` held before this turn first touched it: all of them, or none. Undo writes a turn's
 /// checkpoints back in order, so a later snapshot of the same file would win over the first: only one is kept. Returns
 /// the ids of the new ones, or `.None` when they could not be saved.
-priv fn checkpoint_files(fx: FalqRuntime, job: agent.TurnJob, files: [(str, str)]) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Clock } {
+priv fn checkpoint_files(fx: FalqRuntime, job: agent.TurnJob, files: [(str, Option<str>)]) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Clock } {
     let now_ms = wall_ms()
     std.sync.Shared.with_mutex<store.Store, Option<Vec<str>>>(fx.db) { mut s =>
         let saved = try save_new_checkpoints(mut s, job, files, now_ms)
@@ -273,7 +273,7 @@ priv fn checkpoint_files(fx: FalqRuntime, job: agent.TurnJob, files: [(str, str)
     }
 }
 
-priv fn save_new_checkpoints(mut s: store.Store, job: agent.TurnJob, files: [(str, str)], now_ms: i64) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn save_new_checkpoints(mut s: store.Store, job: agent.TurnJob, files: [(str, Option<str>)], now_ms: i64) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
     let _ = s.db.exec("BEGIN IMMEDIATE")?
     let held: Set<str> = Set.new()
     for row in s.list_checkpoints(job.turn_id)? {
@@ -285,12 +285,13 @@ priv fn save_new_checkpoints(mut s: store.Store, job: agent.TurnJob, files: [(st
             continue
         }
         let id = "cp:${job.turn_id}:${key}"
-        s.save_checkpoint(store.CheckpointRow {
+        s.record_checkpoint_full(store.NewFileCheckpointInput {
             id: id.clone(),
             thread_id: job.thread_id.clone(),
             turn_id: job.turn_id.clone(),
             path: key.clone(),
-            before_content: before.clone(),
+            before_content: if before is .Some(text) { text.clone() } else { "" },
+            was_missing: before is .None,
             created_at: now_ms,
         })?
         ids.push(id)
@@ -338,7 +339,7 @@ priv fn check_not_generated(target: WriteTarget, old: str) fails { agent.ToolErr
 /// [[check_keeps_secrets]], then saves `old` for undo.
 priv fn prepare_overwrite(fx: FalqRuntime, job: agent.TurnJob, target: WriteTarget, key: str, old: str, new_text: str) needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
     check_keeps_secrets(fx, target, old, new_text)?
-    if !checkpoint_file(fx, job, key, old) {
+    if !checkpoint_file(fx, job, key, .Some(old.clone())) {
         fail tool_error(target.tool, "could not save an undo checkpoint for '${target.path}'; nothing was written")
     }
 }
@@ -373,6 +374,8 @@ priv fn write_guarded(
         if next.text is .Some(text) {
             if before is .Some(old) {
                 prepare_overwrite(fx, job, target, key, old, text)?
+            } else if !checkpoint_file(fx, job, key, .None) {
+                fail tool_error(tool, "could not save an undo checkpoint for '${target.path}'; nothing was written")
             }
             if (try std.sys.write_text(key, text)) is .Err(_) {
                 fail tool_error(tool, "failed to write '${target.path}'")
@@ -566,7 +569,7 @@ priv fn replace_in_leased(
 ) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
     let keys: Set<str> = Set.new()
     let rewrites: Vec<LeasedRewrite> = Vec.with_capacity(plan.files.len())
-    let saved: Vec<(str, str)> = Vec.with_capacity(plan.files.len())
+    let saved: Vec<(str, Option<str>)> = Vec.with_capacity(plan.files.len())
     for path in plan.files {
         let key = file_key(path)
         // The key is what will be written, whatever `path` leads to by then.
@@ -584,7 +587,7 @@ priv fn replace_in_leased(
         if made.count > 0u64 {
             check_not_generated(target, text)?
             check_keeps_secrets(fx, target, text, made.after)?
-            saved.push((key, text.clone()))
+            saved.push((key, .Some(text.clone())))
         }
         rewrites.push(LeasedRewrite { before: text.clone(), made: made })
     }
@@ -612,18 +615,18 @@ priv fn replace_in_leased(
 }
 
 /// `archive` with `extract` or `create`, which only ever make new files. All of them are leased, and checkpointed as
-/// empty, before the first is written: a checkpoint cannot say that a file was absent, so undo empties them.
+/// absent, before the first is written, so undo removes them.
 priv fn run_archive_write(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor, call: agent.ToolCall, made: [str]) -> str needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
     // Many files can be involved, so they go to a holder that lets go of them all at once.
     let holder = "archive:${job.turn_id}:${std.sync.next_unique_id()}"
     defer std.sync.Shared.with_mutex<durable.FileGuardState, ()>(fx.file_guard) { mut g => g.release_turn(holder) }
-    let files: Vec<(str, str)> = Vec.with_capacity(made.len())
+    let files: Vec<(str, Option<str>)> = Vec.with_capacity(made.len())
     for path in made {
         let key = file_key(path)
         if !(guard_begin_file_write(fx, holder, a.tool, key)? is .Missing) {
             fail tool_error(a.tool, "'${path}' already exists")
         }
-        files.push((key, ""))
+        files.push((key, .None))
     }
     let .Some(saved) = checkpoint_files(fx, job, files.view_of()) else {
         fail tool_error(a.tool, "could not save undo checkpoints; nothing was written")
@@ -632,7 +635,7 @@ priv fn run_archive_write(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgs
     match ran {
         .Ok(reply) => reply
         .Err(e) => {
-            // Undo must not create the files that were never made.
+            // Something else may yet make the files that were not, and undo must leave that alone.
             for id in saved {
                 if !(std.sys.Fs.exists(id[job.turn_id.len() + 4u64..id.len()]) ?? false) {
                     drop_checkpoint(fx, id)
@@ -690,7 +693,7 @@ priv fn run_checkpoint(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCur
         .Missing => fail tool_error(a.tool, "'${path}' does not exist")
         .Opaque => fail tool_error(a.tool, "'${path}' is not readable UTF-8 text")
     }
-    if !checkpoint_file(fx, job, key, text) {
+    if !checkpoint_file(fx, job, key, .Some(text)) {
         fail tool_error(a.tool, "could not save the checkpoint")
     }
     let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.CheckpointRow>>(fx.db) { mut s => s.list_checkpoints(job.turn_id) ?? [] }
@@ -706,8 +709,8 @@ priv fn run_rewind(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor)
     }
     let path = agent.arg_str(a, "path")?
     let only = if path.is_empty() { "" } else { file_key(path) }
-    let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.CheckpointRow>>(fx.db) { mut s => s.list_checkpoints(job.turn_id) ?? [] }
-    let selected: Vec<store.CheckpointRow> = []
+    let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.FullCheckpointRow>>(fx.db) { mut s => s.list_turn_checkpoints_full(job.turn_id) ?? [] }
+    let selected: Vec<store.FullCheckpointRow> = []
     let names: Vec<str> = []
     for cp in rows {
         if !only.is_empty() && cp.path != only {
@@ -929,11 +932,12 @@ priv layer FalqScriptTools(
     is_remote: bool,
     work_root: str,
     active: ActivePlugins,
-): agent.ToolRunner needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout, agent.ToolRunner, WebTools } {
+): agent.ToolRunner needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout, agent.ToolRunner, agent.McpTools, WebTools, agent.Embedder } {
     fn execute(given: agent.ToolCall) -> str fails { agent.ToolError } {
         let call = agent.ToolCall { id: "${script_id}:${given.id}", ..given.clone() }
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
+        check_tool_allowed(job, call.name)?
         check_tool_enabled(active, call.name)?
         let allowed = run_before_tool(fx, job, active, if is_remote { "" } else { work_root }, call)?
         let ran: Result<str, agent.ToolError> = try {
@@ -949,9 +953,39 @@ priv layer FalqScriptTools(
     }
 }
 
-priv fn run_script_tool(fx: FalqRuntime, job: agent.TurnJob, is_remote: bool, work_root: str, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock, agent.ToolRunner, WebTools } fails { agent.ToolError } {
+/// The server's tools that scripts may call as well as the model: they need nothing from the turn but its limits. `.None`
+/// for any other tool. No reply holds a secret.
+priv fn run_shared_tool(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout, agent.McpTools, agent.Embedder } fails { agent.ToolError } {
+    if is_orchestrator_tool(call.name) {
+        return .Some(run_orchestrator_tool(fx, job, call)?)
+    }
+    match call.name {
+        "memory_search" => {
+            let a = tool_args(call)?
+            .Some(std.json.encode(recall_memory_hybrid_with_readers(fx.db, fx.readers, fx.vec_cache, agent.arg_req_str(a, "query")?, agent.arg_u64(a, "limit", 5u64)?)))
+        }
+        "doc_read" => {
+            let id = agent.arg_req_str(tool_args(call)?, "id")?
+            let found = std.sync.Shared.with_mutex<store.Store, Option<store.DocumentRow>>(fx.db) { mut s => s.get_document(id) ?? .None }
+            let .Some(doc) = found else {
+                fail tool_error(call.name, "document '${id}' not found")
+            }
+            .Some(std.json.encode(doc))
+        }
+        "mcp_tool_call" => {
+            let a = tool_args(call)?
+            .Some(redact_json(fx, call_mcp(fx, job, agent.arg_str(a, "server")?, agent.arg_str(a, "name")?, agent.arg_raw_json(a, "arguments", "{}")?)?))
+        }
+        _ => .None
+    }
+}
+
+priv fn run_script_tool(fx: FalqRuntime, job: agent.TurnJob, is_remote: bool, work_root: str, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout, agent.ToolRunner, agent.McpTools, WebTools, agent.Embedder } fails { agent.ToolError } {
     if is_web_tool(call.name) {
         return WebTools.call(call.name, call.args_json)?
+    }
+    if run_shared_tool(fx, job, call)? is .Some(out) {
+        return out
     }
     if !is_remote && run_file_tool(fx, job, work_root, call)? is .Some(out) {
         return out
@@ -1459,7 +1493,7 @@ priv fn confirm_for_plugins(fx: FalqRuntime, job: agent.TurnJob, call: agent.Too
     shown.push("reason", .Str { value: why.clone() })
     shown.push("args", std.json.Value.parse(redact_json(fx, call.args_json)) ?? .Null)
     provide { agent.HubEventSink(event_thread(job), fx.hub) } {
-        provide { agent.RuntimeTurnControl(fx.turns, fx.db, fx.hub, job.thread_id.clone(), job.turn_id.clone()) } {
+        provide { CardTurnControl(fx.turns, fx.db, fx.hub, job.thread_id.clone(), job.turn_id.clone()) } {
             agent.TurnControl.request_confirm(call.id, call.name, shown.finish().encode())
         }
     }
@@ -1569,7 +1603,8 @@ priv fn run_tool_load(call: agent.ToolCall) -> str needs { ToolLoadout } fails {
 /// turn and `cwd` the directory whose skills and plugins it uses, empty for the configured default. Plugins can
 /// change or block every call before it runs and its reply after, and no secret in a reply gets past this layer.
 /// `active` are the [[active_plugins]] of the turn, found once for all its calls; they can also replace or switch off
-/// built-in tools.
+/// built-in tools. The relative paths of a script's calls start at `tool_root`; `work_root` is set only for a worktree, and
+/// then keeps file tools inside it.
 pub layer FalqServerTools(
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
     job: agent.TurnJob,
@@ -1577,15 +1612,17 @@ pub layer FalqServerTools(
     cwd: str,
     work_root: str,
     active: ActivePlugins,
+    tool_root: str,
 ): agent.ToolRunner needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.SseHub, agent.LiveFanout, agent.ToolRunner, agent.McpTools, WebTools, ToolLoadout, agent.ToolMedia, agent.Embedder } {
     fn execute(call: agent.ToolCall) -> str fails { agent.ToolError } {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
+        check_tool_allowed(job, call.name)?
         check_tool_enabled(active, call.name)?
         let allowed = run_before_tool(fx, job, active, if is_remote { "" } else { work_root }, call)?
         let span = fx.telemetry.start_tool(job.thread_id, call.name)
         let started_ns = std.sys.Clock.now()
-        let ran: Result<str, agent.ToolError> = try run_server_tool(fx, cell, job, is_remote, cwd, work_root, active, allowed)
+        let ran: Result<str, agent.ToolError> = try run_server_tool(fx, cell, job, is_remote, cwd, work_root, tool_root, active, allowed)
         // A tool's own error text can quote what it read.
         let (ok, text) = match ran {
             .Ok(out) => (true, out.clone())
@@ -1619,6 +1656,7 @@ priv fn run_server_tool(
     is_remote: bool,
     cwd: str,
     work_root: str,
+    tool_root: str,
     active: ActivePlugins,
     call: agent.ToolCall,
 ) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.SseHub, agent.LiveFanout, agent.ToolRunner, agent.McpTools, WebTools, ToolLoadout, agent.ToolMedia, agent.Embedder } fails { agent.ToolError } {
@@ -1632,7 +1670,7 @@ priv fn run_server_tool(
     if call.name == "bash" && !is_remote {
         let a = tool_args(call)?
         let out = provide { agent.RedactingEventSink(sink_thread, fx.hub, fx.scrubber) } {
-            provide { agent.RuntimeTurnControl(fx.turns, fx.db, fx.hub, job.thread_id.clone(), job.turn_id.clone()) } {
+            provide { CardTurnControl(fx.turns, fx.db, fx.hub, job.thread_id.clone(), job.turn_id.clone()) } {
                 agent.run_bash_streaming(call.id, agent.arg_req_str(a, "command")?, agent.arg_str(a, "cwd")?, agent.arg_u64(a, "timeout_ms", 0u64)?, fx.base_child_env)?
             }
         }
@@ -1655,10 +1693,6 @@ priv fn run_server_tool(
         }
         return std.json.encode(agent.search_mcp_tools(specs.view_of(), agent.arg_str(a, "query")?, agent.arg_u64(a, "limit", 10u64)?))
     }
-    if call.name == "mcp_tool_call" {
-        let a = tool_args(call)?
-        return redact_json(fx, call_mcp(fx, job, agent.arg_str(a, "server")?, agent.arg_str(a, "name")?, agent.arg_raw_json(a, "arguments", "{}")?)?)
-    }
     if call.name == "mcp_resource_read" {
         let a = tool_args(call)?
         return redact_json(fx, agent.McpTools.read_resource(agent.arg_req_str(a, "server")?, agent.arg_req_str(a, "uri")?)?)
@@ -1669,28 +1703,8 @@ priv fn run_server_tool(
     if agent.parse_plugin_tool_name(call.name) is .Some((pid, tname)) {
         return redact_json(fx, run_plugin_tool(fx, job, work_root, active.plugins.view_of(), pid, tname, call.args_json)?)
     }
-    if call.name == "delegate_task" {
-        return std.json.encode(run_delegate(fx, job, tool_args(call)?)?)
-    }
-    if call.name == "send_to_thread" {
-        let a = tool_args(call)?
-        // Stable across a replay of this call, and distinct when a provider reuses a call id for other arguments.
-        let op_id = "msg:${job.turn_id}:${call.id}:${agent.hash_watch_content(call.args_json)}"
-        let reply = send_to_thread(
-            fx,
-            job.thread_id,
-            job.turn_id,
-            job.options,
-            agent.arg_req_str(a, "target_thread_id")?,
-            agent.arg_req_str(a, "message")?,
-            agent.arg_bool(a, "wait_for_reply")?,
-            op_id,
-        )?
-        return std.json.encode(reply)
-    }
-    if call.name == "memory_search" {
-        let a = tool_args(call)?
-        return std.json.encode(recall_memory_hybrid_with_readers(fx.db, fx.readers, fx.vec_cache, agent.arg_req_str(a, "query")?, agent.arg_u64(a, "limit", 5u64)?))
+    if run_shared_tool(fx, job, call)? is .Some(out) {
+        return out
     }
     if call.name == "memory_save" {
         let a = tool_args(call)?
@@ -1730,6 +1744,7 @@ priv fn run_server_tool(
         if !ok {
             fail tool_error(call.name, "failed to update thread todos")
         }
+        publish_todos(fx, job.thread_id)
         return "{\"ok\":true,\"count\":${items.len()}}"
     }
     if call.name == "todo_read" {
@@ -1754,16 +1769,6 @@ priv fn run_server_tool(
         }
         return std.json.encode(doc)
     }
-    if call.name == "doc_read" {
-        let id = agent.arg_req_str(tool_args(call)?, "id")?
-        let found = std.sync.Shared.with_mutex<store.Store, Option<store.DocumentRow>>(fx.db) { mut s =>
-            (try s.get_document(id)).ok() ?? .None
-        }
-        let .Some(doc) = found else {
-            fail tool_error(call.name, "document '${id}' not found")
-        }
-        return std.json.encode(doc)
-    }
     if call.name == "doc_list" {
         let project_id = agent.arg_str(tool_args(call)?, "project_id")?
         return std.json.encode(std.sync.Shared.with_mutex<store.Store, Vec<store.DocumentRow>>(fx.db) { mut s =>
@@ -1775,7 +1780,7 @@ priv fn run_server_tool(
         let question = agent.arg_req_str(a, "question")?
         let options = agent.arg_str_vec(a, "options")?
         let ans = provide { agent.HubEventSink(sink_thread, fx.hub) } {
-            provide { agent.RuntimeTurnControl(fx.turns, fx.db, fx.hub, job.thread_id.clone(), job.turn_id.clone()) } {
+            provide { CardTurnControl(fx.turns, fx.db, fx.hub, job.thread_id.clone(), job.turn_id.clone()) } {
                 agent.TurnControl.request_question(call.id, question, options)
             }
         }
@@ -1789,7 +1794,7 @@ priv fn run_server_tool(
         let key = agent.arg_req_str(a, "key")?
         let prompt = agent.arg_req_str(a, "prompt")?
         let saved = provide { agent.HubEventSink(sink_thread, fx.hub) } {
-            provide { agent.RuntimeTurnControl(fx.turns, fx.db, fx.hub, job.thread_id.clone(), job.turn_id.clone()) } {
+            provide { CardTurnControl(fx.turns, fx.db, fx.hub, job.thread_id.clone(), job.turn_id.clone()) } {
                 agent.TurnControl.request_secret(call.id, key, prompt)
             }
         }
@@ -1807,9 +1812,9 @@ priv fn run_server_tool(
             store_json: agent.arg_str(a, "store_json", "{}")?,
             catalog: if agent.codemode_reads_catalog(code) { script_catalog(active) } else { [] },
         }
-        let script_root = if is_remote { "" } else { work_root.clone() }
+        let script_root = if is_remote { "" } else { tool_root.clone() }
         let res = provide { agent.RedactingEventSink(sink_thread, fx.hub, fx.scrubber), FalqScriptTools(cell, job, call.id.clone(), is_remote, work_root, active) } {
-            provide { RootedTools(script_root), agent.RuntimeTurnControl(fx.turns, fx.db, fx.hub, job.thread_id.clone(), job.turn_id.clone()) } {
+            provide { RootedTools(script_root), CardTurnControl(fx.turns, fx.db, fx.hub, job.thread_id.clone(), job.turn_id.clone()) } {
                 agent.run_codemode_lua(req)?
             }
         }
@@ -1823,9 +1828,9 @@ priv fn run_server_tool(
         } catch {
             std.json.Bad { .. } => fail tool_error(call.name, "invalid json args: 'steps' must be an array of {id, tool, args_json, ...}")
         }
-        let script_root = if is_remote { "" } else { work_root.clone() }
+        let script_root = if is_remote { "" } else { tool_root.clone() }
         let res = provide { agent.RedactingEventSink(sink_thread, fx.hub, fx.scrubber), FalqScriptTools(cell, job, call.id.clone(), is_remote, work_root, active) } {
-            provide { RootedTools(script_root), agent.RuntimeTurnControl(fx.turns, fx.db, fx.hub, job.thread_id.clone(), job.turn_id.clone()) } {
+            provide { RootedTools(script_root), CardTurnControl(fx.turns, fx.db, fx.hub, job.thread_id.clone(), job.turn_id.clone()) } {
                 agent.run_codemode_dag(steps.view_of())?
             }
         }
@@ -1893,47 +1898,6 @@ priv fn read_turn_skill(fx: FalqRuntime, cwd: str, active: ActivePlugins, name: 
         return own.clone()
     }
     agent.read_skill_in("", "", name, active.skill_dirs())?
-}
-
-/// Starts the subagent a `delegate_task` call describes. It gets this turn's model unless it runs in
-/// another harness, whose model names differ.
-priv fn run_delegate(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor) -> agent.SubagentTaskRecord needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
-    let harness = agent.arg_str(a, "harness")?
-    let model = agent.arg_str(a, "model")?
-    let mode = agent.arg_str(a, "interaction_mode")?
-    let isolation = agent.arg_str(a, "isolation")?
-    let machine_id = agent.arg_str(a, "machine_id", "local")?
-    let own_loop = harness.is_empty() || harness == "adk"
-    if !own_loop && !is_external_harness(harness, fx.current_config()) {
-        fail tool_error(a.tool, "unknown harness '${harness}'")
-    }
-    if store.InteractionMode.parse(mode) is .None {
-        fail tool_error(a.tool, "invalid json args: 'interaction_mode' must be default or plan")
-    }
-    match isolation {
-        "" | "shared" => {}
-        "worktree" => {
-            if !machine_id.is_empty() && machine_id != "local" && machine_id != WORKTREE_MACHINE {
-                fail tool_error(a.tool, "isolation worktree works only on this server, not on machine '${machine_id}'")
-            }
-            machine_id = WORKTREE_MACHINE
-        }
-        _ => fail tool_error(a.tool, "invalid json args: 'isolation' must be shared or worktree")
-    }
-    start_subagent(
-        fx,
-        agent.DelegateInput {
-            task_id: agent.arg_req_str(a, "task_id")?,
-            parent_thread_id: job.thread_id.clone(),
-            machine_id: machine_id,
-            prompt: agent.arg_req_str(a, "prompt")?,
-        },
-        job.options,
-        if model.is_empty() && own_loop { job.options.model.clone() } else { model },
-        true,
-        harness,
-        mode,
-    )?
 }
 
 pub layer SqliteStepStore(

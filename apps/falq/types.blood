@@ -113,6 +113,8 @@ pub struct SteerReply {
 @derive(std.Json)
 pub struct PendingTurnsReply {
     pub turns: Vec<store.DurableTurnRow>
+    /// What those turns wait for a person to answer, with all it takes to show it again.
+    pub pending_requests: Vec<PendingCard> = []
 }
 
 @derive(std.Json)
@@ -338,6 +340,10 @@ pub struct GitDirRequest {
     pub dir: str = "."
     pub limit: u64 = 20u64
     pub staged: bool = false
+    /// Diffs only: what changed from where HEAD left this ref up to HEAD, instead of the uncommitted changes.
+    pub base_ref: str = ""
+    /// Diffs only: what this one commit changed. Wins over `base_ref`.
+    pub commit_sha: str = ""
 }
 
 @derive(std.Json)
@@ -352,6 +358,40 @@ pub struct GitDiffReply {
     pub ok: bool
     pub patch: str = ""
     pub error: str = ""
+    /// For the diff of a commit or a range.
+    pub files: Vec<store.GitFileStat> = []
+}
+
+@derive(std.Json)
+pub struct GitFileAtRefRequest {
+    pub dir: str = "."
+    pub git_ref: str = "HEAD"
+    /// Relative to the root of the repository.
+    pub path: str
+}
+
+@derive(std.Json)
+pub struct GitFileAtRefReply {
+    pub ok: bool
+    pub content: str = ""
+    pub error: str = ""
+}
+
+@derive(std.Json)
+pub struct GitUpstreamReply {
+    pub ok: bool
+    pub status: Option<store.GitUpstreamStatus> = .None
+    pub remote_branches: Vec<str> = []
+    pub error: str = ""
+}
+
+@derive(std.Json)
+pub struct GitBranchCreateRequest {
+    pub dir: str = "."
+    pub branch: str
+    /// HEAD when empty.
+    pub base_ref: str = ""
+    pub switch_to: bool = true
 }
 
 @derive(std.Json)
@@ -437,17 +477,39 @@ pub struct TerminalsReply {
 pub struct WorktreeRequest {
     pub repo_dir: str
     pub path: str
+    /// The branch to create for it; empty for a detached HEAD.
     pub branch: str = ""
+    /// Where the worktree starts; HEAD when empty.
+    pub base_ref: str = ""
+    /// Move an existing `branch` there, which may drop commits, instead of refusing.
+    pub reset_existing: bool = false
+    /// Remove a worktree even with uncommitted work in it.
+    pub force: bool = false
 }
 
 @derive(std.Json)
 pub struct SubagentDelegateRequest {
-    pub task_id: str
+    /// Made up when empty.
+    pub task_id: str = ""
     pub parent_thread_id: str
     /// A machine id, `local`, or `worktree` for a git worktree of the parent's repository made for this task alone.
     pub machine_id: str = "local"
     pub prompt: str
     pub model: str = ""
+    pub title: str = ""
+    pub harness: str = ""
+    /// Empty for the parent's.
+    pub interaction_mode: str = ""
+    /// Empty for the parent's, which is also the most it can be.
+    pub runtime_mode: str = ""
+    pub reasoning_effort: str = ""
+    pub max_steps: u64 = 0u64
+    pub allowed_tools: Vec<str> = []
+    pub cohort_id: str = ""
+    /// `settled_only` or `always`; see `notify_parent`.
+    pub completion_wake: str = "settled_only"
+    /// Bring the result to the parent as a message.
+    pub notify_parent: bool = false
 }
 
 @derive(std.Json)

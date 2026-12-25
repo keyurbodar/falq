@@ -607,14 +607,15 @@ pub layer DirectTunnelProcTransport(registry: std.sync.Shared<std.sync.Mutex<Tun
     }
 }
 
-/// Records whether `machine_id` has a tunnel now, keeping the name and direct endpoint it already has.
+/// Records, and tells every client, whether `machine_id` has a tunnel now, keeping the name and direct endpoint it already has.
 /// The registry is read under the store mutex, so when a disconnect races a reconnect the last
 /// write still matches the registry.
 pub fn sync_machine_status(
     db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
     registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>,
     machine_id: str,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.SseHub, agent.LiveFanout } {
     let now_ms = std.sys.Clock.wall().ns / 1000000i64
     let failure = std.sync.Shared.with_mutex<store.Store, str>(db_ref, { mut s =>
         let attached = std.sync.Shared.with_mutex<TunnelRegistry, bool>(registry, { mut r => r.is_attached(machine_id) })
@@ -635,6 +636,8 @@ pub fn sync_machine_status(
                 }
             }
             s.upsert_machine(row)?
+            // Under the store mutex, so the last event matches the last write.
+            agent.publish_live(hub, agent.APP_EVENTS_TOPIC, "machine_status_changed", std.json.encode(MachineStatusEvent { machine_id: machine_id.clone(), status: row.status.clone() }))
             ""
         } catch {
             err => std.text.show(err)
@@ -649,7 +652,8 @@ pub fn sync_machine_status(
 pub fn reset_stale_tunnels(
     db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
     registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.SseHub, agent.LiveFanout } {
     let (stale, failure) = std.sync.Shared.with_mutex<store.Store, (Vec<str>, str)>(db_ref, { mut s =>
         let ids: Vec<str> = []
         try {
@@ -667,7 +671,7 @@ pub fn reset_stale_tunnels(
         std.sys.Stdio.eprintln("falq tunnel: could not read machines: ${failure}")
     }
     for id in stale {
-        sync_machine_status(db_ref, registry, id)
+        sync_machine_status(db_ref, registry, id, hub)
     }
 }
 
@@ -758,7 +762,8 @@ pub fn serve_node_tunnel(
     registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>,
     terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
     db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, pty.PtySys, std.os.Libc } {
+    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, pty.PtySys, std.os.Libc, http.SseHub, agent.LiveFanout } {
     let (fd, buffered) = conn.into_fd()
     defer std.sys.Net.close_quiet(move fd)
     let outbox = std.sync.Channel.new<Vec<u8>>(TUNNEL_OUTBOX)
@@ -772,7 +777,7 @@ pub fn serve_node_tunnel(
         return
     }
     finish_orphans(terms, replaced)
-    sync_machine_status(db_ref, registry, machine_id)
+    sync_machine_status(db_ref, registry, machine_id, hub)
     scope {
         let writer = fork { write_outbox(fd, write_lock, outbox, registry, machine_id, generation) }
         ws_read_loop(fd, write_lock, buffered.view_of(), TUNNEL_IDLE_NS, { => !outbox.is_closed() }, { msg =>
@@ -786,7 +791,7 @@ pub fn serve_node_tunnel(
         let detached = std.sync.Shared.with_mutex<TunnelRegistry, Option<Vec<OrphanedPty>>>(registry, { mut r => r.detach(machine_id, generation) })
         if detached is .Some(orphans) {
             finish_orphans(terms, orphans)
-            sync_machine_status(db_ref, registry, machine_id)
+            sync_machine_status(db_ref, registry, machine_id, hub)
         }
         std.tasks.Task.join_ok(move writer)
     }

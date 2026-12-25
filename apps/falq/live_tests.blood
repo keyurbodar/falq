@@ -477,6 +477,8 @@ test "an abort gets through while turns hold every shared worker, and the reacto
         defer { work.release() }
         let control = http.WorkerPool.new(http.WorkerConfig { workers: 1u64 })?
         defer { control.release() }
+        let agents = http.WorkerPool.new(http.WorkerConfig { workers: 1u64 })?
+        defer { agents.release() }
         let (srv, server) = http.BoundServer.bind(http.ServerConfig { drain_ms: 500u64 })?
         defer { server.release() }
         let tcp_port = srv.port()
@@ -504,7 +506,7 @@ test "an abort gets through while turns hold every shared worker, and the reacto
                     out
                 }
                 let ran: Option<()> = provide {
-                    FalqLanes(control, work), http.PipeLane.None, http.Ticker.None, FalqRouteTable, FalqEdge,
+                    FalqLanes(control, work, agents), http.PipeLane.None, http.Ticker.None, FalqRouteTable, FalqEdge,
                     http.Exchange.FromApp, WsAcceptor.None, FalqExchange("key", "jwt", f.limiter, f.hub, f.m),
                 } { try srv.run() }
                 let said = std.tasks.Task.join_ok(move t_client)

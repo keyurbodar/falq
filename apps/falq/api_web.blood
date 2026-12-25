@@ -78,6 +78,26 @@ pub struct ProjectRemovedEvent {
     pub project_id: str
 }
 
+/// What `thread_removed` carries.
+@derive(std.Json)
+pub struct ThreadRemovedEvent {
+    pub thread_id: str
+}
+
+/// What `todo_updated` carries: the whole list, as it is now.
+@derive(std.Json)
+pub struct TodoUpdatedEvent {
+    pub thread_id: str
+    pub todos: Vec<store.TodoRow>
+}
+
+/// What `machine_status_changed` carries.
+@derive(std.Json)
+pub struct MachineStatusEvent {
+    pub machine_id: str
+    pub status: str
+}
+
 @derive(std.Json)
 pub struct WorkspaceEntry {
     pub name: str
@@ -145,6 +165,62 @@ pub struct WorkspaceWriteRequest {
     pub project_id: str
     pub path: str
     pub content: str
+    /// The project's directory or a git worktree of it; the project's directory when empty.
+    pub cwd: str = ""
+}
+
+@derive(std.Json)
+pub struct BrowseEntry {
+    pub name: str
+    pub path: str
+    /// `dir` or `file`. A link counts as what it leads to.
+    pub kind: str
+    pub is_git_repo: bool = false
+}
+
+@derive(std.Json)
+pub struct BrowseReply {
+    /// With every symlink followed.
+    pub path: str
+    /// Empty at the root.
+    pub parent: str
+    /// Directories first, then by name.
+    pub entries: Vec<BrowseEntry>
+    pub truncated: bool
+}
+
+@derive(std.Json)
+pub struct ThreadFamilyReply {
+    /// Every thread that shares the root of the one asked for, itself included.
+    pub threads: Vec<store.ThreadFamilyNode>
+}
+
+@derive(std.Json)
+pub struct TimelineReply {
+    /// Oldest first.
+    pub items: Vec<store.TurnItemRow>
+    /// What the thread waits for a person to answer.
+    pub pending_requests: Vec<PendingCard>
+    /// Pass it as `after_seq` for the items after these.
+    pub next_after_seq: i64
+}
+
+@derive(std.Json)
+pub struct MergeBackRequest {
+    /// What to tell the parent; the thread's last answer when empty.
+    pub summary: str = ""
+    /// Also apply the changes in the thread's own worktree to the parent's directory, uncommitted.
+    pub apply_patch: bool = false
+}
+
+@derive(std.Json)
+pub struct MergeBackReply {
+    pub ok: bool
+    pub parent_thread_id: str
+    /// The message as the parent got it.
+    pub message: str = ""
+    pub patch_applied: bool = false
+    pub error: str = ""
 }
 
 @derive(std.Json)
@@ -281,6 +357,28 @@ pub shareable service FalqWebApi {
     @http.get(path: "/api/v1/threads/{id}/side-chats", body_plan: .Worker)
     fn list_side_chats(id: str) -> SideChatsReply fails { http.Answered }
 
+    /// The thread with the threads it came from and those that came from it.
+    @http.get(path: "/api/v1/threads/{id}/family", body_plan: .Worker)
+    fn thread_family(id: str) -> ThreadFamilyReply fails { http.Answered }
+
+    /// What the thread used, and what the threads below it did.
+    @http.get(path: "/api/v1/threads/{id}/usage", body_plan: .Worker)
+    fn thread_usage(id: str) -> store.SubtreeUsageSummary fails { http.Answered }
+
+    /// Everything the thread's turns said and did, in pages of up to 500 items after `after_seq`.
+    @http.get(path: "/api/v1/threads/{id}/timeline", body_plan: .Worker)
+    @http.query_params(after_seq: "after_seq", limit: "limit")
+    fn thread_timeline(id: str, after_seq: Option<i64>, limit: Option<u64>) -> TimelineReply fails { http.Answered }
+
+    /// Tells the parent of a fork or subagent what came of it.
+    @http.post(path: "/api/v1/threads/{id}/merge-back", body_plan: .Worker)
+    fn merge_back(id: str, body: MergeBackRequest) -> MergeBackReply fails { http.Answered }
+
+    /// The entries of any directory of this machine, for choosing a project's; the user's home without a `path`.
+    @http.get(path: "/api/v1/fs/browse", body_plan: .Worker)
+    @http.query_params(path: "path", files: "files")
+    fn browse(path: Option<str>, files: Option<bool>) -> BrowseReply fails { http.Answered }
+
     /// Where the thread's context window goes.
     @http.get(path: "/api/v1/threads/{id}/context", body_plan: .Worker)
     fn thread_context(id: str) -> ContextReply fails { http.Answered }
@@ -298,25 +396,25 @@ pub shareable service FalqWebApi {
 
     /// The entries of one directory, or down to `depth` levels below it; 0 is every level.
     @http.get(path: "/api/v1/workspace/entries", body_plan: .Worker)
-    @http.query_params(project_id: "project_id", path: "path", limit: "limit", depth: "depth")
-    fn workspace_entries(project_id: str, path: Option<str>, limit: Option<u64>, depth: Option<u64>) -> WorkspaceEntriesReply fails { http.Answered }
+    @http.query_params(project_id: "project_id", path: "path", limit: "limit", depth: "depth", cwd: "cwd")
+    fn workspace_entries(project_id: str, path: Option<str>, limit: Option<u64>, depth: Option<u64>, cwd: Option<str>) -> WorkspaceEntriesReply fails { http.Answered }
 
     @http.get(path: "/api/v1/workspace/search", body_plan: .Worker)
-    @http.query_params(project_id: "project_id", q: "q", limit: "limit")
-    fn workspace_search(project_id: str, q: Option<str>, limit: Option<u64>) -> WorkspaceSearchReply fails { http.Answered }
+    @http.query_params(project_id: "project_id", q: "q", limit: "limit", cwd: "cwd")
+    fn workspace_search(project_id: str, q: Option<str>, limit: Option<u64>, cwd: Option<str>) -> WorkspaceSearchReply fails { http.Answered }
 
     @http.get(path: "/api/v1/workspace/grep", body_plan: .Worker)
-    @http.query_params(project_id: "project_id", q: "q", limit: "limit")
-    fn workspace_grep(project_id: str, q: str, limit: Option<u64>) -> WorkspaceGrepReply fails { http.Answered }
+    @http.query_params(project_id: "project_id", q: "q", limit: "limit", cwd: "cwd")
+    fn workspace_grep(project_id: str, q: str, limit: Option<u64>, cwd: Option<str>) -> WorkspaceGrepReply fails { http.Answered }
 
     @http.get(path: "/api/v1/workspace/file", body_plan: .Worker)
-    @http.query_params(project_id: "project_id", path: "path")
-    fn workspace_file(project_id: str, path: str) -> WorkspaceFileReply fails { http.Answered }
+    @http.query_params(project_id: "project_id", path: "path", cwd: "cwd")
+    fn workspace_file(project_id: str, path: str, cwd: Option<str>) -> WorkspaceFileReply fails { http.Answered }
 
     @http.get(path: "/api/v1/workspace/raw", body_plan: .Worker)
-    @http.query_params(project_id: "project_id", path: "path")
+    @http.query_params(project_id: "project_id", path: "path", cwd: "cwd")
     @http.request(req)
-    fn workspace_raw(project_id: str, path: str, req: http.Request) -> http.Response fails { http.Answered }
+    fn workspace_raw(project_id: str, path: str, cwd: Option<str>, req: http.Request) -> http.Response fails { http.Answered }
 
     /// JSON may spell one byte with six, so the body may be far larger than the file.
     @http.put(path: "/api/v1/workspace/file", body_plan: .Worker, max_body: 13000000)
@@ -350,6 +448,7 @@ pub shareable service FalqWebApi {
 
 priv const BOOTSTRAP_THREADS: i64 = 500i64
 priv const MAX_ENTRIES: u64 = 2000u64
+priv const MAX_TIMELINE_ITEMS: u64 = 500u64
 /// Files a search or grep looks at.
 priv const MAX_WALKED_FILES: u64 = 20_000u64
 priv const MAX_SEARCH_HITS: u64 = 200u64
@@ -634,8 +733,39 @@ priv fn resolve_project_path(root: str, rel: str) -> ProjectPath needs { std.sys
     ProjectPath { root: real_root, real: real }
 }
 
-/// [[resolve_project_path]] in the directory of project `id`, which must be on this machine.
-priv fn project_path(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, id: str, rel: str) -> ProjectPath needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { http.Answered } {
+/// `cwd` when it is `root` or a git worktree of the repository there. Git's list alone does not prove that: what is in the
+/// repository could name any directory, so the directory must also name the repository.
+priv fn worktree_of(root: str, cwd: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let raw: [u8] = cwd
+    if !std.path.is_abs(cwd) || has_nul(raw) {
+        return .None
+    }
+    let real = std.sys.Fs.resolve(cwd) ?? return .None
+    if real == (std.sys.Fs.resolve(root) ?? return .None) {
+        return .Some(real)
+    }
+    let listed = store.git_list_worktrees(root) ?? return .None
+    if !listed.any({ w => (std.sys.Fs.resolve(w.path) ?? "") == real }) {
+        return .None
+    }
+    let .Ok(common) = worktree_git(root, ["rev-parse", "--path-format=absolute", "--git-common-dir"]) else { return .None }
+    let real_common = std.sys.Fs.resolve(common) ?? return .None
+    let dot_git = std.path.join(real, ".git")
+    // The main worktree has the directory itself.
+    if (std.sys.Fs.resolve(dot_git) ?? "") == real_common {
+        return .Some(real)
+    }
+    let link = read_small_text(dot_git, 4096u64) ?? return .None
+    if !link.starts_with("gitdir: ") {
+        return .None
+    }
+    let target = link[8u64..link.len()].trim()
+    let at = std.sys.Fs.resolve(if std.path.is_abs(target) { target } else { std.path.join(real, target) }) ?? return .None
+    if is_in_root(at, "${real_common}/worktrees") { .Some(real) } else { .None }
+}
+
+/// [[resolve_project_path]] in the directory of project `id`, which must be on this machine, or in its worktree `cwd`.
+priv fn project_path(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, id: str, rel: str, cwd: str) -> ProjectPath needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { http.Answered } {
     let fx = FalqRuntime.from_cell(cell)
     defer FalqRuntime.close(move fx)
     let p = load_project(fx, id)?
@@ -645,7 +775,13 @@ priv fn project_path(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, id: str
     if !std.path.is_abs(p.cwd) {
         fail answered(400u16, "no_root", "project '${id}' has no absolute directory")
     }
-    resolve_project_path(p.cwd, rel)?
+    if cwd.is_empty() || cwd == p.cwd {
+        return resolve_project_path(p.cwd, rel)?
+    }
+    let .Some(root) = worktree_of(p.cwd, cwd) else {
+        fail answered(403u16, "outside_project", "'${cwd}' is neither the directory of project '${id}' nor a git worktree of it")
+    }
+    resolve_project_path(root, rel)?
 }
 
 /// Up to `max` bytes of the regular file `path` from offset `at`, and its metadata. Never follows a symlink at the end of
@@ -728,6 +864,40 @@ priv fn list_entries(at: ProjectPath, limit: u64, depth: u64) -> WorkspaceEntrie
         })
     }
     out
+}
+
+/// What is in the directory `path`, which must be absolute. Leaves out what cannot be read.
+priv fn browse_dir(path: str, with_files: bool) -> BrowseReply needs { std.sys.Fs } fails { http.Answered } {
+    let raw: [u8] = path
+    if !std.path.is_abs(path) || has_nul(raw) || path.split("/").contains("..") {
+        fail answered(400u16, "invalid_path", "path must be absolute, without '..' or NUL")
+    }
+    let real = try { std.sys.Fs.resolve(path)? } catch {
+        std.sys.IoError { .. } => fail answered(404u16, "not_found", "no directory '${path}'")
+    }
+    let names = try { std.sys.Fs.list(real)? } catch {
+        std.sys.IoError { kind, .. } => fail answered(if kind == .NotFound { 404u16 } else { 400u16 }, "unreadable", "cannot list '${path}': ${std.text.show(kind)}")
+    }
+    let dirs: Vec<BrowseEntry> = []
+    let files: Vec<BrowseEntry> = []
+    let sorted = [e.name.clone() for e in names]
+    sorted.sort()
+    for name in sorted {
+        let at = std.path.join(real, name)
+        let .Ok(st) = try std.sys.Fs.stat(at) else { continue }
+        if st.kind == .Dir {
+            dirs.push(BrowseEntry { name: name.clone(), path: at.clone(), kind: "dir", is_git_repo: std.sys.Fs.exists(std.path.join(at, ".git")) ?? false })
+        } else if st.kind == .File && with_files {
+            files.push(BrowseEntry { name: name.clone(), path: at, kind: "file" })
+        }
+    }
+    dirs.append_move(files)
+    BrowseReply {
+        path: real.clone(),
+        parent: if real == "/" { "" } else { std.path.parent(real) ?? "" },
+        truncated: dirs.len() > MAX_ENTRIES,
+        entries: dirs[0u64..std.num.min(dirs.len(), MAX_ENTRIES)].to_vec(),
+    }
 }
 
 /// The byte offsets in `path` that the terms of `query` matched, each once and in order.
@@ -1116,6 +1286,60 @@ priv fn push_branch(fx: FalqRuntime, body: GitPushRequest) -> OkReply needs { st
     run_web_git(fx, body.cwd, args)
 }
 
+/// Appends what came of `t` to its parent, and with `apply_patch` first applies its worktree there.
+priv fn merge_thread_back(fx: FalqRuntime, t: store.ThreadRow, body: MergeBackRequest) -> MergeBackReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { http.Answered } {
+    let found = std.sync.Shared.with_mutex<store.Store, Option<store.ThreadLineage>>(fx.db) { mut s => s.get_thread_lineage(t.id) ?? .None }
+    let lineage = found ?? store.ThreadLineage { thread_id: t.id.clone() }
+    let parent = lineage.parent_thread_id.clone()
+    if parent.is_empty() {
+        fail answered(400u16, "no_parent", "thread '${t.id}' has no parent to merge into")
+    }
+    let _ = existing_thread(fx, parent)?
+    if fx.turns.active_turn(t.id) is .Some(_) {
+        fail answered(409u16, "thread_busy", "thread '${t.id}' is still running")
+    }
+    let applied = false
+    if body.apply_patch {
+        let wt = if lineage.relationship == "subagent" { task_worktree(fx, t.id, parent) } else if worktree_at(t.cwd) is .Some(w) { Result<TurnWorktree, str>.Ok(w) } else { Result<TurnWorktree, str>.Err("it has no worktree of its own") }
+        match wt {
+            .Err(e) => return MergeBackReply { ok: false, parent_thread_id: parent, error: "nothing was merged: ${e}" }
+            .Ok(w) => match apply_worktree(fx, w) {
+                .Ok(any) => { applied = any }
+                .Err(e) => return MergeBackReply { ok: false, parent_thread_id: parent, error: "nothing was merged: ${e}" }
+            }
+        }
+    }
+    let summary = body.summary.trim()
+    if summary.is_empty() { summary = last_turn_end(fx, t.id).text.trim() }
+    let message = "[Merged from ${if lineage.relationship.is_empty() { "thread" } else { lineage.relationship }} ${t.id}: ${t.title}]"
+    if !lineage.worktree_branch.is_empty() { message.push("\nBranch: ${lineage.worktree_branch}") }
+    if applied { message.push("\nIts file changes were applied here, uncommitted.") }
+    message.push("\n\n${if summary.is_empty() { "It gave no answer." } else { agent.bound_subagent_summary(summary) }}")
+    message = redact(fx, message)
+    let now_ms = wall_ms()
+    let id = fresh_op_id("merge")
+    let saved = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
+        try {
+            backfill_timeline(mut s, parent)?
+            let _ = s.append_event(store.EventRow { id: id.clone(), thread_id: parent.clone(), author: "user", text: message.clone(), created_at: now_ms })?
+            let _ = s.append_turn_item(store.TurnItemRow { id: "${id}:item", thread_id: parent.clone(), turn_id: "", kind: "user", content: message.clone(), created_at: now_ms })?
+            if s.get_thread(parent)? is .Some(row) { publish_thread_row(fx.hub, row) }
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+    }
+    if saved is .Err(e) {
+        return MergeBackReply { ok: false, parent_thread_id: parent, patch_applied: applied, error: std.text.show(e) }
+    }
+    MergeBackReply { ok: true, parent_thread_id: parent, message: message, patch_applied: applied }
+}
+
+/// Tells every client what the thread is now.
+priv fn publish_thread_row(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>, row: store.ThreadRow) needs { std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    agent.publish_live(hub, agent.APP_EVENTS_TOPIC, "thread_updated", std.json.encode(ThreadUpdatedEvent { thread: row.clone() }))
+}
+
 pub layer FalqWebApiLive(
     db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
@@ -1136,13 +1360,19 @@ pub layer FalqWebApiLive(
         } else {
             std.sync.Shared.with_mutex<store.Store, Result<store.WorkspaceSnapshot, bsqlite.Error>>(db_ref) { mut s => try s.workspace_snapshot(BOOTSTRAP_THREADS) }
         }
+        // Subagents and side chats are reached from the threads they belong to, and would crowd those out.
+        let top = std.sync.Shared.with_mutex<store.Store, Result<Vec<store.ThreadRow>, bsqlite.Error>>(db_ref) { mut s => try s.list_top_level_threads(BOOTSTRAP_THREADS) }
+        // Only until the first look at the providers, which [[run_config_watcher]] also takes as it starts.
+        if std.sync.Shared.with_mutex<ModelCatalogCache, bool>(fx.model_cache, { mut mc => mc.fetched_at_ms == 0i64 }) {
+            let _ = refresh_live_catalog(fx)
+        }
         match read {
             .Ok(rows) => BootstrapReply {
                 epoch: epoch,
                 server_time_ms: wall_ms(),
                 sequence: seq,
                 projects: rows.projects.clone(),
-                threads: rows.threads.clone(),
+                threads: if top is .Ok(shown) { shown.clone() } else { rows.threads.clone() },
                 machines: rows.machines.clone(),
                 models: std.sync.Shared.with_mutex<ModelCatalogCache, Vec<agent.CatalogModel>>(fx.model_cache) { mut mc => mc.catalog.merged() },
                 harnesses: installed_harnesses(fx),
@@ -1267,6 +1497,58 @@ pub layer FalqWebApiLive(
         }
     }
 
+    fn thread_family(id: str) -> ThreadFamilyReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let _ = existing_thread(fx, id)?
+        match std.sync.Shared.with_mutex<store.Store, Result<Vec<store.ThreadFamilyNode>, bsqlite.Error>>(db_ref, { mut s => try s.get_thread_family(id) }) {
+            .Ok(nodes) => ThreadFamilyReply { threads: nodes.clone() }
+            .Err(e) => fail store_failed(e)
+        }
+    }
+
+    fn thread_usage(id: str) -> store.SubtreeUsageSummary fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let _ = existing_thread(fx, id)?
+        match std.sync.Shared.with_mutex<store.Store, Result<store.SubtreeUsageSummary, bsqlite.Error>>(db_ref, { mut s => try s.usage_summary_subtree(id) }) {
+            .Ok(used) => used.clone()
+            .Err(e) => fail store_failed(e)
+        }
+    }
+
+    fn thread_timeline(id: str, after_seq: Option<i64>, limit: Option<u64>) -> TimelineReply fails { http.Answered } {
+        let after = after_seq ?? 0i64
+        let most = limit_of(limit, MAX_TIMELINE_ITEMS, MAX_TIMELINE_ITEMS)
+        let read = std.sync.Shared.with_mutex<store.Store, Result<TimelineReply, bsqlite.Error>>(db_ref) { mut s =>
+            try {
+                backfill_timeline(mut s, id)?
+                let items = s.list_turn_items(id, after, most.to_i64())?
+                let last = if items.is_empty() { after } else { items[items.len() - 1u64].seq }
+                .Ok(TimelineReply { items: items, pending_requests: pending_cards(mut s, id), next_after_seq: last })
+            } catch {
+                e => .Err(e)
+            }
+        }
+        match read {
+            .Ok(page) => page.clone()
+            .Err(e) => fail store_failed(e)
+        }
+    }
+
+    fn merge_back(id: str, body: MergeBackRequest) -> MergeBackReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        merge_thread_back(fx, existing_thread(fx, id)?, body)?
+    }
+
+    fn browse(path: Option<str>, files: Option<bool>) -> BrowseReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let asked = path ?? ""
+        browse_dir(if asked.is_empty() { fx.home_dir.clone() } else { asked }, files ?? true)?
+    }
+
     fn thread_context(id: str) -> ContextReply fails { http.Answered } {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
@@ -1346,8 +1628,8 @@ pub layer FalqWebApiLive(
         }
     }
 
-    fn workspace_entries(project_id: str, path: Option<str>, limit: Option<u64>, depth: Option<u64>) -> WorkspaceEntriesReply fails { http.Answered } {
-        let at = project_path(cell, project_id, path ?? "")?
+    fn workspace_entries(project_id: str, path: Option<str>, limit: Option<u64>, depth: Option<u64>, cwd: Option<str>) -> WorkspaceEntriesReply fails { http.Answered } {
+        let at = project_path(cell, project_id, path ?? "", cwd ?? "")?
         let st = try { std.sys.Fs.stat(at.real)? } catch {
             e => fail io_answer(e, at.rel())
         }
@@ -1357,12 +1639,12 @@ pub layer FalqWebApiLive(
         list_entries(at, limit_of(limit, MAX_ENTRIES, MAX_ENTRIES), depth ?? 1u64)
     }
 
-    fn workspace_search(project_id: str, q: Option<str>, limit: Option<u64>) -> WorkspaceSearchReply fails { http.Answered } {
-        search_files(project_path(cell, project_id, "")?.root, (q ?? "").trim(), limit_of(limit, 50u64, MAX_SEARCH_HITS))
+    fn workspace_search(project_id: str, q: Option<str>, limit: Option<u64>, cwd: Option<str>) -> WorkspaceSearchReply fails { http.Answered } {
+        search_files(project_path(cell, project_id, "", cwd ?? "")?.root, (q ?? "").trim(), limit_of(limit, 50u64, MAX_SEARCH_HITS))
     }
 
-    fn workspace_grep(project_id: str, q: str, limit: Option<u64>) -> WorkspaceGrepReply fails { http.Answered } {
-        let root = project_path(cell, project_id, "")?.root
+    fn workspace_grep(project_id: str, q: str, limit: Option<u64>, cwd: Option<str>) -> WorkspaceGrepReply fails { http.Answered } {
+        let root = project_path(cell, project_id, "", cwd ?? "")?.root
         if q.is_empty() {
             return WorkspaceGrepReply { matches: [], truncated: false }
         }
@@ -1372,19 +1654,19 @@ pub layer FalqWebApiLive(
         grep_files(root, m, limit_of(limit, 200u64, MAX_GREP_HITS))
     }
 
-    fn workspace_file(project_id: str, path: str) -> WorkspaceFileReply fails { http.Answered } {
-        read_project_file(project_path(cell, project_id, path)?)?
+    fn workspace_file(project_id: str, path: str, cwd: Option<str>) -> WorkspaceFileReply fails { http.Answered } {
+        read_project_file(project_path(cell, project_id, path, cwd ?? "")?)?
     }
 
-    fn workspace_raw(project_id: str, path: str, req: http.Request) -> http.Response fails { http.Answered } {
-        serve_project_file(project_path(cell, project_id, path)?, req)?
+    fn workspace_raw(project_id: str, path: str, cwd: Option<str>, req: http.Request) -> http.Response fails { http.Answered } {
+        serve_project_file(project_path(cell, project_id, path, cwd ?? "")?, req)?
     }
 
     fn workspace_write(body: WorkspaceWriteRequest) -> OkReply fails { http.Answered } {
         if body.content.len() > MAX_TEXT_BYTES {
             fail answered(413u16, "too_large", "a file may hold ${MAX_TEXT_BYTES} bytes")
         }
-        let at = project_path(cell, body.project_id, body.path)?
+        let at = project_path(cell, body.project_id, body.path, body.cwd)?
         if at.real == at.root || body.path.ends_with("/") {
             fail answered(400u16, "invalid_path", "'${body.path}' does not name a file")
         }

@@ -2,6 +2,7 @@
  * What this client knows of one Falq server: the bootstrap snapshot kept current by `app:events`.
  * It outlives connections, so a reconnect resumes from its cursors instead of loading again.
  */
+import * as Schema from "effect/Schema";
 import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
 import type { EditorId } from "@t3tools/contracts/editor";
@@ -55,7 +56,7 @@ import {
 } from "./thread.ts";
 import {
   FALQ_APP_CHANNEL,
-  type FalqBootstrap,
+  FalqBootstrap,
   type FalqEvent,
   type FalqExtensionEvent,
   type FalqGitPr,
@@ -297,6 +298,31 @@ export class FalqStore {
     this.applyBootstrap(bootstrap, bootstrap.pending_turns, bootstrap.pending_requests);
     if (wasEmpty) {
       this.epoch = "";
+    }
+  }
+
+  /** Synchronously hydrates projects, threads, branches, and PR badges from a local hot snapshot. */
+  hydrateFromHotSnapshot(snapshot: {
+    readonly epoch: string;
+    readonly sequence: number;
+    readonly projects: ReadonlyArray<unknown>;
+    readonly threads: ReadonlyArray<unknown>;
+    readonly threadBranches: Readonly<Record<string, string>>;
+    readonly branchPrs: Readonly<Record<string, unknown>>;
+    readonly extensions?: unknown;
+  }): void {
+    if (this.epoch !== "") return;
+    const decoded = Schema.decodeUnknownOption(FalqBootstrap)({
+      epoch: snapshot.epoch,
+      sequence: snapshot.sequence,
+      projects: snapshot.projects,
+      threads: snapshot.threads,
+      thread_branches: snapshot.threadBranches,
+      branch_prs: snapshot.branchPrs,
+      ...(snapshot.extensions != null ? { extensions: snapshot.extensions } : {}),
+    });
+    if (decoded._tag === "Some") {
+      this.hydrateFromBootstrap(decoded.value);
     }
   }
 

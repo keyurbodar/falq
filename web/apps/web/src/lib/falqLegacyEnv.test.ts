@@ -382,15 +382,15 @@ describe("remote Falq machine thread creation payload", () => {
     });
     expect(toFalqModes("plan", "auto-accept-edits")).toEqual({
       interaction_mode: "plan",
-      runtime_mode: "approval-required",
+      runtime_mode: "auto-accept-edits",
     });
     expect(toFalqModes("default", "approval-required")).toEqual({
       interaction_mode: "approval-required",
       runtime_mode: "approval-required",
     });
     expect(toFalqModes("default", "auto-accept-edits")).toEqual({
-      interaction_mode: "approval-required",
-      runtime_mode: "approval-required",
+      interaction_mode: "default",
+      runtime_mode: "auto-accept-edits",
     });
     expect(toFalqModes("default", "auto")).toEqual({
       interaction_mode: "default",

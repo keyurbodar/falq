@@ -67,6 +67,25 @@ export interface FalqTransportOptions {
   readonly storage?: FalqSettingsStorage | null;
   /** Called whenever Falq rejects the bearer token (401/403 or close 4001), with the rejected token. */
   readonly onAuthRejected?: (rejectedToken: string | null) => void;
+  /** Optional local hot-snapshot cache for synchronous 0ms reload hydration. */
+  readonly hotSnapshot?: {
+    readonly read: (owner: {
+      readonly httpBaseUrl: string;
+      readonly environmentId: string;
+    }) => {
+      readonly epoch: string;
+      readonly sequence: number;
+      readonly projects: ReadonlyArray<unknown>;
+      readonly threads: ReadonlyArray<unknown>;
+      readonly threadBranches: Readonly<Record<string, string>>;
+      readonly branchPrs: Readonly<Record<string, unknown>>;
+      readonly extensions?: unknown;
+    } | null;
+    readonly save: (
+      owner: { readonly httpBaseUrl: string; readonly environmentId: string },
+      patch: Record<string, unknown>,
+    ) => void;
+  };
 }
 
 const PING_INTERVAL_MS = 10_000;
@@ -580,6 +599,19 @@ const connectFalq = Effect.fnUntraced(function* (
     Effect.map((bootstrap) => {
       store.applyBootstrap(bootstrap, bootstrap.pending_turns, bootstrap.pending_requests);
       if (bootstrap.terminals.length > 0) terminals.listed(bootstrap.terminals);
+      const hot = store.exportHotSnapshot();
+      options.hotSnapshot?.save(
+        { httpBaseUrl: prepared.httpBaseUrl, environmentId: prepared.environmentId },
+        {
+          epoch: hot.epoch,
+          sequence: hot.sequence,
+          projects: hot.projects,
+          threads: hot.threads,
+          threadBranches: hot.threadBranches,
+          branchPrs: hot.branchPrs,
+          ...(hot.extensions != null ? { extensions: hot.extensions } : {}),
+        },
+      );
     }),
     Effect.tapError(() =>
       Effect.sync(() => {
@@ -790,6 +822,13 @@ export function makeFalqTransport(options: FalqTransportOptions): PrimaryTranspo
     environment.store.setProjectFields(
       readFalqProjectFields(environment.storage, descriptor.environmentId),
     );
+    const cachedHot = options.hotSnapshot?.read({
+      httpBaseUrl,
+      environmentId: descriptor.environmentId,
+    });
+    if (cachedHot !== null && cachedHot !== undefined) {
+      environment.store.hydrateFromHotSnapshot(cachedHot);
+    }
     environments.set(descriptor.environmentId, environment);
     falqEnvironments.set(descriptor.environmentId, environment);
     return environment;

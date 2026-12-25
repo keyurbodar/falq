@@ -22,7 +22,7 @@ import * as Runtime from "../lib/runtime";
 import { observeExtensionEvents } from "../plugins/extensionEvents";
 import { observeFalqMachineEvents } from "../state/falqMachines";
 import * as BackgroundActivityReporter from "../lib/backgroundActivityReporter";
-import { clearHotSnapshot } from "./falqHotSnapshot";
+import { clearHotSnapshot, readHotSnapshot, saveHotSnapshot } from "./falqHotSnapshot";
 import * as ConnectionPlatform from "./platform";
 
 type FalqTransportOptions = Parameters<typeof makeFalqTransport>[0];
@@ -88,6 +88,10 @@ const layerProvidedClientConnection = layerClientState.pipe(
           handlePrimaryAuthRejected(rejectedToken);
           // The key is kept when a newer one was saved meanwhile.
           if (readStoredAccessKey() === null) clearHotSnapshot();
+        },
+        hotSnapshot: {
+          read: (owner) => readHotSnapshot(owner),
+          save: (owner, patch) => saveHotSnapshot(() => owner, patch),
         },
       }),
     }),

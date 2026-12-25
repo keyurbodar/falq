@@ -563,6 +563,8 @@ priv fn merge_extensions(base: ExtensionsConfig, overlay: ExtensionsConfig) -> E
             let under = base.per_extension.get_cloned(id) ?? ExtensionSettingsConfig {}
             per_extension.insert(id.clone(), ExtensionSettingsConfig {
                 enabled: if over.enabled.is_some() { over.enabled } else { under.enabled },
+                priority: if over.priority.is_some() { over.priority } else { under.priority },
+                trust_grants: union_strs(under.trust_grants, over.trust_grants),
                 settings_json: pick_str(under.settings_json, over.settings_json, "{}"),
             })
         }
@@ -618,6 +620,24 @@ pub fn Config.merge(base: Config, overlay: Config) -> Config {
             pricing.insert(k.clone(), v)
         }
     }
+    let du = UiConfig {}
+    let ui_tokens = base.ui.tokens.clone()
+    for k in overlay.ui.tokens.keys_view() {
+        if overlay.ui.tokens.lookup_str(k) is .Some(v) {
+            ui_tokens.insert(k.clone(), v)
+        }
+    }
+    let ui_keybindings = base.ui.keybindings.clone()
+    for k in overlay.ui.keybindings.keys_view() {
+        if overlay.ui.keybindings.lookup_str(k) is .Some(v) {
+            ui_keybindings.insert(k.clone(), v)
+        }
+    }
+    let ui = UiConfig {
+        theme: pick_str(base.ui.theme, overlay.ui.theme, du.theme),
+        tokens: ui_tokens,
+        keybindings: ui_keybindings,
+    }
     Config {
         data_dir: pick_str(base.data_dir, overlay.data_dir, Config {}.data_dir),
         server: server,
@@ -626,27 +646,30 @@ pub fn Config.merge(base: Config, overlay: Config) -> Config {
         harnesses: harnesses,
         pricing: pricing,
         extensions: merge_extensions(base.extensions, overlay.extensions),
+        ui: ui,
     }
 }
 
-/// Merges `$HOME/.falq/config.toml`, `<cwd>/.falq/config.toml` and `explicit_path`, later layers
-/// winning. A missing file is skipped; a file that exists but does not parse is an error.
+/// Merges `$HOME/.falq/config.toml` and `explicit_path` via [[Config.merge]], and layers `<cwd>/.falq/config.toml`
+/// exclusively via [[Config.merge_workspace_overlay]] so an untrusted workspace can never set `dev_allow_anon`,
+/// override `harnesses`, hijack `providers`, or grant `trust_grants`. A missing file is skipped; a file that exists
+/// but does not parse is an error.
 pub fn Config.load_layered(cwd: str, explicit_path: str = "") -> Config needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, toml.Error } {
-    let paths: Vec<str> = []
+    let merged = Config {}
     if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
-        paths.push("${home}/.falq/config.toml")
+        let home_path = "${home}/.falq/config.toml"
+        if std.sys.Fs.exists(home_path) ?? false {
+            merged = Config.merge(merged, Config.load_file(home_path)?)
+        }
     }
     if !cwd.is_empty() {
-        paths.push("${cwd}/.falq/config.toml")
-    }
-    if !explicit_path.is_empty() {
-        paths.push(explicit_path.clone())
-    }
-    let merged = Config {}
-    for p in paths {
-        if std.sys.Fs.exists(p) ?? false {
-            merged = Config.merge(merged, Config.load_file(p)?)
+        let ws_path = "${cwd}/.falq/config.toml"
+        if std.sys.Fs.exists(ws_path) ?? false {
+            merged = Config.merge_workspace_overlay(merged, Config.load_file(ws_path)?)
         }
+    }
+    if !explicit_path.is_empty() && (std.sys.Fs.exists(explicit_path) ?? false) {
+        merged = Config.merge(merged, Config.load_file(explicit_path)?)
     }
     merged
 }

@@ -636,3 +636,44 @@ test "no extension registers a core command, and none registers any without the 
         assert (try register_plugin_commands("p", core, ALL_CAPS)) is .Err(e) && e.id == id && e.message.contains("reserved")
     }
 }
+
+test "a hook with explicit caps enforces capability gating on falq.kv.set" {
+    provide { std.sys.Host, ExtensionHost.None } {
+        let td = std.r#test.TempDir.with_prefix("falq hook cap")?
+        defer { td.close() ?? () }
+        let pool = LuaPluginPool.new()
+        defer LuaPluginPool.close(move pool)
+        let kv = std.sync.Shared.new_mutex<Map<str, str>>(Map.new())
+        defer std.sync.Shared.release_mutex<Map<str, str>>(move kv)
+        let script = "function on_before_tool() falq.kv.set('k', 'v') return { decision = 'allow' } end"
+        let base = endpoint_plugin(td.path(), "gated", script)?
+        let denied = PluginManifest { caps: .Some(ExtensionCaps { hooks: true, kv: false }), ..base.clone() }
+        let allowed = PluginManifest { id: "gated-ok", caps: .Some(ExtensionCaps { hooks: true, kv: true }), ..base }
+        provide { PluginKv.InMemory(kv) } {
+            assert (try pool.call_hook(denied, "before:tool", "{}", [])) is .Err(e) && e.message.contains("'kv' capability")
+            assert pool.call_hook(allowed, "before:tool", "{}", [])?.contains("allow")
+        }
+    }
+}
+
+test "invalid on_http response shapes increment rpc_failures and trip the breaker" {
+    provide { std.sys.Host, PluginKv.None, ExtensionHost.None } {
+        let td = std.r#test.TempDir.with_prefix("falq http breaker")?
+        defer { td.close() ?? () }
+        let pool = LuaPluginPool.new()
+        defer LuaPluginPool.close(move pool)
+        let script = """
+            function on_http(req)
+              if req.path == "/bad" then return { status = 99 } end
+              return "ok"
+            end
+            """
+        let installed: Vec<PluginManifest> = [endpoint_plugin(td.path(), "p", script)?]
+        let http = ExtensionCaps { http: true }
+        for _ in 0u64..PLUGIN_BREAKER_THRESHOLD {
+            assert (try pool.dispatch_http(installed, "p", PluginHttpRequest { method: "GET", path: "/bad" }, http)) is .Err(e) && e.kind == .Failed && e.message.contains("status")
+        }
+        assert pool.health("p") is .Some(h) && h.rpc_breaker_open
+        assert (try pool.dispatch_http(installed, "p", PluginHttpRequest { method: "GET", path: "/ok" }, http)) is .Err(e) && e.kind == .BreakerOpen
+    }
+}

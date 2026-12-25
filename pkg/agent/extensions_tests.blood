@@ -838,3 +838,46 @@ test "a pin that chooses nothing, a missing capability and a claim on a security
     let notes = std.text.join(r.notes, "\n")
     assert r.notes.len() == 4u64 && notes.contains("'denied'") && notes.contains("'ui_replace'") && notes.contains("'ui_slots'") && notes.contains("'gone'") && notes.contains("'evil'")
 }
+
+test "a symlinked extension.toml or plugin.toml that leaves the extension directory is rejected before reading" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-manifest-link")?
+        defer { td.close() ?? () }
+        let home = "${td.path()}/home"
+        let outside = "${td.path()}/outside.toml"
+        put_file(outside, "id = \"escaped\"\nname = \"Escaped\"\n")?
+
+        let ext_dir = "${extensions_dir(home)}/bad-ext"
+        std.sys.Fs.make_dir_all(ext_dir)?
+        std.sys.Fs.symlink(outside, "${ext_dir}/extension.toml")?
+
+        let plug_dir = "${extensions_dir(home)}/bad-plug"
+        std.sys.Fs.make_dir_all(plug_dir)?
+        std.sys.Fs.symlink(outside, "${plug_dir}/plugin.toml")?
+
+        let scan = scan_extensions("", home, store.ExtensionsConfig {})
+        assert scan.extensions.is_empty()
+        assert scan.skipped.len() == 2u64
+        for s in scan.skipped {
+            assert s.reason.contains("leaves the extension's directory")
+        }
+    }
+}
+
+test "configure_extensions applies per_extension priority overrides from config" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-ext-priority")?
+        defer { td.close() ?? () }
+        let home = "${td.path()}/home"
+        put_extension(extensions_dir(home), "alpha", "id = \"alpha\"\npriority = 10")?
+        put_extension(extensions_dir(home), "beta", "id = \"beta\"\npriority = 20")?
+
+        let per: Map<str, store.ExtensionSettingsConfig> = Map.new()
+        per.insert("alpha", store.ExtensionSettingsConfig { priority: .Some(99i64) })
+        let cfg = store.ExtensionsConfig { per_extension: per }
+        let found = discover_extensions("", home, cfg)
+        assert found.len() == 2u64
+        assert found[0].id == "alpha" && found[0].priority == 99i64
+        assert found[1].id == "beta" && found[1].priority == 20i64
+    }
+}

@@ -159,6 +159,7 @@ priv struct NodeProc {
     pub tx: std.bytes.Bytes
     pub eof_pending: bool = false
     pub stdin_closed: bool = false
+    pub reaped: bool = false
 }
 
 /// A frame for the primary, produced while the socket is not at hand.
@@ -334,41 +335,32 @@ pub fn NodeSession.open_proc(mut s: NodeSession, stream_id: u64, open: realtime.
 }
 
 priv fn proc_pgid(h: u64) -> u32 {
-    std.hot.try_with_box<NodeProc, u32>(h, { p => p.child.pid() }) ?? 0u32
-}
-
-priv fn proc_has_exited(h: u64) -> bool {
-    std.hot.try_with_box_mut<NodeProc, bool>(h, { mut p =>
-        let waited: Result<Option<std.sys.Exit>, std.sys.IoError> = try p.child.try_wait()
-        match waited {
-            .Ok(.None) => false
-            _ => true
-        }
-    }) ?? true
+    std.hot.try_with_box<NodeProc, u32>(h, { p => if p.reaped { 0u32 } else { p.child.pid() } }) ?? 0u32
 }
 
 /// Terminates remote processes already removed from the session map: `SIGTERM` then `SIGHUP` to
 /// each process group, a bounded grace wait while any group is still live, then `SIGKILL` to any
-/// surviving process group before reaping via `IoChild.abort`.
+/// surviving process group before reaping via `IoChild.abort`. Never reaps before `SIGKILL`, so
+/// the leader's zombie keeps its PID/PGID pinned until the group is gone.
 priv fn terminate_procs(handles: [u64]) needs { std.sys.Process, std.sys.Clock } {
     if handles.is_empty() {
         return
     }
-    let pending: Vec<(u64, u32)> = []
+    let pending: Vec<u32> = []
     for h in handles {
         let pgid = proc_pgid(h)
         if pgid > 1u32 {
             let term_hit = agent.signal_process_group(pgid, std.os.SIGTERM) == .Some(true)
             let hup_hit = agent.signal_process_group(pgid, std.os.SIGHUP) == .Some(true)
             if term_hit || hup_hit {
-                pending.push((h, pgid))
+                pending.push(pgid)
             }
         }
     }
     if !pending.is_empty() {
         for _ in 0u64..PROC_KILL_GRACE_WAITS {
-            let any_alive = for (h, pgid) in pending.view_of() {
-                if !proc_has_exited(h) || agent.signal_process_group(pgid, SIGNAL_PROBE) == .Some(true) {
+            let any_alive = for pgid in pending.view_of() {
+                if agent.signal_process_group(pgid, SIGNAL_PROBE) == .Some(true) {
                     break true
                 }
             } else {
@@ -379,7 +371,7 @@ priv fn terminate_procs(handles: [u64]) needs { std.sys.Process, std.sys.Clock }
             }
             std.sys.Clock.sleep(std.time.millis(PROC_KILL_GRACE_WAIT_MS))
         }
-        for (_, pgid) in pending.view_of() {
+        for pgid in pending.view_of() {
             if agent.signal_process_group(pgid, SIGNAL_PROBE) == .Some(true) {
                 let _ = agent.signal_process_group(pgid, std.sys.SIGKILL)
             }
@@ -509,6 +501,9 @@ priv fn NodeProc.poll(mut p: NodeProc, stream_id: u64, mut buf: std.bytes.Bytes,
         .Ok(e) => e
         .Err(_) => .Some(.Unknown)
     }
+    if exited.is_some() {
+        p.reaped = true
+    }
     let rounds = if exited.is_some() { PROC_DRAIN_READS } else { PROC_READS_PER_PUMP }
     p.drain(stream_id, false, rounds, mut buf, mut out)
     p.drain(stream_id, true, rounds, mut buf, mut out)
@@ -516,7 +511,7 @@ priv fn NodeProc.poll(mut p: NodeProc, stream_id: u64, mut buf: std.bytes.Bytes,
 }
 
 /// Collects what every process has ready. A process that ended leaves the table with a `proc.exit`.
-priv fn NodeSession.poll_procs(mut s: NodeSession) -> Vec<Outgoing> needs { std.sys.Process, std.sys.Clock } {
+priv fn poll_procs(mut s: NodeSession) -> Vec<Outgoing> needs { std.sys.Process, std.sys.Clock } {
     let out: Vec<Outgoing> = []
     if s.procs.is_empty() {
         return out
@@ -527,7 +522,14 @@ priv fn NodeSession.poll_procs(mut s: NodeSession) -> Vec<Outgoing> needs { std.
         let polled = std.hot.try_with_box_mut<NodeProc, Option<realtime.TunnelProcExit>>(h, { mut p => p.poll(stream_id, mut buf, mut out) })
         let ended = polled ?? .Some(realtime.TunnelProcExit { code: -1i64, reason: "process handle lost" })
         if ended is .Some(exit) {
-            s.kill_proc(stream_id)
+            if s.procs.remove(stream_id) is .Some(removed) {
+                let was_reaped = std.hot.try_with_box<NodeProc, bool>(removed, { p => p.reaped }) ?? true
+                if was_reaped {
+                    abort_proc(removed)
+                } else {
+                    terminate_procs([removed])
+                }
+            }
             out.push(Outgoing { stream_id: stream_id, msg: .ProcExit { exit: exit } })
         }
     }
@@ -535,7 +537,7 @@ priv fn NodeSession.poll_procs(mut s: NodeSession) -> Vec<Outgoing> needs { std.
 }
 
 priv fn NodeSession.pump_procs(mut s: NodeSession, mut conn: http.WsConn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } fails { http.WsConnError } {
-    for o in s.poll_procs() {
+    for o in poll_procs(mut s) {
         send_tunnel(mut conn, o.stream_id, o.msg)?
     }
 }
@@ -796,7 +798,7 @@ pub fn run_connect(cfg: ConnectConfig, stop: std.sync.Shared<std.sync.Atomic<boo
 priv fn poll_until_exit(mut s: NodeSession, stream_id: u64) -> (str, Option<realtime.TunnelProcExit>) needs { std.sys.Process, std.sys.Clock } {
     let seen = ""
     for _ in 0u64..1000u64 {
-        for o in s.poll_procs() {
+        for o in poll_procs(mut s) {
             if o.stream_id != stream_id { continue }
             match o.msg {
                 .ProcStdout { data, is_stderr } => if !is_stderr { seen.push(std.text.from_utf8_slice(data.view_of()) ?? "?") }

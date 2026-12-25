@@ -31,6 +31,8 @@ pub struct PluginManifest {
     pub fail_mode: str = "open"
     /// What a `lua` script finds in `falq.settings`, a JSON object.
     pub settings_json: str = "{}"
+    /// Explicit capabilities for hooks and tools; `.None` keeps legacy permissive behavior.
+    pub caps: Option<ExtensionCaps> = .None
 }
 
 @derive(std.Json, Eq, Show)
@@ -612,20 +614,34 @@ priv layer LuaPluginHost(
     fn print(_line: str) {}
 }
 
+priv fn check_lua_cap(caps: ExtensionCaps, name: str) fails { lua.Error } {
+    let (allowed, cap) = match name {
+        "falq_json_decode" | "falq_json_encode" | "falq_json_array" => (true, "")
+        "falq_kv_get" | "falq_kv_set" | "falq_kv_del" => (caps.kv, "kv")
+        "falq_secret" => (caps.vault, "vault")
+        // Every other one acts on the server.
+        _ => (caps.commands, "commands")
+    }
+    if !allowed {
+        fail lua.Error.host("${name}: the extension lacks the '${cap}' capability")
+    }
+}
+
+/// Lets a script reach only what `caps` allow, for hooks and tools that declare explicit capabilities.
+priv layer LuaPluginCapsGate(caps: ExtensionCaps): lua.Host needs { lua.Host } {
+    fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+        check_lua_cap(caps, name)?
+        lua.Host.call(name, args)?
+    }
+
+    fn print(_line: str) {}
+}
+
 /// Lets a script reach only what `caps` allow, and nothing after `deadline_ns`. The VM's own limits stop a script that
 /// never calls out.
 priv layer LuaPluginGate(caps: ExtensionCaps, deadline_ns: u64): lua.Host needs { lua.Host, std.sys.Clock } {
     fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
-        let (allowed, cap) = match name {
-            "falq_json_decode" | "falq_json_encode" | "falq_json_array" => (true, "")
-            "falq_kv_get" | "falq_kv_set" | "falq_kv_del" => (caps.kv, "kv")
-            "falq_secret" => (caps.vault, "vault")
-            // Every other one acts on the server.
-            _ => (caps.commands, "commands")
-        }
-        if !allowed {
-            fail lua.Error.host("${name}: the extension lacks the '${cap}' capability")
-        }
+        check_lua_cap(caps, name)?
         check_deadline(deadline_ns)?
         let answer = lua.Host.call(name, args)?
         check_deadline(deadline_ns)?
@@ -920,25 +936,42 @@ priv fn LuaPluginPool.call_first(
     defer std.sync.Shared.release_mutex<LuaPluginState>(move state)
     defer std.sync.Shared.release_mutex<LuaPluginRecord>(move record)
     provide { LuaPluginHost(plugin.id.clone(), vault_env.clone(), host_calls) } {
-        std.sync.Shared.with_mutex<LuaPluginState, Option<str>>(state) { mut st =>
-            let skipped = false
-            let ran: Result<Option<str>, CommandError> = try {
-                refresh_lua_plugin(mut st, plugin, is_hook && lua_plugin_record(record).breaker_open, record)?
-                let so_far = lua_plugin_record(record)
-                if is_hook && so_far.breaker_open {
-                    skipped = true
-                    fail lua_plugin_error(plugin, "skipped after ${so_far.consecutive_failures} failures in a row: ${so_far.last_error}")
-                }
-                st.call(plugin, names, args, is_hook)?
+        if plugin.caps is .Some(caps) {
+            provide { LuaPluginCapsGate(caps) } {
+                run_call_first(state, record, plugin, names, args, is_hook)?
             }
-            // A skipped call is no failure, even when the breaker was reset since.
-            if is_hook && !skipped {
-                record_hook_call(record, ran)
+        } else {
+            run_call_first(state, record, plugin, names, args, is_hook)?
+        }
+    }
+}
+
+priv fn run_call_first(
+    state: std.sync.Shared<std.sync.Mutex<LuaPluginState>>,
+    record: std.sync.Shared<std.sync.Mutex<LuaPluginRecord>>,
+    plugin: PluginManifest,
+    names: [str],
+    args: [lua.Value],
+    is_hook: bool,
+) -> Option<str> needs { std.sys.Fs, std.sys.Random, lua.Host } fails { CommandError } {
+    std.sync.Shared.with_mutex<LuaPluginState, Option<str>>(state) { mut st =>
+        let skipped = false
+        let ran: Result<Option<str>, CommandError> = try {
+            refresh_lua_plugin(mut st, plugin, is_hook && lua_plugin_record(record).breaker_open, record)?
+            let so_far = lua_plugin_record(record)
+            if is_hook && so_far.breaker_open {
+                skipped = true
+                fail lua_plugin_error(plugin, "skipped after ${so_far.consecutive_failures} failures in a row: ${so_far.last_error}")
             }
-            match ran {
-                .Ok(answer) => answer
-                .Err(e) => fail e
-            }
+            st.call(plugin, names, args, is_hook)?
+        }
+        // A skipped call is no failure, even when the breaker was reset since.
+        if is_hook && !skipped {
+            record_hook_call(record, ran)
+        }
+        match ran {
+            .Ok(answer) => answer
+            .Err(e) => fail e
         }
     }
 }
@@ -1318,6 +1351,11 @@ priv fn run_endpoint(
     let late = std.sys.Clock.now() >= deadline_ns
     if late && !(answer is .Missing) {
         answer = .Failed(LUA_PLUGIN_LATE)
+    }
+    if !late && name == "on_http" && answer is .Said { value } {
+        if (try plugin_http_reply(value)) is .Err(ToolError { message, .. }) {
+            answer = .Failed(message)
+        }
     }
     std.sync.Shared.with_mutex<LuaPluginRecord, ()>(record) { mut rec =>
         match answer {

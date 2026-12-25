@@ -28,7 +28,7 @@ test "lists hide subagents, families and usage reach across them, and a fork rep
             http.Client.Stub(http.ClientStubConfig {}),
             FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
-            FalqWebApiLive(f.db, f.hub, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
             FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
         } {
@@ -79,7 +79,7 @@ test "the timeline comes in pages with its open cards, and a blob it names canno
             http.Client.Stub(http.ClientStubConfig {}),
             FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
-            FalqWebApiLive(f.db, f.hub, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
             FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
         } {
@@ -117,7 +117,7 @@ test "threads, projects and todos announce every change on app:events" {
             http.Client.Stub(http.ClientStubConfig {}),
             FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
-            FalqWebApiLive(f.db, f.hub, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
             FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
         } {
@@ -159,7 +159,7 @@ test "git answers for untracked files, commits, ranges and worktrees, and a proj
             http.Client.Stub(http.ClientStubConfig {}),
             FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
-            FalqWebApiLive(f.db, f.hub, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
             FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
         } {
@@ -263,7 +263,7 @@ test "the orchestrator MCP route takes the token of a turn and nothing else, and
             http.Client.Stub(http.ClientStubConfig {}),
             FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
-            FalqWebApiLive(f.db, f.hub, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
             FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
         } {

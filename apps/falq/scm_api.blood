@@ -1,0 +1,147 @@
+/// The routes of git, pull requests and local servers (`FalqScmApi`), apart from the others for the reason
+/// [[FalqWebApi]] is: each service expands on its own.
+namespace falq
+
+/// What the git routes ask about.
+@derive(std.Json)
+pub struct GitCwdRequest {
+    pub cwd: str = ""
+    /// Another name for `cwd`.
+    pub dir: str = ""
+    pub base_ref: str = ""
+    pub limit: u64 = 50u64
+}
+
+@derive(std.Json)
+pub struct GitRefsReply {
+    pub ok: bool
+    pub refs: Vec<store.GitRefFull> = []
+    /// Changes whenever a branch does.
+    pub refs_revision: str = ""
+    pub error: str = ""
+}
+
+@derive(http.Api)
+pub shareable service FalqScmApi {
+    /// Every branch, with where it is checked out.
+    @http.post(path: "/api/v1/git/refs", body_plan: .Worker)
+    fn git_refs(body: GitCwdRequest) -> GitRefsReply
+
+    /// The commits HEAD has and `base_ref` lacks, newest first.
+    @http.post(path: "/api/v1/git/branch-commits", body_plan: .Worker)
+    fn git_branch_commits(body: GitCwdRequest) -> store.GitBranchCommitsReply
+
+    /// Makes a project of a thread's scratch folder.
+    @http.post(path: "/api/v1/projects/from-thread", body_plan: .Worker)
+    fn project_from_thread(body: ProjectFromThreadRequest) -> ProjectReply fails { http.Answered }
+
+    /// The local servers a browser on this machine reaches.
+    @http.get(path: "/api/v1/local-servers", body_plan: .Worker)
+    fn local_servers() -> LocalServersReply
+
+    @http.post(path: "/api/v1/local-servers/stop", body_plan: .Worker)
+    fn stop_local_server(body: StopServerRequest) -> StopServerReply
+
+    /// The patch of a pull request or of one of its commits: `PullRequestDiffInput` to `PullRequestDiffResult`.
+    @http.post(path: "/api/pull-requests/diff", body_plan: .Worker)
+    @http.raw_body(body)
+    fn pull_request_diff(body: [u8]) -> http.Response
+
+    /// Reads or changes the pull request the body names: `summary`, `detail`, `action` and so on, see [[run_pr_op]].
+    @http.post(path: "/api/v1/pull-requests/{op}", body_plan: .Worker)
+    @http.raw_body(body)
+    fn pull_request(op: str, body: [u8]) -> http.Response fails { http.Answered }
+
+    /// `create`, `resolve` or `prepare-thread`, for the checkout at `cwd`.
+    @http.post(path: "/api/v1/git/pr/{op}", body_plan: .Worker)
+    @http.raw_body(body)
+    fn checkout_pull_request(op: str, body: [u8]) -> http.Response fails { http.Answered }
+
+    /// `link`, `unlink`, `sync` or `watch`.
+    @http.post(path: "/api/v1/threads/{id}/pull-requests/{op}", body_plan: .Worker)
+    @http.raw_body(body)
+    fn thread_pull_requests(id: str, op: str, body: [u8]) -> http.Response fails { http.Answered }
+
+    /// Which tools for hosted repositories work here.
+    @http.post(path: "/api/v1/source-control/discover", body_plan: .Worker)
+    @http.raw_body(_body)
+    fn discover_source_control(_body: [u8]) -> http.Response
+}
+
+pub layer FalqScmApiLive(
+    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
+    terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
+    cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
+): FalqScmApi needs { agent.AcpSessions, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, pty.PtySys, std.os.Libc, http.SseHub, agent.LiveFanout } {
+    fn git_refs(body: GitCwdRequest) -> GitRefsReply {
+        let dir = if body.cwd.is_empty() { git_dir(body.dir) } else { body.cwd.clone() }
+        try {
+            let refs = store.git_refs_full(dir)?
+            GitRefsReply { ok: true, refs: refs, refs_revision: refs_revision(dir) }
+        } catch {
+            store.ScmError { message, .. } => GitRefsReply { ok: false, error: message }
+        }
+    }
+
+    fn git_branch_commits(body: GitCwdRequest) -> store.GitBranchCommitsReply {
+        store.git_branch_commits(if body.cwd.is_empty() { git_dir(body.dir) } else { body.cwd.clone() }, body.base_ref, body.limit)
+    }
+
+    fn project_from_thread(body: ProjectFromThreadRequest) -> ProjectReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        ProjectReply { ok: true, project: promote_scratch_thread(fx, body.thread_id)? }
+    }
+
+    fn local_servers() -> LocalServersReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        recent_servers(fx, terms)
+    }
+
+    fn stop_local_server(body: StopServerRequest) -> StopServerReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        end_local_server(fx, terms, body)
+    }
+
+    fn pull_request_diff(body: [u8]) -> http.Response {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        answer_pr_diff(fx, body)
+    }
+
+    fn pull_request(op: str, body: [u8]) -> http.Response fails { http.Answered } {
+        if !is_pr_op(op) { fail answered(404u16, "not_found", "no such operation '${op}'") }
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        pr_reply(try { run_pr_op(fx, op, sent_body(body)?)? })
+    }
+
+    fn checkout_pull_request(op: str, body: [u8]) -> http.Response fails { http.Answered } {
+        if op != "create" && op != "resolve" && op != "prepare-thread" { fail answered(404u16, "not_found", "no such operation '${op}'") }
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        pr_reply(try {
+            let v = sent_body(body)?
+            if op == "create" { create_pr(fx, v)? } else if op == "prepare-thread" { prepare_pr_thread(fx, terms, v)? } else {
+                let (t, pr, _) = resolve_pr(fx, need_text(v, "cwd")?, sent_str(v, "reference"))?
+                ok_with("pull_request", resolved_json(t, pr))
+            }
+        })
+    }
+
+    fn thread_pull_requests(id: str, op: str, body: [u8]) -> http.Response fails { http.Answered } {
+        if op != "link" && op != "unlink" && op != "sync" && op != "watch" { fail answered(404u16, "not_found", "no such operation '${op}'") }
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        pr_reply(try { run_thread_pr_op(fx, id, op, sent_body(body)?)? })
+    }
+
+    fn discover_source_control(_body: [u8]) -> http.Response {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        json_reply(200u16, gh_discovery(fx))
+    }
+}

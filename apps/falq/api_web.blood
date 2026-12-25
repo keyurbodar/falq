@@ -27,7 +27,26 @@ pub struct BootstrapReply {
     pub scratch_workspace_root: str = ""
     /// Where new and cloned projects go.
     pub projects_dir: str = ""
+    pub hostname: str = ""
+    pub os: str = "linux"
+    pub version: str = SERVER_VERSION
+    /// Which repository each project is a checkout of, by project id. Those without a remote are left out.
+    pub project_identities: Map<str, store.GitRepoIdentity> = Map.new()
+    /// The turns that wait or run.
+    pub pending_turns: Vec<store.DurableTurnRow> = []
+    /// What threads wait for a person to answer.
+    pub pending_requests: Vec<PendingCard> = []
+    pub subagents: Vec<store.SubagentRow> = []
+    pub terminals: Vec<agent.TerminalInfo> = []
+    pub local_servers: Vec<agent.DiscoveredServer> = []
+    /// The branch checked out in each directory that a project or a thread works in.
+    pub thread_branches: Map<str, str> = Map.new()
+    pub thread_pull_requests: Vec<store.ThreadPrLink> = []
+    /// The threads whose turns wait for another thread.
+    pub waiting_thread_ids: Vec<str> = []
 }
+
+pub const SERVER_VERSION: str = "0.1.0"
 
 /// The thread as it is after a change.
 @derive(std.Json)
@@ -57,6 +76,9 @@ pub struct ThreadPatchRequest {
     pub cwd: Option<str> = .None
     /// Names the thread after what was last asked of it, also when a person had named it.
     pub regenerate_title: bool = false
+    /// When a person last looked at the thread, in Unix milliseconds.
+    pub last_visited_at_ms: Option<i64> = .None
+    pub has_proposed_plan: Option<bool> = .None
 }
 
 @derive(std.Json)
@@ -73,12 +95,16 @@ pub struct ProjectPatchRequest {
 pub struct ProjectReply {
     pub ok: bool
     pub project: store.ProjectRow
+    pub error: str = ""
 }
 
 /// What `thread_updated` carries.
 @derive(std.Json)
 pub struct ThreadUpdatedEvent {
     pub thread: store.ThreadRow
+    /// Left out when the change was only to the row.
+    pub lineage: Option<store.ThreadLineage> = .None
+    pub pull_requests: Option<Vec<store.ThreadPrLink>> = .None
 }
 
 /// What `project_updated` carries.
@@ -757,6 +783,11 @@ priv fn checked_patch(body: ThreadPatchRequest) -> store.ThreadPatch fails { htt
         settled: body.settled,
         snoozed_until_ms: body.snoozed_until_ms,
         unread: body.unread,
+        last_visited_at_ms: body.last_visited_at_ms,
+        has_proposed_plan: body.has_proposed_plan,
+    }
+    if body.last_visited_at_ms is .Some(at) && at < 0i64 {
+        fail answered(400u16, "invalid_visit", "last_visited_at_ms must not be negative")
     }
     if body.interaction_mode is .Some(mode) {
         patch.interaction_mode = .Some(checked_interaction_mode(mode)?)
@@ -1802,14 +1833,69 @@ priv fn merge_thread_back(fx: FalqRuntime, t: store.ThreadRow, body: MergeBackRe
     MergeBackReply { ok: true, parent_thread_id: parent, message: message, patch_applied: applied }
 }
 
+// ---- bootstrap ----
+
+/// The name of this machine, or "" when it cannot be read.
+priv fn machine_hostname() -> str needs { std.sys.Fs } {
+    (std.sys.Fs.read_text("/etc/hostname") ?? "").trim()
+}
+
+/// What of the bootstrap changes while turns run.
+priv struct LiveSide {
+    pub pending_turns: Vec<store.DurableTurnRow>
+    pub pending_requests: Vec<PendingCard>
+    pub subagents: Vec<store.SubagentRow>
+    pub pull_requests: Vec<store.ThreadPrLink>
+}
+
+/// As of one moment.
+priv fn read_live_side(fx: FalqRuntime) -> LiveSide needs { std.sys.Fs } fails { http.Answered } {
+    let read = std.sync.Shared.with_mutex<store.Store, Result<LiveSide, bsqlite.Error>>(fx.db) { mut s =>
+        try {
+            .Ok(LiveSide {
+                pending_turns: s.list_incomplete_turns()?,
+                pending_requests: pending_cards(mut s),
+                subagents: s.list_subagents()?,
+                pull_requests: s.list_all_thread_prs()?,
+            })
+        } catch { e => .Err(e) }
+    }
+    try { read? } catch { e => fail store_failed(e) }
+}
+
+priv fn project_identities(projects: Vec<store.ProjectRow>) -> Map<str, store.GitRepoIdentity> needs { std.sys.Fs } {
+    let out: Map<str, store.GitRepoIdentity> = Map.new()
+    for p in projects {
+        if is_local(p) && store.git_repo_identity(p.cwd) is .Some(id) { out.insert(p.id.clone(), id) }
+    }
+    out
+}
+
+/// The branch checked out in each directory of `projects` and `threads` on this machine.
+priv fn checked_out_branches(projects: Vec<store.ProjectRow>, threads: [[BootstrapThread]]) -> Map<str, str> needs { std.sys.Fs } {
+    let dirs: Set<str> = Set.new()
+    for p in projects { if is_local(p) { let _ = dirs.insert(p.cwd.clone()) } }
+    for list in threads {
+        for t in list {
+            if (t.thread.machine_id.is_empty() || t.thread.machine_id == "local") && !t.thread.archived { let _ = dirs.insert(t.thread.cwd.clone()) }
+        }
+    }
+    let out: Map<str, str> = Map.new()
+    for dir in dirs.items_view() {
+        if std.path.is_abs(dir) && current_branch(dir) is .Some(branch) { out.insert(dir.clone(), branch) }
+    }
+    out
+}
+
 /// Tells every client what the thread is now.
 priv fn publish_thread_row(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>, row: store.ThreadRow) needs { std.sys.Clock, http.SseHub, agent.LiveFanout } {
-    agent.publish_live(hub, agent.APP_EVENTS_TOPIC, "thread_updated", std.json.encode(ThreadUpdatedEvent { thread: row.clone() }))
+    agent.publish_live(hub, agent.APP_EVENTS_TOPIC, "thread_updated", thread_updated_json(row, .None, .None))
 }
 
 pub layer FalqWebApiLive(
     db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
+    terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
 ): FalqWebApi needs { agent.AcpSessions, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.McpTools, WebTools, agent.Embedder } {
     let commands: std.sync.Shared<std.sync.Mutex<CommandCache>> = std.sync.Shared.new_mutex<CommandCache>(CommandCache {})
@@ -1839,8 +1925,19 @@ pub layer FalqWebApiLive(
         if std.sync.Shared.with_mutex<ModelCatalogCache, bool>(fx.model_cache, { mut mc => mc.fetched_at_ms == 0i64 }) {
             let _ = refresh_live_catalog(fx)
         }
+        let live = read_live_side(fx)?
         match read {
             .Ok(rows) => BootstrapReply {
+                hostname: machine_hostname(),
+                project_identities: project_identities(rows.projects),
+                pending_turns: live.pending_turns,
+                pending_requests: live.pending_requests,
+                subagents: live.subagents,
+                terminals: described_terminals(terms),
+                local_servers: recent_servers(fx, terms).servers,
+                thread_branches: checked_out_branches(rows.projects, [threads.view_of(), children.view_of()]),
+                thread_pull_requests: live.pull_requests,
+                waiting_thread_ids: waiting_thread_ids(fx),
                 environment_id: fx.environment_id.clone(),
                 epoch: epoch,
                 server_time_ms: wall_ms(),
@@ -1876,7 +1973,7 @@ pub layer FalqWebApiLive(
             if moved is .Some(cwd) && (try s.move_thread(id, cwd)) is .Err(e) { return .Err(e) }
             let res = try s.update_thread_meta(id, patch)
             if res is .Ok(.Some(row)) {
-                agent.publish_live(hub, agent.APP_EVENTS_TOPIC, "thread_updated", std.json.encode(ThreadUpdatedEvent { thread: row.clone() }))
+                publish_whole_thread(hub, mut s, row)
             }
             res
         }

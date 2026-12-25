@@ -139,6 +139,8 @@ pub struct PendingTurnsReply {
     pub turns: Vec<store.DurableTurnRow>
     /// What those turns wait for a person to answer, with all it takes to show it again.
     pub pending_requests: Vec<PendingCard> = []
+    /// The threads whose turns wait for another thread.
+    pub waiting_thread_ids: Vec<str> = []
 }
 
 @derive(std.Json)
@@ -368,6 +370,8 @@ pub struct SecretAnswerRequest {
 @derive(std.Json)
 pub struct GitDirRequest {
     pub dir: str = "."
+    /// Another name for `dir`, which wins.
+    pub cwd: str = ""
     pub limit: u64 = 20u64
     pub staged: bool = false
     /// Diffs only: what changed from where HEAD left this ref up to HEAD, instead of the uncommitted changes.
@@ -448,8 +452,16 @@ pub struct GitWorktreesReply {
 @derive(std.Json)
 pub struct GitStatusReply {
     pub ok: bool
+    /// The part of `status` that older clients read.
     pub summary: Option<store.GitSummary> = .None
     pub error: str = ""
+    @std.Json(flatten: true)
+    pub status: store.GitRichStatus
+    /// Changes whenever a branch does.
+    pub refs_revision: str = ""
+    /// The pull request of the branch, as far as it is known.
+    @std.Json(omit_empty: true)
+    pub pr: Option<GitPrWire> = .None
 }
 
 @derive(std.Json)

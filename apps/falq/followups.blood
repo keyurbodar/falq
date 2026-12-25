@@ -45,7 +45,7 @@ priv fn deliver_followup(fx: FalqRuntime, item: store.QueuedMessageRow, parent: 
                 return
             }
             if (s.update_thread_meta(id, store.ThreadPatch { runtime_mode: .Some(item.runtime_mode.clone()) }) ?? .None) is .Some(row) {
-                agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "thread_updated", std.json.encode(ThreadUpdatedEvent { thread: row }))
+                publish_whole_thread(fx.hub, mut s, row)
             }
         }
     }

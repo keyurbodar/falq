@@ -1,0 +1,69 @@
+/// What clients show about a git worktree, with the pull request of its branch.
+namespace falq
+
+/// A pull request as the status of a worktree names it.
+@derive(std.Json, Eq, Show)
+pub struct GitPrWire {
+    pub number: i64
+    pub title: str
+    pub url: str
+    pub base_ref: str
+    pub head_ref: str
+    /// `open`, `closed` or `merged`.
+    pub state: str
+    pub is_draft: bool = false
+    pub updated_at: str = ""
+}
+
+/// Names the state of every branch, tag and remote branch of the repository holding `dir`; "" outside one.
+priv fn refs_revision(dir: str) -> str needs { std.sys.Fs } {
+    let opened: Option<git.Repo> = try git.open(dir)
+    let .Some(repo) = opened else { return "" }
+    let listed: Option<Vec<git.refs.Ref>> = try git.refs.list_refs(repo, "refs/")
+    let text = std.bytes.Bytes.new()
+    for r in listed ?? [] {
+        // The stash is counted apart, and a checkpoint is none of the person's.
+        if !r.name.starts_with("refs/heads/") && !r.name.starts_with("refs/remotes/") && !r.name.starts_with("refs/tags/") { continue }
+        text.push_str(r.name)
+        text.push_byte('=')
+        text.push_str(match r.target {
+            .Symbolic { target } => target.clone()
+            .Direct { oid } => oid.to_hex()
+        })
+        text.push_byte('\n')
+    }
+    text.push_str(current_branch(dir) ?? "")
+    "${durable.content_hash64(text.to_str() ?? "")}"
+}
+
+/// The kind of a cached pull request that a branch leads to.
+priv fn branch_kind(branch: str) -> str { "branch:${branch}" }
+
+/// The pull request of the branch checked out in `dir`, as last heard of.
+priv fn known_branch_pr(db: std.sync.Shared<std.sync.Mutex<store.Store>>, dir: str, status: store.GitRichStatus) -> Option<GitPrWire> needs { std.sys.Fs } {
+    if status.branch.is_empty() || status.is_default_ref || status.provider_kind != "github" { return .None }
+    let id = store.git_repo_identity(dir) ?? return .None
+    let row = std.sync.Shared.with_mutex<store.Store, Option<store.PrCacheEntry>>(db) { mut s =>
+        s.get_pr_cache(id.host.lower(), "${id.owner}/${id.name}", 0i64, branch_kind(status.branch)) ?? .None
+    }
+    let entry = row ?? return .None
+    // `null` stands for a branch without one.
+    let pr: Option<GitPrWire> = try std.json.decode<GitPrWire>(entry.payload_json)
+    pr
+}
+
+/// What `/git/status` answers.
+priv fn describe_git_status(db: std.sync.Shared<std.sync.Mutex<store.Store>>, dir: str) -> GitStatusReply needs { std.sys.Fs } {
+    let status = store.git_rich_status(dir)
+    if !status.is_repo {
+        let why = try { let _ = store.git_summary_safe(dir)?; "" } catch { store.ScmError { message, .. } => message.clone() }
+        return GitStatusReply { ok: false, error: if why.is_empty() { "not a git repository: ${dir}" } else { why }, status: status }
+    }
+    GitStatusReply {
+        ok: true,
+        summary: .Some(store.GitSummary { repo_root: status.repo_root.clone(), branch: status.branch.clone(), head_oid: status.head_oid.clone(), changed_files: status.changed_files }),
+        refs_revision: refs_revision(dir),
+        pr: known_branch_pr(db, dir, status),
+        status: status,
+    }
+}

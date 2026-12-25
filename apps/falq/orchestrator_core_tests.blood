@@ -342,7 +342,7 @@ test "the timeline keeps what a turn said and did, also when it failed, and usag
 }
 
 test "a card that waits for a person is listed until it is answered" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         let cell = fx.to_cell()

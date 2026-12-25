@@ -232,6 +232,179 @@ priv fn ensure_scratch_project(fx: FalqRuntime) -> store.ProjectRow needs { std.
     row
 }
 
+// ---- threads without a project ----
+
+/// The folder a thread has to itself under the scratch workspace.
+priv fn scratch_dir_name(thread_id: str) -> str {
+    let name = worktree_name(thread_id)
+    let own = name.strip_prefix("sub-") ?? name.clone()
+    if is_safe_dir_name(own) { own } else { name }
+}
+
+/// Whether `a` and `b` are one directory.
+priv fn is_same_dir(a: str, b: str) -> bool needs { std.sys.Fs } {
+    if a.is_empty() || b.is_empty() { return false }
+    if std.path.normalize(a) == std.path.normalize(b) { return true }
+    let real_a = std.sys.Fs.resolve(a) ?? ""
+    let real_b = std.sys.Fs.resolve(b) ?? ""
+    !real_a.is_empty() && real_a == real_b
+}
+
+/// Makes the folder of a thread that is to work in the scratch workspace itself, and returns it; "" for any other thread.
+priv fn claim_scratch_dir(fx: FalqRuntime, t: store.ThreadRow) -> Result<str, str> needs { std.sys.Fs } {
+    let root = scratch_root(fx)
+    if root.is_empty() || t.id.is_empty() || t.cwd.is_empty() || !(t.machine_id.is_empty() || t.machine_id == "local") || !is_same_dir(t.cwd, root) {
+        return .Ok("")
+    }
+    let is_side = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => (s.get_thread_lineage(t.id) ?? .None) is .Some(l) && l.is_side_chat }
+    if is_side { return .Ok("") }
+    let dir = std.path.join(root, scratch_dir_name(t.id))
+    match try std.sys.Fs.make_dir_all(dir) {
+        .Ok(_) => .Ok(dir)
+        .Err(e) => .Err("cannot make '${dir}': ${e.kind.message()}")
+    }
+}
+
+/// Stores `row`, and `own_dir`, unless it is "", as the folder made for it.
+priv fn save_thread_in(mut s: store.Store, row: store.ThreadRow, own_dir: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    s.upsert_thread(row)?
+    if own_dir.is_empty() { return }
+    let lineage: store.ThreadLineage = (s.get_thread_lineage(row.id)?) ?? store.ThreadLineage { thread_id: row.id.clone() }
+    s.set_thread_lineage(store.ThreadLineage { worktree_path: own_dir.clone(), ..lineage })?
+}
+
+/// What follows the last `/` of a normalized path.
+priv fn last_part(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1u64].clone()
+}
+
+/// Whether `dir` is a folder right below the scratch workspace, and no link out of it.
+priv fn is_scratch_child(fx: FalqRuntime, dir: str) -> bool needs { std.sys.Fs } {
+    let root = scratch_root(fx)
+    if root.is_empty() || !std.path.is_abs(dir) { return false }
+    let at = std.path.normalize(dir)
+    let parent = std.path.parent(at) ?? return false
+    let name = last_part(at)
+    let real_root = std.sys.Fs.resolve(root) ?? return false
+    let real = std.sys.Fs.resolve(at) ?? return false
+    is_same_dir(parent, root) && real == std.path.join(real_root, name)
+}
+
+/// The threads that work in `dir` or below it.
+priv fn threads_in_dir(mut s: store.Store, dir: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let find: Vec<bsqlite.OwnedVal> = [db_text(dir), db_text("${dir}/")]
+    let rs = s.db.query_params("SELECT id FROM threads WHERE cwd = ?1 OR substr(cwd, 1, length(?2)) = ?2", find.view_of())?
+    [cell_text(r.vals[0]) for r in rs.rows]
+}
+
+/// Deletes the scratch folder of a deleted thread, unless another thread or a project works there too.
+priv fn drop_scratch_dir(fx: FalqRuntime, dir: str) needs { std.sys.Fs } {
+    if !is_scratch_child(fx, dir) { return }
+    let in_use = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+        // Kept when nobody can tell.
+        let threads = threads_in_dir(mut s, dir) ?? return true
+        let projects = s.list_projects() ?? return true
+        !threads.is_empty() || projects.any({ p => is_in_root(p.cwd, dir) })
+    }
+    if !in_use { let _ = (try std.sys.Fs.remove_tree(dir)).is_ok() }
+}
+
+@derive(std.Json)
+pub struct ProjectFromThreadRequest {
+    pub thread_id: str
+}
+
+/// `title` as the name of a directory: lowercase words with `-` between them.
+priv fn dir_slug(title: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(std.text.ascii_lower_str(title)) {
+        let is_word = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        if is_word { out.push_byte(b) } else if out.len() > 0u64 && out.view_of()[out.len() - 1u64] != '-' { out.push_byte('-') }
+        if out.len() >= 48u64 { break }
+    }
+    let name = out.to_str() ?? ""
+    while name.ends_with("-") { name = name[0u64..name.len() - 1u64].clone() }
+    if name.is_empty() { "project" } else { name }
+}
+
+/// Moves what is in `from` to `to`, an empty directory that is there already.
+priv fn move_dir(from: str, to: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    if (try std.sys.Fs.rename(from, to)).is_ok() { return .Ok(()) }
+    // Another file system. `cp` keeps links, modes and times.
+    let ran = try std.sys.Process.run_status(std.sys.Command { program: "/bin/cp", args: ["-a", "--", "${from}/.", "${to}/"], cwd: "/", stdout: .Null, stderr: .Capture, timeout_ns: 600_000_000_000u64 })
+    if ran is .Ok(done) && done.status is .Code { code: 0u8 } {
+        let _ = (try std.sys.Fs.remove_tree(from)).is_ok()
+        return .Ok(())
+    }
+    .Err(if ran is .Ok(done) { done.stderr.trim() } else { "cannot run cp" })
+}
+
+/// Makes a project of the scratch folder of a thread: moves it to where projects go, and the threads in it along with it.
+priv fn promote_scratch_thread(fx: FalqRuntime, thread_id: str) -> store.ProjectRow needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout, agent.AcpSessions } fails { http.Answered } {
+    let t = existing_thread(fx, thread_id)?
+    let lineage = std.sync.Shared.with_mutex<store.Store, Option<store.ThreadLineage>>(fx.db) { mut s => s.get_thread_lineage(thread_id) ?? .None }
+    if lineage is .Some(l) && l.is_side_chat {
+        fail answered(409u16, "side_chat", "a side chat works in the folder of its parent")
+    }
+    let from = std.path.normalize(t.cwd)
+    if !is_scratch_child(fx, from) {
+        fail answered(409u16, "not_scratch", "thread '${thread_id}' has no scratch folder of its own")
+    }
+    let found = std.sync.Shared.with_mutex<store.Store, Result<Vec<str>, bsqlite.Error>>(fx.db) { mut s => try threads_in_dir(mut s, from) }
+    let threads = try { found? } catch { e => fail store_failed(e) }
+    for id in threads {
+        if fx.turns.active_turn(id) is .Some(_) { fail answered(409u16, "thread_busy", "thread '${id}' is still running") }
+    }
+    let holder = fresh_op_id("promote")
+    let why = lease_workspace(fx, holder, canonical_repo(from), .Exclusive, REQUEST_LEASE_WAIT_MS)
+    if !why.is_empty() { fail answered(409u16, "thread_busy", why) }
+    defer release_leases(fx, holder)
+    // Agents kept warm for the threads sit in the old directory.
+    for id in threads { close_kept_agents(fx, id) }
+    let to = claim_free_dir(fx, dir_slug(t.title))?
+    if move_dir(from, to) is .Err(e) {
+        let _ = (try std.sys.Fs.remove_tree(to)).is_ok()
+        fail answered(500u16, "move_failed", "cannot move '${from}' to '${to}': ${e}")
+    }
+    if !(std.sys.Fs.exists(std.path.join(to, ".git")) ?? false) {
+        // Without a repository it is a project all the same.
+        let _ = (try store.run_hardened_git(to, "init", ["init", "-b", "main"])).is_ok()
+    }
+    let title = t.title.trim()
+    let row = local_project(fresh_slug("project"), if title.is_empty() { last_part(to) } else { title }, to, wall_ms())
+    try { save_and_announce(fx, row)? } catch { e => fail store_failed(e) }
+    let moved = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s => try move_threads(mut s, fx.hub, threads, from, to) }
+    try { moved? } catch { e => fail store_failed(e) }
+    row
+}
+
+/// Makes the first free one of `name`, `name-2` and so on under [[projects_root]].
+priv fn claim_free_dir(fx: FalqRuntime, name: str) -> str needs { std.sys.Fs } fails { http.Answered } {
+    let parent = projects_root(fx)
+    let suffix = ""
+    for n in 2u64..101u64 {
+        let tried = "${name}${suffix}"
+        suffix = "-${n}"
+        if parent.is_empty() || !(std.sys.Fs.exists(std.path.join(parent, tried)) ?? false) {
+            return claim_project_dir(fx, "", tried)?
+        }
+    }
+    fail answered(409u16, "directory_exists", "'${parent}' has too many directories called '${name}'")
+}
+
+/// Has the threads that worked in `from` work in `to`, and tells every client.
+priv fn move_threads(mut s: store.Store, hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>, ids: Vec<str>, from: str, to: str) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { bsqlite.Error } {
+    for id in ids {
+        let .Some(t) = s.get_thread(id)? else { continue }
+        s.move_thread(id, "${to}${t.cwd[from.len()..t.cwd.len()]}")?
+        if s.get_thread_lineage(id)? is .Some(l) { s.set_thread_lineage(store.ThreadLineage { worktree_path: "", ..l.clone() })? }
+        let moved: Vec<bsqlite.OwnedVal> = [db_text(to), db_text(id), db_text(from)]
+        let _ = s.db.exec_params("UPDATE vcs_checkpoints SET cwd = ? WHERE thread_id = ? AND cwd = ?", moved.view_of())?
+        if s.get_thread(id)? is .Some(row) { publish_whole_thread(hub, mut s, row) }
+    }
+}
+
 // ---- clones ----
 
 priv fn is_plain_name(name: str) -> bool {

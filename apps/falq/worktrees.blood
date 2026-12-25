@@ -105,6 +105,7 @@ priv fn add_worktree(fx: FalqRuntime, terms: std.sync.Shared<std.sync.Mutex<agen
         .Ok(reply) => reply
         .Err(why) => return refused_worktree(why)
     }
+    note_new_workspace(fx)
     let script = if body.setup_script.trim().is_empty() && project is .Some(p) { p.setup_script.clone() } else { body.setup_script.clone() }
     let state_dir = fx.children.state_dir.clone()
     let is_due = !made.reused || (!state_dir.is_empty() && agent.has_pending_worktree_setup(state_dir, path))

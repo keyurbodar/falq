@@ -1,0 +1,398 @@
+/// What the pull request routes do: each takes the JSON a client sent and answers JSON.
+namespace falq
+
+/// The changes of [[change_pr]].
+priv const PR_CHANGES: str = " update comment update-comment submit-review reply resolve reaction request-reviewers set-labels set-files-viewed "
+
+priv fn json_reply(status: u16, json: str) -> http.Response { http.Response.text(status, json.clone()).with_content_type("application/json") }
+
+/// An answer with `ok`, or what went wrong in words and as one of the reasons of [[GhError]].
+priv fn pr_reply(done: Result<str, GhError>) -> http.Response {
+    match done {
+        .Ok(json) => json_reply(200u16, json)
+        .Err(e) => json_reply(200u16, "{\"ok\":false,\"error\":${std.json.encode(e.detail)},\"reason\":${std.json.encode(e.reason)}}")
+    }
+}
+
+/// `{"ok":true,"error":"","<name>":<json>}`.
+priv fn ok_with(name: str, json: str) -> str { "{\"ok\":true,\"error\":\"\",\"${name}\":${json}}" }
+
+priv fn sent_body(body: [u8]) -> std.json.Value fails { GhError } {
+    let v = std.json.Value.parse(if body.is_empty() { "{}" } else { std.text.from_utf8_lossy(body) }) catch { _ => fail GhError { reason: "invalid", detail: "the body is not JSON" } }
+    if !v.is_object() { fail GhError { reason: "invalid", detail: "the body is not a JSON object" } }
+    v
+}
+
+/// Whether `op` is a route under `/api/v1/pull-requests/`.
+priv fn is_pr_op(op: str) -> bool {
+    let known: Vec<str> = ["summary", "detail", "preview", "checks", "activity", "thread-comments", "diff-file-contents", "files-viewed", "change-breakdown", "action", "reviewer-candidates", "label-candidates", "linked-threads", "invalidate"]
+    known.contains(op) || (!op.contains(" ") && PR_CHANGES.contains(" ${op} "))
+}
+
+/// Does what the route `op` asks for.
+priv fn run_pr_op(fx: FalqRuntime, op: str, body: std.json.Value) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { GhError } {
+    if op == "invalidate" && sent(body, "reference") is .None && sent(body, "repository") is .None && sent(body, "url") is .None {
+        std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s => let _ = (try s.invalidate_pr_cache("", "")).is_ok() }
+        return "{\"ok\":true}"
+    }
+    let t = pr_target(fx, body)?
+    match op {
+        "summary" | "detail" | "preview" | "checks" | "activity" => ok_with(op, read_pr(fx, t, op)?)
+        "thread-comments" => ok_with("result", more_thread_comments(fx, t, body)?)
+        "diff-file-contents" => {
+            let (old, new) = diff_file_contents(fx, t, body)?
+            "{\"ok\":true,\"error\":\"\",\"old_contents\":${std.json.encode(old)},\"new_contents\":${std.json.encode(new)}}"
+        }
+        "files-viewed" => ok_with("files", std.json.encode(files_viewed(fx, t)?))
+        "change-breakdown" => {
+            let (files, _) = pr_files(fx, t)?
+            ok_with("breakdown", breakdown_json(files))
+        }
+        "reviewer-candidates" => {
+            let text = sent_str(body, "query")
+            if text.trim().is_empty() { return ok_with("candidates", read_pr(fx, t, "reviewers")?) }
+            let vars = pr_vars(t)
+            vars.push(("text", .Text { value: text }))
+            let data = gh_graphql(fx, t.host, GH_FIND_REVIEWERS, vars, "repository.pullRequest")?
+            ok_with("candidates", reviewer_candidates_json(data.get("repository") ?? .Null, true))
+        }
+        "label-candidates" => ok_with("candidates", read_pr(fx, t, "labels")?)
+        "linked-threads" => {
+            let ids = std.sync.Shared.with_mutex<store.Store, Vec<str>>(fx.db) { mut s => s.list_pr_linked_threads(t.host, t.repository, t.number) ?? [] }
+            ok_with("thread_ids", std.json.encode(ids))
+        }
+        "invalidate" => {
+            if sent_bool(body, "filesViewedOnly") {
+                publish_pr_refreshed(fx, t.as_ref(), "files-viewed")
+            } else {
+                forget_pr(fx, t, ["summary", "detail", "activity"])
+            }
+            "{\"ok\":true}"
+        }
+        "action" => {
+            let summary = write_pr(fx, t, op, body)?
+            ok_with("summary", if summary.is_empty() { "null" } else { summary })
+        }
+        _ => {
+            let _ = write_pr(fx, t, op, body)?
+            "{\"ok\":true,\"error\":\"\"}"
+        }
+    }
+}
+
+/// Changes a pull request, and has it read again for whoever shows it. Answers the summary an action gave back, or "".
+priv fn write_pr(fx: FalqRuntime, t: PrTarget, op: str, body: std.json.Value) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { GhError } {
+    let summary = write_alone(fx, t, op, body)?
+    // Also for threads and branches that nobody looks at now.
+    if op != "set-files-viewed" { refresh_later(fx.scm, PrJob { host: t.host.clone(), repository: t.repository.clone(), number: t.number, full: true }) }
+    summary
+}
+
+/// No reading goes on meanwhile, which could bring back what was before the change.
+priv fn write_alone(fx: FalqRuntime, t: PrTarget, op: str, body: std.json.Value) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { GhError } {
+    let key = read_key(t.host, t.repository, t.number)
+    let _ = begin_read(fx, key)
+    defer end_read(fx, key)
+    if op == "action" {
+        let summary = run_pr_action(fx, t, body)?
+        forget_pr(fx, t, ["summary", "detail", "checks", "activity"])
+        return summary
+    }
+    let kinds = change_pr(fx, t, op, body)?
+    if op == "set-files-viewed" { publish_pr_refreshed(fx, t.as_ref(), "files-viewed") } else { forget_pr(fx, t, kinds) }
+    ""
+}
+
+/// Answers `POST /api/pull-requests/diff`: a bare `PullRequestDiffResult`, or the error the client's schema names.
+priv fn answer_pr_diff(fx: FalqRuntime, body: [u8]) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
+    let done: Result<str, GhError> = try {
+        let v = sent_body(body)?
+        read_pr_diff(fx, pr_target(fx, v)?, sent_str(v, "commit"), sent_str(v, "cursor"), sent_str(v, "path"))?
+    }
+    match done {
+        .Ok(json) => json_reply(200u16, json)
+        .Err(e) => json_reply(503u16, "{\"_tag\":\"PullRequestOperationError\",\"operation\":\"diff\",\"detail\":${std.json.encode(e.detail)}}")
+    }
+}
+
+// ---- the pull requests of a thread ----
+
+/// The state of a watch nothing was reported from yet, as `ThreadPullRequestWatch`.
+priv fn new_watch_json(now: str, until: str) -> str {
+    let o = JsonObj {}
+    o.str("startedAt", now)
+    o.put("headSha", "null")
+    o.put("failedChecks", "[]")
+    o.flag("passed", false)
+    o.put("passedChecks", "[]")
+    o.str("remarksThrough", now)
+    o.put("remarkIds", "[]")
+    o.flag("conflicting", false)
+    o.int("wakes", 0i64)
+    o.str("awaitingBaseline", "all")
+    if until == "merged" { o.str("until", until) }
+    o.end()
+}
+
+/// Links, unlinks, reads again or watches pull requests of the thread `id`, and answers all it has.
+priv fn run_thread_pr_op(fx: FalqRuntime, id: str, op: str, body: std.json.Value) -> str needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { GhError } {
+    let is_named = sent(body, "repository") is .Some(_) || sent(body, "url") is .Some(_) || sent(body, "reference") is .Some(_)
+    let t = if op == "sync" && !is_named { PrTarget {} } else { pr_target(fx, body)? }
+    let now_ms = wall_ms()
+    let now = std.time.format_rfc3339(std.sys.Clock.wall())
+    let done = std.sync.Shared.with_mutex<store.Store, Result<Vec<store.ThreadPrLink>, GhError>>(fx.db) { mut s =>
+        let .Some(row) = s.get_thread(id) ?? .None else { return .Err(GhError { reason: "not-found", detail: "no thread '${id}'" }) }
+        let known = s.list_thread_prs(id) ?? []
+        let mine = known.find_index({ l => l.host == t.host && l.repository.lower() == t.repository.lower() && l.number == t.number })
+        // Under the spelling it was linked by.
+        let repository = if mine is .Some(i) { known[i].repository.clone() } else { t.repository.clone() }
+        let sources: Vec<str> = ["manual", "created", "agent", "stack"]
+        let wrote: Result<(), bsqlite.Error> = try {
+            match op {
+                "link" => {
+                    let source = sent_str(body, "source")
+                    let url = sent_str(body, "url")
+                    let _ = s.link_thread_pr(store.ThreadPrLink {
+                        thread_id: id.clone(),
+                        host: t.host.clone(),
+                        repository: repository.clone(),
+                        number: t.number,
+                        url: if url.is_empty() { t.as_ref().url() } else { url },
+                        repository_web_url: "https://${t.host}/${repository}",
+                        source: if sources.contains(source) { source } else { "manual" },
+                        review_target: sent_bool(body, "reviewTarget"),
+                        linked_at_ms: now_ms,
+                    }, false)?
+                }
+                // One that was found is not to be found again.
+                "unlink" => if mine is .Some(i) { s.unlink_thread_pr(id, t.host, repository, t.number, sent_bool(body, "dismissStack") || known[i].source == "agent" || known[i].source == "stack")? }
+                "watch" => {
+                    let .Some(i) = mine else { return .Err(GhError { reason: "not-found", detail: "the thread is not linked to that pull request" }) }
+                    if sent_bool(body, "watching") {
+                        let kept = if known[i].watch_json.is_empty() || sent(body, "until") is .Some(_) { new_watch_json(now, sent_str(body, "until")) } else { known[i].watch_json.clone() }
+                        s.set_thread_pr_watch(id, t.host, repository, t.number, kept, known[i].ended_watch_json)?
+                    } else if !known[i].watch_json.is_empty() {
+                        s.set_thread_pr_watch(id, t.host, repository, t.number, "", known[i].watch_json)?
+                    }
+                }
+                _ => ()
+            }
+        }
+        if wrote is .Err(e) { return .Err(GhError { reason: "invalid", detail: std.text.show(e) }) }
+        if op != "sync" { publish_whole_thread(fx.hub, mut s, row) }
+        .Ok(s.list_thread_prs(id) ?? [])
+    }
+    let links = done?
+    if op == "link" || op == "sync" {
+        for l in links {
+            if l.source == "stack-dismissed" || (is_named && (l.host != t.host || l.repository.lower() != t.repository.lower() || l.number != t.number)) { continue }
+            refresh_later(fx.scm, PrJob { host: l.host.clone(), repository: l.repository.clone(), number: l.number })
+        }
+    }
+    ok_with("links", std.json.encode(links))
+}
+
+// ---- pull requests of a checkout ----
+
+/// The repository of `cwd` on GitHub, as a target without a number.
+priv fn checkout_target(cwd: str) -> PrTarget needs { std.sys.Fs } fails { GhError } {
+    let .Some(id) = store.git_repo_identity(cwd) else { fail GhError { reason: "invalid", detail: "'${cwd}' has no remote repository" } }
+    PrTarget { host: id.host.lower(), repository: "${id.owner}/${id.name}", workspace_root: cwd.clone() }
+}
+
+/// The pull request `reference` names: `7`, `#7`, its address, or its branch, which `owner:` precedes when it is a fork's.
+/// Also whether it comes from a fork.
+priv fn resolve_pr(fx: FalqRuntime, cwd: str, reference: str) -> (PrTarget, GitPrWire, bool) needs { std.sys.Fs, std.sys.Process } fails { GhError } {
+    let text = reference.trim().clone()
+    if text.is_empty() { fail GhError { reason: "invalid", detail: "'reference' is missing" } }
+    let t = checkout_target(cwd)?
+    let urls = find_pr_refs(text)
+    let digits = if text.starts_with("#") { text[1u64..text.len()].clone() } else { text.clone() }
+    let number: Option<i64> = try std.num.parse_i64(digits)
+    if !urls.is_empty() {
+        if urls[0].host != t.host || urls[0].repository.lower() != t.repository.lower() { fail GhError { reason: "invalid", detail: "${text} belongs to ${urls[0].repository}, and this folder to ${t.repository}" } }
+        t.number = urls[0].number
+    } else if number is .Some(n) {
+        t.number = n
+    } else {
+        let colon = std.bytes.find_byte(text, 0u64, text.len(), ':')
+        let (owner, branch) = if colon < text.len() { (text[0u64..colon].clone(), text[colon + 1u64..text.len()].clone()) } else { ("", text.clone()) }
+        let (own, name) = repo_parts(t.repository)
+        let data = gh_graphql(fx, t.host, GH_BRANCH, [("owner", .Text { value: own.clone() }), ("name", .Text { value: name }), ("branch", .Text { value: branch })], "repository")?
+        let .Some(pr) = branch_pr_of(data, if owner.is_empty() { own.clone() } else { owner.clone() }) else { fail GhError { reason: "not-found", detail: "no pull request of '${text}'" } }
+        t.number = pr.number
+        return (t, pr, !owner.is_empty() && owner.lower() != own.lower())
+    }
+    if t.number <= 0i64 { fail GhError { reason: "invalid", detail: "a pull request has a number above 0" } }
+    let data = gh_graphql(fx, t.host, GH_CHECKOUT, pr_vars(t), "repository.pullRequest")?
+    let .Some(pr) = dig(data, "repository.pullRequest") else { fail GhError { reason: "not-found", detail: "no pull request ${text}" } }
+    (t, git_pr_of(pr), dig_bool(pr, "isCrossRepository"))
+}
+
+priv fn resolved_json(t: PrTarget, pr: GitPrWire) -> str {
+    let o = JsonObj {}
+    o.int("number", pr.number)
+    o.str("title", pr.title)
+    o.str("url", pr.url)
+    o.str("base_ref", pr.base_ref)
+    o.str("head_ref", pr.head_ref)
+    o.str("state", pr.state)
+    o.flag("is_draft", pr.is_draft)
+    o.str("host", t.host)
+    o.str("repository", t.repository)
+    o.end()
+}
+
+/// Pushes the branch checked out in `cwd` and opens a pull request for it, or answers the one it has open.
+priv fn create_pr(fx: FalqRuntime, body: std.json.Value) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { GhError } {
+    let cwd = need_text(body, "cwd")?
+    let t = checkout_target(cwd)?
+    let head = current_branch(cwd) ?? ""
+    let base = sent_str(body, "baseRef")
+    if base.starts_with("origin/") { base = base[7u64..base.len()].clone() }
+    if head.is_empty() { fail GhError { reason: "invalid", detail: "no branch is checked out in '${cwd}'" } }
+    let status = store.git_rich_status(cwd)
+    if head == base || (base.is_empty() && status.is_default_ref) { fail GhError { reason: "invalid", detail: "'${head}' is the branch to merge into; make another for the changes" } }
+    if !base.is_empty() && !is_ref_name(base) { fail GhError { reason: "invalid", detail: "invalid branch name '${base}'" } }
+    let pushed = push_branch(fx, GitPushRequest { cwd: cwd.clone(), branch: head.clone(), set_upstream: true })
+    if !pushed.ok { fail GhError { reason: "invalid", detail: pushed.error.clone() } }
+    let pr = match fetch_branch_pr(fx, t, head, cwd)? {
+        .Some(open) if open.state == "open" => open
+        _ => {
+            let title = sent_str(body, "title").trim().clone()
+            let draft = sent_bool(body, "draft") || sent_bool(body, "isDraft")
+            if title.is_empty() {
+                let log = store.git_branch_commits(cwd, if base.is_empty() { "" } else { "origin/${base}" }, 1u64)
+                title = if log.commits.is_empty() { head.clone() } else { log.commits[0].subject.clone() }
+            }
+            let args: Vec<str> = ["pr", "create", "--repo=${t.host}/${t.repository}", "--title=${title}", "--body=${sent_str(body, "body")}", "--head=${head}"]
+            if !base.is_empty() { args.push("--base=${base}") }
+            if draft { args.push("--draft") }
+            let (stdout, stderr, ok) = run_gh(fx, args)?
+            if !ok { fail gh_failure(stdout, stderr) }
+            let made = find_pr_refs(stdout)
+            if made.is_empty() { fail GhError { reason: "invalid", detail: "gh made a pull request without saying which" } }
+            // It is there now, even if GitHub does not list it yet.
+            let listed: Result<Option<GitPrWire>, GhError> = try fetch_branch_pr(fx, t, head, cwd)
+            if listed is .Ok(.Some(p)) && p.number == made[0].number { p } else { GitPrWire { number: made[0].number, title: title, url: made[0].url(), base_ref: base.clone(), head_ref: head.clone(), state: "open", is_draft: draft } }
+        }
+    }
+    t.number = pr.number
+    let thread_id = sent_str(body, "threadId")
+    if !thread_id.is_empty() {
+        let link: std.json.Value = std.json.Value.parse("{\"host\":${std.json.encode(t.host)},\"repository\":${std.json.encode(t.repository)},\"number\":${t.number},\"url\":${std.json.encode(pr.url)},\"source\":\"created\"}") ?? .Null
+        // The pull request is made, linked or not.
+        let _ = (try run_thread_pr_op(fx, thread_id, "link", link)).is_ok()
+    }
+    publish_pr_refreshed(fx, t.as_ref(), "summary")
+    let json = resolved_json(t, pr)
+    "{\"ok\":true,\"error\":\"\",${json[1u64..json.len()]}"
+}
+
+/// Checks the branch of a pull request out: in `cwd` itself, or in a worktree of its own when the mode is `worktree`.
+priv fn prepare_pr_thread(fx: FalqRuntime, terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>, body: std.json.Value) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, pty.PtySys, std.os.Libc, http.SseHub, agent.LiveFanout } fails { GhError } {
+    let cwd = need_text(body, "cwd")?
+    let mode = sent_str(body, "mode")
+    if mode != "local" && mode != "worktree" { fail GhError { reason: "invalid", detail: "'${mode}' is no mode (local or worktree)" } }
+    let (t, pr, is_fork) = resolve_pr(fx, cwd, sent_str(body, "reference"))?
+    if !is_ref_name(pr.head_ref) { fail GhError { reason: "invalid", detail: "invalid branch name '${pr.head_ref}'" } }
+    // The branch of a fork may be called `main` like one of ours.
+    let branch = if is_fork { "pr-${pr.number}/${pr.head_ref}" } else { pr.head_ref.clone() }
+    let tracked = "refs/remotes/origin/${branch}"
+    let source = if is_fork { "refs/pull/${pr.number}/head" } else { "refs/heads/${pr.head_ref}" }
+    let fetched = run_web_git(fx, cwd, ["fetch", UPLOAD_PACK, "--", "origin", "+${source}:${tracked}"])
+    if !fetched.ok { fail GhError { reason: "unreachable", detail: fetched.error.clone() } }
+    let is_new = !(store.git_list_branches(cwd) ?? []).any({ b => b.name == branch })
+    let path = ""
+    if mode == "worktree" {
+        let made = add_worktree(fx, terms, WorktreeRequest { repo_dir: cwd.clone(), branch: branch.clone(), base_ref: if is_new { tracked.clone() } else { "" }, project_id: sent_str(body, "projectId") })
+        if !made.ok { fail GhError { reason: "invalid", detail: made.error.clone() } }
+        path = made.path.clone()
+    } else {
+        if is_new {
+            let made = run_web_git(fx, cwd, ["branch", "--no-track", "--", branch.clone(), tracked.clone()])
+            if !made.ok { fail GhError { reason: "invalid", detail: made.error.clone() } }
+        }
+        let switched = checkout_branch(fx, GitCheckoutRequest { cwd: cwd.clone(), branch: branch.clone() })
+        if !switched.ok { fail GhError { reason: "invalid", detail: switched.error.clone() } }
+    }
+    let at = if path.is_empty() { cwd.clone() } else { path.clone() }
+    if !is_new {
+        // One with commits of its own, or changes in the way, stays as it is.
+        let holder = fresh_op_id("pull")
+        if lease_checkout(fx, holder, at).is_empty() { let _ = run_web_git(fx, at, ["merge", "--ff-only", "--", tracked.clone()]) }
+        release_leases(fx, holder)
+    }
+    if !is_fork { let _ = run_web_git(fx, at, ["branch", "--set-upstream-to=origin/${branch}", "--", branch.clone()]) }
+    note_new_workspace(fx)
+    let o = JsonObj {}
+    o.flag("ok", true)
+    o.str("error", "")
+    o.str("branch", branch)
+    o.str("worktree_path", path)
+    o.put("pull_request", resolved_json(t, pr))
+    o.end()
+}
+
+// ---- the GitHub CLI ----
+
+/// The sign-ins that `gh auth status` tells of, as JSON, never with their tokens.
+priv fn gh_accounts(said: str) -> Vec<(str, str, bool, str)> {
+    let out: Vec<(str, str, bool, str)> = []
+    for raw in said.lines() {
+        let line = raw.trim()
+        let is_in = line.contains("Logged in to ")
+        let is_failed = line.contains("Failed to log in to ")
+        if is_in || is_failed {
+            let words: Vec<str> = [w.clone() for w in line.split(" ") if !w.is_empty()]
+            let to = words.find_index({ w => w == "to" }) ?? continue
+            // `Logged in to HOST account NAME (WHERE)`; `as` before version 2.40.
+            if is_failed && to + 1u64 < words.len() && words[to + 1u64] == "log" { to = to + 3u64 }
+            if to + 1u64 >= words.len() { continue }
+            let name = if to + 3u64 < words.len() { words[to + 3u64].clone() } else { "" }
+            out.push((words[to + 1u64].clone(), name, is_in, ""))
+        } else if line.contains("Active account: false") && !out.is_empty() {
+            out[out.len() - 1u64].3 = "inactive"
+        }
+    }
+    out
+}
+
+/// Whether `gh` is there and who is signed in to it.
+priv fn gh_discovery(fx: FalqRuntime) -> str needs { std.sys.Process } {
+    let o = JsonObj {}
+    o.str("kind", "github")
+    o.str("label", "GitHub")
+    o.str("executable", "gh")
+    let version: Result<(str, str, bool), GhError> = try run_gh(fx, ["--version"])
+    let auth = JsonObj {}
+    match version {
+        .Ok((said, _, true)) => {
+            let words: Vec<str> = [w.clone() for w in said.split(" ")]
+            o.str("status", "available")
+            o.text_or_null("version", if words.len() > 2u64 { words[2].trim() } else { "" })
+            o.put("detail", "null")
+            let told = try { let (out, err, _) = run_gh(fx, ["auth", "status"])?; "${out}\n${err}" } catch { GhError { detail, .. } => detail.clone() }
+            let accounts = gh_accounts(told)
+            let first = accounts.find_index({ a => a.2 && a.3.is_empty() })
+            auth.str("status", if first is .Some(_) { "authenticated" } else { "unauthenticated" })
+            auth.text_or_null("account", if first is .Some(i) { accounts[i].1.clone() } else { "" })
+            auth.text_or_null("host", if first is .Some(i) { accounts[i].0.clone() } else { "" })
+            auth.text_or_null("detail", if first is .Some(_) { "" } else { "Run `gh auth login` on the server." })
+            auth.put("accounts", json_list([
+                "{\"host\":${std.json.encode(a.0)},\"account\":${std.json.encode(a.1)},\"active\":${a.3.is_empty()},\"authenticated\":${a.2}}" for a in accounts
+            ]))
+        }
+        other => {
+            o.str("status", "missing")
+            o.put("version", "null")
+            o.text_or_null("detail", if other is .Err(e) { e.detail.clone() } else { "gh does not run" })
+            auth.str("status", "unknown")
+            for key in ["account", "host", "detail"] { auth.put(key, "null") }
+            auth.put("accounts", "[]")
+        }
+    }
+    o.str("install_hint", "Install the GitHub CLI from https://cli.github.com and run `gh auth login`.")
+    o.put("auth", auth.end())
+    "{\"ok\":true,\"providers\":[${o.end()}]}"
+}

@@ -16,6 +16,8 @@ pub struct TurnTrack {
     pub step: u64 = 0u64
     /// Call id to the item id of its latest `tool_call`.
     pub calls: Map<str, str> = Map.new()
+    /// What the agent last proposed to do, by `ExitPlanMode`.
+    pub plan: str = ""
 }
 
 priv fn clip_item(text: str) -> str {
@@ -215,6 +217,11 @@ priv fn TurnTrack.absorb(mut t: TurnTrack, turn_id: str, ev: agent.Event, keeps_
             let key = "${call_id}:${agent.hash_watch_content(args_json)}"
             t.calls.insert(call_id.clone(), key.clone())
             out.push(store.TurnItemRow { call_id: call_id.clone(), name: name.clone(), kind: "tool_call", ..bare_item(turn_id, "call:${key}", args_json) })
+            let plan = proposed_plan_of(name, args_json)
+            if !plan.is_empty() {
+                out.push(store.TurnItemRow { call_id: call_id.clone(), kind: "proposed_plan", ..bare_item(turn_id, "plan:${key}", plan) })
+                t.plan = plan
+            }
         }
         .ToolFinished { call_id, name, output, blocked } => {
             let key = t.calls.get_cloned(call_id) ?? call_id.clone()
@@ -230,6 +237,13 @@ priv fn TurnTrack.absorb(mut t: TurnTrack, turn_id: str, ev: agent.Event, keeps_
         _ => {}
     }
     out
+}
+
+/// The plan in a call that asks to leave plan mode; "" for any other call.
+priv fn proposed_plan_of(tool: str, args_json: str) -> str {
+    if tool != "ExitPlanMode" { return "" }
+    let v = std.json.Value.parse(args_json) ?? return ""
+    json_str(v, "plan").trim()
 }
 
 /// The step after this text shows that it was not the answer.

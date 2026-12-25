@@ -1623,7 +1623,7 @@ priv fn wait_frame(fx: FalqRuntime, thread_id: str, needle: str) -> bool needs {
 }
 
 test "in an approval-required turn, arguments that a hook rewrote are confirmed again before they run" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
         let td = std.r#test.TempDir.with_prefix("falq-approve-rewrite")?
         defer { td.close() ?? () }
         let dir = td.path()

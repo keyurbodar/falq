@@ -1,0 +1,371 @@
+/// Changes to pull requests, as the person signed in to `gh`.
+namespace falq
+
+/// `-f` and a field of text.
+priv fn text_field(mut args: Vec<str>, key: str, value: str) {
+    args.push("-f")
+    args.push("${key}=${value}")
+}
+
+/// `-F` and a field that is a number or a flag.
+priv fn plain_field(mut args: Vec<str>, key: str, value: str) {
+    args.push("-F")
+    args.push("${key}=${value}")
+}
+
+/// The id of the pull request, once `subject` turns out to be it ("" too) or a remark or thread of it, so that a write
+/// meant for one never reaches another.
+priv fn own_subject(fx: FalqRuntime, t: PrTarget, subject: str) -> str needs { std.sys.Process } fails { GhError } {
+    if subject.is_empty() {
+        let id = dig_str(gh_graphql(fx, t.host, GH_ID, pr_vars(t), "repository.pullRequest")?, "repository.pullRequest.id")
+        return id
+    }
+    let vars = pr_vars(t)
+    vars.push(("subject", .Text { value: subject.clone() }))
+    let data = gh_graphql(fx, t.host, GH_SUBJECT, vars, "repository.pullRequest")?
+    let id = dig_str(data, "repository.pullRequest.id")
+    let owners: Vec<str> = [dig_str(data, "node.id"), dig_str(data, "node.issuePullRequest.id"), dig_str(data, "node.commentPullRequest.id"), dig_str(data, "node.reviewPullRequest.id"), dig_str(data, "node.threadPullRequest.id")]
+    if id.is_empty() || !owners.contains(id) { fail GhError { reason: "not-found", detail: "that is not part of this pull request" } }
+    id
+}
+
+/// One change by the GraphQL API.
+priv struct GhMutation {
+    pub field: str
+    /// The members of its input, in the notation of GraphQL.
+    pub input: str
+    /// What to answer.
+    pub selection: str = "clientMutationId"
+}
+
+/// Makes one change. Its input may name the `vars`.
+priv fn mutate(fx: FalqRuntime, host: str, m: GhMutation, vars: [(str, GhVar)]) -> std.json.Value needs { std.sys.Process } fails { GhError } {
+    let declared: Vec<str> = []
+    for (name, _) in vars { declared.push(if name == "id" { "$$id: ID!" } else { "$$${name}: String!" }) }
+    let head = if declared.is_empty() { "" } else { "(${std.text.join(declared, ", ")})" }
+    gh_graphql(fx, host, "mutation Change${head} { ${m.field}(input: { ${m.input} }) { ${m.selection} } }", vars, "")?
+}
+
+priv fn need_text(body: std.json.Value, key: str) -> str fails { GhError } {
+    let text = sent_str(body, key)
+    if text.trim().is_empty() { fail GhError { reason: "invalid", detail: "'${key}' is missing" } }
+    text
+}
+
+/// Texts of the list `key`.
+priv fn sent_list(body: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if sent(body, key) is .Some(list) {
+        for i in 0u64..list.len() { if list.at_view(i) is .Some(v) && v.as_str() is .Some(s) { out.push(s) } }
+    }
+    out
+}
+
+/// A place in a diff as the REST API names it: the line, and `LEFT` or `RIGHT`.
+priv fn review_position(p: std.json.Value) -> (i64, str) {
+    let old = if sent(p, "oldLine") is .Some(n) { n.as_i64() ?? 0i64 } else { 0i64 }
+    let new = if sent(p, "newLine") is .Some(n) { n.as_i64() ?? 0i64 } else { 0i64 }
+    match sent_str(p, "kind") {
+        "deleted" => (old, "LEFT")
+        "context" => if sent_str(p, "side") == "left" { (old, "LEFT") } else { (new, "RIGHT") }
+        _ => (new, "RIGHT")
+    }
+}
+
+/// The fields of a review. Remarks on one place become one.
+priv fn review_fields(body: std.json.Value) -> Vec<str> fails { GhError } {
+    let event = match sent_str(body, "verdict") {
+        "comment" => "COMMENT"
+        "approve" => "APPROVE"
+        "request-changes" => "REQUEST_CHANGES"
+        other => fail GhError { reason: "invalid", detail: "'${other}' is no verdict (comment, approve or request-changes)" }
+    }
+    let args: Vec<str> = []
+    text_field(mut args, "event", event)
+    text_field(mut args, "body", sent_str(body, "body"))
+    let head = sent_str(body, "expectedHeadSha")
+    if !head.is_empty() { text_field(mut args, "commit_id", head) }
+    let places: Vec<(str, i64, str, i64, str)> = []
+    let texts: Vec<str> = []
+    if sent(body, "comments") is .Some(list) {
+        for i in 0u64..list.len() {
+            let .Some(c) = list.at_view(i) else { continue }
+            let .Some(position) = sent(c, "position") else { fail GhError { reason: "invalid", detail: "a remark has no position" } }
+            let (line, side) = review_position(position)
+            let (start, start_side) = if sent(c, "startPosition") is .Some(from) { review_position(from) } else { (line, side.clone()) }
+            let path = sent_str(c, "path")
+            if path.is_empty() || line <= 0i64 || start <= 0i64 { fail GhError { reason: "invalid", detail: "a remark has no line" } }
+            let place = (path, line, side, start, start_side)
+            if places.find_index({ p => p.0 == place.0 && p.1 == place.1 && p.2 == place.2 && p.3 == place.3 && p.4 == place.4 }) is .Some(at) {
+                texts[at] = "${texts[at]}\n\n${sent_str(c, "body")}"
+            } else {
+                places.push(place)
+                texts.push(sent_str(c, "body"))
+            }
+        }
+    }
+    for i in 0u64..places.len() {
+        let (path, line, side, start, start_side) = places[i].clone()
+        // A repeated first field starts the next element.
+        text_field(mut args, "comments[][path]", path)
+        if start != line || start_side != side {
+            plain_field(mut args, "comments[][start_line]", "${start}")
+            text_field(mut args, "comments[][start_side]", start_side)
+        }
+        plain_field(mut args, "comments[][line]", "${line}")
+        text_field(mut args, "comments[][side]", side)
+        text_field(mut args, "comments[][body]", texts[i])
+    }
+    args
+}
+
+priv fn reaction_content(content: str) -> str fails { GhError } {
+    let known: Vec<str> = ["thumbs-up", "thumbs-down", "laugh", "hooray", "confused", "heart", "rocket", "eyes"]
+    if !known.contains(content) {
+        fail GhError { reason: "invalid", detail: "'${content}' is no reaction" }
+    }
+    std.text.ascii_upper_str(content).replace("-", "_")
+}
+
+/// Marks files as looked at or not, on GitHub and in what is kept.
+priv fn set_files_viewed(fx: FalqRuntime, t: PrTarget, body: std.json.Value) needs { std.sys.Fs, std.sys.Process } fails { GhError } {
+    let marks: Vec<store.PrFileViewed> = []
+    if sent(body, "files") is .Some(list) {
+        for i in 0u64..list.len() {
+            let .Some(f) = list.at_view(i) else { continue }
+            let path = sent_str(f, "path")
+            let is_viewed = sent_bool(f, "viewed") || sent_str(f, "state") == "VIEWED"
+            if !path.is_empty() { marks.push(store.PrFileViewed { path: path, revision: sent_str(f, "revision"), state: if is_viewed { "VIEWED" } else { "UNVIEWED" } }) }
+        }
+    }
+    if marks.is_empty() { return }
+    let id = own_subject(fx, t, "")?
+    let at = 0u64
+    while at < marks.len() {
+        // GitHub takes one file at a time, but many such changes in one request.
+        let document = "mutation Viewed {"
+        for i in at..std.num.min<u64>(at + 50u64, marks.len()) {
+            let field = if marks[i].state == "VIEWED" { "markFileAsViewed" } else { "unmarkFileAsViewed" }
+            document.push(" m${i}: ${field}(input: { pullRequestId: ${std.json.encode(id)}, path: ${std.json.encode(marks[i].path)} }) { clientMutationId }")
+        }
+        document.push(" }")
+        let _ = gh_graphql(fx, t.host, document, [], "")?
+        at += 50u64
+    }
+    std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s => let _ = (try s.set_pr_files_viewed(t.host, t.repository, t.number, marks.view_of())).is_ok() }
+}
+
+/// Which files the person has looked at. GitHub knows; what is kept answers when it cannot be asked.
+priv fn files_viewed(fx: FalqRuntime, t: PrTarget) -> Vec<store.PrFileViewed> needs { std.sys.Fs, std.sys.Process } fails { GhError } {
+    let kept = std.sync.Shared.with_mutex<store.Store, Vec<store.PrFileViewed>>(fx.db) { mut s => s.list_pr_files_viewed(t.host, t.repository, t.number) ?? [] }
+    match try pr_files(fx, t) {
+        .Ok((files, _)) => {
+            let out: Vec<store.PrFileViewed> = []
+            for f in files {
+                let revision = if kept.find_index({ k => k.path == f.path }) is .Some(at) { kept[at].revision.clone() } else { "" }
+                out.push(store.PrFileViewed { path: f.path.clone(), revision: revision, state: std.text.ascii_upper_str(f.state) })
+            }
+            out
+        }
+        .Err(e) => if kept.is_empty() { fail GhError { reason: e.reason.clone(), detail: e.detail.clone() } } else { kept }
+    }
+}
+
+/// Merges, closes, reopens and the like. Answers the `PullRequestSummary` GitHub gave back, or "" when it gave none.
+priv fn run_pr_action(fx: FalqRuntime, t: PrTarget, body: std.json.Value) -> str needs { std.sys.Clock, std.sys.Process } fails { GhError } {
+    let action = sent_str(body, "action")
+    if sent(body, "stackNumber") is .Some(_) { fail GhError { reason: "invalid", detail: "stacks of pull requests are not supported here" } }
+    let vars = pr_vars(t)
+    vars.push(("headRef", .Text { value: "refs/pull/${t.number}/head" }))
+    let state = gh_graphql(fx, t.host, GH_ACTION_STATE, vars, "repository.pullRequest")?
+    let .Some(repo) = dig(state, "repository") else { return "" }
+    let .Some(pr) = dig(repo, "pullRequest") else { return "" }
+    let id = dig_str(pr, "id")
+    let head = dig_str(pr, "headRefOid")
+    let expected = sent_str(body, "expectedHeadSha")
+    if !expected.is_empty() && expected != head && (action == "merge" || action == "enable-auto-merge" || action == "update-branch") {
+        fail GhError { reason: "invalid", detail: "the pull request has new commits; look at them first" }
+    }
+    let by_id = "pullRequestId: ${std.json.encode(id)}"
+    let (field, input) = match action {
+        "ready" => ("markPullRequestReadyForReview", by_id)
+        "draft" => ("convertPullRequestToDraft", by_id)
+        "close" => ("closePullRequest", by_id)
+        "reopen" => ("reopenPullRequest", by_id)
+        "revert" => ("revertPullRequest", by_id)
+        "disable-auto-merge" => if dig_bool(pr, "isInMergeQueue") { ("dequeuePullRequest", "id: ${std.json.encode(id)}") } else { ("disablePullRequestAutoMerge", by_id) }
+        "update-branch" => {
+            if dig_int(pr, "baseRef.compare.behindBy", 1i64) == 0i64 { return "" }
+            ("updatePullRequestBranch", "${by_id}, expectedHeadOid: ${std.json.encode(head)}, updateMethod: ${if sent_str(body, "updateMethod") == "rebase" { "REBASE" } else { "MERGE" }}")
+        }
+        "merge" | "enable-auto-merge" => {
+            let is_ready = is_mergeable_now(pr)
+            let is_queued = dig_bool(pr, "isMergeQueueEnabled")
+            let pinned = "expectedHeadOid: ${std.json.encode(if expected.is_empty() { head } else { expected })}"
+            if is_queued && (is_ready || !dig_bool(repo, "autoMergeAllowed")) {
+                ("enqueuePullRequest", "${by_id}, ${pinned}")
+            } else {
+                let method = merge_method(repo, if is_queued { "" } else { sent_str(body, "mergeMethod") })?
+                (if is_queued || (action == "enable-auto-merge" && !is_ready) { "enablePullRequestAutoMerge" } else { "mergePullRequest" }, "${by_id}, mergeMethod: ${method}, ${pinned}")
+            }
+        }
+        "delete-branch" => {
+            delete_pr_branch(fx, t, pr)?
+            return ""
+        }
+        "approve-workflows" => {
+            approve_workflows(fx, t, pr)?
+            return ""
+        }
+        _ => fail GhError { reason: "invalid", detail: "'${action}' is no action on a pull request" }
+    }
+    let selection = if field == "revertPullRequest" { "clientMutationId" } else if field == "enqueuePullRequest" || field == "dequeuePullRequest" { "mergeQueueEntry { ${GH_AFTER_ACTION} }" } else { GH_AFTER_ACTION }
+    let done = mutate(fx, t.host, GhMutation { field: field.clone(), input: input, selection: selection }, [])?
+    let at = if field == "enqueuePullRequest" || field == "dequeuePullRequest" { "${field}.mergeQueueEntry.pullRequest" } else { "${field}.pullRequest" }
+    // The change is made, whatever GitHub tells of it.
+    if dig(done, at) is .Some(after) && after.is_object() { for_project(t, "summary", summary_json(t, after, .None), wall_ms()) } else { "" }
+}
+
+/// The way to merge as GraphQL names it: the one asked for if the repository allows it, or else the first it allows.
+priv fn merge_method(repo: std.json.Value, wanted: str) -> str fails { GhError } {
+    let (merge, squash, rebase) = merge_methods_of(repo)
+    let allowed: Vec<str> = []
+    if merge { allowed.push("merge") }
+    if squash { allowed.push("squash") }
+    if rebase { allowed.push("rebase") }
+    if allowed.is_empty() || (!wanted.is_empty() && !allowed.contains(wanted)) {
+        fail GhError { reason: "invalid", detail: "${dig_str(repo, "pullRequest.baseRefName")} does not allow ${if wanted.is_empty() { "any way to merge" } else { "a ${wanted} merge" }}" }
+    }
+    std.text.ascii_upper_str(if wanted.is_empty() { allowed[0u64] } else { wanted })
+}
+
+/// Deletes the branch of a pull request that is done, as long as it holds nothing that was not part of it.
+priv fn delete_pr_branch(fx: FalqRuntime, t: PrTarget, pr: std.json.Value) needs { std.sys.Process } fails { GhError } {
+    if dig_str(pr, "state") == "OPEN" { fail GhError { reason: "invalid", detail: "the pull request is still open" } }
+    let branch = dig_str(pr, "headRefName")
+    if !has_value(pr, "headRef") { return }
+    if branch.is_empty() || branch == dig_str(pr, "headRepository.defaultBranchRef.name") || (!dig_bool(pr, "isCrossRepository") && branch == dig_str(pr, "baseRefName")) {
+        fail GhError { reason: "invalid", detail: "'${branch}' is a branch that others build on" }
+    }
+    let head = dig_str(pr, "headRefOid")
+    if dig_str(pr, "headRef.target.oid") != head { fail GhError { reason: "invalid", detail: "'${branch}' has commits that are not in the pull request" } }
+    // Fails when somebody pushes in between.
+    let update = "name: ${std.json.encode("refs/heads/${branch}")}, beforeOid: ${std.json.encode(head)}, afterOid: \"0000000000000000000000000000000000000000\""
+    let _ = mutate(fx, t.host, GhMutation { field: "updateRefs", input: "repositoryId: ${std.json.encode(dig_str(pr, "headRepository.id"))}, refUpdates: [{ ${update} }]" }, [])?
+}
+
+/// Lets the workflows of a newcomer's pull request run, on the commit that is its head.
+priv fn approve_workflows(fx: FalqRuntime, t: PrTarget, pr: std.json.Value) needs { std.sys.Process } fails { GhError } {
+    let branch = ""
+    std.url.encode_component(mut branch, dig_str(pr, "headRefName"))
+    let runs = gh_rest_json(fx, t.host, "repos/${t.repository}/actions/runs?head_sha=${dig_str(pr, "headRefOid")}&branch=${branch}&event=pull_request&status=action_required&per_page=100")?
+    let ids = dig_each(runs, "workflow_runs", { r =>
+        // GitHub names no pull request for a run from a fork.
+        let named = dig_each(r, "pull_requests", { p => "${dig_int(p, "number")}" })
+        if (named.is_empty() && dig_bool(pr, "isCrossRepository")) || named.contains("${t.number}") { "${dig_int(r, "id")}" } else { "" }
+    })
+    for id in ids { let _ = gh_rest(fx, t.host, "POST", "repos/${t.repository}/actions/runs/${id}/approve")? }
+}
+
+/// One change named `op`, and the kinds that clients have to read again after it.
+priv fn change_pr(fx: FalqRuntime, t: PrTarget, op: str, body: std.json.Value) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { GhError } {
+    let args: Vec<str> = []
+    let issue = "repos/${t.repository}/issues/${t.number}"
+    let pull = "repos/${t.repository}/pulls/${t.number}"
+    match op {
+        "update" => {
+            if sent(body, "title") is .Some(v) && v.as_str() is .Some(title) { text_field(mut args, "title", title) }
+            if sent(body, "body") is .Some(v) && v.as_str() is .Some(text) { text_field(mut args, "body", text) }
+            if sent(body, "maintainerCanModify") is .Some(v) && v.as_bool() is .Some(may) { plain_field(mut args, "maintainer_can_modify", "${may}") }
+            if args.is_empty() { fail GhError { reason: "invalid", detail: "nothing to change" } }
+            let _ = gh_rest(fx, t.host, "PATCH", pull, move args)?
+            ["summary", "detail"]
+        }
+        "comment" => {
+            text_field(mut args, "body", need_text(body, "body")?)
+            let _ = gh_rest(fx, t.host, "POST", "${issue}/comments", move args)?
+            ["activity"]
+        }
+        "update-comment" => {
+            let id = need_text(body, "commentId")?
+            let text = need_text(body, "body")?
+            let _ = own_subject(fx, t, id)?
+            let is_review = sent_str(body, "kind") == "review-comment"
+            let input = if is_review { "pullRequestReviewCommentId: $$id, body: $$body" } else { "id: $$id, body: $$body" }
+            let _ = mutate(fx, t.host, GhMutation { field: if is_review { "updatePullRequestReviewComment" } else { "updateIssueComment" }, input: input }, [("id", .Text { value: id }), ("body", .Text { value: text })])?
+            ["activity"]
+        }
+        "submit-review" => {
+            let _ = gh_rest(fx, t.host, "POST", "${pull}/reviews", review_fields(body)?)?
+            ["summary", "detail", "activity"]
+        }
+        "reply" => {
+            let id = need_text(body, "threadId")?
+            let text = need_text(body, "body")?
+            let _ = own_subject(fx, t, id)?
+            let _ = mutate(fx, t.host, GhMutation { field: "addPullRequestReviewThreadReply", input: "pullRequestReviewThreadId: $$id, body: $$body" }, [("id", .Text { value: id }), ("body", .Text { value: text })])?
+            ["activity"]
+        }
+        "resolve" => {
+            let id = need_text(body, "threadId")?
+            let _ = own_subject(fx, t, id)?
+            let _ = mutate(fx, t.host, GhMutation { field: if sent_bool(body, "resolved") { "resolveReviewThread" } else { "unresolveReviewThread" }, input: "threadId: $$id" }, [("id", .Text { value: id })])?
+            ["activity"]
+        }
+        "reaction" => {
+            let content = reaction_content(sent_str(body, "content"))?
+            let subject = sent_str(body, "subjectId")
+            let own = own_subject(fx, t, subject)?
+            let _ = mutate(fx, t.host, GhMutation { field: if sent_bool(body, "reacted") { "addReaction" } else { "removeReaction" }, input: "subjectId: $$id, content: ${content}" }, [("id", .Text { value: if subject.is_empty() { own } else { subject } })])?
+            ["activity"]
+        }
+        "request-reviewers" => {
+            if sent(body, "reviewers") is .Some(list) {
+                for i in 0u64..list.len() {
+                    let .Some(r) = list.at_view(i) else { continue }
+                    text_field(mut args, if sent_str(r, "kind") == "team" { "team_reviewers[]" } else { "reviewers[]" }, sent_str(r, "id"))
+                }
+            }
+            if args.is_empty() { fail GhError { reason: "invalid", detail: "no reviewers" } }
+            let _ = gh_rest(fx, t.host, if sent_bool(body, "requested") { "POST" } else { "DELETE" }, "${pull}/requested_reviewers", move args)?
+            ["summary", "detail", "activity", "reviewers"]
+        }
+        "set-labels" => {
+            let labels = sent_list(body, "labels")
+            if labels.is_empty() { fail GhError { reason: "invalid", detail: "no labels" } }
+            if sent_bool(body, "applied") {
+                for l in labels { text_field(mut args, "labels[]", l) }
+                let _ = gh_rest(fx, t.host, "POST", "${issue}/labels", move args)?
+            } else {
+                for l in labels {
+                    let part = ""
+                    std.url.encode_component(mut part, l)
+                    let _ = gh_rest(fx, t.host, "DELETE", "${issue}/labels/${part}")?
+                }
+            }
+            ["detail", "labels"]
+        }
+        "set-files-viewed" => {
+            set_files_viewed(fx, t, body)?
+            ["files-viewed"]
+        }
+        _ => fail GhError { reason: "not-found", detail: "'${op}' is nothing to do with a pull request" }
+    }
+}
+
+/// More of what a review thread holds, as `PullRequestThreadCommentsResult`.
+priv fn more_thread_comments(fx: FalqRuntime, t: PrTarget, body: std.json.Value) -> str needs { std.sys.Process } fails { GhError } {
+    let vars = pr_vars(t)
+    vars.push(("threadId", .Text { value: need_text(body, "threadId")? }))
+    vars.push(("after", .Text { value: need_text(body, "cursor")? }))
+    let data = gh_graphql(fx, t.host, GH_THREAD_COMMENTS, vars, "node")?
+    if dig_str(data, "node.pullRequest.id") != dig_str(data, "repository.pullRequest.id") { fail GhError { reason: "not-found", detail: "that thread is not part of this pull request" } }
+    let viewer = dig_str(data, "viewer.login")
+    let comments = dig_each(data, "node.comments.nodes", { c => thread_comment_json(c, viewer) })
+    let all = if dig(data, "node.comments.nodes") is .Some(nodes) { nodes.len() } else { 0u64 }
+    let o = JsonObj {}
+    o.put("comments", json_list(comments))
+    o.text_or_null("nextCursor", if dig_bool(data, "node.comments.pageInfo.hasNextPage") { dig_str(data, "node.comments.pageInfo.endCursor") } else { "" })
+    o.int("hiddenCount", (all - comments.len()).to_i64())
+    o.end()
+}

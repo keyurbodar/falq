@@ -450,44 +450,44 @@ pub fn serve_terminal(
     }
 }
 
+/// How often the terminals are looked at for what they run, and how often right after one opened or got input.
+priv const TERMINAL_LOOK_NS: u64 = 200_000_000u64
+priv const TERMINAL_EAGER_LOOK_NS: u64 = 40_000_000u64
+
 /// Drains every local PTY to its screen and clients until the lane closes.
 priv fn pump_terminals(
     terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
     lane: std.sync.Channel<UpgradedConn>,
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
     wake: std.sync.Shared<std.sync.Channel<bool>>,
-) needs { std.sys.Clock, pty.PtySys, std.os.Libc, http.SseHub, agent.LiveFanout } {
-    let known: Map<str, bool> = Map.new()
+) needs { std.sys.Fs, std.sys.Clock, pty.PtySys, std.os.Libc, http.SseHub, agent.LiveFanout } {
+    let known: Map<str, agent.TerminalInfo> = Map.new()
     let eager: u64 = 0u64
+    let next_look: u64 = 0u64
     while !lane.is_closed() {
-        let (now, active) = std.sync.Shared.with_mutex<agent.TerminalHubState, (Vec<(str, bool)>, bool)>(terms, { mut st =>
+        let (now, active) = std.sync.Shared.with_mutex<agent.TerminalHubState, (Vec<agent.TerminalInfo>, bool)>(terms, { mut st =>
             let _ = st.pump()
-            ([(e.id.clone(), e.backend is .Exited) for e in st.sessions.values_view()], st.has_sessions())
+            (st.list(), st.has_sessions())
         })
-        for (id, change) in terminal_changes(mut known, now) { announce_terminal(hub, id, change) }
+        let clock = std.sys.Clock.now()
+        let is_due = clock >= next_look
+        if is_due { next_look = clock + TERMINAL_LOOK_NS }
+        for t in mut now {
+            if is_due {
+                look_at_foreground(mut t)
+            } else if known.lookup(t.id) is .Some(before) {
+                // Between two looks it runs what it did at the last one.
+                t.has_running_subprocess = before.has_running_subprocess && t.status != "exited"
+                t.label = before.label.clone()
+            }
+        }
+        for (t, kind) in terminal_changes(mut known, now) { announce_terminal(hub, t, kind) }
         let nap = if !active { TERMINAL_PUMP_IDLE_NS } else if eager > 0u64 { TERMINAL_EAGER_NS } else { TERMINAL_PUMP_NS }
-        eager = if await_terminal_wake(wake, nap) { TERMINAL_EAGER_ROUNDS } else { eager.saturating_sub(1u64) }
+        let rang = await_terminal_wake(wake, nap)
+        // What was typed takes a moment to start.
+        if rang { next_look = std.num.min(next_look, std.sys.Clock.now() + TERMINAL_EAGER_LOOK_NS) }
+        eager = if rang { TERMINAL_EAGER_ROUNDS } else { eager.saturating_sub(1u64) }
     }
-}
-
-/// What happened to the terminals since `known`, which becomes `now`: each by id, with whether its shell has exited.
-priv fn terminal_changes(mut known: Map<str, bool>, now: Vec<(str, bool)>) -> Vec<(str, str)> {
-    let out: Vec<(str, str)> = []
-    let next: Map<str, bool> = Map.new()
-    for (id, exited) in now {
-        let before: Option<bool> = known.lookup(id)
-        if before is .None || (before == .Some(true) && !exited) { out.push((id.clone(), "opened")) }
-        if exited && before != .Some(true) { out.push((id.clone(), "exited")) }
-        next.insert(id.clone(), exited)
-    }
-    for id in known.keys() { if !next.contains(id) { out.push((id.clone(), "closed")) } }
-    known = next
-    out
-}
-
-/// Tells everybody that terminal `id` was `opened`, `closed` or `cleared`, or has `exited`.
-priv fn announce_terminal(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>, id: str, change: str) needs { std.sys.Clock, http.SseHub, agent.LiveFanout } {
-    agent.publish_live(hub, agent.APP_EVENTS_TOPIC, "terminal_updated", "{\"id\":${std.json.encode(id)},\"change\":${std.json.encode(change)}}")
 }
 
 priv fn serve_lane(

@@ -334,7 +334,7 @@ priv fn ws_script(port: u16) -> str needs { std.sys.Net, std.sys.Poll, std.sys.C
                 }
             }
         }
-        // The turn runs on a worker until it is aborted, so chat.send replies "queued" at once and deltas arrive live.
+        // `turn_started` has the first offset. The turn runs on a worker until it is aborted, so chat.send replies "queued" at once and deltas arrive live.
         c.send_text("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"chat.send\",\"params\":{\"thread_id\":\"w\",\"prompt\":\"go\",\"op_id\":\"w1\"}}", dl)?
         let queued = false
         let saw_d1 = false
@@ -345,8 +345,8 @@ priv fn ws_script(port: u16) -> str needs { std.sys.Net, std.sys.Poll, std.sys.C
                 return "closed before live deltas arrived"
             }
             queued = queued || (got.contains("\"phase\":\"queued\"") && got.ends_with("\"id\":4}"))
-            saw_d1 = saw_d1 || got.contains("\"offset\":1,\"event\":\"text_delta\",\"data\":{\"text\":\"x\"}")
-            saw_d2 = saw_d2 || got.contains("\"offset\":2,\"event\":\"text_delta\"")
+            saw_d1 = saw_d1 || got.contains("\"offset\":2,\"event\":\"text_delta\",\"data\":{\"text\":\"x\"}")
+            saw_d2 = saw_d2 || got.contains("\"offset\":3,\"event\":\"text_delta\"")
         }
         c.send_text("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"chat.abort\",\"params\":{\"thread_id\":\"w\"}}", dl)?
         let aborted = false
@@ -488,7 +488,7 @@ test "an abort gets through while turns hold every shared worker, and the reacto
             EndlessLlm, MockTurnTools, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }),
             FalqApiLive(f.db, resolve_vault_key_bytes(), "jwt", f.hub, f.terms, f.subagents, f.cell),
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
-            FalqWebApiLive(f.db, f.hub, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqWorker,
         } {
             let problem = scope {

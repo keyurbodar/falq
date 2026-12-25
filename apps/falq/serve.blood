@@ -180,10 +180,14 @@ priv fn run_turn_workers(fx: FalqRuntime, workers: u64) needs { std.sys.Fs, std.
     }
 }
 
+/// How many pull requests are read again at a time.
+priv const PR_READERS: u64 = 3u64
+
 priv fn watcher_tasks(
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
     ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
     terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
+    watch_dir: str,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc, pty.PtySys, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.NodeTunnel } {
     scope {
@@ -191,12 +195,30 @@ priv fn watcher_tasks(
         let t_setups = fork { worktree_setup_task(cell, terms, stop) }
         let t_clones = fork { clone_task(cell, stop) }
         let t_probe = fork { probe_installed_harnesses_boot(cell, stop) }
+        let t_servers = fork { watch_local_servers(cell, terms, stop) }
+        let t_vcs = fork { vcs_task(cell, watch_dir, stop) }
+        let t_prs = fork { std.tasks.for_n_unordered(PR_READERS, PR_READERS, { _i => run_pr_refreshes(cell, stop) }) }
         run_extension_watcher(cell, ext_host, stop, .None)
         std.tasks.Task.join_ok(move t_cfg)
         std.tasks.Task.join_ok(move t_setups)
         std.tasks.Task.join_ok(move t_clones)
         std.tasks.Task.join_ok(move t_probe)
+        std.tasks.Task.join_ok(move t_servers)
+        std.tasks.Task.join_ok(move t_vcs)
+        std.tasks.Task.join_ok(move t_prs)
     }
+}
+
+priv fn files_task(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, watch_dir: str, stop: std.sync.Shared<std.sync.Atomic<bool>>, prompts: std.sync.Shared<PromptDiscoveryCache>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc, http.SseHub, agent.LiveFanout } {
+    let fx = FalqRuntime.from_cell(cell)
+    defer FalqRuntime.close(move fx)
+    run_multi_project_watch_cached(fx.db, watch_dir, fx.hub, stop, prompts, .None, .Some(fx.scm.share()))
+}
+
+priv fn vcs_task(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, watch_dir: str, stop: std.sync.Shared<std.sync.Atomic<bool>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc, http.SseHub, agent.LiveFanout } {
+    let fx = FalqRuntime.from_cell(cell)
+    defer FalqRuntime.close(move fx)
+    run_vcs_watch(fx.db, watch_dir, fx.hub, fx.scm, stop)
 }
 
 priv fn worker_pool_tasks(
@@ -276,8 +298,8 @@ priv fn stop_turns(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>) {
     std.sync.Shared.with_mutex<agent.EventHubState, ()>(hub, { mut st => st.stop() })
 }
 
-/// Answers the routes `FalqApi`, `FalqOpsApi`, and `FalqWebApi` mark `.Worker`, off the reactor thread.
-pub layer FalqWorker: http.WorkerHandler needs { FalqApi, FalqOpsApi, FalqWebApi } {
+/// Answers the routes `FalqApi`, `FalqOpsApi`, `FalqWebApi` and `FalqScmApi` mark `.Worker`, off the reactor thread.
+pub layer FalqWorker: http.WorkerHandler needs { FalqApi, FalqOpsApi, FalqWebApi, FalqScmApi } {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         provide { FalqCombinedApp } { .Reply(http.App.handle(mut req)) }
     }
@@ -290,7 +312,7 @@ priv layer FalqServeWorker(
     ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
     access_key: str,
     jwt_secret: str,
-): http.WorkerHandler needs { FalqApi, FalqOpsApi, FalqWebApi, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
+): http.WorkerHandler needs { FalqApi, FalqOpsApi, FalqWebApi, FalqScmApi, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         provide { FalqCombinedApp, FalqExtApi(cell, ext_host, access_key, jwt_secret, false) } {
             .Reply(http.App.handle(mut req))
@@ -768,7 +790,7 @@ priv fn run_falq(
                 HubAcpTerminals(terms, cell),
                 FalqApiLive(shared, settings.vault_key, settings.jwt_secret, hub, terms, subagents, cell),
                 FalqOpsApiLive(shared, terms, subagents, cell),
-                FalqWebApiLive(shared, hub, cell),
+                FalqWebApiLive(shared, hub, terms, cell), FalqScmApiLive(shared, hub, terms, cell),
                 FalqOAuthLogins(cell, settings.vault_key, mcp_path, env_snap, public_url, oauth_cfg),
                 FalqServeWorker(cell, ext_host, settings.access_key, settings.jwt_secret),
                 FinishedWorkerReplies(cors.allowed, settings.config.server.domain),
@@ -815,10 +837,10 @@ priv fn run_falq(
                         }
                     }
                     let t_watch = fork {
-                        run_multi_project_watch_cached(shared, watch_dir, hub, watch_stop, discovery_cache)
+                        files_task(cell, watch_dir, watch_stop, discovery_cache)
                     }
                     let t_cfg_watch = fork {
-                        watcher_tasks(cell, ext_host, terms, watch_stop)
+                        watcher_tasks(cell, ext_host, terms, watch_dir, watch_stop)
                     }
                     let t_ws = fork { ws_tasks(port, hub, limiter, m, ws_workers, watch_stop, logs) }
                     // Turns and sockets are told first, so the HTTP drain that follows has little to wait for.
@@ -1016,7 +1038,7 @@ priv const ASK_POLL_MS: i64 = 25i64
 
 /// Queues the turn, prints it as it runs, and waits for its end. Nobody is there to answer the turn's questions, so
 /// approvals and secrets are denied and questions go back to the model.
-priv fn answer_ask(fx: FalqRuntime, a: AskRequest) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+priv fn answer_ask(fx: FalqRuntime, a: AskRequest) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.SseHub, agent.LiveFanout } {
     let now_ms = wall_ms()
     let row = store.ThreadRow {
         id: ASK_THREAD, title: "falq ask", cwd: a.cwd.clone(), model: a.model.clone(), harness: if a.harness.is_empty() { "adk" } else { a.harness.clone() },
@@ -1092,7 +1114,7 @@ priv fn send_queued(fx: FalqRuntime, a: AskRequest) -> SendReply needs { std.sys
 }
 
 /// Prints the turn as it goes, its text or its events, and returns how it ended.
-priv fn follow_ask(fx: FalqRuntime, a: AskRequest, turn_id: str, mut done: AskProgress) -> ThreadReply needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+priv fn follow_ask(fx: FalqRuntime, a: AskRequest, turn_id: str, mut done: AskProgress) -> ThreadReply needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.SseHub, agent.LiveFanout } {
     let topic = agent.thread_topic(ASK_THREAD)
     let seen: u64 = 0u64
     let streamed = false

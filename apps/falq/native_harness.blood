@@ -637,6 +637,8 @@ priv fn claude_answers(input_json: str, answers: Vec<(str, str)>) -> str {
     out.finish().encode()
 }
 
+priv const PLAN_CAPTURED: str = "The user sees your proposed plan now. Stop here and wait for their feedback or their go-ahead in a later turn."
+
 /// A `can_use_tool` request.
 priv struct ClaudeAsk {
     pub req_id: str
@@ -652,6 +654,11 @@ priv fn NativeSession.answer_claude(mut s: NativeSession, t: ExternalTurn, ask: 
             .None => agent.encode_claude_control_response(ask.req_id, false, "The user closed the question without answering it.")
         }
         s.send(reply)?
+        return
+    }
+    if ask.tool == "ExitPlanMode" && is_plan_turn(t) {
+        // The plan is in the timeline already, and the thread stays in plan mode until a person says otherwise.
+        s.send(agent.encode_claude_control_response(ask.req_id, false, PLAN_CAPTURED))?
         return
     }
     let (kind, paths) = claude_tool_kind(ask.tool, ask.input_json)

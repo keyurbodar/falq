@@ -1,0 +1,194 @@
+/// What clients hear when a turn starts, waits or ends, and the pull requests a turn leaves on its thread.
+namespace falq
+
+/// What `turn_settled` carries: how the turn ended, when, and whether it left a plan for a person to look at.
+@derive(std.Json, Eq, Show)
+pub struct TurnSettledWire {
+    pub thread_id: str
+    pub turn_id: str
+    pub phase: str
+    pub text: str = ""
+    pub error: str = ""
+    /// Unix milliseconds on this server, the same as the thread's `last_run_completed_at_ms`.
+    pub completed_at: i64 = 0i64
+    pub has_proposed_plan: bool = false
+}
+
+/// What `request_resolved` carries.
+@derive(std.Json, Eq, Show)
+pub struct RequestResolvedWire {
+    pub thread_id: str
+    pub turn_id: str
+    pub call_id: str
+    /// `approval`, `question` or `secret`.
+    pub kind: str
+}
+
+/// What `thread_wait_changed` carries.
+@derive(std.Json, Eq, Show)
+pub struct ThreadWaitWire {
+    pub thread_id: str
+    pub waiting: bool
+}
+
+/// What `pull_request_refreshed` carries.
+@derive(std.Json, Eq, Show)
+pub struct PullRequestRefreshedWire {
+    pub host: str
+    pub repository: str
+    pub number: i64
+    pub kind: str
+    pub thread_ids: Vec<str>
+}
+
+/// A turn whose outcome is stored.
+priv struct EndedTurn {
+    pub reply: ThreadReply
+    pub completed_at: i64
+    pub has_proposed_plan: bool
+}
+
+/// The card of `call_id` on a thread no longer waits for an answer.
+priv fn publish_resolved(fx: FalqRuntime, thread_id: str, turn_id: str, card: Option<PendingCard>, call_id: str, kind: str) needs { std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let named = if card is .Some(c) && call_id.is_empty() { c.call_id.clone() } else { call_id.clone() }
+    publish_thread_event(fx, thread_id, "request_resolved", std.json.encode(RequestResolvedWire { thread_id: thread_id.clone(), turn_id: turn_id.clone(), call_id: named, kind: kind.clone() }))
+}
+
+// ---- threads ----
+
+/// The frame of `thread_updated`. A member that is `.None` is left out, and clients then keep what they have.
+priv fn thread_updated_json(row: store.ThreadRow, lineage: Option<store.ThreadLineage>, prs: Option<Vec<store.ThreadPrLink>>) -> str {
+    let out = "{\"thread\":${std.json.encode(row)}"
+    if lineage is .Some(l) { out.push(",\"lineage\":${std.json.encode(l)}") }
+    if prs is .Some(list) { out.push(",\"pull_requests\":${std.json.encode(list)}") }
+    out.push("}")
+    out
+}
+
+/// Tells every client what the thread is now, with the threads it belongs to and its pull requests. Call it with the store
+/// still locked, so that events come in the order of the writes.
+priv fn publish_whole_thread(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>, mut s: store.Store, row: store.ThreadRow) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let lineage: Option<store.ThreadLineage> = s.get_thread_lineage(row.id) ?? .None
+    let prs = (try s.list_thread_prs(row.id)).ok()
+    agent.publish_live(hub, agent.APP_EVENTS_TOPIC, "thread_updated", thread_updated_json(row, lineage, prs))
+}
+
+// ---- pull requests a turn names ----
+
+/// A pull request by the address people open it at.
+@derive(Eq, Show)
+pub struct PrRef {
+    pub host: str
+    /// `owner/name`.
+    pub repository: str
+    pub number: i64
+}
+
+pub fn PrRef.url(p: PrRef) -> str { "https://${p.host}/${p.repository}/pull/${p.number}" }
+
+/// The most pull requests one turn links to its thread. A list of all of a repository's is no sign of work on them.
+priv const TURN_PR_LINKS: u64 = 8u64
+
+priv fn is_slug_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.'
+}
+
+/// The slug that starts at `from`, and the place after the `/` that must end it.
+priv fn slug_at(text: str, from: u64) -> Option<(str, u64)> {
+    let i = from
+    while i < text.len() && is_slug_byte(text.byte(i)) { i += 1u64 }
+    if i == from || i >= text.len() || text.byte(i) != '/' { .None } else { .Some((text[from..i].clone(), i + 1u64)) }
+}
+
+/// The pull request whose address starts at `from`, which is right after the `https://`.
+priv fn pr_ref_at(text: str, from: u64) -> Option<PrRef> {
+    let .Some((host, a)) = slug_at(text, from) else { return .None }
+    let .Some((owner, b)) = slug_at(text, a) else { return .None }
+    let .Some((name, c)) = slug_at(text, b) else { return .None }
+    let .Some((word, d)) = slug_at(text, c) else { return .None }
+    if word != "pull" || !host.contains(".") { return .None }
+    let i = d
+    while i < text.len() && text.byte(i) >= '0' && text.byte(i) <= '9' { i += 1u64 }
+    // A letter after the digits makes it something else.
+    if i < text.len() && is_slug_byte(text.byte(i)) && text.byte(i) != '.' { return .None }
+    let number = std.num.parse_i64(text[d..i]) ?? return .None
+    if number <= 0i64 { .None } else { .Some(PrRef { host: std.text.ascii_lower_str(host), repository: "${owner}/${name}", number: number }) }
+}
+
+/// The pull requests whose addresses are in `text`, each once, in the order they come.
+pub fn find_pr_refs(text: str) -> Vec<PrRef> {
+    let out: Vec<PrRef> = []
+    let at: u64 = 0u64
+    loop {
+        let found = text.find_from("https://", at) ?? break
+        at = found + 8u64
+        if pr_ref_at(text, at) is .Some(p) && !out.contains(p) { out.push(p) }
+    }
+    out
+}
+
+/// Whether a tool of falq or of an external harness runs commands.
+priv fn is_shell_tool(name: str) -> bool {
+    match name {
+        "bash" | "Bash" | "BashOutput" | "shell" | "commandExecution" | "exec_command" | "execute" | "run_command" | "terminal" => true
+        _ => false
+    }
+}
+
+/// What the commands of a turn printed that may name a pull request.
+priv fn turn_shell_outputs(mut s: store.Store, turn_id: str) -> Vec<str> needs { std.sys.Fs } {
+    let find: Vec<bsqlite.OwnedVal> = [db_text(turn_id)]
+    let found = s.db.query_params("SELECT name, content FROM turn_items WHERE turn_id = ? AND kind = 'tool_result' AND content LIKE '%/pull/%' ORDER BY seq", find.view_of()) ?? return []
+    [cell_text(r.vals[1]) for r in found.rows if is_shell_tool(cell_text(r.vals[0]))]
+}
+
+priv fn is_linked(links: Vec<store.ThreadPrLink>, p: PrRef) -> bool {
+    for k in links {
+        if k.host == p.host && k.repository == p.repository && k.number == p.number { return true }
+    }
+    false
+}
+
+/// Links the pull requests that the answer of a turn or its commands name to the thread, except those a person took off
+/// it, and tells every client.
+priv fn link_turn_prs(fx: FalqRuntime, job: agent.TurnJob, answer: str) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let now_ms = wall_ms()
+    let fresh = std.sync.Shared.with_mutex<store.Store, Vec<PrRef>>(fx.db) { mut s =>
+        let named = find_pr_refs(answer)
+        for text in turn_shell_outputs(mut s, job.turn_id) {
+            for p in find_pr_refs(text) { if !named.contains(p) { named.push(p.clone()) } }
+        }
+        let out: Vec<PrRef> = []
+        if named.is_empty() { return out }
+        let known = s.list_thread_prs(job.thread_id) ?? return out
+        let .Some(row) = s.get_thread(job.thread_id) ?? .None else { return out }
+        for p in named {
+            if out.len() >= TURN_PR_LINKS { break }
+            // Keeps how and when it was linked first.
+            if is_linked(known, p) { continue }
+            let link = store.ThreadPrLink {
+                thread_id: job.thread_id.clone(),
+                host: p.host.clone(),
+                repository: p.repository.clone(),
+                number: p.number,
+                url: p.url(),
+                repository_web_url: "https://${p.host}/${p.repository}",
+                source: "agent",
+                linked_at_ms: now_ms,
+            }
+            if s.link_thread_pr(link, true) ?? false { out.push(p.clone()) }
+        }
+        if !out.is_empty() { publish_whole_thread(fx.hub, mut s, row) }
+        out
+    }
+    for p in fresh {
+        publish_pr_refreshed(fx, p, "summary")
+    }
+}
+
+/// Tells every client to look at a pull request again.
+priv fn publish_pr_refreshed(fx: FalqRuntime, p: PrRef, kind: str) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let threads = std.sync.Shared.with_mutex<store.Store, Vec<str>>(fx.db) { mut s => s.list_pr_linked_threads(p.host, p.repository, p.number) ?? [] }
+    let frame = std.json.encode(PullRequestRefreshedWire { host: p.host.clone(), repository: p.repository.clone(), number: p.number, kind: kind.clone(), thread_ids: threads })
+    agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "pull_request_refreshed", frame)
+}

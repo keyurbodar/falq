@@ -208,7 +208,7 @@ test "a message steered into a running turn reaches its next model step" {
 }
 
 test "approvals pause a turn on a worker until /confirm allows or denies the call" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         let cell = fx.to_cell()
@@ -304,7 +304,7 @@ test "cancelling a subagent stops its live turn" {
 }
 
 test "send_to_thread waits for the reply on another worker and refuses cycles, depth and unknown threads" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         let cell = fx.to_cell()
@@ -1006,7 +1006,7 @@ priv fn wait_pending_call(fx: FalqRuntime, op_id: str, not_this: str) -> str nee
 }
 
 test "a plugin that wants a call confirmed holds it until a human approves or refuses" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
         let td = std.r#test.TempDir.with_prefix("falq-confirm")?
         defer { td.close() ?? () }
         let fx = test_runtime("")?
@@ -1041,7 +1041,7 @@ end
 }
 
 test "calls a script makes at once are confirmed one after another" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
         let td = std.r#test.TempDir.with_prefix("falq-confirm-many")?
         defer { td.close() ?? () }
         let fx = test_runtime("")?
@@ -1398,7 +1398,7 @@ priv layer MeteredLlm: agent.Llm {
 }
 
 /// Runs `falq ask` for `ask` with a worker beside it, and returns whether it succeeded and what it printed.
-priv fn ask_output(ask: AskRequest) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, bsqlite.Error, cache.Error, std.Malformed } {
+priv fn ask_output(ask: AskRequest) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.SseHub, agent.LiveFanout } fails { std.sys.IoError, bsqlite.Error, cache.Error, std.Malformed } {
     let fx = test_runtime("")?
     defer { FalqRuntime.close(move fx) }
     let cell = fx.to_cell()
@@ -1432,7 +1432,7 @@ test "falq ask --stream-json prints an event per line as the turn goes, and what
     let once = "{\"input_tokens\":100,\"output_tokens\":7,\"cache_read_tokens\":40,\"cost_usd\":\"1.250004\"}"
     let twice = "{\"input_tokens\":200,\"output_tokens\":14,\"cache_read_tokens\":80,\"cost_usd\":\"2.500008\"}"
     let start = "{\"type\":\"turn_start\",\"thread_id\":\"cli-ask\",\"model\":\"main/kimi\",\"harness\":\"adk\"}\n{\"type\":\"tool_start\",\"call_id\":\"c1\",\"name\":\"probe\"}\n{\"type\":\"tool_end\",\"call_id\":\"c1\",\"name\":\"probe\",\"blocked\":false}\n{\"type\":\"step_end\",\"step\":1,\"tool_calls\":1,\"usage\":${once},\"cumulative\":${once}}\n"
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
         let (ok, out) = ask_output(ask)?
         assert ok
         assert out == "${start}{\"type\":\"step_end\",\"step\":2,\"tool_calls\":0,\"usage\":${once},\"cumulative\":${twice}}\n{\"type\":\"turn_end\",\"ok\":true,\"thread_id\":\"cli-ask\",\"turn_id\":\"turn:cli-ask:ask\",\"phase\":\"done\",\"harness\":\"adk\",\"model\":\"main/kimi\",\"text\":\"all\\ndone\",\"error\":\"\",\"usage\":${twice}}\n"
@@ -1507,17 +1507,19 @@ priv layer PromotingTools(modes: std.sync.Shared<std.sync.Mutex<Vec<str>>>): age
 }
 
 test "a follow-up promoted while a turn runs is steered into that turn" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, std.tasks.PoolTasks } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         let cell = fx.to_cell()
         defer { FalqRuntime.close_cell(move cell) }
         let modes = std.sync.Shared.new_mutex<Vec<str>>([])
         defer std.sync.Shared.release_mutex<Vec<str>>(move modes)
+        let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new()?)
+        defer { std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, { move t => t.close_all() }) }
         add_thread(fx, "t")
         enqueue_text(fx, "q1", "look at the tests")?
         assert queue_turn(fx, "t", "call probe {}") is .Queued
-        provide { http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.McpTools.None, WebTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig {}), MockTurnLlm, MockTurnTools, FalqWebApiLive(fx.db, fx.hub, cell) } {
+        provide { http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.McpTools.None, WebTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig {}), MockTurnLlm, MockTurnTools, FalqWebApiLive(fx.db, fx.hub, terms, cell) } {
             provide { ScriptLlm, PromotingTools(modes) } {
                 assert fx.turns.work_available({ job => execute_turn(fx, job) }) == 1u64
             }

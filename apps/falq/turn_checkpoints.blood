@@ -7,6 +7,8 @@ namespace falq
 priv const TURN_LEASE_WAIT_MS: u64 = 180_000u64
 /// How long a request waits for the capture of a turn's baseline.
 priv const REQUEST_LEASE_WAIT_MS: u64 = 10_000u64
+/// How long anyone waits for the checkpoint of a turn that has ended already.
+priv const ENDED_LEASE_WAIT_MS: u64 = 10_000u64
 priv const LEASE_POLL_MS: i64 = 20i64
 
 /// The repository worktree that holds `dir`, with every symlink followed; `.None` outside git.
@@ -27,7 +29,7 @@ priv fn lease_root(fx: FalqRuntime, dir: str) -> str needs { std.sys.Fs, std.sys
 
 /// Leases `root` to `holder`, waiting up to `wait_ms` for whoever is in the way unless `gives_up` says to stop. Returns
 /// why it could not, or "".
-priv fn lease_workspace(fx: FalqRuntime, holder: str, root: str, kind: durable.LeaseKind, wait_ms: u64 = 0u64, thread_id: str = "") -> str needs { std.sys.Clock } {
+priv fn lease_workspace(fx: FalqRuntime, holder: str, root: str, kind: durable.LeaseKind, wait_ms: u64 = 0u64, thread_id: str = "") -> str needs { std.sys.Fs, std.sys.Clock } {
     let started = std.sys.Clock.now()
     let roots = [root.clone()]
     loop {
@@ -35,7 +37,8 @@ priv fn lease_workspace(fx: FalqRuntime, holder: str, root: str, kind: durable.L
             if st.try_acquire_all(holder, roots, kind) { .None } else { st.blocking_lease(holder, roots, kind) }
         }
         let .Some(by) = blocked else { return "" }
-        if (std.sys.Clock.now() - started) / 1_000_000u64 >= wait_ms || (!thread_id.is_empty() && fx.turns.is_cancelled(thread_id)) {
+        let limit = if is_ending_turn(fx, by.holder_id) { std.num.max(wait_ms, ENDED_LEASE_WAIT_MS) } else { wait_ms }
+        if (std.sys.Clock.now() - started) / 1_000_000u64 >= limit || (!thread_id.is_empty() && fx.turns.is_cancelled(thread_id)) {
             return "'${root}' is in use: ${lease_use(by.kind)}"
         }
         std.sys.Clock.sleep(std.time.millis(LEASE_POLL_MS))
@@ -58,11 +61,35 @@ priv fn release_leases(fx: FalqRuntime, holder: str) {
 /// The holder of the lease that a turn keeps on its worktree while it runs.
 priv fn running_holder(turn_id: str) -> str { "run:${turn_id}" }
 
+/// Whether `holder` is a turn that has settled and only takes its last checkpoint.
+priv fn is_ending_turn(fx: FalqRuntime, holder: str) -> bool needs { std.sys.Fs } {
+    if !holder.starts_with("run:") { return false }
+    let turn_id = holder[4u64..holder.len()].clone()
+    std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => (s.get_durable_turn(turn_id) ?? .None) is .Some(row) && !turn_phase_live(row.phase) }
+}
+
+/// Waits until the turns of the thread that ended before this one have their last checkpoints, which would otherwise show
+/// its first changes as theirs.
+priv fn await_ended_checkpoints(fx: FalqRuntime, job: agent.TurnJob) needs { std.sys.Fs, std.sys.Clock } {
+    let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.VcsCheckpointRow>>(fx.db) { mut s => s.list_vcs_checkpoints(job.thread_id) ?? [] }
+    let holders = [running_holder(r.turn_id) for r in rows if r.post_ref.is_empty() && r.turn_id != job.turn_id]
+    let deadline = std.sys.Clock.now() + ENDED_LEASE_WAIT_MS * 1_000_000u64
+    while !holders.is_empty() && std.sys.Clock.now() < deadline && !fx.turns.is_cancelled(job.thread_id) {
+        let busy = std.sync.Shared.with_mutex<durable.WorkspaceLeaseState, bool>(fx.leases) { mut st =>
+            for l in st.leases { if holders.contains(l.holder_id) { return true } }
+            false
+        }
+        if !busy { return }
+        std.sys.Clock.sleep(std.time.millis(LEASE_POLL_MS))
+    }
+}
+
 /// The lease a turn starts with, and the checkpoint of its worktree before it changes anything. Fails only when the
 /// worktree stays in use by something the turn may not overlap; a checkpoint that cannot be taken leaves the turn with
 /// the per-file ones. A resumed turn keeps the baseline of its first run.
 priv fn begin_turn_checkpoint(fx: FalqRuntime, job: agent.TurnJob, cwd: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { agent.LlmError } {
     let .Some(root) = worktree_root(fx, cwd) else { return }
+    await_ended_checkpoints(fx, job)
     let starting = "start:${job.turn_id}"
     let why = lease_workspace(fx, starting, root, .TurnStart, TURN_LEASE_WAIT_MS, job.thread_id)
     if !why.is_empty() {

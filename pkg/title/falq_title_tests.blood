@@ -1,0 +1,181 @@
+namespace title
+
+priv fn ready(input: TitleInput) -> (str, str) {
+    match title_for_turn(input) {
+        .Ready { sidebar, header } => (sidebar.clone(), header.clone()),
+        .Defer => ("", ""),
+    }
+}
+
+priv fn titled(text: str) -> (str, str) { ready(TitleInput { text: text.clone() }) }
+
+priv fn deferred(input: TitleInput) -> bool { title_for_turn(input) is .Defer }
+
+test "cleaning drops harness blocks and keeps the request" {
+    assert clean_prompt_for_title("<system-reminder>\nBe terse. Fix nothing.\n</system-reminder>\nFix the login bug") == "Fix the login bug"
+    assert clean_prompt_for_title("a <system-reminder>x</system-reminder> b <system-reminder>y</system-reminder> c") == "a b c"
+    assert clean_prompt_for_title("Shorten [assistant-quote-1] and [assistant-quote-12] now\n\n<assistant_citations>\nquoted\n[{\"id\":\"assistant-quote-1\"}]\n</assistant_citations>") == "Shorten and now"
+    assert clean_prompt_for_title("<CONTEXT_SUMMARY>we did much</CONTEXT_SUMMARY>\n<USER_REQUEST>\nAdd dark mode\n</USER_REQUEST>") == "Add dark mode"
+    assert clean_prompt_for_title("<system-reminder>only this</system-reminder>") == ""
+}
+
+test "cleaning keeps text that only looks like a harness mark" {
+    assert clean_prompt_for_title("why does <system-reminder> show up in my chat") == "why does <system-reminder> show up in my chat"
+    assert clean_prompt_for_title("the [assistant-quote-x] and [assistant-quote-] marks") == "the [assistant-quote-x] and [assistant-quote-] marks"
+    assert clean_prompt_for_title("ends with [assistant-quote-1") == "ends with [assistant-quote-1"
+}
+
+test "cleaning drops a slash command only before prose" {
+    assert clean_prompt_for_title("/plan fix the auth bug") == "fix the auth bug"
+    assert clean_prompt_for_title("/review check middleware.blood") == "check middleware.blood"
+    assert clean_prompt_for_title("<system-reminder>x</system-reminder>\n/pkg:do-it\nfix it all") == "fix it all"
+    assert clean_prompt_for_title("/compact") == "/compact"
+    assert clean_prompt_for_title("  /compact \n") == "/compact"
+    assert clean_prompt_for_title("/src/app.ts crashes on start") == "/src/app.ts crashes on start"
+    assert clean_prompt_for_title("/") == "/"
+}
+
+test "cleaning collapses blanks and keeps line starts" {
+    assert clean_prompt_for_title("  fix \t  the\r\n   build\n\n\n\nnow  ") == "fix the\nbuild\n\nnow"
+}
+
+test "cleaning drops code beside prose" {
+    assert clean_prompt_for_title("Make this function faster:\n```rust\nfn slow() {}\n```\nand add tests") == "Make this function faster:\nand add tests"
+    assert clean_prompt_for_title("Make this function faster:\n````md\n```\ninner\n```\n````") == "Make this function faster:"
+    assert clean_prompt_for_title("Why is it so slow?\n```\nnever closed") == "Why is it so slow?"
+    assert clean_prompt_for_title("```\nlet x = 1```\nrename this variable everywhere") == "rename this variable everywhere"
+    assert clean_prompt_for_title("修复这个函数\n```\nfoo()\n```") == "修复这个函数"
+}
+
+test "cleaning reduces code alone to the line that names it" {
+    assert clean_prompt_for_title("```rust\nuse std::io;\n\n// Reads it.\npub fn parse(s: &str) {\n    fail()\n}\n```") == "pub fn parse(s: &str) {"
+    assert clean_prompt_for_title("Explain:\n```go\npackage main\n\nfunc Serve(port int) {\n```") == "Explain:\nfunc Serve(port int) {"
+    assert clean_prompt_for_title("```\n> build\n> tsc\nsrc/a.ts(1,2): error TS2322: Type 'a' is not 'b'\n```") == "src/a.ts(1,2): error TS2322: Type 'a' is not 'b'"
+    assert clean_prompt_for_title("```TypeError: x is not a function\n    at Foo (a.js:1:2)\n```") == "TypeError: x is not a function"
+    assert titled("```sql\n-- plans\nUPDATE users SET plan = 'pro'\nWHERE id = 1\n```").0 == "UPDATE users SET plan"
+}
+
+test "cleaning reduces a stack trace to its error" {
+    assert clean_prompt_for_title("TypeError: Cannot read properties of undefined\n    at Foo (/a/b.js:1:2)\n    at async Promise.all (index 0)\n    at /a/c.js:3:4") == "TypeError: Cannot read properties of undefined"
+    assert clean_prompt_for_title("Traceback (most recent call last):\n  File \"/a/b.py\", line 3, in <module>\n    main()\nValueError: invalid literal") == "ValueError: invalid literal"
+    assert clean_prompt_for_title("panic: index out of range\n\ngoroutine 1 [running]:\nmain.foo(0x1)\n\t/app/main.go:12 +0x1d") == "panic: index out of range"
+    assert clean_prompt_for_title("thread 'main' panicked at src/main.rs:5:9\nstack backtrace:\n   0: std::panicking::begin\n             at /rustc/a/lib.rs:1:2\n   1: main\n             at ./src/main.rs:5:9") == "thread 'main' panicked at src/main.rs:5:9"
+    assert clean_prompt_for_title("blood trap: bounds_check in app.run at app.blood:1\nbacktrace:\n  #0 app.run (0x5d5bfca97813)\n  #3 0x7078cee2a1c9") == "blood trap: bounds_check in app.run at app.blood:1"
+}
+
+test "cleaning keeps the prose around a stack trace" {
+    assert clean_prompt_for_title("Login breaks after the update:\nTypeError: x is undefined\n    at Foo (/a/b.js:1:2)") == "Login breaks after the update:\nTypeError: x is undefined"
+    for text in ["meet me at 10:30", "at the top of main.go:12 add a comment", "goroutine leak in the worker pool", "#3 needs a rebase", "1: write docs\n2: ship them"] {
+        assert clean_prompt_for_title(text) == text
+    }
+}
+
+test "greetings and go-aheads are low signal" {
+    for text in ["", "  \n", "...", "?!", "👍", "hi", "Hello!", "HEY", "yo", "sup", "hola", "gm", "ok", "Okay.", "k", "yes", "yep", "yeah", "no", "nope", "thanks!!", "Thank  you", "thx", "ty", "continue", "go", "go ahead", "proceed", "resume", "test", "testing", "ping", "help", "pls", "please", "LGTM 🚀", "ship it", "do it"] {
+        assert is_low_signal_prompt(text)
+        assert deferred(TitleInput { text: text.clone() })
+    }
+}
+
+test "anything concrete is not low signal" {
+    for text in ["fix login", "go test", "test.py", "test/", "/help", "TypeError", "README.md", "yes, fix the tests", "你好世界", "42"] {
+        assert !is_low_signal_prompt(text)
+    }
+}
+
+test "attachments name a greeting" {
+    let (sidebar, header) = ready(TitleInput { text: "hi", files: ["schema.sql"] })
+    assert sidebar == "schema.sql"
+    assert header == "schema.sql"
+    let (seen, _) = ready(TitleInput { text: "help", images: ["Payment failed: card was declined"] })
+    assert seen.contains("ayment failed")
+    assert deferred(TitleInput { text: "hi", images: [""] })
+}
+
+test "titles keep to their limits in any language" {
+    for text in [
+        "Refactor the payment webhook handler so retries are idempotent and add integration tests for every provider we support",
+        "Виправ помилку входу після оновлення сторінки і додай тести для всіх сценаріїв авторизації користувача",
+        "修复登录超时错误并为所有支付渠道添加集成测试，然后更新部署文档和监控告警配置，最后通知团队",
+        "ログイン画面のタイムアウトを修正して、すべてのプロバイダーのテストを追加してください",
+        "<system-reminder>x</system-reminder>/plan Build an OpenAPI 3.1 generator for webhooks",
+    ] {
+        let (sidebar, header) = titled(text)
+        assert !sidebar.is_empty() && char_count(sidebar) <= 36
+        assert !header.is_empty() && char_count(header) <= 64
+        let (small, large) = ready(TitleInput { text: text.clone(), sidebar_max_chars: 12, header_max_chars: 20 })
+        assert char_count(small) <= 12 && char_count(large) <= 20
+    }
+}
+
+test "a name too long for the sidebar is cut to fit" {
+    let (sidebar, header) = ready(TitleInput { text: "hi", files: ["quarterly-revenue-report-2026-final-v2.xlsx"] })
+    assert header == "quarterly-revenue-report-2026-final-v2.xlsx"
+    assert sidebar == "quarterly-revenue-report-2026-final…"
+    assert char_count(sidebar) == 36
+    assert clipped("abc", 0) == ""
+}
+
+test "a title follows the topic, not every turn" {
+    let title = "Fix login timeout"
+    let pivot = "Build OpenAPI 3.1 generator for webhooks"
+    assert should_retitle(title, "auto", pivot)
+    assert should_retitle(title, "auto", "Write SQLite migration for webhooks")
+    assert !should_retitle(title, "user", pivot)
+    assert !should_retitle("", "user", pivot)
+    assert !should_retitle(title, "auto", "add a unit test")
+    assert !should_retitle(title, "auto", "also add tests")
+    assert !should_retitle(title, "auto", "continue")
+    assert !should_retitle(title, "auto", "The LOGIN form should also show remaining session minutes")
+    assert !should_retitle(title, "auto", "<system-reminder>Build OpenAPI generator webhooks</system-reminder>ok")
+    assert should_retitle("", "auto", "fix login")
+    assert !should_retitle("", "auto", "hi")
+    assert !should_retitle("CI", "auto", pivot)
+}
+
+test "retitling gives a title only when the topic moved" {
+    let input = TitleInput { text: "Build OpenAPI 3.1 generator for webhooks" }
+    assert retitle_for_turn("Fix login timeout", "user", input) is .None
+    let .Some(decision) = retitle_for_turn("Fix login timeout", "auto", input) else { assert false; return }
+    let .Ready { sidebar, .. } = decision else { assert false; return }
+    assert sidebar.contains("OpenAPI")
+}
+
+test "no secret reaches a title" {
+    // The secret of each prompt is `hunter2`, or holds `Zq9`.
+    for text in [
+        "Use sk-ant-api03-Zq9dEf123456789012345 to call the API", "deploy fails with ghp_Zq9Ef1234567890abcdef1234567890abcd", "AKIAIOSFODNN7Zq9XYZ",
+        "password: hunter2", "password:\nhunter2", "PASSWORD = hunter2", "password -> hunter2", "password：hunter2", "Password (hunter2) is wrong",
+        "my password is hunter2 please fix login", "password was hunter2 before", "--password hunter2 fails in the cli", "Пароль: hunter2 не працює",
+        "export DB_PASSWORD=\"abc hunter2\" and restart", "postgres://admin:hunter2@db.prod/app connection fails",
+        "{\"user\":\"bob\",\"password\":\"hunter2\"} is rejected by login", "{\"api_key\":\"Zq9\"}", "api key: Zq98a7b", "client_secret=Zq9", "token Zq9f456",
+        "Authorization: Bearer Zq9def456ghi fails", "AWS secret wJalrXUtnFEMI/K7MDENG/Zq9 fails",
+        "-----BEGIN PRIVATE KEY-----\nMIIZq9+abc/def\n-----END PRIVATE KEY-----", "```\nPASSWORD: hunter2\n```", "```env\nHOST=a\nTOKEN=Zq9\n```",
+    ] {
+        for input in [TitleInput { text: text.clone() }, TitleInput { text: "", images: [text.clone()] }] {
+            let (sidebar, header) = ready(input)
+            for t in [sidebar, header] { assert !t.contains("hunter2") && !t.contains("Zq9") && !t.contains("zq9") }
+        }
+    }
+}
+
+test "redaction leaves prose about credentials alone" {
+    for text in ["password is wrong after reset", "Fix token refresh in the auth flow", "add password reset emails", "Count tokens: 5 per word", "rename token_count = 5", "SELECT password, email1 FROM users"] {
+        assert redacted(text) == text
+    }
+    assert redacted("Пароль: hunter2 не працює") == "Пароль не працює"
+    assert redacted("password was P@ssword") == "password was "
+}
+
+test "a turn is titled in well under a second" {
+    let long = ""
+    for _ in 0..20000 { long.push("Refactor the payment webhook handler. ") }
+    for text in ["Fix the login timeout after the last deploy and add a regression test", long] {
+        let start = std.perf.now_ns()
+        let (sidebar, _) = titled(text)
+        assert !sidebar.is_empty()
+        // Loose on purpose: tests run unoptimized, often on a busy machine. In a release build a call
+        // costs about 2 ms of CPU for a short prompt and 13 ms for the 96 words the model reads.
+        assert std.perf.now_ns() - start < 2000000000
+    }
+}

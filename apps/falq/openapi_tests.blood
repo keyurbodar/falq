@@ -1,0 +1,62 @@
+namespace falq
+
+/// The operation `method` of `path` in the document `doc`.
+priv fn operation(doc: std.json.Value, path: str, method: str) -> std.json.Value fails { std.NotFound } {
+    doc.get("paths")?.get(path)?.get(method)?
+}
+
+/// The key an operation of `method` has in a path item.
+priv fn method_key(method: http.Method) -> str {
+    match method {
+        .Get => "get"
+        .Post => "post"
+        .Put => "put"
+        .Patch => "patch"
+        .Delete => "delete"
+        _ => ""
+    }
+}
+
+test "the OpenAPI document is JSON with routes of every contract and of the edge" {
+    let doc = std.json.Value.parse(build_openapi_json())?
+    assert doc.get("openapi")?.as_str() == .Some("3.1.0")
+    for (method, path) in [
+        ("get", "/api/v1/threads"),
+        ("post", "/api/v1/threads"),
+        ("post", "/api/v1/threads/{id}/fork"),
+        ("get", "/api/v1/routines"),
+        ("get", "/api/v1/terminals"),
+        ("post", "/api/v1/subagents/{id}/cancel"),
+        ("get", "/api/v1/bootstrap"),
+        ("get", "/api/v1/workspace/file"),
+        ("put", "/api/v1/workspace/file"),
+        ("get", "/api/v1/health"),
+        ("get", "/api/v1/stats"),
+    ] {
+        assert operation(doc, path, method)?.is_object()
+    }
+}
+
+test "no route is dropped: the list holds every contract and the edge, and the document one operation for each" {
+    let endpoints = all_api_endpoints()
+    assert endpoints.len() == FalqApi.contract().endpoints.len() + FalqOpsApi.contract().endpoints.len() + FalqWebApi.contract().endpoints.len() + 2u64
+    let doc = std.json.Value.parse(build_openapi_json())?
+    let routes: Vec<str> = []
+    for ep in endpoints {
+        let method = method_key(ep.method)
+        assert operation(doc, ep.path, method)?.is_object()
+        routes.push("${method} ${ep.path}")
+    }
+    routes.sort()
+    for i in 1u64..routes.len() {
+        assert routes[i - 1u64] != routes[i]
+    }
+}
+
+test "the reply is the document as JSON that a client may keep for a minute" {
+    let resp = openapi_response()
+    assert resp.status == 200u16
+    assert resp.content_type == "application/json; charset=utf-8"
+    assert resp.header("Cache-Control") == .Some("public, max-age=60")
+    assert resp.body is .Text(text) && text == build_openapi_json()
+}

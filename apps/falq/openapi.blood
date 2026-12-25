@@ -1,0 +1,24 @@
+/// The OpenAPI 3.1 description of the HTTP API, generated from the contracts the router is built from.
+namespace falq
+
+/// Every documented route: those of [[FalqApi]], [[FalqOpsApi]] and [[FalqWebApi]], then the two [[FalqEdge]] answers itself.
+pub fn all_api_endpoints() -> Vec<http.Endpoint> {
+    let out = FalqApi.contract().to_endpoints()
+    out.append_move(FalqOpsApi.contract().to_endpoints())
+    out.append_move(FalqWebApi.contract().to_endpoints())
+    out.push(http.Endpoint { method: .Get, path: "/api/v1/health", summary: "Whether the server is up, and its version.", status: 200u16 })
+    out.push(http.Endpoint { method: .Get, path: "/api/v1/stats", summary: "Memory, load and uptime of the host.", status: 200u16 })
+    out
+}
+
+/// The OpenAPI document of [[all_api_endpoints]], as JSON.
+pub fn build_openapi_json() -> str {
+    http.openapi(all_api_endpoints())
+}
+
+/// The reply to `GET /openapi.json`.
+pub fn openapi_response() -> http.Response {
+    http.Response.ok(build_openapi_json())
+        .with_content_type("application/json; charset=utf-8")
+        .with_header("Cache-Control", "public, max-age=60")
+}

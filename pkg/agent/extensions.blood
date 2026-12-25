@@ -92,6 +92,8 @@ pub struct ExtensionManifest {
     pub ui: ExtensionUiConfig = ExtensionUiConfig {}
     pub theme: ExtensionThemeConfig = ExtensionThemeConfig {}
     pub caps: ExtensionCaps = ExtensionCaps {}
+    /// True when the manifest explicitly declared a `[caps]` table (even if every flag is `false`).
+    pub has_caps: bool = false
     /// `<source>:<path>` of the extension with the same id that this one hides; empty when there is none.
     pub shadowed_from: str = ""
     /// The directory of the manifest, or the `.lua` file.
@@ -107,7 +109,7 @@ pub struct ExtensionManifest {
 /// What the hooks and tools of the extension run as. It keeps `source`, which decides who gets vault secrets.
 pub fn ExtensionManifest.to_plugin_manifest(e: ExtensionManifest) -> PluginManifest {
     let empty_caps = ExtensionCaps {}
-    let caps: Option<ExtensionCaps> = if e.trust_scope == WORKSPACE || e.caps != empty_caps {
+    let caps: Option<ExtensionCaps> = if e.trust_scope == WORKSPACE || e.has_caps || e.caps != empty_caps {
         .Some(e.caps)
     } else {
         .None
@@ -385,6 +387,7 @@ pub fn parse_extension_toml(raw: str, dir: str) -> ExtensionManifest fails { Com
         ui: manifest_ui(root, dir)?,
         theme: manifest_theme(root, base.id, base.name, dir)?,
         caps: manifest_caps(root, dir)?,
+        has_caps: root.get("caps").is_some(),
         settings_schema_json: manifest_schema(root, dir)?,
         name: base.name,
         version: base.version,

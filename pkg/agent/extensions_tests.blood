@@ -881,3 +881,19 @@ test "configure_extensions applies per_extension priority overrides from config"
         assert found[1].id == "beta" && found[1].priority == 20i64
     }
 }
+
+test "an explicit all-false [caps] table on a user extension keeps default-deny gating" {
+    let raw = """
+id = "deny-all"
+name = "Deny All"
+version = "0.1.0"
+kind = "lua"
+entrypoint = "index.lua"
+
+[caps]
+kv = false
+"""
+    let m = parse_extension_toml(raw, "/tmp/deny-all")?
+    assert m.has_caps
+    assert m.to_plugin_manifest().caps == .Some(ExtensionCaps {})
+}

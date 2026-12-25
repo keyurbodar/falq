@@ -575,8 +575,8 @@ pub fn ExtBuilder.check_extension_ui(b: ExtBuilder, ext_dir: str, sdk_dts_path: 
         let stage = open_build_stage(std.path.resolve(parent)?)?
         defer { std.sys.Fs.remove_tree(stage) ?? () }
         std.sys.write_text(std.path.join(stage, "tsconfig.json"), check_tsconfig(root, sdk))?
-        let config = "--config=${std.path.join(stage, BUNFIG_FILE)}"
-        let ran = run_bun(b, ["x", "--no-env-file", config, "--bun", "--ignore-scripts", "--package", TYPESCRIPT, "tsc", "-p", "tsconfig.json", "--pretty", "false"], stage, b.install_timeout_ms)?
+        // `stage` already holds our empty `bunfig.toml`; Bun 1.5+ rejects `--config` on `bun x`.
+        let ran = run_bun(b, ["x", "--no-env-file", "--bun", "--ignore-scripts", "--package", TYPESCRIPT, "tsc", "-p", "tsconfig.json", "--pretty", "false"], stage, b.install_timeout_ms)?
         let found = parse_tsc_output(ran.stdout, stage, root)
         if found.is_empty() && !is_success(ran) {
             fail build_error(id, "check", "cannot check '${id}': ${failure_text(ran, b.install_timeout_ms)}")

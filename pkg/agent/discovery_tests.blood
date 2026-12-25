@@ -74,16 +74,19 @@ test "Config.load_layered merges global, project and explicit files, skipping mi
         let only_global = store.Config.load_layered(proj)?
         assert only_global.server.bind == "g:1" && only_global.agent.default_model == "openai/global"
 
-        write_file("${proj}/.falq/config.toml", "[server]\ndomain = \"project\"\n[models.providers.anthropic]\napi_key = \"p\"\n")?
+        write_file("${proj}/.falq/config.toml", "[server]\ndomain = \"project\"\n[models.providers.anthropic]\napi_key = \"p\"\n[ui]\ntheme = \"proj-theme\"\n")?
         write_file("${td.path()}/explicit.toml", "[models]\ndefault = \"anthropic/explicit\"\n")?
         let all = store.Config.load_layered(proj, "${td.path()}/explicit.toml")?
         assert all.server.bind == "g:1"
-        assert all.server.domain == "project"
+        // Workspace config is isolated: it can layer UI/extension settings, never server or provider credentials.
+        assert all.server.domain == "global"
+        assert all.ui.theme == "proj-theme"
         assert all.agent.default_model == "anthropic/explicit"
-        assert all.providers.len() == 2u64
+        assert all.providers.len() == 1u64
 
         let missing_explicit = store.Config.load_layered(proj, "${td.path()}/nope.toml")?
-        assert missing_explicit.server.domain == "project"
+        assert missing_explicit.server.domain == "global"
+        assert missing_explicit.ui.theme == "proj-theme"
 
         write_file("${proj}/.falq/config.toml", "[server\nbroken")?
         let parse_failed = try {

@@ -252,7 +252,7 @@ test "a type check gives the SDK's types to the compiler, and tells a failure to
         }
         let recorded = std.sys.Fs.read_text("${td.path()}/args")?
         assert recorded.contains("--no-env-file")
-        assert recorded.contains("--config=")
+        assert !recorded.contains("--config=")
         assert recorded.contains("--package typescript@5 tsc -p tsconfig.json")
         replace_file(fake, std.bytes.of_str("#!/bin/sh\necho no network >&2\nexit 1\n"), 0o755u32)?
         assert (try b.check_extension_ui(m.path, sdk)) is .Err(e) && e.stage == "check" && e.message.contains("no network")

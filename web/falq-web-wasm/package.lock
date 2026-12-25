@@ -1,23 +1,6 @@
 Lock {
   deps: [
     LockedDep {
-      name: "ansi"
-      url: "https://github.com/anomalyco/blood.git"
-      version: "0.1.0"
-      ref: "refs/tags/v0.0.22"
-      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
-      hash: "blake3:ca8979b581d13d5e4d6900207460d408e7194457461a60f725422cf2900d4e9d"
-      path: "pkg/ansi"
-    }
-    LockedDep {
-      name: "color"
-      url: "https://github.com/anomalyco/blood.git"
-      version: "0.1.0"
-      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
-      hash: "blake3:9bdfa05218354a7678a0c1d179a5a21208ca0b5abbf75ca21366c11fa6c0e1cf"
-      path: "pkg/color"
-    }
-    LockedDep {
       name: "diff"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -38,16 +21,6 @@ Lock {
       path: "pkg/fuzzy"
     }
     LockedDep {
-      name: "mermaid"
-      url: "https://github.com/anomalyco/blood.git"
-      version: "0.1.0"
-      ref: "refs/tags/v0.0.22"
-      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
-      hash: "blake3:291f2c1fe4c191c54d58cb47603a66a6d26bd29d8bb773dc519f5af280faf500"
-      path: "pkg/mermaid"
-      deps: ["color", "xml"]
-    }
-    LockedDep {
       name: "ui.tokens"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -65,14 +38,6 @@ Lock {
       path: "pkg/vt"
       deps: ["ui.tokens"]
       caps: [.Env]
-    }
-    LockedDep {
-      name: "xml"
-      url: "https://github.com/anomalyco/blood.git"
-      version: "0.1.0"
-      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
-      hash: "blake3:ca2dd77929802bd272f4bb002db52121cb9a962fe95f6949831f1b8f889f070e"
-      path: "pkg/xml"
     }
   ]
 }

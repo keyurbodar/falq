@@ -56,7 +56,99 @@ vi.mock(import("./ReadOnlySourcePreview"), () => ({
 import { AttachmentFilePreview } from "./AttachmentFilePreview";
 import LargeTextViewer from "./LargeTextViewer";
 import { MermaidFilePreview } from "./MermaidFilePreview";
-import JSZip from "jszip";
+const crcTable = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(bytes: Uint8Array): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) crc = crcTable[(crc ^ bytes[i]!) & 0xff]! ^ (crc >>> 8);
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+class TestZip {
+  private readonly entries: Array<{ name: Uint8Array; data: Uint8Array }> = [];
+
+  file(name: string, data: string | ArrayBuffer | Uint8Array): this {
+    const encodedName = new TextEncoder().encode(name);
+    const encodedData =
+      typeof data === "string"
+        ? new TextEncoder().encode(data)
+        : data instanceof ArrayBuffer
+          ? new Uint8Array(data)
+          : data;
+    this.entries.push({ name: encodedName, data: encodedData });
+    return this;
+  }
+
+  private build(): Uint8Array<ArrayBuffer> {
+    let localTotal = 0;
+    let cdTotal = 0;
+    for (const entry of this.entries) {
+      localTotal += 30 + entry.name.length + entry.data.length;
+      cdTotal += 46 + entry.name.length;
+    }
+    const out = new Uint8Array(localTotal + cdTotal + 22);
+    const view = new DataView(out.buffer);
+    let offset = 0;
+    const offsets: number[] = [];
+    const crcs: number[] = [];
+    for (const entry of this.entries) {
+      const crc = crc32(entry.data);
+      offsets.push(offset);
+      crcs.push(crc);
+      view.setUint32(offset, 0x04034b50, true);
+      view.setUint16(offset + 4, 20, true);
+      view.setUint16(offset + 6, 0x0800, true);
+      view.setUint32(offset + 14, crc, true);
+      view.setUint32(offset + 18, entry.data.length, true);
+      view.setUint32(offset + 22, entry.data.length, true);
+      view.setUint16(offset + 26, entry.name.length, true);
+      out.set(entry.name, offset + 30);
+      out.set(entry.data, offset + 30 + entry.name.length);
+      offset += 30 + entry.name.length + entry.data.length;
+    }
+    const cdOffset = offset;
+    for (let i = 0; i < this.entries.length; i++) {
+      const entry = this.entries[i]!;
+      view.setUint32(offset, 0x02014b50, true);
+      view.setUint16(offset + 4, 20, true);
+      view.setUint16(offset + 6, 20, true);
+      view.setUint16(offset + 8, 0x0800, true);
+      view.setUint32(offset + 16, crcs[i]!, true);
+      view.setUint32(offset + 20, entry.data.length, true);
+      view.setUint32(offset + 24, entry.data.length, true);
+      view.setUint16(offset + 28, entry.name.length, true);
+      view.setUint32(offset + 42, offsets[i]!, true);
+      out.set(entry.name, offset + 46);
+      offset += 46 + entry.name.length;
+    }
+    view.setUint32(offset, 0x06054b50, true);
+    view.setUint16(offset + 8, this.entries.length, true);
+    view.setUint16(offset + 10, this.entries.length, true);
+    view.setUint32(offset + 12, cdTotal, true);
+    view.setUint32(offset + 16, cdOffset, true);
+    return out;
+  }
+
+  async generateAsync(options: { type: "blob" }): Promise<Blob>;
+  async generateAsync(options: { type: "uint8array" }): Promise<Uint8Array<ArrayBuffer>>;
+  async generateAsync(options: { type: "arraybuffer" }): Promise<ArrayBuffer>;
+  async generateAsync(options: {
+    type: "blob" | "uint8array" | "arraybuffer";
+  }): Promise<Blob | Uint8Array<ArrayBuffer> | ArrayBuffer> {
+    const bytes = this.build();
+    if (options.type === "blob") return new Blob([bytes]);
+    if (options.type === "arraybuffer") return bytes.buffer;
+    return bytes;
+  }
+}
 import BinaryViewer from "./BinaryViewer";
 import demoDmgUrl from "../../../test/fixtures/disk-images/demo.dmg?url";
 import type { TextPreviewResult } from "./largeTextProtocol";
@@ -136,7 +228,7 @@ describe("bounded binary previews", () => {
 
   it("lays out right-to-left archive entry names right to left", async () => {
     const src = URL.createObjectURL(
-      await new JSZip()
+      await new TestZip()
         .file("דוח שנתי מפורט לשנה הקודמת.txt", "שלום")
         .file("readme.txt", "hello")
         .generateAsync({ type: "blob" }),
@@ -163,7 +255,7 @@ describe("bounded binary previews", () => {
   });
 
   it("opens archive folders at the top of their list", async () => {
-    const zip = new JSZip();
+    const zip = new TestZip();
     for (let i = 0; i < 60; i++) {
       zip.file(`root-${String(i).padStart(2, "0")}.txt`, "root");
       zip.file(`z/inner-${String(i).padStart(2, "0")}.txt`, "inner");
@@ -1015,7 +1107,7 @@ it.each([
 it("reauthorizes and retries a failed archive attachment", async () => {
   const bad = URL.createObjectURL(new Blob(["invalid"]));
   const bytes = new Uint8Array(
-    await new JSZip().file("recovered.txt", "ok").generateAsync({ type: "uint8array" }),
+    await new TestZip().file("recovered.txt", "ok").generateAsync({ type: "uint8array" }),
   );
   const good = URL.createObjectURL(new Blob([bytes]));
   refresh.mockReset().mockResolvedValueOnce(bad).mockResolvedValue(good);
@@ -1455,7 +1547,7 @@ it.each([
       view.setUint32(16, width);
       view.setUint32(20, width === 2 ? 3 : 12000);
     }
-    const archive = new JSZip();
+    const archive = new TestZip();
     archive.file("cover.png", image);
     if (kind === "epub") {
       archive.file(

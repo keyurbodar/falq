@@ -4,10 +4,8 @@ Package {
     caps: [.Env]
     deps: [
         Dep { name: "diff", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_diff_abi_version", "blood_diff_unified", "blood_diff_patch", "blood_diff_lines", "blood_edit_find", "blood_edit_replace", "blood_differ_new", "blood_differ_lines", "blood_differ_unified", "blood_differ_free"] }
-        Dep { name: "mermaid", source: .Blood }
         Dep { name: "fuzzy", source: .Blood }
         Dep { name: "vt", source: .Blood, caps: [.Env] }
-        Dep { name: "ansi", source: .Blood }
     ]
     ffi: Ffi { symbols: ["falq_*"] }
 }

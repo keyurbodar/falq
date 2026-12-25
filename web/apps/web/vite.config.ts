@@ -84,7 +84,6 @@ const browserTestProject = {
       "parse5",
       "entities",
       "dompurify",
-      "jszip",
       "pdfjs-dist",
       "tiff",
     ],
@@ -286,6 +285,39 @@ export default {};
   };
 }
 
+// @pierre/highlights/dist/default.js imports a 404 KB base64-inlined highlights.wasm.mjs,
+// which gets duplicated in both the main bundle and the diff worker bundle.
+// Replace default.js in production builds so both main and worker fetch + stream-compile the single
+// shared content-hashed /assets/highlights-<hash>.wasm asset (precompressed and cached once).
+function extractHighlightsWasmPlugin(): Plugin {
+  const highlightsDefaultRe = /[/\\]@pierre[/\\]highlights[/\\]dist[/\\]default\.js$/;
+  return {
+    name: "falq:extract-highlights-wasm",
+    apply: "build",
+    enforce: "pre",
+    load(id) {
+      if (!highlightsDefaultRe.test(id)) return null;
+      return `import { StreamTokenizer, codeToHtml, codeToTokens, createHighlighter, init, isSupportedLanguage } from "./highlighter.js";
+import { LiveTokenizer, tokenNames } from "./live.js";
+import "./index.js";
+import wasmUrl from "./highlights.wasm?url";
+
+const response = await fetch(wasmUrl);
+if (!response.ok) {
+  throw new Error(\`Failed to load highlights.wasm: \${response.status} \${response.statusText}\`);
+}
+const isWasm = response.headers.get("content-type")?.startsWith("application/wasm") ?? false;
+const wasmModule = isWasm
+  ? await WebAssembly.compileStreaming(response)
+  : await WebAssembly.compile(await response.arrayBuffer());
+init(wasmModule);
+
+export { LiveTokenizer, StreamTokenizer, codeToHtml, codeToTokens, createHighlighter, init, isSupportedLanguage, tokenNames };
+`;
+    },
+  };
+}
+
 // Stamps index.html's title with the name branding.ts resolves once the app
 // loads, so a tab opens on the right channel instead of flashing another's.
 function bootstrapTitlePlugin(): Plugin {
@@ -329,6 +361,7 @@ export default defineConfig(({ command, mode }) => {
     assetsInclude: ["**/*.wasm"],
     plugins: [
       dropUnusedShikiPlugin(),
+      extractHighlightsWasmPlugin(),
       bootstrapTitlePlugin(),
       devCompressionPlugin(),
       chunkCycleGuardPlugin(),
@@ -440,7 +473,7 @@ export default defineConfig(({ command, mode }) => {
     },
     worker: {
       format: "es",
-      plugins: () => [dropUnusedShikiPlugin()],
+      plugins: () => [dropUnusedShikiPlugin(), extractHighlightsWasmPlugin()],
     },
     test: {
       projects: [defineProject(unitTestProject), defineProject(browserTestProject)],

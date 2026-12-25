@@ -40,23 +40,6 @@ test "falq_diff_unified matches jsdiff file headers" {
     assert text_of(out, n) == "--- a.ts\n+++ a.ts\n@@ -1,2 +1,2 @@\n line1\n-line2\n+line3\n"
 }
 
-test "falq_mermaid_render_svg renders flowcharts in both themes and refuses other diagrams" {
-    let out = Vec.filled<u8>(16384u64, 0u8)
-    let src = std.bytes.of_str("flowchart LR\n  A[Start] --> B[End]\n")
-    let dark = text_of(out, falq_mermaid_render_svg(src, 1u32, mut out))
-    let light = text_of(out, falq_mermaid_render_svg(src, 0u32, mut out))
-    assert dark.starts_with("<svg") && dark.contains("Start") && dark.contains("End")
-    assert light.starts_with("<svg") && light != dark
-    let sequence = std.bytes.of_str("sequenceDiagram\n  A->>B: hi\n")
-    assert falq_mermaid_render_svg(sequence, 1u32, mut out) == FALQ_ERR_PARSE
-}
-
-test "falq_ansi_strip drops escape sequences" {
-    let out = Vec.filled<u8>(64u64, 0u8)
-    let n = falq_ansi_strip(std.bytes.of_str("\x1b[31mred\x1b[0m"), mut out)
-    assert text_of(out, n) == "red"
-}
-
 test "rank_batch orders matches, keeps ties in order and honors top_k" {
     let items = std.bytes.of_str("zzz\0src/lib/toolCallDiff.ts\0tcd\0\0tcd")
     let needle = std.bytes.of_str("tcd")

@@ -4,7 +4,6 @@ import { sha1 } from "@noble/hashes/legacy";
 import { GENERIC_MIME_TYPES } from "@t3tools/shared/image";
 import { graphemeCutIndex } from "@t3tools/shared/String";
 import { parseUrl } from "@t3tools/shared/url";
-import type JSZip from "jszip";
 import { base64Bytes } from "../../lib/base64";
 import {
   archivePath,
@@ -16,7 +15,7 @@ import {
   text,
   type XmlNode,
 } from "./documentPreviewXml";
-import { officeXmlDecoder } from "./officeArchive";
+import { type OfficeArchive, officeXmlDecoder } from "./officeArchive";
 import { externalUrl } from "./externalUrl";
 import { mediaFragment, mediaTime, ttmlCaptions } from "./epubMedia";
 import type { EpubLocation, EpubNarrationCue, EpubPage } from "./officePreviewProtocol";
@@ -463,7 +462,7 @@ function navLinkTitles(root: XmlNode, links: XmlNode[]) {
   };
 }
 
-async function readXmlText(archive: JSZip, path: string) {
+async function readXmlText(archive: OfficeArchive, path: string) {
   const bytes = await archive.file(path)?.async("uint8array");
   if (!bytes || bytes.length > 8 * 1024 * 1024) throw new PreviewError({ code: "xml-invalid" });
   try {
@@ -474,7 +473,7 @@ async function readXmlText(archive: JSZip, path: string) {
   }
 }
 
-async function readChapter(archive: JSZip, path: string, mime: string): Promise<XmlNode> {
+async function readChapter(archive: OfficeArchive, path: string, mime: string): Promise<XmlNode> {
   const source = await readXmlText(archive, path);
   if (mime !== "text/html") {
     try {
@@ -553,14 +552,14 @@ function supportsCondition(condition: string): { supports?: string; media: strin
   return { media: condition };
 }
 
-function archiveEntryPath(archive: JSZip, base: string, href: string) {
+function archiveEntryPath(archive: OfficeArchive, base: string, href: string) {
   const path = archivePath(base, href);
   if (path && archive.file(path)) return path;
   const literal = archivePath(base, href.replaceAll("%", "%25"));
   return literal && archive.file(literal) ? literal : null;
 }
 
-function localPath(archive: JSZip, base: string, href: string) {
+function localPath(archive: OfficeArchive, base: string, href: string) {
   // Nonbreaking spaces can belong to a filename. Only fall back to the
   // more permissive trim when the literal name is missing.
   return (
@@ -608,7 +607,7 @@ function toBase64(bytes: Uint8Array & { toBase64?: () => string }) {
 const idpfObfuscation = "http://www.idpf.org/2008/embedding";
 const adobeObfuscation = "http://ns.adobe.com/pdf/enc#RC";
 
-export async function openEpub(archive: JSZip) {
+export async function openEpub(archive: OfficeArchive) {
   if (archive.file("META-INF/license.lcpl")) throw new PreviewError({ code: "epub-drm" });
   const algorithms = new Map<string, string>();
   const encryption = await optionalXml("META-INF/encryption.xml");

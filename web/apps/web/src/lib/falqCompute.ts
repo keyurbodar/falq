@@ -33,13 +33,6 @@ interface FalqComputeExports {
     outPtr: number,
     outCap: number,
   ) => bigint;
-  readonly falq_mermaid_render_svg: (
-    srcPtr: number,
-    srcLen: number,
-    dark: number,
-    outPtr: number,
-    outCap: number,
-  ) => bigint;
   readonly falq_fuzzy_rank_batch: (
     needlePtr: number,
     needleLen: number,
@@ -288,20 +281,6 @@ export function bloodUnifiedDiff(
   );
   input.trim(ex);
   return patch;
-}
-
-/** `null` for anything but a valid flowchart, the one diagram type the module draws. */
-export function bloodRenderMermaidSvg(source: string, dark: boolean): string | null {
-  const ex = compute;
-  if (!ex) return null;
-  const [ptr, length] = writeInput(ex, [source]) as [number, number];
-  const svg = readText(
-    ex,
-    (outPtr, outCap) => ex.falq_mermaid_render_svg(ptr, length, dark ? 1 : 0, outPtr, outCap),
-    32_768,
-  );
-  input.trim(ex);
-  return svg;
 }
 
 /**

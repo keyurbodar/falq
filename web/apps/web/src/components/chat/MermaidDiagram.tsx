@@ -1,28 +1,13 @@
 import DOMPurify from "dompurify";
 import type { DiagramType, MathResolver } from "pele/lazy";
 import { T, useGT, Var } from "gt-react";
-import { type ReactNode, use, useMemo, useState } from "react";
+import { type ReactNode, use, useState } from "react";
 
 import { serializeCodeBlockToMarkdown } from "@t3tools/shared/markdownClipboard";
-import { useRenderedAppearance } from "../../hooks/useTheme";
-import { bloodRenderMermaidSvg, initFalqCompute } from "../../lib/falqCompute";
 import { Button } from "../ui/button";
 
 type Pele = typeof import("pele/lazy");
 type PeleLoad = { readonly status: "loaded"; readonly pele: Pele } | { readonly status: "failed" };
-
-// Held here because `use` needs the same promise on every render, even after a failed load.
-let bloodLoad: Promise<unknown> | null = null;
-
-/** Blood draws flowcharts; `null` leaves the other diagram types, math and errors to Pele. */
-function useFlowchartSvg(source: string): string | null {
-  const dark = useRenderedAppearance() === "dark";
-  use((bloodLoad ??= initFalqCompute()));
-  return useMemo(
-    () => (source.includes("$$") ? null : bloodRenderMermaidSvg(source, dark)),
-    [source, dark],
-  );
-}
 
 let coreLoad: Promise<PeleLoad> | null = null;
 // Each diagram type is its own chunk, so a chat with one flowchart loads only
@@ -59,42 +44,49 @@ function detectDiagramType(pele: Pele, source: string): DiagramType | null {
 
 let mathLoad: Promise<MathResolver | null> | null = null;
 
-// Pele has no typesetter, so $$...$$ labels go through the KaTeX the chat
-// already uses for math. It only loads for diagrams that contain math.
+function mathFenceMarkdown(tex: string): string {
+  let maxTicks = 2;
+  for (const match of tex.matchAll(/`+/g)) {
+    if (match[0].length > maxTicks) maxTicks = match[0].length;
+  }
+  const fence = "`".repeat(maxTicks + 1);
+  return `${fence}math\n${tex}\n${fence}\n`;
+}
+
+// Pele has no typesetter, so $$...$$ labels go through @pierre/words (the same
+// WASM math engine chat markdown already bundles), emitting pure SVG.
 function loadMath(): Promise<MathResolver | null> {
-  mathLoad ??= import("katex").then(
-    ({ default: katex }) => {
+  mathLoad ??= Promise.all([import("@pierre/words/core"), import("@pierre/words/wasm")]).then(
+    ([{ init: initWords, renderToHtml: wordsRenderToHtml }, { default: wordsWasm }]) => {
+      try {
+        initWords(new WebAssembly.Module(wordsWasm));
+      } catch {
+        // Already initialized by wordsHast or WebAssembly unavailable.
+      }
+      const decoder = new TextDecoder();
       const typeset = new Map<string, ReturnType<MathResolver>>();
-      let probe: HTMLDivElement | null = null;
       // Pele calls this on every layout, including resizes.
       return (tex, size) => {
         const key = `${size}:${tex}`;
         if (typeset.has(key)) return typeset.get(key);
         let markup: ReturnType<MathResolver> = null;
         try {
-          if (!probe) {
-            probe = document.createElement("div");
-            probe.style.cssText =
-              "position:absolute;left:-9999px;visibility:hidden;display:inline-block;white-space:nowrap";
-            document.body.append(probe);
-          }
-          probe.style.fontSize = `${size}px`;
-          probe.innerHTML = katex.renderToString(tex, {
-            displayMode: true,
-            output: "mathml",
-            throwOnError: true,
-            // No \href, \url, \htmlClass, or other commands that emit active HTML.
-            trust: false,
-            strict: "ignore",
-            maxSize: 20,
-            maxExpand: 1000,
-          });
-          const expression = probe.querySelector("math");
-          // The annotation repeats the TeX source; the sanitizer would keep its text.
-          expression?.querySelector("annotation")?.remove();
-          if (expression) {
-            const { width, height } = expression.getBoundingClientRect();
-            markup = { html: expression.outerHTML, width, height };
+          const html = decoder.decode(
+            wordsRenderToHtml(mathFenceMarkdown(tex), { math: true, escapeHtml: true }),
+          );
+          const match = /<svg\b[^>]*>[\s\S]*?<\/svg>/.exec(html);
+          if (match) {
+            const svg = match[0];
+            const widthEm = Number(/\bwidth="([\d.]+)em"/.exec(svg)?.[1]);
+            const heightEm = Number(/\bheight="([\d.]+)em"/.exec(svg)?.[1]);
+            if (
+              Number.isFinite(widthEm) &&
+              Number.isFinite(heightEm) &&
+              widthEm > 0 &&
+              heightEm > 0
+            ) {
+              markup = { svg, width: widthEm * size, height: heightEm * size };
+            }
           }
         } catch {
           // Unsupported TeX stays readable as its source.
@@ -107,65 +99,6 @@ function loadMath(): Promise<MathResolver | null> {
   );
   return mathLoad;
 }
-
-// MathML element types KaTeX emits, without annotation (the resolver removes it),
-// semantics (only a wrapper, so its content is kept), and mglyph (an image).
-const KATEX_MATHML_TAGS = new Set([
-  "math",
-  "menclose",
-  "mfrac",
-  "mi",
-  "mlabeledtr",
-  "mn",
-  "mo",
-  "mover",
-  "mpadded",
-  "mphantom",
-  "mroot",
-  "mrow",
-  "mspace",
-  "msqrt",
-  "mstyle",
-  "msub",
-  "msubsup",
-  "msup",
-  "mtable",
-  "mtd",
-  "mtext",
-  "mtr",
-  "munder",
-  "munderover",
-]);
-// Presentation attributes KaTeX sets on those elements. The profiles already
-// cover class, style, width, height, display, and xmlns.
-const KATEX_MATHML_ATTRIBUTES = new Set([
-  "accent",
-  "accentunder",
-  "columnalign",
-  "columnlines",
-  "columnspacing",
-  "depth",
-  "displaystyle",
-  "fence",
-  "largeop",
-  "linebreak",
-  "linethickness",
-  "lspace",
-  "mathbackground",
-  "mathcolor",
-  "mathsize",
-  "mathvariant",
-  "maxsize",
-  "minsize",
-  "notation",
-  "rowlines",
-  "rowspacing",
-  "rspace",
-  "scriptlevel",
-  "separator",
-  "stretchy",
-  "voffset",
-]);
 
 let purifier: ReturnType<typeof DOMPurify> | null = null;
 
@@ -181,25 +114,6 @@ function sanitizeDiagramSvg(svg: string): Node {
     RETURN_DOM_FRAGMENT: true,
   });
   return fragment ?? document.createDocumentFragment();
-}
-
-// Pele puts MathML labels in a <foreignObject> with an HTML <div> around them.
-function sanitizeMathDiagramSvg(svg: string): Node {
-  purifier ??= DOMPurify(window);
-  return (
-    purifier.sanitize(svg, {
-      // DOMPurify still only accepts <math> under an HTML parent and checks every
-      // MathML child's namespace.
-      ADD_TAGS: ["foreignObject", ...KATEX_MATHML_TAGS],
-      ADD_ATTR: (attribute, tagName) =>
-        KATEX_MATHML_TAGS.has(tagName) && KATEX_MATHML_ATTRIBUTES.has(attribute),
-      HTML_INTEGRATION_POINTS: { foreignobject: true },
-      FORBID_ATTR: ["href", "xlink:href", "src", "srcset"],
-      FORBID_TAGS: ["a", "img", "image", "script", "style"],
-      USE_PROFILES: { svg: true, svgFilters: true, html: true },
-      RETURN_DOM_FRAGMENT: true,
-    }) ?? document.createDocumentFragment()
-  );
 }
 
 // Pele colors diagrams through these, which a standalone image cannot inherit.
@@ -245,28 +159,6 @@ export function MermaidDiagram({
   source: string;
   onExpand: (imageUrl: string) => void;
 }) {
-  const trimmedSource = source.trim();
-  const flowchart = useFlowchartSvg(trimmedSource);
-  if (flowchart === null) return <PeleDiagram source={source} onExpand={onExpand} />;
-  return (
-    <DiagramFrame source={source} onExpand={onExpand}>
-      <span
-        ref={(container) => {
-          container?.replaceChildren(sanitizeDiagramSvg(flowchart));
-        }}
-        className="flex w-full justify-center"
-      />
-    </DiagramFrame>
-  );
-}
-
-function PeleDiagram({
-  source,
-  onExpand,
-}: {
-  source: string;
-  onExpand: (imageUrl: string) => void;
-}) {
   const gt = useGT();
   const [, setAttempt] = useState(0);
   const [renderError, setRenderError] = useState<string | null>(null);
@@ -285,7 +177,8 @@ function PeleDiagram({
       zoom: false,
       // Keep the author's direction; a wide diagram scales down to fit instead of turning vertical.
       autoDirection: false,
-      ...(math ? { math, sanitize: sanitizeMathDiagramSvg } : { sanitize: sanitizeDiagramSvg }),
+      ...(math ? { math } : {}),
+      sanitize: sanitizeDiagramSvg,
       onRender: () => setRenderError(null),
       onError: (error) =>
         setRenderError(

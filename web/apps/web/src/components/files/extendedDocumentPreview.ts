@@ -24,12 +24,11 @@ import {
   notebookStreamText,
 } from "@t3tools/shared/notebookOutput";
 import { decodeHTMLAttribute } from "entities";
-import type JSZip from "jszip";
 
 import { base64Bytes } from "../../lib/base64";
 import { type OfficeWorkerResult, type NotebookCell } from "./officePreviewProtocol";
 import { isPreviewError, PreviewError } from "./previewFailure";
-import { officeXmlDecoder } from "./officeArchive";
+import { type OfficeArchive, officeXmlDecoder } from "./officeArchive";
 import { isSignedNumberDisplay } from "./signedNumberDisplay";
 import {
   archivePath,
@@ -71,7 +70,7 @@ function htmlImagesFit(html: string) {
     if (!base64ImageFits(match[2]?.replaceAll(/[\t\n\f\r ]/g, "") ?? match[3]!)) return false;
   return true;
 }
-async function imageData(archive: JSZip, path: string | null): Promise<string> {
+async function imageData(archive: OfficeArchive, path: string | null): Promise<string> {
   if (!path) return "";
   const mime = (
     { png: "png", jpg: "jpeg", jpeg: "jpeg", gif: "gif", webp: "webp" } as Record<string, string>
@@ -198,7 +197,7 @@ function odfFieldHidden(field: XmlNode): boolean | undefined {
 }
 async function odfHtml(
   node: XmlNode,
-  archive: JSZip,
+  archive: OfficeArchive,
   listStyles: Map<string, XmlNode>,
   imageAlt = "",
   inRepeatedRow = false,
@@ -589,7 +588,7 @@ export type ParsedOdsWorkbook = {
 };
 
 export async function openDocument(
-  archive: JSZip,
+  archive: OfficeArchive,
   kind: "odt" | "ods" | "odp",
 ): Promise<Extract<OfficeWorkerResult, { type: "document" }> | ParsedOdsWorkbook> {
   markupBytes = 0;

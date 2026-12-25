@@ -1,5 +1,5 @@
 /// Compute kernels the web client calls through WebAssembly: a terminal grid with per-row dirty
-/// tracking, batched fuzzy ranking, unified diffs, Mermaid SVG and ANSI stripping.
+/// tracking, batched fuzzy ranking, and unified diffs.
 namespace falq_web_wasm
 
 pub const FALQ_WASM_ABI_VERSION: u32 = 2u32
@@ -104,28 +104,6 @@ pub fn falq_diff_unified(
     mut out: [u8],
 ) -> i64 {
     diff.abi_unified(file_a, file_b, old, new, hdr_a, hdr_b, context, flags, mut out)
-}
-
-@export("falq_mermaid_render_svg")
-pub fn falq_mermaid_render_svg(src: [u8], dark: u32, mut out: [u8]) -> i64 {
-    let text = try { std.text.from_utf8_slice(src)? } catch { std.Malformed { .. } => return FALQ_ERR_PARSE }
-    let style = if dark != 0u32 { mermaid.Style.dark() } else { mermaid.Style.light() }
-    let svg = try { mermaid.render_svg_bare(text, style)? } catch {
-        mermaid.Error.Empty => return FALQ_ERR_PARSE,
-        mermaid.Error.UnsupportedDiagram { .. } => return FALQ_ERR_PARSE,
-        mermaid.Error.Syntax { .. } => return FALQ_ERR_PARSE,
-        mermaid.Error.LimitExceeded { .. } => return FALQ_ERR_PARSE,
-    }
-    let bytes = std.bytes.of_str(svg)
-    write_bytes(bytes.view_of(), mut out)
-}
-
-@export("falq_ansi_strip")
-pub fn falq_ansi_strip(data: [u8], mut out: [u8]) -> i64 {
-    let pending: ansi.Pending = .None
-    let dst = std.bytes.Bytes.new()
-    ansi.strip_into(data, mut pending, .All, mut dst)
-    write_bytes(dst.view_of(), mut out)
 }
 
 /// The `top_k` best matches for `needle` among the NUL-separated items of `items`, best first.

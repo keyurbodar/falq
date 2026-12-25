@@ -527,8 +527,8 @@ priv const NOTE_STEERED: str = "note:steered"
 /// Cancels a thread's running turn and every queued one, and ends its processes with `grace_ms` to clean up, or without
 /// warning when that is 0. False when there was nothing to cancel.
 priv fn cancel_turns(fx: FalqRuntime, thread_id: str, grace_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
-    // Read first: a turn that is being cancelled is no longer the active one.
-    let active = fx.turns.active_turn(thread_id)
+    // Read first: a turn that is being cancelled is still running until its worker settles.
+    let active = fx.turns.running_turn(thread_id)
     let (running, dropped) = fx.turns.cancel_thread(thread_id)
     let now_ms = wall_ms()
     let updated = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
@@ -571,7 +571,7 @@ pub fn abort_from_user(fx: FalqRuntime, thread_id: str, hold_queue: bool) -> boo
 /// Ends a thread at once, for when it does not react to an abort: its turns are cancelled, and every process they or its
 /// kept agent started is killed without warning. False when there was nothing to end.
 pub fn force_stop_thread(fx: FalqRuntime, thread_id: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout, agent.AcpSessions } {
-    let active = fx.turns.active_turn(thread_id)
+    let active = fx.turns.running_turn(thread_id)
     let hit = abort_thread(fx, thread_id, 0u64)
     let warm = end_children(fx, warm_holder(thread_id), 0u64)
     close_kept_agents(fx, thread_id)

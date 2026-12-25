@@ -979,7 +979,7 @@ function toolItem(
     return { ...timing, type: "file_change", fileName: path.trim(), ...hashlineChange(part) };
   }
   if (EDIT_TOOLS.has(name) && path !== undefined && !failed) {
-    const patch = textArg(args, "patch");
+    const patch = textArg(args, "patch") ?? part.diffStr;
     const oldStr = textArg(args, "old_str", "old_string");
     const newStr = textArg(args, "new_str", "new_string", "content");
     return {

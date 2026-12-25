@@ -927,7 +927,8 @@ pub layer FalqOpsApiLive(
     fn exec_terminal(id: str, body: TerminalExecRequest) -> TerminalScreenReply {
         let typed = std.sync.Shared.with_mutex<agent.TerminalHubState, TerminalScreenReply>(terms, { mut st =>
             try {
-                let scr = st.exec_in(id, body.command, body.timeout_ms)?
+                // Write immediately under the hub lock; settled_screen waits outside the lock.
+                let scr = st.exec_in(id, body.command, 0u64)?
                 TerminalScreenReply { found: true, screen: scr }
             } catch {
                 agent.ToolError { tool: _, message } => TerminalScreenReply { found: false, error: message }

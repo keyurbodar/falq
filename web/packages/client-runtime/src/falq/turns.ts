@@ -53,6 +53,7 @@ export type FalqTurnPart =
       readonly callId: string;
       readonly name: string;
       readonly args: string;
+      readonly diffStr?: string;
       readonly output: string;
       readonly state: "running" | "completed" | "failed" | "cancelled";
       readonly atMs: number;
@@ -756,17 +757,20 @@ function applyItem(
     }
     case "thinking":
       return said("thinking");
-    case "tool_call":
+    case "tool_call": {
+      const diffStr = textIn(readMeta(item), "diff_str") ?? undefined;
       return add({
         kind: "tool",
         callId: item.call_id,
         name: item.name,
         args: item.content,
+        ...(diffStr === undefined ? {} : { diffStr }),
         output: "",
         state: "running",
         atMs,
         endedAtMs: null,
       });
+    }
     case "tool_result": {
       const index = turn.parts.findLastIndex(
         (part) => part.kind === "tool" && part.callId === item.call_id,

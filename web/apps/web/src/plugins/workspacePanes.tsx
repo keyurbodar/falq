@@ -4,18 +4,7 @@ import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { projectScriptCwd } from "@t3tools/shared/projectScripts";
 import { useAtomValue } from "@effect/atom-react";
 import { T } from "gt-react";
-import {
-  createContext,
-  lazy,
-  type ReactNode,
-  Suspense,
-  use,
-  useId,
-  useLayoutEffect,
-  useRef,
-  useState,
-  useSyncExternalStore,
-} from "react";
+import { createContext, lazy, type ReactNode, Suspense, use, useId, useRef, useState } from "react";
 
 import { BackgroundThreadContext } from "~/components/chat/backgroundThread";
 import type { ChatComposerHandle } from "~/components/chat/ChatComposer";
@@ -33,44 +22,13 @@ import type { ThreadRouteTarget } from "~/threadRoutes";
 
 import { publicTargetId, resolvePublicThreadId, threadSummary } from "./hostModels";
 import { useTokenExtended } from "./hostOutlets";
+import { CommandScope } from "./keybindings";
 import { PluginRouteOutlet, TokenOutlet } from "./outlets";
-import { createPaneRenderers, usePaneThreadId } from "./paneScope";
+import { createPaneRenderers, markPaneUsed, usePaneThreadId, useRegisterPane } from "./paneScope";
 import { useOpenPublicThread } from "./shellOutlets";
 
 const DiffPanel = lazy(() => import("~/components/DiffPanel"));
 const FilePreviewPanel = lazy(() => import("~/components/files/FilePreviewPanel"));
-
-// One pane at a time has the keyboard: thread shortcuts, pastes and menu actions go to the pane
-// used last. Until one is used, that is the pane of the thread in the address.
-
-interface PaneRecord {
-  readonly id: string;
-  readonly followsRoute: boolean;
-}
-
-let panes: readonly PaneRecord[] = [];
-let usedPane: string | null = null;
-const paneListeners = new Set<() => void>();
-
-function notifyPanes(): void {
-  for (const listener of Array.from(paneListeners)) listener();
-}
-
-function subscribePanes(listener: () => void): () => void {
-  paneListeners.add(listener);
-  return () => void paneListeners.delete(listener);
-}
-
-function frontPane(): string | null {
-  const used = panes.find(({ id }) => id === usedPane);
-  return (used ?? panes.find(({ followsRoute }) => followsRoute) ?? panes[0])?.id ?? null;
-}
-
-function markPaneUsed(id: string): void {
-  if (usedPane === id) return;
-  usedPane = id;
-  notifyPanes();
-}
 
 function PaneNotice({ children }: { readonly children: ReactNode }) {
   return (
@@ -89,15 +47,7 @@ function ThreadPane({ threadId }: { readonly threadId: string }) {
   const followsRoute = publicTargetId(routeTarget) === threadId;
   const appComposer = useComposerHandleContext();
   const ownComposer = useRef<ChatComposerHandle | null>(null);
-  const front = useSyncExternalStore(subscribePanes, frontPane) === id;
-  useLayoutEffect(() => {
-    panes = [...panes, { id, followsRoute }];
-    notifyPanes();
-    return () => {
-      panes = panes.filter((pane) => pane.id !== id);
-      notifyPanes();
-    };
-  }, [id, followsRoute]);
+  const front = useRegisterPane(id, threadId, followsRoute);
   const target = followsRoute ? routeTarget : resolvePublicThreadId(threadId);
   if (target === null) {
     return (
@@ -116,7 +66,10 @@ function ThreadPane({ threadId }: { readonly threadId: string }) {
     >
       <BackgroundThreadContext value={!front}>
         <ComposerHandleContext value={front && appComposer ? appComposer : ownComposer}>
-          <ThreadRouteView target={target} />
+          {/* Gives commands run by key in this pane the pane's thread. */}
+          <CommandScope focus="thread">
+            <ThreadRouteView target={target} />
+          </CommandScope>
         </ComposerHandleContext>
       </BackgroundThreadContext>
     </div>

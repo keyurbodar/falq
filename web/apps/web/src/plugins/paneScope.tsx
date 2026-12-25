@@ -1,4 +1,16 @@
-import { createContext, type ReactNode, use, useId, useMemo } from "react";
+import {
+  createContext,
+  type ReactNode,
+  use,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useSyncExternalStore,
+} from "react";
+
+import { useThreadRouteTarget } from "~/hooks/useThreadRouteTarget";
+
+import { publicTargetId } from "./hostModels";
 
 export interface ThreadPaneScopeValue {
   readonly threadId: string;
@@ -54,4 +66,58 @@ export function createPaneRenderers(views: PaneRenderers): PaneRenderers {
       </ThreadPaneScope>
     ),
   };
+}
+
+// One pane at a time has the keyboard: thread shortcuts, pastes and menu actions go to the pane
+// used last. Until one is used, that is the pane of the thread in the address.
+
+interface PaneRecord {
+  readonly id: string;
+  readonly threadId: string;
+  readonly followsRoute: boolean;
+}
+
+let panes: readonly PaneRecord[] = [];
+let usedPane: string | null = null;
+const paneListeners = new Set<() => void>();
+
+function notifyPanes(): void {
+  for (const listener of Array.from(paneListeners)) listener();
+}
+
+function subscribePanes(listener: () => void): () => void {
+  paneListeners.add(listener);
+  return () => void paneListeners.delete(listener);
+}
+
+function frontPane(): PaneRecord | null {
+  const used = panes.find(({ id }) => id === usedPane);
+  return used ?? panes.find(({ followsRoute }) => followsRoute) ?? panes[0] ?? null;
+}
+
+export function markPaneUsed(id: string): void {
+  if (usedPane === id) return;
+  usedPane = id;
+  notifyPanes();
+}
+
+/** Lists a mounted chat pane, and says whether it is the one in front. */
+export function useRegisterPane(id: string, threadId: string, followsRoute: boolean): boolean {
+  useLayoutEffect(() => {
+    const pane: PaneRecord = { id, threadId, followsRoute };
+    panes = [...panes, pane];
+    notifyPanes();
+    return () => {
+      panes = panes.filter((other) => other !== pane);
+      notifyPanes();
+    };
+  }, [id, threadId, followsRoute]);
+  return useSyncExternalStore(subscribePanes, () => frontPane()?.id) === id;
+}
+
+/** The thread the user works in: the front pane's while the workspace is tiled, else the route's. */
+export function useActiveThreadId(): string | null {
+  const routeThreadId = publicTargetId(useThreadRouteTarget());
+  const paneThreadId = useSyncExternalStore(subscribePanes, () => frontPane()?.threadId ?? null);
+  return paneThreadId ?? routeThreadId;
 }

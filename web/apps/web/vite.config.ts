@@ -355,6 +355,8 @@ export default defineConfig(({ command, mode }) => {
         : {
             proxy: {
               "^/api(?:/|$)": { target: falqApiUrl, changeOrigin: false, ws: true },
+              // Extensions' bundles and stylesheets, which the page loads by address.
+              "^/extensions/ui(?:/|$)": { target: falqApiUrl, changeOrigin: false },
               "^/ws(?:/|\\?|$)": { target: falqApiUrl, changeOrigin: false, ws: true },
             },
           }),

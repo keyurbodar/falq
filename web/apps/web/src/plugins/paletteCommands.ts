@@ -1,9 +1,7 @@
 import { isReservedCommandId } from "@falq/sdk";
 import { use, useSyncExternalStore } from "react";
 
-import { useThreadRouteTarget } from "~/hooks/useThreadRouteTarget";
-
-import { publicTargetId } from "./hostModels";
+import { useActiveThreadId } from "./paneScope";
 import type { PluginCommand } from "./registry";
 import { PluginRuntimeContext } from "./runtimeContext";
 
@@ -21,7 +19,7 @@ const neverChanges = () => () => {};
 /** Extensions' commands for the palette. Ids the app keeps for itself never come from one. */
 export function useExtensionPaletteCommands(): readonly ExtensionPaletteCommand[] {
   const runtime = use(PluginRuntimeContext);
-  const threadId = publicTargetId(useThreadRouteTarget());
+  const threadId = useActiveThreadId();
   const commands = useSyncExternalStore(
     runtime?.registry.subscribe ?? neverChanges,
     () => runtime?.registry.getCommands() ?? NO_COMMANDS,

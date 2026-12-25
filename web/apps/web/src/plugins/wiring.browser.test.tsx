@@ -1,10 +1,4 @@
-import {
-  type FalqPluginSdk,
-  Slots,
-  type TokenComponentProps,
-  Tokens,
-  type WorkspaceLayoutProps,
-} from "@falq/sdk";
+import { Slots, type TokenComponentProps, Tokens, type WorkspaceLayoutProps } from "@falq/sdk";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import type * as Context from "effect/Context";
@@ -20,17 +14,14 @@ import {
   ENVIRONMENT_ID,
   type FakeDriver,
   type FakeThread,
-  installFakeEnvironment,
   threadWithHistory,
 } from "../../test/fakeEnvironment";
 import { openApp } from "../../test/openApp";
 import { act } from "../../test/render";
+import { CommandScope } from "./keybindings";
 import { setAppPluginRuntimeForTests, setExtensionsSettled } from "./appRuntime";
-import type { ExtensionErrorReport } from "./crashGuard";
-import { emitExtensionEvent } from "./extensionEvents";
-import { createPluginRuntime } from "./runtime";
 import { requestSealedDecision } from "./sealedHosts";
-import { ALL_CAPS } from "./testing";
+import { serveExtensions, type Setup } from "./serveExtensions";
 
 // The socket is the only fake layer, and the server's extension list.
 vi.mock("../../../../packages/client-runtime/src/connection/driver.ts", async (importOriginal) => {
@@ -42,74 +33,12 @@ vi.mock("../../../../packages/client-runtime/src/connection/driver.ts", async (i
   return { ...actual, layer: Layer.succeed(actual.ConnectionDriver, fakeDriver) };
 });
 
-type Setup = (sdk: FalqPluginSdk) => void;
-
 const path = (thread: string) => `/${ENVIRONMENT_ID}/${thread}`;
 const thread = (id: string) => page.elementLocator(paneOf(id));
 function paneOf(id: string): Element {
   const pane = document.querySelector(`[data-thread-pane="${id}"]`);
   if (!pane) throw new Error(`No pane shows ${id}`);
   return pane;
-}
-
-/** Serves `extensions` the way the server does, to the app's own loader. */
-function serveExtensions(
-  initial: Readonly<Record<string, Setup>>,
-  { safeMode = false, shown }: { readonly safeMode?: boolean; readonly shown?: FakeThread } = {},
-) {
-  let extensions = initial;
-  let version = 1;
-  const asked: string[] = [];
-  const imported: string[] = [];
-  const reports: ExtensionErrorReport[] = [];
-  const environment = installFakeEnvironment([
-    ...(shown ? [shown] : []),
-    threadWithHistory("alpha", 2),
-    threadWithHistory("beta", 2),
-  ]);
-  const serveRest = globalThis.fetch;
-  globalThis.fetch = async (input, init) => {
-    const { pathname } = new URL(
-      input instanceof Request ? input.url : String(input),
-      window.location.href,
-    );
-    if (pathname !== "/api/v1/extensions") return serveRest(input, init);
-    asked.push(pathname);
-    return Response.json({
-      extensions: Object.keys(extensions).map((id) => ({
-        id,
-        enabled: true,
-        bundle_hash: `h${version}`,
-        lifecycle_state: "active",
-        caps: ALL_CAPS,
-      })),
-    });
-  };
-  setExtensionsSettled(false);
-  const runtime = createPluginRuntime({
-    safeMode,
-    sendErrorReport: async (report) => void reports.push(report),
-    importModule: async (url) => {
-      imported.push(url);
-      const setup = extensions[url.split("/")[3] ?? ""];
-      if (!setup) throw new Error(`Nothing is served at ${url}`);
-      return { default: (sdk: FalqPluginSdk) => void setup(sdk) };
-    },
-  });
-  setAppPluginRuntimeForTests(runtime);
-  return {
-    runtime,
-    asked,
-    imported,
-    reports,
-    /** Swaps what the server serves and says so over the socket. */
-    reload: (next: Readonly<Record<string, Setup>>) => {
-      extensions = next;
-      version += 1;
-      emitExtensionEvent({ name: "extensions_reloaded", data: null });
-    },
-    [Symbol.dispose]: () => environment[Symbol.dispose](),
-  };
 }
 
 // Wide enough for the sidebar beside the chat; on a phone the composer rests collapsed.
@@ -462,4 +391,118 @@ it("no extension can cover or replace a security prompt", async () => {
   await userEvent.keyboard("{Escape}");
   await expect.poll(prompt).toBeNull();
   expect(await decision).toMatchObject({ requestId: "r1", action: "deny" });
+});
+
+const typeOutsideFields = async (keys: string) => {
+  await act(async () => (document.activeElement as HTMLElement | null)?.blur());
+  await userEvent.keyboard(keys);
+};
+
+it("a chord for the chat runs there, and neither in a terminal nor on another page", async () => {
+  const ran = vi.fn();
+  using server = serveExtensions({
+    keys: (sdk) => {
+      sdk.registerCommand({ id: "diff", title: "Diff", run: ({ threadId }) => ran(threadId) });
+      sdk.registerKeybinding({ keys: "g d", command: "diff", when: "view:chat" });
+      sdk.registerPage("/p/other", () => <h1>Other</h1>);
+      sdk.registerSlot(Slots.HeaderActions, () => (
+        <CommandScope keeps="control-keys">
+          <textarea aria-label="shell" />
+        </CommandScope>
+      ));
+    },
+  });
+  await using app = await openApp(path("alpha"));
+  await expect.element(page.getByLabelText("shell")).toBeInTheDocument();
+  await typeOutsideFields("gd");
+  expect(ran.mock.calls).toEqual([["alpha"]]);
+
+  await userEvent.click(page.getByLabelText("shell"));
+  await userEvent.keyboard("gd");
+  await expect.element(page.getByLabelText("shell")).toHaveValue("gd");
+  expect(ran).toHaveBeenCalledTimes(1);
+
+  await act(async () => app.router.history.push("/p/other"));
+  await expect.element(page.getByRole("heading", { name: "Other" })).toBeVisible();
+  await typeOutsideFields("gd");
+  expect(ran).toHaveBeenCalledTimes(1);
+  expect(server.reports).toEqual([]);
+});
+
+it("the user's pins and keys from the server's list apply, and core commands move the app", async () => {
+  const title =
+    (label: string): Setup =>
+    (sdk) => {
+      sdk.replace(Tokens.StatusBar, () => <p>{label}</p>);
+      sdk.registerCommand({ id: "go", title: "Go", run: () => {} });
+      sdk.registerKeybinding({ keys: "g x", command: "go" });
+    };
+  using _server = serveExtensions(
+    { first: title("bar one"), second: title("bar two") },
+    {
+      user: {
+        token_pins: { "shell.statusBar": "second" },
+        keybindings: { "g x": "core:palette.open", "g n": "core:thread.next", "g ??? ": "" },
+      },
+    },
+  );
+  await using app = await openApp(path("alpha"));
+  await expect.element(page.getByText("bar two")).toBeVisible();
+  expect(page.getByText("bar one").query()).toBeNull();
+
+  await typeOutsideFields("gn");
+  await expect.poll(() => app.router.state.location.pathname).toBe(path("beta"));
+  await typeOutsideFields("gx");
+  await expect.element(page.getByTestId("command-palette")).toBeVisible();
+});
+
+it("the thread extensions and commands see is that of the tiled pane in use", async () => {
+  await page.viewport(1600, 900);
+  const ran = vi.fn();
+  using server = serveExtensions({
+    tiles: (sdk) => {
+      sdk.replace(Tokens.WorkspaceLayout, Tiles);
+      sdk.registerSlot(Slots.StatusBarLeft, ({ threadId }) => <i>{`status ${threadId}`}</i>);
+      sdk.registerSlot(Slots.StatusBarRight, () => <i>{`topic ${sdk.use("activeThreadId")}`}</i>);
+      sdk.registerCommand({ id: "greet", title: "Greet the pane", run: (c) => ran(c.threadId) });
+    },
+  });
+  await using _app = await openApp(path("alpha"));
+  await expect.element(page.getByText("status alpha")).toBeVisible();
+  await userEvent.click(thread("beta").getByTestId("composer-editor"));
+  await expect.element(page.getByText("status beta")).toBeVisible();
+  await expect.element(page.getByText("topic beta")).toBeVisible();
+  await userEvent.keyboard("{ControlOrMeta>}k{/ControlOrMeta}");
+  await userEvent.keyboard("greet the");
+  await userEvent.click(page.getByTestId("command-palette").getByText("Greet the pane"));
+  await expect.poll(() => ran.mock.calls).toEqual([["beta"]]);
+  expect(server.reports).toEqual([]);
+});
+
+it("an extension draws markdown and code as the app does, and swaps the app's icons", async () => {
+  using server = serveExtensions({
+    kit: (sdk) => {
+      const { Code, Markdown } = sdk.ui;
+      sdk.registerPage("/p/ui", () => (
+        <main>
+          <Markdown text={"# Notes\n\nSome **bold** text"} />
+          <Code code="const answer = 42;" language="ts" />
+        </main>
+      ));
+      sdk.replace(Tokens.Icon, ({ name, className }) => (
+        <svg data-testid={`icon-${name}`} className={className} />
+      ));
+    },
+  });
+  await using _app = await openApp("/p/ui");
+  await expect.element(page.getByRole("heading", { name: "Notes" })).toBeVisible();
+  await expect.element(page.getByText("bold", { exact: true })).toBeVisible();
+  await expect
+    .poll(() => document.querySelectorAll(".chat-markdown-shiki span[style]").length)
+    .toBeGreaterThan(1);
+  expect(document.querySelector(".chat-markdown-shiki")?.textContent).toContain(
+    "const answer = 42;",
+  );
+  await expect.element(page.getByTestId("icon-filter").first()).toBeInTheDocument();
+  expect(server.reports).toEqual([]);
 });

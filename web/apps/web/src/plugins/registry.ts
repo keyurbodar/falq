@@ -631,11 +631,6 @@ export class PluginRegistry {
     return `${hash}:${this.#retryNonces.get(extId) ?? 0}`;
   }
 
-  /** How many times the extension was applied. */
-  getApplyEpoch(extId: string): number {
-    return this.#epochs.get(extId) ?? 0;
-  }
-
   *#active(): Generator<ExtensionRecord> {
     for (const [extId, record] of this.#records) {
       if (!this.#quarantined.has(extId)) yield record;
@@ -956,11 +951,4 @@ export function computeTopoOrder(nodes: readonly TopoNode[]): TopoResult {
   const cyclic = Array.from(pending.keys());
   for (const id of cyclic) order.set(id, order.size);
   return { order, missing, cyclic };
-}
-
-/** The key a file's viewer is looked up by: its extension, lower-case and without the dot. */
-export function fileViewerKey(path: string): string {
-  const name = path.slice(path.lastIndexOf("/") + 1);
-  const dot = name.lastIndexOf(".");
-  return dot < 0 ? WILDCARD_KEY : name.slice(dot + 1).toLowerCase() || WILDCARD_KEY;
 }

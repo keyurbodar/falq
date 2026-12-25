@@ -1,4 +1,5 @@
 import {
+  type FalqPluginSdk,
   Slots,
   StatusBarItem,
   type ThreadSummary,
@@ -11,7 +12,7 @@ import { Component, type ReactNode, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { act, render } from "../../test/render";
-import { PluginRouteOutlet, RemountAtApplies, SlotOutlet, TokenOutlet } from "./outlets";
+import { PluginRouteOutlet, SlotOutlet, TokenOutlet } from "./outlets";
 import { createPaneRenderers, usePaneScope, usePaneThreadId } from "./paneScope";
 import { PortalOutlet, TitleOutlet } from "./portals";
 import { type PluginRuntime, PluginRuntimeProvider } from "./runtime";
@@ -24,6 +25,9 @@ afterEach(() => void vi.restoreAllMocks());
 const withRuntime = (runtime: PluginRuntime, children: ReactNode) => (
   <PluginRuntimeProvider runtime={runtime}>{children}</PluginRuntimeProvider>
 );
+const SlotA = () => <Counter name="slot a" />;
+const SlotB = () => <Counter name="slot b" />;
+const PageA = () => <Counter name="page a" />;
 const header = <TokenOutlet token={Tokens.Header} props={headerProps} builtIn={BuiltInHeader} />;
 
 describe("TokenOutlet", () => {
@@ -229,26 +233,23 @@ describe("quarantine and recovery", () => {
     expect(screen.container.querySelectorAll("i")).toHaveLength(3);
   });
 
-  it("starts host-drawn parts of an extension afresh when it is applied again", async () => {
+  it("starts an extension's slots and pages afresh when it is applied again, and no other's", async () => {
     const { runtime, load } = createTestRuntime();
-    await load("a", () => {});
-    await using screen = await render(
-      withRuntime(
-        runtime,
-        <>
-          <RemountAtApplies extId="a">
-            <Counter name="a" />
-          </RemountAtApplies>
-          <RemountAtApplies extId="b">
-            <Counter name="b" />
-          </RemountAtApplies>
-        </>,
-      ),
-    );
-    for (const name of ["a", "b"]) await screen.getByText(`${name} 0`).click();
-    await act(() => load("a", () => {}, { hash: "h2" }));
-    await expect.element(screen.getByText("a 0")).toBeInTheDocument();
-    await expect.element(screen.getByText("b 1")).toBeInTheDocument();
+    const fill =
+      (name: string) =>
+      (sdk: FalqPluginSdk): void => {
+        // The same component each time, so only its key can remount it.
+        sdk.registerSlot(Slots.Overlays, name === "a" ? SlotA : SlotB);
+        if (name === "a") sdk.registerPage("/p/a", PageA);
+      };
+    await load("a", fill("a"));
+    await load("b", fill("b"));
+    await using screen = await render(withRuntime(runtime, <PluginRouteOutlet path="/p/a" />));
+    for (const name of ["slot a", "slot b", "page a"]) await screen.getByText(`${name} 0`).click();
+    await act(() => load("a", fill("a"), { priority: 1 }));
+    await expect.element(screen.getByText("slot a 0")).toBeInTheDocument();
+    await expect.element(screen.getByText("page a 0")).toBeInTheDocument();
+    await expect.element(screen.getByText("slot b 1")).toBeInTheDocument();
   });
 
   it("does not retry a crashed layer because its parent rendered again", async () => {

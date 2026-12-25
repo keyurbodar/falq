@@ -61,7 +61,8 @@ import {
   ShellAppOutlet,
   usePluginChrome,
 } from "../plugins/hostShell";
-import { SealedSecurityDialogHost, TopLayerDialogs } from "../plugins/sealedHosts";
+import { SealedSecurityDialogHost } from "../plugins/sealedHosts";
+import { SealedThreadPrompts } from "../plugins/sealedPrompts";
 
 export const Route = createRootRoute({
   beforeLoad: async () => {
@@ -148,11 +149,11 @@ function RootRouteBranch() {
     <>
       <ReopenClosedViewShortcut />
       {/* Each of these draws in the window the user works in when it opens: see DialogWindow. */}
-      <TopLayerDialogs>
-        <ConfirmDialogHost />
-        <WorktreeLayoutApprovalDialogHost />
-      </TopLayerDialogs>
+      <ConfirmDialogHost />
+      <WorktreeLayoutApprovalDialogHost />
+      {/* While extensions run, these ask what the chat and the dialogs above otherwise would. */}
       <SealedSecurityDialogHost />
+      <SealedThreadPrompts />
       <CustomSnoozeDialogHost />
       <ThreadGroupDialogHost />
       <ThreadHandoffDialogHost />

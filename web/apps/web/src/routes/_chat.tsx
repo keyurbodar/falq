@@ -5,6 +5,7 @@ import { GlobalVoiceInputIndicator } from "../components/chat/GlobalVoiceInputIn
 import { resolveThreadRouteTarget } from "../threadRoutes";
 import { retainThreadFindForRoute } from "../components/chat/threadFindStore";
 import { ThreadLinkPrompt } from "../components/promptLinks/ThreadLinkPrompt";
+import { CommandScope } from "../plugins/keybindings";
 import { WorkspaceLayoutOutlet } from "../plugins/workspacePanes";
 import { useThreadRouteTarget } from "../hooks/useThreadRouteTarget";
 
@@ -12,13 +13,13 @@ function ChatRouteLayout() {
   // Render both routes here so draft promotion keeps the same ChatView mounted.
   const target = useThreadRouteTarget();
   return (
-    <>
+    <CommandScope view="chat">
       {target?.kind === "server" ? <ThreadLinkPrompt threadRef={target.threadRef} /> : null}
       <WorkspaceLayoutOutlet>
         {target ? <ThreadRouteView target={target} /> : <Outlet />}
       </WorkspaceLayoutOutlet>
       <GlobalVoiceInputIndicator />
-    </>
+    </CommandScope>
   );
 }
 

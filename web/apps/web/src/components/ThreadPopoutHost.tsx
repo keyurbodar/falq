@@ -14,7 +14,8 @@ import { OwnerWindowContext } from "../lib/ownerWindow";
 import { moveWorkspaceFocus, startWorkspaceFocusIn } from "../lib/workspaceFocus";
 import { usePanelAnimationSettings } from "../panelAnimations";
 import { appPluginRuntime } from "../plugins/appRuntime";
-import { TopLayerDialogs } from "../plugins/sealedHosts";
+import { SealedSecurityDialogHost } from "../plugins/sealedHosts";
+import { SealedThreadPrompts } from "../plugins/sealedPrompts";
 import type { AppRouter } from "../router";
 import {
   type CommandHandlers,
@@ -167,9 +168,9 @@ function ThreadPopoutWindow({ popout }: { readonly popout: ThreadPopout }) {
       <RouterContextProvider router={popoutRouter}>
         <OwnerWindowContext value={popout.window}>
           <PortalContainerContext value={popout.popups}>
-            <TopLayerDialogs>
-              <ConfirmDialogHost />
-            </TopLayerDialogs>
+            <ConfirmDialogHost />
+            <SealedSecurityDialogHost />
+            <SealedThreadPrompts />
             <SharedTooltipProvider>
               <ComposerHandleContext value={composerRef}>
                 <ChatView

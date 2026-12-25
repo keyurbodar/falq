@@ -95,6 +95,20 @@ export interface TooltipProps {
   readonly children: ReactElement;
 }
 
+export interface MarkdownProps {
+  readonly text: string;
+  /** Keeps single line breaks, as chat messages do. */
+  readonly lineBreaks?: boolean;
+  readonly className?: string;
+}
+
+export interface CodeProps {
+  readonly code: string;
+  /** A fence language, such as `ts`. Leave out for plain text. */
+  readonly language?: string;
+  readonly className?: string;
+}
+
 /** Falq's own components, so that an extension looks and behaves like the app around it. */
 export interface FalqUi {
   readonly Button: ComponentType<ButtonProps>;
@@ -103,6 +117,10 @@ export interface FalqUi {
   readonly Dialog: ComponentType<DialogProps>;
   readonly Popover: ComponentType<PopoverProps>;
   readonly Tooltip: ComponentType<TooltipProps>;
+  /** Markdown as the chat draws it, code blocks included. */
+  readonly Markdown: ComponentType<MarkdownProps>;
+  /** Highlighted code, without the frame and buttons of a chat's code block. */
+  readonly Code: ComponentType<CodeProps>;
   readonly Portal: ComponentType<PortalProps>;
   readonly useAnchoredPosition: (
     anchor: RefObject<Element | null>,

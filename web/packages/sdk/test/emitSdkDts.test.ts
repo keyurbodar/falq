@@ -22,12 +22,14 @@ export default definePlugin((sdk) => {
   sdk.registerToolCard("bash", ({ outputText }) => <pre>{outputText}</pre>);
   sdk.registerSlot(Slots.StatusBarRight, ({ threadId }) => <span>{threadId}</span>, { order: 10 });
   sdk.registerCommand({ id: "open", title: "Open", run: async () => sdk.rpc<{ ok: boolean }>("open", { a: 1 }) });
-  const { Badge, Button, Dialog, Popover, Tabs, Tooltip } = sdk.ui;
+  const { Badge, Button, Code, Dialog, Markdown, Popover, Tabs, Tooltip } = sdk.ui;
   sdk.registerPage("/p/ui", () => (
     <Dialog open onOpenChange={(open) => void open} title="Demo" footer={<Button size="sm">OK</Button>}>
       <Tabs tabs={[{ id: "a", title: "A", content: <Badge variant="info">1</Badge> }]} />
       <Popover trigger={<Button variant="ghost" aria-label="More" />} side="top">Hi</Popover>
       <Tooltip content="Help"><span>?</span></Tooltip>
+      <Markdown text="**hi**" lineBreaks />
+      <Code code="const a = 1;" language="ts" />
     </Dialog>
   ));
   const slot = sdk.pageSlot("count", 0);
@@ -103,7 +105,17 @@ describe("sdk.d.ts", () => {
 
   it("declares sdk.ui", () => {
     expect(source).toMatch(/readonly ui: FalqUi;/);
-    for (const name of ["Button", "Badge", "Tabs", "Dialog", "Popover", "Tooltip", "Portal"]) {
+    for (const name of [
+      "Button",
+      "Badge",
+      "Tabs",
+      "Dialog",
+      "Popover",
+      "Tooltip",
+      "Markdown",
+      "Code",
+      "Portal",
+    ]) {
       expect(source).toMatch(new RegExp(`readonly ${name}: ComponentType<${name}Props>;`));
     }
   });

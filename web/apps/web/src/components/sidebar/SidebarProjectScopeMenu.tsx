@@ -4,6 +4,7 @@ import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { EnvironmentMachineKind } from "@t3tools/contracts/environment";
 import type { ResolvedKeybindingsConfig } from "@t3tools/contracts/keybindings";
 import { part, plural, T, useGT } from "gt-react";
+import { IconOutlet } from "~/plugins/iconOutlet";
 import { CheckIcon, FolderIcon, FolderPlusIcon, ListFilterIcon } from "lucide-react";
 import { type ReactNode, type RefObject, useReducer, useState } from "react";
 
@@ -280,7 +281,7 @@ export function SidebarProjectScopeMenu({
             />
           </span>
         ) : (
-          <ListFilterIcon className="size-4" />
+          <IconOutlet name="filter" icon={ListFilterIcon} className="size-4" />
         )}
         {filtered ? (
           <span

@@ -1,6 +1,7 @@
 import type { ExtensionCapability } from "@falq/sdk";
 
 import { onExtensionEvent } from "./extensionEvents";
+import { type KeybindingRule, parseUserKeybindings } from "./keybindingEngine";
 import type { UiExtensionDescriptor } from "./loader";
 import type { PluginRuntime } from "./runtime";
 import { applyTheme, type FalqTheme, parseThemeFile } from "./themes";
@@ -35,9 +36,40 @@ function readCaps(value: unknown): readonly ExtensionCapability[] {
 export interface ExtensionListing {
   readonly extensions: readonly UiExtensionDescriptor[];
   readonly theme: FalqTheme | null;
+  /** `[ui.tokens]`: the extension the user picked for a surface. */
+  readonly tokenPins: Readonly<Record<string, string>>;
+  /** `[ui.keybindings]`: the user's own keys. */
+  readonly keybindings: readonly KeybindingRule[];
 }
 
-export const EMPTY_LISTING: ExtensionListing = { extensions: [], theme: null };
+export const EMPTY_LISTING: ExtensionListing = {
+  extensions: [],
+  theme: null,
+  tokenPins: {},
+  keybindings: [],
+};
+
+function readTokenPins(value: unknown): Readonly<Record<string, string>> {
+  if (!isRecord(value)) return {};
+  return Object.fromEntries(
+    Object.entries(value).filter(
+      (entry): entry is [string, string] => typeof entry[1] === "string" && entry[1] !== "",
+    ),
+  );
+}
+
+/** One key at a time, so a line that cannot be read costs only itself. */
+function readKeybindings(value: unknown): readonly KeybindingRule[] {
+  if (!isRecord(value)) return [];
+  return Object.entries(value).flatMap(([keys, target]) => {
+    try {
+      return parseUserKeybindings({ [keys]: target });
+    } catch (error) {
+      console.warn(`The keybinding "${keys}" could not be used:`, error);
+      return [];
+    }
+  });
+}
 
 /**
  * Reads `GET /api/v1/extensions`. Entries that are off, quarantined, without a UI bundle or
@@ -45,7 +77,13 @@ export const EMPTY_LISTING: ExtensionListing = { extensions: [], theme: null };
  */
 export function readExtensionListing(body: unknown): ExtensionListing {
   const entries = Array.isArray(body) ? body : isRecord(body) ? body.extensions : null;
-  if (!Array.isArray(entries)) return EMPTY_LISTING;
+  const user = isRecord(body)
+    ? {
+        tokenPins: readTokenPins(body.token_pins),
+        keybindings: readKeybindings(body.keybindings),
+      }
+    : { tokenPins: {}, keybindings: [] };
+  if (!Array.isArray(entries)) return { ...EMPTY_LISTING, ...user };
   const extensions: UiExtensionDescriptor[] = [];
   let theme: { readonly priority: number; readonly theme: FalqTheme } | null = null;
   for (const entry of entries as readonly unknown[]) {
@@ -80,7 +118,7 @@ export function readExtensionListing(body: unknown): ExtensionListing {
       ...(priority === undefined ? {} : { priority }),
     });
   }
-  return { extensions, theme: theme?.theme ?? null };
+  return { extensions, theme: theme?.theme ?? null, ...user };
 }
 
 export interface ExtensionSyncOptions {
@@ -108,6 +146,8 @@ export function startExtensionSync({
   }
   let stopped = false;
   let applied = "";
+  let pins = "{}";
+  let keys = "[]";
   let themed = false;
   let signedIn = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -165,6 +205,13 @@ export function startExtensionSync({
         applied = fingerprint;
         if (listing.theme !== null || themed) applyTheme(listing.theme);
         themed = listing.theme !== null;
+        // Before the extensions, so a surface is never drawn by one the user did not pick.
+        const nextPins = JSON.stringify(listing.tokenPins);
+        if (nextPins !== pins) runtime.registry.setTokenPins(listing.tokenPins);
+        pins = nextPins;
+        const nextKeys = JSON.stringify(listing.keybindings);
+        if (nextKeys !== keys) runtime.keybindings.manager.setUserOverrides(listing.keybindings);
+        keys = nextKeys;
         await runtime.loader.apply(listing.extensions);
       }
     }

@@ -1,5 +1,6 @@
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
+import { readAppPath, runCoreCommand, setCoreRouter } from "./coreCommands";
 import { readExtensionEvent } from "./extensionEvents";
 import { EMPTY_LISTING, readExtensionListing } from "./extensionSync";
 
@@ -56,6 +57,54 @@ describe("readExtensionListing", () => {
 
   it.each([null, 3, "x", {}, { extensions: "no" }])("reads %j as no extensions", (body) => {
     expect(readExtensionListing(body)).toEqual(EMPTY_LISTING);
+  });
+});
+
+describe("the user's own settings in the listing", () => {
+  it("reads pins and keys, and leaves out what it cannot use", () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { tokenPins, keybindings } = readExtensionListing({
+      extensions: [],
+      token_pins: { "chat.composer": "board", "shell.header": 3 },
+      keybindings: { "g n": "core:thread.next", "g x": false, "g y": 7 },
+    });
+    expect(tokenPins).toEqual({ "chat.composer": "board" });
+    expect(keybindings).toEqual([
+      { keys: "g n", command: "core:thread.next" },
+      { keys: "g x", command: null },
+    ]);
+    vi.restoreAllMocks();
+  });
+});
+
+describe("core commands", () => {
+  it.each(["/settings", "/p/board?tab=1#top"])("navigates to %s", (target) => {
+    const push = vi.fn();
+    const release = setCoreRouter({ history: { push } } as never);
+    runCoreCommand("core:navigate", { to: target });
+    runCoreCommand("core:navigate", target);
+    release();
+    expect(push.mock.calls).toEqual([[target], [target]]);
+  });
+
+  it.each([
+    "https://evil.example",
+    "//evil.example",
+    "/\\evil.example",
+    "/\t/evil.example",
+    "/.//evil.example",
+    "javascript:alert(1)",
+    "settings",
+    "",
+    7,
+    null,
+  ])("does not navigate to %j", (target) => {
+    expect(readAppPath(target)).toBeNull();
+    expect(() => runCoreCommand("core:navigate", { to: target })).toThrow(/path of this app/);
+  });
+
+  it.each(["core:thread.delete", "core:constructor", "constructor"])("has no %s", (id) => {
+    expect(() => runCoreCommand(id, null)).toThrow(/There is no command/);
   });
 });
 

@@ -268,6 +268,8 @@ import {
   useSidebarOutlines,
 } from "./sidebar/SidebarThreadGroup";
 import { Slots } from "@falq/sdk";
+import { setThreadTraversal } from "../plugins/coreCommands";
+import { IconOutlet } from "../plugins/iconOutlet";
 import { SidebarSlotOutlet } from "../plugins/shellOutlets";
 import { SidebarChromeFooter, SidebarChromeHeader } from "./sidebar/SidebarChrome";
 import { isSidebarUtilityPage } from "./sidebar/mainAppLocation";
@@ -3672,6 +3674,23 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     threadByKey,
   ]);
 
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- lends `core:thread.next` and `core:thread.prev` this list's order
+  useEffect(
+    () =>
+      setThreadTraversal((direction) => {
+        const key = resolveAdjacentThreadId({
+          threadIds: orderedRowKeys,
+          currentThreadId: routeRowKey,
+          direction,
+        });
+        const draftId = key === null ? undefined : draftIdByRowKey.get(key);
+        const thread = key === null ? undefined : threadByKey.get(key);
+        if (draftId !== undefined) navigateToDraft(draftId);
+        else if (thread) navigateToThread(scopeThreadRef(thread.environmentId, thread.id));
+      }),
+    [draftIdByRowKey, navigateToDraft, navigateToThread, orderedRowKeys, routeRowKey, threadByKey],
+  );
+
   const showJumpHints = useThreadJumpHintsVisible(keybindings, routeThreadRef);
   const draftJumpLabelById = showJumpHints
     ? new Map(
@@ -3914,7 +3933,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                     onClick={openAddProjectCommandPalette}
                     className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-sidebar-border px-2.5 py-1 text-2xs font-medium text-sidebar-muted-foreground transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground"
                   >
-                    <PlusIcon className="-mx-0.5 size-3" />
+                    <IconOutlet name="plus" icon={PlusIcon} className="-mx-0.5 size-3" />
                     <T>Add project</T>
                   </button>
                 </>

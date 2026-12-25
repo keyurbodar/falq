@@ -1,8 +1,10 @@
-import { msg, T, useMessages } from "gt-react";
-import { useSyncExternalStore } from "react";
+import { msg, T, useGT, useMessages } from "gt-react";
+import { useEffect, useSyncExternalStore } from "react";
 
 import { confirmDialogsFor } from "../confirmDialog";
 import { useOwnerWindow } from "../lib/ownerWindow";
+import { useHasExtensions } from "../plugins/hostOutlets";
+import { useSealedDecision } from "../plugins/sealedHosts";
 import {
   AlertDialog,
   AlertDialogClose,
@@ -63,12 +65,16 @@ export function ConfirmDialogHost() {
   const queue = confirmDialogsFor(useOwnerWindow());
   const state = useSyncExternalStore(queue.subscribe, queue.read, queue.read);
 
+  const sealed = useHasExtensions();
+
   const copy = resolveConfirmDialogCopy(state.status === "idle" ? "" : state.message, m);
   const confirmVariant = state.status === "idle" ? "default" : state.variant;
   const focusConfirm = state.status !== "idle" && state.initialFocus === "confirm";
   const details = state.status === "idle" ? null : state.details;
   const onCancel = () => queue.respond(state, false);
   const onConfirm = () => queue.respond(state, true);
+
+  if (sealed) return <SealedConfirmation queue={queue} state={state} copy={copy} />;
 
   return (
     <AlertDialog
@@ -111,4 +117,43 @@ export function ConfirmDialogHost() {
       </AlertDialogPopup>
     </AlertDialog>
   );
+}
+
+/** The question while extensions run, where none of them can hide, restyle or press it. */
+function SealedConfirmation({
+  queue,
+  state,
+  copy,
+}: {
+  readonly queue: ReturnType<typeof confirmDialogsFor>;
+  readonly state: ReturnType<ReturnType<typeof confirmDialogsFor>["read"]>;
+  readonly copy: ConfirmationCopy;
+}) {
+  const gt = useGT();
+  useSealedDecision(
+    state.status === "confirming"
+      ? {
+          id: `confirm:${state.id}`,
+          surface: "security.permission",
+          title: copy.title,
+          ...(copy.description === null ? {} : { description: copy.description }),
+          ...(state.detailsText === undefined ? {} : { detail: state.detailsText }),
+          actions: [
+            { id: "cancel", label: gt`Cancel` },
+            {
+              id: "confirm",
+              label: gt`Confirm`,
+              tone: state.variant === "destructive" ? "danger" : "primary",
+            },
+          ],
+          dismissAction: "cancel",
+        }
+      : null,
+    ({ action }) => queue.respond(state, action === "confirm"),
+  );
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- lets the queue outside React go on: a sealed dialog has no closing animation to wait for
+  useEffect(() => {
+    if (state.status === "closing") queue.completeClose(state);
+  }, [queue, state]);
+  return null;
 }

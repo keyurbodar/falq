@@ -10,6 +10,8 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 
+import { useOwnerWindow } from "~/lib/ownerWindow";
+
 // Approvals, secrets and trust prompts. Extensions run in this page, so what keeps them out is
 // distance: no token or slot leads here; a closed shadow root in the top layer keeps out page CSS,
 // themes and selectors; the page behind is inert; and typing never reaches page-wide listeners.
@@ -34,6 +36,12 @@ const HOST_STYLE = [
 ]
   .map((declaration) => `${declaration} !important;`)
   .join(" ");
+
+/** A hidden root hides the top layer with it, so these hold on `<html>` while a prompt is open. */
+const ROOT_STYLE = [
+  ["display", "block"],
+  ["content-visibility", "visible"],
+] as const;
 
 /** How often the dialog climbs back over something else that enters the top layer. */
 const MAX_RAISES = 50;
@@ -76,7 +84,9 @@ dialog[popover]::backdrop { background: none; }
   box-shadow: 0 16px 48px rgb(0 0 0 / 0.3);
 }
 h2 { margin: 0; font-size: 16px; font-weight: 600; }
-p { margin: 8px 0 0; color: var(--muted); }
+p { margin: 8px 0 0; color: var(--muted); white-space: pre-line; overflow-wrap: anywhere; }
+p.error { color: var(--danger); }
+a { color: var(--accent); }
 ul { margin: 12px 0 0; padding-left: 20px; }
 pre {
   margin: 12px 0 0; padding: 10px 12px; max-height: 16rem; overflow: auto; border-radius: 8px;
@@ -109,30 +119,44 @@ const openDialogs = new Set<Element>();
 /** Whether an approval, secret or trust prompt is waiting for the user. */
 export const isSealedDialogOpen = (): boolean => openDialogs.size > 0;
 
-if (canUseDom) {
-  // First in line, since this module loads before any extension. The browser still types into the
-  // field, submits on Enter and closes on Escape: those do not need the event to travel.
+const privateWindows = new WeakSet<Window>();
+
+/**
+ * The browser still types into the field, submits on Enter and closes on Escape: those do not need
+ * the event to travel.
+ */
+function keepKeysPrivate(view: Window): void {
+  if (privateWindows.has(view)) return;
+  privateWindows.add(view);
   for (const type of PRIVATE_EVENTS) {
-    window.addEventListener(
+    view.addEventListener(
       type,
       (event) => {
-        if (event.target instanceof HTMLElement && openDialogs.has(event.target)) {
-          event.stopImmediatePropagation();
-        }
+        if (openDialogs.has(event.target as Element)) event.stopImmediatePropagation();
       },
       { capture: true },
     );
   }
 }
 
+if (canUseDom) {
+  // First in line, since this module loads before any extension.
+  keepKeysPrivate(window);
+}
+
+/** `instanceof HTMLElement`, also for elements of a thread pop-out's window. */
+const isHtmlElement = (element: Element): element is HTMLElement => "inert" in element;
+
 interface SealedLayer {
   readonly mount: HTMLElement;
   readonly open: (onDismiss: () => void) => () => void;
 }
 
-function createSealedLayer(surface: SealedSurface, modal: boolean): SealedLayer {
+function createSealedLayer(surface: SealedSurface, modal: boolean, view: Window): SealedLayer {
   if (!native) throw new Error("Sealed surfaces need a browser.");
-  const doc = document;
+  keepKeysPrivate(view);
+  const doc = view.document;
+  const rootStyle = doc.documentElement.style;
   const host = doc.createElement("div");
   host.dataset.falqSealed = surface;
   sealedHosts.add(host);
@@ -163,16 +187,29 @@ function createSealedLayer(surface: SealedSurface, modal: boolean): SealedLayer 
     let closing = false;
     const inerted = new Set<HTMLElement>();
     let raises = 0;
+    const styledRoot = ROOT_STYLE.map(
+      ([name]) =>
+        [name, rootStyle.getPropertyValue(name), rootStyle.getPropertyPriority(name)] as const,
+    );
+    const showRoot = () => {
+      for (const [name, value] of ROOT_STYLE) {
+        if (rootStyle.getPropertyValue(name) === value && rootStyle.getPropertyPriority(name)) {
+          continue;
+        }
+        rootStyle.setProperty(name, value, "important");
+      }
+    };
     // Undoes whatever the page does to get in front of, or rid of, the dialog.
     const guard = () => {
       if (closing) return;
       if (host.getAttribute("style") !== HOST_STYLE) host.setAttribute("style", HOST_STYLE);
       if (host.inert) host.inert = false;
       if (!host.isConnected && dialog.open) native.close.call(dialog);
+      if (modal) showRoot();
       show();
       if (!modal) return;
       for (const element of doc.documentElement.children) {
-        if (element === doc.head || !(element instanceof HTMLElement)) continue;
+        if (element === doc.head || !isHtmlElement(element)) continue;
         if (sealedHosts.has(element) || element.inert) continue;
         element.inert = true;
         inerted.add(element);
@@ -188,7 +225,7 @@ function createSealedLayer(surface: SealedSurface, modal: boolean): SealedLayer 
       reopening = true;
       native.close.call(dialog);
       native.showModal.call(dialog);
-      if (focused instanceof HTMLElement) focused.focus();
+      if (focused && isHtmlElement(focused)) focused.focus();
     };
     let reopening = false;
     const onCancel = (event: Event) => {
@@ -210,7 +247,10 @@ function createSealedLayer(surface: SealedSurface, modal: boolean): SealedLayer 
     }
     host.setAttribute("style", HOST_STYLE);
     guard();
-    observer.observe(doc.documentElement, { childList: true });
+    observer.observe(doc.documentElement, {
+      childList: true,
+      ...(modal ? { attributeFilter: ["style"] } : {}),
+    });
     observer.observe(host, { attributes: true });
 
     return () => {
@@ -225,6 +265,10 @@ function createSealedLayer(surface: SealedSurface, modal: boolean): SealedLayer 
       for (const element of inerted) element.inert = false;
       if (dialog.open) native.close.call(dialog);
       host.remove();
+      if (!modal) return;
+      for (const [name, value, priority] of styledRoot) {
+        rootStyle.setProperty(name, value, priority);
+      }
     };
   };
   return { mount, open };
@@ -241,7 +285,8 @@ function SealedLayerPortal({
   readonly onDismiss: () => void;
   readonly children?: ReactNode;
 }) {
-  const [layer] = useState(() => createSealedLayer(surface, modal));
+  const view = useOwnerWindow();
+  const [layer] = useState(() => createSealedLayer(surface, modal, view));
   const dismiss = useRef(onDismiss);
   useEffect(() => {
     dismiss.current = onDismiss;
@@ -274,6 +319,10 @@ export interface SealedRequest {
   /** What is being decided on, word for word: a command, a path, a diff. */
   readonly detail?: string;
   readonly items?: readonly string[];
+  /** A page to open, by its whole address. */
+  readonly link?: string;
+  /** What went wrong with the last answer. */
+  readonly error?: string;
   readonly fields?: readonly SealedSecretField[];
   /** In reading order. Enter in a field picks the last. */
   readonly actions: readonly SealedAction[];
@@ -314,7 +363,7 @@ function SealedRequestForm({
   readonly onDecide: (decision: SealedDecision) => void;
   readonly onDismiss: () => void;
 }) {
-  const { id, title, description, detail, items = [], fields = [], actions } = request;
+  const { id, title, description, detail, items = [], link, error, fields = [], actions } = request;
   const submitAction = actions.at(-1);
   const decide = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -322,7 +371,7 @@ function SealedRequestForm({
     const values: Record<string, string> = {};
     for (const { name } of fields) {
       const input = event.currentTarget.elements.namedItem(name);
-      if (input instanceof HTMLInputElement) values[name] = native?.readValue?.call(input) ?? "";
+      if (input && "value" in input) values[name] = native?.readValue?.call(input) ?? "";
     }
     onDecide({ requestId: id, action: submitAction.id, values });
   };
@@ -338,6 +387,18 @@ function SealedRequestForm({
         </ul>
       )}
       {detail && <pre>{detail}</pre>}
+      {link && (
+        <p>
+          <a href={link} target="_blank" rel="noopener noreferrer">
+            {link}
+          </a>
+        </p>
+      )}
+      {error && (
+        <p className="error" role="alert">
+          {error}
+        </p>
+      )}
       {fields.map(({ name, label, placeholder, optional = false, secret = true }) => (
         <label key={name}>
           {label}

@@ -1,64 +1,12 @@
-import {
-  type CSSProperties,
-  type ReactNode,
-  useLayoutEffect,
-  useState,
-  useSyncExternalStore,
-} from "react";
+import { useEffect, useEffectEvent, useSyncExternalStore } from "react";
 
-import { PortalContainerContext, usePortalContainer } from "~/components/ui/portal-container";
+import { useOwnerWindow } from "~/lib/ownerWindow";
 
-import { useHasExtensions } from "./hostOutlets";
 import { type SealedDecision, type SealedRequest, SealedSecurityDialog } from "./sealedDialog";
-
-// Takes no room and no clicks itself. What is drawn in it covers the page as it would in the body.
-const LAYER_STYLE: CSSProperties = {
-  position: "fixed",
-  inset: "0 auto auto 0",
-  width: 0,
-  height: 0,
-  margin: 0,
-  padding: 0,
-  border: 0,
-  overflow: "visible",
-  background: "none",
-  color: "inherit",
-};
-
-/**
- * Around Falq's own confirmations. While extensions run, these open in the browser's top layer,
- * where no `z-index` of theirs reaches. Without extensions they open where they always did.
- */
-export function TopLayerDialogs({ children }: { readonly children?: ReactNode }) {
-  const guarded = useHasExtensions();
-  const inherited = usePortalContainer();
-  const [layer, setLayer] = useState<HTMLElement | null>(null);
-  useLayoutEffect(() => {
-    if (!layer) return;
-    layer.showPopover();
-    // The newest popover is on top, so go there again for each dialog.
-    const observer = new MutationObserver((records) => {
-      if (!records.some((record) => record.addedNodes.length > 0)) return;
-      layer.hidePopover();
-      layer.showPopover();
-    });
-    observer.observe(layer, { childList: true });
-    return () => observer.disconnect();
-  }, [layer]);
-  return (
-    <>
-      <PortalContainerContext value={guarded && layer ? layer : inherited}>
-        {children}
-      </PortalContainerContext>
-      {guarded ? (
-        <div ref={setLayer} popover="manual" data-falq-top-layer="" style={LAYER_STYLE} />
-      ) : null}
-    </>
-  );
-}
 
 interface PendingRequest {
   readonly request: SealedRequest;
+  readonly view: Window;
   readonly resolve: (decision: SealedDecision) => void;
 }
 
@@ -75,14 +23,68 @@ function subscribe(listener: () => void): () => void {
   return () => void listeners.delete(listener);
 }
 
-/** Asks the user in a dialog no extension can read, cover or answer. One question at a time. */
-export function requestSealedDecision(request: SealedRequest): Promise<SealedDecision> {
-  return new Promise((resolve) => setPending([...pending, { request, resolve }]));
+export interface SealedDecisionOptions {
+  /** Takes the question back, for one that was answered elsewhere. The promise then rejects. */
+  readonly signal?: AbortSignal;
+  /** The window that asks: this page's own, or a thread pop-out's. */
+  readonly view?: Window;
 }
 
-/** Mounted once at the root, outside everything an extension can replace. */
+/** Asks the user in a dialog no extension can read, cover or answer. One question at a time. */
+export function requestSealedDecision(
+  request: SealedRequest,
+  { signal, view = window }: SealedDecisionOptions = {},
+): Promise<SealedDecision> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason);
+      return;
+    }
+    const withdraw = () => {
+      setPending(pending.filter((other) => other !== entry));
+      reject(signal?.reason);
+    };
+    const entry: PendingRequest = {
+      request,
+      view,
+      resolve: (decision) => {
+        signal?.removeEventListener("abort", withdraw);
+        resolve(decision);
+      },
+    };
+    signal?.addEventListener("abort", withdraw, { once: true });
+    setPending([...pending, entry]);
+  });
+}
+
+/** Asks `request` for as long as it is set. A new `id` asks anew. */
+export function useSealedDecision(
+  request: SealedRequest | null,
+  onDecide: (decision: SealedDecision) => void,
+): void {
+  const view = useOwnerWindow();
+  const decide = useEffectEvent(onDecide);
+  const ask = useEffectEvent((signal: AbortSignal) => {
+    if (request === null) return;
+    // A question taken back has no answer to give.
+    requestSealedDecision(request, { signal, view }).then(decide, () => {});
+  });
+  const id = request?.id ?? null;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- puts the question in the sealed dialog's queue, outside this tree
+  useEffect(() => {
+    if (id === null) return;
+    const asking = new AbortController();
+    ask(asking.signal);
+    return () => asking.abort();
+  }, [id, view]);
+}
+
+/** Mounted once in each window, outside everything an extension can replace. */
 export function SealedSecurityDialogHost() {
-  const current = useSyncExternalStore(subscribe, () => pending[0]);
+  const view = useOwnerWindow();
+  const current = useSyncExternalStore(subscribe, () =>
+    pending.find((entry) => entry.view === view),
+  );
   return (
     <SealedSecurityDialog
       request={current?.request ?? null}

@@ -2,7 +2,6 @@ import { toOklchCss } from "@falq/sdk/color";
 
 /** Weakest first. All of them come after the app's own Tailwind layers. */
 export const CASCADE_LAYERS = ["falq-base", "falq-theme", "falq-plugin", "falq-user"] as const;
-export type CascadeLayer = (typeof CASCADE_LAYERS)[number];
 export const LAYER_ORDER_CSS = `@layer ${CASCADE_LAYERS.join(", ")};`;
 
 const VARIANTS = { light: ":root:not(.dark)", dark: ":root.dark" } as const;

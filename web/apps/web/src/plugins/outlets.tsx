@@ -12,7 +12,6 @@ import {
   type Context,
   createContext,
   createElement,
-  Fragment,
   type ReactNode,
   use,
   useState,
@@ -27,19 +26,6 @@ import { PluginRuntimeContext, usePluginRuntime } from "./runtimeContext";
 
 const neverChanges = () => () => {};
 const EMPTY_ENTRIES: readonly never[] = [];
-
-/** Starts everything below it afresh each time the extension is applied. */
-export function RemountAtApplies({
-  extId,
-  children,
-}: {
-  readonly extId: string;
-  readonly children?: ReactNode;
-}) {
-  const { registry } = usePluginRuntime();
-  const epoch = useSyncExternalStore(registry.subscribe, () => registry.getApplyEpoch(extId));
-  return <Fragment key={epoch}>{children}</Fragment>;
-}
 
 /** Isolates one piece of an extension's UI: a crash in it draws `fallback` instead. */
 export function PluginSurface({

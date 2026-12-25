@@ -24,6 +24,7 @@ import {
 } from "./hostModels";
 import { HostOutlet, useHasExtensions, useTokenExtended } from "./hostOutlets";
 import { SlotOutlet, TokenOutlet, useSlotEntries } from "./outlets";
+import { useActiveThreadId } from "./paneScope";
 import { PortalOutlet, TitleOutlet } from "./portals";
 
 // Outlets around the app's frame: sidebar, title bar and status bar. What an extension's props need
@@ -164,7 +165,7 @@ const STATUS_BAR_SIDES = [
 
 function StatusBar() {
   const barRef = useRef<HTMLDivElement>(null);
-  const threadId = publicTargetId(useThreadRouteTarget());
+  const threadId = useActiveThreadId();
   const primaryEnvironmentId = useAtomValue(primaryEnvironmentIdAtom);
   const phase = useEnvironmentConnection(primaryEnvironmentId).connection?.phase ?? null;
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tells the app's full-height areas, sized in CSS, how much room the bar takes

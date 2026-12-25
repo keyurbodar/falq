@@ -8,24 +8,18 @@ import {
   secretRequestPrivacyNote,
   secretRequestReasonParts,
   secretRequestReference,
-  configuredSecretSources,
   secretRequestValue,
   type SecretRequestInput,
   type SecretRequestItem,
   type SecretRequestReply,
-  type SecretRequestSource,
 } from "@t3tools/client-runtime/secret-request";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import { AuthProvidersManageScope } from "@t3tools/contracts/auth";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2ProjectedTurnItem } from "@t3tools/contracts/orchestrationV2";
 import type { SecretProviderId } from "@t3tools/contracts/secretReference";
-import type { ServerSettings } from "@t3tools/contracts/settings";
-import { useAtomValue } from "@effect/atom-react";
-import { hasFeatureFlag } from "@t3tools/client-runtime/state/server";
 import { T, useGT, useMessages } from "gt-react";
 import {
   ArrowUpRightIcon,
@@ -41,13 +35,15 @@ import { useEffect, useEffectEvent, useId, useRef, useState, type FormEvent } fr
 import { flushSync } from "react-dom";
 
 import { serverEnvironment } from "../../state/server";
-import { useEnvironmentScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { Button } from "../ui/button";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "../ui/input-group";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import { useHasExtensions } from "../../plugins/hostOutlets";
+import { SealedRequestNotice, sealedRequestKey } from "../../plugins/sealedPrompts";
 import { SecretSourceSelect } from "./SecretSourceInput";
+import { NO_SOURCES, useSecretRequestSources } from "./useSecretRequestSources";
 import { WorkLogRow } from "./WorkLog";
 
 export function SecretRequestCard(props: {
@@ -57,6 +53,7 @@ export function SecretRequestCard(props: {
 }) {
   const { item } = props;
   const messages = useMessages();
+  const sealed = useHasExtensions();
   const display = secretRequestDisplay(item, props.visibility, messages);
   if (display.kind === "answered" || display.kind === "pending-elsewhere") {
     const Icon =
@@ -78,6 +75,21 @@ export function SecretRequestCard(props: {
       />
     );
   }
+  // Extensions share this page, so what is typed in it is not safe from them.
+  if (sealed) {
+    return (
+      <div
+        data-v2-item-type={item.type}
+        className="flex min-w-0 flex-wrap items-center gap-2 rounded-xl border border-border/60 bg-card p-3"
+      >
+        <KeyRoundIcon aria-hidden className="size-4 shrink-0 text-warning" />
+        <p dir="auto" className="min-w-0 flex-1 text-sm font-medium wrap-anywhere">
+          {item.label}
+        </p>
+        <SealedRequestNotice requestKey={sealedRequestKey(props.environmentId, item.id)} />
+      </div>
+    );
+  }
   return <PendingSecretRequestForm environmentId={props.environmentId} item={item} />;
 }
 
@@ -92,9 +104,6 @@ export function fillPendingSecretRequest(
   const requests = pendingRequests.get(`${environmentId}\u0000${threadId}`);
   return requests ? [...requests].reverse().some((fill) => fill(value)) : false;
 }
-
-const NO_SOURCES: ReadonlyArray<SecretRequestSource> = [];
-const EMPTY_SECRET_PROVIDERS: ServerSettings["secretProviders"] = {};
 
 /** A label written as an environment variable name, the only kind worth repeating as a prefix. */
 const VARIABLE_NAME = /^[A-Z_][A-Z0-9_]{0,47}$/;
@@ -121,25 +130,6 @@ function HostLink(props: { readonly href: string; readonly host: string }) {
       </TooltipPopup>
     </Tooltip>
   );
-}
-
-function useSecretRequestSources(environmentId: EnvironmentId) {
-  const configAtom = serverEnvironment.configValueAtom(environmentId);
-  const supportsReferences = useAtomValue(
-    configAtom,
-    (config) =>
-      hasFeatureFlag(config, "secretProviders") && config?.secretRequestReferences === true,
-  );
-  const secretProviders = useAtomValue(
-    configAtom,
-    (config) => config?.settings.secretProviders ?? EMPTY_SECRET_PROVIDERS,
-  );
-  const messages = useMessages();
-  // The server accepts a reference answer only with this scope; without it the card is typed.
-  const canUseReferences = useEnvironmentScope(environmentId, AuthProvidersManageScope);
-  return canUseReferences && supportsReferences
-    ? configuredSecretSources(secretProviders, messages)
-    : NO_SOURCES;
 }
 
 function PendingSecretRequestForm(props: {

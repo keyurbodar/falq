@@ -1,8 +1,10 @@
 import {
   type BadgeProps,
   type ButtonProps,
+  type CodeProps,
   type DialogProps,
   type FalqUi,
+  type MarkdownProps,
   type PopoverProps,
   Portal,
   type TabsProps,
@@ -10,6 +12,7 @@ import {
   useAnchoredPosition,
 } from "@falq/sdk";
 import { Tabs as TabsPrimitive } from "@base-ui/react/tabs";
+import { lazy, Suspense } from "react";
 
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
@@ -24,7 +27,17 @@ import {
 } from "~/components/ui/dialog";
 import { Popover, PopoverPopup, PopoverTrigger } from "~/components/ui/popover";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "~/components/ui/tooltip";
+import { useTheme } from "~/hooks/useTheme";
+import { useDiffThemeName } from "~/lib/diffRendering";
 import { cn } from "~/lib/utils";
+
+// Loaded with the first chat, or the first extension that draws either.
+const ChatMarkdown = lazy(() => import("~/components/ChatMarkdown"));
+const HighlightedCode = lazy(() =>
+  import("~/components/chat/MarkdownCodeBlock").then((module) => ({
+    default: module.SuspenseShikiCodeBlock,
+  })),
+);
 
 // `sdk.ui`: the app's components behind props the SDK promises to keep. Their own props follow the
 // app's needs, so extensions never get them directly.
@@ -122,6 +135,42 @@ function PluginTooltip({ content, side, children }: TooltipProps) {
   );
 }
 
+function PluginMarkdown({ text, lineBreaks = false, className }: MarkdownProps) {
+  return (
+    <Suspense fallback={<div className={cn("whitespace-pre-wrap", className)}>{text}</div>}>
+      <ChatMarkdown
+        text={text}
+        cwd={undefined}
+        lineBreaks={lineBreaks}
+        {...(className === undefined ? {} : { className })}
+      />
+    </Suspense>
+  );
+}
+
+function PluginCode({ code, language = "text", className }: CodeProps) {
+  const { resolvedTheme } = useTheme();
+  const themeName = useDiffThemeName(resolvedTheme);
+  return (
+    <div dir="ltr" className={cn("chat-markdown min-w-0 text-start", className)}>
+      <Suspense
+        fallback={
+          <pre>
+            <code>{code}</code>
+          </pre>
+        }
+      >
+        <HighlightedCode
+          className={`language-${language}`}
+          code={code}
+          themeName={themeName}
+          isStreaming={false}
+        />
+      </Suspense>
+    </div>
+  );
+}
+
 export const pluginUi: FalqUi = Object.freeze({
   Button: PluginButton,
   Badge: PluginBadge,
@@ -129,6 +178,8 @@ export const pluginUi: FalqUi = Object.freeze({
   Dialog: PluginDialog,
   Popover: PluginPopover,
   Tooltip: PluginTooltip,
+  Markdown: PluginMarkdown,
+  Code: PluginCode,
   Portal,
   useAnchoredPosition,
 });

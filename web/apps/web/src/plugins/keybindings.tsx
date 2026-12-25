@@ -193,7 +193,10 @@ export interface CommandScopeProps {
 
 const NO_COMMANDS: ScopeCommands = {};
 
-/** Names a part of the page for `when` clauses and commands. Its element has no box of its own. */
+/**
+ * Names a part of the page for `when` clauses and commands. Its element has no box of its own, and
+ * a scope that only names a view adds none, so selectors between siblings keep matching.
+ */
 export function CommandScope({
   scope,
   focus,
@@ -204,17 +207,23 @@ export function CommandScope({
 }: CommandScopeProps) {
   const controller = use(PluginRuntimeContext)?.keybindings;
   const threadId = usePaneThreadId();
+  const viewOnly =
+    view !== undefined &&
+    focus === undefined &&
+    keeps === undefined &&
+    commands === NO_COMMANDS &&
+    threadId === null;
   const ref = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     const element = scope === "global" ? document.documentElement : ref.current;
     if (!controller || !element) return;
     return controller.setScope(element, { focus, keeps, commands, threadId });
-  }, [controller, scope, focus, keeps, commands, threadId]);
+  }, [controller, scope, focus, keeps, commands, threadId, viewOnly]);
   useEffect(
     () => (controller && view !== undefined ? controller.addView(view) : undefined),
     [controller, view],
   );
-  if (scope === "global") return children;
+  if (scope === "global" || viewOnly) return children;
   return (
     <div ref={ref} style={{ display: "contents" }}>
       {children}

@@ -1,12 +1,13 @@
 import { useSyncExternalStore } from "react";
 
+import { runCoreCommand } from "./coreCommands";
 import { createPluginRuntime, type PluginRuntime } from "./runtime";
 
 let runtime: PluginRuntime | null = null;
 
 /** The app's plugin runtime, made on first use. There is one for the page, pop-outs included. */
 export function appPluginRuntime(): PluginRuntime {
-  return (runtime ??= createPluginRuntime());
+  return (runtime ??= createPluginRuntime({ runCoreCommand }));
 }
 
 /** Lets a test mount the real app over a runtime it controls. */

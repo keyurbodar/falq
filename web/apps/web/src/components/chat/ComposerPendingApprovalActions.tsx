@@ -5,15 +5,17 @@ import type {
   ProviderApprovalOption,
 } from "@t3tools/contracts/providerPolicy";
 import { PROJECT_APPROVAL_LABEL } from "@t3tools/client-runtime/state/thread-requests";
-import { msg, useGT, useMessages } from "gt-react";
+import { useGT, useMessages } from "gt-react";
 import { memo } from "react";
 import { EllipsisIcon, TriangleAlertIcon } from "lucide-react";
 import { Button } from "../ui/button";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
 import { composerFloatingLayerProps } from "./composerEventScope";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
-import type { Unresolved } from "~/i18n/messages";
+import { useHasExtensions } from "../../plugins/hostOutlets";
+import { SealedRequestNotice, sealedRequestKey } from "../../plugins/sealedPrompts";
 import { useEnvironmentScope } from "../../state/session";
+import { DEFAULT_APPROVAL_OPTIONS } from "./approvalPresentation";
 
 interface ComposerPendingApprovalActionsProps {
   environmentId: EnvironmentId;
@@ -28,22 +30,6 @@ interface ComposerPendingApprovalActionsProps {
   ) => Promise<unknown>;
 }
 
-const DEFAULT_APPROVAL_OPTIONS = [
-  {
-    decision: "cancel",
-    label: msg({ context: "verb, response to an approval request" })`Cancel`,
-  },
-  {
-    decision: "decline",
-    label: msg({ context: "verb, response to an approval request" })`Decline`,
-  },
-  { decision: "acceptForSession", label: msg("Always allow this session") },
-  {
-    decision: "accept",
-    label: msg({ context: "verb, response to an approval request" })`Approve`,
-  },
-] satisfies ReadonlyArray<Unresolved<ProviderApprovalOption>>;
-
 export const ComposerPendingApprovalActions = memo(function ComposerPendingApprovalActions({
   environmentId,
   requestId,
@@ -55,6 +41,7 @@ export const ComposerPendingApprovalActions = memo(function ComposerPendingAppro
 }: ComposerPendingApprovalActionsProps) {
   const gt = useGT();
   const m = useMessages();
+  const sealed = useHasExtensions();
   const canRememberApproval = useEnvironmentScope(environmentId, AuthSettingsWriteScope);
   // Provider options carry server-authored labels; only the built-in defaults are translated.
   const options: ReadonlyArray<ProviderApprovalOption> =
@@ -69,6 +56,11 @@ export const ComposerPendingApprovalActions = memo(function ComposerPendingAppro
       option.decision !== "accept" &&
       (option.scope !== "project" || canRememberApproval),
   );
+
+  // Any script in the page can press a button here, so extensions leave none to press.
+  if (sealed && canRespond && !disabled) {
+    return <SealedRequestNotice requestKey={sealedRequestKey(environmentId, requestId)} />;
+  }
 
   return (
     <>

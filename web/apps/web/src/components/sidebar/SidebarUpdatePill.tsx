@@ -226,6 +226,13 @@ export async function confirmAndInstallLocalUpdate(
               <SidebarUpdateReleaseNotes embedded shell={bridge} state={state} />
             </section>
           ) : null,
+        ...(state.releaseNotes.length > 0
+          ? {
+              detailsText: state.releaseNotes
+                .map(({ version: noted, items }) => [noted, ...items].join("\n"))
+                .join("\n\n"),
+            }
+          : {}),
       },
     );
     if (!confirmed) return;

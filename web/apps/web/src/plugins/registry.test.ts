@@ -15,7 +15,6 @@ import {
   computeTopoOrder,
   type ExtensionMeta,
   type ExtensionRegistrations,
-  fileViewerKey,
   PluginRegistrationError,
   PluginRegistry,
 } from "./registry";
@@ -213,9 +212,8 @@ describe("keyed renderers", () => {
       r.addLayer("replace", Tokens.FileViewer, Blank, { key: ".CSV" });
       r.addLayer("replace", Tokens.CodeBlock, Blank, { key: "Mermaid" });
     });
-    expect(layersOf(registry, Tokens.FileViewer, fileViewerKey("/data/A.csv"))).toHaveLength(1);
+    expect(layersOf(registry, Tokens.FileViewer, "csv")).toHaveLength(1);
     expect(layersOf(registry, Tokens.CodeBlock, "mermaid")).toHaveLength(1);
-    expect(fileViewerKey("/a.b/Makefile")).toBe("*");
   });
 });
 
@@ -370,7 +368,6 @@ describe("swapping an extension", () => {
     const [before] = registry.resolveToken(Tokens.Header).layers;
     load(registry, "a", setup);
     expect(registry.resolveToken(Tokens.Header).layers[0]?.id).not.toBe(before?.id);
-    expect(registry.getApplyEpoch("a")).toBe(2);
   });
 
   it("applies and undoes late registrations at once", () => {

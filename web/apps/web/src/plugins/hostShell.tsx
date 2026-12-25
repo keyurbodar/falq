@@ -9,7 +9,6 @@ import {
   getThemeSnapshot,
   subscribeRenderedAppearance,
 } from "~/hooks/useTheme";
-import { useThreadRouteTarget } from "~/hooks/useThreadRouteTarget";
 import { readPrimaryBearerToken } from "~/environments/primary/accessKey";
 import { resolvePrimaryEnvironmentHttpUrl } from "~/environments/primary/target";
 import { useProjects, useVisibleThreadShells } from "~/state/entities";
@@ -17,10 +16,12 @@ import { useEnvironmentConnection } from "~/state/presentation";
 import { primaryEnvironmentIdAtom } from "~/state/primaryEnvironment";
 
 import { setExtensionsSettled, useExtensionsSettled } from "./appRuntime";
+import { setCoreRouter } from "./coreCommands";
 import { startExtensionSync } from "./extensionSync";
-import { connectionSummary, projectSummary, publicTargetId, threadSummary } from "./hostModels";
+import { connectionSummary, projectSummary, threadSummary } from "./hostModels";
 import { useHasExtensions } from "./hostOutlets";
 import { PluginRouteOutlet, TokenOutlet } from "./outlets";
+import { useActiveThreadId } from "./paneScope";
 import type { PluginRuntime } from "./runtime";
 import { PluginRuntimeContext } from "./runtimeContext";
 
@@ -49,7 +50,7 @@ function PublishTopics() {
   const topics = use(PluginRuntimeContext)?.topics;
   const threads = useVisibleThreadShells();
   const projects = useProjects();
-  const activeThreadId = publicTargetId(useThreadRouteTarget());
+  const activeThreadId = useActiveThreadId();
   const primaryEnvironmentId = useAtomValue(primaryEnvironmentIdAtom);
   const phase = useEnvironmentConnection(primaryEnvironmentId).connection?.phase ?? null;
   const appearance = useSyncExternalStore(subscribeRenderedAppearance, getRenderedAppearance);
@@ -86,6 +87,8 @@ function DefaultShellApp({ children }: ShellAppProps) {
 /** The app below its security prompts, which stay outside: no extension can draw over those. */
 export function ShellAppOutlet({ children }: { readonly children?: ReactNode }) {
   const router = useRouter();
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- gives `core:navigate` the mounted app's router
+  useEffect(() => setCoreRouter(router), [router]);
   const path = useLocation({ select: readPathname });
   return (
     <TokenOutlet

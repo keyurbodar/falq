@@ -668,8 +668,14 @@ priv fn handle_ext_ui_asset(
     let .Some(dist_dir) = agent.ext_dist_dir(data_dir, id, hash) else {
         return http.Response.error_json(400u16, "invalid_hash", "invalid extension bundle hash")
     }
+    let real_ext_dist = std.path.resolve(std.path.join(data_dir, "ext-dist")) catch {
+        std.sys.IoError { .. } => return http.Response.error_json(404u16, "not_found", "extension bundle not found")
+    }
     let real_dir = std.path.resolve(dist_dir) catch {
         std.sys.IoError { .. } => return http.Response.error_json(404u16, "not_found", "extension bundle not found")
+    }
+    if !std.path.is_under_in(std.path.host_flavor(), real_dir, real_ext_dist) {
+        return http.Response.error_json(403u16, "forbidden", "path traversal refused")
     }
     let candidate = std.path.join(real_dir, file)
     // Reject symlinks explicitly before reading.
@@ -1091,37 +1097,38 @@ pub layer FalqExtApi(
 ): http.App needs { http.App, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
-        b.add(.Post, "/api/v1/auth/session", ROUTE_EXT_AUTH_CREATE)?
-        b.add(.Delete, "/api/v1/auth/session", ROUTE_EXT_AUTH_DELETE)?
+        let wpol = http.RoutePolicy { body_plan: if standalone { .Buffer } else { .Worker } }
+        b.add(.Post, "/api/v1/auth/session", ROUTE_EXT_AUTH_CREATE, wpol)?
+        b.add(.Delete, "/api/v1/auth/session", ROUTE_EXT_AUTH_DELETE, wpol)?
         if standalone {
             b.add(.Get, "/api/v1/extensions", ROUTE_EXT_LIST)?
             b.add(.Post, "/api/v1/extensions/{id}/reset", ROUTE_EXT_RESET)?
         }
-        b.add(.Post, "/api/v1/extensions/apply", ROUTE_EXT_APPLY)?
-        b.add(.Post, "/api/v1/extensions/{id}/enable", ROUTE_EXT_ENABLE)?
-        b.add(.Post, "/api/v1/extensions/{id}/disable", ROUTE_EXT_DISABLE)?
-        b.add(.Get, "/extensions/ui/{id}/{hash}/{file}", ROUTE_EXT_UI_ASSET)?
-        b.add(.Post, "/api/v1/extensions/{id}/rpc", ROUTE_EXT_RPC)?
-        b.add(.Get, "/api/v1/extensions/{id}/http/*rest", ROUTE_EXT_HTTP_GET)?
-        b.add(.Post, "/api/v1/extensions/{id}/http/*rest", ROUTE_EXT_HTTP_POST)?
-        b.add(.Put, "/api/v1/extensions/{id}/http/*rest", ROUTE_EXT_HTTP_PUT)?
-        b.add(.Patch, "/api/v1/extensions/{id}/http/*rest", ROUTE_EXT_HTTP_PATCH)?
-        b.add(.Delete, "/api/v1/extensions/{id}/http/*rest", ROUTE_EXT_HTTP_DELETE)?
-        b.add(.Get, "/api/v1/extensions/{id}/http", ROUTE_EXT_HTTP_ROOT_GET)?
-        b.add(.Post, "/api/v1/extensions/{id}/http", ROUTE_EXT_HTTP_ROOT_POST)?
-        b.add(.Put, "/api/v1/extensions/{id}/http", ROUTE_EXT_HTTP_ROOT_PUT)?
-        b.add(.Patch, "/api/v1/extensions/{id}/http", ROUTE_EXT_HTTP_ROOT_PATCH)?
-        b.add(.Delete, "/api/v1/extensions/{id}/http", ROUTE_EXT_HTTP_ROOT_DELETE)?
-        b.add(.Get, "/api/v1/extensions/{id}/kv", ROUTE_EXT_KV_LIST)?
-        b.add(.Get, "/api/v1/extensions/{id}/kv/{key}", ROUTE_EXT_KV_GET)?
-        b.add(.Put, "/api/v1/extensions/{id}/kv/{key}", ROUTE_EXT_KV_PUT)?
-        b.add(.Delete, "/api/v1/extensions/{id}/kv/{key}", ROUTE_EXT_KV_DELETE)?
-        b.add(.Get, "/api/v1/extensions/{id}/marks/{kind}/{entity}", ROUTE_EXT_MARKS_GET)?
-        b.add(.Put, "/api/v1/extensions/{id}/marks/{kind}/{entity}/{name}", ROUTE_EXT_MARKS_PUT)?
-        b.add(.Delete, "/api/v1/extensions/{id}/marks/{kind}/{entity}/{name}", ROUTE_EXT_MARKS_DELETE)?
-        b.add(.Post, "/api/v1/extensions/errors", ROUTE_EXT_ERRORS_REPORT)?
-        b.add(.Get, "/api/v1/extensions/errors", ROUTE_EXT_ERRORS_LIST)?
-        b.add(.Delete, "/api/v1/extensions/{id}/errors", ROUTE_EXT_ERRORS_CLEAR)?
+        b.add(.Post, "/api/v1/extensions/apply", ROUTE_EXT_APPLY, wpol)?
+        b.add(.Post, "/api/v1/extensions/{id}/enable", ROUTE_EXT_ENABLE, wpol)?
+        b.add(.Post, "/api/v1/extensions/{id}/disable", ROUTE_EXT_DISABLE, wpol)?
+        b.add(.Get, "/extensions/ui/{id}/{hash}/{file}", ROUTE_EXT_UI_ASSET, wpol)?
+        b.add(.Post, "/api/v1/extensions/{id}/rpc", ROUTE_EXT_RPC, wpol)?
+        b.add(.Get, "/api/v1/extensions/{id}/http/*rest", ROUTE_EXT_HTTP_GET, wpol)?
+        b.add(.Post, "/api/v1/extensions/{id}/http/*rest", ROUTE_EXT_HTTP_POST, wpol)?
+        b.add(.Put, "/api/v1/extensions/{id}/http/*rest", ROUTE_EXT_HTTP_PUT, wpol)?
+        b.add(.Patch, "/api/v1/extensions/{id}/http/*rest", ROUTE_EXT_HTTP_PATCH, wpol)?
+        b.add(.Delete, "/api/v1/extensions/{id}/http/*rest", ROUTE_EXT_HTTP_DELETE, wpol)?
+        b.add(.Get, "/api/v1/extensions/{id}/http", ROUTE_EXT_HTTP_ROOT_GET, wpol)?
+        b.add(.Post, "/api/v1/extensions/{id}/http", ROUTE_EXT_HTTP_ROOT_POST, wpol)?
+        b.add(.Put, "/api/v1/extensions/{id}/http", ROUTE_EXT_HTTP_ROOT_PUT, wpol)?
+        b.add(.Patch, "/api/v1/extensions/{id}/http", ROUTE_EXT_HTTP_ROOT_PATCH, wpol)?
+        b.add(.Delete, "/api/v1/extensions/{id}/http", ROUTE_EXT_HTTP_ROOT_DELETE, wpol)?
+        b.add(.Get, "/api/v1/extensions/{id}/kv", ROUTE_EXT_KV_LIST, wpol)?
+        b.add(.Get, "/api/v1/extensions/{id}/kv/{key}", ROUTE_EXT_KV_GET, wpol)?
+        b.add(.Put, "/api/v1/extensions/{id}/kv/{key}", ROUTE_EXT_KV_PUT, wpol)?
+        b.add(.Delete, "/api/v1/extensions/{id}/kv/{key}", ROUTE_EXT_KV_DELETE, wpol)?
+        b.add(.Get, "/api/v1/extensions/{id}/marks/{kind}/{entity}", ROUTE_EXT_MARKS_GET, wpol)?
+        b.add(.Put, "/api/v1/extensions/{id}/marks/{kind}/{entity}/{name}", ROUTE_EXT_MARKS_PUT, wpol)?
+        b.add(.Delete, "/api/v1/extensions/{id}/marks/{kind}/{entity}/{name}", ROUTE_EXT_MARKS_DELETE, wpol)?
+        b.add(.Post, "/api/v1/extensions/errors", ROUTE_EXT_ERRORS_REPORT, wpol)?
+        b.add(.Get, "/api/v1/extensions/errors", ROUTE_EXT_ERRORS_LIST, wpol)?
+        b.add(.Delete, "/api/v1/extensions/{id}/errors", ROUTE_EXT_ERRORS_CLEAR, wpol)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {

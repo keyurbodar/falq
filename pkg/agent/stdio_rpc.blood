@@ -108,6 +108,12 @@ pub linear struct StdioRpc {
 }
 
 pub fn StdioRpc.spawn(launch: StdioLaunch) -> StdioRpc needs { std.sys.Process } fails { std.sys.IoError } {
+    provide { NoopProcessTracker } { StdioRpc.spawn_tracked(launch)? }
+}
+
+/// [[StdioRpc.spawn]], reporting the child to [[ProcessTracker]]. End it with [[StdioRpc.close_tracked]] under the
+/// same tracker. Not for a process that is kept for later turns: it would be killed with the turn that started it.
+pub fn StdioRpc.spawn_tracked(launch: StdioLaunch) -> StdioRpc needs { std.sys.Process, ProcessTracker } fails { std.sys.IoError } {
     let child = std.sys.spawn_io(
         std.sys.Command {
             program: launch.program.clone(),
@@ -120,6 +126,7 @@ pub fn StdioRpc.spawn(launch: StdioLaunch) -> StdioRpc needs { std.sys.Process }
         },
         std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true },
     )?
+    let pid = child.pid()
     let handle = match std.hot.try_box_new_shared<std.sys.IoChild>(move child) {
         .Ok(h) => h
         .Err(back) => {
@@ -127,6 +134,7 @@ pub fn StdioRpc.spawn(launch: StdioLaunch) -> StdioRpc needs { std.sys.Process }
             fail std.sys.io_of(std.os.EAGAIN, launch.program)
         }
     }
+    ProcessTracker.track(pid, pid, "stdio-rpc")
     StdioRpc {
         transport: .Local { child: handle },
         client: jsonrpc.Client.new(),
@@ -160,9 +168,15 @@ pub fn StdioRpc.from_channel(program: str, move link: RemoteProcLink) -> StdioRp
 /// Ends the process: a local child is killed with its process group and reaped, a remote one has
 /// its link cancelled and closed.
 pub fn StdioRpc.close(move r: StdioRpc) needs { std.sys.Process } {
+    provide { NoopProcessTracker } { StdioRpc.close_tracked(move r) }
+}
+
+/// [[StdioRpc.close]] for a process from [[StdioRpc.spawn_tracked]].
+pub fn StdioRpc.close_tracked(move r: StdioRpc) needs { std.sys.Process, ProcessTracker } {
     let StdioRpc { transport, .. } = move r
     match transport {
         .Local { child } => if std.hot.try_box_take<std.sys.IoChild>(child) is .Some(c) {
+            ProcessTracker.untrack(c.pid())
             std.sys.IoChild.abort(move c)
         }
         .Channel { link } => if std.hot.try_box_take<RemoteProcLink>(link) is .Some(l) {

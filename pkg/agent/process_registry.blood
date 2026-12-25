@@ -17,9 +17,14 @@ pub struct TrackedProcess {
     /// What started it, such as `bash`, `harness:claude-code`, `pty` or `mcp`.
     pub label: str
     pub started_at_ms: i64
-    /// Whether `pid` leads its own process group. Informational: `std.sys.Process.kill` takes an unsigned
-    /// pid and refuses anything that would address a group, so only the leader itself is signaled.
+    /// Whether `pid` leads its own process group.
     pub is_group_leader: bool = false
+    /// The process group to signal instead of `pid` alone, or 0. Equals `pid` for a child spawned with `own_group`.
+    pub pgid: u32 = 0u32
+    /// The systemd user scope it runs in, if any; see [[wrap_command_in_scope]].
+    pub scope_unit: str = ""
+    /// Its cgroup v2 path, if it has one to itself; see [[kill_cgroup_atomic]].
+    pub cgroup_path: str = ""
 }
 
 /// Delivers signals to processes; a service so tests need no real ones.
@@ -27,11 +32,61 @@ pub shareable service ProcessSignaler default ProcessSignalerLive {
     /// False when the process is gone or may not be signaled. An exited child that its parent has not
     /// reaped yet still counts as present.
     fn send_signal(pid: u32, sig: i32) -> bool
+    /// Signals `entry` and what it started, as far as its group, scope and cgroup reach. False when nothing was
+    /// there to signal. Asked only for entries that have one of those; the others go to `send_signal`.
+    fn kill_process_tree(entry: TrackedProcess, sig: i32) -> bool {
+        let _ = entry
+        let _ = sig
+        false
+    }
 }
 
-pub layer ProcessSignalerLive: ProcessSignaler needs { std.sys.Process } {
+pub layer ProcessSignalerLive: ProcessSignaler needs { std.sys.Process, std.sys.Fs } {
     fn send_signal(pid: u32, sig: i32) -> bool {
         (try std.sys.Process.kill(pid.to_u64(), sig)) is .Ok(_)
+    }
+    fn kill_process_tree(entry: TrackedProcess, sig: i32) -> bool {
+        let contained = false
+        if sig == std.sys.SIGKILL {
+            if kill_cgroup_atomic(entry.cgroup_path) { return true }
+            contained = stop_scope_unit(entry.scope_unit)
+        }
+        if entry.pgid > 0u32 && signal_process_group(entry.pgid, sig) is .Some(reached) {
+            return reached || contained
+        }
+        (try std.sys.Process.kill(entry.pid.to_u64(), sig)).is_ok() || contained
+    }
+}
+
+/// Told about each child process as it starts and before it is reaped, so that whoever ends a turn can end its
+/// children too. Functions that report to it are the `_tracked` ones, such as [[run_bash_tracked]].
+pub shareable service ProcessTracker default NoopProcessTracker {
+    /// `pgid` is the group the child leads, or 0.
+    fn track(pid: u32, pgid: u32, label: str)
+    /// Call it before reaping the child: afterwards the pid may belong to another process.
+    fn untrack(pid: u32)
+}
+
+pub layer NoopProcessTracker: ProcessTracker {
+    fn track(pid: u32, pgid: u32, label: str) {
+        let _ = pid
+        let _ = pgid
+        let _ = label
+    }
+    fn untrack(pid: u32) {
+        let _ = pid
+    }
+}
+
+/// Files children under `turn_id` in `registry`, where [[ProcessRegistry.kill_turn]] finds them. Takes a handle of
+/// its own, from [[ProcessRegistry.share]], and closes it when it goes out of scope.
+pub layer TurnProcessTracker(move registry: ProcessRegistry, turn_id: str): ProcessTracker needs { std.sys.Clock } {
+    defer ProcessRegistry.close(move registry)
+    fn track(pid: u32, pgid: u32, label: str) {
+        registry.register(pid, turn_id, label, std.sys.Clock.wall().ns / 1_000_000i64, pgid)
+    }
+    fn untrack(pid: u32) {
+        let _ = registry.unregister(pid)
     }
 }
 
@@ -123,8 +178,17 @@ pub fn ProcessRegistry.close(move r: ProcessRegistry) {
 }
 
 /// See [[ProcessRegistryState.register]].
-pub fn ProcessRegistry.register(r: ProcessRegistry, pid: u32, turn_id: str, label: str, started_at_ms: i64) {
-    let entry = TrackedProcess { pid: pid, turn_id: turn_id.clone(), label: label.clone(), started_at_ms: started_at_ms }
+pub fn ProcessRegistry.register(r: ProcessRegistry, pid: u32, turn_id: str, label: str, started_at_ms: i64, pgid: u32 = 0u32, scope_unit: str = "", cgroup_path: str = "") {
+    let entry = TrackedProcess {
+        pid: pid,
+        turn_id: turn_id.clone(),
+        label: label.clone(),
+        started_at_ms: started_at_ms,
+        is_group_leader: pgid != 0u32 && pgid == pid,
+        pgid: pgid,
+        scope_unit: scope_unit.clone(),
+        cgroup_path: cgroup_path.clone(),
+    }
     std.sync.Shared.with_mutex<ProcessRegistryState, ()>(r.state) { mut s => s.register(entry) }
 }
 
@@ -158,19 +222,37 @@ pub fn ProcessRegistry.kill_all(r: ProcessRegistry, grace_ms: u64 = PROCESS_KILL
     terminate_processes(taken, grace_ms)
 }
 
+/// Whether more than the process itself can be signaled.
+priv fn TrackedProcess.has_tree(p: TrackedProcess) -> bool {
+    p.pgid != 0u32 || p.is_contained()
+}
+
+/// Whether `SIGKILL` reaches descendants that left the process group.
+priv fn TrackedProcess.is_contained(p: TrackedProcess) -> bool {
+    !p.scope_unit.is_empty() || !p.cgroup_path.is_empty()
+}
+
+priv fn signal_tracked(p: TrackedProcess, sig: i32) -> bool needs { ProcessSignaler } {
+    if p.has_tree() { ProcessSignaler.kill_process_tree(p, sig) } else { ProcessSignaler.send_signal(p.pid, sig) }
+}
+
 /// Takes entries already out of the registry, so that no lock is held while it signals and sleeps.
 priv fn terminate_processes(procs: Vec<TrackedProcess>, grace_ms: u64) -> u64 needs { ProcessSignaler, std.sys.Clock } {
-    let signaled: Vec<u32> = []
+    let signaled: u64 = 0u64
+    let pending: Vec<TrackedProcess> = []
     for p in procs.view_of() {
-        if ProcessSignaler.send_signal(p.pid, std.os.SIGTERM) { signaled.push(p.pid) }
+        let reached = signal_tracked(p, std.os.SIGTERM)
+        if reached { signaled += 1u64 }
+        // A daemon may live on in the cgroup after the whole group is gone.
+        if reached || p.is_contained() { pending.push(p.clone()) }
     }
-    if grace_ms > 0u64 && !signaled.is_empty() {
+    if grace_ms > 0u64 && !pending.is_empty() {
         std.sys.Clock.sleep(std.time.millis(std.num.min<u64>(grace_ms, PROCESS_KILL_GRACE_MAX_MS).to_i64()))
-        for pid in signaled.view_of() {
-            if ProcessSignaler.send_signal(pid, SIGNAL_PROBE) {
-                let _ = ProcessSignaler.send_signal(pid, std.sys.SIGKILL)
+        for p in pending.view_of() {
+            if p.is_contained() || signal_tracked(p, SIGNAL_PROBE) {
+                let _ = signal_tracked(p, std.sys.SIGKILL)
             }
         }
     }
-    signaled.len()
+    signaled
 }

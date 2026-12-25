@@ -1,0 +1,242 @@
+/// Containment for agent child processes on Linux: systemd scopes, whole-cgroup kills, and a journal of live
+/// children that lets a restarted server end what a crashed one left behind.
+///
+/// Everything here degrades to "not available" where systemd, cgroup v2 or `/proc` is missing.
+namespace agent
+
+priv const CGROUP_ROOT: str = "/sys/fs/cgroup"
+priv const PROC_JOURNAL_DIR: str = "live-procs"
+priv const PROC_JOURNAL_SUFFIX: str = ".json"
+/// Longest a helper such as `systemctl` or `kill` may take.
+priv const SCOPE_HELPER_TIMEOUT_NS: u64 = 2_000_000_000u64
+priv const SCOPE_STOP_TIMEOUT_NS: u64 = 5_000_000_000u64
+
+@derive(Eq, Show)
+pub struct ScopeConfig {
+    pub slice_name: str
+    /// `.scope` is appended when missing. Must not be in use by another live unit.
+    pub unit_name: str
+    /// Such as `4G`; empty sets no limit.
+    pub memory_max: str = ""
+    pub cpu_weight: u64 = 10u64
+    pub tasks_max: str = "25%"
+}
+
+priv fn helper_command(program: str, args: Vec<str>, timeout_ns: u64) -> std.sys.Command {
+    std.sys.Command { program: program.clone(), args: args.clone(), cwd: "", stdout: .Null, stderr: .Null, timeout_ns: timeout_ns }
+}
+
+/// The helper's exit code, or `.None` when it could not be run to an exit.
+priv fn run_helper(program: str, args: Vec<str>, timeout_ns: u64 = SCOPE_HELPER_TIMEOUT_NS) -> Option<u8> needs { std.sys.Process } {
+    if (try std.sys.Process.run_status(helper_command(program, args, timeout_ns))) is .Ok(out) && out.status is .Code { code } {
+        return .Some(code)
+    }
+    .None
+}
+
+/// Whether [[wrap_command_in_scope]] works here, found by starting a scope that ends at once. Takes some
+/// milliseconds, and two seconds at most, so ask once at startup and keep the answer.
+pub fn systemd_run_available() -> bool needs { std.sys.Process } {
+    run_helper("systemd-run", ["--user", "--scope", "--quiet", "--no-ask-password", "--", "true"]) == .Some(0u8)
+}
+
+priv fn scope_unit_name(unit: str) -> str {
+    if unit.ends_with(".scope") { unit.clone() } else { "${unit}.scope" }
+}
+
+/// `cmd` as it runs inside its own systemd user scope. `systemd-run` replaces itself with the program, so the
+/// child keeps its pid and process group, and `cwd`, `env`, streams and timeout carry over. An `env` that
+/// replaces the inherited one must keep `XDG_RUNTIME_DIR`, which is how `systemd-run` finds the user's systemd.
+pub fn wrap_command_in_scope(cmd: std.sys.Command, config: ScopeConfig) -> std.sys.Command {
+    let args: Vec<str> = [
+        "--user",
+        "--scope",
+        "--quiet",
+        "--no-ask-password",
+        "--slice=${config.slice_name}",
+        "--unit=${scope_unit_name(config.unit_name)}",
+        "--property=TimeoutStopSec=10s",
+        "--property=Delegate=yes",
+        "--property=CPUWeight=${config.cpu_weight}",
+        "--property=IOWeight=10",
+        "--property=TasksMax=${config.tasks_max}",
+    ]
+    if !config.memory_max.is_empty() {
+        args.push("--property=MemoryMax=${config.memory_max}")
+    }
+    args.push("--")
+    args.push(cmd.program.clone())
+    for a in cmd.args.view_of() { args.push(a.clone()) }
+    let wrapped = cmd.clone()
+    wrapped.program = "systemd-run"
+    wrapped.args = args
+    wrapped
+}
+
+/// `path` without outer slashes, or `.None` when it names the root or could lead outside it.
+priv fn clean_cgroup_path(path: str) -> Option<str> {
+    let clean = ""
+    for part in std.text.split(path, "/") {
+        if part == "." || part == ".." { return .None }
+        if part.is_empty() { continue }
+        if !clean.is_empty() { clean.push("/") }
+        clean.push(part)
+    }
+    if clean.is_empty() { .None } else { .Some(clean) }
+}
+
+/// The cgroup v2 path of `pid` below the cgroup root, or `.None` when it is gone or has none.
+pub fn read_proc_cgroup(pid: u32) -> Option<str> needs { std.sys.Fs } {
+    cgroup_of("${pid}")
+}
+
+priv fn cgroup_of(proc_name: str) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(text) = try { std.sys.Fs.read("/proc/${proc_name}/cgroup")? } else { return .None }
+    for line in std.text.split(std.text.from_utf8_lossy(text.view_of()), "\n") {
+        if line.starts_with("0::") { return clean_cgroup_path(line[3u64..line.len()]) }
+    }
+    .None
+}
+
+/// Kills every process in `cgroup_path` and below at once, also those that left their process group or session
+/// (Linux 5.14 and later). False when that is not possible. Refuses a cgroup that holds this process.
+pub fn kill_cgroup_atomic(cgroup_path: str) -> bool needs { std.sys.Fs } {
+    let .Some(target) = clean_cgroup_path(cgroup_path) else { return false }
+    if cgroup_of("self") is .Some(own) && "${own}/".starts_with("${target}/") { return false }
+    let control = "${CGROUP_ROOT}/${target}/cgroup.kill"
+    if !(std.sys.Fs.exists(control) ?? false) { return false }
+    (try std.sys.Fs.write(control, std.bytes.of_str("1").view_of().to_vec())).is_ok()
+}
+
+/// Sends `SIGKILL` to every process of a user unit. A name without a unit suffix means a scope.
+pub fn stop_scope_unit(unit_name: str) -> bool needs { std.sys.Process } {
+    if unit_name.is_empty() { return false }
+    run_helper("systemctl", ["--user", "kill", "--signal=SIGKILL", "--", scope_unit_name(unit_name)], SCOPE_STOP_TIMEOUT_NS) == .Some(0u8)
+}
+
+priv fn signal_arg(sig: i32) -> str {
+    match sig {
+        15i32 => "TERM"
+        9i32 => "KILL"
+        _ => "${sig}"
+    }
+}
+
+/// Signals every process in group `pgid`: `.Some(false)` when the group is empty or may not be signaled, `.None`
+/// when no `kill` program could be run. `std.sys.Process.kill` takes no negative pid, hence the program.
+/// Refuses groups 0 and 1, whose negations mean this process's own group and every process there is.
+pub fn signal_process_group(pgid: u32, sig: i32) -> Option<bool> needs { std.sys.Process } {
+    if pgid <= 1u32 { return .Some(false) }
+    if run_helper("/bin/kill", ["-s", signal_arg(sig), "--", "-${pgid}"]) is .Some(code) {
+        return .Some(code == 0u8)
+    }
+    // Slim images ship no `kill` program, but every shell has it built in.
+    match run_helper("/bin/sh", ["-c", "kill -s \"$1\" -- \"-$2\"", "sh", signal_arg(sig), "${pgid}"]) {
+        .Some(code) => .Some(code == 0u8)
+        .None => .None
+    }
+}
+
+/// Identifies this boot of the machine; empty where Linux's `/proc` is missing.
+pub fn read_boot_id() -> str needs { std.sys.Fs } {
+    let .Ok(raw) = try { std.sys.Fs.read("/proc/sys/kernel/random/boot_id")? } else { return "" }
+    std.text.from_utf8_lossy(raw.view_of()).trim()
+}
+
+/// Field 22, `starttime`, of a `/proc/<pid>/stat` line. The command name in field 2 may itself hold spaces and
+/// parentheses, so fields are counted from the last `)`.
+pub fn parse_proc_start_ticks(stat: str) -> Option<u64> {
+    let .Some(close) = std.bytes.rfind_byte(stat, ')') else { return .None }
+    // The first field here is field 3.
+    let fields = std.text.split_whitespace(stat[close + 1u64..stat.len()])
+    if fields.len() < 20u64 { return .None }
+    let ticks: Option<u64> = try std.num.parse_u64(fields[19u64])
+    ticks
+}
+
+/// When `pid` started, in clock ticks since boot. With the boot id this tells a process from a later one that was
+/// given the same pid.
+pub fn read_proc_start_ticks(pid: u32) -> Option<u64> needs { std.sys.Fs } {
+    let .Ok(raw) = try { std.sys.Fs.read("/proc/${pid}/stat")? } else { return .None }
+    parse_proc_start_ticks(std.text.from_utf8_lossy(raw.view_of()))
+}
+
+/// A live child as [[save_proc_journal]] writes it to disk.
+@derive(std.Json, Eq, Show)
+pub struct PersistedProcRecord {
+    pub id: str
+    pub pid: u32
+    /// The child's process group when it leads one, else 0.
+    pub pgid: u32
+    pub turn_id: str
+    pub label: str
+    pub boot_id: str
+    pub start_ticks: u64
+    pub scope_unit: str = ""
+    pub cgroup_path: str = ""
+}
+
+/// The journal file for `id`. Bytes that are not plain in a file name are escaped, so no two ids share a file and
+/// none leaves the directory.
+priv fn proc_journal_path(state_dir: str, id: str) -> str {
+    let name = ""
+    for b in std.bytes.of_str(id) {
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if plain { name.push(std.text.from_utf8_lossy([b])) } else { name.push("%${b}.") }
+    }
+    "${state_dir}/${PROC_JOURNAL_DIR}/${name}${PROC_JOURNAL_SUFFIX}"
+}
+
+/// Records a live child under `state_dir`. Best effort: a child that cannot be recorded still runs, and only
+/// [[reap_stale_proc_journals]] misses it.
+pub fn save_proc_journal(state_dir: str, rec: PersistedProcRecord) needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all("${state_dir}/${PROC_JOURNAL_DIR}") ?? ()
+    std.sys.Fs.write_atomic(proc_journal_path(state_dir, rec.id), std.json.encode<PersistedProcRecord>(rec)) ?? ()
+}
+
+/// Drops the record of a child that has ended. Does nothing when there is none.
+pub fn remove_proc_journal(state_dir: str, id: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove(proc_journal_path(state_dir, id)) ?? ()
+}
+
+/// Kills the children that an earlier server on `state_dir` recorded and never removed, then deletes every record.
+/// Call it at startup, before anything is recorded. Returns how many were killed.
+///
+/// A recorded pid is only signaled when the boot and the process's start time still match; otherwise it is gone, and
+/// its number may belong to something else by now.
+pub fn reap_stale_proc_journals(state_dir: str) -> u64 needs { std.sys.Fs, std.sys.Process } {
+    let dir = "${state_dir}/${PROC_JOURNAL_DIR}"
+    let .Ok(entries) = try { std.sys.Fs.list(dir)? } else { return 0u64 }
+    let boot_id = read_boot_id()
+    let killed: u64 = 0u64
+    for entry in entries.view_of() {
+        if !entry.name.ends_with(PROC_JOURNAL_SUFFIX) { continue }
+        let path = "${dir}/${entry.name}"
+        if read_proc_record(path) is .Some(rec) && is_same_process(rec, boot_id) && kill_recorded(rec) {
+            killed += 1u64
+        }
+        std.sys.Fs.remove(path) ?? ()
+    }
+    killed
+}
+
+priv fn read_proc_record(path: str) -> Option<PersistedProcRecord> needs { std.sys.Fs } {
+    let .Ok(raw) = try { std.sys.Fs.read(path)? } else { return .None }
+    let rec: Result<PersistedProcRecord, std.json.Bad> = try std.json.decode<PersistedProcRecord>(std.text.from_utf8_lossy(raw.view_of()))
+    rec.ok()
+}
+
+priv fn is_same_process(rec: PersistedProcRecord, boot_id: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if boot_id.is_empty() || rec.boot_id != boot_id { return false }
+    if rec.pid <= 1u32 || rec.pid == std.sys.Process.pid() { return false }
+    read_proc_start_ticks(rec.pid) == .Some(rec.start_ticks)
+}
+
+priv fn kill_recorded(rec: PersistedProcRecord) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let hit = kill_cgroup_atomic(rec.cgroup_path)
+    if !hit && !rec.scope_unit.is_empty() { hit = stop_scope_unit(rec.scope_unit) }
+    // Only the leader's identity was checked, so only a group it leads is known to be the recorded one.
+    if rec.pgid == rec.pid && signal_process_group(rec.pgid, std.sys.SIGKILL) == .Some(true) { return true }
+    if (try std.sys.Process.kill(rec.pid.to_u64(), std.sys.SIGKILL)).is_ok() { hit = true }
+    hit
+}

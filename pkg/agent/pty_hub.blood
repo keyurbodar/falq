@@ -8,6 +8,10 @@ namespace agent
 /// Chunks queued per attached client; one that falls this far behind is detached and reconnects.
 priv const SUBSCRIBER_QUEUE: u64 = 1024u64
 pub const PTY_READ_CHUNK: u64 = 4096u64
+/// How long a closing terminal gets to exit by itself: this many waits without output, and reads in all.
+priv const PTY_HANGUP_WAITS: u64 = 20u64
+priv const PTY_HANGUP_WAIT_MS: i64 = 10i64
+priv const PTY_HANGUP_READS: u64 = 256u64
 /// Lines above the screen that a client gets when it attaches.
 priv const REPLAY_SCROLLBACK_ROWS: u64 = 200u64
 /// Homes the cursor, then erases the screen and the scrollback. Unlike a reset it leaves the modes that the
@@ -133,15 +137,21 @@ priv fn TermEntry.ingest(mut e: TermEntry, data: [u8]) {
 }
 
 priv fn TermEntry.finish(mut e: TermEntry, reason: str) needs { pty.PtySys, std.os.Libc } {
-    if e.backend is .Local { pty_handle } {
+    if e.retire(reason) is .Some(pty_handle) {
         close_pty(pty_handle)
     }
+}
+
+/// Marks `e` exited, tells its clients and lets them go. Returns the PTY for the caller to close, if it had one.
+priv fn TermEntry.retire(mut e: TermEntry, reason: str) -> Option<u64> {
+    let handle: Option<u64> = if e.backend is .Local { pty_handle } { .Some(pty_handle) } else { .None }
     e.backend = .Exited
     e.broadcast(.Exited { reason: reason.clone() })
     for sub in e.subscribers {
         release_subscriber(sub)
     }
     e.subscribers = []
+    handle
 }
 
 priv fn TermEntry.info(e: TermEntry) -> TerminalInfo {
@@ -186,14 +196,24 @@ priv fn terminal_replay_vt(term: vt.Terminal) -> str {
 /// The shell's environment is the allowlisted part of `base_env` and a default `PATH`. It runs `shell`, or
 /// when that is empty the `SHELL` of `base_env`, falling back to `/bin/bash` and `/bin/sh`.
 pub fn open_pty(cwd: str, size: pty.WinSize, base_env: Vec<str> = [], shell: str = "") -> u64 needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    provide { NoopProcessTracker } { open_pty_tracked(cwd, size, base_env, shell)? }
+}
+
+/// [[open_pty]], reporting the shell to [[ProcessTracker]]. Close it with [[close_pty_tracked]] under the same tracker.
+pub fn open_pty_tracked(cwd: str, size: pty.WinSize, base_env: Vec<str> = [], shell: str = "") -> u64 needs { pty.PtySys, std.os.Libc, ProcessTracker } fails { std.sys.IoError } {
     let shells: Vec<str> = if shell.is_empty() { shell_candidates(base_env.view_of()) } else { [shell.clone()] }
     let p = spawn_shell(shells.view_of(), pty.SpawnOptions {
         cwd: cwd.clone(),
         size: size,
         env: sanitized_pty_env_from(base_env.view_of(), []),
     })?
+    let pid = p.process_id().raw()
     match std.hot.try_box_new_shared<pty.Pty>(move p) {
-        .Ok(h) => h
+        .Ok(h) => {
+            // A PTY child leads its own session, and so its own group.
+            ProcessTracker.track(pid, pid, "pty")
+            h
+        }
         .Err(p_back) => {
             let _ = pty.Pty.kill_and_close(move p_back)
             fail std.sys.IoError { kind: .Other { code: 0i32 }, path: "pty.box_full" }
@@ -202,8 +222,35 @@ pub fn open_pty(cwd: str, size: pty.WinSize, base_env: Vec<str> = [], shell: str
 }
 
 pub fn close_pty(h: u64) needs { pty.PtySys, std.os.Libc } {
+    provide { NoopProcessTracker } { close_pty_tracked(h) }
+}
+
+/// [[close_pty]] for a PTY from [[open_pty_tracked]].
+pub fn close_pty_tracked(h: u64) needs { pty.PtySys, std.os.Libc, ProcessTracker } {
     if std.hot.try_box_take<pty.Pty>(h) is .Some(p) {
+        ProcessTracker.untrack(p.process_id().raw())
         let _ = pty.Pty.kill_and_close(move p)
+    }
+}
+
+/// Closes PTYs whose programs may still want to save something: terminate and hangup to all of them, then a moment to
+/// leave, then the kill. May take [[PTY_HANGUP_WAITS]] waits for each, so hold no lock that others need.
+priv fn hang_up_ptys(handles: [u64]) needs { pty.PtySys, std.os.Libc } {
+    for h in handles {
+        // Once the shell has gone, nothing here can signal the jobs it leaves behind. Interactive shells ignore
+        // SIGTERM and exit on SIGHUP, so this order reaches jobs that ignore hangups, as `nohup` makes them.
+        let _ = control_pty(h, .Signal { name: "SIGTERM" })
+        let _ = control_pty(h, .Signal { name: "SIGHUP" })
+    }
+    let buf = std.bytes.Bytes.with_capacity(PTY_READ_CHUNK)
+    for h in handles {
+        let waits: u64 = 0u64
+        // Reading keeps a program that prints on its way out from blocking. The end of output means all have left.
+        for _ in 0u64..PTY_HANGUP_READS {
+            if waits == PTY_HANGUP_WAITS || read_pty(h, mut buf, PTY_HANGUP_WAIT_MS) { break }
+            if buf.is_empty() { waits += 1u64 }
+        }
+        close_pty(h)
     }
 }
 
@@ -479,25 +526,56 @@ pub fn TerminalHubState.clear(mut h: TerminalHubState, id: str) -> bool {
     }).is_some()
 }
 
-/// Closes session `id`. A remote one returns its tunnel stream so the caller can close it there too.
-pub fn TerminalHubState.close(mut st: TerminalHubState, id: str) -> TermRoute needs { pty.PtySys, std.os.Libc } {
-    let .Some(entry) = st.sessions.remove(id) else {
-        return .Refused { reason: "terminal session not found" }
+/// Takes session `id` out of the hub without ending it, so that [[hang_up_entries]] can do that after the hub's
+/// lock is released.
+priv fn TerminalHubState.take(mut st: TerminalHubState, id: str) -> Option<TermEntry> {
+    st.sessions.remove(id)
+}
+
+priv fn TerminalHubState.take_all(mut st: TerminalHubState) -> Vec<TermEntry> {
+    let out: Vec<TermEntry> = []
+    for id in st.sessions.keys() {
+        if st.sessions.remove(id) is .Some(e) { out.push(move e) }
     }
-    let route: TermRoute = if entry.backend is .Remote { machine_id, stream_id } {
+    out
+}
+
+/// Where the close of `e` still has to be sent.
+priv fn TermEntry.close_route(e: TermEntry) -> TermRoute {
+    if e.backend is .Remote { machine_id, stream_id } {
         .Forward { machine_id: machine_id.clone(), stream_id: stream_id }
     } else {
         .Applied
     }
+}
+
+/// Ends sessions already out of the hub, giving their programs a moment to leave.
+priv fn hang_up_entries(move entries: Vec<TermEntry>) needs { pty.PtySys, std.os.Libc } {
+    let handles: Vec<u64> = []
+    for e in mut entries {
+        if e.retire("terminal closed") is .Some(h) { handles.push(h) }
+    }
+    hang_up_ptys(handles.view_of())
+}
+
+/// Closes session `id`. A remote one returns its tunnel stream so the caller can close it there too.
+/// Kills a local shell outright, since the caller likely holds the hub's lock; [[close_terminal]] does not.
+pub fn TerminalHubState.close(mut st: TerminalHubState, id: str) -> TermRoute needs { pty.PtySys, std.os.Libc } {
+    let .Some(entry) = st.take(id) else {
+        return .Refused { reason: "terminal session not found" }
+    }
+    let route = entry.close_route()
     entry.finish("terminal closed")
     route
 }
 
+/// Closes every session. Owning the hub means nobody else can be waiting for its lock.
 pub fn TerminalHubState.close_all(move st: TerminalHubState) needs { pty.PtySys, std.os.Libc } {
-    st.close_each()
+    hang_up_entries(st.take_all())
 }
 
-/// Closes every session, leaving the hub usable.
+/// Closes every session, leaving the hub usable. Kills shells as [[TerminalHubState.close]] does; with a shared hub
+/// use [[close_all_terminals]].
 pub fn TerminalHubState.close_each(mut st: TerminalHubState) needs { pty.PtySys, std.os.Libc } {
     for id in st.sessions.keys() {
         let _ = st.close(id)
@@ -539,16 +617,22 @@ pub fn control_terminal(
 }
 
 /// Closes terminal `id`, telling the owning node when it is remote. Returns whether it existed.
+/// Other terminals stay usable while its shell exits.
 pub fn close_terminal(
     terms: std.sync.Shared<std.sync.Mutex<TerminalHubState>>,
     id: str,
 ) -> bool needs { pty.PtySys, std.os.Libc, NodeTunnel } {
-    match std.sync.Shared.with_mutex<TerminalHubState, TermRoute>(terms, { mut st => st.close(id) }) {
-        .Applied => true
-        .Refused { .. } => false
-        .Forward { machine_id, stream_id } => {
-            let _ = NodeTunnel.send(machine_id, stream_id, .PtyClose { reason: "terminal closed" })
-            true
-        }
+    let taken = std.sync.Shared.with_mutex<TerminalHubState, Option<TermEntry>>(terms, { mut st => st.take(id) })
+    let .Some(entry) = move taken else { return false }
+    let route = entry.close_route()
+    hang_up_entries([move entry])
+    if route is .Forward { machine_id, stream_id } {
+        let _ = NodeTunnel.send(machine_id, stream_id, .PtyClose { reason: "terminal closed" })
     }
+    true
+}
+
+/// [[TerminalHubState.close_each]] without holding the hub's lock while the shells exit.
+pub fn close_all_terminals(terms: std.sync.Shared<std.sync.Mutex<TerminalHubState>>) needs { pty.PtySys, std.os.Libc } {
+    hang_up_entries(std.sync.Shared.with_mutex<TerminalHubState, Vec<TermEntry>>(terms, { mut st => st.take_all() }))
 }

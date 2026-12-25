@@ -31,6 +31,18 @@ pub struct TurnOptions {
     pub attachment_ids: Vec<str> = []
     pub response_schema_json: str = ""
     pub config_overrides: Map<str, str> = Map.new()
+    /// One of the `RUNTIME_*` modes; empty means `auto`.
+    pub runtime_mode: str = ""
+    /// Empty leaves it to the model's configuration.
+    pub reasoning_effort: str = ""
+    /// The step limit; 0 leaves it to the caller's default.
+    pub max_steps: u64 = 0u64
+    /// The only tools the turn may call; empty allows every usable one.
+    pub allowed_tools: Vec<str> = []
+    /// Groups tasks that were delegated together.
+    pub cohort_id: str = ""
+    /// When the parent hears about this work: `settled_only` or `always`.
+    pub completion_wake: str = "settled_only"
 }
 
 @derive(Eq, Show)

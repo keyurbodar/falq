@@ -54,6 +54,43 @@ pub fn inherit_mode(origin: str, own: str) -> str {
     if own.is_empty() { "default" } else { own.clone() }
 }
 
+/// How freely a turn's tools run, apart from what the turn is for (`interaction_mode`). From least to most permissive.
+pub const RUNTIME_APPROVAL_REQUIRED: str = "approval-required"
+pub const RUNTIME_AUTO: str = "auto"
+pub const RUNTIME_FULL_ACCESS: str = "full-access"
+
+/// Orders runtime modes by permissiveness. An unset mode is `auto`, and an unknown one ranks as the most restricted, so
+/// that a misspelled mode never grants anything.
+pub fn runtime_mode_rank(mode: str) -> u64 {
+    match mode {
+        "full-access" => 2u64
+        "auto" | "auto-accept-edits" | "" => 1u64
+        _ => 0u64
+    }
+}
+
+/// Whether `requested` is more permissive than `ceiling` allows.
+pub fn is_runtime_mode_above(requested: str, ceiling: str) -> bool {
+    runtime_mode_rank(requested) > runtime_mode_rank(ceiling)
+}
+
+/// The runtime mode of work that a turn in `origin` hands on: `requested`, or `origin` when nothing was requested, but
+/// never above `origin`. Always one of the `RUNTIME_*` modes.
+pub fn inherit_runtime_mode(origin: str, requested: str) -> str {
+    let own = if requested.is_empty() || is_runtime_mode_above(requested, origin) { origin } else { requested }
+    match runtime_mode_rank(own) {
+        0u64 => RUNTIME_APPROVAL_REQUIRED
+        1u64 => RUNTIME_AUTO
+        _ => RUNTIME_FULL_ACCESS
+    }
+}
+
+/// Whether a human must approve each tool call. `interaction_mode` could ask for it before `runtime_mode` existed, and
+/// persisted turns still do.
+pub fn needs_tool_approval(interaction_mode: str, runtime_mode: str) -> bool {
+    interaction_mode == MODE_APPROVAL_REQUIRED || runtime_mode_rank(runtime_mode) == 0u64
+}
+
 /// Journal ids for steering live far above the LLM/tool sequence, so adding a steering message never
 /// renumbers the steps a replay looks up.
 priv const STEER_STEP_BASE: i64 = 1_000_000

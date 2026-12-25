@@ -47,7 +47,7 @@ priv fn spec_names(filter: ToolSpecFilter) -> Vec<str> {
 
 test "filtered tool specs drop MCP tools without a server and top-level tools for a subagent" {
     let mcp = ["mcp_tool_search", "mcp_tool_call", "mcp_resource_read"]
-    let top = ["ask_user", "ask_secret", "todo_write", "todo_read", "manage_skill", "core_memory_set", "delegate_task"]
+    let top = ["ask_user", "ask_secret", "todo_write", "todo_read", "manage_skill", "core_memory_set"]
     let all = builtin_tool_specs().len()
     assert builtin_tool_specs_filtered(ToolSpecFilter { has_mcp: true, is_subagent: false }) == builtin_tool_specs()
     assert spec_names(ToolSpecFilter { has_mcp: false, is_subagent: false }).len() == all - mcp.len()
@@ -278,11 +278,11 @@ test "a lean turn starts with the core tools it can use, and loaded ones follow 
         assert is_core_builtin_tool(name)
     }
     let least = ToolSpecFilter { lean_core: true, has_mcp: false, is_subagent: true, interactive: false, has_skills: false }
-    assert spec_names(least) == ["read_file", "write_file", "edit_file", "bash", "glob", "grep", "tool_load", "codemode", "web_fetch", "web_search"]
+    assert spec_names(least) == ["read_file", "write_file", "edit_file", "bash", "glob", "grep", "tool_load", "delegate_task", "codemode", "web_fetch", "web_search"]
     // Loading adds to the end only, once, and never what the turn cannot use.
     let loaded = ToolSpecFilter { loaded_tools: ["rewind", "ast", "rewind", "bash", "nope", "todo_write"], ..least.clone() }
     let names = spec_names(loaded)
-    assert names.slice(0u64, 10u64) == spec_names(least) && names.slice(10u64, names.len()) == ["rewind", "ast"]
+    assert names.slice(0u64, 11u64) == spec_names(least) && names.slice(11u64, names.len()) == ["rewind", "ast"]
 }
 
 test "the index names every deferred tool once, and stays the same as tools are loaded" {

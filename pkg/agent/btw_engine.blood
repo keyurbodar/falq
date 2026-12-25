@@ -1,0 +1,341 @@
+/// `/btw` side chat: answers a question about a thread while the thread's own turn goes on. It reads the
+/// thread's history and may inspect files, and changes neither.
+namespace agent
+
+/// One question of a side chat and what came of it. The host keeps these beside the thread, never in its history.
+@derive(std.Json, Eq, Show)
+pub struct BtwTurnRecord {
+    pub turn_id: str
+    pub question: str
+    pub answer: str = ""
+    /// `running`, `complete`, `cancelled` or `error`.
+    pub status: str = "complete"
+    pub error: str = ""
+    /// What the answer suggested telling the main turn; see [[extract_btw_inject]].
+    pub inject_text: str = ""
+    pub created_at: i64 = 0i64
+    pub updated_at: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BtwOptions {
+    pub model: str = ""
+    /// The most LLM calls one question may take, the one that answers included; `0` means 6.
+    pub max_steps: u64 = BTW_DEFAULT_STEPS
+    /// The main turn is running right now.
+    pub working: bool = false
+    /// The model may suggest a steering note for the main turn.
+    pub allow_inject: bool = false
+    /// Show the model only read-only tools: what the host passes to [[BtwToolSpecs]]. Whatever is shown,
+    /// [[run_btw_turn]] never runs any other tool.
+    pub read_only_tools: bool = true
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BtwResult {
+    /// The text to show, without the steering note. Unless `status` is `complete`, whatever had arrived.
+    pub answer: str
+    pub inject_text: str
+    /// `complete`, `cancelled` or `error`.
+    pub status: str
+    pub error: str = ""
+    /// The whole prompt of every step, `cached_input_tokens` included.
+    pub input_tokens: u64 = 0u64
+    pub output_tokens: u64 = 0u64
+    pub cached_input_tokens: u64 = 0u64
+    /// How many tools ran. Refused calls do not count.
+    pub tool_calls: u64 = 0u64
+}
+
+priv const BTW_DEFAULT_STEPS: u64 = 6u64
+priv const BTW_COMPLETE: str = "complete"
+priv const BTW_CANCELLED: str = "cancelled"
+priv const BTW_ERROR: str = "error"
+priv const INJECT_OPEN: str = "<inject>"
+priv const INJECT_CLOSE: str = "</inject>"
+priv const BTW_PENDING_TOOL_OUTPUT: str = "[no result yet: this call belongs to the main thread]"
+priv const BTW_LAST_STEP_NUDGE: str = "No tool calls are left for this side question. Answer it now from what you have."
+
+/// Whether a side chat may run this call. `ast` counts by its `op`, read as the tool itself reads it; an
+/// `op` that is missing, unreadable or unknown is refused.
+pub fn is_btw_allowed_tool(name: str, args_json: str) -> bool {
+    match name {
+        "read_file" | "hashline_read" | "grep" | "glob" | "syntax_search" => true
+        "ast" => {
+            let op = try {
+                arg_req_str(parse_tool_args_object(name, args_json)?, "op")?
+            } catch {
+                ToolError { .. } => return false
+            }
+            match op {
+                "outline" | "read_symbol" | "find_symbol" | "list_symbols" | "pattern_search" | "query" | "deps" => true
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+/// The tools to show in a side chat. `ast` stays, since only the arguments of a call tell whether it writes.
+pub fn filter_btw_tools(tools: [ToolSpec]) -> Vec<ToolSpec> {
+    [t.clone() for t in tools if t.name == "ast" || is_btw_allowed_tool(t.name, "")]
+}
+
+/// Offers a side chat's model the read-only built-in tools; provide it to the `Llm` layer of the side chat,
+/// with `McpTools.None`. A provider that caches tools ahead of the system prompt, as Anthropic does, reuses the parent
+/// thread's cache only if it is offered the same tools. There, give the side chat the parent's tool layers instead.
+pub layer BtwToolSpecs(read_only: bool): ExtraToolSpecs {
+    fn filter_builtin(specs: Vec<ToolSpec>) -> Vec<ToolSpec> {
+        if read_only { filter_btw_tools(specs.view_of()) } else { specs.clone() }
+    }
+}
+
+/// The user message that asks a side question. The rules travel here, because a changed system prompt would
+/// lose the parent's prompt cache.
+pub fn format_btw_question(question: str, working: bool, allow_inject: bool) -> str {
+    let lines: Vec<str> = [
+        "[Side Question — /btw]",
+        "Answer concisely from the conversation so far. If that is not enough, inspect files with the read-only tools.",
+        "Never propose or attempt edits: this side chat does not change the main thread or any file.",
+    ]
+    if working {
+        lines.push("The main agent is currently running in parallel; leave its work to it.")
+    }
+    if allow_inject {
+        lines.push("If this question should steer the main agent, also put one concise steering note inside ${INJECT_OPEN}...${INJECT_CLOSE}.")
+    }
+    lines.push("")
+    lines.push(question.trim())
+    std.text.join(lines, "\n")
+}
+
+/// A stand-in result for each tool call that the end of `history` leaves open, as it does while the main
+/// turn runs tools. Providers reject a request with an unanswered call.
+priv fn pending_tool_results(history: [Message]) -> Vec<Message> {
+    let at = history.len()
+    while at > 0u64 && history[at - 1u64].has_role(.Tool) {
+        at -= 1u64
+    }
+    if at == 0u64 {
+        return []
+    }
+    let answers = history[at..history.len()]
+    [
+        tool_message(tc, ToolOutput { text: BTW_PENDING_TOOL_OUTPUT })
+        for tc in history[at - 1u64].tool_calls
+        if !answers.any({ m => m.tool_call_id == tc.id })
+    ]
+}
+
+/// The messages of a side question: `parent_history` unchanged, so that the provider's prompt cache still
+/// applies, then the completed earlier turns of the side chat, then `question`.
+pub fn build_btw_messages(
+    parent_history: [Message],
+    prior_btw_turns: [BtwTurnRecord],
+    question: str,
+    working: bool,
+    allow_inject: bool,
+) -> Vec<Message> {
+    let out: Vec<Message> = Vec.with_capacity(parent_history.len() + prior_btw_turns.len() * 2u64 + 1u64)
+    for m in parent_history {
+        out.push(m.clone())
+    }
+    out.append_move(pending_tool_results(parent_history))
+    for turn in prior_btw_turns {
+        // An answer that was only a steering note leaves no text, and providers reject an empty message.
+        let answer = if turn.answer.trim().is_empty() { turn.inject_text.clone() } else { turn.answer.clone() }
+        if turn.status != BTW_COMPLETE || answer.trim().is_empty() {
+            continue
+        }
+        out.push(user_message(format_btw_question(turn.question, false, false)))
+        out.push(Message { role: Role.Assistant.as_str(), content: answer })
+    }
+    out.push(user_message(format_btw_question(question, working, allow_inject)))
+    out
+}
+
+/// Where `tag` next starts in `text` at or after `from`, in any letter case.
+priv fn find_tag(text: str, tag: str, from: u64) -> Option<u64> {
+    let b: [u8] = text
+    let at = from
+    while at < b.len() {
+        let open = text.find_from("<", at) ?? return .None
+        let end = open + tag.len()
+        if end > b.len() {
+            return .None
+        }
+        if std.bytes.eq_ignore_ascii_case(b, open, end, tag) {
+            return .Some(open)
+        }
+        at = open + 1u64
+    }
+    .None
+}
+
+/// The first closed `<inject>` block at or after `from`: where it starts, and where its closing tag starts.
+priv fn find_inject(answer: str, from: u64) -> Option<(u64, u64)> {
+    let .Some(open) = find_tag(answer, INJECT_OPEN, from) else { return .None }
+    let .Some(close) = find_tag(answer, INJECT_CLOSE, open + INJECT_OPEN.len()) else { return .None }
+    .Some((open, close))
+}
+
+/// The first steering note in `answer` that says anything. A tag that never closes is plain text.
+pub fn extract_btw_inject(answer: str) -> Option<str> {
+    let at = 0u64
+    while find_inject(answer, at) is .Some((open, close)) {
+        let inner = answer[open + INJECT_OPEN.len()..close].trim()
+        if !inner.is_empty() {
+            return .Some(inner)
+        }
+        at = close + INJECT_CLOSE.len()
+    }
+    .None
+}
+
+/// `answer` without its steering notes, for display.
+pub fn strip_btw_inject_tags(answer: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(answer.len())
+    let at = 0u64
+    while find_inject(answer, at) is .Some((open, close)) {
+        out.push_str(answer[at..open])
+        at = close + INJECT_CLOSE.len()
+    }
+    if at == 0u64 {
+        return answer.clone()
+    }
+    out.push_str(answer[at..answer.len()])
+    std.bytes.Bytes.into_str_lossy(move out).trim()
+}
+
+priv fn btw_result(status: str, answer: str, error: str, usage: TokenUsage, tool_calls: u64) -> BtwResult {
+    BtwResult {
+        answer: answer.clone(),
+        inject_text: "",
+        status: status.clone(),
+        error: error.clone(),
+        input_tokens: std.num.max(usage.input_tokens, 0i64).to_u64(),
+        output_tokens: std.num.max(usage.output_tokens, 0i64).to_u64(),
+        cached_input_tokens: std.num.max(usage.cache_read_tokens, 0i64).to_u64(),
+        tool_calls: tool_calls,
+    }
+}
+
+/// One LLM call of a side chat, and the text of it that `on_delta` already got.
+priv struct BtwStep {
+    pub reply: Result<LlmReply, LlmError>
+    pub seen: str
+}
+
+/// Makes one LLM call and passes its text on as it arrives, up to where the provider starts over. `gap`
+/// puts a blank line before it.
+priv fn stream_btw_step(model: str, system_prompt: str, messages: [Message], gap: bool, on_delta: str -> ()) -> BtwStep needs { Llm, TurnControl } {
+    let seen = std.bytes.Bytes.new()
+    let restarted = false
+    let reply: Result<LlmReply, LlmError> = try Llm.complete(model, system_prompt, messages, { d =>
+        match d {
+            .Text { text } => {
+                if !restarted && !text.is_empty() {
+                    if gap && seen.is_empty() {
+                        on_delta("\n\n")
+                    }
+                    seen.push_str(text)
+                    on_delta(text)
+                }
+            }
+            .Reset => {
+                restarted = true
+            }
+            .Thinking { .. } | .Alive => {}
+        }
+        !TurnControl.is_cancelled()
+    })
+    BtwStep { reply: reply, seen: std.bytes.Bytes.into_str_lossy(move seen) }
+}
+
+/// Answers one side question. `on_delta` gets the text as it arrives, steering tags included, with a blank
+/// line between steps; `BtwResult.answer` is the text to keep. `on_delta` cannot take text back, so when a provider starts
+/// a step over, the rest of that step arrives in one piece.
+pub fn run_btw_turn(
+    parent_system: str,
+    parent_history: [Message],
+    prior_btw_turns: [BtwTurnRecord],
+    question: str,
+    options: BtwOptions,
+    on_delta: str -> (),
+) -> BtwResult needs { Llm, ToolRunner, TurnControl } {
+    let msgs = build_btw_messages(parent_history, prior_btw_turns, question, options.working, options.allow_inject)
+    let max_steps = if options.max_steps == 0u64 { BTW_DEFAULT_STEPS } else { options.max_steps }
+    let usage = TokenUsage {}
+    let ran = 0u64
+    let spoke = false
+    let answer = ""
+
+    for step in 1u64..=max_steps {
+        if TurnControl.is_cancelled() {
+            return btw_result(BTW_CANCELLED, answer, "", usage, ran)
+        }
+        if step == max_steps && step > 1u64 {
+            msgs.push(user_message(BTW_LAST_STEP_NUDGE))
+        }
+        let sent = stream_btw_step(options.model, parent_system, msgs.view_of(), spoke, on_delta)
+        let seen = sent.seen.clone()
+        let reply = match sent.reply {
+            .Ok(r) => r.clone()
+            .Err(err) => {
+                let partial = if seen.is_empty() { answer.clone() } else { seen }
+                if err.status == TURN_CANCELLED_STATUS || TurnControl.is_cancelled() {
+                    return btw_result(BTW_CANCELLED, partial, "", usage, ran)
+                }
+                return btw_result(BTW_ERROR, partial, err.message, usage, ran)
+            }
+        }
+        usage = usage.plus(reply.usage)
+        if reply.text != seen && !reply.text.is_empty() {
+            // The provider did not stream, or started over after `seen`.
+            let continues = reply.text.starts_with(seen)
+            if !continues || (spoke && seen.is_empty()) {
+                on_delta("\n\n")
+            }
+            on_delta(if continues { reply.text[seen.len()..reply.text.len()].clone() } else { reply.text.clone() })
+        }
+        if !reply.text.is_empty() {
+            answer = reply.text.clone()
+            spoke = true
+        }
+
+        if reply.tool_calls.is_empty() {
+            if reply.text.trim().is_empty() {
+                return btw_result(BTW_ERROR, answer, "the model gave no answer", usage, ran)
+            }
+            let done = btw_result(BTW_COMPLETE, answer, "", usage, ran)
+            if options.allow_inject {
+                done.answer = strip_btw_inject_tags(answer)
+                done.inject_text = extract_btw_inject(answer) ?? ""
+            }
+            return done
+        }
+        if step == max_steps {
+            break
+        }
+
+        msgs.push(Message {
+            role: Role.Assistant.as_str(),
+            content: reply.text.clone(),
+            tool_calls: reply.tool_calls.clone(),
+            reasoning: reply.reasoning.clone(),
+        })
+        for tc in reply.tool_calls {
+            if TurnControl.is_cancelled() {
+                return btw_result(BTW_CANCELLED, answer, "", usage, ran)
+            }
+            let output = if is_btw_allowed_tool(tc.name, tc.args_json) {
+                ran += 1u64
+                read_tool_output(run_one_tool(tc), { t => budget_tool_output(t) })
+            } else {
+                ToolOutput { text: "error: tool '${tc.name}' is disabled in read-only /btw side-chat" }
+            }
+            msgs.push(tool_message(tc, output))
+        }
+    }
+    btw_result(BTW_ERROR, answer, "no answer within ${max_steps} steps", usage, ran)
+}

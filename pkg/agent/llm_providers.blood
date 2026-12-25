@@ -140,6 +140,63 @@ pub fn encode_chat_request_json(
     }, messages)?
 }
 
+/// Largest text attachment sent to a model, in decoded bytes.
+priv const MAX_TEXT_ATTACHMENT_BYTES: u64 = 131_072u64
+
+priv const TEXT_MIME_TYPES: [str; 12] = [
+    "application/json", "application/xml", "application/javascript", "application/x-javascript", "application/typescript", "application/x-typescript",
+    "application/yaml", "application/x-yaml", "application/toml", "application/sql", "application/x-sh", "application/x-ndjson",
+]
+
+/// Extensions of text files whose type browsers often report as unknown, or for `.ts` as a video.
+priv const TEXT_EXTENSIONS: [str; 58] = [
+    "txt", "md", "markdown", "mdx", "rst", "log", "csv", "tsv", "json", "jsonl", "ndjson", "json5", "xml", "yaml", "yml", "toml", "ini", "cfg", "conf",
+    "env", "html", "htm", "css", "scss", "less", "js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx", "vue", "svelte", "py", "rb", "rs", "go", "java", "kt",
+    "swift", "c", "h", "cc", "cpp", "hpp", "cs", "php", "lua", "sh", "bash", "zsh", "sql", "graphql", "proto", "diff", "blood",
+]
+
+priv fn is_text_like(att: Attachment) -> bool {
+    let mime = att.mime_type.split(";")[0].trim().lower()
+    if mime.starts_with("text/") || mime.ends_with("+json") || (mime.ends_with("+xml") && !mime.starts_with("image/")) {
+        return true
+    }
+    for known in TEXT_MIME_TYPES {
+        if mime == known {
+            return true
+        }
+    }
+    let ext = (std.path.extension(att.filename) ?? "").lower()
+    for known in TEXT_EXTENSIONS {
+        if ext == known {
+            return true
+        }
+    }
+    false
+}
+
+/// A text, code or data file as a message shows it: a line naming the file, then its content. `.None` when
+/// it is empty, over 128 KiB, not of a text type, or not UTF-8 text after all.
+pub fn decode_text_attachment(att: Attachment) -> Option<str> {
+    if att.base64_data.is_empty() || !is_text_like(att) {
+        return .None
+    }
+    // Every 4 characters hold at most 3 bytes, so anything longer need not be decoded to be refused.
+    if att.base64_data.len() > MAX_TEXT_ATTACHMENT_BYTES / 3u64 * 4u64 + 4u64 {
+        return .None
+    }
+    let raw = std.enc.base64_decode_vec(att.base64_data, .Standard) ?? return .None
+    if raw.len() > MAX_TEXT_ATTACHMENT_BYTES || raw.contains(0u8) {
+        return .None
+    }
+    let decoded = std.text.from_utf8_slice(raw.view_of()) ?? return .None
+    .Some("[Attached file: ${att.filename} (${att.mime_type})]\n${decoded}")
+}
+
+/// What a model that cannot take `att` as media is told about it: its text, else only its name and type.
+priv fn attachment_text(att: Attachment) -> str {
+    decode_text_attachment(att) ?? "[Attachment: ${att.filename} (${att.mime_type})]"
+}
+
 priv fn image_data_url(att: Attachment) -> str {
     "data:${att.mime_type};base64,${att.base64_data}"
 }
@@ -218,7 +275,7 @@ priv fn chat_body(r: BodyShape, messages: [Message]) -> str fails { std.json.Bad
                 } else {
                     w.begin_object()
                     w.field_str("type", "text")
-                    w.field_str("text", "[Attachment: ${att.filename} (${att.mime_type})]")
+                    w.field_str("text", attachment_text(att))
                     w.end_object()
                 }
             }
@@ -328,7 +385,7 @@ priv fn write_responses_user(mut w: std.json.Writer, m: Message) {
             w.field_str("image_url", image_data_url(att))
         } else {
             w.field_str("type", "input_text")
-            w.field_str("text", "[Attachment: ${att.filename} (${att.mime_type})]")
+            w.field_str("text", attachment_text(att))
         }
         w.end_object()
     }
@@ -739,6 +796,11 @@ priv fn anthropic_body(r: BodyShape, messages: [Message]) -> str fails { std.jso
                     write_anthropic_media(mut w, "image", att)
                 } else if att.mime_type == "application/pdf" && !att.base64_data.is_empty() {
                     write_anthropic_media(mut w, "document", att)
+                } else {
+                    w.begin_object()
+                    w.field_str("type", "text")
+                    w.field_str("text", attachment_text(att))
+                    w.end_object()
                 }
             }
             if !m.content.is_empty() {
@@ -782,6 +844,11 @@ priv fn write_gemini_media(mut w: std.json.Writer, att: Attachment) {
     w.field_str("data", att.base64_data)
     w.end_object()
     w.end_object()
+}
+
+/// Audio and video, which Gemini takes inline like images and PDFs. It refuses a request with any other type.
+priv fn is_gemini_media(att: Attachment) -> bool {
+    !att.base64_data.is_empty() && (att.mime_type.starts_with("audio/") || att.mime_type.starts_with("video/"))
 }
 
 pub fn encode_gemini_request_json(
@@ -857,8 +924,14 @@ priv fn gemini_body(r: BodyShape, messages: [Message]) -> str fails { std.json.B
             }
         } else {
             for att in m.attachments {
-                if !att.base64_data.is_empty() {
+                if att.is_image() || (att.mime_type == "application/pdf" && !att.base64_data.is_empty()) {
                     write_gemini_media(mut w, att)
+                } else if decode_text_attachment(att) is .Some(text) {
+                    write_gemini_text(mut w, text)
+                } else if is_gemini_media(att) {
+                    write_gemini_media(mut w, att)
+                } else {
+                    write_gemini_text(mut w, attachment_text(att))
                 }
             }
             if !m.content.is_empty() {

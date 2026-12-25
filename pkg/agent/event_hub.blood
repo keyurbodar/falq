@@ -411,7 +411,34 @@ priv fn write_usage(mut w: std.json.Writer, usage: TokenUsage) {
     w.end_object()
 }
 
-/// Publishes one agent event on `topic`.
+/// Most bytes of a tool's output one `tool_finished` frame carries, the note about the rest included.
+priv const MAX_TOOL_OUTPUT_BYTES: u64 = 32768u64
+
+/// The end of a cut tool output.
+priv const TOOL_OUTPUT_CUT: str = "\n[output truncated]"
+
+priv fn bound_tool_output(output: str) -> str {
+    if output.len() <= MAX_TOOL_OUTPUT_BYTES {
+        return output.clone()
+    }
+    "${output[0u64..output.floor_char_boundary(MAX_TOOL_OUTPUT_BYTES - TOOL_OUTPUT_CUT.len())]}${TOOL_OUTPUT_CUT}"
+}
+
+/// The `tool_finished` payload. `output` must already be scrubbed; `.None` leaves the field out.
+priv fn tool_finished_json(call_id: str, name: str, output: Option<str>, blocked: bool) -> str {
+    let w = std.json.Writer.new()
+    w.object { w =>
+        w.field_str("call_id", call_id)
+        w.field_str("name", name)
+        if output is .Some(text) {
+            w.field_str("output", bound_tool_output(text))
+        }
+        w.field_bool("blocked", blocked)
+    }
+    w.finish()
+}
+
+/// Publishes one agent event on `topic`. A tool's output is left out: only [[RedactingEventSink]] can scrub it.
 priv fn publish_agent_event(
     hub: std.sync.Shared<std.sync.Mutex<EventHubState>>,
     topic: str,
@@ -444,12 +471,8 @@ priv fn publish_agent_event(
             "tool_started"
         }
         .ToolFinished { call_id, name, output: _, blocked } => {
-            w.object { w =>
-                w.field_str("call_id", call_id)
-                w.field_str("name", name)
-                w.field_bool("blocked", blocked)
-            }
-            "tool_finished"
+            publish_event(hub, topic, "tool_finished", tool_finished_json(call_id, name, .None, blocked))
+            return
         }
         .StepFinished { step, usage, cumulative, tool_calls } => {
             // A step without tools normally ends the turn, whose `turn_finished` carries the same totals.
@@ -569,8 +592,8 @@ priv fn ends_inside_private_key(text: str) -> bool {
     false
 }
 
-/// [[HubEventSink]] for tools that stream raw output: secrets in it are replaced before the hub records
-/// or sends anything. Text, thinking and tool arguments pass unchanged.
+/// [[HubEventSink]] for tools that produce raw output: secrets in it are replaced before the hub records
+/// or sends anything, and `tool_finished` carries it. Text, thinking and tool arguments pass unchanged.
 pub layer RedactingEventSink(
     thread_id: str,
     hub: std.sync.Shared<std.sync.Mutex<EventHubState>>,
@@ -588,8 +611,9 @@ pub layer RedactingEventSink(
                 }
             }
             .ToolFinished { call_id, name, output, blocked } => {
+                // Scrubbed whole and only then cut, so no secret is split into a piece that goes unrecognized.
                 let clean = std.sync.Shared.with_mutex<SecretScrubber, str>(scrubber) { mut s => s.scrub(output) }
-                publish_agent_event(hub, topic, .ToolFinished { call_id: call_id.clone(), name: name.clone(), output: clean, blocked: blocked })
+                publish_event(hub, topic, "tool_finished", tool_finished_json(call_id, name, .Some(clean), blocked))
             }
             _ => publish_agent_event(hub, topic, ev)
         }

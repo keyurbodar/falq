@@ -97,13 +97,16 @@ pub fn probe_harness_binary(id: str, driver: str, binary: str) -> HarnessProbeRe
     }
 }
 
+/// How long a Claude CLI turn may take unless its request says otherwise.
+pub const CLAUDE_TIMEOUT_MS: u64 = 600_000u64
+
 @derive(Eq, Show)
 pub struct ClaudeRunRequest {
     pub prompt: str
     pub session_id: str = ""
     pub cwd: str = ""
     pub model: str = ""
-    pub timeout_ms: u64 = 120000u64
+    pub timeout_ms: u64 = CLAUDE_TIMEOUT_MS
     pub program: str = "claude"
     pub extra_args: Vec<str> = []
     /// The turn's interaction mode: `default`, `plan`, or a name in the harness's `mode_args`.
@@ -114,10 +117,26 @@ pub struct ClaudeRunRequest {
     pub env: Option<Vec<str>> = .None
     /// The environment captured at startup; only its allowlisted entries reach a local CLI, and none a remote one.
     pub base_env: Vec<str> = []
+    /// The CLI's `--mcp-config`: a JSON document or the path of one, "" for none. It is an argument, so other
+    /// local users can read it in the process list; pass a path when it holds secrets.
+    pub mcp_config_json: str = ""
+    /// Files sent along with the prompt, see [[claude_prompt]].
+    pub attachments: Vec<Attachment> = []
+}
+
+/// What the CLI is given to read: the prompt, then the content of each text attachment. The CLI takes text
+/// only here, so of any other attachment it is told just the name.
+pub fn claude_prompt(req: ClaudeRunRequest) -> str {
+    let out = req.prompt.clone()
+    for att in req.attachments {
+        out.push("\n\n")
+        out.push(attachment_text(att))
+    }
+    out
 }
 
 /// The Claude CLI arguments for `req`: the stream-json flags, `req.extra_args`, the mode flags `config`
-/// configures, then `--resume` and `--model`. Plan mode takes the place of full access, so the
+/// configures, then `--mcp-config`, `--resume` and `--model`. Plan mode takes the place of full access, so the
 /// full-access flags never reach a planning turn.
 pub fn build_claude_cli_args(req: ClaudeRunRequest, config: Option<store.HarnessConfig> = .None) -> Vec<str> {
     let args: Vec<str> = ["-p", "--output-format", "stream-json", "--include-partial-messages", "--verbose"]
@@ -141,6 +160,10 @@ pub fn build_claude_cli_args(req: ClaudeRunRequest, config: Option<store.Harness
                 }
             }
         }
+    }
+    if !req.mcp_config_json.is_empty() {
+        args.push("--mcp-config")
+        args.push(req.mcp_config_json.clone())
     }
     if !req.session_id.is_empty() {
         args.push("--resume")
@@ -172,7 +195,7 @@ priv fn claude_env_overrides(req: ClaudeRunRequest, config: Option<store.Harness
 }
 
 priv fn claude_budget_ns(req: ClaudeRunRequest) -> u64 {
-    (if req.timeout_ms == 0u64 { 120000u64 } else { req.timeout_ms }) * 1000000u64
+    (if req.timeout_ms == 0u64 { CLAUDE_TIMEOUT_MS } else { req.timeout_ms }) * 1000000u64
 }
 
 /// How often a running turn checks for an abort.
@@ -187,6 +210,21 @@ priv struct ClaudeRunState {
     pub session_id: str
     pub usage: TokenUsage = TokenUsage {}
     pub error: str = ""
+    /// The names of the tool calls that have started and not finished, by id.
+    pub running: Map<str, str> = Map.new()
+}
+
+priv fn ClaudeRunState.on_tool(mut st: ClaudeRunState, ev: ClaudeToolEvent) needs { EventSink } {
+    match ev {
+        .Started { id, name, input_json } => {
+            st.running.insert(id.clone(), name.clone())
+            EventSink.emit(.ToolStarted { call_id: id.clone(), name: name.clone(), args_json: input_json.clone() })
+        }
+        .Finished { id, output, is_error } => {
+            let name = st.running.remove(id) ?? "tool"
+            EventSink.emit(.ToolFinished { call_id: id.clone(), name: name, output: output.clone(), blocked: is_error })
+        }
+    }
 }
 
 priv fn ClaudeRunState.on_line(mut st: ClaudeRunState, line: [u8]) needs { EventSink } {
@@ -200,6 +238,9 @@ priv fn ClaudeRunState.on_line(mut st: ClaudeRunState, line: [u8]) needs { Event
     if !ev.text_delta.is_empty() {
         st.text.push(ev.text_delta)
         EventSink.emit(.TextDelta { text: ev.text_delta.clone() })
+    }
+    for tool in ev.tools {
+        st.on_tool(tool)
     }
     if ev.is_final {
         st.usage = ev.usage
@@ -309,7 +350,7 @@ pub fn run_claude_cli(req: ClaudeRunRequest, config: Option<store.HarnessConfig>
         std.sys.IoError { .. } => fail LlmError { status: 0u64, message: "failed to spawn claude cli" }
     }
     let st = ClaudeRunState { session_id: req.session_id.clone() }
-    let streamed: Result<(), LlmError> = try stream_claude(mut child, mut st, req.prompt, std.sys.Clock.now() + budget_ns)
+    let streamed: Result<(), LlmError> = try stream_claude(mut child, mut st, claude_prompt(req), std.sys.Clock.now() + budget_ns)
     if streamed is .Err(e) {
         std.sys.IoChild.abort(move child)
         fail e
@@ -333,7 +374,7 @@ priv const REMOTE_CLAUDE_SH: str = r##"n=$1; shift; head -c "$n" | "$@""##
 
 /// The process that runs `req` on another machine. Its environment holds the configured entries only.
 priv fn remote_claude_launch(req: ClaudeRunRequest, config: Option<store.HarnessConfig>) -> StdioLaunch {
-    let args: Vec<str> = ["-c", REMOTE_CLAUDE_SH, "sh", "${req.prompt.len()}", req.program.clone()]
+    let args: Vec<str> = ["-c", REMOTE_CLAUDE_SH, "sh", "${claude_prompt(req).len()}", req.program.clone()]
     args.append_move(build_claude_cli_args(req, config))
     let env = claude_env_overrides(req, config)
     StdioLaunch {
@@ -391,7 +432,7 @@ pub fn run_remote_claude_cli(machine_id: str, req: ClaudeRunRequest, config: Opt
     }
     defer RemoteProcLink.close(move link)
     let st = ClaudeRunState { session_id: req.session_id.clone() }
-    let (code, stderr) = stream_remote_claude(link, machine_id, mut st, req.prompt, std.sys.Clock.now() + claude_budget_ns(req))?
+    let (code, stderr) = stream_remote_claude(link, machine_id, mut st, claude_prompt(req), std.sys.Clock.now() + claude_budget_ns(req))?
     st.finish(code, stderr)?
 }
 

@@ -103,6 +103,13 @@ pub fn classify_harness_error(err_msg: str, stderr_tail: str) -> ClassifiedError
     }
 }
 
+/// A tool call the Claude CLI ran itself, as its stream reports it.
+@derive(Eq, Show)
+pub enum ClaudeToolEvent {
+    Started { id: str, name: str, input_json: str }
+    Finished { id: str, output: str, is_error: bool }
+}
+
 @derive(Eq, Show)
 pub struct ParsedStreamDelta {
     pub session_id: str
@@ -112,6 +119,7 @@ pub struct ParsedStreamDelta {
     pub is_final: bool = false
     pub is_error: bool = false
     pub usage: TokenUsage = TokenUsage {}
+    pub tools: Vec<ClaudeToolEvent> = []
 }
 
 priv fn cursor_opt_str(c: std.json.Cursor, key: str) -> Option<str> fails { std.json.Bad } {
@@ -119,6 +127,55 @@ priv fn cursor_opt_str(c: std.json.Cursor, key: str) -> Option<str> fails { std.
         return .Some(v.as_str()?)
     }
     .None
+}
+
+/// The text of a `tool_result`: its string, or its text blocks a line apart with a note for each other block.
+priv fn claude_result_text(block: std.json.Cursor) -> str fails { std.json.Bad } {
+    let .Some(content) = block.opt_field("content")? else { return "" }
+    match content.kind()? {
+        .Str => content.as_str()?
+        .Array => {
+            let parts: Vec<str> = []
+            while content.next_elem()? is .Some(part) {
+                if part.kind()? is .Object {
+                    parts.push(cursor_opt_str(part, "text")? ?? "[${cursor_opt_str(part, "type")? ?? "unknown"}]")
+                }
+            }
+            std.text.join(parts, "\n")
+        }
+        _ => ""
+    }
+}
+
+/// The `tool_use` and `tool_result` blocks of an `assistant` or `user` line.
+priv fn parse_claude_tools(line: std.json.Cursor) -> Vec<ClaudeToolEvent> fails { std.json.Bad } {
+    let out: Vec<ClaudeToolEvent> = []
+    let .Some(message) = line.opt_field("message")? else { return out }
+    if !(message.kind()? is .Object) {
+        return out
+    }
+    let .Some(content) = message.opt_field("content")? else { return out }
+    if !(content.kind()? is .Array) {
+        return out
+    }
+    while content.next_elem()? is .Some(block) {
+        if !(block.kind()? is .Object) {
+            continue
+        }
+        match cursor_opt_str(block, "type")? ?? "" {
+            "tool_use" => {
+                let input = if block.opt_field("input")? is .Some(v) { std.text.from_utf8_slice(v.raw()?) ?? "{}" } else { "{}" }
+                out.push(.Started { id: cursor_opt_str(block, "id")? ?? "", name: cursor_opt_str(block, "name")? ?? "tool", input_json: input })
+            }
+            "tool_result" => out.push(.Finished {
+                id: cursor_opt_str(block, "tool_use_id")? ?? "",
+                output: claude_result_text(block)?,
+                is_error: block.opt_bool("is_error")? ?? false,
+            })
+            _ => {}
+        }
+    }
+    out
 }
 
 priv fn parse_claude_stream_cursor(c: std.json.Cursor) -> Option<ParsedStreamDelta> fails { std.json.Bad } {
@@ -131,7 +188,11 @@ priv fn parse_claude_stream_cursor(c: std.json.Cursor) -> Option<ParsedStreamDel
     let from_subagent = cursor_opt_str(c, "parent_tool_use_id")? is .Some(_)
     let text_delta = ""
     let thinking_delta = ""
+    let tools: Vec<ClaudeToolEvent> = []
     if !from_subagent {
+        if kind == "assistant" || kind == "user" {
+            tools = parse_claude_tools(c)?
+        }
         if c.opt_field("event")? is .Some(ev) && ev.kind()? is .Object {
             if ev.opt_field("delta")? is .Some(d) && d.kind()? is .Object {
                 text_delta = cursor_opt_str(d, "text")? ?? ""
@@ -163,6 +224,7 @@ priv fn parse_claude_stream_cursor(c: std.json.Cursor) -> Option<ParsedStreamDel
             cache_read_tokens: cache_read_tokens,
             cost_micro_usd: (total_cost_usd * 1000000.0f64).round().to_i64(),
         },
+        tools: tools,
     })
 }
 

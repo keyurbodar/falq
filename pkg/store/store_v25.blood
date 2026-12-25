@@ -1,0 +1,481 @@
+/// Thread titles and lineage, the follow-up message queue and `/btw` side-chat history of [[Store]].
+namespace store
+
+/// Adds the title, lineage, queue and `/btw` schema to a database an older release made. Safe to repeat.
+pub fn converge_v25_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_text_column(mut db, "threads", "title_source", "auto")?
+    ensure_text_column(mut db, "threads", "sidebar_title", "")?
+    ensure_text_column(mut db, "threads", "parent_thread_id", "")?
+    ensure_int_column(mut db, "threads", "is_side_chat", 0i64)?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS queued_messages (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, position INTEGER NOT NULL, content TEXT NOT NULL, attachments_json TEXT NOT NULL DEFAULT '[]', model TEXT NOT NULL DEFAULT '', harness TEXT NOT NULL DEFAULT '', interaction_mode TEXT NOT NULL DEFAULT '', runtime_mode TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_queued_messages_thread_pos ON queued_messages(thread_id, position, created_at)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS btw_topics (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS btw_turns (id TEXT PRIMARY KEY, topic_id TEXT NOT NULL, thread_id TEXT NOT NULL, question TEXT NOT NULL, answer TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'running', error TEXT NOT NULL DEFAULT '', inject_text TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_btw_topics_thread ON btw_topics(thread_id, updated_at DESC)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_btw_turns_topic ON btw_turns(topic_id, created_at ASC)")?
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ThreadTitleMeta {
+    pub thread_id: str
+    pub title: str
+    pub sidebar_title: str
+    /// `"auto"` while titles are generated, `"user"` once the user has named the thread.
+    pub title_source: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SideChatLink {
+    pub thread_id: str
+    pub parent_thread_id: str
+    pub is_side_chat: bool
+    pub title: str
+    pub sidebar_title: str
+    pub updated_at: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct QueuedMessageRow {
+    pub id: str
+    pub thread_id: str
+    /// Order within the thread, lowest first; 0 or less asks [[Store.enqueue_message]] for the end of the queue.
+    pub position: i64
+    pub content: str
+    pub attachments_json: str = "[]"
+    pub model: str = ""
+    pub harness: str = ""
+    pub interaction_mode: str = ""
+    pub runtime_mode: str = ""
+    pub created_at: i64 = 0i64
+    pub updated_at: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BtwTopicRow {
+    pub id: str
+    pub thread_id: str
+    pub title: str = ""
+    pub created_at: i64 = 0i64
+    pub updated_at: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BtwTurnRow {
+    pub id: str
+    pub topic_id: str
+    pub thread_id: str
+    pub question: str
+    pub answer: str = ""
+    pub status: str = "running"
+    pub error: str = ""
+    pub inject_text: str = ""
+    pub created_at: i64 = 0i64
+    pub updated_at: i64 = 0i64
+}
+
+// ---- titles & side-chat lineage ----
+
+pub fn Store.get_thread_title_meta(mut s: Store, thread_id: str) -> Option<ThreadTitleMeta> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
+    let rs = s.db.query_params("SELECT id, title, sidebar_title, title_source FROM threads WHERE id = ?", params.view_of())?
+    if rs.rows.is_empty() {
+        return .None
+    }
+    let vals = rs.rows[0].vals.view_of()
+    .Some(ThreadTitleMeta {
+        thread_id: val_text(vals[0]),
+        title: val_text(vals[1]),
+        sidebar_title: val_text(vals[2]),
+        title_source: val_text(vals[3]),
+    })
+}
+
+/// Stores generated titles; false, with nothing written, when the user named the thread or there is none.
+/// The check is part of the update, so a rename that lands first always wins.
+pub fn Store.set_thread_auto_title(
+    mut s: Store,
+    thread_id: str,
+    header_title: str,
+    sidebar_title: str,
+    now_ms: i64,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(header_title), sql_text(sidebar_title), .Int(now_ms), sql_text(thread_id)]
+    let n = s.db.exec_params(
+        "UPDATE threads SET title = ?, sidebar_title = ?, updated_at = MAX(updated_at, ?) WHERE id = ? AND title_source = 'auto'",
+        params.view_of(),
+    )?
+    let _ = s.thread_cache.remove(thread_id.clone())
+    n > 0i64
+}
+
+/// Names the thread for good: generated titles no longer replace it. False when there is no such thread.
+pub fn Store.set_thread_user_title(mut s: Store, thread_id: str, title: str, now_ms: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(title), sql_text(title), .Int(now_ms), sql_text(thread_id)]
+    let n = s.db.exec_params(
+        "UPDATE threads SET title = ?, sidebar_title = ?, title_source = 'user', updated_at = MAX(updated_at, ?) WHERE id = ?",
+        params.view_of(),
+    )?
+    let _ = s.thread_cache.remove(thread_id.clone())
+    n > 0i64
+}
+
+pub fn Store.set_thread_side_chat_lineage(
+    mut s: Store,
+    thread_id: str,
+    parent_thread_id: str,
+    is_side_chat: bool,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(parent_thread_id), sql_bool(is_side_chat), sql_text(thread_id)]
+    let _ = s.db.exec_params("UPDATE threads SET parent_thread_id = ?, is_side_chat = ? WHERE id = ?", params.view_of())?
+    let _ = s.thread_cache.remove(thread_id.clone())
+}
+
+/// The side chats of a thread, latest first. Children that are not side chats are left out.
+pub fn Store.list_side_chats(mut s: Store, parent_thread_id: str) -> Vec<SideChatLink> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(parent_thread_id)]
+    let rs = s.db.query_params(
+        "SELECT id, parent_thread_id, is_side_chat, title, sidebar_title, updated_at FROM threads WHERE parent_thread_id = ? AND is_side_chat = 1 ORDER BY updated_at DESC, id ASC",
+        params.view_of(),
+    )?
+    let out: Vec<SideChatLink> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows {
+        let vals = r.vals.view_of()
+        out.push(SideChatLink {
+            thread_id: val_text(vals[0]),
+            parent_thread_id: val_text(vals[1]),
+            is_side_chat: val_int(vals[2]) != 0i64,
+            title: val_text(vals[3]),
+            sidebar_title: val_text(vals[4]),
+            updated_at: val_int(vals[5]),
+        })
+    }
+    out
+}
+
+// ---- follow-up message queue ----
+
+/// The gap left between neighbours in a queue.
+priv const QUEUE_POSITION_STEP: i64 = 100i64
+
+/// Stores a follow-up and answers it as stored. The position is read and used under one write lock, so
+/// concurrent writers cannot get the same one.
+pub fn Store.enqueue_message(mut s: Store, row: QueuedMessageRow) -> QueuedMessageRow needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.db.transaction_immediate { mut db =>
+        let stored = row.clone()
+        if stored.position <= 0i64 {
+            let find: Vec<bsqlite.OwnedVal> = [sql_text(row.thread_id)]
+            let rs = db.query_params("SELECT COALESCE(MAX(position), 0) FROM queued_messages WHERE thread_id = ?", find.view_of())?
+            stored.position = val_int(rs.rows[0].vals[0]) + QUEUE_POSITION_STEP
+        }
+        let params: Vec<bsqlite.OwnedVal> = [
+            sql_text(stored.id),
+            sql_text(stored.thread_id),
+            .Int(stored.position),
+            sql_text(stored.content),
+            sql_text(stored.attachments_json),
+            sql_text(stored.model),
+            sql_text(stored.harness),
+            sql_text(stored.interaction_mode),
+            sql_text(stored.runtime_mode),
+            .Int(stored.created_at),
+            .Int(stored.updated_at),
+        ]
+        let _ = db.exec_params(
+            "INSERT INTO queued_messages (id, thread_id, position, content, attachments_json, model, harness, interaction_mode, runtime_mode, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params.view_of(),
+        )?
+        stored
+    }?
+}
+
+/// The follow-ups waiting on a thread, next one first.
+pub fn Store.list_queued_messages(mut s: Store, thread_id: str) -> Vec<QueuedMessageRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    db_list_queued_messages(mut s.db, thread_id)?
+}
+
+priv fn db_list_queued_messages(mut db: bsqlite.Database, thread_id: str) -> Vec<QueuedMessageRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
+    let rs = db.query_params(
+        "SELECT id, thread_id, position, content, attachments_json, model, harness, interaction_mode, runtime_mode, created_at, updated_at FROM queued_messages WHERE thread_id = ? ORDER BY position ASC, created_at ASC, id ASC",
+        params.view_of(),
+    )?
+    let out: Vec<QueuedMessageRow> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows {
+        out.push(decode_queued_message_row(r.vals.view_of()))
+    }
+    out
+}
+
+priv fn db_get_queued_message(mut db: bsqlite.Database, thread_id: str, queue_id: str) -> Option<QueuedMessageRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), sql_text(queue_id)]
+    let rs = db.query_params(
+        "SELECT id, thread_id, position, content, attachments_json, model, harness, interaction_mode, runtime_mode, created_at, updated_at FROM queued_messages WHERE thread_id = ? AND id = ?",
+        params.view_of(),
+    )?
+    if rs.rows.is_empty() { .None } else { .Some(decode_queued_message_row(rs.rows[0].vals.view_of())) }
+}
+
+priv fn db_delete_queued_message(mut db: bsqlite.Database, thread_id: str, queue_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), sql_text(queue_id)]
+    db.exec_params("DELETE FROM queued_messages WHERE thread_id = ? AND id = ?", params.view_of())? > 0i64
+}
+
+/// Removes and answers the next follow-up. Two callers never get the same one.
+pub fn Store.pop_next_queued_message(mut s: Store, thread_id: str) -> Option<QueuedMessageRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.db.transaction_immediate { mut db =>
+        let find: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
+        let rs = db.query_params(
+            "SELECT id, thread_id, position, content, attachments_json, model, harness, interaction_mode, runtime_mode, created_at, updated_at FROM queued_messages WHERE thread_id = ? ORDER BY position ASC, created_at ASC, id ASC LIMIT 1",
+            find.view_of(),
+        )?
+        if rs.rows.is_empty() {
+            Option<QueuedMessageRow>.None
+        } else {
+            let row = decode_queued_message_row(rs.rows[0].vals.view_of())
+            let _ = db_delete_queued_message(mut db, thread_id, row.id)?
+            Option<QueuedMessageRow>.Some(row)
+        }
+    }?
+}
+
+/// Removes and answers one follow-up of the thread, to steer the running turn with it. Two callers never both get it.
+pub fn Store.take_queued_message(mut s: Store, thread_id: str, queue_id: str) -> Option<QueuedMessageRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.db.transaction_immediate { mut db =>
+        let found = db_get_queued_message(mut db, thread_id, queue_id)?
+        let _ = db_delete_queued_message(mut db, thread_id, queue_id)?
+        found
+    }?
+}
+
+/// Rewrites a waiting follow-up; `.None` for `attachments_json` or `model` leaves it as it is. Answers the row
+/// as it is afterwards, or `.None` when the thread has no such follow-up.
+pub fn Store.edit_queued_message(
+    mut s: Store,
+    thread_id: str,
+    queue_id: str,
+    content: str,
+    attachments_json: Option<str>,
+    model: Option<str>,
+    now_ms: i64,
+) -> Option<QueuedMessageRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(content),
+        sql_opt_text(attachments_json),
+        sql_opt_text(model),
+        .Int(now_ms),
+        sql_text(thread_id),
+        sql_text(queue_id),
+    ]
+    s.db.transaction_immediate { mut db =>
+        let _ = db.exec_params(
+            "UPDATE queued_messages SET content = ?, attachments_json = COALESCE(?, attachments_json), model = COALESCE(?, model), updated_at = ? WHERE thread_id = ? AND id = ?",
+            params.view_of(),
+        )?
+        db_get_queued_message(mut db, thread_id, queue_id)?
+    }?
+}
+
+/// Moves a follow-up right before `before_id`, or to the end for `.None`, and answers the queue in its new order,
+/// evenly spaced again. The order stays as it is when either id is not in the thread's queue, as when a client
+/// drops onto a message that was just sent.
+pub fn Store.reorder_queued_message(
+    mut s: Store,
+    thread_id: str,
+    queue_id: str,
+    before_id: Option<str>,
+    now_ms: i64,
+) -> Vec<QueuedMessageRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.db.transaction_immediate { mut db =>
+        let rows = db_list_queued_messages(mut db, thread_id)?
+        let ids: Vec<str> = [r.id.clone() for r in rows]
+        let order = moved_before(ids.view_of(), queue_id, before_id)
+        for i in 0u64..order.len() {
+            let params: Vec<bsqlite.OwnedVal> = [
+                .Int((i.to_i64() + 1i64) * QUEUE_POSITION_STEP),
+                if order[i] == queue_id { .Int(now_ms) } else { .Null },
+                sql_text(thread_id),
+                sql_text(order[i]),
+            ]
+            let _ = db.exec_params(
+                "UPDATE queued_messages SET position = ?, updated_at = COALESCE(?, updated_at) WHERE thread_id = ? AND id = ?",
+                params.view_of(),
+            )?
+        }
+        db_list_queued_messages(mut db, thread_id)?
+    }?
+}
+
+/// `ids` with `id` right before `before`, or last for `.None`; unchanged when either is absent or they are the same.
+priv fn moved_before(ids: [str], id: str, before: Option<str>) -> Vec<str> {
+    let same: Vec<str> = [x.clone() for x in ids]
+    let out: Vec<str> = Vec.with_capacity(ids.len())
+    let found = false
+    let placed = false
+    for x in ids {
+        if x == id {
+            found = true
+            continue
+        }
+        if before is .Some(b) && b == x {
+            out.push(id.clone())
+            placed = true
+        }
+        out.push(x.clone())
+    }
+    if before.is_none() {
+        out.push(id.clone())
+        placed = true
+    }
+    if found && placed { out } else { same }
+}
+
+/// Drops a waiting follow-up; false when the thread has no such one.
+pub fn Store.delete_queued_message(mut s: Store, thread_id: str, queue_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    db_delete_queued_message(mut s.db, thread_id, queue_id)?
+}
+
+priv fn decode_queued_message_row(vals: [bsqlite.OwnedVal]) -> QueuedMessageRow {
+    QueuedMessageRow {
+        id: val_text(vals[0]),
+        thread_id: val_text(vals[1]),
+        position: val_int(vals[2]),
+        content: val_text(vals[3]),
+        attachments_json: val_text(vals[4]),
+        model: val_text(vals[5]),
+        harness: val_text(vals[6]),
+        interaction_mode: val_text(vals[7]),
+        runtime_mode: val_text(vals[8]),
+        created_at: val_int(vals[9]),
+        updated_at: val_int(vals[10]),
+    }
+}
+
+// ---- /btw side-chat history ----
+
+/// Creates a topic, or renames it when it exists. An existing topic keeps its `created_at`, and one that belongs
+/// to another thread is left alone.
+pub fn Store.upsert_btw_topic(mut s: Store, topic: BtwTopicRow) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(topic.id),
+        sql_text(topic.thread_id),
+        sql_text(topic.title),
+        .Int(topic.created_at),
+        .Int(topic.updated_at),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT INTO btw_topics (id, thread_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title = excluded.title, updated_at = excluded.updated_at WHERE btw_topics.thread_id = excluded.thread_id",
+        params.view_of(),
+    )?
+}
+
+/// Adds a turn and moves its topic's `updated_at` forward, atomically.
+pub fn Store.append_btw_turn(mut s: Store, turn: BtwTurnRow) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(turn.id),
+        sql_text(turn.topic_id),
+        sql_text(turn.thread_id),
+        sql_text(turn.question),
+        sql_text(turn.answer),
+        sql_text(turn.status),
+        sql_text(turn.error),
+        sql_text(turn.inject_text),
+        .Int(turn.created_at),
+        .Int(turn.updated_at),
+    ]
+    let touch: Vec<bsqlite.OwnedVal> = [
+        .Int(std.num.max(turn.created_at, turn.updated_at)),
+        sql_text(turn.topic_id),
+        sql_text(turn.thread_id),
+    ]
+    s.db.transaction_immediate { mut db =>
+        let _ = db.exec_params(
+            "INSERT INTO btw_turns (id, topic_id, thread_id, question, answer, status, error, inject_text, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params.view_of(),
+        )?
+        let _ = db.exec_params("UPDATE btw_topics SET updated_at = MAX(updated_at, ?) WHERE id = ? AND thread_id = ?", touch.view_of())?
+    }?
+}
+
+/// Replaces what a turn has produced so far; false when there is no such turn.
+pub fn Store.update_btw_turn(
+    mut s: Store,
+    turn_id: str,
+    answer: str,
+    status: str,
+    error: str,
+    inject_text: str,
+    updated_at: i64,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(answer),
+        sql_text(status),
+        sql_text(error),
+        sql_text(inject_text),
+        .Int(updated_at),
+        sql_text(turn_id),
+    ]
+    s.db.exec_params(
+        "UPDATE btw_turns SET answer = ?, status = ?, error = ?, inject_text = ?, updated_at = ? WHERE id = ?",
+        params.view_of(),
+    )? > 0i64
+}
+
+/// The topics of a thread, latest activity first.
+pub fn Store.list_btw_topics(mut s: Store, thread_id: str) -> Vec<BtwTopicRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
+    let rs = s.db.query_params(
+        "SELECT id, thread_id, title, created_at, updated_at FROM btw_topics WHERE thread_id = ? ORDER BY updated_at DESC, rowid DESC",
+        params.view_of(),
+    )?
+    let out: Vec<BtwTopicRow> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows {
+        let vals = r.vals.view_of()
+        out.push(BtwTopicRow {
+            id: val_text(vals[0]),
+            thread_id: val_text(vals[1]),
+            title: val_text(vals[2]),
+            created_at: val_int(vals[3]),
+            updated_at: val_int(vals[4]),
+        })
+    }
+    out
+}
+
+/// The turns of a topic, oldest first.
+pub fn Store.list_btw_turns(mut s: Store, topic_id: str) -> Vec<BtwTurnRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(topic_id)]
+    let rs = s.db.query_params(
+        "SELECT id, topic_id, thread_id, question, answer, status, error, inject_text, created_at, updated_at FROM btw_turns WHERE topic_id = ? ORDER BY created_at ASC, rowid ASC",
+        params.view_of(),
+    )?
+    let out: Vec<BtwTurnRow> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows {
+        let vals = r.vals.view_of()
+        out.push(BtwTurnRow {
+            id: val_text(vals[0]),
+            topic_id: val_text(vals[1]),
+            thread_id: val_text(vals[2]),
+            question: val_text(vals[3]),
+            answer: val_text(vals[4]),
+            status: val_text(vals[5]),
+            error: val_text(vals[6]),
+            inject_text: val_text(vals[7]),
+            created_at: val_int(vals[8]),
+            updated_at: val_int(vals[9]),
+        })
+    }
+    out
+}
+
+/// Forgets a topic and its turns together; false, with nothing removed, when the thread has no such topic.
+pub fn Store.delete_btw_topic(mut s: Store, thread_id: str, topic_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let topic: Vec<bsqlite.OwnedVal> = [sql_text(topic_id), sql_text(thread_id)]
+    let turns: Vec<bsqlite.OwnedVal> = [sql_text(topic_id)]
+    s.db.transaction_immediate { mut db =>
+        let removed = db.exec_params("DELETE FROM btw_topics WHERE id = ? AND thread_id = ?", topic.view_of())? > 0i64
+        if removed {
+            let _ = db.exec_params("DELETE FROM btw_turns WHERE topic_id = ?", turns.view_of())?
+        }
+        removed
+    }?
+}

@@ -1,0 +1,267 @@
+/// The official ACP agent registry: fetching it, and keeping only the entries that are safe to install.
+namespace agent
+
+pub const ACP_REGISTRY_URL: str = "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json"
+
+priv const ACP_REGISTRY_FETCH_MS: u64 = 15000u64
+priv const ACP_REGISTRY_MAX_BYTES: u64 = 2_097_152u64
+
+/// How to get and start an agent.
+@derive(std.Json, Eq, Show)
+pub struct AcpRegistryDist {
+    /// `binary`, `npx` or `uvx`.
+    pub kind: str
+    /// The archive's HTTPS URL, or the package with its pinned version, such as `cline@3.0.77`.
+    pub package_or_url: str
+    pub version: str = ""
+    /// The archive's SHA-256 in lowercase hex; "" for a package.
+    pub sha256: str = ""
+    pub args: Vec<str> = []
+    /// The program to run, relative to the unpacked archive; "" for a package.
+    pub cmd: str = ""
+    /// The registry's name for the platform the archive is for; "" for a package.
+    pub platform: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AcpRegistryEntry {
+    pub id: str
+    pub name: str
+    pub version: str
+    pub description: str = ""
+    pub repository: str = ""
+    pub distribution: AcpRegistryDist
+}
+
+@derive(Eq, Show)
+pub struct AcpRegistryError {
+    pub message: str
+}
+
+/// This machine's platform as the registry spells it, such as `linux-x86_64`.
+pub fn acp_host_platform() -> str {
+    let os = match std.os.target() {
+        .Linux => "linux"
+        .MacOs => "darwin"
+        .Windows => "windows"
+        .Wasm => "wasm"
+    }
+    let cpu = match std.os.host_cpu() {
+        .X86_64 => "x86_64"
+        .Aarch64 => "aarch64"
+    }
+    "${os}-${cpu}"
+}
+
+/// Whether `s` is not empty and holds only ASCII letters, digits and the bytes of `extra`.
+priv fn is_plain_token(s: str, extra: str) -> bool {
+    for i in 0u64..s.len() {
+        let c = std.text.ascii_lower(s.byte(i))
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || extra.contains(s[i..s.floor_char_boundary(i + 1u64)])) {
+            return false
+        }
+    }
+    !s.is_empty()
+}
+
+priv fn is_digits(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) < '0' || s.byte(i) > '9' {
+            return false
+        }
+    }
+    !s.is_empty()
+}
+
+/// Whether npm reads `version` as one exact release. `1.2`, `1.x`, `^1.2.3` and tags are ranges to it.
+priv fn is_exact_npm_version(version: str) -> bool {
+    if !is_plain_token(version, ".-+") {
+        return false
+    }
+    let core = version.replace("+", "-").split("-")[0].split(".")
+    core.len() == 3u64 && core.all { part => is_digits(part) }
+}
+
+/// Whether `version` is one exact Python release, such as `1.2`, `0.10.66` or `1.0rc1`.
+priv fn is_exact_python_version(version: str) -> bool {
+    let parts = version.split(".")
+    is_plain_token(version, ".+-!") && is_digits(version[0u64..1u64]) && parts.all { part => !part.is_empty() && part.lower() != "x" }
+}
+
+/// A package name that no shell or option parser reads as anything else.
+priv fn is_package_name(name: str) -> bool {
+    is_plain_token(name, "._-") && !name.starts_with("-") && !name.starts_with(".")
+}
+
+/// The version `spec` pins its package to, or `.None` when it is not pinned to exactly one.
+priv fn pinned_version(kind: str, spec: str) -> Option<str> {
+    let scoped = kind == "npx" && spec.starts_with("@")
+    let parts = (if scoped { spec[1u64..spec.len()].clone() } else { spec.clone() }).split(if kind == "uvx" && spec.contains("==") { "==" } else { "@" })
+    if parts.len() != 2u64 {
+        return .None
+    }
+    let names: Vec<str> = if scoped { parts[0].split("/") } else { [parts[0].clone()] }
+    let named = names.len() == (if scoped { 2u64 } else { 1u64 }) && names.all { n => is_package_name(n) }
+    let pinned = if kind == "npx" { is_exact_npm_version(parts[1]) } else { is_exact_python_version(parts[1]) }
+    if named && pinned { .Some(parts[1].clone()) } else { .None }
+}
+
+priv fn is_safe_download_url(url: str) -> bool {
+    if !url.starts_with("https://") || !is_plain_token(url, "-._~:/?#[]@!$&'()*+,;=%") {
+        return false
+    }
+    try {
+        let u = std.url.parse(url)?
+        u.scheme == "https" && !u.host.is_empty() && u.userinfo.is_empty()
+    } catch {
+        std.Malformed { .. } => false
+    }
+}
+
+priv fn is_sha256_hex(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+            return false
+        }
+    }
+    s.len() == 64u64
+}
+
+/// Whether `cmd` names a program inside the unpacked archive.
+priv fn is_archive_path(cmd: str) -> bool {
+    is_plain_token(cmd, "._-/+") && !cmd.starts_with("/") && !cmd.starts_with("-") && !cmd.split("/").contains("..")
+}
+
+/// The node's `args`, or `.None` when one of them is not text or holds something a shell would act on.
+priv fn registry_args(v: std.json.Value) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let .Some(args) = v.get_view("args") else { return .Some(out) }
+    if !args.is_array() {
+        return .None
+    }
+    for i in 0u64..args.len() {
+        let .Some(arg) = args.at_view(i) else { return .None }
+        let text = arg.as_str() ?? ""
+        if !is_plain_token(text, "._-/+=:,@%") {
+            return .None
+        }
+        out.push(text)
+    }
+    .Some(out)
+}
+
+priv fn binary_dist(dist: std.json.Value, version: str, platform: str) -> Option<AcpRegistryDist> {
+    let .Some(all) = dist.get_view("binary") else { return .None }
+    let .Some(build) = all.get_view(platform) else { return .None }
+    let .Some(args) = registry_args(build) else { return .None }
+    let url = acp_field_str(build, "archive")
+    let sha256 = acp_field_str(build, "sha256").lower()
+    let cmd = acp_field_str(build, "cmd")
+    if !is_safe_download_url(url) || !is_sha256_hex(sha256) || !is_archive_path(cmd) {
+        return .None
+    }
+    .Some(AcpRegistryDist {
+        kind: "binary",
+        package_or_url: url,
+        version: version.clone(),
+        sha256: sha256,
+        args: args,
+        cmd: cmd,
+        platform: platform.clone(),
+    })
+}
+
+priv fn package_dist(dist: std.json.Value, kind: str) -> Option<AcpRegistryDist> {
+    let .Some(p) = dist.get_view(kind) else { return .None }
+    let .Some(args) = registry_args(p) else { return .None }
+    let spec = acp_field_str(p, "package")
+    let .Some(version) = pinned_version(kind, spec) else { return .None }
+    .Some(AcpRegistryDist { kind: kind.clone(), package_or_url: spec, version: version, args: args })
+}
+
+/// The entry `v` describes, by its first safe distribution: a checksummed binary for `platform`, then
+/// `npx`, then `uvx`.
+priv fn registry_entry(v: std.json.Value, platform: str) -> Option<AcpRegistryEntry> {
+    let id = acp_field_str(v, "id")
+    let version = acp_field_str(v, "version")
+    if !is_package_name(id) || version.is_empty() {
+        return .None
+    }
+    let .Some(dist) = v.get_view("distribution") else { return .None }
+    let picked = binary_dist(dist, version, platform)
+    if picked is .None {
+        picked = package_dist(dist, "npx")
+    }
+    if picked is .None {
+        picked = package_dist(dist, "uvx")
+    }
+    let .Some(distribution) = picked else { return .None }
+    let name = acp_field_str(v, "name")
+    .Some(AcpRegistryEntry {
+        name: if name.is_empty() { id.clone() } else { name },
+        id: id,
+        version: version,
+        description: acp_field_str(v, "description"),
+        repository: acp_field_str(v, "repository"),
+        distribution: distribution,
+    })
+}
+
+/// The registry's `agents`, or `.None` when `raw` is not a registry.
+priv fn registry_entries(raw: str, platform: str) -> Option<Vec<AcpRegistryEntry>> {
+    let doc: std.json.Value = std.json.Value.parse(raw) ?? .Null
+    let .Some(agents) = doc.get_view("agents") else { return .None }
+    if !agents.is_array() {
+        return .None
+    }
+    let out: Vec<AcpRegistryEntry> = []
+    for i in 0u64..agents.len() {
+        if agents.at_view(i) is .Some(v) && registry_entry(v, platform) is .Some(entry) {
+            out.push(entry)
+        }
+    }
+    .Some(out)
+}
+
+/// The agents in registry JSON that `platform` can install safely. An entry is left out unless it has an
+/// HTTPS archive with a SHA-256 for `platform`, or an `npx` or `uvx` package pinned to one version.
+pub fn parse_acp_registry_json(raw: str, platform: str = acp_host_platform()) -> Vec<AcpRegistryEntry> {
+    registry_entries(raw, platform) ?? []
+}
+
+/// The entries whose id, name or description hold every word of `query`, ignoring ASCII case.
+pub fn search_acp_registry(entries: [AcpRegistryEntry], query: str) -> Vec<AcpRegistryEntry> {
+    let words = [w.clone() for w in query.lower().split(" ") if !w.is_empty()]
+    let out: Vec<AcpRegistryEntry> = []
+    for e in entries {
+        let text = "${e.id}\n${e.name}\n${e.description}".lower()
+        if words.all({ w => text.contains(w) }) {
+            out.push(e.clone())
+        }
+    }
+    out
+}
+
+/// Fetches the registry at `url` and reads it as [[parse_acp_registry_json]] does. Fails when it cannot be
+/// reached, is over 2 MiB, or is not a registry.
+pub fn fetch_acp_registry(url: str = ACP_REGISTRY_URL, platform: str = acp_host_platform()) -> Vec<AcpRegistryEntry> needs { http.Client } fails { AcpRegistryError } {
+    if !is_safe_download_url(url) {
+        fail AcpRegistryError { message: "the agent registry must be an https URL" }
+    }
+    let resp = try {
+        let req = http.ClientRequest.get(url).with_header("Accept", "application/json")?
+        http.Client.execute(req.with_timeout(http.ClientTimeout { headers_ms: ACP_REGISTRY_FETCH_MS, total_ms: ACP_REGISTRY_FETCH_MS, idle_ms: ACP_REGISTRY_FETCH_MS }).with_max_response_bytes(ACP_REGISTRY_MAX_BYTES))?
+    } catch {
+        http.ClientError.Request { .. } => fail AcpRegistryError { message: "could not reach the agent registry" }
+        http.ClientError.Response { kind: .BodyTooLarge { .. }, .. } => fail AcpRegistryError { message: "the agent registry is larger than 2 MiB" }
+        _ => fail AcpRegistryError { message: "the agent registry's reply could not be read" }
+    }
+    if resp.status != 200u16 {
+        fail AcpRegistryError { message: "the agent registry answered HTTP ${resp.status}" }
+    }
+    let .Some(entries) = registry_entries(std.text.from_utf8_slice(resp.body.view_of()) ?? "", platform) else {
+        fail AcpRegistryError { message: "the agent registry's reply is not a registry" }
+    }
+    entries
+}

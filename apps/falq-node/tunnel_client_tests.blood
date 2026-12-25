@@ -645,3 +645,39 @@ test "poll_procs marks reaped children and never signals a reaped PID, while kil
         assert wait_until_gone(pids)
     }
 }
+
+test "the operator's primary may have a private address over TLS as well, and only ws:// is cleartext" {
+    let secure = dial_config(std.url.parse("wss://10.0.0.5/api/v1/tunnel/ws")?)
+    assert secure.allow_private_ips && !secure.allow_insecure
+    let plain = dial_config(std.url.parse("ws://127.0.0.1:4242/api/v1/tunnel/ws")?)
+    assert plain.allow_private_ips && plain.allow_insecure
+}
+
+/// Takes no time to sleep, but notes how long it was meant to be in milliseconds, and sets `stop` in the third sleep.
+priv layer StopInThirdSleep(slept: std.sync.Shared<std.sync.Mutex<Vec<i64>>>, stop: std.sync.Shared<std.sync.Atomic<bool>>): std.sys.Clock needs { std.sys.Clock } {
+    fn sleep(d: std.time.Duration) {
+        let n = std.sync.Shared.with_mutex<Vec<i64>, u64>(slept) { mut v =>
+            v.push(d.ns / 1_000_000i64)
+            v.len()
+        }
+        if n == 3u64 { std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop, { a => a.store(true, .Release) }) }
+    }
+    ..
+}
+
+test "shutting down cuts the wait for the next redial short" {
+    provide { std.sys.Host } {
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic<bool>(move stop)
+        let slept = std.sync.Shared.new_mutex<Vec<i64>>([])
+        defer std.sync.Shared.release_mutex<Vec<i64>>(move slept)
+        provide { StopInThirdSleep(slept, stop) } {
+            // Not stopped: the whole delay, in slices.
+            sleep_unless_stopped(150_000_000u64, stop)
+            assert std.sync.Shared.with_mutex<Vec<i64>, Vec<i64>>(slept, { mut v => v.clone() }) == [100i64, 50i64]
+            // Stopped during the first slice of the longest backoff: no further one.
+            sleep_unless_stopped(30_000_000_000u64, stop)
+            assert std.sync.Shared.with_mutex<Vec<i64>, Vec<i64>>(slept, { mut v => v.clone() }) == [100i64, 50i64, 100i64]
+        }
+    }
+}

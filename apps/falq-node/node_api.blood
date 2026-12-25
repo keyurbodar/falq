@@ -113,7 +113,7 @@ pub fn resolve_confined_path(root: str, requested: str) -> str needs { std.sys.F
 /// Whether a tool argument names a place on disk.
 priv fn is_path_arg(key: str) -> bool {
     match key {
-        "path" | "file_path" | "root" | "cwd" | "directory" | "dir" => true
+        "path" | "file_path" | "root" | "cwd" | "directory" | "dir" | "archive_path" | "target_dir" => true
         _ => false
     }
 }
@@ -122,7 +122,8 @@ priv fn is_path_arg(key: str) -> bool {
 priv fn working_dir_arg(tool: str) -> Option<str> {
     match tool {
         "bash" => .Some("cwd")
-        "glob" | "grep" | "fuzzy_find" => .Some("dir")
+        "glob" | "grep" | "fuzzy_find" | "ast" => .Some("dir")
+        "archive" => .Some("target_dir")
         _ => .None
     }
 }
@@ -134,6 +135,27 @@ priv struct GlobArgsCheck {
     pub dir: str = "."
     pub pattern: str = ""
     pub max_results: u64 = 200u64
+}
+
+/// Refuses an `archive` call whose `paths`, which are relative to its `target_dir`, name anything outside `root`. The
+/// tool itself follows a symlinked directory in the middle of a path, so the text of an entry alone does not tell.
+priv fn check_archive_members(root: str, target_dirs: [str], paths: std.json.Value) needs { std.sys.Fs } fails { ConfinementError } {
+    let items = match paths {
+        .Null => return
+        .List { items } => items
+        _ => fail ConfinementError { message: "paths must be an array of strings" }
+    }
+    for i in 0u64..items.len() {
+        let .Some(entry) = items[i].as_str() else {
+            fail ConfinementError { message: "paths must be an array of strings" }
+        }
+        if entry.starts_with("/") || entry.split("/").contains("..") {
+            fail ConfinementError { message: "paths entry '${entry}' is outside its target_dir" }
+        }
+        for dir in target_dirs {
+            let _ = resolve_confined_path(root, std.path.join(dir, entry))?
+        }
+    }
 }
 
 /// Rewrites every path argument of a tool call to its confined real path. Repeated keys are each
@@ -155,7 +177,8 @@ priv fn confine_tool_args(root: str, tool: str, args_json: str) -> str needs { s
     }
     let out = std.json.ObjectBuilder { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
     let dir_arg = working_dir_arg(tool)
-    let has_dir = false
+    // More than one only when the key is repeated.
+    let dirs: Vec<str> = []
     for i in 0u64..keys.len() {
         let key = keys[i]
         if !is_path_arg(key) {
@@ -165,13 +188,23 @@ priv fn confine_tool_args(root: str, tool: str, args_json: str) -> str needs { s
         let .Some(requested) = values[i].as_str() else {
             fail ConfinementError { message: "${key} must be a string" }
         }
-        out.push(key, .Str { value: resolve_confined_path(root, requested)? })
+        let confined = resolve_confined_path(root, requested)?
         if dir_arg is .Some(d) && d == key {
-            has_dir = true
+            dirs.push(confined.clone())
         }
+        out.push(key, .Str { value: confined })
     }
-    if !has_dir && dir_arg is .Some(d) {
-        out.push(d, .Str { value: resolve_confined_path(root, "")? })
+    if dirs.is_empty() && dir_arg is .Some(d) {
+        let confined = resolve_confined_path(root, "")?
+        dirs.push(confined.clone())
+        out.push(d, .Str { value: confined })
+    }
+    if tool == "archive" {
+        for i in 0u64..keys.len() {
+            if keys[i] == "paths" {
+                check_archive_members(root, dirs.view_of(), values[i])?
+            }
+        }
     }
     std.json.ObjectBuilder.finish(move out).encode()
 }

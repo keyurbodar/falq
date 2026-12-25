@@ -3,6 +3,10 @@ namespace store
 
 priv const MS_PER_DAY: i64 = 86_400_000i64
 priv const NS_PER_MS: i64 = 1_000_000i64
+/// Steps and mail that belong to nothing are kept this long, since notes on a turn are saved before the turn itself.
+priv const ORPHAN_GRACE_MS: i64 = MS_PER_DAY
+/// No turn, thread or task has the id. Notes on a task are mail to its thread, not to a turn.
+priv const ORPHANED_WORKFLOW: str = "workflow_id NOT IN (SELECT id FROM durable_turns) AND workflow_id NOT IN (SELECT id FROM threads) AND workflow_id NOT IN (SELECT task_id FROM subagents)"
 /// Caps retention days at 100 years so ms/ns multiplication can never overflow `i64`.
 priv const MAX_RETAIN_DAYS: u64 = 36_500u64
 
@@ -94,6 +98,13 @@ pub fn Store.prune_with_config(mut s: Store, config: StorageConfig, now_ms: i64)
         )?
     }
 
+    // The rule above goes by the turn, so it never reaches the steps of one that is gone.
+    let orphan_params: Vec<bsqlite.OwnedVal> = [.Int(now_ms - ORPHAN_GRACE_MS)]
+    let orphan_steps_deleted = s.db.exec_params(
+        "DELETE FROM durable_steps WHERE created_at <= ? AND ${ORPHANED_WORKFLOW}",
+        orphan_params.view_of(),
+    )?
+
     let traces_deleted: i64 = if config.retain_traces_days == 0u64 {
         s.db.exec_params("DELETE FROM trace_spans", [])?
     } else {
@@ -116,21 +127,27 @@ pub fn Store.prune_with_config(mut s: Store, config: StorageConfig, now_ms: i64)
         "DELETE FROM workflow_mail WHERE consumed != 0 AND created_at <= ?",
         mail_params.view_of(),
     )?
+    let orphan_mail_deleted = s.db.exec_params(
+        "DELETE FROM workflow_mail WHERE created_at <= ? AND ${ORPHANED_WORKFLOW}",
+        orphan_params.view_of(),
+    )?
 
     let blob_cutoff_ms = now_ms - clamp_days(config.retain_blobs_days) * MS_PER_DAY
     let blob_params: Vec<bsqlite.OwnedVal> = [.Int(blob_cutoff_ms)]
-    let candidate_rs = s.db.query_params("SELECT id FROM blobs WHERE created_at <= ?", blob_params.view_of())?
-    let blobs_deleted: u64 = 0u64
-    for r in candidate_rs.rows {
-        let blob_id = val_text(r.vals[0])
-        if s.blob_reference_count(blob_id)? == 0i64 {
-            let del_p: Vec<bsqlite.OwnedVal> = [sql_text(blob_id)]
-            let n = s.db.exec_params("DELETE FROM blobs WHERE id = ?", del_p.view_of())?
-            if n > 0i64 {
-                blobs_deleted += n.to_u64()
+    let blobs_deleted = s.db.transaction_immediate { mut db =>
+        let deleted: u64 = 0u64
+        let expired = db.query_params("SELECT id FROM blobs WHERE created_at <= ?", blob_params.view_of())?
+        if expired.rows.is_empty() {
+            return deleted
+        }
+        let referenced = db_referenced_blob_ids(mut db)?
+        for r in expired.rows {
+            if !referenced.contains(val_text(r.vals[0])) {
+                deleted += to_deleted_u64(db.exec_params("DELETE FROM blobs WHERE id = ?", r.vals.view_of())?)
             }
         }
-    }
+        deleted
+    }?
 
     if !exec_optional_pragma(mut s.db, "PRAGMA incremental_vacuum(200)")? {
         let freelist = query_single_int(mut s.db, "PRAGMA freelist_count")?
@@ -145,10 +162,10 @@ pub fn Store.prune_with_config(mut s: Store, config: StorageConfig, now_ms: i64)
     let reclaimed_bytes = std.num.max(before_bytes - after_bytes, 0i64)
 
     PruneReport {
-        durable_steps_deleted: to_deleted_u64(steps_deleted),
+        durable_steps_deleted: to_deleted_u64(steps_deleted) + to_deleted_u64(orphan_steps_deleted),
         traces_deleted: to_deleted_u64(traces_deleted),
         file_checkpoints_deleted: to_deleted_u64(file_checkpoints_deleted),
-        mail_deleted: to_deleted_u64(mail_deleted),
+        mail_deleted: to_deleted_u64(mail_deleted) + to_deleted_u64(orphan_mail_deleted),
         blobs_deleted: blobs_deleted,
         reclaimed_bytes: reclaimed_bytes,
     }

@@ -340,6 +340,14 @@ pub fn TurnRuntime.active_turn(rt: TurnRuntime, thread_id: str) -> Option<str> {
     }
 }
 
+/// The turn that holds the thread, also while it is being cancelled: what a forced stop has to end when an abort was
+/// not enough. To ask whether the thread takes new work, use [[TurnRuntime.active_turn]].
+pub fn TurnRuntime.running_turn(rt: TurnRuntime, thread_id: str) -> Option<str> {
+    std.sync.Shared.with_mutex(rt.state) { mut st =>
+        if st.active.get_cloned(thread_id) is .Some(i) { Option<str>.Some(st.slots[i].turn_id.clone()) } else { .None }
+    }
+}
+
 /// Hands a message to a running turn. False when that turn already ended.
 pub fn TurnRuntime.steer(rt: TurnRuntime, thread_id: str, turn_id: str, text: str) -> bool {
     std.sync.Shared.with_mutex(rt.state) { mut st =>

@@ -20,6 +20,10 @@ priv const PTY_DRAIN_BYTES: u64 = 262_144u64
 priv const PTY_HANGUP_WAITS: u64 = 20u64
 priv const PTY_HANGUP_WAIT_MS: i64 = 10i64
 priv const PTY_HANGUP_READS: u64 = 256u64
+/// How long [[TerminalHubState.exec_in]] waits for output at a time, and how many such waits without any mean that the
+/// command has said it all.
+priv const EXEC_SLICE_MS: u64 = 50u64
+priv const EXEC_QUIET_SLICES: u64 = 2u64
 /// Lines above the screen that a client gets when it attaches.
 priv const REPLAY_SCROLLBACK_ROWS: u64 = 200u64
 pub const OSC_TITLE_MAX_CHARS: u64 = 128u64
@@ -624,10 +628,11 @@ priv fn drain_local(mut e: TermEntry, max_bytes: u64) -> u64 needs { pty.PtySys,
     moved
 }
 
-/// Starts an idle shell in `cwd` for the next [[TerminalHubState.open]] there, unless one is already waiting. A shell
+/// Starts an idle shell in `cwd` for the next [[TerminalHubState.open]] there, unless one is already waiting. One that
+/// waits in another directory suits no `open` in `cwd`, so it is closed. A shell
 /// that cannot start is left to that `open` to report.
 pub fn TerminalHubState.prewarm_standby(mut st: TerminalHubState, cwd: str) needs { pty.PtySys, std.os.Libc } {
-    if st.standby is .Some(s) && pty_has_exited(s.pty_handle) {
+    if st.standby is .Some(s) && (s.cwd != cwd || pty_has_exited(s.pty_handle)) {
         st.drop_standby()
     }
     if st.standby is .Some(_) { return }
@@ -865,6 +870,34 @@ pub fn TerminalHubState.pump(mut st: TerminalHubState) -> u64 needs { pty.PtySys
     moved
 }
 
+/// Waits up to `timeout_ms` for output of `e` and moves it to the screen, until it settles or passes [[PTY_DRAIN_BYTES]].
+priv fn drain_until_quiet(mut e: TermEntry, timeout_ms: u64) needs { pty.PtySys, std.os.Libc } {
+    let moved = drain_local(mut e, PTY_DRAIN_BYTES)
+    let quiet: u64 = 0u64
+    let left = timeout_ms
+    let buf = std.bytes.Bytes.new()
+    // A wait that output cuts short counts in full, so the waits never add up to more than `timeout_ms`.
+    while left > 0u64 && moved < PTY_DRAIN_BYTES && (moved == 0u64 || quiet < EXEC_QUIET_SLICES) {
+        let handle = if e.backend is .Local { pty_handle } { pty_handle } else { return }
+        let slice = std.num.min<u64>(left, EXEC_SLICE_MS)
+        left -= slice
+        let gone = read_pty(handle, mut buf, slice.to_i64())
+        if !buf.is_empty() {
+            e.ingest(buf.view_of())
+            moved += buf.len()
+            quiet = 0u64
+        } else {
+            quiet += 1u64
+        }
+        // Takes the rest of a burst, and notes the exit of a shell that has gone.
+        if gone || quiet == 0u64 {
+            moved += drain_local(mut e, PTY_DRAIN_BYTES)
+        }
+    }
+}
+
+/// Types `command` into session `id` and answers its screen once the output settles, or after `timeout_ms`; 0 does not
+/// wait. The caller holds the hub, so nothing else reaches any terminal meanwhile.
 pub fn TerminalHubState.exec_in(
     mut st: TerminalHubState,
     id: str,
@@ -877,9 +910,8 @@ pub fn TerminalHubState.exec_in(
         .Forward { .. } => fail ToolError { tool: "terminal", message: "terminal ${id} is remote: attach to /ws/terminals/${id}" }
         .Refused { reason } => fail ToolError { tool: "terminal", message: "${reason}: ${id}" }
     }
-    let reads: u64 = if timeout_ms > 0u64 && timeout_ms < 2000u64 { 12u64 } else { 24u64 }
     st.with_entry<str>(id, { mut e =>
-        let _ = drain_local(mut e, reads * PTY_READ_CHUNK)
+        drain_until_quiet(mut e, timeout_ms)
         vt.format_terminal_plain(e.term, 0u64)
     }) ?? ""
 }

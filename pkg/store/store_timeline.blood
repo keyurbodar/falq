@@ -292,6 +292,21 @@ pub fn Store.blob_reference_count(mut s: Store, blob_id: str) -> i64 needs { std
     val_int(rs.rows[0].vals[0])
 }
 
+/// The ids of every blob that [[Store.blob_reference_count]] would count, from one pass over the three tables.
+priv fn db_referenced_blob_ids(mut db: bsqlite.Database) -> Set<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Set<str> = Set.new()
+    for (table, column) in [("turn_items", "attachment_ids_json"), ("session_events", "attachment_ids_json"), ("queued_messages", "attachments_json")] {
+        let rs = db.query("SELECT DISTINCT ${column} FROM ${table} WHERE ${column} != '[]' AND ${column} != ''")?
+        for r in rs.rows {
+            // Everything between two quotes may be an id. Taking too much only keeps a blob, also when the JSON is damaged.
+            for part in val_text(r.vals[0]).split("\"") {
+                let _ = out.insert(part.clone())
+            }
+        }
+    }
+    out
+}
+
 /// Bulk metadata lookup for blobs without reading the `data` column.
 pub fn Store.list_blob_metas(mut s: Store, ids: [str]) -> Vec<BlobMeta> needs { std.sys.Fs } fails { bsqlite.Error } {
     if ids.is_empty() {
@@ -345,7 +360,8 @@ pub enum RewindOutcome {
 }
 
 /// Conversation-only rewind: keeps everything through `keep_through_turn_id` on `thread_id` and removes later
-/// `turn_items`, `session_events`, `thread_compactions`, `pending_requests`, and `durable_turns` in one atomic
+/// `turn_items`, `session_events`, `thread_compactions`, `pending_requests`, and `durable_turns`, with the checkpoints,
+/// steps and mail of those turns, in one atomic
 /// `IMMEDIATE` transaction, also resetting `provider_session_ids_json` so the next turn hands off the rewound history.
 pub fn Store.rewind_thread_after_turn(
     mut s: Store,
@@ -460,24 +476,24 @@ pub fn Store.rewind_thread_after_turn(
             )?
         }
 
-        if turn_rowid > 0i64 {
-            let dt_del: Vec<bsqlite.OwnedVal> = [
+        // The turns after the kept one.
+        let (later, dt_del): (str, Vec<bsqlite.OwnedVal>) = if turn_rowid > 0i64 {
+            ("created_at > ? OR (created_at = ? AND rowid > ?)", [
                 sql_text(thread_id),
                 sql_text(keep_through_turn_id),
                 .Int(turn_created_at),
                 .Int(turn_created_at),
                 .Int(turn_rowid),
-            ]
-            let _ = db.exec_params(
-                "DELETE FROM durable_turns WHERE thread_id = ? AND id != ? AND (created_at > ? OR (created_at = ? AND rowid > ?))",
-                dt_del.view_of(),
-            )?
-        } else if cutoff_at > 0i64 {
-            let dt_del: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), sql_text(keep_through_turn_id), .Int(cutoff_at)]
-            let _ = db.exec_params(
-                "DELETE FROM durable_turns WHERE thread_id = ? AND id != ? AND created_at > ?",
-                dt_del.view_of(),
-            )?
+            ])
+        } else {
+            ("created_at > ?", [sql_text(thread_id), sql_text(keep_through_turn_id), .Int(cutoff_at)])
+        }
+        if turn_rowid > 0i64 || cutoff_at > 0i64 {
+            let rewound = "SELECT id FROM durable_turns WHERE thread_id = ? AND id != ? AND (${later})"
+            db_delete_turn_journal(mut db, rewound, dt_del.view_of())?
+            let _ = db.exec_params("DELETE FROM vcs_checkpoints WHERE turn_id IN (${rewound})", dt_del.view_of())?
+            let _ = db.exec_params("DELETE FROM file_checkpoints WHERE turn_id IN (${rewound})", dt_del.view_of())?
+            let _ = db.exec_params("DELETE FROM durable_turns WHERE thread_id = ? AND id != ? AND (${later})", dt_del.view_of())?
         }
 
         let deleted_items: i64 = if max_seq > 0i64 {

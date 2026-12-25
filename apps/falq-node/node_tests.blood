@@ -332,3 +332,55 @@ test "falq-node serves its authenticated API over TLS 1.3 to a client that trust
         assert statuses == (200u16, 401u16, 200u16, 0u16)
     }
 }
+
+test "archive and ast stay inside the node root, whichever argument tries to leave it" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("falq-node-archive")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("root")?
+        let sibling = tmp.join("root2")?
+        std.sys.Fs.make_dir_all("${root}/src")?
+        std.sys.Fs.make_dir_all(sibling)?
+        std.sys.write_text("${root}/src/in.py", "def inside():\n    pass\n")?
+        std.sys.write_text("${sibling}/secret.py", "def topsecret():\n    pass\n")?
+        std.sys.Fs.symlink(sibling, "${root}/dirlink")?
+        provide { NodeApiLive(root, agent.sanitized_child_env()) } {
+            // Archives that the sibling directory could be read from or written to.
+            assert run_tool("archive", "{\"op\":\"create\",\"archive_path\":\"ok.zip\",\"paths\":[\"src\"]}").ok
+            std.sys.Fs.write("${sibling}/other.zip", std.sys.Fs.read("${root}/ok.zip")?)?
+            for p in ["${sibling}/other.zip", "../root2/other.zip", "dirlink/other.zip"] {
+                assert run_tool("archive", "{\"op\":\"list\",\"archive_path\":\"${p}\"}").error.contains("outside")
+                assert run_tool("archive", "{\"op\":\"extract\",\"archive_path\":\"${p}\",\"target_dir\":\"x\"}").error.contains("outside")
+            }
+            assert run_tool("archive", "{\"op\":\"create\",\"archive_path\":\"../root2/new.zip\",\"paths\":[\"src\"]}").error.contains("outside")
+            for d in ["dirlink", "..", "/etc", sibling.clone()] {
+                assert run_tool("archive", "{\"op\":\"extract\",\"archive_path\":\"ok.zip\",\"target_dir\":\"${d}\"}").error.contains("outside")
+                assert run_tool("archive", "{\"op\":\"create\",\"archive_path\":\"new.zip\",\"target_dir\":\"${d}\",\"paths\":[\".\"]}").error.contains("outside")
+            }
+            for p in ["/etc/passwd", "../root2/secret.py", "src/../../root2/secret.py", "..", "dirlink", "dirlink/secret.py"] {
+                assert run_tool("archive", "{\"op\":\"create\",\"archive_path\":\"new.zip\",\"paths\":[\"src\",\"${p}\"]}").error.contains("outside")
+            }
+            // Repeating a key does not hide the one that escapes, wherever it stands.
+            assert run_tool("archive", "{\"paths\":[\"/etc/passwd\"],\"op\":\"create\",\"archive_path\":\"new.zip\",\"paths\":[\"src\"]}").error.contains("outside")
+            assert run_tool("archive", "{\"op\":\"create\",\"archive_path\":\"new.zip\",\"paths\":[\"src\"],\"target_dir\":\".\",\"target_dir\":\"..\"}").error.contains("outside")
+            assert !run_tool("archive", "{\"op\":\"create\",\"archive_path\":\"new.zip\",\"paths\":\"/etc/passwd\"}").ok
+            assert !run_tool("archive", "{\"op\":\"create\",\"archive_path\":\"new.zip\",\"paths\":[7]}").ok
+            assert !std.sys.Fs.exists("${root}/new.zip")? && !std.sys.Fs.exists("${sibling}/new.zip")?
+
+            // Without a target_dir an archive is unpacked in the root, not where the daemon runs.
+            std.sys.Fs.make_dir_all("${root}/pack/unpacked")?
+            assert run_tool("archive", "{\"op\":\"create\",\"archive_path\":\"two.zip\",\"target_dir\":\"pack\",\"paths\":[\"unpacked\"]}").ok
+            assert run_tool("archive", "{\"op\":\"extract\",\"archive_path\":\"two.zip\"}").ok
+            assert std.sys.Fs.exists("${root}/unpacked")?
+
+            for d in ["dirlink", "..", "/etc", sibling.clone()] {
+                assert run_tool("ast", "{\"op\":\"pattern_search\",\"pattern\":\"def $$A():\",\"dir\":\"${d}\"}").error.contains("outside")
+                assert run_tool("ast", "{\"op\":\"deps\",\"dir\":\"${d}\"}").error.contains("outside")
+            }
+            assert run_tool("ast", "{\"op\":\"outline\",\"path\":\"../root2/secret.py\"}").error.contains("outside")
+            // Without a dir the search covers the root, and does not follow the link out of it.
+            let found = run_tool("ast", "{\"op\":\"pattern_search\",\"pattern\":\"pass\"}")
+            assert found.ok && found.output.contains("${std.sys.Fs.resolve(root)?}/src/in.py") && !found.output.contains("secret")
+        }
+    }
+}

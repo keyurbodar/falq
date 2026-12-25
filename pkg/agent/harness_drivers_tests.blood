@@ -54,3 +54,86 @@ test "anthropic and responses replies end at their last event, and chat completi
         }
     }
 }
+
+/// Writes `script` as an executable `claude` in `dir` and answers its path.
+priv fn fake_claude(dir: str, script: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, ToolError } {
+    let program = "${dir}/claude"
+    std.sys.Fs.write_atomic(program, std.bytes.of_str("#!/bin/sh\ncat > /dev/null\n${script}"))?
+    let _ = run_bash("chmod +x '${program}'", "", 5000u64)?
+    program
+}
+
+test "a claude CLI that floods stderr neither blocks nor loses the end of it" {
+    provide { std.sys.Host, SilentEventSink, TurnAbort.None, NoopTurnControl } {
+        let td = std.r#test.TempDir.with_prefix("falq-claude-stderr")?
+        defer { td.close() ?? () }
+        // Four times what a pipe holds, before the first byte of stdout.
+        let flood = "head -c 262144 /dev/zero | tr '\\0' 'x' >&2\n"
+        let result = "printf '%s\\n' '{\"type\":\"result\",\"session_id\":\"s\",\"result\":\"done\"}'\n"
+        let ok = run_claude_cli(ClaudeRunRequest { prompt: "hi", program: fake_claude(td.path(), "${flood}${result}")?, timeout_ms: 20_000u64 })?
+        assert ok.text == "done" && ok.exit_code == 0i64
+
+        let failed: Result<ExternalTurnResult, LlmError> = try run_claude_cli(ClaudeRunRequest { prompt: "hi", program: fake_claude(td.path(), "${flood}echo 'bad key' >&2\nexit 3\n")?, timeout_ms: 20_000u64 })
+        assert failed is .Err(e) && e.status == 500u64 && e.message.ends_with("bad key") && e.message.len() <= CLAUDE_STDERR_TAIL_BYTES
+
+        // Output read while the CLI ran, not what closing it collects.
+        let early: Result<ExternalTurnResult, LlmError> = try run_claude_cli(ClaudeRunRequest { prompt: "hi", program: fake_claude(td.path(), "echo early >&2\nsleep 0.5\nexit 4\n")?, timeout_ms: 20_000u64 })
+        assert early is .Err(e) && e.message == "early"
+        let silent: Result<ExternalTurnResult, LlmError> = try run_claude_cli(ClaudeRunRequest { prompt: "hi", program: fake_claude(td.path(), "exit 5\n")?, timeout_ms: 20_000u64 })
+        assert silent is .Err(e) && e.message == "claude cli exited with code 5"
+        let late: Result<ExternalTurnResult, LlmError> = try run_claude_cli(ClaudeRunRequest { prompt: "hi", program: fake_claude(td.path(), "echo 'still waiting' >&2\nexec sleep 20\n")?, timeout_ms: 1000u64 })
+        assert late is .Err(e) && e.status == 504u64 && e.message == "claude cli timed out: still waiting"
+    }
+}
+
+/// Notes for each child whether its pid was still its own, so not reaped, when it was untracked.
+priv layer ReapWatch(tape: std.sync.Shared<std.sync.Mutex<Vec<bool>>>): ProcessTracker needs { std.sys.Process } {
+    fn track(pid: u32, pgid: u32, label: str) {
+        let _ = pid
+        let _ = pgid
+        let _ = label
+    }
+    fn untrack(pid: u32) {
+        let is_ours = (try std.sys.Process.kill(pid.to_u64(), SIGNAL_PROBE)).is_ok()
+        std.sync.Shared.with_mutex<Vec<bool>, ()>(tape) { mut t => t.push(is_ours) }
+    }
+}
+
+/// Waits up to two seconds for `pid` to be gone. A zombie only waits to be collected.
+priv fn is_gone_soon(pid: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0u64..200u64 {
+        let stat = std.sys.Fs.read_text("/proc/${pid}/stat") ?? ""
+        if stat.is_empty() || stat.contains(") Z ") { return true }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+    false
+}
+
+test "every way a claude turn ends takes the CLI's descendants along and untracks it before it is reaped" {
+    provide { std.sys.Host, SilentEventSink, TurnAbort.None, NoopTurnControl } {
+        let td = std.r#test.TempDir.with_prefix("falq-claude-orphans")?
+        defer { td.close() ?? () }
+        let tape = std.sync.Shared.new_mutex<Vec<bool>>([])
+        defer std.sync.Shared.release_mutex<Vec<bool>>(move tape)
+        let pid_file = "${td.path()}/pid"
+        let descendant = "sleep 30 > /dev/null 2>&1 &\necho $$! > '${pid_file}'\n"
+        let result = "printf '%s\\n' '{\"type\":\"result\",\"session_id\":\"s\",\"result\":\"done\"}'\n"
+        // What the CLI does, its time limit, whether the turn succeeds, and whether its own exit is what ends it.
+        let cases: Vec<(str, u64, bool, bool)> = [
+            ("${descendant}${result}wait\n", 20_000u64, true, false),
+            ("${descendant}${result}", 20_000u64, true, true),
+            ("trap '' INT\n${descendant}wait\n", 500u64, false, false),
+        ]
+        for (script, timeout_ms, succeeds, exits) in cases {
+            let program = fake_claude(td.path(), script)?
+            let ended: Result<ExternalTurnResult, LlmError> = provide { ReapWatch(tape) } { try run_claude_cli_tracked(ClaudeRunRequest { prompt: "hi", program: program, timeout_ms: timeout_ms }) }
+            assert ended.is_ok() == succeeds
+            let pid = std.sys.Fs.read_text(pid_file)?.trim()
+            assert std.num.parse_u64(pid)? > 1u64 && is_gone_soon(pid)
+            std.sys.Fs.remove(pid_file)?
+            let seen = std.sync.Shared.with_mutex<Vec<bool>, Vec<bool>>(tape) { mut t => std.mem.take(mut t) }
+            // A CLI that exits by itself is reaped by the wait that notices it; a loaded machine may miss its grace.
+            assert seen.len() == 1u64 && (exits || seen[0])
+        }
+    }
+}

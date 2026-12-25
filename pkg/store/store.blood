@@ -254,11 +254,26 @@ pub fn Store.workspace_snapshot(mut s: Store, thread_limit: i64) -> WorkspaceSna
     }?
 }
 
+/// Deletes the steps and mail of the turns whose ids `turns_sql` selects.
+priv fn db_delete_turn_journal(mut db: bsqlite.Database, turns_sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("DELETE FROM durable_steps WHERE workflow_id IN (${turns_sql})", params)?
+    let _ = db.exec_params("DELETE FROM workflow_mail WHERE workflow_id IN (${turns_sql})", params)?
+}
+
 pub fn Store.delete_thread(mut s: Store, id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
     let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
     s.db.transaction_immediate { mut db =>
         let _ = db.exec_params("DELETE FROM session_events WHERE thread_id = ?", params.view_of())?
+        // These are found through the turns, so they go first.
+        db_delete_turn_journal(mut db, "SELECT id FROM durable_turns WHERE thread_id = ?", params.view_of())?
+        // Notes on a task are mail to its thread.
+        let _ = db.exec_params("DELETE FROM workflow_mail WHERE workflow_id = ?", params.view_of())?
         let _ = db.exec_params("DELETE FROM durable_turns WHERE thread_id = ?", params.view_of())?
+        let _ = db.exec_params("DELETE FROM thread_todos WHERE thread_id = ?", params.view_of())?
+        let _ = db.exec_params("DELETE FROM file_checkpoints WHERE thread_id = ?", params.view_of())?
+        let _ = db.exec_params("DELETE FROM thread_compactions WHERE thread_id = ?", params.view_of())?
+        let _ = db.exec_params("DELETE FROM memory_vectors WHERE thread_id = ?", params.view_of())?
+        let _ = db.exec_params("DELETE FROM entity_marks WHERE entity_kind = 'thread' AND entity_id = ?", params.view_of())?
         let _ = db.exec_params("DELETE FROM queued_messages WHERE thread_id = ?", params.view_of())?
         let _ = db.exec_params("DELETE FROM btw_turns WHERE thread_id = ?", params.view_of())?
         let _ = db.exec_params("DELETE FROM btw_topics WHERE thread_id = ?", params.view_of())?
@@ -520,7 +535,7 @@ pub fn Store.fork_thread(mut s: Store, req: ForkThreadInput) -> Option<ThreadRow
                 forked_from_turn_id: req.forked_from_turn_id.clone(),
             })?
             let copied = db.exec_params(
-                "INSERT INTO session_events (id, thread_id, author, text, created_at) SELECT ? || ROW_NUMBER() OVER (ORDER BY seq ASC), ?, author, text, created_at FROM (SELECT seq, author, text, created_at FROM session_events WHERE thread_id = ? AND seq <= ? ORDER BY seq DESC LIMIT ?) ORDER BY seq ASC",
+                "INSERT INTO session_events (id, thread_id, author, text, created_at, attachment_ids_json) SELECT ? || ROW_NUMBER() OVER (ORDER BY seq ASC), ?, author, text, created_at, attachment_ids_json FROM (SELECT seq, author, text, created_at, attachment_ids_json FROM session_events WHERE thread_id = ? AND seq <= ? ORDER BY seq DESC LIMIT ?) ORDER BY seq ASC",
                 copy.view_of(),
             )?
             db_fork_turn_items(mut db, req)?
@@ -532,7 +547,7 @@ pub fn Store.fork_thread(mut s: Store, req: ForkThreadInput) -> Option<ThreadRow
 }
 
 /// Copies `turn_items` (tool calls, outputs, thinking, etc.) from `req.source_id` into `req.new_id`,
-/// stopping at `req.forked_from_turn_id` when set.
+/// stopping at `req.forked_from_turn_id` when set, else at `req.up_to_event_seq` when that is.
 priv fn db_fork_turn_items(mut db: bsqlite.Database, req: ForkThreadInput) needs { std.sys.Fs } fails { bsqlite.Error } {
     if !req.forked_from_turn_id.is_empty() {
         let bound_params: Vec<bsqlite.OwnedVal> = [sql_text(req.source_id), sql_text(req.forked_from_turn_id)]
@@ -553,6 +568,24 @@ priv fn db_fork_turn_items(mut db: bsqlite.Database, req: ForkThreadInput) needs
         let _ = db.exec_params(
             "INSERT INTO turn_items (id, thread_id, turn_id, kind, call_id, name, content, meta_json, attachment_ids_json, created_at) SELECT ? || ROW_NUMBER() OVER (ORDER BY seq ASC), ?, turn_id, kind, call_id, name, content, meta_json, attachment_ids_json, created_at FROM turn_items WHERE thread_id = ? AND seq <= ? ORDER BY seq ASC",
             copy_ti.view_of(),
+        )?
+        return
+    }
+    if req.up_to_event_seq > 0i64 {
+        // Items have a numbering of their own, so time links them to events. A prompt queued while the last copied turn
+        // ran is older than that turn's end, so turns whose prompt comes after the cut are left out by name.
+        let copy_until: Vec<bsqlite.OwnedVal> = [
+            sql_text("${req.new_id}:ti:"),
+            sql_text(req.new_id),
+            sql_text(req.source_id),
+            sql_text(req.source_id),
+            .Int(req.up_to_event_seq),
+            sql_text(req.source_id),
+            .Int(req.up_to_event_seq),
+        ]
+        let _ = db.exec_params(
+            "INSERT INTO turn_items (id, thread_id, turn_id, kind, call_id, name, content, meta_json, attachment_ids_json, created_at) SELECT ? || ROW_NUMBER() OVER (ORDER BY seq ASC), ?, turn_id, kind, call_id, name, content, meta_json, attachment_ids_json, created_at FROM turn_items WHERE thread_id = ? AND created_at <= (SELECT MAX(created_at) FROM session_events WHERE thread_id = ? AND seq <= ?) AND turn_id || ':u' NOT IN (SELECT id FROM session_events WHERE thread_id = ? AND seq > ?) ORDER BY seq ASC",
+            copy_until.view_of(),
         )?
         return
     }

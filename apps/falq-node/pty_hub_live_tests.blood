@@ -1,0 +1,59 @@
+/// `agent.TerminalHubState` on real shells. The tests are here because `agent` itself may not provide `std.os.Libc`.
+namespace falq_node
+
+/// The pids in `path`, once there are `want`.
+priv fn started_shells(path: str, want: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { std.NotFound } {
+    let pids = wait_for_pid_file(path, want)
+    if pids.len() != want { fail std.NotFound {} }
+    pids
+}
+
+test "prewarming for another directory closes the standby shell of the last one" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("falq-standby")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let shell = tmp.join("shell")?
+        let started = tmp.join("started")?
+        std.sys.write_text(shell, "#!/bin/sh\necho $$$$ >> '${started}'\nexec /bin/sh\n")?
+        let _ = agent.run_bash("chmod +x '${shell}'", "", 5000u64)?
+
+        let hub = agent.TerminalHubState.new(["SHELL=${shell}", "HOME=/tmp"])?
+        hub.prewarm_standby("/tmp")
+        let first = started_shells(started, 1u64)?[0].clone()
+        hub.prewarm_standby("/tmp")
+        assert is_running(first) && hub.standby is .Some(s) && s.cwd == "/tmp"
+
+        hub.prewarm_standby("/")
+        // Only one more shell started, so the second call for the same directory kept the first.
+        let second = started_shells(started, 2u64)?[1].clone()
+        assert wait_until_gone([first]) && is_running(second)
+        assert hub.standby is .Some(s) && s.cwd == "/"
+        assert "${hub.open("t", "/", 24u64, 80u64)?.pid}" == second && hub.standby.is_none()
+        agent.TerminalHubState.close_all(move hub)
+        assert wait_until_gone([second])
+    }
+}
+
+test "exec_in waits for the output of the command, but no longer than its timeout" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let hub = agent.TerminalHubState.new(["SHELL=/bin/sh", "HOME=/tmp"])?
+        let _ = hub.open("t", "/tmp", 24u64, 80u64)?
+        // With the echo off only the command itself prints, so this also waits for the shell to have started.
+        let _ = hub.exec_in("t", "stty -echo; echo ready-$((40+2))", 10_000u64)?
+        for _ in 0u64..100u64 {
+            if (hub.screen_plain("t") ?? "").contains("ready-42") { break }
+            let _ = hub.exec_in("t", ":", 100u64)?
+        }
+        assert (hub.screen_plain("t") ?? "").contains("ready-42")
+
+        let started = std.sys.Clock.now()
+        assert hub.exec_in("t", "sleep 0.4; echo late-$((3*7))", 10_000u64)?.contains("late-21")
+        assert (std.sys.Clock.now() - started) / 1_000_000u64 < 5000u64
+
+        let silent_from = std.sys.Clock.now()
+        let _ = hub.exec_in("t", "sleep 20", 300u64)?
+        let waited_ms = (std.sys.Clock.now() - silent_from) / 1_000_000u64
+        assert waited_ms >= 250u64 && waited_ms < 3000u64
+        agent.TerminalHubState.close_all(move hub)
+    }
+}

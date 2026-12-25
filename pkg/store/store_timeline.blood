@@ -329,15 +329,37 @@ pub fn Store.list_blob_metas(mut s: Store, ids: [str]) -> Vec<BlobMeta> needs { 
     out
 }
 
+/// Result of [[Store.rewind_thread_after_turn]].
+@derive(Copy, Eq, Show)
+pub enum RewindOutcome {
+    /// Rewound cleanly; `deleted_items` is the number of removed `turn_items`.
+    Ok { deleted_items: u64 }
+    /// Refused because the thread has a queued, running, or waiting turn inside the transaction.
+    Busy
+    /// Refused because `keep_through_turn_id` does not exist on this thread.
+    NotFound
+}
+
 /// Conversation-only rewind: keeps everything through `keep_through_turn_id` on `thread_id` and removes later
-/// `turn_items`, `session_events`, `pending_requests`, and `durable_turns` in one transaction.
-/// Returns the number of deleted `turn_items`.
+/// `turn_items`, `session_events`, `thread_compactions`, `pending_requests`, and `durable_turns` in one atomic
+/// `IMMEDIATE` transaction, also resetting `provider_session_ids_json` so the next turn hands off the rewound history.
 pub fn Store.rewind_thread_after_turn(
     mut s: Store,
     thread_id: str,
     keep_through_turn_id: str,
-) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+) -> RewindOutcome needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = s.thread_cache.remove(thread_id.clone())
     s.db.transaction_immediate { mut db =>
+        // Guard inside the write transaction so a concurrently queued or running turn cannot be deleted.
+        let busy_p: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
+        let busy_rs = db.query_params(
+            "SELECT COUNT(*) FROM durable_turns WHERE thread_id = ? AND phase IN ('queued', 'running', 'waiting_confirm')",
+            busy_p.view_of(),
+        )?
+        if !busy_rs.rows.is_empty() && val_int(busy_rs.rows[0].vals[0]) > 0i64 {
+            return RewindOutcome.Busy
+        }
+
         let key: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), sql_text(keep_through_turn_id)]
         let ti_rs = db.query_params(
             "SELECT COALESCE(MAX(seq), 0), COALESCE(MAX(created_at), 0) FROM turn_items WHERE thread_id = ? AND turn_id = ?",
@@ -353,11 +375,33 @@ pub fn Store.rewind_thread_after_turn(
         let turn_created_at = if dt_rs.rows.is_empty() { 0i64 } else { val_int(dt_rs.rows[0].vals[0]) }
         let turn_rowid = if dt_rs.rows.is_empty() { 0i64 } else { val_int(dt_rs.rows[0].vals[1]) }
 
-        if max_seq <= 0i64 && turn_rowid <= 0i64 {
-            return 0u64
+        // Locate the kept turn's last `session_events.seq` by its `${turn_id}:` id prefix (exact even for queued turns).
+        let ev_prefix = "${keep_through_turn_id}:"
+        let ev_prefix_p: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), sql_text(keep_through_turn_id), sql_text(ev_prefix), sql_text(ev_prefix)]
+        let ev_seq_rs = db.query_params(
+            "SELECT COALESCE(MAX(seq), 0) FROM session_events WHERE thread_id = ? AND (id = ? OR substr(id, 1, length(?)) = ?)",
+            ev_prefix_p.view_of(),
+        )?
+        let kept_event_seq = if ev_seq_rs.rows.is_empty() { 0i64 } else { val_int(ev_seq_rs.rows[0].vals[0]) }
+
+        if max_seq <= 0i64 && turn_rowid <= 0i64 && kept_event_seq <= 0i64 {
+            return RewindOutcome.NotFound
         }
 
         let cutoff_at = std.num.max(turn_created_at, max_item_at)
+        // For backfilled threads whose `session_events` ids do not use `${turn_id}:`, resolve seq from created_at.
+        let effective_event_seq = if kept_event_seq > 0i64 {
+            kept_event_seq
+        } else if cutoff_at > 0i64 {
+            let fallback_p: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), .Int(cutoff_at)]
+            let fb_rs = db.query_params(
+                "SELECT COALESCE(MAX(seq), 0) FROM session_events WHERE thread_id = ? AND created_at <= ?",
+                fallback_p.view_of(),
+            )?
+            if fb_rs.rows.is_empty() { 0i64 } else { val_int(fb_rs.rows[0].vals[0]) }
+        } else {
+            0i64
+        }
 
         if max_seq > 0i64 {
             let pr_ti: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), sql_text(keep_through_turn_id), sql_text(thread_id), .Int(max_seq)]
@@ -387,10 +431,29 @@ pub fn Store.rewind_thread_after_turn(
                 "DELETE FROM pending_requests WHERE thread_id = ? AND turn_id != ? AND created_at > ?",
                 pr_at.view_of(),
             )?
+        }
+
+        if effective_event_seq > 0i64 {
+            let ev_del: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), .Int(effective_event_seq)]
+            let _ = db.exec_params(
+                "DELETE FROM session_events WHERE thread_id = ? AND seq > ?",
+                ev_del.view_of(),
+            )?
+            let comp_del: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), .Int(effective_event_seq)]
+            let _ = db.exec_params(
+                "DELETE FROM thread_compactions WHERE thread_id = ? AND through_seq > ?",
+                comp_del.view_of(),
+            )?
+        } else if cutoff_at > 0i64 {
             let ev_at: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), .Int(cutoff_at)]
             let _ = db.exec_params(
                 "DELETE FROM session_events WHERE thread_id = ? AND created_at > ?",
                 ev_at.view_of(),
+            )?
+            let comp_at: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), .Int(cutoff_at)]
+            let _ = db.exec_params(
+                "DELETE FROM thread_compactions WHERE thread_id = ? AND created_at > ?",
+                comp_at.view_of(),
             )?
         }
 
@@ -420,6 +483,9 @@ pub fn Store.rewind_thread_after_turn(
         } else {
             0i64
         }
-        if deleted_items > 0i64 { deleted_items.to_u64() } else { 0u64 }
+        // Reset provider session IDs atomically inside the same transaction so the next turn hands off rewound history.
+        let reset_p: Vec<bsqlite.OwnedVal> = [sql_text("{}"), sql_text(thread_id)]
+        let _ = db.exec_params("UPDATE threads SET provider_session_ids_json = ? WHERE id = ?", reset_p.view_of())?
+        RewindOutcome.Ok { deleted_items: if deleted_items > 0i64 { deleted_items.to_u64() } else { 0u64 } }
     }?
 }

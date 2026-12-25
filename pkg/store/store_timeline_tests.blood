@@ -282,9 +282,9 @@ test "rewind_thread_after_turn deletes later items, events, pending requests, an
         st.upsert_pending_request(PendingRequestRow { call_id: "c2", thread_id: "t", turn_id: "two", kind: "approval", payload_json: "{}", created_at: 201i64 })?
         st.upsert_pending_request(PendingRequestRow { call_id: "cu", thread_id: "u", turn_id: "other", kind: "approval", payload_json: "{}", created_at: 301i64 })?
 
-        assert st.rewind_thread_after_turn("t", "unknown")? == 0u64
-        let deleted = st.rewind_thread_after_turn("t", "one")?
-        assert deleted == 2u64
+        assert st.rewind_thread_after_turn("t", "unknown")? == RewindOutcome.NotFound
+        let outcome = st.rewind_thread_after_turn("t", "one")?
+        assert outcome == RewindOutcome.Ok { deleted_items: 2u64 }
 
         assert item_ids(st.list_turn_items("t")?) == "one:user one:assistant"
         assert st.list_turn_items("u")?.len() == 1u64
@@ -295,5 +295,47 @@ test "rewind_thread_after_turn deletes later items, events, pending requests, an
         assert st.get_durable_turn("one")?.is_some()
         assert st.get_durable_turn("two")?.is_none()
         assert st.get_durable_turn("other")?.is_some()
+    }
+}
+
+test "rewind refuses queued/running turns and cleans queued session_events and compactions by exact seq" {
+    provide { std.sys.Host } {
+        let st = Store.open_memory()?
+        defer { st.close() }
+        st.upsert_thread(ThreadRow { id: "t", title: "t", cwd: "/", model: "m", harness: "adk", machine_id: "local", interaction_mode: "default", runtime_mode: "auto", status: "idle", brief: "", provider_session_ids_json: "{\"claude\":\"s1\"}", created_at: 1i64, updated_at: 1i64 })?
+        st.upsert_durable_turn(DurableTurnRow { id: "t1", thread_id: "t", op_id: "o1", phase: "done", prompt: "p1", created_at: 100i64, updated_at: 200i64 })?
+        st.upsert_durable_turn(DurableTurnRow { id: "t2", thread_id: "t", op_id: "o2", phase: "queued", prompt: "p2", created_at: 150i64, updated_at: 150i64 })?
+        // Busy check inside transaction refuses queued turns
+        assert st.rewind_thread_after_turn("t", "t1")? == RewindOutcome.Busy
+
+        // Finish t2; note t2:u has created_at=150 < t1's end created_at=200 (queued-turn case!)
+        st.upsert_durable_turn(DurableTurnRow { id: "t2", thread_id: "t", op_id: "o2", phase: "done", prompt: "p2", created_at: 150i64, updated_at: 250i64 })?
+        let _ = st.append_turn_item(TurnItemRow { id: "t1:u", thread_id: "t", turn_id: "t1", kind: "user", content: "p1", created_at: 100i64 })?
+        let _ = st.append_turn_item(TurnItemRow { id: "t1:a", thread_id: "t", turn_id: "t1", kind: "assistant", content: "a1", created_at: 200i64 })?
+        let _ = st.append_turn_item(TurnItemRow { id: "t2:u", thread_id: "t", turn_id: "t2", kind: "user", content: "p2", created_at: 150i64 })?
+        st.append_event(EventRow { id: "t1:u", thread_id: "t", author: "user", text: "p1", created_at: 100i64 })?
+        st.append_event(EventRow { id: "t1:a", thread_id: "t", author: "assistant", text: "a1", created_at: 200i64 })?
+        st.append_event(EventRow { id: "t2:u", thread_id: "t", author: "user", text: "p2", created_at: 150i64 })?
+        let evs = st.list_events("t", 10i64)?
+        assert evs.len() == 3u64
+        let max_ev_seq = val_int(st.db.query("SELECT MAX(seq) FROM session_events WHERE thread_id = 't'")?.rows[0].vals[0])
+        st.save_compaction(ThreadCompaction { id: "comp-1", thread_id: "t", through_seq: max_ev_seq, summary_text: "summary covering t2", created_at: 260i64 })?
+
+        assert st.rewind_thread_after_turn("t", "t1")? == RewindOutcome.Ok { deleted_items: 1u64 }
+        // Queued prompt t2:u and compaction covering t2 must both be gone; provider_session_ids reset
+        assert st.list_events("t", 10i64)?.len() == 2u64
+        assert st.latest_compaction("t")?.is_none()
+        assert st.get_thread("t")? is .Some(row) && row.provider_session_ids_json == "{}"
+    }
+}
+
+test "get_or_create_environment_id generates and persists a stable UUID v4" {
+    provide { std.sys.Host } {
+        let st = Store.open_memory()?
+        defer { st.close() }
+        let id1 = st.get_or_create_environment_id()?
+        let id2 = st.get_or_create_environment_id()?
+        assert id1 == id2 && id1.len() == 36u64
+        assert id1[8u64..9u64] == "-" && id1[13u64..14u64] == "-" && id1[14u64..15u64] == "4"
     }
 }

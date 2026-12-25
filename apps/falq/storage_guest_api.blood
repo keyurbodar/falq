@@ -421,30 +421,29 @@ priv fn rewind_thread_conversation(fx: FalqRuntime, thread_id: str, body: Rewind
     if fx.turns.active_turn(thread_id) is .Some(_) {
         fail answered(409u16, "thread_busy", "thread '${thread_id}' is still running")
     }
-    close_kept_agents(fx, thread_id)
-    let rewound = std.sync.Shared.with_mutex<store.Store, Result<(u64, Option<store.ThreadRow>), bsqlite.Error>>(fx.db) { mut s =>
+    let rewound = std.sync.Shared.with_mutex<store.Store, Result<(store.RewindOutcome, Option<store.ThreadRow>), bsqlite.Error>>(fx.db) { mut s =>
         try {
-            let deleted = s.rewind_thread_after_turn(thread_id, keep_id)?
-            let updated_row: Option<store.ThreadRow> = if s.get_thread(thread_id)? is .Some(row) {
-                // Reset provider session ids so the next turn hands off the rewound history cleanly.
-                let next = store.ThreadRow { provider_session_ids_json: "{}", updated_at: wall_ms(), ..row }
-                s.upsert_thread(next.clone())?
-                .Some(next)
+            let outcome = s.rewind_thread_after_turn(thread_id, keep_id)?
+            let updated_row: Option<store.ThreadRow> = if outcome is .Ok { .. } {
+                s.get_thread(thread_id)?
             } else {
                 .None
             }
-            .Ok((deleted, updated_row))
+            .Ok((outcome, updated_row))
         } catch {
             e => .Err(e)
         }
     }
     match rewound {
-        .Ok((deleted, row_opt)) => {
+        .Ok((.Ok { deleted_items }, row_opt)) => {
+            close_kept_agents(fx, thread_id)
             if row_opt is .Some(row) {
                 publish_thread_row(fx.hub, row)
             }
-            RewindThreadReply { ok: true, deleted_items: deleted }
+            RewindThreadReply { ok: true, deleted_items: deleted_items }
         }
+        .Ok((.Busy, _)) => fail answered(409u16, "thread_busy", "thread '${thread_id}' has a queued or running turn")
+        .Ok((.NotFound, _)) => fail answered(404u16, "unknown_turn", "turn '${keep_id}' not found on thread '${thread_id}'")
         .Err(e) => fail store_failed(e)
     }
 }

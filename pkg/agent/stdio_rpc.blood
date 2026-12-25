@@ -176,8 +176,10 @@ pub fn StdioRpc.close_tracked(move r: StdioRpc) needs { std.sys.Process, Process
     let StdioRpc { transport, .. } = move r
     match transport {
         .Local { child } => if std.hot.try_box_take<std.sys.IoChild>(child) is .Some(c) {
-            ProcessTracker.untrack(c.pid())
+            let pid = c.pid()
+            let _ = signal_process_group(pid, std.sys.SIGKILL)
             std.sys.IoChild.abort(move c)
+            ProcessTracker.untrack(pid)
         }
         .Channel { link } => if std.hot.try_box_take<RemoteProcLink>(link) is .Some(l) {
             RemoteProcLink.close(move l)

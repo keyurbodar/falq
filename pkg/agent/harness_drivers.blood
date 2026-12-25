@@ -362,11 +362,14 @@ pub fn run_claude_cli_tracked(req: ClaudeRunRequest, config: Option<store.Harnes
         // Its output has ended, but it may take a while to exit, and closing would wait for that untracked.
         let _ = child.wait_within(budget_ns) ?? Option<std.sys.Exit>.None
     }
-    ProcessTracker.untrack(pid)
     if streamed is .Err(e) {
+        // Kill the whole process group (claude + any bash/sleep descendants) before untracking and reaping.
+        terminate_process_group(pid, PROCESS_KILL_GRACE_MS)
         std.sys.IoChild.abort(move child)
+        ProcessTracker.untrack(pid)
         fail e
     }
+    ProcessTracker.untrack(pid)
     let out = try {
         std.sys.IoChild.close(move child)?
     } catch {

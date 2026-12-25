@@ -236,6 +236,28 @@ priv fn signal_tracked(p: TrackedProcess, sig: i32) -> bool needs { ProcessSigna
     if p.has_tree() { ProcessSignaler.kill_process_tree(p, sig) } else { ProcessSignaler.send_signal(p.pid, sig) }
 }
 
+/// Sends `SIGTERM` to process group `-pgid`, polls up to `grace_ms` for it to vanish, then sends `SIGKILL`.
+/// Used when aborting `own_group: true` child CLIs (Claude, ACP) so nested shell/tool descendants are never orphaned.
+pub fn terminate_process_group(pgid: u32, grace_ms: u64 = PROCESS_KILL_GRACE_MS) needs { std.sys.Process, std.sys.Clock } {
+    if pgid <= 1u32 {
+        return
+    }
+    if signal_process_group(pgid, std.os.SIGTERM) != .Some(true) {
+        return
+    }
+    let cap = std.num.min<u64>(grace_ms, PROCESS_KILL_GRACE_MAX_MS)
+    if cap > 0u64 {
+        let deadline = std.sys.Clock.now() + cap * 1_000_000u64
+        while std.sys.Clock.now() < deadline {
+            if signal_process_group(pgid, SIGNAL_PROBE) != .Some(true) {
+                return
+            }
+            std.sys.Clock.sleep(std.time.millis(25i64))
+        }
+    }
+    let _ = signal_process_group(pgid, std.sys.SIGKILL)
+}
+
 /// Takes entries already out of the registry, so that no lock is held while it signals and sleeps.
 priv fn terminate_processes(procs: Vec<TrackedProcess>, grace_ms: u64) -> u64 needs { ProcessSignaler, std.sys.Clock } {
     let signaled: u64 = 0u64

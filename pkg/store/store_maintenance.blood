@@ -3,6 +3,12 @@ namespace store
 
 priv const MS_PER_DAY: i64 = 86_400_000i64
 priv const NS_PER_MS: i64 = 1_000_000i64
+/// Caps retention days at 100 years so ms/ns multiplication can never overflow `i64`.
+priv const MAX_RETAIN_DAYS: u64 = 36_500u64
+
+priv fn clamp_days(days: u64) -> i64 {
+    std.num.min<u64>(days, MAX_RETAIN_DAYS).to_i64()
+}
 
 @derive(Copy, std.Json, Eq, Show)
 pub struct PruneReport {
@@ -80,7 +86,7 @@ pub fn Store.prune_with_config(mut s: Store, config: StorageConfig, now_ms: i64)
             [],
         )?
     } else {
-        let cutoff_ms = now_ms - config.retain_durable_steps_days.to_i64() * MS_PER_DAY
+        let cutoff_ms = now_ms - clamp_days(config.retain_durable_steps_days) * MS_PER_DAY
         let params: Vec<bsqlite.OwnedVal> = [.Int(cutoff_ms)]
         s.db.exec_params(
             "DELETE FROM durable_steps WHERE workflow_id IN (SELECT id FROM durable_turns WHERE phase IN ('done', 'failed', 'cancelled') AND MAX(updated_at, created_at) <= ?)",
@@ -91,26 +97,27 @@ pub fn Store.prune_with_config(mut s: Store, config: StorageConfig, now_ms: i64)
     let traces_deleted: i64 = if config.retain_traces_days == 0u64 {
         s.db.exec_params("DELETE FROM trace_spans", [])?
     } else {
-        let cutoff_ns = (now_ms - config.retain_traces_days.to_i64() * MS_PER_DAY) * NS_PER_MS
+        let cutoff_ms = now_ms - clamp_days(config.retain_traces_days) * MS_PER_DAY
+        let cutoff_ns = if cutoff_ms <= 0i64 { 0i64 } else { cutoff_ms * NS_PER_MS }
         let params: Vec<bsqlite.OwnedVal> = [.Int(cutoff_ns)]
         s.db.exec_params("DELETE FROM trace_spans WHERE start_ns <= ?", params.view_of())?
     }
 
-    let cp_cutoff_ms = now_ms - config.retain_file_checkpoints_days.to_i64() * MS_PER_DAY
+    let cp_cutoff_ms = now_ms - clamp_days(config.retain_file_checkpoints_days) * MS_PER_DAY
     let cp_params: Vec<bsqlite.OwnedVal> = [.Int(cp_cutoff_ms)]
     let file_checkpoints_deleted = s.db.exec_params(
         "DELETE FROM file_checkpoints WHERE created_at <= ?",
         cp_params.view_of(),
     )?
 
-    let mail_cutoff_ms = now_ms - config.retain_consumed_mail_days.to_i64() * MS_PER_DAY
+    let mail_cutoff_ms = now_ms - clamp_days(config.retain_consumed_mail_days) * MS_PER_DAY
     let mail_params: Vec<bsqlite.OwnedVal> = [.Int(mail_cutoff_ms)]
     let mail_deleted = s.db.exec_params(
         "DELETE FROM workflow_mail WHERE consumed != 0 AND created_at <= ?",
         mail_params.view_of(),
     )?
 
-    let blob_cutoff_ms = now_ms - config.retain_blobs_days.to_i64() * MS_PER_DAY
+    let blob_cutoff_ms = now_ms - clamp_days(config.retain_blobs_days) * MS_PER_DAY
     let blob_params: Vec<bsqlite.OwnedVal> = [.Int(blob_cutoff_ms)]
     let candidate_rs = s.db.query_params("SELECT id FROM blobs WHERE created_at <= ?", blob_params.view_of())?
     let blobs_deleted: u64 = 0u64

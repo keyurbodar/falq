@@ -27,6 +27,7 @@ pub fn Store.open(path: str) -> Store needs { std.sys.Clock, std.sys.Fs } fails 
     let _ = db.exec("PRAGMA synchronous=NORMAL")?
     apply_schema(mut db)?
     converge_web_schema(mut db)?
+    converge_v25_schema(mut db)?
     let tc = new_thread_cache()?
     Store { db: move db, thread_cache: move tc }
 }
@@ -37,6 +38,7 @@ pub fn Store.open_memory() -> Store needs { std.sys.Clock, std.sys.Fs } fails { 
     db.set_clock_wall_ns(std.sys.Clock.wall().ns)
     apply_schema(mut db)?
     converge_web_schema(mut db)?
+    converge_v25_schema(mut db)?
     let tc = new_thread_cache()?
     Store { db: move db, thread_cache: move tc }
 }
@@ -102,7 +104,7 @@ priv fn db_upsert_thread(mut db: bsqlite.Database, row: ThreadRow) needs { std.s
         sql_text(row.tags_json),
     ]
     let _ = db.exec_params(
-        "INSERT OR REPLACE INTO threads (id, title, cwd, model, harness, machine_id, interaction_mode, runtime_mode, status, brief, provider_session_ids_json, created_at, updated_at, pinned, archived, settled, snoozed_until_ms, unread, tags_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO threads (id, title, cwd, model, harness, machine_id, interaction_mode, runtime_mode, status, brief, provider_session_ids_json, created_at, updated_at, pinned, archived, settled, snoozed_until_ms, unread, tags_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title = excluded.title, cwd = excluded.cwd, model = excluded.model, harness = excluded.harness, machine_id = excluded.machine_id, interaction_mode = excluded.interaction_mode, runtime_mode = excluded.runtime_mode, status = excluded.status, brief = excluded.brief, provider_session_ids_json = excluded.provider_session_ids_json, created_at = excluded.created_at, updated_at = excluded.updated_at, pinned = excluded.pinned, archived = excluded.archived, settled = excluded.settled, snoozed_until_ms = excluded.snoozed_until_ms, unread = excluded.unread, tags_json = excluded.tags_json",
         params.view_of(),
     )?
 }
@@ -152,8 +154,11 @@ priv fn db_list_threads(mut db: bsqlite.Database, limit: i64) -> Vec<ThreadRow> 
 /// the thread as it is afterwards; `.None` when there is none.
 pub fn Store.update_thread_meta(mut s: Store, id: str, patch: ThreadPatch) -> Option<ThreadRow> needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let now_ns = std.sys.Clock.wall().ns
+    let title_source_patch: Option<str> = if patch.title is .Some(_) { .Some("user") } else { .None }
     let params: Vec<bsqlite.OwnedVal> = [
         sql_opt_text(patch.title),
+        sql_opt_text(patch.title),
+        sql_opt_text(title_source_patch),
         sql_opt_text(patch.model),
         sql_opt_text(patch.harness),
         sql_opt_text(patch.brief),
@@ -169,7 +174,7 @@ pub fn Store.update_thread_meta(mut s: Store, id: str, patch: ThreadPatch) -> Op
         sql_text(id),
     ]
     let _ = s.db.exec_params(
-        "UPDATE threads SET title = COALESCE(?, title), model = COALESCE(?, model), harness = COALESCE(?, harness), brief = COALESCE(?, brief), interaction_mode = COALESCE(?, interaction_mode), runtime_mode = COALESCE(?, runtime_mode), pinned = COALESCE(?, pinned), archived = COALESCE(?, archived), settled = COALESCE(?, settled), snoozed_until_ms = COALESCE(?, snoozed_until_ms), unread = COALESCE(?, unread), tags_json = COALESCE(?, tags_json), updated_at = MAX(updated_at + 1, ?) WHERE id = ?",
+        "UPDATE threads SET title = COALESCE(?, title), sidebar_title = COALESCE(?, sidebar_title), title_source = COALESCE(?, title_source), model = COALESCE(?, model), harness = COALESCE(?, harness), brief = COALESCE(?, brief), interaction_mode = COALESCE(?, interaction_mode), runtime_mode = COALESCE(?, runtime_mode), pinned = COALESCE(?, pinned), archived = COALESCE(?, archived), settled = COALESCE(?, settled), snoozed_until_ms = COALESCE(?, snoozed_until_ms), unread = COALESCE(?, unread), tags_json = COALESCE(?, tags_json), updated_at = MAX(updated_at + 1, ?) WHERE id = ?",
         params.view_of(),
     )?
     let _ = s.thread_cache.remove(id.clone())
@@ -191,7 +196,12 @@ pub fn Store.workspace_snapshot(mut s: Store, thread_limit: i64) -> WorkspaceSna
 
 pub fn Store.delete_thread(mut s: Store, id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
     let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
-    let _ = s.db.exec_params("DELETE FROM threads WHERE id = ?", params.view_of())?
+    s.db.transaction_immediate { mut db =>
+        let _ = db.exec_params("DELETE FROM queued_messages WHERE thread_id = ?", params.view_of())?
+        let _ = db.exec_params("DELETE FROM btw_turns WHERE thread_id = ?", params.view_of())?
+        let _ = db.exec_params("DELETE FROM btw_topics WHERE thread_id = ?", params.view_of())?
+        let _ = db.exec_params("DELETE FROM threads WHERE id = ?", params.view_of())?
+    }?
     let _ = s.thread_cache.remove(id.clone())
 }
 

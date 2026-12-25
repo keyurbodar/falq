@@ -56,6 +56,10 @@ pub linear struct FalqRuntime {
     pub approvals: std.sync.Shared<std.sync.Mutex<ApprovalBook>>
     /// The delegated tasks each thread still waits for; see [[cohort_key]].
     pub cohorts: std.sync.Shared<std.sync.Mutex<Map<str, CohortEntry>>>
+    /// The calls that wait for another thread, or for a person to allow a call over MCP.
+    pub waits: std.sync.Shared<std.sync.Mutex<CallWaits>>
+    /// The turns whose end [[force_stop_thread]] announced before their workers got there.
+    pub told_ends: std.sync.Shared<std.sync.Mutex<Set<str>>>
     /// Signs the tokens that external harnesses call the orchestrator with.
     pub orchestrator_secret: str
     /// The plain HTTP port this process serves on; 0 while it serves none that a harness on this machine could reach.
@@ -147,6 +151,8 @@ pub fn FalqRuntime.open(
         leases: std.sync.Shared.new_mutex<durable.WorkspaceLeaseState>(durable.WorkspaceLeaseState.new()),
         approvals: std.sync.Shared.new_mutex<ApprovalBook>(ApprovalBook.new()),
         cohorts: std.sync.Shared.new_mutex<Map<str, CohortEntry>>(Map.new()),
+        waits: std.sync.Shared.new_mutex<CallWaits>(CallWaits.new()),
+        told_ends: std.sync.Shared.new_mutex<Set<str>>(Set.new()),
         // Derived, so that it is long enough for HS256 whatever the user's own secret is.
         orchestrator_secret: store.base64_encode(store.derive_master_key_32("falq:orchestrator:${jwt_secret}").view_of()),
         listen_port: std.sync.Shared.new_atomic<u64>(0u64),
@@ -196,6 +202,8 @@ pub fn FalqRuntime.share(fx: FalqRuntime) -> FalqRuntime {
         leases: fx.leases.share(),
         approvals: fx.approvals.share(),
         cohorts: fx.cohorts.share(),
+        waits: fx.waits.share(),
+        told_ends: fx.told_ends.share(),
         orchestrator_secret: fx.orchestrator_secret.clone(),
         listen_port: fx.listen_port.share(),
         is_owner: false,
@@ -239,8 +247,10 @@ pub fn FalqRuntime.close(move fx: FalqRuntime) needs { std.sys.Fs, std.sys.Clock
         let _ = end_all_children(fx, CHILD_GRACE_MS)
         provide { agent.NoopProcessTracker } { close_native_sessions(fx.native_agents, .None) }
     }
-    let FalqRuntime { db, readers, hub, subagents, vec_cache, indexed_vectors, model_cache, discovery_cache, telemetry, mem_sink, turns, lua_plugins, confirming, file_guard, config_shared, scrubber, mcp_callers, oauth_pending, side_runs, processes, children, acp_registry, setups, native_agents, leases, approvals, cohorts, listen_port, .. } = move fx
+    let FalqRuntime { db, readers, hub, subagents, vec_cache, indexed_vectors, model_cache, discovery_cache, telemetry, mem_sink, turns, lua_plugins, confirming, file_guard, config_shared, scrubber, mcp_callers, oauth_pending, side_runs, processes, children, acp_registry, setups, native_agents, leases, approvals, cohorts, waits, told_ends, listen_port, .. } = move fx
     std.sync.Shared.release_mutex<Map<str, CohortEntry>>(move cohorts)
+    std.sync.Shared.release_mutex_with<CallWaits>(move waits) { move w => CallWaits.close(move w) }
+    std.sync.Shared.release_mutex<Set<str>>(move told_ends)
     std.sync.Shared.release_atomic<u64>(move listen_port)
     agent.ProcessRegistry.close(move processes)
     ChildJournal.close(move children)
@@ -476,9 +486,12 @@ priv fn cancel_turns(fx: FalqRuntime, thread_id: str, grace_ms: u64) -> bool nee
     }
     // The worker settles the running turn; turns that never started are settled here.
     for job in dropped {
+        record_unstarted_turn(fx, job)
         settle_turn(fx, job, ThreadReply { turn_id: job.turn_id.clone(), phase: "cancelled", thread_id: job.thread_id.clone() })
     }
     if active is .Some(turn_id) {
+        // Its calls over MCP wait outside the turn's own task scope.
+        wake_waits(fx, thread_id)
         let _ = end_children(fx, turn_id, grace_ms)
     }
     running || updated
@@ -513,8 +526,13 @@ pub fn force_stop_thread(fx: FalqRuntime, thread_id: str) -> bool needs { std.sy
     let warm = end_children(fx, warm_holder(thread_id), 0u64)
     close_kept_agents(fx, thread_id)
     if active is .Some(turn_id) {
-        // The worker settles the turn too once it gets there, which may be long after.
-        publish_thread_event(fx, thread_id, "turn_settled", std.json.encode(ThreadReply { turn_id: turn_id, phase: "cancelled", thread_id: thread_id.clone() }))
+        // The worker may take long to get there, and says nothing of its own then. Under the lock it looks with, so that
+        // one of the two speaks: a cancelled turn that has left its thread is about to be settled.
+        std.sync.Shared.with_mutex<Set<str>, ()>(fx.told_ends) { mut told =>
+            if fx.turns.is_cancelled(thread_id) && told.insert(turn_id.clone()) {
+                publish_thread_event(fx, thread_id, "turn_settled", std.json.encode(ThreadReply { turn_id: turn_id, phase: "cancelled", thread_id: thread_id.clone() }))
+            }
+        }
     }
     hit || warm > 0u64
 }
@@ -528,9 +546,11 @@ pub fn answer_question_thread(fx: FalqRuntime, thread_id: str, body: QuestionAns
         return OkReply { ok: false, error: "'answers_json' must be a JSON object" }
     }
     let answer = if body.dismissed { DISMISSED_ANSWER } else if body.answers_json.is_empty() { body.answer.clone() } else { body.answers_json.clone() }
+    let card = waiting_card(fx, thread_id, "question", body.call_id)
     let ok = agent.deliver_question_answer(fx.turns, fx.db, agent.parked_call(thread_id, turn_id, body.call_id), answer, wall_ms())
     if ok {
         drop_card(fx.db, turn_id, body.call_id)
+        if card is .Some(c) { record_answered_card(fx, c, if body.dismissed { CardOutcome { decision: "dismissed" } } else { CardOutcome { decision: "answered", answer: answer } }) }
         OkReply { ok: true }
     } else {
         OkReply { ok: false, error: "no matching question is waiting for an answer" }
@@ -547,6 +567,7 @@ pub fn answer_secret_thread(
     let .Some(turn_id) = fx.turns.active_turn(thread_id) else {
         return OkReply { ok: false, error: "no active turn on thread '${thread_id}'" }
     }
+    let card = waiting_card(fx, thread_id, "secret", body.call_id)
     let ok = if body.value.is_empty() {
         agent.decline_secret(fx.turns, fx.db, agent.parked_call(thread_id, turn_id, body.call_id), wall_ms())
     } else {
@@ -554,6 +575,7 @@ pub fn answer_secret_thread(
     }
     if ok {
         drop_card(fx.db, turn_id, body.call_id)
+        if card is .Some(c) { record_answered_card(fx, c, CardOutcome { decision: if body.value.is_empty() { "declined" } else { "saved" } }) }
         OkReply { ok: true }
     } else {
         OkReply { ok: false, error: "no matching secret request is waiting" }
@@ -564,7 +586,7 @@ pub fn answer_secret_thread(
 /// cancellation ends the turn.
 pub fn decide_thread(fx: FalqRuntime, thread_id: str, body: ConfirmRequest) -> OkReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
     let decision = requested_decision(body)
-    if decision is .Some(.Decline { feedback }) && !feedback.is_empty() && waiting_approval(fx, thread_id, body.call_id) is .Some(_) {
+    if decision is .Some(.Decline { feedback }) && !feedback.is_empty() && waiting_card(fx, thread_id, "approval", body.call_id) is .Some(_) {
         // First, so that the turn finds it when it goes on.
         let _ = steer_from_user(fx, thread_id, feedback)
     }
@@ -579,9 +601,17 @@ pub fn confirm_thread(fx: FalqRuntime, thread_id: str, body: ConfirmRequest) -> 
         return OkReply { ok: false, error: "decision must be accept, accept_for_session, accept_always, decline or cancel" }
     }
     let approved = decision == .Accept || decision == .AcceptForSession || decision == .AcceptAlways
-    let card = waiting_approval(fx, thread_id, body.call_id)
+    let card = waiting_card(fx, thread_id, "approval", body.call_id)
     // Before the turn can wake up and look for it.
     if card is .Some(c) { note_decision(fx, c, decision) }
+    let outcome = CardOutcome { decision: decision_name(decision), answer: if decision is .Decline { feedback } { feedback.clone() } else { "" } }
+    if card is .Some(c) && is_mcp_approval(c.call_id) {
+        // The turn itself runs on; only the call waits.
+        drop_card(fx.db, c.turn_id, c.call_id)
+        record_answered_card(fx, c, outcome)
+        notify_waits(fx, approval_wait_key(c.turn_id, c.call_id))
+        return OkReply { ok: true }
+    }
     let now_ms = wall_ms()
     let answered: Result<Option<str>, str> = std.sync.Shared.with_mutex<store.Store, Result<Option<str>, str>>(fx.db) { mut s =>
         try { .Ok(s.answer_confirm(thread_id, body.call_id, approved, now_ms)?) } catch { err => .Err(std.text.show(err)) }
@@ -592,6 +622,7 @@ pub fn confirm_thread(fx: FalqRuntime, thread_id: str, body: ConfirmRequest) -> 
                 return OkReply { ok: false, error: "no matching tool call is waiting for approval" }
             }
             drop_card(fx.db, turn_id, body.call_id)
+            if card is .Some(c) { record_answered_card(fx, c, outcome) }
             fx.turns.wake(thread_id)
             OkReply { ok: true }
         }
@@ -606,6 +637,8 @@ priv struct SendExtras {
     /// Leaves the thread's earlier messages out of the turn.
     pub fresh_context: bool = false
     pub response_schema_json: str = ""
+    /// The caller is an external harness, whose wait holds a worker of the server.
+    pub over_mcp: bool = false
 }
 
 /// Sends `message` to another thread as a new turn on behalf of a turn on `from_thread`. With
@@ -627,10 +660,17 @@ pub fn send_to_thread(
     if load_thread(fx, target) is .None {
         fail agent.ToolError { tool: "send_to_thread", message: "thread '${target}' does not exist" }
     }
-    if wait_for_reply && fx.turns.begin_reply_wait(from_thread, target) is .Some(why) {
-        fail agent.ToolError { tool: "send_to_thread", message: why }
+    require_enforceable(fx, "send_to_thread", resolved_harness(fx, target, ""), agent.TurnOptions { allowed_tools: origin.allowed_tools.clone(), response_schema_json: extras.response_schema_json.clone() })?
+    let turn_id = "turn:${target}:${op_id}"
+    let wait: Option<u64> = if wait_for_reply {
+        match begin_wait(fx, CallWait { owner: from_thread.clone(), target: target.clone(), key: turn_wait_key(turn_id), over_mcp: extras.over_mcp }) {
+            .Ok(id) => .Some(id)
+            .Err(why) => fail agent.ToolError { tool: "send_to_thread", message: why }
+        }
+    } else {
+        .None
     }
-    defer fx.turns.end_reply_wait(from_thread)
+    defer { if wait is .Some(id) { end_wait(fx, id) } }
     let options = hop_options(origin, from_thread, thread_mode(fx, target), thread_runtime_mode(fx, target))
     options.model = thread_model(fx, target)
     options.allowed_tools = origin.allowed_tools.clone()
@@ -639,7 +679,6 @@ pub fn send_to_thread(
         options.reply_to_turn = from_turn.clone()
         options.reply_to_thread = from_thread.clone()
     }
-    let turn_id = "turn:${target}:${op_id}"
     if extras.fresh_context && turn_by_op(fx, target, op_id) is .None && !note_turn(fx, turn_id, NOTE_FRESH_CONTEXT, "1") {
         fail agent.ToolError { tool: "send_to_thread", message: "failed to save the message" }
     }
@@ -653,11 +692,12 @@ pub fn send_to_thread(
     if res is .Rejected { error } {
         fail agent.ToolError { tool: "send_to_thread", message: error.clone() }
     }
-    if !wait_for_reply {
+    let .Some(id) = wait else {
         return ThreadReply { turn_id: turn_id, phase: "queued", thread_id: target.clone() }
     }
     let started = std.sys.Clock.now()
-    while move fx.turns.arm_wake(from_thread) is .Some(flag) {
+    while !fx.turns.is_cancelled(from_thread) {
+        let flag = arm_wait(fx, id)
         let waited = std.sys.Clock.now() - started
         let reply = find_reply(fx, from_turn, turn_id)
         if reply is .Some(_) || waited >= extras.timeout_ns {
@@ -665,7 +705,7 @@ pub fn send_to_thread(
             if reply is .Some(r) { return r.clone() }
             fail agent.ToolError { tool: "send_to_thread", message: "no reply from thread '${target}' yet; its turn ${turn_id} is still running" }
         }
-        let _ = agent.wait_turn_flag(move flag, .Some(extras.timeout_ns - waited))
+        let _ = agent.wait_turn_flag(move flag, .Some(std.num.min(extras.timeout_ns - waited, WAIT_LOOK_NS)))
     }
     fail agent.ToolError { tool: "send_to_thread", message: agent.CANCELLED_TOOL_OUTPUT }
 }
@@ -700,8 +740,9 @@ priv fn settle_turn(fx: FalqRuntime, job: agent.TurnJob, end: ThreadReply) needs
     drop_decisions(fx, job.turn_id)
     std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s => let _ = (try s.clear_pending_requests_for_turn(job.turn_id)).is_ok() }
     let end_json = std.json.encode(end)
-    agent.publish_live(fx.hub, agent.thread_topic(job.thread_id), "turn_settled", end_json)
-    agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "turn_settled", end_json)
+    let is_told = std.sync.Shared.with_mutex<Set<str>, bool>(fx.told_ends) { mut told => told.remove(job.turn_id) }
+    if !is_told { publish_thread_event(fx, job.thread_id, "turn_settled", end_json) }
+    forget_awaited(fx, job.thread_id)
     if !o.routine_id.is_empty() && end.phase != "cancelled" {
         let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
             (try s.record_routine_result(o.routine_id, end.phase == "done", now_ms)).is_ok()
@@ -711,7 +752,7 @@ priv fn settle_turn(fx: FalqRuntime, job: agent.TurnJob, end: ThreadReply) needs
         let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
             (try s.send_workflow_mail(o.reply_to_turn, "reply:${job.turn_id}", end_json, now_ms)).is_ok()
         }
-        fx.turns.wake(o.reply_to_thread)
+        notify_waits(fx, turn_wait_key(job.turn_id))
     }
     if !o.parent_thread_id.is_empty() {
         settle_subagent(fx, job, end)
@@ -809,16 +850,49 @@ priv fn maybe_auto_title_thread(fx: FalqRuntime, thread_id: str, prompt: str, fi
     }
     // The model runs outside the store's lock.
     let .Some((header, sidebar)) = next_titles(meta, title.Input { text: prompt.clone(), files: files.clone() }) else { return }
-    std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s =>
-        // False when a person renamed the thread meanwhile.
-        if !(s.set_thread_auto_title(thread_id, header, sidebar, wall_ms()) ?? false) {
-            return
-        }
-        let .Some(row) = s.get_thread(thread_id) ?? .None else { return }
-        let frame = std.json.encode(ThreadTitledEvent { thread: row, thread_id: thread_id.clone(), title: header.clone(), sidebar_title: sidebar.clone(), title_source: "auto" })
-        // Published before the store is free again, so events come in the order of the writes.
-        publish_thread_event(fx, thread_id, "thread_updated", frame)
+    let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => save_auto_title(mut s, fx, thread_id, header, sidebar) }
+}
+
+/// False when a person renamed the thread meanwhile.
+priv fn save_auto_title(mut s: store.Store, fx: FalqRuntime, thread_id: str, header: str, sidebar: str) -> bool needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    if !(s.set_thread_auto_title(thread_id, header, sidebar, wall_ms()) ?? false) {
+        return false
     }
+    let .Some(row) = s.get_thread(thread_id) ?? .None else { return false }
+    let frame = std.json.encode(ThreadTitledEvent { thread: row, thread_id: thread_id.clone(), title: header.clone(), sidebar_title: sidebar.clone(), title_source: "auto" })
+    // Published before the store is free again, so events come in the order of the writes.
+    publish_thread_event(fx, thread_id, "thread_updated", frame)
+    true
+}
+
+/// How many of the latest messages may name a thread again.
+priv const RETITLE_LOOK_BACK: i64 = 50i64
+
+/// Names a thread after the latest message that says what it is about, whoever named it before, and lets later turns
+/// rename it again. False when no message does.
+priv fn regenerate_title(fx: FalqRuntime, thread_id: str) -> bool needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let find: Vec<bsqlite.OwnedVal> = [db_text(thread_id), .Int(RETITLE_LOOK_BACK)]
+    let asked = std.sync.Shared.with_mutex<store.Store, Vec<str>>(fx.db) { mut s =>
+        let out: Vec<str> = []
+        // A turn that runs or failed is in the timeline only, and an old thread in the history only.
+        for query in ["SELECT content FROM turn_items WHERE thread_id = ? AND kind = 'user' ORDER BY seq DESC LIMIT ?", "SELECT text FROM session_events WHERE thread_id = ? AND author = 'user' ORDER BY seq DESC LIMIT ?"] {
+            if (try s.db.query_params(query, find.view_of())) is .Ok(found) {
+                for row in found.rows {
+                    if row.vals[0] is .Text(raw) { out.push(std.text.from_utf8_lossy(raw.view_of())) }
+                }
+            }
+        }
+        out
+    }
+    for text in asked {
+        if title.title_for_turn(title.Input { text: text.clone() }) is .Ready { sidebar, header } {
+            let auto: Vec<bsqlite.OwnedVal> = [db_text(thread_id)]
+            return std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+                (try s.db.exec_params("UPDATE threads SET title_source = 'auto' WHERE id = ?", auto.view_of())).is_ok() && save_auto_title(mut s, fx, thread_id, header, sidebar)
+            }
+        }
+    }
+    false
 }
 
 /// Tells the clients that follow the thread, and those that follow all of them.
@@ -859,6 +933,7 @@ pub fn execute_turn(fx: FalqRuntime, job: agent.TurnJob) needs { std.sys.Fs, std
     }
     if !started {
         let _ = fx.turns.finish(job.thread_id)
+        record_unstarted_turn(fx, job)
         settle_turn(fx, job, ThreadReply { turn_id: job.turn_id.clone(), phase: "cancelled", thread_id: job.thread_id.clone() })
         return
     }
@@ -903,6 +978,7 @@ pub fn execute_turn(fx: FalqRuntime, job: agent.TurnJob) needs { std.sys.Fs, std
     let merged = if result.is_ok() && !cancelled { merge_back_turn(fx, job) } else { "" }
     let left_behind = release_turn_worktree(fx, job)
     let note = if merged.is_empty() || left_behind.is_empty() { "${merged}${left_behind}" } else { "${merged}. ${left_behind}" }
+    record_turn_rest(fx, job, track, result.is_ok() && !cancelled, if result is .Ok(o) { o.text } else { "" })
     let spent = std.sync.Shared.with_mutex<TurnTrack, agent.TokenUsage>(track) { mut t => t.usage }
     let end = commit_result(fx, job, result, cancelled, note, spent)
     fx.telemetry.finish_span(fx.db, move span, end.phase, end.error, ran_ns)
@@ -983,17 +1059,25 @@ priv fn commit_result(
             created_at: now_ms,
         })
     }
+    let attached = if job.options.attachment_ids.is_empty() { "" } else { std.json.encode(job.options.attachment_ids) }
     let committed: Result<str, str> = std.sync.Shared.with_mutex<store.Store, Result<str, str>>(fx.db) { mut s =>
+        // A thread deleted meanwhile gets no messages back, but what its turn used was used.
+        let is_gone = is_turn_gone(mut s, job.turn_id)
         try {
-            .Ok(s.commit_turn(store.TurnCommit {
+            let final_phase = s.commit_turn(store.TurnCommit {
                 turn_id: job.turn_id.clone(),
                 phase: phase.clone(),
                 result_text: text.clone(),
                 error_msg: error.clone(),
-                events: events.clone(),
+                events: if is_gone { [] } else { events.clone() },
                 usage: usage.clone(),
                 now_ms: now_ms,
-            })?)
+            })?
+            if !attached.is_empty() {
+                let row: Vec<bsqlite.OwnedVal> = [db_text(attached), db_text("${job.turn_id}:u")]
+                let _ = s.db.exec_params("UPDATE session_events SET attachment_ids_json = ? WHERE id = ?", row.view_of())?
+            }
+            .Ok(if is_gone { "cancelled" } else { final_phase })
         } catch {
             err => .Err(std.text.show(err))
         }
@@ -1072,13 +1156,16 @@ priv fn journaled_tool_loads(fx: FalqRuntime, turn_id: str, base: agent.ToolSpec
     out
 }
 
-/// Keeps a subagent's step and turn totals off the stream of its parent, where they would read as the parent's own.
-priv layer TurnEventSink(is_subagent: bool): agent.EventSink needs { agent.EventSink } {
+/// Tells whoever watches the parent of a task which tool the task calls. Everything else about it is on the stream of its
+/// own thread. `task` is empty for a turn that is no task's.
+priv layer TaskProgressSink(task: str, parent: str, hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>): agent.EventSink needs { agent.EventSink, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     fn emit(ev: agent.Event) {
-        match ev {
-            .StepFinished { .. } | .TurnFinished { .. } if is_subagent => {}
-            _ => agent.EventSink.emit(ev)
+        if !task.is_empty() && ev is .ToolStarted { name, .. } {
+            let frame = std.json.encode(SubagentProgressWire { task_id: task.clone(), parent_thread_id: parent.clone(), progress: name.clone() })
+            agent.publish_live(hub, agent.thread_topic(parent), "subagent_progress", frame)
+            agent.publish_live(hub, agent.APP_EVENTS_TOPIC, "subagent_progress", frame)
         }
+        agent.EventSink.emit(ev)
     }
 
     ..
@@ -1093,6 +1180,18 @@ priv const WORK_RULES: str = """
 - A command that stays silent too long is stopped. Pass timeout_ms to one that is long and quiet.
 - Long output is cut and saved to a file. Look at the end shown to you first, and read the file only if you need more.
 """
+
+/// Adds what a person wants from an answer to the messages it answers.
+priv layer GuidedLlm(instructions: str): agent.Llm needs { agent.Llm } {
+    fn complete(model: str, system_prompt: str, messages: [agent.Message], on_delta: agent.LlmDelta -> bool) -> agent.LlmReply fails { agent.LlmError } {
+        if instructions.is_empty() {
+            return agent.Llm.complete(model, system_prompt, messages, on_delta)?
+        }
+        let asked = messages.to_vec()
+        asked.push(agent.Message { role: "user", content: "Follow these instructions of the user for it:\n${instructions}" })
+        agent.Llm.complete(model, system_prompt, asked.view_of(), on_delta)?
+    }
+}
 
 /// The start of the system prompt: who the model is, how it works, and which tools it can unlock.
 priv fn role_prompt(tools: agent.ToolSpecFilter) -> str {
@@ -1175,7 +1274,8 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob, active: ActivePlugins, tr
     let o = job.options.clone()
     let is_subagent = !o.parent_thread_id.is_empty()
     let past = load_thread_past(fx, id)
-    if turn_note(fx, job.turn_id, NOTE_FRESH_CONTEXT) is .Some(_) {
+    let is_fresh = turn_note(fx, job.turn_id, NOTE_FRESH_CONTEXT) is .Some(_)
+    if is_fresh {
         past = ThreadPast { compaction: .None, events: [], core_blocks: past.core_blocks.clone() }
     }
     let history = past.events.clone()
@@ -1199,6 +1299,7 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob, active: ActivePlugins, tr
     }
     if !work_root.is_empty() && o.machine_id == WORKTREE_MACHINE {
         record_task_worktree(fx, id, work_root, "falq/${worktree_name(id)}")
+        set_up_task_worktree(fx, job, work_root)
     }
     let cwd = if !work_root.is_empty() { work_root.clone() } else if thr is .Some(t) { t.cwd.clone() } else { "." }
     if !is_remote {
@@ -1211,7 +1312,7 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob, active: ActivePlugins, tr
     let harness = if o.harness.is_empty() { own_harness.clone() } else { o.harness.clone() }
     let tells_past = harness != own_harness && !history.is_empty()
     let prompt = if tells_past {
-        agent.build_handoff_prompt(brief, history.view_of(), job.prompt)
+        "${harness_handoff(brief, past)}\n\n[Current Request]\n${job.prompt}"
     } else {
         job.prompt.clone()
     }
@@ -1221,9 +1322,9 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob, active: ActivePlugins, tr
     if is_external_harness(harness, live_cfg) {
         let holder = if keeps_agent(harness, live_cfg) { warm_holder(id) } else { job.turn_id.clone() }
         let out = provide { agent.RedactingEventSink(id.clone(), fx.hub, fx.scrubber), RuntimeProcessTracker(fx.processes, fx.children, holder) } {
-            // Its text comes back whole as the answer, so the timeline needs none of the pieces.
-            provide { TimelineSink(fx.db, id.clone(), job.turn_id.clone(), fx.scrubber, track, false), CardTurnControl(fx.turns, fx.db, fx.hub, id.clone(), job.turn_id.clone()), PooledNativeSessions(fx.native_agents), AdoptedTerminals(fx.processes, fx.children, holder), BookedApprovals(fx.approvals, job.turn_id) } {
-                provide { RememberedApprovals(fx.approvals, fx.db, id) } {
+            // Its text comes back whole as the answer, so the timeline keeps the pieces only of a turn that was cut off.
+            provide { TimelineSink(fx.db, fx.telemetry.logs, id.clone(), job.turn_id.clone(), fx.scrubber, track, false), CardTurnControl(fx.turns, fx.db, fx.hub, id.clone(), job.turn_id.clone()), TimelineSteer(fx.db, fx.telemetry.logs, id.clone(), job.turn_id.clone()), PooledNativeSessions(fx.native_agents), AdoptedTerminals(fx.processes, fx.children, holder), BookedApprovals(fx.approvals, job.turn_id) } {
+                provide { RememberedApprovals(fx.approvals, fx.db, id), TaskProgressSink(if is_subagent { id } else { "" }, o.parent_thread_id, fx.hub) } {
                     run_external_turn(
                         ExternalTurn {
                             harness: harness.clone(),
@@ -1242,6 +1343,7 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob, active: ActivePlugins, tr
                             config: live_cfg,
                             base_env: fx.base_child_env.clone(),
                             orchestrator: orchestrator_access(fx, job, is_remote),
+                            fresh_context: is_fresh,
                         },
                         fx.db,
                     )?
@@ -1285,53 +1387,33 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob, active: ActivePlugins, tr
     }
     let cell = fx.to_cell()
     defer FalqRuntime.close_cell(move cell)
-    // A subagent's stream belongs to the thread that is watching it.
-    let sink_thread = if is_subagent { o.parent_thread_id.clone() } else { id.clone() }
     let loaded_tools = std.sync.Shared.new_mutex<Vec<str>>(journaled_tool_loads(fx, job.turn_id, base_tools))
     defer std.sync.Shared.release_mutex<Vec<str>>(move loaded_tools)
     let media = std.sync.Shared.new_mutex<Map<str, Vec<agent.Attachment>>>(Map.new())
     defer std.sync.Shared.release_mutex<Map<str, Vec<agent.Attachment>>>(move media)
     let from_config = !fx.config_path.is_empty() && live_route(fx.config_shared, o.model) is .Some(_)
     provide {
-        agent.RedactingEventSink(sink_thread, fx.hub, fx.scrubber),
+        agent.RedactingEventSink(id, fx.hub, fx.scrubber),
         SqliteStepStore(fx.db),
         TurnLoadout(base_tools, loaded_tools),
         agent.ToolMedia.Scoped(media),
         NamedMcpTools,
     } {
-        provide { TurnToolSpecs(active), TurnEventSink(is_subagent) } {
-            provide { OwnEventSink(if is_subagent { id } else { "" }, fx.hub, fx.scrubber) } {
-                provide {
-                    TimelineSink(fx.db, id, job.turn_id, fx.scrubber, track, true),
-                    CardTurnControl(fx.turns, fx.db, fx.hub, id, job.turn_id),
-                    MachineTools(if is_remote { machine_id } else { "" }, endpoint, fx.jwt_secret, tool_root),
-                } {
-                    provide { FalqServerTools(cell, job, is_remote, skills_cwd, work_root, active, tool_root), RememberedApprovals(fx.approvals, fx.db, id) } {
-                        provide { EditApprovals(o.runtime_mode == AUTO_ACCEPT_EDITS && !is_remote, cwd), RootedTools(tool_root), TurnLlm(fx.config_shared, from_config, thread_session_key(id), o.reasoning_effort) } {
-                            agent.run_turn_durable_parallel(req, job.turn_id, hist_msgs.view_of())?
-                        }
+        provide { TurnToolSpecs(active), TaskProgressSink(if is_subagent { id } else { "" }, o.parent_thread_id, fx.hub) } {
+            provide {
+                TimelineSink(fx.db, fx.telemetry.logs, id, job.turn_id, fx.scrubber, track, true),
+                CardTurnControl(fx.turns, fx.db, fx.hub, id, job.turn_id),
+                TimelineSteer(fx.db, fx.telemetry.logs, id, job.turn_id),
+                MachineTools(if is_remote { machine_id } else { "" }, endpoint, fx.jwt_secret, tool_root),
+            } {
+                provide { FalqServerTools(cell, job, is_remote, skills_cwd, work_root, active, tool_root), RememberedApprovals(fx.approvals, fx.db, id) } {
+                    provide { EditApprovals(o.runtime_mode == AUTO_ACCEPT_EDITS && !is_remote, cwd), RootedTools(tool_root), TurnLlm(fx.config_shared, from_config, thread_session_key(id), o.reasoning_effort) } {
+                        agent.run_turn_durable_parallel(req, job.turn_id, hist_msgs.view_of())?
                     }
                 }
             }
         }
     }
-}
-
-/// Also shows a subagent's turn, whole, to those who watch the subagent's own thread. `thread_id` is empty for a turn
-/// whose stream goes there already.
-priv layer OwnEventSink(
-    thread_id: str,
-    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
-    scrubber: std.sync.Shared<std.sync.Mutex<agent.SecretScrubber>>,
-): agent.EventSink needs { agent.EventSink, std.sys.Clock, http.SseHub, agent.LiveFanout } {
-    fn emit(ev: agent.Event) {
-        if !thread_id.is_empty() {
-            provide { agent.RedactingEventSink(thread_id, hub, scrubber) } { agent.EventSink.emit(ev) }
-        }
-        agent.EventSink.emit(ev)
-    }
-
-    ..
 }
 
 priv fn load_attachments(fx: FalqRuntime, ids: Vec<str>) -> Vec<agent.Attachment> needs { std.sys.Fs } {
@@ -1493,6 +1575,9 @@ priv fn bind_turn_worktree(fx: FalqRuntime, job: agent.TurnJob, thr: Option<stor
         let .Some(w) = named else { return "" }
         w
     }
+    if job.options.machine_id == WORKTREE_MACHINE && !(std.sys.Fs.exists(wt.path()) ?? false) {
+        let _ = note_turn(fx, job.thread_id, NOTE_SETUP_DUE, wt.path())
+    }
     match create_worktree(fx, wt) {
         .Ok(path) => path
         .Err(e) => fail agent.LlmError { status: 0u64, message: "cannot prepare worktree ${wt.path()}: ${e}" }
@@ -1548,8 +1633,7 @@ priv fn release_turn_worktree(fx: FalqRuntime, job: agent.TurnJob) -> str needs 
         return ""
     }
     // Tasks that share it still work in it. The turn that hears of their results releases it.
-    let is_idle = std.sync.Shared.with_mutex<agent.SubagentHubState, bool>(fx.subagents) { mut st => st.running_children_of(job.thread_id).is_empty() }
-    if !is_idle {
+    if !running_tasks_below(fx, job.thread_id).is_empty() {
         return ""
     }
     let holder = "worktree:${std.sync.next_unique_id()}"
@@ -1690,7 +1774,10 @@ pub fn resume_incomplete_turns(fx: FalqRuntime) -> u64 needs { std.sys.Fs, std.s
                 now_ms: now_ms,
             })).is_ok()
         }
-        settle_turn(fx, job, ThreadReply { turn_id: job.turn_id.clone(), phase: "failed", error: why, thread_id: job.thread_id.clone() })
+        let end = ThreadReply { turn_id: job.turn_id.clone(), phase: "failed", error: why, thread_id: job.thread_id.clone() }
+        record_turn_start(fx, job)
+        record_turn_end(fx, job, end)
+        settle_turn(fx, job, end)
     }
     recover_deliveries(fx, waiting)
     resumed

@@ -343,7 +343,7 @@ test "Phase R1-R4: Auth/GCRA middleware (401/200/429), VT100 terminal hub, subag
                             .bearer(access_key),
                     )
                     let scr = std.json.decode<TerminalScreenReply>(std.text.from_utf8_slice(t_exec.body.view_of()) ?? "")?
-                    assert scr.found && scr.screen.contains("VT-TERM-OK")
+                    assert scr.found && shows_within_4s(srv, access_key, "term-1", "VT-TERM-OK")
 
                     let t_exec2 = srv.call(
                         http.TestReq.post("/api/v1/terminals/term-1/exec")
@@ -351,7 +351,7 @@ test "Phase R1-R4: Auth/GCRA middleware (401/200/429), VT100 terminal hub, subag
                             .bearer(access_key),
                     )
                     let scr2 = std.json.decode<TerminalScreenReply>(std.text.from_utf8_slice(t_exec2.body.view_of()) ?? "")?
-                    assert scr2.found && scr2.screen.contains("STATE:PERSIST_OK")
+                    assert scr2.found && shows_within_4s(srv, access_key, "term-1", "STATE:PERSIST_OK")
 
                     let sub_resp = srv.call(
                         http.TestReq.post("/api/v1/subagents/delegate")
@@ -620,19 +620,30 @@ test "git runs for the API without the repository's hooks or a changed environme
     }
 }
 
-test "a project's config wins over the user's, and `$$FALQ_CONFIG` over both" {
+/// Whether the screen of a terminal comes to show `text`. On a busy machine the shell takes its time.
+priv fn shows_within_4s(srv: http.TestServer, key: str, id: str, text: str) -> bool needs { std.sys.Clock, http.Exchange } {
+    let deadline = std.sys.Clock.now() + 4_000_000_000u64
+    while std.sys.Clock.now() < deadline {
+        let shown: Option<TerminalScreenReply> = try srv.call(http.TestReq.get("/api/v1/terminals/${id}/screen").bearer(key)).json<TerminalScreenReply>()
+        if shown is .Some(s) && s.screen.contains(text) { return true }
+        std.sys.Clock.sleep(std.time.millis(20i64))
+    }
+    false
+}
+
+test "a project's config sets the looks but not the model, and `$$FALQ_CONFIG` over both files" {
     provide { std.sys.Host } {
         let td = std.r#test.TempDir.with_prefix("falq-config")?
         defer { let _ = try td.close() }
         for dir in ["home", "proj"] {
             std.sys.Fs.make_dir_all("${td.path()}/${dir}/.falq")?
-            std.sys.write_text("${td.path()}/${dir}/.falq/config.toml", "[models]\ndefault = \"p/${dir}\"\n")?
+            std.sys.write_text("${td.path()}/${dir}/.falq/config.toml", "[models]\ndefault = \"p/${dir}\"\n[ui]\ntheme = \"${dir}\"\n")?
         }
         let named = "${td.path()}/named.toml"
         std.sys.write_text(named, "[models]\ndefault = \"p/named\"\n")?
         let vars = [("HOME", "${td.path()}/home"), ("PWD", "${td.path()}/proj")]
         provide { std.sys.Env.Fixed(std.sys.EnvMap.from(vars)?) } {
-            assert cli_load_config() is .Some(cfg) && cfg.agent.default_model == "p/proj"
+            assert cli_load_config() is .Some(cfg) && cfg.agent.default_model == "p/home" && cfg.ui.theme == "proj"
         }
         provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "${td.path()}/home"), ("PWD", "${td.path()}/proj"), ("FALQ_CONFIG", named)])?) } {
             assert cli_load_config() is .Some(cfg) && cfg.agent.default_model == "p/named"
@@ -945,9 +956,8 @@ test "DELETE /threads/{id} cancels the running turn and drops the queued ones fi
             assert fx.turns.claim_turn(running.turn_id) is .Some(_)
             assert srv.call(http.TestReq.delete("/api/v1/threads/t1").bearer(EDGE_KEY)).json<OkReply>()?.ok
             assert fx.turns.is_cancelled("t1") && !FalqApi.get_thread("t1").found
-            for op in ["r", "q"] {
-                assert turn_of(fx, op) is .Some(row) && row.phase == "cancelled"
-            }
+            // What they were asked goes with the thread.
+            assert turn_of(fx, "r") is .None && turn_of(fx, "q") is .None
             assert turn_of(fx, "o") is .Some(row) && row.phase == "queued"
             let _ = fx.turns.finish("t1")
             assert fx.turns.claim_turn(queued.turn_id) is .None

@@ -51,12 +51,15 @@ pub struct ForkRequest {
     pub cwd: str = ""
     /// List the fork under the side chats of the thread it comes from.
     pub side_chat: bool = false
+    /// Leaves out what came after this turn; the whole thread when empty.
+    pub up_to_turn_id: str = ""
 }
 
 @derive(std.Json)
 pub struct ForkReply {
     pub ok: bool
     pub thread: Option<store.ThreadRow> = .None
+    pub error: str = ""
 }
 
 @derive(std.Json)
@@ -659,6 +662,12 @@ pub struct RoutineRunReply {
     pub ok: bool
     pub turn_id: str
     pub thread_id: str
+}
+
+@derive(std.Json)
+pub struct CompactRequest {
+    /// What the summary should pay attention to.
+    pub instructions: str = ""
 }
 
 @derive(std.Json)

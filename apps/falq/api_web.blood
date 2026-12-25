@@ -46,6 +46,8 @@ pub struct ThreadPatchRequest {
     pub tags_json: Option<str> = .None
     /// Moves the thread to another directory, where its next turn works. Refused while a turn runs.
     pub cwd: Option<str> = .None
+    /// Names the thread after what was last asked of it, also when a person had named it.
+    pub regenerate_title: bool = false
 }
 
 @derive(std.Json)
@@ -177,6 +179,9 @@ pub struct WorkspaceWriteRequest {
     pub cwd: str = ""
     /// Write only when the file still has this revision; "" when there must be no such file yet.
     pub if_revision: Option<str> = .None
+    /// Write only when the file has one of these revisions, each as `if_revision` or as the web client has it, which puts
+    /// the length and a `:` before it, or holds `content` already.
+    pub if_revisions: Option<Vec<str>> = .None
 }
 
 @derive(std.Json)
@@ -670,6 +675,42 @@ priv fn checked_patch(body: ThreadPatchRequest) -> store.ThreadPatch fails { htt
     patch
 }
 
+/// The directory of a project as it is stored: absolute, and on this machine an existing one with every symlink followed.
+priv fn checked_root(path: str, is_here: bool) -> str needs { std.sys.Fs } fails { http.Answered } {
+    if !std.path.is_abs(path) || path.contains("\0") {
+        fail answered(400u16, "invalid_root", "the directory of a project must be absolute")
+    }
+    if !is_here {
+        return path.clone()
+    }
+    let real = std.sys.Fs.resolve(path) ?? ""
+    if !((try std.sys.Fs.stat(real)) is .Ok(st) && st.kind == .Dir) {
+        fail answered(400u16, "invalid_root", "'${path}' is not a directory")
+    }
+    real
+}
+
+/// What the id of a folder that has threads but no project starts with, before the folder.
+priv const FOLDER_PROJECT: str = "folder:"
+
+/// Project `id`, or the one that stands for a folder. Only a folder that a thread on this machine works in counts, or the
+/// id could name any directory.
+priv fn workspace_project(fx: FalqRuntime, id: str) -> store.ProjectRow needs { std.sys.Fs } fails { http.Answered } {
+    if !id.starts_with(FOLDER_PROJECT) {
+        return load_project(fx, id)?
+    }
+    let folder = id[FOLDER_PROJECT.len()..id.len()].clone()
+    let real = checked_root(folder, true)?
+    let find: Vec<bsqlite.OwnedVal> = [db_text(folder), db_text(real)]
+    let is_used = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+        if (try s.db.query_params("SELECT 1 FROM threads WHERE cwd IN (?, ?) AND machine_id IN ('', 'local') LIMIT 1", find.view_of())) is .Ok(found) { !found.rows.is_empty() } else { false }
+    }
+    if !is_used {
+        fail answered(404u16, "unknown_project", "no thread works in '${folder}'")
+    }
+    store.ProjectRow { id: id.clone(), name: "", cwd: real, setup_script: "", machine_id: "local", created_at: 0i64, updated_at: 0i64 }
+}
+
 priv fn is_local(p: store.ProjectRow) -> bool {
     p.machine_id.is_empty() || p.machine_id == "local"
 }
@@ -823,7 +864,7 @@ priv fn worktree_of(root: str, cwd: str) -> Option<str> needs { std.sys.Fs, std.
 priv fn project_path(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, id: str, rel: str, cwd: str) -> ProjectPath needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { http.Answered } {
     let fx = FalqRuntime.from_cell(cell)
     defer FalqRuntime.close(move fx)
-    let p = load_project(fx, id)?
+    let p = workspace_project(fx, id)?
     if !is_local(p) {
         fail answered(400u16, "remote_project", "the files of project '${id}' are on machine '${p.machine_id}'")
     }
@@ -1095,16 +1136,16 @@ priv fn check_still_real(path: str, missing: bool) needs { std.sys.Fs } fails { 
 }
 
 /// Replaces or creates the file at once, under the write lease that keeps turns from editing it meanwhile.
-priv fn write_project_file(fx: FalqRuntime, at: ProjectPath, content: str, if_revision: Option<str> = .None) -> WorkspaceWriteReply needs { std.sys.Fs } fails { http.Answered } {
+priv fn write_project_file(fx: FalqRuntime, at: ProjectPath, content: str, wanted: Option<Vec<str>> = .None) -> WorkspaceWriteReply needs { std.sys.Fs } fails { http.Answered } {
     let holder = "web:${std.sync.next_unique_id()}"
     defer std.sync.Shared.with_mutex<durable.FileGuardState, ()>(fx.file_guard) { mut g => g.release_turn(holder) }
     if (try guard_begin_file_write(fx, holder, "workspace_write", at.real)) is .Err(e) {
         return WorkspaceWriteReply { ok: false, error: e.message }
     }
     // Under the lease, so that no turn changes it between this look and the write.
-    if if_revision is .Some(want) {
+    if wanted is .Some(any) {
         let have = try { current_revision(at.real)? } catch { e => fail io_answer(e, at.rel()) }
-        if have != want {
+        if !any.any({ w => w == have || (!have.is_empty() && w.ends_with(":${have}")) }) {
             guard_finish_file_write(fx, holder, at.real, .None)
             fail answered(409u16, "revision_mismatch", "'${at.rel()}' was changed meanwhile")
         }
@@ -1391,6 +1432,10 @@ priv fn merge_thread_back(fx: FalqRuntime, t: store.ThreadRow, body: MergeBackRe
     if fx.turns.active_turn(t.id) is .Some(_) {
         fail answered(409u16, "thread_busy", "thread '${t.id}' is still running")
     }
+    let below = running_tasks_below(fx, t.id)
+    if !below.is_empty() {
+        fail answered(409u16, "tasks_running", "thread '${t.id}' still has running tasks: ${std.text.join(below, ", ")}")
+    }
     let applied = false
     if body.apply_patch {
         let wt = if lineage.relationship == "subagent" { task_worktree(fx, t.id, parent) } else if worktree_at(t.cwd) is .Some(w) { Result<TurnWorktree, str>.Ok(w) } else { Result<TurnWorktree, str>.Err("it has no worktree of its own") }
@@ -1477,6 +1522,9 @@ pub layer FalqWebApiLive(
 
     fn patch_thread(id: str, body: ThreadPatchRequest) -> ThreadPatchReply fails { http.Answered } {
         let patch = checked_patch(body)?
+        if body.regenerate_title && body.title is .Some(_) {
+            fail answered(400u16, "invalid_title", "title and regenerate_title exclude each other")
+        }
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
         let moved: Option<str> = if body.cwd is .Some(cwd) { .Some(checked_move(fx, id, cwd)?) } else { .None }
@@ -1492,6 +1540,10 @@ pub layer FalqWebApiLive(
                 agent.publish_live(hub, agent.APP_EVENTS_TOPIC, "thread_updated", std.json.encode(ThreadUpdatedEvent { thread: row.clone() }))
             }
             res
+        }
+        if done is .Ok(.Some(_)) && body.regenerate_title {
+            if !regenerate_title(fx, id) { fail answered(409u16, "no_title", "nothing was asked in thread '${id}' that names it") }
+            return ThreadPatchReply { ok: true, thread: existing_thread(fx, id)? }
         }
         match done {
             .Ok(.Some(row)) => ThreadPatchReply { ok: true, thread: row }
@@ -1671,19 +1723,7 @@ pub layer FalqWebApiLive(
         if body.default_harness is .Some(h) && !h.is_empty() && h != "adk" && !is_external_harness(h, fx.current_config()) {
             fail answered(400u16, "unknown_harness", "unknown harness '${h}'")
         }
-        let root = body.root_path.clone()
-        if root is .Some(path) {
-            if !std.path.is_abs(path) {
-                fail answered(400u16, "invalid_root", "root_path must be absolute")
-            }
-            if is_local(old) {
-                let real = (try std.sys.Fs.resolve(path)).ok() ?? ""
-                if !((try std.sys.Fs.stat(real)) is .Ok(st) && st.kind == .Dir) {
-                    fail answered(400u16, "invalid_root", "'${path}' is not a directory")
-                }
-                root = .Some(real)
-            }
-        }
+        let root: Option<str> = if body.root_path is .Some(path) { .Some(checked_root(path, is_local(old))?) } else { .None }
         let done = std.sync.Shared.with_mutex<store.Store, Result<Option<store.ProjectRow>, bsqlite.Error>>(db_ref) { mut s =>
             let res = try s.update_project(id, body.name, root, body.default_model, body.default_harness)
             if res is .Ok(.Some(row)) {
@@ -1795,7 +1835,12 @@ pub layer FalqWebApiLive(
         }
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
-        write_project_file(fx, at, body.content, body.if_revision)?
+        let wanted: Option<Vec<str>> = if body.if_revisions is .Some(any) {
+            let fits = any.clone()
+            fits.push(file_revision(std.bytes.of_str(body.content).view_of()))
+            .Some(fits)
+        } else if body.if_revision is .Some(one) { .Some([one.clone()]) } else { .None }
+        write_project_file(fx, at, body.content, wanted)?
     }
 
     fn git_stage(body: GitPathsRequest) -> OkReply {

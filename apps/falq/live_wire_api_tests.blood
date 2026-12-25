@@ -187,9 +187,9 @@ test "the agent registry is searched, and an agent of it is added to the user's 
             assert srv.get(path).status == 401u16
             let all = srv.call(http.TestReq.get(path).bearer(EDGE_KEY)).json<AcpRegistryReply>()?
             // One whose version floats is not offered.
-            assert [a.entry.id.clone() for a in all.agents] == ["amp", "other"] && all.fetched_at_ms > 0i64
+            assert [a.id.clone() for a in all.agents] == ["amp", "other"] && all.fetched_at_ms > 0i64
             let found = srv.call(http.TestReq.get("${path}?q=coding").bearer(EDGE_KEY)).json<AcpRegistryReply>()?
-            assert found.agents.len() == 1u64 && found.agents[0u64].entry.id == "amp" && !found.agents[0u64].installed
+            assert found.agents.len() == 1u64 && found.agents[0u64].id == "amp" && found.agents[0u64].distribution == "npx" && !found.agents[0u64].installed
             // Asked once, then answered from memory.
             assert http.ClientStubCtrl.request_count() == 1u64
 

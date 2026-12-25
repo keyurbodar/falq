@@ -22,19 +22,33 @@ pub struct HarnessStatusReply {
     pub cached: bool = false
     /// Models, modes, commands and capabilities; `.None` when the probe failed, or the harness has no such probe.
     pub snapshot: Option<agent.AcpSessionSnapshot> = .None
+    /// What the program calls its version; empty for an ACP agent.
+    pub version: str = ""
+    pub models: Vec<agent.CatalogModel> = []
+}
+
+/// What is kept of the probe of a harness that does not speak ACP.
+@derive(std.Json)
+priv struct ProbedProgram {
+    pub version: str = ""
 }
 
 /// How long an agent may take after its session is open to announce the rest.
 priv const PROBE_GRACE_MS: u64 = 5_000u64
 
 priv fn status_reply(row: store.ProviderStatusRow, cached: bool) -> HarnessStatusReply {
+    let snapshot = (try std.json.decode<agent.AcpSessionSnapshot>(row.payload_json)).ok()
+    let offered: Vec<str> = if snapshot is .Some(s) { s.available_models.clone() } else { [] }
+    let program = std.json.decode<ProbedProgram>(row.payload_json) ?? ProbedProgram {}
     HarnessStatusReply {
         harness_id: row.harness_id.clone(),
         ok: row.ok,
         error: row.error.clone(),
         probed_at_ms: row.probed_at_ms,
         cached: cached,
-        snapshot: (try std.json.decode<agent.AcpSessionSnapshot>(row.payload_json)).ok(),
+        snapshot: snapshot,
+        version: program.version.clone(),
+        models: [agent.CatalogModel { id: m.clone(), provider: row.harness_id.clone(), reasoning_efforts: agent.known_reasoning_efforts(m) } for m in offered],
     }
 }
 
@@ -72,6 +86,14 @@ priv fn idle_agent_request(fx: FalqRuntime, id: str, at: IdleAgent) -> agent.Acp
     }
 }
 
+/// The first line that `program --version` prints; empty when it prints none.
+priv fn program_version(fx: FalqRuntime, program: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.Command { program: program.clone(), args: ["--version"], cwd: "", env: .Some(agent.merge_child_env(fx.base_child_env, [])), stdout: .Capture, stderr: .Capture, timeout_ns: PROBE_GRACE_MS * 1_000_000u64 }
+    let ran: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
+    let .Ok(out) = ran else { return "" }
+    if out.status is .Code { code } && code == 0u8 { out.stdout.trim().split("\n")[0].clone() } else { "" }
+}
+
 /// Starts the harness once to learn what it offers, and remembers the answer, failures too.
 priv fn probe_harness(fx: FalqRuntime, id: str, body: HarnessProbeRequest) -> HarnessStatusReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { http.Answered } {
     let h = known_harness(fx, id)?
@@ -96,7 +118,11 @@ priv fn probe_harness(fx: FalqRuntime, id: str, body: HarnessProbeRequest) -> Ha
         }
     } else {
         row.ok = installed_harnesses(fx).any({ p => p.id == id && p.installed })
-        if !row.ok { row.error = "'${h.command}' is not installed" }
+        if row.ok {
+            row.payload_json = std.json.encode(ProbedProgram { version: program_version(fx, h.command) })
+        } else {
+            row.error = "'${h.command}' is not installed"
+        }
     }
     let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => (try s.upsert_provider_status(row)).is_ok() }
     agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "harness_updated", "{\"harness_id\":${std.json.encode(id)},\"ok\":${row.ok}}")
@@ -134,7 +160,13 @@ pub fn AcpRegistryCache.new() -> AcpRegistryCache { AcpRegistryCache {} }
 
 @derive(std.Json)
 pub struct AcpRegistryItem {
-    pub entry: agent.AcpRegistryEntry
+    pub id: str
+    pub name: str
+    pub version: str
+    pub description: str = ""
+    pub repository: str = ""
+    /// How it is run: `npx` or `uvx`.
+    pub distribution: str
     /// A harness of this id is configured.
     pub installed: bool
 }
@@ -186,7 +218,15 @@ priv fn acp_registry(fx: FalqRuntime) -> (Vec<agent.AcpRegistryEntry>, i64) need
 priv fn search_registry(fx: FalqRuntime, query: str) -> AcpRegistryReply needs { std.sys.Clock, http.Client } fails { http.Answered } {
     let (entries, at) = acp_registry(fx)?
     let cfg = fx.current_config()
-    AcpRegistryReply { agents: [AcpRegistryItem { entry: e.clone(), installed: cfg.resolve_harness(e.id) is .Some(_) } for e in agent.search_acp_registry(entries.view_of(), query)], fetched_at_ms: at }
+    AcpRegistryReply { agents: [AcpRegistryItem {
+        id: e.id.clone(),
+        name: e.name.clone(),
+        version: e.version.clone(),
+        description: e.description.clone(),
+        repository: e.repository.clone(),
+        distribution: e.distribution.kind.clone(),
+        installed: cfg.resolve_harness(e.id) is .Some(_),
+    } for e in agent.search_acp_registry(entries.view_of(), query)], fetched_at_ms: at }
 }
 
 /// Adds an agent of the registry to the user's `config.toml`. Only the registry's own entry counts, pinned to one version,

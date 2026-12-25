@@ -1992,7 +1992,13 @@ export default function ThreadTerminalDrawer({
   const confirmCloseTerminal = (terminalId: string) => {
     if (!canOperateTerminal) return;
     const label = terminalLabelById.get(terminalId) ?? getTerminalLabel(terminalId, messages);
-    void confirmTerminalClose([label], view).then((confirmed) => {
+    const hasRunningSubprocess = appAtomRegistry.get(
+      attachedTerminalSessionAtom(threadRef.environmentId, {
+        threadId: threadRef.threadId,
+        terminalId,
+      }),
+    ).hasRunningSubprocess;
+    void confirmTerminalClose([label], view, { hasRunningSubprocess }).then((confirmed) => {
       if (confirmed && readEnvironmentScope(threadRef.environmentId, AuthTerminalOperateScope)) {
         onCloseTerminal(terminalId, threadRef);
       }

@@ -110,7 +110,7 @@ import { useEnvironmentHttpBaseUrl, usePrimaryEnvironmentId } from "~/state/envi
 import { hostEnvironmentIdAtom } from "~/state/primaryEnvironment";
 import { previewEnvironment } from "~/state/preview";
 import { serverEnvironment } from "~/state/server";
-import { useEnvironmentScope } from "~/state/session";
+import { readPreparedConnection, useEnvironmentScope } from "~/state/session";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { useAtomQueryRunner } from "~/state/use-atom-query-runner";
 
@@ -188,6 +188,13 @@ import {
   setProjectFileQueryData,
   useProjectFileQuery,
 } from "./projectFilesQueryState";
+import {
+  FALQ_WINDOWED_DEFAULT_LINE_COUNT,
+  falqFileCache,
+  fetchFalqFileWindow,
+  isHugeFileForWindowing,
+  sliceFileLineWindow,
+} from "~/falqFileCache";
 
 const NO_FILE_REVISION_ATOM = Atom.make(null);
 
@@ -1689,6 +1696,10 @@ function FilePreviewPanelContent({
     attachment === undefined && relativePath !== null,
     m,
   );
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- invalidates cached workspace files when workspace_changed advances workspaceMutationId
+  useEffect(() => {
+    falqFileCache.observeWorkspaceMutation(environmentId, cwd, workspaceMutationId);
+  }, [environmentId, cwd, workspaceMutationId]);
   const [fileRefreshRevision, setFileRefreshRevision] = useState(0);
   const attemptedPath = file.readError?.resolvedPath ?? file.readError?.operationPath;
   // Folder links fail file reads; retain mutation refresh to detect conversion to files. Host folders own
@@ -2403,17 +2414,34 @@ function FilePreviewPanelContent({
                     file.data.readOnly === true ||
                     isHostFile ||
                     !canWriteFiles ? (
-                    <WorkspaceSourcePreview
-                      key={`${threadRef.threadId}:${relativePath}`}
-                      cwd={cwd}
-                      name={relativePath}
-                      text={file.data.contents}
-                      onPostRender={fileLineReveal("codeView")}
-                      wordWrap={wordWrap}
-                      onQuoteSelection={(selection) =>
-                        quoteReadOnlySelection(relativePath, selection)
-                      }
-                    />
+                    isHugeFileForWindowing(file.data) ? (
+                      <WindowedHugeFilePreview
+                        key={`${threadRef.threadId}:${relativePath}:${fileRefreshRevision}`}
+                        environmentId={environmentId}
+                        projectId={projectId}
+                        cwd={cwd}
+                        name={relativePath}
+                        initialText={file.data.contents}
+                        truncated={file.data.truncated}
+                        wordWrap={wordWrap}
+                        onPostRender={fileLineReveal("codeView")}
+                        onQuoteSelection={(selection) =>
+                          quoteReadOnlySelection(relativePath, selection)
+                        }
+                      />
+                    ) : (
+                      <WorkspaceSourcePreview
+                        key={`${threadRef.threadId}:${relativePath}`}
+                        cwd={cwd}
+                        name={relativePath}
+                        text={file.data.contents}
+                        onPostRender={fileLineReveal("codeView")}
+                        wordWrap={wordWrap}
+                        onQuoteSelection={(selection) =>
+                          quoteReadOnlySelection(relativePath, selection)
+                        }
+                      />
+                    )
                   ) : (
                     <DiffWorkerPoolProvider>
                       <EditableFileSurface
@@ -2683,5 +2711,133 @@ export function WorkspaceLargeTextPreview(props: {
       wordWrap={props.wordWrap}
       {...(props.onQuoteSelection ? { onQuoteSelection: props.onQuoteSelection } : {})}
     />
+  );
+}
+
+function WindowedHugeFilePreview(props: {
+  readonly environmentId: EnvironmentId;
+  readonly projectId?: ProjectId | undefined;
+  readonly cwd: string;
+  readonly name: string;
+  readonly initialText: string;
+  readonly truncated: boolean;
+  readonly wordWrap: boolean;
+  readonly onPostRender?: FilePostRender;
+  readonly onQuoteSelection?: (selection: ReadOnlySourceQuoteSelection) => void;
+}) {
+  const gt = useGT();
+  const initialWindow = sliceFileLineWindow(
+    props.initialText,
+    1,
+    FALQ_WINDOWED_DEFAULT_LINE_COUNT,
+  );
+  const [renderedText, setRenderedText] = useState(initialWindow.text);
+  const [loadedEndLine, setLoadedEndLine] = useState(initialWindow.endLine);
+  const [hasMore, setHasMore] = useState(initialWindow.hasMore || props.truncated);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- cancels an in-flight windowed fetch if the preview unmounts
+  useEffect(
+    () => () => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+    },
+    [],
+  );
+
+  const loadNextLines = async () => {
+    if (loadingMore || !hasMore) return;
+    setLoadError(null);
+    const nextStartLine = loadedEndLine + 1;
+    const localWindow = sliceFileLineWindow(
+      props.initialText,
+      nextStartLine,
+      FALQ_WINDOWED_DEFAULT_LINE_COUNT,
+    );
+    if (localWindow.lineCount > 0) {
+      setRenderedText((prev) => (prev ? `${prev}\n${localWindow.text}` : localWindow.text));
+      setLoadedEndLine(localWindow.endLine);
+      setHasMore(localWindow.hasMore || props.truncated);
+      return;
+    }
+
+    const connection = readPreparedConnection(props.environmentId);
+    if (!props.truncated || connection?.transport !== "falq") {
+      setHasMore(false);
+      return;
+    }
+    const token =
+      connection.httpAuthorization?._tag === "Bearer" ? connection.httpAuthorization.token : null;
+    const controller = new AbortController();
+    abortRef.current?.abort();
+    abortRef.current = controller;
+    setLoadingMore(true);
+    try {
+      const nextWindow = await fetchFalqFileWindow({
+        httpBaseUrl: connection.httpBaseUrl,
+        token,
+        projectId: props.projectId,
+        cwd: props.cwd,
+        relativePath: props.name,
+        startLine: nextStartLine,
+        lineCount: FALQ_WINDOWED_DEFAULT_LINE_COUNT,
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) return;
+      if (nextWindow.lineCount > 0) {
+        setRenderedText((prev) => (prev ? `${prev}\n${nextWindow.text}` : nextWindow.text));
+        setLoadedEndLine(nextWindow.endLine);
+      }
+      setHasMore(nextWindow.hasMore && nextWindow.lineCount > 0);
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        setLoadError(error instanceof Error ? error.message : String(error));
+      }
+    } finally {
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+        setLoadingMore(false);
+      }
+    }
+  };
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+      <div className="min-h-0 flex-1 overflow-hidden">
+        <WorkspaceSourcePreview
+          cwd={props.cwd}
+          name={props.name}
+          text={renderedText}
+          wordWrap={props.wordWrap}
+          {...(props.onPostRender ? { onPostRender: props.onPostRender } : {})}
+          {...(props.onQuoteSelection ? { onQuoteSelection: props.onQuoteSelection } : {})}
+        />
+      </div>
+      {hasMore || loadError ? (
+        <div
+          data-testid="windowed-file-load-more"
+          className="flex shrink-0 items-center justify-between gap-2 border-t border-border/60 bg-background px-3 py-1.5 text-xs text-muted-foreground"
+        >
+          <span className="truncate tabular-nums">
+            {loadError ?? gt`Showing lines 1–${{ end: loadedEndLine }}`}
+          </span>
+          {hasMore ? (
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              disabled={loadingMore}
+              onClick={() => void loadNextLines()}
+            >
+              {loadingMore
+                ? gt`Loading…`
+                : gt`Load next ${{ count: FALQ_WINDOWED_DEFAULT_LINE_COUNT }} lines`}
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
   );
 }

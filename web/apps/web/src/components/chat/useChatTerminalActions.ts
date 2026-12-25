@@ -389,7 +389,8 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
   const requestCloseTerminal = (terminalId: string) => {
     if (!hasTerminalWriteAccess()) return;
     const label = activeTerminalLabelsById.get(terminalId) ?? getTerminalLabel(terminalId, m);
-    void confirmTerminalClose([label], view).then((confirmed) => {
+    const hasRunningSubprocess = runningTerminalIds.includes(terminalId);
+    void confirmTerminalClose([label], view, { hasRunningSubprocess }).then((confirmed) => {
       if (confirmed && readEnvironmentScope(environmentId, AuthTerminalOperateScope)) {
         closeTerminal(terminalId);
       }
@@ -399,7 +400,8 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
   const requestClosePanelTerminal = (terminalId: string) => {
     if (!hasTerminalWriteAccess()) return;
     const label = activeTerminalLabelsById.get(terminalId) ?? getTerminalLabel(terminalId, m);
-    void confirmTerminalClose([label], view).then((confirmed) => {
+    const hasRunningSubprocess = runningTerminalIds.includes(terminalId);
+    void confirmTerminalClose([label], view, { hasRunningSubprocess }).then((confirmed) => {
       if (confirmed && readEnvironmentScope(environmentId, AuthTerminalOperateScope)) {
         closePanelTerminal(terminalId);
       }

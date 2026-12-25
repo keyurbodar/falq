@@ -73,6 +73,8 @@ import { useLinkedThreadOpener } from "~/state/linkedThreadView";
 import { orchestrationEnvironment } from "~/state/orchestration";
 import { useEnvironmentQuery } from "~/state/query";
 import { useEnvironmentScope } from "~/state/session";
+import * as Cause from "effect/Cause";
+import { isStaleThreadError } from "~/threadSync";
 import { threadEnvironment, threadFamilies } from "~/state/threads";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { buildThreadRouteParams } from "~/threadRoutes";
@@ -854,11 +856,16 @@ function EnabledThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
   const { environmentId, threadId } = threadRef;
 
   useOpenThreadFamily(threadRef, true);
-  const familyReadState = threadFamilyRead(
-    useAtomValue(threadFamilies.familyAtom(environmentId, threadId)),
-  );
+  const familyAtomValue = useAtomValue(threadFamilies.familyAtom(environmentId, threadId));
+  const familyReadState = threadFamilyRead(familyAtomValue);
+  const familyFailureCause =
+    familyAtomValue._tag === "Failure" ? Cause.squash(familyAtomValue.cause) : null;
   const projection = useQuietThreadProjection(threadRef)?.projection ?? null;
   const currentShell = useQuietThreadShell(threadRef);
+  const isStaleFamilyFailure =
+    familyReadState === "failed" &&
+    (isStaleThreadError(familyFailureCause) ||
+      (currentShell === null && projection === null));
   const descendantShells = useDescendantSubagentShells(threadRef);
   const providersByEnvironment = useEnvironmentProvidersIgnoringCheckedAt();
   const hiddenKeys = useHiddenThreadKeys();
@@ -958,13 +965,13 @@ function EnabledThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
           <>
             <BotIcon aria-hidden className="size-6 text-muted-foreground/60" />
             <p className="text-sm font-medium">
-              {familyReadState === "failed" ? (
+              {familyReadState === "failed" && !isStaleFamilyFailure ? (
                 <T>Could not load subagents</T>
               ) : (
                 <T>No subagents yet</T>
               )}
             </p>
-            {familyReadState === "failed" ? (
+            {familyReadState === "failed" && !isStaleFamilyFailure ? (
               <Button
                 size="xs"
                 variant="outline"
@@ -1045,7 +1052,7 @@ function EnabledThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
                 estimatedItemSize={48}
                 drawDistance={480}
               />
-              {familyReadState === "failed" ? (
+              {familyReadState === "failed" && !isStaleFamilyFailure ? (
                 <div className="mt-2 flex items-center justify-between gap-2 border-t border-border/60 px-2 pt-2 text-xs text-muted-foreground">
                   <span className="min-w-0 truncate">
                     <T>Could not load subagents</T>

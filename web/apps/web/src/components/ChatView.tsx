@@ -485,6 +485,7 @@ import { pastedSecretReferenceFiles } from "@t3tools/client-runtime/secret-reque
 import { useDraftEnvironmentRouting } from "./chat/useDraftEnvironmentRouting";
 import { branchMismatchBannerItem, extensionStatusBannerItem } from "./chat/ThreadActivityBanners";
 import { ThreadNow, ThreadSyncStatus } from "./chat/ThreadNow";
+import { isStaleThreadError } from "../threadSync";
 import { threadRuntimeIsActive, type ThreadStructure } from "@t3tools/client-runtime/state/shell";
 import { resolveUnstartedThreadModelSelection } from "@t3tools/client-runtime/state/unstarted-thread-model";
 import { useDelayedStatus } from "../hooks/useDelayedStatus";
@@ -758,6 +759,11 @@ export default function ChatView(props: ChatViewProps) {
     status: threadStatus,
     hasError: threadSyncError !== null,
   });
+  const isStaleMissingThread =
+    threadSyncPhase === "failed" &&
+    serverProjection === null &&
+    serverThread === null &&
+    isStaleThreadError(threadSyncError);
   const syncingPrimaryThread =
     environmentId === primaryEnvironment?.environmentId &&
     threadSyncError === null &&
@@ -4262,7 +4268,13 @@ export default function ChatView(props: ChatViewProps) {
                   footer={timelineFooter}
                   footerStatus={
                     shownThreadSyncPhase === null ? null : (
-                      <ThreadSyncStatus phase={shownThreadSyncPhase} />
+                      <ThreadSyncStatus
+                        phase={shownThreadSyncPhase}
+                        staleThread={isStaleMissingThread}
+                        onRecoverStaleThread={
+                          isStaleMissingThread ? () => void navigate({ to: "/" }) : undefined
+                        }
+                      />
                     )
                   }
                   listRef={legendListRef}

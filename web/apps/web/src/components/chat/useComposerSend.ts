@@ -737,13 +737,7 @@ export function useComposerSend(input: ComposerSendInput) {
       const question = falqBtwCommand.question;
       clearComposerDraftContent(composerDraftTarget);
       writeToEditor("");
-      const pendingToastId = toastManager.add(
-        stackedThreadToast({
-          type: "info",
-          title: m(msg("Asking aside…")),
-          description: question,
-        }),
-      );
+      let pendingToastId: ReturnType<typeof toastManager.add> | null = null;
       sendInFlightRef.current = true;
       try {
         const reply = await askFalqBtw({
@@ -752,18 +746,38 @@ export function useComposerSend(input: ComposerSendInput) {
           threadId: activeThread.id,
           question,
           model: sendCtx.selectedModelSelection?.model,
+          asyncRun: true,
+          onOptimistic: (optimistic) => {
+            pendingToastId = toastManager.add(
+              stackedThreadToast({
+                type: "loading",
+                title: m(msg("Asking aside…")),
+                description: optimistic.question,
+              }),
+            );
+          },
+          onStateChange: (streamState) => {
+            if (pendingToastId === null) return;
+            if (streamState.status === "streaming" && streamState.answer.length > 0) {
+              toastManager.update(pendingToastId, {
+                type: "loading",
+                title: m(msg("Aside answer")),
+                description: streamState.answer,
+              });
+            }
+          },
         });
-        toastManager.close(pendingToastId);
+        if (pendingToastId !== null) toastManager.close(pendingToastId);
         toastManager.add(
           stackedThreadToast({
-            type: "success",
-            title: m(msg("Aside answer")),
-            description: reply.answer || m(msg("Done.")),
+            type: reply.pending ? "info" : "success",
+            title: reply.pending ? m(msg("Asking aside…")) : m(msg("Aside answer")),
+            description: reply.answer || (reply.pending ? question : m(msg("Done."))),
             timeout: 15_000,
           }),
         );
       } catch (error) {
-        toastManager.close(pendingToastId);
+        if (pendingToastId !== null) toastManager.close(pendingToastId);
         const currentDraft = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
         if (!currentDraft?.prompt.trim()) {
           setComposerDraftPrompt(composerDraftTarget, promptAtSend);

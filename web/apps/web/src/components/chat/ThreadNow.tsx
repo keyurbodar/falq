@@ -14,7 +14,7 @@ import type { ThreadSyncPhase } from "@t3tools/client-runtime/state/threads";
 import { observeResize } from "~/lib/observeResize";
 import { threadSyncLabel } from "../../threadSync";
 import { cn } from "~/lib/utils";
-import { useMessages } from "gt-react";
+import { msg, useMessages } from "gt-react";
 
 interface ThreadNowDisclosureState {
   readonly open: boolean;
@@ -110,16 +110,34 @@ function ThreadNowLine({
   );
 }
 
-export function ThreadSyncStatus({ phase }: { readonly phase: ThreadSyncPhase }) {
+export function ThreadSyncStatus({
+  phase,
+  staleThread = false,
+  onRecoverStaleThread,
+}: {
+  readonly phase: ThreadSyncPhase;
+  readonly staleThread?: boolean;
+  readonly onRecoverStaleThread?: (() => void) | undefined;
+}) {
   const m = useMessages();
   return (
     <div
       className={cn(lineClassName, "pb-0")}
       role={phase === "failed" ? "alert" : "status"}
-      data-composer-sync-status={phase}
+      data-composer-sync-status={staleThread ? "stale" : phase}
     >
       {phase === "failed" ? <CircleAlertIcon aria-hidden /> : <RefreshCwIcon aria-hidden />}
-      <span className="truncate">{threadSyncLabel(phase, m)}</span>
+      <span className="truncate">{threadSyncLabel(phase, m, { staleThread })}</span>
+      {staleThread && onRecoverStaleThread ? (
+        <button
+          type="button"
+          data-slot="inline-button"
+          onClick={onRecoverStaleThread}
+          className="ms-1.5 shrink-0 font-medium text-foreground underline underline-offset-2 hover:text-foreground/80"
+        >
+          {m(msg("Start fresh"))}
+        </button>
+      ) : null}
     </div>
   );
 }

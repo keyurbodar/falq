@@ -54,6 +54,12 @@ import { loadFileAncestors } from "./loadFileAncestors";
 import { useDirectoryEntries } from "./useDirectoryEntries";
 import { useFileCopy } from "./useFileCopy";
 import { useFileDownload } from "./useFileDownload";
+import { prefetchProjectFileToCache } from "./projectFilesQueryState";
+import {
+  createFileIntentPrefetchController,
+  falqFileCache,
+  type FalqFileCacheKey,
+} from "~/falqFileCache";
 import { useProjectPathSearch } from "~/state/queries";
 import type { FileTabMode } from "~/rightPanelStore";
 import { isMacPlatform } from "~/lib/utils";
@@ -233,6 +239,73 @@ export default function FileBrowserPanel({
   // Tree path of the revealed row. Folders restored or loaded later insert rows above it, so each
   // path update scrolls to it again until the user takes over the scroll position.
   const followedRevealRef = useRef<string | null>(null);
+  const prefetchControllerRef = useRef<ReturnType<typeof createFileIntentPrefetchController> | null>(
+    null,
+  );
+  if (prefetchControllerRef.current === null) {
+    prefetchControllerRef.current = createFileIntentPrefetchController();
+  }
+  const activePrefetchTargetRef = useRef<FalqFileCacheKey | null>(null);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- disposes pending hover prefetches when the file browser unmounts
+  useEffect(
+    () => () => {
+      prefetchControllerRef.current?.dispose();
+      prefetchControllerRef.current = null;
+      activePrefetchTargetRef.current = null;
+    },
+    [],
+  );
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- invalidates cached workspace files when workspace_changed advances workspaceMutationId
+  useEffect(() => {
+    falqFileCache.observeWorkspaceMutation(environmentId, cwd, workspaceMutationId);
+  }, [environmentId, cwd, workspaceMutationId]);
+
+  const scheduleFilePrefetchFromEvent = (event: { readonly nativeEvent: Event }) => {
+    const row = event.nativeEvent
+      .composedPath()
+      .find(
+        (node): node is HTMLElement =>
+          node instanceof HTMLElement && node.hasAttribute("data-item-path"),
+      );
+    const rawPath = row?.getAttribute("data-item-path")?.replace(/\/$/, "");
+    if (!rawPath || entryKindsRef.current.get(rawPath) !== "file") {
+      if (activePrefetchTargetRef.current !== null) {
+        prefetchControllerRef.current?.cancel(activePrefetchTargetRef.current);
+        activePrefetchTargetRef.current = null;
+      }
+      return;
+    }
+    const targetPath = panelPath(rawPath);
+    const previous = activePrefetchTargetRef.current;
+    if (
+      previous !== null &&
+      (previous.environmentId !== environmentId ||
+        previous.cwd !== cwd ||
+        previous.relativePath !== targetPath)
+    ) {
+      prefetchControllerRef.current?.cancel(previous);
+    }
+    const target: FalqFileCacheKey = {
+      environmentId,
+      cwd,
+      relativePath: targetPath,
+    };
+    activePrefetchTargetRef.current = target;
+    prefetchControllerRef.current?.schedule(
+      target,
+      (signal) => prefetchProjectFileToCache(environmentId, cwd, targetPath, signal),
+      workspaceMutationId,
+    );
+  };
+
+  const cancelActiveFilePrefetch = () => {
+    if (activePrefetchTargetRef.current !== null) {
+      prefetchControllerRef.current?.cancel(activePrefetchTargetRef.current);
+      activePrefetchTargetRef.current = null;
+    }
+  };
 
   // Shadow-DOM row rects are unreliable; capture the composed contextmenu event's viewport position.
   const contextMenuPointerRef = useRef<{
@@ -794,7 +867,15 @@ export default function FileBrowserPanel({
             onOpenFile(panelPath(path), event.detail >= 2 ? "kept" : "preview");
           }}
           style={pierreTreeStyle(resolvedTheme)}
-          onPointerOver={titleClippedPierreTreeRow}
+          onPointerOver={(event) => {
+            titleClippedPierreTreeRow(event);
+            if (event.pointerType === "mouse") {
+              scheduleFilePrefetchFromEvent(event);
+            }
+          }}
+          onPointerLeave={cancelActiveFilePrefetch}
+          onFocusCapture={scheduleFilePrefetchFromEvent}
+          onBlurCapture={cancelActiveFilePrefetch}
         />
       )}
     </div>

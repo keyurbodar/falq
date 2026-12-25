@@ -14,7 +14,13 @@ import {
 } from "./environments/remote/falqDetect";
 import { configuredHostedAppUrl, getHostedAppUrl, isHostedStaticApp } from "./hostedPairing";
 import { resolveActiveReferenceCopyTarget } from "./lib/copyThreadReference";
-import { askFalqBtw, parseFalqBtwCommand } from "./lib/falqBtw";
+import {
+  applyFalqBtwStreamEvent,
+  askFalqBtw,
+  parseFalqBtwCommand,
+  type FalqBtwStreamEvent,
+  type FalqBtwStreamState,
+} from "./lib/falqBtw";
 import {
   applyFalqMachineStatusChange,
   falqMachineEnvironmentId,
@@ -354,6 +360,122 @@ describe("Falq ephemeral /btw routing", () => {
     expect(JSON.parse(String(init.body))).toEqual({
       question: "what port?",
       model: "claude-sonnet-4-6",
+      async_run: true,
     });
+  });
+
+  it("invokes optimistic callback at 0 ms before fetch resolves and streams btw_delta -> btw_done", async () => {
+    const events: FalqBtwStreamState[] = [];
+    const optimisticStates: FalqBtwStreamState[] = [];
+    const subscriber: { emit: ((event: FalqBtwStreamEvent) => void) | null } = { emit: null };
+    let resolveFetch!: (response: Response) => void;
+
+    const fetchMock = vi.fn(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveFetch = resolve;
+        }),
+    ) as unknown as typeof globalThis.fetch;
+
+    const promise = askFalqBtw({
+      httpBaseUrl: "http://127.0.0.1:8080",
+      token: "falq-token",
+      threadId: "thread-stream",
+      question: "what changed?",
+      fetch: fetchMock,
+      onOptimistic: (state) => optimisticStates.push(state),
+      onStateChange: (state) => events.push(state),
+      subscribeEvents: (listener) => {
+        subscriber.emit = listener;
+        return () => {
+          subscriber.emit = null;
+        };
+      },
+    });
+
+    // Optimistic state must fire synchronously at 0 ms BEFORE the POST round-trip returns.
+    expect(optimisticStates).toHaveLength(1);
+    expect(optimisticStates[0]).toMatchObject({
+      threadId: "thread-stream",
+      question: "what changed?",
+      status: "optimistic",
+      pending: true,
+      answer: "",
+    });
+
+    // Server returns immediate async pending response.
+    resolveFetch(
+      new Response(
+        JSON.stringify({
+          ok: true,
+          pending: true,
+          topic_id: "topic-async",
+          turn_id: "turn-async",
+        }),
+        { status: 202, headers: { "content-type": "application/json" } },
+      ),
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+
+    subscriber.emit?.({
+      event: "btw_delta",
+      data: {
+        thread_id: "thread-stream",
+        topic_id: "topic-async",
+        turn_id: "turn-async",
+        delta: "Part 1 ",
+      },
+    });
+    subscriber.emit?.({
+      event: "btw_delta",
+      data: {
+        thread_id: "thread-stream",
+        topic_id: "topic-async",
+        turn_id: "turn-async",
+        delta: "Part 2",
+      },
+    });
+    subscriber.emit?.({
+      event: "btw_done",
+      data: {
+        thread_id: "thread-stream",
+        topic_id: "topic-async",
+        turn_id: "turn-async",
+        status: "complete",
+        answer: "Part 1 Part 2",
+        inject_text: "",
+        error: "",
+      },
+    });
+
+    const reply = await promise;
+    expect(reply).toMatchObject({
+      topicId: "topic-async",
+      turnId: "turn-async",
+      answer: "Part 1 Part 2",
+      status: "complete",
+      pending: false,
+      error: "",
+    });
+    expect(events.map((s) => `${s.status}:${s.answer}`)).toEqual([
+      "optimistic:",
+      "streaming:",
+      "streaming:Part 1 ",
+      "streaming:Part 1 Part 2",
+      "complete:Part 1 Part 2",
+    ]);
+
+    // Pure reducer ignores unrelated thread events.
+    const unchanged = applyFalqBtwStreamEvent(events[0]!, {
+      event: "btw_delta",
+      data: {
+        thread_id: "other-thread",
+        topic_id: "t",
+        turn_id: "u",
+        delta: "ignored",
+      },
+    });
+    expect(unchanged).toBe(events[0]);
   });
 });

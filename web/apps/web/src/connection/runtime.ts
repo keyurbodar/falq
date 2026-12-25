@@ -15,13 +15,14 @@ import * as Option from "effect/Option";
 import * as Atom from "effect/reactivity/Atom";
 
 import { handlePrimaryAuthRejected } from "../environments/primary/auth";
-import { readPrimaryBearerToken } from "../environments/primary/accessKey";
+import { readPrimaryBearerToken, readStoredAccessKey } from "../environments/primary/accessKey";
 import { isLocalEnvironmentDisabled } from "../localEnvironment";
 
 import * as Runtime from "../lib/runtime";
 import { observeExtensionEvents } from "../plugins/extensionEvents";
 import { observeFalqMachineEvents } from "../state/falqMachines";
 import * as BackgroundActivityReporter from "../lib/backgroundActivityReporter";
+import { clearHotSnapshot } from "./falqHotSnapshot";
 import * as ConnectionPlatform from "./platform";
 
 type FalqTransportOptions = Parameters<typeof makeFalqTransport>[0];
@@ -83,7 +84,11 @@ const layerProvidedClientConnection = layerClientState.pipe(
       primaryTransport: makeFalqTransport({
         bearerToken: Effect.promise(readPrimaryBearerToken).pipe(Effect.map(Option.fromNullishOr)),
         webSocket: openFalqSocket,
-        onAuthRejected: handlePrimaryAuthRejected,
+        onAuthRejected: (rejectedToken) => {
+          handlePrimaryAuthRejected(rejectedToken);
+          // The key is kept when a newer one was saved meanwhile.
+          if (readStoredAccessKey() === null) clearHotSnapshot();
+        },
       }),
     }),
   ),

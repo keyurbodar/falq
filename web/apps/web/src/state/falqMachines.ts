@@ -39,16 +39,15 @@ export function toFalqModes(
   runtimeMode: RuntimeMode,
 ): {
   readonly interaction_mode: "plan" | "approval-required" | "default";
-  readonly runtime_mode: "approval-required" | "auto" | "full-access";
+  readonly runtime_mode: RuntimeMode;
 } {
-  const runtime_mode = runtimeMode === "auto-accept-edits" ? "approval-required" : runtimeMode;
   const interaction_mode =
     interactionMode === "plan"
       ? "plan"
-      : runtime_mode === "approval-required"
+      : runtimeMode === "approval-required"
         ? "approval-required"
         : "default";
-  return { interaction_mode, runtime_mode };
+  return { interaction_mode, runtime_mode: runtimeMode };
 }
 
 /** Builds the `POST /api/v1/threads` payload when creating a thread on a remote Falq machine. */
@@ -185,7 +184,10 @@ function loadPinnedMachines(): ReadonlySet<EnvironmentId> {
     if (!Array.isArray(parsed)) return new Set();
     return new Set(
       parsed
-        .filter((value): value is string => typeof value === "string" && isFalqMachineEnvironmentId(value))
+        .filter(
+          (value): value is string =>
+            typeof value === "string" && isFalqMachineEnvironmentId(value),
+        )
         .map((value) => EnvironmentId.make(value)),
     );
   } catch {
@@ -284,14 +286,15 @@ export async function syncFalqMachinesFromPrimary(options?: {
   readonly token?: string | null;
   readonly fetch?: typeof globalThis.fetch;
 }): Promise<void> {
+  // The store's own bootstrap and events already keep the list current.
+  if (bindPrimaryFalqStoreMachines()) return;
   if (syncInFlight !== null) return syncInFlight;
   const run = (async () => {
     try {
       const httpBaseUrl =
         options?.httpBaseUrl ?? readPrimaryEnvironmentTarget()?.target.httpBaseUrl;
       if (!httpBaseUrl) return;
-      const token =
-        options?.token !== undefined ? options.token : await readPrimaryBearerToken();
+      const token = options?.token !== undefined ? options.token : await readPrimaryBearerToken();
       const client = makeFalqClient({
         httpBaseUrl,
         token,
@@ -339,6 +342,17 @@ let boundStoreUnsubscribe: (() => void) | null = null;
 export function setPrimaryFalqEnvironmentId(environmentId: EnvironmentId): void {
   primaryFalqEnvironmentId = environmentId;
   bindFalqStoreMachines(environmentId);
+}
+
+export function readPrimaryFalqEnvironmentId(): EnvironmentId | null {
+  return primaryFalqEnvironmentId;
+}
+
+/** The extension listing the primary store's bootstrap brought along; undefined when it had none. */
+export function readPrimaryBootstrapExtensions(): unknown {
+  bindPrimaryFalqStoreMachines();
+  const read: unknown = boundStore && Reflect.get(boundStore, "bootstrapExtensions");
+  return typeof read === "function" ? (read.call(boundStore) as unknown) : undefined;
 }
 
 /** Subscribes `falqMachines` directly to the Falq store's machine list without duplicating `/api/v1/bootstrap`. */

@@ -1,5 +1,7 @@
 import type { ExtensionCapability } from "@falq/sdk";
 
+import { consumeFalqPreload, type FalqHotSnapshotExtensions } from "~/connection/falqHotSnapshot";
+
 import { onExtensionEvent } from "./extensionEvents";
 import { type KeybindingRule, parseUserKeybindings } from "./keybindingEngine";
 import type { UiExtensionDescriptor } from "./loader";
@@ -121,11 +123,55 @@ export function readExtensionListing(body: unknown): ExtensionListing {
   return { extensions, theme: theme?.theme ?? null, ...user };
 }
 
+/** What the next visit needs to preload the same bundles, as `index.html` reads it. */
+export function toHotSnapshotExtensions(
+  body: unknown,
+  { extensions, tokenPins }: ExtensionListing,
+): FalqHotSnapshotExtensions {
+  return {
+    epoch: isRecord(body) && typeof body.epoch === "number" ? body.epoch : 0,
+    token_pins: tokenPins,
+    keybindings: isRecord(body) && isRecord(body.keybindings) ? body.keybindings : {},
+    extensions: extensions.map(({ id, hash, caps, hasStyle, priority }) => ({
+      id,
+      hash,
+      caps,
+      enabled: true,
+      has_css: hasStyle === true,
+      ...(priority === undefined ? {} : { priority }),
+    })),
+  };
+}
+
+// Set once this tab's server has handed out its session cookie, which scripts cannot see.
+// index.html sets it too, when the bootstrap it asked for arrives.
+const COOKIE_MINTED_KEY = "falq:cookie-minted";
+
+function isCookieMinted(): boolean {
+  try {
+    return sessionStorage.getItem(COOKIE_MINTED_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function markCookieMinted(): void {
+  try {
+    sessionStorage.setItem(COOKIE_MINTED_KEY, "1");
+  } catch {
+    // Asking for the cookie once more per page is all this saves.
+  }
+}
+
 export interface ExtensionSyncOptions {
   readonly runtime: PluginRuntime;
   /** Turns a server path into the address to ask. */
   readonly url: (path: string) => string;
   readonly readToken: () => Promise<string | null>;
+  /** The listing the app's own bootstrap brought along, if it did. */
+  readonly readBootstrapListing?: () => unknown;
+  /** Called with each listing the server gave, for the next visit to preload. */
+  readonly onListing?: (listing: FalqHotSnapshotExtensions) => void;
   /** Called after each round, whether or not it found anything. */
   readonly onSettled?: () => void;
 }
@@ -138,6 +184,8 @@ export function startExtensionSync({
   runtime,
   url,
   readToken,
+  readBootstrapListing,
+  onListing,
   onSettled,
 }: ExtensionSyncOptions): () => void {
   if (runtime.loader.safeMode) {
@@ -150,40 +198,69 @@ export function startExtensionSync({
   let keys = "[]";
   let themed = false;
   let signedIn = false;
+  let first = true;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let force = false;
   let latest = 0;
 
   // Bundles and stylesheets load without headers of ours, so the server needs its cookie for them.
-  const signIn = async (token: string | null) => {
-    if (signedIn || token === null) return;
-    await fetch(url("/api/v1/auth/session"), {
-      method: "POST",
-      headers: { authorization: `Bearer ${token}` },
+  const signIn = async (token: string | null): Promise<boolean> => {
+    if (token === null) return false;
+    try {
+      const { ok } = await fetch(url("/api/v1/auth/session"), {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}` },
+        credentials: "same-origin",
+      });
+      if (ok) {
+        signedIn = true;
+        markCookieMinted();
+      }
+      return ok;
+    } catch {
+      return false;
+    }
+  };
+
+  const ask = async (token: string | null) => {
+    const path = "/api/v1/extensions";
+    if (first) {
+      first = false;
+      if (new URL(url(path), location.href).origin === location.origin) {
+        const preloaded = await consumeFalqPreload(path, token)?.catch(() => null);
+        if (preloaded?.ok) return preloaded;
+      }
+      const listing = readBootstrapListing?.();
+      if (isRecord(listing) && Array.isArray(listing.extensions)) {
+        return { ok: true, status: 200, json: listing };
+      }
+    }
+    const response = await fetch(url(path), {
+      headers: {
+        accept: "application/json",
+        ...(token === null ? {} : { authorization: `Bearer ${token}` }),
+      },
       credentials: "same-origin",
-    })
-      .then((response) => {
-        signedIn = response.ok;
-      })
-      .catch(() => {});
+    });
+    return {
+      ok: response.ok,
+      status: response.status,
+      json: response.ok ? ((await response.json()) as unknown) : null,
+    };
   };
 
   /** Null when the server gave no usable answer, which is not the same as having no extensions. */
-  const read = async (): Promise<ExtensionListing | null> => {
+  const read = async () => {
     try {
       const token = await readToken();
-      const response = await fetch(url("/api/v1/extensions"), {
-        headers: {
-          accept: "application/json",
-          ...(token === null ? {} : { authorization: `Bearer ${token}` }),
-        },
-        credentials: "same-origin",
-      });
-      if (response.status === 404) return EMPTY_LISTING;
-      if (!response.ok) return null;
-      const listing = readExtensionListing(await response.json());
-      if (listing.extensions.length > 0) await signIn(token);
-      return listing;
+      // Beside the listing, not after it: the bundles need both.
+      const cookie = signedIn || isCookieMinted() ? null : signIn(token);
+      const { ok, status, json } = await ask(token);
+      if (status === 404) return { listing: EMPTY_LISTING, body: null, token };
+      if (!ok) return null;
+      const listing = readExtensionListing(json);
+      if (listing.extensions.length > 0) await cookie;
+      return { listing, body: json, token };
     } catch {
       return null;
     }
@@ -193,13 +270,15 @@ export function startExtensionSync({
     const run = ++latest;
     const forced = force;
     force = false;
-    const listing = await read();
+    const answer = await read();
     // An older answer must not undo a newer one.
     if (stopped || run !== latest) {
       force ||= forced;
       return;
     }
-    if (listing !== null) {
+    if (answer !== null) {
+      const { listing, body, token } = answer;
+      onListing?.(toHotSnapshotExtensions(body, listing));
       const fingerprint = JSON.stringify(listing);
       if (forced || fingerprint !== applied) {
         applied = fingerprint;
@@ -212,7 +291,9 @@ export function startExtensionSync({
         const nextKeys = JSON.stringify(listing.keybindings);
         if (nextKeys !== keys) runtime.keybindings.manager.setUserOverrides(listing.keybindings);
         keys = nextKeys;
-        await runtime.loader.apply(listing.extensions);
+        // The cookie can be gone though this tab once got it.
+        let restored: Promise<boolean> | undefined;
+        await runtime.loader.apply(listing.extensions, () => (restored ??= signIn(token)));
       }
     }
     if (!stopped) onSettled?.();

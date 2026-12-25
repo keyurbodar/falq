@@ -16,7 +16,7 @@ import {
   useSyncExternalStore,
 } from "react";
 
-import { SlotOutlet, TokenOutlet, useSlotEntries } from "./outlets";
+import { isStableToken, SlotOutlet, StableOutlet, TokenOutlet, useSlotEntries } from "./outlets";
 import { PluginRuntimeContext } from "./runtimeContext";
 
 // Outlets for the app's own surfaces. Those take far more than an extension's props, so they hand
@@ -72,8 +72,23 @@ export interface HostOutletProps<Id extends TokenId> {
   readonly children: Render<Id>;
 }
 
-/** Draws `children(null)`, with nothing around it, until an extension wraps or replaces it. */
+/**
+ * Draws `children(null)` until an extension wraps or replaces it. A stable surface stays mounted
+ * through that; any other has nothing around it before, and mounts again.
+ */
 export function HostOutlet<Id extends TokenId>(props: HostOutletProps<Id>) {
+  if (!isStableToken(props.token)) return <InlineHostOutlet {...props} />;
+  return (
+    <StableOutlet
+      token={props.token}
+      tokenKey={props.tokenKey}
+      render={props.children}
+      layers={(draw) => draw(props.model())}
+    />
+  );
+}
+
+function InlineHostOutlet<Id extends TokenId>(props: HostOutletProps<Id>) {
   const extended = useTokenExtended(props.token, props.tokenKey);
   return extended ? <ExtendedHostOutlet {...props} /> : props.children(null);
 }

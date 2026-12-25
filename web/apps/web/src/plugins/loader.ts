@@ -23,7 +23,7 @@ export interface FalqSdkGlobal {
   /** Everything `import ... from "@falq/sdk"` can name. */
   readonly sdk: typeof FalqSdk;
   /** Specifier-keyed aliases emitted by `pkg/agent/ext_builder.blood` host-externals shim. */
-  readonly "react": typeof React;
+  readonly react: typeof React;
   readonly "react-dom": typeof ReactDOM;
   readonly "react-dom/client": typeof ReactDOMClient;
   readonly "react/jsx-runtime": typeof ReactJsxRuntime;
@@ -58,7 +58,7 @@ export function installSdkGlobal(): FalqSdkGlobal {
     // React's production build leaves `jsxDEV` undefined, but a bundle may have been built with it.
     ReactJsxDevRuntime: jsxDevRuntime,
     sdk: FalqSdk,
-    "react": React,
+    react: React,
     "react-dom": ReactDOM,
     "react-dom/client": ReactDOMClient,
     "react/jsx-runtime": ReactJsxRuntime,
@@ -116,6 +116,9 @@ interface PreparedExtension extends LoadedExtension {
   readonly registrations: ExtensionRegistrations;
 }
 
+/** Gets the page back into the server after a download failed; false when it could not. */
+type RestoreAccess = () => Promise<boolean>;
+
 export interface PluginLoaderOptions {
   readonly registry: PluginRegistry;
   readonly reporter: ExtensionErrorReporter;
@@ -167,7 +170,10 @@ export class PluginLoader {
   readonly #loaded = new Map<string, LoadedExtension>();
   readonly #listeners = new Set<() => void>();
   #states: ReadonlyMap<string, ExtensionLoadState> = new Map();
-  #queued: readonly UiExtensionDescriptor[] | null = null;
+  #queued: {
+    readonly descriptors: readonly UiExtensionDescriptor[];
+    readonly restoreAccess: RestoreAccess | undefined;
+  } | null = null;
   #running: Promise<void> | null = null;
 
   constructor(options: PluginLoaderOptions) {
@@ -187,10 +193,14 @@ export class PluginLoader {
 
   /**
    * Makes the running extensions match `descriptors`. Calls run one at a time, and one that is
-   * overtaken while it waits is skipped for the newest.
+   * overtaken while it waits is skipped for the newest. With `restoreAccess`, a download that fails
+   * is tried once more after it.
    */
-  apply(descriptors: readonly UiExtensionDescriptor[]): Promise<void> {
-    this.#queued = descriptors;
+  apply(
+    descriptors: readonly UiExtensionDescriptor[],
+    restoreAccess?: RestoreAccess,
+  ): Promise<void> {
+    this.#queued = { descriptors, restoreAccess };
     this.#running ??= this.#drain().finally(() => {
       this.#running = null;
     });
@@ -201,11 +211,14 @@ export class PluginLoader {
     while (this.#queued) {
       const next = this.#queued;
       this.#queued = null;
-      await this.#applyNow(next);
+      await this.#applyNow(next.descriptors, next.restoreAccess);
     }
   }
 
-  async #applyNow(descriptors: readonly UiExtensionDescriptor[]): Promise<void> {
+  async #applyNow(
+    descriptors: readonly UiExtensionDescriptor[],
+    restoreAccess: RestoreAccess | undefined,
+  ): Promise<void> {
     const { registry, pageSlots } = this.#options;
     const states = new Map<string, ExtensionLoadState>();
     if (this.safeMode) {
@@ -226,7 +239,11 @@ export class PluginLoader {
     // Downloads overlap; setups run in dependency order.
     const downloads = changed.map((descriptor) => ({
       descriptor,
-      download: this.#download(descriptor),
+      download: this.#download(descriptor).catch(async (error: unknown) => {
+        if (!(await restoreAccess?.())) throw error;
+        // Browsers may remember that a module failed, but not at another address.
+        return this.#download(descriptor, "?retry=1");
+      }),
     }));
     // A download that fails while an earlier setup runs is handled when its turn comes.
     for (const { download } of downloads) download.catch(() => {});
@@ -274,12 +291,15 @@ export class PluginLoader {
     this.#setStates(states);
   }
 
-  async #download(descriptor: UiExtensionDescriptor) {
+  async #download(descriptor: UiExtensionDescriptor, query = "") {
     const { baseUrl = "" } = this.#options;
-    const link = descriptor.hasStyle ? this.#insertLink(descriptor) : null;
+    const link = descriptor.hasStyle ? this.#insertLink(descriptor, query) : null;
     try {
       const [module] = await Promise.all([
-        withTimeout(this.#import(bundleUrl(baseUrl, descriptor, "index.js")), "Loading the bundle"),
+        withTimeout(
+          this.#import(bundleUrl(baseUrl, descriptor, `index.js${query}`)),
+          "Loading the bundle",
+        ),
         link && withTimeout(link.loaded, "Loading the stylesheet"),
       ]);
       return { setup: readSetup(module), link: link?.element ?? null };
@@ -290,11 +310,11 @@ export class PluginLoader {
   }
 
   /** Downloads the stylesheet without applying it: `not all` matches no screen. */
-  #insertLink(descriptor: UiExtensionDescriptor) {
+  #insertLink(descriptor: UiExtensionDescriptor, query: string) {
     const element = this.#document.createElement("link");
     element.rel = "stylesheet";
     element.media = "not all";
-    element.href = bundleUrl(this.#options.baseUrl ?? "", descriptor, "style.css");
+    element.href = bundleUrl(this.#options.baseUrl ?? "", descriptor, `style.css${query}`);
     element.dataset.falqExt = descriptor.id;
     element.dataset.falqHash = descriptor.hash;
     const loaded = new Promise<void>((resolve, reject) => {

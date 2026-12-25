@@ -58,7 +58,7 @@ priv struct TaskLabel {
 }
 
 /// Of the thread of a task, which keeps its title, else of its record.
-priv fn task_label(fx: FalqRuntime, task_id: str) -> TaskLabel needs { std.sys.Fs, std.sys.Clock } {
+priv fn task_label(fx: FalqRuntime, task_id: str) -> TaskLabel needs { std.sys.Fs } {
     if load_thread(fx, task_id) is .Some(t) {
         return TaskLabel { harness: if t.harness.is_empty() { "adk" } else { t.harness.clone() }, model: t.model.clone(), title: t.title.clone() }
     }
@@ -538,7 +538,7 @@ priv fn release_task_slot(fx: FalqRuntime, task_id: str) {
 
 /// Refuses a harness and model that a task could not run on, before anything is made for it. Harnesses of another machine
 /// cannot be looked for from here.
-pub fn validate_runnable_target(fx: FalqRuntime, harness: str, model: str, is_remote: bool = false) needs { std.sys.Fs } fails { agent.ToolError } {
+pub fn validate_runnable_target(fx: FalqRuntime, harness: str, model: str, is_remote: bool = false) needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
     let cfg = fx.current_config()
     if !harness.is_empty() && harness != "adk" {
         if !is_remote { require_installed(fx, cfg, harness)? }
@@ -563,8 +563,8 @@ pub fn validate_runnable_target(fx: FalqRuntime, harness: str, model: str, is_re
 
 priv fn is_other_machine(machine_id: str) -> bool { !machine_id.is_empty() && machine_id != "local" && machine_id != WORKTREE_MACHINE }
 
-priv fn require_installed(fx: FalqRuntime, cfg: store.Config, harness: str) needs { std.sys.Fs } fails { agent.ToolError } {
-    let found = installed_harnesses(fx)
+priv fn require_installed(fx: FalqRuntime, cfg: store.Config, harness: str) needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+    let found = look_for_harnesses(fx)
     if cfg.resolve_harness(harness) is .Some(_) && found.any({ h => h.id == harness && h.installed }) {
         return
     }
@@ -800,7 +800,7 @@ priv fn continued_options(fx: FalqRuntime, thread_id: str, base: agent.TurnOptio
 
 /// Where a task works, once that is known, for its thread too: a message sent to it later runs in the same place. An empty
 /// path means its worktree is gone, and the thread is back where its parent works.
-priv fn record_task_worktree(fx: FalqRuntime, task_id: str, path: str, branch: str) needs { std.sys.Fs, std.sys.Clock } {
+priv fn record_task_worktree(fx: FalqRuntime, task_id: str, path: str, branch: str) needs { std.sys.Fs } {
     std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s =>
         if (s.get_thread_lineage(task_id) ?? .None) is .Some(lin) {
             let _ = (try s.set_thread_lineage(store.ThreadLineage { worktree_path: path.clone(), worktree_branch: branch.clone(), ..lin.clone() })).is_ok()
@@ -872,7 +872,7 @@ priv fn settle_subagent(fx: FalqRuntime, job: agent.TurnJob, end: ThreadReply) n
 }
 
 /// Whether a message can still reach `thread_id`. The threads of routines and webhooks have no row.
-priv fn is_reachable(fx: FalqRuntime, thread_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+priv fn is_reachable(fx: FalqRuntime, thread_id: str) -> bool needs { std.sys.Fs } {
     thread_id.starts_with("routine:") || thread_id.starts_with("webhook:") || fx.turns.active_turn(thread_id) is .Some(_) || load_thread(fx, thread_id) is .Some(_)
 }
 
@@ -1033,7 +1033,7 @@ pub fn stop_subagent(fx: FalqRuntime, task_id: str) -> bool needs { std.sys.Fs, 
 
 /// Whether the call that waited for the task `job` is about to be made again: its turn goes on in Falq's own loop, whose
 /// journal has no answer of the call yet.
-priv fn is_awaited_again(fx: FalqRuntime, job: agent.TurnJob) -> bool needs { std.sys.Fs, std.sys.Clock } {
+priv fn is_awaited_again(fx: FalqRuntime, job: agent.TurnJob) -> bool needs { std.sys.Fs } {
     let .Some(caller) = turn_note(fx, job.turn_id, NOTE_AWAITED) else { return false }
     let answer: Vec<bsqlite.OwnedVal> = [db_text(caller), db_text("\"task_id\":${std.json.encode(job.thread_id)}")]
     let (found, is_answered) = std.sync.Shared.with_mutex<store.Store, (Option<store.DurableTurnRow>, bool)>(fx.db) { mut s =>
@@ -1111,7 +1111,7 @@ priv fn last_turn_end(fx: FalqRuntime, thread_id: str) -> ThreadReply needs { st
 }
 
 /// The model that ran a turn, as far as the configuration tells.
-priv fn executed_model(fx: FalqRuntime, job: agent.TurnJob) -> str needs { std.sys.Fs, std.sys.Clock } {
+priv fn executed_model(fx: FalqRuntime, job: agent.TurnJob) -> str needs { std.sys.Fs } {
     let model = job.options.model.clone()
     if resolved_harness(fx, job.thread_id, job.options.harness) != "adk" {
         return model
@@ -1124,7 +1124,7 @@ priv fn executed_model(fx: FalqRuntime, job: agent.TurnJob) -> str needs { std.s
 // ---- merging back ----
 
 /// The worktree of a task that had one to itself.
-priv fn task_worktree(fx: FalqRuntime, task_id: str, parent: str) -> Result<TurnWorktree, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn task_worktree(fx: FalqRuntime, task_id: str, parent: str) -> Result<TurnWorktree, str> needs { std.sys.Fs, std.sys.Process } {
     let job = agent.TurnJob { turn_id: "", thread_id: task_id.clone(), op_id: "", prompt: "" }
     isolated_worktree(job, load_thread(fx, parent), fx.base_child_env)
 }
@@ -1315,14 +1315,14 @@ priv fn schema_arg(a: agent.ToolArgsCursor, key: str) -> str fails { agent.ToolE
 }
 
 /// The machine whose directory a task without a machine of its own shares.
-priv fn caller_machine(fx: FalqRuntime, job: agent.TurnJob) -> str needs { std.sys.Fs, std.sys.Clock } {
+priv fn caller_machine(fx: FalqRuntime, job: agent.TurnJob) -> str needs { std.sys.Fs } {
     let own = if job.options.machine_id.is_empty() && load_thread(fx, job.thread_id) is .Some(t) { t.machine_id.clone() } else { job.options.machine_id.clone() }
     if own.is_empty() || own == WORKTREE_MACHINE { "local" } else { own }
 }
 
 /// Reads one task. It gets this turn's model unless it runs in another harness, whose model names differ. `seed` names
 /// the call: a replay of it gets the same task id. `known` is the task to resume.
-priv fn parse_task(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor, seed: str, known: Option<store.SubagentRow> = .None) -> TaskCall needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+priv fn parse_task(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor, seed: str, known: Option<store.SubagentRow> = .None) -> TaskCall needs { std.sys.Fs } fails { agent.ToolError } {
     let task = agent.arg_str(a, "task")?
     if task.is_empty() { task = agent.arg_str(a, "prompt")? }
     if task.trim().is_empty() {
@@ -1405,11 +1405,6 @@ priv fn call_seed(job: agent.TurnJob, call: agent.ToolCall) -> str { "${job.turn
 
 priv fn start_task(fx: FalqRuntime, job: agent.TurnJob, t: TaskCall) -> agent.SubagentTaskRecord needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     start_subagent(fx, t.input, job.options, t.model, true, t.harness, t.interaction_mode, t.extra)?
-}
-
-/// Starts the subagent a `delegate_task` call describes, without waiting for it.
-priv fn run_delegate(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor, seed: str = "") -> agent.SubagentTaskRecord needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
-    start_task(fx, job, parse_task(fx, job, a, if seed.is_empty() { fresh_op_id("task") } else { seed })?)?
 }
 
 /// Longest a call can wait for another thread.
@@ -1623,7 +1618,7 @@ priv struct ThreadPage {
 /// The most bytes of one message that `read_thread` returns.
 priv const READ_MESSAGE_BYTES: u64 = 16_384u64
 
-priv fn run_read_thread(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor) -> str needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+priv fn run_read_thread(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor) -> str needs { std.sys.Fs } fails { agent.ToolError } {
     let id = agent.arg_req_str(a, "thread_id")?
     let offset = agent.arg_u64(a, "offset", 0u64)?
     let limit = std.num.min(std.num.max(agent.arg_u64(a, "limit", 20u64)?, 1u64), 100u64)
@@ -1749,7 +1744,7 @@ priv struct CapabilitiesReply {
 /// The most models `orchestrator_capabilities` lists.
 priv const CAPABILITY_MODELS: u64 = 100u64
 
-priv fn run_capabilities(fx: FalqRuntime, job: agent.TurnJob) -> str needs { std.sys.Fs } {
+priv fn run_capabilities(fx: FalqRuntime, job: agent.TurnJob) -> str needs { std.sys.Fs, std.sys.Clock } {
     let models = std.sync.Shared.with_mutex<ModelCatalogCache, Vec<str>>(fx.model_cache) { mut mc => [m.id.clone() for m in mc.catalog.merged()] }
     let machines = std.sync.Shared.with_mutex<store.Store, Vec<store.MachineRow>>(fx.db) { mut s => s.list_machines() ?? [] }
     let cfg = fx.current_config()

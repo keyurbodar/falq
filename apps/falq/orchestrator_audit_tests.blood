@@ -137,7 +137,7 @@ test "audit P a project with a missing cwd must be refused" {
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
             FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
             let srv = http.TestServer.new()?
             let res = srv.call(http.TestReq.post("/api/v1/projects").json(store.ProjectRow { id: "x", name: "x", cwd: "/definitely/not/here", machine_id: "local", setup_script: "", created_at: 1i64, updated_at: 1i64 }).bearer(EDGE_KEY))
@@ -506,7 +506,7 @@ test "the web client's requests for forks, titles, summaries, files and merges a
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
             FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
             let srv = http.TestServer.new()?
             save_thread(f.db, "t", dir, "Mine")?

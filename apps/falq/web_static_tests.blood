@@ -85,7 +85,7 @@ test "hashed assets are immutable, negotiate their encoding and revalidate each 
         assert web.is_enabled() && web.problem.is_empty()
         provide {
             http.SseHub.None, WsAcceptor.None, BigApp, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m), WebAppExchange(web, f.limiter, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions), WebAppExchange(web, f.limiter, f.m),
         } {
             let srv = http.TestServer.new()?
             let path = "/${APP_JS}"
@@ -151,7 +151,7 @@ test "files too big for the memory cache keep their encoding, type and validator
         defer { web.close() }
         provide {
             http.SseHub.None, WsAcceptor.None, BigApp, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m), WebAppExchange(web, f.limiter, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions), WebAppExchange(web, f.limiter, f.m),
         } {
             let srv = http.TestServer.new()?
             let tags: Vec<str> = []
@@ -188,7 +188,7 @@ test "app routes give the page without a token, while the API keeps its own answ
         defer { web.close() }
         provide {
             http.SseHub.None, WsAcceptor.None, BigApp, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m), WebAppExchange(web, f.limiter, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions), WebAppExchange(web, f.limiter, f.m),
         } {
             let srv = http.TestServer.new()?
             for path in ["/", "/index.html", "/threads/123", "/projects/xyz/", "/assets", "/threads/a%20b?tab=diff"] {
@@ -239,7 +239,7 @@ test "without a web app everything goes to the API, and a wrong directory says s
             assert !web.is_enabled() && web.problem.is_empty() != says
             provide {
                 http.SseHub.None, WsAcceptor.None, BigApp, http.Exchange.FromApp,
-                FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m), WebAppExchange(web, f.limiter, f.m),
+                FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions), WebAppExchange(web, f.limiter, f.m),
             } {
                 let srv = http.TestServer.new()?
                 assert srv.get("/").status == 401u16
@@ -266,7 +266,7 @@ test "no path, however encoded, and no symlink reaches outside the web app" {
         defer { web.close() }
         provide {
             http.SseHub.None, WsAcceptor.None, BigApp, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m), WebAppExchange(web, f.limiter, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions), WebAppExchange(web, f.limiter, f.m),
         } {
             let srv = http.TestServer.new()?
             for path in [
@@ -296,7 +296,7 @@ test "web app requests spend the limit of their address" {
         defer { ClientLimiter.close(move strict) }
         provide {
             http.SseHub.None, WsAcceptor.None, BigApp, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, strict, f.hub, f.m), WebAppExchange(web, strict, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, strict, f.hub, f.m, f.sessions), WebAppExchange(web, strict, f.m),
         } {
             let srv = http.TestServer.new()?
             assert srv.get("/").status == 200u16 && srv.get("/favicon.ico").status == 200u16
@@ -317,7 +317,7 @@ test "configured origins may call the API and open its socket, and none may by d
         let open = ClientLimiter.new(1000u64, 1000u64, "", parsed.allowed)?
         defer { ClientLimiter.close(move open) }
         let preflight = http.TestReq.options("/api/v1/threads").header("Origin", DEV_ORIGIN).header("Access-Control-Request-Method", "GET")
-        provide { http.SseHub.None, WsAcceptor.None, BigApp, http.Exchange.FromApp, FalqExchange(EDGE_KEY, EDGE_JWT, open, f.hub, f.m) } {
+        provide { http.SseHub.None, WsAcceptor.None, BigApp, http.Exchange.FromApp, FalqExchange(EDGE_KEY, EDGE_JWT, open, f.hub, f.m, f.sessions) } {
             let srv = http.TestServer.new()?
             let allowed = srv.call(preflight)
             assert allowed.status == 204u16 && header_of(allowed, "Access-Control-Allow-Origin") == DEV_ORIGIN
@@ -341,7 +341,7 @@ test "configured origins may call the API and open its socket, and none may by d
             assert srv.call(upgrade_to("/ws", DEV_ORIGIN)).status == 401u16
             assert srv.call(upgrade_to("/ws", "https://evil.example").bearer(EDGE_KEY)).status == 403u16
         }
-        provide { http.SseHub.None, WsAcceptor.None, BigApp, http.Exchange.FromApp, FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m) } {
+        provide { http.SseHub.None, WsAcceptor.None, BigApp, http.Exchange.FromApp, FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions) } {
             let srv = http.TestServer.new()?
             let refused = srv.call(preflight)
             assert refused.status == 401u16 && !refused.has_header("Access-Control-Allow-Origin")
@@ -357,7 +357,7 @@ test "large text replies are gzipped for clients that take it, from the reactor 
         let f = EdgeFixture.open()?
         defer { f.close() }
         let get = http.TestReq.get("/api/v1/threads").bearer(EDGE_KEY)
-        provide { http.SseHub.None, WsAcceptor.None, BigApp, http.Exchange.FromApp, FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m) } {
+        provide { http.SseHub.None, WsAcceptor.None, BigApp, http.Exchange.FromApp, FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions) } {
             let srv = http.TestServer.new()?
             let plain = srv.call(get)
             assert plain.json<str>()? == big_reply() && !plain.has_header("Content-Encoding") && header_of(plain, "Vary") == "Accept-Encoding"

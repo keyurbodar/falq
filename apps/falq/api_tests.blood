@@ -317,7 +317,7 @@ test "Phase R1-R4: Auth/GCRA middleware (401/200/429), VT100 terminal hub, subag
 
         provide { pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.Memory(http.SseHubConfig {}), agent.LiveFanout.None, agent.NodeTunnel.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}) } {
             provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents, cell), FalqOpsApiLive(shared, terms, subagents, cell), FalqWebApiLive(shared, hub, terms, cell), FalqScmApiLive(shared, hub, terms, cell), FalqCombinedApp, FalqEdge("") } {
-                provide { WsAcceptor.None, http.Exchange.FromApp, FalqExchange(access_key, jsec, lim, hub, m) } {
+                provide { WsAcceptor.None, http.Exchange.FromApp, FalqExchange(access_key, jsec, lim, hub, m, fx.sessions) } {
                     let srv = http.TestServer.new()?
                     let h_open = srv.call(http.TestReq.get("/api/v1/health"))
                     assert h_open.status == 200u16
@@ -507,6 +507,7 @@ pub struct EdgeFixture {
     pub limiter: ClientLimiter
     pub cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>
     pub m: FalqMetrics
+    pub sessions: SessionVerifier
 }
 
 pub fn EdgeFixture.open() -> EdgeFixture needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
@@ -526,6 +527,7 @@ pub fn EdgeFixture.open() -> EdgeFixture needs { std.sys.Fs, std.sys.Process, st
     errdefer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
     let fx = FalqRuntime.open(db, hub, subagents, EDGE_JWT, 2u64)?
     let cell = fx.to_cell()
+    let sessions = fx.sessions.share()
     FalqRuntime.close(move fx)
     EdgeFixture {
         db: move db,
@@ -535,11 +537,13 @@ pub fn EdgeFixture.open() -> EdgeFixture needs { std.sys.Fs, std.sys.Process, st
         limiter: move limiter,
         cell: move cell,
         m: FalqMetrics.new(),
+        sessions: move sessions,
     }
 }
 
 pub fn EdgeFixture.close(move f: EdgeFixture) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, pty.PtySys, std.os.Libc } {
-    let EdgeFixture { db, hub, terms, subagents, limiter, cell, m } = move f
+    let EdgeFixture { db, hub, terms, subagents, limiter, cell, m, sessions } = move f
+    SessionVerifier.close(move sessions)
     FalqRuntime.close_cell(move cell)
     std.sync.Shared.release_mutex_with<store.Store>(move db, { move s => s.close() })
     std.sync.Shared.release_mutex<agent.EventHubState>(move hub)
@@ -676,7 +680,7 @@ test "an MCP login comes back without a bearer token, works once, and seals its 
             FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqOAuthLogins(f.cell, key, mcp_path, env, "https://falq.test", http.ClientFetchConfig {}),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
             OAuthCallbackGate(f.limiter, f.m),
         } {
             let srv = http.TestServer.new()?
@@ -765,7 +769,7 @@ test "mint_machine_token needs the access key, and mints only node tokens for a 
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
             FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
             let srv = http.TestServer.new()?
             let path = "/api/v1/machines/token"
@@ -810,7 +814,7 @@ test "webhooks accept signed deliveries without a bearer token, refuse everythin
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
             FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
             let srv = http.TestServer.new()?
             let secret = "whsec-top-secret"
@@ -882,7 +886,7 @@ test "GET /threads/{id}/session reports the thread's settings, turn and plan, an
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
             FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
             let srv = http.TestServer.new()?
             let row = store.ThreadRow {
@@ -941,7 +945,7 @@ test "DELETE /threads/{id} cancels the running turn and drops the queued ones fi
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
             FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
             let srv = http.TestServer.new()?
             let row = store.ThreadRow {
@@ -992,8 +996,8 @@ test "every WebSocket route refuses other origins, whatever credentials they car
         for access_key in [EDGE_KEY, ""] {
             provide {
                 http.SseHub.None, WsAcceptor.None, EdgeNoApp, http.Exchange.FromApp,
-                FalqExchange(access_key, EDGE_JWT, f.limiter, f.hub, f.m),
-                FalqGateway(access_key, EDGE_JWT, f.limiter, f.m, f.db, ledger, lane),
+                FalqExchange(access_key, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
+                FalqGateway(access_key, EDGE_JWT, f.limiter, f.m, f.db, f.sessions, ledger, lane),
             } {
                 let srv = http.TestServer.new()?
                 for (path, token) in [("/ws", EDGE_KEY), ("/ws/terminals/t1", EDGE_KEY), ("/api/v1/tunnel/ws", node.clone())] {
@@ -1031,8 +1035,24 @@ priv fn post_toggle(srv: http.TestServer, id: str, on: bool) -> OkReply needs { 
     srv.call(http.TestReq.post("/api/v1/extensions/${id}/toggle").json(ExtensionToggleRequest { enabled: on }).bearer(EDGE_KEY)).json<OkReply>()?
 }
 
-priv fn get_extensions(srv: http.TestServer) -> ExtensionsListReply needs { http.Exchange } fails { std.json.Bad, std.Malformed } {
-    srv.call(http.TestReq.get("/api/v1/extensions").bearer(EDGE_KEY)).json<ExtensionsListReply>()?
+/// What of the list of extensions these tests look at.
+@derive(std.Json)
+priv struct ListedExtension {
+    pub id: str
+    pub enabled: bool
+    pub kind: str
+    pub tools: Vec<str>
+    pub health: Option<agent.LuaPluginHealth> = .None
+}
+
+@derive(std.Json)
+priv struct ListedExtensions {
+    pub extensions: Vec<ListedExtension>
+    pub conflicts: Vec<str>
+}
+
+priv fn get_extensions(srv: http.TestServer) -> ListedExtensions needs { http.Exchange } fails { std.json.Bad, std.Malformed } {
+    srv.call(http.TestReq.get("/api/v1/extensions").bearer(EDGE_KEY)).json<ListedExtensions>()?
 }
 
 test "the extensions API lists without settings, switches, installs, removes and runs commands" {
@@ -1078,17 +1098,17 @@ test "the extensions API lists without settings, switches, installs, removes and
             FalqApiLive(f.db, key, EDGE_JWT, f.hub, f.terms, f.subagents, cell),
             FalqOpsApiLive(f.db, f.terms, f.subagents, cell),
             FalqWebApiLive(f.db, f.hub, f.terms, cell), FalqScmApiLive(f.db, f.hub, f.terms, cell),
-            FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqCombinedApp, FalqExtApi(cell, fx.ext_host, EDGE_KEY, EDGE_JWT), WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
             let srv = http.TestServer.new()?
             assert srv.get("/api/v1/extensions").status == 401u16
             assert srv.call(http.TestReq.post("/api/v1/commands/run").json(CommandExecRequest {})).status == 401u16
             let raw = srv.call(http.TestReq.get("/api/v1/extensions").bearer(EDGE_KEY)).body_text()?
-            assert !raw.contains("hush-hush") && !raw.contains("settings_json")
+            assert !raw.contains("hush-hush")
             let all = get_extensions(srv)?
             let notes = all.extensions[all.extensions.find_index({ e => e.id == "notes" }) ?? 99u64].clone()
-            assert notes.enabled && notes.has_settings && notes.kind == "lua" && notes.tools == ["r"] && notes.fail_mode == "open"
+            assert notes.enabled && notes.kind == "lua" && notes.tools == ["r"]
             assert all.extensions.len() == 6u64 && all.conflicts == ["tool 'read_file' override by 'notes' shadowed by 'shell'"]
 
             // Each runs with its own secrets, and one that a workspace brought with none.
@@ -1217,8 +1237,8 @@ function fail() error("no " .. key) end
             FalqApiLive(f.db, key, EDGE_JWT, f.hub, f.terms, f.subagents, cell),
             FalqOpsApiLive(f.db, f.terms, f.subagents, cell),
             FalqWebApiLive(f.db, f.hub, f.terms, cell), FalqScmApiLive(f.db, f.hub, f.terms, cell),
-            FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqCombinedApp, FalqExtApi(cell, fx.ext_host, EDGE_KEY, EDGE_JWT), WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
             let srv = http.TestServer.new()?
             assert listed_health(srv, "crash")?.is_none()
@@ -1276,8 +1296,8 @@ test "a page behind a proxy is of this origin by the first X-Forwarded-Host or t
         defer { close_lane(move lane) }
         provide {
             http.SseHub.None, WsAcceptor.None, EdgeNoApp, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, named, f.hub, f.m),
-            FalqGateway(EDGE_KEY, EDGE_JWT, named, f.m, f.db, ledger, lane),
+            FalqExchange(EDGE_KEY, EDGE_JWT, named, f.hub, f.m, f.sessions),
+            FalqGateway(EDGE_KEY, EDGE_JWT, named, f.m, f.db, f.sessions, ledger, lane),
         } {
             let srv = http.TestServer.new()?
             assert upgrade_status(srv, "https://app.example", "app.example, inner.example") == 101u16

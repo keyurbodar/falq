@@ -42,7 +42,6 @@ pub struct VcsStatusEvent {
     pub cwd: str
     @std.Json(flatten: true)
     pub status: store.GitRichStatus
-    pub refs_revision: str = ""
     /// The pull request of the branch, as far as it is known.
     @std.Json(omit_empty: true)
     pub pr: Option<GitPrWire> = .None
@@ -96,28 +95,21 @@ pub fn vcs_watch_targets(project_cwd: str) -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
-/// What a client is told of a repository.
-priv struct VcsReading {
-    pub status: store.GitRichStatus
-    pub refs_revision: str
-}
-
 /// The state of the repository holding `cwd`, read without a subprocess; `.None` when there is none or it is unreadable.
-priv fn read_vcs(cwd: str) -> Option<VcsReading> needs { std.sys.Fs } {
-    let status = store.git_rich_status(cwd)
+priv fn read_vcs(cache: store.GitStatusCache, cwd: str) -> Option<store.GitRichStatus> needs { std.sys.Fs } {
+    let status = cache.rich_status(cwd)
     // Without a digest the files could not be read, as when one vanished meanwhile.
     if !status.is_repo || (status.branch.is_empty() && !status.detached) || status.files_digest.is_empty() { return .None }
-    .Some(VcsReading { status: status, refs_revision: refs_revision(cwd) })
+    .Some(status)
 }
 
-priv fn fingerprint_of(r: VcsReading) -> str {
-    let s = r.status
-    "${s.branch}|${s.head_oid}|${s.files_digest}|${s.upstream_ref}|${s.ahead}|${s.behind}|${s.operation_state}|${s.stash_count}|${r.refs_revision}"
+priv fn fingerprint_of(s: store.GitRichStatus) -> str {
+    "${s.branch}|${s.head_oid}|${s.files_digest}|${s.upstream_ref}|${s.ahead}|${s.behind}|${s.operation_state}|${s.stash_count}|${s.refs_revision}"
 }
 
 /// Names everything about the repository holding `cwd` that clients show; `.None` when there is none or it is unreadable.
-pub fn vcs_status_fingerprint(cwd: str) -> Option<str> needs { std.sys.Fs } {
-    if read_vcs(cwd) is .Some(r) { .Some(fingerprint_of(r)) } else { .None }
+pub fn vcs_status_fingerprint(cache: store.GitStatusCache, cwd: str) -> Option<str> needs { std.sys.Fs } {
+    if read_vcs(cache, cwd) is .Some(r) { .Some(fingerprint_of(r)) } else { .None }
 }
 
 priv struct VcsAttachment {
@@ -180,9 +172,9 @@ priv fn note_git_event(mut r: VcsRoot, ev: watch.Event) {
 }
 
 /// Scans the status, and answers an event when it differs from the one clients know.
-priv fn scan_vcs_root(mut r: VcsRoot) -> Option<VcsStatusEvent> needs { std.sys.Fs, std.sys.Clock } {
+priv fn scan_vcs_root(cache: store.GitStatusCache, mut r: VcsRoot) -> Option<VcsStatusEvent> needs { std.sys.Fs, std.sys.Clock } {
     let started = std.sys.Clock.now()
-    let found = read_vcs(r.cwd)
+    let found = read_vcs(cache, r.cwd)
     let ended = std.sys.Clock.now()
     r.next_scan_ns = ended.saturating_add(std.num.max<u64>(VCS_MIN_INTERVAL_NS, ended.saturating_sub(started).saturating_mul(VCS_COST_FACTOR)))
     // A file may vanish in the middle of a scan. That is not the end of the repository.
@@ -199,15 +191,13 @@ priv fn scan_vcs_root(mut r: VcsRoot) -> Option<VcsStatusEvent> needs { std.sys.
     }
     r.last = now
     let ev = VcsStatusEvent { project_id: r.project_id.clone(), cwd: r.cwd.clone(), status: store.GitRichStatus {} }
-    if move found is .Some(s) {
-        ev.status = s.status
-        ev.refs_revision = s.refs_revision
-    }
+    if move found is .Some(s) { ev.status = s }
     .Some(ev)
 }
 
 /// Watches the git metadata of workspaces, and the files of those that the watcher of projects does not cover.
 priv linear struct VcsWatch {
+    priv cache: store.GitStatusCache
     /// `.None` once it fails or when the system has no watcher left; changes to workspace files still cause scans.
     priv watcher: Option<watch.Watch>
     /// The files of worktrees.
@@ -227,8 +217,9 @@ priv fn open_watch(move ignore: Vec<str>, coalesce_ms: u64) -> Option<watch.Watc
     }
 }
 
-priv fn VcsWatch.open() -> VcsWatch needs { std.sys.Fs } {
+priv fn VcsWatch.open(cache: store.GitStatusCache) -> VcsWatch needs { std.sys.Fs } {
     VcsWatch {
+        cache: cache.share(),
         watcher: open_watch(vcs_watch_ignores(), VCS_COALESCE_MS),
         trees: open_watch(watch_noise_dirs(), VCS_COALESCE_MS),
         attached: [],
@@ -240,7 +231,8 @@ priv fn VcsWatch.open() -> VcsWatch needs { std.sys.Fs } {
 }
 
 priv fn VcsWatch.close(move v: VcsWatch) needs { std.sys.Fs } {
-    let VcsWatch { watcher, trees, .. } = move v
+    let VcsWatch { cache, watcher, trees, .. } = move v
+    store.GitStatusCache.close(move cache)
     if move watcher is .Some(w) {
         w.close()
     }
@@ -286,7 +278,7 @@ priv fn VcsWatch.add(mut v: VcsWatch, cwd: str, project_id: str) needs { std.sys
     let at = v.roots.len() - 1u64
     // Watched first, so that no change falls between.
     v.attach_targets(at)
-    v.roots[at].last = vcs_status_fingerprint(cwd) ?? ""
+    v.roots[at].last = vcs_status_fingerprint(v.cache, cwd) ?? ""
     v.roots[at].dirty = false
 }
 
@@ -403,7 +395,7 @@ priv fn VcsWatch.scan_due(mut v: VcsWatch) -> Vec<VcsStatusEvent> needs { std.sy
         if now.saturating_sub(started) >= VCS_TICK_BUDGET_NS {
             break
         }
-        if r.dirty && now >= r.next_scan_ns && scan_vcs_root(mut r) is .Some(ev) {
+        if r.dirty && now >= r.next_scan_ns && scan_vcs_root(v.cache, mut r) is .Some(ev) {
             out.push(ev)
         }
     }
@@ -430,9 +422,12 @@ priv fn project_of_dir(dir: str, projects: [(str, str)]) -> str needs { std.sys.
 
 /// The directories to follow, each with its project: those of projects first, whose number is the second result, then
 /// the worktrees and own folders of recent threads.
-priv fn vcs_workspaces(db: std.sync.Shared<std.sync.Mutex<store.Store>>, fallback_dir: str) -> (Vec<(str, str)>, u64) needs { std.sys.Fs } {
-    let (rows, threads) = std.sync.Shared.with_mutex<store.Store, (Vec<store.ProjectRow>, Vec<store.ThreadRow>)>(db) { mut s =>
-        (s.list_projects() ?? [], s.list_threads(VCS_THREADS) ?? [])
+priv fn vcs_workspaces(fx: FalqRuntime, fallback_dir: str) -> (Vec<(str, str)>, u64) needs { std.sys.Fs } {
+    let rows = projects_of(fx.db, fx.readers)
+    let threads = if fx.readers is .Some(rp) && (try rp.list_threads(VCS_THREADS)) is .Ok(found) {
+        found
+    } else {
+        std.sync.Shared.with_mutex<store.Store, Vec<store.ThreadRow>>(fx.db) { mut s => s.list_threads(VCS_THREADS) ?? [] }
     }
     let out: Vec<(str, str)> = []
     if !fallback_dir.is_empty() { out.push((fallback_dir.clone(), "default")) }
@@ -453,13 +448,13 @@ priv fn vcs_workspaces(db: std.sync.Shared<std.sync.Mutex<store.Store>>, fallbac
 }
 
 /// Tells everybody the new state of a workspace.
-priv fn publish_vcs_status(db: std.sync.Shared<std.sync.Mutex<store.Store>>, hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>, scm: std.sync.Shared<std.sync.Mutex<ScmState>>, ev: VcsStatusEvent) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+priv fn publish_vcs_status(fx: FalqRuntime, ev: VcsStatusEvent) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let out = ev.clone()
-    out.pr = known_branch_pr(db, ev.cwd, ev.status)
-    want_branch_pr(db, scm, ev.cwd, ev.status)
+    out.pr = known_branch_pr(fx.db, fx.readers, ev.cwd, ev.status)
+    want_branch_pr(fx.db, fx.readers, fx.scm, ev.cwd, ev.status)
     let payload = std.json.encode(out)
-    if !ev.project_id.is_empty() { agent.publish_live(hub, "workspace:${ev.project_id}", ev.r#type, payload) }
-    agent.publish_live(hub, agent.APP_EVENTS_TOPIC, ev.r#type, payload)
+    if !ev.project_id.is_empty() { agent.publish_live(fx.hub, "workspace:${ev.project_id}", ev.r#type, payload) }
+    agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, ev.r#type, payload)
 }
 
 /// Has the git watcher look for new workspaces now and not at its next round.
@@ -468,13 +463,11 @@ priv fn note_new_workspace(fx: FalqRuntime) {
 }
 
 /// Follows the git state of every project, of `fallback_dir` and of the worktrees that threads work in, until `stop` is
-/// set. A workspace whose state differs from before gets `vcs_status_changed`. `scm` says which files other watchers saw
+/// set. A workspace whose state differs from before gets `vcs_status_changed`. `fx.scm` says which files other watchers saw
 /// change. `ready` is set once the first watches are attached.
 pub fn run_vcs_watch(
-    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    fx: FalqRuntime,
     fallback_dir: str,
-    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
-    scm: std.sync.Shared<std.sync.Mutex<ScmState>>,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
     move ready: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None,
 ) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, http.SseHub, agent.LiveFanout } {
@@ -483,18 +476,18 @@ pub fn run_vcs_watch(
             std.sync.Shared.release_atomic<bool>(move r)
         }
     }
-    let v = VcsWatch.open()
+    let v = VcsWatch.open(fx.git_status)
     defer { VcsWatch.close(move v) }
     let next_sync_ns: u64 = 0u64
     let is_first = true
     while !is_stopped(stop) {
-        let (edited, with_pr, has_new) = std.sync.Shared.with_mutex<ScmState, (Vec<str>, Vec<str>, bool)>(scm) { mut st =>
+        let (edited, with_pr, has_new) = std.sync.Shared.with_mutex<ScmState, (Vec<str>, Vec<str>, bool)>(fx.scm) { mut st =>
             let has_new = st.has_new_workspace
             st.has_new_workspace = false
             (std.mem.replace<Vec<str>>(mut st.edited_dirs, []), std.mem.replace<Vec<str>>(mut st.pr_dirs, []), has_new)
         }
         if has_new || std.sys.Clock.now() >= next_sync_ns {
-            let (wanted, projects) = vcs_workspaces(db_ref, fallback_dir)
+            let (wanted, projects) = vcs_workspaces(fx, fallback_dir)
             v.sync(wanted.view_of(), projects)
             next_sync_ns = std.sys.Clock.now() + VCS_RESYNC_NS
         }
@@ -504,9 +497,9 @@ pub fn run_vcs_watch(
         is_first = false
         for dir in edited { v.on_file_change(dir) }
         for dir in with_pr { v.tell_again(dir) }
-        for ev in v.scan_due() { publish_vcs_status(db_ref, hub, scm, ev) }
+        for ev in v.scan_due() { publish_vcs_status(fx, ev) }
         let wait = v.wait_ms()
         v.pump(wait)
-        for ev in v.scan_due() { publish_vcs_status(db_ref, hub, scm, ev) }
+        for ev in v.scan_due() { publish_vcs_status(fx, ev) }
     }
 }

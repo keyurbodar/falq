@@ -14,7 +14,7 @@ priv const MAX_INDEX_BYTES: u64 = 4_194_304u64
 /// The largest file served at all; a reply is held in memory while it is sent.
 priv const MAX_WEB_FILE_BYTES: u64 = 67_108_864u64
 /// Larger files are read from disk each time.
-priv const MAX_CACHED_FILE_BYTES: u64 = 524_288u64
+priv const MAX_CACHED_FILE_BYTES: u64 = 2_097_152u64
 priv const WEB_CACHE_BYTES: u64 = 33_554_432u64
 priv const WEB_CACHE_SHARDS: u64 = 8u64
 /// What an entry costs beyond its body, so that many tiny ones are bounded too.
@@ -24,6 +24,12 @@ priv const WEB_REVALIDATE_NS: u64 = 5_000_000_000u64
 
 priv const CACHE_IMMUTABLE: str = "public, max-age=31536000, immutable"
 priv const CACHE_BRIEF: str = "public, max-age=300"
+/// For what must show a new build at the next load.
+priv const CACHE_CHECKED: str = "no-cache"
+/// The script that keeps the app on a device. Browsers must notice a new one.
+priv const WEB_WORKER: str = "sw.js"
+/// The chunk of the app, which the entry of the page loads as soon as it runs.
+priv const WEB_APP_CHUNK: str = "src/main.tsx"
 
 @derive(Copy, Eq)
 priv enum WebEncoding {
@@ -53,6 +59,24 @@ priv fn WebEncoding.token(e: WebEncoding) -> str {
 priv enum WebEntry {
     Missing
     File { etag: str, modified: std.time.Timestamp, body: Vec<u8> }
+}
+
+/// `index.html` in one encoding.
+priv struct WebPage {
+    /// Names the file it was read from.
+    pub stamp: str
+    pub etag: str
+    pub body: Vec<u8>
+}
+
+/// The page as last read.
+priv struct WebIndex {
+    /// Names the manifest that `links` was made from.
+    pub stamp: str = ""
+    /// The `Link` header that has browsers fetch the first chunks before they read the page; "" for none.
+    pub links: str = ""
+    /// By `Content-Encoding`.
+    pub pages: Map<str, WebPage> = Map.new()
 }
 
 /// The path of a request, decoded and safe to join to a directory.
@@ -97,6 +121,7 @@ pub struct WebStatic {
     priv hashed: Set<str>
     /// Keyed by encoding and path.
     priv files: std.sync.Shared<cache.ShardedCache<str, WebEntry>>
+    priv index: std.sync.Shared<std.sync.Mutex<WebIndex>>
     /// Why the web app is not served as asked; "" when there is nothing to say.
     pub problem: str = ""
 }
@@ -120,6 +145,33 @@ priv fn manifest_assets(text: str) -> Set<str> fails { std.json.Bad } {
     out
 }
 
+/// The `Link` header for the scripts and styles of the entry of the page and of [[WEB_APP_CHUNK]].
+priv fn boot_links(manifest: str) -> str fails { std.json.Bad } {
+    let scripts: Vec<str> = []
+    let styles: Vec<str> = []
+    let chunks = std.json.Cursor.new(std.bytes.of_str(manifest).view_of())
+    while chunks.next_field()? is .Some(chunk) {
+        if !std.bytes.eq(chunk.key_raw, WEB_INDEX) && !std.bytes.eq(chunk.key_raw, WEB_APP_CHUNK) { continue }
+        if chunk.value.opt_str("file")? is .Some(file) && file.starts_with("assets/") && file.ends_with(".js") && !scripts.contains(file) { scripts.push(file) }
+        let .Some(list) = chunk.value.opt_field("css")? else { continue }
+        while list.next_elem()? is .Some(item) {
+            let file = item.as_str()?
+            if file.starts_with("assets/") && !styles.contains(file) { styles.push(file) }
+        }
+    }
+    let out = ["<${encoded_path(s)}>; rel=modulepreload; crossorigin" for s in scripts]
+    // The page asks for its styles with CORS too, and would fetch them again if this did not.
+    out.append_move(["<${encoded_path(s)}>; rel=preload; as=style; crossorigin" for s in styles])
+    std.text.join(out, ", ")
+}
+
+/// The manifest of the build at `root`; `.None` without one.
+priv fn read_manifest(root: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path = "${root}/${WEB_MANIFEST}"
+    if !(std.sys.Fs.exists(path) ?? false) { return .None }
+    .Some(std.sys.Fs.read_regular_bounded(path, MAX_MANIFEST_BYTES)?.to_str()?)
+}
+
 /// The canonical path of `dir` when it holds a web app.
 priv fn web_root(dir: str) -> Option<str> needs { std.sys.Fs } {
     let root = std.sys.Fs.resolve(dir) ?? return .None
@@ -132,20 +184,20 @@ pub fn WebStatic.open(dir: str) -> WebStatic needs { std.sys.Fs } fails { std.sy
         .Ok(c) => move c
         .Err(_) => fail std.sys.IoError { kind: .Invalid, path: "web cache" }
     }
-    let out = WebStatic { root: "", hashed: Set.new(), files: std.sync.Shared.new<cache.ShardedCache<str, WebEntry>>(move made) }
+    let out = WebStatic { root: "", hashed: Set.new(), files: std.sync.Shared.new<cache.ShardedCache<str, WebEntry>>(move made), index: std.sync.Shared.new_mutex<WebIndex>(WebIndex {}) }
     if dir.is_empty() { return out }
     let .Some(root) = web_root(dir) else {
         out.problem = "no ${WEB_INDEX} in '${dir}'; the web app is not served"
         return out
     }
-    let manifest = "${root}/${WEB_MANIFEST}"
-    if std.sys.Fs.exists(manifest) ?? false {
-        try {
-            out.hashed = manifest_assets(std.sys.Fs.read_regular_bounded(manifest, MAX_MANIFEST_BYTES)?.to_str()?)?
-        } catch {
-            std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
-                out.problem = "cannot read ${manifest}; browsers will ask for its assets again after 5 minutes"
-            }
+    try {
+        if read_manifest(root)? is .Some(text) {
+            out.hashed = manifest_assets(text)?
+            let _ = boot_links(text)?
+        }
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
+            out.problem = "cannot read ${root}/${WEB_MANIFEST}; browsers will ask for its assets again after 5 minutes"
         }
     }
     out.root = root
@@ -153,7 +205,8 @@ pub fn WebStatic.open(dir: str) -> WebStatic needs { std.sys.Fs } fails { std.sy
 }
 
 pub fn WebStatic.close(move w: WebStatic) {
-    let WebStatic { files, .. } = move w
+    let WebStatic { files, index, .. } = move w
+    std.sync.Shared.release_mutex<WebIndex>(move index)
     std.sync.Shared.release_with<cache.ShardedCache<str, WebEntry>>(move files) { move c => c.close() }
 }
 
@@ -167,6 +220,9 @@ priv fn web_file(root: str, rel: str) -> Option<(str, std.sys.Stat)> needs { std
     let st = std.sys.Fs.stat(real) ?? return .None
     if st.kind is .File { .Some((real, st)) } else { .None }
 }
+
+/// Names a file as it is now.
+priv fn file_stamp(st: std.sys.Stat) -> str { "${st.dev}|${st.inode}|${st.len}|${st.modified.ns}|${st.changed.ns}" }
 
 /// The weak validator of a file, which differs between its encodings even when their sizes and times agree.
 priv fn web_etag(st: std.sys.Stat, enc: WebEncoding) -> str {
@@ -194,7 +250,7 @@ priv fn web_encodings(req: http.Request) -> Vec<WebEncoding> {
 /// Adds what every reply for `rel` in encoding `enc` says, whatever its status.
 priv fn WebStatic.describe(w: WebStatic, move res: http.Response, rel: str, enc: WebEncoding, etag: str) -> http.Response {
     let out = res
-        .with_header("Cache-Control", if w.hashed.contains(rel) { CACHE_IMMUTABLE } else { CACHE_BRIEF })
+        .with_header("Cache-Control", if w.hashed.contains(rel) { CACHE_IMMUTABLE } else if rel == WEB_WORKER { CACHE_CHECKED } else { CACHE_BRIEF })
         .with_header("ETag", etag)
         .with_header("Vary", "Accept-Encoding")
         .with_header("X-Content-Type-Options", "nosniff")
@@ -317,11 +373,50 @@ priv fn WebStatic.asset_reply(w: WebStatic, req: http.Request, rel: str, now_ns:
     .None
 }
 
-/// The page itself, read anew each time and validated by its content alone, so that a new build shows at the next load.
+/// The page in encoding `enc`, from memory while its file stays the same; `.None` when there is none of this build.
+priv fn WebStatic.index_page(w: WebStatic, enc: WebEncoding, page: (str, std.sys.Stat)) -> Option<WebPage> needs { std.sys.Fs } {
+    let (real, st) = if enc == .Identity { page.clone() } else { web_file(w.root, "${WEB_INDEX}${enc.suffix()}")? }
+    // One left behind by an older build has the older page in it.
+    if st.modified.ns < page.1.modified.ns { return .None }
+    let stamp = file_stamp(st)
+    let token = enc.token()
+    let known = std.sync.Shared.with_mutex<WebIndex, Option<WebPage>>(w.index) { mut held => held.pages.get_cloned(token) }
+    if known is .Some(p) && p.stamp == stamp { return .Some(p) }
+    let body = (std.sys.Fs.read_regular_bounded_nofollow(real, MAX_INDEX_BYTES) ?? return .None).into_vec()
+    let suffix = if enc == .Identity { "" } else { "-${token}" }
+    let made = WebPage { stamp: stamp, etag: "\"${store.sha256_hex(body.view_of())}${suffix}\"", body: body }
+    std.sync.Shared.with_mutex<WebIndex, ()>(w.index) { mut held => held.pages.insert(token.clone(), made.clone()) }
+    .Some(made)
+}
+
+/// The `Link` header of the page, made again when a new build brings another manifest; "" without a readable one.
+priv fn WebStatic.index_links(w: WebStatic) -> str needs { std.sys.Fs } {
+    let .Some((_, st)) = web_file(w.root, WEB_MANIFEST) else { return "" }
+    let stamp = file_stamp(st)
+    let known = std.sync.Shared.with_mutex<WebIndex, Option<str>>(w.index) { mut held => if held.stamp == stamp { .Some(held.links.clone()) } else { .None } }
+    if known is .Some(links) { return links }
+    let text = (read_manifest(w.root) ?? .None) ?? return ""
+    let links = boot_links(text) ?? return ""
+    std.sync.Shared.with_mutex<WebIndex, ()>(w.index) { mut held =>
+        held.stamp = stamp.clone()
+        held.links = links.clone()
+    }
+    links
+}
+
+/// The page itself, in the best encoding `req` accepts. Its file is looked at each time and it is validated by its content
+/// alone, so that a new build shows at the next load.
 priv fn WebStatic.index_reply(w: WebStatic, req: http.Request) -> http.Response needs { std.sys.Fs } {
-    let .Some((real, _)) = web_file(w.root, WEB_INDEX) else { return http.Response.status(404u16) }
-    let page = std.sys.Fs.read_regular_bounded_nofollow(real, MAX_INDEX_BYTES) ?? return http.Response.status(500u16)
-    let etag = "\"${store.sha256_hex(page.view_of())}\""
+    let .Some(plain) = web_file(w.root, WEB_INDEX) else { return http.Response.status(404u16) }
+    let best: Option<(WebEncoding, WebPage)> = .None
+    for enc in web_encodings(req) {
+        if w.index_page(enc, plain) is .Some(p) {
+            best = .Some((enc, p))
+            break
+        }
+    }
+    let .Some((enc, page)) = best else { return http.Response.status(500u16) }
+    let etag = page.etag.clone()
     let res = match http.check_conditions(req.wire(), req.rx.view_of(), .None, .Some(etag.clone())) {
         .NotModified => http.Response.empty(304u16)
         .PreconditionFailed => return http.Response.status(412u16)
@@ -329,12 +424,18 @@ priv fn WebStatic.index_reply(w: WebStatic, req: http.Request) -> http.Response 
             status: 200u16,
             content_type: "text/html; charset=utf-8",
             headers: "",
-            body: if req.method() == .Head { sized_empty(page.len()) } else { .Bytes(page.into_vec()) },
+            body: if req.method() == .Head { sized_empty(page.body.len()) } else { .Bytes(page.body) },
         }
+    }
+    if res.status == 200u16 {
+        if enc != .Identity { res = res.with_header("Content-Encoding", enc.token()) }
+        let links = w.index_links()
+        if !links.is_empty() { res = res.with_header("Link", links) }
     }
     res
         .with_header("ETag", etag)
-        .with_header("Cache-Control", "no-cache")
+        .with_header("Vary", "Accept-Encoding")
+        .with_header("Cache-Control", CACHE_CHECKED)
         .with_header("Content-Security-Policy", "frame-ancestors 'none'")
         .with_header("X-Frame-Options", "DENY")
         .with_header("X-Content-Type-Options", "nosniff")

@@ -65,65 +65,10 @@ priv fn cell_text(v: bsqlite.OwnedVal) -> str {
     if v is .Text(raw) { std.text.from_utf8_lossy(raw.view_of()) } else { "" }
 }
 
-priv fn cell_int(v: bsqlite.OwnedVal) -> i64 {
-    if v is .Int(n) { n } else { 0i64 }
-}
-
 // ---- bootstrap ----
 
-priv const THREAD_LINEAGE_COLUMNS: str = "id, title, cwd, model, harness, machine_id, interaction_mode, runtime_mode, status, brief, provider_session_ids_json, created_at, updated_at, pinned, archived, settled, snoozed_until_ms, unread, tags_json, last_visited_at_ms, last_run_id, last_run_status, last_run_requested_at_ms, last_run_completed_at_ms, last_run_error, has_proposed_plan, parent_thread_id, root_thread_id, relationship, is_side_chat, forked_from_turn_id, cohort_id, workspace_strategy, worktree_path, worktree_branch"
-
-priv fn decode_thread_lineage(vals: [bsqlite.OwnedVal]) -> BootstrapThread {
-    BootstrapThread {
-        thread: store.ThreadRow {
-            id: cell_text(vals[0]),
-            title: cell_text(vals[1]),
-            cwd: cell_text(vals[2]),
-            model: cell_text(vals[3]),
-            harness: cell_text(vals[4]),
-            machine_id: cell_text(vals[5]),
-            interaction_mode: cell_text(vals[6]),
-            runtime_mode: cell_text(vals[7]),
-            status: cell_text(vals[8]),
-            brief: cell_text(vals[9]),
-            provider_session_ids_json: cell_text(vals[10]),
-            created_at: cell_int(vals[11]),
-            updated_at: cell_int(vals[12]),
-            pinned: cell_int(vals[13]) != 0i64,
-            archived: cell_int(vals[14]) != 0i64,
-            settled: cell_int(vals[15]) != 0i64,
-            snoozed_until_ms: cell_int(vals[16]),
-            unread: cell_int(vals[17]) != 0i64,
-            tags_json: cell_text(vals[18]),
-            last_visited_at_ms: cell_int(vals[19]),
-            last_run_id: cell_text(vals[20]),
-            last_run_status: cell_text(vals[21]),
-            last_run_requested_at_ms: cell_int(vals[22]),
-            last_run_completed_at_ms: cell_int(vals[23]),
-            last_run_error: cell_text(vals[24]),
-            has_proposed_plan: cell_int(vals[25]) != 0i64,
-        },
-        lineage: store.ThreadLineage {
-            thread_id: cell_text(vals[0]),
-            parent_thread_id: cell_text(vals[26]),
-            root_thread_id: cell_text(vals[27]),
-            relationship: cell_text(vals[28]),
-            is_side_chat: cell_int(vals[29]) != 0i64,
-            forked_from_turn_id: cell_text(vals[30]),
-            cohort_id: cell_text(vals[31]),
-            workspace_strategy: cell_text(vals[32]),
-            worktree_path: cell_text(vals[33]),
-            worktree_branch: cell_text(vals[34]),
-        },
-    }
-}
-
-/// The latest `limit` threads a thread list shows, or with `children` the latest subagents and side chats instead.
-priv fn list_threads_with_lineage(mut db: bsqlite.Database, children: bool, limit: i64) -> Vec<BootstrapThread> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let which = if children { "(relationship = 'subagent' OR is_side_chat = 1)" } else { "relationship != 'subagent' AND is_side_chat = 0" }
-    let params: Vec<bsqlite.OwnedVal> = [.Int(limit)]
-    let rs = db.query_params("SELECT ${THREAD_LINEAGE_COLUMNS} FROM threads INDEXED BY idx_threads_updated WHERE ${which} ORDER BY updated_at DESC LIMIT ?", params.view_of())?
-    [decode_thread_lineage(r.vals.view_of()) for r in rs.rows]
+priv fn with_lineage(rows: Vec<(store.ThreadRow, Option<store.ThreadLineage>)>) -> Vec<BootstrapThread> {
+    [BootstrapThread { thread: thread.clone(), lineage: lineage.clone() ?? store.ThreadLineage { thread_id: thread.id.clone() } } for (thread, lineage) in rows]
 }
 
 // ---- snapshot ----
@@ -161,10 +106,37 @@ priv fn list_completed_turns(mut db: bsqlite.Database, thread_id: str, limit: i6
     [cell_text(r.vals[0]) for r in rs.rows]
 }
 
-/// Everything of a snapshot that is in the store, as of one moment, and the turns to summarize.
+/// [[read_snapshot]] as of one moment, without the writer when the database is a file.
+priv fn load_snapshot(fx: FalqRuntime, id: str, tail: i64, before_seq: i64) -> (ThreadSnapshotReply, Vec<str>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if fx.snapshot_db is .Some(db) {
+        // An old thread has events but no items until the writer makes them.
+        let is_ready = before_seq > 0i64 || std.sync.Shared.with_mutex<store.Store, bool>(db) { mut s => (try is_backfilled(mut s, id)) == .Ok(true) }
+        if !is_ready { std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s => try backfill_timeline(mut s, id) }? }
+        let read = std.sync.Shared.with_mutex<store.Store, Result<(ThreadSnapshotReply, Vec<str>), bsqlite.Error>>(db) { mut s =>
+            if (try s.db.exec("BEGIN")) is .Err(e) { return .Err(e) }
+            let found = try read_snapshot(mut s, id, tail, before_seq)
+            let _ = (try s.db.exec("COMMIT")).is_ok()
+            found
+        }
+        if read is .Ok(found) { return found }
+    }
+    std.sync.Shared.with_mutex<store.Store, Result<(ThreadSnapshotReply, Vec<str>), bsqlite.Error>>(fx.db) { mut s =>
+        try {
+            if before_seq <= 0i64 { backfill_timeline(mut s, id)? }
+            .Ok(read_snapshot(mut s, id, tail, before_seq)?)
+        } catch { e => .Err(e) }
+    }?
+}
+
+/// Whether the timeline of a thread holds what was said in it before there were timelines.
+priv fn is_backfilled(mut s: store.Store, id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !s.list_turn_items_tail(id, 1i64)?.items.is_empty() { return true }
+    let (events, _) = s.list_events_after_seq(id, 0i64, 1i64)?
+    events.is_empty()
+}
+
+/// Everything of a snapshot that is in the store, and the turns to summarize.
 priv fn read_snapshot(mut s: store.Store, id: str, tail: i64, before_seq: i64) -> (ThreadSnapshotReply, Vec<str>) needs { std.sys.Fs } fails { bsqlite.Error } {
-    // Does nothing once the thread has items.
-    if before_seq <= 0i64 { backfill_timeline(mut s, id)? }
     let (items, more) = list_items_before(mut s, id, before_seq, tail)?
     if before_seq > 0i64 {
         // An older page. Everything around the items came with the first one.
@@ -224,14 +196,13 @@ priv fn span_stat(name: str, before: str, after: Option<str>) -> store.GitFileSt
 }
 
 /// What a completed turn changed, from the checkpoints of its worktree, or without those from the ones of single files.
-/// `cache` keeps the former, which never change, by turn.
-priv fn summarize_turn(fx: FalqRuntime, cache: std.sync.Shared<std.sync.Mutex<Map<str, TurnFilesSummary>>>, turn_id: str) -> TurnFilesSummary needs { std.sys.Fs, std.sys.Process } {
+/// `cache` keeps the former, which never change, by turn. `row` is the checkpoint of its worktree, if it has one.
+priv fn summarize_turn(fx: FalqRuntime, cache: std.sync.Shared<std.sync.Mutex<Map<str, TurnFilesSummary>>>, turn_id: str, row: Option<store.VcsCheckpointRow>) -> TurnFilesSummary needs { std.sys.Fs, std.sys.Process } {
     let known = std.sync.Shared.with_mutex<Map<str, TurnFilesSummary>, Option<TurnFilesSummary>>(cache) { mut c => c.get_cloned(turn_id) }
     if known is .Some(found) {
         return found
     }
     let unknown = TurnFilesSummary { turn_id: turn_id.clone(), ok: false }
-    let row = std.sync.Shared.with_mutex<store.Store, Option<store.VcsCheckpointRow>>(fx.db) { mut s => s.get_vcs_checkpoint_by_turn(turn_id) ?? .None }
     if row is .Some(cp) {
         let repo = checkpoint_repo(cp)
         if repo.is_empty() || cp.post_ref.is_empty() {
@@ -257,18 +228,26 @@ priv fn summarize_turn(fx: FalqRuntime, cache: std.sync.Shared<std.sync.Mutex<Ma
     TurnFilesSummary { turn_id: turn_id.clone(), ok: true, files: files }
 }
 
+/// The checkpoints of the worktrees of `turns`, by turn.
+priv fn worktree_checkpoints(fx: FalqRuntime, turns: [str]) -> Map<str, store.VcsCheckpointRow> needs { std.sys.Fs } {
+    if turns.is_empty() { return Map.new() }
+    if fx.readers is .Some(rp) && (try rp.list_vcs_checkpoints_for_turns(turns)) is .Ok(rows) { return rows }
+    std.sync.Shared.with_mutex<store.Store, Map<str, store.VcsCheckpointRow>>(fx.db) { mut s => s.list_vcs_checkpoints_for_turns(turns) ?? Map.new() }
+}
+
 /// The end of a thread, or `tail` items before `before_seq`, with all a client shows around them.
 priv fn thread_snapshot_of(fx: FalqRuntime, cache: std.sync.Shared<std.sync.Mutex<Map<str, TurnFilesSummary>>>, id: str, tail: i64, before_seq: i64) -> ThreadSnapshotReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, agent.McpTools } fails { bsqlite.Error } {
     let .Some(thread) = load_thread(fx, id) else { return ThreadSnapshotReply {} }
-    let (out, turns) = std.sync.Shared.with_mutex<store.Store, Result<(ThreadSnapshotReply, Vec<str>), bsqlite.Error>>(fx.db) { mut s => try read_snapshot(mut s, id, tail, before_seq) }?
+    let (out, turns) = load_snapshot(fx, id, tail, before_seq)?
     if before_seq > 0i64 { return out }
     out.todos = if fx.readers is .Some(rp) && (try rp.list_todos(id)) is .Ok(rows) {
         rows
     } else {
         std.sync.Shared.with_mutex<store.Store, Result<Vec<store.TodoRow>, bsqlite.Error>>(fx.db) { mut s => try s.list_todos(id) }?
     }
-    out.context_tokens = inspect_thread(fx, thread).total_tokens.to_i64()
-    out.recent_turn_files = [summarize_turn(fx, cache, t) for t in turns]
+    out.context_tokens = context_tokens_of(fx, thread)
+    let checkpoints = worktree_checkpoints(fx, turns.view_of())
+    out.recent_turn_files = [summarize_turn(fx, cache, t, checkpoints.get_cloned(t)) for t in turns]
     out.thread = .Some(thread)
     out
 }

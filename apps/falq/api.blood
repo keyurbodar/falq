@@ -347,16 +347,9 @@ pub shareable service FalqOpsApi {
     @http.post(path: "/api/v1/config/reload", body_plan: .Worker)
     fn reload_config() -> ConfigReloadReply
 
-    @http.get(path: "/api/v1/extensions", body_plan: .Worker)
-    fn list_extensions() -> ExtensionsListReply
-
     /// Switches an extension on or off in the user's `config.toml`.
     @http.post(path: "/api/v1/extensions/{id}/toggle", body_plan: .Worker)
     fn toggle_extension(id: str, body: ExtensionToggleRequest) -> OkReply
-
-    /// Lets the hooks of an extension run again after its breaker opened.
-    @http.post(path: "/api/v1/extensions/{id}/reset", body_plan: .Worker)
-    fn reset_extension_breaker(id: str) -> OkReply
 
     @http.post(path: "/api/v1/extensions/install", body_plan: .Worker)
     fn install_extension(body: ExtensionInstallRequest) -> ExtensionInstallReply
@@ -648,6 +641,9 @@ pub layer FalqApiLive(
     fn mint_machine_token(body: MintTokenRequest) -> MintTokenReply { mint_node_token(jwt_secret, body) }
 
     fn list_routines() -> RoutinesReply {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        if fx.readers is .Some(rp) && (try rp.list_routines()) is .Ok(rows) { return RoutinesReply { routines: rows } }
         let out = std.sync.Shared.with_mutex<store.Store, Vec<store.RoutineRow>>(db_ref) { mut s => s.list_routines() ?? [] }
         RoutinesReply { routines: out }
     }
@@ -1043,7 +1039,11 @@ pub layer FalqOpsApiLive(
     fn list_subagents() -> SubagentsReply {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
-        let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.SubagentRow>>(db_ref) { mut s => s.list_subagents() ?? [] }
+        let rows = if fx.readers is .Some(rp) && (try rp.list_subagents(i64.MAX)) is .Ok(found) {
+            found
+        } else {
+            std.sync.Shared.with_mutex<store.Store, Vec<store.SubagentRow>>(db_ref) { mut s => s.list_subagents() ?? [] }
+        }
         let tasks = [subagent_record(fx, r) for r in rows]
         let stored: Set<str> = Set.new()
         for r in rows { let _ = stored.insert(r.task_id.clone()) }
@@ -1120,9 +1120,13 @@ pub layer FalqOpsApiLive(
     }
 
     fn get_blob(id: str) -> BlobGetReply {
-        let found = std.sync.Shared.with_mutex<store.Store, Option<store.BlobRow>>(db_ref, { mut s =>
-            s.get_blob(id) ?? .None
-        })
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let found = if fx.readers is .Some(rp) && (try rp.get_blob(id)) is .Ok(row) {
+            row
+        } else {
+            std.sync.Shared.with_mutex<store.Store, Option<store.BlobRow>>(db_ref) { mut s => s.get_blob(id) ?? .None }
+        }
         if found is .Some(b) {
             BlobGetReply {
                 found: true,
@@ -1272,17 +1276,6 @@ pub layer FalqOpsApiLive(
         reload_falq_config(fx.config_path, fx.config_shared, fx.hub)
     }
 
-    fn list_extensions() -> ExtensionsListReply {
-        let fx = FalqRuntime.from_cell(cell)
-        defer FalqRuntime.close(move fx)
-        let installed = installed_extensions(fx, "")
-        let enabled = enabled_extensions(installed.view_of(), stored_plugins(fx.db).view_of())
-        ExtensionsListReply {
-            extensions: [extension_view(fx, e) for e in installed],
-            conflicts: agent.apply_extension_tool_overrides(agent.builtin_tool_specs().view_of(), enabled.view_of()).conflicts,
-        }
-    }
-
     fn toggle_extension(id: str, body: ExtensionToggleRequest) -> OkReply {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
@@ -1290,17 +1283,6 @@ pub layer FalqOpsApiLive(
             fx.lua_plugins.reset_breaker(id)
         }
         switch_extension(fx, id, body.enabled)
-    }
-
-    fn reset_extension_breaker(id: str) -> OkReply {
-        let fx = FalqRuntime.from_cell(cell)
-        defer FalqRuntime.close(move fx)
-        // One that ran may belong to a workspace, whose extensions are not listed here.
-        if fx.lua_plugins.health(id).is_none() && extension_state(fx, id).is_none() {
-            return OkReply { ok: false, error: "extension '${id}' not found" }
-        }
-        fx.lua_plugins.reset_breaker(id)
-        OkReply { ok: true }
     }
 
     fn install_extension(body: ExtensionInstallRequest) -> ExtensionInstallReply {
@@ -1344,10 +1326,10 @@ pub layer FalqOpsApiLive(
 
     fn git_status(body: GitDirRequest) -> GitStatusReply {
         let dir = git_dir(if body.cwd.is_empty() { body.dir } else { body.cwd })
-        let reply = describe_git_status(db_ref, dir)
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
-        want_branch_pr(db_ref, fx.scm, dir, reply.status)
+        let reply = describe_git_status(fx, dir)
+        want_branch_pr(fx.db, fx.readers, fx.scm, dir, reply.status)
         reply
     }
 
@@ -1430,33 +1412,6 @@ pub layer FalqOpsApiLive(
 }
 
 // ---- extensions ----
-
-priv fn extension_view(fx: FalqRuntime, e: agent.ExtensionManifest) -> ExtensionView {
-    let health = fx.lua_plugins.health(e.id)
-    ExtensionView {
-        id: e.id.clone(),
-        name: e.name.clone(),
-        version: e.version.clone(),
-        kind: e.kind.clone(),
-        enabled: e.enabled,
-        default_off: e.default_off,
-        fail_mode: e.fail_mode.clone(),
-        source: e.source.clone(),
-        path: e.path.clone(),
-        pack: e.pack.clone(),
-        shadowed_from: e.shadowed_from.clone(),
-        hooks: e.hooks.clone(),
-        tools: [t.name.clone() for t in e.tools],
-        commands: e.commands.clone(),
-        r#requires: e.r#requires.clone(),
-        provides: e.provides.clone(),
-        disable_tools: e.disable_tools.clone(),
-        overrides_tool: e.overrides_tool.clone(),
-        has_settings: e.settings_json != "{}",
-        // A script's error can quote its settings or what it read.
-        health: if health is .Some(h) { .Some(agent.LuaPluginHealth { last_error: redact(fx, h.last_error), ..h.clone() }) } else { .None },
-    }
-}
 
 /// Makes the next turn look for extensions again instead of waiting for the file watcher.
 priv fn forget_extensions(fx: FalqRuntime) {

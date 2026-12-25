@@ -42,7 +42,7 @@ test "bootstrap says where each thread comes from, and where projects and scratc
             FalqOpsApiLive(f.db, f.terms, f.subagents, cell),
             FalqWebApiLive(f.db, f.hub, f.terms, cell), FalqScmApiLive(f.db, f.hub, f.terms, cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
             let srv = http.TestServer.new()?
             for id in ["t", "fork", "sub", "side"] { save_thread(f.db, id, "/repo")? }
@@ -95,7 +95,7 @@ test "a snapshot has the end of a thread and all around it, and pages back witho
             FalqOpsApiLive(f.db, f.terms, f.subagents, cell),
             FalqWebApiLive(f.db, f.hub, f.terms, cell), FalqScmApiLive(f.db, f.hub, f.terms, cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
             let srv = http.TestServer.new()?
             for id in ["t", "other"] { save_thread(f.db, id, root)? }
@@ -190,7 +190,7 @@ test "a snapshot counts the lines of a turn from its worktree checkpoints, and s
             FalqOpsApiLive(f.db, f.terms, f.subagents, cell),
             FalqWebApiLive(f.db, f.hub, f.terms, cell), FalqScmApiLive(f.db, f.hub, f.terms, cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
             let srv = http.TestServer.new()?
             let repo = "${root}/repo"
@@ -246,7 +246,7 @@ test "create-new makes a repository in a new directory only, and the scratch pro
             FalqOpsApiLive(f.db, f.terms, f.subagents, cell),
             FalqWebApiLive(f.db, f.hub, f.terms, cell), FalqScmApiLive(f.db, f.hub, f.terms, cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
             let srv = http.TestServer.new()?
             let path = "/api/v1/projects/create-new"
@@ -322,7 +322,7 @@ test "a clone goes on in the background, becomes a project, and leaves nothing w
             FalqOpsApiLive(f.db, f.terms, f.subagents, cell),
             FalqWebApiLive(f.db, f.hub, f.terms, cell), FalqScmApiLive(f.db, f.hub, f.terms, cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
             let srv = http.TestServer.new()?
             let stop = std.sync.Shared.new_atomic<bool>(false)
@@ -427,7 +427,7 @@ test "a file opens at its line in an editor of the list, which gets it as one ar
             FalqOpsApiLive(f.db, f.terms, f.subagents, cell),
             FalqWebApiLive(f.db, f.hub, f.terms, cell), FalqScmApiLive(f.db, f.hub, f.terms, cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
             let srv = http.TestServer.new()?
             let path = "/api/v1/shell/open-in-editor"
@@ -476,7 +476,7 @@ test "ignored files and metadata are those of the project alone, and nothing out
             FalqOpsApiLive(f.db, f.terms, f.subagents, cell),
             FalqWebApiLive(f.db, f.hub, f.terms, cell), FalqScmApiLive(f.db, f.hub, f.terms, cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
             let srv = http.TestServer.new()?
             let repo = "${root}/repo"

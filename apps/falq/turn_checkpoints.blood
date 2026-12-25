@@ -265,7 +265,7 @@ priv fn undo_turn_worktree(fx: FalqRuntime, turn_id: str) -> Option<UndoReply> n
 }
 
 /// Deletes the refs of a thread that is about to be deleted.
-priv fn drop_thread_checkpoints(fx: FalqRuntime, thread_id: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn drop_thread_checkpoints(fx: FalqRuntime, thread_id: str) needs { std.sys.Fs, std.sys.Process } {
     let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.VcsCheckpointRow>>(fx.db) { mut s => s.list_vcs_checkpoints(thread_id) ?? [] }
     let repos = [checkpoint_repo(r) for r in rows]
     // An undo of every turn leaves no row, but the state from before it.

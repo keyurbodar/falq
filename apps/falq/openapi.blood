@@ -10,6 +10,8 @@ priv fn all_api_endpoints() -> Vec<http.Endpoint> {
     out.append_move([
         http.Endpoint { method: .Post, path: "/api/v1/auth/session", summary: "Exchange a bearer token for an HttpOnly browser session cookie.", status: 200u16 },
         http.Endpoint { method: .Delete, path: "/api/v1/auth/session", summary: "Revoke the browser session cookie.", status: 200u16 },
+        http.Endpoint { method: .Get, path: "/api/v1/extensions", summary: "List extensions with their UI, theme, lifecycle and errors.", status: 200u16 },
+        http.Endpoint { method: .Post, path: "/api/v1/extensions/{id}/reset", summary: "Let an extension run again after its breaker opened or its UI was quarantined.", status: 200u16 },
         http.Endpoint { method: .Post, path: "/api/v1/extensions/apply", summary: "Build enabled UI/theme extensions and broadcast reload.", status: 200u16 },
         http.Endpoint { method: .Post, path: "/api/v1/extensions/{id}/enable", summary: "Enable an extension and broadcast reload.", status: 200u16 },
         http.Endpoint { method: .Post, path: "/api/v1/extensions/{id}/disable", summary: "Disable an extension and broadcast reload.", status: 200u16 },

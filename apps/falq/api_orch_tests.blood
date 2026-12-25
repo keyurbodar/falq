@@ -30,7 +30,7 @@ test "lists hide subagents, families and usage reach across them, and a fork rep
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
             FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
             let srv = http.TestServer.new()?
             save_thread(f.db, "t", "/repo")?
@@ -81,7 +81,7 @@ test "the timeline comes in pages with its open cards, and a blob it names canno
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
             FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
             let srv = http.TestServer.new()?
             save_thread(f.db, "t", "/repo")?
@@ -119,7 +119,7 @@ test "threads, projects and todos announce every change on app:events" {
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
             FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
             let srv = http.TestServer.new()?
             save_thread(f.db, "seed", "/repo")?
@@ -161,7 +161,7 @@ test "git answers for untracked files, commits, ranges and worktrees, and a proj
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
             FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
             let srv = http.TestServer.new()?
             assert srv.call(http.TestReq.post("/api/v1/git/init").json(GitDirRequest { dir: repo.clone() }).bearer(EDGE_KEY)).json<OkReply>()?.ok
@@ -265,7 +265,7 @@ test "the orchestrator MCP route takes the token of a turn and nothing else, and
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
             FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
             let srv = http.TestServer.new()?
             save_thread(f.db, "p", "/repo")?
@@ -302,8 +302,8 @@ test "a configured origin may open a terminal's WebSocket from another host, and
         defer { close_lane(move lane) }
         provide {
             http.SseHub.None, WsAcceptor.None, EdgeNoApp, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, limiter, f.hub, f.m),
-            FalqGateway(EDGE_KEY, EDGE_JWT, limiter, f.m, f.db, ledger, lane),
+            FalqExchange(EDGE_KEY, EDGE_JWT, limiter, f.hub, f.m, f.sessions),
+            FalqGateway(EDGE_KEY, EDGE_JWT, limiter, f.m, f.db, f.sessions, ledger, lane),
         } {
             let srv = http.TestServer.new()?
             assert srv.call(upgrade_to("/ws/terminals/t1", "https://app.example").bearer(EDGE_KEY)).status == 101u16

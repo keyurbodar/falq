@@ -9,6 +9,7 @@ priv struct LiveFixture {
     pub limiter: ClientLimiter
     pub cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>
     pub m: FalqMetrics
+    pub sessions: SessionVerifier
 }
 
 priv fn LiveFixture.open() -> LiveFixture needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
@@ -28,6 +29,7 @@ priv fn LiveFixture.open() -> LiveFixture needs { std.sys.Fs, std.sys.Process, s
     errdefer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
     let fx = FalqRuntime.open(db, hub, subagents, "jwt", 2u64)?
     let cell = fx.to_cell()
+    let sessions = fx.sessions.share()
     FalqRuntime.close(move fx)
     LiveFixture {
         db: move db,
@@ -37,11 +39,13 @@ priv fn LiveFixture.open() -> LiveFixture needs { std.sys.Fs, std.sys.Process, s
         limiter: move limiter,
         cell: move cell,
         m: FalqMetrics.new(),
+        sessions: move sessions,
     }
 }
 
 priv fn LiveFixture.close(move f: LiveFixture) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, pty.PtySys, std.os.Libc } {
-    let LiveFixture { db, hub, terms, subagents, limiter, cell, m } = move f
+    let LiveFixture { db, hub, terms, subagents, limiter, cell, m, sessions } = move f
+    SessionVerifier.close(move sessions)
     FalqRuntime.close_cell(move cell)
     std.sync.Shared.release_mutex_with<store.Store>(move db, { move s => s.close() })
     std.sync.Shared.release_mutex<agent.EventHubState>(move hub)
@@ -104,7 +108,7 @@ test "FalqExchange streams live turns over SSE, resumes from Last-Event-ID, rese
             FalqApi.App,
             WsAcceptor.None,
             http.Exchange.FromApp,
-            FalqExchange("key", "jwt", f.limiter, f.hub, f.m),
+            FalqExchange("key", "jwt", f.limiter, f.hub, f.m, f.sessions),
         } {
             let srv = http.TestServer.new()?
             let closed = http.RequestMeta {}
@@ -178,7 +182,7 @@ test "/ws answers the RFC 6455 handshake, and refuses bad tokens, plain requests
             WsAcceptor.None,
             http.Exchange.FromApp,
         } {
-            provide { FalqExchange("key", "jwt", f.limiter, f.hub, f.m) } {
+            provide { FalqExchange("key", "jwt", f.limiter, f.hub, f.m, f.sessions) } {
                 let srv = http.TestServer.new()?
                 let ok = srv.call(ws_req("key"))
                 assert ok.status == 101u16
@@ -189,7 +193,7 @@ test "/ws answers the RFC 6455 handshake, and refuses bad tokens, plain requests
                 assert srv.call(http.TestReq.get("/api/v1/threads").header("Sec-WebSocket-Protocol", "falq.bearer.key")).status == 401u16
                 assert srv.call(stream_req("/ws")).status == 426u16
             }
-            provide { FalqExchange("", "jwt", f.limiter, f.hub, f.m) } {
+            provide { FalqExchange("", "jwt", f.limiter, f.hub, f.m, f.sessions) } {
                 let srv = http.TestServer.new()?
                 assert srv.call(ws_req("").host("127.0.0.1:4243").header("Origin", "https://evil.example")).status == 403u16
                 assert srv.call(ws_req("").host("127.0.0.1:4243").header("Origin", "http://127.0.0.1:4243")).status == 101u16
@@ -419,7 +423,7 @@ test "/ws serves JSON-RPC, live turns, abort and offset recovery over a loopback
                     FalqApi.App,
                     http.Exchange.FromApp,
                     WsAcceptor.Port(port),
-                    FalqExchange("key", "jwt", f.limiter, f.hub, f.m),
+                    FalqExchange("key", "jwt", f.limiter, f.hub, f.m, f.sessions),
                 } {
                     let ran: Option<()> = try srv.run()
                     ran is .Some(_)
@@ -508,7 +512,7 @@ test "an abort gets through while turns hold every shared worker, and the reacto
                 }
                 let ran: Option<()> = provide {
                     FalqLanes(control, work, agents), http.PipeLane.None, http.Ticker.None, FalqRouteTable, FalqEdge(""),
-                    http.Exchange.FromApp, WsAcceptor.None, FalqExchange("key", "jwt", f.limiter, f.hub, f.m),
+                    http.Exchange.FromApp, WsAcceptor.None, FalqExchange("key", "jwt", f.limiter, f.hub, f.m, f.sessions),
                 } { try srv.run() }
                 let said = std.tasks.Task.join_ok(move t_client)
                 work.close()

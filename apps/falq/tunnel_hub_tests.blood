@@ -25,8 +25,10 @@ priv fn run_server(
     defer ClientLimiter.close(move limiter)
     let m = FalqMetrics.new(false)
     defer FalqMetrics.close(move m)
+    let sessions = SessionVerifier.new(db_ref, .None)
+    defer SessionVerifier.close(move sessions)
     provide { NoRoutesApp, http.Exchange.FromApp } {
-        provide { FalqGateway(TEST_ACCESS_KEY, TEST_JWT_SECRET, limiter, m, db_ref, ledger, lane), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+        provide { FalqGateway(TEST_ACCESS_KEY, TEST_JWT_SECRET, limiter, m, db_ref, sessions, ledger, lane), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
             try {
                 server.run()?
                 true
@@ -318,6 +320,8 @@ test "an upgrade whose flight the ledger does not know is closed, and only fligh
         defer ClientLimiter.close(move limiter)
         let m = FalqMetrics.new(false)
         defer FalqMetrics.close(move m)
+        let sessions = SessionVerifier.new(shared, .None)
+        defer SessionVerifier.close(move sessions)
         let taken = std.sync.Shared.new_atomic<u64>(0u64)
         defer std.sync.Shared.release_atomic<u64>(move taken)
         let (server, handle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 200u64 })?
@@ -326,7 +330,7 @@ test "an upgrade whose flight the ledger does not know is closed, and only fligh
         let (dropped, takes) = scope {
             let t_client = fork { drive_strays(port, taken, handle) }
             provide {
-                ForeignUpgrades(taken), FalqGateway(TEST_ACCESS_KEY, TEST_JWT_SECRET, limiter, m, shared, ledger, lane),
+                ForeignUpgrades(taken), FalqGateway(TEST_ACCESS_KEY, TEST_JWT_SECRET, limiter, m, shared, sessions, ledger, lane),
                 http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None,
             } {
                 server.run() ?? ()
@@ -383,10 +387,12 @@ test "a terminal socket takes its token as a subprotocol, never from the URL, an
         defer ClientLimiter.close(move limiter)
         let m = FalqMetrics.new(false)
         defer FalqMetrics.close(move m)
+        let sessions = SessionVerifier.new(shared, .None)
+        defer SessionVerifier.close(move sessions)
         let now_sec = std.sys.Clock.wall().ns / 1000000000i64
         let user = store.mint_falq_jwt(TEST_JWT_SECRET, "me", "user", now_sec, 300i64)?
         let node = store.mint_falq_jwt(TEST_JWT_SECRET, "vps-1", "node", now_sec, 300i64)?
-        provide { NoRoutesApp, http.Exchange.FromApp, FalqGateway(TEST_ACCESS_KEY, TEST_JWT_SECRET, limiter, m, shared, ledger, lane) } {
+        provide { NoRoutesApp, http.Exchange.FromApp, FalqGateway(TEST_ACCESS_KEY, TEST_JWT_SECRET, limiter, m, shared, sessions, ledger, lane) } {
             let srv = http.TestServer.new()?
             for token in [TEST_ACCESS_KEY, user] {
                 let alone = srv.call(terminal_upgrade("/ws/terminals/t1").header("Sec-WebSocket-Protocol", "falq.bearer.${token}"))

@@ -394,6 +394,12 @@ priv fn note_edited_dirs(scm: std.sync.Shared<std.sync.Mutex<ScmState>>, dirs: V
     }
 }
 
+/// Every project, read without the writer when there are `readers`.
+priv fn projects_of(db: std.sync.Shared<std.sync.Mutex<store.Store>>, readers: Option<store.ReaderPool>) -> Vec<store.ProjectRow> needs { std.sys.Fs } {
+    if readers is .Some(rp) && (try rp.list_projects()) is .Ok(rows) { return rows }
+    std.sync.Shared.with_mutex<store.Store, Vec<store.ProjectRow>>(db) { mut s => s.list_projects() ?? [] }
+}
+
 /// Dynamically watches every project registered in `Store.list_projects()` (plus an optional
 /// `fallback_dir`), auto-attaching newly added projects and publishing coalesced events to
 /// `workspace:<project_id>` and `app:events`. Changes to prompt inputs invalidate `prompt_cache`, which
@@ -408,6 +414,7 @@ pub fn run_multi_project_watch_cached(
     prompt_cache: std.sync.Shared<PromptDiscoveryCache>,
     move ready: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None,
     move scm: Option<std.sync.Shared<std.sync.Mutex<ScmState>>> = .None,
+    move readers: Option<store.ReaderPool> = .None,
 ) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, http.SseHub, agent.LiveFanout } {
     defer {
         if move ready is .Some(r) {
@@ -416,6 +423,7 @@ pub fn run_multi_project_watch_cached(
         if move scm is .Some(st) {
             std.sync.Shared.release_mutex<ScmState>(move st)
         }
+        if move readers is .Some(rp) { store.ReaderPool.close(move rp) }
     }
     let w_res: Result<watch.Watch, std.sys.IoError> = try watch.Watch.open(watch.Config { ignore: watch_noise_dirs(), coalesce_ms: 20u64, gitignore: false })
     let .Ok(w) = w_res else { return }
@@ -433,9 +441,7 @@ pub fn run_multi_project_watch_cached(
     let ticks: u64 = 0u64
     while !std.sync.Shared.with<std.sync.Atomic<bool>, bool>(stop, { a => a.load(std.sync.Ordering.Acquire) }) {
         if ticks % 10u64 == 0u64 {
-            let projects = std.sync.Shared.with_mutex<store.Store, Vec<store.ProjectRow>>(db_ref, { mut s =>
-                s.list_projects() ?? []
-            })
+            let projects = projects_of(db_ref, readers)
             for p in projects {
                 if p.cwd.is_empty() || roots.any({ r => r.path == p.cwd }) {
                     continue

@@ -328,7 +328,7 @@ test "the API limits each client apart, and serves traces, logs, metrics and dia
             FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, FalqEdge(""), WsAcceptor.None, http.Exchange.FromApp,
         } {
-            provide { FalqExchange(EDGE_KEY, EDGE_JWT, strict, f.hub, f.m) } {
+            provide { FalqExchange(EDGE_KEY, EDGE_JWT, strict, f.hub, f.m, f.sessions) } {
                 let srv = http.TestServer.new()?
                 for _ in 0u64..3u64 { assert metrics_as(srv, alice) == 200u16 }
                 assert metrics_as(srv, alice) == 429u16
@@ -339,7 +339,7 @@ test "the API limits each client apart, and serves traces, logs, metrics and dia
                 assert srv.get("/api/v1/health").status == 200u16
                 assert srv.call(http.TestReq.get("/api/v1/metrics").header("X-Forwarded-For", "203.0.113.9")).status == 401u16
             }
-            provide { FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m) } {
+            provide { FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions) } {
                 let srv = http.TestServer.new()?
                 let sent = srv.call(http.TestReq.post("/api/v1/threads/thr/send")
                     .json(SendRequest { prompt: "call probe {}", op_id: "o1", sync: true }).bearer(EDGE_KEY)

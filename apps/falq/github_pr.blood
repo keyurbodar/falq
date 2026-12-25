@@ -466,14 +466,13 @@ priv fn forget_pr(fx: FalqRuntime, t: PrTarget, kinds: [str]) needs { std.sys.Fs
 
 /// Has the pull request of the branch checked out in `dir` read, when what is known of it is old. Only a branch that was
 /// pushed has one.
-priv fn want_branch_pr(db: std.sync.Shared<std.sync.Mutex<store.Store>>, scm: std.sync.Shared<std.sync.Mutex<ScmState>>, dir: str, status: store.GitRichStatus) needs { std.sys.Fs, std.sys.Clock } {
+priv fn want_branch_pr(db: std.sync.Shared<std.sync.Mutex<store.Store>>, readers: Option<store.ReaderPool>, scm: std.sync.Shared<std.sync.Mutex<ScmState>>, dir: str, status: store.GitRichStatus) needs { std.sys.Fs, std.sys.Clock } {
     if status.branch.is_empty() || status.is_default_ref || status.provider_kind != "github" { return }
     let .Some(id) = store.git_repo_identity(dir) else { return }
     let is_pushed = status.has_upstream || (store.git_list_remote_branches(dir) ?? []).any({ b => b == "origin/${status.branch}" })
     if !is_pushed { return }
     let t = PrTarget { host: id.host.lower(), repository: "${id.owner}/${id.name}" }
-    let known = std.sync.Shared.with_mutex<store.Store, Option<store.PrCacheEntry>>(db) { mut s => s.get_pr_cache(t.host, t.repository, 0i64, branch_kind(status.branch)) ?? .None }
-    if known is .Some(kept) && wall_ms() - kept.updated_at_ms < BRANCH_FRESH_MS { return }
+    if cached_branch_pr(db, readers, id, status.branch) is .Some(kept) && wall_ms() - kept.updated_at_ms < BRANCH_FRESH_MS { return }
     refresh_later(scm, PrJob { host: t.host.clone(), repository: t.repository.clone(), branch: status.branch.clone(), cwd: dir.clone() })
 }
 

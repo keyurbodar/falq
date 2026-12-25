@@ -32,7 +32,7 @@ priv fn add_harness(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, id: str,
     }
 }
 
-priv fn stored_session(db: std.sync.Shared<std.sync.Mutex<store.Store>>, thread_id: str, harness: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+priv fn stored_session(db: std.sync.Shared<std.sync.Mutex<store.Store>>, thread_id: str, harness: str) -> str needs { std.sys.Fs } {
     let row = std.sync.Shared.with_mutex<store.Store, Option<store.ThreadRow>>(db) { mut s => s.get_thread(thread_id) ?? .None }
     if row is .Some(t) { provider_session_of(t, harness) } else { "no thread" }
 }
@@ -54,7 +54,7 @@ test "a thread moves to a directory that is there, and its checkpoints are shown
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
             FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
             let srv = http.TestServer.new()?
             save_thread(f.db, "t", root)?
@@ -91,7 +91,7 @@ test "routines are run by hand and deleted, and a schedule nobody can read is re
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
             FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
             let srv = http.TestServer.new()?
             for (schedule, ok) in [("every:5m", true), ("once:2030-01-01T00:00:00Z", true), ("0 9 * * *", true), ("every:soon", false), ("once:never", false)] {
@@ -122,7 +122,7 @@ test "compacting by hand replaces all but the last exchange and announces it, an
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
             FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
             let srv = http.TestServer.new()?
             save_thread(f.db, "t", "/repo")?
@@ -180,7 +180,7 @@ test "the agent registry is searched, and an agent of it is added to the user's 
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
             FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
             let srv = http.TestServer.new()?
             let path = "/api/v1/acp-registry"
@@ -225,7 +225,7 @@ test "a harness is probed once and remembered, and its stored conversations are 
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
             FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
             let srv = http.TestServer.new()?
             let path = "/api/v1/harnesses/mock"
@@ -282,7 +282,7 @@ test "a file is written only over the revision its editor saw, and a large one i
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
             FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
             let srv = http.TestServer.new()?
             let file = "/api/v1/workspace/file"
@@ -395,7 +395,7 @@ test "documents, core memory and cleared terminals are announced to everybody, w
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
             FalqWebApiLive(f.db, f.hub, f.terms, f.cell), FalqScmApiLive(f.db, f.hub, f.terms, f.cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
-            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
             let srv = http.TestServer.new()?
             assert srv.call(http.TestReq.post("/api/v1/docs").json(store.DocumentRow { id: "d", project_id: "p", title: "Plan", content: "private words" }).bearer(EDGE_KEY)).json<DocumentReply>()?.found

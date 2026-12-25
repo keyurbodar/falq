@@ -78,7 +78,9 @@ pub layer FalqScmApiLive(
         let dir = if body.cwd.is_empty() { git_dir(body.dir) } else { body.cwd.clone() }
         try {
             let refs = store.git_refs_full(dir)?
-            GitRefsReply { ok: true, refs: refs, refs_revision: refs_revision(dir) }
+            let fx = FalqRuntime.from_cell(cell)
+            defer FalqRuntime.close(move fx)
+            GitRefsReply { ok: true, refs: refs, refs_revision: fx.git_status.rich_status(dir, false).refs_revision }
         } catch {
             store.ScmError { message, .. } => GitRefsReply { ok: false, error: message }
         }

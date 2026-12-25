@@ -220,11 +220,6 @@ priv fn hardened_git_command(dir: str, args: [str], extra_env: [str], allow_ssh:
     }
 }
 
-/// Convenience wrapper for tests inspecting the hardened git command directly.
-priv fn git_command(dir: str, args: [str]) -> std.sys.Command {
-    hardened_git_command(dir, args, [], false, GIT_TIMEOUT_NS)
-}
-
 /// Whether `command` is what Git LFS itself sets up as the filter `key`, word for word.
 priv fn is_lfs_filter(key: str, command: str) -> bool {
     match key {
@@ -1315,6 +1310,10 @@ pub struct GitRichStatus {
     pub files_digest: str = ""
     pub files: Vec<GitRichFileStat> = []
     pub branch_changes: GitBranchChanges = GitBranchChanges {}
+    /// Changes whenever a branch, a tag or a remote branch does, or another branch is checked out. The replies that
+    /// flatten this struct have a `refs_revision` of their own, so its JSON key differs.
+    @std.Json(rename: "status_refs_revision")
+    pub refs_revision: str = ""
 }
 
 /// Commits one comparison of two branches reads before it gives up on exact counts.
@@ -1325,6 +1324,9 @@ priv const STATUS_MAX_FILE_BYTES: u64 = 4_194_304u64
 priv const STATUS_MAX_BYTES: u64 = 67_108_864u64
 /// `stash` keeps one line per entry here, each with its message.
 priv const STASH_LOG_MAX_BYTES: u64 = 16_777_216u64
+
+/// As much of the list of a shallow clone's oldest commits as `pkg/git` reads.
+priv const SHALLOW_MAX_BYTES: u64 = 4_194_304u64
 
 /// Shared commits followed past the oldest one-sided one, for clocks that were wrong.
 priv const SKEW_COMMITS: u64 = 16u64
@@ -1350,6 +1352,77 @@ priv struct CommitRelation {
     pub ahead: u64 = 0u64
     pub behind: u64 = 0u64
     pub base: Option<git.Oid> = .None
+}
+
+/// How two commits relate and, once asked for, the lines changed from where they forked to the left one.
+priv struct CachedBranchDiff {
+    pub relation: CommitRelation
+    pub lines: Option<(u64, u64)> = .None
+}
+
+/// How many pairs of commits a [[GitStatusCache]] remembers before it starts over.
+priv const STATUS_CACHE_ENTRIES: u64 = 256u64
+
+/// What [[GitStatusCache.rich_status]] worked out about pairs of commits. A commit never changes, so an entry holds for
+/// good, and a new commit or a fetch asks for another pair.
+pub linear struct GitStatusCache {
+    priv diffs: std.sync.Shared<std.sync.Mutex<Map<str, CachedBranchDiff>>>
+}
+
+pub fn GitStatusCache.new() -> GitStatusCache {
+    GitStatusCache { diffs: std.sync.Shared.new_mutex<Map<str, CachedBranchDiff>>(Map.new()) }
+}
+
+/// Another handle to the same cache. Every handle needs its own `close`.
+pub fn GitStatusCache.share(c: GitStatusCache) -> GitStatusCache {
+    GitStatusCache { diffs: c.diffs.share() }
+}
+
+pub fn GitStatusCache.close(move c: GitStatusCache) {
+    let GitStatusCache { diffs } = move c
+    std.sync.Shared.release_mutex<Map<str, CachedBranchDiff>>(move diffs)
+}
+
+fn GitStatusCache.find(c: GitStatusCache, key: str) -> Option<CachedBranchDiff> {
+    std.sync.Shared.with_mutex<Map<str, CachedBranchDiff>, Option<CachedBranchDiff>>(c.diffs) { mut held => held.get_cloned(key) }
+}
+
+fn GitStatusCache.keep(c: GitStatusCache, key: str, diff: CachedBranchDiff) {
+    std.sync.Shared.with_mutex<Map<str, CachedBranchDiff>, ()>(c.diffs) { mut held =>
+        if held.len() >= STATUS_CACHE_ENTRIES && !held.contains(key) { held.clear() }
+        held.insert(key.clone(), diff.clone())
+    }
+}
+
+/// How `tip` relates to `base` and, with `count_lines`, what it changed since they forked. `scope` names the repository.
+/// The cache is not locked while this reads commits.
+priv fn GitStatusCache.compare(
+    c: GitStatusCache,
+    mut objects: git.object.Store,
+    scope: str,
+    tip: git.Oid,
+    base: git.Oid,
+    count_lines: bool,
+) -> CachedBranchDiff needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let key = "${scope}|${tip.to_hex()}|${base.to_hex()}"
+    let known = c.find(key)
+    if known is .Some(k) && (k.lines.is_some() || !count_lines) {
+        return k
+    }
+    let out = known ?? CachedBranchDiff { relation: relate_commits(mut objects, tip, base, STATUS_MAX_COMMITS)? }
+    if count_lines {
+        // Lines that cannot be counted now are tried again next time.
+        out.lines = if out.relation.base is .Some(fork) && fork != tip { try count_tree_changes(mut objects, fork, tip) } else { .Some((0u64, 0u64)) }
+    }
+    c.keep(key, out)
+    out
+}
+
+/// What the key of a [[CachedBranchDiff]] starts with. Deepening a shallow clone gives commits it already has parents, so
+/// where the clone ends is part of it.
+priv fn diff_scope(repo: git.Repo) -> str needs { std.sys.Fs } {
+    let shallow: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(std.path.join(repo.common_dir, "shallow"), SHALLOW_MAX_BYTES)
+    if shallow is .Some(s) { "${repo.root}|${std.hash.xxh64(s.view_of(), 0u64)}" } else { repo.root.clone() }
 }
 
 /// The index of `oid` in `nodes`, reading the commit when it is new.
@@ -1670,9 +1743,43 @@ priv fn stash_count(common_dir: str) -> u64 needs { std.sys.Fs } {
     if log is .Some(l) { count_lines(l.view_of()) } else { 0u64 }
 }
 
+/// Names the state of every branch, tag and remote branch of `repo`, and the branch checked out.
+priv fn refs_revision(repo: git.Repo, branch: str) -> str needs { std.sys.Fs } {
+    let listed: Option<Vec<git.refs.Ref>> = try git.refs.list_refs(repo, "refs/")
+    let text = std.bytes.Bytes.new()
+    for r in listed ?? [] {
+        // The stash is counted apart, and a checkpoint is none of the person's.
+        if !r.name.starts_with("refs/heads/") && !r.name.starts_with("refs/remotes/") && !r.name.starts_with("refs/tags/") { continue }
+        text.push_str(r.name)
+        text.push_byte('=')
+        text.push_str(match r.target {
+            .Symbolic { target } => target.clone()
+            .Direct { oid } => oid.to_hex()
+        })
+        text.push_byte('\n')
+    }
+    text.push_str(branch)
+    "${durable.content_hash64(text.to_str() ?? "")}"
+}
+
+/// The git directory that the worktree holding `dir` shares with the others of its repository; `.None` outside one.
+pub fn git_common_dir(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let opened: Option<git.Repo> = try git.open(dir)
+    let .Some(repo) = opened else { return .None }
+    .Some(repo.common_dir.clone())
+}
+
 /// The state of the worktree holding `dir`, read in process: it starts no program and contacts no remote.
-/// A part that cannot be read keeps its default. `include_files` leaves out only the list of files.
+/// A part that cannot be read keeps its default. `include_files` leaves out only the list of files. A server that asks
+/// again and again keeps a [[GitStatusCache]].
 pub fn git_rich_status(dir: str, include_files: bool = true) -> GitRichStatus needs { std.sys.Fs } {
+    let once = GitStatusCache.new()
+    defer GitStatusCache.close(move once)
+    once.rich_status(dir, include_files)
+}
+
+/// [[git_rich_status]] that compares two commits only the first time it meets them.
+pub fn GitStatusCache.rich_status(c: GitStatusCache, dir: str, include_files: bool = true) -> GitRichStatus needs { std.sys.Fs } {
     let opened: Option<git.Repo> = try git.open(dir)
     let .Some(repo) = opened else { return GitRichStatus {} }
     let config = read_git_config(repo)
@@ -1699,6 +1806,7 @@ pub fn git_rich_status(dir: str, include_files: bool = true) -> GitRichStatus ne
             .Direct { .. } => out.detached = true
         }
     }
+    out.refs_revision = refs_revision(repo, out.branch)
     let head = find_ref(repo, "HEAD")
     if head is .Some(oid) {
         out.head_oid = oid.to_hex()
@@ -1732,23 +1840,21 @@ pub fn git_rich_status(dir: str, include_files: bool = true) -> GitRichStatus ne
         out.upstream_ref = short_ref(upstream)
     }
     let .Some(tip) = head else { return out }
-    let to_upstream: Option<CommitRelation> = if upstream_oid is .Some(oid) { try relate_commits(mut objects, tip, oid, STATUS_MAX_COMMITS) } else { .None }
-    if to_upstream is .Some(r) {
-        out.ahead = r.ahead
-        out.behind = r.behind
+    let scope = diff_scope(repo)
+    let to_upstream: Option<CachedBranchDiff> = if upstream_oid is .Some(oid) { try c.compare(mut objects, scope, tip, oid, false) } else { .None }
+    if to_upstream is .Some(d) {
+        out.ahead = d.relation.ahead
+        out.behind = d.relation.behind
     }
     let default_oid = if default_ref.is_empty() { Option<git.Oid>.None } else { find_ref(repo, default_ref) }
     let .Some(base_tip) = default_oid else { return out }
     out.branch_changes.base_ref = short_ref(default_ref)
-    let to_default: Option<CommitRelation> = if upstream == default_ref { to_upstream } else { try relate_commits(mut objects, tip, base_tip, STATUS_MAX_COMMITS) }
-    if to_default is .Some(r) {
-        out.ahead_of_default = r.ahead
-        if r.base is .Some(fork) && fork != tip {
-            let lines: Option<(u64, u64)> = try count_tree_changes(mut objects, fork, tip)
-            let (insertions, deletions) = lines ?? (0u64, 0u64)
-            out.branch_changes.insertions = insertions
-            out.branch_changes.deletions = deletions
-        }
+    let to_default: Option<CachedBranchDiff> = try c.compare(mut objects, scope, tip, base_tip, true)
+    if to_default is .Some(d) {
+        out.ahead_of_default = d.relation.ahead
+        let (insertions, deletions) = d.lines ?? (0u64, 0u64)
+        out.branch_changes.insertions = insertions
+        out.branch_changes.deletions = deletions
     }
     out
 }

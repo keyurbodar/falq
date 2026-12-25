@@ -100,13 +100,6 @@ test "read_file previews documents and leaves other files as they were" {
     }
 }
 
-test "markdown renders for a terminal and as html" {
-    let html = render_markdown_html("# Title\n\nsome **bold** text\n")
-    assert html.contains("<h1") && html.contains("Title</h1>") && html.contains("<strong>bold</strong>")
-    let ansi = render_markdown_ansi("# Title\n\nsome **bold** text\n")
-    assert ansi.contains("\x1b[") && ansi.contains("Title") && !ansi.contains("**")
-}
-
 test "render_mermaid answers svg or says where the syntax is wrong" {
     let svg = render_mermaid_svg("flowchart TD\n    A[Start] --> B[End]\n")?
     assert svg.contains("<svg") && svg.contains("Start") && svg.contains("</svg>")

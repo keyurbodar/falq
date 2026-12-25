@@ -1,21 +1,12 @@
-/// Pure-Blood SQLite (`bsqlite`) store with declarative schema convergence and W-TinyLFU TTL caching (`pkg/cache`).
+/// Pure-Blood SQLite (`bsqlite`) store with declarative schema convergence.
 namespace store
 
 pub struct Store {
     pub db: bsqlite.Database
-    pub thread_cache: cache.Cache<str, ThreadRow>
 }
 
 priv fn sql_text(s: str) -> bsqlite.OwnedVal {
     .Text(std.bytes.of_str(s))
-}
-
-priv fn new_thread_cache() -> cache.Cache<str, ThreadRow> fails { cache.Error } {
-    cache.Cache.new<str, ThreadRow>(cache.Config {
-        max_entries: 512u64,
-        ttl_ns: 30_000_000_000u64,
-        policy: .TinyLfu,
-    })?
 }
 
 /// Executes a PRAGMA or maintenance statement that may be unsupported on this engine or DB mode.
@@ -46,7 +37,7 @@ priv fn apply_db_pragmas(mut db: bsqlite.Database, is_file: bool, read_only: boo
     }
 }
 
-pub fn Store.open(path: str) -> Store needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error, cache.Error } {
+pub fn Store.open(path: str) -> Store needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open_rw(path)?
     errdefer bsqlite.Database.close(move db)
     db.set_clock_wall_ns(std.sys.Clock.wall().ns)
@@ -59,11 +50,10 @@ pub fn Store.open(path: str) -> Store needs { std.sys.Clock, std.sys.Fs } fails 
     converge_ext_schema(mut db)?
     converge_guest_share_schema(mut db)?
     converge_pr_schema(mut db)?
-    let tc = new_thread_cache()?
-    Store { db: move db, thread_cache: move tc }
+    Store { db: move db }
 }
 
-pub fn Store.open_memory() -> Store needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error, cache.Error } {
+pub fn Store.open_memory() -> Store needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open_memory_rw()?
     errdefer bsqlite.Database.close(move db)
     db.set_clock_wall_ns(std.sys.Clock.wall().ns)
@@ -76,8 +66,7 @@ pub fn Store.open_memory() -> Store needs { std.sys.Clock, std.sys.Fs } fails { 
     converge_ext_schema(mut db)?
     converge_guest_share_schema(mut db)?
     converge_pr_schema(mut db)?
-    let tc = new_thread_cache()?
-    Store { db: move db, thread_cache: move tc }
+    Store { db: move db }
 }
 
 /// Adds the columns and indexes the web client needs to a database an older release made. Safe to repeat.
@@ -147,11 +136,8 @@ pub fn Store.close(move s: Store) needs { std.sys.Fs } {
 }
 
 pub fn Store.upsert_thread(mut s: Store, row: ThreadRow) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
-    let now_ns = std.sys.Clock.wall().ns
-    s.db.set_clock_wall_ns(now_ns)
+    s.db.set_clock_wall_ns(std.sys.Clock.wall().ns)
     db_upsert_thread(mut s.db, row)?
-    let now_u64: u64 = if now_ns > 0i64 { now_ns.to_u64() } else { 0u64 }
-    let _ = s.thread_cache.put_at(row.id.clone(), row.clone(), now_u64)
 }
 
 priv fn db_upsert_thread(mut db: bsqlite.Database, row: ThreadRow) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -182,15 +168,8 @@ priv fn db_upsert_thread(mut db: bsqlite.Database, row: ThreadRow) needs { std.s
     )?
 }
 
-pub fn Store.get_thread(mut s: Store, id: str) -> Option<ThreadRow> needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
-    let now_ns = std.sys.Clock.wall().ns
-    let now_u64: u64 = if now_ns > 0i64 { now_ns.to_u64() } else { 0u64 }
-    if s.thread_cache.get_at(id.clone(), now_u64) is .Some(hit) {
-        return .Some(hit)
-    }
-    let .Some(row) = db_get_thread(mut s.db, id)? else { return .None }
-    let _ = s.thread_cache.put_at(id.clone(), row.clone(), now_u64)
-    .Some(row)
+pub fn Store.get_thread(mut s: Store, id: str) -> Option<ThreadRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    db_get_thread(mut s.db, id)?
 }
 
 priv const THREAD_SELECT_COLUMNS: str = "id, title, cwd, model, harness, machine_id, interaction_mode, runtime_mode, status, brief, provider_session_ids_json, created_at, updated_at, pinned, archived, settled, snoozed_until_ms, unread, tags_json, last_visited_at_ms, last_run_id, last_run_status, last_run_requested_at_ms, last_run_completed_at_ms, last_run_error, has_proposed_plan"
@@ -261,10 +240,7 @@ pub fn Store.update_thread_meta(mut s: Store, id: str, patch: ThreadPatch) -> Op
         "UPDATE threads SET title = COALESCE(?, title), sidebar_title = COALESCE(?, sidebar_title), title_source = COALESCE(?, title_source), model = COALESCE(?, model), harness = COALESCE(?, harness), brief = COALESCE(?, brief), interaction_mode = COALESCE(?, interaction_mode), runtime_mode = COALESCE(?, runtime_mode), pinned = COALESCE(?, pinned), archived = COALESCE(?, archived), settled = COALESCE(?, settled), snoozed_until_ms = COALESCE(?, snoozed_until_ms), unread = COALESCE(?, unread), tags_json = COALESCE(?, tags_json), last_visited_at_ms = MAX(last_visited_at_ms, COALESCE(?, 0)), has_proposed_plan = COALESCE(?, has_proposed_plan), ${updated_clause} WHERE id = ?",
         params.view_of(),
     )?
-    let _ = s.thread_cache.remove(id.clone())
-    let .Some(row) = db_get_thread(mut s.db, id)? else { return .None }
-    let _ = s.thread_cache.put_at(id.clone(), row.clone(), std.num.max(now_ns, 0i64).to_u64())
-    .Some(row)
+    db_get_thread(mut s.db, id)?
 }
 
 /// Every project and machine and the `thread_limit` latest threads, read as of one moment.
@@ -297,7 +273,6 @@ pub fn Store.delete_thread(mut s: Store, id: str) needs { std.sys.Fs } fails { b
         let _ = db.exec_params("DELETE FROM guest_shares WHERE thread_id = ?", params.view_of())?
         let _ = db.exec_params("DELETE FROM threads WHERE id = ?", params.view_of())?
     }?
-    let _ = s.thread_cache.remove(id.clone())
 }
 
 pub fn Store.append_event(mut s: Store, ev: EventRow) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -507,7 +482,7 @@ priv const FORK_MAX_EVENTS: i64 = 1000i64
 
 /// Copies a thread, its newest `FORK_MAX_EVENTS` events and its compactions, as of `up_to_event_seq` when that is set,
 /// and records where the fork came from. All in one transaction: a failure leaves no partial fork.
-pub fn Store.fork_thread(mut s: Store, req: ForkThreadInput) -> Option<ThreadRow> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+pub fn Store.fork_thread(mut s: Store, req: ForkThreadInput) -> Option<ThreadRow> needs { std.sys.Fs } fails { bsqlite.Error } {
     let src_opt = s.get_thread(req.source_id)?
     if src_opt is .Some(src) {
         let forked = ThreadRow {
@@ -551,8 +526,6 @@ pub fn Store.fork_thread(mut s: Store, req: ForkThreadInput) -> Option<ThreadRow
             db_fork_turn_items(mut db, req)?
             db_fork_compactions(mut db, req, through, copied)?
         }?
-        let now_ns = std.sys.Clock.wall().ns
-        let _ = s.thread_cache.put_at(req.new_id.clone(), forked.clone(), std.num.max(now_ns, 0i64).to_u64())
         return .Some(forked)
     }
     .None
@@ -1264,6 +1237,30 @@ pub fn Store.list_vcs_checkpoints(mut s: Store, thread_id: str) -> Vec<VcsCheckp
     [decode_vcs_checkpoint(r.vals.view_of()) for r in rs.rows]
 }
 
+/// The checkpoint of each of `turn_ids` that has one, by turn.
+pub fn Store.list_vcs_checkpoints_for_turns(mut s: Store, turn_ids: [str]) -> Map<str, VcsCheckpointRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    db_list_vcs_checkpoints_for_turns(mut s.db, turn_ids)?
+}
+
+/// How many ids one statement names, well below what SQLite binds.
+priv const TURNS_PER_QUERY: u64 = 200u64
+
+priv fn db_list_vcs_checkpoints_for_turns(mut db: bsqlite.Database, turn_ids: [str]) -> Map<str, VcsCheckpointRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Map<str, VcsCheckpointRow> = Map.new()
+    let at = 0u64
+    while at < turn_ids.len() {
+        let end = std.num.min(at + TURNS_PER_QUERY, turn_ids.len())
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(id) for id in turn_ids[at..end]]
+        let marks = std.text.join(["?" for _ in at..end], ", ")
+        for r in db.query_params("SELECT ${VCS_CHECKPOINT_COLUMNS} FROM vcs_checkpoints WHERE turn_id IN (${marks})", params.view_of())?.rows {
+            let row = decode_vcs_checkpoint(r.vals.view_of())
+            out.insert(row.turn_id.clone(), row)
+        }
+        at = end
+    }
+    out
+}
+
 /// Forgets the checkpoints of the turns after `keep_through`, and returns how many there were.
 pub fn Store.delete_vcs_checkpoints_after_ordinal(mut s: Store, thread_id: str, keep_through: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
     let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), .Int(keep_through)]
@@ -1324,8 +1321,12 @@ pub fn Store.set_queue_held(mut s: Store, thread_id: str, held: bool, now_ms: i6
 }
 
 pub fn Store.is_queue_held(mut s: Store, thread_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    db_is_queue_held(mut s.db, thread_id)?
+}
+
+priv fn db_is_queue_held(mut db: bsqlite.Database, thread_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
-    !s.db.query_params("SELECT 1 FROM held_queues WHERE thread_id = ?", params.view_of())?.rows.is_empty()
+    !db.query_params("SELECT 1 FROM held_queues WHERE thread_id = ?", params.view_of())?.rows.is_empty()
 }
 
 /// Forgets a routine; false when there is none.
@@ -1338,7 +1339,6 @@ pub fn Store.delete_routine(mut s: Store, id: str) -> bool needs { std.sys.Fs } 
 pub fn Store.move_thread(mut s: Store, id: str, cwd: str) needs { std.sys.Fs } fails { bsqlite.Error } {
     let params: Vec<bsqlite.OwnedVal> = [sql_text(cwd), sql_text(id), sql_text(cwd)]
     let _ = s.db.exec_params("UPDATE threads SET cwd = ?, provider_session_ids_json = '{}' WHERE id = ? AND cwd <> ?", params.view_of())?
-    let _ = s.thread_cache.remove(id.clone())
 }
 
 /// Remembers that a person always allows `tool` on a thread.

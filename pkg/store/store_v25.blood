@@ -104,7 +104,6 @@ pub fn Store.set_thread_auto_title(
         "UPDATE threads SET title = ?, sidebar_title = ?, updated_at = MAX(updated_at, ?) WHERE id = ? AND title_source = 'auto'",
         params.view_of(),
     )?
-    let _ = s.thread_cache.remove(thread_id.clone())
     n > 0i64
 }
 
@@ -115,7 +114,6 @@ pub fn Store.set_thread_user_title(mut s: Store, thread_id: str, title: str, now
         "UPDATE threads SET title = ?, sidebar_title = ?, title_source = 'user', updated_at = MAX(updated_at, ?) WHERE id = ?",
         params.view_of(),
     )?
-    let _ = s.thread_cache.remove(thread_id.clone())
     n > 0i64
 }
 
@@ -127,13 +125,16 @@ pub fn Store.set_thread_side_chat_lineage(
 ) needs { std.sys.Fs } fails { bsqlite.Error } {
     let params: Vec<bsqlite.OwnedVal> = [sql_text(parent_thread_id), sql_bool(is_side_chat), sql_text(thread_id)]
     let _ = s.db.exec_params("UPDATE threads SET parent_thread_id = ?, is_side_chat = ? WHERE id = ?", params.view_of())?
-    let _ = s.thread_cache.remove(thread_id.clone())
 }
 
 /// The side chats of a thread, latest first. Children that are not side chats are left out.
 pub fn Store.list_side_chats(mut s: Store, parent_thread_id: str) -> Vec<SideChatLink> needs { std.sys.Fs } fails { bsqlite.Error } {
+    db_list_side_chats(mut s.db, parent_thread_id)?
+}
+
+priv fn db_list_side_chats(mut db: bsqlite.Database, parent_thread_id: str) -> Vec<SideChatLink> needs { std.sys.Fs } fails { bsqlite.Error } {
     let params: Vec<bsqlite.OwnedVal> = [sql_text(parent_thread_id)]
-    let rs = s.db.query_params(
+    let rs = db.query_params(
         "SELECT id, parent_thread_id, is_side_chat, title, sidebar_title, updated_at FROM threads WHERE parent_thread_id = ? AND is_side_chat = 1 ORDER BY updated_at DESC, id ASC",
         params.view_of(),
     )?

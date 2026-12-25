@@ -263,3 +263,14 @@ test "a rate limited search provider is not called again until Retry-After passe
         assert http.ClientStubCtrl.request_count() == 3u64
     }
 }
+
+/// Official `blood bench` micro-benchmark: a ~20 KiB documentation page converted to Markdown.
+pub fn bench_html_to_markdown(mut b: std.perf.Bencher) -> u64 {
+    let section = "<h2 class=\"t\">Section &amp; title</h2>\n<p>Some <a href=\"/docs/a?x=1&amp;y=2\">linked text</a> with <code>inline()</code>.</p><ul><li>one</li><li>two &lt;three&gt;</li></ul><script>var x = '<p>';</script><pre><code>let x = 1\nlet y = 2</code></pre>"
+    let page = "<!doctype html><html><body>${section.repeat(80u64)}</body></html>"
+    let acc = 0u64
+    while b.step() {
+        acc = acc.wrapping_add(html_to_markdown(page).len())
+    }
+    acc
+}

@@ -121,7 +121,6 @@ pub struct SubtreeUsageSummary {
 /// Stores the lineage of an existing thread as given; nothing happens when there is no such thread.
 pub fn Store.set_thread_lineage(mut s: Store, lin: ThreadLineage) needs { std.sys.Fs } fails { bsqlite.Error } {
     db_set_thread_lineage(mut s.db, lin)?
-    let _ = s.thread_cache.remove(lin.thread_id.clone())
 }
 
 priv fn db_set_thread_lineage(mut db: bsqlite.Database, lin: ThreadLineage) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -144,7 +143,11 @@ priv fn db_set_thread_lineage(mut db: bsqlite.Database, lin: ThreadLineage) need
 }
 
 pub fn Store.get_thread_lineage(mut s: Store, thread_id: str) -> Option<ThreadLineage> needs { std.sys.Fs } fails { bsqlite.Error } {
-    if db_get_family_node(mut s.db, thread_id)? is .Some(node) { .Some(node.lineage) } else { .None }
+    db_get_thread_lineage(mut s.db, thread_id)?
+}
+
+priv fn db_get_thread_lineage(mut db: bsqlite.Database, thread_id: str) -> Option<ThreadLineage> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if db_get_family_node(mut db, thread_id)? is .Some(node) { .Some(node.lineage) } else { .None }
 }
 
 /// The columns [[decode_thread_row]] reads, then those of [[decode_family_node]].
@@ -247,12 +250,16 @@ priv fn db_family_root(mut db: bsqlite.Database, thread_id: str) -> str needs { 
 
 /// The whole family `thread_id` belongs to, from its root down, oldest first.
 pub fn Store.get_thread_family(mut s: Store, thread_id: str) -> Vec<ThreadFamilyNode> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let root = db_family_root(mut s.db, thread_id)?
-    let ids = db_descendant_ids(mut s.db, root, [THREAD_CHILDREN_SQL, THREAD_MEMBERS_SQL])?
+    db_get_thread_family(mut s.db, thread_id)?
+}
+
+priv fn db_get_thread_family(mut db: bsqlite.Database, thread_id: str) -> Vec<ThreadFamilyNode> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let root = db_family_root(mut db, thread_id)?
+    let ids = db_descendant_ids(mut db, root, [THREAD_CHILDREN_SQL, THREAD_MEMBERS_SQL])?
     ids.push(root)
     let out: Vec<ThreadFamilyNode> = Vec.with_capacity(ids.len())
     for id in ids {
-        if db_get_family_node(mut s.db, id)? is .Some(node) { out.push(node) }
+        if db_get_family_node(mut db, id)? is .Some(node) { out.push(node) }
     }
     out.sort_by { a, b =>
         if a.thread.created_at != b.thread.created_at { a.thread.created_at.cmp(b.thread.created_at) } else { a.thread.id.cmp(b.thread.id) }
@@ -271,6 +278,25 @@ pub fn Store.list_top_level_threads(mut s: Store, limit: i64) -> Vec<ThreadRow> 
     let out: Vec<ThreadRow> = Vec.with_capacity(rs.rows.len())
     for r in rs.rows {
         out.push(decode_thread_row(r.vals.view_of()))
+    }
+    out
+}
+
+/// The latest `limit` threads a thread list shows, or with `include_children` the latest subagents and side chats
+/// instead, each with its lineage, which is always there.
+pub fn Store.list_threads_with_lineage(mut s: Store, include_children: bool, limit: i64) -> Vec<(ThreadRow, Option<ThreadLineage>)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    db_list_threads_with_lineage(mut s.db, include_children, limit)?
+}
+
+/// Hinted for the same reason as [[LIST_THREADS_SQL]].
+priv fn db_list_threads_with_lineage(mut db: bsqlite.Database, include_children: bool, limit: i64) -> Vec<(ThreadRow, Option<ThreadLineage>)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let which = if include_children { "(relationship = 'subagent' OR is_side_chat = 1)" } else { "relationship != 'subagent' AND is_side_chat = 0" }
+    let params: Vec<bsqlite.OwnedVal> = [.Int(limit)]
+    let rs = db.query_params("SELECT ${FAMILY_NODE_COLUMNS} FROM threads INDEXED BY idx_threads_updated WHERE ${which} ORDER BY updated_at DESC LIMIT ?", params.view_of())?
+    let out: Vec<(ThreadRow, Option<ThreadLineage>)> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows {
+        let node = decode_family_node(r.vals.view_of())
+        out.push((node.thread, .Some(node.lineage)))
     }
     out
 }
@@ -374,13 +400,19 @@ pub fn Store.get_subagent(mut s: Store, task_id: str) -> Option<SubagentRow> nee
 /// The subagents `parent_thread_id` started, or all of them when it is empty, newest first.
 pub fn Store.list_subagents(mut s: Store, parent_thread_id: str = "") -> Vec<SubagentRow> needs { std.sys.Fs } fails { bsqlite.Error } {
     if parent_thread_id.is_empty() {
-        return decode_subagents(s.db.query("SELECT ${SUBAGENT_COLUMNS} FROM subagents ORDER BY created_at DESC, task_id ASC")?)
+        return db_list_subagents(mut s.db, i64.MAX)?
     }
     let params: Vec<bsqlite.OwnedVal> = [sql_text(parent_thread_id)]
     decode_subagents(s.db.query_params(
         "SELECT ${SUBAGENT_COLUMNS} FROM subagents WHERE parent_thread_id = ? ORDER BY created_at DESC, task_id ASC",
         params.view_of(),
     )?)
+}
+
+/// The newest `limit` subagents of all threads.
+priv fn db_list_subagents(mut db: bsqlite.Database, limit: i64) -> Vec<SubagentRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [.Int(limit)]
+    decode_subagents(db.query_params("SELECT ${SUBAGENT_COLUMNS} FROM subagents ORDER BY created_at DESC, task_id ASC LIMIT ?", params.view_of())?)
 }
 
 /// Records how a subagent ended; false, with nothing written, when it has ended already or there is none. So the

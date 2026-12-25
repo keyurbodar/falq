@@ -251,3 +251,95 @@ priv fn db_thread_checkpoint_spans(mut db: bsqlite.Database, thread_id: str) -> 
     }
     out
 }
+
+// ---- the reads of the web client, off the writer ----
+
+/// [[Store.verify_browser_session]] by the [[browser_session_hash]] of the token.
+pub fn ReaderPool.verify_browser_session(p: ReaderPool, token_hash: str, now_ms: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.sync.Shared.with_mutex<bsqlite.Database, bool>(p.next_reader()) { mut db => db_verify_browser_session(mut db, token_hash, now_ms)? }
+}
+
+/// Lock-free twin of [[Store.list_threads_with_lineage]].
+pub fn ReaderPool.list_threads_with_lineage(p: ReaderPool, include_children: bool, limit: i64) -> Vec<(ThreadRow, Option<ThreadLineage>)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.sync.Shared.with_mutex<bsqlite.Database, Vec<(ThreadRow, Option<ThreadLineage>)>>(p.next_reader()) { mut db => db_list_threads_with_lineage(mut db, include_children, limit)? }
+}
+
+/// Lock-free twin of [[Store.get_thread_lineage]].
+pub fn ReaderPool.get_thread_lineage(p: ReaderPool, thread_id: str) -> Option<ThreadLineage> needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.sync.Shared.with_mutex<bsqlite.Database, Option<ThreadLineage>>(p.next_reader()) { mut db => db_get_thread_lineage(mut db, thread_id)? }
+}
+
+/// Lock-free twin of [[Store.get_thread_family]], as of one moment.
+pub fn ReaderPool.list_thread_family(p: ReaderPool, thread_id: str) -> Vec<ThreadFamilyNode> needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.sync.Shared.with_mutex<bsqlite.Database, Vec<ThreadFamilyNode>>(p.next_reader()) { mut db => db.transaction({ mut tx => db_get_thread_family(mut tx, thread_id)? })? }
+}
+
+/// Lock-free twin of [[Store.list_side_chats]].
+pub fn ReaderPool.list_side_chats(p: ReaderPool, thread_id: str) -> Vec<SideChatLink> needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.sync.Shared.with_mutex<bsqlite.Database, Vec<SideChatLink>>(p.next_reader()) { mut db => db_list_side_chats(mut db, thread_id)? }
+}
+
+/// Lock-free twin of [[Store.list_incomplete_turns]].
+pub fn ReaderPool.list_incomplete_turns(p: ReaderPool) -> Vec<DurableTurnRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.sync.Shared.with_mutex<bsqlite.Database, Vec<DurableTurnRow>>(p.next_reader()) { mut db => db_list_incomplete_turns(mut db)? }
+}
+
+/// [[ReaderPool.list_incomplete_turns]] of one thread; none for "".
+pub fn ReaderPool.list_incomplete_turns_for_thread(p: ReaderPool, thread_id: str) -> Vec<DurableTurnRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.sync.Shared.with_mutex<bsqlite.Database, Vec<DurableTurnRow>>(p.next_reader()) { mut db => if thread_id.is_empty() { [] } else { db_list_incomplete_turns(mut db, thread_id)? } }
+}
+
+/// The cards that wait in every thread: lock-free twin of [[Store.list_pending_requests]].
+pub fn ReaderPool.list_pending_cards(p: ReaderPool) -> Vec<PendingRequestRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.sync.Shared.with_mutex<bsqlite.Database, Vec<PendingRequestRow>>(p.next_reader()) { mut db => db_list_pending_requests(mut db, "")? }
+}
+
+/// [[ReaderPool.list_pending_cards]] of one thread; none for "".
+pub fn ReaderPool.list_pending_cards_for_thread(p: ReaderPool, thread_id: str) -> Vec<PendingRequestRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.sync.Shared.with_mutex<bsqlite.Database, Vec<PendingRequestRow>>(p.next_reader()) { mut db => if thread_id.is_empty() { [] } else { db_list_pending_requests(mut db, thread_id)? } }
+}
+
+/// The newest `limit` subagents of all threads: lock-free twin of [[Store.list_subagents]].
+pub fn ReaderPool.list_subagents(p: ReaderPool, limit: i64) -> Vec<SubagentRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.sync.Shared.with_mutex<bsqlite.Database, Vec<SubagentRow>>(p.next_reader()) { mut db => db_list_subagents(mut db, limit)? }
+}
+
+/// Lock-free twin of [[Store.list_all_thread_prs]].
+pub fn ReaderPool.list_all_thread_prs(p: ReaderPool) -> Vec<ThreadPrLink> needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.sync.Shared.with_mutex<bsqlite.Database, Vec<ThreadPrLink>>(p.next_reader()) { mut db => db_list_all_thread_prs(mut db)? }
+}
+
+/// Lock-free twin of [[Store.list_branch_pr_cache]].
+pub fn ReaderPool.list_branch_pr_cache(p: ReaderPool) -> Vec<PrCacheEntry> needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.sync.Shared.with_mutex<bsqlite.Database, Vec<PrCacheEntry>>(p.next_reader()) { mut db => db_list_branch_pr_cache(mut db)? }
+}
+
+/// Lock-free twin of [[Store.get_pr_cache]].
+pub fn ReaderPool.get_pr_cache(p: ReaderPool, host: str, repository: str, number: i64, kind: str) -> Option<PrCacheEntry> needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.sync.Shared.with_mutex<bsqlite.Database, Option<PrCacheEntry>>(p.next_reader()) { mut db => db_get_pr_cache(mut db, host, repository, number, kind)? }
+}
+
+/// Lock-free twin of [[Store.count_ext_ui_errors_by_ext]].
+pub fn ReaderPool.count_ext_ui_errors_by_ext(p: ReaderPool) -> Map<str, i64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.sync.Shared.with_mutex<bsqlite.Database, Map<str, i64>>(p.next_reader()) { mut db => db_count_ext_ui_errors_by_ext(mut db)? }
+}
+
+/// Lock-free twin of [[Store.list_vcs_checkpoints_for_turns]].
+pub fn ReaderPool.list_vcs_checkpoints_for_turns(p: ReaderPool, turn_ids: [str]) -> Map<str, VcsCheckpointRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.sync.Shared.with_mutex<bsqlite.Database, Map<str, VcsCheckpointRow>>(p.next_reader()) { mut db => db_list_vcs_checkpoints_for_turns(mut db, turn_ids)? }
+}
+
+/// Lock-free twin of [[Store.list_routines]].
+pub fn ReaderPool.list_routines(p: ReaderPool) -> Vec<RoutineRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.sync.Shared.with_mutex<bsqlite.Database, Vec<RoutineRow>>(p.next_reader()) { mut db => db_list_routines(mut db)? }
+}
+
+/// Lock-free twin of [[Store.list_queued_messages]].
+pub fn ReaderPool.list_queued_messages(p: ReaderPool, thread_id: str) -> Vec<QueuedMessageRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.sync.Shared.with_mutex<bsqlite.Database, Vec<QueuedMessageRow>>(p.next_reader()) { mut db => db_list_queued_messages(mut db, thread_id)? }
+}
+
+/// Lock-free twin of [[Store.is_queue_held]].
+pub fn ReaderPool.is_queue_held(p: ReaderPool, thread_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.sync.Shared.with_mutex<bsqlite.Database, bool>(p.next_reader()) { mut db => db_is_queue_held(mut db, thread_id)? }
+}

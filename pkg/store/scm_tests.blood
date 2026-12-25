@@ -589,3 +589,85 @@ test "the checked runner leaves the filter check to its caller" {
         assert (try run_hardened_git(repo, "head", ["rev-parse", "HEAD"])).is_err()
     }
 }
+
+test "the revision of the refs moves with branches, tags and the branch checked out, not with edits or the stash" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-scm-refs")?
+        defer { td.close() ?? () }
+        let repo = "${td.path()}/repo"
+        std.sys.Fs.make_dir_all(repo)?
+        new_scm_repo(repo)?
+        assert git_rich_status(td.path()).refs_revision == ""
+        let seen: Vec<str> = [git_rich_status(repo).refs_revision]
+        assert !seen[0].is_empty()
+        std.sys.write_text("${repo}/a.txt", "edited\n")?
+        scm_test_git(repo, ["stash", "push", "--quiet"])?
+        assert git_rich_status(repo).refs_revision == seen[0]
+        for step in ["branch topic", "tag v1", "switch --quiet topic", "commit --quiet --allow-empty -m more"] {
+            scm_test_git(repo, [w.clone() for w in step.split(" ")])?
+            let now = git_rich_status(repo).refs_revision
+            assert !now.is_empty() && !seen.contains(now)
+            seen.push(now)
+        }
+    }
+}
+
+test "every worktree of a repository names the same common directory" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-scm-common")?
+        defer { td.close() ?? () }
+        let root = std.sys.Fs.resolve(td.path())?
+        let repo = "${root}/repo"
+        let linked = "${root}/linked"
+        std.sys.Fs.make_dir_all("${repo}/sub")?
+        assert git_common_dir(repo) is .None && git_common_dir("${root}/missing") is .None
+        new_scm_repo(repo)?
+        scm_test_git(repo, ["worktree", "add", "--quiet", "-b", "side", linked.clone()])?
+        for dir in [repo.clone(), "${repo}/sub", linked.clone()] { assert git_common_dir(dir) == .Some("${repo}/.git") }
+    }
+}
+
+fn remembered(c: GitStatusCache) -> u64 {
+    std.sync.Shared.with_mutex<Map<str, CachedBranchDiff>, u64>(c.diffs) { mut held => held.len() }
+}
+
+test "a status cache answers as a fresh read does, and compares again only after a commit" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-scm-cache")?
+        defer { td.close() ?? () }
+        let repo = "${td.path()}/repo"
+        std.sys.Fs.make_dir_all(repo)?
+        new_scm_repo(repo)?
+        scm_test_git(repo, ["switch", "--quiet", "-c", "topic"])?
+        let _ = commit_file(repo, "one", "1\n2\n")?
+        let cache = GitStatusCache.new()
+        defer cache.close()
+
+        let first = cache.rich_status(repo)
+        assert first == git_rich_status(repo) && first.ahead_of_default == 1u64 && first.branch_changes.insertions == 2u64 && remembered(cache) == 1u64
+
+        // What is remembered is what comes back, so a second look compares nothing.
+        let r = git.open(repo)?
+        let tip = find_ref(r, "refs/heads/topic") ?? fail ScmError { op: "test", message: "no topic" }
+        let base = find_ref(r, "refs/heads/main") ?? fail ScmError { op: "test", message: "no main" }
+        let key = "${diff_scope(r)}|${tip.to_hex()}|${base.to_hex()}"
+        assert cache.find(key) is .Some(d) && d.lines == .Some((2u64, 0u64)) && d.relation.ahead == 1u64
+        cache.keep(key, CachedBranchDiff { relation: CommitRelation { ahead: 41u64, behind: 0u64 }, lines: .Some((42u64, 43u64)) })
+        let shared = cache.share()
+        defer shared.close()
+        let again = shared.rich_status(repo)
+        assert again.ahead_of_default == 41u64 && again.branch_changes.insertions == 42u64 && again.branch_changes.deletions == 43u64
+
+        // Edited files are always read afresh, and a new commit is another pair.
+        std.sys.write_text("${repo}/one", "1\n")?
+        assert cache.rich_status(repo).changed_files == 1u64
+        let _ = commit_file(repo, "two", "1\n2\n3\n")?
+        let moved = cache.rich_status(repo)
+        assert moved == git_rich_status(repo) && moved.head_oid != first.head_oid && moved.ahead_of_default == 2u64 && remembered(cache) == 2u64
+
+        for i in 0u64..1000u64 {
+            cache.keep("k${i}", CachedBranchDiff { relation: CommitRelation {} })
+            assert remembered(cache) <= STATUS_CACHE_ENTRIES
+        }
+    }
+}

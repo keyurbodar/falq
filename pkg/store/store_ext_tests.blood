@@ -1,7 +1,7 @@
 /// Behavior of entity marks, the UI error ring and browser sessions.
 namespace store
 
-priv fn ext_store() -> Store needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error, cache.Error } {
+priv fn ext_store() -> Store needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let st = Store.open_memory()?
     errdefer Store.close(move st)
     converge_ext_schema(mut st.db)?

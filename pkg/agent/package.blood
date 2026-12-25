@@ -24,7 +24,6 @@ Package {
         Dep { name: "pdf", source: .Blood }
         Dep { name: "image", source: .Blood }
         Dep { name: "csv", source: .Blood }
-        Dep { name: "md", source: .Blood }
         Dep { name: "mermaid", source: .Blood }
         Dep { name: "zip", source: .Blood }
         Dep { name: "tar", source: .Blood }

@@ -293,3 +293,18 @@ test "flush_due releases only buffers whose window has elapsed" {
     let late = c.push(delta("thread:t1", "y"), 1_100u64)
     assert late.len() == 1u64 && late[0].data == "xy" && late[0].frames == 2u64
 }
+
+pub fn bench_delta_coalescer_1k(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        let c = DeltaCoalescer.new(CoalesceConfig {})
+        let flushed: u64 = 0u64
+        for i in 0u64..1000u64 {
+            let out = c.push(CoalesceInput { channel: "thread:t1", event: "text_delta", data: "tok " }, i * 1000u64)
+            flushed += out.len()
+        }
+        flushed += c.flush_all().len()
+        acc = acc.wrapping_add(flushed)
+    }
+    acc
+}

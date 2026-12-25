@@ -208,9 +208,13 @@ pub fn Store.clear_pending_requests_for_turn(mut s: Store, turn_id: str) needs {
 
 /// The cards waiting in a thread, or in every thread when `thread_id` is empty, oldest first.
 pub fn Store.list_pending_requests(mut s: Store, thread_id: str = "") -> Vec<PendingRequestRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    db_list_pending_requests(mut s.db, thread_id)?
+}
+
+priv fn db_list_pending_requests(mut db: bsqlite.Database, thread_id: str) -> Vec<PendingRequestRow> needs { std.sys.Fs } fails { bsqlite.Error } {
     let params: Vec<bsqlite.OwnedVal> = if thread_id.is_empty() { [] } else { [sql_text(thread_id)] }
     let filter = if thread_id.is_empty() { "" } else { "WHERE thread_id = ? " }
-    let rs = s.db.query_params(
+    let rs = db.query_params(
         "SELECT call_id, thread_id, turn_id, kind, payload_json, created_at FROM pending_requests ${filter}ORDER BY created_at ASC, rowid ASC",
         params.view_of(),
     )?
@@ -348,7 +352,6 @@ pub fn Store.rewind_thread_after_turn(
     thread_id: str,
     keep_through_turn_id: str,
 ) -> RewindOutcome needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = s.thread_cache.remove(thread_id.clone())
     s.db.transaction_immediate { mut db =>
         // Guard inside the write transaction so a concurrently queued or running turn cannot be deleted.
         let busy_p: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]

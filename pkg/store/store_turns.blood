@@ -113,7 +113,7 @@ pub struct TurnCommit {
 /// Commits a turn's outcome, history, usage, and parent thread summary (`unread`, `updated_at`, `last_run_*`)
 /// in one atomic transaction. A turn already `cancelled` stays cancelled. Returns the phase the turn ended in.
 pub fn Store.commit_turn(mut s: Store, c: TurnCommit) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
-    let (phase, thread_id) = s.db.transaction_immediate { mut db =>
+    s.db.transaction_immediate { mut db =>
         let cur_params: Vec<bsqlite.OwnedVal> = [sql_text(c.turn_id)]
         let cur = db.query_params("SELECT phase, thread_id, created_at FROM durable_turns WHERE id = ?", cur_params.view_of())?
         let was = if cur.rows.len() > 0u64 { val_text(cur.rows[0].vals.view_of()[0]) } else { "" }
@@ -166,12 +166,8 @@ pub fn Store.commit_turn(mut s: Store, c: TurnCommit) -> str needs { std.sys.Fs 
                 t_params.view_of(),
             )?
         }
-        (phase, tid)
+        phase
     }?
-    if !thread_id.is_empty() {
-        let _ = s.thread_cache.remove(thread_id)
-    }
-    phase
 }
 
 /// Parks a running turn, again if it is already parked, on `call_id` until [[Store.answer_confirm]] resolves it.
@@ -322,15 +318,21 @@ pub fn Store.get_turn_by_thread_op_id(mut s: Store, thread_id: str, op_id: str) 
 }
 
 /// `bsqlite` uses a partial index only when the query names it and repeats its predicate word for word.
-priv const INCOMPLETE_TURNS_SQL: str = "SELECT id, thread_id, op_id, phase, prompt, pending_call_id, attempts, max_attempts, result_text, error_msg, created_at, updated_at, options_json FROM durable_turns INDEXED BY idx_turns_incomplete WHERE phase IN ('queued', 'running', 'waiting_confirm') ORDER BY created_at ASC"
+/// The turns of `thread_id`, or of every thread for "", that wait or run.
+priv fn incomplete_turns_sql(thread_id: str) -> str {
+    let filter = if thread_id.is_empty() { "" } else { " AND thread_id = ?" }
+    "SELECT id, thread_id, op_id, phase, prompt, pending_call_id, attempts, max_attempts, result_text, error_msg, created_at, updated_at, options_json FROM durable_turns INDEXED BY idx_turns_incomplete WHERE phase IN ('queued', 'running', 'waiting_confirm')${filter} ORDER BY created_at ASC"
+}
 
 pub fn Store.list_incomplete_turns(mut s: Store) -> Vec<DurableTurnRow> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rs = s.db.query_params(INCOMPLETE_TURNS_SQL, [])?
-    let out: Vec<DurableTurnRow> = Vec.with_capacity(rs.rows.len())
-    for r in rs.rows {
-        out.push(decode_durable_turn(r.vals.view_of()))
-    }
-    out
+    db_list_incomplete_turns(mut s.db)?
+}
+
+/// `thread_id` narrows it to one thread.
+priv fn db_list_incomplete_turns(mut db: bsqlite.Database, thread_id: str = "") -> Vec<DurableTurnRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = if thread_id.is_empty() { [] } else { [sql_text(thread_id)] }
+    let rs = db.query_params(incomplete_turns_sql(thread_id), params.view_of())?
+    [decode_durable_turn(r.vals.view_of()) for r in rs.rows]
 }
 
 pub fn Store.update_thread_active_turn_phase(mut s: Store, thread_id: str, new_phase: str, now_ms: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -365,7 +367,11 @@ pub fn Store.upsert_routine(mut s: Store, r: RoutineRow) needs { std.sys.Fs } fa
 }
 
 pub fn Store.list_routines(mut s: Store) -> Vec<RoutineRow> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rs = s.db.query_params(
+    db_list_routines(mut s.db)?
+}
+
+priv fn db_list_routines(mut db: bsqlite.Database) -> Vec<RoutineRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params(
         "SELECT id, name, schedule, machine_id, prompt, last_hash, enabled, consecutive_failures, updated_at, watch_cmd, thread_id, timezone_offset_min, last_output FROM routines ORDER BY updated_at DESC",
         [],
     )?

@@ -541,6 +541,10 @@ priv fn is_usable_endpoint(cfg: store.Config, ep: store.ResolvedEndpoint) -> boo
     if cfg.providers.lookup_str(ep.provider) is .Some(p) && !p.base_url.is_empty() {
         return true
     }
+    has_auth_header(ep)
+}
+
+priv fn has_auth_header(ep: store.ResolvedEndpoint) -> bool {
     ep.headers.keys_view().any { h =>
         let name = h.lower()
         name == "authorization" || name == "x-api-key" || name == "x-goog-api-key"

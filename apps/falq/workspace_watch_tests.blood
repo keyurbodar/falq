@@ -171,16 +171,19 @@ test "plan_batch lists a bounded number of changes and asks for a rescan of the 
     assert burst.events.len() == WATCH_MAX_PUBLISHED + 1u64
     assert burst.events[WATCH_MAX_PUBLISHED] == WorkspaceChangeEvent { workspace_id: "a", path: "/w/.falq/a", kind: "rescan" }
     // The root's own location says nothing about the files in it.
-    assert !burst.stale_prompts
+    assert !burst.stale_prompts && !burst.stale_tree
 
     // A prompt file past the limit still counts.
     batch.push(watch.Event { path: "/w/b/AGENTS.md", kind: .Delete })
     let late = plan_batch(batch.view_of(), [], roots.view_of())
-    assert late.stale_prompts && late.events.len() == WATCH_MAX_PUBLISHED + 2u64
+    assert late.stale_prompts && late.stale_tree && late.events.len() == WATCH_MAX_PUBLISHED + 2u64
+
+    let ignored = plan_batch([watch.Event { path: "/w/b/.gitignore", kind: .Update }], [], roots.view_of())
+    assert ignored.stale_tree && !ignored.stale_prompts
 
     // Dropped kernel events may have hidden anything.
     let dropped = plan_batch([], [watch.Overflow { root_id: 2u32 }], roots.view_of())
-    assert dropped.stale_prompts && dropped.events.len() == 1u64 && dropped.events[0].workspace_id == "b"
+    assert dropped.stale_prompts && dropped.stale_tree && dropped.events.len() == 1u64 && dropped.events[0].workspace_id == "b"
 }
 
 test "discover_prompt reads the files once per generation, and only caches watched directories" {

@@ -326,7 +326,7 @@ test "the API limits each client apart, and serves traces, logs, metrics and dia
             FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
             FalqWebApiLive(f.db, f.hub, f.cell),
-            FalqCombinedApp, FalqEdge, WsAcceptor.None, http.Exchange.FromApp,
+            FalqCombinedApp, FalqEdge(""), WsAcceptor.None, http.Exchange.FromApp,
         } {
             provide { FalqExchange(EDGE_KEY, EDGE_JWT, strict, f.hub, f.m) } {
                 let srv = http.TestServer.new()?

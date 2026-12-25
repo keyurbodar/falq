@@ -244,9 +244,9 @@ pub fn ws_read_loop(
 /// `protocol` is the subprotocol selected from the client's offers, "" for none.
 ///
 /// Browsers send `Origin` and let any page open a WebSocket to localhost, so an `Origin` that is
-/// neither this server's own host nor among `allowed_origins` is refused.
-pub fn ws_upgrade_head(req: http.Request, protocol: str = "", allowed_origins: Vec<str> = []) -> Result<http.ResponseHead, http.Response> {
-    if is_cross_origin(req, allowed_origins) {
+/// neither this server's own (see [[is_cross_origin]]) nor among `allowed_origins` is refused.
+pub fn ws_upgrade_head(req: http.Request, protocol: str = "", allowed_origins: Vec<str> = [], server_domain: str = "") -> Result<http.ResponseHead, http.Response> {
+    if is_cross_origin(req, allowed_origins, server_domain) {
         return .Err(cross_origin_refusal())
     }
     let accept = http.websocket_accept_key(req.header("Sec-WebSocket-Key") ?? "")

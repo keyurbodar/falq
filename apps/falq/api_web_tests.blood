@@ -867,7 +867,7 @@ test "a thread is named by its first real prompt, renamed when the topic moves, 
             FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
             FalqWebApiLive(f.db, f.hub, f.cell),
-            FalqCombinedApp, FalqEdge, WsAcceptor.None, http.Exchange.FromApp,
+            FalqCombinedApp, FalqEdge(""), WsAcceptor.None, http.Exchange.FromApp,
             FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
         } {
             let srv = http.TestServer.new()?
@@ -909,7 +909,7 @@ test "the queue of a thread is listed, edited, reordered, deleted and promoted, 
             FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
             FalqWebApiLive(f.db, f.hub, f.cell),
-            FalqCombinedApp, FalqEdge, WsAcceptor.None, http.Exchange.FromApp,
+            FalqCombinedApp, FalqEdge(""), WsAcceptor.None, http.Exchange.FromApp,
             FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
         } {
             let srv = http.TestServer.new()?
@@ -968,7 +968,7 @@ test "/btw answers and keeps a side question without touching the thread, and a 
             FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
             FalqWebApiLive(f.db, f.hub, f.cell),
-            FalqCombinedApp, FalqEdge, WsAcceptor.None, http.Exchange.FromApp,
+            FalqCombinedApp, FalqEdge(""), WsAcceptor.None, http.Exchange.FromApp,
             FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
         } {
             let srv = http.TestServer.new()?
@@ -1028,7 +1028,7 @@ test "/context splits the thread's tokens into buckets that add up" {
             FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
             FalqWebApiLive(f.db, f.hub, f.cell),
-            FalqCombinedApp, FalqEdge, WsAcceptor.None, http.Exchange.FromApp,
+            FalqCombinedApp, FalqEdge(""), WsAcceptor.None, http.Exchange.FromApp,
             FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
         } {
             let srv = http.TestServer.new()?
@@ -1058,7 +1058,7 @@ test "GET /openapi.json answers the document with every route through the edge" 
             FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
             FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
             FalqWebApiLive(f.db, f.hub, f.cell),
-            FalqCombinedApp, FalqEdge, WsAcceptor.None, http.Exchange.FromApp,
+            FalqCombinedApp, FalqEdge(""), WsAcceptor.None, http.Exchange.FromApp,
             FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
         } {
             let srv = http.TestServer.new()?
@@ -1072,6 +1072,122 @@ test "GET /openapi.json answers the document with every route through the edge" 
             for path in ["/api/v1/threads/{id}/queue", "/api/v1/threads/{id}/btw", "/api/v1/threads/{id}/context"] {
                 assert paths.get(path)?.is_object()
             }
+        }
+    }
+}
+
+/// The file route's reply to `query`, a path and what follows it.
+priv fn read_lines_of(srv: http.TestServer, query: str) -> WorkspaceFileReply needs { http.Exchange } {
+    srv.call(http.TestReq.get("/api/v1/workspace/file?project_id=p&path=${query}").bearer(EDGE_KEY)).json<WorkspaceFileReply>() ?? WorkspaceFileReply { ok: false, path: "" }
+}
+
+test "a file answers any window of its lines, and a huge one its first lines, with how many there are" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.cell),
+            FalqCombinedApp, FalqEdge("env-1"), WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+        } {
+            let srv = http.TestServer.new()?
+            let td = std.r#test.TempDir.with_prefix("falq-web-lines")?
+            defer { let _ = try td.close() }
+            save_project(f.db, "p", td.path())?
+
+            std.sys.write_text("${td.path()}/s.txt", "one\ntwo\nthree")?
+            let all = read_lines_of(srv, "s.txt")
+            assert all.content == "one\ntwo\nthree" && (all.start_line, all.end_line, all.total_lines, all.truncated) == (1u64, 3u64, 3u64, false)
+            let mid = read_lines_of(srv, "s.txt&start_line=2&line_count=1")
+            assert mid.content == "two\n" && (mid.start_line, mid.end_line, mid.total_lines, mid.truncated) == (2u64, 2u64, 3u64, true) && mid.revision.is_empty()
+            let tail = read_lines_of(srv, "s.txt&start_line=2")
+            assert tail.content == "two\nthree" && tail.end_line == 3u64 && !tail.truncated && tail.revision.is_empty()
+            // A window that holds everything can be written back like the file.
+            assert read_lines_of(srv, "s.txt&start_line=0&line_count=99").revision == all.revision && !all.revision.is_empty()
+            let past = read_lines_of(srv, "s.txt&start_line=9")
+            assert past.ok && past.content.is_empty() && past.total_lines == 3u64 && !past.truncated && past.revision.is_empty()
+            std.sys.write_text("${td.path()}/none.txt", "")?
+            assert read_lines_of(srv, "none.txt").total_lines == 0u64 && read_lines_of(srv, "none.txt&start_line=1").total_lines == 0u64
+
+            // 300 000 lines of 12 bytes: lines cross the borders of the chunks it is read in.
+            let big = std.bytes.Bytes.new()
+            for i in 1u64..300_001u64 { big.push_bytes(std.bytes.of_str("line ${100_000u64 + i}\n").view_of()) }
+            std.sys.Fs.write("${td.path()}/big.txt", big.view_of().to_vec())?
+            let head = read_lines_of(srv, "big.txt")
+            assert head.truncated && (head.start_line, head.end_line, head.total_lines) == (1u64, 200u64, 300_000u64) && head.size_bytes == big.len() && head.revision.is_empty()
+            assert head.content.starts_with("line 100001\n") && head.content.ends_with("line 100200\n")
+            for first in [1u64, 2u64, 87_381u64, 87_382u64, 87_383u64, 174_762u64, 174_763u64, 262_144u64, 299_999u64] {
+                let got = read_lines_of(srv, "big.txt&start_line=${first}&line_count=2")
+                assert got.content == "line ${100_000u64 + first}\nline ${100_001u64 + first}\n" && got.end_line == first + 1u64
+            }
+            // As many whole lines as 2 MiB hold.
+            let wide = read_lines_of(srv, "big.txt&start_line=1&line_count=100000")
+            assert wide.end_line == 100_000u64 && wide.content.len() == 1_200_000u64
+
+            // A changed file is counted again.
+            std.sys.write_text("${td.path()}/s.txt", "a\nb\nc\nd\n")?
+            assert read_lines_of(srv, "s.txt&start_line=4").content == "d\n" && read_lines_of(srv, "s.txt&start_line=4").total_lines == 4u64
+        }
+    }
+}
+
+/// How many entries the two levels below `at` are listed with.
+priv fn listed_in(cache: std.sync.Shared<PromptDiscoveryCache>, dirs: std.sync.Shared<std.sync.Mutex<Map<str, DirListing>>>, at: ProjectPath) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    list_entries_cached(cache, dirs, at, std.sys.Fs.stat(at.real) ?? return 0u64, 100u64, 2u64).entries.len()
+}
+
+test "a directory listing comes from memory until something in the tree changes, and only where a watcher looks" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-web-dirs")?
+        defer { let _ = try td.close() }
+        let root = std.sys.Fs.resolve(td.path())?
+        std.sys.Fs.make_dir_all("${root}/a/b")?
+        std.sys.write_text("${root}/a/b/one.txt", "1")?
+        let cache = PromptDiscoveryCache.new()
+        defer { PromptDiscoveryCache.release(move cache) }
+        let dirs = std.sync.Shared.new_mutex<Map<str, DirListing>>(Map.new())
+        defer { std.sync.Shared.release_mutex<Map<str, DirListing>>(move dirs) }
+        let at = resolve_project_path(root, "a")?
+        // Two levels, so that a change below does not show in the directory's own metadata.
+        assert listed_in(cache, dirs, at) == 2u64
+        std.sys.write_text("${root}/a/b/two.txt", "2")?
+        assert listed_in(cache, dirs, at) == 3u64
+
+        std.sync.Shared.with<PromptDiscoveryCache, ()>(cache) { c => c.cover(root) }
+        assert listed_in(cache, dirs, at) == 3u64
+        std.sys.write_text("${root}/a/b/three.txt", "3")?
+        assert listed_in(cache, dirs, at) == 3u64
+        std.sync.Shared.with<PromptDiscoveryCache, ()>(cache) { c => c.invalidate_tree() }
+        assert listed_in(cache, dirs, at) == 4u64
+        // What is new in the directory itself shows even before the watcher reports it.
+        std.sys.write_text("${root}/a/four.txt", "4")?
+        assert listed_in(cache, dirs, at) == 5u64
+    }
+}
+
+test "health and bootstrap name the database for good" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.cell),
+            FalqCombinedApp, FalqEdge("env-1"), WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+        } {
+            let srv = http.TestServer.new()?
+            let id = srv.call(http.TestReq.get("/api/v1/bootstrap").bearer(EDGE_KEY)).json<BootstrapReply>()?.environment_id
+            assert id.len() == 36u64 && id == std.sync.Shared.with_mutex<store.Store, str>(f.db) { mut s => s.get_or_create_environment_id() ?? "" }
+            assert srv.call(http.TestReq.get("/api/v1/health")).json<HealthReply>()?.environment_id == "env-1"
         }
     }
 }

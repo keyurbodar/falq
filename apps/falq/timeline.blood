@@ -97,19 +97,27 @@ priv fn last_event_of_turn(mut s: store.Store, thread_id: str, turn_id: str) -> 
 
 priv fn db_text(text: str) -> bsqlite.OwnedVal { .Text(std.bytes.of_str(text)) }
 
-/// The prompt of a turn that begins. A turn that runs again after a crash has its item already.
-priv fn record_turn_start(fx: FalqRuntime, job: agent.TurnJob) needs { std.sys.Fs, std.sys.Clock } {
+/// The prompt of a turn that begins, with what it runs on, after the divider that shows a change of harness. A turn that
+/// runs again after a crash has its items already.
+priv fn record_turn_start(fx: FalqRuntime, job: agent.TurnJob, route: Option<TurnRoute> = .None) needs { std.sys.Fs, std.sys.Clock } {
     let filled = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s => try backfill_timeline(mut s, job.thread_id) }
     if filled is .Err(e) { log_timeline_problem(fx.telemetry.logs, "thread '${job.thread_id}' shows no earlier messages: ${std.text.show(e)}") }
-    append_items(fx.db, fx.telemetry.logs, [store.TurnItemRow {
+    let began = if job.created_at > 0i64 { job.created_at } else { wall_ms() }
+    let items: Vec<store.TurnItemRow> = []
+    if route is .Some(r) && r.handoff is .Some(h) {
+        items.push(store.TurnItemRow { id: "${job.turn_id}:handoff", thread_id: job.thread_id.clone(), turn_id: job.turn_id.clone(), kind: "handoff", meta_json: std.json.encode(h), created_at: began })
+    }
+    items.push(store.TurnItemRow {
         id: "${job.turn_id}:user",
         thread_id: job.thread_id.clone(),
         turn_id: job.turn_id.clone(),
         kind: "user",
         content: job.prompt.clone(),
+        meta_json: if route is .Some(r) { std.json.encode(r.meta) } else { "{}" },
         attachment_ids_json: std.json.encode(job.options.attachment_ids),
-        created_at: if job.created_at > 0i64 { job.created_at } else { wall_ms() },
-    }])
+        created_at: began,
+    })
+    append_items(fx.db, fx.telemetry.logs, items.view_of())
 }
 
 /// The answer of a turn, or what ended it.

@@ -55,7 +55,6 @@ test "the OpenAPI document is JSON with routes of every contract and of the edge
         ("post", "/api/v1/threads/{id}/guest-share/messages/{msg_id}/dismiss"),
         ("get", "/api/v1/threads/{id}/guest-shares"),
         ("delete", "/api/v1/threads/{id}/guest-share/{share_id}"),
-        ("post", "/api/v1/threads/{id}/guest-messages/{msg_id}/dismiss"),
         ("get", "/api/v1/guest/{token}"),
         ("post", "/api/v1/guest/{token}/messages"),
         ("post", "/api/v1/threads/{id}/rewind"),

@@ -279,6 +279,7 @@ priv fn start_worktree_setup(fx: FalqRuntime, terms: std.sync.Shared<std.sync.Mu
         }
     }
     if !fx.children.state_dir.is_empty() { let _ = (try agent.mark_worktree_setup_pending(fx.children.state_dir, path)).is_ok() }
+    wake_terminals(fx.terminal_wake)
     let now = std.sys.Clock.now()
     std.sync.Shared.with_mutex<Vec<WorktreeSetup>, ()>(fx.setups) { mut all =>
         all.push(WorktreeSetup { terminal_id: id.clone(), project_id: project_id.clone(), path: path.clone(), file: file.clone(), started_ns: now })

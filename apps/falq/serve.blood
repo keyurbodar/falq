@@ -158,12 +158,23 @@ priv fn routine_task(
     routine_loop(fx, stop)
 }
 
+/// Runs queued turns on `workers` threads until the runtime's turns stop, and side questions beside them.
 priv fn turn_worker_task(
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
     workers: u64,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpSessions, agent.AcpTerminalBridge, agent.McpTools, WebTools, agent.Embedder } {
     let fx = FalqRuntime.from_cell(cell)
     defer FalqRuntime.close(move fx)
+    scope {
+        let asides = fork { side_workers(cell) }
+        run_turn_workers(fx, workers)
+        // The turns were stopped, and side questions end with them.
+        stop_side_questions(fx)
+        std.tasks.Task.join_ok(move asides)
+    }
+}
+
+priv fn run_turn_workers(fx: FalqRuntime, workers: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpSessions, agent.AcpTerminalBridge, agent.McpTools, WebTools, agent.Embedder } {
     std.tasks.parallel_for(workers) { _ =>
         fx.turns.work { job => execute_turn(fx, job) }
     }
@@ -401,6 +412,7 @@ pub layer HubAcpTerminals(
             .Ok(pid) => if pid is .Some(p) {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
+                wake_terminals(fx.terminal_wake)
                 provide { RuntimeProcessTracker(fx.processes, fx.children, terminal_holder(id)) } { agent.ProcessTracker.track(p, p, "acp terminal") }
             }
         }
@@ -619,7 +631,7 @@ priv fn run_falq(
     for entry in cors.invalid {
         log_event(logs, .Warn, "falq.serve", "FALQ_CORS_ORIGIN: '${entry}' is not an origin like http://localhost:5733 and is ignored")
     }
-    let limiter = ClientLimiter.new(200u64, 400u64, std.sys.Env.var("FALQ_TRUSTED_PROXIES") ?? "", cors.allowed)?
+    let limiter = ClientLimiter.new(200u64, 400u64, std.sys.Env.var("FALQ_TRUSTED_PROXIES") ?? "", cors.allowed, settings.config.server.domain)?
     defer { ClientLimiter.close(move limiter) }
     for entry in limiter.invalid_proxies() {
         log_event(logs, .Warn, "falq.serve", "FALQ_TRUSTED_PROXIES: '${entry}' is not an address or CIDR block and is ignored")
@@ -688,6 +700,8 @@ priv fn run_falq(
         defer { std.sync.Shared.release_mutex<store.Config>(move cfg_shared) }
         let discovery_cache = fx.discovery_cache.share()
         defer { PromptDiscoveryCache.release(move discovery_cache) }
+        let terminal_wake = fx.terminal_wake.share()
+        defer { release_terminal_wake(move terminal_wake) }
         let routine_stop = std.sync.WaitFlag.new()
         defer { std.sync.WaitFlag.close(move routine_stop) }
         let export_stop = std.sync.WaitFlag.new()
@@ -757,7 +771,7 @@ priv fn run_falq(
                 FalqWebApiLive(shared, hub, cell),
                 FalqOAuthLogins(cell, settings.vault_key, mcp_path, env_snap, public_url, oauth_cfg),
                 FalqServeWorker(cell, ext_host, settings.access_key, settings.jwt_secret),
-                FinishedWorkerReplies(cors.allowed),
+                FinishedWorkerReplies(cors.allowed, settings.config.server.domain),
             } {
                 if ask is .Some(a) {
                     srv.close()
@@ -788,7 +802,7 @@ priv fn run_falq(
                     let t_turns = fork { turn_worker_task(cell, turn_workers) }
                     let t_memory = fork { memory_worker_task(mem_lane, cell) }
                     let t_routines = fork { routine_task(cell, routine_stop) }
-                    let t_sockets = fork { run_socket_workers(lane, ledger, registry, terms, shared, hub) }
+                    let t_sockets = fork { run_socket_workers(lane, ledger, registry, terms, shared, hub, terminal_wake) }
                     let t_mcp = fork {
                         provide { std.sys.Env.Fixed(env_snap.clone()) } {
                             connect_mcp_servers(mcp, shared, settings.vault_key.view_of(), fetch_cfg, share_logs(logs))
@@ -821,7 +835,7 @@ priv fn run_falq(
                         WsAcceptor.Port(port),
                         FalqTicker(registry, m),
                         FalqRouteTable,
-                        FalqEdge,
+                        FalqEdge(fx.environment_id),
                         FalqExtApi(cell, ext_host, settings.access_key, settings.jwt_secret, false),
                         http.Exchange.FromApp,
                         FalqSessionExchange(settings.access_key, settings.jwt_secret, limiter, hub, m, shared),

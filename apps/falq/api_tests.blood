@@ -48,7 +48,7 @@ test "FalqApi serves threads, durable /send idempotency, machines+JWT, routines,
         let cell = fx.to_cell()
         defer { FalqRuntime.close_cell(move cell) }
         provide { pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}) } {
-            provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents, cell), FalqOpsApiLive(shared, terms, subagents, cell), FalqWebApiLive(shared, hub, cell), FalqCombinedApp, FalqEdge } {
+            provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents, cell), FalqOpsApiLive(shared, terms, subagents, cell), FalqWebApiLive(shared, hub, cell), FalqCombinedApp, FalqEdge("") } {
                 provide { http.Call.Loopback } {
             let h_resp = http.Call.execute(http.ClientRequest.get("http://local/api/v1/health"))?
             assert h_resp.status == 200u16
@@ -201,7 +201,7 @@ test "FalqApi serves 3-tier memory, lazy MCP gateway, plugins, plugin-scoped vau
         let cell = fx.to_cell()
         defer { FalqRuntime.close_cell(move cell) }
         provide { pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}) } {
-            provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents, cell), FalqOpsApiLive(shared, terms, subagents, cell), FalqWebApiLive(shared, hub, cell), FalqCombinedApp, FalqEdge } {
+            provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents, cell), FalqOpsApiLive(shared, terms, subagents, cell), FalqWebApiLive(shared, hub, cell), FalqCombinedApp, FalqEdge("") } {
                 provide { http.Call.Loopback } {
             let _ = http.Call.execute(http.ClientRequest.post("http://local/api/v1/memory/core").with_json(store.CoreMemoryBlock {
                 key: "persona",
@@ -316,7 +316,7 @@ test "Phase R1-R4: Auth/GCRA middleware (401/200/429), VT100 terminal hub, subag
         let access_key = "falq-secret-key"
 
         provide { pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.Memory(http.SseHubConfig {}), agent.LiveFanout.None, agent.NodeTunnel.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools, http.Client.Stub(http.ClientStubConfig {}) } {
-            provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents, cell), FalqOpsApiLive(shared, terms, subagents, cell), FalqWebApiLive(shared, hub, cell), FalqCombinedApp, FalqEdge } {
+            provide { FalqApiLive(shared, vkey, jsec, hub, terms, subagents, cell), FalqOpsApiLive(shared, terms, subagents, cell), FalqWebApiLive(shared, hub, cell), FalqCombinedApp, FalqEdge("") } {
                 provide { WsAcceptor.None, http.Exchange.FromApp, FalqExchange(access_key, jsec, lim, hub, m) } {
                     let srv = http.TestServer.new()?
                     let h_open = srv.call(http.TestReq.get("/api/v1/health"))
@@ -1256,4 +1256,40 @@ function fail() error("no " .. key) end
 /// The turn of an operation, whichever thread it is on.
 priv fn turn_of(fx: FalqRuntime, op_id: str) -> Option<store.DurableTurnRow> needs { std.sys.Fs } {
     std.sync.Shared.with_mutex<store.Store, Option<store.DurableTurnRow>>(fx.db) { mut s => s.get_turn_by_op_id(op_id) ?? .None }
+}
+
+/// The answer to a terminal socket for a page of `origin`, through a proxy that says `via` when it is not empty.
+priv fn upgrade_status(srv: http.TestServer, origin: str, via: str) -> u16 needs { http.Exchange } {
+    let req = upgrade_to("/ws/terminals/t1", origin).bearer(EDGE_KEY)
+    srv.call(if via.is_empty() { req } else { req.header("X-Forwarded-Host", via) }).status
+}
+
+test "a page behind a proxy is of this origin by the first X-Forwarded-Host or the configured domain, on sockets and in replies" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        let named = ClientLimiter.new(1000u64, 1000u64, "", [], "falq.example")?
+        defer { ClientLimiter.close(move named) }
+        let ledger = std.sync.Shared.new_mutex<UpgradeLedger>(UpgradeLedger.new()?)
+        defer { std.sync.Shared.release_mutex<UpgradeLedger>(move ledger) }
+        let lane = std.sync.Channel.new<UpgradedConn>(4u64)
+        defer { close_lane(move lane) }
+        provide {
+            http.SseHub.None, WsAcceptor.None, EdgeNoApp, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, named, f.hub, f.m),
+            FalqGateway(EDGE_KEY, EDGE_JWT, named, f.m, f.db, ledger, lane),
+        } {
+            let srv = http.TestServer.new()?
+            assert upgrade_status(srv, "https://app.example", "app.example, inner.example") == 101u16
+            assert upgrade_status(srv, "https://falq.example", "") == 101u16
+            assert upgrade_status(srv, "https://app.example", "") == 403u16
+            assert upgrade_status(srv, "https://inner.example", "app.example, inner.example") == 403u16
+            assert upgrade_status(srv, "https://app.example.evil", "app.example") == 403u16
+
+            let own = srv.call(http.TestReq.get("/api/v1/health").header("Origin", "https://app.example").header("X-Forwarded-Host", "app.example"))
+            assert own.header("Access-Control-Allow-Origin") == .Some("https://app.example")
+            let other = srv.call(http.TestReq.get("/api/v1/health").header("Origin", "https://evil.example").header("X-Forwarded-Host", "app.example"))
+            assert other.header("Access-Control-Allow-Origin") is .None
+        }
+    }
 }

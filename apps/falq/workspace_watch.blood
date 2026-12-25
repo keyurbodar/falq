@@ -97,6 +97,8 @@ priv struct DiscoveryState {
 /// the keyword itself would stop it from being `Shareable`.
 pub struct PromptDiscoveryCache {
     priv generation: std.sync.Atomic<u64>
+    /// Moves on when what a directory listing shows may have changed.
+    priv tree: std.sync.Atomic<u64>
     priv state: std.sync.Mutex<DiscoveryState>
     priv max_age_ns: u64
     /// Whose `.falq/extensions` and `.falq/plugins` the watcher watches besides the projects; empty for nobody's.
@@ -106,6 +108,7 @@ pub struct PromptDiscoveryCache {
 pub fn PromptDiscoveryCache.new(max_age_ms: u64 = DISCOVERY_MAX_AGE_MS, home_dir: str = "") -> std.sync.Shared<PromptDiscoveryCache> {
     std.sync.Shared.new<PromptDiscoveryCache>(PromptDiscoveryCache {
         generation: std.sync.Atomic.new<u64>(0u64),
+        tree: std.sync.Atomic.new<u64>(0u64),
         state: std.sync.Mutex.new<DiscoveryState>(DiscoveryState {}),
         max_age_ns: max_age_ms.saturating_mul(1_000_000u64),
         home_dir: home_dir.clone(),
@@ -115,8 +118,9 @@ pub fn PromptDiscoveryCache.new(max_age_ms: u64 = DISCOVERY_MAX_AGE_MS, home_dir
 /// Drops one handle; the last one frees the cache.
 pub fn PromptDiscoveryCache.release(move cache: std.sync.Shared<PromptDiscoveryCache>) {
     std.sync.Shared.release_with<PromptDiscoveryCache>(move cache) { move c =>
-        let PromptDiscoveryCache { generation, state, .. } = move c
+        let PromptDiscoveryCache { generation, tree, state, .. } = move c
         let _ = std.sync.Atomic.into_inner<u64>(move generation)
+        let _ = std.sync.Atomic.into_inner<u64>(move tree)
         let _ = std.sync.Mutex.into_inner<DiscoveryState>(move state)
     }
 }
@@ -128,6 +132,12 @@ priv fn PromptDiscoveryCache.current_generation(c: PromptDiscoveryCache) -> u64 
 /// Makes every cached result stale. Takes no lock.
 pub fn PromptDiscoveryCache.invalidate(c: PromptDiscoveryCache) {
     let _ = c.generation.fetch_add(1u64, std.sync.Ordering.AcqRel)
+    c.invalidate_tree()
+}
+
+/// Makes every cached directory listing stale, and nothing else. Takes no lock.
+pub fn PromptDiscoveryCache.invalidate_tree(c: PromptDiscoveryCache) {
+    let _ = c.tree.fetch_add(1u64, std.sync.Ordering.AcqRel)
 }
 
 /// Lets directories under `root` be cached, however it is spelled; "" covers nothing. Call once
@@ -330,17 +340,24 @@ priv fn match_root(path: str, roots: [WatchedRoot]) -> Option<u64> {
     best
 }
 
+/// Whether `ev` can change which entries a directory listing shows: something came or went, or what is ignored did.
+priv fn changes_tree(ev: watch.Event) -> bool {
+    ev.kind != .Update || ev.path.ends_with("/.gitignore") || ev.path.ends_with("/.ignore")
+}
+
 /// What one watcher batch leads to.
 priv struct BatchPlan {
     pub events: Vec<WorkspaceChangeEvent>
     /// Whether prompt discovery may now find something else.
     pub stale_prompts: bool
+    /// Whether a directory listing may now show something else.
+    pub stale_tree: bool
 }
 
 /// Lists the first [[WATCH_MAX_PUBLISHED]] changes. Each root with changes that are not listed, or that the
 /// kernel dropped, gets one `rescan` event at the end.
 priv fn plan_batch(batch: [watch.Event], overflows: [watch.Overflow], roots: [WatchedRoot]) -> BatchPlan {
-    let plan = BatchPlan { events: [], stale_prompts: !overflows.is_empty() }
+    let plan = BatchPlan { events: [], stale_prompts: !overflows.is_empty(), stale_tree: !overflows.is_empty() || batch.any({ ev => changes_tree(ev) }) }
     let rescan: Set<u64> = Set.new()
     for o in overflows {
         for i in 0u64..roots.len() {
@@ -739,6 +756,8 @@ pub fn run_multi_project_watch_cached(
         // First, so that a client that reacts to an event already finds the new prompt.
         if plan.stale_prompts {
             std.sync.Shared.with<PromptDiscoveryCache, ()>(prompt_cache) { c => c.invalidate() }
+        } else if plan.stale_tree {
+            std.sync.Shared.with<PromptDiscoveryCache, ()>(prompt_cache) { c => c.invalidate_tree() }
         }
         for ev in plan.events {
             let payload = std.json.encode(ev)

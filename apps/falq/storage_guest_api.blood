@@ -5,8 +5,15 @@ priv const MAX_GUEST_AUTHOR_BYTES: u64 = 128u64
 priv const MAX_GUEST_CONTENT_BYTES: u64 = 16_384u64
 priv const MAX_GUEST_LABEL_BYTES: u64 = 256u64
 priv const GUEST_TIMELINE_LIMIT: i64 = 200i64
-/// Periodic retention pruning runs at most once every 6 hours.
-priv const STORAGE_PRUNE_INTERVAL_MS: u64 = 21_600_000u64
+/// The most comments one share takes, dismissed ones included.
+priv const MAX_SHARE_MESSAGES: u64 = 20u64
+/// The most comments of one share that may wait for the owner.
+priv const MAX_SHARE_PENDING: u64 = 3u64
+/// The longest lifetime a share can ask for, in milliseconds: a year.
+priv const MAX_SHARE_TTL_MS: i64 = 31_536_000_000i64
+/// The longest `[storage] auto_prune_interval_hours`: a year.
+priv const MAX_PRUNE_INTERVAL_HOURS: u64 = 8_760u64
+priv const MS_PER_HOUR: u64 = 3_600_000u64
 
 // ---- Guest Share Links ----
 
@@ -108,6 +115,52 @@ priv fn to_guest_summary(row: store.GuestShareRow) -> GuestShareSummary {
     }
 }
 
+priv fn is_share_expired(row: store.GuestShareRow) -> bool needs { std.sys.Clock } {
+    row.expires_at_ms > 0i64 && wall_ms() >= row.expires_at_ms
+}
+
+/// The share `share_id` of the thread, unless it is revoked or has expired.
+priv fn active_share(fx: FalqRuntime, thread_id: str, share_id: str) -> Option<store.GuestShareRow> needs { std.sys.Fs, std.sys.Clock } fails { http.Answered } {
+    let shares = std.sync.Shared.with_mutex<store.Store, Result<Vec<store.GuestShareRow>, bsqlite.Error>>(fx.db) { mut s =>
+        try s.list_guest_shares(thread_id)
+    }
+    match shares {
+        .Ok(rows) => {
+            for r in rows {
+                if r.share_id == share_id && !r.revoked && !is_share_expired(r) { return .Some(r.clone()) }
+            }
+            .None
+        }
+        .Err(e) => fail store_failed(e)
+    }
+}
+
+/// Stores the comment `row` and tells the followers of its thread, unless its share has taken as many as it may.
+priv fn save_guest_message(fx: FalqRuntime, row: store.GuestMessageRow) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { http.Answered } {
+    // Counted and stored under one lock, so that comments sent at once cannot pass the limit together.
+    let saved = std.sync.Shared.with_mutex<store.Store, Result<bool, bsqlite.Error>>(fx.db) { mut s =>
+        try {
+            let total: u64 = 0u64
+            let pending: u64 = 0u64
+            for m in s.list_guest_messages(row.thread_id)? {
+                if m.share_id != row.share_id { continue }
+                total += 1u64
+                if m.status == "pending" { pending += 1u64 }
+            }
+            if total >= MAX_SHARE_MESSAGES || pending >= MAX_SHARE_PENDING { return .Ok(false) }
+            s.add_guest_message(row)?
+            .Ok(true)
+        } catch {
+            e => .Err(e)
+        }
+    }
+    match saved {
+        .Ok(true) => agent.publish_live(fx.hub, agent.thread_topic(row.thread_id), "guest_message_added", std.json.encode(row))
+        .Ok(false) => fail answered(429u16, "comment_limit_reached", "this share takes at most ${MAX_SHARE_MESSAGES} comments, ${MAX_SHARE_PENDING} of them unanswered")
+        .Err(e) => fail store_failed(e)
+    }
+}
+
 priv fn mint_guest_token() -> str needs { std.sys.Random } fails { http.Answered } {
     let raw = std.sys.Random.bytes(32u64) ?? fail answered(500u16, "entropy_error", "failed to generate share token")
     std.enc.hex_str(raw.view_of())
@@ -130,7 +183,7 @@ priv fn verify_guest_token(fx: FalqRuntime, token: str) -> store.GuestShareRow n
     if row.revoked {
         fail answered(410u16, "share_revoked", "guest share has been revoked")
     }
-    if row.expires_at_ms > 0i64 && wall_ms() >= row.expires_at_ms {
+    if is_share_expired(row) {
         fail answered(410u16, "share_expired", "guest share has expired")
     }
     row
@@ -145,12 +198,15 @@ priv fn create_guest_share_for_thread(fx: FalqRuntime, thread_id: str, body: Gue
     if body.ttl_ms < 0i64 {
         fail answered(400u16, "invalid_ttl", "ttl_ms must be non-negative")
     }
+    if body.expires_at_ms < 0i64 {
+        fail answered(400u16, "invalid_expiry", "expires_at_ms must be non-negative")
+    }
     let token = mint_guest_token()?
     let now_ms = wall_ms()
     let expires_at = if body.expires_at_ms > 0i64 {
         body.expires_at_ms
     } else if body.ttl_ms > 0i64 {
-        now_ms + body.ttl_ms
+        now_ms + std.num.min(body.ttl_ms, MAX_SHARE_TTL_MS)
     } else {
         0i64
     }
@@ -217,6 +273,10 @@ priv fn revoke_guest_share_for_thread(fx: FalqRuntime, thread_id: str, share_id:
     }
 }
 
+/// Whether guests may see timeline items of this kind: only what was said. Tool calls, thinking, errors and the cards of
+/// approvals, questions and secrets stay with the owner, and so does any kind added later.
+priv fn is_guest_visible(kind: str) -> bool { kind == "user" || kind == "assistant" || kind == "steer" }
+
 /// Public read-only view of a shared thread; scrubs secrets and omits internal paths/metadata.
 priv fn read_guest_thread(fx: FalqRuntime, token: str) -> GuestThreadReply needs { std.sys.Fs, std.sys.Clock } fails { http.Answered } {
     let share = verify_guest_token(fx, token)?
@@ -240,10 +300,7 @@ priv fn read_guest_thread(fx: FalqRuntime, token: str) -> GuestThreadReply needs
     }
     let items: Vec<GuestTimelineItem> = []
     for it in raw_items {
-        // Never expose secret requests or raw internal tool payloads to guests.
-        if it.kind == "secret" || it.kind == "approval" {
-            continue
-        }
+        if !is_guest_visible(it.kind) { continue }
         items.push(GuestTimelineItem {
             seq: it.seq,
             id: it.id.clone(),
@@ -253,7 +310,7 @@ priv fn read_guest_thread(fx: FalqRuntime, token: str) -> GuestThreadReply needs
             created_at: it.created_at,
         })
     }
-    let visible_msgs = [m.clone() for m in msgs if m.status != "dismissed" && m.status != "rejected"]
+    let visible_msgs = [m.clone() for m in msgs if m.share_id == share.share_id && m.status != "dismissed" && m.status != "rejected"]
     GuestThreadReply {
         ok: true,
         share_id: share.share_id,
@@ -288,13 +345,7 @@ priv fn post_guest_message(fx: FalqRuntime, token: str, body: GuestMessagePostRe
         status: "pending",
         created_at_ms: wall_ms(),
     }
-    let saved = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
-        try s.add_guest_message(row.clone())
-    }
-    if saved is .Err(e) {
-        fail store_failed(e)
-    }
-    agent.publish_live(fx.hub, agent.thread_topic(share.thread_id), "guest_message_added", std.json.encode(row))
+    save_guest_message(fx, row)?
     GuestMessagePostReply { ok: true, message: row }
 }
 
@@ -345,14 +396,7 @@ priv fn redeem_guest_share_for_thread(fx: FalqRuntime, thread_id: str, body: Gue
     if name.len() > MAX_GUEST_AUTHOR_BYTES {
         fail answered(400u16, "invalid_author", "guest_name exceeds ${MAX_GUEST_AUTHOR_BYTES} bytes")
     }
-    let shares = std.sync.Shared.with_mutex<store.Store, Result<Vec<store.GuestShareRow>, bsqlite.Error>>(fx.db) { mut s =>
-        try s.list_guest_shares(thread_id)
-    }
-    let active = match shares {
-        .Ok(rows) => rows.any({ r => r.share_id == body.share_id && !r.revoked })
-        .Err(e) => fail store_failed(e)
-    }
-    if !active {
+    if active_share(fx, thread_id, body.share_id)? is .None {
         fail answered(404u16, "unknown_share", "no active guest share '${body.share_id}' on thread '${thread_id}'")
     }
     OkReply { ok: true }
@@ -368,14 +412,7 @@ priv fn add_guest_message_for_thread(fx: FalqRuntime, thread_id: str, body: Gues
     if author.len() > MAX_GUEST_AUTHOR_BYTES {
         fail answered(400u16, "invalid_author", "author_name exceeds ${MAX_GUEST_AUTHOR_BYTES} bytes")
     }
-    let shares = std.sync.Shared.with_mutex<store.Store, Result<Vec<store.GuestShareRow>, bsqlite.Error>>(fx.db) { mut s =>
-        try s.list_guest_shares(thread_id)
-    }
-    let active = match shares {
-        .Ok(rows) => rows.any({ r => r.share_id == body.share_id && !r.revoked && r.allow_comments })
-        .Err(e) => fail store_failed(e)
-    }
-    if !active {
+    if !(active_share(fx, thread_id, body.share_id)? is .Some(share) && share.allow_comments) {
         fail answered(404u16, "unknown_share", "no comment-enabled guest share '${body.share_id}' on thread '${thread_id}'")
     }
     let row = store.GuestMessageRow {
@@ -387,13 +424,7 @@ priv fn add_guest_message_for_thread(fx: FalqRuntime, thread_id: str, body: Gues
         status: "pending",
         created_at_ms: wall_ms(),
     }
-    let saved = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
-        try s.add_guest_message(row.clone())
-    }
-    if saved is .Err(e) {
-        fail store_failed(e)
-    }
-    agent.publish_live(fx.hub, agent.thread_topic(thread_id), "guest_message_added", std.json.encode(row))
+    save_guest_message(fx, row)?
     OkReply { ok: true }
 }
 
@@ -501,14 +532,23 @@ priv fn reclaim_storage(fx: FalqRuntime, body: StorageReclaimRequest) -> Storage
     }
 }
 
-/// Runs retention pruning at most once every [[STORAGE_PRUNE_INTERVAL_MS]] from the routine loop.
+/// Runs retention pruning from the routine loop every `[storage] auto_prune_interval_hours`; never when that is 0. The
+/// first look only starts the clock, so a server that boots deletes nothing before its owner can change the policy.
 priv fn maybe_prune_storage(fx: FalqRuntime, last_prune: std.sync.Atomic<u64>, now_ms: u64) needs { std.sys.Fs } {
+    let cfg = fx.current_config()
+    if cfg.storage.auto_prune_interval_hours == 0u64 {
+        return
+    }
+    let interval_ms = std.num.min<u64>(cfg.storage.auto_prune_interval_hours, MAX_PRUNE_INTERVAL_HOURS) * MS_PER_HOUR
     let prev = last_prune.load(std.sync.Ordering.Relaxed)
-    if prev > 0u64 && now_ms < prev + STORAGE_PRUNE_INTERVAL_MS {
+    if prev == 0u64 {
+        last_prune.store(now_ms, std.sync.Ordering.Relaxed)
+        return
+    }
+    if now_ms < prev + interval_ms {
         return
     }
     last_prune.store(now_ms, std.sync.Ordering.Relaxed)
-    let cfg = fx.current_config()
     let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
         (try s.prune_with_config(cfg.storage, now_ms.to_i64())).is_ok()
     }

@@ -6,6 +6,8 @@ pub struct HealthReply {
     pub status: str
     pub engine: str
     pub version: str
+    /// A UUID kept in the database, the same across restarts and addresses; empty when it could not be read.
+    pub environment_id: str = ""
 }
 
 @derive(std.Json)

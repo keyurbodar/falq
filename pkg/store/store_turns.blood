@@ -106,15 +106,19 @@ pub struct TurnCommit {
     pub events: Vec<EventRow> = []
     pub usage: Option<UsageRecord> = .None
     pub now_ms: i64
+    /// Optional update to `threads.has_proposed_plan` (`.Some(true)` on plan-mode output, `.Some(false)` to clear).
+    pub has_proposed_plan: Option<bool> = .None
 }
 
-/// Commits a turn's outcome, history and usage in one transaction. A turn already `cancelled` stays cancelled.
-/// Returns the phase the turn ended in.
+/// Commits a turn's outcome, history, usage, and parent thread summary (`unread`, `updated_at`, `last_run_*`)
+/// in one atomic transaction. A turn already `cancelled` stays cancelled. Returns the phase the turn ended in.
 pub fn Store.commit_turn(mut s: Store, c: TurnCommit) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
-    s.db.transaction_immediate { mut db =>
+    let (phase, thread_id) = s.db.transaction_immediate { mut db =>
         let cur_params: Vec<bsqlite.OwnedVal> = [sql_text(c.turn_id)]
-        let cur = db.query_params("SELECT phase FROM durable_turns WHERE id = ?", cur_params.view_of())?
+        let cur = db.query_params("SELECT phase, thread_id, created_at FROM durable_turns WHERE id = ?", cur_params.view_of())?
         let was = if cur.rows.len() > 0u64 { val_text(cur.rows[0].vals.view_of()[0]) } else { "" }
+        let tid = if cur.rows.len() > 0u64 { val_text(cur.rows[0].vals.view_of()[1]) } else { "" }
+        let req_at = if cur.rows.len() > 0u64 { val_int(cur.rows[0].vals.view_of()[2]) } else { c.now_ms }
         let phase = if was == "cancelled" { was } else { c.phase.clone() }
         for ev in c.events {
             let ev_params: Vec<bsqlite.OwnedVal> = [
@@ -143,8 +147,31 @@ pub fn Store.commit_turn(mut s: Store, c: TurnCommit) -> str needs { std.sys.Fs 
             "UPDATE durable_turns SET phase = ?, pending_call_id = '', result_text = ?, error_msg = ?, updated_at = ? WHERE id = ?",
             params.view_of(),
         )?
-        phase
+        if !tid.is_empty() {
+            let mark_unread = phase == "done" || phase == "failed"
+            let run_err = if phase == "failed" { c.error_msg.clone() } else { "" }
+            let t_params: Vec<bsqlite.OwnedVal> = [
+                .Int(c.now_ms),
+                if mark_unread { .Int(1i64) } else { .Null },
+                sql_text(c.turn_id),
+                sql_text(phase),
+                .Int(req_at),
+                .Int(c.now_ms),
+                sql_text(run_err),
+                sql_opt_bool(c.has_proposed_plan),
+                sql_text(tid),
+            ]
+            let _ = db.exec_params(
+                "UPDATE threads SET updated_at = MAX(updated_at, ?), unread = COALESCE(?, unread), last_run_id = ?, last_run_status = ?, last_run_requested_at_ms = ?, last_run_completed_at_ms = ?, last_run_error = ?, has_proposed_plan = COALESCE(?, has_proposed_plan) WHERE id = ?",
+                t_params.view_of(),
+            )?
+        }
+        (phase, tid)
     }?
+    if !thread_id.is_empty() {
+        let _ = s.thread_cache.remove(thread_id)
+    }
+    phase
 }
 
 /// Parks a running turn, again if it is already parked, on `call_id` until [[Store.answer_confirm]] resolves it.

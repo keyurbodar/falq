@@ -70,7 +70,7 @@ priv fn cell_int(v: bsqlite.OwnedVal) -> i64 {
 
 // ---- bootstrap ----
 
-priv const THREAD_LINEAGE_COLUMNS: str = "id, title, cwd, model, harness, machine_id, interaction_mode, runtime_mode, status, brief, provider_session_ids_json, created_at, updated_at, pinned, archived, settled, snoozed_until_ms, unread, tags_json, parent_thread_id, root_thread_id, relationship, is_side_chat, forked_from_turn_id, cohort_id, workspace_strategy, worktree_path, worktree_branch"
+priv const THREAD_LINEAGE_COLUMNS: str = "id, title, cwd, model, harness, machine_id, interaction_mode, runtime_mode, status, brief, provider_session_ids_json, created_at, updated_at, pinned, archived, settled, snoozed_until_ms, unread, tags_json, last_visited_at_ms, last_run_id, last_run_status, last_run_requested_at_ms, last_run_completed_at_ms, last_run_error, has_proposed_plan, parent_thread_id, root_thread_id, relationship, is_side_chat, forked_from_turn_id, cohort_id, workspace_strategy, worktree_path, worktree_branch"
 
 priv fn decode_thread_lineage(vals: [bsqlite.OwnedVal]) -> BootstrapThread {
     BootstrapThread {
@@ -94,18 +94,25 @@ priv fn decode_thread_lineage(vals: [bsqlite.OwnedVal]) -> BootstrapThread {
             snoozed_until_ms: cell_int(vals[16]),
             unread: cell_int(vals[17]) != 0i64,
             tags_json: cell_text(vals[18]),
+            last_visited_at_ms: cell_int(vals[19]),
+            last_run_id: cell_text(vals[20]),
+            last_run_status: cell_text(vals[21]),
+            last_run_requested_at_ms: cell_int(vals[22]),
+            last_run_completed_at_ms: cell_int(vals[23]),
+            last_run_error: cell_text(vals[24]),
+            has_proposed_plan: cell_int(vals[25]) != 0i64,
         },
         lineage: store.ThreadLineage {
             thread_id: cell_text(vals[0]),
-            parent_thread_id: cell_text(vals[19]),
-            root_thread_id: cell_text(vals[20]),
-            relationship: cell_text(vals[21]),
-            is_side_chat: cell_int(vals[22]) != 0i64,
-            forked_from_turn_id: cell_text(vals[23]),
-            cohort_id: cell_text(vals[24]),
-            workspace_strategy: cell_text(vals[25]),
-            worktree_path: cell_text(vals[26]),
-            worktree_branch: cell_text(vals[27]),
+            parent_thread_id: cell_text(vals[26]),
+            root_thread_id: cell_text(vals[27]),
+            relationship: cell_text(vals[28]),
+            is_side_chat: cell_int(vals[29]) != 0i64,
+            forked_from_turn_id: cell_text(vals[30]),
+            cohort_id: cell_text(vals[31]),
+            workspace_strategy: cell_text(vals[32]),
+            worktree_path: cell_text(vals[33]),
+            worktree_branch: cell_text(vals[34]),
         },
     }
 }

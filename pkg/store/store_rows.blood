@@ -68,6 +68,15 @@ pub struct ThreadRow {
     pub unread: bool = false
     /// A JSON array of strings.
     pub tags_json: str = "[]"
+    /// Last visit watermark in Unix ms (persisted so Done/Failed/Woke survive reloads).
+    pub last_visited_at_ms: i64 = 0i64
+    /// Latest terminal turn summary (persisted atomically on commit_turn for zero-jump bootstrap).
+    pub last_run_id: str = ""
+    pub last_run_status: str = ""
+    pub last_run_requested_at_ms: i64 = 0i64
+    pub last_run_completed_at_ms: i64 = 0i64
+    pub last_run_error: str = ""
+    pub has_proposed_plan: bool = false
 }
 
 /// The fields of a thread to change; `.None` leaves one as it is.
@@ -85,6 +94,8 @@ pub struct ThreadPatch {
     pub snoozed_until_ms: Option<i64> = .None
     pub unread: Option<bool> = .None
     pub tags_json: Option<str> = .None
+    pub last_visited_at_ms: Option<i64> = .None
+    pub has_proposed_plan: Option<bool> = .None
 }
 
 @derive(std.Json, Eq, Show)

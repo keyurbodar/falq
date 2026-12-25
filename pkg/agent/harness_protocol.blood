@@ -1,0 +1,419 @@
+/// The contracts every agent harness shares: approval decisions, question forms read from an elicitation's
+/// JSON Schema, and what each harness can do and gets wrong.
+namespace agent
+
+/// A person's answer to a permission request.
+@derive(std.Json, Eq, Show)
+pub enum ApprovalDecision {
+    Accept
+    AcceptForSession
+    AcceptAlways
+    Decline { feedback: str = "" }
+    Cancel
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub enum QuestionFieldKind {
+    Text
+    Number
+    Integer
+    Bool
+    SingleChoice
+    MultiChoice
+}
+
+@derive(std.Json, Eq, Show)
+pub struct QuestionOption {
+    pub value: str
+    pub label: str
+    pub description: str = ""
+    /// The value's JSON when the schema does not give it as a string, else "".
+    pub json_value: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct QuestionField {
+    pub name: str
+    pub title: str
+    pub description: str = ""
+    pub kind: QuestionFieldKind
+    pub required: bool = false
+    pub options: Vec<QuestionOption> = []
+    pub allow_custom: bool = false
+    /// Text as it is, anything else as JSON. Stands in for a blank answer.
+    pub default_value: str = ""
+    /// The companion property that takes a custom answer, such as OMP's `q1__other`. When it is "", a custom
+    /// answer goes in the field itself.
+    pub custom_name: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UserQuestionForm {
+    pub title: str = ""
+    pub message: str = ""
+    pub fields: Vec<QuestionField> = []
+}
+
+/// What one schema node accepts. `kind` is `.None` for `null` and for a node that says nothing.
+priv struct ElicitationShape {
+    pub kind: Option<QuestionFieldKind> = .None
+    pub options: Vec<QuestionOption> = []
+    pub allow_custom: bool = false
+}
+
+/// The node's `type`, or the first one that is not `null` when it lists several.
+priv fn elicitation_type(v: std.json.Value) -> str {
+    let .Some(t) = v.get_view("type") else { return "" }
+    for i in 0u64..(if t.is_array() { t.len() } else { 0u64 }) {
+        if t.at_view(i) is .Some(item) {
+            let name = item.as_str() ?? ""
+            if name != "null" {
+                return name
+            }
+        }
+    }
+    t.as_str() ?? ""
+}
+
+priv fn elicitation_option(value: std.json.Value, title: str, description: str) -> QuestionOption {
+    let text = acp_value_text(value)
+    QuestionOption {
+        label: if title.trim().is_empty() { text.clone() } else { title.clone() },
+        description: description.clone(),
+        json_value: if value.is_str() { "" } else { value.encode() },
+        value: text,
+    }
+}
+
+/// The options of an `enum`, labeled by the older `enumNames` where it is present.
+priv fn elicitation_enum(v: std.json.Value) -> Vec<QuestionOption> {
+    let out: Vec<QuestionOption> = []
+    let .Some(list) = v.get_view("enum") else { return out }
+    for i in 0u64..(if list.is_array() { list.len() } else { 0u64 }) {
+        if list.at_view(i) is .Some(item) {
+            let label = if v.get_view("enumNames") is .Some(names) && names.at_view(i) is .Some(n) { n.as_str() ?? "" } else { "" }
+            out.push(elicitation_option(item, label, ""))
+        }
+    }
+    out
+}
+
+priv fn elicitation_shape(v: std.json.Value) -> ElicitationShape {
+    if v.get_view("const") is .Some(c) {
+        let only = elicitation_option(c, acp_field_str(v, "title"), acp_field_str(v, "description"))
+        return ElicitationShape { kind: .Some(.SingleChoice), options: [only] }
+    }
+    let declared = elicitation_type(v)
+    if declared == "array" {
+        let items = if v.get_view("items") is .Some(i) { elicitation_shape(i) } else { ElicitationShape {} }
+        let open = items.options.is_empty() || items.allow_custom
+        return ElicitationShape { kind: .Some(.MultiChoice), options: items.options, allow_custom: open }
+    }
+    let options = elicitation_enum(v)
+    let free: Option<QuestionFieldKind> = .None
+    for key in ["oneOf", "anyOf"] {
+        let .Some(variants) = v.get_view(key) else { continue }
+        for i in 0u64..(if variants.is_array() { variants.len() } else { 0u64 }) {
+            let .Some(variant) = variants.at_view(i) else { continue }
+            let sub = elicitation_shape(variant)
+            if sub.kind is .Some(.MultiChoice) {
+                return sub
+            }
+            if sub.options.is_empty() {
+                if sub.kind is .Some(_) {
+                    free = sub.kind
+                }
+            } else {
+                options.append_move(sub.options)
+            }
+        }
+    }
+    if !options.is_empty() {
+        return ElicitationShape { kind: .Some(.SingleChoice), options: options, allow_custom: free is .Some(.Text) }
+    }
+    let kind: Option<QuestionFieldKind> = match declared {
+        "string" => .Some(.Text)
+        "number" => .Some(.Number)
+        "integer" => .Some(.Integer)
+        "boolean" => .Some(.Bool)
+        _ => free
+    }
+    ElicitationShape { kind: kind }
+}
+
+/// Folds an optional `<name>__other` or `<name>_other` text field into the optional single choice it
+/// completes. A required choice keeps its companion apart: the schema wants an answer in the choice itself.
+priv fn fold_custom_companions(mut fields: Vec<QuestionField>) {
+    let folded: Set<str> = Set.new()
+    for i in 0u64..fields.len() {
+        if fields[i].kind != .SingleChoice || fields[i].required {
+            continue
+        }
+        for suffix in ["__other", "_other"] {
+            let companion = "${fields[i].name}${suffix}"
+            if fields.any({ f => f.name == companion && f.kind == .Text && !f.required }) {
+                fields[i].allow_custom = true
+                fields[i].custom_name = companion.clone()
+                folded.insert(companion)
+                break
+            }
+        }
+    }
+    fields.retain { f => !folded.contains(f.name) }
+}
+
+/// Reads an elicitation's `requestedSchema` into a form, its fields in the schema's order. A schema that
+/// is not an object with `properties` gives a form with only the message.
+pub fn parse_elicitation_schema(message: str, requested_schema_json: str) -> UserQuestionForm {
+    let schema: std.json.Value = std.json.Value.parse(requested_schema_json) ?? .Null
+    let form = UserQuestionForm { title: acp_field_str(schema, "title"), message: message.clone() }
+    let required: Set<str> = Set.new()
+    if schema.get_view("required") is .Some(list) {
+        for i in 0u64..(if list.is_array() { list.len() } else { 0u64 }) {
+            if list.at_view(i) is .Some(name) {
+                required.insert(name.as_str() ?? "")
+            }
+        }
+    }
+    if schema.get_view("properties") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let name = keys[i].clone()
+            let prop = values[i]
+            let shape = elicitation_shape(prop)
+            let title = acp_field_str(prop, "title")
+            form.fields.push(QuestionField {
+                title: if title.trim().is_empty() { name.clone() } else { title },
+                description: acp_field_str(prop, "description"),
+                kind: shape.kind ?? .Text,
+                required: required.contains(name),
+                options: shape.options,
+                allow_custom: shape.allow_custom,
+                default_value: if prop.get_view("default") is .Some(d) { acp_value_text(d) } else { "" },
+                name: name,
+            })
+        }
+    }
+    fold_custom_companions(mut form.fields)
+    form
+}
+
+/// The JSON of the option `answer` names, by value or else by a label no other option has.
+priv fn option_json(field: QuestionField, answer: str) -> Option<str> {
+    let labeled: Option<u64> = .None
+    let same_label = 0u64
+    for i in 0u64..field.options.len() {
+        if field.options[i].value == answer {
+            return .Some(option_value_json(field.options[i]))
+        }
+        if field.options[i].label == answer {
+            labeled = .Some(i)
+            same_label += 1u64
+        }
+    }
+    if labeled is .Some(i) && same_label == 1u64 { .Some(option_value_json(field.options[i])) } else { .None }
+}
+
+priv fn option_value_json(o: QuestionOption) -> str {
+    if o.json_value.is_empty() { std.json.encode(o.value) } else { o.json_value.clone() }
+}
+
+/// The selections in a multi-choice answer: a JSON array of strings, one whole option, or a comma-separated list.
+priv fn split_selections(field: QuestionField, answer: str) -> Vec<str> {
+    let text = answer.trim()
+    if text.starts_with("[") {
+        let listed: Option<Vec<std.json.Value>> = try {
+            .Some(std.json.decode<Vec<std.json.Value>>(text)?)
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        if listed is .Some(items) {
+            return [acp_value_text(item) for item in items]
+        }
+    }
+    if option_json(field, text) is .Some(_) {
+        return [text]
+    }
+    let parts = [part.trim() for part in text.split(",") if !part.trim().is_empty()]
+    // Free text may hold commas of its own, so split it only when every part is an option.
+    if field.allow_custom && !field.options.is_empty() && !parts.all({ p => option_json(field, p) is .Some(_) }) {
+        return [text]
+    }
+    parts
+}
+
+/// `answer` as the property it fills and that property's JSON, or `.None` when it does not fit the field.
+priv fn typed_answer(field: QuestionField, answer: str) -> Option<(str, str)> {
+    let json: Option<str> = match field.kind {
+        .Text => .Some(std.json.encode(answer))
+        .Integer => try {
+            .Some("${std.num.parse_i64(answer.trim())?}")
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => .None
+        }
+        .Number => try {
+            let n = std.num.parse_f64(answer.trim())?
+            // Infinity and NaN have no JSON.
+            if n - n == 0.0 { .Some(std.json.Value.from_f64(n).encode()) } else { .None }
+        } catch {
+            std.Malformed { .. } => .None
+        }
+        .Bool => match answer.trim().lower() {
+            "true" | "yes" | "on" | "1" => .Some("true")
+            "false" | "no" | "off" | "0" => .Some("false")
+            _ => .None
+        }
+        .SingleChoice => {
+            let picked = option_json(field, answer)
+            if picked is .None && field.allow_custom {
+                let key = if field.custom_name.is_empty() { field.name.clone() } else { field.custom_name.clone() }
+                return .Some((key, std.json.encode(answer)))
+            }
+            picked
+        }
+        .MultiChoice => {
+            let chosen: Vec<str> = []
+            let selections = split_selections(field, answer)
+            for s in selections {
+                let one = option_json(field, s) ?? (if field.allow_custom { std.json.encode(s) } else { "" })
+                if !one.is_empty() && !chosen.contains(one) {
+                    chosen.push(one)
+                }
+            }
+            // `[]` chooses nothing on purpose; a list of unknown options is a mistake.
+            if chosen.is_empty() && !selections.is_empty() { .None } else { .Some("[${std.text.join(chosen, ",")}]") }
+        }
+    }
+    json.map { move j => (field.name.clone(), j) }
+}
+
+/// What was answered for `field`: its own answer, one given under its companion's name, or its default.
+priv fn raw_answer(field: QuestionField, answers: Map<str, str>) -> str {
+    for name in [field.name.clone(), field.custom_name.clone()] {
+        let given = answers.lookup(name) ?? ""
+        if !given.trim().is_empty() {
+            return given
+        }
+    }
+    field.default_value.clone()
+}
+
+/// The elicitation's `content` object for `answers`, keyed by field name, each value typed as the schema
+/// declares. Blank answers take the field's default. Answers that do not fit are left out;
+/// [[invalid_elicitation_fields]] names them.
+pub fn encode_elicitation_response(form: UserQuestionForm, answers: Map<str, str>) -> str {
+    let members: Vec<str> = []
+    for field in form.fields {
+        let raw = raw_answer(field, answers)
+        if !raw.trim().is_empty() && typed_answer(field, raw) is .Some((key, json)) {
+            members.push("${std.json.encode(key)}:${json}")
+        }
+    }
+    "{${std.text.join(members, ",")}}"
+}
+
+/// The fields that keep `answers` from being sent: required ones left blank, and any whose answer does not fit.
+pub fn invalid_elicitation_fields(form: UserQuestionForm, answers: Map<str, str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for field in form.fields {
+        let raw = raw_answer(field, answers)
+        let ok = if raw.trim().is_empty() { !field.required } else { typed_answer(field, raw) is .Some(_) }
+        if !ok {
+            out.push(field.name.clone())
+        }
+    }
+    out
+}
+
+/// What a harness can do. For an ACP agent this is where to start: what it advertises in `initialize` wins.
+@derive(Copy, std.Json, Eq, Show)
+pub struct HarnessCapabilities {
+    pub native_steer: bool = false
+    pub interrupt_restart_steer: bool = true
+    pub native_fork: bool = false
+    pub native_rollback: bool = false
+    pub session_resume: bool = false
+    pub session_close: bool = false
+    pub elicitation: bool = false
+    pub mcp_http: bool = false
+    pub mcp_over_acp: bool = false
+    pub prompt_images: bool = false
+    pub prompt_audio: bool = false
+    /// The agent may add config options after `session/new` has answered.
+    pub late_config_options: bool = false
+    /// The agent's `allow_always` saves a rule for the whole workspace, which outlives the session.
+    pub allow_always_is_workspace_permanent: bool = false
+}
+
+/// How one harness differs from a plain ACP agent.
+@derive(std.Json, Eq, Show)
+pub struct HarnessFlavor {
+    pub id: str
+    pub capabilities: HarnessCapabilities = HarnessCapabilities {}
+    /// Permission options never to answer with.
+    pub skip_permission_option_ids: Vec<str> = []
+    pub rate_limit_rpc_codes: Vec<i64> = []
+    /// Codes a lost session can fail with. `-32603` is also JSON-RPC's plain internal error, so check the
+    /// message too before dropping a session over it.
+    pub lost_session_rpc_codes: Vec<i64> = []
+    /// The extension method that steers a running turn, "" for none.
+    pub steer_extension_method: str = ""
+    /// Call `authenticate` before the first session, without waiting to be refused.
+    pub eager_authenticate: bool = false
+}
+
+/// The quirks of `harness_id`, by falq's name or the ACP registry's. An unknown harness gets the plain ACP defaults.
+pub fn resolve_harness_flavor(harness_id: str) -> HarnessFlavor {
+    let id = harness_id.clone()
+    match harness_id {
+        "claude" | "claude-acp" => HarnessFlavor {
+            id: id,
+            capabilities: HarnessCapabilities { native_fork: true, session_resume: true, mcp_http: true },
+        }
+        "codex" | "codex-acp" => HarnessFlavor {
+            id: id,
+            capabilities: HarnessCapabilities {
+                native_steer: true,
+                native_fork: true,
+                native_rollback: true,
+                session_resume: true,
+                elicitation: true,
+                mcp_http: true,
+                prompt_images: true,
+            },
+        }
+        "pi" | "pi-acp" => HarnessFlavor {
+            id: id,
+            capabilities: HarnessCapabilities { native_steer: true, native_fork: true, native_rollback: true },
+        }
+        "opencode" => HarnessFlavor {
+            id: id,
+            capabilities: HarnessCapabilities {
+                native_steer: true,
+                native_fork: true,
+                native_rollback: true,
+                session_resume: true,
+                mcp_http: true,
+            },
+        }
+        "antigravity" | "antigravity-acp" => HarnessFlavor { id: id, eager_authenticate: true }
+        "kiro" => HarnessFlavor {
+            id: id,
+            capabilities: HarnessCapabilities {
+                native_steer: true,
+                native_fork: true,
+                late_config_options: true,
+                allow_always_is_workspace_permanent: true,
+            },
+            steer_extension_method: "_session/steer",
+        }
+        "devin" => HarnessFlavor { id: id, skip_permission_option_ids: ["plan_bypass"] }
+        "mistral-vibe" => HarnessFlavor { id: id, rate_limit_rpc_codes: [-31001i64] }
+        "copilot" | "github-copilot-cli" => HarnessFlavor { id: id, lost_session_rpc_codes: [-32603i64] }
+        "fx" => HarnessFlavor { id: id, capabilities: HarnessCapabilities { native_steer: true } }
+        "omp" => HarnessFlavor {
+            id: id,
+            capabilities: HarnessCapabilities { elicitation: true, late_config_options: true },
+        }
+        _ => HarnessFlavor { id: id }
+    }
+}

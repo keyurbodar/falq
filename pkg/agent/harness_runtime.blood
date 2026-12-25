@@ -1,0 +1,346 @@
+/// Decisions every agent harness shares: what a tool call may do unasked, when a turn has hung, what a new
+/// harness is told about the thread, and when a pooled session is stale.
+namespace agent
+
+@derive(Eq, Show)
+pub enum PolicyVerdict {
+    Allow
+    Ask
+    Deny { reason: str }
+}
+
+@derive(Eq, Show)
+pub struct PolicyRequest {
+    /// `full-access`, `approval-required`, `auto` or `auto-accept-edits`; any other mode asks.
+    pub runtime_mode: str
+    pub interaction_mode: str
+    /// The ACP tool kind.
+    pub tool_kind: str
+    /// Every path the call changes, as the agent wrote it. Leave it empty when any of them is unknown.
+    pub target_paths: Vec<str>
+    pub cwd: str
+    pub extra_roots: Vec<str> = []
+    pub session_granted_execute: bool = false
+}
+
+/// A change that names more paths than this is asked about rather than resolved path by path.
+priv const MAX_POLICY_PATHS: u64 = 256u64
+
+/// Whether the tool call `req` describes may run. Plan mode comes first, so it holds even under full access.
+pub fn evaluate_harness_permission(req: PolicyRequest) -> PolicyVerdict needs { std.sys.Fs } {
+    let reads = req.tool_kind == "read" || req.tool_kind == "search"
+    let mutates = req.tool_kind == "edit" || req.tool_kind == "delete" || req.tool_kind == "move"
+    let executes = req.tool_kind == "execute"
+    if req.interaction_mode == "plan" {
+        return if reads {
+            .Allow
+        } else if mutates || executes {
+            .Deny { reason: "plan mode is read-only: '${req.tool_kind}' is not allowed" }
+        } else {
+            .Ask
+        }
+    }
+    match req.runtime_mode {
+        "full-access" => .Allow
+        "auto" | "auto-accept-edits" => {
+            let allowed = reads || (executes && req.session_granted_execute) || (mutates && stays_in_workspace(req))
+            if allowed { .Allow } else { .Ask }
+        }
+        _ => .Ask
+    }
+}
+
+/// Whether `req` names at least one path and all of them lie in its folders once symlinks are followed.
+priv fn stays_in_workspace(req: PolicyRequest) -> bool needs { std.sys.Fs } {
+    if req.target_paths.is_empty() || req.target_paths.len() > MAX_POLICY_PATHS || !req.cwd.starts_with("/") {
+        return false
+    }
+    let roots: Vec<str> = []
+    if canonical_path(req.cwd) is .Some(root) {
+        roots.push(root)
+    }
+    for extra in req.extra_roots {
+        if is_checkable_path(extra) && canonical_path(std.path.join(req.cwd, extra)) is .Some(root) {
+            roots.push(root)
+        }
+    }
+    for path in req.target_paths {
+        if !is_checkable_path(path) {
+            return false
+        }
+        let .Some(real) = canonical_path(std.path.join(req.cwd, path)) else { return false }
+        if !roots.any({ root => real == root || std.path.is_under_in(.Posix, real, root) }) {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether the agent must read `path` the way we do. A relative path with a `~`, a URL scheme, a drive
+/// letter or a backslash may name another file to the agent than it does joined to the working directory.
+priv fn is_checkable_path(path: str) -> bool {
+    if path.trim().is_empty() || path.contains("\0") {
+        return false
+    }
+    path.starts_with("/") || !(path.starts_with("~") || path.contains("\\") || has_scheme(path))
+}
+
+priv fn has_scheme(path: str) -> bool {
+    for i in 0u64..path.len() {
+        let c = std.text.ascii_lower(path.byte(i))
+        if c == ':' {
+            return i > 0u64
+        }
+        let letter = c >= 'a' && c <= 'z'
+        let other = (c >= '0' && c <= '9') || c == '+' || c == '.' || c == '-'
+        if !letter && (i == 0u64 || !other) {
+            return false
+        }
+    }
+    false
+}
+
+/// Where the absolute `path` really is. A file yet to be created is placed by its nearest existing parent.
+/// `.None` when that cannot be known, as for a dangling symlink: writing through it lands at its target.
+priv fn canonical_path(path: str) -> Option<str> needs { std.sys.Fs } {
+    let candidate = path.clone()
+    let missing = ""
+    loop {
+        // A trailing slash would make the `stat` below follow a symlink.
+        while candidate.len() > 1u64 && candidate.ends_with("/") {
+            candidate = candidate[0u64..candidate.len() - 1u64].clone()
+        }
+        // Resolve before folding `..`: folding first would hide a `..` that leaves through a symlink.
+        let found: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(candidate)
+        match found {
+            .Ok(real) => return .Some(if missing.is_empty() { real.clone() } else { std.path.normalize(std.path.join(real, missing)) })
+            .Err(e) => if e.kind != .NotFound {
+                return .None
+            }
+        }
+        let entry: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(candidate)
+        match entry {
+            .Ok(_) => return .None
+            .Err(e) => if e.kind != .NotFound {
+                return .None
+            }
+        }
+        let slash = candidate.len()
+        while slash > 0u64 && candidate.byte(slash - 1u64) != '/' {
+            slash -= 1u64
+        }
+        if slash == 0u64 || candidate == "/" {
+            return .None
+        }
+        let leaf = candidate[slash..candidate.len()].clone()
+        missing = if missing.is_empty() { leaf } else { "${leaf}/${missing}" }
+        candidate = candidate[0u64..slash].clone()
+    }
+}
+
+/// One option of an ACP `session/request_permission`.
+@derive(Eq, Show)
+pub struct PermissionOptionInput {
+    pub option_id: str
+    /// `allow_once`, `allow_always`, `reject_once` or `reject_always`.
+    pub kind: str
+    pub name: str = ""
+}
+
+/// The option that answers a permission request with `decision`, never a wider grant than was given.
+/// `.None` when the agent offers no such option, or for `.Cancel`: answer `cancelled`, or ask again.
+pub fn select_permission_option(options: [PermissionOptionInput], decision: ApprovalDecision, flavor: HarnessFlavor) -> Option<str> {
+    let wanted: Vec<str> = match decision {
+        .Accept => ["allow_once"]
+        .AcceptForSession => if flavor.capabilities.allow_always_is_workspace_permanent { ["allow_once"] } else { ["allow_always", "allow_once"] }
+        .AcceptAlways => ["allow_always", "allow_once"]
+        .Decline { .. } => ["reject_once", "reject_always"]
+        .Cancel => []
+    }
+    for kind in wanted {
+        for o in options {
+            let id = o.option_id.trim()
+            if o.kind == kind && !id.is_empty() && !flavor.skip_permission_option_ids.contains(id) {
+                return .Some(o.option_id.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Whether the client must remember `decision` for the session itself, because the agent is only told `allow_once`.
+pub fn needs_client_session_grant(decision: ApprovalDecision, flavor: HarnessFlavor) -> bool {
+    decision is .AcceptForSession && flavor.capabilities.allow_always_is_workspace_permanent
+}
+
+/// How far the wall clock may run ahead of the monotonic one between two ticks before the host must have slept.
+priv const HOST_SLEEP_JUMP_NS: i64 = 10_000_000_000i64
+
+/// Tells a hung turn from a long one: only silence counts, and not while the host was asleep.
+/// Feed it `std.sys.Clock.now()` and `std.sys.Clock.wall().ns`.
+@derive(Copy, Eq, Show)
+pub struct ActivityStallWatch {
+    priv last_activity_mono_ns: u64
+    priv last_mono_ns: u64
+    priv last_wall_ns: i64
+    priv inactivity_limit_ns: u64
+}
+
+/// A watch that starts counting now.
+pub fn ActivityStallWatch.new(mono_ns: u64, wall_ns: i64, inactivity_limit_ns: u64) -> ActivityStallWatch {
+    ActivityStallWatch {
+        last_activity_mono_ns: mono_ns,
+        last_mono_ns: mono_ns,
+        last_wall_ns: wall_ns,
+        inactivity_limit_ns: inactivity_limit_ns,
+    }
+}
+
+/// Restarts the count. Call it for every event the harness sends: text, thinking, tools, keepalives.
+pub fn ActivityStallWatch.record_activity(mut w: ActivityStallWatch, mono_ns: u64, wall_ns: i64) {
+    w.last_activity_mono_ns = mono_ns
+    w.last_mono_ns = mono_ns
+    w.last_wall_ns = wall_ns
+}
+
+/// Moves the watch to now and says whether the turn has been silent for the limit. Call it every few
+/// seconds: a host that slept since the last tick restarts the count.
+pub fn ActivityStallWatch.tick(mut w: ActivityStallWatch, mono_ns: u64, wall_ns: i64) -> bool {
+    let ran_ns = if mono_ns > w.last_mono_ns { (mono_ns - w.last_mono_ns).to_i64() } else { 0i64 }
+    if (wall_ns - w.last_wall_ns) - ran_ns > HOST_SLEEP_JUMP_NS {
+        w.last_activity_mono_ns = mono_ns
+    }
+    w.last_mono_ns = mono_ns
+    w.last_wall_ns = wall_ns
+    mono_ns > w.last_activity_mono_ns && mono_ns - w.last_activity_mono_ns >= w.inactivity_limit_ns
+}
+
+/// One turn of the conversation handed to another harness.
+@derive(Eq, Show)
+pub struct HandoffTurnEntry {
+    pub author: str
+    pub text: str
+}
+
+priv const HANDOFF_CUT: str = " [shortened]"
+priv const HANDOFF_BRIEF: str = "[Thread Brief]\n"
+priv const HANDOFF_SUMMARY: str = "[Conversation Summary]\n"
+priv const HANDOFF_RECENT: str = "[Recent Conversation]\n"
+
+/// `text` in at most `max` bytes, cut between characters and marked where it was cut.
+priv fn clip_text(text: str, max: u64) -> str {
+    if text.len() <= max {
+        return text.clone()
+    }
+    if max < HANDOFF_CUT.len() {
+        return text[0u64..text.floor_char_boundary(max)].clone()
+    }
+    "${text[0u64..text.floor_char_boundary(max - HANDOFF_CUT.len())]}${HANDOFF_CUT}"
+}
+
+priv fn bytes_left(total: u64, used: u64) -> u64 {
+    if total > used { total - used } else { 0u64 }
+}
+
+/// What a harness taking over a thread is told: the brief, the summary, then as many of the newest turns as
+/// fit whole. `recent_events` is oldest first. The result never exceeds `max_bytes`; the brief and
+/// summary are shortened only when they alone would.
+pub fn build_budgeted_handoff(brief: str, compaction_summary: str, recent_events: [HandoffTurnEntry], max_bytes: u64 = 65_536u64) -> str {
+    let recent_overhead = if recent_events.len() == 0u64 { 0u64 } else { HANDOFF_RECENT.len() + omitted_note(recent_events.len()).len() }
+    let out = ""
+    let brief_overhead = if brief.is_empty() { 0u64 } else { HANDOFF_BRIEF.len() + 2u64 }
+    let summary_overhead = if compaction_summary.is_empty() { 0u64 } else { HANDOFF_SUMMARY.len() + 2u64 }
+    let room = bytes_left(max_bytes, recent_overhead + brief_overhead + summary_overhead)
+    // Each gets half when both are too long, and whatever the other leaves over.
+    let brief_max = std.num.max(room / 2u64, bytes_left(room, compaction_summary.len()))
+    let kept_brief = clip_text(brief, brief_max)
+    if !brief.is_empty() {
+        out.push("${HANDOFF_BRIEF}${kept_brief}\n\n")
+    }
+    if !compaction_summary.is_empty() {
+        out.push("${HANDOFF_SUMMARY}${clip_text(compaction_summary, bytes_left(room, kept_brief.len()))}\n\n")
+    }
+    push_recent_turns(mut out, recent_events, max_bytes)
+    // Reached only when `max_bytes` is smaller than the headings.
+    if out.len() > max_bytes { clip_text(out, max_bytes) } else { out }
+}
+
+priv fn omitted_note(turns: u64) -> str {
+    "[${turns} earlier turns omitted]\n"
+}
+
+priv fn turn_line(e: HandoffTurnEntry) -> str {
+    "${e.author}: ${e.text}\n"
+}
+
+priv fn push_recent_turns(mut out: str, events: [HandoffTurnEntry], max_bytes: u64) {
+    if events.len() == 0u64 {
+        return
+    }
+    let whole = bytes_left(max_bytes, out.len() + HANDOFF_RECENT.len())
+    // Every turn but the oldest leaves room for the note that says what is missing.
+    let room = bytes_left(whole, omitted_note(events.len()).len())
+    let used = 0u64
+    let start = events.len()
+    while start > 0u64 {
+        let line = events[start - 1u64].author.len() + events[start - 1u64].text.len() + 3u64
+        if used + line > (if start == 1u64 { whole } else { room }) {
+            break
+        }
+        used += line
+        start -= 1u64
+    }
+    let shortened = ""
+    if start == events.len() {
+        // Not even the newest turn fits whole. Part of it still says more than none.
+        start -= 1u64
+        shortened = clip_text(turn_line(events[start]), bytes_left(room, 1u64))
+        shortened.push("\n")
+    }
+    out.push(HANDOFF_RECENT)
+    if start > 0u64 {
+        out.push(omitted_note(start))
+    }
+    if !shortened.is_empty() {
+        out.push(shortened)
+        return
+    }
+    for i in start..events.len() {
+        out.push(turn_line(events[i]))
+    }
+}
+
+/// Everything a live agent session was started with. A session whose [[HarnessSessionFingerprint.key]]
+/// differs from the turn's cannot serve it.
+@derive(Eq, Show)
+pub struct HarnessSessionFingerprint {
+    pub harness_id: str
+    pub cwd: str
+    /// "" for this machine.
+    pub machine_id: str = ""
+    pub runtime_mode: str
+    pub interaction_mode: str
+    pub mcp_servers_hash: str = ""
+    pub config_hash: str = ""
+}
+
+/// A digest that is the same in every process, and differs when any field does.
+pub fn HarnessSessionFingerprint.key(f: HarnessSessionFingerprint) -> str {
+    let parts: Vec<str> = [
+        f.harness_id.clone(),
+        f.cwd.clone(),
+        f.machine_id.clone(),
+        f.runtime_mode.clone(),
+        f.interaction_mode.clone(),
+        f.mcp_servers_hash.clone(),
+        f.config_hash.clone(),
+    ]
+    // As a JSON array, so text cannot move from one field to the next unnoticed.
+    store.sha256_hex(std.bytes.of_str(std.json.encode(parts)))
+}
+
+/// Whether the pooled session started under `pooled_key` can serve a turn that wants `wanted`.
+/// `fresh_context` always starts a new one.
+pub fn can_reuse_harness_session(pooled_key: str, wanted: HarnessSessionFingerprint, fresh_context: bool = false) -> bool {
+    !fresh_context && pooled_key == wanted.key()
+}

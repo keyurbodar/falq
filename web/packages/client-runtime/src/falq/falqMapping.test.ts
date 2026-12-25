@@ -70,7 +70,10 @@ describe("Falq bootstrap mapping", () => {
     expect(falqEnvironmentId("http://127.0.0.1:8787/")).toBe("falq-127-0-0-1-8787");
     expect(falqEnvironmentId("https://Falq.Example/")).toBe("falq-falq-example");
     expect(
-      falqEnvironmentId("https://4243.130.210.104.105.sslip.io/", "e3b433b4-d797-4c19-9a21-0123456789ab"),
+      falqEnvironmentId(
+        "https://4243.130.210.104.105.sslip.io/",
+        "e3b433b4-d797-4c19-9a21-0123456789ab",
+      ),
     ).toBe("e3b433b4-d797-4c19-9a21-0123456789ab");
     expect(
       falqDescriptor("https://4243.130.210.104.105.sslip.io/", {
@@ -80,7 +83,7 @@ describe("Falq bootstrap mapping", () => {
         environment_id: "e3b433b4-d797-4c19-9a21-0123456789ab",
       }).environmentId,
     ).toBe("e3b433b4-d797-4c19-9a21-0123456789ab");
-    expect(config.environment).toMatchObject({ label: "Falq", serverVersion: "2.0.0" });
+    expect(config.environment).toMatchObject({ label: "127.0.0.1", serverVersion: "2.0.0" });
     expect(Schema.encodeUnknownExit(ServerConfig)(config)._tag).toBe("Success");
   });
 
@@ -233,6 +236,8 @@ describe("Falq bootstrap mapping", () => {
         relationship,
         is_side_chat,
         forked_from_turn_id: relationship === "fork" ? "turn:t1:m1" : "",
+        worktree_path: "",
+        worktree_branch: "",
       });
     expect(shell("fork", true)).toMatchObject({
       lineage: {

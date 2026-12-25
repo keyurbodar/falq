@@ -3,6 +3,7 @@
  * itself are kept in the browser. None of them is a secret.
  */
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { OrchestrationProjectShell } from "@t3tools/contracts/orchestrationProject";
 import { ServerSettings, type ServerSettingsPatch } from "@t3tools/contracts/settings";
 import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 import * as Option from "effect/Option";
@@ -31,6 +32,15 @@ const KEPT = [
   "dismissedMcpSignIns",
   "githubStarPromptDismissed",
   "environmentIcon",
+  "environmentName",
+  "sidebarAutoSettleAfterDays",
+  // Each default goes with the time it was set, which tells a device whether it is news.
+  "defaultTheme",
+  "defaultThemeSetAt",
+  "defaultAppearance",
+  "defaultAppearanceSetAt",
+  "defaultSidebarRowLayout",
+  "defaultSidebarRowLayoutSetAt",
 ] as const satisfies ReadonlyArray<keyof ServerSettings>;
 
 /** Changes to one entry of a kept setting. */
@@ -59,15 +69,34 @@ export function browserStorage(): FalqSettingsStorage | null {
   }
 }
 
+/** A full storage must not take away what could still be read. */
+function copyStored(storage: FalqSettingsStorage | null, key: string, json: string): void {
+  try {
+    storage?.setItem(key, json);
+  } catch {
+    // The next page reads the old key again.
+  }
+}
+
 const pickKept = (settings: FalqSettings): FalqSettings =>
   Object.fromEntries(KEPT.flatMap((name) => (name in settings ? [[name, settings[name]]] : [])));
 
+/**
+ * What is kept for `environmentId`. Before servers had ids of their own the settings were kept
+ * under `legacyEnvironmentId`, from where they are taken over once.
+ */
 export function readFalqSettings(
   storage: FalqSettingsStorage | null,
   environmentId: EnvironmentId,
+  legacyEnvironmentId: EnvironmentId = environmentId,
 ): FalqSettings {
   try {
-    const stored = decodeStored(storage?.getItem(keyOf(environmentId)) ?? "{}");
+    let json = storage?.getItem(keyOf(environmentId)) ?? null;
+    if (json === null && legacyEnvironmentId !== environmentId) {
+      json = storage?.getItem(keyOf(legacyEnvironmentId)) ?? null;
+      if (json !== null) copyStored(storage, keyOf(environmentId), json);
+    }
+    const stored = decodeStored(json ?? "{}");
     const kept = Option.isSome(stored) ? pickKept(stored.value) : {};
     // One setting this version cannot read must not take the whole configuration with it.
     return Option.isSome(decodeSettings(kept)) ? kept : {};
@@ -102,4 +131,48 @@ export function changeFalqSettings(
   return pickKept(
     encodeSettings(applyServerSettingsPatch(current, patch)) as unknown as FalqSettings,
   );
+}
+
+// ---- projects ----
+
+/** What the app shows of a project that Falq's rows have no columns for. */
+const ProjectFields = Schema.Struct({
+  projectIcon: Schema.optionalKey(OrchestrationProjectShell.fields.projectIcon),
+  faviconPath: Schema.optionalKey(OrchestrationProjectShell.fields.faviconPath),
+  defaultThreadEnvMode: Schema.optionalKey(OrchestrationProjectShell.fields.defaultThreadEnvMode),
+  scripts: Schema.optionalKey(OrchestrationProjectShell.fields.scripts),
+  pinnedAt: Schema.optionalKey(OrchestrationProjectShell.fields.pinnedAt),
+  archivedAt: Schema.optionalKey(OrchestrationProjectShell.fields.archivedAt),
+});
+export type FalqProjectFields = typeof ProjectFields.Type;
+/** By project id. */
+export type FalqProjectFieldsById = Readonly<Record<string, FalqProjectFields>>;
+
+const ProjectFieldsJson = Schema.fromJsonString(Schema.Record(Schema.String, ProjectFields));
+const decodeProjectFields = Schema.decodeUnknownOption(ProjectFieldsJson);
+const encodeProjectFields = Schema.encodeSync(ProjectFieldsJson);
+const projectsKeyOf = (environmentId: EnvironmentId) => `falq.projects.${environmentId}`;
+
+export function readFalqProjectFields(
+  storage: FalqSettingsStorage | null,
+  environmentId: EnvironmentId,
+): FalqProjectFieldsById {
+  try {
+    const stored = decodeProjectFields(storage?.getItem(projectsKeyOf(environmentId)) ?? "{}");
+    return Option.getOrElse(stored, () => ({}));
+  } catch {
+    return {};
+  }
+}
+
+export function writeFalqProjectFields(
+  storage: FalqSettingsStorage | null,
+  environmentId: EnvironmentId,
+  fields: FalqProjectFieldsById,
+): void {
+  try {
+    storage?.setItem(projectsKeyOf(environmentId), encodeProjectFields(fields));
+  } catch {
+    // They then last as long as the page.
+  }
 }

@@ -30,10 +30,11 @@ import {
   falqProjectShell,
   falqServerConfig,
   falqThreadShell,
+  type FalqThreadExtras,
   findFalqProject,
   isOpenRun,
 } from "./mapping.ts";
-import type { FalqSettings } from "./settings.ts";
+import type { FalqProjectFields, FalqProjectFieldsById, FalqSettings } from "./settings.ts";
 import type { FalqCursor, FalqCursors } from "./socket.ts";
 import {
   type FalqBtwEvent,
@@ -132,6 +133,8 @@ export class BoundedSet<T> extends Set<T> {
   }
 }
 
+const folderKey = (path: string) => path.replace(/[\\/]+$/, "") || path;
+
 export interface FalqBtwNotification {
   readonly threadId: string;
   readonly event: FalqBtwEvent;
@@ -164,12 +167,15 @@ export class FalqStore {
   readonly #lineage = new Map<string, FalqLineage>();
   readonly #subagents = new Map<string, FalqSubagentState>();
   readonly #worktreeSetups = new Map<string, FalqWorktreeSetupState>();
+  /** The branch each folder last had checked out; null for none. */
+  readonly #branches = new Map<string, string | null>();
   /** The agent settings chosen for a thread, which Falq takes with a message and does not keep. */
   readonly #selections = new Map<string, ModelSelection>();
   readonly #clones = new Map<string, FalqClone>();
   readonly #cloneListeners = new Set<Listener<ReadonlyArray<FalqClone>>>();
   readonly #guestShares = new Map<string, ThreadGuestShare | null>();
   #settings: FalqSettings = {};
+  #projectFields: FalqProjectFieldsById = {};
   readonly #eventListeners = new Set<Listener<FalqEvent>>();
   readonly #shellListeners = new Set<Listener<OrchestrationV2ShellStreamItem>>();
   readonly #configListeners = new Set<Listener<ServerConfigStreamEvent>>();
@@ -312,6 +318,10 @@ export class FalqStore {
         this.#emitConfig();
         return;
       }
+      case "vcs_status_changed":
+        // A server that leaves the branch out has not said that there is none.
+        if (event.data.branch !== "") this.setBranch(event.data.cwd, event.data.branch);
+        return;
       case "worktree_setup": {
         const { data } = event;
         const { thread_id: threadId, worktree_path: worktreePath, status, chunk } = data;
@@ -432,8 +442,11 @@ export class FalqStore {
   }
 
   setThread(row: FalqThread): void {
-    const known = this.#threads.has(row.id);
+    const before = this.#threads.get(row.id);
+    const known = before !== undefined;
     this.#threads.set(row.id, row);
+    // Read on another device: what this one saw last must not keep it unread here.
+    if (before?.unread === true && !row.unread) this.#markVisited(row, 0);
     this.#syncModel(row.id);
     // Keep any parent subagent card in sync with the child thread's real harness/model/title.
     const subagent = this.#subagents.get(row.id);
@@ -450,7 +463,7 @@ export class FalqStore {
       this.#emitShell({
         kind: "project.updated",
         sequence: this.nextSequence(),
-        project: falqProjectShell(this.projectOf(row)),
+        project: this.projectShell(this.projectOf(row)),
       });
     }
     this.#emitThread(row.id);
@@ -477,9 +490,65 @@ export class FalqStore {
 
   /** Moves the thread's read mark, which Falq keeps only as an `unread` flag. */
   visit(id: string, atMs: number): void {
-    this.#visitedAt.set(id, Math.max(atMs, this.#visitedAt.get(id) ?? 0));
+    const row = this.#threads.get(id);
+    if (row === undefined) return;
+    this.#markVisited(row, atMs);
+    if (row.unread) this.#threads.set(id, { ...row, unread: false });
     this.#syncModel(id);
     this.#emitThread(id);
+  }
+
+  /** Puts the read mark after all there is to read, whatever this device's clock says. */
+  #markVisited(row: FalqThread, atMs: number): void {
+    this.#visitedAt.set(
+      row.id,
+      Math.max(
+        atMs,
+        this.#visitedAt.get(row.id) ?? 0,
+        this.activity(row.id)?.completedAtMs ?? 0,
+        row.updated_at,
+      ),
+    );
+  }
+
+  markUnread(id: string): void {
+    const row = this.#threads.get(id);
+    if (row === undefined) return;
+    this.#visitedAt.set(id, (this.activity(id)?.completedAtMs ?? row.updated_at) - 1);
+    this.#threads.set(id, { ...row, unread: true });
+    this.#syncModel(id);
+    this.#emitThread(id);
+  }
+
+  /** Notes what `cwd` has checked out, as git or an event just told. */
+  setBranch(cwd: string, branch: string | null): void {
+    if (cwd === "") return;
+    const key = folderKey(cwd);
+    const name = branch === null || branch === "" || branch === "HEAD" ? null : branch;
+    if (this.#branches.get(key) === name) return;
+    const before = new Map(this.threads().map((row) => [row.id, this.#branchOf(row)]));
+    this.#branches.set(key, name);
+    for (const row of this.threads()) {
+      if (this.#branchOf(row) === before.get(row.id)) continue;
+      this.#syncModel(row.id);
+      this.#emitThread(row.id);
+    }
+  }
+
+  /** What the thread's folder has checked out, or its project's when it is inside that. */
+  #branchOf(row: FalqThread): string | null {
+    const own = this.#branches.get(folderKey(row.cwd));
+    if (own !== undefined) return own;
+    const found = findFalqProject(this.#projects.values(), row.cwd);
+    return found?.path == null ? null : (this.#branches.get(folderKey(found.project.cwd)) ?? null);
+  }
+
+  #extras(row: FalqThread): FalqThreadExtras {
+    return {
+      branch: this.#branchOf(row),
+      runningSubagentCount: this.#runningTasks(row.id),
+      requestedAtMs: this.activity(row.id)?.requestedAtMs,
+    };
   }
 
   threadShell(row: FalqThread): OrchestrationV2ThreadShell {
@@ -491,6 +560,7 @@ export class FalqStore {
       this.#lineage.get(row.id),
       this.selection(row),
       this.#guestShares.get(row.id),
+      this.#extras(row),
     );
   }
 
@@ -503,8 +573,12 @@ export class FalqStore {
       const known = this.#lineage.get(id);
       this.#lineage.set(id, lineage);
       if (
-        (known?.parent_thread_id ?? "") === lineage.parent_thread_id &&
-        known?.is_side_chat === lineage.is_side_chat
+        known !== undefined &&
+        known.parent_thread_id === lineage.parent_thread_id &&
+        known.is_side_chat === lineage.is_side_chat &&
+        known.forked_from_turn_id === lineage.forked_from_turn_id &&
+        known.worktree_path === lineage.worktree_path &&
+        known.worktree_branch === lineage.worktree_branch
       ) {
         continue;
       }
@@ -547,6 +621,8 @@ export class FalqStore {
             relationship: "subagent",
             is_side_chat: false,
             forked_from_turn_id: "",
+            worktree_path: "",
+            worktree_branch: "",
           },
         ]);
       }
@@ -554,9 +630,18 @@ export class FalqStore {
   }
 
   #setTask(task: FalqSubagentState): void {
+    const before = this.#subagents.get(task.id);
     this.#subagents.set(task.id, task);
     this.#models.get(task.parentThreadId)?.setSubagents(this.#tasksOf(task.parentThreadId));
+    if (before?.status === task.status && before.parentThreadId === task.parentThreadId) return;
+    this.#emitThread(task.parentThreadId);
+    if (before !== undefined && before.parentThreadId !== task.parentThreadId) {
+      this.#emitThread(before.parentThreadId);
+    }
   }
+
+  readonly #runningTasks = (threadId: string) =>
+    this.#tasksOf(threadId).filter(({ status }) => status === "running").length;
 
   readonly #tasksOf = (threadId: string) =>
     [...this.#subagents.values()].filter((task) => task.parentThreadId === threadId);
@@ -680,6 +765,7 @@ export class FalqStore {
       this.#lineage.get(row.id),
       this.selection(row),
       this.#guestShares.get(row.id),
+      this.#extras(row),
     );
   }
 
@@ -732,7 +818,26 @@ export class FalqStore {
       const project = this.projectOf(row);
       if (!projects.has(project.id)) projects.set(project.id, project);
     }
-    return [...projects.values()].map(falqProjectShell);
+    return [...projects.values()].map((project) => this.projectShell(project));
+  }
+
+  projectShell(project: FalqProject): OrchestrationProjectShell {
+    return falqProjectShell(project, this.#projectFields[project.id]);
+  }
+
+  /** What this browser keeps of its projects, which Falq has no place for. */
+  get projectFields(): FalqProjectFieldsById {
+    return this.#projectFields;
+  }
+
+  setProjectFields(fields: FalqProjectFieldsById): void {
+    this.#projectFields = fields;
+    this.#emitProjects();
+  }
+
+  changeProjectFields(id: string, change: FalqProjectFields): void {
+    const fields = { ...this.#projectFields[id], ...change };
+    this.setProjectFields({ ...this.#projectFields, [id]: fields });
   }
 
   // ---- subscriptions ----
@@ -890,8 +995,10 @@ export class FalqStore {
   }
 
   config(): ServerConfig {
+    const { environmentName } = this.#settings;
+    const named = typeof environmentName === "string" && environmentName.trim() !== "";
     return falqServerConfig({
-      descriptor: this.descriptor,
+      descriptor: named ? { ...this.descriptor, label: environmentName.trim() } : this.descriptor,
       bootstrap: this.#catalog,
       settings: this.#settings,
       editors: this.#editors(),

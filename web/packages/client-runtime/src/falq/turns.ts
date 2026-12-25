@@ -27,6 +27,14 @@ export interface FalqPrompt {
   readonly attachments: ReadonlyArray<ChatAttachment>;
   readonly context?: OrchestrationMessageContext;
   readonly atMs: number;
+  /** The thread that handed its findings back with this message, which the user did not write. */
+  readonly mergedFrom?: FalqMergeSource;
+}
+
+export interface FalqMergeSource {
+  readonly threadId: string;
+  /** Empty when Falq did not say. */
+  readonly harness: string;
 }
 
 type RequestState = "pending" | "resolved" | "declined" | "cancelled";
@@ -37,6 +45,8 @@ export type FalqTurnPart =
       readonly text: string;
       readonly open: boolean;
       readonly atMs: number;
+      /** When it last grew or was ended. */
+      readonly endedAtMs: number | null;
     }
   | {
       readonly kind: "tool";
@@ -127,6 +137,8 @@ export interface FalqTurnState {
   readonly startedAtMs: number;
   readonly completedAtMs: number | null;
   readonly error: string | null;
+  /** Why the turn was interrupted; null for one a person stopped, and for any other. */
+  readonly stopReason: string | null;
   readonly usage: FalqTurnUsage | null;
   readonly context: FalqContextUsage | null;
   /** The files the turn changed, once read. */
@@ -157,6 +169,7 @@ export const newFalqTurn = (
   startedAtMs,
   completedAtMs: null,
   error: null,
+  stopReason: null,
   usage: null,
   context: null,
   files: null,
@@ -172,15 +185,19 @@ const replaceAt = <T>(items: ReadonlyArray<T>, index: number, item: T): Readonly
   items.map((existing, at) => (at === index ? item : existing));
 
 /** Ends the text being streamed: only the newest part of a turn can still grow. */
-function closeText(parts: ReadonlyArray<FalqTurnPart>): ReadonlyArray<FalqTurnPart> {
+function closeText(parts: ReadonlyArray<FalqTurnPart>, atMs: number): ReadonlyArray<FalqTurnPart> {
   const last = parts.at(-1);
   return last !== undefined && (last.kind === "text" || last.kind === "thinking") && last.open
-    ? replaceAt(parts, parts.length - 1, { ...last, open: false })
+    ? replaceAt(parts, parts.length - 1, {
+        ...last,
+        open: false,
+        endedAtMs: Math.max(last.endedAtMs ?? last.atMs, atMs),
+      })
     : parts;
 }
 
 const append = (parts: ReadonlyArray<FalqTurnPart>, part: FalqTurnPart) => [
-  ...closeText(parts),
+  ...closeText(parts, part.atMs),
   part,
 ];
 
@@ -193,9 +210,13 @@ function appendText(
   if (text === "") return parts;
   const last = parts.at(-1);
   if (last?.kind === kind && last.open) {
-    return replaceAt(parts, parts.length - 1, { ...last, text: last.text + text });
+    return replaceAt(parts, parts.length - 1, {
+      ...last,
+      text: last.text + text,
+      endedAtMs: Math.max(last.endedAtMs ?? last.atMs, atMs),
+    });
   }
-  return append(parts, { kind, text, open: true, atMs });
+  return append(parts, { kind, text, open: true, atMs, endedAtMs: atMs });
 }
 
 type ToolPart = Extract<FalqTurnPart, { readonly kind: "tool" }>;
@@ -286,11 +307,16 @@ const SETTLED_STATUS: Readonly<Record<string, OrchestrationV2RunStatus>> = {
 
 function settle(
   turn: FalqTurnState,
-  data: { readonly phase: string; readonly text: string; readonly error: string },
+  data: {
+    readonly phase: string;
+    readonly text: string;
+    readonly error: string;
+    readonly stopReason?: string;
+  },
   atMs: number,
 ): FalqTurnState {
   const status = SETTLED_STATUS[data.phase] ?? "failed";
-  const closed = closeText(turn.parts);
+  const closed = closeText(turn.parts, atMs);
   const separated = closed.some((part) => part.kind === "steer")
     ? separateSteeredText(closed, data.text)
     : closed;
@@ -308,7 +334,7 @@ function settle(
   const last = parts.at(-1);
   if (data.text !== "" && status === "completed") {
     if (last?.kind !== "text") {
-      parts = [...parts, { kind: "text", text: data.text, open: false, atMs }];
+      parts = [...parts, { kind: "text", text: data.text, open: false, atMs, endedAtMs: atMs }];
     } else if (last.text !== data.text && data.text.startsWith(last.text)) {
       parts = parts.with(-1, { ...last, text: data.text });
     }
@@ -319,6 +345,7 @@ function settle(
     parts,
     completedAtMs: atMs,
     error: status === "failed" ? (data.error === "" ? "The turn failed." : data.error) : null,
+    stopReason: status === "interrupted" ? (data.stopReason ?? null) : null,
   };
 }
 
@@ -640,7 +667,9 @@ function applyItem(
   const withParts = (parts: ReadonlyArray<FalqTurnPart>): FalqTurnState => ({ ...turn, parts });
   const add = (part: FalqTurnPart) => withParts([...turn.parts, part]);
   const said = (kind: "text" | "thinking") =>
-    item.content === "" ? turn : add({ kind, text: item.content, open: false, atMs });
+    item.content === ""
+      ? turn
+      : add({ kind, text: item.content, open: false, atMs, endedAtMs: atMs });
   switch (item.kind) {
     case "user":
     case "steer": {
@@ -652,9 +681,18 @@ function applyItem(
       const attachments = readJsonStrings(item.attachment_ids_json).flatMap(
         (id) => context.attachments.get(id) ?? [],
       );
-      const text =
-        meta.subagent_event === "merge_back" ? cleanMergeBackContent(item.content) : item.content;
-      const stored = { text, attachments, atMs };
+      const merged = meta.subagent_event === "merge_back";
+      const childThreadId = merged ? textIn(meta, "child_thread_id") : null;
+      const stored = {
+        text: merged ? cleanMergeBackContent(item.content) : item.content,
+        attachments,
+        atMs,
+        ...(childThreadId === null
+          ? {}
+          : {
+              mergedFrom: { threadId: childThreadId, harness: textIn(meta, "harness") ?? "" },
+            }),
+      };
       if (begins) {
         const prompt = context.prompts.get(turn.id) ?? {
           ...stored,
@@ -663,8 +701,9 @@ function applyItem(
         return {
           ...turn,
           prompt,
-          harness: textIn(meta, "harness") ?? turn.harness,
-          model: textIn(meta, "model") ?? turn.model,
+          // A merge names the agent of the thread it came from, not one this thread switched to.
+          harness: (merged ? null : textIn(meta, "harness")) ?? turn.harness,
+          model: (merged ? null : textIn(meta, "model")) ?? turn.model,
           reasoningEffort:
             textIn(meta, "reasoning_effort") ??
             textIn(meta, "thought_level") ??
@@ -742,6 +781,9 @@ function applyItem(
     }
   }
 }
+
+/** Shown for a turn that neither ended nor still runs. */
+const CUT_OFF_REASON = "Falq stopped while this ran";
 
 /** How the turn ended, which only its last item says. */
 function phaseOf(item: FalqTurnItem): string | null {
@@ -848,7 +890,12 @@ export function readFalqHistory(
         next.completedAtMs === null
           ? settle(
               next,
-              { phase: messagesOnly ? "done" : "cancelled", text: "", error: "" },
+              {
+                phase: messagesOnly ? "done" : "cancelled",
+                text: "",
+                error: "",
+                stopReason: CUT_OFF_REASON,
+              },
               endedAtMs,
             )
           : next,

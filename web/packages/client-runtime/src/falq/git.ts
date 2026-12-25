@@ -49,9 +49,13 @@ export const readFalqVcsStatus = Effect.fnUntraced(function* (
   if (!ok || summary == null) return NOT_A_REPOSITORY;
   const [patch, { status }] = yield* Effect.all(
     [
-      summary.changed_files === 0
-        ? Effect.succeed("")
-        : client.gitDiff(cwd).pipe(Effect.map((diff) => diff.patch)),
+      // The count can leave out files git does not track yet, which the patch has.
+      client.gitDiff(cwd).pipe(
+        Effect.map((diff) => diff.patch),
+        Effect.catch((error) =>
+          summary.changed_files === 0 ? Effect.succeed("") : Effect.fail(error),
+        ),
+      ),
       readFalqUpstream(client, cwd),
     ],
     { concurrency: 2 },
@@ -69,7 +73,7 @@ export const readFalqVcsStatus = Effect.fnUntraced(function* (
       isDefaultRef: branch !== null && isDefaultBranch(branch),
       refName: branch,
       ...(summary.head_oid === "" ? {} : { headSha: summary.head_oid }),
-      hasWorkingTreeChanges: summary.changed_files > 0,
+      hasWorkingTreeChanges: summary.changed_files > 0 || files.length > 0,
       workingTree: {
         ...(summary.repo_root === "" ? {} : { rootPath: summary.repo_root }),
         files,

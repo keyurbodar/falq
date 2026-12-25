@@ -4,6 +4,7 @@ import {
   CheckpointRef,
   CheckpointScopeId,
   ContextHandoffId,
+  ContextTransferId,
   EventId,
   MessageId,
   NodeId,
@@ -20,9 +21,11 @@ import type {
   OrchestrationV2CheckpointFileSummary,
   OrchestrationV2CheckpointScope,
   OrchestrationV2ContextHandoff,
+  OrchestrationV2ContextTransfer,
   OrchestrationV2ConversationMessage,
   OrchestrationV2DomainEvent,
   OrchestrationV2FileSearchResult,
+  OrchestrationV2ModelSwitch,
   OrchestrationV2PlanArtifact,
   OrchestrationV2ProjectedTurnItem,
   OrchestrationV2ProviderSession,
@@ -36,6 +39,7 @@ import type {
   OrchestrationV2TurnItem,
   OrchestrationV2UserInputQuestion,
 } from "@t3tools/contracts/orchestrationV2";
+import { RUN_STOPPED_BY_USER_REASON } from "@t3tools/contracts/orchestrationV2";
 import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
 import type { ProviderRequestKind } from "@t3tools/contracts/providerPolicy";
@@ -60,6 +64,7 @@ import {
   answerFalqRequest,
   applyFalqTurnEvent,
   FALQ_QUESTION_ID,
+  type FalqMergeSource,
   type FalqPrompt,
   type FalqRequestPart,
   type FalqTurnPart,
@@ -84,7 +89,13 @@ import {
 } from "./wire.ts";
 
 /** Room for every part of one turn, so later turns always sort after it. */
-const ORDINALS_PER_TURN = 100_000;
+const ORDINALS_PER_TURN = 100_000_000;
+/** Room after each part for the subagents it started. */
+const ORDINALS_PER_PART = 1_000;
+/** What comes after everything a turn did. */
+const INTERRUPT_OFFSET = ORDINALS_PER_TURN - 3;
+const ERROR_OFFSET = ORDINALS_PER_TURN - 2;
+const FORK_OFFSET = ORDINALS_PER_TURN - 1;
 
 /** Drivers that support mid-turn active steering (others queue follow-ups cleanly). */
 const ACTIVE_STEERING_DRIVERS: ReadonlySet<string> = new Set([
@@ -216,7 +227,8 @@ const EDIT_TOOLS = new Set([
   "edit",
   "write",
 ]);
-const READ_TOOLS = new Set(["read_file", "hashline_read", "glob", "grep", "fuzzy_find", "read"]);
+const FILE_READ_TOOLS = new Set(["read_file", "hashline_read", "read"]);
+const READ_TOOLS = new Set([...FILE_READ_TOOLS, "glob", "grep", "fuzzy_find"]);
 
 const textArg = (args: Readonly<Record<string, unknown>>, ...names: ReadonlyArray<string>) => {
   for (const name of names) {
@@ -557,24 +569,46 @@ export interface FalqSubagentState {
   readonly title: string;
 }
 
-function subagentTurnOf(
+/** Where among a thread's items the row of a subagent stands. */
+interface SubagentPlace {
+  readonly turnId: string;
+  readonly offset: number;
+}
+
+/** The place right after the part that delegated `task`, or null in a thread with no turns. */
+function placeSubagent(
   task: FalqSubagentState,
   turns: ReadonlyArray<FalqTurnState>,
-): FalqTurnState | undefined {
-  // The call that delegated it answered with its id.
-  return (
-    turns.findLast(({ parts }) =>
-      parts.some((part) => part.kind === "tool" && part.output.includes(task.id)),
-    ) ?? turns.findLast((candidate) => candidate.startedAtMs <= task.startedAtMs)
-  );
+  taken: Iterable<SubagentPlace>,
+): SubagentPlace | null {
+  // The call that delegated it answers with its id, before any that waits for it or asks of it.
+  const isCall = (part: FalqTurnPart) => part.kind === "tool" && part.output.includes(task.id);
+  const turn =
+    turns.find(({ parts }) => parts.some(isCall)) ??
+    turns.findLast(({ startedAtMs }) => startedAtMs <= task.startedAtMs) ??
+    turns[0];
+  if (turn === undefined) return null;
+  const call = turn.parts.findIndex(isCall);
+  const index =
+    call !== -1
+      ? call
+      : isOpenRun(turn.status)
+        ? turn.parts.length - 1
+        : turn.parts.findLastIndex(({ atMs }) => atMs <= task.startedAtMs);
+  let offset =
+    index === -1 ? leadingHandoffCount(turn) * ORDINALS_PER_PART : partOffset(turn, index);
+  const used = new Set<number>();
+  for (const place of taken) if (place.turnId === turn.id) used.add(place.offset);
+  do offset += 1;
+  while (used.has(offset));
+  return { turnId: turn.id, offset };
 }
 
 function subagentOf(
   { thread }: ThreadContext,
   task: FalqSubagentState,
-  turns: ReadonlyArray<FalqTurnState>,
+  turn: FalqTurnState | undefined,
 ): OrchestrationV2Subagent {
-  const turn = subagentTurnOf(task, turns);
   const childHarness = task.harness.trim();
   const childModel = task.model.trim();
   const childTitle = task.title.trim();
@@ -613,21 +647,16 @@ function subagentTurnItem(
   context: ThreadContext,
   task: FalqSubagentState,
   subagent: OrchestrationV2Subagent,
-  turns: ReadonlyArray<FalqTurnState>,
-  index: number,
+  turn: FalqTurnState | undefined,
+  offset: number,
 ): OrchestrationV2TurnItem {
-  const turn = subagentTurnOf(task, turns);
+  // Named after the task alone, so that its row stays one row wherever it is told of.
+  const id = `falq:subagent:${task.id}`;
   const base =
     turn !== undefined
-      ? itemBase(
-          context,
-          turn,
-          `${turn.id}:subagent:${task.id}`,
-          turn.parts.length + 1 + index,
-          task.startedAtMs,
-        )
+      ? itemBase(context, turn, id, offset, task.startedAtMs)
       : {
-          id: TurnItemId.make(`falq:${context.thread.id}:subagent:${task.id}`),
+          id: TurnItemId.make(id),
           threadId: context.thread.id,
           runId: null,
           nodeId: null,
@@ -635,7 +664,7 @@ function subagentTurnItem(
           providerTurnId: null,
           nativeItemRef: null,
           parentItemId: null,
-          ordinal: index + 1,
+          ordinal: offset,
           title: null,
           startedAt: at(task.startedAtMs),
           updatedAt: at(task.completedAtMs ?? task.startedAtMs),
@@ -702,6 +731,59 @@ function itemBase(
   };
 }
 
+/** What a fork or subagent handed back, as the message that brought it. */
+const mergeTransfer = (
+  { thread }: ThreadContext,
+  turn: FalqTurnState,
+  prompt: FalqPrompt,
+  source: FalqMergeSource,
+): OrchestrationV2ContextTransfer => ({
+  id: ContextTransferId.make(`falq:merge:${prompt.messageId}`),
+  type: "merge_back",
+  sourceThreadId: ThreadId.make(source.threadId),
+  targetThreadId: thread.id,
+  sourcePoint: { threadId: ThreadId.make(source.threadId) },
+  basePoint: null,
+  sourceProviderInstanceId:
+    source.harness === "" ? null : falqModelSelection(source.harness, "").instanceId,
+  targetProviderInstanceId: thread.providerInstanceId,
+  targetRunId: falqRunId(turn.id),
+  // Falq writes the message into the thread at once, so nothing is left to wait for.
+  status: "consumed",
+  resolution: null,
+  createdBy: "agent",
+  error: null,
+  createdAt: at(prompt.atMs),
+  updatedAt: at(prompt.atMs),
+  consumedAt: at(prompt.atMs),
+});
+
+/** How the turn's model differs from the turn before; undefined when it does not, or none is known. */
+function modelSwitchOf(
+  context: ThreadContext,
+  turn: FalqTurnState,
+  previous: FalqTurnState | undefined,
+): OrchestrationV2ModelSwitch | undefined {
+  // A handoff has a row of its own, which says the same.
+  if (previous === undefined || handoffPartOf(turn) !== undefined) return undefined;
+  const differs = (left: string | null, right: string | null) =>
+    left !== null && right !== null && left !== right;
+  const switched =
+    differs(previous.harness, turn.harness) ||
+    differs(previous.model, turn.model) ||
+    // Without an effort of its own a turn ran at the model's default.
+    (previous.model !== null &&
+      turn.model !== null &&
+      previous.reasoningEffort !== turn.reasoningEffort);
+  return switched
+    ? { from: turnModelSelection(context, previous), to: turnModelSelection(context, turn) }
+    : undefined;
+}
+
+/** The newest turn before `index` whose model is known, as merges and lost turns have none. */
+const turnBefore = (turns: ReadonlyArray<FalqTurnState>, index: number) =>
+  turns.slice(0, index).findLast(({ harness, model }) => harness !== null || model !== null);
+
 const userFields = { createdBy: "user", creationSource: "web" } as const;
 
 function promptEntities(
@@ -710,16 +792,29 @@ function promptEntities(
   prompt: FalqPrompt,
   offset: number,
   intent: "turn_start" | "queued_turn" | "steer",
+  modelSwitch?: OrchestrationV2ModelSwitch,
 ): PartEntities {
   const messageId = MessageId.make(prompt.messageId);
+  const { mergedFrom } = prompt;
+  const author =
+    mergedFrom === undefined
+      ? userFields
+      : {
+          createdBy: "agent" as const,
+          creationSource: "server" as const,
+          senderThreadId: ThreadId.make(mergedFrom.threadId),
+        };
   const body = {
     text: prompt.text,
     attachments: prompt.attachments,
     ...(prompt.context === undefined ? {} : { context: prompt.context }),
   };
   return {
+    ...(mergedFrom === undefined
+      ? {}
+      : { transfer: mergeTransfer(context, turn, prompt, mergedFrom) }),
     message: {
-      ...userFields,
+      ...author,
       ...body,
       id: messageId,
       threadId: context.thread.id,
@@ -732,8 +827,9 @@ function promptEntities(
     },
     item: {
       ...itemBase(context, turn, `${turn.id}:user:${prompt.messageId}`, offset, prompt.atMs),
-      ...userFields,
+      ...author,
       ...body,
+      ...(modelSwitch === undefined ? {} : { modelSwitch }),
       type: "user_message",
       status: "completed",
       completedAt: at(prompt.atMs),
@@ -748,6 +844,7 @@ interface PartEntities {
   readonly message?: OrchestrationV2ConversationMessage;
   readonly request?: OrchestrationV2RuntimeRequest;
   readonly handoff?: OrchestrationV2ContextHandoff;
+  readonly transfer?: OrchestrationV2ContextTransfer;
 }
 
 const REQUEST_ITEM_STATUS = {
@@ -778,6 +875,48 @@ function requestOf(
       : {}),
     ...(part.kind === "question" && part.answers !== null ? { answers: part.answers } : {}),
   };
+}
+
+const lineArg = (args: Readonly<Record<string, unknown>>, name: string) => {
+  const value = Number(args[name] ?? Number.NaN);
+  return Number.isInteger(value) && value > 0 ? value : undefined;
+};
+
+/**
+ * A file read as the app tells one from other calls: by its name, with the file and lines it asked
+ * for. The app has no type of item for it.
+ */
+function readInput(args: Readonly<Record<string, unknown>>, path: string) {
+  const start = lineArg(args, "start_line") ?? lineArg(args, "offset");
+  const limit = lineArg(args, "limit");
+  const end =
+    lineArg(args, "end_line") ?? (limit === undefined ? undefined : (start ?? 1) + limit - 1);
+  return {
+    ...args,
+    path,
+    ...(start === undefined ? {} : { start_line: start }),
+    ...(end === undefined ? {} : { end_line: end }),
+  };
+}
+
+/** What a `hashline_edit` changed: the diff it answered with, or while it runs the new lines. */
+function hashlineChange(part: Extract<FalqTurnPart, { kind: "tool" }>) {
+  const { diff } = readJsonRecord(part.output);
+  if (typeof diff === "string" && diff !== "") {
+    // Its header names no file, and the app writes one for hunks without any.
+    const hunks = diff.startsWith("@@ ") ? 0 : diff.indexOf("\n@@ ") + 1;
+    return { diffStr: diff.slice(hunks) };
+  }
+  const { edits } = readJsonRecord(part.args);
+  const lines = (Array.isArray(edits) ? edits : []).flatMap((edit: unknown) =>
+    typeof edit === "object" &&
+    edit !== null &&
+    "content" in edit &&
+    typeof edit.content === "string"
+      ? [edit.content]
+      : [],
+  );
+  return lines.length === 0 ? {} : { newStr: lines.join("\n") };
 }
 
 /** What a search printed, a result a line: `<path>:<line>:<text>`, or a path alone. */
@@ -811,6 +950,9 @@ function toolItem(
   const path = textArg(args, "path", "file_path");
   // A file change shows its diff and has no place for the reason it failed.
   const failed = part.state === "failed" && part.output !== "";
+  if (name === "hashline_edit" && path !== undefined && !failed) {
+    return { ...timing, type: "file_change", fileName: path.trim(), ...hashlineChange(part) };
+  }
   if (EDIT_TOOLS.has(name) && path !== undefined && !failed) {
     const patch = textArg(args, "patch");
     const oldStr = textArg(args, "old_str", "old_string");
@@ -822,6 +964,15 @@ function toolItem(
       ...(patch === undefined ? {} : { diffStr: patch }),
       ...(oldStr === undefined ? {} : { oldStr }),
       ...(newStr === undefined ? {} : { newStr }),
+    };
+  }
+  if (FILE_READ_TOOLS.has(name) && path !== undefined) {
+    return {
+      ...timing,
+      ...output,
+      type: "dynamic_tool",
+      toolName: name === "read" ? "read" : "read_file",
+      input: readInput(args, path.trim()),
     };
   }
   const pattern = textArg(args, "pattern", "query");
@@ -854,8 +1005,8 @@ function partEntities(
   turn: FalqTurnState,
   part: FalqTurnPart,
   index: number,
-  offset = index + 1,
 ): PartEntities {
+  const offset = partOffset(turn, index);
   const id = partId(turn, index);
   const base = itemBase(context, turn, id, offset, part.atMs);
   switch (part.kind) {
@@ -876,13 +1027,14 @@ function partEntities(
           attachments: [],
           streaming: part.open,
           createdAt: at(part.atMs),
-          updatedAt: at(part.atMs),
+          updatedAt: at(part.endedAtMs ?? part.atMs),
         },
         item: {
           ...base,
+          updatedAt: at(part.endedAtMs ?? part.atMs),
           type: "assistant_message",
           status: part.open ? "running" : "completed",
-          completedAt: part.open ? null : at(part.atMs),
+          completedAt: part.open ? null : at(part.endedAtMs ?? part.atMs),
           messageId,
           text: part.text,
           streaming: part.open,
@@ -893,9 +1045,10 @@ function partEntities(
       return {
         item: {
           ...base,
+          updatedAt: at(part.endedAtMs ?? part.atMs),
           type: "reasoning",
           status: part.open ? "running" : "completed",
-          completedAt: part.open ? null : at(part.atMs),
+          completedAt: part.open ? null : at(part.endedAtMs ?? part.atMs),
           text: part.text,
           streaming: part.open,
         },
@@ -1020,7 +1173,7 @@ function errorItem(context: ThreadContext, turn: FalqTurnState): OrchestrationV2
   if (turn.error === null) return null;
   const atMs = turn.completedAtMs ?? turn.startedAtMs;
   return {
-    ...itemBase(context, turn, `${turn.id}:error`, ORDINALS_PER_TURN - 1, atMs),
+    ...itemBase(context, turn, `${turn.id}:error`, ERROR_OFFSET, atMs),
     type: "error",
     status: "failed",
     completedAt: at(atMs),
@@ -1030,6 +1183,59 @@ function errorItem(context: ThreadContext, turn: FalqTurnState): OrchestrationV2
       code: null,
       retryable: null,
     },
+  };
+}
+
+/** That and why the turn was cut short, after all it did. */
+function interruptItem(
+  context: ThreadContext,
+  turn: FalqTurnState,
+): OrchestrationV2TurnItem | null {
+  if (turn.status !== "interrupted" && turn.status !== "cancelled") return null;
+  const atMs = turn.completedAtMs ?? turn.startedAtMs;
+  return {
+    ...itemBase(context, turn, `${turn.id}:interrupted`, INTERRUPT_OFFSET, atMs),
+    type: "run_interrupt_result",
+    // The app takes a cancelled one for a workspace that was never made.
+    status: "interrupted",
+    completedAt: at(atMs),
+    message: turn.stopReason ?? RUN_STOPPED_BY_USER_REASON,
+  };
+}
+
+/** What the turn's end adds to the timeline. */
+const endItems = (context: ThreadContext, turn: FalqTurnState) =>
+  [interruptItem(context, turn), errorItem(context, turn)].filter((item) => item !== null);
+
+/** Marks where a fork leaves what it has from the thread it came from. */
+function forkItem(
+  { thread }: ThreadContext,
+  turns: ReadonlyArray<FalqTurnState>,
+): OrchestrationV2TurnItem | null {
+  const source = thread.forkedFrom;
+  if (source === null) return null;
+  const named = turns.findIndex(({ id }) => source.type === "run" && id === source.runId);
+  const own = turns.findIndex(({ id }) => id.startsWith(`turn:${thread.id}:`));
+  // Without the turn it was forked at, the fork's own turns say where they begin.
+  const inherited = named !== -1 ? named + 1 : own !== -1 ? own : turns.length;
+  return {
+    id: TurnItemId.make(`falq:fork:${thread.id}`),
+    threadId: thread.id,
+    runId: null,
+    nodeId: null,
+    providerThreadId: falqProviderThreadId(thread.id),
+    providerTurnId: null,
+    nativeItemRef: null,
+    parentItemId: null,
+    ordinal: inherited * ORDINALS_PER_TURN + FORK_OFFSET,
+    title: null,
+    startedAt: thread.createdAt,
+    updatedAt: thread.createdAt,
+    completedAt: thread.createdAt,
+    type: "fork",
+    status: "completed",
+    source,
+    targetThreadId: thread.id,
   };
 }
 
@@ -1071,21 +1277,35 @@ function leadingHandoffCount(turn: FalqTurnState): number {
   return count;
 }
 
-function turnEntities(context: ThreadContext, turn: FalqTurnState): ReadonlyArray<PartEntities> {
-  const intent = turn.status === "queued" ? "queued_turn" : "turn_start";
-  const error = errorItem(context, turn);
-  const leading = leadingHandoffCount(turn);
+/** The prompt comes after the handoffs a turn begins with, and before all else. */
+const partOffset = (turn: FalqTurnState, index: number) =>
+  (index < leadingHandoffCount(turn) ? index : index + 1) * ORDINALS_PER_PART;
+
+function turnPromptEntities(
+  context: ThreadContext,
+  turn: FalqTurnState,
+  prompt: FalqPrompt,
+  previous: FalqTurnState | undefined,
+): PartEntities {
+  return promptEntities(
+    context,
+    turn,
+    prompt,
+    leadingHandoffCount(turn) * ORDINALS_PER_PART,
+    turn.status === "queued" ? "queued_turn" : "turn_start",
+    modelSwitchOf(context, turn, previous),
+  );
+}
+
+function turnEntities(
+  context: ThreadContext,
+  turn: FalqTurnState,
+  previous: FalqTurnState | undefined,
+): ReadonlyArray<PartEntities> {
   return [
-    ...turn.parts
-      .slice(0, leading)
-      .map((part, index) => partEntities(context, turn, part, index, index)),
-    ...(turn.prompt === null ? [] : [promptEntities(context, turn, turn.prompt, leading, intent)]),
-    ...turn.parts
-      .slice(leading)
-      .map((part, offset) =>
-        partEntities(context, turn, part, leading + offset, leading + 1 + offset),
-      ),
-    ...(error === null ? [] : [{ item: error }]),
+    ...(turn.prompt === null ? [] : [turnPromptEntities(context, turn, turn.prompt, previous)]),
+    ...turn.parts.map((part, index) => partEntities(context, turn, part, index)),
+    ...endItems(context, turn).map((item) => ({ item })),
   ];
 }
 
@@ -1222,6 +1442,8 @@ export class FalqThreadModel {
   >();
   #todos: ReadonlyArray<FalqTodo> = [];
   #subagents: ReadonlyArray<FalqSubagentState> = [];
+  /** Kept once found, so that a subagent's row stays put while the turn around it grows. */
+  readonly #subagentPlaces = new Map<string, SubagentPlace>();
   #steers: ReadonlyArray<OutgoingSteer> = [];
   readonly #btwTurns = new Map<string, FalqBtwTurnState>();
   readonly #btwListeners = new Set<(event: FalqBtwEvent, state: FalqBtwTurnState) => void>();
@@ -1330,6 +1552,8 @@ export class FalqThreadModel {
       ];
     }
     this.#turns = next;
+    // The history tells which call started each, which a live event does not.
+    this.#subagentPlaces.clear();
     this.#unclaimed = [];
     this.#unknownTurnPending = false;
     this.#steers = [];
@@ -1559,9 +1783,7 @@ export class FalqThreadModel {
     if (this.#turns.some((turn) => turn.id === turnId)) return;
     const before = this.#turns;
     const { modelSelection } = this.#context.thread;
-    const reasoning = modelSelection.options?.find(
-      (option) => option.id === FALQ_REASONING_OPTION,
-    );
+    const reasoning = modelSelection.options?.find((option) => option.id === FALQ_REASONING_OPTION);
     this.#turns = [
       ...before,
       newFalqTurn(
@@ -1732,16 +1954,29 @@ export class FalqThreadModel {
     const events: Array<EventBody> = [];
     tasks.forEach((task, index) => {
       if (previous.has(task)) return;
-      const subagent = subagentOf(this.#context, task, this.#turns);
+      const { subagent, item } = this.#subagentEntities(this.#context, task, index);
       events.push(
         { type: "subagent.updated", payload: subagent },
-        {
-          type: "turn-item.updated",
-          payload: subagentTurnItem(this.#context, task, subagent, this.#turns, index),
-        },
+        { type: "turn-item.updated", payload: item },
       );
     });
     this.#emit(events);
+  }
+
+  #subagentEntities(context: ThreadContext, task: FalqSubagentState, index: number) {
+    let place = this.#subagentPlaces.get(task.id) ?? null;
+    let turn = this.#turns.find(({ id }) => id === place?.turnId);
+    if (turn === undefined) {
+      this.#subagentPlaces.delete(task.id);
+      place = placeSubagent(task, this.#turns, this.#subagentPlaces.values());
+      turn = this.#turns.find(({ id }) => id === place?.turnId);
+      if (place !== null) this.#subagentPlaces.set(task.id, place);
+    }
+    const subagent = subagentOf(context, task, turn);
+    return {
+      subagent,
+      item: subagentTurnItem(context, task, subagent, turn, place?.offset ?? index + 1),
+    };
   }
 
   /** How full Falq says the model's context is, for a thread whose turns ran before this opened. */
@@ -1778,8 +2013,12 @@ export class FalqThreadModel {
     cwd: string,
     contextWindow: number | null = this.#context.contextWindow,
   ): void {
+    const before = this.#context.thread.forkedFrom;
     this.#context = { thread, cwd, contextWindow };
-    if (this.loaded) {
+    if (!this.loaded) return;
+    // The row that marks a fork is told of only in a snapshot.
+    if (JSON.stringify(before) !== JSON.stringify(thread.forkedFrom)) this.#emitSnapshot();
+    else {
       this.#emit([
         { type: "thread.metadata-updated", payload: thread },
         { type: "provider-session.updated", payload: sessionOf(this.#context, this.#turns) },
@@ -1796,18 +2035,17 @@ export class FalqThreadModel {
     const effectiveContext = thread === context.thread ? context : { ...context, thread };
     const queued = this.#queuedTurns;
     const held = this.queueHeld;
-    const entities = [...this.#turns, ...queued.map(({ turn }) => turn)].flatMap((turn) =>
-      turnEntities(effectiveContext, turn),
+    const entities = [...this.#turns, ...queued.map(({ turn }) => turn)].flatMap(
+      (turn, index, turns) => turnEntities(effectiveContext, turn, turnBefore(turns, index)),
     );
-    const subagents = this.#subagents.map((task) =>
-      subagentOf(effectiveContext, task, this.#turns),
+    const delegated = this.#subagents.map((task, index) =>
+      this.#subagentEntities(effectiveContext, task, index),
     );
-    const subagentItems = this.#subagents.map((task, index) =>
-      subagentTurnItem(effectiveContext, task, subagents[index]!, this.#turns, index),
-    );
+    const fork = forkItem(effectiveContext, this.#turns);
     const items = [
       ...entities.flatMap(({ item }) => (item === null ? [] : [item])),
-      ...subagentItems,
+      ...delegated.map(({ item }) => item),
+      ...(fork === null ? [] : [fork]),
     ].toSorted((left, right) => left.ordinal - right.ordinal);
     const checkpointed = this.#turns.filter(hasCheckpoint);
     const handoffs = entities.flatMap(({ handoff }) => (handoff === undefined ? [] : [handoff]));
@@ -1819,7 +2057,7 @@ export class FalqThreadModel {
       ],
       attempts: [],
       nodes: [],
-      subagents,
+      subagents: delegated.map(({ subagent }) => subagent),
       providerSessions: this.#turns.length === 0 ? [] : [sessionOf(effectiveContext, this.#turns)],
       providerThreads:
         this.#turns.length === 0 ? [] : [providerThreadOf(effectiveContext, this.#turns, handoffs)],
@@ -1831,10 +2069,10 @@ export class FalqThreadModel {
       checkpointScopes: checkpointed.length === 0 ? [] : [scopeOf(effectiveContext)],
       checkpoints: checkpointed.map((turn) => checkpointOf(effectiveContext, turn)),
       contextHandoffs: handoffs,
-      contextTransfers: [],
+      contextTransfers: entities.flatMap(({ transfer }) => transfer ?? []),
       visibleTurnItems: items.map((item, position): OrchestrationV2ProjectedTurnItem => ({
         position,
-        visibility: "local",
+        visibility: item === fork ? "synthetic" : "local",
         sourceThreadId: thread.id,
         sourceItemId: item.id,
         item,
@@ -1905,7 +2143,7 @@ export class FalqThreadModel {
     const events: Array<EventBody> = [];
     const context = this.#context;
     let sessionChanged = false;
-    for (const turn of this.#turns) {
+    for (const [position, turn] of this.#turns.entries()) {
       const old = previous.get(turn.id);
       if (old === turn) continue;
       if (old !== undefined && this.#emitTextDelta(old, turn)) continue;
@@ -1928,17 +2166,17 @@ export class FalqThreadModel {
           { type: "checkpoint.captured", payload: checkpointOf(context, turn) },
         );
       }
-      const leading = leadingHandoffCount(turn);
       const changed = turn.parts.flatMap((part, index) =>
-        old?.parts[index] === part
-          ? []
-          : [partEntities(context, turn, part, index, index < leading ? index : index + 1)],
+        old?.parts[index] === part ? [] : [partEntities(context, turn, part, index)],
       );
-      if (turn.prompt !== null && (old === undefined || old.prompt !== turn.prompt)) {
-        const intent = turn.status === "queued" ? "queued_turn" : "turn_start";
-        changed.unshift(promptEntities(context, turn, turn.prompt, leading, intent));
+      // A handoff that comes first moves the prompt down.
+      const moved = old !== undefined && leadingHandoffCount(old) !== leadingHandoffCount(turn);
+      if (turn.prompt !== null && (old?.prompt !== turn.prompt || moved)) {
+        changed.unshift(
+          turnPromptEntities(context, turn, turn.prompt, turnBefore(this.#turns, position)),
+        );
       }
-      for (const { item, message, request, handoff } of changed) {
+      for (const { item, message, request, handoff, transfer } of changed) {
         if (message !== undefined) events.push({ type: "message.updated", payload: message });
         if (request !== undefined) {
           events.push({ type: "runtime-request.updated", payload: request });
@@ -1946,15 +2184,21 @@ export class FalqThreadModel {
         if (handoff !== undefined) {
           events.push({ type: "context-handoff.updated", payload: handoff });
         }
+        if (transfer !== undefined) {
+          events.push({ type: "context-transfer.updated", payload: transfer });
+        }
         if (item !== null) events.push({ type: "turn-item.updated", payload: item });
       }
-      const error = turn.error === old?.error ? null : errorItem(context, turn);
-      if (error !== null) events.push({ type: "turn-item.updated", payload: error });
+      if (turn.status !== old?.status || turn.error !== old.error) {
+        for (const item of endItems(context, turn)) {
+          events.push({ type: "turn-item.updated", payload: item });
+        }
+      }
     }
     if (sessionChanged) {
       const handoffs = this.#turns.flatMap((turn) =>
-        turnEntities(context, turn).flatMap(({ handoff }) =>
-          handoff === undefined ? [] : [handoff],
+        turn.parts.flatMap((part, index) =>
+          part.kind === "handoff" ? (partEntities(context, turn, part, index).handoff ?? []) : [],
         ),
       );
       events.unshift(

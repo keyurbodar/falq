@@ -156,7 +156,7 @@ describe("arranging threads", () => {
         yield* dispatch(session, { type: "thread.group.set", threadId: T1, group: null });
         const row = server.threads[0]!;
         expect(row.pinned).toBe(false);
-        expect(falqOrganization(row)).toEqual({ active: "c" });
+        expect(falqOrganization(row)).toEqual({ active: "c", activeAt: expect.any(Number) });
         expect(falqTags(row)).toEqual(["bug", "ui"]);
       }),
     );

@@ -17,6 +17,11 @@ const Organization = Schema.Struct({
   /** When the thread was kept from settling by itself. */
   autoSettleOffAt: Schema.optionalKey(Schema.Number),
   group: Schema.optionalKey(ThreadGroup),
+  /** When the thread was last put in its place, settled and so on; its row keeps no such times. */
+  activeAt: Schema.optionalKey(Schema.Number),
+  settledAt: Schema.optionalKey(Schema.Number),
+  unsettledAt: Schema.optionalKey(Schema.Number),
+  snoozedAt: Schema.optionalKey(Schema.Number),
 });
 export type FalqOrganization = typeof Organization.Type;
 

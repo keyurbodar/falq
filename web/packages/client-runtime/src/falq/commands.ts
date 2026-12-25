@@ -29,6 +29,7 @@ import {
   falqConfigOverrides,
   falqModelFields,
   falqThreadModes,
+  falqThreadWorktreePath,
   falqWorktreePath,
   isFolderProjectId,
   isOpenRun,
@@ -218,7 +219,10 @@ const dispatchMessage = Effect.fnUntraced(function* (
   const { threadId } = command;
   const activity = store.activity(threadId);
   const running =
-    activity !== undefined && (activity.status === "running" || activity.status === "waiting");
+    activity !== undefined &&
+    (activity.status === "starting" ||
+      activity.status === "running" ||
+      activity.status === "waiting");
   if (command.modelSelection !== undefined) {
     const row = yield* requireThread(context, threadId);
     const { harness, model } = falqModelFields(command.modelSelection);
@@ -510,11 +514,13 @@ export const launchFalqThread = Effect.fnUntraced(function* (
     if (strategy.type === "worktree") {
       const { baseRef } = strategy;
       const remote = strategy.startFromOrigin === true && baseRef !== undefined;
+      const branch = strategy.branch ?? `falq/${id.slice(0, 8)}`;
       cwd = yield* createFalqWorktree(context, project.cwd, {
-        branch: strategy.branch ?? `falq/${id.slice(0, 8)}`,
+        branch,
         create: true,
         baseRef: remote && !baseRef.startsWith("origin/") ? `origin/${baseRef}` : baseRef,
       });
+      context.store.setBranch(cwd, branch);
     }
     yield* createFalqThread(context, {
       ...input,
@@ -596,6 +602,8 @@ const forkThread = Effect.fnUntraced(function* (
     relationship: "fork",
     is_side_chat: sideChat,
     forked_from_turn_id: turnId ?? "",
+    worktree_path: "",
+    worktree_branch: "",
   };
   const source = store.thread(sourceThreadId);
   const optimistic = source !== undefined;
@@ -659,8 +667,8 @@ const mergeBack = Effect.fnUntraced(function* (
 });
 
 /**
- * Puts files back as they were after the checkpoint's turn, by undoing the later turns from the
- * newest on; the conversation stays. Without the files it is the conversation that goes back.
+ * Takes the conversation back to the checkpoint's turn, and the files with it unless they are to
+ * stay: the later turns are undone from the newest on.
  */
 const rollback = Effect.fnUntraced(function* (
   { client, store }: FalqCommandContext,
@@ -673,14 +681,17 @@ const rollback = Effect.fnUntraced(function* (
   if (turns.some((turn) => isOpenRun(turn.status))) {
     return yield* falqRejection("Stop the running turn before going back.");
   }
-  if (command.restoreFiles === false) {
-    yield* client.rewindThread(threadId, checkpointId);
-    // No event tells of the turns that are gone.
-    store.reloadThread(threadId);
-    return;
+  if (command.restoreFiles !== false) {
+    // A turn whose files were never read may have changed some; undoing one that did not is harmless.
+    const later = turns.slice(kept + 1).filter((turn) => turn.files?.length !== 0);
+    yield* Effect.forEach(later.toReversed(), (turn) => client.undoTurn(turn.id), {
+      discard: true,
+    });
   }
-  const later = turns.slice(kept + 1).filter((turn) => (turn.files?.length ?? 0) > 0);
-  yield* Effect.forEach(later.toReversed(), (turn) => client.undoTurn(turn.id), { discard: true });
+  // Only once the files are back, since the rewind forgets the turns that changed them.
+  yield* client.rewindThread(threadId, checkpointId);
+  // No event tells of the turns that are gone.
+  store.reloadThread(threadId);
 });
 
 /** Moves the thread to `cwd`. A server too old to know of it answers with the thread unmoved. */
@@ -697,6 +708,9 @@ export const moveFalqThread = Effect.fnUntraced(function* (
     return yield* new FalqUnsupportedError({ method: "moving a thread to another folder" });
   }
 });
+
+/** Settling and unsettling move a thread, so where it was dragged to no longer counts. */
+const UNPLACED = { active: undefined, activeAt: undefined };
 
 /** Changes how the user arranged the thread; an undefined field is dropped. */
 const organizeThread = Effect.fnUntraced(function* (
@@ -721,7 +735,7 @@ const moveWorkspace = Effect.fnUntraced(function* (
   const { store } = context;
   const row = yield* requireThread(context, command.threadId);
   const from = store.projectOf(row);
-  const worktree = row.cwd !== "" && row.cwd !== from.cwd ? row.cwd : null;
+  const worktree = falqThreadWorktreePath(row, from, store.lineage(row.id));
   if (from.id !== command.expectedProjectId || worktree !== command.expectedWorktreePath) {
     return yield* falqRejection("The thread has moved to another folder in the meantime.");
   }
@@ -834,15 +848,52 @@ export function dispatchFalqCommand(
     case "thread.unarchive":
       return patch(command.threadId, { archived: false });
     case "thread.settle":
-      return patch(command.threadId, { settled: true });
-    case "thread.unsettle":
-      return patch(command.threadId, { settled: false });
+      return organizeThread(
+        context,
+        command.threadId,
+        {
+          ...UNPLACED,
+          settledAt:
+            command.settledAt === undefined
+              ? store.now()
+              : DateTime.toEpochMillis(command.settledAt),
+          unsettledAt: undefined,
+        },
+        { settled: true },
+      );
+    case "thread.unsettle": {
+      // An undo puts back the time from before the thread was settled.
+      const { restoreUnsettledAt: restored } = command;
+      return organizeThread(
+        context,
+        command.threadId,
+        {
+          ...UNPLACED,
+          settledAt: undefined,
+          unsettledAt:
+            restored === undefined
+              ? store.now()
+              : restored === null
+                ? undefined
+                : Date.parse(restored),
+        },
+        { settled: false },
+      );
+    }
     case "thread.snooze":
-      return patch(command.threadId, {
-        snoozed_until_ms: DateTime.toEpochMillis(DateTime.makeUnsafe(command.snoozedUntil)),
-      });
+      return organizeThread(
+        context,
+        command.threadId,
+        { snoozedAt: store.now() },
+        { snoozed_until_ms: DateTime.toEpochMillis(DateTime.makeUnsafe(command.snoozedUntil)) },
+      );
     case "thread.unsnooze":
-      return patch(command.threadId, { snoozed_until_ms: 0 });
+      return organizeThread(
+        context,
+        command.threadId,
+        { snoozedAt: undefined },
+        { snoozed_until_ms: 0 },
+      );
     case "thread.pin":
       return command.orderKey === undefined
         ? patch(command.threadId, { pinned: true })
@@ -852,7 +903,10 @@ export function dispatchFalqCommand(
     case "thread.pin.reorder":
       return organizeThread(context, command.threadId, { pin: command.orderKey });
     case "thread.active.reorder":
-      return organizeThread(context, command.threadId, { active: command.orderKey });
+      return organizeThread(context, command.threadId, {
+        active: command.orderKey,
+        activeAt: store.now(),
+      });
     case "thread.auto-settle.set":
       return organizeThread(context, command.threadId, {
         autoSettleOffAt: command.enabled ? undefined : store.now(),
@@ -888,16 +942,31 @@ export function dispatchFalqCommand(
           command.threadId,
           DateTime.toEpochMillis(DateTime.makeUnsafe(command.visitedAt)),
         );
-        if (row.unread) yield* patch(command.threadId, { unread: false });
+        if (!row.unread) return;
+        yield* patch(command.threadId, { unread: false }).pipe(
+          Effect.tapError(() => Effect.sync(() => store.markUnread(command.threadId))),
+        );
       });
     case "thread.mark-unread":
-      return patch(command.threadId, { unread: true });
+      return Effect.gen(function* () {
+        const row = yield* requireThread(context, command.threadId);
+        store.markUnread(command.threadId);
+        yield* patch(command.threadId, { unread: true }).pipe(
+          Effect.tapError(() =>
+            Effect.sync(() => {
+              if (!row.unread) store.visit(command.threadId, 0);
+            }),
+          ),
+        );
+      });
     case "thread.metadata.update":
       return Effect.gen(function* () {
         const row = yield* requireThread(context, command.threadId);
         const project = store.projectOf(row);
+        // The app names the worktree it knows of along with other changes, which is no move.
+        const current = falqThreadWorktreePath(row, project, store.lineage(row.id));
         const cwd =
-          command.worktreePath === undefined
+          command.worktreePath === undefined || command.worktreePath === current
             ? row.cwd
             : threadFolder(project, command.worktreePath);
         if (cwd !== row.cwd) yield* moveFalqThread(context, command.threadId, cwd);

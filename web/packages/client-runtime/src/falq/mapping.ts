@@ -13,6 +13,7 @@ import type { AuthSessionState, ServerAuthDescriptor } from "@t3tools/contracts/
 import { AuthStandardClientScopes } from "@t3tools/contracts/auth";
 import {
   type ExecutionEnvironmentDescriptor,
+  type ExecutionEnvironmentPlatformOs,
   ORCHESTRATION_PROTOCOL_VERSION,
 } from "@t3tools/contracts/environment";
 import type { ThreadGuestShare } from "@t3tools/contracts/guestShare";
@@ -36,7 +37,7 @@ import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 
 import { FALQ_BLOB_MAX_BYTES, type FalqThreadPatch } from "./client.ts";
-import type { FalqSettings } from "./settings.ts";
+import type { FalqProjectFields, FalqSettings } from "./settings.ts";
 import { falqOrganization, falqTags } from "./organize.ts";
 import type {
   FalqBootstrap,
@@ -63,20 +64,33 @@ export function falqEnvironmentId(
   serverEnvironmentId?: string,
 ): EnvironmentId {
   const stable = serverEnvironmentId?.trim() ?? "";
-  if (stable !== "") return EnvironmentId.make(stable);
+  return stable === "" ? falqLegacyEnvironmentId(httpBaseUrl) : EnvironmentId.make(stable);
+}
+
+/** The id an environment had before servers reported their own, made from its address. */
+export function falqLegacyEnvironmentId(httpBaseUrl: string): EnvironmentId {
   const host = new URL(httpBaseUrl).host.toLowerCase().replace(/[^a-z0-9]+/g, "-");
   return EnvironmentId.make(`falq-${host.replace(/^-+|-+$/g, "")}`);
 }
 
+const PLATFORMS: Readonly<Record<string, ExecutionEnvironmentPlatformOs>> = {
+  linux: "linux",
+  macos: "darwin",
+  darwin: "darwin",
+  windows: "windows",
+  win32: "windows",
+};
+
 /** Capabilities name only what Falq's API serves; an absent one hides its UI. */
 export function falqDescriptor(
   httpBaseUrl: string,
-  health: Pick<FalqHealth, "status" | "engine" | "version"> & { readonly environment_id?: string },
+  health: Pick<FalqHealth, "status" | "engine" | "version"> &
+    Partial<Pick<FalqHealth, "environment_id" | "hostname" | "os">>,
 ): ExecutionEnvironmentDescriptor {
   return {
     environmentId: falqEnvironmentId(httpBaseUrl, health.environment_id),
-    label: "Falq",
-    platform: { os: "unknown", arch: "other" },
+    label: health.hostname?.trim() || new URL(httpBaseUrl).hostname || "Falq",
+    platform: { os: PLATFORMS[health.os?.toLowerCase() ?? ""] ?? "unknown", arch: "other" },
     serverVersion: health.version === "" ? "unknown" : health.version,
     orchestrationProtocolVersion: ORCHESTRATION_PROTOCOL_VERSION,
     capabilities: {
@@ -369,7 +383,11 @@ export function falqServerConfig(input: {
 
 const folderName = (path: string) => path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
 
-export function falqProjectShell(project: FalqProject): OrchestrationProjectShell {
+export function falqProjectShell(
+  project: FalqProject,
+  /** What this browser keeps of it. */
+  fields: FalqProjectFields = {},
+): OrchestrationProjectShell {
   const workspaceRoot = project.cwd.trim() === "" ? "." : project.cwd;
   const name = project.name.trim();
   return {
@@ -385,6 +403,7 @@ export function falqProjectShell(project: FalqProject): OrchestrationProjectShel
     scripts: [],
     createdAt: iso(project.created_at),
     updatedAt: iso(project.updated_at),
+    ...fields,
   };
 }
 
@@ -540,6 +559,43 @@ export const falqRequestId = (callId: string) => RuntimeRequestId.make(callId);
 export const falqSessionId = (threadId: string) => ProviderSessionId.make(`falq:${threadId}`);
 export const falqProviderThreadId = (threadId: string) => ProviderThreadId.make(`falq:${threadId}`);
 
+const trimEnd = (path: string) => path.replace(/[\\/]+$/, "");
+const isWithin = (root: string, path: string) =>
+  path === root || path.startsWith(`${root}/`) || path.startsWith(`${root}\\`);
+
+/** The worktree Falq recorded for the thread, unless the thread has moved out of it since. */
+function recordedWorktree(row: Pick<FalqThread, "cwd">, lineage: FalqLineage | undefined) {
+  const path = trimEnd(lineage?.worktree_path ?? "");
+  return path !== "" && (row.cwd === "" || isWithin(path, trimEnd(row.cwd))) ? path : null;
+}
+
+/** The worktree the thread works in; null for a thread in its project's own files. */
+export function falqThreadWorktreePath(
+  row: Pick<FalqThread, "cwd">,
+  project: FalqProject,
+  lineage?: FalqLineage,
+): string | null {
+  const recorded = recordedWorktree(row, lineage);
+  if (recorded !== null) return recorded;
+  const isOwnFolder = row.cwd !== "" && row.cwd !== project.cwd;
+  return isOwnFolder && findFalqProject([project], row.cwd)?.path === null ? row.cwd : null;
+}
+
+/** What is known of a thread from elsewhere than its row. */
+export interface FalqThreadExtras {
+  /** The branch last seen checked out in the thread's folder. */
+  readonly branch?: string | null;
+  readonly runningSubagentCount?: number;
+  /** When its newest turn was asked for; absent when none is known. */
+  readonly requestedAtMs?: number | undefined;
+}
+
+/** Rows do not say whether a thread ever ran, but a summary or an agent's session comes of it. */
+const hasRun = (row: FalqThread) =>
+  row.unread ||
+  row.brief !== "" ||
+  (row.provider_session_ids_json !== "" && row.provider_session_ids_json !== "{}");
+
 /** The thread fields its row alone decides, shared by the sidebar and the open thread. */
 export function falqAppThread(
   row: FalqThread,
@@ -550,10 +606,11 @@ export function falqAppThread(
   /** The model with the settings chosen for it, when they are for the model the row names. */
   chosen?: ModelSelection,
   guestShare?: ThreadGuestShare | null,
+  extras: FalqThreadExtras = {},
 ): OrchestrationV2AppThread {
   const id = ThreadId.make(row.id);
   const modelSelection = chosen ?? falqModelSelection(row.harness, row.model);
-  const updatedAt = at(row.updated_at);
+  const changedAt = at(row.updated_at);
   const completed = completedAtMs ?? row.updated_at;
   const organization = falqOrganization(row);
   return {
@@ -563,24 +620,37 @@ export function falqAppThread(
     providerInstanceId: modelSelection.instanceId,
     modelSelection,
     ...falqThreadModes(row),
-    branch: null,
-    worktreePath: row.cwd !== "" && row.cwd !== project.cwd ? row.cwd : null,
+    branch:
+      (recordedWorktree(row, lineage) === null ? "" : (lineage?.worktree_branch ?? "")) ||
+      extras.branch ||
+      null,
+    worktreePath: falqThreadWorktreePath(row, project, lineage),
     activeProviderThreadId:
-      completedAtMs !== null || row.unread ? falqProviderThreadId(row.id) : null,
+      completedAtMs !== null || extras.requestedAtMs !== undefined || hasRun(row)
+        ? falqProviderThreadId(row.id)
+        : null,
     ...lineageOf(id, lineage),
     createdBy: "user",
     creationSource: "web",
     createdAt: at(row.created_at),
-    updatedAt,
-    archivedAt: row.archived ? updatedAt : null,
-    settledOverride: row.settled ? "settled" : null,
-    settledAt: row.settled ? updatedAt : null,
+    // The app drops a shell older than the run it tells of, so this is never before the run.
+    updatedAt: at(Math.max(row.updated_at, completedAtMs ?? 0, extras.requestedAtMs ?? 0)),
+    archivedAt: row.archived ? changedAt : null,
+    settledOverride: row.settled
+      ? "settled"
+      : organization.unsettledAt === undefined
+        ? null
+        : "active",
+    settledAt: row.settled ? at(organization.settledAt ?? row.updated_at) : null,
+    unsettledAt:
+      row.settled || organization.unsettledAt === undefined ? null : at(organization.unsettledAt),
     snoozedUntil: row.snoozed_until_ms > 0 ? at(row.snoozed_until_ms) : null,
-    snoozedAt: row.snoozed_until_ms > 0 ? updatedAt : null,
-    pinnedAt: row.pinned ? updatedAt : null,
+    snoozedAt: row.snoozed_until_ms > 0 ? at(organization.snoozedAt ?? row.updated_at) : null,
+    pinnedAt: row.pinned ? changedAt : null,
     tags: falqTags(row) as NonNullable<OrchestrationV2AppThread["tags"]>,
     pinOrderKey: organization.pin ?? null,
     activeOrderKey: organization.active ?? null,
+    activeOrderAt: organization.activeAt === undefined ? null : at(organization.activeAt),
     autoSettleDisabledAt:
       organization.autoSettleOffAt === undefined ? null : at(organization.autoSettleOffAt),
     group: organization.group ?? null,
@@ -599,6 +669,7 @@ export function falqThreadShell(
   lineage?: FalqLineage,
   chosen?: ModelSelection,
   guestShare?: ThreadGuestShare | null,
+  extras: FalqThreadExtras = {},
 ): OrchestrationV2ThreadShell {
   const thread = falqAppThread(
     row,
@@ -608,10 +679,13 @@ export function falqThreadShell(
     lineage,
     chosen,
     guestShare,
+    { requestedAtMs: activity?.requestedAtMs, ...extras },
   );
   // Rows do not say whether a thread ever ran, except that an unread one must have.
   const settled = row.unread ? { id: `turn:${row.id}:stored`, atMs: row.updated_at } : null;
   const open = activity !== undefined && isOpenRun(activity.status);
+  // How many items there are is not known, only whether there are any.
+  const itemCount = activity !== undefined || hasRun(row) ? 1 : 0;
   return {
     ...thread,
     latestRunId:
@@ -644,7 +718,8 @@ export function falqThreadShell(
     latestVisibleMessage: null,
     latestUserMessageAt: activity === undefined ? null : at(activity.requestedAtMs),
     hasActionableProposedPlan: false,
-    itemCount: 0,
-    visibleItemCount: 0,
+    itemCount,
+    visibleItemCount: itemCount,
+    runningSubagentCount: extras.runningSubagentCount ?? 0,
   };
 }

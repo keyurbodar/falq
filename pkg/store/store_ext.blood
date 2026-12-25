@@ -1,0 +1,198 @@
+/// What extensions attach to threads, projects and files, the errors their UI reports, and the browser's login sessions.
+namespace store
+
+/// Adds the tables of this file to a database that lacks them. Safe to repeat.
+pub fn converge_ext_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS entity_marks (entity_kind TEXT NOT NULL, entity_id TEXT NOT NULL, ext_id TEXT NOT NULL, key TEXT NOT NULL, value_json TEXT NOT NULL, updated_at_ms INTEGER NOT NULL, PRIMARY KEY (entity_kind, entity_id, ext_id, key))")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_entity_marks_ext ON entity_marks(ext_id)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS ext_ui_errors (id INTEGER PRIMARY KEY AUTOINCREMENT, ext_id TEXT NOT NULL, bundle_hash TEXT NOT NULL DEFAULT '', surface TEXT NOT NULL DEFAULT '', message TEXT NOT NULL, stack TEXT NOT NULL DEFAULT '', created_at_ms INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_ext_ui_errors_ext ON ext_ui_errors(ext_id, id DESC)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS browser_sessions (token_hash TEXT PRIMARY KEY, created_at_ms INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0)")?
+}
+
+// ---- entity marks ----
+
+/// The longest kind, id, extension id or key of a mark.
+pub const ENTITY_MARK_MAX_NAME_BYTES: u64 = 1024u64
+pub const ENTITY_MARK_MAX_VALUE_BYTES: u64 = 16_384u64
+pub const ENTITY_MARKS_MAX_PER_EXT: i64 = 10_000i64
+
+/// A value that extension `ext_id` keeps on a thread, project or file.
+@derive(std.Json, Eq, Show)
+pub struct EntityMark {
+    /// `thread`, `project`, `file` or whatever else the UI can show marks on.
+    pub entity_kind: str
+    pub entity_id: str
+    pub ext_id: str
+    pub key: str
+    pub value_json: str
+    pub updated_at_ms: i64 = 0i64
+}
+
+/// Stores `mark` over the one with the same key; false, with nothing written, when its value is not JSON, a part is empty
+/// or too long, or the extension already has [[ENTITY_MARKS_MAX_PER_EXT]] others.
+pub fn Store.set_entity_mark(mut s: Store, mark: EntityMark) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    for name in [mark.entity_kind.clone(), mark.entity_id.clone(), mark.ext_id.clone(), mark.key.clone()] {
+        if name.is_empty() || name.len() > ENTITY_MARK_MAX_NAME_BYTES {
+            return false
+        }
+    }
+    if mark.value_json.len() > ENTITY_MARK_MAX_VALUE_BYTES || (try std.json.Value.parse(mark.value_json)).is_err() {
+        return false
+    }
+    let row: Vec<bsqlite.OwnedVal> = [
+        sql_text(mark.entity_kind), sql_text(mark.entity_id), sql_text(mark.ext_id), sql_text(mark.key), sql_text(mark.value_json), .Int(mark.updated_at_ms),
+    ]
+    // The count and the write share one write lock, so concurrent writers cannot pass the cap together.
+    s.db.transaction_immediate { mut db =>
+        let known = db.query_params("SELECT 1 FROM entity_marks WHERE entity_kind = ? AND entity_id = ? AND ext_id = ? AND key = ?", row.view_of()[0u64..4u64])?
+        let fits = !known.rows.is_empty()
+        if !fits {
+            let rs = db.query_params("SELECT COUNT(*) FROM entity_marks WHERE ext_id = ?", row.view_of()[2u64..3u64])?
+            fits = val_int(rs.rows[0].vals[0]) < ENTITY_MARKS_MAX_PER_EXT
+        }
+        if fits {
+            let _ = db.exec_params(
+                "INSERT OR REPLACE INTO entity_marks (entity_kind, entity_id, ext_id, key, value_json, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?)",
+                row.view_of(),
+            )?
+        }
+        fits
+    }?
+}
+
+/// Names one [[EntityMark]].
+@derive(std.Json, Eq, Show)
+pub struct EntityMarkKey {
+    pub entity_kind: str
+    pub entity_id: str
+    pub ext_id: str
+    pub key: str
+}
+
+/// False when there is no such mark.
+pub fn Store.delete_entity_mark(mut s: Store, mark: EntityMarkKey) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(mark.entity_kind), sql_text(mark.entity_id), sql_text(mark.ext_id), sql_text(mark.key)]
+    s.db.exec_params("DELETE FROM entity_marks WHERE entity_kind = ? AND entity_id = ? AND ext_id = ? AND key = ?", params.view_of())? > 0i64
+}
+
+/// The marks of every extension on one entity, by extension and key.
+pub fn Store.list_entity_marks(mut s: Store, entity_kind: str, entity_id: str) -> Vec<EntityMark> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(entity_kind), sql_text(entity_id)]
+    let rs = s.db.query_params(
+        "SELECT entity_kind, entity_id, ext_id, key, value_json, updated_at_ms FROM entity_marks WHERE entity_kind = ? AND entity_id = ? ORDER BY ext_id ASC, key ASC",
+        params.view_of(),
+    )?
+    [EntityMark {
+        entity_kind: val_text(r.vals[0]),
+        entity_id: val_text(r.vals[1]),
+        ext_id: val_text(r.vals[2]),
+        key: val_text(r.vals[3]),
+        value_json: val_text(r.vals[4]),
+        updated_at_ms: val_int(r.vals[5]),
+    } for r in rs.rows]
+}
+
+/// Removes all that an extension marked, and answers how many marks that were.
+pub fn Store.delete_entity_marks_for_ext(mut s: Store, ext_id: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(ext_id)]
+    s.db.exec_params("DELETE FROM entity_marks WHERE ext_id = ?", params.view_of())?
+}
+
+// ---- UI errors ----
+
+/// How many errors are kept for each extension.
+pub const EXT_UI_ERRORS_KEPT: i64 = 100i64
+/// A page may report any text, so no part of it is kept beyond this.
+pub const EXT_UI_ERROR_MAX_BYTES: u64 = 16_384u64
+
+/// An error that the UI of an extension raised in a browser.
+@derive(std.Json, Eq, Show)
+pub struct ExtUiError {
+    /// Assigned when the error is recorded; larger is newer.
+    pub id: i64 = 0i64
+    pub ext_id: str
+    pub bundle_hash: str = ""
+    /// The token, slot or page that crashed.
+    pub surface: str = ""
+    pub message: str
+    pub stack: str = ""
+    pub created_at_ms: i64 = 0i64
+}
+
+priv fn bounded_error_text(text: str) -> bsqlite.OwnedVal {
+    sql_text(text[0u64..text.floor_char_boundary(std.num.min(text.len(), EXT_UI_ERROR_MAX_BYTES))])
+}
+
+/// Keeps `e` and drops all but the newest [[EXT_UI_ERRORS_KEPT]] of its extension.
+pub fn Store.record_ext_ui_error(mut s: Store, e: ExtUiError) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let row: Vec<bsqlite.OwnedVal> = [
+        bounded_error_text(e.ext_id), bounded_error_text(e.bundle_hash), bounded_error_text(e.surface), bounded_error_text(e.message), bounded_error_text(e.stack), .Int(e.created_at_ms),
+    ]
+    let old: Vec<bsqlite.OwnedVal> = [bounded_error_text(e.ext_id), bounded_error_text(e.ext_id), .Int(EXT_UI_ERRORS_KEPT)]
+    s.db.transaction_immediate { mut db =>
+        let _ = db.exec_params("INSERT INTO ext_ui_errors (ext_id, bundle_hash, surface, message, stack, created_at_ms) VALUES (?, ?, ?, ?, ?, ?)", row.view_of())?
+        let _ = db.exec_params(
+            "DELETE FROM ext_ui_errors WHERE ext_id = ? AND id NOT IN (SELECT id FROM ext_ui_errors WHERE ext_id = ? ORDER BY id DESC LIMIT ?)",
+            old.view_of(),
+        )?
+    }?
+}
+
+/// The errors of one extension, or of all for an empty `ext_id`, newest first.
+pub fn Store.list_ext_ui_errors(mut s: Store, ext_id: str = "", limit: i64 = EXT_UI_ERRORS_KEPT) -> Vec<ExtUiError> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(ext_id), sql_text(ext_id), .Int(std.num.clamp(limit, 1i64, EXT_UI_ERRORS_KEPT))]
+    let rs = s.db.query_params(
+        "SELECT id, ext_id, bundle_hash, surface, message, stack, created_at_ms FROM ext_ui_errors WHERE ? = '' OR ext_id = ? ORDER BY id DESC LIMIT ?",
+        params.view_of(),
+    )?
+    [ExtUiError {
+        id: val_int(r.vals[0]),
+        ext_id: val_text(r.vals[1]),
+        bundle_hash: val_text(r.vals[2]),
+        surface: val_text(r.vals[3]),
+        message: val_text(r.vals[4]),
+        stack: val_text(r.vals[5]),
+        created_at_ms: val_int(r.vals[6]),
+    } for r in rs.rows]
+}
+
+/// Answers how many errors were removed.
+pub fn Store.clear_ext_ui_errors(mut s: Store, ext_id: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(ext_id)]
+    s.db.exec_params("DELETE FROM ext_ui_errors WHERE ext_id = ?", params.view_of())?
+}
+
+// ---- browser sessions ----
+
+/// Only the hash of a session token is stored, so what the database holds opens no session.
+priv fn session_token_hash(token: str) -> bsqlite.OwnedVal {
+    sql_text(sha256_hex(std.bytes.of_str(token)))
+}
+
+/// Opens a session that lasts `ttl_ms` and answers its token, for an `HttpOnly; SameSite=Strict` cookie. The token is
+/// told only here.
+pub fn Store.create_browser_session(mut s: Store, now_ms: i64, ttl_ms: i64) -> str needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error, std.os.Errno } {
+    let token = std.enc.hex_str(std.sys.Random.bytes(32u64)?)
+    let row: Vec<bsqlite.OwnedVal> = [session_token_hash(token), .Int(now_ms), .Int(now_ms + ttl_ms)]
+    let _ = s.db.exec_params("INSERT INTO browser_sessions (token_hash, created_at_ms, expires_at_ms, revoked) VALUES (?, ?, ?, 0)", row.view_of())?
+    token
+}
+
+/// Whether `token` belongs to a session that is neither expired nor revoked.
+pub fn Store.verify_browser_session(mut s: Store, token: str, now_ms: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [session_token_hash(token), .Int(now_ms)]
+    !s.db.query_params("SELECT 1 FROM browser_sessions WHERE token_hash = ? AND expires_at_ms > ? AND revoked = 0", params.view_of())?.rows.is_empty()
+}
+
+/// Ends the session of `token`; false when there was none to end.
+pub fn Store.revoke_browser_session(mut s: Store, token: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [session_token_hash(token)]
+    s.db.exec_params("UPDATE browser_sessions SET revoked = 1 WHERE token_hash = ? AND revoked = 0", params.view_of())? > 0i64
+}
+
+/// Forgets the sessions that have expired, and answers how many those were.
+pub fn Store.prune_expired_browser_sessions(mut s: Store, now_ms: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [.Int(now_ms)]
+    s.db.exec_params("DELETE FROM browser_sessions WHERE expires_at_ms <= ?", params.view_of())?
+}

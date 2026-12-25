@@ -1,13 +1,62 @@
 /// Backend extensions: single `.lua` files, directories with an `extension.toml` or `plugin.toml`, and packs of both.
 /// Finds them, applies `[extensions]` of `config.toml`, orders them by what they require, says which built-in tools they
-/// hide or replace, and installs and removes them.
+/// hide or replace and who gets which part of the UI, and installs and removes them.
 namespace agent
+
+/// What an extension may do. All that its `[caps]` table does not switch on is denied.
+@derive(std.Json, Eq, Show, Copy)
+pub struct ExtensionCaps {
+    pub kv: bool = false
+    pub hooks: bool = false
+    /// Registering commands, and calling the server's tools, documents, threads and events from RPC and HTTP handlers.
+    pub commands: bool = false
+    pub vault: bool = false
+    pub http: bool = false
+    pub ui_slots: bool = false
+    /// Replacing or wrapping a component; a wrapper decides whether what it wraps shows at all.
+    pub ui_replace: bool = false
+}
+
+/// The React part of an extension.
+@derive(std.Json, Eq, Show)
+pub struct ExtensionUiConfig {
+    /// The full path of the module to build; empty when there is no UI.
+    pub entry: str = ""
+    /// The full path of a stylesheet besides those the module imports; empty when the manifest names none.
+    pub style: str = ""
+    /// When the UI loads it.
+    pub activation: str = "startup"
+    pub replaces_tokens: Vec<str> = []
+    pub wraps_tokens: Vec<str> = []
+    pub slots: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ExtensionThemeConfig {
+    /// The full path of the theme's JSON; empty when there is no theme.
+    pub file: str = ""
+    pub id: str = ""
+    pub label: str = ""
+    /// `light`, `dark` or `both`.
+    pub appearance: str = "both"
+}
+
+/// What the user lets one workspace extension do that others of its kind may not. It holds for the extension of that id at
+/// that path only, so that another workspace cannot claim it by using the same id.
+@derive(std.Json, Eq, Show)
+pub struct ExtensionTrustGrant {
+    pub id: str
+    pub path: str
+    pub vault: bool = false
+    pub ui_replace: bool = false
+}
 
 @derive(std.Json, Eq, Show)
 pub struct ExtensionManifest {
     pub id: str
     pub name: str
     pub version: str = "0.1.0"
+    pub api_version: str = "1.0"
     /// `lua` or `command`.
     pub kind: str = "command"
     /// The path of the `.lua` script, or the shell command that answers hooks.
@@ -36,6 +85,13 @@ pub struct ExtensionManifest {
     pub fail_mode: str = "open"
     /// `user`, `config` or `workspace`: which root it was found in.
     pub source: str = "user"
+    /// `user` or `workspace`. All that comes with a workspace is `workspace`, whatever its manifest says.
+    pub trust_scope: str = "user"
+    /// The higher one wins a component that several extensions want.
+    pub priority: i64 = 0i64
+    pub ui: ExtensionUiConfig = ExtensionUiConfig {}
+    pub theme: ExtensionThemeConfig = ExtensionThemeConfig {}
+    pub caps: ExtensionCaps = ExtensionCaps {}
     /// `<source>:<path>` of the extension with the same id that this one hides; empty when there is none.
     pub shadowed_from: str = ""
     /// The directory of the manifest, or the `.lua` file.
@@ -44,6 +100,8 @@ pub struct ExtensionManifest {
     pub pack: str = ""
     /// `[extensions.<id>.settings]` as JSON.
     pub settings_json: str = "{}"
+    /// The JSON Schema of those settings.
+    pub settings_schema_json: str = "{}"
 }
 
 /// What the hooks and tools of the extension run as. It keeps `source`, which decides who gets vault secrets.
@@ -135,6 +193,9 @@ priv fn manifest_commands(t: toml.Value, owner: str, dir: str) -> Vec<CommandInf
             if id.is_empty() {
                 fail manifest_error(dir, "a command needs an 'id'")
             }
+            if is_core_command(id) {
+                fail manifest_error(dir, "command '${id}': 'core:' commands are reserved")
+            }
             out.push(CommandInfo { id: id, description: manifest_str(item, "description", "", dir)?, owner: owner.clone() })
         }
         .Some(_) => fail manifest_error(dir, "'commands' must be [[commands]] tables")
@@ -166,6 +227,137 @@ priv fn manifest_bool(t: toml.Value, key: str, default: bool, dir: str) -> bool 
     }
 }
 
+priv fn manifest_table(t: toml.Value, key: str, dir: str) -> Option<toml.Value> fails { CommandError } {
+    match t.get(key) {
+        .None => .None
+        .Some(.Table { entries }) => .Some(.Table(entries.clone()))
+        .Some(_) => fail manifest_error(dir, "'${key}' must be a table")
+    }
+}
+
+priv const EXTENSION_API: str = "1.0"
+
+priv fn manifest_api(t: toml.Value, dir: str) -> str fails { CommandError } {
+    if t.get("api_version").is_some() && t.get("api").is_some() {
+        fail manifest_error(dir, "'api_version' and 'api' are the same setting; keep one")
+    }
+    let version = manifest_str(t, if t.get("api").is_some() { "api" } else { "api_version" }, EXTENSION_API, dir)?
+    if version != EXTENSION_API {
+        fail manifest_error(dir, "'api_version' is '${version}', but this version of falq has ${EXTENSION_API}")
+    }
+    version
+}
+
+/// A capability that is misspelled fails, since leaving it out would only show as something that does not work.
+priv fn manifest_caps(t: toml.Value, dir: str) -> ExtensionCaps fails { CommandError } {
+    let caps = ExtensionCaps {}
+    if manifest_table(t, "caps", dir)? is .Some(.Table { entries }) {
+        for e in entries {
+            let .Bool { v } = e.value else { fail manifest_error(dir, "'caps.${e.key}' must be true or false") }
+            match e.key {
+                "kv" => { caps.kv = v }
+                "hooks" => { caps.hooks = v }
+                "commands" => { caps.commands = v }
+                "vault" => { caps.vault = v }
+                "http" => { caps.http = v }
+                "ui_slots" => { caps.ui_slots = v }
+                "ui_replace" => { caps.ui_replace = v }
+                _ => fail manifest_error(dir, "'caps.${e.key}' is not a capability")
+            }
+        }
+    }
+    caps
+}
+
+/// A token names a component as `chat.composer`, `renderer.toolCard:bash` or, for all of a kind, `renderer.toolCard:*`.
+priv fn is_ui_token(name: str) -> bool {
+    let plain = if name.ends_with(":*") { name[0u64..name.len() - 2u64].clone() } else { name.clone() }
+    for b in std.bytes.of_str(plain) {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-' || b == ':'
+        if !ok {
+            return false
+        }
+    }
+    !plain.is_empty()
+}
+
+priv fn manifest_tokens(t: toml.Value, key: str, dir: str) -> Vec<str> fails { CommandError } {
+    let names = manifest_strs(t, key, dir)?
+    for name in names {
+        if !is_ui_token(name) {
+            fail manifest_error(dir, "'ui.${key}': '${name}' is not a name such as 'chat.composer'")
+        }
+        if is_sealed_surface(name) {
+            fail manifest_error(dir, sealed_message(name))
+        }
+    }
+    names
+}
+
+priv const UI_ENTRY: str = "ui/index.tsx"
+
+priv fn manifest_ui(t: toml.Value, dir: str) -> ExtensionUiConfig fails { CommandError } {
+    let .Some(ui) = manifest_table(t, "ui", dir)? else { return ExtensionUiConfig {} }
+    ExtensionUiConfig {
+        entry: std.path.join(dir, inner_path(manifest_str(ui, "entry", UI_ENTRY, dir)?, "ui.entry", dir)?),
+        style: manifest_path(ui, "style", dir)?,
+        activation: manifest_str(ui, "activation", "startup", dir)?,
+        replaces_tokens: manifest_tokens(ui, "replaces_tokens", dir)?,
+        wraps_tokens: manifest_tokens(ui, "wraps_tokens", dir)?,
+        slots: manifest_tokens(ui, "slots", dir)?,
+    }
+}
+
+priv fn manifest_theme(t: toml.Value, id: str, name: str, dir: str) -> ExtensionThemeConfig fails { CommandError } {
+    let .Some(theme) = manifest_table(t, "theme", dir)? else { return ExtensionThemeConfig {} }
+    let appearance = manifest_str(theme, "appearance", "both", dir)?
+    if appearance != "light" && appearance != "dark" && appearance != "both" {
+        fail manifest_error(dir, "'theme.appearance' must be \"light\", \"dark\" or \"both\"")
+    }
+    ExtensionThemeConfig {
+        file: std.path.join(dir, inner_path(manifest_str(theme, "file", "theme.json", dir)?, "theme.file", dir)?),
+        id: manifest_str(theme, "id", id, dir)?,
+        label: manifest_str(theme, "label", name, dir)?,
+        appearance: appearance,
+    }
+}
+
+/// The members of a pack, listed under `[pack]` or, as in older packs, at the top.
+priv fn manifest_members(t: toml.Value, dir: str) -> Vec<str> fails { CommandError } {
+    let named = manifest_strs(t, "members", dir)?
+    if manifest_table(t, "pack", dir)? is .Some(pack) {
+        if t.get("members").is_some() {
+            fail manifest_error(dir, "'members' and 'pack.members' are the same setting; keep one")
+        }
+        named = manifest_strs(pack, "members", dir)?
+    }
+    [inner_path(m, "members", dir)? for m in named]
+}
+
+priv fn manifest_scope(t: toml.Value, dir: str) -> str fails { CommandError } {
+    let scope = manifest_str(t, "trust_scope", "user", dir)?
+    if scope != "user" && scope != WORKSPACE {
+        fail manifest_error(dir, "'trust_scope' must be \"user\" or \"workspace\"")
+    }
+    scope
+}
+
+priv fn manifest_priority(t: toml.Value, dir: str) -> i64 fails { CommandError } {
+    match t.get("priority") {
+        .None => 0i64
+        .Some(.Int { v }) => v
+        .Some(_) => fail manifest_error(dir, "'priority' must be a whole number")
+    }
+}
+
+priv fn manifest_schema(t: toml.Value, dir: str) -> str fails { CommandError } {
+    let schema = manifest_str(t, "settings_schema_json", "{}", dir)?
+    if !((try std.json.Value.parse(schema)) is .Ok(v) && v.is_object()) {
+        fail manifest_error(dir, "'settings_schema_json' must be a JSON object")
+    }
+    schema
+}
+
 /// Reads the text of an `extension.toml` or `plugin.toml` that lies in `dir`. It takes all that [[parse_plugin_toml]]
 /// takes, and `server` as another name for the `entrypoint` of a `command` extension.
 pub fn parse_extension_toml(raw: str, dir: str) -> ExtensionManifest fails { CommandError } {
@@ -180,6 +372,13 @@ pub fn parse_extension_toml(raw: str, dir: str) -> ExtensionManifest fails { Com
     }
     ExtensionManifest {
         id: base.id.clone(),
+        api_version: manifest_api(root, dir)?,
+        trust_scope: manifest_scope(root, dir)?,
+        priority: manifest_priority(root, dir)?,
+        ui: manifest_ui(root, dir)?,
+        theme: manifest_theme(root, base.id, base.name, dir)?,
+        caps: manifest_caps(root, dir)?,
+        settings_schema_json: manifest_schema(root, dir)?,
         name: base.name,
         version: base.version,
         kind: base.kind,
@@ -190,7 +389,7 @@ pub fn parse_extension_toml(raw: str, dir: str) -> ExtensionManifest fails { Com
         provides: manifest_strs(root, "provides", dir)?,
         disable_tools: manifest_strs(root, "disable_tools", dir)?,
         overrides_tool: manifest_overrides(root, base.tools, dir)?,
-        members: [inner_path(m, "members", dir)? for m in manifest_strs(root, "members", dir)?],
+        members: manifest_members(root, dir)?,
         skills_dir: manifest_path(root, "skills_dir", dir)?,
         mcp_config: manifest_path(root, "mcp_config", dir)?,
         tools: base.tools,
@@ -239,6 +438,11 @@ priv fn is_lua_file(path: str) -> bool needs { std.sys.Fs } {
     path.ends_with(LUA_SUFFIX) && target_kind(path) == .Some(std.sys.FileKind.File)
 }
 
+/// The full paths of what the manifest names besides scripts.
+priv fn named_files(m: ExtensionManifest) -> Vec<str> {
+    [at.clone() for at in [m.skills_dir.clone(), m.mcp_config.clone(), m.ui.entry.clone(), m.ui.style.clone(), m.theme.file.clone()] if !at.is_empty()]
+}
+
 /// Fails when a symlink leads what the manifest `m` names, and what is there, out of its directory. A lua script must
 /// also pass the narrower check that [[LuaPluginPool]] makes before it reads one.
 priv fn check_links(m: ExtensionManifest) needs { std.sys.Fs } fails { CommandError } {
@@ -246,11 +450,7 @@ priv fn check_links(m: ExtensionManifest) needs { std.sys.Fs } fails { CommandEr
     if m.kind == LUA_KIND {
         named.push(m.entrypoint.clone())
     }
-    for extra in [m.skills_dir.clone(), m.mcp_config.clone()] {
-        if !extra.is_empty() {
-            named.push(extra.clone())
-        }
-    }
+    named.append_move(named_files(m))
     let root = std.path.resolve(m.path) catch { std.sys.IoError { .. } => fail manifest_error(m.path, "cannot resolve ${m.path}") }
     for at in named {
         let real = std.path.resolve(at) catch {
@@ -326,7 +526,7 @@ priv fn load_extension(path: str, depth: u64 = 1u64) -> Vec<ExtensionManifest> n
 }
 
 /// Every extension directly in `root`, in name order, with those of one id side by side unresolved.
-priv fn scan_extension_root(root: str, source: str) -> ExtensionScan needs { std.sys.Fs } {
+priv fn scan_extension_root(root: str, source: str, in_workspace: bool = false) -> ExtensionScan needs { std.sys.Fs } {
     let found = ExtensionScan { extensions: [], skipped: [] }
     let entries = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => return found }
     for e in entries {
@@ -337,6 +537,9 @@ priv fn scan_extension_root(root: str, source: str) -> ExtensionScan needs { std
         match try load_extension(path) {
             .Ok(group) => for m in move group {
                 m.source = source.clone()
+                if in_workspace {
+                    m.trust_scope = WORKSPACE
+                }
                 found.extensions.push(m)
             }
             .Err(e) => found.skipped.push(SkippedExtension { path: path, reason: e.message })
@@ -382,8 +585,8 @@ priv fn config_root(path: str, cwd: str, home: str) -> Option<str> {
 /// Finds the extensions in `<home>/.falq/extensions` and `<home>/.falq/plugins` (`source: "user"`), in each of
 /// `config.paths` (`"config"`), and in `<cwd>/.falq/extensions` (`"workspace"`). The first of an id wins, so a workspace
 /// never replaces what the user installed. Pass an empty `cwd` for a workspace that is not trusted, and then also a `config`
-/// without that workspace's own `config.toml`.
-pub fn scan_extensions(cwd: str, home: str, config: store.ExtensionsConfig) -> ExtensionScan needs { std.sys.Fs } {
+/// without that workspace's own `config.toml`. Take `grants` from the user's own `config.toml` only.
+pub fn scan_extensions(cwd: str, home: str, config: store.ExtensionsConfig, grants: Vec<ExtensionTrustGrant> = []) -> ExtensionScan needs { std.sys.Fs } {
     let roots: Vec<(str, str)> = []
     if !home.is_empty() {
         roots.push((extensions_dir(home), "user"))
@@ -399,19 +602,37 @@ pub fn scan_extensions(cwd: str, home: str, config: store.ExtensionsConfig) -> E
     }
     let out = ExtensionScan { extensions: [], skipped: [] }
     let seen: Set<str> = Set.new()
+    let workspace = if cwd.is_empty() { "" } else { std.path.resolve(cwd) ?? cwd.clone() }
     for (root, source) in roots {
+        let real = std.path.resolve(root) ?? root.clone()
         // One directory under two names would shadow itself.
-        if !seen.insert(std.path.resolve(root) ?? root.clone()) {
+        if !seen.insert(real.clone()) {
             continue
         }
-        let found = scan_extension_root(root, source)
+        // A workspace's `config.toml` may name a path of its own, which is no more trusted than its `.falq/extensions`.
+        let own = source == "config" && !workspace.is_empty() && std.path.is_under_in(std.path.host_flavor(), real, workspace)
+        let found = scan_extension_root(root, source, source == WORKSPACE || own)
         add_unshadowed(mut out.extensions, found.extensions)
         for s in found.skipped {
             out.skipped.push(s.clone())
         }
     }
     configure_extensions(mut out.extensions, config)
+    for e in mut out.extensions {
+        e.caps = e.allowed_caps(grants)
+    }
     out
+}
+
+/// The capabilities the manifest asks for, without `vault` and `ui_replace` for a workspace extension that the user has
+/// not granted them.
+pub fn ExtensionManifest.allowed_caps(e: ExtensionManifest, grants: [ExtensionTrustGrant]) -> ExtensionCaps {
+    let caps = e.caps
+    if e.trust_scope == WORKSPACE {
+        caps.vault = caps.vault && grants.any({ g => g.vault && g.id == e.id && g.path == e.path })
+        caps.ui_replace = caps.ui_replace && grants.any({ g => g.ui_replace && g.id == e.id && g.path == e.path })
+    }
+    caps
 }
 
 /// Applies the user's settings. `disabled` outranks `enabled = true`, and switching off a pack switches off its members.
@@ -564,6 +785,150 @@ priv fn tool_conflicts(tool: str, ordered: [ExtensionManifest]) -> Vec<str> {
 /// The `params_json` of a tool whose manifest gives none.
 priv const NO_PARAMS: str = "{\"type\":\"object\"}"
 
+// ---- UI tokens ----
+
+priv const WORKSPACE: str = "workspace"
+/// Approvals, secret prompts, trust and permission dialogs and the recovery bar: what the user must be able to believe.
+priv const SEALED_SURFACES: str = "security."
+priv const CORE_COMMANDS: str = "core:"
+
+/// Whether no extension may touch the surface `name`, however it is spelled.
+pub fn is_sealed_surface(name: str) -> bool {
+    std.text.ascii_lower_str(name.trim()).starts_with(SEALED_SURFACES)
+}
+
+pub fn is_core_command(id: str) -> bool {
+    std.text.ascii_lower_str(id.trim()).starts_with(CORE_COMMANDS)
+}
+
+priv fn sealed_message(name: str) -> str {
+    "'${name}' is a security surface, which no extension may replace, wrap or add to"
+}
+
+/// Why `m` may take no part in the UI, if so. A manifest from a file was checked when it was read; one that was stored or
+/// sent was not.
+priv fn reserved_claim(m: ExtensionManifest) -> Option<str> {
+    for names in [m.ui.replaces_tokens.clone(), m.ui.wraps_tokens.clone(), m.ui.slots.clone()] {
+        for name in names {
+            if is_sealed_surface(name) {
+                return .Some(sealed_message(name))
+            }
+        }
+    }
+    for c in m.commands {
+        if is_core_command(c.id) {
+            return .Some("command '${c.id}': 'core:' commands are reserved")
+        }
+    }
+    .None
+}
+
+/// Who renders one component.
+@derive(std.Json, Eq, Show)
+pub struct TokenChain {
+    pub token: str
+    /// The extension whose component takes the place of the built-in one; empty when none does.
+    pub replaced_by: str = ""
+    /// The extensions around it, outermost first.
+    pub wrapped_by: Vec<str> = []
+}
+
+/// Two extensions replace the same component, and the user has not said which.
+@derive(std.Json, Eq, Show)
+pub struct TokenConflictDiagnostic {
+    pub token: str
+    pub winner: str
+    pub loser: str
+    pub message: str
+    /// The lines of `config.toml` that settle it.
+    pub fix: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TokenResolutionReport {
+    /// By token.
+    pub chains: Vec<TokenChain> = []
+    pub conflicts: Vec<TokenConflictDiagnostic> = []
+    /// Extensions that claim a security surface or a `core:` command. They get no part of the UI.
+    pub rejected: Vec<SkippedExtension> = []
+    /// What an extension asks for without the capability, and pins that choose nothing, as sentences for the user.
+    pub notes: Vec<str> = []
+}
+
+priv fn token_pin(token: str, id: str) -> str {
+    "[ui.tokens]\n${toml.format_toml_string(token)} = ${toml.format_toml_string(id)}"
+}
+
+/// Says which of the enabled `manifests`, in the order of [[order_extensions]], renders what. The higher priority goes
+/// first, then the one that loads first: it is the outermost wrapper, and it replaces a component that others want too,
+/// unless `user_token_pins`, the `[ui.tokens]` of `config.toml`, names another.
+pub fn resolve_token_conflicts(manifests: [ExtensionManifest], user_token_pins: Map<str, str>) -> TokenResolutionReport {
+    let out = TokenResolutionReport {}
+    let ranked: Vec<u64> = []
+    let tokens: Set<str> = Set.new()
+    for i in 0u64..manifests.len() {
+        let m = manifests[i].clone()
+        if !m.enabled {
+            continue
+        }
+        if reserved_claim(m) is .Some(why) {
+            out.rejected.push(SkippedExtension { path: m.path, reason: "extension '${m.id}': ${why}" })
+            continue
+        }
+        if !m.ui.slots.is_empty() && !m.caps.ui_slots {
+            out.notes.push("extension '${m.id}' adds to ${std.text.join(m.ui.slots, ", ")} but lacks the 'ui_slots' capability")
+        }
+        let wanted = m.ui.replaces_tokens
+        wanted.append_move(m.ui.wraps_tokens)
+        if wanted.is_empty() {
+            continue
+        }
+        if !m.caps.ui_replace {
+            out.notes.push("extension '${m.id}' replaces or wraps ${std.text.join(wanted, ", ")} but lacks the 'ui_replace' capability")
+            continue
+        }
+        ranked.push(i)
+        for token in move wanted {
+            let _ = tokens.insert(token)
+        }
+    }
+    ranked.sort_by { a, b =>
+        let by_priority = manifests[b].priority.cmp(manifests[a].priority)
+        if by_priority == .Equal { a.cmp(b) } else { by_priority }
+    }
+    for token in user_token_pins.keys_view() {
+        let pinned = user_token_pins.get_cloned(token) ?? ""
+        if !ranked.any({ i => manifests[i].id == pinned && manifests[i].ui.replaces_tokens.contains(token) }) {
+            out.notes.push("[ui.tokens] gives '${token}' to '${pinned}', which does not replace it")
+        }
+    }
+    let names = tokens.items()
+    names.sort()
+    for token in names {
+        let replacing = [manifests[i].id.clone() for i in ranked if manifests[i].ui.replaces_tokens.contains(token)]
+        let chain = TokenChain { token: token.clone(), wrapped_by: [manifests[i].id.clone() for i in ranked if manifests[i].ui.wraps_tokens.contains(token)] }
+        let pinned = user_token_pins.get_cloned(token) ?? ""
+        if replacing.contains(pinned) {
+            chain.replaced_by = pinned
+        } else if !replacing.is_empty() {
+            let winner = replacing[0].clone()
+            chain.replaced_by = winner.clone()
+            for loser in replacing.slice(1u64, replacing.len()) {
+                let fix = token_pin(token, winner)
+                out.conflicts.push(TokenConflictDiagnostic {
+                    token: token.clone(),
+                    winner: winner.clone(),
+                    loser: loser.clone(),
+                    message: "extensions '${winner}' and '${loser}' both replace '${token}', and '${winner}' wins. Put this in config.toml to keep it so, or name '${loser}' instead:\n${fix}",
+                    fix: fix,
+                })
+            }
+        }
+        out.chains.push(chain)
+    }
+    out
+}
+
 // ---- hooks ----
 
 pub const HOOK_BEFORE_TOOL: u64 = 1u64
@@ -697,8 +1062,8 @@ priv fn check_extension_files(m: ExtensionManifest) needs { std.sys.Fs } fails {
             fail manifest_error(m.id, "'${m.id}' has no file '${std.path.relative(m.path, script)}'")
         }
     }
-    for extra in [m.skills_dir.clone(), m.mcp_config.clone()] {
-        if !extra.is_empty() && target_kind(extra).is_none() {
+    for extra in named_files(m) {
+        if target_kind(extra).is_none() {
             fail manifest_error(m.id, "'${m.id}' has no '${std.path.relative(m.path, extra)}'")
         }
     }

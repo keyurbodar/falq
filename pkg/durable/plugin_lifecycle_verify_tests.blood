@@ -1,0 +1,402 @@
+/// Exhaustive check of the real [[PluginLifecycle]] against an independent account of what built, runs and crashed.
+/// The machine only compares times with each other, so the model keeps "now" at 0 and moves past crashes back.
+namespace durable
+
+priv const LIFECYCLE_MAX_STATES: u64 = 200_000u64
+priv const LIFECYCLE_HASHES: [str; 3] = ["a", "b", "c"]
+/// What a build that failed would have been called.
+priv const LIFECYCLE_BAD_HASH: str = "bad"
+/// Sums of these land just inside, on and just past both ends of the crash window.
+priv const LIFECYCLE_TICKS_MS: [i64; 2] = [5_000i64, 5_001i64]
+/// All that is older than the window is equally old.
+priv const LIFECYCLE_OLDEST_MS: i64 = 10_001i64
+
+@derive(Copy, Eq, Hash, Show)
+priv enum LifecycleOp {
+    Begin
+    Succeed { hash: u64 }
+    Fail
+    Crash
+    Reset
+    Enable
+    Disable
+    Rollback
+    Tick { ms: i64 }
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum LifecycleAct {
+    Do { op: LifecycleOp }
+    /// A call that changed nothing. Kept apart so that fairness cannot be met by calls without effect.
+    Refuse { op: LifecycleOp }
+}
+
+/// The first per-call law that a transition broke.
+@derive(Copy, Eq, Hash, Show)
+priv enum LifecycleBreach {
+    None
+    RefusedCallChangedState
+    LateBuildAccepted
+    CrashLoopNotQuarantined
+    QuarantinedWithoutCrashLoop
+    WrongRollback
+}
+
+@derive(Eq, Hash, Show)
+priv struct LifecycleSpecState {
+    pub real: PluginLifecycle
+    /// The good bundles that can still be mounted, newest first.
+    pub good: Vec<str>
+    /// The bundle the user sees; empty when there is none.
+    pub mounted: str
+    pub building: bool
+    pub disabled: bool
+    /// Quarantined, or it would be if it were not disabled.
+    pub locked: bool
+    /// How long ago the running extension crashed, for each crash since the user last cleared them.
+    pub crash_ages: Vec<i64>
+    pub breach: LifecycleBreach
+}
+
+/// A fault injected around the real call, to show that the checks can fail.
+@derive(Copy, Eq, Show)
+priv enum LifecycleBug {
+    None
+    FailedBuildClobbersLastGood
+    FailedBuildUnmounts
+    LateBuildMounts
+    ThirdCrashForgiven
+    WindowEndsEarly
+    WindowNeverEnds
+    QuarantineKeepsMounted
+    DisableKeepsMounted
+    EnableForgetsQuarantine
+    RollbackRemountsCrashed
+    SafeModeIgnored
+}
+
+@derive(Copy)
+priv struct LifecycleSpec { bug: LifecycleBug }
+
+priv fn LifecycleSpecState.new(last_good_hash: str) -> LifecycleSpecState {
+    LifecycleSpecState {
+        real: PluginLifecycle.new(last_good_hash),
+        good: if last_good_hash.is_empty() { [] } else { [last_good_hash.clone()] },
+        mounted: "",
+        building: false,
+        disabled: false,
+        locked: false,
+        crash_ages: [],
+        breach: .None,
+    }
+}
+
+priv fn LifecycleSpecState.blame(mut n: LifecycleSpecState, holds: bool, breach: LifecycleBreach) {
+    if !holds && n.breach == .None {
+        n.breach = breach
+    }
+}
+
+priv fn lifecycle_crash(m: LifecycleSpec, s: LifecycleSpecState, mut n: LifecycleSpecState) -> bool {
+    if m.bug == .WindowEndsEarly && n.real.is_mounted() {
+        n.real.crashes_ms.retain({ at => 0i64 - at < PLUGIN_CRASH_WINDOW_MS })
+    }
+    if m.bug == .WindowNeverEnds && n.real.is_mounted() {
+        for at in mut n.real.crashes_ms {
+            at = 0i64
+        }
+    }
+    let quarantined = n.real.record_runtime_crash(0i64)
+    if m.bug == .ThirdCrashForgiven && quarantined {
+        n.real.phase = .Active
+        n.real.running = true
+        quarantined = false
+    }
+    if m.bug == .QuarantineKeepsMounted && quarantined {
+        n.real.running = true
+    }
+    if s.mounted.is_empty() {
+        n.blame(!quarantined, .QuarantinedWithoutCrashLoop)
+        return quarantined
+    }
+    n.crash_ages.push(0i64)
+    let recent: u64 = 0u64
+    for age in n.crash_ages {
+        if age <= 10_000i64 {
+            recent += 1u64
+        }
+    }
+    if recent >= 3u64 {
+        n.blame(quarantined && n.real.phase == .Quarantined, .CrashLoopNotQuarantined)
+        n.locked = true
+        n.building = false
+        n.mounted = ""
+    } else {
+        n.blame(!quarantined, .QuarantinedWithoutCrashLoop)
+    }
+    true
+}
+
+priv fn lifecycle_rollback(m: LifecycleSpec, s: LifecycleSpecState, mut n: LifecycleSpecState) -> bool {
+    let ok = n.real.rollback_to_last_good()
+    if m.bug == .RollbackRemountsCrashed && s.real.phase == .Quarantined {
+        n.real = PluginLifecycle { phase: .Active, running: true, crashes_ms: [], ..s.real.clone() }
+        ok = true
+    }
+    // What runs or crashed is the newest good bundle, so from there a rollback goes one further back.
+    let skip: u64 = if s.locked || s.real.phase == .Active { 1u64 } else { 0u64 }
+    let can = !s.building && !s.disabled && s.good.len() > skip
+    n.blame(ok == can, .WrongRollback)
+    if can {
+        n.good = s.good.slice(skip, s.good.len())
+        n.mounted = n.good[0].clone()
+        n.locked = false
+        n.crash_ages = []
+    }
+    ok
+}
+
+/// Runs one real call on a copy of `s` and records any law its result breaks.
+priv fn lifecycle_apply(m: LifecycleSpec, s: LifecycleSpecState, op: LifecycleOp) -> LifecycleSpecState {
+    let n = s.clone()
+    let ok = true
+    match op {
+        .Begin => {
+            ok = n.real.begin_build()
+            n.building = n.building || ok
+        }
+        .Succeed { hash } => {
+            let h = LIFECYCLE_HASHES[hash].clone()
+            ok = n.real.build_succeeded(h)
+            if m.bug == .LateBuildMounts && !ok {
+                n.real.last_good_hash = h.clone()
+                n.real.phase = .Active
+                n.real.running = true
+                ok = true
+            }
+            n.blame(ok == s.building, .LateBuildAccepted)
+            if s.building {
+                if s.good.is_empty() || s.good[0] != h {
+                    n.good = [h.clone()]
+                    if !s.good.is_empty() {
+                        n.good.push(s.good[0].clone())
+                    }
+                }
+                n.mounted = h
+                n.building = false
+            }
+        }
+        .Fail => {
+            ok = n.real.build_failed()
+            if m.bug == .FailedBuildClobbersLastGood && ok {
+                n.real.last_good_hash = LIFECYCLE_BAD_HASH
+            }
+            if m.bug == .FailedBuildUnmounts && ok {
+                n.real.running = false
+            }
+            n.blame(ok == s.building, .LateBuildAccepted)
+            n.building = false
+        }
+        .Crash => { ok = lifecycle_crash(m, s, mut n) }
+        .Reset => {
+            ok = n.real.reset_quarantine()
+            if ok {
+                n.locked = false
+                n.crash_ages = []
+            }
+        }
+        .Enable => {
+            ok = n.real.enable()
+            if m.bug == .EnableForgetsQuarantine && ok {
+                n.real.phase = .Unloaded
+            }
+            n.disabled = n.disabled && !ok
+        }
+        .Disable => {
+            ok = n.real.disable()
+            if m.bug == .DisableKeepsMounted && ok {
+                n.real.running = s.real.running
+            }
+            if ok {
+                n.disabled = true
+                n.building = false
+                n.mounted = ""
+            }
+        }
+        .Rollback => { ok = lifecycle_rollback(m, s, mut n) }
+        .Tick { ms } => {
+            for at in mut n.real.crashes_ms {
+                at = std.num.max(at - ms, 0i64 - LIFECYCLE_OLDEST_MS)
+            }
+            n.crash_ages = [age + ms for age in s.crash_ages if age + ms <= 10_000i64]
+        }
+    }
+    n.blame(ok || n.real == s.real, .RefusedCallChangedState)
+    n
+}
+
+priv fn lifecycle_ops() -> Vec<LifecycleOp> {
+    let ops: Vec<LifecycleOp> = [.Begin, .Fail, .Crash, .Reset, .Enable, .Disable, .Rollback]
+    for i in 0u64..LIFECYCLE_HASHES.len() {
+        ops.push(.Succeed { hash: i })
+    }
+    for ms in LIFECYCLE_TICKS_MS {
+        ops.push(.Tick { ms: ms })
+    }
+    ops
+}
+
+impl verify.Named<LifecycleAct> for LifecycleSpec {
+    fn action_name(_m: LifecycleSpec, a: LifecycleAct) -> str {
+        match a {
+            .Do { op } => "${op}"
+            .Refuse { op } => "refuse ${op}"
+        }
+    }
+}
+
+impl verify.Model<LifecycleSpecState, LifecycleAct> for LifecycleSpec {
+    fn init(_m: LifecycleSpec, mut out: Vec<LifecycleSpecState>) {
+        out.push(LifecycleSpecState.new(""))
+        out.push(LifecycleSpecState.new("a"))
+    }
+
+    fn actions(m: LifecycleSpec, s: LifecycleSpecState, mut out: Vec<LifecycleAct>) {
+        for op in lifecycle_ops() {
+            if lifecycle_apply(m, s, op) == s {
+                out.push(.Refuse { op: op })
+            } else {
+                out.push(.Do { op: op })
+            }
+        }
+    }
+
+    fn step(m: LifecycleSpec, s: LifecycleSpecState, a: LifecycleAct) -> Option<LifecycleSpecState> {
+        let op = match a {
+            .Do { op } => op
+            .Refuse { op } => op
+        }
+        .Some(lifecycle_apply(m, s, op))
+    }
+
+    fn check(m: LifecycleSpec, s: LifecycleSpecState, mut bad: Vec<verify.FailureId>) {
+        if s.breach != .None {
+            bad.push(verify.FailureId.invariant("call", .Custom(std.text.show(s.breach))))
+        }
+        let r = s.real
+        let newest = if s.good.is_empty() { "" } else { s.good[0].clone() }
+        if r.last_good_hash != newest {
+            bad.push(verify.FailureId.invariant("last_good", .Custom("last_good_is_not_the_newest_good_bundle")))
+        }
+        if r.is_mounted() && (r.phase == .Disabled || r.phase == .Quarantined || s.disabled || s.locked) {
+            bad.push(verify.FailureId.invariant("off", .Custom("mounted_while_disabled_or_quarantined")))
+        }
+        if (r.mounted_hash() ?? "") != s.mounted || (!s.mounted.is_empty() && !s.good.contains(s.mounted)) {
+            bad.push(verify.FailureId.invariant("mounted", .Custom("mounted_bundle_is_not_the_good_one_that_ran")))
+        }
+        if (r.phase == .Disabled) != s.disabled || (!s.disabled && (r.phase == .Quarantined) != s.locked) {
+            bad.push(verify.FailureId.invariant("quarantine", .Custom("quarantine_lost_or_invented")))
+        }
+        let in_safe_mode = if m.bug == .SafeModeIgnored { r.is_mounted() } else { r.effective_mounted(true) }
+        if in_safe_mode || r.effective_mounted(false) != r.is_mounted() {
+            bad.push(verify.FailureId.invariant("safe_mode", .Custom("mounted_in_safe_mode")))
+        }
+        if r.status() is .Active { hash, last_good_hash } && (hash != s.mounted || last_good_hash != newest) {
+            bad.push(verify.FailureId.invariant("status", .Custom("status_names_another_bundle")))
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum LifecyclePred { Building, Settled }
+
+@derive(Copy, Eq, Show)
+priv enum LifecycleLaw { EndBuild }
+
+impl verify.Temporal<LifecycleSpecState, LifecycleAct, LifecyclePred, LifecycleLaw> for LifecycleSpec {
+    fn holds(_m: LifecycleSpec, p: LifecyclePred, s: LifecycleSpecState) -> bool {
+        (p == .Building) == (s.real.phase == .Building)
+    }
+
+    fn law(_m: LifecycleSpec, a: LifecycleAct) -> Option<LifecycleLaw> {
+        match a {
+            .Do { op: .Succeed { .. } | .Fail } => .Some(.EndBuild)
+            _ => .None
+        }
+    }
+
+    fn law_bit(_m: LifecycleSpec, _law: LifecycleLaw) -> u8 { 0u8 }
+
+    fn properties(_m: LifecycleSpec, mut props: Vec<verify.Property<LifecyclePred>>, mut fair: Vec<verify.Fairness<LifecycleLaw>>) {
+        props.push(.LeadsTo { trigger: .Building, response: .Settled })
+        fair.push(.Weak { law: .EndBuild })
+    }
+}
+
+test "pkg/verify proves that only good bundles run, crash loops are quarantined and nothing mounts when off or in safe mode" {
+    let sp = verify.spec<LifecycleSpec, LifecycleSpecState, LifecycleAct>(LifecycleSpec { bug: .None })
+    let space = sp.explore(verify.ExploreOptions { name: "plugin_lifecycle", deadlock: true, max_states: .Some(LIFECYCLE_MAX_STATES) })
+    assert space.is_exhausted() && space.states_len() >= 1_500u64
+    sp.liveness(space, .{ name: "plugin_lifecycle" })
+
+    // A build that nobody has to end may run forever; otherwise the proof above is vacuous.
+    let props: Vec<verify.Property<LifecyclePred>> = [.LeadsTo { trigger: .Building, response: .Settled }]
+    let unfair: Vec<verify.Fairness<LifecycleLaw>> = []
+    sp.try_liveness_of(space, props, unfair, .{ name: "plugin_lifecycle" }).assert_violated()
+}
+
+priv fn lifecycle_mutant(bug: LifecycleBug, op: str, why: str) -> verify.BreakVerdict {
+    let sp = verify.spec<LifecycleSpec, LifecycleSpecState, LifecycleAct>(LifecycleSpec { bug: bug })
+    let found = sp.try_explore(verify.ExploreOptions { name: "plugin_lifecycle", max_states: .Some(LIFECYCLE_MAX_STATES) })
+    verify.breaks(std.text.show(bug), found.verdict, op: .Some(op.clone()), kind: .Some(.Custom(why.clone())))
+}
+
+test "the lifecycle model catches every injected fault" {
+    verify.assert_all_break([
+        lifecycle_mutant(.FailedBuildClobbersLastGood, "last_good", "last_good_is_not_the_newest_good_bundle"),
+        lifecycle_mutant(.FailedBuildUnmounts, "mounted", "mounted_bundle_is_not_the_good_one_that_ran"),
+        lifecycle_mutant(.LateBuildMounts, "call", "LifecycleBreach.LateBuildAccepted"),
+        lifecycle_mutant(.ThirdCrashForgiven, "call", "LifecycleBreach.CrashLoopNotQuarantined"),
+        lifecycle_mutant(.WindowEndsEarly, "call", "LifecycleBreach.CrashLoopNotQuarantined"),
+        lifecycle_mutant(.WindowNeverEnds, "call", "LifecycleBreach.QuarantinedWithoutCrashLoop"),
+        lifecycle_mutant(.QuarantineKeepsMounted, "off", "mounted_while_disabled_or_quarantined"),
+        lifecycle_mutant(.DisableKeepsMounted, "off", "mounted_while_disabled_or_quarantined"),
+        lifecycle_mutant(.EnableForgetsQuarantine, "quarantine", "quarantine_lost_or_invented"),
+        lifecycle_mutant(.RollbackRemountsCrashed, "call", "LifecycleBreach.WrongRollback"),
+        lifecycle_mutant(.SafeModeIgnored, "safe_mode", "mounted_in_safe_mode"),
+    ])
+}
+
+test "a failed build leaves the running bundle alone, and a rollback goes back to the one before it" {
+    let l = PluginLifecycle.new()
+    assert l.status() == .Unloaded && !l.build_succeeded("h1") && !l.rollback_to_last_good()
+    assert l.begin_build() && !l.begin_build() && !l.is_mounted() && !l.build_succeeded("")
+    assert l.build_succeeded("h1") && l.status() == .Active { hash: "h1", last_good_hash: "h1" }
+    assert l.begin_build() && l.mounted_hash() == .Some("h1")
+    assert l.build_failed() && l.status() == .BuildFailed("h1") && l.mounted_hash() == .Some("h1")
+    assert l.begin_build() && l.build_succeeded("h2") && l.mounted_hash() == .Some("h2")
+    assert l.rollback_to_last_good() && l.status() == .Active { hash: "h1", last_good_hash: "h1" }
+    assert !l.rollback_to_last_good()
+}
+
+test "the third crash within 10 seconds quarantines, and one a millisecond later does not" {
+    for (third, quarantined) in [(10_000i64, true), (10_001i64, false)] {
+        let l = PluginLifecycle.new("h")
+        assert !l.record_runtime_crash(0i64) && l.rollback_to_last_good()
+        assert !l.record_runtime_crash(0i64) && !l.record_runtime_crash(5_000i64)
+        assert l.record_runtime_crash(third) == quarantined && l.is_mounted() != quarantined
+        if quarantined {
+            assert l.status() == .Quarantined { crashes: 3u64, last_good_hash: "h" }
+            // Neither a build nor switching it off and on gets it out.
+            assert !l.begin_build() && l.disable() && l.enable() && l.phase == .Quarantined
+            assert l.reset_quarantine() && l.phase == .Unloaded && l.begin_build()
+        }
+    }
+}
+
+test "safe mode mounts nothing, and what is enabled again waits for a build" {
+    let l = PluginLifecycle.new("h")
+    assert l.rollback_to_last_good() && l.effective_mounted(false) && !l.effective_mounted(true)
+    assert l.disable() && !l.disable() && !l.is_mounted() && !l.begin_build()
+    assert l.enable() && !l.enable() && !l.is_mounted() && l.status() == .Unloaded
+}

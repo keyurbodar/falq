@@ -1,0 +1,176 @@
+/// Pure, formally verified state machine for one folder extension's UI bundle: building, running, crashing and being
+/// switched off. A bundle runs only when it built, a failed build changes nothing that runs, and one that keeps
+/// crashing is taken down until the user acts.
+namespace durable
+
+/// How many runtime crashes within [[PLUGIN_CRASH_WINDOW_MS]] quarantine an extension.
+pub const PLUGIN_CRASH_LIMIT: u64 = 3u64
+pub const PLUGIN_CRASH_WINDOW_MS: i64 = 10_000i64
+
+/// What the UI and the API show of a [[PluginLifecycle]]. A `last_good_hash` is empty until a build has succeeded.
+@derive(std.Json, Eq, Hash, Show)
+pub enum PluginStatus {
+    Unloaded
+    Building
+    Active { hash: str, last_good_hash: str }
+    BuildFailed { last_good_hash: str }
+    Quarantined { crashes: u64, last_good_hash: str }
+    Disabled
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PluginPhase { Unloaded, Building, Active, BuildFailed, Quarantined, Disabled }
+
+/// Every transition answers whether it was allowed; a refused one changes nothing.
+@derive(Eq, Hash, Show)
+pub struct PluginLifecycle {
+    pub phase: PluginPhase = .Unloaded
+    /// The newest bundle that built, or the one last rolled back to. It is the only one that ever runs.
+    pub last_good_hash: str = ""
+    /// The good bundle before `last_good_hash`, for a rollback of one that built but does not work.
+    pub previous_good_hash: str = ""
+    /// Whether `last_good_hash` was running when the current build began, or runs still.
+    pub running: bool = false
+    /// When the crashes within the window happened, oldest first. A full window means quarantine, even while disabled.
+    pub crashes_ms: Vec<i64> = []
+}
+
+/// An extension nothing was done with yet. `last_good_hash` is the bundle an earlier process left behind, if any.
+pub fn PluginLifecycle.new(last_good_hash: str = "") -> PluginLifecycle {
+    PluginLifecycle { last_good_hash: last_good_hash.clone() }
+}
+
+/// Starts a build. What runs keeps running. Refused while another build runs, in quarantine and when disabled.
+pub fn PluginLifecycle.begin_build(mut l: PluginLifecycle) -> bool {
+    match l.phase {
+        .Building | .Quarantined | .Disabled => false
+        .Unloaded | .Active | .BuildFailed => {
+            l.phase = .Building
+            true
+        }
+    }
+}
+
+/// Puts the bundle `hash` that was just built in the place of the one that runs. Refused without a running build, so
+/// a result that comes after the extension was disabled or quarantined mounts nothing.
+pub fn PluginLifecycle.build_succeeded(mut l: PluginLifecycle, hash: str) -> bool {
+    if l.phase != .Building || hash.is_empty() {
+        return false
+    }
+    if hash != l.last_good_hash {
+        l.previous_good_hash = std.mem.replace(mut l.last_good_hash, hash.clone())
+    }
+    l.phase = .Active
+    l.running = true
+    true
+}
+
+/// Ends the running build without a bundle. What ran before still runs.
+pub fn PluginLifecycle.build_failed(mut l: PluginLifecycle) -> bool {
+    if l.phase != .Building {
+        return false
+    }
+    l.phase = .BuildFailed
+    true
+}
+
+/// Records that the running bundle crashed at `now_ms`, on a clock that does not go back, and answers whether that
+/// quarantined it. A crash that is reported when nothing is mounted counts for nothing.
+pub fn PluginLifecycle.record_runtime_crash(mut l: PluginLifecycle, now_ms: i64) -> bool {
+    if !l.is_mounted() {
+        return false
+    }
+    l.crashes_ms.retain({ at => now_ms - at <= PLUGIN_CRASH_WINDOW_MS })
+    l.crashes_ms.push(now_ms)
+    if !l.is_crash_looping() {
+        return false
+    }
+    l.phase = .Quarantined
+    l.running = false
+    true
+}
+
+/// Lets a quarantined extension be built again, with no crash on its record.
+pub fn PluginLifecycle.reset_quarantine(mut l: PluginLifecycle) -> bool {
+    if l.phase != .Quarantined {
+        return false
+    }
+    l.crashes_ms = []
+    l.phase = .Unloaded
+    true
+}
+
+/// Switches a disabled extension on. It runs nothing until it is built or rolled back, and one that was quarantined
+/// when it was disabled still is.
+pub fn PluginLifecycle.enable(mut l: PluginLifecycle) -> bool {
+    if l.phase != .Disabled {
+        return false
+    }
+    l.phase = if l.is_crash_looping() { .Quarantined } else { .Unloaded }
+    true
+}
+
+pub fn PluginLifecycle.disable(mut l: PluginLifecycle) -> bool {
+    if l.phase == .Disabled {
+        return false
+    }
+    l.phase = .Disabled
+    l.running = false
+    true
+}
+
+/// The bundle that [[PluginLifecycle.rollback_to_last_good]] would mount: the last good one, or the one before it when
+/// the last good one is what runs or what crashed; empty when there is none.
+pub fn PluginLifecycle.rollback_target(l: PluginLifecycle) -> str {
+    match l.phase {
+        .Unloaded | .BuildFailed => l.last_good_hash.clone()
+        .Active | .Quarantined => l.previous_good_hash.clone()
+        .Building | .Disabled => ""
+    }
+}
+
+/// Mounts the [[PluginLifecycle.rollback_target]] with no crash on its record. Refused when there is none.
+pub fn PluginLifecycle.rollback_to_last_good(mut l: PluginLifecycle) -> bool {
+    let target = l.rollback_target()
+    if target.is_empty() {
+        return false
+    }
+    if target == l.previous_good_hash {
+        l.previous_good_hash = ""
+    }
+    l.last_good_hash = target
+    l.crashes_ms = []
+    l.phase = .Active
+    l.running = true
+    true
+}
+
+/// The hash of the bundle that runs, if one does. A build and its failure leave the one before them in place.
+pub fn PluginLifecycle.mounted_hash(l: PluginLifecycle) -> Option<str> {
+    if l.running { .Some(l.last_good_hash.clone()) } else { .None }
+}
+
+pub fn PluginLifecycle.is_mounted(l: PluginLifecycle) -> bool {
+    l.running
+}
+
+/// Whether the UI is to mount the extension: never in safe mode.
+pub fn PluginLifecycle.effective_mounted(l: PluginLifecycle, safe_mode: bool) -> bool {
+    !safe_mode && l.is_mounted()
+}
+
+pub fn PluginLifecycle.status(l: PluginLifecycle) -> PluginStatus {
+    let good = l.last_good_hash.clone()
+    match l.phase {
+        .Unloaded => .Unloaded
+        .Building => .Building
+        .Active => .Active { hash: good.clone(), last_good_hash: good }
+        .BuildFailed => .BuildFailed(good)
+        .Quarantined => .Quarantined { crashes: l.crashes_ms.len(), last_good_hash: good }
+        .Disabled => .Disabled
+    }
+}
+
+priv fn PluginLifecycle.is_crash_looping(l: PluginLifecycle) -> bool {
+    l.crashes_ms.len() >= PLUGIN_CRASH_LIMIT
+}

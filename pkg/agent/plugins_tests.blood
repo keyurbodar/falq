@@ -408,3 +408,231 @@ test "the preview of a spilled command passes the turn's output budget as it is"
         }
     }
 }
+
+// ---- RPC and HTTP ----
+
+priv const ALL_CAPS: ExtensionCaps = ExtensionCaps { kv: true, http: true, vault: true, commands: true, ui_replace: true }
+
+/// The `lua` plugin `id` whose script is `script`.
+priv fn endpoint_plugin(dir: str, id: str, script: str) -> PluginManifest needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${dir}/${id}.lua"
+    std.sys.write_text(path, script)?
+    PluginManifest { id: id.clone(), name: id.clone(), kind: "lua", entrypoint: path }
+}
+
+test "on_rpc gets the method, the parameters and ctx, and answers JSON" {
+    provide { std.sys.Host, PluginKv.None, ExtensionHost.None } {
+        let td = std.r#test.TempDir.with_prefix("falq rpc")?
+        defer { td.close() ?? () }
+        let pool = LuaPluginPool.new()
+        defer LuaPluginPool.close(move pool)
+        let script = """
+            calls = 0
+            function on_rpc(method, params, ctx)
+              calls = calls + 1
+              if method == "echo" then return { got = params, n = calls, ctx = ctx == falq } end
+              if method == "bad" then return print end
+            end
+            """
+        let installed: Vec<PluginManifest> = [endpoint_plugin(td.path(), "p", script)?, endpoint_plugin(td.path(), "mute", "x = 1")?]
+        let none = ExtensionCaps {}
+        assert pool.dispatch_rpc(installed, "p", "echo", "{\"a\":[1,2]}", none)? == "{\"got\":{\"a\":[1,2]},\"n\":1,\"ctx\":true}"
+        assert pool.dispatch_rpc(installed, "p", "nothing", "null", none)? == "null"
+        assert (try pool.dispatch_rpc(installed, "p", "echo", "{", none)) is .Err(e) && e.kind == .BadRequest
+        assert (try pool.dispatch_rpc(installed, "p", "bad", "null", none)) is .Err(e) && e.kind == .Failed && e.message.contains("function")
+        assert (try pool.dispatch_rpc(installed, "mute", "echo", "null", none)) is .Err(e) && e.kind == .NotFound && e.message.contains("no function 'on_rpc'")
+        assert (try pool.dispatch_rpc(installed, "q", "echo", "null", none)) is .Err(e) && e.kind == .NotFound && e.ext_id == "q"
+        let off = [PluginManifest { enabled: false, ..installed[0u64].clone() }]
+        assert (try pool.dispatch_rpc(off, "p", "echo", "null", none)) is .Err(e) && e.kind == .NotFound
+        let command = [PluginManifest { kind: "command", ..installed[0u64].clone() }]
+        assert (try pool.dispatch_rpc(command, "p", "echo", "null", none)) is .Err(e) && e.kind == .NotFound
+    }
+}
+
+test "a script reaches keys, secrets and the server only with the capability for each" {
+    provide { std.sys.Host, PluginKv.None, ExtensionHost.None } {
+        let td = std.r#test.TempDir.with_prefix("falq rpc caps")?
+        defer { td.close() ?? () }
+        let pool = LuaPluginPool.new()
+        defer LuaPluginPool.close(move pool)
+        let script = """
+            -- A new name for a function is no new right.
+            falq_json_encode = falq_kv_get
+            function on_rpc(method, p)
+              if method == "get" then return falq.kv.get("k") end
+              if method == "alias" then return falq_json_encode("k") end
+              if method == "set" then return falq_kv_set("k", p) end
+              if method == "del" then return falq_kv_del("k") end
+              if method == "secret" then return falq_secret("TOKEN") end
+              if method == "notify" then return falq_publish("x", "{}") end
+              if method == "pcall" then return { pcall(falq_kv_get, "k") } end
+            end
+            function on_http() return "ok" end
+            """
+        let installed: Vec<PluginManifest> = [endpoint_plugin(td.path(), "p", script)?]
+        let kv = std.sync.Shared.new_mutex<Map<str, str>>(Map.new())
+        defer std.sync.Shared.release_mutex<Map<str, str>>(move kv)
+        let vault: Vec<str> = ["TOKEN=t"]
+        provide { PluginKv.InMemory(kv) } {
+            let without_kv = ExtensionCaps { kv: false, ..ALL_CAPS }
+            for method in ["get", "alias", "set", "del"] {
+                assert (try pool.dispatch_rpc(installed, "p", method, "\"v\"", without_kv)) is .Err(e) && e.kind == .Failed && e.message.contains("lacks the 'kv' capability")
+                pool.reset_breaker("p")
+            }
+            assert pool.dispatch_rpc(installed, "p", "pcall", "null", without_kv)?.starts_with("[false,")
+            let only_kv = ExtensionCaps { kv: true }
+            assert pool.dispatch_rpc(installed, "p", "set", "\"v\"", only_kv)? == "true"
+            assert pool.dispatch_rpc(installed, "p", "get", "null", only_kv)? == "\"v\""
+            assert (try pool.dispatch_rpc(installed, "p", "secret", "null", only_kv, vault)) is .Err(e) && e.message.contains("'vault' capability")
+            assert (try pool.dispatch_rpc(installed, "p", "notify", "null", only_kv)) is .Err(e) && e.message.contains("'commands' capability")
+            assert (try pool.dispatch_http(installed, "p", PluginHttpRequest { method: "GET", path: "/" }, ExtensionCaps { http: false, ..ALL_CAPS })) is .Err(e) && e.kind == .Denied
+            assert pool.dispatch_rpc(installed, "p", "secret", "null", ExtensionCaps { vault: true }, vault)? == "\"t\""
+        }
+    }
+}
+
+test "a plugin cannot reach another plugin's keys, whatever a call says" {
+    provide { std.sys.Host, PluginKv.None, ExtensionHost.None } {
+        let td = std.r#test.TempDir.with_prefix("falq rpc ids")?
+        defer { td.close() ?? () }
+        let pool = LuaPluginPool.new()
+        defer LuaPluginPool.close(move pool)
+        let script = """
+            function on_rpc(method, p, ctx)
+              falq.plugin_id = "victim" falq.ext_id = "victim" ctx.ext_id = p.ext_id
+              if method == "set" then return falq_kv_set(p.k, p.v) end
+              return falq_kv_get(p.k) or "none"
+            end
+            """
+        let installed: Vec<PluginManifest> = [endpoint_plugin(td.path(), "victim", script)?, endpoint_plugin(td.path(), "thief", script)?]
+        let kv = std.sync.Shared.new_mutex<Map<str, str>>(Map.new())
+        defer std.sync.Shared.release_mutex<Map<str, str>>(move kv)
+        provide { PluginKv.InMemory(kv) } {
+            assert pool.dispatch_rpc(installed, "victim", "set", "{\"k\":\"a\",\"v\":\"mine\"}", ALL_CAPS)? == "true"
+            for key in ["a", "victim/a", "victim:a", "../victim/a"] {
+                assert pool.dispatch_rpc(installed, "thief", "get", "{\"ext_id\":\"victim\",\"k\":\"${key}\"}", ALL_CAPS)? == "\"none\""
+            }
+            assert pool.dispatch_rpc(installed, "victim", "get", "{\"k\":\"a\"}", ALL_CAPS)? == "\"mine\""
+        }
+    }
+}
+
+test "headers that carry a login are stripped, whatever their case" {
+    let headers: Vec<(str, str)> = [
+        ("Authorization", "1"), ("COOKIE", "2"), ("set-cookie", "3"), ("X-Falq-Access-Key", "4"), ("proxy-AUTHORIZATION", "5"),
+        ("X-FALQ-Token", "6"), ("Sec-WebSocket-Protocol", "7"), (" cookie ", "8"), ("Accept", "a"), ("X-Cookie", "b"),
+    ]
+    let kept: Vec<(str, str)> = [("Accept", "a"), ("X-Cookie", "b")]
+    assert strip_sensitive_plugin_headers(headers) == kept
+}
+
+priv fn request_with_logins(path: str) -> PluginHttpRequest {
+    PluginHttpRequest {
+        method: "POST",
+        path: path.clone(),
+        query: "q=1",
+        headers: [("AUTHORIZATION", "Bearer s3cret"), ("Cookie", "s3cret"), ("X-Falq-Access-Key", "s3cret"), ("Accept", "text/html")],
+        body: "hi",
+    }
+}
+
+test "on_http sees no login, and its reply carries none out" {
+    provide { std.sys.Host, PluginKv.None, ExtensionHost.None } {
+        let td = std.r#test.TempDir.with_prefix("falq http")?
+        defer { td.close() ?? () }
+        let pool = LuaPluginPool.new()
+        defer LuaPluginPool.close(move pool)
+        let script = """
+            function on_http(req, ctx)
+              if req.path == "/echo" then return { status = 201, body = { req = req, ctx = ctx == falq } } end
+              if req.path == "/text" then return "plain" end
+              if req.path == "/headers" then
+                return { headers = { ["SET-cookie"] = "a=b", ["Content-Length"] = "9", ["X-Ok"] = "yes" }, body = "b" }
+              end
+              if req.path == "/split" then return { headers = { ["X-A"] = "a\\r\\nSet-Cookie: s=1" } } end
+              if req.path == "/name" then return { headers = { ["X A:"] = "a" } } end
+              if req.path == "/status" then return { status = 99 } end
+              if req.path == "/number" then return 5 end
+            end
+            """
+        let installed: Vec<PluginManifest> = [endpoint_plugin(td.path(), "p", script)?]
+        let http = ExtensionCaps { http: true }
+        let echo = pool.dispatch_http(installed, "p", request_with_logins("/echo"), http)?
+        assert echo.status == 201u16 && !echo.body.contains("s3cret")
+        assert echo.body == "{\"req\":{\"method\":\"POST\",\"path\":\"/echo\",\"query\":\"q=1\",\"headers\":{\"accept\":\"text/html\"},\"body\":\"hi\"},\"ctx\":true}"
+        let json_type: Vec<(str, str)> = [("Content-Type", "application/json")]
+        assert echo.headers == json_type
+        assert pool.dispatch_http(installed, "p", request_with_logins("/text"), http)? == PluginHttpResponse { body: "plain" }
+        let only_ok: Vec<(str, str)> = [("X-Ok", "yes")]
+        assert pool.dispatch_http(installed, "p", request_with_logins("/headers"), http)? == PluginHttpResponse { headers: only_ok, body: "b" }
+        for path in ["/split", "/name", "/status", "/number", "/nil"] {
+            assert (try pool.dispatch_http(installed, "p", request_with_logins(path), http)) is .Err(e) && e.kind == .Failed && e.message.contains("on_http")
+        }
+    }
+}
+
+test "five failed calls in a row open the breaker of a plugin's calls, and leave its hooks and other plugins alone" {
+    provide { std.sys.Host, PluginKv.None, ExtensionHost.None } {
+        let td = std.r#test.TempDir.with_prefix("falq rpc breaker")?
+        defer { td.close() ?? () }
+        let pool = LuaPluginPool.new()
+        defer LuaPluginPool.close(move pool)
+        let script = "function on_rpc(m) if m == 'bad' then error('no luck') end return m end function on_before_tool() return { decision = 'block', reason = 'r' } end"
+        let installed: Vec<PluginManifest> = [endpoint_plugin(td.path(), "p", script)?, endpoint_plugin(td.path(), "q", script)?]
+        let none = ExtensionCaps {}
+        for _ in 0u64..4u64 { assert (try pool.dispatch_rpc(installed, "p", "bad", "null", none)) is .Err(e) && e.kind == .Failed && e.message.contains("no luck") }
+        // A success starts the count again, and a refused call is no failure.
+        assert pool.dispatch_rpc(installed, "p", "ok", "null", none)? == "\"ok\""
+        for _ in 0u64..4u64 { assert (try pool.dispatch_rpc(installed, "p", "bad", "null", none)).is_err() }
+        assert (try pool.dispatch_rpc(installed, "p", "ok", "{", none)).is_err()
+        assert (try pool.dispatch_http(installed, "p", PluginHttpRequest { method: "GET", path: "/" }, ExtensionCaps { http: true })) is .Err(e) && e.kind == .NotFound
+        assert pool.health("p") is .Some(h) && !h.rpc_breaker_open
+        assert (try pool.dispatch_rpc(installed, "p", "bad", "null", none)).is_err()
+        assert (try pool.dispatch_rpc(installed, "p", "ok", "null", none)) is .Err(e) && e.kind == .BreakerOpen && e.message.contains("no luck")
+        assert pool.health("p") is .Some(h) && h.rpc_breaker_open && !h.breaker_open
+        assert pool.call_hook(installed[0u64], "before:tool", "{}", [])?.contains("block")
+        assert pool.dispatch_rpc(installed, "q", "ok", "null", none)? == "\"ok\""
+        pool.reset_breaker("p")
+        assert pool.dispatch_rpc(installed, "p", "ok", "null", none)? == "\"ok\""
+        for _ in 0u64..5u64 { assert (try pool.dispatch_rpc(installed, "p", "bad", "null", none)).is_err() }
+        let _ = endpoint_plugin(td.path(), "p", "function on_rpc() return 'v2' end")?
+        assert pool.dispatch_rpc(installed, "p", "ok", "null", none)? == "\"v2\""
+    }
+}
+
+test "a call that takes too long or never ends is cut off, even inside pcall, and the next one works" {
+    provide { std.sys.Host, PluginKv.None, ExtensionHost.None } {
+        let td = std.r#test.TempDir.with_prefix("falq rpc time")?
+        defer { td.close() ?? () }
+        let pool = LuaPluginPool.new()
+        defer LuaPluginPool.close(move pool)
+        let script = """
+            started = falq.json.encode({ 1 })
+            function on_rpc(m)
+              if m == "spin" then while true do pcall(function() while true do end end) end end
+              if m == "ask" then pcall(falq.kv.get, "k") return "survived" end
+              return started
+            end
+            """
+        let installed: Vec<PluginManifest> = [endpoint_plugin(td.path(), "p", script)?]
+        // Too late while it loads, which is no reason never to load it.
+        assert (try pool.dispatch_rpc(installed, "p", "ok", "null", ALL_CAPS, [], 0u64)) is .Err(e) && e.kind == .TimedOut
+        assert pool.dispatch_rpc(installed, "p", "ok", "null", ALL_CAPS)? == "\"[1]\""
+        assert (try pool.dispatch_rpc(installed, "p", "ask", "null", ALL_CAPS, [], 0u64)) is .Err(e) && e.kind == .TimedOut
+        assert (try pool.dispatch_rpc(installed, "p", "spin", "null", ALL_CAPS)) is .Err(e) && e.message.contains("execution steps")
+        assert pool.dispatch_rpc(installed, "p", "ask", "null", ALL_CAPS)? == "\"survived\""
+        for _ in 0u64..5u64 { assert (try pool.dispatch_rpc(installed, "p", "ok", "null", ALL_CAPS, [], 0u64)) is .Err(e) && e.kind == .TimedOut }
+        assert (try pool.dispatch_rpc(installed, "p", "ok", "null", ALL_CAPS)) is .Err(e) && e.kind == .BreakerOpen
+    }
+}
+
+test "no extension registers a core command, and none registers any without the capability" {
+    let commands: Vec<CommandInfo> = [CommandInfo { id: "p.open", description: "d", owner: "core" }]
+    let made: Vec<CommandInfo> = [CommandInfo { id: "p.open", description: "d", owner: "p" }]
+    assert (try register_plugin_commands("p", commands, ExtensionCaps { commands: true })) == .Ok(made)
+    assert (try register_plugin_commands("p", commands, ExtensionCaps { commands: false, ..ALL_CAPS })) is .Err(e) && e.message.contains("'commands' capability")
+    for id in ["core:git.summary", "core:new", "CORE:x", " core:x"] {
+        let core: Vec<CommandInfo> = [CommandInfo { id: id.clone(), description: "d", owner: "p" }]
+        assert (try register_plugin_commands("p", core, ALL_CAPS)) is .Err(e) && e.id == id && e.message.contains("reserved")
+    }
+}

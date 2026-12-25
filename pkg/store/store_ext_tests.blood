@@ -1,0 +1,127 @@
+/// Behavior of entity marks, the UI error ring and browser sessions.
+namespace store
+
+priv fn ext_store() -> Store needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error, cache.Error } {
+    let st = Store.open_memory()?
+    errdefer Store.close(move st)
+    converge_ext_schema(mut st.db)?
+    st
+}
+
+priv fn mark(entity_id: str, ext_id: str, key: str, value_json: str) -> EntityMark {
+    EntityMark { entity_kind: "thread", entity_id: entity_id.clone(), ext_id: ext_id.clone(), key: key.clone(), value_json: value_json.clone(), updated_at_ms: 5i64 }
+}
+
+priv fn thread_mark(entity_id: str, ext_id: str, key: str) -> EntityMarkKey {
+    EntityMarkKey { entity_kind: "thread", entity_id: entity_id.clone(), ext_id: ext_id.clone(), key: key.clone() }
+}
+
+/// Marks as `ext/key=value`, in order.
+priv fn mark_shape(marks: [EntityMark]) -> str {
+    std.text.join(["${m.ext_id}/${m.key}=${m.value_json}" for m in marks], " ")
+}
+
+test "converge_ext_schema repeats safely and keeps what is stored" {
+    provide { std.sys.Host } {
+        let st = ext_store()?
+        defer Store.close(move st)
+        assert st.set_entity_mark(mark("t", "a", "k", "1"))?
+        st.record_ext_ui_error(ExtUiError { ext_id: "a", message: "boom" })?
+        let token = st.create_browser_session(0i64, 10i64)?
+        converge_ext_schema(mut st.db)?
+        assert st.list_entity_marks("thread", "t")?.len() == 1u64 && st.list_ext_ui_errors("a")?.len() == 1u64
+        assert st.verify_browser_session(token, 1i64)?
+    }
+}
+
+test "marks belong to one extension on one entity, are replaced by key and go with the extension" {
+    provide { std.sys.Host } {
+        let st = ext_store()?
+        defer Store.close(move st)
+        assert st.set_entity_mark(mark("t1", "b", "badge", "\"new\""))?
+        assert st.set_entity_mark(mark("t1", "a", "z", "[1]"))? && st.set_entity_mark(mark("t1", "a", "badge", "1"))?
+        assert st.set_entity_mark(mark("t2", "a", "badge", "2"))?
+        assert st.set_entity_mark(EntityMark { entity_kind: "file", ..mark("t1", "a", "badge", "3") })?
+        assert st.set_entity_mark(EntityMark { updated_at_ms: 9i64, ..mark("t1", "a", "badge", "{\"n\":4}") })?
+        let marks = st.list_entity_marks("thread", "t1")?
+        assert mark_shape(marks) == "a/badge={\"n\":4} a/z=[1] b/badge=\"new\"" && marks[0].updated_at_ms == 9i64
+        assert mark_shape(st.list_entity_marks("file", "t1")?) == "a/badge=3"
+
+        assert st.delete_entity_mark(thread_mark("t1", "a", "z"))? && !st.delete_entity_mark(thread_mark("t1", "a", "z"))?
+        assert !st.delete_entity_mark(thread_mark("t1", "b", "z"))?
+        assert st.delete_entity_marks_for_ext("a")? == 3i64
+        assert mark_shape(st.list_entity_marks("thread", "t1")?) == "b/badge=\"new\"" && st.list_entity_marks("thread", "t2")?.is_empty()
+    }
+}
+
+test "a mark with a missing part, a value that is not JSON or too much text is refused" {
+    provide { std.sys.Host } {
+        let st = ext_store()?
+        defer Store.close(move st)
+        let long = "x".repeat(ENTITY_MARK_MAX_VALUE_BYTES)
+        for bad in [mark("", "a", "k", "1"), mark("t", "", "k", "1"), mark("t", "a", "", "1"), mark("t", "a", "k", ""), mark("t", "a", "k", "{"), mark("t", "a", "k", "\"${long}\""), mark("t", "a", long, "1"), EntityMark { entity_kind: "", ..mark("t", "a", "k", "1") }] {
+            assert !st.set_entity_mark(bad)?
+        }
+        assert st.list_entity_marks("thread", "t")?.is_empty()
+    }
+}
+
+test "an extension at its cap can change its marks but add none, and another can still add" {
+    provide { std.sys.Host } {
+        let st = ext_store()?
+        defer Store.close(move st)
+        st.db.transaction_immediate { mut db =>
+            for i in 0i64..ENTITY_MARKS_MAX_PER_EXT {
+                let _ = db.exec("INSERT INTO entity_marks VALUES ('thread', 't${i}', 'a', 'k', '1', 0)")?
+            }
+        }?
+        assert !st.set_entity_mark(mark("new", "a", "k", "1"))? && st.set_entity_mark(mark("t1", "a", "k", "2"))?
+        assert mark_shape(st.list_entity_marks("thread", "t1")?) == "a/k=2" && st.set_entity_mark(mark("new", "b", "k", "1"))?
+        assert st.delete_entity_mark(thread_mark("t2", "a", "k"))? && st.set_entity_mark(mark("new", "a", "k", "1"))?
+    }
+}
+
+test "only the latest 100 errors of each extension are kept, and long ones are cut at a character" {
+    provide { std.sys.Host } {
+        let st = ext_store()?
+        defer Store.close(move st)
+        let first = ExtUiError { ext_id: "b", bundle_hash: "h", surface: "chat.composer", message: "only", stack: "at x", created_at_ms: 7i64 }
+        st.record_ext_ui_error(first)?
+        for i in 0u64..105u64 {
+            st.record_ext_ui_error(ExtUiError { ext_id: "a", message: "e${i}", created_at_ms: 0i64 })?
+        }
+        let kept = st.list_ext_ui_errors("a")?
+        assert kept.len() == 100u64 && kept[0].message == "e104" && kept[99].message == "e5"
+        let other = st.list_ext_ui_errors("b")?
+        assert other.len() == 1u64 && ExtUiError { id: 0i64, ..other[0].clone() } == first
+        assert [e.message.clone() for e in st.list_ext_ui_errors("", 2i64)?] == ["e104", "e103"]
+
+        st.record_ext_ui_error(ExtUiError { ext_id: "c", message: "é".repeat(EXT_UI_ERROR_MAX_BYTES), stack: "x${"é".repeat(EXT_UI_ERROR_MAX_BYTES)}" })?
+        let cut = st.list_ext_ui_errors("c")?
+        assert cut[0].message.len() == EXT_UI_ERROR_MAX_BYTES && cut[0].stack.len() == EXT_UI_ERROR_MAX_BYTES - 1u64
+        assert st.clear_ext_ui_errors("a")? == 100i64 && st.list_ext_ui_errors("a")?.is_empty() && st.list_ext_ui_errors("b")?.len() == 1u64
+    }
+}
+
+test "a browser session opens with its token until it expires or is revoked, and the token is not stored" {
+    provide { std.sys.Host } {
+        let st = ext_store()?
+        defer Store.close(move st)
+        let (token, other) = (st.create_browser_session(1_000i64, 500i64)?, st.create_browser_session(1_000i64, 5_000i64)?)
+        assert token.len() == 64u64 && token != other
+        let stored = st.db.query("SELECT token_hash FROM browser_sessions ORDER BY expires_at_ms")?
+        let hash = val_text(stored.rows[0].vals[0])
+        assert hash == sha256_hex(std.bytes.of_str(token)) && hash != token
+        // Who reads the database cannot use what it holds.
+        for forged in [hash, "", "x", token[0u64..63u64].clone()] {
+            assert !st.verify_browser_session(forged, 1_000i64)?
+        }
+        assert st.verify_browser_session(token, 1_499i64)? && !st.verify_browser_session(token, 1_500i64)?
+
+        assert st.revoke_browser_session(other)? && !st.revoke_browser_session(other)? && !st.revoke_browser_session("x")?
+        assert !st.verify_browser_session(other, 1_001i64)? && st.verify_browser_session(token, 1_001i64)?
+        assert st.prune_expired_browser_sessions(1_499i64)? == 0i64 && st.prune_expired_browser_sessions(1_500i64)? == 1i64
+        // A revoked session stays revoked until it would have expired.
+        assert !st.verify_browser_session(other, 1_001i64)? && st.prune_expired_browser_sessions(6_000i64)? == 1i64
+    }
+}

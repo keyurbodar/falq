@@ -569,6 +569,8 @@ falq = {
 }
 falq.store = falq.kv
 ctx = falq
+function falq_on_rpc(method, params) return on_rpc(method, params, falq) end
+function falq_on_http(req) return on_http(req, falq) end
 "#
 
 /// What a plugin's script can reach outside its VM. `vault_env` holds that plugin's own `KEY=VALUE` secrets, and
@@ -609,6 +611,38 @@ priv layer LuaPluginHost(
 
     fn print(_line: str) {}
 }
+
+/// Lets a script reach only what `caps` allow, and nothing after `deadline_ns`. The VM's own limits stop a script that
+/// never calls out.
+priv layer LuaPluginGate(caps: ExtensionCaps, deadline_ns: u64): lua.Host needs { lua.Host, std.sys.Clock } {
+    fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+        let (allowed, cap) = match name {
+            "falq_json_decode" | "falq_json_encode" | "falq_json_array" => (true, "")
+            "falq_kv_get" | "falq_kv_set" | "falq_kv_del" => (caps.kv, "kv")
+            "falq_secret" => (caps.vault, "vault")
+            // Every other one acts on the server.
+            _ => (caps.commands, "commands")
+        }
+        if !allowed {
+            fail lua.Error.host("${name}: the extension lacks the '${cap}' capability")
+        }
+        check_deadline(deadline_ns)?
+        let answer = lua.Host.call(name, args)?
+        check_deadline(deadline_ns)?
+        answer
+    }
+
+    fn print(_line: str) {}
+}
+
+/// Fails in a way that no `pcall` survives.
+priv fn check_deadline(deadline_ns: u64) needs { std.sys.Clock } fails { lua.Error } {
+    if std.sys.Clock.now() >= deadline_ns {
+        fail lua.Error { kind: .Limit, message: LUA_PLUGIN_LATE }
+    }
+}
+
+priv const LUA_PLUGIN_LATE: str = "the plugin took too long"
 
 priv fn call_extension_host(plugin_id: str, name: str, args: [lua.Value]) -> Vec<lua.Value> needs { ExtensionHost } fails { lua.Error } {
     match name {
@@ -665,8 +699,10 @@ pub struct LuaPluginHealth {
     /// Whether hooks are skipped until the script changes or [[LuaPluginPool.reset_breaker]].
     pub breaker_open: bool
     pub consecutive_failures: u64
-    /// Why a hook call or a new version of the script failed last; empty when none has since the script last changed.
+    /// Why a call or a new version of the script failed last; empty when none has since the script last changed.
     pub last_error: str
+    /// Whether RPC and HTTP calls are refused until the script changes or [[LuaPluginPool.reset_breaker]].
+    pub rpc_breaker_open: bool = false
 }
 
 /// What tells one version of a script from the next without reading it.
@@ -704,6 +740,8 @@ priv struct LuaPluginRecord {
     pub last_error: str = ""
     pub consecutive_failures: u64 = 0u64
     pub breaker_open: bool = false
+    /// Of RPC and HTTP calls. They count apart from hooks, or a page could switch off a plugin's guards by calling it wrongly.
+    pub rpc_failures: u64 = 0u64
 }
 
 priv linear struct LuaPluginSlot {
@@ -767,17 +805,19 @@ pub fn LuaPluginPool.health(pool: LuaPluginPool, plugin_id: str) -> Option<LuaPl
             breaker_open: rec.breaker_open,
             consecutive_failures: rec.consecutive_failures,
             last_error: rec.last_error.clone(),
+            rpc_breaker_open: rec.rpc_failures >= PLUGIN_BREAKER_THRESHOLD,
         }
     })
 }
 
-/// Lets the hooks of a plugin whose breaker opened run again, without waiting for a call that runs.
+/// Lets a plugin whose hooks or RPC and HTTP calls are skipped run again, without waiting for a call that runs.
 pub fn LuaPluginPool.reset_breaker(pool: LuaPluginPool, plugin_id: str) {
     let .Some(record) = pool.find_record(plugin_id) else { return }
     defer std.sync.Shared.release_mutex<LuaPluginRecord>(move record)
     std.sync.Shared.with_mutex<LuaPluginRecord, ()>(record) { mut rec =>
         rec.consecutive_failures = 0u64
         rec.breaker_open = false
+        rec.rpc_failures = 0u64
     }
 }
 
@@ -883,7 +923,7 @@ priv fn LuaPluginPool.call_first(
         std.sync.Shared.with_mutex<LuaPluginState, Option<str>>(state) { mut st =>
             let skipped = false
             let ran: Result<Option<str>, CommandError> = try {
-                refresh_lua_plugin(mut st, plugin, is_hook, record)?
+                refresh_lua_plugin(mut st, plugin, is_hook && lua_plugin_record(record).breaker_open, record)?
                 let so_far = lua_plugin_record(record)
                 if is_hook && so_far.breaker_open {
                     skipped = true
@@ -942,12 +982,12 @@ priv fn contained_script(path: str) -> str needs { std.sys.Fs } fails { CommandE
 priv fn refresh_lua_plugin(
     mut st: LuaPluginState,
     plugin: PluginManifest,
-    is_hook: bool,
+    breaker_open: bool,
     record: std.sync.Shared<std.sync.Mutex<LuaPluginRecord>>,
 ) needs { std.sys.Fs, std.sys.Random, lua.Host } fails { CommandError } {
     let path = contained_script(plugin.entrypoint) catch { CommandError { message, .. } => fail lua_plugin_error(plugin, message) }
     let settings_hash = std.hash.xxh64(plugin.settings_json, 0u64)
-    let given_up = st.last_good_chunk is .Some(_) || (is_hook && lua_plugin_record(record).breaker_open)
+    let given_up = st.last_good_chunk is .Some(_) || breaker_open
     // Taken before the script is read, so that an edit in between is seen next time.
     let (stamp, script) = try {
         let at = std.sys.Fs.stat(path)?
@@ -1008,21 +1048,10 @@ priv fn refresh_lua_plugin(
 
 /// Calls the first function of `names` that the last good version defines.
 priv fn LuaPluginState.call(mut st: LuaPluginState, plugin: PluginManifest, names: [str], args: [lua.Value], is_hook: bool) -> Option<str> needs { std.sys.Random, lua.Host } fails { CommandError } {
+    let vm = st.take_vm(plugin)?
+    let answer: Result<Option<lua.Value>, lua.Error> = try call_first_defined(mut vm, names, args)
+    st.keep_vm(move vm, answer is .Err(e) && e.kind == .Limit)
     try {
-        let vm = match std.mem.replace(mut st.last_good_vm, .None) {
-            .Some(idle) => idle
-            .None => {
-                let .Some(chunk) = st.last_good_chunk else { fail lua.Error.host("the script has not loaded") }
-                start_plugin_vm(chunk, st.last_good_settings)?
-            }
-        }
-        let answer: Result<Option<lua.Value>, lua.Error> = try call_first_defined(mut vm, names, args)
-        // What a call that hit a limit left behind may be half done, or be what fills the memory.
-        if !(answer is .Err(e) && e.kind == .Limit) {
-            let _ = vm.take_output()
-            vm.collect()
-            st.last_good_vm = .Some(vm)
-        }
         if answer? is .Some(v) { .Some(lua_answer_text(v, is_hook)?) } else { .None }
     } catch {
         lua.Error { message, .. } | ToolError { message, .. } => fail lua_plugin_error(plugin, message)
@@ -1036,6 +1065,319 @@ priv fn call_first_defined(mut vm: lua.Vm, names: [str], args: [lua.Value]) -> O
         }
     }
     .None
+}
+
+// ---- RPC and HTTP ----
+
+/// How long one RPC or HTTP call of a plugin may take.
+pub const PLUGIN_CALL_TIMEOUT_MS: u64 = 10_000u64
+
+@derive(Copy, Eq, Show)
+pub enum PluginCallErrorKind {
+    /// No enabled `lua` plugin of that id, or its script does not answer such calls.
+    NotFound
+    /// The plugin lacks a capability that the call itself needs.
+    Denied
+    BadRequest
+    /// It failed [[PLUGIN_BREAKER_THRESHOLD]] times in a row and is not asked.
+    BreakerOpen
+    TimedOut
+    /// The script failed, or answered something that is not a reply.
+    Failed
+}
+
+@derive(Eq, Show)
+pub struct PluginCallError {
+    pub kind: PluginCallErrorKind
+    pub ext_id: str
+    pub message: str
+}
+
+priv fn call_error(kind: PluginCallErrorKind, ext_id: str, message: str) -> PluginCallError {
+    PluginCallError { kind: kind, ext_id: ext_id.clone(), message: message.clone() }
+}
+
+/// A request for a plugin, as `on_http(req, ctx)` gets it.
+@derive(Eq, Show)
+pub struct PluginHttpRequest {
+    pub method: str
+    /// The part after `/api/v1/extensions/<id>/http`.
+    pub path: str
+    pub query: str = ""
+    pub headers: Vec<(str, str)> = []
+    pub body: str = ""
+}
+
+@derive(Eq, Show)
+pub struct PluginHttpResponse {
+    pub status: u16 = 200u16
+    pub headers: Vec<(str, str)> = []
+    pub body: str = ""
+}
+
+/// Whether the header carries a login, for this server or a proxy before it.
+priv fn is_sensitive_header(name: str) -> bool {
+    match std.text.ascii_lower_str(name.trim()) {
+        "authorization" | "cookie" | "set-cookie" | "x-falq-access-key" | "x-falq-token" | "proxy-authorization" | "sec-websocket-protocol" => true
+        _ => false
+    }
+}
+
+/// Whether the server says this of a reply itself; a second opinion could make a proxy see two replies in one.
+priv fn is_framing_header(name: str) -> bool {
+    match std.text.ascii_lower_str(name) {
+        "connection" | "content-length" | "transfer-encoding" | "upgrade" | "trailer" => true
+        _ => false
+    }
+}
+
+/// `headers` without those that carry a login, whatever their case. A plugin sees no such header of a request and sets none
+/// in its reply.
+pub fn strip_sensitive_plugin_headers(headers: [(str, str)]) -> Vec<(str, str)> {
+    [h.clone() for h in headers if !is_sensitive_header(h.0)]
+}
+
+/// The `commands` that extension `ext_id` may put on the command bus, with itself as their owner. Fails for a `core:` one
+/// whatever the capabilities, and for any without the `commands` capability.
+pub fn register_plugin_commands(ext_id: str, commands: [CommandInfo], caps: ExtensionCaps) -> Vec<CommandInfo> fails { CommandError } {
+    for c in commands {
+        if is_core_command(c.id) {
+            fail CommandError { id: c.id.clone(), message: "extension '${ext_id}' cannot register '${c.id}': 'core:' commands are reserved" }
+        }
+        if !caps.commands {
+            fail CommandError { id: c.id.clone(), message: "extension '${ext_id}' cannot register '${c.id}': it lacks the 'commands' capability" }
+        }
+    }
+    [CommandInfo { id: c.id.clone(), description: c.description.clone(), owner: ext_id.clone() } for c in commands]
+}
+
+/// Calls `on_rpc(method, params, ctx)` of the plugin `ext_id` among `installed` and answers what it returned as JSON.
+/// `caller_caps` are the plugin's [[ExtensionManifest.allowed_caps]]; the script reaches nothing beyond them. Its
+/// [[PluginKv]] and `vault_env` are those of the installed plugin, whatever the call says.
+pub fn LuaPluginPool.dispatch_rpc(
+    pool: LuaPluginPool,
+    installed: [PluginManifest],
+    ext_id: str,
+    method: str,
+    params_json: str,
+    caller_caps: ExtensionCaps,
+    vault_env: Vec<str> = [],
+    timeout_ms: u64 = PLUGIN_CALL_TIMEOUT_MS,
+) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock, PluginKv, ExtensionHost } fails { PluginCallError } {
+    let plugin = callable_plugin(installed, ext_id)?
+    let params = std.json.Value.parse(params_json) catch { std.json.Bad { .. } => fail call_error(.BadRequest, ext_id, "the parameters are not JSON") }
+    pool.call_endpoint(plugin, "on_rpc", [lua.Value.from_str(method), json_to_lua(params)], caller_caps, vault_env, timeout_ms)?.encode()
+}
+
+/// Calls `on_http(req, ctx)` of the plugin `ext_id`, which needs the `http` capability, the way
+/// [[LuaPluginPool.dispatch_rpc]] calls `on_rpc`. The script returns a string, or a table with `status`, `headers` and
+/// `body`, where a `body` that is a table goes out as JSON. No login gets through in either direction.
+pub fn LuaPluginPool.dispatch_http(
+    pool: LuaPluginPool,
+    installed: [PluginManifest],
+    ext_id: str,
+    req: PluginHttpRequest,
+    caller_caps: ExtensionCaps,
+    vault_env: Vec<str> = [],
+    timeout_ms: u64 = PLUGIN_CALL_TIMEOUT_MS,
+) -> PluginHttpResponse needs { std.sys.Fs, std.sys.Random, std.sys.Clock, PluginKv, ExtensionHost } fails { PluginCallError } {
+    let plugin = callable_plugin(installed, ext_id)?
+    if !caller_caps.http {
+        fail call_error(.Denied, ext_id, "extension '${ext_id}' lacks the 'http' capability")
+    }
+    let headers = std.json.object()
+    for h in strip_sensitive_plugin_headers(req.headers) {
+        headers.push(std.text.ascii_lower_str(h.0.trim()), .Str(h.1.clone()))
+    }
+    let given = std.json.object()
+    given.push("method", .Str(req.method.clone()))
+    given.push("path", .Str(req.path.clone()))
+    given.push("query", .Str(req.query.clone()))
+    given.push("headers", headers.finish())
+    given.push("body", .Str(req.body.clone()))
+    let said = pool.call_endpoint(plugin, "on_http", [json_to_lua(given.finish())], caller_caps, vault_env, timeout_ms)?
+    plugin_http_reply(said) catch { ToolError { message, .. } => fail call_error(.Failed, ext_id, message) }
+}
+
+/// The enabled `lua` plugin `ext_id`, whose own id then names what it may reach.
+priv fn callable_plugin(installed: [PluginManifest], ext_id: str) -> PluginManifest fails { PluginCallError } {
+    for p in installed {
+        if p.id == ext_id && p.enabled && p.kind == LUA_KIND {
+            return p.clone()
+        }
+    }
+    fail call_error(.NotFound, ext_id, "no enabled extension '${ext_id}' has a lua backend")
+}
+
+priv fn is_header_name(name: str) -> bool {
+    for b in std.bytes.of_str(name) {
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !plain {
+            return false
+        }
+    }
+    !name.is_empty()
+}
+
+/// Reads what `on_http` returned. A header that could end the header section is an error.
+priv fn plugin_http_reply(said: std.json.Value) -> PluginHttpResponse fails { ToolError } {
+    if said.as_str() is .Some(text) {
+        return PluginHttpResponse { body: text }
+    }
+    if !said.is_object() {
+        fail reply_error("on_http must return a string or a table")
+    }
+    let status = if said.get_view("status") is .Some(v) { v.as_u64() ?? 0u64 } else { 200u64 }
+    if status < 200u64 || status > 599u64 {
+        fail reply_error("on_http: 'status' must be a number from 200 to 599")
+    }
+    let headers: Vec<(str, str)> = []
+    if said.get_view("headers") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let .Some(value) = values.get(i).as_str() else { fail reply_error("on_http: header '${keys.get(i)}' must be a string") }
+            if !is_header_name(keys.get(i)) || std.bytes.of_str(value).any({ b => (b < 32u8 && b != '\t') || b == 127u8 }) {
+                fail reply_error("on_http: a header may not hold control characters")
+            }
+            if !is_framing_header(keys.get(i)) {
+                headers.push((keys.get(i).clone(), value))
+            }
+        }
+    }
+    headers = strip_sensitive_plugin_headers(headers)
+    let body = match said.get_view("body") {
+        .None => ""
+        .Some(v) => v.as_str() ?? {
+            if !headers.any({ h => std.text.ascii_lower_str(h.0) == "content-type" }) {
+                headers.push(("Content-Type", "application/json"))
+            }
+            v.encode()
+        }
+    }
+    PluginHttpResponse { status: status.to_u16(), headers: headers, body: body }
+}
+
+priv fn reply_error(message: str) -> ToolError {
+    ToolError { tool: "on_http", message: message.clone() }
+}
+
+/// What a call of an endpoint came to.
+priv enum EndpointAnswer {
+    Said { value: std.json.Value }
+    /// The script has no such function.
+    Missing
+    Failed { message: str }
+}
+
+/// Calls the function `name` of the script behind [[LuaPluginGate]].
+priv fn LuaPluginPool.call_endpoint(
+    pool: LuaPluginPool,
+    plugin: PluginManifest,
+    name: str,
+    args: Vec<lua.Value>,
+    caps: ExtensionCaps,
+    vault_env: Vec<str>,
+    timeout_ms: u64,
+) -> std.json.Value needs { std.sys.Fs, std.sys.Random, std.sys.Clock, PluginKv, ExtensionHost } fails { PluginCallError } {
+    let host_calls = std.sync.Shared.new_atomic<u64>(0u64)
+    defer std.sync.Shared.release_atomic<u64>(move host_calls)
+    let LuaPluginParts { state, record } = pool.open_slot(plugin)
+    defer std.sync.Shared.release_mutex<LuaPluginState>(move state)
+    defer std.sync.Shared.release_mutex<LuaPluginRecord>(move record)
+    provide { LuaPluginHost(plugin.id.clone(), vault_env.clone(), host_calls) } {
+        std.sync.Shared.with_mutex<LuaPluginState, std.json.Value>(state) { mut st =>
+            run_endpoint(mut st, plugin, name, args, caps, timeout_ms, record)?
+        }
+    }
+}
+
+/// [[LuaPluginPool.call_endpoint]] once no other call of the plugin runs, so that waiting does not count as its time.
+priv fn run_endpoint(
+    mut st: LuaPluginState,
+    plugin: PluginManifest,
+    name: str,
+    args: [lua.Value],
+    caps: ExtensionCaps,
+    timeout_ms: u64,
+    record: std.sync.Shared<std.sync.Mutex<LuaPluginRecord>>,
+) -> std.json.Value needs { std.sys.Fs, std.sys.Random, std.sys.Clock, lua.Host } fails { PluginCallError } {
+    let deadline_ns = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let skipped = false
+    let answer: EndpointAnswer = provide { LuaPluginGate(caps, deadline_ns) } {
+        try {
+            refresh_lua_plugin(mut st, plugin, lua_plugin_record(record).rpc_failures >= PLUGIN_BREAKER_THRESHOLD, record)?
+            skipped = lua_plugin_record(record).rpc_failures >= PLUGIN_BREAKER_THRESHOLD
+            if skipped { .Missing } else { st.call_endpoint(plugin, name, args)? }
+        } catch {
+            CommandError { message, .. } => .Failed(message)
+        }
+    }
+    if skipped {
+        let rec = lua_plugin_record(record)
+        fail call_error(.BreakerOpen, plugin.id, "skipped after ${rec.rpc_failures} failures in a row: ${rec.last_error}")
+    }
+    let late = std.sys.Clock.now() >= deadline_ns
+    if late && !(answer is .Missing) {
+        answer = .Failed(LUA_PLUGIN_LATE)
+    }
+    std.sync.Shared.with_mutex<LuaPluginRecord, ()>(record) { mut rec =>
+        match answer {
+            .Said { .. } => { rec.rpc_failures = 0u64 }
+            .Missing => {}
+            .Failed { message } => {
+                rec.last_error = message.clone()
+                rec.rpc_failures += 1u64
+            }
+        }
+    }
+    let rec = lua_plugin_record(record)
+    if late && !rec.loaded && rec.rpc_failures < PLUGIN_BREAKER_THRESHOLD {
+        // Being slow once is no verdict on a new version, which would otherwise not be tried again.
+        st.tried_stamp = .None
+        st.tried_hash = .None
+    }
+    match move answer {
+        .Said { value } => value
+        .Missing => fail call_error(.NotFound, plugin.id, "the script of '${plugin.id}' has no function '${name}'")
+        .Failed { message } => fail call_error(if late { .TimedOut } else { .Failed }, plugin.id, message)
+    }
+}
+
+/// Calls `name` of the last good version with `args` and the plugin's own `falq` after them.
+priv fn LuaPluginState.call_endpoint(mut st: LuaPluginState, plugin: PluginManifest, name: str, args: [lua.Value]) -> EndpointAnswer needs { std.sys.Random, lua.Host } fails { CommandError } {
+    let vm = st.take_vm(plugin)?
+    let answer: Result<Option<lua.Value>, lua.Error> = try {
+        // `ctx` holds functions, which only the script's own side can pass on.
+        if vm.get_global(name)? is .Function { .Some(vm.call_with_host("falq_${name}", args)?) } else { .None }
+    }
+    st.keep_vm(move vm, answer is .Err(e) && e.kind == .Limit)
+    try {
+        if answer? is .Some(v) { .Said(lua_to_json(v)?) } else { .Missing }
+    } catch {
+        lua.Error { message, .. } | ToolError { message, .. } => fail lua_plugin_error(plugin, message)
+    }
+}
+
+/// The VM of the last good version, started afresh when the one before hit a limit.
+priv fn LuaPluginState.take_vm(mut st: LuaPluginState, plugin: PluginManifest) -> lua.Vm needs { std.sys.Random, lua.Host } fails { CommandError } {
+    if std.mem.replace(mut st.last_good_vm, .None) is .Some(idle) {
+        return idle
+    }
+    try {
+        let .Some(chunk) = st.last_good_chunk else { fail lua.Error.host("the script has not loaded") }
+        start_plugin_vm(chunk, st.last_good_settings)?
+    } catch {
+        lua.Error { message, .. } | ToolError { message, .. } => fail lua_plugin_error(plugin, message)
+    }
+}
+
+/// Keeps `vm` for the next call, unless this one hit a limit: what that left behind may be half done, or be what fills the
+/// memory.
+priv fn LuaPluginState.keep_vm(mut st: LuaPluginState, move vm: lua.Vm, hit_limit: bool) {
+    if !hit_limit {
+        let _ = vm.take_output()
+        vm.collect()
+        st.last_good_vm = .Some(vm)
+    }
 }
 
 /// A VM that has run the script `chunk`, with the JSON object `settings_json` as `falq.settings`.

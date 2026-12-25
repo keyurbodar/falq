@@ -649,3 +649,192 @@ test "a download never goes to a private address or over plain http, whatever re
         }
     }
 }
+
+// ---- UI, capabilities and trust ----
+
+test "a folder extension declares its UI, theme and capabilities, and gets none that it does not name" {
+    let m = parse_extension_toml("""
+id = "board"
+name = "Board"
+api = "1.0"
+priority = -5
+settings_schema_json = '{"type":"object"}'
+
+[caps]
+kv = true
+ui_replace = true
+vault = false
+
+[ui]
+entry = "./ui/main.tsx"
+style = "ui/style.css"
+activation = "page:/p/board"
+replaces_tokens = ["chat.composer", "renderer.toolCard:bash", "renderer.fileViewer:*"]
+wraps_tokens = ["chat.message"]
+slots = ["statusBar.left"]
+
+[theme]
+file = "themes/night.json"
+label = "Night"
+appearance = "dark"
+""", "/x/board")?
+    assert m.caps == ExtensionCaps { kv: true, ui_replace: true } && m.priority == -5i64 && m.settings_schema_json == "{\"type\":\"object\"}"
+    assert m.api_version == "1.0" && m.trust_scope == "user"
+    assert m.ui == ExtensionUiConfig {
+        entry: "/x/board/ui/main.tsx",
+        style: "/x/board/ui/style.css",
+        activation: "page:/p/board",
+        replaces_tokens: ["chat.composer", "renderer.toolCard:bash", "renderer.fileViewer:*"],
+        wraps_tokens: ["chat.message"],
+        slots: ["statusBar.left"],
+    }
+    assert m.theme == ExtensionThemeConfig { file: "/x/board/themes/night.json", id: "board", label: "Night", appearance: "dark" }
+
+    let plain = parse_extension_toml("id = \"p\"\n[ui]\n[theme]\n[caps]", "/x/p")?
+    assert plain.caps == ExtensionCaps {} && plain.ui.entry == "/x/p/ui/index.tsx" && plain.theme.file == "/x/p/theme.json"
+    let old = parse_extension_toml("id = \"p\"", "/x/p")?
+    assert old.caps == ExtensionCaps {} && old.ui == ExtensionUiConfig {} && old.theme == ExtensionThemeConfig {}
+    assert std.json.decode<ExtensionManifest>(std.json.encode(m))? == m
+}
+
+test "a manifest that is misspelled, leaves its directory or claims what is reserved does not load" {
+    for (text, why) in [
+        ("api_version = \"2.0\"", "has 1.0"),
+        ("api = \"1.0\"\napi_version = \"1.0\"", "same setting"),
+        ("[caps]\nvualt = true", "caps.vualt"),
+        ("[caps]\nkv = \"yes\"", "caps.kv"),
+        ("caps = true", "'caps' must be a table"),
+        ("priority = \"high\"", "priority"),
+        ("trust_scope = \"root\"", "trust_scope"),
+        ("settings_schema_json = \"[]\"", "settings_schema_json"),
+        ("[ui]\nentry = \"../other/index.tsx\"", "ui.entry"),
+        ("[ui]\nstyle = \"/etc/passwd\"", "style"),
+        ("[theme]\nfile = \"a/../../b.json\"", "theme.file"),
+        ("[theme]\nappearance = \"pink\"", "theme.appearance"),
+        ("[pack]\nmembers = [\"../evil\"]", "members"),
+        ("[pack]\nmembers = [\"a\\\\..\\\\b\"]", "members"),
+        ("members = [\"a\"]\n[pack]\nmembers = [\"b\"]", "same setting"),
+        ("[ui]\nreplaces_tokens = [\"*\"]", "not a name"),
+        ("[ui]\nwraps_tokens = [\"chat.*\"]", "not a name"),
+        ("[ui]\nslots = [\"\"]", "slots"),
+        ("[[commands]]\nid = \"core:git.log\"", "reserved"),
+        ("[[commands]]\nid = \" Core:x\"", "reserved"),
+    ] {
+        let said = failure(try parse_extension_toml("id = \"x\"\n${text}", "/x"))
+        assert said.contains(why)
+    }
+    for surface in ["security.approval", "security.secret", "security.trust", "security.permission", "security.safe_bar", "Security.Approval", "security.new"] {
+        for key in ["replaces_tokens", "wraps_tokens", "slots"] {
+            assert failure(try parse_extension_toml("id = \"x\"\n[ui]\n${key} = [\"${surface}\"]", "/x")).contains("is a security surface")
+        }
+    }
+}
+
+test "a workspace extension gets neither the vault nor components unless the user granted it that at that path" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-ext-trust")?
+        defer { td.close() ?? () }
+        let (home, cwd) = ("${td.path()}/home", "${td.path()}/work")
+        let all = "[caps]\nkv = true\nhttp = true\nvault = true\nui_replace = true\nui_slots = true"
+        put_extension(extensions_dir(home), "mine", "id = \"mine\"\n${all}")?
+        put_extension(extensions_dir(home), "humble", "id = \"humble\"\ntrust_scope = \"workspace\"\n${all}")?
+        // What it says of itself does not count.
+        put_extension(extensions_dir(cwd), "theirs", "id = \"theirs\"\ntrust_scope = \"user\"\n${all}")?
+        put_extension("${cwd}/tools", "smuggled", "id = \"smuggled\"\n${all}")?
+        put_extension("${td.path()}/shared", "shared", "id = \"shared\"\n${all}")?
+        let config = store.ExtensionsConfig { paths: ["tools", "${td.path()}/shared"] }
+        let full = ExtensionCaps { kv: true, http: true, vault: true, ui_replace: true, ui_slots: true }
+        let less = ExtensionCaps { vault: false, ui_replace: false, ..full }
+        let caps_of = scan_extensions(cwd, home, config).extensions
+        assert [e.id.clone() for e in caps_of if e.caps == full] == ["mine", "shared"]
+        assert [e.id.clone() for e in caps_of if e.caps == less] == ["humble", "smuggled", "theirs"]
+        assert [e.trust_scope.clone() for e in caps_of if e.id == "theirs" || e.id == "smuggled"] == ["workspace", "workspace"]
+
+        let at = "${extensions_dir(cwd)}/theirs"
+        let granted = scan_extensions(cwd, home, config, [ExtensionTrustGrant { id: "theirs", path: at.clone(), vault: true }]).extensions
+        assert [e.caps for e in granted if e.id == "theirs"] == [ExtensionCaps { ui_replace: false, ..full }]
+        for miss in [ExtensionTrustGrant { id: "theirs", path: "/elsewhere/theirs", vault: true, ui_replace: true }, ExtensionTrustGrant { id: "other", path: at.clone(), vault: true, ui_replace: true }] {
+            assert [e.caps for e in scan_extensions(cwd, home, config, [miss.clone()]).extensions if e.id == "theirs"] == [less]
+        }
+        // A grant adds nothing that the manifest does not ask for.
+        assert ExtensionManifest { id: "a", name: "a", path: "/a", trust_scope: "workspace" }.allowed_caps([ExtensionTrustGrant { id: "a", path: "/a", vault: true, ui_replace: true }]) == ExtensionCaps {}
+    }
+}
+
+test "a pack lists its members under [pack], and its UI files may not lead out of it" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-ext-pack")?
+        defer { td.close() ?? () }
+        let root = extensions_dir(td.path())
+        put_extension(root, "suite", "id = \"suite\"\n[pack]\nmembers = [\"parts/a\", \"b.lua\"]")?
+        put_extension(root, "suite/parts/a", "id = \"a\"\n[ui]")?
+        put_file("${root}/suite/parts/a/ui/index.tsx", "export {}")?
+        put_file("${root}/suite/b.lua", "")?
+        put_extension(root, "leaky", "id = \"leaky\"\n[ui]")?
+        put_file("${td.path()}/secret.tsx", "export {}")?
+        std.sys.Fs.make_dir_all("${root}/leaky/ui")?
+        std.sys.Fs.symlink("${td.path()}/secret.tsx", "${root}/leaky/ui/index.tsx")?
+        let scan = scan_extensions("", td.path(), store.ExtensionsConfig {})
+        assert ["${e.id}<${e.pack}" for e in scan.extensions] == ["suite<", "a<suite", "b<suite"]
+        assert scan.skipped.len() == 1u64 && scan.skipped[0].reason.contains("leaves the extension's directory")
+        assert check_extension("suite", td.path(), "", store.ExtensionsConfig {}).is_ok()
+        std.sys.Fs.remove("${root}/suite/parts/a/ui/index.tsx")?
+        assert check_extension("suite", td.path(), "", store.ExtensionsConfig {}) is .Err(e) && e.message.contains("'a' has no 'ui/index.tsx'")
+    }
+}
+
+priv fn ui_ext(id: str, priority: i64, replaces: Vec<str>, wraps: Vec<str> = []) -> ExtensionManifest {
+    ExtensionManifest {
+        id: id.clone(),
+        name: id.clone(),
+        path: "/x/${id}",
+        priority: priority,
+        caps: ExtensionCaps { ui_replace: true },
+        ui: ExtensionUiConfig { replaces_tokens: replaces.clone(), wraps_tokens: wraps.clone() },
+    }
+}
+
+test "wrappers nest by priority, then load order, and a component two extensions want goes to the first with a loud note" {
+    let exts = [
+        ui_ext("a", 0i64, ["chat.composer"], ["chat.message"]),
+        ui_ext("b", 5i64, ["chat.composer", "shell.sidebar"], ["chat.message"]),
+        ui_ext("c", 5i64, ["chat.composer"], ["chat.message", "chat.composer"]),
+        ExtensionManifest { enabled: false, ..ui_ext("off", 99i64, ["chat.composer"], ["chat.message"]) },
+    ]
+    let r = resolve_token_conflicts(exts, Map.new())
+    assert r.chains == [
+        TokenChain { token: "chat.composer", replaced_by: "b", wrapped_by: ["c"] },
+        TokenChain { token: "chat.message", wrapped_by: ["b", "c", "a"] },
+        TokenChain { token: "shell.sidebar", replaced_by: "b" },
+    ]
+    assert ["${c.winner}>${c.loser}" for c in r.conflicts] == ["b>c", "b>a"] && r.rejected.is_empty() && r.notes.is_empty()
+    let said = r.conflicts[0].clone()
+    assert said.fix == "[ui.tokens]\n\"chat.composer\" = \"b\"" && said.message.contains("'b'") && said.message.contains("'c'") && said.message.contains(said.fix)
+
+    // The advice, taken from either side, ends the conflict.
+    for winner in ["b", "c", "a"] {
+        let pins: Map<str, str> = Map.new()
+        pins.insert("chat.composer", winner.clone())
+        let settled = resolve_token_conflicts(exts, pins)
+        assert settled.conflicts.is_empty() && settled.notes.is_empty() && settled.chains[0].replaced_by == winner
+    }
+    let .Some(ui) = toml.parse(said.fix)?.get_table("ui") else { assert false; return }
+    let .Some(tokens) = ui.get_table("tokens") else { assert false; return }
+    assert tokens.get_str("chat.composer") == .Some("b")
+}
+
+test "a pin that chooses nothing, a missing capability and a claim on a security surface are reported and change nothing" {
+    let pins: Map<str, str> = Map.new()
+    pins.insert("chat.composer", "gone")
+    pins.insert("security.approval", "evil")
+    let evil = ui_ext("evil", 1_000i64, ["chat.composer", "security.approval"])
+    let core = ExtensionManifest { commands: [CommandInfo { id: "core:diff", description: "", owner: "core2" }], ..ui_ext("core2", 1_000i64, ["chat.composer"]) }
+    let denied = ExtensionManifest { caps: ExtensionCaps {}, ..ui_ext("denied", 1_000i64, ["chat.composer"], ["chat.message"]) }
+    let slots = ExtensionManifest { caps: ExtensionCaps {}, ui: ExtensionUiConfig { slots: ["overlays"] }, ..ui_ext("slots", 0i64, []) }
+    let r = resolve_token_conflicts([evil, core, denied, slots, ui_ext("fine", 0i64, ["chat.composer"])], pins)
+    assert r.chains == [TokenChain { token: "chat.composer", replaced_by: "fine" }] && r.conflicts.is_empty()
+    assert [s.path.clone() for s in r.rejected] == ["/x/evil", "/x/core2"]
+    assert r.rejected[0].reason.contains("security.approval") && r.rejected[1].reason.contains("core:diff")
+    let notes = std.text.join(r.notes, "\n")
+    assert r.notes.len() == 4u64 && notes.contains("'denied'") && notes.contains("'ui_replace'") && notes.contains("'ui_slots'") && notes.contains("'gone'") && notes.contains("'evil'")
+}

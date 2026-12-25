@@ -2,7 +2,7 @@
 namespace store
 
 /// A store with the timeline schema, whether or not opening one already converges it.
-priv fn timeline_store() -> Store needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error, cache.Error } {
+priv fn timeline_store() -> Store needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let st = Store.open_memory()?
     errdefer Store.close(move st)
     converge_timeline_schema(mut st.db)?

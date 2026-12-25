@@ -168,7 +168,11 @@ pub fn Store.list_thread_prs(mut s: Store, thread_id: str) -> Vec<ThreadPrLink> 
 
 /// Lists all PR links across all threads (used by enriched `/api/v1/bootstrap`).
 pub fn Store.list_all_thread_prs(mut s: Store) -> Vec<ThreadPrLink> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rs = s.db.query("SELECT ${PR_LINK_COLUMNS} FROM thread_pull_requests ORDER BY linked_at_ms ASC, number ASC")?
+    db_list_all_thread_prs(mut s.db)?
+}
+
+priv fn db_list_all_thread_prs(mut db: bsqlite.Database) -> Vec<ThreadPrLink> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("SELECT ${PR_LINK_COLUMNS} FROM thread_pull_requests ORDER BY linked_at_ms ASC, number ASC")?
     [decode_pr_link(r.vals.view_of()) for r in rs.rows]
 }
 
@@ -190,25 +194,41 @@ pub fn Store.delete_thread_prs(mut s: Store, thread_id: str) needs { std.sys.Fs 
 
 // ---- PR cache (stale-while-revalidate) ----
 
+priv const PR_CACHE_COLUMNS: str = "host, repository, number, kind, etag, payload_json, updated_at_ms"
+
+priv fn decode_pr_cache(vals: [bsqlite.OwnedVal]) -> PrCacheEntry {
+    PrCacheEntry {
+        host: val_text(vals[0]),
+        repository: val_text(vals[1]),
+        number: val_int(vals[2]),
+        kind: val_text(vals[3]),
+        etag: val_text(vals[4]),
+        payload_json: val_text(vals[5]),
+        updated_at_ms: val_int(vals[6]),
+    }
+}
+
 pub fn Store.get_pr_cache(mut s: Store, host: str, repository: str, number: i64, kind: str) -> Option<PrCacheEntry> needs { std.sys.Fs } fails { bsqlite.Error } {
+    db_get_pr_cache(mut s.db, host, repository, number, kind)?
+}
+
+priv fn db_get_pr_cache(mut db: bsqlite.Database, host: str, repository: str, number: i64, kind: str) -> Option<PrCacheEntry> needs { std.sys.Fs } fails { bsqlite.Error } {
     let params: Vec<bsqlite.OwnedVal> = [sql_text(host), sql_text(repository), .Int(number), sql_text(kind)]
-    let rs = s.db.query_params(
-        "SELECT host, repository, number, kind, etag, payload_json, updated_at_ms FROM pr_cache WHERE host = ? AND repository = ? AND number = ? AND kind = ? LIMIT 1",
+    let rs = db.query_params(
+        "SELECT ${PR_CACHE_COLUMNS} FROM pr_cache WHERE host = ? AND repository = ? AND number = ? AND kind = ? LIMIT 1",
         params.view_of(),
     )?
-    if rs.rows.is_empty() {
-        return .None
-    }
-    let v = rs.rows[0].vals.view_of()
-    .Some(PrCacheEntry {
-        host: val_text(v[0]),
-        repository: val_text(v[1]),
-        number: val_int(v[2]),
-        kind: val_text(v[3]),
-        etag: val_text(v[4]),
-        payload_json: val_text(v[5]),
-        updated_at_ms: val_int(v[6]),
-    })
+    if rs.rows.is_empty() { .None } else { .Some(decode_pr_cache(rs.rows[0].vals.view_of())) }
+}
+
+/// The cached pull request of every branch, whose `kind` is `branch:<ref>`.
+pub fn Store.list_branch_pr_cache(mut s: Store) -> Vec<PrCacheEntry> needs { std.sys.Fs } fails { bsqlite.Error } {
+    db_list_branch_pr_cache(mut s.db)?
+}
+
+priv fn db_list_branch_pr_cache(mut db: bsqlite.Database) -> Vec<PrCacheEntry> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("SELECT ${PR_CACHE_COLUMNS} FROM pr_cache WHERE number = 0 AND kind LIKE 'branch:%'")?
+    [decode_pr_cache(r.vals.view_of()) for r in rs.rows]
 }
 
 pub fn Store.put_pr_cache(mut s: Store, entry: PrCacheEntry) needs { std.sys.Fs } fails { bsqlite.Error } {

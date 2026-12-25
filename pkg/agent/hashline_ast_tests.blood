@@ -504,3 +504,18 @@ test "transform_context shakes before it drops messages" {
     let tiny = transform_context(msgs.view_of(), ContextBudget { max_chars: 100u64, keep_recent: 2u64 })
     assert tiny.compacted && tiny.messages.len() == 2u64
 }
+
+/// Official `blood bench` micro-benchmark: formatting a 1,000-line file as hashlines.
+pub fn bench_hashline_format_1k(mut b: std.perf.Bencher) -> u64 {
+    let src = ""
+    for i in 0u64..1000u64 {
+        src.push("    let value_")
+        std.text.push_u64(mut src, i)
+        src.push(" = compute(value_prev, 42) // line\n")
+    }
+    let acc: u64 = 0u64
+    while b.step() {
+        acc += format_hashlines(src).len()
+    }
+    acc
+}

@@ -1,7 +1,7 @@
 /// Behavior of thread titles, side-chat lineage, the follow-up queue and `/btw` history.
 namespace store
 
-priv fn v25_store() -> Store needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error, cache.Error } {
+priv fn v25_store() -> Store needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let st = Store.open_memory()?
     errdefer Store.close(move st)
     converge_v25_schema(mut st.db)?

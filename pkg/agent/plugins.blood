@@ -575,43 +575,63 @@ function falq_on_rpc(method, params) return on_rpc(method, params, falq) end
 function falq_on_http(req) return on_http(req, falq) end
 "#
 
-/// What a plugin's script can reach outside its VM. `vault_env` holds that plugin's own `KEY=VALUE` secrets, and
-/// `host_calls` counts the calls that went to the [[ExtensionHost]].
+/// The one `lua.Host` of every plugin call: hooks, tools, RPC and HTTP. The compiler makes a copy of the whole Lua VM
+/// for each host layer, so what differs between calls is a field here and not a layer around this one.
+///
+/// `vault_env` holds the plugin's own `KEY=VALUE` secrets, and `host_calls` counts the calls that went to the
+/// [[ExtensionHost]]. With `caps` a script reaches only what they allow. Nothing answers after `deadline_ns`; the VM's own
+/// limits stop a script that never calls out.
 priv layer LuaPluginHost(
     plugin_id: str,
     vault_env: Vec<str>,
     host_calls: std.sync.Shared<std.sync.Atomic<u64>>,
-): lua.Host needs { PluginKv, ExtensionHost } {
+    caps: Option<ExtensionCaps>,
+    deadline_ns: Option<u64>,
+): lua.Host needs { PluginKv, ExtensionHost, std.sys.Clock } {
     fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
-        match name {
-            "falq_json_decode" => lua_json_decode(args)?
-            "falq_json_encode" => lua_json_encode(args)?
-            "falq_json_array" => lua_json_array(args)
-            "falq_kv_get" => [lua_opt_str(PluginKv.get(plugin_id, lua_str_arg(name, args, 0u64)?))]
-            "falq_kv_set" => [.Bool(PluginKv.set(plugin_id, lua_str_arg(name, args, 0u64)?, lua_str_arg(name, args, 1u64)?))]
-            "falq_kv_del" => [.Bool(PluginKv.del(plugin_id, lua_str_arg(name, args, 0u64)?))]
-            "falq_secret" => {
-                let prefix = "${lua_str_arg(name, args, 0u64)?}="
-                let found: Option<str> = .None
-                for entry in vault_env {
-                    if entry.starts_with(prefix) {
-                        found = .Some(entry[prefix.len()..entry.len()].clone())
-                    }
-                }
-                [lua_opt_str(found)]
-            }
-            _ => {
-                let made = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(host_calls) { n => n.fetch_add(1u64, std.sync.Ordering.Relaxed) }
-                if made >= LUA_PLUGIN_MAX_HOST_CALLS {
-                    // Of a kind that no `pcall` survives.
-                    fail lua.Error { kind: .Limit, message: "the plugin called the server more than ${LUA_PLUGIN_MAX_HOST_CALLS} times" }
-                }
-                call_extension_host(plugin_id, name, args)?
-            }
-        }
+        if caps is .Some(allowed) { check_lua_cap(allowed, name)? }
+        check_deadline(deadline_ns)?
+        let answer = answer_plugin_call(plugin_id, vault_env, host_calls, name, args)?
+        check_deadline(deadline_ns)?
+        answer
     }
 
     fn print(_line: str) {}
+}
+
+priv fn answer_plugin_call(
+    plugin_id: str,
+    vault_env: [str],
+    host_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+    name: str,
+    args: [lua.Value],
+) -> Vec<lua.Value> needs { PluginKv, ExtensionHost } fails { lua.Error } {
+    match name {
+        "falq_json_decode" => lua_json_decode(args)?
+        "falq_json_encode" => lua_json_encode(args)?
+        "falq_json_array" => lua_json_array(args)
+        "falq_kv_get" => [lua_opt_str(PluginKv.get(plugin_id, lua_str_arg(name, args, 0u64)?))]
+        "falq_kv_set" => [.Bool(PluginKv.set(plugin_id, lua_str_arg(name, args, 0u64)?, lua_str_arg(name, args, 1u64)?))]
+        "falq_kv_del" => [.Bool(PluginKv.del(plugin_id, lua_str_arg(name, args, 0u64)?))]
+        "falq_secret" => {
+            let prefix = "${lua_str_arg(name, args, 0u64)?}="
+            let found: Option<str> = .None
+            for entry in vault_env {
+                if entry.starts_with(prefix) {
+                    found = .Some(entry[prefix.len()..entry.len()].clone())
+                }
+            }
+            [lua_opt_str(found)]
+        }
+        _ => {
+            let made = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(host_calls) { n => n.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+            if made >= LUA_PLUGIN_MAX_HOST_CALLS {
+                // Of a kind that no `pcall` survives.
+                fail lua.Error { kind: .Limit, message: "the plugin called the server more than ${LUA_PLUGIN_MAX_HOST_CALLS} times" }
+            }
+            call_extension_host(plugin_id, name, args)?
+        }
+    }
 }
 
 priv fn check_lua_cap(caps: ExtensionCaps, name: str) fails { lua.Error } {
@@ -627,33 +647,9 @@ priv fn check_lua_cap(caps: ExtensionCaps, name: str) fails { lua.Error } {
     }
 }
 
-/// Lets a script reach only what `caps` allow, for hooks and tools that declare explicit capabilities.
-priv layer LuaPluginCapsGate(caps: ExtensionCaps): lua.Host needs { lua.Host } {
-    fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
-        check_lua_cap(caps, name)?
-        lua.Host.call(name, args)?
-    }
-
-    fn print(_line: str) {}
-}
-
-/// Lets a script reach only what `caps` allow, and nothing after `deadline_ns`. The VM's own limits stop a script that
-/// never calls out.
-priv layer LuaPluginGate(caps: ExtensionCaps, deadline_ns: u64): lua.Host needs { lua.Host, std.sys.Clock } {
-    fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
-        check_lua_cap(caps, name)?
-        check_deadline(deadline_ns)?
-        let answer = lua.Host.call(name, args)?
-        check_deadline(deadline_ns)?
-        answer
-    }
-
-    fn print(_line: str) {}
-}
-
 /// Fails in a way that no `pcall` survives.
-priv fn check_deadline(deadline_ns: u64) needs { std.sys.Clock } fails { lua.Error } {
-    if std.sys.Clock.now() >= deadline_ns {
+priv fn check_deadline(deadline_ns: Option<u64>) needs { std.sys.Clock } fails { lua.Error } {
+    if deadline_ns is .Some(at) && std.sys.Clock.now() >= at {
         fail lua.Error { kind: .Limit, message: LUA_PLUGIN_LATE }
     }
 }
@@ -887,7 +883,7 @@ pub fn LuaPluginPool.call_hook(
     event: str,
     payload_json: str,
     vault_env: Vec<str>,
-) -> str needs { std.sys.Fs, std.sys.Random, PluginKv, ExtensionHost } fails { CommandError } {
+) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock, PluginKv, ExtensionHost } fails { CommandError } {
     let names = ["on_${event.replace(":", "_")}", "on_event"]
     pool.call_first(plugin, names, payload_json, vault_env, true)? ?? ""
 }
@@ -901,7 +897,7 @@ pub fn LuaPluginPool.call_tool(
     fn_name: str,
     args_json: str,
     vault_env: Vec<str>,
-) -> str needs { std.sys.Fs, std.sys.Random, PluginKv, ExtensionHost } fails { ToolError } {
+) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock, PluginKv, ExtensionHost } fails { ToolError } {
     let ran: Option<str> = try {
         pool.call_first(plugin, [fn_name.clone()], args_json, vault_env, false)?
     } catch {
@@ -927,7 +923,7 @@ priv fn LuaPluginPool.call_first(
     payload_json: str,
     vault_env: Vec<str>,
     is_hook: bool,
-) -> Option<str> needs { std.sys.Fs, std.sys.Random, PluginKv, ExtensionHost } fails { CommandError } {
+) -> Option<str> needs { std.sys.Fs, std.sys.Random, std.sys.Clock, PluginKv, ExtensionHost } fails { CommandError } {
     let payload = std.json.Value.parse(payload_json) catch { std.json.Bad { .. } => fail lua_plugin_error(plugin, "the payload is not JSON") }
     let args = [json_to_lua(payload)]
     let host_calls = std.sync.Shared.new_atomic<u64>(0u64)
@@ -935,14 +931,8 @@ priv fn LuaPluginPool.call_first(
     let LuaPluginParts { state, record } = pool.open_slot(plugin)
     defer std.sync.Shared.release_mutex<LuaPluginState>(move state)
     defer std.sync.Shared.release_mutex<LuaPluginRecord>(move record)
-    provide { LuaPluginHost(plugin.id.clone(), vault_env.clone(), host_calls) } {
-        if plugin.caps is .Some(caps) {
-            provide { LuaPluginCapsGate(caps) } {
-                run_call_first(state, record, plugin, names, args, is_hook)?
-            }
-        } else {
-            run_call_first(state, record, plugin, names, args, is_hook)?
-        }
+    provide { LuaPluginHost(plugin.id.clone(), vault_env.clone(), host_calls, plugin.caps, .None) } {
+        run_call_first(state, record, plugin, names, args, is_hook)?
     }
 }
 
@@ -1301,7 +1291,7 @@ priv enum EndpointAnswer {
     Failed { message: str }
 }
 
-/// Calls the function `name` of the script behind [[LuaPluginGate]].
+/// Calls the function `name` of the script, which gets what `caps` allow and `timeout_ms` to answer.
 priv fn LuaPluginPool.call_endpoint(
     pool: LuaPluginPool,
     plugin: PluginManifest,
@@ -1311,15 +1301,11 @@ priv fn LuaPluginPool.call_endpoint(
     vault_env: Vec<str>,
     timeout_ms: u64,
 ) -> std.json.Value needs { std.sys.Fs, std.sys.Random, std.sys.Clock, PluginKv, ExtensionHost } fails { PluginCallError } {
-    let host_calls = std.sync.Shared.new_atomic<u64>(0u64)
-    defer std.sync.Shared.release_atomic<u64>(move host_calls)
     let LuaPluginParts { state, record } = pool.open_slot(plugin)
     defer std.sync.Shared.release_mutex<LuaPluginState>(move state)
     defer std.sync.Shared.release_mutex<LuaPluginRecord>(move record)
-    provide { LuaPluginHost(plugin.id.clone(), vault_env.clone(), host_calls) } {
-        std.sync.Shared.with_mutex<LuaPluginState, std.json.Value>(state) { mut st =>
-            run_endpoint(mut st, plugin, name, args, caps, timeout_ms, record)?
-        }
+    std.sync.Shared.with_mutex<LuaPluginState, std.json.Value>(state) { mut st =>
+        run_endpoint(mut st, plugin, name, args, caps, vault_env, timeout_ms, record)?
     }
 }
 
@@ -1330,12 +1316,15 @@ priv fn run_endpoint(
     name: str,
     args: [lua.Value],
     caps: ExtensionCaps,
+    vault_env: Vec<str>,
     timeout_ms: u64,
     record: std.sync.Shared<std.sync.Mutex<LuaPluginRecord>>,
-) -> std.json.Value needs { std.sys.Fs, std.sys.Random, std.sys.Clock, lua.Host } fails { PluginCallError } {
+) -> std.json.Value needs { std.sys.Fs, std.sys.Random, std.sys.Clock, PluginKv, ExtensionHost } fails { PluginCallError } {
     let deadline_ns = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let host_calls = std.sync.Shared.new_atomic<u64>(0u64)
+    defer std.sync.Shared.release_atomic<u64>(move host_calls)
     let skipped = false
-    let answer: EndpointAnswer = provide { LuaPluginGate(caps, deadline_ns) } {
+    let answer: EndpointAnswer = provide { LuaPluginHost(plugin.id.clone(), vault_env.clone(), host_calls, .Some(caps), .Some(deadline_ns)) } {
         try {
             refresh_lua_plugin(mut st, plugin, lua_plugin_record(record).rpc_failures >= PLUGIN_BREAKER_THRESHOLD, record)?
             skipped = lua_plugin_record(record).rpc_failures >= PLUGIN_BREAKER_THRESHOLD

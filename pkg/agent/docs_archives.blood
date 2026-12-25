@@ -103,16 +103,6 @@ pub fn read_csv_preview(text: str, offset_row: u64 = 1u64, limit_rows: u64 = 0u6
     }
 }
 
-/// `md` styled for a terminal `width` columns wide.
-pub fn render_markdown_ansi(src: str, width: u64 = 80u64) -> str {
-    md.to_ansi(src, width)
-}
-
-/// `src` as HTML.
-pub fn render_markdown_html(src: str) -> str {
-    md.to_html(src)
-}
-
 /// A Mermaid flowchart as a standalone SVG.
 pub fn render_mermaid_svg(diagram: str) -> str fails { ToolError } {
     let tool = "render_mermaid"

@@ -1183,15 +1183,3 @@ priv fn run_read_only_batch(tcs: [ToolCall], phase: ToolPhase) -> ToolPhaseResul
     }
     ToolPhaseResult { messages: out, durable_seq: durable_seq, cancelled: cancelled, diverged: diverged }
 }
-
-/// Official `blood bench` micro-benchmark: a 200 KiB log with some over-wide lines cut to budget.
-pub fn bench_apply_output_budget(mut b: std.perf.Bencher) -> u64 {
-    let short = "src/main.blood:42: let value = compute(input)\n"
-    let wide = "${"x".repeat(2000u64)}\n"
-    let log = "${short.repeat(40u64)}${wide}".repeat(50u64)
-    let acc = 0u64
-    while b.step() {
-        acc = acc.wrapping_add(apply_output_budget(log).len())
-    }
-    acc
-}

@@ -931,7 +931,7 @@ test "turn, thread and compaction lookups run on indexes, never a full table sca
         seed_thread(mut db, "t2", 2u64)?
         db.upsert_durable_turn(DurableTurnRow { id: "a", thread_id: "t1", op_id: "a", phase: "queued", prompt: "" })?
 
-        let incomplete = db.db.query(INCOMPLETE_TURNS_SQL)?
+        let incomplete = db.db.query(incomplete_turns_sql(""))?
         assert incomplete.outcome.plan is .IndexScan && incomplete.rows.len() == 1u64
         let lim: Vec<bsqlite.OwnedVal> = [.Int(1i64)]
         let threads = db.db.query_params(LIST_THREADS_SQL, lim.view_of())?
@@ -1015,7 +1015,7 @@ test "git runs without the process's secrets and ignores programs named by a rep
 
         // An alias prints the environment git hands to the programs it starts.
         let show: Vec<str> = ["-c", "alias.showenv=!env", "showenv"]
-        let cmd = git_command(repo, show.view_of())
+        let cmd = hardened_git_command(repo, show.view_of(), [], false, GIT_TIMEOUT_NS)
         cmd.env = .Some(["PATH=${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}", "HOME=/ho me/*", "LANG=C", "FALQ_ACCESS_KEY=leak", "FALQ_JWT_SECRET=leak", "FALQ_VAULT_KEY=leak", "OPENAI_API_KEY=leak", "GIT_SSH_COMMAND=leak"])
         let env = std.sys.Process.run(cmd)?.stdout
         assert !env.contains("leak") && !env.contains("FALQ_") && !env.contains("OPENAI")

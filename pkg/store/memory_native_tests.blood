@@ -331,3 +331,53 @@ test "the sharded limiter gives each key its own bucket and caps how many it tra
     // 10 per second refills one token in 100 ms.
     assert lim.allow_str("ip:a", now + 100_000_000u64)? && !(lim.allow_str("ip:a", now + 100_000_000u64)?)
 }
+
+pub fn bench_dot_f32_1536d(mut b: std.perf.Bencher) -> u64 {
+    let a: Vec<f32> = Vec.with_capacity(1536u64)
+    let v: Vec<f32> = Vec.with_capacity(1536u64)
+    for i in 0u64..1536u64 {
+        let f = ((i % 97u64).to_f64() * 0.01).to_f32()
+        a.push(f)
+        v.push(f + 0.005f32)
+    }
+    let acc: u64 = 0u64
+    while b.step() {
+        let d = dot_f32_unrolled(a.view_of(), v.view_of())
+        acc = acc.wrapping_add(std.f32.to_bits(d).to_u64())
+    }
+    acc
+}
+
+pub fn bench_dot_f32_blas_1536d(mut b: std.perf.Bencher) -> u64 {
+    let a = [((i % 97u64).to_f64() * 0.01).to_f32() for i in 0u64..1536u64]
+    let v = [x + 0.005f32 for x in a]
+    let acc: u64 = 0u64
+    provide { blas.Ref } {
+        while b.step() {
+            let d = dot_f32_blas(a.view_of(), v.view_of())
+            acc = acc.wrapping_add(std.f32.to_bits(d).to_u64())
+        }
+    }
+    acc
+}
+
+pub fn bench_vector_cache_10k_128d(mut b: std.perf.Bencher) -> u64 {
+    let vc = VectorCache.new(10_000u64)
+    let q: Vec<f32> = Vec.with_capacity(128u64)
+    for d in 0u64..128u64 {
+        q.push(((d % 17u64 + 1u64).to_f64() * 0.05).to_f32())
+    }
+    for i in 0u64..10_000u64 {
+        let vec: Vec<f32> = Vec.with_capacity(128u64)
+        for d in 0u64..128u64 {
+            vec.push((((i + d) % 23u64 + 1u64).to_f64() * 0.04).to_f32())
+        }
+        vc.upsert(VectorRecord { id: "v${i}", content: "mem", vector: vec })
+    }
+    let acc: u64 = 0u64
+    while b.step() {
+        let hits = vc.search(q.view_of(), 5u64)
+        acc = acc.wrapping_add(hits.len())
+    }
+    acc
+}

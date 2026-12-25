@@ -405,13 +405,3 @@ pub fn classify_bash_command(command: str) -> BashGuardVerdict {
     }
     BashGuardVerdict { risk: .Mutating, reason: reason }
 }
-
-/// Official `blood bench` micro-benchmark: classifying a chained, quoted, piped command.
-pub fn bench_classify_bash_command(mut b: std.perf.Bencher) -> u64 {
-    let acc: u64 = 0u64
-    while b.step() {
-        let v = classify_bash_command("git status && grep -rn \"a > b\" src | head -n 20; ls -la")
-        acc += if v.risk == .ReadOnly { 1u64 } else { 0u64 }
-    }
-    acc
-}

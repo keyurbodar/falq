@@ -1,0 +1,312 @@
+/// Diff, branch, upstream and worktree operations against real temporary git repositories.
+namespace store
+
+/// A repository on `main` with an identity and one commit adding `a.txt`.
+fn new_scm_repo(repo: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, ScmError } {
+    std.sys.Fs.make_dir_all(repo)?
+    scm_test_git(repo, ["init", "--quiet", "--initial-branch=main"])?
+    configure_scm_repo(repo)?
+    let _ = commit_file(repo, "a.txt", "one\n")?
+}
+
+fn configure_scm_repo(repo: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    for (k, v) in [("user.name", "T"), ("user.email", "t@example.invalid"), ("commit.gpgsign", "false")] {
+        scm_test_git(repo, ["config", k.clone(), v.clone()])?
+    }
+}
+
+fn commit_file(repo: str, path: str, text: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, ScmError } {
+    std.sys.write_text("${repo}/${path}", text)?
+    git_commit_all(repo, "write ${path}", [path.clone()])?
+}
+
+fn refused(r: Result<(), str>, reason: str) -> bool {
+    r is .Err(e) && e.contains(reason)
+}
+
+test "untracked text files join the worktree diff; binary, large, linked and ignored ones do not" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-scm-untracked")?
+        defer { td.close() ?? () }
+        let repo = "${td.path()}/repo"
+        new_scm_repo(repo)?
+        assert git_untracked_files(repo)?.is_empty() && git_untracked_patch(repo)? == ""
+        let _ = commit_file(repo, ".gitignore", "*.log\nbuild/\n")?
+
+        std.sys.Fs.make_dir_all("${repo}/sub/deep")?
+        std.sys.Fs.make_dir_all("${repo}/build")?
+        std.sys.Fs.make_dir_all("${repo}/nested")?
+        scm_test_git("${repo}/nested", ["init", "--quiet"])?
+        std.sys.write_text("${repo}/nested/inner.txt", "inner\n")?
+        std.sys.write_text("${repo}/sub/deep/new.txt", "first\nsecond\n")?
+        std.sys.write_text("${repo}/secret.log", "ignored\n")?
+        std.sys.write_text("${repo}/build/out.txt", "ignored\n")?
+        std.sys.Fs.write("${repo}/blob.bin", [1u8, 0u8, 2u8])?
+        std.sys.write_text("${repo}/a.txt", "one\ntwo\n")?
+        let _ = std.sys.Process.run(std.sys.Command { program: "ln", args: ["-s", "/etc/hostname", "${repo}/link"], cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 10_000_000_000u64 })?
+
+        let want = "diff --git a/sub/deep/new.txt b/sub/deep/new.txt\nnew file mode 100644\n--- /dev/null\n+++ b/sub/deep/new.txt\n@@ -0,0 +1,2 @@\n+first\n+second\n"
+        assert git_untracked_files(repo)? == ["blob.bin", "link", "sub/deep/new.txt"]
+        assert git_untracked_patch(repo)? == want
+        // The whole worktree is covered from a subdirectory too, with paths from its root.
+        assert git_untracked_patch("${repo}/sub")? == want
+        assert git_untracked_patch(repo, 12u64)? == ""
+        assert git_untracked_patch(repo, 13u64)? == want
+
+        let tracked = git_worktree_diff(repo)?
+        assert tracked.contains("+two") && !tracked.contains("new.txt")
+        assert git_diff(repo)? == "${tracked}${want}"
+        assert git_diff(repo, true)? == ""
+    }
+}
+
+test "git applies the untracked patch back to identical files, whatever their names and endings" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-scm-names")?
+        defer { td.close() ?? () }
+        let repo = "${td.path()}/repo"
+        let copy = "${td.path()}/copy"
+        new_scm_repo(repo)?
+        new_scm_repo(copy)?
+        let files: Vec<(str, str)> = [
+            ("no newline", "x\ny"),
+            ("empty.txt", ""),
+            ("one.txt", "1\n"),
+            ("crlf.txt", "x\r\ny\r\n"),
+            ("caf\u{e9}.txt", "\u{e9}\n"),
+            ("q\"uo\\te\t.txt", "q\n"),
+            ("evil\n+++ b", "e\n"),
+            ("bell\u{7}\u{1}\u{7f} x", "b\n"),
+        ]
+        for (name, text) in files {
+            std.sys.write_text("${repo}/${name}", text)?
+        }
+        let _ = std.sys.Process.run(std.sys.Command { program: "chmod", args: ["+x", "${repo}/one.txt"], cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 10_000_000_000u64 })?
+        let patch = git_diff(repo)?
+        assert patch.contains("new file mode 100755\n--- /dev/null\n+++ b/one.txt\n")
+        std.sys.write_text("${td.path()}/p.patch", patch)?
+        scm_test_git(copy, ["apply", "${td.path()}/p.patch"])?
+        assert git_untracked_files(copy)? == git_untracked_files(repo)?
+        assert git_untracked_files(copy)?.len() == files.len()
+        for (name, text) in files {
+            assert std.sys.Fs.read_text("${copy}/${name}")? == text
+        }
+
+        // Header names match git's own once the files are tracked.
+        scm_test_git(repo, ["add", "-A"])?
+        let cached = cli_git(repo, ["-c", "core.quotepath=off", "diff", "--cached"])?.lines()
+        for line in patch.lines() {
+            if line.starts_with("diff --git ") || line.starts_with("+++ ") {
+                assert cached.contains(line)
+            }
+        }
+    }
+}
+
+test "range, commit and file-at-ref reads return exact contents and refuse unsafe revisions" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-scm-range")?
+        defer { td.close() ?? () }
+        let repo = "${td.path()}/repo"
+        new_scm_repo(repo)?
+        // Config that would change the patch format.
+        scm_test_git(repo, ["config", "diff.noprefix", "true"])?
+        scm_test_git(repo, ["config", "color.ui", "always"])?
+        let root = git_recent_log(repo)?[0].hash.clone()
+        scm_test_git(repo, ["switch", "--quiet", "-c", "feature/x"])?
+        let feature = commit_file(repo, "a.txt", "one\ntwo\n")?
+        scm_test_git(repo, ["switch", "--quiet", "main"])?
+        let _ = commit_file(repo, "main.txt", "only on main\n")?
+
+        // Main's own commit is no part of what the feature branch changed.
+        let range = git_diff_range(repo, "main", "feature/x")
+        assert range.ok && range.error == ""
+        assert range.files == [GitFileStat { path: "a.txt", additions: 1u64 }]
+        assert range.patch.starts_with("diff --git a/a.txt b/a.txt\nindex ")
+        assert range.patch.ends_with("--- a/a.txt\n+++ b/a.txt\n@@ -1 +1,2 @@\n one\n+two\n")
+        assert git_diff_range(repo, "feature/x").files == [GitFileStat { path: "main.txt", additions: 1u64 }]
+        assert git_diff_range(repo, "main") == GitDiffReply { ok: true }
+        assert git_commit_diff(repo, feature) == range
+        assert git_commit_diff(repo, "feature/x~0") == range
+
+        let first = git_commit_diff(repo, root)
+        assert first.ok && first.patch.contains("--- /dev/null\n+++ b/a.txt\n@@ -0,0 +1 @@\n+one\n")
+
+        assert git_file_at_ref(repo, "main", "a.txt") == .Some("one\n")
+        assert git_file_at_ref(repo, "feature/x", "a.txt") == .Some("one\ntwo\n")
+        assert git_file_at_ref(repo, feature, "a.txt", 8u64) == .Some("one\ntwo\n")
+        assert git_file_at_ref(repo, feature, "a.txt", 7u64) == .None
+        assert git_file_at_ref(repo, "feature/x", "main.txt") == .None
+        assert git_file_at_ref(repo, "nope", "a.txt") == .None
+        for path in ["", "/a.txt", "../a.txt", "./a.txt"] {
+            assert git_file_at_ref(repo, "main", path) == .None
+        }
+
+        // A merge shows what it brought into its first parent.
+        scm_test_git(repo, ["merge", "--quiet", "--no-edit", "feature/x"])?
+        assert git_commit_diff(repo, "HEAD") == range
+
+        // Renames and binary files.
+        scm_test_git(repo, ["mv", "main.txt", "moved name.txt"])?
+        std.sys.Fs.write("${repo}/blob.bin", [1u8, 0u8, 2u8])?
+        let moved = git_commit_diff(repo, git_commit_all(repo, "move")?)
+        assert moved.files == [GitFileStat { path: "blob.bin", binary: true }, GitFileStat { path: "moved name.txt", old_path: "main.txt" }]
+        assert moved.patch.contains("rename to moved name.txt")
+        assert git_file_at_ref(repo, "HEAD", "blob.bin") == .None
+
+        // Text that is not UTF-8 decodes lossily, the same way on every path.
+        std.sys.Fs.write("${repo}/latin.txt", [233u8, 10u8])?
+        assert git_untracked_patch(repo)?.ends_with("@@ -0,0 +1 @@\n+\u{fffd}\n")
+        let latin = git_commit_diff(repo, git_commit_all(repo, "latin")?)
+        assert latin.ok && latin.patch.ends_with("@@ -0,0 +1 @@\n+\u{fffd}\n")
+        assert git_file_at_ref(repo, "HEAD", "latin.txt") == .Some("\u{fffd}\n")
+
+        // Histories with no commit in common still compare.
+        scm_test_git(repo, ["switch", "--quiet", "--orphan", "island"])?
+        let _ = commit_file(repo, "island.txt", "i\n")?
+        assert git_diff_range(repo, root).files == [GitFileStat { path: "a.txt", deletions: 1u64 }, GitFileStat { path: "island.txt", additions: 1u64 }]
+
+        let out = "${td.path()}/out"
+        for bad in ["", "-p", "--output=${out}", "main..feature/x", "main...feature/x", "main:a.txt", "^main", "main feature/x", "main\n"] {
+            let r = git_diff_range(repo, bad)
+            assert !r.ok && r.error.contains("unsafe revision") && r.patch == ""
+            assert !git_diff_range(repo, "main", bad).ok
+            assert !git_commit_diff(repo, bad).ok
+            assert git_file_at_ref(repo, bad, "a.txt") == .None
+        }
+        assert !std.sys.Fs.exists(out)?
+        assert !git_diff_range(repo, "nope").ok && !git_commit_diff("${td.path()}/nope", "HEAD").ok
+    }
+}
+
+test "upstream status counts real ahead and behind commits and lists remote branches" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-scm-upstream")?
+        defer { td.close() ?? () }
+        let repo = "${td.path()}/repo"
+        let bare = "${td.path()}/remote.git"
+        new_scm_repo(repo)?
+        assert git_upstream_status(repo)? == GitUpstreamStatus {}
+        assert git_list_remote_branches(repo)?.is_empty()
+
+        scm_test_git(repo, ["clone", "--quiet", "--bare", repo.clone(), bare.clone()])?
+        scm_test_git(repo, ["remote", "add", "origin", bare.clone()])?
+        assert git_upstream_status(repo)? == GitUpstreamStatus { has_primary_remote: true }
+        scm_test_git(repo, ["push", "--quiet", "-u", "origin", "main", "main:feature/y"])?
+        scm_test_git(repo, ["remote", "set-head", "origin", "main"])?
+        scm_test_git(repo, ["branch", "--set-upstream-to=origin/main"])?
+        let even = GitUpstreamStatus { has_primary_remote: true, has_upstream: true, upstream_ref: "origin/main" }
+        assert git_upstream_status(repo)? == even
+        assert git_list_remote_branches(repo)? == ["origin/feature/y", "origin/main"]
+
+        let other = "${td.path()}/other"
+        scm_test_git(repo, ["clone", "--quiet", bare.clone(), other.clone()])?
+        configure_scm_repo(other)?
+        for name in ["r1", "r2", "r3"] {
+            let _ = commit_file(other, name, "r\n")?
+        }
+        scm_test_git(other, ["push", "--quiet", "origin", "HEAD:main"])?
+        scm_test_git(repo, ["fetch", "--quiet"])?
+        even.behind = 3u64
+        assert git_upstream_status(repo)? == even
+        let _ = commit_file(repo, "l1", "l\n")?
+        let _ = commit_file(repo, "l2", "l\n")?
+        even.ahead = 2u64
+        assert git_upstream_status(repo)? == even
+        assert git_diff_range(repo, "origin/main").files.len() == 2u64
+
+        // A tracked branch deleted from the remote, then a detached HEAD.
+        scm_test_git(repo, ["switch", "--quiet", "feature/y"])?
+        assert git_upstream_status(repo)?.upstream_ref == "origin/feature/y"
+        scm_test_git(repo, ["update-ref", "-d", "refs/remotes/origin/feature/y"])?
+        assert git_upstream_status(repo)? == GitUpstreamStatus { has_primary_remote: true }
+        scm_test_git(repo, ["switch", "--quiet", "--detach", "main"])?
+        assert git_upstream_status(repo)? == GitUpstreamStatus { has_primary_remote: true }
+        assert (try git_upstream_status("${td.path()}/nope")).is_err()
+    }
+}
+
+test "init and branch creation keep HEAD unless told to switch, and refuse flag injection" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-scm-branch")?
+        defer { td.close() ?? () }
+        let fresh = "${td.path()}/fresh"
+        assert refused(git_init_repo(fresh), "does not exist")
+        std.sys.Fs.make_dir_all(fresh)?
+        assert git_init_repo(fresh).is_ok()
+        assert git_recent_log(fresh)?.is_empty() && git_upstream_status(fresh)? == GitUpstreamStatus {}
+
+        let repo = "${td.path()}/repo"
+        new_scm_repo(repo)?
+        let root = git_recent_log(repo)?[0].hash.clone()
+        assert git_init_repo(repo).is_ok() && git_recent_log(repo)?.len() == 1u64
+        let _ = commit_file(repo, "b.txt", "b\n")?
+
+        assert git_create_branch(repo, "side/one", root, false).is_ok()
+        assert git_summary_safe(repo)?.branch == "main"
+        assert git_file_at_ref(repo, "side/one", "b.txt") == .None
+        assert git_create_branch(repo, "at-head", "", false).is_ok()
+        assert git_file_at_ref(repo, "at-head", "b.txt") == .Some("b\n")
+        assert refused(git_create_branch(repo, "side/one", "", false), "already exists")
+        assert refused(git_create_branch(repo, "side/one"), "already exists")
+        assert git_file_at_ref(repo, "side/one", "b.txt") == .None
+
+        assert git_create_branch(repo, "two", root).is_ok()
+        assert git_summary_safe(repo)?.branch == "two" && !std.sys.Fs.exists("${repo}/b.txt")?
+
+        let before = git_list_branches(repo)?
+        for bad in ["", "-D", "--delete", "-", "a..b", "a b", "a\nb", "HEAD", "@", "@{-1}", "x.lock", "x.lock/y", "/x", "x/"] {
+            assert refused(git_create_branch(repo, bad, "", false), "invalid branch name")
+            assert refused(git_create_branch(repo, bad), "invalid branch name")
+        }
+        for bad in ["-f", "--force", "main..two", "main two"] {
+            assert refused(git_create_branch(repo, "ok", bad, false), "unsafe revision")
+        }
+        assert git_create_branch(repo, "ok", "nope", false).is_err()
+        assert git_list_branches(repo)? == before
+    }
+}
+
+test "worktrees start from any base, never reset a branch unasked, and keep uncommitted work unless forced" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-scm-worktree")?
+        defer { td.close() ?? () }
+        let repo = "${td.path()}/repo"
+        new_scm_repo(repo)?
+        assert git_create_branch(repo, "base").is_ok()
+        let base = commit_file(repo, "base.txt", "base\n")?
+        scm_test_git(repo, ["switch", "--quiet", "main"])?
+
+        let wt = "${td.path()}/wt one"
+        assert git_worktree_add_from(repo, GitWorktreeSpec { path: wt.clone(), branch: "task", base_ref: "base" }).is_ok()
+        assert std.sys.Fs.read_text("${wt}/base.txt")? == "base\n"
+        let listed = git_list_worktrees(repo)?
+        assert listed.len() == 2u64 && listed[1].branch == "task" && listed[1].head == base
+
+        // Untracked work blocks removal even when the repository's config hides it, then so does an edit.
+        scm_test_git(repo, ["config", "status.showUntrackedFiles", "no"])?
+        std.sys.write_text("${wt}/new.txt", "n\n")?
+        assert git_untracked_patch(wt)?.contains("+++ b/new.txt\n")
+        assert refused(git_worktree_remove_checked(repo, wt), "contains modified or untracked files")
+        assert std.sys.Fs.read_text("${wt}/new.txt")? == "n\n"
+        std.sys.Fs.remove("${wt}/new.txt")?
+        std.sys.write_text("${wt}/base.txt", "edited\n")?
+        assert refused(git_worktree_remove_checked(repo, wt, false), "contains modified or untracked files")
+        assert std.sys.Fs.read_text("${wt}/base.txt")? == "edited\n"
+        assert git_worktree_remove_checked(repo, wt, true).is_ok()
+        assert !std.sys.Fs.exists(wt)? && git_list_worktrees(repo)?.len() == 1u64
+
+        assert refused(git_worktree_add_from(repo, GitWorktreeSpec { path: wt.clone(), branch: "task", base_ref: "main" }), "already exists")
+        assert git_file_at_ref(repo, "task", "base.txt").is_some()
+        assert git_worktree_add_from(repo, GitWorktreeSpec { path: wt.clone(), branch: "task", base_ref: "main", reset_existing: true }).is_ok()
+        assert git_file_at_ref(repo, "task", "base.txt").is_none()
+        assert git_worktree_remove_checked(repo, wt).is_ok() && !std.sys.Fs.exists(wt)?
+
+        assert git_worktree_add_from(repo, GitWorktreeSpec { path: wt.clone(), branch: "--detach" }).is_err()
+        assert git_worktree_add_from(repo, GitWorktreeSpec { path: wt.clone(), branch: "ok", base_ref: "--force" }).is_err()
+        assert git_worktree_add_from(repo, GitWorktreeSpec { path: "--force", branch: "ok" }).is_err()
+        assert git_worktree_remove_checked(repo, "--force").is_err()
+        assert git_worktree_remove_checked(repo, repo, true).is_err()
+        assert git_list_worktrees(repo)?.len() == 1u64 && git_list_branches(repo)?.len() == 3u64
+    }
+}

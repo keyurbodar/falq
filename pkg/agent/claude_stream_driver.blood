@@ -1,0 +1,450 @@
+/// The Claude CLI's bidirectional stream-json protocol: one long-lived `claude` process that takes user
+/// messages and control requests on stdin and prints events and its own control requests on stdout.
+///
+/// Every encoder returns one line without its newline. The one-shot runner is [[run_claude_cli]].
+namespace agent
+
+@derive(Eq, Show)
+pub struct ClaudeSessionConfig {
+    pub program: str = "claude"
+    pub cwd: str
+    pub model: str = ""
+    /// The session to resume, "" to start one.
+    pub session_id: str = ""
+    /// Resume into a new session, leaving `session_id` as it is.
+    pub fork_session: bool = false
+    pub permission_mode: str = "default"
+    pub mcp_config_path: str = ""
+    pub extra_args: Vec<str> = []
+}
+
+pub fn build_claude_bidi_args(config: ClaudeSessionConfig) -> Vec<str> {
+    let args: Vec<str> = [
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--include-partial-messages",
+        "--verbose",
+        "--permission-prompt-tool",
+        "stdio",
+    ]
+    push_flag(mut args, "--permission-mode", config.permission_mode)
+    push_flag(mut args, "--model", config.model)
+    push_flag(mut args, "--resume", config.session_id)
+    // The CLI refuses `--fork-session` when it has nothing to resume.
+    if config.fork_session && !config.session_id.is_empty() {
+        args.push("--fork-session")
+    }
+    push_flag(mut args, "--mcp-config", config.mcp_config_path)
+    for extra in config.extra_args {
+        args.push(extra.clone())
+    }
+    args
+}
+
+/// Adds `flag value`, or nothing when `value` is empty.
+priv fn push_flag(mut args: Vec<str>, flag: str, value: str) {
+    if !value.is_empty() {
+        args.push(flag.clone())
+        args.push(value.clone())
+    }
+}
+
+/// The field `key` of `c` when it holds an object.
+priv fn cursor_opt_object(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { std.json.Bad } {
+    if c.opt_field(key)? is .Some(v) && v.kind()? is .Object {
+        return .Some(v)
+    }
+    .None
+}
+
+/// The field `key` of `c` as JSON text, or `fallback` when it is absent.
+priv fn cursor_raw_or(c: std.json.Cursor, key: str, fallback: str) -> str fails { std.json.Bad } {
+    let raw = acp_raw_field(c, key)?
+    if raw.is_empty() { fallback.clone() } else { raw }
+}
+
+/// A control request with at most one argument, which is left out when its value is empty.
+priv fn claude_control_request(req_id: str, subtype: str, arg: Option<(str, str)> = .None) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "control_request")
+    w.field_str("request_id", req_id)
+    w.key("request")
+    w.begin_object()
+    w.field_str("subtype", subtype)
+    if arg is .Some((key, value)) && !value.is_empty() {
+        w.field_str(key, value)
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Asks for the models and commands on offer. The CLI answers before any turn has run.
+pub fn encode_claude_init_request(req_id: str) -> str { claude_control_request(req_id, "initialize") }
+
+/// Stops the running turn and keeps the session.
+pub fn encode_claude_interrupt_request(req_id: str) -> str { claude_control_request(req_id, "interrupt") }
+
+/// Switches the model of later turns; an empty `model` goes back to the default.
+pub fn encode_claude_set_model_request(req_id: str, model: str) -> str {
+    claude_control_request(req_id, "set_model", .Some(("model", model.clone())))
+}
+
+pub fn encode_claude_set_mode_request(req_id: str, mode: str) -> str {
+    claude_control_request(req_id, "set_permission_mode", .Some(("mode", mode.clone())))
+}
+
+priv fn is_claude_image(att: Attachment) -> bool {
+    !att.base64_data.is_empty()
+        && (att.mime_type == "image/png" || att.mime_type == "image/jpeg" || att.mime_type == "image/gif" || att.mime_type == "image/webp")
+}
+
+priv fn write_claude_text(mut w: std.json.Writer, text: str) {
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", text)
+    w.end_object()
+}
+
+/// An image the API takes goes as an image block. An attachment whose `filename` is an absolute path is
+/// also named by it, so the CLI's tools can open the file. Anything else goes as [[attachment_text]].
+priv fn write_claude_attachment(mut w: std.json.Writer, att: Attachment) {
+    let is_image = is_claude_image(att)
+    if is_image {
+        w.begin_object()
+        w.field_str("type", "image")
+        w.key("source")
+        w.begin_object()
+        w.field_str("type", "base64")
+        w.field_str("media_type", att.mime_type)
+        w.field_str("data", att.base64_data)
+        w.end_object()
+        w.end_object()
+    }
+    if att.filename.starts_with("/") {
+        write_claude_text(mut w, "[Attached file (${att.mime_type}) saved at: ${att.filename}]")
+    } else if !is_image {
+        write_claude_text(mut w, attachment_text(att))
+    }
+}
+
+/// A user message. `priority: "next"` hands it to a running turn at its next step; without a priority it
+/// waits for the turn to end. The prompt is the last block, the only one in which the CLI expands `/skill`.
+pub fn encode_claude_user_frame(text: str, attachments: [Attachment], priority: str = "") -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "user")
+    w.key("message")
+    w.begin_object()
+    w.field_str("role", "user")
+    w.key("content")
+    w.begin_array()
+    for att in attachments {
+        write_claude_attachment(mut w, att)
+    }
+    // The API refuses an empty text block.
+    if !text.is_empty() || attachments.is_empty() {
+        write_claude_text(mut w, text)
+    }
+    w.end_array()
+    w.end_object()
+    w.field_null("parent_tool_use_id")
+    if !priority.is_empty() {
+        w.field_str("priority", priority)
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Whether `text` opens with `/<skill>`. The CLI expands a skill only at the start of a turn, so such a
+/// message must wait for the running one to end. A path such as `/etc/hosts` is not a skill.
+pub fn should_defer_claude_steer(text: str) -> bool {
+    let t = text.trim()
+    if !t.starts_with("/") {
+        return false
+    }
+    let i: u64 = 1
+    while i < t.len() {
+        let b = t.byte(i)
+        if b == ' ' || b == '\n' || b == '\t' || b == '\r' {
+            break
+        }
+        let is_name = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == ':'
+        if !is_name {
+            return false
+        }
+        i += 1
+    }
+    i > 1
+}
+
+/// Answers a `can_use_tool` request, which is also how `AskUserQuestion` and `ExitPlanMode` ask.
+///
+/// `updated_input_json` is the input the tool runs with: pass the request's own, edited or not, since older
+/// CLIs require it; for `AskUserQuestion` add the `answers` object. One that is not a JSON object turns the
+/// answer into a denial, because running the unedited input is not what was approved.
+pub fn encode_claude_control_response(req_id: str, allow: bool, message: str = "", updated_input_json: str = "") -> str {
+    let edited: Option<std.json.Value> = if updated_input_json.trim().is_empty() {
+        .None
+    } else {
+        .Some(std.json.decode<std.json.Value>(updated_input_json) ?? .Null)
+    }
+    let is_usable = match edited {
+        .Some(.Object { .. }) | .None => true
+        _ => false
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "control_response")
+    w.key("response")
+    w.begin_object()
+    w.field_str("subtype", "success")
+    w.field_str("request_id", req_id)
+    w.key("response")
+    w.begin_object()
+    if allow && is_usable {
+        w.field_str("behavior", "allow")
+        if edited is .Some(input) {
+            w.field("updatedInput", input)
+        }
+    } else {
+        w.field_str("behavior", "deny")
+        w.field_str("message", if allow {
+            "The edited tool input was not a JSON object."
+        } else if message.is_empty() {
+            "The user denied this tool call."
+        } else {
+            message
+        })
+    }
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+@derive(Eq, Show)
+pub enum ClaudeInboundFrame {
+    InitReply { req_id: str, models: Vec<str>, commands: Vec<str> }
+    /// The CLI waits for an answer to `req_id`. Everything after `subtype` is empty unless that is `can_use_tool`.
+    ControlRequest { req_id: str, subtype: str, tool_name: str, tool_input_json: str, call_id: str }
+    TextDelta { text: str }
+    ThinkingDelta { text: str }
+    ToolStarted { call_id: str, name: str, args_json: str }
+    /// `name` is "" from [[parse_claude_bidi_line]]: the wire repeats only the id. [[ClaudeStreamDriver]] fills it in.
+    ToolFinished { call_id: str, name: str, output: str, is_error: bool }
+    /// The turn is over. `input_tokens` leaves out the tokens read from and written to the cache.
+    Result { session_id: str, text: str, executed_model: str, input_tokens: i64, output_tokens: i64, cache_read_tokens: i64, cache_write_tokens: i64, is_error: bool }
+    Ignored
+}
+
+/// The `key` field of each object in the array `list`; elements that are strings count as themselves.
+priv fn claude_names(c: std.json.Cursor, list: str, key: str) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let .Some(items) = c.opt_field(list)? else { return out }
+    if !(items.kind()? is .Array) {
+        return out
+    }
+    while items.next_elem()? is .Some(item) {
+        match item.kind()? {
+            .Str => out.push(item.as_str()?)
+            .Object => if cursor_opt_str(item, key)? is .Some(name) {
+                out.push(name)
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn parse_claude_control_response(c: std.json.Cursor) -> ClaudeInboundFrame fails { std.json.Bad } {
+    let .Some(outer) = cursor_opt_object(c, "response")? else { return .Ignored }
+    let .Some(reply) = cursor_opt_object(outer, "response")? else { return .Ignored }
+    // Only `initialize` is answered with these lists.
+    if reply.opt_field("models")? is .None && reply.opt_field("commands")? is .None {
+        return .Ignored
+    }
+    .InitReply {
+        req_id: cursor_opt_str(outer, "request_id")? ?? "",
+        models: claude_names(reply, "models", "value")?,
+        commands: claude_names(reply, "commands", "name")?,
+    }
+}
+
+priv fn parse_claude_control_request(c: std.json.Cursor) -> ClaudeInboundFrame fails { std.json.Bad } {
+    let .Some(req) = cursor_opt_object(c, "request")? else { return .Ignored }
+    .ControlRequest {
+        req_id: cursor_opt_str(c, "request_id")? ?? "",
+        subtype: cursor_opt_str(req, "subtype")? ?? "",
+        tool_name: cursor_opt_str(req, "tool_name")? ?? "",
+        tool_input_json: acp_raw_field(req, "input")?,
+        call_id: cursor_opt_str(req, "tool_use_id")? ?? "",
+    }
+}
+
+priv fn parse_claude_delta(c: std.json.Cursor) -> ClaudeInboundFrame fails { std.json.Bad } {
+    let .Some(event) = cursor_opt_object(c, "event")? else { return .Ignored }
+    let .Some(delta) = cursor_opt_object(event, "delta")? else { return .Ignored }
+    if cursor_opt_str(delta, "text")? is .Some(text) {
+        return .TextDelta { text: text }
+    }
+    if cursor_opt_str(delta, "thinking")? is .Some(text) {
+        return .ThinkingDelta { text: text }
+    }
+    .Ignored
+}
+
+/// The model that wrote the most, since `modelUsage` also counts helpers such as the title writer.
+priv fn claude_busiest_model(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let best = ""
+    let most = -1i64
+    let .Some(models) = cursor_opt_object(c, "modelUsage")? else { return best }
+    while models.next_field()? is .Some(f) {
+        let wrote = f.value.opt_i64("outputTokens")? ?? 0i64
+        if wrote > most {
+            most = wrote
+            best = f.key_str()?
+        }
+    }
+    best
+}
+
+priv fn parse_claude_result(c: std.json.Cursor) -> ClaudeInboundFrame fails { std.json.Bad } {
+    let input_tokens = 0i64
+    let output_tokens = 0i64
+    let cache_read_tokens = 0i64
+    let cache_write_tokens = 0i64
+    if cursor_opt_object(c, "usage")? is .Some(u) {
+        input_tokens = u.opt_i64("input_tokens")? ?? 0i64
+        output_tokens = u.opt_i64("output_tokens")? ?? 0i64
+        cache_read_tokens = u.opt_i64("cache_read_input_tokens")? ?? 0i64
+        cache_write_tokens = u.opt_i64("cache_creation_input_tokens")? ?? 0i64
+    }
+    // A turn that failed before its end has `errors` in place of `result`.
+    let text = cursor_opt_str(c, "result")? ?? std.text.join(claude_names(c, "errors", "message")?, "\n")
+    .Result {
+        session_id: cursor_opt_str(c, "session_id")? ?? "",
+        text: text,
+        executed_model: claude_busiest_model(c)?,
+        input_tokens: input_tokens,
+        output_tokens: output_tokens,
+        cache_read_tokens: cache_read_tokens,
+        cache_write_tokens: cache_write_tokens,
+        is_error: c.opt_bool("is_error")? ?? false,
+    }
+}
+
+priv fn claude_tool_frame(ev: ClaudeToolEvent) -> ClaudeInboundFrame {
+    match ev {
+        .Started { id, name, input_json } => .ToolStarted { call_id: id.clone(), name: name.clone(), args_json: input_json.clone() }
+        .Finished { id, output, is_error } => .ToolFinished { call_id: id.clone(), name: "", output: output.clone(), is_error: is_error }
+    }
+}
+
+/// Every frame of one line. What a subagent says or runs is left out, but its permission requests are not.
+priv fn parse_claude_frames(c: std.json.Cursor) -> Vec<ClaudeInboundFrame> fails { std.json.Bad } {
+    let kind = cursor_opt_str(c, "type")? ?? ""
+    match kind {
+        "control_response" => return [parse_claude_control_response(c)?]
+        "control_request" => return [parse_claude_control_request(c)?]
+        "result" => return [parse_claude_result(c)?]
+        _ => {}
+    }
+    if cursor_opt_str(c, "parent_tool_use_id")? is .Some(_) {
+        return []
+    }
+    match kind {
+        "stream_event" => [parse_claude_delta(c)?]
+        "assistant" | "user" => [claude_tool_frame(ev) for ev in parse_claude_tools(c)?]
+        _ => []
+    }
+}
+
+/// The first frame of one stdout line; `Ignored` for a line that is not JSON or says nothing of interest.
+/// An `assistant` or `user` line may hold several tool blocks: [[ClaudeStreamDriver.on_line]] returns them all.
+pub fn parse_claude_bidi_line(line: str) -> ClaudeInboundFrame {
+    let trimmed = line.trim()
+    let frames = try {
+        parse_claude_frames(std.json.Cursor.new(std.bytes.of_str(trimmed)))?
+    } catch {
+        std.json.Bad { .. } => []
+    }
+    if frames.is_empty() { .Ignored } else { frames[0].clone() }
+}
+
+/// What one live session must remember to read its own output.
+pub struct ClaudeStreamDriver {
+    /// Why the CLI refused a control request, by request id. Take entries out once handled.
+    pub refused: Map<str, str> = Map.new()
+    /// The names of the tool calls that have started and not finished, by id.
+    priv running: Map<str, str> = Map.new()
+    /// The model of the newest main-thread message.
+    priv model: str = ""
+}
+
+pub fn ClaudeStreamDriver.new() -> ClaudeStreamDriver { ClaudeStreamDriver {} }
+
+/// The frames of a line, after noting what they leave out: the model that is speaking, and refused control requests.
+priv fn ClaudeStreamDriver.read(mut d: ClaudeStreamDriver, c: std.json.Cursor) -> Vec<ClaudeInboundFrame> fails { std.json.Bad } {
+    match cursor_opt_str(c, "type")? ?? "" {
+        "assistant" => {
+            if cursor_opt_str(c, "parent_tool_use_id")? is .None && cursor_opt_object(c, "message")? is .Some(m) {
+                let model = cursor_opt_str(m, "model")? ?? ""
+                // The CLI signs messages it makes up itself, such as API errors, with `<synthetic>`.
+                if !model.is_empty() && !model.starts_with("<") {
+                    d.model = model
+                }
+            }
+        }
+        "control_response" => if cursor_opt_object(c, "response")? is .Some(r) && cursor_opt_str(r, "error")? is .Some(why) {
+            d.refused.insert(cursor_opt_str(r, "request_id")? ?? "", why)
+        }
+        _ => {}
+    }
+    parse_claude_frames(c)?
+}
+
+/// Every frame of one stdout line, with tool names filled in. `Result.executed_model` is the model that
+/// answered last, because the CLI's own `modelUsage` adds up over the whole session.
+pub fn ClaudeStreamDriver.on_line(mut d: ClaudeStreamDriver, line: str) -> Vec<ClaudeInboundFrame> {
+    let trimmed = line.trim()
+    let frames = try {
+        d.read(std.json.Cursor.new(std.bytes.of_str(trimmed)))?
+    } catch {
+        std.json.Bad { .. } => []
+    }
+    let out: Vec<ClaudeInboundFrame> = []
+    for frame in frames {
+        match frame {
+            .Ignored => {}
+            .ToolStarted { call_id, name, .. } => {
+                d.running.insert(call_id.clone(), name.clone())
+                out.push(frame.clone())
+            }
+            .ToolFinished { call_id, output, is_error, .. } => out.push(.ToolFinished {
+                call_id: call_id.clone(),
+                name: d.running.remove(call_id) ?? "tool",
+                output: output.clone(),
+                is_error: is_error,
+            })
+            .Result { session_id, text, executed_model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, is_error } => {
+                d.running.clear()
+                out.push(.Result {
+                    session_id: session_id.clone(),
+                    text: text.clone(),
+                    executed_model: if d.model.is_empty() { executed_model.clone() } else { d.model.clone() },
+                    input_tokens: input_tokens,
+                    output_tokens: output_tokens,
+                    cache_read_tokens: cache_read_tokens,
+                    cache_write_tokens: cache_write_tokens,
+                    is_error: is_error,
+                })
+            }
+            _ => out.push(frame.clone())
+        }
+    }
+    out
+}

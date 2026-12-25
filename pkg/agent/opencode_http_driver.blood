@@ -1,0 +1,334 @@
+/// `opencode serve`: sessions over HTTP, and their events over the SSE stream at `GET /event`.
+///
+/// This is the API of OpenCode 1.x. OpenCode 2 serves a different one, under `/api`.
+namespace agent
+
+@derive(Eq, Show)
+pub struct OpenCodeEndpoint {
+    pub base_url: str
+    /// The server's `OPENCODE_SERVER_PASSWORD`, "" when it has none.
+    pub password: str = ""
+}
+
+/// The URL of the path made of `segments`, each of them escaped.
+pub fn opencode_url(ep: OpenCodeEndpoint, segments: [str]) -> str {
+    let out = if ep.base_url.ends_with("/") { ep.base_url[0u64..ep.base_url.len() - 1u64].clone() } else { ep.base_url.clone() }
+    for segment in segments {
+        out.push("/")
+        std.url.encode_component(mut out, segment)
+    }
+    out
+}
+
+/// Adds the server's credentials to `req`.
+priv fn opencode_authorized(ep: OpenCodeEndpoint, move req: http.ClientRequest) -> http.ClientRequest fails { LlmError } {
+    if ep.password.is_empty() {
+        return req
+    }
+    let token = std.enc.base64_str(std.bytes.of_str("opencode:${ep.password}").view_of(), .Standard)
+    req.with_header("authorization", "Basic ${token}") catch { _ => fail LlmError { status: 0u64, message: "opencode password is not a valid header" } }
+}
+
+/// The request that opens the event stream. Feed the `data` of each event to [[OpenCodeHttpDriver.on_data]].
+pub fn opencode_event_request(ep: OpenCodeEndpoint) -> http.ClientRequest fails { LlmError } {
+    let req = http.ClientRequest.get(opencode_url(ep, ["event"])).with_timeout(http.ClientTimeout.streaming())
+    let accepting = req.with_header("accept", "text/event-stream") catch { _ => fail LlmError { status: 0u64, message: "invalid accept header" } }
+    opencode_authorized(ep, move accepting)?
+}
+
+/// Sends `req` and returns the body of its reply. A refusal carries the server's status and words.
+priv fn opencode_send(ep: OpenCodeEndpoint, move req: http.ClientRequest) -> str needs { http.Client } fails { LlmError } {
+    let authorized = opencode_authorized(ep, move req)?
+    let resp = http.Client.execute(authorized) catch { err => fail transport_error(err) }
+    let body = std.text.from_utf8_slice(resp.bytes()) ?? ""
+    if !resp.is_ok() {
+        fail LlmError { status: resp.status.to_u64(), message: if body.is_empty() { "opencode answered HTTP ${resp.status}" } else { body } }
+    }
+    body
+}
+
+priv fn opencode_post(ep: OpenCodeEndpoint, segments: [str], body: str) -> str needs { http.Client } fails { LlmError } {
+    opencode_send(ep, http.ClientRequest.post(opencode_url(ep, segments)).with_json_body(body))?
+}
+
+/// An object with the one field `key`, or without it when `value` is empty.
+priv fn opencode_body(key: str, value: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if !value.is_empty() {
+        w.field_str(key, value)
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// The id of the session `body` describes.
+priv fn opencode_session_id(body: str) -> str fails { LlmError } {
+    let id = try {
+        cursor_opt_str(std.json.Cursor.new(std.bytes.of_str(body)), "id")?
+    } catch {
+        std.json.Bad { .. } => fail LlmError { status: 502u64, message: "opencode sent a malformed session" }
+    }
+    let .Some(found) = id else { fail LlmError { status: 502u64, message: "opencode returned no session id" } }
+    found
+}
+
+/// Starts a session and returns its id.
+pub fn opencode_create_session(ep: OpenCodeEndpoint, title: str = "") -> str needs { http.Client } fails { LlmError } {
+    opencode_session_id(opencode_post(ep, ["session"], opencode_body("title", title))?)?
+}
+
+/// Copies a session, up to `message_id` unless that is empty, and returns the id of the copy.
+pub fn opencode_fork_session(ep: OpenCodeEndpoint, session_id: str, message_id: str = "") -> str needs { http.Client } fails { LlmError } {
+    opencode_session_id(opencode_post(ep, ["session", session_id.clone(), "fork"], opencode_body("messageID", message_id))?)?
+}
+
+/// Takes back `message_id` and everything after it, file changes included.
+pub fn opencode_revert_session(ep: OpenCodeEndpoint, session_id: str, message_id: str) -> bool needs { http.Client } fails { LlmError } {
+    let _ = opencode_post(ep, ["session", session_id.clone(), "revert"], opencode_body("messageID", message_id))?
+    true
+}
+
+/// The body of a prompt. `model` is `provider/model`, where the model may itself hold a `/`; "" keeps the session's.
+pub fn encode_opencode_prompt(text: str, model: str = "") -> str fails { LlmError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if !model.is_empty() {
+        let slash = model.find("/") ?? 0u64
+        if slash == 0u64 || slash + 1u64 == model.len() {
+            fail LlmError { status: 400u64, message: "opencode model '${model}' is not of the form provider/model" }
+        }
+        w.key("model")
+        w.begin_object()
+        w.field_str("providerID", model[0u64..slash])
+        w.field_str("modelID", model[slash + 1u64..model.len()])
+        w.end_object()
+    }
+    w.key("parts")
+    w.begin_array()
+    write_claude_text(mut w, text)
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Sends a message and returns once the server has it; the reply arrives as events. It starts a turn when the
+/// session is idle, and steers the running turn otherwise.
+pub fn opencode_send_prompt_async(ep: OpenCodeEndpoint, session_id: str, text: str, model: str = "") -> bool needs { http.Client } fails { LlmError } {
+    let _ = opencode_post(ep, ["session", session_id.clone(), "prompt_async"], encode_opencode_prompt(text, model)?)?
+    true
+}
+
+/// Answers a `PermissionAsked` with `once`, `always` or `reject`. Returns whether the server took the answer.
+pub fn opencode_reply_permission(ep: OpenCodeEndpoint, session_id: str, permission_id: str, response: str) -> bool needs { http.Client } fails { LlmError } {
+    if response != "once" && response != "always" && response != "reject" {
+        fail LlmError { status: 400u64, message: "opencode permission reply '${response}' is not once, always or reject" }
+    }
+    opencode_post(ep, ["session", session_id.clone(), "permissions", permission_id.clone()], opencode_body("response", response))?.trim() != "false"
+}
+
+/// The configured providers and their models, as the server sends them.
+pub fn opencode_list_providers_json(ep: OpenCodeEndpoint) -> str needs { http.Client } fails { LlmError } {
+    opencode_send(ep, http.ClientRequest.get(opencode_url(ep, ["config", "providers"])))?
+}
+
+@derive(Eq, Show)
+pub enum OpenCodeSseFrame {
+    TextDelta { session_id: str, text: str }
+    /// `status` is `pending`, `running`, `completed` or `error`. `output` is all of it so far, or the error.
+    ToolUpdate { session_id: str, call_id: str, name: str, status: str, output: str }
+    PermissionAsked { session_id: str, permission_id: str, title: str, metadata_json: str }
+    QuestionAsked { session_id: str, question_id: str, payload_json: str }
+    SessionIdle { session_id: str }
+    /// `session_id` is "" for an error of the server as a whole.
+    SessionError { session_id: str, message: str }
+    Ignored
+}
+
+/// The event of a `data` payload; `GET /global/event` wraps it in `payload`.
+priv fn opencode_event(c: std.json.Cursor) -> Option<(str, std.json.Cursor)> fails { std.json.Bad } {
+    let event = cursor_opt_object(c, "payload")? ?? c
+    let .Some(props) = cursor_opt_object(event, "properties")? else { return .None }
+    .Some((cursor_opt_str(event, "type")? ?? "", props))
+}
+
+priv fn parse_opencode_part(session_id: str, props: std.json.Cursor) -> OpenCodeSseFrame fails { std.json.Bad } {
+    let .Some(part) = cursor_opt_object(props, "part")? else { return .Ignored }
+    if cursor_opt_str(part, "type")? != .Some("tool") {
+        return .Ignored
+    }
+    let status = ""
+    let output = ""
+    if cursor_opt_object(part, "state")? is .Some(state) {
+        status = cursor_opt_str(state, "status")? ?? ""
+        let live = if cursor_opt_object(state, "metadata")? is .Some(m) { cursor_opt_str(m, "output")? ?? "" } else { "" }
+        output = cursor_opt_str(state, "output")? ?? cursor_opt_str(state, "error")? ?? live
+    }
+    .ToolUpdate {
+        session_id: session_id.clone(),
+        call_id: cursor_opt_str(part, "callID")? ?? "",
+        name: cursor_opt_str(part, "tool")? ?? "tool",
+        status: status,
+        output: output,
+    }
+}
+
+/// What a permission request is about: its title, or the permission and the patterns it covers.
+priv fn opencode_permission_title(props: std.json.Cursor) -> str fails { std.json.Bad } {
+    if cursor_opt_str(props, "title")? is .Some(title) {
+        return title
+    }
+    let permission = cursor_opt_str(props, "permission")? ?? ""
+    let patterns = claude_names(props, "patterns", "")?
+    if patterns.is_empty() { permission } else { "${permission}: ${std.text.join(patterns, ", ")}" }
+}
+
+priv fn opencode_error_text(props: std.json.Cursor) -> str fails { std.json.Bad } {
+    let .Some(e) = cursor_opt_object(props, "error")? else { return "opencode reported an error" }
+    let name = cursor_opt_str(e, "name")? ?? "opencode reported an error"
+    if cursor_opt_object(e, "data")? is .Some(data) { cursor_opt_str(data, "message")? ?? name } else { name }
+}
+
+priv fn parse_opencode_event(kind: str, props: std.json.Cursor) -> OpenCodeSseFrame fails { std.json.Bad } {
+    let session_id = cursor_opt_str(props, "sessionID")? ?? ""
+    match kind {
+        "message.part.delta" => if cursor_opt_str(props, "field")? == .Some("text") {
+            .TextDelta { session_id: session_id, text: cursor_opt_str(props, "delta")? ?? "" }
+        } else {
+            .Ignored
+        }
+        "message.part.updated" => parse_opencode_part(session_id, props)?
+        // Older servers send `permission.updated`, with a ready-made title.
+        "permission.asked" | "permission.updated" => .PermissionAsked {
+            session_id: session_id,
+            permission_id: cursor_opt_str(props, "id")? ?? "",
+            title: opencode_permission_title(props)?,
+            metadata_json: cursor_raw_or(props, "metadata", "{}")?,
+        }
+        "question.asked" => .QuestionAsked {
+            session_id: session_id,
+            question_id: cursor_opt_str(props, "id")? ?? "",
+            payload_json: std.text.from_utf8_slice(props.raw()?) ?? "{}",
+        }
+        "session.idle" => .SessionIdle { session_id: session_id }
+        "session.status" => if opencode_status(props)? == "idle" { .SessionIdle { session_id: session_id } } else { .Ignored }
+        "session.error" => .SessionError { session_id: session_id, message: opencode_error_text(props)? }
+        _ => .Ignored
+    }
+}
+
+priv fn opencode_status(props: std.json.Cursor) -> str fails { std.json.Bad } {
+    if cursor_opt_object(props, "status")? is .Some(s) { cursor_opt_str(s, "type")? ?? "" } else { "" }
+}
+
+priv fn parse_opencode_payload(c: std.json.Cursor) -> OpenCodeSseFrame fails { std.json.Bad } {
+    let .Some((kind, props)) = opencode_event(c)? else { return .Ignored }
+    parse_opencode_event(kind, props)?
+}
+
+/// Reads the `data` of one event. On its own an event does not show whether a delta is reasoning, whether
+/// a finished text was streamed before, or that an idle session was already reported: [[OpenCodeHttpDriver.on_data]]
+/// knows all three.
+pub fn parse_opencode_sse_data(data: str) -> OpenCodeSseFrame {
+    let trimmed = data.trim()
+    try {
+        parse_opencode_payload(std.json.Cursor.new(std.bytes.of_str(trimmed)))?
+    } catch {
+        std.json.Bad { .. } => .Ignored
+    }
+}
+
+/// A text or reasoning part of a reply.
+priv struct OpenCodePart {
+    pub session_id: str
+    pub is_reasoning: bool = false
+    /// How many bytes of its text have been reported.
+    pub reported: u64 = 0u64
+}
+
+/// What one event stream must remember to read its own events. A session is forgotten when its turn ends.
+pub struct OpenCodeHttpDriver {
+    priv parts: Map<str, OpenCodePart> = Map.new()
+    /// The session of each message the user wrote, by message id. The server announces one before its text.
+    priv prompts: Map<str, str> = Map.new()
+    /// The sessions whose end of turn has been reported.
+    priv idle: Set<str> = Set.new()
+}
+
+pub fn OpenCodeHttpDriver.new() -> OpenCodeHttpDriver { OpenCodeHttpDriver {} }
+
+/// Counts a delta toward its part. Returns whether it is text of the reply, not reasoning.
+priv fn OpenCodeHttpDriver.count_delta(mut d: OpenCodeHttpDriver, session_id: str, props: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let part_id = cursor_opt_str(props, "partID")? ?? ""
+    let part = d.parts.remove(part_id) ?? OpenCodePart { session_id: session_id.clone() }
+    part.reported += (cursor_opt_str(props, "delta")? ?? "").len()
+    let is_text = !part.is_reasoning
+    d.parts.insert(part_id, part)
+    is_text
+}
+
+/// The text of a part that no delta has carried. Some models do not stream, and their whole reply comes this
+/// way. So does the user's own message, which is not a reply.
+priv fn OpenCodeHttpDriver.unreported(mut d: OpenCodeHttpDriver, session_id: str, part: std.json.Cursor) -> str fails { std.json.Bad } {
+    let kind = cursor_opt_str(part, "type")? ?? ""
+    let message_id = cursor_opt_str(part, "messageID")? ?? ""
+    if (kind != "text" && kind != "reasoning") || d.prompts.contains(message_id) {
+        return ""
+    }
+    let part_id = cursor_opt_str(part, "id")? ?? ""
+    let known = d.parts.remove(part_id) ?? OpenCodePart { session_id: session_id.clone() }
+    known.is_reasoning = kind == "reasoning"
+    let text = cursor_opt_str(part, "text")? ?? ""
+    let rest = ""
+    // The finished text may be shorter than its deltas: the server trims it.
+    if text.len() > known.reported && text.is_char_boundary(known.reported) {
+        rest = text[known.reported..text.len()].clone()
+        known.reported = text.len()
+    }
+    let is_text = !known.is_reasoning
+    d.parts.insert(part_id, known)
+    if is_text { rest } else { "" }
+}
+
+priv fn OpenCodeHttpDriver.read(mut d: OpenCodeHttpDriver, c: std.json.Cursor) -> OpenCodeSseFrame fails { std.json.Bad } {
+    let .Some((kind, props)) = opencode_event(c)? else { return .Ignored }
+    let session_id = cursor_opt_str(props, "sessionID")? ?? ""
+    match kind {
+        "message.updated" => if cursor_opt_object(props, "info")? is .Some(info) && cursor_opt_str(info, "role")? == .Some("user") {
+            d.prompts.insert(cursor_opt_str(info, "id")? ?? "", cursor_opt_str(info, "sessionID")? ?? session_id)
+        }
+        "message.part.delta" => if cursor_opt_str(props, "field")? == .Some("text") && !d.count_delta(session_id, props)? {
+            return .Ignored
+        }
+        "message.part.updated" => if cursor_opt_object(props, "part")? is .Some(part) {
+            let rest = d.unreported(session_id, part)?
+            if !rest.is_empty() {
+                return .TextDelta { session_id: session_id, text: rest }
+            }
+        }
+        "session.status" => if opencode_status(props)? != "idle" {
+            let _ = d.idle.remove(session_id)
+        }
+        _ => {}
+    }
+    parse_opencode_event(kind, props)?
+}
+
+/// [[parse_opencode_sse_data]] without the reasoning, with the text of replies that were not streamed, and with
+/// one `SessionIdle` a turn: the server announces the end of a turn both as `session.status` and as `session.idle`.
+pub fn OpenCodeHttpDriver.on_data(mut d: OpenCodeHttpDriver, data: str) -> OpenCodeSseFrame {
+    let trimmed = data.trim()
+    let frame = try {
+        d.read(std.json.Cursor.new(std.bytes.of_str(trimmed)))?
+    } catch {
+        std.json.Bad { .. } => .Ignored
+    }
+    if frame is .SessionIdle { session_id } {
+        if !d.idle.insert(session_id.clone()) {
+            return .Ignored
+        }
+        d.parts.retain { _, part => part.session_id != session_id }
+        d.prompts.retain { _, owner => owner != session_id }
+    }
+    frame
+}

@@ -200,13 +200,15 @@ priv fn drive_tunnel(
 }
 
 test "node tunnel: scoped JWT upgrade, multiplexed tool RPC, remote terminal stream, and disconnect cleanup" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, pty.PtySys, std.os.Libc, http.SseHub.None, agent.LiveFanout.None } {
         let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
         defer std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() })
         let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new()?)
         defer std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, { move t => t.close_all() })
         let registry = std.sync.Shared.new_mutex<TunnelRegistry>(TunnelRegistry.new()?)
         defer std.sync.Shared.release_mutex<TunnelRegistry>(move registry)
+        let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new()?)
+        defer std.sync.Shared.release_mutex<agent.EventHubState>(move hub)
         let ledger = std.sync.Shared.new_mutex<UpgradeLedger>(UpgradeLedger.new()?)
         defer std.sync.Shared.release_mutex<UpgradeLedger>(move ledger)
         let lane = std.sync.Channel.new<UpgradedConn>(8u64)
@@ -223,7 +225,7 @@ test "node tunnel: scoped JWT upgrade, multiplexed tool RPC, remote terminal str
 
         let report = provide { TunnelNodeLive(registry, terms) } {
             scope {
-                let t_workers = fork { run_socket_workers(lane, ledger, registry, terms, shared) }
+                let t_workers = fork { run_socket_workers(lane, ledger, registry, terms, shared, hub) }
                 let t_node = fork { fake_node(port, node_token, stop) }
                 let t_client = fork { drive_tunnel(port, node_token, user_token, registry, shared, stop, handle) }
                 let served = run_server(move server, lane, ledger, shared)
@@ -470,13 +472,15 @@ priv fn local_client(port: u16, sends: [str], want: str) -> str needs { std.sys.
 }
 
 test "local terminal socket: input, resize, signal, and an immediate screen for a reconnecting client" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, pty.PtySys, std.os.Libc, agent.NodeTunnel.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, pty.PtySys, std.os.Libc, agent.NodeTunnel.None, http.SseHub.None, agent.LiveFanout.None } {
         let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
         defer std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() })
         let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new()?)
         defer std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, { move t => t.close_all() })
         let registry = std.sync.Shared.new_mutex<TunnelRegistry>(TunnelRegistry.new()?)
         defer std.sync.Shared.release_mutex<TunnelRegistry>(move registry)
+        let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new()?)
+        defer std.sync.Shared.release_mutex<agent.EventHubState>(move hub)
         let ledger = std.sync.Shared.new_mutex<UpgradeLedger>(UpgradeLedger.new()?)
         defer std.sync.Shared.release_mutex<UpgradeLedger>(move ledger)
         let lane = std.sync.Channel.new<UpgradedConn>(8u64)
@@ -485,7 +489,7 @@ test "local terminal socket: input, resize, signal, and an immediate screen for 
         defer http.ServerHandle.release(move handle)
         let port = server.port()
         let report = scope {
-            let t_workers = fork { run_socket_workers(lane, ledger, registry, terms, shared) }
+            let t_workers = fork { run_socket_workers(lane, ledger, registry, terms, shared, hub) }
             let t_client = fork { drive_local_terminal(port, handle) }
             let served = run_server(move server, lane, ledger, shared)
             stop_sockets(lane, registry, terms)

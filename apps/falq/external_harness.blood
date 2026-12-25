@@ -4,12 +4,12 @@ namespace falq
 /// Reports a turn as aborted once `POST /threads/{id}/abort` has marked its durable row.
 pub layer SqliteTurnAbort(
     db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
-    op_id: str,
+    turn_id: str,
 ): agent.TurnAbort needs { std.sys.Fs } {
     fn requested() -> bool {
         std.sync.Shared.with_mutex<store.Store, bool>(db_ref, { mut s =>
             try {
-                s.get_turn_by_op_id(op_id)? is .Some(t) && t.phase == "cancelled"
+                s.get_durable_turn(turn_id)? is .Some(t) && t.phase == "cancelled"
             } catch {
                 // A failed read is not a request to stop; the turn still ends at its own deadline.
                 err => {
@@ -30,16 +30,19 @@ pub struct ExternalTurn {
     pub machine_id: str = "local"
     /// `.None` for a turn on a thread that was never saved.
     pub thread: Option<store.ThreadRow>
-    pub op_id: str
     pub prompt: str
     pub model: str
     pub interaction_mode: str
-    /// ACP agents only: the Claude CLI takes neither these nor `config_overrides`.
+    /// Empty for the thread's own.
+    pub runtime_mode: str = ""
     pub attachments: Vec<agent.Attachment> = []
+    /// ACP agents only: the Claude CLI does not take these.
     pub config_overrides: Map<str, str> = Map.new()
     pub config: store.Config = store.Config.default_config()
     /// The environment captured at startup, for harnesses on this machine; see `FalqRuntime.base_child_env`.
     pub base_env: Vec<str> = []
+    /// `.None` when the harness gets no orchestrator tools.
+    pub orchestrator: Option<OrchestratorAccess> = .None
 }
 
 pub fn is_external_harness(harness: str, cfg: store.Config = store.Config.default_config()) -> bool {
@@ -49,20 +52,33 @@ pub fn is_external_harness(harness: str, cfg: store.Config = store.Config.defaul
     cfg.resolve_harness(harness) is .Some(_)
 }
 
-/// Runs `t` in its harness, streaming into the thread's event hub (with live secret redaction),
-/// and remembers the provider session so the next turn resumes it.
+/// Writes the Claude CLI's MCP config to a new file only this user can read, since the token in it would show in the
+/// process list as an argument. `.None` when that fails; the turn then runs without the orchestrator.
+priv fn write_mcp_config(access: OrchestratorAccess) -> Option<str> needs { std.sys.Fs, std.sys.Random } {
+    let raw = std.sys.Random.bytes(16u64) ?? return .None
+    let path = "/tmp/falq-mcp-${std.enc.hex_str(raw.view_of())}.json"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384u32) ?? return .None
+    let wrote = try std.sys.Fs.write_all(fd, claude_orchestrator_mcp_config_json(access.url, access.token))
+    let closed = try std.sys.Fs.close(move fd)
+    if wrote.is_ok() && closed.is_ok() {
+        return .Some(path)
+    }
+    let _ = (try std.sys.Fs.remove(path)).is_ok()
+    .None
+}
+
+/// Runs `t` in its harness, reporting to the event sink in scope, and remembers the provider session so the next turn resumes it.
 pub fn run_external_turn(
     t: ExternalTurn,
     db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
-    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
-    scrubber: std.sync.Shared<std.sync.Mutex<agent.SecretScrubber>>,
-) -> agent.TurnOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.SseHub, agent.LiveFanout, agent.AcpSessions, agent.McpTools, agent.TurnControl, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpTerminalBridge } fails { agent.LlmError } {
+) -> agent.TurnOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, agent.EventSink, agent.AcpSessions, agent.McpTools, agent.TurnControl, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpTerminalBridge } fails { agent.LlmError } {
     let session_id = if t.thread is .Some(row) { agent.get_provider_session(row.provider_session_ids_json, t.harness) ?? "" } else { "" }
     let is_remote = !t.machine_id.is_empty() && t.machine_id != "local"
-    let full_access = t.thread is .Some(row) && store.RuntimeMode.parse(row.runtime_mode) == .Some(.FullAccess)
+    let runtime_mode = if t.runtime_mode.is_empty() && t.thread is .Some(row) { row.runtime_mode.clone() } else { t.runtime_mode.clone() }
+    let full_access = store.RuntimeMode.parse(runtime_mode) == .Some(.FullAccess)
     let is_plan = store.InteractionMode.parse(t.interaction_mode) == .Some(.Plan)
     let resolved = t.config.resolve_harness(t.harness)
-    let res = provide { agent.RedactingEventSink(t.thread_id.clone(), hub, scrubber), SqliteTurnAbort(db_ref, t.op_id.clone()) } {
+    let res = provide { SqliteTurnAbort(db_ref, t.turn_id.clone()) } {
         if is_remote {
             require_remote_harness(t, resolved)?
         }
@@ -78,7 +94,7 @@ pub fn run_external_turn(
                 auto_approve: full_access && !is_plan,
                 interactive_confirm: !full_access && !is_plan,
                 // The configured MCP servers name this machine's programs and secrets, so another machine gets none.
-                mcp_servers_json: if is_remote { "[]" } else { agent.McpTools.acp_servers_json() },
+                mcp_servers_json: if is_remote { "[]" } else { with_orchestrator(agent.McpTools.acp_servers_json(), t.orchestrator) },
                 config_overrides: t.config_overrides.clone(),
                 attachments: t.attachments.clone(),
                 base_env: t.base_env.clone(),
@@ -91,6 +107,12 @@ pub fn run_external_turn(
         } else {
             let prog = if resolved is .Some(h) && !h.command.is_empty() { h.command.clone() } else { "claude" }
             let extra = if resolved is .Some(h) { h.args.clone() } else { [] }
+            // The CLI cannot ask here, and the orchestrator checks every call against the limits of the turn itself.
+            let mcp_config = if !is_remote && t.orchestrator is .Some(access) { write_mcp_config(access) } else { Option<str>.None }
+            if mcp_config is .Some(_) { extra.push("--allowedTools=mcp__${ORCHESTRATOR_MCP_NAME}") }
+            defer {
+                if mcp_config is .Some(path) { let _ = (try std.sys.Fs.remove(path)).is_ok() }
+            }
             let req = agent.ClaudeRunRequest {
                 prompt: t.prompt.clone(),
                 session_id: session_id,
@@ -101,6 +123,8 @@ pub fn run_external_turn(
                 interaction_mode: if t.interaction_mode.is_empty() { "default" } else { t.interaction_mode.clone() },
                 full_access: full_access,
                 base_env: t.base_env.clone(),
+                mcp_config_json: if mcp_config is .Some(path) { path.clone() } else { "" },
+                attachments: t.attachments.clone(),
             }
             if is_remote {
                 agent.run_remote_claude_cli(t.machine_id, req, resolved)?
@@ -113,6 +137,10 @@ pub fn run_external_turn(
         remember_provider_session(db_ref, t.thread_id, t.harness, res.provider_session_id)
     }
     agent.TurnOutcome { text: res.text, steps: 1u64, usage: res.usage, messages: [] }
+}
+
+priv fn with_orchestrator(servers_json: str, access: Option<OrchestratorAccess>) -> str {
+    if access is .Some(a) { merge_acp_orchestrator_mcp(servers_json, a.url, a.token) } else { servers_json.clone() }
 }
 
 /// Refuses a turn on another machine that its harness may not, or cannot now, run on.

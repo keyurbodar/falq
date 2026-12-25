@@ -829,7 +829,7 @@ test "webhooks accept signed deliveries without a bearer token, refuse everythin
             assert first.status == 200u16
             let queued = first.json<WebhookTriggerReply>()?
             assert queued.ok && queued.turn_id == "turn:t-ci:wh:wh1:d-1"
-            assert turn_by_op(fx, "wh:wh1:d-1") is .Some(row) && row.prompt == "Handle: ${body}"
+            assert turn_of(fx, "wh:wh1:d-1") is .Some(row) && row.prompt == "Handle: ${body}"
             // The provider retries the delivery: same turn, not a second one.
             assert srv.call(github_delivery("wh1", body, secret).header("X-GitHub-Delivery", "d-1")).json<WebhookTriggerReply>()?.turn_id == queued.turn_id
 
@@ -946,9 +946,9 @@ test "DELETE /threads/{id} cancels the running turn and drops the queued ones fi
             assert srv.call(http.TestReq.delete("/api/v1/threads/t1").bearer(EDGE_KEY)).json<OkReply>()?.ok
             assert fx.turns.is_cancelled("t1") && !FalqApi.get_thread("t1").found
             for op in ["r", "q"] {
-                assert turn_by_op(fx, op) is .Some(row) && row.phase == "cancelled"
+                assert turn_of(fx, op) is .Some(row) && row.phase == "cancelled"
             }
-            assert turn_by_op(fx, "o") is .Some(row) && row.phase == "queued"
+            assert turn_of(fx, "o") is .Some(row) && row.phase == "queued"
             let _ = fx.turns.finish("t1")
             assert fx.turns.claim_turn(queued.turn_id) is .None
         }
@@ -1240,4 +1240,9 @@ function fail() error("no " .. key) end
             assert !failed.ok && failed.error.contains("no [REDACTED:openai_key:") && !failed.error.contains(TEST_API_KEY)
         }
     }
+}
+
+/// The turn of an operation, whichever thread it is on.
+priv fn turn_of(fx: FalqRuntime, op_id: str) -> Option<store.DurableTurnRow> needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex<store.Store, Option<store.DurableTurnRow>>(fx.db) { mut s => s.get_turn_by_op_id(op_id) ?? .None }
 }

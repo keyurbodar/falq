@@ -6,6 +6,8 @@ priv const ROUTINE_POLL_NS: u64 = 5_000_000_000u64
 priv const WATCH_OUTPUT_IN_PROMPT: u64 = 8192u64
 /// Workers kept for the calls that end or unblock a turn; see [[FalqLanes]].
 priv const CONTROL_WORKERS: u64 = 2u64
+/// For the orchestrator calls of external harnesses, some of which wait for a task.
+priv const AGENT_CALL_WORKERS: u64 = 4u64
 
 @derive(std.Json)
 priv struct RoutineFrame {
@@ -545,7 +547,8 @@ priv fn run_falq(
     defer { std.sync.Shared.release_mutex<UpgradeLedger>(move ledger) }
     let lane = std.sync.Channel.new<UpgradedConn>(MAX_WS_SESSIONS)
     defer { close_lane(move lane) }
-    if ask is .None { reset_stale_tunnels(shared, registry) }
+    // Nobody listens yet.
+    if ask is .None { provide { http.SseHub.None, agent.LiveFanout.None } { reset_stale_tunnels(shared, registry, hub) } }
 
     let watch_stop = std.sync.Shared.new_atomic<bool>(false)
     defer { std.sync.Shared.release_atomic<bool>(move watch_stop) }
@@ -578,6 +581,8 @@ priv fn run_falq(
         defer { pool.release() }
         let control_pool = http.WorkerPool.new(http.WorkerConfig { workers: CONTROL_WORKERS })?
         defer { control_pool.release() }
+        let agent_pool = http.WorkerPool.new(http.WorkerConfig { workers: AGENT_CALL_WORKERS })?
+        defer { agent_pool.release() }
         let (srv, server) = http.BoundServer.bind(http.ServerConfig { port: settings.port, tick_ms: .Some(1000u64), config: HTTP_LIMITS })?
         defer { server.release() }
         // Nothing is accepted before `run`, so a bad certificate never leads to an answer in the clear.
@@ -649,6 +654,8 @@ priv fn run_falq(
                     ok
                 }
             }
+            // The CA of a certificate may be one that no harness knows, so over TLS they go without the orchestrator.
+            if !secure { std.sync.Shared.with<std.sync.Atomic<u64>, ()>(fx.listen_port) { p => p.store(srv.port().to_u64(), std.sync.Ordering.Release) } }
             let resumed = resume_incomplete_turns(fx)
             log_event(logs, .Info, "falq.serve", "falq server listening on port ${srv.port()} (resumed_turns=${resumed}, inotify=${inotify_ok})")
             if secure {
@@ -657,10 +664,11 @@ priv fn run_falq(
             scope {
                 let t_pool = fork { pool.run() }
                 let t_control = fork { control_pool.run() }
+                let t_agents = fork { agent_pool.run() }
                 let t_turns = fork { turn_worker_task(cell, turn_workers) }
                 let t_memory = fork { memory_worker_task(mem_lane, cell) }
                 let t_routines = fork { routine_task(cell, routine_stop) }
-                let t_sockets = fork { run_socket_workers(lane, ledger, registry, terms, shared) }
+                let t_sockets = fork { run_socket_workers(lane, ledger, registry, terms, shared, hub) }
                 let t_mcp = fork {
                     provide { std.sys.Env.Fixed(env_snap.clone()) } {
                         connect_mcp_servers(mcp, shared, settings.vault_key.view_of(), fetch_cfg, share_logs(logs))
@@ -704,7 +712,7 @@ priv fn run_falq(
                     }
                 }
                 let ran: Result<(), str> = provide {
-                    FalqLanes(control_pool, pool),
+                    FalqLanes(control_pool, pool, agent_pool),
                     http.PipeLane.None,
                     WsAcceptor.Port(port),
                     FalqTicker(registry, m),
@@ -738,9 +746,11 @@ priv fn run_falq(
                 port.stop()
                 pool.close()
                 control_pool.close()
+                agent_pool.close()
                 std.tasks.Task.join_ok(move t_signal)
                 std.tasks.Task.join_ok(move t_pool)
                 std.tasks.Task.join_ok(move t_control)
+                std.tasks.Task.join_ok(move t_agents)
                 std.tasks.Task.join_ok(move t_turns)
                 std.tasks.Task.join_ok(move t_memory)
                 std.tasks.Task.join_ok(move t_routines)

@@ -197,7 +197,7 @@ pub layer FalqGateway(
             terminal_target(req)
         }
         let protocol = if req.route_id == ROUTE_TERMINAL_WS { terminal_protocol(req) } else { "" }
-        let head = match ws_upgrade_head(req, protocol) {
+        let head = match ws_upgrade_head(req, protocol, limiter.cors_origins) {
             .Ok(h) => h
             .Err(refusal) => return .Reply(refusal)
         }
@@ -433,7 +433,8 @@ priv fn serve_lane(
     registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>,
     terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
     db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, pty.PtySys, std.os.Libc, agent.NodeTunnel } {
+    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, pty.PtySys, std.os.Libc, http.SseHub, agent.LiveFanout, agent.NodeTunnel } {
     loop {
         let next: Result<UpgradedConn, std.sync.ChannelClosed> = try lane.recv()
         match move next {
@@ -441,7 +442,7 @@ priv fn serve_lane(
             .Ok(item) => {
                 let UpgradedConn { target, conn } = move item
                 match target {
-                    .NodeTunnel { machine_id } => serve_node_tunnel(move conn, machine_id, registry, terms, db_ref)
+                    .NodeTunnel { machine_id } => serve_node_tunnel(move conn, machine_id, registry, terms, db_ref, hub)
                     .Terminal { id, machine_id, open } => serve_terminal(move conn, id, machine_id, open, terms)
                 }
                 std.sync.Shared.with_mutex<UpgradeLedger, ()>(ledger, { mut l => l.live -= 1u64 })
@@ -457,11 +458,12 @@ pub fn run_socket_workers(
     registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>,
     terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
     db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, pty.PtySys, std.os.Libc, agent.NodeTunnel } {
+    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, pty.PtySys, std.os.Libc, http.SseHub, agent.LiveFanout, agent.NodeTunnel } {
     scope {
         let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
         for _ in 0u64..MAX_WS_SESSIONS {
-            workers.push(fork { serve_lane(lane, ledger, registry, terms, db_ref) })
+            workers.push(fork { serve_lane(lane, ledger, registry, terms, db_ref, hub) })
         }
         pump_terminals(terms, lane)
         for w in move workers {

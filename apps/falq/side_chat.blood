@@ -233,9 +233,9 @@ priv fn answer_side_question(
         let tok = std.tasks.scope_token()
         let watcher = fork { agent.cancel_scope_on(abort, tok) }
         let answered = provide { TurnLoadout(view.prompt.tools, loaded), agent.ToolMedia.None, NamedMcpTools, SideTurnControl(abort) } {
-            provide { TurnToolSpecs(view.active), MachineTools(machine_id, endpoint, fx.jwt_secret, view.work_root) } {
-                provide { FalqServerTools(cell, job, view.is_remote, view.skills_cwd, view.work_root, view.active) } {
-                    provide { RootedTools(view.work_root), TurnLlm(fx.config_shared, from_config, thread_session_key(t.id)) } {
+            provide { TurnToolSpecs(view.active), MachineTools(machine_id, endpoint, fx.jwt_secret, view.tool_root) } {
+                provide { FalqServerTools(cell, job, view.is_remote, view.skills_cwd, view.work_root, view.active, view.tool_root) } {
+                    provide { RootedTools(view.tool_root), TurnLlm(fx.config_shared, from_config, thread_session_key(t.id), "") } {
                         agent.run_btw_turn(view.prompt.system_prompt, view.messages.view_of(), prior.view_of(), turn.question, options, { delta =>
                             agent.publish_live(fx.hub, agent.thread_topic(t.id), "btw_delta", std.json.encode(BtwDeltaEvent {
                                 thread_id: t.id.clone(), topic_id: turn.topic_id.clone(), turn_id: turn.id.clone(), delta: delta.clone(),

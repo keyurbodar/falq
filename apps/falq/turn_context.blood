@@ -40,6 +40,7 @@ priv struct PromptScope {
     pub work_root: str
     pub brief: str
     pub is_subagent: bool = false
+    pub allowed_tools: Vec<str> = []
 }
 
 /// The part of a request that stays the same from turn to turn.
@@ -54,6 +55,7 @@ priv struct NativePrompt {
 
 priv fn native_prompt(fx: FalqRuntime, at: PromptScope, active: ActivePlugins, core_blocks: Vec<store.CoreMemoryBlock>) -> NativePrompt needs { std.sys.Fs, std.sys.Clock, agent.McpTools } {
     let discovered = discover_prompt(fx.discovery_cache, at.cwd, fx.home_dir)
+    let place_block = if at.cwd.is_empty() || at.cwd == "." { "" } else { "\n\nWorking directory: ${at.cwd}" }
     let worktree_block = if at.work_root.is_empty() { "" } else { "\n\nYou work in ${at.work_root}, a git worktree on a branch of its own. Relative paths resolve there." }
     let skills_index = turn_skills_index(fx, at.cwd, active, discovered.skills_index)
     let skills_block = if skills_index.is_empty() { "" } else { "\n\n${skills_index}" }
@@ -64,10 +66,11 @@ priv fn native_prompt(fx: FalqRuntime, at: PromptScope, active: ActivePlugins, c
         has_skills: !skills_index.is_empty(),
         disabled_tools: active.disabled_tools(),
         lean_core: true,
+        allowed_tools: at.allowed_tools.clone(),
     }
     let core_memory = store.render_core_memory_prompt(core_blocks.view_of())
     NativePrompt {
-        system_prompt: "${role_prompt(tools)}${discovered.instructions}${skills_block}${worktree_block}${core_memory}${store.render_thread_brief_prompt(at.brief)}",
+        system_prompt: "${role_prompt(tools)}${discovered.instructions}${skills_block}${place_block}${worktree_block}${core_memory}${store.render_thread_brief_prompt(at.brief)}",
         skills_index: skills_index,
         core_memory: core_memory,
         tools: tools,
@@ -81,6 +84,8 @@ priv struct ThreadView {
     /// Where skills are looked up; empty for a path on another machine.
     pub skills_cwd: str
     pub work_root: str
+    /// Where the relative paths of tools start; empty on another machine.
+    pub tool_root: str
     pub active: ActivePlugins
     pub prompt: NativePrompt
     pub messages: Vec<agent.Message>
@@ -98,6 +103,7 @@ priv fn view_thread(fx: FalqRuntime, t: store.ThreadRow) -> ThreadView needs { s
         is_remote: is_remote,
         skills_cwd: if is_remote { "" } else { cwd.clone() },
         work_root: work_root.clone(),
+        tool_root: if is_remote || cwd == "." { "" } else { cwd.clone() },
         prompt: native_prompt(fx, PromptScope { cwd: cwd, work_root: work_root, brief: t.brief.clone() }, active, past.core_blocks),
         active: active,
         messages: past_messages(past),

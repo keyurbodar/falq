@@ -26,6 +26,7 @@ import type {
   OrchestrationV2DomainEvent,
   OrchestrationV2FileSearchResult,
   OrchestrationV2ModelSwitch,
+  OrchestrationV2PendingBackgroundTask,
   OrchestrationV2PlanArtifact,
   OrchestrationV2ProjectedTurnItem,
   OrchestrationV2ProviderSession,
@@ -40,7 +41,7 @@ import type {
   OrchestrationV2UserInputQuestion,
 } from "@t3tools/contracts/orchestrationV2";
 import { RUN_STOPPED_BY_USER_REASON } from "@t3tools/contracts/orchestrationV2";
-import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
 import type { ProviderRequestKind } from "@t3tools/contracts/providerPolicy";
 import * as DateTime from "effect/DateTime";
@@ -162,7 +163,7 @@ const BASE_SESSION_CAPABILITIES: OrchestrationV2ProviderSession["capabilities"] 
   planning: {
     emitsPlanUpdated: false,
     emitsTodoList: true,
-    emitsProposedPlan: false,
+    emitsProposedPlan: true,
     supportsStructuredQuestions: true,
     planDeltasHaveItemIds: false,
   },
@@ -429,10 +430,32 @@ function runOf(context: ThreadContext, turn: FalqTurnState): OrchestrationV2Run 
   };
 }
 
+export function pendingBackgroundTasksOf(
+  subagents: ReadonlyArray<FalqSubagentState>,
+  fallbackProviderInstanceId: ProviderInstanceId,
+): ReadonlyArray<OrchestrationV2PendingBackgroundTask> {
+  return subagents
+    .filter((task) => task.status === "running")
+    .map((task): OrchestrationV2PendingBackgroundTask => {
+      const description = (task.title || task.prompt).trim();
+      const childHarness = task.harness.trim();
+      const childSelection =
+        childHarness === "" ? null : falqModelSelection(childHarness, task.model.trim());
+      return {
+        kind: "subagent",
+        taskId: task.id,
+        childThreadId: ThreadId.make(task.id),
+        providerInstanceId: childSelection?.instanceId ?? fallbackProviderInstanceId,
+        ...(description === "" ? {} : { description }),
+      };
+    });
+}
+
 function providerThreadOf(
   { thread }: ThreadContext,
   turns: ReadonlyArray<FalqTurnState>,
   handoffs: ReadonlyArray<OrchestrationV2ContextHandoff>,
+  subagents: ReadonlyArray<FalqSubagentState> = [],
 ): OrchestrationV2ProviderThread {
   const active = turns.some((turn) => isOpenRun(turn.status) && turn.status !== "queued");
   const first = turns[0];
@@ -451,7 +474,7 @@ function providerThreadOf(
     lastRunOrdinal: last === undefined ? null : last.ordinal,
     handoffIds: handoffs.map((handoff) => handoff.id),
     forkedFrom: null,
-    pendingBackgroundTasks: [],
+    pendingBackgroundTasks: pendingBackgroundTasksOf(subagents, thread.providerInstanceId),
     contextUsage: null,
     nativeMetadata: null,
     goal: null,
@@ -480,7 +503,9 @@ function providerTurnOf(
     runAttemptId: attemptId(turn),
     nativeTurnRef: null,
     ordinal: turn.ordinal,
-    status: PROVIDER_TURN_STATUS[turn.status] ?? (turn.status === "queued" ? "pending" : "running"),
+    status:
+      PROVIDER_TURN_STATUS[turn.status] ??
+      (turn.turnEnded ? "completed" : turn.status === "queued" ? "pending" : "running"),
     startedAt: at(turn.startedAtMs),
     completedAt: optionalAt(turn.completedAtMs),
     ...(turn.usage === null
@@ -1111,6 +1136,19 @@ function partEntities(
           secretStatus: part.state === "resolved" ? "saved" : part.state,
         },
       };
+    case "proposed_plan":
+      return {
+        item: {
+          ...base,
+          updatedAt: at(part.endedAtMs ?? part.atMs),
+          type: "proposed_plan",
+          status: part.open ? "running" : "completed",
+          completedAt: part.open ? null : at(part.endedAtMs ?? part.atMs),
+          planId: PlanId.make(part.planId),
+          markdown: part.markdown,
+          streaming: part.open,
+        },
+      };
     case "handoff": {
       const fromSelection = falqModelSelection(
         part.fromHarness || String(context.thread.providerInstanceId),
@@ -1203,9 +1241,43 @@ function interruptItem(
   };
 }
 
+function proposedPlanItem(
+  context: ThreadContext,
+  turn: FalqTurnState,
+): OrchestrationV2TurnItem | null {
+  if (
+    turn.status !== "completed" ||
+    !turn.hasProposedPlan ||
+    turn.parts.some((part) => part.kind === "proposed_plan")
+  ) {
+    return null;
+  }
+  const textPart = turn.parts.findLast((part) => part.kind === "text");
+  const markdown = textPart?.kind === "text" ? textPart.text.trim() : "";
+  if (markdown === "") return null;
+  const atMs = turn.completedAtMs ?? turn.startedAtMs;
+  return {
+    ...itemBase(
+      context,
+      turn,
+      `${turn.id}:proposed_plan`,
+      (turn.parts.length + 1) * ORDINALS_PER_PART + 1,
+      atMs,
+    ),
+    type: "proposed_plan",
+    status: "completed",
+    completedAt: at(atMs),
+    planId: PlanId.make(`falq:${turn.id}:plan`),
+    markdown,
+    streaming: false,
+  };
+}
+
 /** What the turn's end adds to the timeline. */
 const endItems = (context: ThreadContext, turn: FalqTurnState) =>
-  [interruptItem(context, turn), errorItem(context, turn)].filter((item) => item !== null);
+  [interruptItem(context, turn), errorItem(context, turn), proposedPlanItem(context, turn)].filter(
+    (item) => item !== null,
+  );
 
 /** Marks where a fork leaves what it has from the thread it came from. */
 function forkItem(
@@ -1331,6 +1403,8 @@ interface OutgoingSteer {
 
 const turnRecordChanged = (previous: FalqTurnState, next: FalqTurnState) =>
   previous.status !== next.status ||
+  previous.turnEnded !== next.turnEnded ||
+  previous.hasProposedPlan !== next.hasProposedPlan ||
   previous.completedAtMs !== next.completedAtMs ||
   previous.usage !== next.usage ||
   previous.context !== next.context ||
@@ -1448,6 +1522,8 @@ export class FalqThreadModel {
   readonly #btwTurns = new Map<string, FalqBtwTurnState>();
   readonly #btwListeners = new Set<(event: FalqBtwEvent, state: FalqBtwTurnState) => void>();
   #worktreeSetup: FalqWorktreeSetupState | null = null;
+  #hasMoreHistory = false;
+  #historyCursor: string | null = null;
   readonly #worktreeSetupListeners = new Set<(state: FalqWorktreeSetupState) => void>();
 
   constructor(options: FalqThreadModelOptions) {
@@ -1494,6 +1570,19 @@ export class FalqThreadModel {
               atMs: request.atMs,
             },
     };
+  }
+
+  get hasMoreHistory(): boolean {
+    return this.#hasMoreHistory;
+  }
+
+  get historyCursor(): string | null {
+    return this.#historyCursor;
+  }
+
+  setHistoryPagination(hasMore: boolean, cursor: string | null): void {
+    this.#hasMoreHistory = hasMore;
+    this.#historyCursor = hasMore ? cursor : null;
   }
 
   /** Adds a listener, which first gets the whole thread. */
@@ -1616,6 +1705,20 @@ export class FalqThreadModel {
     if (event.event === "btw_delta" || event.event === "btw_done") return this.#applyBtw(event);
     if (!isFalqTurnEvent(event)) return;
     const before = this.#turns;
+    if (event.event === "request_resolved") {
+      const atMs = this.#options.now();
+      this.#turns = this.#turns.map((turn) =>
+        (event.data.turn_id !== "" && turn.id === event.data.turn_id) ||
+        turn.parts.some(
+          (part) =>
+            isRequestPart(part) && part.callId === event.data.call_id && part.state === "pending",
+        )
+          ? applyFalqTurnEvent(turn, event, atMs)
+          : turn,
+      );
+      this.#emitChanges(before);
+      return;
+    }
     this.#receive(event);
     this.#emitChanges(before);
   }
@@ -1960,6 +2063,19 @@ export class FalqThreadModel {
         { type: "turn-item.updated", payload: item },
       );
     });
+    if (this.#turns.length > 0) {
+      const handoffs = this.#turns.flatMap((turn) =>
+        turn.parts.flatMap((part, index) =>
+          part.kind === "handoff"
+            ? (partEntities(this.#context, turn, part, index).handoff ?? [])
+            : [],
+        ),
+      );
+      events.push({
+        type: "provider-thread.updated",
+        payload: providerThreadOf(this.#context, this.#turns, handoffs, this.#subagents),
+      });
+    }
     this.#emit(events);
   }
 
@@ -2060,7 +2176,9 @@ export class FalqThreadModel {
       subagents: delegated.map(({ subagent }) => subagent),
       providerSessions: this.#turns.length === 0 ? [] : [sessionOf(effectiveContext, this.#turns)],
       providerThreads:
-        this.#turns.length === 0 ? [] : [providerThreadOf(effectiveContext, this.#turns, handoffs)],
+        this.#turns.length === 0
+          ? []
+          : [providerThreadOf(effectiveContext, this.#turns, handoffs, this.#subagents)],
       providerTurns: this.#turns.map((turn) => providerTurnOf(effectiveContext, turn)),
       runtimeRequests: entities.flatMap(({ request }) => request ?? []),
       messages: entities.flatMap(({ message }) => message ?? []),
@@ -2092,6 +2210,9 @@ export class FalqThreadModel {
       kind: "snapshot",
       snapshotSequence: this.#options.nextSequence(),
       projection: this.projection(),
+      ...(this.#hasMoreHistory
+        ? { hasMoreHistory: true, historyCursor: this.#historyCursor }
+        : {}),
     };
   }
 
@@ -2208,7 +2329,7 @@ export class FalqThreadModel {
         },
         {
           type: "provider-thread.updated",
-          payload: providerThreadOf(context, this.#turns, handoffs),
+          payload: providerThreadOf(context, this.#turns, handoffs, this.#subagents),
         },
       );
     }

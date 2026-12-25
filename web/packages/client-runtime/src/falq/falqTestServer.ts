@@ -173,6 +173,7 @@ export class FalqTestServer {
   pending: Array<object> = [];
   /** The cards that wait for the user, over all threads. */
   cards: Array<{ readonly thread_id: string }> = [];
+  subagents: Array<object> = [];
   machines: Array<object> = [];
   models: Array<object> = [];
   commands: Array<object> = [];
@@ -193,13 +194,16 @@ export class FalqTestServer {
       turns: this.pending,
       pending_requests: this.cards,
     }));
-    this.on("GET /api/v1/subagents", () => ({ tasks: [] }));
+    this.on("GET /api/v1/subagents", () => ({ tasks: this.subagents }));
     this.on("GET /api/v1/bootstrap", () => ({
       epoch: this.epoch,
       server_time_ms: 5_000,
       sequence: this.#channel("app:events").top,
       projects: this.projects,
       threads: this.threads,
+      pending_turns: this.pending,
+      pending_requests: this.cards,
+      subagents: this.subagents,
       machines: this.machines,
       models: this.models,
       harnesses: [{ id: "adk", driver: "builtin", binary: "", installed: true, path: "" }],

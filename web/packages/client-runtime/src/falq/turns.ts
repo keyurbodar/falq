@@ -97,6 +97,14 @@ export type FalqTurnPart =
       readonly atMs: number;
     }
   | {
+      readonly kind: "proposed_plan";
+      readonly planId: string;
+      readonly markdown: string;
+      readonly open: boolean;
+      readonly atMs: number;
+      readonly endedAtMs: number | null;
+    }
+  | {
       /** The conversation handed off from one harness/model to another. */
       readonly kind: "handoff";
       readonly id: string;
@@ -147,6 +155,10 @@ export interface FalqTurnState {
   readonly harness: string | null;
   readonly model: string | null;
   readonly reasoningEffort: string | null;
+  /** True once `turn_finished` or `turn_settled` arrived, so the UI leaves "Thinking" immediately. */
+  readonly turnEnded: boolean;
+  /** True when the turn settled with a proposed plan (`has_proposed_plan` or `proposed_plan` item). */
+  readonly hasProposedPlan: boolean;
 }
 
 export const newFalqTurn = (
@@ -176,6 +188,8 @@ export const newFalqTurn = (
   harness: meta?.harness ?? null,
   model: meta?.model ?? null,
   reasoningEffort: meta?.reasoningEffort ?? null,
+  turnEnded: !isOpenRun(status),
+  hasProposedPlan: false,
 });
 
 export const isRequestPart = (part: FalqTurnPart): part is FalqRequestPart =>
@@ -312,20 +326,24 @@ function settle(
     readonly text: string;
     readonly error: string;
     readonly stopReason?: string;
+    readonly completedAtMs?: number;
+    readonly hasProposedPlan?: boolean;
   },
   atMs: number,
 ): FalqTurnState {
+  const settledAt =
+    data.completedAtMs !== undefined && data.completedAtMs > 0 ? data.completedAtMs : atMs;
   const status = SETTLED_STATUS[data.phase] ?? "failed";
-  const closed = closeText(turn.parts, atMs);
+  const closed = closeText(turn.parts, settledAt);
   const separated = closed.some((part) => part.kind === "steer")
     ? separateSteeredText(closed, data.text)
     : closed;
-  let parts = endWaiting(separated, null, "cancelled", atMs).map((part) =>
+  let parts = endWaiting(separated, null, "cancelled", settledAt).map((part) =>
     part.kind === "tool" && part.state === "running"
       ? {
           ...part,
           state: status === "completed" ? ("completed" as const) : ("cancelled" as const),
-          endedAtMs: atMs,
+          endedAtMs: settledAt,
         }
       : part,
   );
@@ -334,7 +352,10 @@ function settle(
   const last = parts.at(-1);
   if (data.text !== "" && status === "completed") {
     if (last?.kind !== "text") {
-      parts = [...parts, { kind: "text", text: data.text, open: false, atMs, endedAtMs: atMs }];
+      parts = [
+        ...parts,
+        { kind: "text", text: data.text, open: false, atMs: settledAt, endedAtMs: settledAt },
+      ];
     } else if (last.text !== data.text && data.text.startsWith(last.text)) {
       parts = parts.with(-1, { ...last, text: data.text });
     }
@@ -343,9 +364,11 @@ function settle(
     ...turn,
     status,
     parts,
-    completedAtMs: atMs,
+    completedAtMs: settledAt,
     error: status === "failed" ? (data.error === "" ? "The turn failed." : data.error) : null,
     stopReason: status === "interrupted" ? (data.stopReason ?? null) : null,
+    turnEnded: true,
+    hasProposedPlan: turn.hasProposedPlan || data.hasProposedPlan === true,
   };
 }
 
@@ -361,6 +384,7 @@ const TURN_EVENTS: ReadonlySet<FalqEvent["event"]> = new Set([
   "confirm_requested",
   "question_requested",
   "secret_requested",
+  "request_resolved",
   "turn_cancelled",
   "turn_steered",
   "compaction_completed",
@@ -486,6 +510,8 @@ export function applyFalqTurnEvent(
           endedAtMs: null,
         }),
       );
+    case "request_resolved":
+      return withParts(endWaiting(turn.parts, event.data.call_id, "resolved", atMs));
     case "step_finished": {
       const { usage, cumulative } = event.data;
       return {
@@ -495,7 +521,12 @@ export function applyFalqTurnEvent(
       };
     }
     case "turn_finished":
-      return { ...turn, usage: usageOf(event.data) };
+      return {
+        ...turn,
+        parts: closeText(turn.parts, atMs),
+        usage: usageOf(event.data),
+        turnEnded: true,
+      };
     case "compaction_completed":
       return withParts(
         append(turn.parts, {
@@ -535,7 +566,17 @@ export function applyFalqTurnEvent(
       });
     }
     case "turn_settled":
-      return settle(turn, event.data, atMs);
+      return settle(
+        turn,
+        {
+          phase: event.data.phase,
+          text: event.data.text,
+          error: event.data.error,
+          ...(event.data.completed_at > 0 ? { completedAtMs: event.data.completed_at } : {}),
+          hasProposedPlan: event.data.has_proposed_plan,
+        },
+        atMs,
+      );
     default:
       return turn;
   }
@@ -766,6 +807,21 @@ function applyItem(
         summary: item.content,
         atMs,
       });
+    }
+    case "proposed_plan": {
+      const meta = readMeta(item);
+      const planId = textIn(meta, "plan_id") ?? item.id ?? `${turn.id}:plan`;
+      return {
+        ...add({
+          kind: "proposed_plan",
+          planId,
+          markdown: item.content,
+          open: false,
+          atMs,
+          endedAtMs: atMs,
+        }),
+        hasProposedPlan: true,
+      };
     }
     case "error":
       return settle(

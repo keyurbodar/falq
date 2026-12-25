@@ -15,6 +15,7 @@ import {
   type ExecutionEnvironmentDescriptor,
   type ExecutionEnvironmentPlatformOs,
   ORCHESTRATION_PROTOCOL_VERSION,
+  type RepositoryIdentity,
 } from "@t3tools/contracts/environment";
 import type { ThreadGuestShare } from "@t3tools/contracts/guestShare";
 import type { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
@@ -23,6 +24,7 @@ import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { OrchestrationProjectShell } from "@t3tools/contracts/orchestrationProject";
 import type {
   OrchestrationV2AppThread,
+  OrchestrationV2PendingBackgroundTask,
   OrchestrationV2RunStatus,
   OrchestrationV2ThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
@@ -32,6 +34,15 @@ import {
   type ServerProvider,
   type ServerProviderModel,
 } from "@t3tools/contracts/server";
+import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
+import type {
+  ThreadLinkedPullRequest,
+  ThreadPullRequestLink,
+  ThreadPullRequestLinkSource,
+  ThreadPullRequestSnapshot,
+  ThreadPullRequestStack,
+  ThreadPullRequestWatch,
+} from "@t3tools/contracts/threadPullRequest";
 import { DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
@@ -47,7 +58,9 @@ import type {
   FalqLineage,
   FalqModel,
   FalqProject,
+  FalqProjectIdentity,
   FalqThread,
+  FalqThreadPrLink,
 } from "./wire.ts";
 
 export const at = (epochMs: number) => DateTime.makeUnsafe(Math.max(0, epochMs));
@@ -94,10 +107,20 @@ export function falqDescriptor(
     serverVersion: health.version === "" ? "unknown" : health.version,
     orchestrationProtocolVersion: ORCHESTRATION_PROTOCOL_VERSION,
     capabilities: {
-      repositoryIdentity: false,
+      repositoryIdentity: true,
       connectionProbe: true,
       attachmentUploads: true,
       fileAttachments: { maxUploadBytes: FALQ_BLOB_MAX_BYTES },
+      pullRequests: true,
+      pullRequestChecks: true,
+      threadPullRequests: true,
+      threadPullRequestLinking: true,
+      threadPullRequestWatch: true,
+      linkedThreadRefreshes: true,
+      reviewFileGroups: true,
+      shellThreadFamilies: true,
+      localServerStop: true,
+      threadProjectFromScratch: true,
       threadSettlement: true,
       threadSnooze: true,
       threadPinning: true,
@@ -352,6 +375,7 @@ export function falqServerConfig(input: {
       otlpMetricsEnabled: false,
     },
     settings: {
+      threadGroupsEnabled: true,
       ...input.settings,
       // The app offers an agent only when settings enable it, and enables T3's own by default.
       providerInstances: Object.fromEntries(
@@ -383,10 +407,37 @@ export function falqServerConfig(input: {
 
 const folderName = (path: string) => path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
 
+const isSourceControlProviderKind = Schema.is(SourceControlProviderKind);
+
+export function falqRepositoryIdentity(
+  identity: FalqProjectIdentity | null | undefined,
+): RepositoryIdentity | null {
+  if (identity == null || identity.canonical_key.trim() === "") return null;
+  const canonicalKey = identity.canonical_key.trim();
+  const webUrl = identity.web_url.trim();
+  const owner = identity.owner.trim();
+  const name = identity.name.trim();
+  const provider = identity.provider.trim();
+  return {
+    canonicalKey,
+    locator: {
+      source: "git-remote",
+      remoteName: "origin",
+      remoteUrl: webUrl || `https://${canonicalKey}`,
+    },
+    ...(webUrl === "" ? {} : { webUrl }),
+    ...(owner !== "" && name !== "" ? { displayName: `${owner}/${name}` } : {}),
+    ...(isSourceControlProviderKind(provider) ? { provider } : {}),
+    ...(owner === "" ? {} : { owner }),
+    ...(name === "" ? {} : { name }),
+  };
+}
+
 export function falqProjectShell(
   project: FalqProject,
   /** What this browser keeps of it. */
   fields: FalqProjectFields = {},
+  identity?: FalqProjectIdentity | null,
 ): OrchestrationProjectShell {
   const workspaceRoot = project.cwd.trim() === "" ? "." : project.cwd;
   const name = project.name.trim();
@@ -395,7 +446,7 @@ export function falqProjectShell(
     title: name === "" ? folderName(workspaceRoot) : name,
     hasCustomTitle: name !== "" && name !== folderName(workspaceRoot),
     workspaceRoot,
-    repositoryIdentity: null,
+    repositoryIdentity: falqRepositoryIdentity(identity ?? project.repository_identity),
     defaultModelSelection:
       project.default_model.trim() === "" && project.default_harness.trim() === ""
         ? null
@@ -578,7 +629,52 @@ export function falqThreadWorktreePath(
   const recorded = recordedWorktree(row, lineage);
   if (recorded !== null) return recorded;
   const isOwnFolder = row.cwd !== "" && row.cwd !== project.cwd;
-  return isOwnFolder && findFalqProject([project], row.cwd)?.path === null ? row.cwd : null;
+  if (!isOwnFolder) return null;
+  // Isolated per-thread scratch folder strictly inside the scratch workspace root.
+  if (project.id === "scratch" && isWithin(trimEnd(project.cwd), trimEnd(row.cwd))) {
+    return row.cwd;
+  }
+  return findFalqProject([project], row.cwd)?.path === null ? row.cwd : null;
+}
+
+const VALID_PR_SOURCES = new Set<ThreadPullRequestLinkSource>([
+  "manual",
+  "created",
+  "agent",
+  "stack",
+  "stack-dismissed",
+]);
+
+export function falqThreadPrLink(link: FalqThreadPrLink): ThreadPullRequestLink | null {
+  const repository = link.repository.trim();
+  const url = link.url.trim();
+  if (repository === "" || link.number <= 0 || url === "") return null;
+  const host = link.host.trim() || "github.com";
+  const source: ThreadPullRequestLinkSource = VALID_PR_SOURCES.has(
+    link.source as ThreadPullRequestLinkSource,
+  )
+    ? (link.source as ThreadPullRequestLinkSource)
+    : "manual";
+  const linkedAt =
+    link.linked_at.trim() !== ""
+      ? link.linked_at.trim()
+      : iso(link.linked_at_ms > 0 ? link.linked_at_ms : Date.now());
+  return {
+    host,
+    repository,
+    number: link.number,
+    url,
+    ...(link.repository_web_url.trim() === ""
+      ? {}
+      : { repositoryWebUrl: link.repository_web_url.trim() }),
+    source,
+    ...(link.review_target ? { reviewTarget: true } : {}),
+    linkedAt,
+    snapshot: (link.snapshot ?? null) as ThreadPullRequestSnapshot | null,
+    stack: (link.stack ?? null) as ThreadPullRequestStack | null,
+    ...(link.watch != null ? { watch: link.watch as ThreadPullRequestWatch } : {}),
+    ...(link.ended_watch != null ? { endedWatch: link.ended_watch as ThreadPullRequestWatch } : {}),
+  };
 }
 
 /** What is known of a thread from elsewhere than its row. */
@@ -588,12 +684,20 @@ export interface FalqThreadExtras {
   readonly runningSubagentCount?: number;
   /** When its newest turn was asked for; absent when none is known. */
   readonly requestedAtMs?: number | undefined;
+  readonly blockedOnThreadWait?: boolean;
+  readonly pendingBackgroundTasks?: ReadonlyArray<OrchestrationV2PendingBackgroundTask>;
+  readonly pullRequests?: ReadonlyArray<ThreadPullRequestLink>;
+  readonly branchPullRequest?: ThreadLinkedPullRequest | null;
+  readonly hasActionableProposedPlan?: boolean;
 }
 
 /** Rows do not say whether a thread ever ran, but a summary or an agent's session comes of it. */
 const hasRun = (row: FalqThread) =>
   row.unread ||
   row.brief !== "" ||
+  (row.last_run_id ?? "") !== "" ||
+  (row.last_run_completed_at_ms ?? 0) > 0 ||
+  (row.last_run_requested_at_ms ?? 0) > 0 ||
   (row.provider_session_ids_json !== "" && row.provider_session_ids_json !== "{}");
 
 /** The thread fields its row alone decides, shared by the sidebar and the open thread. */
@@ -654,9 +758,21 @@ export function falqAppThread(
     autoSettleDisabledAt:
       organization.autoSettleOffAt === undefined ? null : at(organization.autoSettleOffAt),
     group: organization.group ?? null,
+    ...(extras.pullRequests !== undefined && extras.pullRequests.length > 0
+      ? { pullRequests: extras.pullRequests }
+      : {}),
+    ...(extras.branchPullRequest !== undefined
+      ? { branchPullRequest: extras.branchPullRequest }
+      : {}),
     ...(guestShare === undefined ? {} : { guestShare }),
     // One millisecond before the last reply is how the app marks a thread unread.
-    lastVisitedAt: at(row.unread ? completed - 1 : (visitedAtMs ?? completed)),
+    lastVisitedAt: at(
+      row.unread
+        ? completed - 1
+        : visitedAtMs !== undefined || (row.last_visited_at_ms ?? 0) > 0
+          ? Math.max(visitedAtMs ?? 0, row.last_visited_at_ms ?? 0)
+          : completed,
+    ),
     deletedAt: null,
   };
 }
@@ -671,15 +787,21 @@ export function falqThreadShell(
   guestShare?: ThreadGuestShare | null,
   extras: FalqThreadExtras = {},
 ): OrchestrationV2ThreadShell {
+  const persistedCompletedAtMs = row.last_run_completed_at_ms ?? 0;
+  const persistedRequestedAtMs = row.last_run_requested_at_ms ?? 0;
   const thread = falqAppThread(
     row,
     project,
     visitedAtMs,
-    activity?.completedAtMs ?? null,
+    activity?.completedAtMs ?? (persistedCompletedAtMs > 0 ? persistedCompletedAtMs : null),
     lineage,
     chosen,
     guestShare,
-    { requestedAtMs: activity?.requestedAtMs, ...extras },
+    {
+      requestedAtMs:
+        activity?.requestedAtMs ?? (persistedRequestedAtMs > 0 ? persistedRequestedAtMs : undefined),
+      ...extras,
+    },
   );
   // Rows do not say whether a thread ever ran, except that an unread one must have.
   const settled = row.unread ? { id: `turn:${row.id}:stored`, atMs: row.updated_at } : null;
@@ -714,10 +836,13 @@ export function falqThreadShell(
             id: falqRequestId(activity.request.callId),
             kind: activity.request.kind,
             createdAt: at(activity.request.atMs),
+            ...(activity.request.kind === "user_input" ? { userOnly: true } : {}),
           },
+    ...(extras.blockedOnThreadWait ? { blockedOnThreadWait: true } : {}),
+    pendingBackgroundTasks: extras.pendingBackgroundTasks ?? [],
     latestVisibleMessage: null,
     latestUserMessageAt: activity === undefined ? null : at(activity.requestedAtMs),
-    hasActionableProposedPlan: false,
+    hasActionableProposedPlan: extras.hasActionableProposedPlan ?? (row.has_proposed_plan ?? false),
     itemCount,
     visibleItemCount: itemCount,
     runningSubagentCount: extras.runningSubagentCount ?? 0,

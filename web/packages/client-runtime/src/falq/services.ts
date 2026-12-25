@@ -86,6 +86,11 @@ export function serviceHandlers(context: {
         Effect.flatMap(requireProject),
         Effect.map(({ id }) => ({ projectId: ProjectId.make(id) })),
       ),
+    [WS_METHODS.projectsCreateFromThread]: ({ threadId }) =>
+      client.createProjectFromThread(threadId).pipe(
+        Effect.flatMap(requireProject),
+        Effect.map(({ id }) => ({ projectId: ProjectId.make(id) })),
+      ),
     [WS_METHODS.shellOpenInEditor]: Effect.fnUntraced(function* (input) {
       const editor = FALQ_EDITORS[input.editor];
       if (editor === undefined || input.reveal === true) {

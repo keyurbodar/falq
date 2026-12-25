@@ -11,6 +11,8 @@ export interface FalqEnvironment {
    * Null while there is no connection.
    */
   openThread: ((threadId: string) => Effect.Effect<boolean, Error>) | null;
+  /** Loads older turns before the current tail window on demand. */
+  loadEarlier?: ((threadId: string) => Effect.Effect<boolean>) | null;
 }
 
 export const falqEnvironments = new Map<EnvironmentId, FalqEnvironment>();

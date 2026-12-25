@@ -48,17 +48,12 @@ describe("connecting the primary environment to Falq", () => {
         environmentId: "falq-falq-test",
       });
       expect(new Set(server.requests.map(({ path }) => path))).toEqual(
-        new Set([
-          "/api/v1/health",
-          "/api/v1/turns/pending",
-          "/api/v1/bootstrap",
-          "/api/v1/subagents",
-        ]),
+        new Set(["/api/v1/health", "/api/v1/turns/pending", "/api/v1/bootstrap"]),
       );
       expect(server.requested("GET /api/v1/bootstrap")).toHaveLength(1);
       expect(server.sockets).toHaveLength(1);
       expect(server.sockets[0]?.calls("subscribe").map(({ params }) => params)).toEqual([
-        { channel: "app:events", epoch: "epoch-1", offset: 0 },
+        { channel: "app:events" },
       ]);
     }).pipe(Effect.scoped, Effect.provide(driverLayer(server)));
   });
@@ -315,7 +310,7 @@ describe("a Falq thread", () => {
         expect(thread.runs()).toEqual(["completed", "completed"]);
       });
       expect(server.sockets[0]?.calls("subscribe").map(({ params }) => params)).toEqual([
-        { channel: "app:events", epoch: "epoch-1", offset: 0 },
+        { channel: "app:events" },
         { channel: "thread:t1" },
       ]);
     }).pipe(Effect.scoped, Effect.provide(driverLayer(server)));

@@ -16,6 +16,16 @@ const flag = (fallback = false) =>
 const list = <S extends Schema.Top>(item: S) =>
   Schema.Array(item).pipe(Schema.withDecodingDefault(Effect.succeed([])));
 
+export const FalqProjectIdentity = Schema.Struct({
+  canonical_key: text(),
+  provider: text("github"),
+  host: text("github.com"),
+  owner: text(),
+  name: text(),
+  web_url: text(),
+});
+export type FalqProjectIdentity = typeof FalqProjectIdentity.Type;
+
 export const FalqProject = Schema.Struct({
   id: Schema.String,
   name: text(),
@@ -27,6 +37,7 @@ export const FalqProject = Schema.Struct({
   default_model: text(),
   /** The agent its new threads start with; empty for Falq's own. */
   default_harness: text(),
+  repository_identity: Schema.optionalKey(Schema.NullOr(FalqProjectIdentity)),
 });
 export type FalqProject = typeof FalqProject.Type;
 
@@ -50,6 +61,13 @@ export const FalqThread = Schema.Struct({
   snoozed_until_ms: int(),
   unread: flag(),
   tags_json: text("[]"),
+  last_visited_at_ms: Schema.optionalKey(Schema.Number),
+  last_run_id: Schema.optionalKey(Schema.String),
+  last_run_status: Schema.optionalKey(Schema.String),
+  last_run_requested_at_ms: Schema.optionalKey(Schema.Number),
+  last_run_completed_at_ms: Schema.optionalKey(Schema.Number),
+  last_run_error: Schema.optionalKey(Schema.String),
+  has_proposed_plan: Schema.optionalKey(Schema.Boolean),
 });
 export type FalqThread = typeof FalqThread.Type;
 
@@ -104,32 +122,53 @@ export const FalqLineage = Schema.Struct({
 });
 export type FalqLineage = typeof FalqLineage.Type;
 
+export const FalqThreadPrLink = Schema.Struct({
+  thread_id: text(),
+  host: text("github.com"),
+  repository: text(),
+  number: int(),
+  url: text(),
+  repository_web_url: text(),
+  source: text("manual"),
+  review_target: flag(),
+  linked_at: text(),
+  linked_at_ms: int(),
+  snapshot: Schema.optionalKey(Schema.NullOr(Schema.Unknown)),
+  stack: Schema.optionalKey(Schema.NullOr(Schema.Unknown)),
+  watch: Schema.optionalKey(Schema.NullOr(Schema.Unknown)),
+  ended_watch: Schema.optionalKey(Schema.NullOr(Schema.Unknown)),
+});
+export type FalqThreadPrLink = typeof FalqThreadPrLink.Type;
+
+export const FalqLocalServer = Schema.Struct({
+  host: text("127.0.0.1"),
+  port: int(),
+  url: text(),
+  process_name: text(),
+  pid: int(),
+  terminal_id: text(),
+  thread_id: text(),
+  source: text(),
+});
+export type FalqLocalServer = typeof FalqLocalServer.Type;
+
+export const FalqLocalServersReply = Schema.Struct({
+  servers: list(FalqLocalServer),
+  scanned_at_ms: int(),
+});
+export type FalqLocalServersReply = typeof FalqLocalServersReply.Type;
+
+export const FalqStopLocalServerReply = Schema.Struct({
+  ok: Schema.Boolean,
+  reason: text(),
+});
+export type FalqStopLocalServerReply = typeof FalqStopLocalServerReply.Type;
+
 /** `lineage` says which thread this one came from. An older server leaves it out. */
 export const FalqBootstrapThread = Schema.Struct({
   ...FalqThread.fields,
   lineage: Schema.optionalKey(Schema.NullOr(FalqLineage)),
 });
-
-export const FalqBootstrap = Schema.Struct({
-  epoch: Schema.String,
-  server_time_ms: int(),
-  sequence: Schema.Number,
-  projects: list(FalqProject),
-  threads: list(FalqBootstrapThread),
-  /** The latest subagents and side chats, which `threads` leaves out. */
-  child_threads: list(FalqBootstrapThread),
-  machines: list(FalqMachine),
-  models: list(FalqModel),
-  harnesses: list(FalqHarness),
-  commands: list(FalqCommand),
-  /** The folder of threads that belong to no project; empty when the server has none. */
-  scratch_workspace_root: text(),
-  /** Where new and cloned projects go. */
-  projects_dir: text(),
-  /** Stable UUID reported by the server for this environment; empty on older servers. */
-  environment_id: text(),
-});
-export type FalqBootstrap = typeof FalqBootstrap.Type;
 
 export const FalqHealth = Schema.Struct({
   status: text(),
@@ -569,6 +608,67 @@ export const FalqBrowse = Schema.Struct({
   truncated: flag(),
 });
 
+export const FalqGitFileChange = Schema.Struct({
+  path: Schema.String,
+  insertions: int(),
+  deletions: int(),
+  staged: flag(),
+  unstaged: flag(),
+  untracked: flag(),
+  conflicted: flag(),
+});
+export type FalqGitFileChange = typeof FalqGitFileChange.Type;
+
+export const FalqGitBranchChanges = Schema.Struct({
+  base_ref: text(),
+  insertions: int(),
+  deletions: int(),
+});
+export type FalqGitBranchChanges = typeof FalqGitBranchChanges.Type;
+
+export const FalqGitPr = Schema.Struct({
+  number: int(),
+  title: text(),
+  url: text(),
+  base_ref: text(),
+  head_ref: text(),
+  state: text("open"),
+  is_draft: flag(),
+  updated_at: text(),
+});
+export type FalqGitPr = typeof FalqGitPr.Type;
+
+const FalqGitRichFields = {
+  cwd: text(),
+  repo_root: text(),
+  branch: text(),
+  detached: flag(),
+  head_oid: text(),
+  is_default_ref: flag(),
+  has_primary_remote: flag(),
+  provider_kind: text(),
+  provider_name: text(),
+  provider_base_url: text(),
+  upstream_ref: text(),
+  has_upstream: flag(),
+  ahead: int(),
+  behind: int(),
+  ahead_of_default: int(),
+  operation_state: text(),
+  stash_count: int(),
+  staged_count: int(),
+  unstaged_count: int(),
+  untracked_count: int(),
+  conflicted_count: int(),
+  insertions: int(),
+  deletions: int(),
+  files_digest: text(),
+  files: list(FalqGitFileChange),
+  branch_changes: Schema.optionalKey(Schema.NullOr(FalqGitBranchChanges)),
+  refs_revision: int(),
+  pr: Schema.optionalKey(Schema.NullOr(FalqGitPr)),
+} as const;
+
 export const FalqGitStatus = Schema.Struct({
   ok: Schema.Boolean,
   summary: Schema.optionalKey(
@@ -576,7 +676,148 @@ export const FalqGitStatus = Schema.Struct({
       Schema.Struct({ repo_root: text(), branch: text(), head_oid: text(), changed_files: int() }),
     ),
   ),
+  ...FalqGitRichFields,
   error: text(),
+});
+export type FalqGitStatus = typeof FalqGitStatus.Type;
+
+export const FalqGitRefs = Schema.Struct({
+  ok: Schema.Boolean,
+  refs: list(
+    Schema.Struct({
+      name: Schema.String,
+      is_current: flag(),
+      is_remote: flag(),
+      is_default: flag(),
+      upstream_ref: text(),
+      worktree_path: text(),
+      is_at_repo_root: flag(),
+    }),
+  ),
+  error: text(),
+});
+export type FalqGitRefs = typeof FalqGitRefs.Type;
+
+export const FalqGitBranchCommits = Schema.Struct({
+  ok: Schema.Boolean,
+  merge_base: text(),
+  commits: list(
+    Schema.Struct({ hash: Schema.String, author: text(), date: text(), subject: text() }),
+  ),
+  error: text(),
+});
+export type FalqGitBranchCommits = typeof FalqGitBranchCommits.Type;
+
+export const FalqGitPrCreateReply = Schema.Struct({
+  ok: Schema.Boolean,
+  error: text(),
+  number: int(),
+  title: text(),
+  url: text(),
+  base_ref: text(),
+  head_ref: text(),
+  state: text("open"),
+  is_draft: flag(),
+});
+export type FalqGitPrCreateReply = typeof FalqGitPrCreateReply.Type;
+
+const FalqResolvedPrInfo = Schema.Struct({
+  number: int(),
+  title: text(),
+  url: text(),
+  base_ref: text(),
+  head_ref: text(),
+  state: text("open"),
+  is_draft: flag(),
+  host: text("github.com"),
+  repository: text(),
+});
+
+export const FalqGitPrResolveReply = Schema.Struct({
+  ok: Schema.Boolean,
+  error: text(),
+  pull_request: Schema.optionalKey(Schema.NullOr(FalqResolvedPrInfo)),
+});
+export type FalqGitPrResolveReply = typeof FalqGitPrResolveReply.Type;
+
+export const FalqGitPrPrepareThreadReply = Schema.Struct({
+  ok: Schema.Boolean,
+  error: text(),
+  branch: text(),
+  worktree_path: text(),
+  pull_request: Schema.optionalKey(Schema.NullOr(FalqResolvedPrInfo)),
+});
+export type FalqGitPrPrepareThreadReply = typeof FalqGitPrPrepareThreadReply.Type;
+
+export const FalqThreadPrLinksReply = Schema.Struct({
+  ok: Schema.Boolean,
+  error: text(),
+  links: list(FalqThreadPrLink),
+});
+export type FalqThreadPrLinksReply = typeof FalqThreadPrLinksReply.Type;
+
+export const FalqPrSummaryReply = Schema.Struct({
+  ok: Schema.Boolean,
+  error: text(),
+  summary: Schema.optionalKey(Schema.NullOr(Schema.Unknown)),
+});
+export const FalqPrDetailReply = Schema.Struct({
+  ok: Schema.Boolean,
+  error: text(),
+  detail: Schema.optionalKey(Schema.NullOr(Schema.Unknown)),
+});
+export const FalqPrPreviewReply = Schema.Struct({
+  ok: Schema.Boolean,
+  error: text(),
+  preview: Schema.optionalKey(Schema.NullOr(Schema.Unknown)),
+});
+export const FalqPrChecksReply = Schema.Struct({
+  ok: Schema.Boolean,
+  error: text(),
+  checks: Schema.optionalKey(Schema.NullOr(Schema.Unknown)),
+});
+export const FalqPrActivityReply = Schema.Struct({
+  ok: Schema.Boolean,
+  error: text(),
+  activity: Schema.optionalKey(Schema.NullOr(Schema.Unknown)),
+});
+export const FalqPrThreadCommentsReply = Schema.Struct({
+  ok: Schema.Boolean,
+  error: text(),
+  result: Schema.optionalKey(Schema.NullOr(Schema.Unknown)),
+});
+export const FalqPrDiffFileContentsReply = Schema.Struct({
+  ok: Schema.Boolean,
+  error: text(),
+  old_contents: text(),
+  new_contents: text(),
+});
+export const FalqPrFilesViewedReply = Schema.Struct({
+  ok: Schema.Boolean,
+  error: text(),
+  files: list(Schema.Unknown),
+  truncated: flag(),
+});
+export const FalqPrChangeBreakdownReply = Schema.Struct({
+  ok: Schema.Boolean,
+  error: text(),
+  breakdown: Schema.optionalKey(Schema.NullOr(Schema.Unknown)),
+});
+export const FalqPrCandidatesReply = Schema.Struct({
+  ok: Schema.Boolean,
+  error: text(),
+  candidates: list(Schema.Unknown),
+  truncated: flag(),
+});
+export const FalqPrLinkedThreadsReply = Schema.Struct({
+  ok: Schema.Boolean,
+  error: text(),
+  thread_ids: list(Schema.String),
+});
+export const FalqSourceControlDiscoverReply = Schema.Struct({
+  ok: Schema.Boolean,
+  error: text(),
+  providers: list(Schema.Unknown),
 });
 
 export const FalqGitBranches = Schema.Struct({
@@ -655,9 +896,50 @@ export const FalqTerminal = Schema.Struct({
   cols: int(80),
   pid: int(),
   has_running_subprocess: flag(),
+  label: text(),
+  status: text("running"),
+  exit_code: Schema.optionalKey(Schema.NullOr(Schema.Number)),
+  exit_signal: Schema.optionalKey(Schema.NullOr(Schema.Union([Schema.Number, Schema.String]))),
 });
 export type FalqTerminal = typeof FalqTerminal.Type;
 export const FalqTerminals = Schema.Struct({ terminals: list(FalqTerminal) });
+
+export const FalqBootstrap = Schema.Struct({
+  epoch: Schema.String,
+  server_time_ms: int(),
+  sequence: Schema.Number,
+  hostname: text(),
+  os: text(),
+  version: text(),
+  projects: list(FalqProject),
+  project_identities: Schema.Record(Schema.String, FalqProjectIdentity).pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
+  threads: list(FalqBootstrapThread),
+  /** The latest subagents and side chats, which `threads` leaves out. */
+  child_threads: list(FalqBootstrapThread),
+  pending_turns: list(FalqTurn),
+  pending_requests: list(FalqPendingCard),
+  subagents: list(FalqSubagent),
+  terminals: list(FalqTerminal),
+  local_servers: list(FalqLocalServer),
+  thread_branches: Schema.Record(Schema.String, Schema.String).pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
+  thread_pull_requests: list(FalqThreadPrLink),
+  waiting_thread_ids: list(Schema.String),
+  machines: list(FalqMachine),
+  models: list(FalqModel),
+  harnesses: list(FalqHarness),
+  commands: list(FalqCommand),
+  /** The folder of threads that belong to no project; empty when the server has none. */
+  scratch_workspace_root: text(),
+  /** Where new and cloned projects go. */
+  projects_dir: text(),
+  /** Stable UUID reported by the server for this environment; empty on older servers. */
+  environment_id: text(),
+});
+export type FalqBootstrap = typeof FalqBootstrap.Type;
 
 export const FalqHarnesses = Schema.Struct({ harnesses: list(FalqHarness) });
 export const FalqHarnessProbe = Schema.Struct({
@@ -848,9 +1130,25 @@ const eventData = {
     phase: Schema.String,
     text: text(),
     error: text(),
+    completed_at: int(),
+    has_proposed_plan: flag(),
+  }),
+  request_resolved: Schema.Struct({
+    thread_id: text(),
+    turn_id: text(),
+    call_id: Schema.String,
+    kind: text(),
   }),
   // `app:events`
-  thread_updated: Schema.Struct({ thread: FalqThread }),
+  thread_wait_changed: Schema.Struct({
+    thread_id: Schema.String,
+    waiting: flag(),
+  }),
+  thread_updated: Schema.Struct({
+    thread: FalqThread,
+    lineage: Schema.optionalKey(Schema.NullOr(FalqLineage)),
+    pull_requests: Schema.optionalKey(Schema.Array(FalqThreadPrLink)),
+  }),
   thread_removed: Schema.Struct({ thread_id: Schema.String }),
   project_updated: Schema.Struct({ project: FalqProject }),
   project_removed: Schema.Struct({ project_id: Schema.String }),
@@ -892,10 +1190,8 @@ const eventData = {
   }),
   vcs_status_changed: Schema.Struct({
     project_id: text(),
-    cwd: text(),
-    branch: text(),
-    head_oid: text(),
     changed_files: int(),
+    ...FalqGitRichFields,
   }),
   /** `workspace_id` is the project's id, and `kind` can be `rescan` for a whole folder. */
   workspace_changed: Schema.Struct({ workspace_id: text(), path: text(), kind: text() }),
@@ -925,6 +1221,24 @@ const eventData = {
     terminal_id: Schema.String,
     kind: text(),
     cwd: text(),
+    pid: int(),
+    rows: int(),
+    cols: int(),
+    has_running_subprocess: flag(),
+    label: text(),
+    exit_code: Schema.optionalKey(Schema.NullOr(Schema.Number)),
+    exit_signal: Schema.optionalKey(Schema.NullOr(Schema.Union([Schema.Number, Schema.String]))),
+  }),
+  local_servers_updated: Schema.Struct({
+    servers: list(FalqLocalServer),
+    scanned_at_ms: int(),
+  }),
+  pull_request_refreshed: Schema.Struct({
+    host: text(),
+    repository: text(),
+    number: int(),
+    kind: text(),
+    thread_ids: list(Schema.String),
   }),
   machine_status_changed: Schema.Struct({ machine_id: Schema.String, status: text() }),
   models_updated: FalqModelsReply,

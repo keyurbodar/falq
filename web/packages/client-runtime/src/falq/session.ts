@@ -165,8 +165,8 @@ function followThreads(context: {
     readonly reload: () => void;
     /** A turn has ended, which a reload may have waited for. */
     readonly settled: () => void;
-    /** Reads the turns before those the thread opened with, unless they are there. */
-    readonly complete: () => void;
+    /** Reads the turns before those the thread opened with, on demand. */
+    readonly loadEarlier: () => Effect.Effect<boolean>;
   }
   const followed = new Map<string, Followed>();
 
@@ -334,31 +334,34 @@ function followThreads(context: {
     let held: Array<FalqEvent> | null = model.loaded ? null : [];
     // What is still to be read before the turns the model has. Null once it has them all.
     let rest: FalqThreadTail["rest"] = null;
-    let completing = false;
-    const complete = () => {
-      const asked = rest;
-      if (asked === null || completing) return;
-      completing = true;
-      run(
-        readFalqThreadRest(client, store, threadId, asked).pipe(
+    let reading = false;
+    let loadingEarlier = false;
+    const loadEarlier = (): Effect.Effect<boolean> =>
+      Effect.suspend(() => {
+        const asked = rest;
+        if (asked === null || loadingEarlier) return Effect.succeed(false);
+        loadingEarlier = true;
+        return readFalqThreadRest(client, store, threadId, asked).pipe(
           Effect.map((items) => {
-            // The thread can have been read again meanwhile, and then asks for its own rest.
-            if (rest !== asked || held !== null || store.model(threadId) !== model) return;
+            if (rest !== asked || held !== null || store.model(threadId) !== model) return false;
             rest = null;
-            store.updateModel(threadId, (current) => current.prepend(items));
+            store.updateModel(threadId, (current) => {
+              current.setHistoryPagination(false, null);
+              current.prepend(items);
+            });
+            return true;
           }),
-          // Opening the thread again tries once more.
-          Effect.ignore,
-          Effect.andThen(
+          Effect.catch(() => Effect.succeed(false)),
+          Effect.ensuring(
             Effect.sync(() => {
-              completing = false;
-              if (rest !== asked) complete();
+              loadingEarlier = false;
             }),
           ),
-        ),
-      );
-    };
+        );
+      });
     const read = () => {
+      if (reading) return;
+      reading = true;
       // A thread that has all its turns keeps those before the ones it reads again.
       const isWhole = model.loaded && rest === null;
       return run(
@@ -367,13 +370,18 @@ function followThreads(context: {
           () => held ?? [],
           (missing) => {
             rest = isWhole ? null : missing;
+            model.setHistoryPagination(
+              rest !== null,
+              rest === null ? null : String(rest.beforeSeq),
+            );
             held = null;
+            reading = false;
             Deferred.doneUnsafe(ready, Effect.void);
-            complete();
           },
         ).pipe(
           Effect.catch((error) =>
             Effect.sync(() => {
+              reading = false;
               if (error.status === 404) {
                 store.removeThread(threadId);
               } else {
@@ -418,7 +426,9 @@ function followThreads(context: {
       onSynchronized: () => {
         if (held === null) {
           Deferred.doneUnsafe(ready, Effect.void);
-        } else read();
+        } else if (!reading) {
+          read();
+        }
       },
     };
     let stale = false;
@@ -433,8 +443,10 @@ function followThreads(context: {
       held = [];
       read();
     };
-    const entry = { model, listener, ready, reload, settled, complete };
+    const entry = { model, listener, ready, reload, settled, loadEarlier };
     followed.set(threadId, entry);
+    // Launch snapshot read in parallel with channel subscription so we don't wait for an extra RTT.
+    if (held !== null) read();
     socket.subscribe(falqThreadChannel(threadId), listener).catch((cause: unknown) => {
       if (followed.get(threadId) !== entry) return;
       stop(threadId);
@@ -468,7 +480,7 @@ function followThreads(context: {
     const model = store.openModel(threadId);
     if (model === undefined) return false;
     const current = followed.get(threadId);
-    const { ready, complete } = current?.model === model ? current : follow(threadId, model);
+    const { ready } = current?.model === model ? current : follow(threadId, model);
     yield* Deferred.await(ready).pipe(
       Effect.catchIf(
         (error) => error.status === 404 || store.thread(threadId) === undefined,
@@ -476,9 +488,11 @@ function followThreads(context: {
       ),
     );
     if (store.thread(threadId) === undefined) return false;
-    complete();
     return true;
   });
+
+  const loadEarlier = (threadId: string): Effect.Effect<boolean> =>
+    followed.get(threadId)?.loadEarlier() ?? Effect.succeed(false);
 
   /** Another client started a turn: its prompt is only in Falq's list of running turns. */
   const findTurn = (threadId: string) =>
@@ -503,6 +517,7 @@ function followThreads(context: {
 
   return {
     open,
+    loadEarlier,
     hooks: {
       onUnknownTurn: (threadId: string) => void run(findTurn(threadId)),
       onTurnSettled: (threadId: string, turnId: string) => {
@@ -544,47 +559,19 @@ const connectFalq = Effect.fnUntraced(function* (
     ),
     (opened) => Effect.sync(() => opened.close()),
   );
-  yield* Effect.tryPromise({
-    try: () => socket.opened,
-    catch: (error) => socketFailure(error as FalqSocketClosedError),
-  });
-  run(Effect.promise(() => socket.closed).pipe(Effect.flatMap((e) => fail(socketFailure(e)))));
-
-  const threads = followThreads({ client, store, socket, run });
-  store.hooks = threads.hooks;
   const terminals = new FalqTerminals({
     ...shared,
     wsBaseUrl: prepared.socketUrl,
     now: () => store.now(),
   });
-  const eventStops: Array<() => void> = [];
-  const closed = Deferred.await(failed);
-  const ready = Effect.raceFirst(Deferred.await(synchronized), closed);
-  const openThread = (threadId: string) =>
-    ready.pipe(Effect.andThen(threads.open(threadId)), Effect.raceFirst(closed));
-  environment.openThread = openThread;
-  yield* Effect.addFinalizer(() =>
-    Effect.sync(() => {
-      if (store.hooks === threads.hooks) store.hooks = NO_HOOKS;
-      if (environment.openThread === openThread) environment.openThread = null;
-      terminals.dispose();
-      for (const stop of eventStops) stop();
-    }),
-  );
-
-  const readHarnesses = client.harnesses.pipe(
-    Effect.map(({ harnesses }) => store.setHarnesses(harnesses)),
-    Effect.ignore,
-  );
-  /** Which threads work for another one: their rows do not say. */
-  const readSubagents = client.subagents.pipe(
-    Effect.map(({ tasks }) => store.setSubagents(tasks)),
-    Effect.ignore,
-  );
+  const needsBootstrap = store.epoch === "";
+  const bootstrapDone = yield* Deferred.make<void, ConnectionAttemptError>();
   const readBootstrap = Effect.sync(() => store.holdEvents()).pipe(
-    Effect.andThen(Effect.all([client.bootstrap, client.pendingTurns], { concurrency: 2 })),
-    Effect.map(([bootstrap, { turns }]) => store.applyBootstrap(bootstrap, turns)),
-    Effect.tap(() => Effect.sync(() => run(readSubagents))),
+    Effect.andThen(client.bootstrap),
+    Effect.map((bootstrap) => {
+      store.applyBootstrap(bootstrap, bootstrap.pending_turns, bootstrap.pending_requests);
+      if (bootstrap.terminals.length > 0) terminals.listed(bootstrap.terminals);
+    }),
     Effect.tapError(() =>
       Effect.sync(() => {
         store.releaseEvents();
@@ -593,6 +580,50 @@ const connectFalq = Effect.fnUntraced(function* (
       }),
     ),
     Effect.mapError(requestFailure),
+  );
+  if (needsBootstrap) {
+    // Launch bootstrap immediately in parallel with WS handshake (1 RTT instead of sequential).
+    store.holdEvents();
+    run(
+      readBootstrap.pipe(
+        Effect.matchEffect({
+          onSuccess: () => Deferred.succeed(bootstrapDone, undefined),
+          onFailure: (error) =>
+            Deferred.fail(bootstrapDone, error).pipe(Effect.andThen(fail(error))),
+        }),
+      ),
+    );
+  } else {
+    Deferred.doneUnsafe(bootstrapDone, Effect.void);
+  }
+  yield* Effect.tryPromise({
+    try: () => socket.opened,
+    catch: (error) => socketFailure(error as FalqSocketClosedError),
+  });
+  run(Effect.promise(() => socket.closed).pipe(Effect.flatMap((e) => fail(socketFailure(e)))));
+
+  const threads = followThreads({ client, store, socket, run });
+  store.hooks = threads.hooks;
+  const eventStops: Array<() => void> = [];
+  const closed = Deferred.await(failed);
+  const ready = Effect.raceFirst(Deferred.await(synchronized), closed);
+  const openThread = (threadId: string) =>
+    ready.pipe(Effect.andThen(threads.open(threadId)), Effect.raceFirst(closed));
+  environment.openThread = openThread;
+  environment.loadEarlier = threads.loadEarlier;
+  yield* Effect.addFinalizer(() =>
+    Effect.sync(() => {
+      if (store.hooks === threads.hooks) store.hooks = NO_HOOKS;
+      if (environment.openThread === openThread) environment.openThread = null;
+      if (environment.loadEarlier === threads.loadEarlier) environment.loadEarlier = null;
+      terminals.dispose();
+      for (const stop of eventStops) stop();
+    }),
+  );
+
+  const readHarnesses = client.harnesses.pipe(
+    Effect.map(({ harnesses }) => store.setHarnesses(harnesses)),
+    Effect.ignore,
   );
   let reading = false;
   const appEvents: FalqChannelListener = {
@@ -608,7 +639,12 @@ const connectFalq = Effect.fnUntraced(function* (
     },
     onSynchronized: () => {
       if (!reading) {
-        Deferred.doneUnsafe(synchronized, Effect.void);
+        run(
+          Deferred.await(bootstrapDone).pipe(
+            Effect.andThen(Deferred.succeed(synchronized, undefined)),
+            Effect.catch(fail),
+          ),
+        );
         return;
       }
       reading = false;
@@ -621,19 +657,14 @@ const connectFalq = Effect.fnUntraced(function* (
     },
   };
   run(
-    (store.epoch === "" ? readBootstrap : Effect.void).pipe(
-      Effect.andThen(
-        Effect.tryPromise({
-          try: () => socket.subscribe(FALQ_APP_CHANNEL, appEvents),
-          catch: (error) =>
-            new ConnectionTransientError({
-              reason: "transport",
-              detail: error instanceof Error ? error.message : String(error),
-            }),
+    Effect.tryPromise({
+      try: () => socket.subscribe(FALQ_APP_CHANNEL, appEvents),
+      catch: (error) =>
+        new ConnectionTransientError({
+          reason: "transport",
+          detail: error instanceof Error ? error.message : String(error),
         }),
-      ),
-      Effect.catch(fail),
-    ),
+    }).pipe(Effect.catch(fail)),
   );
 
   const ping = Effect.tryPromise({
@@ -743,6 +774,20 @@ export function makeFalqTransport(options: FalqTransportOptions): PrimaryTranspo
   return {
     prepare: Effect.fnUntraced(function* (target) {
       const { httpBaseUrl } = target;
+      const known = environments.get(target.environmentId);
+      if (known !== undefined) {
+        const token = yield* savedKey;
+        return {
+          transport: "falq",
+          environmentId: target.environmentId,
+          label: target.label,
+          httpBaseUrl,
+          socketUrl: falqSocketUrl(target.wsBaseUrl, "/ws"),
+          httpAuthorization: token === null ? null : { _tag: "Bearer", token },
+          target,
+          descriptor: { ...known.store.descriptor, environmentId: target.environmentId },
+        } satisfies PreparedConnection;
+      }
       // A refused socket gives no reason, so the key is checked on a request first.
       const accepted = (token: string | null): Effect.Effect<string | null, FalqRequestError> =>
         makeFalqClient({ httpBaseUrl, token, ...fetchOption }).pendingTurns.pipe(

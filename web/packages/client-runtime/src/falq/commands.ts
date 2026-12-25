@@ -465,6 +465,13 @@ export const createFalqThread = Effect.fnUntraced(function* (
     snoozed_until_ms: 0,
     unread: false,
     tags_json: falqTagsJson({ tags_json: "[]" }, { organize: { group: input.group } }),
+    last_visited_at_ms: 0,
+    last_run_id: "",
+    last_run_status: "",
+    last_run_requested_at_ms: 0,
+    last_run_completed_at_ms: 0,
+    last_run_error: "",
+    has_proposed_plan: false,
   };
   yield* context.client.createThread(row);
   // `app:events` repeats it, but the caller opens the thread right after this returns.
@@ -567,6 +574,7 @@ const respond = Effect.fnUntraced(function* (
     store.updateModel(threadId, (model) =>
       model.answer(requestId, approved ? "resolved" : "declined"),
     );
+    store.clearPendingRequest(threadId, requestId);
     return;
   }
   const asked = store.model(threadId)?.pendingRequest(requestId);
@@ -575,6 +583,7 @@ const respond = Effect.fnUntraced(function* (
     ...falqQuestionAnswer(asked?.kind === "question" ? asked.question : "", answers),
   });
   store.updateModel(threadId, (model) => model.answer(requestId, "resolved", answers));
+  store.clearPendingRequest(threadId, requestId);
 });
 
 /** The turn a fork ends with, or undefined for all of them. A checkpoint is named after its turn. */
@@ -915,7 +924,7 @@ export function dispatchFalqCommand(
       return Effect.gen(function* () {
         const { group = null } = falqOrganization(yield* requireThread(context, command.threadId));
         if (command.expectedGroup !== undefined && !sameThreadGroup(group, command.expectedGroup)) {
-          return yield* falqRejection("The thread is in another group by now.");
+          return yield* falqRejection("The thread group changed.");
         }
         yield* organizeThread(context, command.threadId, { group: command.group ?? undefined });
       });
@@ -938,13 +947,19 @@ export function dispatchFalqCommand(
     case "thread.visit":
       return Effect.gen(function* () {
         const row = yield* requireThread(context, command.threadId);
-        store.visit(
-          command.threadId,
-          DateTime.toEpochMillis(DateTime.makeUnsafe(command.visitedAt)),
-        );
-        if (!row.unread) return;
-        yield* patch(command.threadId, { unread: false }).pipe(
-          Effect.tapError(() => Effect.sync(() => store.markUnread(command.threadId))),
+        const visitedAtMs = DateTime.toEpochMillis(DateTime.makeUnsafe(command.visitedAt));
+        const expiredSnooze = row.snoozed_until_ms > 0 && row.snoozed_until_ms <= visitedAtMs;
+        store.visit(command.threadId, visitedAtMs);
+        yield* patch(command.threadId, {
+          last_visited_at_ms: visitedAtMs,
+          ...(row.unread ? { unread: false } : {}),
+          ...(expiredSnooze ? { snoozed_until_ms: 0 } : {}),
+        }).pipe(
+          Effect.tapError(() =>
+            Effect.sync(() => {
+              if (row.unread) store.markUnread(command.threadId);
+            }),
+          ),
         );
       });
     case "thread.mark-unread":
@@ -1010,12 +1025,79 @@ export function dispatchFalqCommand(
       return client
         .answer(command.threadId, { call_id: command.requestId, answer: "", dismissed: true })
         .pipe(
-          Effect.map(() =>
+          Effect.map(() => {
             store.updateModel(command.threadId, (model) =>
               model.answer(command.requestId, "cancelled"),
-            ),
-          ),
+            );
+            store.clearPendingRequest(command.threadId, command.requestId);
+          }),
         );
+    case "thread.pull-request.link":
+      return Effect.gen(function* () {
+        const { links } = yield* client.linkThreadPr(command.threadId, {
+          host: command.host,
+          repository: command.repository,
+          number: command.number,
+          url: command.url,
+          source: command.source,
+          ...(command.repositoryWebUrl === undefined
+            ? {}
+            : { repository_web_url: command.repositoryWebUrl }),
+        });
+        store.setThreadPullRequests(command.threadId, links);
+      });
+    case "thread.pull-request.unlink":
+      return Effect.gen(function* () {
+        const { links } = yield* client.unlinkThreadPr(command.threadId, {
+          host: command.host,
+          repository: command.repository,
+          number: command.number,
+        });
+        store.setThreadPullRequests(command.threadId, links);
+      });
+    case "thread.pull-request-link.sync":
+      return Effect.gen(function* () {
+        const { links } = yield* client.syncThreadPr(command.threadId, {
+          host: command.host,
+          repository: command.repository,
+          number: command.number,
+          ...(command.url === undefined ? {} : { url: command.url }),
+          snapshot: command.snapshot,
+          stack: command.stack,
+        });
+        store.setThreadPullRequests(command.threadId, links);
+      });
+    case "thread.pull-request.watch":
+      return Effect.gen(function* () {
+        const { links } = yield* client.watchThreadPr(command.threadId, {
+          host: command.host,
+          repository: command.repository,
+          number: command.number,
+          watching: command.watching,
+          ...(command.until === undefined ? {} : { until: command.until }),
+          ...(command.checksPending === undefined ? {} : { checks_pending: command.checksPending }),
+          ...(command.expectedEndedWatch === undefined
+            ? {}
+            : { expected_ended_watch: command.expectedEndedWatch }),
+          ...(command.link === undefined ? {} : { link: command.link }),
+        });
+        store.setThreadPullRequests(command.threadId, links);
+      });
+    case "thread.pull-request.sync":
+      return Effect.gen(function* () {
+        const row = yield* requireThread(context, command.threadId);
+        store.setBranchPullRequest(row.cwd, command.branchPullRequest);
+        if (command.linkedPullRequest !== undefined) {
+          const { links } = yield* client.linkThreadPr(command.threadId, {
+            host: "github.com",
+            repository: command.linkedPullRequest.repository,
+            number: command.linkedPullRequest.number,
+            url: command.linkedPullRequest.url,
+            source: "created",
+          });
+          store.setThreadPullRequests(command.threadId, links);
+        }
+      });
     case "queued-run.edit":
     case "queued-run.cancel":
     case "queued-run.reorder":

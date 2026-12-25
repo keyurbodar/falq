@@ -50,6 +50,8 @@ const outline = (turn: FalqTurnState | undefined) =>
         return `compaction ${part.beforeTokens}→${part.afterTokens} ${part.summary}`;
       case "handoff":
         return `handoff ${part.fromHarness}/${part.fromModel}→${part.toHarness}/${part.toModel} ${part.status}`;
+      case "proposed_plan":
+        return `proposed_plan ${part.planId} ${part.markdown}`;
       default:
         return `${part.kind} ${part.state}`;
     }

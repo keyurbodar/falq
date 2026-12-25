@@ -39,6 +39,8 @@ export interface FalqThreadPatch {
   /** Moves the thread to another folder; the server refuses while a turn runs. */
   readonly cwd?: string;
   readonly regenerate_title?: boolean;
+  readonly last_visited_at_ms?: number;
+  readonly has_proposed_plan?: boolean;
 }
 
 export interface FalqSendInput {
@@ -272,6 +274,15 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
       "threads without a project",
       accepted(Wire.FalqProjectReply, "/api/v1/projects/ensure-scratch", { method: "POST" }),
     ),
+    /** Turns an isolated scratch thread folder into a real project. */
+    createProjectFromThread: (thread_id: string) =>
+      optional(
+        "turning a scratch thread into a project",
+        accepted(Wire.FalqProjectReply, "/api/v1/projects/from-thread", {
+          method: "POST",
+          json: { thread_id },
+        }),
+      ),
     /** `project_clone_progress` tells how it goes, and the project once there is one. */
     cloneProject: (input: {
       readonly url: string;
@@ -632,6 +643,42 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
 
     gitStatus: (dir: string) =>
       request(Wire.FalqGitStatus, git("status"), { method: "POST", json: { dir } }),
+    gitRefs: (cwd: string) =>
+      optional(
+        "listing git refs",
+        accepted(Wire.FalqGitRefs, git("refs"), { method: "POST", json: { cwd } }),
+      ),
+    gitBranchCommits: (input: {
+      readonly cwd: string;
+      readonly base_ref?: string;
+      readonly limit?: number;
+    }) =>
+      optional(
+        "listing branch commits",
+        accepted(Wire.FalqGitBranchCommits, git("branch-commits"), {
+          method: "POST",
+          json: input,
+        }),
+      ),
+    gitPrCreate: (input: {
+      readonly cwd: string;
+      readonly title?: string;
+      readonly body?: string;
+      readonly base_ref?: string;
+      readonly draft?: boolean;
+    }) =>
+      accepted(Wire.FalqGitPrCreateReply, git("pr/create"), { method: "POST", json: input }),
+    gitPrResolve: (input: { readonly cwd: string; readonly reference: string }) =>
+      accepted(Wire.FalqGitPrResolveReply, git("pr/resolve"), { method: "POST", json: input }),
+    gitPrPrepareThread: (input: {
+      readonly cwd: string;
+      readonly reference: string;
+      readonly mode: string;
+    }) =>
+      accepted(Wire.FalqGitPrPrepareThreadReply, git("pr/prepare-thread"), {
+        method: "POST",
+        json: input,
+      }),
     gitBranches: (dir: string) =>
       accepted(Wire.FalqGitBranches, git("branches"), { method: "POST", json: { dir } }),
     gitLog: (dir: string, limit = 20) =>
@@ -764,6 +811,145 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
       accepted(Wire.FalqOk, `/api/v1/terminals/${segment(id)}/clear`, { method: "POST" }),
     closeTerminal: (id: string) =>
       accepted(Wire.FalqOk, `/api/v1/terminals/${segment(id)}`, { method: "DELETE" }),
+
+    // ---- local servers ----
+    localServers: optional(
+      "discovering local servers",
+      request(Wire.FalqLocalServersReply, "/api/v1/local-servers"),
+    ),
+    stopLocalServer: (input: { readonly pid: number; readonly port: number }) =>
+      request(Wire.FalqStopLocalServerReply, "/api/v1/local-servers/stop", {
+        method: "POST",
+        json: input,
+      }),
+
+    // ---- pull requests & source control ----
+    discoverSourceControl: optional(
+      "discovering source control",
+      accepted(Wire.FalqSourceControlDiscoverReply, "/api/v1/source-control/discover", {
+        method: "POST",
+        json: {},
+      }),
+    ),
+    prSummary: (payload: unknown) =>
+      accepted(Wire.FalqPrSummaryReply, "/api/v1/pull-requests/summary", {
+        method: "POST",
+        json: payload,
+      }),
+    prDetail: (payload: unknown) =>
+      accepted(Wire.FalqPrDetailReply, "/api/v1/pull-requests/detail", {
+        method: "POST",
+        json: payload,
+      }),
+    prPreview: (payload: unknown) =>
+      accepted(Wire.FalqPrPreviewReply, "/api/v1/pull-requests/preview", {
+        method: "POST",
+        json: payload,
+      }),
+    prChecks: (payload: unknown) =>
+      accepted(Wire.FalqPrChecksReply, "/api/v1/pull-requests/checks", {
+        method: "POST",
+        json: payload,
+      }),
+    prActivity: (payload: unknown) =>
+      accepted(Wire.FalqPrActivityReply, "/api/v1/pull-requests/activity", {
+        method: "POST",
+        json: payload,
+      }),
+    prThreadComments: (payload: unknown) =>
+      accepted(Wire.FalqPrThreadCommentsReply, "/api/v1/pull-requests/thread-comments", {
+        method: "POST",
+        json: payload,
+      }),
+    prDiffFileContents: (payload: unknown) =>
+      accepted(Wire.FalqPrDiffFileContentsReply, "/api/v1/pull-requests/diff-file-contents", {
+        method: "POST",
+        json: payload,
+      }),
+    prFilesViewed: (payload: unknown) =>
+      accepted(Wire.FalqPrFilesViewedReply, "/api/v1/pull-requests/files-viewed", {
+        method: "POST",
+        json: payload,
+      }),
+    prSetFilesViewed: (payload: unknown) =>
+      accepted(Wire.FalqOk, "/api/v1/pull-requests/set-files-viewed", {
+        method: "POST",
+        json: payload,
+      }),
+    prChangeBreakdown: (payload: unknown) =>
+      accepted(Wire.FalqPrChangeBreakdownReply, "/api/v1/pull-requests/change-breakdown", {
+        method: "POST",
+        json: payload,
+      }),
+    prAction: (payload: unknown) =>
+      accepted(Wire.FalqPrSummaryReply, "/api/v1/pull-requests/action", {
+        method: "POST",
+        json: payload,
+      }),
+    prUpdate: (payload: unknown) =>
+      accepted(Wire.FalqOk, "/api/v1/pull-requests/update", { method: "POST", json: payload }),
+    prComment: (payload: unknown) =>
+      accepted(Wire.FalqOk, "/api/v1/pull-requests/comment", { method: "POST", json: payload }),
+    prUpdateComment: (payload: unknown) =>
+      accepted(Wire.FalqOk, "/api/v1/pull-requests/update-comment", {
+        method: "POST",
+        json: payload,
+      }),
+    prSubmitReview: (payload: unknown) =>
+      accepted(Wire.FalqOk, "/api/v1/pull-requests/submit-review", {
+        method: "POST",
+        json: payload,
+      }),
+    prReply: (payload: unknown) =>
+      accepted(Wire.FalqOk, "/api/v1/pull-requests/reply", { method: "POST", json: payload }),
+    prResolve: (payload: unknown) =>
+      accepted(Wire.FalqOk, "/api/v1/pull-requests/resolve", { method: "POST", json: payload }),
+    prReaction: (payload: unknown) =>
+      accepted(Wire.FalqOk, "/api/v1/pull-requests/reaction", { method: "POST", json: payload }),
+    prReviewerCandidates: (payload: unknown) =>
+      accepted(Wire.FalqPrCandidatesReply, "/api/v1/pull-requests/reviewer-candidates", {
+        method: "POST",
+        json: payload,
+      }),
+    prRequestReviewers: (payload: unknown) =>
+      accepted(Wire.FalqOk, "/api/v1/pull-requests/request-reviewers", {
+        method: "POST",
+        json: payload,
+      }),
+    prLabelCandidates: (payload: unknown) =>
+      accepted(Wire.FalqPrCandidatesReply, "/api/v1/pull-requests/label-candidates", {
+        method: "POST",
+        json: payload,
+      }),
+    prSetLabels: (payload: unknown) =>
+      accepted(Wire.FalqOk, "/api/v1/pull-requests/set-labels", { method: "POST", json: payload }),
+    prLinkedThreads: (payload: unknown) =>
+      accepted(Wire.FalqPrLinkedThreadsReply, "/api/v1/pull-requests/linked-threads", {
+        method: "POST",
+        json: payload,
+      }),
+    prInvalidate: (payload: unknown) =>
+      accepted(Wire.FalqOk, "/api/v1/pull-requests/invalidate", { method: "POST", json: payload }),
+    linkThreadPr: (id: string, payload: unknown) =>
+      accepted(Wire.FalqThreadPrLinksReply, thread(id, "/pull-requests/link"), {
+        method: "POST",
+        json: payload,
+      }),
+    unlinkThreadPr: (id: string, payload: unknown) =>
+      accepted(Wire.FalqThreadPrLinksReply, thread(id, "/pull-requests/unlink"), {
+        method: "POST",
+        json: payload,
+      }),
+    syncThreadPr: (id: string, payload: unknown) =>
+      accepted(Wire.FalqThreadPrLinksReply, thread(id, "/pull-requests/sync"), {
+        method: "POST",
+        json: payload,
+      }),
+    watchThreadPr: (id: string, payload: unknown) =>
+      accepted(Wire.FalqThreadPrLinksReply, thread(id, "/pull-requests/watch"), {
+        method: "POST",
+        json: payload,
+      }),
   };
 }
 

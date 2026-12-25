@@ -18,3 +18,123 @@ test "TerminalHubState manages remote sessions, screen state, and clear without 
         assert !hub.clear("missing")
     }
 }
+
+/// A hub with one 24x80 session `t`, whose output the test feeds.
+priv fn fed_hub() -> TerminalHubState needs { std.sys.Random } fails { std.sys.IoError } {
+    let hub = TerminalHubState.new()?
+    hub.sessions.insert("t", new_term_entry("t", "/", pty_win_size(24u64, 80u64), .Remote { machine_id: "m", stream_id: 1u64 }))
+    hub
+}
+
+priv fn feed_bytes(mut hub: TerminalHubState, data: [u8]) {
+    hub.ingest_remote("t", 1u64, data)
+}
+
+/// What a client that attaches to `t` now is sent first.
+priv fn replay_of(hub: TerminalHubState) -> str {
+    if hub.sessions.get_view("t") is .Some(e) { entry_replay_vt(e) } else { "" }
+}
+
+priv fn raw_of(hub: TerminalHubState) -> Vec<u8> {
+    if hub.sessions.get_view("t") is .Some(e) { e.raw_replay.view_of().to_vec() } else { [] }
+}
+
+test "attaching replays raw output byte for byte, with its colors" {
+    provide { std.sys.Host } {
+        let hub = fed_hub()?
+        let painted = "\x1b[38;2;255;100;0morange\x1b[0m \x1b[48;2;1;2;3m┌─┐\x1b[0m\r\n$ "
+        feed_bytes(mut hub, std.bytes.of_str(painted))
+        assert replay_of(hub) == painted
+        assert raw_of(hub).view_of() == std.bytes.of_str(painted)
+    }
+}
+
+test "the raw replay keeps the last 64 KiB from a clean start" {
+    provide { std.sys.Host } {
+        let hub = fed_hub()?
+        for i in 0u64..4000u64 {
+            feed_bytes(mut hub, std.bytes.of_str("\x1b[38;2;9;8;7mline-${i}é\x1b[0m\r\n"))
+        }
+        let raw = std.text.from_utf8_slice(raw_of(hub).view_of())?
+        assert raw.len() <= RAW_REPLAY_MAX_BYTES && raw.len() > RAW_REPLAY_MAX_BYTES - 64u64
+        assert raw.starts_with("\x1b[38;2;9;8;7mline-") && raw.ends_with("line-3999é\x1b[0m\r\n")
+        // Without its start the history no longer gives the screen, so a client gets that drawn afresh, in color.
+        let drawn = replay_of(hub)
+        assert drawn != raw && drawn.contains("38;2;9;8;7") && drawn.contains("line-3999é")
+
+        // One chunk over the limit, with no line break to start at: the cut moves off the middle of a character.
+        feed_bytes(mut hub, std.bytes.of_str("${"é".repeat(RAW_REPLAY_MAX_BYTES)}x"))
+        let long = std.text.from_utf8_slice(raw_of(hub).view_of())?
+        assert long.len() == RAW_REPLAY_MAX_BYTES - 1u64 && long.starts_with("é") && long.ends_with("éx")
+    }
+}
+
+test "output that a client would act on again is not replayed raw" {
+    provide { std.sys.Host } {
+        // Queries for the cursor, device, mode, version, keyboard, size, color and a capability; a clipboard write; a bell.
+        for acted_on in ["\x1b[6n", "\x1b[>c", "\x1b[?2026$$p", "\x1b[>0q", "\x1b[?u", "\x1b[14t", "\x1b]11;?\x1b\\", "\x1bP+q544e\x1b\\", "\x1b]52;c;aGk=\x07", "\x07"] {
+            let hub = fed_hub()?
+            feed_bytes(mut hub, std.bytes.of_str("\x1b[38;2;1;2;3mhi\x1b[0m${acted_on}"))
+            let sent = replay_of(hub)
+            assert !sent.contains(acted_on) && sent.contains("38;2;1;2;3") && sent.contains("hi")
+        }
+        // A title, prompt mark, link, cursor shape and key mode are only state, and a sequence cut short goes on live.
+        for drawn in ["\x1b]0;title\x07$$ ", "\x1b]133;A\x1b\\$$ ", "\x1b]8;;http://x\x1b\\x\x1b]8;;\x1b\\", "\x1b[2 q\x1b[>1u", "\x1b[!p", "a\x1b", "a\x1b[3", "a\x1b]0;ti"] {
+            let hub = fed_hub()?
+            feed_bytes(mut hub, std.bytes.of_str(drawn))
+            assert replay_of(hub) == drawn
+        }
+    }
+}
+
+test "a resize replays the screen as it is at the new size" {
+    provide { std.sys.Host } {
+        let hub = fed_hub()?
+        feed_bytes(mut hub, b"\x1b[1;70Hright\x1b[2;1Hleft")
+        let .Some(entry) = hub.sessions.remove("t") else { fail std.NotFound {} }
+        resize_entry(mut entry, pty_win_size(10u64, 40u64))
+        hub.sessions.insert("t", move entry)
+        let client = vt.Terminal.new(10u64, 40u64)
+        client.feed_str(replay_of(hub))
+        assert hub.screen_plain("t") == .Some(vt.format_terminal_plain(client, 0u64))
+    }
+}
+
+test "clear empties the raw replay with the screen and keeps the program's modes" {
+    provide { std.sys.Host } {
+        let hub = fed_hub()?
+        feed_bytes(mut hub, b"\x1b[?2004hsecret")
+        assert hub.clear("t")
+        assert raw_of(hub).is_empty() && !(hub.screen_plain("t") ?? "").contains("secret")
+        feed_bytes(mut hub, b"after")
+        assert raw_of(hub).view_of() == b"after"
+        let sent = replay_of(hub)
+        assert !sent.contains("secret") && sent.contains("after") && sent.contains("\x1b[?2004h")
+    }
+}
+
+test "a redrawn replay restores the alternate screen and the input modes" {
+    provide { std.sys.Host } {
+        let hub = fed_hub()?
+        feed_bytes(mut hub, b"$ vim\r\n\x1b[?1049h\x1b[?1h\x1b=\x1b[?2004h\x1b[?1004h\x1b[?1002h\x1b[?1006h\x1b[>5u\x1b[4h\x1b[2;3Hediting\x07")
+        let client = vt.Terminal.new(24u64, 80u64)
+        let sent = replay_of(hub)
+        assert !sent.contains("\x07")
+        client.feed_str(sent)
+        assert hub.sessions.get_view("t") is .Some(e) && client.modes() == e.term.modes() && client.kitty_flags() == e.term.kitty_flags()
+        assert client.is_alt_screen() && hub.screen_plain("t") == .Some(vt.format_terminal_plain(client, 0u64))
+    }
+}
+
+test "has_sessions tells whether there is anything to pump" {
+    provide { std.sys.Host } {
+        assert !TerminalHubState.new()?.has_sessions() && fed_hub()?.has_sessions()
+    }
+}
+
+test "terminals tell programs they have color and UTF-8, and drop NO_COLOR" {
+    let bare = interactive_pty_env_pairs(["NO_COLOR=1", "TERM=dumb", "HOME=/h", "SECRET=x"], [])
+    assert bare.contains(("TERM", "xterm-256color")) && bare.contains(("COLORTERM", "truecolor")) && bare.contains(("LANG", "C.UTF-8"))
+    assert bare.contains(("HOME", "/h")) && !bare.any({ p => p.0 == "NO_COLOR" || p.0 == "SECRET" })
+    assert interactive_pty_env_pairs(["LANG=de_DE.UTF-8"], []).contains(("LANG", "de_DE.UTF-8"))
+}

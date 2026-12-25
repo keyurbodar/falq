@@ -38,8 +38,8 @@ pub fn run_live_pty(
                 break
             }
         } else {
-            let chunk = std.text.from_utf8_slice(buf.view_of()) ?? ""
-            term.feed_str(chunk)
+            // A read can end inside a character, which the terminal joins up.
+            term.feed(buf.view_of())
         }
         reads += 1u64
     }

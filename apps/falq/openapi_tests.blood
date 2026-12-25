@@ -30,6 +30,16 @@ test "the OpenAPI document is JSON with routes of every contract and of the edge
         ("get", "/api/v1/bootstrap"),
         ("get", "/api/v1/workspace/file"),
         ("put", "/api/v1/workspace/file"),
+        ("get", "/api/v1/threads/{id}/queue"),
+        ("post", "/api/v1/threads/{id}/queue"),
+        ("patch", "/api/v1/threads/{id}/queue/{queue_id}"),
+        ("delete", "/api/v1/threads/{id}/queue/{queue_id}"),
+        ("post", "/api/v1/threads/{id}/queue/{queue_id}/promote"),
+        ("get", "/api/v1/threads/{id}/btw"),
+        ("post", "/api/v1/threads/{id}/btw"),
+        ("delete", "/api/v1/threads/{id}/btw/{topic_id}"),
+        ("get", "/api/v1/threads/{id}/side-chats"),
+        ("get", "/api/v1/threads/{id}/context"),
         ("get", "/api/v1/health"),
         ("get", "/api/v1/stats"),
     ] {
@@ -57,6 +67,6 @@ test "the reply is the document as JSON that a client may keep for a minute" {
     let resp = openapi_response()
     assert resp.status == 200u16
     assert resp.content_type == "application/json; charset=utf-8"
-    assert resp.header("Cache-Control") == .Some("public, max-age=60")
+    assert resp.header("Cache-Control") == .Some("private, max-age=60")
     assert resp.body is .Text(text) && text == build_openapi_json()
 }

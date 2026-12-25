@@ -218,7 +218,7 @@ test "app routes give the page without a token, while the API keeps its own answ
             assert srv.get("/api/v1/health").json<str>()? == "healthy"
             assert srv.get("/api/v1/threads").status == 401u16
             assert srv.call(http.TestReq.get("/api/v1/threads").bearer(EDGE_KEY)).status == 200u16
-            for path in ["/api/v1/nothing", "/%61pi/v1/nothing", "/api", "/ws", "/ws/nothing", "/metrics"] {
+            for path in ["/api/v1/nothing", "/%61pi/v1/nothing", "/api", "/ws", "/ws/nothing", "/metrics", "/openapi.json"] {
                 assert srv.get(path).status == 401u16
             }
             assert srv.call(http.TestReq.post("/threads/123")).status == 401u16

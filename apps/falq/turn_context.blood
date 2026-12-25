@@ -1,0 +1,149 @@
+/// What the model is given on a thread besides the prompt of a turn. Turns, side questions and the context breakdown all
+/// build it here: a side question only reads the thread's prompt cache when both send the same bytes.
+namespace falq
+
+/// What the store holds about a thread's past.
+priv struct ThreadPast {
+    /// Stands for the events before `events`.
+    pub compaction: Option<store.ThreadCompaction>
+    pub events: Vec<store.EventRow>
+    pub core_blocks: Vec<store.CoreMemoryBlock>
+}
+
+priv fn load_thread_past(fx: FalqRuntime, id: str) -> ThreadPast needs { std.sys.Fs } {
+    // The two reads the reader pool has no query for share one short visit to the writer.
+    let (compaction, core_blocks) = std.sync.Shared.with_mutex<store.Store, (Option<store.ThreadCompaction>, Vec<store.CoreMemoryBlock>)>(fx.db) { mut s =>
+        (s.latest_compaction(id) ?? .None, s.list_core_memory() ?? [])
+    }
+    let events = load_events(fx, id, if compaction is .Some(c) { c.through_seq } else { 0i64 })
+    ThreadPast { compaction: compaction, events: events, core_blocks: core_blocks }
+}
+
+priv fn past_messages(p: ThreadPast) -> Vec<agent.Message> {
+    let out: Vec<agent.Message> = Vec.with_capacity(p.events.len() + 1u64)
+    if p.compaction is .Some(c) && !c.summary_text.is_empty() {
+        out.push(agent.Message {
+            role: "system",
+            content: "[Prior Conversation Summary]\n${c.summary_text}",
+        })
+    }
+    for ev in p.events {
+        out.push(agent.Message { role: ev.author.clone(), content: ev.text.clone() })
+    }
+    out
+}
+
+/// Where the built-in agent works and as what.
+priv struct PromptScope {
+    pub cwd: str
+    /// Set when it works in a git worktree.
+    pub work_root: str
+    pub brief: str
+    pub is_subagent: bool = false
+}
+
+/// The part of a request that stays the same from turn to turn.
+priv struct NativePrompt {
+    pub system_prompt: str
+    /// These two are in `system_prompt` as they are here.
+    pub skills_index: str
+    pub core_memory: str
+    /// The tools a turn starts with.
+    pub tools: agent.ToolSpecFilter
+}
+
+priv fn native_prompt(fx: FalqRuntime, at: PromptScope, active: ActivePlugins, core_blocks: Vec<store.CoreMemoryBlock>) -> NativePrompt needs { std.sys.Fs, std.sys.Clock, agent.McpTools } {
+    let discovered = discover_prompt(fx.discovery_cache, at.cwd, fx.home_dir)
+    let worktree_block = if at.work_root.is_empty() { "" } else { "\n\nYou work in ${at.work_root}, a git worktree on a branch of its own. Relative paths resolve there." }
+    let skills_index = turn_skills_index(fx, at.cwd, active, discovered.skills_index)
+    let skills_block = if skills_index.is_empty() { "" } else { "\n\n${skills_index}" }
+    let tools = agent.ToolSpecFilter {
+        has_mcp: has_mcp_servers(fx),
+        is_subagent: at.is_subagent,
+        interactive: fx.current_config().agent.approval_mode != "never",
+        has_skills: !skills_index.is_empty(),
+        disabled_tools: active.disabled_tools(),
+        lean_core: true,
+    }
+    let core_memory = store.render_core_memory_prompt(core_blocks.view_of())
+    NativePrompt {
+        system_prompt: "${role_prompt(tools)}${discovered.instructions}${skills_block}${worktree_block}${core_memory}${store.render_thread_brief_prompt(at.brief)}",
+        skills_index: skills_index,
+        core_memory: core_memory,
+        tools: tools,
+    }
+}
+
+/// What the next turn of a thread would start from. Reading it changes nothing.
+priv struct ThreadView {
+    pub machine_id: str
+    pub is_remote: bool
+    /// Where skills are looked up; empty for a path on another machine.
+    pub skills_cwd: str
+    pub work_root: str
+    pub active: ActivePlugins
+    pub prompt: NativePrompt
+    pub messages: Vec<agent.Message>
+}
+
+priv fn view_thread(fx: FalqRuntime, t: store.ThreadRow) -> ThreadView needs { std.sys.Fs, std.sys.Clock, agent.McpTools } {
+    let is_remote = !t.machine_id.is_empty() && t.machine_id != "local"
+    // A turn would create a missing worktree; only one that is there can be read.
+    let work_root = if is_remote { "" } else { existing_worktree(t.cwd) }
+    let cwd = if work_root.is_empty() { t.cwd.clone() } else { work_root.clone() }
+    let active = active_plugins(fx, if is_remote { "" } else { t.cwd })
+    let past = load_thread_past(fx, t.id)
+    ThreadView {
+        machine_id: if is_remote { t.machine_id.clone() } else { "local" },
+        is_remote: is_remote,
+        skills_cwd: if is_remote { "" } else { cwd.clone() },
+        work_root: work_root.clone(),
+        prompt: native_prompt(fx, PromptScope { cwd: cwd, work_root: work_root, brief: t.brief.clone() }, active, past.core_blocks),
+        active: active,
+        messages: past_messages(past),
+    }
+}
+
+/// The tools a turn that starts with `tools` offers, in the order of the request.
+priv fn offered_tool_specs(active: ActivePlugins, tools: agent.ToolSpecFilter) -> Vec<agent.ToolSpec> needs { agent.McpTools } {
+    let loaded = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex<Vec<str>>(move loaded)
+    provide { NamedMcpTools, TurnLoadout(tools, loaded) } {
+        provide { TurnToolSpecs(active) } {
+            let out = agent.ExtraToolSpecs.filter_builtin(agent.builtin_tool_specs())
+            out.append_move(agent.McpTools.direct_tools())
+            out.append_move(agent.ExtraToolSpecs.specs())
+            out
+        }
+    }
+}
+
+/// Assumed for a model whose provider does not say.
+priv const DEFAULT_CONTEXT_WINDOW: u64 = 128_000u64
+
+priv fn context_window_of(fx: FalqRuntime, model: str) -> u64 {
+    let routed = route_model(fx.current_config(), model)
+    let known = std.sync.Shared.with_mutex<ModelCatalogCache, Vec<agent.CatalogModel>>(fx.model_cache) { mut mc => mc.catalog.merged() }
+    for m in known {
+        if m.context_length > 0u64 && (m.id == model || m.id == routed) { return m.context_length }
+    }
+    DEFAULT_CONTEXT_WINDOW
+}
+
+/// Where the context window of `t` goes, as the built-in agent would fill it.
+priv fn inspect_thread(fx: FalqRuntime, t: store.ThreadRow) -> agent.ContextBreakdown needs { std.sys.Fs, std.sys.Clock, agent.McpTools } {
+    let view = view_thread(fx, t)
+    let model = if t.model.is_empty() { fx.current_config().agent.default_model } else { t.model.clone() }
+    let used = std.sync.Shared.with_mutex<store.Store, store.UsageSummary>(fx.db) { mut s => s.usage_summary(t.id) ?? no_usage() }
+    agent.inspect_context(agent.ContextInspectInput {
+        context_window: context_window_of(fx, model),
+        model: model,
+        tools: offered_tool_specs(view.active, view.prompt.tools),
+        system_prompt: view.prompt.system_prompt.clone(),
+        skills_prompt: view.prompt.skills_index.clone(),
+        core_memory_prompt: view.prompt.core_memory.clone(),
+        history: view.messages.clone(),
+        total_input_tokens: std.num.max(used.input_tokens, 0i64).to_u64(),
+        total_cached_input_tokens: std.num.max(used.cache_read_tokens, 0i64).to_u64(),
+    })
+}

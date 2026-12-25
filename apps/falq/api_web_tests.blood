@@ -11,9 +11,9 @@ priv fn save_project(db: std.sync.Shared<std.sync.Mutex<store.Store>>, id: str, 
     }?
 }
 
-priv fn save_thread(db: std.sync.Shared<std.sync.Mutex<store.Store>>, id: str, cwd: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+priv fn save_thread(db: std.sync.Shared<std.sync.Mutex<store.Store>>, id: str, cwd: str, name: str = "") needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db) { mut s =>
-        try s.upsert_thread(store.ThreadRow { id: id.clone(), title: "Thread ${id}", cwd: cwd.clone(), model: "", harness: "adk", machine_id: "local", interaction_mode: "default", runtime_mode: "auto", status: "idle", brief: "", provider_session_ids_json: "{}", created_at: 1i64, updated_at: 1i64 })
+        try s.upsert_thread(store.ThreadRow { id: id.clone(), title: if name.is_empty() { "Thread ${id}" } else { name.clone() }, cwd: cwd.clone(), model: "", harness: "adk", machine_id: "local", interaction_mode: "default", runtime_mode: "auto", status: "idle", brief: "", provider_session_ids_json: "{}", created_at: 1i64, updated_at: 1i64 })
     }?
 }
 
@@ -828,6 +828,248 @@ test "a subscription to only what is new misses nothing, however much history wa
                 let answer = rpc_call(mut peer, 1u64, jsonrpc.parse_request_view(text)?, .Some(.Int(1i64)), port, f.hub)?
                 assert answer.then[0].event == first && (answer.then.len() == 1u64) == recovered
                 assert answer.then[answer.then.len() - 1u64].data == "{\"offset\":5000,\"recovered\":${recovered}}"
+            }
+        }
+    }
+}
+
+/// The frames of `event` that the followers of thread `id`, or of `app:events` when it is empty, got so far.
+priv fn frames_of(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>, id: str, event: str) -> Vec<agent.LiveFrame> {
+    let topic = if id.is_empty() { agent.APP_EVENTS_TOPIC.clone() } else { agent.thread_topic(id) }
+    let all = std.sync.Shared.with_mutex<agent.EventHubState, Vec<agent.LiveFrame>>(hub) { mut h => h.catch_up(topic, 0u64, "").frames }
+    [f.clone() for f in all if f.event == event]
+}
+
+priv fn title_meta(db: std.sync.Shared<std.sync.Mutex<store.Store>>, id: str) -> store.ThreadTitleMeta needs { std.sys.Fs } fails { bsqlite.Error, std.NotFound } {
+    let found = std.sync.Shared.with_mutex<store.Store, Result<Option<store.ThreadTitleMeta>, bsqlite.Error>>(db) { mut s => try s.get_thread_title_meta(id) }?
+    let .Some(meta) = found else { fail std.NotFound {} }
+    meta
+}
+
+priv fn events_of(db: std.sync.Shared<std.sync.Mutex<store.Store>>, id: str) -> Vec<store.EventRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.sync.Shared.with_mutex<store.Store, Result<Vec<store.EventRow>, bsqlite.Error>>(db) { mut s => try s.list_events(id, 100i64) }?
+}
+
+/// Runs a turn of thread `t` to its end.
+priv fn send_sync(srv: http.TestServer, op: str, prompt: str) -> u16 needs { http.Exchange } {
+    srv.call(http.TestReq.post("/api/v1/threads/t/send").json(SendRequest { prompt: prompt.clone(), op_id: op.clone(), sync: true }).bearer(EDGE_KEY)).status
+}
+
+test "a thread is named by its first real prompt, renamed when the topic moves, and never again once a person named it" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.cell),
+            FalqCombinedApp, FalqEdge, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+        } {
+            let srv = http.TestServer.new()?
+            save_thread(f.db, "t", "/repo", "New Thread")?
+            assert send_sync(srv, "o1", "hi") == 200u16
+            assert title_meta(f.db, "t")?.title == "New Thread" && frames_of(f.hub, "", "thread_updated").is_empty()
+
+            assert send_sync(srv, "o2", "Fix the login redirect loop in the auth middleware") == 200u16
+            let named = title_meta(f.db, "t")?
+            assert named.title != "New Thread" && !named.title.is_empty() && !named.sidebar_title.is_empty() && named.title_source == "auto"
+            for id in ["", "t"] {
+                let sent = frames_of(f.hub, id, "thread_updated")
+                assert sent.len() == 1u64
+                let e = std.json.decode<ThreadTitledEvent>(sent[0].data)?
+                assert e.thread_id == "t" && e.title == named.title && e.sidebar_title == named.sidebar_title && e.title_source == "auto" && e.thread.title == named.title
+            }
+
+            assert send_sync(srv, "o3", "Write a Postgres migration that partitions the invoices table by month") == 200u16
+            let moved = title_meta(f.db, "t")?
+            assert moved.title != named.title && moved.title_source == "auto"
+
+            assert srv.call(http.TestReq.patch("/api/v1/threads/t").json(ThreadPatchRequest { title: .Some("Mine") }).bearer(EDGE_KEY)).status == 200u16
+            assert send_sync(srv, "o4", "Design a dark mode palette for the settings screen") == 200u16
+            let kept = title_meta(f.db, "t")?
+            assert kept.title == "Mine" && kept.title_source == "user"
+            assert frames_of(f.hub, "t", "thread_updated").len() == 2u64
+        }
+    }
+}
+
+test "the queue of a thread is listed, edited, reordered, deleted and promoted, and says so on both topics" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.cell),
+            FalqCombinedApp, FalqEdge, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+        } {
+            let srv = http.TestServer.new()?
+            save_thread(f.db, "t", "/repo")?
+            let path = "/api/v1/threads/t/queue"
+            let ids: Vec<str> = []
+            for text in ["one", "two", "three"] {
+                ids.push(srv.call(http.TestReq.post(path).json(EnqueueRequest { content: text.clone() }).bearer(EDGE_KEY)).json<store.QueuedMessageRow>()?.id.clone())
+            }
+            let listed = srv.call(http.TestReq.get(path).bearer(EDGE_KEY)).json<QueueReply>()?.items
+            assert [q.content.clone() for q in listed] == ["one", "two", "three"]
+            assert [q.id.clone() for q in listed] == ids
+
+            let edited = srv.call(http.TestReq.patch("${path}/${ids[1]}").json(QueuePatchRequest { content: .Some("two!") }).bearer(EDGE_KEY)).json<QueueReply>()?.items
+            assert [q.content.clone() for q in edited] == ["one", "two!", "three"]
+            let first = srv.call(http.TestReq.patch("${path}/${ids[2]}").json(QueuePatchRequest { before_id: .Some(ids[0].clone()) }).bearer(EDGE_KEY)).json<QueueReply>()?.items
+            assert [q.content.clone() for q in first] == ["three", "one", "two!"]
+            let last = srv.call(http.TestReq.patch("${path}/${ids[2]}").json(QueuePatchRequest { reorder: true }).bearer(EDGE_KEY)).json<QueueReply>()?.items
+            assert [q.content.clone() for q in last] == ["one", "two!", "three"]
+
+            assert srv.call(http.TestReq.delete("${path}/${ids[0]}").bearer(EDGE_KEY)).json<OkReply>()?.ok
+            assert !srv.call(http.TestReq.delete("${path}/${ids[0]}").bearer(EDGE_KEY)).json<OkReply>()?.ok
+
+            // Nothing runs, so the promoted one becomes a turn.
+            let promoted = srv.call(http.TestReq.post("${path}/${ids[2]}/promote").bearer(EDGE_KEY)).json<PromoteReply>()?
+            assert promoted.ok && promoted.mode == "started" && promoted.item is .Some(item) && item.content == "three"
+            assert !srv.call(http.TestReq.post("${path}/${ids[2]}/promote").bearer(EDGE_KEY)).json<PromoteReply>()?.ok
+            let left = srv.call(http.TestReq.get(path).bearer(EDGE_KEY)).json<QueueReply>()?.items
+            assert [q.content.clone() for q in left] == ["two!"]
+
+            for id in ["", "t"] {
+                let sent = frames_of(f.hub, id, "queue_updated")
+                // Three added, three patched, one deleted, one promoted.
+                assert sent.len() == 8u64
+                let e = std.json.decode<QueueUpdatedEvent>(sent[7].data)?
+                assert e.thread_id == "t" && e.items == left
+            }
+
+            for (bad, status) in [("{\"content\":\"  \"}", 400u16), ("{\"content\":\"x\",\"attachments_json\":\"{}\"}", 400u16), ("{\"content\":\"x\",\"runtime_mode\":\"y\"}", 400u16)] {
+                assert srv.call(http.TestReq.post(path).body_json(bad).bearer(EDGE_KEY)).status == status
+            }
+            assert srv.call(http.TestReq.patch("${path}/nope").body_json("{}").bearer(EDGE_KEY)).status == 404u16
+            assert srv.call(http.TestReq.get("/api/v1/threads/nope/queue").bearer(EDGE_KEY)).status == 404u16
+        }
+    }
+}
+
+test "/btw answers and keeps a side question without touching the thread, and a side chat is listed under its parent" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.cell),
+            FalqCombinedApp, FalqEdge, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+        } {
+            let srv = http.TestServer.new()?
+            save_thread(f.db, "t", "/repo")?
+            save_thread(f.db, "other", "/repo")?
+            assert send_sync(srv, "o1", "hello") == 200u16
+            let before = events_of(f.db, "t")?
+            assert before.len() == 2u64
+
+            let path = "/api/v1/threads/t/btw"
+            let first = srv.call(http.TestReq.post(path).json(BtwRequest { question: "What did I say?" }).bearer(EDGE_KEY)).json<BtwReply>()?
+            assert first.ok && first.result.status == "complete" && first.result.answer == "mock-turn-reply"
+            let second = srv.call(http.TestReq.post(path).json(BtwRequest { question: "And then?", topic_id: first.topic_id.clone() }).bearer(EDGE_KEY)).json<BtwReply>()?
+            assert second.ok && second.topic_id == first.topic_id && second.turn_id != first.turn_id
+            assert events_of(f.db, "t")? == before
+
+            let deltas = frames_of(f.hub, "t", "btw_delta")
+            let dones = frames_of(f.hub, "t", "btw_done")
+            assert deltas.len() == 2u64 && dones.len() == 2u64
+            let delta = std.json.decode<BtwDeltaEvent>(deltas[0].data)?
+            assert delta.turn_id == first.turn_id && delta.topic_id == first.topic_id && delta.delta == "mock-turn-reply"
+            let done = std.json.decode<BtwDoneEvent>(dones[0].data)?
+            assert done.r#type == "btw_done" && done.turn_id == first.turn_id && done.status == "complete" && done.answer == "mock-turn-reply"
+
+            let kept = srv.call(http.TestReq.get(path).bearer(EDGE_KEY)).json<BtwTopicsReply>()?.topics
+            assert kept.len() == 1u64 && kept[0].topic.id == first.topic_id && !kept[0].topic.title.is_empty()
+            assert [q.question.clone() for q in kept[0].turns] == ["What did I say?", "And then?"]
+            assert kept[0].turns[1].answer == "mock-turn-reply" && kept[0].turns[1].status == "complete"
+
+            assert srv.call(http.TestReq.post(path).json(BtwRequest { question: " " }).bearer(EDGE_KEY)).status == 400u16
+            assert srv.call(http.TestReq.post("/api/v1/threads/nope/btw").json(BtwRequest { question: "x" }).bearer(EDGE_KEY)).status == 404u16
+            // Another thread can neither go on with the topic nor delete it.
+            assert srv.call(http.TestReq.post("/api/v1/threads/other/btw").json(BtwRequest { question: "x", topic_id: first.topic_id.clone() }).bearer(EDGE_KEY)).status == 409u16
+            assert !srv.call(http.TestReq.delete("/api/v1/threads/other/btw/${first.topic_id}").bearer(EDGE_KEY)).json<BtwDeleteReply>()?.ok
+
+            let gone = srv.call(http.TestReq.delete("${path}/${first.topic_id}").bearer(EDGE_KEY)).json<BtwDeleteReply>()?
+            assert gone.ok && gone.deleted && !gone.cancelled
+            assert srv.call(http.TestReq.get(path).bearer(EDGE_KEY)).json<BtwTopicsReply>()?.topics.is_empty()
+
+            for (id, aside) in [("plain", false), ("aside", true)] {
+                assert srv.call(http.TestReq.post("/api/v1/threads/t/fork").json(ForkRequest { new_id: id.clone(), side_chat: aside }).bearer(EDGE_KEY)).json<ForkReply>()?.ok
+            }
+            let links = srv.call(http.TestReq.get("/api/v1/threads/t/side-chats").bearer(EDGE_KEY)).json<SideChatsReply>()?.items
+            assert links.len() == 1u64 && links[0].thread_id == "aside" && links[0].parent_thread_id == "t" && links[0].is_side_chat
+        }
+    }
+}
+
+test "/context splits the thread's tokens into buckets that add up" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.cell),
+            FalqCombinedApp, FalqEdge, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+        } {
+            let srv = http.TestServer.new()?
+            save_thread(f.db, "t", "/repo")?
+            assert send_sync(srv, "o1", "hello") == 200u16
+            let reply = srv.call(http.TestReq.get("/api/v1/threads/t/context").bearer(EDGE_KEY))
+            assert reply.status == 200u16
+            let .Some(b) = reply.json<ContextReply>()?.breakdown else { fail std.NotFound {} }
+            assert b.system_prompt_tokens > 0u64 && b.tool_schemas_tokens > 0u64 && b.history_tokens > 0u64
+            let sum = b.system_prompt_tokens + b.tool_schemas_tokens + b.skills_tokens + b.core_memory_tokens + b.history_tokens + b.tool_outputs_tokens + b.images_tokens
+            assert b.total_tokens == sum && b.buckets.len() == 7u64
+            assert b.context_window > 0u64 && b.headroom_to_shake == b.shake_threshold_tokens - b.total_tokens
+            assert b.cache_hit_pct >= 0.0 && b.cache_hit_pct <= 100.0
+            assert srv.call(http.TestReq.get("/api/v1/threads/nope/context").bearer(EDGE_KEY)).status == 404u16
+        }
+    }
+}
+
+test "GET /openapi.json answers the document with every route through the edge" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.cell),
+            FalqCombinedApp, FalqEdge, WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+        } {
+            let srv = http.TestServer.new()?
+            assert srv.get("/openapi.json").status == 401u16
+            let reply = srv.call(http.TestReq.get("/openapi.json").bearer(EDGE_KEY))
+            assert reply.status == 200u16
+            let paths = reply.json<std.json.Value>()?.get("paths")?
+            for ep in all_api_endpoints() {
+                assert paths.get(ep.path)?.is_object()
+            }
+            for path in ["/api/v1/threads/{id}/queue", "/api/v1/threads/{id}/btw", "/api/v1/threads/{id}/context"] {
+                assert paths.get(path)?.is_object()
             }
         }
     }

@@ -155,7 +155,7 @@ priv fn turn_worker_task(
 priv fn memory_worker_task(
     lane: std.sync.Channel<MemoryJob>,
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
-) needs { std.sys.Fs, agent.Embedder, agent.Llm } {
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, agent.Embedder, agent.Llm } {
     let fx = FalqRuntime.from_cell(cell)
     let db = fx.db.share()
     let vc = fx.vec_cache.share()
@@ -193,7 +193,7 @@ priv fn stop_on_signal(
     port: WsPort,
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
     routine_stop: std.sync.WaitFlag,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Process } fails { std.sys.IoError } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process } fails { std.sys.IoError } {
     provide { std.sys.Signals.Live } {
         let signals = std.sys.Signals.open([.Term, .Int])?
         defer { signals.close() ?? () }
@@ -201,6 +201,7 @@ priv fn stop_on_signal(
             if std.sys.Signals.wait(signals, .Some(1_000_000_000u64))? is .Some(_) {
                 let fx = FalqRuntime.from_cell(cell)
                 fx.turns.stop()
+                stop_side_questions(fx)
                 FalqRuntime.close(move fx)
                 routine_stop.notify_all()
                 stop_turns(hub)
@@ -728,6 +729,7 @@ priv fn run_falq(
                     }
                 }
                 fx.turns.stop()
+                stop_side_questions(fx)
                 mem_lane.close()
                 routine_stop.notify_all()
                 std.sync.Shared.with<std.sync.Atomic<bool>, ()>(watch_stop, { a => a.store(true, std.sync.Ordering.Release) })

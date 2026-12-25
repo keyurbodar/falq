@@ -4,11 +4,11 @@ import { describe, expect, it } from "@effect/vitest";
 
 import {
   isHostCredentialRefusal,
-  mapManagedRelayError,
   mapRemoteDpopEnvironmentError,
   mapRemoteEnvironmentError,
 } from "./errors.ts";
-import { ManagedRelayRequestFailedError } from "../relay/managedRelay.ts";
+import { ManagedRelayRequestFailedError } from "../relay/managedRelayClient.ts";
+import { mapManagedRelayError } from "../relay/relayConnectionErrors.ts";
 
 describe("mapManagedRelayError", () => {
   it("retries a tunnel that is still being set up, and blocks other refusals", () => {

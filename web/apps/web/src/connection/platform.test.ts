@@ -19,10 +19,9 @@ import {
   canReuseCachedPlatformRegistration,
   isRejectedSecondaryBootstrap,
   nextRejectedSecondaryBootstrap,
-  prepareDesktopSshEnvironment,
-  provisionDesktopSshEnvironment,
   secondaryRegistrationsToRetainAfterTopologyRead,
 } from "./platform.ts";
+import { prepareDesktopSshEnvironment, provisionDesktopSshEnvironment } from "./desktopRemote.ts";
 import { APP_VERSION } from "../branding.ts";
 
 const TARGET: DesktopSshEnvironmentTarget = {

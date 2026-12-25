@@ -1,15 +1,15 @@
-import { DpopProof, ManagedRelay } from "@t3tools/client-runtime/relay";
-import { RelayWebClientId } from "@t3tools/contracts/relay";
+import { ManagedRelay } from "@t3tools/client-runtime/connection";
+import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
-import { loadOrCreateProofKey } from "./dpop";
-
-const layerRelayDpopSigner = DpopProof.layerSigner({
+const layerRelayDpopSigner = ManagedRelay.layerDpopSigner({
   keyStore: "indexed-db",
-  loadOrCreateKey: loadOrCreateProofKey(),
+  loadOrCreateKey: Effect.tryPromise(() => import("./dpopKey")).pipe(
+    Effect.flatMap(({ loadOrCreateProofKey }) => loadOrCreateProofKey()),
+  ),
 });
 
 export const layer = (relayUrl: string) =>
-  ManagedRelay.layer({ relayUrl, clientId: RelayWebClientId }).pipe(
+  ManagedRelay.layer({ relayUrl, clientId: "t3-web" }).pipe(
     Layer.provideMerge(layerRelayDpopSigner),
   );

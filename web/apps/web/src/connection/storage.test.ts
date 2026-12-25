@@ -2,7 +2,7 @@ import {
   ConnectionTransientError,
   PrimaryConnectionTarget,
 } from "@t3tools/client-runtime/connection";
-import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { ConnectionCatalogDocument, Persistence } from "@t3tools/client-runtime/platform";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -89,58 +89,118 @@ describe("ConnectionStorage.makeCatalogStore", () => {
   );
 });
 
-describe("IndexedDB connection recovery", () => {
-  it.effect("reopens after a forced close and finalizes the current connection", () =>
+const makeLocalStorage = (entries: ReadonlyArray<readonly [string, string]> = []): Storage => {
+  const values = new Map(entries);
+  return {
+    get length() {
+      return values.size;
+    },
+    key: (index) => [...values.keys()][index] ?? null,
+    getItem: (key) => values.get(key) ?? null,
+    setItem: (key, value) => {
+      values.set(key, value);
+    },
+    removeItem: (key) => {
+      values.delete(key);
+    },
+    clear: () => {
+      values.clear();
+    },
+  };
+};
+
+const CATALOG_KEY = "t3code:connection-catalog";
+
+/** Just enough of an IndexedDB that holds one version 5 catalog. */
+const legacyIndexedDb = (raw: string) => {
+  const answer = (result: unknown) => {
+    const request = Object.assign(new EventTarget(), { result, error: null });
+    queueMicrotask(() => request.dispatchEvent(new Event("success")));
+    return request;
+  };
+  const database = {
+    close: vi.fn(),
+    objectStoreNames: { contains: (name: string) => name === "catalog" },
+    transaction: () => ({ objectStore: () => ({ get: () => answer(raw) }) }),
+  };
+  return {
+    database,
+    indexedDB: {
+      databases: async () => [{ name: "t3code:connection-runtime", version: 5 }],
+      open: vi.fn(() => answer(database)),
+    },
+  };
+};
+
+const listDisabled = Effect.gen(function* () {
+  return yield* (yield* Persistence.ConnectionTargetStore).listDisabled;
+}).pipe(Effect.provide(ConnectionStorage.layer));
+
+describe("browser connection catalog", () => {
+  const environmentId = EnvironmentId.make("saved");
+  const savedCatalog = encodeCatalog({ ...emptyCatalog, disabledEnvironmentIds: [environmentId] });
+
+  it.effect("starts from localStorage without touching IndexedDB", () =>
     Effect.gen(function* () {
-      vi.stubGlobal("window", {});
-      const makeDatabase = () =>
-        Object.assign(new EventTarget(), {
-          close: vi.fn(),
-          transaction: () => ({
-            objectStore: () => ({
-              get: () => {
-                const request = Object.assign(new EventTarget(), {
-                  result: undefined,
-                  error: null,
-                });
-                queueMicrotask(() => request.dispatchEvent(new Event("success")));
-                return request;
-              },
-            }),
-          }),
-        }) as unknown as IDBDatabase;
-      const first = makeDatabase();
-      const second = makeDatabase();
-      const databases = [first, second];
-      let openCount = 0;
-      const open = vi.fn(() => {
-        const request = Object.assign(new EventTarget(), {
-          result: databases[openCount++],
-          error: null,
-        });
-        queueMicrotask(() => request.dispatchEvent(new Event("success")));
-        return request;
-      });
-      vi.stubGlobal("indexedDB", { open });
+      const indexedDB = { databases: vi.fn(), open: vi.fn() };
+      vi.stubGlobal("indexedDB", indexedDB);
+      const localStorage = makeLocalStorage([[CATALOG_KEY, savedCatalog]]);
+      vi.stubGlobal("window", Object.assign(new EventTarget(), { localStorage }));
 
       yield* Effect.gen(function* () {
+        const targets = yield* Persistence.ConnectionTargetStore;
+        const registrations = yield* Persistence.ConnectionRegistrationStore;
         const cache = yield* Persistence.EnvironmentCacheStore;
-        const environmentId = EnvironmentId.make("env");
-        const threadId = ThreadId.make("thread");
-        expect(Option.isNone(yield* cache.loadThread(environmentId, threadId))).toBe(true);
-        expect(open).toHaveBeenCalledTimes(1);
-
-        first.dispatchEvent(new Event("close"));
-        const recovered = yield* Effect.all(
-          [cache.loadThread(environmentId, threadId), cache.loadThread(environmentId, threadId)],
-          { concurrency: 2 },
-        );
-        expect(recovered.every(Option.isNone)).toBe(true);
-        expect(open).toHaveBeenCalledTimes(2);
+        expect(yield* targets.listDisabled).toEqual([environmentId]);
+        expect(yield* cache.loadShell(environmentId)).toEqual(Option.none());
+        yield* registrations.setPinned(environmentId, true);
       }).pipe(Effect.provide(ConnectionStorage.layer));
 
-      expect(first.close).not.toHaveBeenCalled();
-      expect(second.close).toHaveBeenCalledOnce();
+      expect(decodeCatalog(localStorage.getItem(CATALOG_KEY)!)).toMatchObject({
+        disabledEnvironmentIds: [environmentId],
+        pinnedEnvironmentIds: [environmentId],
+      });
+      expect(indexedDB.databases).not.toHaveBeenCalled();
+      expect(indexedDB.open).not.toHaveBeenCalled();
+    }),
+  );
+
+  it.effect("moves the catalog out of IndexedDB once", () =>
+    Effect.gen(function* () {
+      const legacy = legacyIndexedDb(savedCatalog);
+      vi.stubGlobal("indexedDB", legacy.indexedDB);
+      const localStorage = makeLocalStorage();
+      vi.stubGlobal("window", Object.assign(new EventTarget(), { localStorage }));
+
+      expect(yield* listDisabled).toEqual([environmentId]);
+      expect(localStorage.getItem(CATALOG_KEY)).toBe(savedCatalog);
+      expect(yield* listDisabled).toEqual([environmentId]);
+      expect(legacy.indexedDB.open).toHaveBeenCalledOnce();
+      expect(legacy.database.close).toHaveBeenCalledOnce();
+    }),
+  );
+
+  it.effect("saves an empty catalog when this browser never had one", () =>
+    Effect.gen(function* () {
+      const indexedDB = { databases: vi.fn(async () => []), open: vi.fn() };
+      vi.stubGlobal("indexedDB", indexedDB);
+      const localStorage = makeLocalStorage();
+      vi.stubGlobal("window", Object.assign(new EventTarget(), { localStorage }));
+
+      expect(yield* listDisabled).toEqual([]);
+      expect(decodeCatalog(localStorage.getItem(CATALOG_KEY)!)).toEqual(emptyCatalog);
+      expect(indexedDB.open).not.toHaveBeenCalled();
+    }),
+  );
+
+  it.effect("starts empty and tries again next time when the old catalog cannot be read", () =>
+    Effect.gen(function* () {
+      vi.stubGlobal("indexedDB", { databases: () => Promise.reject(new Error("blocked")) });
+      const localStorage = makeLocalStorage();
+      vi.stubGlobal("window", Object.assign(new EventTarget(), { localStorage }));
+
+      expect(yield* listDisabled).toEqual([]);
+      expect(localStorage.getItem(CATALOG_KEY)).toBeNull();
     }),
   );
 });
@@ -148,23 +208,7 @@ describe("IndexedDB connection recovery", () => {
 describe("browser GitHub routing permissions", () => {
   it.effect("revokes across runtimes before storage events and resists stale catalog writes", () =>
     Effect.gen(function* () {
-      const values = new Map<string, string>();
-      const localStorage: Storage = {
-        get length() {
-          return values.size;
-        },
-        key: (index) => [...values.keys()][index] ?? null,
-        getItem: (key) => values.get(key) ?? null,
-        setItem: (key, value) => {
-          values.set(key, value);
-        },
-        removeItem: (key) => {
-          values.delete(key);
-        },
-        clear: () => {
-          values.clear();
-        },
-      };
+      const localStorage = makeLocalStorage();
       const firstBrowser = Object.assign(new EventTarget(), { localStorage });
       const secondBrowser = Object.assign(new EventTarget(), { localStorage });
       const first = ConnectionStorage.makeBrowserPullRequestRoutingPermissions(firstBrowser);

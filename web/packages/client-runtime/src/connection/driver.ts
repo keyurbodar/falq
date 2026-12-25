@@ -19,6 +19,7 @@ import type {
 } from "./model.ts";
 import { ConnectionTransientError } from "./model.ts";
 import { isHostCredentialRefusal, mapRemoteEnvironmentError } from "./errors.ts";
+import { loadRemoteRuntime } from "./loadRemoteRuntime.ts";
 import * as ConnectionResolver from "./resolver.ts";
 import {
   connectionRouteId,
@@ -30,7 +31,6 @@ import {
   sendsTokenInClear,
   usableRoutes,
 } from "./routes.ts";
-import { issueRemoteWebSocketTicket } from "../authorization/remote.ts";
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
 import * as RpcSession from "../rpc/session.ts";
 import { fetchRemoteEnvironmentDescriptor } from "../environment/descriptor.ts";
@@ -452,16 +452,20 @@ export const make = Effect.gen(function* () {
   ) =>
     // Direct-header WebSockets skip /api/auth/websocket-ticket on the happy path, so
     // an HTTP 401/403 upgrade rejection surfaces as a generic transport error until probed.
-    issueRemoteWebSocketTicket({
-      httpBaseUrl: prepared.httpBaseUrl,
-      bearerToken,
-      use: "rpc",
-      timeoutMs: ROUTE_CHECK_TIMEOUT_MS,
-    }).pipe(
-      Effect.mapError((error) =>
-        mapRemoteEnvironmentError(
-          error,
-          prepared.target._tag === "SshConnectionTarget" ? "ssh" : "direct",
+    loadRemoteRuntime.pipe(
+      Effect.flatMap(({ RemoteRequests }) =>
+        RemoteRequests.issueRemoteWebSocketTicket({
+          httpBaseUrl: prepared.httpBaseUrl,
+          bearerToken,
+          use: "rpc",
+          timeoutMs: ROUTE_CHECK_TIMEOUT_MS,
+        }).pipe(
+          Effect.mapError((error) =>
+            mapRemoteEnvironmentError(
+              error,
+              prepared.target._tag === "SshConnectionTarget" ? "ssh" : "direct",
+            ),
+          ),
         ),
       ),
       Effect.provideService(HttpClient.HttpClient, httpClient),

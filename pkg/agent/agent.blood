@@ -236,6 +236,16 @@ pub struct TurnRequest {
     pub max_retries: u64 = 6u64
     pub attachments: Vec<Attachment> = []
     pub response_schema_json: str = ""
+    /// One of the `RUNTIME_*` modes; empty means `auto`.
+    pub runtime_mode: str = ""
+    /// Empty leaves it to the model's configuration.
+    pub reasoning_effort: str = ""
+    /// The only tools the turn may call; empty allows every usable one.
+    pub allowed_tools: Vec<str> = []
+    /// Groups tasks that were delegated together.
+    pub cohort_id: str = ""
+    /// When the parent hears about this work: `settled_only` or `always`.
+    pub completion_wake: str = "settled_only"
 }
 
 @derive(Eq, Show)
@@ -430,6 +440,18 @@ priv const TRUNCATED_NUDGE: str = "Previous response hit the output token limit 
 priv const EMPTY_STOP_NUDGE: str = "Previous step produced no output after a tool error. Continue with the next tool call or summarize the result."
 priv const LOOP_NOTICE: str = "<system-notice>Repeated identical tool-call pattern detected; stop repeating the same call and try a different approach, inspect the failure differently, or summarize findings.</system-notice>"
 
+/// Sent once, while the model still has steps left to act on it, so that a turn does not end on a tool call with nothing said.
+priv const STEP_BUDGET_NUDGE: str = "[Step Budget] 2 tool steps remaining. Wrap up tool calls and provide your complete final summary now."
+priv const STEP_BUDGET_NUDGE_STEPS: u64 = 2u64
+/// Turns with fewer steps than this get no nudge.
+priv const STEP_BUDGET_MIN_STEPS: u64 = 4u64
+
+/// Whether exactly the last [[STEP_BUDGET_NUDGE_STEPS]] steps are left after `step`. It depends on the step alone, so a
+/// replay nudges at the same place, and once.
+priv fn is_step_budget_low(step: u64, max_steps: u64) -> bool {
+    max_steps >= STEP_BUDGET_MIN_STEPS && step == max_steps - STEP_BUDGET_NUDGE_STEPS
+}
+
 priv fn user_message(text: str) -> Message {
     Message { role: Role.User.as_str(), content: text.clone() }
 }
@@ -565,6 +587,7 @@ priv struct ToolPhase {
     pub durable_seq: i64
     pub plan_mode: bool
     pub approve_tools: bool
+    pub allowed_tools: Vec<str>
     pub cancelled: bool
     pub diverged: bool
 }
@@ -598,7 +621,7 @@ priv fn run_turn_loop(
     let final_text: str = ""
     let step: u64 = 0u64
     let durable_seq: i64 = 0i64
-    let approve_tools: bool = req.interaction_mode == MODE_APPROVAL_REQUIRED
+    let approve_tools: bool = needs_tool_approval(req.interaction_mode, req.runtime_mode)
     let cancelled: bool = false
     let diverged: bool = false
     let steered: Vec<str> = []
@@ -692,6 +715,7 @@ priv fn run_turn_loop(
             durable_seq: durable_seq,
             plan_mode: plan_mode,
             approve_tools: approve_tools,
+            allowed_tools: req.allowed_tools.clone(),
             cancelled: cancelled,
             diverged: diverged,
         })
@@ -703,6 +727,9 @@ priv fn run_turn_loop(
         msgs.append_move(move phase_out.messages)
         if looping && !cancelled {
             msgs.push(user_message(LOOP_NOTICE))
+        }
+        if is_step_budget_low(step, max_steps) && !cancelled {
+            msgs.push(user_message(STEP_BUDGET_NUDGE))
         }
         emit_step_finished(step, reply, total)
         let _ = shake_running_turn(mut msgs, guard)
@@ -818,13 +845,16 @@ priv enum ToolGate {
     Cancelled
 }
 
-/// Emits `ToolStarted` and applies plan mode and, in an approval-required turn, the user's verdict.
+/// Emits `ToolStarted` and applies the tool allowlist, plan mode and, in an approval-required turn, the user's verdict.
 priv fn gate_tool_call(tc: ToolCall, phase: ToolPhase) -> ToolGate needs { EventSink, TurnControl } {
     EventSink.emit(.ToolStarted {
         call_id: tc.id.clone(),
         name: tc.name.clone(),
         args_json: tc.args_json.clone(),
     })
+    if !is_tool_allowed_by_list(tc.name, phase.allowed_tools) {
+        return .Blocked { output: "blocked: tool '${tc.name}' is not among the tools allowed in this turn" }
+    }
     if phase.plan_mode && is_blocked_in_plan_mode(tc) {
         return .Blocked { output: "blocked: tool '${tc.name}' is disabled in plan (read-only) mode" }
     }
@@ -1041,6 +1071,7 @@ priv fn run_tools_parallel(tcs: [ToolCall], phase: ToolPhase) -> ToolPhaseResult
             durable_seq: durable_seq,
             plan_mode: phase.plan_mode,
             approve_tools: phase.approve_tools,
+            allowed_tools: phase.allowed_tools.clone(),
             cancelled: cancelled,
             diverged: diverged,
         }

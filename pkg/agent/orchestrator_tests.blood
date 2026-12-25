@@ -1,0 +1,232 @@
+namespace agent
+
+test "runtime modes rank by permissiveness, and work handed on never gets a looser one" {
+    let ladder = [RUNTIME_APPROVAL_REQUIRED, RUNTIME_AUTO, RUNTIME_FULL_ACCESS]
+    for i in 0u64..3u64 {
+        assert runtime_mode_rank(ladder[i]) == i
+        assert inherit_runtime_mode(ladder[i], "") == ladder[i]
+        for j in 0u64..3u64 {
+            assert is_runtime_mode_above(ladder[i], ladder[j]) == (i > j)
+            assert inherit_runtime_mode(ladder[i], ladder[j]) == ladder[std.num.min(i, j)]
+        }
+    }
+    assert runtime_mode_rank("auto-accept-edits") == 1u64 && inherit_runtime_mode(RUNTIME_FULL_ACCESS, "auto-accept-edits") == RUNTIME_AUTO
+    assert inherit_runtime_mode("", "") == RUNTIME_AUTO && inherit_runtime_mode("", RUNTIME_FULL_ACCESS) == RUNTIME_AUTO
+    // A mode nobody knows grants nothing, on either side.
+    assert inherit_runtime_mode(RUNTIME_FULL_ACCESS, "approval_required") == RUNTIME_APPROVAL_REQUIRED
+    assert inherit_runtime_mode("yolo", RUNTIME_FULL_ACCESS) == RUNTIME_APPROVAL_REQUIRED
+    assert needs_tool_approval("default", "yolo") && !needs_tool_approval("default", "") && needs_tool_approval(MODE_APPROVAL_REQUIRED, RUNTIME_FULL_ACCESS)
+}
+
+test "a hop narrows both modes on their own, deepens by one and records where it came from" {
+    let origin = TurnOptions { interaction_mode: "plan", runtime_mode: RUNTIME_AUTO, depth: 1u64, chain: ["root"] }
+    let next = origin.hop("mid", "default", RUNTIME_FULL_ACCESS)
+    assert next.interaction_mode == "plan" && next.runtime_mode == RUNTIME_AUTO
+    assert next.depth == 2u64 && next.chain == ["root", "mid"]
+
+    let free = TurnOptions { runtime_mode: RUNTIME_FULL_ACCESS }
+    let same = free.hop("a", "default")
+    assert same.interaction_mode == "default" && same.runtime_mode == RUNTIME_FULL_ACCESS
+    let narrowed = free.hop("a", "plan", RUNTIME_APPROVAL_REQUIRED)
+    assert narrowed.interaction_mode == "plan" && narrowed.runtime_mode == RUNTIME_APPROVAL_REQUIRED
+    assert narrowed.hop("b", "default", RUNTIME_FULL_ACCESS).runtime_mode == RUNTIME_APPROVAL_REQUIRED
+
+    // The older way to ask for approval holds for the runtime mode as well, also when the target only plans.
+    let legacy = TurnOptions { interaction_mode: MODE_APPROVAL_REQUIRED, runtime_mode: RUNTIME_FULL_ACCESS }.hop("a", "plan", RUNTIME_FULL_ACCESS)
+    assert legacy.interaction_mode == "plan" && legacy.runtime_mode == RUNTIME_APPROVAL_REQUIRED
+}
+
+test "turn options saved before the new fields existed decode to their defaults" {
+    let old = std.json.decode<TurnOptions>("{\"model\":\"m\",\"interaction_mode\":\"plan\",\"depth\":2}")?
+    assert old == TurnOptions { model: "m", interaction_mode: "plan", depth: 2u64 }
+    assert old.runtime_mode == "" && old.max_steps == 0u64 && old.allowed_tools.is_empty() && old.completion_wake == "settled_only"
+    let full = TurnOptions { runtime_mode: RUNTIME_AUTO, reasoning_effort: "high", max_steps: 9u64, allowed_tools: ["bash"], cohort_id: "c", completion_wake: "always" }
+    assert std.json.decode<TurnOptions>(std.json.encode(full))? == full
+}
+
+/// The first tool result of a turn whose model writes a file, with `ApprovingControl` or nobody to ask.
+priv fn write_result(req: TurnRequest, approves: bool) -> str needs { std.sys.Clock, std.tasks.Tasks } fails { LlmError } {
+    let script = new_script([.Ok(calls_tool("write_file", "{}")), .Ok(says("done"))])
+    defer std.sync.Shared.release_mutex<LlmScript>(move script)
+    provide { ScriptedLlm(script), MockTools, NoopSink, NoopStepStore, NoopTurnControl, ToolMedia.None } {
+        let out = if approves {
+            provide { ApprovingControl } { run_turn_durable_parallel(req, "", [])? }
+        } else {
+            run_turn_durable_parallel(req, "", [])?
+        }
+        out.messages[2].content.clone()
+    }
+}
+
+test "either mode can require approval, plan mode still blocks writes, and an allowlist is strict" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let base = script_request()
+        let ran = write_result(base, false)?
+        assert !ran.contains("denied") && !ran.contains("blocked")
+        assert write_result(TurnRequest { runtime_mode: RUNTIME_FULL_ACCESS, ..base.clone() }, false)? == ran
+        for req in [
+            TurnRequest { runtime_mode: RUNTIME_APPROVAL_REQUIRED, ..base.clone() },
+            TurnRequest { interaction_mode: MODE_APPROVAL_REQUIRED, ..base.clone() },
+            TurnRequest { interaction_mode: MODE_APPROVAL_REQUIRED, runtime_mode: RUNTIME_FULL_ACCESS, ..base.clone() },
+        ] {
+            assert write_result(req, false)?.contains("denied: the user rejected tool 'write_file'")
+            assert write_result(req, true)? == ran
+        }
+        let planning = TurnRequest { interaction_mode: "plan", runtime_mode: RUNTIME_FULL_ACCESS, ..base.clone() }
+        assert write_result(planning, true)?.contains("disabled in plan")
+        assert write_result(TurnRequest { allowed_tools: ["read_file"], ..base.clone() }, true)?.contains("not among the tools allowed")
+        assert write_result(TurnRequest { allowed_tools: ["write_file"], ..base.clone() }, false)? == ran
+    }
+}
+
+/// A script that calls a different tool each step, so that nothing looks like a loop, for `n` steps.
+priv fn busy_script(n: u64) -> std.sync.Shared<std.sync.Mutex<LlmScript>> {
+    let replies: Vec<Result<LlmReply, LlmError>> = []
+    for i in 0u64..n {
+        replies.push(.Ok(calls_tool("read_file", "{\"path\":\"f${i}\"}")))
+    }
+    new_script(replies)
+}
+
+test "a turn is told once that two steps are left, and a replay says it in the same place" {
+    let script = busy_script(4u64)
+    defer std.sync.Shared.release_mutex<LlmScript>(move script)
+    let rows = std.sync.Shared.new_mutex<Map<i64, NamedStep>>(Map.new())
+    defer std.sync.Shared.release_mutex<Map<i64, NamedStep>>(move rows)
+    let req = TurnRequest { max_steps: 6u64, ..script_request() }
+    provide { std.sys.Host, std.tasks.PoolTasks, ScriptedLlm(script), MockTools, NoopSink, NamedSteps(rows), NoopTurnControl, ToolMedia.None } {
+        let out = run_turn_durable_parallel(req, "wf", [])?
+        assert out.text == "end" && out.steps == 5u64
+        assert count_notices(out.messages.view_of(), STEP_BUDGET_NUDGE) == 1u64
+        // The prompt, then a call and its result for each of four steps.
+        assert out.messages[9].content == STEP_BUDGET_NUDGE && out.messages[8].role == "tool"
+        let prompts = sent_prompts(script)
+        assert count_notices(prompts[3].view_of(), STEP_BUDGET_NUDGE) == 0u64 && count_notices(prompts[4].view_of(), STEP_BUDGET_NUDGE) == 1u64
+
+        assert run_turn_durable_parallel(req, "wf", [])? == out && run_turn_durable(req, "wf", [])? == out
+        assert sent_prompts(script).len() == prompts.len()
+    }
+}
+
+test "the step budget nudge is left out of short turns and of turns that end in time" {
+    for (limit, calls, nudges) in [(3u64, 3u64, 0u64), (4u64, 4u64, 1u64), (6u64, 3u64, 0u64), (6u64, 6u64, 1u64)] {
+        let script = busy_script(calls)
+        defer std.sync.Shared.release_mutex<LlmScript>(move script)
+        provide { ScriptedLlm(script), MockTools, NoopSink } {
+            let out = run_turn(TurnRequest { max_steps: limit, ..script_request() }, [])?
+            assert count_notices(out.messages.view_of(), STEP_BUDGET_NUDGE) == nudges
+        }
+    }
+}
+
+priv const ORCHESTRATOR_TOOLS: [str; 9] = ["delegate_task", "delegate_batch", "task_status", "task_cancel", "list_threads", "read_thread", "send_to_thread", "thread_interrupt", "orchestrator_capabilities"]
+
+test "the orchestrator tools are nine built-in tools with valid object schemas" {
+    let specs = orchestrator_tool_specs()
+    assert [s.name.clone() for s in specs] == ORCHESTRATOR_TOOLS.to_vec()
+    let builtin = builtin_tool_specs()
+    for s in specs {
+        assert builtin.contains(s) && [b.name.clone() for b in builtin if b.name == s.name].len() == 1u64
+        let schema = std.json.Value.parse(s.params_json)?
+        assert std.json.encode(schema.get("type")?) == "\"object\""
+        let props = schema.get("properties")?
+        assert props is .Object { .. }
+        let required = (try schema.get("required")).ok() ?? std.json.Value.parse("[]")?
+        for name in std.json.decode<Vec<str>>(std.json.encode(required))? {
+            assert (try props.get(name)).is_ok()
+        }
+    }
+    let sig = render_compact_tool_signature(specs[0])
+    for part in [
+        "task: string", "isolation?: \"shared\"|\"worktree\"", "mode?: \"async\"|\"wait\"", "interaction_mode?: \"default\"|\"plan\"",
+        "runtime_mode?: \"approval-required\"|\"auto\"|\"full-access\"", "completion_wake?: \"settled_only\"|\"always\"",
+        "merge_back?: \"keep\"|\"patch\"|\"branch\"", "title?", "timeout_ms?", "model?", "harness?", "machine_id?", "reasoning_effort?",
+        "max_steps?", "allowed_tools?", "response_schema_json?", "cohort_id?", "resume_task_id?",
+    ] {
+        assert sig.contains(part)
+    }
+    assert render_compact_tool_signature(specs[6]).contains("mode?: \"auto\"|\"queue\"|\"steer\"")
+}
+
+test "a subagent can orchestrate until the depth limit, but not reach the user" {
+    let sub = [s.name.clone() for s in builtin_tool_specs_filtered(ToolSpecFilter { is_subagent: true })]
+    for name in ORCHESTRATOR_TOOLS {
+        assert !is_top_level_only_tool(name) && sub.contains(name)
+    }
+    for name in ["ask_user", "ask_secret", "todo_write", "todo_read", "manage_skill", "core_memory_set"] {
+        assert is_top_level_only_tool(name) && !sub.contains(name)
+    }
+    let at = TurnOptions {}
+    for depth in 0u64..MAX_THREAD_DEPTH {
+        assert thread_hop_error(at, "t${depth}", "t${depth + 1u64}") == .None
+        at = at.hop("t${depth}", "default")
+    }
+    assert thread_hop_error(at, "t${MAX_THREAD_DEPTH}", "deeper") is .Some(e) && e.contains("depth")
+}
+
+test "an allowlist leaves only its own tools, all offered from the start" {
+    assert is_tool_allowed_by_list("bash", []) && is_tool_allowed_by_list("bash", ["glob", "bash"]) && !is_tool_allowed_by_list("bash", ["glob"])
+    // `ast` would otherwise wait for `tool_load`, which this turn does not have.
+    let strict = ToolSpecFilter { lean_core: true, is_subagent: true, allowed_tools: ["ast", "read_file", "ask_user", "nope"], loaded_tools: ["archive", "ast"] }
+    assert [s.name.clone() for s in builtin_tool_specs_filtered(strict)] == ["read_file", "ast"]
+    assert loaded_tool_specs(strict).is_empty() && render_deferred_tools_index(strict) == ""
+    let (loaded, why) = resolve_tool_load(["archive"], "", strict)
+    assert loaded.is_empty() && why.contains("'archive' cannot be used in this turn")
+}
+
+priv fn child_of(parent: str, id: str) -> DelegateInput {
+    DelegateInput { task_id: id.clone(), parent_thread_id: parent.clone(), prompt: "p", cohort_id: "c1", completion_wake: "always" }
+}
+
+test "running_subtree_of finds running tasks at every depth, past ended ones and around cycles" {
+    provide { std.sys.Host } {
+        let hub = SubagentHubState.new(16u64)?
+        for (parent, id) in [("root", "b"), ("root", "a"), ("a", "a1"), ("a1", "a2"), ("b", "b1"), ("other", "x")] {
+            let _ = hub.delegate(child_of(parent, id))?
+        }
+        assert hub.running_children_of("root") == ["a", "b"] && hub.running_children_of("a2").is_empty()
+        assert hub.running_subtree_of("root") == ["a", "b", "a1", "b1", "a2"]
+        assert hub.running_subtree_of("a") == ["a1", "a2"] && hub.running_subtree_of("nobody").is_empty()
+
+        // An ended task no longer counts, but what it started still does.
+        assert hub.finish("a", true, "done") && hub.cancel("b1")
+        assert hub.running_children_of("root") == ["b"] && hub.running_subtree_of("root") == ["b", "a1", "a2"]
+
+        let _ = hub.delegate(child_of("loop2", "loop1"))?
+        let _ = hub.delegate(child_of("loop1", "loop2"))?
+        let _ = hub.delegate(child_of("self", "self"))?
+        assert hub.running_subtree_of("loop1") == ["loop2"] && hub.running_subtree_of("self").is_empty()
+    }
+}
+
+test "a task keeps its cohort, usage and worktree when it ends" {
+    provide { std.sys.Host } {
+        let hub = SubagentHubState.new(4u64)?
+        for id in ["done", "stopped"] {
+            let rec = hub.delegate(child_of("p", id))?
+            assert rec.cohort_id == "c1" && rec.completion_wake == "always" && rec.input_tokens == 0u64
+            hub.tasks.insert(id.clone(), SubagentTaskRecord { input_tokens: 7u64, output_tokens: 3u64, cost_micro_usd: 5i64, worktree_path: "/w", worktree_branch: "br", ..rec.clone() })
+        }
+        assert hub.finish("done", true, "result") && hub.cancel("stopped")
+        for r in hub.list() {
+            assert r.cohort_id == "c1" && r.completion_wake == "always" && r.input_tokens == 7u64 && r.output_tokens == 3u64
+            assert r.cost_micro_usd == 5i64 && r.worktree_path == "/w" && r.worktree_branch == "br" && r.prompt == "p"
+            assert r.status == (if r.task_id == "done" { "completed" } else { "cancelled" })
+        }
+    }
+}
+
+test "bound_subagent_summary keeps whole characters within the limit and points at read_thread" {
+    let exact = "x".repeat(4096u64)
+    assert bound_subagent_summary("short") == "short" && bound_subagent_summary(exact) == exact
+    // Four offsets put the cut at every place inside a four-byte character.
+    for pad in 0u64..4u64 {
+        let text = "${"a".repeat(pad)}${"🦀".repeat(2000u64)}"
+        let cut = bound_subagent_summary(text)
+        assert cut.len() <= 4096u64 && cut.len() > 4090u64
+        assert cut.contains("🦀\n[Truncated: ${text.len()} bytes in full.") && cut.contains("read_thread")
+        assert std.text.from_utf8_lossy(std.bytes.of_str(cut).view_of()) == cut && !cut.contains("\u{FFFD}")
+    }
+    // Without room for the note there is only text, still cut between characters.
+    assert bound_subagent_summary("🦀🦀🦀", 6u64) == "🦀" && bound_subagent_summary("🦀", 0u64) == ""
+}

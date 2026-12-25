@@ -10,6 +10,16 @@ pub struct SubagentTaskRecord {
     pub status: str
     pub result_text: str = ""
     pub error_msg: str = ""
+    /// Groups tasks that were delegated together.
+    pub cohort_id: str = ""
+    /// When the parent hears about this task: `settled_only` or `always`.
+    pub completion_wake: str = "settled_only"
+    pub input_tokens: u64 = 0u64
+    pub output_tokens: u64 = 0u64
+    pub cost_micro_usd: i64 = 0i64
+    /// Where the task works, when it has a git worktree of its own.
+    pub worktree_path: str = ""
+    pub worktree_branch: str = ""
 }
 
 @derive(Eq, Show)
@@ -18,6 +28,8 @@ pub struct DelegateInput {
     pub parent_thread_id: str
     pub machine_id: str = "local"
     pub prompt: str
+    pub cohort_id: str = ""
+    pub completion_wake: str = "settled_only"
 }
 
 pub struct SubagentHubState {
@@ -48,6 +60,8 @@ pub fn SubagentHubState.delegate(
         machine_id: if inp.machine_id.is_empty() { "local" } else { inp.machine_id.clone() },
         prompt: inp.prompt.clone(),
         status: "running",
+        cohort_id: inp.cohort_id.clone(),
+        completion_wake: inp.completion_wake.clone(),
     }
     st.tasks.insert(inp.task_id.clone(), rec.clone())
     rec
@@ -67,13 +81,10 @@ pub fn SubagentHubState.finish(mut st: SubagentHubState, task_id: str, ok: bool,
         }
         let _ = if ok { st.pool.complete_one() } else { st.pool.fail_one() }
         st.tasks.insert(task_id.clone(), SubagentTaskRecord {
-            task_id: prev.task_id,
-            parent_thread_id: prev.parent_thread_id,
-            machine_id: prev.machine_id,
-            prompt: prev.prompt,
             status: if ok { "completed" } else { "failed" },
             result_text: if ok { output.clone() } else { "" },
             error_msg: if ok { "" } else { output.clone() },
+            ..prev
         })
         return true
     }
@@ -88,11 +99,8 @@ pub fn SubagentHubState.cancel(mut st: SubagentHubState, task_id: str) -> bool {
         }
         let _ = st.pool.fail_one()
         st.tasks.insert(task_id.clone(), SubagentTaskRecord {
-            task_id: prev.task_id,
-            parent_thread_id: prev.parent_thread_id,
-            machine_id: prev.machine_id,
-            prompt: prev.prompt,
             status: "cancelled",
+            ..prev
         })
         return true
     }
@@ -107,6 +115,57 @@ pub fn SubagentHubState.list(st: SubagentHubState) -> Vec<SubagentTaskRecord> {
         }
     }
     out
+}
+
+/// The running tasks that `parent_thread_id` delegated itself, sorted by id.
+pub fn SubagentHubState.running_children_of(st: SubagentHubState, parent_thread_id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in st.tasks.values_view() {
+        if r.parent_thread_id == parent_thread_id && r.status == "running" {
+            out.push(r.task_id.clone())
+        }
+    }
+    out.sort()
+    out
+}
+
+/// The running tasks at any depth below `parent_thread_id`, those nearest to it first. A task that ended may have left
+/// running ones behind, so the search goes through ended tasks too. A task's id is the id of its thread.
+pub fn SubagentHubState.running_subtree_of(st: SubagentHubState, parent_thread_id: str) -> Vec<str> {
+    let children: Map<str, Vec<str>> = Map.new()
+    for r in st.tasks.values_view() {
+        let siblings = children.remove(r.parent_thread_id) ?? []
+        siblings.push(r.task_id.clone())
+        children.insert(r.parent_thread_id.clone(), siblings)
+    }
+    let reached: Vec<str> = [parent_thread_id.clone()]
+    let out: Vec<str> = []
+    let at = 0u64
+    while at < reached.len() {
+        // Taking the entry out visits every thread once, even when the tasks form a cycle.
+        let below = children.remove(reached[at]) ?? []
+        below.sort()
+        for id in below {
+            if id == parent_thread_id { continue }
+            if st.tasks.get_view(id) is .Some(r) && r.status == "running" { out.push(id.clone()) }
+            reached.push(id.clone())
+        }
+        at += 1u64
+    }
+    out
+}
+
+/// `text` within `max_bytes`, for a wake message or a status. What was cut stays in the subagent's thread, and a note at
+/// the end says so if there is room for one.
+pub fn bound_subagent_summary(text: str, max_bytes: u64 = 4096u64) -> str {
+    if text.len() <= max_bytes {
+        return text.clone()
+    }
+    let note = "\n[Truncated: ${text.len()} bytes in full. Use read_thread on this task's thread for the rest.]"
+    if note.len() >= max_bytes {
+        return text[0u64..text.floor_char_boundary(max_bytes)].clone()
+    }
+    "${text[0u64..text.floor_char_boundary(max_bytes - note.len())]}${note}"
 }
 
 pub const MAX_THREAD_DEPTH: u64 = 4u64
@@ -126,12 +185,15 @@ pub fn thread_hop_error(options: TurnOptions, from_thread: str, target: str) -> 
     .None
 }
 
-/// Options for a turn that a turn on `from_thread` starts on another thread whose own mode is `own_mode`.
-pub fn TurnOptions.hop(options: TurnOptions, from_thread: str, own_mode: str) -> TurnOptions {
+/// Options for a turn that a turn on `from_thread` starts on another thread whose own modes are `own_mode` and
+/// `own_runtime_mode`. Neither mode ever loosens on the way.
+pub fn TurnOptions.hop(options: TurnOptions, from_thread: str, own_mode: str, own_runtime_mode: str = "") -> TurnOptions {
+    let ceiling = if needs_tool_approval(options.interaction_mode, options.runtime_mode) { RUNTIME_APPROVAL_REQUIRED } else { options.runtime_mode.clone() }
     let chain = options.chain.clone()
     chain.push(from_thread.clone())
     TurnOptions {
         interaction_mode: inherit_mode(options.interaction_mode, own_mode),
+        runtime_mode: inherit_runtime_mode(ceiling, own_runtime_mode),
         depth: options.depth + 1u64,
         chain: chain,
     }

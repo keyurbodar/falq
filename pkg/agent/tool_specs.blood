@@ -9,6 +9,14 @@ pub struct ToolSpec {
 }
 
 pub fn builtin_tool_specs() -> Vec<ToolSpec> {
+    let out = workspace_tool_specs()
+    out.append_move(orchestrator_tool_specs())
+    out.append_move(service_tool_specs())
+    out
+}
+
+/// Tools for files and the shell, and `tool_load`.
+priv fn workspace_tool_specs() -> Vec<ToolSpec> {
     [
         ToolSpec {
             name: "read_file",
@@ -50,16 +58,67 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
             description: "Load full schemas and usage guides for deferred built-in tools by name or keyword.",
             params_json: "{\"type\":\"object\",\"properties\":{\"names\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"query\":{\"type\":\"string\"}}}",
         },
+    ]
+}
+
+/// What a delegated task can be given besides its text. Members of a JSON Schema `properties` object.
+priv const TASK_OPTION_PROPS: str = r#""title":{"type":"string"},"isolation":{"type":"string","enum":["shared","worktree"]},"model":{"type":"string"},"harness":{"type":"string"},"machine_id":{"type":"string"},"interaction_mode":{"type":"string","enum":["default","plan"]},"runtime_mode":{"type":"string","enum":["approval-required","auto","full-access"]},"reasoning_effort":{"type":"string"},"max_steps":{"type":"integer"},"allowed_tools":{"type":"array","items":{"type":"string"}},"response_schema_json":{"type":"string"},"merge_back":{"type":"string","enum":["keep","patch","branch"]}"#
+priv const COMPLETION_WAKE_PROP: str = r#""completion_wake":{"type":"string","enum":["settled_only","always"]}"#
+
+/// The tools that delegate work and reach other threads. An MCP server for external harnesses offers the same ones.
+pub fn orchestrator_tool_specs() -> Vec<ToolSpec> {
+    [
         ToolSpec {
             name: "delegate_task",
-            description: "Start a subagent on an independent subtask and return at once; its result arrives later as a message.",
-            params_json: "{\"type\":\"object\",\"properties\":{\"task_id\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"},\"machine_id\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"harness\":{\"type\":\"string\"},\"interaction_mode\":{\"type\":\"string\",\"enum\":[\"default\",\"plan\"]},\"isolation\":{\"type\":\"string\",\"enum\":[\"shared\",\"worktree\"]}},\"required\":[\"task_id\",\"prompt\"]}",
+            description: "Start a subagent on an independent subtask; its result arrives later as a message, or at once with mode wait.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\"},${TASK_OPTION_PROPS},\"mode\":{\"type\":\"string\",\"enum\":[\"async\",\"wait\"]},\"timeout_ms\":{\"type\":\"integer\"},${COMPLETION_WAKE_PROP},\"cohort_id\":{\"type\":\"string\"},\"resume_task_id\":{\"type\":\"string\"}},\"required\":[\"task\"]}",
+        },
+        ToolSpec {
+            name: "delegate_batch",
+            description: "Start several independent subagents at once, optionally with a context they all share.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"context\":{\"type\":\"string\"},${COMPLETION_WAKE_PROP},\"tasks\":{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\"},${TASK_OPTION_PROPS}},\"required\":[\"task\"]}}},\"required\":[\"tasks\"]}",
+        },
+        ToolSpec {
+            name: "task_status",
+            description: "Read a delegated task's status, short summary, error, worktree and token usage.",
+            params_json: r#"{"type":"object","properties":{"task_id":{"type":"string"}},"required":["task_id"]}"#,
+        },
+        ToolSpec {
+            name: "task_cancel",
+            description: "Cancel a running delegated task.",
+            params_json: r#"{"type":"object","properties":{"task_id":{"type":"string"}},"required":["task_id"]}"#,
+        },
+        ToolSpec {
+            name: "list_threads",
+            description: "List Falq threads, or only the ones that parent_thread_id delegated.",
+            params_json: r#"{"type":"object","properties":{"parent_thread_id":{"type":"string"},"limit":{"type":"integer"}}}"#,
+        },
+        ToolSpec {
+            name: "read_thread",
+            description: "Read the transcript of another thread or subagent, a page at a time.",
+            params_json: r#"{"type":"object","properties":{"thread_id":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"}},"required":["thread_id"]}"#,
         },
         ToolSpec {
             name: "send_to_thread",
-            description: "Send a message to another Falq thread as a new turn; wait_for_reply blocks until it answers.",
-            params_json: "{\"type\":\"object\",\"properties\":{\"target_thread_id\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"wait_for_reply\":{\"type\":\"boolean\"}},\"required\":[\"target_thread_id\",\"message\"]}",
+            description: "Send a message to another Falq thread, as a new turn or into its running one; wait_for_reply blocks until it answers.",
+            params_json: r#"{"type":"object","properties":{"target_thread_id":{"type":"string"},"message":{"type":"string"},"mode":{"type":"string","enum":["auto","queue","steer"]},"wait_for_reply":{"type":"boolean"},"timeout_ms":{"type":"integer"},"fresh_context":{"type":"boolean"},"response_schema_json":{"type":"string"}},"required":["target_thread_id","message"]}"#,
         },
+        ToolSpec {
+            name: "thread_interrupt",
+            description: "Interrupt the running turn of a thread, and optionally the tasks it delegated.",
+            params_json: r#"{"type":"object","properties":{"thread_id":{"type":"string"},"stop_delegated_tasks":{"type":"boolean"},"hold_queue":{"type":"boolean"}},"required":["thread_id"]}"#,
+        },
+        ToolSpec {
+            name: "orchestrator_capabilities",
+            description: "List the harnesses, models and remote machines for delegated work, and this turn's depth and mode ceiling.",
+            params_json: r#"{"type":"object","properties":{}}"#,
+        },
+    ]
+}
+
+/// Tools for MCP, memory, the user, documents, scripts, precise edits and the web.
+priv fn service_tool_specs() -> Vec<ToolSpec> {
+    [
         ToolSpec {
             name: "mcp_tool_search",
             description: "Search deferred MCP tools by keyword for their exact names and JSON schemas.",
@@ -207,12 +266,18 @@ priv fn is_mcp_gateway_tool(name: str) -> bool {
     name == "mcp_tool_search" || name == "mcp_tool_call" || name == "mcp_resource_read"
 }
 
-/// Tools that talk to the user, or change state only the parent turn should own.
-priv fn is_top_level_only_tool(name: str) -> bool {
+/// Tools that talk to the user, or change state only the parent turn should own. A subagent may delegate in turn, until
+/// [[thread_hop_error]] stops it at [[MAX_THREAD_DEPTH]].
+pub fn is_top_level_only_tool(name: str) -> bool {
     match name {
-        "ask_user" | "ask_secret" | "todo_write" | "todo_read" | "manage_skill" | "core_memory_set" | "delegate_task" => true
+        "ask_user" | "ask_secret" | "todo_write" | "todo_read" | "manage_skill" | "core_memory_set" => true
         _ => false
     }
+}
+
+/// Whether the allowlist of a turn lets it call `name`. An empty list allows every tool.
+pub fn is_tool_allowed_by_list(name: str, allowed_tools: [str]) -> bool {
+    allowed_tools.is_empty() || allowed_tools.any({ t => t == name })
 }
 
 priv fn is_ask_tool(name: str) -> bool {
@@ -234,6 +299,13 @@ pub struct ToolSpecFilter {
     pub lean_core: bool = false
     /// What `tool_load` has unlocked in this turn, in that order.
     pub loaded_tools: Vec<str> = []
+    /// When not empty, the only tools the turn can use. They are all offered from the start, also in a lean turn.
+    pub allowed_tools: Vec<str> = []
+}
+
+/// Whether the turn starts with the core tools and has to load the others.
+priv fn ToolSpecFilter.defers_tools(filter: ToolSpecFilter) -> bool {
+    filter.lean_core && filter.allowed_tools.is_empty()
 }
 
 /// The tools most turns need, which a lean turn is offered from the start if it can use them at all.
@@ -252,6 +324,7 @@ priv fn is_usable_tool(name: str, filter: ToolSpecFilter) -> bool {
         && (filter.interactive || !is_ask_tool(name))
         && (filter.has_skills || name != "read_skill")
         && !filter.disabled_tools.contains(name)
+        && is_tool_allowed_by_list(name, filter.allowed_tools)
 }
 
 /// The built-in tools to offer a turn: without the MCP gateway tools when no MCP server is configured, without the
@@ -260,7 +333,7 @@ priv fn is_usable_tool(name: str, filter: ToolSpecFilter) -> bool {
 pub fn builtin_tool_specs_filtered(filter: ToolSpecFilter) -> Vec<ToolSpec> {
     let usable = builtin_tool_specs()
     usable.retain { s => is_usable_tool(s.name, filter) }
-    if !filter.lean_core {
+    if !filter.defers_tools() {
         return usable
     }
     let out = [s.clone() for s in usable if is_core_builtin_tool(s.name)]
@@ -277,7 +350,7 @@ pub fn builtin_tool_specs_filtered(filter: ToolSpecFilter) -> Vec<ToolSpec> {
 /// The tools of [[builtin_tool_specs_filtered]] that a turn has unlocked, in that order. The others are the same for the
 /// whole turn. None when everything is offered from the start.
 pub fn loaded_tool_specs(filter: ToolSpecFilter) -> Vec<ToolSpec> {
-    if !filter.lean_core || filter.loaded_tools.is_empty() {
+    if !filter.defers_tools() || filter.loaded_tools.is_empty() {
         return []
     }
     let out = builtin_tool_specs_filtered(filter)
@@ -287,18 +360,23 @@ pub fn loaded_tool_specs(filter: ToolSpecFilter) -> Vec<ToolSpec> {
 
 /// The usable tools a lean turn does not start with, whether or not they are loaded by now.
 priv fn deferred_tool_specs(filter: ToolSpecFilter) -> Vec<ToolSpec> {
+    if !filter.allowed_tools.is_empty() {
+        return []
+    }
     let out = builtin_tool_specs()
     out.retain { s => is_usable_tool(s.name, filter) && !is_core_builtin_tool(s.name) }
     out
 }
 
 /// The deferred tools by purpose, in the order the index shows them.
-priv const DEFERRED_TOOL_GROUPS: [(str, [str; 4]); 7] = [
+priv const DEFERRED_TOOL_GROUPS: [(str, [str; 4]); 9] = [
     ("code", ["ast", "syntax_search", "fuzzy_find", ""]),
     ("precise edits", ["hashline_read", "hashline_edit", "apply_patch", ""]),
     ("undo", ["checkpoint", "rewind", "", ""]),
     ("memory", ["memory_search", "memory_save", "core_memory_set", ""]),
     ("planning", ["todo_write", "todo_read", "manage_skill", "send_to_thread"]),
+    ("delegated tasks", ["delegate_batch", "task_status", "task_cancel", "orchestrator_capabilities"]),
+    ("other threads", ["list_threads", "read_thread", "thread_interrupt", ""]),
     ("documents", ["doc_write", "doc_read", "doc_list", "render_mermaid"]),
     ("batch and archives", ["codemode_dag", "archive", "", ""]),
 ]
@@ -323,7 +401,17 @@ priv fn tool_usage_guide(name: str) -> str {
         "read_file" => "offset and limit count pages in a .pdf, and rows below the header in a .csv. tail cannot be combined with them. Secrets are shown as [REDACTED:...] placeholders."
         "edit_file" => "Falls back to whitespace-insensitive and close matches. When old_str matches several places, give more context or set replace_all. Generated files and lockfiles need allow_generated."
         "bash" => "timeout_ms, at most 600000, is all the time the command has, however quiet it is; pass it for long silent jobs. Output over 50 KiB is saved whole to a file and shown as its head and tail. There is no stdin."
-        "delegate_task" => "task_id must be unused. machine_id runs it on a remote machine. model and harness default to this turn's. interaction_mode plan makes it propose without changing files. isolation worktree gives it a git worktree and branch of its own, so its edits do not touch your checkout; shared, the default, works in the same directory."
+        "delegate_task" => """
+            Say in task everything the subagent needs, since it does not see this conversation. resume_task_id continues an earlier task instead of starting afresh.
+            mode async, the default, returns at once; wait blocks until the task ends or timeout_ms passes. completion_wake settled_only wakes you once every task of the same cohort_id has ended, always after each one.
+            model and harness default to this turn's. machine_id runs it on a remote machine. interaction_mode plan makes it propose without changing files. It never gets a looser runtime_mode than this turn has.
+            max_steps limits its tool steps, and allowed_tools, when given, is every tool it may call. response_schema_json is a JSON Schema for its answer.
+            isolation shared, the default, works in the same directory. worktree gives it a git worktree and branch of its own; merge_back then keeps that as it is, or hands its changes back as a patch or a branch.
+            """
+        "delegate_batch" => "context goes in front of every task word for word, so that providers cache it once: put what the tasks have in common there. Each task takes the options of delegate_task. completion_wake settled_only wakes you once all of them have ended, always after each one."
+        "read_thread" => "offset and limit count messages, from the oldest. A task's thread has the id of the task."
+        "send_to_thread" => "mode queue starts a new turn after the ones already waiting, steer hands the message to the running turn, and auto steers if a turn is running. timeout_ms limits wait_for_reply. fresh_context starts the turn without the thread's earlier messages. response_schema_json is a JSON Schema for the answer."
+        "thread_interrupt" => "stop_delegated_tasks also cancels the tasks below the thread. hold_queue keeps its waiting turns from starting."
         "codemode" => """
             Tables are 1-indexed; use ~= not !=, and .. to concat. A tool returns a string and raises on failure (catch with pcall).
             tools.<name>({...}) calls any tool, deferred ones too; parallel({{"read_file", {path="..."}}, ...}) runs read-only tools at once and returns their results in order.

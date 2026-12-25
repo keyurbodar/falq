@@ -54,9 +54,7 @@ export interface PluginRuntimeOptions {
 }
 
 export interface PluginRuntime extends PluginRuntimeServices {
-  readonly reporter: ExtensionErrorReporter;
   readonly pageSlots: PageSlotStore;
-  readonly commands: CommandRunner;
   readonly loader: PluginLoader;
   readonly inspector: InspectorState;
   /** Listens for keys and stray errors in one window, until disposed. */

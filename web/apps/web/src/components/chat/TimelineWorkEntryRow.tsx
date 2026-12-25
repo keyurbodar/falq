@@ -40,6 +40,7 @@ import {
   workLogEntryIsToolLike,
 } from "../../session-logic";
 import ChatMarkdown from "../ChatMarkdown";
+import { ToolCardOutlet } from "~/plugins/chatOutlets";
 import { ChatMarkdownAssetImage } from "./ChatMarkdownMedia";
 import type { ExpandedImagePreview } from "./ExpandedImagePreview";
 import { findRevealRef } from "./markdownFindContext";
@@ -356,7 +357,11 @@ export const SimpleWorkEntryRow = memo(function SimpleWorkEntryRow(props: WorkEn
   const childThreadId =
     item?.type === "notification" ? notificationChildThreadId(item.source) : undefined;
   if (item?.type !== "notification" || childThreadId === undefined) {
-    return <WorkEntryLogRow {...props} />;
+    return (
+      <ToolCardOutlet entry={props.workEntry}>
+        <WorkEntryLogRow {...props} />
+      </ToolCardOutlet>
+    );
   }
   const ctx = use(TimelineRowCtx);
   return (

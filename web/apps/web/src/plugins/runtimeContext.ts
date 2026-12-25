@@ -1,6 +1,7 @@
 import { createContext, use } from "react";
 
-import type { CrashGuard } from "./crashGuard";
+import type { CommandRunner } from "./commands";
+import type { CrashGuard, ExtensionErrorReporter } from "./crashGuard";
 import type { KeybindingController } from "./keybindings";
 import type { PortalOutlets } from "./portals";
 import type { PluginRegistry } from "./registry";
@@ -10,6 +11,8 @@ import type { TopicStore } from "./topics";
 export interface PluginRuntimeServices {
   readonly registry: PluginRegistry;
   readonly crashGuard: CrashGuard;
+  readonly reporter: ExtensionErrorReporter;
+  readonly commands: CommandRunner;
   readonly portals: PortalOutlets;
   readonly topics: TopicStore;
   readonly keybindings: KeybindingController;

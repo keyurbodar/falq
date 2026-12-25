@@ -20,6 +20,11 @@ import {
 import { threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 import type { ToolCallDiffTarget } from "../../diffPanelStore";
+import { Tokens } from "@falq/sdk";
+import { useComposerHandleContext } from "../../composerHandleContext";
+import { ChatMessageOutlet, MessagePartOutlet } from "../../plugins/chatOutlets";
+import { messageSummary, publicThreadId } from "../../plugins/hostModels";
+import { HostOutlet } from "../../plugins/hostOutlets";
 import { AudioPreviewUnmountContext } from "../files/AudioPreview";
 import { ThreadFindTimelineContext } from "./ThreadFindProvider";
 import { MarkdownFindContext } from "./markdownFindContext";
@@ -71,6 +76,7 @@ import {
   useRef,
   useState,
   type ComponentRef,
+  Fragment,
   type ReactNode,
   type Ref,
   type SyntheticEvent,
@@ -1817,6 +1823,20 @@ const ConversationTimeline = memo(function ConversationTimeline({
       </div>
     </TimelineRowCtx>
   );
+  const composerHandle = useComposerHandleContext();
+  const transcriptThreadId = citationThreadRef ? publicThreadId(citationThreadRef) : "";
+  const transcriptModel = () => {
+    const messageRows = rows.flatMap((row) => (row.kind === "message" ? [row] : []));
+    return {
+      threadId: transcriptThreadId,
+      messages: messageRows.map((row) => messageSummary(row.message, transcriptThreadId)),
+      renderMessage: (messageId: string) => {
+        const row = messageRows.find(({ message }) => message.id === messageId);
+        return row ? <Fragment key={row.id}>{renderItem({ item: row })}</Fragment> : null;
+      },
+      streaming: isWorking,
+    };
+  };
   const listExtraData = {
     identity: listIdentityKey,
     rowCount: rows.length,
@@ -1849,6 +1869,11 @@ const ConversationTimeline = memo(function ConversationTimeline({
   );
 
   if (showsEmptyState) {
+    // The composer is this chat's own, or the app's where the chat is the page.
+    const emptyStateModel = () => ({
+      projectId: null,
+      setDraft: (text: string) => composerHandle?.current?.replaceDraft(text),
+    });
     return (
       <>
         {activityAnnouncer}
@@ -1864,19 +1889,23 @@ const ConversationTimeline = memo(function ConversationTimeline({
             </div>
           )}
           {hideEmptyPlaceholder ? null : (
-            <Empty size="compact">
-              <EmptyMedia variant="icon">
-                <MessageSquareIcon />
-              </EmptyMedia>
-              <EmptyHeader>
-                <EmptyTitle>
-                  <T>No messages yet</T>
-                </EmptyTitle>
-                <EmptyDescription>
-                  <T>Send a message to start the conversation.</T>
-                </EmptyDescription>
-              </EmptyHeader>
-            </Empty>
+            <HostOutlet token={Tokens.ChatEmptyState} model={emptyStateModel}>
+              {() => (
+                <Empty size="compact">
+                  <EmptyMedia variant="icon">
+                    <MessageSquareIcon />
+                  </EmptyMedia>
+                  <EmptyHeader>
+                    <EmptyTitle>
+                      <T>No messages yet</T>
+                    </EmptyTitle>
+                    <EmptyDescription>
+                      <T>Send a message to start the conversation.</T>
+                    </EmptyDescription>
+                  </EmptyHeader>
+                </Empty>
+              )}
+            </HostOutlet>
           )}
         </div>
       </>
@@ -1911,52 +1940,56 @@ const ConversationTimeline = memo(function ConversationTimeline({
                 {...(readFromHere ? { readFromHere } : {})}
               />
             ) : null}
-            <LegendList<MessagesTimelineRow>
-              ref={setTimelineList}
-              data={rows}
-              extraData={listExtraData}
-              keyExtractor={keyExtractor}
-              getItemType={getItemType}
-              renderItem={renderItem}
-              estimatedItemSize={90}
-              initialScrollAtEnd={!findActive && citationRequest === null && !opensAwayFromEnd}
-              // Legend needs a data refresh to mount new pins without a scroll event.
-              dataVersion={`${readyCitationRequest?.key ?? listIdentityKey}:${alwaysRenderKeys.join(",")}`}
-              {...(alwaysRender ? { alwaysRender } : {})}
-              onLoad={handleListLoad}
-              {...(anchoredEndSpace ? { anchoredEndSpace } : {})}
-              contentInsetEndAdjustment={anchoredEndSpace ? contentInsetEndAdjustment : 0}
-              maintainScrollAtEnd={maintainScrollAtEnd}
-              onLayout={pinEndOnViewportResize}
-              // A restore owns the scroll position until it lands. Anchoring would
-              // move it for the previous thread's header as the list swaps threads.
-              maintainVisibleContentPosition={
-                findActive || citationPositioning || restoringThreadPosition
-                  ? false
-                  : maintainVisibleContentPosition
-              }
-              maintainScrollAtEndThreshold={1}
-              onScroll={handleScroll}
-              onItemSizeChanged={handleItemSizeChanged}
-              onMetricsChange={handleListMetricsChange}
-              // Keyboard scrolling only moves the focused element; F6 and clicks land here.
-              tabIndex={-1}
-              data-workspace-focus-default
-              // LegendList defaults this to true and writes inline overflowX: "auto", overriding overflow-x-hidden.
-              showsHorizontalScrollIndicator={false}
-              className={cn(
-                "messages-timeline-scroll scrollbar-gutter-both h-full min-h-0 overflow-x-hidden overscroll-y-contain [overflow-anchor:none]",
-                topFadeEnabled && "topbar-scroll-fade",
-                // Scrolling to an unmeasured row lands a frame late; don't paint the rows it passes.
-                restoringThreadPosition &&
-                  anchorLastUserMessage &&
-                  restoreRowIndex >= 0 &&
-                  alignedThreadKey !== listIdentityKey &&
-                  "invisible",
+            <HostOutlet token={Tokens.ChatTranscript} model={transcriptModel}>
+              {() => (
+                <LegendList<MessagesTimelineRow>
+                  ref={setTimelineList}
+                  data={rows}
+                  extraData={listExtraData}
+                  keyExtractor={keyExtractor}
+                  getItemType={getItemType}
+                  renderItem={renderItem}
+                  estimatedItemSize={90}
+                  initialScrollAtEnd={!findActive && citationRequest === null && !opensAwayFromEnd}
+                  // Legend needs a data refresh to mount new pins without a scroll event.
+                  dataVersion={`${readyCitationRequest?.key ?? listIdentityKey}:${alwaysRenderKeys.join(",")}`}
+                  {...(alwaysRender ? { alwaysRender } : {})}
+                  onLoad={handleListLoad}
+                  {...(anchoredEndSpace ? { anchoredEndSpace } : {})}
+                  contentInsetEndAdjustment={anchoredEndSpace ? contentInsetEndAdjustment : 0}
+                  maintainScrollAtEnd={maintainScrollAtEnd}
+                  onLayout={pinEndOnViewportResize}
+                  // A restore owns the scroll position until it lands. Anchoring would
+                  // move it for the previous thread's header as the list swaps threads.
+                  maintainVisibleContentPosition={
+                    findActive || citationPositioning || restoringThreadPosition
+                      ? false
+                      : maintainVisibleContentPosition
+                  }
+                  maintainScrollAtEndThreshold={1}
+                  onScroll={handleScroll}
+                  onItemSizeChanged={handleItemSizeChanged}
+                  onMetricsChange={handleListMetricsChange}
+                  // Keyboard scrolling only moves the focused element; F6 and clicks land here.
+                  tabIndex={-1}
+                  data-workspace-focus-default
+                  // LegendList defaults this to true and writes inline overflowX: "auto", overriding overflow-x-hidden.
+                  showsHorizontalScrollIndicator={false}
+                  className={cn(
+                    "messages-timeline-scroll scrollbar-gutter-both h-full min-h-0 overflow-x-hidden overscroll-y-contain [overflow-anchor:none]",
+                    topFadeEnabled && "topbar-scroll-fade",
+                    // Scrolling to an unmeasured row lands a frame late; don't paint the rows it passes.
+                    restoringThreadPosition &&
+                      anchorLastUserMessage &&
+                      restoreRowIndex >= 0 &&
+                      alignedThreadKey !== listIdentityKey &&
+                      "invisible",
+                  )}
+                  ListHeaderComponent={listHeader}
+                  ListFooterComponent={timelineListFooter}
+                />
               )}
-              ListHeaderComponent={listHeader}
-              ListFooterComponent={timelineListFooter}
-            />
+            </HostOutlet>
             {timelineScrollNode ? (
               <TimelineMinimap
                 ref={minimapRef}
@@ -2206,16 +2239,50 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
       {row.kind === "turn-fold" ? <TurnFoldTimelineRow key={row.id} row={row} /> : null}
       {row.kind === "attempt-fold" ? <AttemptFoldTimelineRow row={row} /> : null}
       {row.kind === "context-compaction" ? <ContextCompactionTimelineRow row={row} /> : null}
-      {row.kind === "message" && row.message.role === "user" ? <UserMessageRow row={row} /> : null}
+      {row.kind === "message" && row.message.role === "user" ? (
+        <ChatMessageOutlet row={row}>{(shown) => <UserMessageRow row={shown} />}</ChatMessageOutlet>
+      ) : null}
       {row.kind === "message" && row.message.role === "assistant" ? (
-        <AssistantTimelineRow row={row} />
+        <ChatMessageOutlet row={row}>
+          {(shown, replacedText) => (
+            <AssistantTimelineRow row={shown} replacedText={replacedText} />
+          )}
+        </ChatMessageOutlet>
       ) : null}
       {row.kind === "assistant-meta" ? <AssistantMetaTimelineRow row={row} /> : null}
-      {row.kind === "proposed-plan" ? <ProposedPlanTimelineRow row={row} /> : null}
-      {row.kind === "html-render" ? <HtmlRenderTimelineRow row={row} /> : null}
-      {row.kind === "sent-message" ? <SentMessageTimelineRow row={row} /> : null}
+      {row.kind === "proposed-plan" ? (
+        <MessagePartOutlet
+          type={row.kind}
+          messageId={row.id}
+          data={() => ({ markdown: row.proposedPlan.planMarkdown })}
+        >
+          <ProposedPlanTimelineRow row={row} />
+        </MessagePartOutlet>
+      ) : null}
+      {row.kind === "html-render" ? (
+        <MessagePartOutlet
+          type={row.kind}
+          messageId={row.id}
+          data={() => ({ attachmentId: row.htmlRender.attachmentId })}
+        >
+          <HtmlRenderTimelineRow row={row} />
+        </MessagePartOutlet>
+      ) : null}
+      {row.kind === "sent-message" ? (
+        <MessagePartOutlet type={row.kind} messageId={row.id} data={() => ({ text: row.text })}>
+          <SentMessageTimelineRow row={row} />
+        </MessagePartOutlet>
+      ) : null}
       {row.kind === "home-widget" ? <HomeWidgetTimelineRow /> : null}
-      {row.kind === "viewed-images" ? <ViewedImagesTimelineRow row={row} /> : null}
+      {row.kind === "viewed-images" ? (
+        <MessagePartOutlet
+          type={row.kind}
+          messageId={row.id}
+          data={() => ({ paths: row.images.map(({ path }) => path) })}
+        >
+          <ViewedImagesTimelineRow row={row} />
+        </MessagePartOutlet>
+      ) : null}
       {row.kind === "mcp-app" ? <McpAppTimelineRow row={row} /> : null}
       {row.kind === "working" ? <WorkingTimelineRow row={row} /> : null}
       {row.kind === "worktree-setup" ? <WorktreeSetupTimelineRow row={row} /> : null}

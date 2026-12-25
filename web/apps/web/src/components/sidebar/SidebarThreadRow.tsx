@@ -1,3 +1,4 @@
+import { SidebarRowOutlet } from "~/plugins/shellOutlets";
 import { formatModelSlugName } from "@t3tools/shared/model";
 import { useSharedThreadPullRequestBadge } from "~/state/pullRequests";
 import { useAtomMount, useAtomValue } from "@effect/atom-react";
@@ -667,7 +668,18 @@ export function SortableThreadRow(
         ? asLaunchingThread(liveThread)
         : liveThread;
   // Keyed by variant so a card/slim switch remounts the row.
-  return <SidebarThreadRow key={rowProps.variant} {...rowProps} thread={thread} sortable={bag} />;
+  return (
+    <SidebarRowOutlet
+      thread={thread}
+      active={rowProps.isActive}
+      grouped={rowProps.groupTint !== undefined || rowProps.activeGroup !== undefined}
+      open={() => rowProps.onThreadActivate(scopeThreadRef(thread.environmentId, thread.id))}
+    >
+      {(shown) => (
+        <SidebarThreadRow key={rowProps.variant} {...rowProps} thread={shown} sortable={bag} />
+      )}
+    </SidebarRowOutlet>
+  );
 }
 export type SidebarSweepAction = "settle" | "unsettle" | "unsnooze";
 const dropVerbBadge: Record<SidebarDropVerb, ReactNode> = {

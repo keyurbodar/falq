@@ -1,3 +1,7 @@
+import { Slots, Tokens } from "@falq/sdk";
+import { projectSummary, threadSummary } from "../plugins/hostModels";
+import { HostOutlet, HostSlot } from "../plugins/hostOutlets";
+import { TitleBarItems, TitleBarTitleOutlet } from "../plugins/shellOutlets";
 import {
   composerRequiresModifier,
   composerShortcutEmpty,
@@ -459,6 +463,7 @@ import {
 } from "./ChatView.logic";
 import { useLocalStorage } from "~/hooks/useLocalStorage";
 import { useComposerHandleContext } from "../composerHandleContext";
+import { usePaneScope } from "../plugins/paneScope";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { assetEnvironment } from "../state/assets";
 import {
@@ -2042,6 +2047,7 @@ export default function ChatView(props: ChatViewProps) {
   const filesHead = gitStatusQuery.data?.headSha ?? gitStatusQuery.data?.refName ?? null;
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   const backgroundThread = use(BackgroundThreadContext);
+  const inPane = usePaneScope() !== null;
   const ownerDocument = view.document;
   const scriptKeybindings =
     environmentById.get(environmentId)?.serverConfig?.keybindings ?? DEFAULT_RESOLVED_KEYBINDINGS;
@@ -2252,8 +2258,11 @@ export default function ChatView(props: ChatViewProps) {
   const onInterruptStable = useStableCallback(onInterrupt);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- window listener for the desktop snapshot event that focuses the composer
   useEffect(
-    () => (embedded || poppedOut ? undefined : subscribeSnapShotComposerFocus(focusComposerStable)),
-    [embedded, poppedOut, focusComposerStable],
+    () =>
+      embedded || backgroundThread || poppedOut
+        ? undefined
+        : subscribeSnapShotComposerFocus(focusComposerStable),
+    [embedded, backgroundThread, poppedOut, focusComposerStable],
   );
   const insertArtifactTemplate = (template: CodexArtifactTemplate) => {
     const composer = composerRef.current;
@@ -2575,7 +2584,8 @@ export default function ChatView(props: ChatViewProps) {
   useFocusComposerOnThreadOpen(
     activeThreadRef,
     workspaceLayoutElement,
-    !embedded,
+    // Several tiled chats would take the focus from each other.
+    !embedded && !inPane,
     terminalUiState.terminalOpen,
     isCoarsePointer ? ignoreComposerFocus : focusComposerStable,
   );
@@ -2584,6 +2594,7 @@ export default function ChatView(props: ChatViewProps) {
   useEffect(() => {
     if (
       embedded ||
+      backgroundThread ||
       !activeThread?.id ||
       terminalUiState.terminalOpen ||
       isMobileViewport ||
@@ -2627,6 +2638,7 @@ export default function ChatView(props: ChatViewProps) {
   }, [
     activeThread?.id,
     embedded,
+    backgroundThread,
     focusComposerStable,
     isCoarsePointer,
     isMobileViewport,
@@ -3412,7 +3424,7 @@ export default function ChatView(props: ChatViewProps) {
     copyActiveThreadReferenceStable,
   ]);
 
-  usePasteToFocusComposer(embedded ? null : activeThreadId, composerRef);
+  usePasteToFocusComposer(embedded || backgroundThread ? null : activeThreadId, composerRef);
   // A delegated task is a remote thread's subagent.
   const isSubagentThread =
     activeThread?.lineage.relationshipToParent === "subagent" || delegatedFrom !== null;
@@ -4040,6 +4052,7 @@ export default function ChatView(props: ChatViewProps) {
     projectId: detailsProjectId,
     worktreePath: detailsWorktreePath,
   } = activeThread;
+  const extensionThread = () => (activeThreadShell ? threadSummary(activeThreadShell) : null);
   const detailsTaskList = embedded ? null : findLatestTaskList(serverProjection);
 
   const content = (
@@ -4064,50 +4077,73 @@ export default function ChatView(props: ChatViewProps) {
         onMouseUp={preventMiddleClickPasteOutsideEditable}
       >
         {embedded ? null : (
-          <header
-            ref={threadPanelPopoverAnchorRef}
-            data-chat-header
-            className={cn(
-              "relative bg-background [[data-panel-animations=true]_&]:motion-safe:transition-[padding-left] [[data-panel-animations=true]_&]:motion-safe:duration-(--panel-animation-duration) [[data-panel-animations=true]_&]:motion-safe:ease-out",
-              isElectron
-                ? cn(
-                    "drag-region flex h-[var(--workspace-topbar-height)] min-h-[var(--workspace-topbar-height)] shrink-0 items-center px-3 sm:px-5",
-                    reserveTitleBarControlInset &&
-                      !inlineRightPanelOwnsTitleBar &&
-                      "wco:pr-(--workspace-native-controls-inset)",
-                  )
-                : "flex h-[var(--workspace-topbar-height)] min-h-[var(--workspace-topbar-height)] shrink-0 items-center pl-(--workspace-gutter-start) pr-(--workspace-gutter-end)",
-              COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS,
-            )}
+          <HostOutlet
+            token={Tokens.Header}
+            model={() => ({
+              title: activeThread.title,
+              thread: extensionThread(),
+              project: activeProject ? projectSummary(activeProject) : null,
+            })}
           >
-            {isElectron && rightPanelControlsAtRoot ? (
-              <span
-                aria-hidden
-                className="pointer-events-none fixed top-[var(--workspace-controls-top)] right-[var(--workspace-controls-right)] h-[var(--workspace-topbar-height)] w-28 [-webkit-app-region:no-drag]"
-              />
-            ) : null}
-            {!rightPanelControlsAtRoot && !rightPanelControlsInPanel ? panelLayoutControls : null}
-            {inlineRightPanelOwnsTitleBar ? threadPanelHeaderControl : null}
-            <ChatHeader
-              activeThreadEnvironmentId={activeThread.environmentId}
-              activeThreadId={activeThread.id}
-              isServerThread={isServerThread}
-              activeThreadTitle={activeThread.title}
-              activeThreadLinkOrigin={
-                activeThreadShell?.linkOrigin == null
-                  ? null
-                  : (originEnvironmentLabel ?? activeThreadShell.linkOrigin.label)
-              }
-              activeProject={activeProject ?? null}
-              originTitle={originLink?.title ?? null}
-              originDescription={originLink?.description ?? null}
-              onOpenOrigin={openOriginStable}
-              rightPanelOpen={inlineRightPanelOwnsTitleBar}
-              // A pop-out is pinned to its thread, so its project is a label there.
-              {...(poppedOut ? {} : { onNewThreadInProject: handleNewThreadInActiveProjectStable })}
-              {...(threadFindEnabled ? { onFindInThread: openThreadFindStable } : {})}
-            />
-          </header>
+            {(passed) => (
+              <header
+                ref={threadPanelPopoverAnchorRef}
+                data-chat-header
+                className={cn(
+                  "relative bg-background [[data-panel-animations=true]_&]:motion-safe:transition-[padding-left] [[data-panel-animations=true]_&]:motion-safe:duration-(--panel-animation-duration) [[data-panel-animations=true]_&]:motion-safe:ease-out",
+                  isElectron
+                    ? cn(
+                        "drag-region flex h-[var(--workspace-topbar-height)] min-h-[var(--workspace-topbar-height)] shrink-0 items-center px-3 sm:px-5",
+                        reserveTitleBarControlInset &&
+                          !inlineRightPanelOwnsTitleBar &&
+                          "wco:pr-(--workspace-native-controls-inset)",
+                      )
+                    : "flex h-[var(--workspace-topbar-height)] min-h-[var(--workspace-topbar-height)] shrink-0 items-center pl-(--workspace-gutter-start) pr-(--workspace-gutter-end)",
+                  COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS,
+                )}
+              >
+                {isElectron && rightPanelControlsAtRoot ? (
+                  <span
+                    aria-hidden
+                    className="pointer-events-none fixed top-[var(--workspace-controls-top)] right-[var(--workspace-controls-right)] h-[var(--workspace-topbar-height)] w-28 [-webkit-app-region:no-drag]"
+                  />
+                ) : null}
+                {!rightPanelControlsAtRoot && !rightPanelControlsInPanel
+                  ? panelLayoutControls
+                  : null}
+                {inlineRightPanelOwnsTitleBar ? threadPanelHeaderControl : null}
+                <TitleBarItems side="left" />
+                <TitleBarTitleOutlet>
+                  <ChatHeader
+                    activeThreadEnvironmentId={activeThread.environmentId}
+                    activeThreadId={activeThread.id}
+                    isServerThread={isServerThread}
+                    activeThreadTitle={passed?.title ?? activeThread.title}
+                    activeThreadLinkOrigin={
+                      activeThreadShell?.linkOrigin == null
+                        ? null
+                        : (originEnvironmentLabel ?? activeThreadShell.linkOrigin.label)
+                    }
+                    activeProject={activeProject ?? null}
+                    originTitle={originLink?.title ?? null}
+                    originDescription={originLink?.description ?? null}
+                    onOpenOrigin={openOriginStable}
+                    rightPanelOpen={inlineRightPanelOwnsTitleBar}
+                    // A pop-out is pinned to its thread, so its project is a label there.
+                    {...(poppedOut
+                      ? {}
+                      : { onNewThreadInProject: handleNewThreadInActiveProjectStable })}
+                    {...(threadFindEnabled ? { onFindInThread: openThreadFindStable } : {})}
+                  />
+                </TitleBarTitleOutlet>
+                <HostSlot
+                  slot={Slots.HeaderActions}
+                  model={() => ({ thread: extensionThread() })}
+                />
+                <TitleBarItems side="right" />
+              </header>
+            )}
+          </HostOutlet>
         )}
 
         <div className="relative flex min-h-0 min-w-0 flex-1">
@@ -4324,11 +4360,21 @@ export default function ChatView(props: ChatViewProps) {
                             : undefined
                         }
                       >
-                        <DraftHeroHeadline
-                          draftId={draftId}
-                          activeProjectRef={activeProjectRef}
-                          activeProjectTitle={activeProject?.title ?? null}
-                        />
+                        <HostOutlet
+                          token={Tokens.ChatEmptyState}
+                          model={() => ({
+                            projectId: activeProject?.id ?? null,
+                            setDraft: (text) => composerRef.current?.replaceDraft(text),
+                          })}
+                        >
+                          {() => (
+                            <DraftHeroHeadline
+                              draftId={draftId}
+                              activeProjectRef={activeProjectRef}
+                              activeProjectTitle={activeProject?.title ?? null}
+                            />
+                          )}
+                        </HostOutlet>
                       </div>
                     </div>
                   ) : null}

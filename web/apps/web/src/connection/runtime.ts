@@ -18,8 +18,19 @@ import { readPrimaryBearerToken } from "../environments/primary/accessKey";
 import { isLocalEnvironmentDisabled } from "../localEnvironment";
 
 import * as Runtime from "../lib/runtime";
+import { observeExtensionEvents } from "../plugins/extensionEvents";
 import * as BackgroundActivityReporter from "../lib/backgroundActivityReporter";
 import * as ConnectionPlatform from "./platform";
+
+type FalqTransportOptions = Parameters<typeof makeFalqTransport>[0];
+type FalqSocket = ReturnType<NonNullable<FalqTransportOptions["webSocket"]>>;
+
+/** The transport's own socket, which extension events are also read from. */
+const openFalqSocket = (url: string, protocols: ReadonlyArray<string>): FalqSocket => {
+  const socket = new WebSocket(url, [...protocols]);
+  observeExtensionEvents(socket);
+  return socket as unknown as FalqSocket;
+};
 
 /** Only the local machine's environment feeds theme palettes; skip remote theme streams unless local is off and host lookup runs asynchronously. */
 export function shouldSubscribeEnvironmentThemes(target: ConnectionTarget): boolean {
@@ -68,6 +79,7 @@ const layerProvidedClientConnection = layerClientState.pipe(
       pingInterval: "10 seconds",
       primaryTransport: makeFalqTransport({
         bearerToken: Effect.promise(readPrimaryBearerToken).pipe(Effect.map(Option.fromNullishOr)),
+        webSocket: openFalqSocket,
       }),
     }),
   ),

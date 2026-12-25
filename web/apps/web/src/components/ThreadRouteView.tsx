@@ -20,6 +20,9 @@ import { SidebarInset } from "./ui/sidebar";
 import { useComposerDraftStore } from "../composerDraftStore";
 import { isElectron } from "../env";
 import { useSidebarPendingFileDropStore } from "../sidebarPendingFileDropStore";
+import { useThreadRouteTarget } from "../hooks/useThreadRouteTarget";
+import { publicTargetId, resolvePublicThreadId } from "../plugins/hostModels";
+import { usePaneScope, usePaneThreadId } from "../plugins/paneScope";
 import { useThreadPopout } from "../threadPopoutStore";
 import { useAnyEnvironmentHiding, useQuietThreadShell } from "../state/entities";
 import { environmentUnreachableAtom } from "../state/presentation";
@@ -80,7 +83,15 @@ export function useThreadLoadFailure(
  * layout, since an element only survives a route swap when the same parent renders it. Draft
  * promotion runs in the draft store; this only follows the redirect it leaves behind.
  */
-export function ThreadRouteView({ target }: { target: ThreadRouteTarget }) {
+export function ThreadRouteView({ target: routeTarget }: { target: ThreadRouteTarget }) {
+  // In a tiled pane the pane says which thread this is, and only the pane of the thread in the
+  // address may change the address.
+  const inPane = usePaneScope() !== null;
+  const routeId = publicTargetId(useThreadRouteTarget());
+  const paneThreadId = usePaneThreadId(publicTargetId(routeTarget));
+  const paneTarget = inPane && paneThreadId !== null ? resolvePublicThreadId(paneThreadId) : null;
+  const target = paneTarget ?? routeTarget;
+  const followsRoute = !inPane || paneThreadId === routeId;
   const navigate = useNavigate();
   // Matches still name the thread being left while a navigation away from it loads.
   const navigating = useRouterState({ select: (state) => state.isLoading });
@@ -180,11 +191,11 @@ export function ThreadRouteView({ target }: { target: ThreadRouteTarget }) {
       const { clearPendingFileDropsForThread } = useSidebarPendingFileDropStore.getState();
       clearPendingFileDropsForThread(target.threadRef);
       // A navigation under way, such as archive opening the project's draft, is not replaced.
-      if (!navigating) {
+      if (!navigating && followsRoute) {
         void navigate({ to: "/", replace: true });
       }
     }
-  }, [bootstrapComplete, navigate, navigating, renderState, target]);
+  }, [bootstrapComplete, followsRoute, navigate, navigating, renderState, target]);
 
   let view: React.ReactNode = null;
   let redirect: React.ReactNode = null;
@@ -267,11 +278,34 @@ export function ThreadRouteView({ target }: { target: ThreadRouteTarget }) {
     );
   }
 
+  if (!followsRoute) {
+    const missing = view === null && (redirect !== null || renderState === "missing");
+    redirect = missing ? <PaneThreadGoneState /> : null;
+  }
+
   return (
-    <SidebarInset className="h-svh min-h-0 overflow-hidden overscroll-y-none md:h-dvh">
+    <SidebarInset
+      className={
+        inPane
+          ? "h-full min-h-0 overflow-hidden overscroll-y-none"
+          : "h-svh min-h-0 overflow-hidden overscroll-y-none md:h-dvh"
+      }
+    >
       {view}
       {redirect}
     </SidebarInset>
+  );
+}
+
+function PaneThreadGoneState() {
+  return (
+    <Empty className="flex-1">
+      <EmptyHeader>
+        <EmptyTitle>
+          <T>This thread is not available</T>
+        </EmptyTitle>
+      </EmptyHeader>
+    </Empty>
   );
 }
 

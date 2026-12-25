@@ -30,6 +30,7 @@ import {
   type RefObject,
 } from "react";
 
+import type { ExtensionCommandItem, ExtensionMentionItem } from "../../plugins/composerExtensions";
 import { type ComposerSlashCommand, type ComposerTriggerKind } from "../../composer-logic";
 import { observeResize } from "~/lib/observeResize";
 import { cn } from "~/lib/utils";
@@ -43,6 +44,8 @@ import { ComposerBanner } from "./ComposerBanner";
 import { resolvePullRequestState } from "../git/pullRequestPresentation";
 
 export type ComposerCommandItem =
+  | ExtensionMentionItem
+  | ExtensionCommandItem
   | {
       id: string;
       type: "path";

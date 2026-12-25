@@ -267,6 +267,8 @@ import {
   SidebarThreadGroup,
   useSidebarOutlines,
 } from "./sidebar/SidebarThreadGroup";
+import { Slots } from "@falq/sdk";
+import { SidebarSlotOutlet } from "../plugins/shellOutlets";
 import { SidebarChromeFooter, SidebarChromeHeader } from "./sidebar/SidebarChrome";
 import { isSidebarUtilityPage } from "./sidebar/mainAppLocation";
 import { onNavigationBlocked } from "../lib/navigationBlockers";
@@ -3727,6 +3729,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   return (
     <SidebarFolderDrop>
       <SidebarChromeHeader isElectron={isElectron} />
+      <SidebarSlotOutlet slot={Slots.SidebarHeader} />
       <SidebarContent
         ref={sidebarContentRef}
         className={cn(
@@ -4448,7 +4451,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             </DndContext>
           ) : null}
         </SidebarGroup>
+        <SidebarSlotOutlet slot={Slots.SidebarSections} />
       </SidebarContent>
+      <SidebarSlotOutlet slot={Slots.SidebarFooter} />
       <SidebarChromeFooter isElectron={isElectron} />
     </SidebarFolderDrop>
   );

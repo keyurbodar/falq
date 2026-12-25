@@ -175,6 +175,8 @@ export class KeybindingController {
 }
 
 export interface CommandScopeProps {
+  /** `global` covers the whole page, wherever the focus is, and adds no element to it. */
+  readonly scope?: "global";
   /** Turns on `focus:<name>` while the focus is inside. */
   readonly focus?: string;
   /** Turns on `view:<name>` while this is mounted. */
@@ -193,6 +195,7 @@ const NO_COMMANDS: ScopeCommands = {};
 
 /** Names a part of the page for `when` clauses and commands. Its element has no box of its own. */
 export function CommandScope({
+  scope,
   focus,
   view,
   keeps,
@@ -203,14 +206,15 @@ export function CommandScope({
   const threadId = usePaneThreadId();
   const ref = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
-    const element = ref.current;
+    const element = scope === "global" ? document.documentElement : ref.current;
     if (!controller || !element) return;
     return controller.setScope(element, { focus, keeps, commands, threadId });
-  }, [controller, focus, keeps, commands, threadId]);
+  }, [controller, scope, focus, keeps, commands, threadId]);
   useEffect(
     () => (controller && view !== undefined ? controller.addView(view) : undefined),
     [controller, view],
   );
+  if (scope === "global") return children;
   return (
     <div ref={ref} style={{ display: "contents" }}>
       {children}

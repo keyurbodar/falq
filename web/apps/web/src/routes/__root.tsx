@@ -53,6 +53,15 @@ import { primaryServerConfigAtom, primaryServerWelcomeAtom } from "../state/serv
 import { readProject } from "../state/entities";
 
 import { isChunkLoadError } from "../lib/chunkReloadGuard";
+import { appPluginRuntime } from "../plugins/appRuntime";
+import {
+  ExtensionSync,
+  HostTopics,
+  PluginPage,
+  ShellAppOutlet,
+  usePluginChrome,
+} from "../plugins/hostShell";
+import { SealedSecurityDialogHost, TopLayerDialogs } from "../plugins/sealedHosts";
 
 export const Route = createRootRoute({
   beforeLoad: async () => {
@@ -139,8 +148,11 @@ function RootRouteBranch() {
     <>
       <ReopenClosedViewShortcut />
       {/* Each of these draws in the window the user works in when it opens: see DialogWindow. */}
-      <ConfirmDialogHost />
-      <WorktreeLayoutApprovalDialogHost />
+      <TopLayerDialogs>
+        <ConfirmDialogHost />
+        <WorktreeLayoutApprovalDialogHost />
+      </TopLayerDialogs>
+      <SealedSecurityDialogHost />
       <CustomSnoozeDialogHost />
       <ThreadGroupDialogHost />
       <ThreadHandoffDialogHost />
@@ -149,14 +161,32 @@ function RootRouteBranch() {
       <AddProjectToMachineDialogHost />
       {import.meta.env.DEV && primaryEnvironmentAuthenticated ? <DevReplayHost /> : null}
       {primaryEnvironmentAuthenticated ? <EventRouter /> : null}
-      <CommandPalette>
-        <AppSidebarLayout>
-          <Outlet />
-        </AppSidebarLayout>
-        {/* Beside the layout, so a pop-out does not read the main window's sidebar state. */}
-        <ThreadPopoutHost />
-      </CommandPalette>
+      {primaryEnvironmentAuthenticated ? <ExtensionSync runtime={appPluginRuntime()} /> : null}
+      <HostTopics />
+      <ShellAppOutlet>
+        <CommandPalette>
+          <AppPage />
+          {/* Beside the layout, so a pop-out does not read the main window's sidebar state. */}
+          <ThreadPopoutHost />
+        </CommandPalette>
+      </ShellAppOutlet>
     </>
+  );
+}
+
+/** The current page inside the sidebar layout. An extension's `full` page takes the window. */
+function AppPage() {
+  const chrome = usePluginChrome();
+  // The router reads /p/name as a thread's address, so extensions' paths never reach its outlet.
+  if (chrome === "full") return <PluginPage chrome="full" notFound={<RootRouteNotFoundView />} />;
+  return (
+    <AppSidebarLayout>
+      {chrome === "none" ? (
+        <Outlet />
+      ) : (
+        <PluginPage chrome="app" notFound={<RootRouteNotFoundView />} />
+      )}
+    </AppSidebarLayout>
   );
 }
 

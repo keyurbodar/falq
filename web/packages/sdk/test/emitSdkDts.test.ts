@@ -22,6 +22,14 @@ export default definePlugin((sdk) => {
   sdk.registerToolCard("bash", ({ outputText }) => <pre>{outputText}</pre>);
   sdk.registerSlot(Slots.StatusBarRight, ({ threadId }) => <span>{threadId}</span>, { order: 10 });
   sdk.registerCommand({ id: "open", title: "Open", run: async () => sdk.rpc<{ ok: boolean }>("open", { a: 1 }) });
+  const { Badge, Button, Dialog, Popover, Tabs, Tooltip } = sdk.ui;
+  sdk.registerPage("/p/ui", () => (
+    <Dialog open onOpenChange={(open) => void open} title="Demo" footer={<Button size="sm">OK</Button>}>
+      <Tabs tabs={[{ id: "a", title: "A", content: <Badge variant="info">1</Badge> }]} />
+      <Popover trigger={<Button variant="ghost" aria-label="More" />} side="top">Hi</Popover>
+      <Tooltip content="Help"><span>?</span></Tooltip>
+    </Dialog>
+  ));
   const slot = sdk.pageSlot("count", 0);
   slot.set(slot.get() + 1);
   return () => slot.clear();
@@ -37,6 +45,7 @@ export default definePlugin((sdk) => {
   sdk.wrap(Tokens.ChatMessage, () => null, { key: "bash" });
   sdk.registerSlot(Slots.ComposerMentions, () => null);
   sdk.pageSlot("handler", () => {});
+  sdk.registerPage("/p/bad", () => <sdk.ui.Button variant="loud" />);
 });
 `;
 
@@ -92,6 +101,13 @@ describe("sdk.d.ts", () => {
     }
   });
 
+  it("declares sdk.ui", () => {
+    expect(source).toMatch(/readonly ui: FalqUi;/);
+    for (const name of ["Button", "Badge", "Tabs", "Dialog", "Popover", "Tooltip", "Portal"]) {
+      expect(source).toMatch(new RegExp(`readonly ${name}: ComponentType<${name}Props>;`));
+    }
+  });
+
   it("does not show the host's side", () => {
     expect(source).not.toContain("HostBridge");
   });
@@ -103,6 +119,6 @@ describe("sdk.d.ts", () => {
     ]);
     expect(good).toBe("");
     const lines = Array.from(bad.matchAll(/bad\.tsx[(:](\d+)/g), ([, line]) => Number(line));
-    expect(Array.from(new Set(lines))).toEqual([5, 6, 7, 8]);
+    expect(Array.from(new Set(lines))).toEqual([5, 6, 7, 8, 9]);
   }, 60_000);
 });

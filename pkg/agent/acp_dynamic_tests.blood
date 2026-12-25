@@ -781,3 +781,661 @@ test "agent messages may leave optional fields out or send them as null" {
     assert fs.line is .None && fs.limit == .Some(2i64)
     assert !acp_parse_initialize("{\"protocolVersion\":1,\"agentCapabilities\":null}")?.load_session
 }
+
+/// An agent whose capabilities are `$2` and whose permission request is `$3`. It logs every line it reads
+/// to `$1`. Its first session is `s-1`, and session `gone` is one it has lost.
+priv const MOCK_FULL_ACP: str = r##"
+say() { printf '%s\n' "$1"; }
+val() { rest=${1#*\"$2\":\"}; printf '%s' "${rest%%\"*}"; }
+update() { say "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"$sid\",\"update\":$1}}"; }
+text() { update "{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"$1\"}}"; }
+ok() { say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$1}"; }
+refuse() { say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$1,\"message\":\"no\"}}"; }
+ask() {
+  say "{\"jsonrpc\":\"2.0\",\"id\":\"$1\",\"method\":\"$2\",\"params\":$3}"
+  IFS= read -r reply
+  printf '%s => %s\n' "$1" "$reply" >> "$log"
+}
+await() { while IFS= read -r line; do printf '%s\n' "$line" >> "$log"; case "$line" in *"$1"*) return ;; esac; done; }
+log="$1"
+sid=s-1
+replayed='{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"old","_meta":{"isReplay":true},"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"REPLAY"}}}}'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$log"
+  rest=${line#*\"id\":}; id=${rest%%[,\}]*}
+  case "$line" in
+    *'"method":"initialize"'*) ok "$2" ;;
+    *'"method":"authenticate"'*|*'"method":"auth/login"'*) ok '{}' ;;
+    *'"method":"session/new"'*) ok '{"sessionId":"s-1"}' ;;
+    *'"method":"session/resume"'*'"sessionId":"gone"'*) refuse -32002 ;;
+    *'"method":"session/load"'*|*'"method":"session/resume"'*)
+      sid=$(val "$line" sessionId)
+      say "$replayed"
+      ok '{}'
+      say "$replayed"
+      update '{"sessionUpdate":"tool_call","toolCallId":"r1","title":"REPLAY","_meta":{"isReplay":true}}' ;;
+    *'"method":"session/fork"'*) ok '{"sessionId":"s-fork"}' ;;
+    *'"method":"session/list"'*) ok '{"sessions":[{"sessionId":"a","cwd":"/w","title":"First","updatedAt":"2026-01-01T00:00:00Z"},{"sessionId":"b"}],"nextCursor":"p2"}' ;;
+    *'"method":"session/delete"'*) refuse -32002 ;;
+    *'"method":"session/close"'*) ok '{}' ;;
+    *'"method":"session/prompt"'*permcheck*)
+      update '{"sessionUpdate":"tool_call","toolCallId":"known","title":"make test","kind":"execute","rawInput":{"command":"make test"}}'
+      ask p-1 session/request_permission "$3"
+      ask p-2 session/request_permission "$3"
+      ok '{"stopReason":"end_turn"}' ;;
+    *'"method":"session/prompt"'*elicit*)
+      ask e-1 elicitation/create "$3"
+      ok '{"stopReason":"end_turn"}' ;;
+    *'"method":"session/prompt"'*mcpcheck*)
+      ask m-1 mcp/connect '{"serverId":"srv"}'
+      ask m-2 mcp/message "{\"connectionId\":\"$(val "$reply" connectionId)\",\"method\":\"tools/list\",\"params\":{\"n\":1}}"
+      ask m-3 mcp/message '{"serverId":"srv","requestId":"q","method":"boom"}'
+      ask m-4 mcp/connect '{"serverId":"other"}'
+      ask m-5 mcp/disconnect '{"connectionId":"x"}'
+      ok '{"stopReason":"end_turn"}' ;;
+    *'"method":"session/prompt"'*rich*)
+      update '{"sessionUpdate":"tool_call","toolCallId":"t1","title":"build","kind":"execute","status":"in_progress","content":[{"type":"terminal","terminalId":"T"}]}'
+      update '{"sessionUpdate":"terminal_output_chunk","terminalId":"T","data":"YfCf"}'
+      update '{"sessionUpdate":"terminal_output_chunk","terminalId":"T","data":"popi"}'
+      update '{"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"failed"}'
+      update '{"sessionUpdate":"tool_call","toolCallId":"t2","title":"edit","kind":"edit","content":[{"type":"content","content":{"type":"text","text":"one"}}]}'
+      update '{"sessionUpdate":"tool_call_update","toolCallId":"t2","content":[{"type":"content","content":{"type":"text","text":"one two"}}]}'
+      diff='{"type":"diff","path":"/w/a","oldText":"x","newText":"y"}'
+      update "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"t2\",\"content\":[$diff]}"
+      update "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"t2\",\"status\":\"completed\",\"content\":[$diff]}"
+      update '{"sessionUpdate":"usage_update","used":1200,"size":200000,"cost":{"amount":0.25,"currency":"USD"}}'
+      ok '{"stopReason":"end_turn","_meta":{"model":"big-2"},"usage":{"inputTokens":9,"outputTokens":4,"cachedReadTokens":3,"cachedWriteTokens":2,"thoughtTokens":1}}' ;;
+    *'"method":"session/prompt"'*again*)
+      update '{"sessionUpdate":"usage_update","usedTokens":1300,"maxTokens":200000,"cost":0.75}'
+      ok '{"stopReason":"end_turn"}' ;;
+    *'"method":"session/prompt"'*stubborn*)
+      text draft
+      await '"method":"_session/steer"'
+      rest=${line#*\"id\":}; steer=${rest%%[,\}]*}
+      case "$line" in
+        *louder*) say "{\"jsonrpc\":\"2.0\",\"id\":$steer,\"error\":{\"code\":-32601,\"message\":\"no\"}}"; await '"method":"session/cancel"' ;;
+        *) say "{\"jsonrpc\":\"2.0\",\"id\":$steer,\"result\":{}}"; text "+$(val "$line" message)" ;;
+      esac
+      ok '{"stopReason":"end_turn"}' ;;
+    *'"method":"session/prompt"'*steerme*)
+      update '{"sessionUpdate":"tool_call","toolCallId":"t1","title":"long job"}'
+      text draft
+      await '"method":"session/cancel"'
+      ok '{"stopReason":"cancelled"}' ;;
+    *'"method":"session/prompt"'*nap*)
+      text zzz
+      sleep 1
+      ok '{"stopReason":"end_turn"}' ;;
+    *'"method":"session/prompt"'*)
+      text "$sid:$(val "$line" text)"
+      ok '{"stopReason":"end_turn"}' ;;
+  esac
+done
+"##
+
+priv const FULL_CAPS: str = r##"{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"mcpCapabilities":{"http":false,"acp":true},"sessionCapabilities":{"resume":{},"fork":{},"list":{},"delete":{},"close":{}}},"authMethods":[{"id":"tty","type":"terminal"},{"id":"agent-login"}]}"##
+
+priv fn full_turn(dir: str, prompt: str, request_json: str = "{}") -> AcpTurnRequest {
+    let req = dyn_turn(dir, prompt)
+    req.launch.args = ["-c", MOCK_FULL_ACP, "mock-acp", "${dir}/agent.log", FULL_CAPS, request_json.clone()]
+    req
+}
+
+/// The names of the methods the agent was called with, in order.
+priv fn called_methods(log: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in log.lines() {
+        let parts = line.split("\"method\":\"")
+        if !line.contains(" => ") && parts.len() > 1u64 {
+            out.push(parts[1].split("\"")[0].clone())
+        }
+    }
+    out
+}
+
+test "a stored session is resumed, else loaded, and its replayed history is never shown, not even late" {
+    let seen = std.sync.Shared.new_mutex<Vec<Event>>([])
+    defer std.sync.Shared.release_mutex<Vec<Event>>(move seen)
+    provide { std.sys.Host, RecordingSink(seen), TurnAbort.None, NoopTurnControl, AcpSessions.None } {
+        let td = std.r#test.TempDir.with_prefix("falq-acp-full")?
+        defer { td.close() ?? () }
+        let log_path = "${td.path()}/agent.log"
+        let no_resume = FULL_CAPS.replace("\"resume\":{},", "")
+        for (id, caps, want) in [
+            ("old", FULL_CAPS.clone(), "initialize session/resume session/prompt"),
+            ("old", no_resume, "initialize session/load session/prompt"),
+            ("gone", FULL_CAPS.clone(), "initialize session/resume session/load session/prompt"),
+            ("", FULL_CAPS.clone(), "initialize session/new session/prompt"),
+        ] {
+            std.sys.Fs.write_atomic(log_path, b"")?
+            let req = full_turn(td.path(), "hello")
+            req.launch.args[4] = caps.clone()
+            req.session_id = id.clone()
+            let out = run_acp_turn(req)?
+            assert std.text.join(called_methods(std.sys.Fs.read_text(log_path)?), " ") == want
+            assert out.text == (if id.is_empty() { "s-1:hello" } else { "${id}:hello" })
+            let evs = take_events(seen)
+            assert evs.len() == 2u64 && evs[0] == .TextDelta { text: out.text } && evs[1] is .TurnFinished { .. }
+        }
+        // A fresh context ignores the stored session.
+        let fresh = full_turn(td.path(), "hello")
+        fresh.session_id = "old"
+        fresh.fresh_context = true
+        assert run_acp_turn(fresh)?.provider_session_id == "s-1"
+    }
+}
+
+test "stored sessions can be forked, listed, deleted and closed, by the session or by its thread" {
+    let pool = std.sync.Shared.new_mutex<AcpPoolState>(AcpPoolState.new())
+    provide { std.sys.Host } {
+        defer std.sync.Shared.release_mutex_with<AcpPoolState>(move pool, { move p => p.close_all() })
+        let td = std.r#test.TempDir.with_prefix("falq-acp-full")?
+        defer { td.close() ?? () }
+        provide { DynSink, TurnAbort.None, NoopTurnControl, AcpSessionPool(pool) } {
+            let _ = run_acp_turn(full_turn(td.path(), "hello"))?
+            assert AcpSessions.fork_session("thr-dyn", "dyn")? == "s-fork"
+            let page = AcpSessions.list_sessions("thr-dyn", "dyn", AcpSessionQuery { cwd: "/w", cursor: "p1" })?
+            assert page.next_cursor == "p2" && page.sessions.len() == 2u64
+            assert page.sessions[0] == AcpStoredSession { session_id: "a", cwd: "/w", title: "First", updated_at: "2026-01-01T00:00:00Z" }
+            assert page.sessions[1] == AcpStoredSession { session_id: "b" }
+            // The agent has already lost it, which is as good as deleted.
+            AcpSessions.delete_session("thr-dyn", "dyn", "a")?
+            let log = std.sys.Fs.read_text("${td.path()}/agent.log")?
+            assert log.contains("\"method\":\"session/list\",\"params\":{\"cwd\":\"/w\",\"cursor\":\"p1\"}")
+            assert log.contains("\"params\":{\"sessionId\":\"s-1\",\"cwd\":\"${td.path()}\",\"mcpServers\":[]}")
+            assert AcpSessions.snapshot("thr-dyn", "dyn") is .Some(_)
+
+            // Closing the thread's own session leaves nothing to reuse.
+            AcpSessions.close_session("thr-dyn", "dyn", "s-1")?
+            assert AcpSessions.snapshot("thr-dyn", "dyn") is .None
+            let nobody: Result<str, LlmError> = try AcpSessions.fork_session("thr-dyn", "dyn")
+            assert nobody is .Err(e) && e.status == 404u64
+            let _ = run_acp_turn(dyn_turn(td.path(), "hello"))?
+            let unable: Result<str, LlmError> = try AcpSessions.fork_session("thr-dyn", "dyn")
+            assert unable is .Err(e2) && e2.status == 501u64
+        }
+    }
+}
+
+test "antigravity logs in before its first session, with a method that needs no terminal" {
+    provide { std.sys.Host, DynSink, TurnAbort.None, NoopTurnControl, AcpSessions.None } {
+        let td = std.r#test.TempDir.with_prefix("falq-acp-full")?
+        defer { td.close() ?? () }
+        let req = full_turn(td.path(), "hello")
+        req.harness = "antigravity"
+        let _ = run_acp_turn(req)?
+        let log = std.sys.Fs.read_text("${td.path()}/agent.log")?
+        assert called_methods(log) == ["initialize", "authenticate", "session/new", "session/prompt"]
+        assert log.contains("\"params\":{\"methodId\":\"agent-login\"}")
+    }
+}
+
+/// Announces its options and commands a moment after `session/new` has answered.
+priv const MOCK_LATE_ACP: str = r##"
+say() { printf '%s\n' "$1"; }
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$1"
+  rest=${line#*\"id\":}; id=${rest%%[,\}]*}
+  case "$line" in
+    *'"method":"initialize"'*) say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"mcpCapabilities\":{\"http\":true},\"sessionCapabilities\":{\"close\":{},\"delete\":{}}}}}" ;;
+    *'"method":"session/new"'*)
+      say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"p-1\",\"modes\":{\"currentModeId\":\"m\",\"availableModes\":[{\"id\":\"m\"}]}}}"
+      sleep 0.2
+      say '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"p-1","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"late"}]}}}'
+      sleep 0.1
+      say '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"p-1","update":{"sessionUpdate":"config_option_update","configOptions":[{"id":"llm","category":"model","currentValue":"m1","options":[{"value":"m1"},{"value":"m2"}]}]}}}' ;;
+    *'"method":"session/'*) say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
+  esac
+done
+"##
+
+test "a probe waits for settings that come late, then removes its session" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-acp-probe")?
+        defer { td.close() ?? () }
+        let log_path = "${td.path()}/agent.log"
+        let req = dyn_turn(td.path(), "")
+        req.harness = "omp"
+        req.session_id = "never-resumed"
+        req.launch.args = ["-c", MOCK_LATE_ACP, "mock-acp", log_path.clone()]
+        // It leaves as soon as it has heard both, long before this grace is over.
+        let snap = probe_harness_acp(req, 15000u64)?
+        assert snap.session_id == "p-1" && snap.commands_json.contains("late") && snap.available_modes == ["m"]
+        assert snap.model == "m1" && snap.config_options_json.contains("\"m2\"")
+        assert snap.capabilities.mcp_http && snap.capabilities.session_close && snap.capabilities.elicitation && !snap.capabilities.native_fork
+        assert called_methods(std.sys.Fs.read_text(log_path)?) == ["initialize", "session/new", "session/close", "session/delete"]
+
+        let hasty = probe_harness_acp(req, 1u64)?
+        assert hasty.session_id == "p-1" && hasty.commands_json == "[]"
+    }
+}
+
+/// Answers each question with the next of `answers`, `.None` once they run out, and keeps what was asked.
+priv layer DynAnswers(answers: std.sync.Shared<std.sync.Mutex<Vec<str>>>, asked: std.sync.Shared<std.sync.Mutex<Vec<str>>>): TurnControl {
+    fn is_cancelled() -> bool { false }
+    fn drain_steer() -> Vec<str> { [] }
+    fn request_confirm(_call_id: str, _tool: str, _args_json: str) -> bool { false }
+    fn request_question(_call_id: str, question: str, options: Vec<str>) -> Option<str> {
+        std.sync.Shared.with_mutex<Vec<str>, ()>(asked, { mut v => v.push("${question}|${std.text.join(options, ",")}") })
+        std.sync.Shared.with_mutex<Vec<str>, Option<str>>(answers, { mut v => (try v.remove(0u64)).ok() })
+    }
+}
+
+priv const ONE_FIELD: str = r##"{"sessionId":"s-1","mode":"form","message":"How many?","requestedSchema":{"type":"object","properties":{"count":{"type":"integer","title":"Copies"}},"required":["count"]}}"##
+priv const TWO_FIELDS: str = r##"{"sessionId":"s-1","mode":"form","message":"Deploy","requestedSchema":{"type":"object","properties":{"env":{"type":"string","enum":["dev","prod"]},"dry":{"type":"boolean"},"tags":{"type":"array","items":{"type":"string","enum":["x","y"]}}},"required":["env"]}}"##
+priv const ONE_CHOICE: str = r##"{"sessionId":"s-1","mode":"form","message":"Where?","requestedSchema":{"type":"object","properties":{"env":{"oneOf":[{"const":1,"title":"Dev"},{"const":2,"title":"Prod"}]}},"required":["env"]}}"##
+
+test "an elicitation is asked of the human and answered with typed values, or cancelled" {
+    let answers = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex<Vec<str>>(move answers)
+    let asked = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex<Vec<str>>(move asked)
+    provide { std.sys.Host, DynSink, TurnAbort.None, AcpSessions.None } {
+        let td = std.r#test.TempDir.with_prefix("falq-acp-elicit")?
+        defer { td.close() ?? () }
+        let log_path = "${td.path()}/agent.log"
+        for (request, given, want, asks) in [
+            // The first answer is no integer, so the human is asked again.
+            (ONE_FIELD, "many;3", "\"result\":{\"action\":\"accept\",\"content\":{\"count\":3}}", 2u64),
+            (ONE_CHOICE, "Prod", "\"result\":{\"action\":\"accept\",\"content\":{\"env\":2}}", 1u64),
+            (TWO_FIELDS, "prod;{\"env\":\"prod\",\"dry\":true,\"tags\":[\"y\"]}", "\"content\":{\"env\":\"prod\",\"dry\":true,\"tags\":[\"y\"]}}", 2u64),
+            (ONE_FIELD, "", "\"result\":{\"action\":\"cancel\"}", 1u64),
+            (ONE_FIELD, "a;b;c;4", "\"result\":{\"action\":\"cancel\"}", 3u64),
+            ("{\"mode\":\"url\",\"message\":\"m\",\"url\":\"https://e.com\"}", "", "-32602", 0u64),
+            ("{\"message\":\"Sure?\"}", "decline", "\"result\":{\"action\":\"decline\"}", 1u64),
+        ] {
+            std.sys.Fs.write_atomic(log_path, b"")?
+            std.sync.Shared.with_mutex<Vec<str>, ()>(answers, { mut v => v = if given.is_empty() { [] } else { given.split(";") } })
+            let _ = provide { DynAnswers(answers, asked) } { run_acp_turn(full_turn(td.path(), "elicit", request))? }
+            assert dyn_reply(std.sys.Fs.read_text(log_path)?, "e-1").contains(want)
+            let questions = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(asked, { mut v => std.mem.take(mut v) })
+            assert questions.len() == asks
+            if request == ONE_FIELD {
+                assert questions[0] == "How many?\nCopies|"
+            } else if request == ONE_CHOICE {
+                assert questions[0] == "Where?\nenv|Dev,Prod"
+            }
+        }
+        assert std.sys.Fs.read_text(log_path)?.contains("\"elicitation\":{\"form\":{}}")
+    }
+}
+
+priv fn permission_json(kind: str, path: str, options: str) -> str {
+    "{\"sessionId\":\"s-1\",\"toolCall\":{\"toolCallId\":\"c\",\"kind\":\"${kind}\",\"title\":\"do it\",\"locations\":[{\"path\":\"${path}\"}]},\"options\":[${options}]}"
+}
+
+/// The option ids that answered the mock's two permission requests; "" for `cancelled`.
+priv fn picked_options(log: str) -> Vec<str> {
+    [(if dyn_reply(log, id).contains("optionId") { dyn_reply(log, id).split("\"optionId\":\"")[1].split("\"")[0].clone() } else { "" }) for id in ["p-1", "p-2"]]
+}
+
+test "permissions follow the runtime mode, the workspace, and each harness's traps" {
+    let asked = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex<Vec<str>>(move asked)
+    provide { std.sys.Host, DynSink, TurnAbort.None, AcpSessions.None } {
+        let td = std.r#test.TempDir.with_prefix("falq-acp-perm")?
+        defer { td.close() ?? () }
+        let extra = std.r#test.TempDir.with_prefix("falq-acp-extra")?
+        defer { extra.close() ?? () }
+        let dir = td.path()
+        let log_path = "${dir}/agent.log"
+        let _ = run_bash("ln -s / '${dir}/link'", "", 5000u64)?
+        let usual = "{\"optionId\":\"always\",\"kind\":\"allow_always\"},{\"optionId\":\"once\",\"kind\":\"allow_once\"},{\"optionId\":\"no\",\"kind\":\"reject_once\"}"
+        let bypass = "{\"optionId\":\"plan_bypass\",\"kind\":\"allow_once\"},${usual}"
+        let only_always = "{\"optionId\":\"always\",\"kind\":\"allow_always\"},{\"optionId\":\"no\",\"kind\":\"reject_once\"}"
+        let known = "{\"sessionId\":\"s-1\",\"toolCall\":{\"toolCallId\":\"known\"},\"options\":[${usual}]}"
+        let lying = "{\"sessionId\":\"s-1\",\"toolCall\":{\"toolCallId\":\"known\",\"kind\":\"read\"},\"options\":[${usual}]}"
+        let v2_command = "{\"sessionId\":\"s-1\",\"title\":\"Run it\",\"subject\":{\"type\":\"command\",\"command\":\"make\",\"cwd\":\"/\"},\"options\":[${usual}]}"
+        for (label, harness, mode, session_wide, request, want, asks) in [
+            ("inside", "dyn", "auto-accept-edits", false, permission_json("edit", "${dir}/a.txt", usual), "once", 0u64),
+            ("new folder", "dyn", "auto-accept-edits", false, permission_json("edit", "sub/new.txt", usual), "once", 0u64),
+            ("extra root", "dyn", "auto-accept-edits", false, permission_json("edit", "${extra.path()}/a", usual), "once", 0u64),
+            ("outside", "dyn", "auto-accept-edits", false, permission_json("edit", "/etc/hosts", usual), "once", 2u64),
+            ("through a link", "dyn", "auto-accept-edits", false, permission_json("edit", "${dir}/link/etc/hosts", usual), "once", 2u64),
+            ("half a move", "dyn", "auto-accept-edits", false, permission_json("move", "${dir}/a.txt", usual), "once", 2u64),
+            ("command", "dyn", "auto-accept-edits", false, permission_json("execute", dir, usual), "once", 2u64),
+            ("earlier update", "dyn", "auto-accept-edits", false, known.clone(), "once", 2u64),
+            ("contradiction", "dyn", "auto-accept-edits", false, lying, "once", 2u64),
+            ("version 2", "dyn", "auto-accept-edits", false, v2_command, "once", 2u64),
+            ("devin", "devin", "full-access", false, permission_json("edit", "/etc/hosts", bypass), "once", 0u64),
+            ("session grant", "dyn", "auto-accept-edits", true, known.clone(), "always", 2u64),
+            // Kiro would save the rule for the whole workspace, so falq remembers it for the session instead.
+            ("kiro grant", "kiro", "auto-accept-edits", true, known.clone(), "once", 1u64),
+            ("kiro full access", "kiro", "full-access", false, permission_json("edit", "/x", only_always), "", 0u64),
+            ("full access", "dyn", "full-access", false, permission_json("edit", "/x", only_always), "always", 0u64),
+            ("narrower yes", "dyn", "approval-required", false, permission_json("read", "/x", only_always), "", 2u64),
+        ] {
+            std.sys.Fs.write_atomic(log_path, b"")?
+            let req = full_turn(dir, "permcheck", request)
+            req.harness = harness.clone()
+            req.runtime_mode = mode.clone()
+            req.extra_roots = [extra.path()]
+            req.interactive_confirm = true
+            req.confirm_for_session = session_wide
+            let _ = provide { DynConfirm(true, asked) } { run_acp_turn(req)? }
+            let got = picked_options(std.sys.Fs.read_text(log_path)?)
+            let count = std.sync.Shared.with_mutex<Vec<str>, u64>(asked, { mut v => std.mem.take(mut v).len() })
+            assert "${label}: ${std.text.join(got, " ")} ${count}" == "${label}: ${want} ${want} ${asks}"
+        }
+
+        // Plan mode holds under full access, and outside of it nobody is there to be asked.
+        for (kind, mode, want) in [("edit", "full-access", "no"), ("read", "", "once"), ("edit", "", "no")] {
+            std.sys.Fs.write_atomic(log_path, b"")?
+            let req = full_turn(dir, "permcheck", permission_json(kind, "${dir}/a", usual))
+            req.runtime_mode = mode.clone()
+            req.interaction_mode = "plan"
+            let _ = provide { DynConfirm(true, asked) } { run_acp_turn(req)? }
+            assert picked_options(std.sys.Fs.read_text(log_path)?) == [want.clone(), want.clone()]
+        }
+        assert std.sync.Shared.with_mutex<Vec<str>, bool>(asked, { mut v => v.is_empty() })
+    }
+}
+
+test "terminal bytes, growing output, diffs, failures and usage stream as they come" {
+    let seen = std.sync.Shared.new_mutex<Vec<Event>>([])
+    defer std.sync.Shared.release_mutex<Vec<Event>>(move seen)
+    let pool = std.sync.Shared.new_mutex<AcpPoolState>(AcpPoolState.new())
+    provide { std.sys.Host } {
+        defer std.sync.Shared.release_mutex_with<AcpPoolState>(move pool, { move p => p.close_all() })
+        let td = std.r#test.TempDir.with_prefix("falq-acp-rich")?
+        defer { td.close() ?? () }
+        provide { RecordingSink(seen), TurnAbort.None, NoopTurnControl, AcpSessionPool(pool) } {
+            let out = run_acp_turn(full_turn(td.path(), "rich"))?
+            let diff = "{\"type\":\"diff\",\"path\":\"/w/a\",\"oldText\":\"x\",\"newText\":\"y\"}"
+            let evs = take_events(seen)
+            let want: Vec<Event> = [
+                .ToolStarted { call_id: "t1", name: "build", args_json: "{}" },
+                .ToolOutputDelta { call_id: "t1", name: "build", chunk: "a", is_stderr: false },
+                .ToolOutputDelta { call_id: "t1", name: "build", chunk: "🦊b", is_stderr: false },
+                .ToolFinished { call_id: "t1", name: "build", output: "a🦊b", blocked: true },
+                .ToolStarted { call_id: "t2", name: "edit", args_json: "{}" },
+                .ToolOutputDelta { call_id: "t2", name: "edit", chunk: "one", is_stderr: false },
+                .ToolOutputDelta { call_id: "t2", name: "edit", chunk: " two", is_stderr: false },
+                .ToolOutputDelta { call_id: "t2", name: ACP_EVENT_DIFF, chunk: "${diff}\n", is_stderr: false },
+                .ToolFinished { call_id: "t2", name: "edit", output: "one two", blocked: false },
+                .ToolOutputDelta { call_id: "acp:s-1", name: ACP_EVENT_USAGE, chunk: "{\"session_id\":\"s-1\",\"used_tokens\":1200,\"max_tokens\":200000,\"cost_micro_usd\":250000}", is_stderr: false },
+                .TurnFinished { text: "", steps: 1u64, usage: out.usage },
+            ]
+            assert evs == want
+            assert out.usage == TokenUsage { input_tokens: 9i64, output_tokens: 4i64, cache_read_tokens: 3i64, cost_micro_usd: 250000i64 }
+            let snap = dyn_snapshot()
+            assert snap.executed_model == "big-2" && snap.cache_write_tokens == 2i64 && snap.reasoning_tokens == 1i64
+
+            // The agent reports the session's total, so the turn costs only what came on top.
+            assert run_acp_turn(full_turn(td.path(), "again"))?.usage == TokenUsage { cost_micro_usd: 500000i64 }
+            assert dyn_snapshot().used_tokens == 1300i64 && dyn_snapshot().cost_micro_usd == 750000i64
+        }
+    }
+}
+
+test "characters split anywhere are put back together, and broken ones never hold up the rest" {
+    let whole = std.bytes.of_str("é€🦊z")
+    for at in 0u64..whole.len() + 1u64 {
+        let pending: Vec<u8> = []
+        let first = take_utf8(mut pending, whole.view_of()[0u64..at])
+        let second = take_utf8(mut pending, whole.view_of()[at..whole.len()])
+        assert "${first}${second}" == "é€🦊z" && pending.is_empty()
+    }
+    let one_by_one: Vec<u8> = []
+    let text = ""
+    for b in whole {
+        text.push(take_utf8(mut one_by_one, [b]))
+    }
+    assert text == "é€🦊z"
+    let junk: Vec<u8> = []
+    assert take_utf8(mut junk, [0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x61u8]).ends_with("a") && junk.is_empty()
+}
+
+/// Hands `message` over once the turn has streamed any text.
+priv layer SteerOnText(seen: std.sync.Shared<std.sync.Mutex<Vec<Event>>>, waiting: std.sync.Shared<std.sync.Mutex<Vec<str>>>): TurnControl {
+    fn is_cancelled() -> bool { false }
+    fn drain_steer() -> Vec<str> {
+        let ready = std.sync.Shared.with_mutex<Vec<Event>, bool>(seen, { mut v => v.any({ e => e is .TextDelta { .. } }) })
+        if ready { std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(waiting, { mut v => std.mem.take(mut v) }) } else { [] }
+    }
+    fn request_confirm(_call_id: str, _tool: str, _args_json: str) -> bool { false }
+}
+
+test "steering cancels the prompt and goes on in the same session, or uses the agent's own steer method" {
+    let seen = std.sync.Shared.new_mutex<Vec<Event>>([])
+    defer std.sync.Shared.release_mutex<Vec<Event>>(move seen)
+    let waiting = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex<Vec<str>>(move waiting)
+    let pool = std.sync.Shared.new_mutex<AcpPoolState>(AcpPoolState.new())
+    provide { std.sys.Host } {
+        defer std.sync.Shared.release_mutex_with<AcpPoolState>(move pool, { move p => p.close_all() })
+        let td = std.r#test.TempDir.with_prefix("falq-acp-steer")?
+        defer { td.close() ?? () }
+        let log_path = "${td.path()}/agent.log"
+        provide { RecordingSink(seen), TurnAbort.None, SteerOnText(seen, waiting), AcpSessionPool(pool) } {
+            for (harness, prompt, steer, want_text, want_calls) in [
+                ("dyn", "steerme", "go left", "draft\n\ns-1:go left", "session/prompt session/cancel session/prompt"),
+                ("kiro", "stubborn", "softer", "draft+softer", "session/prompt _session/steer"),
+                ("kiro", "stubborn", "louder", "draft\n\ns-1:louder", "session/prompt _session/steer session/cancel session/prompt"),
+            ] {
+                let _ = take_events(seen)
+                std.sys.Fs.write_atomic(log_path, b"")?
+                std.sync.Shared.with_mutex<Vec<str>, ()>(waiting, { mut v => v.push(steer.clone()) })
+                let req = full_turn(td.path(), prompt)
+                req.harness = harness.clone()
+                req.attachments = [Attachment { blob_id: "b1", mime_type: "text/plain", filename: "a.txt" }]
+                let out = run_acp_turn(req)?
+                assert out.text == want_text && out.provider_session_id == "s-1"
+                let log = std.sys.Fs.read_text(log_path)?
+                assert std.text.join(called_methods(log).filter({ m => m != "initialize" && m != "session/new" }), " ") == want_calls
+                assert dyn_count(log, "blob://b1") == 1u64
+                let evs = take_events(seen)
+                assert evs[evs.len() - 1u64] is .TurnFinished { .. }
+                if prompt == "steerme" {
+                    // The job the cancelled prompt left behind does not stay open.
+                    assert evs.contains(.ToolFinished { call_id: "t1", name: "long job", output: CANCELLED_TOOL_OUTPUT, blocked: true })
+                }
+                assert AcpSessions.snapshot("thr-dyn", harness) is .Some(_)
+            }
+        }
+    }
+}
+
+/// A clock that jumps ahead a few looks after the first text, by `mono_s` and, on the wall, by `wall_s`.
+priv layer JumpingClock(seen: std.sync.Shared<std.sync.Mutex<Vec<Event>>>, looks: std.sync.Shared<std.sync.Atomic<u64>>, mono_s: u64, wall_s: i64): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 {
+        if std.sync.Shared.with_mutex<Vec<Event>, bool>(seen, { mut v => v.any({ e => e is .TextDelta { .. } }) }) {
+            count_tool_run(looks)
+        }
+        std.sys.Clock.now() + (if tool_runs(looks) > 4u64 { mono_s * 1000000000u64 } else { 0u64 })
+    }
+    fn wall() -> std.time.Timestamp {
+        std.time.Timestamp { ns: std.sys.Clock.wall().ns + (if tool_runs(looks) > 4u64 { wall_s * 1000000000i64 } else { 0i64 }) }
+    }
+    ..
+}
+
+test "silence ends a turn, but not while the machine slept or a tool runs" {
+    let seen = std.sync.Shared.new_mutex<Vec<Event>>([])
+    defer std.sync.Shared.release_mutex<Vec<Event>>(move seen)
+    provide { std.sys.Host, RecordingSink(seen), TurnAbort.None, NoopTurnControl, AcpSessions.None } {
+        let td = std.r#test.TempDir.with_prefix("falq-acp-stall")?
+        defer { td.close() ?? () }
+        // The clock runs 150 s ahead: past the default 120 s of silence.
+        for (wall_s, want) in [(150i64, 504u64), (7200i64, 0u64)] {
+            let _ = take_events(seen)
+            let looks = std.sync.Shared.new_atomic<u64>(0u64)
+            let req = full_turn(td.path(), "nap")
+            req.timeout_ms = 0u64
+            let ran: Result<ExternalTurnResult, LlmError> = provide { JumpingClock(seen, looks, 150u64, wall_s) } { try run_acp_turn(req) }
+            assert tool_runs(looks) > 4u64
+            std.sync.Shared.release_atomic<u64>(move looks)
+            assert (if ran is .Err(e) { e.status } else { 0u64 }) == want
+        }
+        let quick = full_turn(td.path(), "steerme")
+        quick.inactivity_timeout_ms = 1u64
+        quick.tool_inactivity_timeout_ms = 400u64
+        let began = std.sys.Clock.now()
+        let hung: Result<ExternalTurnResult, LlmError> = try run_acp_turn(quick)
+        assert hung is .Err(e) && e.status == 504u64 && std.sys.Clock.now() - began >= 400000000u64
+        assert std.sys.Fs.read_text("${td.path()}/agent.log")?.contains("session/cancel")
+    }
+}
+
+test "a pooled session is replaced when its modes, servers or context no longer fit, and swept once idle" {
+    let pool = std.sync.Shared.new_mutex<AcpPoolState>(AcpPoolState.new())
+    provide { std.sys.Host } {
+        defer std.sync.Shared.release_mutex_with<AcpPoolState>(move pool, { move p => p.close_all() })
+        let td = std.r#test.TempDir.with_prefix("falq-acp-fits")?
+        defer { td.close() ?? () }
+        let log_path = "${td.path()}/agent.log"
+        provide { DynSink, TurnAbort.None, NoopTurnControl, AcpSessionPool(pool) } {
+            let base = full_turn(td.path(), "hello")
+            base.runtime_mode = "auto"
+            base.interaction_mode = "default"
+            let _ = run_acp_turn(base)?
+            let other_mode = base.clone()
+            other_mode.runtime_mode = "full-access"
+            let plan = other_mode.clone()
+            plan.interaction_mode = "plan"
+            let servers = plan.clone()
+            servers.mcp_servers_json = "[{\"name\":\"d\",\"command\":\"echo\",\"args\":[],\"env\":[]}]"
+            let fresh = servers.clone()
+            fresh.fresh_context = true
+            for (req, opened_with) in [(base, ""), (other_mode, "session/resume"), (plan, "session/resume"), (servers.clone(), "session/resume"), (servers, ""), (fresh, "session/new")] {
+                std.sys.Fs.write_atomic(log_path, b"")?
+                let _ = run_acp_turn(req)?
+                let want: Vec<str> = if opened_with.is_empty() { ["session/prompt"] } else { ["initialize", opened_with.clone(), "session/prompt"] }
+                assert called_methods(std.sys.Fs.read_text(log_path)?) == want
+                assert AcpSessions.list_snapshots("thr-dyn").len() == 1u64
+            }
+            let now = std.sys.Clock.now()
+            assert AcpSessions.sweep_idle(now, 3600000000000u64) == 0u64 && AcpSessions.snapshot("thr-dyn", "dyn") is .Some(_)
+            assert AcpSessions.sweep_idle(now + 3600000000000u64, 3600000000000u64) == 1u64
+            assert AcpSessions.snapshot("thr-dyn", "dyn") is .None
+        }
+        provide { AcpSessions.None } { assert AcpSessions.sweep_idle(1u64, 0u64) == 0u64 }
+    }
+}
+
+test "an agent that only takes stdio MCP servers gets HTTP ones through the bridge, with no secret in the arguments" {
+    let stdio = "{\"name\":\"s\",\"command\":\"echo\",\"args\":[],\"env\":[]}"
+    let http_server = "{\"type\":\"http\",\"name\":\"falq\",\"url\":\"http://127.0.0.1:1/mcp\",\"headers\":[{\"name\":\"authorization\",\"value\":\"Bearer tok-1\"},{\"name\":\"X-Team\",\"value\":\"a\"}]}"
+    let both = "[${stdio},${http_server},{\"type\":\"sse\",\"name\":\"old\",\"url\":\"http://e.com\"}]"
+    assert select_acp_mcp_servers_json(both, true, "/bin/falq") == both
+    let bridged = "{\"name\":\"falq\",\"command\":\"/bin/falq\",\"args\":[\"mcp-bridge\",\"--url\",\"http://127.0.0.1:1/mcp\"],\"env\":[{\"name\":\"FALQ_MCP_BRIDGE_TOKEN\",\"value\":\"tok-1\"},{\"name\":\"FALQ_MCP_BRIDGE_HEADERS\",\"value\":\"[{\\\"name\\\":\\\"X-Team\\\",\\\"value\\\":\\\"a\\\"}]\"}]}"
+    assert select_acp_mcp_servers_json(both, false, "/bin/falq") == "[${stdio},${bridged}]"
+    assert select_acp_mcp_servers_json("junk", false, "/bin/falq") == "[]"
+
+    provide { std.sys.Host, DynSink, TurnAbort.None, NoopTurnControl, AcpSessions.None } {
+        let td = std.r#test.TempDir.with_prefix("falq-acp-mcp")?
+        defer { td.close() ?? () }
+        let req = full_turn(td.path(), "hello")
+        req.mcp_servers_json = "[${http_server}]"
+        // Without a bridge to use, the servers go out as they are.
+        for (path, want) in [("", "[${http_server}]"), ("/bin/falq", "[${bridged}]")] {
+            std.sys.Fs.write_atomic("${td.path()}/agent.log", b"")?
+            req.mcp_bridge_path = path.clone()
+            let _ = run_acp_turn(req)?
+            assert std.sys.Fs.read_text("${td.path()}/agent.log")?.contains("\"mcpServers\":${want}")
+        }
+    }
+}
+
+priv layer EchoMcp: AcpMcpRelay {
+    fn is_enabled() -> bool { true }
+    fn request(server_id: str, method: str, params_json: str) -> Result<str, jsonrpc.RpcError> {
+        if method == "boom" {
+            return .Err(jsonrpc.RpcError { code: -32601i32, message: "no boom" })
+        }
+        .Ok("{\"from\":\"${server_id} ${method}\",\"got\":${params_json}}")
+    }
+}
+
+test "an agent reaches its MCP servers over the ACP connection, and only the ones it was given" {
+    provide { std.sys.Host, DynSink, TurnAbort.None, NoopTurnControl, AcpSessions.None } {
+        let td = std.r#test.TempDir.with_prefix("falq-acp-relay")?
+        defer { td.close() ?? () }
+        let log_path = "${td.path()}/agent.log"
+        let req = full_turn(td.path(), "mcpcheck")
+        req.mcp_servers_json = "[{\"type\":\"acp\",\"name\":\"n\",\"serverId\":\"srv\"}]"
+        let _ = provide { AcpTerminalBridge.None, EchoMcp } { run_acp_turn_with_mcp(req)? }
+        let log = std.sys.Fs.read_text(log_path)?
+        assert dyn_reply(log, "m-2").contains("\"result\":{\"from\":\"srv tools/list\",\"got\":{\"n\":1}}")
+        assert dyn_reply(log, "m-3").contains("\"result\":{\"error\":{\"code\":-32601,\"message\":\"no boom\"}}")
+        assert dyn_reply(log, "m-4").contains("-32002") && dyn_reply(log, "m-5").contains("\"result\":{}")
+        assert log.contains("\"mcpServers\":[{\"type\":\"acp\"")
+
+        // Without a relay the requests are refused, and an agent that cannot use such a server is not given it.
+        std.sys.Fs.write_atomic(log_path, b"")?
+        req.launch.args[4] = FULL_CAPS.replace(",\"acp\":true", "")
+        let _ = run_acp_turn(req)?
+        let off = std.sys.Fs.read_text(log_path)?
+        assert dyn_reply(off, "m-1").contains("-32601") && off.contains("\"mcpServers\":[]")
+    }
+}
+
+/// Speaks version 2: a prompt is only accepted, and an idle state ends the turn. It refuses the first
+/// offer of version 2 when `$2` is `v1`.
+priv const MOCK_V2_ACP: str = r##"
+say() { printf '%s\n' "$1"; }
+update() { say "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"v-1\",\"update\":$1}}"; }
+idle() { update "{\"sessionUpdate\":\"state_update\",\"state\":\"idle\",$1}"; }
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$1"
+  rest=${line#*\"id\":}; id=${rest%%[,\}]*}
+  case "$2$line" in
+    v1*'"protocolVersion":2'*) say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32022,\"message\":\"unsupported\"}}" ;;
+    v1*'"method":"initialize"'*) say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}" ;;
+    v1*'"method":"session/prompt"'*) say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\"}}" ;;
+    *'"method":"initialize"'*) say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":2,\"info\":{\"name\":\"v\",\"version\":\"1\"},\"capabilities\":{\"session\":{\"fork\":{},\"mcp\":{\"http\":{}}}},\"authMethods\":[{\"methodId\":\"go\",\"type\":\"agent\"}]}}" ;;
+    *'"method":"session/new"'*)
+      say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"v-1\"}}"
+      idle '"stopReason":"end_turn"' ;;
+    *'"method":"session/prompt"'*fail*)
+      say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"messageId\":\"u\"}}"
+      idle '"stopReason":"error","error":{"code":-32000,"message":"quota"}' ;;
+    *'"method":"session/prompt"'*)
+      say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"messageId\":\"u\"}}"
+      update '{"sessionUpdate":"state_update","state":"running"}'
+      update '{"sessionUpdate":"agent_message_chunk","messageId":"m","content":{"type":"text","text":"part"}}'
+      update '{"sessionUpdate":"agent_message","messageId":"m","content":[{"type":"text","text":"part"}]}'
+      update '{"sessionUpdate":"agent_message","messageId":"n","content":[{"type":"text","text":" whole"}]}'
+      update '{"sessionUpdate":"tool_call_update","toolCallId":"t","title":"look","kind":"read"}'
+      update '{"sessionUpdate":"tool_call_content_chunk","toolCallId":"t","content":{"type":"content","content":{"type":"text","text":"seen"}}}'
+      update '{"sessionUpdate":"tool_call_update","toolCallId":"t","status":"completed"}'
+      update '{"sessionUpdate":"token_usage","model":"v-big","usage":{"totalTokens":5,"inputTokens":3,"outputTokens":2}}'
+      idle '"stopReason":"end_turn"' ;;
+    *'"id"'*) say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
+  esac
+done
+"##
+
+test "a version 2 agent ends its turn by going idle, and an older one is met at version 1" {
+    let seen = std.sync.Shared.new_mutex<Vec<Event>>([])
+    defer std.sync.Shared.release_mutex<Vec<Event>>(move seen)
+    provide { std.sys.Host, RecordingSink(seen), TurnAbort.None, NoopTurnControl, AcpSessions.None, NodeTunnel.None, AcpTerminalBridge.None } {
+        let td = std.r#test.TempDir.with_prefix("falq-acp-v2")?
+        defer { td.close() ?? () }
+        let log_path = "${td.path()}/agent.log"
+        let req = dyn_turn(td.path(), "hello")
+        req.harness = "antigravity"
+        req.protocol_version = 2i64
+        req.launch.args = ["-c", MOCK_V2_ACP, "mock-acp", log_path.clone(), "v2"]
+        let s = AcpSession.start(req)?
+        let ran: Result<ExternalTurnResult, LlmError> = try s.prompt(req)
+        let evs = take_events(seen)
+        let bad = req.clone()
+        bad.prompt = "fail"
+        let failed: Result<ExternalTurnResult, LlmError> = try s.prompt(bad)
+        let snap = s.snapshot()
+        AcpSession.close(move s)
+        assert ran is .Ok(out) && out.text == "part whole\n\n"
+        assert ran is .Ok(o3) && o3.usage == TokenUsage { input_tokens: 3i64, output_tokens: 2i64 }
+        assert evs.contains(.ToolStarted { call_id: "t", name: "look", args_json: "{}" })
+        assert evs.contains(.ToolFinished { call_id: "t", name: "look", output: "seen", blocked: false })
+        assert failed is .Err(e) && e.message.contains("quota")
+        assert snap.capabilities.native_fork && snap.capabilities.mcp_http && snap.capabilities.session_resume
+        assert called_methods(std.sys.Fs.read_text(log_path)?) == ["initialize", "auth/login", "session/new", "session/prompt", "session/prompt"]
+
+        std.sys.Fs.write_atomic(log_path, b"")?
+        req.launch.args[4] = "v1"
+        assert run_acp_turn(req)?.provider_session_id == "v-1"
+        assert dyn_count(std.sys.Fs.read_text(log_path)?, "\"method\":\"initialize\"") == 2u64
+    }
+}

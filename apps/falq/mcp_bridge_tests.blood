@@ -1,0 +1,102 @@
+/// The stdio-to-HTTP MCP bridge against a scripted HTTP server.
+namespace falq
+
+priv const BRIDGE_URL: str = "http://127.0.0.1:4243/mcp/orchestrator"
+
+/// An MCP server that wants `Bearer tok`. It answers `initialize` with a session, `tools/list` as an SSE
+/// stream and `tools/call` as JSON over several lines. What each request carried goes in `seen`.
+priv layer BridgeServer(seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>): http.Client needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        std.sync.Shared.with_mutex<Vec<str>, ()>(seen) { mut v =>
+            v.push(std.text.join([req.headers.get(h) ?? "-" for h in ["Authorization", "Mcp-Session-Id", "MCP-Protocol-Version", "X-Team"]], " "))
+        }
+        http.Client.open(req)?
+    }
+    ..
+}
+
+priv fn bridge_reply(status: u16, body: str, name: str = "", value: str = "") -> http.ClientStubConfig fails { http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    if !name.is_empty() {
+        headers.set(name, value)?
+    }
+    http.ClientStubConfig.empty().with_route(http.StubRoute.ok(.Post, .Url { url: BRIDGE_URL }, status, headers, std.bytes.of_str(body)))
+}
+
+test "requests are posted with the bearer token and answered on one line" {
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex<Vec<str>>(move seen)
+    for (method, reply, want) in [
+        ("initialize", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\"}}", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\"}}"),
+        ("tools/list", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[]}}", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[]}}"),
+        ("tools/call", "{\"jsonrpc\":\"2.0\",\n\"id\":1,\r\n\"result\":{\"big\":12345678901234567890,\"text\":\"a\\nb\"}}\n", "{\"jsonrpc\":\"2.0\", \"id\":1,  \"result\":{\"big\":12345678901234567890,\"text\":\"a\\nb\"}}"),
+    ] {
+        provide { http.Client.Stub(bridge_reply(200u16, reply)?), BridgeServer(seen) } {
+            let line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"${method}\",\"params\":{}}"
+            assert run_mcp_bridge_line(BRIDGE_URL, "tok", line) == .Some(want.clone())
+            let sent = http.ClientStubCtrl.requests()
+            assert sent.len() == 1
+            assert sent[0].body == .Json { data: line }
+        }
+    }
+    let carried = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(seen) { mut v => v.clone() }
+    assert carried.len() == 3 && carried.all({ c => c.starts_with("Bearer tok ") })
+}
+
+test "an event stream yields each message, and the response among them" {
+    let events = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":\"a\",\"result\":{}}"
+    provide { http.Client.Stub(bridge_reply(200u16, events, "Content-Type", "text/event-stream; charset=utf-8")?) } {
+        let got = run_mcp_bridge_line(BRIDGE_URL, "", "{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"tools/list\"}")
+        assert got == .Some("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"result\":{}}")
+    }
+}
+
+test "notifications print nothing, and a request that fails always gets an error" {
+    let note = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+    let call = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\"}"
+    let other = "{\"jsonrpc\":\"2.0\",\"id\":8,\"result\":{}}"
+    for (status, body, line, why) in [
+        (202u16, "", note.clone(), ""),
+        (204u16, "", note.clone(), ""),
+        (500u16, "{\"oops\":1}", note.clone(), ""),
+        (202u16, "", call.clone(), "HTTP 202"),
+        (401u16, "denied", call.clone(), "HTTP 401"),
+        (502u16, "<html>", call.clone(), "HTTP 502"),
+        (200u16, other, call.clone(), "HTTP 200"),
+    ] {
+        provide { http.Client.Stub(bridge_reply(status, body)?) } {
+            let got = run_mcp_bridge_line(BRIDGE_URL, "tok", line)
+            if why.is_empty() {
+                assert got is .None
+            } else {
+                let v = std.json.Value.parse(got ?? "")?
+                assert v.get("id")?.as_i64() == .Some(7) && v.get("error")?.get("code")?.as_i64() == .Some(-32000)
+                assert (v.get("error")?.get("message")?.as_str() ?? "").contains(why)
+            }
+        }
+    }
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        assert run_mcp_bridge_line(BRIDGE_URL, "tok", note) is .None
+        let down = run_mcp_bridge_line(BRIDGE_URL, "tok", call) ?? ""
+        assert down == "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32000,\"message\":\"could not reach the MCP server\"},\"id\":7}"
+        assert run_mcp_bridge_line(BRIDGE_URL, "bad\ntoken", call) is .Some(bad) && bad.contains("-32000") && !bad.contains("token")
+        assert run_mcp_bridge_line(BRIDGE_URL, "tok", "nonsense") is .Some(junk) && junk.contains("-32700") && junk.contains("\"id\":null")
+    }
+}
+
+test "the command relays stdin to stdout, keeping the server's session and its secrets out of the arguments" {
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex<Vec<str>>(move seen)
+    let reply = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\"}}"
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, http.Client.Stub(bridge_reply(200u16, reply, "Mcp-Session-Id", "sess-9")?), BridgeServer(seen) } {
+        assert run_mcp_bridge_cli([]) == 2
+        std.sys.Env.TestControl.set(agent.MCP_BRIDGE_TOKEN_ENV, "tok")
+        std.sys.Env.TestControl.set(agent.MCP_BRIDGE_HEADERS_ENV, "[{\"name\":\"X-Team\",\"value\":\"a\"}]")
+        std.sys.Stdio.CaptureControl.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n")
+        let args: Vec<str> = ["--url", BRIDGE_URL]
+        assert run_mcp_bridge_cli(args.view_of()) == 0
+        assert std.sys.Stdio.CaptureControl.stdout_text()? == "${reply}\n${reply}\n"
+        let carried = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(seen) { mut v => v.clone() }
+        assert carried == ["Bearer tok - - a", "Bearer tok sess-9 2025-06-18 a"]
+    }
+}

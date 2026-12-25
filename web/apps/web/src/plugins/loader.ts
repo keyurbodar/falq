@@ -22,6 +22,13 @@ export interface FalqSdkGlobal {
   readonly ReactJsxDevRuntime: typeof ReactJsxDevRuntime;
   /** Everything `import ... from "@falq/sdk"` can name. */
   readonly sdk: typeof FalqSdk;
+  /** Specifier-keyed aliases emitted by `pkg/agent/ext_builder.blood` host-externals shim. */
+  readonly "react": typeof React;
+  readonly "react-dom": typeof ReactDOM;
+  readonly "react-dom/client": typeof ReactDOMClient;
+  readonly "react/jsx-runtime": typeof ReactJsxRuntime;
+  readonly "react/jsx-dev-runtime": typeof ReactJsxDevRuntime;
+  readonly "@falq/sdk": typeof FalqSdk;
   /** The `sdk` that `setup` gets, for the extension whose `setup` is running and no other. */
   readonly createSdk: (extId: string) => FalqPluginSdk;
 }
@@ -35,6 +42,13 @@ let settingUp: FalqPluginSdk | null = null;
 /** Hands this page's own React and SDK to extension bundles. Later calls change nothing. */
 export function installSdkGlobal(): FalqSdkGlobal {
   if (globalThis.__FALQ_SDK__) return globalThis.__FALQ_SDK__;
+  const jsxDevRuntime: typeof ReactJsxDevRuntime = {
+    ...ReactJsxDevRuntime,
+    jsxDEV:
+      ReactJsxDevRuntime.jsxDEV ??
+      ((type: React.ElementType, props: object, key?: React.Key) =>
+        ReactJsxRuntime.jsx(type, props, key)),
+  };
   const value: FalqSdkGlobal = Object.freeze<FalqSdkGlobal>({
     apiVersion: FalqSdk.API_VERSION,
     React,
@@ -42,14 +56,14 @@ export function installSdkGlobal(): FalqSdkGlobal {
     ReactDOMClient,
     ReactJsxRuntime,
     // React's production build leaves `jsxDEV` undefined, but a bundle may have been built with it.
-    ReactJsxDevRuntime: {
-      ...ReactJsxDevRuntime,
-      jsxDEV:
-        ReactJsxDevRuntime.jsxDEV ??
-        ((type: React.ElementType, props: object, key?: React.Key) =>
-          ReactJsxRuntime.jsx(type, props, key)),
-    },
+    ReactJsxDevRuntime: jsxDevRuntime,
     sdk: FalqSdk,
+    "react": React,
+    "react-dom": ReactDOM,
+    "react-dom/client": ReactDOMClient,
+    "react/jsx-runtime": ReactJsxRuntime,
+    "react/jsx-dev-runtime": jsxDevRuntime,
+    "@falq/sdk": FalqSdk,
     createSdk: (extId) => {
       if (settingUp?.extension.id !== extId) {
         throw new Error(`createSdk("${extId}") only works while that extension's setup runs.`);

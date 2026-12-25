@@ -24,17 +24,18 @@ MODELS="deepseek-v4.1-flash"
 REASONING="high"
 HARNESSES="falq,claude-code,pi,opencode,omp"
 TRIALS=1
-CONCURRENCY=5
+CONCURRENCY=10
 CHUNK_SIZE=8
 AGENT_TIMEOUT_MULT="1.0"
 AGENT_SETUP_TIMEOUT_MULT="2.5"
-APT_CONCURRENCY=2
+APT_CONCURRENCY=3
 LIMIT=""
 TASK_NAMES=""
 TASK_PATH=""
 OUT_DIR=""
 PRUNE_BETWEEN=1
 RESUME=0
+SKIP_COMPLETED=0
 
 usage() {
   cat <<'EOF'
@@ -45,13 +46,15 @@ Usage: ./benchmark/run_eval.sh [options]
                                           or explicit CSV (default: high)
   --harnesses <csv>                       falq,claude-code,pi,opencode,omp (default: all 5)
   --trials <N>                            Interleaved trials per task (default: 1)
-  --concurrency <N>                       Parallel Docker containers (default: 16)
-  --chunk-size <N>                        Tasks per shared-image chunk (0 = no chunking, default: 12)
+  --concurrency <N>                       Parallel Docker containers (default: 10)
+  --apt-concurrency <N>                   Shared concurrency cap for apt/node agents (default: 3)
+  --chunk-size <N>                        Tasks per shared-image chunk (0 = no chunking, default: 8)
   --agent-timeout-mult <float>            Multiplier for agent execution timeout (default: 1.0)
   --limit <N>                             Limit number of tasks per suite
   --task-names <csv>                      Run specific task names (comma-separated)
   --task <path>                           Run a single local task directory (overrides --suite)
   --resume                                Skip chunks already marked .done in --out dir
+  --skip-completed                        Exclude tasks that already have all harnesses' result.json in --out dir
   --no-prune                              Skip docker image pruning between chunks
   --smoke                                 Shortcut: --trials 1 --limit 5
   --full                                  Shortcut: --trials 1 --suite all --limit ""
@@ -67,12 +70,14 @@ while [[ $# -gt 0 ]]; do
     --harnesses) HARNESSES="$2"; shift 2 ;;
     --trials) TRIALS="$2"; shift 2 ;;
     --concurrency) CONCURRENCY="$2"; shift 2 ;;
+    --apt-concurrency) APT_CONCURRENCY="$2"; shift 2 ;;
     --chunk-size) CHUNK_SIZE="$2"; shift 2 ;;
     --agent-timeout-mult) AGENT_TIMEOUT_MULT="$2"; shift 2 ;;
     --limit) LIMIT="$2"; shift 2 ;;
     --task-names) TASK_NAMES="$2"; shift 2 ;;
     --task) TASK_PATH="$2"; shift 2 ;;
     --resume) RESUME=1; shift ;;
+    --skip-completed) SKIP_COMPLETED=1; shift ;;
     --no-prune) PRUNE_BETWEEN=0; shift ;;
     --smoke) TRIALS=1; LIMIT=5; shift ;;
     --full) TRIALS=1; SUITE="all"; LIMIT=""; shift ;;
@@ -375,12 +380,64 @@ with open(cfg_path, "w", encoding="utf-8") as fh:
 PY
 
   prune_docker_if_enabled
-  echo ">>> [trial $trial/$TRIALS] suite=$suite model=$bare_model reasoning=$effort $chunk_label harnesses=$HARNESSES concurrency=$CONCURRENCY"
+  echo ">>> [trial $trial/$TRIALS] suite=$suite model=$bare_model reasoning=$effort $chunk_label harnesses=$HARNESSES concurrency=$CONCURRENCY apt_pool=$APT_CONCURRENCY"
+  local pruner_pid=""
+  if [[ "$PRUNE_BETWEEN" -eq 1 && "$CHUNK_SIZE" -le 0 ]]; then
+    (
+      while true; do
+        sleep 600
+        docker network prune -f >/dev/null 2>&1 || true
+        avail_kb="$(df --output=avail / | tail -n 1 | tr -d ' ')"
+        if [[ -n "$avail_kb" && "$avail_kb" -lt 12582912 ]]; then
+          docker image prune -af >/dev/null 2>&1 || true
+        fi
+      done
+    ) &
+    pruner_pid=$!
+  fi
+  set +e
   PYTHONPATH="$ROOT_DIR" harbor run --config "$cfg_path" 2>&1 | tee "$job_dir/harbor.log"
+  local rc="${PIPESTATUS[0]}"
+  set -e
+  if [[ -n "$pruner_pid" ]]; then
+    kill "$pruner_pid" >/dev/null 2>&1 || true
+    wait "$pruner_pid" 2>/dev/null || true
+  fi
+  [[ "$rc" -ne 0 ]] && return "$rc"
   touch "$job_dir/.done"
   # Refresh live leaderboard after every completed chunk.
   python3 "$ROOT_DIR/benchmark/aggregate.py" "$OUT_DIR" --out "$OUT_DIR/report.md"
   prune_docker_if_enabled
+}
+
+filter_completed_tasks() {
+  local suite="$1" bare_model="$2" effort="$3" trial="$4"
+  shift 4
+  local safe_model="${bare_model//\//_}"
+  local trial_dir="$OUT_DIR/${suite}/${safe_model}/${effort}/trial-${trial}"
+  python3 - "$trial_dir" "$HARNESSES" "$@" <<'PY'
+import json, sys
+from collections import defaultdict
+from pathlib import Path
+
+trial_dir = Path(sys.argv[1])
+harnesses = {h.strip() for h in sys.argv[2].split(",") if h.strip()}
+tasks = sys.argv[3:]
+done = defaultdict(set)
+if trial_dir.exists():
+    for rf in trial_dir.rglob("result.json"):
+        try:
+            d = json.loads(rf.read_text())
+        except Exception:
+            continue
+        t = d.get("task_name")
+        h = (d.get("agent_info") or {}).get("name")
+        if t and h:
+            done[t].add(h)
+for t in tasks:
+    if not harnesses.issubset(done.get(t, set())):
+        print(t)
+PY
 }
 
 for (( trial=1; trial<=TRIALS; trial++ )); do
@@ -389,21 +446,29 @@ for (( trial=1; trial<=TRIALS; trial++ )); do
     if [[ -n "$LIMIT" && -z "$TASK_PATH" ]]; then
       ALL_TASKS=("${ALL_TASKS[@]:0:$LIMIT}")
     fi
-    total_tasks="${#ALL_TASKS[@]}"
 
     for raw_model in "${MODEL_ARR[@]}"; do
       bare_model="${raw_model#*/}"
       eff_csv="$(efforts_for_model "$bare_model")"
       IFS=',' read -r -a EFFORT_ARR <<< "$eff_csv"
       for effort in "${EFFORT_ARR[@]}"; do
+        RUN_TASKS=("${ALL_TASKS[@]}")
+        if [[ "$SKIP_COMPLETED" -eq 1 && -z "$TASK_PATH" ]]; then
+          mapfile -t RUN_TASKS < <(filter_completed_tasks "$suite" "$bare_model" "$effort" "$trial" "${ALL_TASKS[@]}")
+          echo ">>> --skip-completed: ${#RUN_TASKS[@]}/${#ALL_TASKS[@]} tasks remaining for $suite/$bare_model/$effort"
+          [[ "${#RUN_TASKS[@]}" -eq 0 ]] && continue
+        fi
+        total_tasks="${#RUN_TASKS[@]}"
         if [[ -n "$TASK_PATH" || "$CHUNK_SIZE" -le 0 || "$total_tasks" -le "$CHUNK_SIZE" ]]; then
-          csv="$(IFS=','; echo "${ALL_TASKS[*]}")"
-          run_chunk "$suite" "$bare_model" "$effort" "$trial" "chunk-01" "$csv"
+          csv="$(IFS=','; echo "${RUN_TASKS[*]}")"
+          clabel="chunk-01"
+          [[ "$SKIP_COMPLETED" -eq 1 ]] && clabel="chunk-rem-$(date -u +%H%M%S)"
+          run_chunk "$suite" "$bare_model" "$effort" "$trial" "$clabel" "$csv"
         else
           idx=0
           cnum=1
           while [[ "$idx" -lt "$total_tasks" ]]; do
-            slice=("${ALL_TASKS[@]:$idx:$CHUNK_SIZE}")
+            slice=("${RUN_TASKS[@]:$idx:$CHUNK_SIZE}")
             csv="$(IFS=','; echo "${slice[*]}")"
             printf -v clabel "chunk-%02d" "$cnum"
             run_chunk "$suite" "$bare_model" "$effort" "$trial" "$clabel" "$csv"

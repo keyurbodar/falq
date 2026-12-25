@@ -615,7 +615,9 @@ describe("the app's requests", () => {
     return Effect.gen(function* () {
       const { client } = (yield* connect).session;
       const before = server.requests.length;
-      const error = yield* Effect.flip(client[WS_METHODS.serverUpdateSettings]({ patch: {} }));
+      const error = yield* Effect.flip(
+        client[WS_METHODS.serverUpdateSettings]({ patch: { enableDeviceSupport: true } }),
+      );
       expect(error).toMatchObject({ _tag: "FalqUnsupportedError" });
       expect(server.requests).toHaveLength(before);
     }).pipe(Effect.scoped, Effect.provide(driverLayer(server)));

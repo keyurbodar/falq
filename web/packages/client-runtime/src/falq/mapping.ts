@@ -15,7 +15,9 @@ import {
   type ExecutionEnvironmentDescriptor,
   ORCHESTRATION_PROTOCOL_VERSION,
 } from "@t3tools/contracts/environment";
+import type { ThreadGuestShare } from "@t3tools/contracts/guestShare";
 import type { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import type { EditorId } from "@t3tools/contracts/editor";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { OrchestrationProjectShell } from "@t3tools/contracts/orchestrationProject";
 import type {
@@ -34,6 +36,8 @@ import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 
 import { FALQ_BLOB_MAX_BYTES, type FalqThreadPatch } from "./client.ts";
+import type { FalqSettings } from "./settings.ts";
+import { falqOrganization, falqTags } from "./organize.ts";
 import type {
   FalqBootstrap,
   FalqCommand,
@@ -82,6 +86,16 @@ export function falqDescriptor(
       threadForceStop: true,
       sideChats: true,
       worktreeLaunchWithoutBaseRef: true,
+      threadPinReorder: true,
+      threadActiveReorder: true,
+      threadAutoSettleOptOut: true,
+      threadGroups: true,
+      vcsBranchStatus: true,
+      projectCloneTracking: true,
+      ignoredFileListing: true,
+      ignoredFileSearch: true,
+      databaseStorage: true,
+      oneTimeSchedules: true,
     },
   };
 }
@@ -281,8 +295,19 @@ const decodeServerConfig = Schema.decodeUnknownSync(ServerConfig);
 
 export function falqServerConfig(input: {
   readonly descriptor: ExecutionEnvironmentDescriptor;
-  readonly bootstrap: Pick<FalqBootstrap, "harnesses" | "models" | "commands" | "server_time_ms">;
+  readonly bootstrap: Pick<
+    FalqBootstrap,
+    | "harnesses"
+    | "models"
+    | "commands"
+    | "server_time_ms"
+    | "scratch_workspace_root"
+    | "projects_dir"
+  >;
   readonly cwd: string;
+  readonly settings?: FalqSettings;
+  /** The editors that may be on this browser's own machine. */
+  readonly editors?: ReadonlyArray<EditorId>;
 }): ServerConfig {
   const providers = falqProviders({
     ...input.bootstrap,
@@ -297,7 +322,7 @@ export function falqServerConfig(input: {
     keybindings: [],
     issues: [],
     providers: [],
-    availableEditors: [],
+    availableEditors: input.editors ?? [],
     observability: {
       logsDirectoryPath: ".",
       localTracingEnabled: false,
@@ -305,11 +330,18 @@ export function falqServerConfig(input: {
       otlpMetricsEnabled: false,
     },
     settings: {
+      ...input.settings,
       // The app offers an agent only when settings enable it, and enables T3's own by default.
       providerInstances: Object.fromEntries(
         providers.map(({ instanceId, driver, enabled }) => [instanceId, { driver, enabled }]),
       ),
     },
+    ...(input.bootstrap.scratch_workspace_root === ""
+      ? {}
+      : { scratchWorkspaceRoot: input.bootstrap.scratch_workspace_root }),
+    ...(input.bootstrap.projects_dir === ""
+      ? {}
+      : { newProjectsRoot: input.bootstrap.projects_dir }),
     shellResumeCompletionMarker: true,
     shellThreadFamilies: true,
     threadResumeCompletionMarker: true,
@@ -438,12 +470,6 @@ export const toFalqModes = (
   runtime_mode: toFalqRuntimeMode(runtimeMode),
 });
 
-const decodeTags = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Array(Schema.String)));
-export const falqTags = (row: Pick<FalqThread, "tags_json">): ReadonlyArray<string> => {
-  const tags = decodeTags(row.tags_json);
-  return tags._tag === "Some" ? tags.value : [];
-};
-
 /** What the client knows of a thread's turns, which Falq's rows leave out. */
 export interface FalqThreadActivity {
   /** The newest turn, running or done. */
@@ -515,11 +541,13 @@ export function falqAppThread(
   lineage?: FalqLineage,
   /** The model with the settings chosen for it, when they are for the model the row names. */
   chosen?: ModelSelection,
+  guestShare?: ThreadGuestShare | null,
 ): OrchestrationV2AppThread {
   const id = ThreadId.make(row.id);
   const modelSelection = chosen ?? falqModelSelection(row.harness, row.model);
   const updatedAt = at(row.updated_at);
   const completed = completedAtMs ?? row.updated_at;
+  const organization = falqOrganization(row);
   return {
     id,
     projectId: ProjectId.make(project.id),
@@ -543,6 +571,12 @@ export function falqAppThread(
     snoozedAt: row.snoozed_until_ms > 0 ? updatedAt : null,
     pinnedAt: row.pinned ? updatedAt : null,
     tags: falqTags(row) as NonNullable<OrchestrationV2AppThread["tags"]>,
+    pinOrderKey: organization.pin ?? null,
+    activeOrderKey: organization.active ?? null,
+    autoSettleDisabledAt:
+      organization.autoSettleOffAt === undefined ? null : at(organization.autoSettleOffAt),
+    group: organization.group ?? null,
+    ...(guestShare === undefined ? {} : { guestShare }),
     // One millisecond before the last reply is how the app marks a thread unread.
     lastVisitedAt: at(row.unread ? completed - 1 : (visitedAtMs ?? completed)),
     deletedAt: null,
@@ -556,6 +590,7 @@ export function falqThreadShell(
   visitedAtMs: number | undefined,
   lineage?: FalqLineage,
   chosen?: ModelSelection,
+  guestShare?: ThreadGuestShare | null,
 ): OrchestrationV2ThreadShell {
   const thread = falqAppThread(
     row,
@@ -564,6 +599,7 @@ export function falqThreadShell(
     activity?.completedAtMs ?? null,
     lineage,
     chosen,
+    guestShare,
   );
   // Rows do not say whether a thread ever ran, except that an unread one must have.
   const settled = row.unread ? { id: `turn:${row.id}:stored`, atMs: row.updated_at } : null;

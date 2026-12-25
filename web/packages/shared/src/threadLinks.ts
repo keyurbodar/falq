@@ -7,7 +7,7 @@ import remarkGfm from "remark-gfm";
 import remarkParse from "remark-parse";
 import { unified, type Processor } from "unified";
 
-import { DEFAULT_HOSTED_APP_URL } from "./connectAuth.ts";
+import { appUrl, DEFAULT_HOSTED_APP_URL, resolveAppOrigin } from "./connectAuth.ts";
 import { UNFINISHED_DRIVE_PATH } from "./markdownLinks.ts";
 import { remarkKeepWindowsPaths } from "./markdownWindowsPaths.ts";
 import { parseUrl } from "./url.ts";
@@ -15,9 +15,13 @@ import { parseUrl } from "./url.ts";
 export const THREAD_LINK_PROTOCOL = "t3-thread";
 const V1_PREFIX = `${THREAD_LINK_PROTOCOL}://v1/`;
 const V2_PREFIX = `${THREAD_LINK_PROTOCOL}://v2/`;
-const HOSTED_PREFIX = `${DEFAULT_HOSTED_APP_URL}/threads/`;
+// Messages hold links copied from this page's own app as well as from T3's hosted one.
+const HOSTED_PREFIXES = [...new Set([DEFAULT_HOSTED_APP_URL, resolveAppOrigin()])]
+  .filter((origin) => origin !== "")
+  .map((origin) => `${origin}/threads/`);
+const hostedPrefixOf = (href: string) => HOSTED_PREFIXES.find((prefix) => href.startsWith(prefix));
 const HOSTED_SEGMENT = "[A-Za-z0-9_%-]+(?:\\.+[A-Za-z0-9_%-]+)*";
-const HOSTED_LINK = `${HOSTED_PREFIX.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}${HOSTED_SEGMENT}/${HOSTED_SEGMENT}`;
+const HOSTED_LINK = `(?:${HOSTED_PREFIXES.map((prefix) => prefix.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")).join("|")})${HOSTED_SEGMENT}/${HOSTED_SEGMENT}`;
 const THREAD_HREF = String.raw`t3-thread:\/\/v[12]\/`;
 // Unescaped brackets end a label, so consecutive unclosed brackets cannot restart a long scan.
 // Code spans and autolinks bind tighter than brackets, so a label holding ` or < is left to the parser.
@@ -193,10 +197,12 @@ const hostedSegment = (id: string) =>
     (character) => `%${character.charCodeAt(0).toString(16).toUpperCase()}`,
   );
 
-/** Opens the thread from anywhere: the hosted app offers the desktop app, the mobile app, or itself. */
-export function hostedThreadLink(ref: ScopedThreadRef, origin = DEFAULT_HOSTED_APP_URL): string {
-  const path = `/threads/${hostedSegment(ref.environmentId)}/${hostedSegment(ref.threadId)}`;
-  return new URL(path, origin).toString();
+/** Opens the thread in the app at `origin`, by default the one this page is; see `resolveAppOrigin`. */
+export function hostedThreadLink(ref: ScopedThreadRef, origin?: string): string {
+  return appUrl(
+    `/threads/${hostedSegment(ref.environmentId)}/${hostedSegment(ref.threadId)}`,
+    origin,
+  );
 }
 
 const HOSTED_PATH = new RegExp(`^(${HOSTED_SEGMENT})/(${HOSTED_SEGMENT})$`);
@@ -250,8 +256,9 @@ export function parseThreadLinkHref(
   href: string,
   appOrigins: ReadonlyArray<string> = [],
 ): ThreadLink | null {
-  if (href.startsWith(HOSTED_PREFIX)) {
-    return parseHostedThreadLinkPath(href.slice(HOSTED_PREFIX.length));
+  const hostedPrefix = hostedPrefixOf(href);
+  if (hostedPrefix !== undefined) {
+    return parseHostedThreadLinkPath(href.slice(hostedPrefix.length));
   }
   if (appOrigins.length > 0 && /^https?:/i.test(href)) return parseAppThreadLink(href, appOrigins);
   if (href.startsWith(V1_PREFIX)) {
@@ -316,8 +323,9 @@ function threadLinkHref({ environmentId, threadId }: ThreadLink): string {
     return V1_PREFIX + (UNSAFE_HREF.test(threadId) ? encodeURIComponent(threadId) : threadId);
   }
   // A v2 link splits at its first slash, so an environment id holding one cannot be written there.
+  // Outside a web page the hosted form still needs an origin, or it would not read back.
   return environmentId.includes("/") || UNSAFE_HREF.test(environmentId + threadId)
-    ? hostedThreadLink({ environmentId, threadId })
+    ? hostedThreadLink({ environmentId, threadId }, resolveAppOrigin() || DEFAULT_HOSTED_APP_URL)
     : `${V2_PREFIX}${environmentId}/${threadId}`;
 }
 
@@ -381,7 +389,10 @@ export function formatHostedThreadLink(
 }
 
 export function hasThreadLinks(markdown: string): boolean {
-  return markdown.includes(`${THREAD_LINK_PROTOCOL}://v`) || markdown.includes(HOSTED_PREFIX);
+  return (
+    markdown.includes(`${THREAD_LINK_PROTOCOL}://v`) ||
+    HOSTED_PREFIXES.some((prefix) => markdown.includes(prefix))
+  );
 }
 
 /** Every thread the markdown's links can name, so their titles are keyed reads. */
@@ -621,7 +632,7 @@ function readDestination(markdown: string, match: RegExpExecArray) {
 
 function readParsedThreadDestination(destination: string, decoded: string) {
   // Hosted URLs allow Markdown escapes. Custom-scheme IDs keep their literal spelling.
-  if (decoded.startsWith(HOSTED_PREFIX)) return decoded;
+  if (hostedPrefixOf(decoded) !== undefined) return decoded;
   const source = destination + ")";
   const match = PARSED_THREAD_DESTINATION.exec(source);
   return match?.groups?.customHref ? readDestination(source, match).href : match?.groups?.angleHref;

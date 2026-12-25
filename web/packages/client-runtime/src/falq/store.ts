@@ -4,6 +4,8 @@
  */
 import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
+import type { EditorId } from "@t3tools/contracts/editor";
+import type { ThreadGuestShare } from "@t3tools/contracts/guestShare";
 import type { ExecutionEnvironmentDescriptor } from "@t3tools/contracts/environment";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { OrchestrationProjectShell } from "@t3tools/contracts/orchestrationProject";
@@ -13,6 +15,13 @@ import type {
 } from "@t3tools/contracts/orchestrationV2";
 import type { ServerConfig, ServerConfigStreamEvent } from "@t3tools/contracts/server";
 
+import type { FalqClone } from "./clones.ts";
+import { FALQ_EDITOR_IDS } from "./editors.ts";
+import {
+  FALQ_LOCAL_MACHINE,
+  type FalqMachineEnvironment,
+  falqMachineEnvironments,
+} from "./machines.ts";
 import {
   falqAppThread,
   falqFolderProject,
@@ -24,6 +33,7 @@ import {
   findFalqProject,
   isOpenRun,
 } from "./mapping.ts";
+import type { FalqSettings } from "./settings.ts";
 import type { FalqCursor, FalqCursors } from "./socket.ts";
 import {
   type FalqBtwEvent,
@@ -68,6 +78,7 @@ type Listener<Item> = (item: Item) => void;
 
 /** Idle thread histories kept so that going back to a thread is immediate. */
 const KEPT_THREADS = 8;
+const MAX_SETUP_OUTPUT_CHARS = 20_000;
 /** Maximum entries kept in long-lived attachment and delivery caches. */
 export const MAX_CACHE_ENTRIES = 2_000;
 
@@ -155,6 +166,10 @@ export class FalqStore {
   readonly #worktreeSetups = new Map<string, FalqWorktreeSetupState>();
   /** The agent settings chosen for a thread, which Falq takes with a message and does not keep. */
   readonly #selections = new Map<string, ModelSelection>();
+  readonly #clones = new Map<string, FalqClone>();
+  readonly #cloneListeners = new Set<Listener<ReadonlyArray<FalqClone>>>();
+  readonly #guestShares = new Map<string, ThreadGuestShare | null>();
+  #settings: FalqSettings = {};
   readonly #eventListeners = new Set<Listener<FalqEvent>>();
   readonly #shellListeners = new Set<Listener<OrchestrationV2ShellStreamItem>>();
   readonly #configListeners = new Set<Listener<ServerConfigStreamEvent>>();
@@ -163,13 +178,21 @@ export class FalqStore {
   readonly #btwListeners = new Set<Listener<FalqBtwNotification>>();
   #catalog: Pick<
     FalqBootstrap,
-    "models" | "harnesses" | "commands" | "machines" | "server_time_ms"
+    | "models"
+    | "harnesses"
+    | "commands"
+    | "machines"
+    | "server_time_ms"
+    | "scratch_workspace_root"
+    | "projects_dir"
   > = {
     machines: [],
     models: [],
     harnesses: [],
     commands: [],
     server_time_ms: 0,
+    scratch_workspace_root: "",
+    projects_dir: "",
   };
   /** Starts at the clock, so it stays ahead of any number an earlier page load handed out. */
   #sequence: number;
@@ -209,7 +232,10 @@ export class FalqStore {
     this.#projects.clear();
     for (const project of bootstrap.projects) this.#projects.set(project.id, project);
     this.#threads.clear();
-    for (const thread of bootstrap.threads) this.#threads.set(thread.id, thread);
+    for (const { lineage, ...thread } of [...bootstrap.threads, ...bootstrap.child_threads]) {
+      this.#threads.set(thread.id, thread);
+      if (lineage != null) this.#lineage.set(thread.id, lineage);
+    }
     this.#catalog = bootstrap;
     const running = new Set(pending.map((turn) => turn.thread_id));
     for (const [threadId, activity] of this.#activity) {
@@ -276,18 +302,22 @@ export class FalqStore {
         return;
       }
       case "worktree_setup": {
-        const { thread_id: threadId, worktree_path: worktreePath, status, error } = event.data;
-        const state: FalqWorktreeSetupState = {
+        const { data } = event;
+        const { thread_id: threadId, worktree_path: worktreePath, status, chunk } = data;
+        const known = this.#worktreeSetups.get(threadId || worktreePath);
+        const old = known?.terminalId === data.terminal_id ? known : undefined;
+        this.#setWorktreeSetup({
           threadId,
-          worktreePath,
-          status,
-          error,
+          worktreePath: worktreePath || old?.worktreePath || "",
+          status: old?.status === "cancelled" ? old.status : status,
+          error: data.error,
           updatedAtMs: this.#now(),
-        };
-        const key = threadId || worktreePath;
-        if (key !== "") this.#worktreeSetups.set(key, state);
-        if (threadId !== "") this.#models.get(threadId)?.setWorktreeSetup(state);
-        for (const listener of this.#worktreeSetupListeners) listener(state);
+          projectId: data.project_id || old?.projectId || "",
+          terminalId: data.terminal_id,
+          startedAtMs: old?.startedAtMs ?? this.#now(),
+          output: `${old?.output ?? ""}${chunk}`.slice(-MAX_SETUP_OUTPUT_CHARS),
+          sequence: (old?.sequence ?? -1) + 1,
+        });
         return;
       }
       case "btw_delta":
@@ -412,6 +442,7 @@ export class FalqStore {
     this.#activity.delete(id);
     this.#visitedAt.delete(id);
     this.#lineage.delete(id);
+    this.#guestShares.delete(id);
     this.#selections.delete(id);
     this.#worktreeSetups.delete(id);
     this.dropModel(id);
@@ -438,6 +469,7 @@ export class FalqStore {
       this.#visitedAt.get(row.id),
       this.#lineage.get(row.id),
       this.selection(row),
+      this.#guestShares.get(row.id),
     );
   }
 
@@ -623,6 +655,7 @@ export class FalqStore {
       this.activity(row.id)?.completedAtMs ?? null,
       this.#lineage.get(row.id),
       this.selection(row),
+      this.#guestShares.get(row.id),
     );
   }
 
@@ -709,14 +742,55 @@ export class FalqStore {
     return this.#catalog.machines;
   }
 
+  machine(id: string): FalqMachine | undefined {
+    return this.machines().find((machine) => machine.id === id);
+  }
+
+  /** The machines other than the server's own, as environments of their own. */
+  machineEnvironments(): ReadonlyArray<FalqMachineEnvironment> {
+    return falqMachineEnvironments(this.machines());
+  }
+
+  machineIdOfThread(threadId: string): string {
+    return this.#threads.get(threadId)?.machine_id || FALQ_LOCAL_MACHINE;
+  }
+
+  threadsOn(machineId: string): ReadonlyArray<FalqThread> {
+    return this.threads().filter((row) => (row.machine_id || FALQ_LOCAL_MACHINE) === machineId);
+  }
+
+  projectsOn(machineId: string): ReadonlyArray<FalqProject> {
+    return this.projects().filter((row) => (row.machine_id || FALQ_LOCAL_MACHINE) === machineId);
+  }
+
   listenMachines(listener: Listener<ReadonlyArray<FalqMachine>>): () => void {
     listener(this.machines());
     this.#machineListeners.add(listener);
     return () => void this.#machineListeners.delete(listener);
   }
 
+  /** The setup of the worktree a thread works in; Falq does not always name the thread. */
   worktreeSetup(threadId: string): FalqWorktreeSetupState | undefined {
-    return this.#worktreeSetups.get(threadId);
+    const cwd = this.#threads.get(threadId)?.cwd ?? "";
+    return this.#worktreeSetups.get(threadId) ?? this.#worktreeSetups.get(cwd);
+  }
+
+  /** Notes that the user ended a setup, which Falq reports as one that failed. */
+  cancelWorktreeSetup(state: FalqWorktreeSetupState): void {
+    this.#setWorktreeSetup({
+      ...state,
+      status: "cancelled",
+      updatedAtMs: this.#now(),
+      sequence: state.sequence + 1,
+    });
+  }
+
+  #setWorktreeSetup(state: FalqWorktreeSetupState): void {
+    const { threadId, worktreePath } = state;
+    const key = threadId || worktreePath;
+    if (key !== "") this.#worktreeSetups.set(key, state);
+    if (threadId !== "") this.#models.get(threadId)?.setWorktreeSetup(state);
+    for (const listener of this.#worktreeSetupListeners) listener(state);
   }
 
   worktreeSetups(): ReadonlyArray<FalqWorktreeSetupState> {
@@ -733,10 +807,70 @@ export class FalqStore {
     return () => void this.#btwListeners.delete(listener);
   }
 
+  // ---- clones, guests and settings ----
+
+  /** Clones this page started, by the project id each becomes. */
+  clones(): ReadonlyArray<FalqClone> {
+    return [...this.#clones.values()];
+  }
+
+  clone(projectId: string): FalqClone | undefined {
+    return this.#clones.get(projectId);
+  }
+
+  setClone(clone: FalqClone): void {
+    this.#clones.set(clone.snapshot.projectId, clone);
+    for (const listener of this.#cloneListeners) listener(this.clones());
+  }
+
+  listenClones(listener: Listener<ReadonlyArray<FalqClone>>): () => void {
+    listener(this.clones());
+    this.#cloneListeners.add(listener);
+    return () => void this.#cloneListeners.delete(listener);
+  }
+
+  guestShare(threadId: string): ThreadGuestShare | null {
+    return this.#guestShares.get(threadId) ?? null;
+  }
+
+  /** Shows or takes away a thread's guest link, which its row does not tell of. */
+  setGuestShare(threadId: string, share: ThreadGuestShare | null): void {
+    this.#guestShares.set(threadId, share);
+    this.#syncModel(threadId);
+    this.#emitThread(threadId);
+  }
+
+  get settings(): FalqSettings {
+    return this.#settings;
+  }
+
+  setSettings(settings: FalqSettings): void {
+    this.#settings = settings;
+    this.#emitConfig();
+  }
+
+  setHarnesses(harnesses: FalqBootstrap["harnesses"]): void {
+    this.#catalog = { ...this.#catalog, harnesses };
+    this.#emitConfig();
+  }
+
+  /** Where the server is reached; null until a connection says. */
+  httpBaseUrl: string | null = null;
+
+  /** A server that tells of its projects folder is one that can start an editor. */
+  #editors(): ReadonlyArray<EditorId> {
+    const host = this.httpBaseUrl === null ? "" : new URL(this.httpBaseUrl).hostname;
+    // An editor opens on the server's machine, which only a browser there can see.
+    const isHere = host === "localhost" || host === "[::1]" || /^127(?:\.\d+){3}$/.test(host);
+    return isHere && this.#catalog.projects_dir !== "" ? FALQ_EDITOR_IDS : [];
+  }
+
   config(): ServerConfig {
     return falqServerConfig({
       descriptor: this.descriptor,
       bootstrap: this.#catalog,
+      settings: this.#settings,
+      editors: this.#editors(),
       cwd: this.projects()[0]?.cwd ?? "",
     });
   }

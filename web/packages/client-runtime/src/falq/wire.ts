@@ -90,16 +90,39 @@ export const FalqCommand = Schema.Struct({
 });
 export type FalqCommand = typeof FalqCommand.Type;
 
+/** `relationship` is `fork`, `subagent` or empty for a thread that came from no other. */
+export const FalqLineage = Schema.Struct({
+  thread_id: Schema.String,
+  parent_thread_id: text(),
+  root_thread_id: text(),
+  relationship: text(),
+  is_side_chat: flag(),
+  forked_from_turn_id: text(),
+});
+export type FalqLineage = typeof FalqLineage.Type;
+
+/** `lineage` says which thread this one came from. An older server leaves it out. */
+export const FalqBootstrapThread = Schema.Struct({
+  ...FalqThread.fields,
+  lineage: Schema.optionalKey(Schema.NullOr(FalqLineage)),
+});
+
 export const FalqBootstrap = Schema.Struct({
   epoch: Schema.String,
   server_time_ms: int(),
   sequence: Schema.Number,
   projects: list(FalqProject),
-  threads: list(FalqThread),
+  threads: list(FalqBootstrapThread),
+  /** The latest subagents and side chats, which `threads` leaves out. */
+  child_threads: list(FalqBootstrapThread),
   machines: list(FalqMachine),
   models: list(FalqModel),
   harnesses: list(FalqHarness),
   commands: list(FalqCommand),
+  /** The folder of threads that belong to no project; empty when the server has none. */
+  scratch_workspace_root: text(),
+  /** Where new and cloned projects go. */
+  projects_dir: text(),
 });
 export type FalqBootstrap = typeof FalqBootstrap.Type;
 
@@ -203,6 +226,44 @@ export const FalqTodo = Schema.Struct({
 export type FalqTodo = typeof FalqTodo.Type;
 export const FalqTodos = Schema.Struct({ todos: list(FalqTodo) });
 
+const FalqFileStat = Schema.Struct({
+  path: Schema.String,
+  old_path: text(),
+  additions: int(),
+  deletions: int(),
+  binary: flag(),
+});
+
+/** The end of a thread with all the app shows around it. An unknown thread has no `thread`. */
+export const FalqThreadSnapshot = Schema.Struct({
+  thread: Schema.optionalKey(Schema.NullOr(FalqThread)),
+  lineage: Schema.optionalKey(Schema.NullOr(FalqLineage)),
+  /** Oldest first. */
+  items: list(FalqTurnItem),
+  /** Whether items come before these, which `before_seq=<oldest_seq>` asks for. */
+  has_more: flag(),
+  oldest_seq: int(),
+  pending_turns: list(FalqTurn),
+  pending_requests: list(FalqPendingCard),
+  queue: FalqQueue.pipe(Schema.withDecodingDefault(Effect.succeed({ items: [], held: false }))),
+  todos: list(FalqTodo),
+  /** What the thread fills of its model's context window. */
+  context_tokens: int(),
+  attachments: list(
+    Schema.Struct({
+      id: Schema.String,
+      mime_type: text(),
+      filename: text(),
+      size_bytes: int(),
+    }),
+  ),
+  /** The files the last completed turns changed; `ok` is false once that can no longer be told. */
+  recent_turn_files: list(
+    Schema.Struct({ turn_id: Schema.String, ok: flag(true), files: list(FalqFileStat) }),
+  ),
+});
+export type FalqThreadSnapshot = typeof FalqThreadSnapshot.Type;
+
 /** A delegated task; `task_id` is also the id of the thread that works on it. */
 export const FalqSubagent = Schema.Struct({
   task_id: Schema.String,
@@ -215,16 +276,6 @@ export const FalqSubagent = Schema.Struct({
 export type FalqSubagent = typeof FalqSubagent.Type;
 export const FalqSubagents = Schema.Struct({ tasks: list(FalqSubagent) });
 
-/** `relationship` is `fork`, `subagent` or empty for a thread that came from no other. */
-export const FalqLineage = Schema.Struct({
-  thread_id: Schema.String,
-  parent_thread_id: text(),
-  root_thread_id: text(),
-  relationship: text(),
-  is_side_chat: flag(),
-  forked_from_turn_id: text(),
-});
-export type FalqLineage = typeof FalqLineage.Type;
 export const FalqFamily = Schema.Struct({
   threads: list(Schema.Struct({ thread: FalqThread, lineage: FalqLineage })),
 });
@@ -367,6 +418,80 @@ export const FalqProjectUpdateReply = Schema.Struct({
   project: Schema.optionalKey(Schema.NullOr(FalqProject)),
   error: text(),
 });
+
+/** A project Falq made or found, such as a new one or the scratch folder. */
+export const FalqProjectReply = Schema.Struct({
+  ok: Schema.Boolean,
+  project: Schema.optionalKey(Schema.NullOr(FalqProject)),
+  scratch_workspace_root: text(),
+  error: text(),
+});
+
+export const FalqCloneReply = Schema.Struct({
+  ok: Schema.Boolean,
+  clone_id: text(),
+  path: text(),
+  error: text(),
+});
+
+/** `paths` start from the project's folder, or the worktree asked about. */
+export const FalqIgnoredFiles = Schema.Struct({
+  ok: Schema.Boolean,
+  paths: list(Schema.String),
+  truncated: flag(),
+  error: text(),
+});
+
+export const FalqPathMetadata = Schema.Struct({
+  ok: Schema.Boolean,
+  path: text(),
+  exists: flag(),
+  is_dir: flag(),
+  is_file: flag(),
+  size_bytes: int(),
+  mtime_ms: int(),
+  error: text(),
+});
+
+export const FalqStorageStats = Schema.Struct({
+  total_bytes: int(),
+  reclaimable_bytes: int(),
+});
+export type FalqStorageStats = typeof FalqStorageStats.Type;
+
+/** A message a guest left on a shared thread. `status` is `pending`, `sent` or `dismissed`. */
+export const FalqGuestMessage = Schema.Struct({
+  id: Schema.String,
+  share_id: text(),
+  thread_id: text(),
+  author_name: text(),
+  content: text(),
+  status: text("pending"),
+  created_at_ms: int(),
+});
+export type FalqGuestMessage = typeof FalqGuestMessage.Type;
+
+export const FalqGuestShare = Schema.Struct({
+  share_id: Schema.String,
+  thread_id: text(),
+  label: text(),
+  allow_comments: flag(true),
+  created_at_ms: int(),
+  expires_at_ms: int(),
+  revoked: flag(),
+});
+export type FalqGuestShare = typeof FalqGuestShare.Type;
+
+/** `token` opens the share; Falq keeps only its hash, so it is told this once. */
+export const FalqGuestShareReply = Schema.Struct({
+  ok: flag(true),
+  share: Schema.optionalKey(Schema.NullOr(FalqGuestShare)),
+  messages: list(FalqGuestMessage),
+  token: text(),
+  url: text(),
+  error: text(),
+});
+export type FalqGuestShareReply = typeof FalqGuestShareReply.Type;
 
 export const FalqThreadList = Schema.Struct({ threads: list(FalqThread) });
 
@@ -520,6 +645,44 @@ export const FalqHarnessProbe = Schema.Struct({
   ok: Schema.Boolean,
   version: text(),
   models: list(FalqModel),
+  error: text(),
+});
+
+/** What Falq last learned of each agent by starting it. */
+export const FalqHarnessStatuses = Schema.Struct({
+  harnesses: list(
+    Schema.Struct({
+      harness_id: Schema.String,
+      ok: flag(),
+      error: text(),
+      probed_at_ms: int(),
+      version: text(),
+    }),
+  ),
+});
+
+/** Conversations an agent keeps itself, which a thread can take over. */
+export const FalqHarnessSessions = Schema.Struct({
+  sessions: list(
+    Schema.Struct({ session_id: Schema.String, cwd: text(), title: text(), updated_at: text() }),
+  ),
+  next_cursor: text(),
+});
+export const FalqHarnessSessionReply = Schema.Struct({
+  ok: Schema.Boolean,
+  session_id: text(),
+  thread_id: text(),
+  error: text(),
+});
+
+export const FalqMcpTools = Schema.Struct({
+  tools: list(Schema.Struct({ server: text(), name: text() })),
+  exposed_tools: list(Schema.Struct({ server: text(), name: text() })),
+});
+export const FalqMcpOAuthStart = Schema.Struct({
+  ok: Schema.Boolean,
+  authorize_url: text(),
+  state: text(),
   error: text(),
 });
 
@@ -701,12 +864,28 @@ const eventData = {
   }),
   /** `workspace_id` is the project's id, and `kind` can be `rescan` for a whole folder. */
   workspace_changed: Schema.Struct({ workspace_id: text(), path: text(), kind: text() }),
+  /** `status` is `started`, `output` with a `chunk`, `completed` or `failed`. */
   worktree_setup: Schema.Struct({
+    project_id: text(),
+    path: text(),
+    terminal_id: text(),
     thread_id: text(),
     worktree_path: text(),
     status: text(),
+    chunk: text(),
     error: text(),
   }),
+  /** `status` is `queued`, `cloning`, `completed` with a `project_id`, `failed` or `cancelled`. */
+  project_clone_progress: Schema.Struct({
+    clone_id: Schema.String,
+    url: text(),
+    status: text(),
+    path: text(),
+    project_id: text(),
+    error: text(),
+  }),
+  routine_fired: Schema.Struct({ routine_id: Schema.String }),
+  harness_updated: Schema.Struct({ harness_id: Schema.String, ok: flag() }),
   terminal_updated: Schema.Struct({
     terminal_id: Schema.String,
     kind: text(),

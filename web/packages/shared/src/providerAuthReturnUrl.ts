@@ -1,13 +1,25 @@
+import { DEFAULT_HOSTED_APP_URL, resolveAppOrigin } from "./connectAuth.ts";
 import { isLoopbackHost } from "./preview.ts";
+import { parseUrl } from "./url.ts";
 
-export function providerAuthReturnUrl(value: string | undefined): string | undefined {
+/**
+ * `value` without its secrets when a sign-in may return there: the desktop app, this machine, T3's
+ * hosted app, or the app at `appOrigin`, by default the one this page is.
+ */
+export function providerAuthReturnUrl(
+  value: string | undefined,
+  appOrigin?: string,
+): string | undefined {
   if (!value) return undefined;
   try {
     const url = new URL(value);
     const desktop = ["t3code:", "t3code-dev:"].includes(url.protocol) && url.host === "app";
     const web =
       ["http:", "https:"].includes(url.protocol) &&
-      (isLoopbackHost(url.hostname) || url.origin === "https://app.t3.codes");
+      (isLoopbackHost(url.hostname) ||
+        [DEFAULT_HOSTED_APP_URL, parseUrl(resolveAppOrigin(appOrigin))?.origin].includes(
+          url.origin,
+        ));
     if (
       url.username ||
       url.password ||

@@ -1,0 +1,152 @@
+/// `inspect_context`: every token counted once, and no division by an unknown window.
+namespace agent
+
+priv const INSPECT_SYSTEM: str = "You are Falq, a coding agent.\n\n"
+priv const INSPECT_SKILLS: str = "<skills>\n- review: Review a diff\n- deploy: Ship a build\n</skills>"
+priv const INSPECT_MEMORY: str = "<memory>\nuser: prefers short answers\n</memory>"
+
+priv fn inspect_call(id: str, name: str, args_json: str, output: str) -> Vec<Message> {
+    [
+        Message { role: "assistant", content: "", tool_calls: [ToolCall { id: id.clone(), name: name.clone(), args_json: args_json.clone() }] },
+        Message { role: "tool", content: output.clone(), tool_call_id: id.clone(), tool_name: name.clone() },
+    ]
+}
+
+priv fn inspect_image(base64_data: str) -> Attachment {
+    Attachment { mime_type: "image/png", filename: "shot.png", base64_data: base64_data.clone() }
+}
+
+/// Two whole reads of one file, a long stale `bash` output, two images and a text attachment.
+priv fn inspect_history() -> Vec<Message> {
+    let source = "let x = 1\n".repeat(400u64)
+    let text_file = Attachment { mime_type: "text/plain", filename: "notes.txt", base64_data: "bm90ZXM=" }
+    let msgs: Vec<Message> = [Message { role: "user", content: "Fix the layout", attachments: [inspect_image("QUJD"), text_file] }]
+    msgs.append_move(inspect_call("r1", "read_file", "{\"path\":\"src/a.blood\"}", source))
+    msgs.append_move(inspect_call("b1", "bash", "{\"command\":\"make\"}", "building\n".repeat(500u64)))
+    msgs.append_move(inspect_call("r2", "read_file", "{\"path\":\"src/a.blood\"}", source))
+    msgs[6].attachments = [inspect_image("REVGRw==")]
+    msgs.push(Message { role: "assistant", content: "Done: the layout is fixed." })
+    msgs
+}
+
+priv fn inspect_input(system_prompt: str, context_window: u64) -> ContextInspectInput {
+    ContextInspectInput {
+        model: "anthropic/claude",
+        context_window: context_window,
+        system_prompt: system_prompt.clone(),
+        skills_prompt: INSPECT_SKILLS,
+        core_memory_prompt: INSPECT_MEMORY,
+        tools: builtin_tool_specs(),
+        history: inspect_history(),
+        keep_recent: 2u64,
+        total_input_tokens: 8000u64,
+        total_cached_input_tokens: 6000u64,
+    }
+}
+
+priv fn bucket_token_sum(b: ContextBreakdown) -> u64 {
+    let sum: u64 = 0u64
+    for bucket in b.buckets {
+        sum += bucket.tokens
+    }
+    sum
+}
+
+test "an empty context costs nothing" {
+    let b = inspect_context(ContextInspectInput {})
+    assert b.total_tokens == 0u64 && b.usage_pct == 0.0 && b.cache_hit_pct == 0.0 && b.shaken_savable_tokens == 0u64
+    assert b.context_window == 128000u64 && b.shake_threshold_tokens == 96000u64 && b.headroom_to_shake == 96000u64
+    assert b.buckets.len() == 7u64
+    for bucket in b.buckets {
+        assert bucket.tokens == 0u64 && bucket.bytes == 0u64 && bucket.count == 0u64 && bucket.pct_of_window == 0.0
+    }
+}
+
+test "an unknown window yields zero percentages, not a division by zero" {
+    let b = inspect_context(inspect_input(INSPECT_SYSTEM, 0u64))
+    assert b.total_tokens > 0u64 && b.usage_pct == 0.0
+    assert b.shake_threshold_tokens == 0u64 && b.headroom_to_shake == 0u64
+    for bucket in b.buckets {
+        assert bucket.pct_of_window == 0.0
+    }
+    assert std.json.decode<ContextBreakdown>(std.json.encode(b))? == b
+}
+
+test "a real conversation is split into buckets that add up" {
+    let b = inspect_context(inspect_input(INSPECT_SYSTEM, 128000u64))
+    assert [x.name.clone() for x in b.buckets] == ["system_prompt", "tool_schemas", "skills", "core_memory", "history", "tool_outputs", "images"]
+    assert [x.tokens for x in b.buckets] == [
+        b.system_prompt_tokens, b.tool_schemas_tokens, b.skills_tokens, b.core_memory_tokens, b.history_tokens, b.tool_outputs_tokens,
+        b.images_tokens,
+    ]
+    assert [x.count for x in b.buckets] == [1u64, builtin_tool_specs().len(), 1u64, 1u64, 5u64, 3u64, 2u64]
+    for bucket in b.buckets {
+        assert bucket.tokens > 0u64 && bucket.bytes > 0u64 && bucket.pct_of_window > 0.0
+    }
+    assert bucket_token_sum(b) == b.total_tokens
+
+    assert b.system_prompt_tokens == estimate_tokens(INSPECT_SYSTEM)
+    assert b.skills_tokens == estimate_tokens(INSPECT_SKILLS) && b.core_memory_tokens == estimate_tokens(INSPECT_MEMORY)
+    // Two outputs of 4000 bytes and one of 4500, each with 2 tokens of role and 4 of framing.
+    assert b.tool_outputs_tokens == 2u64 * 1001u64 + 1126u64 + 3u64 * 6u64
+    assert b.buckets[5].bytes == 12500u64
+    // The text attachment is not an image.
+    assert b.images_tokens == 3200u64 && b.buckets[6].bytes == 12u64
+    assert b.history_tokens + b.tool_outputs_tokens + b.images_tokens == estimate_history_tokens(inspect_history().view_of())
+
+    assert b.model == "anthropic/claude" && b.cache_hit_pct == 75.0
+    assert b.shake_threshold_tokens == 96000u64 && b.headroom_to_shake == 96000u64 - b.total_tokens
+    assert b.usage_pct > 0.0 && b.usage_pct < 75.0
+    assert std.json.decode<ContextBreakdown>(std.json.encode(b))? == b
+}
+
+test "headroom saturates at zero and usage shows the overflow" {
+    let b = inspect_context(inspect_input(INSPECT_SYSTEM, 1000u64))
+    assert b.shake_threshold_tokens == 750u64 && b.headroom_to_shake == 0u64
+    assert b.usage_pct > 100.0
+    assert b.buckets[5].pct_of_window == 100.0
+}
+
+test "savable tokens are what a shake takes out of the history" {
+    let input = inspect_input(INSPECT_SYSTEM, 128000u64)
+    let before = inspect_context(input)
+    let shaken = shake_context(input.history.view_of(), 2u64)
+    assert shaken.dropped_reads == 1u64 && shaken.pruned_tool_outputs == 1u64
+    input.history = shaken.messages
+    let after = inspect_context(input)
+    assert before.shaken_savable_tokens > 1500u64
+    assert before.total_tokens - after.total_tokens == before.shaken_savable_tokens
+    assert after.shaken_savable_tokens == 0u64
+
+    // Nothing is stale while every message is recent.
+    let recent = inspect_input(INSPECT_SYSTEM, 128000u64)
+    recent.keep_recent = 99u64
+    assert inspect_context(recent).shaken_savable_tokens == 0u64
+}
+
+test "a stale image is saved at its token price, not its base64 size" {
+    let msgs = inspect_call("r1", "read_file", "{\"path\":\"a.png\"}", "image a.png")
+    msgs[1].attachments = [inspect_image("QUJD".repeat(25000u64))]
+    let b = inspect_context(ContextInspectInput { history: msgs, keep_recent: 0u64 })
+    assert b.images_tokens == 1600u64
+    // The mark left in its place costs a few tokens.
+    assert b.shaken_savable_tokens > 1500u64 && b.shaken_savable_tokens < 1600u64
+}
+
+test "skills and core memory embedded in the system prompt are counted once" {
+    let apart = inspect_context(inspect_input(INSPECT_SYSTEM, 128000u64))
+    assert inspect_context(inspect_input("${INSPECT_SYSTEM}${INSPECT_SKILLS}${INSPECT_MEMORY}", 128000u64)) == apart
+    assert inspect_context(inspect_input("${INSPECT_MEMORY}${INSPECT_SYSTEM}${INSPECT_SKILLS}", 128000u64)) == apart
+    // One embedded, the other apart.
+    assert inspect_context(inspect_input("${INSPECT_SYSTEM}${INSPECT_SKILLS}", 128000u64)) == apart
+
+    let only_blocks = inspect_context(inspect_input("${INSPECT_SKILLS}${INSPECT_MEMORY}", 128000u64))
+    assert only_blocks.system_prompt_tokens == 0u64 && only_blocks.skills_tokens == apart.skills_tokens
+
+    // Core memory that quotes the skills block does not hide the block itself.
+    let quoting = "<memory>\n${INSPECT_SKILLS}\n</memory>"
+    let input = inspect_input("${INSPECT_SYSTEM}${quoting}${INSPECT_SKILLS}", 128000u64)
+    input.core_memory_prompt = quoting.clone()
+    let b = inspect_context(input)
+    assert b.system_prompt_tokens == apart.system_prompt_tokens && b.core_memory_tokens == estimate_tokens(quoting)
+}

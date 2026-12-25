@@ -69,6 +69,10 @@ pub struct AgentConfig {
 pub struct ExtensionSettingsConfig {
     /// Overrides the manifest's `enabled` when set.
     pub enabled: Option<bool> = .None
+    /// Overrides the manifest's `priority` when set.
+    pub priority: Option<i64> = .None
+    /// Explicit capability grants (`vault`, `ui_replace`, etc.) — honored ONLY from user config, never workspace config.
+    pub trust_grants: Vec<str> = []
     /// `[extensions.<id>.settings]` as a JSON object with sorted keys.
     pub settings_json: str = "{}"
 }
@@ -82,6 +86,16 @@ pub struct ExtensionsConfig {
     pub per_extension: Map<str, ExtensionSettingsConfig> = Map.new()
 }
 
+/// `[ui]`, `[ui.tokens]`, and `[ui.keybindings]`: Neovim-style UI customization overrides.
+@derive(std.Json, Eq, Show)
+pub struct UiConfig {
+    pub theme: str = ""
+    /// Explicit user pin when two extensions both `replace` the same token (e.g. `"chat.composer" = "vim-composer"`).
+    pub tokens: Map<str, str> = Map.new()
+    /// User chord keybinding overrides (`"g n" = "core:thread.next"`).
+    pub keybindings: Map<str, str> = Map.new()
+}
+
 @derive(std.Json, Eq, Show)
 pub struct Config {
     pub data_dir: str = ".falq"
@@ -91,6 +105,7 @@ pub struct Config {
     pub harnesses: Map<str, HarnessConfig> = Map.new()
     pub pricing: Map<str, ModelPriceConfig> = Map.new()
     pub extensions: ExtensionsConfig = ExtensionsConfig {}
+    pub ui: UiConfig = UiConfig {}
 }
 
 pub fn Config.default_config() -> Config {
@@ -197,12 +212,61 @@ priv fn parse_extensions(t: toml.Value) -> ExtensionsConfig {
             if e.value is .Table(_) {
                 per_extension.insert(e.key.clone(), ExtensionSettingsConfig {
                     enabled: e.value.get_bool("enabled"),
+                    priority: e.value.get_int("priority"),
+                    trust_grants: tbl_str_vec(e.value, "trust_grants"),
                     settings_json: if e.value.get_table("settings") is .Some(st) { toml_to_json(st).encode() } else { "{}" },
                 })
             }
         }
     }
     ExtensionsConfig { paths: tbl_str_vec(t, "paths"), disabled: tbl_str_vec(t, "disabled"), per_extension: per_extension }
+}
+
+priv fn parse_ui(t: toml.Value) -> UiConfig {
+    UiConfig {
+        theme: tbl_str(t, "theme", ""),
+        tokens: tbl_str_map(t, "tokens"),
+        keybindings: tbl_str_map(t, "keybindings"),
+    }
+}
+
+/// Layers a workspace `config.toml` onto `user` for UI and extension settings only.
+/// Security-sensitive fields (`trust_grants`, `server`, `providers`, `harnesses`) ALWAYS stay pinned to `user`
+/// so an untrusted repository can never self-grant `vault` or `ui_replace` capabilities.
+pub fn Config.merge_workspace_overlay(user: Config, workspace: Config) -> Config {
+    let out = user.clone()
+    if !workspace.ui.theme.is_empty() {
+        out.ui.theme = workspace.ui.theme.clone()
+    }
+    for k in workspace.ui.tokens.keys_view() {
+        if workspace.ui.tokens.lookup_str(k) is .Some(v) && out.ui.tokens.lookup_str(k).is_none() {
+            out.ui.tokens.insert(k.clone(), v.clone())
+        }
+    }
+    for k in workspace.ui.keybindings.keys_view() {
+        if workspace.ui.keybindings.lookup_str(k) is .Some(v) && out.ui.keybindings.lookup_str(k).is_none() {
+            out.ui.keybindings.insert(k.clone(), v.clone())
+        }
+    }
+    for d in workspace.extensions.disabled {
+        if !out.extensions.disabled.contains(d) {
+            out.extensions.disabled.push(d.clone())
+        }
+    }
+    for k in workspace.extensions.per_extension.keys_view() {
+        if workspace.extensions.per_extension.lookup_str(k) is .Some(ws_ext) {
+            let existing = out.extensions.per_extension.lookup_str(k) ?? ExtensionSettingsConfig {}
+            // Never take `trust_grants` from workspace config!
+            let merged = ExtensionSettingsConfig {
+                enabled: if existing.enabled.is_some() { existing.enabled } else { ws_ext.enabled },
+                priority: if existing.priority.is_some() { existing.priority } else { ws_ext.priority },
+                trust_grants: existing.trust_grants.clone(),
+                settings_json: if existing.settings_json != "{}" { existing.settings_json.clone() } else { ws_ext.settings_json.clone() },
+            }
+            out.extensions.per_extension.insert(k.clone(), merged)
+        }
+    }
+    out
 }
 
 pub fn Config.parse_toml(src: str) -> Config fails { toml.Error } {
@@ -314,6 +378,7 @@ pub fn Config.parse_toml(src: str) -> Config fails { toml.Error } {
         harnesses: harnesses,
         pricing: pricing,
         extensions: if root.get_table("extensions") is .Some(et) { parse_extensions(et) } else { ExtensionsConfig {} },
+        ui: if root.get_table("ui") is .Some(ut) { parse_ui(ut) } else { UiConfig {} },
     }
 }
 

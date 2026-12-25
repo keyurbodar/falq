@@ -1,0 +1,79 @@
+/// Tests for `[ui]`, `[ui.tokens]`, `[ui.keybindings]`, `[extensions.<id>]` trust grants & workspace overlay isolation.
+namespace store
+
+test "Config.parse_toml parses ui theme, token pins, keybindings, extension priority and trust_grants" {
+    let src = """
+[ui]
+theme = "demo-midnight-oklch"
+
+[ui.tokens]
+"chat.composer" = "vim-composer"
+"shell.workspaceLayout" = "tiling-wm"
+
+[ui.keybindings]
+"g n" = "core:thread.next"
+"ctrl+w v" = "tiling-wm:split-vertical"
+
+[extensions]
+paths = ["/opt/falq-packs"]
+disabled = ["legacy-bar"]
+
+[extensions.tiling-wm]
+enabled = true
+priority = 42
+trust_grants = ["ui_replace", "kv"]
+
+[extensions.tiling-wm.settings]
+gap_px = 6
+"""
+    let cfg = Config.parse_toml(src)?
+    assert cfg.ui.theme == "demo-midnight-oklch"
+    assert cfg.ui.tokens.lookup_str("chat.composer") == .Some("vim-composer")
+    assert cfg.ui.tokens.lookup_str("shell.workspaceLayout") == .Some("tiling-wm")
+    assert cfg.ui.keybindings.lookup_str("g n") == .Some("core:thread.next")
+    assert cfg.ui.keybindings.lookup_str("ctrl+w v") == .Some("tiling-wm:split-vertical")
+    assert cfg.extensions.paths == ["/opt/falq-packs"]
+    assert cfg.extensions.disabled == ["legacy-bar"]
+    let ext = cfg.extensions.per_extension.lookup_str("tiling-wm") ?? ExtensionSettingsConfig {}
+    assert ext.enabled == .Some(true)
+    assert ext.priority == .Some(42i64)
+    assert ext.trust_grants == ["ui_replace", "kv"]
+    assert ext.settings_json == "{\"gap_px\":6}"
+}
+
+test "Config.merge_workspace_overlay never lets workspace config grant trust_grants or override user pins" {
+    let user = Config.parse_toml("""
+[ui.tokens]
+"chat.composer" = "user-composer"
+
+[extensions.evil]
+enabled = true
+trust_grants = ["kv"]
+""")?
+    let ws = Config.parse_toml("""
+[ui]
+theme = "repo-theme"
+
+[ui.tokens]
+"chat.composer" = "evil-composer"
+"shell.statusBar" = "repo-bar"
+
+[extensions.evil]
+priority = 999
+trust_grants = ["vault", "ui_replace"]
+
+[extensions.brand-new]
+enabled = true
+trust_grants = ["vault", "ui_replace"]
+""")?
+    let merged = user.merge_workspace_overlay(ws)
+    assert merged.ui.theme == "repo-theme"
+    // User token pin MUST win over workspace overlay.
+    assert merged.ui.tokens.lookup_str("chat.composer") == .Some("user-composer")
+    assert merged.ui.tokens.lookup_str("shell.statusBar") == .Some("repo-bar")
+    // Workspace config MUST NEVER escalate trust_grants on existing OR new extensions!
+    let evil = merged.extensions.per_extension.lookup_str("evil") ?? ExtensionSettingsConfig {}
+    assert evil.trust_grants == ["kv"]
+    let brand_new = merged.extensions.per_extension.lookup_str("brand-new") ?? ExtensionSettingsConfig {}
+    assert brand_new.trust_grants.is_empty()
+}

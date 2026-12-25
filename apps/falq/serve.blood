@@ -199,6 +199,21 @@ pub layer FalqWorker: http.WorkerHandler needs { FalqApi, FalqOpsApi, FalqWebApi
     }
 }
 
+/// Worker handler for `serve_falq`: stacks [[FalqExtApi]] over [[FalqCombinedApp]] so worker-dispatched
+/// extension routes (`GET /api/v1/extensions`, `POST /api/v1/extensions/{id}/reset`) serve rich Track 7 metadata.
+priv layer FalqServeWorker(
+    cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
+    ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
+    access_key: str,
+    jwt_secret: str,
+): http.WorkerHandler needs { FalqApi, FalqOpsApi, FalqWebApi, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        provide { FalqCombinedApp, FalqExtApi(cell, ext_host, access_key, jwt_secret, false) } {
+            .Reply(http.App.handle(mut req))
+        }
+    }
+}
+
 /// Waits for SIGTERM or SIGINT, then ends turns and sockets before the HTTP drain, which would otherwise
 /// wait for them. Returns early when the server is already done.
 priv fn stop_on_signal(
@@ -593,6 +608,8 @@ priv fn run_falq(
         defer { FalqRuntime.close(move fx) }
         let cell = fx.to_cell()
         defer { FalqRuntime.close_cell(move cell) }
+        let ext_host = std.sync.Shared.new_mutex<ExtHostState>(ExtHostState.new(default_ext_data_dir(home_dir), secure))
+        defer { std.sync.Shared.release_mutex<ExtHostState>(move ext_host) }
         let cfg_shared = fx.config_shared.share()
         defer { std.sync.Shared.release_mutex<store.Config>(move cfg_shared) }
         let discovery_cache = fx.discovery_cache.share()
@@ -663,7 +680,7 @@ priv fn run_falq(
             FalqOpsApiLive(shared, terms, subagents, cell),
             FalqWebApiLive(shared, hub, cell),
             FalqOAuthLogins(cell, settings.vault_key, mcp_path, env_snap, public_url, oauth_cfg),
-            FalqWorker,
+            FalqServeWorker(cell, ext_host, settings.access_key, settings.jwt_secret),
             FinishedWorkerReplies(cors.allowed),
         } {
             if ask is .Some(a) {
@@ -726,6 +743,9 @@ priv fn run_falq(
                 let t_cfg_watch = fork {
                     run_config_watcher(cell, watch_stop)
                 }
+                let t_ext_watch = fork {
+                    run_extension_watcher(cell, ext_host, watch_stop)
+                }
                 let t_ws = fork {
                     if (try run_ws_loop(port, hub, limiter, m)) is .Err(_) {
                         log_event(logs, .Error, "falq.ws", "websocket loop failed; /ws is unavailable until restart")
@@ -748,8 +768,9 @@ priv fn run_falq(
                     FalqTicker(registry, m),
                     FalqRouteTable,
                     FalqEdge,
+                    FalqExtApi(cell, ext_host, settings.access_key, settings.jwt_secret, false),
                     http.Exchange.FromApp,
-                    FalqExchange(settings.access_key, settings.jwt_secret, limiter, hub, m),
+                    FalqSessionExchange(settings.access_key, settings.jwt_secret, limiter, hub, m, shared),
                     FalqGateway(settings.access_key, settings.jwt_secret, limiter, m, shared, ledger, lane),
                     OAuthCallbackGate(limiter, m),
                     WebAppExchange(web, limiter, m),
@@ -790,6 +811,7 @@ priv fn run_falq(
                 std.tasks.Task.join_ok(move t_mcp)
                 std.tasks.Task.join_ok(move t_watch)
                 std.tasks.Task.join_ok(move t_cfg_watch)
+                std.tasks.Task.join_ok(move t_ext_watch)
                 std.tasks.Task.join_ok(move t_jobs)
                 std.tasks.Task.join_ok(move t_ws)
                 if ran is .Err(why) {

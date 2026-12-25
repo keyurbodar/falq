@@ -628,6 +628,8 @@ pub struct AcpSession {
     priv started: HarnessSessionFingerprint = HarnessSessionFingerprint { harness_id: "", cwd: "", runtime_mode: "", interaction_mode: "" }
     /// The `mcpServers` the session was opened with.
     priv mcp_servers_json: str = "[]"
+    /// The un-transformed `req.mcp_servers_json` last pushed into `session/new|resume|load`, used to detect per-turn JWT rotation.
+    priv raw_mcp_servers_json: str = "[]"
     /// The ids of its `acp` MCP servers, and the connections the agent opened to them as `(connection, server)`.
     priv acp_servers: Vec<str> = []
     priv mcp_links: Vec<(str, str)> = []
@@ -1758,6 +1760,8 @@ priv fn acp_new_session_id(method: str, raw: str) -> str fails { LlmError } {
 
 /// Fits the turn's MCP servers to the transports the agent takes.
 priv fn AcpSession.adopt_mcp_servers(mut s: AcpSession, req: AcpTurnRequest) {
+    s.raw_mcp_servers_json = req.mcp_servers_json.clone()
+    s.acp_servers = []
     let list: std.json.Value = std.json.Value.parse(req.mcp_servers_json) ?? .Null
     let kept: Vec<str> = []
     for i in 0u64..(if list.is_array() { list.len() } else { 0u64 }) {
@@ -2319,6 +2323,31 @@ priv fn AcpSession.fits(mut s: AcpSession, req: AcpTurnRequest, machine_id: str)
     }
     s.started = wanted
     true
+}
+
+/// Pushes rotated per-turn MCP credentials (such as orchestrator JWTs) into a warm session via
+/// `session/resume` or `session/load` without restarting the subprocess. Returns `false` when the agent
+/// cannot refresh MCP headers in place, signaling the caller to reopen with the new token.
+priv fn AcpSession.refresh_mcp_if_rotated(mut s: AcpSession, req: AcpTurnRequest) -> bool needs { std.sys.Clock, TurnAbort, TurnControl } {
+    if req.mcp_servers_json == s.raw_mcp_servers_json {
+        return true
+    }
+    if s.session_id.is_empty() || (!s.agent.resume && !s.agent.load_session) {
+        return false
+    }
+    s.adopt_mcp_servers(req)
+    let deadline = acp_setup_deadline()
+    for (method, offered) in [("session/resume", s.agent.resume), ("session/load", s.agent.load_session)] {
+        if !offered {
+            continue
+        }
+        let refreshed: Result<str, LlmError> = try s.call(method, acp_session_params(req.launch.cwd, s.session_id, s.mcp_servers_json), deadline)
+        if refreshed is .Ok(raw) {
+            s.absorb_session(raw)
+            return true
+        }
+    }
+    false
 }
 
 /// Whether the agent can take another prompt in `cwd` on `machine_id`.
@@ -3107,7 +3136,7 @@ priv fn run_acp_turn_on(
     if held is .Some(h) {
         let ok = std.hot.try_with_box_mut<AcpSession, bool>(h, { mut s =>
             let alive = s.usable(req.launch.cwd, machine_id)
-            let fits = alive && s.fits(req, machine_id)
+            let fits = alive && s.fits(req, machine_id) && s.refresh_mcp_if_rotated(req)
             if alive && !fits && opening.session_id.is_empty() {
                 // Only the process is replaced; the conversation goes on, unless a fresh one was asked for.
                 opening.session_id = s.session_id.clone()

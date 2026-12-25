@@ -249,7 +249,309 @@ pub fn run_cli_skills(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
     }
 }
 
-priv const EXT_USAGE: str = "usage: falq ext [list] [--json] | falq ext check <path | id> | falq ext enable <id> | falq ext disable <id> | falq ext install <file.lua | directory | archive | https URL | git:owner/repo[/path][@ref]> | falq ext remove <id>"
+priv const EXT_USAGE: str = "usage: falq ext new <id> [--ui|--lua|--fullstack|--theme] | falq ext [list] [--json] | falq ext info <id> | falq ext check <path|id> | falq ext apply [id] | falq ext verify <id> [--auto-disable] | falq ext errors [id] | falq ext enable|disable|reset|remove <id> | falq ext install <source>"
+
+/// Base URL of a local Falq daemon (`FALQ_URL` or `http://127.0.0.1:4243`).
+priv fn cli_daemon_url() -> str needs { std.sys.Env } {
+    let raw = (std.sys.Env.var("FALQ_URL") ?? "").trim()
+    let base = if raw.is_empty() { "http://127.0.0.1:4243" } else { raw }
+    if base.ends_with("/") { base[0u64..base.len() - 1u64].clone() } else { base }
+}
+
+/// Sends an HTTP request to the local daemon when reachable.
+priv fn cli_daemon_request(
+    method: http.Method,
+    path: str,
+    body_json: str = "",
+) -> Option<(u16, str)> needs { std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns } {
+    let url = "${cli_daemon_url()}${path}"
+    let req = http.ClientRequest.new(method, url)
+        .with_timeout(http.ClientTimeout { connect_ms: 500u64, headers_ms: 1500u64, total_ms: 1500u64, idle_ms: 1500u64 })
+        .with_max_response_bytes(4_194_304u64)
+    let key = (std.sys.Env.var("FALQ_ACCESS_KEY") ?? "").trim()
+    if !key.is_empty() {
+        req = try {
+            req.with_header("Authorization", "Bearer ${key}")?
+        } catch {
+            http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => return .None
+        }
+    }
+    if !body_json.is_empty() {
+        req = req.with_json_body(body_json)
+    }
+    let fetch = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    let res = provide { http.DnsLookup, http.ClientFetch(fetch) } {
+        try http.Client.execute(req)
+    }
+    match res {
+        .Ok(resp) => .Some((resp.status, std.text.from_utf8_slice(resp.body.view_of()) ?? ""))
+        .Err(_) => .None
+    }
+}
+
+/// True when a local Falq daemon answers `200` on `/api/v1/health`.
+priv fn cli_daemon_alive() -> bool needs { std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns } {
+    cli_daemon_request(.Get, "/api/v1/health") is .Some((200u16, _))
+}
+
+/// Scaffolds a canonical folder extension under `<home>/.falq/extensions/<id>/`.
+/// `template` is one of `"fullstack"`, `"ui"`, `"lua"`, or `"theme"`.
+pub fn scaffold_extension(home: str, id: str, template: str = "fullstack") -> Result<str, str> needs { std.sys.Fs } {
+    if home.is_empty() {
+        return .Err("HOME is not set")
+    }
+    if !is_safe_ext_id(id) {
+        return .Err("'${id}' is not a valid extension id")
+    }
+    let kind = match template {
+        "" | "fullstack" => "fullstack"
+        "ui" | "lua" | "theme" => template.clone()
+        _ => return .Err("unknown template '${template}': expected --ui, --lua, --fullstack, or --theme")
+    }
+    let dir = std.path.join(agent.extensions_dir(home), id)
+    if std.sys.Fs.exists(dir) ?? false {
+        return .Err("extension directory '${dir}' already exists")
+    }
+    let has_lua = kind == "lua" || kind == "fullstack"
+    let has_ui = kind == "ui" || kind == "fullstack"
+    let has_theme = kind == "theme" || kind == "fullstack"
+    let toml_text = """
+id = "${id}"
+name = "${id}"
+version = "0.1.0"
+api = "1.0"
+${if has_lua { "kind = \"lua\"\nentrypoint = \"backend.lua\"\n" } else { "" }}
+[caps]
+kv = ${if has_lua || has_ui { "true" } else { "false" }}
+http = ${if has_lua { "true" } else { "false" }}
+commands = false
+hooks = false
+vault = false
+ui_slots = ${if has_ui { "true" } else { "false" }}
+ui_replace = false
+${if has_ui { "\n[ui]\nentry = \"ui/index.tsx\"\nstyle = \"ui/style.css\"\n" } else { "" }}${if has_theme { "\n[theme]\nfile = \"theme.json\"\nappearance = \"both\"\n" } else { "" }}
+"""
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(std.path.join(dir, "extension.toml"), toml_text)?
+        if has_lua {
+            let lua_src = """
+-- Backend handlers for ${id}
+function on_rpc(method, params, ctx)
+  if method == "ping" then
+    return { pong = true, ext = "${id}" }
+  end
+  error("unknown rpc method: " .. tostring(method))
+end
+
+function on_http(req, ctx)
+  return {
+    status = 200,
+    headers = { ["Content-Type"] = "application/json" },
+    body = { ok = true, path = req.path }
+  }
+end
+"""
+            std.sys.write_text(std.path.join(dir, "backend.lua"), lua_src)?
+        }
+        if has_ui {
+            std.sys.Fs.make_dir_all(std.path.join(dir, "ui"))?
+            let tsx_src = """
+import { definePlugin, Slots } from "@falq/sdk";
+
+export default definePlugin({
+  setup(sdk) {
+    sdk.registerSlot(Slots.StatusBarRight, () => {
+      return <span className="${id}-badge">${id}</span>;
+    });
+  },
+});
+"""
+            let css_src = """
+.${id}-badge {
+  font-size: 12px;
+  opacity: 0.85;
+}
+"""
+            std.sys.write_text(std.path.join(dir, "ui/index.tsx"), tsx_src)?
+            std.sys.write_text(std.path.join(dir, "ui/style.css"), css_src)?
+        }
+        if has_theme {
+            let theme_src = """
+{
+  "name": "${id}",
+  "appearance": "both",
+  "tokens": {
+    "accent": "oklch(0.68 0.16 255)"
+  }
+}
+"""
+            std.sys.write_text(std.path.join(dir, "theme.json"), theme_src)?
+        }
+        .Ok(dir)
+    } catch {
+        std.sys.IoError { path, kind: k } => .Err("failed to write ${path}: ${k}")
+    }
+}
+
+priv fn new_extension_cli(args: [str], id: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let tmpl = if cli_has_flag(args, "--ui") {
+        "ui"
+    } else if cli_has_flag(args, "--lua") {
+        "lua"
+    } else if cli_has_flag(args, "--theme") {
+        "theme"
+    } else {
+        "fullstack"
+    }
+    match scaffold_extension(cli_home(), id, tmpl) {
+        .Ok(dir) => cli_status(cli_print("created ${tmpl} extension '${id}' at ${dir}\n"))
+        .Err(why) => {
+            std.sys.Stdio.eprintln("falq: ${why}")
+            1u8
+        }
+    }
+}
+
+priv fn info_extension_cli(id: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let .Some(cfg) = cli_load_config() else { return 1u8 }
+    let exts = agent.discover_extensions(cli_cwd(), cli_home(), cfg.extensions)
+    let found: Option<agent.ExtensionManifest> = .None
+    for e in exts {
+        if e.id == id {
+            found = .Some(e.clone())
+            break
+        }
+    }
+    let .Some(e) = found else {
+        std.sys.Stdio.eprintln("falq: extension '${id}' not found")
+        return 1u8
+    }
+    let token_report = agent.resolve_token_conflicts(exts.view_of(), cfg.ui.tokens)
+    let data_dir = default_ext_data_dir(cli_home())
+    let last_good = agent.last_good_build(data_dir, e.id)
+    let out = "id: ${e.id}\nname: ${e.name}\nversion: ${e.version}\nkind: ${e.kind}\nsource: ${e.source}\ntrust_scope: ${e.trust_scope}\nenabled: ${e.enabled}\npriority: ${e.priority}\npath: ${e.path}\ncaps: ${std.json.encode(e.caps)}\nlast_good_hash: ${if last_good.is_empty() { "-" } else { last_good }}\n"
+    for c in token_report.conflicts {
+        if c.winner == e.id || c.loser == e.id {
+            out.push("conflict: ${c.message}\n")
+        }
+    }
+    cli_status(cli_print(out))
+}
+
+priv fn apply_extension_cli(only_id: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns } {
+    let body = if only_id.is_empty() { "{}" } else { "{\"id\":${std.json.encode(only_id)}}" }
+    if cli_daemon_alive() && cli_daemon_request(.Post, "/api/v1/extensions/apply", body) is .Some((status, text)) {
+        if status >= 200u16 && status < 300u16 {
+            return cli_status(cli_print("${cli_pretty_json(text)}\n"))
+        }
+        std.sys.Stdio.eprintln("falq: daemon apply failed (HTTP ${status}): ${text}")
+        return 1u8
+    }
+    // Offline fallback: build enabled UI extensions directly via ExtBuilder.
+    let .Some(cfg) = cli_load_config() else { return 1u8 }
+    let home = cli_home()
+    let data_dir = default_ext_data_dir(home)
+    let env = agent.sanitized_child_env()
+    let exts = agent.discover_extensions(cli_cwd(), home, cfg.extensions)
+    let ok = true
+    for e in exts {
+        if (!only_id.is_empty() && e.id != only_id) || !e.enabled || e.ui.entry.is_empty() {
+            continue
+        }
+        let .Some(bun) = agent.find_bun(env.view_of()) else {
+            std.sys.Stdio.eprintln("falq: bun not found in PATH or ~/.bun/bin")
+            return 1u8
+        }
+        let builder = agent.ExtBuilder { data_dir: data_dir.clone(), bun: bun, base_env: env.clone() }
+        match try builder.build(e) {
+            .Ok(built) => { let _ = cli_print("built ${built.ext_id} ${built.hash}\n") }
+            .Err(err) => {
+                ok = false
+                std.sys.Stdio.eprintln("falq: build failed for '${err.ext_id}' (${err.stage}): ${err.message}")
+            }
+        }
+    }
+    if ok { 0u8 } else { 1u8 }
+}
+
+priv fn reset_extension_cli(id: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns } {
+    if !is_safe_ext_id(id) {
+        std.sys.Stdio.eprintln("falq: invalid extension id '${id}'")
+        return 1u8
+    }
+    if cli_daemon_alive() && cli_daemon_request(.Post, "/api/v1/extensions/${id}/reset", "{}") is .Some((status, text)) {
+        if status >= 200u16 && status < 300u16 {
+            return cli_status(cli_print("reset ${id} (daemon): ${text}\n"))
+        }
+        std.sys.Stdio.eprintln("falq: daemon reset failed (HTTP ${status}): ${text}")
+        return 1u8
+    }
+    // Offline fallback: clear stored UI errors in local DB if present.
+    let db_path = falq_db_path()
+    if std.sys.Fs.exists(db_path) ?? false {
+        let opened: Option<store.Store> = try store.Store.open(db_path)
+        if move opened is .Some(db) {
+            defer { db.close() }
+            if (try store.converge_ext_schema(mut db.db)).is_ok() {
+                let _ = db.clear_ext_ui_errors(id) ?? 0i64
+            }
+        }
+    }
+    cli_status(cli_print("reset ${id} (offline)\n"))
+}
+
+priv fn errors_extension_cli(id: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns } {
+    let q = if id.is_empty() { "" } else { "?ext_id=${id}" }
+    if cli_daemon_alive() && cli_daemon_request(.Get, "/api/v1/extensions/errors${q}") is .Some((status, text)) {
+        if status >= 200u16 && status < 300u16 {
+            return cli_status(cli_print("${cli_pretty_json(text)}\n"))
+        }
+        std.sys.Stdio.eprintln("falq: daemon errors failed (HTTP ${status}): ${text}")
+        return 1u8
+    }
+    let db_path = falq_db_path()
+    let rows: Vec<store.ExtUiError> = []
+    if std.sys.Fs.exists(db_path) ?? false {
+        let opened: Option<store.Store> = try store.Store.open(db_path)
+        if move opened is .Some(db) {
+            defer { db.close() }
+            if (try store.converge_ext_schema(mut db.db)).is_ok() {
+                rows = db.list_ext_ui_errors(id) ?? []
+            }
+        }
+    }
+    cli_status(cli_print("${cli_pretty_json(std.json.encode(rows))}\n"))
+}
+
+priv fn verify_extension_cli(id: str, auto_disable: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns } {
+    if !is_safe_ext_id(id) {
+        std.sys.Stdio.eprintln("falq: invalid extension id '${id}'")
+        return 1u8
+    }
+    let script = "scripts/falq_ext_verify.mjs"
+    if !(std.sys.Fs.exists(script) ?? false) {
+        std.sys.Stdio.eprintln("falq: verifier script '${script}' not found")
+        return 1u8
+    }
+    let cmd_args: Vec<str> = [script, "--ext", id.clone(), "--url", cli_daemon_url()]
+    if auto_disable {
+        cmd_args.push("--auto-disable")
+    }
+    let ran = try std.sys.Process.run_status(std.sys.Command {
+        program: "node",
+        args: cmd_args,
+        cwd: cli_cwd(),
+        stdout: .Inherit,
+        stderr: .Inherit,
+        timeout_ns: 120_000_000_000u64,
+    })
+    let ok = ran is .Ok(out) && !out.timed_out && out.status is .Code { code } && code == 0u8
+    if !ok && auto_disable {
+        let _ = switch_extension_cli(id, false)
+    }
+    if ok { 0u8 } else { 1u8 }
+}
 
 /// The `config.toml` of the user whose home directory is `home`.
 priv fn user_config_path(home: str) -> str {
@@ -302,11 +604,39 @@ priv fn list_extensions(as_json: bool) -> u8 needs { std.sys.Fs, std.sys.Env, st
     cli_status(cli_print(text) && ordered.is_ok())
 }
 
-/// Checks an extension without installing it.
-priv fn check_extension_cli(what: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+/// Checks an extension without installing it (manifest, Lua syntax, token conflicts, and UI TypeScript when present).
+priv fn check_extension_cli(what: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
     let .Some(cfg) = cli_load_config() else { return 1u8 }
     match agent.check_extension(what, cli_home(), cli_cwd(), cfg.extensions) {
-        .Ok(e) => cli_status(cli_print("ok ${e.id} ${e.version} (${e.kind}) at ${e.path}\n"))
+        .Ok(e) => {
+            let exts = agent.discover_extensions(cli_cwd(), cli_home(), cfg.extensions)
+            let token_report = agent.resolve_token_conflicts(exts.view_of(), cfg.ui.tokens)
+            for c in token_report.conflicts {
+                if c.winner == e.id || c.loser == e.id {
+                    std.sys.Stdio.eprintln("falq: conflict: ${c.message}")
+                }
+            }
+            if !e.ui.entry.is_empty() {
+                let sdk_dts = std.path.join(agent.extensions_dir(cli_home()), "sdk.d.ts")
+                let env = agent.sanitized_child_env()
+                if (std.sys.Fs.exists(sdk_dts) ?? false) && agent.find_bun(env.view_of()) is .Some(bun) {
+                    let builder = agent.ExtBuilder { data_dir: default_ext_data_dir(cli_home()), bun: bun, base_env: env }
+                    match try builder.check_extension_ui(e.path, sdk_dts) {
+                        .Ok(diags) => if !diags.is_empty() {
+                            for d in diags {
+                                std.sys.Stdio.eprintln("falq: ${d.file}:${d.line}:${d.column} ${d.severity} ${d.code}: ${d.message}")
+                            }
+                            return 1u8
+                        }
+                        .Err(err) => {
+                            std.sys.Stdio.eprintln("falq: ui check failed: ${err.message}")
+                            return 1u8
+                        }
+                    }
+                }
+            }
+            cli_status(cli_print("ok ${e.id} ${e.version} (${e.kind}) at ${e.path}\n"))
+        }
         .Err(e) => {
             std.sys.Stdio.eprintln("falq: ${e.message}")
             1u8
@@ -325,8 +655,16 @@ priv fn cli_extension_state(id: str) -> Option<bool> needs { std.sys.Fs, std.sys
     .None
 }
 
-/// Switches an extension on or off in the user's `config.toml`, which a running server notices by itself.
-priv fn switch_extension_cli(id: str, enabled: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+/// Switches an extension on or off (delegates to live daemon when running, else edits user `config.toml`).
+priv fn switch_extension_cli(id: str, enabled: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns } {
+    let action = if enabled { "enable" } else { "disable" }
+    if is_safe_ext_id(id) && cli_daemon_alive() && cli_daemon_request(.Post, "/api/v1/extensions/${id}/${action}", "{}") is .Some((status, text)) {
+        if status >= 200u16 && status < 300u16 {
+            return cli_status(cli_print("${if enabled { "enabled" } else { "disabled" }} ${id} (daemon)\n"))
+        }
+        std.sys.Stdio.eprintln("falq: daemon ${action} failed (HTTP ${status}): ${text}")
+        return 1u8
+    }
     let home = cli_home()
     let why = if home.is_empty() {
         "there is no home directory with a config.toml"
@@ -372,20 +710,34 @@ priv fn remove_extension_cli(id: str) -> u8 needs { std.sys.Fs, std.sys.Env, std
     }
 }
 
-/// `falq ext [list] [--json]`, and `check`, `enable`, `disable`, `install` and `remove` of one extension.
-pub fn run_cli_ext(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns } {
+/// Daemon-aware `falq ext` CLI: `new`, `list`, `info`, `check`, `apply`, `verify`, `errors`, `enable`, `disable`, `reset`, `install`, `remove`.
+pub fn run_cli_ext(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns } {
     let pos = cli_positionals(args)
     let verb = pos.get_cloned(0u64) ?? "list"
     if verb == "list" && pos.len() <= 1u64 {
-        return list_extensions(cli_has_flag(args, "--json"))
+        let as_json = cli_has_flag(args, "--json")
+        if as_json && cli_daemon_alive() && cli_daemon_request(.Get, "/api/v1/extensions") is .Some((200u16, text)) {
+            return cli_status(cli_print("${cli_pretty_json(text)}\n"))
+        }
+        return list_extensions(as_json)
+    }
+    if verb == "apply" && pos.len() <= 2u64 {
+        return apply_extension_cli(pos.get_cloned(1u64) ?? "")
+    }
+    if verb == "errors" && pos.len() <= 2u64 {
+        return errors_extension_cli(pos.get_cloned(1u64) ?? "")
     }
     if pos.len() != 2u64 {
         return cli_usage(EXT_USAGE)
     }
     match verb {
+        "new" => new_extension_cli(args, pos[1])
+        "info" => info_extension_cli(pos[1])
         "check" => check_extension_cli(pos[1])
+        "verify" => verify_extension_cli(pos[1], cli_has_flag(args, "--auto-disable"))
         "enable" => switch_extension_cli(pos[1], true)
         "disable" => switch_extension_cli(pos[1], false)
+        "reset" => reset_extension_cli(pos[1])
         "install" => install_extension_cli(pos[1])
         "remove" => remove_extension_cli(pos[1])
         _ => cli_usage(EXT_USAGE)

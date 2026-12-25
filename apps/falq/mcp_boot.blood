@@ -72,8 +72,23 @@ pub fn load_mcp_specs(path: str, move logs: Option<FalqLogs> = .None) -> Vec<(st
     specs
 }
 
+/// Clears `trust_grants` on every extension entry so a workspace config can never escalate `vault` or `ui_replace`.
+priv fn strip_workspace_trust_grants(cfg: store.Config) -> store.Config {
+    let out = cfg.clone()
+    for k in cfg.extensions.per_extension.keys_view() {
+        if cfg.extensions.per_extension.lookup_str(k) is .Some(ext) {
+            out.extensions.per_extension.insert(k.clone(), store.ExtensionSettingsConfig {
+                trust_grants: [],
+                ..ext.clone()
+            })
+        }
+    }
+    out
+}
+
 /// `[extensions]` of `files`, lowest layer first, and which of the files exist but do not load.
-priv fn merge_extensions_config(files: [str]) -> (store.ExtensionsConfig, Vec<str>) needs { std.sys.Fs } {
+/// When `workspace_file` is non-empty, its `trust_grants` are never merged into the resulting config.
+priv fn merge_extensions_config(files: [str], workspace_file: str = "") -> (store.ExtensionsConfig, Vec<str>) needs { std.sys.Fs } {
     let merged = store.Config {}
     let unread: Vec<str> = []
     for file in files {
@@ -82,7 +97,12 @@ priv fn merge_extensions_config(files: [str]) -> (store.ExtensionsConfig, Vec<st
         }
         let loaded: Option<store.Config> = try store.Config.load_file(file)
         if loaded is .Some(layer) {
-            merged = store.Config.merge(merged, layer)
+            let effective = if !workspace_file.is_empty() && file == workspace_file {
+                strip_workspace_trust_grants(layer)
+            } else {
+                layer
+            }
+            merged = store.Config.merge(merged, effective)
         } else {
             unread.push(file.clone())
         }

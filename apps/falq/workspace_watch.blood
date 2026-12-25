@@ -34,7 +34,7 @@ priv fn is_in_root(path: str, root: str) -> bool {
 
 /// Directories that change constantly and never hold prompt inputs.
 priv fn watch_noise_dirs() -> Vec<str> {
-    ["node_modules", ".git", ".venv", "venv", "__pycache__", "target", ".blood"]
+    ["node_modules", "ext-dist", ".git", ".venv", "venv", "__pycache__", "target", ".blood"]
 }
 
 /// Whether a change to `rel`, a path relative to its watched root, can change what prompt discovery finds:
@@ -276,6 +276,7 @@ priv fn find_extensions(cwd: str, home_dir: str, scope_cfg: ExtensionScope) -> V
     for e in mut found {
         if own.get_cloned(e.path) is .Some(mine) {
             e.enabled = mine.enabled
+            e.priority = mine.priority
             e.settings_json = mine.settings_json
         } else {
             e.source = "workspace"
@@ -750,6 +751,85 @@ pub fn run_multi_project_watch_cached(
             let payload = std.json.encode(ev)
             agent.publish_live(hub, "workspace:${ev.project_id}", ev.r#type, payload)
             agent.publish_live(hub, agent.APP_EVENTS_TOPIC, ev.r#type, payload)
+        }
+    }
+}
+
+/// Directories ignored by the live extension auto-watcher so builds and npm installs never re-trigger themselves.
+priv fn ext_watch_ignores() -> Vec<str> {
+    ["node_modules", "ext-dist", ".git", ".blood", ".build-*"]
+}
+
+/// Roots watched by [[run_extension_watcher]]: `~/.falq/extensions` and any configured `[extensions] paths`.
+priv fn ext_watch_roots(home_dir: str, cfg: store.ExtensionsConfig) -> Vec<str> {
+    let out: Vec<str> = []
+    if !home_dir.is_empty() {
+        out.push(agent.extensions_dir(home_dir))
+    }
+    for p in cfg.paths {
+        let dir = if p.starts_with("~/") && !home_dir.is_empty() {
+            std.path.join(home_dir, p[2u64..p.len()].clone())
+        } else if std.path.is_abs(p) {
+            p.clone()
+        } else {
+            ""
+        }
+        if !dir.is_empty() && !out.contains(dir) {
+            out.push(dir)
+        }
+    }
+    out
+}
+
+/// Watches `~/.falq/extensions/` and configured `[extensions] paths` (strictly ignoring `node_modules/` and `ext-dist/`),
+/// debounced at 200ms, rebuilding enabled UI extensions via [[ExtBuilder]] and broadcasting `extensions_reloaded` on
+/// `app:events` whenever source files change.
+pub fn run_extension_watcher(
+    cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
+    ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    move ready: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, http.SseHub, agent.LiveFanout } {
+    defer {
+        if move ready is .Some(r) {
+            std.sync.Shared.release_atomic<bool>(move r)
+        }
+    }
+    let fx = FalqRuntime.from_cell(cell)
+    defer FalqRuntime.close(move fx)
+    let w_res: Result<watch.Watch, std.sys.IoError> = try watch.Watch.open(watch.Config {
+        ignore: ext_watch_ignores(),
+        coalesce_ms: 200u64,
+        gitignore: false,
+    })
+    let .Ok(w) = w_res else { return }
+    defer { w.close() }
+    let attached: Vec<str> = []
+    let batch: Vec<watch.Event> = Vec.with_capacity(32u64)
+    let overflows: Vec<watch.Overflow> = []
+    let ticks: u64 = 0u64
+    while !std.sync.Shared.with<std.sync.Atomic<bool>, bool>(stop, { a => a.load(std.sync.Ordering.Acquire) }) {
+        if ticks % 10u64 == 0u64 {
+            let roots = ext_watch_roots(fx.home_dir, fx.current_config().extensions)
+            for dir in roots {
+                if !attached.contains(dir) && w.attach(dir) is .Some(_) {
+                    attached.push(dir.clone())
+                }
+            }
+        }
+        if ticks == 0u64 && ready is .Some(r) {
+            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(r, { a => a.store(true, std.sync.Ordering.Release) })
+        }
+        ticks += 1u64
+        batch.clear()
+        overflows.clear()
+        if (try w.next_batch(mut batch, 200u64)) is .Err(_) {
+            return
+        }
+        let _ = w.take_overflow(mut overflows)
+        if !batch.is_empty() || !overflows.is_empty() {
+            std.sync.Shared.with<PromptDiscoveryCache, ()>(fx.discovery_cache) { c => c.invalidate() }
+            let _ = apply_extensions_live(fx, ext_host, "", "watch")
         }
     }
 }

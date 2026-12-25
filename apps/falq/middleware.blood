@@ -10,6 +10,8 @@ priv const ROUTE_PROMETHEUS: u32 = 9907u32
 
 /// Subprotocol the server speaks on `/ws`.
 pub const WS_PROTOCOL: str = "falq.v1"
+/// `HttpOnly; SameSite=Strict` browser session cookie name.
+pub const SESSION_COOKIE_NAME: str = "falq_session"
 /// Browsers cannot set headers on a WebSocket, so they offer their token as a second subprotocol.
 priv const WS_BEARER_PROTOCOL: str = "falq.bearer."
 
@@ -153,6 +155,16 @@ pub fn ClientLimiter.close(move l: ClientLimiter) {
     std.sync.Shared.release<TrustedProxies>(move proxies)
 }
 
+/// Verifies a `falq_session` cookie token against `db`.
+priv fn verify_session_cookie(db: std.sync.Shared<std.sync.Mutex<store.Store>>, token: str, now_ms: i64) -> bool needs { std.sys.Fs } {
+    if token.is_empty() {
+        return false
+    }
+    std.sync.Shared.with_mutex<store.Store, bool>(db) { mut s =>
+        s.verify_browser_session(token, now_ms) ?? false
+    }
+}
+
 pub fn ClientLimiter.invalid_proxies(l: ClientLimiter) -> Vec<str> {
     std.sync.Shared.with<TrustedProxies, Vec<str>>(l.proxies) { p => p.invalid.clone() }
 }
@@ -238,6 +250,31 @@ pub fn request_token(req: http.Request) -> str {
         }
     }
     ""
+}
+
+/// Reads cookie `name` from the `Cookie` header(s) of `req`; `.None` when absent or empty.
+priv fn request_cookie(req: http.Request, name: str) -> Option<str> {
+    let rx = req.rx.view_of()
+    let at = req.head.headers.off.to_u64()
+    let end = at + req.head.headers.len.to_u64()
+    while at < end {
+        let eol = std.bytes.find_byte(rx, at, end, '\n')
+        let colon = std.bytes.find_byte(rx, at, eol, ':')
+        if colon < eol && std.bytes.eq_ignore_ascii_case(rx, at, colon, "Cookie") {
+            let raw = std.text.from_utf8_slice(std.bytes.trim_ascii(rx[colon + 1u64..eol])) ?? ""
+            for pair in std.text.split(raw, ";") {
+                let trimmed = pair.trim()
+                if (try trimmed.split_once("=")) is .Ok(kv) && kv.before.trim() == name {
+                    let val = kv.after.trim().clone()
+                    if !val.is_empty() {
+                        return .Some(val)
+                    }
+                }
+            }
+        }
+        at = eol + 1u64
+    }
+    .None
 }
 
 /// Whether a page from another site is asking. Browsers let any page open a WebSocket to localhost, and send
@@ -462,6 +499,31 @@ priv fn admit(
     .Err(http.Response.error_json(401u16, "unauthorized", "invalid or missing bearer token"))
 }
 
+/// Like [[admit]], also accepting a valid `falq_session` `HttpOnly; SameSite=Strict` browser cookie backed by `db`.
+priv fn admit_with_session(
+    req: http.Request,
+    access_key: str,
+    jwt_secret: str,
+    limiter: ClientLimiter,
+    m: FalqMetrics,
+    db: std.sync.Shared<std.sync.Mutex<store.Store>>,
+) -> Result<VerifiedAuth, http.Response> needs { std.sys.Fs, std.sys.Clock } {
+    m.requests.inc()
+    let wall_ns = std.sys.Clock.wall().ns
+    let auth = limiter.verify(req, request_token(req), access_key, jwt_secret, wall_ns / 1000000000i64)
+    if !auth.authorized && request_cookie(req, SESSION_COOKIE_NAME) is .Some(cookie) && verify_session_cookie(db, cookie, wall_ns / 1000000i64) {
+        auth = VerifiedAuth { token: cookie, client_key: limiter.address_key(req, true), authorized: true }
+    }
+    if !within_rate(limiter, m, auth.client_key) {
+        return .Err(http.Response.error_json(429u16, "rate_limited", "too many requests"))
+    }
+    if access_key.is_empty() || std.bytes.eq(req.path(), "/api/v1/health") || is_webhook_delivery(req) || is_orchestrator_call(req) || auth.authorized {
+        return .Ok(auth)
+    }
+    m.auth_rejected.inc()
+    .Err(http.Response.error_json(401u16, "unauthorized", "invalid or missing bearer token"))
+}
+
 /// Opens a live stream of `topic`, resuming from the client's `Last-Event-ID` and `X-Falq-Epoch`.
 priv fn live_stream(
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
@@ -543,6 +605,80 @@ pub layer FalqExchange(
             ROUTE_METRICS => .Reply(http.Response.json(200u16, m.snapshot()))
             ROUTE_PROMETHEUS => .Reply(http.Response.text(200u16, m.registry.export_prometheus()).with_content_type(metrics.CONTENT_TYPE_PROMETHEUS))
             ROUTE_WS => match admit(req, access_key, jwt_secret, limiter, m) {
+                .Err(res) => .Reply(res)
+                .Ok(auth) => if is_cross_origin(req, limiter.cors_origins) {
+                    .Reply(cross_origin_refusal())
+                } else {
+                    let outcome = ws_upgrade(req)
+                    if outcome is .Upgrade { .. } {
+                        WsAcceptor.note_client(std.text.show(meta.conn_id), auth.client_key, auth.jwt_exp)
+                    }
+                    outcome
+                }
+            }
+            _ => http.Exchange.handle(meta, mut req, body)
+        }
+        finish_outcome(req, move out, limiter.cors_origins)
+    }
+
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        observe_since(m.request_ms, meta.start_ns)
+        http.Exchange.on_send(meta, mut head)
+    }
+
+    fn on_upgrade(meta: http.RequestMeta, _flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        WsAcceptor.accept(std.text.show(meta.conn_id), move detached)
+    }
+
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        http.SseHub.unsubscribe_all(meta.conn_id)
+        http.Exchange.on_close(meta, reason)
+    }
+
+    ..
+}
+
+/// Like [[FalqExchange]], also accepting valid `falq_session` `HttpOnly; SameSite=Strict` cookies backed by `db`.
+pub layer FalqSessionExchange(
+    access_key: str,
+    jwt_secret: str,
+    limiter: ClientLimiter,
+    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
+    m: FalqMetrics,
+    db: std.sync.Shared<std.sync.Mutex<store.Store>>,
+): http.Exchange needs { http.Exchange, http.SseHub, WsAcceptor, std.sys.Fs, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.Exchange.routes(mut b)?
+        b.add(.Get, "/api/v1/threads/{id}/stream", ROUTE_THREAD_STREAM)?
+        b.add(.Get, "/api/v1/metrics", ROUTE_METRICS)?
+        b.add(.Get, "/metrics", ROUTE_PROMETHEUS)?
+        b.add(.Get, "/api/v1/events/stream", ROUTE_APP_STREAM)?
+        b.add(.Get, "/ws", ROUTE_WS, http.RoutePolicy { max_body: .Some(0u64) })?
+    }
+
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if is_preflight(req, limiter.cors_origins) {
+            return .Proceed
+        }
+        if req.route_id != ROUTE_WS && admit_with_session(req, access_key, jwt_secret, limiter, m, db) is .Err(res) {
+            return .Reply(finish_reply(req, res, limiter.cors_origins))
+        }
+        http.Exchange.check_head(meta, req)
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if is_preflight(req, limiter.cors_origins) && req.cors_preflight(cors_config(limiter.cors_origins)) is .Some(allowed) {
+            return .Reply(admit_anonymous(req, limiter, m) ?? allowed)
+        }
+        if req.match_status != 200u16 && admit_with_session(req, access_key, jwt_secret, limiter, m, db) is .Err(res) {
+            return .Reply(finish_reply(req, res, limiter.cors_origins))
+        }
+        let out: http.Outcome = match req.route_id {
+            ROUTE_THREAD_STREAM => live_stream(hub, meta.conn_id, req, agent.thread_topic(req.param(0u64) ?? ""), true)
+            ROUTE_APP_STREAM => live_stream(hub, meta.conn_id, req, agent.APP_EVENTS_TOPIC, false)
+            ROUTE_METRICS => .Reply(http.Response.json(200u16, m.snapshot()))
+            ROUTE_PROMETHEUS => .Reply(http.Response.text(200u16, m.registry.export_prometheus()).with_content_type(metrics.CONTENT_TYPE_PROMETHEUS))
+            ROUTE_WS => match admit_with_session(req, access_key, jwt_secret, limiter, m, db) {
                 .Err(res) => .Reply(res)
                 .Ok(auth) => if is_cross_origin(req, limiter.cors_origins) {
                     .Reply(cross_origin_refusal())

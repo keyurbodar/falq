@@ -205,7 +205,7 @@ pub fn open_pty_tracked(cwd: str, size: pty.WinSize, base_env: Vec<str> = [], sh
     let p = spawn_shell(shells.view_of(), pty.SpawnOptions {
         cwd: cwd.clone(),
         size: size,
-        env: sanitized_pty_env_from(base_env.view_of(), []),
+        env: interactive_pty_env_from(base_env.view_of(), []),
     })?
     let pid = p.process_id().raw()
     match std.hot.try_box_new_shared<pty.Pty>(move p) {

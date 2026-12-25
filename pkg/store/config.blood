@@ -96,6 +96,62 @@ pub struct UiConfig {
     pub keybindings: Map<str, str> = Map.new()
 }
 
+/// `[storage]`: customizable SQLite retention, compression, and vacuum policy.
+@derive(std.Json, Eq, Show)
+pub struct StorageConfig {
+    /// `"minimal"` (smallest DB), `"balanced"` (default), or `"full"` (keep everything).
+    pub profile: str = "balanced"
+    /// Compress/spill tool outputs above this byte cap when persisting to SQLite (0 = no cap).
+    pub tool_output_db_max_bytes: u64 = 8192u64
+    /// Days to retain completed `durable_steps` replay rows (0 = prune immediately on turn finish).
+    pub retain_durable_steps_days: u64 = 7u64
+    /// Days to retain `trace_spans` (0 = disable DB trace persistence).
+    pub retain_traces_days: u64 = 3u64
+    /// Days to retain raw `file_checkpoints` (skipped automatically when git `vcs_checkpoints` covers the repo).
+    pub retain_file_checkpoints_days: u64 = 14u64
+    /// Days to retain consumed `workflow_mail` rows.
+    pub retain_consumed_mail_days: u64 = 1u64
+    /// Days to retain unreferenced `blobs` before GC.
+    pub retain_blobs_days: u64 = 30u64
+    /// Hours between background prune + incremental vacuum passes (0 = manual only).
+    pub auto_prune_interval_hours: u64 = 6u64
+}
+
+pub fn StorageConfig.for_profile(profile: str) -> StorageConfig {
+    match profile {
+        "minimal" => StorageConfig {
+            profile: "minimal",
+            tool_output_db_max_bytes: 4096u64,
+            retain_durable_steps_days: 0u64,
+            retain_traces_days: 0u64,
+            retain_file_checkpoints_days: 3u64,
+            retain_consumed_mail_days: 0u64,
+            retain_blobs_days: 7u64,
+            auto_prune_interval_hours: 1u64,
+        }
+        "full" => StorageConfig {
+            profile: "full",
+            tool_output_db_max_bytes: 51200u64,
+            retain_durable_steps_days: 90u64,
+            retain_traces_days: 30u64,
+            retain_file_checkpoints_days: 90u64,
+            retain_consumed_mail_days: 30u64,
+            retain_blobs_days: 365u64,
+            auto_prune_interval_hours: 24u64,
+        }
+        _ => StorageConfig {}
+    }
+}
+
+/// `[workspace]`: default roots for new/cloned projects and "No project" scratch threads.
+@derive(std.Json, Eq, Show)
+pub struct WorkspaceConfig {
+    /// Default parent folder for `New project` and Git URL clones (empty -> `$HOME/Projects`).
+    pub projects_dir: str = ""
+    /// Root folder for "No project" scratch threads (empty -> `$HOME/.falq/scratch`).
+    pub scratch_dir: str = ""
+}
+
 @derive(std.Json, Eq, Show)
 pub struct Config {
     pub data_dir: str = ".falq"
@@ -106,6 +162,8 @@ pub struct Config {
     pub pricing: Map<str, ModelPriceConfig> = Map.new()
     pub extensions: ExtensionsConfig = ExtensionsConfig {}
     pub ui: UiConfig = UiConfig {}
+    pub storage: StorageConfig = StorageConfig {}
+    pub workspace: WorkspaceConfig = WorkspaceConfig {}
 }
 
 pub fn Config.default_config() -> Config {
@@ -227,6 +285,27 @@ priv fn parse_ui(t: toml.Value) -> UiConfig {
         theme: tbl_str(t, "theme", ""),
         tokens: tbl_str_map(t, "tokens"),
         keybindings: tbl_str_map(t, "keybindings"),
+    }
+}
+
+priv fn parse_storage(t: toml.Value) -> StorageConfig {
+    let base = StorageConfig.for_profile(tbl_str(t, "profile", "balanced"))
+    StorageConfig {
+        profile: base.profile,
+        tool_output_db_max_bytes: tbl_u64(t, "tool_output_db_max_bytes", base.tool_output_db_max_bytes),
+        retain_durable_steps_days: tbl_u64(t, "retain_durable_steps_days", base.retain_durable_steps_days),
+        retain_traces_days: tbl_u64(t, "retain_traces_days", base.retain_traces_days),
+        retain_file_checkpoints_days: tbl_u64(t, "retain_file_checkpoints_days", base.retain_file_checkpoints_days),
+        retain_consumed_mail_days: tbl_u64(t, "retain_consumed_mail_days", base.retain_consumed_mail_days),
+        retain_blobs_days: tbl_u64(t, "retain_blobs_days", base.retain_blobs_days),
+        auto_prune_interval_hours: tbl_u64(t, "auto_prune_interval_hours", base.auto_prune_interval_hours),
+    }
+}
+
+priv fn parse_workspace(t: toml.Value) -> WorkspaceConfig {
+    WorkspaceConfig {
+        projects_dir: tbl_str(t, "projects_dir", ""),
+        scratch_dir: tbl_str(t, "scratch_dir", ""),
     }
 }
 
@@ -379,6 +458,8 @@ pub fn Config.parse_toml(src: str) -> Config fails { toml.Error } {
         pricing: pricing,
         extensions: if root.get_table("extensions") is .Some(et) { parse_extensions(et) } else { ExtensionsConfig {} },
         ui: if root.get_table("ui") is .Some(ut) { parse_ui(ut) } else { UiConfig {} },
+        storage: if root.get_table("storage") is .Some(st) { parse_storage(st) } else { StorageConfig {} },
+        workspace: if root.get_table("workspace") is .Some(wt) { parse_workspace(wt) } else { WorkspaceConfig {} },
     }
 }
 
@@ -639,6 +720,22 @@ pub fn Config.merge(base: Config, overlay: Config) -> Config {
         tokens: ui_tokens,
         keybindings: ui_keybindings,
     }
+    let dst = StorageConfig {}
+    let storage = StorageConfig {
+        profile: pick_str(base.storage.profile, overlay.storage.profile, dst.profile),
+        tool_output_db_max_bytes: pick_u64(base.storage.tool_output_db_max_bytes, overlay.storage.tool_output_db_max_bytes, dst.tool_output_db_max_bytes),
+        retain_durable_steps_days: pick_u64(base.storage.retain_durable_steps_days, overlay.storage.retain_durable_steps_days, dst.retain_durable_steps_days),
+        retain_traces_days: pick_u64(base.storage.retain_traces_days, overlay.storage.retain_traces_days, dst.retain_traces_days),
+        retain_file_checkpoints_days: pick_u64(base.storage.retain_file_checkpoints_days, overlay.storage.retain_file_checkpoints_days, dst.retain_file_checkpoints_days),
+        retain_consumed_mail_days: pick_u64(base.storage.retain_consumed_mail_days, overlay.storage.retain_consumed_mail_days, dst.retain_consumed_mail_days),
+        retain_blobs_days: pick_u64(base.storage.retain_blobs_days, overlay.storage.retain_blobs_days, dst.retain_blobs_days),
+        auto_prune_interval_hours: pick_u64(base.storage.auto_prune_interval_hours, overlay.storage.auto_prune_interval_hours, dst.auto_prune_interval_hours),
+    }
+    let dw = WorkspaceConfig {}
+    let workspace = WorkspaceConfig {
+        projects_dir: pick_str(base.workspace.projects_dir, overlay.workspace.projects_dir, dw.projects_dir),
+        scratch_dir: pick_str(base.workspace.scratch_dir, overlay.workspace.scratch_dir, dw.scratch_dir),
+    }
     Config {
         data_dir: pick_str(base.data_dir, overlay.data_dir, Config {}.data_dir),
         server: server,
@@ -648,6 +745,8 @@ pub fn Config.merge(base: Config, overlay: Config) -> Config {
         pricing: pricing,
         extensions: merge_extensions(base.extensions, overlay.extensions),
         ui: ui,
+        storage: storage,
+        workspace: workspace,
     }
 }
 

@@ -114,6 +114,38 @@ pub fn sanitized_pty_env_from(base: [str], extra: [str] = []) -> pty.EnvPolicy {
     pty.EnvPolicy.Clear(parse_env_entries(merge_child_env(base, extra).view_of()))
 }
 
+/// Interactive PTY environment: always guarantees `TERM=xterm-256color`, `COLORTERM=truecolor`, and a UTF-8
+/// `LANG` when missing (so ncurses TUI apps like `htop` and truecolor CLIs like `claude` render with full
+/// color and box-drawing even when `falq serve` runs as a headless daemon), and strips `NO_COLOR`.
+pub fn interactive_pty_env_pairs(base: [str], extra: [str] = []) -> Vec<(str, str)> {
+    let raw = parse_env_entries(merge_child_env(base, []).view_of())
+    let pairs: Vec<(str, str)> = []
+    let has_lang = false
+    for p in raw {
+        if p.0 == "NO_COLOR" {
+            continue
+        }
+        if (p.0 == "LANG" || p.0 == "LC_ALL") && !p.1.is_empty() {
+            has_lang = true
+        }
+        pairs.push(p.clone())
+    }
+    upsert_env_pair(mut pairs, "TERM", "xterm-256color")
+    upsert_env_pair(mut pairs, "COLORTERM", "truecolor")
+    if !has_lang {
+        upsert_env_pair(mut pairs, "LANG", "C.UTF-8")
+    }
+    for p in parse_env_entries(extra) {
+        upsert_env_pair(mut pairs, p.0, p.1)
+    }
+    pairs
+}
+
+/// Interactive `pty.EnvPolicy.Clear(...)` for user/node PTY shells.
+pub fn interactive_pty_env_from(base: [str], extra: [str] = []) -> pty.EnvPolicy {
+    pty.EnvPolicy.Clear(interactive_pty_env_pairs(base, extra))
+}
+
 /// Pure child-env merge for parallel worker threads that already hold a startup-captured `base`
 /// allowlisted environment: keeps only allowlisted keys from `base` and overlays `overrides`.
 pub fn merge_child_env(base: [str], overrides: [str] = []) -> Vec<str> {

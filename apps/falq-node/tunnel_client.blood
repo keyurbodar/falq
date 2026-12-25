@@ -263,7 +263,7 @@ priv fn spawn_shell_pty(cwd: str, size: pty.WinSize) -> u64 needs { std.sys.Env,
     let shell = spawn_shell(shells.view_of(), pty.SpawnOptions {
         cwd: cwd.clone(),
         size: size,
-        env: agent.sanitized_pty_env_from(base_env.view_of(), []),
+        env: agent.interactive_pty_env_from(base_env.view_of(), []),
     })?
     match std.hot.try_box_new_shared<pty.Pty>(move shell) {
         .Ok(h) => h

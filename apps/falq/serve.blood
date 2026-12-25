@@ -166,6 +166,18 @@ priv fn turn_worker_task(
     }
 }
 
+priv fn watcher_tasks(
+    cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
+    ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout } {
+    scope {
+        let t_cfg = fork { run_config_watcher(cell, stop) }
+        run_extension_watcher(cell, ext_host, stop, .None)
+        std.tasks.Task.join_ok(move t_cfg)
+    }
+}
+
 priv fn memory_worker_task(
     lane: std.sync.Channel<MemoryJob>,
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
@@ -741,10 +753,7 @@ priv fn run_falq(
                     run_multi_project_watch_cached(shared, watch_dir, hub, watch_stop, discovery_cache)
                 }
                 let t_cfg_watch = fork {
-                    run_config_watcher(cell, watch_stop)
-                }
-                let t_ext_watch = fork {
-                    run_extension_watcher(cell, ext_host, watch_stop)
+                    watcher_tasks(cell, ext_host, watch_stop)
                 }
                 let t_ws = fork {
                     if (try run_ws_loop(port, hub, limiter, m)) is .Err(_) {
@@ -811,7 +820,6 @@ priv fn run_falq(
                 std.tasks.Task.join_ok(move t_mcp)
                 std.tasks.Task.join_ok(move t_watch)
                 std.tasks.Task.join_ok(move t_cfg_watch)
-                std.tasks.Task.join_ok(move t_ext_watch)
                 std.tasks.Task.join_ok(move t_jobs)
                 std.tasks.Task.join_ok(move t_ws)
                 if ran is .Err(why) {

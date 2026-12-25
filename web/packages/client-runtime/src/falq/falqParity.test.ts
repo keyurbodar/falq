@@ -1200,3 +1200,27 @@ describe("ignored files", () => {
     );
   });
 });
+
+describe("visited completion survives LRU model eviction", () => {
+  it("does not resurrect Done after dropModel when app:events turn_settled lands slightly later", () => {
+    const { store, shell, tell, at } = storeOf([threadRow("t1", { updated_at: 4_500, unread: false })]);
+    const model = store.openModel("t1")!;
+    model.load({ items: [], pending: [], cards: [], queue: { items: [], held: false }, todos: [], held: [], since: [] });
+
+    at(5_000);
+    store.updateModel("t1", (m) => {
+      m.start("turn:t1:1", { text: "hi", atMs: 4_900 });
+      m.apply(event("turn_settled", { thread_id: "t1", turn_id: "turn:t1:1", phase: "done", error: "" }));
+    });
+    store.visit("t1", 5_000);
+    expect(isUnread(shell("t1"))).toBe(false);
+
+    // app:events turn_settled arrives 50ms later; it must keep the earlier completedAtMs.
+    at(5_050);
+    tell("turn_settled", { thread_id: "t1", turn_id: "turn:t1:1", phase: "done", error: "" });
+
+    // Evicting the loaded model falls back to #activity; Done must stay cleared.
+    store.dropModel("t1");
+    expect(isUnread(shell("t1"))).toBe(false);
+  });
+});

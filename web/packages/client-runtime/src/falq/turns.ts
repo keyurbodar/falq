@@ -816,11 +816,13 @@ function resumeTurn(
         );
   const later = events.slice(seen + 1);
   const streams = later.some(({ event }) => event === "text_delta" || event === "thinking_delta");
+  const hasLiveHandoff = later.some(({ event }) => event === "context_handoff");
   const steered = new Set(
     later.flatMap((event) => (event.event === "turn_steered" ? [event.data.text] : [])),
   );
   const kept = items.filter((item, index) => {
     if (index <= boundary || item.kind === "user") return true;
+    if (item.kind === "handoff" && hasLiveHandoff) return false;
     if (item.kind === "steer") return !steered.has(item.content);
     // Events that do not reach back to the last tool call cannot replace what was stored since.
     return last !== undefined && seen === -1 ? true : !streams;

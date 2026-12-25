@@ -402,10 +402,16 @@ export class FalqStore {
         const threadId =
           event.data.thread_id || threadIdOfTurn(turnId, (id) => this.#threads.has(id));
         if (threadId === null) return;
+        const existing = this.activity(threadId);
+        const stored = this.#activity.get(threadId);
+        const completedAtMs =
+          (existing?.turnId === turnId ? existing.completedAtMs : null) ??
+          (stored?.turnId === turnId ? stored.completedAtMs : null) ??
+          this.#now();
         this.#setActivity(threadId, {
           turnId,
           status: phase === "done" ? "completed" : phase === "cancelled" ? "interrupted" : "failed",
-          completedAtMs: this.#now(),
+          completedAtMs,
           error: phase === "failed" ? error : null,
         });
         return;
@@ -506,6 +512,7 @@ export class FalqStore {
         atMs,
         this.#visitedAt.get(row.id) ?? 0,
         this.activity(row.id)?.completedAtMs ?? 0,
+        this.#activity.get(row.id)?.completedAtMs ?? 0,
         row.updated_at,
       ),
     );

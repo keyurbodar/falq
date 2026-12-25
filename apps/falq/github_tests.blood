@@ -107,7 +107,10 @@ test "one request to GitHub answers every view of a pull request, and later ones
         assert pr_op(fx, "summary").contains("Fix it all")
         let told = [e.data.clone() for e in app_events(fx.hub, 0u64) if e.event == "pull_request_refreshed"]
         assert told.contains("{\"host\":\"github.com\",\"repository\":\"acme/app\",\"number\":7,\"kind\":\"summary\",\"thread_ids\":[]}") && !told.any({ d => d.contains("\"kind\":\"activity\"") })
-        assert pr_op(fx, "invalidate") == "{\"ok\":true}" && pr_op(fx, "summary").contains("Fix it all") && asked_gh(td.path())?.len() == 1u64
+        let heard = told.len()
+        assert pr_op(fx, "invalidate") == "{\"ok\":true}"
+        assert [e.offset for e in app_events(fx.hub, 0u64) if e.event == "pull_request_refreshed"].len() == heard + 1u64
+        assert pr_op(fx, "summary").contains("Fix it all") && asked_gh(td.path())?.len() == 1u64
     }
 }
 

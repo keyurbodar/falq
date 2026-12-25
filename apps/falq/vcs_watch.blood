@@ -217,7 +217,7 @@ priv fn open_watch(move ignore: Vec<str>, coalesce_ms: u64) -> Option<watch.Watc
     }
 }
 
-priv fn VcsWatch.open(cache: store.GitStatusCache) -> VcsWatch needs { std.sys.Fs } {
+pub fn VcsWatch.open(cache: store.GitStatusCache) -> VcsWatch needs { std.sys.Fs } {
     VcsWatch {
         cache: cache.share(),
         watcher: open_watch(vcs_watch_ignores(), VCS_COALESCE_MS),
@@ -230,7 +230,7 @@ priv fn VcsWatch.open(cache: store.GitStatusCache) -> VcsWatch needs { std.sys.F
     }
 }
 
-priv fn VcsWatch.close(move v: VcsWatch) needs { std.sys.Fs } {
+pub fn VcsWatch.close(move v: VcsWatch) needs { std.sys.Fs } {
     let VcsWatch { cache, watcher, trees, .. } = move v
     store.GitStatusCache.close(move cache)
     if move watcher is .Some(w) {
@@ -291,9 +291,46 @@ priv fn VcsWatch.add_tree(mut v: VcsWatch, cwd: str) needs { std.sys.Fs } {
     }
 }
 
+/// Replaces the watcher in `slot` by a new one of the directories `keep` alone, because a watcher lets go of single ones only
+/// when they are deleted. Answers what the new one watches, or `.None` when there is no watcher or no new one can be had;
+/// the old one then stays.
+priv fn rewatch(mut slot: Option<watch.Watch>, move ignore: Vec<str>, keep: [str]) -> Option<Vec<VcsAttachment>> needs { std.sys.Fs } {
+    if slot is .None { return .None }
+    let .Some(w) = open_watch(move ignore, VCS_COALESCE_MS) else { return .None }
+    let out: Vec<VcsAttachment> = []
+    for path in keep {
+        if w.attach(path) is .Some(id) { out.push(VcsAttachment { path: path.clone(), root_id: id }) }
+    }
+    // Closed only now, so that each directory is watched all along.
+    put_watcher(mut slot, move w)
+    .Some(out)
+}
+
+/// Lets go of the git directories that belong to no workspace any more, and of the files of all worktrees but `trees`.
+priv fn VcsWatch.release_unused(mut v: VcsWatch, trees: [str]) needs { std.sys.Fs } {
+    let is_new = false
+    let targets: Vec<str> = []
+    for a in v.attached {
+        if v.roots.any({ r => r.targets.contains(a.path) }) { targets.push(a.path.clone()) }
+    }
+    if targets.len() < v.attached.len() && rewatch(mut v.watcher, vcs_watch_ignores(), targets.view_of()) is .Some(now) {
+        v.attached = now
+        is_new = true
+    }
+    let dirs = [d.clone() for d in v.tree_dirs if trees.any({ t => t == d })]
+    if dirs.len() < v.tree_dirs.len() && rewatch(mut v.trees, watch_noise_dirs(), dirs.view_of()) is .Some(now) {
+        v.tree_dirs = [a.path.clone() for a in now]
+        is_new = true
+    }
+    if is_new {
+        // Events that the old watcher had not handed out are lost.
+        for r in mut v.roots { mark_vcs_changed(mut r) }
+    }
+}
+
 /// Makes `wanted`, each a directory with its project, the workspaces that are followed; the first `projects` of them
 /// have their files watched elsewhere.
-priv fn VcsWatch.sync(mut v: VcsWatch, wanted: [(str, str)], projects: u64) needs { std.sys.Fs } {
+pub fn VcsWatch.sync(mut v: VcsWatch, wanted: [(str, str)], projects: u64) needs { std.sys.Fs } {
     v.roots.retain { r => wanted.any({ w => w.0 == r.cwd && w.1 == r.project_id }) }
     for i in 0u64..wanted.len() {
         let (cwd, project_id) = wanted[i].clone()
@@ -301,6 +338,9 @@ priv fn VcsWatch.sync(mut v: VcsWatch, wanted: [(str, str)], projects: u64) need
         if i >= projects { v.add_tree(cwd) }
     }
     for i in 0u64..v.roots.len() { v.attach_targets(i) }
+    let trees: Vec<str> = []
+    for i in projects..wanted.len() { trees.push(wanted[i].0.clone()) }
+    v.release_unused(trees.view_of())
 }
 
 /// Marks the workspaces that a change of a file at `path` belongs to.
@@ -339,7 +379,7 @@ priv fn read_watcher(mut slot: Option<watch.Watch>, mut batch: Vec<watch.Event>,
 }
 
 /// Takes in what happened, waiting at most `wait_ms` for a git event.
-priv fn VcsWatch.pump(mut v: VcsWatch, wait_ms: u64) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+pub fn VcsWatch.pump(mut v: VcsWatch, wait_ms: u64) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
     read_watcher(mut v.watcher, mut v.batch, mut v.overflows, wait_ms)
     for r in mut v.roots {
         for ev in v.batch { note_git_event(mut r, ev) }
@@ -387,7 +427,7 @@ priv fn VcsWatch.wait_ms(v: VcsWatch) -> u64 needs { std.sys.Clock } {
 }
 
 /// Scans changed workspaces that are due, for one watcher tick at most, and answers what to publish.
-priv fn VcsWatch.scan_due(mut v: VcsWatch) -> Vec<VcsStatusEvent> needs { std.sys.Fs, std.sys.Clock } {
+pub fn VcsWatch.scan_due(mut v: VcsWatch) -> Vec<VcsStatusEvent> needs { std.sys.Fs, std.sys.Clock } {
     let out: Vec<VcsStatusEvent> = []
     let started = std.sys.Clock.now()
     for r in mut v.roots {

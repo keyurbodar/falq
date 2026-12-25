@@ -250,6 +250,7 @@ priv fn create_pr(fx: FalqRuntime, body: std.json.Value) -> str needs { std.sys.
     let t = checkout_target(cwd)?
     let head = current_branch(cwd) ?? ""
     let base = sent_str(body, "baseRef")
+    if base.is_empty() { base = sent_str(body, "base_ref") }
     if base.starts_with("origin/") { base = base[7u64..base.len()].clone() }
     if head.is_empty() { fail GhError { reason: "invalid", detail: "no branch is checked out in '${cwd}'" } }
     let status = fx.git_status.rich_status(cwd, false)

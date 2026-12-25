@@ -455,11 +455,12 @@ priv fn update_branch_pr(mut s: store.Store, t: PrTarget, summary: std.json.Valu
     (try s.put_pr_cache(store.PrCacheEntry { payload_json: std.json.encode(now), ..entry.clone() })).is_ok()
 }
 
-/// Forgets what is kept of a pull request, and tells clients to read `kinds` again.
+/// Forgets what is kept of a pull request, and tells clients once to read it again. The event names the first of `kinds`, the
+/// views that changed: clients read all they show after any of them.
 priv fn forget_pr(fx: FalqRuntime, t: PrTarget, kinds: [str]) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s => let _ = (try s.invalidate_pr_cache(t.host, t.repository, t.number)).is_ok() }
     std.sync.Shared.with_mutex<ScmState, ()>(fx.scm) { mut st => let _ = st.retry_at_ms.remove(read_key(t.host, t.repository, t.number)) }
-    for kind in kinds { publish_pr_refreshed(fx, t.as_ref(), kind) }
+    if !kinds.is_empty() { publish_pr_refreshed(fx, t.as_ref(), kinds[0]) }
 }
 
 // ---- the pull request of a branch ----

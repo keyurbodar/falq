@@ -309,3 +309,44 @@ test "a project whose files are watched only from now on is looked at once more,
         assert told
     }
 }
+
+/// How many directories the kernel watches for `slot`.
+priv fn watched_dirs(slot: Option<watch.Watch>) -> u64 {
+    if slot is .Some(w) { w.count() } else { 0u64 }
+}
+
+test "a workspace that is followed no more leaves no watch behind, and the others are still seen" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("falq-vcs-release")?
+        defer { td.close() ?? () }
+        let repo = "${td.path()}/repo"
+        seed_repo(repo)?
+        let cache = store.GitStatusCache.new()
+        defer { store.GitStatusCache.close(move cache) }
+        let v = VcsWatch.open(cache)
+        defer { VcsWatch.close(move v) }
+        let first: Vec<(str, str)> = [(repo.clone(), "p")]
+        VcsWatch.sync(mut v, first.view_of(), 1u64)
+        let alone = watched_dirs(v.watcher)
+        for i in 0u64..3u64 {
+            let side = "${td.path()}/wt${i}"
+            let _ = git_in(repo, ["worktree", "add", "-q", "-b", "side${i}", side.clone()])?
+            std.sys.Fs.make_dir_all("${side}/src/deep")?
+            let both: Vec<(str, str)> = [first[0].clone(), (side.clone(), "p")]
+            VcsWatch.sync(mut v, both.view_of(), 1u64)
+            assert v.tree_dirs == [side.clone()] && watched_dirs(v.trees) == 3u64 && v.attached.len() == 2u64
+        }
+        VcsWatch.sync(mut v, first.view_of(), 1u64)
+        assert v.tree_dirs.is_empty() && watched_dirs(v.trees) == 0u64 && v.roots.len() == 1u64
+        assert [a.path.clone() for a in v.attached] == ["${repo}/.git"] && watched_dirs(v.watcher) == alone
+
+        let _ = VcsWatch.scan_due(mut v)
+        v.roots[0].dirty = false
+        let _ = git_in(repo, ["switch", "-q", "-c", "topic"])?
+        for _ in 0u64..100u64 {
+            VcsWatch.pump(mut v, 20u64)
+            if v.roots[0].dirty { break }
+        }
+        assert v.roots[0].dirty
+    }
+}

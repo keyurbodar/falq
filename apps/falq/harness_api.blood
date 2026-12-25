@@ -676,7 +676,7 @@ priv fn bind_session(fx: FalqRuntime, thread_id: str, harness: str, session_id: 
         fail answered(409u16, "thread_busy", "thread '${thread_id}' is still running")
     }
     close_kept_agents(fx, thread_id)
-    remember_provider_session(fx.db, thread_id, harness, session_id)
+    remember_provider_session(fx.db, thread_id, harness, session_id, true)
 }
 
 priv fn use_harness_session(fx: FalqRuntime, id: str, body: HarnessSessionRequest) -> HarnessSessionReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, agent.AcpSessions } fails { http.Answered } {

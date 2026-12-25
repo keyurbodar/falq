@@ -52,6 +52,10 @@ pub struct ThreadSnapshotReply {
     pub attachments: Vec<BlobMetaWire> = []
     /// The last turns that completed, latest first.
     pub recent_turn_files: Vec<TurnFilesSummary> = []
+    /// Where the channel `thread:<id>` stood before any of this was read. A client that subscribes from there misses nothing
+    /// that came after, and may get again what is in here. Empty with `before_seq`.
+    pub epoch: str = ""
+    pub offset: u64 = 0u64
 }
 
 priv const SNAPSHOT_TAIL: i64 = 80i64
@@ -235,10 +239,19 @@ priv fn worktree_checkpoints(fx: FalqRuntime, turns: [str]) -> Map<str, store.Vc
     std.sync.Shared.with_mutex<store.Store, Map<str, store.VcsCheckpointRow>>(fx.db) { mut s => s.list_vcs_checkpoints_for_turns(turns) ?? Map.new() }
 }
 
+/// The epoch of the live channels and the last offset of `topic`.
+priv fn channel_position(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>, topic: str) -> realtime.StreamPosition {
+    // Past the end, so that no history is copied.
+    std.sync.Shared.with_mutex<agent.EventHubState, realtime.StreamPosition>(hub) { mut st => st.broker.recover(topic, std.u64.MAX, "").pos }
+}
+
 /// The end of a thread, or `tail` items before `before_seq`, with all a client shows around them.
 priv fn thread_snapshot_of(fx: FalqRuntime, cache: std.sync.Shared<std.sync.Mutex<Map<str, TurnFilesSummary>>>, id: str, tail: i64, before_seq: i64) -> ThreadSnapshotReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, agent.McpTools } fails { bsqlite.Error } {
+    let pos = channel_position(fx.hub, "thread:${id}")
     let .Some(thread) = load_thread(fx, id) else { return ThreadSnapshotReply {} }
     let (out, turns) = load_snapshot(fx, id, tail, before_seq)?
+    // Items from before the server kept the diff of an edit.
+    for i in mut out.items { keep_edit_diff(mut i) }
     if before_seq > 0i64 { return out }
     out.todos = if fx.readers is .Some(rp) && (try rp.list_todos(id)) is .Ok(rows) {
         rows
@@ -249,5 +262,7 @@ priv fn thread_snapshot_of(fx: FalqRuntime, cache: std.sync.Shared<std.sync.Mute
     let checkpoints = worktree_checkpoints(fx, turns.view_of())
     out.recent_turn_files = [summarize_turn(fx, cache, t, checkpoints.get_cloned(t)) for t in turns]
     out.thread = .Some(thread)
+    out.epoch = pos.epoch
+    out.offset = pos.offset
     out
 }

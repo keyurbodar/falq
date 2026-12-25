@@ -124,11 +124,14 @@ test "a snapshot has the end of a thread and all around it, and pages back witho
             std.sys.write_text("${root}/a.txt", "kept\n")?
 
             let path = "/api/v1/threads/t/snapshot"
+            provide { http.SseHub.None, agent.LiveFanout.None } { for _ in 0u64..2u64 { agent.publish_live(f.hub, "thread:t", "thread_updated", "{}") } }
+            let stood = channel_position(f.hub, "thread:t")
             assert srv.get(path).status == 401u16
             let reply = srv.call(http.TestReq.get("${path}?tail=5").bearer(EDGE_KEY))
             assert reply.status == 200u16 && !reply.body_text()?.contains("AAAA")
             let last = reply.json<ThreadSnapshotReply>()?
             assert std.text.join([i.id.clone() for i in last.items], " ") == "i8 i9 i10 i11 i12" && last.has_more && last.oldest_seq == last.items[0].seq
+            assert last.offset == 2u64 && last.offset == stood.offset && !last.epoch.is_empty() && last.epoch == stood.epoch
             assert last.thread is .Some(t) && t.id == "t" && last.lineage is .Some(l) && l.thread_id == "t"
             assert last.pending_turns.len() == 1u64 && last.pending_turns[0].id == "live"
             assert last.pending_requests.len() == 1u64 && last.pending_requests[0].call_id == "c"
@@ -156,7 +159,7 @@ test "a snapshot has the end of a thread and all around it, and pages back witho
             }
             assert std.text.join([i.content.clone() for i in seen], ",") == std.text.join(["say ${i}" for i in 1i64..=12i64], ",")
             let before_all = srv.call(http.TestReq.get("${path}?before_seq=${seen[0].seq}").bearer(EDGE_KEY)).json<ThreadSnapshotReply>()?
-            assert before_all.items.is_empty() && !before_all.has_more && before_all.oldest_seq == 0i64
+            assert before_all.epoch == "" && before_all.items.is_empty() && !before_all.has_more && before_all.oldest_seq == 0i64
 
             for (tail, want) in [("", 12u64), ("?tail=0", 1u64), ("?tail=-4", 1u64), ("?tail=9999", 12u64), ("?tail=12", 12u64)] {
                 let got = srv.call(http.TestReq.get("${path}${tail}").bearer(EDGE_KEY)).json<ThreadSnapshotReply>()?

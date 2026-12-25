@@ -320,8 +320,8 @@ export function createOrchestrationEnvironmentAtoms<R, E>(
           compactIds: true,
           ...input,
         }),
-      staleTimeMs: 0,
-      idleTtlMs: 0,
+      staleTimeMs: 3_000,
+      idleTtlMs: 3_000,
     }),
     // Read right before deleting a worktree, so never served from cache.
     worktreeThreadIds: createEnvironmentRpcQueryAtomFamily(runtime, {

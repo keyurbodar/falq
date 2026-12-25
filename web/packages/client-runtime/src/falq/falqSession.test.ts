@@ -1,5 +1,12 @@
 import { describe, expect, it } from "@effect/vitest";
-import { CommandId, MessageId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  CommandId,
+  EnvironmentId,
+  MessageId,
+  ProjectId,
+  RunId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
 import { ORCHESTRATION_V2_WS_METHODS } from "@t3tools/contracts/orchestrationV2";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { WS_METHODS } from "@t3tools/contracts/rpc";
@@ -12,6 +19,7 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as Connectivity from "../connection/connectivity.ts";
+import { PrimaryConnectionTarget } from "../connection/model.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import * as Wakeups from "../connection/wakeups.ts";
 import { FalqTestServer, queuedRow, threadRow, turnEnd, turnItem } from "./falqTestServer.ts";
@@ -48,7 +56,7 @@ describe("connecting the primary environment to Falq", () => {
         environmentId: "falq-falq-test",
       });
       expect(new Set(server.requests.map(({ path }) => path))).toEqual(
-        new Set(["/api/v1/health", "/api/v1/turns/pending", "/api/v1/bootstrap"]),
+        new Set(["/api/v1/bootstrap"]),
       );
       expect(server.requested("GET /api/v1/bootstrap")).toHaveLength(1);
       expect(server.sockets).toHaveLength(1);
@@ -69,13 +77,33 @@ describe("connecting the primary environment to Falq", () => {
     }).pipe(Effect.scoped, Effect.provide(driverLayer(server, "k3y")));
   });
 
-  it.live("stops at a refused key without opening a socket", () => {
+  it.live("stops at a refused key without opening a socket on a cold probe", () => {
+    const server = new FalqTestServer();
+    server.key = "k3y";
+    const coldTarget = new PrimaryConnectionTarget({
+      environmentId: EnvironmentId.make("unknown"),
+      label: "Falq",
+      httpBaseUrl: target.httpBaseUrl,
+      wsBaseUrl: target.wsBaseUrl,
+    });
+    const transport = makeFalqTransport({
+      bearerToken: Effect.succeed(Option.some("wrong")),
+      fetch: server.fetch,
+      webSocket: server.webSocket,
+    });
+    return Effect.gen(function* () {
+      const error = yield* Effect.flip(transport.prepare(coldTarget));
+      expect(error).toMatchObject({ _tag: "ConnectionBlockedError", reason: "authentication" });
+      expect(server.sockets).toHaveLength(0);
+    });
+  });
+
+  it.live("rejects a refused key on zero-probe reload boot", () => {
     const server = new FalqTestServer();
     server.key = "k3y";
     return Effect.gen(function* () {
       const error = yield* Effect.flip(connect);
       expect(error).toMatchObject({ _tag: "ConnectionBlockedError", reason: "authentication" });
-      expect(server.sockets).toHaveLength(0);
     }).pipe(Effect.scoped, Effect.provide(driverLayer(server, "wrong")));
   });
 
@@ -83,6 +111,12 @@ describe("connecting the primary environment to Falq", () => {
     const server = new FalqTestServer();
     server.key = "k3y";
     let saved = Option.none<string>();
+    const coldTarget = new PrimaryConnectionTarget({
+      environmentId: EnvironmentId.make("unknown"),
+      label: "Falq",
+      httpBaseUrl: target.httpBaseUrl,
+      wsBaseUrl: target.wsBaseUrl,
+    });
     const transport = makeFalqTransport({
       bearerToken: Effect.sync(() => saved),
       fetch: ((url: string, init?: RequestInit) => {
@@ -92,7 +126,7 @@ describe("connecting the primary environment to Falq", () => {
       }) as typeof fetch,
     });
     return Effect.gen(function* () {
-      const prepared = yield* transport.prepare(target);
+      const prepared = yield* transport.prepare(coldTarget);
       expect(prepared.httpAuthorization).toEqual({ _tag: "Bearer", token: "k3y" });
     });
   });

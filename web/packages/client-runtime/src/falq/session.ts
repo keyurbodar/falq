@@ -549,6 +549,7 @@ const connectFalq = Effect.fnUntraced(function* (
     token,
     ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
   });
+  store.setCoalescer(client.coalescer);
   const run = yield* FiberSet.makeRuntime<never>();
   const failed = yield* Deferred.make<never, ConnectionAttemptError>();
   const synchronized = yield* Deferred.make<void>();
@@ -798,8 +799,23 @@ export function makeFalqTransport(options: FalqTransportOptions): PrimaryTranspo
     prepare: Effect.fnUntraced(function* (target) {
       const { httpBaseUrl } = target;
       const known = environments.get(target.environmentId);
-      if (known !== undefined) {
+      const envId = String(target.environmentId).trim();
+      const hasKnownEnvId =
+        envId !== "" &&
+        envId.toLowerCase() !== "unknown" &&
+        envId.toLowerCase() !== "placeholder" &&
+        envId.toLowerCase() !== "pending" &&
+        envId.toLowerCase() !== "default";
+      if (known !== undefined || hasKnownEnvId) {
         const token = yield* savedKey;
+        const descriptor =
+          known !== undefined
+            ? { ...known.store.descriptor, environmentId: target.environmentId }
+            : {
+                ...falqDescriptor(httpBaseUrl, { status: "ok", engine: "blood", version: "" }),
+                environmentId: target.environmentId,
+                ...(target.label.trim() !== "" ? { label: target.label.trim() } : {}),
+              };
         return {
           transport: "falq",
           environmentId: target.environmentId,
@@ -808,7 +824,7 @@ export function makeFalqTransport(options: FalqTransportOptions): PrimaryTranspo
           socketUrl: falqSocketUrl(target.wsBaseUrl, "/ws"),
           httpAuthorization: token === null ? null : { _tag: "Bearer", token },
           target,
-          descriptor: { ...known.store.descriptor, environmentId: target.environmentId },
+          descriptor,
         } satisfies PreparedConnection;
       }
       // A refused socket gives no reason, so the key is checked on a request first.

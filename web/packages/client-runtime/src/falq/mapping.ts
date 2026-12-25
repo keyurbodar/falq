@@ -94,6 +94,11 @@ const PLATFORMS: Readonly<Record<string, ExecutionEnvironmentPlatformOs>> = {
   win32: "windows",
 };
 
+export const falqPlatformOs = (
+  os?: string,
+): ExecutionEnvironmentDescriptor["platform"]["os"] =>
+  PLATFORMS[os?.toLowerCase() ?? ""] ?? "unknown";
+
 /** Capabilities name only what Falq's API serves; an absent one hides its UI. */
 export function falqDescriptor(
   httpBaseUrl: string,
@@ -103,7 +108,7 @@ export function falqDescriptor(
   return {
     environmentId: falqEnvironmentId(httpBaseUrl, health.environment_id),
     label: health.hostname?.trim() || new URL(httpBaseUrl).hostname || "Falq",
-    platform: { os: PLATFORMS[health.os?.toLowerCase() ?? ""] ?? "unknown", arch: "other" },
+    platform: { os: falqPlatformOs(health.os), arch: "other" },
     serverVersion: health.version === "" ? "unknown" : health.version,
     orchestrationProtocolVersion: ORCHESTRATION_PROTOCOL_VERSION,
     capabilities: {
@@ -149,7 +154,7 @@ export const FALQ_AUTH: ServerAuthDescriptor = {
   policy: "loopback-browser",
   bootstrapMethods: ["one-time-token"],
   sessionMethods: ["bearer-access-token"],
-  sessionCookieName: "falq",
+  sessionCookieName: "falq_session",
 };
 
 /** Falq has one access key and no roles: holding it, or needing none, grants everything. */

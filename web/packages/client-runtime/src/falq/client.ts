@@ -7,12 +7,366 @@ import { FalqRequestError, FalqUnsupportedError, isMissingRoute } from "./errors
 import { falqHttpUrl, type FalqQuery } from "./url.ts";
 import * as Wire from "./wire.ts";
 
+export interface FalqPreloadEntry {
+  readonly promise: Promise<{
+    readonly status: number;
+    readonly ok: boolean;
+    readonly json: unknown;
+  }>;
+  readonly startedAtMs: number;
+}
+
+export interface FalqPreloadRegistry {
+  readonly tokenHash: string;
+  readonly consume: (pathWithQuery: string, tokenHash: string) => FalqPreloadEntry | null;
+}
+
+/** Synchronous FNV-1a 32-bit hex hash of a bearer token (never stores raw tokens). */
+export function hashFalqToken(token: string | null | undefined): string {
+  let hash = 0x811c9dc5;
+  const input = token ?? "";
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, "0");
+}
+
+function canonicalizeJson(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalizeJson).join(",")}]`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, entryValue]) => entryValue !== undefined)
+    .toSorted(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
+  return `{${entries.map(([key, entryValue]) => `${JSON.stringify(key)}:${canonicalizeJson(entryValue)}`).join(",")}}`;
+}
+
+interface CoalescePolicy {
+  readonly coalesce: boolean;
+  readonly ttlMs: number;
+  readonly negative404TtlMs: number;
+}
+
+const NO_COALESCE: CoalescePolicy = { coalesce: false, ttlMs: 0, negative404TtlMs: 0 };
+const READ_ONLY_GIT_POSTS = new Set([
+  "/api/v1/git/refs",
+  "/api/v1/git/upstream",
+  "/api/v1/git/branches",
+  "/api/v1/git/worktrees",
+]);
+const NON_MUTATING_POST_EXACT = new Set([
+  "/api/v1/git/status",
+  "/api/v1/git/refs",
+  "/api/v1/git/upstream",
+  "/api/v1/git/branches",
+  "/api/v1/git/worktrees",
+  "/api/v1/git/log",
+  "/api/v1/git/diff",
+  "/api/v1/git/file-at-ref",
+  "/api/v1/git/branch-commits",
+  "/api/v1/threads/search",
+  "/api/v1/source-control/discover",
+  "/api/v1/pull-requests/summary",
+  "/api/v1/pull-requests/detail",
+  "/api/v1/pull-requests/preview",
+  "/api/v1/pull-requests/checks",
+  "/api/v1/pull-requests/activity",
+  "/api/v1/pull-requests/thread-comments",
+  "/api/v1/pull-requests/diff-file-contents",
+  "/api/v1/pull-requests/files-viewed",
+  "/api/v1/pull-requests/change-breakdown",
+  "/api/v1/pull-requests/reviewer-candidates",
+  "/api/v1/pull-requests/label-candidates",
+  "/api/v1/pull-requests/linked-threads",
+]);
+
+const THREAD_SNAPSHOT_RE = /^\/api\/v1\/threads\/[^/]+\/snapshot$/;
+const THREAD_FAMILY_RE = /^\/api\/v1\/threads\/[^/]+\/family$/;
+const PROJECT_METADATA_RE = /^\/api\/v1\/projects\/[^/]+\/workspace\/metadata$/;
+const PROJECT_METADATA_BATCH_RE = /^\/api\/v1\/projects\/[^/]+\/workspace\/metadata\/batch$/;
+
+function readCoalescePolicy(method: string, pathname: string): CoalescePolicy {
+  if (method === "GET") {
+    if (pathname === "/api/v1/health") return { coalesce: true, ttlMs: 10_000, negative404TtlMs: 0 };
+    if (pathname === "/api/v1/bootstrap") return { coalesce: true, ttlMs: 0, negative404TtlMs: 0 };
+    if (THREAD_SNAPSHOT_RE.test(pathname)) return { coalesce: true, ttlMs: 0, negative404TtlMs: 0 };
+    if (THREAD_FAMILY_RE.test(pathname)) return { coalesce: true, ttlMs: 3_000, negative404TtlMs: 0 };
+    if (PROJECT_METADATA_RE.test(pathname))
+      return { coalesce: true, ttlMs: 5_000, negative404TtlMs: 0 };
+    if (pathname === "/api/v1/workspace/file")
+      return { coalesce: true, ttlMs: 0, negative404TtlMs: 30_000 };
+    return NO_COALESCE;
+  }
+  if (method === "POST") {
+    if (pathname === "/api/v1/git/status")
+      return { coalesce: true, ttlMs: 1_500, negative404TtlMs: 0 };
+    if (READ_ONLY_GIT_POSTS.has(pathname))
+      return { coalesce: true, ttlMs: 2_000, negative404TtlMs: 0 };
+    return NO_COALESCE;
+  }
+  return NO_COALESCE;
+}
+
+function invalidationPrefixesFor(method: string, pathname: string): ReadonlyArray<string> {
+  if (method === "GET") return [];
+  if (
+    method === "POST" &&
+    (NON_MUTATING_POST_EXACT.has(pathname) || PROJECT_METADATA_BATCH_RE.test(pathname))
+  ) {
+    return [];
+  }
+  if (pathname.startsWith("/api/v1/git/")) return ["/api/v1/git/"];
+  if (pathname.startsWith("/api/v1/workspace/file")) {
+    return ["/api/v1/workspace/file", "/api/v1/projects/"];
+  }
+  if (pathname.startsWith("/api/v1/threads/")) return ["/api/v1/threads/"];
+  if (pathname.startsWith("/api/v1/projects/")) {
+    return ["/api/v1/projects/", "/api/v1/workspace/file"];
+  }
+  return [pathname];
+}
+
+type CoalescerCacheEntry =
+  | {
+      readonly kind: "ok";
+      readonly path: string;
+      readonly json: unknown;
+      readonly expiresAtMs: number;
+    }
+  | {
+      readonly kind: "error";
+      readonly path: string;
+      readonly error: FalqRequestError;
+      readonly expiresAtMs: number;
+    };
+
+export interface FalqRequestCoalescerOptions {
+  readonly maxEntries?: number;
+  readonly now?: () => number;
+}
+
+/**
+ * Single-flight + bounded LRU TTL cache on parsed JSON payloads, with `window.__falqPreload`
+ * handoff and prefix invalidation for mutations and live WebSocket events.
+ */
+export class FalqRequestCoalescer {
+  readonly #maxEntries: number;
+  readonly #now: () => number;
+  readonly #cache = new Map<string, CoalescerCacheEntry>();
+  readonly #inflight = new Map<string, { readonly path: string; readonly promise: Promise<unknown> }>();
+
+  constructor(options: FalqRequestCoalescerOptions = {}) {
+    this.#maxEntries = Math.max(1, options.maxEntries ?? 512);
+    this.#now = options.now ?? Date.now;
+  }
+
+  get size(): number {
+    return this.#cache.size;
+  }
+
+  invalidate(prefix: string): void {
+    if (prefix === "") return;
+    for (const [key, entry] of this.#cache) {
+      if (entry.path.startsWith(prefix) || key.includes(prefix)) {
+        this.#cache.delete(key);
+      }
+    }
+    for (const [key, entry] of this.#inflight) {
+      if (entry.path.startsWith(prefix) || key.includes(prefix)) {
+        this.#inflight.delete(key);
+      }
+    }
+  }
+
+  clear(): void {
+    this.#cache.clear();
+    this.#inflight.clear();
+  }
+
+  #getCached(key: string): CoalescerCacheEntry | undefined {
+    const entry = this.#cache.get(key);
+    if (entry === undefined) return undefined;
+    if (this.#now() >= entry.expiresAtMs) {
+      this.#cache.delete(key);
+      return undefined;
+    }
+    // Refresh LRU recency.
+    this.#cache.delete(key);
+    this.#cache.set(key, entry);
+    return entry;
+  }
+
+  #setCached(key: string, entry: CoalescerCacheEntry): void {
+    if (this.#cache.has(key)) this.#cache.delete(key);
+    this.#cache.set(key, entry);
+    while (this.#cache.size > this.#maxEntries) {
+      const oldest = this.#cache.keys().next();
+      if (oldest.done) break;
+      this.#cache.delete(oldest.value);
+    }
+  }
+
+  execute(
+    input: {
+      readonly origin: string;
+      readonly tokenHash: string;
+      readonly method: string;
+      readonly pathname: string;
+      readonly pathWithQuery: string;
+      readonly canonicalBody: string;
+    },
+    runFetch: () => Promise<unknown>,
+  ): Promise<unknown> {
+    const { origin, tokenHash, method, pathname, pathWithQuery, canonicalBody } = input;
+    const policy = readCoalescePolicy(method, pathname);
+    const key = `${origin}|${tokenHash}|${method}|${pathWithQuery}|${canonicalBody}`;
+
+    if (policy.coalesce) {
+      const cached = this.#getCached(key);
+      if (cached !== undefined) {
+        return cached.kind === "ok" ? Promise.resolve(cached.json) : Promise.reject(cached.error);
+      }
+      const existing = this.#inflight.get(key);
+      if (existing !== undefined) return existing.promise;
+    }
+
+    const start = (): Promise<unknown> => {
+      if (method === "GET") {
+        const preload = (
+          globalThis as { readonly __falqPreload?: FalqPreloadRegistry }
+        ).__falqPreload;
+        const preloaded = preload?.consume(pathWithQuery, tokenHash) ?? null;
+        if (preloaded !== null) {
+          return preloaded.promise.then(
+            (res) => {
+              if (res.ok) return res.json;
+              const obj =
+                res.json !== null && typeof res.json === "object"
+                  ? (res.json as { code?: unknown; message?: unknown; detail?: unknown })
+                  : null;
+              const code =
+                typeof obj?.code === "string" && obj.code !== ""
+                  ? obj.code
+                  : `http_${res.status}`;
+              const message =
+                typeof obj?.message === "string" && obj.message !== ""
+                  ? obj.message
+                  : typeof obj?.detail === "string" && obj.detail !== ""
+                    ? obj.detail
+                    : `Falq answered with HTTP ${res.status}.`;
+              throw new FalqRequestError({ path: pathname, status: res.status, code, message });
+            },
+            (cause) => {
+              if (cause instanceof FalqRequestError) throw cause;
+              throw new FalqRequestError({
+                path: pathname,
+                status: 0,
+                code: "unreachable",
+                message: "Could not reach the Falq server.",
+                cause,
+              });
+            },
+          );
+        }
+      }
+      return runFetch();
+    };
+
+    if (!policy.coalesce) {
+      const prefixes = invalidationPrefixesFor(method, pathname);
+      if (prefixes.length > 0) {
+        for (const prefix of prefixes) this.invalidate(prefix);
+      }
+      return start().then(
+        (result) => {
+          for (const prefix of prefixes) this.invalidate(prefix);
+          return result;
+        },
+        (error) => {
+          for (const prefix of prefixes) this.invalidate(prefix);
+          throw error;
+        },
+      );
+    }
+
+    const promise = start().then(
+      (json) => {
+        if (this.#inflight.get(key)?.promise === promise) {
+          this.#inflight.delete(key);
+        }
+        if (policy.ttlMs > 0) {
+          this.#setCached(key, {
+            kind: "ok",
+            path: pathname,
+            json,
+            expiresAtMs: this.#now() + policy.ttlMs,
+          });
+        }
+        return json;
+      },
+      (error) => {
+        if (this.#inflight.get(key)?.promise === promise) {
+          this.#inflight.delete(key);
+        }
+        if (
+          policy.negative404TtlMs > 0 &&
+          error instanceof FalqRequestError &&
+          error.status === 404
+        ) {
+          this.#setCached(key, {
+            kind: "error",
+            path: pathname,
+            error,
+            expiresAtMs: this.#now() + policy.negative404TtlMs,
+          });
+        }
+        throw error;
+      },
+    );
+    this.#inflight.set(key, { path: pathname, promise });
+    return promise;
+  }
+}
+
+/** Shared default coalescer for all production clients using `globalThis.fetch`. */
+export const defaultFalqRequestCoalescer = new FalqRequestCoalescer();
+const fetchScopedCoalescers = new WeakMap<typeof globalThis.fetch, FalqRequestCoalescer>();
+
+function resolveCoalescer(options: FalqClientOptions): FalqRequestCoalescer {
+  if (options.coalescer !== undefined) return options.coalescer;
+  if (options.fetch === undefined || options.fetch === globalThis.fetch) {
+    return defaultFalqRequestCoalescer;
+  }
+  let scoped = fetchScopedCoalescers.get(options.fetch);
+  if (scoped === undefined) {
+    scoped = new FalqRequestCoalescer();
+    fetchScopedCoalescers.set(options.fetch, scoped);
+  }
+  return scoped;
+}
+
+function originOf(httpBaseUrl?: string): string {
+  if (httpBaseUrl !== undefined && httpBaseUrl !== "") {
+    try {
+      return new URL(httpBaseUrl).origin;
+    } catch {
+      return httpBaseUrl.replace(/\/+$/, "");
+    }
+  }
+  if (typeof globalThis.location?.origin === "string") {
+    return globalThis.location.origin;
+  }
+  return "";
+}
+
 export interface FalqClientOptions {
   /** Leave out for same-origin relative URLs. */
   readonly httpBaseUrl?: string;
   /** Sent as `Authorization: Bearer`; leave out when the server has no access key. */
   readonly token?: string | null;
   readonly fetch?: typeof globalThis.fetch;
+  /** Optional coalescer injection for test isolation. */
+  readonly coalescer?: FalqRequestCoalescer;
 }
 
 interface RequestOptions {
@@ -144,11 +498,15 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
   const authorization: Record<string, string> = options.token
     ? { authorization: `Bearer ${options.token}` }
     : {};
+  const coalescer = resolveCoalescer(options);
+  const origin = originOf(options.httpBaseUrl);
+  const tokenHash = hashFalqToken(options.token);
+  const fetchImpl = options.fetch ?? globalThis.fetch;
 
   const send = Effect.fnUntraced(function* (path: string, request: RequestOptions = {}) {
     const response = yield* Effect.tryPromise({
       try: (signal) =>
-        (options.fetch ?? globalThis.fetch)(falqHttpUrl(options.httpBaseUrl, path, request.query), {
+        fetchImpl(falqHttpUrl(options.httpBaseUrl, path, request.query), {
           method: request.method ?? "GET",
           headers: {
             ...authorization,
@@ -185,21 +543,89 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
     path: string,
     init?: RequestOptions,
   ): Effect.Effect<S["Type"], FalqRequestError> =>
-    send(path, init).pipe(
-      Effect.flatMap((response) =>
-        Effect.tryPromise({
-          try: async () => Schema.decodeUnknownSync(schema)(await response.json()),
-          catch: (cause) =>
-            new FalqRequestError({
+    Effect.tryPromise({
+      try: async () => {
+        const method = init?.method ?? "GET";
+        const pathWithQuery = falqHttpUrl(undefined, path, init?.query);
+        const canonicalBody = init?.json === undefined ? "" : canonicalizeJson(init.json);
+        const rawJson = await coalescer.execute(
+          {
+            origin,
+            tokenHash,
+            method,
+            pathname: path,
+            pathWithQuery,
+            canonicalBody,
+          },
+          async () => {
+            let response: Response;
+            try {
+              response = await fetchImpl(falqHttpUrl(options.httpBaseUrl, path, init?.query), {
+                method,
+                headers: {
+                  ...authorization,
+                  ...(init?.json === undefined ? {} : { "content-type": "application/json" }),
+                  ...init?.headers,
+                },
+                ...(init?.json === undefined
+                  ? init?.body === undefined
+                    ? {}
+                    : { body: init.body }
+                  : { body: JSON.stringify(init.json) }),
+              });
+            } catch (cause) {
+              throw new FalqRequestError({
+                path,
+                status: 0,
+                code: "unreachable",
+                message: "Could not reach the Falq server.",
+                cause,
+              });
+            }
+            if (!response.ok) {
+              const body = await response.text().catch(() => "");
+              throw new FalqRequestError({
+                path,
+                status: response.status,
+                ...describeFailure(response.status, body),
+              });
+            }
+            try {
+              return await response.json();
+            } catch (cause) {
+              throw new FalqRequestError({
+                path,
+                status: response.status,
+                code: "invalid_response",
+                message: "Falq sent a reply this app cannot read.",
+                cause,
+              });
+            }
+          },
+        );
+        try {
+          return Schema.decodeUnknownSync(schema)(rawJson);
+        } catch (cause) {
+          throw new FalqRequestError({
+            path,
+            status: 200,
+            code: "invalid_response",
+            message: "Falq sent a reply this app cannot read.",
+            cause,
+          });
+        }
+      },
+      catch: (cause) =>
+        cause instanceof FalqRequestError
+          ? cause
+          : new FalqRequestError({
               path,
-              status: response.status,
-              code: "invalid_response",
-              message: "Falq sent a reply this app cannot read.",
+              status: 0,
+              code: "unreachable",
+              message: "Could not reach the Falq server.",
               cause,
             }),
-        }),
-      ),
-    );
+    });
 
   /** Many Falq endpoints answer 200 with `ok: false` and a reason. */
   const accepted = <
@@ -243,6 +669,7 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
   const git = (action: string) => `/api/v1/git/${action}`;
 
   return {
+    coalescer,
     health: request(Wire.FalqHealth, "/api/v1/health"),
     bootstrap: request(Wire.FalqBootstrap, "/api/v1/bootstrap"),
     pendingTurns: request(Wire.FalqPendingTurns, "/api/v1/turns/pending"),
@@ -325,6 +752,44 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
           { query: { ...input } },
         ),
       ),
+    pathMetadataBatch: (
+      projectId: string,
+      input: InFolder & { readonly paths: ReadonlyArray<string> },
+    ) =>
+      input.paths.length === 0
+        ? Effect.succeed({
+            ok: true,
+            items: [] as ReadonlyArray<Wire.FalqPathMetadata>,
+            error: "",
+          })
+        : accepted(
+            Wire.FalqPathMetadataBatch,
+            `/api/v1/projects/${segment(projectId)}/workspace/metadata/batch`,
+            { method: "POST", json: { cwd: input.cwd ?? "", paths: input.paths } },
+          ).pipe(
+            Effect.catchIf(
+              (error) => error.status === 404 || error.status === 405,
+              () =>
+                Effect.forEach(
+                  input.paths,
+                  (path) =>
+                    optional(
+                      "describing a file",
+                      accepted(
+                        Wire.FalqPathMetadata,
+                        `/api/v1/projects/${segment(projectId)}/workspace/metadata`,
+                        {
+                          query: {
+                            ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
+                            path,
+                          },
+                        },
+                      ),
+                    ),
+                  { concurrency: 6 },
+                ).pipe(Effect.map((items) => ({ ok: true, items, error: "" }))),
+            ),
+          ),
     /** Opens a path in an editor on the server's own machine. */
     openInEditor: (input: {
       readonly path: string;

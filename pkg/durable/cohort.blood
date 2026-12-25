@@ -1,0 +1,152 @@
+/// Pure, formally verified state machine for one parent's cohort of child tasks: bounded concurrency,
+/// per-child wake policy, at-most-once completion delivery, and a parent abort that leaves no ghost wakes.
+namespace durable
+
+/// When a settled child wakes its parent.
+@derive(Copy, Eq, Hash, Show)
+pub enum WakePolicy {
+    /// Once no child in the cohort is running, together with every other undelivered result.
+    SettledOnly
+    /// As soon as this child settles.
+    Always
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ChildState { Running, Completed, Failed, Cancelled }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum DeliveryState {
+    /// The child is still running.
+    None
+    /// The child settled and the parent has not been told.
+    Pending
+    /// The result was handed to a parent wakeup.
+    Delivered
+    /// The parent has seen the result, so it is never delivered (again).
+    Acked
+    /// The parent was aborted before delivery, so the result never wakes it.
+    Suppressed
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct CohortSlot {
+    pub child: ChildState = .Running
+    pub delivery: DeliveryState = .None
+    pub wake: WakePolicy = .SettledOnly
+}
+
+/// Slots are only ever appended, so an index returned by `spawn` names the same child for good.
+@derive(Eq, Hash, Show)
+pub struct CohortState {
+    pub slots: Vec<CohortSlot>
+    pub parent_aborted: bool
+    pub max_concurrent: u64
+    /// Non-empty batches handed out by `take_pending_deliveries`.
+    pub wake_count: u64
+}
+
+/// A `max_concurrent` of 0 means the default of 6, as in `SubagentPoolState.new`.
+pub fn CohortState.new(max_concurrent: u64) -> CohortState {
+    CohortState {
+        slots: [],
+        parent_aborted: false,
+        max_concurrent: if max_concurrent == 0u64 { 6u64 } else { max_concurrent },
+        wake_count: 0u64,
+    }
+}
+
+pub fn CohortState.active_count(s: CohortState) -> u64 {
+    let n = 0u64
+    for slot in s.slots {
+        if slot.child == .Running {
+            n += 1u64
+        }
+    }
+    n
+}
+
+pub fn CohortState.pending_count(s: CohortState) -> u64 {
+    let n = 0u64
+    for slot in s.slots {
+        if slot.delivery == .Pending {
+            n += 1u64
+        }
+    }
+    n
+}
+
+/// Starts a child and returns its slot index, or `.None` if the parent was aborted or the cohort is full.
+pub fn CohortState.spawn(mut s: CohortState, wake: WakePolicy) -> Option<u64> {
+    if s.parent_aborted || s.active_count() >= s.max_concurrent {
+        return .None
+    }
+    let idx = s.slots.len()
+    s.slots.push(CohortSlot { wake: wake })
+    .Some(idx)
+}
+
+/// Records how a running child ended and returns whether the parent should be woken now.
+/// Changes nothing and returns `false` for an unknown or already settled child, or a `.Running` outcome.
+pub fn CohortState.settle(mut s: CohortState, idx: u64, outcome: ChildState) -> bool {
+    if idx >= s.slots.len() || s.slots[idx].child != .Running || outcome == .Running {
+        return false
+    }
+    s.slots[idx].child = outcome
+    if s.parent_aborted {
+        s.slots[idx].delivery = .Suppressed
+        return false
+    }
+    // This slot is now pending, so a finished cohort always has something to deliver.
+    s.slots[idx].delivery = .Pending
+    s.slots[idx].wake == .Always || s.active_count() == 0u64
+}
+
+/// Marks every deliverable result as delivered and returns its slot indices as one batch.
+/// An empty batch means the parent must not be woken: it already saw the results, was aborted, or is
+/// still waiting for running children.
+pub fn CohortState.take_pending_deliveries(mut s: CohortState) -> Vec<u64> {
+    let batch: Vec<u64> = []
+    let all_settled = s.active_count() == 0u64
+    for i in 0u64..s.slots.len() {
+        if s.slots[i].delivery != .Pending {
+            continue
+        }
+        if s.parent_aborted {
+            s.slots[i].delivery = .Suppressed
+        } else if all_settled || s.slots[i].wake == .Always {
+            s.slots[i].delivery = .Delivered
+            batch.push(i)
+        }
+    }
+    if !batch.is_empty() {
+        s.wake_count += 1u64
+    }
+    batch
+}
+
+/// Records that the parent has seen a settled child's result. Returns `false`, changing nothing, unless
+/// the result was pending or delivered.
+pub fn CohortState.acknowledge(mut s: CohortState, idx: u64) -> bool {
+    if idx >= s.slots.len() || !(s.slots[idx].delivery is .Pending | .Delivered) {
+        return false
+    }
+    s.slots[idx].delivery = .Acked
+    true
+}
+
+/// Aborts the parent: cancels every running child, suppresses every undelivered result, and refuses new
+/// children. Returns the slots that were running, for the caller to cancel.
+pub fn CohortState.abort_parent(mut s: CohortState) -> Vec<u64> {
+    s.parent_aborted = true
+    let cancelled: Vec<u64> = []
+    for i in 0u64..s.slots.len() {
+        if s.slots[i].child == .Running {
+            s.slots[i].child = .Cancelled
+            s.slots[i].delivery = .Suppressed
+            cancelled.push(i)
+        } else if s.slots[i].delivery == .Pending {
+            s.slots[i].delivery = .Suppressed
+        }
+    }
+    cancelled
+}

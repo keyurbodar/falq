@@ -529,7 +529,7 @@ priv fn verify_extension_cli(id: str, auto_disable: bool) -> u8 needs { std.sys.
         std.sys.Stdio.eprintln("falq: invalid extension id '${id}'")
         return 1u8
     }
-    let .Some(script) = resolve_ext_verify_script(cli_cwd(), std.sys.Env.var("FALQ_ROOT") ?? "") else {
+    let .Some(script) = resolve_ext_verify_script(std.sys.Env.var("FALQ_ROOT") ?? "") else {
         std.sys.Stdio.eprintln("falq: verifier script 'scripts/falq_ext_verify.mjs' not found")
         return 1u8
     }

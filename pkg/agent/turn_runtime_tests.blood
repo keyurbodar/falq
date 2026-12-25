@@ -50,9 +50,13 @@ test "waiting for a reply is refused in a sync turn, on a mutual wait, and when 
         rt.end_reply_wait("a")
         assert rt.begin_reply_wait("b", "a") == .None
         assert rt.submit(job("c1", "c")) && rt.claim().is_some()
-        // Waiting on an already-active non-waiting worker succeeds even when all worker slots are occupied.
+        // Waiting on an already-active worker thread succeeds even when all worker slots are occupied.
         assert rt.begin_reply_wait("c", "a") == .None
         rt.end_reply_wait("c")
+        // Waiting on an active sync turn (which holds no worker) is refused when all workers are busy.
+        assert rt.submit(job("s2", "s2")) && rt.claim_turn("s2").is_some()
+        assert (rt.begin_reply_wait("c", "s2") is .Some(e) && e.contains("worker"))
+        let _ = rt.finish("s2")
         // Waiting on an unstarted thread when every worker slot is occupied is still refused.
         assert (rt.begin_reply_wait("c", "d") is .Some(e) && e.contains("worker"))
     }

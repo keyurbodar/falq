@@ -420,5 +420,14 @@ test "falq ext CLI new/info/check/apply/errors/reset and agent ext_* tools refus
             args_json: "{\"id\":\"evil-ext2\",\"template\":\"ui\",\"caps\":[\"ui_replace\"]}",
         })
         assert esc_replace is .Err(_)
+
+        // Trusted verifier resolver returns an absolute path and prefers trusted_root.
+        let fake_root = "${td.path()}/trusted-root"
+        std.sys.Fs.make_dir_all("${fake_root}/scripts")?
+        std.sys.write_text("${fake_root}/scripts/falq_ext_verify.mjs", "// ok\n")?
+        let resolved = resolve_ext_verify_script(fake_root)
+        assert resolved is .Some(p) && std.path.is_abs(p) && p.ends_with("/trusted-root/scripts/falq_ext_verify.mjs")
+        let fallback = resolve_ext_verify_script()
+        assert fallback is .Some(p2) && std.path.is_abs(p2) && p2.ends_with("/scripts/falq_ext_verify.mjs")
     }
 }

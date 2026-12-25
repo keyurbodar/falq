@@ -73,20 +73,20 @@ pub fn default_ext_data_dir(home_dir: str) -> str {
     if home_dir.is_empty() { ".falq" } else { std.path.join(home_dir, ".falq") }
 }
 
-/// Resolves `scripts/falq_ext_verify.mjs` from `cwd`, `extra_root`, or the process working directory.
-pub fn resolve_ext_verify_script(cwd: str, extra_root: str = "") -> Option<str> needs { std.sys.Fs } {
+/// Resolves the trusted `scripts/falq_ext_verify.mjs` verifier to an absolute path, preferring `trusted_root`
+/// (e.g. `FALQ_ROOT`) and then the daemon's own working directory. Never resolves from an untrusted workspace cwd.
+pub fn resolve_ext_verify_script(trusted_root: str = "") -> Option<str> needs { std.sys.Fs } {
     let rel = "scripts/falq_ext_verify.mjs"
     let candidates: Vec<str> = []
-    if !cwd.is_empty() && cwd != "." {
-        candidates.push(std.path.join(cwd, rel))
+    if !trusted_root.is_empty() {
+        candidates.push(std.path.join(trusted_root, rel))
     }
-    candidates.push(rel.clone())
-    if !extra_root.is_empty() {
-        candidates.push(std.path.join(extra_root, rel))
-    }
+    candidates.push(rel)
     for c in candidates {
         if std.sys.Fs.exists(c) ?? false {
-            return .Some(c.clone())
+            if (try std.sys.Fs.resolve(c)) is .Ok(abs) {
+                return .Some(abs)
+            }
         }
     }
     .None

@@ -239,7 +239,7 @@ pub fn is_blocked_in_plan_mode(tc: ToolCall) -> bool {
         } catch {
             ToolError { .. } => return true
         }
-        return if tc.name == "archive" { op != "list" } else { op == "replace_symbol" }
+        return if tc.name == "archive" { op != "list" } else { op == "replace_symbol" || op == "pattern_replace" }
     }
     false
 }

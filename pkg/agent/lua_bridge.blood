@@ -8,22 +8,6 @@ namespace agent
 /// A true member of this name makes a table a JSON array even when it is empty.
 priv const JSON_ARRAY_MARK: str = "__json_array"
 
-/// Names the functions of [[CodemodeLuaHost]] as a program sees them. `exit` ends the program without failing it.
-pub const CODEMODE_LUA_PRELUDE: str = r#"
-tools = setmetatable({}, {
-  __index = function(_, name)
-    return function(args) return __call_tool(name, args or {}) end
-  end,
-})
-json = { decode = __json_decode, encode = __json_encode, array = __json_array }
--- parallel({{"read_file", {path = "a"}}, {tool = "grep", args = {...}}}) runs read-only tools at once and returns
--- their results as strings, in order. If one fails, it raises that error once all have finished.
-parallel = __parallel
-store, load, del = __store, __load, __del
-text = __text
-exit = __exit
-"#
-
 priv fn bridge_error(message: str) -> ToolError {
     ToolError { tool: "lua", message: message.clone() }
 }

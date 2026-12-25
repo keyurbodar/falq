@@ -195,7 +195,7 @@ test "bash_guard never trusts a write appended to any quoting of a read" {
 }
 
 test "clamp_tool_timeout defaults zero and caps huge requests" {
-    assert clamp_tool_timeout(0u64) == 120000u64
+    assert clamp_tool_timeout(0u64) == 180000u64
     assert clamp_tool_timeout(5000u64) == 5000u64
     assert clamp_tool_timeout(600001u64) == 600000u64
     assert clamp_tool_timeout(std.u64.MAX) == 600000u64

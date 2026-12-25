@@ -6,6 +6,7 @@ export class FalqRequestError extends Schema.TaggedError<FalqRequestError>()("Fa
   status: Schema.Number,
   code: Schema.String,
   message: Schema.String,
+  reason: Schema.optionalKey(Schema.String),
   cause: Schema.optional(Schema.Defect()),
 }) {}
 

@@ -65,6 +65,8 @@ export interface FalqTransportOptions {
   readonly now?: () => number;
   /** Where the app's settings are kept; the browser's own storage without it. */
   readonly storage?: FalqSettingsStorage | null;
+  /** Called whenever Falq rejects the bearer token (401/403 or close 4001). */
+  readonly onAuthRejected?: () => void;
 }
 
 const PING_INTERVAL_MS = 10_000;
@@ -550,8 +552,14 @@ const connectFalq = Effect.fnUntraced(function* (
   const run = yield* FiberSet.makeRuntime<never>();
   const failed = yield* Deferred.make<never, ConnectionAttemptError>();
   const synchronized = yield* Deferred.make<void>();
+  const notifyAuthRejected = (error: ConnectionAttemptError): ConnectionAttemptError => {
+    if (error._tag === "ConnectionBlockedError" && error.reason === "authentication") {
+      options.onAuthRejected?.();
+    }
+    return error;
+  };
   const fail = (error: ConnectionAttemptError) =>
-    Effect.sync(() => void Deferred.doneUnsafe(failed, Effect.fail(error)));
+    Effect.sync(() => void Deferred.doneUnsafe(failed, Effect.fail(notifyAuthRejected(error))));
 
   const socket = yield* Effect.acquireRelease(
     Effect.sync(
@@ -599,7 +607,22 @@ const connectFalq = Effect.fnUntraced(function* (
   yield* Effect.tryPromise({
     try: () => socket.opened,
     catch: (error) => socketFailure(error as FalqSocketClosedError),
-  });
+  }).pipe(
+    Effect.catch((socketError) =>
+      socketError._tag === "ConnectionBlockedError"
+        ? Effect.fail(notifyAuthRejected(socketError))
+        : client.pendingTurns.pipe(
+            Effect.asVoid,
+            Effect.andThen(Effect.fail(socketError)),
+            Effect.catch((probeError) =>
+              probeError._tag === "FalqRequestError" &&
+              (probeError.status === 401 || probeError.status === 403)
+                ? Effect.fail(notifyAuthRejected(keyRefused()))
+                : Effect.fail(socketError),
+            ),
+          ),
+    ),
+  );
   run(Effect.promise(() => socket.closed).pipe(Effect.flatMap((e) => fail(socketFailure(e)))));
 
   const threads = followThreads({ client, store, socket, run });
@@ -802,7 +825,16 @@ export function makeFalqTransport(options: FalqTransportOptions): PrimaryTranspo
       const [descriptor, token] = yield* Effect.all(
         [
           fetchFalqDescriptor(httpBaseUrl, fetchOption),
-          savedKey.pipe(Effect.flatMap(accepted), Effect.mapError(requestFailure)),
+          savedKey.pipe(
+            Effect.flatMap(accepted),
+            Effect.mapError((error) => {
+              const failure = requestFailure(error);
+              if (failure._tag === "ConnectionBlockedError" && failure.reason === "authentication") {
+                options.onAuthRejected?.();
+              }
+              return failure;
+            }),
+          ),
         ],
         { concurrency: 2 },
       );

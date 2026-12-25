@@ -5,11 +5,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 
 import {
   __resetServerAuthBootstrapForTests,
+  handlePrimaryAuthRejected,
+  onPrimaryAuthRejected,
   resolveInitialServerAuthGateState,
   submitServerAuthCredential,
   takePairingTokenFromUrl,
 } from "./environments/primary";
-import { readPrimaryBearerToken } from "./environments/primary/accessKey";
+import { readPrimaryBearerToken, storeAccessKey } from "./environments/primary/accessKey";
 
 type TestWindow = {
   location: URL;
@@ -225,6 +227,25 @@ describe("resolveInitialServerAuthGateState", () => {
     } finally {
       unsubscribe();
       history.destroy();
+    }
+  });
+
+  it("clears a revoked stored key and gate cache when auth is rejected", async () => {
+    installFalq("new-secret");
+    storeAccessKey("revoked-secret");
+    await expect(resolveInitialServerAuthGateState()).resolves.toEqual({ status: "authenticated" });
+
+    let notified = 0;
+    const stop = onPrimaryAuthRejected(() => {
+      notified += 1;
+    });
+    try {
+      handlePrimaryAuthRejected();
+      expect(notified).toBe(1);
+      await expect(readPrimaryBearerToken()).resolves.toBeNull();
+      await expect(resolveInitialServerAuthGateState()).resolves.toEqual(REQUIRES_AUTH);
+    } finally {
+      stop();
     }
   });
 });

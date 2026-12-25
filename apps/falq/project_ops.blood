@@ -291,23 +291,42 @@ priv fn is_scratch_child(fx: FalqRuntime, dir: str) -> bool needs { std.sys.Fs }
     is_same_dir(parent, root) && real == std.path.join(real_root, name)
 }
 
-/// The threads that work in `dir` or below it.
-priv fn threads_in_dir(mut s: store.Store, dir: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let find: Vec<bsqlite.OwnedVal> = [db_text(dir), db_text("${dir}/")]
-    let rs = s.db.query_params("SELECT id FROM threads WHERE cwd = ?1 OR substr(cwd, 1, length(?2)) = ?2", find.view_of())?
-    [cell_text(r.vals[0]) for r in rs.rows]
+/// Resolved path of `dir`, falling back to lexical normalization when the path does not exist yet.
+priv fn resolved_dir_path(dir: str) -> str needs { std.sys.Fs } {
+    if dir.is_empty() { return "" }
+    let norm = std.path.normalize(dir)
+    std.sys.Fs.resolve(norm) ?? norm
 }
 
-/// Deletes the scratch folder of a deleted thread, unless another thread or a project works there too.
-priv fn drop_scratch_dir(fx: FalqRuntime, dir: str) needs { std.sys.Fs } {
+/// The local threads that work in `dir` or below it, comparing resolved and normalized paths.
+priv fn threads_in_dir(mut s: store.Store, dir: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let want_norm = std.path.normalize(dir)
+    let want_real = resolved_dir_path(dir)
+    let rs = s.db.query("SELECT id, cwd, machine_id FROM threads WHERE (machine_id = '' OR machine_id = 'local') AND cwd != ''")?
+    let out: Vec<str> = []
+    for r in rs.rows {
+        let cwd = cell_text(r.vals[1])
+        let cwd_norm = std.path.normalize(cwd)
+        let cwd_real = resolved_dir_path(cwd)
+        if is_in_root(cwd_norm, want_norm) || is_in_root(cwd_real, want_real) {
+            out.push(cell_text(r.vals[0]))
+        }
+    }
+    out
+}
+
+/// Deletes the scratch folder of a deleted local thread, unless another local thread or project works there too.
+priv fn drop_scratch_dir(fx: FalqRuntime, dir: str, machine_id: str = "") needs { std.sys.Fs } {
+    if !machine_id.is_empty() && machine_id != "local" { return }
     if !is_scratch_child(fx, dir) { return }
+    let target = resolved_dir_path(dir)
     let in_use = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
         // Kept when nobody can tell.
-        let threads = threads_in_dir(mut s, dir) ?? return true
+        let threads = threads_in_dir(mut s, target) ?? return true
         let projects = s.list_projects() ?? return true
-        !threads.is_empty() || projects.any({ p => is_in_root(p.cwd, dir) })
+        !threads.is_empty() || projects.any({ p => is_local(p) && is_in_root(resolved_dir_path(p.cwd), target) })
     }
-    if !in_use { let _ = (try std.sys.Fs.remove_tree(dir)).is_ok() }
+    if !in_use { let _ = (try std.sys.Fs.remove_tree(target)).is_ok() }
 }
 
 @derive(std.Json)
@@ -351,15 +370,16 @@ priv fn promote_scratch_thread(fx: FalqRuntime, thread_id: str) -> store.Project
     if !is_scratch_child(fx, from) {
         fail answered(409u16, "not_scratch", "thread '${thread_id}' has no scratch folder of its own")
     }
+    let holder = fresh_op_id("promote")
+    let why = lease_workspace(fx, holder, canonical_repo(from), .Exclusive, REQUEST_LEASE_WAIT_MS)
+    if !why.is_empty() { fail answered(409u16, "thread_busy", why) }
+    defer release_leases(fx, holder)
+    // Re-read threads and active turns under the exclusive lease so no turn starting concurrently slips past.
     let found = std.sync.Shared.with_mutex<store.Store, Result<Vec<str>, bsqlite.Error>>(fx.db) { mut s => try threads_in_dir(mut s, from) }
     let threads = try { found? } catch { e => fail store_failed(e) }
     for id in threads {
         if fx.turns.active_turn(id) is .Some(_) { fail answered(409u16, "thread_busy", "thread '${id}' is still running") }
     }
-    let holder = fresh_op_id("promote")
-    let why = lease_workspace(fx, holder, canonical_repo(from), .Exclusive, REQUEST_LEASE_WAIT_MS)
-    if !why.is_empty() { fail answered(409u16, "thread_busy", why) }
-    defer release_leases(fx, holder)
     // Agents kept warm for the threads sit in the old directory.
     for id in threads { close_kept_agents(fx, id) }
     let to = claim_free_dir(fx, dir_slug(t.title))?

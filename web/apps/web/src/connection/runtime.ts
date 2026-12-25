@@ -14,6 +14,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Atom from "effect/reactivity/Atom";
 
+import { handlePrimaryAuthRejected } from "../environments/primary/auth";
 import { readPrimaryBearerToken } from "../environments/primary/accessKey";
 import { isLocalEnvironmentDisabled } from "../localEnvironment";
 
@@ -82,6 +83,7 @@ const layerProvidedClientConnection = layerClientState.pipe(
       primaryTransport: makeFalqTransport({
         bearerToken: Effect.promise(readPrimaryBearerToken).pipe(Effect.map(Option.fromNullishOr)),
         webSocket: openFalqSocket,
+        onAuthRejected: handlePrimaryAuthRejected,
       }),
     }),
   ),

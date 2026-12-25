@@ -162,8 +162,10 @@ priv fn link_turn_prs(fx: FalqRuntime, job: agent.TurnJob, answer: str) needs { 
         if named.is_empty() { return out }
         let known = s.list_thread_prs(job.thread_id) ?? return out
         let .Some(row) = s.get_thread(job.thread_id) ?? .None else { return out }
+        let projects = s.list_projects() ?? []
         for p in named {
             if out.len() >= TURN_PR_LINKS { break }
+            if !is_trusted_pr_host(fx, p.host, projects.view_of()) { continue }
             // Keeps how and when it was linked first.
             if is_linked(known, p) { continue }
             let link = store.ThreadPrLink {

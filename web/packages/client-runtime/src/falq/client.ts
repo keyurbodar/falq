@@ -203,7 +203,11 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
 
   /** Many Falq endpoints answer 200 with `ok: false` and a reason. */
   const accepted = <
-    S extends Schema.ConstraintDecoder<{ readonly ok: boolean; readonly error: string }>,
+    S extends Schema.ConstraintDecoder<{
+      readonly ok: boolean;
+      readonly error: string;
+      readonly reason?: string;
+    }>,
   >(
     schema: S,
     path: string,
@@ -219,6 +223,9 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
                 status: 200,
                 code: "rejected",
                 message: reply.error === "" ? "Falq rejected the request." : reply.error,
+                ...(typeof reply.reason === "string" && reply.reason !== ""
+                  ? { reason: reply.reason }
+                  : {}),
               }),
             ),
       ),

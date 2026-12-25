@@ -191,13 +191,16 @@ priv fn process_group_of(pid: u64) -> Option<u64> needs { std.sys.Fs } {
 
 /// Whether ending the group `pgrp` would also end falq, the shell of a terminal, or an agent.
 priv fn is_shared_group(fx: FalqRuntime, terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>, pgrp: u64) -> bool needs { std.sys.Fs, std.sys.Process } {
-    if pgrp <= 1u64 || process_group_of(std.sys.Process.pid().to_u64()) == .Some(pgrp) { return true }
+    if pgrp <= 1u64 { return true }
+    // Fail closed if our own process group cannot be read.
+    let .Some(own_pgrp) = process_group_of(std.sys.Process.pid().to_u64()) else { return true }
+    if own_pgrp == pgrp { return true }
     for (pid, _) in terminal_pids(terms) {
         if pid == pgrp || process_group_of(pid) == .Some(pgrp) { return true }
     }
     for p in fx.processes.list_all() {
-        // A command of a turn may be the server itself, but an agent is more than what it has started.
-        let is_agent = p.turn_id.starts_with("warm:") || p.label.starts_with("harness:")
+        // A bash tool call of a turn may be the server itself; every warm or one-shot agent/harness is protected.
+        let is_agent = p.turn_id.starts_with("warm:") || p.label != "bash"
         if is_agent && (p.pgid.to_u64() == pgrp || p.pid.to_u64() == pgrp || process_group_of(p.pid.to_u64()) == .Some(pgrp)) { return true }
     }
     false

@@ -213,6 +213,13 @@ test "a server is ended only when it listens there, and never along with falq or
         assert end_local_server(fx, f.terms, StopServerRequest { pid: 1u64, port: 1u16 }) == StopServerReply { ok: false, reason: "not-found" }
         let own = process_group_of(std.sys.Process.pid().to_u64()) ?? 0u64
         assert own > 0u64 && is_shared_group(fx, f.terms, own) && is_shared_group(fx, f.terms, 1u64) && is_shared_group(fx, f.terms, 0u64)
+        // One-shot agents tracked as "claude" are protected, while a "bash" command group may be stopped.
+        fx.processes.register(424242u32, "turn-1", "claude", 1i64, 424242u32)
+        fx.processes.register(424243u32, "turn-2", "bash", 1i64, 424243u32)
+        assert is_shared_group(fx, f.terms, 424242u64)
+        assert !is_shared_group(fx, f.terms, 424243u64)
+        fx.processes.unregister(424242u32)
+        fx.processes.unregister(424243u32)
         assert recent_servers(fx, f.terms).scanned_at_ms > 0i64
     }
 }
@@ -247,6 +254,15 @@ test "a thread without a project works in a folder of its own, which goes with i
             assert row == "${root}/one" && std.sys.Fs.stat("${root}/one")?.kind == .Dir && lineage_of(fx, "one").worktree_path == "${root}/one"
             std.sys.write_text("${root}/one/note.txt", "kept")?
             std.sys.write_text("${root}/two/note.txt", "dropped")?
+            // Deleting a thread with a trailing slash or a remote machine_id pointing at another thread's scratch folder must NOT delete it.
+            assert srv.call(ask_post("/api/v1/threads", std.json.encode(store.ThreadRow { id: "slash", title: "slash", cwd: "${root}/one/", model: "", harness: "adk", machine_id: "local", interaction_mode: "default", runtime_mode: "auto", status: "idle", brief: "", provider_session_ids_json: "{}", created_at: 1i64, updated_at: 1i64 }))).status == 200u16
+            assert srv.call(ask_post("/api/v1/threads", std.json.encode(store.ThreadRow { id: "remote-x", title: "remote", cwd: "${root}/one", model: "", harness: "adk", machine_id: "node-9", interaction_mode: "default", runtime_mode: "auto", status: "idle", brief: "", provider_session_ids_json: "{}", created_at: 1i64, updated_at: 1i64 }))).status == 200u16
+            assert srv.call(http.TestReq.delete("/api/v1/threads/slash").bearer(EDGE_KEY)).status == 200u16
+            assert srv.call(http.TestReq.delete("/api/v1/threads/remote-x").bearer(EDGE_KEY)).status == 200u16
+            assert std.sys.Fs.exists("${root}/one/note.txt")?
+            // Untrusted PR hosts are rejected at pr_target (SSRF guard).
+            let untrusted = srv.call(ask_post("/api/v1/pull-requests/summary", "{\"host\":\"127.0.0.1:8080\",\"repository\":\"o/r\",\"number\":1}")).json<OkReply>()?
+            assert !untrusted.ok && untrusted.error.contains("trusted")
             assert srv.call(http.TestReq.delete("/api/v1/threads/two").bearer(EDGE_KEY)).status == 200u16
             assert !std.sys.Fs.exists("${root}/two")? && std.sys.Fs.exists("${root}/one/note.txt")? && std.sys.Fs.exists(root)?
 

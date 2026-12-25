@@ -157,7 +157,7 @@ test "a session's label is the title its program set last, even one split across
 
 test "process names with spaces and parentheses do not shift the stat fields" {
     let stat = parse_proc_stat("42 (a) b (c) S 7 42 40 34816 99 4194304 1 2")
-    assert stat == .Some(ProcStat { comm: "a) b (c", ppid: 7u64, pgrp: 42u64, tpgid: 99i64 })
+    assert stat == .Some(ProcStat { comm: "a) b (c", ppid: 7u64, pgrp: 42u64, session: 40u64, tpgid: 99i64 })
     assert parse_proc_stat("42 (x) S 1 42 42 0 -1 0") is .Some(d) && d.tpgid == -1i64
     for bad in ["", "42 (x", "42 x) (", "42 (x) S 1", "42 (x) S a b c d e"] {
         assert parse_proc_stat(bad) == .None

@@ -76,7 +76,7 @@ export interface FalqGitRichPayload {
   readonly files_digest: string;
   readonly files: ReadonlyArray<FalqGitFileChange>;
   readonly branch_changes?: FalqGitBranchChanges | null | undefined;
-  readonly refs_revision: number;
+  readonly refs_revision: number | string;
   readonly pr?: FalqGitPr | null | undefined;
 }
 
@@ -100,7 +100,7 @@ export function hasRichGitFields(
     data.files_digest !== "" ||
     data.files.length > 0 ||
     data.provider_kind !== "" ||
-    data.refs_revision > 0 ||
+    parseRefsRevision(data.refs_revision) > 0 ||
     data.detached ||
     data.is_default_ref ||
     data.has_primary_remote ||
@@ -193,9 +193,36 @@ export function falqVcsStatusFromRich(
       behindCount: data.behind,
       ...(data.ahead_of_default > 0 ? { aheadOfDefaultCount: data.ahead_of_default } : {}),
       pr,
-      ...(data.refs_revision > 0 ? { refsRevision: data.refs_revision } : {}),
+      ...(() => {
+        const rev = parseRefsRevision(data.refs_revision);
+        return rev > 0 ? { refsRevision: rev } : {};
+      })(),
     },
   };
+}
+
+function parseRefsRevision(raw: number | string | undefined): number {
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0;
+  }
+  if (typeof raw !== "string") return 0;
+  const trimmed = raw.trim();
+  if (trimmed === "") return 0;
+  if (/^\d+$/.test(trimmed)) {
+    try {
+      // Mask to 53-bit safe positive integer so any 64-bit hash stays an exact NonNegativeInt.
+      const n = Number(BigInt(trimmed) & 0x1fffffffffffffn);
+      return n > 0 ? n : 1;
+    } catch {
+      // Fall through to FNV-1a below.
+    }
+  }
+  let h = 0x811c9dc5;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    h ^= trimmed.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h > 0 ? h : 1;
 }
 
 export const readFalqVcsStatus = Effect.fnUntraced(function* (

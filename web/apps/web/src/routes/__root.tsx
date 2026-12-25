@@ -43,7 +43,10 @@ import {
 } from "@t3tools/client-runtime/state/project-grouping";
 import { useUiStateStore } from "../uiStateStore";
 import { configureClientTracing } from "../observability/clientTracing";
-import { resolveInitialServerAuthGateState } from "../environments/primary";
+import {
+  onPrimaryAuthRejected,
+  resolveInitialServerAuthGateState,
+} from "../environments/primary";
 import { useHostedPromptLinkLanding } from "../components/promptLinks/HostedPromptLinkLanding";
 import { isHostedStaticApp } from "../hostedPairing";
 import { isLocalEnvironmentDisabled } from "../localEnvironment";
@@ -132,6 +135,14 @@ function RootRouteView() {
 
 function RootRouteBranch() {
   const { authGateState } = Route.useRouteContext();
+  const router = useRouter();
+  useEffect(
+    () =>
+      onPrimaryAuthRejected(() => {
+        void router.invalidate();
+      }),
+    [router],
+  );
   const primaryEnvironmentAuthenticated = authGateState.status === "authenticated";
   const hostedPromptLinkLanding = useHostedPromptLinkLanding(
     authGateState.status === "hosted-static",

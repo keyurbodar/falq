@@ -18,7 +18,12 @@ import {
   stripPairingTokenFromUrl as stripPairingTokenUrl,
 } from "@t3tools/shared/remote";
 
-import { readPrimaryBearerToken, readStoredAccessKey, storeAccessKey } from "./accessKey";
+import {
+  clearStoredAccessKey,
+  readPrimaryBearerToken,
+  readStoredAccessKey,
+  storeAccessKey,
+} from "./accessKey";
 import { resolvePrimaryEnvironmentHttpUrl } from "./target";
 import { getMessages, msg } from "gt-react";
 
@@ -92,6 +97,21 @@ type ServerAuthGateState =
 let bootstrapPromise: Promise<ServerAuthGateState> | null = null;
 let resolvedAuthenticatedGateState: ServerAuthGateState | null = null;
 let explicitPairingRequested = false;
+const authRejectedListeners = new Set<() => void>();
+
+/** Subscribe to revoked/rejected bearer-token events from the primary connection. */
+export function onPrimaryAuthRejected(listener: () => void): () => void {
+  authRejectedListeners.add(listener);
+  return () => void authRejectedListeners.delete(listener);
+}
+
+/** Clears cached auth-gate state and any rejected stored key, then notifies the router to re-check sign-in. */
+export function handlePrimaryAuthRejected(): void {
+  resolvedAuthenticatedGateState = null;
+  bootstrapPromise = null;
+  clearStoredAccessKey();
+  for (const listener of authRejectedListeners) listener();
+}
 
 export function peekPairingTokenFromUrl(): string | null {
   return getPairingTokenFromUrl(new URL(window.location.href));
@@ -202,7 +222,7 @@ function isTransientBootstrapError(error: unknown): boolean {
 }
 
 async function bootstrapServerAuth(urlCredential: string | null): Promise<ServerAuthGateState> {
-  if (!urlCredential) {
+  if (!urlCredential && !getDesktopBootstrapCredential()) {
     const storedKey = readStoredAccessKey();
     if (storedKey !== null && storedKey.length > 0) {
       return { status: "authenticated" };
@@ -304,4 +324,5 @@ export function __resetServerAuthBootstrapForTests() {
   bootstrapPromise = null;
   resolvedAuthenticatedGateState = null;
   explicitPairingRequested = false;
+  authRejectedListeners.clear();
 }

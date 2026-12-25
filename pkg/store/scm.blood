@@ -1862,15 +1862,23 @@ pub struct GitBranchCommitsReply {
 }
 
 /// The newest `limit` commits (1..=500, default 50) of the checked-out branch that `base_ref` does not have.
+/// When `base_ref` is empty, compares against the repository's default branch if one exists.
 pub fn git_branch_commits(dir: str, base_ref: str, limit: u64 = 50u64) -> GitBranchCommitsReply needs { std.sys.Fs } {
-    if !is_safe_revision(base_ref) {
+    if !base_ref.is_empty() && !is_safe_revision(base_ref) {
         return GitBranchCommitsReply { ok: false, error: "refusing unsafe revision: '${base_ref}'" }
     }
     let cap = if limit == 0u64 { 50u64 } else { std.num.min(limit, GIT_MAX_LOG) }
     try {
         let repo = git.open(dir)?
+        let target_base = if !base_ref.is_empty() {
+            base_ref.clone()
+        } else {
+            let (_, default_ref) = find_default_branch(repo)
+            if default_ref.is_empty() { return GitBranchCommitsReply { ok: true } }
+            default_ref
+        }
         let objects = git.object.Store.open(repo)?
-        let base = git.rev.rev_parse(repo, mut objects, base_ref)?
+        let base = git.rev.rev_parse(repo, mut objects, target_base)?
         let .Some(head) = git.refs.resolve_head(repo)? else { return GitBranchCommitsReply { ok: true } }
         let fork = git.rev.merge_base(mut objects, head, base)?
         let walk = git.rev.Walk.new(git.rev.WalkOptions { max_count: cap })

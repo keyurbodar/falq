@@ -151,13 +151,12 @@ priv fn run_thread_pr_op(fx: FalqRuntime, id: str, op: str, body: std.json.Value
             match op {
                 "link" => {
                     let source = sent_str(body, "source")
-                    let url = sent_str(body, "url")
                     let _ = s.link_thread_pr(store.ThreadPrLink {
                         thread_id: id.clone(),
                         host: t.host.clone(),
                         repository: repository.clone(),
                         number: t.number,
-                        url: if url.is_empty() { t.as_ref().url() } else { url },
+                        url: t.as_ref().url(),
                         repository_web_url: "https://${t.host}/${repository}",
                         source: if sources.contains(source) { source } else { "manual" },
                         review_target: sent_bool(body, "reviewTarget"),

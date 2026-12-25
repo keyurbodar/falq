@@ -36,12 +36,14 @@ import { projectIdOf } from "./store.ts";
 
 const GITHUB_PROVIDER = SourceControlProviderKind.make("github");
 
-const prOpError = (operation: string) => (error: { readonly message: string }) =>
-  new PullRequestOperationError({
-    operation,
-    detail: error.message.trim() || `Pull request ${operation} failed.`,
-    cause: error,
-  });
+const prOpError =
+  (operation: string) => (error: { readonly message: string; readonly reason?: string }) =>
+    new PullRequestOperationError({
+      operation,
+      detail: error.message.trim() || `Pull request ${operation} failed.`,
+      ...(error.reason === "not-found" ? { reason: "not-found" as const } : {}),
+      cause: error,
+    });
 
 const prStateOf = (state: string): "open" | "closed" | "merged" =>
   state === "merged" ? "merged" : state === "closed" ? "closed" : "open";
@@ -186,7 +188,20 @@ export function pullRequestHandlers(context: {
     [WS_METHODS.pullRequestsFilesViewed]: (input) =>
       client.prFilesViewed(withCwd(input)).pipe(
         Effect.map(({ files, truncated }) => ({
-          files: files as ReadonlyArray<PullRequestFileViewed>,
+          files: files.flatMap((entry): Array<PullRequestFileViewed> => {
+            if (typeof entry !== "object" || entry === null) return [];
+            const item = entry as Record<string, unknown>;
+            const path = typeof item.path === "string" ? item.path : "";
+            if (path === "") return [];
+            const rawState = typeof item.state === "string" ? item.state.toLowerCase() : "";
+            const state: PullRequestFileViewed["state"] =
+              rawState === "viewed"
+                ? "viewed"
+                : rawState === "dismissed"
+                  ? "dismissed"
+                  : "unviewed";
+            return [{ path, state }];
+          }),
           truncated,
         })),
         Effect.mapError(prOpError("filesViewed")),
@@ -424,10 +439,15 @@ export function pullRequestHandlers(context: {
                   typeof item.version === "string" && item.version.trim() !== ""
                     ? Option.some(item.version)
                     : Option.none(),
-                installHint:
-                  typeof item.installHint === "string" && item.installHint.trim() !== ""
-                    ? item.installHint
-                    : "Install GitHub CLI (gh) and run `gh auth login`.",
+                installHint: (() => {
+                  const hint =
+                    typeof item.install_hint === "string" && item.install_hint.trim() !== ""
+                      ? item.install_hint
+                      : typeof item.installHint === "string" && item.installHint.trim() !== ""
+                        ? item.installHint
+                        : "";
+                  return hint !== "" ? hint : "Install GitHub CLI (gh) and run `gh auth login`.";
+                })(),
                 detail:
                   typeof item.detail === "string" && item.detail.trim() !== ""
                     ? Option.some(item.detail)

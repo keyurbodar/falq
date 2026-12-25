@@ -338,6 +338,9 @@ priv fn change_pr(fx: FalqRuntime, t: PrTarget, op: str, body: std.json.Value) -
                 let _ = gh_rest(fx, t.host, "POST", "${issue}/labels", move args)?
             } else {
                 for l in labels {
+                    if l == "." || l == ".." {
+                        fail GhError { reason: "invalid", detail: "'${l}' is not a valid label name" }
+                    }
                     let part = ""
                     std.url.encode_component(mut part, l)
                     let _ = gh_rest(fx, t.host, "DELETE", "${issue}/labels/${part}")?

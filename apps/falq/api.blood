@@ -458,11 +458,17 @@ pub layer FalqApiLive(
     fn upsert_thread(body: store.ThreadRow) -> OkReply {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
-        let own_dir = match claim_scratch_dir(fx, body) {
+        let clean_cwd = if !body.cwd.is_empty() && (body.machine_id.is_empty() || body.machine_id == "local") {
+            std.path.normalize(body.cwd)
+        } else {
+            body.cwd.clone()
+        }
+        let normalized = store.ThreadRow { cwd: clean_cwd, ..body.clone() }
+        let own_dir = match claim_scratch_dir(fx, normalized) {
             .Ok(dir) => dir
             .Err(why) => return OkReply { ok: false, error: why }
         }
-        let asked = if own_dir.is_empty() { body.clone() } else { store.ThreadRow { cwd: own_dir.clone(), ..body.clone() } }
+        let asked = if own_dir.is_empty() { normalized } else { store.ThreadRow { cwd: own_dir.clone(), ..normalized } }
         // Published before the store is free again, so events come in the order of the writes.
         ok_reply(std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db_ref) { mut s =>
             let done = try save_thread_in(mut s, asked, own_dir)
@@ -494,7 +500,9 @@ pub layer FalqApiLive(
         defer FalqRuntime.close(move fx)
         let _ = abort_thread(fx, id)
         drop_thread_checkpoints(fx, id)
-        let cwd = if load_thread(fx, id) is .Some(t) { t.cwd.clone() } else { "" }
+        let prev = load_thread(fx, id)
+        let cwd = if prev is .Some(t) { t.cwd.clone() } else { "" }
+        let machine_id = if prev is .Some(t) { t.machine_id.clone() } else { "" }
         let deleted = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db_ref) { mut s =>
             let done = try s.delete_thread(id)
             if done.is_ok() {
@@ -503,7 +511,7 @@ pub layer FalqApiLive(
             done
         }
         close_kept_agents(fx, id)
-        if deleted.is_ok() { drop_scratch_dir(fx, cwd) }
+        if deleted.is_ok() { drop_scratch_dir(fx, cwd, machine_id) }
         ok_reply(deleted)
     }
 

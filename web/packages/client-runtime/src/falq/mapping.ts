@@ -645,6 +645,18 @@ const VALID_PR_SOURCES = new Set<ThreadPullRequestLinkSource>([
   "stack-dismissed",
 ]);
 
+function parseOptionalJson(obj: unknown, rawJson: string | undefined): unknown {
+  if (obj != null) return obj;
+  if (typeof rawJson !== "string") return null;
+  const trimmed = rawJson.trim();
+  if (trimmed === "") return null;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+}
+
 export function falqThreadPrLink(link: FalqThreadPrLink): ThreadPullRequestLink | null {
   const repository = link.repository.trim();
   const url = link.url.trim();
@@ -659,6 +671,10 @@ export function falqThreadPrLink(link: FalqThreadPrLink): ThreadPullRequestLink 
     link.linked_at.trim() !== ""
       ? link.linked_at.trim()
       : iso(link.linked_at_ms > 0 ? link.linked_at_ms : Date.now());
+  const snapshot = parseOptionalJson(link.snapshot, link.snapshot_json);
+  const stack = parseOptionalJson(link.stack, link.stack_json);
+  const watch = parseOptionalJson(link.watch, link.watch_json);
+  const endedWatch = parseOptionalJson(link.ended_watch, link.ended_watch_json);
   return {
     host,
     repository,
@@ -670,10 +686,10 @@ export function falqThreadPrLink(link: FalqThreadPrLink): ThreadPullRequestLink 
     source,
     ...(link.review_target ? { reviewTarget: true } : {}),
     linkedAt,
-    snapshot: (link.snapshot ?? null) as ThreadPullRequestSnapshot | null,
-    stack: (link.stack ?? null) as ThreadPullRequestStack | null,
-    ...(link.watch != null ? { watch: link.watch as ThreadPullRequestWatch } : {}),
-    ...(link.ended_watch != null ? { endedWatch: link.ended_watch as ThreadPullRequestWatch } : {}),
+    snapshot: (snapshot ?? null) as ThreadPullRequestSnapshot | null,
+    stack: (stack ?? null) as ThreadPullRequestStack | null,
+    ...(watch != null ? { watch: watch as ThreadPullRequestWatch } : {}),
+    ...(endedWatch != null ? { endedWatch: endedWatch as ThreadPullRequestWatch } : {}),
   };
 }
 

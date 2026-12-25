@@ -1,4 +1,6 @@
 export {
+  handlePrimaryAuthRejected,
+  onPrimaryAuthRejected,
   peekPairingTokenFromUrl,
   PrimaryEnvironmentPairingCredentialRejectedError,
   PrimaryEnvironmentRequestError,

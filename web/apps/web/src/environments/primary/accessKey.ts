@@ -28,6 +28,15 @@ export function storeAccessKey(key: string): void {
   for (const listener of keyListeners) listener();
 }
 
+export function clearStoredAccessKey(): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.removeItem(ACCESS_KEY_STORAGE_KEY);
+  } catch {
+    // Storage may be unavailable in restricted contexts.
+  }
+}
+
 /** The key this app sends to the Falq server it is served from, or null when it has none. */
 export async function readPrimaryBearerToken(): Promise<string | null> {
   return (await readDesktopPrimaryBearerToken()) ?? readStoredAccessKey();

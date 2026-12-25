@@ -137,6 +137,10 @@ export const FalqThreadPrLink = Schema.Struct({
   stack: Schema.optionalKey(Schema.NullOr(Schema.Unknown)),
   watch: Schema.optionalKey(Schema.NullOr(Schema.Unknown)),
   ended_watch: Schema.optionalKey(Schema.NullOr(Schema.Unknown)),
+  snapshot_json: Schema.optionalKey(Schema.String),
+  stack_json: Schema.optionalKey(Schema.String),
+  watch_json: Schema.optionalKey(Schema.String),
+  ended_watch_json: Schema.optionalKey(Schema.String),
 });
 export type FalqThreadPrLink = typeof FalqThreadPrLink.Type;
 
@@ -433,7 +437,7 @@ export const FalqBtwTopics = Schema.Struct({
   ),
 });
 
-export const FalqOk = Schema.Struct({ ok: Schema.Boolean, error: text() });
+export const FalqOk = Schema.Struct({ ok: Schema.Boolean, error: text(), reason: text() });
 
 export const FalqSendReply = Schema.Struct({
   ok: Schema.Boolean,
@@ -665,7 +669,9 @@ const FalqGitRichFields = {
   files_digest: text(),
   files: list(FalqGitFileChange),
   branch_changes: Schema.optionalKey(Schema.NullOr(FalqGitBranchChanges)),
-  refs_revision: int(),
+  refs_revision: Schema.Union([Schema.Number, Schema.String]).pipe(
+    Schema.withDecodingDefault(Effect.succeed(0 as number | string)),
+  ),
   pr: Schema.optionalKey(Schema.NullOr(FalqGitPr)),
 } as const;
 
@@ -736,6 +742,7 @@ const FalqResolvedPrInfo = Schema.Struct({
 export const FalqGitPrResolveReply = Schema.Struct({
   ok: Schema.Boolean,
   error: text(),
+  reason: text(),
   pull_request: Schema.optionalKey(Schema.NullOr(FalqResolvedPrInfo)),
 });
 export type FalqGitPrResolveReply = typeof FalqGitPrResolveReply.Type;
@@ -743,6 +750,7 @@ export type FalqGitPrResolveReply = typeof FalqGitPrResolveReply.Type;
 export const FalqGitPrPrepareThreadReply = Schema.Struct({
   ok: Schema.Boolean,
   error: text(),
+  reason: text(),
   branch: text(),
   worktree_path: text(),
   pull_request: Schema.optionalKey(Schema.NullOr(FalqResolvedPrInfo)),
@@ -752,6 +760,7 @@ export type FalqGitPrPrepareThreadReply = typeof FalqGitPrPrepareThreadReply.Typ
 export const FalqThreadPrLinksReply = Schema.Struct({
   ok: Schema.Boolean,
   error: text(),
+  reason: text(),
   links: list(FalqThreadPrLink),
 });
 export type FalqThreadPrLinksReply = typeof FalqThreadPrLinksReply.Type;
@@ -759,64 +768,76 @@ export type FalqThreadPrLinksReply = typeof FalqThreadPrLinksReply.Type;
 export const FalqPrSummaryReply = Schema.Struct({
   ok: Schema.Boolean,
   error: text(),
+  reason: text(),
   summary: Schema.optionalKey(Schema.NullOr(Schema.Unknown)),
 });
 export const FalqPrDetailReply = Schema.Struct({
   ok: Schema.Boolean,
   error: text(),
+  reason: text(),
   detail: Schema.optionalKey(Schema.NullOr(Schema.Unknown)),
 });
 export const FalqPrPreviewReply = Schema.Struct({
   ok: Schema.Boolean,
   error: text(),
+  reason: text(),
   preview: Schema.optionalKey(Schema.NullOr(Schema.Unknown)),
 });
 export const FalqPrChecksReply = Schema.Struct({
   ok: Schema.Boolean,
   error: text(),
+  reason: text(),
   checks: Schema.optionalKey(Schema.NullOr(Schema.Unknown)),
 });
 export const FalqPrActivityReply = Schema.Struct({
   ok: Schema.Boolean,
   error: text(),
+  reason: text(),
   activity: Schema.optionalKey(Schema.NullOr(Schema.Unknown)),
 });
 export const FalqPrThreadCommentsReply = Schema.Struct({
   ok: Schema.Boolean,
   error: text(),
+  reason: text(),
   result: Schema.optionalKey(Schema.NullOr(Schema.Unknown)),
 });
 export const FalqPrDiffFileContentsReply = Schema.Struct({
   ok: Schema.Boolean,
   error: text(),
+  reason: text(),
   old_contents: text(),
   new_contents: text(),
 });
 export const FalqPrFilesViewedReply = Schema.Struct({
   ok: Schema.Boolean,
   error: text(),
+  reason: text(),
   files: list(Schema.Unknown),
   truncated: flag(),
 });
 export const FalqPrChangeBreakdownReply = Schema.Struct({
   ok: Schema.Boolean,
   error: text(),
+  reason: text(),
   breakdown: Schema.optionalKey(Schema.NullOr(Schema.Unknown)),
 });
 export const FalqPrCandidatesReply = Schema.Struct({
   ok: Schema.Boolean,
   error: text(),
+  reason: text(),
   candidates: list(Schema.Unknown),
   truncated: flag(),
 });
 export const FalqPrLinkedThreadsReply = Schema.Struct({
   ok: Schema.Boolean,
   error: text(),
+  reason: text(),
   thread_ids: list(Schema.String),
 });
 export const FalqSourceControlDiscoverReply = Schema.Struct({
   ok: Schema.Boolean,
   error: text(),
+  reason: text(),
   providers: list(Schema.Unknown),
 });
 

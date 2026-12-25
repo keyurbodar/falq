@@ -26,6 +26,9 @@ import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
 import type { RpcSession } from "../rpc/session.ts";
+import { falqVcsStatusFromRich } from "./git.ts";
+import { falqThreadPrLink } from "./mapping.ts";
+import { FalqGitStatus, FalqThreadPrLink } from "./wire.ts";
 import {
   FalqTestServer,
   projectRow,
@@ -1222,5 +1225,52 @@ describe("visited completion survives LRU model eviction", () => {
     // Evicting the loaded model falls back to #activity; Done must stay cleared.
     store.dropModel("t1");
     expect(isUnread(shell("t1"))).toBe(false);
+  });
+});
+
+describe("Wave 13 Blood<->TS wire parity fixes", () => {
+  it("decodes string refs_revision in FalqGitStatus and vcs_status_changed to NonNegativeInt", () => {
+    const raw = {
+      ok: true,
+      cwd: "/repo",
+      repo_root: "/repo",
+      branch: "f",
+      head_oid: "abc123",
+      refs_revision: "1844674407370955161",
+    };
+    const decoded = Schema.decodeUnknownSync(FalqGitStatus)(raw);
+    const vcs = falqVcsStatusFromRich(decoded, decoded.summary);
+    expect(typeof vcs.remote?.refsRevision).toBe("number");
+    expect(vcs.remote?.refsRevision).toBeGreaterThan(0);
+
+    const wsEvent = decodeFalqEvent("vcs_status_changed", {
+      project_id: "p1",
+      cwd: "/repo",
+      branch: "f",
+      refs_revision: "987654321012345",
+    });
+    expect(wsEvent?.event).toBe("vcs_status_changed");
+  });
+
+  it("parses Blood ThreadPrLink *_json fields into snapshot, stack, watch, and endedWatch", () => {
+    const raw = Schema.decodeUnknownSync(FalqThreadPrLink)({
+      thread_id: "t1",
+      host: "github.com",
+      repository: "owner/repo",
+      number: 7,
+      url: "https://github.com/owner/repo/pull/7",
+      repository_web_url: "https://github.com/owner/repo",
+      source: "agent",
+      linked_at_ms: 1_700_000_000_000,
+      snapshot_json: JSON.stringify({ title: "Fix wire", state: "open", isDraft: false }),
+      stack_json: JSON.stringify({ rootNumber: 7 }),
+      watch_json: JSON.stringify({ startedAt: "2026-01-01T00:00:00Z", until: "merged" }),
+      ended_watch_json: "",
+    });
+    const link = falqThreadPrLink(raw);
+    expect(link?.snapshot).toMatchObject({ title: "Fix wire", state: "open" });
+    expect(link?.stack).toMatchObject({ rootNumber: 7 });
+    expect(link?.watch).toMatchObject({ until: "merged" });
+    expect(link?.endedWatch).toBeUndefined();
   });
 });

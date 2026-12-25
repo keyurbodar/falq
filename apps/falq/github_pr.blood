@@ -171,12 +171,57 @@ priv fn is_host_name(host: str) -> bool {
     !host.is_empty() && !host.starts_with("-") && !host.starts_with(".") && !bytes.any({ b => !(b >= 'a' && b <= 'z') && !(b >= 'A' && b <= 'Z') && !(b >= '0' && b <= '9') && b != '.' && b != '-' && b != ':' })
 }
 
-/// Whether `repository` is `owner/name` in the letters GitHub allows.
+/// Whether `repository` is `owner/name` in the letters GitHub allows, rejecting `.` / `..` path traversal segments.
 priv fn is_repository_name(repository: str) -> bool {
     let (owner, name) = repo_parts(repository)
     let bytes: [u8] = repository
-    !owner.is_empty() && !name.is_empty() && !name.contains("/") && !owner.starts_with("-") && name != "." && name != ".."
+    !owner.is_empty() && !name.is_empty() && !name.contains("/") && !owner.starts_with("-") && owner != "." && owner != ".." && name != "." && name != ".."
         && !bytes.any({ b => !(b >= 'a' && b <= 'z') && !(b >= 'A' && b <= 'Z') && !(b >= '0' && b <= '9') && b != '.' && b != '-' && b != '_' && b != '/' })
+}
+
+/// Hosts that `gh` is signed into on this machine, parsed from `$GH_CONFIG_DIR/hosts.yml` or `~/.config/gh/hosts.yml`.
+priv fn gh_authenticated_hosts(base_env: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let gh_dir = ""
+    let home = ""
+    for kv in base_env {
+        if kv.starts_with("GH_CONFIG_DIR=") { gh_dir = kv[14u64..kv.len()].clone() }
+        if kv.starts_with("HOME=") { home = kv[5u64..kv.len()].clone() }
+    }
+    let path = if !gh_dir.is_empty() {
+        std.path.join(gh_dir, "hosts.yml")
+    } else if !home.is_empty() {
+        std.path.join(std.path.join(std.path.join(home, ".config"), "gh"), "hosts.yml")
+    } else {
+        return []
+    }
+    let text = std.sys.Fs.read_text(path) ?? return []
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        let trimmed = line.trim_end()
+        if trimmed.is_empty() || trimmed.starts_with(" ") || trimmed.starts_with("\t") || trimmed.starts_with("#") || !trimmed.ends_with(":") {
+            continue
+        }
+        let host = trimmed[0u64..trimmed.len() - 1u64].trim().lower()
+        if !host.is_empty() && is_host_name(host) && !out.contains(host) {
+            out.push(host)
+        }
+    }
+    out
+}
+
+/// Whether `host` is trusted for GitHub PR operations: `github.com`, any registered local project's remote host,
+/// or a host that `gh` is already signed into. Blocks prompt-injected / SSRF hosts.
+priv fn is_trusted_pr_host(fx: FalqRuntime, host: str, projects: [store.ProjectRow]) -> bool needs { std.sys.Fs } {
+    let h = host.trim().lower()
+    if !is_host_name(h) { return false }
+    if h == "github.com" { return true }
+    for p in projects {
+        if !is_local(p) { continue }
+        if store.git_repo_identity(p.cwd) is .Some(id) && id.host.lower() == h {
+            return true
+        }
+    }
+    gh_authenticated_hosts(fx.base_child_env.view_of()).contains(h)
 }
 
 /// The member `key` of what a client sent, also in the spelling of this server: `projectId` or `project_id`.
@@ -235,7 +280,9 @@ priv fn pr_target(fx: FalqRuntime, body: std.json.Value) -> PrTarget needs { std
         break
     }
     if t.host.is_empty() { t.host = "github.com" }
-    if !is_host_name(t.host) { fail GhError { reason: "invalid", detail: "'${t.host}' is not a host" } }
+    if !is_trusted_pr_host(fx, t.host, projects.view_of()) {
+        fail GhError { reason: "invalid", detail: "'${t.host}' is not a trusted GitHub host" }
+    }
     t
 }
 
@@ -546,6 +593,9 @@ priv fn read_pr_diff(fx: FalqRuntime, t: PrTarget, commit: str, cursor: str, pat
 priv fn file_at(fx: FalqRuntime, t: PrTarget, revision: str, path: str) -> str needs { std.sys.Process } fails { GhError } {
     let url = ""
     for part in path.split("/") {
+        if part == "." || part == ".." {
+            fail GhError { reason: "invalid", detail: "'${path}' has an invalid path segment" }
+        }
         url.push("/")
         std.url.encode_component(mut url, part)
     }

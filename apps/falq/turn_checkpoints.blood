@@ -88,16 +88,26 @@ priv fn await_ended_checkpoints(fx: FalqRuntime, job: agent.TurnJob) needs { std
 /// worktree stays in use by something the turn may not overlap; a checkpoint that cannot be taken leaves the turn with
 /// the per-file ones. A resumed turn keeps the baseline of its first run.
 priv fn begin_turn_checkpoint(fx: FalqRuntime, job: agent.TurnJob, cwd: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { agent.LlmError } {
-    let .Some(root) = worktree_root(fx, cwd) else { return }
-    await_ended_checkpoints(fx, job)
+    let git_root = worktree_root(fx, cwd)
+    let lease_root = if git_root is .Some(r) {
+        r
+    } else if !cwd.is_empty() && (std.sys.Fs.exists(cwd) ?? false) {
+        canonical_repo(cwd)
+    } else {
+        return
+    }
+    if git_root is .Some(_) {
+        await_ended_checkpoints(fx, job)
+    }
     let starting = "start:${job.turn_id}"
-    let why = lease_workspace(fx, starting, root, .TurnStart, TURN_LEASE_WAIT_MS, job.thread_id)
+    let why = lease_workspace(fx, starting, lease_root, .TurnStart, TURN_LEASE_WAIT_MS, job.thread_id)
     if !why.is_empty() {
         fail agent.LlmError { status: 0u64, message: why }
     }
     defer release_leases(fx, starting)
     // Nothing exclusive can be in between, since that would conflict with the lease held above.
-    let _ = lease_workspace(fx, running_holder(job.turn_id), root, .Terminal)
+    let _ = lease_workspace(fx, running_holder(job.turn_id), lease_root, .Terminal)
+    let .Some(root) = git_root else { return }
     if own_filters_refusal(fx, root) is .Some(_) {
         return
     }

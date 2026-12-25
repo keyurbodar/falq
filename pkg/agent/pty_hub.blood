@@ -326,7 +326,9 @@ priv fn is_interpreter(program: str) -> bool {
 /// prompt. A background job counts only when no other program is in the foreground. Linux only.
 pub fn inspect_pty_foreground(shell_pid: u64) -> (bool, str) needs { std.sys.Fs } {
     let .Some(stat) = read_proc_stat(shell_pid) else { return (false, "") }
-    if stat.tpgid > 0i64 && stat.tpgid != stat.pgrp.to_i64() {
+    // Only trust `tpgid` when `shell_pid` is the session leader of its own terminal; otherwise a non-PTY
+    // process with `own_group: true` inherits its parent's controlling terminal `tpgid`.
+    if stat.tpgid > 0i64 && stat.tpgid != stat.pgrp.to_i64() && stat.session == stat.pgrp {
         return (true, process_label(stat.tpgid.to_u64(), ""))
     }
     let children = (std.sys.Fs.read_text("/proc/${shell_pid}/task/${shell_pid}/children") ?? "").trim()
@@ -343,6 +345,7 @@ priv struct ProcStat {
     pub comm: str
     pub ppid: u64
     pub pgrp: u64
+    pub session: u64 = 0u64
     /// The foreground process group of its terminal, or -1 without one.
     pub tpgid: i64
 }
@@ -370,6 +373,7 @@ priv fn parse_proc_stat(text: str) -> Option<ProcStat> {
         comm: text[open + 1u64..close].clone(),
         ppid: std.num.parse_u64(fields[1]) ?? return .None,
         pgrp: std.num.parse_u64(fields[2]) ?? return .None,
+        session: std.num.parse_u64(fields[3]) ?? return .None,
         tpgid: std.num.parse_i64(fields[5]) ?? return .None,
     })
 }

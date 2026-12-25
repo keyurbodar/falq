@@ -1,12 +1,17 @@
 // oxlint-disable effecttsgo/global-timers, effecttsgo/global-date -- Plain promise code driving JSZip, outside an Effect runtime.
 import type JSZipType from "jszip";
-// Use JSZip's browser bundle so neutral-platform bundlers (Nitro/Rolldown) skip Node readable-stream.
-// @ts-expect-error -- jszip does not ship declaration files for its dist subpath
-import JSZipBrowser from "jszip/dist/jszip.min.js";
 import { checkZipDirectory, type ZipDirectoryEntry } from "./zipDirectory.ts";
 import { ZipError } from "./zipError.ts";
 
-const JSZip = JSZipBrowser as typeof JSZipType;
+let jszipPromise: Promise<typeof JSZipType> | null = null;
+function loadJSZip(): Promise<typeof JSZipType> {
+  // Use JSZip's browser bundle lazily so valid ZIPs handled by native DecompressionStream never download it.
+  jszipPromise ??= import(
+    // @ts-expect-error -- jszip does not ship declaration files for its dist subpath
+    "jszip/dist/jszip.min.js"
+  ).then((mod) => (mod.default ?? mod) as typeof JSZipType);
+  return jszipPromise;
+}
 
 const CP437_HIGH_BYTES =
   "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒ" +
@@ -343,6 +348,7 @@ export async function boundedZip(
     if (nativeFiles !== null) return nativeFiles;
     signal?.throwIfAborted();
   }
+  const JSZip = await loadJSZip();
   const zip = await JSZip.loadAsync(bytes, { decodeFileName });
   signal?.throwIfAborted();
   const entries = Object.values(zip.files);

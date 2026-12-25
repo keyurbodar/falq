@@ -498,16 +498,19 @@ priv fn handle_auth_session_create(
     let now_ns = std.sys.Clock.wall().ns
     let now_sec = now_ns / 1000000000i64
     let now_ms = now_ns / 1000000i64
-    if !access_key.is_empty() {
+    let ttl_secs = if access_key.is_empty() {
+        SESSION_TTL_SECS
+    } else {
         let tok = request_token(req)
-        if !token_authorizes(tok, access_key, jwt_secret, now_sec) {
+        let .Some(secs) = token_session_ttl_secs(tok, access_key, jwt_secret, now_sec) else {
             return http.Response.error_json(401u16, "unauthorized", "valid bearer token required to create browser session")
         }
+        secs
     }
-    let .Some(token) = fx.sessions.open_session(now_ms) else {
+    let .Some(token) = fx.sessions.open_session(now_ms, ttl_secs * 1000i64) else {
         return http.Response.error_json(500u16, "session_error", "failed to create browser session")
     }
-    let cookie = session_cookie(token, SESSION_TTL_SECS, is_over_tls(req, serves_tls(ext_host)))
+    let cookie = session_cookie(token, ttl_secs, is_over_tls(req, serves_tls(ext_host)))
     http.Response.json(200u16, OkReply { ok: true }).with_added_header("Set-Cookie", cookie)
 }
 
@@ -517,7 +520,11 @@ priv fn handle_auth_session_delete(
     ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
     req: http.Request,
 ) -> http.Response needs { std.sys.Fs } {
-    if request_cookie(req, SESSION_COOKIE_NAME) is .Some(token) { fx.sessions.revoke(token) }
+    if request_cookie(req, SESSION_COOKIE_NAME) is .Some(token) {
+        if !fx.sessions.revoke(token) {
+            return http.Response.error_json(500u16, "session_error", "failed to revoke browser session")
+        }
+    }
     http.Response.json(200u16, OkReply { ok: true })
         .with_added_header("Set-Cookie", session_cookie("", 0i64, is_over_tls(req, serves_tls(ext_host))))
 }

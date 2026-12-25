@@ -579,7 +579,7 @@ pub fn force_stop_thread(fx: FalqRuntime, thread_id: str) -> bool needs { std.sy
         // The worker may take long to get there, and says nothing of its own then. Under the lock it looks with, so that
         // one of the two speaks: a cancelled turn that has left its thread is about to be settled.
         std.sync.Shared.with_mutex<Set<str>, ()>(fx.told_ends) { mut told =>
-            if fx.turns.is_cancelled(thread_id) && told.insert(turn_id.clone()) {
+            if fx.turns.is_cancelled(thread_id) && fx.turns.running_turn(thread_id) == .Some(turn_id.clone()) && told.insert(turn_id.clone()) {
                 publish_thread_event(fx, thread_id, "turn_settled", std.json.encode(TurnSettledWire { turn_id: turn_id, phase: "cancelled", thread_id: thread_id.clone(), completed_at: wall_ms() }))
             }
         }

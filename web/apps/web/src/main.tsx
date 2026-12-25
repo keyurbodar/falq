@@ -11,6 +11,7 @@ import { AppRoot } from "./AppRoot";
 import { isElectron } from "./env";
 import { isLocaleReady, whenLocaleReady } from "./i18n/runtime";
 import { chunkLoadState } from "./lib/chunkReloadGuard";
+import { whenInitialExtensionSyncSettled } from "./plugins/hostShell";
 
 const stopTrackingKeyboardLayout = trackKeyboardLayout();
 import.meta.hot?.dispose(stopTrackingKeyboardLayout);
@@ -29,7 +30,7 @@ function renderApp(): void {
   );
 }
 
-export const startup = initialRouteLoad
+export const startup = Promise.all([initialRouteLoad, whenInitialExtensionSyncSettled(120)])
   // Only wait for async translation catalogs when a non-default locale is loading.
   .then(() => (isLocaleReady() ? undefined : whenLocaleReady()))
   .then(renderApp)

@@ -468,6 +468,7 @@ export default defineConfig(({ command, mode }) => {
         input: ["index.html", "epub-preview.html"],
         output: {
           codeSplitting: {
+            minSize: 20_000,
             groups: [
               {
                 name: "vendor-react",

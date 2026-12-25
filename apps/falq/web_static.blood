@@ -75,6 +75,9 @@ priv struct WebIndex {
     pub stamp: str = ""
     /// The `Link` header that has browsers fetch the first chunks before they read the page; "" for none.
     pub links: str = ""
+    /// Same as `links` plus the thread-route chunks (`ChatView`), sent on `/<env>/<thread>` loads so the route
+    /// chunk fetches in parallel with `main.js` instead of waiting for router resolution.
+    pub thread_links: str = ""
     /// By `Content-Encoding`.
     pub pages: Map<str, WebPage> = Map.new()
 }
@@ -145,24 +148,36 @@ priv fn manifest_assets(text: str) -> Set<str> fails { std.json.Bad } {
     out
 }
 
-/// The `Link` header for the scripts and styles of the entry of the page and of [[WEB_APP_CHUNK]].
-priv fn boot_links(manifest: str) -> str fails { std.json.Bad } {
+/// The `Link` headers for the entry scripts/styles (`boot_links.0`) and with thread-route chunks added (`boot_links.1`).
+priv fn boot_links(manifest: str) -> (str, str) fails { std.json.Bad } {
     let scripts: Vec<str> = []
+    let thread_scripts: Vec<str> = []
     let styles: Vec<str> = []
     let chunks = std.json.Cursor.new(std.bytes.of_str(manifest).view_of())
     while chunks.next_field()? is .Some(chunk) {
-        if !std.bytes.eq(chunk.key_raw, WEB_INDEX) && !std.bytes.eq(chunk.key_raw, WEB_APP_CHUNK) { continue }
-        if chunk.value.opt_str("file")? is .Some(file) && file.starts_with("assets/") && file.ends_with(".js") && !scripts.contains(file) { scripts.push(file) }
-        let .Some(list) = chunk.value.opt_field("css")? else { continue }
-        while list.next_elem()? is .Some(item) {
-            let file = item.as_str()?
-            if file.starts_with("assets/") && !styles.contains(file) { styles.push(file) }
+        let is_boot = std.bytes.eq(chunk.key_raw, WEB_INDEX) || std.bytes.eq(chunk.key_raw, WEB_APP_CHUNK)
+        let is_thread_route = std.bytes.eq(chunk.key_raw, "src/routes/threads.$$environmentId.$$threadId.tsx?tsr-split=component")
+        let file = chunk.value.opt_str("file")? ?? ""
+        let is_chat_view = file.starts_with("assets/ChatView-") && file.ends_with(".js")
+        if is_boot {
+            if file.starts_with("assets/") && file.ends_with(".js") && !scripts.contains(file) { scripts.push(file) }
+            let .Some(list) = chunk.value.opt_field("css")? else { continue }
+            while list.next_elem()? is .Some(item) {
+                let css = item.as_str()?
+                if css.starts_with("assets/") && !styles.contains(css) { styles.push(css) }
+            }
+        } else if (is_thread_route || is_chat_view) && file.starts_with("assets/") && file.ends_with(".js") && !scripts.contains(file) && !thread_scripts.contains(file) {
+            thread_scripts.push(file)
         }
     }
     let out = ["<${encoded_path(s)}>; rel=modulepreload; crossorigin" for s in scripts]
     // The page asks for its styles with CORS too, and would fetch them again if this did not.
     out.append_move(["<${encoded_path(s)}>; rel=preload; as=style; crossorigin" for s in styles])
-    std.text.join(out, ", ")
+    let base = std.text.join(out, ", ")
+    if thread_scripts.is_empty() { return (base.clone(), base) }
+    let with_thread = out
+    with_thread.append_move(["<${encoded_path(s)}>; rel=modulepreload; crossorigin" for s in thread_scripts])
+    (base, std.text.join(with_thread, ", "))
 }
 
 /// The manifest of the build at `root`; `.None` without one.
@@ -390,23 +405,26 @@ priv fn WebStatic.index_page(w: WebStatic, enc: WebEncoding, page: (str, std.sys
 }
 
 /// The `Link` header of the page, made again when a new build brings another manifest; "" without a readable one.
-priv fn WebStatic.index_links(w: WebStatic) -> str needs { std.sys.Fs } {
+priv fn WebStatic.index_links(w: WebStatic, for_thread: bool) -> str needs { std.sys.Fs } {
     let .Some((_, st)) = web_file(w.root, WEB_MANIFEST) else { return "" }
     let stamp = file_stamp(st)
-    let known = std.sync.Shared.with_mutex<WebIndex, Option<str>>(w.index) { mut held => if held.stamp == stamp { .Some(held.links.clone()) } else { .None } }
+    let known = std.sync.Shared.with_mutex<WebIndex, Option<str>>(w.index) { mut held =>
+        if held.stamp == stamp { .Some(if for_thread { held.thread_links.clone() } else { held.links.clone() }) } else { .None }
+    }
     if known is .Some(links) { return links }
     let text = (read_manifest(w.root) ?? .None) ?? return ""
-    let links = boot_links(text) ?? return ""
+    let (links, thread_links) = boot_links(text) ?? return ""
     std.sync.Shared.with_mutex<WebIndex, ()>(w.index) { mut held =>
         held.stamp = stamp.clone()
         held.links = links.clone()
+        held.thread_links = thread_links.clone()
     }
-    links
+    if for_thread { thread_links } else { links }
 }
 
 /// The page itself, in the best encoding `req` accepts. Its file is looked at each time and it is validated by its content
 /// alone, so that a new build shows at the next load.
-priv fn WebStatic.index_reply(w: WebStatic, req: http.Request) -> http.Response needs { std.sys.Fs } {
+priv fn WebStatic.index_reply(w: WebStatic, req: http.Request, for_thread: bool = false) -> http.Response needs { std.sys.Fs } {
     let .Some(plain) = web_file(w.root, WEB_INDEX) else { return http.Response.status(404u16) }
     let best: Option<(WebEncoding, WebPage)> = .None
     for enc in web_encodings(req) {
@@ -429,7 +447,7 @@ priv fn WebStatic.index_reply(w: WebStatic, req: http.Request) -> http.Response 
     }
     if res.status == 200u16 {
         if enc != .Identity { res = res.with_header("Content-Encoding", enc.token()) }
-        let links = w.index_links()
+        let links = w.index_links(for_thread)
         if !links.is_empty() { res = res.with_header("Link", links) }
     }
     res
@@ -443,9 +461,9 @@ priv fn WebStatic.index_reply(w: WebStatic, req: http.Request) -> http.Response 
 
 priv fn WebStatic.reply(w: WebStatic, req: http.Request, path: WebPath, now_ns: u64) -> http.Response needs { std.sys.Fs } {
     if path.hidden { return http.Response.status(404u16) }
-    if path.rel.is_empty() || path.rel == WEB_INDEX { return w.index_reply(req) }
+    if path.rel.is_empty() || path.rel == WEB_INDEX { return w.index_reply(req, false) }
     if !path.trailing_slash && w.asset_reply(req, path.rel, now_ns) is .Some(res) { return res }
-    if path.last.contains(".") { http.Response.status(404u16) } else { w.index_reply(req) }
+    if path.last.contains(".") { http.Response.status(404u16) } else { w.index_reply(req, path.rel.contains("/")) }
 }
 
 /// Whether `req` is for the web app `w` rather than the API. A malformed path is; it gets a 400.

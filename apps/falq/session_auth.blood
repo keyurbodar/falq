@@ -85,18 +85,38 @@ pub fn SessionVerifier.is_valid(v: SessionVerifier, token: str, now_ms: i64) -> 
     true
 }
 
-/// Opens a session and answers its token; `.None` when it could not be stored.
-fn SessionVerifier.open_session(v: SessionVerifier, now_ms: i64) -> Option<str> needs { std.sys.Fs, std.sys.Random } {
-    std.sync.Shared.with_mutex<store.Store, Option<str>>(v.db) { mut s => (try s.create_browser_session(now_ms, SESSION_TTL_MS)).ok() }
+/// Opens a session lasting `ttl_ms` (pruning expired rows first) and answers its token; `.None` when it could not be stored.
+fn SessionVerifier.open_session(v: SessionVerifier, now_ms: i64, ttl_ms: i64 = SESSION_TTL_MS) -> Option<str> needs { std.sys.Fs, std.sys.Random } {
+    if ttl_ms <= 0i64 { return .None }
+    std.sync.Shared.with_mutex<store.Store, Option<str>>(v.db) { mut s =>
+        let _ = s.prune_expired_browser_sessions(now_ms) ?? 0i64
+        (try s.create_browser_session(now_ms, ttl_ms)).ok()
+    }
 }
 
-/// Ends the session of `token` for every handle at once.
-fn SessionVerifier.revoke(v: SessionVerifier, token: str) needs { std.sys.Fs } {
-    let _ = std.sync.Shared.with_mutex<store.Store, bool>(v.db) { mut s => s.revoke_browser_session(token) ?? false }
+/// Ends the session of `token` for every handle at once. Clears in-memory cache even if the DB write fails; false on DB error.
+fn SessionVerifier.revoke(v: SessionVerifier, token: str) -> bool needs { std.sys.Fs } {
+    let ok = std.sync.Shared.with_mutex<store.Store, bool>(v.db) { mut s =>
+        (try s.revoke_browser_session(token)).is_ok()
+    }
     std.sync.Shared.with_mutex<SessionAuthCache, ()>(v.cache) { mut c =>
         c.revocations += 1u64
         let _ = c.trusted.remove(store.browser_session_hash(token))
     }
+    ok
+}
+
+/// Remaining lifetime in seconds a bearer token may grant to a new browser session, capped at [[SESSION_TTL_SECS]].
+priv fn token_session_ttl_secs(token: str, access_key: str, jwt_secret: str, now_sec: i64) -> Option<i64> {
+    if token.is_empty() { return .None }
+    if std.crypto.ct_eq(token, access_key) { return .Some(SESSION_TTL_SECS) }
+    let vres: Result<store.FalqTokenClaims, jwt.Error> = try store.verify_falq_jwt(token, jwt_secret, now_sec)
+    if vres is .Ok(c) && c.scope != "node" {
+        let left = c.exp - now_sec
+        if left <= 0i64 { return .None }
+        return .Some(if left < SESSION_TTL_SECS { left } else { SESSION_TTL_SECS })
+    }
+    .None
 }
 
 /// Whether the browser reached this server over TLS, its own or that of a proxy in front of it.
@@ -113,8 +133,9 @@ priv fn session_cookie(token: str, max_age: i64, secure: bool) -> str {
 /// lasts a while yet.
 priv fn with_session_cookie(v: SessionVerifier, req: http.Request, move res: http.Response, access_key: str, jwt_secret: str, serves_tls: bool) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let now_ms = wall_ms()
-    if res.status != 200u16 || !token_authorizes(request_token(req), access_key, jwt_secret, now_ms / 1000i64) { return res }
+    if res.status != 200u16 { return res }
+    let .Some(ttl_secs) = token_session_ttl_secs(request_token(req), access_key, jwt_secret, now_ms / 1000i64) else { return res }
     if request_cookie(req, SESSION_COOKIE_NAME) is .Some(held) && v.lasts_until(held, now_ms + SESSION_RENEW_MS) { return res }
-    let token = v.open_session(now_ms) ?? return res
-    (move res).with_added_header("Set-Cookie", session_cookie(token, SESSION_TTL_SECS, is_over_tls(req, serves_tls)))
+    let token = v.open_session(now_ms, ttl_secs * 1000i64) ?? return res
+    (move res).with_added_header("Set-Cookie", session_cookie(token, ttl_secs, is_over_tls(req, serves_tls)))
 }

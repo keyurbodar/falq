@@ -36,21 +36,57 @@ function readPrimaryHotSnapshotOwner(): HotSnapshotOwner | null {
   return environmentId && httpBaseUrl ? { environmentId, httpBaseUrl } : null;
 }
 
+let primarySyncRuntime: PluginRuntime | null = null;
+let primarySyncFirstSettled: Promise<void> | null = null;
+let resolvePrimarySyncFirstSettled: (() => void) | null = null;
+
+/**
+ * Starts primary extension sync once (typically at app boot before first paint) so preloaded
+ * extensions like `notes` and `tiling` are already active on Frame 1 with zero row-remount wipe.
+ */
+export function ensurePrimaryExtensionSync(runtime: PluginRuntime): void {
+  if (primarySyncRuntime === runtime) return;
+  primarySyncRuntime = runtime;
+  primarySyncFirstSettled = new Promise<void>((resolve) => {
+    resolvePrimarySyncFirstSettled = resolve;
+  });
+  startExtensionSync({
+    runtime,
+    url: (path) => resolvePrimaryEnvironmentHttpUrl(path),
+    readToken: readPrimaryBearerToken,
+    readBootstrapListing: readPrimaryBootstrapExtensions,
+    onListing: (listing) => saveHotSnapshotExtensions(readPrimaryHotSnapshotOwner, listing),
+    onSettled: () => {
+      setExtensionsSettled(true);
+      resolvePrimarySyncFirstSettled?.();
+      resolvePrimarySyncFirstSettled = null;
+    },
+  });
+}
+
+/** Resolves as soon as initial preloaded extensions activate, or after `timeoutMs` (never blocks boot). */
+export function whenInitialExtensionSyncSettled(timeoutMs = 120): Promise<void> {
+  if (primarySyncFirstSettled === null) return Promise.resolve();
+  return Promise.race([
+    primarySyncFirstSettled,
+    new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
+  ]);
+}
+
 /** Loads the server's extensions into `runtime` for as long as it is mounted. */
 export function ExtensionSync({ runtime }: { readonly runtime: PluginRuntime }) {
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- follows the server's extension list, which lives outside React
-  useEffect(
-    () =>
-      startExtensionSync({
-        runtime,
-        url: (path) => resolvePrimaryEnvironmentHttpUrl(path),
-        readToken: readPrimaryBearerToken,
-        readBootstrapListing: readPrimaryBootstrapExtensions,
-        onListing: (listing) => saveHotSnapshotExtensions(readPrimaryHotSnapshotOwner, listing),
-        onSettled: () => setExtensionsSettled(true),
-      }),
-    [runtime],
-  );
+  useEffect(() => {
+    if (primarySyncRuntime === runtime) return undefined;
+    return startExtensionSync({
+      runtime,
+      url: (path) => resolvePrimaryEnvironmentHttpUrl(path),
+      readToken: readPrimaryBearerToken,
+      readBootstrapListing: readPrimaryBootstrapExtensions,
+      onListing: (listing) => saveHotSnapshotExtensions(readPrimaryHotSnapshotOwner, listing),
+      onSettled: () => setExtensionsSettled(true),
+    });
+  }, [runtime]);
   return null;
 }
 

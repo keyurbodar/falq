@@ -530,7 +530,9 @@ priv fn admit(
     let wall_ns = std.sys.Clock.wall().ns
     let auth = limiter.verify(req, request_token(req), access_key, jwt_secret, wall_ns / 1000000000i64)
     if !auth.authorized && request_cookie(req, SESSION_COOKIE_NAME) is .Some(cookie) && sessions.is_valid(cookie, wall_ns / 1000000i64) {
-        auth = VerifiedAuth { token: cookie, client_key: limiter.address_key(req, true), authorized: true }
+        if req.method() == .Get || req.method() == .Head || !is_cross_origin(req, limiter.cors_origins, limiter.server_domain) {
+            auth = VerifiedAuth { token: cookie, client_key: limiter.address_key(req, true), authorized: true }
+        }
     }
     if !within_rate(limiter, m, auth.client_key) {
         return .Err(http.Response.error_json(429u16, "rate_limited", "too many requests"))

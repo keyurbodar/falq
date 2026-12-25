@@ -52,6 +52,14 @@ priv linear struct ProcBridge {
     pub held_in: Option<Vec<u8>> = .None
 }
 
+/// A process stream of one connection. A node that connects again counts its streams from the start, so the number alone
+/// may name another one by then.
+@derive(Copy, Eq, Show)
+priv struct ProcStream {
+    pub generation: u64
+    pub stream_id: u64
+}
+
 pub struct TunnelRegistry {
     pub nodes: std.SecureMap<str, NodeTunnelHandle>
     priv next_generation: u64 = 1u64
@@ -264,7 +272,7 @@ priv fn open_remote_proc(
     open: realtime.TunnelProcOpen,
     move reply: std.sync.Sink<realtime.TunnelRpcReply>,
     move events: std.sync.Sink<RemoteProcEvent>,
-) -> Option<u64> {
+) -> Option<ProcStream> {
     let boxed = match std.hot.try_box_new_shared<std.sync.Sink<RemoteProcEvent>>(move events) {
         .Ok(h) => h
         .Err(back) => {
@@ -278,27 +286,26 @@ priv fn open_remote_proc(
         return .None
     }
     // Bound before `proc.open` goes out: the process's first output can beat the reply here.
-    let sent = r.with_node<bool>(machine_id, { mut h =>
+    r.with_node<Option<ProcStream>>(machine_id, { mut h =>
         h.procs.insert(stream_id, boxed)
         if h.send(stream_id, .ProcOpen { open: open.clone() }) {
-            return true
+            return .Some(ProcStream { generation: h.generation, stream_id: stream_id })
         }
         h.release(stream_id)
-        false
-    }) ?? false
-    if sent { .Some(stream_id) } else { .None }
+        .None
+    }) ?? .None
 }
 
-/// Kills the remote process group on `stream_id` and ends the stream here at once; its events
+/// Kills the remote process group on `at` and ends the stream here at once; its events
 /// channel closes without an `Exit`. Returns `false` when the stream was not a live process.
-priv fn kill_remote_proc(mut r: TunnelRegistry, machine_id: str, stream_id: u64) -> bool {
+priv fn kill_remote_proc(mut r: TunnelRegistry, machine_id: str, at: ProcStream) -> bool {
     r.with_node<bool>(machine_id, { mut h =>
-        if !h.procs.contains(stream_id) {
+        if h.generation != at.generation || !h.procs.contains(at.stream_id) {
             return false
         }
         // A full outbox means the node is being dropped, which kills the process anyway.
-        let _ = h.send(stream_id, .ProcKill { reason: "killed by primary" })
-        h.release(stream_id)
+        let _ = h.send(at.stream_id, .ProcKill { reason: "killed by primary" })
+        h.release(at.stream_id)
         true
     }) ?? false
 }
@@ -336,27 +343,27 @@ priv fn start_remote_proc(
     open: realtime.TunnelProcOpen,
     events: std.sync.Channel<RemoteProcEvent>,
     timeout_ms: u64,
-) -> u64 fails { agent.NodeTunnelError } {
+) -> ProcStream fails { agent.NodeTunnelError } {
     let inbox = std.sync.Channel.new<realtime.TunnelRpcReply>(1u64)
     defer std.sync.Channel.release<realtime.TunnelRpcReply>(move inbox)
     let reply_sink = inbox.sink()
     let events_sink = events.sink()
-    let opened = std.sync.Shared.with_mutex<TunnelRegistry, Option<u64>>(registry, { mut r =>
+    let opened = std.sync.Shared.with_mutex<TunnelRegistry, Option<ProcStream>>(registry, { mut r =>
         open_remote_proc(mut r, machine_id, open, move reply_sink, move events_sink)
     })
-    let .Some(stream_id) = opened else {
+    let .Some(started) = opened else {
         fail agent.NodeTunnelError { message: "not attached, too many streams in flight, or node outbox full" }
     }
     let why = match inbox.recv_timeout(timeout_ms * 1000000u64) {
         .Ok(reply) => {
             if reply.ok {
-                return stream_id
+                return started
             }
             reply.error
         }
         .Err(e) => if e == .Timeout { "no reply within ${timeout_ms} ms" } else { "tunnel disconnected before replying" }
     }
-    let _ = std.sync.Shared.with_mutex<TunnelRegistry, bool>(registry, { mut r => kill_remote_proc(mut r, machine_id, stream_id) })
+    let _ = std.sync.Shared.with_mutex<TunnelRegistry, bool>(registry, { mut r => kill_remote_proc(mut r, machine_id, started) })
     fail agent.NodeTunnelError { message: why }
 }
 
@@ -473,26 +480,54 @@ priv fn link_remote_proc(
     timeout_ms: u64,
 ) -> agent.RemoteProcLink fails { agent.NodeTunnelError } {
     let events = std.sync.Channel.new<RemoteProcEvent>(PROC_LINK_EVENTS)
-    errdefer std.sync.Channel.release<RemoteProcEvent>(move events)
-    let stream_id = start_remote_proc(registry, machine_id, open, events, timeout_ms)?
+    let started: Result<ProcStream, agent.NodeTunnelError> = try start_remote_proc(registry, machine_id, open, events, timeout_ms)
+    match started {
+        .Ok(at) => link_started_proc(registry, machine_id, at, move events)?
+        .Err(e) => {
+            std.sync.Channel.release<RemoteProcEvent>(move events)
+            fail e.clone()
+        }
+    }
+}
+
+/// Joins the running process on `at` to a new link. The process ends when that fails.
+priv fn link_started_proc(
+    registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>,
+    machine_id: str,
+    at: ProcStream,
+    move events: std.sync.Channel<RemoteProcEvent>,
+) -> agent.RemoteProcLink fails { agent.NodeTunnelError } {
     let (link, peer) = agent.remote_proc_pipe(PROC_LINK_DEPTH)
-    let boxed = match std.hot.try_box_new_shared<ProcBridge>(ProcBridge { events: move events, peer: move peer }) {
-        .Ok(h) => h
+    let boxed: Option<u64> = match std.hot.try_box_new_shared<ProcBridge>(ProcBridge { events: move events, peer: move peer }) {
+        .Ok(h) => .Some(h)
         .Err(back) => {
             let ProcBridge { events: unused, peer: far, .. } = move back
             std.sync.Channel.release<RemoteProcEvent>(move unused)
             agent.RemoteProcPeer.close(move far)
-            0u64
+            .None
         }
     }
-    let bound = std.sync.Shared.with_mutex<TunnelRegistry, Option<()>>(registry, { mut r =>
-        r.with_node<()>(machine_id, { mut h => h.links.insert(stream_id, boxed) })
-    })
-    if bound is .None {
-        // The tunnel dropped in between; the reader finds its link closed.
-        close_bridge(boxed)
+    let why = "too many live processes"
+    if boxed is .Some(bridge) {
+        let is_bound = std.sync.Shared.with_mutex<TunnelRegistry, bool>(registry, { mut r => bind_link(mut r, machine_id, at, bridge) })
+        if is_bound { return move link }
+        close_bridge(bridge)
+        why = "the tunnel dropped while the process started"
     }
-    move link
+    agent.RemoteProcLink.close(move link)
+    let _ = std.sync.Shared.with_mutex<TunnelRegistry, bool>(registry, { mut r => kill_remote_proc(mut r, machine_id, at) })
+    fail agent.NodeTunnelError { message: why }
+}
+
+/// Has the connection that `at` belongs to serve `bridge`; false when that connection is over.
+priv fn bind_link(mut r: TunnelRegistry, machine_id: str, at: ProcStream, bridge: u64) -> bool {
+    r.with_node<bool>(machine_id, { mut h =>
+        if h.generation != at.generation {
+            return false
+        }
+        h.links.insert(at.stream_id, bridge)
+        true
+    }) ?? false
 }
 
 /// Reserves a stream whose reply lands in `inbox`.

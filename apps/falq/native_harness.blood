@@ -70,7 +70,11 @@ pub linear struct NativeSession {
 
 pub fn NativeSession.close(move s: NativeSession) needs { std.sys.Process, agent.ProcessTracker } {
     let NativeSession { child, .. } = move s
-    agent.ProcessTracker.untrack(child.pid())
+    let pid = child.pid()
+    // Before the child is reaped: its pid may belong to another process afterwards.
+    agent.ProcessTracker.untrack(pid)
+    // It leads a group of its own, whose tools and servers would outlive it.
+    if pid > 0u32 { let _ = agent.signal_process_group(pid, std.sys.SIGKILL) }
     std.sys.IoChild.abort(move child)
 }
 
@@ -327,6 +331,7 @@ priv fn NativeSession.lost(mut s: NativeSession) -> agent.LlmError {
 
 /// Keeps the agent's stderr from filling its pipe, and the end of it for error messages.
 priv fn NativeSession.drain_log(mut s: NativeSession) {
+    s.drain_unread_stdout()
     let chunk = std.bytes.Bytes.new()
     for _ in 0u64..16u64 {
         chunk.clear()
@@ -335,6 +340,16 @@ priv fn NativeSession.drain_log(mut s: NativeSession) {
         if s.log.len() > NATIVE_LOG_BYTES {
             s.log = s.log[s.log.floor_char_boundary(s.log.len() - NATIVE_LOG_BYTES)..s.log.len()].clone()
         }
+    }
+}
+
+/// Drops what an OpenCode server prints once it said where it listens. Nobody reads that, and a full pipe would stop it.
+priv fn NativeSession.drain_unread_stdout(mut s: NativeSession) {
+    if s.driver != .OpenCode || s.endpoint.base_url.is_empty() { return }
+    let chunk = std.bytes.Bytes.new()
+    for _ in 0u64..16u64 {
+        chunk.clear()
+        if (s.child.read_stdout_within(mut chunk, 0u64) ?? 0u64) == 0u64 { return }
     }
 }
 
@@ -967,6 +982,8 @@ priv fn NativeSession.on_opencode(mut s: NativeSession, t: ExternalTurn, mut tur
 /// Between two events the stream cannot be interrupted other than by the scope of the turn, so a message that steers
 /// waits for the next one, at most the server's heartbeat. A stopped turn ends with its server.
 priv fn NativeSession.run_opencode(mut s: NativeSession, t: ExternalTurn, mut turn: NativeTurn) needs { std.sys.Fs, http.Client, agent.EventSink, agent.TurnAbort, agent.TurnControl, agent.ApprovalDetails } fails { agent.LlmError } {
+    // It may have waited on a full pipe since its last turn, and would not answer then.
+    s.drain_log()
     let listen = agent.opencode_event_request(s.endpoint)?
     let opened = http.Client.open(listen) catch { err => fail native_failure("transport failure: ${err.describe()}") }
     let (status, _, body) = http.OpenedResponse.into_parts(move opened)
@@ -999,5 +1016,114 @@ priv fn NativeSession.run_opencode(mut s: NativeSession, t: ExternalTurn, mut tu
             s.healthy = false
             fail s.lost()
         }
+    }
+}
+
+// ---- tests ----
+
+/// An agent that runs `script` and has already said where it listens.
+priv fn shell_session(script: str, driver: NativeDriver) -> NativeSession needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(
+        std.sys.Command { program: "/bin/sh", args: ["-c", script.clone()], cwd: "/", stdout: .Capture, stderr: .Capture, timeout_ns: 0u64 },
+        std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true },
+    )?
+    NativeSession {
+        child: move child,
+        rx: agent.LineBuf.new(),
+        log: "",
+        driver: driver,
+        started_for: "",
+        started_ns: std.sys.Clock.now(),
+        session_id: "ses",
+        next_id: 1i64,
+        healthy: true,
+        execute_granted: false,
+        is_new: true,
+        claude: agent.ClaudeStreamDriver.new(),
+        codex: agent.CodexAppServerDriver.new(),
+        pi: agent.PiRpcDriver.new(),
+        opencode: agent.OpenCodeHttpDriver.new(),
+        endpoint: agent.OpenCodeEndpoint { base_url: "http://127.0.0.1:1", password: "" },
+    }
+}
+
+/// Whether `word` turned up in the log of `s` within five seconds, with nothing done but draining.
+priv fn drains_until(mut s: NativeSession, word: str) -> bool needs { std.sys.Clock } {
+    for _ in 0u64..500u64 {
+        s.drain_log()
+        if s.log.contains(word) { return true }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+    false
+}
+
+test "an opencode server that prints more than a pipe holds is never stopped by it" {
+    provide { std.sys.Host, agent.NoopProcessTracker } {
+        let s = shell_session("head -c 1000000 /dev/zero; echo finished >&2; exec sleep 60", .OpenCode)?
+        let is_through = drains_until(mut s, "finished")
+        NativeSession.close(move s)
+        assert is_through
+    }
+}
+
+test "the address of an opencode server is still found, and other agents keep their output" {
+    provide { std.sys.Host, agent.NoopProcessTracker } {
+        for (driver, url) in [(NativeDriver.OpenCode, ""), (NativeDriver.Codex, "http://127.0.0.1:1")] {
+            let s = shell_session("echo listening; exec sleep 60", driver)?
+            s.endpoint.base_url = url.clone()
+            let found = false
+            for _ in 0u64..200u64 {
+                let line: Result<Option<str>, agent.LlmError> = try s.next_line()
+                if line is .Ok(.Some(text)) {
+                    found = text == "listening"
+                    break
+                }
+            }
+            NativeSession.close(move s)
+            assert found
+        }
+    }
+}
+
+/// Notes whether a child was still there, reaped by nobody, when it was untracked.
+priv layer UnreapedTracker(seen: std.sync.Shared<std.sync.Atomic<u64>>): agent.ProcessTracker needs { std.sys.Fs } {
+    fn track(_pid: u32, _pgid: u32, _label: str) {}
+    fn untrack(pid: u32) {
+        if std.sys.Fs.exists("/proc/${pid}") ?? false { note_seen(seen) }
+    }
+}
+
+/// Whether `pid` runs; one that only waits to be reaped does not.
+priv fn is_running(pid: str) -> bool needs { std.sys.Fs } {
+    let raw: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read("/proc/${pid}/stat")
+    let .Ok(stat) = raw else { return false }
+    !std.text.from_utf8_lossy(stat.view_of()).contains(") Z")
+}
+
+/// Whether `pid` stops running within two seconds.
+priv fn is_gone_soon(pid: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0u64..200u64 {
+        if !is_running(pid) { return true }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+    !is_running(pid)
+}
+
+test "closing a native session ends the whole process group, and untracks its leader before that is reaped" {
+    provide { std.sys.Host } {
+        let seen = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic<u64>(move seen)
+        let s = shell_session("sleep 300 & echo $!; wait", .Codex)?
+        let grandchild = ""
+        for _ in 0u64..200u64 {
+            let line: Result<Option<str>, agent.LlmError> = try s.next_line()
+            if line is .Ok(.Some(text)) {
+                grandchild = text.trim().clone()
+                break
+            }
+        }
+        assert !grandchild.is_empty() && is_running(grandchild)
+        provide { UnreapedTracker(seen) } { NativeSession.close(move s) }
+        assert is_gone_soon(grandchild) && was_seen(seen)
     }
 }

@@ -216,13 +216,27 @@ priv linear struct WsSocket {
     pub fd: std.os.Fd
 }
 
+@derive(Copy, Eq, Show)
+priv struct PollWant {
+    pub readable: bool
+    pub writable: bool
+}
+
+priv fn PollWant.interest(w: PollWant) -> std.sys.Interest {
+    let out = std.sys.Interest.empty()
+    if w.readable { out = out.with(.Readable) }
+    if w.writable { out = out.with(.Writable) }
+    out
+}
+
 priv struct WsPeer {
     pub session: WsSession
     /// Channel -> last offset delivered on it.
     pub channels: std.SecureMap<str, u64>
     pub tx: std.bytes.Bytes
     pub sent: u64
-    pub waits_writable: bool
+    /// What the poller watches its socket for.
+    pub watched: PollWant
     pub last_heard_ns: u64
     pub last_ping_ns: u64
     pub client: WsClient
@@ -231,6 +245,21 @@ priv struct WsPeer {
 
 priv fn WsPeer.is_overfull(p: WsPeer) -> bool {
     p.tx.len() - p.sent > WS_MAX_PENDING
+}
+
+/// What to watch the socket for. A closing connection is not read any more, so bytes that wait there would only wake the
+/// loop again and again.
+priv fn WsPeer.poll_want(p: WsPeer, is_blocked: bool) -> PollWant {
+    PollWant { readable: !p.session.is_closing(), writable: is_blocked }
+}
+
+/// Queues `message`, unless a close frame is: nothing may follow that one.
+priv fn WsPeer.say(mut p: WsPeer, message: std.bytes.Bytes) {
+    if p.session.is_closing() {
+        return
+    }
+    send_text(mut p.tx, message)
+    p.close_if_overfull()
 }
 
 /// Queues one live event. Control frames have offset 0 and leave the position alone.
@@ -458,11 +487,7 @@ pub fn run_ws_loop(
                 .Ok(c) => match move c {
                     .Accept { conn, by } => table.accept(move conn, by, mut poll, now)
                     .Frame { frame } => table.deliver(frame)
-                    .Reply { conn, message } => {
-                        if table.index_of(conn) is .Some(i) {
-                            send_text(mut table.peers[i].tx, message)
-                        }
-                    }
+                    .Reply { conn, message } => if table.index_of(conn) is .Some(i) { table.peers[i].say(message) }
                     .Stop => running = false
                 }
             }
@@ -476,9 +501,7 @@ pub fn run_ws_loop(
 
         for ev in events.view_of() {
             if table.index_of(ev.token.raw) is .Some(i) {
-                if ev.readable || ev.hangup || ev.error {
-                    table.read(i, mut chunk, now)
-                }
+                table.take_event(i, ev, mut chunk, now)
             }
         }
         // Bytes sent right behind an upgrade request are already buffered, so every peer is drained,
@@ -542,7 +565,7 @@ priv fn WsTable.accept(mut t: WsTable, move conn: http.DetachedConn, by: WsClien
         channels: std.SecureMap.with_key(t.key),
         tx: std.bytes.Bytes.new(),
         sent: 0u64,
-        waits_writable: false,
+        watched: PollWant { readable: true, writable: false },
         last_heard_ns: now,
         last_ping_ns: now,
         client: by.clone(),
@@ -583,6 +606,17 @@ priv fn WsPeer.resync(mut p: WsPeer, hub: std.sync.Shared<std.sync.Mutex<agent.E
             }
             p.deliver(topic, f.offset, event_message(f))
         }
+    }
+}
+
+/// Acts on what the poller says of a socket. An error or a hangup is reported until the socket goes, whatever it is
+/// watched for, so a connection that is not read any more has to end with it.
+priv fn WsTable.take_event(mut t: WsTable, i: u64, ev: std.sys.PollEvent, mut chunk: std.bytes.Bytes, now: u64) needs { std.sys.Net } {
+    if ev.error || (ev.hangup && t.peers[i].session.is_closing()) {
+        t.peers[i].dead = true
+    } else if ev.readable || ev.hangup {
+        // What a client sent before it hung up still counts; the end of the stream comes after it.
+        t.read(i, mut chunk, now)
     }
 }
 
@@ -652,11 +686,11 @@ priv fn WsTable.write(mut t: WsTable, i: u64, mut poll: std.sys.Poller) needs { 
         t.peers[i].tx.consume(sent)
         t.peers[i].sent = 0u64
     }
-    if blocked != t.peers[i].waits_writable && !t.peers[i].dead {
-        t.peers[i].waits_writable = blocked
-        let want = if blocked { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+    let want = t.peers[i].poll_want(blocked)
+    if want != t.peers[i].watched && !t.peers[i].dead {
+        t.peers[i].watched = want
         let socket = t.sockets.view_linear()[i]
-        if (try std.sys.Poll.modify_fd(mut poll, socket.fd.borrow(), std.sys.Token { raw: socket.id }, want)) is .Err(_) {
+        if (try std.sys.Poll.modify_fd(mut poll, socket.fd.borrow(), std.sys.Token { raw: socket.id }, want.interest())) is .Err(_) {
             t.peers[i].dead = true
         }
     }
@@ -691,7 +725,7 @@ priv fn WsTable.answer(
     } catch {
         jsonrpc.Error { kind, .. } => {
             let err = if kind is .ParseError { jsonrpc.RpcError.parse_error() } else { jsonrpc.RpcError.invalid_request() }
-            send_text(mut t.peers[i].tx, error_message(.Null, err))
+            t.peers[i].say(error_message(.Null, err))
             return
         }
     }
@@ -699,7 +733,7 @@ priv fn WsTable.answer(
         if req.id is .Some(raw) { .Some(raw.to_id()?) } else { .None }
     } catch {
         jsonrpc.Error { .. } => {
-            send_text(mut t.peers[i].tx, error_message(.Null, jsonrpc.RpcError.invalid_request()))
+            t.peers[i].say(error_message(.Null, jsonrpc.RpcError.invalid_request()))
             return
         }
     }
@@ -712,15 +746,23 @@ priv fn WsTable.answer(
     match outcome {
         .Ok(a) => {
             if id is .Some(_) && a.reply is .Some(message) {
-                send_text(mut t.peers[i].tx, message)
+                t.peers[i].say(message)
             }
-            for f in a.then.view_of() {
-                send_text(mut t.peers[i].tx, event_message(f))
-            }
+            t.peers[i].catch_up(a.then.view_of())
         }
         .Err(err) => if id is .Some(reply_to) {
-            send_text(mut t.peers[i].tx, error_message(reply_to, err))
+            t.peers[i].say(error_message(reply_to, err))
         }
+    }
+}
+
+/// Queues what a new subscriber missed, up to what a connection may hold unsent.
+priv fn WsPeer.catch_up(mut p: WsPeer, missed: [agent.LiveFrame]) {
+    for f in missed {
+        if p.session.is_closing() {
+            return
+        }
+        p.say(event_message(f))
     }
 }
 
@@ -834,7 +876,7 @@ priv fn test_peer() -> WsPeer needs { std.sys.Random } {
         channels: std.SecureMap.with_key(ws_map_key()),
         tx: std.bytes.Bytes.new(),
         sent: 0u64,
-        waits_writable: false,
+        watched: PollWant { readable: true, writable: false },
         last_heard_ns: 0u64,
         last_ping_ns: 0u64,
         client: WsClient {},
@@ -924,5 +966,81 @@ test "noted clients are taken once, and abandoned ones are forgotten oldest firs
         let renoted = n.take("c0")
         assert renoted.key == "user:b" && renoted.jwt_exp_sec == 200i64
         assert n.take("c0").jwt_exp_sec == 0i64 && n.take("fresh").jwt_exp_sec == 300i64
+    }
+}
+
+test "a closing connection is not watched for input, and ends when its client hangs up" {
+    provide { std.sys.Host } {
+        let poll = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poll) ?? () }
+        let (near, far) = std.sys.Unix.pair_nonblocking()?
+        let is_watched = (try std.sys.Poll.register_fd(mut poll, near.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))).is_ok()
+        let table = WsTable { sockets: Vec.new_linear<WsSocket>(), peers: [test_peer()], next_id: 2u64, key: ws_map_key() }
+        table.sockets.push_linear(WsSocket { id: 1u64, fd: move near })
+
+        // Its client reads nothing, so what is left to send keeps it open.
+        table.peers[0].tx.push_str("x".repeat(4_194_304u64))
+        table.flush(mut poll)
+        assert is_watched && table.peers[0].watched == PollWant { readable: true, writable: true }
+        table.peers[0].session.close(http.WS_CLOSE_GOING_AWAY, "", mut table.peers[0].tx)
+        table.flush(mut poll)
+        assert table.peers.len() == 1u64 && table.peers[0].watched == PollWant { readable: false, writable: true }
+
+        // Bytes nobody will read do not wake the loop.
+        let events: Vec<std.sys.PollEvent> = []
+        assert (std.sys.Net.send_from(far, std.bytes.Bytes.from_vec(std.bytes.of_str("late")), 0u64) ?? 0u64) == 4u64
+        assert (try std.sys.Poll.wait(mut poll, mut events, .Some(0u64))).is_ok()
+        assert events.is_empty()
+
+        std.sys.Net.close_quiet(move far)
+        assert (try std.sys.Poll.wait(mut poll, mut events, .Some(1_000_000_000u64))).is_ok()
+        assert events.len() == 1u64 && (events[0].hangup || events[0].error)
+        let chunk = std.bytes.Bytes.new()
+        table.take_event(0u64, events[0], mut chunk, 1u64)
+        assert table.peers[0].dead
+        table.flush(mut poll)
+        assert table.peers.is_empty()
+        let WsTable { sockets, .. } = move table
+        for s in move sockets { close_socket(move s, mut poll) }
+    }
+}
+
+test "a hangup or an error ends a closing connection, and a hangup alone lets an open one be read to its end" {
+    provide { std.sys.Host } {
+        for (is_closing, hangup, error, is_dead) in [(true, true, false, true), (true, false, true, true), (false, false, true, true), (false, true, false, false), (true, false, false, false)] {
+            let (near, far) = std.sys.Unix.pair_nonblocking()?
+            let table = WsTable { sockets: Vec.new_linear<WsSocket>(), peers: [test_peer()], next_id: 2u64, key: ws_map_key() }
+            table.sockets.push_linear(WsSocket { id: 1u64, fd: move near })
+            if is_closing { table.peers[0].session.close(http.WS_CLOSE_NORMAL, "", mut table.peers[0].tx) }
+            let chunk = std.bytes.Bytes.new()
+            table.take_event(0u64, std.sys.PollEvent { token: std.sys.Token { raw: 1u64 }, readable: true, writable: false, hangup: hangup, error: error }, mut chunk, 1u64)
+            assert table.peers[0].dead == is_dead
+            let WsTable { sockets, .. } = move table
+            for s in move sockets {
+                let WsSocket { id: _, fd } = move s
+                std.sys.Net.close_quiet(move fd)
+            }
+            std.sys.Net.close_quiet(move far)
+        }
+    }
+}
+
+test "no reply follows a close frame, and a long catch-up stops at what a connection may hold" {
+    provide { std.sys.Host } {
+        let gone = test_peer()
+        gone.say(std.bytes.Bytes.from_vec(std.bytes.of_str("one")))
+        gone.session.close(http.WS_CLOSE_NORMAL, "", mut gone.tx)
+        gone.say(std.bytes.Bytes.from_vec(std.bytes.of_str("two")))
+        gone.catch_up([agent.LiveFrame { topic: "thread:t", epoch: "e", offset: 1u64, event: "e", data: "3" }])
+        assert frames_in(gone.tx) == ["one", "close 1000"]
+
+        let peer = test_peer()
+        let frame = agent.LiveFrame { topic: "thread:t", epoch: "e", offset: 1u64, event: "e", data: "\"${"x".repeat(1_048_576u64)}\"" }
+        let missed: Vec<agent.LiveFrame> = []
+        for _ in 0u64..40u64 { missed.push(frame.clone()) }
+        peer.catch_up(missed.view_of())
+        let got = frames_in(peer.tx)
+        assert got[got.len() - 1u64] == "close 1013" && got.len() < 20u64
+        assert peer.tx.len() < WS_MAX_PENDING + 2_097_152u64
     }
 }

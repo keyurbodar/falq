@@ -62,6 +62,8 @@ pub struct ExtHostState {
     /// Assets served before, by extension, hash and file. A build with other content has another hash.
     pub assets: Map<str, Vec<u8>> = Map.new()
     pub assets_bytes: u64 = 0u64
+    /// Set while [[apply_extensions_live]] runs, which only one caller at a time may.
+    pub is_applying: bool = false
 }
 
 pub fn ExtHostState.new(data_dir: str, secure_cookie: bool = false, bun_override: str = "") -> ExtHostState {
@@ -341,6 +343,20 @@ priv fn parse_json_or_str(raw: str) -> std.json.Value {
 
 // ---- shared apply entrypoint (used by POST /api/v1/extensions/apply, watcher, and ext_apply tool) ----
 
+/// How often a second [[apply_extensions_live]] looks whether the first one is done.
+priv const EXT_APPLY_WAIT_MS: i64 = 20i64
+
+/// Waits until no other caller applies extensions, and takes its place until [[end_apply]].
+priv fn begin_apply(ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>) needs { std.sys.Clock } {
+    while !std.sync.Shared.with_mutex<ExtHostState, bool>(ext_host, { mut st => !std.mem.replace(mut st.is_applying, true) }) {
+        std.sys.Clock.sleep(std.time.millis(EXT_APPLY_WAIT_MS))
+    }
+}
+
+priv fn end_apply(ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>) {
+    std.sync.Shared.with_mutex<ExtHostState, ()>(ext_host) { mut st => st.is_applying = false }
+}
+
 /// Rebuilds all enabled UI extensions (or just `only_id` when non-empty), drives `durable.PluginLifecycle`,
 /// retains `lastGood` on failure, and broadcasts `extensions_reloaded` (plus `extensions_build_error` on failure).
 pub fn apply_extensions_live(
@@ -349,6 +365,9 @@ pub fn apply_extensions_live(
     only_id: str = "",
     reason: str = "apply",
 ) -> ExtApplyReply needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    begin_apply(ext_host)
+    defer end_apply(ext_host)
+    // Read only now: the caller before this one may have taken long.
     let installed = installed_extensions(fx, "")
     let data_dir = std.sync.Shared.with_mutex<ExtHostState, str>(ext_host) { mut st =>
         if st.data_dir.is_empty() { default_ext_data_dir(fx.home_dir) } else { st.data_dir.clone() }
@@ -375,8 +394,12 @@ pub fn apply_extensions_live(
             }
             continue
         }
+        // Builds before this one take time, in which a person may have switched it off.
+        let is_wanted = find_installed_extension(fx, e.id) is .Some(now) && now.enabled
         let started = std.sync.Shared.with_mutex<ExtHostState, (bool, str)>(ext_host) { mut st =>
             let lc = st.lifecycles.get_cloned(e.id) ?? durable.PluginLifecycle.new(agent.last_good_build(data_dir, e.id))
+            // Switched on again in `config.toml`, which nobody told the lifecycle.
+            if is_wanted && lc.phase == .Disabled { let _ = lc.enable() }
             let ok = lc.begin_build()
             let last_good = lc.last_good_hash.clone()
             st.lifecycles.insert(e.id.clone(), lc)

@@ -394,6 +394,12 @@ priv fn write_terminal_feed(
     }
 }
 
+/// Ends the subscription `att`; a terminal that had exited gave none.
+priv fn leave_terminal(terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>, id: str, att: agent.TermAttachment) {
+    if att.exited { return }
+    std.sync.Shared.with_mutex<agent.TerminalHubState, ()>(terms, { mut st => st.detach(id, att.subscriber_id) })
+}
+
 /// Serves one terminal client: a `ready` message, the current screen, then live output, while its
 /// input, resizes, and signals go to the PTY. The terminal outlives the socket.
 pub fn serve_terminal(
@@ -425,6 +431,7 @@ pub fn serve_terminal(
     let ready = std.json.encode(TerminalReady { id: id.clone(), rows: att.info.rows, cols: att.info.cols, machine_id: machine_id.clone() })
     let greeted = send_json(fd, write_lock, ready) && ws_send(fd, write_lock, http.WS_OPCODE_BINARY, std.bytes.of_str(att.screen_vt).view_of())
     if att.exited || !greeted {
+        leave_terminal(terms, id, att)
         ws_send_close(fd, write_lock, 1000u16, "terminal exited")
         return
     }
@@ -446,7 +453,7 @@ pub fn serve_terminal(
                 .Err(why) => send_json(fd, write_lock, std.json.encode(TerminalNotice { r#type: "error", message: why }))
             }
         })
-        std.sync.Shared.with_mutex<agent.TerminalHubState, ()>(terms, { mut st => st.detach(id, att.subscriber_id) })
+        leave_terminal(terms, id, att)
         feed.close()
         std.tasks.Task.join_ok(move writer)
     }

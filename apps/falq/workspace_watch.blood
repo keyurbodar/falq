@@ -396,12 +396,39 @@ priv fn note_edited_dirs(scm: std.sync.Shared<std.sync.Mutex<ScmState>>, dirs: V
 
 /// Every project, read without the writer when there are `readers`.
 priv fn projects_of(db: std.sync.Shared<std.sync.Mutex<store.Store>>, readers: Option<store.ReaderPool>) -> Vec<store.ProjectRow> needs { std.sys.Fs } {
-    if readers is .Some(rp) && (try rp.list_projects()) is .Ok(rows) { return rows }
-    std.sync.Shared.with_mutex<store.Store, Vec<store.ProjectRow>>(db) { mut s => s.list_projects() ?? [] }
+    read_projects(db, readers) ?? []
+}
+
+/// [[projects_of]], or `.None` when they cannot be read.
+priv fn read_projects(db: std.sync.Shared<std.sync.Mutex<store.Store>>, readers: Option<store.ReaderPool>) -> Option<Vec<store.ProjectRow>> needs { std.sys.Fs } {
+    if readers is .Some(rp) && (try rp.list_projects()) is .Ok(rows) { return .Some(rows) }
+    std.sync.Shared.with_mutex<store.Store, Option<Vec<store.ProjectRow>>>(db) { mut s => (try s.list_projects()).ok() }
+}
+
+/// The roots that still stand for one of `projects`, or for `fallback_dir`.
+priv fn live_roots(roots: [WatchedRoot], projects: [store.ProjectRow], fallback_dir: str) -> Vec<WatchedRoot> {
+    [r.clone() for r in roots if (r.path == fallback_dir && r.workspace_id == "default") || projects.any({ p => p.cwd == r.path && p.id == r.workspace_id })]
+}
+
+priv fn open_project_watch() -> Option<watch.Watch> needs { std.sys.Fs } {
+    open_watch(watch_noise_dirs(), 20u64)
+}
+
+/// Replaces `w` by a watcher of `keep` alone, because one lets go of single roots only when they are deleted. Answers the
+/// roots it has now, or `.None` when no new watcher can be had and `w` stays.
+priv fn rewatch_roots(mut w: watch.Watch, keep: [WatchedRoot]) -> Option<Vec<WatchedRoot>> needs { std.sys.Fs } {
+    let .Some(fresh) = open_project_watch() else { return .None }
+    let out: Vec<WatchedRoot> = []
+    for r in keep {
+        if fresh.attach(r.path) is .Some(id) { out.push(WatchedRoot { root_id: id, ..r.clone() }) }
+    }
+    // Closed only now, so that each root is watched all along.
+    std.mem.replace<watch.Watch>(mut w, move fresh).close()
+    .Some(out)
 }
 
 /// Dynamically watches every project registered in `Store.list_projects()` (plus an optional
-/// `fallback_dir`), auto-attaching newly added projects and publishing coalesced events to
+/// `fallback_dir`), attaching newly added projects, letting go of removed ones and publishing coalesced events to
 /// `workspace:<project_id>` and `app:events`. Changes to prompt inputs invalidate `prompt_cache`, which
 /// caches only while this runs, and so do changes to the extensions and plugins in its home directory. `ready` is set once the initial watches are attached. Returns when `stop` is set or
 /// the watcher fails.
@@ -425,8 +452,7 @@ pub fn run_multi_project_watch_cached(
         }
         if move readers is .Some(rp) { store.ReaderPool.close(move rp) }
     }
-    let w_res: Result<watch.Watch, std.sys.IoError> = try watch.Watch.open(watch.Config { ignore: watch_noise_dirs(), coalesce_ms: 20u64, gitignore: false })
-    let .Ok(w) = w_res else { return }
+    let .Some(w) = open_project_watch() else { return }
     defer { w.close() }
     defer { std.sync.Shared.with<PromptDiscoveryCache, ()>(prompt_cache, { c => c.uncover_all() }) }
     let roots: Vec<WatchedRoot> = []
@@ -435,13 +461,30 @@ pub fn run_multi_project_watch_cached(
         std.sync.Shared.with<PromptDiscoveryCache, ()>(prompt_cache) { c => c.cover(fallback_dir) }
     }
     let home = std.sync.Shared.with<PromptDiscoveryCache, str>(prompt_cache) { c => c.home_dir.clone() }
-    let unwatched: Vec<str> = if home.is_empty() { [] } else { [agent.extensions_dir(home), agent.plugins_dir(home)] }
+    let home_dirs: Vec<str> = if home.is_empty() { [] } else { [agent.extensions_dir(home), agent.plugins_dir(home)] }
+    let unwatched = home_dirs.clone()
+    // The roots of a new watcher, whose old one may have held back events.
+    let unsure: Vec<watch.Overflow> = []
     let batch: Vec<watch.Event> = Vec.with_capacity(32u64)
     let overflows: Vec<watch.Overflow> = []
     let ticks: u64 = 0u64
     while !std.sync.Shared.with<std.sync.Atomic<bool>, bool>(stop, { a => a.load(std.sync.Ordering.Acquire) }) {
         if ticks % 10u64 == 0u64 {
-            let projects = projects_of(db_ref, readers)
+            let known = read_projects(db_ref, readers)
+            // Projects that cannot be read are not gone.
+            let is_known = known.is_some()
+            let projects = known ?? []
+            let kept = live_roots(roots.view_of(), projects.view_of(), fallback_dir)
+            if is_known && kept.len() < roots.len() && rewatch_roots(mut w, kept.view_of()) is .Some(now) {
+                roots = now
+                unwatched = home_dirs.clone()
+                unsure = [watch.Overflow { root_id: r.root_id } for r in roots]
+                std.sync.Shared.with<PromptDiscoveryCache, ()>(prompt_cache) { c =>
+                    c.uncover_all()
+                    for r in roots { c.cover(r.path) }
+                }
+                if scm is .Some(st) { note_edited_dirs(st, [r.path.clone() for r in roots]) }
+            }
             for p in projects {
                 if p.cwd.is_empty() || roots.any({ r => r.path == p.cwd }) {
                     continue
@@ -472,6 +515,7 @@ pub fn run_multi_project_watch_cached(
         }
         // An overflow left queued makes every later `next_batch` return at once.
         let _ = w.take_overflow(mut overflows)
+        overflows.append_move(std.mem.take(mut unsure))
 
         let plan = plan_batch(batch.view_of(), overflows.view_of(), roots.view_of())
         // First, so that a client that reacts to an event already finds the new prompt.

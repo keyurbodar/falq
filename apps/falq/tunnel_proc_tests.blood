@@ -56,12 +56,12 @@ test "remote proc calls are refused for a machine without a tunnel" {
         defer std.sync.Shared.release_mutex<TunnelRegistry>(move registry)
         let events = std.sync.Channel.unbounded<RemoteProcEvent>()
         defer std.sync.Channel.release<RemoteProcEvent>(move events)
-        let started: Result<u64, agent.NodeTunnelError> = try start_remote_proc(registry, "nowhere", realtime.TunnelProcOpen { program: "cat" }, events, 200u64)
+        let started: Result<ProcStream, agent.NodeTunnelError> = try start_remote_proc(registry, "nowhere", realtime.TunnelProcOpen { program: "cat" }, events, 200u64)
         assert started.is_err()
         std.sync.Shared.with_mutex<TunnelRegistry, ()>(registry, { mut r =>
             assert !write_remote_proc(mut r, "nowhere", 1u64, [1u8])
             assert !close_remote_proc_stdin(mut r, "nowhere", 1u64)
-            assert !kill_remote_proc(mut r, "nowhere", 1u64)
+            assert !kill_remote_proc(mut r, "nowhere", ProcStream { generation: 1u64, stream_id: 1u64 })
         })
         // Nothing holds the events channel open any more.
         assert events.recv_timeout(1000000u64) == .Err(.Closed)
@@ -294,7 +294,7 @@ priv fn sh(script: str) -> realtime.TunnelProcOpen {
 priv fn start_error(registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>, open: realtime.TunnelProcOpen) -> str {
     let events = std.sync.Channel.unbounded<RemoteProcEvent>()
     defer std.sync.Channel.release<RemoteProcEvent>(move events)
-    let started: Result<u64, agent.NodeTunnelError> = try start_remote_proc(registry, PROC_MACHINE, open, events, 5000u64)
+    let started: Result<ProcStream, agent.NodeTunnelError> = try start_remote_proc(registry, PROC_MACHINE, open, events, 5000u64)
     match started {
         .Ok(sid) => {
             let _ = std.sync.Shared.with_mutex<TunnelRegistry, bool>(registry, { mut r => kill_remote_proc(mut r, PROC_MACHINE, sid) })
@@ -319,16 +319,16 @@ priv fn drive_procs(
     defer std.sync.Channel.release<RemoteProcEvent>(move echo_events)
     let echo = start_remote_proc(registry, PROC_MACHINE, sh("echo ready; read line; echo \"got:$$line\"; echo oops >&2; exit 3"), echo_events, 5000u64)?
     report.echo_live_mid_run = echo_events.recv_timeout(5000000000u64) == .Ok(.Output { data: std.bytes.of_str("ready\n"), is_stderr: false })
-    report.writes_taken = write_proc(registry, echo, std.bytes.of_str("hello\n").view_of())
+    report.writes_taken = write_proc(registry, echo.stream_id, std.bytes.of_str("hello\n").view_of())
     report.echo = collect_proc(echo_events, 5000u64)
 
     // Binary-safe stdin, then EOF lets `cat` finish on its own.
     let cat_events = std.sync.Channel.unbounded<RemoteProcEvent>()
     defer std.sync.Channel.release<RemoteProcEvent>(move cat_events)
     let cat = start_remote_proc(registry, PROC_MACHINE, realtime.TunnelProcOpen { program: "/bin/cat" }, cat_events, 5000u64)?
-    report.writes_taken = report.writes_taken && write_proc(registry, cat, [0u8, 255u8, 10u8, 27u8])
-    report.writes_taken = report.writes_taken && write_proc(registry, cat, std.bytes.of_str("tail").view_of())
-    report.writes_taken = report.writes_taken && std.sync.Shared.with_mutex<TunnelRegistry, bool>(registry, { mut r => close_remote_proc_stdin(mut r, PROC_MACHINE, cat) })
+    report.writes_taken = report.writes_taken && write_proc(registry, cat.stream_id, [0u8, 255u8, 10u8, 27u8])
+    report.writes_taken = report.writes_taken && write_proc(registry, cat.stream_id, std.bytes.of_str("tail").view_of())
+    report.writes_taken = report.writes_taken && std.sync.Shared.with_mutex<TunnelRegistry, bool>(registry, { mut r => close_remote_proc_stdin(mut r, PROC_MACHINE, cat.stream_id) })
     report.cat = collect_proc(cat_events, 5000u64)
 
     // A kill from the primary ends the stream here at once and reaches the node.
@@ -337,7 +337,7 @@ priv fn drive_procs(
     let sleeper = start_remote_proc(registry, PROC_MACHINE, sh("sleep 30"), kill_events, 5000u64)?
     report.killed_first = std.sync.Shared.with_mutex<TunnelRegistry, bool>(registry, { mut r => kill_remote_proc(mut r, PROC_MACHINE, sleeper) })
     report.killed_again = std.sync.Shared.with_mutex<TunnelRegistry, bool>(registry, { mut r => kill_remote_proc(mut r, PROC_MACHINE, sleeper) })
-    report.write_after_kill = write_proc(registry, sleeper, [1u8])
+    report.write_after_kill = write_proc(registry, sleeper.stream_id, [1u8])
     report.killed_run = collect_proc(kill_events, 2000u64)
 
     report.traversal_error = start_error(registry, realtime.TunnelProcOpen { program: "/bin/cat", cwd: "/tmp/../etc" })
@@ -474,5 +474,46 @@ test "remote proc over the tunnel registry: raw stdin/stdout, stderr, eof, exit 
         assert node_log.exited == 2u64
         assert node_log.cut_off == 1u64
         std.sync.Shared.with_mutex<TunnelRegistry, ()>(registry, { mut r => assert !r.is_attached(PROC_MACHINE) })
+    }
+}
+
+test "a process that started on a connection that is over never touches the stream of the same number on the next one" {
+    provide { std.sys.Host } {
+        let registry = std.sync.Shared.new_mutex<TunnelRegistry>(TunnelRegistry.new()?)
+        defer std.sync.Shared.release_mutex<TunnelRegistry>(move registry)
+        let boxes: Vec<ProcStream> = []
+        let outbox = std.sync.Channel.new<Vec<u8>>(16u64)
+        defer std.sync.Channel.release<Vec<u8>>(move outbox)
+        let first = std.sync.Channel.unbounded<RemoteProcEvent>()
+        let second = std.sync.Channel.unbounded<RemoteProcEvent>()
+        defer std.sync.Channel.release<RemoteProcEvent>(move second)
+        for is_old in [true, false] {
+            let sink = outbox.sink()
+            let _ = std.sync.Shared.with_mutex<TunnelRegistry, Option<(u64, Vec<OrphanedPty>)>>(registry, { mut r => r.attach(PROC_MACHINE, move sink) })
+            let inbox = std.sync.Channel.new<realtime.TunnelRpcReply>(1u64)
+            defer std.sync.Channel.release<realtime.TunnelRpcReply>(move inbox)
+            let reply = inbox.sink()
+            let events = if is_old { first.sink() } else { second.sink() }
+            let opened = std.sync.Shared.with_mutex<TunnelRegistry, Option<ProcStream>>(registry, { mut r => open_remote_proc(mut r, PROC_MACHINE, sh("x"), move reply, move events) })
+            if opened is .Some(at) { boxes.push(at) }
+        }
+        assert boxes.len() == 2u64 && boxes[0].stream_id == boxes[1].stream_id && boxes[0].generation != boxes[1].generation
+
+        let queued = outbox.len()
+        let linked: Result<agent.RemoteProcLink, agent.NodeTunnelError> = try link_started_proc(registry, PROC_MACHINE, boxes[0], move first)
+        let why = match move linked {
+            .Ok(link) => {
+                agent.RemoteProcLink.close(move link)
+                ""
+            }
+            .Err(e) => e.message
+        }
+        assert why.contains("dropped") && outbox.len() == queued
+        std.sync.Shared.with_mutex<TunnelRegistry, ()>(registry, { mut r =>
+            let _ = r.with_node<()>(PROC_MACHINE, { mut h =>
+                assert h.links.is_empty() && h.procs.contains(boxes[1].stream_id)
+            })
+            assert !kill_remote_proc(mut r, PROC_MACHINE, boxes[0]) && kill_remote_proc(mut r, PROC_MACHINE, boxes[1])
+        })
     }
 }

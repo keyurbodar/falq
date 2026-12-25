@@ -20,6 +20,40 @@ pub struct TurnTrack {
     pub plan: str = ""
 }
 
+/// The most bytes of old and new text together that are compared for one edit.
+priv const EDIT_DIFF_MAX_BYTES: u64 = 262_144u64
+
+/// The first of `keys` that `args` has text for.
+priv fn first_text(args: std.json.Value, keys: [str]) -> Option<str> {
+    for key in keys {
+        if args.get_view(key) is .Some(v) && v.as_str() is .Some(text) { return .Some(text) }
+    }
+    .None
+}
+
+/// The hunks that lead from the old text of an edit to the new one, without file headers; "" for a call that is no edit,
+/// brings its own patch or is too large. `args_json` is what the tool was called with.
+priv fn edit_diff_of(args_json: str) -> str {
+    // Most calls are no edits, and need no parsing.
+    if !args_json.contains("\"old") { return "" }
+    let args = std.json.Value.parse(args_json) ?? return ""
+    if first_text(args, ["diff_str", "diffStr", "patch"]) is .Some(_) { return "" }
+    let .Some(before) = first_text(args, ["old_str", "oldStr", "old_string"]) else { return "" }
+    let .Some(after) = first_text(args, ["new_str", "newStr", "new_string"]) else { return "" }
+    if before == after || before.len() + after.len() > EDIT_DIFF_MAX_BYTES { return "" }
+    let patch = std.text.from_utf8_lossy(diff.format_unified(before, after, "a", "b", 3u64).view_of())
+    let at = patch.find("@@ ") catch { NotFound {} => return "" }
+    patch[at..patch.len()].clone()
+}
+
+/// Puts the diff of an edit into the `diff_str` of its item's `meta_json`, so that no client has to compute it. The secrets in
+/// `i.content` must be replaced before.
+priv fn keep_edit_diff(mut i: store.TurnItemRow) {
+    if i.kind != "tool_call" || i.meta_json != "{}" { return }
+    let hunks = edit_diff_of(i.content)
+    if !hunks.is_empty() { i.meta_json = "{\"diff_str\":${std.json.encode(hunks)}}" }
+}
+
 priv fn clip_item(text: str) -> str {
     if text.len() <= ITEM_MAX_BYTES { text.clone() } else { "${text[0u64..text.floor_char_boundary(ITEM_MAX_BYTES)]}\n[Truncated: ${text.len()} bytes in full.]" }
 }
@@ -162,7 +196,12 @@ priv fn store_items(
     }
     let now_ms = wall_ms()
     let rows = std.sync.Shared.with_mutex<agent.SecretScrubber, Vec<store.TurnItemRow>>(scrubber) { mut s =>
-        [store.TurnItemRow { thread_id: thread_id.clone(), content: clip_item(s.scrub(i.content)), created_at: now_ms, ..i.clone() } for i in items]
+        [store.TurnItemRow { thread_id: thread_id.clone(), content: s.scrub(i.content), created_at: now_ms, ..i.clone() } for i in items]
+    }
+    for i in mut rows {
+        // From the whole text: what is clipped is no JSON any more.
+        keep_edit_diff(mut i)
+        i.content = clip_item(i.content)
     }
     append_items(db_ref, logs, rows.view_of())
 }

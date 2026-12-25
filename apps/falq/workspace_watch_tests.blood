@@ -567,3 +567,65 @@ test "run_extension_watcher rebuilds edited extensions and broadcasts extensions
         assert built_hash.len() == 64u64
     }
 }
+
+test "only roots that no project stands for are let go, and the new watcher watches the rest alone" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-ws-release")?
+        defer { td.close() ?? () }
+        let w = open_project_watch() ?? return
+        defer { w.close() }
+        let roots: Vec<WatchedRoot> = []
+        for id in ["default", "a", "b"] {
+            let dir = "${td.path()}/${id}"
+            std.sys.Fs.make_dir_all("${dir}/src")?
+            if w.attach(dir) is .Some(rid) { roots.push(WatchedRoot { path: dir, workspace_id: id.clone(), root_id: rid }) }
+        }
+        assert w.count() == 6u64
+        let row = store.ProjectRow { id: "b", name: "B", cwd: "${td.path()}/b", machine_id: "local", setup_script: "", created_at: 1i64, updated_at: 1i64 }
+        let kept = live_roots(roots.view_of(), [row], "${td.path()}/default")
+        assert [r.workspace_id.clone() for r in kept] == ["default", "b"]
+        let now = rewatch_roots(mut w, kept.view_of()) ?? []
+        assert [r.workspace_id.clone() for r in now] == ["default", "b"] && w.count() == 4u64
+    }
+}
+
+test "run_multi_project_watch_cached lets go of a removed project and still reports the others" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+        let td = std.r#test.TempDir.with_prefix("falq-ws-gone")?
+        defer { td.close() ?? () }
+        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        for id in ["gone", "kept"] {
+            std.sys.Fs.make_dir_all("${td.path()}/${id}")?
+            save_project(shared, id, "${td.path()}/${id}")?
+        }
+        let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("w-gone")?)
+        defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer { std.sync.Shared.release_atomic<bool>(move stop) }
+        let ready = std.sync.Shared.new_atomic<bool>(false)
+        defer { std.sync.Shared.release_atomic<bool>(move ready) }
+        let cache = PromptDiscoveryCache.new()
+        defer { PromptDiscoveryCache.release(move cache) }
+        let (was_told, saw_kept, saw_gone) = scope {
+            let t = fork { run_multi_project_watch_cached(shared, "", hub, stop, cache, .Some(ready.share())) }
+            let removed = await_ready(ready) && std.sync.Shared.with_mutex<store.Store, bool>(shared) { mut s => s.delete_project("gone") ?? false }
+            // The new watcher says that the remaining project may have changed meanwhile. Projects are read again every two
+            // seconds, which is as long as one wait lasts.
+            let was_told = removed && [0u64, 1u64, 2u64].any({ _ => await_topic_data(hub, "workspace:kept", "\"kind\":\"rescan\"") })
+            let _ = put_text("${td.path()}/gone/a.txt", "x")
+            let _ = put_text("${td.path()}/kept/a.txt", "x")
+            let saw_kept = await_topic_data(hub, "workspace:kept", "/kept/a.txt")
+            let saw_gone = has_events(hub, "workspace:gone")
+            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop, { a => a.store(true, std.sync.Ordering.Release) })
+            std.tasks.Task.join_ok(move t)
+            (was_told, saw_kept, saw_gone)
+        }
+        assert was_told && saw_kept && !saw_gone
+    }
+}
+
+/// Whether anything was published to `topic` so far.
+priv fn has_events(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>, topic: str) -> bool {
+    !std.sync.Shared.with_mutex<agent.EventHubState, agent.Catchup>(hub, { mut st => st.catch_up(topic, 0u64, "") }).frames.is_empty()
+}

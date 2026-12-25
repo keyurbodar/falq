@@ -437,3 +437,50 @@ test "falq ext CLI new/info/check/apply/errors/reset and agent ext_* tools refus
         assert fallback is .Some(p2) && std.path.is_abs(p2) && p2.ends_with("/scripts/falq_ext_verify.mjs")
     }
 }
+
+test "an extension that config.toml switches on again builds, and applies from two places take turns" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+        let td = std.r#test.TempDir.with_prefix("falq-ext-again")?
+        defer { td.close() ?? () }
+        let home = "${td.path()}/home"
+        let config = "${home}/.falq/config.toml"
+        let _ = write_demo_fullstack_ext(home, "again")?
+        let fx = ext_test_runtime(home, config)?
+        defer { FalqRuntime.close(move fx) }
+        let ext_host = std.sync.Shared.new_mutex<ExtHostState>(ExtHostState.new("${td.path()}/data"))
+        defer { std.sync.Shared.release_mutex<ExtHostState>(move ext_host) }
+        for (enabled, phase) in [(true, durable.PluginPhase.Active), (false, durable.PluginPhase.Disabled), (true, durable.PluginPhase.Active)] {
+            let _ = agent.set_extension_enabled_in_config(config, "again", enabled)?
+            let _ = reload_falq_config(fx.config_path, fx.config_shared, fx.hub)
+            std.sync.Shared.with<PromptDiscoveryCache, ()>(fx.discovery_cache) { c => c.invalidate() }
+            let reply = apply_extensions_live(fx, ext_host, "", "watch")
+            assert reply.ok && reply.results.len() == (if enabled { 1u64 } else { 0u64 })
+            assert std.sync.Shared.with_mutex<ExtHostState, bool>(ext_host) { mut st => st.lifecycles.get_cloned("again") is .Some(lc) && lc.phase == phase && !st.is_applying }
+        }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        let (one, two) = scope {
+            let t = fork { apply_from_cell(cell, ext_host) }
+            let mine = apply_extensions_live(fx, ext_host, "", "apply")
+            (std.tasks.Task.join_ok(move t), mine)
+        }
+        assert one.ok && two.ok && one.epoch != two.epoch
+    }
+}
+
+/// What the watcher of extensions does when a file changed.
+priv fn apply_from_cell(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>) -> ExtApplyReply needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let fx = FalqRuntime.from_cell(cell)
+    defer FalqRuntime.close(move fx)
+    apply_extensions_live(fx, ext_host, "", "watch")
+}
+
+priv fn ext_test_runtime(home: str, config: str) -> FalqRuntime needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { std.sys.IoError, bsqlite.Error } {
+    let db = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+    defer { std.sync.Shared.release_mutex_with<store.Store>(move db, { move s => s.close() }) }
+    let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-again")?)
+    defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
+    let subs = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
+    defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subs) }
+    FalqRuntime.open(db, hub, subs, EXT_TEST_JWT, 2u64, .None, store.Config.default_config(), "", config, home, agent.sanitized_child_env())?
+}

@@ -1313,3 +1313,30 @@ test "a page behind a proxy is of this origin by the first X-Forwarded-Host or t
         }
     }
 }
+
+test "a client that leaves before it is greeted lets go of its terminal" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new()?)
+        defer std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, { move t => t.close_all() })
+        let open = realtime.TunnelPtyOpen { cwd: "/", rows: 5u64, cols: 40u64 }
+        assert provide { agent.NodeTunnel.None } { ensure_terminal(terms, "t", "local", open) } is .Ok(_)
+        let feed = agent.new_term_feed()
+        defer std.sync.Channel.release<agent.TermFeed>(move feed)
+        let sink = feed.sink()
+        let attached = std.sync.Shared.with_mutex<agent.TerminalHubState, Option<agent.TermAttachment>>(terms, { mut st => st.attach("t", move sink) })
+        let .Some(att) = attached else {
+            assert false
+            return
+        }
+        leave_terminal(terms, "t", att)
+        // The feed ends with its last sender.
+        let ended = false
+        for _ in 0u64..100u64 {
+            if feed.recv_timeout(10_000_000u64) is .Err(.Closed) {
+                ended = true
+                break
+            }
+        }
+        assert ended
+    }
+}

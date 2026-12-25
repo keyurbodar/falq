@@ -1710,3 +1710,54 @@ test "an async side question is stored and answered in the background, and shutd
         }
     }
 }
+
+test "a turn with a fresh context leaves the thread its session, and one on another harness leaves it its harness" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.McpTools.None, agent.NoopTurnControl, agent.AcpTerminalBridge.None, agent.SilentEventSink, agent.NoopProcessTracker, agent.ApprovalDetails.None, NativeSessions.None, http.Client.Stub(http.ClientStubConfig {}) } {
+        let fx = test_runtime("", acp_config())?
+        defer { FalqRuntime.close(move fx) }
+        add_thread(fx, "t", ".", "local", "codex")
+        remember_provider_session(fx.db, "t", "mock", "before")
+        for (is_fresh, session) in [(true, "before"), (false, "s-1")] {
+            // Without the row, the agent is not asked for a session it never had.
+            let _ = run_external_turn(ExternalTurn { harness: "mock", thread_id: "t", cwd: ".", thread: .None, prompt: "hi", model: "", interaction_mode: "default", config: fx.current_config(), fresh_context: is_fresh }, fx.db)?
+            let row = std.sync.Shared.with_mutex<store.Store, Result<Option<store.ThreadRow>, bsqlite.Error>>(fx.db) { mut s => try s.get_thread("t") }?
+            assert row is .Some(t) && t.harness == "codex" && agent.get_provider_session(t.provider_session_ids_json, "mock") == .Some(session.clone())
+        }
+
+        // A thread without a harness takes the one it ran on, and a person's choice counts over what it has.
+        add_thread(fx, "n", ".", "local", "")
+        for (harness, is_choice, want) in [("mock", false, "mock"), ("codex", false, "mock"), ("codex", true, "codex")] {
+            remember_provider_session(fx.db, "n", harness, "s", is_choice)
+            let row = std.sync.Shared.with_mutex<store.Store, Result<Option<store.ThreadRow>, bsqlite.Error>>(fx.db) { mut s => try s.get_thread("n") }?
+            assert row is .Some(t) && t.harness == want
+        }
+    }
+}
+
+test "the stored call of an edit brings its diff, without secrets, and other calls bring none" {
+    let hunks = edit_diff_of("{\"path\":\"a\",\"old_str\":\"one\\ntwo\\n\",\"new_str\":\"one\\n2\\n\"}")
+    assert hunks == "@@ -1,2 +1,2 @@\n one\n-two\n+2\n"
+    for (old, new) in [("oldStr", "newStr"), ("old_string", "new_string")] {
+        assert edit_diff_of("{\"${old}\":\"one\\ntwo\\n\",\"${new}\":\"one\\n2\\n\"}") == hunks
+    }
+    let big = "x".repeat(EDIT_DIFF_MAX_BYTES)
+    for args in ["", "{\"old", "{\"path\":\"a\"}", "{\"old_str\":\"a\"}", "{\"old_str\":\"a\",\"new_str\":\"a\"}", "{\"old_str\":\"a\",\"new_str\":\"b\",\"diff_str\":\"@@\"}", "{\"old_str\":\"a\",\"new_str\":\"b\",\"diffStr\":\"@@\"}", "{\"old_str\":\"${big}\",\"new_str\":\"b\"}"] {
+        assert edit_diff_of(args) == ""
+    }
+
+    provide { std.sys.Host } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        add_thread(fx, "t")
+        std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s => try s.upsert_durable_turn(store.DurableTurnRow { id: "u", thread_id: "t", op_id: "u", phase: "running", prompt: "p", created_at: 1i64 }) }?
+        let secret = "ghp_${"a1B2".repeat(9u64)}"
+        // The arguments are clipped, and the diff is whole.
+        let long = "y".repeat(ITEM_MAX_BYTES)
+        let edit = store.TurnItemRow { kind: "tool_call", ..bare_item("u", "a", "{\"old_str\":\"${secret}\",\"new_str\":\"${long}\"}") }
+        store_items(fx.db, fx.telemetry.logs, fx.scrubber, "t", [edit, store.TurnItemRow { kind: "tool_call", ..bare_item("u", "b", "{\"command\":\"ls\"}") }])
+        let page = std.sync.Shared.with_mutex<store.Store, Result<(Vec<store.TurnItemRow>, bool), bsqlite.Error>>(fx.db) { mut s => try list_items_before(mut s, "t", 0i64, 10i64) }?
+        assert page.0.len() == 2u64 && page.0[1].meta_json == "{}" && page.0[0].content.contains("[Truncated: ")
+        let meta = std.json.Value.parse(page.0[0].meta_json)?
+        assert json_str(meta, "diff_str").contains("+${long}") && !page.0[0].meta_json.contains(secret)
+    }
+}

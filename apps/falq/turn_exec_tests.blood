@@ -6,7 +6,7 @@ priv layer ScriptLlm: agent.Llm {
     fn complete(_model: str, _system_prompt: str, messages: [agent.Message], _on_delta: agent.LlmDelta -> bool) -> agent.LlmReply fails { agent.LlmError } {
         let last = messages[messages.len() - 1u64].content.clone()
         if last == "fail" {
-            fail agent.LlmError { status: 500u64, message: "scripted failure" }
+            fail agent.LlmError { status: 400u64, message: "scripted failure" }
         }
         let words = std.text.splitn(last, " ", 3u64)
         let calls: Vec<agent.ToolCall> = []
@@ -1277,5 +1277,186 @@ test "the MCP tools of an extension are not offered under a name that model prov
                 assert [t.name.clone() for t in agent.McpTools.direct_tools()] == ["mcp__db__query"]
             }
         }
+    }
+}
+
+/// Sends the n-th request to the path `/n`, so that a stub can answer each one differently.
+priv layer NumberedClient(sent: std.sync.Shared<std.sync.Mutex<u64>>): http.Client needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let n = std.sync.Shared.with_mutex<u64, u64>(sent) { mut n =>
+            n += 1u64
+            n
+        }
+        http.Client.open(http.ClientRequest { url: "https://main.test/${n}", ..req.clone() })?
+    }
+
+    ..
+}
+
+/// A streamed reply that calls `tool_load` with `args`.
+priv fn tool_load_reply(args: str) -> str {
+    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"function\":{\"name\":\"tool_load\",\"arguments\":${std.json.encode(args)}}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+}
+
+/// The names of the tools a chat completions request offers, in order.
+priv fn offered_names(req: http.ClientRequest) -> Vec<str> {
+    let .Json { data } = req.body else { return [] }
+    let tools = (std.json.Value.parse(data) ?? .Null).get("tools") ?? return []
+    let .List { items } = tools else { return [] }
+    let out: Vec<str> = []
+    for i in 0u64..items.len() {
+        out.push(((items[i].get("function") ?? .Null).get("name") ?? .Null).as_str() ?? "")
+    }
+    out
+}
+
+test "tool_load offers the tools it unlocks from the next request on, after those that were there" {
+    let headers = http.ResponseHead.new(200u16).with_header("content-type", "text/event-stream")?.headers
+    let bodies = [
+        tool_load_reply("{\"names\":[\"ast\"]}"),
+        tool_load_reply("{\"names\":[\"archive\",\"ast\"]}"),
+        "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+    ]
+    let stub = http.ClientStubConfig.empty()
+    for i in 0u64..bodies.len() {
+        stub = stub.with_route(http.StubRoute.ok(.Post, .Exact { path: "/${i + 1u64}" }, 200u16, headers.clone(), std.bytes.of_str(bodies[i])))
+    }
+    let sent = std.sync.Shared.new_mutex<u64>(0u64)
+    defer std.sync.Shared.release_mutex<u64>(move sent)
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.McpTools.None, WebTools.None, agent.Embedder.None, http.Client.Stub(stub), ScriptLlm, LocalTools } {
+        let cfg = store.Config.default_config()
+        cfg.agent.default_model = "main/kimi"
+        cfg.agent.approval_mode = "never"
+        cfg.providers.insert("main", store.ProviderConfig { base_url: "https://main.test/v1", api_key: "k" })
+        let fx = test_runtime("", cfg, "/etc/falq.toml")?
+        defer { FalqRuntime.close(move fx) }
+        add_thread(fx, "t")
+        assert add_plugin(fx, agent.PluginManifest { id: "calc", name: "calc", tools: [agent.PluginToolDef { name: "add", command: "true" }] })
+        assert queue_turn(fx, "t", "hi") is .Queued
+        provide { NumberedClient(sent) } {
+            assert fx.turns.work_available({ job => execute_turn(fx, job) }) == 1u64
+        }
+        assert texts(fx, "t") == "user=hi|assistant=done"
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 3u64
+        let offered = [offered_names(r) for r in reqs]
+        let core = [n.clone() for n in offered[0] if n != "plugin__calc__add"]
+        assert core.contains("tool_load") && !core.contains("ast") && !core.contains("archive") && !core.contains("ask_user") && !core.contains("read_skill")
+        let loaded = ["ast", "archive"]
+        for i in 0u64..3u64 {
+            let want = core.clone()
+            for k in 0u64..i { want.push(loaded[k].clone()) }
+            want.push("plugin__calc__add")
+            assert offered[i] == want
+        }
+        // The prompt says the same in every request, and names what can be unlocked.
+        for r in reqs {
+            assert r.body is .Json { data } && data.contains("ast/syntax_search/fuzzy_find") && data.contains("autonomous software engineering agent")
+        }
+
+        // After a restart the journal answers the calls, and what they unlocked is offered again.
+        assert journaled_tool_loads(fx, "turn:t", agent.ToolSpecFilter { lean_core: true }) == ["ast", "archive"]
+        assert journaled_tool_loads(fx, "turn:none", agent.ToolSpecFilter { lean_core: true }).is_empty()
+    }
+}
+
+test "plan mode refuses ast pattern_replace and still allows pattern_search" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("falq-plan-pattern")?
+        defer { td.close() ?? () }
+        let path = "${td.path()}/a.ts"
+        std.sys.write_text(path, "old_fn(1)\n")?
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        let args = "\"path\":\"${path}\",\"pattern\":\"old_fn($$X)\""
+        let replace = "call ast {\"op\":\"pattern_replace\",${args},\"replacement\":\"new_fn($$X)\"}"
+        assert queue_turn(fx, "write", replace, "plan") is .Queued
+        assert queue_turn(fx, "look", "call ast {\"op\":\"pattern_search\",${args}}", "plan") is .Queued
+        assert drain_native(fx) == 2u64
+        assert texts(fx, "write").contains("plan") && !texts(fx, "write").contains("+new_fn") && std.sys.Fs.read_text(path)? == "old_fn(1)\n"
+        assert texts(fx, "look").contains("a.ts:1:1: old_fn(1)")
+        assert queue_turn(fx, "go", replace) is .Queued
+        assert drain_native(fx) == 1u64
+        assert std.sys.Fs.read_text(path)? == "new_fn(1)\n"
+    }
+}
+
+/// Calls `probe` once, as many tokens as it has messages, and then answers, or fails when the prompt is `fail`.
+priv layer MeteredLlm: agent.Llm {
+    fn complete(_model: str, _system_prompt: str, messages: [agent.Message], _on_delta: agent.LlmDelta -> bool) -> agent.LlmReply fails { agent.LlmError } {
+        let usage = agent.TokenUsage { input_tokens: 100i64, output_tokens: 7i64, cache_read_tokens: 40i64, cost_micro_usd: 1_250_004i64 }
+        if messages.len() == 1u64 {
+            return agent.LlmReply { text: "", thinking: "", tool_calls: [agent.ToolCall { id: "c1", name: "probe", args_json: "{}" }], usage: usage }
+        }
+        if messages[0].content == "fail" {
+            fail agent.LlmError { status: 400u64, message: "no \"luck\"" }
+        }
+        agent.LlmReply { text: "all\ndone", thinking: "", tool_calls: [], usage: usage }
+    }
+}
+
+/// Runs `falq ask` for `ask` with a worker beside it, and returns whether it succeeded and what it printed.
+priv fn ask_output(ask: AskRequest) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, bsqlite.Error, cache.Error, std.Malformed } {
+    let fx = test_runtime("")?
+    defer { FalqRuntime.close(move fx) }
+    let cell = fx.to_cell()
+    defer { FalqRuntime.close_cell(move cell) }
+    provide { std.sys.Stdio.Capture } {
+        let ok = scope {
+            let worker = fork { metered_worker(cell) }
+            let ok = answer_ask(fx, ask)
+            fx.turns.stop()
+            std.tasks.Task.join_ok(move worker)
+            ok
+        }
+        (ok, std.sys.Stdio.CaptureControl.stdout_text()?)
+    }
+}
+
+priv fn metered_worker(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    let fx = FalqRuntime.from_cell(cell)
+    defer FalqRuntime.close(move fx)
+    provide { http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.McpTools.None, WebTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig {}), MeteredLlm, ScriptTools(cell) } {
+        fx.turns.work { job => execute_turn(fx, job) }
+    }
+}
+
+test "falq ask --stream-json prints an event per line as the turn goes, and what it used even when it fails" {
+    let ask = parse_ask(["--stream-json", "--model=main/kimi", "hi", "there"]) ?? AskRequest { prompt: "" }
+    assert ask.stream_json && !ask.as_json && ask.prompt == "hi there"
+    assert parse_ask(["hi", "--json"]) is .Some(plain) && plain.as_json && !plain.stream_json
+    assert parse_ask(["--", "--stream-json"]) is .Some(words) && !words.stream_json && words.prompt == "--stream-json"
+
+    let once = "{\"input_tokens\":100,\"output_tokens\":7,\"cache_read_tokens\":40,\"cost_usd\":\"1.250004\"}"
+    let twice = "{\"input_tokens\":200,\"output_tokens\":14,\"cache_read_tokens\":80,\"cost_usd\":\"2.500008\"}"
+    let start = "{\"type\":\"turn_start\",\"thread_id\":\"cli-ask\",\"model\":\"main/kimi\",\"harness\":\"adk\"}\n{\"type\":\"tool_start\",\"call_id\":\"c1\",\"name\":\"probe\"}\n{\"type\":\"tool_end\",\"call_id\":\"c1\",\"name\":\"probe\",\"blocked\":false}\n{\"type\":\"step_end\",\"step\":1,\"tool_calls\":1,\"usage\":${once},\"cumulative\":${once}}\n"
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (ok, out) = ask_output(ask)?
+        assert ok
+        assert out == "${start}{\"type\":\"step_end\",\"step\":2,\"tool_calls\":0,\"usage\":${once},\"cumulative\":${twice}}\n{\"type\":\"turn_end\",\"ok\":true,\"thread_id\":\"cli-ask\",\"turn_id\":\"turn:cli-ask:ask\",\"phase\":\"done\",\"harness\":\"adk\",\"model\":\"main/kimi\",\"text\":\"all\\ndone\",\"error\":\"\",\"usage\":${twice}}\n"
+
+        let (failed_ok, failed) = ask_output(AskRequest { prompt: "fail", ..ask.clone() })?
+        assert !failed_ok && failed.starts_with(start)
+        assert failed.contains("{\"type\":\"turn_end\",\"ok\":false,") && failed.contains("\"phase\":\"failed\"") && failed.ends_with("\"usage\":${once}}\n")
+
+        // `--json` is one object, as before.
+        let (_, whole) = ask_output(AskRequest { stream_json: false, as_json: true, ..ask.clone() })?
+        assert whole.starts_with("{\"ok\":true,\"thread_id\":\"cli-ask\",") && whole.lines().len() == 1u64
+    }
+}
+
+test "a subagent's steps and totals stay off its parent's stream, unlike its tools" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        add_thread(fx, "p")
+        let _ = start_subagent(fx, delegate_input("a", "call probe {}"), agent.TurnOptions {}, "", false)?
+        assert drain(fx) == 1u64
+        let seen = frames(fx, "p")
+        assert seen.contains("tool_finished") && !seen.contains("step_finished") && !seen.contains("turn_finished")
+        assert queue_turn(fx, "p", "call probe {}") is .Queued
+        assert drain(fx) == 1u64
+        assert frames(fx, "p").contains("step_finished") && frames(fx, "p").contains("turn_finished")
     }
 }

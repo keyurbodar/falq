@@ -73,7 +73,7 @@ test "the model finds an external MCP tool with mcp_tool_search and runs it with
         let job = agent.TurnJob { turn_id: "turn:t:mcp", thread_id: "t", op_id: "mcp", prompt: "weather in Oslo?" }
         let req = agent.TurnRequest { thread_id: "t", model: "", system_prompt: "", prompt: "weather in Oslo?" }
         let env_snap = std.sys.Env.snapshot()
-        provide { std.tasks.PoolTasks, agent.VaultSecrets(shared, key), http.Client.Stub(http.ClientStubConfig {}), http.Call.FromClient, http.SseHub.Memory(http.SseHubConfig {}), agent.LiveFanout.None, DiscoveringLlm, LocalTools, agent.SilentEventSink, agent.Embedder.None, WebTools.None } {
+        provide { std.tasks.PoolTasks, agent.VaultSecrets(shared, key), http.Client.Stub(http.ClientStubConfig {}), http.Call.FromClient, http.SseHub.Memory(http.SseHubConfig {}), agent.LiveFanout.None, DiscoveringLlm, LocalTools, agent.SilentEventSink, agent.Embedder.None, WebTools.None, ToolLoadout.None } {
             provide { agent.McpToolsLive(state, env_snap) } {
                 provide { FalqServerTools(cell, job, false, "", "", ActivePlugins {}) } {
                     let out = agent.run_turn(req, [])?
@@ -227,7 +227,7 @@ test "file tools: a ranged read does not go stale, edits are checkpointed once, 
             http.Client.Stub(http.ClientStubConfig {}),
             FalqApiLive(f.db, resolve_vault_key_bytes(), "jwt", f.hub, f.terms, f.subagents, f.cell),
         } {
-            provide { FalqServerTools(f.cell, job, false, "", "", ActivePlugins {}) } {
+            provide { ToolLoadout.None, FalqServerTools(f.cell, job, false, "", "", ActivePlugins {}) } {
                 assert run_tool("read_file", "{\"path\":\"${path}\",\"offset\":2,\"limit\":1}") == "    one()\n"
                 // The stamp covers the whole file, so the partial read above is not a stale one.
                 let diff = run_tool("edit_file", "{\"path\":\"${path}\",\"old_str\":\"one()\",\"new_str\":\"uno()\"}")
@@ -267,7 +267,7 @@ test "file tools: a ranged read does not go stale, edits are checkpointed once, 
 }
 
 test "file tools: generated files need an override, and secrets reach the model only as placeholders it cannot write back" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, LocalTools } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, LocalTools } {
         let td = std.r#test.TempDir.with_prefix("falq-guard-tools")?
         defer { td.close() ?? () }
         let f = ToolFixture.open()?
@@ -355,7 +355,7 @@ test "redacting twice changes nothing, and JSON keeps its spelling unless it hol
 }
 
 test "a close but inexact edit applies, says which lines it took, and undoes from one checkpoint" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, LocalTools } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, LocalTools } {
         let td = std.r#test.TempDir.with_prefix("falq-fuzzy")?
         defer { td.close() ?? () }
         let f = ToolFixture.open()?
@@ -393,7 +393,7 @@ test "a close but inexact edit applies, says which lines it took, and undoes fro
 }
 
 test "skills are read from and written to the turn's own directory" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, LocalTools } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, LocalTools } {
         let td = std.r#test.TempDir.with_prefix("falq-skills")?
         defer { td.close() ?? () }
         let f = ToolFixture.open()?
@@ -417,7 +417,7 @@ test "web tools run on the server, refuse private addresses, and leave other MCP
         let cooldowns = open_search_cooldowns()?
         defer { close_search_cooldowns(move cooldowns) }
         let job = agent.TurnJob { turn_id: "turn:t:web", thread_id: "t", op_id: "web", prompt: "" }
-        provide { agent.McpTools.None, FalqWebToolsLive(cooldowns, "", "") } {
+        provide { agent.McpTools.None, FalqWebToolsLive(cooldowns, "", ""), ToolLoadout.None } {
             // A remote thread's web tools do not go to its machine either.
             for is_remote in [false, true] {
                 provide { FalqServerTools(f.cell, job, is_remote, "", "", ActivePlugins {}) } { check_web_tools() }
@@ -443,7 +443,7 @@ priv fn pick_color(
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
     job: agent.TurnJob,
 ) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.SseHub, agent.LiveFanout, agent.ToolRunner, agent.McpTools, agent.Embedder } {
-    provide { WebTools.None, FalqServerTools(cell, job, false, "", "", ActivePlugins {}) } {
+    provide { WebTools.None, ToolLoadout.None, FalqServerTools(cell, job, false, "", "", ActivePlugins {}) } {
         run_tool("mcp_tool_call", "{\"server\":\"asker\",\"name\":\"pick\"}")
     }
 }
@@ -628,7 +628,7 @@ test "plugin tools and hooks get their own vault secrets with the startup PATH, 
             for id in ["a", "b", "a:x"] { std.sys.Fs.remove("${td.path()}/${id}.log")? }
 
             let job = agent.TurnJob { turn_id: "turn:t:env", thread_id: "t", op_id: "env", prompt: "" }
-            provide { FalqServerTools(f.cell, job, false, "", "", plugins_in(f.cell, "")) } {
+            provide { ToolLoadout.None, FalqServerTools(f.cell, job, false, "", "", plugins_in(f.cell, "")) } {
                 assert run_tool("plugin__a__env", "{}") == env_a
                 for (id, want) in [("a", env_a.clone()), ("b", env_b.clone()), ("a:x", env_ax.clone())] {
                     assert std.sys.Fs.read_text("${td.path()}/${id}.log")?.trim() == want
@@ -666,7 +666,7 @@ priv fn hook_toml(needle: str, reply: str) -> str {
 }
 
 test "a repository's own plugins are neither listed nor run until the server trusts them" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, LocalTools } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, LocalTools } {
         let td = std.r#test.TempDir.with_prefix("falq-untrusted")?
         defer { td.close() ?? () }
         let f = ToolFixture.open()?
@@ -704,7 +704,7 @@ test "a repository's own plugins are neither listed nor run until the server tru
 }
 
 test "before_tool hooks block a write before it happens, rewrite arguments in turn, and otherwise allow the call" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, LocalTools } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, LocalTools } {
         let td = std.r#test.TempDir.with_prefix("falq-before-tool")?
         defer { td.close() ?? () }
         let f = ToolFixture.open()?
@@ -751,7 +751,7 @@ test "before_tool hooks block a write before it happens, rewrite arguments in tu
 }
 
 test "a hook cannot rewrite a secret into its placeholder, lead a worktree's call outside it, or see a sibling's secrets" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, LocalTools } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, LocalTools } {
         let td = std.r#test.TempDir.with_prefix("falq-hook-secrets")?
         defer { td.close() ?? () }
         let f = ToolFixture.open()?
@@ -793,7 +793,7 @@ test "a hook cannot rewrite a secret into its placeholder, lead a worktree's cal
 }
 
 test "apply_patch, ast and archive run under leases, are checkpointed, and undo" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, LocalTools } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, LocalTools } {
         let td = std.r#test.TempDir.with_prefix("falq-native-tools")?
         defer { td.close() ?? () }
         let f = ToolFixture.open()?
@@ -860,8 +860,185 @@ test "apply_patch, ast and archive run under leases, are checkpointed, and undo"
     }
 }
 
+priv fn lease_count(fx: FalqRuntime) -> u64 {
+    std.sync.Shared.with_mutex<durable.FileGuardState, u64>(fx.file_guard) { mut g => g.lease_count() }
+}
+
+test "ast pattern_replace leases and checkpoints every file before it writes the first, and writes none when one is refused" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, LocalTools } {
+        let td = std.r#test.TempDir.with_prefix("falq-pattern-guard")?
+        defer { td.close() ?? () }
+        let f = ToolFixture.open()?
+        defer { f.close() }
+        let fx = FalqRuntime.from_cell(f.cell)
+        defer { FalqRuntime.close(move fx) }
+        let dir = std.path.resolve(td.path())?
+        let root = "${dir}/wt"
+        std.sys.Fs.make_dir_all("${root}/src/deep")?
+        let files: Vec<(str, str)> = [
+            ("${root}/src/a.ts", "const x = old_fn(1, 2)\n--old_fn(3)\n"),
+            ("${root}/src/deep/with space.py", "def go():\n    return old_fn()\n"),
+            ("${root}/src/gen.ts", "// @generated\nold_fn(9)\n"),
+            ("${root}/src/other.ts", "keep(1)\n"),
+            ("${dir}/outside.ts", "old_fn(0)\n"),
+        ]
+        for (path, text) in files { std.sys.write_text(path, text)? }
+        std.sys.Fs.symlink("${dir}/outside.ts", "${root}/link.ts")?
+        let (a, b) = (files[0].0.clone(), files[1].0.clone())
+        let job = agent.TurnJob { turn_id: "turn:t:pat", thread_id: "t", op_id: "pat", prompt: "" }
+        let change = "\"op\":\"pattern_replace\",\"pattern\":\"old_fn($$$$$$ARGS)\",\"replacement\":\"new_fn(ctx, $$$$$$ARGS)\""
+        provide { FalqServerTools(f.cell, job, false, root, root, ActivePlugins {}) } {
+            provide { RootedTools(root) } {
+                assert run_tool("ast", "{\"op\":\"pattern_search\",\"dir\":\"src\",\"pattern\":\"old_fn($$$$$$A)\",\"limit\":1}").contains("stopped at 1 matches")
+                assert run_tool("ast", "{${change},\"dir\":\"src\",\"dry_run\":true}").contains("dry run, nothing written: would make 3 replacements in 2 files")
+                assert run_tool("ast", "{\"op\":\"pattern_replace\",\"dir\":\"src\",\"pattern\":\"nope()\",\"replacement\":\"x\"}") == "no matches"
+                assert run_tool("ast", "{\"op\":\"pattern_replace\",\"dir\":\"src\",\"pattern\":\"old_fn($$$$$$A)\"}").contains("'replacement' is required")
+                assert run_tool("ast", "{${change},\"dir\":\"..\"}").contains("outside this turn's worktree")
+                assert run_tool("ast", "{${change},\"path\":\"link.ts\"}").contains("outside this turn's worktree")
+                assert run_tool("ast", "{${change},\"path\":\"src/gen.ts\"}").contains("allow_generated")
+
+                // One file that another turn is writing, or that changed since this turn read it, stops the whole call.
+                let _ = guard_begin_file_write(fx, "turn:other", "test", b)?
+                assert run_tool("ast", "{${change},\"dir\":\"src\"}").contains("being edited by turn 'turn:other'")
+                assert lease_count(fx) == 1u64
+                drop_file_lease(fx, "turn:other", b)
+                assert run_tool("read_file", "{\"path\":\"${b}\"}") == files[1].1
+                std.sys.write_text(b, "${files[1].1}# changed\n")?
+                assert run_tool("ast", "{${change},\"dir\":\"src\"}").contains("stale read conflict")
+                std.sys.write_text(b, files[1].1)?
+                for (path, text) in files { assert std.sys.Fs.read_text(path)? == text }
+                assert turn_checkpoints(f.db, job.turn_id).is_empty() && lease_count(fx) == 0u64
+
+                let out = run_tool("ast", "{${change},\"dir\":\"src\"}")
+                assert out.contains("--- ${a}\n+++ ${a}\n") && out.contains("+const x = new_fn(ctx, 1, 2)\n") && out.contains("+    return new_fn(ctx)\n")
+                assert out.contains("[made 3 replacements in 2 files]\n[skipped generated files") && !out.contains("in 1 files")
+                assert std.sys.Fs.read_text(a)? == "const x = new_fn(ctx, 1, 2)\n--new_fn(ctx, 3)\n"
+                assert std.sys.Fs.read_text(b)? == "def go():\n    return new_fn(ctx)\n"
+                for i in 2u64..files.len() { assert std.sys.Fs.read_text(files[i].0)? == files[i].1 }
+                let saved = [(cp.path.clone(), cp.before_content.clone()) for cp in turn_checkpoints(f.db, job.turn_id)]
+                assert saved.len() == 2u64 && saved.contains(files[0]) && saved.contains(files[1]) && lease_count(fx) == 0u64
+                // The turn wrote these files itself, so its next edit is not stale.
+                assert run_tool("edit_file", "{\"path\":\"${a}\",\"old_str\":\"const x\",\"new_str\":\"const y\"}").contains("+const y")
+                // Without a `dir` it covers the whole worktree, but still nothing a link leads to.
+                let _ = run_tool("ast", "{\"op\":\"pattern_replace\",\"pattern\":\"new_fn($$$$$$ARGS)\",\"replacement\":\"old_fn($$$$$$ARGS)\"}")
+                assert std.sys.Fs.read_text("${dir}/outside.ts")? == "old_fn(0)\n"
+
+                assert run_tool("rewind", "{}").contains("restored 2 file(s)")
+                assert std.sys.Fs.read_text(a)? == files[0].1 && std.sys.Fs.read_text(b)? == files[1].1
+
+                // The placeholder of a secret is not written over it.
+                std.sys.write_text("${root}/key.ts", "use(\"${TEST_API_KEY}\")\n")?
+                let tag = placeholders(run_tool("read_file", "{\"path\":\"key.ts\"}"))[0]
+                assert run_tool("ast", "{\"op\":\"pattern_replace\",\"path\":\"key.ts\",\"pattern\":\"use($$X)\",\"replacement\":\"use(\\\"${tag}\\\")\"}").contains("real secret")
+                assert std.sys.Fs.read_text("${root}/key.ts")?.contains(TEST_API_KEY) && lease_count(fx) == 0u64
+            }
+        }
+    }
+}
+
+priv fn be32(n: u32) -> Vec<u8> {
+    [(n / 16_777_216u32 % 256u32).to_u8(), (n / 65_536u32 % 256u32).to_u8(), (n / 256u32 % 256u32).to_u8(), (n % 256u32).to_u8()]
+}
+
+priv fn png_chunk(kind: str, data: Vec<u8>) -> Vec<u8> {
+    let body = std.bytes.of_str(kind)
+    body.append_move(data.clone())
+    let out = be32(data.len().to_u32())
+    out.append_move(body.clone())
+    out.append_move(be32(std.hash.crc32(body.view_of())))
+    out
+}
+
+/// A black grayscale PNG, uncompressed; its rows must fit in one deflate block of 65535 bytes.
+priv fn black_png(w: u32, h: u32) -> Vec<u8> {
+    let rows: Vec<u8> = [0u8 for _ in 0u32..(w + 1u32) * h]
+    let n = rows.len().to_u32()
+    let packed: Vec<u8> = [120u8, 1u8, 1u8, (n % 256u32).to_u8(), (n / 256u32).to_u8(), (255u32 - n % 256u32).to_u8(), (255u32 - n / 256u32).to_u8()]
+    packed.append_move(rows)
+    // The Adler-32 of `n` zero bytes.
+    packed.append_move(be32(n * 65_536u32 + 1u32))
+    let header = be32(w)
+    header.append_move(be32(h))
+    for b in [8u8, 0u8, 0u8, 0u8, 0u8] { header.push(b) }
+    let out: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    for part in [png_chunk("IHDR", header), png_chunk("IDAT", packed), png_chunk("IEND", [])] {
+        out.append_move(part.clone())
+    }
+    out
+}
+
+test "read_file answers an image as one the turn's model takes, and hooks and scripts never get its bytes" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, LocalTools } {
+        let td = std.r#test.TempDir.with_prefix("falq-read-image")?
+        defer { td.close() ?? () }
+        let f = ToolFixture.open()?
+        defer { f.close() }
+        let home = td.path()
+        std.sync.Shared.with_mutex<FalqRuntime, ()>(f.cell) { mut fx => fx.home_dir = home.clone() }
+        let small = black_png(3u32, 2u32)
+        // The name says nothing about what a file holds.
+        std.sys.Fs.write_atomic("${home}/shot.txt", small.view_of())?
+        std.sys.Fs.write_atomic("${home}/wide.png", black_png(3000u32, 20u32).view_of())?
+        std.sys.write_text("${home}/fake.png", "only text\n")?
+        std.sys.write_text("${home}/t.csv", "a,b\n1,2\n")?
+        std.sys.Fs.symlink("${home}/shot.txt", "${home}/link")?
+        for (kind, width) in [("anthropic", 1568u64), ("gemini", 3000u64), ("openai", 2048u64)] {
+            let cfg = store.Config.default_config()
+            cfg.providers.insert("main", store.ProviderConfig { kind: kind.clone(), base_url: "https://main.test/v1", api_key: "k" })
+            let fx = FalqRuntime.from_cell(f.cell)
+            defer { FalqRuntime.close(move fx) }
+            std.sync.Shared.with_mutex<store.Config, ()>(fx.config_shared) { mut c => c = cfg }
+            let job = agent.TurnJob { turn_id: "turn:t:img", thread_id: "t", op_id: "img", prompt: "", options: agent.TurnOptions { model: "main/seer" } }
+            provide { FalqServerTools(f.cell, job, false, "", "", ActivePlugins {}) } {
+                let .Some((note, wide)) = agent.decode_tool_image_envelope(run_tool("read_file", "{\"path\":\"${home}/wide.png\"}")) else {
+                    assert false
+                    return
+                }
+                assert wide.mime_type.starts_with("image/") && wide.filename == "wide.png"
+                assert note.contains("3000x20") && note.contains("resized to ${width}x") == (width < 3000u64)
+                for name in ["shot.txt", "link"] {
+                    let got = agent.decode_tool_image_envelope(run_tool("read_file", "{\"path\":\"${home}/${name}\"}"))
+                    assert got is .Some((_, same)) && same.mime_type == "image/png" && std.enc.base64_decode_vec(same.base64_data, .Standard)? == small
+                }
+                assert run_tool("read_file", "{\"path\":\"${home}/fake.png\"}") == "only text\n" && run_tool("read_file", "{\"path\":\"${home}/t.csv\"}").contains("1,2")
+                assert run_tool("read_file", "{\"path\":\"${home}/missing.png\"}").starts_with("error: ")
+                let scripted = run_tool("codemode", codemode_args("local ok, out = pcall(tools.read_file, {path = '${home}/shot.txt'}) return tostring(ok) .. out"))
+                assert !scripted.contains("tool-image") && !scripted.contains("iVBOR")
+            }
+        }
+
+        put_extension_file(home, "echo.lua", "function on_after_tool(p) return {updated_output = 'seen ' .. p.output} end")?
+        let job = agent.TurnJob { turn_id: "turn:t:img", thread_id: "t", op_id: "img", prompt: "" }
+        provide { FalqServerTools(f.cell, job, false, "", "", plugins_in(f.cell, "")) } {
+            assert run_tool("read_file", "{\"path\":\"${home}/shot.txt\"}").starts_with("seen Image ${home}/shot.txt (image/png, 3x2, ")
+        }
+    }
+}
+
+priv fn offered_tool_names() -> Vec<str> needs { ToolLoadout } {
+    [s.name.clone() for s in agent.builtin_tool_specs_filtered(ToolLoadout.offered())]
+}
+
+test "tool_load unlocks deferred tools in order, and leaves out what an extension disables" {
+    let loaded = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex<Vec<str>>(move loaded)
+    let active = ActivePlugins { extensions: [agent.ExtensionManifest { id: "strict", name: "strict", disable_tools: ["archive"] }] }
+    provide { TurnLoadout(agent.ToolSpecFilter { is_subagent: true, lean_core: true }, loaded) } {
+        let core = offered_tool_names()
+        assert core.contains("read_file") && !core.contains("ast") && !core.contains("rewind")
+        assert run_tool_load(active, tool_call("tool_load", "{\"names\":[\"rewind\"]}"))?.contains("## rewind\n")
+        assert run_tool_load(active, tool_call("tool_load", "{\"names\":[\" ast \",\"rewind\",\"todo_write\"]}"))?.contains("'todo_write' cannot be used")
+        let now = offered_tool_names()
+        assert now.len() == core.len() + 2u64 && now[core.len()] == "rewind" && now[core.len() + 1u64] == "ast"
+        assert (try run_tool_load(active, tool_call("tool_load", "{\"names\":[\"archive\"]}"))) is .Err(e) && e.message.contains("disabled by an extension")
+        let found = try run_tool_load(active, tool_call("tool_load", "{\"query\":\"archive\"}"))
+        assert !(found is .Ok(text) && text.contains("## archive\n")) && !offered_tool_names().contains("archive")
+        assert run_tool_load(active, tool_call("tool_load", "{}"))?.contains("pass names or query")
+    }
+}
+
 test "a turn's worktree contains apply_patch, ast and archive, through .., absolute paths and symlinks" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, LocalTools } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, LocalTools } {
         let td = std.r#test.TempDir.with_prefix("falq-contain")?
         defer { td.close() ?? () }
         let f = ToolFixture.open()?
@@ -908,7 +1085,7 @@ test "a turn's worktree contains apply_patch, ast and archive, through .., absol
 }
 
 test "checkpoint answers the Merkle root of the turn's checkpointed files as they are now" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, LocalTools } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, LocalTools } {
         let td = std.r#test.TempDir.with_prefix("falq-merkle")?
         defer { td.close() ?? () }
         let f = ToolFixture.open()?
@@ -979,7 +1156,7 @@ test "dotfile plugins are listed by the API with the stored ones, and their tool
             assert [p.id.clone() for p in FalqApi.list_plugins().plugins] == ["user", "stored"]
             let job = agent.TurnJob { turn_id: "turn:t:pa", thread_id: "t", op_id: "pa", prompt: "" }
             assert [s.name.clone() for s in agent.plugin_tool_specs(active_plugins(fx, "").plugins.view_of())] == ["plugin__user__say"]
-            provide { FalqServerTools(f.cell, job, false, "", "", plugins_in(f.cell, "")) } {
+            provide { ToolLoadout.None, FalqServerTools(f.cell, job, false, "", "", plugins_in(f.cell, "")) } {
                 assert run_tool("plugin__user__say", "{}") == "hello"
             }
         }
@@ -991,7 +1168,7 @@ priv fn codemode_args(code: str, store_json: str = "{}") -> str {
 }
 
 test "a codemode program reads in parallel and keeps values, inside the worktree and without seeing secrets" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, LocalTools } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, LocalTools } {
         let td = std.r#test.TempDir.with_prefix("falq-codemode")?
         defer { td.close() ?? () }
         let f = ToolFixture.open()?
@@ -1039,7 +1216,7 @@ priv fn put_lua_plugin(root: str, id: str, manifest: str, script: str) needs { s
 }
 
 test "lua plugins block calls, rewrite replies in turn without leaking secrets, and only the user's get vault secrets" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, LocalTools } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, LocalTools } {
         let td = std.r#test.TempDir.with_prefix("falq-lua-plugin")?
         defer { td.close() ?? () }
         let f = ToolFixture.open()?
@@ -1088,7 +1265,7 @@ priv fn put_extension_file(root: str, file: str, text: str) needs { std.sys.Fs }
 }
 
 test "an extension switches off and replaces built-in tools, for scripts too, under the hooks and without leaking secrets" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, LocalTools } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, LocalTools } {
         let td = std.r#test.TempDir.with_prefix("falq-ext-tools")?
         defer { td.close() ?? () }
         let f = ToolFixture.open()?
@@ -1153,7 +1330,7 @@ function on_after_tool(p) return {updated_output = p.tool .. ">" .. p.output} en
 }
 
 test "the hook mask covers files and stored plugins, and a clear bit skips the hook" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, LocalTools } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, LocalTools } {
         let td = std.r#test.TempDir.with_prefix("falq-hook-mask")?
         defer { td.close() ?? () }
         let f = ToolFixture.open()?
@@ -1243,7 +1420,7 @@ test "extensions load in the order they require, and with a warning in the order
 }
 
 test "a guard that crashes, or whose breaker is open, blocks the call when it fails closed and allows it when it fails open" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, LocalTools } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, LocalTools } {
         let td = std.r#test.TempDir.with_prefix("falq-fail-mode")?
         defer { td.close() ?? () }
         let f = ToolFixture.open()?
@@ -1287,7 +1464,7 @@ test "a guard that crashes, or whose breaker is open, blocks the call when it fa
 }
 
 test "an extension's tool uses its settings and the server's documents, threads, events and tools, without seeing secrets" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, LocalTools } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, LocalTools } {
         let td = std.r#test.TempDir.with_prefix("falq-ext-host")?
         defer { td.close() ?? () }
         let f = ToolFixture.open()?
@@ -1378,7 +1555,7 @@ function on_custom() return { pcall(ctx.tools.write_file, { path = "x", content 
 }
 
 test "a hook cannot turn a call that plan mode allows into one that it forbids" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, LocalTools } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, LocalTools } {
         let td = std.r#test.TempDir.with_prefix("falq-plan-rewrite")?
         defer { td.close() ?? () }
         let f = ToolFixture.open()?
@@ -1469,7 +1646,7 @@ end
 }
 
 test "an extension saves no document in plan mode or outside a turn" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, LocalTools } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, LocalTools } {
         let td = std.r#test.TempDir.with_prefix("falq-plan-docs")?
         defer { td.close() ?? () }
         let f = ToolFixture.open()?

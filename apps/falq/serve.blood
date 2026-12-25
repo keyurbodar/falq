@@ -775,6 +775,9 @@ pub struct AskRequest {
     pub cwd: str = "."
     /// Print one JSON object when the turn ends instead of its text as it comes.
     pub as_json: bool = false
+    /// Print a JSON object on a line of its own for every step and tool call as it happens, and one for the turn's end.
+    /// Wins over `as_json`.
+    pub stream_json: bool = false
 }
 
 @derive(std.Json)
@@ -798,6 +801,89 @@ priv struct AskEventWire {
     pub key: str = ""
 }
 
+/// The fields `falq ask --stream-json` reads from the events of tools, steps and the turn's end.
+@derive(std.Json)
+priv struct AskProgressWire {
+    pub call_id: str = ""
+    pub name: str = ""
+    pub blocked: bool = false
+    pub step: u64 = 0u64
+    pub steps: u64 = 0u64
+    pub tool_calls: u64 = 0u64
+    pub usage: agent.TokenUsage = agent.TokenUsage {}
+    pub cumulative: agent.TokenUsage = agent.TokenUsage {}
+}
+
+/// How far a followed turn has come.
+@derive(Copy)
+priv struct AskProgress {
+    pub steps: u64 = 0u64
+    pub used: agent.TokenUsage = agent.TokenUsage {}
+}
+
+/// `used` as every reply of the CLI and the API spells it.
+priv fn usage_summary(used: agent.TokenUsage) -> store.UsageSummary {
+    let micro = std.num.max<i64>(used.cost_micro_usd, 0i64)
+    let fraction = "${micro % 1_000_000i64}"
+    store.UsageSummary {
+        input_tokens: used.input_tokens,
+        output_tokens: used.output_tokens,
+        cache_read_tokens: used.cache_read_tokens,
+        cost_usd: "${micro / 1_000_000i64}.${"0".repeat(6u64 - fraction.len())}${fraction}",
+    }
+}
+
+/// Prints one line of `--stream-json`: an object of this `type` with the fields that `fill` adds.
+priv fn print_ask_event(kind: str, fill: (mut std.json.Writer) -> ()) needs { std.sys.Stdio } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", kind)
+    fill(mut w)
+    w.end_object()
+    let _ = cli_print("${w.finish()}\n")
+}
+
+/// Prints the end of a model step, and keeps the turn's totals up to it.
+priv fn print_ask_step(mut done: AskProgress, step: u64, tool_calls: u64, usage: agent.TokenUsage, cumulative: agent.TokenUsage) needs { std.sys.Stdio } {
+    done.steps = step
+    done.used = cumulative
+    print_ask_event("step_end") { mut w =>
+        w.field_u64("step", step)
+        w.field_u64("tool_calls", tool_calls)
+        w.field("usage", usage_summary(usage))
+        w.field("cumulative", usage_summary(cumulative))
+    }
+}
+
+/// Prints what the event `f` of the turn's thread says about its tools and steps.
+priv fn print_ask_progress(f: agent.LiveFrame, mut done: AskProgress) needs { std.sys.Stdio } {
+    let ev = std.json.decode<AskProgressWire>(f.data) ?? return
+    match f.event {
+        "tool_started" => print_ask_event("tool_start") { mut w =>
+            w.field_str("call_id", ev.call_id)
+            w.field_str("name", ev.name)
+        }
+        "tool_finished" => print_ask_event("tool_end") { mut w =>
+            w.field_str("call_id", ev.call_id)
+            w.field_str("name", ev.name)
+            w.field_bool("blocked", ev.blocked)
+        }
+        "step_finished" => print_ask_step(mut done, ev.step, ev.tool_calls, ev.usage, ev.cumulative)
+        // The last step calls no tools, and has no event but the turn's own.
+        "turn_finished" => if ev.steps > done.steps {
+            let total = std.json.decode<agent.TokenUsage>(f.data) ?? return
+            let last = agent.TokenUsage {
+                input_tokens: total.input_tokens - done.used.input_tokens,
+                output_tokens: total.output_tokens - done.used.output_tokens,
+                cache_read_tokens: total.cache_read_tokens - done.used.cache_read_tokens,
+                cost_micro_usd: total.cost_micro_usd - done.used.cost_micro_usd,
+            }
+            print_ask_step(mut done, ev.steps, 0u64, last, total)
+        }
+        _ => ()
+    }
+}
+
 priv const ASK_THREAD: str = "cli-ask"
 priv const ASK_POLL_MS: i64 = 25i64
 
@@ -810,15 +896,40 @@ priv fn answer_ask(fx: FalqRuntime, a: AskRequest) -> bool needs { std.sys.Fs, s
         machine_id: "local", interaction_mode: a.interaction_mode.clone(), runtime_mode: "full-access", status: "idle", brief: "",
         provider_session_ids_json: "{}", created_at: now_ms, updated_at: now_ms,
     }
-    let saved = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => (try s.upsert_thread(row)).is_ok() }
+    let saved = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => (try s.upsert_thread(row.clone())).is_ok() }
     let sent = if saved {
         send_queued(fx, a)
     } else {
         SendReply { ok: false, error: "cannot store the thread" }
     }
-    let end = if sent.ok { follow_ask(fx, a, sent.turn_id) } else { ThreadReply { turn_id: sent.turn_id, phase: "failed", error: sent.error } }
+    let harness = if sent.harness.is_empty() { row.harness.clone() } else { sent.harness.clone() }
+    if a.stream_json {
+        print_ask_event("turn_start") { mut w =>
+            w.field_str("thread_id", ASK_THREAD)
+            w.field_str("model", a.model)
+            w.field_str("harness", harness)
+        }
+    }
+    let done = AskProgress {}
+    let end = if sent.ok { follow_ask(fx, a, sent.turn_id, mut done) } else { ThreadReply { turn_id: sent.turn_id, phase: "failed", error: sent.error } }
     let ok = end.phase == "done"
     let used = std.sync.Shared.with_mutex<store.Store, store.UsageSummary>(fx.db) { mut s => s.total_usage_summary() ?? no_usage() }
+    if a.stream_json {
+        // A failed turn leaves its usage out of the database.
+        let usage = if end.phase == "failed" && used.input_tokens < done.used.input_tokens { usage_summary(done.used) } else { used }
+        print_ask_event("turn_end") { mut w =>
+            w.field_bool("ok", ok)
+            w.field_str("thread_id", ASK_THREAD)
+            w.field_str("turn_id", end.turn_id)
+            w.field_str("phase", end.phase)
+            w.field_str("harness", harness)
+            w.field_str("model", a.model)
+            w.field_str("text", end.text)
+            w.field_str("error", end.error)
+            w.field("usage", usage)
+        }
+        return ok
+    }
     let shown = if a.as_json {
         std.json.encode(AskReply {
             ok: ok, thread_id: ASK_THREAD, turn_id: end.turn_id.clone(), phase: end.phase.clone(), harness: sent.harness.clone(), model: a.model.clone(),
@@ -853,11 +964,12 @@ priv fn send_queued(fx: FalqRuntime, a: AskRequest) -> SendReply needs { std.sys
     SendReply { ok: true, turn_id: turn_id, harness: harness }
 }
 
-/// Prints the text of the turn as it arrives and returns how the turn ended.
-priv fn follow_ask(fx: FalqRuntime, a: AskRequest, turn_id: str) -> ThreadReply needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+/// Prints the turn as it goes, its text or its events, and returns how it ended.
+priv fn follow_ask(fx: FalqRuntime, a: AskRequest, turn_id: str, mut done: AskProgress) -> ThreadReply needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let topic = agent.thread_topic(ASK_THREAD)
     let seen: u64 = 0u64
     let streamed = false
+    let as_text = !a.as_json && !a.stream_json
     loop {
         let got = std.sync.Shared.with_mutex<agent.EventHubState, agent.Catchup>(fx.hub) { mut st => st.catch_up(topic, seen, "") }
         seen = got.offset
@@ -865,12 +977,15 @@ priv fn follow_ask(fx: FalqRuntime, a: AskRequest, turn_id: str) -> ThreadReply 
             if f.event == "turn_settled" {
                 let end = std.json.decode<ThreadReply>(f.data) ?? ThreadReply { turn_id: "", phase: "" }
                 if end.turn_id != turn_id { continue }
-                if !streamed && !a.as_json { let _ = cli_print(end.text) }
+                if !streamed && as_text { let _ = cli_print(end.text) }
                 return end
+            }
+            if a.stream_json {
+                print_ask_progress(f, mut done)
             }
             let ev = std.json.decode<AskEventWire>(f.data) ?? continue
             match f.event {
-                "text_delta" => if !a.as_json {
+                "text_delta" => if as_text {
                     streamed = true
                     let _ = cli_print(ev.text)
                 }

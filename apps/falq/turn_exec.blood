@@ -845,14 +845,77 @@ priv fn run_turn_hooks(fx: FalqRuntime, job: agent.TurnJob, listeners: ActivePlu
 }
 
 /// What a turn offers the model besides the tools of its MCP servers: those of the enabled plugins, and the
-/// built-in ones that can work in it, as the extensions leave them.
-priv layer TurnToolSpecs(active: ActivePlugins, has_mcp: bool, is_subagent: bool): agent.ExtraToolSpecs {
+/// built-in ones it has unlocked so far, as the extensions leave them.
+priv layer TurnToolSpecs(active: ActivePlugins): agent.ExtraToolSpecs needs { ToolLoadout } {
     fn specs() -> Vec<agent.ToolSpec> { agent.plugin_tool_specs(active.plugins.view_of()) }
 
     fn filter_builtin(_specs: Vec<agent.ToolSpec>) -> Vec<agent.ToolSpec> {
-        let usable = agent.builtin_tool_specs_filtered(agent.ToolSpecFilter { has_mcp: has_mcp, is_subagent: is_subagent })
+        let usable = agent.builtin_tool_specs_filtered(ToolLoadout.offered())
         agent.apply_extension_tool_overrides(usable.view_of(), active.extensions.view_of()).specs
     }
+}
+
+/// The tools that `turn_id` unlocked with `tool_load` before the server stopped in the middle of it. Its journal answers
+/// those calls when the turn goes on, without running them again.
+priv fn journaled_tool_loads(fx: FalqRuntime, turn_id: str, base: agent.ToolSpecFilter) -> Vec<str> needs { std.sys.Fs } {
+    let params: Vec<bsqlite.OwnedVal> = [.Text(std.bytes.of_str(turn_id))]
+    let steps = std.sync.Shared.with_mutex<store.Store, Vec<str>>(fx.db) { mut s =>
+        let found = s.db.query_params(
+            "SELECT output_json FROM durable_steps WHERE workflow_id = ? AND output_json LIKE '%tool_load%' ORDER BY step_id",
+            params.view_of(),
+        ) ?? return []
+        [std.text.from_utf8_lossy(b.view_of()) for row in found.rows if row.vals[0] is .Text(b)]
+    }
+    let out: Vec<str> = []
+    for step in steps {
+        // The outputs of tools are in the journal too, and are no replies of a model.
+        let reply = std.json.decode<agent.LlmReply>(step) ?? continue
+        for call in reply.tool_calls {
+            if call.name != "tool_load" { continue }
+            let (names, query) = try {
+                let a = tool_args(call)?
+                (agent.arg_str_vec(a, "names")?, agent.arg_str(a, "query")?)
+            } catch {
+                agent.ToolError { .. } => continue
+            }
+            let (fresh, _) = agent.resolve_tool_load(names.view_of(), query, agent.ToolSpecFilter { loaded_tools: out.clone(), ..base.clone() })
+            out.append_move(move fresh)
+        }
+    }
+    out
+}
+
+/// Keeps a subagent's step and turn totals off the stream of its parent, where they would read as the parent's own.
+priv layer TurnEventSink(is_subagent: bool): agent.EventSink needs { agent.EventSink } {
+    fn emit(ev: agent.Event) {
+        match ev {
+            .StepFinished { .. } | .TurnFinished { .. } if is_subagent => {}
+            _ => agent.EventSink.emit(ev)
+        }
+    }
+
+    ..
+}
+
+/// How a turn works, the same for every turn so that providers can cache it.
+priv const WORK_RULES: str = """
+- Read and change files with read_file, edit_file and write_file, and search with glob and grep. Use bash for builds, tests and other commands.
+- Make independent read-only calls together, in one step.
+- Keep your reasoning on the next concrete step. Do not read a file again that you just edited: the reply shows the change.
+- Before you finish, verify the result end to end against every requirement, by running it where you can. Do not stop at a partial fix.
+- A command that stays silent too long is stopped. Pass timeout_ms to one that is long and quiet.
+- Long output is cut and saved to a file. Look at the end shown to you first, and read the file only if you need more.
+"""
+
+/// The start of the system prompt: who the model is, how it works, and which tools it can unlock.
+priv fn role_prompt(tools: agent.ToolSpecFilter) -> str {
+    let role = if tools.is_subagent {
+        "You are a Falq subagent. Complete the delegated task and return a concise factual result."
+    } else {
+        "You are Falq, an autonomous software engineering agent. Carry the user's task through to a working result."
+    }
+    let more = agent.render_deferred_tools_index(tools)
+    "${role}\n${WORK_RULES.trim()}${if more.is_empty() { "" } else { "\n\n${more}" }}"
 }
 
 /// The MCP tools of a turn, whose direct ones leave out the servers of extensions: model providers refuse a request
@@ -982,11 +1045,6 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob, active: ActivePlugins) ->
         return out
     }
 
-    let role = if is_subagent {
-        "You are a Falq subagent. Complete the delegated task and return a concise factual result."
-    } else {
-        "You are Falq, an autonomous AI agent running natively on Blood."
-    }
     let hist_msgs: Vec<agent.Message> = Vec.with_capacity(history.len() + 1u64)
     if compaction is .Some(c) && !c.summary_text.is_empty() {
         hist_msgs.push(agent.Message {
@@ -1004,12 +1062,19 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob, active: ActivePlugins) ->
     let skills_cwd = if is_remote { "" } else { cwd }
     let skills_index = turn_skills_index(fx, cwd, active, discovered.skills_index)
     let skills_block = if skills_index.is_empty() { "" } else { "\n\n${skills_index}" }
+    let base_tools = agent.ToolSpecFilter {
+        has_mcp: has_mcp_servers(fx),
+        is_subagent: is_subagent,
+        interactive: live_cfg.agent.approval_mode != "never",
+        has_skills: !skills_index.is_empty(),
+        lean_core: true,
+    }
     // Providers cache by prefix, so only what stays the same from turn to turn may come before the history.
     // The recalled memory and what plugins add follow this turn's prompt, and so go last.
     let req = agent.TurnRequest {
         thread_id: id.clone(),
         model: o.model.clone(),
-        system_prompt: "${role}${discovered.instructions}${skills_block}${worktree_block}${store.render_core_memory_prompt(core_blocks.view_of())}${store.render_thread_brief_prompt(brief)}",
+        system_prompt: "${role_prompt(base_tools)}${discovered.instructions}${skills_block}${worktree_block}${store.render_core_memory_prompt(core_blocks.view_of())}${store.render_thread_brief_prompt(brief)}",
         prompt: "${prompt}${store.render_recalled_memory_prompt(recalled.view_of())}${run_before_model(fx, job, work_root, active)}",
         interaction_mode: o.interaction_mode.clone(),
         max_steps: live_cfg.agent.max_tool_steps,
@@ -1025,14 +1090,16 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob, active: ActivePlugins) ->
     defer FalqRuntime.close_cell(move cell)
     // A subagent's stream belongs to the thread that is watching it.
     let sink_thread = if is_subagent { o.parent_thread_id.clone() } else { id.clone() }
+    let loaded_tools = std.sync.Shared.new_mutex<Vec<str>>(journaled_tool_loads(fx, job.turn_id, base_tools))
+    defer std.sync.Shared.release_mutex<Vec<str>>(move loaded_tools)
     let from_config = !fx.config_path.is_empty() && live_route(fx.config_shared, o.model) is .Some(_)
     provide {
         agent.RedactingEventSink(sink_thread, fx.hub, fx.scrubber),
         SqliteStepStore(fx.db),
-        TurnToolSpecs(active, has_mcp_servers(fx), is_subagent),
+        TurnLoadout(base_tools, loaded_tools),
         NamedMcpTools,
     } {
-        provide { agent.RuntimeTurnControl(fx.turns, fx.db, fx.hub, id, job.turn_id) } {
+        provide { TurnToolSpecs(active), TurnEventSink(is_subagent), agent.RuntimeTurnControl(fx.turns, fx.db, fx.hub, id, job.turn_id) } {
             provide { MachineTools(if is_remote { machine_id } else { "" }, endpoint, fx.jwt_secret, work_root) } {
                 provide { FalqServerTools(cell, job, is_remote, skills_cwd, work_root, active) } {
                     provide { RootedTools(work_root), TurnLlm(fx.config_shared, from_config, thread_session_key(id)) } {

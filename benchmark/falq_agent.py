@@ -11,6 +11,7 @@ Usage with Harbor CLI (from repository root with PYTHONPATH=.):
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shlex
@@ -149,9 +150,17 @@ def _render_falq_config(
     return "\n".join(lines)
 
 
-def parse_falq_ask_output(raw_stdout: str) -> dict[str, Any]:
-    """Extract the final JSON AskReply emitted by `falq ask --json`."""
-    for line in reversed(raw_stdout.splitlines()):
+# Where the event stream of `falq ask` is kept inside the sandbox while the turn runs.
+TRACE_PATH = "/tmp/falq-eval/trace.jsonl"
+# How long a run that failed or timed out may take to fetch its trace.
+TRACE_FETCH_TIMEOUT_SEC = 20.0
+
+
+def _json_objects(raw: str) -> list[dict[str, Any]]:
+    """The JSON objects in `raw`, one per line. Other lines, and one cut off mid-write, are skipped."""
+    out: list[dict[str, Any]] = []
+    # Not splitlines(): it also splits at characters such as U+2028, which JSON strings may hold as they are.
+    for line in raw.split("\n"):
         stripped = line.strip()
         if not stripped.startswith("{"):
             continue
@@ -159,13 +168,59 @@ def parse_falq_ask_output(raw_stdout: str) -> dict[str, Any]:
             obj = json.loads(stripped)
         except json.JSONDecodeError:
             continue
-        if isinstance(obj, dict) and "phase" in obj and "usage" in obj:
-            return obj
-    return {}
+        if isinstance(obj, dict):
+            out.append(obj)
+    return out
+
+
+def parse_falq_ask_output(raw_stdout: str) -> dict[str, Any]:
+    """Sum up the output of `falq ask --stream-json`, whether or not the turn got to its end.
+
+    The result has the fields of the final `turn_end` event, plus `steps` (model steps finished) and `tool_counts`
+    (calls started, by tool). A turn that was cut short has the phase "interrupted" and the usage of its last finished
+    step. The single object that `falq ask --json` prints is understood too. Empty when there is neither.
+    """
+    reply: dict[str, Any] = {}
+    seen_events = False
+    steps = 0
+    tool_counts: dict[str, int] = {}
+    cumulative: dict[str, Any] = {}
+    for obj in _json_objects(raw_stdout):
+        kind = obj.get("type")
+        if kind is None:
+            if "phase" in obj and "usage" in obj:
+                reply = obj
+            continue
+        seen_events = True
+        if kind == "turn_start":
+            reply = {**reply, "harness": obj.get("harness", ""), "model": obj.get("model", "")}
+        elif kind == "tool_start":
+            name = str(obj.get("name", ""))
+            tool_counts[name] = tool_counts.get(name, 0) + 1
+        elif kind == "step_end":
+            steps = max(steps, int(obj.get("step") or 0))
+            if isinstance(obj.get("cumulative"), dict):
+                cumulative = obj["cumulative"]
+        elif kind == "turn_end":
+            reply = {k: v for k, v in obj.items() if k != "type"}
+    if not reply and not seen_events:
+        return {}
+    if not isinstance(reply.get("usage"), dict):
+        reply = {**reply, "usage": cumulative}
+    if seen_events:
+        reply = {"phase": "interrupted", **reply, "steps": steps, "tool_counts": tool_counts}
+    return reply
+
+
+def _cost_usd(usage: dict[str, Any]) -> float:
+    try:
+        return float(usage.get("cost_usd") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 class FalqAgent(BaseInstalledAgent):
-    """Runs Falq's pure-Blood native agent (`falq ask --harness adk --json`) inside a Harbor container."""
+    """Runs Falq's pure-Blood native agent (`falq ask --harness adk --stream-json`) inside a Harbor container."""
 
     capabilities = AgentCapabilities(
         base_url=True,
@@ -361,37 +416,62 @@ class FalqAgent(BaseInstalledAgent):
             'awk -v k="$KEY_VAL" \'{ gsub(/__FALQ_API_KEY__/, k); print }\' '
             '/tmp/falq-eval/config.template.toml > /tmp/falq-eval/config.toml'
         )
+        # tee keeps what the turn has done so far for a run that is killed at its time limit.
         cmd = (
             f"mkdir -p /tmp/falq-eval/home && {materialize} && "
-            f"falq ask --harness adk --model {quoted_model} --json -- {quoted_prompt}"
+            f"falq ask --harness adk --model {quoted_model} --stream-json -- {quoted_prompt} | tee {TRACE_PATH}"
         )
 
         t0 = time.monotonic()
-        result = await self.exec_as_agent(environment, cmd, env=env)
-        wall_ms = (time.monotonic() - t0) * 1000.0
+        stdout: str | None = None
+        return_code: int | None = None
+        try:
+            result = await self.exec_as_agent(environment, cmd, env=env)
+            stdout = getattr(result, "stdout", "") or ""
+            return_code = getattr(result, "return_code", None)
+            stderr = getattr(result, "stderr", "") or ""
+            (self.logs_dir / "falq-stdout.txt").write_text(stdout, encoding="utf-8")
+            if stderr:
+                (self.logs_dir / "falq-stderr.txt").write_text(stderr, encoding="utf-8")
+        finally:
+            # Also reached when the turn failed, or when Harbor cancels the run at its time limit.
+            wall_ms = (time.monotonic() - t0) * 1000.0
+            trace = stdout if stdout is not None else await self._fetch_trace(environment)
+            self._record_outcome(context, trace, effort=effort, wall_ms=wall_ms, return_code=return_code)
 
-        stdout = getattr(result, "stdout", "") or ""
-        stderr = getattr(result, "stderr", "") or ""
-        return_code = getattr(result, "return_code", None)
-        (self.logs_dir / "falq-stdout.txt").write_text(stdout, encoding="utf-8")
-        if stderr:
-            (self.logs_dir / "falq-stderr.txt").write_text(stderr, encoding="utf-8")
+    async def _fetch_trace(self, environment: BaseEnvironment) -> str:
+        """The events of a turn whose output never arrived, or "" when they cannot be had."""
+        local = self.logs_dir / "falq-trace.jsonl"
+        try:
+            await asyncio.wait_for(environment.download_file(TRACE_PATH, local), TRACE_FETCH_TIMEOUT_SEC)
+            return local.read_text(encoding="utf-8", errors="replace")
+        except Exception as e:  # The error that ended the run matters more than this one.
+            self.logger.warning("cannot fetch the Falq trace: %s", e)
+            return ""
 
-        reply = parse_falq_ask_output(stdout)
-        usage = reply.get("usage") if isinstance(reply.get("usage"), dict) else {}
+    def _record_outcome(
+        self,
+        context: AgentContext,
+        trace: str,
+        *,
+        effort: str,
+        wall_ms: float,
+        return_code: int | None,
+    ) -> None:
+        reply = parse_falq_ask_output(trace)
+        usage = reply.get("usage") or {}
         if usage:
-            context.n_input_tokens = int(usage.get("input_tokens", 0))
-            context.n_output_tokens = int(usage.get("output_tokens", 0))
-            context.n_cache_tokens = int(usage.get("cache_read_tokens", 0))
-            try:
-                context.cost_usd = float(usage.get("cost_usd", "0") or 0.0)
-            except (TypeError, ValueError):
-                context.cost_usd = 0.0
+            context.n_input_tokens = int(usage.get("input_tokens") or 0)
+            context.n_output_tokens = int(usage.get("output_tokens") or 0)
+            context.n_cache_tokens = int(usage.get("cache_read_tokens") or 0)
+            context.cost_usd = _cost_usd(usage)
 
         context.metadata = {
             "falq_phase": reply.get("phase", ""),
             "falq_error": reply.get("error", ""),
             "falq_harness": reply.get("harness", "adk"),
+            "falq_steps": reply.get("steps", 0),
+            "falq_tool_counts": reply.get("tool_counts", {}),
             "falq_reasoning_effort": effort,
             "falq_max_tool_steps": self.options.max_tool_steps,
             "falq_setup_ms": round(self._setup_ms, 2),

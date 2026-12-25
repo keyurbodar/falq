@@ -321,11 +321,23 @@ priv struct WriteTarget {
     pub allow_generated: bool = false
 }
 
-/// Refuses `new_text` when it would overwrite a secret of `old` with its placeholder, then saves `old` for undo.
-priv fn prepare_overwrite(fx: FalqRuntime, job: agent.TurnJob, target: WriteTarget, key: str, old: str, new_text: str) needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+/// Refuses `new_text` when it would overwrite a secret of `old` with its placeholder.
+priv fn check_keeps_secrets(fx: FalqRuntime, target: WriteTarget, old: str, new_text: str) fails { agent.ToolError } {
     if overwritten_secret(fx, old, new_text) is .Some(tag) {
         fail tool_error(target.tool, "refused: the new text has ${tag} where '${target.path}' holds a real secret that was redacted from what you read; leave that line out of the edit")
     }
+}
+
+/// Refuses to write a generated file or lockfile that holds `old`, unless the caller asked for it.
+priv fn check_not_generated(target: WriteTarget, old: str) fails { agent.ToolError } {
+    if !target.allow_generated && agent.check_generated_file(target.path, old) is .Some(why) {
+        fail tool_error(target.tool, "refused: ${why}. Set allow_generated to true to write it anyway")
+    }
+}
+
+/// [[check_keeps_secrets]], then saves `old` for undo.
+priv fn prepare_overwrite(fx: FalqRuntime, job: agent.TurnJob, target: WriteTarget, key: str, old: str, new_text: str) needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+    check_keeps_secrets(fx, target, old, new_text)?
     if !checkpoint_file(fx, job, key, old) {
         fail tool_error(target.tool, "could not save an undo checkpoint for '${target.path}'; nothing was written")
     }
@@ -351,8 +363,8 @@ priv fn write_guarded(
             .Text { text } => .Some(text.clone())
             .Opaque => fail tool_error(tool, "'${target.path}' is not readable UTF-8 text, so it cannot be checkpointed; use bash to replace it")
         }
-        if before is .Some(old) && !target.allow_generated && agent.check_generated_file(target.path, old) is .Some(why) {
-            fail tool_error(tool, "refused: ${why}. Set allow_generated to true to write it anyway")
+        if before is .Some(old) {
+            check_not_generated(target, old)?
         }
         let next = match plan(before) {
             .Ok(w) => w
@@ -502,6 +514,138 @@ priv fn run_replace_symbol(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArg
     }
 }
 
+/// The most files `agent.run_ast_tool` looks at under a directory.
+priv const PATTERN_MAX_FILES: u64 = 20_000u64
+
+/// The files under `root` whose diffs are in `preview`, the dry run of a `pattern_replace` there. Code in a diff can look
+/// like the header of another one, so this may name a file that will not change, but never one outside `root`.
+priv fn previewed_files(preview: str, root: str) -> Vec<str> needs { std.sys.Fs } {
+    let named: Set<str> = Set.new()
+    let last = ""
+    for line in preview.split("\n") {
+        if last.starts_with("--- ") && line.starts_with("+++ ") && last[4u64..last.len()] == line[4u64..line.len()] {
+            let _ = named.insert(line[4u64..line.len()].clone())
+        }
+        last = line.clone()
+    }
+    let files = agent.walk_workspace_files(root, PATTERN_MAX_FILES)
+    files.retain { f => named.contains(f) || (f.contains("\n") && preview.contains("--- ${f}\n+++ ${f}\n")) }
+    files
+}
+
+/// A file that a call changes in place, leased to its turn.
+priv struct LeasedFile {
+    pub path: str
+    pub key: str
+    /// Hash of what the call wrote, `.None` before that.
+    pub written: Option<u64> = .None
+}
+
+/// `ast` with `pattern_replace`, unless it is a dry run. The tool finds and writes the files itself, so a dry run tells
+/// which ones it would write. All of those are leased, checked like any other edit and checkpointed before the first is
+/// written, and then no others are.
+priv fn run_pattern_replace(fx: FalqRuntime, job: agent.TurnJob, work_root: str, a: agent.ToolArgsCursor) -> str needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+    let req = agent.AstRequest {
+        op: "pattern_replace",
+        path: agent.arg_str(a, "path")?,
+        dir: agent.arg_str(a, "dir", ".")?,
+        pattern: agent.arg_req_str(a, "pattern")?,
+        replacement: agent.arg_req_str(a, "replacement")?,
+        limit: agent.arg_u64(a, "limit")?,
+        allow_generated: agent.arg_bool(a, "allow_generated")?,
+        grammar_dirs: agent.default_grammar_dirs(fx.home_dir),
+    }
+    let preview = agent.run_ast_tool(agent.AstRequest { dry_run: true, ..req.clone() })?
+    if preview.starts_with("no matches") {
+        return preview
+    }
+    let root = if !req.path.is_empty() { req.path.clone() } else if req.dir.is_empty() { "." } else { req.dir.clone() }
+    let in_dir = (try std.sys.Fs.stat(root)) is .Ok(st) && st.kind == .Dir
+    let targets: Vec<str> = if in_dir { previewed_files(preview, root) } else { [root.clone()] }
+    if targets.is_empty() {
+        fail tool_error(a.tool, "the files under '${root}' changed during the call; nothing was written, try again")
+    }
+    let held: Vec<LeasedFile> = Vec.with_capacity(targets.len())
+    let ran = try replace_in_leased(fx, job, work_root, a.tool, req, targets.view_of(), mut held)
+    for h in held {
+        guard_finish_file_write(fx, job.turn_id, h.key, h.written)
+    }
+    let replies = match ran {
+        .Ok(out) => out.clone()
+        .Err(e) => fail e
+    }
+    // What the dry run left out holds for the call as a whole.
+    for line in preview.split("\n") {
+        if line.starts_with("[skipped generated files") || line.starts_with("[only the first ") {
+            replies.push(line.clone())
+        }
+    }
+    std.text.join(replies, "\n")
+}
+
+/// Leases `targets` one by one into `held`, whose leases the caller ends, and rewrites them. Returns their diffs and how
+/// many replacements were made.
+priv fn replace_in_leased(
+    fx: FalqRuntime,
+    job: agent.TurnJob,
+    work_root: str,
+    tool: str,
+    req: agent.AstRequest,
+    targets: [str],
+    mut held: Vec<LeasedFile>,
+) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+    let keys: Set<str> = Set.new()
+    let before: Vec<(str, str)> = Vec.with_capacity(targets.len())
+    for path in targets {
+        check_in_root(tool, work_root, path)?
+        let key = file_key(path)
+        if !keys.insert(key.clone()) {
+            continue
+        }
+        let now = guard_begin_file_write(fx, job.turn_id, tool, key)?
+        held.push(LeasedFile { path: path.clone(), key: key.clone() })
+        let .Text { text } = now else {
+            fail tool_error(tool, "'${path}' is not readable UTF-8 text, so it cannot be checkpointed; nothing was written")
+        }
+        let target = WriteTarget { tool: tool.clone(), path: path.clone(), allow_generated: req.allow_generated }
+        check_not_generated(target, text)?
+        check_keeps_secrets(fx, target, text, req.replacement)?
+        before.push((key, text.clone()))
+    }
+    if checkpoint_files(fx, job, before.view_of()) is .None {
+        fail tool_error(tool, "could not save undo checkpoints; nothing was written")
+    }
+    let replies: Vec<str> = []
+    let (total, changed): (u64, u64) = (0u64, 0u64)
+    for i in 0u64..held.len() {
+        let one = try agent.run_ast_tool(agent.AstRequest { path: held[i].path.clone(), ..req.clone() })
+        match one {
+            .Ok(out) => {
+                let (body, count) = split_replaced(out)
+                if count == 0u64 { continue }
+                held[i].written = .Some(file_disk_hash(held[i].key))
+                replies.push(body)
+                total += count
+                changed += 1u64
+            }
+            .Err(e) => {
+                let done = [h.path.clone() for h in held if h.written is .Some(_)]
+                fail tool_error(tool, "${e.message}; ${if done.is_empty() { "nothing was written" } else { "already rewritten: ${std.text.join(done, ", ")} (rewind undoes that)" }}")
+            }
+        }
+    }
+    replies.push(if changed == 0u64 { "no matches" } else { "[made ${total} replacements in ${changed} files]" })
+    replies
+}
+
+/// The diff that `pattern_replace` answered for one file, and how many replacements its last line reports.
+priv fn split_replaced(reply: str) -> (str, u64) {
+    let lines = reply.split("\n")
+    let said = lines.pop() ?? ""
+    let count = said.strip_prefix("[made ") ?? return (reply.clone(), 0u64)
+    (std.text.join(lines, "\n"), std.text.parse_u64(count.split(" ")[0]) ?? 0u64)
+}
+
 /// `archive` with `extract` or `create`, which only ever make new files. All of them are leased, and checkpointed as
 /// empty, before the first is written: a checkpoint cannot say that a file was absent, so undo empties them.
 priv fn run_archive_write(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor, call: agent.ToolCall, made: [str]) -> str needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
@@ -541,10 +685,12 @@ priv fn run_ast(fx: FalqRuntime, job: agent.TurnJob, work_root: str, call: agent
             check_in_root(a.tool, work_root, path)?
         }
     }
-    if agent.arg_req_str(a, "op")? == "replace_symbol" {
-        return run_replace_symbol(fx, job, a, call)?
+    match agent.arg_req_str(a, "op")? {
+        "replace_symbol" => run_replace_symbol(fx, job, a, call)?
+        "pattern_replace" => if agent.arg_bool(a, "dry_run")? { agent.execute_fs_tool(call, fx.base_child_env)? } else { run_pattern_replace(fx, job, work_root, a)? }
+        // The other ops, `pattern_search` among them, only read.
+        _ => agent.execute_fs_tool(call, fx.base_child_env)?
     }
-    agent.execute_fs_tool(call, fx.base_child_env)?
 }
 
 priv fn run_archive(fx: FalqRuntime, job: agent.TurnJob, work_root: str, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
@@ -622,6 +768,45 @@ priv fn run_rewind(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor)
         }
     }
     "restored ${names.len()} file(s):\n${std.text.join(names, "\n")}"
+}
+
+/// The most bytes that [[agent.detect_image_mime]] looks at.
+priv const IMAGE_HEADER_BYTES: u64 = 16u64
+
+/// The name [[agent.provider_image_budget]] knows the wire format of the turn's model by. A turn that falls back to
+/// another provider keeps the images it has.
+priv fn model_wire_kind(fx: FalqRuntime, model: str) -> str {
+    let .Some((cfg, wanted)) = live_route(fx.config_shared, model) else { return "openai" }
+    let chain = [agent.endpoint_from_resolved(ep) for ep in cfg.resolve_endpoint_chain()]
+    let endpoints = agent.resolve_endpoints_for_model(cfg, wanted, chain.view_of())
+    if endpoints.is_empty() {
+        return "openai"
+    }
+    match endpoints[0].wire() {
+        .Anthropic => "anthropic"
+        .Gemini => "gemini"
+        .ChatCompletions | .Responses => "openai"
+    }
+}
+
+/// What `read_file` answers for an image: the image itself, made to fit what the turn's model takes, beside a note.
+/// `.None` when `call` reads anything else.
+priv fn read_image(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall) -> Option<str> needs { std.sys.Fs } fails { agent.ToolError } {
+    if call.name != "read_file" {
+        return .None
+    }
+    let path = agent.arg_req_str(tool_args(call)?, "path")?
+    let (_, header) = (try read_regular(file_key(path), 0u64, IMAGE_HEADER_BYTES)).ok() ?? return .None
+    if agent.detect_image_mime(header.view_of()) is .None {
+        return .None
+    }
+    let img = agent.read_image_file(path, agent.provider_image_budget(model_wire_kind(fx, job.options.model)))?
+    // Only the note is text; a scrubber that took part of the image for a secret would break it.
+    .Some(agent.encode_tool_image_envelope(redact(fx, img.note), agent.Attachment {
+        mime_type: img.mime_type.clone(),
+        filename: std.path.file_name(path) ?? "image",
+        base64_data: img.base64_data.clone(),
+    }))
 }
 
 /// Runs a tool that works on this machine's files, or answers `.None` for any other. Replies are not
@@ -1324,8 +1509,10 @@ priv fn run_after_tool(fx: FalqRuntime, job: agent.TurnJob, work_root: str, acti
     if !agent.has_hook(active.hook_mask, agent.HOOK_AFTER_TOOL) {
         return next
     }
+    // A hook hears what an image is; one that rewrites the reply replaces the image too.
+    let said = if agent.decode_tool_image_envelope(reply) is .Some((note, _)) { note } else { reply }
     // Some server tools answer unredacted JSON. From here on only what a hook writes can bring a secret in.
-    let payload = HookPayload { ok: ok, output: redact_json(fx, reply), ..tool_payload(job, "after:tool", call) }
+    let payload = HookPayload { ok: ok, output: redact_json(fx, said), ..tool_payload(job, "after:tool", call) }
     payload.args_json = redact_json(fx, call.args_json)
     for p in active.plugins {
         if !agent.plugin_subscribes_hook(p, "after:tool") {
@@ -1367,6 +1554,59 @@ priv fn event_thread(job: agent.TurnJob) -> str {
     if job.options.parent_thread_id.is_empty() { job.thread_id.clone() } else { job.options.parent_thread_id.clone() }
 }
 
+/// The built-in tools a turn is offered, which `tool_load` adds to as the turn goes.
+pub shareable service ToolLoadout default ToolLoadout.None {
+    /// What the turn is offered now.
+    fn offered() -> agent.ToolSpecFilter
+    /// Offers `names` too, after everything else, from the next request on.
+    fn unlock(names: [str])
+}
+
+/// Offers every tool from the start, so `tool_load` only explains the ones it is asked for.
+pub layer ToolLoadout.None: ToolLoadout {
+    fn offered() -> agent.ToolSpecFilter { agent.ToolSpecFilter {} }
+    fn unlock(_names: [str]) {}
+}
+
+/// `base` is what the turn starts with and `loaded` what it has unlocked so far, in that order.
+pub layer TurnLoadout(base: agent.ToolSpecFilter, loaded: std.sync.Shared<std.sync.Mutex<Vec<str>>>): ToolLoadout {
+    fn offered() -> agent.ToolSpecFilter {
+        agent.ToolSpecFilter { loaded_tools: std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(loaded) { mut have => have.clone() }, ..base.clone() }
+    }
+
+    fn unlock(names: [str]) {
+        std.sync.Shared.with_mutex<Vec<str>, ()>(loaded) { mut have =>
+            for n in names {
+                if !have.contains(n) { have.push(n.clone()) }
+            }
+        }
+    }
+}
+
+/// Answers a `tool_load` call and unlocks what it asks for. A tool that an extension switched off stays off.
+priv fn run_tool_load(active: ActivePlugins, call: agent.ToolCall) -> str needs { ToolLoadout } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let names = [n.trim() for n in agent.arg_str_vec(a, "names")?]
+    for n in names {
+        check_tool_enabled(active, n)?
+    }
+    let filter = ToolLoadout.offered()
+    let (fresh, text) = agent.resolve_tool_load(names.view_of(), agent.arg_str(a, "query")?, filter)
+    let usable = [n.clone() for n in fresh if !active.disables(n)]
+    if usable.len() < fresh.len() {
+        // A keyword found them. Their guides would only invite calls that fail.
+        for n in usable {
+            if !names.contains(n) { names.push(n.clone()) }
+        }
+        if names.is_empty() {
+            fail tool_error(call.name, "what matches is disabled by an extension")
+        }
+        text = agent.resolve_tool_load(names.view_of(), "", filter).1
+    }
+    ToolLoadout.unlock(usable.view_of())
+    text
+}
+
 /// Tools that need the server, on top of whichever `ToolRunner` runs the native ones. `job` is the calling
 /// turn and `cwd` the directory whose skills and plugins it uses, empty for the configured default. Plugins can
 /// change or block every call before it runs and its reply after, and no secret in a reply gets past this layer.
@@ -1379,7 +1619,7 @@ pub layer FalqServerTools(
     cwd: str,
     work_root: str,
     active: ActivePlugins,
-): agent.ToolRunner needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.SseHub, agent.LiveFanout, agent.ToolRunner, agent.McpTools, WebTools, agent.Embedder } {
+): agent.ToolRunner needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.SseHub, agent.LiveFanout, agent.ToolRunner, agent.McpTools, WebTools, ToolLoadout, agent.Embedder } {
     fn execute(call: agent.ToolCall) -> str fails { agent.ToolError } {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
@@ -1403,6 +1643,13 @@ pub layer FalqServerTools(
     }
 }
 
+/// The tools a codemode script can list.
+priv fn script_catalog(active: ActivePlugins) -> Vec<agent.CodemodeToolMeta> needs { agent.McpTools } {
+    let specs = agent.apply_extension_tool_overrides(agent.builtin_tool_specs().view_of(), active.extensions.view_of()).specs
+    specs.append_move(agent.McpTools.direct_tools())
+    agent.build_codemode_catalog(specs.view_of())
+}
+
 priv fn run_server_tool(
     fx: FalqRuntime,
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
@@ -1412,16 +1659,19 @@ priv fn run_server_tool(
     work_root: str,
     active: ActivePlugins,
     call: agent.ToolCall,
-) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.SseHub, agent.LiveFanout, agent.ToolRunner, agent.McpTools, WebTools, agent.Embedder } fails { agent.ToolError } {
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.SseHub, agent.LiveFanout, agent.ToolRunner, agent.McpTools, WebTools, ToolLoadout, agent.Embedder } fails { agent.ToolError } {
     if run_override(fx, job, work_root, active, call)? is .Some(out) {
         return out
+    }
+    if call.name == "tool_load" {
+        return run_tool_load(active, call)?
     }
     let sink_thread = event_thread(job)
     if call.name == "bash" && !is_remote {
         let a = tool_args(call)?
         let out = provide { agent.RedactingEventSink(sink_thread, fx.hub, fx.scrubber) } {
             provide { agent.RuntimeTurnControl(fx.turns, fx.db, fx.hub, job.thread_id.clone(), job.turn_id.clone()) } {
-                agent.run_bash_streaming(call.id, agent.arg_req_str(a, "command")?, agent.arg_str(a, "cwd")?, agent.arg_u64(a, "timeout_ms", 15000u64)?, fx.base_child_env)?
+                agent.run_bash_streaming(call.id, agent.arg_req_str(a, "command")?, agent.arg_str(a, "cwd")?, agent.arg_u64(a, "timeout_ms", 0u64)?, fx.base_child_env)?
             }
         }
         return redact(fx, out)
@@ -1588,15 +1838,12 @@ priv fn run_server_tool(
     }
     if call.name == "codemode" {
         let a = tool_args(call)?
-        let all_specs = agent.apply_extension_tool_overrides(agent.builtin_tool_specs().view_of(), active.extensions.view_of()).specs
-        for t in agent.McpTools.direct_tools() {
-            all_specs.push(t.clone())
-        }
+        let code = agent.arg_req_str(a, "code")?
         let req = agent.CodemodeLuaRequest {
-            code: agent.arg_req_str(a, "code")?,
+            code: code,
             timeout_ms: agent.arg_u64(a, "timeout_ms", 30000u64)?,
             store_json: agent.arg_str(a, "store_json", "{}")?,
-            catalog: agent.build_codemode_catalog(all_specs.view_of()),
+            catalog: if agent.codemode_reads_catalog(code) { script_catalog(active) } else { [] },
         }
         let script_root = if is_remote { "" } else { work_root.clone() }
         let res = provide { agent.RedactingEventSink(sink_thread, fx.hub, fx.scrubber), FalqScriptTools(cell, job, call.id.clone(), is_remote, work_root, active) } {
@@ -1638,6 +1885,9 @@ priv fn run_server_tool(
     }
     if is_remote && (call.name == "checkpoint" || call.name == "rewind") {
         fail tool_error(call.name, "checkpoints cover files on the server only, not on a remote machine")
+    }
+    if !is_remote && read_image(fx, job, call)? is .Some(image) {
+        return image
     }
     if !is_remote && run_file_tool(fx, job, work_root, call)? is .Some(out) {
         return redact_reply(fx, call.name, out)

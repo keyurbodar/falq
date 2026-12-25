@@ -405,7 +405,7 @@ priv fn cli_flag_value(args: [str], name: str) -> Option<str> {
     .None
 }
 
-priv const ASK_USAGE: str = "usage: falq ask <prompt> [--model <m>] [--harness <h>] [--cwd <dir>] [--mode default|plan] [--json]"
+priv const ASK_USAGE: str = "usage: falq ask <prompt> [--model <m>] [--harness <h>] [--cwd <dir>] [--mode default|plan] [--json | --stream-json]"
 
 /// The request `args` ask for, or `.None` when they do not parse. Everything after `--` is the prompt.
 priv fn parse_ask(args: [str]) -> Option<AskRequest> {
@@ -424,6 +424,10 @@ priv fn parse_ask(args: [str]) -> Option<AskRequest> {
         }
         if a == "--json" {
             out.as_json = true
+            continue
+        }
+        if a == "--stream-json" {
+            out.stream_json = true
             continue
         }
         if !a.starts_with("--") {
@@ -465,6 +469,7 @@ priv fn ask_in_dir(a: AskRequest, dir: str) -> u8 needs { std.sys.Fs, std.sys.Pr
     }
     let args: Vec<str> = ["PWD=${there}", program, "ask", "--model=${a.model}", "--harness=${a.harness}", "--mode=${a.interaction_mode}"]
     if a.as_json { args.push("--json") }
+    if a.stream_json { args.push("--stream-json") }
     args.push("--")
     args.push(a.prompt.clone())
     let ran = try std.sys.Process.run_status(std.sys.Command { program: "/usr/bin/env", args: args, cwd: there, stdout: .Inherit, stderr: .Inherit, timeout_ns: 0u64 })

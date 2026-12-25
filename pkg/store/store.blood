@@ -28,6 +28,7 @@ pub fn Store.open(path: str) -> Store needs { std.sys.Clock, std.sys.Fs } fails 
     apply_schema(mut db)?
     converge_web_schema(mut db)?
     converge_v25_schema(mut db)?
+    converge_orch_schema(mut db)?
     let tc = new_thread_cache()?
     Store { db: move db, thread_cache: move tc }
 }
@@ -39,6 +40,7 @@ pub fn Store.open_memory() -> Store needs { std.sys.Clock, std.sys.Fs } fails { 
     apply_schema(mut db)?
     converge_web_schema(mut db)?
     converge_v25_schema(mut db)?
+    converge_orch_schema(mut db)?
     let tc = new_thread_cache()?
     Store { db: move db, thread_cache: move tc }
 }
@@ -200,6 +202,7 @@ pub fn Store.delete_thread(mut s: Store, id: str) needs { std.sys.Fs } fails { b
         let _ = db.exec_params("DELETE FROM queued_messages WHERE thread_id = ?", params.view_of())?
         let _ = db.exec_params("DELETE FROM btw_turns WHERE thread_id = ?", params.view_of())?
         let _ = db.exec_params("DELETE FROM btw_topics WHERE thread_id = ?", params.view_of())?
+        let _ = db.exec_params("DELETE FROM subagents WHERE task_id = ?", params.view_of())?
         let _ = db.exec_params("DELETE FROM threads WHERE id = ?", params.view_of())?
     }?
     let _ = s.thread_cache.remove(id.clone())
@@ -368,20 +371,7 @@ pub fn Store.delete_project(mut s: Store, id: str) -> bool needs { std.sys.Fs } 
 }
 
 pub fn Store.record_usage(mut s: Store, rec: UsageRecord) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [
-        sql_text(rec.id),
-        sql_text(rec.thread_id),
-        sql_text(rec.model),
-        .Int(rec.input_tokens),
-        .Int(rec.output_tokens),
-        .Int(rec.cache_read_tokens),
-        .Int(rec.cost_micro_usd),
-        .Int(rec.created_at),
-    ]
-    let _ = s.db.exec_params(
-        "INSERT INTO usage_events (id, thread_id, model, input_tokens, output_tokens, cache_read_tokens, cost_micro_usd, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        params.view_of(),
-    )?
+    db_insert_usage(mut s.db, rec)?
 }
 
 pub fn Store.usage_summary(mut s: Store, thread_id: str) -> UsageSummary needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -418,7 +408,8 @@ priv fn decode_usage_summary(rs: bsqlite.RowSet) -> UsageSummary {
 /// Newest events a fork carries over.
 priv const FORK_MAX_EVENTS: i64 = 1000i64
 
-/// Copies a thread and its newest `FORK_MAX_EVENTS` events in one transaction: a failure leaves no partial fork.
+/// Copies a thread, its newest `FORK_MAX_EVENTS` events and its compactions, as of `up_to_event_seq` when that is set,
+/// and records where the fork came from. All in one transaction: a failure leaves no partial fork.
 pub fn Store.fork_thread(mut s: Store, req: ForkThreadInput) -> Option<ThreadRow> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let src_opt = s.get_thread(req.source_id)?
     if src_opt is .Some(src) {
@@ -438,18 +429,29 @@ pub fn Store.fork_thread(mut s: Store, req: ForkThreadInput) -> Option<ThreadRow
             updated_at: req.now_ms,
             tags_json: src.tags_json.clone(),
         }
+        let through: i64 = if req.up_to_event_seq > 0i64 { req.up_to_event_seq } else { i64.MAX }
         let copy: Vec<bsqlite.OwnedVal> = [
             sql_text("${req.new_id}:ev:"),
             sql_text(req.new_id),
             sql_text(req.source_id),
+            .Int(through),
             .Int(FORK_MAX_EVENTS),
         ]
         s.db.transaction_immediate { mut db =>
             db_upsert_thread(mut db, forked)?
-            let _ = db.exec_params(
-                "INSERT INTO session_events (id, thread_id, author, text, created_at) SELECT ? || ROW_NUMBER() OVER (ORDER BY seq ASC), ?, author, text, created_at FROM (SELECT seq, author, text, created_at FROM session_events WHERE thread_id = ? ORDER BY seq DESC LIMIT ?) ORDER BY seq ASC",
+            db_set_thread_lineage(mut db, ThreadLineage {
+                thread_id: req.new_id.clone(),
+                parent_thread_id: req.source_id.clone(),
+                root_thread_id: db_family_root(mut db, req.source_id)?,
+                relationship: "fork",
+                is_side_chat: req.is_side_chat,
+                forked_from_turn_id: req.forked_from_turn_id.clone(),
+            })?
+            let copied = db.exec_params(
+                "INSERT INTO session_events (id, thread_id, author, text, created_at) SELECT ? || ROW_NUMBER() OVER (ORDER BY seq ASC), ?, author, text, created_at FROM (SELECT seq, author, text, created_at FROM session_events WHERE thread_id = ? AND seq <= ? ORDER BY seq DESC LIMIT ?) ORDER BY seq ASC",
                 copy.view_of(),
             )?
+            db_fork_compactions(mut db, req, through, copied)?
         }?
         let now_ns = std.sys.Clock.wall().ns
         let _ = s.thread_cache.put_at(req.new_id.clone(), forked.clone(), std.num.max(now_ns, 0i64).to_u64())

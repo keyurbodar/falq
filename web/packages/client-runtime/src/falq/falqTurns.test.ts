@@ -48,6 +48,8 @@ const outline = (turn: FalqTurnState | undefined) =>
         return `steer ${part.prompt.messageId}`;
       case "compaction":
         return `compaction ${part.beforeTokens}→${part.afterTokens} ${part.summary}`;
+      case "handoff":
+        return `handoff ${part.fromHarness}/${part.fromModel}→${part.toHarness}/${part.toModel} ${part.status}`;
       default:
         return `${part.kind} ${part.state}`;
     }
@@ -353,6 +355,85 @@ describe("a Falq thread's history", () => {
       answers: { answer: "b" },
       state: "resolved",
     });
+  });
+
+  it("keeps per-turn harness, model, reasoning_effort and handoff items from stored history", () => {
+    const { turns } = read({
+      items: items(
+        turnItem("turn:t1:m1", "user", "first", {
+          meta_json: JSON.stringify({
+            harness: "opencode",
+            model: "opencode/sonnet",
+            reasoning_effort: "high",
+          }),
+        }),
+        turnEnd("turn:t1:m1", "answer 1"),
+        turnItem("turn:t1:m2", "handoff", "Switched harness", {
+          id: "h1",
+          meta_json: JSON.stringify({
+            from_harness: "opencode",
+            from_model: "opencode/sonnet",
+            to_harness: "antigravity",
+            to_model: "antigravity/helium",
+            status: "completed",
+          }),
+        }),
+        turnItem("turn:t1:m2", "user", "second", {
+          meta_json: JSON.stringify({
+            harness: "antigravity",
+            model: "antigravity/helium",
+            reasoning_effort: "medium",
+          }),
+        }),
+        turnEnd("turn:t1:m2", "answer 2"),
+      ),
+    });
+    expect(turns[0]).toMatchObject({
+      harness: "opencode",
+      model: "opencode/sonnet",
+      reasoningEffort: "high",
+    });
+    expect(turns[1]).toMatchObject({
+      harness: "antigravity",
+      model: "antigravity/helium",
+      reasoningEffort: "medium",
+      prompt: { text: "second" },
+    });
+    expect(outline(turns[1])).toEqual([
+      "handoff opencode/opencode/sonnet→antigravity/antigravity/helium completed",
+      "text answer 2",
+    ]);
+  });
+
+  it("applies live context_handoff events onto the active turn", () => {
+    const turn = run(start(), [
+      "context_handoff",
+      {
+        thread_id: "t1",
+        turn_id: TURN,
+        from_harness: "opencode",
+        from_model: "opencode/sonnet",
+        to_harness: "codex",
+        to_model: "codex/gpt-5",
+        status: "completed",
+        summary: "Carried over",
+      },
+    ]);
+    expect(outline(turn)).toEqual([
+      "handoff opencode/opencode/sonnet→codex/codex/gpt-5 completed",
+    ]);
+  });
+
+  it("strips raw bracket scaffolding from merge_back user messages", () => {
+    const { turns } = read({
+      items: items(
+        turnItem(TURN, "user", "[Merged from subagent \"Audit\" (sub-1)]\n\n**Found 2 issues.", {
+          meta_json: JSON.stringify({ subagent_event: "merge_back" }),
+        }),
+        turnEnd(TURN, "noted"),
+      ),
+    });
+    expect(turns[0]?.prompt?.text).toBe("Found 2 issues.");
   });
 
   it("parses JSON multi-field form answers in answeredCard on reload", () => {

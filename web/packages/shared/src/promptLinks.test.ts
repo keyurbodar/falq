@@ -156,6 +156,9 @@ describe("link round trips", () => {
     const deepLink = promptLinkDeepLink(path!);
     expect(deepLink).toBe("t3code://threads/env-1/mcp%3A1");
     expect(promptLinkAppPath(deepLink)).toBe(path);
+    expect(promptLinkAppPath(`${link}#turn-2`)).toBe("/env-1/mcp%3A1#turn-2");
+    expect(promptLinkDeepLink("/env-1/mcp%3A1#turn-2")).toBe("t3code://threads/env-1/mcp%3A1#turn-2");
+    expect(promptLinkAppPath("t3code://threads/env-1/mcp%3A1#turn-2")).toBe("/env-1/mcp%3A1#turn-2");
   });
 
   it("maps app scheme and hosted links to in-app paths, and nothing else", () => {

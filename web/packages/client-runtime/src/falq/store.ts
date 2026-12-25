@@ -236,6 +236,17 @@ export class FalqStore {
       this.#threads.set(thread.id, thread);
       if (lineage != null) this.#lineage.set(thread.id, lineage);
     }
+    // Refresh any already-known subagents with child thread metadata (harness/model/title).
+    for (const [id, task] of this.#subagents) {
+      const row = this.#threads.get(id);
+      if (row === undefined) continue;
+      const harness = row.harness || task.harness;
+      const model = row.model || task.model;
+      const title = row.title || task.title;
+      if (harness !== task.harness || model !== task.model || title !== task.title) {
+        this.#setTask({ ...task, harness, model, title });
+      }
+    }
     this.#catalog = bootstrap;
     const running = new Set(pending.map((turn) => turn.thread_id));
     for (const [threadId, activity] of this.#activity) {
@@ -424,6 +435,16 @@ export class FalqStore {
     const known = this.#threads.has(row.id);
     this.#threads.set(row.id, row);
     this.#syncModel(row.id);
+    // Keep any parent subagent card in sync with the child thread's real harness/model/title.
+    const subagent = this.#subagents.get(row.id);
+    if (subagent !== undefined) {
+      const harness = row.harness || subagent.harness;
+      const model = row.model || subagent.model;
+      const title = row.title || subagent.title;
+      if (harness !== subagent.harness || model !== subagent.model || title !== subagent.title) {
+        this.#setTask({ ...subagent, harness, model, title });
+      }
+    }
     // A thread in a folder no project covers brings that folder's own entry with it.
     if (!known && findFalqProject(this.#projects.values(), row.cwd) === null) {
       this.#emitShell({
@@ -513,6 +534,9 @@ export class FalqStore {
         result: task.result_text || task.error_msg || "",
         startedAtMs: known?.startedAtMs ?? row?.created_at ?? this.#now(),
         completedAtMs: running ? null : (known?.completedAtMs ?? row?.updated_at ?? this.#now()),
+        harness: task.harness || row?.harness || known?.harness || "",
+        model: task.model || row?.model || known?.model || "",
+        title: task.title || row?.title || known?.title || "",
       });
       if (parentThreadId !== "" && !this.#lineage.has(id)) {
         this.setLineage([

@@ -54,8 +54,16 @@ const iso = (epochMs: number) => DateTime.formatIso(at(epochMs));
 
 // ---- environment ----
 
-/** Falq reports no identity of its own, so an environment is the origin it is served from. */
-export function falqEnvironmentId(httpBaseUrl: string): EnvironmentId {
+/**
+ * Prefers the server's stable UUID `environment_id` when reported; falls back to slugifying the
+ * origin for older servers and tests.
+ */
+export function falqEnvironmentId(
+  httpBaseUrl: string,
+  serverEnvironmentId?: string,
+): EnvironmentId {
+  const stable = serverEnvironmentId?.trim() ?? "";
+  if (stable !== "") return EnvironmentId.make(stable);
   const host = new URL(httpBaseUrl).host.toLowerCase().replace(/[^a-z0-9]+/g, "-");
   return EnvironmentId.make(`falq-${host.replace(/^-+|-+$/g, "")}`);
 }
@@ -63,10 +71,10 @@ export function falqEnvironmentId(httpBaseUrl: string): EnvironmentId {
 /** Capabilities name only what Falq's API serves; an absent one hides its UI. */
 export function falqDescriptor(
   httpBaseUrl: string,
-  health: FalqHealth,
+  health: Pick<FalqHealth, "status" | "engine" | "version"> & { readonly environment_id?: string },
 ): ExecutionEnvironmentDescriptor {
   return {
-    environmentId: falqEnvironmentId(httpBaseUrl),
+    environmentId: falqEnvironmentId(httpBaseUrl, health.environment_id),
     label: "Falq",
     platform: { os: "unknown", arch: "other" },
     serverVersion: health.version === "" ? "unknown" : health.version,
@@ -557,8 +565,8 @@ export function falqAppThread(
     ...falqThreadModes(row),
     branch: null,
     worktreePath: row.cwd !== "" && row.cwd !== project.cwd ? row.cwd : null,
-    // An active provider thread would offer a rewind, and Falq cannot rewind a conversation.
-    activeProviderThreadId: null,
+    activeProviderThreadId:
+      completedAtMs !== null || row.unread ? falqProviderThreadId(row.id) : null,
     ...lineageOf(id, lineage),
     createdBy: "user",
     creationSource: "web",

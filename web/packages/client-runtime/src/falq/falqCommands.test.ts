@@ -15,6 +15,7 @@ import {
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { WS_METHODS } from "@t3tools/contracts/rpc";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 
@@ -757,6 +758,7 @@ describe("live thread news", () => {
           "dynamic_tool",
           "user_input_request",
           "compaction",
+          "subagent",
           "error",
           "user_message",
           "secret_request",
@@ -827,6 +829,174 @@ describe("live thread news", () => {
             beforeTokenCount: 900,
           });
         });
+      }),
+    );
+  });
+
+  it.live("persists per-turn provider/model, context handoff dividers, and rewind providerThreads", () => {
+    const server = new FalqTestServer();
+    server.threads = [threadRow("t1", { harness: "antigravity", model: "antigravity/helium" })];
+    server.timeline.set("t1", [
+      turnItem("turn:t1:m1", "user", "first", {
+        meta_json: JSON.stringify({
+          harness: "opencode",
+          model: "opencode/sonnet",
+          reasoning_effort: "high",
+        }),
+      }),
+      turnEnd("turn:t1:m1", "from opencode"),
+      turnItem("turn:t1:m2", "handoff", "Switched to Antigravity", {
+        id: "handoff-1",
+        meta_json: JSON.stringify({
+          from_harness: "opencode",
+          from_model: "opencode/sonnet",
+          to_harness: "antigravity",
+          to_model: "antigravity/helium",
+          status: "completed",
+        }),
+      }),
+      turnItem("turn:t1:m2", "user", "second", {
+        meta_json: JSON.stringify({
+          harness: "antigravity",
+          model: "antigravity/helium",
+        }),
+      }),
+      turnEnd("turn:t1:m2", "from antigravity"),
+    ]);
+    return onThread(server, ({ thread }) =>
+      Effect.gen(function* () {
+        yield* eventually(() => expect(thread.runs()).toHaveLength(2));
+        const projection = thread.projection()!;
+        expect(projection.runs[0]).toMatchObject({
+          providerInstanceId: "opencode",
+          modelSelection: {
+            instanceId: "opencode",
+            model: "opencode/sonnet",
+            options: [{ id: "thought_level", value: "high" }],
+          },
+        });
+        expect(projection.runs[1]).toMatchObject({
+          providerInstanceId: "antigravity",
+          modelSelection: { instanceId: "antigravity", model: "antigravity/helium" },
+          contextHandoffId: "handoff-1",
+        });
+        expect(projection.contextHandoffs).toMatchObject([
+          { id: "handoff-1", status: "ready", summaryText: "Switched to Antigravity" },
+        ]);
+        expect(projection.turnItems.find((item) => item.type === "handoff")).toMatchObject({
+          type: "handoff",
+          status: "completed",
+          fromProviderInstanceIds: ["opencode"],
+          toProviderInstanceId: "antigravity",
+          toModel: "antigravity/helium",
+        });
+        expect(projection.thread.activeProviderThreadId).toBe("falq:t1");
+        expect(projection.providerThreads).toMatchObject([
+          {
+            id: "falq:t1",
+            providerSessionId: "falq:t1",
+            providerInstanceId: "antigravity",
+            firstRunOrdinal: 1,
+            lastRunOrdinal: 2,
+            handoffIds: ["handoff-1"],
+          },
+        ]);
+      }),
+    );
+  });
+
+  it.live("emits inline subagent turn items with real child harness icons, titles, and models", () => {
+    const server = new FalqTestServer();
+    server.threads = [threadRow("t1", { harness: "claude", model: "claude/opus" })];
+    server.timeline.set("t1", [turnItem("turn:t1:m1", "user", "delegate"), turnEnd("turn:t1:m1", "ok")]);
+    return onThread(server, ({ thread }) =>
+      Effect.gen(function* () {
+        yield* eventually(() => expect(thread.runs()).toHaveLength(1));
+        server.publish("app:events", "thread_updated", {
+          thread: threadRow("sub-1", {
+            title: "Codex Reviewer",
+            harness: "codex",
+            model: "codex/gpt-5",
+          }),
+        });
+        server.publish("app:events", "subagent_started", {
+          task_id: "sub-1",
+          parent_thread_id: "t1",
+          prompt: "review the diff",
+          harness: "codex",
+          model: "codex/gpt-5",
+          title: "Codex Reviewer",
+        });
+        yield* eventually(() => {
+          const projection = thread.projection()!;
+          expect(projection.subagents).toMatchObject([
+            {
+              id: "sub-1",
+              driver: "codex",
+              providerInstanceId: "codex",
+              title: "Codex Reviewer",
+              model: "codex/gpt-5",
+            },
+          ]);
+          expect(projection.turnItems.find((item) => item.type === "subagent")).toMatchObject({
+            type: "subagent",
+            subagentId: "sub-1",
+            driver: "codex",
+            providerInstanceId: "codex",
+            title: "Codex Reviewer",
+            childThreadId: "sub-1",
+          });
+        });
+      }),
+    );
+  });
+
+  it.live("forks optimistically at 0 ms and rolls back when POST /fork fails", () => {
+    const server = new FalqTestServer();
+    server.timeline.set("t1", [
+      turnItem("turn:t1:m1", "user", "keep"),
+      turnEnd("turn:t1:m1", "kept"),
+    ]);
+    let resolveFork: ((value: { ok: boolean; error: string }) => void) | undefined;
+    server.on(
+      "POST /api/v1/threads/t1/fork",
+      () =>
+        new Promise<{ ok: boolean; error: string }>((resolve) => {
+          resolveFork = resolve;
+        }),
+    );
+    return onThread(server, ({ session, thread }) =>
+      Effect.gen(function* () {
+        const shell = yield* followShell(session);
+        yield* eventually(() => expect(thread.runs()).toHaveLength(1));
+        const forkFiber = yield* Effect.forkChild(
+          dispatch(session, {
+            type: "thread.fork",
+            sourceThreadId: T1,
+            targetThreadId: ThreadId.make("fork-opt"),
+            title: "Fast Fork",
+            sourcePoint: { type: "latest_stable" },
+            createdBy: "user",
+            creationSource: "web",
+          }),
+        );
+        // Before POST /fork resolves, the child thread is already in the shell with lineage!
+        yield* eventually(() =>
+          expect(
+            shell.items.some(
+              (item) => item.kind === "thread.updated" && item.thread.id === "fork-opt",
+            ),
+          ).toBe(true),
+        );
+        // Reject POST /fork and verify rollback removes the optimistic thread.
+        resolveFork!({ ok: false, error: "fork failed" });
+        const failed = yield* Effect.flip(Fiber.join(forkFiber));
+        expect(failed.message).toContain("fork failed");
+        yield* eventually(() =>
+          expect(
+            shell.items.some((item) => item.kind === "thread.removed" && item.threadId === "fork-opt"),
+          ).toBe(true),
+        );
       }),
     );
   });

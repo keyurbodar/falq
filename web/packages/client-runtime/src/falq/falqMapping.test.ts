@@ -2,10 +2,11 @@ import { describe, expect, it } from "@effect/vitest";
 import { ServerConfig } from "@t3tools/contracts/server";
 import { resolveReportedProviderEnabled } from "@t3tools/contracts/settings";
 import { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
-import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Schema from "effect/Schema";
 
 import { projectRow, threadRow } from "./falqTestServer.ts";
+import { sessionCapabilitiesFor } from "./thread.ts";
 import {
   FALQ_REASONING_OPTION,
   falqConfigOverrides,
@@ -68,8 +69,30 @@ describe("Falq bootstrap mapping", () => {
   it("makes an environment the app can name and store", () => {
     expect(falqEnvironmentId("http://127.0.0.1:8787/")).toBe("falq-127-0-0-1-8787");
     expect(falqEnvironmentId("https://Falq.Example/")).toBe("falq-falq-example");
+    expect(
+      falqEnvironmentId("https://4243.130.210.104.105.sslip.io/", "e3b433b4-d797-4c19-9a21-0123456789ab"),
+    ).toBe("e3b433b4-d797-4c19-9a21-0123456789ab");
+    expect(
+      falqDescriptor("https://4243.130.210.104.105.sslip.io/", {
+        status: "ok",
+        engine: "blood",
+        version: "2.0.0",
+        environment_id: "e3b433b4-d797-4c19-9a21-0123456789ab",
+      }).environmentId,
+    ).toBe("e3b433b4-d797-4c19-9a21-0123456789ab");
     expect(config.environment).toMatchObject({ label: "Falq", serverVersion: "2.0.0" });
     expect(Schema.encodeUnknownExit(ServerConfig)(config)._tag).toBe("Success");
+  });
+
+  it("reports per-driver active steering capabilities accurately", () => {
+    for (const driver of ["adk", "pi", "antigravity", "opencode", "codex"]) {
+      const caps = sessionCapabilitiesFor(ProviderDriverKind.make(driver));
+      expect(caps.turns.supportsActiveSteering, driver).toBe(true);
+      expect(caps.turns.supportsQueuedMessages, driver).toBe(true);
+    }
+    const claudeCaps = sessionCapabilitiesFor(ProviderDriverKind.make("claudeAgent"));
+    expect(claudeCaps.turns.supportsActiveSteering).toBe(false);
+    expect(claudeCaps.turns.supportsQueuedMessages).toBe(true);
   });
 
   it("makes each harness a provider with its own models and the shared skills", () => {

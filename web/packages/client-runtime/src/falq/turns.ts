@@ -85,6 +85,18 @@ export type FalqTurnPart =
       readonly beforeTokens: number;
       readonly afterTokens: number;
       readonly atMs: number;
+    }
+  | {
+      /** The conversation handed off from one harness/model to another. */
+      readonly kind: "handoff";
+      readonly id: string;
+      readonly fromHarness: string;
+      readonly fromModel: string;
+      readonly toHarness: string;
+      readonly toModel: string;
+      readonly status: "pending" | "completed" | "failed";
+      readonly summary: string;
+      readonly atMs: number;
     };
 
 export type FalqRequestPart = Extract<
@@ -119,6 +131,10 @@ export interface FalqTurnState {
   readonly context: FalqContextUsage | null;
   /** The files the turn changed, once read. */
   readonly files: ReadonlyArray<OrchestrationV2CheckpointFileSummary> | null;
+  /** Harness, model and reasoning effort recorded for this turn; null falls back to thread's. */
+  readonly harness: string | null;
+  readonly model: string | null;
+  readonly reasoningEffort: string | null;
 }
 
 export const newFalqTurn = (
@@ -127,6 +143,11 @@ export const newFalqTurn = (
   status: OrchestrationV2RunStatus,
   prompt: FalqPrompt | null,
   startedAtMs: number,
+  meta?: {
+    readonly harness?: string | null;
+    readonly model?: string | null;
+    readonly reasoningEffort?: string | null;
+  },
 ): FalqTurnState => ({
   id,
   ordinal,
@@ -139,6 +160,9 @@ export const newFalqTurn = (
   usage: null,
   context: null,
   files: null,
+  harness: meta?.harness ?? null,
+  model: meta?.model ?? null,
+  reasoningEffort: meta?.reasoningEffort ?? null,
 });
 
 export const isRequestPart = (part: FalqTurnPart): part is FalqRequestPart =>
@@ -313,6 +337,7 @@ const TURN_EVENTS: ReadonlySet<FalqEvent["event"]> = new Set([
   "turn_cancelled",
   "turn_steered",
   "compaction_completed",
+  "context_handoff",
   "turn_settled",
 ]);
 /** Whether the event tells of a turn, where the thread's channel also carries its queue and more. */
@@ -454,6 +479,25 @@ export function applyFalqTurnEvent(
           atMs,
         }),
       );
+    case "context_handoff":
+      return withParts(
+        append(turn.parts, {
+          kind: "handoff",
+          id: `${turn.id}:handoff:${atMs}`,
+          fromHarness: event.data.from_harness,
+          fromModel: event.data.from_model,
+          toHarness: event.data.to_harness,
+          toModel: event.data.to_model,
+          status:
+            event.data.status === "failed"
+              ? "failed"
+              : event.data.status === "pending"
+                ? "pending"
+                : "completed",
+          summary: event.data.summary,
+          atMs,
+        }),
+      );
     case "turn_steered": {
       const { turn_id, text, created_at } = event.data;
       return steerFalqTurn(turn, {
@@ -568,6 +612,23 @@ interface HistoryContext {
 const readMeta = (item: FalqTurnItem) => readJsonRecord(item.meta_json);
 const numberIn = (record: Readonly<Record<string, unknown>>, name: string) =>
   typeof record[name] === "number" ? record[name] : 0;
+const textIn = (record: Readonly<Record<string, unknown>>, name: string): string | null => {
+  const value = record[name];
+  return typeof value === "string" && value.trim() !== "" ? value.trim() : null;
+};
+
+/** Strips raw `[Merged from ...]` bracket scaffolding from inter-agent merge-back user messages. */
+function cleanMergeBackContent(raw: string): string {
+  const match = /^\s*\[Merged from\s+([^\]]+)\]\s*/i.exec(raw);
+  if (match === null) return raw;
+  const body = raw
+    .slice(match[0].length)
+    .replace(/^\s*\*{1,2}\s*(?=[^\s*])/, "")
+    .trim();
+  if (body !== "") return body;
+  const source = match[1]!.replace(/\*/g, "").trim();
+  return source === "" ? raw.trim() : `Merged from ${source}`;
+}
 
 /** `turn` with what one stored item tells of it. */
 function applyItem(
@@ -583,17 +644,32 @@ function applyItem(
   switch (item.kind) {
     case "user":
     case "steer": {
-      const begins = item.kind === "user" && turn.prompt === null && turn.parts.length === 0;
+      const meta = readMeta(item);
+      const begins =
+        item.kind === "user" &&
+        turn.prompt === null &&
+        turn.parts.every((part) => part.kind === "handoff");
       const attachments = readJsonStrings(item.attachment_ids_json).flatMap(
         (id) => context.attachments.get(id) ?? [],
       );
-      const stored = { text: item.content, attachments, atMs };
+      const text =
+        meta.subagent_event === "merge_back" ? cleanMergeBackContent(item.content) : item.content;
+      const stored = { text, attachments, atMs };
       if (begins) {
         const prompt = context.prompts.get(turn.id) ?? {
           ...stored,
           messageId: falqUserMessageId(item.thread_id, turn.id),
         };
-        return { ...turn, prompt };
+        return {
+          ...turn,
+          prompt,
+          harness: textIn(meta, "harness") ?? turn.harness,
+          model: textIn(meta, "model") ?? turn.model,
+          reasoningEffort:
+            textIn(meta, "reasoning_effort") ??
+            textIn(meta, "thought_level") ??
+            turn.reasoningEffort,
+        };
       }
       const known = context.steers(turn.id).find((steer) => steer.text === item.content);
       return add({ kind: "steer", prompt: known ?? { ...stored, messageId: item.id }, atMs });
@@ -633,6 +709,22 @@ function applyItem(
         summary: item.content,
         beforeTokens: numberIn(meta, "before_tokens"),
         afterTokens: numberIn(meta, "after_tokens"),
+        atMs,
+      });
+    }
+    case "handoff": {
+      const meta = readMeta(item);
+      const rawStatus = textIn(meta, "status") ?? "completed";
+      return add({
+        kind: "handoff",
+        id: item.id || `${turn.id}:handoff:${atMs}`,
+        fromHarness: textIn(meta, "from_harness") ?? "",
+        fromModel: textIn(meta, "from_model") ?? "",
+        toHarness: textIn(meta, "to_harness") ?? "",
+        toModel: textIn(meta, "to_model") ?? "",
+        status:
+          rawStatus === "failed" ? "failed" : rawStatus === "pending" ? "pending" : "completed",
+        summary: item.content,
         atMs,
       });
     }

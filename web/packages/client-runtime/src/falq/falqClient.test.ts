@@ -320,6 +320,55 @@ describe("FalqClient", () => {
     }),
   );
 
+  it.effect("sends async_run: true on askBtw and decodes pending replies and windowed file reads", () =>
+    Effect.gen(function* () {
+      const { server, client } = setup();
+      server.on("POST /api/v1/threads/t1/btw", () => ({
+        ok: true,
+        topic_id: "b-async",
+        turn_id: "t-async",
+        pending: true,
+      }));
+      const btw = yield* client.askBtw("t1", { question: "quick check" });
+      expect(btw).toMatchObject({
+        ok: true,
+        topic_id: "b-async",
+        turn_id: "t-async",
+        pending: true,
+      });
+      expect(server.requested("POST /api/v1/threads/t1/btw")[0]?.body).toMatchObject({
+        question: "quick check",
+        async_run: true,
+      });
+
+      server.on("GET /api/v1/workspace/file", () => ({
+        ok: true,
+        path: "big.log",
+        content: "line 10\nline 11\n",
+        size_bytes: 100_000,
+        truncated: true,
+        total_lines: 5000,
+        start_line: 10,
+        end_line: 11,
+      }));
+      const file = yield* client.readFile("p1", {
+        path: "big.log",
+        start_line: 10,
+        line_count: 2,
+      });
+      expect(file).toMatchObject({
+        ok: true,
+        total_lines: 5000,
+        start_line: 10,
+        end_line: 11,
+      });
+      const fileReq = server.requested("GET /api/v1/workspace/file")[0]!;
+      const params = new URL(fileReq.url, "http://falq.test").searchParams;
+      expect(params.get("start_line")).toBe("10");
+      expect(params.get("line_count")).toBe("2");
+    }),
+  );
+
   it.effect("says so when this version of Falq lacks an endpoint", () =>
     Effect.gen(function* () {
       const { server, client } = setup();

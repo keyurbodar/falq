@@ -51,6 +51,7 @@ priv struct PrimaryLog {
     pub slow_output: str = ""
     pub pty: str = ""
     pub pty_closed: bool = false
+    pub pty_pids: Vec<str> = []
     pub proc: ProcLog = ProcLog {}
     /// What the node did after the script's last frame: hung up, or answered.
     pub hung_up: bool = false
@@ -78,6 +79,8 @@ priv enum Script {
     BadCbor
     /// An RPC in a text frame, which the tunnel does not carry.
     TextFrame
+    /// Opens a PTY with a `nohup` grandchild and drops the tunnel abruptly.
+    PtyDisconnect
 }
 
 /// Stops a run that never completes, so a regression fails the assertions instead of hanging.
@@ -90,7 +93,7 @@ priv layer GiveUpAfter(deadline_ms: u64, stop: std.sync.Shared<std.sync.Atomic<b
     }
 }
 
-priv layer ScriptedPrimary(script: Script, log: std.sync.Shared<std.sync.Mutex<PrimaryLog>>, stop: std.sync.Shared<std.sync.Atomic<bool>>): http.Exchange needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+priv layer ScriptedPrimary(script: Script, root: str, log: std.sync.Shared<std.sync.Mutex<PrimaryLog>>, stop: std.sync.Shared<std.sync.Atomic<bool>>): http.Exchange needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/api/v1/tunnel/ws", 1u32, http.RoutePolicy { route_kind: .Upgrade })?
     }
@@ -124,6 +127,7 @@ priv layer ScriptedPrimary(script: Script, log: std.sync.Shared<std.sync.Mutex<P
                     .Procs => run_proc_script(fd, buffered, log)?
                     .BadCbor => run_bad_cbor_script(fd, buffered, log)?
                     .TextFrame => run_text_script(fd, buffered, log)?
+                    .PtyDisconnect => run_pty_disconnect_script(fd, buffered, root, log)?
                 }
             }
             if ran is .Err(e) {
@@ -188,6 +192,20 @@ priv fn run_text_script(fd: std.os.Fd, buffered: std.bytes.Bytes, log: std.sync.
     send_raw(fd, http.WS_OPCODE_TEXT, std.bytes.of_str("{\"stream_id\":1,\"kind\":\"rpc.request\",\"payload\":\"{\\\"method\\\":\\\"sys.stats\\\"}\"}").view_of())?
     let after = next_msg(fd, mut rx)?
     std.sync.Shared.with_mutex<PrimaryLog, ()>(log, { mut l => l.hung_up = after.is_none() })
+}
+
+/// Starts a remote PTY with a `nohup` grandchild, records both PIDs, then drops the WebSocket
+/// without sending `PtyClose` so disconnect cleanup must tear down the whole process group.
+priv fn run_pty_disconnect_script(fd: std.os.Fd, buffered: std.bytes.Bytes, root: str, log: std.sync.Shared<std.sync.Mutex<PrimaryLog>>) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, false)?
+    let rx = std.bytes.Bytes.new()
+    rx.push_bytes(buffered.view_of())
+    let pid_file = "${root}/pty-disconnect-pids"
+    send_script(fd, 5u64, .PtyOpen { open: realtime.TunnelPtyOpen { cwd: "", rows: 24u64, cols: 80u64 } })?
+    let _ = next_msg(fd, mut rx)?
+    send_script(fd, 5u64, .PtyInput { data: std.bytes.of_str("nohup sleep 30 >/dev/null 2>&1 & printf '%s %s\\n' \"$$$$\" \"$$!\" > '${pid_file}'\n").view_of().to_vec() })?
+    let pids = wait_for_pid_file(pid_file, 2u64)
+    std.sync.Shared.with_mutex<PrimaryLog, ()>(log, { mut l => l.pty_pids = pids.clone() })
 }
 
 /// The node's next tunnel message, or `.None` once it hung up or sent anything but a CBOR frame.
@@ -316,6 +334,48 @@ priv fn is_running(pid: str) -> bool needs { std.sys.Fs } {
     !stat.is_empty() && !stat.contains(") Z ")
 }
 
+/// Waits up to five seconds for `path` to hold `want` whitespace-separated PIDs.
+priv fn wait_for_pid_file(path: str, want: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0u64..500u64 {
+        let text = (std.sys.Fs.read_text(path) ?? "").trim()
+        if !text.is_empty() {
+            let parts = std.text.split_whitespace(text)
+            if parts.len() >= want {
+                return parts
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+    []
+}
+
+/// Waits up to five seconds for `path` to contain a non-empty line.
+priv fn wait_for_text_file(path: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0u64..500u64 {
+        let text = (std.sys.Fs.read_text(path) ?? "").trim()
+        if !text.is_empty() {
+            return text
+        }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+    ""
+}
+
+/// Polls PTY `stream_id` until `marker` shows up in its output, and returns everything read.
+priv fn read_node_pty_until(s: NodeSession, stream_id: u64, marker: str) -> str needs { pty.PtySys, std.os.Libc } {
+    let seen = ""
+    let buf = std.bytes.Bytes.new()
+    let .Some(h) = s.ptys.get_cloned(stream_id) else { return seen }
+    for _ in 0u64..100u64 {
+        let gone = agent.read_pty(h, mut buf, 100i64)
+        seen.push(std.text.from_utf8_slice(buf.view_of()) ?? "?")
+        if gone || seen.contains(marker) {
+            break
+        }
+    }
+    seen
+}
+
 /// Gives the kernel up to two seconds to tear down `pids`.
 priv fn wait_until_gone(pids: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Clock } {
     for _ in 0u64..200u64 {
@@ -348,7 +408,7 @@ priv fn play(script: Script, root: str) -> Option<PrimaryLog> needs { std.sys.Fs
     let port = server.port()
     let node_ok = scope {
         let node = fork { provide { std.sys.Env.Empty } { run_node(port, root, stop, handle) } }
-        let served = provide { ScriptedPrimary(script, log, stop), GiveUpAfter(std.sys.Clock.now() / 1000000u64 + 15000u64, stop), http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+        let served = provide { ScriptedPrimary(script, root, log, stop), GiveUpAfter(std.sys.Clock.now() / 1000000u64 + 15000u64, stop), http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
             let ran: Option<()> = try server.run()
             ran.is_some()
         }
@@ -409,5 +469,97 @@ test "a text frame ends the connection unanswered and the node redials" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, pty.PtySys, std.os.Libc } {
         let .Some(l) = play(.TextFrame, "")? else { assert false }
         assert l.hung_up && l.connections == 2u64
+    }
+}
+
+test "resolve_shell_candidates prefers SHELL and falls back to /bin/bash then /bin/sh" {
+    assert resolve_shell_candidates([]) == ["/bin/bash", "/bin/sh"]
+    assert resolve_shell_candidates(["HOME=/h", "SHELL=/usr/bin/zsh"]) == ["/usr/bin/zsh", "/bin/bash", "/bin/sh"]
+    assert resolve_shell_candidates(["SHELL=/bin/bash"]) == ["/bin/bash", "/bin/sh"]
+    assert resolve_shell_candidates(["SHELL=/bin/sh"]) == ["/bin/sh", "/bin/bash"]
+    for unusable in ["SHELL=", "SHELL=zsh", "SHELL=/usr/sbin/nologin", "SHELL=/bin/false"] {
+        assert resolve_shell_candidates([unusable.clone()]) == ["/bin/bash", "/bin/sh"]
+    }
+}
+
+test "remote PTY open honors SHELL and falls back cleanly when SHELL is missing or nologin" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("falq-node-shell")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let out_file = tmp.join("shell-name")?
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "/usr/local/bin:/usr/bin:/bin")
+            std.sys.Env.Test.set("SHELL", "/bin/sh")
+            let s = NodeSession { generation: 1u64, ptys: std.SecureMap.new()?, procs: std.SecureMap.new()? }
+            assert s.open_stream(1u64, realtime.TunnelPtyOpen {}, root).ok
+            s.control(1u64, .Input { data: std.bytes.of_str("printf '%s\\n' \"$$0\" > '${out_file}'\n") })
+            assert wait_for_text_file(out_file) == "/bin/sh"
+            s.close_stream(1u64)
+
+            std.sys.Env.Test.set("SHELL", "/nonexistent/falq-missing-shell")
+            assert s.open_stream(3u64, realtime.TunnelPtyOpen {}, root).ok
+            s.control(3u64, .Input { data: std.bytes.of_str("echo fallback-ok-$$((2+2))\n") })
+            assert read_node_pty_until(s, 3u64, "fallback-ok-4").contains("fallback-ok-4")
+            s.close_stream(3u64)
+
+            std.sys.Env.Test.set("SHELL", "/usr/sbin/nologin")
+            assert s.open_stream(5u64, realtime.TunnelPtyOpen {}, root).ok
+            s.control(5u64, .Input { data: std.bytes.of_str("echo nologin-ok-$$((3+3))\n") })
+            assert read_node_pty_until(s, 5u64, "nologin-ok-6").contains("nologin-ok-6")
+            s.close_stream(5u64)
+            assert s.ptys.is_empty()
+        }
+    }
+}
+
+test "closing a remote PTY or tearing down a session leaves zero nohup or trapped grandchildren" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("falq-node-zero-orphan")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let pty_pids_file = tmp.join("pty-pids")?
+        let close_all_pty_file = tmp.join("close-all-pty-pids")?
+        let proc_pids_file = tmp.join("proc-pids")?
+
+        let s = NodeSession { generation: 1u64, ptys: std.SecureMap.new()?, procs: std.SecureMap.new()? }
+
+        // Single PTY close with a nohup grandchild (SIGTERM before SIGHUP + process group kill).
+        assert s.open_stream(1u64, realtime.TunnelPtyOpen {}, root).ok
+        s.control(1u64, .Input { data: std.bytes.of_str("nohup sleep 30 >/dev/null 2>&1 & printf '%s %s\\n' \"$$$$\" \"$$!\" > '${pty_pids_file}'\n") })
+        let pty_pids = wait_for_pid_file(pty_pids_file, 2u64)
+        assert pty_pids.len() == 2u64 && is_running(pty_pids[0]) && is_running(pty_pids[1])
+        s.close_stream(1u64)
+        assert s.ptys.is_empty()
+        assert wait_until_gone(pty_pids)
+
+        // Session close_all with both a nohup PTY grandchild and a TERM/HUP-trapping remote process.
+        assert s.open_stream(3u64, realtime.TunnelPtyOpen {}, root).ok
+        s.control(3u64, .Input { data: std.bytes.of_str("nohup sleep 30 >/dev/null 2>&1 & printf '%s %s\\n' \"$$$$\" \"$$!\" > '${close_all_pty_file}'\n") })
+        let trap_proc = realtime.TunnelProcOpen {
+            program: "/bin/sh",
+            args: ["-c", "trap '' TERM HUP; sleep 30 & printf '%s %s\\n' \"$$$$\" \"$$!\" > '${proc_pids_file}'; wait"],
+        }
+        assert s.open_proc(5u64, trap_proc, root).ok
+        let pty2_pids = wait_for_pid_file(close_all_pty_file, 2u64)
+        let proc_pids = wait_for_pid_file(proc_pids_file, 2u64)
+        assert pty2_pids.len() == 2u64 && is_running(pty2_pids[0]) && is_running(pty2_pids[1])
+        assert proc_pids.len() == 2u64 && is_running(proc_pids[0]) && is_running(proc_pids[1])
+
+        s.close_all()
+        assert s.ptys.is_empty() && s.procs.is_empty()
+        assert wait_until_gone(pty2_pids) && wait_until_gone(proc_pids)
+    }
+}
+
+test "dropping the tunnel tears down remote PTYs and their nohup grandchildren with zero orphans" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, pty.PtySys, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("falq-node-disconnect")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let .Some(l) = play(.PtyDisconnect, tmp.path())? else { assert false }
+        assert l.connections == 2u64
+        assert l.pty_pids.len() == 2u64
+        assert wait_until_gone(l.pty_pids)
     }
 }

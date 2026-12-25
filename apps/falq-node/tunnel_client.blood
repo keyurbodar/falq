@@ -15,6 +15,14 @@ priv const PROC_READS_PER_PUMP: u64 = 8u64
 priv const PROC_DRAIN_READS: u64 = 4096u64
 /// Stdin a process has not taken yet; a process this far behind is killed rather than buffered without bound.
 priv const PROC_STDIN_BACKLOG: u64 = 8388608u64
+/// How long a closing PTY or process gets to exit on `SIGTERM`/`SIGHUP` before `SIGKILL`.
+priv const PTY_HANGUP_WAITS: u64 = 20u64
+priv const PTY_HANGUP_WAIT_MS: i64 = 10i64
+priv const PTY_HANGUP_READS: u64 = 256u64
+priv const PROC_KILL_GRACE_WAITS: u64 = 20u64
+priv const PROC_KILL_GRACE_WAIT_MS: i64 = 10i64
+/// Signal 0 delivers nothing and only reports whether any process in the group still exists.
+priv const SIGNAL_PROBE: i32 = 0i32
 /// Receive wait while a PTY or RPC may produce something to send, bounding its latency.
 priv const BUSY_WAIT_NS: u64 = 8000000u64
 priv const IDLE_WAIT_NS: u64 = 250000000u64
@@ -137,7 +145,7 @@ priv fn rpc_worker(
 }
 
 /// State of one connection. `ptys` and `procs` map a stream to its boxed PTY or `NodeProc`.
-priv struct NodeSession {
+pub struct NodeSession {
     pub generation: u64
     pub ptys: std.SecureMap<u64, u64>
     pub procs: std.SecureMap<u64, u64>
@@ -163,16 +171,99 @@ priv fn send_tunnel(mut conn: http.WsConn, stream_id: u64, msg: realtime.TunnelM
     conn.send_binary(realtime.encode_tunnel_cbor(stream_id, msg).view_of(), std.sys.Clock.now() + SEND_TIMEOUT_NS)?
 }
 
-priv fn NodeSession.close_stream(mut s: NodeSession, stream_id: u64) needs { pty.PtySys, std.os.Libc } {
-    if s.ptys.remove(stream_id) is .Some(h) {
+priv fn pty_pgid(h: u64) -> u32 {
+    std.hot.try_with_box<pty.Pty, u32>(h, { p => p.process_id().raw() }) ?? 0u32
+}
+
+/// Closes PTYs already removed from the session map: `SIGTERM` before `SIGHUP` (so `nohup`
+/// grandchildren are reached before the shell exits), signaling both the PTY and its process
+/// group, then a bounded drain window, then `SIGKILL` to the process group and `close_pty`.
+priv fn hang_up_ptys(handles: [u64]) needs { pty.PtySys, std.os.Libc, std.sys.Process } {
+    if handles.is_empty() {
+        return
+    }
+    let targets: Vec<(u64, u32)> = Vec.with_capacity(handles.len())
+    for h in handles {
+        let pgid = pty_pgid(h)
+        targets.push((h, pgid))
+        // Interactive shells ignore SIGTERM and exit on SIGHUP; sending SIGTERM first reaches
+        // jobs that ignore hangups (such as `nohup` grandchildren) before the shell exits.
+        let _ = agent.control_pty(h, .Signal { name: "SIGTERM" })
+        if pgid > 1u32 {
+            let _ = agent.signal_process_group(pgid, std.os.SIGTERM)
+        }
+        let _ = agent.control_pty(h, .Signal { name: "SIGHUP" })
+        if pgid > 1u32 {
+            let _ = agent.signal_process_group(pgid, std.os.SIGHUP)
+        }
+    }
+    let buf = std.bytes.Bytes.with_capacity(agent.PTY_READ_CHUNK)
+    for (h, pgid) in targets.view_of() {
+        let waits: u64 = 0u64
+        // Reading keeps a program that prints on its way out from blocking; EOF means all left.
+        for _ in 0u64..PTY_HANGUP_READS {
+            if waits == PTY_HANGUP_WAITS || agent.read_pty(h, mut buf, PTY_HANGUP_WAIT_MS) {
+                break
+            }
+            if buf.is_empty() {
+                waits += 1u64
+            }
+        }
+        if pgid > 1u32 {
+            let _ = agent.signal_process_group(pgid, std.sys.SIGKILL)
+        }
         agent.close_pty(h)
     }
 }
 
-/// `agent.open_pty` with the sanitized environment in place of the daemon's own. The handle works
-/// with the other `agent` PTY functions.
+/// Removes `stream_id` from the session and terminates its PTY and process group without holding
+/// the session table across signal escalation.
+pub fn NodeSession.close_stream(mut s: NodeSession, stream_id: u64) needs { pty.PtySys, std.os.Libc, std.sys.Process } {
+    if s.ptys.remove(stream_id) is .Some(h) {
+        hang_up_ptys([h])
+    }
+}
+
+/// The shells to try for a remote PTY, best first: `$SHELL` from `base_env`, then `/bin/bash`,
+/// then `/bin/sh`. A `SHELL` that is not an absolute path, or that only turns logins away as
+/// service accounts' do, is passed over.
+pub fn resolve_shell_candidates(base_env: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for (key, value) in agent.parse_env_entries(base_env) {
+        if key == "SHELL" && value.starts_with("/") && !value.ends_with("/nologin") && !value.ends_with("/false") {
+            out.push(value.clone())
+        }
+    }
+    for fallback in ["/bin/bash", "/bin/sh"] {
+        if !out.contains(fallback) {
+            out.push(fallback.clone())
+        }
+    }
+    out
+}
+
+/// Starts the first of `shells` that can be run on a new PTY.
+priv fn spawn_shell(shells: [str], opts: pty.SpawnOptions) -> pty.Pty needs { pty.PtySys } fails { std.sys.IoError } {
+    let last = shells.len() - 1u64
+    for i in 0u64..last {
+        let started: Result<pty.Pty, std.sys.IoError> = try pty.Pty.spawn(shells[i], [], opts)
+        if move started is .Ok(p) {
+            return p
+        }
+    }
+    pty.Pty.spawn(shells[last], [], opts)?
+}
+
+/// Spawns the user's shell on a new PTY with the sanitized environment in place of the daemon's own.
+/// The handle works with the other `agent` PTY functions.
 priv fn spawn_shell_pty(cwd: str, size: pty.WinSize) -> u64 needs { std.sys.Env, pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
-    let shell = pty.Pty.spawn("/bin/sh", [], pty.SpawnOptions { cwd: cwd.clone(), size: size, env: agent.sanitized_pty_env() })?
+    let base_env = agent.sanitized_child_env()
+    let shells = resolve_shell_candidates(base_env.view_of())
+    let shell = spawn_shell(shells.view_of(), pty.SpawnOptions {
+        cwd: cwd.clone(),
+        size: size,
+        env: agent.sanitized_pty_env_from(base_env.view_of(), []),
+    })?
     match std.hot.try_box_new_shared<pty.Pty>(move shell) {
         .Ok(h) => h
         .Err(back) => {
@@ -182,7 +273,8 @@ priv fn spawn_shell_pty(cwd: str, size: pty.WinSize) -> u64 needs { std.sys.Env,
     }
 }
 
-priv fn NodeSession.open_stream(mut s: NodeSession, stream_id: u64, open: realtime.TunnelPtyOpen, root: str) -> realtime.TunnelRpcReply needs { std.sys.Fs, std.sys.Env, pty.PtySys, std.os.Libc } {
+/// Opens a remote PTY on `stream_id`, confined to `root`, using the user's preferred shell.
+pub fn NodeSession.open_stream(mut s: NodeSession, stream_id: u64, open: realtime.TunnelPtyOpen, root: str) -> realtime.TunnelRpcReply needs { std.sys.Fs, std.sys.Env, pty.PtySys, std.os.Libc } {
     if s.ptys.len() >= MAX_NODE_PTYS || s.ptys.contains(stream_id) || s.procs.contains(stream_id) {
         return realtime.TunnelRpcReply { ok: false, error: "too many terminals on this node" }
     }
@@ -196,7 +288,8 @@ priv fn NodeSession.open_stream(mut s: NodeSession, stream_id: u64, open: realti
     }
 }
 
-priv fn NodeSession.control(s: NodeSession, stream_id: u64, ctl: agent.TermControl) needs { pty.PtySys, std.os.Libc } {
+/// Applies a terminal control action (input, resize, or signal) to `stream_id`.
+pub fn NodeSession.control(s: NodeSession, stream_id: u64, ctl: agent.TermControl) needs { pty.PtySys, std.os.Libc } {
     if s.ptys.get_view(stream_id) is .Some(h) {
         // A refused write means the shell is exiting; the next read reports that to the primary.
         let _ = agent.control_pty(h, ctl)
@@ -208,7 +301,7 @@ priv fn rpc_error(message: str) -> realtime.TunnelRpcReply {
 }
 
 /// Starts the process `open` names on `stream_id`, with `cwd` confined to `root` like a terminal's.
-priv fn NodeSession.open_proc(mut s: NodeSession, stream_id: u64, open: realtime.TunnelProcOpen, root: str) -> realtime.TunnelRpcReply needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+pub fn NodeSession.open_proc(mut s: NodeSession, stream_id: u64, open: realtime.TunnelProcOpen, root: str) -> realtime.TunnelRpcReply needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     if s.procs.len() >= MAX_NODE_PROCS || s.procs.contains(stream_id) || s.ptys.contains(stream_id) {
         return rpc_error("too many processes on this node")
     }
@@ -240,10 +333,67 @@ priv fn NodeSession.open_proc(mut s: NodeSession, stream_id: u64, open: realtime
     realtime.TunnelRpcReply { ok: true }
 }
 
-/// Kills the process group of `stream_id`, if it still has one, and reaps it.
-priv fn NodeSession.kill_proc(mut s: NodeSession, stream_id: u64) needs { std.sys.Process } {
-    if s.procs.remove(stream_id) is .Some(h) {
+priv fn proc_pgid(h: u64) -> u32 {
+    std.hot.try_with_box<NodeProc, u32>(h, { p => p.child.pid() }) ?? 0u32
+}
+
+priv fn proc_has_exited(h: u64) -> bool {
+    std.hot.try_with_box_mut<NodeProc, bool>(h, { mut p =>
+        let waited: Result<Option<std.sys.Exit>, std.sys.IoError> = try p.child.try_wait()
+        match waited {
+            .Ok(.None) => false
+            _ => true
+        }
+    }) ?? true
+}
+
+/// Terminates remote processes already removed from the session map: `SIGTERM` then `SIGHUP` to
+/// each process group, a bounded grace wait while any group is still live, then `SIGKILL` to any
+/// surviving process group before reaping via `IoChild.abort`.
+priv fn terminate_procs(handles: [u64]) needs { std.sys.Process, std.sys.Clock } {
+    if handles.is_empty() {
+        return
+    }
+    let pending: Vec<(u64, u32)> = []
+    for h in handles {
+        let pgid = proc_pgid(h)
+        if pgid > 1u32 {
+            let term_hit = agent.signal_process_group(pgid, std.os.SIGTERM) == .Some(true)
+            let hup_hit = agent.signal_process_group(pgid, std.os.SIGHUP) == .Some(true)
+            if term_hit || hup_hit {
+                pending.push((h, pgid))
+            }
+        }
+    }
+    if !pending.is_empty() {
+        for _ in 0u64..PROC_KILL_GRACE_WAITS {
+            let any_alive = for (h, pgid) in pending.view_of() {
+                if !proc_has_exited(h) || agent.signal_process_group(pgid, SIGNAL_PROBE) == .Some(true) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !any_alive {
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(PROC_KILL_GRACE_WAIT_MS))
+        }
+        for (_, pgid) in pending.view_of() {
+            if agent.signal_process_group(pgid, SIGNAL_PROBE) == .Some(true) {
+                let _ = agent.signal_process_group(pgid, std.sys.SIGKILL)
+            }
+        }
+    }
+    for h in handles {
         abort_proc(h)
+    }
+}
+
+/// Kills the process group of `stream_id`, if it still has one, and reaps it.
+pub fn NodeSession.kill_proc(mut s: NodeSession, stream_id: u64) needs { std.sys.Process, std.sys.Clock } {
+    if s.procs.remove(stream_id) is .Some(h) {
+        terminate_procs([h])
     }
 }
 
@@ -254,9 +404,38 @@ priv fn abort_proc(h: u64) needs { std.sys.Process } {
     }
 }
 
+priv fn NodeSession.take_all_ptys(mut s: NodeSession) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for stream_id in s.ptys.keys() {
+        if s.ptys.remove(stream_id) is .Some(h) {
+            out.push(h)
+        }
+    }
+    out
+}
+
+priv fn NodeSession.take_all_procs(mut s: NodeSession) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for stream_id in s.procs.keys() {
+        if s.procs.remove(stream_id) is .Some(h) {
+            out.push(h)
+        }
+    }
+    out
+}
+
+/// Detaches and terminates every PTY and process in `s` without holding table entries across
+/// signal escalation.
+pub fn NodeSession.close_all(mut s: NodeSession) needs { pty.PtySys, std.os.Libc, std.sys.Process, std.sys.Clock } {
+    let ptys = s.take_all_ptys()
+    let procs = s.take_all_procs()
+    hang_up_ptys(ptys.view_of())
+    terminate_procs(procs.view_of())
+}
+
 /// Queues `data` for the stdin of `stream_id`. Returns `true` when the process fell too far behind
 /// and was killed for it.
-priv fn NodeSession.feed_proc(mut s: NodeSession, stream_id: u64, data: Vec<u8>, eof: bool) -> bool needs { std.sys.Process } {
+priv fn NodeSession.feed_proc(mut s: NodeSession, stream_id: u64, data: Vec<u8>, eof: bool) -> bool needs { std.sys.Process, std.sys.Clock } {
     let .Some(h) = s.procs.get_cloned(stream_id) else { return false }
     let overflow = std.hot.try_with_box_mut<NodeProc, bool>(h, { mut p =>
         if !p.stdin_closed && !p.eof_pending {
@@ -337,7 +516,7 @@ priv fn NodeProc.poll(mut p: NodeProc, stream_id: u64, mut buf: std.bytes.Bytes,
 }
 
 /// Collects what every process has ready. A process that ended leaves the table with a `proc.exit`.
-priv fn NodeSession.poll_procs(mut s: NodeSession) -> Vec<Outgoing> needs { std.sys.Process } {
+priv fn NodeSession.poll_procs(mut s: NodeSession) -> Vec<Outgoing> needs { std.sys.Process, std.sys.Clock } {
     let out: Vec<Outgoing> = []
     if s.procs.is_empty() {
         return out
@@ -407,7 +586,7 @@ priv fn NodeSession.on_frame(
 }
 
 /// Sends what every PTY has ready. A shell that ended closes its stream.
-priv fn NodeSession.pump_ptys(mut s: NodeSession, mut conn: http.WsConn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, pty.PtySys, std.os.Libc } fails { http.WsConnError } {
+priv fn NodeSession.pump_ptys(mut s: NodeSession, mut conn: http.WsConn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, pty.PtySys, std.os.Libc } fails { http.WsConnError } {
     if s.ptys.is_empty() {
         return
     }
@@ -547,13 +726,8 @@ priv fn serve_connection(
     } catch {
         err => std.text.show(err)
     }
-    for h in session.ptys.values_view() {
-        agent.close_pty(h)
-    }
-    // Remote processes die with the tunnel: nobody is left to read them or to stop them.
-    for h in session.procs.values_view() {
-        abort_proc(h)
-    }
+    // Remote PTYs and processes die with the tunnel: nobody is left to read or stop them.
+    session.close_all()
     http.WsConn.abort(move conn)
     why
 }
@@ -727,19 +901,28 @@ test "open_proc and open_stream refuse a cwd that leaves the root through a syml
 
 test "tunneled processes and terminals get the sanitized environment, not the daemon's" {
     provide { std.sys.Host, pty.PtySys, std.os.Libc } {
-        let s = NodeSession { generation: 1u64, ptys: std.SecureMap.new()?, procs: std.SecureMap.new()? }
-        let open = realtime.TunnelProcOpen { program: "/usr/bin/env", env: ["FALQ_TASK=a=b", "HOME=/nowhere"] }
-        assert s.open_proc(1u64, open, "/tmp").ok
-        let (out, _) = poll_until_exit(mut s, 1u64)
-        assert out.contains("FALQ_TASK=a=b\n") && out.contains("HOME=/nowhere\n") && out.contains("PATH=")
-        assert foreign_env_names(out) == ["FALQ_TASK"]
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", "/nowhere")
+            std.sys.Env.Test.set("PATH", "/usr/local/bin:/usr/bin:/bin")
+            std.sys.Env.Test.set("FALQ_NODE_TOKEN", "secret-node-token")
+            std.sys.Env.Test.set("FALQ_JWT_SECRET", "secret-jwt")
 
-        assert s.open_stream(3u64, realtime.TunnelPtyOpen {}, "/tmp").ok
-        assert !s.open_proc(3u64, realtime.TunnelProcOpen { program: "/bin/cat" }, "/tmp").ok
-        s.control(3u64, .Input { data: std.bytes.of_str("env; echo done-$$((6*7))\n") })
-        let term = read_pty_until(s, 3u64, "done-42")
-        s.close_stream(3u64)
-        assert term.contains("PATH=") && term.contains("done-42")
-        assert foreign_env_names(term).is_empty()
+            let s = NodeSession { generation: 1u64, ptys: std.SecureMap.new()?, procs: std.SecureMap.new()? }
+            let open = realtime.TunnelProcOpen { program: "/usr/bin/env", env: ["FALQ_TASK=a=b", "HOME=/nowhere"] }
+            assert s.open_proc(1u64, open, "/tmp").ok
+            let (out, _) = poll_until_exit(mut s, 1u64)
+            assert out.contains("FALQ_TASK=a=b\n") && out.contains("HOME=/nowhere\n") && out.contains("PATH=")
+            assert !out.contains("secret-node-token") && !out.contains("secret-jwt")
+            assert foreign_env_names(out) == ["FALQ_TASK"]
+
+            assert s.open_stream(3u64, realtime.TunnelPtyOpen {}, "/tmp").ok
+            assert !s.open_proc(3u64, realtime.TunnelProcOpen { program: "/bin/cat" }, "/tmp").ok
+            s.control(3u64, .Input { data: std.bytes.of_str("env; echo done-$$((6*7))\n") })
+            let term = read_pty_until(s, 3u64, "done-42")
+            s.close_stream(3u64)
+            assert term.contains("PATH=") && term.contains("done-42")
+            assert !term.contains("secret-node-token") && !term.contains("secret-jwt")
+            assert foreign_env_names(term).is_empty()
+        }
     }
 }

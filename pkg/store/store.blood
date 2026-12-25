@@ -383,23 +383,25 @@ pub fn Store.usage_summary(mut s: Store, thread_id: str) -> UsageSummary needs {
     decode_usage_summary(rs)
 }
 
+/// Millionths of a dollar as dollars with six decimals, as every API and CLI reply spells a cost.
+pub fn format_micro_usd(micro: i64) -> str {
+    try {
+        std.text.show(decimal.Decimal.from_i64_scale(micro, 6u8)?)
+    } catch {
+        decimal.InvalidScale { .. } => "0.000000"
+    }
+}
+
 priv fn decode_usage_summary(rs: bsqlite.RowSet) -> UsageSummary {
     if rs.rows.len() == 0u64 {
         return UsageSummary { input_tokens: 0i64, output_tokens: 0i64, cache_read_tokens: 0i64, cost_usd: "0.000000" }
     }
     let vals = rs.rows[0].vals.view_of()
-    let micro: i64 = val_int(vals[3])
-    let cost_str = try {
-        let dec = decimal.Decimal.from_i64_scale(micro, 6u8)?
-        std.text.show(dec)
-    } catch {
-        decimal.InvalidScale { .. } => "0.000000"
-    }
     UsageSummary {
         input_tokens: val_int(vals[0]),
         output_tokens: val_int(vals[1]),
         cache_read_tokens: val_int(vals[2]),
-        cost_usd: cost_str,
+        cost_usd: format_micro_usd(val_int(vals[3])),
     }
 }
 

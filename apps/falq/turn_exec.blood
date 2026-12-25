@@ -850,8 +850,13 @@ priv layer TurnToolSpecs(active: ActivePlugins): agent.ExtraToolSpecs needs { To
     fn specs() -> Vec<agent.ToolSpec> { agent.plugin_tool_specs(active.plugins.view_of()) }
 
     fn filter_builtin(_specs: Vec<agent.ToolSpec>) -> Vec<agent.ToolSpec> {
-        let usable = agent.builtin_tool_specs_filtered(ToolLoadout.offered())
+        let usable = agent.builtin_tool_specs_filtered(agent.ToolSpecFilter { loaded_tools: [], ..ToolLoadout.offered() })
         agent.apply_extension_tool_overrides(usable.view_of(), active.extensions.view_of()).specs
+    }
+
+    fn loaded_builtin() -> Vec<agent.ToolSpec> {
+        let loaded = agent.loaded_tool_specs(ToolLoadout.offered())
+        agent.apply_extension_tool_overrides(loaded.view_of(), active.extensions.view_of()).specs
     }
 }
 
@@ -1067,6 +1072,7 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob, active: ActivePlugins) ->
         is_subagent: is_subagent,
         interactive: live_cfg.agent.approval_mode != "never",
         has_skills: !skills_index.is_empty(),
+        disabled_tools: active.disabled_tools(),
         lean_core: true,
     }
     // Providers cache by prefix, so only what stays the same from turn to turn may come before the history.
@@ -1092,11 +1098,14 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob, active: ActivePlugins) ->
     let sink_thread = if is_subagent { o.parent_thread_id.clone() } else { id.clone() }
     let loaded_tools = std.sync.Shared.new_mutex<Vec<str>>(journaled_tool_loads(fx, job.turn_id, base_tools))
     defer std.sync.Shared.release_mutex<Vec<str>>(move loaded_tools)
+    let media = std.sync.Shared.new_mutex<Map<str, Vec<agent.Attachment>>>(Map.new())
+    defer std.sync.Shared.release_mutex<Map<str, Vec<agent.Attachment>>>(move media)
     let from_config = !fx.config_path.is_empty() && live_route(fx.config_shared, o.model) is .Some(_)
     provide {
         agent.RedactingEventSink(sink_thread, fx.hub, fx.scrubber),
         SqliteStepStore(fx.db),
         TurnLoadout(base_tools, loaded_tools),
+        agent.ToolMedia.Scoped(media),
         NamedMcpTools,
     } {
         provide { TurnToolSpecs(active), TurnEventSink(is_subagent), agent.RuntimeTurnControl(fx.turns, fx.db, fx.hub, id, job.turn_id) } {

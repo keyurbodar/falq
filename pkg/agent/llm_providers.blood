@@ -1481,7 +1481,7 @@ pub fn StreamAcc.apply(
         }
     } catch {
         std.json.Bad { .. } => fail LlmError { status: 502u64, message: "malformed json from provider" }
-        LlmError { status, message } => fail LlmError { status: status, message: message }
+        _ => ?
     }
 }
 
@@ -1541,65 +1541,6 @@ pub fn StreamAcc.finish(move a: StreamAcc, model: str, unix_sec: i64, overrides:
 }
 
 // ---- failover ----
-
-/// Parses a `Retry-After` header of whole seconds into milliseconds, at most `RETRY_WAIT_MAX_MS`;
-/// `0` for anything else, an HTTP date included.
-priv fn retry_after_hint_ms(raw: str) -> u64 {
-    let digits = raw.trim()
-    if !is_all_digits(digits) {
-        return 0u64
-    }
-    // Only a number too large for a u64 fails here.
-    let secs = std.num.parse_u64(digits) ?? std.u64.MAX
-    std.num.min(secs, RETRY_WAIT_MAX_MS / 1000u64) * 1000u64
-}
-
-/// Forwards to the outer client and notes in `hint_ms` the `Retry-After` of the latest response, `0`
-/// unless that response refused the request for load.
-priv layer RetryAfterWatch(hint_ms: std.sync.Shared<std.sync.Mutex<u64>>): http.Client needs { http.Client } {
-    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
-        std.sync.Shared.with_mutex<u64, ()>(hint_ms) { mut h => h = 0u64 }
-        let (status, headers, body) = http.OpenedResponse.into_parts(http.Client.open(req)?)
-        if status == 429u16 || status == 503u16 || status == 529u16 {
-            let wait = retry_after_hint_ms(headers.get("retry-after") ?? "")
-            std.sync.Shared.with_mutex<u64, ()>(hint_ms) { mut h => h = wait }
-        }
-        http.OpenedResponse.new(status, move headers, move body)
-    }
-    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
-        http.Client.read_body(mut handle, max_bytes)?
-    }
-    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
-        http.Client.close_body(move handle)?
-    }
-    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
-        http.Client.execute_all(reqs, max_in_flight)
-    }
-}
-
-/// [[stream_with_extra_tools]] whose failures also say how long to wait and whether the reply was cut
-/// by the output limit. The transport reduces an error to its status and message.
-priv fn stream_attempt(
-    ep: LlmEndpoint,
-    system_prompt: str,
-    messages: [Message],
-    response_schema_json: str,
-    on_delta: LlmDelta -> bool,
-) -> LlmReply needs { http.Client, std.sys.Clock, McpTools, ExtraToolSpecs } fails { LlmError } {
-    let hint = std.sync.Shared.new_mutex<u64>(0u64)
-    defer std.sync.Shared.release_mutex<u64>(move hint)
-    let res: Result<LlmReply, LlmError> = provide { RetryAfterWatch(hint) } {
-        try stream_with_extra_tools(ep, system_prompt, messages, on_delta, response_schema_json)
-    }
-    match res {
-        .Ok(reply) => reply
-        .Err(err) => fail LlmError {
-            retry_after_ms: std.sync.Shared.with_mutex<u64, u64>(hint) { mut h => h },
-            truncated_length: err.message == OUTPUT_LIMIT_MESSAGE,
-            ..err
-        }
-    }
-}
 
 /// Whether a failure belongs to the endpoint rather than the request, so another may succeed.
 priv fn should_fail_over(err: LlmError) -> bool {
@@ -1709,12 +1650,12 @@ priv fn fallback_complete(
     for i in 0u64..endpoints.len() {
         let ep = if i == 0u64 { endpoints[i].with_model(model) } else { endpoints[i].clone() }
         let emitted = false
-        let res: Result<LlmReply, LlmError> = try stream_attempt(ep, system_prompt, messages, response_schema_json, { d =>
+        let res: Result<LlmReply, LlmError> = try stream_with_extra_tools(ep, system_prompt, messages, { d =>
             if d is .Text { .. } || d is .Thinking { .. } {
                 emitted = true
             }
             on_delta(d)
-        })
+        }, response_schema_json)
         match res {
             .Ok(reply) => return reply
             .Err(err) => {

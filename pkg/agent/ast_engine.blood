@@ -1072,7 +1072,13 @@ priv fn push_code_tokens(line: str, spans: [syntax.Span], from: u64, to: u64, ba
 
 /// The tokens of `text`, without its spaces and comments. A string is one token, however many lines it has.
 priv fn tokenize_source(text: str, lang: str, is_go: bool) -> SourceTokens {
-    let lexed = if is_go { blank_go_raw_strings(text) } else { text.clone() }
+    let out = if is_go { source_tokens(blank_go_raw_strings(text), lang) } else { source_tokens(text, lang) }
+    pair_brackets(text, mut out)
+    SourceTokens { text: text.clone(), lang: lang.clone(), tokens: out }
+}
+
+/// [[tokenize_source]] before the brackets are paired.
+priv fn source_tokens(lexed: str, lang: str) -> Vec<SourceToken> {
     let lexer = syntax.start(lang)
     let spans: Vec<syntax.Span> = []
     let out: Vec<SourceToken> = []
@@ -1115,8 +1121,7 @@ priv fn tokenize_source(text: str, lang: str, is_go: bool) -> SourceTokens {
         base += raw.len() + 1u64
         no += 1u64
     }
-    pair_brackets(text, mut out)
-    SourceTokens { text: text.clone(), lang: lang.clone(), tokens: out }
+    out
 }
 
 priv fn closing_bracket(open: u8) -> u8 {
@@ -1225,7 +1230,7 @@ priv struct CodePattern {
 }
 
 /// Keywords that never are, or start, an expression to capture.
-priv fn is_statement_word(word: str) -> bool {
+priv fn is_statement_word(word: view str) -> bool {
     match word {
         "if" | "else" | "elif" | "for" | "while" | "loop" | "do" | "switch" | "match" | "case" | "default" | "return" | "break" | "continue" | "goto" => true
         "try" | "except" | "catch" | "finally" | "throw" | "raise" | "fail" | "yield" | "defer" | "assert" | "del" | "pass" => true
@@ -1236,7 +1241,7 @@ priv fn is_statement_word(word: str) -> bool {
     }
 }
 
-priv fn takes_operand(word: str) -> bool {
+priv fn takes_operand(word: view str) -> bool {
     match word {
         "return" | "yield" | "raise" | "throw" | "fail" | "break" | "continue" => true
         _ => false
@@ -1290,7 +1295,7 @@ priv fn compile_pattern(pattern: str, lang: str) -> CodePattern fails { ToolErro
             let is_call = token.mate > 0u64 && ends_operand(src, token.mate - 1u64)
             after_comma = (shown != ")" || is_call) && out[t - 1u64].part != .Variadic
         }
-        let same_line = t > 0u64 && takes_operand(src.at(t - 1u64).to_owned())
+        let same_line = t > 0u64 && takes_operand(src.at(t - 1u64))
         out.push(PatternToken { part: part, text: shown, after_comma: after_comma, same_line: same_line })
     }
     if !out.any({ p => p.part == .Exact }) {
@@ -1344,7 +1349,7 @@ priv fn MatchState.bind(mut st: MatchState, src: SourceTokens, name: str, from: 
 priv fn ends_operand(src: SourceTokens, i: u64) -> bool {
     match src.tokens[i].kind {
         .Word | .Literal => true
-        .Keyword => !is_statement_word(src.at(i).to_owned())
+        .Keyword => !is_statement_word(src.at(i))
         .Close => src.at(i) != "}"
         _ => false
     }
@@ -1372,7 +1377,7 @@ priv fn operand_ends(src: SourceTokens, s: u64, to: u64) -> Vec<u64> {
     let first = src.tokens[at]
     match first.kind {
         .Word | .Literal => at += 1u64
-        .Keyword => if is_statement_word(src.at(at).to_owned()) { return ends } else { at += 1u64 }
+        .Keyword => if is_statement_word(src.at(at)) { return ends } else { at += 1u64 }
         .Open => if first.mate == at || first.mate >= to { return ends } else { at = first.mate + 1u64 }
         .Close | .Operator => return ends
     }
@@ -1593,39 +1598,32 @@ priv fn compile_replacement(replacement: str, pat: CodePattern) -> Vec<PatternPi
     pieces
 }
 
-/// A rewrite of one source.
-priv struct PatternRewrite {
-    priv src: SourceTokens
-    priv pat: CodePattern
-    priv pieces: Vec<PatternPiece>
-}
-
-/// The code of tokens `from..to` with every match rewritten, also within the captures of other matches.
-priv fn PatternRewrite.apply(rw: PatternRewrite, from: u64, to: u64, depth: u64, mut st: MatchState, mut count: u64) -> str {
+/// The code of tokens `from..to` with every match of `pat` replaced by `pieces`, also within the captures of other matches.
+priv fn rewrite_tokens(src: SourceTokens, pat: CodePattern, pieces: [PatternPiece], from: u64, to: u64, depth: u64, mut st: MatchState, mut count: u64) -> str {
     if from == to {
         return ""
     }
     let out = ""
-    let copied = rw.src.tokens[from].start
+    let copied = src.tokens[from].start
     let s = from
     while s < to {
-        let .Some(end) = match_at(rw.src, rw.pat, s, to, mut st) else {
+        let .Some(end) = match_at(src, pat, s, to, mut st) else {
             s += 1u64
             continue
         }
         let captures = std.mem.take(mut st.captures)
-        let start = rw.src.tokens[s].start
-        out.push(rw.src.text[copied..start])
+        let start = src.tokens[s].start
+        out.push(src.text[copied..start])
         count += 1u64
-        let line_start = (rw.src.text[0u64..start].rfind("\n") ?? 0u64) + (if rw.src.tokens[s].line == 0u64 { 0u64 } else { 1u64 })
+        let line_start = (src.text[0u64..start].rfind("\n") ?? 0u64) + (if src.tokens[s].line == 0u64 { 0u64 } else { 1u64 })
         let made = ""
-        for i in 0u64..rw.pieces.len() {
-            let piece = rw.pieces[i]
+        for i in 0u64..pieces.len() {
+            let piece = pieces[i]
             if !piece.is_var {
                 // The comma beside a run that turned out empty goes with it.
-                let gone = i > 0u64 && rw.pieces[i - 1u64].is_var && (made.is_empty() || made.ends_with("(") || made.ends_with("[") || made.ends_with("{"))
+                let gone = i > 0u64 && pieces[i - 1u64].is_var && (made.is_empty() || made.ends_with("(") || made.ends_with("[") || made.ends_with("{"))
                 let text = if gone && piece.text.trim_start_view().starts_with(",") { piece.text.trim_start()[1u64..].trim_start() } else { piece.text.clone() }
-                made.push(text.replace("\n", "\n${indent_of(rw.src.text[line_start..rw.src.tokens[s].end])}"))
+                made.push(text.replace("\n", "\n${indent_of(src.text[line_start..src.tokens[s].end])}"))
                 continue
             }
             for c in captures {
@@ -1633,21 +1631,21 @@ priv fn PatternRewrite.apply(rw: PatternRewrite, from: u64, to: u64, depth: u64,
                     continue
                 }
                 let whole = c.from == s && c.to == end
-                let text = if whole || depth >= PATTERN_MAX_NESTING { rw.src.capture_text(c).to_owned() } else { rw.apply(c.from, c.to, depth + 1u64, mut st, mut count) }
+                let text = if whole || depth >= PATTERN_MAX_NESTING { src.capture_text(c).to_owned() } else { rewrite_tokens(src, pat, pieces, c.from, c.to, depth + 1u64, mut st, mut count) }
                 let before = made.trim_end_view().len()
                 if text.is_empty() && made[0u64..before].ends_with(",") {
                     made = made[0u64..before - 1u64].clone()
                 }
-                let next_comma = i + 1u64 < rw.pieces.len() && rw.pieces[i + 1u64].text.trim_start_view().starts_with(",")
+                let next_comma = i + 1u64 < pieces.len() && pieces[i + 1u64].text.trim_start_view().starts_with(",")
                 made.push(if next_comma && text.ends_with(",") { text[0u64..text.len() - 1u64].clone() } else { text })
                 break
             }
         }
         out.push(made)
-        copied = rw.src.tokens[end - 1u64].end
+        copied = src.tokens[end - 1u64].end
         s = end
     }
-    out.push(rw.src.text[copied..rw.src.tokens[to - 1u64].end])
+    out.push(src.text[copied..src.tokens[to - 1u64].end])
     out
 }
 
@@ -1657,11 +1655,10 @@ priv fn rewrite_pattern(path: str, src: SourceTokens, pat: CodePattern, replacem
         return (src.text.clone(), 0u64)
     }
     let pieces = compile_replacement(replacement, pat)?
-    let rw = PatternRewrite { src: src.clone(), pat: pat.clone(), pieces: pieces }
     let st = MatchState.for_source(src)
     let count: u64 = 0u64
     let to = src.tokens.len()
-    let body = rw.apply(0u64, to, 0u64, mut st, mut count)
+    let body = rewrite_tokens(src, pat, pieces.view_of(), 0u64, to, 0u64, mut st, mut count)
     check_pattern_steps(path, st)?
     ("${src.text[0u64..src.tokens[0u64].start]}${body}${src.text[src.tokens[to - 1u64].end..src.text.len()]}", count)
 }
@@ -1686,7 +1683,12 @@ priv fn pattern_targets(req: AstRequest) -> (Vec<str>, bool) needs { std.sys.Fs 
 /// The patterns of one call, compiled for each language when a file of it first turns up.
 priv struct PatternSet {
     priv source: str
-    priv by_lang: Map<str, CodePattern>
+    priv by_lang: Map<str, CodePattern> = Map.new()
+}
+
+/// Whether `content` can hold a match at all. Most files cannot, and this is far cheaper than reading their tokens.
+priv fn CodePattern.may_match(pat: CodePattern, content: str) -> bool {
+    content.len() <= AST_MAX_SOURCE_BYTES && content.contains(pat.anchor)
 }
 
 /// The tokens of `content` and the pattern for its language, or `.None` when the pattern cannot match there.
@@ -1695,11 +1697,21 @@ priv fn PatternSet.read(mut ps: PatternSet, path: str, content: str) -> Option<(
     if !ps.by_lang.contains(lang) {
         ps.by_lang.insert(lang.clone(), compile_pattern(ps.source, lang)?)
     }
-    let pat = ps.by_lang.get_cloned(lang) ?? return .None
-    if content.len() > AST_MAX_SOURCE_BYTES || !content.contains(pat.anchor) {
+    if ps.by_lang.get_view(lang) is .Some(known) && !known.may_match(content) {
         return .None
     }
+    let pat = ps.by_lang.get_cloned(lang) ?? return .None
     .Some((tokenize_source(content, lang, (std.path.extension(path) ?? "") == "go"), pat))
+}
+
+/// The text of a file that a pattern op covers. A file found under a directory that is too large, unreadable or not
+/// text counts as empty; `path` of the call itself must be readable.
+priv fn read_pattern_file(req: AstRequest, path: str) -> str needs { std.sys.Fs } fails { ToolError } {
+    let read: Option<str> = try { std.sys.Fs.read_regular_bounded(path, AST_MAX_SOURCE_BYTES)?.into_str()? }
+    if read is .None && path == req.path {
+        fail ast_error("cannot read '${path}': it must be a UTF-8 file of at most ${AST_MAX_SOURCE_BYTES / 1_048_576u64} MiB")
+    }
+    read ?? ""
 }
 
 priv fn no_match_text(pattern: str) -> str {
@@ -1708,13 +1720,13 @@ priv fn no_match_text(pattern: str) -> str {
 }
 
 priv fn run_pattern_search(req: AstRequest) -> str needs { std.sys.Fs } fails { ToolError } {
-    let ps = PatternSet { source: req.pattern.clone(), by_lang: Map.new() }
+    let ps = PatternSet { source: req.pattern.clone() }
     let _ = compile_pattern(req.pattern, "")?
     let (files, cut) = pattern_targets(req)?
     let limit = if req.limit == 0u64 { PATTERN_DEFAULT_HITS } else { req.limit }
     let hits: Vec<str> = []
     for path in files {
-        let content = if path == req.path { read_source(path)? } else { std.sys.Fs.read_text(path) ?? "" }
+        let content = read_pattern_file(req, path)?
         // One more than asked for tells whether there are more.
         if ps.read(path, content)? is .Some((src, pat)) {
             search_pattern(path, src, pat, limit + 1u64, mut hits)?
@@ -1736,22 +1748,27 @@ priv fn run_pattern_search(req: AstRequest) -> str needs { std.sys.Fs } fails { 
     std.text.join(hits, "\n")
 }
 
-/// Rewrites every match in every file, or none of them: all files are read and rewritten before the first is written.
-priv fn run_pattern_replace(req: AstRequest) -> str needs { std.sys.Fs } fails { ToolError } {
-    let ps = PatternSet { source: req.pattern.clone(), by_lang: Map.new() }
+/// What a `pattern_replace` would change, found without writing or rewriting anything.
+@derive(Eq, Show)
+pub struct PatternReplacePlan {
+    /// The files with a match, in the order of the walk.
+    pub files: Vec<str>
+    /// What to tell about the call as a whole: generated files with a match that it leaves out, and a walk cut short.
+    pub notes: Vec<str>
+}
+
+/// Finds the files that `req`, a `pattern_replace`, covers and that have a match, in one walk. Fails when the pattern or
+/// its replacement means nothing, or when `req.path` itself is a generated file that the call may not change.
+pub fn plan_pattern_replace(req: AstRequest) -> PatternReplacePlan needs { std.sys.Fs } fails { ToolError } {
+    let ps = PatternSet { source: req.pattern.clone() }
     let _ = compile_replacement(req.replacement, compile_pattern(req.pattern, "")?)?
-    let (files, cut) = pattern_targets(req)?
-    // The code put in has the line endings of the file it goes into.
-    let unix = req.replacement.replace("\r\n", "\n")
-    let dos = unix.replace("\n", "\r\n")
-    let changes: Vec<FileChange> = []
+    let (candidates, cut) = pattern_targets(req)?
+    let files: Vec<str> = []
     let skipped: Vec<str> = []
-    let total: u64 = 0u64
-    for path in files {
-        let content = if path == req.path { read_source(path)? } else { std.sys.Fs.read_text(path) ?? "" }
+    for path in candidates {
+        let content = read_pattern_file(req, path)?
         let .Some((src, pat)) = ps.read(path, content)? else { continue }
-        let (after, count) = rewrite_pattern(path, src, pat, if content.contains("\r\n") { dos } else { unix })?
-        if count == 0u64 || after == content {
+        if !has_match(path, src, pat)? {
             continue
         }
         if !req.allow_generated && check_generated_file(path, content) is .Some(why) {
@@ -1761,25 +1778,91 @@ priv fn run_pattern_replace(req: AstRequest) -> str needs { std.sys.Fs } fails {
             skipped.push(path.clone())
             continue
         }
-        total += count
-        changes.push(FileChange { path: path.clone(), before: content, after: after })
+        files.push(path.clone())
     }
-    let parts: Vec<str> = []
-    for i in 0u64..changes.len() {
-        if !req.dry_run && (try std.sys.write_text(changes[i].path, changes[i].after)) is .Err(_) {
-            let done = [changes[k].path.clone() for k in 0u64..i]
-            fail ast_error("failed to write '${changes[i].path}'; already rewritten: ${if done.is_empty() { "nothing" } else { std.text.join(done, ", ") }}")
-        }
-        parts.push(edit_reply(changes[i], req.grammar_dirs))
-    }
-    let verb = if req.dry_run { "dry run, nothing written: would make" } else { "made" }
-    parts.push(if changes.is_empty() { no_match_text(req.pattern) } else { "[${verb} ${total} replacements in ${changes.len()} files]" })
+    let notes: Vec<str> = []
     if !skipped.is_empty() {
-        parts.push("[skipped generated files, set allow_generated: true to include them: ${std.text.join(skipped, ", ")}]")
+        notes.push("[skipped generated files, set allow_generated: true to include them: ${std.text.join(skipped, ", ")}]")
     }
     if cut {
-        parts.push("[only the first ${PATTERN_MAX_FILES} files were looked at; narrow dir]")
+        notes.push("[only the first ${PATTERN_MAX_FILES} files were looked at; narrow dir]")
     }
+    PatternReplacePlan { files: files, notes: notes }
+}
+
+priv fn has_match(path: str, src: SourceTokens, pat: CodePattern) -> bool fails { ToolError } {
+    let st = MatchState.for_source(src)
+    let to = src.tokens.len()
+    for s in 0u64..to {
+        if match_at(src, pat, s, to, mut st) is .Some(_) {
+            return true
+        }
+    }
+    check_pattern_steps(path, st)?
+    false
+}
+
+/// One file's text after a `pattern_replace`.
+@derive(Eq, Show)
+pub struct PatternRewriteResult {
+    pub after: str
+    /// The unified diff, empty when nothing changed.
+    pub diff: str
+    pub count: u64
+}
+
+/// Applies `req`, a `pattern_replace`, to `content`, the text of the file `path`. Touches no file: whoever writes
+/// `after` knows that it was made from exactly the `content` they checked and saved.
+pub fn rewrite_pattern_source(path: str, content: str, req: AstRequest) -> PatternRewriteResult fails { ToolError } {
+    let ps = PatternSet { source: req.pattern.clone() }
+    let same = PatternRewriteResult { after: content.clone(), diff: "", count: 0u64 }
+    let .Some((src, pat)) = ps.read(path, content)? else { return same }
+    // The code put in has the line endings of the file it goes into.
+    let unix = req.replacement.replace("\r\n", "\n")
+    let (after, count) = rewrite_pattern(path, src, pat, if content.contains("\r\n") { unix.replace("\n", "\r\n") } else { unix })?
+    if after == content {
+        return same
+    }
+    let diff = store.unified_diff(store.DiffInput { a: content.clone(), b: after.clone(), label_a: path.clone(), label_b: path.clone() })
+    PatternRewriteResult { after: after, diff: diff, count: count }
+}
+
+/// The last lines of a `pattern_replace` reply: what `verb` says was done, and the notes of its plan.
+pub fn pattern_replace_summary(req: AstRequest, plan: PatternReplacePlan, verb: str, count: u64, files: u64) -> Vec<str> {
+    let out = [if files == 0u64 { no_match_text(req.pattern) } else { "[${verb} ${count} replacements in ${files} files]" }]
+    for note in plan.notes {
+        out.push(note.clone())
+    }
+    out
+}
+
+/// Rewrites every match in every file, or none of them: all files are read and rewritten before the first is written.
+priv fn run_pattern_replace(req: AstRequest) -> str needs { std.sys.Fs } fails { ToolError } {
+    let plan = plan_pattern_replace(req)?
+    let changes: Vec<FileChange> = []
+    let parts: Vec<str> = []
+    let total: u64 = 0u64
+    for path in plan.files {
+        let content = read_pattern_file(req, path)?
+        let made = rewrite_pattern_source(path, content, req)?
+        if made.count == 0u64 {
+            continue
+        }
+        total += made.count
+        let warning = validate_source_syntax(path, made.after, content, req.grammar_dirs.view_of())
+        parts.push(if warning is .Some(w) { "${made.diff}\n[syntax: ${w}]" } else { made.diff.clone() })
+        changes.push(FileChange { path: path.clone(), before: content, after: made.after })
+    }
+    if !req.dry_run {
+        for i in 0u64..changes.len() {
+            if (try std.sys.write_text(changes[i].path, changes[i].after)) is .Err(_) {
+                let done = [changes[k].path.clone() for k in 0u64..i]
+                fail ast_error("failed to write '${changes[i].path}'; already rewritten: ${if done.is_empty() { "nothing" } else { std.text.join(done, ", ") }}")
+            }
+        }
+    }
+    let verb = if req.dry_run { "dry run, nothing written: would make" } else { "made" }
+    parts.append_move(pattern_replace_summary(req, plan, verb, total, changes.len()))
     std.text.join(parts, "\n")
 }
 

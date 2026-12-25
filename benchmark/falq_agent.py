@@ -152,6 +152,8 @@ def _render_falq_config(
 
 # Where the event stream of `falq ask` is kept inside the sandbox while the turn runs.
 TRACE_PATH = "/tmp/falq-eval/trace.jsonl"
+# Where the exit status of `falq ask` is kept until its output has passed through tee.
+RC_PATH = "/tmp/falq-eval/rc"
 # How long a run that failed or timed out may take to fetch its trace.
 TRACE_FETCH_TIMEOUT_SEC = 20.0
 
@@ -416,10 +418,13 @@ class FalqAgent(BaseInstalledAgent):
             'awk -v k="$KEY_VAL" \'{ gsub(/__FALQ_API_KEY__/, k); print }\' '
             '/tmp/falq-eval/config.template.toml > /tmp/falq-eval/config.toml'
         )
-        # tee keeps what the turn has done so far for a run that is killed at its time limit.
+        # tee keeps what the turn has done so far for a run that is killed at its time limit. A pipeline ends with the
+        # status of tee, and POSIX sh has no pipefail, so the status of falq takes the way through a file.
         cmd = (
-            f"mkdir -p /tmp/falq-eval/home && {materialize} && "
-            f"falq ask --harness adk --model {quoted_model} --stream-json -- {quoted_prompt} | tee {TRACE_PATH}"
+            f"mkdir -p /tmp/falq-eval/home && rm -f {RC_PATH} && {materialize} && "
+            f"(falq ask --harness adk --model {quoted_model} --stream-json -- {quoted_prompt}; "
+            f"printf '%s\\n' \"$?\" > {RC_PATH}) | tee {TRACE_PATH}; "
+            f'exit "$(cat {RC_PATH} || echo 1)"'
         )
 
         t0 = time.monotonic()

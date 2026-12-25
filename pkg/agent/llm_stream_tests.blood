@@ -493,7 +493,7 @@ priv fn refused(path: str, status: u16, retry_after: str) -> http.StubRoute fail
 
 test "a refused request carries the provider's Retry-After, clamped to a minute" {
     for (raw, want) in [("", 0u64), ("0", 0u64), (" 7 ", 7000u64), ("60", 60000u64), ("61", 60000u64), ("99999999999999999999999", 60000u64), ("-1", 0u64), ("+5", 0u64), ("1.5", 0u64), ("Wed, 21 Oct 2026 07:28:00 GMT", 0u64)] {
-        assert retry_after_hint_ms(raw) == want
+        assert parse_retry_after_ms(raw) == want
     }
     let cfg = http.ClientStubConfig.empty()
         .with_route(refused("/529", 529u16, "7")?)
@@ -514,6 +514,40 @@ test "a refused request carries the provider's Retry-After, clamped to a minute"
             assert res is .Err(e) && e.status == 429u64 && e.retry_after_ms == 0u64
         }
         assert http.ClientStubCtrl.open_body_count() == 0u64
+        // The transport neither waits nor asks again: that is the turn's to decide.
+        assert std.sys.Clock.now() == 0u64 && http.ClientStubCtrl.requests().len() == 7u64
+        let direct: Result<LlmReply, LlmError> = try stream_completion(endpoint("https://x.test/429", "m"), "", ask("q").view_of(), { _d => true })
+        assert direct == .Err(LlmError { status: 429u64, message: "busy", retry_after_ms: 40000u64 })
+        assert std.sys.Clock.now() == 0u64 && http.ClientStubCtrl.requests().len() == 8u64
+    }
+}
+
+test "a turn waits once for a refused request, as long as the provider asked" {
+    let stub = http.ClientStubConfig.empty().with_route(refused("/busy", 429u16, "7")?)
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks, McpTools.None, http.Client.Stub(stub), FallbackLlm([endpoint("https://x.test/busy", "m")]), EchoTools, SilentEventSink, NoopStepStore, NoopTurnControl, ToolMedia.None } {
+        let res: Result<TurnOutcome, LlmError> = try run_turn_durable_parallel(TurnRequest { thread_id: "t", model: "", system_prompt: "s", prompt: "p", max_retries: 1u64 }, "", [])
+        assert res == .Err(LlmError { status: 429u64, message: "busy", retry_after_ms: 7000u64 })
+        let slept = std.sys.Clock.now() / 1_000_000u64
+        assert slept >= 7000u64 && slept < 7250u64 && http.ClientStubCtrl.requests().len() == 2u64
+    }
+}
+
+/// Offers one tool of each kind besides the built-in ones.
+priv layer EveryKindOfTool: ExtraToolSpecs {
+    fn specs() -> Vec<ToolSpec> { [ToolSpec { name: "plugin__p__t", description: "", params_json: "{}" }] }
+    fn filter_builtin(_specs: Vec<ToolSpec>) -> Vec<ToolSpec> { [ToolSpec { name: "bash", description: "", params_json: "{}" }] }
+    fn loaded_builtin() -> Vec<ToolSpec> { [ToolSpec { name: "ast", description: "", params_json: "{}" }] }
+}
+
+priv layer OneMcpTool: McpTools needs { McpTools } {
+    fn direct_tools() -> Vec<ToolSpec> { [ToolSpec { name: "mcp__s__t", description: "", params_json: "{}" }] }
+
+    ..
+}
+
+test "the tools a turn unlocks come after all that were there before, so the start of a request stays cached" {
+    provide { McpTools.None, OneMcpTool, EveryKindOfTool } {
+        assert [s.name.clone() for s in offered_tools()] == ["bash", "mcp__s__t", "plugin__p__t", "ast"]
     }
 }
 

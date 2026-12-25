@@ -247,10 +247,11 @@ pub fn run_grep(dir: str, pattern: str, max_matches: u64) -> Vec<str> needs { st
 priv const BASH_POLL_MIN_MS: u64 = 5u64
 priv const BASH_POLL_MAX_MS: u64 = 50u64
 /// The largest output shown whole. A larger one is spilled, and shown as its head and, where compilers and test
-/// runners put what matters, a longer tail.
+/// runners put what matters, a longer tail. The two leave room for the line between them and for what is said about the
+/// command's end, so that the turn's budget for a tool output, [[TOOL_OUTPUT_MAX_BYTES]], does not cut the preview again.
 priv const BASH_SPILL_THRESHOLD: u64 = 51200u64
 priv const BASH_PREVIEW_HEAD_BYTES: u64 = 6144u64
-priv const BASH_PREVIEW_TAIL_BYTES: u64 = 45056u64
+priv const BASH_PREVIEW_TAIL_BYTES: u64 = 44544u64
 /// A command that prints more is stopped, since its output is held in memory.
 priv const BASH_MAX_OUTPUT_BYTES: u64 = std.sys.MAX_CAPTURE_BYTES
 priv const BASH_IDLE_MS: u64 = 60_000u64
@@ -687,14 +688,14 @@ pub fn read_image_file(path: str, budget: ImageBudget) -> ImageReadResult needs 
         max_pixels: IMAGE_MAX_PIXELS,
     }
     let (out_w, out_h) = (header.w, header.h)
-    match image.normalize(data, limits) {
+    match move image.normalize(data, limits) {
         .Unchanged => {}
         .Content { bytes, mime: made } => {
             let .Some(after) = image.probe(bytes, caps) else { fail image_error("cannot encode image '${path}'") }
             out_w = after.w
             out_h = after.h
-            data = bytes.clone()
-            mime = made.clone()
+            data = move bytes
+            mime = move made
         }
         .SizeError { w, h, .. } => fail image_error("image '${path}' (${w}x${h}) cannot be made to fit ${budget.max_width}x${budget.max_height} and ${budget.max_base64_bytes} base64 bytes")
         .DecodeError => fail image_error("cannot decode image '${path}': it is corrupt")

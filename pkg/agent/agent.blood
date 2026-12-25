@@ -159,6 +159,40 @@ pub shareable service ToolRunner {
     fn execute(call: ToolCall) -> str fails { ToolError }
 }
 
+/// The images that tools hand to the turn beside their text. A [[ToolRunner]] answers in text, and any tool may answer
+/// any text, so an image never travels in it: only code that calls `attach` can give one to the model.
+pub shareable service ToolMedia default ToolMedia.None {
+    /// Adds `att` to the result of the call `call_id`. Anything but a [[Attachment.is_tool_image]] is dropped.
+    fn attach(call_id: str, att: Attachment)
+    /// Removes and returns what was attached to the call `call_id`.
+    fn take(call_id: str) -> Vec<Attachment>
+}
+
+/// For a turn whose tools answer with text only.
+pub layer ToolMedia.None: ToolMedia {
+    fn attach(_call_id: str, _att: Attachment) {}
+    fn take(_call_id: str) -> Vec<Attachment> { [] }
+}
+
+/// Keeps the images of one turn in `store`, by call, until the turn takes them.
+pub layer ToolMedia.Scoped(store: std.sync.Shared<std.sync.Mutex<Map<str, Vec<Attachment>>>>): ToolMedia {
+    fn attach(call_id: str, att: Attachment) {
+        if !att.is_tool_image() {
+            return
+        }
+        std.sync.Shared.with_mutex<Map<str, Vec<Attachment>>, ()>(store) { mut m =>
+            let held = m.remove(call_id) ?? []
+            held.push(att.clone())
+            m.insert(call_id.clone(), held)
+        }
+    }
+
+    fn take(call_id: str) -> Vec<Attachment> {
+        let held = std.sync.Shared.with_mutex<Map<str, Vec<Attachment>>, Vec<Attachment>>(store) { mut m => m.remove(call_id) ?? [] }
+        verified_tool_images(move held)
+    }
+}
+
 pub service EventSink {
     fn emit(ev: Event)
     /// Whether the user has asked this turn to stop.
@@ -496,14 +530,16 @@ pub fn run_turn(req: TurnRequest, history: [Message]) -> TurnOutcome needs { Llm
     }
 }
 
-/// Runs a turn one tool call at a time. It holds no clock, so it retries a failed LLM call at once;
-/// [[run_turn_durable_parallel]] backs off first.
+/// Runs a turn one tool call at a time, with text from its tools only. It holds no clock, so it retries a failed LLM
+/// call at once; [[run_turn_durable_parallel]] backs off first.
 pub fn run_turn_durable(
     req: TurnRequest,
     workflow_id: str,
     history: [Message],
 ) -> TurnOutcome needs { Llm, ToolRunner, EventSink, StepStore, TurnControl } fails { LlmError } {
-    run_turn_loop(req, workflow_id, history, { _, _ => true }) { tcs, phase => run_tools_sequential(tcs, phase) }?
+    provide { ToolMedia.None } {
+        run_turn_loop(req, workflow_id, history, { _, _ => true }) { tcs, phase => run_tools_sequential(tcs, phase) }?
+    }
 }
 
 /// `run_turn_durable` that runs a step's independent tool calls concurrently. Calls in an
@@ -513,7 +549,7 @@ pub fn run_turn_durable_parallel(
     req: TurnRequest,
     workflow_id: str,
     history: [Message],
-) -> TurnOutcome needs { std.sys.Clock, std.tasks.Tasks, Llm, ToolRunner, EventSink, StepStore, TurnControl } fails { LlmError } {
+) -> TurnOutcome needs { std.sys.Clock, std.tasks.Tasks, Llm, ToolRunner, ToolMedia, EventSink, StepStore, TurnControl } fails { LlmError } {
     run_turn_loop(req, workflow_id, history, { attempt, wait_ms => pause_before_retry(attempt, wait_ms) }) { tcs, phase =>
         if phase.approve_tools {
             run_tools_sequential(tcs, phase)
@@ -695,52 +731,65 @@ priv fn emit_step_finished(step: u64, reply: LlmReply, cumulative: TokenUsage) n
     EventSink.emit(.StepFinished { step: step, usage: reply.usage, cumulative: cumulative, tool_calls: reply.tool_calls.len() })
 }
 
-priv const IMAGE_ENVELOPE_PREFIX: str = "[falq:tool-image:v1]"
-
-@derive(std.Json)
-priv struct ImageEnvelope {
-    pub note: str
-    pub image: Attachment
-}
+/// The image types that every provider takes from a tool.
+priv const TOOL_IMAGE_MIMES: [str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"]
+/// The most base64 bytes of one image from a tool: above the largest provider budget, so only broken ones are over it.
+priv const TOOL_IMAGE_MAX_BASE64_BYTES: u64 = 12_000_000u64
 
 /// Whether a provider can be sent `att` as an image.
 pub fn Attachment.is_image(att: Attachment) -> bool {
     att.mime_type.starts_with("image/") && !att.base64_data.is_empty()
 }
 
-/// A tool output that carries an image: how a [[ToolRunner]], which answers in text, hands one to the
-/// turn. The model reads `note` as the tool's answer and sees `att` beside it.
-pub fn encode_tool_image_envelope(note: str, att: Attachment) -> str {
-    "${IMAGE_ENVELOPE_PREFIX}${std.json.encode(ImageEnvelope { note: note.clone(), image: att.clone() })}"
+/// Whether `att` may be the image of a tool result: a PNG, JPEG, GIF or WebP of a size some provider takes.
+pub fn Attachment.is_tool_image(att: Attachment) -> bool {
+    let size = att.base64_data.len()
+    size > 0u64 && size <= TOOL_IMAGE_MAX_BASE64_BYTES && TOOL_IMAGE_MIMES.any({ m => m == att.mime_type })
 }
 
-/// The note and image of an [[encode_tool_image_envelope]] output; `.None` for any other text.
-pub fn decode_tool_image_envelope(raw: str) -> Option<(str, Attachment)> {
-    let body = raw.strip_prefix(IMAGE_ENVELOPE_PREFIX) catch { std.NotFound { .. } => return .None }
-    let envelope = std.json.decode<ImageEnvelope>(body) catch { std.json.Bad { .. } => return .None }
-    if !envelope.image.is_image() {
-        return .None
-    }
-    .Some((envelope.note, envelope.image))
+priv fn verified_tool_images(move given: Vec<Attachment>) -> Vec<Attachment> {
+    given.retain { att => att.is_tool_image() }
+    given
 }
 
 /// What a tool answered, within budget: `text` for the model and the event stream, `images` for the model only.
+@derive(std.Json)
 priv struct ToolOutput {
     pub text: str
     pub images: Vec<Attachment> = []
 }
 
-/// Applies `budget` to the text of `raw`. An image is not text, and cutting it would corrupt it.
-priv fn read_tool_output(raw: str, budget: str -> str) -> ToolOutput {
-    match decode_tool_image_envelope(raw) {
-        .Some((note, image)) => ToolOutput { text: budget(note), images: [image] }
-        .None => ToolOutput { text: budget(raw) }
+/// What the call `tc` answered with `raw`, and the images attached to it while it ran.
+priv fn fresh_tool_output(tc: ToolCall, raw: str) -> ToolOutput needs { ToolMedia } {
+    ToolOutput { text: budget_tool_output(raw), images: verified_tool_images(ToolMedia.take(tc.id)) }
+}
+
+/// The name in the journal of a step of the tool `name` that saved a [[ToolOutput]] with images instead of plain text.
+/// The kind of a step is in its name, so that no text a tool answers can pass for one with images.
+priv fn media_step_name(name: str) -> str { "${name}+media" }
+
+/// Journals a tool's output. A replay needs the images as well.
+priv fn save_tool_step(workflow_id: str, seq: i64, tc: ToolCall, output: ToolOutput) needs { StepStore } {
+    if workflow_id.is_empty() {
+        return
+    }
+    if output.images.is_empty() {
+        StepStore.save_step(workflow_id, seq, tc.name, output.text)
+    } else {
+        StepStore.save_step(workflow_id, seq, media_step_name(tc.name), std.json.encode(output))
     }
 }
 
-/// What a `StepStore` keeps of the output: a replay needs the image as well.
-priv fn ToolOutput.journaled(o: ToolOutput) -> str {
-    if o.images.is_empty() { o.text.clone() } else { encode_tool_image_envelope(o.text, o.images[0]) }
+/// [[load_memo]] for the step of a tool call.
+priv fn load_tool_step(workflow_id: str, seq: i64, tc: ToolCall, mut diverged: bool) -> Option<ToolOutput> needs { StepStore } {
+    if !workflow_id.is_empty() && !diverged && StepStore.load_step_name(workflow_id, seq) == .Some(media_step_name(tc.name)) {
+        let raw = StepStore.load_step(workflow_id, seq) ?? ""
+        // One that does not decode is as good as not saved, and the call runs again.
+        let saved = std.json.decode<ToolOutput>(raw) catch { std.json.Bad { .. } => return .None }
+        return .Some(ToolOutput { text: budget_replayed_output(saved.text), images: verified_tool_images(saved.images.clone()) })
+    }
+    let .Some(raw) = load_memo(workflow_id, seq, tc.name, mut diverged) else { return .None }
+    .Some(ToolOutput { text: budget_replayed_output(raw) })
 }
 
 priv fn tool_message(tc: ToolCall, output: ToolOutput) -> Message {
@@ -869,7 +918,7 @@ priv fn run_one_tool(tc: ToolCall) -> str needs { ToolRunner } {
     }
 }
 
-priv fn run_tools_sequential(tcs: [ToolCall], phase: ToolPhase) -> ToolPhaseResult needs { ToolRunner, EventSink, StepStore, TurnControl } {
+priv fn run_tools_sequential(tcs: [ToolCall], phase: ToolPhase) -> ToolPhaseResult needs { ToolRunner, ToolMedia, EventSink, StepStore, TurnControl } {
     let out: Vec<Message> = Vec.with_capacity(tcs.len())
     let durable_seq = phase.durable_seq
     let cancelled = phase.cancelled
@@ -893,14 +942,12 @@ priv fn run_tools_sequential(tcs: [ToolCall], phase: ToolPhase) -> ToolPhaseResu
             .Run => {
                 let tool_seq = durable_seq
                 durable_seq += 1i64
-                let result = if load_memo(phase.workflow_id, tool_seq, tc.name, mut diverged) is .Some(memo_out) {
-                    read_tool_output(memo_out, { t => budget_replayed_output(t) })
+                let result = if load_tool_step(phase.workflow_id, tool_seq, tc, mut diverged) is .Some(memo) {
+                    memo
                 } else {
-                    let fresh_out = read_tool_output(run_one_tool(tc), { t => budget_tool_output(t) })
-                    if !phase.workflow_id.is_empty() {
-                        StepStore.save_step(phase.workflow_id, tool_seq, tc.name, fresh_out.journaled())
-                    }
-                    fresh_out
+                    let fresh = fresh_tool_output(tc, run_one_tool(tc))
+                    save_tool_step(phase.workflow_id, tool_seq, tc, fresh)
+                    fresh
                 }
                 emit_tool_finished(tc, result.text, false)
                 out.push(tool_message(tc, result))
@@ -979,7 +1026,7 @@ priv fn parallel_run_end(tcs: [ToolCall], from: u64) -> u64 {
 
 /// Splits a step into maximal runs of read-only calls, each run concurrent, with every other call
 /// a barrier: it starts after all calls before it have finished and ends before any after it starts.
-priv fn run_tools_parallel(tcs: [ToolCall], phase: ToolPhase) -> ToolPhaseResult needs { std.tasks.Tasks, ToolRunner, EventSink, StepStore, TurnControl } {
+priv fn run_tools_parallel(tcs: [ToolCall], phase: ToolPhase) -> ToolPhaseResult needs { std.tasks.Tasks, ToolRunner, ToolMedia, EventSink, StepStore, TurnControl } {
     let messages: Vec<Message> = Vec.with_capacity(tcs.len())
     let at = 0u64
     let durable_seq = phase.durable_seq
@@ -1011,7 +1058,7 @@ priv fn run_tools_parallel(tcs: [ToolCall], phase: ToolPhase) -> ToolPhaseResult
     ToolPhaseResult { messages: messages, durable_seq: durable_seq, cancelled: cancelled, diverged: diverged }
 }
 
-priv fn run_read_only_batch(tcs: [ToolCall], phase: ToolPhase) -> ToolPhaseResult needs { std.tasks.Tasks, ToolRunner, EventSink, StepStore, TurnControl } {
+priv fn run_read_only_batch(tcs: [ToolCall], phase: ToolPhase) -> ToolPhaseResult needs { std.tasks.Tasks, ToolRunner, ToolMedia, EventSink, StepStore, TurnControl } {
     let durable_seq = phase.durable_seq
     let cancelled = phase.cancelled
     let diverged = phase.diverged
@@ -1032,8 +1079,8 @@ priv fn run_read_only_batch(tcs: [ToolCall], phase: ToolPhase) -> ToolPhaseResul
             .Run => {
                 let tool_seq = durable_seq
                 durable_seq += 1i64
-                if load_memo(phase.workflow_id, tool_seq, tc.name, mut diverged) is .Some(memo_out) {
-                    slots.push(.Answered { output: read_tool_output(memo_out, { t => budget_replayed_output(t) }), blocked: false })
+                if load_tool_step(phase.workflow_id, tool_seq, tc, mut diverged) is .Some(memo) {
+                    slots.push(.Answered { output: memo, blocked: false })
                 } else {
                     slots.push(.Batched { seq: tool_seq, index: batch.len() })
                     batch.push(tc.clone())
@@ -1064,10 +1111,8 @@ priv fn run_read_only_batch(tcs: [ToolCall], phase: ToolPhase) -> ToolPhaseResul
                     .Ok(text) => text.clone()
                     .Err(message) => "error: ${message}"
                 }
-                let result = read_tool_output(raw, { t => budget_tool_output(t) })
-                if !phase.workflow_id.is_empty() {
-                    StepStore.save_step(phase.workflow_id, seq, tc.name, result.journaled())
-                }
+                let result = fresh_tool_output(tc, raw)
+                save_tool_step(phase.workflow_id, seq, tc, result)
                 emit_tool_finished(tc, result.text, false)
                 out.push(tool_message(tc, result))
             }

@@ -1345,9 +1345,10 @@ test "tool_load offers the tools it unlocks from the next request on, after thos
         assert core.contains("tool_load") && !core.contains("ast") && !core.contains("archive") && !core.contains("ask_user") && !core.contains("read_skill")
         let loaded = ["ast", "archive"]
         for i in 0u64..3u64 {
+            // What was there at first stays where it was, so that providers can go on reading it from their cache.
             let want = core.clone()
-            for k in 0u64..i { want.push(loaded[k].clone()) }
             want.push("plugin__calc__add")
+            for k in 0u64..i { want.push(loaded[k].clone()) }
             assert offered[i] == want
         }
         // The prompt says the same in every request, and names what can be unlocked.

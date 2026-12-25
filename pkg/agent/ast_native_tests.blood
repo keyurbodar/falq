@@ -526,3 +526,35 @@ test "pattern_search and pattern_replace cover a directory, show a dry run, and 
         assert reply.contains("+drop(me)\n") && std.sys.Fs.read_text(a)?.contains("keep( me )")
     }
 }
+
+test "a pattern_replace is planned without writing, and its rewrite is made from the text it is given" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-pattern-plan")?
+        defer { td.close() ?? () }
+        let root = td.path()
+        let (a, b) = ("${root}/a.ts", "${root}/b.ts")
+        std.sys.write_text(a, "old_fn(1)\n")?
+        std.sys.write_text(b, "x.old_fn(1) // old_fn\n")?
+        std.sys.write_text("${root}/gen.ts", "// @generated\nold_fn(9)\n")?
+        // Over the largest source, so it is not even read.
+        std.sys.write_text("${root}/huge.ts", "old_fn(1)\n${" ".repeat(AST_MAX_SOURCE_BYTES)}")?
+        std.sys.Fs.write("${root}/binary.ts", b"old_fn(1)\xff\xfe")?
+        let req = AstRequest { op: "pattern_replace", dir: root.clone(), pattern: "old_fn($$X)", replacement: "new_fn(\n  $$X)" }
+        let plan = plan_pattern_replace(req)?
+        assert plan.files == [a.clone()] && plan.notes.len() == 1u64 && plan.notes[0].contains("[skipped generated files") && plan.notes[0].contains("gen.ts")
+        assert std.sys.Fs.read_text(a)? == "old_fn(1)\n"
+        assert plan_pattern_replace(AstRequest { allow_generated: true, ..req.clone() })?.files == [a.clone(), "${root}/gen.ts"]
+        for name in ["huge.ts", "binary.ts", "none.ts"] {
+            assert (try plan_pattern_replace(AstRequest { path: "${root}/${name}", ..req.clone() })) is .Err(e) && e.message.contains("cannot read '${root}/${name}'")
+        }
+
+        // The text given counts, not what the file holds, and so do its line endings.
+        let made = rewrite_pattern_source(a, "f()\r\nold_fn(2)\r\nold_fn(3)\r\n", req)?
+        assert made.count == 2u64 && made.after == "f()\r\nnew_fn(\r\n  2)\r\nnew_fn(\r\n  3)\r\n"
+        assert made.diff.starts_with("--- ${a}\n+++ ${a}\n") && made.diff.contains("-old_fn(2)")
+        assert std.sys.Fs.read_text(a)? == "old_fn(1)\n"
+        for (text, replacement) in [("f()\n", "new_fn($$X)"), ("old_fn(1)\n", "old_fn($$X)"), ("", "x")] {
+            assert rewrite_pattern_source(a, text, AstRequest { replacement: replacement.clone(), ..req.clone() })? == PatternRewriteResult { after: text.clone(), diff: "", count: 0u64 }
+        }
+    }
+}

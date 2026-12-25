@@ -229,8 +229,46 @@ test "interactive and has_skills leave out the tools that need them" {
     let all = builtin_tool_specs().len()
     let alone = spec_names(ToolSpecFilter { interactive: false })
     assert alone.len() == all - 2u64 && !alone.contains("ask_user") && !alone.contains("ask_secret")
+    // Without a skill there is none to read, but the first one can still be made.
     let unskilled = spec_names(ToolSpecFilter { has_skills: false })
-    assert unskilled.len() == all - 2u64 && !unskilled.contains("read_skill") && !unskilled.contains("manage_skill")
+    assert unskilled.len() == all - 1u64 && !unskilled.contains("read_skill") && unskilled.contains("manage_skill")
+}
+
+test "manage_skill can be unlocked in a workspace that has no skill yet" {
+    let bare = ToolSpecFilter { lean_core: true, has_skills: false }
+    assert render_deferred_tools_index(bare).contains("/manage_skill/")
+    let (loaded, text) = resolve_tool_load(["manage_skill"], "", bare)
+    assert loaded == ["manage_skill"] && text.contains("## manage_skill\n")
+    assert resolve_tool_load([], "skill", bare).0.contains("manage_skill")
+    let now = ToolSpecFilter { loaded_tools: loaded, ..bare.clone() }
+    assert spec_names(now).contains("manage_skill") && !spec_names(now).contains("read_skill")
+    assert resolve_tool_load(["read_skill"], "", bare).1.contains("'read_skill' cannot be used in this turn")
+}
+
+test "a tool that an extension disables is neither offered, listed nor unlocked" {
+    let lean = ToolSpecFilter { lean_core: true }
+    let strict = ToolSpecFilter { disabled_tools: ["archive", "hashline_edit", "bash"], loaded_tools: ["archive", "ast"], ..lean.clone() }
+    let names = spec_names(strict)
+    assert !names.contains("archive") && !names.contains("bash") && names.contains("ast") && names.len() == spec_names(lean).len()
+    assert !spec_names(ToolSpecFilter { lean_core: false, ..strict.clone() }).contains("hashline_edit")
+    let index = render_deferred_tools_index(strict)
+    assert render_deferred_tools_index(lean).contains("codemode_dag/archive") && !index.contains("/archive") && !index.contains("hashline_edit") && index.contains("precise edits: hashline_read/apply_patch")
+
+    let (loaded, text) = resolve_tool_load(["archive", "rewind"], "", strict)
+    assert loaded == ["rewind"] && text.contains("## rewind\n") && !text.contains("## archive\n") && text.contains("'archive' is disabled by an extension")
+    for query in ["archive", "zip", "hashline", "edit"] {
+        let (found, said) = resolve_tool_load([], query, strict)
+        for name in strict.disabled_tools {
+            assert !found.contains(name) && !said.contains("## ${name}\n")
+        }
+    }
+}
+
+test "loaded_tool_specs are the unlocked tools only, in the order they came" {
+    let turn = ToolSpecFilter { lean_core: true, loaded_tools: ["rewind", "bash", "ast"], disabled_tools: ["rewind"] }
+    assert [s.name.clone() for s in loaded_tool_specs(ToolSpecFilter { disabled_tools: [], ..turn.clone() })] == ["rewind", "ast"]
+    assert [s.name.clone() for s in loaded_tool_specs(turn)] == ["ast"]
+    assert loaded_tool_specs(ToolSpecFilter { lean_core: false, ..turn.clone() }).is_empty()
 }
 
 test "a lean turn starts with the core tools it can use, and loaded ones follow in the order they came" {
@@ -242,7 +280,7 @@ test "a lean turn starts with the core tools it can use, and loaded ones follow 
     let least = ToolSpecFilter { lean_core: true, has_mcp: false, is_subagent: true, interactive: false, has_skills: false }
     assert spec_names(least) == ["read_file", "write_file", "edit_file", "bash", "glob", "grep", "tool_load", "codemode", "web_fetch", "web_search"]
     // Loading adds to the end only, once, and never what the turn cannot use.
-    let loaded = ToolSpecFilter { loaded_tools: ["rewind", "ast", "rewind", "bash", "nope", "todo_write"], ..least }
+    let loaded = ToolSpecFilter { loaded_tools: ["rewind", "ast", "rewind", "bash", "nope", "todo_write"], ..least.clone() }
     let names = spec_names(loaded)
     assert names.slice(0u64, 10u64) == spec_names(least) && names.slice(10u64, names.len()) == ["rewind", "ast"]
 }
@@ -345,7 +383,7 @@ test "output over 50 KiB shows its head and tail around the path of the whole" {
         let text = "first line\n${"é".repeat(40_000u64)}\nerror: the last line\n"
         let out = cap_or_spill_bash_output(text)
         assert out.starts_with("first line\né") && out.ends_with("é\nerror: the last line\n")
-        assert out.len() <= 51_200u64 + 300u64 && out.len() > 51_000u64
+        assert out.len() <= 50_900u64 && out.len() > 50_600u64
         let path = std.text.split_once(std.text.split_once(out, "spilled to ")?.after, ";")?.before
         defer { std.sys.Fs.remove_tree(std.path.parent(path) ?? "") ?? () }
         assert std.sys.Fs.read_text(path)? == text
@@ -353,5 +391,20 @@ test "output over 50 KiB shows its head and tail around the path of the whole" {
         let (head, rest) = (out.find("\n... (output ")?, out.find(" bytes omitted here)\n")?)
         let omitted = std.num.parse_u64(out[out[0u64..rest].rfind(" ")? + 1u64..rest])?
         assert head + omitted + (out.len() - rest - " bytes omitted here)\n".len()) == text.len()
+    }
+}
+
+test "the preview of a spilled command passes the turn's output budget as it is" {
+    provide { std.sys.Host, QuietSink, NoopTurnControl } {
+        // 100 KiB in lines of 64 bytes, on either stream, from commands that end well and badly.
+        let print = "yes 0123456789012345678901234567890123456789012345678901234567890 12 | head -c 102400"
+        for (command, prefix) in [(print.clone(), "0123"), ("${print}; exit 101", "[exit=101]\n0123"), ("(${print}) >&2; exit 1", "[exit=1]\n0123")] {
+            let out = bash_for(command, 20_000u64, 20_000u64)?
+            let path = std.text.split_once(std.text.split_once(out, "spilled to ")?.after, ";")?.before
+            defer { std.sys.Fs.remove_tree(std.path.parent(path) ?? "") ?? () }
+            assert std.sys.Fs.read_text(path)?.len() == 102_400u64
+            assert out.starts_with(prefix) && out.len() < TOOL_OUTPUT_MAX_BYTES && out.len() > 50_600u64
+            assert budget_tool_output(out) == out && !out.contains("[omitted ")
+        }
     }
 }

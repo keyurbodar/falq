@@ -26,29 +26,24 @@ pub struct LlmEndpoint {
 priv const READ_CHUNK_BYTES: u64 = 16384u64
 priv const MAX_ERROR_BYTES: u64 = 16384u64
 priv const MAX_REPLY_BYTES: u64 = 67108864u64
-priv const MAX_RETRY_AFTER_MS: u64 = 15000u64
+priv const MAX_RETRY_AFTER_MS: u64 = 60_000u64
 
-/// Parses a numeric `Retry-After` header (seconds) into milliseconds, clamped to `MAX_RETRY_AFTER_MS`.
+/// Parses a `Retry-After` header of whole seconds into milliseconds, at most `MAX_RETRY_AFTER_MS`; `0` for anything
+/// else, an HTTP date included.
 pub fn parse_retry_after_ms(raw: str) -> u64 {
-    let trimmed = raw.trim()
-    if trimmed.is_empty() || trimmed.starts_with("+") {
+    let digits = raw.trim()
+    if digits.is_empty() || !is_all_digits(digits) {
         return 0u64
     }
-    let secs = (try std.text.parse_u64(trimmed)).ok() ?? 0u64
-    std.num.min<u64>(secs, MAX_RETRY_AFTER_MS / 1000u64) * 1000u64
+    // Only a number too large for a u64 fails here.
+    let secs = std.num.parse_u64(digits) ?? std.u64.MAX
+    std.num.min(secs, MAX_RETRY_AFTER_MS / 1000u64) * 1000u64
 }
 
-priv fn sleep_cancellable_ms(total_ms: u64, on_delta: LlmDelta -> bool) -> bool needs { std.sys.Clock } {
-    let remaining = total_ms
-    while remaining > 0u64 {
-        if !on_delta(.Alive) {
-            return false
-        }
-        let step = if remaining > 200u64 { 200u64 } else { remaining }
-        std.sys.Clock.sleep(std.time.millis(step.to_i64()))
-        remaining -= step
-    }
-    on_delta(.Alive)
+/// The error of a response that refused the request. Only one that refused it for load says when to come back.
+priv fn refused_error(status: u16, retry_after: str, body: str) -> LlmError {
+    let busy = status == 429u16 || status == 503u16 || status == 529u16
+    LlmError { status: status.to_u64(), message: body.clone(), retry_after_ms: if busy { parse_retry_after_ms(retry_after) } else { 0u64 } }
 }
 
 pub fn LlmEndpoint.wire(e: LlmEndpoint) -> LlmWire {
@@ -139,11 +134,15 @@ priv fn transport_error(err: http.ClientError) -> LlmError {
     LlmError { status: 0u64, message: if transient { "transport failure: ${detail}" } else { detail } }
 }
 
+priv fn read_chunk(mut body: http.BodyHandle) -> http.ClientBodyChunk needs { http.Client } fails { LlmError } {
+    http.Client.read_body(mut body, READ_CHUNK_BYTES) catch { err => fail transport_error(err) }
+}
+
 /// Reads at most `cap` bytes, for error bodies and non-streaming replies.
-priv fn read_up_to(mut body: http.BodyHandle, cap: u64, on_delta: LlmDelta -> bool) -> std.bytes.Bytes needs { http.Client } fails { LlmError, http.ClientError } {
+priv fn read_up_to(mut body: http.BodyHandle, cap: u64, on_delta: LlmDelta -> bool) -> std.bytes.Bytes needs { http.Client } fails { LlmError } {
     let out = std.bytes.Bytes.new()
     while out.len() < cap {
-        let chunk = http.Client.read_body(mut body, READ_CHUNK_BYTES)?
+        let chunk = read_chunk(mut body)?
         out.push_bytes(chunk.data.view_of())
         if chunk.done {
             break
@@ -160,11 +159,11 @@ priv fn read_sse(
     mut acc: StreamAcc,
     wire: LlmWire,
     on_delta: LlmDelta -> bool,
-) needs { http.Client } fails { LlmError, http.ClientError } {
+) needs { http.Client } fails { LlmError } {
     let parser = http.SseParser.new()
     let total: u64 = 0u64
     while true {
-        let chunk = http.Client.read_body(mut body, READ_CHUNK_BYTES)?
+        let chunk = read_chunk(mut body)?
         total += chunk.data.len()
         if total > MAX_REPLY_BYTES {
             fail LlmError { status: 0u64, message: "llm reply exceeded ${MAX_REPLY_BYTES} bytes" }
@@ -201,6 +200,8 @@ priv fn read_sse(
 pub shareable service ExtraToolSpecs default ExtraToolSpecs.None {
     fn specs() -> Vec<ToolSpec> { [] }
     fn filter_builtin(specs: Vec<ToolSpec>) -> Vec<ToolSpec> { specs.clone() }
+    /// Built-in tools that the turn has unlocked on its way, in that order.
+    fn loaded_builtin() -> Vec<ToolSpec> { [] }
 }
 
 pub layer ExtraToolSpecs.None: ExtraToolSpecs {}
@@ -218,15 +219,19 @@ pub fn stream_completion(
     }
 }
 
+/// The tools of a request. Those that a turn unlocks on its way go last: providers cache a request by its start, which
+/// must stay the same from one step to the next.
 priv fn offered_tools() -> Vec<ToolSpec> needs { McpTools, ExtraToolSpecs } {
     let tools = ExtraToolSpecs.filter_builtin(builtin_tool_specs())
     tools.append_move(McpTools.direct_tools())
     tools.append_move(ExtraToolSpecs.specs())
+    tools.append_move(ExtraToolSpecs.loaded_builtin())
     tools
 }
 
-/// Runs one request and calls `on_delta` as each fragment arrives. The body handle is closed on
-/// every path out, including cancellation and a mid-stream failure.
+/// Runs one request, once, and calls `on_delta` as each fragment arrives. The body handle is closed on every path out,
+/// including cancellation and a mid-stream failure. Whether and when to try again is up to the caller, which finds the
+/// provider's `Retry-After` in the error.
 pub fn stream_with_extra_tools(
     endpoint: LlmEndpoint,
     system_prompt: str,
@@ -242,48 +247,24 @@ pub fn stream_with_extra_tools(
         std.json.Bad { .. } => fail LlmError { status: 0u64, message: "failed to encode llm request" }
         _ => fail LlmError { status: 0u64, message: "llm api key, session id or configured header is not a valid header" }
     }
-    let attempt = 0u64
-    while true {
-        let acc = StreamAcc.new(endpoint.base_url, messages.len())
-        let retry_wait_ms = 0u64
-        try {
-            let opened = http.Client.open(req)?
-            let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
-            defer http.Client.close_body_quiet(move body)
-            if status >= 400u16 {
-                let raw = read_up_to(mut body, MAX_ERROR_BYTES, on_delta)?
-                if attempt == 0u64 && (status == 429u16 || status == 503u16) {
-                    let parsed = parse_retry_after_ms(headers.get("retry-after") ?? "")
-                    if parsed > 0u64 {
-                        retry_wait_ms = parsed
-                    } else {
-                        fail LlmError { status: status.to_u64(), message: raw.into_str_lossy() }
-                    }
-                } else {
-                    fail LlmError { status: status.to_u64(), message: raw.into_str_lossy() }
-                }
-            } else {
-                let content_type = (headers.get("content-type") ?? "").lower()
-                if content_type.contains("json") {
-                    let raw = read_up_to(mut body, MAX_REPLY_BYTES, on_delta)?
-                    if !acc.apply(wire, raw.view_of(), on_delta)? {
-                        fail turn_cancelled()
-                    }
-                } else {
-                    read_sse(mut body, mut acc, wire, on_delta)?
-                }
-                return acc.finish(endpoint.model, std.sys.Clock.wall().ns / 1000000000i64, endpoint.pricing_overrides)?
-            }
-        } catch {
-            LlmError { status, message } => fail LlmError { status: status, message: message }
-            err => fail transport_error(err)
-        }
-        if !sleep_cancellable_ms(retry_wait_ms, on_delta) {
+    let acc = StreamAcc.new(endpoint.base_url, messages.len())
+    let opened = http.Client.open(req) catch { err => fail transport_error(err) }
+    let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move body)
+    if status >= 400u16 {
+        let raw = read_up_to(mut body, MAX_ERROR_BYTES, on_delta)?
+        fail refused_error(status, headers.get("retry-after") ?? "", raw.into_str_lossy())
+    }
+    let content_type = (headers.get("content-type") ?? "").lower()
+    if content_type.contains("json") {
+        let raw = read_up_to(mut body, MAX_REPLY_BYTES, on_delta)?
+        if !acc.apply(wire, raw.view_of(), on_delta)? {
             fail turn_cancelled()
         }
-        attempt += 1u64
+    } else {
+        read_sse(mut body, mut acc, wire, on_delta)?
     }
-    fail LlmError { status: 0u64, message: "unreachable llm retry exit" }
+    acc.finish(endpoint.model, std.sys.Clock.wall().ns / 1000000000i64, endpoint.pricing_overrides)?
 }
 
 pub layer SilentEventSink: EventSink {

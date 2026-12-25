@@ -15,7 +15,7 @@ test "TurnRuntime runs one turn per thread in order, returns unseen steering, an
         assert rt.claim() == .None
         assert rt.claim_turn("a2") == .None
 
-        assert rt.active_turn("a") == .Some("a1")
+        assert rt.active_turn("a") == .Some("a1") && rt.running_turn("a") == .Some("a1")
         assert rt.steer("a", "a1", "late") && !rt.steer("a", "a2", "wrong turn")
         let unseen = rt.finish("a")
         assert unseen.len() == 1u64 && unseen[0] == "late"
@@ -25,9 +25,11 @@ test "TurnRuntime runs one turn per thread in order, returns unseen steering, an
         assert running && dropped.len() == 1u64 && dropped[0].turn_id == "a3"
         assert rt.is_cancelled("a") && !rt.is_interrupted("a")
         assert rt.active_turn("a") == .None && !rt.steer("a", "a2", "too late")
+        // A forced stop still finds the cancelled turn, until it lets go of the thread.
+        assert rt.running_turn("a") == .Some("a2") && rt.running_turn("nobody") == .None
         assert rt.submit(job("a4", "a"))
         assert rt.claim() == .None
-        assert rt.finish("a").is_empty()
+        assert rt.finish("a").is_empty() && rt.running_turn("a") == .None
         assert (rt.claim() is .Some(j) && j.turn_id == "a4")
 
         rt.stop()

@@ -209,6 +209,9 @@ priv const CLAUDE_EXIT_GRACE_MS: u64 = 50u64
 /// Has the CLI save the session before it reports the result rather than a moment later, when it may be gone.
 priv const CLAUDE_EAGER_FLUSH: str = "CLAUDE_CODE_EAGER_FLUSH=1"
 
+/// How much of the end of the CLI's stderr is kept for error messages.
+priv const CLAUDE_STDERR_TAIL_BYTES: u64 = 8192u64
+
 /// What a Claude run has said so far.
 priv struct ClaudeRunState {
     pub text: str = ""
@@ -219,6 +222,34 @@ priv struct ClaudeRunState {
     pub is_final: bool = false
     /// The names of the tool calls that have started and not finished, by id.
     pub running: Map<str, str> = Map.new()
+    /// The last [[CLAUDE_STDERR_TAIL_BYTES]] of its stderr.
+    pub stderr_tail: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn ClaudeRunState.keep_stderr(mut st: ClaudeRunState, data: [u8]) {
+    st.stderr_tail.push_bytes(data)
+    if st.stderr_tail.len() > CLAUDE_STDERR_TAIL_BYTES {
+        st.stderr_tail.consume(st.stderr_tail.len() - CLAUDE_STDERR_TAIL_BYTES)
+    }
+}
+
+/// Takes what the CLI has written to stderr by now, without waiting. Nobody else reads that pipe, and a CLI that fills
+/// it stops. One that never stops writing is left after some reads, so that its clocks are still looked at.
+priv fn ClaudeRunState.drain_stderr(mut st: ClaudeRunState, mut child: std.sys.IoChild) {
+    let buf = std.bytes.Bytes.new()
+    for _ in 0u64..64u64 {
+        buf.clear()
+        if (child.read_stderr_within(mut buf, 0u64) ?? 0u64) == 0u64 {
+            return
+        }
+        st.keep_stderr(buf.view_of())
+    }
+}
+
+/// `why`, followed by what the CLI last wrote to stderr, if anything.
+priv fn ClaudeRunState.explain(st: ClaudeRunState, why: str) -> str {
+    let said = strip_ansi(std.text.from_utf8_lossy(st.stderr_tail.view_of())).trim()
+    if said.is_empty() { why.clone() } else { "${why}: ${said}" }
 }
 
 priv fn ClaudeRunState.on_tool(mut st: ClaudeRunState, ev: ClaudeToolEvent) needs { EventSink } {
@@ -276,7 +307,8 @@ priv fn ClaudeRunState.finish(st: ClaudeRunState, code: i64, stderr: str) -> Ext
         fail LlmError { status: 500u64, message: st.error.clone() }
     }
     if code != 0i64 && st.text.is_empty() {
-        fail LlmError { status: 500u64, message: strip_ansi(stderr) }
+        let said = strip_ansi(stderr).trim()
+        fail LlmError { status: 500u64, message: if said.is_empty() { "claude cli exited with code ${code}" } else { said } }
     }
     EventSink.emit(.TurnFinished { text: st.text.clone(), steps: 1u64, usage: st.usage })
     ExternalTurnResult {
@@ -302,9 +334,10 @@ priv fn stream_claude(mut child: std.sys.IoChild, mut st: ClaudeRunState, prompt
     let lines = LineBuf.new()
     loop {
         let running: Result<(), LlmError> = try check_claude_running(deadline)
+        st.drain_stderr(mut child)
         if running is .Err(e) {
             interrupt_claude(mut child)
-            fail e
+            fail if e.status == 504u64 { LlmError { status: e.status, message: st.explain(e.message) } } else { e }
         }
         let n = try {
             lines.read_from(mut child, CLAUDE_POLL_MS)?
@@ -312,7 +345,7 @@ priv fn stream_claude(mut child: std.sys.IoChild, mut st: ClaudeRunState, prompt
             std.sys.IoError { kind, .. } => if kind == .TimedOut || kind == .WouldBlock {
                 continue
             } else {
-                fail LlmError { status: 0u64, message: "lost the claude cli output stream" }
+                fail LlmError { status: 0u64, message: st.explain("lost the claude cli output stream") }
             }
         }
         while !st.is_final && lines.next_line() is .Some(line) {
@@ -332,6 +365,18 @@ priv fn interrupt_claude(mut child: std.sys.IoChild) needs { std.sys.Process } {
     if (try std.sys.Process.kill(child.pid().to_u64(), CLAUDE_SIGINT)) is .Ok(_) {
         // Either way the caller now kills whatever is left of the process group.
         let _ = child.wait_within(CLAUDE_INTERRUPT_GRACE_MS * 1000000u64) ?? Option<std.sys.Exit>.None
+    }
+}
+
+/// Kills what is left of the CLI's process group, itself and anything it started, and stops tracking it. Unless a wait
+/// `has_reaped` the CLI, call this before that happens: until then the pid cannot belong to another process.
+priv fn end_claude_group(pid: u32, has_reaped: bool, grace_ms: u64) needs { std.sys.Process, std.sys.Clock, ProcessTracker } {
+    if has_reaped {
+        ProcessTracker.untrack(pid)
+    }
+    terminate_process_group(pid, grace_ms)
+    if !has_reaped {
+        ProcessTracker.untrack(pid)
     }
 }
 
@@ -374,21 +419,20 @@ pub fn run_claude_cli_tracked(req: ClaudeRunRequest, config: Option<store.Harnes
         // Its output has ended, but it may take a while to exit, and closing would wait for that untracked.
         let grace_ns = if st.is_final { CLAUDE_EXIT_GRACE_MS * 1000000u64 } else { budget_ns }
         let exited = child.wait_within(grace_ns) ?? Option<std.sys.Exit>.None
+        end_claude_group(pid, exited.is_some(), if st.is_final { CLAUDE_EXIT_GRACE_MS } else { PROCESS_KILL_GRACE_MS })
         if st.is_final && exited.is_none() {
             // Only its own housekeeping is left, which the turn does not wait for.
             std.sys.IoChild.abort(move child)
-            ProcessTracker.untrack(pid)
             return st.finish(0i64, "")?
         }
     }
     if streamed is .Err(e) {
-        // Kill the whole process group (claude + any bash/sleep descendants) before untracking and reaping.
-        terminate_process_group(pid, PROCESS_KILL_GRACE_MS)
+        // An interrupted CLI has often exited by now.
+        let exited = child.try_wait() ?? Option<std.sys.Exit>.None
+        end_claude_group(pid, exited.is_some(), PROCESS_KILL_GRACE_MS)
         std.sys.IoChild.abort(move child)
-        ProcessTracker.untrack(pid)
         fail e
     }
-    ProcessTracker.untrack(pid)
     let out = try {
         std.sys.IoChild.close(move child)?
     } catch {
@@ -399,7 +443,8 @@ pub fn run_claude_cli_tracked(req: ClaudeRunRequest, config: Option<store.Harnes
         .Signal { number } => 0i64 - number.to_i64()
         .Unknown => -1i64
     }
-    st.finish(code, out.stderr)?
+    st.keep_stderr(std.bytes.of_str(out.stderr))
+    st.finish(code, std.text.from_utf8_lossy(st.stderr_tail.view_of()))?
 }
 
 /// A [[RemoteProcLink]] cannot close the far stdin without killing the process, but the CLI reads its

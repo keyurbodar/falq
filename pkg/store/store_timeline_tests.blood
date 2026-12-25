@@ -339,3 +339,29 @@ test "get_or_create_environment_id generates and persists a stable UUID v4" {
         assert id1[8u64..9u64] == "-" && id1[13u64..14u64] == "-" && id1[14u64..15u64] == "4"
     }
 }
+
+test "rewind_thread_after_turn takes the checkpoints, steps and mail of the rewound turns along" {
+    provide { std.sys.Host } {
+        let st = timeline_store()?
+        defer Store.close(move st)
+        let at = 100i64
+        for (id, thread_id) in [("one", "t"), ("two", "t"), ("three", "t"), ("other", "u")] {
+            st.upsert_durable_turn(DurableTurnRow { id: id.clone(), thread_id: thread_id.clone(), op_id: "op-${id}", phase: "done", prompt: "p", created_at: at, updated_at: at })?
+            st.insert_vcs_checkpoint(VcsCheckpointRow { turn_id: id.clone(), thread_id: thread_id.clone(), ordinal: at, scope_id: thread_id.clone(), baseline_ref: "r", cwd: "/w", created_at_ms: at })?
+            st.save_checkpoint(CheckpointRow { id: "cp-${id}", thread_id: thread_id.clone(), turn_id: id.clone(), path: "/a", before_content: "x", created_at: at })?
+            st.save_durable_step(id, 1i64, "s", "{}", "", at)?
+            st.send_workflow_mail(id, "k", "1", at)?
+            at += 100i64
+        }
+        st.send_workflow_mail("t", "note:merge_back", "1", 1i64)?
+        assert st.rewind_thread_after_turn("t", "one")? is .Ok { .. }
+
+        for (table, column) in [("durable_turns", "id"), ("vcs_checkpoints", "turn_id"), ("file_checkpoints", "turn_id"), ("durable_steps", "workflow_id")] {
+            let rs = st.db.query("SELECT ${column} FROM ${table} ORDER BY 1")?
+            assert std.text.join([val_text(r.vals[0]) for r in rs.rows], " ") == "one other"
+        }
+        // The note is on the thread, which stays.
+        let mail = st.db.query("SELECT workflow_id FROM workflow_mail ORDER BY 1")?
+        assert std.text.join([val_text(r.vals[0]) for r in mail.rows], " ") == "one other t"
+    }
+}

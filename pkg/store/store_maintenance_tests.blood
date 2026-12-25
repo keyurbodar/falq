@@ -154,3 +154,64 @@ test "database_storage_stats and reclaim_space report counts and reclaim freed p
         assert s2.total_bytes <= s1.total_bytes
     }
 }
+
+priv fn count_of(mut st: Store, from: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    query_single_int(mut st.db, "SELECT COUNT(*) FROM ${from}")?
+}
+
+test "prune_with_config deletes steps and mail of turns that are gone, but no notes that still count" {
+    provide { std.sys.Host } {
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+        let day = 86_400_000i64
+        let now = 100i64 * day
+        let old = now - 2i64 * day
+        st.upsert_durable_turn(DurableTurnRow { id: "live", thread_id: "task", op_id: "op", phase: "running", prompt: "p", created_at: old, updated_at: old })?
+        st.upsert_thread(v25_thread("task", "Task"))?
+        st.upsert_subagent(SubagentRow { task_id: "sub", parent_thread_id: "task", created_at: old, updated_at: old })?
+        for id in ["gone", "live", "task", "sub"] {
+            st.save_durable_step(id, 1i64, "s", "{}", "", old)?
+            st.send_workflow_mail(id, "note:merge_back", "1", old)?
+        }
+        // A note is saved before its turn is.
+        st.save_durable_step("soon", 1i64, "s", "{}", "", now)?
+        st.send_workflow_mail("soon", "note:awaited", "1", now)?
+
+        let report = st.prune_with_config(StorageConfig.for_profile("minimal"), now)?
+        assert report.durable_steps_deleted == 1u64 && report.mail_deleted == 1u64
+        assert st.get_durable_step("gone", 1i64)? == .None && st.pending_workflow_mail("gone", "note:merge_back")?.is_empty()
+        for id in ["live", "task", "sub"] {
+            assert st.get_durable_step(id, 1i64)?.is_some() && st.pending_workflow_mail(id, "note:merge_back")?.len() == 1u64
+        }
+        assert st.pending_workflow_mail("soon", "note:awaited")?.len() == 1u64
+
+        let _ = st.prune_with_config(StorageConfig.for_profile("minimal"), now + 2i64 * day)?
+        assert count_of(mut st, "durable_steps WHERE workflow_id NOT IN ('live', 'task', 'sub')")? == 0i64
+        assert count_of(mut st, "workflow_mail WHERE workflow_id NOT IN ('live', 'task', 'sub')")? == 0i64
+    }
+}
+
+test "prune_with_config keeps an expired blob that an item, an event or a queued message has attached" {
+    provide { std.sys.Host } {
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+        let day = 86_400_000i64
+        let now = 1000i64 * day
+        let ids: Vec<str> = []
+        for name in ["item", "event", "queued", "damaged", "loose-1", "loose-2"] {
+            ids.push(st.put_blob("text/plain", name, std.bytes.of_str(name), 1i64)?.id.clone())
+        }
+        let _ = st.append_turn_item(TurnItemRow { id: "i", thread_id: "t", turn_id: "a", kind: "user", attachment_ids_json: "[\"other\", \"${ids[0]}\"]", created_at: 1i64 })?
+        let _ = st.append_turn_item(TurnItemRow { id: "d", thread_id: "t", turn_id: "a", kind: "user", attachment_ids_json: "[\"${ids[3]}\"", created_at: 1i64 })?
+        // Text that names a blob is no reference to it.
+        let _ = st.append_turn_item(TurnItemRow { id: "n", thread_id: "t", turn_id: "a", kind: "user", content: "\"${ids[4]}\"", created_at: 1i64 })?
+        let _ = st.db.exec("INSERT INTO session_events (id, thread_id, author, text, created_at, attachment_ids_json) VALUES ('e', 't', 'user', 'hi', 1, '[\"${ids[1]}\"]')")?
+        let _ = st.enqueue_message(QueuedMessageRow { id: "q", thread_id: "t", position: 0i64, content: "next", attachments_json: "[\"${ids[2]}\"]" })?
+
+        let report = st.prune_with_config(StorageConfig.for_profile("balanced"), now)?
+        assert report.blobs_deleted == 2u64
+        for i in 0u64..ids.len() {
+            assert st.get_blob(ids[i])?.is_some() == (i < 4u64)
+        }
+    }
+}

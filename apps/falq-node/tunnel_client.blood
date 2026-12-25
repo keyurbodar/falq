@@ -26,6 +26,8 @@ priv const SIGNAL_PROBE: i32 = 0i32
 /// Receive wait while a PTY or RPC may produce something to send, bounding its latency.
 priv const BUSY_WAIT_NS: u64 = 8000000u64
 priv const IDLE_WAIT_NS: u64 = 250000000u64
+/// How often a wait for the next redial looks whether the node is shutting down.
+priv const STOP_CHECK_NS: u64 = 100000000u64
 priv const SEND_TIMEOUT_NS: u64 = 10000000000u64
 priv const PING_EVERY_NS: u64 = 15000000000u64
 priv const PEER_SILENCE_NS: u64 = 45000000000u64
@@ -691,6 +693,12 @@ priv fn NodeSession.run(
     "stopped"
 }
 
+/// The operator names the primary with `--connect`, so a private address (LAN, VPC, Tailscale) is as good as a public one.
+/// [[tunnel_url]] has already decided whether cleartext is allowed.
+priv fn dial_config(target: std.url.Url) -> http.WsDialConfig {
+    http.WsDialConfig { allow_insecure: target.scheme == "ws", allow_private_ips: true }
+}
+
 /// Dials once and serves until the connection ends. Returns why it ended.
 priv fn serve_connection(
     cfg: ConnectConfig,
@@ -701,12 +709,11 @@ priv fn serve_connection(
 ) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup, pty.PtySys, std.os.Libc } {
     let parsed: Result<std.url.Url, std.Malformed> = try std.url.parse(cfg.url)
     let .Ok(target) = parsed else { return "tunnel URL is not valid" }
-    let cleartext = target.scheme == "ws"
     let dialed: Result<http.WsConn, http.WsConnError> = try http.WsConn.connect(
         cfg.url,
         [("Authorization", "Bearer ${cfg.token}"), ("X-Falq-Machine", cfg.machine_id.clone())],
         .None,
-        http.WsDialConfig { allow_insecure: cleartext, allow_private_ips: cleartext },
+        dial_config(target),
     )
     let conn = match move dialed {
         .Ok(c) => c
@@ -747,6 +754,16 @@ priv fn next_delay(mut backoff: schedule.Driver, now: u64) -> u64 needs { std.sy
     }
 }
 
+/// Sleeps for `delay_ns`, but only until `stop` is set, which it notices within [[STOP_CHECK_NS]].
+priv fn sleep_unless_stopped(delay_ns: u64, stop: std.sync.Shared<std.sync.Atomic<bool>>) needs { std.sys.Clock } {
+    let left = delay_ns
+    while left > 0u64 && !is_set(stop) {
+        let slice = std.num.min<u64>(left, STOP_CHECK_NS)
+        std.sys.Clock.sleep(std.time.Duration { ns: slice.to_i64() })
+        left -= slice
+    }
+}
+
 priv fn redial_loop(
     cfg: ConnectConfig,
     mut backoff: schedule.Driver,
@@ -768,7 +785,7 @@ priv fn redial_loop(
         }
         let delay = next_delay(mut backoff, now)
         std.sys.Stdio.eprintln("falq-node: tunnel down (${why}); retrying in ${delay / 1000000u64} ms")
-        std.sys.Clock.sleep(std.time.Duration { ns: delay.to_i64() })
+        sleep_unless_stopped(delay, stop)
     }
 }
 

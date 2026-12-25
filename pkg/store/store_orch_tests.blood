@@ -414,3 +414,56 @@ test "fork_thread copies turn_items up to forked_from_turn_id and delete_thread 
         assert val_int(st.db.query("SELECT COUNT(*) FROM usage_events WHERE thread_id = 'src'")?.rows[0].vals[0]) == 1i64
     }
 }
+
+test "delete_thread leaves no row of the thread or its turns behind, and touches no other thread" {
+    provide { std.sys.Host } {
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+        for id in ["gone", "kept"] {
+            let turn_id = "turn-${id}"
+            st.upsert_thread(thread_at(id, 1i64))?
+            assert st.insert_durable_turn(turn(turn_id, id, "op"))?
+            st.save_durable_step(turn_id, 1i64, "s", "{}", "", 1i64)?
+            st.send_workflow_mail(turn_id, "k", "1", 1i64)?
+            st.send_workflow_mail(id, "note:merge_back", "1", 1i64)?
+            st.replace_todos(id, [TodoRow { thread_id: id.clone(), id: "todo", content: "c", status: "pending", priority: "medium" }], 1i64)?
+            st.save_checkpoint(CheckpointRow { id: "cp-${id}", thread_id: id.clone(), turn_id: turn_id, path: "/a", before_content: "x", created_at: 1i64 })?
+            st.save_compaction(ThreadCompaction { id: "cmp-${id}", thread_id: id.clone(), through_seq: 1i64, summary_text: "s", created_at: 1i64 })?
+            st.upsert_memory_vector(VectorRecord { id: "vec-${id}", thread_id: id.clone(), content: "c", vector: [1.0f32], created_at: 1i64 })?
+            assert st.set_entity_mark(EntityMark { entity_kind: "thread", entity_id: id.clone(), ext_id: "x", key: "k", value_json: "1", updated_at_ms: 1i64 })?
+        }
+        assert st.set_entity_mark(EntityMark { entity_kind: "file", entity_id: "gone", ext_id: "x", key: "k", value_json: "1", updated_at_ms: 1i64 })?
+        st.delete_thread("gone")?
+
+        for (table, left) in [("durable_turns", 1i64), ("durable_steps", 1i64), ("workflow_mail", 2i64), ("thread_todos", 1i64), ("file_checkpoints", 1i64), ("thread_compactions", 1i64), ("memory_vectors", 1i64), ("entity_marks", 2i64)] {
+            assert query_single_int(mut st.db, "SELECT COUNT(*) FROM ${table}")? == left
+        }
+        assert st.list_entity_marks("thread", "gone")?.is_empty() && st.list_entity_marks("file", "gone")?.len() == 1u64
+        assert st.get_durable_step("turn-kept", 1i64)?.is_some() && st.list_todos("kept")?.len() == 1u64
+    }
+}
+
+test "fork_thread keeps attachments of events and stops turn items at up_to_event_seq" {
+    provide { std.sys.Host } {
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+        st.upsert_thread(thread_at("src", 1i64))?
+        // The second prompt was queued while the first turn ran, so it is older than the first answer.
+        for (id, at) in [("a:u", 10i64), ("a:a", 30i64), ("b:u", 20i64), ("b:a", 50i64)] {
+            st.append_event(EventRow { id: id.clone(), thread_id: "src", author: "user", text: id.clone(), created_at: at })?
+        }
+        let _ = st.db.exec("UPDATE session_events SET attachment_ids_json = '[\"blob\"]' WHERE id = 'a:u'")?
+        for (turn_id, kind, at) in [("a", "user", 10i64), ("a", "assistant", 30i64), ("b", "user", 20i64), ("b", "assistant", 50i64)] {
+            let _ = st.append_turn_item(TurnItemRow { id: "${turn_id}:${kind}", thread_id: "src", turn_id: turn_id.clone(), kind: kind.clone(), content: "${turn_id}-${kind}", created_at: at })?
+        }
+        let seqs: Vec<i64> = [val_int(r.vals[0]) for r in st.db.query("SELECT seq FROM session_events ORDER BY seq")?.rows]
+
+        for (upto, want) in [(seqs[0], "a-user"), (seqs[1], "a-user a-assistant"), (seqs[2], "a-user a-assistant b-user"), (seqs[3], "a-user a-assistant b-user b-assistant"), (0i64, "a-user a-assistant b-user b-assistant")] {
+            assert st.fork_thread(ForkThreadInput { source_id: "src", new_id: "f${upto}", up_to_event_seq: upto, now_ms: 60i64 })?.is_some()
+            assert std.text.join([i.content.clone() for i in st.list_turn_items("f${upto}")?], " ") == want
+            let first = st.db.query("SELECT attachment_ids_json FROM session_events WHERE thread_id = 'f${upto}' ORDER BY seq LIMIT 1")?
+            assert val_text(first.rows[0].vals[0]) == "[\"blob\"]"
+        }
+        assert st.blob_reference_count("blob")? == 6i64
+    }
+}

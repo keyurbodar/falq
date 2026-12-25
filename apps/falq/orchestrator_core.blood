@@ -25,6 +25,9 @@ priv struct SubagentStartedWire {
     pub task_id: str
     pub parent_thread_id: str
     pub prompt: str
+    pub harness: str
+    pub model: str
+    pub title: str
 }
 
 /// What a task does now, in a word or two.
@@ -42,6 +45,24 @@ priv struct SubagentFinishedWire {
     pub status: str
     pub result_text: str
     pub error: str
+    pub harness: str
+    pub model: str
+    pub title: str
+}
+
+/// What clients show of a task besides its state.
+priv struct TaskLabel {
+    pub harness: str = ""
+    pub model: str = ""
+    pub title: str = ""
+}
+
+/// Of the thread of a task, which keeps its title, else of its record.
+priv fn task_label(fx: FalqRuntime, task_id: str) -> TaskLabel needs { std.sys.Fs, std.sys.Clock } {
+    if load_thread(fx, task_id) is .Some(t) {
+        return TaskLabel { harness: if t.harness.is_empty() { "adk" } else { t.harness.clone() }, model: t.model.clone(), title: t.title.clone() }
+    }
+    if load_subagent(fx, task_id) is .Some(row) { TaskLabel { harness: row.harness.clone(), model: row.model.clone() } } else { TaskLabel {} }
 }
 
 // ---- notes on a turn ----
@@ -493,6 +514,71 @@ priv fn release_task_slot(fx: FalqRuntime, task_id: str) {
     std.sync.Shared.with_mutex<agent.SubagentHubState, ()>(fx.subagents) { mut st => st.withdraw(task_id) }
 }
 
+/// Refuses a harness and model that a task could not run on, before anything is made for it. Harnesses of another machine
+/// cannot be looked for from here.
+pub fn validate_runnable_target(fx: FalqRuntime, harness: str, model: str, is_remote: bool = false) needs { std.sys.Fs } fails { agent.ToolError } {
+    let cfg = fx.current_config()
+    if !harness.is_empty() && harness != "adk" {
+        if !is_remote { require_installed(fx, cfg, harness)? }
+        if !offers_model(fx, cfg, harness, model) {
+            fail agent.ToolError { tool: "delegate_task", message: "model '${model}' is not available on harness '${harness}'" }
+        }
+        return
+    }
+    // A runtime without a home directory is one of a test, whose model answers without any provider.
+    if fx.home_dir.is_empty() {
+        return
+    }
+    // As a call is routed: to a gateway that has the model, or for a bare name to the default provider.
+    let direct = cfg.resolve_endpoint(route_model(cfg, model))
+    let .Some(ep) = (if direct is .Some(_) { direct } else { cfg.resolve_endpoint(route_model(cfg, "")) }) else {
+        fail agent.ToolError { tool: "delegate_task", message: "no configured provider serves model '${model}'; choose an installed harness or configure a provider" }
+    }
+    if !is_credentialed(ep) {
+        fail agent.ToolError { tool: "delegate_task", message: "provider '${ep.provider}' is missing an API key; choose an installed harness or configure an API key" }
+    }
+}
+
+priv fn is_other_machine(machine_id: str) -> bool { !machine_id.is_empty() && machine_id != "local" && machine_id != WORKTREE_MACHINE }
+
+priv fn require_installed(fx: FalqRuntime, cfg: store.Config, harness: str) needs { std.sys.Fs } fails { agent.ToolError } {
+    let found = installed_harnesses(fx)
+    if cfg.resolve_harness(harness) is .Some(_) && found.any({ h => h.id == harness && h.installed }) {
+        return
+    }
+    let names = [h.id.clone() for h in found if h.installed]
+    let what = if cfg.resolve_harness(harness) is .None { "is not configured" } else { "is not installed" }
+    fail agent.ToolError { tool: "delegate_task", message: "harness '${harness}' ${what}; installed harnesses: ${std.text.join(names, ", ")}" }
+}
+
+/// Names the Claude CLI takes for whichever model is current, which its catalog lists under the full id only.
+priv const CLAUDE_ALIASES: [str; 5] = ["default", "opus", "sonnet", "haiku", "opusplan"]
+
+/// Whether `harness` has `model`, by its catalog id or its own name for it. One whose models are not known yet, and an
+/// empty `model`, are left to the harness.
+priv fn offers_model(fx: FalqRuntime, cfg: store.Config, harness: str, model: str) -> bool {
+    if model.is_empty() {
+        return true
+    }
+    let known = std.sync.Shared.with_mutex<ModelCatalogCache, Vec<str>>(fx.model_cache) { mut mc =>
+        if mc.catalog.harness_models.get_view(harness) is .Some(all) { [m.id.clone() for m in all.view_of()] } else { [] }
+    }
+    let bare = model.strip_prefix("${harness}/") ?? model.clone()
+    if known.is_empty() || known.any({ id => id == model || (id.strip_prefix("${harness}/") ?? id.clone()) == bare }) {
+        return true
+    }
+    cfg.resolve_harness(harness) is .Some(h) && h.driver.starts_with("claude") && CLAUDE_ALIASES[..].any({ a => a == bare })
+}
+
+/// Whether calls to `ep` can be let in: with a key, or by a server on this machine or a private network, which often asks
+/// for none.
+priv fn is_credentialed(ep: store.ResolvedEndpoint) -> bool {
+    if !ep.api_key.is_empty() || ep.provider == "ollama" || has_auth_header(ep) {
+        return true
+    }
+    (try std.url.parse(ep.base_url)) is .Ok(u) && agent.is_private_web_host(u.host)
+}
+
 /// Starts a subagent on the worker pool and returns at once. Repeating the same delegation returns the existing
 /// task, so a replayed tool call does not start a second one. No mode in `extra` or `interaction_mode` can loosen what
 /// `origin` allows.
@@ -537,6 +623,7 @@ pub fn start_subagent(
     options.cohort_id = inp.cohort_id.clone()
     options.completion_wake = inp.completion_wake.clone()
     require_enforceable(fx, "delegate_task", harness, options)?
+    validate_runnable_target(fx, harness, model, is_other_machine(inp.machine_id))?
     let record = claim_task_slot(fx, inp)?
     if create_task_rows(fx, inp, options, extra) is .Err(why) {
         release_task_slot(fx, inp.task_id)
@@ -545,8 +632,9 @@ pub fn start_subagent(
     let job = agent.TurnJob { turn_id: op_id.clone(), thread_id: inp.task_id.clone(), op_id: op_id.clone(), prompt: inp.prompt.clone(), options: options }
     announce_task(fx, inp)
     if launch_task(fx, job, extra) is .Some(why) {
+        let label = task_label(fx, inp.task_id)
         let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => (try s.delete_thread(inp.task_id)).is_ok() }
-        announce_task_end(fx, inp.task_id, inp.parent_thread_id, "failed", ThreadReply { turn_id: op_id, phase: "failed", error: why.clone() })
+        announce_task_end(fx, inp.task_id, inp.parent_thread_id, "failed", ThreadReply { turn_id: op_id, phase: "failed", error: why.clone() }, label)
         agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "thread_removed", std.json.encode(ThreadRemovedEvent { thread_id: inp.task_id.clone() }))
         fail agent.ToolError { tool: "delegate_task", message: why }
     }
@@ -556,17 +644,21 @@ pub fn start_subagent(
 /// Tells every client of a task that is about to run, and of its thread.
 priv fn announce_task(fx: FalqRuntime, inp: agent.DelegateInput) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     if load_thread(fx, inp.task_id) is .Some(t) { publish_thread_row(fx.hub, t) }
-    let frame = std.json.encode(SubagentStartedWire { task_id: inp.task_id.clone(), parent_thread_id: inp.parent_thread_id.clone(), prompt: inp.prompt.clone() })
+    let label = task_label(fx, inp.task_id)
+    let frame = std.json.encode(SubagentStartedWire { task_id: inp.task_id.clone(), parent_thread_id: inp.parent_thread_id.clone(), prompt: inp.prompt.clone(), harness: label.harness.clone(), model: label.model.clone(), title: label.title.clone() })
     publish_thread_event(fx, inp.parent_thread_id, "subagent_started", redact_json(fx, frame))
 }
 
-priv fn announce_task_end(fx: FalqRuntime, task_id: str, parent: str, status: str, end: ThreadReply) needs { std.sys.Clock, http.SseHub, agent.LiveFanout } {
+priv fn announce_task_end(fx: FalqRuntime, task_id: str, parent: str, status: str, end: ThreadReply, label: TaskLabel) needs { std.sys.Clock, http.SseHub, agent.LiveFanout } {
     publish_thread_event(fx, parent, "subagent_finished", std.json.encode(SubagentFinishedWire {
         task_id: task_id.clone(),
         parent_thread_id: parent.clone(),
         status: status.clone(),
         result_text: end.text.clone(),
         error: end.error.clone(),
+        harness: label.harness.clone(),
+        model: label.model.clone(),
+        title: redact(fx, label.title),
     }))
 }
 
@@ -633,6 +725,7 @@ priv fn resume_subagent(fx: FalqRuntime, job: agent.TurnJob, row: store.Subagent
     options.cohort_id = wanted.cohort_id.clone()
     options.completion_wake = wanted.completion_wake.clone()
     require_enforceable(fx, "delegate_task", options.harness, options)?
+    validate_runnable_target(fx, options.harness, options.model, is_other_machine(options.machine_id))?
     let inp = agent.DelegateInput { task_id: task_id.clone(), parent_thread_id: job.thread_id.clone(), machine_id: row.machine_id.clone(), prompt: prompt.clone(), cohort_id: wanted.cohort_id.clone(), completion_wake: wanted.completion_wake.clone() }
     let _ = claim_task_slot(fx, inp)?
     let next = store.SubagentRow { created_at: row.created_at, worktree_path: row.worktree_path.clone(), worktree_branch: row.worktree_branch.clone(), ..task_row(inp, options, row.root_thread_id, wall_ms()) }
@@ -643,7 +736,7 @@ priv fn resume_subagent(fx: FalqRuntime, job: agent.TurnJob, row: store.Subagent
     if refused is .Some(why) {
         if !saved { release_task_slot(fx, task_id) }
         let _ = save_task(fx, row)
-        if saved { announce_task_end(fx, task_id, job.thread_id, "failed", ThreadReply { turn_id: "", phase: "failed", error: why.clone() }) }
+        if saved { announce_task_end(fx, task_id, job.thread_id, "failed", ThreadReply { turn_id: "", phase: "failed", error: why.clone() }, task_label(fx, task_id)) }
         fail agent.ToolError { tool: "delegate_task", message: why }
     }
     next
@@ -752,7 +845,7 @@ priv fn settle_subagent(fx: FalqRuntime, job: agent.TurnJob, end: ThreadReply) n
         (fresh, ready)
     }
     notify_waits(fx, task_wait_key(job.thread_id))
-    if fresh { announce_task_end(fx, job.thread_id, job.options.parent_thread_id, status, end) }
+    if fresh { announce_task_end(fx, job.thread_id, job.options.parent_thread_id, status, end, task_label(fx, job.thread_id)) }
     deliver_results(fx, job.options.parent_thread_id, ready)
 }
 
@@ -887,10 +980,13 @@ priv fn task_job(row: store.SubagentRow) -> agent.TurnJob {
     }
 }
 
-/// Cancels a task and its turn, without those below it.
+/// Cancels a task and its turn, without those below it. The agent kept warm for its next turn goes too, with all it
+/// started: what is cancelled gets none.
 priv fn cancel_task(fx: FalqRuntime, task_id: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
     let _ = std.sync.Shared.with_mutex<agent.SubagentHubState, bool>(fx.subagents) { mut st => st.cancel(task_id) }
-    if cancel_turns(fx, task_id, CHILD_GRACE_MS) {
+    let had_turn = cancel_turns(fx, task_id, CHILD_GRACE_MS)
+    let _ = end_children(fx, warm_holder(task_id), CHILD_GRACE_MS)
+    if had_turn {
         return
     }
     // No turn is left to settle it.

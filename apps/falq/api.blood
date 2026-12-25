@@ -899,6 +899,7 @@ pub layer FalqOpsApiLive(
     }
 
     fn open_terminal(body: TerminalOpenRequest) -> agent.TerminalInfo {
+        defer ring_terminals(cell)
         std.sync.Shared.with_mutex<agent.TerminalHubState, agent.TerminalInfo>(terms) { mut st =>
             st.open(body.id, body.cwd, body.rows, body.cols) ?? agent.TerminalInfo { id: body.id.clone(), cwd: body.cwd.clone(), rows: body.rows, cols: body.cols }
         }
@@ -913,6 +914,7 @@ pub layer FalqOpsApiLive(
                 agent.ToolError { tool: _, message } => TerminalScreenReply { found: false, error: message }
             }
         })
+        ring_terminals(cell)
         if typed.found { settled_screen(terms, id, body.timeout_ms) } else { typed }
     }
 

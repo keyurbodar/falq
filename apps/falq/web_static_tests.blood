@@ -370,7 +370,7 @@ test "large text replies are gzipped for clients that take it, from the reactor 
                 assert !srv.call(http.TestReq.get(path).bearer(EDGE_KEY).header("Accept-Encoding", "gzip")).has_header("Content-Encoding")
             }
         }
-        provide { BigWorker, FinishedWorkerReplies([DEV_ORIGIN]), ViaWorker } {
+        provide { BigWorker, FinishedWorkerReplies([DEV_ORIGIN], ""), ViaWorker } {
             let res = http.TestServer.new()?.call(get.header("Accept-Encoding", "gzip").header("Origin", DEV_ORIGIN))
             assert header_of(res, "Content-Encoding") == "gzip" && header_of(res, "Access-Control-Allow-Origin") == DEV_ORIGIN
             let body = std.text.from_utf8(std.compress.gzip.decompress(res.body.view_of(), 1_000_000u64)?)?

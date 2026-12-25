@@ -211,6 +211,8 @@ test "node tunnel: scoped JWT upgrade, multiplexed tool RPC, remote terminal str
         defer std.sync.Shared.release_mutex<agent.EventHubState>(move hub)
         let ledger = std.sync.Shared.new_mutex<UpgradeLedger>(UpgradeLedger.new()?)
         defer std.sync.Shared.release_mutex<UpgradeLedger>(move ledger)
+        let wake = new_terminal_wake()
+        defer release_terminal_wake(move wake)
         let lane = std.sync.Channel.new<UpgradedConn>(8u64)
         defer close_lane(move lane)
         let stop = std.sync.Shared.new_atomic<bool>(false)
@@ -225,7 +227,7 @@ test "node tunnel: scoped JWT upgrade, multiplexed tool RPC, remote terminal str
 
         let report = provide { TunnelNodeLive(registry, terms) } {
             scope {
-                let t_workers = fork { run_socket_workers(lane, ledger, registry, terms, shared, hub) }
+                let t_workers = fork { run_socket_workers(lane, ledger, registry, terms, shared, hub, wake) }
                 let t_node = fork { fake_node(port, node_token, stop) }
                 let t_client = fork { drive_tunnel(port, node_token, user_token, registry, shared, stop, handle) }
                 let served = run_server(move server, lane, ledger, shared)
@@ -483,13 +485,15 @@ test "local terminal socket: input, resize, signal, and an immediate screen for 
         defer std.sync.Shared.release_mutex<agent.EventHubState>(move hub)
         let ledger = std.sync.Shared.new_mutex<UpgradeLedger>(UpgradeLedger.new()?)
         defer std.sync.Shared.release_mutex<UpgradeLedger>(move ledger)
+        let wake = new_terminal_wake()
+        defer release_terminal_wake(move wake)
         let lane = std.sync.Channel.new<UpgradedConn>(8u64)
         defer close_lane(move lane)
         let (server, handle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 200u64 })?
         defer http.ServerHandle.release(move handle)
         let port = server.port()
         let report = scope {
-            let t_workers = fork { run_socket_workers(lane, ledger, registry, terms, shared, hub) }
+            let t_workers = fork { run_socket_workers(lane, ledger, registry, terms, shared, hub, wake) }
             let t_client = fork { drive_local_terminal(port, handle) }
             let served = run_server(move server, lane, ledger, shared)
             stop_sockets(lane, registry, terms)

@@ -12,8 +12,38 @@ pub const MAX_WS_SESSIONS: u64 = 64u64
 priv const UPGRADE_HANDOVER_NS: u64 = 30000000000u64
 priv const TERMINAL_IDLE_NS: u64 = 60000000000u64
 /// How often PTYs are drained while a terminal is open, bounding output latency.
-priv const TERMINAL_PUMP_NS: u64 = 8000000u64
-priv const TERMINAL_PUMP_IDLE_NS: u64 = 50000000u64
+priv const TERMINAL_PUMP_NS: u64 = 2_000_000u64
+/// Without a terminal; [[wake_terminals]] cuts it short.
+priv const TERMINAL_PUMP_IDLE_NS: u64 = 50_000_000u64
+/// Right after a terminal opened or got input its shell answers within microseconds, so the next
+/// [[TERMINAL_EAGER_ROUNDS]] looks come this close together.
+priv const TERMINAL_EAGER_NS: u64 = 250_000u64
+priv const TERMINAL_EAGER_ROUNDS: u64 = 8u64
+
+/// What [[wake_terminals]] rings. It holds one ring, which stands for all until the pump hears it.
+pub fn new_terminal_wake() -> std.sync.Shared<std.sync.Channel<bool>> {
+    std.sync.Shared.new<std.sync.Channel<bool>>(std.sync.Channel.new<bool>(1u64))
+}
+
+pub fn release_terminal_wake(move wake: std.sync.Shared<std.sync.Channel<bool>>) {
+    std.sync.Shared.release_with<std.sync.Channel<bool>>(move wake) { move ch => std.sync.Channel.release<bool>(move ch) }
+}
+
+/// Has the terminal pump look at once: a terminal opened or got input.
+priv fn wake_terminals(wake: std.sync.Shared<std.sync.Channel<bool>>) {
+    // Refused when it rings already, which does as well.
+    std.sync.Shared.with<std.sync.Channel<bool>, ()>(wake) { ch => let _ = ch.try_send(true) }
+}
+
+/// [[wake_terminals]] of the runtime in `cell`.
+priv fn ring_terminals(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>) {
+    std.sync.Shared.with_mutex<FalqRuntime, ()>(cell) { mut fx => wake_terminals(fx.terminal_wake) }
+}
+
+/// Waits for `nap_ns` or a ring, and says whether it rang.
+priv fn await_terminal_wake(wake: std.sync.Shared<std.sync.Channel<bool>>, nap_ns: u64) -> bool {
+    std.sync.Shared.with<std.sync.Channel<bool>, bool>(wake) { ch => ch.recv_timeout(nap_ns).is_ok() }
+}
 
 @derive(Eq, Show)
 pub enum UpgradeTarget {
@@ -173,7 +203,7 @@ pub layer FalqGateway(
             return .Reply(http.Response.error_json(429u16, "rate_limited", "too many requests"))
         }
         let allowed_origins: Vec<str> = if req.route_id == ROUTE_TERMINAL_WS { limiter.cors_origins } else { [] }
-        if is_cross_origin(req, allowed_origins) {
+        if is_cross_origin(req, allowed_origins, limiter.server_domain) {
             return .Reply(cross_origin_refusal())
         }
         let target: UpgradeTarget = if req.route_id == ROUTE_TUNNEL_WS {
@@ -197,7 +227,7 @@ pub layer FalqGateway(
             terminal_target(req)
         }
         let protocol = if req.route_id == ROUTE_TERMINAL_WS { terminal_protocol(req) } else { "" }
-        let head = match ws_upgrade_head(req, protocol, limiter.cors_origins) {
+        let head = match ws_upgrade_head(req, protocol, limiter.cors_origins, limiter.server_domain) {
             .Ok(h) => h
             .Err(refusal) => return .Reply(refusal)
         }
@@ -370,6 +400,7 @@ pub fn serve_terminal(
     machine_id: str,
     open: realtime.TunnelPtyOpen,
     terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
+    wake: std.sync.Shared<std.sync.Channel<bool>>,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, pty.PtySys, std.os.Libc, agent.NodeTunnel } {
     let (fd, buffered) = conn.into_fd()
     defer std.sys.Net.close_quiet(move fd)
@@ -380,6 +411,7 @@ pub fn serve_terminal(
         ws_send_close(fd, write_lock, 1011u16, "terminal unavailable")
         return
     }
+    wake_terminals(wake)
     let feed = agent.new_term_feed()
     defer std.sync.Channel.release<agent.TermFeed>(move feed)
     let sink = feed.sink()
@@ -402,7 +434,10 @@ pub fn serve_terminal(
                 .Err(why) => .Err(why)
             }
             match outcome {
-                .Ok(_) => true
+                .Ok(_) => {
+                    wake_terminals(wake)
+                    true
+                }
                 .Err(why) => send_json(fd, write_lock, std.json.encode(TerminalNotice { r#type: "error", message: why }))
             }
         })
@@ -417,16 +452,18 @@ priv fn pump_terminals(
     terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
     lane: std.sync.Channel<UpgradedConn>,
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
+    wake: std.sync.Shared<std.sync.Channel<bool>>,
 ) needs { std.sys.Clock, pty.PtySys, std.os.Libc, http.SseHub, agent.LiveFanout } {
     let known: Map<str, bool> = Map.new()
+    let eager: u64 = 0u64
     while !lane.is_closed() {
         let now = std.sync.Shared.with_mutex<agent.TerminalHubState, Vec<(str, bool)>>(terms, { mut st =>
             let _ = st.pump()
             [(e.id.clone(), e.backend is .Exited) for e in st.sessions.values_view()]
         })
         for (id, change) in terminal_changes(mut known, now) { announce_terminal(hub, id, change) }
-        let nap = if now.is_empty() { TERMINAL_PUMP_IDLE_NS } else { TERMINAL_PUMP_NS }
-        std.sys.Clock.sleep(std.time.Duration { ns: nap.to_i64() })
+        let nap = if now.is_empty() { TERMINAL_PUMP_IDLE_NS } else if eager > 0u64 { TERMINAL_EAGER_NS } else { TERMINAL_PUMP_NS }
+        eager = if await_terminal_wake(wake, nap) { TERMINAL_EAGER_ROUNDS } else { eager.saturating_sub(1u64) }
     }
 }
 
@@ -457,6 +494,7 @@ priv fn serve_lane(
     terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
     db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
+    wake: std.sync.Shared<std.sync.Channel<bool>>,
 ) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, pty.PtySys, std.os.Libc, http.SseHub, agent.LiveFanout, agent.NodeTunnel } {
     loop {
         let next: Result<UpgradedConn, std.sync.ChannelClosed> = try lane.recv()
@@ -466,7 +504,7 @@ priv fn serve_lane(
                 let UpgradedConn { target, conn } = move item
                 match target {
                     .NodeTunnel { machine_id } => serve_node_tunnel(move conn, machine_id, registry, terms, db_ref, hub)
-                    .Terminal { id, machine_id, open } => serve_terminal(move conn, id, machine_id, open, terms)
+                    .Terminal { id, machine_id, open } => serve_terminal(move conn, id, machine_id, open, terms, wake)
                 }
                 std.sync.Shared.with_mutex<UpgradeLedger, ()>(ledger, { mut l => l.live -= 1u64 })
             }
@@ -474,7 +512,7 @@ priv fn serve_lane(
     }
 }
 
-/// Serves upgraded sockets and terminal output until `lane` is closed.
+/// Serves upgraded sockets and terminal output until `lane` is closed. `wake` is what [[wake_terminals]] rings.
 pub fn run_socket_workers(
     lane: std.sync.Channel<UpgradedConn>,
     ledger: std.sync.Shared<std.sync.Mutex<UpgradeLedger>>,
@@ -482,13 +520,14 @@ pub fn run_socket_workers(
     terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
     db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
+    wake: std.sync.Shared<std.sync.Channel<bool>>,
 ) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, pty.PtySys, std.os.Libc, http.SseHub, agent.LiveFanout, agent.NodeTunnel } {
     scope {
         let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
         for _ in 0u64..MAX_WS_SESSIONS {
-            workers.push(fork { serve_lane(lane, ledger, registry, terms, db_ref, hub) })
+            workers.push(fork { serve_lane(lane, ledger, registry, terms, db_ref, hub, wake) })
         }
-        pump_terminals(terms, lane, hub)
+        pump_terminals(terms, lane, hub, wake)
         for w in move workers {
             std.tasks.Task.join_ok(move w)
         }

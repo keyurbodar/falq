@@ -135,9 +135,11 @@ pub struct ClientLimiter {
     priv proxies: std.sync.Shared<TrustedProxies>
     /// Origins besides the server's own whose pages may call the API and open `/ws`; see [[CorsOrigins]].
     pub cors_origins: Vec<str> = []
+    /// The public host name of the server, whose pages are its own; empty when it has none.
+    pub server_domain: str = ""
 }
 
-pub fn ClientLimiter.new(per_second: u64, burst: u64, trusted_proxies: str = "", cors_origins: Vec<str> = []) -> ClientLimiter fails { std.sys.IoError } {
+pub fn ClientLimiter.new(per_second: u64, burst: u64, trusted_proxies: str = "", cors_origins: Vec<str> = [], server_domain: str = "") -> ClientLimiter fails { std.sys.IoError } {
     let rate = match move (try store.new_sharded_api_limiter(per_second, burst, MAX_LIMITED_CLIENTS)) {
         .Ok(made) => move made
         .Err(_) => fail std.sys.IoError { kind: .Invalid, path: "rate limit" }
@@ -146,8 +148,12 @@ pub fn ClientLimiter.new(per_second: u64, burst: u64, trusted_proxies: str = "",
         rate: std.sync.Shared.new<ratelimit.ShardedKeyedLimiter<str>>(move rate),
         proxies: std.sync.Shared.new<TrustedProxies>(TrustedProxies.parse(trusted_proxies)),
         cors_origins: cors_origins.clone(),
+        server_domain: server_domain.clone(),
     }
 }
+
+/// See [[readable_origins]].
+priv fn ClientLimiter.readable(l: ClientLimiter, req: http.Request) -> Vec<str> { readable_origins(req, l.cors_origins, l.server_domain) }
 
 pub fn ClientLimiter.close(move l: ClientLimiter) {
     let ClientLimiter { rate, proxies, .. } = move l
@@ -277,14 +283,38 @@ priv fn request_cookie(req: http.Request, name: str) -> Option<str> {
     .None
 }
 
+/// Whether `origin` is a page served from `host`, over TLS or not.
+priv fn is_origin_of(origin: str, host: str) -> bool {
+    !host.is_empty() && (origin == "https://${host}" || origin == "http://${host}")
+}
+
+/// The host a reverse proxy was asked for, which is the first of `X-Forwarded-Host`. No page of another site can claim one:
+/// browsers send none on a WebSocket, and ask first before they let a script add a header that [[cors_config]] does not
+/// name.
+priv fn forwarded_host(req: http.Request) -> str {
+    let raw = req.header("X-Forwarded-Host") ?? return ""
+    std.text.split(raw, ",")[0].trim().clone()
+}
+
+/// Whether `origin` is this server itself, by the name the request came to, by `server_domain`, or by the name its reverse
+/// proxy was asked for.
+priv fn is_own_origin(req: http.Request, origin: str, server_domain: str) -> bool {
+    is_origin_of(origin, req.header("Host") ?? "") || is_origin_of(origin, server_domain) || is_origin_of(origin, forwarded_host(req))
+}
+
 /// Whether a page from another site is asking. Browsers let any page open a WebSocket to localhost, and send
 /// its origin along; clients that are not browsers send none. Every WebSocket route refuses these, whatever
-/// credentials they carry. A page from one of `allowed` is not from another site.
-pub fn is_cross_origin(req: http.Request, allowed: Vec<str> = []) -> bool {
+/// credentials they carry. A page from one of `allowed`, or of this server under any of its names, is not from another site.
+pub fn is_cross_origin(req: http.Request, allowed: Vec<str> = [], server_domain: str = "") -> bool {
     let origin = req.header("Origin") ?? return false
-    if allowed.contains(origin) { return false }
-    let host = req.header("Host") ?? ""
-    host.is_empty() || (origin != "http://${host}" && origin != "https://${host}")
+    !allowed.contains(origin) && !is_own_origin(req, origin, server_domain)
+}
+
+/// The origins whose pages may read the reply to `req`: the `allowed` ones, and its own when that is this server.
+priv fn readable_origins(req: http.Request, allowed: Vec<str>, server_domain: str) -> Vec<str> {
+    let out = allowed.clone()
+    if req.header("Origin") is .Some(origin) && !out.contains(origin) && is_own_origin(req, origin, server_domain) { out.push(origin) }
+    out
 }
 
 /// The web origins `FALQ_CORS_ORIGIN` names, whose pages may call the API from a browser.
@@ -407,10 +437,10 @@ priv fn finish_outcome(req: http.Request, move out: http.Outcome, origins: Vec<s
 }
 
 /// [[finish_reply]] for the replies of workers, which go straight to the socket and pass no exchange.
-pub layer FinishedWorkerReplies(cors_origins: Vec<str>): http.WorkerHandler needs { http.WorkerHandler } {
+pub layer FinishedWorkerReplies(cors_origins: Vec<str>, server_domain: str): http.WorkerHandler needs { http.WorkerHandler } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         let out = http.WorkerHandler.handle(meta, mut req, body)
-        finish_outcome(req, move out, cors_origins)
+        finish_outcome(req, move out, readable_origins(req, cors_origins, server_domain))
     }
 }
 
@@ -600,23 +630,23 @@ pub layer FalqExchange(
 
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
         // `handle` limits it, since a reply from here would close the connection its request is about to use.
-        if is_preflight(req, limiter.cors_origins) {
+        if is_preflight(req, limiter.readable(req)) {
             return .Proceed
         }
         // `handle` admits `/ws`, because it needs what the token proved. No body is read before it does.
         if req.route_id != ROUTE_WS && admit(req, access_key, jwt_secret, limiter, m) is .Err(res) {
-            return .Reply(finish_reply(req, res, limiter.cors_origins))
+            return .Reply(finish_reply(req, res, limiter.readable(req)))
         }
         http.Exchange.check_head(meta, req)
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
-        if is_preflight(req, limiter.cors_origins) && req.cors_preflight(cors_config(limiter.cors_origins)) is .Some(allowed) {
+        if is_preflight(req, limiter.readable(req)) && req.cors_preflight(cors_config(limiter.readable(req))) is .Some(allowed) {
             return .Reply(admit_anonymous(req, limiter, m) ?? allowed)
         }
         // `check_head` only sees matched routes.
         if req.match_status != 200u16 && admit(req, access_key, jwt_secret, limiter, m) is .Err(res) {
-            return .Reply(finish_reply(req, res, limiter.cors_origins))
+            return .Reply(finish_reply(req, res, limiter.readable(req)))
         }
         let out: http.Outcome = match req.route_id {
             ROUTE_THREAD_STREAM => live_stream(hub, meta.conn_id, req, agent.thread_topic(req.param(0u64) ?? ""), true)
@@ -625,7 +655,7 @@ pub layer FalqExchange(
             ROUTE_PROMETHEUS => .Reply(http.Response.text(200u16, m.registry.export_prometheus()).with_content_type(metrics.CONTENT_TYPE_PROMETHEUS))
             ROUTE_WS => match admit(req, access_key, jwt_secret, limiter, m) {
                 .Err(res) => .Reply(res)
-                .Ok(auth) => if is_cross_origin(req, limiter.cors_origins) {
+                .Ok(auth) => if is_cross_origin(req, limiter.cors_origins, limiter.server_domain) {
                     .Reply(cross_origin_refusal())
                 } else {
                     let outcome = ws_upgrade(req)
@@ -637,7 +667,7 @@ pub layer FalqExchange(
             }
             _ => http.Exchange.handle(meta, mut req, body)
         }
-        finish_outcome(req, move out, limiter.cors_origins)
+        finish_outcome(req, move out, limiter.readable(req))
     }
 
     fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
@@ -676,21 +706,21 @@ pub layer FalqSessionExchange(
     }
 
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
-        if is_preflight(req, limiter.cors_origins) {
+        if is_preflight(req, limiter.readable(req)) {
             return .Proceed
         }
         if req.route_id != ROUTE_WS && admit_with_session(req, access_key, jwt_secret, limiter, m, db) is .Err(res) {
-            return .Reply(finish_reply(req, res, limiter.cors_origins))
+            return .Reply(finish_reply(req, res, limiter.readable(req)))
         }
         http.Exchange.check_head(meta, req)
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
-        if is_preflight(req, limiter.cors_origins) && req.cors_preflight(cors_config(limiter.cors_origins)) is .Some(allowed) {
+        if is_preflight(req, limiter.readable(req)) && req.cors_preflight(cors_config(limiter.readable(req))) is .Some(allowed) {
             return .Reply(admit_anonymous(req, limiter, m) ?? allowed)
         }
         if req.match_status != 200u16 && admit_with_session(req, access_key, jwt_secret, limiter, m, db) is .Err(res) {
-            return .Reply(finish_reply(req, res, limiter.cors_origins))
+            return .Reply(finish_reply(req, res, limiter.readable(req)))
         }
         let out: http.Outcome = match req.route_id {
             ROUTE_THREAD_STREAM => live_stream(hub, meta.conn_id, req, agent.thread_topic(req.param(0u64) ?? ""), true)
@@ -699,7 +729,7 @@ pub layer FalqSessionExchange(
             ROUTE_PROMETHEUS => .Reply(http.Response.text(200u16, m.registry.export_prometheus()).with_content_type(metrics.CONTENT_TYPE_PROMETHEUS))
             ROUTE_WS => match admit_with_session(req, access_key, jwt_secret, limiter, m, db) {
                 .Err(res) => .Reply(res)
-                .Ok(auth) => if is_cross_origin(req, limiter.cors_origins) {
+                .Ok(auth) => if is_cross_origin(req, limiter.cors_origins, limiter.server_domain) {
                     .Reply(cross_origin_refusal())
                 } else {
                     let outcome = ws_upgrade(req)
@@ -711,7 +741,7 @@ pub layer FalqSessionExchange(
             }
             _ => http.Exchange.handle(meta, mut req, body)
         }
-        finish_outcome(req, move out, limiter.cors_origins)
+        finish_outcome(req, move out, limiter.readable(req))
     }
 
     fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {

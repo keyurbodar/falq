@@ -139,7 +139,7 @@ test "guest share lifecycle enforces public token auth, redaction, comment toggl
             // Owner lists shares + messages, then dismisses message
             let listed = srv.call(http.TestReq.get("/api/v1/threads/thr-share/guest-shares").bearer(EDGE_KEY)).json<GuestSharesListReply>()?
             assert listed.shares.len() == 1u64 && listed.messages.len() == 1u64
-            let dism = srv.call(ask_post("/api/v1/threads/thr-share/guest-messages/${posted.message.id}/dismiss", "{}"))
+            let dism = srv.call(ask_post("/api/v1/threads/thr-share/guest-share/messages/${posted.message.id}/dismiss", "{}"))
             assert dism.status == 200u16
 
             // Dismissed message no longer shows in guest view
@@ -217,5 +217,85 @@ test "conversation-only rewind and storage stats/reclaim routes work end to end"
             assert srv.call(http.TestReq.delete("/api/v1/threads/thr-rw/guest-share").bearer(EDGE_KEY)).status == 200u16
             assert srv.call(http.TestReq.get("/api/v1/guest/${sh.token}")).status == 410u16
         }
+    }
+}
+
+test "guests see only what was said, and a share limits its own comments, lifetime and expiry" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let f = EdgeFixture.open()?
+        defer { f.close() }
+        provide {
+            pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
+            agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
+            http.Client.Stub(http.ClientStubConfig {}),
+            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, f.cell),
+            FalqOpsApiLive(f.db, f.terms, f.subagents, f.cell),
+            FalqWebApiLive(f.db, f.hub, f.cell),
+            FalqCombinedApp, FalqEdge("env-1"), WsAcceptor.None, http.Exchange.FromApp,
+            FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m),
+        } {
+            let srv = http.TestServer.new()?
+            save_thread(f.db, "t", "/repo")?
+            let kinds = ["user", "tool_call", "tool_result", "thinking", "error", "approval", "handoff", "steer", "assistant"]
+            for i in 0u64..kinds.len() {
+                let row = store.TurnItemRow { id: "i${i}", thread_id: "t", turn_id: "t1", kind: kinds[i].clone(), content: "says ${kinds[i]}", created_at: i.to_i64() + 1i64 }
+                assert std.sync.Shared.with_mutex<store.Store, bool>(f.db) { mut s => (try s.append_turn_item(row)).is_ok() }
+            }
+            let path = "/api/v1/threads/t/guest-share"
+            let one = srv.call(ask_post(path, "{\"allow_comments\":true}")).json<GuestShareCreateReply>()?
+            let two = srv.call(ask_post(path, "{\"allow_comments\":true}")).json<GuestShareCreateReply>()?
+            let view = srv.call(http.TestReq.get("/api/v1/guest/${one.token}")).json<GuestThreadReply>()?
+            assert [i.content.clone() for i in view.items] == ["says user", "says steer", "says assistant"]
+
+            // Three may wait; answering one lets in another, and the other share counts for itself.
+            let say = "{\"author_name\":\"A\",\"content\":\"hi\"}"
+            let posts = "/api/v1/guest/${one.token}/messages"
+            for _ in 0u64..3u64 { assert srv.call(http.TestReq.post(posts).body_json(say)).status == 200u16 }
+            let full = srv.call(http.TestReq.post(posts).body_json(say))
+            assert full.status == 429u16 && body_of(full).contains("comment_limit_reached")
+            assert srv.call(http.TestReq.post("/api/v1/guest/${two.token}/messages").body_json(say)).status == 200u16
+            assert srv.call(http.TestReq.get("/api/v1/guest/${one.token}")).json<GuestThreadReply>()?.messages.len() == 3u64
+            assert srv.call(http.TestReq.get("/api/v1/guest/${two.token}")).json<GuestThreadReply>()?.messages.len() == 1u64
+
+            // Dismissed ones still count towards all it takes.
+            for round in 0u64..17u64 {
+                let listed = srv.call(http.TestReq.get("/api/v1/threads/t/guest-shares").bearer(EDGE_KEY)).json<GuestSharesListReply>()?
+                let waiting = [m.id.clone() for m in listed.messages if m.status == "pending" && m.share_id == one.share.share_id]
+                assert waiting.len() == 3u64
+                assert srv.call(ask_post("${path}/messages/${waiting[0]}/dismiss", "{}")).status == 200u16
+                assert srv.call(http.TestReq.post(posts).body_json(say)).status == 200u16
+            }
+            let last = srv.call(http.TestReq.get("/api/v1/threads/t/guest-shares").bearer(EDGE_KEY)).json<GuestSharesListReply>()?
+            for m in last.messages { let _ = srv.call(ask_post("${path}/messages/${m.id}/dismiss", "{}")) }
+            assert srv.call(http.TestReq.post(posts).body_json(say)).status == 429u16
+
+            assert srv.call(ask_post(path, "{\"expires_at_ms\":-1}")).status == 400u16
+            let long = srv.call(ask_post(path, "{\"ttl_ms\":9223372036854775807}")).json<GuestShareCreateReply>()?
+            let left = long.share.expires_at_ms - wall_ms()
+            assert left > MAX_SHARE_TTL_MS - 60_000i64 && left <= MAX_SHARE_TTL_MS
+            let past = srv.call(ask_post(path, "{\"expires_at_ms\":1,\"allow_comments\":true}")).json<GuestShareCreateReply>()?
+            assert srv.call(http.TestReq.get("/api/v1/guest/${past.token}")).status == 410u16
+            assert srv.call(http.TestReq.post("/api/v1/guest/${past.token}/messages").body_json(say)).status == 410u16
+        }
+    }
+}
+
+/// When pruning last ran, after a look at `now`.
+priv fn pruned_at(fx: FalqRuntime, last: std.sync.Atomic<u64>, now: u64) -> u64 needs { std.sys.Fs } {
+    maybe_prune_storage(fx, last, now)
+    last.load(std.sync.Ordering.Relaxed)
+}
+
+test "storage is pruned every interval but not at the first look, and never when the interval is 0" {
+    provide { std.sys.Host } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        let last = std.sync.Atomic.new<u64>(0u64)
+        std.sync.Shared.with_mutex<store.Config, ()>(fx.config_shared) { mut c => c.storage.auto_prune_interval_hours = 0u64 }
+        assert pruned_at(fx, last, 1_000u64) == 0u64 && pruned_at(fx, last, 90_000_000_000u64) == 0u64
+        std.sync.Shared.with_mutex<store.Config, ()>(fx.config_shared) { mut c => c.storage.auto_prune_interval_hours = 2u64 }
+        assert pruned_at(fx, last, 1_000u64) == 1_000u64
+        assert pruned_at(fx, last, 7_200_999u64) == 1_000u64
+        assert pruned_at(fx, last, 7_201_000u64) == 7_201_000u64
     }
 }

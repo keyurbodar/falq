@@ -41,6 +41,19 @@ priv fn flag_is_set(f: std.sync.Shared<std.sync.WaitFlag>) -> bool {
     std.sync.Shared.with<std.sync.WaitFlag, bool>(f) { w => w.is_set() }
 }
 
+/// A stored question that waits for one of the [[SIDE_WORKERS]].
+priv struct SideJob {
+    pub thread: store.ThreadRow
+    pub turn: store.BtwTurnRow
+    pub prior: Vec<agent.BtwTurnRecord>
+    pub options: agent.BtwOptions
+}
+
+/// Background questions answered at once.
+priv const SIDE_WORKERS: u64 = 4u64
+/// Background questions that may wait for a worker.
+priv const SIDE_QUEUE_CAP: u64 = 64u64
+
 /// Registers a run, whose flag the caller releases; `.None` while the topic has another.
 priv fn begin_side_run(fx: FalqRuntime, topic_id: str) -> Option<std.sync.Shared<std.sync.WaitFlag>> {
     std.sync.Shared.with_mutex<SideRuns, Option<std.sync.Shared<std.sync.WaitFlag>>>(fx.side_runs) { mut s =>
@@ -69,8 +82,18 @@ priv fn cancel_side_run(fx: FalqRuntime, topic_id: str) -> bool {
     }
 }
 
-/// Stops every side question, so that shutdown does not wait for a model.
+/// Another handle to the flag of the question being answered in the topic.
+priv fn side_run_flag(fx: FalqRuntime, topic_id: str) -> Option<std.sync.Shared<std.sync.WaitFlag>> {
+    std.sync.Shared.with_mutex<SideRuns, Option<std.sync.Shared<std.sync.WaitFlag>>>(fx.side_runs) { mut s =>
+        let .Some(i) = s.find(topic_id) else { return .None }
+        .Some(s.runs[i].abort.share())
+    }
+}
+
+/// Stops every side question, so that shutdown does not wait for a model, and takes no more background ones.
 priv fn stop_side_questions(fx: FalqRuntime) {
+    // First: a question that still gets in has its run registered, so it is stopped below.
+    std.sync.Shared.with<std.sync.Channel<SideJob>, ()>(fx.side_jobs) { ch => ch.close() }
     std.sync.Shared.with_mutex<SideRuns, ()>(fx.side_runs) { mut s =>
         for i in 0u64..s.runs.len() { set_flag(s.runs[i].abort) }
     }
@@ -94,15 +117,19 @@ pub struct BtwRequest {
     pub allow_inject: bool = false
     /// The most model calls; 0 leaves it to the server.
     pub max_steps: u64 = 0u64
+    /// Reply as soon as the question is stored. The answer then only comes as `btw_delta` and `btw_done`.
+    pub async_run: bool = false
 }
 
 @derive(std.Json)
 pub struct BtwReply {
-    /// Whether the question was answered.
+    /// Whether the question was answered, or taken when `pending`.
     pub ok: bool
     pub topic_id: str
     pub turn_id: str
     pub result: agent.BtwResult
+    /// The answer is still to come, and `result` says `running`.
+    pub pending: bool = false
 }
 
 @derive(std.Json)
@@ -251,7 +278,40 @@ priv fn answer_side_question(
     }
 }
 
-/// Asks `body` about thread `id`, streams the answer to the thread's followers, and keeps it.
+/// Keeps what came of `turn` and frees its topic, then tells the thread's followers, who may ask on at once.
+priv fn finish_side_turn(fx: FalqRuntime, turn: store.BtwTurnRow, result: agent.BtwResult) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let patch = store.BtwTurnPatch { answer: result.answer.clone(), status: result.status.clone(), error: result.error.clone(), inject_text: result.inject_text.clone() }
+    let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => s.update_btw_turn(turn.id, patch, wall_ms()) ?? false }
+    end_side_run(fx, turn.topic_id)
+    agent.publish_live(fx.hub, agent.thread_topic(turn.thread_id), "btw_done", std.json.encode(BtwDoneEvent {
+        thread_id: turn.thread_id.clone(), topic_id: turn.topic_id.clone(), turn_id: turn.id.clone(),
+        status: result.status.clone(), answer: result.answer.clone(), inject_text: result.inject_text.clone(), error: result.error.clone(),
+    }))
+}
+
+priv fn cancelled_answer() -> agent.BtwResult { agent.BtwResult { answer: "", inject_text: "", status: "cancelled" } }
+
+/// Answers background questions until [[stop_side_questions]]; those still waiting then end as cancelled.
+priv fn side_worker(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.McpTools, WebTools, agent.Embedder } {
+    let fx = FalqRuntime.from_cell(cell)
+    defer FalqRuntime.close(move fx)
+    loop {
+        let next = std.sync.Shared.with<std.sync.Channel<SideJob>, Result<SideJob, std.sync.ChannelClosed>>(fx.side_jobs) { ch => try ch.recv() }
+        let .Ok(job) = next else { return }
+        // Only the end of the job ends its run.
+        let .Some(abort) = move side_run_flag(fx, job.turn.topic_id) else { continue }
+        defer std.sync.Shared.release<std.sync.WaitFlag>(move abort)
+        let result = if flag_is_set(abort) { cancelled_answer() } else { answer_side_question(fx, job.thread, job.turn, job.prior, job.options, abort) }
+        finish_side_turn(fx, job.turn, result)
+    }
+}
+
+priv fn side_workers(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.McpTools, WebTools, agent.Embedder } {
+    std.tasks.parallel_for(SIDE_WORKERS) { _ => side_worker(cell) }
+}
+
+/// Asks `body` about thread `id`, streams the answer to the thread's followers, and keeps it. With `async_run` a
+/// [[side_worker]] does so after the reply.
 priv fn ask_side_question(fx: FalqRuntime, id: str, body: BtwRequest) -> BtwReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.McpTools, WebTools, agent.Embedder } fails { http.Answered } {
     let t = existing_thread(fx, id)?
     let question = body.question.trim().clone()
@@ -262,35 +322,38 @@ priv fn ask_side_question(fx: FalqRuntime, id: str, body: BtwRequest) -> BtwRepl
     let .Some(abort) = move begin_side_run(fx, topic_id) else {
         fail answered(409u16, "topic_busy", "topic '${topic_id}' is still answering another question")
     }
-    defer {
-        end_side_run(fx, topic_id)
-        std.sync.Shared.release<std.sync.WaitFlag>(move abort)
-    }
+    defer std.sync.Shared.release<std.sync.WaitFlag>(move abort)
+    errdefer end_side_run(fx, topic_id)
     let now_ms = wall_ms()
     let turn = store.BtwTurnRow { id: fresh_op_id("btw"), topic_id: topic_id.clone(), thread_id: id.clone(), question: question, created_at: now_ms, updated_at: now_ms }
     let opening = try { open_side_turn(fx, turn, abort)? } catch { e => fail store_failed(e) }
     let result = match opening {
         .Foreign => fail answered(409u16, "foreign_topic", "topic '${topic_id}' belongs to another thread")
-        .Cancelled => agent.BtwResult { answer: "", inject_text: "", status: "cancelled" }
+        .Cancelled => cancelled_answer()
         .Opened { prior } => {
             // The names an external harness has for its models mean nothing to the providers asked here.
             let own_model = if is_external_harness(t.harness, fx.current_config()) { "" } else { t.model.clone() }
-            answer_side_question(fx, t, turn, prior, agent.BtwOptions {
+            let options = agent.BtwOptions {
                 model: if body.model.is_empty() { own_model } else { body.model.clone() },
                 max_steps: std.num.min(body.max_steps, SIDE_MAX_STEPS),
                 working: fx.turns.active_turn(id) is .Some(_),
                 allow_inject: body.allow_inject,
                 // The parent's tools, all of them: providers cache them ahead of the prompt.
                 read_only_tools: false,
-            }, abort)
+            }
+            if body.async_run {
+                let job = SideJob { thread: t.clone(), turn: turn.clone(), prior: prior.clone(), options: options }
+                let taken = std.sync.Shared.with<std.sync.Channel<SideJob>, bool>(fx.side_jobs) { ch => ch.try_send(job.clone()).is_ok() }
+                if taken {
+                    return BtwReply { ok: true, topic_id: topic_id.clone(), turn_id: turn.id.clone(), result: agent.BtwResult { answer: "", inject_text: "", status: "running" }, pending: true }
+                }
+                finish_side_turn(fx, turn, agent.BtwResult { answer: "", inject_text: "", status: "error", error: "too many side questions are waiting" })
+                fail answered(503u16, "side_queue_full", "too many side questions are waiting; try again soon")
+            }
+            answer_side_question(fx, t, turn, prior, options, abort)
         }
     }
-    let patch = store.BtwTurnPatch { answer: result.answer.clone(), status: result.status.clone(), error: result.error.clone(), inject_text: result.inject_text.clone() }
-    let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => s.update_btw_turn(turn.id, patch, wall_ms()) ?? false }
-    agent.publish_live(fx.hub, agent.thread_topic(id), "btw_done", std.json.encode(BtwDoneEvent {
-        thread_id: id.clone(), topic_id: topic_id.clone(), turn_id: turn.id.clone(),
-        status: result.status.clone(), answer: result.answer.clone(), inject_text: result.inject_text.clone(), error: result.error.clone(),
-    }))
+    finish_side_turn(fx, turn, result)
     BtwReply { ok: result.status == "complete", topic_id: topic_id.clone(), turn_id: turn.id.clone(), result: result }
 }
 

@@ -1616,3 +1616,90 @@ test "aborting a thread ends the children of its running turn only, and closing 
         assert registry.active_count() == 0u64 && wait_gone(other)
     }
 }
+
+/// The timeline of thread `t` as `kind:meta_json`, of these kinds only.
+priv fn metas_of(fx: FalqRuntime, kinds: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.TurnItemRow>>(fx.db) { mut s => s.list_turn_items("t", 0i64, 100i64) ?? [] }
+    ["${r.kind}:${r.meta_json}" for r in rows if kinds.contains(r.kind)]
+}
+
+test "every turn records what it ran on, and a divider is kept and announced where the harness changes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, agent.NodeTunnel.None, agent.RemoteProcTransport.None } {
+        let fx = test_runtime("", acp_config())?
+        defer { FalqRuntime.close(move fx) }
+        let pool = std.sync.Shared.new_mutex<agent.AcpPoolState>(agent.AcpPoolState.new())
+        defer { std.sync.Shared.release_mutex_with<agent.AcpPoolState>(move pool) { move p => p.close_all() } }
+        add_thread(fx, "t")
+        let high: Map<str, str> = Map.new()
+        high.insert("thought_level", "high")
+        assert queue_acp(fx, "one", agent.TurnOptions { harness: "adk", model: "m1", reasoning_effort: "low" }) && drain_acp(fx, pool) == 1u64
+        assert queue_acp(fx, "two", agent.TurnOptions { harness: "adk", model: "m2" }) && drain_acp(fx, pool) == 1u64
+        assert metas_of(fx, ["handoff"]).is_empty()
+        assert queue_acp(fx, "three", agent.TurnOptions { harness: "mock", model: "x", config_overrides: high }) && drain_acp(fx, pool) == 1u64
+        assert queue_acp(fx, "four", agent.TurnOptions { harness: "mock", model: "x" }) && drain_acp(fx, pool) == 1u64
+
+        let divider = std.json.encode(ContextHandoff { from_harness: "adk", from_model: "m2", to_harness: "mock", to_model: "x" })
+        assert metas_of(fx, ["user", "handoff"]) == [
+            "user:${std.json.encode(TurnMeta { harness: "adk", model: "m1", reasoning_effort: "low" })}",
+            "user:${std.json.encode(TurnMeta { harness: "adk", model: "m2", reasoning_effort: "" })}",
+            "handoff:${divider}",
+            "user:${std.json.encode(TurnMeta { harness: "mock", model: "x", reasoning_effort: "high" })}",
+            "user:${std.json.encode(TurnMeta { harness: "mock", model: "x", reasoning_effort: "" })}",
+        ]
+        assert frames(fx, "t").split("context_handoff").len() == 2u64
+    }
+}
+
+/// Answers once `gate` opens.
+priv layer GatedLlm(gate: std.sync.Shared<std.sync.WaitFlag>): agent.Llm {
+    fn complete(_model: str, _system_prompt: str, _messages: [agent.Message], on_delta: agent.LlmDelta -> bool) -> agent.LlmReply fails { agent.LlmError } {
+        while !std.sync.Shared.with<std.sync.WaitFlag, bool>(gate, { w => w.wait_timeout(5_000_000u64) }) {
+            if !on_delta(.Alive) { fail agent.LlmError { status: agent.TURN_CANCELLED_STATUS, message: "cancelled" } }
+        }
+        let _ = on_delta(.Text { text: "late" })
+        agent.LlmReply { text: "late", thinking: "", tool_calls: [], usage: agent.TokenUsage {} }
+    }
+}
+
+/// Polls for up to 5 seconds until the followers of thread `t` heard `part`.
+priv fn wait_frames(fx: FalqRuntime, part: str) -> bool {
+    let pause = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move pause)
+    for _ in 0u64..1000u64 {
+        if frames(fx, "t").contains(part) { return true }
+        let _ = pause.wait_timeout(5_000_000u64)
+    }
+    false
+}
+
+test "an async side question is stored and answered in the background, and shutdown does not wait for it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        let cell = fx.to_cell()
+        defer { FalqRuntime.close_cell(move cell) }
+        add_thread(fx, "t")
+        let gate = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+        defer std.sync.Shared.release<std.sync.WaitFlag>(move gate)
+        provide { http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.McpTools.None, WebTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig {}), LocalTools, GatedLlm(gate) } {
+            scope {
+                let workers = fork { turn_worker_task(cell, 1u64) }
+                let ask = BtwRequest { question: "why?", topic_id: "s", async_run: true }
+                let first = try ask_side_question(fx, "t", ask)
+                assert first is .Ok(r) && r.ok && r.pending && r.result.status == "running" && r.topic_id == "s"
+                // The model has not answered, yet the question is there and its topic taken.
+                assert (try list_side_topics(fx, "t")) is .Ok(l) && l.topics[0].turns[0].status == "running" && l.topics[0].turns[0].question == "why?"
+                assert (try ask_side_question(fx, "t", ask)).is_err()
+                set_flag(gate)
+                assert wait_frames(fx, "btw_done") && frames(fx, "t").contains("btw_delta")
+                assert (try list_side_topics(fx, "t")) is .Ok(l) && l.topics[0].turns[0].status == "complete" && l.topics[0].turns[0].answer == "late"
+                // Whoever heard the end can go on at once.
+                assert (try ask_side_question(fx, "t", ask)) is .Ok(r) && r.pending
+                fx.turns.stop()
+                std.tasks.Task.join_ok(move workers)
+            }
+            assert (try ask_side_question(fx, "t", BtwRequest { question: "x", topic_id: "z", async_run: true })).is_err()
+            assert !cancel_side_run(fx, "z") && !cancel_side_run(fx, "s")
+        }
+    }
+}

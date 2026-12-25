@@ -363,3 +363,61 @@ test "a card that waits for a person is listed until it is answered" {
         assert after.is_empty()
     }
 }
+
+/// Why a task may not run on this; empty when it may.
+priv fn target_error(fx: FalqRuntime, harness: str, model: str, is_remote: bool = false) -> str needs { std.sys.Fs } {
+    match try validate_runnable_target(fx, harness, model, is_remote) {
+        .Ok(_) => ""
+        .Err(e) => e.message.clone()
+    }
+}
+
+test "a task is refused a harness that is not there, a model it lacks, and a provider without a key" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cfg = store.Config.default_config()
+        cfg.providers.clear()
+        cfg.providers.insert("openai", store.ProviderConfig { api_key: "k" })
+        cfg.providers.insert("bare", store.ProviderConfig { base_url: "https://models.example/v1" })
+        cfg.providers.insert("lan", store.ProviderConfig { base_url: "http://127.0.0.1:9/v1" })
+        cfg.agent.default_model = "openai/gpt-5.4"
+        cfg.harnesses.insert("here", store.HarnessConfig { command: "/bin/sh" })
+        cfg.harnesses.insert("gone", store.HarnessConfig { command: "/nonexistent/falq-harness" })
+        let fx = test_runtime("", cfg)?
+        defer { FalqRuntime.close(move fx) }
+        fx.home_dir = "/nonexistent-home"
+
+        assert target_error(fx, "here", "") == "" && target_error(fx, "here", "whatever") == ""
+        assert target_error(fx, "gone", "").contains("is not installed; installed harnesses: adk")
+        assert target_error(fx, "nope", "").contains("is not configured")
+        // Nobody can look for it on another machine from here.
+        assert target_error(fx, "gone", "", true) == ""
+        std.sync.Shared.with_mutex<ModelCatalogCache, ()>(fx.model_cache) { mut mc =>
+            mc.catalog.harness_models.insert("here", [agent.CatalogModel { id: "here/m1", provider: "here" }])
+        }
+        assert target_error(fx, "here", "m1") == "" && target_error(fx, "here", "here/m1") == ""
+        assert target_error(fx, "here", "m2") == "model 'm2' is not available on harness 'here'"
+
+        assert target_error(fx, "adk", "") == "" && target_error(fx, "", "openai/gpt-5.4") == ""
+        assert target_error(fx, "adk", "bare/x").contains("provider 'bare' is missing an API key")
+        assert target_error(fx, "adk", "lan/x") == ""
+
+        add_thread(fx, "p")
+        assert orch(fx, caller_job(), "delegate_task", "{\"task\":\"x\",\"task_id\":\"a\",\"harness\":\"gone\"}").contains("is not installed")
+        assert load_thread(fx, "a") is .None && load_subagent(fx, "a") is .None
+    }
+}
+
+test "events of a task name its harness, model and title" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fx = test_runtime("")?
+        defer { FalqRuntime.close(move fx) }
+        add_thread(fx, "p")
+        assert orch(fx, caller_job(), "delegate_task", "{\"task\":\"x\",\"title\":\"Counting\",\"model\":\"m\"}").contains("running")
+        let _ = drain(fx)
+        for event in ["subagent_started", "subagent_finished"] {
+            let sent = frames_of(fx.hub, "p", event)
+            assert sent.len() == 1u64
+            assert sent[0].data.contains("\"harness\":\"adk\"") && sent[0].data.contains("\"model\":\"m\"") && sent[0].data.contains("\"title\":\"Counting\"")
+        }
+    }
+}

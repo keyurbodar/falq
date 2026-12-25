@@ -7,6 +7,8 @@ namespace falq
 /// change to it.
 @derive(std.Json)
 pub struct BootstrapReply {
+    /// Names this server's database for good; see [[HealthReply]].
+    pub environment_id: str = ""
     pub epoch: str
     pub server_time_ms: i64
     pub sequence: u64
@@ -165,12 +167,19 @@ pub struct WorkspaceGrepReply {
 pub struct WorkspaceFileReply {
     pub ok: bool
     pub path: str
-    /// Empty when the file is binary, and only its start when it is `truncated`.
+    /// Lines `start_line` to `end_line`: the whole file when no lines were asked for and it is no larger than 2 MiB. Empty
+    /// when the file is binary.
     pub content: str = ""
-    /// The file is larger than 2 MiB. Never write such content back.
+    /// There is more after `content`.
     pub truncated: bool = false
-    /// Names what is in the file, for `if_revision`; empty when it is `truncated`.
+    /// Names what is in the file, for `if_revision`; empty unless `content` is all of it. Never write such content back.
     pub revision: str = ""
+    /// 0 when the file is empty or binary. A last line without a newline counts.
+    pub total_lines: u64 = 0u64
+    /// Counted from 1.
+    pub start_line: u64 = 0u64
+    /// The last line in `content`, which may hold only its start when that one line is larger than 2 MiB.
+    pub end_line: u64 = 0u64
     pub size_bytes: u64 = 0u64
     pub is_binary: bool = false
     pub mime_type: str = ""
@@ -478,9 +487,10 @@ pub shareable service FalqWebApi {
     @http.query_params(project_id: "project_id", q: "q", limit: "limit", cwd: "cwd")
     fn workspace_grep(project_id: str, q: str, limit: Option<u64>, cwd: Option<str>) -> WorkspaceGrepReply fails { http.Answered }
 
+    /// A file, or `line_count` of its lines from `start_line`. Without them a file over 2 MiB answers its first lines.
     @http.get(path: "/api/v1/workspace/file", body_plan: .Worker)
-    @http.query_params(project_id: "project_id", path: "path", cwd: "cwd")
-    fn workspace_file(project_id: str, path: str, cwd: Option<str>) -> WorkspaceFileReply fails { http.Answered }
+    @http.query_params(project_id: "project_id", path: "path", cwd: "cwd", start_line: "start_line", line_count: "line_count")
+    fn workspace_file(project_id: str, path: str, cwd: Option<str>, start_line: Option<u64>, line_count: Option<u64>) -> WorkspaceFileReply fails { http.Answered }
 
     @http.get(path: "/api/v1/workspace/raw", body_plan: .Worker)
     @http.query_params(project_id: "project_id", path: "path", cwd: "cwd")
@@ -543,10 +553,6 @@ pub shareable service FalqWebApi {
     /// Revokes one guest share link on thread `id`.
     @http.delete(path: "/api/v1/threads/{id}/guest-share/{share_id}", body_plan: .Worker)
     fn revoke_guest_share(id: str, share_id: str) -> OkReply fails { http.Answered }
-
-    /// Dismisses a guest comment on thread `id`.
-    @http.post(path: "/api/v1/threads/{id}/guest-messages/{msg_id}/dismiss", body_plan: .Worker)
-    fn dismiss_guest_msg(id: str, msg_id: str) -> OkReply fails { http.Answered }
 
     /// Public token-verified read-only view of a shared thread.
     @http.get(path: "/api/v1/guest/{token}", public: true, body_plan: .Worker)
@@ -1057,6 +1063,54 @@ priv fn list_entries(at: ProjectPath, limit: u64, depth: u64) -> WorkspaceEntrie
     out
 }
 
+/// A directory listing and what it was made from.
+priv struct DirListing {
+    /// The tree generation of the [[PromptDiscoveryCache]].
+    pub generation: u64
+    /// When the directory itself last changed. It covers what the watcher ignores or has not reported yet.
+    pub stamp: str
+    pub loaded_ns: u64
+    pub reply: WorkspaceEntriesReply
+}
+
+/// Directory listings kept at once.
+priv const MAX_CACHED_DIRS: u64 = 256u64
+
+/// [[list_entries]] of the directory `at`, whose metadata is `st`, from `dirs` when nothing in the project changed since.
+/// Keeps only what the watcher covers, and at most [[DISCOVERY_MAX_AGE_MS]].
+priv fn list_entries_cached(
+    discovery: std.sync.Shared<PromptDiscoveryCache>,
+    dirs: std.sync.Shared<std.sync.Mutex<Map<str, DirListing>>>,
+    at: ProjectPath,
+    st: std.sys.Stat,
+    limit: u64,
+    depth: u64,
+) -> WorkspaceEntriesReply needs { std.sys.Fs, std.sys.Clock } {
+    let key = "${depth}|${limit}|${at.root}|${at.real}"
+    let stamp = "${st.inode}|${st.modified.ns}|${st.changed.ns}"
+    let now = std.sys.Clock.now()
+    // Read before the walk: a change during it must not count for its result.
+    let (generation, covered) = std.sync.Shared.with<PromptDiscoveryCache, (u64, bool)>(discovery) { c =>
+        (c.tree.load(std.sync.Ordering.Acquire), covers_dir(c, at.real))
+    }
+    if !covered { return list_entries(at, limit, depth) }
+    let known = std.sync.Shared.with_mutex<Map<str, DirListing>, Option<WorkspaceEntriesReply>>(dirs) { mut all =>
+        if all.get_view(key) is .Some(d) && d.generation == generation && d.stamp == stamp && now.saturating_sub(d.loaded_ns) < DISCOVERY_MAX_AGE_MS * 1_000_000u64 {
+            .Some(d.reply.clone())
+        } else {
+            .None
+        }
+    }
+    if known is .Some(reply) { return reply }
+    let reply = list_entries(at, limit, depth)
+    let made = DirListing { generation: generation, stamp: stamp, loaded_ns: now, reply: reply.clone() }
+    std.sync.Shared.with_mutex<Map<str, DirListing>, ()>(dirs) { mut all =>
+        if all.len() >= MAX_CACHED_DIRS && !all.contains(key) { all.clear() }
+        all.insert(key.clone(), made.clone())
+    }
+    reply
+}
+
 /// What is in the directory `path`, which must be absolute. Leaves out what cannot be read.
 priv fn browse_dir(path: str, with_files: bool) -> BrowseReply needs { std.sys.Fs } fails { http.Answered } {
     let raw: [u8] = path
@@ -1188,31 +1242,172 @@ priv fn path_metadata(at: ProjectPath) -> WorkspaceMetadataReply needs { std.sys
     out
 }
 
-priv fn read_project_file(at: ProjectPath) -> WorkspaceFileReply needs { std.sys.Fs } fails { http.Answered } {
+/// Lines answered when a client does not say how many.
+priv const DEFAULT_WINDOW_LINES: u64 = 200u64
+priv const MAX_WINDOW_LINES: u64 = 100_000u64
+priv const LINE_CHUNK_BYTES: u64 = 262_144u64
+/// Files whose [[LineIndex]] is kept.
+priv const MAX_LINE_INDEXES: u64 = 64u64
+
+/// Where the lines of a file are, so that a window anywhere in it takes one or two reads.
+priv struct LineIndex {
+    /// Which file and version this is of.
+    pub stamp: str
+    /// The newlines ahead of each [[LINE_CHUNK_BYTES]] of the file.
+    pub before: Vec<u64> = []
+    pub total_lines: u64 = 0u64
+}
+
+/// Replaces `buf` with the [[LINE_CHUNK_BYTES]] of the file at `at`, or fewer at its end.
+priv fn read_chunk(fd: std.os.Fd, at: u64, mut buf: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    buf.clear()
+    while buf.len() < LINE_CHUNK_BYTES {
+        if std.sys.Fs.read_at(fd, at + buf.len(), LINE_CHUNK_BYTES - buf.len(), mut buf)? == 0u64 { break }
+    }
+}
+
+priv fn index_lines(fd: std.os.Fd, stamp: str) -> LineIndex needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = LineIndex { stamp: stamp.clone() }
+    let buf = std.bytes.Bytes.with_capacity(LINE_CHUNK_BYTES)
+    let newlines: u64 = 0u64
+    let last = 10u8
+    loop {
+        read_chunk(fd, out.before.len() * LINE_CHUNK_BYTES, mut buf)?
+        if buf.is_empty() { break }
+        out.before.push(newlines)
+        newlines += std.bytes.count_byte(buf.view_of(), 10u8)
+        last = buf.view_of()[buf.len() - 1u64]
+        if buf.len() < LINE_CHUNK_BYTES { break }
+    }
+    out.total_lines = if last == 10u8 { newlines } else { newlines + 1u64 }
+    out
+}
+
+/// The offset in `data` after the next `count` newlines from `from`, or its end, and how many of them were missing.
+priv fn skip_lines(data: [u8], from: u64, count: u64) -> (u64, u64) {
+    let pos = from
+    let left = count
+    while left > 0u64 && pos < data.len() {
+        let hit = std.bytes.find_byte(data, pos, data.len(), 10u8)
+        if hit == data.len() { return (hit, left) }
+        pos = hit + 1u64
+        left -= 1u64
+    }
+    (pos, left)
+}
+
+/// `count` lines from line `first`, which exists, with their newlines. Stops after the chunk in which they grow past `max` bytes.
+priv fn read_lines(fd: std.os.Fd, idx: LineIndex, first: u64, count: u64, max: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Line `first` begins after this many newlines; the chunk with the last of them is where to start.
+    let ahead = first - 1u64
+    let chunk: u64 = 0u64
+    while chunk + 1u64 < idx.before.len() && idx.before[chunk + 1u64] < ahead { chunk += 1u64 }
+    let skip = ahead.saturating_sub(idx.before[chunk])
+    let want = count
+    let buf = std.bytes.Bytes.with_capacity(LINE_CHUNK_BYTES)
+    let out = std.bytes.Bytes.new()
+    while want > 0u64 && out.len() <= max {
+        read_chunk(fd, chunk * LINE_CHUNK_BYTES, mut buf)?
+        if buf.is_empty() { break }
+        let data = buf.view_of()
+        let (from, unskipped) = skip_lines(data, 0u64, skip)
+        let (to, missing) = if unskipped > 0u64 { (from, want) } else { skip_lines(data, from, want) }
+        out.push_bytes(data[from..to])
+        skip = unskipped
+        want = missing
+        chunk += 1u64
+    }
+    out.into_vec()
+}
+
+/// The [[LineIndex]] of `fd`, which is open at `path`, from `known` when the file did not change since.
+priv fn line_index(fd: std.os.Fd, path: str, st: std.sys.Stat, known: std.sync.Shared<std.sync.Mutex<Map<str, LineIndex>>>) -> LineIndex needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stamp = "${st.dev}|${st.inode}|${st.len}|${st.modified.ns}|${st.changed.ns}"
+    let kept = std.sync.Shared.with_mutex<Map<str, LineIndex>, Option<LineIndex>>(known) { mut all =>
+        if all.get_view(path) is .Some(i) && i.stamp == stamp { .Some(i.to_owned()) } else { .None }
+    }
+    if kept is .Some(i) { return i }
+    let made = index_lines(fd, stamp)?
+    std.sync.Shared.with_mutex<Map<str, LineIndex>, ()>(known) { mut all =>
+        if all.len() >= MAX_LINE_INDEXES && !all.contains(path) { all.clear() }
+        all.insert(path.clone(), made.clone())
+    }
+    made
+}
+
+/// The end of the longest part of `data` that has no more than `max` bytes and cuts through no character.
+priv fn text_cut(data: [u8], max: u64) -> u64 {
+    let end = max
+    while end > max - 4u64 && data[end] & 0xC0u8 == 0x80u8 { end -= 1u64 }
+    end
+}
+
+/// Fills in up to `count` lines from line `first`, whole ones as far as [[MAX_TEXT_BYTES]] allow.
+priv fn fill_window(mut out: WorkspaceFileReply, path: str, lines: std.sync.Shared<std.sync.Mutex<Map<str, LineIndex>>>, first: u64, count: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    let st = std.sys.Fs.stat_fd(fd)?
+    if st.kind != .File { fail std.sys.IoError { kind: .Invalid, path: path.clone() } }
+    let idx = line_index(fd, path, st, lines)?
+    out.size_bytes = st.len
+    out.total_lines = idx.total_lines
+    out.start_line = first
+    out.end_line = idx.total_lines
+    if first > idx.total_lines { return [] }
+    let data = read_lines(fd, idx, first, count, MAX_TEXT_BYTES)?
+    let is_cut = false
+    if data.len() > MAX_TEXT_BYTES {
+        let end = text_cut(data.view_of(), MAX_TEXT_BYTES)
+        // Back to the end of a line, unless the first alone is too long.
+        let line_end = end
+        while line_end > 0u64 && data[line_end - 1u64] != 10u8 { line_end -= 1u64 }
+        is_cut = line_end == 0u64
+        data = data.slice(0u64, if is_cut { end } else { line_end })
+    }
+    let whole = std.bytes.count_byte(data.view_of(), 10u8)
+    let open_line = if !data.is_empty() && data[data.len() - 1u64] != 10u8 { 1u64 } else { 0u64 }
+    out.end_line = (first + whole + open_line).saturating_sub(1u64)
+    out.truncated = is_cut || out.end_line < out.total_lines
+    data
+}
+
+/// The whole file, or a window of its lines when one is asked for or the file is larger than [[MAX_TEXT_BYTES]].
+priv fn read_project_file(
+    at: ProjectPath,
+    lines: std.sync.Shared<std.sync.Mutex<Map<str, LineIndex>>>,
+    start_line: Option<u64> = .None,
+    line_count: Option<u64> = .None,
+) -> WorkspaceFileReply needs { std.sys.Fs } fails { http.Answered } {
     let rel = at.rel()
-    let (st, data) = try { read_regular(at.real, 0u64, MAX_TEXT_BYTES + 1u64)? } catch {
+    let windowed = start_line is .Some(_) || line_count is .Some(_)
+    try {
+        let is_large = std.sys.Fs.stat(at.real)?.len > MAX_TEXT_BYTES
+        let (st, data) = read_regular(at.real, 0u64, if windowed || is_large { SNIFF_BYTES } else { MAX_TEXT_BYTES + 1u64 })?
+        let head = data.slice(0u64, std.num.min(data.len(), SNIFF_BYTES))
+        let out = WorkspaceFileReply { ok: true, mime_type: mime_of(rel, head.view_of()), path: rel.clone(), size_bytes: st.len, is_binary: has_nul(head.view_of()) }
+        if out.is_binary {
+            return out
+        }
+        if windowed || is_large || data.len() > MAX_TEXT_BYTES {
+            data = fill_window(mut out, at.real, lines, std.num.max(start_line ?? 1u64, 1u64), limit_of(line_count, DEFAULT_WINDOW_LINES, MAX_WINDOW_LINES))?
+        } else {
+            let newlines = std.bytes.count_byte(data.view_of(), 10u8)
+            out.total_lines = if data.is_empty() || data[data.len() - 1u64] == 10u8 { newlines } else { newlines + 1u64 }
+            out.start_line = 1u64
+            out.end_line = out.total_lines
+        }
+        if has_nul(data.view_of()) {
+            out.is_binary = true
+        } else if (try std.text.from_utf8_slice(data.view_of())) is .Ok(text) {
+            out.content = text
+            if !out.truncated && out.start_line == 1u64 { out.revision = file_revision(data.view_of()) }
+        } else {
+            out.is_binary = true
+        }
+        out
+    } catch {
         e => fail io_answer(e, rel)
     }
-    let head = data.slice(0u64, std.num.min(data.len(), SNIFF_BYTES))
-    let out = WorkspaceFileReply { ok: true, mime_type: mime_of(rel, head.view_of()), path: rel, size_bytes: st.len, is_binary: has_nul(head.view_of()) }
-    if out.is_binary {
-        return out
-    }
-    if data.len() > MAX_TEXT_BYTES {
-        out.truncated = true
-        // The cut may go through a character.
-        let end = MAX_TEXT_BYTES
-        while end > MAX_TEXT_BYTES - 4u64 && data.view_of()[end] & 0xC0u8 == 0x80u8 { end -= 1u64 }
-        data = data.slice(0u64, end)
-    } else {
-        out.revision = file_revision(data.view_of())
-    }
-    if !has_nul(data.view_of()) && (try std.text.from_utf8_slice(data.view_of())) is .Ok(text) {
-        out.content = text
-    } else {
-        out.is_binary = true
-    }
-    out
 }
 
 priv fn file_revision(data: [u8]) -> str { store.sha256_hex(data) }
@@ -1529,6 +1724,21 @@ priv fn push_branch(fx: FalqRuntime, body: GitPushRequest) -> OkReply needs { st
     run_web_git(fx, body.cwd, args)
 }
 
+/// The `meta_json` of the item that [[merge_thread_back]] appends, for clients that show more than its text.
+@derive(std.Json)
+priv struct MergeBackMeta {
+    pub subagent_event: str = "merge_back"
+    pub child_thread_id: str
+    pub title: str
+    pub relationship: str
+    pub harness: str
+    pub model: str
+    pub worktree_branch: str
+    /// The same as `worktree_branch`.
+    pub branch: str
+    pub patch_applied: bool
+}
+
 /// Appends what came of `t` to its parent, and with `apply_patch` first applies its worktree there.
 priv fn merge_thread_back(fx: FalqRuntime, t: store.ThreadRow, body: MergeBackRequest) -> MergeBackReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { http.Answered } {
     let found = std.sync.Shared.with_mutex<store.Store, Option<store.ThreadLineage>>(fx.db) { mut s => s.get_thread_lineage(t.id) ?? .None }
@@ -1563,13 +1773,23 @@ priv fn merge_thread_back(fx: FalqRuntime, t: store.ThreadRow, body: MergeBackRe
     if applied { message.push("\nIts file changes were applied here, uncommitted.") }
     message.push("\n\n${if summary.is_empty() { "It gave no answer." } else { agent.bound_subagent_summary(summary) }}")
     message = redact(fx, message)
+    let meta = redact_json(fx, std.json.encode(MergeBackMeta {
+        child_thread_id: t.id.clone(),
+        title: t.title.clone(),
+        relationship: lineage.relationship.clone(),
+        harness: if t.harness.is_empty() { "adk" } else { t.harness.clone() },
+        model: t.model.clone(),
+        worktree_branch: lineage.worktree_branch.clone(),
+        branch: lineage.worktree_branch.clone(),
+        patch_applied: applied,
+    }))
     let now_ms = wall_ms()
     let id = fresh_op_id("merge")
     let saved = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
         try {
             backfill_timeline(mut s, parent)?
             let _ = s.append_event(store.EventRow { id: id.clone(), thread_id: parent.clone(), author: "user", text: message.clone(), created_at: now_ms })?
-            let _ = s.append_turn_item(store.TurnItemRow { id: "${id}:item", thread_id: parent.clone(), turn_id: "", kind: "user", content: message.clone(), created_at: now_ms })?
+            let _ = s.append_turn_item(store.TurnItemRow { id: "${id}:item", thread_id: parent.clone(), turn_id: "", kind: "user", content: message.clone(), meta_json: meta, created_at: now_ms })?
             if s.get_thread(parent)? is .Some(row) { publish_thread_row(fx.hub, row) }
             .Ok(())
         } catch {
@@ -1593,6 +1813,8 @@ pub layer FalqWebApiLive(
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
 ): FalqWebApi needs { agent.AcpSessions, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.McpTools, WebTools, agent.Embedder } {
     let commands: std.sync.Shared<std.sync.Mutex<CommandCache>> = std.sync.Shared.new_mutex<CommandCache>(CommandCache {})
+    let dirs: std.sync.Shared<std.sync.Mutex<Map<str, DirListing>>> = std.sync.Shared.new_mutex<Map<str, DirListing>>(Map.new())
+    let lines: std.sync.Shared<std.sync.Mutex<Map<str, LineIndex>>> = std.sync.Shared.new_mutex<Map<str, LineIndex>>(Map.new())
     let turn_files: std.sync.Shared<std.sync.Mutex<Map<str, TurnFilesSummary>>> = std.sync.Shared.new_mutex<Map<str, TurnFilesSummary>>(Map.new())
 
     fn bootstrap() -> BootstrapReply fails { http.Answered } {
@@ -1619,6 +1841,7 @@ pub layer FalqWebApiLive(
         }
         match read {
             .Ok(rows) => BootstrapReply {
+                environment_id: fx.environment_id.clone(),
                 epoch: epoch,
                 server_time_ms: wall_ms(),
                 sequence: seq,
@@ -1952,7 +2175,9 @@ pub layer FalqWebApiLive(
         if st.kind != .Dir {
             fail answered(400u16, "not_a_directory", "'${at.rel()}' is not a directory")
         }
-        list_entries(at, limit_of(limit, MAX_ENTRIES, MAX_ENTRIES), depth ?? 1u64)
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        list_entries_cached(fx.discovery_cache, dirs, at, st, limit_of(limit, MAX_ENTRIES, MAX_ENTRIES), depth ?? 1u64)
     }
 
     fn workspace_search(project_id: str, q: Option<str>, limit: Option<u64>, cwd: Option<str>) -> WorkspaceSearchReply fails { http.Answered } {
@@ -1970,8 +2195,8 @@ pub layer FalqWebApiLive(
         grep_files(root, m, limit_of(limit, 200u64, MAX_GREP_HITS))
     }
 
-    fn workspace_file(project_id: str, path: str, cwd: Option<str>) -> WorkspaceFileReply fails { http.Answered } {
-        read_project_file(project_path(cell, project_id, path, cwd ?? "")?)?
+    fn workspace_file(project_id: str, path: str, cwd: Option<str>, start_line: Option<u64>, line_count: Option<u64>) -> WorkspaceFileReply fails { http.Answered } {
+        read_project_file(project_path(cell, project_id, path, cwd ?? "")?, lines, start_line, line_count)?
     }
 
     fn workspace_raw(project_id: str, path: str, cwd: Option<str>, req: http.Request) -> http.Response fails { http.Answered } {
@@ -1999,6 +2224,8 @@ pub layer FalqWebApiLive(
             fits.push(file_revision(std.bytes.of_str(body.content).view_of()))
             .Some(fits)
         } else if body.if_revision is .Some(one) { .Some([one.clone()]) } else { .None }
+        // The watcher would say so too, only later.
+        defer std.sync.Shared.with<PromptDiscoveryCache, ()>(fx.discovery_cache) { c => c.invalidate_tree() }
         write_project_file(fx, at, body.content, wanted)?
     }
 
@@ -2123,12 +2350,6 @@ pub layer FalqWebApiLive(
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
         revoke_guest_share_for_thread(fx, id, share_id)?
-    }
-
-    fn dismiss_guest_msg(id: str, msg_id: str) -> OkReply fails { http.Answered } {
-        let fx = FalqRuntime.from_cell(cell)
-        defer FalqRuntime.close(move fx)
-        dismiss_guest_message(fx, id, msg_id)?
     }
 
     fn get_guest_thread(token: str) -> GuestThreadReply fails { http.Answered } {

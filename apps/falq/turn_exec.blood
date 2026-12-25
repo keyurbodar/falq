@@ -41,6 +41,10 @@ pub linear struct FalqRuntime {
     pub oauth_pending: std.sync.Shared<std.sync.Mutex<Map<str, agent.McpOAuthPending>>>
     /// The side questions being answered now; see [[ask_side_question]].
     pub side_runs: std.sync.Shared<std.sync.Mutex<SideRuns>>
+    /// Side questions for [[side_worker]].
+    pub side_jobs: std.sync.Shared<std.sync.Channel<SideJob>>
+    /// Has [[pump_terminals]] look at once; see [[wake_terminals]].
+    pub terminal_wake: std.sync.Shared<std.sync.Channel<bool>>
     /// The children turns have running.
     pub processes: agent.ProcessRegistry
     /// The same children on disk, for a server that takes over after a crash.
@@ -68,6 +72,8 @@ pub linear struct FalqRuntime {
     pub listen_port: std.sync.Shared<std.sync.Atomic<u64>>
     /// Canonical extension host state (UI build hashes, lifecycles, reload epoch) shared across HTTP, watcher, and `ext_apply`.
     pub ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>
+    /// Names the database for good; see `store.Store.get_or_create_environment_id`.
+    pub environment_id: str
     /// Only for the handle [[FalqRuntime.open]] made, whose close ends the runtime and so the children left in `processes`.
     /// Requests and turns close handles all the time, while the children of other turns run on.
     pub is_owner: bool
@@ -147,6 +153,8 @@ pub fn FalqRuntime.open(
         mcp_callers: std.sync.Shared.new_mutex<Map<u64, (str, str)>>(Map.new()),
         oauth_pending: std.sync.Shared.new_mutex<Map<str, agent.McpOAuthPending>>(Map.new()),
         side_runs: std.sync.Shared.new_mutex<SideRuns>(SideRuns.new()),
+        side_jobs: std.sync.Shared.new<std.sync.Channel<SideJob>>(std.sync.Channel.new<SideJob>(SIDE_QUEUE_CAP)),
+        terminal_wake: new_terminal_wake(),
         processes: agent.ProcessRegistry.new(),
         children: ChildJournal.new(db_path),
         acp_registry: std.sync.Shared.new_mutex<AcpRegistryCache>(AcpRegistryCache.new()),
@@ -162,6 +170,7 @@ pub fn FalqRuntime.open(
         orchestrator_secret: store.base64_encode(store.derive_master_key_32("falq:orchestrator:${jwt_secret}").view_of()),
         listen_port: std.sync.Shared.new_atomic<u64>(0u64),
         ext_host: std.sync.Shared.new_mutex<ExtHostState>(ExtHostState.new(default_ext_data_dir(home_dir))),
+        environment_id: std.sync.Shared.with_mutex<store.Store, str>(db) { mut s => s.get_or_create_environment_id() ?? "" },
         is_owner: true,
     }
 }
@@ -200,6 +209,8 @@ pub fn FalqRuntime.share(fx: FalqRuntime) -> FalqRuntime {
         mcp_callers: fx.mcp_callers.share(),
         oauth_pending: fx.oauth_pending.share(),
         side_runs: fx.side_runs.share(),
+        side_jobs: fx.side_jobs.share(),
+        terminal_wake: fx.terminal_wake.share(),
         processes: fx.processes.share(),
         children: fx.children.share(),
         acp_registry: fx.acp_registry.share(),
@@ -214,6 +225,7 @@ pub fn FalqRuntime.share(fx: FalqRuntime) -> FalqRuntime {
         orchestrator_secret: fx.orchestrator_secret.clone(),
         listen_port: fx.listen_port.share(),
         ext_host: fx.ext_host.share(),
+        environment_id: fx.environment_id.clone(),
         is_owner: false,
     }
 }
@@ -255,7 +267,7 @@ pub fn FalqRuntime.close(move fx: FalqRuntime) needs { std.sys.Fs, std.sys.Clock
         let _ = end_all_children(fx, CHILD_GRACE_MS)
         provide { agent.NoopProcessTracker } { close_native_sessions(fx.native_agents, .None) }
     }
-    let FalqRuntime { db, readers, hub, subagents, vec_cache, indexed_vectors, model_cache, discovery_cache, telemetry, mem_sink, turns, lua_plugins, confirming, file_guard, config_shared, scrubber, mcp_callers, oauth_pending, side_runs, processes, children, acp_registry, setups, clones, native_agents, leases, approvals, cohorts, waits, told_ends, listen_port, ext_host, .. } = move fx
+    let FalqRuntime { db, readers, hub, subagents, vec_cache, indexed_vectors, model_cache, discovery_cache, telemetry, mem_sink, turns, lua_plugins, confirming, file_guard, config_shared, scrubber, mcp_callers, oauth_pending, side_runs, side_jobs, terminal_wake, processes, children, acp_registry, setups, clones, native_agents, leases, approvals, cohorts, waits, told_ends, listen_port, ext_host, .. } = move fx
     std.sync.Shared.release_mutex<Map<str, CohortEntry>>(move cohorts)
     std.sync.Shared.release_mutex_with<CallWaits>(move waits) { move w => CallWaits.close(move w) }
     std.sync.Shared.release_mutex<Set<str>>(move told_ends)
@@ -269,6 +281,8 @@ pub fn FalqRuntime.close(move fx: FalqRuntime) needs { std.sys.Fs, std.sys.Clock
     std.sync.Shared.release_mutex<NativePoolState>(move native_agents)
     std.sync.Shared.release_mutex<durable.WorkspaceLeaseState>(move leases)
     std.sync.Shared.release_mutex<ApprovalBook>(move approvals)
+    std.sync.Shared.release_with<std.sync.Channel<SideJob>>(move side_jobs) { move ch => std.sync.Channel.release<SideJob>(move ch) }
+    release_terminal_wake(move terminal_wake)
     std.sync.Shared.release_mutex_with<SideRuns>(move side_runs) { move runs => SideRuns.close(move runs) }
     std.sync.Shared.release_mutex<Map<str, agent.McpOAuthPending>>(move oauth_pending)
     std.sync.Shared.release_mutex<Map<u64, (str, str)>>(move mcp_callers)
@@ -952,7 +966,9 @@ pub fn execute_turn(fx: FalqRuntime, job: agent.TurnJob) needs { std.sys.Fs, std
         let frame = std.json.encode(TurnStartedWire { turn_id: job.turn_id.clone(), thread_id: job.thread_id.clone(), prompt: job.prompt.clone(), created_at: job.created_at })
         agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "turn_started", frame)
     }
-    record_turn_start(fx, job)
+    let route = plan_turn_route(fx, job)
+    record_turn_start(fx, job, .Some(route.clone()))
+    if route.handoff is .Some(h) { agent.publish_live(fx.hub, agent.thread_topic(job.thread_id), "context_handoff", std.json.encode(h)) }
     // Messages between agents, which have a depth, do not say what the person's thread is about.
     if job.options.depth == 0u64 {
         maybe_auto_title_thread(fx, job.thread_id, job.prompt, attachment_names(fx, job.options.attachment_ids))
@@ -968,7 +984,7 @@ pub fn execute_turn(fx: FalqRuntime, job: agent.TurnJob) needs { std.sys.Fs, std
     let result: Result<agent.TurnOutcome, agent.LlmError> = scope {
         let tok = std.tasks.scope_token()
         let watcher = fork { agent.cancel_scope_on(abort, tok) }
-        let r = try run_agent(fx, job, listeners, track)
+        let r = try run_agent(fx, job, route, listeners, track)
         tok.cancel()
         std.tasks.Task.join_ok(move watcher)
         r
@@ -1279,7 +1295,7 @@ priv layer TurnLlm(config: std.sync.Shared<std.sync.Mutex<store.Config>>, from_c
 
 /// Builds the turn's context (Tier 1 compaction + tail, Tier 2 core + brief + AGENTS.md, Tier 3 auto-preloaded recall)
 /// and drives the harness it asks for. `active` are the plugins that also hear of the turn itself.
-priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob, active: ActivePlugins, track: std.sync.Shared<std.sync.Mutex<TurnTrack>>) -> agent.TurnOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpSessions, agent.AcpTerminalBridge, agent.McpTools, WebTools, agent.Embedder } fails { agent.LlmError } {
+priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob, route: TurnRoute, active: ActivePlugins, track: std.sync.Shared<std.sync.Mutex<TurnTrack>>) -> agent.TurnOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpSessions, agent.AcpTerminalBridge, agent.McpTools, WebTools, agent.Embedder } fails { agent.LlmError } {
     let id = job.thread_id.clone()
     let o = job.options.clone()
     let is_subagent = !o.parent_thread_id.is_empty()
@@ -1288,7 +1304,6 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob, active: ActivePlugins, tr
     if is_fresh {
         past = ThreadPast { compaction: .None, events: [], core_blocks: past.core_blocks.clone() }
     }
-    let history = past.events.clone()
     let own = load_thread(fx, id)
     // Tasks from before they had threads of their own work in their parent's directory.
     let thr = if own is .None && is_subagent { load_thread(fx, o.parent_thread_id) } else { own }
@@ -1318,11 +1333,10 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob, active: ActivePlugins, tr
     // Where relative paths of the turn's tools lead.
     let tool_root = if is_remote || cwd == "." { "" } else { cwd.clone() }
     let brief = if thr is .Some(t) { t.brief.clone() } else { "" }
-    let own_harness = if thr is .Some(t) && !(is_subagent && own is .None) && !t.harness.is_empty() { t.harness.clone() } else { "adk" }
-    let harness = if o.harness.is_empty() { own_harness.clone() } else { o.harness.clone() }
-    let tells_past = harness != own_harness && !history.is_empty()
-    let prompt = if tells_past {
-        "${harness_handoff(brief, past)}\n\n[Current Request]\n${job.prompt}"
+    let harness = route.harness.clone()
+    let effort = route.meta.reasoning_effort.clone()
+    let prompt = if route.tells_past {
+        "${handoff_line(route)}${harness_handoff(brief, past)}\n\n[Current Request]\n${job.prompt}"
     } else {
         job.prompt.clone()
     }
@@ -1344,13 +1358,9 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob, active: ActivePlugins, tr
                             machine_id: machine_id,
                             thread: thr,
                             prompt: prompt,
-                            handoff: if tells_past { "" } else { harness_handoff(brief, past) },
+                            handoff: if route.tells_past { "" } else { harness_handoff(brief, past) },
                             model: harness_model(fx, harness, o.model),
-                            reasoning_effort: if !o.reasoning_effort.is_empty() {
-                                o.reasoning_effort.clone()
-                            } else {
-                                o.config_overrides.lookup_str("thought_level") ?? (o.config_overrides.lookup_str("reasoning_effort") ?? "")
-                            },
+                            reasoning_effort: effort,
                             interaction_mode: o.interaction_mode.clone(),
                             runtime_mode: o.runtime_mode.clone(),
                             config_overrides: o.config_overrides.clone(),
@@ -1390,7 +1400,7 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob, active: ActivePlugins, tr
         response_schema_json: o.response_schema_json.clone(),
         // The loop asks about every tool then, and [[EditApprovals]] answers for the edits.
         runtime_mode: if o.runtime_mode == AUTO_ACCEPT_EDITS { agent.RUNTIME_APPROVAL_REQUIRED } else { o.runtime_mode.clone() },
-        reasoning_effort: o.reasoning_effort.clone(),
+        reasoning_effort: effort.clone(),
         allowed_tools: o.allowed_tools.clone(),
         cohort_id: o.cohort_id.clone(),
         completion_wake: o.completion_wake.clone(),
@@ -1422,7 +1432,7 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob, active: ActivePlugins, tr
                 MachineTools(if is_remote { machine_id } else { "" }, endpoint, fx.jwt_secret, tool_root),
             } {
                 provide { FalqServerTools(cell, job, is_remote, skills_cwd, work_root, active, tool_root), RememberedApprovals(fx.approvals, fx.db, id) } {
-                    provide { EditApprovals(o.runtime_mode == AUTO_ACCEPT_EDITS && !is_remote, cwd), RootedTools(tool_root), TurnLlm(fx.config_shared, from_config, thread_session_key(id), o.reasoning_effort) } {
+                    provide { EditApprovals(o.runtime_mode == AUTO_ACCEPT_EDITS && !is_remote, cwd), RootedTools(tool_root), TurnLlm(fx.config_shared, from_config, thread_session_key(id), effort) } {
                         agent.run_turn_durable_parallel(req, job.turn_id, hist_msgs.view_of())?
                     }
                 }

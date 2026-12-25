@@ -24,6 +24,8 @@ pub fn safe_child_env_keys() -> Vec<str> {
         "XDG_CACHE_HOME",
         "NO_COLOR",
         "COLORTERM",
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
         "EDITOR",
         "VISUAL",
     ]

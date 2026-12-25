@@ -141,8 +141,11 @@ priv fn routine_loop(
     stop: std.sync.WaitFlag,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout, agent.NodeTunnel } {
     let last_tick = std.sync.Atomic.new<u64>(0u64)
+    let last_prune = std.sync.Atomic.new<u64>(0u64)
     while !stop.wait_timeout(ROUTINE_POLL_NS) {
-        run_routine_tick(fx, last_tick, wall_ms().to_u64())
+        let now = wall_ms().to_u64()
+        run_routine_tick(fx, last_tick, now)
+        maybe_prune_storage(fx, last_prune, now)
     }
 }
 
@@ -169,12 +172,70 @@ priv fn turn_worker_task(
 priv fn watcher_tasks(
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
     ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
+    terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc, pty.PtySys, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.NodeTunnel } {
     scope {
         let t_cfg = fork { run_config_watcher(cell, stop) }
+        let t_setups = fork { worktree_setup_task(cell, terms, stop) }
+        let t_clones = fork { clone_task(cell, stop) }
+        let t_probe = fork { probe_installed_harnesses_boot(cell, stop) }
         run_extension_watcher(cell, ext_host, stop, .None)
         std.tasks.Task.join_ok(move t_cfg)
+        std.tasks.Task.join_ok(move t_setups)
+        std.tasks.Task.join_ok(move t_clones)
+        std.tasks.Task.join_ok(move t_probe)
+    }
+}
+
+priv fn worker_pool_tasks(
+    pool: http.WorkerPool,
+    control_pool: http.WorkerPool,
+    agent_pool: http.WorkerPool,
+) needs { std.tasks.Tasks, http.WorkerHandler, http.SseHub } {
+    scope {
+        let t_control = fork { control_pool.run() }
+        let t_agents = fork { agent_pool.run() }
+        pool.run()
+        std.tasks.Task.join_ok(move t_control)
+        std.tasks.Task.join_ok(move t_agents)
+    }
+}
+
+priv fn telemetry_export_tasks(
+    telemetry: FalqTelemetry,
+    otlp: OtlpSettings,
+    export_stop: std.sync.WaitFlag,
+) needs { std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, http.Client } {
+    scope {
+        let t_spans = fork {
+            if otlp.traces is .Some(c) {
+                run_span_export(telemetry, c, export_stop)
+            }
+        }
+        if otlp.logs is .Some(c) {
+            run_log_export(telemetry.logs, c)
+        }
+        std.tasks.Task.join_ok(move t_spans)
+    }
+}
+
+priv fn ws_tasks(
+    port: WsPort,
+    hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
+    limiter: ClientLimiter,
+    m: FalqMetrics,
+    ws_workers: u64,
+    watch_stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    logs: Option<FalqLogs>,
+) needs { std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, http.SseHub, agent.LiveFanout, FalqApi } {
+    scope {
+        let t_jobs = fork { std.tasks.for_n_unordered(ws_workers, ws_workers, { _i => run_ws_jobs(port) }) }
+        if (try run_ws_loop(port, hub, limiter, m)) is .Err(_) {
+            log_event(logs, .Error, "falq.ws", "websocket loop failed; /ws is unavailable until restart")
+            run_delta_flusher(hub, watch_stop)
+        }
+        std.tasks.Task.join_ok(move t_jobs)
     }
 }
 
@@ -686,157 +747,134 @@ priv fn run_falq(
             agent.VaultSecrets(secrets_db, settings.vault_key),
             FalqMcpInteraction(hub, cell),
             agent.McpToolsInteractive(mcp, env_snap),
-            FalqWebToolsLive(cooldowns, search_url, search_key),
-            ConfiguredEmbedder(embed_cfg),
-            HubAcpTerminals(terms, cell),
-            FalqApiLive(shared, settings.vault_key, settings.jwt_secret, hub, terms, subagents, cell),
-            FalqOpsApiLive(shared, terms, subagents, cell),
-            FalqWebApiLive(shared, hub, cell),
-            FalqOAuthLogins(cell, settings.vault_key, mcp_path, env_snap, public_url, oauth_cfg),
-            FalqServeWorker(cell, ext_host, settings.access_key, settings.jwt_secret),
-            FinishedWorkerReplies(cors.allowed),
         } {
-            if ask is .Some(a) {
-                srv.close()
-                release_tls(move tls_server)
-                provide { std.sys.Env.Fixed(env_snap.clone()) } {
-                    connect_mcp_servers(mcp, secrets_db, settings.vault_key.view_of(), fetch_cfg, share_logs(logs))
-                }
-                return scope {
-                    let t_turns = fork { turn_worker_task(cell, turn_workers) }
-                    let ok = answer_ask(fx, a)
-                    fx.turns.stop()
-                    std.tasks.Task.join_ok(move t_turns)
-                    ok
-                }
-            }
-            // The CA of a certificate may be one that no harness knows, so over TLS they go without the orchestrator.
-            if !secure { std.sync.Shared.with<std.sync.Atomic<u64>, ()>(fx.listen_port) { p => p.store(srv.port().to_u64(), std.sync.Ordering.Release) } }
-            // Before any child of this server starts.
-            let reaped = fx.children.reap_stale()
-            restore_harness_models(fx)
-            let resumed = resume_incomplete_turns(fx)
-            log_event(logs, .Info, "falq.serve", "falq server listening on port ${srv.port()} (resumed_turns=${resumed}, reaped_children=${reaped}, inotify=${inotify_ok})")
-            if secure {
-                log_event(logs, .Warn, "falq.serve", "serving over TLS, which cannot carry WebSockets yet: live updates over /ws, terminals and remote nodes are unavailable")
-            }
-            scope {
-                let t_pool = fork { pool.run() }
-                let t_control = fork { control_pool.run() }
-                let t_agents = fork { agent_pool.run() }
-                let t_turns = fork { turn_worker_task(cell, turn_workers) }
-                let t_memory = fork { memory_worker_task(mem_lane, cell) }
-                let t_routines = fork { routine_task(cell, routine_stop) }
-                let t_setups = fork { worktree_setup_task(cell, terms, watch_stop) }
-                let t_clones = fork { clone_task(cell, watch_stop) }
-                let t_sockets = fork { run_socket_workers(lane, ledger, registry, terms, shared, hub) }
-                let t_mcp = fork {
+            provide {
+                FalqWebToolsLive(cooldowns, search_url, search_key),
+                ConfiguredEmbedder(embed_cfg),
+                HubAcpTerminals(terms, cell),
+                FalqApiLive(shared, settings.vault_key, settings.jwt_secret, hub, terms, subagents, cell),
+                FalqOpsApiLive(shared, terms, subagents, cell),
+                FalqWebApiLive(shared, hub, cell),
+                FalqOAuthLogins(cell, settings.vault_key, mcp_path, env_snap, public_url, oauth_cfg),
+                FalqServeWorker(cell, ext_host, settings.access_key, settings.jwt_secret),
+                FinishedWorkerReplies(cors.allowed),
+            } {
+                if ask is .Some(a) {
+                    srv.close()
+                    release_tls(move tls_server)
                     provide { std.sys.Env.Fixed(env_snap.clone()) } {
-                        connect_mcp_servers(mcp, shared, settings.vault_key.view_of(), fetch_cfg, share_logs(logs))
-                        run_mcp_watcher(mcp_path, mcp, shared, hub, settings.vault_key.view_of(), fetch_cfg, watch_stop, share_logs(logs))
+                        connect_mcp_servers(mcp, secrets_db, settings.vault_key.view_of(), fetch_cfg, share_logs(logs))
+                    }
+                    return scope {
+                        let t_turns = fork { turn_worker_task(cell, turn_workers) }
+                        let ok = answer_ask(fx, a)
+                        fx.turns.stop()
+                        std.tasks.Task.join_ok(move t_turns)
+                        ok
                     }
                 }
-                // The collector is the operator's own, often plain HTTP on this machine.
-                let t_spans = fork {
-                    if otlp.traces is .Some(c) {
+                // The CA of a certificate may be one that no harness knows, so over TLS they go without the orchestrator.
+                if !secure { std.sync.Shared.with<std.sync.Atomic<u64>, ()>(fx.listen_port) { p => p.store(srv.port().to_u64(), std.sync.Ordering.Release) } }
+                // Before any child of this server starts.
+                let reaped = fx.children.reap_stale()
+                restore_harness_models(fx)
+                let resumed = resume_incomplete_turns(fx)
+                log_event(logs, .Info, "falq.serve", "falq server listening on port ${srv.port()} (resumed_turns=${resumed}, reaped_children=${reaped}, inotify=${inotify_ok})")
+                if secure {
+                    log_event(logs, .Warn, "falq.serve", "serving over TLS, which cannot carry WebSockets yet: live updates over /ws, terminals and remote nodes are unavailable")
+                }
+                scope {
+                    let t_pools = fork { worker_pool_tasks(pool, control_pool, agent_pool) }
+                    let t_turns = fork { turn_worker_task(cell, turn_workers) }
+                    let t_memory = fork { memory_worker_task(mem_lane, cell) }
+                    let t_routines = fork { routine_task(cell, routine_stop) }
+                    let t_sockets = fork { run_socket_workers(lane, ledger, registry, terms, shared, hub) }
+                    let t_mcp = fork {
+                        provide { std.sys.Env.Fixed(env_snap.clone()) } {
+                            connect_mcp_servers(mcp, shared, settings.vault_key.view_of(), fetch_cfg, share_logs(logs))
+                            run_mcp_watcher(mcp_path, mcp, shared, hub, settings.vault_key.view_of(), fetch_cfg, watch_stop, share_logs(logs))
+                        }
+                    }
+                    let t_otel = fork {
                         provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
-                            run_span_export(telemetry, c, export_stop)
+                            telemetry_export_tasks(telemetry, otlp, export_stop)
                         }
                     }
-                }
-                let t_logs = fork {
-                    if otlp.logs is .Some(c) {
-                        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
-                            run_log_export(telemetry.logs, c)
+                    let t_watch = fork {
+                        run_multi_project_watch_cached(shared, watch_dir, hub, watch_stop, discovery_cache)
+                    }
+                    let t_cfg_watch = fork {
+                        watcher_tasks(cell, ext_host, terms, watch_stop)
+                    }
+                    let t_ws = fork { ws_tasks(port, hub, limiter, m, ws_workers, watch_stop, logs) }
+                    // Turns and sockets are told first, so the HTTP drain that follows has little to wait for.
+                    let t_signal = fork {
+                        // The signals are blocked, so a server that cannot watch them could not be stopped.
+                        if (try stop_on_signal(server, hub, port, cell, routine_stop)) is .Err(_) {
+                            log_event(logs, .Error, "falq.serve", "cannot watch for SIGTERM; shutting down")
+                            server.shutdown()
                         }
                     }
-                }
-                let t_watch = fork {
-                    run_multi_project_watch_cached(shared, watch_dir, hub, watch_stop, discovery_cache)
-                }
-                let t_cfg_watch = fork {
-                    watcher_tasks(cell, ext_host, watch_stop)
-                }
-                let t_ws = fork {
-                    if (try run_ws_loop(port, hub, limiter, m)) is .Err(_) {
-                        log_event(logs, .Error, "falq.ws", "websocket loop failed; /ws is unavailable until restart")
-                        run_delta_flusher(hub, watch_stop)
-                    }
-                }
-                let t_jobs = fork { std.tasks.for_n_unordered(ws_workers, ws_workers, { _i => run_ws_jobs(port) }) }
-                // Turns and sockets are told first, so the HTTP drain that follows has little to wait for.
-                let t_signal = fork {
-                    // The signals are blocked, so a server that cannot watch them could not be stopped.
-                    if (try stop_on_signal(server, hub, port, cell, routine_stop)) is .Err(_) {
-                        log_event(logs, .Error, "falq.serve", "cannot watch for SIGTERM; shutting down")
-                        server.shutdown()
-                    }
-                }
-                let ran: Result<(), str> = provide {
-                    FalqLanes(control_pool, pool, agent_pool),
-                    http.PipeLane.None,
-                    WsAcceptor.Port(port),
-                    FalqTicker(registry, m),
-                    FalqRouteTable,
-                    FalqEdge,
-                    FalqExtApi(cell, ext_host, settings.access_key, settings.jwt_secret, false),
-                    http.Exchange.FromApp,
-                    FalqSessionExchange(settings.access_key, settings.jwt_secret, limiter, hub, m, shared),
-                    FalqGateway(settings.access_key, settings.jwt_secret, limiter, m, shared, ledger, lane),
-                    OAuthCallbackGate(limiter, m),
-                    WebAppExchange(web, limiter, m),
-                } {
-                    try {
-                        if move tls_server is .Some(t) {
-                            srv.run_tls(move t)?
-                        } else {
-                            srv.run()?
+                    let ran: Result<(), str> = provide {
+                        FalqLanes(control_pool, pool, agent_pool),
+                        http.PipeLane.None,
+                        WsAcceptor.Port(port),
+                        FalqTicker(registry, m),
+                        FalqRouteTable,
+                        FalqEdge,
+                        FalqExtApi(cell, ext_host, settings.access_key, settings.jwt_secret, false),
+                        http.Exchange.FromApp,
+                        FalqSessionExchange(settings.access_key, settings.jwt_secret, limiter, hub, m, shared),
+                        FalqGateway(settings.access_key, settings.jwt_secret, limiter, m, shared, ledger, lane),
+                        OAuthCallbackGate(limiter, m),
+                        WebAppExchange(web, limiter, m),
+                    } {
+                        try {
+                            if move tls_server is .Some(t) {
+                                srv.run_tls(move t)?
+                            } else {
+                                srv.run()?
+                            }
+                            .Ok(())
+                        } catch {
+                            std.sys.IoError { path, .. } => .Err("io error ${path}")
+                            err => .Err(std.text.show(err))
                         }
-                        .Ok(())
-                    } catch {
-                        std.sys.IoError { path, .. } => .Err("io error ${path}")
-                        err => .Err(std.text.show(err))
                     }
+                    fx.turns.stop()
+                    stop_side_questions(fx)
+                    mem_lane.close()
+                    routine_stop.notify_all()
+                    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(watch_stop, { a => a.store(true, std.sync.Ordering.Release) })
+                    stop_turns(hub)
+                    stop_sockets(lane, registry, terms)
+                    let _ = end_all_children(fx, CHILD_GRACE_MS)
+                    port.stop()
+                    pool.close()
+                    control_pool.close()
+                    agent_pool.close()
+                    std.tasks.Task.join_ok(move t_signal)
+                    std.tasks.Task.join_ok(move t_pools)
+                    std.tasks.Task.join_ok(move t_turns)
+                    std.tasks.Task.join_ok(move t_memory)
+                    std.tasks.Task.join_ok(move t_routines)
+                    std.tasks.Task.join_ok(move t_sockets)
+                    std.tasks.Task.join_ok(move t_mcp)
+                    std.tasks.Task.join_ok(move t_watch)
+                    std.tasks.Task.join_ok(move t_cfg_watch)
+                    std.tasks.Task.join_ok(move t_ws)
+                    if ran is .Err(why) {
+                        log_event(logs, .Error, "falq.serve", "falq server failed: ${why}")
+                    }
+                    // Last, so that the turns that just ended are exported too.
+                    export_stop.notify_all()
+                    telemetry.logs.stop_export()
+                    std.tasks.Task.join_ok(move t_otel)
+                    if ran is .Err(_) {
+                        fail std.sys.IoError { kind: .Other { code: 0i32 }, path: "falq.serve" }
+                    }
+                    true
                 }
-                fx.turns.stop()
-                stop_side_questions(fx)
-                mem_lane.close()
-                routine_stop.notify_all()
-                std.sync.Shared.with<std.sync.Atomic<bool>, ()>(watch_stop, { a => a.store(true, std.sync.Ordering.Release) })
-                stop_turns(hub)
-                stop_sockets(lane, registry, terms)
-                let _ = end_all_children(fx, CHILD_GRACE_MS)
-                port.stop()
-                pool.close()
-                control_pool.close()
-                agent_pool.close()
-                std.tasks.Task.join_ok(move t_signal)
-                std.tasks.Task.join_ok(move t_pool)
-                std.tasks.Task.join_ok(move t_control)
-                std.tasks.Task.join_ok(move t_agents)
-                std.tasks.Task.join_ok(move t_turns)
-                std.tasks.Task.join_ok(move t_memory)
-                std.tasks.Task.join_ok(move t_routines)
-                std.tasks.Task.join_ok(move t_setups)
-                std.tasks.Task.join_ok(move t_clones)
-                std.tasks.Task.join_ok(move t_sockets)
-                std.tasks.Task.join_ok(move t_mcp)
-                std.tasks.Task.join_ok(move t_watch)
-                std.tasks.Task.join_ok(move t_cfg_watch)
-                std.tasks.Task.join_ok(move t_jobs)
-                std.tasks.Task.join_ok(move t_ws)
-                if ran is .Err(why) {
-                    log_event(logs, .Error, "falq.serve", "falq server failed: ${why}")
-                }
-                // Last, so that the turns that just ended are exported too.
-                export_stop.notify_all()
-                telemetry.logs.stop_export()
-                std.tasks.Task.join_ok(move t_spans)
-                std.tasks.Task.join_ok(move t_logs)
-                if ran is .Err(_) {
-                    fail std.sys.IoError { kind: .Other { code: 0i32 }, path: "falq.serve" }
-                }
-                true
             }
         }
     }

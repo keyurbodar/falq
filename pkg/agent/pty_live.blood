@@ -20,7 +20,7 @@ pub fn run_live_pty(
     let opts = pty.SpawnOptions {
         cwd: cwd.clone(),
         size: pty.WinSize.new(r, c),
-        env: sanitized_pty_env_from(base_env.view_of(), []),
+        env: interactive_pty_env_from(base_env.view_of(), []),
     }
     let p: pty.Pty = pty.Pty.spawn("/bin/sh", ["-c", command.clone()], opts)?
     let buf = std.bytes.Bytes.with_capacity(4096u64)

@@ -31,15 +31,279 @@ pub struct HarnessStatusReply {
 @derive(std.Json)
 priv struct ProbedProgram {
     pub version: str = ""
+    pub models: Vec<agent.CatalogModel> = []
 }
 
 /// How long an agent may take after its session is open to announce the rest.
 priv const PROBE_GRACE_MS: u64 = 5_000u64
+/// How long a boot probe considers a cached provider status fresh (1 hour).
+priv const BOOT_PROBE_MAX_AGE_MS: i64 = 3_600_000i64
+
+/// Builds rich `CatalogModel` entries from an ACP session snapshot: prefers `configOptions[category=="model"]`
+/// (clean base model ids + display names) and attaches effort levels from `thought_level` / `reasoning_effort`
+/// config options when advertised, falling back to `available_models` and `known_reasoning_efforts`.
+pub fn catalog_models_from_acp_snapshot(harness_id: str, snap: agent.AcpSessionSnapshot) -> Vec<agent.CatalogModel> {
+    let opts = std.json.decode<Vec<agent.AcpConfigOptionState>>(snap.config_options_json) ?? []
+    let efforts: Vec<str> = []
+    let model_opt: Option<agent.AcpConfigOptionState> = .None
+    for o in opts {
+        if (o.category == "thought_level" || o.category == "reasoning_effort" || o.id == "thought_level" || o.id == "reasoning_effort") && !o.values.is_empty() {
+            efforts = o.values.clone()
+        }
+        if (o.category == "model" || o.id == "model") && !o.values.is_empty() && model_opt is .None {
+            model_opt = .Some(o.clone())
+        }
+    }
+    let out: Vec<agent.CatalogModel> = []
+    let seen: Set<str> = Set.new()
+    if model_opt is .Some(mo) {
+        for i in 0u64..mo.values.len() {
+            let raw = mo.values[i].clone()
+            if raw.is_empty() || !seen.insert(raw.clone()) { continue }
+            let disp = if i < mo.value_names.len() && !mo.value_names[i].is_empty() { mo.value_names[i].clone() } else { raw.clone() }
+            let eff = if !efforts.is_empty() { efforts.clone() } else { agent.known_reasoning_efforts(raw) }
+            out.push(agent.CatalogModel {
+                id: if raw.contains("/") { raw.clone() } else { "${harness_id}/${raw}" },
+                provider: harness_id.clone(),
+                display_name: disp,
+                owned_by: harness_id.clone(),
+                reasoning_efforts: eff,
+            })
+        }
+        if !out.is_empty() {
+            return out
+        }
+    }
+    for m in snap.available_models {
+        if m.is_empty() || !seen.insert(m.clone()) { continue }
+        let eff = if !efforts.is_empty() { efforts.clone() } else { agent.known_reasoning_efforts(m) }
+        out.push(agent.CatalogModel {
+            id: if m.contains("/") { m.clone() } else { "${harness_id}/${m}" },
+            provider: harness_id.clone(),
+            display_name: m.clone(),
+            owned_by: harness_id.clone(),
+            reasoning_efforts: eff,
+        })
+    }
+    out
+}
+
+/// Parses the `control_response` to Claude's `initialize` request into live `CatalogModel` rows.
+pub fn parse_claude_init_models(harness_id: str, line: str) -> Option<Vec<agent.CatalogModel>> {
+    let v = (try std.json.Value.parse(line)).ok()?
+    if (v.get_view("type")? .as_str() ?? "") != "control_response" {
+        return .None
+    }
+    let resp = v.get_view("response")?
+    if (resp.get_view("subtype")? .as_str() ?? "") != "success" {
+        return .None
+    }
+    let inner = resp.get_view("response")?
+    let arr = inner.get_view("models")?
+    if !arr.is_array() {
+        return .Some([])
+    }
+    let out: Vec<agent.CatalogModel> = []
+    let seen: Set<str> = Set.new()
+    for i in 0u64..arr.len() {
+        let .Some(item) = arr.at_view(i) else { continue }
+        let val = if item.get_view("value") is .Some(x) { x.as_str() ?? "" } else { "" }
+        if val == "default" { continue }
+        let resolved = if item.get_view("resolvedModel") is .Some(x) { x.as_str() ?? "" } else { "" }
+        let wire_id = if !resolved.is_empty() { resolved } else { val }
+        if wire_id.is_empty() || !seen.insert(wire_id.clone()) { continue }
+        let disp = if item.get_view("displayName") is .Some(x) { x.as_str() ?? "" } else { "" }
+        let efforts: Vec<str> = []
+        if item.get_view("supportedEffortLevels") is .Some(ea) && ea.is_array() {
+            for j in 0u64..ea.len() {
+                if ea.at_view(j) is .Some(ev) && ev.as_str() is .Some(s) && !s.is_empty() {
+                    efforts.push(s)
+                }
+            }
+        }
+        if efforts.is_empty() {
+            let supports = if item.get_view("supportsEffort") is .Some(x) { x.as_bool() ?? false } else { false }
+            if supports {
+                efforts = agent.known_reasoning_efforts(wire_id)
+            }
+        }
+        out.push(agent.CatalogModel {
+            id: if wire_id.contains("/") { wire_id.clone() } else { "${harness_id}/${wire_id}" },
+            provider: harness_id.clone(),
+            display_name: if !disp.is_empty() { disp } else { wire_id.clone() },
+            owned_by: harness_id.clone(),
+            reasoning_efforts: efforts,
+        })
+    }
+    .Some(out)
+}
+
+/// Parses Pi's `get_available_models` RPC response into live `CatalogModel` rows.
+pub fn parse_pi_models_response(harness_id: str, line: str) -> Option<Vec<agent.CatalogModel>> {
+    let v = (try std.json.Value.parse(line)).ok()?
+    if (v.get_view("type")? .as_str() ?? "") != "response" {
+        return .None
+    }
+    if (v.get_view("command")? .as_str() ?? "") != "get_available_models" {
+        return .None
+    }
+    if !(v.get_view("success")? .as_bool() ?? false) {
+        return .Some([])
+    }
+    let data = v.get_view("data")?
+    let arr = data.get_view("models")?
+    if !arr.is_array() {
+        return .Some([])
+    }
+    let out: Vec<agent.CatalogModel> = []
+    let seen: Set<str> = Set.new()
+    for i in 0u64..arr.len() {
+        let .Some(item) = arr.at_view(i) else { continue }
+        let raw_id = if item.get_view("id") is .Some(x) { x.as_str() ?? "" } else { "" }
+        if raw_id.is_empty() { continue }
+        let prov = if item.get_view("provider") is .Some(x) { x.as_str() ?? "" } else { "" }
+        let wire_id = if !prov.is_empty() && !raw_id.contains("/") { "${prov}/${raw_id}" } else { raw_id.clone() }
+        if !seen.insert(wire_id.clone()) { continue }
+        let disp = if item.get_view("name") is .Some(x) { x.as_str() ?? "" } else { "" }
+        let ctx_len = if item.get_view("contextWindow") is .Some(x) && x.as_i64() is .Some(n) && n > 0i64 { n.to_u64() } else { 0u64 }
+        let reasoning = if item.get_view("reasoning") is .Some(x) { x.as_bool() ?? false } else { false }
+        let efforts: Vec<str> = []
+        if item.get_view("thinkingLevelMap") is .Some(tm) && tm.is_object() {
+            for level in ["low", "medium", "high", "xhigh", "max"] {
+                if tm.get_view(level) is .Some(lv) && !lv.is_null() {
+                    efforts.push(level.clone())
+                }
+            }
+        }
+        if efforts.is_empty() && reasoning {
+            efforts = ["low", "medium", "high"]
+        }
+        out.push(agent.CatalogModel {
+            id: "${harness_id}/${wire_id}",
+            provider: harness_id.clone(),
+            display_name: if !disp.is_empty() { disp } else { raw_id.clone() },
+            owned_by: harness_id.clone(),
+            context_length: ctx_len,
+            reasoning_efforts: efforts,
+        })
+    }
+    .Some(out)
+}
+
+/// Runs a short-lived stdio JSON-line probe (zero tokens billed), cleans up the process on return.
+priv fn probe_stdio_models(
+    fx: FalqRuntime,
+    program: str,
+    args: Vec<str>,
+    cwd: str,
+    extra_env: Vec<str>,
+    request_line: str,
+    label: str,
+    parse: str -> Option<Vec<agent.CatalogModel>>,
+) -> Vec<agent.CatalogModel> needs { std.sys.Process, std.sys.Clock, agent.ProcessTracker } {
+    let env = agent.merge_child_env(fx.base_child_env.view_of(), extra_env.view_of())
+    let spawned = try std.sys.spawn_io(
+        std.sys.Command {
+            program: program.clone(),
+            args: args.clone(),
+            cwd: cwd.clone(),
+            env: .Some(env),
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 0u64,
+        },
+        std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true },
+    )
+    let .Ok(child) = spawned else { return [] }
+    let pid = child.pid()
+    agent.ProcessTracker.track(pid, pid, label)
+    let found: Vec<agent.CatalogModel> = []
+    if (try child.write_all(std.bytes.of_str("${request_line}\n").view_of())).is_ok() {
+        let rx = agent.LineBuf.new()
+        let deadline = std.sys.Clock.now() + PROBE_GRACE_MS * 1_000_000u64
+        while std.sys.Clock.now() < deadline {
+            let eof = match (try rx.read_from(mut child, 50u64)) {
+                .Ok(0u64) => true
+                .Ok(_) => false
+                .Err(std.sys.IoError { kind: .TimedOut, .. }) => false
+                .Err(_) => true
+            }
+            let done = false
+            while rx.next_line() is .Some(raw) {
+                let text = std.text.from_utf8_lossy(raw.view_of()).trim()
+                if text.is_empty() { continue }
+                if parse(text) is .Some(models) {
+                    found = models
+                    done = true
+                    break
+                }
+            }
+            if done || eof || (child.try_wait() ?? .None) is .Some(_) {
+                break
+            }
+        }
+    }
+    agent.ProcessTracker.untrack(pid)
+    std.sys.IoChild.abort(move child)
+    found
+}
+
+priv fn harness_env_pairs(h: store.HarnessConfig) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in h.env.keys_view() {
+        if h.env.lookup_str(k) is .Some(v) {
+            out.push("${k}=${v}")
+        }
+    }
+    out
+}
+
+priv fn probe_claude_live(fx: FalqRuntime, id: str, h: store.HarnessConfig, cwd: str) -> Vec<agent.CatalogModel> needs { std.sys.Process, std.sys.Clock, agent.ProcessTracker } {
+    let args: Vec<str> = ["--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]
+    probe_stdio_models(
+        fx,
+        h.command,
+        args,
+        cwd,
+        harness_env_pairs(h),
+        agent.encode_claude_init_request("falq-probe"),
+        "probe:${id}",
+        { line => parse_claude_init_models(id, line) },
+    )
+}
+
+priv fn probe_pi_live(fx: FalqRuntime, id: str, h: store.HarnessConfig, cwd: str) -> Vec<agent.CatalogModel> needs { std.sys.Process, std.sys.Clock, agent.ProcessTracker } {
+    let args: Vec<str> = if h.args.is_empty() { ["--mode", "rpc"] } else { h.args.clone() }
+    probe_stdio_models(
+        fx,
+        h.command,
+        args,
+        cwd,
+        harness_env_pairs(h),
+        agent.encode_pi_get_models("falq-probe"),
+        "probe:${id}",
+        { line => parse_pi_models_response(id, line) },
+    )
+}
+
+priv fn config_harness_models(harness_id: str, ids: Vec<str>) -> Vec<agent.CatalogModel> {
+    [agent.CatalogModel {
+        id: if m.contains("/") { m.clone() } else { "${harness_id}/${m}" },
+        provider: harness_id.clone(),
+        display_name: m.clone(),
+        owned_by: harness_id.clone(),
+        reasoning_efforts: agent.known_reasoning_efforts(m),
+    } for m in ids if !m.is_empty()]
+}
 
 priv fn status_reply(row: store.ProviderStatusRow, cached: bool) -> HarnessStatusReply {
     let snapshot = (try std.json.decode<agent.AcpSessionSnapshot>(row.payload_json)).ok()
-    let offered: Vec<str> = if snapshot is .Some(s) { s.available_models.clone() } else { [] }
     let program = std.json.decode<ProbedProgram>(row.payload_json) ?? ProbedProgram {}
+    let models = if snapshot is .Some(s) {
+        catalog_models_from_acp_snapshot(row.harness_id, s)
+    } else {
+        program.models.clone()
+    }
     HarnessStatusReply {
         harness_id: row.harness_id.clone(),
         ok: row.ok,
@@ -48,7 +312,7 @@ priv fn status_reply(row: store.ProviderStatusRow, cached: bool) -> HarnessStatu
         cached: cached,
         snapshot: snapshot,
         version: program.version.clone(),
-        models: [agent.CatalogModel { id: m.clone(), provider: row.harness_id.clone(), reasoning_efforts: agent.known_reasoning_efforts(m) } for m in offered],
+        models: models,
     }
 }
 
@@ -99,7 +363,11 @@ priv fn probe_harness(fx: FalqRuntime, id: str, body: HarnessProbeRequest) -> Ha
     let h = known_harness(fx, id)?
     let known = std.sync.Shared.with_mutex<store.Store, Option<store.ProviderStatusRow>>(fx.db) { mut s => s.get_provider_status(id) ?? .None }
     if known is .Some(row) && body.max_age_ms > 0i64 && wall_ms() - row.probed_at_ms <= body.max_age_ms {
-        return status_reply(row, true)
+        let reply = status_reply(row, true)
+        if !reply.models.is_empty() {
+            offer_harness_catalog_models(fx, id, reply.models)
+        }
+        return reply
     }
     let cwd = idle_agent_cwd(fx, body.cwd)?
     let row = store.ProviderStatusRow { harness_id: id.clone(), ok: false, payload_json: "{}", probed_at_ms: wall_ms() }
@@ -112,14 +380,27 @@ priv fn probe_harness(fx: FalqRuntime, id: str, body: HarnessProbeRequest) -> Ha
             .Ok(snap) => {
                 row.ok = true
                 row.payload_json = std.json.encode(snap)
-                offer_harness_models(fx, id, snap.available_models)
+                offer_harness_catalog_models(fx, id, catalog_models_from_acp_snapshot(id, snap))
             }
             .Err(e) => row.error = redact(fx, e.message)
         }
     } else {
         row.ok = installed_harnesses(fx).any({ p => p.id == id && p.installed })
         if row.ok {
-            row.payload_json = std.json.encode(ProbedProgram { version: program_version(fx, h.command) })
+            let live_models: Vec<agent.CatalogModel> = provide { RuntimeProcessTracker(fx.processes, fx.children, "probe:${id}") } {
+                if h.driver == "claude-stream-json" || h.driver == "claude-stream" {
+                    probe_claude_live(fx, id, h, cwd)
+                } else if h.driver == "pi-rpc" {
+                    probe_pi_live(fx, id, h, cwd)
+                } else {
+                    []
+                }
+            }
+            let models = if !live_models.is_empty() { live_models } else { config_harness_models(id, h.models) }
+            row.payload_json = std.json.encode(ProbedProgram { version: program_version(fx, h.command), models: models.clone() })
+            if !models.is_empty() {
+                offer_harness_catalog_models(fx, id, models)
+            }
         } else {
             row.error = "'${h.command}' is not installed"
         }
@@ -141,10 +422,37 @@ priv fn harness_statuses(fx: FalqRuntime) -> Vec<HarnessStatusReply> needs { std
     }
 }
 
-/// Offers the models that earlier probes found, without starting any agent. For the start of the server.
+/// Offers configured `[harnesses.<id>].models` and models cached from earlier probes, without starting any agent.
+/// Runs synchronously at server boot so the model picker is populated at 0 ms.
 priv fn restore_harness_models(fx: FalqRuntime) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    for (id, h) in fx.current_config().effective_harnesses() {
+        if !h.models.is_empty() {
+            offer_harness_catalog_models(fx, id, config_harness_models(id, h.models))
+        }
+    }
     for s in harness_statuses(fx) {
-        if s.snapshot is .Some(snap) { offer_harness_models(fx, s.harness_id, snap.available_models) }
+        if !s.models.is_empty() {
+            offer_harness_catalog_models(fx, s.harness_id, s.models)
+        }
+    }
+}
+
+/// Non-blocking boot discovery: probes every installed external harness whose cached status is missing or stale,
+/// broadcasting `models_updated` and `harness_updated` as each completes.
+priv fn probe_installed_harnesses_boot(
+    cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
+    let fx = FalqRuntime.from_cell(cell)
+    defer FalqRuntime.close(move fx)
+    for h in installed_harnesses(fx) {
+        if is_stopped(stop) {
+            return
+        }
+        if h.id == "adk" || !h.installed {
+            continue
+        }
+        let _ = (try probe_harness(fx, h.id, HarnessProbeRequest { max_age_ms: BOOT_PROBE_MAX_AGE_MS })).is_ok()
     }
 }
 

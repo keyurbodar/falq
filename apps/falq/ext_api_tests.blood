@@ -363,7 +363,7 @@ test "falq ext CLI new/info/check/apply/errors/reset and agent ext_* tools refus
         defer { td.close() ?? () }
         let home = "${td.path()}/home"
         std.sys.Fs.make_dir_all(home)?
-        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone()), ("PWD", td.path()), ("PATH", "/usr/local/bin:/usr/bin:/bin:${std.sys.Env.var("HOME") ?? ""}/.bun/bin")])?) } {
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone()), ("PWD", td.path()), ("FALQ_URL", "http://127.0.0.1:1"), ("PATH", "/usr/local/bin:/usr/bin:/bin:${std.sys.Env.var("HOME") ?? ""}/.bun/bin")])?) } {
             assert run_cli_ext(["new", "my-ui", "--ui"]) == 0u8
             assert run_cli_ext(["new", "my-lua", "--lua"]) == 0u8
             assert run_cli_ext(["new", "my-theme", "--theme"]) == 0u8

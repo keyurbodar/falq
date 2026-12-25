@@ -476,7 +476,7 @@ pub fn default_harnesses() -> Vec<(str, HarnessConfig)> {
         }),
         ("codex", HarnessConfig { driver: "acp", command: "codex-acp", args: [], enabled: true }),
         ("opencode", HarnessConfig { driver: "acp", command: "opencode", args: ["acp"], enabled: true }),
-        ("antigravity", HarnessConfig { driver: "acp", command: "antigravity-acp", args: [], enabled: true }),
+        ("antigravity", HarnessConfig { driver: "acp", command: "agy", args: ["acp"], enabled: true }),
         ("pi", HarnessConfig { driver: "pi-rpc", command: "pi", args: ["--mode", "rpc"], enabled: true }),
     ]
 }

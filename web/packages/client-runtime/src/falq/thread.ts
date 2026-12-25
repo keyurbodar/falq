@@ -84,14 +84,14 @@ const SESSION_CAPABILITIES: OrchestrationV2ProviderSession["capabilities"] = {
   sessions: {
     supportsMultipleProviderThreadsPerSession: false,
     supportsModelSwitchInSession: true,
-    supportsProviderSwitchingViaHandoff: false,
+    supportsProviderSwitchingViaHandoff: true,
     supportsRuntimeModeSwitchInSession: true,
     pendingRequestsSurviveRestart: true,
   },
   threads: {
     canCreateEmptyThread: true,
     canReadThreadSnapshot: true,
-    canRollbackThread: false,
+    canRollbackThread: true,
     canForkThread: true,
     canForkFromTurn: true,
     canForkFromSubagentThread: false,
@@ -161,7 +161,7 @@ const SESSION_CAPABILITIES: OrchestrationV2ProviderSession["capabilities"] = {
   checkpointing: {
     appCanCheckpointFilesystem: true,
     supportsNestedCheckpointScopes: false,
-    providerCanRollbackConversation: false,
+    providerCanRollbackConversation: true,
     providerRollbackReturnsSnapshot: false,
     providerCanReadConversationSnapshot: false,
   },

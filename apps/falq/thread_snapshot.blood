@@ -121,32 +121,17 @@ priv fn list_threads_with_lineage(mut db: bsqlite.Database, children: bool, limi
 // ---- snapshot ----
 
 /// The last `tail` items of a thread before `before_seq`, or of all with 0, oldest first, and whether there are more.
-priv fn list_items_before(mut db: bsqlite.Database, thread_id: str, before_seq: i64, tail: i64) -> (Vec<store.TurnItemRow>, bool) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [db_text(thread_id), .Int(if before_seq > 0i64 { before_seq } else { std.i64.MAX }), .Int(tail + 1i64)]
-    let rs = db.query_params(
-        "SELECT seq, id, thread_id, turn_id, kind, call_id, name, content, meta_json, attachment_ids_json, created_at FROM turn_items WHERE thread_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?",
-        params.view_of(),
-    )?
+priv fn list_items_before(mut s: store.Store, thread_id: str, before_seq: i64, tail: i64) -> (Vec<store.TurnItemRow>, bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let page = s.list_turn_items_tail(thread_id, tail, before_seq)?
     let out: Vec<store.TurnItemRow> = []
-    let more = false
+    let more = page.has_more
     let bytes: u64 = 0u64
-    for r in rs.rows {
-        let vals = r.vals.view_of()
-        let item = store.TurnItemRow {
-            seq: cell_int(vals[0]),
-            id: cell_text(vals[1]),
-            thread_id: cell_text(vals[2]),
-            turn_id: cell_text(vals[3]),
-            kind: cell_text(vals[4]),
-            call_id: cell_text(vals[5]),
-            name: cell_text(vals[6]),
-            content: cell_text(vals[7]),
-            meta_json: cell_text(vals[8]),
-            attachment_ids_json: cell_text(vals[9]),
-            created_at: cell_int(vals[10]),
-        }
+    let i = page.items.len()
+    while i > 0u64 {
+        i -= 1u64
+        let item = page.items[i].clone()
         bytes += item.content.len() + item.meta_json.len()
-        if out.len().to_i64() >= tail || (!out.is_empty() && bytes > SNAPSHOT_TEXT_BYTES) {
+        if !out.is_empty() && bytes > SNAPSHOT_TEXT_BYTES {
             more = true
             break
         }
@@ -157,17 +142,8 @@ priv fn list_items_before(mut db: bsqlite.Database, thread_id: str, before_seq: 
 }
 
 /// The blobs of `ids` that are there, each once. Reads no content.
-priv fn list_blob_meta(mut db: bsqlite.Database, ids: [str]) -> Vec<BlobMetaWire> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let out: Vec<BlobMetaWire> = []
-    let seen: Set<str> = Set.new()
-    for id in ids {
-        if !seen.insert(id.clone()) { continue }
-        let params: Vec<bsqlite.OwnedVal> = [db_text(id)]
-        for r in db.query_params("SELECT id, mime_type, filename, size_bytes FROM blobs WHERE id = ?", params.view_of())?.rows {
-            out.push(BlobMetaWire { id: cell_text(r.vals[0]), mime_type: cell_text(r.vals[1]), filename: cell_text(r.vals[2]), size_bytes: cell_int(r.vals[3]) })
-        }
-    }
-    out
+priv fn list_blob_meta(mut s: store.Store, ids: [str]) -> Vec<BlobMetaWire> needs { std.sys.Fs } fails { bsqlite.Error } {
+    [BlobMetaWire { id: b.id.clone(), mime_type: b.mime_type.clone(), filename: b.filename.clone(), size_bytes: b.size_bytes } for b in s.list_blob_metas(ids)?]
 }
 
 /// The turns of a thread that completed last, latest first.
@@ -181,7 +157,7 @@ priv fn list_completed_turns(mut db: bsqlite.Database, thread_id: str, limit: i6
 priv fn read_snapshot(mut s: store.Store, id: str, tail: i64, before_seq: i64) -> (ThreadSnapshotReply, Vec<str>) needs { std.sys.Fs } fails { bsqlite.Error } {
     // Does nothing once the thread has items.
     if before_seq <= 0i64 { backfill_timeline(mut s, id)? }
-    let (items, more) = list_items_before(mut s.db, id, before_seq, tail)?
+    let (items, more) = list_items_before(mut s, id, before_seq, tail)?
     let queue = QueueReply { items: s.list_queued_messages(id)?, held: s.is_queue_held(id)? }
     let named: Vec<str> = []
     let lists = [i.attachment_ids_json.clone() for i in items]
@@ -196,7 +172,7 @@ priv fn read_snapshot(mut s: store.Store, id: str, tail: i64, before_seq: i64) -
         oldest_seq: if items.is_empty() { 0i64 } else { items[0].seq },
         pending_turns: [t.clone() for t in s.list_incomplete_turns()? if t.thread_id == id],
         pending_requests: pending_cards(mut s, id),
-        attachments: list_blob_meta(mut s.db, named.view_of())?,
+        attachments: list_blob_meta(mut s, named.view_of())?,
         items: items,
         queue: queue,
     }

@@ -466,7 +466,7 @@ test "a local ACP turn gets its attachments and model, and feeds the live catalo
         let one = result_of(fx, "one")
         assert one.starts_with("done: ") && one.contains("model=big depth=low image=yes where=harness-env")
         let app = frames(fx, agent.APP_EVENTS_TOPIC)
-        assert app.contains("models_updated") && app.contains("\"id\":\"mock/small\"") && app.contains("\"display_name\":\"big\"")
+        assert app.contains("models_updated") && app.contains("\"id\":\"mock/small\"") && app.contains("\"id\":\"mock/big\"") && app.contains("\"display_name\":\"B\"") && app.contains("\"reasoning_efforts\":[\"low\",\"high\"]")
 
         assert queue_acp(fx, "two", agent.TurnOptions { model: "mock/small" })
         assert drain_acp(fx, pool) == 1u64

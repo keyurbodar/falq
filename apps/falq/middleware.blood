@@ -429,6 +429,25 @@ priv fn is_webhook_delivery(req: http.Request) -> bool {
 /// MCP clients also try other methods than POST there, and should hear that those are not supported.
 priv fn is_orchestrator_call(req: http.Request) -> bool { std.bytes.eq(req.path(), "/mcp/orchestrator") }
 
+/// Whether this is a public guest share link request (`GET /api/v1/guest/{token}` or `POST /api/v1/guest/{token}/messages`),
+/// whose handler authenticates the share token against `guest_shares` directly.
+priv fn is_guest_share_call(req: http.Request) -> bool {
+    let prefix = "/api/v1/guest/"
+    let path = std.text.from_utf8_slice(req.path()) ?? return false
+    if !path.starts_with(prefix) || path.len() <= prefix.len() {
+        return false
+    }
+    let tail = path[prefix.len()..path.len()].clone()
+    if req.method() == .Get {
+        return !tail.contains("/")
+    }
+    if req.method() == .Post && tail.ends_with("/messages") {
+        let tok = tail[0u64..tail.len() - 9u64].clone()
+        return !tok.is_empty() && !tok.contains("/")
+    }
+    false
+}
+
 priv fn has_token(value: Option<str>, want: str) -> bool {
     for part in std.text.split(value ?? "", ",") {
         if std.text.eq_ignore_ascii_case(part.trim(), want) {
@@ -492,7 +511,7 @@ priv fn admit(
     if !within_rate(limiter, m, auth.client_key) {
         return .Err(http.Response.error_json(429u16, "rate_limited", "too many requests"))
     }
-    if access_key.is_empty() || std.bytes.eq(req.path(), "/api/v1/health") || is_webhook_delivery(req) || is_orchestrator_call(req) || auth.authorized {
+    if access_key.is_empty() || std.bytes.eq(req.path(), "/api/v1/health") || is_webhook_delivery(req) || is_orchestrator_call(req) || is_guest_share_call(req) || auth.authorized {
         return .Ok(auth)
     }
     m.auth_rejected.inc()
@@ -517,7 +536,7 @@ priv fn admit_with_session(
     if !within_rate(limiter, m, auth.client_key) {
         return .Err(http.Response.error_json(429u16, "rate_limited", "too many requests"))
     }
-    if access_key.is_empty() || std.bytes.eq(req.path(), "/api/v1/health") || is_webhook_delivery(req) || is_orchestrator_call(req) || auth.authorized {
+    if access_key.is_empty() || std.bytes.eq(req.path(), "/api/v1/health") || is_webhook_delivery(req) || is_orchestrator_call(req) || is_guest_share_call(req) || auth.authorized {
         return .Ok(auth)
     }
     m.auth_rejected.inc()

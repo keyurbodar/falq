@@ -1346,6 +1346,11 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob, active: ActivePlugins, tr
                             prompt: prompt,
                             handoff: if tells_past { "" } else { harness_handoff(brief, past) },
                             model: harness_model(fx, harness, o.model),
+                            reasoning_effort: if !o.reasoning_effort.is_empty() {
+                                o.reasoning_effort.clone()
+                            } else {
+                                o.config_overrides.lookup_str("thought_level") ?? (o.config_overrides.lookup_str("reasoning_effort") ?? "")
+                            },
                             interaction_mode: o.interaction_mode.clone(),
                             runtime_mode: o.runtime_mode.clone(),
                             config_overrides: o.config_overrides.clone(),
@@ -1445,7 +1450,27 @@ priv fn load_attachments(fx: FalqRuntime, ids: Vec<str>) -> Vec<agent.Attachment
 /// Adds the models the thread's idle ACP session advertised to the live catalog, and tells every
 /// client when that changed it.
 priv fn learn_harness_models(fx: FalqRuntime, harness: str, thread_id: str) needs { std.sys.Clock, http.SseHub, agent.LiveFanout, agent.AcpSessions } {
+    if agent.AcpSessions.snapshot(thread_id, harness) is .Some(snap) {
+        let rich = catalog_models_from_acp_snapshot(harness, snap)
+        if !rich.is_empty() {
+            offer_harness_catalog_models(fx, harness, rich)
+            return
+        }
+    }
     offer_harness_models(fx, harness, agent.AcpSessions.discovered_models(thread_id, harness))
+}
+
+/// Adds rich `CatalogModel` rows of `harness` to the live catalog, and says so when it changed.
+priv fn offer_harness_catalog_models(fx: FalqRuntime, harness: str, models: Vec<agent.CatalogModel>) needs { std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    if models.is_empty() {
+        return
+    }
+    let merged = std.sync.Shared.with_mutex<ModelCatalogCache, Option<Vec<agent.CatalogModel>>>(fx.model_cache) { mut mc =>
+        if mc.catalog.upsert_harness_models(harness, models.clone()) { .Some(mc.catalog.merged()) } else { .None }
+    }
+    if merged is .Some(all) {
+        agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "models_updated", std.json.encode(ModelsCatalogReply { models: all }))
+    }
 }
 
 /// Adds the models `ids` of `harness` to the catalog, and says so when it changed.
@@ -1460,28 +1485,15 @@ priv fn offer_harness_models(fx: FalqRuntime, harness: str, ids: Vec<str>) needs
             provider: harness.clone(),
             display_name: id.clone(),
             owned_by: harness.clone(),
+            reasoning_efforts: agent.known_reasoning_efforts(id),
         })
     }
-    let merged = std.sync.Shared.with_mutex<ModelCatalogCache, Option<Vec<agent.CatalogModel>>>(fx.model_cache) { mut mc =>
-        if mc.catalog.upsert_harness_models(harness, models) { .Some(mc.catalog.merged()) } else { .None }
-    }
-    if merged is .Some(all) {
-        agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "models_updated", std.json.encode(ModelsCatalogReply { models: all }))
-    }
+    offer_harness_catalog_models(fx, harness, models)
 }
 
 /// The name `harness` itself uses for a model picked from the catalog, which lists bare ids as `<harness>/<id>`.
-priv fn harness_model(fx: FalqRuntime, harness: str, model: str) -> str {
-    let known = std.sync.Shared.with_mutex<ModelCatalogCache, Option<str>>(fx.model_cache) { mut mc =>
-        for m in mc.catalog.harness_models.get_cloned(harness) ?? [] {
-            if m.id == model { return .Some(m.display_name.clone()) }
-        }
-        .None
-    }
-    if known is .Some(name) {
-        return name
-    }
-    // Nothing learned since the start. OpenCode is the one agent whose own ids begin with its name.
+priv fn harness_model(_fx: FalqRuntime, harness: str, model: str) -> str {
+    // OpenCode is the one agent whose own wire ids begin with its name (`opencode/<model>`).
     let prefix = "${harness}/"
     if harness != "opencode" && model.starts_with(prefix) { model[prefix.len()..model.len()].clone() } else { model.clone() }
 }

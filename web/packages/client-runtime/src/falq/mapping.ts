@@ -258,7 +258,7 @@ export function falqProviders(input: {
         ...(harness.installed
           ? {}
           : { message: `${harness.binary || harness.id} was not found in Falq's PATH.` }),
-        supportsConversationRollback: false,
+        supportsConversationRollback: true,
         supportsTextGeneration: false,
         showInteractionModeToggle: true,
         supportedRuntimeModes: ["approval-required", "auto", "full-access"],

@@ -515,6 +515,59 @@ pub shareable service FalqWebApi {
     @http.get(path: "/api/v1/blobs/{id}/raw", body_plan: .Worker)
     @http.request(req)
     fn raw_blob(id: str, req: http.Request) -> http.Response fails { http.Answered }
+
+    /// Creates a revocable guest share link for `id` (raw token returned once).
+    @http.post(path: "/api/v1/threads/{id}/guest-share", body_plan: .Worker)
+    fn create_guest_share(id: str, body: GuestShareCreateRequest) -> GuestShareCreateReply fails { http.Answered }
+
+    /// Revokes all active guest share links on thread `id`.
+    @http.delete(path: "/api/v1/threads/{id}/guest-share", body_plan: .Worker)
+    fn close_guest_share(id: str) -> OkReply fails { http.Answered }
+
+    /// Records a guest name redeeming an active share on thread `id`.
+    @http.post(path: "/api/v1/threads/{id}/guest-share/redeem", body_plan: .Worker)
+    fn redeem_guest_share(id: str, body: GuestShareRedeemRequest) -> OkReply fails { http.Answered }
+
+    /// Submits a guest comment on an active share of thread `id`.
+    @http.post(path: "/api/v1/threads/{id}/guest-share/messages", body_plan: .Worker)
+    fn post_thread_guest_message(id: str, body: GuestShareThreadMessageRequest) -> OkReply fails { http.Answered }
+
+    /// Dismisses a guest comment on thread `id`.
+    @http.post(path: "/api/v1/threads/{id}/guest-share/messages/{msg_id}/dismiss", body_plan: .Worker)
+    fn dismiss_guest_share_msg(id: str, msg_id: str) -> OkReply fails { http.Answered }
+
+    /// Lists guest share links and guest comments on thread `id`.
+    @http.get(path: "/api/v1/threads/{id}/guest-shares", body_plan: .Worker)
+    fn list_guest_shares(id: str) -> GuestSharesListReply fails { http.Answered }
+
+    /// Revokes one guest share link on thread `id`.
+    @http.delete(path: "/api/v1/threads/{id}/guest-share/{share_id}", body_plan: .Worker)
+    fn revoke_guest_share(id: str, share_id: str) -> OkReply fails { http.Answered }
+
+    /// Dismisses a guest comment on thread `id`.
+    @http.post(path: "/api/v1/threads/{id}/guest-messages/{msg_id}/dismiss", body_plan: .Worker)
+    fn dismiss_guest_msg(id: str, msg_id: str) -> OkReply fails { http.Answered }
+
+    /// Public token-verified read-only view of a shared thread.
+    @http.get(path: "/api/v1/guest/{token}", public: true, body_plan: .Worker)
+    fn get_guest_thread(token: str) -> GuestThreadReply fails { http.Answered }
+
+    /// Public token-verified comment submission on a shared thread.
+    @http.post(path: "/api/v1/guest/{token}/messages", public: true, body_plan: .Worker)
+    fn add_guest_message(token: str, body: GuestMessagePostRequest) -> GuestMessagePostReply fails { http.Answered }
+
+    /// Conversation-only rewind: drops turns after `keep_through_turn_id` without touching workspace files.
+    @http.post(path: "/api/v1/threads/{id}/rewind", body_plan: .Worker)
+    fn rewind_thread(id: str, body: RewindThreadRequest) -> RewindThreadReply fails { http.Answered }
+
+    /// Current SQLite page geometry and row counts.
+    @http.get(path: "/api/v1/storage/stats", body_plan: .Worker)
+    fn storage_stats() -> StorageStatsReply fails { http.Answered }
+
+    /// Prunes expired rows per `[storage]` config and reclaims free SQLite pages. Body is optional `StorageReclaimRequest`.
+    @http.post(path: "/api/v1/storage/reclaim", body_plan: .Worker)
+    @http.raw_body(body)
+    fn storage_reclaim(body: [u8]) -> StorageReclaimReply fails { http.Answered }
 }
 
 priv const BOOTSTRAP_THREADS: i64 = 500i64
@@ -2028,5 +2081,87 @@ pub layer FalqWebApiLive(
             .Ok(.None) => fail answered(404u16, "unknown_blob", "no blob '${id}'")
             .Err(e) => fail store_failed(e)
         }
+    }
+
+    fn create_guest_share(id: str, body: GuestShareCreateRequest) -> GuestShareCreateReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        create_guest_share_for_thread(fx, id, body)?
+    }
+
+    fn close_guest_share(id: str) -> OkReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        close_all_guest_shares_for_thread(fx, id)?
+    }
+
+    fn redeem_guest_share(id: str, body: GuestShareRedeemRequest) -> OkReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        redeem_guest_share_for_thread(fx, id, body)?
+    }
+
+    fn post_thread_guest_message(id: str, body: GuestShareThreadMessageRequest) -> OkReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        add_guest_message_for_thread(fx, id, body)?
+    }
+
+    fn dismiss_guest_share_msg(id: str, msg_id: str) -> OkReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        dismiss_guest_message(fx, id, msg_id)?
+    }
+
+    fn list_guest_shares(id: str) -> GuestSharesListReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        list_guest_shares_for_thread(fx, id)?
+    }
+
+    fn revoke_guest_share(id: str, share_id: str) -> OkReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        revoke_guest_share_for_thread(fx, id, share_id)?
+    }
+
+    fn dismiss_guest_msg(id: str, msg_id: str) -> OkReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        dismiss_guest_message(fx, id, msg_id)?
+    }
+
+    fn get_guest_thread(token: str) -> GuestThreadReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        read_guest_thread(fx, token)?
+    }
+
+    fn add_guest_message(token: str, body: GuestMessagePostRequest) -> GuestMessagePostReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        post_guest_message(fx, token, body)?
+    }
+
+    fn rewind_thread(id: str, body: RewindThreadRequest) -> RewindThreadReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        rewind_thread_conversation(fx, id, body)?
+    }
+
+    fn storage_stats() -> StorageStatsReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        get_storage_stats(fx)?
+    }
+
+    fn storage_reclaim(body: [u8]) -> StorageReclaimReply fails { http.Answered } {
+        let asked = StorageReclaimRequest {}
+        if !body.is_empty() {
+            asked = (try std.json.decode<StorageReclaimRequest>(std.text.from_utf8_lossy(body))).ok() ?? fail answered(400u16, "invalid_body", "the body must be a JSON object")
+        }
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        reclaim_storage(fx, asked)?
     }
 }

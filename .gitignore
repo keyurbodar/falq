@@ -15,6 +15,7 @@ docs/
 *.db
 *.db-wal
 *.db-shm
+.falq.db*
 *.log
 *.tmp
 .DS_Store

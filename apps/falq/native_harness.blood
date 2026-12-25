@@ -219,7 +219,7 @@ priv fn native_launch(t: ExternalTurn, h: store.HarnessConfig, driver: NativeDri
             NativeLaunch { args: args, env: env }
         }
         .Pi => {
-            let args = agent.build_pi_rpc_args(t.model)
+            let args = agent.build_pi_rpc_args(t.model, t.reasoning_effort)
             args.append_cloned(h.args)
             NativeLaunch { args: args, env: env }
         }

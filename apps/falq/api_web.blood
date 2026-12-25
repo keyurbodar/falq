@@ -11,13 +11,20 @@ pub struct BootstrapReply {
     pub server_time_ms: i64
     pub sequence: u64
     pub projects: Vec<store.ProjectRow>
-    pub threads: Vec<store.ThreadRow>
+    /// The latest threads of the thread list, each with where it comes from.
+    pub threads: Vec<BootstrapThread>
+    /// The latest subagents and side chats, which the thread list leaves out and shows under their parents.
+    pub child_threads: Vec<BootstrapThread> = []
     pub machines: Vec<store.MachineRow>
     /// The catalog as last fetched; `models_updated` on `app:events` announces a newer one.
     pub models: Vec<agent.CatalogModel>
     pub harnesses: Vec<agent.HarnessProbeResult>
     /// Built-in and extension commands, then skills as `skill:<name>`.
     pub commands: Vec<agent.CommandInfo>
+    /// Where threads without a project work. Empty without a home directory, as is `projects_dir`.
+    pub scratch_workspace_root: str = ""
+    /// Where new and cloned projects go.
+    pub projects_dir: str = ""
 }
 
 /// The thread as it is after a change.
@@ -399,6 +406,12 @@ pub shareable service FalqWebApi {
     @http.query_params(after_seq: "after_seq", limit: "limit")
     fn thread_timeline(id: str, after_seq: Option<i64>, limit: Option<u64>) -> TimelineReply fails { http.Answered }
 
+    /// The last `tail` items of the thread, 80 unless asked for 1 to 500, before `before_seq` if given, and all a client
+    /// shows around them.
+    @http.get(path: "/api/v1/threads/{id}/snapshot", body_plan: .Worker)
+    @http.query_params(tail: "tail", before_seq: "before_seq")
+    fn thread_snapshot(id: str, tail: Option<i64>, before_seq: Option<i64>) -> ThreadSnapshotReply fails { http.Answered }
+
     /// Tells the parent of a fork or subagent what came of it.
     @http.post(path: "/api/v1/threads/{id}/merge-back", body_plan: .Worker)
     fn merge_back(id: str, body: MergeBackRequest) -> MergeBackReply fails { http.Answered }
@@ -414,6 +427,35 @@ pub shareable service FalqWebApi {
 
     @http.delete(path: "/api/v1/projects/{id}", body_plan: .Worker)
     fn delete_project(id: str) -> OkReply fails { http.Answered }
+
+    /// Makes a new directory with an empty git repository, and a project of it.
+    @http.post(path: "/api/v1/projects/create-new", body_plan: .Worker)
+    fn create_new_project(body: ProjectCreateRequest) -> ProjectReply fails { http.Answered }
+
+    /// The project `scratch`, for threads that have none, made with its directory when it is missing.
+    @http.post(path: "/api/v1/projects/ensure-scratch", body_plan: .Worker)
+    fn ensure_scratch() -> ScratchReply fails { http.Answered }
+
+    /// Starts to clone a repository. `project_clone_progress` tells how it goes, and with `completed` it is a project.
+    @http.post(path: "/api/v1/projects/clone", body_plan: .Worker)
+    fn clone_project(body: ProjectCloneRequest) -> ProjectCloneReply fails { http.Answered }
+
+    @http.post(path: "/api/v1/projects/clone/{id}/cancel", body_plan: .Worker)
+    fn cancel_project_clone(id: str) -> OkReply fails { http.Answered }
+
+    /// Opens a file or directory in an editor on the machine of the server.
+    @http.post(path: "/api/v1/shell/open-in-editor", body_plan: .Worker)
+    fn open_editor(body: OpenInEditorRequest) -> OpenInEditorReply fails { http.Answered }
+
+    /// The files of the project that git ignores, or of its worktree `cwd`.
+    @http.get(path: "/api/v1/projects/{id}/workspace/ignored-files", body_plan: .Worker)
+    @http.query_params(cwd: "cwd")
+    fn workspace_ignored_files(id: str, cwd: Option<str>) -> IgnoredFilesReply fails { http.Answered }
+
+    /// What is at a path of the project, or of its worktree `cwd`. One that is missing is no error.
+    @http.get(path: "/api/v1/projects/{id}/workspace/metadata", body_plan: .Worker)
+    @http.query_params(path: "path", cwd: "cwd")
+    fn workspace_metadata(id: str, path: Option<str>, cwd: Option<str>) -> WorkspaceMetadataReply fails { http.Answered }
 
     /// What the turns of a thread changed, from before the first to the files as they are now.
     @http.get(path: "/api/v1/threads/{id}/diff", body_plan: .Worker)
@@ -1079,6 +1121,20 @@ priv fn mime_of(path: str, head: [u8]) -> str {
     std.mime.from_path(path) ?? std.mime.sniff(head)
 }
 
+priv fn path_metadata(at: ProjectPath) -> WorkspaceMetadataReply needs { std.sys.Fs } fails { http.Answered } {
+    let out = WorkspaceMetadataReply { ok: true, path: at.rel() }
+    let st = try { std.sys.Fs.stat(at.real)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return out
+        e => fail io_answer(e, at.rel())
+    }
+    out.exists = true
+    out.is_dir = st.kind == .Dir
+    out.is_file = st.kind == .File
+    out.size_bytes = st.len
+    out.mtime_ms = st.modified.ns / 1_000_000i64
+    out
+}
+
 priv fn read_project_file(at: ProjectPath) -> WorkspaceFileReply needs { std.sys.Fs } fails { http.Answered } {
     let rel = at.rel()
     let (st, data) = try { read_regular(at.real, 0u64, MAX_TEXT_BYTES + 1u64)? } catch {
@@ -1484,6 +1540,7 @@ pub layer FalqWebApiLive(
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
 ): FalqWebApi needs { agent.AcpSessions, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.McpTools, WebTools, agent.Embedder } {
     let commands: std.sync.Shared<std.sync.Mutex<CommandCache>> = std.sync.Shared.new_mutex<CommandCache>(CommandCache {})
+    let turn_files: std.sync.Shared<std.sync.Mutex<Map<str, TurnFilesSummary>>> = std.sync.Shared.new_mutex<Map<str, TurnFilesSummary>>(Map.new())
 
     fn bootstrap() -> BootstrapReply fails { http.Answered } {
         let fx = FalqRuntime.from_cell(cell)
@@ -1498,8 +1555,11 @@ pub layer FalqWebApiLive(
         } else {
             std.sync.Shared.with_mutex<store.Store, Result<store.WorkspaceSnapshot, bsqlite.Error>>(db_ref) { mut s => try s.workspace_snapshot(BOOTSTRAP_THREADS) }
         }
-        // Subagents and side chats are reached from the threads they belong to, and would crowd those out.
-        let top = std.sync.Shared.with_mutex<store.Store, Result<Vec<store.ThreadRow>, bsqlite.Error>>(db_ref) { mut s => try s.list_top_level_threads(BOOTSTRAP_THREADS) }
+        // Subagents and side chats come apart from the others, which they would crowd out.
+        let listed = std.sync.Shared.with_mutex<store.Store, Result<(Vec<BootstrapThread>, Vec<BootstrapThread>), bsqlite.Error>>(db_ref) { mut s =>
+            try { .Ok((list_threads_with_lineage(mut s.db, false, BOOTSTRAP_THREADS)?, list_threads_with_lineage(mut s.db, true, BOOTSTRAP_THREADS)?)) } catch { e => .Err(e) }
+        }
+        let (threads, children) = try { listed? } catch { e => fail store_failed(e) }
         // Only until the first look at the providers, which [[run_config_watcher]] also takes as it starts.
         if std.sync.Shared.with_mutex<ModelCatalogCache, bool>(fx.model_cache, { mut mc => mc.fetched_at_ms == 0i64 }) {
             let _ = refresh_live_catalog(fx)
@@ -1510,11 +1570,14 @@ pub layer FalqWebApiLive(
                 server_time_ms: wall_ms(),
                 sequence: seq,
                 projects: rows.projects.clone(),
-                threads: if top is .Ok(shown) { shown.clone() } else { rows.threads.clone() },
+                threads: threads,
+                child_threads: children,
                 machines: rows.machines.clone(),
                 models: std.sync.Shared.with_mutex<ModelCatalogCache, Vec<agent.CatalogModel>>(fx.model_cache) { mut mc => mc.catalog.merged() },
                 harnesses: installed_harnesses(fx),
                 commands: available_commands(fx, commands),
+                scratch_workspace_root: scratch_root(fx),
+                projects_dir: projects_root(fx),
             }
             .Err(e) => fail store_failed(e)
         }
@@ -1694,6 +1757,13 @@ pub layer FalqWebApiLive(
         }
     }
 
+    fn thread_snapshot(id: str, tail: Option<i64>, before_seq: Option<i64>) -> ThreadSnapshotReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let most = std.num.min(std.num.max(tail ?? SNAPSHOT_TAIL, 1i64), SNAPSHOT_MAX_TAIL)
+        try { thread_snapshot_of(fx, turn_files, id, most, before_seq ?? 0i64)? } catch { e => fail store_failed(e) }
+    }
+
     fn merge_back(id: str, body: MergeBackRequest) -> MergeBackReply fails { http.Answered } {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
@@ -1776,13 +1846,49 @@ pub layer FalqWebApiLive(
             store.ScmError { message, .. } => fail answered(409u16, "diff_failed", message)
         }
         if whole is .Some(reply) { return reply }
-        if fx.readers is .Some(rp) && (try rp.turn_checkpoint_spans(turn_id)) is .Ok(found) {
-            return render_spans(found)
+        render_spans(try { turn_spans(fx, turn_id)? } catch { e => fail store_failed(e) })
+    }
+
+    fn create_new_project(body: ProjectCreateRequest) -> ProjectReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        ProjectReply { ok: true, project: create_project(fx, body)? }
+    }
+
+    fn ensure_scratch() -> ScratchReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let row = ensure_scratch_project(fx)?
+        ScratchReply { ok: true, scratch_workspace_root: row.cwd.clone(), project: row }
+    }
+
+    fn clone_project(body: ProjectCloneRequest) -> ProjectCloneReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        start_clone(fx, body)?
+    }
+
+    fn cancel_project_clone(id: str) -> OkReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        if !cancel_clone(fx, id) {
+            fail answered(404u16, "unknown_clone", "no clone '${id}' waits or runs")
         }
-        match std.sync.Shared.with_mutex<store.Store, Result<store.CheckpointSpans, bsqlite.Error>>(db_ref, { mut s => try s.turn_checkpoint_spans(turn_id) }) {
-            .Ok(found) => render_spans(found)
-            .Err(e) => fail store_failed(e)
-        }
+        OkReply { ok: true }
+    }
+
+    fn open_editor(body: OpenInEditorRequest) -> OpenInEditorReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        open_in_editor(fx, body)?
+    }
+
+    fn workspace_ignored_files(id: str, cwd: Option<str>) -> IgnoredFilesReply fails { http.Answered } {
+        list_ignored_files(project_path(cell, id, "", cwd ?? "")?.root)
+    }
+
+    fn workspace_metadata(id: str, path: Option<str>, cwd: Option<str>) -> WorkspaceMetadataReply fails { http.Answered } {
+        path_metadata(project_path(cell, id, path ?? "", cwd ?? "")?)?
     }
 
     fn workspace_entries(project_id: str, path: Option<str>, limit: Option<u64>, depth: Option<u64>, cwd: Option<str>) -> WorkspaceEntriesReply fails { http.Answered } {

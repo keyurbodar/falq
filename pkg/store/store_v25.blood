@@ -396,21 +396,27 @@ pub fn Store.append_btw_turn(mut s: Store, turn: BtwTurnRow) needs { std.sys.Fs 
     }?
 }
 
+/// Patch applied by [[Store.update_btw_turn]].
+@derive(std.Json, Eq, Show)
+pub struct BtwTurnPatch {
+    pub answer: str = ""
+    pub status: str = "complete"
+    pub error: str = ""
+    pub inject_text: str = ""
+}
+
 /// Replaces what a turn has produced so far; false when there is no such turn.
 pub fn Store.update_btw_turn(
     mut s: Store,
     turn_id: str,
-    answer: str,
-    status: str,
-    error: str,
-    inject_text: str,
+    patch: BtwTurnPatch,
     updated_at: i64,
 ) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     let params: Vec<bsqlite.OwnedVal> = [
-        sql_text(answer),
-        sql_text(status),
-        sql_text(error),
-        sql_text(inject_text),
+        sql_text(patch.answer),
+        sql_text(patch.status),
+        sql_text(patch.error),
+        sql_text(patch.inject_text),
         .Int(updated_at),
         sql_text(turn_id),
     ]

@@ -4,7 +4,7 @@ namespace title
 // model reads it, a greeting waits for the first real turn, and a title changes only with the topic.
 
 /// The first turn of a thread, or the one that may retitle it.
-pub struct TitleInput {
+pub struct Input {
     pub text: str,
     /// The text read off each image, or its alt text.
     pub images: Vec<str> = [],
@@ -15,7 +15,7 @@ pub struct TitleInput {
     pub header_max_chars: u64 = 64,
 }
 
-pub enum TitleDecision {
+pub enum Decision {
     Ready { sidebar: str, header: str },
     /// Nothing to name yet: the thread stays untitled until a turn says something.
     Defer,
@@ -377,7 +377,7 @@ priv fn model_text(text: str) -> str {
 
 /// The titles for a turn: a short one for the sidebar and a fuller one for the header. Neither is
 /// ever longer than its limit or holds a word that looks like a secret.
-pub fn title_for_turn(input: TitleInput) -> TitleDecision {
+pub fn title_for_turn(input: Input) -> Decision {
     let text = clean_prompt_for_title(input.text)
     if is_low_signal_prompt(text) {
         if input.images.is_empty() && input.files.is_empty() { return .Defer }
@@ -434,7 +434,7 @@ pub fn should_retitle(current_title: str, title_source: str, new_user_prompt: st
 }
 
 /// `title_for_turn` when the turn should retitle its thread, else `.None`.
-pub fn retitle_for_turn(current_title: str, title_source: str, input: TitleInput) -> Option<TitleDecision> {
+pub fn retitle_for_turn(current_title: str, title_source: str, input: Input) -> Option<Decision> {
     if !should_retitle(current_title, title_source, input.text) { return .None }
     .Some(title_for_turn(input))
 }

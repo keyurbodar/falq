@@ -90,18 +90,25 @@ pub layer BtwToolSpecs(read_only: bool): ExtraToolSpecs {
     }
 }
 
+/// Flags that describe the context of a `/btw` side question.
+@derive(Copy, Eq, Show)
+pub struct BtwPromptFlags {
+    pub working: bool = false
+    pub allow_inject: bool = false
+}
+
 /// The user message that asks a side question. The rules travel here, because a changed system prompt would
 /// lose the parent's prompt cache.
-pub fn format_btw_question(question: str, working: bool, allow_inject: bool) -> str {
+pub fn format_btw_question(question: str, flags: BtwPromptFlags) -> str {
     let lines: Vec<str> = [
         "[Side Question — /btw]",
         "Answer concisely from the conversation so far. If that is not enough, inspect files with the read-only tools.",
         "Never propose or attempt edits: this side chat does not change the main thread or any file.",
     ]
-    if working {
+    if flags.working {
         lines.push("The main agent is currently running in parallel; leave its work to it.")
     }
-    if allow_inject {
+    if flags.allow_inject {
         lines.push("If this question should steer the main agent, also put one concise steering note inside ${INJECT_OPEN}...${INJECT_CLOSE}.")
     }
     lines.push("")
@@ -133,8 +140,7 @@ pub fn build_btw_messages(
     parent_history: [Message],
     prior_btw_turns: [BtwTurnRecord],
     question: str,
-    working: bool,
-    allow_inject: bool,
+    flags: BtwPromptFlags,
 ) -> Vec<Message> {
     let out: Vec<Message> = Vec.with_capacity(parent_history.len() + prior_btw_turns.len() * 2u64 + 1u64)
     for m in parent_history {
@@ -147,10 +153,10 @@ pub fn build_btw_messages(
         if turn.status != BTW_COMPLETE || answer.trim().is_empty() {
             continue
         }
-        out.push(user_message(format_btw_question(turn.question, false, false)))
+        out.push(user_message(format_btw_question(turn.question, BtwPromptFlags {})))
         out.push(Message { role: Role.Assistant.as_str(), content: answer })
     }
-    out.push(user_message(format_btw_question(question, working, allow_inject)))
+    out.push(user_message(format_btw_question(question, flags)))
     out
 }
 
@@ -263,7 +269,12 @@ pub fn run_btw_turn(
     options: BtwOptions,
     on_delta: str -> (),
 ) -> BtwResult needs { Llm, ToolRunner, TurnControl } {
-    let msgs = build_btw_messages(parent_history, prior_btw_turns, question, options.working, options.allow_inject)
+    let msgs = build_btw_messages(
+        parent_history,
+        prior_btw_turns,
+        question,
+        BtwPromptFlags { working: options.working, allow_inject: options.allow_inject },
+    )
     let max_steps = if options.max_steps == 0u64 { BTW_DEFAULT_STEPS } else { options.max_steps }
     let usage = TokenUsage {}
     let ran = 0u64
@@ -330,7 +341,7 @@ pub fn run_btw_turn(
             }
             let output = if is_btw_allowed_tool(tc.name, tc.args_json) {
                 ran += 1u64
-                read_tool_output(run_one_tool(tc), { t => budget_tool_output(t) })
+                ToolOutput { text: budget_tool_output(run_one_tool(tc)) }
             } else {
                 ToolOutput { text: "error: tool '${tc.name}' is disabled in read-only /btw side-chat" }
             }

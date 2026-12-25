@@ -1,15 +1,15 @@
 namespace title
 
-priv fn ready(input: TitleInput) -> (str, str) {
+priv fn ready(input: Input) -> (str, str) {
     match title_for_turn(input) {
         .Ready { sidebar, header } => (sidebar.clone(), header.clone()),
         .Defer => ("", ""),
     }
 }
 
-priv fn titled(text: str) -> (str, str) { ready(TitleInput { text: text.clone() }) }
+priv fn titled(text: str) -> (str, str) { ready(Input { text: text.clone() }) }
 
-priv fn deferred(input: TitleInput) -> bool { title_for_turn(input) is .Defer }
+priv fn deferred(input: Input) -> bool { title_for_turn(input) is .Defer }
 
 test "cleaning drops harness blocks and keeps the request" {
     assert clean_prompt_for_title("<system-reminder>\nBe terse. Fix nothing.\n</system-reminder>\nFix the login bug") == "Fix the login bug"
@@ -73,7 +73,7 @@ test "cleaning keeps the prose around a stack trace" {
 test "greetings and go-aheads are low signal" {
     for text in ["", "  \n", "...", "?!", "👍", "hi", "Hello!", "HEY", "yo", "sup", "hola", "gm", "ok", "Okay.", "k", "yes", "yep", "yeah", "no", "nope", "thanks!!", "Thank  you", "thx", "ty", "continue", "go", "go ahead", "proceed", "resume", "test", "testing", "ping", "help", "pls", "please", "LGTM 🚀", "ship it", "do it"] {
         assert is_low_signal_prompt(text)
-        assert deferred(TitleInput { text: text.clone() })
+        assert deferred(Input { text: text.clone() })
     }
 }
 
@@ -84,12 +84,12 @@ test "anything concrete is not low signal" {
 }
 
 test "attachments name a greeting" {
-    let (sidebar, header) = ready(TitleInput { text: "hi", files: ["schema.sql"] })
+    let (sidebar, header) = ready(Input { text: "hi", files: ["schema.sql"] })
     assert sidebar == "schema.sql"
     assert header == "schema.sql"
-    let (seen, _) = ready(TitleInput { text: "help", images: ["Payment failed: card was declined"] })
+    let (seen, _) = ready(Input { text: "help", images: ["Payment failed: card was declined"] })
     assert seen.contains("ayment failed")
-    assert deferred(TitleInput { text: "hi", images: [""] })
+    assert deferred(Input { text: "hi", images: [""] })
 }
 
 test "titles keep to their limits in any language" {
@@ -103,13 +103,13 @@ test "titles keep to their limits in any language" {
         let (sidebar, header) = titled(text)
         assert !sidebar.is_empty() && char_count(sidebar) <= 36
         assert !header.is_empty() && char_count(header) <= 64
-        let (small, large) = ready(TitleInput { text: text.clone(), sidebar_max_chars: 12, header_max_chars: 20 })
+        let (small, large) = ready(Input { text: text.clone(), sidebar_max_chars: 12, header_max_chars: 20 })
         assert char_count(small) <= 12 && char_count(large) <= 20
     }
 }
 
 test "a name too long for the sidebar is cut to fit" {
-    let (sidebar, header) = ready(TitleInput { text: "hi", files: ["quarterly-revenue-report-2026-final-v2.xlsx"] })
+    let (sidebar, header) = ready(Input { text: "hi", files: ["quarterly-revenue-report-2026-final-v2.xlsx"] })
     assert header == "quarterly-revenue-report-2026-final-v2.xlsx"
     assert sidebar == "quarterly-revenue-report-2026-final…"
     assert char_count(sidebar) == 36
@@ -134,7 +134,7 @@ test "a title follows the topic, not every turn" {
 }
 
 test "retitling gives a title only when the topic moved" {
-    let input = TitleInput { text: "Build OpenAPI 3.1 generator for webhooks" }
+    let input = Input { text: "Build OpenAPI 3.1 generator for webhooks" }
     assert retitle_for_turn("Fix login timeout", "user", input) is .None
     let .Some(decision) = retitle_for_turn("Fix login timeout", "auto", input) else { assert false; return }
     let .Ready { sidebar, .. } = decision else { assert false; return }
@@ -152,7 +152,7 @@ test "no secret reaches a title" {
         "Authorization: Bearer Zq9def456ghi fails", "AWS secret wJalrXUtnFEMI/K7MDENG/Zq9 fails",
         "-----BEGIN PRIVATE KEY-----\nMIIZq9+abc/def\n-----END PRIVATE KEY-----", "```\nPASSWORD: hunter2\n```", "```env\nHOST=a\nTOKEN=Zq9\n```",
     ] {
-        for input in [TitleInput { text: text.clone() }, TitleInput { text: "", images: [text.clone()] }] {
+        for input in [Input { text: text.clone() }, Input { text: "", images: [text.clone()] }] {
             let (sidebar, header) = ready(input)
             for t in [sidebar, header] { assert !t.contains("hunter2") && !t.contains("Zq9") && !t.contains("zq9") }
         }

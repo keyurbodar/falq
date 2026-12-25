@@ -114,15 +114,15 @@ test "btw messages keep the parent history byte for byte and append only after i
     let parent = btw_parent_history()
     let before = std.json.encode(parent)
     let prior: Vec<BtwTurnRecord> = [BtwTurnRecord { turn_id: "b1", question: "q1", answer: "a1" }]
-    let out = build_btw_messages(parent.view_of(), prior.view_of(), "q2", true, true)
+    let out = build_btw_messages(parent.view_of(), prior.view_of(), "q2", BtwPromptFlags { working: true, allow_inject: true })
     assert out.len() == parent.len() + 3u64
     for i in 0u64..parent.len() {
         assert out[i] == parent[i]
         assert std.json.encode(out[i]) == std.json.encode(parent[i])
     }
-    assert out[5].role == "user" && out[5].content == format_btw_question("q1", false, false)
+    assert out[5].role == "user" && out[5].content == format_btw_question("q1", BtwPromptFlags {})
     assert out[6].role == "assistant" && out[6].content == "a1"
-    assert out[7].role == "user" && out[7].content == format_btw_question("q2", true, true)
+    assert out[7].role == "user" && out[7].content == format_btw_question("q2", BtwPromptFlags { working: true, allow_inject: true })
     assert std.json.encode(parent) == before
 }
 
@@ -135,7 +135,7 @@ test "a btw follow-up sees completed turns only, in order" {
         BtwTurnRecord { turn_id: "5", question: "steer it", inject_text: "use tabs" },
         BtwTurnRecord { turn_id: "6", question: "blank" },
     ]
-    let out = build_btw_messages([], prior.view_of(), "next", false, false)
+    let out = build_btw_messages([], prior.view_of(), "next", BtwPromptFlags {})
     assert [m.role.clone() for m in out] == ["user", "assistant", "user", "assistant", "user"]
     assert out[0].content.contains("first") && out[1].content == "one"
     assert out[2].content.contains("steer it") && out[3].content == "use tabs"
@@ -148,7 +148,7 @@ test "tool calls the main turn is still running get stand-in results after the p
         Message { role: "assistant", content: "", tool_calls: [btw_call("c1", "bash", "{}"), btw_call("c2", "bash", "{}")] },
         Message { role: "tool", content: "ok", tool_call_id: "c1", tool_name: "bash" },
     ]
-    let out = build_btw_messages(parent.view_of(), [], "q", true, false)
+    let out = build_btw_messages(parent.view_of(), [], "q", BtwPromptFlags { working: true })
     assert out.len() == 5u64
     assert out[0] == parent[0] && out[1] == parent[1] && out[2] == parent[2]
     assert out[3].role == "tool" && out[3].tool_call_id == "c2"
@@ -156,11 +156,11 @@ test "tool calls the main turn is still running get stand-in results after the p
 }
 
 test "the btw question mentions the main agent and injection only when they apply" {
-    let plain = format_btw_question(" why? ", false, false)
+    let plain = format_btw_question(" why? ", BtwPromptFlags {})
     assert plain.starts_with("[Side Question — /btw]") && plain.ends_with("\nwhy?")
     assert !plain.contains("main agent") && !plain.contains("<inject>")
-    assert format_btw_question("q", true, false).contains("running in parallel")
-    assert format_btw_question("q", false, true).contains("<inject>...</inject>")
+    assert format_btw_question("q", BtwPromptFlags { working: true }).contains("running in parallel")
+    assert format_btw_question("q", BtwPromptFlags { allow_inject: true }).contains("<inject>...</inject>")
 }
 
 test "the btw allowlist takes read-only tools and refuses everything else" {

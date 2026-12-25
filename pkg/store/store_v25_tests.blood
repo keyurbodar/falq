@@ -187,10 +187,10 @@ test "/btw topics and turns keep their order, stream updates and belong to one t
         let topics = st.list_btw_topics("A")?
         assert topics.len() == 2u64 && topics[0].id == "k1" && topics[0].updated_at == 41i64
 
-        assert st.update_btw_turn("u1", "beca", "running", "", "", 43i64)?
-        assert st.update_btw_turn("u1", "because", "done", "", "Note: because", 44i64)?
-        assert st.update_btw_turn("u2", "", "error", "timed out", "", 45i64)?
-        assert !st.update_btw_turn("gone", "x", "done", "", "", 46i64)?
+        assert st.update_btw_turn("u1", BtwTurnPatch { answer: "beca", status: "running" }, 43i64)?
+        assert st.update_btw_turn("u1", BtwTurnPatch { answer: "because", status: "done", inject_text: "Note: because" }, 44i64)?
+        assert st.update_btw_turn("u2", BtwTurnPatch { status: "error", error: "timed out" }, 45i64)?
+        assert !st.update_btw_turn("gone", BtwTurnPatch { answer: "x", status: "done" }, 46i64)?
         let turns = st.list_btw_turns("k1")?
         assert turns.len() == 2u64
         assert turns[0] == BtwTurnRow { id: "u1", topic_id: "k1", thread_id: "A", question: "why?", answer: "because", status: "done", inject_text: "Note: because", created_at: 40i64, updated_at: 44i64 }

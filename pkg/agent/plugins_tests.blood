@@ -216,3 +216,142 @@ test "fail_mode is open or closed, and an extension's comes from its manifest" {
     // Manifests stored before there was a fail_mode still load.
     assert std.json.decode<PluginManifest>("{\"id\":\"x\",\"name\":\"x\"}")? == PluginManifest { id: "x", name: "x", fail_mode: "open", settings_json: "{}" }
 }
+
+// ---- the lean toolset ----
+
+test "every tool description is one short line" {
+    for s in builtin_tool_specs() {
+        assert !s.description.contains("\n") && s.description.len() <= 200u64 && !s.description.is_empty()
+    }
+}
+
+test "interactive and has_skills leave out the tools that need them" {
+    let all = builtin_tool_specs().len()
+    let alone = spec_names(ToolSpecFilter { interactive: false })
+    assert alone.len() == all - 2u64 && !alone.contains("ask_user") && !alone.contains("ask_secret")
+    let unskilled = spec_names(ToolSpecFilter { has_skills: false })
+    assert unskilled.len() == all - 2u64 && !unskilled.contains("read_skill") && !unskilled.contains("manage_skill")
+}
+
+test "a lean turn starts with the core tools it can use, and loaded ones follow in the order they came" {
+    let core = ["read_file", "write_file", "edit_file", "bash", "glob", "grep", "tool_load", "delegate_task", "mcp_tool_search", "mcp_tool_call", "mcp_resource_read", "ask_user", "ask_secret", "codemode", "read_skill", "web_fetch", "web_search"]
+    assert spec_names(ToolSpecFilter { lean_core: true }) == core
+    for name in core {
+        assert is_core_builtin_tool(name)
+    }
+    let least = ToolSpecFilter { lean_core: true, has_mcp: false, is_subagent: true, interactive: false, has_skills: false }
+    assert spec_names(least) == ["read_file", "write_file", "edit_file", "bash", "glob", "grep", "tool_load", "codemode", "web_fetch", "web_search"]
+    // Loading adds to the end only, once, and never what the turn cannot use.
+    let loaded = ToolSpecFilter { loaded_tools: ["rewind", "ast", "rewind", "bash", "nope", "todo_write"], ..least }
+    let names = spec_names(loaded)
+    assert names.slice(0u64, 10u64) == spec_names(least) && names.slice(10u64, names.len()) == ["rewind", "ast"]
+}
+
+test "the index names every deferred tool once, and stays the same as tools are loaded" {
+    let index = render_deferred_tools_index(ToolSpecFilter { lean_core: true })
+    assert index.lines().len() == 2u64 && index.contains("tool_load") && index.contains("ast/syntax_search/fuzzy_find")
+    let words = [w.trim() for w in index.lines()[1].replace("/", " ").replace(";", " ").split(" ")]
+    for s in builtin_tool_specs() {
+        let times: u64 = 0u64
+        for w in words {
+            if w == s.name {
+                times += 1u64
+            }
+        }
+        assert times == (if is_core_builtin_tool(s.name) { 0u64 } else { 1u64 })
+    }
+    assert index == render_deferred_tools_index(ToolSpecFilter { lean_core: true, loaded_tools: ["ast"] })
+    let sub = render_deferred_tools_index(ToolSpecFilter { is_subagent: true, has_skills: false })
+    assert !sub.contains("todo_write") && !sub.contains("manage_skill") && sub.contains("planning: send_to_thread")
+}
+
+test "tool_load unlocks tools by name, with their schema and guide" {
+    let lean = ToolSpecFilter { lean_core: true }
+    let (loaded, text) = resolve_tool_load(["ast", " archive ", "ast"], "", lean)
+    assert loaded == ["ast", "archive"]
+    for s in builtin_tool_specs() {
+        assert text.contains("parameters: ${s.params_json}") == loaded.contains(s.name)
+    }
+    assert text.contains("pattern_replace") && text.contains("$$$$$$ARGS")
+    // A loaded or core tool shows its guide again without being new.
+    let (again, guide) = resolve_tool_load(["ast", "codemode"], "", ToolSpecFilter { loaded_tools: ["ast"], ..lean.clone() })
+    assert again.is_empty() && guide.contains("## ast\n") && guide.contains("Tables are 1-indexed")
+    let (none, why) = resolve_tool_load(["frob", "todo_write"], "", ToolSpecFilter { is_subagent: true, ..lean.clone() })
+    assert none.is_empty() && why.contains("no built-in tool is named 'frob'") && why.contains("'todo_write' cannot be used in this turn")
+    let (nothing, help) = resolve_tool_load([], " ", lean)
+    assert nothing.is_empty() && help.contains("pass names or query") && help.contains(render_deferred_tools_index(lean))
+}
+
+test "tool_load finds tools by keyword, and by a rough spelling when no word fits" {
+    let lean = ToolSpecFilter { lean_core: true }
+    for (query, first) in [("memory", "memory_search"), ("Zip", "archive"), ("todo list", "todo_write"), ("rewrite code by pattern", "ast"), ("hashline", "hashline_read"), ("hshlnedt", "hashline_edit")] {
+        let (loaded, text) = resolve_tool_load([], query, lean)
+        assert loaded.contains(first) && loaded.len() <= TOOL_LOAD_MAX_HITS && text.contains("## ${first}\n")
+    }
+    assert resolve_tool_load([], "memory", lean).0 == ["memory_search", "memory_save", "core_memory_set"]
+    let (loaded, text) = resolve_tool_load([], "qqqzzz", lean)
+    assert loaded.is_empty() && text.contains("no deferred tool matches 'qqqzzz'")
+    // Without a turn to unlock anything in, the call still answers.
+    provide { std.sys.Host } {
+        assert execute_fs_tool(ToolCall { id: "1", name: "tool_load", args_json: "{\"names\":[\"archive\"]}" })?.contains("## archive\n")
+    }
+}
+
+// ---- bash ----
+
+test "a command without a timeout gets two clocks, and one with a timeout a single clock" {
+    assert bash_budget(0u64) == BashBudget { idle_ms: 60_000u64, wall_ms: 600_000u64 }
+    assert bash_budget(5_000u64) == BashBudget { idle_ms: 5_000u64, wall_ms: 5_000u64 }
+    assert bash_budget(std.u64.MAX) == BashBudget { idle_ms: 600_000u64, wall_ms: 600_000u64 }
+    assert clamp_tool_timeout(0u64) == 180_000u64
+    let polls: Vec<u64> = [BASH_POLL_MIN_MS]
+    for _ in 0u64..4u64 {
+        polls.push(next_bash_poll_ms(polls[polls.len() - 1u64]))
+    }
+    assert polls == [5u64, 15u64, 45u64, 50u64, 50u64]
+}
+
+priv fn bash_for(command: str, idle_ms: u64, wall_ms: u64) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, EventSink, TurnControl } fails { ToolError } {
+    run_bash_within("c", command, "", BashBudget { idle_ms: idle_ms, wall_ms: wall_ms }, [])?
+}
+
+test "silence stops a command, output on either stream keeps it alive, and the wall clock ends it anyway" {
+    provide { std.sys.Host, QuietSink, NoopTurnControl } {
+        let hung = bash_for("echo begun; echo why >&2; sleep 30", 1000u64, 20_000u64)?
+        assert hung.starts_with("[timed out after 1s of silence (elapsed 1s) — command appears hung or waiting for stdin; pass timeout_ms explicitly")
+        assert hung.ends_with("begun\n\n[stderr]\nwhy\n")
+        // Each of these runs for longer than it may be silent.
+        for command in ["for i in 1 2 3 4 5 6; do echo $$i; sleep 0.2; done", "for i in 1 2 3 4 5 6; do echo $$i >&2; sleep 0.2; done", "exec >&-; for i in 1 2 3 4 5 6; do echo $$i >&2; sleep 0.2; done"] {
+            assert bash_for(command, 700u64, 20_000u64)? == "1\n2\n3\n4\n5\n6\n"
+        }
+        assert bash_for("while :; do echo x; sleep 0.05; done", 5000u64, 600u64)?.starts_with("[timed_out after 600ms]\n")
+        // A command that floods either stream is stopped long before its clocks run out.
+        for flood in ["for i in 1 2 3 4 5 6 7 8 9; do echo $$i$$i$$i; done; sleep 30", "for i in 1 2 3 4 5 6 7 8 9; do echo $$i$$i$$i; done >&2; sleep 30"] {
+            let out = run_bash_within("c", flood, "", BashBudget { idle_ms: 20_000u64, wall_ms: 20_000u64, max_output_bytes: 30u64 }, [])?
+            assert out.starts_with("[stopped: printed more than 30 bytes; ") && out.contains("\n999\n")
+        }
+        // What a background process still holds does not keep the reply back.
+        let start = std.sys.Clock.now()
+        assert bash_for("sleep 5 >/dev/null & echo up", 20_000u64, 20_000u64)? == "up\n"
+        assert std.sys.Clock.now() - start < 2_000_000_000u64
+        assert bash_for("echo out; echo err >&2; exit 3", 5000u64, 5000u64)? == "[exit=3]\nout\n\n[stderr]\nerr\n"
+    }
+}
+
+test "output over 50 KiB shows its head and tail around the path of the whole" {
+    provide { std.sys.Host, QuietSink, NoopTurnControl } {
+        let exact = "x".repeat(51_200u64)
+        assert cap_or_spill_bash_output(exact) == exact
+        let text = "first line\n${"é".repeat(40_000u64)}\nerror: the last line\n"
+        let out = cap_or_spill_bash_output(text)
+        assert out.starts_with("first line\né") && out.ends_with("é\nerror: the last line\n")
+        assert out.len() <= 51_200u64 + 300u64 && out.len() > 51_000u64
+        let path = std.text.split_once(std.text.split_once(out, "spilled to ")?.after, ";")?.before
+        defer { std.sys.Fs.remove_tree(std.path.parent(path) ?? "") ?? () }
+        assert std.sys.Fs.read_text(path)? == text
+        // The head and tail meet the omitted part exactly.
+        let (head, rest) = (out.find("\n... (output ")?, out.find(" bytes omitted here)\n")?)
+        let omitted = std.num.parse_u64(out[out[0u64..rest].rfind(" ")? + 1u64..rest])?
+        assert head + omitted + (out.len() - rest - " bytes omitted here)\n".len()) == text.len()
+    }
+}

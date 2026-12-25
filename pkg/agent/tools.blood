@@ -243,13 +243,45 @@ pub fn run_grep(dir: str, pattern: str, max_matches: u64) -> Vec<str> needs { st
     hits
 }
 
-priv const BASH_STREAM_POLL_MS: u64 = 50u64
-priv const BASH_SPILL_THRESHOLD: u64 = 65536u64
-priv const BASH_PREVIEW_BYTES: u64 = 32768u64
+/// How long to wait for output at first, so that a fast command answers at once, and at most, once it is quiet.
+priv const BASH_POLL_MIN_MS: u64 = 5u64
+priv const BASH_POLL_MAX_MS: u64 = 50u64
+/// The largest output shown whole. A larger one is spilled, and shown as its head and, where compilers and test
+/// runners put what matters, a longer tail.
+priv const BASH_SPILL_THRESHOLD: u64 = 51200u64
+priv const BASH_PREVIEW_HEAD_BYTES: u64 = 6144u64
+priv const BASH_PREVIEW_TAIL_BYTES: u64 = 45056u64
+/// A command that prints more is stopped, since its output is held in memory.
+priv const BASH_MAX_OUTPUT_BYTES: u64 = std.sys.MAX_CAPTURE_BYTES
+priv const BASH_IDLE_MS: u64 = 60_000u64
+priv const BASH_ACTIVE_MS: u64 = 600_000u64
 
 /// The time a tool may run: `default_ms` when none was requested, and never more than `max_ms`.
-pub fn clamp_tool_timeout(requested_ms: u64, default_ms: u64 = 120000u64, max_ms: u64 = 600000u64) -> u64 {
+pub fn clamp_tool_timeout(requested_ms: u64, default_ms: u64 = 180000u64, max_ms: u64 = 600000u64) -> u64 {
     std.num.min(if requested_ms == 0u64 { default_ms } else { requested_ms }, max_ms)
+}
+
+/// The limits of a streamed command: how long it may stay silent, how long it may run in all, and how much it may print.
+@derive(Copy, Eq, Show)
+priv struct BashBudget {
+    priv idle_ms: u64
+    priv wall_ms: u64
+    priv max_output_bytes: u64 = BASH_MAX_OUTPUT_BYTES
+}
+
+/// Without a requested time a command lives as long as it keeps printing. A requested one is both clocks, so that a
+/// job known to be quiet is left alone.
+priv fn bash_budget(timeout_ms: u64) -> BashBudget {
+    if timeout_ms == 0u64 {
+        return BashBudget { idle_ms: BASH_IDLE_MS, wall_ms: BASH_ACTIVE_MS }
+    }
+    let ms = clamp_tool_timeout(timeout_ms, 180_000u64, 600_000u64)
+    BashBudget { idle_ms: ms, wall_ms: ms }
+}
+
+/// 5, 15, 45, then 50 ms.
+priv fn next_bash_poll_ms(poll_ms: u64) -> u64 {
+    std.num.min(poll_ms * 3u64, BASH_POLL_MAX_MS)
 }
 
 /// 32 random hex digits.
@@ -274,21 +306,41 @@ priv fn write_private_spill(text: str) -> str needs { std.sys.Fs, std.sys.Random
     path
 }
 
-/// Spills oversized output (> 64 KiB) to a private temp file and returns a truncated preview with the path.
+/// The head and tail of `text`, which must be over [[BASH_SPILL_THRESHOLD]], around a line that says what is missing.
+priv fn head_tail_preview(text: str, whereabouts: str) -> str {
+    let head_end = text.floor_char_boundary(BASH_PREVIEW_HEAD_BYTES)
+    let tail_start = ceil_char_boundary(text, text.len() - BASH_PREVIEW_TAIL_BYTES)
+    "${text[0u64..head_end]}\n... (output ${text.len()} bytes ${whereabouts}; ${tail_start - head_end} bytes omitted here)\n${text[tail_start..text.len()]}"
+}
+
+/// Output over 50 KiB goes whole to a private temp file, and its head and tail come back with the file's path.
 priv fn cap_or_spill_bash_output(combined: str) -> str needs { std.sys.Fs, std.sys.Random } {
     if combined.len() <= BASH_SPILL_THRESHOLD {
         return combined.clone()
     }
-    let end = combined.floor_char_boundary(BASH_PREVIEW_BYTES)
     if (try write_private_spill(combined)) is .Ok(spill_path) {
-        return "${combined[0..end]}\n... (output ${combined.len()} bytes spilled to ${spill_path}; use read_file to inspect)"
+        return head_tail_preview(combined, "spilled to ${spill_path}; use read_file to inspect")
     }
-    "${combined[0..end]}\n... (truncated at 32KB)"
+    head_tail_preview(combined, "truncated")
+}
+
+/// Standard output, then standard error under a header of its own when there are both.
+priv fn join_bash_streams(stdout: str, stderr: str) -> str {
+    if stderr.is_empty() {
+        stdout.clone()
+    } else if stdout.is_empty() {
+        stderr.clone()
+    } else {
+        "${stdout}\n[stderr]\n${stderr}"
+    }
 }
 
 /// Runs a shell command with live line-by-line `ToolOutputDelta` streaming, mid-command abort via
-/// `TurnControl` / `EventSink`, and automatic spill-to-file for outputs over 64 KiB. The shell gets only the
+/// `TurnControl` / `EventSink`, and automatic spill-to-file for outputs over 50 KiB. The shell gets only the
 /// allowlisted variables of `base_env`, normally a `sanitized_child_env()` captured at startup, and a default `PATH`.
+///
+/// With a `timeout_ms` of 0 the command may run for ten minutes as long as it prints something every minute; any other
+/// value is all the time it has, however quiet it is.
 pub fn run_bash_streaming(
     call_id: str,
     command: str,
@@ -296,12 +348,40 @@ pub fn run_bash_streaming(
     timeout_ms: u64,
     base_env: Vec<str> = [],
 ) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, EventSink, TurnControl } fails { ToolError } {
+    run_bash_within(call_id, command, cwd, bash_budget(timeout_ms), base_env)?
+}
+
+/// Why a command was stopped before it ended.
+@derive(Copy, Eq)
+priv enum BashStop {
+    Cancelled
+    Silent
+    OutOfTime
+    TooMuchOutput
+}
+
+priv fn bash_stop_line(why: BashStop, budget: BashBudget, elapsed_ns: u64) -> str {
+    match why {
+        .Cancelled => CANCELLED_TOOL_OUTPUT
+        .Silent => "[timed out after ${budget.idle_ms / 1000u64}s of silence (elapsed ${elapsed_ns / 1_000_000_000u64}s) — command appears hung or waiting for stdin; pass timeout_ms explicitly for long silent jobs]"
+        .OutOfTime => "[timed_out after ${budget.wall_ms}ms]"
+        .TooMuchOutput => "[stopped: printed more than ${budget.max_output_bytes} bytes; redirect the output to a file]"
+    }
+}
+
+/// [[run_bash_streaming]] with the limits given.
+priv fn run_bash_within(
+    call_id: str,
+    command: str,
+    cwd: str,
+    budget: BashBudget,
+    base_env: Vec<str>,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, EventSink, TurnControl } fails { ToolError } {
     let verdict = classify_bash_command(command)
     if verdict.risk == .Destructive {
         fail ToolError { tool: "bash", message: "blocked by bash_guard: ${verdict.reason}" }
     }
-    let budget_ms = clamp_tool_timeout(timeout_ms)
-    let budget_ns = budget_ms * 1000000u64
+    let wall_ns = budget.wall_ms * 1000000u64
     let child = try {
         std.sys.spawn_io(
             std.sys.Command {
@@ -311,79 +391,90 @@ pub fn run_bash_streaming(
                 env: .Some(merge_child_env(base_env, [])),
                 stdout: .Capture,
                 stderr: .Capture,
-                timeout_ns: budget_ns * 2u64,
+                timeout_ns: wall_ns * 2u64,
             },
             std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true },
         )?
     } catch {
         std.sys.IoError { .. } => fail ToolError { tool: "bash", message: "failed to spawn shell process" }
     }
-    let deadline = std.sys.Clock.now() + budget_ns
+    let started = std.sys.Clock.now()
+    let last_activity_ns = started
+    let poll_ms = BASH_POLL_MIN_MS
     let lines = LineBuf.new()
     let stdout_acc = ""
-    let cancelled = false
-    let timed_out = false
+    let stderr_raw = std.bytes.Bytes.new()
+    let stdout_open = true
+    let stop: Option<BashStop> = .None
+    // Closed standard output does not end a command, but its exit does, even if a background process still holds standard error.
     loop {
+        let now = std.sys.Clock.now()
         if TurnControl.is_cancelled() || EventSink.cancelled() {
-            cancelled = true
+            stop = .Some(.Cancelled)
+        } else if now >= started + wall_ns {
+            stop = .Some(.OutOfTime)
+        } else if now >= last_activity_ns + budget.idle_ms * 1000000u64 {
+            stop = .Some(.Silent)
+        } else if stdout_acc.len() + lines.len() + stderr_raw.len() > budget.max_output_bytes {
+            stop = .Some(.TooMuchOutput)
+        }
+        if stop is .Some(_) {
             break
         }
-        if std.sys.Clock.now() >= deadline {
-            timed_out = true
-            break
-        }
-        let n_res: Result<u64, std.sys.IoError> = try lines.read_from(mut child, BASH_STREAM_POLL_MS)
-        let n = match n_res {
-            .Ok(count) => count
-            .Err(std.sys.IoError { kind, .. }) => if kind == .TimedOut || kind == .WouldBlock {
-                continue
-            } else {
-                0u64
-            }
-        }
-        while lines.next_line() is .Some(line) {
-            let clean = strip_ansi(std.text.from_utf8_slice(line.view_of()) ?? "")
-            let chunk = "${clean}\n"
-            stdout_acc.push(chunk)
-            EventSink.emit(.ToolOutputDelta {
-                call_id: call_id.clone(),
-                name: "bash",
-                chunk: chunk,
-                is_stderr: false,
-            })
-        }
-        if n == 0u64 {
-            let rest = lines.take_rest()
-            if !rest.is_empty() {
-                let clean = strip_ansi(std.text.from_utf8_slice(rest.view_of()) ?? "")
-                if !clean.is_empty() {
-                    stdout_acc.push(clean)
-                    EventSink.emit(.ToolOutputDelta {
-                        call_id: call_id.clone(),
-                        name: "bash",
-                        chunk: clean,
-                        is_stderr: false,
-                    })
+        let got: u64 = 0u64
+        let exited = false
+        if stdout_open {
+            match try lines.read_from(mut child, poll_ms) {
+                .Ok(count) => {
+                    got = count
+                    stdout_open = count > 0u64
                 }
+                .Err(std.sys.IoError { kind, .. }) => stdout_open = kind == .TimedOut || kind == .WouldBlock
             }
+        } else {
+            exited = match try child.wait_within(poll_ms * 1000000u64) {
+                .Ok(status) => status is .Some(_)
+                .Err(_) => true
+            }
+        }
+        got += drain_bash_stderr(mut child, mut stderr_raw)
+        while lines.next_line() is .Some(line) {
+            let chunk = "${strip_ansi(std.text.from_utf8_lossy(line.view_of()))}\n"
+            stdout_acc.push(chunk)
+            EventSink.emit(.ToolOutputDelta { call_id: call_id.clone(), name: "bash", chunk: chunk, is_stderr: false })
+        }
+        if exited {
             break
         }
+        if got > 0u64 {
+            last_activity_ns = std.sys.Clock.now()
+            poll_ms = BASH_POLL_MIN_MS
+        } else {
+            poll_ms = next_bash_poll_ms(poll_ms)
+        }
     }
-    if cancelled {
-        std.sys.IoChild.abort(move child)
-        return CANCELLED_TOOL_OUTPUT
+    let rest = lines.take_rest()
+    let unended = strip_ansi(std.text.from_utf8_lossy(rest.view_of()))
+    if !unended.is_empty() && stop != .Some(.Cancelled) {
+        stdout_acc.push(unended)
+        EventSink.emit(.ToolOutputDelta { call_id: call_id.clone(), name: "bash", chunk: unended, is_stderr: false })
     }
-    if timed_out {
+    if stop is .Some(why) {
         std.sys.IoChild.abort(move child)
-        let capped = cap_or_spill_bash_output(stdout_acc)
-        return "[timed_out after ${budget_ms}ms]\n${capped}"
+        let line = bash_stop_line(why, budget, std.sys.Clock.now() - started)
+        if why == .Cancelled {
+            return line
+        }
+        let shown = cap_or_spill_bash_output(join_bash_streams(stdout_acc, strip_ansi(std.text.from_utf8_lossy(stderr_raw.view_of()))))
+        return "${line}\n${shown}"
     }
     let out = try {
         std.sys.IoChild.close(move child)?
     } catch {
         std.sys.IoError { .. } => fail ToolError { tool: "bash", message: "shell process did not exit cleanly" }
     }
-    let clean_err = strip_ansi(out.stderr)
+    stderr_raw.push_str(out.stderr)
+    let clean_err = strip_ansi(std.text.from_utf8_lossy(stderr_raw.view_of()))
     if !clean_err.is_empty() {
         EventSink.emit(.ToolOutputDelta {
             call_id: call_id.clone(),
@@ -392,24 +483,25 @@ pub fn run_bash_streaming(
             is_stderr: true,
         })
     }
-    let combined = if clean_err.is_empty() {
-        stdout_acc
-    } else if stdout_acc.is_empty() {
-        clean_err
-    } else {
-        "${stdout_acc}\n[stderr]\n${clean_err}"
+    let capped = cap_or_spill_bash_output(join_bash_streams(stdout_acc, clean_err))
+    match out.status {
+        .Code { code } if code == 0 => capped
+        .Code { code } => "[exit=${code}]\n${capped}"
+        .Signal { number } => "[exit=signal:${number}]\n${capped}"
+        .Unknown => "[exit=unknown]\n${capped}"
     }
-    let capped = cap_or_spill_bash_output(combined)
-    let code_str = match out.status {
-        .Code { code } => "${code}"
-        .Signal { number } => "signal:${number}"
-        .Unknown => "unknown"
+}
+
+/// Takes what `child` has written to standard error by now, without waiting, and answers how much that was. A child that
+/// never stops writing is left after some reads, so that its clocks are still looked at.
+priv fn drain_bash_stderr(mut child: std.sys.IoChild, mut into: std.bytes.Bytes) -> u64 {
+    let before = into.len()
+    for _ in 0u64..64u64 {
+        if (child.read_stderr_within(mut into, 0u64) ?? 0u64) == 0u64 {
+            break
+        }
     }
-    if code_str == "0" {
-        capped
-    } else {
-        "[exit=${code_str}]\n${capped}"
-    }
+    into.len() - before
 }
 
 /// Runs a shell command to completion. The shell gets only the allowlisted variables of `base_env`, normally a
@@ -436,19 +528,8 @@ pub fn run_bash(command: str, cwd: str, timeout_ms: u64, base_env: Vec<str> = []
     }
     let clean_out = strip_ansi(out.stdout)
     let clean_err = strip_ansi(out.stderr)
-    let combined = if clean_err.is_empty() {
-        clean_out
-    } else if clean_out.is_empty() {
-        clean_err
-    } else {
-        "${clean_out}\n[stderr]\n${clean_err}"
-    }
-    let capped = if combined.len() > 32768u64 {
-        let end = combined.floor_char_boundary(32768u64)
-        "${combined[0..end]}\n... (truncated at 32KB)"
-    } else {
-        combined
-    }
+    let combined = join_bash_streams(clean_out, clean_err)
+    let capped = if combined.len() > BASH_SPILL_THRESHOLD { head_tail_preview(combined, "truncated") } else { combined }
     let code_str = match out.status {
         .Code { code } => "${code}"
         .Signal { number } => "signal:${number}"
@@ -507,6 +588,130 @@ priv fn line_window(text: str, offset: u64, limit: u64, tail: u64) -> str fails 
         end += 1u64
     }
     text[start..end]
+}
+
+/// A larger image file is refused before it is read.
+priv const IMAGE_MAX_FILE_BYTES: u64 = 67_108_864u64
+/// The most pixels an image may decode to, 256 MiB of them, so that a small file cannot claim a huge raster.
+priv const IMAGE_MAX_PIXELS: u64 = 67_108_864u64
+
+/// How large an image may be when it is sent to a model.
+@derive(Copy, Eq, Show)
+pub struct ImageBudget {
+    pub max_width: u32
+    pub max_height: u32
+    pub max_base64_bytes: u64
+}
+
+/// The largest image a provider reads without shrinking or refusing it. `wire_kind` is the name of its wire format.
+pub fn provider_image_budget(wire_kind: str) -> ImageBudget {
+    match wire_kind {
+        "anthropic" => ImageBudget { max_width: 1568u32, max_height: 1568u32, max_base64_bytes: 3_670_016u64 }
+        "gemini" => ImageBudget { max_width: 3072u32, max_height: 3072u32, max_base64_bytes: 8_388_608u64 }
+        _ => ImageBudget { max_width: 2048u32, max_height: 2048u32, max_base64_bytes: 4_194_304u64 }
+    }
+}
+
+/// The type of the image `bytes` start like: PNG, JPEG, GIF, WebP or BMP.
+pub fn detect_image_mime(bytes: [u8]) -> Option<str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return .Some("image/png")
+    }
+    if bytes.starts_with(b"\xff\xd8\xff") {
+        return .Some("image/jpeg")
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return .Some("image/gif")
+    }
+    if bytes.len() >= 12u64 && bytes.starts_with(b"RIFF") && bytes[8u64..12u64].starts_with(b"WEBP") {
+        return .Some("image/webp")
+    }
+    // Text can start with "BM" too, but not with the four zero bytes that follow the file size.
+    if bytes.len() >= 14u64 && bytes.starts_with(b"BM") && bytes[6u64..10u64].starts_with(b"\x00\x00\x00\x00") {
+        return .Some("image/bmp")
+    }
+    .None
+}
+
+/// An image as a model takes it. `note` says in one line what it is and what was done to it.
+@derive(Eq, Show)
+pub struct ImageReadResult {
+    pub mime_type: str
+    pub base64_data: str
+    pub original_w: u32
+    pub original_h: u32
+    pub out_w: u32
+    pub out_h: u32
+    pub resized: bool
+    pub note: str
+}
+
+priv fn image_error(message: str) -> ToolError {
+    ToolError { tool: "read_file", message: message.clone() }
+}
+
+priv fn image_size_text(bytes: u64) -> str {
+    if bytes < 1024u64 { "${bytes} bytes" } else { "${(bytes + 512u64) / 1024u64} KB" }
+}
+
+/// Reads the image at `path`, scaled down and encoded again when it is over `budget`.
+pub fn read_image_file(path: str, budget: ImageBudget) -> ImageReadResult needs { std.sys.Fs } fails { ToolError } {
+    let file = try {
+        std.sys.Fs.read_regular_bounded(path, IMAGE_MAX_FILE_BYTES)?
+    } catch {
+        std.sys.IoError { .. } => fail image_error("failed to read image '${path}' (limit ${IMAGE_MAX_FILE_BYTES / 1_048_576u64} MiB)")
+    }
+    let .Some(found) = detect_image_mime(file.view_of()) else {
+        fail image_error("'${path}' is not a PNG, JPEG, GIF, WebP or BMP image")
+    }
+    let caps = image.Caps { max_pixels: IMAGE_MAX_PIXELS }
+    let data = std.bytes.Bytes.into_vec(move file)
+    let mime = found
+    if mime == "image/bmp" {
+        // No provider takes BMP.
+        data = try {
+            image.png_encode(image.decode(data, caps)?)?
+        } catch {
+            e => fail image_error("cannot decode image '${path}': ${std.text.show(e)}")
+        }
+        mime = "image/png"
+    }
+    let .Some(header) = image.probe(data, caps) else {
+        fail image_error("cannot decode image '${path}': it is corrupt or over ${IMAGE_MAX_PIXELS} pixels")
+    }
+    let limits = image.Limits {
+        max_width: budget.max_width,
+        max_height: budget.max_height,
+        max_base64_bytes: budget.max_base64_bytes,
+        auto_resize: true,
+        max_pixels: IMAGE_MAX_PIXELS,
+    }
+    let (out_w, out_h) = (header.w, header.h)
+    match image.normalize(data, limits) {
+        .Unchanged => {}
+        .Content { bytes, mime: made } => {
+            let .Some(after) = image.probe(bytes, caps) else { fail image_error("cannot encode image '${path}'") }
+            out_w = after.w
+            out_h = after.h
+            data = bytes.clone()
+            mime = made.clone()
+        }
+        .SizeError { w, h, .. } => fail image_error("image '${path}' (${w}x${h}) cannot be made to fit ${budget.max_width}x${budget.max_height} and ${budget.max_base64_bytes} base64 bytes")
+        .DecodeError => fail image_error("cannot decode image '${path}': it is corrupt")
+        .Unsupported => fail image_error("cannot decode image '${path}': its encoding is not supported")
+    }
+    let resized = out_w != header.w || out_h != header.h
+    let size = if resized { "${header.w}x${header.h} resized to ${out_w}x${out_h}" } else { "${out_w}x${out_h}" }
+    ImageReadResult {
+        mime_type: mime.clone(),
+        base64_data: std.enc.base64_str(data, .Standard),
+        original_w: header.w,
+        original_h: header.h,
+        out_w: out_w,
+        out_h: out_h,
+        resized: resized,
+        note: "Image ${path} (${mime}, ${size}, ${image_size_text(data.len())})",
+    }
 }
 
 /// Reads a UTF-8 file: all of it, `limit` lines from 1-indexed line `offset`, or the last `tail` lines. In a `.pdf`,
@@ -693,8 +898,8 @@ pub fn execute_fs_tool(call: ToolCall, base_env: Vec<str> = []) -> str needs { s
     if call.name == "ast" {
         let a = parse_tool_args_object(call.name, call.args_json)?
         let op = arg_req_str(a, "op")?
-        // An absent replacement must not delete the symbol.
-        let replacement = if op == "replace_symbol" { arg_req_str(a, "replacement")? } else { "" }
+        // An absent replacement must not delete code.
+        let replacement = if op == "replace_symbol" || op == "pattern_replace" { arg_req_str(a, "replacement")? } else { "" }
         return run_ast_tool(AstRequest {
             op: op,
             path: arg_str(a, "path")?,
@@ -702,6 +907,9 @@ pub fn execute_fs_tool(call: ToolCall, base_env: Vec<str> = []) -> str needs { s
             query: arg_str(a, "query")?,
             replacement: replacement,
             dir: arg_str(a, "dir", ".")?,
+            pattern: arg_str(a, "pattern")?,
+            limit: arg_u64(a, "limit")?,
+            dry_run: arg_bool(a, "dry_run")?,
             allow_generated: arg_bool(a, "allow_generated")?,
             grammar_dirs: grammar_dirs_of(base_env),
         })?
@@ -713,6 +921,11 @@ pub fn execute_fs_tool(call: ToolCall, base_env: Vec<str> = []) -> str needs { s
     if call.name == "render_mermaid" {
         let a = parse_tool_args_object(call.name, call.args_json)?
         return render_mermaid_svg(arg_req_str(a, "diagram")?)?
+    }
+    if call.name == "tool_load" {
+        // A turn that keeps track of what it unlocked answers this itself; elsewhere the guides are all there is to give.
+        let a = parse_tool_args_object(call.name, call.args_json)?
+        return resolve_tool_load(arg_str_vec(a, "names")?, arg_str(a, "query")?, ToolSpecFilter {}).1
     }
     if call.name == "fuzzy_find" {
         let a = parse_tool_args_object(call.name, call.args_json)?
@@ -764,7 +977,7 @@ pub fn execute_agent_tool(call: ToolCall, base_env: Vec<str> = []) -> str needs 
         let a = parse_tool_args_object(call.name, call.args_json)?
         let command = arg_req_str(a, "command")?
         let cwd = arg_str(a, "cwd", "")?
-        let timeout_ms = arg_u64(a, "timeout_ms", 15000u64)?
+        let timeout_ms = arg_u64(a, "timeout_ms", 0u64)?
         return run_bash(command, cwd, timeout_ms, base_env)?
     }
     execute_fs_tool(call, base_env)?

@@ -62,7 +62,7 @@ pub struct CodemodeLuaRequest {
     pub timeout_ms: u64 = 30000u64
     /// A JSON object of what `load` finds.
     pub store_json: str = "{}"
-    /// What the program sees as `ALL_TOOLS`.
+    /// What the program sees as `ALL_TOOLS`. Only read when [[codemode_reads_catalog]] says so.
     pub catalog: Vec<CodemodeToolMeta> = []
     pub limits: lua.Limits = CODEMODE_LUA_LIMITS
     pub max_tool_calls: u64 = MAX_CODEMODE_TOOL_CALLS
@@ -501,7 +501,7 @@ priv layer CodemodeLuaHost(
                 let given = if args.len() > 1u64 { lua_arg_to_json(args[1u64])? } else { std.json.object().finish() }
                 run_lua_calls(state, [(tool, given)], deadline_ns, budget_ms, max_tool_calls)?
             }
-            "__parallel" => {
+            "parallel" => {
                 let list = if args.is_empty() { std.json.Value.Null } else { lua_arg_to_json(args[0u64])? }
                 let wanted: Vec<(str, std.json.Value)> = []
                 match list {
@@ -524,7 +524,7 @@ priv layer CodemodeLuaHost(
             "__json_decode" => lua_json_decode(args)?
             "__json_encode" => lua_json_encode(args)?
             "__json_array" => lua_json_array(args)
-            "__store" => {
+            "store" => {
                 let key = lua_str_arg("store", args, 0u64)?
                 let value = lua_json_encode(args[1u64..])?[0u64].to_str() ?? "null"
                 let kept = std.sync.Shared.with_mutex<LuaRunState, bool>(state) { mut st => st.put(key, value) }
@@ -533,16 +533,16 @@ priv layer CodemodeLuaHost(
                 }
                 []
             }
-            "__load" => {
+            "load" => {
                 let key = lua_str_arg("load", args, 0u64)?
                 let held = std.sync.Shared.with_mutex<LuaRunState, Option<str>>(state) { mut st => st.store.get_cloned(key) }
                 if held is .Some(json) { lua_json_decode([lua.Value.from_str(json)])? } else { [.Nil] }
             }
-            "__del" => {
+            "del" => {
                 let key = lua_str_arg("del", args, 0u64)?
                 [.Bool(std.sync.Shared.with_mutex<LuaRunState, bool>(state) { mut st => st.del(key) })]
             }
-            "__text" => {
+            "text" => {
                 let parts: Vec<str> = []
                 for v in args {
                     parts.push(if v is .Nil { "nil" } else { lua_result_text(v) catch { e => fail script_error(e) } })
@@ -551,7 +551,7 @@ priv layer CodemodeLuaHost(
                 std.sync.Shared.with_mutex<LuaRunState, ()>(state) { mut st => st.emit(line) }
                 []
             }
-            "__exit" => {
+            "exit" => {
                 let value = lua_json_encode(args)?[0u64].to_str() ?? "null"
                 std.sync.Shared.with_mutex<LuaRunState, ()>(state) { mut st => st.exited = .Some(value) }
                 fail stop_program("exit")
@@ -566,8 +566,18 @@ priv layer CodemodeLuaHost(
 }
 
 priv const CODEMODE_LUA_FUNCTIONS: [str; 10] = [
-    "__call_tool", "__parallel", "__json_decode", "__json_encode", "__json_array", "__store", "__load", "__del", "__text", "__exit",
+    "__call_tool", "__json_decode", "__json_encode", "__json_array", "parallel", "store", "load", "del", "text", "exit",
 ]
+
+/// The two tables a program finds beside the functions of [[CodemodeLuaHost]], which it gets by their own names.
+priv const CODEMODE_LUA_SETUP: str = r#"local call = __call_tool
+tools = setmetatable({}, { __index = function(_, name) return function(args) return call(name, args or {}) end end })
+json = { decode = __json_decode, encode = __json_encode, array = __json_array }"#
+
+/// Whether `code` can read `ALL_TOOLS`. When it cannot, a caller need not build the catalog.
+pub fn codemode_reads_catalog(code: str) -> bool {
+    code.contains("ALL_TOOLS")
+}
 
 /// Makes the calls a program asked for, at once when there are several, and returns their replies in order.
 priv fn run_lua_calls(
@@ -630,8 +640,10 @@ priv fn eval_codemode_lua(mut vm: lua.Vm, req: CodemodeLuaRequest) -> str needs 
     for name in CODEMODE_LUA_FUNCTIONS {
         vm.register_fn(name)?
     }
-    vm.set_global("ALL_TOOLS", catalog_to_lua(req.catalog))?
-    let _ = vm.eval_with_host(CODEMODE_LUA_PRELUDE)?
+    if codemode_reads_catalog(req.code) {
+        vm.set_global("ALL_TOOLS", catalog_to_lua(req.catalog))?
+    }
+    let _ = vm.eval_with_host(CODEMODE_LUA_SETUP)?
     lua_arg_to_json(vm.eval_with_host(req.code)?)?.encode()
 }
 
@@ -717,9 +729,13 @@ pub fn bench_compact_tool_catalog(mut b: std.perf.Bencher) -> u64 {
     acc
 }
 
-/// Official `blood bench` micro-benchmark: a fresh VM, the prelude, and a program that makes one tool call.
+/// Official `blood bench` micro-benchmark: a fresh VM, its setup, and a program that makes one tool call, with the
+/// catalog of every built-in tool at hand.
 pub fn bench_codemode_lua_simple(mut b: std.perf.Bencher) -> u64 {
-    let req = CodemodeLuaRequest { code: "local r = json.decode(tools.read_file({ path = 'a.blood' })) return r.lines + 1" }
+    let req = CodemodeLuaRequest {
+        code: "local r = json.decode(tools.read_file({ path = 'a.blood' })) return r.lines + 1",
+        catalog: build_codemode_catalog(builtin_tool_specs().view_of()),
+    }
     let acc: u64 = 0u64
     provide { BenchClock, std.sys.Random.Fixed, std.tasks.Tasks.Deterministic, BenchDagTools, NoopTurnControl } {
         while b.step() {

@@ -374,3 +374,155 @@ test "a checkpoint's merkle root depends on paths and contents, not on order" {
         assert checkpoint_merkle_root([a.clone(), b.clone()])? == store.merkle_root_hex(leaves.view_of())?
     }
 }
+
+// ---- structural patterns ----
+
+/// What `pattern_replace` makes of `src`, and how often it matched.
+priv fn rewritten(path: str, src: str, pattern: str, replacement: str) -> (str, u64) fails { ToolError } {
+    let lang = pattern_language(path)
+    let ts = tokenize_source(src, lang, path.ends_with(".go"))
+    rewrite_pattern(path, ts, compile_pattern(pattern, lang)?, replacement)?
+}
+
+/// The matches of `pattern` in `src` as `pattern_search` lists them, without the path.
+priv fn found(path: str, src: str, pattern: str) -> Vec<str> fails { ToolError } {
+    let lang = pattern_language(path)
+    let out: Vec<str> = []
+    search_pattern("", tokenize_source(src, lang, path.ends_with(".go")), compile_pattern(pattern, lang)?, 100u64, mut out)?
+    out
+}
+
+test "a pattern ignores spacing and comments, and never looks into strings" {
+    let src = "let a = old_fn( 1,\n    2 /* two */ ); // old_fn(3, 4)\nlet s = \"old_fn(5, 6)\";\n"
+    assert found("a.rs", src, "old_fn($$A,$$B)")? == [":1:9: old_fn( 1, 2 /* two */ )\n    A = 1\n    B = 2"]
+    assert found("a.py", "x = f('a, b')  # f(1)\n", "f($$X)")? == [":1:5: f('a, b')\n    X = 'a, b'"]
+    // A string of several lines is one expression.
+    assert found("a.py", "f(\"\"\"a\n\nf(1)\"\"\")\n", "f($$X)")?.len() == 1u64
+    assert found("a.go", "x := f(`a)\\`)\n", "f($$X)")? == [":1:6: f(`a)\\`)\n    X = `a)\\`"]
+}
+
+test "a metavariable used twice must match the same code both times" {
+    let src = "if a.b == a.b {}\nif a.b == a.c {}\nif f(x, 1) == f( x,1 ) {}\nif x == y {}\n"
+    assert found("a.rs", src, "$$X == $$X")? == [":1:4: a.b == a.b\n    X = a.b", ":3:4: f(x, 1) == f( x,1 )\n    X = f(x, 1)"]
+    assert found("a.ts", "g(1, 2, 1, 2); g(1, 2, 1, 3)", "g($$$$$$A, $$$$$$A)")? == [":1:1: g(1, 2, 1, 2)\n    A = 1, 2"]
+    // `$_` binds nothing, so it may differ.
+    assert found("a.rs", src, "$$_ == $$_")?.len() == 4u64
+    assert found("a.rs", src, "$$_ == $$_")?[1] == ":2:4: a.b == a.c"
+}
+
+test "a single metavariable takes a name, a literal, a member chain, a call or a group" {
+    for value in ["x", "42", "\"s\"", "a.b.c", "a::b", "self.x", "f(1)(2)[3]", "(a + b)", "[1, 2]", "{ x: 1 }", "-1", "!done"] {
+        assert found("a.rs", "let v = ${value};", "let v = $$X;")? == [":1:1: let v = ${value};\n    X = ${value}"]
+    }
+    // Alone between commas it is the whole argument, but in front of an operator only the operand.
+    assert found("a.rs", "f(a + b, c => d)", "f($$X, $$Y)")? == [":1:1: f(a + b, c => d)\n    X = a + b\n    Y = c => d"]
+    assert found("a.rs", "a - b == c", "$$X == $$Y")? == [":1:5: b == c\n    X = b\n    Y = c"]
+    // A keyword is not a function, and a call is not part of another one.
+    assert found("a.ts", "if (x) { return (y) }", "$$F($$A)")?.is_empty()
+    assert found("a.ts", "a.b(c)", "$$F($$A)")? == [":1:1: a.b(c)\n    F = a.b\n    A = c"]
+    assert found("a.py", "return\nx\nreturn x\n", "return $$X")? == [":3:1: return x\n    X = x"]
+}
+
+test "a variadic metavariable takes as little as fits, and whole brackets only" {
+    assert found("a.rs", "f(a, g(b, c), [d, e]); h(1)", "f($$$$$$ARGS)")? == [":1:1: f(a, g(b, c), [d, e])\n    ARGS = a, g(b, c), [d, e]"]
+    assert found("a.rs", "f(a, g(b, c), d)", "f($$$$$$REST, $$LAST)")? == [":1:1: f(a, g(b, c), d)\n    REST = a, g(b, c)\n    LAST = d"]
+    assert found("a.rs", "if a && (b) { c(); { d } } else { e }", "if $$$$$$C { $$$$$$BODY }")? == [":1:1: if a && (b) { c(); { d } }\n    C = a && (b)\n    BODY = c(); { d }"]
+    // An empty run takes the comma beside it along.
+    for (src, pattern) in [("f()", "f($$$$$$A)"), ("f(x)", "f($$X, $$$$$$A)"), ("f(x)", "f($$$$$$A, $$X)"), ("f(x,)", "f($$X)")] {
+        assert found("a.rs", src, pattern)?.len() == 1u64
+    }
+    // At the end of a pattern it goes on to the end of the statement.
+    assert found("a.go", "return a +\n\tb, nil\nx()\n", "return $$$$$$R")? == [":1:1: return a + b, nil\n    R = a + b, nil"]
+    // Mismatched brackets are no reason to run on.
+    assert found("a.rs", "f(a, b; g(c)", "f($$$$$$A)")?.is_empty()
+}
+
+test "a rewrite moves captures, tidies commas and leaves everything else as it was" {
+    let call = ("old_fn($$$$$$ARGS)", "new_fn(ctx, $$$$$$ARGS)")
+    for (src, want) in [
+        ("x = old_fn(1,  2) // old_fn(3)\n", "x = new_fn(ctx, 1,  2) // old_fn(3)\n"),
+        ("\n\told_fn();\n\n", "\n\tnew_fn(ctx);\n\n"),
+        ("old_fn(\n  a, // first\n  b,\n)", "new_fn(ctx, a, // first\n  b,)"),
+        // Within its own arguments, and more than once on a line.
+        ("old_fn(old_fn(1), old_fn(2)) + old_fn(3)", "new_fn(ctx, new_fn(ctx, 1), new_fn(ctx, 2)) + new_fn(ctx, 3)"),
+        // Another object's method, a longer name and the declaration itself are different things.
+        ("fn old_fn(a: A) { db.old_fn(1); my_old_fn(2) }", "fn old_fn(a: A) { db.old_fn(1); my_old_fn(2) }"),
+    ] {
+        assert rewritten("a.ts", src, call.0, call.1)?.0 == want
+    }
+    assert rewritten("a.go", "func (s *S) old_fn(a int) {}\nold_fn(1)\n", call.0, call.1)? == ("func (s *S) old_fn(a int) {}\nnew_fn(ctx, 1)\n", 1u64)
+    assert rewritten("a.rs", "f(a, b,)", "f($$$$$$A)", "g($$$$$$A, c)")?.0 == "g(a, b, c)"
+    assert rewritten("a.rs", "f()", "f($$$$$$A)", "g($$$$$$A, c)")?.0 == "g(c)"
+    assert rewritten("a.py", "assertEqual(a.b, c + 1)\n", "assertEqual($$A, $$B)", "assert $$A == $$B")? == ("assert a.b == c + 1\n", 1u64)
+    // A pattern that fits what it captured does not go on forever.
+    assert rewritten("a.rs", "f(x)", "$$X , $$$$$$R", "[$$X]")?.0 == "f([x])"
+    // New lines take the indent of the code they replace.
+    assert rewritten("a.rs", "    x.unwrap();\r\n", "$$X.unwrap()", "match $$X {\r\n    y => y,\r\n}")?.0 == "    match x {\r\n        y => y,\r\n    };\r\n"
+    assert rewritten("a.rs", "a\nb(1)\nc", "b($$_)", "")? == ("a\n\nc", 1u64)
+    assert rewritten("a.rs", "", "b($$_)", "")? == ("", 0u64)
+    let accented = rewritten("a.py", "é = f('ü', ñ)\n", "f($$A, $$B)", "f($$B, $$A)")?
+    assert accented.0 == "é = f(ñ, 'ü')\n"
+}
+
+test "a pattern or replacement that cannot mean anything is refused" {
+    for bad in ["", "  ", "$$X", "$$$$$$A", "$$_ $$X"] {
+        assert (try compile_pattern(bad, "rust")) is .Err(e) && e.message.contains("needs some code besides metavariables")
+    }
+    assert (try rewritten("a.rs", "f(1)", "f($$X)", "g($$Y)")) is .Err(e) && e.message.contains("uses $$Y, which 'pattern' does not capture")
+    // Lower-case names are code of the language, as in shell and jQuery.
+    assert rewritten("a.sh", "echo $$name x", "echo $$name $$_", "printf $$name")?.0 == "printf $$name"
+    assert rewritten("a.ts", "$$el.on(x)", "$$el.on($$F)", "$$el.off($$F)")?.0 == "$$el.off(x)"
+    let many = "f(${"a, ".repeat(3000u64)}b)"
+    assert (try found("a.rs", many, "f($$$$$$A, $$$$$$B, $$$$$$C, $$$$$$D, z)")) is .Err(e) && e.message.contains("too many ways")
+}
+
+test "pattern_search and pattern_replace cover a directory, show a dry run, and spare generated files" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("falq-pattern")?
+        defer { td.close() ?? () }
+        let root = td.path()
+        std.sys.Fs.make_dir_all("${root}/src/deep")?
+        let a = "${root}/src/a.ts"
+        let b = "${root}/src/deep/b.py"
+        let made = "${root}/src/gen.ts"
+        let notes = "${root}/src/notes.md"
+        let bodies: Vec<(str, str)> = [(a.clone(), "const x = old_fn(1, 2)\nkeep( me )\n"), (b.clone(), "def go():\n    return old_fn()\n"), (made.clone(), "// @generated\nold_fn(9)\n"), (notes.clone(), "Call old_fn(1).\n")]
+        for (path, body) in bodies {
+            std.sys.write_text(path, body)?
+        }
+        let search = run_ast_tool(AstRequest { op: "pattern_search", dir: root.clone(), pattern: "old_fn($$$$$$ARGS)" })?
+        assert search.contains("${a}:1:11: old_fn(1, 2)\n    ARGS = 1, 2") && search.contains("${b}:2:12: old_fn()") && search.contains("${made}:2:1: ")
+        assert !search.contains("notes.md")
+        let one = run_ast_tool(AstRequest { op: "pattern_search", dir: root.clone(), pattern: "old_fn($$$$$$ARGS)", limit: 1u64 })?
+        assert one.contains("stopped at 1 matches") && !one.contains("${b}:")
+        assert run_ast_tool(AstRequest { op: "pattern_search", path: a.clone(), pattern: "nope($$X)" })? == "no matches"
+        assert run_ast_tool(AstRequest { op: "pattern_search", path: a.clone(), pattern: "old_fn($$$$$$args)" })?.contains("metavariables are upper case")
+
+        let change = AstRequest { op: "pattern_replace", dir: root.clone(), pattern: "old_fn($$$$$$ARGS)", replacement: "new_fn(ctx, $$$$$$ARGS)" }
+        let dry = run_ast_tool(AstRequest { dry_run: true, ..change.clone() })?
+        assert dry.contains("+const x = new_fn(ctx, 1, 2)\n") && dry.contains("dry run, nothing written: would make 2 replacements in 2 files")
+        for (path, body) in bodies {
+            assert std.sys.Fs.read_text(path)? == body
+        }
+        let out = run_ast_tool(change)?
+        assert out.contains("--- ") && out.contains("-const x = old_fn(1, 2)\n+const x = new_fn(ctx, 1, 2)\n") && out.contains("+    return new_fn(ctx)\n")
+        assert out.contains("[made 2 replacements in 2 files]") && out.contains("[skipped generated files") && out.contains(made)
+        assert std.sys.Fs.read_text(a)? == "const x = new_fn(ctx, 1, 2)\nkeep( me )\n"
+        assert std.sys.Fs.read_text(b)? == "def go():\n    return new_fn(ctx)\n"
+        assert std.sys.Fs.read_text(made)? == bodies[2].1 && std.sys.Fs.read_text(notes)? == bodies[3].1
+
+        // By path, a generated file is an error rather than a note, and may be allowed.
+        let direct = AstRequest { path: made.clone(), ..change.clone() }
+        assert ast_message(try run_ast_tool(direct)).contains("allow_generated")
+        let _ = run_ast_tool(AstRequest { allow_generated: true, ..direct.clone() })?
+        assert std.sys.Fs.read_text(made)? == "// @generated\nnew_fn(ctx, 9)\n"
+        assert run_ast_tool(change)? == "no matches"
+        assert ast_message(try run_ast_tool(AstRequest { path: "", dir: "${root}/none", ..change.clone() })).contains("directory not found")
+
+        // Through the tool's JSON, where a missing replacement must not delete anything.
+        let args = "\"op\":\"pattern_replace\",\"path\":\"${a}\",\"pattern\":\"keep($$X)\""
+        assert ast_message(try execute_fs_tool(ToolCall { id: "1", name: "ast", args_json: "{${args}}" })).contains("'replacement' is required")
+        let reply = execute_fs_tool(ToolCall { id: "2", name: "ast", args_json: "{${args},\"replacement\":\"drop($$X)\",\"dry_run\":true}" })?
+        assert reply.contains("+drop(me)\n") && std.sys.Fs.read_text(a)?.contains("keep( me )")
+    }
+}

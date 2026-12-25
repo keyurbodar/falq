@@ -1,6 +1,6 @@
 /// Structure-aware reads and edits: declarations with exact line spans, tree-sitter queries, and the workspace's
-/// import graph. A file whose language has an installed `<language>.bstb` grammar is parsed by `pkg/tree_sitter`;
-/// any other is outlined from `pkg/syntax`'s tokens, by brackets or by indent.
+/// import graph, and searches and rewrites by the shape of code (`old($$$ARGS)`). A file whose language has an installed
+/// `<language>.bstb` grammar is parsed by `pkg/tree_sitter`; any other is outlined from `pkg/syntax`'s tokens, by brackets or by indent.
 namespace agent
 
 priv const AST_TOOL: str = "ast"
@@ -953,6 +953,836 @@ pub fn run_tree_query(lang: tree_sitter.Language, content: str, query: str) -> V
     out
 }
 
+// ---- structural patterns ----
+//
+// A pattern is code of the language it searches, with `$NAME` for one expression and `$$$NAME` for any run of tokens.
+// Both sides are split into tokens by `pkg/syntax`, so spacing and comments never matter and no grammar is needed. The
+// price is that a pattern sees tokens, not a tree: `$NAME` takes one operand of a binary expression, not all of it.
+
+/// The files one pattern call looks at, before it says that there were more.
+priv const PATTERN_MAX_FILES: u64 = 20_000u64
+priv const PATTERN_DEFAULT_HITS: u64 = 100u64
+/// How many tokens matching may compare in a file, for each of its own and at least. Several `$$$` with nothing between
+/// them to hold on to could go on forever.
+priv const PATTERN_STEPS_PER_TOKEN: u64 = 64u64
+priv const PATTERN_MIN_STEPS: u64 = 1_000_000u64
+/// How deep a rewrite goes into matches within the captures of other matches.
+priv const PATTERN_MAX_NESTING: u64 = 64u64
+
+@derive(Copy, Eq, Show)
+priv enum TokenKind {
+    Word
+    Keyword
+    /// A string or a number.
+    Literal
+    Open
+    Close
+    Operator
+}
+
+/// One token of a source, by byte offsets. `mate` is the index of the bracket that pairs with this one, or of the
+/// token itself.
+@derive(Copy, Eq, Show)
+priv struct SourceToken {
+    priv start: u64
+    priv end: u64
+    priv line: u64
+    priv kind: TokenKind
+    priv mate: u64
+}
+
+priv struct SourceTokens {
+    priv text: str
+    priv lang: str
+    priv tokens: Vec<SourceToken>
+}
+
+priv fn SourceTokens.at(src: SourceTokens, i: u64) -> view str {
+    let t = src.tokens[i]
+    src.text[t.start..t.end]
+}
+
+priv fn SourceTokens.is(src: SourceTokens, i: u64, text: str) -> bool {
+    i < src.tokens.len() && src.at(i) == text
+}
+
+/// Operators of several characters, the longer first. `>>` is not one, as it also closes two type argument lists.
+priv const WIDE_OPERATORS: [str; 32] = [
+    "===", "!==", "...", "..=", "<=>", "**=", "||=", "&&=", "??=", "<<=",
+    "==", "!=", "<=", ">=", "&&", "||", "->", "=>", "::", "?.", "??", "+=", "-=", "*=", "/=", "%=", "|=", "&=", "++", "--", ":=", "..",
+]
+
+priv fn operator_len(line: str, at: u64) -> u64 {
+    let rest: view str = line[at..line.len()]
+    for op in WIDE_OPERATORS {
+        if rest.starts_with(op) {
+            return op.len()
+        }
+    }
+    1u64
+}
+
+priv fn is_word_byte(c: u8) -> bool {
+    syntax_is_ident_byte(c) || c == '$' || c >= 0x80u8
+}
+
+/// The lexer that reads `path` best. Languages `pkg/syntax` does not know borrow one with the same comments and strings;
+/// `""` has neither.
+priv fn pattern_language(path: str) -> str {
+    match std.path.extension(path) ?? "" {
+        "java" | "kt" | "kts" | "scala" | "cs" | "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "m" | "mm" | "dart" | "zig" | "proto" | "php" => "c"
+        "swift" => "swift"
+        "sql" | "lua" => "sql"
+        "rb" | "ex" | "exs" | "jl" | "nix" | "tf" => "python"
+        "zsh" | "ksh" | "fish" => "bash"
+        _ => balance_language(path)
+    }
+}
+
+/// Splits the code `line[from..to]` into words, brackets and operators, and adds them to `out`.
+priv fn push_code_tokens(line: str, spans: [syntax.Span], from: u64, to: u64, base: u64, no: u64, mut out: Vec<SourceToken>) {
+    let at = from
+    let span: u64 = 0u64
+    while at < to {
+        let c = line.byte(at)
+        let end = at + 1u64
+        let kind = TokenKind.Operator
+        if is_word_byte(c) {
+            while end < to && is_word_byte(line.byte(end)) {
+                end += 1u64
+            }
+            while span < spans.len() && spans[span].end <= at {
+                span += 1u64
+            }
+            kind = if span < spans.len() && spans[span].tone is .Keyword { .Keyword } else { .Word }
+        } else if c == '(' || c == '[' || c == '{' {
+            kind = .Open
+        } else if c == ')' || c == ']' || c == '}' {
+            kind = .Close
+        } else if c == ' ' || c == '\t' {
+            at = end
+            continue
+        } else {
+            end = std.num.min(to, at + operator_len(line, at))
+        }
+        out.push(SourceToken { start: base + at, end: base + end, line: no, kind: kind, mate: out.len() })
+        at = end
+    }
+}
+
+/// The tokens of `text`, without its spaces and comments. A string is one token, however many lines it has.
+priv fn tokenize_source(text: str, lang: str, is_go: bool) -> SourceTokens {
+    let lexed = if is_go { blank_go_raw_strings(text) } else { text.clone() }
+    let lexer = syntax.start(lang)
+    let spans: Vec<syntax.Span> = []
+    let out: Vec<SourceToken> = []
+    let base: u64 = 0u64
+    let no: u64 = 0u64
+    let in_string = false
+    for raw in lexed.split("\n") {
+        let line = hashline_strip_cr(raw)
+        spans.clear()
+        syntax.lex_line(mut lexer, line, mut spans)
+        let i: u64 = 0u64
+        while i < spans.len() {
+            let s = spans[i]
+            let first = i
+            i += 1u64
+            match s.tone {
+                .Space | .Comment => {}
+                .StringLit => {
+                    while i < spans.len() && spans[i].tone is .StringLit {
+                        i += 1u64
+                    }
+                    let end = base + spans[i - 1u64].end
+                    if in_string && s.start == 0u64 && !out.is_empty() {
+                        let last = out.len() - 1u64
+                        out[last].end = end
+                    } else {
+                        out.push(SourceToken { start: base + s.start, end: end, line: no, kind: .Literal, mate: out.len() })
+                    }
+                }
+                .Number => out.push(SourceToken { start: base + s.start, end: base + s.end, line: no, kind: .Literal, mate: out.len() })
+                _ => {
+                    while i < spans.len() && !(spans[i].tone is .Space | .Comment | .StringLit | .Number) {
+                        i += 1u64
+                    }
+                    push_code_tokens(line, spans.slice(first, i), s.start, spans[i - 1u64].end, base, no, mut out)
+                }
+            }
+        }
+        in_string = lexer_stays_open(lexer) && (if spans.is_empty() { in_string } else { spans[spans.len() - 1u64].tone is .StringLit })
+        base += raw.len() + 1u64
+        no += 1u64
+    }
+    pair_brackets(text, mut out)
+    SourceTokens { text: text.clone(), lang: lang.clone(), tokens: out }
+}
+
+priv fn closing_bracket(open: u8) -> u8 {
+    match open {
+        '(' => ')'
+        '[' => ']'
+        _ => '}'
+    }
+}
+
+/// Sets `mate` of every bracket that has one. A closing bracket that nothing opened, as in a shell `case`, is left alone.
+priv fn pair_brackets(text: str, mut tokens: Vec<SourceToken>) {
+    let open: Vec<u64> = []
+    for i in 0u64..tokens.len() {
+        if tokens[i].kind == .Open {
+            open.push(i)
+        } else if tokens[i].kind == .Close {
+            let c = text.byte(tokens[i].start)
+            let depth = open.len()
+            while depth > 0u64 && closing_bracket(text.byte(tokens[open[depth - 1u64]].start)) != c {
+                depth -= 1u64
+            }
+            if depth > 0u64 {
+                let from = open[depth - 1u64]
+                tokens[from].mate = i
+                tokens[i].mate = from
+                open.truncate(depth - 1u64)
+            }
+        }
+    }
+}
+
+/// A piece of a pattern or replacement: text as it is, or a metavariable when `is_var`. An empty `name` is `_`.
+@derive(Eq, Show)
+priv struct PatternPiece {
+    priv text: str
+    priv is_var: bool = false
+    priv name: str = ""
+    priv variadic: bool = false
+}
+
+/// Splits `text` at its `$NAME`, `$$$NAME`, `$_` and `$$$_`. Names are upper case, so `$el` and `$$HOME` stay text.
+priv fn split_metavariables(text: str) -> Vec<PatternPiece> {
+    let out: Vec<PatternPiece> = []
+    let from: u64 = 0u64
+    let at: u64 = 0u64
+    while at < text.len() {
+        if text.byte(at) != '$' {
+            at += 1u64
+            continue
+        }
+        let start = at
+        while at < text.len() && text.byte(at) == '$' {
+            at += 1u64
+        }
+        let end = at
+        while end < text.len() && syntax_is_ident_byte(text.byte(end)) {
+            end += 1u64
+        }
+        let name = text[at..end].clone()
+        let dollars = at - start
+        let glued = start > 0u64 && is_word_byte(text.byte(start - 1u64))
+        let first: u8 = if name.is_empty() { '0' } else { name.byte(0u64) }
+        if (dollars != 1u64 && dollars != 3u64) || glued || (first != '_' && !std.text.is_ascii_upper(first)) || name != std.text.ascii_upper_str(name) {
+            at = end
+            continue
+        }
+        if start > from {
+            out.push(PatternPiece { text: text[from..start].clone() })
+        }
+        out.push(PatternPiece { text: text[start..end].clone(), is_var: true, name: if first == '_' { "" } else { name }, variadic: dollars == 3u64 })
+        at = end
+        from = end
+    }
+    if from < text.len() {
+        out.push(PatternPiece { text: text[from..text.len()].clone() })
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+priv enum PatternPart {
+    Exact
+    /// `$NAME`
+    Single
+    /// `$NAME` that is all there is between two commas or brackets, and so takes a whole argument, operators and all.
+    Element
+    /// `$$$NAME`
+    Variadic
+}
+
+priv struct PatternToken {
+    priv part: PatternPart
+    /// The code to find, or the name to bind; no name binds nothing.
+    priv text: str
+    /// A closing bracket that a trailing comma may come before.
+    priv after_comma: bool = false
+    /// What comes after `return` and the like is only their operand on the same line.
+    priv same_line: bool = false
+}
+
+/// A pattern as tokens of one language. `anchor` is its longest word: a file without it has no match.
+priv struct CodePattern {
+    priv tokens: Vec<PatternToken>
+    priv anchor: str
+}
+
+/// Keywords that never are, or start, an expression to capture.
+priv fn is_statement_word(word: str) -> bool {
+    match word {
+        "if" | "else" | "elif" | "for" | "while" | "loop" | "do" | "switch" | "match" | "case" | "default" | "return" | "break" | "continue" | "goto" => true
+        "try" | "except" | "catch" | "finally" | "throw" | "raise" | "fail" | "yield" | "defer" | "assert" | "del" | "pass" => true
+        "fn" | "def" | "func" | "function" | "class" | "struct" | "enum" | "trait" | "impl" | "interface" | "type" | "namespace" | "mod" | "package" | "test" => true
+        "let" | "const" | "var" | "static" | "pub" | "priv" | "public" | "private" | "protected" | "export" | "import" | "from" | "use" | "extern" => true
+        "in" | "is" | "as" | "of" | "not" | "and" | "or" | "with" | "where" | "global" | "nonlocal" | "async" | "await" | "new" | "delete" | "typeof" => true
+        _ => false
+    }
+}
+
+priv fn takes_operand(word: str) -> bool {
+    match word {
+        "return" | "yield" | "raise" | "throw" | "fail" | "break" | "continue" => true
+        _ => false
+    }
+}
+
+/// Reads `pattern` as code of `lang`. Fails when nothing in it is literal, as it would match everything.
+priv fn compile_pattern(pattern: str, lang: str) -> CodePattern fails { ToolError } {
+    let pieces = split_metavariables(pattern.trim())
+    // A lexer has its own idea of `$`, so it is shown a plain name instead.
+    let masked = ""
+    for i in 0u64..pieces.len() {
+        masked.push(if pieces[i].is_var { "falq_metavariable_${i}_" } else { pieces[i].text.clone() })
+    }
+    let src = tokenize_source(masked, lang, false)
+    let out: Vec<PatternToken> = Vec.with_capacity(src.tokens.len())
+    let anchor = ""
+    let open: Vec<u64> = []
+    for t in 0u64..src.tokens.len() {
+        let token = src.tokens[t]
+        let shown = src.at(t).to_owned()
+        let part = PatternPart.Exact
+        if shown.contains("falq_metavariable_") {
+            for i in 0u64..pieces.len() {
+                let mask = "falq_metavariable_${i}_"
+                if pieces[i].is_var && shown == mask {
+                    part = if pieces[i].variadic { .Variadic } else { .Single }
+                    shown = pieces[i].name.clone()
+                    break
+                }
+                shown = shown.replace(mask, pieces[i].text)
+            }
+        }
+        if part == .Single && open.len() > 0u64 && t + 1u64 < src.tokens.len() {
+            let within = open[open.len() - 1u64]
+            let begins = t == within + 1u64 || src.is(t - 1u64, ",")
+            let ends = src.is(t + 1u64, ",") || src.tokens[within].mate == t + 1u64
+            if begins && ends && !src.is(within, "{") {
+                part = .Element
+            }
+        }
+        if part == .Exact && (token.kind == .Word || token.kind == .Keyword) && shown.len() > anchor.len() {
+            anchor = shown.clone()
+        }
+        let after_comma = false
+        if token.kind == .Open {
+            open.push(t)
+        } else if token.kind == .Close && token.mate != t {
+            open.truncate(open.len() - 1u64)
+            // In `(a,)` the comma makes a tuple; in `f(a,)` it means nothing. A `$$$` before the bracket takes it along.
+            let is_call = token.mate > 0u64 && ends_operand(src, token.mate - 1u64)
+            after_comma = (shown != ")" || is_call) && out[t - 1u64].part != .Variadic
+        }
+        let same_line = t > 0u64 && takes_operand(src.at(t - 1u64).to_owned())
+        out.push(PatternToken { part: part, text: shown, after_comma: after_comma, same_line: same_line })
+    }
+    if !out.any({ p => p.part == .Exact }) {
+        fail ast_error("'pattern' needs some code besides metavariables, such as `call($$NAME)` or `call($$$$$$ARGS)`")
+    }
+    CodePattern { tokens: out, anchor: anchor }
+}
+
+/// A metavariable's name and the tokens it took, `to` not included.
+@derive(Eq, Show)
+priv struct Capture {
+    priv name: str
+    priv from: u64
+    priv to: u64
+}
+
+/// What one attempt has bound so far, and how much work all attempts on a file have done.
+priv struct MatchState {
+    priv captures: Vec<Capture> = []
+    priv steps_left: u64
+}
+
+priv fn MatchState.for_source(src: SourceTokens) -> MatchState {
+    MatchState { steps_left: PATTERN_MIN_STEPS + src.tokens.len() * PATTERN_STEPS_PER_TOKEN }
+}
+
+/// Binds `name` to a run of tokens; false when it is already bound to other code.
+priv fn MatchState.bind(mut st: MatchState, src: SourceTokens, name: str, from: u64, to: u64) -> bool {
+    if name.is_empty() {
+        return true
+    }
+    for c in st.captures {
+        if c.name != name {
+            continue
+        }
+        if c.to - c.from != to - from {
+            return false
+        }
+        for i in 0u64..to - from {
+            if src.at(c.from + i) != src.at(from + i) {
+                return false
+            }
+        }
+        return true
+    }
+    st.captures.push(Capture { name: name.clone(), from: from, to: to })
+    true
+}
+
+/// Whether token `i` can end an expression, so that a bracket after it is a call or an index.
+priv fn ends_operand(src: SourceTokens, i: u64) -> bool {
+    match src.tokens[i].kind {
+        .Word | .Literal => true
+        .Keyword => !is_statement_word(src.at(i).to_owned())
+        .Close => src.at(i) != "}"
+        _ => false
+    }
+}
+
+priv fn is_member_operator(src: SourceTokens, i: u64) -> bool {
+    let op = src.at(i)
+    op == "." || op == "?." || op == "::" || (op == "->" && src.lang == "c")
+}
+
+/// Every place the expression at token `s` can end, the nearest first: `a`, `a.b` and `a.b(c)` for `a.b(c)`. None when
+/// no expression starts there.
+priv fn operand_ends(src: SourceTokens, s: u64, to: u64) -> Vec<u64> {
+    let ends: Vec<u64> = []
+    let at = s
+    // A sign or `!` counts only where an operand must follow.
+    if s == 0u64 || !ends_operand(src, s - 1u64) {
+        while at + 1u64 < to && (src.is(at, "-") || src.is(at, "!") || src.is(at, "&") || src.is(at, "*") || src.is(at, "~")) {
+            at += 1u64
+        }
+    }
+    if at >= to {
+        return ends
+    }
+    let first = src.tokens[at]
+    match first.kind {
+        .Word | .Literal => at += 1u64
+        .Keyword => if is_statement_word(src.at(at).to_owned()) { return ends } else { at += 1u64 }
+        .Open => if first.mate == at || first.mate >= to { return ends } else { at = first.mate + 1u64 }
+        .Close | .Operator => return ends
+    }
+    ends.push(at)
+    while at < to {
+        let t = src.tokens[at]
+        if is_member_operator(src, at) && at + 1u64 < to && src.tokens[at + 1u64].kind is .Word | .Keyword | .Literal {
+            at += 2u64
+        } else if t.kind == .Open && src.at(at) != "{" && t.mate != at && t.mate < to && t.line == src.tokens[at - 1u64].line && ends_operand(src, at - 1u64) {
+            at = t.mate + 1u64
+        } else {
+            break
+        }
+        ends.push(at)
+    }
+    ends
+}
+
+/// The token after `at`, or after the whole bracketed group that starts there. `.None` at a closing bracket or `to`.
+priv fn next_unit(src: SourceTokens, at: u64, to: u64) -> Option<u64> {
+    if at >= to || src.tokens[at].kind == .Close {
+        return .None
+    }
+    let t = src.tokens[at]
+    if t.kind == .Open && t.mate != at {
+        return if t.mate < to { .Some(t.mate + 1u64) } else { .None }
+    }
+    .Some(at + 1u64)
+}
+
+/// Where the argument that starts at `s` ends: before the next comma or closing bracket.
+priv fn element_end(src: SourceTokens, s: u64, to: u64) -> u64 {
+    let at = s
+    while next_unit(src, at, to) is .Some(next) {
+        if src.is(at, ",") || src.is(at, ";") {
+            break
+        }
+        at = next
+    }
+    at
+}
+
+/// Where a `$$$` that ends its pattern stops: at a `;`, at a closing bracket, or where a line ends its statement.
+priv fn statement_end(src: SourceTokens, s: u64, to: u64) -> u64 {
+    let at = s
+    while next_unit(src, at, to) is .Some(next) {
+        if src.is(at, ";") {
+            break
+        }
+        if at > 0u64 && src.tokens[at].line != src.tokens[at - 1u64].line {
+            let goes_on = src.tokens[at].kind == .Operator || src.tokens[at - 1u64].kind == .Operator
+            if !goes_on && src.tokens[at - 1u64].kind != .Open {
+                break
+            }
+        }
+        at = next
+    }
+    at
+}
+
+/// Where the match ends when `pat`, from its token `p`, fits `src` from token `s` on without passing `to`.
+priv fn match_tokens(src: SourceTokens, pat: CodePattern, p: u64, s: u64, to: u64, mut st: MatchState) -> Option<u64> {
+    let pi = p
+    let si = s
+    while pi < pat.tokens.len() {
+        if st.steps_left == 0u64 {
+            return .None
+        }
+        st.steps_left -= 1u64
+        let want = pat.tokens[pi]
+        let is_last = pi + 1u64 == pat.tokens.len()
+        let next_part: Option<PatternPart> = if is_last { .None } else { .Some(pat.tokens[pi + 1u64].part) }
+        match want.part {
+            .Exact => {
+                // `f($A, $$$REST)` fits `f(a)` too.
+                if want.text == "," && next_part == .Some(.Variadic) && si < src.tokens.len() && src.tokens[si].kind == .Close {
+                    if !st.bind(src, pat.tokens[pi + 1u64].text, si, si) {
+                        return .None
+                    }
+                    pi += 2u64
+                    continue
+                }
+                if want.after_comma && si + 1u64 < to && src.is(si, ",") && src.is(si + 1u64, want.text) {
+                    si += 1u64
+                }
+                if si >= to || src.at(si) != want.text {
+                    return .None
+                }
+                si += 1u64
+                pi += 1u64
+            }
+            .Element | .Single => {
+                if si >= to || (want.same_line && si > 0u64 && src.tokens[si].line != src.tokens[si - 1u64].line) {
+                    return .None
+                }
+                let ends: Vec<u64> = if want.part == .Element { [element_end(src, si, to)] } else { operand_ends(src, si, to) }
+                for k in 0u64..ends.len() {
+                    let end = ends[ends.len() - 1u64 - k]
+                    let mark = st.captures.len()
+                    if end > si && st.bind(src, want.text, si, end) && match_tokens(src, pat, pi + 1u64, end, to, mut st) is .Some(done) {
+                        return .Some(done)
+                    }
+                    st.captures.truncate(mark)
+                }
+                return .None
+            }
+            .Variadic => {
+                if is_last {
+                    let end = statement_end(src, si, to)
+                    return if st.bind(src, want.text, si, end) { .Some(end) } else { .None }
+                }
+                let mark = st.captures.len()
+                let end = si
+                loop {
+                    if st.bind(src, want.text, si, end) && match_tokens(src, pat, pi + 1u64, end, to, mut st) is .Some(done) {
+                        return .Some(done)
+                    }
+                    st.captures.truncate(mark)
+                    let .Some(next) = next_unit(src, end, to) else { break }
+                    end = next
+                }
+                // `f($$$REST, $A)` fits `f(a)` too.
+                if pat.tokens[pi + 1u64].part != .Exact || pat.tokens[pi + 1u64].text != "," || !st.bind(src, want.text, si, si) {
+                    return .None
+                }
+                pi += 2u64
+            }
+        }
+    }
+    .Some(si)
+}
+
+/// Whether token `s` goes on with an expression that began before it, or names what is being declared. A match there
+/// would be about something else: `load(x)` is neither the `db.load(x)` nor the `fn load(x)` it can be read in.
+priv fn starts_inside(src: SourceTokens, s: u64) -> bool {
+    if s == 0u64 {
+        return false
+    }
+    let t = src.tokens[s]
+    let before = src.tokens[s - 1u64]
+    if t.kind == .Open {
+        return src.at(s) != "{" && before.line == t.line && ends_operand(src, s - 1u64)
+    }
+    if t.kind != .Word && t.kind != .Keyword {
+        return false
+    }
+    // The method name of Go's `func (s *Server) load(x)`.
+    let owner = if before.kind == .Close && before.mate > 0u64 { before.mate - 1u64 } else { s - 1u64 }
+    let word = src.at(owner)
+    is_member_operator(src, s - 1u64) || word == "func" || (owner == s - 1u64 && (word == "fn" || word == "def" || word == "function" || word == "fun"))
+}
+
+/// The end of the match of `pat` that starts at token `s`; its captures are in `st`.
+priv fn match_at(src: SourceTokens, pat: CodePattern, s: u64, to: u64, mut st: MatchState) -> Option<u64> {
+    st.captures.clear()
+    if pat.tokens[0u64].part == .Exact && src.at(s) != pat.tokens[0u64].text {
+        return .None
+    }
+    if starts_inside(src, s) {
+        return .None
+    }
+    let end = match_tokens(src, pat, 0u64, s, to, mut st) ?? return .None
+    if end > s { .Some(end) } else { .None }
+}
+
+priv fn SourceTokens.capture_text(src: SourceTokens, c: Capture) -> view str {
+    if c.from == c.to { "" } else { src.text[src.tokens[c.from].start..src.tokens[c.to - 1u64].end] }
+}
+
+priv fn check_pattern_steps(path: str, st: MatchState) fails { ToolError } {
+    if st.steps_left == 0u64 {
+        fail ast_error("the pattern can fit '${path}' in too many ways; put more code between its metavariables")
+    }
+}
+
+/// `text` on one line, cut to `max` bytes.
+priv fn one_line(text: view str, max: u64) -> str {
+    let words = [w.clone() for w in text.to_owned().replace("\n", " ").replace("\t", " ").replace("\r", " ").split(" ") if !w.is_empty()]
+    let flat = std.text.join(words, " ")
+    if flat.len() <= max { flat } else { "${flat[0u64..flat.floor_char_boundary(max)]}..." }
+}
+
+/// The matches of `pat` in `src`, nested ones included, as `path:line:col: code` and then what each metavariable took.
+/// Adds at most `limit` of them to `out`.
+priv fn search_pattern(path: str, src: SourceTokens, pat: CodePattern, limit: u64, mut out: Vec<str>) fails { ToolError } {
+    let st = MatchState.for_source(src)
+    let to = src.tokens.len()
+    for s in 0u64..to {
+        if out.len() >= limit {
+            return
+        }
+        let .Some(end) = match_at(src, pat, s, to, mut st) else { continue }
+        let t = src.tokens[s]
+        let col = t.start - (src.text[0u64..t.start].rfind("\n") ?? 0u64)
+        let shown = one_line(src.text[t.start..src.tokens[end - 1u64].end], AST_HIT_TEXT_BYTES)
+        let hit = "${path}:${t.line + 1u64}:${if t.line == 0u64 { col + 1u64 } else { col }}: ${shown}"
+        for c in st.captures {
+            hit.push("\n    ${c.name} = ${one_line(src.capture_text(c), AST_HIT_TEXT_BYTES)}")
+        }
+        out.push(hit)
+    }
+    check_pattern_steps(path, st)?
+}
+
+priv fn pattern_names(pat: CodePattern) -> Vec<str> {
+    [p.text.clone() for p in pat.tokens if p.part != .Exact && !p.text.is_empty()]
+}
+
+/// The pieces of `replacement`, whose metavariables must be among those `pat` binds.
+priv fn compile_replacement(replacement: str, pat: CodePattern) -> Vec<PatternPiece> fails { ToolError } {
+    let pieces = split_metavariables(replacement)
+    let bound = pattern_names(pat)
+    for p in pieces {
+        if p.is_var && !bound.contains(p.name) {
+            fail ast_error("'replacement' uses ${p.text}, which 'pattern' does not capture")
+        }
+    }
+    pieces
+}
+
+/// A rewrite of one source.
+priv struct PatternRewrite {
+    priv src: SourceTokens
+    priv pat: CodePattern
+    priv pieces: Vec<PatternPiece>
+}
+
+/// The code of tokens `from..to` with every match rewritten, also within the captures of other matches.
+priv fn PatternRewrite.apply(rw: PatternRewrite, from: u64, to: u64, depth: u64, mut st: MatchState, mut count: u64) -> str {
+    if from == to {
+        return ""
+    }
+    let out = ""
+    let copied = rw.src.tokens[from].start
+    let s = from
+    while s < to {
+        let .Some(end) = match_at(rw.src, rw.pat, s, to, mut st) else {
+            s += 1u64
+            continue
+        }
+        let captures = std.mem.take(mut st.captures)
+        let start = rw.src.tokens[s].start
+        out.push(rw.src.text[copied..start])
+        count += 1u64
+        let line_start = (rw.src.text[0u64..start].rfind("\n") ?? 0u64) + (if rw.src.tokens[s].line == 0u64 { 0u64 } else { 1u64 })
+        let made = ""
+        for i in 0u64..rw.pieces.len() {
+            let piece = rw.pieces[i]
+            if !piece.is_var {
+                // The comma beside a run that turned out empty goes with it.
+                let gone = i > 0u64 && rw.pieces[i - 1u64].is_var && (made.is_empty() || made.ends_with("(") || made.ends_with("[") || made.ends_with("{"))
+                let text = if gone && piece.text.trim_start_view().starts_with(",") { piece.text.trim_start()[1u64..].trim_start() } else { piece.text.clone() }
+                made.push(text.replace("\n", "\n${indent_of(rw.src.text[line_start..rw.src.tokens[s].end])}"))
+                continue
+            }
+            for c in captures {
+                if c.name != piece.name {
+                    continue
+                }
+                let whole = c.from == s && c.to == end
+                let text = if whole || depth >= PATTERN_MAX_NESTING { rw.src.capture_text(c).to_owned() } else { rw.apply(c.from, c.to, depth + 1u64, mut st, mut count) }
+                let before = made.trim_end_view().len()
+                if text.is_empty() && made[0u64..before].ends_with(",") {
+                    made = made[0u64..before - 1u64].clone()
+                }
+                let next_comma = i + 1u64 < rw.pieces.len() && rw.pieces[i + 1u64].text.trim_start_view().starts_with(",")
+                made.push(if next_comma && text.ends_with(",") { text[0u64..text.len() - 1u64].clone() } else { text })
+                break
+            }
+        }
+        out.push(made)
+        copied = rw.src.tokens[end - 1u64].end
+        s = end
+    }
+    out.push(rw.src.text[copied..rw.src.tokens[to - 1u64].end])
+    out
+}
+
+/// `src` with every match of `pat` rewritten, and how many there were.
+priv fn rewrite_pattern(path: str, src: SourceTokens, pat: CodePattern, replacement: str) -> (str, u64) fails { ToolError } {
+    if src.tokens.is_empty() {
+        return (src.text.clone(), 0u64)
+    }
+    let pieces = compile_replacement(replacement, pat)?
+    let rw = PatternRewrite { src: src.clone(), pat: pat.clone(), pieces: pieces }
+    let st = MatchState.for_source(src)
+    let count: u64 = 0u64
+    let to = src.tokens.len()
+    let body = rw.apply(0u64, to, 0u64, mut st, mut count)
+    check_pattern_steps(path, st)?
+    ("${src.text[0u64..src.tokens[0u64].start]}${body}${src.text[src.tokens[to - 1u64].end..src.text.len()]}", count)
+}
+
+/// The files a pattern op covers: `path` alone when it is a file, else the source files under it or `dir`. The flag is
+/// true when there were more than could be listed.
+priv fn pattern_targets(req: AstRequest) -> (Vec<str>, bool) needs { std.sys.Fs } fails { ToolError } {
+    let root = if !req.path.is_empty() { req.path.clone() } else if req.dir.is_empty() { "." } else { req.dir.clone() }
+    let kind = (try std.sys.Fs.stat(root)) is .Ok(st) && st.kind == .Dir
+    if !kind {
+        if req.path.is_empty() {
+            fail ast_error("directory not found: ${root}")
+        }
+        return ([root], false)
+    }
+    let files = walk_workspace_files(root, PATTERN_MAX_FILES)
+    let cut = files.len() >= PATTERN_MAX_FILES
+    files.retain { f => !pattern_language(f).is_empty() }
+    (files, cut)
+}
+
+/// The patterns of one call, compiled for each language when a file of it first turns up.
+priv struct PatternSet {
+    priv source: str
+    priv by_lang: Map<str, CodePattern>
+}
+
+/// The tokens of `content` and the pattern for its language, or `.None` when the pattern cannot match there.
+priv fn PatternSet.read(mut ps: PatternSet, path: str, content: str) -> Option<(SourceTokens, CodePattern)> fails { ToolError } {
+    let lang = pattern_language(path)
+    if !ps.by_lang.contains(lang) {
+        ps.by_lang.insert(lang.clone(), compile_pattern(ps.source, lang)?)
+    }
+    let pat = ps.by_lang.get_cloned(lang) ?? return .None
+    if content.len() > AST_MAX_SOURCE_BYTES || !content.contains(pat.anchor) {
+        return .None
+    }
+    .Some((tokenize_source(content, lang, (std.path.extension(path) ?? "") == "go"), pat))
+}
+
+priv fn no_match_text(pattern: str) -> str {
+    let hint = if pattern.contains("$$") && !split_metavariables(pattern).any({ p => p.is_var }) { " (metavariables are upper case: $$NAME, $$$$$$NAME)" } else { "" }
+    "no matches${hint}"
+}
+
+priv fn run_pattern_search(req: AstRequest) -> str needs { std.sys.Fs } fails { ToolError } {
+    let ps = PatternSet { source: req.pattern.clone(), by_lang: Map.new() }
+    let _ = compile_pattern(req.pattern, "")?
+    let (files, cut) = pattern_targets(req)?
+    let limit = if req.limit == 0u64 { PATTERN_DEFAULT_HITS } else { req.limit }
+    let hits: Vec<str> = []
+    for path in files {
+        let content = if path == req.path { read_source(path)? } else { std.sys.Fs.read_text(path) ?? "" }
+        // One more than asked for tells whether there are more.
+        if ps.read(path, content)? is .Some((src, pat)) {
+            search_pattern(path, src, pat, limit + 1u64, mut hits)?
+        }
+        if hits.len() > limit {
+            break
+        }
+    }
+    let more = hits.len() > limit
+    hits.truncate(limit)
+    if hits.is_empty() {
+        hits.push(no_match_text(req.pattern))
+    }
+    if more {
+        hits.push("... (stopped at ${limit} matches; raise limit or narrow path)")
+    } else if cut {
+        hits.push("... (only the first ${PATTERN_MAX_FILES} files were searched; narrow dir)")
+    }
+    std.text.join(hits, "\n")
+}
+
+/// Rewrites every match in every file, or none of them: all files are read and rewritten before the first is written.
+priv fn run_pattern_replace(req: AstRequest) -> str needs { std.sys.Fs } fails { ToolError } {
+    let ps = PatternSet { source: req.pattern.clone(), by_lang: Map.new() }
+    let _ = compile_replacement(req.replacement, compile_pattern(req.pattern, "")?)?
+    let (files, cut) = pattern_targets(req)?
+    // The code put in has the line endings of the file it goes into.
+    let unix = req.replacement.replace("\r\n", "\n")
+    let dos = unix.replace("\n", "\r\n")
+    let changes: Vec<FileChange> = []
+    let skipped: Vec<str> = []
+    let total: u64 = 0u64
+    for path in files {
+        let content = if path == req.path { read_source(path)? } else { std.sys.Fs.read_text(path) ?? "" }
+        let .Some((src, pat)) = ps.read(path, content)? else { continue }
+        let (after, count) = rewrite_pattern(path, src, pat, if content.contains("\r\n") { dos } else { unix })?
+        if count == 0u64 || after == content {
+            continue
+        }
+        if !req.allow_generated && check_generated_file(path, content) is .Some(why) {
+            if path == req.path {
+                fail ast_error("refused to edit '${path}': ${why} (set allow_generated: true to override)")
+            }
+            skipped.push(path.clone())
+            continue
+        }
+        total += count
+        changes.push(FileChange { path: path.clone(), before: content, after: after })
+    }
+    let parts: Vec<str> = []
+    for i in 0u64..changes.len() {
+        if !req.dry_run && (try std.sys.write_text(changes[i].path, changes[i].after)) is .Err(_) {
+            let done = [changes[k].path.clone() for k in 0u64..i]
+            fail ast_error("failed to write '${changes[i].path}'; already rewritten: ${if done.is_empty() { "nothing" } else { std.text.join(done, ", ") }}")
+        }
+        parts.push(edit_reply(changes[i], req.grammar_dirs))
+    }
+    let verb = if req.dry_run { "dry run, nothing written: would make" } else { "made" }
+    parts.push(if changes.is_empty() { no_match_text(req.pattern) } else { "[${verb} ${total} replacements in ${changes.len()} files]" })
+    if !skipped.is_empty() {
+        parts.push("[skipped generated files, set allow_generated: true to include them: ${std.text.join(skipped, ", ")}]")
+    }
+    if cut {
+        parts.push("[only the first ${PATTERN_MAX_FILES} files were looked at; narrow dir]")
+    }
+    std.text.join(parts, "\n")
+}
+
 /// One call of the `ast` tool. Each op reads only the fields it needs.
 pub struct AstRequest {
     pub op: str
@@ -961,12 +1791,18 @@ pub struct AstRequest {
     pub query: str = ""
     pub replacement: str = ""
     pub dir: str = "."
+    pub pattern: str = ""
+    /// The most matches `pattern_search` lists; 0 means 100.
+    pub limit: u64 = 0u64
+    /// `pattern_replace` answers the diff without writing it.
+    pub dry_run: bool = false
     pub allow_generated: bool = false
     pub grammar_dirs: Vec<str> = []
 }
 
 /// The `ast` tool. `outline` lists a file's declarations, `read_symbol` shows one, `replace_symbol` rewrites one and
-/// answers the diff, `query` runs a tree-sitter query, and `deps` reports the import graph of `dir`.
+/// answers the diff, `pattern_search` and `pattern_replace` find and rewrite code shaped like a pattern, `query` runs a
+/// tree-sitter query, and `deps` reports the import graph of `dir`.
 pub fn run_ast_tool(req: AstRequest) -> str needs { std.sys.Fs } fails { ToolError } {
     match req.op {
         "outline" => {
@@ -994,8 +1830,10 @@ pub fn run_ast_tool(req: AstRequest) -> str needs { std.sys.Fs } fails { ToolErr
             let hits = run_tree_query(lang, content, req.query)?
             if hits.is_empty() { "no matches" } else { std.text.join(hits, "\n") }
         }
+        "pattern_search" => run_pattern_search(req)?
+        "pattern_replace" => run_pattern_replace(req)?
         "deps" => render_import_graph(analyze_import_graph(req.dir, AST_DEFAULT_GRAPH_FILES)?)
-        _ => fail ast_error("unknown op '${req.op}' (expected outline, read_symbol, replace_symbol, query or deps)")
+        _ => fail ast_error("unknown op '${req.op}' (expected outline, read_symbol, replace_symbol, pattern_search, pattern_replace, query or deps)")
     }
 }
 

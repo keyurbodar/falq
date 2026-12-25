@@ -128,3 +128,14 @@ test "compact tool catalog keeps every tool visible at a fraction of JSON schema
     // Compact typed signatures must be meaningfully smaller than raw JSON schemas.
     assert compact.len() * 100u64 < raw_bytes * 65u64
 }
+
+test "a program gets ALL_TOOLS only when it names it, and its functions either way" {
+    let catalog: Vec<CodemodeToolMeta> = [CodemodeToolMeta { name: "echo", description: "says it back", signature: "echo(): string" }]
+    provide { std.sys.Host, std.tasks.PoolTasks, CodemodeTools, NoopTurnControl } {
+        let run = CodemodeLuaRequest { code: "return ALL_TOOLS[1].name .. #ALL_TOOLS", catalog: catalog }
+        assert codemode_reads_catalog(run.code) && run_codemode_lua(run)?.value_json == "\"echo1\""
+        let plain = CodemodeLuaRequest { code: "return type(_G['ALL_' .. 'TOOLS']) .. type(tools.echo) .. type(parallel) .. type(store) .. type(load) .. type(del) .. type(text) .. type(exit) .. type(json.array)", ..run }
+        assert !codemode_reads_catalog(plain.code)
+        assert run_codemode_lua(plain)?.value_json == "\"nil${"function".repeat(8u64)}\""
+    }
+}

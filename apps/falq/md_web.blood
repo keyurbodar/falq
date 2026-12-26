@@ -551,20 +551,166 @@ pub fn md_split_chunks_native(src: str, target_chars: u64) -> MarkdownChunksRepl
     }
 }
 
+// ---- link definitions used over and over ----
+
+/// The most bytes that the links of one text may repeat.
+priv const MAX_LINK_BYTES: u64 = 4_194_304u64
+
+/// The bytes that `ev` takes from a link definition, or that a link says itself.
+priv fn link_bytes(ev: md.Inline) -> u64 {
+    match ev {
+        .Link { dest, title, .. } | .Image { dest, title, .. } => dest.len() + (if title is .Some(t) { t.len() } else { 0u64 })
+        _ => 0u64
+    }
+}
+
+/// Whether the links of `src` repeat more than [[MAX_LINK_BYTES]]. One long definition that many links use would make
+/// gigabytes of HTML from a few hundred kilobytes.
+priv fn repeats_links(src: str) -> bool {
+    let raw: [u8] = src
+    if !has_definition_mark(raw) || std.bytes.count_byte(raw, ']') * raw.len() <= MAX_LINK_BYTES { return false }
+    let total = 0u64
+    let cells: Vec<md.Span> = []
+    parse_until(raw) { batch, mut sc =>
+        for event in batch.events {
+            match event {
+                .Heading { text, .. } | .Para { text, .. } => sc.parse(text.slice(batch.text)) { ev => total += link_bytes(ev) }
+                .Table { text, .. } => {
+                    let table = text.slice(batch.text)
+                    let at = 0u64
+                    while at < table.len() {
+                        let (end, next) = line_bounds(table, at)
+                        let row = table[at..end]
+                        md.split_table_row(row, mut cells)
+                        for cell in cells { sc.parse_cell(cell.slice(row)) { ev => total += link_bytes(ev) } }
+                        at = next
+                    }
+                }
+                _ => ()
+            }
+        }
+        total > MAX_LINK_BYTES
+    }
+    total > MAX_LINK_BYTES
+}
+
+// ---- highlighted code ----
+
+/// How `md` starts a fence that names its language, and ends any. HTML in Markdown is escaped, so nothing else in what it
+/// renders reads like these.
+priv const FENCE_OPEN: str = "<pre><code class=\"language-"
+priv const FENCE_CLOSE: str = "</code></pre>"
+/// The most bytes of code, as HTML, that one page or reply highlights. A one-byte token takes some 35 bytes of markup, so
+/// without a limit a guest link to a long thread could ask for hundreds of megabytes. What is over it stays plain.
+priv const HIGHLIGHT_MAX_BYTES: u64 = 262_144u64
+
+/// Appends `code` with a `<span class="tok-...">` around each token of a kind that is styled. All of `code` is escaped.
+priv fn write_highlighted(mut out: html.Buffer, lang: str, code: str, kinds: [str]) {
+    let lexer = syntax.start(lang)
+    let spans: Vec<syntax.Span> = []
+    let at = 0u64
+    while at < code.len() {
+        let end = std.bytes.find_byte(code, at, code.len(), '\n')
+        let line = code[at..end]
+        syntax.lex_line(mut lexer, line, mut spans)
+        let i = 0u64
+        while i < spans.len() {
+            let tone = spans[i].tone
+            let from = spans[i].start
+            // Neighbors of one kind share a span.
+            while i + 1u64 < spans.len() && spans[i + 1u64].tone == tone { i += 1u64 }
+            let text = line[from..spans[i].end]
+            if tone is .Plain | .Space {
+                out.text(text)
+            } else {
+                out.raw_trusted("<span class=\"tok-")
+                out.raw_trusted(kinds[tone_index(tone)])
+                out.raw_trusted("\">")
+                out.text(text)
+                out.raw_trusted("</span>")
+            }
+            i += 1u64
+        }
+        if end < code.len() { out.raw_trusted("\n") }
+        at = end + 1u64
+    }
+}
+
+/// `rendered`, which `md` made without `unsafe_html`, with the code in fences of known languages highlighted. `budget` is
+/// how many bytes of code may still be, and shrinks by what is.
+priv fn highlight_fences(rendered: str, mut budget: u64) -> str {
+    let parts = rendered.split(FENCE_OPEN)
+    if parts.len() < 2u64 { return rendered.clone() }
+    let kinds = tone_names()
+    let out = html.Buffer.with_capacity(rendered.len() * 2u64)
+    out.raw_trusted(parts[0])
+    for i in 1u64..parts.len() {
+        let part = parts[i]
+        out.raw_trusted(FENCE_OPEN)
+        let name_end = part.find("\">") ?? part.len()
+        let code_end = part.find(FENCE_CLOSE) ?? 0u64
+        let code_start = name_end + 2u64
+        let lang = html.decode_entities(part[0u64..name_end].clone())
+        if code_end <= code_start || code_end - code_start > budget || syntax.lang_from_name(lang) is .Plain {
+            out.raw_trusted(part)
+            continue
+        }
+        budget -= code_end - code_start
+        out.raw_trusted(part[0u64..code_start])
+        write_highlighted(mut out, lang, html.decode_entities(part[code_start..code_end].clone()), kinds.view_of())
+        out.raw_trusted(part[code_end..part.len()])
+    }
+    out.finish().into_str()
+}
+
+// ---- rendering for clients ----
+
+/// The most bytes of Markdown [[render_markdown_cached]] takes.
+priv const MARKDOWN_RENDER_MAX_BYTES: u64 = 262_144u64
+priv const MARKDOWN_KEPT: u64 = 128u64
+priv const MARKDOWN_KEPT_BYTES: u64 = 8_388_608u64
+
+/// `body` rendered, with HTML in it shown as text and links of unsafe schemes gone.
+priv fn render_markdown(body: MarkdownRenderRequest) -> MarkdownRenderReply {
+    let page = md.to_html_with(body.markdown, md.Options.gfm())
+    if body.highlight {
+        let budget = HIGHLIGHT_MAX_BYTES
+        page = highlight_fences(page, mut budget)
+    }
+    MarkdownRenderReply { html: page, title: extract_md_title(body.markdown), excerpt: md_plain_excerpt(body.markdown, 200u64) }
+}
+
+/// The JSON of [[render_markdown]], unless `kept` has it from before.
+priv fn render_markdown_cached(kept: std.sync.Shared<std.sync.Mutex<KeptReplies<str>>>, body: MarkdownRenderRequest) -> str fails { http.Answered } {
+    if body.markdown.len() > MARKDOWN_RENDER_MAX_BYTES {
+        fail answered(413u16, "too_large", "at most ${MARKDOWN_RENDER_MAX_BYTES} bytes of Markdown can be rendered")
+    }
+    let key = if body.highlight { "h\x00${body.markdown}" } else { "p\x00${body.markdown}" }
+    let found = std.sync.Shared.with_mutex<KeptReplies<str>, Option<str>>(kept) { mut c => c.find(key) }
+    if found is .Some(json) { return json }
+    if repeats_links(body.markdown) { fail answered(413u16, "too_large", "the links of the Markdown repeat over ${MAX_LINK_BYTES} bytes of definitions") }
+    let json = std.json.encode(render_markdown(body))
+    std.sync.Shared.with_mutex<KeptReplies<str>, ()>(kept) { mut c => c.keep(key, json.clone(), json.len()) }
+    json
+}
+
 // ---- pages ----
 
-priv const GUEST_PAGE_CSS: str = ":root{color-scheme:light dark;--bg:#fff;--fg:#1c1c1e;--dim:#6b6b70;--line:#e4e4e7;--soft:#f5f5f6;--link:#0b62d6}@media(prefers-color-scheme:dark){:root{--bg:#141415;--fg:#ececee;--dim:#9a9aa1;--line:#2c2c30;--soft:#1f1f22;--link:#7ab3ff}}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.6 system-ui,sans-serif;overflow-wrap:anywhere}main{max-width:46rem;margin:0 auto;padding:2rem 1rem}h1.title{font-size:1.5rem;line-height:1.3;margin:0 0 1.5rem}article{border-top:1px solid var(--line);padding:1rem 0}article.user{background:var(--soft);border:0;border-radius:.75rem;padding:.75rem 1rem;margin:1rem 0}header{color:var(--dim);font-size:.8125rem;font-weight:600}a{color:var(--link)}img{max-width:100%}pre{background:var(--soft);border:1px solid var(--line);border-radius:.5rem;padding:.75rem;overflow-x:auto;overflow-wrap:normal}code{font:.875em ui-monospace,monospace}table{display:block;overflow-x:auto;border-collapse:collapse}th,td{border:1px solid var(--line);padding:.25rem .625rem}blockquote{margin:0;padding-left:1rem;border-left:3px solid var(--line);color:var(--dim)}"
+priv const GUEST_PAGE_CSS: str = ":root{color-scheme:light dark;--bg:#fff;--fg:#1c1c1e;--dim:#6b6b70;--line:#e4e4e7;--soft:#f5f5f6;--link:#0b62d6;--kw:#9b2393;--str:#1f6b35;--num:#8a4b00;--typ:#7a5200;--fn:#2757c4;--prop:#a8322a;--op:#0c6675;--add:#17692e;--del:#b3242b}@media(prefers-color-scheme:dark){:root{--bg:#141415;--fg:#ececee;--dim:#9a9aa1;--line:#2c2c30;--soft:#1f1f22;--link:#7ab3ff;--kw:#d79be8;--str:#98c98a;--num:#e0a870;--typ:#e5c07b;--fn:#82b1ff;--prop:#ee9088;--op:#74c5d3;--add:#7ed491;--del:#ff9b95}}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.6 system-ui,sans-serif;overflow-wrap:anywhere}main{max-width:46rem;margin:0 auto;padding:2rem 1rem}h1.title{font-size:1.5rem;line-height:1.3;margin:0 0 1.5rem}article{border-top:1px solid var(--line);padding:1rem 0}article.user{background:var(--soft);border:0;border-radius:.75rem;padding:.75rem 1rem;margin:1rem 0}header{color:var(--dim);font-size:.8125rem;font-weight:600}a{color:var(--link)}img{max-width:100%}pre{background:var(--soft);border:1px solid var(--line);border-radius:.5rem;padding:.75rem;overflow-x:auto;overflow-wrap:normal}code{font:.875em ui-monospace,monospace}table{display:block;overflow-x:auto;border-collapse:collapse}th,td{border:1px solid var(--line);padding:.25rem .625rem}blockquote{margin:0;padding-left:1rem;border-left:3px solid var(--line);color:var(--dim)}.tok-keyword{color:var(--kw)}.tok-string{color:var(--str)}.tok-comment{color:var(--dim);font-style:italic}.tok-number,.tok-constant{color:var(--num)}.tok-type{color:var(--typ)}.tok-function,.tok-info{color:var(--fn)}.tok-property{color:var(--prop)}.tok-parameter,.tok-variable{color:var(--fg)}.tok-operator{color:var(--op)}.tok-punctuation{color:var(--dim)}.tok-addition{color:var(--add)}.tok-deletion{color:var(--del)}"
 
 /// A page of its own with `messages`, for browsers and for the cards other services show for a link. It runs no scripts,
-/// and HTML in a message is shown as text.
+/// and HTML in a message is shown as text. Code in fences of known languages is highlighted. A message whose links [[repeats_links]] is shown as its source.
 pub fn render_guest_html_page(title: str, excerpt: str, messages: [GuestMessageHtml]) -> str {
     let name = one_line(if title.trim().is_empty() { "Shared thread" } else { title })
     let about = one_line(excerpt)
     let css = html.Css.raw_trusted(GUEST_PAGE_CSS.clone())
+    let budget = HIGHLIGHT_MAX_BYTES
     let articles = html.each<GuestMessageHtml>(messages) { m =>
         let kind = html.attr_if("class", "user", m.is_user)
         let author = one_line(m.author)
-        let said = html.Html.raw_trusted(md.to_html_with(m.text, md.Options.gfm()))
+        let said = if repeats_links(m.text) { html"<pre>${m.text}</pre>\n" } else {
+            html.Html.raw_trusted(highlight_fences(md.to_html_with(m.text, md.Options.gfm()), mut budget))
+        }
         html"<article $kind>\n<header>$author</header>\n$said</article>\n"
     }
     html"""

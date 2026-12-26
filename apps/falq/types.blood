@@ -723,3 +723,22 @@ pub struct MarkdownChunksReply {
     pub definitions: str = ""
     pub chunks: Vec<MarkdownChunkWire> = []
 }
+
+@derive(std.Json)
+pub struct MarkdownRenderRequest {
+    /// GitHub-flavored Markdown of up to 256 KiB.
+    pub markdown: str
+    /// Whether code in fences of known languages gets a `<span class="tok-...">` around each token.
+    pub highlight: bool = true
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MarkdownRenderReply {
+    pub ok: bool = true
+    /// Safe to show as it is: HTML in the Markdown is escaped, and links of unsafe schemes are gone.
+    pub html: str
+    /// The text of the first heading; "" when there is none.
+    pub title: str = ""
+    /// The start of the prose, on one line.
+    pub excerpt: str = ""
+}

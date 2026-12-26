@@ -231,7 +231,8 @@ test "the workspace lists, finds, reads and writes the files of a project" {
             let top = srv.call(http.TestReq.get("${ws}/entries?project_id=p").bearer(EDGE_KEY)).json<WorkspaceEntriesReply>()?
             let names = [e.path.clone() for e in top.entries]
             names.sort()
-            assert std.text.join(names, " ") == ".gitignore data.bin src" && !top.truncated
+            assert std.text.join(names, " ") == ".gitignore data.bin noise.log src" && !top.truncated
+            assert [e.path.clone() for e in top.entries if e.ignored] == ["noise.log"]
             let src = srv.call(http.TestReq.get("${ws}/entries?project_id=p&path=src&depth=0").bearer(EDGE_KEY)).json<WorkspaceEntriesReply>()?
             let below = ["${e.kind}:${e.path}" for e in src.entries]
             below.sort()
@@ -543,7 +544,7 @@ priv fn chunk_of(size: u64, data: [u8]) -> Vec<u8> {
     out.into_vec()
 }
 
-test "only the uploads take more than 1 MiB, chunked or not, and the rest is refused before it is read" {
+test "only the uploads and the tools of a harness take more than 1 MiB, chunked or not, and the rest is refused before it is read" {
     let large: Vec<str> = []
     for eps in [FalqApi.Http.contract().endpoints, FalqOpsApi.Http.contract().endpoints, FalqWebApi.Http.contract().endpoints] {
         for ep in eps {
@@ -551,7 +552,7 @@ test "only the uploads take more than 1 MiB, chunked or not, and the rest is ref
         }
     }
     large.sort()
-    assert HTTP_LIMITS.max_body == 1_048_576u64 && std.text.join(large, " ") == "/api/v1/blobs /api/v1/blobs/raw /api/v1/workspace/file"
+    assert HTTP_LIMITS.max_body == 1_048_576u64 && std.text.join(large, " ") == "/api/v1/blobs /api/v1/blobs/raw /api/v1/workspace/file /mcp/orchestrator"
     let (_, ops_base) = FalqApi.Http.Routes.layout(0u32, 0u8)
     let (_, web_base) = FalqOpsApi.Http.Routes.layout(ops_base, 0u8)
     let (_, end) = FalqWebApi.Http.Routes.layout(web_base, 0u8)
@@ -1142,11 +1143,11 @@ test "a file answers any window of its lines, and a huge one its first lines, wi
 }
 
 /// How many entries the two levels below `at` are listed with.
-priv fn listed_in(cache: std.sync.Shared<PromptDiscoveryCache>, dirs: std.sync.Shared<std.sync.Mutex<Map<str, DirListing>>>, at: ProjectPath) -> u64 needs { std.sys.Fs, std.sys.Clock } {
-    list_entries_cached(cache, dirs, at, std.sys.Fs.stat(at.real) ?? return 0u64, 100u64, 2u64).entries.len()
+priv fn listed_in(cache: std.sync.Shared<PromptDiscoveryCache>, dirs: std.sync.Shared<std.sync.Mutex<Map<str, DirListing>>>, at: ProjectPath) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    list_entries_cached(cache, dirs, at, std.sys.Fs.stat(at.real)?, 100u64, 2u64)?.entries.len()
 }
 
-test "a directory listing comes from memory until something in the tree changes, and only where a watcher looks" {
+test "a directory listing comes from memory until something in its tree changes, and for a moment where no watcher looks" {
     provide { std.sys.Host } {
         let td = std.r#test.TempDir.with_prefix("falq-web-dirs")?
         defer { let _ = try td.close() }
@@ -1159,19 +1160,25 @@ test "a directory listing comes from memory until something in the tree changes,
         defer { std.sync.Shared.release_mutex<Map<str, DirListing>>(move dirs) }
         let at = resolve_project_path(root, "a")?
         // Two levels, so that a change below does not show in the directory's own metadata.
-        assert listed_in(cache, dirs, at) == 2u64
+        assert listed_in(cache, dirs, at)? == 2u64
         std.sys.write_text("${root}/a/b/two.txt", "2")?
-        assert listed_in(cache, dirs, at) == 3u64
+        assert listed_in(cache, dirs, at)? == 2u64
+        // What this server writes itself shows at once.
+        std.sync.Shared.with<PromptDiscoveryCache, ()>(cache) { c => c.invalidate_tree(root) }
+        assert listed_in(cache, dirs, at)? == 3u64
 
         std.sync.Shared.with<PromptDiscoveryCache, ()>(cache) { c => c.cover(root) }
-        assert listed_in(cache, dirs, at) == 3u64
+        assert listed_in(cache, dirs, at)? == 3u64
         std.sys.write_text("${root}/a/b/three.txt", "3")?
-        assert listed_in(cache, dirs, at) == 3u64
-        std.sync.Shared.with<PromptDiscoveryCache, ()>(cache) { c => c.invalidate_tree() }
-        assert listed_in(cache, dirs, at) == 4u64
+        assert listed_in(cache, dirs, at)? == 3u64
+        // Work in another project changes nothing here.
+        std.sync.Shared.with<PromptDiscoveryCache, ()>(cache) { c => c.invalidate_tree("${root}-other") }
+        assert listed_in(cache, dirs, at)? == 3u64
+        std.sync.Shared.with<PromptDiscoveryCache, ()>(cache) { c => c.invalidate_tree("${root}/a/b") }
+        assert listed_in(cache, dirs, at)? == 4u64
         // What is new in the directory itself shows even before the watcher reports it.
         std.sys.write_text("${root}/a/four.txt", "4")?
-        assert listed_in(cache, dirs, at) == 5u64
+        assert listed_in(cache, dirs, at)? == 5u64
     }
 }
 

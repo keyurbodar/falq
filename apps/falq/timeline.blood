@@ -242,7 +242,7 @@ priv fn bare_item(turn_id: str, id: str, content: str) -> store.TurnItemRow {
 }
 
 /// Takes in `ev` and returns the items it completes.
-priv fn TurnTrack.absorb(mut t: TurnTrack, turn_id: str, ev: agent.Event, keeps_text: bool) -> Vec<store.TurnItemRow> {
+pub fn TurnTrack.absorb(mut t: TurnTrack, turn_id: str, ev: agent.Event, keeps_text: bool) -> Vec<store.TurnItemRow> {
     let out: Vec<store.TurnItemRow> = []
     match ev {
         .ThinkingDelta { text } => {
@@ -273,7 +273,7 @@ priv fn TurnTrack.absorb(mut t: TurnTrack, turn_id: str, ev: agent.Event, keeps_
         }
         .ToolFinished { call_id, name, output, blocked } => {
             let key = t.calls.get_cloned(call_id) ?? call_id.clone()
-            out.push(store.TurnItemRow { call_id: call_id.clone(), name: name.clone(), kind: "tool_result", meta_json: "{\"blocked\":${blocked}}", ..bare_item(turn_id, "result:${key}", output) })
+            out.push(store.TurnItemRow { call_id: call_id.clone(), name: name.clone(), kind: "tool_result", meta_json: "{\"blocked\":${blocked}}", attachment_ids_json: std.json.encode(rendered_blob_ids(output)), ..bare_item(turn_id, "result:${key}", output) })
         }
         .StepFinished { cumulative, tool_calls, .. } => {
             t.usage = cumulative

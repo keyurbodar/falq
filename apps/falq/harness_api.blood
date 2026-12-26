@@ -25,6 +25,8 @@ pub struct HarnessStatusReply {
     /// What the program calls its version; empty for an ACP agent.
     pub version: str = ""
     pub models: Vec<agent.CatalogModel> = []
+    /// What can be sent to it as `/name`.
+    pub commands: Vec<HarnessSlashCommand> = []
 }
 
 /// What is kept of the probe of a harness that does not speak ACP.
@@ -32,6 +34,7 @@ pub struct HarnessStatusReply {
 priv struct ProbedProgram {
     pub version: str = ""
     pub models: Vec<agent.CatalogModel> = []
+    pub commands: Vec<HarnessSlashCommand> = []
 }
 
 /// How long an agent may take after its session is open to announce the rest.
@@ -190,17 +193,18 @@ pub fn parse_pi_models_response(harness_id: str, line: str) -> Option<Vec<agent.
     .Some(out)
 }
 
-/// Runs a short-lived stdio JSON-line probe (zero tokens billed), cleans up the process on return.
-priv fn probe_stdio_models(
+/// Runs a short-lived stdio JSON-line probe (zero tokens billed), cleans up the process on return. `take` gets every line and
+/// answers whether it was the last one needed.
+priv fn probe_stdio(
     fx: FalqRuntime,
     program: str,
     args: Vec<str>,
     cwd: str,
     extra_env: Vec<str>,
-    request_line: str,
+    request_lines: str,
     label: str,
-    parse: str -> Option<Vec<agent.CatalogModel>>,
-) -> Vec<agent.CatalogModel> needs { std.sys.Process, std.sys.Clock, agent.ProcessTracker } {
+    take: str -> bool,
+) needs { std.sys.Process, std.sys.Clock, agent.ProcessTracker } {
     let env = agent.merge_child_env(fx.base_child_env.view_of(), extra_env.view_of())
     let spawned = try std.sys.spawn_io(
         std.sys.Command {
@@ -214,11 +218,10 @@ priv fn probe_stdio_models(
         },
         std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true },
     )
-    let .Ok(child) = spawned else { return [] }
+    let .Ok(child) = spawned else { return }
     let pid = child.pid()
     agent.ProcessTracker.track(pid, pid, label)
-    let found: Vec<agent.CatalogModel> = []
-    if (try child.write_all(std.bytes.of_str("${request_line}\n").view_of())).is_ok() {
+    if (try child.write_all(std.bytes.of_str("${request_lines}\n").view_of())).is_ok() {
         let rx = agent.LineBuf.new()
         let deadline = std.sys.Clock.now() + PROBE_GRACE_MS * 1_000_000u64
         while std.sys.Clock.now() < deadline {
@@ -232,8 +235,7 @@ priv fn probe_stdio_models(
             while rx.next_line() is .Some(raw) {
                 let text = std.text.from_utf8_lossy(raw.view_of()).trim()
                 if text.is_empty() { continue }
-                if parse(text) is .Some(models) {
-                    found = models
+                if take(text) {
                     done = true
                     break
                 }
@@ -245,7 +247,6 @@ priv fn probe_stdio_models(
     }
     agent.ProcessTracker.untrack(pid)
     std.sys.IoChild.abort(move child)
-    found
 }
 
 priv fn harness_env_pairs(h: store.HarnessConfig) -> Vec<str> {
@@ -258,9 +259,10 @@ priv fn harness_env_pairs(h: store.HarnessConfig) -> Vec<str> {
     out
 }
 
-priv fn probe_claude_live(fx: FalqRuntime, id: str, h: store.HarnessConfig, cwd: str) -> Vec<agent.CatalogModel> needs { std.sys.Process, std.sys.Clock, agent.ProcessTracker } {
+priv fn probe_claude_live(fx: FalqRuntime, id: str, h: store.HarnessConfig, cwd: str) -> ProbedProgram needs { std.sys.Process, std.sys.Clock, agent.ProcessTracker } {
+    let out = ProbedProgram {}
     let args: Vec<str> = ["--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]
-    probe_stdio_models(
+    probe_stdio(
         fx,
         h.command,
         args,
@@ -268,22 +270,42 @@ priv fn probe_claude_live(fx: FalqRuntime, id: str, h: store.HarnessConfig, cwd:
         harness_env_pairs(h),
         agent.encode_claude_init_request("falq-probe"),
         "probe:${id}",
-        { line => parse_claude_init_models(id, line) },
+        { line =>
+            let models = parse_claude_init_models(id, line)
+            let commands = parse_claude_init_commands(line)
+            let done = models is .Some(_) || commands is .Some(_)
+            if done { out = ProbedProgram { models: models ?? [], commands: commands ?? [] } }
+            done
+        },
     )
+    out
 }
 
-priv fn probe_pi_live(fx: FalqRuntime, id: str, h: store.HarnessConfig, cwd: str) -> Vec<agent.CatalogModel> needs { std.sys.Process, std.sys.Clock, agent.ProcessTracker } {
+priv fn probe_pi_live(fx: FalqRuntime, id: str, h: store.HarnessConfig, cwd: str) -> ProbedProgram needs { std.sys.Process, std.sys.Clock, agent.ProcessTracker } {
+    let out = ProbedProgram {}
+    let has_models = false
+    let has_commands = false
     let args: Vec<str> = if h.args.is_empty() { ["--mode", "rpc"] } else { h.args.clone() }
-    probe_stdio_models(
+    probe_stdio(
         fx,
         h.command,
         args,
         cwd,
         harness_env_pairs(h),
-        agent.encode_pi_get_models("falq-probe"),
+        "${agent.encode_pi_get_models("falq-probe")}\n${agent.encode_pi_get_commands("falq-probe-commands")}",
         "probe:${id}",
-        { line => parse_pi_models_response(id, line) },
+        { line =>
+            if parse_pi_models_response(id, line) is .Some(models) {
+                out.models = models.clone()
+                has_models = true
+            } else if parse_pi_commands_response(line) is .Some(commands) {
+                out.commands = commands.clone()
+                has_commands = true
+            }
+            has_models && has_commands
+        },
     )
+    out
 }
 
 priv fn config_harness_models(harness_id: str, ids: Vec<str>) -> Vec<agent.CatalogModel> {
@@ -313,6 +335,7 @@ priv fn status_reply(row: store.ProviderStatusRow, cached: bool) -> HarnessStatu
         snapshot: snapshot,
         version: program.version.clone(),
         models: models,
+        commands: stored_commands(row.payload_json),
     }
 }
 
@@ -362,7 +385,9 @@ priv fn program_version(fx: FalqRuntime, program: str) -> str needs { std.sys.Pr
 priv fn probe_harness(fx: FalqRuntime, id: str, body: HarnessProbeRequest) -> HarnessStatusReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { http.Answered } {
     let h = known_harness(fx, id)?
     let known = std.sync.Shared.with_mutex<store.Store, Option<store.ProviderStatusRow>>(fx.db) { mut s => s.get_provider_status(id) ?? .None }
-    if known is .Some(row) && body.max_age_ms > 0i64 && wall_ms() - row.probed_at_ms <= body.max_age_ms {
+    // What an earlier version stored of a program says nothing of its commands.
+    let is_acp = h.driver == "acp" || h.driver == "acp-jsonrpc"
+    if known is .Some(row) && body.max_age_ms > 0i64 && (is_acp || !row.ok || row.payload_json.contains("\"commands\":")) && wall_ms() - row.probed_at_ms <= body.max_age_ms {
         let reply = status_reply(row, true)
         if !reply.models.is_empty() {
             offer_harness_catalog_models(fx, id, reply.models)
@@ -371,7 +396,7 @@ priv fn probe_harness(fx: FalqRuntime, id: str, body: HarnessProbeRequest) -> Ha
     }
     let cwd = idle_agent_cwd(fx, body.cwd)?
     let row = store.ProviderStatusRow { harness_id: id.clone(), ok: false, payload_json: "{}", probed_at_ms: wall_ms() }
-    if h.driver == "acp" || h.driver == "acp-jsonrpc" {
+    if is_acp {
         let req = idle_agent_request(fx, id, IdleAgent { cwd: cwd, thread_id: "probe:${id}" })?
         let asked: Result<agent.AcpSessionSnapshot, agent.LlmError> = provide { RuntimeProcessTracker(fx.processes, fx.children, "probe:${id}") } {
             try agent.probe_harness_acp_tracked(req, PROBE_GRACE_MS)
@@ -387,17 +412,17 @@ priv fn probe_harness(fx: FalqRuntime, id: str, body: HarnessProbeRequest) -> Ha
     } else {
         row.ok = look_for_harnesses(fx).any({ p => p.id == id && p.installed })
         if row.ok {
-            let live_models: Vec<agent.CatalogModel> = provide { RuntimeProcessTracker(fx.processes, fx.children, "probe:${id}") } {
+            let live: ProbedProgram = provide { RuntimeProcessTracker(fx.processes, fx.children, "probe:${id}") } {
                 if h.driver == "claude-stream-json" || h.driver == "claude-stream" {
                     probe_claude_live(fx, id, h, cwd)
                 } else if h.driver == "pi-rpc" {
                     probe_pi_live(fx, id, h, cwd)
                 } else {
-                    []
+                    ProbedProgram {}
                 }
             }
-            let models = if !live_models.is_empty() { live_models } else { config_harness_models(id, h.models) }
-            row.payload_json = std.json.encode(ProbedProgram { version: program_version(fx, h.command), models: models.clone() })
+            let models = if !live.models.is_empty() { live.models.clone() } else { config_harness_models(id, h.models) }
+            row.payload_json = std.json.encode(ProbedProgram { version: program_version(fx, h.command), models: models.clone(), commands: live.commands })
             if !models.is_empty() {
                 offer_harness_catalog_models(fx, id, models)
             }
@@ -406,14 +431,17 @@ priv fn probe_harness(fx: FalqRuntime, id: str, body: HarnessProbeRequest) -> Ha
         }
     }
     let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => (try s.upsert_provider_status(row)).is_ok() }
-    agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "harness_updated", "{\"harness_id\":${std.json.encode(id)},\"ok\":${row.ok}}")
+    announce_harness(fx.hub, id, row.ok, stored_commands(row.payload_json))
     status_reply(row, false)
 }
 
-/// What the last probe of every configured harness found, for those that had one.
+/// What the last probe of every configured harness found, for those that had one. Reads beside the writer where the
+/// database is a file, as the bootstrap may not wait for it.
 priv fn harness_statuses(fx: FalqRuntime) -> Vec<HarnessStatusReply> needs { std.sys.Fs } {
     let ids = [id.clone() for (id, _) in fx.current_config().effective_harnesses()]
-    std.sync.Shared.with_mutex<store.Store, Vec<HarnessStatusReply>>(fx.db) { mut s =>
+    let db = if fx.snapshot_db is .Some(beside) { beside.share() } else { fx.db.share() }
+    defer std.sync.Shared.release_mutex_with<store.Store>(move db) { move s => s.close() }
+    std.sync.Shared.with_mutex<store.Store, Vec<HarnessStatusReply>>(db) { mut s =>
         let out: Vec<HarnessStatusReply> = []
         for id in ids {
             if (s.get_provider_status(id) ?? .None) is .Some(row) { out.push(status_reply(row, true)) }

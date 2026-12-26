@@ -89,6 +89,65 @@ priv struct DiscoveryState {
     pub entries: Map<str, DiscoveryEntry> = Map.new()
     pub extensions: Map<str, ExtensionEntry> = Map.new()
     pub roots: Vec<str> = []
+    pub trees: TreeGenerations = TreeGenerations {}
+}
+
+/// Directories a [[TreeGenerations]] tells apart.
+priv const MAX_TREES: u64 = 512u64
+
+/// When the files below each known directory last changed, so that work in one project leaves what is cached of the others.
+/// Every change takes a number no change had before.
+priv struct TreeGenerations {
+    priv latest: u64 = 0u64
+    /// The last change that may have been anywhere.
+    priv floor: u64 = 0u64
+    priv by_root: Map<str, u64> = Map.new()
+}
+
+priv fn TreeGenerations.next(mut t: TreeGenerations) -> u64 {
+    t.latest += 1u64
+    t.latest
+}
+
+/// The generation of what lies below `dir`: that of the innermost known directory around it.
+priv fn TreeGenerations.of(t: TreeGenerations, dir: str) -> u64 {
+    let best = t.floor
+    let best_len: u64 = 0u64
+    t.by_root.for_each { root, at =>
+        if root.len() >= best_len && is_in_root(dir, root) {
+            best_len = root.len()
+            best = std.num.max(at, t.floor)
+        }
+    }
+    best
+}
+
+/// Everything may have changed.
+priv fn TreeGenerations.touch_all(mut t: TreeGenerations) {
+    t.floor = t.next()
+}
+
+/// From now on `root` has a generation of its own.
+priv fn TreeGenerations.track(mut t: TreeGenerations, root: str) {
+    if !t.by_root.contains(root) && t.by_root.len() >= MAX_TREES {
+        t.by_root.clear()
+        t.touch_all()
+    }
+    let at = t.next()
+    t.by_root.insert(root.clone(), at)
+}
+
+/// Something below `dir` changed. Answers whether any known directory is around or below it.
+priv fn TreeGenerations.touch(mut t: TreeGenerations, dir: str) -> bool {
+    let at = t.next()
+    let any = false
+    t.by_root.for_each_mut { root, mut last =>
+        if is_in_root(dir, root) || is_in_root(root, dir) {
+            last = at
+            any = true
+        }
+    }
+    any
 }
 
 /// Prompt discovery results by working directory, valid for one generation of the watched files. Share it as a
@@ -97,8 +156,6 @@ priv struct DiscoveryState {
 /// the keyword itself would stop it from being `Shareable`.
 pub struct PromptDiscoveryCache {
     priv generation: std.sync.Atomic<u64>
-    /// Moves on when what a directory listing shows may have changed.
-    priv tree: std.sync.Atomic<u64>
     priv state: std.sync.Mutex<DiscoveryState>
     priv max_age_ns: u64
     /// Whose `.falq/extensions` and `.falq/plugins` the watcher watches besides the projects; empty for nobody's.
@@ -108,7 +165,6 @@ pub struct PromptDiscoveryCache {
 pub fn PromptDiscoveryCache.new(max_age_ms: u64 = DISCOVERY_MAX_AGE_MS, home_dir: str = "") -> std.sync.Shared<PromptDiscoveryCache> {
     std.sync.Shared.new<PromptDiscoveryCache>(PromptDiscoveryCache {
         generation: std.sync.Atomic.new<u64>(0u64),
-        tree: std.sync.Atomic.new<u64>(0u64),
         state: std.sync.Mutex.new<DiscoveryState>(DiscoveryState {}),
         max_age_ns: max_age_ms.saturating_mul(1_000_000u64),
         home_dir: home_dir.clone(),
@@ -118,9 +174,8 @@ pub fn PromptDiscoveryCache.new(max_age_ms: u64 = DISCOVERY_MAX_AGE_MS, home_dir
 /// Drops one handle; the last one frees the cache.
 pub fn PromptDiscoveryCache.release(move cache: std.sync.Shared<PromptDiscoveryCache>) {
     std.sync.Shared.release_with<PromptDiscoveryCache>(move cache) { move c =>
-        let PromptDiscoveryCache { generation, tree, state, .. } = move c
+        let PromptDiscoveryCache { generation, state, .. } = move c
         let _ = std.sync.Atomic.into_inner<u64>(move generation)
-        let _ = std.sync.Atomic.into_inner<u64>(move tree)
         let _ = std.sync.Mutex.into_inner<DiscoveryState>(move state)
     }
 }
@@ -129,15 +184,34 @@ priv fn PromptDiscoveryCache.current_generation(c: PromptDiscoveryCache) -> u64 
     c.generation.load(std.sync.Ordering.Acquire)
 }
 
-/// Makes every cached result stale. Takes no lock.
+/// Makes every cached result stale.
 pub fn PromptDiscoveryCache.invalidate(c: PromptDiscoveryCache) {
-    let _ = c.generation.fetch_add(1u64, std.sync.Ordering.AcqRel)
-    c.invalidate_tree()
+    c.invalidate_prompts()
+    c.state.with { mut st => st.trees.touch_all() }
 }
 
-/// Makes every cached directory listing stale, and nothing else. Takes no lock.
-pub fn PromptDiscoveryCache.invalidate_tree(c: PromptDiscoveryCache) {
-    let _ = c.tree.fetch_add(1u64, std.sync.Ordering.AcqRel)
+/// Makes what prompts were made from stale, and no directory listing.
+priv fn PromptDiscoveryCache.invalidate_prompts(c: PromptDiscoveryCache) {
+    let _ = c.generation.fetch_add(1u64, std.sync.Ordering.AcqRel)
+}
+
+/// Makes what is cached of the files below `dir`, and of the known directories around it, stale. Other projects keep theirs.
+pub fn PromptDiscoveryCache.invalidate_tree(c: PromptDiscoveryCache, dir: str) {
+    let at = std.path.normalize(dir)
+    c.state.with { mut st => if !st.trees.touch(at) { st.trees.track(at) } }
+}
+
+/// [[PromptDiscoveryCache.invalidate_tree]] for all `dirs`. One that no known directory is near may be a watched one under
+/// another name, so it makes everything stale.
+pub fn PromptDiscoveryCache.invalidate_trees(c: PromptDiscoveryCache, dirs: Vec<str>) {
+    c.state.with { mut st =>
+        for dir in dirs { if !st.trees.touch(dir) { st.trees.touch_all() } }
+    }
+}
+
+/// The generation of the files below the normalized directory `dir`, and whether a watcher reports what changes there.
+pub fn PromptDiscoveryCache.tree_state(c: PromptDiscoveryCache, dir: str) -> (u64, bool) {
+    c.state.with { mut st => (st.trees.of(dir), is_covered(st, dir)) }
 }
 
 /// Lets directories under `root` be cached, however it is spelled; "" covers nothing. Call once
@@ -147,7 +221,10 @@ pub fn PromptDiscoveryCache.cover(c: PromptDiscoveryCache, root: str) {
         return
     }
     let dir = std.path.normalize(root)
-    c.state.with { mut st => st.roots.push(dir.clone()) }
+    c.state.with { mut st =>
+        st.roots.push(dir.clone())
+        st.trees.track(dir)
+    }
 }
 
 /// Stops caching: nothing reports changes any more.
@@ -156,6 +233,8 @@ pub fn PromptDiscoveryCache.uncover_all(c: PromptDiscoveryCache) {
         st.roots.clear()
         st.entries.clear()
         st.extensions.clear()
+        st.trees.by_root.clear()
+        st.trees.touch_all()
     }
 }
 
@@ -342,8 +421,23 @@ priv fn match_root(path: str, roots: [WatchedRoot]) -> Option<u64> {
 
 /// Whether `ev` can change which entries a directory listing shows: something came or went, or what is ignored did.
 priv fn changes_tree(ev: watch.Event) -> bool {
+    if in_index_noise(ev.path) { return false }
     ev.kind != .Update || ev.path.ends_with("/.gitignore") || ev.path.ends_with("/.ignore")
 }
+
+/// The unwatched directories, and others of build output, which file indexes leave out.
+priv fn index_noise_dirs() -> Vec<str> {
+    [".git", "node_modules", "target", ".blood", "dist", ".next", ".turbo", ".venv", "__pycache__"]
+}
+
+/// Whether `path` is inside a directory of build output. A build writes there all the time, and only a listing of more than
+/// one level from outside could show it, a little late.
+priv fn in_index_noise(path: str) -> bool {
+    index_noise_dirs().any { dir => path.contains("/${dir}/") }
+}
+
+/// Changed directories a batch names one by one; past that it names the roots they are in.
+priv const MAX_STALE_TREES: u64 = 64u64
 
 /// What one watcher batch leads to.
 priv struct BatchPlan {
@@ -352,12 +446,35 @@ priv struct BatchPlan {
     pub stale_prompts: bool
     /// Whether a directory listing may now show something else.
     pub stale_tree: bool
+    /// The directories below which that is so.
+    pub stale_dirs: Vec<str> = []
+}
+
+/// The directories whose listings `batch` and the lost events of `overflows` may have changed.
+priv fn stale_dirs_of(batch: [watch.Event], overflows: [watch.Overflow], roots: [WatchedRoot]) -> Vec<str> {
+    let near: Set<str> = Set.new()
+    for ev in batch {
+        if changes_tree(ev) { let _ = near.insert(std.path.parent(ev.path) ?? ev.path.clone()) }
+    }
+    let out: Set<str> = Set.new()
+    if near.len() <= MAX_STALE_TREES {
+        out = near
+    } else {
+        for dir in near.items_view() {
+            let _ = out.insert(if match_root(dir, roots) is .Some(at) { roots[at].path.clone() } else { dir.clone() })
+        }
+    }
+    for o in overflows {
+        for r in roots { if r.root_id == o.root_id { let _ = out.insert(r.path.clone()) } }
+    }
+    out.items_view().to_vec()
 }
 
 /// Lists the first [[WATCH_MAX_PUBLISHED]] changes. Each root with changes that are not listed, or that the
 /// kernel dropped, gets one `rescan` event at the end.
 priv fn plan_batch(batch: [watch.Event], overflows: [watch.Overflow], roots: [WatchedRoot]) -> BatchPlan {
-    let plan = BatchPlan { events: [], stale_prompts: !overflows.is_empty(), stale_tree: !overflows.is_empty() || batch.any({ ev => changes_tree(ev) }) }
+    let stale_dirs = stale_dirs_of(batch, overflows, roots)
+    let plan = BatchPlan { events: [], stale_prompts: !overflows.is_empty(), stale_tree: !stale_dirs.is_empty(), stale_dirs: stale_dirs }
     let rescan: Set<u64> = Set.new()
     for o in overflows {
         for i in 0u64..roots.len() {
@@ -520,9 +637,10 @@ pub fn run_multi_project_watch_cached(
         let plan = plan_batch(batch.view_of(), overflows.view_of(), roots.view_of())
         // First, so that a client that reacts to an event already finds the new prompt.
         if plan.stale_prompts {
-            std.sync.Shared.with<PromptDiscoveryCache, ()>(prompt_cache) { c => c.invalidate() }
-        } else if plan.stale_tree {
-            std.sync.Shared.with<PromptDiscoveryCache, ()>(prompt_cache) { c => c.invalidate_tree() }
+            std.sync.Shared.with<PromptDiscoveryCache, ()>(prompt_cache) { c => c.invalidate_prompts() }
+        }
+        if plan.stale_tree {
+            std.sync.Shared.with<PromptDiscoveryCache, ()>(prompt_cache) { c => c.invalidate_trees(plan.stale_dirs) }
         }
         for ev in plan.events {
             let payload = std.json.encode(ev)
@@ -613,7 +731,7 @@ pub fn run_extension_watcher(
         }
         let _ = w.take_overflow(mut overflows)
         if !batch.is_empty() || !overflows.is_empty() {
-            std.sync.Shared.with<PromptDiscoveryCache, ()>(fx.discovery_cache) { c => c.invalidate() }
+            std.sync.Shared.with<PromptDiscoveryCache, ()>(fx.discovery_cache) { c => c.invalidate_prompts() }
             let _ = apply_extensions_live(fx, ext_host, "", "watch")
         }
     }

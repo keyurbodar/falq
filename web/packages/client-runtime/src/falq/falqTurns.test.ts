@@ -11,7 +11,7 @@ import {
   steerFalqTurn,
 } from "./turns.ts";
 import { turnEnd, turnItem } from "./falqTestServer.ts";
-import { decodeFalqEvent, FalqPendingCard, FalqTurnItem } from "./wire.ts";
+import { decodeFalqEvent, parseFalqPendingCard, parseFalqTurnItem } from "./wire.ts";
 
 type Step = readonly [event: string, data?: object];
 const TURN = "turn:t1:m1";
@@ -202,7 +202,7 @@ describe("a live Falq turn", () => {
 
 describe("a Falq thread's history", () => {
   const items = (...rows: ReadonlyArray<object>) =>
-    rows.map((row, index) => Schema.decodeUnknownSync(FalqTurnItem)({ seq: index + 1, ...row }));
+    rows.map((row, index) => parseFalqTurnItem({ seq: index + 1, ...row }));
   const events = (...steps: ReadonlyArray<Step>) =>
     steps.map(([event, data]) => decodeFalqEvent(event, data)!);
   const read = (input: Partial<Parameters<typeof readFalqHistory>[0]>) =>
@@ -462,7 +462,7 @@ describe("a Falq thread's history", () => {
 
   it("puts back each card that still waits, once", () => {
     const card = (call_id: string, kind: string, payload: object) =>
-      Schema.decodeUnknownSync(FalqPendingCard)({
+      parseFalqPendingCard({
         call_id,
         kind,
         turn_id: TURN,

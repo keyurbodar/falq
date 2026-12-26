@@ -28,7 +28,7 @@ import * as Stream from "effect/Stream";
 import type { RpcSession } from "../rpc/session.ts";
 import { falqVcsStatusFromRich } from "./git.ts";
 import { falqThreadPrLink } from "./mapping.ts";
-import { FalqGitStatus, FalqThreadPrLink } from "./wire.ts";
+import { parseFalqGitStatus, parseFalqThreadPrLink } from "./wire.ts";
 import {
   FalqTestServer,
   projectRow,
@@ -60,24 +60,25 @@ import { FalqTerminals } from "./terminals.ts";
 import { FalqThreadModel } from "./thread.ts";
 import {
   decodeFalqEvent,
-  FalqBootstrap,
-  FalqHealth,
-  FalqLineage,
-  FalqProject,
-  FalqTerminal,
-  FalqThread,
-  FalqTurnItem,
+  parseFalqBootstrap,
+  parseFalqHealth,
+  type FalqLineage,
+  parseFalqLineage,
+  parseFalqProject,
+  parseFalqTerminal,
+  parseFalqThread,
+  parseFalqTurnItem,
 } from "./wire.ts";
 
 const TURN = "turn:t1:m1";
 const NOW = 9_000;
 
 const thread = (id: string, fields: object = {}) =>
-  Schema.decodeUnknownSync(FalqThread)(threadRow(id, fields));
+  parseFalqThread(threadRow(id, fields));
 const project = (id: string, fields: object = {}) =>
-  Schema.decodeUnknownSync(FalqProject)(projectRow(id, fields));
+  parseFalqProject(projectRow(id, fields));
 const lineage = (fields: object) =>
-  Schema.decodeUnknownSync(FalqLineage)({ thread_id: "t1", ...fields });
+  parseFalqLineage({ thread_id: "t1", ...fields });
 const event = (name: string, data: object) => decodeFalqEvent(name, data)!;
 const ms = (time: DateTime.DateTime | null | undefined) =>
   time == null ? null : DateTime.toEpochMillis(time);
@@ -113,7 +114,7 @@ function storeOf(threads: ReadonlyArray<object>, projects = [projectRow("p1")]) 
     () => nowMs,
   );
   store.applyBootstrap(
-    Schema.decodeUnknownSync(FalqBootstrap)({ epoch: "e", sequence: 0, projects, threads }),
+    parseFalqBootstrap({ epoch: "e", sequence: 0, projects, threads }),
     [],
   );
   const items: Array<OrchestrationV2ShellStreamItem> = [];
@@ -637,7 +638,7 @@ describe("a thread's branch and worktree", () => {
 describe("what runs in a terminal", () => {
   const key = { threadId: "t1", terminalId: "term-1" };
   const row = (fields: object = {}) =>
-    Schema.decodeUnknownSync(FalqTerminal)({ id: "t1--term-1", cwd: "/repo", ...fields });
+    parseFalqTerminal({ id: "t1--term-1", cwd: "/repo", ...fields });
 
   it("is told by Falq's listing, once per change", () => {
     const terminals = new FalqTerminals({ wsBaseUrl: "wss://falq.test/", now: () => NOW });
@@ -792,7 +793,7 @@ describe("the server's machine", () => {
   const health = (fields: object = {}) =>
     falqDescriptor(
       "https://box.example:8787/",
-      Schema.decodeUnknownSync(FalqHealth)({ engine: "blood", ...fields }),
+      parseFalqHealth({ engine: "blood", ...fields }),
     );
 
   it("names the environment", () => {
@@ -836,7 +837,7 @@ function modelOf(
   const load = (rows: ReadonlyArray<object>, pending: ReadonlyArray<object> = []) =>
     model.load({
       items: rows.map((item, index) =>
-        Schema.decodeUnknownSync(FalqTurnItem)({ seq: index + 1, ...item }),
+        parseFalqTurnItem({ seq: index + 1, ...item }),
       ),
       pending: pending as never,
       cards: [],
@@ -1238,7 +1239,7 @@ describe("Wave 13 Blood<->TS wire parity fixes", () => {
       head_oid: "abc123",
       refs_revision: "1844674407370955161",
     };
-    const decoded = Schema.decodeUnknownSync(FalqGitStatus)(raw);
+    const decoded = parseFalqGitStatus(raw);
     const vcs = falqVcsStatusFromRich(decoded, decoded.summary);
     expect(typeof vcs.remote?.refsRevision).toBe("number");
     expect(vcs.remote?.refsRevision).toBeGreaterThan(0);
@@ -1253,7 +1254,7 @@ describe("Wave 13 Blood<->TS wire parity fixes", () => {
   });
 
   it("parses Blood ThreadPrLink *_json fields into snapshot, stack, watch, and endedWatch", () => {
-    const raw = Schema.decodeUnknownSync(FalqThreadPrLink)({
+    const raw = parseFalqThreadPrLink({
       thread_id: "t1",
       host: "github.com",
       repository: "owner/repo",

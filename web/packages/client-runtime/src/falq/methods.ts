@@ -605,11 +605,11 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
 
   /** Deduplicated & short-TTL cached `/api/v1/fs/browse` calls so sibling metadata lookups share 1 request. */
   const BROWSE_CACHE_TTL_MS = 5_000;
-  const browseCache = new Map<string, { readonly reply: typeof FalqBrowse.Type; readonly atMs: number }>();
-  const browseInFlight = new Map<string, Deferred.Deferred<typeof FalqBrowse.Type, Error>>();
+  const browseCache = new Map<string, { readonly reply: FalqBrowse; readonly atMs: number }>();
+  const browseInFlight = new Map<string, Deferred.Deferred<FalqBrowse, Error>>();
   let cachedHomeDir: string | null = null;
 
-  const browseCached = (parent?: string): Effect.Effect<typeof FalqBrowse.Type, Error> =>
+  const browseCached = (parent?: string): Effect.Effect<FalqBrowse, Error> =>
     Effect.suspend(() => {
       const key = parent ?? "";
       const nowMs = store.now();
@@ -619,7 +619,7 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
       }
       const existing = browseInFlight.get(key);
       if (existing !== undefined) return Deferred.await(existing);
-      const deferred = Deferred.makeUnsafe<typeof FalqBrowse.Type, Error>();
+      const deferred = Deferred.makeUnsafe<FalqBrowse, Error>();
       browseInFlight.set(key, deferred);
       return client.browse(parent).pipe(
         Effect.tap((reply) =>
@@ -1362,6 +1362,90 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
           const first: VcsStatusStreamEvent = { _tag: "snapshot", ...last };
           const root = last.local.workingTree.rootPath;
           if (root !== undefined) folders = [input.cwd, root];
+          const sameVcsLocal = (a: typeof last.local, b: typeof last.local): boolean => {
+            if (a === b) return true;
+            if (
+              a.isRepo !== b.isRepo ||
+              a.hasPrimaryRemote !== b.hasPrimaryRemote ||
+              a.isDefaultRef !== b.isDefaultRef ||
+              a.refName !== b.refName ||
+              a.headSha !== b.headSha ||
+              a.hasWorkingTreeChanges !== b.hasWorkingTreeChanges
+            ) {
+              return false;
+            }
+            const aw = a.workingTree;
+            const bw = b.workingTree;
+            if (
+              aw.rootPath !== bw.rootPath ||
+              aw.fileCount !== bw.fileCount ||
+              aw.filesDigest !== bw.filesDigest ||
+              aw.insertions !== bw.insertions ||
+              aw.deletions !== bw.deletions ||
+              aw.files.length !== bw.files.length
+            ) {
+              return false;
+            }
+            if (aw.filesDigest === undefined) {
+              for (let i = 0; i < aw.files.length; i += 1) {
+                const af = aw.files[i]!;
+                const bf = bw.files[i]!;
+                if (af.path !== bf.path || af.insertions !== bf.insertions || af.deletions !== bf.deletions) {
+                  return false;
+                }
+              }
+            }
+            const ab = a.branchChanges;
+            const bb = b.branchChanges;
+            if (
+              (ab === undefined) !== (bb === undefined) ||
+              (ab !== undefined &&
+                bb !== undefined &&
+                (ab.baseRef !== bb.baseRef ||
+                  ab.insertions !== bb.insertions ||
+                  ab.deletions !== bb.deletions))
+            ) {
+              return false;
+            }
+            const ap = a.sourceControlProvider;
+            const bp = b.sourceControlProvider;
+            if (
+              (ap === undefined) !== (bp === undefined) ||
+              (ap !== undefined &&
+                bp !== undefined &&
+                (ap.kind !== bp.kind || ap.name !== bp.name || ap.baseUrl !== bp.baseUrl))
+            ) {
+              return false;
+            }
+            return true;
+          };
+          const sameVcsRemote = (a: typeof last.remote, b: typeof last.remote): boolean => {
+            if (a === b) return true;
+            if (a === null || b === null) return false;
+            if (
+              a.hasUpstream !== b.hasUpstream ||
+              a.aheadCount !== b.aheadCount ||
+              a.behindCount !== b.behindCount ||
+              a.aheadOfDefaultCount !== b.aheadOfDefaultCount ||
+              a.refsRevision !== b.refsRevision
+            ) {
+              return false;
+            }
+            const apr = a.pr;
+            const bpr = b.pr;
+            if (apr === bpr) return true;
+            if (apr === null || bpr === null) return false;
+            return (
+              apr.number === bpr.number &&
+              apr.title === bpr.title &&
+              apr.url === bpr.url &&
+              apr.baseRef === bpr.baseRef &&
+              apr.headRef === bpr.headRef &&
+              apr.state === bpr.state &&
+              apr.isDraft === bpr.isDraft &&
+              apr.updatedAt === bpr.updatedAt
+            );
+          };
           const emitDiff = ({
             local,
             remote,
@@ -1370,10 +1454,10 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
             readonly remote: typeof last.remote;
           }) => {
             const events: Array<VcsStatusStreamEvent> = [];
-            if (JSON.stringify(local) !== JSON.stringify(last.local)) {
+            if (!sameVcsLocal(local, last.local)) {
               events.push({ _tag: "localUpdated", local });
             }
-            if (remote !== null && JSON.stringify(remote) !== JSON.stringify(last.remote)) {
+            if (remote !== null && !sameVcsRemote(remote, last.remote)) {
               events.push({ _tag: "remoteUpdated", remote });
             }
             last = { local, remote };

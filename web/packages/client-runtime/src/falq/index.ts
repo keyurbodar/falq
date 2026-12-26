@@ -20,16 +20,22 @@ export {
   falqSessionState,
 } from "./mapping.ts";
 export { fetchFalqDescriptor, makeFalqTransport } from "./session.ts";
+export { FalqBlob } from "./blobSchema.ts";
 export {
-  FalqBlob,
   type FalqBootstrap,
   type FalqExtensionEvent,
   type FalqGitPr,
   type FalqHotSnapshotPayload,
   type FalqHotSnapshotV1,
   type FalqMachine,
+  type FalqMermaidReply,
   type FalqProject,
+  type FalqSyntaxToken,
   type FalqThread,
+  type FalqWorkspaceArchiveEntry,
+  type FalqWorkspaceArchivePreview,
+  type FalqWorkspaceCsvPreview,
+  type FalqWorkspaceSyntaxTokens,
 } from "./wire.ts";
 export {
   FALQ_LOCAL_MACHINE,

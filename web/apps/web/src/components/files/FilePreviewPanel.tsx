@@ -2409,6 +2409,8 @@ function FilePreviewPanelContent({
                       text={file.data.contents}
                       truncated={file.data.truncated}
                       delimiter={tableDelimiter}
+                      projectId={projectId}
+                      relativePath={relativePath}
                     />
                   ) : file.data.truncated ||
                     file.data.readOnly === true ||

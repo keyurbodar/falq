@@ -2,6 +2,7 @@
   "name": "@t3tools/client-runtime",
   "private": true,
   "type": "module",
+  "sideEffects": false,
   "exports": {
     "./list-format": "./src/listFormat.ts",
     "./read-aloud": "./src/readAloud.ts",
@@ -49,6 +50,7 @@
     "./unconfirmed-side-chat-fork": "./src/unconfirmedSideChatFork.ts",
     "./scheduled-task-time-zone": "./src/scheduledTaskTimeZone.ts",
     "./connection": "./src/connection/index.ts",
+    "./connection/falq-layer": "./src/connection/falqLayer.ts",
     "./authorization": "./src/authorization/index.ts",
     "./host-pressure-dismissals": "./src/hostPressureDismissals.ts",
     "./host-storage": "./src/hostStorage.ts",

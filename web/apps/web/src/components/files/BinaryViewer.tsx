@@ -1,11 +1,15 @@
 import { FilePasswordPrompt } from "./FilePasswordPrompt";
+import { makeFalqClient } from "@t3tools/client-runtime/falq";
 import { decodeFilePreviewText, filePreviewKind } from "@t3tools/shared/filePreview";
 import { formatAttachmentSize } from "@t3tools/client-runtime/state/attachments";
+import * as Effect from "effect/Effect";
 import { ChevronLeftIcon, FileIcon, FolderIcon } from "lucide-react";
 import { useStableCallback } from "~/hooks/useStableCallback";
 import { msg, T, useGT, useMessages, plural, part } from "gt-react";
 import { lazy, Suspense, useEffect, useEffectEvent, useRef, useState } from "react";
 import { flushSync } from "react-dom";
+import { readPrimaryBearerToken } from "~/environments/primary/accessKey";
+import { readPrimaryEnvironmentTarget } from "~/environments/primary/target";
 import { useFormattingLocale } from "~/i18n/I18nProvider";
 import { textDirection } from "~/textDirection";
 
@@ -31,6 +35,23 @@ import { previewErrorText, previewFailureText } from "./previewFailureMessages";
 
 const SourcePreview = lazy(() => import("./ReadOnlySourcePreview"));
 type Archive = Extract<BinaryWorkerResult, { type: "archive" }>;
+
+/** Extracts `{ projectId, path }` from a Falq `/api/v1/workspace/raw` URL, if applicable. */
+export function parseFalqWorkspaceRawSrc(
+  src: string,
+): { readonly projectId: string; readonly path: string } | null {
+  try {
+    const base = typeof window !== "undefined" ? window.location.origin : "http://localhost";
+    const url = new URL(src, base);
+    if (!url.pathname.endsWith("/api/v1/workspace/raw")) return null;
+    const projectId = url.searchParams.get("project_id") ?? "";
+    const path = url.searchParams.get("path") ?? "";
+    if (projectId === "" || path === "") return null;
+    return { projectId, path };
+  } catch {
+    return null;
+  }
+}
 
 const entriesLabel = (count: number, gt: ReturnType<typeof useGT>, format: Intl.NumberFormat) =>
   gt`${plural(
@@ -108,6 +129,8 @@ export default function BinaryViewer(props: {
   const [error, setError] = useState<string | null>(null);
   const [downloadTooLarge, setDownloadTooLarge] = useState<PreviewFailure | null>(null);
   const workerRef = useRef<Worker | null>(null);
+  const startWorkerFallbackRef = useRef<((pendingEntry?: BinaryWorkerRequest) => void) | null>(null);
+  const pendingWorkerEntryRef = useRef<BinaryWorkerRequest | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const nextEntryIdRef = useRef(0);
   const activeEntryIdRef = useRef<number | null>(null);
@@ -117,6 +140,10 @@ export default function BinaryViewer(props: {
   const send = (request: BinaryWorkerRequest) => {
     setBusy(true);
     setError(null);
+    if (workerRef.current === null && startWorkerFallbackRef.current !== null) {
+      startWorkerFallbackRef.current(request);
+      return;
+    }
     if (timerRef.current) clearTimeout(timerRef.current);
     timerRef.current = setTimeout(() => {
       activeEntryIdRef.current = null;
@@ -130,17 +157,13 @@ export default function BinaryViewer(props: {
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Own the binary fetch, archive worker, message subscription, and request timeout for this file.
   useEffect(() => {
     const controller = new AbortController();
-    const worker = new Worker(new URL("./binaryPreview.worker.ts", import.meta.url), {
-      type: "module",
-    });
-    workerRef.current = worker;
     const fail = (message: string) => {
       if (controller.signal.aborted) return;
       activeEntryIdRef.current = null;
       setError(message);
       setBusy(false);
       controller.abort();
-      worker.terminate();
+      workerRef.current?.terminate();
       workerRef.current = null;
       if (timerRef.current) clearTimeout(timerRef.current);
     };
@@ -150,60 +173,113 @@ export default function BinaryViewer(props: {
         30_000,
       );
     const diskImage = props.kind === "archive" && /\.dmg$/i.test(props.name);
-    if (!props.allowLargeFile || diskImage) timerRef.current = startTimeout();
-    worker.addEventListener("error", () =>
-      fail(resolve(msg("Could not load the file viewer. Close it and try again."))),
-    );
-    worker.addEventListener("message", (event: MessageEvent<BinaryWorkerResult>) => {
-      if (controller.signal.aborted) return;
-      const result = event.data;
-      if (result.type === "entry" || (result.type === "error" && result.id !== undefined)) {
-        if (result.id !== activeEntryIdRef.current) return;
-        activeEntryIdRef.current = null;
-      }
-      if (timerRef.current) clearTimeout(timerRef.current);
-      setBusy(false);
-      if (result.type !== "error") handleLoad();
-      if (result.type === "password") setIncorrectPassword(result.incorrect);
-      else if (result.type === "error") {
-        setDownloadTooLarge(result.code === "document-too-large" ? result : null);
-        setError(previewFailureText(result, resolve));
-      } else if (result.type === "archive") {
-        setArchive(result);
-        if (result.sizeBytes !== undefined) setSizeBytes(result.sizeBytes);
-      } else setEntry(result);
-    });
-    const limit = props.allowLargeFile ? Infinity : BINARY_PREVIEW_MAX_BYTES;
-    if (diskImage) {
-      worker.postMessage(
-        {
-          type: "open",
-          name: props.name,
-          kind: "archive",
-          src: props.src,
-          fullDownloadLimit: limit,
-        },
-        [],
+
+    const startWorkerFallback = (pendingEntry?: BinaryWorkerRequest) => {
+      if (controller.signal.aborted || workerRef.current !== null) return;
+      if (pendingEntry !== undefined) pendingWorkerEntryRef.current = pendingEntry;
+      const worker = new Worker(new URL("./binaryPreview.worker.ts", import.meta.url), {
+        type: "module",
+      });
+      workerRef.current = worker;
+      if (!props.allowLargeFile || diskImage) timerRef.current = startTimeout();
+      worker.addEventListener("error", () =>
+        fail(resolve(msg("Could not load the file viewer. Close it and try again."))),
       );
-    } else
-      void readBoundedDocument(props.src, controller.signal, limit)
-        .then((bytes) => {
-          if (!controller.signal.aborted) {
-            if (props.allowLargeFile) timerRef.current = startTimeout();
-            setSizeBytes(bytes.byteLength);
-            worker.postMessage({ type: "open", name: props.name, kind: props.kind, bytes }, [
-              bytes,
-            ]);
+      worker.addEventListener("message", (event: MessageEvent<BinaryWorkerResult>) => {
+        if (controller.signal.aborted) return;
+        const result = event.data;
+        if (result.type === "entry" || (result.type === "error" && result.id !== undefined)) {
+          if (result.id !== activeEntryIdRef.current) return;
+          activeEntryIdRef.current = null;
+        }
+        if (timerRef.current) clearTimeout(timerRef.current);
+        setBusy(false);
+        if (result.type !== "error") handleLoad();
+        if (result.type === "password") setIncorrectPassword(result.incorrect);
+        else if (result.type === "error") {
+          setDownloadTooLarge(result.code === "document-too-large" ? result : null);
+          setError(previewFailureText(result, resolve));
+        } else if (result.type === "archive") {
+          setArchive(result);
+          if (result.sizeBytes !== undefined) setSizeBytes(result.sizeBytes);
+          const queued = pendingWorkerEntryRef.current;
+          if (queued !== null) {
+            pendingWorkerEntryRef.current = null;
+            worker.postMessage(queued);
           }
-        })
-        .catch((cause: unknown) => {
+        } else setEntry(result);
+      });
+      const limit = props.allowLargeFile ? Infinity : BINARY_PREVIEW_MAX_BYTES;
+      if (diskImage) {
+        worker.postMessage(
+          {
+            type: "open",
+            name: props.name,
+            kind: "archive",
+            src: props.src,
+            fullDownloadLimit: limit,
+          },
+          [],
+        );
+      } else {
+        void readBoundedDocument(props.src, controller.signal, limit)
+          .then((bytes) => {
+            if (!controller.signal.aborted) {
+              if (props.allowLargeFile) timerRef.current = startTimeout();
+              setSizeBytes(bytes.byteLength);
+              worker.postMessage({ type: "open", name: props.name, kind: props.kind, bytes }, [
+                bytes,
+              ]);
+            }
+          })
+          .catch((cause: unknown) => {
+            if (controller.signal.aborted) return;
+            setDownloadTooLarge(previewDownloadFailure(cause));
+            fail(previewErrorText(cause, resolve(msg("Could not read this file.")), resolve));
+          });
+      }
+    };
+    startWorkerFallbackRef.current = startWorkerFallback;
+
+    const workspaceRef = !diskImage ? parseFalqWorkspaceRawSrc(props.src) : null;
+    const httpBaseUrl = readPrimaryEnvironmentTarget()?.target.httpBaseUrl ?? null;
+    if (workspaceRef !== null && httpBaseUrl !== null && httpBaseUrl !== "") {
+      void (async () => {
+        try {
+          const token = await readPrimaryBearerToken();
+          const client = makeFalqClient({ httpBaseUrl, token });
+          const reply = await Effect.runPromise(
+            client.workspaceArchivePreview(workspaceRef.projectId, workspaceRef.path, 2_000),
+          );
           if (controller.signal.aborted) return;
-          setDownloadTooLarge(previewDownloadFailure(cause));
-          fail(previewErrorText(cause, resolve(msg("Could not read this file.")), resolve));
-        });
+          if (reply.ok) {
+            setArchive({
+              type: "archive",
+              entries: reply.entries.map((e) => ({
+                path: e.path,
+                directory: e.is_dir,
+                size: e.size,
+                modified: e.mtime_ms > 0 ? new Date(e.mtime_ms).toISOString() : null,
+              })),
+            });
+            setBusy(false);
+            handleLoad();
+            return;
+          }
+        } catch {
+          // Blood server archive preview unavailable -> gracefully fall back to client worker.
+        }
+        startWorkerFallback();
+      })();
+    } else {
+      startWorkerFallback();
+    }
+
     return () => {
       controller.abort();
-      worker.terminate();
+      startWorkerFallbackRef.current = null;
+      pendingWorkerEntryRef.current = null;
+      workerRef.current?.terminate();
       workerRef.current = null;
       activeEntryIdRef.current = null;
       if (timerRef.current) clearTimeout(timerRef.current);

@@ -22,6 +22,7 @@ import type { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/pr
 import type { EditorId } from "@t3tools/contracts/editor";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { OrchestrationProjectShell } from "@t3tools/contracts/orchestrationProject";
+import type { ProjectIconOverride } from "@t3tools/contracts/project";
 import type {
   OrchestrationV2AppThread,
   OrchestrationV2PendingBackgroundTask,
@@ -33,6 +34,9 @@ import {
   ServerConfig,
   type ServerProvider,
   type ServerProviderModel,
+  type ServerProviderSkill,
+  type ServerProviderSlashCommand,
+  type ServerProviderWorkspaceSnapshot,
 } from "@t3tools/contracts/server";
 import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
 import type {
@@ -47,6 +51,7 @@ import { DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 
+import { SCRATCH_PROJECT_TITLE } from "../state/scratchProjectTitle.ts";
 import { FALQ_BLOB_MAX_BYTES, type FalqThreadPatch } from "./client.ts";
 import type { FalqProjectFields, FalqSettings } from "./settings.ts";
 import { falqOrganization, falqTags } from "./organize.ts";
@@ -54,6 +59,7 @@ import type {
   FalqBootstrap,
   FalqCommand,
   FalqHarness,
+  FalqHarnessCommand,
   FalqHealth,
   FalqLineage,
   FalqModel,
@@ -237,10 +243,95 @@ export function falqConfigOverrides(
     : Object.fromEntries(options.map(({ id, value }) => [id, String(value)]));
 }
 
+const normalizeHarnessCommandName = (raw: string) => raw.trim().replace(/^\/+/, "");
+
+export function falqSkillsFromCommands(
+  commands: ReadonlyArray<FalqCommand>,
+): ReadonlyArray<ServerProviderSkill> {
+  return commands.flatMap(({ id, description, path, scope }) => {
+    const name = id.startsWith(SKILL_PREFIX) ? id.slice(SKILL_PREFIX.length).trim() : id.trim();
+    if (name === "" || (!id.startsWith(SKILL_PREFIX) && (path === undefined || path === ""))) {
+      return [];
+    }
+    const resolvedPath = path !== undefined && path.trim() !== "" ? path.trim() : id;
+    const resolvedScope = scope !== undefined && scope.trim() !== "" ? scope.trim() : undefined;
+    return [
+      {
+        name,
+        path: resolvedPath,
+        enabled: true,
+        ...(description.trim() === "" ? {} : { description: description.trim() }),
+        ...(resolvedScope === undefined ? {} : { scope: resolvedScope }),
+      },
+    ];
+  });
+}
+
+const KNOWN_EXTERNAL_HARNESSES: ReadonlySet<string> = new Set([
+  "claude",
+  "codex",
+  "antigravity",
+  "agy",
+  "opencode",
+  "pi",
+]);
+
+export function falqSlashCommands(
+  harnessId: string,
+  commands: ReadonlyArray<FalqCommand>,
+  harnessCommands?: Readonly<Record<string, ReadonlyArray<FalqHarnessCommand>>>,
+  externalHarnesses: ReadonlySet<string> = KNOWN_EXTERNAL_HARNESSES,
+): ReadonlyArray<ServerProviderSlashCommand> {
+  const builtin = harnessId === FALQ_BUILTIN_HARNESS;
+  const seen = new Set<string>();
+  const out: Array<ServerProviderSlashCommand> = [];
+  const push = (
+    rawName: string,
+    rawDescription: string,
+    inputHint?: string,
+  ): void => {
+    const name = normalizeHarnessCommandName(rawName);
+    if (name === "" || seen.has(name)) return;
+    seen.add(name);
+    const description = rawDescription.trim();
+    const hint = inputHint?.trim() ?? "";
+    out.push({
+      name,
+      ...(description === "" ? {} : { description }),
+      ...(hint === "" ? {} : { input: { hint } }),
+    });
+  };
+  if (builtin) {
+    push(COMPACT_COMMAND.name, COMPACT_COMMAND.description);
+  }
+  const direct =
+    harnessCommands?.[harnessId] ??
+    (harnessId === "antigravity" ? harnessCommands?.["agy"] : undefined) ??
+    [];
+  for (const cmd of direct) {
+    push(cmd.name, cmd.description, cmd.input_hint);
+  }
+  for (const cmd of commands) {
+    if (cmd.id.trim() === "" || cmd.id.startsWith(SKILL_PREFIX)) continue;
+    const owner = cmd.owner.trim();
+    const matches = builtin
+      ? !externalHarnesses.has(owner)
+      : owner === harnessId || (harnessId === "antigravity" && owner === "agy");
+    if (matches) {
+      push(cmd.id, cmd.description);
+    }
+  }
+  return out;
+}
+
 export function falqProviders(input: {
   readonly harnesses: ReadonlyArray<FalqHarness>;
   readonly models: ReadonlyArray<FalqModel>;
   readonly commands: ReadonlyArray<FalqCommand>;
+  readonly harness_commands?: Readonly<Record<string, ReadonlyArray<FalqHarnessCommand>>>;
+  readonly workspaceSnapshots?: Readonly<
+    Record<string, ReadonlyArray<ServerProviderWorkspaceSnapshot>>
+  >;
   readonly checkedAtMs: number;
 }): ReadonlyArray<ServerProvider> {
   // Agents publish their models as `<harness>/<id>`; the rest are API models Falq calls itself.
@@ -252,29 +343,7 @@ export function falqProviders(input: {
     if (agents.has(model.provider)) return model.provider;
     return FALQ_BUILTIN_HARNESS;
   };
-  const skills = input.commands.flatMap(({ id, description }) => {
-    const name = id.startsWith(SKILL_PREFIX) ? id.slice(SKILL_PREFIX.length).trim() : "";
-    return name === ""
-      ? []
-      : [
-          {
-            name,
-            path: id,
-            enabled: true,
-            ...(description.trim() === "" ? {} : { description: description.trim() }),
-          },
-        ];
-  });
-  const commands = input.commands.flatMap(({ id, description }) =>
-    id.trim() === "" || id.startsWith(SKILL_PREFIX)
-      ? []
-      : [
-          {
-            name: id.trim(),
-            ...(description.trim() === "" ? {} : { description: description.trim() }),
-          },
-        ],
-  );
+  const skills = falqSkillsFromCommands(input.commands);
   return input.harnesses.flatMap((harness): ReadonlyArray<ServerProvider> => {
     if (!isInstanceId(harness.id)) return [];
     const builtin = harness.id === FALQ_BUILTIN_HARNESS;
@@ -294,6 +363,7 @@ export function falqProviders(input: {
         },
       ];
     });
+    const snapshots = input.workspaceSnapshots?.[harness.id];
     return [
       {
         instanceId: harness.id,
@@ -322,9 +392,16 @@ export function falqProviders(input: {
           },
           ...listed.filter((model) => model.slug !== FALQ_DEFAULT_MODEL),
         ],
-        // Other agents bring commands of their own, which Falq learns only once they run.
-        slashCommands: builtin ? [COMPACT_COMMAND, ...commands] : [],
+        slashCommands: falqSlashCommands(
+          harness.id,
+          input.commands,
+          input.harness_commands,
+          new Set([...KNOWN_EXTERNAL_HARNESSES, ...agents]),
+        ),
         skills,
+        ...(snapshots !== undefined && snapshots.length > 0
+          ? { workspaceSnapshots: snapshots }
+          : {}),
       },
     ];
   });
@@ -350,9 +427,13 @@ export function falqServerConfig(input: {
     | "harnesses"
     | "models"
     | "commands"
+    | "harness_commands"
     | "server_time_ms"
     | "scratch_workspace_root"
     | "projects_dir"
+  >;
+  readonly workspaceSnapshots?: Readonly<
+    Record<string, ReadonlyArray<ServerProviderWorkspaceSnapshot>>
   >;
   readonly cwd: string;
   readonly settings?: FalqSettings;
@@ -361,6 +442,9 @@ export function falqServerConfig(input: {
 }): ServerConfig {
   const providers = falqProviders({
     ...input.bootstrap,
+    ...(input.workspaceSnapshots !== undefined
+      ? { workspaceSnapshots: input.workspaceSnapshots }
+      : {}),
     checkedAtMs: input.bootstrap.server_time_ms,
   });
   const base = decodeServerConfig({
@@ -438,18 +522,42 @@ export function falqRepositoryIdentity(
   };
 }
 
+const SCRATCH_PROJECT_DEFAULT_ICON: ProjectIconOverride = {
+  kind: "lucide",
+  name: "message-square-dashed",
+  color: "gray",
+};
+
 export function falqProjectShell(
   project: FalqProject,
   /** What this browser keeps of it. */
   fields: FalqProjectFields = {},
   identity?: FalqProjectIdentity | null,
+  scratchWorkspaceRoot?: string,
 ): OrchestrationProjectShell {
   const workspaceRoot = project.cwd.trim() === "" ? "." : project.cwd;
+  const normalizedRoot = workspaceRoot.replace(/[\\/]+$/, "");
+  const normalizedScratch = scratchWorkspaceRoot?.trim().replace(/[\\/]+$/, "") ?? "";
+  const isScratch =
+    project.id === "scratch" ||
+    (normalizedScratch !== "" && normalizedRoot === normalizedScratch);
   const name = project.name.trim();
+  const isDefaultScratchName =
+    name === "" || name.toLowerCase() === "scratch" || name === SCRATCH_PROJECT_TITLE;
+  const title = isScratch
+    ? isDefaultScratchName
+      ? SCRATCH_PROJECT_TITLE
+      : name
+    : name === ""
+      ? folderName(workspaceRoot)
+      : name;
+  const hasCustomTitle = isScratch
+    ? !isDefaultScratchName
+    : name !== "" && name !== folderName(workspaceRoot);
   return {
     id: ProjectId.make(project.id),
-    title: name === "" ? folderName(workspaceRoot) : name,
-    hasCustomTitle: name !== "" && name !== folderName(workspaceRoot),
+    title,
+    hasCustomTitle,
     workspaceRoot,
     repositoryIdentity: falqRepositoryIdentity(identity ?? project.repository_identity),
     defaultModelSelection:
@@ -460,6 +568,9 @@ export function falqProjectShell(
     createdAt: iso(project.created_at),
     updatedAt: iso(project.updated_at),
     ...fields,
+    ...(isScratch && fields.projectIcon == null
+      ? { projectIcon: SCRATCH_PROJECT_DEFAULT_ICON }
+      : {}),
   };
 }
 
@@ -786,9 +897,10 @@ export function falqAppThread(
       ? { branchPullRequest: extras.branchPullRequest }
       : {}),
     ...(guestShare === undefined ? {} : { guestShare }),
-    // One millisecond before the last reply is how the app marks a thread unread.
+    // One millisecond before the last reply is how the app marks a thread unread,
+    // unless the client already recorded a visit at or after completion.
     lastVisitedAt: at(
-      row.unread
+      row.unread && (visitedAtMs ?? 0) < completed
         ? completed - 1
         : visitedAtMs !== undefined || (row.last_visited_at_ms ?? 0) > 0
           ? Math.max(visitedAtMs ?? 0, row.last_visited_at_ms ?? 0)

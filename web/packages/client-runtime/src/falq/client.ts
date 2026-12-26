@@ -1105,6 +1105,16 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
       "the state of agents",
       request(Wire.parseFalqHarnessStatuses, "/api/v1/harnesses/status"),
     ),
+    harnessCatalog: (input: { readonly cwd?: string; readonly fresh?: boolean } = {}) =>
+      optional(
+        "the catalog of agents",
+        request(Wire.parseFalqHarnessCatalog, "/api/v1/harnesses/catalog", {
+          query: {
+            ...(input.cwd !== undefined && input.cwd !== "" ? { cwd: input.cwd } : {}),
+            ...(input.fresh === true ? { fresh: "1" } : {}),
+          },
+        }),
+      ),
     /** The conversations an agent keeps itself for the folder. */
     harnessSessions: (
       id: string,
@@ -1192,6 +1202,38 @@ export function makeFalqClient(options: FalqClientOptions = {}) {
       request(Wire.parseFalqWorkspaceEntries, "/api/v1/workspace/entries", {
         query: { project_id, ...input },
       }),
+    workspaceEntriesBatch: (
+      project_id: string,
+      input: InFolder & {
+        readonly paths: ReadonlyArray<string>;
+        readonly limit?: number;
+      },
+    ) =>
+      optional(
+        "batch workspace directory listing",
+        request(Wire.parseFalqWorkspaceEntriesBatch, "/api/v1/workspace/entries/batch", {
+          method: "POST",
+          json: { project_id, ...input },
+        }),
+      ).pipe(
+        Effect.flatMap((batch) =>
+          batch !== null
+            ? Effect.succeed(batch)
+            : Effect.all(
+                input.paths.map((path) =>
+                  request(Wire.parseFalqWorkspaceEntries, "/api/v1/workspace/entries", {
+                    query: {
+                      project_id,
+                      ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
+                      ...(input.limit !== undefined ? { limit: input.limit } : {}),
+                      path,
+                    },
+                  }),
+                ),
+                { concurrency: 6 },
+              ).pipe(Effect.map((directories) => ({ directories }))),
+        ),
+      ),
     workspaceSearch: (
       project_id: string,
       input: InFolder & { readonly q: string; readonly limit?: number },

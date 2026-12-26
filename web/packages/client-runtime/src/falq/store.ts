@@ -13,7 +13,11 @@ import type {
   OrchestrationV2ShellStreamItem,
   OrchestrationV2ThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
-import type { ServerConfig, ServerConfigStreamEvent } from "@t3tools/contracts/server";
+import type {
+  ServerConfig,
+  ServerConfigStreamEvent,
+  ServerProviderWorkspaceSnapshot,
+} from "@t3tools/contracts/server";
 import type {
   ThreadLinkedPullRequest,
   ThreadPullRequestLink,
@@ -45,6 +49,8 @@ import {
   type FalqThreadActivity,
   falqProjectShell,
   falqServerConfig,
+  falqSkillsFromCommands,
+  falqSlashCommands,
   falqThreadPrLink,
   falqThreadShell,
   type FalqThreadExtras,
@@ -67,6 +73,8 @@ import {
   type FalqEvent,
   type FalqExtensionEvent,
   type FalqGitPr,
+  type FalqHarnessCatalog,
+  type FalqHarnessCommand,
   type FalqHotSnapshotV1,
   type FalqLineage,
   type FalqLocalServer,
@@ -239,6 +247,7 @@ export class FalqStore {
   readonly #threads = new SignalMap<string, FalqThread>();
   readonly #activity = new SignalMap<string, FalqThreadActivity>();
   readonly #visitedAt = new Map<string, number>();
+  readonly #explicitUnread = new Set<string>();
   readonly #models = new SignalMap<string, FalqThreadModel>();
   readonly #lineage = new Map<string, FalqLineage>();
   readonly #subagents = new Map<string, FalqSubagentState>();
@@ -280,6 +289,7 @@ export class FalqStore {
     | "models"
     | "harnesses"
     | "commands"
+    | "harness_commands"
     | "machines"
     | "server_time_ms"
     | "scratch_workspace_root"
@@ -293,6 +303,7 @@ export class FalqStore {
     scratch_workspace_root: "",
     projects_dir: "",
   };
+  readonly #workspaceSnapshots = new Map<string, Map<string, ServerProviderWorkspaceSnapshot>>();
   #sequence = 0;
   /** App events that arrive while a bootstrap is being read; null when none is. */
   #held: Array<{ readonly event: FalqEvent; readonly cursor: FalqCursor }> | null = null;
@@ -936,6 +947,11 @@ export class FalqStore {
         return this.removeProject(event.data.project_id);
       case "models_updated":
         return this.setModels(event.data.models);
+      case "harness_updated":
+        if (event.data.commands !== undefined) {
+          this.setHarnessCommands(event.data.harness_id, event.data.commands);
+        }
+        return;
       case "turn_started": {
         const { thread_id: threadId, turn_id: turnId, prompt, created_at: atMs } = event.data;
         const model = this.#models.get(threadId);
@@ -1036,29 +1052,44 @@ export class FalqStore {
   #setThread(row: FalqThread): void {
     const before = this.#threads.get(row.id);
     const known = before !== undefined;
-    this.#threads.set(row.id, row);
+    const localVisitedAt = this.#visitedAt.get(row.id) ?? 0;
+    const effectiveRow =
+      row.unread === true &&
+      !this.#explicitUnread.has(row.id) &&
+      localVisitedAt > 0 &&
+      row.updated_at <= localVisitedAt
+        ? {
+            ...row,
+            unread: false,
+            last_visited_at_ms: Math.max(row.last_visited_at_ms ?? 0, localVisitedAt),
+          }
+        : row;
+    this.#threads.set(effectiveRow.id, effectiveRow);
     // Read on another device: what this one saw last must not keep it unread here.
-    if (before?.unread === true && !row.unread) this.#markVisited(row, 0);
-    this.#syncModel(row.id);
+    if (before?.unread === true && !effectiveRow.unread) {
+      this.#explicitUnread.delete(effectiveRow.id);
+      this.#markVisited(effectiveRow, 0);
+    }
+    this.#syncModel(effectiveRow.id);
     // Keep any parent subagent card in sync with the child thread's real harness/model/title.
-    const subagent = this.#subagents.get(row.id);
+    const subagent = this.#subagents.get(effectiveRow.id);
     if (subagent !== undefined) {
-      const harness = row.harness || subagent.harness;
-      const model = row.model || subagent.model;
-      const title = row.title || subagent.title;
+      const harness = effectiveRow.harness || subagent.harness;
+      const model = effectiveRow.model || subagent.model;
+      const title = effectiveRow.title || subagent.title;
       if (harness !== subagent.harness || model !== subagent.model || title !== subagent.title) {
         this.#setTask({ ...subagent, harness, model, title });
       }
     }
     // A thread in a folder no project covers brings that folder's own entry with it.
-    if (!known && findFalqProject(this.#projects.values(), row.cwd) === null) {
+    if (!known && findFalqProject(this.#projects.values(), effectiveRow.cwd) === null) {
       this.#emitShell({
         kind: "project.updated",
         sequence: this.nextSequence(),
-        project: this.projectShell(this.projectOf(row)),
+        project: this.projectShell(this.projectOf(effectiveRow)),
       });
     }
-    this.#emitThread(row.id);
+    this.#emitThread(effectiveRow.id);
   }
 
   removeThread(id: string): void {
@@ -1071,6 +1102,7 @@ export class FalqStore {
     this.#threads.delete(id);
     this.#activity.delete(id);
     this.#visitedAt.delete(id);
+    this.#explicitUnread.delete(id);
     this.#lineage.delete(id);
     this.#guestShares.delete(id);
     this.#selections.delete(id);
@@ -1088,6 +1120,7 @@ export class FalqStore {
   visit(id: string, atMs: number): void {
     const row = this.#threads.get(id);
     if (row === undefined) return;
+    this.#explicitUnread.delete(id);
     this.#markVisited(row, atMs);
     const expiredSnooze = row.snoozed_until_ms > 0 && row.snoozed_until_ms <= atMs;
     const prevVisited = row.last_visited_at_ms ?? 0;
@@ -1122,8 +1155,10 @@ export class FalqStore {
   markUnread(id: string): void {
     const row = this.#threads.get(id);
     if (row === undefined) return;
-    this.#visitedAt.set(id, (this.activity(id)?.completedAtMs ?? row.updated_at) - 1);
-    this.#threads.set(id, { ...row, unread: true });
+    this.#explicitUnread.add(id);
+    const unreadAt = (this.activity(id)?.completedAtMs ?? row.updated_at) - 1;
+    this.#visitedAt.set(id, unreadAt);
+    this.#threads.set(id, { ...row, unread: true, last_visited_at_ms: Math.max(0, unreadAt) });
     this.#syncModel(id);
     this.#emitThread(id);
   }
@@ -1512,7 +1547,10 @@ export class FalqStore {
   }
 
   dropModel(id: string): void {
-    if (!this.#models.delete(id)) return;
+    const model = this.#models.get(id);
+    if (model === undefined) return;
+    model.dispose();
+    this.#models.delete(id);
     this.hooks.onModelDropped(id);
     // Its history starts over with the next model.
     this.cursors.delete(falqThreadChannel(id));
@@ -1530,9 +1568,9 @@ export class FalqStore {
   #updateModel(id: string, change: (model: FalqThreadModel) => void): void {
     const model = this.#models.get(id);
     if (model === undefined) return;
-    const before = this.activity(id);
+    const before = this.#activity.get(id);
     change(model);
-    const after = this.activity(id);
+    const after = model.loaded ? model.activity() : this.#activity.get(id);
     if (
       after !== undefined &&
       (before?.turnId !== after.turnId ||
@@ -1632,6 +1670,7 @@ export class FalqStore {
       project,
       this.#projectFields[project.id],
       this.#projectIdentities.get(project.id),
+      this.#catalog.scratch_workspace_root,
     );
   }
 
@@ -1804,6 +1843,80 @@ export class FalqStore {
     this.#emitConfig();
   }
 
+  setHarnessCommands(harnessId: string, commands: ReadonlyArray<FalqHarnessCommand>): void {
+    const id = harnessId === "agy" ? "antigravity" : harnessId;
+    this.#catalog = {
+      ...this.#catalog,
+      harness_commands: {
+        ...this.#catalog.harness_commands,
+        [id]: commands,
+      },
+    };
+    this.#emitConfig();
+  }
+
+  mergeHarnessCommands(
+    byHarness: Readonly<Record<string, ReadonlyArray<FalqHarnessCommand>>>,
+  ): void {
+    const entries = Object.entries(byHarness);
+    if (entries.length === 0) return;
+    const next: Record<string, ReadonlyArray<FalqHarnessCommand>> = {
+      ...this.#catalog.harness_commands,
+    };
+    for (const [rawId, commands] of entries) {
+      const id = rawId === "agy" ? "antigravity" : rawId;
+      next[id] = commands;
+    }
+    this.#catalog = { ...this.#catalog, harness_commands: next };
+    this.#emitConfig();
+  }
+
+  setWorkspaceCatalog(cwd: string, catalog: FalqHarnessCatalog): void {
+    const targetCwd = (catalog.cwd || cwd).trim();
+    if (targetCwd === "") return;
+    const checkedAt = new Date(this.#now()).toISOString();
+    const globalCommands = catalog.commands ?? this.#catalog.commands;
+    const mergedHarnessCommands: Record<string, ReadonlyArray<FalqHarnessCommand>> = {
+      ...this.#catalog.harness_commands,
+      ...catalog.harness_commands,
+    };
+    for (const entry of catalog.harnesses) {
+      const id = entry.harness_id === "agy" ? "antigravity" : entry.harness_id;
+      if (entry.commands.length > 0) mergedHarnessCommands[id] = entry.commands;
+      let byCwd = this.#workspaceSnapshots.get(id);
+      if (byCwd === undefined) {
+        byCwd = new Map();
+        this.#workspaceSnapshots.set(id, byCwd);
+      }
+      byCwd.set(targetCwd, {
+        cwd: targetCwd,
+        checkedAt,
+        slashCommands: falqSlashCommands(id, globalCommands, mergedHarnessCommands),
+        skills:
+          entry.skills.length > 0
+            ? falqSkillsFromCommands(entry.skills)
+            : falqSkillsFromCommands(globalCommands),
+      });
+    }
+    if (catalog.harnesses.length === 0) {
+      for (const harness of this.#catalog.harnesses) {
+        let byCwd = this.#workspaceSnapshots.get(harness.id);
+        if (byCwd === undefined) {
+          byCwd = new Map();
+          this.#workspaceSnapshots.set(harness.id, byCwd);
+        }
+        byCwd.set(targetCwd, {
+          cwd: targetCwd,
+          checkedAt,
+          slashCommands: falqSlashCommands(harness.id, globalCommands, mergedHarnessCommands),
+          skills: falqSkillsFromCommands(globalCommands),
+        });
+      }
+    }
+    this.#catalog = { ...this.#catalog, harness_commands: mergedHarnessCommands };
+    this.#emitConfig();
+  }
+
   /** Where the server is reached; null until a connection says. */
   httpBaseUrl: string | null = null;
 
@@ -1818,9 +1931,14 @@ export class FalqStore {
   config(): ServerConfig {
     const { environmentName } = this.#settings;
     const named = typeof environmentName === "string" && environmentName.trim() !== "";
+    const workspaceSnapshots: Record<string, ReadonlyArray<ServerProviderWorkspaceSnapshot>> = {};
+    for (const [id, byCwd] of this.#workspaceSnapshots) {
+      if (byCwd.size > 0) workspaceSnapshots[id] = [...byCwd.values()];
+    }
     return falqServerConfig({
       descriptor: named ? { ...this.descriptor, label: environmentName.trim() } : this.descriptor,
       bootstrap: this.#catalog,
+      workspaceSnapshots,
       settings: this.#settings,
       editors: this.#editors(),
       cwd: this.projects()[0]?.cwd ?? "",

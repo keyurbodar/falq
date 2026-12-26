@@ -127,6 +127,53 @@ describe("Falq bootstrap mapping", () => {
     });
   });
 
+  it("maps harness_commands into antigravity and other harnesses and preserves real skill paths", () => {
+    const withAcp = falqServerConfig({
+      descriptor: falqDescriptor("http://falq.test", { status: "ok", engine: "blood", version: "1" }),
+      cwd: "/repo",
+      bootstrap: {
+        ...bootstrap,
+        harnesses: [
+          ...bootstrap.harnesses,
+          { id: "antigravity", driver: "acp", binary: "agy", installed: true, path: "/bin/agy" },
+        ],
+        commands: [
+          {
+            id: "skill:review",
+            description: "Reviews a change",
+            owner: "",
+            path: "/repo/.agents/skills/review/SKILL.md",
+            scope: "project",
+          },
+          { id: "deploy", description: "Ships it", owner: "" },
+        ],
+        harness_commands: {
+          antigravity: [
+            { name: "/goal", description: "Run an autonomous goal", input_hint: "goal text" },
+            { name: "plan", description: "Plan before coding" },
+          ],
+          claude: [{ name: "/review", description: "Review PR" }],
+        },
+      },
+    });
+    const agy = withAcp.providers.find((provider) => provider.instanceId === "antigravity");
+    const claude = withAcp.providers.find((provider) => provider.instanceId === "claude");
+    expect(agy?.slashCommands).toEqual([
+      { name: "goal", description: "Run an autonomous goal", input: { hint: "goal text" } },
+      { name: "plan", description: "Plan before coding" },
+    ]);
+    expect(claude?.slashCommands).toEqual([{ name: "review", description: "Review PR" }]);
+    expect(agy?.skills).toEqual([
+      {
+        name: "review",
+        path: "/repo/.agents/skills/review/SKILL.md",
+        scope: "project",
+        enabled: true,
+        description: "Reviews a change",
+      },
+    ]);
+  });
+
   it("offers the reasoning efforts a model takes, and forwards the one chosen", () => {
     const model = (slug: string) =>
       config.providers.flatMap(({ models }) => models).find((found) => found.slug === slug);
@@ -174,6 +221,38 @@ describe("Falq bootstrap mapping", () => {
     expect(
       falqProjectShell(project("p", { default_harness: "claude" })).defaultModelSelection,
     ).toEqual({ instanceId: "claude", model: "default" });
+  });
+
+  it("maps the scratch project to No project with the dashed square icon", () => {
+    expect(
+      falqProjectShell(project("scratch", { name: "Scratch", cwd: "/home/me/.falq/scratch" })),
+    ).toMatchObject({
+      title: "No project",
+      hasCustomTitle: false,
+      projectIcon: { kind: "lucide", name: "message-square-dashed", color: "gray" },
+    });
+    expect(
+      falqProjectShell(
+        project("p-scratch", { name: "Scratch", cwd: "/home/me/.falq/scratch/" }),
+        {},
+        null,
+        "/home/me/.falq/scratch",
+      ),
+    ).toMatchObject({
+      title: "No project",
+      hasCustomTitle: false,
+      projectIcon: { kind: "lucide", name: "message-square-dashed", color: "gray" },
+    });
+    expect(
+      falqProjectShell(
+        project("scratch", { name: "My Sandbox", cwd: "/home/me/.falq/scratch" }),
+        { projectIcon: { kind: "emoji", emoji: "🧪" } },
+      ),
+    ).toMatchObject({
+      title: "My Sandbox",
+      hasCustomTitle: true,
+      projectIcon: { kind: "emoji", emoji: "🧪" },
+    });
   });
 
   it("finds a thread's project by its folder", () => {

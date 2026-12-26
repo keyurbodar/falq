@@ -897,11 +897,49 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
     // ---- server ----
     [WS_METHODS.serverGetConfig]: () => Effect.sync(() => store.config()),
     [WS_METHODS.subscribeServerConfig]: () => listening((emit) => store.listenConfig(emit)),
-    [WS_METHODS.serverRefreshProviders]: (input) =>
-      (input.refreshModels === true || input.fresh === true
-        ? Effect.asVoid(refreshModels)
-        : Effect.void
-      ).pipe(Effect.map(() => ({ providers: store.config().providers }))),
+    [WS_METHODS.serverRefreshProviders]: Effect.fnUntraced(function* (input) {
+      if (input.refreshModels === true || input.fresh === true) {
+        yield* Effect.asVoid(refreshModels);
+      }
+      const cwd = input.cwd?.trim() ?? "";
+      const catalog = yield* client
+        .harnessCatalog({
+          ...(cwd !== "" ? { cwd } : {}),
+          ...(input.fresh === true ? { fresh: true } : {}),
+        })
+        .pipe(Effect.catch(() => Effect.succeed(null)));
+      if (catalog !== null) {
+        if (cwd !== "" || catalog.cwd !== "") {
+          store.setWorkspaceCatalog(cwd || catalog.cwd, catalog);
+        } else if (catalog.harness_commands !== undefined) {
+          store.mergeHarnessCommands(catalog.harness_commands);
+        }
+      } else {
+        const statuses = yield* client.harnessStatuses.pipe(
+          Effect.catch(() => Effect.succeed(null)),
+        );
+        if (statuses !== null) {
+          const byHarness: Record<
+            string,
+            NonNullable<(typeof statuses.harnesses)[number]["commands"]>
+          > = {};
+          for (const status of statuses.harnesses) {
+            if (status.commands !== undefined && status.commands.length > 0) {
+              byHarness[status.harness_id] = status.commands;
+            }
+          }
+          store.mergeHarnessCommands(byHarness);
+          if (cwd !== "") {
+            store.setWorkspaceCatalog(cwd, {
+              cwd,
+              harnesses: [],
+              harness_commands: byHarness,
+            });
+          }
+        }
+      }
+      return { providers: store.config().providers };
+    }),
 
     // ---- threads ----
     [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: (input) =>
@@ -1410,11 +1448,20 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
         // Without a folder the app wants the whole tree; with one, what is directly inside.
         ...(input.directoryPath === undefined ? { depth: 0 } : {}),
       });
-      const ignored = yield* ignoredPaths(input, project.id, folder);
-      const listed = new Map(
-        reply.entries.map(({ path, kind }) => [
+      const hasInlineIgnored = reply.entries.some((entry) => entry.ignored !== undefined);
+      const ignored = hasInlineIgnored
+        ? { paths: [] as ReadonlyArray<string>, truncated: false }
+        : yield* ignoredPaths(input, project.id, folder);
+      const listed = new Map<
+        string,
+        { readonly kind: "directory" | "file"; readonly ignored?: boolean }
+      >(
+        reply.entries.map(({ path, kind, ignored: entryIgnored }) => [
           path,
-          kind === "dir" ? ("directory" as const) : ("file" as const),
+          {
+            kind: kind === "dir" ? ("directory" as const) : ("file" as const),
+            ...(entryIgnored !== undefined ? { ignored: entryIgnored } : {}),
+          },
         ]),
       );
       for (const path of ignored.paths) {
@@ -1423,10 +1470,16 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
         // Of a folder that is ignored as a whole, one level shows only the folder.
         const slash = input.directoryPath === undefined ? -1 : inside.indexOf("/");
         const shown = slash === -1 ? path : path.slice(0, path.length - inside.length + slash);
-        if (!listed.has(shown)) listed.set(shown, slash === -1 ? "file" : "directory");
+        if (!listed.has(shown)) {
+          listed.set(shown, { kind: slash === -1 ? "file" : "directory", ignored: true });
+        }
       }
       return {
-        entries: [...listed].map(([path, kind]) => ({ path: fromBase(base, path), kind })),
+        entries: [...listed].map(([path, entry]) => ({
+          path: fromBase(base, path),
+          kind: entry.kind,
+          ...(entry.ignored !== undefined ? { ignored: entry.ignored } : {}),
+        })),
         truncated: reply.truncated || ignored.truncated,
       };
     }),
@@ -1434,42 +1487,71 @@ export function makeFalqMethods(context: FalqMethodContext): WsRpcProtocolClient
       const { project, folder, base } = yield* locate(input.cwd);
       const within = base === "" ? folder : { path: base, ...folder };
       const listed = input.query === "" || input.kind === "directory";
-      const found = listed
-        ? yield* client.workspaceEntries(project.id, { ...within, depth: 0 }).pipe(
-            Effect.map(({ entries, truncated }) => ({
-              truncated,
-              entries: entries.flatMap(({ path, kind }) =>
-                path.toLowerCase().includes(input.query.toLowerCase())
-                  ? [{ path, kind: kind === "dir" ? ("directory" as const) : ("file" as const) }]
-                  : [],
-              ),
-            })),
-          )
-        : yield* client
-            .workspaceSearch(project.id, { q: input.query, limit: SEARCH_ENTRY_LIMIT, ...folder })
-            .pipe(
-              Effect.map(({ results, truncated }) => ({
-                truncated,
-                entries: results.map(({ path }) => ({ path, kind: "file" as const })),
-              })),
-            );
-      const ignored = yield* ignoredPaths(input, project.id, folder);
+      const [found, ignored] = yield* Effect.all(
+        [
+          listed
+            ? client.workspaceEntries(project.id, { ...within, depth: 0 }).pipe(
+                Effect.map(({ entries, truncated }) => ({
+                  truncated,
+                  hasInlineIgnored: entries.some((entry) => entry.ignored !== undefined),
+                  entries: entries.flatMap(({ path, kind, ignored: entryIgnored }) =>
+                    path.toLowerCase().includes(input.query.toLowerCase())
+                      ? [
+                          {
+                            path,
+                            kind: kind === "dir" ? ("directory" as const) : ("file" as const),
+                            ...(entryIgnored !== undefined ? { ignored: entryIgnored } : {}),
+                          },
+                        ]
+                      : [],
+                  ),
+                })),
+              )
+            : client
+                .workspaceSearch(project.id, {
+                  q: input.query,
+                  limit: SEARCH_ENTRY_LIMIT,
+                  ...folder,
+                })
+                .pipe(
+                  Effect.map(({ results, truncated }) => ({
+                    truncated,
+                    hasInlineIgnored: false,
+                    entries: results.map(({ path }) => ({ path, kind: "file" as const })),
+                  })),
+                ),
+          ignoredPaths(input, project.id, folder),
+        ],
+        { concurrency: "unbounded" },
+      );
       const known = new Set(found.entries.map(({ path }) => path));
-      const all = [
-        ...found.entries,
-        ...ignored.paths
-          .filter(
-            (path) => !known.has(path) && path.toLowerCase().includes(input.query.toLowerCase()),
-          )
-          .map((path) => ({ path, kind: "file" as const })),
-      ];
-      const entries = all.flatMap((entry) =>
+      const all = found.hasInlineIgnored
+        ? found.entries
+        : [
+            ...found.entries,
+            ...ignored.paths
+              .filter(
+                (path) => !known.has(path) && path.toLowerCase().includes(input.query.toLowerCase()),
+              )
+              .map((path) => ({ path, kind: "file" as const, ignored: true as const })),
+          ];
+      const filtered = all.flatMap((entry) =>
         !isInBase(base, entry.path) ||
         (input.kind !== undefined && entry.kind !== input.kind) ||
         (input.imageOnly === true && !/\.(?:avif|gif|ico|jpe?g|png|svg|webp)$/i.test(entry.path))
           ? []
           : [{ ...entry, path: fromBase(base, entry.path) }],
       );
+      const entries =
+        input.query === ""
+          ? [...filtered].sort((left, right) => {
+              const leftDepth = left.path.split("/").length;
+              const rightDepth = right.path.split("/").length;
+              return leftDepth !== rightDepth
+                ? leftDepth - rightDepth
+                : left.path.localeCompare(right.path);
+            })
+          : filtered;
       return {
         entries: entries.slice(0, input.limit),
         truncated: found.truncated || ignored.truncated || entries.length > input.limit,

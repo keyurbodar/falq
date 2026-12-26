@@ -11,23 +11,60 @@ import { useEffect, useRef, useState } from "react";
 import { environmentCatalog } from "~/connection/catalog";
 
 import { appAtomRegistry } from "~/rpc/atomRegistry";
+import { fetchFalqWorkspaceEntriesBatch } from "~/state/falqClient";
 import { projectEnvironment } from "~/state/projects";
 
-export function useDirectoryEntries(environmentId: EnvironmentId, cwd: string) {
+function readCachedDirectoryEntries(
+  environmentId: EnvironmentId,
+  cwd: string,
+  directoryPath: string,
+): readonly ProjectEntry[] | null {
+  const atom = projectEnvironment.listEntries({ environmentId, input: { cwd, directoryPath } });
+  const result = appAtomRegistry
+    .getNodes()
+    .get(atom.initialValueTarget ?? atom)
+    ?.valueOption();
+  if (!result || Option.isNone(result) || result.value._tag !== "Success") return null;
+  const entries = result.value.value.entries as readonly ProjectEntry[];
+  return entries.filter(
+    (entry) => entry.path.slice(0, Math.max(0, entry.path.lastIndexOf("/"))) === directoryPath,
+  );
+}
+
+export function useDirectoryEntries(
+  environmentId: EnvironmentId,
+  cwd: string,
+  initialDirectories?: ReadonlyArray<string>,
+) {
   const m = useMessages();
-  const [directories, setDirectories] = useState(new Map<string, readonly ProjectEntry[]>());
+  const initialSeed = useRef<Map<string, readonly ProjectEntry[]> | null>(null);
+  if (initialSeed.current === null) {
+    const seeded = new Map<string, readonly ProjectEntry[]>();
+    const paths = ["", ...(initialDirectories ?? [])];
+    for (const dir of paths) {
+      const cached = readCachedDirectoryEntries(environmentId, cwd, dir);
+      if (cached !== null) seeded.set(dir, cached);
+    }
+    initialSeed.current = seeded;
+  }
+  const hasSeededRoot = initialSeed.current.has("");
+  const [directories, setDirectories] = useState(
+    () => new Map<string, readonly ProjectEntry[]>(initialSeed.current ?? undefined),
+  );
   const [errors, setErrors] = useState(new Map<string, string>());
-  const [pending, setPending] = useState(1);
-  const [loadingDirectories, setLoadingDirectories] = useState<ReadonlySet<string>>(
-    () => new Set([""]),
+  const [pending, setPending] = useState(hasSeededRoot ? 0 : 1);
+  const [loadingDirectories, setLoadingDirectories] = useState<ReadonlySet<string>>(() =>
+    hasSeededRoot ? new Set() : new Set([""]),
   );
   // Source of truth for `directories`, so a listing can purge folders it no longer holds.
-  const listings = useRef(new Map<string, readonly ProjectEntry[]>());
+  const listings = useRef(
+    new Map<string, readonly ProjectEntry[]>(initialSeed.current ?? undefined),
+  );
   const requests = useRef(new Map<string, Promise<void>>());
   const detachedRequests = useRef(new Map<string, Promise<void>>());
   const followUpRefreshes = useRef(new Map<string, Promise<void>>());
   const loaded = useRef(new Set<string>());
-  const requested = useRef(new Set<string>());
+  const requested = useRef(new Set<string>(initialSeed.current.keys()));
   // Listed folders a refresh has not read again yet. `revalidate` reads one once it is on screen.
   const stale = useRef(new Set<string>());
   const active = useRef(true);
@@ -185,11 +222,49 @@ export function useDirectoryEntries(environmentId: EnvironmentId, cwd: string) {
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- starts the root directory read on mount and marks the hook inactive so late reads are ignored
   useEffect(() => {
     active.current = true;
-    if (!requests.current.has("") && !loaded.current.has("")) void startRequest("", false);
+    const uncachedInitial = (initialDirectories ?? []).filter(
+      (dir) => dir !== "" && !listings.current.has(dir) && !requests.current.has(dir),
+    );
+    if (uncachedInitial.length > 0) {
+      const batchPaths = hasSeededRoot ? uncachedInitial : ["", ...uncachedInitial];
+      void fetchFalqWorkspaceEntriesBatch({ environmentId, cwd, paths: batchPaths }).then(
+        (batch) => {
+          if (!active.current || batch === null || batch.directories.length === 0) return;
+          const next = new Map(listings.current);
+          let changed = false;
+          for (const dir of batch.directories) {
+            const dirPath = dir.path;
+            const children: ProjectEntry[] = dir.entries
+              .filter(
+                (entry) =>
+                  entry.path.slice(0, Math.max(0, entry.path.lastIndexOf("/"))) === dirPath,
+              )
+              .map((entry) => ({
+                path: entry.path,
+                kind: entry.kind === "dir" ? "directory" : "file",
+                ...(entry.ignored !== undefined ? { ignored: entry.ignored } : {}),
+              }));
+            if (!next.has(dirPath)) {
+              next.set(dirPath, children);
+              requested.current.add(dirPath);
+              changed = true;
+            }
+          }
+          if (changed) {
+            listings.current = next;
+            setDirectories(next);
+          }
+        },
+      );
+    }
+    if (!requests.current.has("") && !loaded.current.has("")) {
+      if (hasSeededRoot) setPending((count) => count + 1);
+      void startRequest("", hasSeededRoot);
+    }
     return () => {
       active.current = false;
     };
-  }, [startRequest]);
+  }, [cwd, environmentId, hasSeededRoot, initialDirectories, startRequest]);
 
   // A folder read fails at once while its environment is unreachable; read it again once a new
   // session is up rather than leaving the error until someone retries by hand.

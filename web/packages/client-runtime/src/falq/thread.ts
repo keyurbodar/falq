@@ -1552,6 +1552,13 @@ export class FalqThreadModel {
   #hasMoreHistory = false;
   #historyCursor: string | null = null;
   readonly #worktreeSetupListeners = new Set<(state: FalqWorktreeSetupState) => void>();
+  #pendingDeltas: Array<
+    Extract<
+      FalqEvent,
+      { readonly event: "text_delta" | "thinking_delta" | "tool_output_delta" }
+    >
+  > = [];
+  #deltaFrame: number | null = null;
 
   constructor(options: FalqThreadModelOptions) {
     this.#options = options;
@@ -1572,7 +1579,16 @@ export class FalqThreadModel {
   }
 
   get turns(): ReadonlyArray<FalqTurnState> {
+    this.#flushPendingDeltas();
     return this.#turns;
+  }
+
+  dispose(): void {
+    if (this.#deltaFrame !== null && typeof globalThis.cancelAnimationFrame === "function") {
+      globalThis.cancelAnimationFrame(this.#deltaFrame);
+    }
+    this.#deltaFrame = null;
+    this.#pendingDeltas = [];
   }
 
   get observed(): boolean {
@@ -1626,12 +1642,14 @@ export class FalqThreadModel {
 
   /** Adds a listener, which first gets the whole thread. */
   listen(listener: FalqThreadListener): () => void {
+    this.#flushPendingDeltas();
     listener.emit(this.#snapshotItem());
     this.#listeners.add(listener);
     return () => void this.#listeners.delete(listener);
   }
 
   load(history: FalqThreadHistory): void {
+    this.dispose();
     batch(() => this.#load(history));
   }
 
@@ -1742,7 +1760,65 @@ export class FalqThreadModel {
 
   /** One live event of the thread's channel. */
   apply(event: FalqEvent): void {
-    batch(() => this.#apply(event));
+    if (
+      (event.event === "text_delta" ||
+        event.event === "thinking_delta" ||
+        event.event === "tool_output_delta") &&
+      typeof globalThis.requestAnimationFrame === "function" &&
+      this.#active !== undefined
+    ) {
+      this.#enqueueDelta(event);
+      return;
+    }
+    batch(() => {
+      this.#flushPendingDeltas();
+      this.#apply(event);
+    });
+  }
+
+  #enqueueDelta(
+    event: Extract<
+      FalqEvent,
+      { readonly event: "text_delta" | "thinking_delta" | "tool_output_delta" }
+    >,
+  ): void {
+    const last = this.#pendingDeltas.at(-1);
+    if (last !== undefined && last.event === event.event) {
+      if (event.event === "tool_output_delta" && last.event === "tool_output_delta") {
+        if (last.data.call_id === event.data.call_id) {
+          this.#pendingDeltas[this.#pendingDeltas.length - 1] = {
+            event: "tool_output_delta",
+            data: { ...last.data, chunk: last.data.chunk + event.data.chunk },
+          };
+        } else {
+          this.#pendingDeltas.push(event);
+        }
+      } else if (event.event !== "tool_output_delta" && last.event !== "tool_output_delta") {
+        this.#pendingDeltas[this.#pendingDeltas.length - 1] = {
+          event: event.event,
+          data: { ...last.data, text: last.data.text + event.data.text },
+        } as typeof event;
+      }
+    } else {
+      this.#pendingDeltas.push(event);
+    }
+    if (this.#deltaFrame === null) {
+      this.#deltaFrame = globalThis.requestAnimationFrame(() => {
+        this.#deltaFrame = null;
+        batch(() => this.#flushPendingDeltas());
+      });
+    }
+  }
+
+  #flushPendingDeltas(): void {
+    if (this.#deltaFrame !== null && typeof globalThis.cancelAnimationFrame === "function") {
+      globalThis.cancelAnimationFrame(this.#deltaFrame);
+      this.#deltaFrame = null;
+    }
+    if (this.#pendingDeltas.length === 0) return;
+    const pending = this.#pendingDeltas;
+    this.#pendingDeltas = [];
+    for (const event of pending) this.#apply(event);
   }
 
   #apply(event: FalqEvent): void {
@@ -2223,6 +2299,7 @@ export class FalqThreadModel {
   }
 
   projection(): OrchestrationV2ThreadProjection {
+    this.#flushPendingDeltas();
     const context = this.#context;
     const thread =
       this.#turns.length > 0 && context.thread.activeProviderThreadId === null

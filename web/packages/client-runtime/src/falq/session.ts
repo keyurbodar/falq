@@ -751,9 +751,27 @@ const connectFalq = Effect.fnUntraced(function* (
     }),
   );
 
-  const readHarnesses = client.harnesses.pipe(
-    Effect.map(({ harnesses }) => store.setHarnesses(harnesses)),
-    Effect.ignore,
+  const readHarnesses = Effect.all(
+    [
+      client.harnesses.pipe(
+        Effect.map(({ harnesses }) => store.setHarnesses(harnesses)),
+        Effect.ignore,
+      ),
+      client.harnessStatuses.pipe(
+        Effect.map((reply) => {
+          if (reply === null) return;
+          const byHarness: Record<string, NonNullable<(typeof reply.harnesses)[number]["commands"]>> = {};
+          for (const status of reply.harnesses) {
+            if (status.commands !== undefined && status.commands.length > 0) {
+              byHarness[status.harness_id] = status.commands;
+            }
+          }
+          store.mergeHarnessCommands(byHarness);
+        }),
+        Effect.ignore,
+      ),
+    ],
+    { concurrency: "unbounded" },
   );
   let reading = false;
   const appEvents: FalqChannelListener = {

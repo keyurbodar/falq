@@ -932,28 +932,47 @@ export class GhosttyTerminalSurface {
       const fontSize = terminalFontSize(options.font?.size);
       // Register Nerd Font face lazily (unicode-range gated) without blocking terminal mount.
       ensureTerminalSymbolsFont(mount.ownerDocument);
-      const fontFamily = await loadTerminalFontFamily(
-        host,
-        mount.ownerDocument.fonts,
-        options.font?.family,
-        fontSize,
-      );
-      const metrics = measureGhosttyCell(context, fontSize, fontFamily);
-      const grid = terminalGridSize(
+      const initialFontFamily = terminalFontFamily(host, options.font?.family);
+      const initialMetrics = measureGhosttyCell(context, fontSize, initialFontFamily);
+      const initialGrid = terminalGridSize(
         mount.clientWidth,
         mount.clientHeight,
-        metrics,
+        initialMetrics,
         CONTENT_PADDING,
       );
-      const core = await GhosttyTerminalCore.create(
-        grid.cols,
-        grid.rows,
-        metrics.width,
-        metrics.height,
-        options.theme,
-        options.onReply,
-        (event) => surface?.handleProgramEvent(event),
-      );
+      const [fontFamily, core] = await Promise.all([
+        loadTerminalFontFamily(
+          host,
+          mount.ownerDocument.fonts,
+          options.font?.family,
+          fontSize,
+        ),
+        GhosttyTerminalCore.create(
+          initialGrid.cols,
+          initialGrid.rows,
+          initialMetrics.width,
+          initialMetrics.height,
+          options.theme,
+          options.onReply,
+          (event) => surface?.handleProgramEvent(event),
+        ),
+      ]);
+      const metrics =
+        fontFamily === initialFontFamily
+          ? initialMetrics
+          : measureGhosttyCell(context, fontSize, fontFamily);
+      const grid =
+        metrics === initialMetrics
+          ? initialGrid
+          : terminalGridSize(mount.clientWidth, mount.clientHeight, metrics, CONTENT_PADDING);
+      if (
+        grid.cols !== initialGrid.cols ||
+        grid.rows !== initialGrid.rows ||
+        metrics.width !== initialMetrics.width ||
+        metrics.height !== initialMetrics.height
+      ) {
+        core.resize(grid.cols, grid.rows, metrics.width, metrics.height);
+      }
       surface = new GhosttyTerminalSurface(
         mount,
         canvas,

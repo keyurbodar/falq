@@ -333,14 +333,38 @@ export interface FalqCommand {
   readonly id: string;
   readonly description: string;
   readonly owner: string;
+  readonly path?: string;
+  readonly scope?: string;
 }
 
 export const parseFalqCommand: FalqParser<FalqCommand> = (raw) => {
   const o = obj(raw);
+  const path = str(o, "path");
+  const scope = str(o, "scope");
   return {
     id: reqStr(o, "id"),
     description: str(o, "description"),
     owner: str(o, "owner"),
+    ...(path !== "" ? { path } : {}),
+    ...(scope !== "" ? { scope } : {}),
+  };
+};
+
+export interface FalqHarnessCommand {
+  readonly name: string;
+  readonly description: string;
+  readonly input_hint?: string;
+}
+
+export const parseFalqHarnessCommand: FalqParser<FalqHarnessCommand> = (raw) => {
+  const o = obj(raw);
+  const name = str(o, "name") || str(o, "id");
+  if (name === "") fail();
+  const inputHint = str(o, "input_hint");
+  return {
+    name,
+    description: str(o, "description"),
+    ...(inputHint !== "" ? { input_hint: inputHint } : {}),
   };
 };
 
@@ -1413,6 +1437,7 @@ export interface FalqWorkspaceEntries {
     readonly name: string;
     readonly path: string;
     readonly kind: string;
+    readonly ignored?: boolean;
   }>;
   readonly truncated: boolean;
 }
@@ -1423,9 +1448,25 @@ export const parseFalqWorkspaceEntries: FalqParser<FalqWorkspaceEntries> = (raw)
     path: str(o, "path"),
     entries: arr(o, "entries", (item) => {
       const e = obj(item);
-      return { name: str(e, "name"), path: reqStr(e, "path"), kind: reqStr(e, "kind") };
+      return {
+        name: str(e, "name"),
+        path: reqStr(e, "path"),
+        kind: reqStr(e, "kind"),
+        ...(e.ignored !== undefined ? { ignored: flag(e, "ignored") } : {}),
+      };
     }),
     truncated: flag(o, "truncated"),
+  };
+};
+
+export interface FalqWorkspaceEntriesBatch {
+  readonly directories: ReadonlyArray<FalqWorkspaceEntries>;
+}
+
+export const parseFalqWorkspaceEntriesBatch: FalqParser<FalqWorkspaceEntriesBatch> = (raw) => {
+  const o = obj(raw);
+  return {
+    directories: arr(o, "directories", parseFalqWorkspaceEntries),
   };
 };
 
@@ -2536,6 +2577,7 @@ export interface FalqBootstrap {
   readonly models: ReadonlyArray<FalqModel>;
   readonly harnesses: ReadonlyArray<FalqHarness>;
   readonly commands: ReadonlyArray<FalqCommand>;
+  readonly harness_commands?: Readonly<Record<string, ReadonlyArray<FalqHarnessCommand>>>;
   /** The folder of threads that belong to no project; empty when the server has none. */
   readonly scratch_workspace_root: string;
   /** Where new and cloned projects go. */
@@ -2572,6 +2614,13 @@ export const parseFalqBootstrap: FalqParser<FalqBootstrap> = (raw) => {
     models: arr(o, "models", parseFalqModel),
     harnesses: arr(o, "harnesses", parseFalqHarness),
     commands: arr(o, "commands", parseFalqCommand),
+    ...(o.harness_commands !== undefined
+      ? {
+          harness_commands: rec(o, "harness_commands", (list) =>
+            Array.isArray(list) ? list.map(parseFalqHarnessCommand) : fail(),
+          ),
+        }
+      : {}),
     scratch_workspace_root: str(o, "scratch_workspace_root"),
     projects_dir: str(o, "projects_dir"),
     environment_id: str(o, "environment_id"),
@@ -2611,6 +2660,7 @@ export interface FalqHarnessStatuses {
     readonly error: string;
     readonly probed_at_ms: number;
     readonly version: string;
+    readonly commands?: ReadonlyArray<FalqHarnessCommand>;
   }>;
 }
 
@@ -2623,9 +2673,46 @@ export const parseFalqHarnessStatuses: FalqParser<FalqHarnessStatuses> = (raw) =
       error: str(h, "error"),
       probed_at_ms: num(h, "probed_at_ms"),
       version: str(h, "version"),
+      ...(h.commands !== undefined ? { commands: arr(h, "commands", parseFalqHarnessCommand) } : {}),
     };
   }),
 });
+
+export interface FalqHarnessCatalogEntry {
+  readonly harness_id: string;
+  readonly commands: ReadonlyArray<FalqHarnessCommand>;
+  readonly skills: ReadonlyArray<FalqCommand>;
+}
+
+export interface FalqHarnessCatalog {
+  readonly cwd: string;
+  readonly harnesses: ReadonlyArray<FalqHarnessCatalogEntry>;
+  readonly commands?: ReadonlyArray<FalqCommand>;
+  readonly harness_commands?: Readonly<Record<string, ReadonlyArray<FalqHarnessCommand>>>;
+}
+
+export const parseFalqHarnessCatalog: FalqParser<FalqHarnessCatalog> = (raw) => {
+  const o = obj(raw);
+  return {
+    cwd: str(o, "cwd"),
+    harnesses: arr(o, "harnesses", (item) => {
+      const h = obj(item);
+      return {
+        harness_id: str(h, "harness_id") || reqStr(h, "id"),
+        commands: arr(h, "commands", parseFalqHarnessCommand),
+        skills: arr(h, "skills", parseFalqCommand),
+      };
+    }),
+    ...(o.commands !== undefined ? { commands: arr(o, "commands", parseFalqCommand) } : {}),
+    ...(o.harness_commands !== undefined
+      ? {
+          harness_commands: rec(o, "harness_commands", (list) =>
+            Array.isArray(list) ? list.map(parseFalqHarnessCommand) : fail(),
+          ),
+        }
+      : {}),
+  };
+};
 
 /** Conversations an agent keeps itself, which a thread can take over. */
 export interface FalqHarnessSessions {
@@ -3121,7 +3208,11 @@ const eventParsers = {
   routine_fired: (raw: unknown) => ({ routine_id: reqStr(obj(raw), "routine_id") }),
   harness_updated: (raw: unknown) => {
     const o = obj(raw);
-    return { harness_id: reqStr(o, "harness_id"), ok: flag(o, "ok") };
+    return {
+      harness_id: reqStr(o, "harness_id"),
+      ok: flag(o, "ok"),
+      ...(o.commands !== undefined ? { commands: arr(o, "commands", parseFalqHarnessCommand) } : {}),
+    };
   },
   terminal_updated: (raw: unknown) => {
     const o = obj(raw);

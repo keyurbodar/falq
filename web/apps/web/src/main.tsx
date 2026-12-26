@@ -11,6 +11,7 @@ import { AppRoot } from "./AppRoot";
 import { isElectron } from "./env";
 import { isLocaleReady, whenLocaleReady } from "./i18n/runtime";
 import { chunkLoadState } from "./lib/chunkReloadGuard";
+import { scheduleFalqComputeWarmup } from "./lib/falqCompute";
 import { registerFalqComputeLoaders } from "./lib/falqComputeLoader";
 import { whenInitialExtensionSyncSettled } from "./plugins/hostShell";
 
@@ -18,6 +19,7 @@ const stopTrackingKeyboardLayout = trackKeyboardLayout();
 import.meta.hot?.dispose(stopTrackingKeyboardLayout);
 
 registerFalqComputeLoaders();
+scheduleFalqComputeWarmup(1500);
 
 const router = startAppServices();
 

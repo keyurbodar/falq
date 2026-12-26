@@ -38,6 +38,7 @@ import {
   workEntrySignalsSevereFailure,
   workLogEntryIsToolLike,
 } from "../../session-logic";
+import { useReasoningText } from "../../state/entities";
 import ChatMarkdown from "../ChatMarkdown";
 import { ToolCardOutlet } from "~/plugins/chatOutlets";
 import { ChatMarkdownAssetImage } from "./ChatMarkdownMedia";
@@ -305,7 +306,12 @@ function ReasoningTraceEntry({
   );
   const fetchedItem = detail.data?.item;
   const fetchedReasoning = fetchedItem?.type === "reasoning" ? fetchedItem : null;
-  const text = fetchedReasoning !== null ? fetchedReasoning.text : (entry.detail ?? "");
+  const liveReasoningText = useReasoningText(
+    isStreaming ? ctx.threadRef : null,
+    projected?.item.id ?? entry.id,
+  );
+  const text =
+    fetchedReasoning !== null ? fetchedReasoning.text : (liveReasoningText ?? entry.detail ?? "");
   const pending = fetches && fetchedReasoning === null && detail.isPending;
   const unavailable = fetches && fetchedReasoning === null && detail.data?.item === null;
   const error = fetches && fetchedReasoning === null && !unavailable ? detail.error : null;

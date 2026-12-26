@@ -153,7 +153,7 @@ test "POST/DELETE /api/v1/auth/session issues HttpOnly SameSite=Strict cookie ac
             assert bad_cookie.status == 401u16
 
             // DELETE revokes session and clears cookie.
-            let logout = srv.call(http.TestReq.delete("/api/v1/auth/session").header("Cookie", "falq_session=${token}"))
+            let logout = srv.call(http.TestReq.delete("/api/v1/auth/session").header("Cookie", "falq_session=${token}").header("Sec-Fetch-Site", "same-origin"))
             assert logout.status == 200u16
             assert (logout.header("Set-Cookie") ?? "").contains("Max-Age=0")
             // Revoked cookie is now rejected.

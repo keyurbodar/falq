@@ -154,7 +154,7 @@ pub fn run_external_turn(
                 .Ok(res) => {
                     // The session of a turn that is to know nothing is no place for the thread to go on.
                     if !t.fresh_context && !res.provider_session_id.is_empty() {
-                        remember_provider_session(db_ref, t.thread_id, t.harness, res.provider_session_id)
+                        remember_turn_session(db_ref, t, res.provider_session_id)
                     }
                     return agent.TurnOutcome { text: res.text.clone(), steps: 1u64, usage: res.usage, messages: [] }
                 }
@@ -162,7 +162,7 @@ pub fn run_external_turn(
             }
             let what = agent.classify_harness_error(e.message, "")
             // Even when it is too late for this turn, the next one must not meet the same dead session.
-            if what.reset_session && !t.fresh_context { remember_provider_session(db_ref, t.thread_id, t.harness, "") }
+            if what.reset_session && !t.fresh_context { remember_turn_session(db_ref, t, "") }
             let is_final = e.status == agent.TURN_CANCELLED_STATUS || e.status == 504u64 || was_seen(seen) || stop_requested()
             if is_final || !what.retryable { fail e }
             if what.reset_session {
@@ -283,6 +283,16 @@ priv fn require_remote_harness(t: ExternalTurn, h: Option<store.HarnessConfig>) 
     }
 }
 
+/// [[remember_provider_session]] for what turn `t` ran on, unless it was cancelled or deleted meanwhile: the thread may
+/// have been rewound to before that session.
+priv fn remember_turn_session(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>, t: ExternalTurn, session_id: str) needs { std.sys.Fs, std.sys.Clock } {
+    std.sync.Shared.with_mutex<store.Store, ()>(db_ref) { mut s =>
+        // A caller without a turn has none that could be gone.
+        if !t.turn_id.is_empty() && !((s.get_durable_turn(t.turn_id) ?? .None) is .Some(row) && row.phase != "cancelled") { return }
+        store_provider_session(mut s, t.thread_id, t.harness, session_id, false)
+    }
+}
+
 /// Stores the session of a harness on the thread, and the harness too when the thread has none or `is_choice` says that it
 /// is to go on there: one turn on another harness does not move the thread. If the write fails the finished turn still
 /// stands, and the next one starts a fresh provider session.
@@ -293,17 +303,12 @@ priv fn remember_provider_session(
     session_id: str,
     is_choice: bool = false,
 ) needs { std.sys.Fs, std.sys.Clock } {
-    std.sync.Shared.with_mutex<store.Store, ()>(db_ref, { mut s =>
-        try {
-            if s.get_thread(thread_id)? is .Some(row) {
-                if is_choice || row.harness.is_empty() { row.harness = harness.clone() }
-                row.provider_session_ids_json = agent.set_provider_session(row.provider_session_ids_json, harness, session_id)
-                s.upsert_thread(row)?
-            }
-        } catch {
-            err => {
-                let _ = err
-            }
-        }
-    })
+    std.sync.Shared.with_mutex<store.Store, ()>(db_ref) { mut s => store_provider_session(mut s, thread_id, harness, session_id, is_choice) }
+}
+
+priv fn store_provider_session(mut s: store.Store, thread_id: str, harness: str, session_id: str, is_choice: bool) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(row) = s.get_thread(thread_id) ?? .None else { return }
+    if is_choice || row.harness.is_empty() { row.harness = harness.clone() }
+    row.provider_session_ids_json = agent.set_provider_session(row.provider_session_ids_json, harness, session_id)
+    let _ = (try s.upsert_thread(row)).is_ok()
 }

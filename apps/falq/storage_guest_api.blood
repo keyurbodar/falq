@@ -506,7 +506,8 @@ priv fn rewind_thread_conversation(fx: FalqRuntime, thread_id: str, body: Rewind
     if keep_id.is_empty() {
         fail answered(400u16, "invalid_turn_id", "keep_through_turn_id must not be empty")
     }
-    if fx.turns.active_turn(thread_id) is .Some(_) {
+    // Also one that is being cancelled: until it is gone it still writes to the thread.
+    if fx.turns.running_turn(thread_id) is .Some(_) {
         fail answered(409u16, "thread_busy", "thread '${thread_id}' is still running")
     }
     let rewound = std.sync.Shared.with_mutex<store.Store, Result<(store.RewindOutcome, Option<store.ThreadRow>), bsqlite.Error>>(fx.db) { mut s =>

@@ -793,7 +793,7 @@ priv fn run_falq(
                 FalqWebApiLive(shared, hub, terms, cell), FalqScmApiLive(shared, hub, terms, cell),
                 FalqOAuthLogins(cell, settings.vault_key, mcp_path, env_snap, public_url, oauth_cfg),
                 FalqServeWorker(cell, ext_host, settings.access_key, settings.jwt_secret),
-                FinishedWorkerReplies(cors.allowed, settings.config.server.domain),
+                FinishedWorkerReplies(cors.allowed, settings.config.server.domain, limiter.trusts_proxy),
             } {
                 if ask is .Some(a) {
                     srv.close()

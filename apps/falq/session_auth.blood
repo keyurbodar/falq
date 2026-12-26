@@ -106,6 +106,24 @@ fn SessionVerifier.revoke(v: SessionVerifier, token: str) -> bool needs { std.sy
     ok
 }
 
+/// Whether `req` may act on its session cookie, which a browser sends along whoever has it ask: `SameSite=Strict` does not
+/// keep out a page on another port of this host. So only this server's own pages may, never those that `FALQ_CORS_ORIGIN`
+/// names. A request that changes something, or opens a socket, must say where it comes from.
+priv fn may_use_cookie(req: http.Request, limiter: ClientLimiter) -> bool {
+    let origin = req.header("Origin")
+    if origin is .Some(from) && !is_own_origin(req, from, limiter.server_domain, limiter.trusts_proxy) { return false }
+    let site = (req.header("Sec-Fetch-Site") ?? "").trim().lower()
+    let only_reads = (req.method() == .Get || req.method() == .Head) && !has_token(req.header("Upgrade"), "websocket")
+    // `none` is a person who typed the address, which only ever reads.
+    site == "same-origin" || (site.is_empty() && (only_reads || origin is .Some(_))) || (site == "none" && only_reads)
+}
+
+/// The session cookie of `req` when it is good and may be used; see [[may_use_cookie]].
+priv fn admitted_cookie(req: http.Request, limiter: ClientLimiter, sessions: SessionVerifier, now_ms: i64) -> Option<str> needs { std.sys.Fs } {
+    let .Some(cookie) = request_cookie(req, SESSION_COOKIE_NAME) else { return .None }
+    if may_use_cookie(req, limiter) && sessions.is_valid(cookie, now_ms) { .Some(cookie) } else { .None }
+}
+
 /// Remaining lifetime in seconds a bearer token may grant to a new browser session, capped at [[SESSION_TTL_SECS]].
 priv fn token_session_ttl_secs(token: str, access_key: str, jwt_secret: str, now_sec: i64) -> Option<i64> {
     if token.is_empty() { return .None }

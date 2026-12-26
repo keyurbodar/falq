@@ -39,7 +39,7 @@ pub shareable service FalqApi {
     fn list_threads(include_children: Option<bool>) -> ThreadsReply
 
     @http.post(path: "/api/v1/threads", body_plan: .Worker)
-    fn upsert_thread(body: store.ThreadRow) -> OkReply
+    fn upsert_thread(body: store.ThreadRow) -> CreateThreadReply
 
     @http.get(path: "/api/v1/threads/{id}", body_plan: .Worker)
     fn get_thread(id: str) -> ThreadDetailReply
@@ -335,6 +335,10 @@ pub shareable service FalqOpsApi {
     @http.get(path: "/api/v1/docs", body_plan: .Worker)
     fn list_documents() -> DocumentsReply
 
+    /// The documents with every word of `q` in their title or text, last updated first; without `q` the newest.
+    @http.get(path: "/api/v1/documents/search", body_plan: .Worker)
+    fn search_documents(q: Option<str>, limit: Option<i64>) -> DocumentsReply fails { http.Answered }
+
     @http.post(path: "/api/v1/docs", body_plan: .Worker)
     fn upsert_document(body: store.DocumentRow) -> DocumentReply
 
@@ -451,7 +455,7 @@ pub layer FalqApiLive(
         ThreadsReply { threads: out }
     }
 
-    fn upsert_thread(body: store.ThreadRow) -> OkReply {
+    fn upsert_thread(body: store.ThreadRow) -> CreateThreadReply {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
         let clean_cwd = if !body.cwd.is_empty() && (body.machine_id.is_empty() || body.machine_id == "local") {
@@ -462,15 +466,16 @@ pub layer FalqApiLive(
         let normalized = store.ThreadRow { cwd: clean_cwd, ..body.clone() }
         let own_dir = match claim_scratch_dir(fx, normalized) {
             .Ok(dir) => dir
-            .Err(why) => return OkReply { ok: false, error: why }
+            .Err(why) => return CreateThreadReply { ok: false, error: why }
         }
         let asked = if own_dir.is_empty() { normalized } else { store.ThreadRow { cwd: own_dir.clone(), ..normalized } }
         // Published before the store is free again, so events come in the order of the writes.
-        ok_reply(std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db_ref) { mut s =>
-            let done = try save_thread_in(mut s, asked, own_dir)
-            if done.is_ok() && (s.get_thread(body.id) ?? .None) is .Some(row) { publish_whole_thread(hub, mut s, row) }
-            done
-        })
+        std.sync.Shared.with_mutex<store.Store, CreateThreadReply>(db_ref) { mut s =>
+            if (try save_thread_in(mut s, asked, own_dir)) is .Err(e) { return CreateThreadReply { ok: false, error: std.text.show(e) } }
+            let stored = s.get_thread(body.id) ?? .None
+            if stored is .Some(row) { publish_whole_thread(hub, mut s, row) }
+            CreateThreadReply { ok: true, thread: stored }
+        }
     }
 
     fn get_thread(id: str) -> ThreadDetailReply {
@@ -1220,6 +1225,20 @@ pub layer FalqOpsApiLive(
         match draw_mermaid_cached(drawn, body.diagram, dark) {
             .Ok(reply) => reply
             .Err(e) => fail if e.is_unsupported { answered(422u16, "unsupported_diagram", e.message) } else { answered(400u16, "invalid_diagram", e.message) }
+        }
+    }
+
+    fn search_documents(q: Option<str>, limit: Option<i64>) -> DocumentsReply fails { http.Answered } {
+        let fx = FalqRuntime.from_cell(cell)
+        defer FalqRuntime.close(move fx)
+        let query = q ?? ""
+        if fx.readers is .Some(rp) && (try rp.search_documents(query, limit ?? 20i64)) is .Ok(rows) {
+            return DocumentsReply { documents: rows }
+        }
+        let read = std.sync.Shared.with_mutex<store.Store, Result<Vec<store.DocumentRow>, bsqlite.Error>>(db_ref) { mut s => try s.search_documents(query, limit ?? 20i64) }
+        match read {
+            .Ok(rows) => DocumentsReply { documents: rows }
+            .Err(e) => fail store_failed(e)
         }
     }
 

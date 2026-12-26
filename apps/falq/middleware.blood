@@ -8,11 +8,6 @@ priv const ROUTE_APP_STREAM: u32 = 9903u32
 priv const ROUTE_WS: u32 = 9904u32
 priv const ROUTE_PROMETHEUS: u32 = 9907u32
 
-/// Subprotocol the server speaks on `/ws`.
-pub const WS_PROTOCOL: str = "falq.v1"
-/// Browsers cannot set headers on a WebSocket, so they offer their token as a second subprotocol.
-priv const WS_BEARER_PROTOCOL: str = "falq.bearer."
-
 /// What the server takes of a request, chunked or not, before it reads the body. Only the routes that name a larger
 /// `max_body` themselves, which are the uploads, take more.
 priv const HTTP_LIMITS: http.Config = http.Config { max_body: 1_048_576u64 }
@@ -135,6 +130,8 @@ pub struct ClientLimiter {
     pub cors_origins: Vec<str> = []
     /// The public host name of the server, whose pages are its own; empty when it has none.
     pub server_domain: str = ""
+    /// Whether whoever connects is one of `proxies`, so that its `X-Forwarded-Host` is believed.
+    pub trusts_proxy: bool = false
 }
 
 pub fn ClientLimiter.new(per_second: u64, burst: u64, trusted_proxies: str = "", cors_origins: Vec<str> = [], server_domain: str = "") -> ClientLimiter fails { std.sys.IoError } {
@@ -142,16 +139,22 @@ pub fn ClientLimiter.new(per_second: u64, burst: u64, trusted_proxies: str = "",
         .Ok(made) => move made
         .Err(_) => fail std.sys.IoError { kind: .Invalid, path: "rate limit" }
     }
+    let proxies = TrustedProxies.parse(trusted_proxies)
+    let trusts_proxy = proxies.contains(PEER)
     ClientLimiter {
         rate: std.sync.Shared.new<ratelimit.ShardedKeyedLimiter<str>>(move rate),
-        proxies: std.sync.Shared.new<TrustedProxies>(TrustedProxies.parse(trusted_proxies)),
+        proxies: std.sync.Shared.new<TrustedProxies>(move proxies),
         cors_origins: cors_origins.clone(),
         server_domain: server_domain.clone(),
+        trusts_proxy: trusts_proxy,
     }
 }
 
 /// See [[readable_origins]].
-priv fn ClientLimiter.readable(l: ClientLimiter, req: http.Request) -> Vec<str> { readable_origins(req, l.cors_origins, l.server_domain) }
+priv fn ClientLimiter.readable(l: ClientLimiter, req: http.Request) -> Vec<str> { readable_origins(req, l.cors_origins, l.server_domain, l.trusts_proxy) }
+
+/// Whether a page may not open a WebSocket here. `allowed` are the other origins that may; see [[is_cross_origin]].
+priv fn refuses_page(l: ClientLimiter, req: http.Request, allowed: Vec<str>) -> bool { is_cross_origin(req, allowed, l.server_domain, l.trusts_proxy) }
 
 pub fn ClientLimiter.close(move l: ClientLimiter) {
     let ClientLimiter { rate, proxies, .. } = move l
@@ -220,15 +223,6 @@ pub fn within_rate(limiter: ClientLimiter, m: FalqMetrics, client: str) -> bool 
     allowed
 }
 
-/// Comma-separated subprotocols offered by a WebSocket client.
-priv fn offered_protocols(req: http.Request) -> Vec<str> {
-    let out: Vec<str> = []
-    for p in std.text.split(req.header("Sec-WebSocket-Protocol") ?? "", ",") {
-        out.push(p.trim().clone())
-    }
-    out
-}
-
 pub fn request_token(req: http.Request) -> str {
     if req.header("Authorization") is .Some(auth) && auth.starts_with("Bearer ") {
         return auth[7..auth.len()].clone()
@@ -276,32 +270,31 @@ priv fn is_origin_of(origin: str, host: str) -> bool {
     !host.is_empty() && (origin == "https://${host}" || origin == "http://${host}")
 }
 
-/// The host a reverse proxy was asked for, which is the first of `X-Forwarded-Host`. No page of another site can claim one:
-/// browsers send none on a WebSocket, and ask first before they let a script add a header that [[cors_config]] does not
-/// name.
+/// The host a reverse proxy was asked for, which is the first of `X-Forwarded-Host`. Anyone can write one, so it counts only
+/// when it comes from a trusted proxy.
 priv fn forwarded_host(req: http.Request) -> str {
     let raw = req.header("X-Forwarded-Host") ?? return ""
     std.text.split(raw, ",")[0].trim().clone()
 }
 
-/// Whether `origin` is this server itself, by the name the request came to, by `server_domain`, or by the name its reverse
-/// proxy was asked for.
-priv fn is_own_origin(req: http.Request, origin: str, server_domain: str) -> bool {
-    is_origin_of(origin, req.header("Host") ?? "") || is_origin_of(origin, server_domain) || is_origin_of(origin, forwarded_host(req))
+/// Whether `origin` is this server itself, port included: by the name the request came to, by `server_domain`, or, when
+/// `trusts_proxy`, by the name its reverse proxy was asked for.
+priv fn is_own_origin(req: http.Request, origin: str, server_domain: str, trusts_proxy: bool) -> bool {
+    is_origin_of(origin, req.header("Host") ?? "") || is_origin_of(origin, server_domain) || (trusts_proxy && is_origin_of(origin, forwarded_host(req)))
 }
 
 /// Whether a page from another site is asking. Browsers let any page open a WebSocket to localhost, and send
 /// its origin along; clients that are not browsers send none. Every WebSocket route refuses these, whatever
 /// credentials they carry. A page from one of `allowed`, or of this server under any of its names, is not from another site.
-pub fn is_cross_origin(req: http.Request, allowed: Vec<str> = [], server_domain: str = "") -> bool {
+pub fn is_cross_origin(req: http.Request, allowed: Vec<str> = [], server_domain: str = "", trusts_proxy: bool = false) -> bool {
     let origin = req.header("Origin") ?? return false
-    !allowed.contains(origin) && !is_own_origin(req, origin, server_domain)
+    !allowed.contains(origin) && !is_own_origin(req, origin, server_domain, trusts_proxy)
 }
 
 /// The origins whose pages may read the reply to `req`: the `allowed` ones, and its own when that is this server.
-priv fn readable_origins(req: http.Request, allowed: Vec<str>, server_domain: str) -> Vec<str> {
+priv fn readable_origins(req: http.Request, allowed: Vec<str>, server_domain: str, trusts_proxy: bool) -> Vec<str> {
     let out = allowed.clone()
-    if req.header("Origin") is .Some(origin) && !out.contains(origin) && is_own_origin(req, origin, server_domain) { out.push(origin) }
+    if req.header("Origin") is .Some(origin) && !out.contains(origin) && is_own_origin(req, origin, server_domain, trusts_proxy) { out.push(origin) }
     out
 }
 
@@ -425,10 +418,10 @@ priv fn finish_outcome(req: http.Request, move out: http.Outcome, origins: Vec<s
 }
 
 /// [[finish_reply]] for the replies of workers, which go straight to the socket and pass no exchange.
-pub layer FinishedWorkerReplies(cors_origins: Vec<str>, server_domain: str): http.WorkerHandler needs { http.WorkerHandler } {
+pub layer FinishedWorkerReplies(cors_origins: Vec<str>, server_domain: str, trusts_proxy: bool): http.WorkerHandler needs { http.WorkerHandler } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         let out = http.WorkerHandler.handle(meta, mut req, body)
-        finish_outcome(req, move out, readable_origins(req, cors_origins, server_domain))
+        finish_outcome(req, move out, readable_origins(req, cors_origins, server_domain, trusts_proxy))
     }
 }
 
@@ -467,46 +460,6 @@ priv fn is_guest_share_call(req: http.Request) -> bool {
     false
 }
 
-priv fn has_token(value: Option<str>, want: str) -> bool {
-    for part in std.text.split(value ?? "", ",") {
-        if std.text.eq_ignore_ascii_case(part.trim(), want) {
-            return true
-        }
-    }
-    false
-}
-
-priv fn ws_upgrade(req: http.Request) -> http.Outcome {
-    if !has_token(req.header("Upgrade"), "websocket") || !has_token(req.header("Connection"), "upgrade") {
-        return .Reply(http.Response.error_json(426u16, "upgrade_required", "expected a websocket upgrade").with_header("Upgrade", "websocket"))
-    }
-    if (req.header("Sec-WebSocket-Version") ?? "").trim() != "13" {
-        return .Reply(http.Response.error_json(426u16, "unsupported_version", "websocket version 13 is required").with_header("Sec-WebSocket-Version", "13"))
-    }
-    let accept = http.websocket_accept_key((req.header("Sec-WebSocket-Key") ?? "").trim())
-    if accept.is_empty() {
-        return .Reply(http.Response.error_json(400u16, "bad_request", "invalid Sec-WebSocket-Key"))
-    }
-    let speaks_ours = false
-    for p in offered_protocols(req) {
-        if p == WS_PROTOCOL {
-            speaks_ours = true
-        }
-    }
-    try {
-        let head = http.ResponseHead.new(101u16)
-            .with_header("Upgrade", "websocket")?
-            .with_header("Connection", "Upgrade")?
-            .with_header("Sec-WebSocket-Accept", accept)?
-        if speaks_ours {
-            head = head.with_header("Sec-WebSocket-Protocol", WS_PROTOCOL)?
-        }
-        .Upgrade { head: head }
-    } catch {
-        err => .Reply(http.Response.error_json(500u16, "internal", std.text.show(err)))
-    }
-}
-
 /// Counts a request that carries no credentials and spends the limit of its address; the refusal when that is used up.
 pub fn admit_anonymous(req: http.Request, limiter: ClientLimiter, m: FalqMetrics) -> Option<http.Response> needs { std.sys.Clock } {
     m.requests.inc()
@@ -530,10 +483,8 @@ priv fn admit(
     m.requests.inc()
     let wall_ns = std.sys.Clock.wall().ns
     let auth = limiter.verify(req, request_token(req), access_key, jwt_secret, wall_ns / 1000000000i64)
-    if !auth.authorized && request_cookie(req, SESSION_COOKIE_NAME) is .Some(cookie) && sessions.is_valid(cookie, wall_ns / 1000000i64) {
-        if req.method() == .Get || req.method() == .Head || !is_cross_origin(req, limiter.cors_origins, limiter.server_domain) {
-            auth = VerifiedAuth { token: cookie, client_key: limiter.address_key(req, true), authorized: true }
-        }
+    if !auth.authorized && admitted_cookie(req, limiter, sessions, wall_ns / 1000000i64) is .Some(cookie) {
+        auth = VerifiedAuth { token: cookie, client_key: limiter.address_key(req, true), authorized: true }
     }
     if !within_rate(limiter, m, auth.client_key) {
         return .Err(http.Response.error_json(429u16, "rate_limited", "too many requests"))
@@ -630,14 +581,16 @@ pub layer FalqExchange(
             ROUTE_PROMETHEUS => .Reply(http.Response.text(200u16, m.registry.export_prometheus()).with_content_type(metrics.CONTENT_TYPE_PROMETHEUS))
             ROUTE_WS => match admit(req, access_key, jwt_secret, limiter, m, sessions) {
                 .Err(res) => .Reply(res)
-                .Ok(auth) => if is_cross_origin(req, limiter.cors_origins, limiter.server_domain) {
+                .Ok(auth) => if refuses_page(limiter, req, limiter.cors_origins) {
                     .Reply(cross_origin_refusal())
                 } else {
-                    let outcome = ws_upgrade(req)
-                    if outcome is .Upgrade { .. } {
-                        WsAcceptor.note_client(std.text.show(meta.conn_id), auth.client_key, auth.jwt_exp)
+                    match ws_upgrade_head(req, if offered_protocols(req).contains(WS_PROTOCOL) { WS_PROTOCOL } else { "" }) {
+                        .Err(refusal) => .Reply(refusal)
+                        .Ok(head) => {
+                            WsAcceptor.note_client(std.text.show(meta.conn_id), auth.client_key, auth.jwt_exp)
+                            .Upgrade { head: head }
+                        }
                     }
-                    outcome
                 }
             }
             _ => http.Exchange.handle(meta, mut req, body)

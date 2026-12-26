@@ -1,0 +1,211 @@
+/// The server side of RFC 6455 without sockets or clocks: the handshake, and frames put together into messages. `/ws`
+/// takes text only ([[WsSession]]); terminals and node tunnels take both kinds ([[WsAssembler]]).
+namespace falq
+
+/// Subprotocol the server speaks on `/ws`.
+pub const WS_PROTOCOL: str = "falq.v1"
+/// Browsers cannot set headers on a WebSocket, so they offer their token as a second subprotocol.
+priv const WS_BEARER_PROTOCOL: str = "falq.bearer."
+/// Largest message accepted on `/ws`, across all its fragments.
+pub const WS_MAX_MESSAGE: u64 = 1_048_576u64
+/// The same for terminals and node tunnels.
+pub const WS_MAX_MESSAGE_BYTES: u64 = 4_194_304u64
+
+// ---- handshake ----
+
+/// Comma-separated subprotocols offered by a WebSocket client.
+priv fn offered_protocols(req: http.Request) -> Vec<str> {
+    [p.trim().clone() for p in std.text.split(req.header("Sec-WebSocket-Protocol") ?? "", ",")]
+}
+
+priv fn has_token(value: Option<str>, want: str) -> bool {
+    std.text.split(value ?? "", ",").any({ part => std.text.eq_ignore_ascii_case(part.trim(), want) })
+}
+
+/// The `101` head for an upgrade request, or the refusal to send instead. `protocol` is the subprotocol selected from the
+/// client's offers, "" for none. Who may connect, and from which page, is for the caller to check; see [[is_cross_origin]].
+pub fn ws_upgrade_head(req: http.Request, protocol: str = "") -> Result<http.ResponseHead, http.Response> {
+    if !has_token(req.header("Upgrade"), "websocket") || !has_token(req.header("Connection"), "upgrade") {
+        return .Err(http.Response.error_json(426u16, "upgrade_required", "expected a websocket upgrade").with_header("Upgrade", "websocket"))
+    }
+    if (req.header("Sec-WebSocket-Version") ?? "").trim() != "13" {
+        return .Err(http.Response.error_json(426u16, "unsupported_version", "websocket version 13 is required").with_header("Sec-WebSocket-Version", "13"))
+    }
+    let accept = http.websocket_accept_key((req.header("Sec-WebSocket-Key") ?? "").trim())
+    if accept.is_empty() {
+        return .Err(http.Response.error_json(400u16, "bad_request", "invalid Sec-WebSocket-Key"))
+    }
+    try {
+        let head = http.ResponseHead.new(101u16)
+            .with_header("Upgrade", "websocket")?
+            .with_header("Connection", "Upgrade")?
+            .with_header("Sec-WebSocket-Accept", accept)?
+        if !protocol.is_empty() {
+            head = head.with_header("Sec-WebSocket-Protocol", protocol)?
+        }
+        .Ok(head)
+    } catch {
+        err => .Err(http.Response.error_json(400u16, "bad_request", std.text.show(err)))
+    }
+}
+
+// ---- frames ----
+
+@derive(Eq, Show)
+pub enum WsInbound {
+    Text { text: str }
+    Binary { data: Vec<u8> }
+    Ping { data: Vec<u8> }
+    Pong
+    Close { code: u16 }
+}
+
+/// What a client did wrong, as the close code and reason to send it.
+@derive(Eq, Show)
+pub struct WsProtocolError {
+    pub code: u16
+    pub message: str
+}
+
+/// Reassembles client frames into messages, enforcing masking, fragmentation, and size rules.
+pub struct WsAssembler {
+    priv rx: std.bytes.Bytes
+    /// How much of `rx` is decoded already. Dropped only when a frame is incomplete, so that many small frames in one read
+    /// do not move the rest each time.
+    priv at: u64 = 0u64
+    priv message: std.bytes.Bytes
+    /// Opcode of the fragmented message in progress, `WS_OPCODE_CONTINUATION` when there is none.
+    priv opcode: u8 = http.WS_OPCODE_CONTINUATION
+    priv max_message: u64
+}
+
+/// `early` holds the bytes the client sent right behind its upgrade request.
+pub fn WsAssembler.new(max_message: u64, move early: std.bytes.Bytes = std.bytes.Bytes.new()) -> WsAssembler {
+    WsAssembler { rx: move early, message: std.bytes.Bytes.new(), max_message: max_message }
+}
+
+pub fn WsAssembler.push(mut a: WsAssembler, bytes: [u8]) {
+    a.rx.push_bytes(bytes)
+}
+
+priv fn ws_data_message(opcode: u8, data: [u8]) -> WsInbound fails { WsProtocolError } {
+    if opcode == http.WS_OPCODE_BINARY {
+        return .Binary { data: data.to_vec() }
+    }
+    try {
+        .Text { text: std.text.from_utf8_slice(data)? }
+    } catch {
+        std.Malformed { .. } => fail WsProtocolError { code: http.WS_CLOSE_INVALID_PAYLOAD, message: "text is not utf-8" }
+    }
+}
+
+/// The next complete message or control frame, or `None` until more bytes arrive.
+pub fn WsAssembler.next(mut a: WsAssembler) -> Option<WsInbound> fails { WsProtocolError } {
+    loop {
+        let (frame, consumed) = match http.ws_decode_frame(a.rx.view_range(a.at, a.rx.len()), a.max_message) {
+            .Incomplete => {
+                a.rx.consume(a.at)
+                a.at = 0u64
+                return .None
+            }
+            .Malformed => fail WsProtocolError { code: http.WS_CLOSE_PROTOCOL_ERROR, message: "malformed frame" }
+            .TooLarge { .. } => fail WsProtocolError { code: http.WS_CLOSE_MESSAGE_TOO_BIG, message: "message too big" }
+            .Frame { frame, consumed } => (frame, consumed)
+        }
+        a.at += consumed
+        if !frame.masked {
+            fail WsProtocolError { code: http.WS_CLOSE_PROTOCOL_ERROR, message: "client frames must be masked" }
+        }
+        let payload = frame.payload.view_of()
+        if frame.opcode == http.WS_OPCODE_PING {
+            return .Some(.Ping { data: payload.to_vec() })
+        }
+        if frame.opcode == http.WS_OPCODE_PONG {
+            return .Some(.Pong)
+        }
+        if frame.opcode == http.WS_OPCODE_CLOSE {
+            // The decoder has already refused one-byte payloads and codes a client may not send.
+            let code = if payload.len() >= 2u64 { payload[0].to_u16() * 256u16 + payload[1].to_u16() } else { http.WS_CLOSE_NORMAL }
+            return .Some(.Close { code: code })
+        }
+        // A data frame starts a message and a continuation extends one; anything else is out of order.
+        let in_message = a.opcode != http.WS_OPCODE_CONTINUATION
+        if (frame.opcode == http.WS_OPCODE_CONTINUATION) != in_message {
+            fail WsProtocolError { code: http.WS_CLOSE_PROTOCOL_ERROR, message: "fragment out of order" }
+        }
+        if !in_message && frame.fin {
+            return .Some(ws_data_message(frame.opcode, payload)?)
+        }
+        if a.message.len() + payload.len() > a.max_message {
+            fail WsProtocolError { code: http.WS_CLOSE_MESSAGE_TOO_BIG, message: "message too big" }
+        }
+        if !in_message {
+            a.opcode = frame.opcode
+        }
+        a.message.push_bytes(payload)
+        if frame.fin {
+            let msg = ws_data_message(a.opcode, a.message.view_of())?
+            a.message.clear()
+            a.opcode = http.WS_OPCODE_CONTINUATION
+            return .Some(msg)
+        }
+    }
+}
+
+priv fn ws_close_payload(code: u16, reason: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(2u64 + reason.len())
+    out.push_u16_be(code)
+    out.push_str(reason)
+    out
+}
+
+// ---- text sessions ----
+
+/// One connection as a pure state machine: bytes in, text messages and reply frames out.
+pub struct WsSession {
+    priv asm: WsAssembler
+    priv closing: bool = false
+}
+
+/// `early` holds the bytes the client sent right behind its upgrade request.
+pub fn WsSession.new(move early: std.bytes.Bytes) -> WsSession {
+    WsSession { asm: WsAssembler.new(WS_MAX_MESSAGE, move early) }
+}
+
+/// Adds bytes read from the socket; `drain` then takes the messages out.
+pub fn WsSession.receive(mut s: WsSession, bytes: [u8]) {
+    s.asm.push(bytes)
+}
+
+/// Whether a close frame was queued: flush what is pending, then drop the socket.
+pub fn WsSession.is_closing(s: WsSession) -> bool {
+    s.closing
+}
+
+/// Queues a close frame and stops reading. Only the first close is sent.
+pub fn WsSession.close(mut s: WsSession, code: u16, reason: str, mut tx: std.bytes.Bytes) {
+    if s.closing {
+        return
+    }
+    s.closing = true
+    http.ws_encode_frame_into(mut tx, true, http.WS_OPCODE_CLOSE, ws_close_payload(code, reason).view_of(), .None)
+}
+
+/// Takes every complete frame out of the receive buffer. Answers the text messages they complete and
+/// appends pongs and close frames to `tx`.
+pub fn WsSession.drain(mut s: WsSession, mut tx: std.bytes.Bytes) -> Vec<str> {
+    let messages: Vec<str> = []
+    while !s.closing {
+        let step: Result<Option<WsInbound>, WsProtocolError> = try s.asm.next()
+        match step {
+            .Err(e) => s.close(e.code, e.message, mut tx)
+            .Ok(.None) => break
+            .Ok(.Some(.Text { text })) => messages.push(text)
+            .Ok(.Some(.Ping { data })) => http.ws_encode_frame_into(mut tx, true, http.WS_OPCODE_PONG, data.view_of(), .None)
+            .Ok(.Some(.Pong)) => {}
+            .Ok(.Some(.Close { code })) => s.close(code, "", mut tx)
+            .Ok(.Some(.Binary { .. })) => s.close(http.WS_CLOSE_UNSUPPORTED_DATA, "only text messages are supported", mut tx)
+        }
+    }
+    messages
+}

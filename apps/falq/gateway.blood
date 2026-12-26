@@ -133,11 +133,11 @@ priv fn terminal_protocol(req: http.Request) -> str {
 /// Terminal sockets take the API credentials, a session cookie among them. Browsers cannot set headers on a WebSocket, so the
 /// token may also arrive as a [[bearer_protocol]], never in the URL, which ends up in logs. Node
 /// tokens are refused: a node must not get a shell here.
-priv fn terminal_authorized(req: http.Request, access_key: str, jwt_secret: str, sessions: SessionVerifier, now_ms: i64) -> bool needs { std.sys.Fs } {
+priv fn terminal_authorized(req: http.Request, access_key: str, jwt_secret: str, limiter: ClientLimiter, sessions: SessionVerifier, now_ms: i64) -> bool needs { std.sys.Fs } {
     if access_key.is_empty() || token_authorizes(upgrade_token(req), access_key, jwt_secret, now_ms / 1000i64) {
         return true
     }
-    request_cookie(req, SESSION_COOKIE_NAME) is .Some(cookie) && sessions.is_valid(cookie, now_ms)
+    admitted_cookie(req, limiter, sessions, now_ms) is .Some(_)
 }
 
 /// The token of an upgrade request, from its headers or else its [[bearer_protocol]].
@@ -205,7 +205,7 @@ pub layer FalqGateway(
             return .Reply(http.Response.error_json(429u16, "rate_limited", "too many requests"))
         }
         let allowed_origins: Vec<str> = if req.route_id == ROUTE_TERMINAL_WS { limiter.cors_origins } else { [] }
-        if is_cross_origin(req, allowed_origins, limiter.server_domain) {
+        if refuses_page(limiter, req, allowed_origins) {
             return .Reply(cross_origin_refusal())
         }
         let target: UpgradeTarget = if req.route_id == ROUTE_TUNNEL_WS {
@@ -222,14 +222,14 @@ pub layer FalqGateway(
                 }
             }
         } else {
-            if !terminal_authorized(req, access_key, jwt_secret, sessions, now_ms) {
+            if !terminal_authorized(req, access_key, jwt_secret, limiter, sessions, now_ms) {
                 m.auth_rejected.inc()
                 return .Reply(http.Response.error_json(401u16, "unauthorized", "invalid or missing bearer token"))
             }
             terminal_target(req)
         }
         let protocol = if req.route_id == ROUTE_TERMINAL_WS { terminal_protocol(req) } else { "" }
-        let head = match ws_upgrade_head(req, protocol, limiter.cors_origins, limiter.server_domain) {
+        let head = match ws_upgrade_head(req, protocol) {
             .Ok(h) => h
             .Err(refusal) => return .Reply(refusal)
         }

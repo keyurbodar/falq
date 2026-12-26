@@ -24,6 +24,7 @@ test "the OpenAPI document is JSON with routes of every contract and of the edge
         ("get", "/api/v1/threads"),
         ("post", "/api/v1/threads"),
         ("post", "/api/v1/threads/{id}/fork"),
+        ("get", "/api/v1/documents/search"),
         ("get", "/api/v1/routines"),
         ("get", "/api/v1/terminals"),
         ("post", "/api/v1/subagents/{id}/cancel"),

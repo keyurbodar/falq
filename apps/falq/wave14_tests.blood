@@ -116,7 +116,7 @@ test "one bootstrap carries pull requests, t3.json and extensions, sets a sessio
             assert unhindered == 200u16
 
             // A session that was believed a moment ago ends at once.
-            let mine = http.TestReq.delete("/api/v1/auth/session").header("Cookie", "falq_session=${token}").header("X-Forwarded-Proto", "https")
+            let mine = http.TestReq.delete("/api/v1/auth/session").header("Cookie", "falq_session=${token}").header("Sec-Fetch-Site", "same-origin").header("X-Forwarded-Proto", "https")
             let bye = srv.call(mine)
             assert bye.status == 200u16 && header_of(bye, "Set-Cookie").contains("Max-Age=0") && header_of(bye, "Set-Cookie").ends_with("; Secure")
             assert srv.call(http.TestReq.get("/api/v1/bootstrap").header("Cookie", "falq_session=${token}")).status == 401u16

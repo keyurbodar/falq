@@ -841,6 +841,11 @@ priv fn frames_of(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>, id:
     [f.clone() for f in all if f.event == event]
 }
 
+/// Those of [[frames_of]] that say `thread_updated` because of a new title, not because a turn ended.
+priv fn titled_frames(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>, id: str) -> Vec<agent.LiveFrame> {
+    [f.clone() for f in frames_of(hub, id, "thread_updated") if (try std.json.decode<ThreadTitledEvent>(f.data)).is_ok()]
+}
+
 priv fn title_meta(db: std.sync.Shared<std.sync.Mutex<store.Store>>, id: str) -> store.ThreadTitleMeta needs { std.sys.Fs } fails { bsqlite.Error, std.NotFound } {
     let found = std.sync.Shared.with_mutex<store.Store, Result<Option<store.ThreadTitleMeta>, bsqlite.Error>>(db) { mut s => try s.get_thread_title_meta(id) }?
     let .Some(meta) = found else { fail std.NotFound {} }
@@ -873,13 +878,13 @@ test "a thread is named by its first real prompt, renamed when the topic moves, 
             let srv = http.TestServer.new()?
             save_thread(f.db, "t", "/repo", "New Thread")?
             assert send_sync(srv, "o1", "hi") == 200u16
-            assert title_meta(f.db, "t")?.title == "New Thread" && frames_of(f.hub, "", "thread_updated").is_empty()
+            assert title_meta(f.db, "t")?.title == "New Thread" && titled_frames(f.hub, "").is_empty()
 
             assert send_sync(srv, "o2", "Fix the login redirect loop in the auth middleware") == 200u16
             let named = title_meta(f.db, "t")?
             assert named.title != "New Thread" && !named.title.is_empty() && !named.sidebar_title.is_empty() && named.title_source == "auto"
             for id in ["", "t"] {
-                let sent = frames_of(f.hub, id, "thread_updated")
+                let sent = titled_frames(f.hub, id)
                 assert sent.len() == 1u64
                 let e = std.json.decode<ThreadTitledEvent>(sent[0].data)?
                 assert e.thread_id == "t" && e.title == named.title && e.sidebar_title == named.sidebar_title && e.title_source == "auto" && e.thread.title == named.title
@@ -893,7 +898,7 @@ test "a thread is named by its first real prompt, renamed when the topic moves, 
             assert send_sync(srv, "o4", "Design a dark mode palette for the settings screen") == 200u16
             let kept = title_meta(f.db, "t")?
             assert kept.title == "Mine" && kept.title_source == "user"
-            assert frames_of(f.hub, "t", "thread_updated").len() == 2u64
+            assert titled_frames(f.hub, "t").len() == 2u64
         }
     }
 }
